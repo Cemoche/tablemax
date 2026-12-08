@@ -8,8 +8,16 @@
 //!
 //! The `Conn` lives behind an async mutex, so `canceller()` (which never touches it) works
 //! while `execute` is in flight. Cancellation opens a NEW connection with the same
-//! parameters and runs `KILL QUERY <connection id>`; the password is kept in memory only,
-//! inside the canceller, and never logged.
+//! parameters (no database: the session's may have been dropped) and runs
+//! `KILL QUERY <connection id>`; the password is kept in memory only, inside the
+//! canceller, and never logged. That KILL hits whatever runs on the connection, so a
+//! statement must not end while one is on its way: each KILL attempt counts itself in
+//! flight BEFORE checking that its statement is still running (otherwise it sends
+//! nothing), and every statement (`execute`, `query`, `apply`), once it stopped running,
+//! waits until no attempt is in flight (bounded by `KILL_SETTLE_TIMEOUT`) before the
+//! session runs anything else. Re-sent cancels are covered too: each attempt counts.
+//! MariaDB's `KILL QUERY ID` is not used: it needs the running query's id, read through
+//! the same race.
 //!
 //! Result decoding: statements run through `query_iter` (text protocol), so every value
 //! arrives as the server's canonical text bytes (exact DECIMAL, JSON, dates...). Values are
@@ -17,7 +25,10 @@
 //! Non-UTF-8 text falls back to `bytes_value`; TINYINT(1) stays Int; BIT is bytes; YEAR is
 //! Temporal. MariaDB has no JSON column type (LONGTEXT + CHECK json_valid) and mysql_async
 //! cannot negotiate extended metadata, so JSON columns are recovered from
-//! information_schema.CHECK_CONSTRAINTS (cached per table, cleared on DDL).
+//! information_schema.CHECK_CONSTRAINTS, cached per table: cleared before any statement
+//! that is not a plain read (DDL can hide behind a comment, `EXECUTE`, `CALL`…), and
+//! refreshed for a table whenever its structure is read (`table_info`), which picks up
+//! changes made by other connections.
 //!
 //! Cancellation quirk: an interrupted `SELECT SLEEP()` returns a normal result, not error
 //! 1317; a cancel that lands during a row-returning statement is reported as Cancelled.
@@ -35,7 +46,9 @@
 //! visible keyword. The re-read never assumes defaults (no row or NULL is an error; its
 //! `LIMIT 1` defeats `sql_select_limit`); if it fails while the link is up, the session
 //! state is unknown: the next statement first retries it, and a second failure reports
-//! the session lost so it gets rebuilt. The lexer reads the
+//! the session lost so it gets rebuilt. A link lost during the re-read ends the session,
+//! but the statement's own outcome (an applied write, its rows) is still returned. The
+//! lexer reads the
 //! text as UTF-8 (what the driver sends): when the session's client character set is one
 //! whose multi-byte characters can end with an ASCII byte such as `\` (big5, cp932,
 //! gb18030, gbk, sjis), the server would tokenize differently, so every statement is
@@ -69,7 +82,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -100,8 +113,8 @@ use crate::value::{
 };
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-/// How long a statement that returned while its cancel was in flight waits for the
-/// `KILL QUERY` outcome (see [`MyCanceller::delivered`]).
+/// How long a statement that returned while a `KILL QUERY` was in flight waits for it
+/// (see [`MyCanceller::delivered`]).
 const KILL_SETTLE_TIMEOUT: Duration = Duration::from_secs(5);
 const BINARY_CHARSET: u16 = 63;
 const HIDDEN_SCHEMAS: [&str; 4] = ["mysql", "information_schema", "performance_schema", "sys"];
@@ -177,36 +190,50 @@ struct MyCanceller {
     /// interrupted statement may return normally before `cancelled_seq` is stored, and
     /// `apply` must still roll back.
     requested_seq: AtomicU64,
-    /// Sequence whose last cancel attempt finished (KILL delivered or failed).
-    settled_seq: AtomicU64,
-    settled: tokio::sync::Notify,
+    /// KILL attempts that may still reach the server (see [`KillInFlight`]).
+    kills_in_flight: AtomicUsize,
+    /// Notified each time an attempt stops being in flight.
+    kill_done: tokio::sync::Notify,
+}
+
+/// One KILL attempt counted in [`MyCanceller::kills_in_flight`]; dropping it (attempt
+/// finished, skipped, failed, or its future dropped) uncounts it and wakes the waiters.
+struct KillInFlight<'a>(&'a MyCanceller);
+
+impl<'a> KillInFlight<'a> {
+    fn new(c: &'a MyCanceller) -> Self {
+        c.kills_in_flight.fetch_add(1, Ordering::SeqCst);
+        KillInFlight(c)
+    }
+}
+
+impl Drop for KillInFlight<'_> {
+    fn drop(&mut self) {
+        self.0.kills_in_flight.fetch_sub(1, Ordering::SeqCst);
+        self.0.kill_done.notify_waiters();
+    }
 }
 
 impl MyCanceller {
-    fn settle(&self, seq: u64) {
-        self.settled_seq.store(seq, Ordering::SeqCst);
-        self.settled.notify_waiters();
-    }
-
-    /// Whether a `KILL QUERY` was delivered for statement `seq`. The server may send the
-    /// interrupted statement's result before the KILL's own reply reaches the canceller:
-    /// when a cancel was requested for `seq`, its outcome is awaited (bounded) first.
+    /// Called by the session once statement `seq` stopped running (`running` already
+    /// false), before it runs anything else: waits (bounded) until no KILL attempt is in
+    /// flight, since one would hit the next statement, then tells whether a `KILL QUERY`
+    /// was delivered for `seq`. The server may send an interrupted statement's result
+    /// before the KILL's own reply reaches the canceller, hence the wait first.
     async fn delivered(&self, seq: u64) -> bool {
-        if self.requested_seq.load(Ordering::SeqCst) == seq {
-            let settled = async {
-                loop {
-                    let notified = self.settled.notified();
-                    tokio::pin!(notified);
-                    // Registered before the check, so a settle in between is not missed.
-                    notified.as_mut().enable();
-                    if self.settled_seq.load(Ordering::SeqCst) >= seq {
-                        break;
-                    }
-                    notified.await;
+        let idle = async {
+            loop {
+                let notified = self.kill_done.notified();
+                tokio::pin!(notified);
+                // Registered before the check, so a drop in between is not missed.
+                notified.as_mut().enable();
+                if self.kills_in_flight.load(Ordering::SeqCst) == 0 {
+                    break;
                 }
-            };
-            let _ = tokio::time::timeout(KILL_SETTLE_TIMEOUT, settled).await;
-        }
+                notified.await;
+            }
+        };
+        let _ = tokio::time::timeout(KILL_SETTLE_TIMEOUT, idle).await;
         self.cancelled_seq.load(Ordering::SeqCst) == seq
     }
 }
@@ -219,23 +246,28 @@ impl Canceller for MyCanceller {
         }
         let target = self.seq.load(Ordering::SeqCst);
         self.requested_seq.store(target, Ordering::SeqCst);
-        let mut conn = match open_conn(&self.opts, self.route.as_ref()).await {
-            Ok(c) => c,
-            Err(e) => {
-                self.settle(target);
-                return Err(e);
-            }
-        };
+        let mut conn = open_conn(&self.opts, self.route.as_ref()).await?;
+        // `KILL QUERY` targets the connection, not the statement. Counted in flight BEFORE
+        // the check (all SeqCst): either the check sees the statement ended (it returned
+        // while this connection was opening, or a later one runs) and nothing is sent, or
+        // the session, which clears `running` before waiting, sees this attempt and waits
+        // for it (`delivered`).
+        let in_flight = KillInFlight::new(self);
+        if !self.running.load(Ordering::SeqCst) || self.seq.load(Ordering::SeqCst) != target {
+            drop(in_flight);
+            let _ = conn.disconnect().await;
+            return Ok(());
+        }
         let res = conn
             .query_drop(format!("KILL QUERY {}", self.conn_id))
             .await
             .map_err(|e| map_err(&e, false));
         // Recorded only once the KILL was delivered, tagged with the statement it targeted,
-        // and settled before the disconnect: the statement may be waiting for it.
+        // and uncounted before the disconnect: the statement may be waiting for it.
         if res.is_ok() {
             self.cancelled_seq.store(target, Ordering::SeqCst);
         }
-        self.settle(target);
+        drop(in_flight);
         let _ = conn.disconnect().await;
         res
     }
@@ -495,8 +527,8 @@ pub async fn connect_mysql(p: &ConnectParams) -> AppResult<Arc<dyn Session>> {
             seq: AtomicU64::new(0),
             cancelled_seq: AtomicU64::new(0),
             requested_seq: AtomicU64::new(0),
-            settled_seq: AtomicU64::new(0),
-            settled: tokio::sync::Notify::new(),
+            kills_in_flight: AtomicUsize::new(0),
+            kill_done: tokio::sync::Notify::new(),
         }),
         version,
     }))
@@ -1540,8 +1572,9 @@ fn first_word(sql: &str) -> String {
 }
 
 /// Applies the result of a re-read of the session modes to the session state. A failed
-/// re-read leaves the state unknown (fail closed); only a lost link is returned, for the
-/// caller to report.
+/// re-read leaves the state unknown (fail closed); only a lost link is returned, and the
+/// caller marks the session lost (after a statement, `run_bound` still returns that
+/// statement's own outcome; the pre-statement retry reports the loss).
 fn absorb_reread(
     inner: &mut Inner,
     reread: Result<(Modes, Option<String>), AppError>,
@@ -1577,12 +1610,22 @@ fn retry_reread(
     Ok(())
 }
 
-fn is_ddl(sql: &str) -> bool {
-    matches!(
-        first_word(sql).as_str(),
-        "create" | "alter" | "drop" | "rename"
-    )
+/// Statements that never change a table's definition.
+const TABLE_READS: [&str; 8] = [
+    "select", "with", "show", "describe", "desc", "explain", "table", "values",
+];
+
+/// Whether the JSON column cache may outlive `sql`: only a plain read keeps it. Anything
+/// else may change a table, even with no keyword in sight (a leading comment, `EXECUTE`,
+/// `CALL`, an anonymous block, an executable comment).
+fn keeps_json_cache(sql: &str, modes: Modes) -> bool {
+    let (toks, exec_comment) = lex(sql, modes, false);
+    !exec_comment && toks.first().is_some_and(|t| t.is_any(&TABLE_READS))
 }
+
+/// The CHECK clauses of one table (MariaDB JSON columns, see [`json_columns_in`]).
+const JSON_CHECKS_SQL: &str = "SELECT CAST(CHECK_CLAUSE AS CHAR) \
+     FROM information_schema.CHECK_CONSTRAINTS WHERE CONSTRAINT_SCHEMA = ? AND TABLE_NAME = ?";
 
 /// Column names constrained by `json_valid(`col`)` in a CHECK clause.
 fn json_columns_in(clause: &str, out: &mut HashSet<String>) {
@@ -1656,7 +1699,7 @@ impl MySession {
         let Some(conn) = inner.conn.as_mut() else {
             return Err(Self::gone());
         };
-        if is_ddl(sql) {
+        if self.mariadb && !keeps_json_cache(sql, inner.modes) {
             inner.json_cache.clear();
         }
         let my_seq = self.canceller.seq.fetch_add(1, Ordering::SeqCst) + 1;
@@ -1667,7 +1710,7 @@ impl MySession {
             Self::run_prepared(conn, &mut inner.json_cache, self.mariadb, sql, params, full).await
         };
         self.canceller.running.store(false, Ordering::SeqCst);
-        // Settled before the re-read below: a KILL still in flight would otherwise hit it.
+        // Before the re-read below: a KILL still in flight would otherwise hit it.
         let was_cancelled = self.canceller.delivered(my_seq).await;
         // After EVERY statement, success or error: a prepared, comment-wrapped or
         // dynamically built statement can change sql_mode or the client charset without
@@ -1675,9 +1718,10 @@ impl MySession {
         let link_lost = matches!(&out, Err(e) if e.kind == ErrorKind::ConnectionLost);
         if !link_lost {
             let reread = read_session_modes(conn).await;
+            // A link lost now only ends the session (the next call reports it): the
+            // statement already ran, and a write may be applied, so its own outcome stands.
             if let Err(err) = absorb_reread(inner, reread) {
                 self.note_loss(&err);
-                return Err(err);
             }
         }
         match out {
@@ -1800,11 +1844,7 @@ impl MySession {
                 if !json_cache.contains_key(&key) {
                     // Best-effort: a failed lookup must not turn a good SELECT into an error.
                     let lookup: Result<Vec<Row>, MyError> = conn
-                        .exec(
-                            "SELECT CAST(CHECK_CLAUSE AS CHAR) FROM information_schema.CHECK_CONSTRAINTS \
-                             WHERE CONSTRAINT_SCHEMA = ? AND TABLE_NAME = ?",
-                            (key.0.clone(), key.1.clone()),
-                        )
+                        .exec(JSON_CHECKS_SQL, (key.0.clone(), key.1.clone()))
                         .await;
                     match lookup {
                         Ok(rows) => {
@@ -1983,11 +2023,26 @@ impl MySession {
         T: mysql_async::prelude::FromRow + Send + 'static,
         P: Into<mysql_async::Params> + Send,
     {
+        self.exec_rows_then(sql, params, |_, rows| rows).await
+    }
+
+    /// [`Self::exec_rows`], then `then` with the session state, under the same lock.
+    async fn exec_rows_then<T, P, R>(
+        &self,
+        sql: &str,
+        params: P,
+        then: impl FnOnce(&mut Inner, Vec<T>) -> R + Send,
+    ) -> AppResult<R>
+    where
+        T: mysql_async::prelude::FromRow + Send + 'static,
+        P: Into<mysql_async::Params> + Send,
+    {
         if self.lost.load(Ordering::SeqCst) {
             return Err(Self::gone());
         }
         let mut guard = self.inner.lock().await;
-        let Some(conn) = guard.conn.as_mut() else {
+        let inner = &mut *guard;
+        let Some(conn) = inner.conn.as_mut() else {
             return Err(Self::gone());
         };
         let rows = conn.exec::<Row, _, _>(sql, params).await.map_err(|e| {
@@ -1995,7 +2050,7 @@ impl MySession {
             self.note_loss(&err);
             err
         })?;
-        from_rows(rows)
+        Ok(then(inner, from_rows(rows)?))
     }
 
     /// `schema`, else the connection's current database (Invalid when none is selected).
@@ -2132,20 +2187,27 @@ impl MySession {
                 (db, name),
             )
             .await?;
-        // MariaDB has no JSON type: JSON is LONGTEXT + CHECK (json_valid(`col`)).
-        let mut json = HashSet::new();
-        if self.mariadb {
-            let checks: Vec<(Option<String>,)> = self
-                .exec_rows(
-                    "SELECT CAST(CHECK_CLAUSE AS CHAR) FROM information_schema.CHECK_CONSTRAINTS \
-                     WHERE CONSTRAINT_SCHEMA = ? AND TABLE_NAME = ?",
-                    (db, name),
-                )
-                .await?;
-            for clause in checks.into_iter().filter_map(|c| c.0) {
-                json_columns_in(&clause, &mut json);
-            }
-        }
+        // MariaDB has no JSON type: JSON is LONGTEXT + CHECK (json_valid(`col`)). Read now,
+        // it also replaces the table's entry in the result-decoding cache (under the same
+        // lock), so query results follow a structure refresh.
+        let json = if self.mariadb {
+            let key = (db.to_string(), name.to_string());
+            self.exec_rows_then(
+                JSON_CHECKS_SQL,
+                (db, name),
+                |inner, checks: Vec<(Option<String>,)>| {
+                    let mut json = HashSet::new();
+                    for clause in checks.into_iter().filter_map(|c| c.0) {
+                        json_columns_in(&clause, &mut json);
+                    }
+                    inner.json_cache.insert(key, json.clone());
+                    json
+                },
+            )
+            .await?
+        } else {
+            HashSet::new()
+        };
         Ok(rows
             .into_iter()
             .map(
@@ -2445,6 +2507,9 @@ impl Session for MySession {
             .apply_on(conn, &mut inner.json_cache, stmts, expect_one, my_seq)
             .await;
         self.canceller.running.store(false, Ordering::SeqCst);
+        // Still under the lock: a KILL in flight would hit the session's next statement. A
+        // cancel requested for this call already rolled it back (see `apply_tx`).
+        self.canceller.delivered(my_seq).await;
         if let Err(e) = &out {
             self.note_loss(e);
         }
@@ -2758,6 +2823,36 @@ mod tests {
         }
         for sql in ["select 1 as a$b", "select `$$`", "select '$$'", "select $a"] {
             assert!(refusal(sql, DEFAULT, None, false).is_none(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn only_plain_reads_keep_the_json_cache() {
+        for sql in [
+            "select * from t",
+            "  WITH x AS (select 1) select * from x",
+            "/* c */ SHOW TABLES",
+            "-- c\nexplain select 1",
+            "desc t",
+        ] {
+            assert!(keeps_json_cache(sql, DEFAULT), "{sql}");
+        }
+        for sql in [
+            "alter table t add j json",
+            "/* c */ alter table t add j json",
+            "-- c\nALTER TABLE t ADD j json",
+            "# c\ndrop table t",
+            "EXECUTE s",
+            "CALL p()",
+            "BEGIN NOT ATOMIC ALTER TABLE t ADD j json; END",
+            "/*! ALTER TABLE t ADD j json */",
+            "/*M!100000 ALTER TABLE t ADD j json */",
+            "select 1 /*!, 2 */",
+            "insert into t values (1)",
+            "(select 1)",
+            "",
+        ] {
+            assert!(!keeps_json_cache(sql, DEFAULT), "{sql}");
         }
     }
 

@@ -1221,6 +1221,13 @@ export const strings = {
     dayLabel: (month: string, day: number) => `${month} ${day}`,
     monthLabel: (month: string, year: number) => `${month} ${year}`,
   },
+  /** Errors the metrics board runner makes itself (features/boards/useBoardRunner). */
+  boardRunner: {
+    /** A query, or the opening of the session, that got no answer before the runner's deadline. */
+    noAnswer: (seconds: number) => `The database did not answer within ${seconds} s`,
+    /** A preview given up because its board tab was left or closed (error kind `cancelled`). */
+    cancelled: "query cancelled",
+  },
   /** The Process List dialog (server sessions; plan process-list-01). */
   processes: {
     title: "Process List",
