@@ -13,6 +13,8 @@ interface Props {
    * that is itself the guard of a deliberate key press (Discard's shortcut, #90).
    */
   initialFocus?: "cancel" | "confirm";
+  /** Where the focus goes on close when the element that had it is gone (a closed palette's field). */
+  fallbackFocus?: () => Element | null | undefined;
 }
 
 /**
@@ -27,9 +29,10 @@ export function ConfirmDialog({
   onConfirm,
   onCancel,
   initialFocus = "cancel",
+  fallbackFocus,
 }: Props) {
   const ref = useRef<HTMLDivElement>(null);
-  useModalFocus(ref);
+  useModalFocus(ref, fallbackFocus);
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {

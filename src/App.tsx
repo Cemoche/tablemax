@@ -23,6 +23,7 @@ import { ConfirmDialog } from "./features/workspace/ConfirmDialog";
 import { WorkspaceView } from "./features/workspace/WorkspaceView";
 import { strings } from "./lib/strings";
 import type { ConnectionConfig } from "./lib/types";
+import { tabStops } from "./lib/useModalFocus";
 import { useConnections } from "./stores/connections";
 import { restoreSession, startSessionAutosave } from "./stores/session";
 import { useWorkspaces } from "./stores/workspaces";
@@ -307,6 +308,12 @@ function App() {
           message={strings.connections.discardMessage(discardAsk.name)}
           confirmLabel={strings.connections.discardOk}
           cancelLabel={strings.connections.discardCancel}
+          // Asked from the palette, the element that had the focus (its field) is gone:
+          // Cancel goes back to the form whose edits it kept.
+          fallbackFocus={() => {
+            const formEl = document.querySelector<HTMLElement>("form[data-connection-form]");
+            return formEl ? tabStops(formEl)[0] : null;
+          }}
           onConfirm={() => {
             setDiscardAsk(null);
             discardAsk.run();
