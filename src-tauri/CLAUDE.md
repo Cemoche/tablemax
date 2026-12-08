@@ -16,6 +16,18 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   host key checks (`known_hosts.rs`).
 - `import/` — connection import from other tools' exports (`tableplus.rs`, `rncryptor.rs`);
   parsed secrets stay in memory in the backend only.
+- `transfer/` — file export and import (plan `2026-12-08-tablemax-import-export-01.md`):
+  `mod.rs` (`TransferEvent`, `TransferStart`, `EventSink`), `jobs.rs` (`Transfers`: jobs per
+  workspace, at most `MAX_JOBS_PER_WORKSPACE`, cancel re-sent like `changes_cancel`,
+  `shutdown` at app exit, picked files behind an opaque id for `PICK_TTL`; `Throttle` for
+  progress; `PartPaths`: a job's part files, removed at exit), `file.rs` (`FileSink`:
+  hidden owner-only `.tablemax-part` file next to the chosen one, blocking writer thread,
+  moved only at `commit`: renamed over a file the dialog confirmed replacing, hard-linked
+  otherwise so a file created meanwhile is kept), `dialog.rs` (native save / open dialogs
+  from Rust, safe suggested names), `formats.rs` (CSV / JSON / INSERT writers), `csv_in.rs`
+  (CSV reading). No command takes a path: files are chosen in dialogs opened by Rust, and
+  requests use `deny_unknown_fields`. A table export or import runs on its own connection
+  (`SessionManager::open_job_session`); closing a workspace cancels its jobs first.
 - `manager.rs` — `SessionManager`: open workspaces, dedicated SQL sessions, batches,
   cancellation, secret resolution.
 - `store.rs` — `ConnectionStore`: local SQLite `app.db` (connections without secrets).
@@ -27,7 +39,9 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   optimistic saves on `updatedAt`, deleted with the connection).
 - `safety.rs` — safe mode: statement classification (read / write, strict and fail-safe),
   effective mode per connection (prod defaults to confirm writes), which statements of a
-  batch need a confirmation.
+  batch need a confirmation. `safety/side_effects.rs`: the built-in functions that make a
+  query a write (`pg_terminate_backend`, `nextval`, `GET_LOCK`…), per dialect, with the
+  rule for listing one; user-defined functions are not known and stay reads.
 - `settings.rs` — user settings in `<app_data_dir>/settings.json` (versioned, written
   atomically and owner-only, read field by field, values clamped, unsafe editor font
   family reset to "", keymap entries with an unknown action id or an invalid shortcut
@@ -98,9 +112,20 @@ A new command = function in `commands.rs` + entry in `tauri::generate_handler!` 
 - Integration tests run against real servers and read `TABLEMAX_TEST_*`
   (`TABLEMAX_TEST_PG_URLS`, `TABLEMAX_TEST_MYSQL_URLS`, `TABLEMAX_TEST_MONGO_URLS`,
   `TABLEMAX_TEST_MONGO_READER_URL`, `TABLEMAX_TEST_TLS_DIR`, `TABLEMAX_TEST_SSH`,
-  `TABLEMAX_TEST_SSH_DIR`), printed by `scripts/test-dbs.sh env`.
+  `TABLEMAX_TEST_SSH_DIR`; ClickHouse: `TABLEMAX_TEST_CLICKHOUSE_URLS` (HTTP),
+  `TABLEMAX_TEST_CLICKHOUSE_READER_URL` (user with `readonly = 1`),
+  `TABLEMAX_TEST_CLICKHOUSE_TLS_PORT` (HTTPS port of the same host)), printed by
+  `scripts/test-dbs.sh env`.
   They panic with a hint when the variables are missing. Each test loops over every URL
   (the version matrix).
+- SQL Server is on demand: `TABLEMAX_TEST_MSSQL_URLS` and `TABLEMAX_TEST_MSSQL_READER_URL`
+  exist only when the stack was started with `TABLEMAX_TEST_SQLSERVER=1`. Its tests live in
+  `tests/sqlserver_*.rs` and start with
+  `let Some(urls) = common::mssql_urls() else { return };`: without the server they skip
+  with a message (they do not panic), and with `TABLEMAX_TEST_SQLSERVER=1` set a missing
+  URL is a failure. CI runs them in `.github/workflows/sqlserver.yml` (pull requests that
+  touch SQL Server paths), not in the ordinary Backend job. A test that writes creates its
+  own schema `t_<random>` in `tablemax_test` and drops it at the end.
 - Run everything: `pnpm test:rust`. One file, containers already up:
   `eval "$(scripts/test-dbs.sh env)" && cargo test --manifest-path src-tauri/Cargo.toml --test postgres_driver`.
   Unit tests only (no Docker): `cargo test --manifest-path src-tauri/Cargo.toml --lib`.
@@ -109,4 +134,5 @@ A new command = function in `commands.rs` + entry in `tauri::generate_handler!` 
 - `pnpm lint` runs clippy on all targets (tests included) with `-D warnings`, as CI does: fix
   warnings instead of silencing them.
 - Tauri permissions (`capabilities/default.json`) stay at `core:default`: file pickers are
-  opened from Rust (`commands::file_pick`), so the webview gets no dialog permission.
+  opened from Rust (`commands::file_pick`, `transfer::dialog`), so the webview gets no
+  dialog permission (`transfer::tests::capabilities_stay_core_default` checks it).

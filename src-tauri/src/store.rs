@@ -794,8 +794,8 @@ mod tests {
     fn chmod_refused_by_the_file_system_is_tolerated() {
         use std::io::{Error, ErrorKind as IoKind};
         assert!(tolerate_no_chmod(Err(Error::from_raw_os_error(1))).is_ok());
-        #[cfg(target_os = "linux")]
-        assert!(tolerate_no_chmod(Err(Error::from_raw_os_error(95))).is_ok());
+        // This system's ENOTSUP: 95 on Linux, 45 on macOS.
+        assert!(tolerate_no_chmod(Err(Error::from_raw_os_error(libc::ENOTSUP))).is_ok());
         assert!(tolerate_no_chmod(Err(Error::from(IoKind::Unsupported))).is_ok());
         assert!(tolerate_no_chmod(Ok(())).is_ok());
         // Not found, EACCES, EIO... stay fatal.
