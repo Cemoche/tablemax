@@ -24,6 +24,31 @@ test("an invalid URL shows an error and cannot be opened", async () => {
   expect(screen.getByRole("button", { name: strings.url.open })).toBeDisabled();
 });
 
+test("a SQL Server URL is refused while the experimental flag is off, and taken with it", async () => {
+  const user = userEvent.setup();
+  const onResult = vi.fn();
+  const off = render(<UrlImportDialog onResult={onResult} onCancel={vi.fn()} />);
+  for (const url of ["sqlserver://sa@db.example.com/shop", "  MSSQL://sa:pw@db.example.com:1433/shop"]) {
+    await user.clear(screen.getByLabelText(strings.url.label));
+    await user.type(screen.getByLabelText(strings.url.label), url);
+    // The same answer as any unknown scheme: nothing names the engine.
+    expect(screen.getByRole("alert")).toHaveTextContent(strings.url.invalid);
+    expect(screen.getByRole("alert")).not.toHaveTextContent(/sql server/i);
+    expect(screen.getByRole("button", { name: strings.url.open })).toBeDisabled();
+  }
+  expect(onResult).not.toHaveBeenCalled();
+  off.unmount();
+  render(<UrlImportDialog sqlserver onResult={onResult} onCancel={vi.fn()} />);
+  await user.type(screen.getByLabelText(strings.url.label), "mssql://sa:pw@db.example.com/shop");
+  expect(screen.queryByRole("alert")).toBeNull();
+  await user.click(screen.getByRole("button", { name: strings.url.open }));
+  expect(onResult).toHaveBeenCalledWith(
+    expect.objectContaining({ kind: "sqlServer", host: "db.example.com", port: 1433, database: "shop" }),
+    "pw",
+    false,
+  );
+});
+
 test("Escape cancels and takes the press (the connection form behind ignores it, #118)", () => {
   const onCancel = vi.fn();
   render(<UrlImportDialog onResult={vi.fn()} onCancel={onCancel} />);

@@ -1461,6 +1461,7 @@ mod tests {
             ssh: None,
             safe_mode,
             mongo: None,
+            redis: None,
         }
     }
 

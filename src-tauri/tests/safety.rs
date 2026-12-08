@@ -67,6 +67,7 @@ fn cfg(path: &Path, env_tag: EnvTag, safe_mode: Option<SafeMode>) -> ConnectionC
         ssh: None,
         safe_mode,
         mongo: None,
+        redis: None,
     }
 }
 
