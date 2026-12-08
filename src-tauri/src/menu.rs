@@ -660,7 +660,7 @@ mod tests {
 
     #[test]
     fn the_menu_is_registered_on_macos_only() {
-        assert_eq!(REGISTERED, cfg!(target_os = "macos"));
+        assert_eq!(REGISTERED, std::env::consts::OS == "macos");
         // lib.rs hands its builder to `install` and registers no menu by itself.
         let lib = include_str!("lib.rs");
         assert_eq!(lib.matches("menu::install(tauri::Builder::default())").count(), 1);
