@@ -27,9 +27,11 @@ fn fail<T>(e: AppError) -> T {
 async fn local_agent_lists_identities() {
     let expected = expected_comment();
     let comments = agent_identity_comments().await.unwrap_or_else(fail);
+    // On failure, only how many keys the agent holds: their comments stay out of the log.
     assert!(
         comments.contains(&expected),
-        "{expected:?} not among the agent's keys {comments:?}"
+        "{expected:?} not among the agent's {} key(s)",
+        comments.len()
     );
 }
 
