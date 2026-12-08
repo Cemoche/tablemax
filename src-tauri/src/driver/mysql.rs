@@ -8,8 +8,13 @@
 //!
 //! The `Conn` lives behind an async mutex, so `canceller()` (which never touches it) works
 //! while `execute` is in flight. Cancellation opens a NEW connection with the same
-//! parameters and runs `KILL QUERY <connection id>`; the password is kept in memory only,
-//! inside the canceller, and never logged.
+//! parameters (no database: the session's may have been dropped) and runs
+//! `KILL QUERY <connection id>`; the password is kept in memory only, inside the
+//! canceller, and never logged. That KILL hits whatever runs on the connection, so it is
+//! not sent when the targeted statement returned while the cancel connection was opening;
+//! once sent, the session waits (bounded) for its outcome before running anything else.
+//! MariaDB's `KILL QUERY ID` is not used: it needs the running query's id, read through
+//! the same race.
 //!
 //! Result decoding: statements run through `query_iter` (text protocol), so every value
 //! arrives as the server's canonical text bytes (exact DECIMAL, JSON, dates...). Values are
@@ -226,6 +231,15 @@ impl Canceller for MyCanceller {
                 return Err(e);
             }
         };
+        // `KILL QUERY` targets the connection, not the statement: if the statement returned
+        // while this connection was opening (slow network, TLS, tunnel), the KILL would hit
+        // whatever the session runs next. A statement still running now waits for the
+        // KILL's outcome before the session moves on (`delivered`: `requested_seq` is set).
+        if !self.running.load(Ordering::SeqCst) || self.seq.load(Ordering::SeqCst) != target {
+            self.settle(target);
+            let _ = conn.disconnect().await;
+            return Ok(());
+        }
         let res = conn
             .query_drop(format!("KILL QUERY {}", self.conn_id))
             .await

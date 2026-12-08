@@ -1130,3 +1130,147 @@ async fn mysql_filters_combined_with_or() {
         );
     }
 }
+
+/// A TCP proxy in front of a test server, for faults the server cannot be asked for.
+/// Connections after the first one reach the server `late` (a slow cancel connection).
+/// Once a client packet holding `cut` went through, the server's next packet is forwarded
+/// and the connection closed (a link that dies right after a statement ran). The listener
+/// stops when the returned task is aborted (dropped with the test).
+async fn start_proxy(
+    upstream: String,
+    late: Duration,
+    cut: Option<&'static str>,
+) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        let mut first = true;
+        while let Ok((client, _)) = listener.accept().await {
+            let upstream = upstream.clone();
+            let delay = if first { Duration::ZERO } else { late };
+            first = false;
+            tokio::spawn(async move {
+                tokio::time::sleep(delay).await;
+                if let Ok(server) = tokio::net::TcpStream::connect(&upstream).await {
+                    pipe(client, server, cut).await;
+                }
+            });
+        }
+    });
+    (addr, task)
+}
+
+/// Forwards both ways until either side closes (see [`start_proxy`] for `cut`).
+async fn pipe(client: tokio::net::TcpStream, server: tokio::net::TcpStream, cut: Option<&str>) {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (mut cr, mut cw) = client.into_split();
+    let (mut sr, mut sw) = server.into_split();
+    let armed = Arc::new(AtomicBool::new(false));
+    let armed_up = armed.clone();
+    let up = async move {
+        let mut buf = vec![0u8; 64 * 1024];
+        while let Ok(n @ 1..) = cr.read(&mut buf).await {
+            if cut.is_some_and(|m| buf[..n].windows(m.len()).any(|w| w == m.as_bytes())) {
+                // Before forwarding: the answer cannot arrive unarmed.
+                armed_up.store(true, SeqCst);
+            }
+            if sw.write_all(&buf[..n]).await.is_err() {
+                break;
+            }
+        }
+    };
+    let down = async move {
+        let mut chunk = vec![0u8; 64 * 1024];
+        let mut held = Vec::new();
+        while let Ok(n @ 1..) = sr.read(&mut chunk).await {
+            if !armed.load(SeqCst) {
+                if cw.write_all(&chunk[..n]).await.is_err() {
+                    return;
+                }
+                continue;
+            }
+            // One whole packet: 3-byte little-endian length, sequence id, payload.
+            held.extend_from_slice(&chunk[..n]);
+            if held.len() >= 4 {
+                let len = u32::from_le_bytes([held[0], held[1], held[2], 0]) as usize;
+                if held.len() >= 4 + len {
+                    let _ = cw.write_all(&held[..4 + len]).await;
+                    return;
+                }
+            }
+        }
+    };
+    // Whichever ends first drops the other, closing both sockets.
+    tokio::select! {
+        _ = up => {}
+        _ = down => {}
+    }
+}
+
+/// Params reaching the server of `url` through a proxy listening on `addr`.
+fn via_proxy(url: &str, kind: DriverKind, addr: std::net::SocketAddr) -> ConnectParams {
+    let mut p = params_from_url(url, kind);
+    p.host = addr.ip().to_string();
+    p.port = addr.port();
+    p
+}
+
+fn upstream_of(url: &str, kind: DriverKind) -> String {
+    let p = params_from_url(url, kind);
+    format!("{}:{}", p.host, p.port)
+}
+
+/// The canceller connects without a database: cancelling still works after the session's
+/// database was dropped.
+#[tokio::test]
+async fn mysql_cancel_works_after_the_session_database_is_dropped() {
+    for (url, kind) in targets() {
+        let (admin, g) = open(&url, kind).await;
+        let mut p = params_from_url(&url, kind);
+        p.database = Some(g.name.clone());
+        let s = connect_mysql(&p).await.unwrap();
+        admin
+            .execute(&format!("DROP DATABASE `{}`", g.name))
+            .await
+            .unwrap();
+        assert_sleep_is_cancelled(&s).await;
+        s.close().await.unwrap();
+    }
+}
+
+/// `KILL QUERY` targets the connection, not the statement: a cancel whose connection
+/// opens only after the statement returned (and after the session stopped waiting for
+/// it) must not send it, or it interrupts whatever runs next on the session.
+#[tokio::test]
+async fn mysql_late_cancel_does_not_hit_the_next_statement() {
+    for (url, kind) in targets() {
+        // Longer than the session waits for a cancel in flight (KILL_SETTLE_TIMEOUT, 5 s).
+        let (addr, proxy) =
+            start_proxy(upstream_of(&url, kind), Duration::from_secs(6), None).await;
+        let s = connect_mysql(&via_proxy(&url, kind, addr)).await.unwrap();
+        let canceller = s.canceller();
+        let s2 = s.clone();
+        let first = tokio::spawn(async move { s2.execute("select sleep(0.2)").await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let cancel = tokio::spawn(async move { canceller.cancel().await });
+        let first = first
+            .await
+            .unwrap()
+            .expect("the first statement ran to its end");
+        assert_eq!(only(first.result.as_ref().unwrap())[0], CellValue::Int(0));
+        // Still running when the late cancel connection opens.
+        let next = s.execute("select sleep(1.5)").await;
+        match next {
+            Ok(out) => assert_eq!(
+                only(out.result.as_ref().unwrap())[0],
+                CellValue::Int(0),
+                "{kind:?}: the late KILL QUERY interrupted the next statement"
+            ),
+            Err(e) => panic!("{kind:?}: next statement failed: {e:?}"),
+        }
+        cancel.await.unwrap().unwrap();
+        s.close().await.unwrap();
+        proxy.abort();
+    }
+}
