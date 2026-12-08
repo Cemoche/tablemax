@@ -20,11 +20,13 @@ the integration branch (integration/v1), not here.
 - Ruling R7: the "Open history" palette action is added by T8 (with HistoryPanel), not T6 — cost: none.
 - Ruling R8: palette "Change schema…" / "Change database…" (PG only) switch the palette to a sub-list of schemas / databases (databases_list) — cost: none.
 - Ruling R9: Auto LIMIT checkbox state is per tab in memory, not in the session snapshot (Plan 5 turns it into a setting) — cost: resets to off after restart.
+  - Amended by #37: a tab's own Auto LIMIT choice is in the snapshot (optional `autoLimit`, still version 1), as are a table tab's grid view and foreign key trail (`view`, `trail`).
 - Ruling R10: T8 adds an optional `savedName: string | null` to snapshot query tabs (still version 1; parseSnapshot accepts it absent) so a restored tab stays linked to its saved query — cost: none.
 - Ruling R11: palette Objects = tables/views of the active workspace's current schema from the catalog store (loaded once per schema) — cost: objects of other schemas need a schema switch first.
 - Ruling R12: fix that test to build the known_hosts host from the configured SSH port (test-only commit, folded into the Task 2 dispatch) — why: full `pnpm test:rust` must be green on the alternate stack the README documents — cost: tiny conflict risk if Plan 3 touches the same test (unlikely).
 - Ruling R13 (T4): on restart the previously active workspace is restored as active but disconnected (Reconnect button); connect starts only on a user action (tab activation, workspace selection, Reconnect) — why: plan "rien ne se connecte avant activation" — cost: one extra click after restart for the last workspace.
 - Ruling R14 (T4): parseSnapshot rejects missing/invalid required fields but ignores unknown extra fields within version 1 — why: lets T8 add optional savedName without a version bump — cost: a malformed extra field is silently dropped.
+  - Amended by #37: an out-of-range active tab or workspace index is clamped; an unreadable `view`, `trail` or `autoLimit` drops only that field.
 - Ruling R15 (T4): restored PG database differing from the default is re-applied via workspaceSwitchDatabase after connect; failure keeps the default db — cost: user lands on the default db if the saved one vanished.
   - Amended by the fix wave: on that fallback the restored table tabs are closed and a notice is shown (see below).
 - Ruling R16 (T4 ⚠️): keep the plan-mandated beforeunload save; whether it fires/completes on a Tauri/WebKitGTK window close is checked in the Task 8 manual check; no onCloseRequested hook (would need core:window:allow-destroy beyond core:default) — cost if wrong: changes in the last <1 s before quitting are lost (the 1 s debounce saves everything else).
