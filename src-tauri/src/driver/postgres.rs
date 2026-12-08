@@ -11,9 +11,12 @@
 //! session reached (`CancelToken::cancel_query_raw`; not a new resolution, which could pick
 //! another server behind round-robin DNS). No listener is involved.
 //!
-//! The `Client` is `&self`-usable, so no mutex is needed and `canceller()` works while
-//! `execute` is in flight. The connection future runs on a tokio task; when it ends the
-//! session is flagged lost so later calls fail fast with `ConnectionLost`.
+//! The `Client` is `&self`-usable: every call clones its handle out of a slot (a std mutex
+//! held only for the clone), so `canceller()` works while `execute` is in flight. The
+//! connection future runs on a tokio task; when it ends the session is flagged lost so
+//! later calls fail fast with `ConnectionLost`. `close` empties the slot: once the last
+//! call in flight returns, tokio-postgres sends Terminate and ends the connection (waited
+//! for at most `CLOSE_GRACE`, then the socket is dropped).
 //!
 //! Result decoding: the statement is `prepare`d only to learn the column types (OIDs),
 //! then run through `simple_query_raw` (text protocol, streamed so at most
@@ -24,7 +27,13 @@
 //! any precision loss. `simple_query` also reports the command's row count, which
 //! gives `rows_affected` for statements without columns. If `prepare` fails for a
 //! statement that cannot be prepared, we fall back to `simple_query` alone and all
-//! values come back as Text/Null.
+//! values come back as Text/Null. The columns are the server's own description of the
+//! rows whenever `prepare` gives none: the fallback (an empty result keeps its columns)
+//! and a statement prepared without columns that still sends rows (a `DO ALSO SELECT` rule).
+//!
+//! bytea: the session asks for hex output at connect, but the user can change
+//! `bytea_output` (SET, or RESET ALL / DISCARD ALL back to a database or role default),
+//! so the escape format is decoded too (`decode_bytea_escape`).
 //!
 //! Parameterized statements (`query`) need the extended protocol, whose rows tokio-postgres
 //! always requests in binary. To keep the same canonical text (and the same decoder), the
@@ -76,7 +85,8 @@ use crate::value::{
 };
 
 struct PgSession {
-    client: Client,
+    /// `None` once closed. Calls clone the handle (see the module docs).
+    client: Mutex<Option<Arc<Client>>>,
     cancel: CancelToken,
     /// The connector the session was opened with (`None` = `NoTls`), reused to cancel.
     tls: Option<MakeRustlsConnect>,
@@ -185,6 +195,19 @@ fn map_err(e: tokio_postgres::Error) -> AppError {
     map_db_error(&e).unwrap_or_else(|| AppError::new(ErrorKind::ConnectionLost, e.to_string()))
 }
 
+/// [`map_err`], with a missing relation (42P01) or schema (3F000) as `NotFound`, like a
+/// missing object in the catalog lookups.
+fn map_missing(e: tokio_postgres::Error, obj: &ObjectRef) -> AppError {
+    let missing = e
+        .code()
+        .is_some_and(|c| *c == SqlState::UNDEFINED_TABLE || *c == SqlState::INVALID_SCHEMA_NAME);
+    if missing {
+        object_not_found(obj.schema.as_deref().unwrap_or("public"), &obj.name)
+    } else {
+        map_err(e)
+    }
+}
+
 /// Connects and drives the connection on a task that flags `lost` when it ends.
 async fn open_client<T>(
     cfg: &Config,
@@ -248,6 +271,10 @@ fn pg_ssl_mode(mode: SslMode) -> PgSslMode {
 /// server (or tunnel) that accepts and never answers fails as Connection
 /// "connection timed out" instead of hanging (tokio-postgres only bounds the TCP connect).
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long `close` waits for the calls in flight and the Terminate message before it
+/// drops the socket.
+const CLOSE_GRACE: Duration = Duration::from_secs(2);
 
 struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
 
@@ -318,7 +345,7 @@ pub async fn connect_postgres(p: &ConnectParams) -> AppResult<Arc<dyn Session>> 
         opened.map_err(|_| AppError::new(ErrorKind::Connection, "connection timed out"))??;
     let cancel = client.cancel_token();
     Ok(Arc::new(PgSession {
-        client,
+        client: Mutex::new(Some(Arc::new(client))),
         cancel,
         tls,
         route: cancel_to,
@@ -330,17 +357,20 @@ pub async fn connect_postgres(p: &ConnectParams) -> AppResult<Arc<dyn Session>> 
 }
 
 impl PgSession {
-    fn check(&self) -> AppResult<()> {
-        if self.lost.load(Ordering::SeqCst) || self.client.is_closed() {
-            return Err(AppError::new(ErrorKind::ConnectionLost, "connection lost"));
+    /// The client of a live session. A call keeps its clone until it returns, so the
+    /// connection outlives a `close` issued meanwhile.
+    fn client(&self) -> AppResult<Arc<Client>> {
+        let client = self.client.lock().ok().and_then(|slot| slot.clone());
+        match client {
+            Some(c) if !self.lost.load(Ordering::SeqCst) && !c.is_closed() => Ok(c),
+            _ => Err(AppError::new(ErrorKind::ConnectionLost, "connection lost")),
         }
-        Ok(())
     }
 
     /// `full` keeps text and JSON values whole.
     async fn run(&self, sql: &str, full: bool) -> AppResult<(Option<ResultSet>, u64)> {
-        self.check()?;
-        let types: Option<Vec<(String, Type)>> = match self.client.prepare(sql).await {
+        let client = self.client()?;
+        let types: Option<Vec<(String, Type)>> = match client.prepare(sql).await {
             Ok(stmt) => Some(
                 stmt.columns()
                     .iter()
@@ -370,19 +400,21 @@ impl PgSession {
         // Streamed so memory stays bounded by MAX_RESULT_ROWS: rows past the cap are
         // read and discarded (the protocol must be drained to keep the session in sync);
         // a cancel still interrupts the server and surfaces as an error here.
-        let stream = self.client.simple_query_raw(sql).await.map_err(map_err)?;
+        let stream = client.simple_query_raw(sql).await.map_err(map_err)?;
         let mut stream = std::pin::pin!(stream);
         let mut rows: Vec<Vec<CellValue>> = Vec::new();
-        let mut names: Vec<String> = Vec::new();
+        // The server's description of the rows (the first one: a single statement).
+        let mut described: Option<Vec<String>> = None;
         let mut affected = 0u64;
         let mut truncated = false;
         while let Some(m) = stream.next().await {
             match m.map_err(map_err)? {
+                SimpleQueryMessage::RowDescription(cols) => {
+                    described
+                        .get_or_insert_with(|| cols.iter().map(|c| c.name().to_string()).collect());
+                }
                 SimpleQueryMessage::Row(_) if rows.len() == MAX_RESULT_ROWS => truncated = true,
                 SimpleQueryMessage::Row(r) => {
-                    if names.is_empty() {
-                        names = r.columns().iter().map(|c| c.name().to_string()).collect();
-                    }
                     let mut out = Vec::with_capacity(r.len());
                     for i in 0..r.len() {
                         let text = r.get(i);
@@ -398,22 +430,17 @@ impl PgSession {
                 _ => {}
             }
         }
-        let has_columns = types
-            .as_ref()
-            .map(|t| !t.is_empty())
-            .unwrap_or(!rows.is_empty());
-        if !has_columns {
-            return Ok((None, affected));
-        }
-        let columns = match &types {
-            Some(t) => column_metas(t),
-            None => names
+        let columns = match (&types, described) {
+            (Some(t), _) if !t.is_empty() => column_metas(t),
+            // No types from `prepare`: the server's own column names, untyped.
+            (_, Some(names)) if !names.is_empty() => names
                 .into_iter()
                 .map(|name| ColumnMeta {
                     name,
                     type_name: String::new(),
                 })
                 .collect(),
+            _ => return Ok((None, affected)),
         };
         Ok((
             Some(ResultSet {
@@ -432,7 +459,7 @@ impl PgSession {
     fn map_live_err(&self, e: tokio_postgres::Error) -> AppError {
         match map_db_error(&e) {
             Some(err) => err,
-            None if self.client.is_closed() => {
+            None if self.client().is_err() => {
                 AppError::new(ErrorKind::ConnectionLost, e.to_string())
             }
             None => AppError::new(ErrorKind::Query, with_causes(&e)),
@@ -442,10 +469,9 @@ impl PgSession {
     /// Runs a parameterized statement (see the module docs for the text wrapper); `full`
     /// keeps text and JSON values whole.
     async fn query_bound(&self, stmt: &Statement, full: bool) -> AppResult<ResultSet> {
-        self.check()?;
+        let client = self.client()?;
         let params = bound(stmt);
-        let inner = self
-            .client
+        let inner = client
             .prepare(&stmt.sql)
             .await
             .map_err(|e| self.map_live_err(e))?;
@@ -455,7 +481,7 @@ impl PgSession {
             .map(|c| (c.name().to_string(), c.type_().clone()))
             .collect();
         if types.is_empty() {
-            self.client
+            client
                 .execute_raw(&inner, params)
                 .await
                 .map_err(|e| self.map_live_err(e))?;
@@ -465,8 +491,7 @@ impl PgSession {
                 truncated: false,
             });
         }
-        let stream = self
-            .client
+        let stream = client
             .query_raw(text_wrapper(&stmt.sql, types.len()).as_str(), params)
             .await
             .map_err(|e| self.map_live_err(e))?;
@@ -513,8 +538,8 @@ impl PgSession {
     }
 
     /// One statement of `apply`: the rows it touched.
-    async fn apply_one(&self, stmt: &Statement) -> AppResult<u64> {
-        self.client
+    async fn apply_one(&self, client: &Client, stmt: &Statement) -> AppResult<u64> {
+        client
             .execute_raw(stmt.sql.as_str(), bound(stmt))
             .await
             .map_err(|e| self.map_live_err(e))
@@ -523,9 +548,9 @@ impl PgSession {
     /// Retried once (a late cancel may interrupt the first attempt). An open transaction
     /// must never outlive `apply`: if both attempts fail, the connection is dropped (the
     /// server aborts the transaction) and the session reports `ConnectionLost` from then on.
-    async fn rollback(&self) {
+    async fn rollback(&self, client: &Client) {
         for _ in 0..2 {
-            if self.client.batch_execute("ROLLBACK").await.is_ok() || self.client.is_closed() {
+            if client.batch_execute("ROLLBACK").await.is_ok() || client.is_closed() {
                 return;
             }
         }
@@ -535,6 +560,7 @@ impl PgSession {
     /// Ends the connection task (the server sees the socket close); later calls fail fast.
     fn drop_connection(&self) {
         self.lost.store(true, Ordering::SeqCst);
+        drop(self.client.lock().ok().and_then(|mut slot| slot.take()));
         if let Some(h) = self.conn_task.lock().ok().and_then(|mut g| g.take()) {
             h.abort();
         }
@@ -690,10 +716,9 @@ fn pg_action(code: &str) -> String {
 
 impl PgSession {
     async fn relation(&self, obj: &ObjectRef) -> AppResult<PgRel> {
-        self.check()?;
         let schema = obj.schema.clone().unwrap_or_else(|| "public".into());
         let row = self
-            .client
+            .client()?
             .query_opt(
                 "SELECT c.oid, c.relkind::text, format('%I.%I', n.nspname, c.relname) \
                  FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
@@ -714,7 +739,7 @@ impl PgSession {
 
     async fn columns(&self, oid: u32) -> AppResult<Vec<PgColumn>> {
         let rows = self
-            .client
+            .client()?
             .query(
                 "SELECT a.attname::text, quote_ident(a.attname), \
                  format_type(a.atttypid, a.atttypmod), a.attnotnull, \
@@ -773,7 +798,7 @@ impl PgSession {
 
     async fn indexes(&self, oid: u32) -> AppResult<Vec<PgIndex>> {
         let rows = self
-            .client
+            .client()?
             .query(
                 "SELECT i.relname::text, ix.indisunique, ix.indisprimary, \
                  pg_get_indexdef(ix.indexrelid), ix.indpred IS NOT NULL, \
@@ -818,7 +843,7 @@ impl PgSession {
 
     async fn foreign_keys(&self, oid: u32) -> AppResult<Vec<ForeignKeyInfo>> {
         let rows = self
-            .client
+            .client()?
             .query(
                 &format!(
                     "SELECT con.conname::text, \
@@ -856,7 +881,7 @@ impl PgSession {
         let oid = rel.oid;
         if rel.relkind == "v" || rel.relkind == "m" {
             let row = self
-                .client
+                .client()?
                 .query_one("SELECT pg_get_viewdef($1::oid, true)", &[&oid])
                 .await
                 .map_err(map_err)?;
@@ -891,7 +916,7 @@ impl PgSession {
             })
             .collect();
         let constraints = self
-            .client
+            .client()?
             .query(
                 &format!(
                     "SELECT quote_ident(con.conname), pg_get_constraintdef(con.oid, true) \
@@ -915,7 +940,7 @@ impl PgSession {
         let mut ddl = format!("CREATE TABLE {} (\n{}\n)", rel.qualified, lines.join(",\n"));
         if rel.relkind == "p" {
             let row = self
-                .client
+                .client()?
                 .query_one("SELECT pg_get_partkeydef($1::oid)", &[&oid])
                 .await
                 .map_err(map_err)?;
@@ -930,7 +955,7 @@ impl PgSession {
             }
         }
         let table_comment = self
-            .client
+            .client()?
             .query_one(
                 "SELECT quote_literal(obj_description($1::oid, 'pg_class'))",
                 &[&oid],
@@ -965,9 +990,8 @@ impl SessionBase for PgSession {
 
     async fn list_schemas(&self) -> AppResult<Vec<String>> {
         let _gate = self.gate.read().await;
-        self.check()?;
         let rows = self
-            .client
+            .client()?
             .query(
                 "SELECT nspname::text FROM pg_namespace \
                  WHERE nspname NOT IN ('pg_catalog', 'information_schema') \
@@ -982,10 +1006,9 @@ impl SessionBase for PgSession {
 
     async fn list_objects(&self, schema: Option<&str>) -> AppResult<Vec<DbObject>> {
         let _gate = self.gate.read().await;
-        self.check()?;
         let schema = schema.unwrap_or("public").to_string();
         let rows = self
-            .client
+            .client()?
             .query(
                 "SELECT c.relname::text, c.relkind::text FROM pg_class c \
                  JOIN pg_namespace n ON n.oid = c.relnamespace \
@@ -1015,16 +1038,15 @@ impl SessionBase for PgSession {
 
     async fn count_rows(&self, obj: &ObjectRef, exact_threshold: u64) -> AppResult<RowCount> {
         let _gate = self.gate.read().await;
-        self.check()?;
         let q = qualified(Dialect::Postgres, obj);
         let row = self
-            .client
+            .client()?
             .query_opt(
                 "SELECT c.reltuples::float8 FROM pg_class c WHERE c.oid = $1::text::regclass",
                 &[&q],
             )
             .await
-            .map_err(map_err)?;
+            .map_err(|e| map_missing(e, obj))?;
         if let Some(row) = row {
             let est: f64 = row.get(0);
             // reltuples is -1 when the table was never analyzed: unknown, count exactly.
@@ -1033,16 +1055,16 @@ impl SessionBase for PgSession {
             }
         }
         let row = self
-            .client
+            .client()?
             .query_one(&format!("SELECT COUNT(*) FROM {q}"), &[])
             .await
-            .map_err(map_err)?;
+            .map_err(|e| map_missing(e, obj))?;
         let n: i64 = row.get(0);
         Ok(RowCount::Exact(n.max(0) as u64))
     }
 
     fn is_lost(&self) -> bool {
-        self.lost.load(Ordering::SeqCst) || self.client.is_closed()
+        self.client().is_err()
     }
 
     fn canceller(&self) -> Arc<dyn Canceller> {
@@ -1054,16 +1076,23 @@ impl SessionBase for PgSession {
     }
 
     async fn close(&self) -> AppResult<()> {
-        self.drop_connection();
+        self.lost.store(true, Ordering::SeqCst);
+        // Without our handle the connection sends Terminate once the calls in flight end.
+        drop(self.client.lock().ok().and_then(|mut slot| slot.take()));
+        let task = self.conn_task.lock().ok().and_then(|mut g| g.take());
+        if let Some(mut task) = task
+            && tokio::time::timeout(CLOSE_GRACE, &mut task).await.is_err()
+        {
+            task.abort();
+        }
         Ok(())
     }
 
     async fn catalog(&self, schema: Option<&str>) -> AppResult<Catalog> {
-        self.check()?;
         let schema = schema.unwrap_or("public").to_string();
         // One query; LEFT JOIN keeps column-less tables. Ordered by attnum = definition order.
         let rows = self
-            .client
+            .client()?
             .query(
                 "SELECT c.relname::text, c.relkind::text, a.attname::text, \
                  format_type(a.atttypid, a.atttypmod)::text \
@@ -1095,9 +1124,8 @@ impl SessionBase for PgSession {
     }
 
     async fn list_databases(&self) -> AppResult<Vec<String>> {
-        self.check()?;
         let rows = self
-            .client
+            .client()?
             .query(
                 "SELECT datname::text FROM pg_database \
                  WHERE NOT datistemplate AND datallowconn ORDER BY datname",
@@ -1126,30 +1154,30 @@ impl Session for PgSession {
     async fn apply(&self, stmts: &[Statement], expect_one: &[bool]) -> AppResult<ApplyOutcome> {
         dml::check_apply_args(stmts, expect_one)?;
         let _gate = self.gate.write().await;
-        self.check()?;
+        let client = self.client()?;
         // The bound ends with the transaction (SET LOCAL).
         let begin = format!(
             "BEGIN; SET LOCAL lock_timeout = '{}s'",
             dml::apply_lock_timeout_secs()
         );
-        if let Err(e) = self.client.batch_execute(&begin).await {
+        if let Err(e) = client.batch_execute(&begin).await {
             let err = self.map_live_err(e);
-            self.rollback().await;
+            self.rollback(&client).await;
             return Err(err);
         }
         let mut affected = Vec::with_capacity(stmts.len());
         for (i, stmt) in stmts.iter().enumerate() {
-            let result = self.apply_one(stmt).await;
+            let result = self.apply_one(&client, stmt).await;
             if let Err(halt) = dml::record(i, expect_one[i], result, &mut affected) {
-                self.rollback().await;
+                self.rollback(&client).await;
                 return halt.into_result();
             }
         }
-        match self.client.batch_execute("COMMIT").await {
+        match client.batch_execute("COMMIT").await {
             Ok(()) => Ok(dml::applied(affected)),
             Err(e) => {
                 let err = self.map_live_err(e);
-                self.rollback().await;
+                self.rollback(&client).await;
                 dml::commit_failed(affected, err)
             }
         }
@@ -1220,10 +1248,9 @@ impl Session for PgSession {
     }
 
     async fn list_routines(&self, schema: Option<&str>) -> AppResult<Vec<DbRoutine>> {
-        self.check()?;
         let schema = schema.map(String::from);
         let rows = self
-            .client
+            .client()?
             .query(
                 "SELECT DISTINCT n.nspname::text, p.proname::text, p.prokind::text \
                  FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace \
