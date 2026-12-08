@@ -79,6 +79,17 @@ test("a wrong password shows the error on the first step and retries the same fi
   expect(await screen.findByRole("list", { name: "Connections to import" })).toBeInTheDocument();
 });
 
+test("the export password is in no attribute of the markup (#372)", async () => {
+  const user = userEvent.setup();
+  vi.mocked(ipc.importTablePlusPreview).mockResolvedValueOnce(preview);
+  const { container } = render(<ImportDialog onClose={vi.fn()} />);
+  await user.type(screen.getByLabelText("Export password"), "fixture-pass");
+  expect(screen.getByLabelText("Export password")).toHaveAttribute("type", "password");
+  expect(container.innerHTML).not.toContain("fixture-pass");
+  await user.click(screen.getByRole("button", { name: "Choose file…" }));
+  expect(ipc.importTablePlusPreview).toHaveBeenCalledWith("fixture-pass", false);
+});
+
 test("Choose another file opens the picker again and a cancelled picker changes nothing", async () => {
   const user = userEvent.setup();
   vi.mocked(ipc.importTablePlusPreview)

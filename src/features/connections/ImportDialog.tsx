@@ -4,6 +4,7 @@ import * as ipc from "../../lib/ipc";
 import { strings } from "../../lib/strings";
 import type { AppError, ImportItem, ImportPreview, ImportWarning } from "../../lib/types";
 import { useConnections } from "../../stores/connections";
+import { SecretInput } from "./SecretInput";
 
 interface Props {
   onClose: () => void;
@@ -183,13 +184,11 @@ export function ImportDialog({ onClose }: Props) {
         {state.step === "password" && (
           <label className="flex flex-col gap-1">
             <span className="text-muted">{strings.import.password}</span>
-            <input
+            <SecretInput
               autoFocus
-              type="password"
-              autoComplete="off"
               aria-label={strings.import.password}
               value={password}
-              onChange={(e) => setPassword(e.target.value)}
+              onValueChange={setPassword}
               className="w-full rounded-sm border border-border bg-bg px-2 py-1 outline-none focus-visible:focus-ring"
             />
             <span className="text-xs text-muted">{strings.import.passwordHint}</span>

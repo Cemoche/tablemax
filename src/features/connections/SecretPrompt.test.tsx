@@ -30,6 +30,21 @@ test("submits the typed secret and shows the error", async () => {
   expect(onSubmit).toHaveBeenCalledWith("pp");
 });
 
+test("the typed secret is in no attribute of the markup (#372)", async () => {
+  const user = userEvent.setup();
+  const onSubmit = vi.fn();
+  const { container } = render(
+    <SecretPrompt kind="password" connectionName="Prod" onSubmit={onSubmit} onCancel={vi.fn()} />,
+  );
+  const field = screen.getByLabelText("Password");
+  await user.type(field, "hunter2");
+  expect(field).toHaveAttribute("type", "password");
+  expect(field).toHaveAttribute("autocomplete", "off");
+  expect(container.innerHTML).not.toContain("hunter2");
+  await user.keyboard("{Enter}");
+  expect(onSubmit).toHaveBeenCalledWith("hunter2");
+});
+
 test("Escape cancels", () => {
   const onCancel = vi.fn();
   render(<SecretPrompt kind="password" connectionName="Prod" onSubmit={vi.fn()} onCancel={onCancel} />);

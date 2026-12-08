@@ -43,6 +43,7 @@ import {
   rowClass,
 } from "./formStyles";
 import { SafetySection } from "./SafetySection";
+import { SecretInput } from "./SecretInput";
 import { SshSection } from "./SshSection";
 import { SslSection } from "./SslSection";
 import { UrlImportDialog } from "./UrlImportDialog";
@@ -524,14 +525,12 @@ export function ConnectionForm({
               </label>
               <div className="flex min-w-0 items-center gap-2">
                 {cfg.passwordMode === "keyring" && (
-                  <input
+                  <SecretInput
                     id="cf-password"
-                    type="password"
                     className={fieldClass}
-                    autoComplete="off"
                     value={password}
                     placeholder={isExisting ? strings.form.passwordStored : ""}
-                    onChange={(e) => setPassword(e.target.value)}
+                    onValueChange={setPassword}
                   />
                 )}
                 <select
