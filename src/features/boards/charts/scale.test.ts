@@ -128,8 +128,11 @@ test("time_ticks_pick_a_readable_step", () => {
 });
 
 const savedTz = process.env.TZ;
+const onWindows = process.platform === "win32";
 afterEach(() => {
-  process.env.TZ = savedTz;
+  // Assigning undefined would store the string "undefined".
+  if (savedTz === undefined) delete process.env.TZ;
+  else process.env.TZ = savedTz;
 });
 
 test("naive_times_are_not_shifted", () => {
@@ -138,7 +141,9 @@ test("naive_times_are_not_shifted", () => {
   const written = Date.UTC(2026, 11, 8, 14, 0, 0);
   for (const zone of ["America/Los_Angeles", "Asia/Tokyo", "UTC"]) {
     process.env.TZ = zone;
-    if (zone !== "UTC") expect(new Date(written).getHours(), `${zone} applies`).not.toBe(14);
+    // The zone really changes (Node applies TZ at run time on Linux and macOS; Windows keeps
+    // the runner's zone, where the labels below still hold).
+    if (zone !== "UTC" && !onWindows) expect(new Date(written).getHours(), `${zone} applies`).not.toBe(14);
     const labels = timeScale([written, written + 2 * HOUR], [0, 600]).ticks.map((t) => t.label);
     expect(labels[0], zone).toBe("14:00");
     expect(formatTime(written), zone).toBe("2026-12-08 14:00:00");
@@ -148,7 +153,9 @@ test("naive_times_are_not_shifted", () => {
   // show the machine's local time, as the user reads a clock.
   process.env.TZ = "Asia/Tokyo";
   const instant = Date.UTC(2026, 11, 8, 5, 0, 0); // 14:00 in Tokyo
-  expect(timeScale([wallClock(instant), wallClock(instant + 2 * HOUR)], [0, 600]).ticks[0].label).toBe("14:00");
+  const label = timeScale([wallClock(instant), wallClock(instant + 2 * HOUR)], [0, 600]).ticks[0].label;
+  expect(label).toBe(`${String(new Date(instant).getHours()).padStart(2, "0")}:00`);
+  if (!onWindows) expect(label).toBe("14:00");
 });
 
 test("bands_split_the_range_in_order", () => {
