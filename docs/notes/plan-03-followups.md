@@ -101,12 +101,10 @@ out; lines it resolved in part keep only what is still open.
 
 ## Deferred (Task 2)
 
-- MySQL filtered path takes ~5 round trips (merge `DEALLOCATE` and the variable clear);
-  a `KILL` in the middle of the cleanup may leave session variables set.
-- `ILIKE` on MySQL `_bin` collations is case-sensitive.
-- The any-column filter does not see PG `bytea[]` as binary.
-- PG simple-query path maps errors with `map_err`, not `map_live_err` (lost-connection
-  classification).
+- Resolved by #45: the MySQL filtered path clears its variables and statement in one round
+  trip, after a pending `KILL` settled; `ILIKE` lowers both sides on MySQL (`_bin`
+  collations); the any-column filter skips PG `bytea[]` (an array of a domain over `bytea`
+  is still searched); the PG simple-query path maps errors with `map_live_err`.
 
 ## Deferred (Task 3)
 
@@ -157,7 +155,6 @@ out; lines it resolved in part keep only what is still open.
 
 - Apply is not disabled while changes are pending (it refuses with the message instead).
 - No test for a filter surviving a tab switch.
-- `ILIKE` typed in the quick bar is accepted on MySQL / SQLite: hint `LIKE` instead.
 
 ## Deferred (Task 7)
 
@@ -185,4 +182,8 @@ out; lines it resolved in part keep only what is still open.
 - Focus is not restored to the grid after Alt+1; the `contentEditable` guard of the
   shortcuts is untested in jsdom.
 - Known behaviour: a high `exact_count_threshold` setting makes filtered counts scan up to
-  that many rows; they hold the browse connection until done and have no user-facing cancel.
+  that many rows on the browse connection. Since #45 a count still running after 0.5 s shows
+  a Stop button in the footer (`table_count_cancel`), and a tab stops its count when its
+  filters change or it closes; a stopped count shows "at least" the rows paged so far. The
+  cancel reaches whatever runs on the browse connection at that moment (a page sent just
+  before the count may be the one interrupted; Reload fixes it).
