@@ -161,8 +161,9 @@ passed.
 (`gh release view "v<version>"`):
 
 - **"release not found"** (the publish job never ran, for instance because a Linux or
-  Windows build or smoke test failed, or `gh` removed its draft): nothing is public. File the problem as an issue (`/new-issue`, type bug, with the log excerpt), fix it
-  through the normal flow, and once the fix is on `main`, ask the user before moving the tag:
+  Windows build or smoke test failed, or `gh` removed its draft): nothing is public. File
+  the problem as an issue (`/new-issue`, type bug, with the log excerpt), fix it through the
+  normal flow, and once the fix is on `main`, ask the user before moving the tag:
   ```bash
   git push origin --delete "v<version>" && git tag -d "v<version>"
   ```
