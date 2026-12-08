@@ -706,6 +706,33 @@ conflit avec un raccourci courant du bureau GNOME (Ctrl+Alt+flèches) est évit�
 > all des colonnes, Edit / Reconnect du popover de connexion, Clear de l'historique, Undo
 > des changements en attente, Refresh de la structure, boutons des dialogues).
 
+> Amendement 2026-12-08 (#155, finitions de la grille) :
+> - **Tri au clavier** : les en-têtes de Glide ne prennent pas le focus ; le menu de cellule
+>   (clic droit, touche Menu ou Shift+F10) a un groupe « Sort » sur la colonne de la cellule :
+>   Ascending, Descending, et Remove sort quand la table est triée sur cette colonne.
+> - **Dispositions de colonnes** (largeurs, ordre, colonnes masquées) gardées d'une session à
+>   l'autre, par table (connexion, base, schéma, table), dans le `localStorage` de la machine
+>   (`tablemax.columnLayouts`, écrit 400 ms après le dernier changement et à la fermeture ;
+>   au plus 300 tables, les moins récemment changées oubliées ; une valeur illisible compte
+>   pour rien). « Reset layout » dans le popover Columns oublie celle de la table.
+> - **DEFAULT sur une ligne existante** : `SET colonne = DEFAULT` sur PostgreSQL et
+>   MySQL / MariaDB ; SQLite n'en a pas dans un UPDATE : l'expression par défaut de la colonne
+>   telle que le schéma la garde, entre parenthèses (sur ses propres lignes si elle contient
+>   un commentaire `--`), sinon NULL. Proposé dans « Set value » quand la colonne a un défaut
+>   ou accepte NULL (une ligne nouvelle le propose toujours) ; jamais sur une colonne générée.
+> - **Menu de cellule des résultats** d'un onglet SQL (lecture seule) : Quick Look, Copy rows,
+>   Copy rows as (TSV, CSV, CSV + header, JSON, Markdown, SQL INSERT dans une table nommée
+>   `table_name`, à remplacer : un résultat n'a pas de table), Copy selected cells ; même
+>   avis de copie (valeurs coupées) au-dessus de la grille.
+> - **Popover de page** : une limite choisie là vaut pour l'onglet ; « Reset limit to N »
+>   (N = réglage de taille de page, seulement quand l'onglet a sa propre limite) y revient,
+>   depuis l'offset saisi, et l'onglet suit de nouveau le réglage.
+> - **Filtre appliqué** : en plus de la teinte (≈ 1,2:1 sur la barre), une barre de 3 px au
+>   bord gauche de la ligne, en `--accent-control` (≥ 3:1 sur la teinte et sur la barre).
+> - **Compteur des modifications** de la barre d'outils : une capsule `--accent-strong` à côté
+>   de l'icône de Commit, dans le bouton (qui s'élargit), 11 px, au lieu d'une pastille de
+>   10 px sur son coin.
+
 ### 5.5 Précisions (relecture du 2026-10-19)
 - **Palettes** : l'action existante `palette.all` (aujourd'hui Ctrl+K) devient Open Anything et
   passe à **Ctrl+P** (garde son identifiant, donc les réassignations des utilisateurs) : objets
