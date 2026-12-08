@@ -255,7 +255,8 @@ test("prod_title_kept: no environment banner, the pill badge and the window titl
   vi.mocked(ipc.windowSetTitle).mockResolvedValue(undefined);
   render(<App />);
   await screen.findByRole("tab", { name: "users" });
-  expect(ipc.windowSetTitle).toHaveBeenLastCalledWith("TableMax — Prod PG [PROD]");
+  // The title is set in an effect, which may run after the tab shows (#58: red on a loaded CI).
+  await waitFor(() => expect(ipc.windowSetTitle).toHaveBeenLastCalledWith("TableMax — Prod PG [PROD]"));
   const header = screen.getByRole("banner");
   expect(within(header).getByText(strings.statusPill.tags.prod)).toBeInTheDocument();
   // The old banner is gone.
