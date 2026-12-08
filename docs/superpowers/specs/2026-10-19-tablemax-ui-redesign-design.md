@@ -810,6 +810,14 @@ conflit avec un raccourci courant du bureau GNOME (Ctrl+Alt+flèches) est évit�
 > Reload) ; `grid.setValue` passe par l'`activateCell` de Glide et reste soumis à la règle.
 > `DataGrid.test.tsx` compare `GRID_KEYS` aux raccourcis de Glide 6.0.3 et la liste du keydown.
 
+> Amendement 2026-12-08 (#44) : un saut de clé étrangère vers une seule ligne la sélectionne
+> (le panneau de détail ouvert la montre) ; Back et Forward ne sélectionnent rien. Une clé dont
+> la valeur ne peut pas être retrouvée (binaire, texte coupé, `json` PostgreSQL) n'a pas de
+> lien : le menu de cellule montre « Open referenced row » désactivé avec la raison. Un onglet
+> de table filtré montre un entonnoir à côté de son titre, les filtres dans son info-bulle et
+> dans son nom accessible. Les entrées de copie disent quand les lignes copiées portent des
+> changements en attente (la copie montre ce qui est affiché).
+
 ## 6. Laissé au constructeur
 - Le jeu d'icônes libre (style traits fins, licence compatible GPL, livré dans le bundle) et le
   dessin de nos icônes d'objets.
