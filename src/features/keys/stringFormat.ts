@@ -11,6 +11,11 @@ export const PREVIEW_BYTES = 1024 * 1024;
 export const WHOLE_BYTES = 16 * 1024 * 1024;
 /** The hex view draws 16 bytes a line in the page: it stops here (4,096 lines). */
 export const HEX_VIEW_BYTES = 64 * 1024;
+/**
+ * JSON is looked for, and indented, up to this size only: parsing and re-indenting run on
+ * the main thread, and megabytes of them would freeze the window. A longer value is text.
+ */
+export const JSON_VIEW_BYTES = PREVIEW_BYTES;
 /** The bytes of the grid's binary preview (value.rs BYTES_PREVIEW). */
 export const HEX_PREVIEW_BYTES = 64;
 
@@ -115,9 +120,12 @@ export function asText(bytes: Uint8Array): string {
 /**
  * `text` indented when it is a JSON object or array (numbers, key order and string contents
  * as written: `prettyJson`); null for anything else, a JSON scalar included (a counter
- * "42" reads as text, like the cells of the collections).
+ * "42" reads as text, like the cells of the collections), and for a text over
+ * JSON_VIEW_BYTES, which is not even parsed.
  */
 export function asJson(text: string): string | null {
+  // A character is at least one byte: a longer text is over the limit whatever it holds.
+  if (text.length > JSON_VIEW_BYTES) return null;
   const start = text.trimStart()[0];
   if (start !== "{" && start !== "[") return null;
   try {
@@ -132,7 +140,7 @@ export function asJson(text: string): string | null {
 export function detectFormat(bytes: Uint8Array): StringFormat {
   const text = utf8Text(bytes);
   if (text === null) return "hex";
-  return asJson(text) === null ? "text" : "json";
+  return bytes.length > JSON_VIEW_BYTES || asJson(text) === null ? "text" : "json";
 }
 
 /** `bytes` in lower-case hex, no separator: the grid's binary preview (`hexPreview`). */
@@ -187,6 +195,35 @@ export function quoteArg(key: string): string {
     else out += unit;
   }
   return out + '"';
+}
+
+/**
+ * Characters that draw nothing, or reorder what is drawn around them: format controls
+ * (bidi overrides and isolates, marks, zero-width characters, the BOM, soft hyphen), the C1
+ * controls, line and paragraph separators, and every space but the ASCII one.
+ */
+const UNSEEN = /[\p{Cf}\p{Cc}\p{Zl}\p{Zp}\u00a0\u1680\u2000-\u200a\u202f\u205f\u3000]/gu;
+const utf8Encoder = new TextEncoder();
+
+/**
+ * An escaped key as it is DRAWN: the characters of `UNSEEN` are written as their UTF-8
+ * bytes (`\xe2\x80\xae` for U+202E), so a name cannot hide a character nor be reordered on
+ * screen, and two keys that differ by one never look the same. Still the key's exact bytes
+ * (the backend reads `\xHH` back to them, and so does `redis-cli` between quotes); the key
+ * itself, as sent and copied, is never changed.
+ */
+export function visibleKey(name: string): string {
+  return name.replace(UNSEEN, (ch) => {
+    let out = "";
+    for (const b of utf8Encoder.encode(ch)) out += "\\x" + hex2(b);
+    return out;
+  });
+}
+
+/** `visibleKey` cut to `max` characters (`cutEscaped`); only the start of a huge name is read. */
+export function shownKey(name: string, max: number): string {
+  // Past `max` nothing is kept: the few characters more only tell the cut that there is more.
+  return cutEscaped(visibleKey(name.length > max ? name.slice(0, max + 8) : name), max);
 }
 
 /**

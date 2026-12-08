@@ -4,7 +4,15 @@ import { strings } from "../../lib/strings";
 import { TIP_ATTR, TIP_KEY_ATTR, TIP_OVERFLOW_ATTR } from "../../lib/tooltip";
 import type { KeyInfo } from "../../lib/types";
 import { DEFAULT_SETTINGS, useSettings } from "../../stores/settings";
-import { EXPIRY_RELOAD_MIN_MS, KEY_NAME_SHOWN, KeyHeader, formatTtl, ttlOf } from "./KeyHeader";
+import {
+  EXPIRY_RELOAD_MAX_MS,
+  EXPIRY_RELOAD_MIN_MS,
+  KEY_NAME_SHOWN,
+  KeyHeader,
+  expiryReloadFloor,
+  formatTtl,
+  ttlOf,
+} from "./KeyHeader";
 
 const h = strings.keyTab.header;
 const T0 = new Date("2026-12-08T10:00:00Z").getTime();
@@ -224,4 +232,51 @@ test("the countdown is not a live region: a screen reader is not told every seco
   expect(live.every((el) => !el.textContent?.includes("30s"))).toBe(true);
   advance(1000);
   expect(fact(h.ttl)).toBe("29s");
+});
+
+test("expiry_floor: the reload at the end of a TTL waits for the floor it is given (1, 2, 4… up to 60 s)", () => {
+  expect([0, 1, 2, 3, 5, 6, 7, 50].map(expiryReloadFloor)).toEqual([1000, 2000, 4000, 8000, 32_000, 60_000, 60_000, 60_000]);
+  expect(expiryReloadFloor(1e9)).toBe(EXPIRY_RELOAD_MAX_MS);
+  // A key renewed again and again with a short TTL: nothing before the floor, once at it.
+  const { onExpired } = mount({ ttlMs: 400 }, { expiryFloorMs: 8000 });
+  expect(fact(h.ttl)).toBe("1s");
+  advance(400);
+  expect(fact(h.ttl)).toBe(h.expired);
+  advance(7599);
+  expect(onExpired).not.toHaveBeenCalled();
+  advance(1);
+  expect(onExpired).toHaveBeenCalledTimes(1);
+  expect(vi.getTimerCount()).toBe(0);
+  // A long TTL is not delayed by a floor shorter than it.
+  const long = mount({ ttlMs: 10_000 }, { expiryFloorMs: 2000 });
+  advance(9999);
+  expect(long.onExpired).not.toHaveBeenCalled();
+  advance(1);
+  expect(long.onExpired).toHaveBeenCalledTimes(1);
+});
+
+test("bidi_and_invisible_characters_are_drawn_as_bytes: a name cannot be reordered or hide a character", () => {
+  vi.useRealTimers();
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+  const spoofed = "invoice\u202efdp.exe";
+  const first = mount({ kind: "str\u200bing", encoding: "raw\u2066" }, { name: spoofed });
+  const heading = screen.getByRole("heading", { level: 2 });
+  expect(heading.textContent).toBe("invoice\\xe2\\x80\\xaefdp.exe");
+  expect(heading.getAttribute(TIP_ATTR)).toBe("invoice\\xe2\\x80\\xaefdp.exe");
+  expect(fact(h.type)).toBe("str\\xe2\\x80\\x8bing");
+  expect(fact(h.encoding)).toBe("raw\\xe2\\x81\\xa6");
+  expect(first.container.textContent).not.toMatch(/[\u202a-\u202e\u2066-\u2069\u200b-\u200f]/);
+  // Copy gives the key itself, not its drawing.
+  fireEvent.click(screen.getByRole("button", { name: h.copyName }));
+  expect(writeText).toHaveBeenCalledWith(spoofed);
+  first.unmount();
+  // Keys that differ only by such a character do not read the same.
+  const drawn = ["cart:1", "cart\u200b:1", "cart\u2066:1", "cart\u200e:1", "cart\u00a0:1"].map((name) => {
+    const view = mount({}, { name });
+    const text = screen.getByRole("heading", { level: 2 }).textContent;
+    view.unmount();
+    return text;
+  });
+  expect(new Set(drawn).size).toBe(drawn.length);
 });

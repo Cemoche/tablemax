@@ -245,7 +245,7 @@ test("the TTL running out reads the key again once; a key gone then shows Key no
   unmount();
 });
 
-test("a key the server keeps reporting with no time left is asked about once a second at most, and never after the tab closed", async () => {
+test("a key the server keeps reporting with no time left is asked about less and less often, and never after the tab closed", async () => {
   vi.useFakeTimers();
   vi.mocked(ipc.keyInfo).mockResolvedValue(info({ ttlMs: 0, kind: "hash" }));
   const { unmount } = mount();
@@ -254,9 +254,16 @@ test("a key the server keeps reporting with no time left is asked about once a s
     await act(async () => vi.advanceTimersByTime(1000));
     await flush();
   }
+  // Asked again 1, 2 then 4 seconds apart: four reads in ten seconds, not ten.
+  expect(vi.mocked(ipc.keyInfo).mock.calls.length).toBe(4);
+  // And about once a minute after that: ten minutes stay a handful of reads.
+  for (let i = 0; i < 590; i++) {
+    await act(async () => vi.advanceTimersByTime(1000));
+  }
+  await flush();
   const calls = vi.mocked(ipc.keyInfo).mock.calls.length;
-  expect(calls).toBeGreaterThan(1);
-  expect(calls).toBeLessThanOrEqual(11);
+  expect(calls).toBeGreaterThan(4);
+  expect(calls).toBeLessThanOrEqual(16);
   unmount();
   expect(vi.getTimerCount()).toBe(0);
   await act(async () => vi.advanceTimersByTime(60_000));
@@ -347,4 +354,58 @@ test("key_tabs_come_back_from_the_session_byte_for_byte (a key tab is a table ta
   expect(back?.workspaces[0].tabs.map((t) => (t.kind === "table" ? t.object : null))).toEqual(LOOKALIKES);
   // Nothing of a value or of the header is saved: the key's name and database only.
   expect(Object.keys(back?.workspaces[0].tabs[0] ?? {}).sort()).toEqual(["kind", "object", "preview"]);
+});
+
+test("renewed_ttl_reads_the_header_only: a key whose TTL keeps being renewed never has its value read again, and backs off", async () => {
+  // Only what the countdown uses: CodeMirror keeps its real frames.
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+  // An application renews the key every few hundred milliseconds: each read finds 400 ms left.
+  vi.mocked(ipc.keyInfo).mockImplementation(async () => info({ ttlMs: 400, length: 3_000_000 }));
+  const part = "a".repeat(1024);
+  vi.mocked(ipc.keyStringValue).mockImplementation(async (_w, _o, full) =>
+    full ? value(part + part) : { len: 3_000_000, base64: btoa(part), truncated: true },
+  );
+  const wholeReads = () => vi.mocked(ipc.keyStringValue).mock.calls.filter((c) => c[2]).length;
+  const partReads = () => vi.mocked(ipc.keyStringValue).mock.calls.filter((c) => !c[2]).length;
+  mount();
+  await flush();
+  await flush();
+  // The user loads the whole value once.
+  fireEvent.click(screen.getByRole("button", { name: k.viewer.loadWhole }));
+  await flush();
+  expect([partReads(), wholeReads()]).toEqual([1, 1]);
+  // One minute of the key being renewed.
+  for (let i = 0; i < 240; i++) {
+    await act(async () => vi.advanceTimersByTime(250));
+  }
+  await flush();
+  // The header was asked about at 1, 3, 7, 15 and 31 s; the value not once more.
+  expect(vi.mocked(ipc.keyInfo).mock.calls.length).toBe(6);
+  expect([partReads(), wholeReads()]).toEqual([1, 1]);
+  expect(header()).toBeInTheDocument();
+  // Refresh is the user's: it reads the value again (the whole of it, as shown) and the
+  // waits start over at one second.
+  fireEvent.click(refreshButton());
+  await flush();
+  await flush();
+  expect(vi.mocked(ipc.keyInfo).mock.calls.length).toBe(7);
+  expect([partReads(), wholeReads()]).toEqual([1, 2]);
+  await act(async () => vi.advanceTimersByTime(1000));
+  await flush();
+  expect(vi.mocked(ipc.keyInfo).mock.calls.length).toBe(8);
+  expect(wholeReads()).toBe(2);
+  // So is tab.reload.
+  act(() => useChrome.getState().requestReload("t1"));
+  await flush();
+  await flush();
+  expect(wholeReads()).toBe(3);
+});
+
+test("a key that is gone draws its name with invisible characters as bytes", async () => {
+  vi.mocked(ipc.keyInfo).mockRejectedValue({ kind: "notFound", message: "no such key" });
+  const { container } = mount({ schema: "db3", name: "session\u202e:1\u200b" });
+  expect(await screen.findByText(k.notFound)).toBeInTheDocument();
+  expect(screen.getByText("session\\xe2\\x80\\xae:1\\xe2\\x80\\x8b")).toBeInTheDocument();
+  expect(container.textContent).not.toMatch(/[\u202a-\u202e\u2066-\u2069\u200b-\u200f]/);
+  expect(ipc.keyInfo).toHaveBeenCalledWith("w1", { schema: "db3", name: "session\u202e:1\u200b" });
 });

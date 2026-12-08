@@ -816,6 +816,7 @@ export const strings = {
       hexPartial: (shown: string) => `The hex view shows the first ${shown}.`,
       notUtf8: "Not valid UTF-8: the bytes that are not text are written \\xHH.",
       notJson: "Not a JSON object or array: shown as text.",
+      jsonTooLarge: (max: string) => `JSON is read and indented up to ${max} only: shown as text.`,
     },
     delete: {
       title: "Delete this key?",

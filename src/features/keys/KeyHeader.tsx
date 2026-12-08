@@ -7,7 +7,7 @@ import { strings } from "../../lib/strings";
 import { tip, tipIfCut } from "../../lib/tooltip";
 import type { KeyInfo } from "../../lib/types";
 import { usePaneFocused } from "../workspace/paneContext";
-import { cutEscaped } from "./stringFormat";
+import { shownKey } from "./stringFormat";
 
 const h = strings.keyTab.header;
 
@@ -19,10 +19,18 @@ export const KEY_NAME_SHOWN = 1024;
 const WORD_SHOWN = 64;
 
 /**
- * The reload at the end of a TTL never comes sooner than this after the info it follows: a
- * key the server still reports with no time left is asked about once a second at most.
+ * The reload at the end of a TTL never comes sooner than this after the info it follows. A
+ * key still there after such a reload (an application keeps renewing its TTL, or the server
+ * reports it with no time left) doubles the wait each time, up to the maximum: the tab asks
+ * 1, 2, 4… then 60 seconds apart at most, never in a loop. A Refresh starts over.
  */
 export const EXPIRY_RELOAD_MIN_MS = 1000;
+export const EXPIRY_RELOAD_MAX_MS = 60_000;
+
+/** The wait before the next end-of-TTL reload, after `reloads` of them in a row found the key still there. */
+export function expiryReloadFloor(reloads: number): number {
+  return Math.min(EXPIRY_RELOAD_MAX_MS, EXPIRY_RELOAD_MIN_MS * 2 ** Math.min(Math.max(0, reloads), 16));
+}
 
 export type Ttl = { t: "none" } | { t: "gone" } | { t: "ms"; ms: number };
 
@@ -46,9 +54,15 @@ export function formatTtl(seconds: number): string {
 /**
  * The seconds left of a TTL received at `loadedAt` (null without expiry), counted here
  * second by second from the clock, so a late timer never drifts. One timer at a time, gone
- * with the component. `onExpired` runs once when the time is up (see EXPIRY_RELOAD_MIN_MS).
+ * with the component. `onExpired` runs once when the time is up, and not before `floorMs`
+ * after `loadedAt` (see EXPIRY_RELOAD_MIN_MS).
  */
-function useTtlCountdown(ttlMs: number | null, loadedAt: number, onExpired: () => void): number | null {
+function useTtlCountdown(
+  ttlMs: number | null,
+  loadedAt: number,
+  floorMs: number,
+  onExpired: () => void,
+): number | null {
   const ttl = ttlOf(ttlMs);
   const deadline = ttl.t === "ms" ? loadedAt + ttl.ms : null;
   const [now, setNow] = useState(() => Date.now());
@@ -56,7 +70,7 @@ function useTtlCountdown(ttlMs: number | null, loadedAt: number, onExpired: () =
   onExpiredRef.current = onExpired;
   useEffect(() => {
     if (deadline === null) return;
-    const reloadAt = Math.max(deadline, loadedAt + EXPIRY_RELOAD_MIN_MS);
+    const reloadAt = Math.max(deadline, loadedAt + Math.max(EXPIRY_RELOAD_MIN_MS, floorMs));
     let timer: ReturnType<typeof setTimeout> | undefined;
     const tick = () => {
       const t = Date.now();
@@ -73,7 +87,7 @@ function useTtlCountdown(ttlMs: number | null, loadedAt: number, onExpired: () =
     };
     tick();
     return () => clearTimeout(timer);
-  }, [deadline, loadedAt]);
+  }, [deadline, loadedAt, floorMs]);
   return deadline === null ? null : Math.max(0, Math.ceil((deadline - now) / 1000));
 }
 
@@ -90,17 +104,28 @@ interface Props {
   refreshing: boolean;
   onRefresh: () => void;
   onDelete: () => void;
-  /** The TTL ran out: the key is probably gone, the tab asks the server. */
+  /** The TTL ran out: the key is probably gone, the tab asks the server (its header only). */
   onExpired: () => void;
+  /** The least wait before `onExpired` after `loadedAt` (`expiryReloadFloor`); default one second. */
+  expiryFloorMs?: number;
 }
 
 /**
  * The header of a key tab: name (copy), type, live TTL, size, encoding, memory, Refresh
  * and Delete…. A region named "Key details"; every server text is a text node, cut to a
- * bounded length.
+ * bounded length, its invisible and reordering characters written as bytes (`shownKey`).
  */
-export function KeyHeader({ name, info, loadedAt, refreshing, onRefresh, onDelete, onExpired }: Props) {
-  const seconds = useTtlCountdown(info.ttlMs, loadedAt, onExpired);
+export function KeyHeader({
+  name,
+  info,
+  loadedAt,
+  refreshing,
+  onRefresh,
+  onDelete,
+  onExpired,
+  expiryFloorMs = EXPIRY_RELOAD_MIN_MS,
+}: Props) {
+  const seconds = useTtlCountdown(info.ttlMs, loadedAt, expiryFloorMs, onExpired);
   // tab.reload (the toolbar's) reloads the active tab of the focused pane: in the other pane
   // of a split the key is not this button's, so it is not shown there.
   const paneFocused = usePaneFocused();
@@ -118,15 +143,15 @@ export function KeyHeader({ name, info, loadedAt, refreshing, onRefresh, onDelet
   // The note belongs to the key it was copied from.
   useEffect(() => setCopy("idle"), [name]);
 
-  const shown = cutEscaped(name, KEY_NAME_SHOWN);
+  const shown = shownKey(name, KEY_NAME_SHOWN);
   const facts: { label: string; value: string }[] = [
-    { label: h.type, value: cutEscaped(info.kind, WORD_SHOWN) },
+    { label: h.type, value: shownKey(info.kind, WORD_SHOWN) },
     { label: h.ttl, value: seconds === null ? h.noExpiry : seconds === 0 ? h.expired : formatTtl(seconds) },
   ];
   if (info.length !== null) {
     facts.push({ label: h.size, value: info.kind === "string" ? strings.keyTab.bytes(info.length) : h.elements(info.length) });
   }
-  if (info.encoding !== null) facts.push({ label: h.encoding, value: cutEscaped(info.encoding, WORD_SHOWN) });
+  if (info.encoding !== null) facts.push({ label: h.encoding, value: shownKey(info.encoding, WORD_SHOWN) });
   if (info.memoryBytes !== null) facts.push({ label: h.memory, value: strings.keyTab.bytes(info.memoryBytes) });
 
   return (

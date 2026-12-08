@@ -9,16 +9,21 @@ import { useChrome, useOnRequest } from "../../stores/chrome";
 import { useWorkspaces } from "../../stores/workspaces";
 import { focusActiveTab } from "../workspace/focusActiveTab";
 import { KeyDeleteDialog } from "./KeyDeleteDialog";
-import { KeyHeader, ttlOf } from "./KeyHeader";
+import { KeyHeader, expiryReloadFloor, ttlOf } from "./KeyHeader";
 import { StringViewer } from "./StringViewer";
-import { cutEscaped } from "./stringFormat";
+import { shownKey } from "./stringFormat";
 
 const k = strings.keyTab;
 
 type Load =
   | { s: "loading" }
-  /** `at`: when the info arrived (the TTL counts from there); `version`: bumped by each load, the value follows. */
-  | { s: "ready"; info: KeyInfo; at: number; version: number }
+  /**
+   * `at`: when the info arrived (the TTL counts from there). `version`: bumped by a load the
+   * user asked for (opening, Refresh, `tab.reload`), the value is read again with it; the
+   * reload at the end of a TTL keeps it. `expiryReloads`: how many of those in a row found the
+   * key still there (each doubles the wait before the next, `expiryReloadFloor`).
+   */
+  | { s: "ready"; info: KeyInfo; at: number; version: number; expiryReloads: number }
   | { s: "notFound" }
   | { s: "failed"; message: string };
 
@@ -38,6 +43,10 @@ interface Props {
  * collections come with Task 10). A key that is gone (expired, deleted, a restored tab)
  * shows "Key not found" and Refresh; nothing is retried on its own.
  *
+ * When a TTL runs out the header alone is read again, never the value (megabytes once the
+ * whole value was loaded): a key whose TTL an application keeps renewing would otherwise
+ * make the tab read it for ever. Such a key is asked about 1, 2, 4… up to 60 seconds apart.
+ *
  * Requests carry an id: the answer of an older request, of another key or of a closed tab
  * is dropped. The reads of the browser have no cancel on the server (spec R19: they are
  * bounded), so dropping the answer is the whole cancellation. The tab binds no key itself:
@@ -47,12 +56,15 @@ export function KeyTab({ workspaceId, tabId, object }: Props) {
   const key = JSON.stringify([workspaceId, object.schema, object.name]);
   const [state, setState] = useState<{ key: string; load: Load }>({ key, load: { s: "loading" } });
   const [refreshing, setRefreshing] = useState(true);
-  const [tick, setTick] = useState(0);
+  /** A reload: the user's (Refresh, `tab.reload`), or the one at the end of a TTL. */
+  const [request, setRequest] = useState<{ n: number; why: "user" | "expiry" }>({ n: 0, why: "user" });
   const [deleting, setDeleting] = useState(false);
   const seq = useRef(0);
   const versions = useRef(0);
   const target = useRef({ workspaceId, object });
   target.current = { workspaceId, object };
+  const shownState = useRef(state);
+  shownState.current = state;
   const workspace = useWorkspaces((s) => s.workspaces.find((w) => w.id === workspaceId));
   const root = useRef<HTMLDivElement>(null);
   /** The focus was in the tab's content before the last render replaced it. */
@@ -70,13 +82,21 @@ export function KeyTab({ workspaceId, tabId, object }: Props) {
       setState({ key, load });
     };
     ipc.keyInfo(at.workspaceId, at.object).then(
-      (info) =>
+      (info) => {
         // PTTL's -2 through the wire: the key is gone.
-        settle(
-          ttlOf(info.ttlMs).t === "gone"
-            ? { s: "notFound" }
-            : { s: "ready", info, at: Date.now(), version: ++versions.current },
-        ),
+        if (ttlOf(info.ttlMs).t === "gone") return settle({ s: "notFound" });
+        // The end of a TTL of the key on screen: the header only. The value keeps its version
+        // (it is not read again) and the next such reload waits longer.
+        const before = shownState.current.key === key ? shownState.current.load : null;
+        const quiet = request.why === "expiry" && before?.s === "ready" ? before : null;
+        settle({
+          s: "ready",
+          info,
+          at: Date.now(),
+          version: quiet ? quiet.version : ++versions.current,
+          expiryReloads: quiet ? quiet.expiryReloads + 1 : 0,
+        });
+      },
       (e: unknown) => {
         const err = toAppError(e);
         settle(err.kind === "notFound" ? { s: "notFound" } : { s: "failed", message: err.message });
@@ -85,9 +105,10 @@ export function KeyTab({ workspaceId, tabId, object }: Props) {
     return () => {
       seq.current++;
     };
-  }, [key, tick]);
+  }, [key, request]);
 
-  const reload = useCallback(() => setTick((n) => n + 1), []);
+  const reload = useCallback(() => setRequest((r) => ({ n: r.n + 1, why: "user" })), []);
+  const reloadAtExpiry = useCallback(() => setRequest((r) => ({ n: r.n + 1, why: "expiry" })), []);
   // The toolbar's Reload and Alt+R (tab.reload) ask through the chrome store, as for a table tab.
   useOnRequest(useChrome((s) => s.reloads[tabId] ?? 0), reload);
 
@@ -130,7 +151,7 @@ export function KeyTab({ workspaceId, tabId, object }: Props) {
           <p role="status" className="font-semibold">
             {k.notFound}
           </p>
-          <p className="max-w-full truncate font-mono text-text-2">{cutEscaped(object.name, 256)}</p>
+          <p className="max-w-full truncate font-mono text-text-2">{shownKey(object.name, 256)}</p>
           <p className="text-text-2">{k.notFoundHint}</p>
           {refresh}
         </div>
@@ -152,7 +173,8 @@ export function KeyTab({ workspaceId, tabId, object }: Props) {
             refreshing={refreshing}
             onRefresh={reload}
             onDelete={() => setDeleting(true)}
-            onExpired={reload}
+            onExpired={reloadAtExpiry}
+            expiryFloorMs={expiryReloadFloor(load.expiryReloads)}
           />
           <div className="min-h-0 flex-1">
             {load.info.kind === "string" ? (

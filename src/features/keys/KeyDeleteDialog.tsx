@@ -10,7 +10,7 @@ import { useModalFocus } from "../../lib/useModalFocus";
 import { type Workspace, useWorkspaces } from "../../stores/workspaces";
 import { tagDotClass } from "../chrome/swatch";
 import { useLiveEnv } from "../workspace/useLiveEnv";
-import { cutEscaped, quoteArg } from "./stringFormat";
+import { quoteArg, shownKey, visibleKey } from "./stringFormat";
 
 const d = strings.keyTab.delete;
 
@@ -99,10 +99,13 @@ export function KeyDeleteDialog({ workspace, object, onDone, onCancel }: Props) 
     );
   };
 
-  const shown = cutEscaped(object.name, DELETE_NAME_SHOWN);
-  const cut = shown !== object.name;
+  // As drawn: a character that hides or reorders text is written as its bytes (`visibleKey`),
+  // which the command keeps byte for byte ("\xe2\x80\xae" between quotes is that character).
+  const whole = object.name.length > DELETE_NAME_SHOWN ? null : visibleKey(object.name);
+  const cut = whole === null || whole.length > DELETE_NAME_SHOWN;
+  const shown = shownKey(object.name, DELETE_NAME_SHOWN);
   // The command of a cut name is cut too, never quoted from half a name.
-  const command = d.unlink(cut ? shown : quoteArg(object.name));
+  const command = d.unlink(cut || whole === null ? shown : quoteArg(whole));
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-bg/70">
       <div

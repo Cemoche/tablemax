@@ -183,7 +183,7 @@ test("lookalike_keys_are_other_keys: only the tab of these exact bytes closes, i
   vi.mocked(ipc.keyDelete).mockResolvedValue(true);
   // The same word composed and decomposed, a byte and the text of its escape, another database.
   const composed = { schema: "db3", name: "café" };
-  const decomposed = { schema: "db3", name: "café" };
+  const decomposed = { schema: "db3", name: "cafe\u0301" };
   const escapeText = { schema: "db3", name: "caf\\\\xc3\\\\xa9" };
   const otherDb = { schema: "db4", name: "café" };
   const workspace = ws({
@@ -193,10 +193,10 @@ test("lookalike_keys_are_other_keys: only the tab of these exact bytes closes, i
     split: { direction: "right", ratio: 0.5, focused: 0, otherActiveTabId: "d" },
   });
   const { onDone } = mount(workspace, decomposed);
-  expect(screen.getByLabelText(d.key).textContent).toBe("café");
+  expect(screen.getByLabelText(d.key).textContent).toBe("cafe\u0301");
   fireEvent.click(confirmButton());
   await waitFor(() => expect(onDone).toHaveBeenCalled());
-  expect(vi.mocked(ipc.keyDelete).mock.calls[0][1]).toEqual({ schema: "db3", name: "café" });
+  expect(vi.mocked(ipc.keyDelete).mock.calls[0][1]).toEqual({ schema: "db3", name: "cafe\u0301" });
   expect(vi.mocked(ipc.keyDelete).mock.calls[0][1].name).not.toBe(composed.name);
   expect(tabIds()).toEqual(["a", "c", "d"]);
 });
@@ -211,4 +211,23 @@ test("a key name of megabytes is cut in the dialog and said to be; the whole key
   fireEvent.click(confirmButton());
   await waitFor(() => expect(tabIds()).toEqual([]));
   expect(vi.mocked(ipc.keyDelete).mock.calls[0][1].name).toBe(name);
+});
+
+test("bidi_and_invisible_characters_are_drawn_as_bytes in the key and the command; the key deleted is the tab's", async () => {
+  vi.mocked(ipc.keyDelete).mockResolvedValue(true);
+  const spoofed = { schema: "db3", name: "invoice\u202efdp.exe" };
+  const plain = { schema: "db3", name: "invoicefdp.exe" };
+  const first = mount(ws({ tabs: [keyTab("t1", plain)] }), plain);
+  const plainKey = screen.getByLabelText(d.key).textContent;
+  const plainCommand = command();
+  first.unmount();
+  mount(ws({ tabs: [keyTab("t1", spoofed), keyTab("t2", plain)] }), spoofed);
+  expect(screen.getByLabelText(d.key).textContent).toBe("invoice\\xe2\\x80\\xaefdp.exe");
+  expect(command()).toBe('UNLINK "invoice\\xe2\\x80\\xaefdp.exe"');
+  expect(screen.getByLabelText(d.key).textContent).not.toBe(plainKey);
+  expect(command()).not.toBe(plainCommand);
+  expect(screen.getByRole("dialog").textContent).not.toMatch(/[\u202a-\u202e\u2066-\u2069\u200b-\u200f]/);
+  fireEvent.click(confirmButton());
+  await waitFor(() => expect(tabIds()).toEqual(["t2"]));
+  expect(vi.mocked(ipc.keyDelete).mock.calls[0][1]).toEqual(spoofed);
 });

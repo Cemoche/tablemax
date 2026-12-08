@@ -9,9 +9,20 @@ import { TIP_ATTR } from "../../lib/tooltip";
 import type { ObjectRef, StringValue } from "../../lib/types";
 import { DEFAULT_SETTINGS, useSettings } from "../../stores/settings";
 import { StringViewer } from "./StringViewer";
-import { HEX_VIEW_BYTES, PREVIEW_BYTES, WHOLE_BYTES } from "./stringFormat";
+import { HEX_VIEW_BYTES, JSON_VIEW_BYTES, PREVIEW_BYTES, WHOLE_BYTES } from "./stringFormat";
 
 vi.mock("../../lib/ipc");
+/** The lengths of the texts given to prettyJson (the real one still runs). */
+const indented = vi.hoisted(() => ({ lengths: [] as number[] }));
+vi.mock("../grid/prettyJson", async (original) => {
+  const real = await original<typeof import("../grid/prettyJson")>();
+  return {
+    prettyJson: (raw: string) => {
+      indented.lengths.push(raw.length);
+      return real.prettyJson(raw);
+    },
+  };
+});
 // CodeMirror measures text ranges, which jsdom does not lay out.
 if (!Range.prototype.getClientRects) {
   Range.prototype.getClientRects = () => [] as unknown as DOMRectList;
@@ -63,6 +74,7 @@ const notes = () => screen.getByRole("status").textContent ?? "";
 
 beforeEach(() => {
   vi.resetAllMocks();
+  indented.lengths = [];
   useSettings.setState({ settings: DEFAULT_SETTINGS, confirmed: DEFAULT_SETTINGS });
 });
 
@@ -288,4 +300,58 @@ test("a failed load is an alert with Retry; a failed whole load keeps the part s
   expect(editorText()).toBe("part");
   // The button is back: the whole value can be asked for again.
   expect(screen.getByRole("button", { name: v.loadWhole })).not.toHaveAttribute("aria-disabled");
+});
+
+test(
+  "big_json_is_not_parsed: a 16 MiB JSON value loaded whole opens on Text with a note and never reaches JSON.parse or prettyJson",
+  { timeout: 120_000 },
+  async () => {
+    // A valid JSON array of exactly 16 MiB: fifteen strings of a mebibyte, a line each (few
+    // lines: jsdom lays nothing out, so the editor would draw millions of them).
+    const line = '"' + "a".repeat(PREVIEW_BYTES - 4) + '",\n';
+    const json = "[\n" + line.repeat(15) + '"end"]';
+    const text = json + " ".repeat(WHOLE_BYTES - json.length);
+    expect(text).toHaveLength(WHOLE_BYTES);
+    const whole = reply(raw(text));
+    const first = reply(raw(text.slice(0, PREVIEW_BYTES)), { len: WHOLE_BYTES, truncated: true });
+    vi.mocked(ipc.keyStringValue).mockImplementation((_w, _o, full) => Promise.resolve(full ? whole : first));
+    const parse = vi.spyOn(JSON, "parse");
+    try {
+      mount();
+      fireEvent.click(await screen.findByRole("button", { name: v.loadWhole }));
+      await waitFor(() => expect(screen.queryByRole("button", { name: v.loadWhole })).toBeNull(), { timeout: 60_000 });
+      expect(selected()).toBe(v.format.text);
+      expect(notes()).toContain(v.jsonTooLarge(size(JSON_VIEW_BYTES)));
+      const editor = EditorView.findFromDOM(screen.getByRole("textbox", { name: v.value }));
+      expect(editor?.state.doc.length).toBe(WHOLE_BYTES);
+      // Asked for as JSON: the same text and the same note, still nothing parsed.
+      fireEvent.click(formatTab("json"));
+      expect(notes()).toContain(v.jsonTooLarge(size(JSON_VIEW_BYTES)));
+      expect(notes()).not.toContain(v.notJson);
+      expect(indented.lengths).toEqual([]);
+      expect(parse.mock.calls.filter((c) => String(c[0]).length > JSON_VIEW_BYTES)).toEqual([]);
+    } finally {
+      parse.mockRestore();
+    }
+  },
+);
+
+test("JSON up to the limit is still indented; just over it, it is text with the note", async () => {
+  const fits = '{"a":[' + "1,".repeat(1000) + "1]}";
+  vi.mocked(ipc.keyStringValue).mockResolvedValue(reply(utf8(fits)));
+  const { show } = mount();
+  await waitFor(() => expect(selected()).toBe(v.format.json));
+  expect(indented.lengths).toEqual([fits.length]);
+  // One byte over the limit, loaded whole (not a first part).
+  const over = "[" + " ".repeat(JSON_VIEW_BYTES - 2) + "1]";
+  expect(over).toHaveLength(JSON_VIEW_BYTES + 1);
+  indented.lengths = [];
+  vi.mocked(ipc.keyStringValue).mockImplementation((_w, _o, full) =>
+    Promise.resolve(full ? reply(raw(over)) : reply(raw(over.slice(0, PREVIEW_BYTES)), { len: over.length, truncated: true })),
+  );
+  show({ schema: "db3", name: "over" });
+  fireEvent.click(await screen.findByRole("button", { name: v.loadWhole }));
+  await waitFor(() => expect(notes()).toContain(v.jsonTooLarge(size(JSON_VIEW_BYTES))));
+  expect(selected()).toBe(v.format.text);
+  expect(indented.lengths).toEqual([]);
 });

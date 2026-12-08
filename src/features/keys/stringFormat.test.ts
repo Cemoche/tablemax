@@ -1,5 +1,6 @@
-import { expect, test } from "vitest";
+import { expect, test, vi } from "vitest";
 import {
+  JSON_VIEW_BYTES,
   asJson,
   asText,
   completeUtf8,
@@ -10,7 +11,9 @@ import {
   hexDump,
   hexOf,
   quoteArg,
+  shownKey,
   utf8Text,
+  visibleKey,
 } from "./stringFormat";
 
 const bytes = (...b: number[]) => new Uint8Array(b);
@@ -59,7 +62,7 @@ test("as_json indents without changing a value: big numbers, key order and dupli
 test("escapes_invalid_utf8: text as is when it is UTF-8, else the reversible escaped form", () => {
   expect(asText(utf8("a:b é\n\tline"))).toBe("a:b é\n\tline");
   // A leading BOM is part of the value.
-  expect(asText(bytes(0xef, 0xbb, 0xbf, 0x61))).toBe("﻿a");
+  expect(asText(bytes(0xef, 0xbb, 0xbf, 0x61))).toBe("\ufeffa");
   // Not UTF-8: the same form as a key (driver/redis/key.rs `escape_examples`).
   expect(asText(bytes(0xff))).toBe("\\xff");
   expect(asText(bytes(0x61, 0xc3))).toBe("a\\xc3");
@@ -132,7 +135,7 @@ test("quote_arg_cases: bare when redis-cli reads it as one word, else double quo
   // The text of an escape (a backslash, then x41) is not the byte 0x41.
   expect(quoteArg("\\\\x41")).toBe('"\\\\x41"');
   // A no-break space or a line separator never passes for a bare word.
-  expect(quoteArg("a b")).toBe('"a b"');
+  expect(quoteArg("a\u00a0b")).toBe('"a\u00a0b"');
 });
 
 test("cut_escaped never cuts inside an escape sequence or a surrogate pair", () => {
@@ -144,4 +147,61 @@ test("cut_escaped never cuts inside an escape sequence or a surrogate pair", () 
   expect(cutEscaped("abc\\\\de", 4)).toBe("abc…");
   expect(cutEscaped("ab😀cd", 3)).toBe("ab…");
   expect(cutEscaped("ab😀cd", 4)).toBe("ab😀…");
+});
+
+test("json_is_capped: over the limit a text is not parsed at all, and the value opens as text", () => {
+  const big = "[" + "1,".repeat(JSON_VIEW_BYTES / 2) + "1]";
+  expect(big.length).toBeGreaterThan(JSON_VIEW_BYTES);
+  const parse = vi.spyOn(JSON, "parse");
+  try {
+    expect(asJson(big)).toBeNull();
+    expect(detectFormat(new TextEncoder().encode(big))).toBe("text");
+    expect(parse).not.toHaveBeenCalled();
+    // At the limit it still is JSON.
+    const fits = "[" + " ".repeat(JSON_VIEW_BYTES - 3) + "1]";
+    expect(fits).toHaveLength(JSON_VIEW_BYTES);
+    expect(asJson(fits)).toBe("[\n  1\n]");
+  } finally {
+    parse.mockRestore();
+  }
+});
+
+test("visible_key: characters that hide or reorder text are drawn as their bytes; the rest is untouched", () => {
+  // Bidi override, isolates and marks.
+  expect(visibleKey("user\u202etxt.exe")).toBe("user\\xe2\\x80\\xaetxt.exe");
+  expect(visibleKey("\u2066a\u2067b\u2068c\u2069")).toBe("\\xe2\\x81\\xa6a\\xe2\\x81\\xa7b\\xe2\\x81\\xa8c\\xe2\\x81\\xa9");
+  expect(visibleKey("a\u200eb\u200fc")).toBe("a\\xe2\\x80\\x8eb\\xe2\\x80\\x8fc");
+  // Zero-width characters, the BOM, soft hyphen, a C1 control, separators, spaces that are not the space.
+  expect(visibleKey("a\u200bb")).toBe("a\\xe2\\x80\\x8bb");
+  expect(visibleKey("\ufeffa")).toBe("\\xef\\xbb\\xbfa");
+  expect(visibleKey("a\u00adb")).toBe("a\\xc2\\xadb");
+  expect(visibleKey("a\u0085b")).toBe("a\\xc2\\x85b");
+  expect(visibleKey("a\u2028b\u2029")).toBe("a\\xe2\\x80\\xa8b\\xe2\\x80\\xa9");
+  expect(visibleKey("a\u00a0b\u3000")).toBe("a\\xc2\\xa0b\\xe3\\x80\\x80");
+  // Ordinary text, escapes already there and an ASCII space stay as they are.
+  for (const plain of ["shop:cart:42", "café ✓ 😀 日本", "a b", "\\x00\\xff:a\\\\b", ""]) {
+    expect(visibleKey(plain)).toBe(plain);
+  }
+  // Two keys that differ only by such a character never read the same; neither keeps it raw.
+  for (const hidden of ["\u202e", "\u2066", "\u2069", "\u200e", "\u200f", "\u200b", "\u200d", "\u00a0", "\u2060"]) {
+    const a = visibleKey(`pay${hidden}ments`);
+    expect(a).not.toBe(visibleKey("payments"));
+    expect(a.includes(hidden)).toBe(false);
+  }
+  // Not the same as a key holding the text of those escapes (its backslashes are doubled).
+  expect(visibleKey("a\\\\xe2\\\\x80\\\\xaeb")).not.toBe(visibleKey("a\u202eb"));
+  // The drawn form is still the key: redis-cli reads it back to the same bytes.
+  expect(quoteArg(visibleKey("a\u202eb"))).toBe('"a\\xe2\\x80\\xaeb"');
+});
+
+test("shown_key cuts the drawn form, reading only the start of a huge name", () => {
+  expect(shownKey("a\u202eb", 100)).toBe("a\\xe2\\x80\\xaeb");
+  // 12 characters of escape for one character: the cut counts what is drawn, whole escapes only.
+  expect(shownKey("ab\u202ecd", 8)).toBe("ab\\xe2…");
+  expect(shownKey("ab\u202ecd", 14)).toBe("ab\\xe2\\x80\\xae…");
+  const huge = "k:" + "\u202e".repeat(2_000_000);
+  const shown = shownKey(huge, 1024);
+  expect(shown.length).toBeLessThanOrEqual(1025);
+  expect(shown.endsWith("…")).toBe(true);
+  expect(shown.includes("\u202e")).toBe(false);
 });

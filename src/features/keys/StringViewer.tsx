@@ -15,6 +15,7 @@ import { cellContent } from "../grid/cellContent";
 import {
   HEX_PREVIEW_BYTES,
   HEX_VIEW_BYTES,
+  JSON_VIEW_BYTES,
   PREVIEW_BYTES,
   type StringFormat,
   WHOLE_BYTES,
@@ -39,26 +40,39 @@ interface Loaded {
   truncated: boolean;
   /** Loaded with `full` (up to WHOLE_BYTES). */
   whole: boolean;
+  /** The request that brought it: each loaded value gets an editor of its own. */
+  stamp: number;
 }
 
 /**
  * The bytes of a reply, cut to what was asked (the first MiB, or 16 MiB with `full`)
  * whatever the reply holds: nothing beyond that limit is decoded, kept or drawn.
  */
-function loaded(reply: StringValue, full: boolean): Loaded {
+function loaded(reply: StringValue, full: boolean, stamp: number): Loaded {
   const cap = full ? WHOLE_BYTES : PREVIEW_BYTES;
   const bytes = decodeBase64(reply.base64, cap);
   const cut = reply.base64.length > Math.ceil(cap / 3) * 4;
   const len = Math.max(Number.isFinite(reply.len) ? reply.len : 0, bytes.length);
-  return { bytes, len, truncated: reply.truncated || cut || len > bytes.length, whole: full };
+  return { bytes, len, truncated: reply.truncated || cut || len > bytes.length, whole: full, stamp };
 }
 
-/** How a value reads: as UTF-8 text (null: it is not), as an indented JSON object or array (null: it is not). */
-function analyse(value: Loaded): { text: string | null; json: string | null; auto: StringFormat } {
+/**
+ * How a value reads: as UTF-8 text (null: it is not), as an indented JSON object or array
+ * (null: it is not, or `large`: it is over JSON_VIEW_BYTES and was not parsed at all).
+ */
+function analyse(value: Loaded): { text: string | null; json: string | null; large: boolean; auto: StringFormat } {
   // The first part of a longer value may end inside a character: that is not binary.
   const text = utf8Text(value.truncated ? completeUtf8(value.bytes) : value.bytes);
-  const json = text === null || value.truncated ? null : asJson(text);
-  return { text, json, auto: json !== null ? "json" : text !== null ? "text" : "hex" };
+  // Parsing and indenting megabytes would freeze the window: over the limit a value is text.
+  const large = value.bytes.length > JSON_VIEW_BYTES;
+  const json = text === null || value.truncated || large ? null : asJson(text);
+  return { text, json, large, auto: json !== null ? "json" : text !== null ? "text" : "hex" };
+}
+
+/** Does the text start like a JSON object or array? Its first characters only: nothing is parsed. */
+function looksLikeJson(text: string | null): boolean {
+  const start = text?.slice(0, 64).trimStart()[0];
+  return start === "{" || start === "[";
 }
 
 type State =
@@ -110,7 +124,10 @@ interface Props {
   workspaceId: string;
   /** The key: `{ schema: "db3", name: <escaped key> }`. */
   object: ObjectRef;
-  /** Bumped by the tab's Refresh: the value is read again (as much of it as was shown). */
+  /**
+   * Bumped by the tab's Refresh and `tab.reload` only: the value is read again (as much of
+   * it as was shown). The reload at the end of a TTL does not bump it.
+   */
   version: number;
 }
 
@@ -143,7 +160,7 @@ export function StringViewer({ workspaceId, object, version }: Props) {
         if (mine !== seq.current) return;
         setBusy(null);
         try {
-          const value = loaded(reply, full);
+          const value = loaded(reply, full, mine);
           if (full) wholeOf.current = key;
           setState({ key, s: "ready", value });
         } catch {
@@ -218,7 +235,12 @@ export function StringViewer({ workspaceId, object, version }: Props) {
     notes.push(cellContent({ t: "bytes", v: { len: value.len, hexPreview: preview } }).display);
   }
   if (binary && format !== "hex") notes.push(v.notUtf8);
-  if (format === "json" && view.json === null && !binary) notes.push(v.notJson);
+  // Over the JSON limit: said on the JSON view, and on the Text view such a value opens in
+  // when it starts like JSON (nothing was parsed to know more).
+  const jsonSkipped = view.large && !binary && !value.truncated;
+  if (jsonSkipped && (format === "json" || (format === "text" && looksLikeJson(view.text)))) {
+    notes.push(v.jsonTooLarge(size(JSON_VIEW_BYTES)));
+  } else if (format === "json" && view.json === null && !binary) notes.push(v.notJson);
   if (format === "hex" && value.bytes.length > HEX_VIEW_BYTES) notes.push(v.hexPartial(size(HEX_VIEW_BYTES)));
   const canLoadWhole = value.truncated && !value.whole && value.len <= WHOLE_BYTES;
 
@@ -283,7 +305,8 @@ export function StringViewer({ workspaceId, object, version }: Props) {
             {body}
           </pre>
         ) : (
-          <ReadOnlyText text={body} label={v.value} />
+          // A new editor for each value and view, rather than megabytes replaced in a live one.
+          <ReadOnlyText key={`${value.stamp}:${format}`} text={body} label={v.value} />
         )}
       </div>
     </div>
