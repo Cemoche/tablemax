@@ -1,5 +1,5 @@
 import { strings } from "./strings";
-import type { Filter, FilterCombine, FilterOp } from "./types";
+import type { Dialect, Filter, FilterCombine, FilterOp } from "./types";
 
 // Quick-filter grammar (case-insensitive keywords):
 //   input := cond (AND cond)*            (empty/blank input = no filters)
@@ -306,7 +306,8 @@ export function parseQuickFilter(
 export type RawReading =
   | { kind: "bound"; filters: Filter[] }
   | { kind: "sql"; filters: Filter[] }
-  | { kind: "error"; message: string };
+  /** `label`: the short text shown next to the row, when not the default ("needs SQL"). */
+  | { kind: "error"; message: string; label?: string };
 
 /**
  * A "Raw SQL" row of the filter bar (spec §2.3: the quick syntax becomes the Raw SQL mode).
@@ -315,9 +316,15 @@ export type RawReading =
  * conditions must stay together. Under OR such a row is sent as SQL when SQL reads it the
  * same, else it is an error (CONTAINS, `any`, a bare word value: only the quick syntax knows
  * them; a "…" or `…` column, which MySQL may read as text). Anything else is the user's own SQL, sent as typed ("sql": a `raw` filter, between
- * parentheses on the backend). `text` must not be blank.
+ * parentheses on the backend). `text` must not be blank. On MySQL and SQLite (`dialect`), ILIKE is an
+ * error that says to write LIKE: they have no ILIKE (and LIKE already ignores case there).
  */
-export function readRawCondition(text: string, columns: string[], combine: FilterCombine = "and"): RawReading {
+export function readRawCondition(
+  text: string,
+  columns: string[],
+  combine: FilterCombine = "and",
+  dialect?: Dialect,
+): RawReading {
   const sql: RawReading = { kind: "sql", filters: [{ column: null, op: "raw", values: [text] }] };
   let parser: Parser;
   let filters: Filter[];
@@ -329,6 +336,9 @@ export function readRawCondition(text: string, columns: string[], combine: Filte
     throw e;
   }
   if (filters.length === 0) return sql;
+  if (dialect !== undefined && dialect !== "postgres" && filters.some((f) => f.op === "ilike")) {
+    return { kind: "error", message: strings.filters.ilikePostgresOnly, label: strings.filters.rawRead.useLike };
+  }
   if (filters.length === 1 || combine === "and") return { kind: "bound", filters };
   const quickOnly =
     parser.bareWord ||

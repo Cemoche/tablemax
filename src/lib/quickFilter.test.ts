@@ -351,6 +351,27 @@ describe("readRawCondition: how a row is read", () => {
   });
 });
 
+test("ILIKE in a Raw SQL row is PostgreSQL only: MySQL and SQLite get a hint to write LIKE", () => {
+  const columns = ["id", "notes"];
+  const ilike = [{ column: "notes", op: "ilike", values: ["a%"] }];
+  expect(rawConditionFilters("notes ILIKE 'a%'", columns, "and", "postgres")).toEqual(ilike);
+  for (const dialect of ["mySql", "sqlite"] as const) {
+    for (const text of ["notes ILIKE 'a%'", "id = 1 AND notes ilike 'a%'"]) {
+      expect(readRawCondition(text, columns, "and", dialect), `${dialect}: ${text}`).toEqual({
+        kind: "error",
+        message: strings.filters.ilikePostgresOnly,
+        label: strings.filters.rawRead.useLike,
+      });
+    }
+    // LIKE itself is fine everywhere.
+    expect(rawConditionFilters("notes LIKE 'a%'", columns, "and", dialect)).toEqual([
+      { column: "notes", op: "like", values: ["a%"] },
+    ]);
+  }
+  // Without a dialect (no connection known), nothing changes.
+  expect(rawConditionFilters("notes ILIKE 'a%'", columns)).toEqual(ilike);
+});
+
 test("a Raw SQL row the filter syntax cannot even split (an open quote) is SQL as written", () => {
   expect(readRawCondition("note = 'it", ["note"])).toEqual({
     kind: "sql",

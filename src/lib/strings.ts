@@ -663,6 +663,8 @@ export const strings = {
     rawEmpty: "enter an SQL condition",
     rawOrNeedsSql:
       "Under OR, write this row as plain SQL with the database's own quoting (or one condition per row)",
+    /** A Raw SQL row with ILIKE on MySQL / SQLite, which have no ILIKE. */
+    ilikePostgresOnly: "ILIKE is PostgreSQL only: write LIKE, which ignores case here (except under a binary collation)",
     /** How a Raw SQL row is read, shown next to it. */
     rawRead: {
       bound: "filter",
@@ -670,6 +672,8 @@ export const strings = {
       sql: "SQL",
       sqlHint: "Sent to the database as written",
       error: "needs SQL",
+      /** ILIKE on MySQL / SQLite (`ilikePostgresOnly`). */
+      useLike: "use LIKE",
       /** Added to each reading's long text. */
       applyNote: "This is how Apply All reads it; the row's own Apply always joins with AND.",
     },

@@ -1,5 +1,6 @@
 import { expect, test } from "vitest";
 import { ANY_OPS, ARITY } from "../../lib/quickFilter";
+import { strings } from "../../lib/strings";
 import type { Filter } from "../../lib/types";
 import {
   ANY_COLUMN,
@@ -90,6 +91,19 @@ test("raw_sql_mode_uses_quick_syntax: a Raw SQL row in the quick syntax gives bo
   const or = filtersFromDrafts([one, two], { columns, combine: "or" });
   expect(or.byRow[two.id]).toEqual([{ column: null, op: "raw", values: ["status = 'paid' AND total > 5"] }]);
   expect(or.filters).toHaveLength(2);
+});
+
+test("a Raw SQL row with ILIKE is an error on MySQL and SQLite (write LIKE), fine on PostgreSQL", () => {
+  const row = { ...withColumn(newDraft(["note"]), RAW_SQL), values: ["note ILIKE 'a%'"] };
+  const columns = ["note"];
+  expect(filtersFromDrafts([row], { columns, dialect: "postgres" }).filters).toEqual([
+    { column: "note", op: "ilike", values: ["a%"] },
+  ]);
+  for (const dialect of ["mySql", "sqlite"] as const) {
+    const r = filtersFromDrafts([row], { columns, dialect });
+    expect(r.filters).toEqual([]);
+    expect(r.errors[row.id]).toBe(strings.filters.ilikePostgresOnly);
+  }
 });
 
 test("invalid drafts give per-row errors and no filters", () => {
