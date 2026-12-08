@@ -1,8 +1,12 @@
 import { strings } from "../../lib/strings";
+import type { ObjectRef } from "../../lib/types";
 import { type PaneIndex, type Tab, type Workspace, focusedPane, paneMru, paneTabs } from "../../stores/workspaces";
 
 export const tabKindLabel = (t: Tab) => strings.workspace.tabKind[t.kind];
 export const tabSchema = (t: Tab) => (t.kind === "table" ? (t.object.schema ?? "") : "");
+
+/** A table as a message names it: `schema.name`, the name alone without a schema (or SQLite's `main`). */
+export const tableLabel = (o: ObjectRef) => (o.schema && o.schema !== "main" ? `${o.schema}.${o.name}` : o.name);
 
 /**
  * The tabs of `pane` (default: the focused one, where Ctrl+Tab and the palette's Next /

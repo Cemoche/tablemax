@@ -593,8 +593,9 @@ export const strings = {
       back: "Back",
     },
     discardTitle: "Discard pending changes?",
-    discardConfirm: (n: number) =>
-      `Discard ${n.toLocaleString("en-US")} pending ${n === 1 ? "change" : "changes"}?`,
+    /** `table` names the tab's table (split view: two tables may have pending changes). */
+    discardConfirm: (n: number, table?: string | null) =>
+      `Discard ${n.toLocaleString("en-US")} pending ${n === 1 ? "change" : "changes"}${table ? ` to ${table}` : ""}?`,
     discardConfirmWorkspace: (n: number, tabs: number) =>
       `Discard ${n.toLocaleString("en-US")} pending ${n === 1 ? "change" : "changes"} in ${tabs} ${tabs === 1 ? "tab" : "tabs"}?`,
     discardOk: "Discard",
