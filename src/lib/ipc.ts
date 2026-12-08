@@ -423,16 +423,20 @@ export const consoleRun = (
   return invoke<void>("console_run", { sessionId, lines, confirmed, onEvent: channel });
 };
 
-/** Really closes the main window once the session was flushed (Rust held the close back). */
+/**
+ * Really closes this window once its session was flushed (Rust held the close back). Like
+ * the two calls below it acts on the calling window, which Rust takes from Tauri: no label
+ * is sent, so a window cannot act on the close of another one.
+ */
 export const windowCloseConfirmed = () => invoke<void>("window_close_confirmed");
 
 /**
- * Holds the pending close while the user is asked about pending grid changes (the backend's
- * fallback no longer closes the window). False when no close is pending.
+ * Holds this window's pending close while the user is asked about pending grid changes (the
+ * backend's fallback no longer closes the window). False when no close is pending.
  */
 export const windowCloseHold = () => invoke<boolean>("window_close_hold");
 
-/** The user kept the window: the pending close is dropped, the next one asks again. */
+/** The user kept this window: its pending close is dropped, the next one asks again. */
 export const windowCloseCancelled = () => invoke<void>("window_close_cancelled");
 
 // ---- Frameless window (commands.rs): done in Rust so the capabilities stay at core:default ----

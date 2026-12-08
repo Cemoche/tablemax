@@ -304,8 +304,13 @@ export const strings = {
     // Task 4: capsule tab bar.
     back: "Back",
     forward: "Forward",
+    // The split button: a toggle (aria-pressed) that keeps this name; its tooltip says what a
+    // press does (#267).
     split: "Split view",
-    splitSoon: "Split view is not available yet",
+    splitRight: "Split Pane Right",
+    closeSplit: "Close Split Pane",
+    // Said to a screen reader when the layout changes (#267): the choice of a direction is heard.
+    splitAnnounce: { right: "Two panes, side by side", down: "Two panes, stacked", closed: "One pane" },
     // Split view (#17, #266): the two panes' names (first, second) by direction, and their separator.
     paneNames: { right: ["Left pane", "Right pane"], down: ["Top pane", "Bottom pane"] },
     resizePanes: "Resize panes",
@@ -314,6 +319,9 @@ export const strings = {
       newTab: "New tab",
       close: "Close",
       closeOthers: "Close others",
+      // #267: without a split the tab opens a pane on the right; with one it changes pane.
+      splitRight: "Split Right",
+      moveToOtherPane: "Move to Other Pane",
       rename: "Rename…",
       renameLabel: "Tab name",
       renameEmpty: "A tab needs a name",
@@ -1058,6 +1066,12 @@ export const strings = {
       discardChanges: "Discard changes",
       previewChanges: "Preview SQL",
       reloadTab: "Reload tab",
+      // Split view (#267).
+      splitRight: "Split Pane Right",
+      splitDown: "Split Pane Down",
+      closeSplit: "Close Split Pane",
+      focusOtherPane: "Focus Other Pane",
+      moveTabToOtherPane: "Move Tab to Other Pane",
     },
   },
   // Plan 4 Task 8: query history panel (right side of the SQL tab).
@@ -1334,6 +1348,50 @@ export const strings = {
       minutes: (m: number, s: number) => `${m} min ${String(s).padStart(2, "0")} s`,
       hours: (h: number, m: number) => `${h} h ${String(m).padStart(2, "0")} min`,
       days: (d: number, h: number) => `${d} d ${h} h`,
+    },
+  },
+  /** Progress and the transfer center (features/transfer, stores/transfers). Names and paths are data: never put them in a string here. */
+  transfer: {
+    center: "Transfers",
+    centerLabel: (running: number) =>
+      running === 0 ? "Transfers" : `Transfers, ${running} running`,
+    list: "Transfers",
+    /** The badge of running transfers, above 9. */
+    badgeMax: "9+",
+    /** Before the last two parts of a long path. */
+    pathLead: "…/",
+    /** Names the progress bar (a transfer's title is its aria-labelledby). */
+    progressValue: (pct: number, rows: string) => `${pct}%, ${rows}`,
+    kind: { export: "Export", import: "Import" },
+    status: { running: "Running", finished: "Done", failed: "Failed", cancelled: "Cancelled" },
+    cancelling: "Cancelling…",
+    cancelWait: "Cancelling: waiting for the transfer to stop.",
+    cancelFailed: (message: string) => `Could not cancel: ${message}`,
+    rows: (n: number) => `${n.toLocaleString("en-US")} ${n === 1 ? "row" : "rows"}`,
+    line: (n: number) => `Line ${n.toLocaleString("en-US")}`,
+    runInBackground: "Run in Background",
+    cancel: "Cancel",
+    copyPath: "Copy path",
+    copied: "Path copied",
+    copyFailed: "Could not copy the path",
+    close: "Close",
+    dismiss: "Dismiss",
+    notes: "Notes",
+    /** A failed or cancelled export wrote nothing under the chosen name (part files are removed). */
+    noFileExport: "No file was written. A file that already had this name is unchanged.",
+    /** A failed or cancelled import is one transaction: rolled back. */
+    nothingImported: "Nothing was imported: the transaction was rolled back.",
+    announce: {
+      finished: (name: string) => `Transfer finished: ${name}`,
+      cancelled: (name: string) => `Transfer cancelled: ${name}`,
+      failed: (name: string) => `Transfer failed: ${name}`,
+    },
+    sizeUnits: ["B", "KB", "MB", "GB", "TB"],
+    size: (value: string, unit: string) => `${value} ${unit}`,
+    elapsed: {
+      seconds: (s: number) => `${s} s`,
+      minutes: (m: number, s: number) => `${m} min ${String(s).padStart(2, "0")} s`,
+      hours: (h: number, m: number) => `${h} h ${String(m).padStart(2, "0")} min`,
     },
   },
   selectPrompt: "Select a connection or create a new one",

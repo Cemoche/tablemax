@@ -106,9 +106,20 @@ A new command = function in `commands.rs` + entry in `tauri::generate_handler!` 
 - Integration tests run against real servers and read `TABLEMAX_TEST_*`
   (`TABLEMAX_TEST_PG_URLS`, `TABLEMAX_TEST_MYSQL_URLS`, `TABLEMAX_TEST_MONGO_URLS`,
   `TABLEMAX_TEST_MONGO_READER_URL`, `TABLEMAX_TEST_TLS_DIR`, `TABLEMAX_TEST_SSH`,
-  `TABLEMAX_TEST_SSH_DIR`), printed by `scripts/test-dbs.sh env`.
+  `TABLEMAX_TEST_SSH_DIR`; ClickHouse: `TABLEMAX_TEST_CLICKHOUSE_URLS` (HTTP),
+  `TABLEMAX_TEST_CLICKHOUSE_READER_URL` (user with `readonly = 1`),
+  `TABLEMAX_TEST_CLICKHOUSE_TLS_PORT` (HTTPS port of the same host)), printed by
+  `scripts/test-dbs.sh env`.
   They panic with a hint when the variables are missing. Each test loops over every URL
   (the version matrix).
+- SQL Server is on demand: `TABLEMAX_TEST_MSSQL_URLS` and `TABLEMAX_TEST_MSSQL_READER_URL`
+  exist only when the stack was started with `TABLEMAX_TEST_SQLSERVER=1`. Its tests live in
+  `tests/sqlserver_*.rs` and start with
+  `let Some(urls) = common::mssql_urls() else { return };`: without the server they skip
+  with a message (they do not panic), and with `TABLEMAX_TEST_SQLSERVER=1` set a missing
+  URL is a failure. CI runs them in `.github/workflows/sqlserver.yml` (pull requests that
+  touch SQL Server paths), not in the ordinary Backend job. A test that writes creates its
+  own schema `t_<random>` in `tablemax_test` and drops it at the end.
 - Run everything: `pnpm test:rust`. One file, containers already up:
   `eval "$(scripts/test-dbs.sh env)" && cargo test --manifest-path src-tauri/Cargo.toml --test postgres_driver`.
   Unit tests only (no Docker): `cargo test --manifest-path src-tauri/Cargo.toml --lib`.
