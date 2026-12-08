@@ -504,3 +504,124 @@ export function gridKeyAnywhere(id: KeymapActionId, spec: string): boolean {
   const mac = isMac();
   return gridKeyFor(id, spec, mac) || gridKeyFor(id, spec, !mac);
 }
+
+/**
+ * The copy, cut and paste keys (#41). The grid (Glide's clipboard events), the SQL editor and
+ * every text field act on them; an action bound to one cancels the keydown, so the clipboard
+ * event never comes. Refused for every action.
+ */
+export const CLIPBOARD_KEYS: readonly string[] = ["Mod+C", "Mod+X", "Mod+V"];
+
+/** Each spec, then the same with Shift (CodeMirror's moves select with Shift). */
+const andShift = (specs: readonly string[]) =>
+  specs.flatMap((s) => {
+    const parts = s.split("+");
+    parts.splice(-1, 0, "Shift");
+    return [s, parts.join("+")];
+  });
+
+/** CodeMirror's keys in the SQL editor that the grammar names, on every platform. */
+const EDITOR_KEYS_ALL = [
+  // Search: find, find next / previous, select all matches, go to line, select next occurrence.
+  "Mod+F",
+  ...andShift(["F3", "Mod+G"]),
+  "Mod+Shift+L",
+  "Mod+Alt+G",
+  "Mod+D",
+  // History: undo, redo, undo the selection.
+  "Mod+Z",
+  "Mod+Shift+Z",
+  "Mod+U",
+  // Lint panel, next diagnostic.
+  "Mod+Shift+M",
+  "F8",
+  // Move / copy the line, add a cursor above / below.
+  ...andShift(["Alt+ArrowUp", "Alt+ArrowDown"]),
+  "Mod+Alt+ArrowUp",
+  "Mod+Alt+ArrowDown",
+  // Indent the selection, go to the matching bracket.
+  "Mod+Alt+\\",
+  "Mod+Shift+\\",
+  // Select all; delete a word (to the line's start / end on macOS).
+  "Mod+A",
+  "Mod+Backspace",
+  "Mod+Delete",
+  // Move by syntax unit / word (by word / to the line's start or end on macOS), Shift selects.
+  ...andShift(["Alt+ArrowLeft", "Alt+ArrowRight", "Mod+ArrowLeft", "Mod+ArrowRight"]),
+];
+
+/**
+ * The keys of CodeMirror's own keymap in the SQL editor (#41), as the grammar names them, on
+ * macOS and elsewhere (Linux and Windows together): the search, history, lint and default
+ * keymaps, less the keys SqlEditor drops for the app's (spec §5.5: Mod+Enter, Mod+I, Mod+/,
+ * Mod+[ / ], Mod+Shift+K, Ctrl+Space; no fold keys). SqlEditor.keys.test.tsx checks the lists
+ * against the editor's keymap. Plain keys and Shift-only ones are outside the grammar.
+ */
+export const EDITOR_KEYS: { readonly mac: readonly string[]; readonly other: readonly string[] } = {
+  other: [
+    ...EDITOR_KEYS_ALL,
+    "Mod+Y", // redo
+    "Alt+U", // redo the selection
+    "Alt+L", // select the line
+    "Alt+Shift+A", // block comment
+    "Mod+M", // Tab moves the focus
+  ],
+  mac: [
+    ...EDITOR_KEYS_ALL,
+    "Mod+Shift+U",
+    "Ctrl+L",
+    "Alt+Shift+M",
+    ...andShift(["Ctrl+ArrowLeft", "Ctrl+ArrowRight", "Mod+ArrowUp", "Mod+ArrowDown", "Ctrl+ArrowUp", "Ctrl+ArrowDown"]),
+    "Alt+Backspace",
+    "Alt+Delete",
+    // Emacs-style moves and edits (Ctrl+Shift+A is also the block comment).
+    ...andShift(["Ctrl+B", "Ctrl+F", "Ctrl+P", "Ctrl+N", "Ctrl+A", "Ctrl+E"]),
+    ...["Ctrl+D", "Ctrl+H", "Ctrl+K", "Ctrl+Alt+H", "Ctrl+O", "Ctrl+T", "Ctrl+V"],
+  ],
+};
+
+/**
+ * The global and SQL tab actions that ignore the keys typed in a field or the SQL editor
+ * (`skipInEditable`: navigation.ts), in registry order (WorkspaceView.test.tsx checks it): the
+ * editor keeps its keys from them.
+ */
+export const SKIP_IN_EDITOR_ACTIONS: readonly KeymapActionId[] = ["nav.back", "nav.forward"];
+
+/** The scopes whose actions can act while the SQL editor has the focus. */
+const EDITOR_SCOPES: readonly ShortcutScope[] = ["editor", "global", "queryTab"];
+
+/**
+ * Would action `id` on `spec` take a key of CodeMirror's own from the SQL editor (#41)? One of
+ * `EDITOR_KEYS` (this platform's list; Mod = Cmd on macOS, Ctrl elsewhere), for an action that
+ * acts there: the editor's own (its keymap runs before CodeMirror's) and the global and SQL
+ * tab ones (their window listener acts too) but `SKIP_IN_EDITOR_ACTIONS`. False for an invalid
+ * spec.
+ */
+export function editorKeyFor(id: KeymapActionId, spec: string, mac: boolean = isMac()): boolean {
+  const scope = SPECS[id].scope;
+  if (!isValidShortcut(spec) || !EDITOR_SCOPES.includes(scope) || SKIP_IN_EDITOR_ACTIONS.includes(id)) return false;
+  const wanted = combination(spec, mac);
+  return EDITOR_KEYS[mac ? "mac" : "other"].some((k) => combination(k, mac) === wanted);
+}
+
+/** Who keeps a built-in key: the clipboard, a focused data grid, or the SQL editor. */
+export type BuiltinKeyOwner = "clipboard" | "grid" | "editor";
+
+/**
+ * The built-in key `spec` would take from, or lose to, for action `id` on this platform (#41,
+ * #149): a clipboard key (`CLIPBOARD_KEYS`, every action), a grid key (`gridKeyFor`), else an
+ * editor key (`editorKeyFor`). Null when none, or for an invalid spec.
+ */
+export function builtinKeyFor(id: KeymapActionId, spec: string, mac: boolean = isMac()): BuiltinKeyOwner | null {
+  if (!isValidShortcut(spec)) return null;
+  const wanted = combination(spec, mac);
+  if (CLIPBOARD_KEYS.some((k) => combination(k, mac) === wanted)) return "clipboard";
+  if (gridKeyFor(id, spec, mac)) return "grid";
+  return editorKeyFor(id, spec, mac) ? "editor" : null;
+}
+
+/** `builtinKeyFor` on this platform, then the other one, like `conflictAnywhere`. The Settings dialog checks with it. */
+export function builtinKeyAnywhere(id: KeymapActionId, spec: string): BuiltinKeyOwner | null {
+  const mac = isMac();
+  return builtinKeyFor(id, spec, mac) ?? builtinKeyFor(id, spec, !mac);
+}

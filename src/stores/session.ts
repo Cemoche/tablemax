@@ -1,36 +1,119 @@
 /**
- * Session restore: the open workspaces and their tabs survive a restart.
+ * Session restore: the open workspaces and their tabs survive a restart, a table tab with
+ * its grid view (page, sort, filters) and foreign key trail (Back and Forward steps), a SQL
+ * tab with the row limit picked in its limit menu. Column layouts are not part of it.
  *
- * The snapshot holds no secret, no SQL session, no transaction and no connection: a
- * restored workspace comes back `disconnected` and connects when the user activates it
- * (the connect flow asks for the secrets as usual). A session file that cannot be read
- * (invalid JSON, unknown version, bad shape) is ignored, and is not overwritten before
- * the user changes something.
+ * The snapshot holds no secret, no page of rows, no pending grid change, no SQL session,
+ * no transaction and no connection (filter values may hold cell values: following a
+ * foreign key and Quick filter copy them, and a raw filter is free SQL text): a restored
+ * workspace comes back `disconnected` and connects when the user activates it (the
+ * connect flow asks for the secrets as usual). A session file that cannot be read (invalid JSON, unknown version,
+ * bad shape) is ignored, and is not overwritten before the user changes something.
+ * Quitting with pending grid changes asks first (they would be lost).
  */
+import { create } from "zustand";
+import { LIMIT_MAX, LIMIT_MIN } from "../features/grid/usePagedTable";
+import { SETTINGS_BOUNDS } from "../features/settings/bounds";
 import { toAppError } from "../lib/errors";
 import * as ipc from "../lib/ipc";
 import { flushPending } from "../lib/pendingFlush";
 import { onFlushRequested } from "../lib/windowClose";
-import type { Dialect, DriverKind, ObjectRef } from "../lib/types";
+import type { Dialect, DriverKind, Filter, FilterOp, ObjectRef, SortDir } from "../lib/types";
+import { useAutoLimit } from "./autoLimit";
 import { useConnections } from "./connections";
-import { type Tab, type Workspace, useWorkspaces } from "./workspaces";
+import { type GridView, type TrailEntry, useGridViews } from "./gridViews";
+import { usePendingChanges } from "./pendingChanges";
+import {
+  type PaneIndex,
+  type SplitDirection,
+  type Tab,
+  type Workspace,
+  normalizeSplit,
+  paneOf,
+  useWorkspaces,
+} from "./workspaces";
 
-export type SessionTab =
-  /** `title` (optional, Task 4): the name the user gave the tab, when not the table's. */
-  | { kind: "table"; object: ObjectRef; preview: boolean; title?: string }
+/**
+ * A table tab's grid view (#37): what the user chose (page, sort, applied filters and how
+ * they are joined, the page popover's limit and offset) and the page size the tab latched,
+ * so the same rows come back. Filter values are stored as they are: typed by the user (a
+ * raw filter is free SQL text, like a SQL tab's) or copied from a cell (following a
+ * foreign key, Quick filter).
+ */
+export interface SessionGridView {
+  page: number;
+  sort: [string, SortDir] | null;
+  filters: Filter[];
+  /** Absent: AND. */
+  combine?: "or";
+  pageSize?: number;
+  limit?: number;
+  startOffset?: number;
+}
+
+/** A table on a tab's foreign key trail (or ahead of it, for Forward), with its view. */
+export interface SessionTrailEntry {
+  object: ObjectRef;
+  view: SessionGridView;
+}
+
+/** `pane` (optional, split view): 1 for a tab of the second pane of a split workspace. */
+export type SessionTab = (
+  /**
+   * `title` (optional, Task 4): the name the user gave the tab, when not the table's.
+   * `view` / `trail` / `ahead` (optional, #37): its grid view when not the default one,
+   * the tables left by following foreign keys (oldest first) and those Back left, for
+   * Forward (the next one last).
+   */
+  | {
+      kind: "table";
+      object: ObjectRef;
+      preview: boolean;
+      title?: string;
+      view?: SessionGridView;
+      trail?: SessionTrailEntry[];
+      ahead?: SessionTrailEntry[];
+    }
   /**
    * `savedName` (optional, Plan 4 Task 8): the saved query the tab is linked to.
    * `database` (optional, Plan 4 review): the database its SQL session was opened on.
+   * `autoLimit` (optional, #37): the row limit picked in its limit menu (rows, or null for
+   * No limit); absent, it follows the settings.
    * The SQL text is kept as typed: it is the user's own unsaved document, like a file.
    */
-  | { kind: "query"; title: string; sql: string; savedName?: string; database?: string };
+  | {
+      kind: "query";
+      title: string;
+      sql: string;
+      savedName?: string;
+      database?: string;
+      autoLimit?: number | null;
+    }
+) & { pane?: 1 };
+
+/**
+ * The two panes of a split workspace (split view, optional): `focusedPane` is the pane the
+ * user works in, whose active tab is the workspace's `activeTabIndex`; `otherActiveTabIndex`
+ * is the active tab of the other pane.
+ */
+export interface SessionSplit {
+  direction: SplitDirection;
+  ratio: number;
+  focusedPane: PaneIndex;
+  otherActiveTabIndex: number | null;
+}
 
 export interface SessionWorkspace {
   connectionId: string;
   currentSchema: string | null;
   database: string | null;
+  /**
+   * The active tab of the focused pane. A version without the split view ignores `split`
+   * and `pane` and restores every tab in one pane, with this one active.
+   */
   activeTabIndex: number | null;
   tabs: SessionTab[];
+  split?: SessionSplit;
 }
 
 export interface SessionSnapshot {
@@ -42,69 +125,228 @@ export interface SessionSnapshot {
 /** Debounce between the last store change and the write. */
 export const SESSION_SAVE_DELAY_MS = 1000;
 
+/**
+ * After "Discard and quit" the backend holds the close with no fallback: the session write
+ * gets this long, then the window closes anyway.
+ */
+export const QUIT_SAVE_TIMEOUT_MS = 2000;
+
 /** Prefix of the frontend ids of restored workspaces, replaced by the backend id on connect. */
 export const RESTORED_ID_PREFIX = "restored:";
 
-/** The persisted view of the store. Fields are picked one by one: nothing else leaks in. */
-export function snapshot(state: {
-  workspaces: Workspace[];
-  activeWorkspaceId: string | null;
-}): SessionSnapshot {
+/**
+ * `sw` with the panes of `w` (the workspace it was written from, tabs in the same order):
+ * `pane` on the second pane's tabs and the `split`. A workspace that is not split (or whose
+ * split has an empty pane, dropped at restore anyway) is written as before the split view.
+ */
+function withSplit(w: Workspace, sw: SessionWorkspace): SessionWorkspace {
+  const split = w.split;
+  if (!split) return sw;
+  const index = w.tabs.findIndex((t) => t.id === split.otherActiveTabId);
+  return {
+    ...sw,
+    tabs: sw.tabs.map((t, i) => (paneOf(w.tabs[i]) === 1 ? { ...t, pane: 1 } : t)),
+    split: {
+      direction: split.direction,
+      ratio: split.ratio,
+      focusedPane: split.focused,
+      otherActiveTabIndex: index < 0 ? null : index,
+    },
+  };
+}
+
+/** A split workspace as it would come back from the session (an empty pane ends it). */
+const saved = (w: Workspace) => (w.split ? normalizeSplit(w) : w);
+
+/** What the snapshot reads besides the workspaces store (absent: nothing of it). */
+export interface SnapshotSources {
+  /** Grid views, foreign key trails and steps ahead per tab id (gridViews). */
+  views?: Record<string, GridView>;
+  trails?: Record<string, TrailEntry[]>;
+  ahead?: Record<string, TrailEntry[]>;
+  /** Row limits picked per tab id (autoLimit: rows, or null for No limit). */
+  autoLimit?: Record<string, number | null>;
+  /** The saved connections: a workspace of one deleted since is left out. */
+  connectionIds?: ReadonlySet<string>;
+}
+
+const objectRef = (o: ObjectRef): ObjectRef => ({ schema: o.schema, name: o.name });
+
+/** The stored form of a grid view. Fields are picked one by one: nothing else leaks in. */
+function sessionView(v: GridView): SessionGridView {
+  return {
+    page: v.page,
+    sort: v.sort ? [v.sort[0], v.sort[1]] : null,
+    filters: v.filters.map((f) => ({ column: f.column, op: f.op, values: [...f.values] })),
+    ...(v.combine === "or" ? { combine: "or" as const } : {}),
+    ...(v.pageSize !== undefined ? { pageSize: v.pageSize } : {}),
+    ...(v.limit !== undefined ? { limit: v.limit } : {}),
+    ...(v.startOffset ? { startOffset: v.startOffset } : {}),
+  };
+}
+
+/** Nothing the user chose: the page size the grid latched alone is not stored. */
+const isDefaultView = (v: GridView) =>
+  v.page === 0 && v.sort === null && v.filters.length === 0 && v.limit === undefined && !v.startOffset;
+
+/** The persisted view of the stores. Fields are picked one by one: nothing else leaks in. */
+export function snapshot(
+  state: {
+    workspaces: Workspace[];
+    activeWorkspaceId: string | null;
+  },
+  sources: SnapshotSources = {},
+): SessionSnapshot {
   const index = (i: number) => (i < 0 ? null : i);
+  const known = sources.connectionIds;
+  const workspaces = known ? state.workspaces.filter((w) => known.has(w.connectionId)) : state.workspaces;
+  const steps = (list: TrailEntry[] | undefined) =>
+    (list ?? []).map((e): SessionTrailEntry => ({ object: objectRef(e.object), view: sessionView(e.view) }));
+  const tableTab = (t: Extract<Tab, { kind: "table" }>): SessionTab => {
+    const view = sources.views?.[t.id];
+    const trail = steps(sources.trails?.[t.id]);
+    const ahead = steps(sources.ahead?.[t.id]);
+    return {
+      kind: "table",
+      object: objectRef(t.object),
+      preview: t.preview,
+      ...(t.title !== t.object.name ? { title: t.title } : {}),
+      ...(view && !isDefaultView(view) ? { view: sessionView(view) } : {}),
+      ...(trail.length > 0 ? { trail } : {}),
+      ...(ahead.length > 0 ? { ahead } : {}),
+    };
+  };
   return {
     version: 1,
-    activeWorkspaceIndex: index(state.workspaces.findIndex((w) => w.id === state.activeWorkspaceId)),
-    workspaces: state.workspaces.map((w) => ({
+    activeWorkspaceIndex: index(workspaces.findIndex((w) => w.id === state.activeWorkspaceId)),
+    // The panes go on the filtered list: `withSplit` pairs each stored tab with its tab.
+    workspaces: workspaces.map(saved).map((w) => withSplit(w, {
       connectionId: w.connectionId,
       currentSchema: w.currentSchema,
       database: w.database,
       activeTabIndex: index(w.tabs.findIndex((t) => t.id === w.activeTabId)),
-      tabs: w.tabs.map(
-        (t): SessionTab =>
-          t.kind === "table"
-            ? {
-                kind: "table",
-                object: { schema: t.object.schema, name: t.object.name },
-                preview: t.preview,
-                ...(t.title !== t.object.name ? { title: t.title } : {}),
-              }
-            : {
-                kind: "query",
-                title: t.title,
-                sql: t.sql,
-                ...(t.savedName ? { savedName: t.savedName } : {}),
-                ...(t.database ? { database: t.database } : {}),
-              },
-      ),
+      tabs: w.tabs.map((t): SessionTab => {
+        if (t.kind === "table") return tableTab(t);
+        const autoLimit = sources.autoLimit?.[t.id];
+        return {
+          kind: "query",
+          title: t.title,
+          sql: t.sql,
+          ...(t.savedName ? { savedName: t.savedName } : {}),
+          ...(t.database ? { database: t.database } : {}),
+          ...(autoLimit !== undefined ? { autoLimit } : {}),
+        };
+      }),
     })),
   };
 }
 
 // ---- Validation: required fields must be there with the right type; extra ones are
 // ignored (forward compatible within version 1) and dropped from the result. A tab of a
-// kind this version does not know (added later) is skipped, not fatal. ----
+// kind this version does not know (added later) is skipped, not fatal. An out-of-range
+// active index is clamped. The grid view, trail, steps ahead and Auto LIMIT of a tab (#37) are
+// optional extras: one this version cannot read is dropped, the tab still comes back. ----
 
 type Obj = Record<string, unknown>;
 const isObj = (v: unknown): v is Obj => typeof v === "object" && v !== null && !Array.isArray(v);
 const isStrOrNull = (v: unknown): v is string | null => v === null || typeof v === "string";
-const isIndex = (v: unknown, len: number): v is number | null =>
-  v === null || (Number.isInteger(v) && (v as number) >= 0 && (v as number) < len);
+const isInt = (v: unknown, min: number, max = Number.MAX_SAFE_INTEGER): v is number =>
+  Number.isSafeInteger(v) && (v as number) >= min && (v as number) <= max;
+/** Null, or a whole number brought within `0…len - 1` (null when `len` is 0); undefined if neither. */
+const clampIndex = (v: unknown, len: number): number | null | undefined => {
+  if (v === null) return null;
+  if (!Number.isSafeInteger(v)) return undefined;
+  return len === 0 ? null : Math.min(Math.max(v as number, 0), len - 1);
+};
+
+/** A picked row limit: rows within the settings' bounds, or null for No limit. */
+const isRowLimit = (v: unknown): v is number | null =>
+  v === null || isInt(v, SETTINGS_BOUNDS.autoLimitValue.min, SETTINGS_BOUNDS.autoLimitValue.max);
 
 /** Tab kinds this version restores; another string kind is skipped. */
 const KNOWN_TAB_KINDS = ["table", "query"];
 
+/** Every filter operator this version can send (the type makes the list complete). */
+const FILTER_OPS = new Set<string>(
+  Object.keys({
+    eq: 0, neq: 0, lt: 0, gt: 0, lte: 0, gte: 0, in: 0, notIn: 0, between: 0, notBetween: 0,
+    like: 0, notLike: 0, ilike: 0, contains: 0, notContains: 0, isNull: 0, isNotNull: 0, raw: 0,
+  } satisfies Record<FilterOp, 0>),
+);
+
+const parseObject = (v: unknown): ObjectRef | null =>
+  isObj(v) && isStrOrNull(v.schema) && typeof v.name === "string" ? { schema: v.schema, name: v.name } : null;
+
+function parseFilter(v: unknown): Filter | null {
+  if (!isObj(v) || !isStrOrNull(v.column) || typeof v.op !== "string" || !FILTER_OPS.has(v.op)) return null;
+  if (!Array.isArray(v.values) || !v.values.every((x) => typeof x === "string")) return null;
+  return { column: v.column, op: v.op as FilterOp, values: [...(v.values as string[])] };
+}
+
+/** A stored grid view, or null when any part of it is not one this version can show. */
+function parseView(v: unknown): SessionGridView | null {
+  if (!isObj(v) || !isInt(v.page, 0) || !Array.isArray(v.filters)) return null;
+  let sort: [string, SortDir] | null = null;
+  if (v.sort !== null) {
+    const s = v.sort;
+    if (!Array.isArray(s) || s.length !== 2 || typeof s[0] !== "string" || (s[1] !== "asc" && s[1] !== "desc")) {
+      return null;
+    }
+    sort = [s[0], s[1]];
+  }
+  const filters: Filter[] = [];
+  for (const f of v.filters) {
+    const filter = parseFilter(f);
+    if (!filter) return null;
+    filters.push(filter);
+  }
+  if (v.combine !== undefined && v.combine !== "and" && v.combine !== "or") return null;
+  const { min, max } = SETTINGS_BOUNDS.pageSize;
+  if (v.pageSize !== undefined && !isInt(v.pageSize, min, max)) return null;
+  if (v.limit !== undefined && !isInt(v.limit, LIMIT_MIN, LIMIT_MAX)) return null;
+  if (v.startOffset !== undefined && !isInt(v.startOffset, 0)) return null;
+  return {
+    page: v.page,
+    sort,
+    filters,
+    ...(v.combine === "or" ? { combine: "or" as const } : {}),
+    ...(v.pageSize !== undefined ? { pageSize: v.pageSize as number } : {}),
+    ...(v.limit !== undefined ? { limit: v.limit as number } : {}),
+    ...(v.startOffset ? { startOffset: v.startOffset as number } : {}),
+  };
+}
+
+/** A stored foreign key trail (or steps ahead), or null when one of its steps cannot be read. */
+function parseTrail(v: unknown): SessionTrailEntry[] | null {
+  if (!Array.isArray(v)) return null;
+  const trail: SessionTrailEntry[] = [];
+  for (const e of v) {
+    const object = isObj(e) ? parseObject(e.object) : null;
+    const view = isObj(e) ? parseView(e.view) : null;
+    if (!object || !view) return null;
+    trail.push({ object, view });
+  }
+  return trail;
+}
+
 function parseTab(v: unknown): SessionTab | null {
   if (!isObj(v)) return null;
   if (v.kind === "table") {
-    const o = v.object;
-    if (!isObj(o) || !isStrOrNull(o.schema) || typeof o.name !== "string") return null;
+    const object = parseObject(v.object);
+    if (!object) return null;
     if (typeof v.preview !== "boolean") return null;
     if (v.title !== undefined && typeof v.title !== "string") return null;
+    const view = v.view === undefined ? null : parseView(v.view);
+    const trail = v.trail === undefined ? null : parseTrail(v.trail);
+    const ahead = v.ahead === undefined ? null : parseTrail(v.ahead);
     return {
       kind: "table",
-      object: { schema: o.schema, name: o.name },
+      object,
       preview: v.preview,
       ...(typeof v.title === "string" ? { title: v.title } : {}),
+      ...(view ? { view } : {}),
+      ...(trail && trail.length > 0 ? { trail } : {}),
+      ...(ahead && ahead.length > 0 ? { ahead } : {}),
     };
   }
   if (v.kind === "query") {
@@ -117,23 +359,46 @@ function parseTab(v: unknown): SessionTab | null {
       sql: v.sql,
       ...(typeof v.savedName === "string" ? { savedName: v.savedName } : {}),
       ...(typeof v.database === "string" ? { database: v.database } : {}),
+      ...(isRowLimit(v.autoLimit) ? { autoLimit: v.autoLimit } : {}),
     };
   }
   return null;
 }
 
+/**
+ * A stored split (its indices into the stored tabs), or null when absent or not one this
+ * version can show: the workspace then comes back in one pane, the document stays valid.
+ * An out-of-range index of the other pane's active tab is clamped, like the active one
+ * (`normalizeSplit` repairs a tab of the wrong pane at restore).
+ */
+function parseSplit(v: unknown, tabCount: number): SessionSplit | null {
+  if (!isObj(v)) return null;
+  const { direction, ratio, focusedPane } = v;
+  if (direction !== "right" && direction !== "down") return null;
+  if (typeof ratio !== "number" || !(ratio >= 0 && ratio <= 1)) return null;
+  if (focusedPane !== 0 && focusedPane !== 1) return null;
+  const other = clampIndex(v.otherActiveTabIndex, tabCount);
+  if (other === undefined) return null;
+  return { direction, ratio, focusedPane, otherActiveTabIndex: other };
+}
+
 function parseWorkspace(v: unknown): SessionWorkspace | null {
   if (!isObj(v) || typeof v.connectionId !== "string") return null;
   if (!isStrOrNull(v.currentSchema) || !isStrOrNull(v.database) || !Array.isArray(v.tabs)) return null;
-  if (!isIndex(v.activeTabIndex, v.tabs.length)) return null;
+  const active = clampIndex(v.activeTabIndex, v.tabs.length);
+  if (active === undefined) return null;
+  const split = parseSplit(v.split, v.tabs.length);
   const tabs: SessionTab[] = [];
   let activeTabIndex: number | null = null;
+  let otherActiveTabIndex: number | null = null;
   for (const [i, t] of v.tabs.entries()) {
     if (isObj(t) && typeof t.kind === "string" && !KNOWN_TAB_KINDS.includes(t.kind)) continue;
     const tab = parseTab(t);
     if (!tab) return null;
-    if (i === v.activeTabIndex) activeTabIndex = tabs.length;
-    tabs.push(tab);
+    if (i === active) activeTabIndex = tabs.length;
+    if (i === split?.otherActiveTabIndex) otherActiveTabIndex = tabs.length;
+    // Any other `pane`, or one without a split, is dropped: the tab is in the first pane.
+    tabs.push(split && isObj(t) && t.pane === 1 ? { ...tab, pane: 1 } : tab);
   }
   return {
     connectionId: v.connectionId,
@@ -141,6 +406,7 @@ function parseWorkspace(v: unknown): SessionWorkspace | null {
     database: v.database,
     activeTabIndex,
     tabs,
+    ...(split ? { split: { ...split, otherActiveTabIndex } } : {}),
   };
 }
 
@@ -159,49 +425,88 @@ export function parseSnapshot(json: string): SessionSnapshot | null {
     if (!ws) return null;
     workspaces.push(ws);
   }
-  if (!isIndex(v.activeWorkspaceIndex, workspaces.length)) return null;
-  return { version: 1, activeWorkspaceIndex: v.activeWorkspaceIndex, workspaces };
+  const active = clampIndex(v.activeWorkspaceIndex, workspaces.length);
+  if (active === undefined) return null;
+  return { version: 1, activeWorkspaceIndex: active, workspaces };
 }
 
 /** No dialect for a document connection (MongoDB). */
 const dialectOf = (kind: DriverKind): Dialect | null =>
   kind === "mongoDb" ? null : kind === "mariaDb" ? "mySql" : kind;
 
+/** The grid view a stored one stands for (a fresh copy). */
+const gridView = (v: SessionGridView): GridView => ({
+  page: v.page,
+  sort: v.sort,
+  filters: v.filters,
+  ...(v.combine ? { combine: v.combine } : {}),
+  ...(v.pageSize !== undefined ? { pageSize: v.pageSize } : {}),
+  ...(v.limit !== undefined ? { limit: v.limit } : {}),
+  ...(v.startOffset !== undefined ? { startOffset: v.startOffset } : {}),
+});
+
+/** What restored tabs keep in other stores, by their new tab id. */
+interface RestoredTabState {
+  grids: Map<string, { view: GridView; trail: TrailEntry[]; ahead: TrailEntry[] }>;
+  autoLimit: Map<string, number | null>;
+}
+
 /** Disconnected workspaces for `snap`; connections deleted since are dropped. */
-function restoredWorkspaces(snap: SessionSnapshot): { workspaces: Workspace[]; activeId: string | null } {
+function restoredWorkspaces(
+  snap: SessionSnapshot,
+): { workspaces: Workspace[]; activeId: string | null } & RestoredTabState {
   const items = useConnections.getState().items;
   let activeId: string | null = null;
   const workspaces: Workspace[] = [];
+  const grids: RestoredTabState["grids"] = new Map();
+  const autoLimit: RestoredTabState["autoLimit"] = new Map();
   snap.workspaces.forEach((sw, i) => {
     const cfg = items.find((c) => c.id === sw.connectionId);
     if (!cfg) return;
-    const tabs = sw.tabs.map(
-      (t): Tab =>
-        t.kind === "table"
+    const built = sw.tabs.map((t): Tab => {
+      const id = crypto.randomUUID();
+      if (t.kind === "table") {
+        if (t.view || t.trail || t.ahead) {
+          const steps = (list: SessionTrailEntry[] | undefined) =>
+            (list ?? []).map((e): TrailEntry => ({ object: e.object, view: gridView(e.view) }));
+          grids.set(id, {
+            view: t.view ? gridView(t.view) : { page: 0, sort: null, filters: [] },
+            trail: steps(t.trail),
+            ahead: steps(t.ahead),
+          });
+        }
+        return {
+          id,
+          kind: "table",
+          object: t.object,
+          title: t.title?.trim() ? t.title : t.object.name,
+          preview: t.preview,
+        };
+      }
+      if (t.autoLimit !== undefined) autoLimit.set(id, t.autoLimit);
+      return {
+        id,
+        kind: "query",
+        title: t.title,
+        sql: t.sql,
+        sqlSessionId: null,
+        ...(t.savedName
           ? {
-              id: crypto.randomUUID(),
-              kind: "table",
-              object: t.object,
-              title: t.title?.trim() ? t.title : t.object.name,
-              preview: t.preview,
+              savedName: t.savedName,
+              // Unknown until the file is read (`hydrateSavedLinks`): no "modified" dot yet.
+              savedSql: undefined,
             }
-          : {
-              id: crypto.randomUUID(),
-              kind: "query",
-              title: t.title,
-              sql: t.sql,
-              sqlSessionId: null,
-              ...(t.savedName
-                ? {
-                    savedName: t.savedName,
-                    // Unknown until the file is read (`hydrateSavedLinks`): no "modified" dot yet.
-                    savedSql: undefined,
-                  }
-                : {}),
-              ...(t.database ? { database: t.database } : {}),
-            },
-    );
+          : {}),
+        ...(t.database ? { database: t.database } : {}),
+      };
+    });
+    const split = sw.split;
+    // Same tab ids: what other stores keep for them (RestoredTabState) still applies.
+    const tabs = split ? built.map((t, i): Tab => (sw.tabs[i].pane === 1 ? { ...t, pane: 1 } : t)) : built;
     const active = sw.activeTabIndex === null ? null : tabs[sw.activeTabIndex];
+    const other = split && split.otherActiveTabIndex !== null ? tabs[split.otherActiveTabIndex] : null;
+    /** Each pane's active tab leads its mru (once, even when a corrupt document names it twice). */
+    const first = [...new Set([active, other])].filter((t): t is Tab => !!t);
     const ws: Workspace = {
       id: `${RESTORED_ID_PREFIX}${crypto.randomUUID()}`,
       connectionId: cfg.id,
@@ -216,12 +521,41 @@ function restoredWorkspaces(snap: SessionSnapshot): { workspaces: Workspace[]; a
       currentSchema: sw.currentSchema,
       tabs,
       activeTabId: active?.id ?? null,
-      mru: active ? [active.id, ...tabs.filter((t) => t !== active).map((t) => t.id)] : tabs.map((t) => t.id),
+      mru: [...first, ...tabs.filter((t) => !first.includes(t))].map((t) => t.id),
+      ...(split
+        ? {
+            split: {
+              direction: split.direction,
+              ratio: split.ratio,
+              focused: split.focusedPane,
+              otherActiveTabId: other?.id ?? null,
+            },
+          }
+        : {}),
     };
     if (i === snap.activeWorkspaceIndex) activeId = ws.id;
-    workspaces.push(ws);
+    // A split with an empty pane, or active tabs outside their pane, is repaired here.
+    workspaces.push(normalizeSplit(ws));
   });
-  return { workspaces, activeId };
+  return { workspaces, activeId, grids, autoLimit };
+}
+
+/**
+ * Adds the restored workspaces with what their tabs keep in other stores. The grid views go
+ * in first: a view set on a tab already shown would count as the user's first change and
+ * pin a preview tab (Plan 4, ruling R1). Tabs of a workspace that was not added (its
+ * connection was opened meanwhile) leave nothing behind.
+ */
+function applyRestored(r: ReturnType<typeof restoredWorkspaces>) {
+  const grid = useGridViews.getState();
+  for (const [id, g] of r.grids) grid.setNavigation(id, g.view, g.trail, g.ahead);
+  useWorkspaces.getState().restoreWorkspaces(r.workspaces, r.activeId);
+  const open = new Set(useWorkspaces.getState().workspaces.flatMap((w) => w.tabs.map((t) => t.id)));
+  for (const id of r.grids.keys()) if (!open.has(id)) useGridViews.getState().dropView(id);
+  const overrides = [...r.autoLimit].filter(([id]) => open.has(id));
+  if (overrides.length > 0) {
+    useAutoLimit.setState((s) => ({ override: { ...s.override, ...Object.fromEntries(overrides) } }));
+  }
 }
 
 /**
@@ -262,16 +596,33 @@ async function hydrateSavedLinks(): Promise<void> {
 let ready = false;
 /** JSON of the last snapshot saved, or read at restore: an equal one is not rewritten. */
 let lastJson: string | null = null;
+/** Schedules a save (the running autosave's debounce); null while none runs. */
+let scheduleSave: (() => void) | null = null;
 
-const currentJson = () => JSON.stringify(snapshot(useWorkspaces.getState()));
+/** The live sources of the snapshot. */
+function liveSources(): SnapshotSources {
+  const grid = useGridViews.getState();
+  return {
+    views: grid.views,
+    trails: grid.trails,
+    ahead: grid.ahead,
+    autoLimit: useAutoLimit.getState().override,
+    connectionIds: new Set(useConnections.getState().items.map((c) => c.id)),
+  };
+}
+
+const currentJson = () => JSON.stringify(snapshot(useWorkspaces.getState(), liveSources()));
 
 /**
  * At startup, after the connections are loaded: reads the stored session and recreates
  * its workspaces, disconnected, with their tabs. Never connects anything. An unreadable
- * session starts empty and is left on disk as is until the user changes something.
+ * session starts empty and is left on disk as is until the user changes something. A
+ * change the user made while it loaded (a connection opened) is saved once it is over.
  */
 export async function restoreSession(): Promise<void> {
   ready = false;
+  const before = currentJson();
+  let changed = false;
   try {
     let text: string | null = null;
     try {
@@ -279,26 +630,75 @@ export async function restoreSession(): Promise<void> {
     } catch {
       // Unreadable: start empty.
     }
+    changed = currentJson() !== before;
     const snap = text === null ? null : parseSnapshot(text);
-    if (snap) {
-      const { workspaces, activeId } = restoredWorkspaces(snap);
-      useWorkspaces.getState().restoreWorkspaces(workspaces, activeId);
-    }
+    if (snap) applyRestored(restoredWorkspaces(snap));
   } finally {
-    // The restored state is the baseline: only a later change is written.
-    lastJson = currentJson();
+    // The restored state is the baseline: only a later change is written, or one made
+    // during the load (it is the user's, not part of what was restored).
+    lastJson = changed ? null : currentJson();
     ready = true;
+    if (changed) scheduleSave?.();
   }
   void hydrateSavedLinks();
 }
 
 /**
- * Saves the session 1 s after the last change of the workspaces store, and at once when
- * the window is about to close: the backend holds the close back and sends an event
- * (`beforeunload` does not reliably run in the webview), the pending editor text is
- * pushed into the store, the session is written and awaited, then the close is
- * confirmed, whatever the outcome of the write. `beforeunload` stays as a harmless
- * extra (browser mode). Nothing is saved before `restoreSession` finished, nor when the
+ * Pending grid changes of the open table tabs: how many, in how many tabs, and whether a
+ * commit of some of them is still running or lost its connection (`unsure`: those changes
+ * may be written or not, so quitting does not simply discard them).
+ */
+export interface PendingTotals {
+  count: number;
+  tabs: number;
+  unsure: boolean;
+}
+
+export function pendingChangeTotals(): PendingTotals {
+  const pending = usePendingChanges.getState();
+  let count = 0;
+  let tabs = 0;
+  let unsure = false;
+  for (const w of useWorkspaces.getState().workspaces) {
+    for (const t of w.tabs) {
+      const n = t.kind === "table" ? pending.count(t.id) : 0;
+      if (n === 0) continue;
+      count += n;
+      tabs += 1;
+      if (pending.committing[t.id] === true || pending.tabs[t.id]?.outcomeUnknown) unsure = true;
+    }
+  }
+  return { count, tabs, unsure };
+}
+
+/**
+ * The question asked before the window closes with pending grid changes (they are not
+ * part of the session: quitting loses them, or leaves a running commit to its fate).
+ * `QuitConfirm` shows it.
+ */
+export const useQuitRequest = create<{ request: PendingTotals | null }>(() => ({
+  request: null,
+}));
+let quitAnswer: ((quit: boolean) => void) | null = null;
+
+/** The user's answer to the quit question: true discards the pending changes and quits. */
+export function answerQuit(quit: boolean): void {
+  const answer = quitAnswer;
+  quitAnswer = null;
+  useQuitRequest.setState({ request: null });
+  answer?.(quit);
+}
+
+/**
+ * Saves the session 1 s after the last change of the stores it holds (workspaces, grid
+ * views and trails, Auto LIMIT overrides, the saved connections), and at once when the
+ * window is about to close: the backend holds the close back and sends an event
+ * (`beforeunload` does not reliably run in the webview). With pending grid changes the
+ * user is asked first (`useQuitRequest`; the backend holds the close meanwhile): Cancel
+ * keeps the window, Discard goes on. Then the pending editor text is pushed into the
+ * store, the session is written and awaited, and the close is confirmed, whatever the
+ * outcome of the write. `beforeunload` stays as a harmless extra (browser mode), and also
+ * retries a failed write. Nothing is saved before `restoreSession` finished, nor when the
  * snapshot equals the last one saved or restored (a status or id change alone).
  * Returns the function that stops it.
  */
@@ -317,7 +717,7 @@ export function startSessionAutosave(): () => void {
     const write = ipc
       .sessionSave(json)
       .catch(() => {
-        // Too large or not writable: try again on the next change.
+        // Too large or not writable: try again on the next change (or beforeunload).
         if (lastJson === json) lastJson = null;
       })
       .finally(() => {
@@ -327,32 +727,91 @@ export function startSessionAutosave(): () => void {
     return write;
   };
 
-  const unsubscribe = useWorkspaces.subscribe((s, prev) => {
-    if (!ready) return;
-    if (s.workspaces === prev.workspaces && s.activeWorkspaceId === prev.activeWorkspaceId) return;
+  const schedule = () => {
     if (timer) clearTimeout(timer);
     timer = setTimeout(save, SESSION_SAVE_DELAY_MS);
-  });
+  };
+  scheduleSave = schedule;
+
+  const unsubscribers = [
+    useWorkspaces.subscribe((s, prev) => {
+      if (!ready) return;
+      if (s.workspaces === prev.workspaces && s.activeWorkspaceId === prev.activeWorkspaceId) return;
+      schedule();
+    }),
+    // Not the column layouts kept in the same store: they are not part of the session.
+    useGridViews.subscribe((s, prev) => {
+      if (ready && (s.views !== prev.views || s.trails !== prev.trails || s.ahead !== prev.ahead)) schedule();
+    }),
+    useAutoLimit.subscribe((s, prev) => {
+      if (ready && s.override !== prev.override) schedule();
+    }),
+    // A deleted connection's workspace leaves the session (its tab text with it).
+    useConnections.subscribe((s, prev) => {
+      if (ready && s.items !== prev.items) schedule();
+    }),
+  ];
 
   const onUnload = () => {
-    if (timer) void save();
+    void save();
   };
   window.addEventListener("beforeunload", onUnload);
 
+  /** The user chose "Discard and quit": a later close request does not ask again. */
+  let quitting = false;
+  /**
+   * Pending grid changes: holds the close and asks. `close` goes on as usual, `quit` goes
+   * on after the user agreed (the backend's fallback no longer runs), `unheld` saves what
+   * it can without confirming (no close is pending, or the backend is closing on its own),
+   * `stay` keeps the window. A close request while the question shows only holds the close
+   * again.
+   */
+  const mayQuit = async (): Promise<"close" | "quit" | "unheld" | "stay"> => {
+    const totals = pendingChangeTotals();
+    if (quitting || totals.count === 0) return "close";
+    let held = false;
+    try {
+      held = await ipc.windowCloseHold();
+    } catch {
+      // Not held: the backend closes after its fallback delay, save what can be saved.
+    }
+    if (!held) return "unheld";
+    if (useQuitRequest.getState().request) return "stay";
+    const quit = await new Promise<boolean>((resolve) => {
+      quitAnswer = resolve;
+      useQuitRequest.setState({ request: totals });
+    });
+    if (quit) {
+      quitting = true;
+      return "quit";
+    }
+    try {
+      await ipc.windowCloseCancelled();
+    } catch {
+      // The window stays either way; the next close asks again.
+    }
+    return "stay";
+  };
+
   let stopped = false;
   const onFlush = async () => {
-    try {
+    const decision = await mayQuit();
+    if (decision === "stay") return;
+    const flush = (async () => {
       flushPending();
       await save();
       if (inflight) await inflight;
-    } catch {
+    })().catch(() => {
       // Closing matters more than the save.
-    } finally {
-      try {
-        await ipc.windowCloseConfirmed();
-      } catch {
-        // The backend closes on its own after its fallback delay.
-      }
+    });
+    // The close is held: no fallback closes the window if the write hangs, so stop waiting.
+    if (decision === "quit") await Promise.race([flush, new Promise((r) => setTimeout(r, QUIT_SAVE_TIMEOUT_MS))]);
+    else await flush;
+    if (decision === "unheld") return;
+    try {
+      await ipc.windowCloseConfirmed();
+    } catch {
+      // The backend closes on its own after its fallback delay.
     }
   };
   let unlisten: (() => void) | null = null;
@@ -364,7 +823,8 @@ export function startSessionAutosave(): () => void {
   return () => {
     stopped = true;
     unlisten?.();
-    unsubscribe();
+    for (const unsubscribe of unsubscribers) unsubscribe();
+    if (scheduleSave === schedule) scheduleSave = null;
     window.removeEventListener("beforeunload", onUnload);
     if (timer) clearTimeout(timer);
     timer = null;

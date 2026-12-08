@@ -118,6 +118,9 @@ export function QueryTab({ workspace, tab }: Props) {
   // Name dialog of a first save (error: the backend's refusal); replace confirmation.
   const [saveDialog, setSaveDialog] = useState<{ error: string | null } | null>(null);
   const [replaceName, setReplaceName] = useState<string | null>(null);
+  // A save in flight: the dialog's Save is off and another press is dropped (no double write).
+  const [saving, setSaving] = useState(false);
+  const savingRef = useRef(false);
   const linkedName = tab.savedName ?? null;
   const modified = !!linkedName && typeof tab.savedSql === "string" && tab.savedSql !== text;
 
@@ -337,6 +340,18 @@ export function QueryTab({ workspace, tab }: Props) {
     }
   };
 
+  const saveAsOnce = async (name: string, confirmed = false) => {
+    if (savingRef.current) return;
+    savingRef.current = true;
+    setSaving(true);
+    try {
+      await saveAs(name, confirmed);
+    } finally {
+      savingRef.current = false;
+      setSaving(false);
+    }
+  };
+
   const save = async () => {
     flush();
     const name = currentTab(wsId, tabId)?.savedName;
@@ -421,11 +436,10 @@ export function QueryTab({ workspace, tab }: Props) {
           <WandSparkles aria-hidden size={14} strokeWidth={1.6} />
           {strings.query.beautify}
         </button>
-        {notice && (
-          <span role="status" className="min-w-0 truncate text-sm text-warning">
-            {notice}
-          </span>
-        )}
+        {/* Mounted empty: a live region announces what changes in it, not its own arrival. */}
+        <span role="status" className="min-w-0 truncate text-sm text-warning">
+          {notice}
+        </span>
         <span className="ml-auto flex min-w-0 items-center gap-1 text-sm">
           {linkedName && (
             <span className="truncate text-muted" {...tip(strings.savedQueries.linked(linkedName))}>
@@ -552,7 +566,8 @@ export function QueryTab({ workspace, tab }: Props) {
           confirm={strings.savedQueries.saveConfirm}
           cancel={strings.savedQueries.cancel}
           error={saveDialog.error}
-          onSubmit={(name) => void saveAs(name)}
+          busy={saving}
+          onSubmit={(name) => void saveAsOnce(name)}
           onCancel={() => setSaveDialog(null)}
         />
       )}
@@ -562,7 +577,7 @@ export function QueryTab({ workspace, tab }: Props) {
           body={strings.savedQueries.replaceBody(replaceName)}
           confirm={strings.savedQueries.replaceConfirm}
           cancel={strings.savedQueries.cancel}
-          onConfirm={() => void saveAs(replaceName, true)}
+          onConfirm={() => void saveAsOnce(replaceName, true)}
           onCancel={() => setReplaceName(null)}
         />
       )}

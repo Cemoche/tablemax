@@ -1,6 +1,7 @@
-import { Check, Lock, LockOpen } from "lucide-react";
+import { Check, Lock, LockOpen, X } from "lucide-react";
 import { type KeyboardEvent, useEffect, useId, useRef, useState } from "react";
 import { toAppError } from "../../lib/errors";
+import { menuItems, moveMenuFocus } from "../../lib/menuFocus";
 import { defaultSafeMode, safeModeBannerText, safeModeLabel } from "../../lib/safeMode";
 import { strings } from "../../lib/strings";
 import { tip } from "../../lib/tooltip";
@@ -37,6 +38,12 @@ export function SafeModeMenu({ workspace }: { workspace: Workspace }) {
     if (refocus) button.current?.focus();
   };
 
+  /** The failed save's message is read: it goes, and so does the button's red (#153). */
+  const dismissError = () => {
+    setError(null);
+    button.current?.focus();
+  };
+
   useEffect(() => {
     if (!open) return;
     menu.current?.querySelector<HTMLElement>('[aria-checked="true"]')?.focus();
@@ -60,27 +67,13 @@ export function SafeModeMenu({ workspace }: { workspace: Workspace }) {
   };
 
   const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
-    const items = [...(menu.current?.querySelectorAll<HTMLElement>('[role="menuitemradio"]') ?? [])];
-    const at = items.indexOf(document.activeElement as HTMLElement);
-    const go = (i: number) => items[(i + items.length) % items.length]?.focus();
-    if (e.key === "Escape") {
+    if (e.key === "Escape" || e.key === "Tab") {
+      // Tab too: the focus goes back to the button instead of falling to the body.
       e.preventDefault();
       e.stopPropagation();
       close(true);
-    } else if (e.key === "ArrowDown") {
+    } else if (moveMenuFocus(e, menuItems(menu.current))) {
       e.preventDefault();
-      go(at + 1);
-    } else if (e.key === "ArrowUp") {
-      e.preventDefault();
-      go(at - 1);
-    } else if (e.key === "Home") {
-      e.preventDefault();
-      go(0);
-    } else if (e.key === "End") {
-      e.preventDefault();
-      go(items.length - 1);
-    } else if (e.key === "Tab") {
-      close(false);
     }
   };
 
@@ -135,9 +128,21 @@ export function SafeModeMenu({ workspace }: { workspace: Workspace }) {
         </span>
       )}
       {error && !open && (
-        <p role="alert" className="absolute top-full left-0 z-50 mt-1.5 w-72 rounded-md bg-content px-2 py-1 text-sm text-danger-text shadow-lg">
-          {error}
-        </p>
+        <div
+          role="alert"
+          className="absolute top-full left-0 z-50 mt-1.5 flex w-72 items-start gap-1 rounded-md bg-content py-1 pr-1 pl-2 text-sm shadow-lg"
+        >
+          <p className="min-w-0 flex-1 break-words text-danger-text">{error}</p>
+          <button
+            type="button"
+            aria-label={t.dismissError}
+            {...tip(t.dismissError)}
+            onClick={dismissError}
+            className="flex size-5 shrink-0 items-center justify-center rounded-sm text-icon outline-none hover:bg-seg-sel focus-visible:focus-ring"
+          >
+            <X aria-hidden size={14} />
+          </button>
+        </div>
       )}
     </div>
   );
