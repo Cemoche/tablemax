@@ -5474,6 +5474,7 @@ dependencies = [
  "futures-util",
  "hmac",
  "keyring",
+ "libc",
  "mongodb",
  "mysql_async",
  "pbkdf2",

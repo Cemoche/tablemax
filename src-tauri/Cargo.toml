@@ -18,7 +18,8 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2.8"
-serde = { version = "1", features = ["derive"] }
+# `rc`: a cached catalog is returned to the frontend as the shared `Arc` it is kept in.
+serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 thiserror = "2"
 async-trait = "0.1.92"
@@ -47,6 +48,10 @@ mongodb = { version = "3.9", default-features = false, features = ["compat-3-0-0
 # Asks a descriptor of this process for its socket addresses (peer.rs); already in the tree.
 [target.'cfg(unix)'.dependencies]
 socket2 = "0.6"
+
+[target.'cfg(unix)'.dependencies]
+# O_NOFOLLOW / O_NONBLOCK for reading settings.json through one handle (#53); already in the tree.
+libc = "0.2"
 
 [dev-dependencies]
 tempfile = "3"

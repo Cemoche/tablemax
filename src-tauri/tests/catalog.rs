@@ -374,6 +374,12 @@ async fn routines_listed() {
     assert!(s.list_routines(None).await.unwrap().is_empty());
 }
 
+/// Whether `name` has the shape of a [`unique_schema`] name: `t_` and 32 hex digits.
+fn is_scratch(name: &str) -> bool {
+    name.strip_prefix("t_")
+        .is_some_and(|h| h.len() == 32 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 #[tokio::test]
 async fn databases_listed() {
     for url in pg_urls() {
@@ -390,7 +396,17 @@ async fn databases_listed() {
         let dbs = t.session.list_databases().await.unwrap();
         assert!(dbs.contains(&t.schema), "{} {dbs:?}", t.label);
         assert!(!dbs.contains(&"information_schema".to_string()), "{dbs:?}");
-        assert_eq!(dbs, t.session.list_schemas().await.unwrap());
+        let schemas = t.session.list_schemas().await.unwrap();
+        // Two reads of the server-wide list: tests running in parallel create and drop
+        // their own scratch databases in between (#114), so those stay out of the comparison.
+        let stable = |names: &[String]| -> Vec<String> {
+            names
+                .iter()
+                .filter(|n| **n == t.schema || !is_scratch(n))
+                .cloned()
+                .collect()
+        };
+        assert_eq!(stable(&dbs), stable(&schemas), "{}", t.label);
     }
     let (_d, s) = sqlite_session().await;
     assert_eq!(s.list_databases().await.unwrap(), ["main"]);
@@ -431,6 +447,7 @@ async fn save(m: &Mgr, url: &str, kind: DriverKind) -> String {
         ssh: None,
         safe_mode: None,
         mongo: None,
+        redis: None,
     };
     m.mgr
         .save_connection(cfg, p.password.clone(), None)

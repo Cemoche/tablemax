@@ -27,10 +27,10 @@ use std::time::Duration;
 
 use russh::client::{self, AuthResult, Handle, Msg};
 use russh::keys::agent::AgentIdentity;
-use russh::keys::agent::client::{AgentClient, AgentStream};
 use russh::keys::{PrivateKey, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
 use russh::{ChannelStream, Disconnect};
 
+use super::agent::{DynAgent, connect_agent};
 use super::known_hosts::{HostKeyVerdict, KnownHosts, preferred_host_key_algorithms};
 use super::socks::{SocksHop, SocksServer};
 use crate::error::{AppError, AppResult, ErrorKind};
@@ -50,7 +50,8 @@ pub enum SshAuthMaterial {
         path: PathBuf,
         passphrase: Option<String>,
     },
-    /// The running agent (`SSH_AUTH_SOCK` on Unix, the OpenSSH pipe on Windows).
+    /// The running agent (`ssh::agent`: `SSH_AUTH_SOCK` on Unix; on Windows also the
+    /// OpenSSH agent's pipe and Pageant).
     Agent,
 }
 
@@ -157,8 +158,6 @@ impl client::Handler for TunnelHandler {
     }
 }
 
-type DynAgent = AgentClient<Box<dyn AgentStream + Send + Unpin + 'static>>;
-
 /// Authentication material checked before any network traffic, so a missing secret is
 /// reported without connecting.
 enum Credentials {
@@ -185,26 +184,6 @@ fn load_key(path: &Path, passphrase: Option<&str>) -> AppResult<PrivateKey> {
                 format!("unusable SSH key {}: {e}", path.display()),
             )),
         },
-    }
-}
-
-async fn connect_agent() -> AppResult<DynAgent> {
-    let unavailable = || auth_err("ssh agent not available");
-    #[cfg(unix)]
-    {
-        let sock = std::env::var_os("SSH_AUTH_SOCK").filter(|s| !s.is_empty());
-        let sock = sock.ok_or_else(unavailable)?;
-        let agent = AgentClient::connect_uds(sock)
-            .await
-            .map_err(|_| unavailable())?;
-        Ok(agent.dynamic())
-    }
-    #[cfg(windows)]
-    {
-        let agent = AgentClient::connect_named_pipe(r"\\.\pipe\openssh-ssh-agent")
-            .await
-            .map_err(|_| unavailable())?;
-        Ok(agent.dynamic())
     }
 }
 
