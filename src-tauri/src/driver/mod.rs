@@ -303,6 +303,9 @@ pub struct Capabilities {
     /// The bytes the workspace moves over the network are counted (`workspace_throughput`):
     /// PostgreSQL, MySQL and MariaDB, direct or through SSH.
     pub throughput: bool,
+    /// Metrics boards (`boards.rs`): off on every engine until the feature ships. The
+    /// backend does not read it; it refuses boards by dialect.
+    pub boards: bool,
 }
 
 pub fn capabilities(kind: DriverKind) -> Capabilities {
@@ -315,6 +318,7 @@ pub fn capabilities(kind: DriverKind) -> Capabilities {
         documents: false,
         database_switch: false,
         throughput: true,
+        boards: false,
     };
     match kind {
         DriverKind::Postgres => Capabilities {
@@ -337,6 +341,7 @@ pub fn capabilities(kind: DriverKind) -> Capabilities {
             database_switch: false,
             // Not counted: the driver opens its own connections (several hosts, SRV).
             throughput: false,
+            boards: false,
         },
     }
 }
@@ -392,6 +397,7 @@ mod tests {
             documents: false,
             database_switch: false,
             throughput: true,
+            boards: false,
         };
         assert_eq!(
             capabilities(DriverKind::Postgres),
@@ -420,6 +426,7 @@ mod tests {
             documents: true,
             database_switch: false,
             throughput: false,
+            boards: false,
         };
         assert_eq!(capabilities(DriverKind::MongoDb), only_documents);
         let wire = serde_json::to_value(capabilities(DriverKind::Postgres)).unwrap();
@@ -428,7 +435,7 @@ mod tests {
             serde_json::json!({
                 "sqlEditor": true, "gridEditing": true, "routines": true, "ddl": true,
                 "foreignKeys": true, "documents": false, "databaseSwitch": true,
-                "throughput": true
+                "throughput": true, "boards": false
             })
         );
     }
