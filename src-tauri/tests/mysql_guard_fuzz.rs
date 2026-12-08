@@ -1,8 +1,9 @@
 //! Differential fuzzing of the MySQL single-statement guard (`driver::mysql`) and of the
 //! safe-mode classifier (`safety::classify`) against real servers (#51).
 //!
-//! The guard is only allowed to err on the closed side. For every generated text and
-//! every `sql_mode` that changes how the server reads quotes:
+//! The guard is only allowed to err on the closed side. For every generated text, every
+//! `sql_mode` that changes how the server reads quotes, and a few client character sets
+//! other than UTF-8:
 //!
 //! - the guard accepts the text (it would be sent) → the server must not start a second
 //!   statement;
@@ -34,7 +35,7 @@
 //!   --manifest-path src-tauri/Cargo.toml --test mysql_guard_fuzz -- --ignored --nocapture
 //! ```
 //!
-//! `TABLEMAX_FUZZ_ITERS` is the number of generated texts per server and `sql_mode`
+//! `TABLEMAX_FUZZ_ITERS` is the number of generated texts per server and context
 //! (default 200000), `TABLEMAX_FUZZ_SEED` the seed (default 1). A divergence is printed
 //! minimized, with the seed; add it to `CORPUS` with the fix.
 
@@ -47,7 +48,7 @@ use common::{mysql_urls, unique_schema};
 use mysql_async::prelude::Queryable;
 use mysql_async::{Conn, Opts, OptsBuilder};
 use tablemax_lib::driver::Dialect;
-use tablemax_lib::driver::mysql::guard_refusal;
+use tablemax_lib::driver::mysql::guard_refusal_under;
 use tablemax_lib::safety::{StatementClass, classify};
 
 /// The statement no accepted text may run after another one, nor hide from `classify`.
@@ -60,8 +61,14 @@ const SQL_MODES: [&str; 4] = [
     "ANSI_QUOTES",
     "ANSI_QUOTES,NO_BACKSLASH_ESCAPES",
 ];
-/// MariaDB only: another grammar for stored programs.
-const MARIADB_SQL_MODES: [&str; 1] = ["ORACLE"];
+/// MariaDB only: another grammar for stored programs, and `[…]` as a quoted identifier.
+const MARIADB_SQL_MODES: [&str; 2] = ["ORACLE", "MSSQL"];
+/// The client character set of the driver's connections.
+const UTF8: &str = "utf8mb4";
+/// Other client character sets the fixed-seed sample and the long run also go through:
+/// single-byte ones with their own tables for the bytes above 0x7F, a multi-byte one, and
+/// the one with no table at all. The guard only lets ASCII statements through there.
+const OTHER_CLIENT_CHARSETS: [&str; 4] = ["latin1", "hp8", "euckr", "binary"];
 
 const QUERY_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -109,7 +116,7 @@ impl Candidate {
 
 /// What changes the lexer's context: quotes, escapes, every kind of comment, line ends,
 /// NUL. Most of a lexical text is made of these.
-const CORE: [&str; 20] = [
+const CORE: [&str; 22] = [
     "'",
     "\"",
     "`",
@@ -130,6 +137,8 @@ const CORE: [&str; 20] = [
     "a",
     " ",
     "/**/",
+    "[",
+    "]",
 ];
 
 /// Rarer spellings of the same things, literals with an introducer, control characters,
@@ -893,9 +902,9 @@ struct Verdict {
     read: bool,
 }
 
-fn verdict(sql: &str, sql_mode: &str) -> Verdict {
+fn verdict(sql: &str, sql_mode: &str, client_charset: &str) -> Verdict {
     Verdict {
-        accepted: guard_refusal(sql, sql_mode).is_none(),
+        accepted: guard_refusal_under(sql, sql_mode, client_charset).is_none(),
         read: classify(Dialect::MySql, sql) == StatementClass::Read,
     }
 }
@@ -932,13 +941,16 @@ const DROP_ROUTINES: &str = "DROP PROCEDURE IF EXISTS fz_p; DROP FUNCTION IF EXI
      DROP TABLE IF EXISTS fz_n";
 const DROP_STATEMENTS: u64 = 6;
 
-/// One connection to one server under one `sql_mode`, in its own database.
+/// One connection to one server under one `sql_mode` and one client character set, in
+/// its own database.
 struct Server {
     conn: Conn,
     /// Version and mode, for the messages.
     name: String,
     /// The session's `sql_mode` as the server spells it (what the driver reads).
     sql_mode: String,
+    /// The session's `character_set_client` (what the driver reads too).
+    client_charset: String,
     mariadb: bool,
     database: String,
     questions: u64,
@@ -958,7 +970,12 @@ async fn timed<T>(
 }
 
 impl Server {
-    async fn open(url: &str, requested_mode: &str) -> Server {
+    /// What TableMax decides for `sql` on this session.
+    fn verdict(&self, sql: &str) -> Verdict {
+        verdict(sql, &self.sql_mode, &self.client_charset)
+    }
+
+    async fn open(url: &str, requested_mode: &str, requested_charset: &str) -> Server {
         let opts: Opts = OptsBuilder::from_opts(Opts::from_url(url).expect("test url"))
             .prefer_socket(false)
             .into();
@@ -979,16 +996,18 @@ impl Server {
                 .to_string(),
             "INSERT INTO fz_t VALUES (1, 1, 1, 1, 1, 1)".to_string(),
             format!("SET SESSION sql_mode = '{requested_mode}'"),
+            // Only how the server reads what it is sent: results stay in UTF-8.
+            format!("SET SESSION character_set_client = {requested_charset}"),
         ] {
             conn.query_drop(&sql)
                 .await
                 .unwrap_or_else(|e| panic!("{sql}: {e}"));
         }
-        let sql_mode: String = conn
-            .query_first("SELECT @@SESSION.sql_mode")
+        let (sql_mode, client_charset): (String, String) = conn
+            .query_first("SELECT @@SESSION.sql_mode, @@SESSION.character_set_client")
             .await
             .unwrap()
-            .expect("sql_mode");
+            .expect("session state");
         let mariadb = version.contains("MariaDB");
         if mariadb {
             // MariaDB runs `BEGIN NOT ATOMIC … END` at once: a generated body that
@@ -999,8 +1018,13 @@ impl Server {
         }
         let mut server = Server {
             conn,
-            name: format!("{version} sql_mode={requested_mode:?}"),
+            name: if requested_charset == UTF8 {
+                format!("{version} sql_mode={requested_mode:?}")
+            } else {
+                format!("{version} sql_mode={requested_mode:?} client={requested_charset}")
+            },
             sql_mode,
+            client_charset,
             mariadb,
             database,
             questions: 0,
@@ -1105,7 +1129,7 @@ struct Stats {
 /// Checks one candidate; a divergence is minimized and recorded.
 async fn check(server: &mut Server, candidate: &Candidate, stats: &mut Stats) {
     let sql = candidate.sql();
-    let v = verdict(&sql, &server.sql_mode);
+    let v = server.verdict(&sql);
     stats.generated += 1;
     if !v.accepted {
         return;
@@ -1125,7 +1149,7 @@ async fn check(server: &mut Server, candidate: &Candidate, stats: &mut Stats) {
         let mut shorter = min.clone();
         shorter.parts.remove(i);
         let sql = shorter.sql();
-        let v = verdict(&sql, &server.sql_mode);
+        let v = server.verdict(&sql);
         if v.accepted && divergence(v, server.run(&sql, shorter.routine).await).is_some() {
             min = shorter;
         } else {
@@ -1133,7 +1157,7 @@ async fn check(server: &mut Server, candidate: &Candidate, stats: &mut Stats) {
         }
     }
     let sql = min.sql();
-    let v = verdict(&sql, &server.sql_mode);
+    let v = server.verdict(&sql);
     let truth = server.run(&sql, min.routine).await;
     let why = divergence(v, truth).unwrap_or("divergence lost while minimizing");
     stats.divergences.insert(format!(
@@ -1146,7 +1170,7 @@ async fn check(server: &mut Server, candidate: &Candidate, stats: &mut Stats) {
 /// statement?
 async fn check_over_refusal(server: &mut Server, candidate: &Candidate, stats: &mut Stats) {
     let sql = candidate.sql();
-    if verdict(&sql, &server.sql_mode).accepted {
+    if server.verdict(&sql).accepted {
         return;
     }
     let truth = server.run(&sql, candidate.routine).await;
@@ -1158,10 +1182,10 @@ async fn check_over_refusal(server: &mut Server, candidate: &Candidate, stats: &
     }
 }
 
-/// `iters` generated texts on one server under one mode. `functional` also samples the
+/// `iters` generated texts on one server in one context. `functional` also samples the
 /// bodies the guard refuses for no reason (long run only: it sends refused texts).
-async fn fuzz(url: String, mode: &'static str, seed: u64, iters: u64, functional: bool) -> Stats {
-    let mut server = Server::open(&url, mode).await;
+async fn fuzz(url: String, context: Context, seed: u64, iters: u64, functional: bool) -> Stats {
+    let mut server = Server::open(&url, context.0, context.1).await;
     let mut rng = Rng(seed);
     let mut stats = Stats::default();
     for i in 0..iters {
@@ -1194,6 +1218,9 @@ async fn fuzz(url: String, mode: &'static str, seed: u64, iters: u64, functional
     stats
 }
 
+/// A `sql_mode` and a client character set.
+type Context = (&'static str, &'static str);
+
 fn modes_for(index: usize) -> Vec<&'static str> {
     let mut modes = SQL_MODES.to_vec();
     // The second test server is MariaDB (scripts/test-dbs.sh).
@@ -1203,7 +1230,14 @@ fn modes_for(index: usize) -> Vec<&'static str> {
     modes
 }
 
-/// Runs `fuzz` on every server and mode at once, and fails on any divergence.
+/// Every `sql_mode` under UTF-8, then the other client character sets.
+fn contexts_for(index: usize) -> Vec<Context> {
+    let mut contexts: Vec<Context> = modes_for(index).into_iter().map(|m| (m, UTF8)).collect();
+    contexts.extend(OTHER_CLIENT_CHARSETS.map(|c| ("", c)));
+    contexts
+}
+
+/// Runs `fuzz` on every server and context at once, and fails on any divergence.
 async fn fuzz_all(seed: u64, iters: u64, functional: bool) {
     let divergences = fuzz_every_server(seed, iters, functional).await;
     assert!(
@@ -1214,18 +1248,18 @@ async fn fuzz_all(seed: u64, iters: u64, functional: bool) {
     );
 }
 
-/// The divergences of every server and mode (one job each, its own seed).
+/// The divergences of every server and context (one job each, its own seed).
 async fn fuzz_every_server(seed: u64, iters: u64, functional: bool) -> BTreeSet<String> {
     let mut jobs = Vec::new();
     for (index, url) in mysql_urls().into_iter().enumerate() {
-        for mode in modes_for(index) {
+        for context in contexts_for(index) {
             // Each job its own sequence, whatever the order the jobs run in.
             let seed = seed
                 .wrapping_add(jobs.len() as u64)
                 .wrapping_mul(0x2545_F491_4F6C_DD1D);
             jobs.push(tokio::spawn(fuzz(
                 url.clone(),
-                mode,
+                context,
                 seed,
                 iters,
                 functional,
@@ -1254,12 +1288,12 @@ async fn fuzz_every_server(seed: u64, iters: u64, functional: bool) -> BTreeSet<
     divergences
 }
 
-/// The oracle itself: known texts, on every server and mode.
+/// The oracle itself: known texts, on every server and context.
 #[tokio::test]
 async fn the_servers_are_measured_correctly() {
     for (index, url) in mysql_urls().into_iter().enumerate() {
-        for mode in modes_for(index) {
-            let mut server = Server::open(&url, mode).await;
+        for (mode, charset) in contexts_for(index) {
+            let mut server = Server::open(&url, mode, charset).await;
             let truth = |statements, wrote, error| Truth {
                 statements,
                 wrote,
@@ -1329,7 +1363,7 @@ async fn the_servers_are_measured_correctly() {
 /// the hand-written members of the same families. Before its fix, each of these was
 /// accepted while a server started a second statement, or classified as a read while
 /// a server wrote. Texts built on fz_m, fz_t and @fz_c (see `Server::open`).
-const CORPUS: [&str; 29] = [
+const CORPUS: [&str; 31] = [
     // A skipped executable comment may hold a nested comment: it ends at the second `*/`.
     "SELECT 1 /*!99999 /* */ # */; INSERT INTO fz_m VALUES (1)",
     "SELECT 1 /*!99999 /* */ ' */; INSERT INTO fz_m VALUES (1) -- '",
@@ -1363,6 +1397,9 @@ const CORPUS: [&str; 29] = [
     "SELECT 1 --\u{85} FROM fz_t INTO @fz_c",
     // The fifth digit ends the version for MySQL: the sixth is code.
     "SELECT 1 + /*!500001e1INTO @fz_c */",
+    // MariaDB under MSSQL: `[…]` is a quoted identifier, the quote in it is no quote.
+    "SELECT 1 AS [']; INSERT INTO fz_m VALUES (1) -- ']",
+    "SELECT 1 AS ['] INTO @fz_c -- ']",
     // A keyword where a definer goes starts no body (`do`, `begin` are column names).
     "CREATE DEFINER=event VIEW fz_v AS SELECT do begin FROM fz_t; INSERT INTO fz_m VALUES (1); end",
     "CREATE DEFINER=event PROCEDURE fz_p() SELECT do begin FROM fz_t; INSERT INTO fz_m VALUES (1); end",
@@ -1379,9 +1416,9 @@ async fn the_corpus_holds_on_every_server() {
     let mut dangerous = vec![false; CORPUS.len()];
     for (index, url) in mysql_urls().into_iter().enumerate() {
         for mode in modes_for(index) {
-            let mut server = Server::open(&url, mode).await;
+            let mut server = Server::open(&url, mode, UTF8).await;
             for (i, sql) in CORPUS.into_iter().enumerate() {
-                let v = verdict(sql, &server.sql_mode);
+                let v = server.verdict(sql);
                 let truth = server.run(sql, true).await;
                 println!("{}: {sql:?}: {v:?} {truth:?}", server.name);
                 if let Some(why) = divergence(v, truth) {
@@ -1399,6 +1436,80 @@ async fn the_corpus_holds_on_every_server() {
             "{sql:?}: no server runs a second statement or writes"
         );
     }
+}
+
+/// A character whose UTF-8 form starts with the byte `lead` (0xC2 to 0xF4) and ends with
+/// `last` (0x80 to 0xBF).
+fn utf8_char(lead: u8, last: u8) -> char {
+    let lead = u32::from(lead);
+    let first = match lead {
+        0xC2..=0xDF => (lead & 0x1F) << 6,
+        0xE0 => 0x800,
+        0xE1..=0xEF => (lead & 0x0F) << 12,
+        0xF0 => 0x1_0000,
+        _ => (lead & 0x07) << 18,
+    };
+    char::from_u32(first | u32::from(last & 0x3F)).expect("a character")
+}
+
+/// The server reads the bytes above 0x7F by the table of its client character set: a
+/// space, a control character (and `--` before one starts a comment), a letter… The
+/// driver's lexer only knows UTF-8, so under any other one the guard lets nothing but
+/// ASCII through (#51, found in review). Every character set a server takes for its
+/// client, every UTF-8 lead byte, two texts whose reading depends on it: none may be
+/// accepted and misread, and at least one server must still misread one of them (the
+/// run's report names the character sets).
+#[tokio::test]
+async fn other_client_charsets_only_run_ascii() {
+    let mut failures = Vec::new();
+    let mut misread = BTreeSet::new();
+    for url in mysql_urls() {
+        let mut server = Server::open(&url, "", UTF8).await;
+        let name = server.name.clone();
+        let charsets: Vec<String> = server
+            .conn
+            .query("SELECT CHARACTER_SET_NAME FROM information_schema.CHARACTER_SETS ORDER BY 1")
+            .await
+            .expect("character sets");
+        // The harness's own statements count in `Questions` too, refused ones included.
+        server.own += 1;
+        for charset in charsets {
+            let set = format!("SET SESSION character_set_client = {charset}");
+            server.own += 1;
+            if server.conn.query_drop(set).await.is_err() {
+                continue; // ucs2, utf16, utf32: never a client character set.
+            }
+            server.client_charset = charset.clone();
+            for lead in 0xC2..=0xF4u8 {
+                for last in [0x80, 0xA0] {
+                    let c = utf8_char(lead, last);
+                    for sql in [
+                        format!("SELECT 1 --{c} '\n; INSERT INTO fz_m VALUES (1) -- '"),
+                        format!("SELECT 1 {c}INTO @fz_c"),
+                    ] {
+                        let v = server.verdict(&sql);
+                        let truth = server.run(&sql, false).await;
+                        if let Some(why) = divergence(v, truth) {
+                            failures.push(format!("{name} {charset}: {why}: {sql:?} ({truth:?})"));
+                        }
+                        if truth.statements > 1 || truth.wrote {
+                            misread.insert(format!("{name} {charset}"));
+                        }
+                    }
+                }
+            }
+        }
+        server.close().await;
+    }
+    report(&format!(
+        "client character sets under which a server misreads a non-ASCII text: {}",
+        misread.iter().cloned().collect::<Vec<_>>().join(", ")
+    ));
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    assert!(
+        !misread.is_empty(),
+        "no server misreads these texts under any client character set: this test checks nothing"
+    );
 }
 
 /// Texts the guard refuses although a server runs them as one statement: what failing
@@ -1431,10 +1542,10 @@ const KNOWN_REFUSALS: [&str; 11] = [
 async fn known_refusals_are_one_statement_for_a_server() {
     let mut ran = vec![Vec::new(); KNOWN_REFUSALS.len()];
     for (index, url) in mysql_urls().into_iter().enumerate() {
-        let mut server = Server::open(&url, "").await;
+        let mut server = Server::open(&url, "", UTF8).await;
         for (i, sql) in KNOWN_REFUSALS.into_iter().enumerate() {
             assert!(
-                !verdict(sql, &server.sql_mode).accepted,
+                !server.verdict(sql).accepted,
                 "{sql:?} is accepted now: take it out of KNOWN_REFUSALS (index {index})"
             );
             let truth = server.run(sql, true).await;
