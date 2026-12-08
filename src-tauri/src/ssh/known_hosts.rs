@@ -133,12 +133,16 @@ impl KnownHosts {
         out
     }
 
-    /// Appends the key to the app file. Never touches the system file.
+    /// Appends the key to the app file. Never touches the system file. The file (and a
+    /// missing folder) is created owner-only before russh opens it, which would create it
+    /// readable by all; a symbolic link in its place is refused rather than written
+    /// through.
     pub fn trust(&self, host: &str, port: u16, key: &PublicKey) -> AppResult<()> {
+        let io = |e: std::io::Error| AppError::new(ErrorKind::Io, e.to_string());
         if let Some(parent) = self.app.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| AppError::new(ErrorKind::Io, e.to_string()))?;
+            crate::private_fs::create_private_dir_all(parent).map_err(io)?;
         }
+        crate::private_fs::ensure_regular_file(&self.app).map_err(io)?;
         russh::keys::known_hosts::learn_known_hosts_path(host, port, key, &self.app)
             .map_err(|e| AppError::new(ErrorKind::Io, e.to_string()))
     }
@@ -173,6 +177,29 @@ mod tests {
         }
         kh.trust("db.example", 22, &k).unwrap();
         assert_eq!(kh.verify("db.example", 22, &k), HostKeyVerdict::Known);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn app_file_is_created_owner_only_and_never_through_a_symlink() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let dir = tempfile::tempdir().unwrap();
+        let (kh, k) = (kh(dir.path()), key());
+        kh.trust("db.example", 22, &k).unwrap();
+        assert_eq!(mode(&kh.app), 0o600);
+        assert_eq!(mode(kh.app.parent().unwrap()), 0o700);
+        // A symbolic link in its place is refused and its target left untouched.
+        let target = dir.path().join("target");
+        std::fs::write(&target, "").unwrap();
+        std::fs::remove_file(&kh.app).unwrap();
+        std::os::unix::fs::symlink(&target, &kh.app).unwrap();
+        assert_eq!(kh.trust("db.example", 22, &k).unwrap_err().kind, ErrorKind::Io);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "");
+        // A dangling one too: nothing is created where it points.
+        std::fs::remove_file(&target).unwrap();
+        assert_eq!(kh.trust("db.example", 22, &k).unwrap_err().kind, ErrorKind::Io);
+        assert!(!target.exists());
     }
 
     #[test]

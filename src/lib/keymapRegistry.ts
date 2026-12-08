@@ -164,6 +164,12 @@ const SPECS = {
   "tab.reload": { scope: "tableTab", defaultShortcut: "Alt+R", mac: { defaultShortcut: "Mod+Alt+R" } },
   "workspace.reconnect": { scope: "global", defaultShortcut: "Mod+Shift+R" },
   "editor.complete": { scope: "editor", defaultShortcut: "Ctrl+Space" },
+  // Split view (spec §A.4 S8): split or close the split, and move to the other pane, on every
+  // system. ⌘⌥[ / ] are Data / Structure on macOS and Ctrl+Alt is AltGr elsewhere, so F6 /
+  // Shift+F6 (Windows' and GTK's next pane key). Global: bound outside the panes.
+  "pane.split": { scope: "global", defaultShortcut: "Mod+Shift+D" },
+  "pane.focusNext": { scope: "global", defaultShortcut: "F6" },
+  "pane.focusPrevious": { scope: "global", defaultShortcut: "Shift+F6" },
 } as const satisfies Record<keyof typeof strings.keymap, Spec>;
 
 export type KeymapActionId = keyof typeof SPECS;
