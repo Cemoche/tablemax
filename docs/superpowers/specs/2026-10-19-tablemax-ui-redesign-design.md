@@ -817,7 +817,7 @@ conflit avec un raccourci courant du bureau GNOME (Ctrl+Alt+flèches) est évit�
 > les actions qui agissent dans l'éditeur : celles de l'éditeur (son keymap passe avant celui
 > de CodeMirror) et les actions `global` / `queryTab` (leur écouteur de fenêtre agit aussi),
 > sauf Back / Forward qui ignorent les touches tapées dans un champ (`SKIP_IN_EDITOR_ACTIONS`).
-> Les touches que l'éditeur cède déjà au tableau (Ctrl+Enter, Ctrl+I, Ctrl+/, Ctrl+[ / ],
+> Les touches que l'éditeur cède déjà à l'application (Ctrl+Enter, Ctrl+I, Ctrl+/, Ctrl+[ / ],
 > Ctrl+Shift+K, Ctrl+Espace) restent libres ; l'éditeur abandonne aussi les touches de
 > repli de CodeMirror (pas de gouttière de repli, et Ctrl+Shift+[ / ] sont les touches des
 > workspaces hors macOS). Ctrl+C / Ctrl+X / Ctrl+V (copier, couper, coller : la grille, l'éditeur
