@@ -27,9 +27,13 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   effective mode per connection (prod defaults to confirm writes), which statements of a
   batch need a confirmation.
 - `settings.rs` — user settings in `<app_data_dir>/settings.json` (versioned, written
-  atomically, values clamped, unsafe editor font family reset to "", keymap entries with
-  an unknown action id or an invalid shortcut dropped; ids checked against
-  `src/lib/keymap-actions.json`).
+  atomically and owner-only, read field by field, values clamped, unsafe editor font
+  family reset to "", keymap entries with an unknown action id or an invalid shortcut
+  dropped; ids checked against `src/lib/keymap-actions.json`).
+- `private_fs.rs` — owner-only files (0600) and folders (0700) of the data directory on
+  Unix, mode given at creation (`O_EXCL`), never written or chmodded through a symlink;
+  `secure_data_dir` tightens the data directory and `PRIVATE_FILES` at startup. No-ops
+  for modes elsewhere (Windows ACLs).
 - `secrets.rs` — `SecretStore` trait, `KeyringSecretStore` (OS keyring),
   `MemorySecretStore` (tests).
 - `migrate.rs` — moves the data directory of an earlier app identifier

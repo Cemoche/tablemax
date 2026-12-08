@@ -83,3 +83,30 @@ test("Escape closes it and asks for the focus back; a press outside closes it wi
   await userEvent.click(document.body);
   expect(onClose).toHaveBeenLastCalledWith(false);
 });
+
+test("back_to_setting: a limit of the tab's own offers Reset limit, from the typed offset; else it is not there", async () => {
+  const onReset = vi.fn<(offset: number) => boolean>(() => true);
+  const { unmount } = setup();
+  expect(screen.queryByRole("button", { name: p.resetLimit(500) })).toBeNull();
+  unmount();
+  render(<PagePopover offset={300} limit={100} setting={500} onGo={onGo} onReset={onReset} onClose={onClose} />);
+  await userEvent.keyboard("40");
+  await userEvent.click(screen.getByRole("button", { name: p.resetLimit(500) }));
+  expect(onReset).toHaveBeenCalledWith(40);
+  expect(onGo).not.toHaveBeenCalled();
+  expect(onClose).toHaveBeenCalledWith(true);
+});
+
+test("Reset limit checks the offset like Go, and a refusal (changes pending) keeps the popover", async () => {
+  const onReset = vi.fn<(offset: number) => boolean>(() => false);
+  render(<PagePopover offset={0} limit={100} setting={500} onGo={onGo} onReset={onReset} onClose={onClose} />);
+  await userEvent.keyboard("x");
+  await userEvent.click(screen.getByRole("button", { name: p.resetLimit(500) }));
+  expect(screen.getByRole("alert")).toHaveTextContent(p.offsetInvalid);
+  expect(onReset).not.toHaveBeenCalled();
+  await userEvent.clear(offset());
+  await userEvent.type(offset(), "0");
+  await userEvent.click(screen.getByRole("button", { name: p.resetLimit(500) }));
+  expect(onReset).toHaveBeenCalledWith(0);
+  expect(onClose).not.toHaveBeenCalled();
+});

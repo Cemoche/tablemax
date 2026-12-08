@@ -211,6 +211,8 @@ export function useTableEditing({ workspaceId, tabId, object, result, reload }: 
         if (col !== null) setValue(row, col, parseEditorInput("", {}));
         break;
       case "setDefault":
+        if (col !== null) setValue(row, col, parseEditorInput("", { setDefault: true }));
+        break;
       case "revertCell":
         if (name === undefined) break;
         if (r.kind === "insert") store().setInsertCell(tabId, r.tempId, name, { t: "default" });
