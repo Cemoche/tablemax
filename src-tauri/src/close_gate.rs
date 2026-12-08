@@ -94,10 +94,12 @@ impl CloseGate {
         }
     }
 
-    /// The user chose to keep the window: back to idle, a later close asks again.
+    /// The user chose to keep the window: back to idle, a later close asks again. Only a
+    /// held close can be cancelled (one the user was asked about); a pending one still
+    /// closes, through the frontend or the fallback.
     pub fn cancel(&self) {
         let mut s = self.state();
-        if matches!(s.phase, Phase::Pending | Phase::Held) {
+        if s.phase == Phase::Held {
             s.phase = Phase::Idle;
         }
     }
@@ -203,6 +205,17 @@ mod tests {
         // The old round's timer firing during the new round does not close it early.
         assert!(!g.fallback(r));
         assert!(g.fallback(r2));
+    }
+
+    #[test]
+    fn only_a_held_close_can_be_cancelled() {
+        let g = CloseGate::default();
+        let r = arm(g.on_close_requested());
+        g.cancel();
+        assert!(g.fallback(r), "nobody was asked: the close goes on");
+        let g = CloseGate::default();
+        g.cancel();
+        assert!(!g.confirm(), "nothing to cancel, nothing to confirm");
     }
 
     #[test]
