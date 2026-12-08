@@ -12,9 +12,12 @@
 //! 4. one `ALTER TABLE` holding, under the new names and in table order, the type changes
 //!    (never with `USING`, spec D7: the server's assignment cast refuses a value that does
 //!    not fit instead of truncating it), nullability and default changes, then the added
-//!    columns in the order they were added. A column that has a default and changes type
-//!    gets `DROP DEFAULT` before and `SET DEFAULT` (the old or the new one) after, as in the
-//!    PostgreSQL documentation, so the old default is never cast to the new type;
+//!    columns in the order they were added. A type change alone is `TYPE` alone: the server
+//!    converts the current default with the same assignment cast as the values (and says so
+//!    when it cannot). A type change that also sets or drops the default is `DROP DEFAULT`,
+//!    `TYPE`, then the new default, as in the PostgreSQL documentation, so the old default
+//!    is never cast. The current default is never written back: its text (`pg_get_expr`)
+//!    depends on the settings of the session that read it;
 //! 5. `COMMENT ON COLUMN` (`IS NULL` clears);
 //! 6. `CREATE [UNIQUE] INDEX`, in the order they were added;
 //! 7. the table rename, last.
@@ -22,7 +25,9 @@
 //! The changes arrive validated (`ddl::validate`, Task 2): the generator does not check them
 //! again and never leaves one out, so a change that no longer applies fails on the server.
 //! Identifiers go through `sql::quote_ident`, comments through `sql::quote_literal`; types
-//! and defaults are the typed fragments (already checked as single expressions), trimmed.
+//! and defaults are the typed fragments, written byte for byte as `ddl::fragment` checked
+//! them (never trimmed or rewritten: the check holds for that exact text only). Nothing
+//! read from the server is written into a statement except identifiers, quoted.
 
 use super::{AlterOp, ColumnDefault, ColumnPatch, DdlNote, DdlPlan, NewColumn, NewIndex};
 use crate::driver::meta::{IndexInfo, TableInfo};
@@ -43,7 +48,10 @@ pub struct PgContext {
 
 /// The statements that apply `ops` (validated) to `info`, in the order of the module
 /// documentation; one transaction, no rebuild. Notes the indexes PostgreSQL drops along
-/// with a dropped column.
+/// with a dropped column. Known limit: `DROP COLUMN` (without `CASCADE`) also drops this
+/// table's foreign keys and CHECK constraints that use the column, and nothing notes them
+/// yet: `DdlNote` has no variant for constraints (the foreign keys are in `info`, the
+/// CHECK constraints in no context).
 pub fn plan(info: &TableInfo, ctx: &PgContext, ops: &[AlterOp]) -> AppResult<DdlPlan> {
     let mut dropped_indexes: Vec<&str> = Vec::new();
     let mut dropped_columns: Vec<&str> = Vec::new();
@@ -118,8 +126,7 @@ pub fn plan(info: &TableInfo, ctx: &PgContext, ops: &[AlterOp]) -> AppResult<Ddl
     let mut clauses = Vec::new();
     for (name, patch) in &altered {
         let column = quote_ident(PG, final_name(name, patch));
-        let default = info.column(name).and_then(|c| c.default.as_deref());
-        column_clauses(&column, default, patch, &mut clauses);
+        column_clauses(&column, patch, &mut clauses);
     }
     clauses.extend(
         added_columns
@@ -195,28 +202,23 @@ fn alter_table(table: &str, clauses: &[String]) -> String {
     format!("ALTER TABLE {table} {}", clauses.join(",\n  "))
 }
 
-/// The actions of step 4 for one existing column (`column`: its quoted final name;
-/// `current_default`: its default now).
-fn column_clauses(
-    column: &str,
-    current_default: Option<&str>,
-    patch: &ColumnPatch,
-    out: &mut Vec<String>,
-) {
+/// The actions of step 4 for one existing column (`column`: its quoted final name).
+fn column_clauses(column: &str, patch: &ColumnPatch, out: &mut Vec<String>) {
     let mut default = patch.default.as_ref();
     if let Some(type_name) = &patch.type_name {
-        let retype = format!("ALTER COLUMN {column} TYPE {}", type_name.trim());
-        match current_default {
-            Some(old) => {
+        let retype = format!("ALTER COLUMN {column} TYPE {type_name}");
+        match default.take() {
+            // The server converts the current default along with the values.
+            None => out.push(retype),
+            // The old default goes first (DROP DEFAULT runs in the server's first pass
+            // anyway), so it is never cast; harmless on a column without one.
+            Some(new) => {
                 out.push(format!("ALTER COLUMN {column} DROP DEFAULT"));
                 out.push(retype);
-                match default.take() {
-                    None => out.push(format!("ALTER COLUMN {column} SET DEFAULT {old}")),
-                    Some(ColumnDefault::None) => {}
-                    Some(new) => out.push(default_clause(column, new)),
+                if *new != ColumnDefault::None {
+                    out.push(default_clause(column, new));
                 }
             }
-            None => out.push(retype),
         }
     }
     if let Some(nullable) = patch.nullable {
@@ -232,19 +234,13 @@ fn default_clause(column: &str, default: &ColumnDefault) -> String {
     match default {
         ColumnDefault::None => format!("ALTER COLUMN {column} DROP DEFAULT"),
         ColumnDefault::Null => format!("ALTER COLUMN {column} SET DEFAULT NULL"),
-        ColumnDefault::Expression(expr) => {
-            format!("ALTER COLUMN {column} SET DEFAULT {}", expr.trim())
-        }
+        ColumnDefault::Expression(expr) => format!("ALTER COLUMN {column} SET DEFAULT {expr}"),
     }
 }
 
 /// `"name" type [NOT NULL] [DEFAULT …]` of an added column.
 fn column_definition(column: &NewColumn) -> String {
-    let mut sql = format!(
-        "{} {}",
-        quote_ident(PG, &column.name),
-        column.type_name.trim()
-    );
+    let mut sql = format!("{} {}", quote_ident(PG, &column.name), column.type_name);
     if !column.nullable {
         sql.push_str(" NOT NULL");
     }
@@ -253,7 +249,7 @@ fn column_definition(column: &NewColumn) -> String {
         ColumnDefault::Null => sql.push_str(" DEFAULT NULL"),
         ColumnDefault::Expression(expr) => {
             sql.push_str(" DEFAULT ");
-            sql.push_str(expr.trim());
+            sql.push_str(expr);
         }
     }
     sql
@@ -286,9 +282,10 @@ fn index_uses_column(index: &IndexInfo, column: &str) -> bool {
 
 /// Whether the part of an index definition after `USING <method>` names `column`, read as
 /// `pg_get_indexdef` prints it: constants skipped, quoted identifiers unquoted, a bare
-/// identifier always in lower case (its keywords are in upper case). A function name
-/// (before `(`), a part of a qualified name, a type (after `::`) or a collation is not a
-/// column.
+/// identifier always in lower case (its keywords are in upper case). Not a column: a
+/// function name (before `(`), a part of a qualified name, a type (after `::`, and the
+/// next words of a type such as `character varying` or `time with time zone`), a
+/// collation, or an operator class (an identifier right after a column or `)`).
 fn definition_names_column(definition: &str, column: &str) -> bool {
     let tokens = tokens(definition);
     let Some(using) = tokens
@@ -302,14 +299,21 @@ fn definition_names_column(definition: &str, column: &str) -> bool {
         let Token::Word(word, quoted) = token else {
             return false;
         };
-        let names = word == column && (*quoted || !word.chars().any(char::is_uppercase));
+        let names = word == column && is_identifier(word, *quoted);
         let before = i.checked_sub(1).and_then(|p| body.get(p));
         let after = body.get(i + 1);
         names
-            && !matches!(before, Some(Token::Cast | Token::Punct('.')))
+            && !matches!(before, Some(Token::Cast | Token::Punct('.' | ')')))
             && !matches!(before, Some(Token::Word(w, false)) if w == "COLLATE")
+            && !matches!(before, Some(Token::Word(w, quoted)) if is_identifier(w, *quoted))
             && !matches!(after, Some(Token::Punct('(' | '.')))
     })
+}
+
+/// A word `pg_get_indexdef` prints as an identifier (or a type or function name), not as a
+/// keyword: quoted, or bare and in lower case.
+fn is_identifier(word: &str, quoted: bool) -> bool {
+    quoted || !word.chars().any(char::is_uppercase)
 }
 
 /// A token of a definition printed by PostgreSQL.
@@ -539,10 +543,9 @@ mod tests {
             AlterOp::AddColumn {
                 column: NewColumn {
                     name: "qty".into(),
-                    // Typed fragments lose their surrounding blanks.
-                    type_name: " integer ".into(),
+                    type_name: "integer".into(),
                     nullable: false,
-                    default: ColumnDefault::Expression("0 ".into()),
+                    default: ColumnDefault::Expression("0".into()),
                     comment: Some("units".into()),
                 },
             },
@@ -612,9 +615,7 @@ mod tests {
             [
                 "ALTER TABLE \"public\".\"t\" RENAME COLUMN \"name\" TO \"label\"",
                 "ALTER TABLE \"public\".\"t\" RENAME COLUMN \"email\" TO \"mail\"",
-                "ALTER TABLE \"public\".\"t\" ALTER COLUMN \"label\" DROP DEFAULT,\n  \
-                 ALTER COLUMN \"label\" TYPE text,\n  \
-                 ALTER COLUMN \"label\" SET DEFAULT 'x'::character varying,\n  \
+                "ALTER TABLE \"public\".\"t\" ALTER COLUMN \"label\" TYPE text,\n  \
                  ALTER COLUMN \"mail\" SET NOT NULL",
                 "COMMENT ON COLUMN \"public\".\"t\".\"mail\" IS 'contact'",
                 "CREATE INDEX \"t_mail_idx\" ON \"public\".\"t\" (\"mail\", \"label\")",
@@ -647,53 +648,101 @@ mod tests {
                 },
             )
         };
-        // The old default comes back after the type change, a new one replaces it, a
-        // column without a default gets the type alone.
+        // A type change alone is TYPE alone, with or without a current default: the server
+        // converts that default with the same assignment cast as the values.
         let ops = [
             retype("price", "numeric(14, 4)", None),
             retype("email", "varchar(320)", None),
-            retype("name", "text", expr("'y'")),
             retype("id", "bigint", None),
         ];
-        let first = statements(&ops);
+        let alone = statements(&ops);
         assert_eq!(
-            first,
+            alone,
             [
-                "ALTER TABLE \"public\".\"t\" ALTER COLUMN \"id\" DROP DEFAULT,\n  \
-              ALTER COLUMN \"id\" TYPE bigint,\n  \
-              ALTER COLUMN \"id\" SET DEFAULT nextval('t_id_seq'::regclass),\n  \
-              ALTER COLUMN \"name\" DROP DEFAULT,\n  \
-              ALTER COLUMN \"name\" TYPE text,\n  \
-              ALTER COLUMN \"name\" SET DEFAULT 'y',\n  \
-              ALTER COLUMN \"email\" TYPE varchar(320),\n  \
-              ALTER COLUMN \"price\" DROP DEFAULT,\n  \
-              ALTER COLUMN \"price\" TYPE numeric(14, 4),\n  \
-              ALTER COLUMN \"price\" SET DEFAULT 0"
+                "ALTER TABLE \"public\".\"t\" ALTER COLUMN \"id\" TYPE bigint,\n  \
+                 ALTER COLUMN \"email\" TYPE varchar(320),\n  \
+                 ALTER COLUMN \"price\" TYPE numeric(14, 4)"
             ]
         );
 
-        // Dropping the default with the type change: dropped once, not set again; a NULL
-        // default is set as such.
+        // With a default change: the old default is dropped first (never cast), then the
+        // new one is set, or none (dropped once), or NULL; also on a column without one.
         let ops = [
             retype("price", "integer", Some(ColumnDefault::None)),
             retype("name", "text", Some(ColumnDefault::Null)),
+            retype("email", "varchar(320)", expr("'none'")),
+            retype("id", "bigint", expr("0")),
         ];
-        let second = statements(&ops);
+        let wrapped = statements(&ops);
         assert_eq!(
-            second,
+            wrapped,
             [
-                "ALTER TABLE \"public\".\"t\" ALTER COLUMN \"name\" DROP DEFAULT,\n  \
-              ALTER COLUMN \"name\" TYPE text,\n  \
-              ALTER COLUMN \"name\" SET DEFAULT NULL,\n  \
-              ALTER COLUMN \"price\" DROP DEFAULT,\n  \
-              ALTER COLUMN \"price\" TYPE integer"
+                "ALTER TABLE \"public\".\"t\" ALTER COLUMN \"id\" DROP DEFAULT,\n  \
+                 ALTER COLUMN \"id\" TYPE bigint,\n  \
+                 ALTER COLUMN \"id\" SET DEFAULT 0,\n  \
+                 ALTER COLUMN \"name\" DROP DEFAULT,\n  \
+                 ALTER COLUMN \"name\" TYPE text,\n  \
+                 ALTER COLUMN \"name\" SET DEFAULT NULL,\n  \
+                 ALTER COLUMN \"email\" DROP DEFAULT,\n  \
+                 ALTER COLUMN \"email\" TYPE varchar(320),\n  \
+                 ALTER COLUMN \"email\" SET DEFAULT 'none',\n  \
+                 ALTER COLUMN \"price\" DROP DEFAULT,\n  \
+                 ALTER COLUMN \"price\" TYPE integer"
             ]
         );
 
-        // Never a USING (spec D7): the server's assignment cast refuses what would not fit.
-        for sql in first.iter().chain(&second) {
+        for sql in alone.iter().chain(&wrapped) {
+            // Never a USING (spec D7): the server's assignment cast refuses what would not fit.
             assert!(!sql.contains("USING"), "{sql}");
+            // The current defaults (`pg_get_expr` text, which depends on the session that
+            // read it) are never written back.
+            assert!(!sql.contains("nextval("), "{sql}");
+            assert!(!sql.contains("'x'::character varying"), "{sql}");
         }
+    }
+
+    #[test]
+    fn typed_fragments_are_written_byte_for_byte() {
+        // What `ddl::fragment` checked is what runs: no trimming, no rewriting.
+        let type_name = "numeric( 12 ,\t2 )";
+        let default = "'  é\u{a0}  '::text";
+        let ops = [
+            alter(
+                "price",
+                ColumnPatch {
+                    type_name: Some(type_name.into()),
+                    default: expr(default),
+                    ..ColumnPatch::default()
+                },
+            ),
+            alter(
+                "note",
+                ColumnPatch {
+                    type_name: Some("character  varying(20)".into()),
+                    ..ColumnPatch::default()
+                },
+            ),
+            add(
+                "x",
+                type_name,
+                false,
+                ColumnDefault::Expression(default.into()),
+            ),
+        ];
+        let sql = statements(&ops);
+        assert_eq!(
+            sql,
+            [format!(
+                "ALTER TABLE \"public\".\"t\" ALTER COLUMN \"price\" DROP DEFAULT,\n  \
+                 ALTER COLUMN \"price\" TYPE {type_name},\n  \
+                 ALTER COLUMN \"price\" SET DEFAULT {default},\n  \
+                 ALTER COLUMN \"note\" TYPE character  varying(20),\n  \
+                 ADD COLUMN \"x\" {type_name} NOT NULL DEFAULT {default}"
+            )]
+        );
+        // Each fragment appears as the exact bytes it was given.
+        assert_eq!(sql[0].matches(type_name).count(), 2);
+        assert_eq!(sql[0].matches(default).count(), 2);
     }
 
     #[test]
@@ -738,9 +787,7 @@ mod tests {
               ALTER COLUMN \"name\" DROP DEFAULT,\n  \
               ALTER COLUMN \"email\" SET NOT NULL,\n  \
               ALTER COLUMN \"email\" SET DEFAULT '',\n  \
-              ALTER COLUMN \"price\" DROP DEFAULT,\n  \
               ALTER COLUMN \"price\" TYPE numeric(14, 4),\n  \
-              ALTER COLUMN \"price\" SET DEFAULT 0,\n  \
               ALTER COLUMN \"price\" SET NOT NULL,\n  \
               ALTER COLUMN \"note\" SET DEFAULT NULL"
             ]
@@ -1026,8 +1073,34 @@ mod tests {
                 "CREATE INDEX t_price_partial_idx ON public.t USING btree (price) \
                  WHERE (email IS NOT NULL)",
             ),
+            index(
+                "t_types_idx",
+                &[
+                    "((name)::character varying)",
+                    "((name)::timestamp with time zone)",
+                ],
+                false,
+                "CREATE INDEX t_types_idx ON public.t USING btree \
+                 (((name)::character varying), ((name)::timestamp with time zone))",
+            ),
+            index(
+                "t_ops_idx",
+                &["name", "lower((name)::text)"],
+                false,
+                "CREATE INDEX t_ops_idx ON public.t USING btree \
+                 (name varchar_pattern_ops, lower((name)::text) text_pattern_ops DESC)",
+            ),
         ]);
-        info.columns.push(column("spare", "text", true, None));
+        for name in [
+            "spare",
+            "varying",
+            "time",
+            "zone",
+            "varchar_pattern_ops",
+            "text_pattern_ops",
+        ] {
+            info.columns.push(column(name, "text", true, None));
+        }
         let notes = |ops: &[AlterOp]| plan(&info, &ctx(), ops).expect("plan").notes;
         let drop_email = AlterOp::DropColumn {
             name: "email".into(),
@@ -1084,13 +1157,21 @@ mod tests {
                 names: vec!["t_note_partial_idx".into()],
             }]
         );
-        // No index uses the column, or no column dropped: no note.
-        assert!(
-            notes(&[AlterOp::DropColumn {
-                name: "spare".into(),
-            }])
-            .is_empty()
-        );
+        // No index uses the column, or no column dropped: no note. The words of a type
+        // after `::` and the operator classes are not columns.
+        for name in [
+            "spare",
+            "varying",
+            "time",
+            "zone",
+            "varchar_pattern_ops",
+            "text_pattern_ops",
+        ] {
+            assert!(
+                notes(&[AlterOp::DropColumn { name: name.into() }]).is_empty(),
+                "{name}"
+            );
+        }
         assert!(
             notes(&[alter(
                 "email",
