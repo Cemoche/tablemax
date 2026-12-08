@@ -13,9 +13,18 @@ import { flushPending } from "../lib/pendingFlush";
 import { onFlushRequested } from "../lib/windowClose";
 import type { Dialect, DriverKind, ObjectRef } from "../lib/types";
 import { useConnections } from "./connections";
-import { type Tab, type Workspace, useWorkspaces } from "./workspaces";
+import {
+  type PaneIndex,
+  type SplitDirection,
+  type Tab,
+  type Workspace,
+  normalizeSplit,
+  paneOf,
+  useWorkspaces,
+} from "./workspaces";
 
-export type SessionTab =
+/** `pane` (optional, split view): 1 for a tab of the second pane of a split workspace. */
+export type SessionTab = (
   /** `title` (optional, Task 4): the name the user gave the tab, when not the table's. */
   | { kind: "table"; object: ObjectRef; preview: boolean; title?: string }
   /**
@@ -23,14 +32,32 @@ export type SessionTab =
    * `database` (optional, Plan 4 review): the database its SQL session was opened on.
    * The SQL text is kept as typed: it is the user's own unsaved document, like a file.
    */
-  | { kind: "query"; title: string; sql: string; savedName?: string; database?: string };
+  | { kind: "query"; title: string; sql: string; savedName?: string; database?: string }
+) & { pane?: 1 };
+
+/**
+ * The two panes of a split workspace (split view, optional): `focusedPane` is the pane the
+ * user works in, whose active tab is the workspace's `activeTabIndex`; `otherActiveTabIndex`
+ * is the active tab of the other pane.
+ */
+export interface SessionSplit {
+  direction: SplitDirection;
+  ratio: number;
+  focusedPane: PaneIndex;
+  otherActiveTabIndex: number | null;
+}
 
 export interface SessionWorkspace {
   connectionId: string;
   currentSchema: string | null;
   database: string | null;
+  /**
+   * The active tab of the focused pane. A version without the split view ignores `split`
+   * and `pane` and restores every tab in one pane, with this one active.
+   */
   activeTabIndex: number | null;
   tabs: SessionTab[];
+  split?: SessionSplit;
 }
 
 export interface SessionSnapshot {
@@ -45,6 +72,30 @@ export const SESSION_SAVE_DELAY_MS = 1000;
 /** Prefix of the frontend ids of restored workspaces, replaced by the backend id on connect. */
 export const RESTORED_ID_PREFIX = "restored:";
 
+/**
+ * `sw` with the panes of `w` (the workspace it was written from, tabs in the same order):
+ * `pane` on the second pane's tabs and the `split`. A workspace that is not split (or whose
+ * split has an empty pane, dropped at restore anyway) is written as before the split view.
+ */
+function withSplit(w: Workspace, sw: SessionWorkspace): SessionWorkspace {
+  const split = w.split;
+  if (!split) return sw;
+  const index = w.tabs.findIndex((t) => t.id === split.otherActiveTabId);
+  return {
+    ...sw,
+    tabs: sw.tabs.map((t, i) => (paneOf(w.tabs[i]) === 1 ? { ...t, pane: 1 } : t)),
+    split: {
+      direction: split.direction,
+      ratio: split.ratio,
+      focusedPane: split.focused,
+      otherActiveTabIndex: index < 0 ? null : index,
+    },
+  };
+}
+
+/** A split workspace as it would come back from the session (an empty pane ends it). */
+const saved = (w: Workspace) => (w.split ? normalizeSplit(w) : w);
+
 /** The persisted view of the store. Fields are picked one by one: nothing else leaks in. */
 export function snapshot(state: {
   workspaces: Workspace[];
@@ -54,7 +105,7 @@ export function snapshot(state: {
   return {
     version: 1,
     activeWorkspaceIndex: index(state.workspaces.findIndex((w) => w.id === state.activeWorkspaceId)),
-    workspaces: state.workspaces.map((w) => ({
+    workspaces: state.workspaces.map(saved).map((w) => withSplit(w, {
       connectionId: w.connectionId,
       currentSchema: w.currentSchema,
       database: w.database,
@@ -122,18 +173,38 @@ function parseTab(v: unknown): SessionTab | null {
   return null;
 }
 
+/**
+ * A stored split (its indices into the stored tabs), or null when absent or not one this
+ * version can show: the workspace then comes back in one pane, the document stays valid.
+ */
+function parseSplit(v: unknown, tabCount: number): SessionSplit | null {
+  if (!isObj(v)) return null;
+  const { direction, ratio, focusedPane, otherActiveTabIndex: other } = v;
+  if (direction !== "right" && direction !== "down") return null;
+  if (typeof ratio !== "number" || !(ratio >= 0 && ratio <= 1)) return null;
+  if (focusedPane !== 0 && focusedPane !== 1) return null;
+  if (other !== null && !(Number.isInteger(other) && (other as number) >= 0 && (other as number) < tabCount)) {
+    return null;
+  }
+  return { direction, ratio, focusedPane, otherActiveTabIndex: other as number | null };
+}
+
 function parseWorkspace(v: unknown): SessionWorkspace | null {
   if (!isObj(v) || typeof v.connectionId !== "string") return null;
   if (!isStrOrNull(v.currentSchema) || !isStrOrNull(v.database) || !Array.isArray(v.tabs)) return null;
   if (!isIndex(v.activeTabIndex, v.tabs.length)) return null;
+  const split = parseSplit(v.split, v.tabs.length);
   const tabs: SessionTab[] = [];
   let activeTabIndex: number | null = null;
+  let otherActiveTabIndex: number | null = null;
   for (const [i, t] of v.tabs.entries()) {
     if (isObj(t) && typeof t.kind === "string" && !KNOWN_TAB_KINDS.includes(t.kind)) continue;
     const tab = parseTab(t);
     if (!tab) return null;
     if (i === v.activeTabIndex) activeTabIndex = tabs.length;
-    tabs.push(tab);
+    if (i === split?.otherActiveTabIndex) otherActiveTabIndex = tabs.length;
+    // Any other `pane`, or one without a split, is dropped: the tab is in the first pane.
+    tabs.push(split && isObj(t) && t.pane === 1 ? { ...tab, pane: 1 } : tab);
   }
   return {
     connectionId: v.connectionId,
@@ -141,6 +212,7 @@ function parseWorkspace(v: unknown): SessionWorkspace | null {
     database: v.database,
     activeTabIndex,
     tabs,
+    ...(split ? { split: { ...split, otherActiveTabIndex } } : {}),
   };
 }
 
@@ -175,7 +247,7 @@ function restoredWorkspaces(snap: SessionSnapshot): { workspaces: Workspace[]; a
   snap.workspaces.forEach((sw, i) => {
     const cfg = items.find((c) => c.id === sw.connectionId);
     if (!cfg) return;
-    const tabs = sw.tabs.map(
+    const built = sw.tabs.map(
       (t): Tab =>
         t.kind === "table"
           ? {
@@ -201,7 +273,12 @@ function restoredWorkspaces(snap: SessionSnapshot): { workspaces: Workspace[]; a
               ...(t.database ? { database: t.database } : {}),
             },
     );
+    const split = sw.split;
+    const tabs = split ? built.map((t, i): Tab => (sw.tabs[i].pane === 1 ? { ...t, pane: 1 } : t)) : built;
     const active = sw.activeTabIndex === null ? null : tabs[sw.activeTabIndex];
+    const other = split && split.otherActiveTabIndex !== null ? tabs[split.otherActiveTabIndex] : null;
+    /** Each pane's active tab leads its mru. */
+    const first = [active, other].filter((t): t is Tab => !!t);
     const ws: Workspace = {
       id: `${RESTORED_ID_PREFIX}${crypto.randomUUID()}`,
       connectionId: cfg.id,
@@ -216,10 +293,21 @@ function restoredWorkspaces(snap: SessionSnapshot): { workspaces: Workspace[]; a
       currentSchema: sw.currentSchema,
       tabs,
       activeTabId: active?.id ?? null,
-      mru: active ? [active.id, ...tabs.filter((t) => t !== active).map((t) => t.id)] : tabs.map((t) => t.id),
+      mru: [...first, ...tabs.filter((t) => !first.includes(t))].map((t) => t.id),
+      ...(split
+        ? {
+            split: {
+              direction: split.direction,
+              ratio: split.ratio,
+              focused: split.focusedPane,
+              otherActiveTabId: other?.id ?? null,
+            },
+          }
+        : {}),
     };
     if (i === snap.activeWorkspaceIndex) activeId = ws.id;
-    workspaces.push(ws);
+    // A split with an empty pane, or active tabs outside their pane, is repaired here.
+    workspaces.push(normalizeSplit(ws));
   });
   return { workspaces, activeId };
 }

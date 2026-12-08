@@ -9,7 +9,7 @@ import {
   snapshot,
   startSessionAutosave,
 } from "./session";
-import { type Workspace, useWorkspaces } from "./workspaces";
+import { type PaneIndex, type Tab, type Workspace, paneActiveTabId, paneMru, paneTabs, useWorkspaces } from "./workspaces";
 
 vi.mock("../lib/ipc");
 
@@ -417,4 +417,228 @@ test("a renamed table tab keeps its name through the snapshot (optional field)",
   vi.mocked(ipc.sessionLoad).mockResolvedValue(JSON.stringify(s));
   await restoreSession();
   expect(state().workspaces[0].tabs.map((t) => t.title)).toEqual(["People", "orders"]);
+});
+
+// ---- Split view étape 1, Task 3: the pane layout (optional fields, version 1) ----
+
+/** Pane 0: log (preview), orders (active there); pane 1 (focused): Query 3, items (active). */
+const splitWorkspace = (over: Partial<Workspace> = {}): Workspace =>
+  workspace({
+    tabs: [
+      { id: "t1", kind: "table", object: { schema: "audit", name: "log" }, title: "log", preview: true },
+      { id: "t2", kind: "query", title: "Query 3", sql: "select 1", sqlSessionId: "s1", pane: 1 },
+      { id: "t3", kind: "table", object: { schema: "public", name: "orders" }, title: "orders", preview: false },
+      { id: "t4", kind: "table", object: { schema: "public", name: "items" }, title: "items", preview: true, pane: 1 },
+    ],
+    activeTabId: "t4",
+    mru: ["t4", "t2", "t3", "t1"],
+    split: { direction: "down", ratio: 0.35, focused: 1, otherActiveTabId: "t3" },
+    ...over,
+  });
+
+const splitSnap = () =>
+  snapshot({ workspaces: [splitWorkspace(), workspace({ id: "w2", connectionId: "c2", tabs: [], activeTabId: null, mru: [] })], activeWorkspaceId: "w1" });
+
+/** The titles of the restored workspace's tabs of `pane`. */
+const paneTitles = (w: Workspace, pane: PaneIndex) => paneTabs(w, pane).map((t) => t.title);
+const titleOf = (w: Workspace, id: string | null) => w.tabs.find((t) => t.id === id)?.title ?? null;
+
+test("snapshot_without_split_is_unchanged", () => {
+  const w = workspace({
+    tabs: [
+      { id: "t1", kind: "table", object: { schema: "audit", name: "log" }, title: "log", preview: true },
+      { id: "t3", kind: "table", object: { schema: "public", name: "orders" }, title: "Orders!", preview: false },
+      { id: "t2", kind: "query", title: "Query 3", sql: "select 1", sqlSessionId: "s1", savedName: "daily", database: "app" },
+    ],
+    activeTabId: "t2",
+    mru: ["t2", "t3", "t1"],
+    split: null,
+  });
+  // Written by `main` before the split view, character for character.
+  expect(JSON.stringify(snapshot({ workspaces: [w, workspace({ id: "w2", connectionId: "c2", tabs: [], activeTabId: null, mru: [] })], activeWorkspaceId: "w1" }))).toBe(
+    '{"version":1,"activeWorkspaceIndex":0,"workspaces":[{"connectionId":"c1","currentSchema":"audit","database":"app",' +
+      '"activeTabIndex":2,"tabs":[{"kind":"table","object":{"schema":"audit","name":"log"},"preview":true},' +
+      '{"kind":"table","object":{"schema":"public","name":"orders"},"preview":false,"title":"Orders!"},' +
+      '{"kind":"query","title":"Query 3","sql":"select 1","savedName":"daily","database":"app"}]},' +
+      '{"connectionId":"c2","currentSchema":"audit","database":"app","activeTabIndex":null,"tabs":[]}]}',
+  );
+});
+
+test("a split workspace writes its panes and layout as optional fields", () => {
+  const s = splitSnap();
+  expect(s.workspaces[0]).toEqual({
+    connectionId: "c1",
+    currentSchema: "audit",
+    database: "app",
+    // The focused pane's active tab: what an earlier version restores in its one pane.
+    activeTabIndex: 3,
+    tabs: [
+      { kind: "table", object: { schema: "audit", name: "log" }, preview: true },
+      { kind: "query", title: "Query 3", sql: "select 1", pane: 1 },
+      { kind: "table", object: { schema: "public", name: "orders" }, preview: false },
+      { kind: "table", object: { schema: "public", name: "items" }, preview: true, pane: 1 },
+    ],
+    split: { direction: "down", ratio: 0.35, focusedPane: 1, otherActiveTabIndex: 2 },
+  });
+  // The other workspace is not split: the shape of earlier versions.
+  expect(s.workspaces[1]).not.toHaveProperty("split");
+  expect(parseSnapshot(JSON.stringify(s))).toEqual(s);
+});
+
+test("split_round_trip", async () => {
+  const s = splitSnap();
+  vi.mocked(ipc.sessionLoad).mockResolvedValue(JSON.stringify(s));
+  await restoreSession();
+  const w = state().workspaces[0];
+  expect(w.tabs.map((t) => t.title)).toEqual(["log", "Query 3", "orders", "items"]);
+  expect(paneTitles(w, 0)).toEqual(["log", "orders"]);
+  expect(paneTitles(w, 1)).toEqual(["Query 3", "items"]);
+  expect(w.split).toMatchObject({ direction: "down", ratio: 0.35, focused: 1 });
+  expect(titleOf(w, paneActiveTabId(w, 1))).toBe("items");
+  expect(titleOf(w, paneActiveTabId(w, 0))).toBe("orders");
+  expect(titleOf(w, w.activeTabId)).toBe("items");
+  // The active tab of each pane leads that pane's mru.
+  expect(titleOf(w, paneMru(w, 0)[0])).toBe("orders");
+  expect(titleOf(w, paneMru(w, 1)[0])).toBe("items");
+  expect(state().workspaces[1].split ?? null).toBeNull();
+  // And the next snapshot is the same document.
+  expect(snapshot(state())).toEqual(s);
+});
+
+test("a split whose pane is empty is saved as one pane, its active tab kept", () => {
+  // Split without a SQL editor: the new pane is empty and focused.
+  const w = splitWorkspace({
+    tabs: splitWorkspace().tabs.map((t): Tab => {
+      const copy = { ...t };
+      delete copy.pane;
+      return copy;
+    }),
+    activeTabId: null,
+    split: { direction: "right", ratio: 0.5, focused: 1, otherActiveTabId: "t3" },
+  });
+  const s = snapshot({ workspaces: [w], activeWorkspaceId: "w1" });
+  expect(s.workspaces[0]).not.toHaveProperty("split");
+  expect(s.workspaces[0].tabs.some((t) => "pane" in t)).toBe(false);
+  expect(s.workspaces[0].activeTabIndex).toBe(2);
+});
+
+test("invalid_split_is_dropped_not_fatal", async () => {
+  const s = splitSnap();
+  const variants: [string, (split: Record<string, unknown>, ws: Record<string, unknown>) => void][] = [
+    ["an unknown direction", (sp) => (sp.direction = "left")],
+    ["no direction", (sp) => delete sp.direction],
+    ["a ratio above 1", (sp) => (sp.ratio = 1.5)],
+    ["a negative ratio", (sp) => (sp.ratio = -0.1)],
+    ["a ratio as text", (sp) => (sp.ratio = "0.5")],
+    ["a null ratio (NaN in JSON)", (sp) => (sp.ratio = null)],
+    ["focused pane 2", (sp) => (sp.focusedPane = 2)],
+    ["focused pane as text", (sp) => (sp.focusedPane = "1")],
+    ["an index past the tabs", (sp) => (sp.otherActiveTabIndex = 4)],
+    ["a negative index", (sp) => (sp.otherActiveTabIndex = -1)],
+    ["a fractional index", (sp) => (sp.otherActiveTabIndex = 0.5)],
+    ["an index as text", (sp) => (sp.otherActiveTabIndex = "2")],
+    ["no index", (sp) => delete sp.otherActiveTabIndex],
+    ["a split that is not an object", (_, ws) => (ws.split = "down")],
+    ["a split that is an array", (_, ws) => (ws.split = [])],
+  ];
+  for (const [what, spoil] of variants) {
+    const copy = JSON.parse(JSON.stringify(s));
+    spoil(copy.workspaces[0].split, copy.workspaces[0]);
+    const parsed = parseSnapshot(JSON.stringify(copy));
+    expect(parsed, what).not.toBeNull();
+    expect(parsed?.workspaces, what).toHaveLength(2);
+    const [w] = parsed?.workspaces ?? [];
+    expect(w, what).not.toHaveProperty("split");
+    expect(w.tabs, what).toHaveLength(4);
+    expect(w.tabs.some((t) => "pane" in t), what).toBe(false);
+    expect(w.activeTabIndex, what).toBe(3);
+  }
+  // Restored: one pane, every tab, the same active tab.
+  const copy = JSON.parse(JSON.stringify(s));
+  copy.workspaces[0].split.direction = "left";
+  vi.mocked(ipc.sessionLoad).mockResolvedValue(JSON.stringify(copy));
+  await restoreSession();
+  const w = state().workspaces[0];
+  expect(w.split ?? null).toBeNull();
+  expect(w.tabs.map((t) => [t.title, t.pane])).toEqual([
+    ["log", undefined],
+    ["Query 3", undefined],
+    ["orders", undefined],
+    ["items", undefined],
+  ]);
+  expect(titleOf(w, w.activeTabId)).toBe("items");
+  expect(state().workspaces).toHaveLength(2);
+});
+
+test("pane_field_ignored_without_split", async () => {
+  const s = splitSnap();
+  const copy = JSON.parse(JSON.stringify(s));
+  delete copy.workspaces[0].split;
+  const parsed = parseSnapshot(JSON.stringify(copy));
+  expect(parsed?.workspaces[0].tabs.some((t) => "pane" in t)).toBe(false);
+  // A pane other than 1, with a valid split: that tab is in the first pane.
+  const odd = JSON.parse(JSON.stringify(s));
+  odd.workspaces[0].tabs[1].pane = 2;
+  odd.workspaces[0].tabs[3].pane = "1";
+  odd.workspaces[0].tabs[0].pane = true;
+  expect(parseSnapshot(JSON.stringify(odd))?.workspaces[0].tabs.some((t) => "pane" in t)).toBe(false);
+  odd.workspaces[0].tabs[3].pane = 1;
+  expect(parseSnapshot(JSON.stringify(odd))?.workspaces[0].tabs.map((t) => t.pane)).toEqual([undefined, undefined, undefined, 1]);
+  vi.mocked(ipc.sessionLoad).mockResolvedValue(JSON.stringify(copy));
+  await restoreSession();
+  const w = state().workspaces[0];
+  expect(w.split ?? null).toBeNull();
+  expect(w.tabs.every((t) => t.pane === undefined)).toBe(true);
+  expect(titleOf(w, w.activeTabId)).toBe("items");
+});
+
+test("restored_split_with_empty_pane_is_dropped", async () => {
+  // Every tab in the first pane: one pane, the active tab kept.
+  const allLeft = JSON.parse(JSON.stringify(splitSnap()));
+  for (const t of allLeft.workspaces[0].tabs) delete t.pane;
+  vi.mocked(ipc.sessionLoad).mockResolvedValue(JSON.stringify(allLeft));
+  await restoreSession();
+  let w = state().workspaces[0];
+  expect(w.split).toBeNull();
+  expect(w.tabs.map((t) => t.title)).toEqual(["log", "Query 3", "orders", "items"]);
+  expect(titleOf(w, w.activeTabId)).toBe("items");
+
+  // The focused pane empty (no active tab there): the other pane's active tab is active.
+  useWorkspaces.setState({ workspaces: [], activeWorkspaceId: null });
+  const emptyFocused = JSON.parse(JSON.stringify(allLeft));
+  emptyFocused.workspaces[0].activeTabIndex = null;
+  vi.mocked(ipc.sessionLoad).mockResolvedValue(JSON.stringify(emptyFocused));
+  await restoreSession();
+  w = state().workspaces[0];
+  expect(w.split).toBeNull();
+  expect(w.tabs).toHaveLength(4);
+  expect(titleOf(w, w.activeTabId)).toBe("orders");
+});
+
+test("skipped_tab_kinds_keep_split_indices_right", async () => {
+  const s = JSON.parse(JSON.stringify(splitSnap()));
+  const ws0 = s.workspaces[0];
+  // A tab kind from a later version, before both active tabs.
+  ws0.tabs.splice(1, 0, { kind: "chart", spec: {}, pane: 1 });
+  ws0.activeTabIndex = 4;
+  ws0.split.otherActiveTabIndex = 3;
+  const parsed = parseSnapshot(JSON.stringify(s));
+  expect(parsed).toEqual(splitSnap());
+  vi.mocked(ipc.sessionLoad).mockResolvedValue(JSON.stringify(s));
+  await restoreSession();
+  const w = state().workspaces[0];
+  expect(titleOf(w, w.activeTabId)).toBe("items");
+  expect(titleOf(w, w.split?.otherActiveTabId ?? null)).toBe("orders");
+
+  // The other pane's active tab is the unknown one: its pane takes its most recent tab.
+  useWorkspaces.setState({ workspaces: [], activeWorkspaceId: null });
+  ws0.split.otherActiveTabIndex = 1;
+  expect(parseSnapshot(JSON.stringify(s))?.workspaces[0].split?.otherActiveTabIndex).toBeNull();
+  vi.mocked(ipc.sessionLoad).mockResolvedValue(JSON.stringify(s));
+  await restoreSession();
+  const v = state().workspaces[0];
+  expect(v.split).toMatchObject({ focused: 1 });
+  // The restored mru: the focused pane's active tab, then the tabs in order.
+  expect(titleOf(v, v.split?.otherActiveTabId ?? null)).toBe("log");
+  expect(titleOf(v, v.activeTabId)).toBe("items");
 });
