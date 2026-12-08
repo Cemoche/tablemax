@@ -20,7 +20,7 @@ import { useLiveEnv } from "../workspace/useLiveEnv";
 import { runHasResults, useQueryRuns } from "../../stores/queryRuns";
 import { useSavedQueries } from "../../stores/savedQueries";
 import { useSettings } from "../../stores/settings";
-import { type Tab, type Workspace, sqlDialect, useWorkspaces } from "../../stores/workspaces";
+import { type Tab, type Workspace, capabilitiesOf, sqlDialect, useWorkspaces } from "../../stores/workspaces";
 import { buildCompletionSource } from "./completion";
 import { ConfirmDialog, NameDialog } from "./Dialogs";
 import { runEditorCommand } from "./editorCommands";
@@ -210,10 +210,13 @@ export function QueryTab({ workspace, tab }: Props) {
     let sessionId = currentSessionId(wsId, tabId);
     try {
       if (!sessionId) {
-        // PostgreSQL: the tab stays on the database of its first session, even after the
-        // workspace switched database (a lost session reopens there).
+        // A connection that switches database (PostgreSQL, SQL Server): the tab stays on the
+        // database of its first session, even after the workspace switched database (a lost
+        // session reopens there).
         const current = useWorkspaces.getState().workspaces.find((w) => w.id === wsId)?.database ?? null;
-        const database = dialect === "postgres" ? (currentTab(wsId, tabId)?.database ?? current) : null;
+        const database = capabilitiesOf(workspace).databaseSwitch
+          ? (currentTab(wsId, tabId)?.database ?? current)
+          : null;
         const opened = await ipc.sqlSessionOpen(wsId, database);
         if (!tabExists(wsId, tabId)) {
           // Tab closed while the session was opening: nothing owns it any more.

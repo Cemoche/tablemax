@@ -23,7 +23,22 @@ const DEFAULT_PORT: Record<DriverKind, number> = {
   mySql: 3306,
   mariaDb: 3306,
   sqlite: 0,
+  sqlServer: 1433,
   mongoDb: 27017,
+};
+
+/** Drivers that take a CA file only: a client certificate and key are dropped on the way in. */
+const takesClientCert = (kind: DriverKind): boolean => {
+  switch (kind) {
+    case "postgres":
+    case "mySql":
+    case "mariaDb":
+    case "sqlite":
+      return true;
+    case "sqlServer":
+    case "mongoDb":
+      return false;
+  }
 };
 
 export const blankConnection = (): ConnectionConfig => ({
@@ -95,8 +110,8 @@ export const driverPatch = (c: ConnectionConfig, kind: DriverKind): Partial<Conn
         : c.passwordMode,
   // The MongoDB settings exist on a MongoDB connection only.
   mongo: kind === "mongoDb" ? (c.mongo ?? blankMongo()) : null,
-  // MongoDB takes no client certificate (its form has no field to clear one).
-  ...(kind === "mongoDb" ? { ssl: { ...c.ssl, certFile: null, keyFile: null } } : {}),
+  // MongoDB and SQL Server take no client certificate (their forms have no field to clear one).
+  ...(takesClientCert(kind) ? {} : { ssl: { ...c.ssl, certFile: null, keyFile: null } }),
 });
 
 /**

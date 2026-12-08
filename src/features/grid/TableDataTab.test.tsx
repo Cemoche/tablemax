@@ -1952,6 +1952,41 @@ test("no '= value' quick filter on a PostgreSQL json column (json has no =); jso
   expect(screen.getByRole("menuitem", { name: strings.grid.menu.filterEquals("note", "note 1") })).toBeInTheDocument();
 });
 
+test("no_equals_filter_on_ntext", async () => {
+  // T-SQL has no = operator for text, ntext, image and xml: the "= value" filter would fail.
+  const withType = (baseType: string) =>
+    tableInfo({
+      columns: tableInfo().columns.map((c) => (c.name === "note" ? { ...c, typeName: baseType, baseType } : c)),
+    });
+  vi.mocked(ipc.tablePage).mockResolvedValue(lines(2));
+  vi.mocked(ipc.tableCount).mockResolvedValue({ t: "exact", v: 2 });
+  const equals = () => screen.queryByRole("menuitem", { name: strings.grid.menu.filterEquals("note", "note 1") });
+  let n = 0;
+  const menuOn = async (dialect: "sqlServer" | "postgres" | "mySql", baseType: string) => {
+    vi.mocked(ipc.tableInfo).mockResolvedValue(withType(baseType));
+    const view = render(<TableDataTab workspaceId="w1" tabId={`ne${n++}`} object={obj} dialect={dialect} />);
+    await waitFor(() => expect(grid?.editing?.model.info?.columns[3].baseType).toBe(baseType));
+    act(() => grid!.editing!.onContextMenu(1, 3, 5, 5));
+    expect(screen.getByRole("menuitem", { name: strings.grid.menu.filterIsNull("note") })).toBeInTheDocument();
+    return view;
+  };
+  for (const baseType of ["ntext", "text", "xml", "image", " NText "]) {
+    const view = await menuOn("sqlServer", baseType);
+    expect(equals(), baseType).toBeNull();
+    view.unmount();
+  }
+  // nvarchar(max) and the other types keep it.
+  const kept = await menuOn("sqlServer", "nvarchar");
+  expect(equals()).toBeInTheDocument();
+  kept.unmount();
+  // `text` has an = operator on PostgreSQL and MySQL.
+  for (const dialect of ["postgres", "mySql"] as const) {
+    const view = await menuOn(dialect, "text");
+    expect(equals(), dialect).toBeInTheDocument();
+    view.unmount();
+  }
+});
+
 test("duplicating several rows inserts them in row order, even when one must load a value first (fix 8)", async () => {
   const data = lines(2);
   data.rows[0][3] = { t: "longText", v: { preview: "abc", len: 20000 } };

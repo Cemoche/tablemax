@@ -3,8 +3,8 @@
 // driver/{mod,tls,meta,query,dml}.rs and import/{mod,tableplus}.rs.
 // Pinned by types.shape.test.ts.
 
-export type DriverKind = "postgres" | "mySql" | "mariaDb" | "sqlite" | "mongoDb";
-export type Dialect = "postgres" | "mySql" | "sqlite";
+export type DriverKind = "postgres" | "mySql" | "mariaDb" | "sqlite" | "sqlServer" | "mongoDb";
+export type Dialect = "postgres" | "mySql" | "sqlite" | "sqlServer";
 export type EnvTag = "local" | "dev" | "staging" | "prod";
 export type PasswordMode = "keyring" | "ask" | "none";
 /**
@@ -109,6 +109,7 @@ export interface MongoSettings {
 /** Feature flags of the running app (flags.rs AppFlags). */
 export interface AppFlags {
   mongodb: boolean;
+  sqlserver: boolean;
 }
 
 /**
