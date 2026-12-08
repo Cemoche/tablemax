@@ -339,6 +339,9 @@ pub struct SessionManager {
     known_hosts: KnownHosts,
     /// Replaces `~/.ssh/config` (tests); otherwise it is re-read at each connect.
     ssh_config: Option<Arc<SshConfigFile>>,
+    /// The experimental engines switched on: read from the environment once, when the
+    /// manager is built ([`Self::with_flags`] replaces them in tests).
+    flags: flags::AppFlags,
     /// Previewed imports (with their secrets) waiting for a commit.
     imports: PendingImports,
     /// The export file last picked for an import, re-read by a retry.
@@ -386,19 +389,39 @@ where
 /// the DB host as seen from the SSH server, which is also the TLS name). A direct
 /// connection counts its bytes into `traffic` when given (through SSH the tunnel does).
 async fn connect(
+    flags: flags::AppFlags,
     cfg: &ConnectionConfig,
     password: Option<String>,
     tunnel: Option<&SshTunnel>,
     traffic: Option<&Arc<Traffic>>,
 ) -> AppResult<AnySession> {
-    check_sqlserver_config(cfg)?;
-    check_mongo_config(cfg)?;
-    check_redis_config(cfg)?;
+    check_config(cfg, flags)?;
     let mut params = connect_params(cfg, password, tunnel);
     if tunnel.is_none() && counted(cfg) {
         params.traffic = traffic.cloned();
     }
-    driver::connect(&params).await
+    driver::connect_with(&params, flags).await
+}
+
+/// The checks of the experimental engines (SQL Server, MongoDB, Redis) on `cfg`: its
+/// flag in `flags`, then what its driver does not take. To save, to test and to open.
+/// Other drivers pass.
+fn check_config(cfg: &ConnectionConfig, flags: flags::AppFlags) -> AppResult<()> {
+    check_sqlserver_config_with(cfg, flags.sqlserver)?;
+    check_mongo_config_with(cfg, flags.mongodb)?;
+    check_redis_config_with(cfg, flags.redis)
+}
+
+/// [`check_config`] before anything is read or contacted to connect with `cfg` (the
+/// keyring, an SSH server, the database). Provisional: a SQL Server connection is
+/// refused here too while its driver is not built (`sqlserver::not_built`), so a tunnel
+/// never opens for it; the task that builds the driver removes that.
+fn check_connectable(cfg: &ConnectionConfig, flags: flags::AppFlags) -> AppResult<()> {
+    check_config(cfg, flags)?;
+    if cfg.kind == DriverKind::SqlServer {
+        return Err(driver::sqlserver::not_built());
+    }
+    Ok(())
 }
 
 /// Whether a workspace on `cfg` has its network bytes counted: PostgreSQL, MySQL and
@@ -444,11 +467,6 @@ fn connect_params(
         mongo: cfg.mongo.clone(),
         traffic: None,
     }
-}
-
-/// [`check_sqlserver_config_with`] with the `sqlserver` experimental flag.
-fn check_sqlserver_config(cfg: &ConnectionConfig) -> AppResult<()> {
-    check_sqlserver_config_with(cfg, crate::flags::experimental("sqlserver"))
 }
 
 /// The CA file extensions the SQL Server driver reads.
@@ -497,11 +515,6 @@ fn check_sqlserver_config_with(cfg: &ConnectionConfig, enabled: bool) -> AppResu
     Ok(())
 }
 
-/// [`check_mongo_config_with`] with the `mongodb` experimental flag.
-fn check_mongo_config(cfg: &ConnectionConfig) -> AppResult<()> {
-    check_mongo_config_with(cfg, crate::flags::experimental("mongodb"))
-}
-
 /// Refuses a MongoDB connection (to save or to open) while the feature is off
 /// (`enabled`), with an SSL mode the driver does not offer, or without its MongoDB
 /// settings. Other drivers pass.
@@ -523,11 +536,6 @@ fn check_mongo_config_with(cfg: &ConnectionConfig, enabled: bool) -> AppResult<(
         ));
     }
     Ok(())
-}
-
-/// [`check_redis_config_with`] with the `redis` experimental flag.
-fn check_redis_config(cfg: &ConnectionConfig) -> AppResult<()> {
-    check_redis_config_with(cfg, crate::flags::experimental("redis"))
 }
 
 /// Longest Redis key separator, in characters (spec R7).
@@ -789,6 +797,7 @@ impl SessionManager {
             secrets,
             known_hosts,
             ssh_config: None,
+            flags: flags::app_flags(),
             imports: PendingImports::new(IMPORT_TTL),
             import_pick: LastPick::default(),
             state: Mutex::new(State::default()),
@@ -829,6 +838,13 @@ impl SessionManager {
         self
     }
 
+    /// Replaces the experimental flags read from the environment (tests).
+    #[doc(hidden)]
+    pub fn with_flags(mut self, flags: flags::AppFlags) -> Self {
+        self.flags = flags;
+        self
+    }
+
     fn state(&self) -> MutexGuard<'_, State> {
         // Map updates never panic half-way, so a poisoned lock still holds consistent data.
         self.state.lock().unwrap_or_else(|e| e.into_inner())
@@ -853,9 +869,7 @@ impl SessionManager {
         password: Option<String>,
         ssh_secret: Option<String>,
     ) -> AppResult<ConnectionConfig> {
-        check_sqlserver_config(&cfg)?;
-        check_mongo_config(&cfg)?;
-        check_redis_config(&cfg)?;
+        check_config(&cfg, self.flags)?;
         let (st, sec, identity) = (
             self.store.clone(),
             self.secrets.clone(),
@@ -1062,15 +1076,13 @@ impl SessionManager {
         accept_fingerprint: Option<String>,
         traffic: Arc<Traffic>,
     ) -> AppResult<Option<Arc<SshTunnel>>> {
-        // A SQL Server connection that would be refused never reaches the SSH server.
-        check_sqlserver_config(cfg)?;
+        // Nothing reaches the SSH server for a SQL Server, MongoDB or Redis connection
+        // that would be refused.
+        check_connectable(cfg, self.flags)?;
         let Some(ssh) = ssh_of(cfg) else {
             return Ok(None);
         };
-        // Nothing reaches the SSH server for a MongoDB or Redis connection that would be
-        // refused.
-        check_mongo_tunnel_with(cfg, crate::flags::experimental("mongodb"))?;
-        check_redis_config(cfg)?;
+        check_mongo_tunnel_with(cfg, self.flags.mongodb)?;
         with_ssh_timeout(async {
             let secret = self.resolve_ssh_secret(cfg, ssh, ssh_secret).await?;
             let (config, ssh) = (self.ssh_config.clone(), ssh.clone());
@@ -1154,9 +1166,11 @@ impl SessionManager {
         accept_fingerprint: Option<String>,
     ) -> AppResult<String> {
         let mut cfg = cfg.clone();
+        // A refused connection reads no stored config and no keyring entry.
+        check_connectable(&cfg, self.flags)?;
         if cfg.kind == DriverKind::Sqlite {
             // No password, no keyring, no tunnel, no stored identity to check.
-            let session = connect(&cfg, None, None, None).await?;
+            let session = connect(self.flags, &cfg, None, None, None).await?;
             let version = session.base().server_version();
             let _ = session.base().close().await;
             return Ok(version);
@@ -1187,7 +1201,7 @@ impl SessionManager {
         let tunnel = self
             .open_tunnel(cfg, ssh_secret, accept_fingerprint, Arc::default())
             .await?;
-        let result = match connect(cfg, password, tunnel.as_deref(), None).await {
+        let result = match connect(self.flags, cfg, password, tunnel.as_deref(), None).await {
             Ok(session) => {
                 let version = session.base().server_version();
                 let _ = session.base().close().await;
@@ -1214,6 +1228,8 @@ impl SessionManager {
         let store = self.store.clone();
         let id = connection_id.to_string();
         let config = blocking(move || store.get(&id)).await?;
+        // A refused connection reads no keyring entry.
+        check_connectable(&config, self.flags)?;
         let held_password = match config.password_mode {
             PasswordMode::None => None,
             _ if config.kind == DriverKind::Sqlite => None,
@@ -1229,7 +1245,14 @@ impl SessionManager {
             .open_tunnel(&config, ssh_secret, accept_fingerprint, traffic.clone())
             .await?;
         let measured = counted(&config);
-        let browse = match connect(&config, resolved, tunnel.as_deref(), Some(&traffic)).await {
+        let connecting = connect(
+            self.flags,
+            &config,
+            resolved,
+            tunnel.as_deref(),
+            Some(&traffic),
+        );
+        let browse = match connecting.await {
             Ok(browse) => browse,
             Err(e) => {
                 if let Some(t) = tunnel {
@@ -1477,7 +1500,14 @@ impl SessionManager {
             None => None,
         };
         let password = self.resolve_password(&r.config, r.password).await?;
-        let fresh = connect(&cfg, password, tunnel.as_deref(), Some(&r.traffic)).await?;
+        let fresh = connect(
+            self.flags,
+            &cfg,
+            password,
+            tunnel.as_deref(),
+            Some(&r.traffic),
+        )
+        .await?;
         let old = {
             let mut st = self.state();
             st.workspaces.get_mut(workspace_id).map(|ws| {
@@ -1882,7 +1912,15 @@ impl SessionManager {
         let tunnel = self
             .live_tunnel(workspace_id, &opened, &r.slot, r.ssh_secret, &r.traffic)
             .await?;
-        sql_only(connect(&r.config, password, tunnel.as_deref(), Some(&r.traffic)).await?).await
+        let session = connect(
+            self.flags,
+            &r.config,
+            password,
+            tunnel.as_deref(),
+            Some(&r.traffic),
+        )
+        .await?;
+        sql_only(session).await
     }
 
     async fn register_sql_session(
@@ -2173,7 +2211,14 @@ impl SessionManager {
         let password = self.resolve_password(&r.config, r.password).await?;
         let mut cfg = r.config.clone();
         cfg.database = Some(database.to_string());
-        let fresh = connect(&cfg, password, tunnel.as_deref(), Some(&r.traffic)).await?;
+        let fresh = connect(
+            self.flags,
+            &cfg,
+            password,
+            tunnel.as_deref(),
+            Some(&r.traffic),
+        )
+        .await?;
         let swapped = {
             let mut st = self.state();
             st.workspaces.get_mut(workspace_id).map(|ws| {
@@ -4998,15 +5043,54 @@ mod tests {
         check_sqlserver_config_with(&mongo_cfg(SslMode::Require), false).unwrap();
     }
 
-    /// With the flag off (it is unless `TABLEMAX_EXPERIMENTAL` names `sqlserver`), a SQL
-    /// Server connection is not saved, not tested and not opened, and nothing reaches
-    /// an SSH server for it (nothing listens on port 1: trying would be a Connection
-    /// error, not Invalid).
+    /// A manager under `flags` (not the environment's) whose keyring counts its reads.
+    fn flagged(
+        flags: flags::AppFlags,
+    ) -> (tempfile::TempDir, Arc<CountingSecrets>, SessionManager) {
+        let secrets = Arc::new(CountingSecrets {
+            inner: MemorySecretStore::new(),
+            gets: AtomicUsize::new(0),
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = manager(&dir, secrets.clone()).with_flags(flags);
+        (dir, secrets, mgr)
+    }
+
+    /// Every experimental flag off but the ones `on` switches on.
+    fn flags_with(on: impl FnOnce(&mut flags::AppFlags)) -> flags::AppFlags {
+        let mut f = flags::AppFlags::default();
+        on(&mut f);
+        f
+    }
+
+    /// A SQL Server connection already in `app.db` (as saved while the flag was on), its
+    /// password in the keyring, through an SSH server nobody answers at when `over_ssh`.
+    fn stored_sqlserver(
+        mgr: &SessionManager,
+        secrets: &CountingSecrets,
+        id: &str,
+        over_ssh: bool,
+    ) -> ConnectionConfig {
+        let mut c = sqlserver_cfg();
+        c.id = id.into();
+        c.password_mode = PasswordMode::Keyring;
+        if over_ssh {
+            c.ssh = Some(unreachable_ssh());
+        }
+        mgr.store.upsert(&c).unwrap();
+        secrets
+            .inner
+            .set(&SecretKey::new(id, SecretKind::DbPassword), "stored-pw")
+            .unwrap();
+        c
+    }
+
+    /// With the flag off, a SQL Server connection is not saved, not tested and not
+    /// opened; its keyring entry is not read and nothing reaches an SSH server for it
+    /// (nothing listens on port 1: trying would be a Connection error, not Invalid).
     #[tokio::test]
     async fn sqlserver_is_refused_without_the_flag() {
-        if crate::flags::experimental("sqlserver") {
-            return;
-        }
+        let (_dir, secrets, mgr) = flagged(flags::AppFlags::default());
         let experimental = |err: AppError| {
             assert_eq!(err.kind, ErrorKind::Invalid, "{}", err.message);
             assert!(
@@ -5015,38 +5099,108 @@ mod tests {
                 err.message
             );
         };
-        let fx = fixture();
-        let saved = fx
-            .mgr
+        let saved = mgr
             .save_connection(sqlserver_cfg(), Some("pw".into()), None)
             .await;
         experimental(saved.unwrap_err());
-        assert!(fx.mgr.list_connections().await.unwrap().is_empty());
+        assert!(mgr.list_connections().await.unwrap().is_empty());
 
-        let tested = fx
-            .mgr
+        let tested = mgr
             .test_connection(&sqlserver_cfg(), Some("pw".into()), None, None)
             .await;
         experimental(tested.unwrap_err());
         let mut over_ssh = sqlserver_cfg();
         over_ssh.ssh = Some(unreachable_ssh());
-        let tested = fx
-            .mgr
+        let tested = mgr
             .test_connection(&over_ssh, Some("pw".into()), Some("ssh-pw".into()), None)
             .await;
         experimental(tested.unwrap_err());
 
-        // One already in `app.db` (saved while the flag was on) does not open either.
-        for cfg in [sqlserver_cfg(), over_ssh] {
-            let stored =
-                store::save_connection(&fx.mgr.store, fx.secrets.as_ref(), cfg, None, None)
-                    .unwrap();
-            let opened = fx
-                .mgr
-                .open_workspace(&stored.id, Some("pw".into()), Some("ssh-pw".into()), None)
+        // One already in `app.db` is neither opened nor tested, with or without SSH.
+        let reads = secrets.gets.load(Ordering::SeqCst);
+        for (id, ssh) in [("direct", false), ("tunnelled", true)] {
+            let stored = stored_sqlserver(&mgr, &secrets, id, ssh);
+            let opened = mgr
+                .open_workspace(id, None, Some("ssh-pw".into()), None)
                 .await;
             experimental(opened.unwrap_err());
+            let tested = mgr
+                .test_connection(&stored, None, Some("ssh-pw".into()), None)
+                .await;
+            experimental(tested.unwrap_err());
         }
+        assert_eq!(
+            secrets.gets.load(Ordering::SeqCst),
+            reads,
+            "keyring never read"
+        );
+        // The other flags do not open SQL Server.
+        let (_dir, _secrets, mgr) = flagged(flags_with(|f| {
+            f.mongodb = true;
+            f.redis = true;
+        }));
+        let saved = mgr.save_connection(sqlserver_cfg(), None, None).await;
+        experimental(saved.unwrap_err());
+    }
+
+    /// With the flag on and no driver yet: a SQL Server connection is saved and listed,
+    /// but testing or opening it answers "not built yet" before the keyring is read and
+    /// before an SSH server is contacted (that would be a Connection error here).
+    #[tokio::test]
+    async fn sqlserver_with_the_flag_is_saved_but_does_not_connect_yet() {
+        let (_dir, secrets, mgr) = flagged(flags_with(|f| f.sqlserver = true));
+        let not_built = |err: AppError| {
+            assert_eq!(err.kind, ErrorKind::Invalid, "{}", err.message);
+            assert_eq!(err.message, "the SQL Server driver is not built yet");
+        };
+        let saved = mgr
+            .save_connection(sqlserver_cfg(), Some("pw".into()), None)
+            .await
+            .unwrap();
+        let listed = mgr.list_connections().await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, saved.id);
+        assert_eq!(listed[0].kind, DriverKind::SqlServer);
+        // What the driver does not take is refused at save, flag or not.
+        let mut named = sqlserver_cfg();
+        named.host = "srv\\SQLEXPRESS".into();
+        let err = mgr.save_connection(named, None, None).await.unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Invalid);
+        assert!(err.message.contains("named instances"), "{}", err.message);
+        assert_eq!(mgr.list_connections().await.unwrap().len(), 1);
+
+        let tested = mgr
+            .test_connection(&sqlserver_cfg(), Some("pw".into()), None, None)
+            .await;
+        not_built(tested.unwrap_err());
+        let mut over_ssh = sqlserver_cfg();
+        over_ssh.ssh = Some(unreachable_ssh());
+        let tested = mgr
+            .test_connection(&over_ssh, Some("pw".into()), Some("ssh-pw".into()), None)
+            .await;
+        not_built(tested.unwrap_err());
+        let opened = mgr
+            .open_workspace(&saved.id, Some("pw".into()), None, None)
+            .await;
+        not_built(opened.unwrap_err());
+
+        let reads = secrets.gets.load(Ordering::SeqCst);
+        for (id, ssh) in [("direct", false), ("tunnelled", true)] {
+            let stored = stored_sqlserver(&mgr, &secrets, id, ssh);
+            let opened = mgr
+                .open_workspace(id, None, Some("ssh-pw".into()), None)
+                .await;
+            not_built(opened.unwrap_err());
+            let tested = mgr
+                .test_connection(&stored, None, Some("ssh-pw".into()), None)
+                .await;
+            not_built(tested.unwrap_err());
+        }
+        assert_eq!(
+            secrets.gets.load(Ordering::SeqCst),
+            reads,
+            "keyring never read"
+        );
     }
 
     #[test]
@@ -5070,12 +5224,14 @@ mod tests {
         }
     }
 
-    /// Safe mode on SQL Server: `execute_batch` classifies with the session's dialect, and
-    /// T-SQL that writes, locks, runs code or does not read to its end is never a read.
+    /// What the safe mode guard of `execute_batch` is given for SQL Server: the dialect of
+    /// the driver kind, under which T-SQL that writes, locks, runs code or does not read
+    /// to its end is never a read. Only `safety::` runs here: `execute_batch` itself is
+    /// exercised on a SQL Server session once the driver opens one (Task 8 and later).
     /// (Until the T-SQL classifier exists nothing is a read at all: `safety.rs`,
     /// `sql_server_is_write_until_classified`.)
     #[test]
-    fn sqlserver_writes_need_confirmation() {
+    fn sqlserver_dialect_classifies_t_sql_writes_as_writes() {
         let dialect = DriverKind::SqlServer.dialect().expect("a SQL dialect");
         assert_eq!(dialect, Dialect::SqlServer);
         let statements = [
@@ -5212,22 +5368,64 @@ mod tests {
         check_redis_config_with(&mongo_cfg(SslMode::Prefer), false).unwrap();
     }
 
-    /// With the flag off (it is unless `TABLEMAX_EXPERIMENTAL` names `redis`), saving a
-    /// Redis connection is refused before anything is stored.
+    /// With the flag off, a Redis connection is neither saved nor tested; with it, it is
+    /// saved and listed. The flags are the manager's, not the environment's.
     #[tokio::test]
     async fn redis_save_is_refused_without_the_flag() {
-        if crate::flags::experimental("redis") {
-            return;
-        }
-        let fx = fixture();
-        let err = fx
-            .mgr
+        let (_dir, _secrets, mgr) = flagged(flags::AppFlags::default());
+        let experimental = |err: AppError| {
+            assert_eq!(err.kind, ErrorKind::Invalid, "{}", err.message);
+            assert!(
+                err.message.contains("Redis support is experimental"),
+                "{}",
+                err.message
+            );
+        };
+        let saved = mgr.save_connection(redis_cfg(), None, None).await;
+        experimental(saved.unwrap_err());
+        assert!(mgr.list_connections().await.unwrap().is_empty());
+        let tested = mgr.test_connection(&redis_cfg(), None, None, None).await;
+        experimental(tested.unwrap_err());
+
+        let (_dir, _secrets, mgr) = flagged(flags_with(|f| f.redis = true));
+        let saved = mgr
             .save_connection(redis_cfg(), None, None)
             .await
-            .unwrap_err();
-        assert_eq!(err.kind, ErrorKind::Invalid);
-        assert!(err.message.contains("experimental"), "{}", err.message);
-        assert!(fx.mgr.list_connections().await.unwrap().is_empty());
+            .unwrap();
+        let listed = mgr.list_connections().await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, saved.id);
+    }
+
+    /// The same for MongoDB.
+    #[tokio::test]
+    async fn mongo_save_is_refused_without_the_flag() {
+        let (_dir, _secrets, mgr) = flagged(flags::AppFlags::default());
+        let experimental = |err: AppError| {
+            assert_eq!(err.kind, ErrorKind::Invalid, "{}", err.message);
+            assert!(
+                err.message.contains("MongoDB support is experimental"),
+                "{}",
+                err.message
+            );
+        };
+        let mongo = || mongo_cfg(SslMode::Disable);
+        let saved = mgr.save_connection(mongo(), Some("pw".into()), None).await;
+        experimental(saved.unwrap_err());
+        assert!(mgr.list_connections().await.unwrap().is_empty());
+        let tested = mgr
+            .test_connection(&mongo(), Some("pw".into()), None, None)
+            .await;
+        experimental(tested.unwrap_err());
+
+        let (_dir, _secrets, mgr) = flagged(flags_with(|f| f.mongodb = true));
+        let saved = mgr
+            .save_connection(mongo(), Some("pw".into()), None)
+            .await
+            .unwrap();
+        let listed = mgr.list_connections().await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, saved.id);
     }
 
     fn unreachable_ssh() -> SshSettings {

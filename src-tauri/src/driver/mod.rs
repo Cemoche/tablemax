@@ -542,14 +542,24 @@ pub fn capabilities(kind: DriverKind) -> Capabilities {
     }
 }
 
+/// [`connect_with`] under the experimental flags of the environment.
 pub async fn connect(params: &ConnectParams) -> AppResult<AnySession> {
+    connect_with(params, crate::flags::app_flags()).await
+}
+
+/// Opens a session of the driver `params` names. An experimental driver is refused
+/// (`Invalid`) unless `flags` switches it on.
+pub async fn connect_with(
+    params: &ConnectParams,
+    flags: crate::flags::AppFlags,
+) -> AppResult<AnySession> {
     let session = match params.kind {
         DriverKind::MongoDb => {
-            crate::flags::ensure_mongodb_enabled(crate::flags::experimental("mongodb"))?;
+            crate::flags::ensure_mongodb_enabled(flags.mongodb)?;
             return mongo::connect_mongo(params).await;
         }
         DriverKind::Redis => {
-            crate::flags::ensure_redis_enabled(crate::flags::experimental("redis"))?;
+            crate::flags::ensure_redis_enabled(flags.redis)?;
             return Err(AppError::new(
                 ErrorKind::Invalid,
                 "the Redis driver is not built yet",
@@ -562,7 +572,7 @@ pub async fn connect(params: &ConnectParams) -> AppResult<AnySession> {
         DriverKind::Postgres => postgres::connect_postgres(params).await,
         DriverKind::MySql | DriverKind::MariaDb => mysql::connect_mysql(params).await,
         DriverKind::SqlServer => {
-            crate::flags::ensure_sqlserver_enabled(crate::flags::experimental("sqlserver"))?;
+            crate::flags::ensure_sqlserver_enabled(flags.sqlserver)?;
             sqlserver::connect_sqlserver(params).await
         }
     }?;
@@ -644,19 +654,44 @@ mod tests {
             .expect("no SQL Server driver yet");
         assert_eq!(err.kind, ErrorKind::Invalid);
         assert_eq!(err.message, "the SQL Server driver is not built yet");
-        // Through `connect`: the experimental flag first, then the same refusal.
-        let err = connect(&params)
+        // Through `connect_with`: the experimental flag first.
+        let off = crate::flags::AppFlags::default();
+        let err = connect_with(&params, off)
+            .await
+            .err()
+            .expect("the flag is off");
+        assert_eq!(err.kind, ErrorKind::Invalid);
+        assert!(
+            err.message.contains("SQL Server support is experimental"),
+            "{}",
+            err.message
+        );
+        assert!(!err.message.contains("s3cret-value"));
+        // Flag on: the same refusal as the entry point. The other flags do not open it.
+        let on = crate::flags::AppFlags {
+            sqlserver: true,
+            ..off
+        };
+        let err = connect_with(&params, on)
             .await
             .err()
             .expect("no SQL Server driver yet");
         assert_eq!(err.kind, ErrorKind::Invalid);
-        let expected = if crate::flags::experimental("sqlserver") {
-            "not built yet"
-        } else {
-            "SQL Server support is experimental"
+        assert_eq!(err.message, "the SQL Server driver is not built yet");
+        let others = crate::flags::AppFlags {
+            mongodb: true,
+            redis: true,
+            ..off
         };
-        assert!(err.message.contains(expected), "{}", err.message);
-        assert!(!err.message.contains("s3cret-value"));
+        let err = connect_with(&params, others)
+            .await
+            .err()
+            .expect("the sqlserver flag is off");
+        assert!(
+            err.message.contains("SQL Server support is experimental"),
+            "{}",
+            err.message
+        );
     }
 
     #[test]
@@ -1056,12 +1091,23 @@ mod tests {
             traffic: None,
         };
         // Flag on or off, nothing is dialed: always Invalid (no Connection error).
-        let err = connect(&params).await.err().expect("no Redis driver yet");
+        let off = crate::flags::AppFlags::default();
+        let err = connect_with(&params, off)
+            .await
+            .err()
+            .expect("the flag is off");
         assert_eq!(err.kind, ErrorKind::Invalid);
         assert!(
-            err.message.contains("experimental") || err.message.contains("not built yet"),
+            err.message.contains("Redis support is experimental"),
             "{}",
             err.message
         );
+        let on = crate::flags::AppFlags { redis: true, ..off };
+        let err = connect_with(&params, on)
+            .await
+            .err()
+            .expect("no Redis driver yet");
+        assert_eq!(err.kind, ErrorKind::Invalid);
+        assert!(err.message.contains("not built yet"), "{}", err.message);
     }
 }

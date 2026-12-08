@@ -1,6 +1,6 @@
 //! Experimental features, switched on by the `TABLEMAX_EXPERIMENTAL` environment variable
-//! (a comma-separated list such as `mongodb,redis`). Until MongoDB or Redis leaves this
-//! state it exists for the user only when the variable names it.
+//! (a comma-separated list such as `mongodb,redis,sqlserver`). Until MongoDB, Redis or
+//! SQL Server leaves this state it exists for the user only when the variable names it.
 
 use serde::Serialize;
 
@@ -61,8 +61,9 @@ pub fn ensure_redis_enabled(enabled: bool) -> AppResult<()> {
     }
 }
 
-/// What the interface may offer, from the experimental flags.
-#[derive(Debug, Clone, Copy, Serialize, PartialEq)]
+/// What the interface may offer, from the experimental flags. `Default`: every
+/// experimental feature off.
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct AppFlags {
     pub sqlserver: bool,
