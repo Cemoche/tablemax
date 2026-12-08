@@ -1216,6 +1216,23 @@ export const strings = {
     reconnect: "Reconnect",
     disconnect: "Disconnect",
   },
+  /** ER diagrams (plan 2026-12-08-tablemax-er-diagrams-01): each task fills its own block. */
+  diagram: {
+    // Task 7
+    scene: {},
+    // Task 8
+    tab: {},
+    // Task 9
+    canvas: {},
+    // Task 10
+    layout: {},
+    // Task 11
+    panel: {},
+    // Task 12
+    keyboard: {},
+    // Task 14
+    export: {},
+  },
   /** The SVG charts of metrics board widgets (features/boards/charts). */
   charts: {
     /** A bar chart's summary, its accessible name after the widget title. */
@@ -1236,6 +1253,13 @@ export const strings = {
     /** Time axis labels: a day ("Dec 9"), a month ("Jan 2027"). */
     dayLabel: (month: string, day: number) => `${month} ${day}`,
     monthLabel: (month: string, year: number) => `${month} ${year}`,
+  },
+  /** Errors the metrics board runner makes itself (features/boards/useBoardRunner). */
+  boardRunner: {
+    /** A query, or the opening of the session, that got no answer before the runner's deadline. */
+    noAnswer: (seconds: number) => `The database did not answer within ${seconds} s`,
+    /** A preview given up because its board tab was left or closed (error kind `cancelled`). */
+    cancelled: "query cancelled",
   },
   /** The Process List dialog (server sessions; plan process-list-01). */
   processes: {
