@@ -43,12 +43,12 @@ export function usePagedTable(
   wantedPageSize = DEFAULT_PAGE_SIZE,
 ) {
   // The tab latches its page size in its view (it survives tab switches, like the pending
-  // changes): a new setting is adopted only while nothing is pending (paging is refused then,
-  // and the offsets stay consistent), and always restarts at page 0. A limit chosen in the
-  // page popover replaces the setting for the tab.
+  // changes): a new setting is adopted only while no row change is pending (paging is refused
+  // then, and the offsets stay consistent; structure changes leave paging free), and always
+  // restarts at page 0. A limit chosen in the page popover replaces the setting for the tab.
   const view = useGridViews((s) => s.views[tabId]) ?? useGridViews.getState().getView(tabId);
   const pageSize = view.limit ?? view.pageSize ?? wantedPageSize;
-  const pendingCount = usePendingChanges((s) => s.count(tabId));
+  const pendingCount = usePendingChanges((s) => s.rowCount(tabId));
   const ownLimit = view.limit !== undefined;
   useEffect(() => {
     if (ownLimit) return;
@@ -116,8 +116,8 @@ export function usePagedTable(
         const at = (v.startOffset ?? 0) + v.page * pageSize === offset ? v.page : null;
         const probing = search.current?.key === viewKey ? search.current : null;
         // Past the end: probe for the last page with rows instead of showing this one. Not
-        // while changes are pending (they belong to the rows shown).
-        if (at !== null && at > 0 && usePendingChanges.getState().count(tabId) === 0) {
+        // while row changes are pending (they belong to the rows shown).
+        if (at !== null && at > 0 && usePendingChanges.getState().rowCount(tabId) === 0) {
           let next: number | null = null;
           if (r.rows.length === 0) {
             const shown = lastShown.current?.key === viewKey ? lastShown.current.page : null;

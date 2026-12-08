@@ -21,12 +21,20 @@ on:
       - "src-tauri/src/private_fs.rs"
       - "src-tauri/src/secrets.rs"
       - "src-tauri/src/migrate.rs"
+      - "src-tauri/src/store.rs"
+      - "src-tauri/src/saved_queries.rs"
       - "src-tauri/src/lib.rs"
       - "src-tauri/tauri*.conf.json"
       - "src-tauri/capabilities/**"
       - "src-tauri/Cargo.toml"
       - "src-tauri/Cargo.lock"
       - "src-tauri/build.rs"
+      # The integration tests rust-tests-windows runs, and their fixtures.
+      - "src-tauri/tests/sqlite_driver.rs"
+      - "src-tauri/tests/persistence.rs"
+      - "src-tauri/tests/tableplus_import.rs"
+      - "src-tauri/tests/safety.rs"
+      - "src-tauri/tests/fixtures/tableplus/**"
       - "package.json"
       - "pnpm-lock.yaml"
   push:
@@ -93,3 +101,22 @@ jobs:
           key: ${{ matrix.os }}
       - name: Clippy, tests included (same command as the Linux backend job)
         run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+
+  rust-tests-windows:
+    # The Rust tests that need no database server (ci.yml runs them all on Linux), then the
+    # ignored tests of the real OS keyring against the Windows Credential Manager.
+    name: Rust tests on Windows
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.96.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+      - name: Unit tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml --lib
+      - name: Integration tests without a server
+        run: cargo test --manifest-path src-tauri/Cargo.toml --test sqlite_driver --test persistence --test tableplus_import --test safety
+      - name: Real Credential Manager (ignored keyring tests)
+        run: cargo test --manifest-path src-tauri/Cargo.toml --lib secrets::tests -- --ignored

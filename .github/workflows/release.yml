@@ -6,6 +6,8 @@ name: Release
 # - tag v<version> (e.g. v0.2.0, v0.2.0-beta.1): build, test, publish a GitHub Release;
 # - pull request touching the packaging, or a manual run: build and test only, the
 #   packages are kept as workflow artifacts for 14 days.
+# Windows installer (NSIS, x64, per user, unsigned): jobs build-windows and smoke-windows,
+# built and smoke-tested but not published yet (plan distribution-01, Task 6).
 on:
   push:
     tags: ["v*"]
@@ -13,10 +15,11 @@ on:
     branches: [main]
     paths:
       - .github/workflows/release.yml
-      - scripts/release-*.sh
+      - scripts/release-*
       - pnpm-lock.yaml # a Tauri CLI update can rename the AppImage tools it looks for
       - vite.config.ts
       - src-tauri/tauri.conf.json
+      - src-tauri/tauri.*.conf.json
       - src-tauri/Cargo.toml
   workflow_dispatch:
 
@@ -105,6 +108,158 @@ jobs:
         run: bash scripts/release-smoke.sh deb packages/*.deb ubuntu:24.04
       - name: AppImage starts and stays up in a clean ubuntu:24.04 container (desktop libraries only)
         run: bash scripts/release-smoke.sh appimage packages/*.AppImage 20 ubuntu:24.04
+
+  # Windows: src-tauri/tauri.windows.conf.json, merged into tauri.conf.json by the Tauri CLI,
+  # makes an NSIS installer only (per user, x64, WebView2 by the downloaded bootstrapper).
+  build-windows:
+    name: Build on Windows
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 10
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          check-latest: true
+          cache: pnpm
+      - uses: dtolnay/rust-toolchain@1.96.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+          # A pull request's cache (~620 MB) is scoped to it and no other run can use it:
+          # save only from tags and manual runs, against the 10 GB repository limit.
+          save-if: ${{ github.event_name != 'pull_request' }}
+      - run: pnpm install --frozen-lockfile
+      - name: Build the installer
+        run: pnpm build:app
+      # Tauri links the C runtime statically (build.windows.staticVCRuntime, on by default):
+      # nothing to install besides the app and WebView2.
+      - name: The executable does not need the Visual C++ redistributable
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          function Find-MsvcTool([string] $Name) {
+            $path = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 `
+              -find "VC\Tools\MSVC\**\bin\Hostx64\x64\$Name" | Select-Object -First 1
+            if (-not $path) { throw "$Name not found by vswhere" }
+            $path
+          }
+          $dumpbin = Find-MsvcTool dumpbin.exe
+          # Lists what a binary imports, returns the DLLs of the Visual C++ redistributable.
+          function Get-RedistImports([string] $Binary) {
+            $out = & $dumpbin /nologo /dependents $Binary
+            if ($LASTEXITCODE -ne 0) { throw "dumpbin $Binary exited with $LASTEXITCODE" }
+            $dlls = @($out | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '\.dll$' })
+            if ($dlls.Count -eq 0) { throw "dumpbin listed no DLL for ${Binary}: wrong output format?" }
+            Write-Host "$(Split-Path -Leaf $Binary) imports $($dlls.Count) DLLs: $($dlls -join ', ')"
+            $dlls | Where-Object { $_ -match '^(vcruntime|msvcp|concrt|vccorlib)\d' }
+          }
+          # Negative control: the MSVC linker uses the redistributable, so the filter must
+          # find it there, or it could not find it in our executable either.
+          $control = @(Get-RedistImports (Find-MsvcTool link.exe))
+          if ($control.Count -eq 0) { throw 'negative control: no redistributable DLL found in link.exe, the filter is blind' }
+          Write-Output "ok   negative control: the filter finds $($control -join ', ') in link.exe"
+          $redist = @(Get-RedistImports src-tauri\target\release\tablemax.exe)
+          if ($redist.Count -gt 0) { throw "tablemax.exe needs the Visual C++ redistributable: $($redist -join ', ')" }
+          Write-Output 'ok   tablemax.exe imports no DLL of the Visual C++ redistributable'
+      - name: Collect the installer
+        run: |
+          $version = (Get-Content -Raw src-tauri/tauri.conf.json | ConvertFrom-Json).version
+          New-Item -ItemType Directory -Force -Path packages | Out-Null
+          Copy-Item -LiteralPath "src-tauri/target/release/bundle/nsis/TableMax_${version}_x64-setup.exe" -Destination packages/
+          Get-ChildItem packages
+      - uses: actions/upload-artifact@v7
+        with:
+          name: tablemax-windows
+          path: packages/
+          retention-days: 14
+          if-no-files-found: error
+
+  # Spec distribution §3 B: installed, started, closed and uninstalled on Windows Server 2022
+  # and 2025 by scripts/release-smoke-windows.ps1, which must also fail on a wrong version and
+  # on a fake installer.
+  smoke-windows:
+    name: Smoke test on ${{ matrix.os }}
+    needs: build-windows
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: tablemax-windows
+          path: packages
+      - name: The installer installs; the app starts, shows its window, closes and uninstalls
+        run: |
+          $version = (Get-Content -Raw src-tauri/tauri.conf.json | ConvertFrom-Json).version
+          pwsh -NoProfile -File scripts/release-smoke-windows.ps1 `
+            -Installer "packages/TableMax_${version}_x64-setup.exe" -Version $version `
+            -Seconds 20 -Screenshot "screenshots/${{ matrix.os }}.png" |
+            Tee-Object -FilePath "$env:RUNNER_TEMP/smoke.log"
+          exit $LASTEXITCODE
+      - name: Close timing in the job summary
+        if: ${{ !cancelled() }}
+        run: |
+          $log = @(Get-Content -LiteralPath "$env:RUNNER_TEMP/smoke.log" -ErrorAction SilentlyContinue)
+          $timing = @($log | Where-Object { $_ -match '^(ok   |FAIL )(main window closed|app exited)' })
+          if ($timing.Count -eq 0) { $timing = @('(no close measured: the smoke test stopped before)') }
+          $summary = @("### Close on ${{ matrix.os }}", '') + @($timing | ForEach-Object { "- $_" })
+          Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value $summary
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: tablemax-windows-screenshot-${{ matrix.os }}
+          path: screenshots/
+          retention-days: 14
+          if-no-files-found: warn
+      # The smoke test can fail: the real installer checked against a wrong version must not
+      # pass (this also runs the script's cleanup uninstall), nor an empty file named like it.
+      - name: The smoke test fails on the real installer with a wrong version
+        id: wrong_version
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: |
+          $version = (Get-Content -Raw src-tauri/tauri.conf.json | ConvertFrom-Json).version
+          pwsh -NoProfile -File scripts/release-smoke-windows.ps1 `
+            -Installer "packages/TableMax_${version}_x64-setup.exe" -Version 0.0.0 -Seconds 5 |
+            Tee-Object -FilePath "$env:RUNNER_TEMP/wrong-version.log"
+          exit $LASTEXITCODE
+      - name: The wrong version was refused and the cleanup uninstalled the app
+        if: ${{ !cancelled() }}
+        run: |
+          if ('${{ steps.wrong_version.outcome }}' -ne 'failure') {
+            Write-Output '::error::release-smoke-windows.ps1 passed with a wrong -Version'
+            exit 1
+          }
+          $log = @(Get-Content -LiteralPath "$env:RUNNER_TEMP/wrong-version.log")
+          if (@($log | Where-Object { $_ -like "FAIL uninstall entry DisplayVersion is *, expected '0.0.0'" }).Count -ne 1) {
+            Write-Output '::error::the wrong-version run failed for another reason than the version'
+            exit 1
+          }
+          if (Test-Path -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\TableMax') {
+            Write-Output '::error::TableMax is still installed after the cleanup of the failed run'
+            exit 1
+          }
+          Write-Output 'ok   wrong version refused; the cleanup uninstalled TableMax'
+      - name: The smoke test fails on a fake installer (an empty file)
+        id: fake
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: |
+          $fake = Join-Path $env:RUNNER_TEMP 'TableMax_0.0.0_x64-setup.exe'
+          New-Item -ItemType File -Force -Path $fake | Out-Null
+          pwsh -NoProfile -File scripts/release-smoke-windows.ps1 -Installer $fake -Version 0.0.0 -Seconds 5
+      - name: The fake installer was refused
+        if: ${{ !cancelled() && steps.fake.outcome != 'failure' }}
+        run: |
+          Write-Output "::error::release-smoke-windows.ps1 passed on an empty file"
+          exit 1
 
   publish:
     name: Publish the GitHub Release
