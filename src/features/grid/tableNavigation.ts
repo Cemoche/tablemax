@@ -21,8 +21,21 @@ export function openReferenced(
   if (!guardPending(tabId)) return false;
   const views = useGridViews.getState();
   const trail = [...views.getTrail(tabId), { object: from, view: views.getView(tabId) }];
+  jumped.add(tabId);
   useWorkspaces.getState().navigateTableTab(workspaceId, tabId, to, { page: 0, sort: null, filters }, trail);
   return true;
+}
+
+/** Table tabs that just followed a foreign key and have not shown its first page yet. */
+const jumped = new Set<string>();
+
+/**
+ * True once after `openReferenced` moved the tab: its first page then selects the referenced
+ * row when it is the only one, so an open row details panel shows it (#44). Back, Forward
+ * and the breadcrumb restore a view as it was and select nothing.
+ */
+export function takeJumpSelection(tabId: string): boolean {
+  return jumped.delete(tabId);
 }
 
 /** What the table tab shows now, as a trail entry (null for no such table tab). */

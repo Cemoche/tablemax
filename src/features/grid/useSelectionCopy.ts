@@ -117,7 +117,10 @@ export function useSelectionCopy(model: GridModel | null, dialect: Dialect, obje
     if (!model) return [];
     const rowsBlock: CellBlock = { rows: block.rows, cols: shownCols };
     const none = blockValues(model, rowsBlock).rows.length === 0;
+    // A copy is what the grid shows, pending edits applied: say so when there are some (#44).
+    const pending = rowsBlock.rows.some((r) => shownCols.some((c) => model.cell(r, c).edited));
     return [
+      ...(pending ? [{ heading: strings.grid.copyIncludesPending }] : []),
       { label: strings.grid.menu.copyRows, disabled: none, onSelect: () => copy("tsv", rowsBlock) },
       { heading: strings.grid.menu.copyRowsAs },
       ...FORMATS.map(

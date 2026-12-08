@@ -780,6 +780,38 @@ test("the row details link opens the referenced row and the details stay open", 
   expect(detailsOpen()).toBe(true);
 });
 
+test("after a jump the single referenced row is selected: the open row details show it (#44)", async () => {
+  setTab();
+  vi.mocked(ipc.tableInfo).mockResolvedValue(fkInfo());
+  vi.mocked(ipc.tablePage).mockResolvedValueOnce(lines(2)).mockResolvedValue(linesWith([7], () => "the order"));
+  vi.mocked(ipc.tableCount).mockResolvedValue({ t: "exact", v: 1 });
+  render(<StoreTab />);
+  await waitFor(() => expect(grid?.editing?.linkAt(0, 1)).toBe(true));
+  toggleDetails();
+  act(() => grid!.editing!.onOpenLink(0, 1));
+  await waitFor(() => expect(theTab()).toMatchObject({ object: ordersRef }));
+  await waitFor(() => expect(grid?.editing?.selectedRow).toBe(0));
+  expect((screen.getByLabelText("note") as HTMLTextAreaElement).value).toBe("the order");
+  // Back restores the earlier view: nothing is picked for the user there.
+  await userEvent.keyboard("{Alt>}{ArrowLeft}{/Alt}");
+  await waitFor(() => expect(theTab()).toMatchObject({ object: obj }));
+  await waitFor(() => expect(grid?.editing?.model.rows).toHaveLength(1));
+  expect(grid!.editing!.selectedRow).toBeNull();
+});
+
+test("a jump to several rows selects none of them (#44)", async () => {
+  setTab();
+  vi.mocked(ipc.tableInfo).mockResolvedValue(fkInfo());
+  vi.mocked(ipc.tablePage).mockResolvedValueOnce(lines(1)).mockResolvedValue(lines(2));
+  vi.mocked(ipc.tableCount).mockResolvedValue({ t: "exact", v: 2 });
+  render(<StoreTab />);
+  await waitFor(() => expect(grid?.editing?.linkAt(0, 1)).toBe(true));
+  act(() => grid!.editing!.onOpenLink(0, 1));
+  await waitFor(() => expect(theTab()).toMatchObject({ object: ordersRef }));
+  await waitFor(() => expect(grid?.editing?.model.rows).toHaveLength(2));
+  expect(grid!.editing!.selectedRow).toBeNull();
+});
+
 /** A clipboard holding the last text written (jsdom has none). */
 function stubClipboard() {
   const clip = { text: "", writeText: vi.fn(async (t: string) => void (clip.text = t)) };
@@ -820,6 +852,25 @@ test("Copy rows as CSV + header / SQL INSERT copies whole rows as displayed, wit
   act(() => grid!.editing!.onContextMenu(1, 3, 5, 5, block));
   await userEvent.click(screen.getByRole("menuitem", { name: strings.grid.menu.copyCells }));
   await waitFor(() => expect(clip.text).toBe("0\tnote 0\n1\tit's edited"));
+});
+
+test("the copy entries say when the rows copied hold pending changes (#44)", async () => {
+  stubClipboard();
+  vi.mocked(ipc.tablePage).mockResolvedValue(lines(2));
+  vi.mocked(ipc.tableCount).mockResolvedValue({ t: "exact", v: 2 });
+  render(<TableDataTab workspaceId="w1" tabId="t1" object={obj} dialect="postgres" />);
+  await waitFor(() => expect(grid?.editing?.model.cell(1, 3).editable).toBe(true));
+  act(() => grid!.editing!.onContextMenu(0, 3, 5, 5, { rows: [0], cols: [3] }));
+  expect(screen.queryByText(strings.grid.copyIncludesPending)).toBeNull();
+  await userEvent.keyboard("{Escape}");
+  act(() => grid!.editing!.onEdit(1, 3, "edited"));
+  // Row 1 is edited: copying rows 0 and 1 copies the edit.
+  act(() => grid!.editing!.onContextMenu(0, 3, 5, 5, { rows: [0, 1], cols: [3] }));
+  expect(within(screen.getByRole("menu")).getByText(strings.grid.copyIncludesPending)).toBeInTheDocument();
+  await userEvent.keyboard("{Escape}");
+  // Row 0 alone: nothing pending in what is copied.
+  act(() => grid!.editing!.onContextMenu(0, 3, 5, 5, { rows: [0], cols: [3] }));
+  expect(screen.queryByText(strings.grid.copyIncludesPending)).toBeNull();
 });
 
 test("Copy as JSON of a clicked cell outside the selection; a clipboard error shows inline", async () => {

@@ -24,6 +24,7 @@ import { PendingChangesPanel } from "./PendingChangesPanel";
 import { QuickLook } from "./QuickLook";
 import { RowDetailPanel } from "./RowDetailPanel";
 import { type TableView, TableBottomBar, useTableView } from "./TableBottomBar";
+import { takeJumpSelection } from "./tableNavigation";
 import { formatRowCount, usePagedTable } from "./usePagedTable";
 import { useFkLinks } from "./useFkLinks";
 import { useRowDetail } from "./useRowDetail";
@@ -190,6 +191,14 @@ function TableDataView({
   useOnRequest(useChrome((s) => s.reloads[tabId] ?? 0), t.reload);
   const e = useTableEditing({ workspaceId, tabId, object, result: t.result, reload: t.reload });
   const links = useFkLinks({ workspaceId, tabId, object, dialect, info: e.info, data: t.result, model: e.model });
+  // A foreign key jump selects the referenced row once its page is in, when it is the only
+  // one (#44): an open row details panel shows it. A failed load drops the request.
+  const onSelectRow = e.editing?.onSelect;
+  useEffect(() => {
+    if (t.error) takeJumpSelection(tabId);
+    if (!onSelectRow || !t.result || !takeJumpSelection(tabId)) return;
+    if (t.result.rows.length === 1) onSelectRow(0);
+  }, [onSelectRow, t.result, t.error, tabId]);
   const copy = useSelectionCopy(e.model, dialect, object);
   const rows = t.result?.rows.length ?? 0;
   const from = t.offset + 1;
