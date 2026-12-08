@@ -60,12 +60,16 @@ struct Names {
     prefixes: &'static [&'static str],
 }
 
-/// True when `name` (any case) is a listed function of `dialect`.
+/// True when `name` (any case) is a listed function of `dialect`. A dialect without a
+/// list fails closed: every function is taken for one with side effects.
 pub(super) fn is_listed(dialect: Dialect, name: &str) -> bool {
     let names = match dialect {
         Dialect::Postgres => &POSTGRES,
         Dialect::MySql => &MYSQL,
         Dialect::Sqlite => &SQLITE,
+        // No T-SQL list yet (`classify` has no T-SQL reading either: every statement
+        // is a write). Should a reading come first, every call stays a write.
+        Dialect::SqlServer => return true,
     };
     names.exact.iter().any(|n| name.eq_ignore_ascii_case(n))
         || names.prefixes.iter().any(|p| {
@@ -80,7 +84,7 @@ pub(super) fn is_listed(dialect: Dialect, name: &str) -> bool {
 pub(super) fn bare(dialect: Dialect) -> &'static [&'static str] {
     match dialect {
         Dialect::Sqlite => SQLITE_TABLE_VALUED,
-        Dialect::Postgres | Dialect::MySql => &[],
+        Dialect::Postgres | Dialect::MySql | Dialect::SqlServer => &[],
     }
 }
 
@@ -388,5 +392,8 @@ mod tests {
         assert!(!is_listed(Dialect::MySql, "PG_TERMINATE_BACKEND"));
         assert!(is_listed(Dialect::Sqlite, "LOAD_EXTENSION"));
         assert!(!is_listed(Dialect::MySql, "LOAD_EXTENSION"));
+        // A dialect without a list fails closed: every name is listed.
+        assert!(is_listed(Dialect::SqlServer, "LEN"));
+        assert!(is_listed(Dialect::SqlServer, "MY_FUNCTION"));
     }
 }

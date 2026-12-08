@@ -438,6 +438,8 @@ fn calls_side_effect_function(dialect: Dialect, toks: &[Tok]) -> bool {
                         Dialect::Postgres => listed(name) || starts_unicode_quoted(&toks[i..]),
                         Dialect::MySql => name == "NEXTVAL",
                         Dialect::Sqlite => false,
+                        // No list yet: fails closed, like `side_effects::is_listed`.
+                        Dialect::SqlServer => true,
                     })
         }
         _ => false,
