@@ -172,7 +172,9 @@ export function layoutGraph(input: LayoutInput, opts?: Partial<LayoutOptions>): 
       byName(a.members[0], b.members[0]),
   );
 
-  const positions: Record<string, XY> = {};
+  // No prototype: a table may be named `__proto__` or `constructor`, and an assignment to
+  // `{}["__proto__"]` sets the prototype instead of a property.
+  const positions: Record<string, XY> = Object.create(null);
   const cg = o.componentGap;
   const gap = o.nodeGap;
   // How far a width x height box is from the target ratio (1 = on target).
@@ -534,7 +536,8 @@ export function placeBeside(
   }
   limit = Math.max(limit, tallest);
 
-  const out: Record<string, XY> = {};
+  // No prototype, as in `layoutGraph`: any table name is a plain key.
+  const out: Record<string, XY> = Object.create(null);
   let x = x0;
   let y = y0;
   let columnW = 0;
