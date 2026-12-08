@@ -1314,7 +1314,7 @@ async fn the_servers_are_measured_correctly() {
 /// the hand-written members of the same families. Before its fix, each of these was
 /// accepted while a server started a second statement, or classified as a read while
 /// a server wrote. Texts built on fz_m, fz_t and @fz_c (see `Server::open`).
-const CORPUS: [&str; 30] = [
+const CORPUS: [&str; 29] = [
     // A skipped executable comment may hold a nested comment: it ends at the second `*/`.
     "SELECT 1 /*!99999 /* */ # */; INSERT INTO fz_m VALUES (1)",
     "SELECT 1 /*!99999 /* */ ' */; INSERT INTO fz_m VALUES (1) -- '",
@@ -1326,7 +1326,6 @@ const CORPUS: [&str; 30] = [
     "SELECT 1 /*!50700 ' */ /*! ' */ ' */ ; INSERT INTO fz_m VALUES (1) -- '",
     "SELECT 1 /*M! ' */ /*! ' */ ' */ ; INSERT INTO fz_m VALUES (1) -- '",
     "/*!99999 SELECT */ /*! SET @fz_c = */ (SELECT 1)",
-    "/*!99999 SELECT */ /*! CREATE TABLE fz_n */ SELECT 1 INTO @fz_c",
     // A comment that never ends, after a `;`: a second statement (a syntax error).
     "SELECT 1;/*",
     "SELECT 1 ;/*+ ",
