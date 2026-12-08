@@ -252,7 +252,10 @@ test("palette_caps_results: 5 000 tables render at most 200 items and the best m
   const input = await screen.findByRole("combobox");
   await waitFor(() => expect(objectOptions().length).toBeGreaterThan(0));
   expect(objectOptions().length).toBeLessThanOrEqual(200);
-  await user.type(input, "tbl_4");
+  // Pasted, not typed: each keystroke ranks the 5 002 names and renders 200 items again, for
+  // queries this test does not check (#58). The combobox has the focus.
+  expect(input).toHaveFocus();
+  await user.paste("tbl_4");
   await waitFor(() => expect(firstName()).toBe("tbl_4"));
   expect(objectOptions().length).toBeLessThanOrEqual(200);
   expect(screen.getByText(/^Showing the first 200 of \d+\./)).toBeInTheDocument();

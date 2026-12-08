@@ -361,12 +361,28 @@ function typeLetterOf(layout: LayoutName): void {
 /** The layouts whose letters are not Latin: punctuation by US position there (#131). */
 const NON_LATIN: readonly LayoutName[] = ["il", "gr", "ru"];
 
+const PRESS_EVENTS = new Map<LayoutName, readonly (readonly [KeyboardEventInit, KeyboardEvent])[]>();
+
+/**
+ * Every press of `layout` with its keydown, built once per layout (#58): the layout tests
+ * match each press against every default, and a jsdom KeyboardEvent per match made them
+ * take seconds (over 5 s on a loaded machine). Matching only reads the event.
+ */
+function pressEvents(layout: LayoutName): readonly (readonly [KeyboardEventInit, KeyboardEvent])[] {
+  let events = PRESS_EVENTS.get(layout);
+  if (!events) {
+    events = presses(layout).map((p) => [p, key(p)] as const);
+    PRESS_EVENTS.set(layout, events);
+  }
+  return events;
+}
+
 /** The presses of `layout` that match `spec`, as "Ctrl+Shift+Digit7 (/)", sorted, after a letter typed. */
 function whereIs(layout: LayoutName, spec: string): string[] {
   typeLetterOf(layout);
-  return presses(layout)
-    .filter((p) => matchCombination(key(p), spec))
-    .map(describePress)
+  return pressEvents(layout)
+    .filter(([, e]) => matchCombination(e, spec))
+    .map(([p]) => describePress(p))
     .sort();
 }
 
@@ -412,9 +428,9 @@ test("every default action has a key on every layout; a combination only by exce
 
 /** The presses of `layout` that match `spec`, in the tracker's current state (no letter typed). */
 function whereIsNow(layout: LayoutName, spec: string): string[] {
-  return presses(layout)
-    .filter((p) => matchCombination(key(p), spec))
-    .map(describePress)
+  return pressEvents(layout)
+    .filter(([, e]) => matchCombination(e, spec))
+    .map(([p]) => describePress(p))
     .sort();
 }
 
@@ -439,8 +455,8 @@ function eachLayoutAndState(check: (layout: LayoutName, state: string) => void):
 test("a key press matches one combination at most, on every layout (#105, #131)", () => {
   platform("Linux x86_64");
   eachLayoutAndState((layout, state) => {
-    for (const p of presses(layout)) {
-      const matched = DEFAULT_SPECS.filter((spec) => matchCombination(key(p), spec));
+    for (const [p, e] of pressEvents(layout)) {
+      const matched = DEFAULT_SPECS.filter((spec) => matchCombination(e, spec));
       expect(matched.length, `${layout} ${state} ${describePress(p)}: ${matched.join(", ")}`).toBeLessThanOrEqual(1);
     }
   });
@@ -449,8 +465,8 @@ test("a key press matches one combination at most, on every layout (#105, #131)"
 test("no Ctrl+Alt press (AltGr on Windows) matches a default off macOS (#102, #105, #131)", () => {
   platform("Linux x86_64");
   eachLayoutAndState((layout, state) => {
-    for (const p of presses(layout).filter((q) => q.ctrlKey && q.altKey)) {
-      const matched = DEFAULT_SPECS.filter((spec) => matchCombination(key(p), spec));
+    for (const [p, e] of pressEvents(layout).filter(([q]) => q.ctrlKey && q.altKey)) {
+      const matched = DEFAULT_SPECS.filter((spec) => matchCombination(e, spec));
       expect(matched, `${layout} ${state} ${describePress(p)}`).toEqual([]);
     }
   });
@@ -471,11 +487,11 @@ test("no Ctrl+Alt press (AltGr on Windows) matches a default off macOS (#102, #1
 test("the recorder names every press as the matching reads it, on every layout (#105, #131)", () => {
   platform("Linux x86_64");
   eachLayoutAndState((layout, state) => {
-    for (const p of presses(layout)) {
-      const { key: k, shift } = keyPressOf(key(p));
+    for (const [p, e] of pressEvents(layout)) {
+      const { key: k, shift } = keyPressOf(e);
       const spec = [p.ctrlKey && "Mod", p.altKey && "Alt", shift && "Shift", k].filter(Boolean).join("+");
       if (k === "" || !isValidShortcut(spec)) continue;
-      expect(matchCombination(key(p), spec), `${layout} ${state} ${describePress(p)} as ${spec}`).toBe(true);
+      expect(matchCombination(e, spec), `${layout} ${state} ${describePress(p)} as ${spec}`).toBe(true);
     }
   });
 });
