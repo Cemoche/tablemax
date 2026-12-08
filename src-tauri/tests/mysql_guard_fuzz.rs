@@ -1087,7 +1087,7 @@ impl Server {
 /// capture it, so the counts show in the log of a run that passes too.
 fn report(line: &str) {
     use std::io::Write;
-    let _ = writeln!(std::io::stderr(), "{line}");
+    let _ = std::io::stderr().write_all(format!("{line}\n").as_bytes());
 }
 
 #[derive(Default)]
