@@ -59,17 +59,27 @@ fn split_line(line: &str) -> Option<(String, Vec<String>)> {
 }
 
 fn glob_match(pattern: &str, text: &str) -> bool {
-    fn go(p: &[char], t: &[char]) -> bool {
-        match p.first() {
-            None => t.is_empty(),
-            Some('*') => (0..=t.len()).any(|i| go(&p[1..], &t[i..])),
-            Some('?') => !t.is_empty() && go(&p[1..], &t[1..]),
-            Some(c) => t.first() == Some(c) && go(&p[1..], &t[1..]),
-        }
-    }
     let p: Vec<char> = pattern.to_lowercase().chars().collect();
     let t: Vec<char> = text.to_lowercase().chars().collect();
-    go(&p, &t)
+    // Iterative matching: remember only the last `*` and retry from there (O(n*m) worst case).
+    let (mut pi, mut ti) = (0, 0);
+    let mut star: Option<(usize, usize)> = None;
+    while ti < t.len() {
+        if p.get(pi) == Some(&'*') {
+            star = Some((pi, ti));
+            pi += 1;
+        } else if p.get(pi).is_some_and(|&c| c == '?' || c == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if let Some((sp, st)) = star {
+            pi = sp + 1;
+            ti = st + 1;
+            star = Some((sp, st + 1));
+        } else {
+            return false;
+        }
+    }
+    p[pi..].iter().all(|&c| c == '*')
 }
 
 fn expand_tilde(path: &str, home: &Path) -> PathBuf {
@@ -124,12 +134,15 @@ fn directives(
             for arg in &args {
                 for file in include_paths(arg, home) {
                     let canon = std::fs::canonicalize(&file).unwrap_or_else(|_| file.clone());
+                    // `seen` holds the files of the current include chain only (cycle guard):
+                    // a file reached through two different chains is expanded twice, like ssh.
                     if seen.contains(&canon) {
                         continue;
                     }
-                    seen.push(canon);
                     if let Ok(inner) = std::fs::read_to_string(&file) {
+                        seen.push(canon);
                         directives(&inner, home, depth + 1, seen, out);
+                        seen.pop();
                     }
                 }
             }
@@ -141,8 +154,16 @@ fn directives(
 
 impl SshConfigFile {
     pub fn parse(text: &str, home: &Path) -> Self {
+        Self::parse_root(text, home, None)
+    }
+
+    /// `root` is the file `text` was read from: it seeds the include chain so that a file
+    /// including itself (directly or through a glob) is not parsed a second time.
+    fn parse_root(text: &str, home: &Path, root: Option<&Path>) -> Self {
         let mut flat = Vec::new();
-        directives(text, home, 0, &mut Vec::new(), &mut flat);
+        let mut seen: Vec<PathBuf> =
+            root.map(|r| std::fs::canonicalize(r).unwrap_or_else(|_| r.to_path_buf())).into_iter().collect();
+        directives(text, home, 0, &mut seen, &mut flat);
         let mut blocks = vec![Block::default()];
         let mut skipping = false;
         for (key, args) in flat {
@@ -164,7 +185,7 @@ impl SshConfigFile {
     }
 
     pub fn load(path: &Path, home: &Path) -> Self {
-        Self::parse(&std::fs::read_to_string(path).unwrap_or_default(), home)
+        Self::parse_root(&std::fs::read_to_string(path).unwrap_or_default(), home, Some(path))
     }
 
     fn block_applies(block: &Block, alias: &str) -> bool {
@@ -191,7 +212,8 @@ impl SshConfigFile {
                     "hostname" if host_name.is_none() => {
                         host_name = Some(value.replace("%h", alias))
                     }
-                    "port" if port.is_none() => port = value.parse::<u16>().ok(),
+                    // First value wins even when invalid: a later block must not override it.
+                    "port" if port.is_none() => port = Some(value.parse::<u16>().ok()),
                     "user" if user.is_none() => user = Some(value.clone()),
                     "identityfile" => identities.push(value.clone()),
                     _ => {}
@@ -199,7 +221,7 @@ impl SshConfigFile {
             }
         }
         let host_name = host_name.unwrap_or_else(|| alias.to_string());
-        let port = port.unwrap_or(22);
+        let port = port.flatten().unwrap_or(22);
         let identity_files = identities
             .iter()
             .map(|raw| {
@@ -347,5 +369,51 @@ mod tests {
         std::fs::write(ssh.join("config"), "Include *\nHost h\n  Port 2200\n").unwrap();
         let c = SshConfigFile::load(&ssh.join("config"), dir.path());
         assert_eq!(c.resolve("h").port, 2200);
+    }
+
+    #[test]
+    fn invalid_port_is_not_overridden_by_a_later_block() {
+        let c = SshConfigFile::parse("Host h\n  Port notaport\nHost *\n  Port 2200\n", home());
+        assert_eq!(c.resolve("h").port, 22);
+        let c = SshConfigFile::parse("Host h\n  Port 70000\nHost *\n  Port 2200\n", home());
+        assert_eq!(c.resolve("h").port, 22);
+    }
+
+    #[test]
+    fn glob_many_stars_is_fast_and_correct() {
+        let text = "a".repeat(40);
+        let pat = format!("{}b", "*a".repeat(20));
+        let start = std::time::Instant::now();
+        assert!(!glob_match(&pat, &text));
+        assert!(glob_match("*a*a*a", &text));
+        assert!(glob_match("a*?c", "ABXc"));
+        assert!(!glob_match("a?", "a"));
+        assert!(glob_match("**", ""));
+        assert!(start.elapsed() < std::time::Duration::from_secs(1));
+    }
+
+    #[test]
+    fn include_diamond_is_expanded_through_both_chains() {
+        let dir = tempfile::tempdir().unwrap();
+        let ssh = dir.path().join(".ssh");
+        std::fs::create_dir_all(&ssh).unwrap();
+        std::fs::write(ssh.join("shared"), "IdentityFile ~/k\n").unwrap();
+        std::fs::write(ssh.join("b"), "Host x\n  Include shared\n").unwrap();
+        std::fs::write(ssh.join("c"), "Host y\n  Include shared\n").unwrap();
+        std::fs::write(ssh.join("config"), "Include b\nInclude c\n").unwrap();
+        let c = SshConfigFile::load(&ssh.join("config"), dir.path());
+        assert_eq!(c.resolve("x").identity_files.len(), 1);
+        assert_eq!(c.resolve("y").identity_files.len(), 1);
+    }
+
+    #[test]
+    fn root_file_is_seeded_in_the_include_chain() {
+        let dir = tempfile::tempdir().unwrap();
+        let ssh = dir.path().join(".ssh");
+        std::fs::create_dir_all(&ssh).unwrap();
+        std::fs::write(ssh.join("config"), "Include config\nHost h\n  IdentityFile ~/k\n").unwrap();
+        let c = SshConfigFile::load(&ssh.join("config"), dir.path());
+        assert_eq!(c.resolve("h").identity_files.len(), 1);
+        assert_eq!(c.aliases(), vec!["h"]);
     }
 }
