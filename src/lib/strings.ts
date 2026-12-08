@@ -243,6 +243,15 @@ export const strings = {
     // Plan 4 review fixes: a query tab keeps the database of its session.
     tabDatabase: (database: string) => `Runs on database ${database}`,
     dismissNotice: "Dismiss",
+    // #123: Reconnect on a connected workspace.
+    reconnectBusy: "Finish the commit or the cell edit in progress, then reconnect",
+    reconnectTitle: "Reconnect?",
+    reconnectRunning: (name: string, n: number) =>
+      n === 1
+        ? `A query is running on ${name}. Reconnecting cancels it.`
+        : `${n} queries are running on ${name}. Reconnecting cancels them.`,
+    reconnectOk: "Reconnect",
+    reconnectCancel: "Keep running",
     // Task 4: capsule tab bar.
     back: "Back",
     forward: "Forward",
@@ -869,7 +878,7 @@ export const strings = {
     "grid.discard": "Discard pending changes (table tabs)",
     "grid.preview": "Preview the SQL of pending changes (table tabs)",
     "tab.reload": "Reload the data of the table tab",
-    "workspace.reconnect": "Reconnect a disconnected connection",
+    "workspace.reconnect": "Reconnect the connection",
     "editor.complete": "Show completions (SQL editor)",
   },
   session: {

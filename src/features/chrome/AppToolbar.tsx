@@ -172,7 +172,8 @@ function WorkspaceTools({
   const previewHint = useHint(t.preview, "grid.preview");
 
   // Spec §5.3 (#90): Discard / Preview of the table tab (Ctrl+Shift+Backspace is a text key
-  // in a field: not there), Reload the table tab only, Reconnect a disconnected workspace.
+  // in a field: not there), Reload the table tab only, Reconnect the workspace (#123: a
+  // connected one is reconnected in place, a disconnected one connects).
   // Discard's shortcut asks first (one Shift away from Ctrl+Backspace, and no undo); its
   // button, a deliberate press, discards at once. Enter discards, Escape / Cancel keep.
   const [discardAsk, setDiscardAsk] = useState<{ tabId: string; count: number; back: Element | null } | null>(
@@ -211,9 +212,7 @@ function WorkspaceTools({
     },
     { enabled: table !== null, skipInEditable: true, capture: true, stopPropagation: true },
   );
-  useAction("workspace.reconnect", () => {
-    if (workspace.status === "disconnected") useWorkspaces.getState().requestConnect(workspace.id);
-  });
+  useAction("workspace.reconnect", () => useWorkspaces.getState().reconnect(workspace.id));
   const anythingHint = useHint(t.openAnything, "palette.all");
   const detailsHint = useHint(t.rowDetails, "grid.rowDetails");
 

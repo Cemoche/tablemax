@@ -19,6 +19,7 @@ import { useWindowTitle } from "./features/workspace/useWindowTitle";
 import { OpenConnectionsColumn } from "./features/chrome/OpenConnectionsColumn";
 import { useChrome, useOnRequest } from "./stores/chrome";
 import { CloseConfirm } from "./features/workspace/CloseConfirm";
+import { ReconnectConfirm } from "./features/workspace/ReconnectConfirm";
 import { ConfirmDialog } from "./features/workspace/ConfirmDialog";
 import { WorkspaceView } from "./features/workspace/WorkspaceView";
 import { strings } from "./lib/strings";
@@ -208,12 +209,30 @@ function App() {
     }
   };
 
+  /**
+   * Reconnect on a connected workspace (#123): in place, no prompt (the secrets it was opened
+   * with, else the keyring). A failure leaves it disconnected with the error shown, and the
+   * next Reconnect runs the connect flow, prompts included.
+   */
+  const reconnectLive = async (wsId: string, connectionId: string) => {
+    setConnectError(null);
+    try {
+      await useWorkspaces.getState().reconnectWorkspace(wsId);
+    } catch (e) {
+      setConnectError({ connectionId, message: toAppError(e).message });
+    }
+  };
+
   // Activating a disconnected workspace (one of its tabs, the workspace itself or its
   // Reconnect button) runs the same flow as opening it, prompts included.
   useEffect(() => {
     if (!connectRequest) return;
     useWorkspaces.getState().clearConnectRequest();
     const ws = useWorkspaces.getState().workspaces.find((w) => w.id === connectRequest.workspaceId);
+    if (ws && connectRequest.live) {
+      void reconnectLive(ws.id, ws.connectionId);
+      return;
+    }
     const cfg = ws && useConnections.getState().items.find((c) => c.id === ws.connectionId);
     if (cfg) void open(cfg);
     // eslint-disable-next-line react-hooks/exhaustive-deps -- runs once per request
@@ -301,6 +320,7 @@ function App() {
       {settingsOpen && <SettingsDialog onClose={() => setSettingsOpen(false)} />}
       {importDialog && <ImportDialog onClose={() => setImportDialog(false)} />}
       <CloseConfirm />
+      <ReconnectConfirm />
       {discardAsk && (
         <ConfirmDialog
           title={strings.connections.discardTitle}

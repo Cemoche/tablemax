@@ -7,6 +7,7 @@ import { strings } from "./lib/strings";
 import type { ConnectionConfig } from "./lib/types";
 import { useConnections } from "./stores/connections";
 import type { SessionSnapshot } from "./stores/session";
+import { useQueryRuns } from "./stores/queryRuns";
 import { useWorkspaces } from "./stores/workspaces";
 
 vi.mock("./lib/ipc");
@@ -183,6 +184,52 @@ test("a connect error is shown in the disconnected workspace", async () => {
   await user.click(reconnect()!);
   expect(await screen.findByText("connection refused")).toBeInTheDocument();
   expect(reconnect()).toBeInTheDocument();
+});
+
+test("Ctrl+Shift+R reconnects a connected workspace in place, tabs kept (#123)", async () => {
+  const user = userEvent.setup();
+  render(<App />);
+  await screen.findByRole("tab", { name: "users" });
+  vi.mocked(ipc.workspaceOpen).mockResolvedValueOnce(info);
+  await user.click(tab("users"));
+  expect(await screen.findByText("table data in w1")).toBeInTheDocument();
+
+  let done!: (v: typeof info) => void;
+  vi.mocked(ipc.workspaceReconnect).mockReturnValueOnce(new Promise((r) => (done = r)));
+  await user.keyboard("{Control>}{Shift>}r{/Shift}{/Control}");
+  expect(ipc.workspaceReconnect).toHaveBeenCalledWith("w1");
+  // Visible while it reconnects; the tab's content comes back (and loads again) after.
+  expect(await screen.findByText(strings.session.connecting)).toBeInTheDocument();
+  expect(screen.queryByText("table data in w1")).toBeNull();
+  await act(async () => done({ ...info, serverVersion: "17" }));
+  expect(await screen.findByText("table data in w1")).toBeInTheDocument();
+  expect(tab("users")).toBeInTheDocument();
+  expect(tab("Query 1")).toBeInTheDocument();
+  expect(useWorkspaces.getState().workspaces[0]).toMatchObject({ id: "w1", status: "connected", serverVersion: "17" });
+  expect(ipc.workspaceOpen).toHaveBeenCalledTimes(1);
+  expect(ipc.workspaceClose).not.toHaveBeenCalled();
+
+  // A running query: asked first; Keep running changes nothing.
+  const queryTab = useWorkspaces.getState().workspaces[0].tabs[1].id;
+  act(() => useQueryRuns.getState().start(queryTab, 1));
+  await user.keyboard("{Control>}{Shift>}r{/Shift}{/Control}");
+  const ask = await screen.findByRole("dialog", { name: strings.workspace.reconnectTitle });
+  expect(ask).toHaveTextContent(strings.workspace.reconnectRunning("Prod PG", 1));
+  await user.click(within(ask).getByRole("button", { name: strings.workspace.reconnectCancel }));
+  expect(ipc.workspaceReconnect).toHaveBeenCalledTimes(1);
+  act(() => useQueryRuns.getState().drop(queryTab));
+
+  // A failure: disconnected, the error shown; Reconnect then runs the connect flow.
+  vi.mocked(ipc.workspaceReconnect).mockRejectedValueOnce({ kind: "connection", message: "connection refused" });
+  await user.keyboard("{Control>}{Shift>}r{/Shift}{/Control}");
+  expect(await screen.findByText("connection refused")).toBeInTheDocument();
+  expect(ipc.workspaceClose).toHaveBeenCalledWith("w1");
+  expect(useWorkspaces.getState().workspaces[0].status).toBe("disconnected");
+  expect(useWorkspaces.getState().workspaces[0].tabs).toHaveLength(2);
+  vi.mocked(ipc.workspaceOpen).mockResolvedValueOnce({ ...info, workspaceId: "w2" });
+  await user.click(reconnect()!);
+  expect(await screen.findByText("table data in w2")).toBeInTheDocument();
+  expect(ipc.workspaceReconnect).toHaveBeenCalledTimes(2);
 });
 
 test("selecting a disconnected workspace in the connections column connects it", async () => {

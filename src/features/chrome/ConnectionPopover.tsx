@@ -110,8 +110,8 @@ export function ConnectionPopover({ workspace, cfg, align, onClose, onEditConnec
         <button
           type="button"
           className={button}
-          disabled={workspace.status !== "disconnected"}
-          onClick={act(() => useWorkspaces.getState().requestConnect(workspace.id))}
+          disabled={workspace.status === "connecting"}
+          onClick={act(() => useWorkspaces.getState().reconnect(workspace.id))}
         >
           {p.reconnect}
         </button>

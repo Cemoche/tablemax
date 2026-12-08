@@ -95,8 +95,9 @@ interface WorkspacesState {
   /**
    * Set when the user activates a disconnected workspace (a tab of it, the workspace
    * itself, or Reconnect). App runs the connect flow (with its prompts) and clears it.
+   * `live`: Reconnect on a connected workspace; App runs `reconnectWorkspace` instead.
    */
-  connectRequest: { workspaceId: string } | null;
+  connectRequest: { workspaceId: string; live?: boolean } | null;
   /** Secrets typed by the user; `acceptFingerprint` trusts a confirmed unknown host key. */
   openWorkspace: (
     connectionId: string,
@@ -207,6 +208,30 @@ interface WorkspacesState {
   restoreWorkspaces: (workspaces: Workspace[], activeId: string | null) => void;
   /** Asks App to connect a disconnected workspace (no-op otherwise). */
   requestConnect: (wsId: string) => void;
+  /**
+   * The user's Reconnect (#123: Ctrl+Shift+R, the connection popover), like TablePlus's: a
+   * disconnected workspace requests its connect; a connected one asks App to reconnect it
+   * in place (`connectRequest` with `live`), after asking first (`reconnectAsk`) while a
+   * query runs in one of its tabs (the run is cancelled). It waits, with a notice saying
+   * why, while a grid commit runs or a cell editor is open in it, and does nothing while it
+   * connects or switches database. Pending grid changes stay in their tabs: nothing to ask.
+   */
+  reconnect: (wsId: string) => void;
+  /** A live reconnect waiting for "Reconnect anyway?": `running` queries would be cancelled. */
+  reconnectAsk: { wsId: string; running: number } | null;
+  confirmReconnect: () => void;
+  cancelReconnect: () => void;
+  /**
+   * Reconnects a connected workspace in place (backend `workspace_reconnect`: every
+   * connection closed and opened again with the same parameters, same safe mode). It is
+   * `connecting` meanwhile (the tab contents unmount, and load again once it is back);
+   * its id, tabs and their state are kept, its query tabs' SQL sessions forgotten (the
+   * backend closed them: the next Run opens one), its schemas reloaded. On failure the
+   * backend workspace is closed and this one left disconnected (Reconnect then runs the
+   * connect flow, prompts included), and the error rejects. Joins a reconnect in flight;
+   * does nothing unless connected, or while a commit runs or a cell editor is open.
+   */
+  reconnectWorkspace: (wsId: string) => Promise<void>;
   clearConnectRequest: () => void;
   /**
    * Activates the query tab linked to the saved query `name`, else opens a new query tab
@@ -229,6 +254,8 @@ const queryCounters = new Map<string, number>();
 const opening = new Map<string, Promise<void>>();
 /** Workspaces with a database switch in flight. */
 const switching = new Set<string>();
+/** Live reconnects in flight, by workspace id. */
+const reconnecting = new Map<string, Promise<void>>();
 
 /** The capabilities of a SQL connection of `dialect` (mirror of `driver::capabilities`). */
 export function sqlCapabilities(dialect: Dialect): Capabilities {
@@ -594,6 +621,55 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
     }
   };
 
+  /** A grid commit runs or a cell editor is open in a tab of `w`: a reconnect would lose it. */
+  const editingOrCommitting = (w: Workspace) => {
+    const { editorOpen } = usePendingChanges.getState();
+    return get().isCommitting(w.id) || w.tabs.some((t) => editorOpen[t.id] === true);
+  };
+
+  /** Forgets the SQL sessions of `wsId`'s query tabs (closed by the backend). */
+  const forgetSessions = (wsId: string) =>
+    update(wsId, (w) => ({
+      ...w,
+      tabs: w.tabs.map((t) => (t.kind === "query" && t.sqlSessionId ? { ...t, sqlSessionId: null } : t)),
+    }));
+
+  const doReconnect = async (wsId: string) => {
+    update(wsId, (w) => ({ ...w, status: "connecting" }));
+    let info: WorkspaceInfo;
+    let schemas: string[];
+    try {
+      info = await ipc.workspaceReconnect(wsId);
+      schemas = await ipc.schemasList(wsId);
+    } catch (e) {
+      // Like a failed connect: disconnected, its id a placeholder from now on.
+      void ipc.workspaceClose(wsId).catch(() => {});
+      forgetSessions(wsId);
+      update(wsId, (w) => ({ ...w, status: "disconnected" }));
+      throw e;
+    }
+    if (!get().workspaces.some((w) => w.id === wsId)) {
+      // Closed by the user while reconnecting.
+      void ipc.workspaceClose(wsId).catch(() => {});
+      return;
+    }
+    forgetSessions(wsId);
+    const { dialect, capabilities, database } = info;
+    update(wsId, (w) => ({
+      ...w,
+      dialect,
+      capabilities,
+      status: "connected",
+      serverVersion: info.serverVersion,
+      database,
+      schemas,
+      currentSchema:
+        w.currentSchema !== null && schemas.includes(w.currentSchema)
+          ? w.currentSchema
+          : defaultSchema(dialect, schemas, database),
+    }));
+  };
+
   return {
     workspaces: [],
     activeWorkspaceId: null,
@@ -849,6 +925,51 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
     },
 
     clearConnectRequest: () => set({ connectRequest: null }),
+
+    reconnect: (wsId) => {
+      const w = get().workspaces.find((x) => x.id === wsId);
+      if (!w) return;
+      if (w.status === "disconnected") return get().requestConnect(wsId);
+      if (w.status !== "connected" || switching.has(wsId) || reconnecting.has(wsId)) return;
+      if (editingOrCommitting(w)) {
+        update(wsId, (x) => ({ ...x, notice: strings.workspace.reconnectBusy }));
+        return;
+      }
+      const runs = useQueryRuns.getState().runs;
+      const running = w.tabs.filter((t) => t.kind === "query" && runs[t.id]?.running).length;
+      if (running > 0) {
+        set({ reconnectAsk: { wsId, running } });
+        return;
+      }
+      set({ connectRequest: { workspaceId: wsId, live: true } });
+    },
+
+    reconnectAsk: null,
+
+    confirmReconnect: () => {
+      const ask = get().reconnectAsk;
+      set({ reconnectAsk: null });
+      if (ask) set({ connectRequest: { workspaceId: ask.wsId, live: true } });
+    },
+
+    cancelReconnect: () => set({ reconnectAsk: null }),
+
+    reconnectWorkspace: (wsId) => {
+      const inflight = reconnecting.get(wsId);
+      if (inflight) return inflight;
+      const w = get().workspaces.find((x) => x.id === wsId);
+      if (w?.status !== "connected" || switching.has(wsId) || editingOrCommitting(w)) {
+        return Promise.resolve();
+      }
+      // An open of the same connection meanwhile joins it (openWorkspace).
+      const p = doReconnect(wsId).finally(() => {
+        reconnecting.delete(wsId);
+        opening.delete(w.connectionId);
+      });
+      reconnecting.set(wsId, p);
+      opening.set(w.connectionId, p);
+      return p;
+    },
 
     openSavedQueryTab: (wsId, name, sql) =>
       update(wsId, (w) => {

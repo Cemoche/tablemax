@@ -537,16 +537,18 @@ test("discard_preview_off_in_query_tabs: their keys are not taken where no table
   expect(p.defaultPrevented).toBe(false);
 });
 
-test("reload_tab_and_reconnect: Alt+R reloads the table tab only; Ctrl+Shift+R reconnects a disconnected workspace (#90)", async () => {
+test("reload_tab_and_reconnect: Alt+R reloads the table tab only; Ctrl+Shift+R reconnects the workspace (#90, #123)", async () => {
   const user = userEvent.setup();
   setup();
   await user.keyboard("{Alt>}r{/Alt}");
   expect(useChrome.getState().reloads).toEqual({ t1: 1 });
-  // A connected workspace has nothing to reconnect.
+  // A connected workspace is reconnected in place (App runs it).
   const requestConnect = vi.fn();
-  useWorkspaces.setState({ requestConnect });
+  useWorkspaces.setState({ requestConnect, connectRequest: null });
   await user.keyboard("{Control>}{Shift>}r{/Shift}{/Control}");
   expect(requestConnect).not.toHaveBeenCalled();
+  expect(useWorkspaces.getState().connectRequest).toEqual({ workspaceId: "w1", live: true });
+  useWorkspaces.setState({ connectRequest: null });
 });
 
 test("capture_phase_actions (#149): the toolbar's Reload takes a grid key before the focused grid, its other keys do not", async () => {
