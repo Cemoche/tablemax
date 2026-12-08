@@ -7,7 +7,7 @@ import { useChrome } from "../../stores/chrome";
 import { useGridViews } from "../../stores/gridViews";
 import { usePendingChanges } from "../../stores/pendingChanges";
 import type { Workspace } from "../../stores/workspaces";
-import { useWorkspaces } from "../../stores/workspaces";
+import { documentCapabilities, useWorkspaces } from "../../stores/workspaces";
 import { registerEditorCommands } from "../editor/editorCommands";
 import { ACTIONS, type ActionCtx, visibleActions } from "./actions";
 
@@ -62,17 +62,7 @@ test("an action whose when() is false is hidden", () => {
 });
 
 /** A connection without SQL (e.g. a document database). */
-const NO_SQL: Capabilities = {
-  sqlEditor: false,
-  gridEditing: false,
-  routines: false,
-  ddl: false,
-  foreignKeys: false,
-  documents: true,
-  databaseSwitch: false,
-  throughput: false,
-  boards: false,
-};
+const NO_SQL: Capabilities = { ...documentCapabilities };
 
 test("capabilities decide: no SQL editor, no New SQL tab; no database switch, no Change database", () => {
   const t = strings.palette.action;
@@ -117,6 +107,28 @@ test("next and previous follow the MRU order like Ctrl+Tab", () => {
   const prev = visibleActions(c).find((a) => a.id === "tab.previous");
   prev?.run(c);
   expect(useWorkspaces.getState().workspaces[0].activeTabId).toBe("q2");
+});
+
+test("next and previous stay in the focused pane of a split workspace (#266)", () => {
+  const t = strings.palette.action;
+  const q3 = { id: "q3", kind: "query" as const, title: "Query 3", sql: "", sqlSessionId: null };
+  // q2 is the most recently used tab after q1, but it sits in the other pane.
+  const split = ws({
+    tabs: [...ws().tabs.map((x) => (x.id === "q2" ? { ...x, pane: 1 as const } : x)), q3],
+    mru: ["q1", "q2", "q3"],
+    split: { direction: "right", ratio: 0.5, focused: 0, otherActiveTabId: "q2" },
+  });
+  useWorkspaces.setState({ workspaces: [split], activeWorkspaceId: "w1" });
+  const c = ctx(split);
+  visibleActions(c).find((a) => a.id === "tab.next")?.run(c);
+  expect(useWorkspaces.getState().workspaces[0].activeTabId).toBe("q3");
+  expect(useWorkspaces.getState().workspaces[0].split?.focused).toBe(0);
+  visibleActions(c).find((a) => a.id === "tab.previous")?.run(c);
+  expect(useWorkspaces.getState().workspaces[0].activeTabId).toBe("q3");
+  // The focused pane's only tab has nothing to move to, whatever the other pane holds.
+  const lone = { ...split, activeTabId: "q2", split: { ...split.split!, focused: 1 as const, otherActiveTabId: "q1" } };
+  expect(titles(ctx(lone))).not.toContain(t.nextTab);
+  expect(titles(ctx(lone))).not.toContain(t.previousTab);
 });
 
 test("the palette actions with a shortcut are the keymap registry's actions of the same id", () => {

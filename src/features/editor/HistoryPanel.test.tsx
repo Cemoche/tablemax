@@ -175,6 +175,19 @@ test("Clear history asks for confirmation, then clears and reloads", async () =>
   expect(await screen.findByText(strings.history.empty)).toBeInTheDocument();
 });
 
+test("Clear history stays on while a search matches nothing; off only when the history is empty (#42)", async () => {
+  setup();
+  await screen.findAllByRole("listitem");
+  const clear = screen.getByRole("button", { name: strings.history.clear });
+  vi.mocked(ipc.historyList).mockResolvedValue([]);
+  await userEvent.type(screen.getByRole("searchbox", { name: strings.history.search }), "zzz");
+  expect(await screen.findByText(strings.history.noMatch)).toBeInTheDocument();
+  expect(clear).toBeEnabled();
+  await userEvent.clear(screen.getByRole("searchbox", { name: strings.history.search }));
+  expect(await screen.findByText(strings.history.empty)).toBeInTheDocument();
+  expect(clear).toBeDisabled();
+});
+
 test("Escape closes the confirmation without clearing", async () => {
   setup();
   await screen.findAllByRole("listitem");

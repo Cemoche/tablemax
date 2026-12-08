@@ -77,8 +77,13 @@ pub fn needs_confirmation(mode: SafeMode, classes: &[StatementClass]) -> Vec<usi
 /// Limit: functions are known by name only. A `SELECT` calling a user-defined function
 /// that writes, or a function of an extension that is not in the list, is still a `Read`.
 pub fn classify(dialect: Dialect, sql: &str) -> StatementClass {
+    let readings = lexings(dialect);
+    // Fail closed: a dialect with no reading has no reads.
+    if readings.is_empty() {
+        return StatementClass::Write;
+    }
     let chars: Vec<char> = sql.chars().collect();
-    for &lexing in lexings(dialect) {
+    for &lexing in readings {
         match tokens(&chars, lexing) {
             Some(toks) if classify_tokens(dialect, &toks) == StatementClass::Read => {}
             _ => return StatementClass::Write,
@@ -153,6 +158,8 @@ fn lexings(dialect: Dialect) -> &'static [Lexing] {
         Dialect::Postgres => PG,
         Dialect::MySql => MYSQL,
         Dialect::Sqlite => SQLITE,
+        // Provisional: no T-SQL reading yet, so every statement is a write (`classify`).
+        Dialect::SqlServer => &[],
     }
 }
 
@@ -1522,6 +1529,30 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&e).unwrap(),
             r#"{"kind":"confirmationRequired","message":"0,2"}"#
+        );
+    }
+
+    #[test]
+    fn sql_server_is_write_until_classified() {
+        // No T-SQL reading yet: every statement, even a plain SELECT, is a write.
+        check(
+            &[Dialect::SqlServer],
+            &[
+                "select 1",
+                "SELECT * FROM [t]",
+                "show tables",
+                "explain select 1",
+                "",
+                "select 1 drop table t",
+            ],
+            Write,
+        );
+        assert_eq!(
+            needs_confirmation(
+                SafeMode::ConfirmWrites,
+                &[classify(Dialect::SqlServer, "select 1")]
+            ),
+            vec![0]
         );
     }
 }

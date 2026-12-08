@@ -2,6 +2,7 @@
 //! names are the frontend contract (Tauri exposes snake_case params as camelCase).
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use serde::Deserialize;
 use tauri::ipc::Channel;
@@ -479,20 +480,42 @@ pub fn window_set_zoom(window: tauri::WebviewWindow, scale: f64) -> AppResult<()
         .map_err(|e| AppError::new(ErrorKind::Io, e.to_string()))
 }
 
-/// The frontend flushed its session: really close the window (see `close_gate`).
+/// The frontend flushed its session: really close the window (see `close_gate`). Does
+/// nothing when no close is pending (a stray call never lets later closes through unasked).
 #[tauri::command]
-pub fn window_close_confirmed(window: tauri::Window, gate: State<'_, crate::close_gate::CloseGate>) {
-    if gate.confirm() {
-        let _ = window.close();
+pub fn window_close_confirmed(window: tauri::Window) {
+    crate::close_gate::confirm_close(&window);
+}
+
+/// The frontend asks the user before the pending close (pending grid changes): the 2 s
+/// fallback no longer closes the window, which is brought back and focused (closed from the
+/// taskbar while minimized, the question would otherwise show where nobody sees it). False
+/// when no close is pending (or it already went through).
+#[tauri::command]
+pub fn window_close_hold(window: tauri::Window, gate: State<'_, crate::close_gate::CloseGate>) -> bool {
+    let held = gate.hold();
+    if held {
+        // Best effort: the question shows either way.
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
     }
+    held
+}
+
+/// The user kept the window open: the pending close is dropped, the next one asks again.
+#[tauri::command]
+pub fn window_close_cancelled(gate: State<'_, crate::close_gate::CloseGate>) {
+    gate.cancel();
 }
 
 // ---- Frameless window (toolbar title bar) ----
 //
-// The main window has no system decorations (tauri.conf.json); the toolbar moves,
-// maximizes, minimizes, closes and resizes it through these commands rather than the JS
-// window API, so the capabilities stay at `core:default` (that API needs
-// `core:window:allow-start-dragging` and friends).
+// The main window has no system decorations (tauri.conf.json; unless the settings ask for
+// the system title bar, see `main_window_config`); the toolbar moves, maximizes, minimizes,
+// closes and resizes it through these commands rather than the JS window API, so the
+// capabilities stay at `core:default` (that API needs `core:window:allow-start-dragging`
+// and friends).
 
 /// The edge or corner a resize starts from (`window_start_resize`), as the frontend names it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, serde::Serialize)]
@@ -564,17 +587,48 @@ pub fn window_close(window: tauri::Window) -> AppResult<()> {
     window.close().map_err(window_error)
 }
 
+/// The config `setup` builds the main window from (#153): the shipped one (`"create": false`
+/// in tauri.conf.json, so Tauri does not build it first), with the system title bar when the
+/// settings ask for it. Built that way the window has its title bar from its first frame,
+/// instead of `set_decorations(true)` after it shows. On Wayland that is more than a flash:
+/// tao gives a window built undecorated an empty client-side titlebar widget
+/// (`platform_impl/linux/window.rs`), which a later `set_decorated(true)` keeps.
+pub fn main_window_config(
+    windows: &[tauri::utils::config::WindowConfig],
+    settings: &Settings,
+) -> Option<tauri::utils::config::WindowConfig> {
+    let mut config = windows.iter().find(|w| w.label == "main")?.clone();
+    config.decorations = settings.use_system_title_bar;
+    Some(config)
+}
+
+/// The page-side name of the title bar a window was built with (`title_bar_script`), read by
+/// `src/lib/windowFrame.ts` (pinned by `title_bar_global_matches_the_frontend`).
+pub const TITLE_BAR_GLOBAL: &str = "__TABLEMAX_SYSTEM_TITLE_BAR__";
+
+/// The initialization script that tells a window's page, before any of its scripts runs,
+/// whether the window has the system title bar (`decorations`): the page draws its own title
+/// bar only on a frameless window, from its first frame, whatever its settings load does.
+pub fn title_bar_script(decorations: bool) -> String {
+    format!("Object.defineProperty(window, {TITLE_BAR_GLOBAL:?}, {{ value: {decorations} }});")
+}
+
+/// Builds a window from `config`, its page told which title bar it has (`title_bar_script`).
+/// Every window goes through here, so none shows two title bars or none at all (#153).
+pub fn build_window<R: tauri::Runtime, M: Manager<R>>(
+    manager: &M,
+    config: &tauri::utils::config::WindowConfig,
+) -> tauri::Result<tauri::WebviewWindow<R>> {
+    tauri::WebviewWindowBuilder::from_config(manager, config)?
+        .initialization_script(title_bar_script(config.decorations))
+        .build()
+}
+
 /// At startup, before the page shows: the saved interface size (no visible zoom jump; the
-/// frontend still applies later changes with `window_set_zoom`) and, when asked for, the
-/// system title bar instead of the frameless window.
-pub fn apply_window_settings(window: &tauri::WebviewWindow, settings: &Settings) {
+/// frontend still applies later changes with `window_set_zoom`).
+pub fn apply_window_zoom(window: &tauri::WebviewWindow, settings: &Settings) {
     if let Err(e) = window.set_zoom(f64::from(settings::clamp_interface_scale(settings.interface_scale))) {
         eprintln!("tablemax: could not apply the interface size: {e}");
-    }
-    if settings.use_system_title_bar
-        && let Err(e) = window.set_decorations(true)
-    {
-        eprintln!("tablemax: could not restore the system title bar: {e}");
     }
 }
 
@@ -623,6 +677,85 @@ mod tests {
     /// deserialized from the variant name.
     #[derive(Debug, PartialEq, serde::Deserialize)]
     struct Mirror(String);
+
+    /// The windows of the shipped `tauri.conf.json`.
+    fn shipped_windows() -> Vec<tauri::utils::config::WindowConfig> {
+        let conf: serde_json::Value = serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        serde_json::from_value(conf["app"]["windows"].clone()).unwrap()
+    }
+
+    #[test]
+    fn every_config_file_leaves_main_to_setup() {
+        // Tauri must not build `main` itself: `setup` builds it with the saved title bar (#153),
+        // and a second window labelled "main" would fail to build (a crash at launch). A
+        // platform file (`tauri.macos.conf.json`…) replaces `app.windows` wholesale, so each
+        // file that lists windows is checked, not only the base one.
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut files: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|n| n.starts_with("tauri") && n.ends_with(".conf.json"))
+            .collect();
+        files.sort();
+        assert!(files.iter().any(|f| f == "tauri.conf.json"), "{files:?}");
+        for name in &files {
+            let conf: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join(name)).unwrap()).unwrap();
+            let Some(windows) = conf["app"].get("windows") else {
+                assert_ne!(name, "tauri.conf.json", "the base config lists the windows");
+                continue;
+            };
+            let windows: Vec<tauri::utils::config::WindowConfig> = serde_json::from_value(windows.clone()).unwrap();
+            let main: Vec<_> = windows.iter().filter(|w| w.label == "main").collect();
+            assert_eq!(main.len(), 1, "{name}: {windows:?}");
+            assert!(!main[0].create, "{name}: the main window needs \"create\": false");
+            // Frameless unless the settings ask for the system title bar.
+            assert!(!main[0].decorations, "{name}");
+        }
+    }
+
+    #[test]
+    fn title_bar_script_tells_the_page() {
+        assert_eq!(
+            title_bar_script(true),
+            r#"Object.defineProperty(window, "__TABLEMAX_SYSTEM_TITLE_BAR__", { value: true });"#
+        );
+        assert_eq!(
+            title_bar_script(false),
+            r#"Object.defineProperty(window, "__TABLEMAX_SYSTEM_TITLE_BAR__", { value: false });"#
+        );
+    }
+
+    #[test]
+    fn title_bar_global_matches_the_frontend() {
+        let reader = include_str!("../../src/lib/windowFrame.ts");
+        assert!(
+            reader.contains(&format!("SYSTEM_TITLE_BAR_GLOBAL = {TITLE_BAR_GLOBAL:?};")),
+            "src/lib/windowFrame.ts must read {TITLE_BAR_GLOBAL}"
+        );
+    }
+
+    #[test]
+    fn main_window_config_takes_the_saved_title_bar() {
+        let windows = shipped_windows();
+        let frameless = main_window_config(&windows, &Settings::default()).unwrap();
+        assert!(!frameless.decorations);
+        let system = Settings {
+            use_system_title_bar: true,
+            ..Settings::default()
+        };
+        let decorated = main_window_config(&windows, &system).unwrap();
+        assert!(decorated.decorations);
+        // Nothing else of the shipped config changes (size limits, title…).
+        assert_eq!(
+            tauri::utils::config::WindowConfig {
+                decorations: false,
+                ..decorated
+            },
+            frameless
+        );
+        assert_eq!((frameless.min_width, frameless.min_height), (Some(960.0), Some(600.0)));
+        assert!(main_window_config(&[], &system).is_none());
+    }
 
     #[test]
     fn picker_filters_per_purpose() {
@@ -759,7 +892,7 @@ pub async fn catalog_get(
     workspace_id: String,
     schema: Option<String>,
     refresh: bool,
-) -> AppResult<Catalog> {
+) -> AppResult<Arc<Catalog>> {
     state
         .catalog(&workspace_id, schema.as_deref(), refresh)
         .await

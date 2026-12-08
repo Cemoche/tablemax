@@ -2,7 +2,7 @@ import { beforeEach, expect, test } from "vitest";
 import { strings } from "../../lib/strings";
 import type { CellValue, ResultSet, RowKey } from "../../lib/types";
 import { rowKeyId, usePendingChanges } from "../../stores/pendingChanges";
-import { tableInfo } from "../../test/tableInfo";
+import { col, tableInfo } from "../../test/tableInfo";
 import { buildGridModel, menuActions } from "./editModel";
 
 const T = "tab1";
@@ -62,6 +62,32 @@ test("inserts come first, then the page rows with their pending state", () => {
   expect(m.cell(2, 3).editable).toBe(false);
   expect(m.rowKeyAt(3)).toEqual(key(3));
   expect(m.rows[0]).toMatchObject({ kind: "insert", tempId: a });
+});
+
+test("numeric columns: by their loaded values, else by their type; new rows have no row number", () => {
+  const data = rs([row(1), row(2, { t: "null" })]);
+  s().addInsert(T, obj);
+  const m = model(data);
+  // id, order_id, line: ints; note: text; total: decimal; data: NULL only, so its type (bytea).
+  expect(m.numeric).toEqual([true, true, true, false, true, false]);
+  // Loaded rows keep their number on the page, whatever is inserted above them.
+  expect([0, 1, 2].map((r) => m.rowNumber(r))).toEqual([null, 1, 2]);
+  // An empty page (a new row in an empty table): the column's type decides.
+  expect(model(rs([])).numeric).toEqual([true, true, true, false, true, false]);
+  // A column mixing numbers and text (SQLite) is not numeric.
+  expect(model(rs([row(1), row(2, int(5))])).numeric[3]).toBe(false);
+  expect(model(rs([row(1, int(4)), row(2, int(5))])).numeric[3]).toBe(true);
+});
+
+test("numeric types of every dialect, modifiers and unsigned aside", () => {
+  const types = ["int unsigned", "double precision", "DECIMAL", "bigint", "real", "tinyint", "interval", "point", "money", "varchar"];
+  const info = tableInfo({ columns: types.map((t, i) => col(`c${i}`, { typeName: t, baseType: t })) });
+  const data: ResultSet = { columns: types.map((_, i) => ({ name: `c${i}`, typeName: "x" })), rows: [], truncated: false };
+  expect(buildGridModel(data, info, undefined, false).numeric).toEqual([
+    true, true, true, true, true, true, false, false, false, false,
+  ]);
+  // Without the table info (not loaded yet): numbers only from the values.
+  expect(buildGridModel(data, null, undefined, false).numeric).toEqual(types.map(() => false));
 });
 
 test("a failed change marks its row", () => {

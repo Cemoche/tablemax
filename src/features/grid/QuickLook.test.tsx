@@ -3,6 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { expect, test, vi } from "vitest";
 import { strings } from "../../lib/strings";
 import { QuickLook, quickLookText } from "./QuickLook";
+import { expectModalFocus } from "../../test/modalFocus";
 
 test("quickLookText: JSON indented, text kept, placeholders flagged", () => {
   expect(quickLookText({ t: "json", v: '{"a":[1,2]}' }).text).toBe('{\n  "a": [\n    1,\n    2\n  ]\n}');
@@ -38,4 +39,10 @@ test("the value has the focus; Tab moves between it and Close; Escape closes", a
   expect(body).toHaveFocus();
   await userEvent.keyboard("{Escape}");
   expect(onClose).toHaveBeenCalledOnce();
+});
+
+test("focus: Tab and Shift+Tab stay inside, even from the body, and closing gives the focus back to the opener (#42)", async () => {
+  await expectModalFocus(
+    <QuickLook column="doc" value={{ t: "text", v: "x" }} onClose={vi.fn()} />,
+  );
 });

@@ -1,4 +1,6 @@
 import { type KeyboardEvent, type RefObject, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { menuItems, moveMenuFocus } from "../../lib/menuFocus";
+import { guardFocusRestore } from "../workspace/focusActiveTab";
 
 export interface MenuEntry {
   label: string;
@@ -16,20 +18,21 @@ const isEntry = (i: MenuItem): i is MenuEntry => "run" in i;
 export type MenuCloseReason = "escape" | "item" | "tab" | "outside";
 
 /**
- * Gives the focus back to the menu's trigger: after Escape or an item; after a press
- * outside only if nothing took the focus (the SQL editor and the grid focus themselves on
- * mousedown, before the menu's document listener runs; a plain field takes it after the
- * event), checked once the press is over. Tab lets the focus move on.
+ * Gives the focus back to the menu's trigger: after Escape, Tab (the menu took it: it must
+ * not fall to the body) or an item; after a press outside only if nothing took the focus
+ * (the SQL editor and the grid focus themselves on mousedown, before the menu's document
+ * listener runs; a plain field takes it after the event), checked once the press is over.
+ * Split view: never into the pane that is not the focused one (`guardFocusRestore`).
  */
 export function restoreFocusOnClose(reason: MenuCloseReason, restore: () => void): void {
-  if (reason === "escape" || reason === "item") {
-    restore();
+  if (reason === "escape" || reason === "tab" || reason === "item") {
+    guardFocusRestore(restore);
     return;
   }
   if (reason !== "outside") return;
   setTimeout(() => {
     const active = document.activeElement;
-    if (!active || active === document.body) restore();
+    if (!active || active === document.body) guardFocusRestore(restore);
   }, 0);
 }
 
@@ -48,22 +51,9 @@ export function keyboardMenuAnchor(e: KeyboardEvent<HTMLElement>): MenuAnchor | 
 }
 
 /**
- * Menu keys shared by the sidebar's menus: ↓ / ↑ move the focus through `items`, wrapping,
- * Home / End go to the ends. True when the key was one of them (the caller prevents it).
- */
-export function moveMenuFocus(key: string, items: HTMLElement[]): boolean {
-  const i = items.indexOf(document.activeElement as HTMLElement);
-  if (key === "ArrowDown") items[(i + 1) % items.length]?.focus();
-  else if (key === "ArrowUp") items[(i - 1 + items.length) % items.length]?.focus();
-  else if (key === "Home") items[0]?.focus();
-  else if (key === "End") items[items.length - 1]?.focus();
-  else return false;
-  return true;
-}
-
-/**
  * A small context menu of the sidebar: focus on the first item, arrows (wrapping), Home /
- * End, Escape and any press outside close it; it stays inside the window. A press on
+ * End, Escape, Tab and any press outside close it; it stays inside the window (scrolling
+ * when taller). The caller gives the focus back with `restoreFocusOnClose`. A press on
  * `trigger` (the button that opened it, which toggles it itself) does not count as outside.
  */
 export function ContextMenu({
@@ -114,8 +104,7 @@ export function ContextMenu({
   }, []); // `trigger` is a ref, read at press time
 
   const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
-    const els = [...(ref.current?.querySelectorAll<HTMLElement>('[role="menuitem"]') ?? [])];
-    if (moveMenuFocus(e.key, els)) e.preventDefault();
+    if (moveMenuFocus(e, menuItems(ref.current))) e.preventDefault();
     else if (e.key === "Tab") {
       e.preventDefault();
       onClose("tab");
@@ -129,7 +118,7 @@ export function ContextMenu({
       aria-label={label}
       onKeyDown={onKeyDown}
       style={{ left: pos.x, top: pos.y }}
-      className="fixed z-50 flex min-w-48 flex-col rounded-lg border border-pill-border bg-pill py-1 text-text shadow-lg"
+      className="fixed z-50 flex max-h-[calc(100vh-8px)] min-w-48 flex-col overflow-y-auto rounded-lg border border-pill-border bg-pill py-1 text-text shadow-lg"
     >
       {items.map((item) =>
         isEntry(item) ? (
