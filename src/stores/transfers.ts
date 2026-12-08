@@ -1,0 +1,196 @@
+import { create } from "zustand";
+import { toAppError } from "../lib/errors";
+import * as ipc from "../lib/ipc";
+import type { AppError, TransferEvent, TransferStart } from "../lib/types";
+
+/** Finished transfers kept (newest); running ones are never dropped. */
+export const MAX_FINISHED_TRANSFERS = 20;
+/**
+ * Progress reaches the store at most this often per application, however many events the
+ * backend sends (a 10-million-row export sends one every 200 ms per job, but a burst or a
+ * second source must not render once per event).
+ */
+export const PROGRESS_FLUSH_MS = 250;
+
+export type TransferStatus = "running" | "finished" | "failed" | "cancelled";
+
+export interface Transfer {
+  jobId: string;
+  workspaceId: string;
+  kind: "export" | "import";
+  /** Display title, built by the caller. May hold a table name: data, shown as text only. */
+  title: string;
+  fileName: string;
+  /** Display only; shown once the transfer finished, never built into a link. */
+  path: string;
+  status: TransferStatus;
+  rows: number;
+  bytes: number;
+  totalBytes: number | null;
+  line: number | null;
+  error: AppError | null;
+  notes: string[];
+  startedAt: number;
+  endedAt: number | null;
+  /** Cancel was asked and the final event has not come yet. */
+  cancelling: boolean;
+  /** The cancel call itself failed (the transfer keeps running). */
+  cancelError: AppError | null;
+}
+
+type ProgressData = Extract<TransferEvent, { event: "progress" }>["data"];
+
+interface TransfersState {
+  /** Oldest first. Per application: not tied to a tab, a pane or the shown workspace. */
+  transfers: Transfer[];
+  started: (meta: { workspaceId: string; kind: "export" | "import"; title: string }, start: TransferStart) => void;
+  applyEvent: (jobId: string, e: TransferEvent) => void;
+  cancel: (jobId: string) => Promise<void>;
+  dismiss: (jobId: string) => void;
+}
+
+/** Progress waiting for the next flush: the newest per job. */
+const pending = new Map<string, ProgressData>();
+let timer: ReturnType<typeof setTimeout> | null = null;
+
+/** Is `a` newer than `b` (progress counters only grow: an older or equal one is dropped)? */
+const newer = (a: ProgressData, b: { rows: number; bytes: number }) =>
+  a.rows > b.rows || (a.rows === b.rows && a.bytes > b.bytes);
+
+function flush() {
+  timer = null;
+  if (pending.size === 0) return;
+  const batch = new Map(pending);
+  pending.clear();
+  useTransfers.setState((s) => ({
+    transfers: s.transfers.map((t) => {
+      const p = batch.get(t.jobId);
+      if (!p || t.status !== "running" || !newer(p, t)) return t;
+      return { ...t, rows: p.rows, bytes: p.bytes, totalBytes: p.totalBytes };
+    }),
+  }));
+}
+
+/** The newest finished transfers stay; the oldest finished ones go. */
+function prune(list: Transfer[]): Transfer[] {
+  const ended = list.filter((t) => t.status !== "running");
+  if (ended.length <= MAX_FINISHED_TRANSFERS) return list;
+  const drop = new Set(
+    [...ended]
+      .sort((a, b) => (a.endedAt ?? 0) - (b.endedAt ?? 0))
+      .slice(0, ended.length - MAX_FINISHED_TRANSFERS)
+      .map((t) => t.jobId),
+  );
+  return list.filter((t) => !drop.has(t.jobId));
+}
+
+export const useTransfers = create<TransfersState>((set, get) => ({
+  transfers: [],
+
+  started: (meta, start) => {
+    if (get().transfers.some((t) => t.jobId === start.jobId)) return;
+    const t: Transfer = {
+      jobId: start.jobId,
+      workspaceId: meta.workspaceId,
+      kind: meta.kind,
+      title: meta.title,
+      fileName: start.fileName,
+      path: start.path,
+      status: "running",
+      rows: 0,
+      bytes: 0,
+      totalBytes: null,
+      line: null,
+      error: null,
+      notes: [],
+      startedAt: Date.now(),
+      endedAt: null,
+      cancelling: false,
+      cancelError: null,
+    };
+    set((s) => ({ transfers: [...s.transfers, t] }));
+  },
+
+  applyEvent: (jobId, e) => {
+    const cur = get().transfers.find((t) => t.jobId === jobId);
+    // An unknown job (dismissed, pruned, never started here) and a finished one: ignored.
+    if (!cur || cur.status !== "running") return;
+    if (e.event === "progress") {
+      const base = pending.get(jobId) ?? cur;
+      if (!newer(e.data, base)) return; // out of order or duplicate: nothing to render
+      pending.set(jobId, e.data);
+      timer ??= setTimeout(flush, PROGRESS_FLUSH_MS);
+      return;
+    }
+    // The final event is exact and immediate; progress still waiting for it is stale.
+    pending.delete(jobId);
+    const endedAt = Date.now();
+    const done: Partial<Transfer> =
+      e.event === "finished"
+        ? { status: "finished", rows: e.data.rows, bytes: e.data.bytes, notes: e.data.notes }
+        : e.event === "failed"
+          ? { status: "failed", rows: e.data.rows, line: e.data.line, error: e.data.error }
+          : { status: "cancelled", rows: e.data.rows };
+    set((s) => ({
+      transfers: prune(
+        s.transfers.map((t) => (t.jobId === jobId ? { ...t, ...done, endedAt, cancelling: false } : t)),
+      ),
+    }));
+  },
+
+  cancel: async (jobId) => {
+    const cur = get().transfers.find((t) => t.jobId === jobId);
+    if (!cur || cur.status !== "running" || cur.cancelling) return; // one call per transfer
+    const patch = (p: Partial<Transfer>) =>
+      set((s) => ({ transfers: s.transfers.map((t) => (t.jobId === jobId ? { ...t, ...p } : t)) }));
+    patch({ cancelling: true, cancelError: null });
+    try {
+      await ipc.transferCancel(jobId);
+    } catch (e) {
+      patch({ cancelling: false, cancelError: toAppError(e) });
+    }
+  },
+
+  dismiss: (jobId) => {
+    const cur = get().transfers.find((t) => t.jobId === jobId);
+    if (!cur || cur.status === "running") return;
+    set((s) => ({ transfers: s.transfers.filter((t) => t.jobId !== jobId) }));
+  },
+}));
+
+/**
+ * For a command that takes an event callback: created before the call, because events can
+ * arrive before the command returns the job id. Until `bind`, it keeps only what matters (the
+ * newest progress and the final event), never a list; `bind(jobId)` (after `started`) replays
+ * them. Events after a final one are ignored.
+ */
+export function transferListener(): { onEvent: (e: TransferEvent) => void; bind: (jobId: string) => void } {
+  let id: string | null = null;
+  let progress: TransferEvent | null = null;
+  let final: TransferEvent | null = null;
+  return {
+    onEvent: (e) => {
+      if (id !== null) {
+        useTransfers.getState().applyEvent(id, e);
+        return;
+      }
+      if (final) return;
+      if (e.event !== "progress") final = e;
+      else if (!progress || progress.event !== "progress" || newer(e.data, progress.data)) progress = e;
+    },
+    bind: (jobId) => {
+      id = jobId;
+      for (const e of [progress, final]) if (e) useTransfers.getState().applyEvent(jobId, e);
+      progress = null;
+      final = null;
+    },
+  };
+}
+
+/** Tests: forget the waiting progress and its timer (call with `useTransfers.setState`). */
+export function __resetTransfersForTests() {
+  pending.clear();
+  if (timer) clearTimeout(timer);
+  timer = null;
+  useTransfers.setState({ transfers: [] });
+}
