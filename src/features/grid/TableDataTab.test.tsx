@@ -2224,3 +2224,30 @@ test("no_add_button_without_the_capability_or_on_a_view", async () => {
   await user.keyboard("{Control>}i{/Control}");
   expect(pending().count("t1")).toBe(0);
 });
+
+test("a structure draft leaves the filter bar free (spec D3)", async () => {
+  vi.mocked(ipc.tablePage).mockResolvedValue(lines(3));
+  vi.mocked(ipc.tableCount).mockResolvedValue({ t: "exact", v: 3 });
+  render(<TableDataTab workspaceId="w1" tabId="t1" object={obj} dialect="postgres" />);
+  await waitFor(() => expect(ipc.tablePage).toHaveBeenCalledTimes(1));
+  // A pending rename: structure changes only.
+  act(() => {
+    expect(pending().editStructure("t1", obj, [], (d) => ({ ...d, rename: "lines" }))).toBe(true);
+  });
+  expect(pending().count("t1")).toBe(1);
+  await userEvent.click(screen.getByRole("button", { name: strings.filters.button(0) }));
+  await userEvent.selectOptions(screen.getByRole("combobox", { name: strings.filters.columnLabel(1) }), "id");
+  await userEvent.type(screen.getByRole("textbox", { name: strings.filters.valueLabel(1) }), "1");
+  const applyAll = screen.getByRole("button", { name: strings.filters.applyAll });
+  expect(applyAll).not.toHaveAttribute("aria-disabled");
+  await userEvent.click(applyAll);
+  await waitFor(() =>
+    expect(ipc.tablePage).toHaveBeenLastCalledWith(
+      "w1",
+      expect.objectContaining({ filters: [expect.objectContaining({ column: "id", values: ["1"] })] }),
+    ),
+  );
+  expect(useGridViews.getState().getView("t1").filters).toHaveLength(1);
+  expect(screen.queryByText(strings.grid.commitOrDiscardFirst)).toBeNull();
+  expect(pending().count("t1")).toBe(1);
+});

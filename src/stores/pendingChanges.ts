@@ -236,7 +236,10 @@ interface PendingState {
    * applied, partly applied or lost its connection. Its views reload their metadata.
    */
   revisions: Record<string, number>;
-  /** The last applied structure commit of each tab (kept when the tab closed meanwhile). */
+  /**
+   * The last applied structure commit of each open tab. One that ends after its tab closed
+   * is set then removed at once: subscribers see it, nothing stays.
+   */
   structureCommits: Record<string, StructureCommit>;
   /** Pending row changes only (`count` adds the structure changes). */
   rowCount: (tabId: string) => number;
@@ -517,6 +520,9 @@ export const usePendingChanges = create<PendingState>((set, get) => {
         if (outcome.applied) {
           const commit: StructureCommit = { seq: ++structureCommitSeq, workspaceId, object, ops };
           set((s) => ({ structureCommits: { ...s.structureCommits, [tabId]: commit } }));
+          // A tab closed meanwhile keeps no entry: its subscribers saw the commit (the other
+          // tabs of the table still follow a rename), then it is forgotten like the tab.
+          if (gone()) set((s) => ({ structureCommits: omitKey(s.structureCommits, tabId) }));
         }
         if (gone()) return outcome.applied;
         clear(tabId);
@@ -831,6 +837,12 @@ export const usePendingChanges = create<PendingState>((set, get) => {
 
 function changeCount(t: PendingTab): number {
   return Object.keys(t.edits).length + t.inserts.length + Object.keys(t.deletes).length;
+}
+
+function omitKey<T>(r: Record<string, T>, key: string): Record<string, T> {
+  const c = { ...r };
+  delete c[key];
+  return c;
 }
 
 function structureCount(t: PendingTab): number {

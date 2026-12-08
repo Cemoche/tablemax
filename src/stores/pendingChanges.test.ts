@@ -921,16 +921,28 @@ describe("structure drafts", () => {
     await act(() => s().commit(T, "w1", obj));
     expect(hook.result.current).toBe(2);
     expect(s().structureCommits[T].seq).toBeGreaterThan(first);
-    // A commit finishing after its tab was closed still says the table changed.
+    // A commit finishing after its tab was closed still says the table changed, and its
+    // record reaches the subscribers but does not stay.
     s().pageSettled(T, s().epochOf(T), true);
     editNote({ nullable: false });
     let resolve!: (o: StructureOutcome) => void;
     vi.mocked(ipc.structureApply).mockImplementationOnce(() => new Promise((r) => (resolve = r)));
     const done = s().commit(T, "w1", obj);
     s().drop(T);
+    expect(s().structureCommits[T]).toBeUndefined();
+    const seen: number[] = [];
+    const unsubscribe = usePendingChanges.subscribe((st, prev) => {
+      const c = st.structureCommits[T];
+      if (c && c !== prev.structureCommits[T]) seen.push(c.seq);
+    });
     resolve(outcome());
     await act(() => done);
+    unsubscribe();
     expect(hook.result.current).toBe(3);
+    expect(seen).toHaveLength(1);
+    expect(seen[0]).toBeGreaterThan(first);
+    expect(s().structureCommits[T]).toBeUndefined();
+    expect(Object.keys(s().structureCommits)).toEqual([]);
     expect(s().tabs[T]).toBeUndefined();
     expect(s().applied[T]).toBeUndefined();
   });

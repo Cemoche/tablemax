@@ -469,3 +469,28 @@ test("goTo is refused while changes are pending, and invalid numbers change noth
   expect(result.current.offset).toBe(0);
   expect(ipc.tablePage).toHaveBeenCalledTimes(1);
 });
+
+test("a structure draft leaves the page size and the past-the-end check free (spec D3)", async () => {
+  // A pending rename: structure changes only, no row change.
+  act(() => {
+    usePendingChanges.getState().editStructure("t1", obj, [], (d) => ({ ...d, rename: "users_v2" }));
+  });
+  expect(usePendingChanges.getState().count("t1")).toBe(1);
+  expect(usePendingChanges.getState().rowCount("t1")).toBe(0);
+  // A page left past the end still moves to the last page that has rows.
+  vi.mocked(ipc.tableCount).mockResolvedValue({ t: "exact", v: 120 });
+  vi.mocked(ipc.tablePage).mockImplementation(async (_w, req) => rs(req.offset === 0 ? 120 : 0));
+  useGridViews.getState().setView("t1", { page: 3 });
+  const { result, rerender } = renderHook(({ size }) => usePagedTable("w1", obj, "t1", size), {
+    initialProps: { size: 300 },
+  });
+  await waitFor(() => expect(result.current.result?.rows).toHaveLength(120));
+  expect(offsets()[0]).toBe(900);
+  expect(offsets().at(-1)).toBe(0);
+  expect(result.current.page).toBe(0);
+  // A new page size setting is adopted.
+  rerender({ size: 50 });
+  await waitFor(() => expect(result.current.pageSize).toBe(50));
+  await waitFor(() => expect(ipc.tablePage).toHaveBeenLastCalledWith("w1", expect.objectContaining({ limit: 50, offset: 0 })));
+  expect(usePendingChanges.getState().count("t1")).toBe(1);
+});

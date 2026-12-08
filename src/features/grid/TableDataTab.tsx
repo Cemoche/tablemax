@@ -409,7 +409,6 @@ function TableDataView({
     const w = st.workspaces.find((x) => x.id === workspaceId);
     return w ? capabilitiesOf(w).structureEditing : false;
   });
-  const rowChanges = usePendingChanges((st) => st.rowCount(tabId));
   const addStructureRef = useRef<HTMLButtonElement>(null);
   const tableInfo = e.info?.kind === "table" ? e.info : null;
   const addText = view === "structure" ? strings.structureEdit.columns : strings.structureEdit.indexes;
@@ -424,9 +423,9 @@ function TableDataView({
       ? {
           label: addText.add,
           // Off while row changes are pending: the tooltip says why.
-          hint: rowChanges > 0 ? strings.structureEdit.store.rowChangesFirst : addText.addHint,
+          hint: e.rowCount > 0 ? strings.structureEdit.store.rowChangesFirst : addText.addHint,
           onClick: addStructure,
-          disabled: e.locked || rowChanges > 0,
+          disabled: e.locked || e.rowCount > 0,
           ref: addStructureRef,
         }
       : undefined;
@@ -481,7 +480,7 @@ function TableDataView({
                 }
                 focusSeq={filterFocus}
                 start={filterStart}
-                blocked={e.count > 0 ? strings.grid.commitOrDiscardFirst : null}
+                blocked={e.rowCount > 0 ? strings.grid.commitOrDiscardFirst : null}
               />
             </div>
           )}
