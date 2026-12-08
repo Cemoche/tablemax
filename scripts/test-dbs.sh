@@ -92,9 +92,9 @@ case "${1:-}" in
       echo "export TABLEMAX_TEST_MSSQL_URLS=${MSSQL_URLS}"
       echo "export TABLEMAX_TEST_MSSQL_READER_URL=${MSSQL_READER_URL}"
     fi
-    # MongoDB and SQL Server are experimental until they ship (flags.rs); each name is
-    # removed with its flag.
-    echo "export TABLEMAX_EXPERIMENTAL=mongodb,sqlserver"
+    # MongoDB, Redis and SQL Server are experimental until they ship (flags.rs); each name
+    # is removed with its flag.
+    echo "export TABLEMAX_EXPERIMENTAL=mongodb,redis,sqlserver"
     ;;
   *)
     echo "usage: $0 up|down|env" >&2
