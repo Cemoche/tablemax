@@ -51,7 +51,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     # The test stack's compose project and host ports, spelled out (scripts/test-dbs.sh
-    # defaults): the logs step below reads the same project.
+    # defaults): the logs step below reads the same project. SQL Server is not started here
+    # (its tests skip); sqlserver.yml runs them when a pull request touches SQL Server.
     env:
       TABLEMAX_TEST_PROJECT: tablemax-test-ci
       TABLEMAX_TEST_PG_PORT: "54321"
