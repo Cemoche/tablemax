@@ -11,6 +11,13 @@ test("NULL and empty string are displayed differently", () => {
   expect(n.display).not.toBe(e.display);
 });
 
+test("absent_cell_is_blank_not_null: a missing document field shows nothing, unlike NULL", () => {
+  const a = cellContent({ t: "absent" });
+  expect(a).toEqual({ kind: "absent", display: "", copyText: "", placeholder: false });
+  expect(a.kind).not.toBe(cellContent({ t: "null" }).kind);
+  expect(a.display).not.toBe(cellContent({ t: "text", v: "" }).display);
+});
+
 test("placeholders_uppercase_dim: NULL, EMPTY and DEFAULT are upper-case placeholders, values are not", () => {
   expect(cellContent({ t: "null" })).toMatchObject({ display: "NULL", placeholder: true });
   expect(cellContent({ t: "text", v: "" })).toMatchObject({ display: "EMPTY", placeholder: true, kind: "text" });

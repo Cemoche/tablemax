@@ -6,6 +6,7 @@ import type {
   Capabilities,
   CellValue,
   ConnectionConfig,
+  DocFormat,
   DbRoutine,
   ErrorKind,
   ExecEvent,
@@ -40,9 +41,16 @@ test("CellValue fixtures", () => {
     JSON.parse('{"t":"bigInt","v":"18446744073709551615"}'),
     JSON.parse('{"t":"longText","v":{"preview":"é","len":10005}}'),
     JSON.parse('{"t":"bytes","v":{"len":3,"hexPreview":"dead00"}}'),
+    JSON.parse('{"t":"absent"}'),
   ];
   const label = (c: CellValue) => (c.t === "bytes" ? c.v.hexPreview : c.t);
-  expect(cells.map(label)).toEqual(["null", "bigInt", "longText", "dead00"]);
+  expect(cells.map(label)).toEqual(["null", "bigInt", "longText", "dead00", "absent"]);
+});
+
+// Literal JSON from the Rust serde test doc_format_wire_names (driver/mongo/bson_value.rs).
+test("DocFormat fixtures", () => {
+  const formats: DocFormat[] = JSON.parse('["relaxedJson","canonicalJson","shell"]');
+  expect(formats).toEqual(["relaxedJson", "canonicalJson", "shell"] satisfies DocFormat[]);
 });
 
 test("ExecEvent fixtures", () => {

@@ -12,12 +12,13 @@ export interface FkLink {
 
 /**
  * The text an `eq` filter binds for a loaded value (the backend casts it to the column's
- * type), or null when the value cannot be matched: NULL, a truncated preview, or bytes
- * (filters bind text, which never equals a binary key).
+ * type), or null when the value cannot be matched: NULL, an absent document field, a
+ * truncated preview, or bytes (filters bind text, which never equals a binary key).
  */
 export function fkFilterValue(d: Dialect, v: CellValue): string | null {
   switch (v.t) {
     case "null":
+    case "absent":
     case "longText":
     case "bytes":
       return null;

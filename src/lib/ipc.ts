@@ -123,6 +123,14 @@ export const filtersPreviewSql = (
   combine: FilterCombine = "and",
 ) => invoke<WherePreview>("filters_preview_sql", { workspaceId, object, filters, combine });
 
+/**
+ * The filter with "the field at `path` equals `value`" added (`value` in Extended JSON):
+ * "Filter by this value" of a document collection. Rejects with an `invalid` "filter: …"
+ * error when the filter does not parse.
+ */
+export const documentsFilterWith = (filter: string, path: string[], value: string) =>
+  invoke<string>("documents_filter_with", { filter, path, value });
+
 /** Cached per workspace; `refresh` re-reads it from the database. */
 export const tableInfo = (workspaceId: string, object: ObjectRef, refresh: boolean) =>
   invoke<TableInfo>("table_info", { workspaceId, object, refresh });

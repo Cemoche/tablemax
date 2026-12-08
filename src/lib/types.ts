@@ -46,6 +46,8 @@ export interface AppError {
 
 export type CellValue =
   | { t: "null" }
+  /** A document field that does not exist (MongoDB): blank, not NULL. */
+  | { t: "absent" }
   | { t: "bool"; v: boolean }
   | { t: "int"; v: number }
   | { t: "bigInt"; v: string }
@@ -105,6 +107,9 @@ export interface MongoSettings {
   /** Allowed advanced URI options, in the order they were given. */
   options: [string, string][];
 }
+
+/** How a whole MongoDB document is written out (driver/mongo/bson_value.rs DocFormat). */
+export type DocFormat = "relaxedJson" | "canonicalJson" | "shell";
 
 /** Feature flags of the running app (flags.rs AppFlags). */
 export interface AppFlags {

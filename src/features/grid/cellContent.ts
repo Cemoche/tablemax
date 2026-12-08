@@ -2,7 +2,8 @@ import { strings } from "../../lib/strings";
 import type { CellValue } from "../../lib/types";
 
 export interface CellContent {
-  kind: "text" | "number" | "boolean" | "null";
+  /** "absent": a document field that does not exist (MongoDB), drawn blank, unlike NULL. */
+  kind: "text" | "number" | "boolean" | "null" | "absent";
   display: string;
   copyText: string;
   /** NULL, EMPTY or DEFAULT: drawn as a dim, smaller placeholder, not as a value. */
@@ -27,6 +28,8 @@ export function cellContent(v: CellValue | "default"): CellContent {
   switch (v.t) {
     case "null":
       return { kind: "null", display: strings.grid.nullText, copyText: "", placeholder: true };
+    case "absent":
+      return { kind: "absent", display: "", copyText: "", placeholder: false };
     case "bool":
       return value("boolean", String(v.v), String(v.v));
     case "int":
