@@ -195,7 +195,8 @@ middle (`1–300 of 1,250 rows`, `415 rows`, or `1 of 415 rows selected`), **Fil
   discarded.
 - **Row details** (`Ctrl+Space`, or `Space` in the grid): a panel on the right with the
   selected row's fields, a field search, indented JSON and long text loaded in full; edits
-  there are pending changes too. It stays open across tabs; drag its edge to resize.
+  there are pending changes too. It stays open across tabs and restarts; drag its edge to
+  resize.
 - **Filters** (`Ctrl+F` or **Filters**): a bar above the grid, one line per condition: a
   checkbox, the column (or **Any column**, or **Raw SQL**), the operator, the value,
   **Apply** (this condition alone), **−** and **+**. **Apply All** applies every ticked
@@ -256,14 +257,17 @@ last bullet).
 
 ## SQL editor
 
-- **Toolbar** above the editor: **No limit ⌄** (add a `LIMIT` to `SELECT` queries, the
-  value comes from the settings), **Beautify** (`Ctrl+I`, also `Ctrl+Shift+F`: the
+- **Toolbar** above the editor: **No limit ⌄** (add a `LIMIT` to `SELECT` queries: 100,
+  500, 1000 or the value of the settings, chosen per tab; a tab follows the settings until
+  you choose), **Beautify** (`Ctrl+I`, also `Ctrl+Shift+F`: the
   selection or all of it), **Save**, and **Run Current** (`Ctrl+Enter`: the statement under
   the cursor, or the selection) with its **⌄** for **Run All** (`Ctrl+Shift+Enter`). The
   statement Run Current would run has a tinted background.
 - **Results**: **Data** (the rows, one **Result N** tab per result set when there are
-  several, with the row count and the time) and **Message** (one line per statement: rows
-  returned or changed, errors, cancel). An error or a cancel shows Message. The row
+  several, with the row count and the time) and **Message** (each statement's SQL, as
+  sent, above what it did: rows returned or changed, its error; a cancel). An error or a
+  cancel shows Message; an error while you keep Data on screen puts a red mark on the
+  Message tab until you open it. The row
   details panel (`Space` or `Ctrl+Space` in the results grid, or the toolbar's right-panel
   button) shows the selected row of the result set on screen, read-only.
 - **Completion**: table and column names as you type; `Ctrl+Space` asks for it.
@@ -275,10 +279,15 @@ last bullet).
   typed: "Clear history" erases it for the connection (deleted rows are overwritten in
   `app.db`), and it is deleted with the connection.
 - **Session restore**: open workspaces and tabs come back after a restart, disconnected
-  until you activate them (`Ctrl+Shift+R` connects the one shown). The text of each SQL tab
-  is kept as typed, like an unsaved document, so whatever you typed there (a password
-  included) is stored in `app.db`. On Linux and macOS `app.db` and the saved queries are
-  readable by your user only.
+  until you activate them (`Ctrl+Shift+R` connects the one shown). A table tab keeps its
+  filters, sort, page and foreign key trail, a SQL tab the row limit picked in its limit
+  menu. The text of each SQL tab is kept as typed, like an unsaved document, and so are
+  the filter values, whether typed (raw SQL filters included) or taken from a cell
+  (following a foreign key, Quick filter): whatever you typed there (a password included)
+  and those cell values are stored in `app.db`. The rows of a page and pending grid changes
+  are not. Quitting with pending grid changes asks first. Deleting a connection also
+  removes its tabs from the stored session. On Linux and macOS `app.db` and the saved
+  queries are readable by your user only.
 - **Saved queries** (sidebar, **Queries**, per connection): `Ctrl+S` asks for a name the
   first time, then overwrites; the tab takes the name and shows a dot while it differs from
   the saved file. A click opens it (or its open tab); right-click for Run, Copy, Insert into
@@ -301,8 +310,9 @@ last bullet).
 five sections: **General** (system title bar, version), **Table** (page size, exact count
 threshold), **Editor** (Auto LIMIT), **Fonts & Themes** (System / Light / Dark, **Interface
 size** 90 % to 130 %, data and editor font sizes, editor font) and **Keymap**, where the
-shortcuts below can be changed (**Change**, then press the new combination; one already in
-use is refused) or reset. The grid's plain keys are fixed: `Enter` (Quick Look), `Space`
+shortcuts below can be changed (press one of an action's combinations, then the new one:
+only that combination changes, the action's other ones stay; one already in use is refused)
+or reset. The grid's plain keys are fixed: `Enter` (Quick Look), `Space`
 (row details), `Delete` (delete rows), `Esc` and `Ctrl+click`. While it has the focus the
 grid also keeps `Ctrl+A`, `Ctrl+Enter`, `Ctrl` / `Ctrl+Shift` / `Alt` with an arrow and `Esc`
 with any modifier: Settings refuses them only to the actions that would see them after the

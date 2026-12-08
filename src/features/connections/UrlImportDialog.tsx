@@ -4,6 +4,7 @@ import { parseConnectionUrl } from "../../lib/connectionUrl";
 import { strings } from "../../lib/strings";
 import { tip } from "../../lib/tooltip";
 import type { ConnectionConfig } from "../../lib/types";
+import { SecretInput } from "./SecretInput";
 
 interface Props {
   /** MongoDB URIs are taken (experimental flag on, #70). */
@@ -58,15 +59,14 @@ export function UrlImportDialog({ onResult, onCancel, mongodb = false }: Props) 
             {strings.url.label}
           </label>
           <div className="flex gap-2">
-            {/* Uncontrolled: React would copy a controlled value into the `value` attribute. */}
-            <input
+            {/* A SecretInput: the URL (its password included) stays out of the markup. */}
+            <SecretInput
               id={fieldId}
               autoFocus
-              autoComplete="off"
-              spellCheck={false}
-              type={revealed ? "text" : "password"}
+              revealed={revealed}
               placeholder={strings.url.placeholder}
-              onChange={(e) => setText(e.target.value)}
+              value={text}
+              onValueChange={setText}
               className="min-w-0 flex-1 rounded-sm border border-border bg-bg px-2 py-1 font-mono outline-none focus-visible:focus-ring"
             />
             {/* A toggle keeps its name; aria-pressed tells the state (like the toolbar's). */}
