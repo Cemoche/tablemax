@@ -630,6 +630,41 @@ test("normalize_split_repairs_inconsistent_state", () => {
   expect(ws().split).toMatchObject({ focused: 0, otherActiveTabId: "t3", ratio: 0.4 });
 });
 
+test("normalize_split_drops_pane_values_other_than_1", () => {
+  // From elsewhere (a hand-edited session, a later version): "1" or 2 is no pane, the tab is
+  // in the first pane, and the result is stable (normalizing twice changes nothing more).
+  const odd = (pane: unknown): Tab => ({ id: "t9", kind: "query", title: "Query 9", sql: "", sqlSessionId: null, pane: pane as 1 });
+  const ended = normalizeSplit(
+    restored({
+      tabs: [{ ...restored().tabs[0], pane: "1" as never }, odd(2)],
+      activeTabId: "t1",
+      mru: ["t1", "t9"],
+      split: { direction: "right", ratio: 0.5, focused: 0, otherActiveTabId: null },
+    }),
+  );
+  expect(ended.split).toBeNull();
+  expect(ended.tabs.map((t) => [t.id, t.pane])).toEqual([
+    ["t1", undefined],
+    ["t9", undefined],
+  ]);
+  expect(normalizeSplit(ended)).toBe(ended);
+
+  const kept = normalizeSplit(restored({ tabs: [...restored().tabs, odd("1"), { ...odd(2), id: "t8" }] }));
+  expect(kept.split).toMatchObject({ focused: 0, otherActiveTabId: "t3" });
+  expect(kept.tabs.map((t) => [t.id, t.pane])).toEqual([
+    ["t1", undefined],
+    ["t2", 1],
+    ["t3", 1],
+    ["t9", undefined],
+    ["t8", undefined],
+  ]);
+  expect(normalizeSplit(kept)).toBe(kept);
+  // Without a split as well.
+  const plain = normalizeSplit(restored({ split: null, tabs: [restored().tabs[0], odd(0)] }));
+  expect(plain.tabs.every((t) => !("pane" in t))).toBe(true);
+  expect(normalizeSplit(plain)).toBe(plain);
+});
+
 // ---- Random walk: the invariants of the plan (I1 to I4) after every action ----
 
 /** mulberry32: a small seeded generator, so a failure replays. */
