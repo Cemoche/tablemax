@@ -195,7 +195,10 @@ export function useTableEditing({ workspaceId, tabId, object, result, reload }: 
       if (live.current) setHint(strings.grid.editorLoadFailed(toAppError(e).message));
       return;
     }
-    if (live.current) store().addInsert(tabId, object, values);
+    if (!live.current || store().addInsert(tabId, object, values) !== null) return;
+    // Refused because a commit started meanwhile (the tab is locked): said, not dropped silently.
+    const st = store();
+    if (st.committing[tabId] || st.awaitingReload[tabId] || st.confirming[tabId]) setHint(strings.grid.duplicateNotAdded);
   };
 
   const runAction = (a: MenuAction, row: number, col: number | null) => {

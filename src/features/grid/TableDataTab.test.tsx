@@ -1267,6 +1267,34 @@ test("a Duplicate row finishing while a menu is open: the menu still acts on its
   ]);
 });
 
+test("a duplicate still loading when a commit starts is not added, and says so", async () => {
+  const data = lines(2);
+  data.rows[0][3] = { t: "longText", v: { preview: "abc", len: 20000 } };
+  vi.mocked(ipc.tablePage).mockResolvedValue(data);
+  vi.mocked(ipc.tableCount).mockResolvedValue({ t: "exact", v: 2 });
+  let loaded: (v: CellValue) => void = () => {};
+  vi.mocked(ipc.cellValue).mockReturnValue(new Promise<CellValue>((r) => (loaded = r)));
+  let applied: (o: Awaited<ReturnType<typeof ipc.changesApply>>) => void = () => {};
+  vi.mocked(ipc.changesApply).mockReturnValue(new Promise((r) => (applied = r)));
+  render(<TableDataTab workspaceId="w1" tabId="t1" object={obj} dialect="postgres" />);
+  await waitFor(() => expect(grid?.editing?.model.cell(1, 3).editable).toBe(true));
+  pending().toggleDelete("t1", obj, key(1));
+  act(() => grid!.editing!.onContextMenu(0, 3, 5, 5));
+  await userEvent.click(screen.getByRole("menuitem", { name: strings.grid.menu.duplicateRow }));
+  // The commit starts while the long value loads: the duplicate cannot join it.
+  let done!: Promise<boolean>;
+  act(() => {
+    done = pending().commit("t1", "w1", obj);
+  });
+  await act(async () => loaded({ t: "text", v: "full text" }));
+  expect(screen.getByText(strings.grid.duplicateNotAdded)).toBeInTheDocument();
+  expect(pending().toChanges("t1")).toEqual([{ kind: "delete", key: key(1) }]);
+  await act(async () => {
+    applied({ applied: true, affected: [1], failedIndex: null, error: null });
+    await done;
+  });
+});
+
 test("a menu open across a commit (Mod+S) and its reload closes", async () => {
   vi.mocked(ipc.tablePage).mockResolvedValue(lines(2));
   vi.mocked(ipc.tableCount).mockResolvedValue({ t: "exact", v: 2 });

@@ -447,6 +447,8 @@ export const strings = {
     editorLabel: "Cell value",
     editorLoading: "loading…",
     editorLoadFailed: (message: string) => `Could not load the full value: ${message}`,
+    /** A Duplicate whose long values were still loading when a commit started. */
+    duplicateNotAdded: "The duplicate was not added: a commit started while its values were loading.",
     menuLabel: "Row actions",
     /** The cell menu of a query result (read-only). */
     resultMenuLabel: "Result actions",
