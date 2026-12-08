@@ -5,7 +5,7 @@ import * as ipc from "../../lib/ipc";
 import { strings } from "../../lib/strings";
 import { SIDEBAR_DEFAULT, SIDEBAR_MIN, SIDEBAR_WIDTH_KEY, loadSidebarWidth, useSidebar } from "../../stores/sidebar";
 import { useSavedQueries } from "../../stores/savedQueries";
-import { type Workspace, useWorkspaces } from "../../stores/workspaces";
+import { type Workspace, documentCapabilities, useWorkspaces } from "../../stores/workspaces";
 import { Sidebar, useSidebarShortcuts } from "./Sidebar";
 
 vi.mock("../../lib/ipc");
@@ -201,17 +201,7 @@ test("no New SQL query button for a connection without SQL", async () => {
     workspaces: [
       ws("w1", {
         dialect: null,
-        capabilities: {
-          sqlEditor: false,
-          gridEditing: false,
-          routines: false,
-          ddl: false,
-          foreignKeys: false,
-          documents: true,
-          databaseSwitch: false,
-          throughput: false,
-          diagrams: false,
-        },
+        capabilities: documentCapabilities,
       }),
     ],
   });

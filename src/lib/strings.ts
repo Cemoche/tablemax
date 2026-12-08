@@ -281,6 +281,10 @@ export const strings = {
     tabKind: { table: "Table", query: "Query" },
     switchDatabasePending: (n: number) =>
       `Commit or discard the ${n} pending change${n === 1 ? "" : "s"} first: switching the database closes the table tabs`,
+    // #40: a second switch while one runs; the schemas of the new database failed.
+    switchDatabaseRunning: "A database switch is already running",
+    schemasFailedAfterSwitch: (database: string, message: string) =>
+      `Switched to database ${database}, but its schemas could not be listed: ${message}`,
     // Plan 4 review fixes: a query tab keeps the database of its session.
     tabDatabase: (database: string) => `Runs on database ${database}`,
     dismissNotice: "Dismiss",
@@ -322,6 +326,8 @@ export const strings = {
     resultsLabel: "Results",
     dataTab: "Data",
     messageTab: "Message",
+    /** The Message tab's name while Data is shown and the run failed (#156). */
+    messageTabError: "Message (error)",
     resultSetsLabel: "Result sets",
     resultTab: (n: number) => `Result ${n}`,
     resultHeader: (rows: number, ms: number, truncated = false) =>
@@ -334,6 +340,8 @@ export const strings = {
     done: (stmt: number, ms: number) => `Statement ${stmt}: done (${ms} ms)`,
     failed: (stmt: number, message: string) => `Statement ${stmt}: ${message}`,
     failedNoIndex: (message: string) => message,
+    /** A statement's SQL in Message, cut after its first characters (#156). */
+    sqlCut: (head: string) => `${head}…`,
     connectionLostHint: "Connection lost — run again to reconnect",
     empty: (shortcut: string) => `Write a query and press ${shortcut} to run it`,
     autoLimitHint: (rows: number) => `Run adds LIMIT ${rows} to SELECT statements that have none`,
@@ -840,9 +848,10 @@ export const strings = {
       NumpadSubtract: "Num −",
     } as Record<string, string>,
     keySeparator: "+",
-    changeShortcut: "Change",
     resetShortcut: "Reset",
-    changeShortcutFor: (label: string) => `Change shortcut: ${label}`,
+    /** The button of one combination of an action (#156): `keys` is the combination it shows. */
+    changeShortcutFor: (label: string, keys: string) => `Change shortcut: ${label} (${keys})`,
+    changeShortcutHint: "Change this combination",
     resetShortcutFor: (label: string) => `Reset shortcut: ${label}`,
     recording: "Press a combination…",
     shortcutInvalid: "That combination cannot be used as a shortcut",
@@ -851,8 +860,6 @@ export const strings = {
     shortcutCollision: (label: string) => `Also used by ${label}. Change this shortcut or reset it.`,
     /** Who keeps a grid key (#149), in `shortcutConflict` / `shortcutCollision`. */
     gridKeysOwner: "the data grid",
-    /** Between the combinations of one action (its default and alternates). */
-    shortcutListSeparator: ", ",
     about: "About",
     version: "Version",
     versionUnknown: "…",
@@ -1064,6 +1071,8 @@ export const strings = {
     safeMode: (mode: string) => `Safe mode: ${mode}`,
     safeModeMenu: "Safe mode",
     safeModeLater: "A looser mode applies the next time the connection opens.",
+    /** Closes the message of a failed safe mode save. */
+    dismissError: "Dismiss",
     database: "Open a database",
     sql: "Open SQL editor",
     sqlText: "SQL",
