@@ -369,7 +369,7 @@ async fn relay_one(
         // Nobody came in time (the drivers give up after the same delay): nothing will
         // be forwarded any more, and the port is kept from others until the driver is
         // done with the relay.
-        return hold(listener, confirmed).await;
+        return hold(listener, confirmed, None).await;
     };
     let _ = sock.set_nodelay(true);
     // The one connection that is forwarded. Not started before the first look for a
@@ -390,7 +390,7 @@ async fn relay_one(
         c = &mut confirmed => c.map_or(Unconfirmed::GaveUp, Unconfirmed::Confirmed),
         _ = &mut forwarding => Unconfirmed::Ended,
     };
-    let second = match end {
+    match end {
         Unconfirmed::Confirmed(answer) => {
             drop(listener);
             let _ = answer.send(true);
@@ -398,23 +398,26 @@ async fn relay_one(
             return;
         }
         Unconfirmed::GaveUp => return,
-        Unconfirmed::Second => true,
-        Unconfirmed::Ended => false,
-    };
-    if second {
-        record(&failure, intruded());
+        Unconfirmed::Second => record(&failure, intruded()),
+        Unconfirmed::Ended => {}
     }
     // The connection closes now, so its driver fails at once; the port stays held until
     // the driver is done with it.
     drop(forwarding);
     drop(sock);
-    hold(listener, confirmed).await;
+    hold(listener, confirmed, Some(&failure)).await;
 }
 
-/// Keeps a relay's port after its connection was dropped, until the driver is done with
+/// Keeps a relay's port once it forwards nothing any more, until the driver is done with
 /// the relay: nobody else can listen there meanwhile, and whatever still connects is
-/// closed at once (the driver, if it comes now, fails instead of waiting).
-async fn hold(listener: TcpListener, mut confirmed: oneshot::Receiver<Confirmation>) {
+/// closed at once (the driver, if it comes now, fails instead of waiting). `had_one`:
+/// a connection was accepted before, so one that comes now makes two, and the driver is
+/// told (unless it already has a reason).
+async fn hold(
+    listener: TcpListener,
+    mut confirmed: oneshot::Receiver<Confirmation>,
+    had_one: Option<&Failure>,
+) {
     loop {
         tokio::select! {
             biased;
@@ -424,12 +427,12 @@ async fn hold(listener: TcpListener, mut confirmed: oneshot::Receiver<Confirmati
                 }
                 return;
             }
-            late = listener.accept() => {
+            late = listener.accept() => match (late, had_one) {
+                (Ok(_), Some(failure)) => record(failure, intruded()),
+                (Ok(_), None) => {}
                 // Per-connection failures (e.g. too many open files): back off a little.
-                if late.is_err() {
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                }
-            }
+                (Err(_), _) => tokio::time::sleep(Duration::from_millis(100)).await,
+            },
         }
     }
 }
@@ -605,6 +608,30 @@ mod tests {
             "the second connection never reached the server"
         );
         let e = hop.confirm().await.expect_err("the connection is gone");
+        assert!(e.message.contains("another local program"), "{}", e.message);
+    }
+
+    /// The first connection was not the driver's and is already gone (a port scan):
+    /// the driver, coming after it, is not forwarded either, and is told why.
+    #[tokio::test]
+    async fn a_connection_after_the_first_one_left_is_dropped_too() {
+        let (server, accepted) = doubling_server().await;
+        let (hop, _) = open(server).await;
+        let addr = hop.local_addr();
+        drop(TcpStream::connect(addr).await.unwrap());
+        // The relay reached the server for it, then saw it close.
+        for _ in 0..200 {
+            if accepted.load(std::sync::atomic::Ordering::SeqCst) == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let mut driver = TcpStream::connect(addr).await.unwrap();
+        let _ = driver.write_all(b"x").await;
+        assert_eq!(read_to_close(&mut driver).await, b"");
+        assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let e = hop.confirm().await.expect_err("nothing is forwarded");
         assert!(e.message.contains("another local program"), "{}", e.message);
     }
 
