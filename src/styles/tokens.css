@@ -140,6 +140,14 @@
   --chart-6: #C8357A;
   --chart-grid: #E6E6E6;
   --chart-axis: #808080;
+  /* ER diagram (diagrams spec §5.4). --diagram-line: table borders and links, 3:1 on --content,
+     --grid-head and --row-a, and still 3:1 on --content when a link is faded (65 % over the
+     background, draw.ts FADED_ALPHA) because another table is selected. --diagram-match: the
+     header of a table the search found, under --text (4.5:1), with the line and the active
+     border (--accent-control) 3:1 on it; the header also gets a bar, so the fill is never the
+     only cue (tokens.test.ts, diagram_contrast). */
+  --diagram-line: #595959;
+  --diagram-match: #FFE08A;
   /* Not in §5.1: status colors, kept until the components using them are redone. */
   --danger: #c62828;
   /* The fill of a destructive button under its label (#128): --danger keeps the hue but
@@ -166,6 +174,8 @@
   --driver-my-text: #FFFFFF;
   --driver-ma: #8C4A2F;
   --driver-ma-text: #FFFFFF;
+  --driver-ms: #5B4A9E;
+  --driver-ms-text: #FFFFFF;
   --driver-sl: #4F6B2E;
   --driver-sl-text: #FFFFFF;
   --driver-other: #5E5E5E;
@@ -278,6 +288,8 @@
     --chart-6: #E86AA6;
     --chart-grid: #333333;
     --chart-axis: #7A7A7A;
+    --diagram-line: #A6A6A6;
+    --diagram-match: #4D3C0C;
     --danger: #ff6b6b;
     --danger-strong: #CC3333;
     --danger-text: #FF9999;
@@ -375,6 +387,8 @@
   --chart-6: #E86AA6;
   --chart-grid: #333333;
   --chart-axis: #7A7A7A;
+  --diagram-line: #A6A6A6;
+  --diagram-match: #4D3C0C;
   --danger: #ff6b6b;
   --danger-strong: #CC3333;
   --danger-text: #FF9999;

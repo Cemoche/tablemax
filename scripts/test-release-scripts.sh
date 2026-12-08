@@ -106,23 +106,129 @@ expect "unknown subcommand prints usage" 2 "Usage:" bash "$SMOKE" nope
 
 FILES="$ROOT/scripts/release-files.sh"
 mk() { mkdir -p "$1"; shift; local f; for f in "$@"; do : >"$f"; done; }
+# rel <dir> [<extra file name>...]: the three packages of a release, plus the extra files.
+rel() {
+  local dir="$1" f; shift
+  mk "$dir" "$dir/T_1_amd64.deb" "$dir/T_1_amd64.AppImage" "$dir/T_1_x64-setup.exe"
+  for f in "$@"; do : >"$dir/$f"; done
+}
+# sums <dir> <file name>...: writes <dir>/SHA256SUMS over these files, as the publish job does.
+sums() { local dir="$1"; shift; (cd "$dir" && sha256sum -- "$@" >SHA256SUMS); }
 
-mk "$TMP/rel-ok" "$TMP/rel-ok/T_1_amd64.deb" "$TMP/rel-ok/T_1_amd64.AppImage"
+rel "$TMP/rel-ok"
+printf 'deb\n' >"$TMP/rel-ok/T_1_amd64.deb"; printf 'appimage\n' >"$TMP/rel-ok/T_1_amd64.AppImage"
+printf 'installer\n' >"$TMP/rel-ok/T_1_x64-setup.exe"
 expect "one .deb and one AppImage are listed" 0 "T_1_amd64.AppImage" bash "$FILES" "$TMP/rel-ok"
-: >"$TMP/rel-ok/SHA256SUMS"
-expect "SHA256SUMS is listed when present" 0 "SHA256SUMS" bash "$FILES" "$TMP/rel-ok"
+expect "release-files: one setup.exe is listed" 0 "T_1_x64-setup.exe" bash "$FILES" "$TMP/rel-ok"
+listed="$(bash "$FILES" "$TMP/rel-ok" 2>&1)"
+if [[ "$listed" == "$TMP/rel-ok/T_1_amd64.deb"$'\n'"$TMP/rel-ok/T_1_amd64.AppImage"$'\n'"$TMP/rel-ok/T_1_x64-setup.exe" ]]; then
+  ok "the list is the three packages, one path per line"
+else
+  fail "the list is the three packages, one path per line (got: $listed)"
+fi
 
-mk "$TMP/rel-vite" "$TMP/rel-vite/T.deb" "$TMP/rel-vite/T.AppImage" "$TMP/rel-vite/index.html"
+mk "$TMP/rel-two-exe" "$TMP/rel-two-exe/T.deb" "$TMP/rel-two-exe/T.AppImage" \
+  "$TMP/rel-two-exe/a_x64-setup.exe" "$TMP/rel-two-exe/b_x64-setup.exe"
+expect "release-files: two setup.exe are refused" 1 "expected 1 Windows installer (*_x64-setup.exe) in $TMP/rel-two-exe, found 2" \
+  bash "$FILES" "$TMP/rel-two-exe"
+rel "$TMP/rel-msi" T_1_x64_en-US.msi
+expect "release-files: a stray .msi is refused" 1 "unexpected entries in $TMP/rel-msi: T_1_x64_en-US.msi" \
+  bash "$FILES" "$TMP/rel-msi"
+mk "$TMP/rel-no-exe" "$TMP/rel-no-exe/T.deb" "$TMP/rel-no-exe/T.AppImage"
+expect "release-files: missing setup.exe is refused" 1 "expected 1 Windows installer (*_x64-setup.exe) in $TMP/rel-no-exe, found 0" \
+  bash "$FILES" "$TMP/rel-no-exe"
+rel "$TMP/rel-exe" tablemax.exe
+expect "an .exe that is not the installer is refused" 1 "unexpected entries in $TMP/rel-exe: tablemax.exe" \
+  bash "$FILES" "$TMP/rel-exe"
+
+rel "$TMP/rel-vite" index.html
 mkdir -p "$TMP/rel-vite/assets"
 expect "a frontend build next to the packages is refused (#60)" 1 "unexpected entries" \
   bash "$FILES" "$TMP/rel-vite"
-mk "$TMP/rel-two" "$TMP/rel-two/a.deb" "$TMP/rel-two/b.deb" "$TMP/rel-two/T.AppImage"
+rel "$TMP/rel-two" b.deb
 expect "two .deb files are refused" 1 "expected 1 .deb" bash "$FILES" "$TMP/rel-two"
 mk "$TMP/rel-none"
 expect "an empty directory is refused" 1 "expected 1 .AppImage" bash "$FILES" "$TMP/rel-none"
-mk "$TMP/rel-hidden" "$TMP/rel-hidden/T.deb" "$TMP/rel-hidden/T.AppImage" "$TMP/rel-hidden/.env"
+rel "$TMP/rel-hidden" .env
 expect "a hidden file is refused" 1 ".env" bash "$FILES" "$TMP/rel-hidden"
+rel "$TMP/rel-dots" ..hidden
+expect "a file whose name starts with two dots is refused" 1 "..hidden" bash "$FILES" "$TMP/rel-dots"
 expect "a missing directory is refused" 1 "no such directory" bash "$FILES" "$TMP/nope"
+rel "$TMP/rel-link"
+rm "$TMP/rel-link/T_1_x64-setup.exe"; ln -s /etc/hostname "$TMP/rel-link/T_1_x64-setup.exe"
+expect "a symbolic link named like the installer is refused" 1 "expected 1 Windows installer" \
+  bash "$FILES" "$TMP/rel-link"
+
+# File names are data: a space or a shell metacharacter in one is refused (GitHub would rename
+# the asset, and SHA256SUMS would no longer match), and never run, split or expanded.
+rel "$TMP/rel-space" "T 2_x64-setup.exe"
+expect "a package name with a space is refused" 1 "unexpected entries in $TMP/rel-space: T\ 2_x64-setup.exe" \
+  bash "$FILES" "$TMP/rel-space"
+mkdir -p "$TMP/rel-meta-cwd"
+rel "$TMP/rel-meta" '$(touch pwned).deb' ';touch pwned;.AppImage' '`touch pwned`_x64-setup.exe' '*' \
+  '-rf' $'new\nline_x64-setup.exe'
+out="$(cd "$TMP/rel-meta-cwd" && bash "$FILES" "$TMP/rel-meta" 2>&1)"; rc=$?
+if [[ $rc -eq 1 && "$out" == *"unexpected entries in $TMP/rel-meta: "* && "$out" == *'\$\(touch\ pwned\).deb'* \
+   && "$(printf '%s\n' "$out" | wc -l)" == 1 \
+   && -z "$(ls -A "$TMP/rel-meta-cwd")" && ! -e "$TMP/rel-meta/pwned" ]]; then
+  ok "names with shell metacharacters are refused on one line, and nothing in them runs"
+else
+  fail "names with shell metacharacters are refused on one line, and nothing in them runs (exit $rc, output: $out)"
+fi
+weird="$TMP/rel dir \$(touch pwned) * ; x"
+rel "$weird"
+mapfile -t lines < <(cd "$TMP/rel-meta-cwd" && bash "$FILES" "$weird" 2>&1)
+if [[ ${#lines[@]} -eq 3 && -f "${lines[0]}" && -f "${lines[1]}" && "${lines[2]}" == "$weird/T_1_x64-setup.exe" \
+   && -z "$(ls -A "$TMP/rel-meta-cwd")" ]]; then
+  ok "a directory name with spaces and shell metacharacters is listed as it is"
+else
+  fail "a directory name with spaces and shell metacharacters is listed as it is (got: ${lines[*]})"
+fi
+
+# SHA256SUMS, when it is there, must cover every package (the Windows installer included).
+sums "$TMP/rel-ok" T_1_amd64.deb T_1_amd64.AppImage T_1_x64-setup.exe
+expect "SHA256SUMS is listed when present" 0 "$TMP/rel-ok/T_1_x64-setup.exe"$'\n'"$TMP/rel-ok/SHA256SUMS" \
+  bash "$FILES" "$TMP/rel-ok"
+cp -r "$TMP/rel-ok" "$TMP/rel-sums-linux"; sums "$TMP/rel-sums-linux" T_1_amd64.deb T_1_amd64.AppImage
+expect "a SHA256SUMS without the Windows installer is refused" 1 \
+  "SHA256SUMS does not list exactly the packages" bash "$FILES" "$TMP/rel-sums-linux"
+cp -r "$TMP/rel-ok" "$TMP/rel-sums-old"; printf 'changed\n' >"$TMP/rel-sums-old/T_1_x64-setup.exe"
+expect "a SHA256SUMS that does not match a package is refused" 1 "T_1_x64-setup.exe: FAILED" \
+  bash "$FILES" "$TMP/rel-sums-old"
+cp -r "$TMP/rel-ok" "$TMP/rel-sums-twice"
+sums "$TMP/rel-sums-twice" T_1_amd64.deb T_1_amd64.AppImage T_1_x64-setup.exe T_1_x64-setup.exe
+expect "a SHA256SUMS that lists a package twice is refused" 1 \
+  "SHA256SUMS does not list exactly the packages" bash "$FILES" "$TMP/rel-sums-twice"
+cp -r "$TMP/rel-ok" "$TMP/rel-sums-empty"; : >"$TMP/rel-sums-empty/SHA256SUMS"
+expect "an empty SHA256SUMS is refused" 1 "SHA256SUMS does not list exactly the packages" \
+  bash "$FILES" "$TMP/rel-sums-empty"
+
+# One platform's build artifact, before the publish job puts them together.
+mk "$TMP/rel-linux" "$TMP/rel-linux/T_1_amd64.deb" "$TMP/rel-linux/T_1_amd64.AppImage"
+expect "--platform linux lists the .deb and the AppImage without an installer" 0 \
+  "$TMP/rel-linux/T_1_amd64.deb"$'\n'"$TMP/rel-linux/T_1_amd64.AppImage" bash "$FILES" --platform linux "$TMP/rel-linux"
+expect "--platform linux refuses a Windows installer" 1 "unexpected entries in $TMP/rel-ok: SHA256SUMS T_1_x64-setup.exe" \
+  bash "$FILES" --platform linux "$TMP/rel-ok"
+mk "$TMP/rel-linux-vite" "$TMP/rel-linux-vite/T.deb" "$TMP/rel-linux-vite/T.AppImage" "$TMP/rel-linux-vite/index.html"
+expect "--platform linux refuses a frontend build next to the packages (#60)" 1 "unexpected entries" \
+  bash "$FILES" --platform linux "$TMP/rel-linux-vite"
+mk "$TMP/rel-windows" "$TMP/rel-windows/T_1_x64-setup.exe"
+expect "--platform windows lists the installer alone" 0 "$TMP/rel-windows/T_1_x64-setup.exe" \
+  bash "$FILES" --platform windows "$TMP/rel-windows"
+expect "--platform windows refuses the Linux packages" 1 "unexpected entries in $TMP/rel-msi: T_1_amd64.AppImage T_1_amd64.deb T_1_x64_en-US.msi" \
+  bash "$FILES" --platform windows "$TMP/rel-msi"
+expect "an unknown platform prints usage" 2 "Usage:" bash "$FILES" --platform macos "$TMP/rel-ok"
+
+# README "Download" > Windows: its two PowerShell lines are run on Windows by the
+# smoke-windows job of release.yml. The same text in both, or the job tests something else.
+for line in "\$expected = (Select-String -Path SHA256SUMS -Pattern '_x64-setup\\.exe\$').Line.Split(' ')[0]" \
+  '-Algorithm SHA256).Hash -eq $expected'; do
+  if grep -qF -- "$line" "$ROOT/README.md" && grep -qF -- "$line" "$ROOT/.github/workflows/release.yml"; then
+    ok "the README's Windows checksum check is the one release.yml runs: $line"
+  else
+    fail "the README's Windows checksum check is the one release.yml runs: $line"
+  fi
+done
 
 # The font licence (OFL) must ship in the frontend build embedded in the app (#157).
 mkdir -p "$TMP/dist-ok/licenses" "$TMP/dist-none" "$TMP/dist-empty/licenses"
@@ -130,6 +236,8 @@ echo "SIL OPEN FONT LICENSE" >"$TMP/dist-ok/licenses/JetBrainsMono-OFL.txt"
 : >"$TMP/dist-empty/licenses/JetBrainsMono-OFL.txt"
 expect "the packages pass when the frontend build holds the font licence" 0 "T_1_amd64.deb" \
   bash "$FILES" "$TMP/rel-ok" "$TMP/dist-ok"
+expect "--platform linux checks the font licence too" 1 "licenses/JetBrainsMono-OFL.txt" \
+  bash "$FILES" --platform linux "$TMP/rel-linux" "$TMP/dist-none"
 expect "a missing font licence is refused" 1 "licenses/JetBrainsMono-OFL.txt" \
   bash "$FILES" "$TMP/rel-ok" "$TMP/dist-none"
 expect "an empty font licence is refused" 1 "licenses/JetBrainsMono-OFL.txt" \

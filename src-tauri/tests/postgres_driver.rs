@@ -3,10 +3,11 @@ mod common;
 use std::sync::Arc;
 use std::time::Duration;
 
-use common::{params_from_url, pg_urls, ssl, tls_file, unique_schema};
+use common::{params_from_url, percent_decode, pg_urls, ssl, tls_file, unique_schema};
 use tablemax_lib::driver::postgres::connect_postgres;
 use tablemax_lib::driver::query::{
-    Filter, FilterCombine, FilterOp, build_filtered_count, build_page, read_count,
+    Filter, FilterCombine, FilterOp, SqlParam, Statement, build_filtered_count, build_page,
+    read_count,
 };
 use tablemax_lib::driver::tls::{SslConfig, SslMode};
 use tablemax_lib::driver::{
@@ -14,7 +15,8 @@ use tablemax_lib::driver::{
     Session, SortDir,
 };
 use tablemax_lib::error::ErrorKind;
-use tablemax_lib::value::{CellValue, MAX_RESULT_ROWS, TEXT_PREVIEW_CHARS};
+use tablemax_lib::traffic::Traffic;
+use tablemax_lib::value::{CellValue, MAX_RESULT_ROWS, TEXT_PREVIEW_CHARS, bytes_value};
 
 /// One page the way the manager builds it: metadata, `build_page`, `query`.
 async fn page(s: &dyn Session, req: PageRequest) -> ResultSet {
@@ -607,4 +609,273 @@ async fn pg_filters_combined_with_or() {
             RowCount::Exact(3)
         );
     }
+}
+
+fn column_names(rs: &ResultSet) -> Vec<&str> {
+    rs.columns.iter().map(|c| c.name.as_str()).collect()
+}
+
+#[tokio::test]
+async fn pg_rows_of_a_statement_prepared_without_columns_are_kept() {
+    // An INSERT prepares with no result columns, yet a DO ALSO SELECT rule makes the server
+    // send rows with it (as psql shows them).
+    for url in pg_urls() {
+        let (s, g) = open(&url).await;
+        let n = &g.name;
+        s.execute(&format!("create table \"{n}\".r (a int)"))
+            .await
+            .unwrap();
+        s.execute(&format!(
+            "create rule r_also as on insert to \"{n}\".r do also select 42 as answer"
+        ))
+        .await
+        .unwrap();
+        let out = s
+            .execute(&format!(
+                "insert into \"{n}\".r select generate_series(1, 3)"
+            ))
+            .await
+            .unwrap();
+        // The INSERT's own row count stands next to the rule's rows (psql: "INSERT 0 3").
+        assert_eq!(out.rows_affected, Some(3));
+        let rs = out.result.expect("the rule's rows");
+        assert_eq!(column_names(&rs), ["answer"]);
+        assert!(!rs.rows.is_empty());
+        assert!(
+            rs.rows
+                .iter()
+                .all(|r| r == &vec![CellValue::Text("42".into())]),
+            "{:?}",
+            rs.rows
+        );
+    }
+}
+
+#[tokio::test]
+async fn pg_only_the_first_result_of_a_statement_is_kept() {
+    // Two rules of different widths: two result sets for one statement. The first one is
+    // kept, the second drained, so every row has the columns of the set it came with.
+    for url in pg_urls() {
+        let (s, g) = open(&url).await;
+        let n = &g.name;
+        s.execute(&format!("create table \"{n}\".r (a int)"))
+            .await
+            .unwrap();
+        // Rules run in name order.
+        s.execute(&format!(
+            "create rule r1 as on insert to \"{n}\".r do also select 1 as one"
+        ))
+        .await
+        .unwrap();
+        s.execute(&format!(
+            "create rule r2 as on insert to \"{n}\".r do also select 1 as x, 2 as y, 3 as z"
+        ))
+        .await
+        .unwrap();
+        let out = s
+            .execute(&format!("insert into \"{n}\".r values (1)"))
+            .await
+            .unwrap();
+        assert_eq!(out.rows_affected, Some(1));
+        let rs = out.result.expect("the first rule's rows");
+        assert_eq!(column_names(&rs), ["one"]);
+        assert!(!rs.rows.is_empty());
+        assert!(
+            rs.rows.iter().all(|r| r.len() == rs.columns.len()),
+            "{:?}",
+            rs.rows
+        );
+    }
+}
+
+#[tokio::test]
+async fn pg_close_cancels_a_running_query() {
+    for url in pg_urls() {
+        let params = params_from_url(&url, DriverKind::Postgres);
+        let s = connect_postgres(&params).await.unwrap();
+        let admin = connect_postgres(&params).await.unwrap();
+        let pid = match &only(
+            &s.execute("select pg_backend_pid()")
+                .await
+                .unwrap()
+                .result
+                .unwrap(),
+        )[0]
+        {
+            CellValue::Int(p) => *p,
+            other => panic!("pid: {other:?}"),
+        };
+        let active = format!(
+            "select count(*) from pg_stat_activity where pid = {pid} and state = 'active'"
+        );
+        let running = tokio::spawn({
+            let s = s.clone();
+            async move { s.execute("select pg_sleep(30)").await }
+        });
+        let started = std::time::Instant::now();
+        while only(&admin.execute(&active).await.unwrap().result.unwrap())[0]
+            != CellValue::Int(1)
+        {
+            assert!(started.elapsed() < Duration::from_secs(10), "never ran");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let start = std::time::Instant::now();
+        s.close().await.unwrap();
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "close waited for the query: {:?}",
+            start.elapsed()
+        );
+        let res = tokio::time::timeout(Duration::from_secs(5), running)
+            .await
+            .expect("the query must end")
+            .unwrap();
+        assert!(res.is_err(), "{res:?}");
+        // The statement no longer runs on the server.
+        let gone = std::time::Instant::now();
+        while only(&admin.execute(&active).await.unwrap().result.unwrap())[0]
+            != CellValue::Int(0)
+        {
+            assert!(gone.elapsed() < Duration::from_secs(2), "still active");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        admin.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn pg_empty_select_on_the_text_fallback_keeps_its_columns() {
+    // DEALLOCATE ALL also drops the statements tokio-postgres prepared to look types up,
+    // so preparing a statement with a type it has not seen yet fails: the statement runs
+    // through the text protocol alone (the fallback).
+    for url in pg_urls() {
+        let (s, g) = open(&url).await;
+        let n = &g.name;
+        s.execute(&format!("create type \"{n}\".m1 as enum ('a')"))
+            .await
+            .unwrap();
+        s.execute(&format!("create type \"{n}\".m2 as enum ('b')"))
+            .await
+            .unwrap();
+        s.execute(&format!("select 'a'::\"{n}\".m1")).await.unwrap();
+        s.execute("deallocate all").await.unwrap();
+        let out = s
+            .execute(&format!("select 'b'::\"{n}\".m2 as m where false"))
+            .await
+            .unwrap();
+        let rs = out
+            .result
+            .expect("an empty result set, not a command outcome");
+        assert_eq!(column_names(&rs), ["m"]);
+        // Untyped: prepare failed, the names come from the server's row description.
+        assert_eq!(rs.columns[0].type_name, "");
+        assert!(rs.rows.is_empty());
+        let out = s
+            .execute(&format!("select 'b'::\"{n}\".m2 as m"))
+            .await
+            .unwrap();
+        let rs = out.result.unwrap();
+        assert_eq!(column_names(&rs), ["m"]);
+        assert_eq!(rs.rows, vec![vec![CellValue::Text("b".into())]]);
+    }
+}
+
+#[tokio::test]
+async fn pg_bytea_decodes_under_escape_output() {
+    // The session sets hex output at connect; the user can change it (SET, RESET ALL or
+    // DISCARD ALL back to a database or role default).
+    for url in pg_urls() {
+        let (s, _g) = open(&url).await;
+        s.execute("set bytea_output = 'escape'").await.unwrap();
+        let want = bytes_value(&[0x00, 0xff, b'\\', b'A']);
+        let out = s.execute("select '\\x00ff5c41'::bytea").await.unwrap();
+        assert_eq!(only(out.result.as_ref().unwrap())[0], want);
+        // The parameterized path (grid pages, cell values) renders through the same output.
+        let stmt = Statement {
+            sql: "select $1::bytea".into(),
+            params: vec![SqlParam::Bytes(vec![0x00, 0xff, b'\\', b'A'])],
+        };
+        assert_eq!(only(&s.query(&stmt).await.unwrap())[0], want);
+        assert_eq!(only(&s.query_full(&stmt).await.unwrap())[0], want);
+    }
+}
+
+#[tokio::test]
+async fn pg_close_ends_the_session_with_terminate() {
+    for url in pg_urls() {
+        let mut p = params_from_url(&url, DriverKind::Postgres);
+        // Cleartext and counted: the bytes written are the protocol messages themselves.
+        p.ssl = SslConfig {
+            mode: SslMode::Disable,
+            ..Default::default()
+        };
+        let traffic = Arc::new(Traffic::default());
+        p.traffic = Some(traffic.clone());
+        let s = connect_postgres(&p).await.unwrap();
+        s.execute("select 1").await.unwrap();
+        let before = traffic.totals().written;
+        tokio::time::timeout(Duration::from_secs(5), s.close())
+            .await
+            .expect("close of an idle session hung")
+            .unwrap();
+        // Terminate: 'X' and its length (4), not a dropped socket.
+        assert_eq!(traffic.totals().written - before, 5);
+        assert!(s.is_lost());
+        let e = s.execute("select 1").await.err().unwrap();
+        assert_eq!(e.kind, ErrorKind::ConnectionLost);
+    }
+}
+
+#[tokio::test]
+async fn pg_count_of_a_missing_table_is_not_found() {
+    for url in pg_urls() {
+        let (s, g) = open(&url).await;
+        for obj in [
+            ObjectRef {
+                schema: Some(g.name.clone()),
+                name: "gone".into(),
+            },
+            ObjectRef {
+                schema: Some(format!("{}_gone", g.name)),
+                name: "t".into(),
+            },
+        ] {
+            let e = s.count_rows(&obj, 1000).await.err().unwrap();
+            assert_eq!(e.kind, ErrorKind::NotFound, "{obj:?}: {e:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn pg_huge_numeric_is_capped_except_whole_values() {
+    for url in pg_urls() {
+        let (s, _g) = open(&url).await;
+        let digits = "9".repeat(TEXT_PREVIEW_CHARS + 1);
+        let stmt = Statement {
+            sql: format!("select repeat('9', {})::numeric", TEXT_PREVIEW_CHARS + 1),
+            params: vec![],
+        };
+        match &only(&s.query(&stmt).await.unwrap())[0] {
+            CellValue::LongText { preview, len } => {
+                assert_eq!(preview.len(), TEXT_PREVIEW_CHARS);
+                assert_eq!(*len, digits.len() as u64);
+            }
+            other => panic!("expected LongText, got {other:?}"),
+        }
+        // A value loaded whole (for editing) is the exact number.
+        assert_eq!(
+            only(&s.query_full(&stmt).await.unwrap())[0],
+            CellValue::Decimal(digits)
+        );
+    }
+}
+
+#[test]
+fn test_url_decoding_never_panics() {
+    assert_eq!(percent_decode("p%40ss%2fw"), "p@ss/w");
+    // A `%` not followed by two hex digits stays as it is.
+    assert_eq!(percent_decode("%a\u{e9}"), "%a\u{e9}");
+    assert_eq!(percent_decode("%+f"), "%+f");
+    assert_eq!(percent_decode("50%"), "50%");
+    assert_eq!(percent_decode("%4"), "%4");
 }
