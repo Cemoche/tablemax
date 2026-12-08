@@ -957,6 +957,36 @@ test("closing a table tab forgets its Data / Structure view", async () => {
   expect(useChrome.getState().tableViews[t]).toBeUndefined();
 });
 
+test("chrome_maps_pruned (#153): closing a tab or a workspace drops its toolbar requests", async () => {
+  useChrome.setState({ reloads: {}, previews: {}, runRequests: {}, editorInserts: {}, tableViews: {} });
+  const id = await open();
+  const s = useWorkspaces.getState();
+  s.openTableTab(id, users);
+  s.openTableTab(id, { schema: "public", name: "orders" });
+  s.openQueryTab(id);
+  const [table, other, query] = ids();
+  const chrome = useChrome.getState();
+  chrome.requestReload(id);
+  chrome.requestReload(table);
+  chrome.requestPreview(table);
+  chrome.setTableView(table, "index");
+  chrome.requestReload(other);
+  chrome.requestRun(query);
+  chrome.requestInsert(query, "select 1");
+
+  s.closeTab(id, table);
+  s.closeTab(id, query);
+  const left = useChrome.getState();
+  expect(left.reloads).toEqual({ [id]: 1, [other]: 1 });
+  expect(left.previews).toEqual({});
+  expect(left.tableViews).toEqual({});
+  expect(left.runRequests).toEqual({});
+  expect(left.editorInserts).toEqual({});
+
+  await s.closeWorkspace(id);
+  expect(useChrome.getState().reloads).toEqual({});
+});
+
 test("capability mirrors: throughput for PostgreSQL and MySQL, not SQLite or documents (#112)", () => {
   // Mirror of `driver::capabilities` (`capabilities_per_kind` in Rust).
   expect(sqlCapabilities("postgres").throughput).toBe(true);

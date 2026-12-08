@@ -685,7 +685,7 @@ function placeTable(
 /** Forgets the view state of a preview tab that another table replaced. */
 function forgetReplaced(tabId: string) {
   useGridViews.getState().dropView(tabId);
-  useChrome.getState().dropTableView(tabId);
+  useChrome.getState().forget(tabId);
 }
 
 /** The highest `n` of the query tabs titled `strings.workspace.queryTitle(n)`. */
@@ -745,9 +745,10 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
     const closing = get().workspaces.find((w) => w.id === id);
     const pendingFocus = get().focusTabId;
     if (pendingFocus && closing?.tabs.some((t) => t.id === pendingFocus)) set({ focusTabId: null });
+    useChrome.getState().forget(id);
     for (const t of closing?.tabs ?? []) {
       useGridViews.getState().dropView(t.id);
-      useChrome.getState().dropTableView(t.id);
+      useChrome.getState().forget(t.id);
       useQueryRuns.getState().drop(t.id);
       usePendingChanges.getState().drop(t.id);
     }
@@ -777,7 +778,7 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
     useGridViews.getState().dropView(tabId);
     useQueryRuns.getState().drop(tabId);
     usePendingChanges.getState().drop(tabId);
-    useChrome.getState().dropTableView(tabId);
+    useChrome.getState().forget(tabId);
     update(wsId, (w) => withoutTab(w, tabId));
   };
 
