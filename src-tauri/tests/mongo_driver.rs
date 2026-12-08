@@ -1182,7 +1182,7 @@ async fn hostile_input_never_writes() {
         format!("{{$merge: {{into: '{target}'}}}}"),
         format!("{{v: {{$out: '{target}'}}}}"),
         format!("{{insert: '{target}', documents: [{{}}]}}"),
-        format!("{{$set: {{v: 'changed'}}}}"),
+        "{$set: {v: 'changed'}}".to_string(),
         format!("{{drop: '{}'}}", scratch.name),
         "{$unset: 'v'}".to_string(),
         "{v: {$exists: true}}, {$set: {v: 'changed'}}".to_string(),
