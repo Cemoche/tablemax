@@ -7,9 +7,10 @@ use std::time::{Duration, Instant};
 
 use tablemax_lib::driver::dml::{EditValue, RowChange, RowKey};
 use tablemax_lib::driver::tls::SslConfig;
-use tablemax_lib::driver::{DriverKind, ObjectRef};
+use tablemax_lib::driver::{Dialect, DriverKind, ObjectRef};
 use tablemax_lib::error::ErrorKind;
 use tablemax_lib::manager::{ExecEvent, SessionManager};
+use tablemax_lib::safety::{StatementClass, classify};
 use tablemax_lib::secrets::MemorySecretStore;
 use tablemax_lib::ssh::known_hosts::KnownHosts;
 use tablemax_lib::store::{ConnectionConfig, ConnectionStore, EnvTag, PasswordMode, SafeMode};
@@ -190,6 +191,179 @@ async fn reads_on_a_protected_connection_run_without_confirmation() {
             "batch:false"
         ]
     );
+}
+
+/// #374: a query calling a built-in function with side effects is a write. SQLite here;
+/// PostgreSQL, MySQL and MariaDB in `safety_functions.rs`.
+#[tokio::test]
+async fn side_effect_function_calls_need_confirmation_on_prod() {
+    let fx = fixture();
+    let (_, sid) = session(&fx, EnvTag::Prod, None).await;
+    for statement in [
+        "SELECT load_extension('/nonexistent/issue-374.so')",
+        "select \"load_extension\" /* c */ ('/nonexistent/issue-374.so')",
+        "with x as (select load_extension('/nonexistent/issue-374.so')) select * from x",
+        "select * from pragma_optimize",
+        "select * from pragma_optimize(0x10002)",
+    ] {
+        let events = Events::default();
+        let err = fx
+            .mgr
+            .execute_batch(&sid, sql(&[statement]), false, events.sink())
+            .await
+            .expect_err(statement);
+        assert_eq!(err.kind, ErrorKind::ConfirmationRequired, "{statement}");
+        assert_eq!(err.message, "0", "{statement}");
+        assert!(events.all().is_empty(), "{statement}: {:?}", events.all());
+    }
+    // In a batch only the call is to confirm; table-valued pragmas that read are reads.
+    let events = Events::default();
+    let batch = [
+        "select * from pragma_table_info('items')",
+        "select load_extension('/nonexistent/issue-374.so')",
+        "select count(*) from items",
+    ];
+    let err = fx
+        .mgr
+        .execute_batch(&sid, sql(&batch), false, events.sink())
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind, ErrorKind::ConfirmationRequired);
+    assert_eq!(err.message, "1");
+    assert!(events.all().is_empty(), "nothing ran: {:?}", events.all());
+
+    let events = Events::default();
+    fx.mgr
+        .execute_batch(&sid, sql(&[batch[0], batch[2]]), false, events.sink())
+        .await
+        .unwrap();
+    assert_eq!(
+        events.all(),
+        [
+            "started0",
+            "finished0",
+            "started1",
+            "finished1",
+            "batch:false"
+        ]
+    );
+}
+
+/// #374 review: SQLite skips a byte order mark at the start of a token like a space, so
+/// `\u{feff}update` is `UPDATE`. The classifier took it for a name: these ran on a prod
+/// file without a confirmation.
+#[tokio::test]
+async fn writes_behind_a_byte_order_mark_need_confirmation() {
+    let fx = fixture();
+    let (_, sid) = session(&fx, EnvTag::Prod, None).await;
+    let update = "with x as (select 1) \u{feff}update items set name = 'pwned'";
+    for statement in [
+        update,
+        "with x as (select 1) \u{feff}delete from items",
+        "with x as (select 1) \u{feff}replace \u{feff}into items values (1, 'pwned')",
+        "\u{feff}delete from items",
+        "select \u{feff}load_extension('/nonexistent/issue-374.so')",
+        "select load_extension \u{feff}('/nonexistent/issue-374.so')",
+        "select * from \u{feff}pragma_optimize",
+    ] {
+        let events = Events::default();
+        let err = fx
+            .mgr
+            .execute_batch(&sid, sql(&[statement]), false, events.sink())
+            .await
+            .expect_err(statement);
+        assert_eq!(err.kind, ErrorKind::ConfirmationRequired, "{statement}");
+        assert_eq!(err.message, "0", "{statement}");
+        assert!(events.all().is_empty(), "{statement}: {:?}", events.all());
+        assert_eq!(names(&fx.db_path), ["a", "b"], "{statement}");
+    }
+    // A read that starts with one (a file saved with a BOM) still runs unconfirmed.
+    let events = Events::default();
+    fx.mgr
+        .execute_batch(
+            &sid,
+            sql(&["\u{feff}select \u{feff}name from \u{feff}items"]),
+            false,
+            events.sink(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(events.all(), ["started0", "finished0", "batch:false"]);
+    // Confirmed, the engine does run it as an UPDATE: the confirmation was needed.
+    let events = Events::default();
+    fx.mgr
+        .execute_batch(&sid, sql(&[update]), true, events.sink())
+        .await
+        .unwrap();
+    assert_eq!(events.all(), ["started0", "finished0", "batch:false"]);
+    assert_eq!(names(&fx.db_path), ["pwned", "pwned"]);
+}
+
+fn sqlite_names(sql: &str) -> Vec<String> {
+    let c = rusqlite::Connection::open_in_memory().unwrap();
+    let mut stmt = c.prepare(sql).unwrap();
+    stmt.query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+fn is_write(sql: &str) -> bool {
+    classify(Dialect::Sqlite, sql) == StatementClass::Write
+}
+
+/// #374, the SQLite list checked against the engine: SQLite marks the functions it
+/// keeps out of views and triggers because of what they can do (`SQLITE_DIRECTONLY`,
+/// bit 0x80000 of `flags`). Each one of the bundled build is a write.
+#[test]
+fn sqlite_directonly_functions_are_writes() {
+    let names = sqlite_names(
+        "select distinct name from pragma_function_list where flags & 0x80000 order by name",
+    );
+    assert!(
+        !names.is_empty(),
+        "the flag is read from pragma_function_list"
+    );
+    for name in names {
+        assert!(is_write(&format!("select {name}()")), "{name}");
+    }
+}
+
+/// #374: a `pragma_…` table-valued function can only change something when it takes
+/// the pragma's argument. Each one of the bundled build that does is a write, or was
+/// reviewed as a reader of the table, index or database it names.
+#[test]
+fn sqlite_pragma_functions_with_an_argument_are_writes_or_reviewed() {
+    const REVIEWED_READERS: &[&str] = &[
+        "foreign_key_check",
+        "foreign_key_list",
+        "index_info",
+        "index_list",
+        "index_xinfo",
+        "integrity_check",
+        "quick_check",
+        "table_info",
+        "table_list",
+        "table_xinfo",
+    ];
+    let with_argument = sqlite_names(
+        "select p.name from pragma_pragma_list p \
+         where exists (select 1 from pragma_table_xinfo('pragma_' || p.name) where name = 'arg') \
+         order by p.name",
+    );
+    assert!(
+        with_argument.iter().any(|n| n == "table_info"),
+        "the query finds them: {with_argument:?}"
+    );
+    let unreviewed: Vec<&String> = with_argument
+        .iter()
+        .filter(|name| {
+            !is_write(&format!("select * from pragma_{name}"))
+                && !REVIEWED_READERS.contains(&name.as_str())
+        })
+        .collect();
+    assert!(unreviewed.is_empty(), "{unreviewed:?}");
+    assert!(is_write("select * from pragma_optimize"));
 }
 
 #[tokio::test]
