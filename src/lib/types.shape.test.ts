@@ -21,6 +21,10 @@ import type {
   FilterCombine,
   FilterOp,
   PageRequest,
+  KillAction,
+  KillOutcome,
+  ProcessInfo,
+  ProcessList,
   ResultSet,
   RowChange,
   SavedQuery,
@@ -39,6 +43,15 @@ import type {
   XAxis,
 } from "./types";
 import { RESIZE_DIRECTIONS, type ResizeDirection } from "./types";
+import type {
+  AlterOp,
+  ColumnPatch,
+  DdlNote,
+  NewColumn,
+  StructureOutcome,
+  StructurePreview,
+  TableAction,
+} from "./types";
 
 // Literal fixtures copied from the Rust serde tests (value.rs, manager.rs).
 test("CellValue fixtures", () => {
@@ -68,7 +81,8 @@ test("WorkspaceInfo, RowCount and ConnectionConfig fixtures", () => {
   const info: WorkspaceInfo = JSON.parse(
     '{"workspaceId":"w","connectionId":"c","dialect":"sqlite","serverVersion":"3","database":null,' +
       '"capabilities":{"sqlEditor":true,"gridEditing":true,"routines":true,"ddl":true,"foreignKeys":true,' +
-      '"documents":false,"databaseSwitch":false,"throughput":false,"boards":false}}',
+      '"documents":false,"databaseSwitch":false,"throughput":false,"structureEditing":false,"boards":false,' +
+      '"processes":false}}',
   );
   expect(info.dialect).toBe("sqlite");
   const caps: Capabilities = info.capabilities;
@@ -81,7 +95,9 @@ test("WorkspaceInfo, RowCount and ConnectionConfig fixtures", () => {
     documents: false,
     databaseSwitch: false,
     throughput: false,
+    structureEditing: false,
     boards: false,
+    processes: false,
   });
   const docs: WorkspaceInfo = { ...info, dialect: null, capabilities: { ...caps, documents: true } };
   expect(docs.dialect).toBeNull();
@@ -330,6 +346,76 @@ test("Throughput (workspace_throughput, #112)", () => {
   expect(none).toBeNull();
 });
 
+// driver/ddl/mod.rs alter_ops_wire_shape: the same JSON, both directions.
+test("AlterOp, TableAction, StructurePreview and StructureOutcome", () => {
+  const ops: AlterOp[] = JSON.parse(`[
+    {"kind":"addColumn","column":{"name":"a","typeName":"numeric(12, 2)",
+      "nullable":false,"default":{"t":"expression","v":"0"},"comment":"it's"}},
+    {"kind":"addColumn","column":{"name":"b","typeName":"text",
+      "nullable":true,"default":{"t":"none"},"comment":null}},
+    {"kind":"alterColumn","name":"c","patch":{"typeName":"bigint","default":{"t":"null"}}},
+    {"kind":"alterColumn","name":"d","patch":{"name":"e","nullable":true,"comment":""}},
+    {"kind":"dropColumn","name":"f"},
+    {"kind":"addIndex","index":{"name":"i","columns":["a","b"],"unique":true}},
+    {"kind":"dropIndex","name":"j"},
+    {"kind":"renameTable","name":"t2"}
+  ]`);
+  expect(ops.map((o) => o.kind)).toEqual([
+    "addColumn",
+    "addColumn",
+    "alterColumn",
+    "alterColumn",
+    "dropColumn",
+    "addIndex",
+    "dropIndex",
+    "renameTable",
+  ]);
+  const add = ops[0];
+  if (add.kind === "addColumn") expect(add.column.default).toEqual({ t: "expression", v: "0" });
+  // What the frontend sends: a new column may leave its comment out, a patch carries only
+  // what changes ("" clears the comment).
+  const col: NewColumn = { name: "x", typeName: "int", nullable: true, default: { t: "none" } };
+  const patch: ColumnPatch = { nullable: false };
+  const clear: ColumnPatch = { comment: "" };
+  const sent: AlterOp[] = [
+    { kind: "addColumn", column: col },
+    { kind: "alterColumn", name: "x", patch },
+    { kind: "alterColumn", name: "y", patch: clear },
+  ];
+  expect(JSON.parse(JSON.stringify(sent))[1]).toEqual({ kind: "alterColumn", name: "x", patch: { nullable: false } });
+  const actions: TableAction[] = JSON.parse(`[
+    {"kind":"truncate"},
+    {"kind":"truncate","cascade":true,"restartIdentity":true},
+    {"kind":"drop"},
+    {"kind":"drop","cascade":true}
+  ]`);
+  expect(actions[1]).toEqual({ kind: "truncate", cascade: true, restartIdentity: true });
+  const back: TableAction = JSON.parse('{"kind":"truncate","cascade":false,"restartIdentity":false}');
+  expect(back.kind).toBe("truncate");
+  const preview: StructurePreview = JSON.parse(`{
+    "statements":["ALTER TABLE \\"t\\" DROP COLUMN \\"f\\""],
+    "transactional":true,
+    "notes":[
+      {"kind":"tableRebuild"},
+      {"kind":"nonTransactional"},
+      {"kind":"notStrictSqlMode"},
+      {"kind":"indexesAffected","names":["i"]}
+    ]
+  }`);
+  expect(preview.statements).toEqual([`ALTER TABLE "t" DROP COLUMN "f"`]);
+  const notes: DdlNote[] = preview.notes;
+  const affected = notes[3];
+  if (affected.kind === "indexesAffected") expect(affected.names).toEqual(["i"]);
+  expect(notes.map((n) => n.kind)).toEqual(["tableRebuild", "nonTransactional", "notStrictSqlMode", "indexesAffected"]);
+  const failed: StructureOutcome = JSON.parse(
+    '{"applied":false,"failedIndex":1,"error":{"kind":"query","message":"boom"},"committed":0}',
+  );
+  expect(failed.failedIndex).toBe(1);
+  expect(failed.error?.kind).toBe("query");
+  const done: StructureOutcome = JSON.parse('{"applied":true,"failedIndex":null,"error":null,"committed":0}');
+  expect(done).toEqual({ applied: true, failedIndex: null, error: null, committed: 0 });
+});
+
 // boards.rs board_wire_shape (the same literal JSON).
 test("Metrics boards", () => {
   const board: Board = JSON.parse(`{
@@ -367,4 +453,44 @@ test("Metrics boards", () => {
   expect(saved.v.widgets).toHaveLength(2);
   const summary: BoardSummary = JSON.parse('{"id":"7f0c","name":"Magento","widgetCount":2,"updatedAt":1765190000000}');
   expect(summary.widgetCount).toBe(2);
+});
+
+// driver/processes.rs process_types_wire_shape (literal JSON as serialised).
+test("ProcessList, ProcessInfo, KillAction and KillOutcome (Process List)", () => {
+  const list: ProcessList = JSON.parse(
+    '{"processes":[{"id":1234,"user":"app","host":"10.0.0.5:51234","database":"shop",' +
+      '"application":"TableMax","state":"active","wait":"Lock: relation","seconds":12,' +
+      '"transactionSeconds":30,"query":"select pg_sleep(30)","idle":false,"background":false}],' +
+      '"truncated":true}',
+  );
+  expect(list.truncated).toBe(true);
+  expect(list.processes[0].transactionSeconds).toBe(30);
+  const bare: ProcessInfo = JSON.parse(
+    '{"id":7,"user":null,"host":null,"database":null,"application":null,"state":null,' +
+      '"wait":null,"seconds":null,"transactionSeconds":null,"query":null,"idle":true,"background":true}',
+  );
+  const keys: (keyof ProcessInfo)[] = [
+    "id",
+    "user",
+    "host",
+    "database",
+    "application",
+    "state",
+    "wait",
+    "seconds",
+    "transactionSeconds",
+    "query",
+    "idle",
+    "background",
+  ];
+  expect(Object.keys(bare)).toEqual(keys);
+  expect(bare.query).toBeNull();
+  const actions: KillAction[] = JSON.parse('["query","connection"]');
+  expect(actions).toEqual(["query", "connection"]);
+  const outcome: KillOutcome = JSON.parse(
+    '{"id":1234,"sql":"KILL QUERY 1234","error":"no such process (it may have ended)"}',
+  );
+  expect(Object.keys(outcome)).toEqual(["id", "sql", "error"]);
+  const sent: KillOutcome = { id: 5, sql: "SELECT pg_cancel_backend(5)", error: null };
+  expect(sent.error).toBeNull();
 });

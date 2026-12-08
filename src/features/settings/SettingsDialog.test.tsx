@@ -300,6 +300,38 @@ test("the system title bar checkbox is saved and says when it applies", async ()
   expect(ipc.settingsSet).toHaveBeenLastCalledWith({ ...DEFAULT_SETTINGS, useSystemTitleBar: true });
 });
 
+test("settings_set_failure_reverts (#53): a failed save puts the fields back and says why", async () => {
+  vi.mocked(ipc.settingsSet).mockRejectedValue({ kind: "io", message: "disk full" });
+  setup();
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  // A checkbox, a radio and a number field: each shows the stored value again.
+  const box = screen.getByRole("checkbox", { name: strings.settings.systemTitleBar });
+  await userEvent.click(box);
+  await vi.waitFor(() => expect(box).not.toBeChecked());
+  expect(screen.getByRole("alert")).toHaveTextContent(strings.settings.saveFailed("disk full"));
+
+  await openSection(SEC.fonts);
+  const dark = screen.getByRole("radio", { name: strings.settings.themeDark });
+  await userEvent.click(dark);
+  await vi.waitFor(() => expect(dark).not.toBeChecked());
+  expect(screen.getByRole("radio", { name: strings.settings.themeSystem })).toBeChecked();
+  expect(document.documentElement.hasAttribute("data-theme")).toBe(false);
+
+  await openSection(SEC.table);
+  const page = screen.getByLabelText(strings.settings.pageSize);
+  await userEvent.clear(page);
+  await userEvent.type(page, "600{Enter}");
+  await vi.waitFor(() => expect(page).toHaveValue(String(DEFAULT_SETTINGS.pageSize)));
+  expect(screen.getByRole("alert")).toHaveTextContent(strings.settings.saveFailed("disk full"));
+
+  // The next save that works clears the message.
+  vi.mocked(ipc.settingsSet).mockImplementation(async (s) => s);
+  await userEvent.clear(page);
+  await userEvent.type(page, "600{Enter}");
+  await vi.waitFor(() => expect(screen.queryByRole("alert")).not.toBeInTheDocument());
+  expect(page).toHaveValue("600");
+});
+
 test("the font family is saved on Enter or blur, not on each keystroke", async () => {
   setup();
   await openSection(SEC.fonts);
@@ -441,6 +473,34 @@ test("Tab cycles inside the dialog", async () => {
   }
 });
 
+test("after a click on the background (focus on body), Tab and Shift+Tab come back to Close; Shift+Tab from Close wraps to the last field", async () => {
+  render(
+    <>
+      <button type="button">behind</button>
+      <SettingsDialog onClose={vi.fn()} />
+      <button type="button">after</button>
+    </>,
+  );
+  const close = screen.getByRole("button", { name: strings.settings.close });
+  await userEvent.click(screen.getByRole("dialog"));
+  (document.activeElement as HTMLElement).blur();
+  await userEvent.tab();
+  expect(close).toHaveFocus();
+  (document.activeElement as HTMLElement).blur();
+  await userEvent.tab({ shift: true });
+  expect(close).toHaveFocus();
+  // From Close, Shift+Tab wraps to the shown section's last stop; the unselected sections are no stops.
+  await userEvent.tab({ shift: true });
+  const panel = screen.getByRole("tabpanel");
+  expect(panel).toContainElement(document.activeElement as HTMLElement);
+  await userEvent.tab();
+  expect(close).toHaveFocus();
+  await userEvent.tab();
+  expect(screen.getByRole("tab", { name: SEC.general })).toHaveFocus();
+  await userEvent.tab();
+  expect(panel).toContainElement(document.activeElement as HTMLElement);
+});
+
 /** The button of combination `i` of a row (0: its main one, then its alternates, #156). */
 const changeButton = (label: string, i = 0) => {
   // The names of the row's buttons start with this ("…: <label> (" then the keys).
@@ -464,11 +524,11 @@ test("recording follows the layout's letter, and the physical key on a non-Latin
   await setupKeymap();
   const key = (init: KeyboardEventInit) =>
     document.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, cancelable: true, ...init }));
-  // AZERTY: the key at QWERTY's W types "z".
+  // AZERTY: the key at QWERTY's Q types "a" (Ctrl+Shift+Z would be the editor's redo, #41).
   await userEvent.click(changeButton(paletteLabel));
-  await act(async () => key({ code: "KeyW", key: "Z", ctrlKey: true, shiftKey: true }));
-  expect(ipc.settingsSet).toHaveBeenLastCalledWith({ ...DEFAULT_SETTINGS, keymap: { "palette.all": "Mod+Shift+Z" } });
-  expect(shortcutOf(paletteLabel)).toBe("Ctrl+Shift+Z");
+  await act(async () => key({ code: "KeyQ", key: "A", ctrlKey: true, shiftKey: true }));
+  expect(ipc.settingsSet).toHaveBeenLastCalledWith({ ...DEFAULT_SETTINGS, keymap: { "palette.all": "Mod+Shift+A" } });
+  expect(shortcutOf(paletteLabel)).toBe("Ctrl+Shift+A");
   // Russian: the key at QWERTY's J types "о" and records as J.
   await userEvent.click(changeButton(paletteLabel));
   await act(async () => key({ code: "KeyJ", key: "о", ctrlKey: true, shiftKey: true }));
@@ -551,10 +611,11 @@ test("results_grid_keys_vs_query_tab (#141): a grid key the SQL results grid rea
   expect(screen.getByText(strings.settings.shortcutConflict(details))).toBeInTheDocument();
   expect(changeButton(save)).toHaveAccessibleName(strings.settings.changeShortcutFor(save, "Ctrl+S"));
   expect(ipc.settingsSet).not.toHaveBeenCalled();
-  // A grid key of table tabs only (Duplicate rows, Ctrl+D) is still free for Save query.
-  await userEvent.keyboard("{Control>}d{/Control}");
-  expect(ipc.settingsSet).toHaveBeenCalledWith({ ...DEFAULT_SETTINGS, keymap: { ...moved, "query.save": "Mod+D" } });
-  expect(shortcutOf(save)).toBe("Ctrl+D");
+  // A key of table tabs only (Preview, Ctrl+Shift+P) is still free for Save query (Ctrl+D,
+  // Duplicate rows, is the SQL editor's select next occurrence, #41).
+  await userEvent.keyboard("{Control>}{Shift>}p{/Shift}{/Control}");
+  expect(ipc.settingsSet).toHaveBeenCalledWith({ ...DEFAULT_SETTINGS, keymap: { ...moved, "query.save": "Mod+Shift+P" } });
+  expect(shortcutOf(save)).toBe("Ctrl+Shift+P");
 });
 
 test("a saved grid key on the SQL tab's keys is flagged, not rewritten (#141)", async () => {
@@ -619,6 +680,92 @@ test("a saved binding on a grid key is flagged, not rewritten (#149)", async () 
   expect(ipc.settingsSet).toHaveBeenCalledWith({ ...DEFAULT_SETTINGS, keymap: {} });
   expect(shortcutOf(strings.keymap["query.save"])).toBe("Ctrl+S");
   expect(row).not.toHaveTextContent(strings.settings.shortcutCollision(strings.settings.gridKeysOwner));
+});
+
+test("editor_keys_refused (#41): Ctrl+F for an editor action is the editor's find; the clipboard keys for any action", async () => {
+  await setupKeymap();
+  const run = strings.keymap["editor.run"];
+  const inEditor = strings.settings.shortcutConflict(strings.settings.editorKeysOwner);
+  await userEvent.click(changeButton(run));
+  await userEvent.keyboard("{Control>}f{/Control}");
+  expect(screen.getByText(inEditor)).toBeInTheDocument();
+  // Undo, select next occurrence: CodeMirror's too; for Save query as well (it acts there).
+  await userEvent.keyboard("{Control>}z{/Control}");
+  expect(screen.getByText(inEditor)).toBeInTheDocument();
+  await userEvent.keyboard("{Escape}");
+  expect(shortcutOf(run)).toBe("Ctrl+Enter");
+  const save = strings.keymap["query.save"];
+  await userEvent.click(changeButton(save));
+  await userEvent.keyboard("{Control>}d{/Control}");
+  expect(screen.getByText(inEditor)).toBeInTheDocument();
+  // Copy, cut and paste are nobody's, whatever the scope.
+  await userEvent.keyboard("{Control>}c{/Control}");
+  expect(screen.getByText(strings.settings.shortcutConflict(strings.settings.clipboardKeysOwner))).toBeInTheDocument();
+  await userEvent.keyboard("{Escape}");
+  await userEvent.click(changeButton(strings.keymap["filters.add"]));
+  await userEvent.keyboard("{Control>}v{/Control}");
+  expect(screen.getByText(strings.settings.shortcutConflict(strings.settings.clipboardKeysOwner))).toBeInTheDocument();
+  await userEvent.keyboard("{Escape}");
+  expect(ipc.settingsSet).not.toHaveBeenCalled();
+  // A table tab action never acts in the editor: Ctrl+Shift+L (select all matches there) is
+  // free for Preview.
+  await userEvent.click(changeButton(strings.keymap["grid.preview"]));
+  await userEvent.keyboard("{Control>}{Shift>}l{/Shift}{/Control}");
+  expect(ipc.settingsSet).toHaveBeenCalledWith({ ...DEFAULT_SETTINGS, keymap: { "grid.preview": "Mod+Shift+L" } });
+});
+
+test("a saved binding on an editor key is flagged, not rewritten (#41)", async () => {
+  useSettings.setState({ settings: { ...DEFAULT_SETTINGS, keymap: { "editor.format": "Mod+F" } }, confirmed: DEFAULT_SETTINGS });
+  await setupKeymap();
+  const format = strings.keymap["editor.format"];
+  const row = screen.getByText(format).closest("li") as HTMLElement;
+  expect(row).toHaveTextContent(strings.settings.shortcutCollision(strings.settings.editorKeysOwner));
+  expect(shortcutOf(format)).toBe("Ctrl+F");
+  expect(ipc.settingsSet).not.toHaveBeenCalled();
+  await userEvent.click(queryReset(format)!);
+  expect(ipc.settingsSet).toHaveBeenCalledWith({ ...DEFAULT_SETTINGS, keymap: {} });
+  expect(row).not.toHaveTextContent(strings.settings.shortcutCollision(strings.settings.editorKeysOwner));
+});
+
+test("every combination is checked (#41, #156): a saved alternate on an editor key is flagged on its button, not rewritten", async () => {
+  const editorKey = strings.settings.shortcutCollision(strings.settings.editorKeysOwner);
+  // Ctrl+Shift+G (find previous) as Format's alternate; Ctrl+G (find next) as Next tab's second.
+  const keymap = { "editor.format": "Mod+I Mod+Shift+G", "tab.next": "Ctrl+Tab Mod+G Mod+PageDown" };
+  useSettings.setState({ settings: { ...DEFAULT_SETTINGS, keymap }, confirmed: DEFAULT_SETTINGS });
+  await setupKeymap();
+  for (const [id, at] of [["editor.format", 1], ["tab.next", 1]] as const) {
+    const label = strings.keymap[id];
+    const row = screen.getByText(label).closest("li") as HTMLElement;
+    expect(row, id).toHaveTextContent(editorKey);
+    const note = within(row).getByText(editorKey);
+    // The colliding combination's button points at the note; the others do not.
+    expect(changeButton(label, at)).toHaveAttribute("aria-describedby", note.id);
+    expect(changeButton(label, 0)).not.toHaveAttribute("aria-describedby");
+  }
+  expect(ipc.settingsSet).not.toHaveBeenCalled();
+  const next = strings.keymap["tab.next"];
+  await userEvent.click(queryReset(next)!);
+  expect(ipc.settingsSet).toHaveBeenCalledWith({ ...DEFAULT_SETTINGS, keymap: { "editor.format": "Mod+I Mod+Shift+G" } });
+  expect(screen.getByText(next).closest("li")).not.toHaveTextContent(editorKey);
+  // An action's key comes first: Ctrl+D as Next tab's alternate is Duplicate rows'.
+  act(() => useSettings.setState({ settings: { ...DEFAULT_SETTINGS, keymap: { "tab.next": "Ctrl+Tab Mod+D" } } }));
+  expect(screen.getByText(next).closest("li")).toHaveTextContent(
+    strings.settings.shortcutCollision(strings.keymap["grid.duplicateRows"]),
+  );
+});
+
+test("every button refuses the built-in keys (#41, #156): Next tab's alternates may not take Ctrl+Z or Ctrl+V", async () => {
+  await setupKeymap();
+  const next = strings.keymap["tab.next"];
+  await userEvent.click(changeButton(next, 1));
+  await userEvent.keyboard("{Control>}z{/Control}");
+  expect(screen.getByText(strings.settings.shortcutConflict(strings.settings.editorKeysOwner))).toBeInTheDocument();
+  await userEvent.keyboard("{Escape}");
+  await userEvent.click(changeButton(next, 2));
+  await userEvent.keyboard("{Control>}v{/Control}");
+  expect(screen.getByText(strings.settings.shortcutConflict(strings.settings.clipboardKeysOwner))).toBeInTheDocument();
+  await userEvent.keyboard("{Escape}");
+  expect(ipc.settingsSet).not.toHaveBeenCalled();
 });
 
 test("a combination the grammar rejects shows an inline error and saves nothing", async () => {

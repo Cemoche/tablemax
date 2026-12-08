@@ -312,6 +312,21 @@ const opening = new Map<string, Promise<void>>();
 /** Workspaces with a database switch in flight. */
 const switching = new Set<string>();
 
+/**
+ * Structure editing per dialect (mirror of `driver::structure_editing_ready`): each entry
+ * turns on with the task that ships its driver (plan 2026-12-08 structure editing: Task 8
+ * PostgreSQL, Task 9 MySQL and MariaDB, Task 10 SQLite). One entry per line, kept apart by
+ * the comment lines, so those tasks merge without conflicts.
+ */
+export const STRUCTURE_EDITING: Record<Dialect, boolean> = {
+  // Task 8
+  postgres: false,
+  // Task 9
+  mySql: false,
+  // Task 10
+  sqlite: false,
+};
+
 /** The capabilities of a SQL connection of `dialect` (mirror of `driver::capabilities`). */
 export function sqlCapabilities(dialect: Dialect): Capabilities {
   return {
@@ -324,7 +339,9 @@ export function sqlCapabilities(dialect: Dialect): Capabilities {
     databaseSwitch: dialect === "postgres",
     // A SQLite file has no network traffic.
     throughput: dialect !== "sqlite",
+    structureEditing: STRUCTURE_EDITING[dialect],
     boards: false,
+    processes: false,
   };
 }
 
@@ -338,7 +355,9 @@ export const documentCapabilities: Capabilities = {
   documents: true,
   databaseSwitch: false,
   throughput: false,
+  structureEditing: false,
   boards: false,
+  processes: false,
 };
 
 /**
@@ -496,13 +515,17 @@ function mergePanes(w: Workspace): Workspace {
 
 /**
  * Restores the split invariants (see `SplitLayout`) on a workspace from elsewhere (the
- * session, tests): a split that makes no sense is dropped, its ratio clamped; a pane
- * without tabs ends it; `pane: 1` without a split is dropped; active tabs outside their
- * pane are taken from the pane's mru; extra preview tabs of a pane are pinned. A
- * consistent workspace comes back unchanged (the same object).
+ * session, tests): a `pane` other than exactly 1 is dropped (the tab is in pane 0); a split
+ * that makes no sense is dropped, its ratio clamped; a pane without tabs ends it; `pane: 1`
+ * without a split is dropped; active tabs outside their pane are taken from the pane's mru;
+ * extra preview tabs of a pane are pinned. A consistent workspace comes back unchanged (the
+ * same object), so normalizing twice changes nothing more.
  */
 export function normalizeSplit(w0: Workspace): Workspace {
   let w = w0;
+  if (w.tabs.some((t) => t.pane !== undefined && t.pane !== 1)) {
+    w = { ...w, tabs: w.tabs.map((t) => (t.pane === 1 ? t : unpane(t))) };
+  }
   const s = w.split;
   if (s) {
     const valid = (s.direction === "right" || s.direction === "down") && (s.focused === 0 || s.focused === 1);
