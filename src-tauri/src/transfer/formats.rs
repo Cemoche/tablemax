@@ -76,6 +76,8 @@ enum Plain<'a> {
 fn plain(v: &CellValue) -> AppResult<Plain<'_>> {
     Ok(match v {
         CellValue::Null => Plain::Null,
+        // A document field that does not exist (MongoDB): blank, whatever NULL is written as.
+        CellValue::Absent => Plain::Text(Cow::Borrowed("")),
         CellValue::Bool(true) => Plain::Text(Cow::Borrowed("true")),
         CellValue::Bool(false) => Plain::Text(Cow::Borrowed("false")),
         CellValue::Int(i) => Plain::Text(Cow::Owned(i.to_string())),
@@ -214,8 +216,8 @@ pub fn check_delimiter(c: char) -> AppResult<()> {
     }
 }
 
-/// The text of a value as a CSV field, before quoting: NULL as `null_text`, booleans
-/// `true` / `false`, numbers as their digits (floats: [`js_number_text`]), bytes as
+/// The text of a value as a CSV field, before quoting: NULL as `null_text`, an absent
+/// document field empty, booleans `true` / `false`, numbers as their digits (floats: [`js_number_text`]), bytes as
 /// `0x<hex>`, everything else as it is. `Invalid` for a cut value.
 pub fn csv_text<'a>(v: &'a CellValue, null_text: &'a str) -> AppResult<Cow<'a, str>> {
     Ok(match plain(v)? {
@@ -463,7 +465,8 @@ pub fn write_json_text(out: &mut String, v: &CellValue) -> AppResult<()> {
 /// stored JSON value is copied as it is, without the white space outside its strings, so
 /// its numbers keep every digit; stored text that is not valid JSON becomes a JSON
 /// string. Big integers, decimals, text and dates are strings, bytes the string
-/// `"0x<hex>"`. `Invalid` for a cut value.
+/// `"0x<hex>"`. `Invalid` for a cut value. (An absent document field is `""` here, as
+/// in the copy; [`JsonArrayWriter`] leaves its member out.)
 pub fn json_text(v: &CellValue) -> AppResult<String> {
     let mut out = String::new();
     write_json_text(&mut out, v)?;
@@ -471,36 +474,54 @@ pub fn json_text(v: &CellValue) -> AppResult<String> {
 }
 
 /// The members of an object for a list of column names: each distinct name once, at the
-/// place of its first column, with the value of its last one (what a JavaScript object
+/// place of its first column, with the value of its last one (what a JavaScript `Map`
 /// does with a repeated key).
 #[derive(Debug, Default)]
 struct JsonKeys {
     names: Vec<String>,
     /// `    "<name>": ` and the index of the cell written after it.
     members: Vec<(String, usize)>,
+    /// The member each column belongs to.
+    member_of: Vec<usize>,
 }
 
 impl JsonKeys {
     fn of(names: &[String]) -> Self {
         let mut members: Vec<(String, usize)> = Vec::with_capacity(names.len());
+        let mut member_of = Vec::with_capacity(names.len());
         let mut place: std::collections::HashMap<&str, usize> =
             std::collections::HashMap::with_capacity(names.len());
         for (cell, name) in names.iter().enumerate() {
-            if let Some(&at) = place.get(name.as_str()) {
+            let at = *place.entry(name.as_str()).or_insert(members.len());
+            if at == members.len() {
+                let mut key = String::from("    ");
+                push_json_string(&mut key, &[name.as_str()]);
+                key.push_str(": ");
+                members.push((key, cell));
+            } else {
                 members[at].1 = cell;
-                continue;
             }
-            place.insert(name, members.len());
-            let mut key = String::from("    ");
-            push_json_string(&mut key, &[name.as_str()]);
-            key.push_str(": ");
-            members.push((key, cell));
+            member_of.push(at);
         }
         Self {
             names: names.to_vec(),
             members,
+            member_of,
         }
     }
+}
+
+/// One member of an object: its separator, its key, its value.
+fn push_json_member(
+    out: &mut String,
+    written: &mut usize,
+    key: &str,
+    v: &CellValue,
+) -> AppResult<()> {
+    out.push_str(if *written == 0 { "\n" } else { ",\n" });
+    out.push_str(key);
+    *written += 1;
+    write_json_text(out, v)
 }
 
 /// Writes rows as one JSON array of objects, indented by two spaces like the copy:
@@ -523,7 +544,9 @@ impl JsonArrayWriter {
     }
 
     /// The next object (with the separator before it): one member per distinct column
-    /// name, in column order; for a repeated name, the last value at the first place.
+    /// name, in column order; for a repeated name, the last value at the first place. An
+    /// absent document field (`CellValue::Absent`) has no member, as in the copy: among
+    /// columns of one name, the first that has a value gives the place, the last the value.
     pub fn object(&mut self, names: &[String], row: &[CellValue]) -> AppResult<String> {
         let mut out = String::new();
         self.write_object(&mut out, names, row)?;
@@ -545,15 +568,36 @@ impl JsonArrayWriter {
         if self.keys.names != names {
             self.keys = JsonKeys::of(names);
         }
-        let (first, members) = (self.objects == 0, &self.keys.members);
+        let (first, keys) = (self.objects == 0, &self.keys);
         or_rewind(out, |out| {
             out.push_str(if first { "\n  {" } else { ",\n  {" });
-            for (i, (key, cell)) in members.iter().enumerate() {
-                out.push_str(if i == 0 { "\n" } else { ",\n" });
-                out.push_str(key);
-                write_json_text(out, &row[*cell])?;
+            let mut written = 0;
+            if row.iter().any(|v| matches!(v, CellValue::Absent)) {
+                // Documents only: the members this row has, in the order they first get
+                // a value.
+                let mut order: Vec<usize> = Vec::new();
+                let mut cell_of: Vec<Option<usize>> = vec![None; keys.members.len()];
+                for (cell, v) in row.iter().enumerate() {
+                    if matches!(v, CellValue::Absent) {
+                        continue;
+                    }
+                    let member = keys.member_of[cell];
+                    if cell_of[member].is_none() {
+                        order.push(member);
+                    }
+                    cell_of[member] = Some(cell);
+                }
+                for member in order {
+                    if let Some(cell) = cell_of[member] {
+                        push_json_member(out, &mut written, &keys.members[member].0, &row[cell])?;
+                    }
+                }
+            } else {
+                for (key, cell) in &keys.members {
+                    push_json_member(out, &mut written, key, &row[*cell])?;
+                }
             }
-            out.push_str(if members.is_empty() { "}" } else { "\n  }" });
+            out.push_str(if written == 0 { "}" } else { "\n  }" });
             Ok(())
         })?;
         self.objects += 1;
@@ -578,7 +622,8 @@ pub fn write_sql_literal(
     backslash_escapes: bool,
 ) -> AppResult<()> {
     match v {
-        CellValue::Null => out.push_str("NULL"),
+        // A table has no absent field: a document field that does not exist is NULL.
+        CellValue::Null | CellValue::Absent => out.push_str("NULL"),
         CellValue::Bool(b) => out.push_str(match (d, *b) {
             (Dialect::Postgres | Dialect::MySql, true) => "TRUE",
             (Dialect::Postgres | Dialect::MySql, false) => "FALSE",
@@ -609,7 +654,7 @@ pub fn write_sql_literal(
 }
 
 /// The literal of a value in the dialect, the one of the SQL preview and of "Copy rows
-/// as SQL INSERT": `NULL`; booleans `TRUE` / `FALSE`, `1` / `0` on SQLite and SQL
+/// as SQL INSERT": `NULL` (an absent document field too); booleans `TRUE` / `FALSE`, `1` / `0` on SQLite and SQL
 /// Server; numbers as their digits; texts, big integers, decimals, JSON and dates through
 /// `sql::quote_literal`; bytes through `dml::push_hex_literal`. `Invalid` for a cut value.
 ///
@@ -1167,6 +1212,51 @@ mod tests {
                 .unwrap(),
             ",\n  {\n    \"__proto__\": 1\n  }"
         );
+    }
+
+    #[test]
+    fn absent_document_fields_are_blank_or_left_out() {
+        let absent = CellValue::Absent;
+        // CSV: blank, whatever NULL is written as.
+        assert_eq!(csv_text(&absent, "NULL").unwrap(), "");
+        let encoder = CsvEncoder::new(CsvOptions {
+            null_text: "NULL".into(),
+            ..CsvOptions::default()
+        });
+        let mut out = String::new();
+        encoder
+            .write_row(&mut out, &[CellValue::Null, absent.clone(), text("x")])
+            .unwrap();
+        encoder
+            .write_row(&mut out, std::slice::from_ref(&absent))
+            .unwrap();
+        assert_eq!(out, "NULL,,x\r\n\"\"\r\n");
+        // SQL: a table has no absent field.
+        for d in DIALECTS {
+            assert_eq!(sql_literal(d, &absent, true).unwrap(), "NULL");
+        }
+        // JSON: no member. Among columns of one name, the first with a value gives the
+        // place and the last with a value gives the value.
+        let columns = names(&["a", "b", "a"]);
+        let object = |row: [CellValue; 3]| JsonArrayWriter::new().object(&columns, &row).unwrap();
+        let int = CellValue::Int;
+        assert_eq!(
+            object([int(1), absent.clone(), absent.clone()]),
+            "\n  {\n    \"a\": 1\n  }"
+        );
+        assert_eq!(
+            object([absent.clone(), int(2), int(3)]),
+            "\n  {\n    \"b\": 2,\n    \"a\": 3\n  }"
+        );
+        assert_eq!(
+            object([int(1), CellValue::Null, absent.clone()]),
+            "\n  {\n    \"a\": 1,\n    \"b\": null\n  }"
+        );
+        assert_eq!(
+            object([absent.clone(), absent.clone(), absent.clone()]),
+            "\n  {}"
+        );
+        assert_eq!(json_text(&absent).unwrap(), "\"\"");
     }
 
     #[test]

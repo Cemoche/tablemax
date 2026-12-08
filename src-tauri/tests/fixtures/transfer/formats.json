@@ -1339,5 +1339,56 @@
       "insert": "INSERT INTO \"public\".\"t\" (\"__proto__\", \"constructor\", \"a\"\"b\\c\n\") VALUES (1, 'x', NULL);\n",
       "insert3": "INSERT INTO \"public\".\"t\" (\"__proto__\", \"constructor\", \"a\"\"b\\c\n\") VALUES\n(1, 'x', NULL);\n"
     }
+  },
+  {
+    "name": "absent document fields: blank in CSV, no key in JSON",
+    "dialect": "postgres",
+    "object": {"schema":null,"name":"docs"},
+    "columns": ["a","b","a"],
+    "rows": [
+      [{"t":"int","v":1}, {"t":"absent"}, {"t":"absent"}],
+      [{"t":"absent"}, {"t":"int","v":2}, {"t":"int","v":3}],
+      [{"t":"int","v":1}, {"t":"null"}, {"t":"absent"}],
+      [{"t":"absent"}, {"t":"absent"}, {"t":"absent"}],
+      [{"t":"text","v":"x"}, {"t":"text","v":""}, {"t":"text","v":"y"}]
+    ],
+    "copy": {
+      "csv": "1,,\r\n,2,3\r\n1,,\r\n,,\r\nx,,y",
+      "csvHeader": "a,b,a\r\n1,,\r\n,2,3\r\n1,,\r\n,,\r\nx,,y",
+      "tsv": "a\tb\ta\n1\t\t\n\t2\t3\n1\t\t\n\t\t\nx\t\ty",
+      "json": "[\n  {\n    \"a\": 1\n  },\n  {\n    \"b\": 2,\n    \"a\": 3\n  },\n  {\n    \"a\": 1,\n    \"b\": null\n  },\n  {},\n  {\n    \"a\": \"y\",\n    \"b\": \"\"\n  }\n]",
+      "insert": "INSERT INTO \"docs\" (\"a\", \"b\", \"a\") VALUES (1, NULL, NULL);\nINSERT INTO \"docs\" (\"a\", \"b\", \"a\") VALUES (NULL, 2, 3);\nINSERT INTO \"docs\" (\"a\", \"b\", \"a\") VALUES (1, NULL, NULL);\nINSERT INTO \"docs\" (\"a\", \"b\", \"a\") VALUES (NULL, NULL, NULL);\nINSERT INTO \"docs\" (\"a\", \"b\", \"a\") VALUES ('x', '', 'y');"
+    },
+    "file": {
+      "csv": "a,b,a\r\n1,,\r\n,2,3\r\n1,,\r\n,,\r\nx,,y\r\n",
+      "tsv": "a\tb\ta\n1\t\t\n\t2\t3\n1\t\t\n\t\t\nx\t\ty\n",
+      "json": "[\n  {\n    \"a\": 1\n  },\n  {\n    \"b\": 2,\n    \"a\": 3\n  },\n  {\n    \"a\": 1,\n    \"b\": null\n  },\n  {},\n  {\n    \"a\": \"y\",\n    \"b\": \"\"\n  }\n]\n",
+      "insert": "INSERT INTO \"docs\" (\"a\", \"b\", \"a\") VALUES (1, NULL, NULL);\nINSERT INTO \"docs\" (\"a\", \"b\", \"a\") VALUES (NULL, 2, 3);\nINSERT INTO \"docs\" (\"a\", \"b\", \"a\") VALUES (1, NULL, NULL);\nINSERT INTO \"docs\" (\"a\", \"b\", \"a\") VALUES (NULL, NULL, NULL);\nINSERT INTO \"docs\" (\"a\", \"b\", \"a\") VALUES ('x', '', 'y');\n",
+      "insert3": "INSERT INTO \"docs\" (\"a\", \"b\", \"a\") VALUES\n(1, NULL, NULL),\n(NULL, 2, 3),\n(1, NULL, NULL);\nINSERT INTO \"docs\" (\"a\", \"b\", \"a\") VALUES\n(NULL, NULL, NULL),\n('x', '', 'y');\n"
+    }
+  },
+  {
+    "name": "one column: an absent field is an empty record too",
+    "dialect": "sqlite",
+    "object": {"schema":null,"name":"docs"},
+    "columns": ["only"],
+    "rows": [
+      [{"t":"absent"}],
+      [{"t":"text","v":"x"}]
+    ],
+    "copy": {
+      "csv": "\r\nx",
+      "csvHeader": "only\r\n\r\nx",
+      "tsv": "only\n\nx",
+      "json": "[\n  {},\n  {\n    \"only\": \"x\"\n  }\n]",
+      "insert": "INSERT INTO \"docs\" (\"only\") VALUES (NULL);\nINSERT INTO \"docs\" (\"only\") VALUES ('x');"
+    },
+    "file": {
+      "csv": "only\r\n\"\"\r\nx\r\n",
+      "tsv": "only\n\"\"\nx\n",
+      "json": "[\n  {},\n  {\n    \"only\": \"x\"\n  }\n]\n",
+      "insert": "INSERT INTO \"docs\" (\"only\") VALUES (NULL);\nINSERT INTO \"docs\" (\"only\") VALUES ('x');\n",
+      "insert3": "INSERT INTO \"docs\" (\"only\") VALUES\n(NULL),\n('x');\n"
+    }
   }
 ]
