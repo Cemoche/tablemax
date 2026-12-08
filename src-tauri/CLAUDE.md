@@ -19,6 +19,8 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
 - `manager.rs` — `SessionManager`: open workspaces, dedicated SQL sessions, batches,
   cancellation, secret resolution.
 - `store.rs` — `ConnectionStore`: local SQLite `app.db` (connections without secrets).
+  Migrations are appended to `MIGRATIONS` (never edited or reordered) and stay additive;
+  a `user_version` higher than the build knows is left alone.
 - `boards.rs` — metrics boards: wire types, shared limits (`src/lib/board-limits.json`),
   validation of a whole board (every widget query one read in the connection's dialect,
   bounds, overlaps) and storage in `app.db` (`boards`, names unique per connection,

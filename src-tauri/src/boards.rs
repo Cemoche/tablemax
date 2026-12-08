@@ -6,12 +6,14 @@
 //! reads too; a test checks the constants below against it.
 //!
 //! A board belongs to one saved connection and goes with it (`ConnectionStore::delete`):
-//! its queries may hold values, like the history. Every widget query must classify as one
-//! read statement in the connection's dialect (`safety::classify`) before it is stored,
-//! and again each time it runs (`board_query`). Saves are optimistic: a save based on an
-//! older `updated_at` gets [`BoardSaveOutcome::Changed`] and writes nothing.
+//! its queries may hold values, like the history (they are stored in clear, like SQL tab
+//! text and saved queries). Every widget query must classify as one read statement in the
+//! connection's dialect (`safety::classify`) before it is stored, when it is loaded (what
+//! is on disk is not trusted) and each time it runs (`board_query`). Saves are optimistic:
+//! a save based on an older `updated_at` gets [`BoardSaveOutcome::Changed`] and writes
+//! nothing.
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
 use crate::driver::Dialect;
@@ -282,30 +284,47 @@ pub fn validate(board: &Board, dialect: Dialect) -> AppResult<()> {
     Ok(())
 }
 
-/// The number of widgets of a stored document, read leniently (0 when unreadable) so
-/// one bad row never hides the list.
-fn widget_count(json: &str) -> u32 {
-    serde_json::from_str::<serde_json::Value>(json)
-        .ok()
-        .and_then(|v| v.get("widgets")?.as_array().map(|a| a.len() as u32))
-        .unwrap_or(0)
+/// A board's stored JSON, in bytes. Far above what a valid board takes (50 widgets of at
+/// most 64 KiB of SQL each), so only a pathological save is refused, and a row over it on
+/// disk is never loaded.
+pub const MAX_BOARD_JSON_BYTES: usize = 8 * 1024 * 1024;
+
+/// What is on disk is not trusted: a stored board that is oversized, unreadable or no
+/// longer valid is reported as `Invalid` and never reaches the interface.
+fn stored_invalid(why: impl std::fmt::Display) -> AppError {
+    invalid(format!("the saved board is invalid: {why}"))
 }
 
-/// The boards of a connection, sorted by name without regard to case.
+/// The boards of a connection, sorted by name without regard to case. The JSON is not
+/// loaded: SQLite counts the widgets (0 for an oversized or unreadable row, which is
+/// still listed so that it can be deleted).
 pub fn list(store: &ConnectionStore, connection_id: &str) -> AppResult<Vec<BoardSummary>> {
     let mut out = store.with_conn(|conn| {
         let mut stmt = conn
-            .prepare("SELECT id, name, json, updated_at FROM boards WHERE connection_id = ?1")
+            .prepare(
+                "SELECT id, substr(CAST(name AS TEXT), 1, ?2),
+                     CASE WHEN length(CAST(json AS BLOB)) <= ?3 AND json_valid(json)
+                          THEN coalesce(json_array_length(json, '$.widgets'), 0) ELSE 0 END,
+                     CAST(updated_at AS INTEGER)
+                 FROM boards WHERE connection_id = ?1 AND typeof(id) = 'text'",
+            )
             .map_err(db_err)?;
         let rows = stmt
-            .query_map(params![connection_id], |r| {
-                Ok(BoardSummary {
-                    id: r.get(0)?,
-                    name: r.get(1)?,
-                    widget_count: widget_count(&r.get::<_, String>(2)?),
-                    updated_at: r.get(3)?,
-                })
-            })
+            .query_map(
+                params![
+                    connection_id,
+                    MAX_NAME_CHARS as i64,
+                    MAX_BOARD_JSON_BYTES as i64
+                ],
+                |r| {
+                    Ok(BoardSummary {
+                        id: r.get(0)?,
+                        name: r.get(1)?,
+                        widget_count: u32::try_from(r.get::<_, i64>(2)?).unwrap_or(u32::MAX),
+                        updated_at: r.get(3)?,
+                    })
+                },
+            )
             .map_err(db_err)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(db_err)
     })?;
@@ -313,12 +332,16 @@ pub fn list(store: &ConnectionStore, connection_id: &str) -> AppResult<Vec<Board
     Ok(out)
 }
 
-/// Reads a stored board; its columns (id, connection, name, time) win over the JSON.
+/// Reads a stored board, not validated yet (see [`checked`]); its columns (id, connection,
+/// name, time) win over the JSON. A row over [`MAX_BOARD_JSON_BYTES`] is not loaded.
 fn read(conn: &Connection, board_id: &str) -> AppResult<Option<Board>> {
-    let row: Option<(String, String, String, i64)> = conn
+    let row: Option<(String, String, Option<String>, i64)> = conn
         .query_row(
-            "SELECT connection_id, name, json, updated_at FROM boards WHERE id = ?1",
-            params![board_id],
+            "SELECT connection_id, name,
+                 CASE WHEN length(CAST(json AS BLOB)) <= ?2 THEN json END,
+                 CAST(updated_at AS INTEGER)
+             FROM boards WHERE id = ?1",
+            params![board_id, MAX_BOARD_JSON_BYTES as i64],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()
@@ -326,7 +349,13 @@ fn read(conn: &Connection, board_id: &str) -> AppResult<Option<Board>> {
     let Some((connection_id, name, json, updated_at)) = row else {
         return Ok(None);
     };
-    let mut board: Board = serde_json::from_str(&json).map_err(db_err)?;
+    let Some(json) = json else {
+        return Err(stored_invalid(format!(
+            "it is larger than {} MiB",
+            MAX_BOARD_JSON_BYTES / (1024 * 1024)
+        )));
+    };
+    let mut board: Board = serde_json::from_str(&json).map_err(stored_invalid)?;
     board.id = board_id.to_string();
     board.connection_id = connection_id;
     board.name = name;
@@ -334,21 +363,39 @@ fn read(conn: &Connection, board_id: &str) -> AppResult<Option<Board>> {
     Ok(Some(board))
 }
 
+/// `board` as loaded, once it passes the same validation as a save in `dialect`.
+fn checked(board: Board, dialect: Dialect) -> AppResult<Board> {
+    validate(&board, dialect).map_err(|e| stored_invalid(e.message))?;
+    Ok(board)
+}
+
 fn board_not_found(id: &str) -> AppError {
     AppError::new(ErrorKind::NotFound, format!("board {id} not found"))
 }
 
+/// A stored board, validated in the dialect of its connection (gone → `NotFound`,
+/// MongoDB → `Invalid`) like a save: an invalid one is `Invalid` and is never run.
 pub fn get(store: &ConnectionStore, board_id: &str) -> AppResult<Board> {
-    store.with_conn(|conn| read(conn, board_id)?.ok_or_else(|| board_not_found(board_id)))
+    let board =
+        store.with_conn(|conn| read(conn, board_id)?.ok_or_else(|| board_not_found(board_id)))?;
+    let dialect = store
+        .get(&board.connection_id)?
+        .kind
+        .dialect()
+        .ok_or_else(|| invalid(NO_SQL_BOARDS))?;
+    checked(board, dialect)
 }
 
-/// Validates `board` in `dialect` (the name is trimmed first), then, in one transaction:
+/// Validates `board` in `dialect` (the name is trimmed first), then, in one write
+/// transaction taken up front (`BEGIN IMMEDIATE`: a save from another process waits, then
+/// sees the new `updated_at`):
 /// - an empty `id` creates the board with a new id; an id that is not stored is
 ///   `NotFound` (deleted elsewhere: never brought back), one stored for another
 ///   connection is `Invalid`;
-/// - a stored version with another `updated_at` is returned as `Changed`, and nothing is
-///   written;
+/// - a stored version with another `updated_at` is returned as `Changed` (validated like
+///   [`get`]), and nothing is written;
 /// - a name used by another board of the connection is `Invalid`;
+/// - a board whose JSON is over [`MAX_BOARD_JSON_BYTES`] is `Invalid`;
 /// - otherwise the board is written with a new `updated_at` (now, and always later than
 ///   the stored one) and returned as `Saved`.
 pub fn save(
@@ -359,7 +406,8 @@ pub fn save(
     board.name = board.name.trim().to_string();
     validate(&board, dialect)?;
     store.with_conn(|conn| {
-        let tx = conn.unchecked_transaction().map_err(db_err)?;
+        let tx =
+            Transaction::new_unchecked(conn, TransactionBehavior::Immediate).map_err(db_err)?;
         let connection_exists: bool = tx
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM connections WHERE id = ?1)",
@@ -393,7 +441,7 @@ pub fn save(
             }
             if stored_at != board.updated_at {
                 let stored = read(&tx, &board.id)?.ok_or_else(|| board_not_found(&board.id))?;
-                return Ok(BoardSaveOutcome::Changed(stored));
+                return Ok(BoardSaveOutcome::Changed(checked(stored, dialect)?));
             }
             updated_at = updated_at.max(stored_at.saturating_add(1));
         }
@@ -413,6 +461,12 @@ pub fn save(
         }
         board.updated_at = updated_at;
         let json = serde_json::to_string(&board).map_err(db_err)?;
+        if json.len() > MAX_BOARD_JSON_BYTES {
+            return Err(invalid(format!(
+                "the board is larger than {} MiB",
+                MAX_BOARD_JSON_BYTES / (1024 * 1024)
+            )));
+        }
         tx.execute(
             "INSERT INTO boards(id, connection_id, name, json, updated_at)
              VALUES(?1, ?2, ?3, ?4, ?5)

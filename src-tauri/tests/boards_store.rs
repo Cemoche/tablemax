@@ -1,20 +1,22 @@
-//! Metrics boards in `app.db` (`boards.rs`): migration, CRUD, optimistic saves, deletion
-//! with the connection, validation in the connection's dialect through the manager.
+//! Metrics boards in `app.db` (`boards.rs`): migration, CRUD, optimistic saves (also from
+//! two processes), deletion with the connection (atomic, orphans removed at open), stored
+//! boards checked when loaded, validation in the connection's dialect through the manager.
 //! No database server needed: connections are only saved, never opened.
 
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Barrier};
 
 use tablemax_lib::boards::{
-    self, BOARD_VERSION, Board, BoardSaveOutcome, NO_SQL_BOARDS, NOT_A_READ, Widget, WidgetKind,
-    WidgetLayout, WidgetOptions,
+    self, BOARD_VERSION, Board, BoardSaveOutcome, MAX_BOARD_JSON_BYTES, NO_SQL_BOARDS, NOT_A_READ,
+    Widget, WidgetKind, WidgetLayout, WidgetOptions,
 };
 use tablemax_lib::driver::tls::SslConfig;
 use tablemax_lib::driver::{Dialect, DriverKind};
 use tablemax_lib::error::{AppResult, ErrorKind};
-use tablemax_lib::history;
+use tablemax_lib::history::{self, NewHistoryEntry};
 use tablemax_lib::manager::SessionManager;
 use tablemax_lib::secrets::MemorySecretStore;
+use tablemax_lib::session_state;
 use tablemax_lib::ssh::config::SshConfigFile;
 use tablemax_lib::ssh::known_hosts::KnownHosts;
 use tablemax_lib::store::{
@@ -125,7 +127,6 @@ fn migration_adds_boards_and_keeps_rows() {
     }
     let store = ConnectionStore::open(&path).unwrap();
     assert_eq!(user_version(&path), SCHEMA_VERSION);
-    assert_eq!(SCHEMA_VERSION, 3);
     let has_boards: bool = store
         .with_conn(|c| {
             Ok(c.query_row(
@@ -352,6 +353,238 @@ fn connection_delete_removes_its_boards() {
         .unwrap();
     assert_eq!(rows, 0);
     assert_eq!(boards::get(&store, &kept.id).unwrap(), kept);
+}
+
+/// Runs `sql` on the store's file as a hand edit (or another build) would.
+fn edit(store: &ConnectionStore, sql: &str, value: &str) {
+    store
+        .with_conn(|c| {
+            c.execute(sql, [value]).unwrap();
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn connection_delete_is_atomic() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = store_with(&dir, &["c1", "c2"]);
+    let board = saved(boards::save(
+        &store,
+        new_board("c1", "Main"),
+        Dialect::Postgres,
+    ));
+    history::record(
+        &store,
+        NewHistoryEntry {
+            connection_id: "c1".into(),
+            sql: "select 'c1 text'".into(),
+            executed_at: 1,
+            elapsed_ms: None,
+            rows: None,
+            error: None,
+        },
+    )
+    .unwrap();
+    let session = r#"{"version":1,"activeWorkspaceIndex":0,"workspaces":[
+        {"connectionId":"c1","tabs":[{"kind":"query","sql":"select 'c1 tab'"}]},
+        {"connectionId":"c2","tabs":[]}]}"#;
+    session_state::save_session(&store, session).unwrap();
+
+    // The history refuses to go: nothing goes.
+    store
+        .with_conn(|c| {
+            c.execute_batch(
+                "CREATE TRIGGER tmx_board_block BEFORE DELETE ON query_history
+                 BEGIN SELECT RAISE(ABORT, 'blocked'); END",
+            )
+            .unwrap();
+            Ok(())
+        })
+        .unwrap();
+    let e = store.delete("c1").unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Io, "{}", e.message);
+    assert_eq!(store.get("c1").unwrap().id, "c1");
+    assert_eq!(boards::get(&store, &board.id).unwrap(), board);
+    assert_eq!(
+        session_state::load_session(&store).unwrap().as_deref(),
+        Some(session)
+    );
+    assert_eq!(history::list(&store, "c1", None, 10).unwrap().len(), 1);
+
+    // The retry deletes everything of c1, and only of c1.
+    store
+        .with_conn(|c| {
+            c.execute_batch("DROP TRIGGER tmx_board_block").unwrap();
+            Ok(())
+        })
+        .unwrap();
+    store.delete("c1").unwrap();
+    assert_eq!(store.get("c1").unwrap_err().kind, ErrorKind::NotFound);
+    assert_eq!(
+        boards::get(&store, &board.id).unwrap_err().kind,
+        ErrorKind::NotFound
+    );
+    assert!(history::list(&store, "c1", None, 10).unwrap().is_empty());
+    let left = session_state::load_session(&store).unwrap().unwrap();
+    assert!(!left.contains("c1"), "{left}");
+    assert!(left.contains("c2"), "{left}");
+    assert_eq!(store.get("c2").unwrap().id, "c2");
+}
+
+#[test]
+fn orphan_boards_are_deleted_at_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = store_with(&dir, &["c1", "c2"]);
+    let gone = saved(boards::save(
+        &store,
+        new_board("c1", "Main"),
+        Dialect::Postgres,
+    ));
+    let kept = saved(boards::save(
+        &store,
+        new_board("c2", "Main"),
+        Dialect::Postgres,
+    ));
+    // An older build deletes the connection and leaves its boards behind.
+    edit(&store, "DELETE FROM connections WHERE id = ?1", "c1");
+    drop(store);
+    let store = ConnectionStore::open(&dir.path().join("app.db")).unwrap();
+    let left: i64 = store
+        .with_conn(|c| {
+            Ok(c.query_row(
+                "SELECT count(*) FROM boards WHERE id = ?1",
+                [&gone.id],
+                |r| r.get(0),
+            )
+            .unwrap())
+        })
+        .unwrap();
+    assert_eq!(left, 0);
+    assert_eq!(boards::get(&store, &kept.id).unwrap(), kept);
+}
+
+#[test]
+fn stored_boards_are_checked_on_load() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = store_with(&dir, &["c1"]);
+    let board = saved(boards::save(
+        &store,
+        new_board("c1", "Main"),
+        Dialect::Postgres,
+    ));
+    let listed = |count: u32| {
+        let list = boards::list(&store, "c1").unwrap();
+        assert_eq!(list.len(), 1, "still listed, so it can be deleted");
+        assert_eq!(list[0].widget_count, count);
+    };
+    let refused = |expected: &str| {
+        let e = boards::get(&store, &board.id).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Invalid, "{}", e.message);
+        assert!(e.message.starts_with(expected), "{}", e.message);
+    };
+
+    // A write put in by hand is not loaded, nor handed back by a stale save.
+    edit(
+        &store,
+        "UPDATE boards SET json = json_replace(json, '$.widgets[0].sql', ?1)",
+        "DELETE FROM tmx_board_1",
+    );
+    refused(&format!(
+        "the saved board is invalid: widget \"Rows\": {NOT_A_READ}"
+    ));
+    listed(1);
+    let stale = Board {
+        updated_at: board.updated_at - 1,
+        ..board.clone()
+    };
+    let e = boards::save(&store, stale, Dialect::Postgres).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Invalid, "{}", e.message);
+
+    // Unreadable, then oversized.
+    edit(&store, "UPDATE boards SET json = ?1", "{not json");
+    refused("the saved board is invalid: ");
+    listed(0);
+    edit(
+        &store,
+        "UPDATE boards SET json = ?1",
+        &format!("[{}]", " ".repeat(MAX_BOARD_JSON_BYTES)),
+    );
+    refused("the saved board is invalid: it is larger than 8 MiB");
+    listed(0);
+
+    // A valid board whose connection became MongoDB is not loaded either.
+    let fine = saved(boards::save(
+        &store,
+        new_board("c1", "Fine"),
+        Dialect::Postgres,
+    ));
+    store
+        .upsert(&connection("c1", DriverKind::MongoDb))
+        .unwrap();
+    let e = boards::get(&store, &fine.id).unwrap_err();
+    assert_eq!(e.message, NO_SQL_BOARDS);
+
+    // Deleting still works.
+    boards::delete(&store, &board.id).unwrap();
+    boards::delete(&store, &fine.id).unwrap();
+    assert!(boards::list(&store, "c1").unwrap().is_empty());
+}
+
+/// Two app processes on the same `app.db` save the same version at the same time: one
+/// saves, the other gets `Changed` with what the first wrote, never an error.
+#[test]
+fn concurrent_saves_from_two_processes_conflict_cleanly() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = store_with(&dir, &["c1"]);
+    let b = ConnectionStore::open(&dir.path().join("app.db")).unwrap();
+    let mut base = saved(boards::save(&a, new_board("c1", "Main"), Dialect::Postgres));
+    for round in 0..10 {
+        let barrier = Barrier::new(2);
+        let outcomes: Vec<BoardSaveOutcome> = std::thread::scope(|s| {
+            let handles: Vec<_> = [&a, &b]
+                .into_iter()
+                .enumerate()
+                .map(|(i, store)| {
+                    let draft = Board {
+                        name: format!("Round {round} by {i}"),
+                        ..base.clone()
+                    };
+                    let barrier = &barrier;
+                    s.spawn(move || {
+                        barrier.wait();
+                        boards::save(store, draft, Dialect::Postgres)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join()
+                        .unwrap()
+                        .unwrap_or_else(|e| panic!("round {round}: {:?} {}", e.kind, e.message))
+                })
+                .collect()
+        });
+        let won: Vec<&Board> = outcomes
+            .iter()
+            .filter_map(|o| match o {
+                BoardSaveOutcome::Saved(b) => Some(b),
+                BoardSaveOutcome::Changed(_) => None,
+            })
+            .collect();
+        let lost: Vec<&Board> = outcomes
+            .iter()
+            .filter_map(|o| match o {
+                BoardSaveOutcome::Changed(b) => Some(b),
+                BoardSaveOutcome::Saved(_) => None,
+            })
+            .collect();
+        assert_eq!((won.len(), lost.len()), (1, 1), "round {round}");
+        assert_eq!(lost[0], won[0], "round {round}");
+        base = won[0].clone();
+    }
+    assert_eq!(boards::get(&b, &base.id).unwrap(), base);
 }
 
 // ---- through the SessionManager ----
