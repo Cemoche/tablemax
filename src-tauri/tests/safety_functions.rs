@@ -245,9 +245,9 @@ async fn pg_sequence_lock_and_setting_calls_need_confirmation_on_prod() {
 
 /// Volatile built-in functions reviewed as having no side effect worth a confirmation
 /// (the rule: `src/safety/side_effects.rs`), from the function catalogs of PostgreSQL 12
-/// to 19 and of the development branch. A volatile function that is neither here nor
-/// classified as a write fails the test below: a new PostgreSQL version in the matrix
-/// asks for a review of what it adds.
+/// to 19 and of the development branch, and from a live PostgreSQL 16. A volatile
+/// function that is neither here nor classified as a write fails the test below: a new
+/// PostgreSQL version in the matrix asks for a review of what it adds.
 const PG_REVIEWED_HARMLESS: &[&str] = &[
     // Not callable from a query: trigger functions, access method and TABLESAMPLE handlers.
     "RI_FKey_cascade_del",
@@ -275,6 +275,13 @@ const PG_REVIEWED_HARMLESS: &[&str] = &[
     "tsvector_update_trigger",
     "tsvector_update_trigger_column",
     "unique_key_recheck",
+    // Same, created by initdb rather than listed in pg_proc.dat: the snowball dictionary
+    // support functions and the PL/pgSQL handlers.
+    "dsnowball_init",
+    "dsnowball_lexize",
+    "plpgsql_call_handler",
+    "plpgsql_inline_handler",
+    "plpgsql_validator",
     // A new value at each call (clocks, random numbers, identifiers), nothing stored.
     // `pg_nextoid` uses up an OID, as `txid_current` (stable for the engine) uses up a
     // transaction id.

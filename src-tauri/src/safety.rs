@@ -372,12 +372,18 @@ fn writes_or_locks(dialect: Dialect, toks: &[Tok]) -> bool {
 /// string quotes too: no query has a string right before a `(`).
 ///
 /// Fails closed where the name cannot be compared:
-/// - PostgreSQL `U&"…"(…)`: its Unicode escapes are not decoded;
-/// - MySQL / MariaDB names with a non-ASCII character: their name lookup follows a
-///   collation, which can take an accented letter for the plain one.
+/// - PostgreSQL `U&"…"(…)`, with or without `UESCAPE`: its Unicode escapes are not
+///   decoded;
+/// - MySQL / MariaDB names with a non-ASCII character: both servers look loadable
+///   functions up through an accent-insensitive collation (`sql_udf.cc`). Native
+///   functions are not (`gét_lock` does not exist on MySQL 8.4 and MariaDB 11.4).
 ///
 /// Forms without a `(`: MariaDB `NEXT VALUE FOR seq` and `seq.nextval`, and the names
 /// in [`side_effects::bare`] (SQLite table-valued functions are tables too).
+///
+/// `SHOW` and `EXPLAIN` are checked like queries: MySQL and MariaDB evaluate the
+/// condition of `SHOW … WHERE`, and run the subquery of a derived table to explain
+/// the query around it (`EXPLAIN SELECT * FROM (SELECT GET_LOCK(…)) t` takes the lock).
 fn calls_side_effect_function(dialect: Dialect, toks: &[Tok]) -> bool {
     let name_at = |i: usize| match toks.get(i)? {
         Tok::Word(w) => Some(w.as_str()),
