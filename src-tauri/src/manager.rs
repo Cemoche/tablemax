@@ -2720,6 +2720,9 @@ mod tests {
             let n = self.0.fetch_add(1, Ordering::SeqCst) + 1;
             // A fetch is never instant: a concurrent request gets to run meanwhile.
             tokio::task::yield_now().await;
+            if schema == Some("fail") && n == 1 {
+                return Err(AppError::new(ErrorKind::Query, "stub failure"));
+            }
             Ok(Catalog {
                 schema: Some(format!("{}#{n}", schema.unwrap_or("-"))),
                 tables: vec![],
@@ -2856,6 +2859,31 @@ mod tests {
         );
         assert_eq!(a.unwrap().schema.as_deref(), Some("a#4"));
         assert_eq!(b.unwrap().schema.as_deref(), Some("a#5"));
+    }
+
+    #[tokio::test]
+    async fn a_failed_or_dropped_catalog_fetch_releases_its_key() {
+        let fx = fixture();
+        let calls = insert_catalog_workspace(&fx, "w1");
+        // The first fetch fails: the miss waiting for it fetches for itself.
+        let (a, b) = tokio::join!(
+            fx.mgr.catalog("w1", Some("fail"), false),
+            fx.mgr.catalog("w1", Some("fail"), false)
+        );
+        assert_eq!(a.unwrap_err().kind, ErrorKind::Query);
+        assert_eq!(b.unwrap().schema.as_deref(), Some("fail#2"));
+        // A fetch dropped halfway (its caller went away) lets the waiting one fetch.
+        let waiting = fx.mgr.catalog("w1", Some("x"), false);
+        tokio::pin!(waiting);
+        let dropped = fx.mgr.catalog("w1", Some("x"), false);
+        tokio::select! {
+            biased;
+            _ = dropped => unreachable!("still fetching"),
+            _ = &mut waiting => unreachable!("waits for the other fetch"),
+            () = std::future::ready(()) => {}
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 3, "the dropped fetch had started");
+        assert_eq!(waiting.await.unwrap().schema.as_deref(), Some("x#4"));
     }
 
     #[tokio::test(start_paused = true)]
