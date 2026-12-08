@@ -49,7 +49,8 @@ const FROM_MYSQL: Record<string, SslMode> = {
 const bracket = (host: string) => (host.includes(":") && !host.startsWith("[") ? `[${host}]` : host);
 
 function sshParam(ssh: SshSettings): string {
-  return `${ssh.user ? `${ssh.user}@` : ""}${bracket(ssh.host)}${ssh.port !== null ? `:${ssh.port}` : ""}`;
+  // The user is percent-encoded so a ":" in it is not read back as a password separator.
+  return `${ssh.user ? `${encodeURIComponent(ssh.user)}@` : ""}${bracket(ssh.host)}${ssh.port !== null ? `:${ssh.port}` : ""}`;
 }
 
 /** The URL of a connection; it never contains a password. */
@@ -62,9 +63,11 @@ export function toConnectionUrl(cfg: ConnectionConfig): string {
   const user = cfg.user ? `${encodeURIComponent(cfg.user)}@` : "";
   const db = cfg.database ? `/${encodeURIComponent(cfg.database)}` : "";
   const params: string[] = [];
+  // verify-ca is not offered for MySQL/MariaDB: a legacy config exports what it is connected with.
+  const mode = cfg.ssl.mode === "verifyCa" && (cfg.kind === "mySql" || cfg.kind === "mariaDb") ? "verifyFull" : cfg.ssl.mode;
   // Omitted only for prefer on a local host or tunnel, where parsing restores it.
-  if (!(cfg.ssl.mode === "prefer" && defaultSslMode(cfg.host, cfg.ssh !== null) === "prefer")) {
-    params.push(`sslmode=${LIBPQ[cfg.ssl.mode]}`);
+  if (!(mode === "prefer" && defaultSslMode(cfg.host, cfg.ssh !== null) === "prefer")) {
+    params.push(`sslmode=${LIBPQ[mode]}`);
   }
   if (cfg.ssh) {
     params.push(`ssh=${encodeURIComponent(sshParam(cfg.ssh))}`);
@@ -85,6 +88,7 @@ function parseSsh(value: string, warnings: string[]): SshSettings | null {
     user = user.slice(0, user.indexOf(":")) || null;
     warnings.push(strings.url.sshPasswordIgnored);
   }
+  if (user) user = decode(user) || null;
   return {
     host,
     port: m[3] ? Number(m[3]) : null,
@@ -151,6 +155,7 @@ export function parseConnectionUrl(input: string): {
     if (key === "sslmode" || key === "ssl-mode") {
       const found = key === "sslmode" ? FROM_LIBPQ[value.toLowerCase()] : FROM_MYSQL[value.toUpperCase()];
       if (found) mode = found;
+      else if (key === "sslmode" && value.toLowerCase() === "allow") warnings.push(strings.url.sslAllowUnsupported);
       else warnings.push(strings.url.invalidSslMode(value));
     } else if (key === "ssh") {
       ssh = parseSsh(value, warnings);
@@ -160,6 +165,7 @@ export function parseConnectionUrl(input: string): {
       else warnings.push(strings.url.invalidSshAuth(value));
     } else warnings.push(strings.url.unknownParam(key));
   }
+  if (!ssh && sshAuth) warnings.push(strings.url.sshAuthWithoutSsh);
   if (ssh && sshAuth) {
     ssh = { ...ssh, auth: sshAuth, secretMode: sshAuth === "agent" ? "none" : "keyring" };
   }

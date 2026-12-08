@@ -46,6 +46,8 @@ export const strings = {
     unknownParam: (name: string) => `unknown parameter "${name}"`,
     invalidSslMode: (value: string) => `invalid sslmode "${value}"`,
     invalidSshAuth: (value: string) => `invalid ssh-auth "${value}"`,
+    sslAllowUnsupported: 'sslmode "allow" is not supported; the default mode is used',
+    sshAuthWithoutSsh: "ssh-auth was ignored: the URL has no ssh parameter",
     sshPasswordIgnored: "ssh password in the URL was ignored",
     mongoTlsConflict: (option: string) => `tls=false conflicts with ${option}`,
     mongoRefused: (names: string[]) => `MongoDB options not supported: ${names.join(", ")}`,
