@@ -1,4 +1,5 @@
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
+import { useModalFocus } from "../../lib/useModalFocus";
 
 interface Props {
   title: string;
@@ -12,9 +13,14 @@ interface Props {
    * that is itself the guard of a deliberate key press (Discard's shortcut, #90).
    */
   initialFocus?: "cancel" | "confirm";
+  /** Where the focus goes on close when the element that had it is gone (a closed palette's field). */
+  fallbackFocus?: () => Element | null | undefined;
 }
 
-/** A modal asking to confirm a destructive action; Escape cancels (not its repeats), Cancel has the focus by default. */
+/**
+ * A modal asking to confirm a destructive action; Escape cancels (not its repeats), Cancel has
+ * the focus by default, Tab stays inside and the focus goes back to the opener on close.
+ */
 export function ConfirmDialog({
   title,
   message,
@@ -23,7 +29,10 @@ export function ConfirmDialog({
   onConfirm,
   onCancel,
   initialFocus = "cancel",
+  fallbackFocus,
 }: Props) {
+  const ref = useRef<HTMLDivElement>(null);
+  useModalFocus(ref, fallbackFocus);
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
@@ -38,6 +47,7 @@ export function ConfirmDialog({
   return (
     <div className="fixed inset-0 z-30 flex items-center justify-center bg-bg/70">
       <div
+        ref={ref}
         role="dialog"
         aria-modal="true"
         aria-label={title}

@@ -1,5 +1,6 @@
 import { Check } from "lucide-react";
 import { type KeyboardEvent, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { menuItems, moveMenuFocus } from "../../lib/menuFocus";
 import { ariaShortcut, formatShortcut } from "../../lib/platform";
 import { type MenuCloseReason, restoreFocusOnClose } from "../sidebar/ContextMenu";
 
@@ -47,7 +48,7 @@ interface Props {
 /**
  * The grid's popover menu (Glide has none): focus on the first entry, arrows (wrapping),
  * Home / End, Escape, Tab or a press outside close it; it stays inside the window and gives
- * the focus back to what had it (the grid) after Escape or an entry.
+ * the focus back to what had it (the grid) after Escape, Tab or an entry.
  */
 export function GridContextMenu({ x, y, label, items, onClose }: Props) {
   const ref = useRef<HTMLDivElement>(null);
@@ -98,14 +99,8 @@ export function GridContextMenu({ x, y, label, items, onClose }: Props) {
   }, []);
 
   const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
-    const els = [...(ref.current?.querySelectorAll<HTMLElement>(ENTRIES) ?? [])];
-    const i = els.indexOf(document.activeElement as HTMLElement);
-    if (e.key === "ArrowDown") els[(i + 1) % els.length]?.focus();
-    else if (e.key === "ArrowUp") els[(i - 1 + els.length) % els.length]?.focus();
-    else if (e.key === "Home") els[0]?.focus();
-    else if (e.key === "End") els[els.length - 1]?.focus();
-    else if (e.key === "Tab") close("tab");
-    else return;
+    if (e.key === "Tab") close("tab");
+    else if (!moveMenuFocus(e, menuItems(ref.current))) return;
     e.preventDefault();
   };
 

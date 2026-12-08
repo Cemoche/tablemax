@@ -145,7 +145,8 @@ export function HistoryPanel({ workspace }: { workspace: Workspace }) {
         <button
           type="button"
           onClick={() => setConfirmClear(true)}
-          disabled={!entries || entries.length === 0}
+          // Off only when there is no history at all: an empty search result still has some.
+          disabled={!entries || (entries.length === 0 && !query)}
           className="rounded-md border border-pill-border bg-btn px-2 py-0.5 text-sm text-danger-text outline-none hover:bg-seg-sel disabled:opacity-40 focus-visible:focus-ring"
         >
           {H.clear}
