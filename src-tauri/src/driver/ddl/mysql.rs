@@ -2,17 +2,31 @@
 //! statement commits on its own), so a commit is exactly one `ALTER TABLE` carrying every
 //! clause: a single statement fails or succeeds as a whole. `MODIFY` / `CHANGE` replace the
 //! whole column definition, so they restate it from `information_schema.COLUMNS` read at
-//! commit time ([`MyColumnDef`]): an attribute left out would be lost.
+//! commit time ([`MyColumnDef`]): an attribute left out would be lost, so a column with an
+//! attribute the generator cannot restate is refused instead.
+//!
+//! Text written into the statement: identifiers through `sql::quote_ident`, comments and
+//! literal defaults through `sql::quote_literal` with the session's mode, and the typed type
+//! and default (validated by `ddl::fragment` as one expression) spliced **verbatim**: never
+//! trimmed or rewritten between validation and SQL, since `int --\u{A0}` (two minus signs
+//! for MySQL) would become a `-- ` comment once trimmed. [`plan`] checks the result with
+//! the driver's own statement splitter (`has_multiple_statements`) as a last guard.
+//!
+//! Atomicity: InnoDB applies an `ALTER TABLE` atomically from MySQL 8.0 / MariaDB 10.6, and
+//! a failing `ALTER` leaves the table as it was on older servers too (the copy is dropped).
+//! Non-transactional engines (MyISAM, Aria) give no crash guarantee: a server crash in the
+//! middle of the copy can leave a partial result, as with any other client.
 
 use super::{AlterOp, ColumnDefault, ColumnPatch, DdlNote, DdlPlan, NewColumn, NewIndex};
 use crate::driver::meta::TableInfo;
+use crate::driver::mysql::{Modes, has_multiple_statements};
 use crate::driver::sql::{qualified, quote_ident, quote_literal};
 use crate::driver::{Dialect, ObjectRef};
 use crate::error::{AppError, AppResult, ErrorKind};
 
 /// What the MySQL / MariaDB generator needs beyond `TableInfo`, read by
-/// `Session::ddl_context` on the commit's own connection. `Default` is a stock server
-/// (backslash escapes and strict mode on), never the other way round: see `backslash_escapes`.
+/// `Session::ddl_context`. `Default` is a stock server (backslash escapes and strict mode
+/// on), for tests: `ddl_context` never falls back to it (see `backslash_escapes`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct MyContext {
     /// The server is MariaDB (from `server_version()`): JSON columns are `longtext` with a
@@ -21,10 +35,18 @@ pub struct MyContext {
     /// `(major, minor, patch)` of `server_version()` (`8.4.3`, `11.4.4-MariaDB-…`): a rename
     /// alone is `RENAME COLUMN` from MySQL 8.0.0 / MariaDB 10.5.2, else `CHANGE COLUMN`.
     pub version: (u32, u32, u32),
-    /// The session's sql_mode lacks `NO_BACKSLASH_ESCAPES`: `\` is an escape in string
-    /// literals, so `sql::quote_literal` doubles it. `true` by default; `false` only from the
-    /// sql_mode read on the commit's own connection (a stock server quoting with `false`
-    /// lets `x\'` close the literal early: an injection).
+    /// The sql_mode of the connection that runs the `ALTER` lacks `NO_BACKSLASH_ESCAPES`:
+    /// `\` is an escape in string literals, so `sql::quote_literal` doubles it. A wrong value
+    /// either changes a restated default (`\` doubled where it is plain) or lets `x\'` close
+    /// a literal early (an injection), so `ddl_context` / `apply_ddl` (Task 9) MUST:
+    /// - read the sql_mode under the same connection lock that runs the `ALTER`, or read it
+    ///   again there and refuse when it differs from the one the plan was written for;
+    /// - refuse when the modes are unknown (`modes_unknown` in `driver/mysql.rs`): never
+    ///   fall back to `true` or `false`;
+    /// - refuse MariaDB's `MSSQL` sql_mode, where `[…]` quotes an identifier: a type `int[`
+    ///   and a comment `']; DROP …'` would read as one identifier, then a second statement;
+    /// - pass the `ALTER` through the driver's `refusal()` guard (non-UTF-8 client character
+    ///   set → ASCII only, dollar quotes, more than one statement) before sending it.
     pub backslash_escapes: bool,
     /// The session's sql_mode has `STRICT_TRANS_TABLES` or `STRICT_ALL_TABLES`; without it a
     /// type or nullability change may truncate values silently (note `NotStrictSqlMode`).
@@ -52,34 +74,42 @@ impl Default for MyContext {
 pub struct MyColumnDef {
     /// `COLUMN_NAME`.
     pub name: String,
-    /// `COLUMN_TYPE` as is: length, `unsigned`, `zerofill`, enum values (`int(10) unsigned`).
+    /// `COLUMN_TYPE` as is: length, `unsigned`, `zerofill`, enum values (`int(10) unsigned`),
+    /// MariaDB's `/*M!100301 COMPRESSED*/` when the server writes it there.
     pub column_type: String,
     /// `IS_NULLABLE = 'YES'`.
     pub nullable: bool,
-    /// `COLUMN_DEFAULT`, raw; `None` without a default, and for the implicit `DEFAULT NULL`
-    /// of a nullable column (a `MODIFY` that says nothing restates it).
+    /// The default from `COLUMN_DEFAULT`; `None` without a default, and for the implicit
+    /// `DEFAULT NULL` of a nullable column (a `MODIFY` that says nothing restates it).
     ///
     /// A literal (`default_is_expression == false`) is the value itself, unquoted and
-    /// unescaped: `a\b` for the string a\b, `0` for MySQL's number 0, `b'101'` for a BIT
-    /// default and `0x616263` for a BINARY / VARBINARY one when the server reports them in
-    /// that form. The generator quotes it with `sql::quote_literal(Dialect::MySql, raw,
-    /// ctx.backslash_escapes)`, the session's real mode (the `b'…'` of a BIT column and the
-    /// `0x…` of a binary one are restated as reported). Never the catalog's pre-escaped text:
-    /// `ColumnInfo.default` (`normalize_default` in `driver/mysql.rs` always doubles `\`) and
-    /// MariaDB's quoted `COLUMN_DEFAULT` (`'a\\b'`) are unquoted first, else `\` would be
-    /// doubled under `NO_BACKSLASH_ESCAPES` and the default would change. Proved by
-    /// `literals_follow_backslash_escapes` here and Task 9's `backslashes_under_both_sql_modes`,
-    /// each with an existing default containing `\`.
+    /// unescaped (`a\b` for the string a\b), and is **always** quoted, with
+    /// `sql::quote_literal(Dialect::MySql, raw, ctx.backslash_escapes)`: the session's real
+    /// mode. Never the catalog's pre-escaped text: `ColumnInfo.default` (`normalize_default`
+    /// always doubles `\`) or MariaDB's quoted `COLUMN_DEFAULT` (`'a\\b'`), which
+    /// [`unquote_mariadb_default`] reads; else `\` would be doubled under
+    /// `NO_BACKSLASH_ESCAPES` and the default would change. Proved by
+    /// `literals_follow_backslash_escapes` here and Task 9's `backslashes_under_both_sql_modes`.
     ///
-    /// An expression (`default_is_expression`) is its SQL text as the server must parse it
-    /// again: `uuid()`, `CURRENT_TIMESTAMP(3)`, MariaDB's `current_timestamp()`, `0`, and
-    /// `NULL` for MariaDB's explicit `DEFAULT NULL`.
+    /// An expression (`default_is_expression`) is SQL the server parses again, restated
+    /// verbatim: `uuid()`, `CURRENT_TIMESTAMP(3)`, MariaDB's `current_timestamp()`, `NULL`
+    /// for MariaDB's explicit `DEFAULT NULL`, and every form a server reports without quotes:
+    /// MySQL's BIT default `b'101'`, MariaDB's numbers (`0`, `-1.5`), a hex `0x…` if a server
+    /// reports one. A literal never goes there: MariaDB's `'0x41'` default on a VARBINARY is
+    /// the 4-character text, and restated bare it would become the single byte `A`.
+    ///
+    /// Task 9, per server: MariaDB `COLUMN_DEFAULT` SQL NULL → `None`; `NULL` → `NULL`
+    /// expression; a quoted literal → [`unquote_mariadb_default`] (literal); anything else →
+    /// expression. MySQL SQL NULL → `None`; `EXTRA` with `DEFAULT_GENERATED` → expression
+    /// (with MySQL's `\'` inside expressions read back to `'`); a BIT column's `b'…'` →
+    /// expression; anything else → literal, raw (a number is then restated `'0'`, the form of
+    /// MySQL's own `SHOW CREATE TABLE`).
     pub default: Option<String>,
-    /// The default is an expression (`EXTRA` has `DEFAULT_GENERATED` on MySQL; on MariaDB,
-    /// any default that is not a quoted string): restated `DEFAULT (expr)`, except the
+    /// `default` is an expression (see `default`): restated `DEFAULT (expr)`, except the
     /// `CURRENT_TIMESTAMP` family, `NULL`, numbers, `b'…'` and `0x…`, restated bare.
     pub default_is_expression: bool,
-    /// The `ON UPDATE` expression of `EXTRA` (`CURRENT_TIMESTAMP(3)`), restated as is.
+    /// The `ON UPDATE` expression of `EXTRA` (`CURRENT_TIMESTAMP(3)`): restated as is when it
+    /// is of the `CURRENT_TIMESTAMP` family, else the `MODIFY` is refused.
     pub on_update: Option<String>,
     /// `EXTRA` has `auto_increment`.
     pub auto_increment: bool,
@@ -94,11 +124,21 @@ pub struct MyColumnDef {
     /// A generated column (`VIRTUAL` / `STORED GENERATED`, `GENERATION_EXPRESSION`): its
     /// definition cannot be restated yet, so `MODIFY` is refused (rename and drop allowed).
     pub generated: bool,
-    /// `SRS_ID` of a spatial column (MySQL ≥ 8.0): `MODIFY` refused, like `generated`.
+    /// The spatial reference of a geometry column: MySQL ≥ 8.0's `SRS_ID`, MariaDB's
+    /// `REF_SYSTEM_ID` (`information_schema.GEOMETRY_COLUMNS.SRID`, or the column's
+    /// `SHOW CREATE TABLE` line). `MODIFY` refused, like `generated`.
     pub srid: Option<u32>,
-    /// MariaDB JSON column (a `longtext` with `CHECK (json_valid(col))`): the check is
-    /// restated by a `MODIFY`.
+    /// MariaDB JSON column: a `longtext` with a **column-level** `CHECK (json_valid(col))`
+    /// (`information_schema.CHECK_CONSTRAINTS`, `LEVEL = 'Column'`, the column's name as
+    /// constraint name); the check is restated by a `MODIFY`. A table-level check on the
+    /// same expression does not count (a `MODIFY` keeps it): leave this `false` then.
     pub json_check: bool,
+    /// An attribute that a `MODIFY` / `CHANGE` would drop because the generator cannot
+    /// restate it yet, named for the refusal (`"a CHECK constraint"`): a MariaDB column-level
+    /// `CHECK` other than the JSON one (`a int CHECK (a > 0)`), `COLUMN_FORMAT`, `STORAGE`,
+    /// a `COMPRESSED` that `COLUMN_TYPE` does not show. `MODIFY` / `CHANGE` are refused, like
+    /// `generated`; a rename alone (`RENAME COLUMN`) and a drop are allowed.
+    pub unsupported_attribute: Option<String>,
 }
 
 const MY: Dialect = Dialect::MySql;
@@ -106,11 +146,12 @@ const MY: Dialect = Dialect::MySql;
 /// Between two clauses of the `ALTER TABLE`.
 const CLAUSE_SEPARATOR: &str = ",\n  ";
 
-/// Types with a character set and a collation.
-const TEXT_TYPES: [&str; 9] = [
+/// Types with a character set and a collation (`long` too, see [`is_text`]).
+const TEXT_TYPES: [&str; 10] = [
     "char",
     "character",
     "varchar",
+    "varcharacter",
     "tinytext",
     "text",
     "mediumtext",
@@ -119,22 +160,14 @@ const TEXT_TYPES: [&str; 9] = [
     "set",
 ];
 
-/// Types whose literal default the server may report as `0x…`.
-const BINARY_TYPES: [&str; 6] = [
-    "binary",
-    "varbinary",
-    "tinyblob",
-    "blob",
-    "mediumblob",
-    "longblob",
-];
-
 /// The one `ALTER TABLE` that applies `ops` (already validated) to `info`. Its clauses come
 /// in this order whatever the order of `ops`: `DROP INDEX`, `DROP COLUMN`, `CHANGE` /
 /// `MODIFY` / `RENAME COLUMN` (existing indexes and columns in table order), `ADD COLUMN`,
 /// `ADD [UNIQUE] INDEX` (in the order of `ops`), `RENAME TO` the same database. Not
 /// transactional; notes `NotStrictSqlMode` (a type or nullability changes while the
 /// sql_mode is not strict) and `IndexesAffected` (indexes holding a dropped column).
+/// `Invalid` when the statement would not read as exactly one statement (a last guard:
+/// validated fragments and quoted texts never get there).
 pub fn plan(info: &TableInfo, ctx: &MyContext, ops: &[AlterOp]) -> AppResult<DdlPlan> {
     if ops.is_empty() {
         return Err(AppError::new(ErrorKind::Invalid, "nothing to change"));
@@ -226,12 +259,19 @@ pub fn plan(info: &TableInfo, ctx: &MyContext, ops: &[AlterOp]) -> AppResult<Ddl
         .chain(add_indexes)
         .chain(rename_table)
         .collect();
+    let statement = format!(
+        "ALTER TABLE {} {}",
+        qualified(MY, &info.object),
+        clauses.join(CLAUSE_SEPARATOR)
+    );
+    if !reads_as_one_statement(&statement, ctx) {
+        return Err(AppError::new(
+            ErrorKind::Invalid,
+            "the ALTER TABLE would not read as one statement",
+        ));
+    }
     Ok(DdlPlan {
-        statements: vec![format!(
-            "ALTER TABLE {} {}",
-            qualified(MY, &info.object),
-            clauses.join(CLAUSE_SEPARATOR)
-        )],
+        statements: vec![statement],
         transactional: false,
         notes,
         rebuild: false,
@@ -245,16 +285,19 @@ pub fn plan(info: &TableInfo, ctx: &MyContext, ops: &[AlterOp]) -> AppResult<Ddl
 ///
 /// - `CHARACTER SET` / `COLLATE` of `def` only while the type stays textual (`char`,
 ///   `varchar`, `*text`, `enum`, `set`), and not when a typed type names its own.
-/// - The default: a typed one as typed; an existing literal quoted with the session's mode
-///   (`ctx.backslash_escapes`); an existing expression in parentheses, except the
+/// - The default: a typed one verbatim; an existing literal always quoted with the session's
+///   mode (`ctx.backslash_escapes`); an existing expression in parentheses, except the
 ///   `CURRENT_TIMESTAMP` family, `NULL`, numbers and bit / hex literals.
+/// - The typed type verbatim, as validated (never trimmed).
 /// - MariaDB JSON (`json_check`): `longtext` and `CHECK (json_valid(col))` under the final
 ///   name, unless another type than `json` is typed.
 ///
-/// `Invalid` for a generated column or one with an SRID (step 1 cannot restate them), and
-/// under `NO_BACKSLASH_ESCAPES` when catalog text restated as is (the type, an expression
-/// default, `ON UPDATE`) holds a `\`: the server writes it doubled whatever the mode, so the
-/// type or the default would change.
+/// `Invalid` for a generated column, one with an SRID, an `unsupported_attribute` or an
+/// `ON UPDATE` outside the `CURRENT_TIMESTAMP` family (step 1 cannot restate them); when a
+/// restated literal default or comment holds a NUL character; and under
+/// `NO_BACKSLASH_ESCAPES` when catalog text restated as is (the type, an expression default,
+/// `ON UPDATE`) holds a `\`: the server writes it doubled whatever the mode, so the type or
+/// the default would change.
 pub fn column_definition(
     def: &MyColumnDef,
     patch: &ColumnPatch,
@@ -272,7 +315,40 @@ pub fn column_definition(
             def.name
         )));
     }
-    let typed = patch.type_name.as_deref().map(str::trim);
+    if let Some(attribute) = &def.unsupported_attribute {
+        return Err(invalid(format!(
+            "column {} has {attribute} and cannot be modified yet",
+            def.name
+        )));
+    }
+    if def
+        .on_update
+        .as_deref()
+        .is_some_and(|e| !is_current_timestamp(e))
+    {
+        return Err(invalid(format!(
+            "column {} has an ON UPDATE clause that cannot be restated yet",
+            def.name
+        )));
+    }
+    let restated_literal = def
+        .default
+        .as_deref()
+        .filter(|_| patch.default.is_none() && !def.default_is_expression);
+    let restated_comment = patch.comment.is_none().then_some(def.comment.as_str());
+    if [restated_literal, restated_comment]
+        .into_iter()
+        .flatten()
+        .any(|t| t.contains('\0'))
+    {
+        return Err(invalid(format!(
+            "column {} has a NUL character in its default or comment, which cannot be \
+             restated yet",
+            def.name
+        )));
+    }
+    // Spliced verbatim, as validated: trimming could turn `int --\u{A0}` into a comment.
+    let typed = patch.type_name.as_deref();
     let json = def.json_check && typed.is_none_or(|t| t.eq_ignore_ascii_case("json"));
     let old_type = if def.json_check {
         "longtext"
@@ -348,7 +424,7 @@ pub fn column_definition(
 /// The definition of a column to add: `<type> {NULL | NOT NULL} [DEFAULT …] [COMMENT '…']`,
 /// type and default as typed, the comment quoted with the session's mode.
 pub fn new_column_definition(col: &NewColumn, ctx: &MyContext) -> String {
-    let mut out = col.type_name.trim().to_string();
+    let mut out = col.type_name.clone();
     push_nullability(&mut out, col.nullable);
     if let Some(default) = typed_default(&col.default) {
         out.push(' ');
@@ -356,6 +432,43 @@ pub fn new_column_definition(col: &NewColumn, ctx: &MyContext) -> String {
     }
     push_comment(&mut out, col.comment.as_deref().unwrap_or(""), ctx);
     out
+}
+
+/// The value of the string literal MariaDB writes in `information_schema.COLUMNS.
+/// COLUMN_DEFAULT` (`'it''s'`, `'a\\b'`), for a literal [`MyColumnDef::default`]; `None`
+/// when `raw` is not exactly one such literal (a number, the word `NULL`, a function call,
+/// an introducer `_utf8mb4'x'`…), which is then an expression. Read the way the server reads
+/// it back with backslash escapes on: `''` and `\'` are `'`, `\"` is `"`, `\\` is `\`, `\0`
+/// NUL, `\n`, `\r`, `\t`, `\b` (backspace), `\Z` (Ctrl+Z); `\%` and `\_` keep their
+/// backslash; any other `\x` is `x`. The quoted `'NULL'` is the 4-letter text, not
+/// `DEFAULT NULL` (written `NULL`, unquoted), and SQL NULL (no default) never gets here.
+pub fn unquote_mariadb_default(raw: &str) -> Option<String> {
+    let mut chars = raw.strip_prefix('\'')?.chars();
+    let mut out = String::new();
+    loop {
+        match chars.next()? {
+            '\'' => match chars.next() {
+                None => return Some(out),
+                Some('\'') => out.push('\''),
+                // Text after the closing quote: not one literal.
+                Some(_) => return None,
+            },
+            '\\' => match chars.next()? {
+                '0' => out.push('\0'),
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                'b' => out.push('\u{8}'),
+                'Z' => out.push('\u{1a}'),
+                e @ ('%' | '_') => {
+                    out.push('\\');
+                    out.push(e);
+                }
+                e => out.push(e),
+            },
+            c => out.push(c),
+        }
+    }
 }
 
 /// `RENAME COLUMN` for a rename alone on a server that has it (the definition is not
@@ -388,7 +501,12 @@ fn has_rename_column(ctx: &MyContext) -> bool {
 }
 
 fn add_index(index: &NewIndex) -> String {
-    let columns: Vec<String> = index.columns.iter().map(String::as_str).map(ident).collect();
+    let columns: Vec<String> = index
+        .columns
+        .iter()
+        .map(String::as_str)
+        .map(ident)
+        .collect();
     format!(
         "ADD {}INDEX {} ({})",
         if index.unique { "UNIQUE " } else { "" },
@@ -397,39 +515,30 @@ fn add_index(index: &NewIndex) -> String {
     )
 }
 
-/// A typed default, written as typed (checked as one expression before).
+/// A typed default, verbatim (validated as one expression before: never trimmed).
 fn typed_default(default: &ColumnDefault) -> Option<String> {
     match default {
         ColumnDefault::None => None,
         ColumnDefault::Null => Some("DEFAULT NULL".into()),
-        ColumnDefault::Expression(e) => Some(format!("DEFAULT {}", e.trim())),
+        ColumnDefault::Expression(e) => Some(format!("DEFAULT {e}")),
     }
 }
 
-/// The existing default of `def` (see [`MyColumnDef::default`]).
+/// The existing default of `def` (see [`MyColumnDef::default`]): an expression verbatim
+/// (bare or in parentheses), a literal always quoted with the session's mode.
 fn restated_default(def: &MyColumnDef, ctx: &MyContext) -> Option<String> {
     let raw = def.default.as_deref()?;
-    let sql = if def.default_is_expression {
-        let e = raw.trim();
-        if e.eq_ignore_ascii_case("NULL")
-            || is_current_timestamp(e)
-            || is_number(e)
-            || is_bit_literal(e)
-            || is_hex_literal(e)
-        {
-            e.to_string()
-        } else {
-            format!("({e})")
-        }
+    let sql = if !def.default_is_expression {
+        quote_literal(MY, raw, ctx.backslash_escapes)
+    } else if raw.eq_ignore_ascii_case("NULL")
+        || is_current_timestamp(raw)
+        || is_number(raw)
+        || is_bit_literal(raw)
+        || is_hex_literal(raw)
+    {
+        raw.to_string()
     } else {
-        let base = base_type(&def.column_type);
-        if (base == "bit" && is_bit_literal(raw))
-            || (BINARY_TYPES.contains(&base.as_str()) && is_hex_literal(raw))
-        {
-            raw.to_string()
-        } else {
-            quote_literal(MY, raw, ctx.backslash_escapes)
-        }
+        format!("({raw})")
     };
     Some(format!("DEFAULT {sql}"))
 }
@@ -465,6 +574,19 @@ fn same_name(a: &str, b: &str) -> bool {
     a.to_lowercase() == b.to_lowercase()
 }
 
+/// `sql` reads as one statement for the driver's splitter (the check of its `refusal()`
+/// guard), with the session's backslash mode, with and without `ANSI_QUOTES`.
+fn reads_as_one_statement(sql: &str, ctx: &MyContext) -> bool {
+    let base = if ctx.backslash_escapes {
+        ""
+    } else {
+        "NO_BACKSLASH_ESCAPES"
+    };
+    [base.to_string(), format!("{base},ANSI_QUOTES")]
+        .iter()
+        .all(|mode| !has_multiple_statements(sql, Modes::from_sql_mode(mode)))
+}
+
 fn change_error(index: usize, message: String) -> AppError {
     AppError::new(ErrorKind::Invalid, format!("change {index}: {message}"))
 }
@@ -476,15 +598,21 @@ fn invalid(message: String) -> AppError {
 /// The first word of a type, lowercased: `varchar` of `varchar(255)`, `int` of
 /// `int(10) unsigned`.
 fn base_type(ty: &str) -> String {
-    ty.trim_start()
+    ty.trim_start_matches(|c: char| c.is_ascii_whitespace())
         .chars()
         .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
         .collect::<String>()
         .to_ascii_lowercase()
 }
 
+/// A text type: [`TEXT_TYPES`], or `long` / `long varchar` (MEDIUMTEXT), not `long varbinary`.
 fn is_text(ty: &str) -> bool {
-    TEXT_TYPES.contains(&base_type(ty).as_str())
+    match base_type(ty).as_str() {
+        "long" => top_level_words(ty, true)
+            .get(1)
+            .is_none_or(|w| w != "varbinary"),
+        base => TEXT_TYPES.contains(&base),
+    }
 }
 
 /// A typed type that sets its own character set or collation (`varchar(20) CHARACTER SET
@@ -546,15 +674,15 @@ fn top_level_words(ty: &str, backslash_escapes: bool) -> Vec<String> {
 /// `now(…)` (MariaDB's `current_timestamp()` included): restated bare, as the server
 /// requires for a `TIMESTAMP` / `DATETIME` default and its `ON UPDATE`.
 fn is_current_timestamp(expr: &str) -> bool {
-    let e = expr.trim().to_ascii_lowercase();
+    let e = expr.to_ascii_lowercase();
     let (name, args) = match e.split_once('(') {
         Some((name, rest)) => match rest.strip_suffix(')') {
-            Some(args) => (name.trim_end(), Some(args)),
+            Some(args) => (name, Some(args)),
             None => return false,
         },
         None => (e.as_str(), None),
     };
-    if !args.is_none_or(|a| a.trim().chars().all(|c| c.is_ascii_digit())) {
+    if !args.is_none_or(|a| a.chars().all(|c| c.is_ascii_digit())) {
         return false;
     }
     match name {
@@ -987,6 +1115,7 @@ mod tests {
             generated: false,
             srid: None,
             json_check: false,
+            unsupported_attribute: None,
         };
         assert_eq!(
             column_definition(&all, &ColumnPatch::default(), &ctx).unwrap(),
@@ -1215,11 +1344,22 @@ mod tests {
             "set('a','b')",
             // Words inside quoted values are values, not attributes.
             "enum('collate','binary')",
+            // MEDIUMTEXT and VARCHAR synonyms.
+            "long",
+            "long varchar",
+            "varcharacter(20)",
         ] {
             assert_eq!(clause(&ctx, &v, retype(ty)), kept(ty), "{ty}");
         }
         // To a type without a character set: dropped.
-        for ty in ["int", "varbinary(10)", "blob", "json", "datetime"] {
+        for ty in [
+            "int",
+            "varbinary(10)",
+            "blob",
+            "json",
+            "datetime",
+            "long varbinary",
+        ] {
             assert_eq!(clause(&ctx, &v, retype(ty)), alone(ty), "{ty}");
         }
         // A typed type naming its own character set or collation keeps it alone.
@@ -1776,55 +1916,378 @@ mod tests {
     }
 
     #[test]
-    fn bit_and_binary_literal_defaults_are_restated_as_reported() {
-        let ctx = my84();
+    fn literal_defaults_are_always_quoted() {
         let lit = |name: &str, ty: &str, raw: &str| MyColumnDef {
             default: Some(raw.into()),
             ..col(name, ty)
         };
-        for (def, expected) in [
-            (
-                lit("flags", "bit(3)", "b'101'"),
-                "MODIFY COLUMN `flags` bit(3) NULL DEFAULT b'101' COMMENT 'k'",
-            ),
-            (
-                lit("raw", "varbinary(8)", "0x616263"),
-                "MODIFY COLUMN `raw` varbinary(8) NULL DEFAULT 0x616263 COMMENT 'k'",
-            ),
-            (
-                lit("fixed", "binary(2)", "0x6100"),
-                "MODIFY COLUMN `fixed` binary(2) NULL DEFAULT 0x6100 COMMENT 'k'",
-            ),
-            // On a text column the same characters are a string.
-            (
-                lit("t1", "varchar(8)", "b'101'"),
-                "MODIFY COLUMN `t1` varchar(8) NULL DEFAULT 'b''101''' COMMENT 'k'",
-            ),
-            (
-                lit("t2", "varchar(8)", "0x41"),
-                "MODIFY COLUMN `t2` varchar(8) NULL DEFAULT '0x41' COMMENT 'k'",
-            ),
-            // MySQL reports a number raw: quoted, as its own SHOW CREATE TABLE writes it.
-            (
-                lit("n", "int", "-3"),
-                "MODIFY COLUMN `n` int NULL DEFAULT '-3' COMMENT 'k'",
-            ),
-            // The string 'NULL' is not the NULL default.
-            (
-                lit("s", "varchar(8)", "NULL"),
-                "MODIFY COLUMN `s` varchar(8) NULL DEFAULT 'NULL' COMMENT 'k'",
-            ),
-            (
-                lit("blank", "varchar(8)", ""),
-                "MODIFY COLUMN `blank` varchar(8) NULL DEFAULT '' COMMENT 'k'",
-            ),
-        ] {
-            assert_eq!(clause(&ctx, &def, comment("k")), expected);
+        let bare = |name: &str, ty: &str, raw: &str| MyColumnDef {
+            default_is_expression: true,
+            ..lit(name, ty, raw)
+        };
+        for ctx in [my84(), maria114()] {
+            for (def, expected) in [
+                // A literal that looks like a hex or bit literal is text: MariaDB's '0x41'
+                // default on a VARBINARY is 4 characters, not the byte `A`.
+                (
+                    lit("raw", "varbinary(8)", "0x41"),
+                    "MODIFY COLUMN `raw` varbinary(8) NULL DEFAULT '0x41' COMMENT 'k'",
+                ),
+                (
+                    lit("flags", "bit(3)", "b'101'"),
+                    "MODIFY COLUMN `flags` bit(3) NULL DEFAULT 'b''101''' COMMENT 'k'",
+                ),
+                // MySQL reports a number raw: quoted, as its own SHOW CREATE TABLE writes it.
+                (
+                    lit("n", "int", "-3"),
+                    "MODIFY COLUMN `n` int NULL DEFAULT '-3' COMMENT 'k'",
+                ),
+                // The text 'NULL' is not the NULL default.
+                (
+                    lit("s", "varchar(8)", "NULL"),
+                    "MODIFY COLUMN `s` varchar(8) NULL DEFAULT 'NULL' COMMENT 'k'",
+                ),
+                (
+                    lit("blank", "varchar(8)", ""),
+                    "MODIFY COLUMN `blank` varchar(8) NULL DEFAULT '' COMMENT 'k'",
+                ),
+                // What a server reports bare is an expression (Task 9 marks it so).
+                (
+                    bare("flags", "bit(3)", "b'101'"),
+                    "MODIFY COLUMN `flags` bit(3) NULL DEFAULT b'101' COMMENT 'k'",
+                ),
+                (
+                    bare("raw", "varbinary(8)", "0x616263"),
+                    "MODIFY COLUMN `raw` varbinary(8) NULL DEFAULT 0x616263 COMMENT 'k'",
+                ),
+            ] {
+                assert_eq!(clause(&ctx, &def, comment("k")), expected);
+            }
         }
+        // MariaDB 11.4: the catalog's quoted '0x41' on a VARBINARY, read back, stays text.
+        let raw = unquote_mariadb_default("'0x41'").unwrap();
+        assert_eq!(
+            clause(
+                &maria114(),
+                &lit("raw", "varbinary(8)", raw.as_str()),
+                nullable(false)
+            ),
+            "MODIFY COLUMN `raw` varbinary(8) NOT NULL DEFAULT '0x41'"
+        );
         // A BIT column turned into an int keeps its value: b'101' is 5.
         assert_eq!(
-            clause(&ctx, &lit("flags", "bit(3)", "b'101'"), retype("int")),
+            clause(&my84(), &bare("flags", "bit(3)", "b'101'"), retype("int")),
             "MODIFY COLUMN `flags` int NULL DEFAULT b'101'"
+        );
+    }
+
+    #[test]
+    fn unquote_mariadb_default_reads_the_catalog_text() {
+        for (raw, value) in [
+            ("'abc'", "abc"),
+            ("''", ""),
+            ("'it''s'", "it's"),
+            (r"'it\'s'", "it's"),
+            (r#"'say \"hi\"'"#, r#"say "hi""#),
+            (r"'a\\b'", r"a\b"),
+            (r"'\0\n\r\t\b\Z'", "\0\n\r\t\u{8}\u{1a}"),
+            (r"'100\%\_'", r"100\%\_"),
+            (r"'\q'", "q"),
+            ("'NULL'", "NULL"),
+            ("'0x41'", "0x41"),
+        ] {
+            assert_eq!(
+                unquote_mariadb_default(raw).as_deref(),
+                Some(value),
+                "{raw}"
+            );
+        }
+        // Not exactly one quoted literal: an expression (or no default at all).
+        for raw in [
+            "NULL",
+            "0",
+            "-1.5",
+            "current_timestamp()",
+            "uuid()",
+            "_utf8mb4'x'",
+            "'a' 'b'",
+            "'a'b",
+            "'abc",
+            r"'a\'",
+            "",
+        ] {
+            assert_eq!(unquote_mariadb_default(raw), None, "{raw}");
+        }
+        // Read back, then quoted for the session: the value survives both modes.
+        let path = MyColumnDef {
+            default: unquote_mariadb_default(r"'C:\\temp'"),
+            ..col("path", "varchar(64)")
+        };
+        assert_eq!(
+            clause(&maria114(), &path, comment("k")),
+            r"MODIFY COLUMN `path` varchar(64) NULL DEFAULT 'C:\\temp' COMMENT 'k'"
+        );
+        let no_escapes = MyContext {
+            backslash_escapes: false,
+            ..maria114()
+        };
+        assert_eq!(
+            clause(&no_escapes, &path, comment("k")),
+            r"MODIFY COLUMN `path` varchar(64) NULL DEFAULT 'C:\temp' COMMENT 'k'"
+        );
+    }
+
+    /// `sql` reads as one statement for the driver's splitter, in the given mode.
+    fn one_statement(sql: &str, backslash_escapes: bool) -> bool {
+        let mode = if backslash_escapes {
+            ""
+        } else {
+            "NO_BACKSLASH_ESCAPES"
+        };
+        !has_multiple_statements(sql, Modes::from_sql_mode(mode))
+    }
+
+    #[test]
+    fn typed_fragments_are_spliced_verbatim() {
+        // `--` before U+00A0 is two minus signs for MySQL and for the fragment check (ASCII
+        // spaces only). Trimmed, it would become a `-- ` comment hiding the rest of the
+        // definition, and the comment's newline would then start a second statement.
+        let nbsp_type = "int --\u{A0}";
+        let nbsp_default = "0 --\u{A0}";
+        let attack = "\n; DROP TABLE x; -- ";
+        let a = MyColumnDef {
+            nullable: false,
+            comment: attack.into(),
+            ..col("a", "int")
+        };
+        let info = table("db", "t", vec![]);
+        for server in [my84(), maria114()] {
+            for stock in [true, false] {
+                let ctx = with(
+                    &MyContext {
+                        backslash_escapes: stock,
+                        ..server.clone()
+                    },
+                    vec![a.clone()],
+                );
+                let modify = sql(&info, &ctx, &[alter("a", retype(nbsp_type))]);
+                assert_eq!(
+                    modify,
+                    "ALTER TABLE `db`.`t` MODIFY COLUMN `a` int --\u{A0} NOT NULL \
+                     COMMENT '\n; DROP TABLE x; -- '"
+                );
+                let change = sql(
+                    &info,
+                    &ctx,
+                    &[alter(
+                        "a",
+                        ColumnPatch {
+                            name: Some("b".into()),
+                            default: Some(expr(nbsp_default)),
+                            ..ColumnPatch::default()
+                        },
+                    )],
+                );
+                assert_eq!(
+                    change,
+                    "ALTER TABLE `db`.`t` CHANGE COLUMN `a` `b` int NOT NULL DEFAULT 0 --\u{A0} \
+                     COMMENT '\n; DROP TABLE x; -- '"
+                );
+                let add = sql(
+                    &info,
+                    &ctx,
+                    &[AlterOp::AddColumn {
+                        column: new_column("c", nbsp_type, true, expr(nbsp_default), Some(attack)),
+                    }],
+                );
+                assert_eq!(
+                    add,
+                    "ALTER TABLE `db`.`t` ADD COLUMN `c` int --\u{A0} NULL DEFAULT 0 --\u{A0} \
+                     COMMENT '\n; DROP TABLE x; -- '"
+                );
+                for statement in [&modify, &change, &add] {
+                    assert!(one_statement(statement, stock), "{statement:?}");
+                }
+                // What trimming would have written: two statements.
+                assert!(!one_statement(
+                    "ALTER TABLE `db`.`t` MODIFY COLUMN `a` int -- NOT NULL \
+                     COMMENT '\n; DROP TABLE x; -- '",
+                    stock
+                ));
+            }
+        }
+        // Spaces around a fragment stay too (the fragment check refuses them first).
+        assert_eq!(
+            new_column_definition(&new_column("d", " int ", true, expr(" 1 "), None), &my84()),
+            " int  NULL DEFAULT  1 "
+        );
+    }
+
+    #[test]
+    fn comment_with_a_newline_stays_one_statement() {
+        let info = table("db", "t", vec![]);
+        for server in [my84(), maria114()] {
+            for stock in [true, false] {
+                let ctx = with(
+                    &MyContext {
+                        backslash_escapes: stock,
+                        ..server.clone()
+                    },
+                    vec![col("a", "int")],
+                );
+                for text in [
+                    "\n; DROP TABLE x; -- ",
+                    "\\\n'; DROP TABLE x; -- ",
+                    "\r\n# x\n; DROP TABLE x",
+                ] {
+                    let quoted = quote_literal(Dialect::MySql, text, stock);
+                    for statement in [
+                        sql(&info, &ctx, &[alter("a", comment(text))]),
+                        sql(
+                            &info,
+                            &ctx,
+                            &[AlterOp::AddColumn {
+                                column: new_column(
+                                    "b",
+                                    "int",
+                                    true,
+                                    ColumnDefault::None,
+                                    Some(text),
+                                ),
+                            }],
+                        ),
+                    ] {
+                        assert!(one_statement(&statement, stock), "{statement:?}");
+                        assert!(
+                            statement.ends_with(&format!("COMMENT {quoted}")),
+                            "{statement:?}"
+                        );
+                    }
+                }
+                assert_eq!(
+                    sql(&info, &ctx, &[alter("a", comment("\n; DROP TABLE x; -- "))]),
+                    "ALTER TABLE `db`.`t` MODIFY COLUMN `a` int NULL COMMENT '\n; DROP TABLE x; -- '"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_statement_that_would_split_is_refused() {
+        // Fragments reach the generator validated (Task 2); unvalidated, the last guard
+        // still refuses a second statement.
+        let info = table("db", "t", vec![]);
+        let ctx = with(
+            &my84(),
+            vec![MyColumnDef {
+                comment: "\n; DROP TABLE x; -- ".into(),
+                ..col("a", "int")
+            }],
+        );
+        for ops in [
+            vec![alter("a", retype("int; DROP TABLE x"))],
+            vec![alter("a", default_to(expr("0 -- ")))],
+            vec![AlterOp::AddColumn {
+                column: new_column(
+                    "b",
+                    "int # x",
+                    true,
+                    ColumnDefault::None,
+                    Some("\n; DROP TABLE x"),
+                ),
+            }],
+        ] {
+            assert_eq!(
+                refused(&info, &ctx, &ops),
+                "the ALTER TABLE would not read as one statement"
+            );
+        }
+    }
+
+    #[test]
+    fn attributes_that_cannot_be_restated_are_refused() {
+        let info = table("db", "t", vec![]);
+        let checked = MyColumnDef {
+            unsupported_attribute: Some("a CHECK constraint".into()),
+            ..col("a", "int")
+        };
+        let spatial = MyColumnDef {
+            nullable: false,
+            srid: Some(4326),
+            ..col("g", "geometry")
+        };
+        let odd_update = MyColumnDef {
+            on_update: Some("now() + interval 1 second".into()),
+            ..col("u", "datetime")
+        };
+        let nul = MyColumnDef {
+            default: Some("a\0b".into()),
+            ..col("n", "varchar(8)")
+        };
+        // MariaDB 11.4: a column-level CHECK and REF_SYSTEM_ID would be dropped by a MODIFY.
+        let maria = with(
+            &maria114(),
+            vec![checked.clone(), spatial, odd_update, nul.clone()],
+        );
+        let check_refused = "change 0: column a has a CHECK constraint and cannot be modified yet";
+        for (ops, message) in [
+            (vec![alter("a", comment("k"))], check_refused),
+            (
+                vec![alter(
+                    "a",
+                    ColumnPatch {
+                        name: Some("b".into()),
+                        nullable: Some(false),
+                        ..ColumnPatch::default()
+                    },
+                )],
+                check_refused,
+            ),
+            (
+                vec![alter("g", comment("k"))],
+                "change 0: column g has an SRID and cannot be modified yet",
+            ),
+            (
+                vec![alter("u", comment("k"))],
+                "change 0: column u has an ON UPDATE clause that cannot be restated yet",
+            ),
+            (
+                vec![alter("n", comment("k"))],
+                "change 0: column n has a NUL character in its default or comment, \
+                 which cannot be restated yet",
+            ),
+        ] {
+            assert_eq!(refused(&info, &maria, &ops), message);
+        }
+        // A new default replaces the one with a NUL: allowed.
+        assert_eq!(
+            clause(&maria, &nul, default_to(expr("'ab'"))),
+            "MODIFY COLUMN `n` varchar(8) NULL DEFAULT 'ab'"
+        );
+        // Renamed alone (the definition is not rewritten) or dropped: allowed.
+        assert_eq!(
+            sql(
+                &info,
+                &maria,
+                &[
+                    alter("a", rename("b")),
+                    AlterOp::DropColumn { name: "g".into() }
+                ]
+            ),
+            "ALTER TABLE `db`.`t` DROP COLUMN `g`,\n  RENAME COLUMN `a` TO `b`"
+        );
+        // Without RENAME COLUMN, a rename restates the definition: refused.
+        let old = with(
+            &MyContext {
+                mariadb: true,
+                version: (10, 4, 34),
+                ..MyContext::default()
+            },
+            vec![checked],
+        );
+        assert_eq!(
+            refused(&info, &old, &[alter("a", rename("b"))]),
+            check_refused
         );
     }
 
