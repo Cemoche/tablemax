@@ -1,3 +1,4 @@
+pub mod boards;
 pub mod close_gate;
 pub mod commands;
 pub mod driver;
