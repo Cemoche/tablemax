@@ -1,12 +1,13 @@
-import { act, cleanup, render, screen } from "@testing-library/react";
+import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import * as ipc from "../../lib/ipc";
 import { KEYMAP_ACTIONS, SKIP_IN_EDITOR_ACTIONS, effectiveShortcuts } from "../../lib/keymap";
 import { strings } from "../../lib/strings";
 import type { Capabilities } from "../../lib/types";
+import { useChrome } from "../../stores/chrome";
 import { DEFAULT_SETTINGS, useSettings } from "../../stores/settings";
-import { type Workspace, documentCapabilities, useWorkspaces } from "../../stores/workspaces";
+import { type Workspace, documentCapabilities, sqlCapabilities, useWorkspaces } from "../../stores/workspaces";
 import { SettingsDialog } from "../settings/SettingsDialog";
 import { WorkspaceView } from "./WorkspaceView";
 
@@ -322,4 +323,112 @@ test("with no tab the content is no tabpanel", () => {
   expect(content).toHaveAttribute("data-tab-content");
   expect(content).not.toHaveAttribute("role");
   expect(content).not.toHaveAttribute("aria-labelledby");
+});
+
+// ---- Process list entry points (process list plan, Task 5) ----
+
+/** A connection that lists its server's processes, and the same one without it. */
+const WITH_PROCESSES: Capabilities = { ...sqlCapabilities("postgres"), processes: true };
+const WITHOUT_PROCESSES: Capabilities = { ...sqlCapabilities("postgres"), processes: false };
+const processList = () => screen.queryByRole("dialog", { name: strings.processes.title });
+
+/** The live view of a workspace, the dialog's backend calls answered. */
+function renderForProcesses(over: Partial<Workspace> = {}) {
+  vi.mocked(ipc.sqlSessionOpen).mockReset().mockResolvedValue("s1");
+  vi.mocked(ipc.sqlSessionClose).mockReset().mockResolvedValue(undefined);
+  vi.mocked(ipc.sqlCancel).mockReset().mockResolvedValue(undefined);
+  vi.mocked(ipc.processesList).mockReset().mockResolvedValue({ processes: [], truncated: false });
+  renderLive({ capabilities: WITH_PROCESSES, ...over });
+}
+
+/** Ctrl+. on the window; the event, to see whether the app took it. */
+function pressPeriod(init: KeyboardEventInit = {}): KeyboardEvent {
+  const e = new KeyboardEvent("keydown", { bubbles: true, cancelable: true, ctrlKey: true, code: "Period", key: ".", ...init });
+  act(() => {
+    window.dispatchEvent(e);
+  });
+  return e;
+}
+
+test("shortcut_opens_the_dialog: Ctrl+. shows the workspace's Process List, read on a session of its own", async () => {
+  renderForProcesses();
+  expect(processList()).toBeNull();
+  expect(pressPeriod().defaultPrevented).toBe(true);
+  const dialog = await screen.findByRole("dialog", { name: strings.processes.title });
+  expect(dialog).toHaveAttribute("aria-modal", "true");
+  // The workspace's own connection, named in the dialog.
+  expect(dialog).toHaveAccessibleDescription("PG");
+  await waitFor(() => expect(ipc.sqlSessionOpen).toHaveBeenCalledWith("w1"));
+  // The dialog is modal: the key does nothing more while it is open (no second dialog, no second session).
+  pressPeriod();
+  expect(screen.getAllByRole("dialog")).toHaveLength(1);
+  expect(ipc.sqlSessionOpen).toHaveBeenCalledTimes(1);
+  await userEvent.keyboard("{Escape}");
+  expect(processList()).toBeNull();
+  // A held key opens it once.
+  pressPeriod({ repeat: true });
+  expect(processList()).toBeNull();
+});
+
+test("shortcut_does_nothing_without_the_capability: the key is not bound, and left to the system", () => {
+  for (const over of [
+    { capabilities: WITHOUT_PROCESSES },
+    { dialect: "sqlite" as const, capabilities: sqlCapabilities("sqlite") },
+    { dialect: null, capabilities: documentCapabilities, tabs: [], activeTabId: null, mru: [] },
+  ]) {
+    renderForProcesses(over);
+    expect(pressPeriod().defaultPrevented, JSON.stringify(over.dialect)).toBe(false);
+    expect(processList()).toBeNull();
+    expect(ipc.sqlSessionOpen).not.toHaveBeenCalled();
+  }
+});
+
+test("shortcut_ignored_while_disconnected: nothing on a disconnected or connecting workspace, whose id is a placeholder", () => {
+  for (const status of ["disconnected", "connecting"] as const) {
+    renderForProcesses({ status });
+    expect(pressPeriod().defaultPrevented, status).toBe(false);
+    expect(processList()).toBeNull();
+    expect(ipc.sqlSessionOpen).not.toHaveBeenCalled();
+  }
+});
+
+test("palette_request_opens_the_dialog: the palette's Process List asks through the chrome store", async () => {
+  renderForProcesses();
+  act(() => useChrome.getState().requestProcessList());
+  expect(await screen.findByRole("dialog", { name: strings.processes.title })).toHaveAccessibleDescription("PG");
+  await waitFor(() => expect(ipc.sqlSessionOpen).toHaveBeenCalledWith("w1"));
+  await userEvent.click(screen.getByRole("button", { name: strings.processes.close }));
+  expect(processList()).toBeNull();
+  // A request made before the view mounted opens nothing (a workspace shown later).
+  renderForProcesses();
+  expect(processList()).toBeNull();
+});
+
+test("a Process List request is ignored without the capability or while not connected", () => {
+  for (const over of [{ capabilities: WITHOUT_PROCESSES }, { status: "disconnected" as const }, { status: "connecting" as const }]) {
+    renderForProcesses(over);
+    act(() => useChrome.getState().requestProcessList());
+    expect(processList()).toBeNull();
+    expect(ipc.sqlSessionOpen).not.toHaveBeenCalled();
+  }
+});
+
+test("Ctrl+. does nothing while another modal dialog is open", () => {
+  renderForProcesses();
+  const modal = document.createElement("div");
+  modal.setAttribute("aria-modal", "true");
+  document.body.appendChild(modal);
+  expect(pressPeriod().defaultPrevented).toBe(false);
+  expect(processList()).toBeNull();
+  expect(ipc.sqlSessionOpen).not.toHaveBeenCalled();
+});
+
+test("the Process List shortcut follows the keymap: a custom combination opens it, Ctrl+. no longer does", async () => {
+  renderForProcesses();
+  act(() => useSettings.setState({ settings: { ...DEFAULT_SETTINGS, keymap: { "processes.open": "Mod+Shift+." } } }));
+  expect(pressPeriod().defaultPrevented).toBe(false);
+  expect(processList()).toBeNull();
+  // Shift+. types ">" on a US layout: still the "." key with Shift.
+  expect(pressPeriod({ shiftKey: true, key: ">" }).defaultPrevented).toBe(true);
+  expect(await screen.findByRole("dialog", { name: strings.processes.title })).toBeInTheDocument();
 });
