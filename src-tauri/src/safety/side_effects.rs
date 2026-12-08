@@ -41,9 +41,11 @@
 //!   (`sql/item_create.cc`) and MySQL 8.4's loadable function reference; the function
 //!   and pragma lists of SQLite 3.46. A function added by a later version is a read
 //!   until it is added here.
-//!   Tests fail when a volatile `pg_catalog` function of a tested PostgreSQL server, or
-//!   a `SQLITE_DIRECTONLY` function of the bundled SQLite, is neither listed nor
-//!   reviewed as harmless (`tests/safety_functions.rs`, `tests/safety.rs`).
+//!   Tests fail when a tested PostgreSQL server has a volatile `pg_catalog` function
+//!   that is neither listed nor reviewed as harmless (`tests/safety_functions.rs`), and
+//!   when the bundled SQLite has a `SQLITE_DIRECTONLY` function or a `pragma_…`
+//!   function taking an argument that is not covered (`tests/safety.rs`). MySQL and
+//!   MariaDB have no such catalog to test against.
 //! - Matching is by name only (see `calls_side_effect_function` in `safety.rs`): a user
 //!   function named like a listed one asks for a confirmation too.
 
