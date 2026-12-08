@@ -12,7 +12,7 @@ import { usePendingChanges } from "../../stores/pendingChanges";
 import { useQueryRuns } from "../../stores/queryRuns";
 import { restoreSession, snapshot } from "../../stores/session";
 import { DEFAULT_SETTINGS, useSettings } from "../../stores/settings";
-import { type Tab, type Workspace, useWorkspaces } from "../../stores/workspaces";
+import { type Tab, type Workspace, sqlCapabilities, useWorkspaces } from "../../stores/workspaces";
 import { tableInfo } from "../../test/tableInfo";
 import type { Catalog, ConnectionConfig } from "../../lib/types";
 import { useModalFocus } from "../../lib/useModalFocus";
@@ -589,6 +589,124 @@ test("the palette opening a table already open in the other pane leaves that pan
   expect(current().split?.focused).toBe(1);
   expect(current().activeTabId).toBe("t2");
   expect(right()).toContainElement(document.activeElement as HTMLElement);
+});
+
+// ---- Process list entry points (process list plan, Task 5): the focus goes back to the pane that had it. ----
+
+/** A split workspace whose connection lists its processes: a table on the left, a SQL tab on the right, focused. */
+const processesWs = (over: Partial<Workspace> = {}) =>
+  ws({
+    capabilities: { ...sqlCapabilities("postgres"), processes: true },
+    tabs: [T1, { ...Q1, pane: 1 }],
+    activeTabId: "q1",
+    mru: ["q1", "t1"],
+    split: { direction: "right", ratio: 0.5, focused: 1, otherActiveTabId: "t1" },
+    ...over,
+  });
+const processList = () => screen.queryByRole("dialog", { name: strings.processes.title });
+function mockProcessList() {
+  vi.mocked(ipc.sqlSessionOpen).mockResolvedValue("s1");
+  vi.mocked(ipc.sqlSessionClose).mockResolvedValue(undefined);
+  vi.mocked(ipc.sqlCancel).mockResolvedValue(undefined);
+  vi.mocked(ipc.processesList).mockResolvedValue({ processes: [], truncated: false });
+}
+const ctrlPeriod = () =>
+  new KeyboardEvent("keydown", { key: ".", code: "Period", keyCode: 190, ctrlKey: true, bubbles: true, cancelable: true });
+
+test("process_list_shortcut_in_the_sql_editor: Ctrl+. typed in the focused pane's editor opens the dialog, and closing it gives the caret back", async () => {
+  const user = userEvent.setup();
+  mockProcessList();
+  setup(processesWs());
+  await gridsReady(1);
+  const view = await editor();
+  act(() => view.focus());
+  expect(current().split?.focused).toBe(1);
+  const doc = view.state.doc.toString();
+  const event = ctrlPeriod();
+  act(() => {
+    view.contentDOM.dispatchEvent(event);
+  });
+  // The app took the key; CodeMirror has no binding on it and typed nothing.
+  expect(event.defaultPrevented).toBe(true);
+  expect(view.state.doc.toString()).toBe(doc);
+  const dialog = await screen.findByRole("dialog", { name: strings.processes.title });
+  expect(dialog).toContainElement(document.activeElement as HTMLElement);
+  await waitFor(() => expect(ipc.sqlSessionOpen).toHaveBeenCalledWith("w1"));
+  // The session of the dialog, not one of the SQL tab's.
+  expect(current().tabs.find((t) => t.id === "q1")).toMatchObject({ sqlSessionId: null });
+  await user.keyboard("{Escape}");
+  expect(processList()).toBeNull();
+  expect(view.hasFocus).toBe(true);
+  expect(current().split?.focused).toBe(1);
+  expect(current().activeTabId).toBe("q1");
+});
+
+test("process_list_shortcut_restores_focus_to_the_pane_that_had_it, in either pane, never the other one", async () => {
+  const user = userEvent.setup();
+  mockProcessList();
+  setup(processesWs());
+  await gridsReady(1);
+  // From the left pane (a table tab): its tab gets the focus back.
+  const opener = within(left()).getByRole("tab", { name: "users" });
+  act(() => opener.focus());
+  expect(current().split?.focused).toBe(0);
+  act(() => {
+    opener.dispatchEvent(ctrlPeriod());
+  });
+  await screen.findByRole("dialog", { name: strings.processes.title });
+  await user.click(screen.getByRole("button", { name: strings.processes.close }));
+  expect(processList()).toBeNull();
+  expect(opener).toHaveFocus();
+  expect(current().split?.focused).toBe(0);
+
+  // The store focuses the other pane while the dialog is open: the focus given back follows
+  // it there (guardFocusRestore), it never lands in the pane that is not the focused one.
+  act(() => {
+    opener.dispatchEvent(ctrlPeriod());
+  });
+  await screen.findByRole("dialog", { name: strings.processes.title });
+  act(() => useWorkspaces.getState().focusPane("w1", 1));
+  await user.keyboard("{Escape}");
+  expect(processList()).toBeNull();
+  expect(current().split?.focused).toBe(1);
+  expect(right()).toContainElement(document.activeElement as HTMLElement);
+  expect(left()).not.toContainElement(document.activeElement as HTMLElement);
+});
+
+test("process_list_from_the_palette_restores_focus_to_the_focused_pane: the palette's field is gone, the pane that had the focus takes it", async () => {
+  const user = userEvent.setup();
+  mockProcessList();
+  vi.mocked(ipc.catalogGet).mockResolvedValue({ schema: "public", tables: [] } as Catalog);
+  useWorkspaces.setState({ workspaces: [processesWs()], activeWorkspaceId: "w1", closeRequest: null });
+  render(
+    <>
+      <Live />
+      <CommandPalette onOpenConnection={vi.fn()} onNewConnection={vi.fn()} onShowConnections={vi.fn()} onOpenSqliteFile={vi.fn()} onShowWorkspace={vi.fn()} />
+    </>,
+  );
+  await gridsReady(1);
+  const view = await editor();
+  act(() => view.focus());
+  expect(current().split?.focused).toBe(1);
+  await user.keyboard("{Control>}p{/Control}");
+  await user.type(await screen.findByRole("combobox"), ">process");
+  const option = await waitFor(() => {
+    const o = screen.getAllByRole("option").find((x) => x.getAttribute("data-value") === "action:processes.open");
+    expect(o).toBeDefined();
+    return o as HTMLElement;
+  });
+  await user.click(option);
+  const dialog = await screen.findByRole("dialog", { name: strings.processes.title });
+  expect(screen.queryByRole("dialog", { name: strings.palette.label })).toBeNull();
+  // The palette's own give-back runs after a tick: the dialog keeps the focus.
+  await act(() => new Promise((r) => setTimeout(r, 10)));
+  expect(dialog).toContainElement(document.activeElement as HTMLElement);
+  await user.keyboard("{Escape}");
+  expect(processList()).toBeNull();
+  // Back in the pane that had the focus when the palette opened: its SQL editor, not the body, not the left pane.
+  expect(view.hasFocus).toBe(true);
+  expect(current().split?.focused).toBe(1);
+  expect(current().activeTabId).toBe("q1");
 });
 
 // ---- Review of #407: a tab that changes pane stays mounted. ----
