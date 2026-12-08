@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import viteConfig from "../vite.config.ts";
 
@@ -15,20 +17,20 @@ describe("vite.config.ts dev server watch", () => {
 describe("vite.config.ts woff2-only fonts", () => {
   const config = viteConfig({ command: "build", mode: "production" });
   const plugin = config.plugins.flat().find((p) => p?.name === "tablemax-woff2-only");
-  const css = `@font-face {
-  font-family: 'JetBrains Mono';
-  src: url(./files/jetbrains-mono-latin-400-normal.woff2) format('woff2'), url(./files/jetbrains-mono-latin-400-normal.woff) format('woff');
-}`;
+  const fontsourceCss = "node_modules/@fontsource/jetbrains-mono/latin-400.css";
+  const css = readFileSync(join(import.meta.dirname, "..", fontsourceCss), "utf8");
 
   it("is registered", () => {
     expect(plugin).toBeDefined();
   });
 
-  it("drops the woff source of a fontsource stylesheet and keeps woff2", () => {
-    const out = plugin.transform(css, "/app/node_modules/@fontsource/jetbrains-mono/latin-400.css");
-    expect(out.code).toContain("latin-400-normal.woff2) format('woff2')");
-    expect(out.code).not.toMatch(/\.woff\)/);
-    expect(out.code).not.toContain("format('woff')");
+  it("removes only the woff entries of the real fontsource stylesheet", () => {
+    const out = plugin.transform(css, `/app/${fontsourceCss}`).code;
+    const srcs = (text) => [...text.matchAll(/url\(([^)]*)\)\s*format\((['"])(\w+)\2\)/g)].map((m) => m[3]);
+    expect(srcs(css)).toContain("woff");
+    expect(srcs(out)).toEqual(srcs(css).filter((format) => format !== "woff"));
+    expect(srcs(out)).toContain("woff2");
+    expect(out.replace(/\s+/g, "")).toContain("font-family:'JetBrainsMono'");
   });
 
   it("leaves other stylesheets alone", () => {
