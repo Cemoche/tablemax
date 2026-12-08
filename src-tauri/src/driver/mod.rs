@@ -268,6 +268,26 @@ pub trait Session: SessionBase {
     async fn schema_graph(&self, _schema: Option<&str>) -> AppResult<SchemaGraph> {
         Err(not_supported())
     }
+    /// The structure of a table as it is in the database now, with what the engine's
+    /// generator needs beyond it (`ddl::DialectContext`): read on this connection for each
+    /// structure preview and commit, never from a cache. A read only: it changes nothing.
+    /// `NotFound` when the table is gone. `Invalid` ([`ddl::not_available`]) where the
+    /// driver does not edit structure (the default).
+    async fn ddl_context(&self, _obj: &ObjectRef) -> AppResult<ddl::DdlContext> {
+        Err(ddl::not_available())
+    }
+    /// Runs the statements of `plan`, exactly as written and in order (all or nothing where
+    /// `plan.transactional`), with lock waits bounded by `ddl::ddl_lock_timeout_secs`;
+    /// nothing else runs on the session meanwhile. A statement the server refuses is an
+    /// outcome that is not applied (`failed_index`, the server's error, `committed` = the
+    /// statements that stayed applied). `Err` is kept for what leaves the outcome open or
+    /// stops the commit: `Cancelled` (through `canceller()`; everything rolled back),
+    /// `ConnectionLost` or `Connection` (the statements may or may not have been applied:
+    /// the manager reports it as unknown, never as a failure). `Invalid`
+    /// ([`ddl::not_available`]) where the driver does not edit structure (the default).
+    async fn apply_ddl(&self, _plan: &ddl::DdlPlan) -> AppResult<ddl::StructureOutcome> {
+        Err(ddl::not_available())
+    }
 }
 
 /// A live document session (collections of documents instead of SQL tables).

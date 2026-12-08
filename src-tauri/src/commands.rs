@@ -10,6 +10,7 @@ use tauri::{AppHandle, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 
 use crate::driver::catalog::{Catalog, DbRoutine};
+use crate::driver::ddl::{AlterOp, StructureOutcome, StructurePreview};
 use crate::driver::dml::{ApplyOutcome, RowChange, RowKey};
 use crate::driver::graph::SchemaGraph;
 use crate::driver::meta::TableInfo;
@@ -378,6 +379,39 @@ pub async fn changes_cancel(
     workspace_id: String,
 ) -> AppResult<()> {
     state.changes_cancel(&workspace_id).await
+}
+
+/// The exact SQL a structure commit of `ops` would run on the table as it is now, planned
+/// by the backend; never executed. `Invalid` "change <index>: …" (0-based) for the first
+/// change that does not apply.
+#[tauri::command]
+pub async fn structure_preview(
+    state: State<'_, SessionManager>,
+    workspace_id: String,
+    object: ObjectRef,
+    ops: Vec<AlterOp>,
+) -> AppResult<StructurePreview> {
+    state.structure_preview(&workspace_id, &object, &ops).await
+}
+
+/// Plans `ops` again on the table as it is now and runs them on the browse connection.
+/// Without `confirmed`, refused with `ConfirmationRequired` on a connection whose safe mode
+/// wants writes confirmed (nothing read or run). `approved`: the statements the user was
+/// shown (`structure_preview`), required with `confirmed`; when the statements planned now
+/// differ, `Invalid` (`manager::STRUCTURE_CHANGED`) and nothing runs. `Invalid` while
+/// another commit of the workspace runs; cancelled by `changes_cancel`.
+#[tauri::command]
+pub async fn structure_apply(
+    state: State<'_, SessionManager>,
+    workspace_id: String,
+    object: ObjectRef,
+    ops: Vec<AlterOp>,
+    confirmed: bool,
+    approved: Option<Vec<String>>,
+) -> AppResult<StructureOutcome> {
+    state
+        .structure_apply(&workspace_id, &object, &ops, confirmed, approved.as_deref())
+        .await
 }
 
 /// The whole value of a cell (text/JSON never cut), found by its row key.

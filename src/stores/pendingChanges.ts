@@ -93,7 +93,10 @@ export interface RowsConfirm {
   flagged: number[];
 }
 
-/** A structure commit waiting for its confirmation: Run resends exactly `entries`. */
+/**
+ * A structure commit waiting for its confirmation: Run resends exactly `entries`, with
+ * `statements` as what was approved (the backend refuses to run anything else).
+ */
 export interface StructureConfirm {
   kind: "structure";
   workspaceId: string;
@@ -492,7 +495,9 @@ export const usePendingChanges = create<PendingState>((set, get) => {
    * handles the outcome like `apply` does for rows. The backend plans the statements; a
    * failing one is named on the tab ("Statement <n> failed"), a refused operation on its
    * entry. Applied, or partly (`committed` > 0, the draft is then discarded): the table's
-   * revision is bumped, even when the tab was closed meanwhile.
+   * revision is bumped, even when the tab was closed meanwhile. `approved`: the statements
+   * the confirmation showed (a confirmed commit always has them); the backend runs nothing
+   * when it would now run other statements, and its refusal is the tab's error.
    */
   const applyStructure = async (
     tabId: string,
@@ -500,6 +505,7 @@ export const usePendingChanges = create<PendingState>((set, get) => {
     object: ObjectRef,
     entries: StructureEntry[],
     confirmed: boolean,
+    approved: string[] | null = null,
   ): Promise<boolean> => {
     const ops = entries.map((e) => e.op);
     const gone = () => get().tabs[tabId] === undefined;
@@ -514,7 +520,7 @@ export const usePendingChanges = create<PendingState>((set, get) => {
     };
     holdCommitSlot(tabId, workspaceId, true);
     try {
-      const outcome = await ipc.structureApply(workspaceId, object, ops, confirmed);
+      const outcome = await ipc.structureApply(workspaceId, object, ops, confirmed, approved);
       if (outcome.applied || outcome.committed > 0) {
         bumpRevision();
         if (outcome.applied) {
@@ -809,7 +815,7 @@ export const usePendingChanges = create<PendingState>((set, get) => {
         set((s) => ({ tabs: { ...s.tabs, [tabId]: { ...tab(tabId), errors: {}, error: null, refusal: strings.grid.otherTabCommitting } } }));
         return false;
       }
-      if (c.kind === "structure") return applyStructure(tabId, c.workspaceId, c.object, c.entries, true);
+      if (c.kind === "structure") return applyStructure(tabId, c.workspaceId, c.object, c.entries, true, c.statements);
       return apply(tabId, c.workspaceId, c.object, c.list, true);
     },
 
