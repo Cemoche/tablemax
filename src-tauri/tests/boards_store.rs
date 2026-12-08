@@ -41,6 +41,7 @@ fn connection(id: &str, kind: DriverKind) -> ConnectionConfig {
         ssh: None,
         safe_mode: None,
         mongo: None,
+        redis: None,
     }
 }
 
