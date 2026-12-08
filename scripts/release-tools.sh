@@ -13,17 +13,23 @@
 #   bash scripts/release-tools.sh env [dir]
 #       prints `export LDAI_RUNTIME_FILE=…`: eval it before `pnpm build:app`
 #   bash scripts/release-tools.sh check <file.AppImage> [dir]
-#       after the build: fails if the bundler downloaded a tool into <dir> since `install`
-#       (a Tauri CLI update that wants another version: update the pins) or if the AppImage
-#       does not start with the pinned runtime
+#       after the build: fails unless every pinned tool in <dir> still has its SHA-256, the
+#       bundler patched the pinned linuxdeploy (so it used <dir>), it downloaded no other
+#       tool there, and the AppImage starts with the pinned runtime
+#   bash scripts/release-tools.sh check-log <build.log>
+#       fails if the output of `pnpm build:app` shows a download ("Downloading https://…")
+#   bash scripts/release-tools.sh cli [pnpm-lock.yaml]
+#       fails unless the lockfile's @tauri-apps/cli is the one the pins were made for
 #   bash scripts/release-tools.sh list
 #       prints the pins
-# RELEASE_TOOLS_PINS=<file> replaces the pin table below (tests).
+# RELEASE_TOOLS_PINS=<file> replaces the pin table below and allows file:// URLs (tests).
 set -euo pipefail
 
-# Name the bundler looks for, SHA-256, URL; x86_64 only. The names come from the Tauri CLI
-# (crates/tauri-bundler/src/bundle/linux/appimage/linuxdeploy.rs of @tauri-apps/cli 2.12.3,
-# see pnpm-lock.yaml): a CLI update can rename them, which `check` reports.
+# The Tauri CLI the pins were made for: a pnpm-lock.yaml with another one fails `cli` (run by
+# the release script tests in CI) until the pins are checked against the new CLI's
+# crates/tauri-bundler/src/bundle/linux/appimage/linuxdeploy.rs, then this line is updated.
+PINNED_FOR_CLI=2.12.3
+# Name the bundler looks for, SHA-256, URL; x86_64 only. The names come from that CLI.
 # - AppRun and linuxdeploy: the builds the CLI itself downloads (tauri-apps/binary-releases).
 # - linuxdeploy-plugin-appimage: its last tagged release (the CLI takes `continuous`).
 # - The runtime: AppImage/type2-runtime's last tagged release (appimagetool takes `continuous`).
@@ -41,6 +47,9 @@ RUNTIME=type2-runtime-x86_64
 EMBEDDED="linuxdeploy-plugin-gtk.sh linuxdeploy-plugin-gstreamer.sh"
 # Written last by `install`: `check` looks for files newer than it.
 MARKER=.tablemax-release-tools
+# The AppImage type 2 magic at offset 8 of linuxdeploy, which the bundler zeroes in place on
+# every AppImage build (so that desktop integration tools ignore the file).
+MAGIC='AI\002'
 
 die() { echo "error: $*" >&2; exit 1; }
 
@@ -65,14 +74,35 @@ is_pinned() {
   return 1
 }
 
+# The pinned linuxdeploy: the only pin the bundler changes.
+is_linuxdeploy() { [[ "$1" == linuxdeploy-*.AppImage && "$1" != linuxdeploy-plugin-* ]]; }
+
+# SHA-256 of a pinned file as installed, linuxdeploy with its magic put back.
+pinned_sum() {
+  local file="$1" name="$2" copy
+  if is_linuxdeploy "$name"; then
+    copy="$(mktemp)"
+    cp "$file" "$copy"
+    # shellcheck disable=SC2059 # MAGIC holds an octal escape for printf
+    printf "$MAGIC" | dd of="$copy" bs=1 seek=8 conv=notrunc 2>/dev/null
+    sha256sum "$copy" | cut -d' ' -f1
+    rm -f "$copy"
+  else
+    sha256sum "$file" | cut -d' ' -f1
+  fi
+}
+
 cmd_install() {
-  local dir="${1:-$(tools_dir)}" name sum url got
+  local dir="${1:-$(tools_dir)}" name sum url got protos='=https'
+  # The test pin tables point at local files.
+  if [[ -n "${RELEASE_TOOLS_PINS:-}" ]]; then protos='=https,file'; fi
   # Global: the EXIT trap runs after this function's locals are gone.
   tmp="$(mktemp -d)"
   trap 'rm -rf "$tmp"' EXIT
   # Everything is downloaded and checked before anything is installed.
   while read -r name sum url; do
-    curl -fsSL --retry 3 -o "$tmp/$name" "$url" || die "$name: download failed ($url)"
+    curl -fsSL --retry 3 --proto "$protos" --proto-redir '=https' -o "$tmp/$name" "$url" \
+      || die "$name: download failed ($url)"
     got="$(sha256sum "$tmp/$name" | cut -d' ' -f1)"
     [[ "$got" == "$sum" ]] || die "$name: SHA-256 mismatch: expected $sum, got $got ($url)"
   done < <(pins)
@@ -103,12 +133,29 @@ runtime_prefix() {
 }
 
 cmd_check() {
-  local appimage="$1" dir="${2:-$(tools_dir)}" status=0 f name extra=()
+  local appimage="$1" dir="${2:-$(tools_dir)}" status=0 f name sum url got extra=() changed=0
   [[ -f "$appimage" ]] || die "no such file: $appimage"
   [[ -f "$dir/$MARKER" ]] || die "$dir: no pinned tools (run install first)"
+  # Every pinned tool is still the one checked at install.
+  while read -r name sum url; do
+    if [[ ! -f "$dir/$name" ]]; then
+      echo "FAIL $name: missing from $dir"; status=1; changed=1; continue
+    fi
+    got="$(pinned_sum "$dir/$name" "$name")"
+    if [[ "$got" != "$sum" ]]; then
+      echo "FAIL $name: SHA-256 is $got, pinned $sum (replaced after install)"; status=1; changed=1
+    fi
+    # The bundler patches linuxdeploy on every AppImage build: proof that it used this dir.
+    if is_linuxdeploy "$name" && [[ -f "$dir/$name" && ! "$dir/$name" -nt "$dir/$MARKER" ]]; then
+      echo "FAIL the bundler did not patch $name after install: it took its tools from"
+      echo "     another directory (a Tauri CLI that moved it?), not $dir"
+      status=1
+    fi
+  done < <(pins)
+  [[ $changed -eq 1 ]] || echo "ok   every pinned tool in $dir still has its SHA-256"
   while IFS= read -r -d '' f; do
     name="${f##*/}"
-    # Pinned files may change (the bundler patches linuxdeploy in place); embedded scripts too.
+    # Pinned files are checked above; the embedded scripts come with the CLI.
     is_pinned "$name" || [[ " $EMBEDDED " == *" $name "* ]] || extra+=("$name")
   done < <(find "$dir" -maxdepth 1 -type f -newer "$dir/$MARKER" -print0)
   if [[ ${#extra[@]} -gt 0 ]]; then
@@ -130,10 +177,38 @@ cmd_check() {
   return "$status"
 }
 
+# The Tauri CLI prints "Downloading <url>" for every tool it fetches (possibly coloured).
+cmd_check_log() {
+  local log="$1" found
+  [[ -f "$log" ]] || die "no such file: $log"
+  found="$(grep -a -E 'Downloading.*https?://' "$log" || true)"
+  if [[ -n "$found" ]]; then
+    echo "FAIL the build downloaded:"
+    printf '%s\n' "$found" | sed 's/\x1b\[[0-9;]*m//g; s/^/     /'
+    return 1
+  fi
+  echo "ok   the build downloaded nothing ($(basename "$log"))"
+}
+
+cmd_cli() {
+  local lock="${1:-$(cd "$(dirname "$0")/.." && pwd)/pnpm-lock.yaml}" versions
+  [[ -f "$lock" ]] || die "no such file: $lock"
+  versions="$({ grep -oE "^  '@tauri-apps/cli@[^']+':" "$lock" || true; } | sed -E "s/.*cli@([^']+)':/\1/" | sort -u)"
+  [[ -n "$versions" ]] || die "$(basename "$lock"): no @tauri-apps/cli entry"
+  if [[ "$versions" != "$PINNED_FOR_CLI" ]]; then
+    echo "FAIL $(basename "$lock") has @tauri-apps/cli ${versions//$'\n'/, }, the pins were made for"
+    echo "     $PINNED_FOR_CLI: check the tool names and URLs in the new CLI, then update $0"
+    return 1
+  fi
+  echo "ok   pins made for @tauri-apps/cli $PINNED_FOR_CLI, as in $(basename "$lock")"
+}
+
 case "${1:-}" in
   install) shift; cmd_install "$@" ;;
   env) shift; cmd_env "$@" ;;
   check) shift; [[ $# -ge 1 ]] || die "usage: check <file.AppImage> [dir]"; cmd_check "$@" ;;
+  check-log) shift; [[ $# -ge 1 ]] || die "usage: check-log <build.log>"; cmd_check_log "$1" ;;
+  cli) shift; cmd_cli "$@" ;;
   list) pins ;;
-  *) sed -n '2,21p' "$0" >&2; exit 2 ;;
+  *) sed -n '2,25p' "$0" >&2; exit 2 ;;
 esac

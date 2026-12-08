@@ -14,6 +14,7 @@ on:
     paths:
       - .github/workflows/release.yml
       - scripts/release-*.sh
+      - pnpm-lock.yaml # a Tauri CLI update can rename the AppImage tools it looks for
       - vite.config.ts
       - src-tauri/tauri.conf.json
       - src-tauri/Cargo.toml
@@ -59,12 +60,14 @@ jobs:
           workspaces: src-tauri
       - run: pnpm install --frozen-lockfile
       - name: AppImage tools pinned by version and SHA-256 (linuxdeploy, its plugin, AppRun, runtime)
-        run: bash scripts/release-tools.sh install
+        run: |
+          bash scripts/release-tools.sh cli
+          bash scripts/release-tools.sh install
       - name: Build the packages
         run: |
           pinned="$(bash scripts/release-tools.sh env)" # fails the step, unlike a bare eval "$(…)"
           eval "$pinned"
-          pnpm build:app
+          pnpm build:app 2>&1 | tee "$RUNNER_TEMP/build.log"
       # Not dist/: that is where Vite writes the frontend build (#60).
       - name: Collect the packages
         run: |
@@ -77,7 +80,9 @@ jobs:
       - name: No binary needs a glibc newer than Ubuntu 22.04's
         run: bash scripts/release-smoke.sh glibc "$GLIBC_FLOOR" packages/*.deb packages/*.AppImage
       - name: The AppImage was made with the pinned tools only
-        run: bash scripts/release-tools.sh check packages/*.AppImage
+        run: |
+          bash scripts/release-tools.sh check-log "$RUNNER_TEMP/build.log"
+          bash scripts/release-tools.sh check packages/*.AppImage
       - uses: actions/upload-artifact@v7
         with:
           name: tablemax-linux

@@ -41,9 +41,14 @@ by version and SHA-256 (`scripts/release-tools.sh`; `… list` shows them); to d
 ```bash
 bash scripts/release-tools.sh install              # into Tauri's cache, ~/.cache/tauri
 eval "$(bash scripts/release-tools.sh env)"        # appimagetool takes the pinned runtime
-pnpm build:app
+pnpm build:app 2>&1 | tee build.log
+bash scripts/release-tools.sh check-log build.log  # no "Downloading https://…"
 bash scripts/release-tools.sh check src-tauri/target/release/bundle/appimage/*.AppImage
 ```
+
+The pins are made for one Tauri CLI (`PINNED_FOR_CLI` in the script): a `@tauri-apps/cli`
+update in `pnpm-lock.yaml` fails the release script tests until the pins are checked
+against the new CLI and that line is updated.
 
 ### Cutting a release (maintainers)
 
