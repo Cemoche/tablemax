@@ -1,6 +1,6 @@
 //! Experimental features, switched on by the `TABLEMAX_EXPERIMENTAL` environment variable
-//! (a comma-separated list such as `mongodb`). Until MongoDB leaves this state it exists
-//! for the user only when the variable names it.
+//! (a comma-separated list such as `mongodb,clickhouse`). Until MongoDB or ClickHouse
+//! leaves this state it exists for the user only when the variable names it.
 
 use serde::Serialize;
 
@@ -31,16 +31,33 @@ pub fn ensure_mongodb_enabled(enabled: bool) -> AppResult<()> {
     }
 }
 
+/// Refuses a ClickHouse connection while the feature is off (`enabled` is
+/// `experimental("clickhouse")`).
+pub fn ensure_clickhouse_enabled(enabled: bool) -> AppResult<()> {
+    if enabled {
+        Ok(())
+    } else {
+        Err(AppError::new(
+            ErrorKind::Invalid,
+            format!(
+                "ClickHouse support is experimental and switched off; set {ENV_VAR}=clickhouse to use it"
+            ),
+        ))
+    }
+}
+
 /// What the interface may offer, from the experimental flags.
 #[derive(Debug, Clone, Copy, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct AppFlags {
     pub mongodb: bool,
+    pub clickhouse: bool,
 }
 
 pub fn app_flags() -> AppFlags {
     AppFlags {
         mongodb: experimental("mongodb"),
+        clickhouse: experimental("clickhouse"),
     }
 }
 
@@ -64,5 +81,37 @@ mod tests {
         let err = ensure_mongodb_enabled(false).unwrap_err();
         assert_eq!(err.kind, ErrorKind::Invalid);
         assert!(err.message.contains("MongoDB support is experimental"));
+    }
+
+    #[test]
+    fn clickhouse_flag() {
+        assert!(experimental_in(Some("mongodb,clickhouse"), "clickhouse"));
+        assert!(experimental_in(Some(" clickhouse "), "clickhouse"));
+        assert!(!experimental_in(Some("mongodb"), "clickhouse"));
+        assert!(!experimental_in(None, "clickhouse"));
+        // The name is exact: not a prefix, not another spelling.
+        assert!(!experimental_in(
+            Some("clickhouse2,clickHouse,click-house,ch"),
+            "clickhouse"
+        ));
+        assert!(ensure_clickhouse_enabled(true).is_ok());
+        let err = ensure_clickhouse_enabled(false).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Invalid);
+        assert_eq!(
+            err.message,
+            "ClickHouse support is experimental and switched off; \
+             set TABLEMAX_EXPERIMENTAL=clickhouse to use it"
+        );
+    }
+
+    /// The flags as the frontend reads them (`AppFlags` in `src/lib/types.ts`).
+    #[test]
+    fn app_flags_wire() {
+        let flags = app_flags();
+        assert_eq!(flags.mongodb, experimental("mongodb"));
+        assert_eq!(flags.clickhouse, experimental("clickhouse"));
+        let wire = serde_json::to_value(flags).unwrap();
+        assert_eq!(wire["mongodb"], flags.mongodb);
+        assert_eq!(wire["clickhouse"], flags.clickhouse);
     }
 }

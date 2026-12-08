@@ -109,6 +109,7 @@ export interface MongoSettings {
 /** Feature flags of the running app (flags.rs AppFlags). */
 export interface AppFlags {
   mongodb: boolean;
+  clickhouse: boolean;
 }
 
 /**

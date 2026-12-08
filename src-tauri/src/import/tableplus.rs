@@ -218,6 +218,7 @@ fn default_port(kind: DriverKind) -> u16 {
         DriverKind::Postgres => 5432,
         DriverKind::MySql | DriverKind::MariaDb => 3306,
         DriverKind::Sqlite => 0,
+        DriverKind::ClickHouse => 8123,
         DriverKind::MongoDb => 27017,
     }
 }

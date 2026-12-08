@@ -341,6 +341,7 @@ async fn connect(
     traffic: Option<&Arc<Traffic>>,
 ) -> AppResult<AnySession> {
     check_mongo_config(cfg)?;
+    check_clickhouse_config(cfg)?;
     let mut params = connect_params(cfg, password, tunnel);
     if tunnel.is_none() && counted(cfg) {
         params.traffic = traffic.cloned();
@@ -422,6 +423,28 @@ fn check_mongo_tunnel_with(cfg: &ConnectionConfig, enabled: bool) -> AppResult<(
     }
     check_mongo_config_with(cfg, enabled)?;
     driver::mongo::options::check_tunnel(&connect_params(cfg, None, None))
+}
+
+/// [`check_clickhouse_config_with`] with the `clickhouse` experimental flag.
+fn check_clickhouse_config(cfg: &ConnectionConfig) -> AppResult<()> {
+    check_clickhouse_config_with(cfg, crate::flags::experimental("clickhouse"))
+}
+
+/// Refuses a ClickHouse connection (to save, to test, to open, or to tunnel to) while the
+/// feature is off (`enabled`) or with a TLS mode the driver does not offer (`prefer`).
+/// Other drivers pass.
+fn check_clickhouse_config_with(cfg: &ConnectionConfig, enabled: bool) -> AppResult<()> {
+    if cfg.kind != DriverKind::ClickHouse {
+        return Ok(());
+    }
+    crate::flags::ensure_clickhouse_enabled(enabled)?;
+    if !driver::tls::ssl_modes_for(cfg.kind).contains(&cfg.ssl.mode) {
+        return Err(AppError::new(
+            ErrorKind::Invalid,
+            "ClickHouse connections support the TLS modes disable, require, verify-ca and verify-full",
+        ));
+    }
+    Ok(())
 }
 
 /// The SQL session of `session`; a session of another family is closed and refused.
@@ -637,6 +660,7 @@ impl SessionManager {
         ssh_secret: Option<String>,
     ) -> AppResult<ConnectionConfig> {
         check_mongo_config(&cfg)?;
+        check_clickhouse_config(&cfg)?;
         let (st, sec) = (self.store.clone(), self.secrets.clone());
         blocking(move || store::save_connection(&st, sec.as_ref(), cfg, password, ssh_secret)).await
     }
@@ -811,6 +835,8 @@ impl SessionManager {
         };
         // Nothing reaches the SSH server for a MongoDB connection that would be refused.
         check_mongo_tunnel_with(cfg, crate::flags::experimental("mongodb"))?;
+        // Nor for a ClickHouse connection that would be refused.
+        check_clickhouse_config(cfg)?;
         with_ssh_timeout(async {
             let secret = self.resolve_ssh_secret(cfg, ssh, ssh_secret).await?;
             let (config, ssh) = (self.ssh_config.clone(), ssh.clone());
@@ -4022,6 +4048,104 @@ mod tests {
         assert_eq!(err.kind, ErrorKind::Invalid);
         assert!(err.message.contains("SSH tunnel"), "{}", err.message);
         check_mongo_tunnel_with(&cfg(DriverKind::Postgres, PasswordMode::Ask), false).unwrap();
+    }
+
+    fn clickhouse_cfg(mode: SslMode) -> ConnectionConfig {
+        let mut c = cfg(DriverKind::ClickHouse, PasswordMode::Ask);
+        c.port = 8123;
+        c.ssl = SslConfig {
+            mode,
+            ..Default::default()
+        };
+        c
+    }
+
+    #[test]
+    fn check_clickhouse_config_refuses_flag_off_and_prefer() {
+        // Flag off: refused whatever the TLS mode.
+        for mode in [SslMode::Disable, SslMode::Prefer, SslMode::VerifyCa] {
+            let err = check_clickhouse_config_with(&clickhouse_cfg(mode), false).unwrap_err();
+            assert_eq!(err.kind, ErrorKind::Invalid, "{mode:?}");
+            assert_eq!(
+                err.message,
+                "ClickHouse support is experimental and switched off; \
+                 set TABLEMAX_EXPERIMENTAL=clickhouse to use it"
+            );
+        }
+        // Flag on: no `prefer` (HTTP and HTTPS are two ports).
+        let err = check_clickhouse_config_with(&clickhouse_cfg(SslMode::Prefer), true).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Invalid);
+        assert_eq!(
+            err.message,
+            "ClickHouse connections support the TLS modes disable, require, verify-ca and verify-full"
+        );
+        for mode in [
+            SslMode::Disable,
+            SslMode::Require,
+            SslMode::VerifyCa,
+            SslMode::VerifyFull,
+        ] {
+            check_clickhouse_config_with(&clickhouse_cfg(mode), true).unwrap();
+        }
+        // Other drivers are not concerned, flag or not.
+        check_clickhouse_config_with(&cfg(DriverKind::Postgres, PasswordMode::Ask), false).unwrap();
+        check_clickhouse_config_with(&mongo_cfg(SslMode::Prefer), false).unwrap();
+    }
+
+    /// Saving, testing and opening a ClickHouse connection all go through the check, and
+    /// a refusal comes before the SSH server is reached (nothing listens on port 1:
+    /// trying would be a `Connection` error). `prefer` is refused with the flag on and
+    /// with it off, so the test does not depend on `TABLEMAX_EXPERIMENTAL`.
+    #[tokio::test]
+    async fn clickhouse_refused_to_save_test_and_open() {
+        let fx = fixture();
+        let mut c = clickhouse_cfg(SslMode::Prefer);
+        c.ssh = Some(unreachable_ssh());
+        let err = fx
+            .mgr
+            .save_connection(c.clone(), None, None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Invalid, "{}", err.message);
+        assert!(fx.mgr.list_connections().await.unwrap().is_empty());
+        let err = fx
+            .mgr
+            .test_connection(&c, Some("pw".into()), Some("ssh-pw".into()), None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Invalid, "{}", err.message);
+        // Without SSH the same refusal comes from `connect`, before anything is dialed.
+        c.ssh = None;
+        let err = fx
+            .mgr
+            .test_connection(&c, Some("pw".into()), None, None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Invalid, "{}", err.message);
+        // A ClickHouse row already in `app.db` (saved while the flag was on) does not open.
+        c.ssh = Some(unreachable_ssh());
+        let stored = {
+            let (st, sec) = (fx.mgr.store.clone(), fx.secrets.clone());
+            blocking(move || store::save_connection(&st, sec.as_ref(), c, None, None))
+                .await
+                .unwrap()
+        };
+        let err = fx
+            .mgr
+            .open_workspace(&stored.id, Some("pw".into()), Some("ssh-pw".into()), None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Invalid, "{}", err.message);
+        // A valid ClickHouse config is still refused, by the flag or by the driver that
+        // is not complete yet: no ClickHouse session can exist, so no statement of one
+        // can reach safe mode's classification.
+        let ok = clickhouse_cfg(SslMode::Disable);
+        let err = fx
+            .mgr
+            .test_connection(&ok, Some("pw".into()), None, None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Invalid, "{}", err.message);
     }
 
     /// A refused MongoDB connection never reaches the SSH server (here: nothing listens

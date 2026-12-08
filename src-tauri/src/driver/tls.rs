@@ -70,12 +70,14 @@ pub fn default_ssl_mode(host: &str, over_ssh: bool) -> SslMode {
 
 /// The SSL modes a driver offers: MySQL/MariaDB have no `VerifyCa` (mysql_async), MongoDB
 /// only `Disable`, `Require` and `VerifyFull` (the `mongodb` crate cannot verify a
-/// certificate without verifying the host name).
+/// certificate without verifying the host name), ClickHouse no `Prefer` (HTTP and HTTPS
+/// are two ports: there is nothing to fall back to).
 pub fn ssl_modes_for(kind: DriverKind) -> &'static [SslMode] {
     use SslMode::*;
     match kind {
         DriverKind::Postgres | DriverKind::Sqlite => &[Disable, Prefer, Require, VerifyCa, VerifyFull],
         DriverKind::MySql | DriverKind::MariaDb => &[Disable, Prefer, Require, VerifyFull],
+        DriverKind::ClickHouse => &[Disable, Require, VerifyCa, VerifyFull],
         DriverKind::MongoDb => &[Disable, Require, VerifyFull],
     }
 }
@@ -542,6 +544,25 @@ mod mongo_tests {
         );
         assert!(ssl_modes_for(DriverKind::Postgres).contains(&SslMode::Prefer));
         assert!(!ssl_modes_for(DriverKind::MySql).contains(&SslMode::VerifyCa));
+    }
+}
+
+#[cfg(test)]
+mod clickhouse_tests {
+    use super::*;
+
+    /// No `Prefer`: HTTP and HTTPS are two ports, there is nothing to fall back to.
+    #[test]
+    fn ssl_modes_for_clickhouse() {
+        assert_eq!(
+            ssl_modes_for(DriverKind::ClickHouse),
+            [
+                SslMode::Disable,
+                SslMode::Require,
+                SslMode::VerifyCa,
+                SslMode::VerifyFull
+            ]
+        );
     }
 }
 

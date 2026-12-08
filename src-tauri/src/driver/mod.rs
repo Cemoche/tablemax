@@ -1,4 +1,5 @@
 pub mod catalog;
+pub mod clickhouse;
 pub mod ddl;
 pub mod dml;
 pub mod meta;
@@ -36,6 +37,7 @@ pub enum DriverKind {
     MySql,
     MariaDb,
     Sqlite,
+    ClickHouse,
     MongoDb,
 }
 
@@ -49,12 +51,15 @@ pub enum Dialect {
 }
 
 impl DriverKind {
-    /// The SQL dialect of the driver; `None` for a document database.
+    /// The SQL dialect of the driver; `None` for a document database, and for ClickHouse
+    /// until its dialect exists.
     pub fn dialect(self) -> Option<Dialect> {
         match self {
             DriverKind::Postgres => Some(Dialect::Postgres),
             DriverKind::MySql | DriverKind::MariaDb => Some(Dialect::MySql),
             DriverKind::Sqlite => Some(Dialect::Sqlite),
+            // Until Task 3 of the ClickHouse plan adds `Dialect::ClickHouse`.
+            DriverKind::ClickHouse => None,
             DriverKind::MongoDb => None,
         }
     }
@@ -291,8 +296,8 @@ impl AnySession {
     }
 }
 
-/// What the interface may offer on a connection, by driver kind.
-#[derive(Serialize, Clone, Copy, PartialEq, Debug)]
+/// What the interface may offer on a connection, by driver kind. `Default`: nothing.
+#[derive(Serialize, Clone, Copy, PartialEq, Debug, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct Capabilities {
     pub sql_editor: bool,
@@ -361,6 +366,15 @@ pub fn capabilities(kind: DriverKind) -> Capabilities {
             throughput: false,
             ..sql
         },
+        // Read only in the grid, no routines, no foreign keys, no database switch. Named
+        // one by one: a capability another plan adds stays off on ClickHouse until a
+        // ClickHouse task turns it on here.
+        DriverKind::ClickHouse => Capabilities {
+            sql_editor: true,
+            ddl: true,
+            throughput: true,
+            ..Capabilities::default()
+        },
         DriverKind::MongoDb => Capabilities {
             sql_editor: false,
             grid_editing: false,
@@ -380,6 +394,10 @@ pub fn capabilities(kind: DriverKind) -> Capabilities {
 
 pub async fn connect(params: &ConnectParams) -> AppResult<AnySession> {
     let session = match params.kind {
+        DriverKind::ClickHouse => {
+            crate::flags::ensure_clickhouse_enabled(crate::flags::experimental("clickhouse"))?;
+            clickhouse::connect_clickhouse(params).await
+        }
         DriverKind::MongoDb => {
             crate::flags::ensure_mongodb_enabled(crate::flags::experimental("mongodb"))?;
             return mongo::connect_mongo(params).await;
@@ -416,6 +434,75 @@ mod tests {
         let out = format!("{:?}", params);
         assert!(!out.contains("s3cret-value"));
         assert!(out.contains("<redacted>"));
+    }
+
+    #[test]
+    fn driver_kind_clickhouse_wire() {
+        let json = |kind: DriverKind| serde_json::to_value(kind).unwrap();
+        assert_eq!(json(DriverKind::ClickHouse), serde_json::json!("clickHouse"));
+        let kind: DriverKind = serde_json::from_value(serde_json::json!("clickHouse")).unwrap();
+        assert_eq!(kind, DriverKind::ClickHouse);
+        // Not another spelling, and the names stored in `app.db` did not move.
+        for other in ["clickhouse", "ClickHouse", "click_house"] {
+            assert!(serde_json::from_value::<DriverKind>(serde_json::json!(other)).is_err());
+        }
+        for (kind, name) in [
+            (DriverKind::Postgres, "postgres"),
+            (DriverKind::MySql, "mySql"),
+            (DriverKind::MariaDb, "mariaDb"),
+            (DriverKind::Sqlite, "sqlite"),
+            (DriverKind::MongoDb, "mongoDb"),
+        ] {
+            assert_eq!(json(kind), serde_json::json!(name));
+        }
+        // No SQL dialect yet (Task 3 of the ClickHouse plan): until then nothing can read
+        // a ClickHouse statement with another engine's rules, safe mode included.
+        assert_eq!(kind.dialect(), None);
+    }
+
+    fn clickhouse_params() -> ConnectParams {
+        ConnectParams {
+            kind: DriverKind::ClickHouse,
+            host: "127.0.0.1".into(),
+            port: 1,
+            user: "default".into(),
+            password: Some("s3cret-value".into()),
+            database: None,
+            sqlite_path: None,
+            ssl: SslConfig::default(),
+            dial: None,
+            mongo: None,
+            traffic: None,
+        }
+    }
+
+    /// With the flag off, `connect` refuses a ClickHouse connection before the driver
+    /// sees it. With it on, the driver explains that it is not complete (until Task 7 of
+    /// the plan). Either way: `Invalid`, no panic, nothing dialed (nothing listens on
+    /// port 1: trying would be a `Connection` error) and no secret in the message.
+    #[tokio::test]
+    async fn connect_clickhouse_refused_when_flag_off() {
+        let params = clickhouse_params();
+        let err = connect(&params).await.err().expect("refused");
+        assert_eq!(err.kind, ErrorKind::Invalid);
+        let expected = if crate::flags::experimental("clickhouse") {
+            "the ClickHouse driver is not complete yet"
+        } else {
+            "ClickHouse support is experimental and switched off; \
+             set TABLEMAX_EXPERIMENTAL=clickhouse to use it"
+        };
+        assert_eq!(err.message, expected);
+        assert!(!err.message.contains("s3cret-value"));
+    }
+
+    #[tokio::test]
+    async fn connect_clickhouse_is_explained_until_complete() {
+        let err = clickhouse::connect_clickhouse(&clickhouse_params())
+            .await
+            .err()
+            .expect("no ClickHouse session yet");
+        assert_eq!(err.kind, ErrorKind::Invalid);
+        assert_eq!(err.message, "the ClickHouse driver is not complete yet");
     }
 
     #[test]
@@ -475,6 +562,23 @@ mod tests {
         };
         assert_eq!(capabilities(DriverKind::MongoDb), only_documents);
         assert!(!structure_editing_ready(DriverKind::MongoDb));
+        // ClickHouse: the SQL editor, DDL text and the byte counter, nothing else. The
+        // flags that are on are named here, so a capability another plan adds stays off
+        // without a line here.
+        let clickhouse = serde_json::to_value(capabilities(DriverKind::ClickHouse)).unwrap();
+        let clickhouse = clickhouse.as_object().unwrap();
+        assert!(clickhouse.values().all(serde_json::Value::is_boolean));
+        let mut on: Vec<&str> = clickhouse
+            .iter()
+            .filter(|(_, v)| **v == serde_json::Value::Bool(true))
+            .map(|(k, _)| k.as_str())
+            .collect();
+        on.sort_unstable();
+        assert_eq!(on, ["ddl", "sqlEditor", "throughput"]);
+        let ch = capabilities(DriverKind::ClickHouse);
+        assert!(!ch.grid_editing && !ch.routines && !ch.foreign_keys);
+        assert!(!ch.documents && !ch.database_switch);
+        assert!(!structure_editing_ready(DriverKind::ClickHouse));
         let wire = serde_json::to_value(capabilities(DriverKind::Postgres)).unwrap();
         assert_eq!(
             wire,

@@ -313,7 +313,7 @@ test("the experimental flags come from the backend: MongoDB is offered only when
   await user.keyboard("{Control>}n{/Control}");
   expect(drivers()).not.toContain("mongoDb");
   unmount();
-  vi.mocked(ipc.appFlags).mockResolvedValue({ mongodb: true });
+  vi.mocked(ipc.appFlags).mockResolvedValue({ mongodb: true, clickhouse: false });
   render(<App />);
   await screen.findByRole("option", { name: "Prod PG" });
   await waitFor(() => expect(ipc.appFlags).toHaveBeenCalled());
