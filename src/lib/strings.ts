@@ -53,7 +53,6 @@ export const strings = {
     mongoRefused: (names: string[]) => `MongoDB options not supported: ${names.join(", ")}`,
     mongoOff: "MongoDB support is experimental and switched off: start TableMax with TABLEMAX_EXPERIMENTAL=mongodb",
     /** Redis URLs (redisUrl.ts, #297). None of these messages repeats a part of the URL. */
-    redisOff: "Redis support is experimental and switched off: start TableMax with TABLEMAX_EXPERIMENTAL=redis",
     redisDatabase: "The database of a Redis URL is its index: a whole number from 0, as in redis://host:6379/2",
     redisTlsConflict: "rediss:// means TLS: it cannot go with sslmode=disable (redis:// is the URL without TLS)",
     redisNoPrefer:

@@ -1477,10 +1477,12 @@ describe("Redis (experimental, #297)", () => {
     expect(driverOptions()).toEqual(["postgres", "mySql", "mariaDb", "sqlite"]);
     expect(screen.queryByLabelText(strings.redisForm.separator)).toBeNull();
     expect(document.body.textContent).not.toMatch(/redis/i);
-    // Its URLs are refused too, and a URL pasted in Host is left to the field as any text.
+    // Its URLs are not valid ones, as before Redis existed, and a URL pasted in Host is
+    // left to the field as any text.
     await importUrl("redis://localhost:6379/2");
     const dialog = screen.getByRole("dialog", { name: strings.url.dialogTitle });
-    expect(within(dialog).getByRole("alert")).toHaveTextContent(strings.url.redisOff);
+    expect(within(dialog).getByRole("alert")).toHaveTextContent(strings.url.invalid);
+    expect(document.body.textContent).not.toMatch(/redis/i);
     expect(screen.getByLabelText("Driver")).toHaveValue("postgres");
     expect(paste(screen.getByLabelText("Host"), "redis://localhost:6379/2")).toBe(true);
     expect(screen.getByLabelText("Driver")).toHaveValue("postgres");

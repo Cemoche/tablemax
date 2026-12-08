@@ -19,7 +19,7 @@ test("shows warnings and returns the config and password", async () => {
 test("an invalid URL shows an error and cannot be opened", async () => {
   const user = userEvent.setup();
   render(<UrlImportDialog onResult={vi.fn()} onCancel={vi.fn()} />);
-  await user.type(screen.getByLabelText("Connection URL"), "ftp://x");
+  await user.type(screen.getByLabelText("Connection URL"), "redis://x");
   expect(screen.getByRole("alert")).toHaveTextContent("Not a valid connection URL");
   expect(screen.getByRole("button", { name: strings.url.open })).toBeDisabled();
 });
@@ -100,14 +100,15 @@ test("a MongoDB URI is refused while MongoDB is experimental and off, taken when
   expect(onResult).toHaveBeenCalledWith(expect.objectContaining({ kind: "mongoDb", host: "db.example.com" }), null, true);
 });
 
-test("a Redis URL is refused while Redis is experimental and off, taken when on (#297)", async () => {
+test("a Redis URL is not a valid URL while Redis is experimental and off (nothing names it), taken when on (#297)", async () => {
   const user = userEvent.setup();
   const onResult = vi.fn();
   const { unmount, container } = render(<UrlImportDialog onResult={onResult} onCancel={vi.fn()} />);
   for (const url of ["redis://cache.example.com/2", "rediss://alice:s3cret@cache.example.com:6380/2", " REDIS://h"]) {
     await user.clear(screen.getByLabelText("Connection URL"));
     await user.type(screen.getByLabelText("Connection URL"), url);
-    expect(screen.getByRole("alert"), url).toHaveTextContent(strings.url.redisOff);
+    expect(screen.getByRole("alert"), url).toHaveTextContent(strings.url.invalid);
+    expect(document.body.textContent, url).not.toMatch(/redis/i);
     expect(screen.getByRole("button", { name: strings.url.open }), url).toBeDisabled();
     // Nothing of a refused URL is offered: no password note.
     expect(screen.queryByText(strings.url.passwordNote), url).toBeNull();
