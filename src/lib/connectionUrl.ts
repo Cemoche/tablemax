@@ -63,7 +63,8 @@ export function toConnectionUrl(cfg: ConnectionConfig): string {
   const user = cfg.user ? `${encodeURIComponent(cfg.user)}@` : "";
   const db = cfg.database ? `/${encodeURIComponent(cfg.database)}` : "";
   const params: string[] = [];
-  // verify-ca is not offered for MySQL/MariaDB: a legacy config exports what it is connected with.
+  // verify-ca is not offered for MySQL/MariaDB (the backend refuses it): a legacy config
+  // exports verify-full, the mode its form shows and saves (connectionDraft `normalize`).
   const mode = cfg.ssl.mode === "verifyCa" && (cfg.kind === "mySql" || cfg.kind === "mariaDb") ? "verifyFull" : cfg.ssl.mode;
   // Omitted only for prefer on a local host or tunnel, where parsing restores it.
   if (!(mode === "prefer" && defaultSslMode(cfg.host, cfg.ssh !== null) === "prefer")) {
