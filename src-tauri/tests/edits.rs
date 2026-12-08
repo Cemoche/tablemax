@@ -990,13 +990,21 @@ async fn apply_is_cancellable_and_rolls_back() {
         let browse = fx.mgr.browse(&fx.ws).await.unwrap();
         let canceller = browse.canceller();
         let stmts = vec![write, endless(&fx, "cx")];
-        let running = tokio::spawn(async move { browse.apply(&stmts, &[true, false]).await });
-        tokio::time::sleep(Duration::from_millis(400)).await;
-        canceller.cancel().await.unwrap();
-        let res = tokio::time::timeout(WAIT, running)
-            .await
-            .expect("cancelled apply must end")
-            .unwrap();
+        let mut running = tokio::spawn(async move { browse.apply(&stmts, &[true, false]).await });
+        // A cancel only stops a statement that already runs: re-send it until the commit
+        // returns (as `SessionManager` does) rather than guess when the endless one starts.
+        let res = tokio::time::timeout(WAIT, async {
+            loop {
+                canceller.cancel().await.unwrap();
+                if let Ok(joined) =
+                    tokio::time::timeout(Duration::from_millis(100), &mut running).await
+                {
+                    break joined.unwrap();
+                }
+            }
+        })
+        .await
+        .expect("cancelled apply must end");
         assert_eq!(res.unwrap_err().kind, ErrorKind::Cancelled, "{k:?}");
         // Rolled back, and the browse connection is still usable.
         let rs = fx.page("cx").await;

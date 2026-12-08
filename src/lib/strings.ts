@@ -210,7 +210,12 @@ export const strings = {
     // Task 3
     url: { verifyCa: "verify-ca is not supported for SQL Server; using verify-full" },
     // Task 6
-    editor: {},
+    editor: {
+      goCountTooLarge: "A GO count must be between 1 and 1000. Nothing was run.",
+      tooManyBatches: "The GO counts add up to more than 100,000 batch runs. Nothing was run.",
+      batchesTooLarge: "The GO counts repeat more than 16 million characters of SQL. Nothing was run.",
+      autoTopHint: (rows: number) => `Run adds TOP (${rows}) to a batch that is one SELECT without TOP or OFFSET`,
+    },
     // Task 7
     form: {
       /** Placeholder of Database: what an empty one means. */
@@ -1021,6 +1026,7 @@ export const strings = {
     "pane.split": "Split pane",
     "pane.focusNext": "Next pane",
     "pane.focusPrevious": "Previous pane",
+    "processes.open": "Show the process list",
   },
   session: {
     disconnected: "Disconnected",
@@ -1083,6 +1089,7 @@ export const strings = {
       discardChanges: "Discard changes",
       previewChanges: "Preview SQL",
       reloadTab: "Reload tab",
+      processList: "Process List",
       // Split view (#267).
       splitRight: "Split Pane Right",
       splitDown: "Split Pane Down",
@@ -1240,7 +1247,18 @@ export const strings = {
   /** ER diagrams (plan 2026-12-08-tablemax-er-diagrams-01): each task fills its own block. */
   diagram: {
     // Task 7
-    scene: {},
+    scene: {
+      /** The last row of a table box that does not show every column. */
+      moreColumns: (n: number) => `+ ${n.toLocaleString("en-US")} more ${n === 1 ? "column" : "columns"}`,
+      /** Under the name of a referenced table that the schema does not have. */
+      notFound: "not found",
+      /** The end of a name cut to fit its box. */
+      ellipsis: "…",
+      /** The canvas's accessible name and fallback text until the keyboard zone (Task 12) names the diagram. */
+      canvasLabel: (tables: number, relationships: number) =>
+        `Diagram: ${tables.toLocaleString("en-US")} ${tables === 1 ? "table" : "tables"}, ` +
+        `${relationships.toLocaleString("en-US")} ${relationships === 1 ? "relationship" : "relationships"}`,
+    },
     // Task 8
     tab: {},
     // Task 9
