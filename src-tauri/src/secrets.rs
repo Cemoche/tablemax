@@ -177,4 +177,33 @@ mod tests {
         assert_eq!(s.get(&k).unwrap(), None);
         s.delete(&k).unwrap();
     }
+
+    /// A secret longer than some OS stores accept (the Windows Credential Manager holds at
+    /// most 2,560 bytes, that is 1,280 UTF-16 characters) is either stored and read back
+    /// unchanged, or refused with a Secret error that does not quote it.
+    #[test]
+    #[ignore = "touches the real OS keyring; run manually with --ignored"]
+    fn keyring_oversized_secret_is_a_clear_error() {
+        let s = KeyringSecretStore;
+        assert!(s.available(), "no OS keyring available");
+        let k = SecretKey::new(
+            format!("test-{}", uuid::Uuid::new_v4()),
+            SecretKind::DbPassword,
+        );
+        let value: String = "0123456789abcdef".repeat(256);
+        assert_eq!(value.len(), 4096);
+        match s.set(&k, &value) {
+            Ok(()) => {
+                let back = s.get(&k);
+                s.delete(&k).unwrap();
+                assert_eq!(back.unwrap().as_deref(), Some(value.as_str()));
+            }
+            Err(e) => {
+                assert_eq!(e.kind, ErrorKind::Secret);
+                assert!(!e.message.contains("0123456789abcdef"), "{}", e.message);
+                assert_eq!(s.get(&k).unwrap(), None);
+            }
+        }
+        assert_eq!(s.get(&k).unwrap(), None);
+    }
 }
