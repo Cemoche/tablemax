@@ -1225,13 +1225,17 @@ impl Session for PgSession {
     }
 }
 
-/// `Session::stream_rows`: the reads of `run` (no parameter: `prepare` for the types, then
+/// `Session::stream_rows`. Before anything runs: the statement must be a plain read for the
+/// safe-mode classifier, and `prepare` must report its columns (no column, a syntax error or
+/// several statements: refused, nothing executed). Then the reads of `run` (no parameter:
 /// `simple_query_raw`) and of `query_bound` (parameters: the text wrapper through
 /// `query_raw`), without the row cap, every value whole, each batch sent as soon as it is
-/// full, under `gate` shared. tokio-postgres reads the socket only as fast as rows are
-/// taken, so a reader that stops makes the server wait instead of filling memory. A reader
-/// that goes away mid-stream: the query is cancelled on the server and what it already
-/// sent is read and dropped, so the next call finds the connection ready.
+/// full. `gate` is held exclusive, like `apply`: nothing is pipelined behind the stream on
+/// the connection, so a cancel request (which targets the backend, not a statement) only
+/// meets it. tokio-postgres reads the socket only as fast as rows are taken, so a reader
+/// that stops makes the server wait instead of filling memory. A reader that goes away
+/// mid-stream: the query is cancelled on the server and what it already sent is read and
+/// dropped, so the next call finds the connection idle, outside any transaction.
 mod stream {
     use std::pin::Pin;
 
@@ -1243,22 +1247,38 @@ mod stream {
     use super::{PgSession, bound, cell_from_text, column_metas, map_err, text_wrapper};
     use crate::driver::query::Statement;
     use crate::driver::{
-        ColumnMeta, RowBatch, RowBuffer, RowSender, SessionBase, stream_cancelled,
+        Dialect, RowBatch, RowBuffer, RowSender, SessionBase, not_a_read, refuse_unless_read,
+        stream_cancelled,
     };
     use crate::error::{AppError, AppResult, ErrorKind};
     use crate::value::{CellValue, bytes_whole, decode_hex};
 
     /// A value for a file: as [`cell_from_text`] with text and JSON whole, and every byte
-    /// of a `bytea`.
-    fn whole_cell(ty: Option<&Type>, s: &str) -> CellValue {
-        if ty == Some(&Type::BYTEA) {
-            // hex output (`bytea_output = 'hex'`): `\x` then the digits.
-            return match s.strip_prefix("\\x").and_then(decode_hex) {
-                Some(b) => bytes_whole(&b),
-                None => bytes_whole(s.as_bytes()),
-            };
+    /// of a `bytea`. A `bytea` that does not decode is refused: a file never gets its
+    /// text in place of the bytes.
+    fn whole_cell(ty: &Type, s: &str) -> AppResult<CellValue> {
+        if *ty != Type::BYTEA {
+            return Ok(cell_from_text(Some(ty), s, true));
         }
-        cell_from_text(ty, s, true)
+        s.strip_prefix("\\x")
+            .and_then(decode_hex)
+            .map(|b| bytes_whole(&b))
+            .ok_or_else(|| AppError::new(ErrorKind::Query, "a bytea value could not be decoded"))
+    }
+
+    /// One row for a file, column `i`'s text from `get(i)` (`None` = NULL).
+    fn whole_row<'a>(
+        types: &[Type],
+        get: impl Fn(usize) -> AppResult<Option<&'a str>>,
+    ) -> AppResult<Vec<CellValue>> {
+        let mut row = Vec::with_capacity(types.len());
+        for (i, ty) in types.iter().enumerate() {
+            row.push(match get(i)? {
+                None => CellValue::Null,
+                Some(s) => whole_cell(ty, s)?,
+            });
+        }
+        Ok(row)
     }
 
     /// `prepare` refused several statements (42601, nothing ran).
@@ -1268,139 +1288,99 @@ mod stream {
         })
     }
 
-    fn one_statement() -> AppError {
-        AppError::new(ErrorKind::Invalid, "execute accepts exactly one statement")
-    }
-
     impl PgSession {
         pub(super) async fn stream_with(
             &self,
             stmt: &Statement,
             out: &RowSender,
         ) -> AppResult<u64> {
-            let _gate = self.gate.read().await;
+            refuse_unless_read(Dialect::Postgres, &stmt.sql)?;
+            let _gate = self.gate.write().await;
             self.check()?;
+            let prepared = match self.client.prepare(&stmt.sql).await {
+                Ok(p) => p,
+                Err(e) if multiple_commands(&e) => {
+                    return Err(AppError::new(
+                        ErrorKind::Invalid,
+                        "execute accepts exactly one statement",
+                    ));
+                }
+                Err(e) => return Err(self.map_live_err(e)),
+            };
+            let types: Vec<Type> = prepared
+                .columns()
+                .iter()
+                .map(|c| c.type_().clone())
+                .collect();
+            if types.is_empty() {
+                return Err(not_a_read());
+            }
+            let named: Vec<(String, Type)> = prepared
+                .columns()
+                .iter()
+                .zip(&types)
+                .map(|(c, t)| (c.name().to_string(), t.clone()))
+                .collect();
+            out.send(RowBatch::Columns(column_metas(&named)))
+                .await
+                .map_err(|_| stream_cancelled())?;
             if stmt.params.is_empty() {
-                self.stream_simple(&stmt.sql, out).await
+                self.stream_simple(&stmt.sql, &types, out).await
             } else {
-                self.stream_bound(stmt, out).await
+                self.stream_bound(stmt, &types, out).await
             }
         }
 
-        async fn stream_simple(&self, sql: &str, out: &RowSender) -> AppResult<u64> {
-            // As `run`: the types come from `prepare`; a statement that cannot be prepared
-            // (other than a syntax error, which never falls back) is read untyped.
-            let types: Option<Vec<(String, Type)>> = match self.client.prepare(sql).await {
-                Ok(p) => Some(
-                    p.columns()
-                        .iter()
-                        .map(|c| (c.name().to_string(), c.type_().clone()))
-                        .collect(),
-                ),
-                Err(e) if multiple_commands(&e) => return Err(one_statement()),
-                Err(e) => {
-                    let syntax = e
-                        .as_db_error()
-                        .is_some_and(|db| *db.code() == SqlState::SYNTAX_ERROR);
-                    let err = map_err(e);
-                    if syntax
-                        || matches!(err.kind, ErrorKind::Cancelled | ErrorKind::ConnectionLost)
-                    {
-                        return Err(err);
-                    }
-                    None
-                }
-            };
-            let mut columns_sent = false;
-            if let Some(t) = &types {
-                out.send(RowBatch::Columns(column_metas(t)))
-                    .await
-                    .map_err(|_| stream_cancelled())?;
-                columns_sent = true;
-            }
-            let stream = self.client.simple_query_raw(sql).await.map_err(map_err)?;
+        async fn stream_simple(
+            &self,
+            sql: &str,
+            types: &[Type],
+            out: &RowSender,
+        ) -> AppResult<u64> {
+            let stream = self
+                .client
+                .simple_query_raw(sql)
+                .await
+                .map_err(|e| self.map_live_err(e))?;
             let mut stream = std::pin::pin!(stream);
             let mut buf = RowBuffer::default();
             while let Some(m) = stream.next().await {
-                let batch = match m.map_err(map_err)? {
-                    SimpleQueryMessage::RowDescription(cols) if !columns_sent => {
-                        columns_sent = true;
-                        RowBatch::Columns(
-                            cols.iter()
-                                .map(|c| ColumnMeta {
-                                    name: c.name().to_string(),
-                                    type_name: String::new(),
-                                })
-                                .collect(),
-                        )
-                    }
-                    SimpleQueryMessage::Row(r) => {
-                        let mut row = Vec::with_capacity(r.len());
-                        for i in 0..r.len() {
-                            let ty = types.as_ref().and_then(|t| t.get(i)).map(|(_, t)| t);
-                            row.push(match r.get(i) {
-                                None => CellValue::Null,
-                                Some(s) => whole_cell(ty, s),
-                            });
-                        }
-                        match buf.push(row) {
-                            Some(batch) => batch,
-                            None => continue,
-                        }
-                    }
-                    _ => continue,
+                let SimpleQueryMessage::Row(r) = m.map_err(|e| self.map_live_err(e))? else {
+                    continue;
                 };
-                if out.send(batch).await.is_err() {
+                let row = match whole_row(types, |i| Ok(r.get(i))) {
+                    Ok(row) => row,
+                    Err(e) => return Err(self.stop_on(stream.as_mut(), e).await),
+                };
+                if let Some(batch) = buf.push(row)
+                    && out.send(batch).await.is_err()
+                {
                     return Err(self.abandon(stream.as_mut()).await);
                 }
-            }
-            if !columns_sent {
-                out.send(RowBatch::Columns(Vec::new()))
-                    .await
-                    .map_err(|_| stream_cancelled())?;
             }
             buf.finish(out).await
         }
 
-        async fn stream_bound(&self, stmt: &Statement, out: &RowSender) -> AppResult<u64> {
-            let params = bound(stmt);
-            let inner = match self.client.prepare(&stmt.sql).await {
-                Ok(p) => p,
-                Err(e) if multiple_commands(&e) => return Err(one_statement()),
-                Err(e) => return Err(self.map_live_err(e)),
-            };
-            let types: Vec<(String, Type)> = inner
-                .columns()
-                .iter()
-                .map(|c| (c.name().to_string(), c.type_().clone()))
-                .collect();
-            out.send(RowBatch::Columns(column_metas(&types)))
-                .await
-                .map_err(|_| stream_cancelled())?;
-            if types.is_empty() {
-                self.client
-                    .execute_raw(&inner, params)
-                    .await
-                    .map_err(|e| self.map_live_err(e))?;
-                return Ok(0);
-            }
+        async fn stream_bound(
+            &self,
+            stmt: &Statement,
+            types: &[Type],
+            out: &RowSender,
+        ) -> AppResult<u64> {
             let stream = self
                 .client
-                .query_raw(text_wrapper(&stmt.sql, types.len()).as_str(), params)
+                .query_raw(text_wrapper(&stmt.sql, types.len()).as_str(), bound(stmt))
                 .await
                 .map_err(|e| self.map_live_err(e))?;
             let mut stream = std::pin::pin!(stream);
             let mut buf = RowBuffer::default();
             while let Some(row) = stream.next().await {
                 let row = row.map_err(|e| self.map_live_err(e))?;
-                let mut cells = Vec::with_capacity(types.len());
-                for (i, (_, ty)) in types.iter().enumerate() {
-                    let text: Option<&str> = row.try_get(i).map_err(|e| self.map_live_err(e))?;
-                    cells.push(match text {
-                        None => CellValue::Null,
-                        Some(s) => whole_cell(Some(ty), s),
-                    });
-                }
+                let cells =
+                    match whole_row(types, |i| row.try_get(i).map_err(|e| self.map_live_err(e))) {
+                        Ok(cells) => cells,
+                        Err(e) => return Err(self.stop_on(stream.as_mut(), e).await),
+                    };
                 if let Some(batch) = buf.push(cells)
                     && out.send(batch).await.is_err()
                 {
@@ -1410,24 +1390,33 @@ mod stream {
             buf.finish(out).await
         }
 
-        /// The reader went away mid-stream: cancels the query on the server, then reads
-        /// and drops what is left until the server is ready again. If the cancel cannot
-        /// be sent, the stream is dropped and the connection task discards the rest.
-        async fn abandon<S, T>(&self, mut stream: Pin<&mut S>) -> AppError
+        /// The reader went away mid-stream: [`Self::stop_on`] with `Cancelled`.
+        async fn abandon<S, T>(&self, stream: Pin<&mut S>) -> AppError
+        where
+            S: Stream<Item = Result<T, tokio_postgres::Error>>,
+        {
+            self.stop_on(stream, stream_cancelled()).await
+        }
+
+        /// Ends a stream early with `err`: cancels the query on the server, then reads and
+        /// drops what is left until the server is ready again (a lost link is returned
+        /// instead). If the cancel cannot be sent, the stream is dropped and the
+        /// connection task discards the rest.
+        async fn stop_on<S, T>(&self, mut stream: Pin<&mut S>, err: AppError) -> AppError
         where
             S: Stream<Item = Result<T, tokio_postgres::Error>>,
         {
             if self.canceller().cancel().await.is_ok() {
                 while let Some(m) = stream.next().await {
                     if let Err(e) = m {
-                        let err = map_err(e);
-                        if err.kind == ErrorKind::ConnectionLost {
-                            return err;
+                        let lost = map_err(e);
+                        if lost.kind == ErrorKind::ConnectionLost {
+                            return lost;
                         }
                     }
                 }
             }
-            stream_cancelled()
+            err
         }
     }
 }

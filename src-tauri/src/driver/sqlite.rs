@@ -727,8 +727,9 @@ impl Session for SqliteSession {
     }
 }
 
-/// `Session::stream_rows`: one `with_conn` call (the connection stays locked for the whole
-/// stream) steps the statement and hands each full batch to the reader with
+/// `Session::stream_rows`: reads only (the safe-mode classifier, then SQLite's own
+/// `sqlite3_stmt_readonly` and a result with columns, all before the first step). One
+/// `with_conn` call (the connection stays locked for the whole stream) steps the statement and hands each full batch to the reader with
 /// `blocking_send`, which waits while the channel is full. The interrupt handle stops a
 /// running stream (the next step fails); a reader that goes away stops it at the next
 /// batch, and dropping the statement resets it.
@@ -738,7 +739,10 @@ mod stream {
 
     use super::{SqliteSession, cell, map_err};
     use crate::driver::query::Statement;
-    use crate::driver::{ColumnMeta, RowBatch, RowBuffer, RowSender, stream_cancelled};
+    use crate::driver::{
+        ColumnMeta, Dialect, RowBatch, RowBuffer, RowSender, not_a_read, refuse_unless_read,
+        stream_cancelled,
+    };
     use crate::error::{AppError, AppResult, ErrorKind};
     use crate::value::{CellValue, bytes_whole};
 
@@ -758,6 +762,10 @@ mod stream {
             }
             e => map_err(e),
         })?;
+        // Reads only: SQLite's own verdict on the prepared statement, and rows to send.
+        if !prepared.readonly() || prepared.column_count() == 0 {
+            return Err(not_a_read());
+        }
         let columns: Vec<ColumnMeta> = prepared
             .columns()
             .iter()
@@ -790,6 +798,7 @@ mod stream {
 
     impl SqliteSession {
         pub(super) async fn stream_with(&self, stmt: &Statement, out: RowSender) -> AppResult<u64> {
+            refuse_unless_read(Dialect::Sqlite, &stmt.sql)?;
             let stmt = stmt.clone();
             self.with_conn(move |c| stream_on(c, &stmt, &out)).await
         }

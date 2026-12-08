@@ -258,6 +258,21 @@ pub(crate) fn stream_cancelled() -> AppError {
     AppError::new(ErrorKind::Cancelled, "query cancelled")
 }
 
+/// A statement `stream_rows` refuses: not a plain read, or no result columns.
+pub(crate) fn not_a_read() -> AppError {
+    AppError::new(ErrorKind::Invalid, "only a read-only query can be exported")
+}
+
+/// `stream_rows` runs reads only, whatever the safe mode: refused before anything runs
+/// unless the safe-mode classifier calls `sql` a plain read (a write, a lock, a side-effect
+/// function, several statements: never streamed). Each driver also requires result columns.
+pub(crate) fn refuse_unless_read(d: Dialect, sql: &str) -> AppResult<()> {
+    match crate::safety::classify(d, sql) {
+        crate::safety::StatementClass::Read => Ok(()),
+        _ => Err(not_a_read()),
+    }
+}
+
 /// What every live session does, whatever its data model: list, count, cancel, close.
 /// All methods take `&self`: each driver guards its connection with an internal mutex
 /// so `canceller()` stays usable during a running call. A cancelled call returns
@@ -315,7 +330,9 @@ pub trait Session: SessionBase {
     /// No row limit, every value whole (text, JSON and bytes: `CellValue::Bytes.hex_preview`
     /// holds all `len * 2` digits). Returns the number of rows. A cancel through
     /// `canceller()` ends it as `Cancelled`; so does a receiver that goes away (the read
-    /// stops on the server and the session stays usable). More than one statement is
+    /// stops on the server and the session stays usable, no lock or transaction left).
+    /// Reads only: a statement the safe-mode classifier does not call a plain read
+    /// (`safety::classify`), one that returns no columns, or more than one statement is
     /// `Invalid`, refused before anything runs. Nothing else runs on the session meanwhile.
     async fn stream_rows(&self, _stmt: &Statement, _out: RowSender) -> AppResult<u64> {
         Err(not_supported())

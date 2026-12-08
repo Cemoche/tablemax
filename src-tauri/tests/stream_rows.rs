@@ -25,6 +25,7 @@ use tablemax_lib::driver::{
     STREAM_BATCH_ROWS, STREAM_QUEUE, Session, SortDir,
 };
 use tablemax_lib::error::{AppResult, ErrorKind};
+use tablemax_lib::manager::CANCEL_RESEND_INTERVAL;
 use tablemax_lib::value::{BYTES_PREVIEW, CellValue, MAX_RESULT_ROWS, TEXT_PREVIEW_CHARS};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -70,6 +71,10 @@ struct Fx {
     s: Arc<dyn Session>,
     kind: DriverKind,
     schema: String,
+    /// Server engines: to open a second connection.
+    params: Option<ConnectParams>,
+    /// SQLite: the database file.
+    path: Option<std::path::PathBuf>,
     _cleanup: Option<Cleanup>,
     _dir: Option<tempfile::TempDir>,
 }
@@ -167,6 +172,99 @@ impl Fx {
         rs.rows[0][0].clone()
     }
 
+    /// One value of a query on the session.
+    async fn scalar(&self, sql: &str) -> CellValue {
+        let rs = self
+            .s
+            .query(&plain(sql.into()))
+            .await
+            .unwrap_or_else(|e| panic!("{:?}: {sql}: {e:?}", self.kind));
+        rs.rows[0][0].clone()
+    }
+
+    /// The server's id of the session (PostgreSQL backend pid, MySQL connection id).
+    async fn backend_id(&self) -> Option<CellValue> {
+        match self.kind {
+            DriverKind::Postgres => Some(self.scalar("SELECT pg_backend_pid()").await),
+            DriverKind::MySql | DriverKind::MariaDb => {
+                Some(self.scalar("SELECT CONNECTION_ID()").await)
+            }
+            _ => None,
+        }
+    }
+
+    /// A second connection to the same server.
+    async fn other(&self) -> Arc<dyn Session> {
+        let p = self.params.as_ref().expect("a server engine");
+        match self.kind {
+            DriverKind::Postgres => connect_postgres(p).await.unwrap(),
+            _ => connect_mysql(p).await.unwrap(),
+        }
+    }
+
+    /// Seen from another connection, the session (`id`, from [`Self::backend_id`]) holds
+    /// no lock and no open transaction: idle, and `big` can be locked for writing at once.
+    async fn assert_released(&self, id: Option<CellValue>) {
+        let k = self.kind;
+        let value = |rs: tablemax_lib::driver::ResultSet| rs.rows[0][0].clone();
+        match k {
+            DriverKind::Postgres => {
+                let id = sql_int(&id.expect("pid"));
+                let o = self.other().await;
+                let state = o
+                    .query(&plain(format!(
+                        "SELECT state FROM pg_stat_activity WHERE pid = {id}"
+                    )))
+                    .await
+                    .unwrap();
+                assert_eq!(value(state), CellValue::Text("idle".into()), "{k:?}");
+                let locks = o
+                    .query(&plain(format!(
+                        "SELECT count(*) FROM pg_locks WHERE pid = {id}"
+                    )))
+                    .await
+                    .unwrap();
+                assert_eq!(value(locks), CellValue::Int(0), "{k:?}: locks left");
+                o.close().await.unwrap();
+            }
+            DriverKind::MySql | DriverKind::MariaDb => {
+                let id = sql_int(&id.expect("connection id"));
+                let o = self.other().await;
+                let trx = o
+                    .query(&plain(format!(
+                        "SELECT COUNT(*) FROM information_schema.INNODB_TRX \
+                         WHERE trx_mysql_thread_id = {id}"
+                    )))
+                    .await
+                    .unwrap();
+                assert_eq!(value(trx), CellValue::Int(0), "{k:?}: open transaction");
+                let command = o
+                    .query(&plain(format!(
+                        "SELECT COMMAND FROM information_schema.PROCESSLIST WHERE ID = {id}"
+                    )))
+                    .await
+                    .unwrap();
+                assert_eq!(value(command), CellValue::Text("Sleep".into()), "{k:?}");
+                // A metadata lock left on `big` would make this wait, then fail.
+                o.execute("SET SESSION lock_wait_timeout = 5")
+                    .await
+                    .unwrap();
+                o.execute(&format!("LOCK TABLES {} WRITE", self.q("big")))
+                    .await
+                    .unwrap_or_else(|e| panic!("{k:?}: big still locked: {e:?}"));
+                o.execute("UNLOCK TABLES").await.unwrap();
+                o.close().await.unwrap();
+            }
+            _ => {
+                // An unfinished statement or open transaction would hold a SHARED lock.
+                let c = rusqlite::Connection::open(self.path.as_ref().unwrap()).unwrap();
+                c.busy_timeout(Duration::ZERO).unwrap();
+                c.execute_batch("BEGIN EXCLUSIVE; COMMIT;")
+                    .unwrap_or_else(|e| panic!("{k:?}: database still locked: {e}"));
+            }
+        }
+    }
+
     /// The session answers a plain query, then streams `big` whole.
     async fn assert_usable(&self) {
         let k = self.kind;
@@ -180,6 +278,13 @@ impl Fx {
         let (_, rows) = collect(k, rx).await;
         assert_eq!(rows.len(), ROWS, "{k:?}");
         assert_eq!(task.await.unwrap().unwrap(), ROWS as u64, "{k:?}");
+    }
+}
+
+fn sql_int(v: &CellValue) -> i64 {
+    match v {
+        CellValue::Int(n) => *n,
+        other => panic!("not an int: {other:?}"),
     }
 }
 
@@ -197,6 +302,8 @@ async fn pg_fixture(url: &str) -> Fx {
     let fx = Fx {
         s,
         kind: DriverKind::Postgres,
+        params: Some(params.clone()),
+        path: None,
         _cleanup: Some(Cleanup {
             params,
             sql: format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"),
@@ -216,6 +323,8 @@ async fn mysql_fixture(url: &str, kind: DriverKind) -> Fx {
     let fx = Fx {
         s,
         kind,
+        params: Some(params.clone()),
+        path: None,
         _cleanup: Some(Cleanup {
             params,
             sql: format!("DROP DATABASE IF EXISTS `{schema}`"),
@@ -239,6 +348,8 @@ async fn sqlite_fixture() -> Fx {
         s: connect_sqlite(&path).await.unwrap(),
         kind: DriverKind::Sqlite,
         schema: "main".into(),
+        params: None,
+        path: Some(path.clone()),
         _cleanup: None,
         _dir: Some(dir),
     };
@@ -531,30 +642,118 @@ async fn stream_with_params() {
     }
 }
 
-#[tokio::test]
+/// PostgreSQL and MariaDB: a 1-million-row cross join of `big` behind a view whose every
+/// row takes a value from a sequence, so the server's progress shows from another
+/// connection (the statement itself, `SELECT … FROM <view>`, stays a plain read). Each row
+/// carries 2 000 bytes of padding, so the kernel's socket buffers between the server and
+/// the driver hold only a few thousand rows.
+/// `None` elsewhere.
+async fn ticking_view(fx: &Fx) -> Option<(Statement, String)> {
+    let (big, seq, view) = (fx.q("big"), fx.q("ticks"), fx.q("ticking"));
+    match fx.kind {
+        DriverKind::Postgres => {
+            fx.run(&format!("CREATE SEQUENCE {seq}")).await;
+            fx.run(&format!(
+                "CREATE VIEW {view} AS SELECT nextval('\"{}\".\"ticks\"') AS n, a.id AS a, \
+                 b.id AS b, repeat('x', 2000) AS pad FROM {big} a CROSS JOIN {big} b \
+                 WHERE b.id <= 40",
+                fx.schema
+            ))
+            .await;
+            Some((
+                plain(format!("SELECT * FROM {view}")),
+                format!("SELECT last_value FROM {seq}"),
+            ))
+        }
+        DriverKind::MariaDb => {
+            fx.run(&format!("CREATE SEQUENCE {seq} NOCACHE")).await;
+            fx.run(&format!(
+                "CREATE VIEW {view} AS SELECT NEXTVAL({seq}) AS n, a.id AS a, b.id AS b, \
+                 REPEAT('x', 2000) AS pad FROM {big} a CROSS JOIN {big} b WHERE b.id <= 40"
+            ))
+            .await;
+            Some((
+                plain(format!("SELECT * FROM {view}")),
+                format!("SELECT next_not_cached_value FROM {seq}"),
+            ))
+        }
+        _ => None,
+    }
+}
+
+// Multi-threaded like the app: a cancel's own connection (TLS, auth) must not starve
+// the driver task that reads up to the server's error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stream_is_incremental() {
     for fx in all_fixtures().await {
         let k = fx.kind;
+        let ticking = ticking_view(&fx).await;
+        let stmt = match &ticking {
+            Some((stmt, _)) => stmt.clone(),
+            None => fx.endless(),
+        };
+        let id = fx.backend_id().await;
         // One batch of room, never read after the first batch.
-        let (task, mut rx) = spawn_stream(&fx.s, fx.endless(), 1);
-        let first = first_batches(k, &mut rx, 1).await;
-        assert!(!first[0].is_empty(), "{k:?}");
+        let (task, mut rx) = spawn_stream(&fx.s, stmt, 1);
+        let read = async {
+            match rx.recv().await {
+                Some(RowBatch::Columns(c)) => {
+                    assert_eq!(c.len(), if ticking.is_some() { 4 } else { 2 })
+                }
+                other => panic!("{k:?}: columns first, got {other:?}"),
+            }
+            match rx.recv().await {
+                Some(RowBatch::Rows(r)) => assert!(!r.is_empty() && r.len() <= STREAM_BATCH_ROWS),
+                other => panic!("{k:?}: rows expected, got {other:?}"),
+            }
+        };
+        tokio::time::timeout(DEADLINE, read)
+            .await
+            .unwrap_or_else(|_| panic!("{k:?}: no rows before the statement ended"));
         // The channel is full: the driver must wait for the reader, not read on.
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        tokio::time::sleep(Duration::from_millis(1500)).await;
         assert!(
             !task.is_finished(),
             "{k:?}: the stream must wait for its reader"
         );
+        if let Some((_, progress)) = &ticking {
+            // Nothing reads on behind the channel: once the socket buffers are full the
+            // server itself waits. A driver that kept reading would let it produce well over
+            // 100 000 rows in two seconds.
+            let o = fx.other().await;
+            let produced = || async {
+                let rs = o.query(&plain(progress.clone())).await.unwrap();
+                sql_int(&rs.rows[0][0])
+            };
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let before = produced().await;
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let after = produced().await;
+            assert!(
+                after - before < 5_000,
+                "{k:?}: {} rows produced in 2 s while the reader stalls",
+                after - before
+            );
+            assert!(
+                after < 100_000,
+                "{k:?}: {after} of 1 million rows produced ahead of a stalled reader"
+            );
+            o.close().await.unwrap();
+        }
         drop(rx);
         ends_cancelled(k, task, "reader gone").await;
+        fx.assert_released(id).await;
         fx.assert_usable().await;
     }
 }
 
-#[tokio::test]
+// Multi-threaded like the app: a cancel's own connection (TLS, auth) must not starve
+// the driver task that reads up to the server's error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancel_stops_the_stream() {
     for fx in all_fixtures().await {
         let k = fx.kind;
+        let id = fx.backend_id().await;
         let (mut task, mut rx) = spawn_stream(&fx.s, fx.endless(), STREAM_QUEUE);
         first_batches(k, &mut rx, 3).await;
         // A reader that keeps reading, as an export does.
@@ -576,19 +775,178 @@ async fn cancel_stops_the_stream() {
         assert_eq!(res.unwrap_err().kind, ErrorKind::Cancelled, "{k:?}");
         let read = reader.await.unwrap();
         assert!(read < ROWS * ROWS, "{k:?}: stopped early ({read} rows)");
+        fx.assert_released(id).await;
         fx.assert_usable().await;
     }
 }
 
-#[tokio::test]
+/// A stream with bound values, cancelled. MySQL / MariaDB: cancels sent over and over, as
+/// the transfer job re-sends them until the stream ends, never reach the cleanup after it,
+/// so the values do not stay in session variables. Elsewhere one cancel (PostgreSQL's cancel
+/// signal reaches the backend after `cancel()` returns, so a stream of them would also hit
+/// whatever the session runs next; nothing is bound in session state there).
+// Multi-threaded like the app: a cancel's own connection (TLS, auth) must not starve
+// the driver task that reads up to the server's error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_with_params_clears_the_bound_values() {
+    for fx in all_fixtures().await {
+        let k = fx.kind;
+        let big = fx.q("big");
+        let placeholder = if fx.d() == Dialect::Postgres {
+            "CAST($1::text AS integer)"
+        } else {
+            "?"
+        };
+        for round in 0..3 {
+            let id = fx.backend_id().await;
+            let stmt = Statement {
+                sql: format!(
+                    "SELECT a.id, b.id FROM {big} a CROSS JOIN {big} b WHERE a.id > {placeholder}"
+                ),
+                params: vec![SqlParam::Text("0".into())],
+            };
+            let (mut task, mut rx) = spawn_stream(&fx.s, stmt, STREAM_QUEUE);
+            first_batches(k, &mut rx, 1).await;
+            let reader = tokio::spawn(async move { while rx.recv().await.is_some() {} });
+            let repeat = fx.d() == Dialect::MySql;
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            // (Ok count, last error) of the cancels sent.
+            let outcomes = Arc::new(std::sync::Mutex::new((0usize, None::<String>)));
+            let cancels = {
+                let (canceller, stop, outcomes) =
+                    (fx.s.canceller(), stop.clone(), outcomes.clone());
+                tokio::spawn(async move {
+                    loop {
+                        let res = canceller.cancel().await;
+                        {
+                            let mut o = outcomes.lock().unwrap();
+                            match res {
+                                Ok(()) => o.0 += 1,
+                                Err(e) => o.1 = Some(format!("{e:?}")),
+                            }
+                        }
+                        if !repeat || stop.load(std::sync::atomic::Ordering::SeqCst) {
+                            break;
+                        }
+                        tokio::time::sleep(CANCEL_RESEND_INTERVAL).await;
+                    }
+                })
+            };
+            let res = match tokio::time::timeout(DEADLINE, &mut task).await {
+                Ok(joined) => joined.unwrap(),
+                Err(_) => {
+                    let state = match fx.d() {
+                        Dialect::MySql => {
+                            let o = fx.other().await;
+                            let rs = o
+                                .query(&plain(format!(
+                                    "SELECT COMMAND, STATE, TIME FROM \
+                                     information_schema.PROCESSLIST WHERE ID = {}",
+                                    sql_int(id.as_ref().unwrap())
+                                )))
+                                .await;
+                            format!("{rs:?}")
+                        }
+                        _ => String::new(),
+                    };
+                    panic!(
+                        "{k:?} round {round}: cancel did not stop it; cancels {:?}; {state}",
+                        outcomes.lock().unwrap()
+                    );
+                }
+            };
+            stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            cancels.await.unwrap();
+            reader.await.unwrap();
+            assert_eq!(
+                res.unwrap_err().kind,
+                ErrorKind::Cancelled,
+                "{k:?} round {round}"
+            );
+            if fx.d() == Dialect::MySql {
+                let rs =
+                    fx.s.query(&plain(
+                        "SELECT @__tablemax_sql IS NULL, @__tablemax_p1 IS NULL".into(),
+                    ))
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    rs.rows,
+                    vec![vec![CellValue::Int(1), CellValue::Int(1)]],
+                    "{k:?} round {round}: bound values left in session variables"
+                );
+            }
+            fx.assert_released(id).await;
+        }
+        fx.assert_usable().await;
+    }
+}
+
+// Multi-threaded like the app: a cancel's own connection (TLS, auth) must not starve
+// the driver task that reads up to the server's error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dropped_receiver_stops_and_session_survives() {
     for fx in all_fixtures().await {
         let k = fx.kind;
+        let id = fx.backend_id().await;
         let (task, mut rx) = spawn_stream(&fx.s, fx.endless(), STREAM_QUEUE);
         first_batches(k, &mut rx, 1).await;
         // Gone with 12 GB left to read: the driver stops the statement instead.
         drop(rx);
         ends_cancelled(k, task, "reader gone").await;
+        fx.assert_released(id).await;
+        fx.assert_usable().await;
+    }
+}
+
+/// Anything that is not a plain read is refused before it runs, whatever the safe mode:
+/// writes (with or without rows back), locks, and a read without columns.
+#[tokio::test]
+async fn stream_refuses_writes() {
+    for fx in all_fixtures().await {
+        let k = fx.kind;
+        let big = fx.q("big");
+        let placeholder = if fx.d() == Dialect::Postgres {
+            "CAST($1::text AS integer)"
+        } else {
+            "?"
+        };
+        let mut refused = vec![
+            plain(format!("DELETE FROM {big}")),
+            plain(format!("UPDATE {big} SET label = 'x'")),
+            plain(format!("INSERT INTO {big} (id, label) VALUES (0, 'x')")),
+            plain(format!("SELECT id FROM {big} FOR UPDATE")),
+            Statement {
+                sql: format!("DELETE FROM {big} WHERE id > {placeholder}"),
+                params: vec![SqlParam::Text("0".into())],
+            },
+        ];
+        match k {
+            DriverKind::Postgres => {
+                refused.push(plain(format!("DELETE FROM {big} RETURNING id")));
+                // A read that returns no column.
+                refused.push(plain(format!("SELECT FROM {big}")));
+            }
+            DriverKind::MariaDb | DriverKind::Sqlite => {
+                refused.push(plain(format!("DELETE FROM {big} RETURNING id")));
+            }
+            _ => refused.push(plain(format!("SELECT id INTO @x FROM {big} LIMIT 1"))),
+        }
+        for stmt in refused {
+            let what = format!("{k:?}: {}", stmt.sql);
+            let (task, mut rx) = spawn_stream(&fx.s, stmt, STREAM_QUEUE);
+            let err = task.await.unwrap().expect_err(&what);
+            assert_eq!(err.kind, ErrorKind::Invalid, "{what}: {}", err.message);
+            assert!(rx.recv().await.is_none(), "{what}: nothing streamed");
+        }
+        assert_eq!(fx.count_big().await, CellValue::Int(ROWS as i64), "{k:?}");
+        let rs =
+            fx.s.query(&plain(format!(
+                "SELECT COUNT(*) FROM {big} WHERE label = 'x'"
+            )))
+            .await
+            .unwrap();
+        assert_eq!(rs.rows[0][0], CellValue::Int(0), "{k:?}: nothing changed");
         fx.assert_usable().await;
     }
 }
