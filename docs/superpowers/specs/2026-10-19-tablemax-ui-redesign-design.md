@@ -713,12 +713,12 @@ en-tête de grille 30, lignes 26, numéros 46 ; barre du bas 42, contrôles 26 ;
 
 > Amendement 2026-12-08 (#156) : une entrée du keymap liste les combinaisons de l'action,
 > la principale d'abord puis les alternatives, séparées par une espace (`Ctrl+Tab Mod+J
-> Mod+PageDown`) ; au plus 4, chacune dans la grammaire, vérifié des deux côtés
+> Mod+PageDown`) ; au plus 4, chacune dans la grammaire, sans doublon, vérifié des deux côtés
 > (`keymapEntrySpecs` / `is_valid_keymap_entry`) ; une entrée d'une seule combinaison les
 > remplace toutes, comme avant. Réglages, comme le champ de raccourci de TablePlus : chaque
 > combinaison d'une ligne est un bouton (« Change shortcut: <action> (<touches>) ») qui
 > enregistre une nouvelle combinaison à sa place, les autres gardées ; une combinaison que
-> l'action a déjà est refusée ; revenir aux défauts (même écrits autrement) efface l'entrée ;
+> l'action a déjà, ou qu'une grille focalisée garde (#149), est refusée ; revenir aux défauts (même écrits autrement) efface l'entrée ;
 > Reset remet toutes les combinaisons par défaut. Le bouton « Change » disparaît.
 
 Règle : un raccourci n'existe que dans son contexte (grille, éditeur, barre de filtres) quand
