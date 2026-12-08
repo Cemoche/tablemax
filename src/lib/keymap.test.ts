@@ -17,8 +17,11 @@ import {
   gridKeyAnywhere,
   gridKeyFor,
   isKeymapActionId,
+  KEYMAP_COMBOS_MAX,
+  keymapEntrySpecs,
   shadowingAction,
   isValidShortcut,
+  withCombination,
   useAction,
   useEffectiveShortcut,
 } from "./keymap";
@@ -348,6 +351,52 @@ test("effectiveShortcut takes a valid override and falls back on unknown or inva
   expect(effectiveShortcut("query.new", { "query.new": 42 } as unknown as Record<string, string>)).toBe("Mod+T");
   // An inherited property is not an override.
   expect(effectiveShortcut("query.new", Object.create({ "query.new": "Mod+N" }))).toBe("Mod+T");
+});
+
+test("single_alternate_entry: an entry lists the action's combinations, main one first, separated by spaces (#156)", () => {
+  expect(keymapEntrySpecs("Mod+K")).toEqual(["Mod+K"]);
+  expect(keymapEntrySpecs("Ctrl+Tab Mod+J Mod+PageDown")).toEqual(["Ctrl+Tab", "Mod+J", "Mod+PageDown"]);
+  for (const bad of ["", " ", "Mod+K ", " Mod+K", "Mod+K  Mod+J", "Mod+K Mod-J", "Mod+K,Mod+J", "Mod+J Mod+J", "Mod+Shift+J Shift+Mod+J", 42, null]) {
+    expect(keymapEntrySpecs(bad), JSON.stringify(bad)).toBeNull();
+  }
+  const fkeys = (n: number) => Array.from({ length: n }, (_, i) => `F${i + 1}`).join(" ");
+  expect(keymapEntrySpecs(fkeys(KEYMAP_COMBOS_MAX))).toHaveLength(KEYMAP_COMBOS_MAX);
+  expect(keymapEntrySpecs(fkeys(KEYMAP_COMBOS_MAX + 1))).toBeNull();
+  // Every action's defaults fit in one entry.
+  for (const a of KEYMAP_ACTIONS) {
+    for (const mac of [false, true]) {
+      expect(effectiveShortcuts(a.id, {}, mac).length, a.id).toBeLessThanOrEqual(KEYMAP_COMBOS_MAX);
+    }
+  }
+});
+
+test("single_alternate_entry: the effective combinations are the entry's list; a single spec still replaces them all", () => {
+  const keymap = { "tab.next": "Ctrl+Tab Mod+J Mod+PageDown" };
+  expect(effectiveShortcuts("tab.next", keymap, false)).toEqual(["Ctrl+Tab", "Mod+J", "Mod+PageDown"]);
+  expect(effectiveShortcut("tab.next", keymap, false)).toBe("Ctrl+Tab");
+  expect(alternateShortcuts("tab.next", keymap, false)).toEqual(["Mod+J", "Mod+PageDown"]);
+  expect(effectiveShortcuts("tab.next", { "tab.next": "Alt+N" }, false)).toEqual(["Alt+N"]);
+  expect(alternateShortcuts("tab.next", { "tab.next": "Alt+N" }, false)).toEqual([]);
+  // A bad list falls back on the defaults, as a bad spec does.
+  expect(effectiveShortcuts("tab.next", { "tab.next": "Ctrl+Tab Mod-J" }, false)).toEqual(["Ctrl+Tab", "Mod+]", "Mod+PageDown"]);
+});
+
+test("single_alternate_rebind: withCombination changes one combination and keeps the others (#156)", () => {
+  // An alternate: the main combination and the other alternate stay.
+  expect(withCombination({}, "tab.next", 1, "Mod+J", false)).toEqual({ "tab.next": "Ctrl+Tab Mod+J Mod+PageDown" });
+  // The main one, on top of an edited alternate.
+  expect(withCombination({ "tab.next": "Ctrl+Tab Mod+J Mod+PageDown" }, "tab.next", 0, "Alt+N", false)).toEqual({
+    "tab.next": "Alt+N Mod+J Mod+PageDown",
+  });
+  // Back to the defaults (spelled either way): the entry goes.
+  expect(withCombination({ "tab.next": "Ctrl+Tab Mod+J Mod+PageDown", "query.new": "Mod+N" }, "tab.next", 1, "Ctrl+]", false)).toEqual(
+    { "query.new": "Mod+N" },
+  );
+  // A one-combination action: the entry is that combination, as before.
+  expect(withCombination({}, "query.new", 0, "Mod+Shift+N", false)).toEqual({ "query.new": "Mod+Shift+N" });
+  expect(withCombination({ "query.new": "Mod+Shift+N" }, "query.new", 0, "Mod+T", false)).toEqual({});
+  // An entry saved before #156 (one combination for all) is edited as the list it shows.
+  expect(withCombination({ "tab.next": "Alt+N" }, "tab.next", 0, "Alt+M", false)).toEqual({ "tab.next": "Alt+M" });
 });
 
 test("isKeymapActionId knows the registry ids only", () => {
