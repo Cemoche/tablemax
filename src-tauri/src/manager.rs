@@ -43,6 +43,7 @@ use crate::driver::dml::{
     ApplyOutcome, RowChange, RowKey, STALE_ROW, build_cell_size, build_cell_value, build_change,
     render_preview, suggests_schema_change,
 };
+use crate::driver::graph::SchemaGraph;
 use crate::driver::meta::TableInfo;
 use crate::driver::query::{
     Filter, FilterCombine, Statement, WherePreview, build_filtered_count, build_page, read_count,
@@ -53,6 +54,7 @@ use crate::driver::{
     PageRequest, ResultSet, RowCount, Session, SessionBase, StatementOutcome,
 };
 use crate::error::{AppError, AppResult, ErrorKind};
+use crate::flags;
 use crate::history::{self, HistoryEntry, NewHistoryEntry};
 use crate::import::{self, IMPORT_TTL, ImportPreview, ImportResult, LastPick, PendingImports};
 use crate::safety::{self, SafeMode};
@@ -279,6 +281,31 @@ impl Drop for EndBatch<'_> {
     }
 }
 
+/// Claims the session for one batch: refused (`Invalid`) while another runs there. The
+/// returned guard uninstalls the batch's ctl when dropped. A cancel loop left over from a
+/// previous batch may still have a re-sent cancel in flight; this waits for it to land
+/// (at most [`CANCEL_TIMEOUT`]) so it cannot hit the new batch. A cancel requested for the
+/// new batch meanwhile is recorded on its ctl, for the caller to honour.
+async fn begin_batch(entry: &SqlSession) -> AppResult<(Arc<BatchCtl>, EndBatch<'_>)> {
+    let ctl = Arc::new(BatchCtl::default());
+    {
+        let mut cur = entry.current();
+        if cur.is_some() {
+            return Err(AppError::new(
+                ErrorKind::Invalid,
+                "a query is already running",
+            ));
+        }
+        *cur = Some(ctl.clone());
+    }
+    let end = EndBatch(entry, ctl.clone());
+    let deadline = Instant::now() + CANCEL_TIMEOUT;
+    while entry.resend_loops.load(SeqCst) > 0 && Instant::now() < deadline {
+        tokio::time::sleep(POLL).await;
+    }
+    Ok((ctl, end))
+}
+
 /// Decrements the session's live cancel-loop count and frees the batch's loop slot.
 struct EndResendLoop<'a>(&'a SqlSession, &'a BatchCtl);
 
@@ -341,6 +368,7 @@ async fn connect(
     traffic: Option<&Arc<Traffic>>,
 ) -> AppResult<AnySession> {
     check_mongo_config(cfg)?;
+    check_redis_config(cfg)?;
     let mut params = connect_params(cfg, password, tunnel);
     if tunnel.is_none() && counted(cfg) {
         params.traffic = traffic.cloned();
@@ -362,8 +390,15 @@ fn counted(cfg: &ConnectionConfig) -> bool {
 fn workspace_capabilities(cfg: &ConnectionConfig) -> Capabilities {
     Capabilities {
         throughput: counted(cfg),
+        diagrams: diagrams_on(cfg.kind, std::env::var(flags::ENV_VAR).ok().as_deref()),
         ..driver::capabilities(cfg.kind)
     }
+}
+
+/// Whether a workspace of `kind` offers ER diagrams: its driver draws them and, while they
+/// are being built, `experimental` (the `TABLEMAX_EXPERIMENTAL` value) names `diagrams`.
+fn diagrams_on(kind: DriverKind, experimental: Option<&str>) -> bool {
+    driver::capabilities(kind).diagrams && flags::experimental_in(experimental, "diagrams")
 }
 
 fn connect_params(
@@ -410,6 +445,45 @@ fn check_mongo_config_with(cfg: &ConnectionConfig, enabled: bool) -> AppResult<(
             ErrorKind::Invalid,
             "the MongoDB settings of this connection are missing",
         ));
+    }
+    Ok(())
+}
+
+/// [`check_redis_config_with`] with the `redis` experimental flag.
+fn check_redis_config(cfg: &ConnectionConfig) -> AppResult<()> {
+    check_redis_config_with(cfg, crate::flags::experimental("redis"))
+}
+
+/// Longest Redis key separator, in characters (spec R7).
+const REDIS_SEPARATOR_MAX_CHARS: usize = 8;
+
+/// Refuses a Redis connection (to save, test or open) while the feature is off
+/// (`enabled`), with a TLS mode the driver does not offer, a database that is not an
+/// index (`""` or absent = 0), or a key separator with a `\` or longer than
+/// [`REDIS_SEPARATOR_MAX_CHARS`]. Other drivers pass.
+fn check_redis_config_with(cfg: &ConnectionConfig, enabled: bool) -> AppResult<()> {
+    if cfg.kind != DriverKind::Redis {
+        return Ok(());
+    }
+    crate::flags::ensure_redis_enabled(enabled)?;
+    let invalid = |m: &str| Err(AppError::new(ErrorKind::Invalid, m));
+    if !driver::tls::ssl_modes_for(cfg.kind).contains(&cfg.ssl.mode) {
+        return invalid(
+            "Redis connections support the TLS modes disable, require, verify-ca and verify-full only",
+        );
+    }
+    let db = cfg.database.as_deref().unwrap_or_default();
+    let index = db.bytes().all(|b| b.is_ascii_digit()) && db.parse::<u32>().is_ok();
+    if !db.is_empty() && !index {
+        return invalid("the Redis database must be a number (0, 1, 2…)");
+    }
+    if let Some(redis) = &cfg.redis {
+        if redis.separator.contains('\\') {
+            return invalid("the key separator cannot contain a backslash");
+        }
+        if redis.separator.chars().count() > REDIS_SEPARATOR_MAX_CHARS {
+            return invalid("the key separator is 8 characters at most");
+        }
     }
     Ok(())
 }
@@ -637,6 +711,7 @@ impl SessionManager {
         ssh_secret: Option<String>,
     ) -> AppResult<ConnectionConfig> {
         check_mongo_config(&cfg)?;
+        check_redis_config(&cfg)?;
         let (st, sec) = (self.store.clone(), self.secrets.clone());
         blocking(move || store::save_connection(&st, sec.as_ref(), cfg, password, ssh_secret)).await
     }
@@ -719,13 +794,27 @@ impl SessionManager {
         let (st, sec, id) = (self.store.clone(), self.secrets.clone(), id.to_string());
         let queries = self.queries_dir.clone();
         blocking(move || {
-            // Saved queries may hold sensitive values like the history: remove them
-            // first and keep the connection when that fails, so the user can retry
-            // (a missing folder is fine).
-            if let Some(dir) = queries {
-                saved_queries::remove_connection_dir(&dir, &id)?;
+            // Saved queries may hold sensitive values like the history: they go with
+            // the connection. Their folder is moved aside first (a failure there keeps
+            // everything, so the user can retry), then the connection is deleted. The
+            // folder goes back if the connection is still saved afterwards (fail-safe:
+            // also when that cannot be read), else it is removed. Whatever is left aside
+            // (the app died, a step failed) is settled at the next start
+            // (`saved_queries::recover_parked`).
+            let parked = match &queries {
+                Some(dir) => saved_queries::park_connection_dir(dir, &id)?,
+                None => None,
+            };
+            let deleted = store::delete_connection(&st, sec.as_ref(), &id);
+            if let Some(p) = parked {
+                // Best effort: the delete's own outcome is the one to report.
+                let _ = if deleted.is_err() && st.exists(&id).unwrap_or(true) {
+                    p.restore()
+                } else {
+                    p.remove()
+                };
             }
-            store::delete_connection(&st, sec.as_ref(), &id)
+            deleted
         })
         .await
     }
@@ -795,8 +884,10 @@ impl SessionManager {
         let Some(ssh) = ssh_of(cfg) else {
             return Ok(None);
         };
-        // Nothing reaches the SSH server for a MongoDB connection that would be refused.
+        // Nothing reaches the SSH server for a MongoDB or Redis connection that would be
+        // refused.
         check_mongo_tunnel_with(cfg, crate::flags::experimental("mongodb"))?;
+        check_redis_config(cfg)?;
         with_ssh_timeout(async {
             let secret = self.resolve_ssh_secret(cfg, ssh, ssh_secret).await?;
             let (config, ssh) = (self.ssh_config.clone(), ssh.clone());
@@ -1326,7 +1417,12 @@ impl SessionManager {
     ) -> AppResult<Vec<String>> {
         let (browse, stmts) = self.build_changes(workspace_id, obj, changes).await?;
         let d = browse.dialect();
-        Ok(stmts.iter().map(|s| render_preview(d, s)).collect())
+        // MySQL / MariaDB under a known NO_BACKSLASH_ESCAPES: `\` is shown single (#44).
+        let escapes = d != Dialect::MySql || browse.backslash_escapes().await;
+        Ok(stmts
+            .iter()
+            .map(|s| render_preview(d, s, escapes))
+            .collect())
     }
 
     /// Applies `changes` in one transaction on the browse connection (the only write path
@@ -1551,7 +1647,7 @@ impl SessionManager {
                     "only PostgreSQL connections switch database; use the schema instead",
                 ));
             }
-            if db.is_empty() {
+            if db.trim().is_empty() {
                 return Err(AppError::new(ErrorKind::Invalid, "database name is empty"));
             }
         }
@@ -1674,25 +1770,8 @@ impl SessionManager {
                 ));
             }
         }
-        let ctl = Arc::new(BatchCtl::default());
-        {
-            let mut cur = entry.current();
-            if cur.is_some() {
-                return Err(AppError::new(
-                    ErrorKind::Invalid,
-                    "a query is already running",
-                ));
-            }
-            *cur = Some(ctl.clone());
-        }
-        let _end = EndBatch(&entry, ctl.clone());
-        // A cancel loop left over from a previous batch may still have a re-sent cancel
-        // in flight; let it land before our first statement. A cancel requested for
-        // this batch meanwhile is recorded on `ctl` and honoured below.
-        let deadline = Instant::now() + CANCEL_TIMEOUT;
-        while entry.resend_loops.load(SeqCst) > 0 && Instant::now() < deadline {
-            tokio::time::sleep(POLL).await;
-        }
+        // A cancel requested for this batch while it starts is honoured below.
+        let (ctl, _end) = begin_batch(&entry).await?;
 
         let history_conn = self
             .state()
@@ -1742,19 +1821,62 @@ impl SessionManager {
         let entry = self.sql_entry(session_id)?;
         request_cancel(&entry).await
     }
+
+    /// Runs one read on a dedicated SQL session as its batch (see [`Self::execute_batch`]):
+    /// refused while a batch runs there (and a batch is refused meanwhile),
+    /// [`Self::cancel`] sends the driver's cancel, and an error that follows a cancel
+    /// request is `Cancelled`. No history, no safe mode: for catalog reads only.
+    async fn read_on_session<T, F, Fut>(&self, session_id: &str, read: F) -> AppResult<T>
+    where
+        F: FnOnce(Arc<dyn Session>) -> Fut,
+        Fut: Future<Output = AppResult<T>>,
+    {
+        let entry = self.sql_entry(session_id)?;
+        let (ctl, _end) = begin_batch(&entry).await?;
+        let cancelled = || AppError::new(ErrorKind::Cancelled, "query cancelled");
+        // In flight before the flag is read, as in `execute_batch`.
+        ctl.in_statement.store(true, SeqCst);
+        if ctl.cancel_requested.load(SeqCst) {
+            return Err(cancelled());
+        }
+        let result = read(entry.session.clone()).await;
+        ctl.in_statement.store(false, SeqCst);
+        match result {
+            Err(_) if ctl.cancel_requested.load(SeqCst) => Err(cancelled()),
+            other => other,
+        }
+    }
+
+    /// The ER graph of `schema` (`None` = the engine's default) read on the dedicated SQL
+    /// session `session_id`, as its batch ([`Self::read_on_session`]); never on `browse`.
+    pub async fn schema_graph(
+        &self,
+        session_id: &str,
+        schema: Option<&str>,
+    ) -> AppResult<SchemaGraph> {
+        self.read_on_session(session_id, |s| async move { s.schema_graph(schema).await })
+            .await
+    }
 }
 
 impl SessionManager {
     /// Tables, views and columns of `schema` for completion and the palette, cached per
     /// `(workspace, schema)` for [`CATALOG_TTL`]; `refresh` bypasses and refills the cache.
+    /// One fetch per key at a time: a miss that waited for another one's fetch is served
+    /// from the cache it filled. Shared, not copied (thousands of tables).
     pub async fn catalog(
         &self,
         workspace_id: &str,
         schema: Option<&str>,
         refresh: bool,
-    ) -> AppResult<Catalog> {
+    ) -> AppResult<Arc<Catalog>> {
         if !refresh && let Some(hit) = self.catalogs.get(workspace_id, schema) {
-            return Ok(Catalog::clone(&hit));
+            return Ok(hit);
+        }
+        let flight = self.catalogs.flight(workspace_id, schema);
+        let _fetching = flight.lock().await;
+        if !refresh && let Some(hit) = self.catalogs.get(workspace_id, schema) {
+            return Ok(hit);
         }
         // Taken before the fetch: a database switch in between discards the result.
         let generation = self.catalogs.generation(workspace_id);
@@ -1764,7 +1886,7 @@ impl SessionManager {
             .put(workspace_id, schema, generation, fresh.clone(), || {
                 self.state().workspaces.contains_key(workspace_id)
             });
-        Ok(Catalog::clone(&fresh))
+        Ok(fresh)
     }
 
     /// Functions and procedures of `schema` (every user schema when `None` on PostgreSQL).
@@ -1804,7 +1926,7 @@ impl SessionManager {
                 "only PostgreSQL connections switch database; use the schema instead",
             ));
         }
-        if database.is_empty() {
+        if database.trim().is_empty() {
             return Err(AppError::new(ErrorKind::Invalid, "database name is empty"));
         }
         self.unbind_stale_keyring(&mut r).await?;
@@ -2020,7 +2142,9 @@ mod tests {
     use crate::driver::tls::{SslConfig, SslMode};
     use crate::driver::{Canceller, DbObject, ObjectKind, ObjectRef, SortDir};
     use crate::secrets::{MemorySecretStore, SecretKey, SecretKind};
-    use crate::store::{EnvTag, MongoAuth, MongoSettings, PasswordMode, SshAuth, SshSettings};
+    use crate::store::{
+        EnvTag, MongoAuth, MongoSettings, PasswordMode, RedisSettings, SshAuth, SshSettings,
+    };
     use crate::value::{CellValue, EXACT_COUNT_THRESHOLD};
 
     const WAIT: Duration = Duration::from_secs(10);
@@ -2083,6 +2207,7 @@ mod tests {
             ssh: None,
             safe_mode: None,
             mongo: None,
+            redis: None,
         }
     }
 
@@ -2562,6 +2687,8 @@ mod tests {
             workspace_id: "w".into(),
             connection_id: "c".into(),
             dialect: Some(Dialect::Sqlite),
+            // The driver's capabilities: `diagrams` true here, while a real workspace
+            // says false without the experimental flag (`workspace_capabilities`).
             capabilities: driver::capabilities(DriverKind::Sqlite),
             server_version: "3".into(),
             database: None,
@@ -2570,9 +2697,9 @@ mod tests {
         assert_eq!(
             info,
             serde_json::json!({"workspaceId": "w", "connectionId": "c", "dialect": "sqlite", "serverVersion": "3", "database": null,
-                "capabilities": {"sqlEditor": true, "gridEditing": true, "routines": true, "ddl": true,
+                "capabilities": {"keyValue": false, "sqlEditor": true, "gridEditing": true, "routines": true, "ddl": true,
                     "foreignKeys": true, "documents": false, "databaseSwitch": false,
-                    "throughput": false, "boards": false,
+                    "throughput": false, "boards": false, "diagrams": true,
                     "structureEditing": driver::structure_editing_ready(DriverKind::Sqlite),
                     "users": false, "processes": false}})
         );
@@ -2699,6 +2826,11 @@ mod tests {
         }
         async fn catalog(&self, schema: Option<&str>) -> AppResult<Catalog> {
             let n = self.0.fetch_add(1, Ordering::SeqCst) + 1;
+            // A fetch is never instant: a concurrent request gets to run meanwhile.
+            tokio::task::yield_now().await;
+            if schema == Some("fail") && n == 1 {
+                return Err(AppError::new(ErrorKind::Query, "stub failure"));
+            }
             Ok(Catalog {
                 schema: Some(format!("{}#{n}", schema.unwrap_or("-"))),
                 tables: vec![],
@@ -2769,7 +2901,13 @@ mod tests {
         let other = insert_catalog_workspace(&fx, "w2");
         let get = |ws: &'static str, schema: Option<&'static str>, refresh| {
             let mgr = &fx.mgr;
-            async move { mgr.catalog(ws, schema, refresh).await.unwrap().schema }
+            async move {
+                mgr.catalog(ws, schema, refresh)
+                    .await
+                    .unwrap()
+                    .schema
+                    .clone()
+            }
         };
         assert_eq!(get("w1", Some("a"), false).await.as_deref(), Some("a#1"));
         assert_eq!(get("w1", Some("a"), false).await.as_deref(), Some("a#1"));
@@ -2797,6 +2935,70 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn concurrent_catalog_misses_fetch_once() {
+        let fx = fixture();
+        let calls = insert_catalog_workspace(&fx, "w1");
+        let (a, b) = tokio::join!(
+            fx.mgr.catalog("w1", Some("a"), false),
+            fx.mgr.catalog("w1", Some("a"), false)
+        );
+        let (a, b) = (a.unwrap(), b.unwrap());
+        assert_eq!(a.schema.as_deref(), Some("a#1"));
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "the second miss joins the first"
+        );
+        // Both get the cached catalog itself, not a copy.
+        assert!(Arc::ptr_eq(&a, &b));
+        let hit = fx.mgr.catalog("w1", Some("a"), false).await.unwrap();
+        assert!(Arc::ptr_eq(&a, &hit));
+        // Other keys are fetched for themselves.
+        let (a, b) = tokio::join!(
+            fx.mgr.catalog("w1", Some("b"), false),
+            fx.mgr.catalog("w1", Some("c"), false)
+        );
+        assert_eq!(a.unwrap().schema.as_deref(), Some("b#2"));
+        assert_eq!(b.unwrap().schema.as_deref(), Some("c#3"));
+        // A refresh never reuses another request's answer: it fetches again.
+        let (a, b) = tokio::join!(
+            fx.mgr.catalog("w1", Some("a"), true),
+            fx.mgr.catalog("w1", Some("a"), true)
+        );
+        assert_eq!(a.unwrap().schema.as_deref(), Some("a#4"));
+        assert_eq!(b.unwrap().schema.as_deref(), Some("a#5"));
+    }
+
+    #[tokio::test]
+    async fn a_failed_or_dropped_catalog_fetch_releases_its_key() {
+        let fx = fixture();
+        let calls = insert_catalog_workspace(&fx, "w1");
+        // The first fetch fails: the miss waiting for it fetches for itself.
+        let (a, b) = tokio::join!(
+            fx.mgr.catalog("w1", Some("fail"), false),
+            fx.mgr.catalog("w1", Some("fail"), false)
+        );
+        assert_eq!(a.unwrap_err().kind, ErrorKind::Query);
+        assert_eq!(b.unwrap().schema.as_deref(), Some("fail#2"));
+        // A fetch dropped halfway (its caller went away) lets the waiting one fetch.
+        let waiting = fx.mgr.catalog("w1", Some("x"), false);
+        tokio::pin!(waiting);
+        let dropped = fx.mgr.catalog("w1", Some("x"), false);
+        tokio::select! {
+            biased;
+            _ = dropped => unreachable!("still fetching"),
+            _ = &mut waiting => unreachable!("waits for the other fetch"),
+            () = std::future::ready(()) => {}
+        }
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            3,
+            "the dropped fetch had started"
+        );
+        assert_eq!(waiting.await.unwrap().schema.as_deref(), Some("x#4"));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn catalog_expires_after_the_ttl() {
         let dir = tempfile::tempdir().unwrap();
         let secrets = Arc::new(MemorySecretStore::new());
@@ -2812,9 +3014,33 @@ mod tests {
         fx.mgr.catalog("w1", None, false).await.unwrap();
         fx.mgr.catalog("w1", None, false).await.unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 1);
-        tokio::time::sleep(Duration::from_millis(60)).await;
+        tokio::time::advance(Duration::from_millis(29)).await;
+        fx.mgr.catalog("w1", None, false).await.unwrap();
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "still fresh just before the TTL"
+        );
+        tokio::time::advance(Duration::from_millis(1)).await;
         fx.mgr.catalog("w1", None, false).await.unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn blank_database_names_are_invalid() {
+        let fx = fixture();
+        insert_catalog_workspace(&fx, "w1");
+        for name in ["", " ", "\t \n"] {
+            let e = fx.mgr.switch_database("w1", name).await.unwrap_err();
+            assert_eq!(e.kind, ErrorKind::Invalid, "{name:?}: {}", e.message);
+            assert_eq!(e.message, "database name is empty");
+            let e = fx
+                .mgr
+                .open_sql_session_on("w1", Some(name))
+                .await
+                .unwrap_err();
+            assert_eq!(e.kind, ErrorKind::Invalid, "{name:?}: {}", e.message);
+        }
     }
 
     #[tokio::test]
@@ -3732,6 +3958,67 @@ mod tests {
         assert_eq!(secrets.gets.load(Ordering::SeqCst), 1);
     }
 
+    /// A delete that fails at the keyring keeps the connection AND its saved queries
+    /// (the user retries); one that succeeds leaves no folder behind.
+    #[tokio::test]
+    async fn failed_delete_keeps_the_saved_queries() {
+        let dir = tempfile::tempdir().unwrap();
+        let queries = dir.path().join("queries");
+        let mgr = manager(&dir, Arc::new(BrokenSecrets)).with_queries_dir(queries.clone());
+        let mut c = cfg(DriverKind::Postgres, PasswordMode::None);
+        c.id = "c1".into();
+        mgr.store.upsert(&c).unwrap();
+        mgr.saved_query_write("c1", "q", "select 1").await.unwrap();
+
+        let err = mgr.delete_connection("c1").await.unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Secret);
+        assert_eq!(mgr.list_connections().await.unwrap().len(), 1);
+        assert_eq!(mgr.saved_query_read("c1", "q").await.unwrap(), "select 1");
+        let names: Vec<String> = std::fs::read_dir(&queries)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["c1"], "nothing parked is left behind");
+
+        // The same delete with a working keyring removes the row and the folder.
+        let mgr =
+            manager(&dir, Arc::new(MemorySecretStore::new())).with_queries_dir(queries.clone());
+        mgr.delete_connection("c1").await.unwrap();
+        assert!(mgr.list_connections().await.unwrap().is_empty());
+        assert_eq!(std::fs::read_dir(&queries).unwrap().count(), 0);
+    }
+
+    /// The app died during a delete (folder moved aside, row kept), a query was saved
+    /// since, then a new delete fails: the old and the new queries are both kept.
+    #[tokio::test]
+    async fn failed_delete_after_a_crash_keeps_old_and_new_queries() {
+        let dir = tempfile::tempdir().unwrap();
+        let queries = dir.path().join("queries");
+        let mgr = manager(&dir, Arc::new(BrokenSecrets)).with_queries_dir(queries.clone());
+        let mut c = cfg(DriverKind::Postgres, PasswordMode::None);
+        c.id = "c1".into();
+        mgr.store.upsert(&c).unwrap();
+        mgr.saved_query_write("c1", "old", "select 1")
+            .await
+            .unwrap();
+        drop(saved_queries::park_connection_dir(&queries, "c1").unwrap());
+        mgr.saved_query_write("c1", "new", "select 2")
+            .await
+            .unwrap();
+
+        mgr.delete_connection("c1").await.unwrap_err();
+        let names: Vec<String> = mgr
+            .saved_queries_list("c1")
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|q| q.name)
+            .collect();
+        assert_eq!(names, ["new", "old"]);
+        assert_eq!(mgr.saved_query_read("c1", "old").await.unwrap(), "select 1");
+        assert_eq!(std::fs::read_dir(&queries).unwrap().count(), 1);
+    }
+
     #[tokio::test]
     async fn test_connection_with_downgraded_tls_requires_password() {
         let secrets = Arc::new(CountingSecrets {
@@ -3816,6 +4103,90 @@ mod tests {
         assert!(err.message.contains("MongoDB settings"), "{}", err.message);
         // Other drivers are not concerned, flag or not.
         check_mongo_config_with(&cfg(DriverKind::Postgres, PasswordMode::Ask), false).unwrap();
+    }
+
+    fn redis_cfg() -> ConnectionConfig {
+        let mut c = cfg(DriverKind::Redis, PasswordMode::None);
+        c.port = 6379;
+        c.database = Some("3".into());
+        c.ssl = SslConfig {
+            mode: SslMode::Disable,
+            ..Default::default()
+        };
+        c.redis = Some(RedisSettings::default());
+        c
+    }
+
+    #[test]
+    fn redis_config_checks() {
+        let ok = redis_cfg();
+        check_redis_config_with(&ok, true).unwrap();
+        let err = check_redis_config_with(&ok, false).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Invalid);
+        assert!(err.message.contains("experimental"), "{}", err.message);
+
+        let with = |f: &dyn Fn(&mut ConnectionConfig)| {
+            let mut c = redis_cfg();
+            f(&mut c);
+            check_redis_config_with(&c, true)
+        };
+        for mode in [
+            SslMode::Disable,
+            SslMode::Require,
+            SslMode::VerifyCa,
+            SslMode::VerifyFull,
+        ] {
+            with(&|c| c.ssl.mode = mode).unwrap();
+        }
+        let err = with(&|c| c.ssl.mode = SslMode::Prefer).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Invalid);
+        assert!(err.message.contains("TLS modes"), "{}", err.message);
+
+        for db in [None, Some(""), Some("0"), Some("15"), Some("4294967295")] {
+            with(&|c| c.database = db.map(Into::into)).unwrap();
+        }
+        for db in ["x", "-1", "+1", " 1", "1.5", "4294967296", "db3"] {
+            let err = with(&|c| c.database = Some(db.into())).unwrap_err();
+            assert_eq!(err.kind, ErrorKind::Invalid, "{db:?}");
+            assert!(err.message.contains("database"), "{}", err.message);
+        }
+
+        let separator = |sep: &str| {
+            Some(RedisSettings {
+                separator: sep.into(),
+            })
+        };
+        for sep in ["", ":", "::", "/", "12345678", "éééééééé"] {
+            with(&|c| c.redis = separator(sep)).unwrap();
+        }
+        for sep in ["\\", "a\\b", "123456789"] {
+            let err = with(&|c| c.redis = separator(sep)).unwrap_err();
+            assert_eq!(err.kind, ErrorKind::Invalid, "{sep:?}");
+            assert!(err.message.contains("separator"), "{}", err.message);
+        }
+        // Without settings: the defaults (":").
+        with(&|c| c.redis = None).unwrap();
+        // Other drivers are not concerned, flag or not.
+        check_redis_config_with(&cfg(DriverKind::Postgres, PasswordMode::Ask), false).unwrap();
+        check_redis_config_with(&mongo_cfg(SslMode::Prefer), false).unwrap();
+    }
+
+    /// With the flag off (it is unless `TABLEMAX_EXPERIMENTAL` names `redis`), saving a
+    /// Redis connection is refused before anything is stored.
+    #[tokio::test]
+    async fn redis_save_is_refused_without_the_flag() {
+        if crate::flags::experimental("redis") {
+            return;
+        }
+        let fx = fixture();
+        let err = fx
+            .mgr
+            .save_connection(redis_cfg(), None, None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Invalid);
+        assert!(err.message.contains("experimental"), "{}", err.message);
+        assert!(fx.mgr.list_connections().await.unwrap().is_empty());
     }
 
     fn unreachable_ssh() -> SshSettings {
@@ -3991,6 +4362,8 @@ mod tests {
             caps,
             Capabilities {
                 throughput: false,
+                // Decided by the experimental flag (`diagrams_capability_needs_the_flag`).
+                diagrams: caps.diagrams,
                 ..driver::capabilities(DriverKind::Postgres)
             }
         );
@@ -3998,5 +4371,234 @@ mod tests {
         let mut tunneled = socket.clone();
         tunneled.ssh = Some(ssh(SshAuth::Password));
         assert!(workspace_capabilities(&tunneled).throughput);
+    }
+
+    // ---- ER diagrams: the schema graph read on a dedicated session ----
+
+    /// A session whose first `schema_graph` (and every `execute`) waits for its canceller,
+    /// then fails like an interrupted driver call; later reads answer at once.
+    struct GraphSession {
+        reads: Arc<AtomicUsize>,
+        cancel: Arc<tokio::sync::Notify>,
+    }
+
+    struct NotifyCanceller(Arc<tokio::sync::Notify>);
+
+    #[async_trait]
+    impl Canceller for NotifyCanceller {
+        async fn cancel(&self) -> AppResult<()> {
+            self.0.notify_one();
+            Ok(())
+        }
+    }
+
+    impl GraphSession {
+        async fn interrupted(&self) -> AppError {
+            self.cancel.notified().await;
+            AppError::new(ErrorKind::Query, "interrupted")
+        }
+    }
+
+    #[async_trait]
+    impl SessionBase for GraphSession {
+        fn server_version(&self) -> String {
+            "stub".into()
+        }
+        async fn list_schemas(&self) -> AppResult<Vec<String>> {
+            Ok(vec![])
+        }
+        async fn list_objects(&self, _: Option<&str>) -> AppResult<Vec<DbObject>> {
+            Ok(vec![])
+        }
+        async fn count_rows(&self, _: &ObjectRef, _: u64) -> AppResult<RowCount> {
+            Ok(RowCount::Exact(0))
+        }
+        fn canceller(&self) -> Arc<dyn Canceller> {
+            Arc::new(NotifyCanceller(self.cancel.clone()))
+        }
+        async fn close(&self) -> AppResult<()> {
+            Ok(())
+        }
+        async fn catalog(&self, _: Option<&str>) -> AppResult<Catalog> {
+            Ok(Catalog {
+                schema: None,
+                tables: vec![],
+            })
+        }
+        async fn list_databases(&self) -> AppResult<Vec<String>> {
+            Ok(vec![])
+        }
+    }
+
+    #[async_trait]
+    impl Session for GraphSession {
+        fn dialect(&self) -> Dialect {
+            Dialect::Sqlite
+        }
+        async fn query(&self, _: &Statement) -> AppResult<ResultSet> {
+            Err(AppError::new(ErrorKind::Invalid, "stub"))
+        }
+        async fn query_full(&self, _: &Statement) -> AppResult<ResultSet> {
+            Err(AppError::new(ErrorKind::Invalid, "stub"))
+        }
+        async fn apply(&self, _: &[Statement], _: &[bool]) -> AppResult<ApplyOutcome> {
+            Err(AppError::new(ErrorKind::Invalid, "stub"))
+        }
+        async fn table_info(&self, _: &ObjectRef) -> AppResult<TableInfo> {
+            Err(AppError::new(ErrorKind::Invalid, "stub"))
+        }
+        async fn table_ddl(&self, _: &ObjectRef) -> AppResult<String> {
+            Err(AppError::new(ErrorKind::Invalid, "stub"))
+        }
+        async fn execute(&self, _: &str) -> AppResult<StatementOutcome> {
+            Err(self.interrupted().await)
+        }
+        async fn list_routines(&self, _: Option<&str>) -> AppResult<Vec<DbRoutine>> {
+            Ok(vec![])
+        }
+        async fn schema_graph(&self, schema: Option<&str>) -> AppResult<SchemaGraph> {
+            if self.reads.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Err(self.interrupted().await);
+            }
+            Ok(crate::driver::graph::GraphBuilder::new(schema.unwrap_or("main"), true).finish())
+        }
+    }
+
+    async fn graph_session(fx: &Fx) -> (String, Arc<AtomicUsize>) {
+        let ws = sqlite_ws(fx).await;
+        let reads = Arc::new(AtomicUsize::new(0));
+        let session: Arc<dyn Session> = Arc::new(GraphSession {
+            reads: reads.clone(),
+            cancel: Arc::default(),
+        });
+        let sid = fx
+            .mgr
+            .register_sql_session(&ws.workspace_id, session)
+            .await
+            .unwrap();
+        (sid, reads)
+    }
+
+    /// Starts the (blocking) first read of a `GraphSession` and waits until it runs.
+    async fn start_graph_read(
+        fx: &Fx,
+        sid: &str,
+        reads: &AtomicUsize,
+    ) -> tokio::task::JoinHandle<AppResult<SchemaGraph>> {
+        let (mgr, s) = (fx.mgr.clone(), sid.to_string());
+        let read = tokio::spawn(async move { mgr.schema_graph(&s, Some("public")).await });
+        tokio::time::timeout(WAIT, async {
+            while reads.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the read did not start");
+        read
+    }
+
+    #[tokio::test]
+    async fn schema_graph_runs_as_the_session_batch() {
+        let fx = fixture();
+        let (sid, reads) = graph_session(&fx).await;
+        let read = start_graph_read(&fx, &sid, &reads).await;
+        // While the graph is read, the session takes no batch and no second read.
+        let err = fx
+            .mgr
+            .execute_batch(&sid, sql(&["select 1"]), false, |_| {})
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Invalid);
+        assert_eq!(err.message, "a query is already running");
+        let err = fx.mgr.schema_graph(&sid, None).await.unwrap_err();
+        assert_eq!(err.message, "a query is already running");
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+        fx.mgr.cancel(&sid).await.unwrap();
+        let _ = tokio::time::timeout(WAIT, read)
+            .await
+            .expect("read did not stop");
+
+        // And while a batch runs, no read (a fresh session: no cancel left to wake it).
+        let (sid, reads) = graph_session(&fx).await;
+        let mut c = Collector::new();
+        let sink = c.sink();
+        let (mgr, s) = (fx.mgr.clone(), sid.clone());
+        let batch = tokio::spawn(async move {
+            mgr.execute_batch(&s, sql(&["select 1"]), false, sink)
+                .await
+        });
+        c.wait_for("started0").await;
+        let err = fx.mgr.schema_graph(&sid, None).await.unwrap_err();
+        assert_eq!(err.message, "a query is already running");
+        fx.mgr.cancel(&sid).await.unwrap();
+        tokio::time::timeout(WAIT, batch)
+            .await
+            .expect("batch did not stop")
+            .unwrap()
+            .unwrap();
+        assert_eq!(reads.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn schema_graph_is_cancelled_through_cancel() {
+        let fx = fixture();
+        let (sid, reads) = graph_session(&fx).await;
+        let read = start_graph_read(&fx, &sid, &reads).await;
+        tokio::time::timeout(WAIT, fx.mgr.cancel(&sid))
+            .await
+            .expect("cancel timed out")
+            .unwrap();
+        // The driver failed with its own error: after a cancel it is `Cancelled`.
+        let err = tokio::time::timeout(WAIT, read)
+            .await
+            .expect("read did not stop")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Cancelled);
+        // The session is free again and the cancel does not leak into the next read.
+        let g = fx.mgr.schema_graph(&sid, None).await.unwrap();
+        assert_eq!(g.schema, "main");
+        assert!(g.tables.is_empty());
+    }
+
+    #[tokio::test]
+    async fn stub_sessions_do_not_draw_diagrams() {
+        let fx = fixture();
+        let (sid, _) = stubborn_session(&fx, Duration::ZERO).await;
+        let err = fx.mgr.schema_graph(&sid, None).await.unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Invalid);
+        assert_eq!(err.message, "not supported by this connection");
+        // The refusal released the session.
+        let c = Collector::new();
+        fx.mgr
+            .execute_batch(&sid, sql(&["select 1"]), false, c.sink())
+            .await
+            .unwrap();
+        assert_eq!(c.all(), ["started0", "finished0", "batch:false"]);
+    }
+
+    #[tokio::test]
+    async fn unknown_session_is_not_found() {
+        let fx = fixture();
+        let err = fx.mgr.schema_graph("nope", None).await.unwrap_err();
+        assert_eq!(err.kind, ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn diagrams_capability_needs_the_flag() {
+        for kind in [
+            DriverKind::Postgres,
+            DriverKind::MySql,
+            DriverKind::MariaDb,
+            DriverKind::Sqlite,
+        ] {
+            assert!(diagrams_on(kind, Some("diagrams")), "{kind:?}");
+            assert!(diagrams_on(kind, Some("mongodb, diagrams")), "{kind:?}");
+            assert!(!diagrams_on(kind, None), "{kind:?}");
+            assert!(!diagrams_on(kind, Some("mongodb")), "{kind:?}");
+        }
+        assert!(!diagrams_on(DriverKind::MongoDb, Some("diagrams,mongodb")));
+        assert!(!diagrams_on(DriverKind::MongoDb, None));
+        assert!(!diagrams_on(DriverKind::Redis, Some("diagrams")));
     }
 }

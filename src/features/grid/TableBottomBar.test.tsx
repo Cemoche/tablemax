@@ -237,3 +237,42 @@ test("buttons act: + Row, Filters, pages; the page popover goes to an offset; Co
   await userEvent.keyboard("{Escape}");
   expect(d.columns.onOpenChange).toHaveBeenLastCalledWith(false);
 });
+
+test("structure_view_shows_the_add_button", async () => {
+  const user = userEvent.setup();
+  const e = strings.structureEdit;
+  const add = { label: e.columns.add, hint: e.columns.addHint, onClick: vi.fn(), disabled: false, ref: createRef<HTMLButtonElement>() };
+  const { rerender } = render(
+    <>
+      <TooltipLayer />
+      <TableBottomBar view="structure" onView={vi.fn()} panelIds={ids} data={null} add={add} />
+    </>,
+  );
+  const bar = screen.getByRole("group", { name: g.bottomBar });
+  // Where + Row sits in the data view, with its shortcut (Ctrl+I, grid.addRow).
+  const names = [...bar.querySelectorAll('[role="tab"], button')].map((el) => el.textContent);
+  expect(names).toEqual([g.view.data, g.view.structure, g.view.index, e.columns.add]);
+  const button = screen.getByRole("button", { name: e.columns.add });
+  expect(add.ref.current).toBe(button);
+  expect(button).toHaveAttribute("data-tooltip", e.columns.addHint);
+  expect(button).toHaveAttribute("data-tooltip-key", "Ctrl+I");
+  expect(button).toHaveAttribute("aria-keyshortcuts", "Control+I");
+  await user.click(button);
+  expect(add.onClick).toHaveBeenCalledTimes(1);
+  await user.unhover(button);
+  // Off (a commit runs, or row changes are pending): its tooltip still says why.
+  const off = { ...add, label: e.indexes.add, hint: e.store.rowChangesFirst, onClick: vi.fn(), disabled: true };
+  rerender(
+    <>
+      <TooltipLayer />
+      <TableBottomBar view="index" onView={vi.fn()} panelIds={ids} data={null} add={off} />
+    </>,
+  );
+  await expectSoftDisabled(user, screen.getByRole("button", { name: e.indexes.add }), e.store.rowChangesFirst, () =>
+    off.onClick.mock.calls.length > 0,
+  );
+  // The rows are shown: + Row, never the structure's button.
+  rerender(<TableBottomBar view="data" onView={vi.fn()} panelIds={ids} data={data()} add={add} />);
+  expect(screen.queryByRole("button", { name: e.columns.add })).toBeNull();
+  expect(screen.getByRole("button", { name: g.addRow })).toBeInTheDocument();
+});

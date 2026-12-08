@@ -1,12 +1,24 @@
-import { ChevronLeft, ChevronRight, Columns2, X } from "lucide-react";
+import { ChevronLeft, ChevronRight, Columns2, Funnel, X } from "lucide-react";
 import { type KeyboardEvent, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { useEffectiveShortcut } from "../../lib/keymap";
 import { formatShortcut } from "../../lib/platform";
 import { softDisabled } from "../../lib/softDisabled";
 import { strings } from "../../lib/strings";
+import { formatQuickFilter } from "../../lib/quickFilter";
 import { tip, tipIfCut } from "../../lib/tooltip";
+import { useGridViews } from "../../stores/gridViews";
 import { usePendingChanges } from "../../stores/pendingChanges";
-import { type Tab, type Workspace, capabilitiesOf, isQueryModified, useWorkspaces } from "../../stores/workspaces";
+import {
+  type PaneIndex,
+  type Tab,
+  type Workspace,
+  capabilitiesOf,
+  focusedPane,
+  isQueryModified,
+  paneActiveTabId,
+  paneTabs,
+  useWorkspaces,
+} from "../../stores/workspaces";
 import {
   ContextMenu,
   type MenuAnchor,
@@ -34,8 +46,12 @@ const iconButton = `flex size-7 shrink-0 items-center justify-center rounded-md 
  * Keyboard (tablist pattern): one Tab stop on the active tab; ←/→, Home/End move the focus;
  * Enter or Space activates; Delete closes; F2 renames; Shift+F10 or the menu key opens the
  * tab menu (New tab / Close / Close others / Rename…).
+ *
+ * Split view: one bar per pane, with that pane's tabs and active tab. The active capsule is
+ * filled in the focused pane and outlined (an inset ring) in the other: a shape, not only a colour.
  */
-export function TabBar({ workspace }: { workspace: Workspace }) {
+export function TabBar({ workspace, pane = 0 }: { workspace: Workspace; pane?: PaneIndex }) {
+  const focusPane = useWorkspaces((s) => s.focusPane);
   const activateTab = useWorkspaces((s) => s.activateTab);
   const closeTab = useWorkspaces((s) => s.closeTab);
   const closeOtherTabs = useWorkspaces((s) => s.closeOtherTabs);
@@ -45,7 +61,10 @@ export function TabBar({ workspace }: { workspace: Workspace }) {
   const backShortcut = formatShortcut(useEffectiveShortcut("nav.back"));
   const forwardShortcut = formatShortcut(useEffectiveShortcut("nav.forward"));
   const can = useCanNavigate(workspace);
-  const { id, tabs, activeTabId } = workspace;
+  const { id } = workspace;
+  const tabs = paneTabs(workspace, pane);
+  const activeTabId = paneActiveTabId(workspace, pane);
+  const paneFocused = !workspace.split || focusedPane(workspace) === pane;
   const { sqlEditor } = capabilitiesOf(workspace);
   const listRef = useRef<HTMLDivElement>(null);
   const [menu, setMenu] = useState<{ tabId: string; anchor: MenuAnchor } | null>(null);
@@ -55,6 +74,15 @@ export function TabBar({ workspace }: { workspace: Workspace }) {
    * keyboard or the menu ("active"), a tab after its rename by Enter or Escape.
    */
   const refocus = useRef<string | null>(null);
+  /**
+   * The bar's own actions (back, forward, the tab menu's New tab) act from this bar's pane,
+   * never from whichever pane was focused: it takes the focus first (a click that moved no
+   * focus, as on macOS, included).
+   */
+  const own = (act: () => void) => {
+    focusPane(id, pane);
+    act();
+  };
   const tabButton = (tabId: string | null) =>
     tabId ? (document.getElementById(tabDomId(id, tabId)) as HTMLElement | null) : null;
 
@@ -125,7 +153,7 @@ export function TabBar({ workspace }: { workspace: Workspace }) {
   };
 
   const menuItems = (tabId: string): MenuItem[] => [
-    ...(sqlEditor ? [{ label: S.tabMenu.newTab, run: () => openQueryTab(id) }] : []),
+    ...(sqlEditor ? [{ label: S.tabMenu.newTab, run: () => own(() => openQueryTab(id)) }] : []),
     ...(committing[tabId] === true ? [] : [{ label: S.tabMenu.close, run: () => close(tabId) }]),
     ...(tabs.length > 1
       ? [
@@ -150,7 +178,7 @@ export function TabBar({ workspace }: { workspace: Workspace }) {
         type="button"
         aria-label={S.back}
         {...tip(S.back, backShortcut)}
-        {...softDisabled(!can.back, () => goBack(id))}
+        {...softDisabled(!can.back, () => own(() => goBack(id)))}
         className={iconButton}
       >
         <ChevronLeft aria-hidden="true" size={16} />
@@ -159,7 +187,7 @@ export function TabBar({ workspace }: { workspace: Workspace }) {
         type="button"
         aria-label={S.forward}
         {...tip(S.forward, forwardShortcut)}
-        {...softDisabled(!can.forward, () => goForward(id))}
+        {...softDisabled(!can.forward, () => own(() => goForward(id)))}
         className={iconButton}
       >
         <ChevronRight aria-hidden="true" size={16} />
@@ -181,7 +209,12 @@ export function TabBar({ workspace }: { workspace: Workspace }) {
               data-tab-id={t.id}
               style={{ flexGrow: 1, flexShrink: 0, flexBasis: 0, minWidth: 120 }}
               className={`group relative flex h-7 min-w-0 items-center rounded-full ${
-                active ? "bg-tab-sel text-text" : "bg-tab text-tab-text hover:text-text"
+                active
+                  ? paneFocused
+                    ? "bg-tab-sel text-text"
+                    : // An inset ring, not a border: the label stays put when the focus swaps panes.
+                      "ring-1 ring-inset ring-text-2 text-text"
+                  : "bg-tab text-tab-text hover:text-text"
               }`}
               onMouseDown={(e) => {
                 if (e.button === 1) e.preventDefault(); // suppress autoscroll
@@ -233,7 +266,7 @@ export function TabBar({ workspace }: { workspace: Workspace }) {
                     role="tab"
                     id={tabDomId(id, t.id)}
                     aria-selected={active}
-                    aria-controls={active ? tabPanelDomId(id) : undefined}
+                    aria-controls={active ? tabPanelDomId(id, pane) : undefined}
                     tabIndex={active ? 0 : -1}
                     aria-keyshortcuts="Delete F2 Shift+F10"
                     {...tipIfCut(t.title)}
@@ -249,6 +282,7 @@ export function TabBar({ workspace }: { workspace: Workspace }) {
                     >
                       {t.title}
                     </span>
+                    {t.kind === "table" && <TabFilterMark tabId={t.id} />}
                     {t.kind === "query" && t.database && workspace.database && t.database !== workspace.database && (
                       <span
                         {...tip(S.tabDatabase(t.database))}
@@ -272,7 +306,7 @@ export function TabBar({ workspace }: { workspace: Workspace }) {
       <button type="button" aria-label={S.split} {...softDisabled(true)} {...tip(S.splitSoon)} className={iconButton}>
         <Columns2 aria-hidden="true" size={16} />
       </button>
-      <TabList workspace={workspace} />
+      <TabList workspace={workspace} pane={pane} />
       {menu && (
         <ContextMenu
           label={S.tabMenu.label}
@@ -336,5 +370,26 @@ function RenameField({ tab, onDone }: { tab: Tab; onDone: (name: string | null, 
         </span>
       )}
     </>
+  );
+}
+
+/** The longest filter summary a tab's filter mark shows (tooltip and name). */
+export const FILTER_HINT_MAX = 200;
+
+/**
+ * A table tab whose rows are filtered (a foreign key jump, the filter bar): a funnel beside
+ * its title, the filters in its tooltip and in the tab's name (#44).
+ */
+function TabFilterMark({ tabId }: { tabId: string }) {
+  const view = useGridViews((s) => s.views[tabId]);
+  if (!view || view.filters.length === 0) return null;
+  const summary = formatQuickFilter(view.filters, view.combine);
+  // Long filter lists (an IN of many values, raw SQL) are cut: the filter bar shows them whole.
+  const short = summary.length > FILTER_HINT_MAX ? `${summary.slice(0, FILTER_HINT_MAX - 1)}…` : summary;
+  const label = strings.workspace.tabFiltered(short);
+  return (
+    <span role="img" aria-label={label} {...tip(label)} className="flex shrink-0 items-center text-icon">
+      <Funnel aria-hidden="true" size={11} strokeWidth={1.8} />
+    </span>
   );
 }

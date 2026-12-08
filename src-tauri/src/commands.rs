@@ -2,6 +2,7 @@
 //! names are the frontend contract (Tauri exposes snake_case params as camelCase).
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use serde::Deserialize;
 use tauri::ipc::Channel;
@@ -10,6 +11,7 @@ use tauri_plugin_dialog::DialogExt;
 
 use crate::driver::catalog::{Catalog, DbRoutine};
 use crate::driver::dml::{ApplyOutcome, RowChange, RowKey};
+use crate::driver::graph::SchemaGraph;
 use crate::driver::meta::TableInfo;
 use crate::driver::query::{Filter, FilterCombine, WherePreview};
 use crate::driver::{DbObject, ObjectRef, PageRequest, ResultSet, RowCount};
@@ -422,6 +424,35 @@ pub async fn sql_cancel(state: State<'_, SessionManager>, session_id: String) ->
     state.cancel(&session_id).await
 }
 
+/// Refuses diagram commands while they are experimental (`enabled` is
+/// `experimental("diagrams")`); the plan's Task 15 removes this guard.
+fn ensure_diagrams_enabled(enabled: bool) -> AppResult<()> {
+    if enabled {
+        Ok(())
+    } else {
+        Err(AppError::new(
+            ErrorKind::Invalid,
+            format!(
+                "ER diagrams are experimental and switched off; set {}=diagrams to use them",
+                crate::flags::ENV_VAR
+            ),
+        ))
+    }
+}
+
+/// The ER graph of `schema` (`None` = the engine's default), read on the dedicated SQL
+/// session `session_id` as its batch: `sql_cancel` stops it. Catalog reads only: no
+/// history, no safe mode. `Invalid` while `TABLEMAX_EXPERIMENTAL` does not name `diagrams`.
+#[tauri::command]
+pub async fn schema_graph(
+    state: State<'_, SessionManager>,
+    session_id: String,
+    schema: Option<String>,
+) -> AppResult<SchemaGraph> {
+    ensure_diagrams_enabled(crate::flags::experimental("diagrams"))?;
+    state.schema_graph(&session_id, schema.as_deref()).await
+}
+
 fn settings_path(app: &AppHandle) -> AppResult<PathBuf> {
     let dir = app
         .path()
@@ -482,10 +513,8 @@ pub fn window_set_zoom(window: tauri::WebviewWindow, scale: f64) -> AppResult<()
 /// The frontend flushed its session: really close the window (see `close_gate`). Does
 /// nothing when no close is pending (a stray call never lets later closes through unasked).
 #[tauri::command]
-pub fn window_close_confirmed(window: tauri::Window, gate: State<'_, crate::close_gate::CloseGate>) {
-    if gate.confirm() {
-        let _ = window.close();
-    }
+pub fn window_close_confirmed(window: tauri::Window) {
+    crate::close_gate::confirm_close(&window);
 }
 
 /// The frontend asks the user before the pending close (pending grid changes): the 2 s
@@ -636,6 +665,17 @@ pub fn apply_window_zoom(window: &tauri::WebviewWindow, settings: &Settings) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn schema_graph_needs_the_diagrams_flag() {
+        assert!(ensure_diagrams_enabled(true).is_ok());
+        let err = ensure_diagrams_enabled(false).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Invalid);
+        assert_eq!(
+            err.message,
+            "ER diagrams are experimental and switched off; set TABLEMAX_EXPERIMENTAL=diagrams to use them"
+        );
+    }
 
     #[test]
     fn file_purpose_serde_names() {
@@ -893,7 +933,7 @@ pub async fn catalog_get(
     workspace_id: String,
     schema: Option<String>,
     refresh: bool,
-) -> AppResult<Catalog> {
+) -> AppResult<Arc<Catalog>> {
     state
         .catalog(&workspace_id, schema.as_deref(), refresh)
         .await

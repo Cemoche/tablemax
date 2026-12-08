@@ -2,7 +2,16 @@ import { create } from "zustand";
 import * as ipc from "../lib/ipc";
 import { toAppError } from "../lib/errors";
 import { strings } from "../lib/strings";
-import type { Capabilities, ConnectionConfig, Dialect, EnvTag, ObjectRef, SafeMode, WorkspaceInfo } from "../lib/types";
+import type {
+  Capabilities,
+  ConnectionConfig,
+  Dialect,
+  DriverKind,
+  EnvTag,
+  ObjectRef,
+  SafeMode,
+  WorkspaceInfo,
+} from "../lib/types";
 import { useChrome } from "./chrome";
 import { useConnections } from "./connections";
 import { type GridView, type TrailEntry, useGridViews } from "./gridViews";
@@ -108,8 +117,13 @@ export interface Workspace {
   /** Tag and safe mode the workspace was opened with (the saved connection may change since). */
   envTag: EnvTag;
   safeMode?: SafeMode | null;
-  /** Null for a connection without SQL (documents); decide with `capabilitiesOf`, not this. */
+  /** Null for a connection without SQL (documents, keys); decide with `capabilitiesOf`, not this. */
   dialect: Dialect | null;
+  /**
+   * The driver of its connection, set when it opens or is restored. Absent on workspaces
+   * built before it existed: `capabilitiesOf` then falls back on the dialect.
+   */
+  kind?: DriverKind;
   /**
    * What the connection offers (WorkspaceInfo.capabilities). Absent until the first
    * connect (a restored workspace): read it through `capabilitiesOf`.
@@ -319,6 +333,8 @@ const switching = new Set<string>();
  * the comment lines, so those tasks merge without conflicts.
  */
 export const STRUCTURE_EDITING: Record<Dialect, boolean> = {
+  // SQL Server (plan 2026-12-08 SQL Server step 1): its structure is read-only.
+  sqlServer: false,
   // Task 8
   postgres: false,
   // Task 9
@@ -327,20 +343,26 @@ export const STRUCTURE_EDITING: Record<Dialect, boolean> = {
   sqlite: false,
 };
 
+/** Dialects whose connection moves to another database of the server (the others use the schema). */
+const SWITCHES_DATABASE: Record<Dialect, boolean> = { postgres: true, mySql: false, sqlite: false, sqlServer: true };
+
 /** The capabilities of a SQL connection of `dialect` (mirror of `driver::capabilities`). */
 export function sqlCapabilities(dialect: Dialect): Capabilities {
   return {
+    keyValue: false,
     sqlEditor: true,
     gridEditing: true,
     routines: true,
     ddl: true,
     foreignKeys: true,
     documents: false,
-    databaseSwitch: dialect === "postgres",
+    databaseSwitch: SWITCHES_DATABASE[dialect],
     // A SQLite file has no network traffic.
     throughput: dialect !== "sqlite",
     structureEditing: STRUCTURE_EDITING[dialect],
     boards: false,
+    // Only the backend knows the experimental flag: off until the connection reports it.
+    diagrams: false,
     // Off until the Users and Privileges dialog is complete (user management étape 1).
     users: false,
     processes: false,
@@ -349,6 +371,7 @@ export function sqlCapabilities(dialect: Dialect): Capabilities {
 
 /** The capabilities of a document connection (mirror of `driver::capabilities(MongoDb)`). */
 export const documentCapabilities: Capabilities = {
+  keyValue: false,
   sqlEditor: false,
   gridEditing: false,
   routines: false,
@@ -359,17 +382,44 @@ export const documentCapabilities: Capabilities = {
   throughput: false,
   structureEditing: false,
   boards: false,
+  diagrams: false,
+  users: false,
+  processes: false,
+};
+
+/** The capabilities of a key-value connection (mirror of `driver::capabilities(Redis)`). */
+export const keyValueCapabilities: Capabilities = {
+  keyValue: true,
+  sqlEditor: false,
+  gridEditing: false,
+  routines: false,
+  ddl: false,
+  foreignKeys: false,
+  documents: false,
+  databaseSwitch: false,
+  throughput: true,
+  structureEditing: false,
+  boards: false,
+  diagrams: false,
   users: false,
   processes: false,
 };
 
 /**
  * What the interface may offer on `w`: what its connection reported, else (before its
- * first connect) the SQL capabilities of its dialect, or the document capabilities
- * when it has none (MongoDB).
+ * first connect) the SQL capabilities of its dialect, the key-value capabilities for a
+ * Redis connection, or the document capabilities (MongoDB, and a workspace without a
+ * dialect nor a known driver).
  */
-export function capabilitiesOf(w: Pick<Workspace, "capabilities" | "dialect">): Capabilities {
-  return w.capabilities ?? (w.dialect ? sqlCapabilities(w.dialect) : documentCapabilities);
+export function capabilitiesOf(w: Pick<Workspace, "capabilities" | "dialect" | "kind">): Capabilities {
+  if (w.capabilities) return w.capabilities;
+  if (w.dialect) return sqlCapabilities(w.dialect);
+  return w.kind === "redis" ? keyValueCapabilities : documentCapabilities;
+}
+
+/** Whether the workspace opens query tabs: a SQL editor, or a command console (keys). */
+export function canOpenQueryTab(c: Capabilities): boolean {
+  return c.sqlEditor || c.keyValue;
 }
 
 /**
@@ -394,6 +444,8 @@ export function defaultSchema(
       return pick(database) ?? schemas[0] ?? null;
     case "sqlite":
       return pick("main") ?? schemas[0] ?? null;
+    case "sqlServer":
+      return pick("dbo") ?? schemas[0] ?? null;
     default:
       return schemas[0] ?? null;
   }
@@ -751,6 +803,7 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
       envTag: cfg.envTag,
       safeMode: cfg.safeMode ?? null,
       dialect: info.dialect,
+      kind: cfg.kind,
       capabilities: info.capabilities,
       status: "connected",
       serverVersion: info.serverVersion,
@@ -868,6 +921,7 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
               ...w,
               id: newId,
               dialect,
+              kind: cfg.kind,
               capabilities,
               status: "connected",
               serverVersion: info.serverVersion,

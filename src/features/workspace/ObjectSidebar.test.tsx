@@ -250,6 +250,18 @@ test.each([
   expect(writeText).toHaveBeenCalledWith(sql);
 });
 
+test("first_rows_uses_top_on_sql_server", async () => {
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+  vi.mocked(ipc.objectsList).mockResolvedValue([{ schema: "dbo", name: "we]ird", kind: "table" }]);
+  const ws = { ...workspace, dialect: "sqlServer" as const, schemas: ["dbo"], currentSchema: "dbo" };
+  useWorkspaces.setState({ workspaces: [ws] });
+  render(<ObjectSidebar workspace={ws} />);
+  await userEvent.click(within(await openMenu(/we.ird/)).getByRole("menuitem", { name: M.copySelectTop }));
+  // T-SQL has no LIMIT.
+  expect(writeText).toHaveBeenCalledWith("SELECT TOP 100 * FROM [dbo].[we]]ird];");
+});
+
 test("Refresh reloads objects and routines and forces the catalog", async () => {
   render(<ObjectSidebar workspace={workspace} />);
   await userEvent.click(within(await openMenu(/orders/)).getByRole("menuitem", { name: M.refresh }));

@@ -16,11 +16,12 @@ import { MenuButton } from "../grid/MenuButton";
 import { RowDetailPanel } from "../grid/RowDetailPanel";
 import { ConfirmRunDialog } from "../safety/ConfirmRunDialog";
 import { refreshSidebar } from "../sidebar/SidebarFooter";
+import { usePaneFocused } from "../workspace/paneContext";
 import { useLiveEnv } from "../workspace/useLiveEnv";
 import { runHasResults, useQueryRuns } from "../../stores/queryRuns";
 import { useSavedQueries } from "../../stores/savedQueries";
 import { useSettings } from "../../stores/settings";
-import { type Tab, type Workspace, sqlDialect, useWorkspaces } from "../../stores/workspaces";
+import { type Tab, type Workspace, capabilitiesOf, sqlDialect, useWorkspaces } from "../../stores/workspaces";
 import { buildCompletionSource } from "./completion";
 import { ConfirmDialog, NameDialog } from "./Dialogs";
 import { runEditorCommand } from "./editorCommands";
@@ -167,6 +168,15 @@ export function QueryTab({ workspace, tab }: Props) {
     useWorkspaces.getState().updateTab(wsId, tabId, { sql: textRef.current });
   }, [wsId, tabId]);
 
+  // A remount (the tab changed pane) starts from the text the old editor flushed into the
+  // store on its way out (its cleanup runs before this effect), not from the older prop.
+  useEffect(() => {
+    const sql = currentTab(wsId, tabId)?.sql;
+    if (sql === undefined || sql === textRef.current) return;
+    textRef.current = sql;
+    setText(sql);
+  }, [wsId, tabId]);
+
   // Persist pending text when the tab unmounts (tab switch / close).
   useEffect(
     () => () => {
@@ -210,10 +220,13 @@ export function QueryTab({ workspace, tab }: Props) {
     let sessionId = currentSessionId(wsId, tabId);
     try {
       if (!sessionId) {
-        // PostgreSQL: the tab stays on the database of its first session, even after the
-        // workspace switched database (a lost session reopens there).
+        // A connection that switches database (PostgreSQL, SQL Server): the tab stays on the
+        // database of its first session, even after the workspace switched database (a lost
+        // session reopens there).
         const current = useWorkspaces.getState().workspaces.find((w) => w.id === wsId)?.database ?? null;
-        const database = dialect === "postgres" ? (currentTab(wsId, tabId)?.database ?? current) : null;
+        const database = capabilitiesOf(workspace).databaseSwitch
+          ? (currentTab(wsId, tabId)?.database ?? current)
+          : null;
         const opened = await ipc.sqlSessionOpen(wsId, database);
         if (!tabExists(wsId, tabId)) {
           // Tab closed while the session was opening: nothing owns it any more.
@@ -389,7 +402,11 @@ export function QueryTab({ workspace, tab }: Props) {
   const detailsOpen = useChrome((s) => s.rowDetailsOpen);
   // Shown while the run has rows (or is running): no flicker on a re-run; none before a run
   // or for statements without rows, where the toolbar's button is off too.
-  const detailsShown = detailsOpen && runHasResults(run);
+  // Split view: the panel shows in the focused pane only.
+  const paneFocused = usePaneFocused();
+  const paneFocusedRef = useRef(paneFocused);
+  paneFocusedRef.current = paneFocused;
+  const detailsShown = detailsOpen && runHasResults(run) && paneFocused;
   const [shownRow, setShownRow] = useState<ShownRow | null>(null);
   const detailsData = shownRow?.data ?? null;
   const detailsModel = useMemo(
@@ -514,9 +531,10 @@ export function QueryTab({ workspace, tab }: Props) {
                 // when the palette or the tab bar still holds it (#39).
                 const wanted = useWorkspaces.getState().focusTabId === tab.id;
                 if (wanted) useWorkspaces.getState().clearFocusTab();
-                // A modal that holds the focus keeps it.
+                // A modal that holds the focus keeps it. An idle focus is not taken from
+                // the other pane of a split (both panes mount their tabs at once).
                 const inModal = document.activeElement?.closest('[role="dialog"], [aria-modal="true"]');
-                if ((wanted && !inModal) || focusIsIdle()) v.focus();
+                if ((wanted && !inModal) || (focusIsIdle() && paneFocusedRef.current)) v.focus();
               }}
               tabId={tab.id}
               value={text}

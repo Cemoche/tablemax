@@ -11,7 +11,17 @@ import {
   snapshot,
   startSessionAutosave,
 } from "./session";
-import { type PaneIndex, type Tab, type Workspace, paneActiveTabId, paneMru, paneTabs, useWorkspaces } from "./workspaces";
+import {
+  type PaneIndex,
+  type Tab,
+  type Workspace,
+  capabilitiesOf,
+  keyValueCapabilities,
+  paneActiveTabId,
+  paneMru,
+  paneTabs,
+  useWorkspaces,
+} from "./workspaces";
 
 vi.mock("../lib/ipc");
 
@@ -204,6 +214,34 @@ test("restoreSession recreates disconnected workspaces with their tabs, without 
   // A new query tab continues the numbering.
   state().openQueryTab(a.id);
   expect(state().workspaces[0].tabs[2].title).toBe("Query 4");
+});
+
+test("restored_redis_workspace_has_key_value_capabilities (and MongoDB keeps documents)", async () => {
+  useConnections.setState({
+    items: [cfg("c1", { kind: "redis", port: 6379, database: "3" }), cfg("c2", { kind: "mongoDb", port: 27017 })],
+  });
+  const keyTab = { kind: "table" as const, object: { schema: "db3", name: "user:\\x00" }, preview: false };
+  vi.mocked(ipc.sessionLoad).mockResolvedValue(
+    JSON.stringify({
+      ...snap,
+      workspaces: [
+        { ...snap.workspaces[0], currentSchema: "db3", database: "db3", activeTabIndex: 0, tabs: [keyTab] },
+        snap.workspaces[1],
+      ],
+      activeWorkspaceIndex: 0,
+    }),
+  );
+  await restoreSession();
+  const [redis, mongo] = state().workspaces;
+  expect(redis).toMatchObject({ kind: "redis", dialect: null, status: "disconnected", currentSchema: "db3" });
+  expect(redis.capabilities).toBeUndefined();
+  expect(capabilitiesOf(redis)).toEqual(keyValueCapabilities);
+  expect(redis.tabs[0]).toMatchObject({ kind: "table", object: { schema: "db3", name: "user:\\x00" } });
+  expect(mongo).toMatchObject({ kind: "mongoDb", dialect: null });
+  expect(capabilitiesOf(mongo).documents).toBe(true);
+  expect(capabilitiesOf(mongo).keyValue).toBe(false);
+  // The kind is read from the connection, never written to the session file.
+  expect(JSON.stringify(snapshot(state()))).not.toContain('"redis"');
 });
 
 test("restoreSession drops workspaces whose connection was deleted", async () => {

@@ -1,7 +1,7 @@
 import { expect, test } from "vitest";
 import type { CellValue, ForeignKeyInfo } from "../../lib/types";
 import { col, tableInfo } from "../../test/tableInfo";
-import { fkFilterValue, fkLinksAt } from "./fkLinks";
+import { fkBlockedAt, fkFilterValue, fkLinksAt } from "./fkLinks";
 
 const fk = (over: Partial<ForeignKeyInfo> = {}): ForeignKeyInfo => ({
   name: "fk",
@@ -30,6 +30,9 @@ test("filter values: numbers, strings and temporal text as is; bool per dialect"
   expect(fkFilterValue("postgres", { t: "bool", v: true })).toBe("true");
   expect(fkFilterValue("mySql", { t: "bool", v: false })).toBe("0");
   expect(fkFilterValue("sqlite", { t: "bool", v: true })).toBe("1");
+  // SQL Server `bit`.
+  expect(fkFilterValue("sqlServer", { t: "bool", v: true })).toBe("1");
+  expect(fkFilterValue("sqlServer", { t: "bool", v: false })).toBe("0");
 });
 
 test("NULL, truncated and binary values cannot be a filter value", () => {
@@ -75,4 +78,27 @@ test("a column in two keys offers both links, in key order", () => {
   const b = fk({ name: "b", refTable: "archive" });
   const links = fkLinksAt(info(a, b), "postgres", columns, row({ t: "int", v: 1 }), "order_id");
   expect(links.map((l) => l.object.name)).toEqual(["orders", "archive"]);
+});
+
+test("a key that cannot be matched gives no link, but says why (#44)", () => {
+  const blocked = (cols: string[], v: CellValue, over: Partial<ForeignKeyInfo> = {}, d: "postgres" | "mySql" = "postgres") => {
+    const ti = tableInfo({ columns: cols.map((c, i) => col(c, i === 0 ? { typeName: "json", baseType: "json" } : {})), foreignKeys: [fk(over)] });
+    return {
+      links: fkLinksAt(ti, d, cols, row(v), "order_id"),
+      blocked: fkBlockedAt(ti, d, cols, row(v), "order_id"),
+    };
+  };
+  const binary = blocked(["order_id"], { t: "bytes", v: { len: 2, hexPreview: "7a7a" } });
+  expect(binary.links).toEqual([]);
+  expect(binary.blocked).toEqual([{ fk: fk(), object: { schema: "sales", name: "orders" }, reason: "binary" }]);
+  expect(blocked(["order_id"], { t: "longText", v: { preview: "ab", len: 9000 } }).blocked[0].reason).toBe("truncated");
+  // PostgreSQL json has no `=` operator (jsonb has one, and MySQL compares JSON).
+  const json = blocked(["order_id"], { t: "json", v: '{"a":1}' });
+  expect(json.links).toEqual([]);
+  expect(json.blocked[0].reason).toBe("json");
+  expect(blocked(["order_id"], { t: "json", v: '{"a":1}' }, {}, "mySql").links).toHaveLength(1);
+  // NULL references nothing: neither a link nor a reason.
+  expect(blocked(["order_id"], { t: "null" })).toEqual({ links: [], blocked: [] });
+  // A plain value: a link, no reason.
+  expect(fkBlockedAt(info(fk()), "postgres", columns, row({ t: "int", v: 42 }), "order_id")).toEqual([]);
 });
