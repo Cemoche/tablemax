@@ -673,11 +673,17 @@ test("a filter change with pending changes is blocked like a page change", async
   await userEvent.click(screen.getByRole("button", { name: strings.filters.button(0) }));
   await userEvent.selectOptions(screen.getByRole("combobox", { name: strings.filters.columnLabel(1) }), "id");
   const value = screen.getByRole("textbox", { name: strings.filters.valueLabel(1) });
+  // Apply All is off and says why; Enter in the row is refused with the message.
+  const applyAll = screen.getByRole("button", { name: strings.filters.applyAll });
+  expect(applyAll).toHaveAttribute("aria-disabled", "true");
+  expect(applyAll).toHaveAttribute("data-tooltip", strings.grid.commitOrDiscardFirst);
   await userEvent.type(value, "1{Enter}");
   expect(await screen.findByText(strings.grid.commitOrDiscardFirst)).toBeInTheDocument();
   expect(value).toHaveValue("1");
   expect(ipc.tablePage).toHaveBeenCalledTimes(1);
   expect(useGridViews.getState().getView("t1").filters).toEqual([]);
+  discard();
+  expect(applyAll).not.toHaveAttribute("aria-disabled");
 });
 
 const ordersRef = { schema: "public", name: "orders" };

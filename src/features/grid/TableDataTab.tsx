@@ -435,6 +435,7 @@ function TableDataView({
                 }
                 focusSeq={filterFocus}
                 start={filterStart}
+                blocked={e.count > 0 ? strings.grid.commitOrDiscardFirst : null}
               />
             </div>
           )}
