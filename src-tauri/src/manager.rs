@@ -14,12 +14,13 @@
 //! (no `Debug` output, not serializable) until the workspace is closed.
 //!
 //! SSH: a workspace whose connection has `ssh` settings opens one tunnel; the browse
-//! connection, every SQL session and every cancel request dial its local end
-//! (`ConnectParams.dial`) while `host` stays the DB host as seen from the SSH server
-//! (also the TLS name). A SQL session opened after the tunnel died reopens it.
+//! connection, every SQL session and every cancel request go through it on a channel of
+//! their own (`ConnectParams.tunnel`; nothing forwards a local port, see `ssh::tunnel`)
+//! while `host` stays the DB host as seen from the SSH server (also the TLS name). A SQL
+//! session opened after the tunnel died reopens it.
 //!
 //! Traffic (#112): the bytes of every network connection of a PostgreSQL / MySQL / MariaDB
-//! workspace are counted into its [`Traffic`]: by the SSH tunnel that forwards them, or for
+//! workspace are counted into its [`Traffic`]: by the SSH tunnel they go through, or for
 //! a direct connection by the driver (`ConnectParams.traffic`, see `relay`).
 //! [`SessionManager::workspace_throughput`] turns the counts into a rate.
 //!
@@ -331,13 +332,13 @@ where
         .map_err(|e| AppError::new(ErrorKind::Io, e.to_string()))?
 }
 
-/// Connects with `cfg`, dialing `tunnel`'s local end when there is one (`host` stays
-/// the DB host as seen from the SSH server, which is also the TLS name). A direct
-/// connection counts its bytes into `traffic` when given (through SSH the tunnel does).
+/// Connects with `cfg`, through `tunnel` when there is one (`host` stays the DB host as
+/// seen from the SSH server, which is also the TLS name). A direct connection counts its
+/// bytes into `traffic` when given (through SSH the tunnel does).
 async fn connect(
     cfg: &ConnectionConfig,
     password: Option<String>,
-    tunnel: Option<&SshTunnel>,
+    tunnel: Option<&Arc<SshTunnel>>,
     traffic: Option<&Arc<Traffic>>,
 ) -> AppResult<AnySession> {
     check_mongo_config(cfg)?;
@@ -369,7 +370,7 @@ fn workspace_capabilities(cfg: &ConnectionConfig) -> Capabilities {
 fn connect_params(
     cfg: &ConnectionConfig,
     password: Option<String>,
-    tunnel: Option<&SshTunnel>,
+    tunnel: Option<&Arc<SshTunnel>>,
 ) -> ConnectParams {
     ConnectParams {
         kind: cfg.kind,
@@ -380,7 +381,7 @@ fn connect_params(
         database: cfg.database.clone(),
         sqlite_path: cfg.sqlite_path.as_ref().map(Into::into),
         ssl: cfg.ssl.clone(),
-        dial: tunnel.map(SshTunnel::local_addr),
+        tunnel: tunnel.cloned(),
         mongo: cfg.mongo.clone(),
         traffic: None,
     }
@@ -907,7 +908,7 @@ impl SessionManager {
         let tunnel = self
             .open_tunnel(cfg, ssh_secret, accept_fingerprint, Arc::default())
             .await?;
-        let result = match connect(cfg, password, tunnel.as_deref(), None).await {
+        let result = match connect(cfg, password, tunnel.as_ref(), None).await {
             Ok(session) => {
                 let version = session.base().server_version();
                 let _ = session.base().close().await;
@@ -949,7 +950,7 @@ impl SessionManager {
             .open_tunnel(&config, ssh_secret, accept_fingerprint, traffic.clone())
             .await?;
         let measured = counted(&config);
-        let browse = match connect(&config, resolved, tunnel.as_deref(), Some(&traffic)).await {
+        let browse = match connect(&config, resolved, tunnel.as_ref(), Some(&traffic)).await {
             Ok(browse) => browse,
             Err(e) => {
                 if let Some(t) = tunnel {
@@ -1184,7 +1185,7 @@ impl SessionManager {
             None => None,
         };
         let password = self.resolve_password(&r.config, r.password).await?;
-        let fresh = connect(&cfg, password, tunnel.as_deref(), Some(&r.traffic)).await?;
+        let fresh = connect(&cfg, password, tunnel.as_ref(), Some(&r.traffic)).await?;
         let old = {
             let mut st = self.state();
             st.workspaces.get_mut(workspace_id).map(|ws| {
@@ -1559,7 +1560,7 @@ impl SessionManager {
             .live_tunnel(workspace_id, &r.config, &r.slot, r.ssh_secret, &r.traffic)
             .await?;
         let session =
-            sql_only(connect(&r.config, password, tunnel.as_deref(), Some(&r.traffic)).await?)
+            sql_only(connect(&r.config, password, tunnel.as_ref(), Some(&r.traffic)).await?)
                 .await?;
         self.register_sql_session(workspace_id, session).await
     }
@@ -1821,7 +1822,7 @@ impl SessionManager {
         let password = self.resolve_password(&r.config, r.password).await?;
         let mut cfg = r.config.clone();
         cfg.database = Some(database.to_string());
-        let fresh = connect(&cfg, password, tunnel.as_deref(), Some(&r.traffic)).await?;
+        let fresh = connect(&cfg, password, tunnel.as_ref(), Some(&r.traffic)).await?;
         let swapped = {
             let mut st = self.state();
             st.workspaces.get_mut(workspace_id).map(|ws| {

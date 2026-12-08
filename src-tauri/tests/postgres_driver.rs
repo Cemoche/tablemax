@@ -460,22 +460,6 @@ async fn pg_cancel_over_tls() {
 }
 
 #[tokio::test]
-async fn pg_dial_targets_address_and_keeps_tls_name() {
-    for url in pg_urls() {
-        let base = params_from_url(&url, DriverKind::Postgres);
-        // `pg16` does not resolve on the host but is in the certificate: the TCP
-        // connection must go to `dial` while TLS verifies the name `pg16`.
-        let mut p = pg_params(&url, "pg16", ssl(SslMode::VerifyFull, Some("ca.pem")));
-        p.dial = Some(format!("127.0.0.1:{}", base.port).parse().unwrap());
-        let s = connect_postgres(&p).await.unwrap();
-        assert_eq!(backend_uses_ssl(&s).await, CellValue::Bool(true));
-        // The cancel request takes the same route.
-        assert_sleep_is_cancelled(&s).await;
-        s.close().await.unwrap();
-    }
-}
-
-#[tokio::test]
 async fn pg_multi_statement_never_merges_with_localized_messages() {
     for url in pg_urls() {
         let (s, _g) = open(&url).await;

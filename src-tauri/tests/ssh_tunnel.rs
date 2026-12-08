@@ -95,13 +95,14 @@ async fn open_trusted(
     (dir, res)
 }
 
-/// PostgreSQL params for `host:5432` as seen from sshd, dialled through the tunnel.
-fn pg_via(tunnel: &SshTunnel, host: &str, ssl: SslConfig) -> ConnectParams {
+/// PostgreSQL params for `host:5432` as seen from sshd, through the tunnel (`host` is
+/// the TLS name; the tunnel leads where it was opened for).
+fn pg_via(tunnel: &Arc<SshTunnel>, host: &str, ssl: SslConfig) -> ConnectParams {
     let mut p = params_from_url(&pg_urls()[0], DriverKind::Postgres);
     p.host = host.into();
     p.port = 5432;
     p.ssl = ssl;
-    p.dial = Some(tunnel.local_addr());
+    p.tunnel = Some(tunnel.clone());
     p
 }
 
@@ -114,12 +115,12 @@ fn mysql_targets() -> Vec<(String, DriverKind, &'static str)> {
     ]
 }
 
-fn mysql_via(tunnel: &SshTunnel, url: &str, kind: DriverKind, host: &str) -> ConnectParams {
+fn mysql_via(tunnel: &Arc<SshTunnel>, url: &str, kind: DriverKind, host: &str) -> ConnectParams {
     let mut p = params_from_url(url, kind);
     p.host = host.into();
     p.port = 3306;
     p.ssl = ssl(SslMode::Disable, None);
-    p.dial = Some(tunnel.local_addr());
+    p.tunnel = Some(tunnel.clone());
     p
 }
 
@@ -129,7 +130,7 @@ async fn assert_select_one(s: &Arc<dyn Session>) {
     assert_eq!(rs.rows, vec![vec![CellValue::Int(1)]]);
 }
 
-async fn assert_pg_reachable(tunnel: &SshTunnel) {
+async fn assert_pg_reachable(tunnel: &Arc<SshTunnel>) {
     let s = connect_sql(&pg_via(tunnel, "pg16", ssl(SslMode::Disable, None)))
         .await
         .unwrap();
@@ -303,7 +304,6 @@ async fn password_auth_reaches_postgres() {
     let (_dir, tunnel) = open_trusted(password(), "pg16", 5432).await;
     let tunnel = tunnel.unwrap();
     assert!(tunnel.is_alive());
-    assert!(tunnel.local_addr().ip().is_loopback());
     assert_pg_reachable(&tunnel).await;
     tunnel.close().await;
 }
@@ -415,12 +415,14 @@ async fn unauthorized_key_fails_auth() {
 async fn verify_full_through_tunnel_uses_real_host_name() {
     let (_dir, tunnel) = open_trusted(password(), "pg16", 5432).await;
     let tunnel = tunnel.unwrap();
-    // `pg16` is in the certificate; TCP still goes to the tunnel's local end.
+    // `pg16` is in the certificate: TLS runs over the SSH channel with that name.
     let p = pg_via(&tunnel, "pg16", ssl(SslMode::VerifyFull, Some("ca.pem")));
     let s = connect_sql(&p).await.unwrap();
     assert_select_one(&s).await;
+    // The cancel request takes the same route, TLS included.
+    assert_sleep_is_cancelled(&s, "select pg_sleep(30)").await;
     s.close().await.unwrap();
-    // The certificate has no IP:127.0.0.1 SAN: verifying the dial address must fail.
+    // The certificate has no IP:127.0.0.1 SAN: verifying another name must fail.
     let p = pg_via(
         &tunnel,
         "127.0.0.1",
@@ -437,15 +439,17 @@ async fn mysql_verify_full_through_tunnel_uses_real_host_name() {
     for (url, kind, host) in mysql_targets() {
         let (_dir, tunnel) = open_trusted(password(), host, 3306).await;
         let tunnel = tunnel.unwrap();
-        // `mysql8` / `mariadb11` are in the certificate; TCP goes to the tunnel's end.
+        // `mysql8` / `mariadb11` are in the certificate; TCP goes to a relay on loopback.
         let mut p = mysql_via(&tunnel, &url, kind, host);
         p.ssl = ssl(SslMode::VerifyFull, Some("ca.pem"));
         let s = connect_sql(&p)
             .await
             .unwrap_or_else(|e| panic!("{host}: {}", e.message));
         assert_select_one(&s).await;
+        // The KILL QUERY connection takes the same route, TLS included.
+        assert_sleep_is_cancelled(&s, "select sleep(30)").await;
         s.close().await.unwrap();
-        // No IP:127.0.0.1 SAN: verifying the dial address instead must fail.
+        // No IP:127.0.0.1 SAN: verifying the relay's address instead must fail.
         p.host = "127.0.0.1".into();
         let e = connect_sql(&p)
             .await
@@ -520,20 +524,6 @@ async fn closed_tunnel_reports_dead() {
 }
 
 #[tokio::test]
-async fn dropped_tunnel_stops_listening() {
-    let (_dir, tunnel) = open_trusted(password(), "pg16", 5432).await;
-    let tunnel = tunnel.unwrap();
-    let addr = tunnel.local_addr();
-    assert!(tokio::net::TcpStream::connect(addr).await.is_ok());
-    drop(tunnel);
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while tokio::net::TcpStream::connect(addr).await.is_ok() {
-        assert!(Instant::now() < deadline, "dropped tunnel still listens");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-}
-
-#[tokio::test]
 async fn unreachable_ssh_server_is_connection_error() {
     let dir = tempfile::tempdir().unwrap();
     let mut t = target(password());
@@ -569,23 +559,37 @@ impl Drop for Agent {
     }
 }
 
-/// Runs `agent_auth_child` in a child process of this test binary, with
-/// `SSH_AUTH_SOCK` set (or removed) only in the child's environment, so parallel tests
-/// never see a mutated process environment.
-fn run_agent_child(sock: Option<&Path>, expect: &str) {
+/// Runs the ignored test `name` alone in a child process of this test binary, with
+/// `envs` set (`None`: removed) only in the child's environment; `why` says what failed.
+fn run_child(name: &str, envs: &[(&str, Option<&std::ffi::OsStr>)], why: &str) {
     let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
-    cmd.args(["agent_auth_child", "--exact", "--ignored", "--nocapture"])
-        .env("TABLEMAX_AGENT_EXPECT", expect);
-    match sock {
-        Some(s) => cmd.env("SSH_AUTH_SOCK", s),
-        None => cmd.env_remove("SSH_AUTH_SOCK"),
-    };
+    cmd.args([name, "--exact", "--ignored", "--nocapture"]);
+    for (key, value) in envs {
+        match value {
+            Some(v) => cmd.env(key, v),
+            None => cmd.env_remove(key),
+        };
+    }
     let out = cmd.output().unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
         out.status.success() && stdout.contains("1 passed"),
-        "agent child ({expect}) failed:\n{stdout}\n{}",
+        "{why} failed:\n{stdout}\n{}",
         String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// Runs `agent_auth_child` in a child process of this test binary, with
+/// `SSH_AUTH_SOCK` set (or removed) only in the child's environment, so parallel tests
+/// never see a mutated process environment.
+fn run_agent_child(sock: Option<&Path>, expect: &str) {
+    run_child(
+        "agent_auth_child",
+        &[
+            ("TABLEMAX_AGENT_EXPECT", Some(expect.as_ref())),
+            ("SSH_AUTH_SOCK", sock.map(|s| s.as_os_str())),
+        ],
+        &format!("agent child ({expect})"),
     );
 }
 

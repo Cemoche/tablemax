@@ -25,6 +25,7 @@ use super::{
     RowCount, SessionBase,
 };
 use crate::error::{AppError, AppResult, ErrorKind};
+use crate::ssh::tunnel::SshTunnel;
 
 /// Lowest wire version the driver speaks: MongoDB 4.4.
 pub const MIN_WIRE_VERSION: i32 = 9;
@@ -183,6 +184,7 @@ pub async fn connect_mongo(p: &ConnectParams) -> AppResult<AnySession> {
         database,
         cancel: Arc::new(Notify::new()),
         closed: AtomicBool::new(false),
+        _tunnel: p.tunnel.clone(),
     })))
 }
 
@@ -195,6 +197,9 @@ pub struct MongoSession {
     /// Woken by the canceller: every call in flight returns `Cancelled`.
     cancel: Arc<Notify>,
     closed: AtomicBool,
+    /// The SSH tunnel the client goes through: kept so that the tunnel's SOCKS end, which
+    /// the client dials at any time, stays this app's for as long as the client exists.
+    _tunnel: Option<Arc<SshTunnel>>,
 }
 
 struct MongoCanceller(Arc<Notify>);

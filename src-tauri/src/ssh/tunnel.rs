@@ -1,36 +1,47 @@
-//! SSH local-forward tunnel (russh): one SSH session per tunnel, a listener on
-//! `127.0.0.1:0`, and one `direct-tcpip` channel per accepted connection, so every
-//! database connection of a workspace (browsing, SQL tabs, cancel requests) shares it.
+//! SSH tunnel (russh): one SSH session per tunnel and one `direct-tcpip` channel per
+//! database connection, so every connection of a workspace (browsing, SQL tabs, cancel
+//! requests) shares the session.
+//!
+//! The tunnel is not a forwarder on a local port (#151): a port that forwards whatever
+//! connects to it lets any local process, or another local user, reach the database host
+//! behind the SSH server. The app's own code asks for each channel ([`SshTunnel::open_stream`])
+//! and hands the stream to the driver: PostgreSQL takes it as its connection; MySQL /
+//! MariaDB, whose driver only dials TCP, get a relay for that one connection
+//! (`relay::OneShot`). Only MongoDB, whose driver opens connections whenever it wants,
+//! keeps a loopback end for as long as the tunnel exists: a SOCKS5 hop that asks for a
+//! secret of this process ([`SshTunnel::socks_hop`], `ssh::socks`).
 //!
 //! The host key is checked against `KnownHosts` during the key exchange, before any
 //! secret is sent: unknown keys are only trusted when the user confirmed the exact
 //! fingerprint; a changed or unverifiable key always blocks the connection.
 //!
-//! The bytes forwarded in each direction are counted into the tunnel's [`Traffic`] (the
-//! workspace's, #112): the database protocol's bytes, not the SSH overhead.
+//! The bytes of every channel are counted, in each direction, into the tunnel's
+//! [`Traffic`] (the workspace's, #112): the database protocol's bytes, not the SSH overhead.
 //!
 //! Secrets (password, passphrase) never appear in `Debug` output or error messages.
 use std::borrow::Cow;
-use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use russh::Disconnect;
-use russh::client::{self, AuthResult, Handle};
+use russh::client::{self, AuthResult, Handle, Msg};
 use russh::keys::agent::AgentIdentity;
 use russh::keys::agent::client::{AgentClient, AgentStream};
 use russh::keys::{PrivateKey, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::task::{JoinHandle, JoinSet};
+use russh::{ChannelStream, Disconnect};
 
 use super::known_hosts::{HostKeyVerdict, KnownHosts, preferred_host_key_algorithms};
+use super::socks::{SocksHop, SocksServer};
 use crate::error::{AppError, AppResult, ErrorKind};
-use crate::traffic::{Traffic, pump};
+use crate::traffic::{Counted, Traffic};
 
-/// TCP connect + SSH key exchange must finish within this delay.
+/// TCP connect + SSH key exchange must finish within this delay; so must each channel
+/// (the SSH server reaching the database host).
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// One connection to the tunnel's target: an SSH channel, its bytes counted.
+pub type TunnelStream = Counted<ChannelStream<Msg>>;
 
 #[derive(Clone)]
 pub enum SshAuthMaterial {
@@ -268,106 +279,116 @@ async fn authenticate(
     }
 }
 
-pub struct SshTunnel {
-    local_addr: SocketAddr,
+/// What a tunnel's channels are opened with: the SSH session and the one `host:port`
+/// (as the SSH server resolves it) they lead to. Shared with the SOCKS hop.
+#[derive(Clone)]
+pub(super) struct Forward {
     session: Arc<Handle<TunnelHandler>>,
-    /// Accept loop; owns the per-connection forwarding tasks, aborted with it.
-    accept: JoinHandle<()>,
-    closed: AtomicBool,
+    remote_host: Arc<str>,
+    remote_port: u16,
     traffic: Arc<Traffic>,
+    /// Set by [`SshTunnel::close`]: no channel is opened any more.
+    closed: Arc<AtomicBool>,
+}
+
+impl Forward {
+    pub(super) fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
+    }
+
+    /// A new channel to the target, within [`CONNECT_TIMEOUT`].
+    pub(super) async fn open_stream(&self) -> AppResult<TunnelStream> {
+        if self.is_closed() {
+            return Err(closed_tunnel());
+        }
+        let unreachable = |why: &dyn std::fmt::Display| {
+            AppError::new(
+                ErrorKind::Connection,
+                format!(
+                    "cannot connect to {} through the SSH tunnel: {why}",
+                    host_label(&self.remote_host, self.remote_port)
+                ),
+            )
+        };
+        // The originator is informative only (RFC 4254 §7.2): there is no local socket.
+        let open = self.session.channel_open_direct_tcpip(
+            self.remote_host.to_string(),
+            u32::from(self.remote_port),
+            "127.0.0.1",
+            0,
+        );
+        match tokio::time::timeout(CONNECT_TIMEOUT, open).await {
+            Ok(Ok(channel)) => Ok(Counted::new(channel.into_stream(), self.traffic.clone())),
+            Ok(Err(e)) => Err(unreachable(&e)),
+            Err(_) => Err(unreachable(&"connection timed out")),
+        }
+    }
+}
+
+fn closed_tunnel() -> AppError {
+    AppError::new(ErrorKind::Connection, "the SSH tunnel is closed")
+}
+
+pub struct SshTunnel {
+    forward: Forward,
+    /// The SOCKS hop, started by the first [`SshTunnel::socks_hop`] (MongoDB only) and
+    /// kept until the tunnel is dropped.
+    socks: tokio::sync::Mutex<Option<SocksServer>>,
 }
 
 impl SshTunnel {
-    /// Local end (`127.0.0.1:<port>`) to use as `ConnectParams.dial`.
-    pub fn local_addr(&self) -> SocketAddr {
-        self.local_addr
+    /// A new connection to the tunnel's target, on a channel of its own. This is the only
+    /// way in for PostgreSQL, MySQL and MariaDB: nothing listens for them.
+    pub async fn open_stream(&self) -> AppResult<TunnelStream> {
+        self.forward.open_stream().await
     }
 
-    /// The bytes forwarded through the tunnel (read = from the database server).
+    /// The tunnel's loopback SOCKS5 end and the secret it asks for, for a driver that
+    /// cannot be handed a stream and connects at any time (MongoDB). Started on the first
+    /// call. See `ssh::socks` for what it refuses.
+    ///
+    /// Whoever uses it keeps the tunnel (its `Arc`) for as long as its driver may dial
+    /// that end: the port is released when the tunnel is dropped, not when it is closed,
+    /// so a driver that still knows the port never finds another program there.
+    pub async fn socks_hop(&self) -> AppResult<SocksHop> {
+        let mut slot = self.socks.lock().await;
+        if self.forward.is_closed() {
+            return Err(closed_tunnel());
+        }
+        if let Some(server) = slot.as_ref() {
+            return Ok(server.hop());
+        }
+        let server = SocksServer::start(self.forward.clone()).await?;
+        let hop = server.hop();
+        *slot = Some(server);
+        Ok(hop)
+    }
+
+    /// The bytes that went through the tunnel (read = from the database server).
     pub fn traffic(&self) -> &Arc<Traffic> {
-        &self.traffic
+        &self.forward.traffic
     }
 
-    /// False once closed, or when the SSH session or the listener has ended.
+    /// False once closed, or when the SSH session has ended.
     pub fn is_alive(&self) -> bool {
-        !self.closed.load(Ordering::SeqCst)
-            && !self.session.is_closed()
-            && !self.accept.is_finished()
+        !self.forward.is_closed() && !self.forward.session.is_closed()
     }
 
-    /// Stops listening, drops every forwarded connection and ends the SSH session.
+    /// Ends the SSH session, and with it every connection that goes through the tunnel.
+    /// A SOCKS end keeps its port and drops whatever connects from now on.
     pub async fn close(&self) {
-        self.closed.store(true, Ordering::SeqCst);
-        self.accept.abort();
+        self.forward.closed.store(true, Ordering::SeqCst);
         let _ = self
+            .forward
             .session
             .disconnect(Disconnect::ByApplication, "", "en")
             .await;
     }
 }
 
-impl Drop for SshTunnel {
-    fn drop(&mut self) {
-        // Aborting the accept loop drops the listener and every forwarding task; the
-        // session ends once the last handle (ours, dropped now) is gone.
-        self.accept.abort();
-    }
-}
-
-async fn forward(
-    session: Arc<Handle<TunnelHandler>>,
-    mut sock: TcpStream,
-    peer: SocketAddr,
-    remote_host: String,
-    remote_port: u16,
-    traffic: Arc<Traffic>,
-) {
-    let channel = session
-        .channel_open_direct_tcpip(
-            remote_host,
-            u32::from(remote_port),
-            peer.ip().to_string(),
-            u32::from(peer.port()),
-        )
-        .await;
-    // Unreachable target: dropping `sock` closes it, so only this DB connection fails.
-    let Ok(channel) = channel else { return };
-    let _ = sock.set_nodelay(true);
-    let _ = pump(&mut sock, channel.into_stream(), traffic).await;
-}
-
-async fn accept_loop(
-    listener: TcpListener,
-    session: Arc<Handle<TunnelHandler>>,
-    remote_host: String,
-    remote_port: u16,
-    traffic: Arc<Traffic>,
-) {
-    let mut conns = JoinSet::new();
-    loop {
-        tokio::select! {
-            accepted = listener.accept() => match accepted {
-                Ok((sock, peer)) => {
-                    conns.spawn(forward(
-                        session.clone(),
-                        sock,
-                        peer,
-                        remote_host.clone(),
-                        remote_port,
-                        traffic.clone(),
-                    ));
-                }
-                // Per-connection failures (e.g. too many open files): back off a little.
-                Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
-            },
-            Some(_) = conns.join_next(), if !conns.is_empty() => {}
-        }
-    }
-}
-
-/// Opens an SSH session to `target` and forwards a local port to
-/// `remote_host:remote_port` (resolved by the SSH server), counting into a traffic of its
-/// own ([`SshTunnel::traffic`]).
+/// Opens an SSH session to `target`, whose channels lead to `remote_host:remote_port`
+/// (resolved by the SSH server), counting into a traffic of its own
+/// ([`SshTunnel::traffic`]). Nothing listens locally.
 pub async fn open_tunnel(
     target: &SshTarget,
     remote_host: &str,
@@ -377,7 +398,7 @@ pub async fn open_tunnel(
     open_counted_tunnel(target, remote_host, remote_port, policy, Arc::default()).await
 }
 
-/// [`open_tunnel`], counting the forwarded bytes into `traffic` (a workspace's counter,
+/// [`open_tunnel`], counting the channels' bytes into `traffic` (a workspace's counter,
 /// which outlives a tunnel that dies and is reopened).
 pub async fn open_counted_tunnel(
     target: &SshTarget,
@@ -435,31 +456,15 @@ pub async fn open_counted_tunnel(
         return Err(e);
     }
 
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .await
-        .map_err(|e| {
-            AppError::new(
-                ErrorKind::Io,
-                format!("cannot listen for the SSH tunnel: {e}"),
-            )
-        })?;
-    let local_addr = listener
-        .local_addr()
-        .map_err(|e| AppError::new(ErrorKind::Io, e.to_string()))?;
-    let session = Arc::new(session);
-    let accept = tokio::spawn(accept_loop(
-        listener,
-        session.clone(),
-        remote_host.to_string(),
-        remote_port,
-        traffic.clone(),
-    ));
     Ok(Arc::new(SshTunnel {
-        local_addr,
-        session,
-        accept,
-        closed: AtomicBool::new(false),
-        traffic,
+        forward: Forward {
+            session: Arc::new(session),
+            remote_host: remote_host.into(),
+            remote_port,
+            traffic,
+            closed: Arc::default(),
+        },
+        socks: tokio::sync::Mutex::new(None),
     }))
 }
 

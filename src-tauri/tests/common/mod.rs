@@ -123,7 +123,7 @@ pub fn params_from_url(url: &str, kind: DriverKind) -> ConnectParams {
         },
         sqlite_path: None,
         ssl: SslConfig::default(),
-        dial: None,
+        tunnel: None,
         mongo: None,
         traffic: None,
     }

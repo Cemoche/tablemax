@@ -227,7 +227,7 @@ async fn through_ssh_tunnel() {
         p.host = "mongo7".into();
         p.port = 27017;
         p.ssl = ssl(mode, None);
-        p.dial = Some(tunnel.local_addr());
+        p.tunnel = Some(tunnel.clone());
         let s = connect(&p).await.unwrap();
         assert!(s.list_schemas().await.unwrap().contains(&DB.to_string()));
         assert_eq!(names(&s.list_objects(Some(DB)).await.unwrap()), seeded());
@@ -235,7 +235,7 @@ async fn through_ssh_tunnel() {
     }
     let mut p = mongo_params(&mongo_urls()[0]);
     p.ssl = ssl(SslMode::VerifyFull, Some("ca.pem"));
-    p.dial = Some(tunnel.local_addr());
+    p.tunnel = Some(tunnel.clone());
     let e = connect(&p)
         .await
         .err()
