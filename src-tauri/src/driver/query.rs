@@ -19,7 +19,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::meta::TableInfo;
-use super::sql::{qualified, quote_ident};
+use super::sql::{qualified, quote_ident, quote_literal};
 use super::{Dialect, PageRequest, ResultSet, RowCount, SortDir};
 use crate::error::{AppError, AppResult, ErrorKind};
 use crate::value::CellValue;
@@ -97,10 +97,15 @@ pub enum FilterCombine {
 /// sort, then the default order (row key, else SQLite's rowid) as a tiebreaker so OFFSET
 /// paging stays stable; without a key or rowid, the sort alone (or no ORDER BY). SQL
 /// Server: `ORDER BY … OFFSET m ROWS FETCH NEXT n ROWS ONLY`, which needs an ORDER BY
-/// (`ORDER BY (SELECT NULL)` without a sort or a key).
+/// (`ORDER BY (SELECT NULL)` without a sort or a key: such a page has no stable order, so
+/// paging may repeat or skip rows). A zero limit (`limit` arrives over IPC unchecked) is
+/// `SELECT TOP (0) * … [ORDER BY …]` without OFFSET: `FETCH NEXT 0 ROWS` is a server error
+/// (10744), and zero rows still return the columns, like `LIMIT 0`.
 pub fn build_page(d: Dialect, info: &TableInfo, req: &PageRequest) -> AppResult<Statement> {
     let mut b = Builder::new(d);
-    b.sql = format!("SELECT * FROM {}", qualified(d, &info.object));
+    let zero_top = d == Dialect::SqlServer && req.limit == 0;
+    let top = if zero_top { "TOP (0) " } else { "" };
+    b.sql = format!("SELECT {top}* FROM {}", qualified(d, &info.object));
     b.push_where(info, &req.filters, req.combine)?;
     let mut order = Vec::new();
     if let Some((col, dir)) = &req.sort {
@@ -126,6 +131,7 @@ pub fn build_page(d: Dialect, info: &TableInfo, req: &PageRequest) -> AppResult<
         b.sql.push_str(&order.join(", "));
     }
     b.sql.push_str(&match d {
+        Dialect::SqlServer if zero_top => String::new(),
         Dialect::SqlServer => format!(
             " OFFSET {} ROWS FETCH NEXT {} ROWS ONLY",
             req.offset, req.limit
@@ -183,27 +189,16 @@ pub fn where_preview(
     })
 }
 
-/// `p` as a SQL literal of `d`, as the engine would read it (display only, never executed):
-/// text between single quotes with quotes doubled; backslashes doubled on MySQL, which
-/// assumes its default sql_mode (under `NO_BACKSLASH_ESCAPES` a backslash is a plain
-/// character and the copied text would hold two); on PostgreSQL an `E''` literal when the
-/// text has a backslash (so the reading does not depend on standard_conforming_strings);
-/// on SQL Server `N'…'` (a backslash is a plain character); bytes as `X'…'` (PostgreSQL:
-/// the `\x…` bytea text, SQL Server: `0x…`).
+/// `p` as a SQL literal of `d`, as the engine would read it (display only, never executed).
+/// Text through `sql::quote_literal` with backslash escapes assumed: between single quotes
+/// with quotes doubled; backslashes doubled on MySQL, which assumes its default sql_mode
+/// (under `NO_BACKSLASH_ESCAPES` a backslash is a plain character and the copied text would
+/// hold two); on PostgreSQL an `E''` literal when the text has a backslash (so the reading
+/// does not depend on standard_conforming_strings); on SQL Server `N'…'` (a backslash is a
+/// plain character). Bytes as `X'…'` (PostgreSQL: the `\x…` bytea text, SQL Server: `0x…`).
 pub(super) fn display_literal(d: Dialect, p: &SqlParam) -> String {
     match p {
-        SqlParam::Text(s) => {
-            let quoted = s.replace('\'', "''");
-            match d {
-                Dialect::Sqlite => format!("'{quoted}'"),
-                Dialect::MySql => format!("'{}'", quoted.replace('\\', "\\\\")),
-                Dialect::Postgres if s.contains('\\') => {
-                    format!("E'{}'", quoted.replace('\\', "\\\\"))
-                }
-                Dialect::Postgres => format!("'{quoted}'"),
-                Dialect::SqlServer => format!("N'{quoted}'"),
-            }
-        }
+        SqlParam::Text(s) => quote_literal(d, s, true),
         SqlParam::Bytes(b) => {
             let hex: String = b.iter().map(|x| format!("{x:02x}")).collect();
             match d {
@@ -1761,6 +1756,36 @@ mod tests {
     }
 
     #[test]
+    fn sql_server_page_zero_limit() {
+        // `FETCH NEXT 0 ROWS` is error 10744: TOP (0) returns the columns and no row.
+        let mut req = ms_req(vec![f("note", FilterOp::Eq, &["x"])]);
+        req.limit = 0;
+        let s = build_page(Dialect::SqlServer, &ms_info(), &req).unwrap();
+        assert_eq!(
+            s.sql,
+            "SELECT TOP (0) * FROM [dbo].[order] WHERE [note] = @P1 ORDER BY [id]"
+        );
+        assert_eq!(s.params, texts(&["x"]));
+        let mut heap = ms_info();
+        heap.row_key = None;
+        let mut req = ms_req(vec![]);
+        req.limit = 0;
+        assert_eq!(
+            build_page(Dialect::SqlServer, &heap, &req).unwrap().sql,
+            "SELECT TOP (0) * FROM [dbo].[order] ORDER BY (SELECT NULL)"
+        );
+        // The other dialects keep LIMIT 0.
+        let mut req = req_with(vec![]);
+        req.limit = 0;
+        assert!(
+            build_page(Dialect::MySql, &my_info(), &req)
+                .unwrap()
+                .sql
+                .ends_with(" LIMIT 0 OFFSET 0")
+        );
+    }
+
+    #[test]
     fn sql_server_filtered_count_uses_top() {
         let s = build_filtered_count(
             Dialect::SqlServer,
@@ -1829,6 +1854,18 @@ mod tests {
         );
         // `[` opens a character class in T-SQL patterns: escaped like `%` and `_`.
         assert_eq!(s.params, texts(&["a![b!%!_!!"]));
+        // Outside a class `]`, `^` and `-` are plain characters: bound as typed; a class
+        // the user types is escaped by its `[`.
+        let s = build_page(
+            Dialect::SqlServer,
+            &ms_info(),
+            &ms_req(vec![
+                f("note", FilterOp::Contains, &["a]b^c-d"]),
+                f("note", FilterOp::Contains, &["[^a-z]"]),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(s.params, texts(&["a]b^c-d", "![^a-z]"]));
         // The other dialects keep their own escaping (no `[`).
         let s = build_page(
             Dialect::MySql,
