@@ -5,6 +5,8 @@ name: Release
 # - tag v<version> (e.g. v0.2.0, v0.2.0-beta.1): build, test, publish a GitHub Release;
 # - pull request touching the packaging, or a manual run: build and test only, the
 #   packages are kept as workflow artifacts for 14 days.
+# Windows installer (NSIS, x64, per user, unsigned): jobs build-windows and smoke-windows,
+# built and smoke-tested but not published yet (plan distribution-01, Task 6).
 on:
   push:
     tags: ["v*"]
@@ -12,8 +14,9 @@ on:
     branches: [main]
     paths:
       - .github/workflows/release.yml
-      - scripts/release-*.sh
+      - scripts/release-*
       - src-tauri/tauri.conf.json
+      - src-tauri/tauri.*.conf.json
       - src-tauri/Cargo.toml
   workflow_dispatch:
 
@@ -89,6 +92,46 @@ jobs:
         run: bash scripts/release-smoke.sh deb packages/*.deb ubuntu:24.04
       - name: AppImage starts and stays up in a clean ubuntu:24.04 container (desktop libraries only)
         run: bash scripts/release-smoke.sh appimage packages/*.AppImage 20 ubuntu:24.04
+
+  # Spec distribution §3 B: installed, started, closed and uninstalled on Windows Server 2022
+  # and 2025 by scripts/release-smoke-windows.ps1, which must also fail on a fake installer.
+  smoke-windows:
+    name: Smoke test on ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - name: The installer installs; the app starts, shows its window, closes and uninstalls
+        run: |
+          $version = (Get-Content -Raw src-tauri/tauri.conf.json | ConvertFrom-Json).version
+          pwsh -NoProfile -File scripts/release-smoke-windows.ps1 `
+            -Installer "packages/TableMax_${version}_x64-setup.exe" -Version $version `
+            -Seconds 20 -Screenshot "screenshots/${{ matrix.os }}.png"
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: tablemax-windows-screenshot-${{ matrix.os }}
+          path: screenshots/
+          retention-days: 14
+          if-no-files-found: warn
+      # The smoke test can fail: an empty file named like the installer must not pass.
+      - name: The smoke test fails on a fake installer (an empty file)
+        id: fake
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: |
+          $fake = Join-Path $env:RUNNER_TEMP 'TableMax_0.0.0_x64-setup.exe'
+          New-Item -ItemType File -Force -Path $fake | Out-Null
+          pwsh -NoProfile -File scripts/release-smoke-windows.ps1 -Installer $fake -Version 0.0.0 -Seconds 5
+      - name: The fake installer was refused
+        if: ${{ !cancelled() && steps.fake.outcome != 'failure' }}
+        run: |
+          Write-Output "::error::release-smoke-windows.ps1 passed on an empty file"
+          exit 1
 
   publish:
     name: Publish the GitHub Release
