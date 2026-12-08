@@ -212,7 +212,7 @@ test("closing a query tab drops its run state", async () => {
   const id = await open();
   useWorkspaces.getState().openQueryTab(id);
   const tab = ws().tabs[0];
-  useQueryRuns.getState().start(tab.id, 1);
+  useQueryRuns.getState().start(tab.id, ["select 1"]);
   useWorkspaces.getState().closeTab(id, tab.id);
   expect(useQueryRuns.getState().runs[tab.id]).toBeUndefined();
 });
@@ -309,6 +309,20 @@ test("navigateTableTab changes the object and title of a table tab, in place", a
   useWorkspaces.getState().navigateTableTab(id, query.id, { schema: "x", name: "y" }, view, trail);
   expect(ws().tabs[1]).toEqual(query);
   expect(useGridViews.getState().getTrail(query.id)).toEqual([]);
+});
+
+test("navigateTableTab keeps the title of a renamed tab (#154)", async () => {
+  const id = await open();
+  useWorkspaces.getState().openTableTab(id, { schema: "public", name: "orders" });
+  const [table] = ws().tabs;
+  useWorkspaces.getState().renameTab(id, table.id, "Open orders");
+  const view = { page: 0, sort: null, filters: [] };
+  useWorkspaces.getState().navigateTableTab(id, table.id, { schema: "sales", name: "customers" }, view, []);
+  expect(ws().tabs[0]).toMatchObject({ object: { schema: "sales", name: "customers" }, title: "Open orders" });
+  // Renamed to exactly its table's name: still a name the user gave, kept too.
+  useWorkspaces.getState().renameTab(id, table.id, "customers");
+  useWorkspaces.getState().navigateTableTab(id, table.id, { schema: "public", name: "orders" }, view, []);
+  expect(ws().tabs[0]).toMatchObject({ object: { schema: "public", name: "orders" }, title: "customers" });
 });
 
 const users = { schema: "public", name: "users" };
@@ -925,4 +939,17 @@ test("capability mirrors: throughput for PostgreSQL and MySQL, not SQLite or doc
   expect(documentCapabilities.throughput).toBe(false);
   // A restored workspace (no capabilities yet) follows its dialect.
   expect(capabilitiesOf({ dialect: "sqlite", capabilities: undefined }).throughput).toBe(false);
+});
+
+test("openQueryTab asks for the focus of the new tab (#39)", async () => {
+  const id = await open();
+  useWorkspaces.getState().openQueryTab(id);
+  expect(useWorkspaces.getState().focusTabId).toBe(ws().activeTabId);
+});
+
+test("closing the new tab before its editor mounts clears the focus request (#39)", async () => {
+  const id = await open();
+  useWorkspaces.getState().openQueryTab(id);
+  useWorkspaces.getState().closeTab(id, ws().activeTabId as string);
+  expect(useWorkspaces.getState().focusTabId).toBeNull();
 });

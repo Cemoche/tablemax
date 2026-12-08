@@ -8,7 +8,7 @@ import { registerPendingFlush } from "../../lib/pendingFlush";
 import { ariaShortcut, formatShortcut } from "../../lib/platform";
 import { strings } from "../../lib/strings";
 import { tip } from "../../lib/tooltip";
-import { autoLimitTexts, useAutoLimit, useAutoLimitOn } from "../../stores/autoLimit";
+import { autoLimitTexts, limitMenuValues, useAutoLimit, useAutoLimitOf } from "../../stores/autoLimit";
 import { useCatalog } from "../../stores/catalog";
 import { useChrome } from "../../stores/chrome";
 import { buildGridModel } from "../grid/editModel";
@@ -108,7 +108,7 @@ export function QueryTab({ workspace, tab }: Props) {
   const [pending, setPending] = useState<{ stmts: string[]; flagged: number[] } | null>(null);
   const run = useQueryRuns((s) => s.runs[tabId]);
   const running = run?.running ?? false;
-  const autoLimit = useAutoLimitOn(tabId);
+  const limit = useAutoLimitOf(tabId);
   const autoLimitRows = useSettings((s) => s.settings.autoLimitValue);
   const [notice, setNotice] = useState<string | null>(null);
   const viewRef = useRef<EditorView | null>(null);
@@ -201,7 +201,7 @@ export function QueryTab({ workspace, tab }: Props) {
     if (stmts.length === 0 || runs.runs[tabId]?.running) return;
     flush();
     const previous = runs.runs[tabId];
-    runs.start(tabId, stmts.length);
+    runs.start(tabId, stmts);
     let sessionId = currentSessionId(wsId, tabId);
     try {
       if (!sessionId) {
@@ -343,8 +343,8 @@ export function QueryTab({ workspace, tab }: Props) {
   const runShortcut = useEffectiveShortcut("editor.run");
   const runAllShortcut = useEffectiveShortcut("editor.runAll");
   const formatKeys = useEffectiveShortcut("editor.format");
-  const limitText = autoLimit ? strings.query.limitRows(autoLimitRows) : strings.query.noLimit;
-  const setAutoLimit = (on: boolean) => useAutoLimit.getState().setAutoLimit(tabId, on);
+  const limitText = limit === null ? strings.query.noLimit : strings.query.limitRows(limit);
+  const setLimit = (rows: number | null) => useAutoLimit.getState().setAutoLimit(tabId, rows);
   // Running disables the button that was pressed: the focus goes to the editor, not <body>.
   const runFromToolbar = (mode: RunMode) => {
     runMode(mode);
@@ -381,12 +381,17 @@ export function QueryTab({ workspace, tab }: Props) {
       >
         <MenuButton
           label={strings.query.limitButton(limitText)}
-          title={strings.query.autoLimitHint(autoLimitRows)}
+          title={strings.query.autoLimitHint(limit ?? autoLimitRows)}
           menuLabel={strings.query.limitMenu}
           className={btn}
           items={[
-            { label: strings.query.noLimit, checked: !autoLimit, onSelect: () => setAutoLimit(false) },
-            { label: strings.query.limitRows(autoLimitRows), checked: autoLimit, onSelect: () => setAutoLimit(true) },
+            { label: strings.query.noLimit, checked: limit === null, onSelect: () => setLimit(null) },
+            // Presets 100 / 500 / 1000 and the settings' value, for this tab (#156).
+            ...limitMenuValues(autoLimitRows, limit).map((rows) => ({
+              label: strings.query.limitRows(rows),
+              checked: limit === rows,
+              onSelect: () => setLimit(rows),
+            })),
           ]}
         >
           {limitText}
@@ -476,7 +481,14 @@ export function QueryTab({ workspace, tab }: Props) {
                 viewRef.current = v;
                 // The tab became active from the keyboard (its opener went with the old
                 // tab): typing and Ctrl+Space go to the editor at once.
-                if (v && focusIsIdle()) v.focus();
+                if (!v) return;
+                // Opened by the user (Ctrl+T, palette): the editor takes the focus even
+                // when the palette or the tab bar still holds it (#39).
+                const wanted = useWorkspaces.getState().focusTabId === tab.id;
+                if (wanted) useWorkspaces.getState().clearFocusTab();
+                // A modal that holds the focus keeps it.
+                const inModal = document.activeElement?.closest('[role="dialog"], [aria-modal="true"]');
+                if ((wanted && !inModal) || focusIsIdle()) v.focus();
               }}
               tabId={tab.id}
               value={text}
@@ -493,6 +505,7 @@ export function QueryTab({ workspace, tab }: Props) {
           <div className="min-h-0 flex-1 basis-1/2 border-t border-border">
             <ResultsPanel
               run={run}
+              dialect={dialect}
               onShownRow={setShownRow}
               onToggleDetails={toggleDetails}
               focusRequest={gridFocus}

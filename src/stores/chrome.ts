@@ -21,6 +21,28 @@ export const clampRowDetailsWidth = rowDetailsWidth.clamp;
 /** The width saved by the last session, or the default. */
 export const loadRowDetailsWidth = rowDetailsWidth.load;
 
+/** Whether the panel is open is kept per machine too, as TablePlus keeps its right panel (#156). */
+export const ROW_DETAILS_OPEN_KEY = "tablemax.rowDetailsOpen";
+
+/** The open state the last session left ("1" / "0"); closed when unknown or unreadable. */
+function loadRowDetailsOpen(): boolean {
+  try {
+    return localStorage.getItem(ROW_DETAILS_OPEN_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+/** Saves the open state and returns it; a storage failure only loses it for the next start. */
+function savedRowDetailsOpen(open: boolean): boolean {
+  try {
+    localStorage.setItem(ROW_DETAILS_OPEN_KEY, open ? "1" : "0");
+  } catch {
+    // Storage unavailable: the state only lasts for this session.
+  }
+  return open;
+}
+
 /**
  * Requests from the window's toolbar (features/chrome) to the parts that own the state:
  * the table tab (row details, page reload), its pending changes panel (Preview), the
@@ -31,7 +53,7 @@ interface ChromeState {
   /**
    * The row details panel is shown (one switch for the window, like the toolbar button that
    * reads it): every table tab showing its rows shows it, so it stays open across tab and
-   * workspace switches (#79). For the session only.
+   * workspace switches (#79), and is saved for the next start (#156).
    */
   rowDetailsOpen: boolean;
   toggleRowDetails: () => void;
@@ -48,6 +70,12 @@ interface ChromeState {
   /** Requests to show a table tab's pending changes and their SQL. */
   previews: Record<string, number>;
   requestPreview: (tabId: string) => void;
+  /**
+   * The palette's Discard changes (#154): the toolbar asks first, as for the shortcut.
+   * One counter for the window, so a tab switch never reads as a request.
+   */
+  discardRequest: { tabId: string; seq: number } | null;
+  requestDiscard: (tabId: string) => void;
   paletteRequest: PaletteRequest | null;
   requestPalette: (kind: PaletteRequest["kind"]) => void;
   /** The frameless window is maximized (Restore label, no resize grips). */
@@ -89,9 +117,9 @@ const omit = <T,>(m: Record<string, T>, id: string): Record<string, T> => {
 };
 
 export const useChrome = create<ChromeState>((set, get) => ({
-  rowDetailsOpen: false,
-  toggleRowDetails: () => set((s) => ({ rowDetailsOpen: !s.rowDetailsOpen })),
-  setRowDetails: (open) => set({ rowDetailsOpen: open }),
+  rowDetailsOpen: loadRowDetailsOpen(),
+  toggleRowDetails: () => set((s) => ({ rowDetailsOpen: savedRowDetailsOpen(!s.rowDetailsOpen) })),
+  setRowDetails: (open) => set({ rowDetailsOpen: savedRowDetailsOpen(open) }),
   rowDetailsWidth: loadRowDetailsWidth(),
   setRowDetailsWidth: (px) => set({ rowDetailsWidth: clampRowDetailsWidth(px) }),
   saveRowDetailsWidth: () => rowDetailsWidth.save(get().rowDetailsWidth),
@@ -99,6 +127,8 @@ export const useChrome = create<ChromeState>((set, get) => ({
   requestReload: (id) => set((s) => ({ reloads: bump(s.reloads, id) })),
   previews: {},
   requestPreview: (tabId) => set((s) => ({ previews: bump(s.previews, tabId) })),
+  discardRequest: null,
+  requestDiscard: (tabId) => set((s) => ({ discardRequest: { tabId, seq: (s.discardRequest?.seq ?? 0) + 1 } })),
   paletteRequest: null,
   requestPalette: (kind) => set((s) => ({ paletteRequest: { kind, seq: (s.paletteRequest?.seq ?? 0) + 1 } })),
   maximized: false,

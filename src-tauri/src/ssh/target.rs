@@ -31,7 +31,7 @@ pub fn resolve_ssh_target(
     if ssh.host.trim().is_empty() {
         return Err(AppError::new(ErrorKind::Invalid, "ssh host required"));
     }
-    let resolved = config.resolve(&ssh.host);
+    let resolved = config.resolve(&ssh.host)?;
     let user = non_empty(ssh.user.as_deref())
         .or(non_empty(resolved.user.as_deref()))
         .ok_or_else(|| AppError::new(ErrorKind::Invalid, "ssh user required"))?
@@ -189,6 +189,20 @@ mod tests {
         assert_eq!(
             key_of(&s, &config).unwrap(),
             PathBuf::from("/elsewhere/key")
+        );
+    }
+
+    #[test]
+    fn invalid_config_port_is_refused_even_with_a_form_port() {
+        let home = tempfile::tempdir().unwrap();
+        let config = SshConfigFile::parse("Host bastion\n  Port 22x\n", home.path());
+        let mut s = ssh(SshAuth::Password);
+        s.user = Some("u".into());
+        s.port = Some(2222);
+        let e = resolve_ssh_target(&s, &config, Some(home.path()), Some("pw".into())).unwrap_err();
+        assert_eq!(
+            (e.kind, e.message.as_str()),
+            (ErrorKind::Invalid, "ssh config line 2: bad Port \"22x\"")
         );
     }
 }

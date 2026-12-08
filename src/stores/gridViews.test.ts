@@ -1,11 +1,28 @@
-import { beforeEach, expect, test, vi } from "vitest";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import * as ipc from "../lib/ipc";
-import { useGridViews } from "./gridViews";
+import {
+  COLUMN_LAYOUTS_KEY,
+  LAYOUT_SAVE_MS,
+  MAX_LAYOUTS,
+  flushLayouts,
+  loadLayouts,
+  trimLayouts,
+  useGridViews,
+} from "./gridViews";
 import { useWorkspaces } from "./workspaces";
 
 vi.mock("../lib/ipc");
 
-beforeEach(() => useGridViews.setState({ views: {}, trails: {}, layouts: {} }));
+beforeEach(() => {
+  useGridViews.setState({ views: {}, trails: {}, ahead: {}, layouts: {} });
+  flushLayouts();
+  localStorage.removeItem(COLUMN_LAYOUTS_KEY);
+});
+afterEach(() => {
+  vi.useRealTimers();
+});
+
+const step = (name: string) => ({ object: { schema: "public", name }, view: { page: 1, sort: null, filters: [] } });
 
 test("views default, patch and drop", () => {
   const v = useGridViews.getState();
@@ -18,8 +35,8 @@ test("views default, patch and drop", () => {
   expect(useGridViews.getState().getView("t1")).toEqual({ page: 0, sort: null, filters: [] });
 });
 
-test("closing a table tab drops its view", () => {
-  vi.mocked(ipc.sqlSessionClose).mockResolvedValue(undefined);
+/** Workspace w1 with the table tab t1. */
+function seedWorkspace() {
   useWorkspaces.setState({
     workspaces: [
       {
@@ -40,26 +57,48 @@ test("closing a table tab drops its view", () => {
     ],
     activeWorkspaceId: "w1",
   });
+}
+
+test("closing a table tab drops its view, trail and steps ahead", () => {
+  vi.mocked(ipc.sqlSessionClose).mockResolvedValue(undefined);
+  seedWorkspace();
   useGridViews.getState().setView("t1", { page: 2 });
+  useGridViews.getState().setNavigation("t1", { page: 0, sort: null, filters: [] }, [step("a")], [step("c")]);
   useWorkspaces.getState().closeTab("w1", "t1");
-  expect(useGridViews.getState().views).not.toHaveProperty("t1");
+  const { views, trails, ahead } = useGridViews.getState();
+  expect(views).not.toHaveProperty("t1");
+  expect(trails).not.toHaveProperty("t1");
+  expect(ahead).not.toHaveProperty("t1");
 });
 
-test("setNavigation replaces view and trail; both are dropped with the view", () => {
+test("closing the workspace drops its tabs' steps ahead (#154)", async () => {
+  vi.mocked(ipc.workspaceClose).mockResolvedValue(undefined);
+  seedWorkspace();
+  useGridViews.getState().setNavigation("t1", { page: 0, sort: null, filters: [] }, [step("a")], [step("c")]);
+  await useWorkspaces.getState().closeWorkspace("w1");
+  expect(useWorkspaces.getState().workspaces).toEqual([]);
+  expect(useGridViews.getState().ahead).not.toHaveProperty("t1");
+  expect(useGridViews.getState().trails).not.toHaveProperty("t1");
+});
+
+test("setNavigation replaces view, trail and steps ahead; all are dropped with the view", () => {
   const v = useGridViews.getState();
-  const entry = (name: string) => ({
-    object: { schema: "public", name },
-    view: { page: 1, sort: null, filters: [] },
-  });
   expect(v.getTrail("t1")).toEqual([]);
+  expect(v.getAhead("t1")).toEqual([]);
   v.setView("t1", { page: 4 });
   const view = { page: 0, sort: null, filters: [{ column: "id", op: "eq" as const, values: ["1"] }] };
-  v.setNavigation("t1", view, [entry("a"), entry("b")]);
-  expect(useGridViews.getState().getTrail("t1")).toEqual([entry("a"), entry("b")]);
+  v.setNavigation("t1", view, [step("a"), step("b")], [step("d")]);
+  expect(useGridViews.getState().getTrail("t1")).toEqual([step("a"), step("b")]);
+  expect(useGridViews.getState().getAhead("t1")).toEqual([step("d")]);
   expect(useGridViews.getState().getView("t1")).toEqual(view);
+  // A new step (no `ahead`) drops the steps ahead (#154).
+  useGridViews.getState().setNavigation("t1", view, [step("a")]);
+  expect(useGridViews.getState().getAhead("t1")).toEqual([]);
+  useGridViews.getState().setNavigation("t1", view, [step("a")], [step("d")]);
   useGridViews.getState().dropView("t1");
   expect(useGridViews.getState().getTrail("t1")).toEqual([]);
   expect(useGridViews.getState().trails).not.toHaveProperty("t1");
+  expect(useGridViews.getState().ahead).not.toHaveProperty("t1");
 });
 
 test("column layouts are kept per table, not per tab, and survive the tab", () => {
@@ -78,4 +117,57 @@ test("column layouts are kept per table, not per tab, and survive the tab", () =
   useGridViews.getState().resetLayout(key, "order");
   expect(layout(key)).toEqual({ widths: { id: 80 }, order: [], hidden: [] });
   expect("getLayout" in useGridViews.getState()).toBe(false);
+});
+
+test("saved_layouts: column layouts are written to localStorage shortly after a change and read back at start", () => {
+  vi.useFakeTimers();
+  const key = JSON.stringify(["c1", "db", "public", "users"]);
+  const v = useGridViews.getState();
+  v.setLayout(key, { widths: { id: 80 } });
+  v.setLayout(key, { order: ["name", "id"], hidden: ["name"] });
+  // A drag reports many widths: written once, after it settles.
+  expect(localStorage.getItem(COLUMN_LAYOUTS_KEY)).toBeNull();
+  vi.advanceTimersByTime(LAYOUT_SAVE_MS);
+  expect(loadLayouts()).toEqual({ [key]: { widths: { id: 80 }, order: ["name", "id"], hidden: ["name"] } });
+
+  // Reset layout forgets the table (and the saved copy) altogether.
+  useGridViews.getState().dropLayout(key);
+  expect(useGridViews.getState().layouts).not.toHaveProperty(key);
+  vi.advanceTimersByTime(LAYOUT_SAVE_MS);
+  expect(loadLayouts()).toEqual({});
+});
+
+test("saved_layouts: what is read back is checked (a broken or foreign value counts as nothing)", () => {
+  const key = JSON.stringify(["c1", null, "main", "t"]);
+  localStorage.setItem(COLUMN_LAYOUTS_KEY, "{not json");
+  expect(loadLayouts()).toEqual({});
+  localStorage.setItem(COLUMN_LAYOUTS_KEY, JSON.stringify({ v: 99, layouts: [[key, { widths: {}, order: [], hidden: [] }]] }));
+  expect(loadLayouts()).toEqual({});
+  localStorage.setItem(
+    COLUMN_LAYOUTS_KEY,
+    JSON.stringify({
+      v: 1,
+      layouts: [
+        [key, { widths: { a: 90, b: "wide", c: null }, order: ["a", 3, "b"], hidden: "a" }],
+        ["bad", "not a layout"],
+        [7, { widths: {}, order: [], hidden: [] }],
+      ],
+    }),
+  );
+  expect(loadLayouts()).toEqual({ [key]: { widths: { a: 90 }, order: ["a", "b"], hidden: [] } });
+});
+
+test("saved_layouts: past the cap, the tables changed least recently are forgotten", () => {
+  const layouts = Object.fromEntries(
+    Array.from({ length: MAX_LAYOUTS + 2 }, (_, i) => [`t${i}`, { widths: { a: 60 + i }, order: [], hidden: [] }]),
+  );
+  const kept = trimLayouts(layouts);
+  expect(Object.keys(kept)).toHaveLength(MAX_LAYOUTS);
+  expect(kept).not.toHaveProperty("t0");
+  expect(kept).not.toHaveProperty("t1");
+  expect(kept).toHaveProperty(`t${MAX_LAYOUTS + 1}`);
+  // A change makes a table the most recent one.
+  useGridViews.setState({ layouts: { a: { widths: {}, order: [], hidden: [] }, b: { widths: {}, order: [], hidden: [] } } });
+  useGridViews.getState().setLayout("a", { hidden: ["x"] });
+  expect(Object.keys(useGridViews.getState().layouts)).toEqual(["b", "a"]);
 });

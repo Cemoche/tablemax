@@ -3,7 +3,7 @@ import { safeModeBannerText } from "../../lib/safeMode";
 import { strings } from "../../lib/strings";
 import { useRestoreFocus } from "../../lib/useRestoreFocus";
 import type { EnvTag, SafeMode } from "../../lib/types";
-import { ENV_BG } from "../workspace/envClasses";
+import { tagDotClass } from "../chrome/swatch";
 
 interface Props {
   connectionName: string;
@@ -60,7 +60,7 @@ export function ConfirmRunDialog({ connectionName, envTag, safeMode, statements,
         className="flex max-h-[80vh] w-[40rem] max-w-[90vw] flex-col gap-3 rounded-md border border-border bg-surface p-4 shadow-lg"
       >
         <h2 id="confirm-run-title" className="flex items-center gap-2 font-semibold">
-          <span aria-hidden className={`size-2 rounded-full ${ENV_BG[envTag]}`} />
+          <span aria-hidden className={`size-2 rounded-full ${tagDotClass(envTag)}`} />
           {strings.safety.dialogTitle}
         </h2>
         <p className="text-muted">{strings.safety.dialogIntro(connectionName, tag)}</p>
