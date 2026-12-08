@@ -11,6 +11,10 @@
 //!   `FT.SEARCH`, a renamed command, a command of a newer server) is a [`Write`]; an
 //!   unknown subcommand takes the strictest class of its family. Only names the command
 //!   reference flags `readonly`, or that only report on the server, are a [`Read`].
+//! - **Words are compared like Redis compares them.** Redis matches a command name, a
+//!   subcommand or an option with `strcasecmp`: ASCII case aside, and only up to the first
+//!   NUL byte. `"STORE\x00"` is `STORE` for Redis, so it is here; a command name that holds
+//!   a NUL is refused outright.
 //! - **A line is classed alone.** `MULTI` and `EXEC` are writes and a command typed after
 //!   `MULTI` is guarded when it is typed, as if it ran at once: nothing is ever guarded
 //!   "inside" a transaction, so a write cannot wait there for a read to release it.
@@ -55,8 +59,8 @@ fn push_char(out: &mut Vec<u8>, c: char) {
 /// Errors (the text never quotes the line, which may hold a password): a quote left
 /// open, a closing quote followed by anything but a blank, a line break or any other
 /// raw control character inside the line (written `\n`, `\xHH` in double quotes
-/// instead), a line longer than [`MAX_LINE_BYTES`]. Line breaks and blanks around the
-/// command are dropped.
+/// instead), a NUL byte in the command name (even written `\x00`), a line longer than
+/// [`MAX_LINE_BYTES`]. Line breaks and blanks around the command are dropped.
 pub fn parse_line(line: &str) -> Result<Option<Vec<Vec<u8>>>, String> {
     if line.len() > MAX_LINE_BYTES {
         return Err(format!("line longer than {MAX_LINE_BYTES} bytes"));
@@ -107,6 +111,11 @@ pub fn parse_line(line: &str) -> Result<Option<Vec<Vec<u8>>>, String> {
             return Err("a closing quote must be followed by a space".to_string());
         }
         args.push(arg);
+    }
+    // Redis looks a name up to its first NUL: no command needs one, and a name such as
+    // `"FLUSHALL\x00x"` only exists to be read differently by a guard and by the server.
+    if args.first().is_some_and(|name| name.contains(&0)) {
+        return Err("NUL byte in the command name".to_string());
     }
     Ok(Some(args))
 }
@@ -167,16 +176,30 @@ pub fn parse_lines(lines: &[String]) -> AppResult<Vec<Option<Vec<Vec<u8>>>>> {
         .collect()
 }
 
-/// The word Redis looks a command up by: ASCII letters in upper case, nothing else
-/// folded (Redis compares names byte by byte, ASCII case aside). `None` when the bytes
-/// are not UTF-8: no command is named so.
-fn word(arg: &[u8]) -> Option<String> {
-    std::str::from_utf8(arg).ok().map(str::to_ascii_uppercase)
+/// What Redis compares of an argument it reads as a word (a command name, a subcommand,
+/// an option): `strcasecmp` stops at the first NUL byte, so the bytes before it.
+fn before_nul(arg: &[u8]) -> &[u8] {
+    let end = arg.iter().position(|b| *b == 0).unwrap_or(arg.len());
+    &arg[..end]
 }
 
+/// The word Redis reads in an argument: the bytes before the first NUL, ASCII letters in
+/// upper case, nothing else folded. `None` when those bytes are not UTF-8: no command or
+/// subcommand is named so.
+fn word(arg: &[u8]) -> Option<String> {
+    std::str::from_utf8(before_nul(arg))
+        .ok()
+        .map(str::to_ascii_uppercase)
+}
+
+/// True when Redis would read one of `words` in one of the arguments.
 fn has_word(args: &[Vec<u8>], words: &[&str]) -> bool {
-    args.iter()
-        .any(|a| words.iter().any(|w| a.eq_ignore_ascii_case(w.as_bytes())))
+    args.iter().any(|a| {
+        let read = before_nul(a);
+        words
+            .iter()
+            .any(|w| read.eq_ignore_ascii_case(w.as_bytes()))
+    })
 }
 
 const WHY_AUTH: &str = "TableMax signs the console's connection in: change the user or the \
@@ -217,12 +240,12 @@ pub fn refusal_reason(args: &[Vec<u8>]) -> Option<&'static str> {
 
 /// The commands the reference flags `readonly`. Not here on purpose: `KEYS` (an `Admin`),
 /// `PFCOUNT` (it rewrites the cached count and replicates: Redis itself refuses it in
-/// read-only scripts), `BITFIELD` (flagged `write`: `BITFIELD_RO` is the read), the vector
-/// set commands (a module: spec, step 5).
+/// read-only scripts), `EVAL_RO` / `EVALSHA_RO` / `FCALL_RO` (writes here: see
+/// [`classify`]), `BITFIELD` (flagged `write`: `BITFIELD_RO` is the read), the vector set
+/// commands (a module: spec, step 5).
 const READS: &str = "
     ARCOUNT ARGET ARGETRANGE ARGREP ARINFO ARLASTITEMS ARLEN ARMGET ARNEXT AROP ARSCAN
-    BITCOUNT BITFIELD_RO BITPOS BITRANGEINTARRAY DBSIZE DIGEST DUMP EVALSHA_RO EVAL_RO
-    EXISTS EXPIRETIME FCALL_RO GEODIST GEOHASH GEOPOS GEORADIUSBYMEMBER_RO GEORADIUS_RO
+    BITCOUNT BITFIELD_RO BITPOS BITRANGEINTARRAY DBSIZE DIGEST DUMP EXISTS EXPIRETIME GEODIST GEOHASH GEOPOS GEORADIUSBYMEMBER_RO GEORADIUS_RO
     GEOSEARCH GET GETBIT GETRANGE HEXISTS HEXPIRETIME HGET HGETALL HKEYS HLEN HMGET
     HPEXPIRETIME HPTTL HRANDFIELD HSCAN HSTRLEN HTTL HVALS LCS LINDEX LLEN LOLWUT LPOS
     LRANGE MGET PEXPIRETIME PTTL RANDOMKEY SCAN SCARD SDIFF SDIFFCARD SEXPIRETIME SINTER
@@ -257,7 +280,18 @@ pub fn classify(args: &[Vec<u8>]) -> CommandClass {
             _,
         ) => Admin,
 
-        // Families where only the listed subcommands are harmless.
+        // A script or a function may call what a typed line may not (`FLUSHALL`, `KEYS`,
+        // `SWAPDB`, `MIGRATE`… are not flagged `noscript`), and `EVALSHA` / `FCALL` do not
+        // even show their code: as dangerous as the worst they can call (spec R11,
+        // amendment of 2026-12-08). Loading a function is one step from calling it.
+        ("EVAL" | "EVALSHA" | "FCALL", _) => Admin,
+        // The read-only variants cannot write, but can still run `KEYS` or loop until
+        // every client gets `BUSY`: confirmed like a write, never taken for a read.
+        ("EVAL_RO" | "EVALSHA_RO" | "FCALL_RO", _) => Write,
+
+        // Families where only the listed subcommands are harmless. `SCRIPT KILL` and
+        // `FUNCTION KILL` are writes, not `Admin`: they only stop a script that has not
+        // written yet, and are the remedy for a runaway one, on `prod` too.
         ("ACL", "CAT" | "WHOAMI") => Read,
         ("ACL", _) => Admin,
         ("CLIENT", "GETNAME" | "GETREDIR" | "HELP" | "ID" | "INFO" | "LIST" | "TRACKINGINFO") => {
@@ -285,7 +319,7 @@ pub fn classify(args: &[Vec<u8>]) -> CommandClass {
         ) => Read,
         ("CLUSTER", _) => Admin,
         ("FUNCTION", "DUMP" | "HELP" | "LIST" | "STATS") => Read,
-        ("FUNCTION", "LOAD") => Write,
+        ("FUNCTION", "KILL") => Write,
         ("FUNCTION", _) => Admin,
         ("LATENCY", "DOCTOR" | "GRAPH" | "HELP" | "HISTOGRAM" | "HISTORY" | "LATEST") => Read,
         ("LATENCY", _) => Admin,
@@ -294,7 +328,7 @@ pub fn classify(args: &[Vec<u8>]) -> CommandClass {
         ("MODULE", "HELP" | "LIST") => Read,
         ("MODULE", _) => Admin,
         ("SCRIPT", "EXISTS" | "HELP") => Read,
-        ("SCRIPT", "LOAD") => Write,
+        ("SCRIPT", "KILL" | "LOAD") => Write,
         ("SCRIPT", _) => Admin,
         ("SLOWLOG", "GET" | "HELP" | "LEN") => Read,
         ("SLOWLOG", _) => Admin,
@@ -333,14 +367,14 @@ pub fn classify(args: &[Vec<u8>]) -> CommandClass {
         (name, _) if READS.split_ascii_whitespace().any(|read| read == name) => Read,
 
         // Everything else: the writes (`SET`, `DEL`, `GETEX`, `GETDEL`, `XADD`,
-        // `XGROUP`…), `MULTI` / `EXEC`, scripts and functions (`EVAL`, `EVALSHA`,
-        // `FCALL`: a script may do anything a write may), and every unknown name.
+        // `XGROUP`…), `MULTI` / `EXEC`, and every unknown name.
         _ => Write,
     }
 }
 
 /// Parts of a parameter name that mark a credential in `CONFIG SET` and `SENTINEL`
-/// (`requirepass`, `masterauth`, `masteruser`, `tls-key-file-pass`, `auth-pass`…).
+/// (`requirepass`, `masterauth`, `masteruser`, `tls-key-file-pass`, `auth-pass`,
+/// `OSS_GLOBAL_PASSWORD`…). Looked for in the whole argument: more than Redis reads.
 const SECRET_PARAMETER_PARTS: [&str; 3] = ["pass", "auth", "user"];
 
 fn names_a_secret_parameter(args: &[Vec<u8>]) -> bool {
@@ -356,24 +390,53 @@ fn names_a_secret_parameter(args: &[Vec<u8>]) -> bool {
 /// (the command name, and its subcommand when it has one); `None` when the command
 /// carries none.
 fn credential_free_prefix(args: &[Vec<u8>]) -> Option<usize> {
+    credential_free_prefix_at(args, 0)
+}
+
+/// How deep a command quoted inside another one is looked into; deeper, it is taken to
+/// carry credentials (a line can nest thousands of them).
+const MAX_QUOTED_COMMANDS: usize = 3;
+
+fn credential_free_prefix_at(args: &[Vec<u8>], depth: usize) -> Option<usize> {
     let name = word(args.first()?)?;
     let sub = args.get(1).and_then(|a| word(a)).unwrap_or_default();
     let rest = args.get(1..).unwrap_or_default();
     let options = args.get(2..).unwrap_or_default();
+    // A command quoted inside another one (`ACL DRYRUN user AUTH p`, `COMMAND GETKEYS
+    // MIGRATE … AUTH p`) carries what it would carry alone.
+    let quotes_credentials = |from: usize| {
+        args.get(from..).is_some_and(|quoted| {
+            depth >= MAX_QUOTED_COMMANDS || credential_free_prefix_at(quoted, depth + 1).is_some()
+        })
+    };
     match (name.as_str(), sub.as_str()) {
         ("AUTH", _) => Some(1),
         ("HELLO", _) if has_word(rest, &["AUTH"]) => Some(1),
         ("MIGRATE", _) if has_word(rest, &["AUTH", "AUTH2"]) => Some(1),
         ("SENTINEL", _) if names_a_secret_parameter(rest) => Some(1),
         ("ACL", "SETUSER") => Some(2),
-        ("CONFIG", "SET") if names_a_secret_parameter(options) => Some(2),
+        // The user name may be missing: the quoted command is looked for at both places.
+        ("ACL", "DRYRUN") if quotes_credentials(2) || quotes_credentials(3) => Some(2),
+        ("COMMAND", "GETKEYS" | "GETKEYSANDFLAGS") if quotes_credentials(2) => Some(2),
+        // A module reads its own arguments and settings: any of them may be a secret.
+        ("MODULE", "LOAD" | "LOADEX") if args.len() > 3 => Some(2),
+        // `CONFIG SET`, and the same command of a module (`FT.CONFIG SET
+        // OSS_GLOBAL_PASSWORD`).
+        (config, "SET")
+            if (config == "CONFIG" || config.ends_with(".CONFIG"))
+                && names_a_secret_parameter(options) =>
+        {
+            Some(2)
+        }
         _ => None,
     }
 }
 
 /// True when the arguments may carry a password (spec R12): `AUTH`, `HELLO … AUTH`,
-/// `ACL SETUSER`, `CONFIG SET` of a password or user parameter, `MIGRATE … AUTH|AUTH2`.
-/// Such a command never goes to the history, and is only ever shown as [`redacted`].
+/// `ACL SETUSER`, `CONFIG SET` (a module's `….CONFIG SET` too) of a password or user
+/// parameter, `MIGRATE … AUTH|AUTH2`, `MODULE LOAD|LOADEX` with arguments, and a command
+/// that quotes one of those (`ACL DRYRUN`, `COMMAND GETKEYS`). Such a command never goes
+/// to the history, and is only ever shown as [`redacted`].
 pub fn has_credentials(args: &[Vec<u8>]) -> bool {
     credential_free_prefix(args).is_some()
 }
@@ -434,7 +497,9 @@ pub fn redacted(args: &[Vec<u8>]) -> String {
 }
 
 /// The class of every line, in order, without contacting the server; a blank line or a
-/// comment (nothing is sent) counts as a `Read`. Malformed line: as [`parse_lines`].
+/// comment (nothing is sent) counts as a `Read` here, so the result stays aligned with
+/// `lines`. The guard itself is [`console_verdict`], which leaves such lines out.
+/// Malformed line: as [`parse_lines`].
 pub fn checks(lines: &[String]) -> AppResult<Vec<CommandCheck>> {
     let check = |args: Option<Vec<Vec<u8>>>| match args {
         Some(args) => CommandCheck {
@@ -501,7 +566,10 @@ pub fn redis_verdict(
         .iter()
         .map(|c| match c {
             CommandClass::Read => StatementClass::Read,
-            _ => StatementClass::Write,
+            // A new class must be decided here: no wildcard.
+            CommandClass::Write | CommandClass::Admin | CommandClass::Refused => {
+                StatementClass::Write
+            }
         })
         .collect();
     let by_mode = needs_confirmation(mode, &as_statements);
@@ -513,6 +581,40 @@ pub fn redis_verdict(
     } else {
         RedisVerdict::Confirm(to_confirm)
     }
+}
+
+/// The guard of a console run from the lines as sent: [`redis_verdict`] on the commands
+/// of `lines`, with indices that are positions in `lines`. A blank line or a comment
+/// sends nothing: it is neither confirmed (under "confirm all" either) nor refused.
+/// Malformed line: as [`parse_lines`], before any verdict.
+pub fn console_verdict(
+    mode: SafeMode,
+    prod: bool,
+    lines: &[String],
+    confirmed: bool,
+) -> AppResult<RedisVerdict> {
+    let mut positions = Vec::new();
+    let mut classes = Vec::new();
+    let mut reasons = Vec::new();
+    for (position, args) in parse_lines(lines)?.into_iter().enumerate() {
+        if let Some(args) = args {
+            positions.push(position);
+            classes.push(classify(&args));
+            reasons.push(refusal_reason(&args).map(str::to_string));
+        }
+    }
+    Ok(
+        match redis_verdict(mode, prod, &classes, &reasons, confirmed) {
+            RedisVerdict::Run => RedisVerdict::Run,
+            RedisVerdict::Confirm(indices) => {
+                RedisVerdict::Confirm(indices.into_iter().map(|i| positions[i]).collect())
+            }
+            RedisVerdict::Refuse { index, reason } => RedisVerdict::Refuse {
+                index: positions[index],
+                reason,
+            },
+        },
+    )
 }
 
 #[cfg(test)]
@@ -719,12 +821,9 @@ mod tests {
         assert_eq!(class("FLUSHDB"), Admin);
         assert_eq!(class("FLUSHALL ASYNC"), Admin);
         assert_eq!(class("KEYS *"), Admin);
-        assert_eq!(class("EVAL \"return 1\" 0"), Write);
-        assert_eq!(class("EVALSHA abc 0"), Write);
-        assert_eq!(class("FCALL f 0"), Write);
-        assert_eq!(class("EVAL_RO \"return 1\" 0"), Read);
-        assert_eq!(class("EVALSHA_RO abc 0"), Read);
-        assert_eq!(class("FCALL_RO f 0"), Read);
+        // Spec R11 as amended on 2026-12-08: a script is as dangerous as what it may call.
+        assert_eq!(class("EVAL \"return 1\" 0"), Admin);
+        assert_eq!(class("EVAL_RO \"return 1\" 0"), Write);
         assert_eq!(class("SELECT 3"), Read);
         assert_eq!(class("hello"), Read);
         assert_eq!(class("get k"), Read);
@@ -748,7 +847,7 @@ mod tests {
              XTRIM s MAXLEN 1; XACK s g 1-1; XREADGROUP GROUP g c STREAMS s >;
              XAUTOCLAIM s g c 0 0; XCLAIM s g c 0 1-1; XGROUP CREATE s g $; XGROUP DESTROY s g;
              XGROUP HELP; PUBLISH c m; SPUBLISH c m; PFADD h a; PFMERGE d a; MULTI; EXEC;
-             SCRIPT LOAD 'return 1'; FUNCTION LOAD '#!lua name=x'; CLIENT SETNAME me; WAIT 1 0",
+             SCRIPT LOAD 'return 1'; CLIENT SETNAME me; WAIT 1 0",
         ) {
             assert_eq!(class(write), Write, "{write}");
         }
@@ -761,6 +860,113 @@ mod tests {
         ) {
             assert_eq!(class(admin), Admin, "{admin}");
         }
+    }
+
+    #[test]
+    fn scripts_are_as_dangerous_as_what_they_may_call() {
+        for admin in each(
+            r#"EVAL "return redis.call('FLUSHALL')" 0; eval "return 1" 0; EVALSHA abc 0;
+               evalsha abc 1 k; FCALL f 0; fcall f 1 k; FUNCTION LOAD '#!lua name=x';
+               FUNCTION LOAD REPLACE '#!lua name=x'; function load x"#,
+        ) {
+            assert_eq!(class(admin), Admin, "{admin}");
+        }
+        // Read-only for Redis, yet `KEYS` and an endless loop run in them: never a read.
+        for write in each(
+            r#"EVAL_RO "return redis.call('KEYS','*')" 0; EVAL_RO "while true do end" 0;
+               eval_ro "return 1" 0; EVALSHA_RO abc 0; FCALL_RO f 0; fcall_ro f 1 k"#,
+        ) {
+            assert_eq!(class(write), Write, "{write}");
+        }
+        // Stopping a script is the remedy for a runaway one: never refused on prod.
+        for write in each("SCRIPT KILL; script kill; FUNCTION KILL; SCRIPT LOAD 'return 1'") {
+            assert_eq!(class(write), Write, "{write}");
+        }
+        let kill = [class("SCRIPT KILL"), class("FUNCTION KILL")];
+        assert_eq!(
+            redis_verdict(SafeMode::ConfirmWrites, true, &kill, &[None, None], true),
+            RedisVerdict::Run
+        );
+        // On prod with safe mode on, a script is refused like the `FLUSHALL` it may call.
+        for script in each("EVAL 'return 1' 0; EVALSHA abc 0; FCALL f 0; FUNCTION LOAD x") {
+            let sent = [script.to_string()];
+            let verdict = console_verdict(SafeMode::ConfirmWrites, true, &sent, true).unwrap();
+            assert!(
+                matches!(verdict, RedisVerdict::Refuse { index: 0, .. }),
+                "{script}"
+            );
+            // Elsewhere it is confirmed even with safe mode off.
+            let verdict = console_verdict(SafeMode::Off, false, &sent, false).unwrap();
+            assert_eq!(verdict, RedisVerdict::Confirm(vec![0]), "{script}");
+        }
+        assert_eq!(class("SCRIPT FLUSH"), Admin);
+        assert_eq!(class("FUNCTION FLUSH"), Admin);
+    }
+
+    #[test]
+    fn nul_bytes_do_not_hide_a_word() {
+        // Redis reads a word up to its first NUL: an option after which it stores…
+        for write in each(
+            r#"SORT k "STORE\x00" d; SORT k "store\x00zz" d; SORT k LIMIT 0 1 "STORE\x00" d;
+               GEORADIUS g 0 0 1 km "STOREDIST\x00" d; GEORADIUS g 0 0 1 km "STORE\x00x" d;
+               GEORADIUSBYMEMBER g m 1 km "storedist\x00" d"#,
+        ) {
+            assert_eq!(class(write), Write, "{write}");
+        }
+        // …a subcommand…
+        assert_eq!(class(r#"CLIENT "REPLY\x00" OFF"#), Refused);
+        assert!(refusal_reason(&args(r#"CLIENT "REPLY\x00x" OFF"#)).is_some());
+        assert_eq!(class(r#"SCRIPT "DEBUG\x00" YES"#), Refused);
+        assert_eq!(class(r#"CLIENT "KILL\x00" ID 1"#), Admin);
+        assert_eq!(class(r#"CONFIG "GET\x00" maxmemory"#), Admin);
+        assert_eq!(class(r#"FUNCTION "LOAD\x00" x"#), Admin);
+        assert_eq!(class(r#"XINFO "STREAM\x00\xff" s"#), Read);
+        // …or the word that announces a password.
+        for secret in each(
+            r#"MIGRATE h 6379 k 0 5000 "AUTH\x00" s3cr3t;
+               MIGRATE h 6379 k 0 5000 "auth2\x00x" u s3cr3t; HELLO 3 "AUTH\x00" u s3cr3t;
+               ACL "SETUSER\x00" u >s3cr3t; CONFIG "SET\x00" requirepass s3cr3t;
+               CONFIG SET "requirepass\x00" s3cr3t"#,
+        ) {
+            let command = args(secret);
+            assert!(has_credentials(&command), "{secret}");
+            assert!(!redacted(&command).contains("s3cr3t"), "{secret}");
+        }
+
+        // A command name with a NUL is refused as a line (Redis may or may not find the
+        // command before the NUL: nothing legitimate is named so)…
+        for line in each(
+            r#""FLUSHALL\x00x"; "AUTH\x00x" s3cr3t; "GET\x00" k; "\x00"; "\x00FLUSHALL";
+               F"LUSHALL\x00""#,
+        ) {
+            let err = parse_line(line).expect_err(line);
+            assert_eq!(err, "NUL byte in the command name", "{line}");
+        }
+        let err = checks(&lines(&["GET k", r#""AUTH\x00x" s3cr3t"#])).unwrap_err();
+        assert_eq!(err.message, "1: NUL byte in the command name");
+        // …and classed by the name before the NUL when the arguments come from elsewhere.
+        let nul = |name: &[u8], rest: &[&str]| [vec![name.to_vec()], words(rest)].concat();
+        assert_eq!(classify(&nul(b"FLUSHALL\0x", &[])), Admin);
+        assert_eq!(classify(&nul(b"flushall\0\xff", &[])), Admin);
+        assert_eq!(classify(&nul(b"KEYS\0", &["*"])), Admin);
+        assert_eq!(classify(&nul(b"SORT\0x", &["k", "STORE", "d"])), Write);
+        assert_eq!(classify(&nul(b"\0GET", &["k"])), Write);
+        let auth = nul(b"AUTH\0x", &["s3cr3t"]);
+        assert_eq!(classify(&auth), Refused);
+        assert!(refusal_reason(&auth).is_some());
+        assert!(has_credentials(&auth));
+        assert_eq!(redacted(&auth), r#""AUTH\x00x" <redacted>"#);
+
+        // A NUL in a value is data: it changes nothing and is kept.
+        let set = args(r#"SET "k\x00" "a\x00STORE""#);
+        assert_eq!(
+            set,
+            vec![b"SET".to_vec(), b"k\0".to_vec(), b"a\0STORE".to_vec()]
+        );
+        assert_eq!(classify(&set), Write);
+        assert_eq!(class(r#"SORT k BY "w\x00STORE""#), Read);
+        assert_eq!(class(r#"SORT "STORE\x00""#), Read);
+        assert_eq!(class(r#"GET "k\x00""#), Read);
     }
 
     #[test]
@@ -796,8 +1002,8 @@ mod tests {
              config set maxmemory 1; CLIENT PAUSE 100; CLIENT UNPAUSE; CLIENT NO-EVICT ON;
              CLIENT NO-TOUCH ON; CLIENT UNBLOCK 3; CLIENT TRACKING ON; CLIENT CACHING YES;
              client kill 127.0.0.1:1; ACL SETUSER u on; ACL DELUSER u; ACL GETUSER u; ACL USERS;
-             ACL LOG; ACL LOAD; ACL SAVE; ACL GENPASS; ACL DRYRUN u GET k; ACL; SCRIPT KILL;
-             FUNCTION FLUSH; FUNCTION DELETE lib; FUNCTION RESTORE x; FUNCTION KILL;
+             ACL LOG; ACL LOAD; ACL SAVE; ACL GENPASS; ACL DRYRUN u GET k; ACL;
+             FUNCTION FLUSH; FUNCTION DELETE lib; FUNCTION RESTORE x;
              MODULE LOAD /m.so; MODULE LOADEX /m.so; MODULE UNLOAD m; LATENCY RESET;
              SLOWLOG RESET; CLUSTER FAILOVER; CLUSTER FORGET n; CLUSTER MEET h 1;
              CLUSTER ADDSLOTS 1; CLUSTER SETSLOT 1 NODE n; CLUSTER FLUSHSLOTS;
@@ -858,7 +1064,7 @@ mod tests {
         for unknown in each(
             r#"NOSUCHCOMMAND a b; FT.SEARCH idx *; FT.DROPINDEX idx; JSON.GET k $; JSON.SET k $ 1;
                TS.RANGE k - +; BF.EXISTS k v; a.b; .; VSIM k ELE m; VADD k VALUES 1 1 m; GETX k;
-               GET2 k; XGET k; f1ushall; ""; "" GET k; "GET k"; "GET\x00" k; "\xff"; "GET\n";
+               GET2 k; XGET k; f1ushall; ""; "" GET k; "GET k"; "GET\x01" k; "\xff"; "GET\n";
                READONLY; ASKING; RENAMED-FLUSHALL"#,
         ) {
             assert_eq!(class(unknown), Write, "{unknown}");
@@ -970,7 +1176,14 @@ mod tests {
                config set REQUIREPASS x; CONFIG SET maxmemory 1 requirepass x;
                CONFIG SET requirepass; CONFIG SET primaryauth x; MIGRATE h 6379 k 0 5000 AUTH p;
                MIGRATE h 6379 k 0 5000 AUTH2 u p; migrate h 6379 "" 0 5000 copy auth p keys a b;
-               SENTINEL SET m auth-pass p; SENTINEL CONFIG SET sentinel-pass p"#,
+               SENTINEL SET m auth-pass p; SENTINEL CONFIG SET sentinel-pass p;
+               ACL DRYRUN u AUTH p; acl dryrun u auth u p; ACL DRYRUN AUTH p;
+               ACL DRYRUN u MIGRATE h 6379 k 0 5000 AUTH p; ACL DRYRUN u ACL SETUSER v >p;
+               COMMAND GETKEYS AUTH p; command getkeys migrate h 6379 k 0 5000 auth2 u p;
+               COMMAND GETKEYSANDFLAGS HELLO 3 AUTH u p; COMMAND GETKEYS ACL DRYRUN u AUTH p;
+               MODULE LOAD /m.so p; MODULE LOADEX /m.so CONFIG token p ARGS p;
+               FT.CONFIG SET OSS_GLOBAL_PASSWORD p; ft.config set oss_global_password p;
+               _FT.CONFIG SET OSS_GLOBAL_PASSWORD p"#,
         ) {
             assert!(has_credentials(&args(secret)), "{secret}");
         }
@@ -978,11 +1191,28 @@ mod tests {
             "GET password; SET auth x; HELLO; HELLO 3; HGET users auth; CONFIG GET requirepass;
              CONFIG SET maxmemory 1; CONFIG REWRITE; ACL WHOAMI; ACL LIST; ACL DELUSER u;
              MIGRATE h 6379 k 0 5000; MIGRATE h 6379 k 0 5000 COPY REPLACE; SENTINEL MASTERS;
-             XADD s * AUTH p; NOSUCH AUTH p",
+             XADD s * AUTH p; NOSUCH AUTH p; ACL DRYRUN u GET k; ACL DRYRUN u SET auth p;
+             COMMAND GETKEYS SET k v; COMMAND GETKEYS GET auth; COMMAND INFO auth; COMMAND DOCS auth;
+             MODULE LOAD /m.so; MODULE LIST; MODULE UNLOAD m; FT.CONFIG SET TIMEOUT 1;
+             FT.CONFIG GET OSS_GLOBAL_PASSWORD; FT.SEARCH idx password",
         ) {
             assert!(!has_credentials(&args(plain)), "{plain}");
         }
         assert!(!has_credentials(&[]));
+
+        // Quoted commands are followed a few levels deep; deeper, the line is taken to
+        // carry credentials rather than walked (a line can nest tens of thousands).
+        assert!(!has_credentials(&args(
+            "COMMAND GETKEYS COMMAND GETKEYS GET k"
+        )));
+        assert!(has_credentials(&args(
+            "COMMAND GETKEYS COMMAND GETKEYS COMMAND GETKEYS AUTH p"
+        )));
+        let deep = format!("{}GET k", "COMMAND GETKEYS ".repeat(50_000));
+        assert!(has_credentials(&args(&deep)));
+        let wide = format!("{}GET k", "ACL DRYRUN ".repeat(50_000));
+        assert!(has_credentials(&args(&wide)));
+        assert_eq!(redacted(&args(&wide)), "ACL DRYRUN <redacted>");
     }
 
     #[test]
@@ -1018,6 +1248,19 @@ mod tests {
             ),
             ("MIGRATE s3cr3t AUTH", "MIGRATE <redacted>"),
             ("SENTINEL SET m auth-pass s3cr3t", "SENTINEL <redacted>"),
+            ("ACL DRYRUN alice AUTH s3cr3t", "ACL DRYRUN <redacted>"),
+            (
+                "COMMAND GETKEYS AUTH alice s3cr3t",
+                "COMMAND GETKEYS <redacted>",
+            ),
+            (
+                "MODULE LOADEX /m.so CONFIG token s3cr3t",
+                "MODULE LOADEX <redacted>",
+            ),
+            (
+                "FT.CONFIG SET OSS_GLOBAL_PASSWORD s3cr3t",
+                "FT.CONFIG SET <redacted>",
+            ),
         ] {
             let found = redacted(&args(line));
             assert_eq!(found, shown, "{line}");
@@ -1068,9 +1311,14 @@ mod tests {
             let command = vec![b"SET".to_vec(), sample.clone(), sample.clone()];
             let shown = redacted(&command);
             assert_eq!(parse_line(&shown), Ok(Some(command)), "{shown}");
-            // Alone on its line too (an empty argument, a leading `#`).
+            // Alone on its line too (an empty argument, a leading `#`), unless it holds a
+            // NUL: no command name may.
             let alone = redacted(std::slice::from_ref(&sample));
-            assert_eq!(parse_line(&alone), Ok(Some(vec![sample])), "{alone}");
+            if sample.contains(&0) {
+                assert!(parse_line(&alone).is_err(), "{alone}");
+            } else {
+                assert_eq!(parse_line(&alone), Ok(Some(vec![sample])), "{alone}");
+            }
         }
     }
 
@@ -1093,6 +1341,68 @@ mod tests {
         }
         assert_eq!(found[5].reason.as_deref(), Some(WHY_AUTH));
         assert_eq!(checks(&[]).unwrap(), vec![]);
+    }
+
+    #[test]
+    fn blank_lines_and_comments_are_never_confirmed() {
+        use RedisVerdict::{Confirm, Refuse, Run};
+        let verdict = |mode, prod, list: &[&str], confirmed| {
+            console_verdict(mode, prod, &lines(list), confirmed).unwrap()
+        };
+        let batch = [
+            "",
+            "GET a",
+            "# FLUSHALL",
+            "   ",
+            "SET a 1",
+            "",
+            "FLUSHALL",
+            "#",
+        ];
+        // Indices are positions in the lines sent; what sends nothing is not asked about.
+        assert_eq!(
+            verdict(SafeMode::ConfirmAll, false, &batch, false),
+            Confirm(vec![1, 4, 6])
+        );
+        assert_eq!(
+            verdict(SafeMode::ConfirmWrites, false, &batch, false),
+            Confirm(vec![4, 6])
+        );
+        assert_eq!(
+            verdict(SafeMode::Off, false, &batch, false),
+            Confirm(vec![6])
+        );
+        assert_eq!(verdict(SafeMode::ConfirmAll, false, &batch, true), Run);
+        let refused = verdict(SafeMode::ConfirmWrites, true, &batch, true);
+        assert!(matches!(refused, Refuse { index: 6, .. }), "{refused:?}");
+        let refused = verdict(SafeMode::Off, false, &["", "# x", "AUTH p"], true);
+        let expected = Refuse {
+            index: 2,
+            reason: WHY_AUTH.to_string(),
+        };
+        assert_eq!(refused, expected);
+        // Nothing but blanks and comments: nothing to run, nothing to ask.
+        assert_eq!(
+            verdict(SafeMode::ConfirmAll, true, &["", "  ", "# AUTH p"], false),
+            Run
+        );
+        assert_eq!(verdict(SafeMode::ConfirmAll, true, &[], false), Run);
+        // The same list through the two plain steps would ask about the blank lines.
+        let classes: Vec<CommandClass> = checks(&lines(&batch))
+            .unwrap()
+            .iter()
+            .map(|c| c.class)
+            .collect();
+        let none: Vec<Option<String>> = vec![None; classes.len()];
+        assert_eq!(
+            redis_verdict(SafeMode::ConfirmAll, false, &classes, &none, false),
+            Confirm((0..batch.len()).collect())
+        );
+        // A malformed line stops everything before any verdict.
+        let err =
+            console_verdict(SafeMode::Off, false, &lines(&["", "GET \"a"]), true).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Invalid);
+        assert_eq!(err.message, format!("1: {UNBALANCED_QUOTES}"));
     }
 
     #[test]
@@ -1276,7 +1586,7 @@ mod tests {
     fn reference_read_commands_are_reads() {
         // Every name of the read list is one Redis folds to itself, and is a read whatever
         // follows it (no option turns one into a write).
-        assert_eq!(READS.split_ascii_whitespace().count(), 103);
+        assert_eq!(READS.split_ascii_whitespace().count(), 100);
         for name in READS.split_ascii_whitespace() {
             assert_eq!(name, name.to_ascii_uppercase());
             assert_eq!(classify(&reference_command(name)), Read, "{name}");
