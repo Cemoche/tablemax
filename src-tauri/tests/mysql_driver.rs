@@ -698,10 +698,13 @@ async fn mysql_lexer_follows_session_sql_mode() {
         // Default: the escaped quote keeps the literal open, so this is ONE statement.
         let o = s.execute(r"select 'a\'; select 2'").await.unwrap();
         assert_eq!(text(o), "a'; select 2");
+        // The SQL preview follows the mode too (#44).
+        assert!(s.backslash_escapes().await);
 
         s.execute("SET sql_mode=CONCAT(@@sql_mode, ',NO_BACKSLASH_ESCAPES')")
             .await
             .unwrap();
+        assert!(!s.backslash_escapes().await);
         // Backslash is now literal: one statement, and the bypass attempt is rejected.
         let o = s.execute(r"select 'a\'").await.unwrap();
         assert_eq!(text(o), r"a\");
