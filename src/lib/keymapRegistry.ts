@@ -32,7 +32,9 @@ type Spec = {
   defaultShortcut: string;
   /**
    * More default combinations of the action, bound with the default (spec §5.5: for
-   * layouts where `[` / `]` need AltGr). A custom shortcut replaces all of them.
+   * layouts where `[` / `]` need AltGr). A keymap entry lists the action's combinations
+   * (`keymapEntrySpecs`): Settings changes one of them at a time (#156); an entry of one
+   * combination replaces all of them.
    */
   alternates?: readonly string[];
   /**
@@ -164,6 +166,12 @@ const SPECS = {
   "tab.reload": { scope: "tableTab", defaultShortcut: "Alt+R", mac: { defaultShortcut: "Mod+Alt+R" } },
   "workspace.reconnect": { scope: "global", defaultShortcut: "Mod+Shift+R" },
   "editor.complete": { scope: "editor", defaultShortcut: "Ctrl+Space" },
+  // Split view (spec §A.4 S8): split or close the split, and move to the other pane, on every
+  // system. ⌘⌥[ / ] are Data / Structure on macOS and Ctrl+Alt is AltGr elsewhere, so F6 /
+  // Shift+F6 (Windows' and GTK's next pane key). Global: bound outside the panes.
+  "pane.split": { scope: "global", defaultShortcut: "Mod+Shift+D" },
+  "pane.focusNext": { scope: "global", defaultShortcut: "F6" },
+  "pane.focusPrevious": { scope: "global", defaultShortcut: "Shift+F6" },
 } as const satisfies Record<keyof typeof strings.keymap, Spec>;
 
 export type KeymapActionId = keyof typeof SPECS;
@@ -252,31 +260,57 @@ export function isValidShortcut(spec: string): boolean {
   return fn || [...seen].some((m) => m !== "Shift");
 }
 
-/** The combination `id` uses: its keymap entry when that is a valid spec, else its default. */
-export function effectiveShortcut(id: KeymapActionId, keymap: Record<string, string>, mac: boolean = isMac()): string {
-  const custom = own(keymap, id) ? keymap[id] : undefined;
-  return typeof custom === "string" && isValidShortcut(custom) ? custom : defaultShortcut(id, mac);
-}
+/**
+ * Most combinations one keymap entry lists (mirrors `KEYMAP_COMBOS_MAX` in
+ * src-tauri/src/settings.rs); an action has 3 at most by default.
+ */
+export const KEYMAP_COMBOS_MAX = 4;
+
+/** A valid spec with its modifiers in a fixed order: two specs that only order them differently match. */
+const sortedSpec = (spec: string): string => {
+  const parts = spec.split("+");
+  const key = parts.pop() as string;
+  return [...parts.sort(), key].join("+");
+};
 
 /**
- * Every combination `id` answers to: its keymap entry when that is a valid spec, else its
- * default followed by its alternates.
+ * The combinations a keymap entry lists, main one first, or null when it is no valid entry
+ * (#156; mirrors `is_valid_keymap_entry` in src-tauri/src/settings.rs): one spec, or several
+ * separated by single spaces (no spec contains one), each in the grammar
+ * (`isValidShortcut`), no two the same (modifiers in any order), at most `KEYMAP_COMBOS_MAX`.
  */
-export function effectiveShortcuts(id: KeymapActionId, keymap: Record<string, string>, mac: boolean = isMac()): string[] {
-  const custom = own(keymap, id) ? keymap[id] : undefined;
-  if (typeof custom === "string" && isValidShortcut(custom)) return [custom];
+export function keymapEntrySpecs(entry: unknown): string[] | null {
+  if (typeof entry !== "string") return null;
+  const specs = entry.split(" ");
+  if (specs.length > KEYMAP_COMBOS_MAX || !specs.every(isValidShortcut)) return null;
+  return new Set(specs.map(sortedSpec)).size === specs.length ? specs : null;
+}
+
+/** The default combination of `id` followed by its default alternates. */
+export function defaultShortcuts(id: KeymapActionId, mac: boolean = isMac()): string[] {
   return [defaultShortcut(id, mac), ...defaultAlternates(id, mac)];
 }
 
 /**
- * The alternates of `id` that are bound: its default alternates, or none once a valid
- * custom shortcut replaces them (for an action whose alternates act differently from its
- * main combination: `tab.next` / `tab.previous`).
+ * Every combination `id` answers to, main one first: its keymap entry's list when that is a
+ * valid entry, else its default followed by its alternates.
+ */
+export function effectiveShortcuts(id: KeymapActionId, keymap: Record<string, string>, mac: boolean = isMac()): string[] {
+  return (own(keymap, id) ? keymapEntrySpecs(keymap[id]) : null) ?? defaultShortcuts(id, mac);
+}
+
+/** The main combination `id` uses: the first of `effectiveShortcuts`. */
+export function effectiveShortcut(id: KeymapActionId, keymap: Record<string, string>, mac: boolean = isMac()): string {
+  return effectiveShortcuts(id, keymap, mac)[0];
+}
+
+/**
+ * The alternates of `id` that are bound: the combinations after its main one (for an action
+ * whose alternates act differently from its main combination: `tab.next` / `tab.previous`).
+ * An entry of one combination leaves none.
  */
 export function alternateShortcuts(id: KeymapActionId, keymap: Record<string, string>, mac: boolean = isMac()): string[] {
-  const custom = own(keymap, id) ? keymap[id] : undefined;
-  if (typeof custom === "string" && isValidShortcut(custom)) return [];
-  return [...defaultAlternates(id, mac)];
+  return effectiveShortcuts(id, keymap, mac).slice(1);
 }
 
 /**
@@ -343,6 +377,30 @@ export function sameCombination(a: string, b: string, mac: boolean = isMac()): b
   return isValidShortcut(a) && isValidShortcut(b) && combination(a, mac) === combination(b, mac);
 }
 
+/** Do two lists hold the same combinations in the same order (`sameCombination`)? */
+export function sameCombinations(a: readonly string[], b: readonly string[], mac: boolean = isMac()): boolean {
+  return a.length === b.length && a.every((spec, i) => sameCombination(spec, b[i], mac));
+}
+
+/**
+ * The keymap with combination `index` of `id` (0: its main one, then its alternates) set to
+ * `spec` and the others kept (#156). The entry goes when the list is back to the defaults,
+ * in whatever spelling.
+ */
+export function withCombination(
+  keymap: Record<string, string>,
+  id: KeymapActionId,
+  index: number,
+  spec: string,
+  mac: boolean = isMac(),
+): Record<string, string> {
+  const specs = effectiveShortcuts(id, keymap, mac).map((s, i) => (i === index ? spec : s));
+  const next = { ...keymap };
+  if (sameCombinations(specs, defaultShortcuts(id, mac), mac)) delete next[id];
+  else next[id] = specs.join(" ");
+  return next;
+}
+
 /**
  * The action that would fire along with `id` if `id` used `spec`: another action whose
  * effective combination is the same physical keys (Mod = Cmd on macOS, Ctrl elsewhere) in
@@ -376,4 +434,73 @@ export function conflictAnywhere(
 ): KeymapActionId | null {
   const mac = isMac();
   return conflictFor(id, spec, keymap, mac) ?? conflictFor(id, spec, keymap, !mac);
+}
+
+/**
+ * The keys Glide's data grid handles itself while it has the focus (#149): Glide 6.0.3's
+ * defaults with DataGrid's `keybindings`, as far as the grammar names them (DataGrid.test.tsx
+ * checks the list against Glide). Glide stops them there, so a window listener of the bubble
+ * phase never sees them. Escape counts with any modifier too (Glide's `any+Escape` clears the
+ * selection). Plain keys, Shift-only ones and Home / End are outside the grammar.
+ */
+export const GRID_KEYS: readonly string[] = [
+  "Mod+A", // select all
+  "Mod+Enter", // scroll to the active cell
+  // First / last row and column; select to them; move keeping the selection.
+  ...["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].flatMap((k) => [`Mod+${k}`, `Mod+Shift+${k}`, `Alt+${k}`]),
+];
+
+/** The scopes whose actions can be active while a data grid has the focus. */
+const GRID_SCOPES: readonly ShortcutScope[] = ["global", "tableTab", "queryTab"];
+
+/**
+ * The grid actions DataGrid matches in its keydown, ahead of Glide's keybindings, in registry
+ * order (DataGrid.test.tsx checks the list): `GRID_KEYS` stay free for them.
+ */
+export const GRID_KEYDOWN_ACTIONS: readonly KeymapActionId[] = [
+  "grid.rowDetails",
+  "grid.copyCells",
+  "grid.duplicateRows",
+  "grid.deleteRows",
+  "grid.previousPage",
+  "grid.nextPage",
+];
+
+/**
+ * The actions whose window listener runs in the capture phase, before the focused grid sees
+ * the key (navigation.ts, TableBottomBar, TableDataTab's Columns, AppToolbar's Reload), in
+ * registry order (TableDataTab.test.tsx and AppToolbar.test.tsx check the list): `GRID_KEYS`
+ * stay free for them.
+ */
+export const CAPTURE_PHASE_ACTIONS: readonly KeymapActionId[] = [
+  "grid.viewData",
+  "grid.viewStructure",
+  "grid.viewIndex",
+  "nav.back",
+  "nav.forward",
+  "grid.columns",
+  "tab.reload",
+];
+
+/** The actions that read their keys before Glide does. */
+const BEFORE_GRID: ReadonlySet<KeymapActionId> = new Set([...GRID_KEYDOWN_ACTIONS, ...CAPTURE_PHASE_ACTIONS]);
+
+/**
+ * Would a focused data grid keep `spec` for itself, so that action `id` never fires there?
+ * One of `GRID_KEYS` (Mod = Cmd on macOS, Ctrl elsewhere) or Escape with any modifier, for an
+ * action that can be active around a grid (global, table tab, SQL tab) and reads its keys
+ * after Glide (not `BEFORE_GRID`). Grid actions on Glide's activateCell (`grid.setValue`)
+ * count as after it. False for an invalid spec.
+ */
+export function gridKeyFor(id: KeymapActionId, spec: string, mac: boolean = isMac()): boolean {
+  const scope = SPECS[id].scope;
+  if (!isValidShortcut(spec) || BEFORE_GRID.has(id) || !GRID_SCOPES.includes(scope)) return false;
+  const wanted = combination(spec, mac);
+  return wanted.endsWith("+Escape") || GRID_KEYS.some((k) => combination(k, mac) === wanted);
+}
+
+/** `gridKeyFor` on this platform or the other one, like `conflictAnywhere`. The Settings dialog checks with it. */
+export function gridKeyAnywhere(id: KeymapActionId, spec: string): boolean {
+  const mac = isMac();
+  return gridKeyFor(id, spec, mac) || gridKeyFor(id, spec, !mac);
 }

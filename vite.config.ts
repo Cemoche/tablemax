@@ -25,11 +25,29 @@ function fontLicense(): Plugin {
   };
 }
 
+/**
+ * Drops the `.woff` fallback of the fontsource stylesheets: the webviews TableMax runs in
+ * (WebKitGTK, WebView2, WKWebView) all read woff2, so the woff files only add ~75 kB (#157).
+ */
+function woff2Only(): Plugin {
+  return {
+    name: "tablemax-woff2-only",
+    enforce: "pre",
+    transform(code, id) {
+      if (!/[\\/]@fontsource[\\/].*\.css(\?|$)/.test(id)) return null;
+      return {
+        code: code.replace(/,\s*url\([^)]*\.woff\)\s*format\((['"])woff\1\)/g, ""),
+        map: null,
+      };
+    },
+  };
+}
+
 const host = process.env.TAURI_DEV_HOST;
 
 // https://vite.dev/config/
 export default defineConfig(() => ({
-  plugins: [react(), tailwindcss(), fontLicense()],
+  plugins: [react(), tailwindcss(), fontLicense(), woff2Only()],
 
   // Do not obscure Rust errors
   clearScreen: false,
@@ -39,6 +57,8 @@ export default defineConfig(() => ({
     strictPort: true,
     host: host || false,
     hmr: host ? { protocol: "ws", host, port: 1421 } : undefined,
-    watch: { ignored: ["**/src-tauri/**"] },
+    // Other checkouts live inside the repository (CLAUDE.md, one worktree per issue): their
+    // builds write dist/ and must not reload this dev server (#95). Vite keeps its defaults.
+    watch: { ignored: ["**/src-tauri/**", "**/.worktrees/**", "**/.claude/worktrees/**"] },
   },
 }));

@@ -75,6 +75,7 @@ const info = {
     documents: false,
     databaseSwitch: true,
     throughput: true,
+    boards: false,
   },
 };
 const passwordRequired = { kind: "auth", message: "password required" };
@@ -255,7 +256,8 @@ test("prod_title_kept: no environment banner, the pill badge and the window titl
   vi.mocked(ipc.windowSetTitle).mockResolvedValue(undefined);
   render(<App />);
   await screen.findByRole("tab", { name: "users" });
-  expect(ipc.windowSetTitle).toHaveBeenLastCalledWith("TableMax — Prod PG [PROD]");
+  // The title is set in an effect, which may run after the tab shows (#58: red on a loaded CI).
+  await waitFor(() => expect(ipc.windowSetTitle).toHaveBeenLastCalledWith("TableMax — Prod PG [PROD]"));
   const header = screen.getByRole("banner");
   expect(within(header).getByText(strings.statusPill.tags.prod)).toBeInTheDocument();
   // The old banner is gone.
@@ -294,6 +296,24 @@ test("Ctrl+N opens a new connection's form; its back button returns to the list"
   expect(screen.queryByRole("option", { name: "Prod PG" })).toBeNull();
   await user.click(screen.getByRole("button", { name: strings.connections.back }));
   expect(screen.getByRole("option", { name: "Prod PG" })).toBeInTheDocument();
+});
+
+test("the experimental flags come from the backend: MongoDB is offered only when it is on (#70)", async () => {
+  const user = userEvent.setup();
+  vi.mocked(ipc.sessionLoad).mockResolvedValue(null);
+  const drivers = () =>
+    [...(screen.getByLabelText(strings.form.driver) as HTMLSelectElement).options].map((o) => o.value);
+  const { unmount } = render(<App />);
+  await screen.findByRole("option", { name: "Prod PG" });
+  await user.keyboard("{Control>}n{/Control}");
+  expect(drivers()).not.toContain("mongoDb");
+  unmount();
+  vi.mocked(ipc.appFlags).mockResolvedValue({ mongodb: true });
+  render(<App />);
+  await screen.findByRole("option", { name: "Prod PG" });
+  await waitFor(() => expect(ipc.appFlags).toHaveBeenCalled());
+  await user.keyboard("{Control>}n{/Control}");
+  await waitFor(() => expect(drivers()).toContain("mongoDb"));
 });
 
 test("the row menu's Edit… opens the connection's form; Create connection… a new one", async () => {

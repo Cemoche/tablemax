@@ -102,7 +102,7 @@ test("row numbers: the interface font, the header's colours, and the selected ro
 
 test("placeholders_uppercase_dim: NULL / EMPTY / DEFAULT use --placeholder, 1.5 px under the data size", () => {
   const { result } = renderHook(() => useGridTheme(read, 13));
-  expect(result.current.muted).toEqual({ textDark: "#666", baseFontStyle: "11.5px" });
+  expect(result.current.muted).toEqual({ textDark: "#666", baseFontStyle: "italic 11.5px" });
 });
 
 test("theme is rebuilt on a color-scheme media change and listener is removed", () => {

@@ -100,6 +100,17 @@ test("light_theme_contrast", () => {
   }
 });
 
+test("row detail placeholder (#145): --text-2 on the plain field (--content), --text on the edited one (--modified), 4.5:1 in every theme block", () => {
+  for (const selector of [LIGHT, DARK_MEDIA, DARK_FORCED]) {
+    const v = { ...values(LIGHT), ...values(selector) };
+    expect(contrastRatio(v["--text-2"], v["--content"]), `${selector} text-2 on content`).toBeGreaterThanOrEqual(4.5);
+    expect(contrastRatio(v["--text"], v["--modified"]), `${selector} text on modified`).toBeGreaterThanOrEqual(4.5);
+    // Why the edited field takes --text (its italic is then the placeholder's only cue):
+    // --text-2 reads 4.17:1 (light) / 2.73:1 (dark) on --modified.
+    expect(contrastRatio(v["--text-2"], v["--modified"]), `${selector} text-2 on modified`).toBeLessThan(4.5);
+  }
+});
+
 test("selection_contrast: white reads 4.5:1 on selected rows and filled controls (--accent-strong), not on the accent (#103)", () => {
   const white = values(LIGHT)["--row-selected-text"];
   for (const selector of [LIGHT, DARK_MEDIA, DARK_FORCED]) {
@@ -172,6 +183,18 @@ test("the status pill text is readable on every connection tint and in every sta
   }
 });
 
+test("env_tag_dots: the environment dot of a confirmation reads 3:1 on the dialog; the --env-* tokens are gone (#156)", () => {
+  for (const selector of [LIGHT, DARK_MEDIA, DARK_FORCED]) {
+    const v = { ...values(LIGHT), ...values(selector) };
+    for (const tag of ["local", "dev", "staging", "prod"]) {
+      // The dot is the tag's text shade (tagDotClass) on the dialog's --content.
+      expect(contrastRatio(v[`--tag-${tag}-text`], v["--content"]), `${selector} ${tag} dot`).toBeGreaterThanOrEqual(3);
+    }
+  }
+  expect(css).not.toMatch(/--env-/);
+  expect(readFileSync("src/index.css", "utf8")).not.toMatch(/--color-env-|--env-/);
+});
+
 test("connection tile icons and object icons stand out (3:1, non-text) in both themes (#104)", () => {
   for (const selector of [LIGHT, DARK_MEDIA, DARK_FORCED]) {
     const v = values(selector);
@@ -221,6 +244,16 @@ test("an applied filter row's tint keeps its text readable in both themes (rulin
   expect(contrastRatio(values(LIGHT)["--text-2"], values(LIGHT)["--filter-applied"])).toBeLessThan(4.5);
 });
 
+test("an applied filter row's mark reads 3:1 on the tint and the bar: the cue is not the tint's colour alone (#155)", () => {
+  for (const selector of [LIGHT, DARK_MEDIA, DARK_FORCED]) {
+    const v = { ...values(LIGHT), ...values(selector) };
+    expect(contrastRatio(v["--accent-control"], v["--filter-applied"]), `${selector} mark on tint`).toBeGreaterThanOrEqual(3);
+    expect(contrastRatio(v["--accent-control"], v["--side"]), `${selector} mark on bar`).toBeGreaterThanOrEqual(3);
+  }
+  // The tint alone does not reach 3:1 against the bar.
+  expect(contrastRatio(values(LIGHT)["--filter-applied"], values(LIGHT)["--side"])).toBeLessThan(3);
+});
+
 test("driver tiles: each engine's monogram reads 4.5:1 on its tile, the same in both themes (#88)", () => {
   const light = values(LIGHT);
   const tiles = ["pg", "my", "ma", "sl", "other"];
@@ -256,7 +289,7 @@ test("connection list rows: the subtitle reads 4.5:1 at rest, hovered and select
   }
 });
 
-test("sql_editor_contrast: the SQL text colours read 4.5:1 on the editor and on the current-statement band, in both themes (#89)", () => {
+test("sql_editor_contrast: the SQL text colours read 4.5:1 on the editor, the current-statement band and the selection, in both themes (#89, #156)", () => {
   const SQL_TEXT = ["--sql-keyword", "--sql-function", "--sql-number", "--sql-string", "--sql-comment"];
   for (const selector of [LIGHT, DARK_MEDIA, DARK_FORCED]) {
     const v = { ...values(LIGHT), ...values(selector) };
@@ -264,7 +297,8 @@ test("sql_editor_contrast: the SQL text colours read 4.5:1 on the editor and on 
       expect(values(selector)[t], `${selector} ${t}`).toMatch(/^#[0-9A-F]{6}$/i);
     }
     for (const fg of SQL_TEXT) {
-      for (const bg of ["--content", "--sql-current"]) {
+      // Selected text keeps its colour (the selection is drawn under it): it reads there too (#156).
+      for (const bg of ["--content", "--sql-current", "--sql-selection"]) {
         expect(contrastRatio(v[fg], v[bg]), `${selector} ${fg} on ${bg}`).toBeGreaterThanOrEqual(4.5);
       }
     }
