@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { toAppError } from "../../lib/errors";
 import * as ipc from "../../lib/ipc";
 import { strings } from "../../lib/strings";
-import type { AppError, ProcessList } from "../../lib/types";
+import type { AppError, KillAction, KillOutcome, ProcessList } from "../../lib/types";
 import { useWorkspaces } from "../../stores/workspaces";
 import { DEFAULT_PROCESS_SORT, type ProcessSort } from "./processRows";
 
@@ -41,12 +41,17 @@ export function forgetProcessListChoices(): void {
   remembered.clear();
 }
 
-/** One mount on one connected workspace: its session and the read in flight. */
+/** One mount on one connected workspace: its session and the call in flight on it. */
 interface Run {
   live: boolean;
   sessionId: string | null;
+  /** The read in flight, or the kill that holds the session: never two calls at once. */
   reading: Promise<void> | null;
+  /** A kill waits for the session or runs on it. */
+  killing: boolean;
 }
+
+const notConnected = (): AppError => ({ kind: "connection", message: strings.processes.disconnected });
 
 /** Stops what the session runs (when asked), then closes it; a session already gone is fine. */
 async function closeSession(sessionId: string, cancel: boolean): Promise<void> {
@@ -87,6 +92,8 @@ interface State {
  *   not repeated every two seconds.
  * - Closing cancels a read in flight, then closes the session; a session that was still
  *   opening is closed as soon as it exists.
+ * - `kill` runs on the same session, alone: it waits for the read in flight, no read starts
+ *   under it, and the list is read once when it ends.
  */
 export function useProcessList(workspaceId: string) {
   const connected = useWorkspaces((s) => s.workspaces.find((w) => w.id === workspaceId)?.status === "connected");
@@ -155,7 +162,7 @@ export function useProcessList(workspaceId: string) {
       }));
       return;
     }
-    const run: Run = { live: true, sessionId: null, reading: null };
+    const run: Run = { live: true, sessionId: null, reading: null, killing: false };
     runRef.current = run;
     void read();
     return () => {
@@ -183,6 +190,52 @@ export function useProcessList(workspaceId: string) {
     [workspaceId],
   );
 
+  /** The exact statements `kill` would send for `ids`, from the backend (nothing is sent). */
+  const killSql = useCallback((ids: number[], action: KillAction): Promise<string[]> => {
+    const sessionId = runRef.current?.live ? runRef.current.sessionId : null;
+    return sessionId ? ipc.processesKillSql(sessionId, ids, action) : Promise.reject(notConnected());
+  }, []);
+
+  /**
+   * Kills `ids` (confirmed by the caller's dialog: `confirmed` is sent) and answers with the
+   * backend's outcome per id; rejects with an `AppError` when the request itself failed.
+   * One kill at a time: a second one while the first waits or runs is refused.
+   */
+  const kill = useCallback(
+    async (ids: number[], action: KillAction): Promise<KillOutcome[]> => {
+      const run = runRef.current;
+      if (!run?.live || !run.sessionId) throw notConnected();
+      if (run.killing) throw { kind: "invalid", message: strings.processes.kill.busy } satisfies AppError;
+      run.killing = true;
+      let sent = false;
+      try {
+        // The session runs one call at a time: the read in flight ends first…
+        while (run.reading) await run.reading;
+        const sessionId = run.live ? run.sessionId : null;
+        if (!sessionId) throw notConnected();
+        const sending = ipc.processesKill(sessionId, ids, action, true);
+        sent = true;
+        // …and the kill holds its place: `read` joins it instead of starting under it, and
+        // closing the dialog meanwhile cancels it.
+        const held = sending.then(
+          () => {},
+          () => {},
+        );
+        run.reading = held;
+        try {
+          return await sending;
+        } finally {
+          if (run.reading === held) run.reading = null;
+        }
+      } finally {
+        run.killing = false;
+        // Whatever the answer, the list shows what the server did.
+        if (sent && run.live) void read();
+      }
+    },
+    [read],
+  );
+
   const { list, sessionId, updatedAt } = state;
-  return { list, loading, error, sessionId, updatedAt, refresh: read, autoRefresh, setAutoRefresh };
+  return { list, loading, error, sessionId, updatedAt, refresh: read, autoRefresh, setAutoRefresh, killSql, kill };
 }
