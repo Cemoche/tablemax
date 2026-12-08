@@ -7,11 +7,18 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
 - `driver/` — `Session` / `Canceller` traits and one driver per engine: `postgres.rs`
   (tokio-postgres), `mysql.rs` (mysql_async, MySQL + MariaDB), `sqlite.rs` (rusqlite),
   shared SQL helpers `sql.rs`, TLS settings `tls.rs`; `mongo/` (official `mongodb` crate,
-  read only, experimental; `options.rs`: client options and SSH refusals). `meta.rs`:
+  read only, experimental; `options.rs`: client options and SSH refusals; `bson_value.rs`:
+  BSON → cells, relaxed / canonical / shell document formats; `input.rs`: query bar input,
+  JSON5 read as Extended JSON, `$where` / `$function` / `$accumulator` refused, "filter by
+  this value"). `meta.rs`:
   table metadata (`TableInfo`: columns, keys, indexes, foreign keys, row key). `query.rs`: parameterized
   grid statements (`Statement`/`SqlParam`, filters, page and capped filtered count).
   `dml.rs`: row changes from the grid (`RowChange` → UPDATE/INSERT/DELETE, display-only
   preview, full cell value statements); `Session::apply` runs them in one transaction.
+  `accounts/`: users, roles and privileges, read only (`list_accounts`, `account_detail`
+  dispatch by dialect to `postgres.rs` / `mysql.rs`; every statement in the file's
+  `ALL_SQL`, tested to be a read that never names a password or hash column nor reads
+  `*`: `accounts::secrets_in`, `safety::star_outside_count`).
 - `ssh/` — tunnels with russh (`tunnel.rs`), `~/.ssh/config` aliases (`config.rs`),
   host key checks (`known_hosts.rs`).
 - `import/` — connection import from other tools' exports (`tableplus.rs`, `rncryptor.rs`);
@@ -31,6 +38,12 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
 - `manager.rs` — `SessionManager`: open workspaces, dedicated SQL sessions, batches,
   cancellation, secret resolution.
 - `store.rs` — `ConnectionStore`: local SQLite `app.db` (connections without secrets).
+  Migrations are appended to `MIGRATIONS` (never edited or reordered) and stay additive;
+  a `user_version` higher than the build knows is left alone.
+- `boards.rs` — metrics boards: wire types, shared limits (`src/lib/board-limits.json`),
+  validation of a whole board (every widget query one read in the connection's dialect,
+  bounds, overlaps) and storage in `app.db` (`boards`, names unique per connection,
+  optimistic saves on `updatedAt`, deleted with the connection).
 - `safety.rs` — safe mode: statement classification (read / write, strict and fail-safe),
   effective mode per connection (prod defaults to confirm writes), which statements of a
   batch need a confirmation. `safety/side_effects.rs`: the built-in functions that make a
@@ -106,9 +119,20 @@ A new command = function in `commands.rs` + entry in `tauri::generate_handler!` 
 - Integration tests run against real servers and read `TABLEMAX_TEST_*`
   (`TABLEMAX_TEST_PG_URLS`, `TABLEMAX_TEST_MYSQL_URLS`, `TABLEMAX_TEST_MONGO_URLS`,
   `TABLEMAX_TEST_MONGO_READER_URL`, `TABLEMAX_TEST_TLS_DIR`, `TABLEMAX_TEST_SSH`,
-  `TABLEMAX_TEST_SSH_DIR`), printed by `scripts/test-dbs.sh env`.
+  `TABLEMAX_TEST_SSH_DIR`; ClickHouse: `TABLEMAX_TEST_CLICKHOUSE_URLS` (HTTP),
+  `TABLEMAX_TEST_CLICKHOUSE_READER_URL` (user with `readonly = 1`),
+  `TABLEMAX_TEST_CLICKHOUSE_TLS_PORT` (HTTPS port of the same host)), printed by
+  `scripts/test-dbs.sh env`.
   They panic with a hint when the variables are missing. Each test loops over every URL
   (the version matrix).
+- SQL Server is on demand: `TABLEMAX_TEST_MSSQL_URLS` and `TABLEMAX_TEST_MSSQL_READER_URL`
+  exist only when the stack was started with `TABLEMAX_TEST_SQLSERVER=1`. Its tests live in
+  `tests/sqlserver_*.rs` and start with
+  `let Some(urls) = common::mssql_urls() else { return };`: without the server they skip
+  with a message (they do not panic), and with `TABLEMAX_TEST_SQLSERVER=1` set a missing
+  URL is a failure. CI runs them in `.github/workflows/sqlserver.yml` (pull requests that
+  touch SQL Server paths), not in the ordinary Backend job. A test that writes creates its
+  own schema `t_<random>` in `tablemax_test` and drops it at the end.
 - Run everything: `pnpm test:rust`. One file, containers already up:
   `eval "$(scripts/test-dbs.sh env)" && cargo test --manifest-path src-tauri/Cargo.toml --test postgres_driver`.
   Unit tests only (no Docker): `cargo test --manifest-path src-tauri/Cargo.toml --lib`.

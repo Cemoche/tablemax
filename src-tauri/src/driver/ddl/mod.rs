@@ -10,17 +10,20 @@
 //! Plan: `docs/superpowers/plans/2026-12-08-tablemax-structure-editing-01.md`; SQL per
 //! engine: spec `2026-12-08-tablemax-structure-editing-design.md` §4.
 
+pub mod fragment;
 pub mod mysql;
 pub mod postgres;
 pub mod sqlite;
 pub mod sqlite_create;
 pub mod table_action;
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
-use super::meta::TableInfo;
+use super::meta::{ColumnInfo, TableInfo};
+use super::{Dialect, ObjectKind};
 use crate::error::{AppError, AppResult, ErrorKind};
 
 /// How long a structure commit waits for the table's lock (PostgreSQL `lock_timeout`,
@@ -236,9 +239,449 @@ pub enum DialectContext {
     Sqlite(sqlite::SqliteContext),
 }
 
-/// The statements that apply `ops` to the table of `ctx`, from the engine's generator.
-/// The same function serves the preview and the commit.
+impl DialectContext {
+    /// The SQL dialect of the engine (MariaDB reads as MySQL).
+    pub fn dialect(&self) -> Dialect {
+        match self {
+            DialectContext::Postgres(_) => Dialect::Postgres,
+            DialectContext::MySql(_) => Dialect::MySql,
+            DialectContext::Sqlite(_) => Dialect::Sqlite,
+        }
+    }
+}
+
+/// PostgreSQL keeps the first 63 bytes of a longer name (`NAMEDATALEN - 1`), with a notice
+/// only: refused here instead (spec D16).
+const PG_MAX_NAME_BYTES: usize = 63;
+/// MySQL / MariaDB refuse a name longer than 64 characters.
+const MYSQL_MAX_NAME_CHARS: usize = 64;
+/// SQLite has no limit of its own: this one keeps a name readable.
+const SQLITE_MAX_NAME_CHARS: usize = 255;
+/// How much of a name an error message shows ([`shown`]).
+const SHOWN_NAME_CHARS: usize = 64;
+/// MySQL / MariaDB refuse a longer column comment in strict mode and cut it, with a warning
+/// only, otherwise: refused here in both modes.
+const MYSQL_MAX_COMMENT_CHARS: usize = 1024;
+
+/// Checks `ops` against the table as it is now (`info`, read from the database for this
+/// preview or commit) before any SQL is written; [`plan`] calls it first, so a generator
+/// only sees changes that apply. `Invalid` "nothing to change" or `"<name>" is a view` for
+/// the whole list (never starting with "change ", whatever the name), else "change <i>:
+/// <reason>" for the first refused change (0-based, in list order; the index always comes
+/// from here). Names in messages are quoted, cut and escaped ([`shown`]). Rules (spec §4
+/// "Règles communes"):
+/// - a table, and at least one change;
+/// - names (column, index, table) not empty, without leading / trailing whitespace, NUL,
+///   control or format characters, at most 63 bytes on PostgreSQL, 64 characters on MySQL /
+///   MariaDB, 255 on SQLite;
+/// - a column or index a change names exists (exact name), and an existing column has one
+///   change at most; a patch changes something, and a rename gives another name;
+/// - column names after the commit are unique (case-insensitive on MySQL and SQLite, exact
+///   on PostgreSQL), and an added or renamed column does not take a name another change of
+///   the commit drops or renames away (commit that first);
+/// - a primary key column and the last column of the table are not dropped; a generated
+///   column keeps its type and default; SQLite columns have no comment; a comment has no
+///   NUL (and at most 1024 characters on MySQL / MariaDB); types and defaults are one
+///   expression ([`fragment`]);
+/// - an added index has a valid name no index of the table has (dropped in the commit or
+///   not) and no other added index takes, at least one column, and only columns of the
+///   table after the commit's renames, additions and drops, each once;
+/// - a dropped index exists, is not the primary key's, nor on SQLite a
+///   `sqlite_autoindex_…` (it belongs to a constraint), and is dropped once;
+/// - one table rename at most, to another name.
+pub fn validate(info: &TableInfo, d: Dialect, ops: &[AlterOp]) -> AppResult<()> {
+    let invalid = |message: String| AppError::new(ErrorKind::Invalid, message);
+    // No structure editing (nor fragment reading) for SQL Server yet: fail closed.
+    if d == Dialect::SqlServer {
+        return Err(not_available());
+    }
+    if info.kind != ObjectKind::Table {
+        let what = if info.kind == ObjectKind::View {
+            "a view"
+        } else {
+            "not a table"
+        };
+        return Err(invalid(format!("{} is {what}", shown(&info.object.name))));
+    }
+    if ops.is_empty() {
+        return Err(invalid("nothing to change".into()));
+    }
+    let commit = Commit::read(info, d, ops);
+    for (i, op) in ops.iter().enumerate() {
+        commit
+            .check(i, op)
+            .map_err(|reason| invalid(format!("change {i}: {reason}")))?;
+    }
+    Ok(())
+}
+
+/// What a list of changes does to the table's names, read once so that each change is
+/// checked against the whole commit (a name dropped by a later change is given up too).
+struct Commit<'a> {
+    info: &'a TableInfo,
+    d: Dialect,
+    ops: &'a [AlterOp],
+    /// Existing column → the first change naming it (`AlterColumn`, `DropColumn`).
+    column_change: HashMap<&'a str, usize>,
+    /// Existing index → the first `DropIndex` naming it.
+    index_drop: HashMap<&'a str, usize>,
+    /// The first `RenameTable`.
+    table_rename: Option<usize>,
+    /// The column names after the commit, each with the change that gives it (`None`: an
+    /// existing column keeping its name).
+    final_columns: Vec<(&'a str, Option<usize>)>,
+    /// Existing column names the commit gives up (dropped, renamed away), with the change.
+    given_up: Vec<(&'a str, usize)>,
+    /// The drop that leaves the table without any of its columns.
+    last_column_drop: Option<usize>,
+}
+
+impl<'a> Commit<'a> {
+    fn read(info: &'a TableInfo, d: Dialect, ops: &'a [AlterOp]) -> Self {
+        let mut column_change = HashMap::new();
+        let mut index_drop = HashMap::new();
+        let mut table_rename = None;
+        for (i, op) in ops.iter().enumerate() {
+            match op {
+                AlterOp::AlterColumn { name, .. } | AlterOp::DropColumn { name }
+                    if info.column(name).is_some() =>
+                {
+                    column_change.entry(name.as_str()).or_insert(i);
+                }
+                AlterOp::DropIndex { name } if info.indexes.iter().any(|x| x.name == *name) => {
+                    index_drop.entry(name.as_str()).or_insert(i);
+                }
+                AlterOp::RenameTable { .. } => {
+                    table_rename.get_or_insert(i);
+                }
+                _ => {}
+            }
+        }
+        let mut final_columns = Vec::new();
+        let mut given_up = Vec::new();
+        let mut drops = Vec::new();
+        for col in &info.columns {
+            let name = col.name.as_str();
+            match column_change.get(name).map(|&i| (i, &ops[i])) {
+                Some((i, AlterOp::DropColumn { .. })) => {
+                    given_up.push((name, i));
+                    drops.push(i);
+                }
+                Some((
+                    i,
+                    AlterOp::AlterColumn {
+                        patch:
+                            ColumnPatch {
+                                name: Some(new), ..
+                            },
+                        ..
+                    },
+                )) if new.as_str() != name => {
+                    given_up.push((name, i));
+                    final_columns.push((new.as_str(), Some(i)));
+                }
+                _ => final_columns.push((name, None)),
+            }
+        }
+        for (i, op) in ops.iter().enumerate() {
+            if let AlterOp::AddColumn { column } = op {
+                final_columns.push((column.name.as_str(), Some(i)));
+            }
+        }
+        let last_column_drop = if !drops.is_empty() && drops.len() == info.columns.len() {
+            drops.iter().max().copied()
+        } else {
+            None
+        };
+        Self {
+            info,
+            d,
+            ops,
+            column_change,
+            index_drop,
+            table_rename,
+            final_columns,
+            given_up,
+            last_column_drop,
+        }
+    }
+
+    /// Why change `i` cannot be made, if it cannot.
+    fn check(&self, i: usize, op: &AlterOp) -> Result<(), String> {
+        let d = self.d;
+        match op {
+            AlterOp::AddColumn { column } => {
+                check_name(d, "column", &column.name)?;
+                self.check_column_name(i, &column.name)?;
+                fragment::check_type(d, &column.type_name).map_err(|e| e.message)?;
+                check_column_default(d, &column.default)?;
+                match column.comment.as_deref() {
+                    Some(comment) if !comment.is_empty() => check_comment(d, comment),
+                    _ => Ok(()),
+                }
+            }
+            AlterOp::AlterColumn { name, patch } => {
+                let col = self.existing_column(i, name)?;
+                let n = shown(name);
+                if *patch == ColumnPatch::default() {
+                    return Err(format!("nothing to change on column {n}"));
+                }
+                if let Some(new) = &patch.name {
+                    check_name(d, "column", new)?;
+                    if new == name {
+                        return Err(format!("column {n} already has that name"));
+                    }
+                    self.check_column_name(i, new)?;
+                }
+                if col.generated && (patch.type_name.is_some() || patch.default.is_some()) {
+                    return Err(format!(
+                        "column {n} is generated: its type and default cannot change"
+                    ));
+                }
+                if let Some(type_name) = &patch.type_name {
+                    fragment::check_type(d, type_name).map_err(|e| e.message)?;
+                }
+                if let Some(default) = &patch.default {
+                    check_column_default(d, default)?;
+                }
+                match &patch.comment {
+                    // `Some("")` clears a comment: still a comment change.
+                    Some(comment) => check_comment(d, comment),
+                    None => Ok(()),
+                }
+            }
+            AlterOp::DropColumn { name } => {
+                self.existing_column(i, name)?;
+                if self.info.primary_key.contains(name) {
+                    return Err(format!("column {} is part of the primary key", shown(name)));
+                }
+                if self.last_column_drop == Some(i) {
+                    return Err("cannot drop every column of the table".into());
+                }
+                Ok(())
+            }
+            AlterOp::AddIndex { index } => {
+                check_name(d, "index", &index.name)?;
+                self.check_index_name(i, &index.name)?;
+                if index.columns.is_empty() {
+                    return Err("an index needs at least one column".into());
+                }
+                for (k, column) in index.columns.iter().enumerate() {
+                    if index.columns[..k].iter().any(|c| same_name(d, c, column)) {
+                        return Err(format!("column {} is twice in the index", shown(column)));
+                    }
+                    if !self
+                        .final_columns
+                        .iter()
+                        .any(|(c, _)| same_name(d, c, column))
+                    {
+                        return Err(format!(
+                            "column {} of the index is not in the table after this commit",
+                            shown(column)
+                        ));
+                    }
+                }
+                Ok(())
+            }
+            AlterOp::DropIndex { name } => {
+                let n = shown(name);
+                let Some(index) = self.info.indexes.iter().find(|x| x.name == *name) else {
+                    return Err(format!("index {n} does not exist"));
+                };
+                if let Some(&j) = self.index_drop.get(name.as_str())
+                    && j != i
+                {
+                    return Err(format!("index {n} is already dropped by change {j}"));
+                }
+                if index.primary {
+                    return Err("the primary key index cannot be dropped".into());
+                }
+                if d == Dialect::Sqlite
+                    && name.to_ascii_lowercase().starts_with("sqlite_autoindex_")
+                {
+                    return Err(format!(
+                        "index {n} belongs to a UNIQUE or PRIMARY KEY constraint of the table"
+                    ));
+                }
+                Ok(())
+            }
+            AlterOp::RenameTable { name } => {
+                check_name(d, "table", name)?;
+                if let Some(j) = self.table_rename
+                    && j != i
+                {
+                    return Err(format!("the table is already renamed by change {j}"));
+                }
+                if *name == self.info.object.name {
+                    return Err(format!("the table is already named {}", shown(name)));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// The existing column `name` that change `i` alters or drops, its only change.
+    fn existing_column(&self, i: usize, name: &str) -> Result<&'a ColumnInfo, String> {
+        let info: &'a TableInfo = self.info;
+        let col = info
+            .column(name)
+            .ok_or_else(|| format!("column {} does not exist", shown(name)))?;
+        match self.column_change.get(name) {
+            Some(&j) if j != i => Err(format!(
+                "column {} is already changed by change {j}",
+                shown(name)
+            )),
+            _ => Ok(col),
+        }
+    }
+
+    /// The name change `i` gives a column (added or renamed): no other change of the commit
+    /// gives it up, and no other column keeps or receives it (the later change is refused).
+    fn check_column_name(&self, i: usize, name: &str) -> Result<(), String> {
+        let d = self.d;
+        if let Some((old, j)) = self
+            .given_up
+            .iter()
+            .find(|(old, j)| *j != i && same_name(d, old, name))
+        {
+            return Err(format!(
+                "column {} is dropped or renamed by change {j}: commit that first, then reuse \
+                 its name",
+                shown(old)
+            ));
+        }
+        let taken = self
+            .final_columns
+            .iter()
+            .find(|(other, by)| by.is_none_or(|j| j < i) && same_name(d, other, name));
+        match taken {
+            Some((_, None)) => Err(format!("a column named {} already exists", shown(name))),
+            Some((_, Some(j))) => Err(format!("change {j} already names a column {}", shown(name))),
+            None => Ok(()),
+        }
+    }
+
+    /// The name of the index change `i` adds: no index of the table has it (even one the
+    /// commit drops: commit that first), and no earlier change adds it.
+    fn check_index_name(&self, i: usize, name: &str) -> Result<(), String> {
+        let d = self.d;
+        if let Some(index) = self
+            .info
+            .indexes
+            .iter()
+            .find(|x| same_name(d, &x.name, name))
+        {
+            return Err(match self.index_drop.get(index.name.as_str()) {
+                Some(j) => format!(
+                    "index {} is dropped by change {j}: commit that first, then reuse its name",
+                    shown(&index.name)
+                ),
+                None => format!("an index named {} already exists", shown(name)),
+            });
+        }
+        let earlier = self.ops[..i].iter().position(
+            |op| matches!(op, AlterOp::AddIndex { index } if same_name(d, &index.name, name)),
+        );
+        match earlier {
+            Some(j) => Err(format!(
+                "change {j} already adds an index named {}",
+                shown(name)
+            )),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Two column or index names are the same for the engine: exact on PostgreSQL (the
+/// generators quote every name), case-insensitive on MySQL / MariaDB, ASCII
+/// case-insensitive on SQLite. A collision missed here (MySQL also folds accents) is still
+/// refused by the server.
+fn same_name(d: Dialect, a: &str, b: &str) -> bool {
+    match d {
+        Dialect::Postgres => a == b,
+        // SQL Server (never validated here yet): case-insensitive like its default collations.
+        Dialect::MySql | Dialect::SqlServer => a == b || a.to_lowercase() == b.to_lowercase(),
+        Dialect::Sqlite => a.eq_ignore_ascii_case(b),
+    }
+}
+
+/// How a name appears in a message: quoted, at most [`SHOWN_NAME_CHARS`] characters (`…`
+/// after a longer one), control and format characters escaped (`\u{202e}`). A name that is
+/// only looked up is never length-checked, so a message stays short whatever it holds.
+fn shown(name: &str) -> String {
+    let mut out = String::from("\"");
+    for (k, c) in name.chars().enumerate() {
+        if k == SHOWN_NAME_CHARS {
+            out.push('…');
+            break;
+        }
+        if fragment::is_control_or_format(c) {
+            out.extend(c.escape_unicode());
+        } else {
+            out.push(c);
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// A column, index or table name the commit gives (`what` names it in the reason; the name
+/// itself is never echoed).
+fn check_name(d: Dialect, what: &str, name: &str) -> Result<(), String> {
+    if name.trim().is_empty() {
+        return Err(format!("{what} name is empty"));
+    }
+    if name.contains('\0') {
+        return Err(format!("{what} name contains a NUL character"));
+    }
+    if name.trim() != name {
+        return Err(format!("{what} name starts or ends with whitespace"));
+    }
+    if let Some(c) = name.chars().find(|&c| fragment::is_control_or_format(c)) {
+        return Err(format!("{what} name {}", fragment::control_or_format(c)));
+    }
+    match d {
+        Dialect::Postgres if name.len() > PG_MAX_NAME_BYTES => Err(format!(
+            "{what} name is longer than {PG_MAX_NAME_BYTES} bytes"
+        )),
+        Dialect::MySql if name.chars().count() > MYSQL_MAX_NAME_CHARS => Err(format!(
+            "{what} name is longer than {MYSQL_MAX_NAME_CHARS} characters"
+        )),
+        Dialect::Sqlite if name.chars().count() > SQLITE_MAX_NAME_CHARS => Err(format!(
+            "{what} name is longer than {SQLITE_MAX_NAME_CHARS} characters"
+        )),
+        _ => Ok(()),
+    }
+}
+
+fn check_column_default(d: Dialect, default: &ColumnDefault) -> Result<(), String> {
+    match default {
+        ColumnDefault::Expression(text) => fragment::check_default(d, text).map_err(|e| e.message),
+        ColumnDefault::None | ColumnDefault::Null => Ok(()),
+    }
+}
+
+/// A comment to write (`""` clears one); it becomes a quoted literal, so only what the
+/// engine cannot store is refused.
+fn check_comment(d: Dialect, comment: &str) -> Result<(), String> {
+    if d == Dialect::Sqlite {
+        return Err("SQLite columns have no comments".into());
+    }
+    if comment.contains('\0') {
+        return Err("comment contains a NUL character".into());
+    }
+    if d == Dialect::MySql && comment.chars().count() > MYSQL_MAX_COMMENT_CHARS {
+        return Err(format!(
+            "comment is longer than {MYSQL_MAX_COMMENT_CHARS} characters"
+        ));
+    }
+    Ok(())
+}
+
+/// The statements that apply `ops` to the table of `ctx`, from the engine's generator,
+/// once [`validate`] accepts them. The same function serves the preview and the commit.
 pub fn plan(ctx: &DdlContext, ops: &[AlterOp]) -> AppResult<DdlPlan> {
+    validate(&ctx.info, ctx.dialect.dialect(), ops)?;
     match &ctx.dialect {
         DialectContext::Postgres(pg) => postgres::plan(&ctx.info, pg, ops),
         DialectContext::MySql(my) => mysql::plan(&ctx.info, my, ops),
@@ -439,5 +882,858 @@ mod tests {
             err.message,
             "structure editing is not available for this connection"
         );
+    }
+
+    // ---- validate ----
+
+    use crate::driver::ObjectRef;
+    use crate::driver::meta::IndexInfo;
+    use Dialect::{MySql, Postgres, Sqlite};
+
+    const ALL: [Dialect; 3] = [Postgres, MySql, Sqlite];
+
+    fn column(name: &str) -> ColumnInfo {
+        ColumnInfo {
+            name: name.into(),
+            type_name: "int".into(),
+            base_type: "int".into(),
+            nullable: true,
+            default: None,
+            auto_increment: false,
+            generated: false,
+            binary: false,
+            comment: None,
+        }
+    }
+
+    fn index(name: &str, columns: &[&str], primary: bool) -> IndexInfo {
+        IndexInfo {
+            name: name.into(),
+            columns: columns.iter().map(|c| c.to_string()).collect(),
+            unique: primary,
+            primary,
+            definition: None,
+        }
+    }
+
+    /// `s.t (id primary key, a, b, g generated)`, indexes `t_pkey` (primary) and `t_a_idx`.
+    fn table() -> TableInfo {
+        TableInfo {
+            object: ObjectRef {
+                schema: Some("s".into()),
+                name: "t".into(),
+            },
+            kind: ObjectKind::Table,
+            columns: vec![
+                column("id"),
+                column("a"),
+                column("b"),
+                ColumnInfo {
+                    generated: true,
+                    ..column("g")
+                },
+            ],
+            primary_key: vec!["id".into()],
+            indexes: vec![
+                index("t_pkey", &["id"], true),
+                index("t_a_idx", &["a"], false),
+            ],
+            foreign_keys: vec![],
+            row_key: Some(vec!["id".into()]),
+            has_rowid: false,
+        }
+    }
+
+    fn new_column(name: &str) -> NewColumn {
+        NewColumn {
+            name: name.into(),
+            type_name: "int".into(),
+            nullable: true,
+            default: ColumnDefault::None,
+            comment: None,
+        }
+    }
+
+    fn add(name: &str) -> AlterOp {
+        AlterOp::AddColumn {
+            column: new_column(name),
+        }
+    }
+
+    fn add_commented(name: &str, comment: Option<&str>) -> AlterOp {
+        AlterOp::AddColumn {
+            column: NewColumn {
+                comment: comment.map(Into::into),
+                ..new_column(name)
+            },
+        }
+    }
+
+    fn alter(name: &str, patch: ColumnPatch) -> AlterOp {
+        AlterOp::AlterColumn {
+            name: name.into(),
+            patch,
+        }
+    }
+
+    fn rename(from: &str, to: &str) -> AlterOp {
+        alter(
+            from,
+            ColumnPatch {
+                name: Some(to.into()),
+                ..ColumnPatch::default()
+            },
+        )
+    }
+
+    fn not_null(name: &str) -> AlterOp {
+        alter(
+            name,
+            ColumnPatch {
+                nullable: Some(false),
+                ..ColumnPatch::default()
+            },
+        )
+    }
+
+    fn comment(name: &str, text: &str) -> AlterOp {
+        alter(
+            name,
+            ColumnPatch {
+                comment: Some(text.into()),
+                ..ColumnPatch::default()
+            },
+        )
+    }
+
+    fn drop_column(name: &str) -> AlterOp {
+        AlterOp::DropColumn { name: name.into() }
+    }
+
+    fn add_index(name: &str, columns: &[&str]) -> AlterOp {
+        AlterOp::AddIndex {
+            index: NewIndex {
+                name: name.into(),
+                columns: columns.iter().map(|c| c.to_string()).collect(),
+                unique: false,
+            },
+        }
+    }
+
+    fn drop_index(name: &str) -> AlterOp {
+        AlterOp::DropIndex { name: name.into() }
+    }
+
+    fn rename_table(name: &str) -> AlterOp {
+        AlterOp::RenameTable { name: name.into() }
+    }
+
+    /// `validate`'s verdict: `Err(message)` for an `Invalid` refusal.
+    fn check(d: Dialect, info: &TableInfo, ops: &[AlterOp]) -> Result<(), String> {
+        validate(info, d, ops).map_err(|e| {
+            assert_eq!(e.kind, ErrorKind::Invalid, "{}", e.message);
+            e.message
+        })
+    }
+
+    #[track_caller]
+    fn ok(d: Dialect, info: &TableInfo, ops: &[AlterOp]) {
+        assert_eq!(check(d, info, ops), Ok(()), "{d:?}: {ops:?}");
+    }
+
+    #[track_caller]
+    fn refused(d: Dialect, info: &TableInfo, ops: &[AlterOp], why: &str) {
+        assert_eq!(check(d, info, ops), Err(why.to_string()), "{d:?}: {ops:?}");
+    }
+
+    #[test]
+    fn valid_commit_passes() {
+        let t = table();
+        for d in ALL {
+            ok(
+                d,
+                &t,
+                &[
+                    AlterOp::AddColumn {
+                        column: NewColumn {
+                            name: "x".into(),
+                            type_name: "numeric(12, 2)".into(),
+                            nullable: false,
+                            default: ColumnDefault::Expression("0".into()),
+                            comment: Some(String::new()),
+                        },
+                    },
+                    alter(
+                        "a",
+                        ColumnPatch {
+                            type_name: Some("bigint".into()),
+                            nullable: Some(false),
+                            default: Some(ColumnDefault::Null),
+                            ..ColumnPatch::default()
+                        },
+                    ),
+                    rename("b", "b2"),
+                    add_index("t_b2_x_idx", &["b2", "x"]),
+                    drop_index("t_a_idx"),
+                    rename_table("t2"),
+                ],
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_and_duplicate_names() {
+        let t = table();
+        for d in ALL {
+            let no = |ops: &[AlterOp], why: &str| refused(d, &t, ops, why);
+            no(&[not_null("zz")], "change 0: column \"zz\" does not exist");
+            no(
+                &[drop_column("zz")],
+                "change 0: column \"zz\" does not exist",
+            );
+            no(&[drop_index("zz")], "change 0: index \"zz\" does not exist");
+            // Existing names are looked up as the table has them.
+            no(&[not_null("A")], "change 0: column \"A\" does not exist");
+            no(&[add("a")], "change 0: a column named \"a\" already exists");
+            no(
+                &[rename("a", "b")],
+                "change 0: a column named \"b\" already exists",
+            );
+            no(
+                &[add("x"), add("x")],
+                "change 1: change 0 already names a column \"x\"",
+            );
+            no(
+                &[rename("a", "x"), add("x")],
+                "change 1: change 0 already names a column \"x\"",
+            );
+            no(
+                &[add("x"), rename("a", "x")],
+                "change 1: change 0 already names a column \"x\"",
+            );
+            // One change per existing column.
+            no(
+                &[not_null("a"), drop_column("a")],
+                "change 1: column \"a\" is already changed by change 0",
+            );
+            no(
+                &[rename("a", "x"), not_null("a")],
+                "change 1: column \"a\" is already changed by change 0",
+            );
+            no(
+                &[drop_column("a"), drop_column("a")],
+                "change 1: column \"a\" is already changed by change 0",
+            );
+            no(
+                &[add_index("t_a_idx", &["b"])],
+                "change 0: an index named \"t_a_idx\" already exists",
+            );
+            no(
+                &[add_index("i", &["a"]), add_index("i", &["b"])],
+                "change 1: change 0 already adds an index named \"i\"",
+            );
+            no(
+                &[drop_index("t_a_idx"), drop_index("t_a_idx")],
+                "change 1: index \"t_a_idx\" is already dropped by change 0",
+            );
+            no(
+                &[add_index("i", &["a", "b", "a"])],
+                "change 0: column \"a\" is twice in the index",
+            );
+        }
+        // Names that differ only by case are one name on MySQL and SQLite, two on PostgreSQL.
+        for d in [MySql, Sqlite] {
+            refused(
+                d,
+                &t,
+                &[add("A")],
+                "change 0: a column named \"A\" already exists",
+            );
+            refused(
+                d,
+                &t,
+                &[add_index("T_A_IDX", &["b"])],
+                "change 0: an index named \"T_A_IDX\" already exists",
+            );
+            refused(
+                d,
+                &t,
+                &[add_index("i", &["a", "A"])],
+                "change 0: column \"A\" is twice in the index",
+            );
+        }
+        ok(Postgres, &t, &[add("A"), add_index("T_A_IDX", &["b"])]);
+    }
+
+    #[test]
+    fn dropped_or_renamed_name_cannot_be_reused() {
+        let t = table();
+        let reuse = |i: usize, name: &str, j: usize| {
+            format!(
+                "change {i}: column \"{name}\" is dropped or renamed by change {j}: commit \
+                 that first, then reuse its name"
+            )
+        };
+        for d in ALL {
+            let no = |ops: &[AlterOp], why: String| refused(d, &t, ops, &why);
+            no(&[drop_column("a"), add("a")], reuse(1, "a", 0));
+            no(&[add("a"), drop_column("a")], reuse(0, "a", 1));
+            no(&[rename("a", "x"), add("a")], reuse(1, "a", 0));
+            no(&[rename("a", "x"), rename("b", "a")], reuse(1, "a", 0));
+            // A swap reuses a name too.
+            no(&[rename("a", "b"), rename("b", "a")], reuse(0, "b", 1));
+            refused(
+                d,
+                &t,
+                &[drop_index("t_a_idx"), add_index("t_a_idx", &["b"])],
+                "change 1: index \"t_a_idx\" is dropped by change 0: commit that first, then \
+                 reuse its name",
+            );
+            ok(d, &t, &[rename("a", "x"), add("y"), rename("b", "z")]);
+            // A column may change the case of its own name.
+            ok(d, &t, &[rename("a", "A")]);
+        }
+        for d in [MySql, Sqlite] {
+            refused(
+                d,
+                &t,
+                &[drop_column("a"), add("A")],
+                reuse(1, "a", 0).as_str(),
+            );
+        }
+        ok(Postgres, &t, &[drop_column("a"), add("A")]);
+    }
+
+    #[test]
+    fn primary_key_and_last_column_cannot_be_dropped() {
+        let t = table();
+        let pair = TableInfo {
+            columns: vec![column("x"), column("y")],
+            primary_key: vec![],
+            indexes: vec![],
+            row_key: None,
+            ..table()
+        };
+        let last = "cannot drop every column of the table";
+        for d in ALL {
+            refused(
+                d,
+                &t,
+                &[drop_column("id")],
+                "change 0: column \"id\" is part of the primary key",
+            );
+            refused(
+                d,
+                &t,
+                &[drop_index("t_pkey")],
+                "change 0: the primary key index cannot be dropped",
+            );
+            // A primary key column may still be renamed or changed.
+            ok(d, &t, &[rename("id", "key")]);
+            ok(
+                d,
+                &t,
+                &[alter(
+                    "id",
+                    ColumnPatch {
+                        type_name: Some("bigint".into()),
+                        ..ColumnPatch::default()
+                    },
+                )],
+            );
+            ok(d, &pair, &[drop_column("x")]);
+            refused(
+                d,
+                &pair,
+                &[drop_column("x"), drop_column("y")],
+                &format!("change 1: {last}"),
+            );
+            // Even with a column added in the same commit.
+            refused(
+                d,
+                &pair,
+                &[drop_column("y"), add("z"), drop_column("x")],
+                &format!("change 2: {last}"),
+            );
+        }
+        // SQLite: the index of a UNIQUE or PRIMARY KEY constraint goes with the constraint.
+        let lite = TableInfo {
+            indexes: vec![index("sqlite_autoindex_t_1", &["b"], false)],
+            ..table()
+        };
+        refused(
+            Sqlite,
+            &lite,
+            &[drop_index("sqlite_autoindex_t_1")],
+            "change 0: index \"sqlite_autoindex_t_1\" belongs to a UNIQUE or PRIMARY KEY \
+             constraint of the table",
+        );
+        ok(Postgres, &lite, &[drop_index("sqlite_autoindex_t_1")]);
+    }
+
+    #[test]
+    fn generated_column_type_and_default_are_frozen() {
+        let t = table();
+        let frozen = "change 0: column \"g\" is generated: its type and default cannot change";
+        for d in ALL {
+            for patch in [
+                ColumnPatch {
+                    type_name: Some("bigint".into()),
+                    ..ColumnPatch::default()
+                },
+                ColumnPatch {
+                    default: Some(ColumnDefault::Expression("1".into())),
+                    ..ColumnPatch::default()
+                },
+                ColumnPatch {
+                    default: Some(ColumnDefault::Null),
+                    ..ColumnPatch::default()
+                },
+                ColumnPatch {
+                    default: Some(ColumnDefault::None),
+                    ..ColumnPatch::default()
+                },
+            ] {
+                refused(d, &t, &[alter("g", patch)], frozen);
+            }
+            ok(d, &t, &[rename("g", "g2")]);
+            ok(d, &t, &[not_null("g")]);
+        }
+        ok(Postgres, &t, &[comment("g", "computed")]);
+    }
+
+    #[test]
+    fn sqlite_has_no_comments() {
+        let t = table();
+        let none = "change 0: SQLite columns have no comments";
+        refused(Sqlite, &t, &[add_commented("x", Some("c"))], none);
+        refused(Sqlite, &t, &[comment("a", "c")], none);
+        refused(Sqlite, &t, &[comment("a", "")], none);
+        ok(
+            Sqlite,
+            &t,
+            &[add_commented("x", Some("")), add_commented("y", None)],
+        );
+        for d in [Postgres, MySql] {
+            ok(
+                d,
+                &t,
+                &[
+                    add_commented("x", Some("c")),
+                    comment("a", "c"),
+                    comment("b", ""),
+                ],
+            );
+        }
+    }
+
+    #[test]
+    fn comments_with_nul_or_too_long_are_refused() {
+        let t = table();
+        for d in [Postgres, MySql] {
+            let nul = "change 0: comment contains a NUL character";
+            refused(d, &t, &[add_commented("x", Some("a\0b"))], nul);
+            refused(d, &t, &[comment("a", "\0")], nul);
+        }
+        // MySQL / MariaDB cut a longer comment, with only a warning outside strict mode.
+        refused(
+            MySql,
+            &t,
+            &[comment("a", &"é".repeat(1025))],
+            "change 0: comment is longer than 1024 characters",
+        );
+        ok(MySql, &t, &[comment("a", &"é".repeat(1024))]);
+        ok(Postgres, &t, &[comment("a", &"é".repeat(5000))]);
+    }
+
+    #[test]
+    fn index_columns_follow_pending_renames_adds_and_drops() {
+        let t = table();
+        let unknown = |i: usize, c: &str| {
+            format!("change {i}: column \"{c}\" of the index is not in the table after this commit")
+        };
+        for d in ALL {
+            ok(d, &t, &[rename("a", "x"), add_index("i", &["x"])]);
+            ok(d, &t, &[add_index("i", &["x"]), rename("a", "x")]);
+            ok(d, &t, &[add("c"), add_index("i", &["c", "b"])]);
+            ok(d, &t, &[add_index("i", &["c"]), add("c")]);
+            refused(
+                d,
+                &t,
+                &[rename("a", "x"), add_index("i", &["a"])],
+                &unknown(1, "a"),
+            );
+            refused(
+                d,
+                &t,
+                &[drop_column("b"), add_index("i", &["b"])],
+                &unknown(1, "b"),
+            );
+            refused(d, &t, &[add_index("i", &["zz"])], &unknown(0, "zz"));
+            refused(
+                d,
+                &t,
+                &[add_index("i", &[])],
+                "change 0: an index needs at least one column",
+            );
+        }
+        // Column names match like the engine matches them.
+        ok(MySql, &t, &[add_index("i", &["A"])]);
+        ok(Sqlite, &t, &[add_index("i", &["A"])]);
+        refused(Postgres, &t, &[add_index("i", &["A"])], &unknown(0, "A"));
+    }
+
+    #[test]
+    fn identifier_length_limits() {
+        let t = table();
+        let ops = |name: &str| {
+            [
+                ("column", add(name)),
+                ("column", rename("a", name)),
+                ("index", add_index(name, &["b"])),
+                ("table", rename_table(name)),
+            ]
+        };
+        // PostgreSQL keeps 63 bytes of a name: 61 + a two-byte character fits, 62 + one does not.
+        let pg_fits = format!("{}é", "a".repeat(61));
+        let pg_long = format!("{}é", "a".repeat(62));
+        assert_eq!(
+            (pg_fits.len(), pg_long.len(), pg_long.chars().count()),
+            (63, 64, 63)
+        );
+        for (_, op) in ops(&pg_fits) {
+            ok(Postgres, &t, &[op]);
+        }
+        for (what, op) in ops(&pg_long) {
+            let op = std::slice::from_ref(&op);
+            refused(
+                Postgres,
+                &t,
+                op,
+                &format!("change 0: {what} name is longer than 63 bytes"),
+            );
+            // 63 characters: fine on MySQL and SQLite.
+            ok(MySql, &t, op);
+            ok(Sqlite, &t, op);
+        }
+        // MySQL / MariaDB count characters, up to 64.
+        for (_, op) in ops(&"é".repeat(64)) {
+            ok(MySql, &t, &[op]);
+        }
+        for (what, op) in ops(&"é".repeat(65)) {
+            refused(
+                MySql,
+                &t,
+                &[op],
+                &format!("change 0: {what} name is longer than 64 characters"),
+            );
+        }
+        // SQLite has no limit of its own: 255 characters keep a name readable.
+        for (_, op) in ops(&"é".repeat(255)) {
+            ok(Sqlite, &t, &[op]);
+        }
+        for (what, op) in ops(&"é".repeat(256)) {
+            refused(
+                Sqlite,
+                &t,
+                &[op],
+                &format!("change 0: {what} name is longer than 255 characters"),
+            );
+        }
+    }
+
+    #[test]
+    fn names_are_not_empty_padded_or_nul() {
+        let t = table();
+        for d in ALL {
+            for (name, why) in [
+                ("", "is empty"),
+                ("  ", "is empty"),
+                (" x", "starts or ends with whitespace"),
+                ("x ", "starts or ends with whitespace"),
+                ("x\n", "starts or ends with whitespace"),
+                ("x\0y", "contains a NUL character"),
+                // Control and format characters could make the preview misread.
+                (
+                    "x\u{202E}y",
+                    "contains the control or format character U+202E",
+                ),
+                (
+                    "\u{FEFF}x",
+                    "contains the control or format character U+FEFF",
+                ),
+                (
+                    "x\u{200B}y",
+                    "contains the control or format character U+200B",
+                ),
+                (
+                    "x\u{0B}y",
+                    "contains the control or format character U+000B",
+                ),
+                ("x\ry", "contains the control or format character U+000D"),
+                ("x\ny", "contains the control or format character U+000A"),
+                (
+                    "x\u{2029}y",
+                    "contains the control or format character U+2029",
+                ),
+            ] {
+                for (what, op) in [
+                    ("column", add(name)),
+                    ("column", rename("a", name)),
+                    ("index", add_index(name, &["b"])),
+                    ("table", rename_table(name)),
+                ] {
+                    refused(d, &t, &[op], &format!("change 0: {what} name {why}"));
+                }
+            }
+            // Inner spaces are fine (the name is quoted).
+            ok(d, &t, &[add("my column"), rename_table("my table")]);
+        }
+    }
+
+    #[test]
+    fn views_and_empty_lists_refused() {
+        let t = table();
+        let view = TableInfo {
+            kind: ObjectKind::View,
+            ..table()
+        };
+        for d in ALL {
+            // The whole list: no change index.
+            refused(d, &view, &[not_null("a")], "\"t\" is a view");
+            refused(d, &view, &[], "\"t\" is a view");
+            refused(d, &t, &[], "nothing to change");
+            refused(
+                d,
+                &t,
+                &[alter("a", ColumnPatch::default())],
+                "change 0: nothing to change on column \"a\"",
+            );
+            refused(
+                d,
+                &t,
+                &[rename("a", "a")],
+                "change 0: column \"a\" already has that name",
+            );
+            refused(
+                d,
+                &t,
+                &[rename_table("t")],
+                "change 0: the table is already named \"t\"",
+            );
+            refused(
+                d,
+                &t,
+                &[rename_table("u"), rename_table("v")],
+                "change 1: the table is already renamed by change 0",
+            );
+            ok(d, &t, &[rename_table("u")]);
+        }
+    }
+
+    #[test]
+    fn error_names_the_change_index() {
+        let t = table();
+        for d in ALL {
+            // The first refused change in list order, 0-based, as `refusedChange` reads it.
+            refused(
+                d,
+                &t,
+                &[
+                    add("x"),
+                    not_null("b"),
+                    alter(
+                        "a",
+                        ColumnPatch {
+                            type_name: Some("int; drop table t".into()),
+                            ..ColumnPatch::default()
+                        },
+                    ),
+                    drop_column("zz"),
+                ],
+                "change 2: type: a ';' would end the statement",
+            );
+            refused(
+                d,
+                &t,
+                &[
+                    add("x"),
+                    AlterOp::AddColumn {
+                        column: NewColumn {
+                            default: ColumnDefault::Expression("0 -- x".into()),
+                            ..new_column("y")
+                        },
+                    },
+                ],
+                "change 1: default: comments are not allowed",
+            );
+            refused(
+                d,
+                &t,
+                &[AlterOp::AddColumn {
+                    column: NewColumn {
+                        type_name: "'abc".into(),
+                        ..new_column("y")
+                    },
+                }],
+                "change 0: type: unterminated quote",
+            );
+            refused(
+                d,
+                &t,
+                &[alter(
+                    "b",
+                    ColumnPatch {
+                        default: Some(ColumnDefault::Expression("1, 2".into())),
+                        ..ColumnPatch::default()
+                    },
+                )],
+                "change 0: default: more than one expression (a ',' outside parentheses)",
+            );
+        }
+    }
+
+    #[test]
+    fn plan_validates_before_the_engine() {
+        for dialect in [
+            DialectContext::Postgres(postgres::PgContext::default()),
+            DialectContext::MySql(mysql::MyContext::default()),
+            DialectContext::Sqlite(sqlite::SqliteContext::default()),
+        ] {
+            let ctx = DdlContext {
+                info: table(),
+                dialect: dialect.clone(),
+            };
+            let message =
+                |ctx: &DdlContext, ops: &[AlterOp]| plan(ctx, ops).err().map(|e| e.message);
+            assert_eq!(message(&ctx, &[]), Some("nothing to change".into()));
+            assert_eq!(
+                message(&ctx, &[drop_column("zz")]),
+                Some("change 0: column \"zz\" does not exist".into())
+            );
+            // The engine's dialect: SQLite refuses a comment the others take.
+            let sqlite_comment: Option<String> =
+                Some("change 0: SQLite columns have no comments".into());
+            assert_eq!(
+                message(&ctx, &[comment("a", "c")]) == sqlite_comment,
+                ctx.dialect.dialect() == Sqlite,
+                "{dialect:?}"
+            );
+            let view = DdlContext {
+                info: TableInfo {
+                    kind: ObjectKind::View,
+                    ..table()
+                },
+                dialect,
+            };
+            assert_eq!(
+                message(&view, &[not_null("a")]),
+                Some("\"t\" is a view".into())
+            );
+        }
+        assert_eq!(
+            DialectContext::Postgres(postgres::PgContext::default()).dialect(),
+            Postgres
+        );
+        assert_eq!(
+            DialectContext::MySql(mysql::MyContext::default()).dialect(),
+            MySql
+        );
+        assert_eq!(
+            DialectContext::Sqlite(sqlite::SqliteContext::default()).dialect(),
+            Sqlite
+        );
+    }
+
+    #[test]
+    fn sql_server_is_not_available() {
+        let err = validate(&table(), Dialect::SqlServer, &[add("x")]).expect_err("fail closed");
+        assert_eq!(err.kind, ErrorKind::Invalid);
+        assert_eq!(err.message, not_available().message);
+    }
+
+    /// The frontend's `refusedChange` (`/^change (\d+): /`): the change a refusal names.
+    fn refused_change(message: &str) -> Option<usize> {
+        let rest = message.strip_prefix("change ")?;
+        let digits = rest.chars().take_while(char::is_ascii_digit).count();
+        if digits == 0 || !rest[digits..].starts_with(": ") {
+            return None;
+        }
+        rest[..digits].parse().ok()
+    }
+
+    /// The change index always comes from the code, never from a name.
+    #[test]
+    fn a_name_cannot_pass_for_a_change_index() {
+        let tricky = "change 0: x";
+        let view = TableInfo {
+            kind: ObjectKind::View,
+            object: ObjectRef {
+                schema: Some("s".into()),
+                name: tricky.into(),
+            },
+            ..table()
+        };
+        for d in ALL {
+            let err = check(d, &view, &[not_null("a")]).expect_err("a view");
+            assert_eq!(err, "\"change 0: x\" is a view");
+            assert_eq!(refused_change(&err), None, "{err}");
+            let err = check(d, &table(), &[add("x"), drop_column("change 7: y")])
+                .expect_err("unknown column");
+            assert_eq!(refused_change(&err), Some(1), "{err}");
+            let err = check(d, &table(), &[]).expect_err("nothing");
+            assert_eq!(refused_change(&err), None, "{err}");
+        }
+        assert_eq!(refused_change("change 12: why"), Some(12));
+    }
+
+    /// A name that is only looked up is never length-checked: messages show at most a
+    /// short, escaped prefix of it.
+    #[test]
+    fn messages_stay_short_with_huge_names() {
+        let t = table();
+        for huge in ["a".repeat(1 << 20), "\u{202E}".repeat(1 << 18)] {
+            let view = TableInfo {
+                kind: ObjectKind::View,
+                object: ObjectRef {
+                    schema: None,
+                    name: huge.clone(),
+                },
+                ..table()
+            };
+            for d in ALL {
+                let mut messages = vec![check(d, &view, &[]).expect_err("a view")];
+                for op in [
+                    not_null(&huge),
+                    drop_column(&huge),
+                    drop_index(&huge),
+                    add_index("i", &[huge.as_str()]),
+                    add(&huge),
+                    rename("a", &huge),
+                    add_index(&huge, &["b"]),
+                    rename_table(&huge),
+                ] {
+                    messages.push(check(d, &t, &[op]).expect_err("refused"));
+                }
+                for m in messages {
+                    let head: String = m.chars().take(80).collect();
+                    assert!(m.len() < 1024, "{d:?}: {} bytes: {head}", m.len());
+                    assert!(!m.contains('\u{202E}'), "{d:?}: not escaped: {head}");
+                }
+            }
+        }
+        // Escaped and cut, but recognisable.
+        let err = check(
+            Postgres,
+            &t,
+            &[drop_column(&format!("{}\u{202E}z", "x".repeat(70)))],
+        )
+        .expect_err("unknown");
+        assert_eq!(
+            err,
+            format!("change 0: column \"{}…\" does not exist", "x".repeat(64))
+        );
+        let err = check(Postgres, &t, &[drop_column("x\u{202E}y")]).expect_err("unknown");
+        assert_eq!(err, "change 0: column \"x\\u{202e}y\" does not exist");
     }
 }

@@ -2,8 +2,9 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { toAppError } from "../../lib/errors";
 import * as ipc from "../../lib/ipc";
 import { strings } from "../../lib/strings";
-import type { AppError, ProcessList } from "../../lib/types";
+import type { AppError, KillAction, KillOutcome, ProcessList } from "../../lib/types";
 import { useWorkspaces } from "../../stores/workspaces";
+import { type KillRequest, heldBack } from "./processKill";
 import { DEFAULT_PROCESS_SORT, type ProcessSort } from "./processRows";
 
 /** Seconds between two automatic reads; 0 = off. */
@@ -41,12 +42,32 @@ export function forgetProcessListChoices(): void {
   remembered.clear();
 }
 
-/** One mount on one connected workspace: its session and the read in flight. */
+/** One mount on one connected workspace: its session and the call in flight on it. */
 interface Run {
   live: boolean;
   sessionId: string | null;
+  /** The read in flight, or the kill that holds the session: never two calls at once. */
   reading: Promise<void> | null;
+  /** A kill waits for the session, checks its targets or is being sent. */
+  killing: boolean;
+  /** The kill statements are with the server: never cancelled, the session closes after them. */
+  sending: boolean;
+  closeAfterKill: boolean;
 }
+
+/** What `kill` answers: the targets held back (not sent, with the reason), the backend's outcome of the others. */
+export interface KillAnswer {
+  held: Map<number, string>;
+  outcomes: KillOutcome[];
+}
+
+/** A kill request that failed as a whole. `sent` false: no kill statement reached the server. */
+export interface KillFailure extends AppError {
+  sent: boolean;
+}
+
+const failure = (e: unknown, sent: boolean): KillFailure => ({ ...toAppError(e), sent });
+const notConnected = (): AppError => ({ kind: "connection", message: strings.processes.disconnected });
 
 /** Stops what the session runs (when asked), then closes it; a session already gone is fine. */
 async function closeSession(sessionId: string, cancel: boolean): Promise<void> {
@@ -87,6 +108,11 @@ interface State {
  *   not repeated every two seconds.
  * - Closing cancels a read in flight, then closes the session; a session that was still
  *   opening is closed as soon as it exists.
+ * - `kill` runs on the same session, alone: it waits for the read in flight, reads the list
+ *   once to check its targets, sends the kill for those that are still the sessions
+ *   confirmed, and the list is read once more when it ends; no other read starts meanwhile.
+ *   Closing while the kill statements are with the server cancels nothing: the session is
+ *   closed when they have answered.
  */
 export function useProcessList(workspaceId: string) {
   const connected = useWorkspaces((s) => s.workspaces.find((w) => w.id === workspaceId)?.status === "connected");
@@ -155,13 +181,23 @@ export function useProcessList(workspaceId: string) {
       }));
       return;
     }
-    const run: Run = { live: true, sessionId: null, reading: null };
+    const run: Run = {
+      live: true,
+      sessionId: null,
+      reading: null,
+      killing: false,
+      sending: false,
+      closeAfterKill: false,
+    };
     runRef.current = run;
     void read();
     return () => {
       run.live = false;
       if (runRef.current === run) runRef.current = null;
-      if (run.sessionId) void closeSession(run.sessionId, run.reading !== null);
+      // Kill statements in flight are never cancelled (a kill of several processes would
+      // stop between two of them, unreported): the session is closed when they have answered.
+      if (run.sending) run.closeAfterKill = true;
+      else if (run.sessionId) void closeSession(run.sessionId, run.reading !== null);
     };
   }, [connected, read]);
 
@@ -183,6 +219,101 @@ export function useProcessList(workspaceId: string) {
     [workspaceId],
   );
 
+  /**
+   * The exact statements `kill` would send for `ids`, from the backend (nothing is sent),
+   * with the session that gave them: the one the targets are frozen on.
+   */
+  const killSql = useCallback(
+    async (ids: number[], action: KillAction): Promise<{ sessionId: string; statements: string[] }> => {
+      const sessionId = runRef.current?.live ? runRef.current.sessionId : null;
+      if (!sessionId) throw notConnected();
+      return { sessionId, statements: await ipc.processesKillSql(sessionId, ids, action) };
+    },
+    [],
+  );
+
+  /**
+   * Kills the targets of `request` (confirmed by the caller's dialog: `confirmed` is sent).
+   *
+   * The list on screen may be minutes old (auto refresh is off by default) and a server
+   * gives an ended session's id to a new one. So, holding the session: the list is read
+   * once, every target that is not the session confirmed any more is held back (`heldBack`),
+   * and only the others are sent. A list that reconnected since the targets were frozen may
+   * be on another server: then nothing is sent at all.
+   *
+   * Rejects with a `KillFailure` when the request failed as a whole. One kill at a time: a
+   * second one while the first waits or runs is refused.
+   */
+  const kill = useCallback(
+    async (request: KillRequest): Promise<KillAnswer> => {
+      const run = runRef.current;
+      if (!run?.live || !run.sessionId) throw failure(notConnected(), false);
+      if (run.killing) throw failure({ kind: "invalid", message: strings.processes.kill.busy }, false);
+      run.killing = true;
+      let readAfter = false;
+      try {
+        // The session runs one call at a time: the read in flight ends first…
+        while (run.reading) await run.reading;
+        const sessionId = run.live ? run.sessionId : null;
+        if (!sessionId) throw failure(notConnected(), false);
+        if (sessionId !== request.sessionId) {
+          const why = strings.processes.kill.reconnected;
+          return { held: new Map(request.targets.map((t) => [t.id, why])), outcomes: [] };
+        }
+        const work = (async (): Promise<KillAnswer> => {
+          let fresh: ProcessList;
+          try {
+            fresh = await ipc.processesList(sessionId);
+          } catch (e) {
+            // Not reopened here: a new session is not the one the targets were read on.
+            readAfter = true;
+            const error = toAppError(e);
+            throw failure({ ...error, message: strings.processes.kill.checkFailed(error.message) }, false);
+          }
+          // Closed during the check: nothing was sent, nothing will be.
+          if (!run.live) throw failure(notConnected(), false);
+          setState((s) => ({ ...s, list: fresh, error: null, updatedAt: Date.now() }));
+          const held = heldBack(request, fresh.processes);
+          const ids = request.targets.map((t) => t.id).filter((id) => !held.has(id));
+          if (ids.length === 0) return { held, outcomes: [] };
+          readAfter = true;
+          run.sending = true;
+          try {
+            return { held, outcomes: await ipc.processesKill(sessionId, ids, request.action, true) };
+          } catch (e) {
+            throw failure(e, true);
+          } finally {
+            run.sending = false;
+          }
+        })();
+        // …and the kill holds its place from its check to its answer: `read` joins it
+        // instead of starting under it.
+        const holding = work.then(
+          () => {},
+          () => {},
+        );
+        run.reading = holding;
+        try {
+          return await work;
+        } finally {
+          if (run.reading === holding) run.reading = null;
+        }
+      } finally {
+        run.killing = false;
+        if (!run.live) {
+          if (run.closeAfterKill && run.sessionId) void closeSession(run.sessionId, false);
+        } else if (readAfter) {
+          // Whatever the answer, the list shows what the server did.
+          void read();
+        } else {
+          // Nothing to read again; an automatic refresh that fell during the kill is armed again.
+          setState((s) => ({ ...s, rounds: s.rounds + 1 }));
+        }
+      }
+    },
+    [read],
+  );
+
   const { list, sessionId, updatedAt } = state;
-  return { list, loading, error, sessionId, updatedAt, refresh: read, autoRefresh, setAutoRefresh };
+  return { list, loading, error, sessionId, updatedAt, refresh: read, autoRefresh, setAutoRefresh, killSql, kill };
 }
