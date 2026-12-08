@@ -545,6 +545,46 @@ test("the URL dialog opens masked again after Show URL and Cancel (#28)", async 
   expect(within(dialog).getByRole("button", { name: strings.url.show })).toHaveAttribute("aria-pressed", "false");
 });
 
+describe("typed secrets stay out of the markup (#372)", () => {
+  test("the password: typed, saved, then emptied under its stored placeholder", async () => {
+    const user = userEvent.setup();
+    vi.mocked(ipc.connectionSave).mockResolvedValue(saved);
+    const { container } = render(<ConnectionForm connection={saved} onConnect={vi.fn()} />);
+    const field = screen.getByLabelText("Password") as HTMLInputElement;
+    await user.type(field, "hunter2");
+    expect(field.value).toBe("hunter2");
+    expect(container.innerHTML).not.toContain("hunter2");
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(field.value).toBe(""));
+    expect(lastSaved()[1]).toBe("hunter2");
+    expect(field).toHaveAttribute("placeholder", strings.form.passwordStored);
+  });
+
+  test("the password a URL import pre-fills", async () => {
+    const { container } = render(<ConnectionForm connection={null} onConnect={vi.fn()} />);
+    await importUrl("postgresql://me:s3cret@localhost:5432/app");
+    expect((screen.getByLabelText("Password") as HTMLInputElement).value).toBe("s3cret");
+    expect(container.innerHTML).not.toContain("s3cret");
+  });
+
+  test("the SSH password and the key passphrase; a new authentication empties the field", async () => {
+    const user = userEvent.setup();
+    vi.mocked(ipc.connectionSave).mockImplementation(async (c) => c);
+    const ssh = { host: "bastion", port: null, user: null, auth: "password", keyFile: null, secretMode: "keyring" } as const;
+    const { container } = render(<ConnectionForm connection={{ ...saved, ssh }} onConnect={vi.fn()} />);
+    await user.type(screen.getByLabelText("SSH password"), "tunnel-pass");
+    expect(container.innerHTML).not.toContain("tunnel-pass");
+    await user.selectOptions(screen.getByLabelText("SSH authentication"), "key");
+    const passphrase = screen.getByLabelText("Passphrase") as HTMLInputElement;
+    expect(passphrase.value).toBe("");
+    await user.type(passphrase, "key-phrase");
+    expect(container.innerHTML).not.toContain("key-phrase");
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(ipc.connectionSave).toHaveBeenCalledTimes(1));
+    expect(lastSaved()[2]).toBe("key-phrase");
+  });
+});
+
 test("a URL without sslmode follows the host default", async () => {
   render(<ConnectionForm connection={null} onConnect={vi.fn()} />);
   await importUrl("postgresql://me@localhost:5432/app");
@@ -1332,6 +1372,30 @@ describe("MongoDB (experimental, #70)", () => {
     expect(field("Password")).toHaveValue("pw");
     expect(uri().getAttribute("value")).toBe("mongodb://alice:@db.example.com/shop");
     expect(uri().selectionStart).toBe(at + 1);
+  });
+
+  test("a password pasted with the URI reaches the Password field, not the markup (#372)", async () => {
+    const user = userEvent.setup();
+    mongoForm();
+    await user.clear(uri());
+    await user.paste("mongodb://alice:paste-s3cret@db.example.com/shop");
+    const password = field("Password");
+    expect(password.value).toBe("paste-s3cret");
+    expect(password.hasAttribute("value")).toBe(false);
+    expect(document.body.innerHTML).not.toContain("paste-s3cret");
+  });
+
+  test("a password typed into the URI's user:@ slot, a character at a time, stays out of the markup (#372)", async () => {
+    const user = userEvent.setup();
+    mongoForm();
+    typeUri("mongodb://alice@db.example.com/shop");
+    const at = "mongodb://alice".length;
+    await user.type(uri(), ":", { initialSelectionStart: at, initialSelectionEnd: at });
+    await user.keyboard("slot-s3cret");
+    const password = field("Password");
+    expect(password.value).toBe("slot-s3cret");
+    expect(password.hasAttribute("value")).toBe(false);
+    expect(document.body.innerHTML).not.toContain("slot-s3cret");
   });
 
   test("off fields look off; the auth database defaults come from the strings", () => {

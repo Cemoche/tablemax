@@ -7,6 +7,7 @@ import { formatShortcut } from "../../lib/platform";
 import { isModalOpen } from "../../lib/shortcuts";
 import { strings } from "../../lib/strings";
 import type { ConnectionConfig } from "../../lib/types";
+import { useFocusTrap } from "../../lib/useModalFocus";
 import { catalogKey, useCatalog } from "../../stores/catalog";
 import { useChrome, useOnRequest } from "../../stores/chrome";
 import { useConnections } from "../../stores/connections";
@@ -78,6 +79,9 @@ export function CommandPalette({
   const catalogError = useCatalog((s) => (key ? (s.errors[key] ?? null) : null));
   const catalogLoading = useCatalog((s) => (key ? s.loading[key] === true : false));
   const open = mode !== null;
+  // Tab stays in the palette (its own code gives the focus back on close).
+  const dialogRef = useRef<HTMLDivElement>(null);
+  useFocusTrap(dialogRef, open);
 
   const openPalette = (m: Mode) => {
     returnFocus.current = document.activeElement;
@@ -203,7 +207,17 @@ export function CommandPalette({
     () => rank(workspace?.schemas ?? [], query, (n) => n, MAX_PER_GROUP),
     [workspace?.schemas, query],
   );
-  const dbItems = useMemo(() => rank(databases ?? [], query, (n) => n, MAX_PER_GROUP), [databases, query]);
+  // The current database is always in its list, with its ✓, also when the server does not
+  // list it (a template database, #40).
+  const currentDatabase = workspace?.database ?? null;
+  const dbItems = useMemo(() => {
+    const listed = databases ?? [];
+    const all =
+      databases !== null && currentDatabase !== null && !listed.includes(currentDatabase)
+        ? [currentDatabase, ...listed]
+        : listed;
+    return rank(all, query, (n) => n, MAX_PER_GROUP);
+  }, [databases, currentDatabase, query]);
 
   if (!open) return null;
 
@@ -386,6 +400,7 @@ export function CommandPalette({
       }}
     >
       <div
+        ref={dialogRef}
         role="dialog"
         aria-modal="true"
         aria-label={strings.palette.label}

@@ -171,6 +171,18 @@ test("a linked number is left-aligned (the indicator sits on the right)", () => 
   expect(editor!.getCellContent([1, 0])).toMatchObject({ contentAlign: "right" });
 });
 
+test("a pending value in a numeric column is drawn right-aligned like the numbers, text stays left", () => {
+  const ed = editing();
+  const model = ed.model;
+  const typed = (r: number, c: number) =>
+    r === 1 && c > 0 ? { ...model.cell(r, c), value: { t: "text" as const, v: c === 1 ? "7" : "x" }, edited: true } : model.cell(r, c);
+  render(<DataGrid data={data} editing={{ ...ed, model: { ...model, cell: typed } }} />);
+  // line (ints) holds "7" typed: right, like its loaded numbers; note (text): left.
+  expect(model.numeric).toEqual([true, true, false]);
+  expect(editor!.getCellContent([1, 1])).toMatchObject({ displayData: "7", contentAlign: "right" });
+  expect(editor!.getCellContent([2, 1])).toMatchObject({ displayData: "x", contentAlign: undefined });
+});
+
 /** The table tab's part: the selected row follows what the grid reports. */
 function Selecting({ ed, ...props }: { ed: GridEditing } & Partial<DataGridProps>) {
   const [row, setRow] = useState<number | null>(null);
@@ -495,7 +507,7 @@ test("results_grid_actions_parity (#141): the actions the SQL results grid takes
   const run: QueryRun = {
     id: 1,
     running: false,
-    total: 1,
+    statements: ["select 1"],
     results: [{ index: 0, outcome: { result: data, rowsAffected: null, elapsedMs: 1 } }],
     error: null,
     cancelled: false,
@@ -660,6 +672,43 @@ test("row numbers: our marker renderer, right-aligned, header colours; a selecte
   expect(drawRow(0)).toEqual(["rect #242424", "text #e9e9e9 right"]);
   // Selected rows are filled with --row-selected (not the accent: white reads 4.0:1 there).
   expect(editor!.getRowThemeOverride!(1)).toMatchObject({ bgCell: "#0062cc", accentLight: "#0062cc", textDark: "#ffffff" });
+});
+
+test("row numbers: a new row has none, the loaded rows keep theirs below it", () => {
+  const ed = editing();
+  // Row 0 is a new row: the loaded rows are rows 1 to 3 of the display, numbered 1 to 3.
+  const rowNumber = (r: number) => (r === 0 ? null : r);
+  render(<DataGrid data={data} editing={{ ...ed, model: { ...ed.model, rowNumber } }} />);
+  const renderer = editor!.renderers!.find((r) => r.kind === InnerGridCellKind.Marker)!;
+  const drawn = (row: number) => {
+    const texts: string[] = [];
+    const ctx = {
+      fillStyle: "",
+      font: "",
+      textAlign: "start",
+      save: vi.fn(),
+      restore: vi.fn(),
+      measureText: () => ({ actualBoundingBoxAscent: 8, actualBoundingBoxDescent: 0 }),
+      fillRect: vi.fn(),
+      fillText: (t: string) => texts.push(t),
+    };
+    const cell = { kind: InnerGridCellKind.Marker, row: row + 1, markerKind: "number" } as unknown as MarkerCell;
+    renderer.draw(
+      {
+        ctx,
+        rect: { x: 0, y: 0, width: 46, height: 26 },
+        theme: { textLight: "#737373", markerFontStyle: "11px", bgCell: "#2a2a2a" },
+        row,
+        col: 0,
+        cell,
+      } as unknown as Parameters<typeof renderer.draw>[0],
+      cell,
+    );
+    return texts;
+  };
+  expect(drawn(0)).toEqual([]);
+  expect(drawn(1)).toEqual(["1"]);
+  expect(drawn(3)).toEqual(["3"]);
 });
 
 test("selection_count: the grid reports how many rows are selected (row numbers or the active cell's rows)", () => {

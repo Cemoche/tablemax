@@ -1,4 +1,10 @@
-import { type CompletionSource, autocompletion, completionKeymap, startCompletion } from "@codemirror/autocomplete";
+import {
+  type CompletionSource,
+  autocompletion,
+  closeCompletion,
+  completionKeymap,
+  startCompletion,
+} from "@codemirror/autocomplete";
 import { defaultKeymap, isolateHistory, toggleComment, toggleLineComment } from "@codemirror/commands";
 import { HighlightStyle, LanguageSupport, syntaxHighlighting } from "@codemirror/language";
 import { MySQL, PostgreSQL, SQLite } from "@codemirror/lang-sql";
@@ -11,6 +17,7 @@ import { FOCUS_SCOPE_ATTR, useEffectiveShortcuts } from "../../lib/keymap";
 import { isModalOpen, matchCombination, matchShortcut } from "../../lib/shortcuts";
 import { strings } from "../../lib/strings";
 import { useResolvedDark } from "../../lib/theme";
+import { onModalOpen } from "../../lib/useModalFocus";
 import { registerEditorCommands } from "./editorCommands";
 import { type Statement, delimiterAt, splitStatements, statementAt } from "./splitStatements";
 import { isComment, tokenize } from "./sqlLexer";
@@ -230,8 +237,10 @@ export function currentStatementHighlight(dialect: Dialect) {
     const stmt = statementAt(split.stmts, sel.head);
     if (!stmt) return Decoration.none;
     // A comment after the previous `;` belongs to this statement: the band starts at its
-    // first code line.
-    const code = tokenize(state.sliceDoc(stmt.from, stmt.to), dialect).find((tok) => !isComment(tok));
+    // first code line. A MySQL executable comment (`/*! … */`) is code: the server runs it.
+    const code = tokenize(state.sliceDoc(stmt.from, stmt.to), dialect).find(
+      (tok) => !isComment(tok) || tok.executable,
+    );
     const start = stmt.from + (code?.from ?? 0);
     const builder = new RangeSetBuilder<Decoration>();
     const last = state.doc.lineAt(stmt.to).number;
@@ -291,6 +300,15 @@ export function SqlEditor({
   keysRef.current = keys;
 
   const viewRef = useRef<EditorView | null>(null);
+  // A modal opening over the editor (Save query, the palette…) closes an open completion:
+  // its popup would stay drawn above the dialog (its blur may never come, #42).
+  useEffect(
+    () =>
+      onModalOpen(() => {
+        if (viewRef.current) closeCompletion(viewRef.current);
+      }),
+    [],
+  );
   const formatRef = useRef(() => {
     const view = viewRef.current;
     if (view) void formatEditor(view, dialectRef.current, (m) => noticeRef.current?.(m));

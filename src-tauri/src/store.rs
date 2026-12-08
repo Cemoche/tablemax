@@ -359,10 +359,14 @@ impl ConnectionStore {
         .map_err(io_err)
     }
 
-    /// Deletes the connection and its history, in one transaction.
+    /// Deletes the connection, its workspaces in the stored session and its history, in
+    /// one transaction.
     pub fn delete(&self, id: &str) -> AppResult<()> {
         let conn = self.lock()?;
         let tx = conn.unchecked_transaction().map_err(io_err)?;
+        // Its workspaces leave the stored session first (their tabs may hold SQL text the
+        // user typed); on failure the connection stays, so the delete can be retried.
+        crate::session_state::forget_connection(&tx, id)?;
         tx.execute("DELETE FROM connections WHERE id = ?1", params![id])
             .map_err(io_err)?;
         // The history of a connection goes with it (it may hold sensitive values).

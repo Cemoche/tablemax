@@ -7,7 +7,7 @@ import { useChrome } from "../../stores/chrome";
 import { useGridViews } from "../../stores/gridViews";
 import { usePendingChanges } from "../../stores/pendingChanges";
 import type { Workspace } from "../../stores/workspaces";
-import { useWorkspaces } from "../../stores/workspaces";
+import { documentCapabilities, useWorkspaces } from "../../stores/workspaces";
 import { registerEditorCommands } from "../editor/editorCommands";
 import { ACTIONS, type ActionCtx, visibleActions } from "./actions";
 
@@ -62,16 +62,7 @@ test("an action whose when() is false is hidden", () => {
 });
 
 /** A connection without SQL (e.g. a document database). */
-const NO_SQL: Capabilities = {
-  sqlEditor: false,
-  gridEditing: false,
-  routines: false,
-  ddl: false,
-  foreignKeys: false,
-  documents: true,
-  databaseSwitch: false,
-  throughput: false,
-};
+const NO_SQL: Capabilities = { ...documentCapabilities };
 
 test("capabilities decide: no SQL editor, no New SQL tab; no database switch, no Change database", () => {
   const t = strings.palette.action;
