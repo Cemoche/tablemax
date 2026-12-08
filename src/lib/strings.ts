@@ -1,3 +1,5 @@
+import macosMenu from "./macos-menu.json";
+
 /** A capped result set's note, after its row count (" (truncated to first 10,000)"). */
 const truncatedNote = (rows: number, truncated: boolean) =>
   truncated ? ` (truncated to first ${rows.toLocaleString("en-US")})` : "";
@@ -1177,6 +1179,11 @@ export const strings = {
     openAnything: "Open anything",
     rowDetails: "Row details",
   },
+  /**
+   * Labels of the macOS application menu, built by Rust (src-tauri/src/menu.rs), which
+   * reads the same file.
+   */
+  menu: macosMenu.labels,
   /** Buttons of the frameless window (features/chrome/WindowControls). */
   window: {
     controls: "Window",
