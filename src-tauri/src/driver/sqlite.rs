@@ -60,10 +60,15 @@ fn map_err(e: rusqlite::Error) -> AppError {
 pub async fn connect_sqlite(path: &Path) -> AppResult<Arc<dyn Session>> {
     let path = path.to_path_buf();
     tokio::task::spawn_blocking(move || {
-        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
-            | OpenFlags::SQLITE_OPEN_URI
-            | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-        let conn = Connection::open_with_flags(&path, flags).map_err(|e| {
+        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        // The bundled SQLite is built with SQLITE_USE_URI, so a user path starting with
+        // `file:` would be read as a URI. A `./` prefix makes it a plain relative path.
+        let open_path = if path.to_string_lossy().starts_with("file:") {
+            Path::new(".").join(&path)
+        } else {
+            path.clone()
+        };
+        let conn = Connection::open_with_flags(&open_path, flags).map_err(|e| {
             let missing = matches!(
                 &e,
                 rusqlite::Error::SqliteFailure(f, _) if f.code == rusqlite::ErrorCode::CannotOpen
@@ -687,10 +692,13 @@ impl Session for SqliteSession {
                     elapsed_ms: start.elapsed().as_millis() as u64,
                 })
             } else {
+                // `changes()` keeps the last DML count across DDL; the delta of
+                // `total_changes()` is 0 for a statement that changed no row.
+                let before = c.total_changes();
                 stmt.execute([]).map_err(map_err)?;
                 Ok(StatementOutcome {
                     result: None,
-                    rows_affected: Some(c.changes()),
+                    rows_affected: Some(c.total_changes() - before),
                     elapsed_ms: start.elapsed().as_millis() as u64,
                 })
             }

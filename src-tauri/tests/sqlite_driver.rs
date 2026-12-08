@@ -178,6 +178,31 @@ async fn execute_ddl_returns_rows_affected_without_result() {
 }
 
 #[tokio::test]
+async fn ddl_after_dml_reports_zero_rows_affected() {
+    let (_d, s) = open().await;
+    s.execute("CREATE TABLE t (a)").await.unwrap();
+    s.execute("INSERT INTO t VALUES (1),(2),(3)").await.unwrap();
+    let out = s.execute("CREATE TABLE u (a)").await.unwrap();
+    assert_eq!(out.rows_affected, Some(0));
+    let out = s.execute("DELETE FROM t WHERE a > 100").await.unwrap();
+    assert_eq!(out.rows_affected, Some(0));
+}
+
+#[tokio::test]
+async fn path_starting_with_file_scheme_is_a_plain_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let real = dir.path().join("t.db");
+    rusqlite::Connection::open(&real).unwrap();
+    // As a URI this would open `real`; as a plain path it does not exist.
+    let uri_like = format!("file:{}", real.display());
+    let err = connect_sqlite(std::path::Path::new(&uri_like))
+        .await
+        .err()
+        .expect("must not be read as a URI");
+    assert_eq!(err.kind, ErrorKind::NotFound);
+}
+
+#[tokio::test]
 async fn cancel_interrupts_long_query() {
     let (_d, s) = open().await;
     let s2 = s.clone();
