@@ -1,6 +1,7 @@
 import { Check, Lock, LockOpen } from "lucide-react";
 import { type KeyboardEvent, useEffect, useId, useRef, useState } from "react";
 import { toAppError } from "../../lib/errors";
+import { menuItems, moveMenuFocus } from "../../lib/menuFocus";
 import { defaultSafeMode, safeModeBannerText, safeModeLabel } from "../../lib/safeMode";
 import { strings } from "../../lib/strings";
 import { tip } from "../../lib/tooltip";
@@ -60,27 +61,13 @@ export function SafeModeMenu({ workspace }: { workspace: Workspace }) {
   };
 
   const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
-    const items = [...(menu.current?.querySelectorAll<HTMLElement>('[role="menuitemradio"]') ?? [])];
-    const at = items.indexOf(document.activeElement as HTMLElement);
-    const go = (i: number) => items[(i + items.length) % items.length]?.focus();
-    if (e.key === "Escape") {
+    if (e.key === "Escape" || e.key === "Tab") {
+      // Tab too: the focus goes back to the button instead of falling to the body.
       e.preventDefault();
       e.stopPropagation();
       close(true);
-    } else if (e.key === "ArrowDown") {
+    } else if (moveMenuFocus(e, menuItems(menu.current))) {
       e.preventDefault();
-      go(at + 1);
-    } else if (e.key === "ArrowUp") {
-      e.preventDefault();
-      go(at - 1);
-    } else if (e.key === "Home") {
-      e.preventDefault();
-      go(0);
-    } else if (e.key === "End") {
-      e.preventDefault();
-      go(items.length - 1);
-    } else if (e.key === "Tab") {
-      close(false);
     }
   };
 
