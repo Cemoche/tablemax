@@ -322,7 +322,7 @@ test("SQL Server is offered only when the backend says its experimental flag is 
   expect(drivers()).toEqual(["postgres", "mySql", "mariaDb", "sqlite"]);
   close();
   // Off, with another experimental engine on.
-  vi.mocked(ipc.appFlags).mockResolvedValue({ mongodb: true, sqlserver: false, redis: false });
+  vi.mocked(ipc.appFlags).mockResolvedValue({ mongodb: true, sqlserver: false, redis: false, clickhouse: false });
   close = await openForm();
   await waitFor(() => expect(drivers()).toContain("mongoDb"));
   expect(drivers()).not.toContain("sqlServer");
@@ -337,7 +337,7 @@ test("SQL Server is offered only when the backend says its experimental flag is 
   close = await openForm();
   expect(drivers()).toEqual(["postgres", "mySql", "mariaDb", "sqlite"]);
   close();
-  vi.mocked(ipc.appFlags).mockResolvedValue({ mongodb: false, sqlserver: true, redis: false });
+  vi.mocked(ipc.appFlags).mockResolvedValue({ mongodb: false, sqlserver: true, redis: false, clickhouse: false });
   await openForm();
   await waitFor(() => expect(drivers()).toEqual(["postgres", "mySql", "mariaDb", "sqlite", "sqlServer"]));
   // And its URL is taken by Import from URL… (off, the dialog refuses it: UrlImportDialog.test.tsx).
