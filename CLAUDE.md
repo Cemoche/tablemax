@@ -22,7 +22,8 @@ Any global rule about Azure DevOps, Ticky, `develop` or Husky hooks does not app
 - `scripts/` — test stack (`test-dbs.sh`, `test-secrets.sh`), `demo-db.sh`, team tooling
   (`plan-to-issues.mjs`, `github-bootstrap.sh`, `check-no-secrets.sh`), release checks
   (`release-bump.sh`, `release-check-version.sh`, `release-smoke.sh`, `release-files.sh`,
-  `release-tools.sh`: pinned AppImage tools) and their tests.
+  `release-tools.sh`: pinned AppImage tools) and their tests, CI package install
+  (`ci-apt-install.sh`: time-limited downloads, falls back to the main Ubuntu archive).
 - `tests/docker/` — test container files (PostgreSQL TLS entrypoint, test sshd).
 - `docker-compose.test.yml` — test databases and sshd.
 - `.claude/` — shared Claude Code config: `settings.json`, `hooks/`, `skills/` (the workflow below).
