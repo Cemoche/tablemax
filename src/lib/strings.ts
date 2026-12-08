@@ -46,6 +46,8 @@ export const strings = {
     unknownParam: (name: string) => `unknown parameter "${name}"`,
     invalidSslMode: (value: string) => `invalid sslmode "${value}"`,
     invalidSshAuth: (value: string) => `invalid ssh-auth "${value}"`,
+    sslAllowUnsupported: 'sslmode "allow" is not supported; the default mode is used',
+    sshAuthWithoutSsh: "ssh-auth was ignored: the URL has no ssh parameter",
     sshPasswordIgnored: "ssh password in the URL was ignored",
     mongoTlsConflict: (option: string) => `tls=false conflicts with ${option}`,
     mongoRefused: (names: string[]) => `MongoDB options not supported: ${names.join(", ")}`,
@@ -53,6 +55,7 @@ export const strings = {
     dialogTitle: "Import from URL",
     label: "Connection URL",
     placeholder: "postgresql://user@host:5432/database",
+    show: "Show URL",
     passwordNote: "The password in this URL will be pre-filled and is only saved when you save the connection.",
     warningsTitle: "Warnings",
     open: "Import",
@@ -868,7 +871,7 @@ export const strings = {
     "sidebar.toggle": "Show or hide the sidebar",
     "sidebar.search": "Search in the sidebar",
     "nav.back": "Go back (the foreign key trail of a table first, then the tabs visited)",
-    "nav.forward": "Go forward in the tabs visited",
+    "nav.forward": "Go forward (the foreign key trail of a table first, then the tabs visited)",
     "tab.goto1": "Go to tab 1",
     "tab.goto2": "Go to tab 2",
     "tab.goto3": "Go to tab 3",
@@ -947,6 +950,12 @@ export const strings = {
       reloadCatalog: "Reload catalog",
       // Plan 4 Task 8
       openHistory: "Open history",
+      // #154
+      goBack: "Go back",
+      goForward: "Go forward",
+      discardChanges: "Discard changes",
+      previewChanges: "Preview SQL",
+      reloadTab: "Reload tab",
     },
   },
   // Plan 4 Task 8: query history panel (right side of the SQL tab).

@@ -493,10 +493,16 @@ test("a stored MySQL connection in verify-ca mode shows verify-full", () => {
 
 test("Copy URL copies the URL without the password", async () => {
   const writeText = vi.fn().mockResolvedValue(undefined);
+  const original = Object.getOwnPropertyDescriptor(navigator, "clipboard");
   Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
-  render(<ConnectionForm connection={saved} onConnect={vi.fn()} />);
-  await userEvent.click(screen.getByRole("button", { name: "Copy URL" }));
-  expect(writeText).toHaveBeenCalledWith("postgresql://me@localhost:5432/app");
+  try {
+    render(<ConnectionForm connection={saved} onConnect={vi.fn()} />);
+    await userEvent.click(screen.getByRole("button", { name: "Copy URL" }));
+    expect(writeText).toHaveBeenCalledWith("postgresql://me@localhost:5432/app");
+  } finally {
+    if (original) Object.defineProperty(navigator, "clipboard", original);
+    else delete (navigator as unknown as Record<string, unknown>).clipboard;
+  }
 });
 
 test("a new connection has no Copy URL button", () => {
@@ -520,6 +526,23 @@ test("a URL import pre-fills the password and keeps the group suggestions, witho
   expect((screen.getByLabelText("Password") as HTMLInputElement).value).toBe("s3cret");
   expect(document.querySelector("#cf-groups option")?.getAttribute("value")).toBe("Work");
   expect(ipc.connectionSave).not.toHaveBeenCalled();
+});
+
+test("the URL dialog opens masked again after Show URL and Cancel (#28)", async () => {
+  const user = userEvent.setup();
+  render(<ConnectionForm connection={null} onConnect={vi.fn()} />);
+  await user.click(screen.getByRole("button", { name: strings.form.importUrl }));
+  let dialog = screen.getByRole("dialog", { name: strings.url.dialogTitle });
+  await user.type(within(dialog).getByLabelText(strings.url.label), "postgresql://me:s3cret@localhost/app");
+  await user.click(within(dialog).getByRole("button", { name: strings.url.show }));
+  expect(within(dialog).getByLabelText(strings.url.label)).toHaveAttribute("type", "text");
+  await user.click(within(dialog).getByRole("button", { name: strings.url.cancel }));
+  await user.click(screen.getByRole("button", { name: strings.form.importUrl }));
+  dialog = screen.getByRole("dialog", { name: strings.url.dialogTitle });
+  const field = within(dialog).getByLabelText(strings.url.label) as HTMLInputElement;
+  expect(field).toHaveAttribute("type", "password");
+  expect(field.value).toBe("");
+  expect(within(dialog).getByRole("button", { name: strings.url.show })).toHaveAttribute("aria-pressed", "false");
 });
 
 test("a URL without sslmode follows the host default", async () => {
