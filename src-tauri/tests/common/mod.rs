@@ -1,4 +1,5 @@
-//! Shared helpers for the database integration tests (PostgreSQL, MySQL/MariaDB, MongoDB).
+//! Shared helpers for the database integration tests (PostgreSQL, MySQL/MariaDB, MongoDB,
+//! ClickHouse).
 #![allow(dead_code)]
 
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -76,6 +77,28 @@ pub fn mongo_urls() -> Vec<String> {
 /// User `reader` (`read` on tablemax_test only) on the first MongoDB server.
 pub fn mongo_reader_url() -> String {
     urls_from_env("TABLEMAX_TEST_MONGO_READER_URL").remove(0)
+}
+
+/// ClickHouse servers over HTTP (`http://user:pass@host:port/db`), user `tablemax` (every
+/// right).
+pub fn clickhouse_urls() -> Vec<String> {
+    urls_from_env("TABLEMAX_TEST_CLICKHOUSE_URLS")
+}
+
+/// User `reader` (`readonly = 1`, `SELECT` on tablemax_test only) on the first ClickHouse
+/// server.
+pub fn clickhouse_reader_url() -> String {
+    urls_from_env("TABLEMAX_TEST_CLICKHOUSE_READER_URL").remove(0)
+}
+
+/// Host port of the HTTPS interface of the first ClickHouse server (same host as its URL).
+pub fn clickhouse_tls_port() -> u16 {
+    let var = "TABLEMAX_TEST_CLICKHOUSE_TLS_PORT";
+    let raw = std::env::var(var).unwrap_or_else(|_| {
+        panic!("{var} is not set: run `pnpm test:rust` (scripts/test-dbs.sh up)")
+    });
+    raw.parse()
+        .unwrap_or_else(|_| panic!("{var} is not a port: {raw}"))
 }
 
 /// MongoDB params from `mongodb://user:pass@host:port/db?authSource=…` (TLS `Disable`;

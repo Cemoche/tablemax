@@ -10,6 +10,8 @@
 #   TABLEMAX_TEST_MARIADB_PORT  MariaDB 11.4 host port   (default 33062)
 #   TABLEMAX_TEST_SSH_PORT      test sshd host port      (default 2222)
 #   TABLEMAX_TEST_MONGO_PORT    MongoDB 7.0 host port    (default 27117)
+#   TABLEMAX_TEST_CLICKHOUSE_PORT      ClickHouse 25.8 HTTP host port   (default 18123)
+#   TABLEMAX_TEST_CLICKHOUSE_TLS_PORT  ClickHouse 25.8 HTTPS host port  (default 18443)
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -18,6 +20,8 @@ export TABLEMAX_TEST_MYSQL_PORT="${TABLEMAX_TEST_MYSQL_PORT:-33061}"
 export TABLEMAX_TEST_MARIADB_PORT="${TABLEMAX_TEST_MARIADB_PORT:-33062}"
 export TABLEMAX_TEST_SSH_PORT="${TABLEMAX_TEST_SSH_PORT:-2222}"
 export TABLEMAX_TEST_MONGO_PORT="${TABLEMAX_TEST_MONGO_PORT:-27117}"
+export TABLEMAX_TEST_CLICKHOUSE_PORT="${TABLEMAX_TEST_CLICKHOUSE_PORT:-18123}"
+export TABLEMAX_TEST_CLICKHOUSE_TLS_PORT="${TABLEMAX_TEST_CLICKHOUSE_TLS_PORT:-18443}"
 
 # Where `env` points the TLS and SSH test material. It must match the running stack (every
 # checkout generates its own CA and keys), so: the checkout that owns the running stack of
@@ -45,6 +49,10 @@ MYSQL_URLS="mysql://root:tablemax@127.0.0.1:${TABLEMAX_TEST_MYSQL_PORT}/tablemax
 # root (every right) and reader (`read` on tablemax_test only), both defined in admin.
 MONGO_URLS="mongodb://root:tablemax@127.0.0.1:${TABLEMAX_TEST_MONGO_PORT}/tablemax_test?authSource=admin"
 MONGO_READER_URL="mongodb://reader:tablemax@127.0.0.1:${TABLEMAX_TEST_MONGO_PORT}/tablemax_test?authSource=admin"
+# ClickHouse over HTTP: tablemax (every right) and reader (readonly = 1, SELECT on
+# tablemax_test only). Its HTTPS interface is on TABLEMAX_TEST_CLICKHOUSE_TLS_PORT, same host.
+CLICKHOUSE_URLS="http://tablemax:tablemax@127.0.0.1:${TABLEMAX_TEST_CLICKHOUSE_PORT}/tablemax_test"
+CLICKHOUSE_READER_URL="http://reader:tablemax@127.0.0.1:${TABLEMAX_TEST_CLICKHOUSE_PORT}/tablemax_test"
 
 case "${1:-}" in
   up)
@@ -65,11 +73,15 @@ case "${1:-}" in
     echo "export TABLEMAX_TEST_MYSQL_URLS=${MYSQL_URLS}"
     echo "export TABLEMAX_TEST_MONGO_URLS='${MONGO_URLS}'"
     echo "export TABLEMAX_TEST_MONGO_READER_URL='${MONGO_READER_URL}'"
+    echo "export TABLEMAX_TEST_CLICKHOUSE_URLS='${CLICKHOUSE_URLS}'"
+    echo "export TABLEMAX_TEST_CLICKHOUSE_READER_URL='${CLICKHOUSE_READER_URL}'"
+    echo "export TABLEMAX_TEST_CLICKHOUSE_TLS_PORT=${TABLEMAX_TEST_CLICKHOUSE_TLS_PORT}"
     echo "export TABLEMAX_TEST_TLS_DIR=${SECRETS_ROOT}/.test-secrets/tls"
     echo "export TABLEMAX_TEST_SSH=127.0.0.1:${TABLEMAX_TEST_SSH_PORT}"
     echo "export TABLEMAX_TEST_SSH_DIR=${SECRETS_ROOT}/.test-secrets/ssh"
-    # MongoDB is experimental until it ships (flags.rs); removed with the flag.
-    echo "export TABLEMAX_EXPERIMENTAL=mongodb"
+    # MongoDB and ClickHouse are experimental until they ship (flags.rs); each name is
+    # removed with its flag.
+    echo "export TABLEMAX_EXPERIMENTAL=mongodb,clickhouse"
     ;;
   *)
     echo "usage: $0 up|down|env" >&2
