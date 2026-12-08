@@ -71,7 +71,7 @@ const closeButtonOf = (tabName: string) =>
 beforeEach(() => {
   vi.spyOn(navigator, "platform", "get").mockReturnValue("Linux x86_64");
   useSettings.setState({ settings: DEFAULT_SETTINGS });
-  useGridViews.setState({ views: {}, trails: {} });
+  useGridViews.setState({ views: {}, trails: {}, ahead: {} });
   useChrome.setState({ tableViews: {} });
   usePendingChanges.setState({
     tabs: {},
@@ -281,6 +281,13 @@ test("back first goes back along the foreign key trail of the active table tab",
   await userEvent.click(back);
   expect(ws().tabs[0]).toMatchObject({ object: orders, title: "orders" });
   expect(back).toHaveAttribute("aria-disabled", "true");
+  // Forward redoes the foreign key step (#154).
+  const forward = screen.getByRole("button", { name: strings.workspace.forward });
+  expect(forward).not.toHaveAttribute("aria-disabled");
+  await userEvent.click(forward);
+  expect(ws().tabs[0]).toMatchObject({ object: users, title: "users" });
+  expect(forward).toHaveAttribute("aria-disabled", "true");
+  expect(back).not.toHaveAttribute("aria-disabled");
 });
 
 test("the split button is disabled and says why", () => {

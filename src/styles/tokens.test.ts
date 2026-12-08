@@ -100,6 +100,17 @@ test("light_theme_contrast", () => {
   }
 });
 
+test("row detail placeholder (#145): --text-2 on the plain field (--content), --text on the edited one (--modified), 4.5:1 in every theme block", () => {
+  for (const selector of [LIGHT, DARK_MEDIA, DARK_FORCED]) {
+    const v = { ...values(LIGHT), ...values(selector) };
+    expect(contrastRatio(v["--text-2"], v["--content"]), `${selector} text-2 on content`).toBeGreaterThanOrEqual(4.5);
+    expect(contrastRatio(v["--text"], v["--modified"]), `${selector} text on modified`).toBeGreaterThanOrEqual(4.5);
+    // Why the edited field takes --text (its italic is then the placeholder's only cue):
+    // --text-2 reads 4.17:1 (light) / 2.73:1 (dark) on --modified.
+    expect(contrastRatio(v["--text-2"], v["--modified"]), `${selector} text-2 on modified`).toBeLessThan(4.5);
+  }
+});
+
 test("selection_contrast: white reads 4.5:1 on selected rows and filled controls (--accent-strong), not on the accent (#103)", () => {
   const white = values(LIGHT)["--row-selected-text"];
   for (const selector of [LIGHT, DARK_MEDIA, DARK_FORCED]) {

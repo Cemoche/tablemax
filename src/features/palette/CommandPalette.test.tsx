@@ -8,6 +8,8 @@ import { cleanKeymap } from "../settings/bounds";
 import { useCatalog } from "../../stores/catalog";
 import { useChrome } from "../../stores/chrome";
 import { useConnections } from "../../stores/connections";
+import { formatShortcut } from "../../lib/platform";
+import { usePendingChanges } from "../../stores/pendingChanges";
 import { DEFAULT_SETTINGS, useSettings } from "../../stores/settings";
 import { type Workspace, useWorkspaces } from "../../stores/workspaces";
 import { registerEditorCommands } from "../editor/editorCommands";
@@ -141,6 +143,36 @@ test("old_palette_objects_remap_ignored: a saved palette.objects binding is drop
   expect(within(dialog).getByRole("combobox")).toHaveAttribute("placeholder", strings.palette.databasePlaceholder);
 });
 
+test("navigation_entries: Go back, Discard, Preview and Reload tab, with their shortcuts (#154)", async () => {
+  const orders = { schema: "public", name: "orders" };
+  useWorkspaces.setState({
+    workspaces: [
+      workspace({
+        tabs: [
+          { id: "q1", kind: "query", title: "Query 1", sql: "", sqlSessionId: null },
+          { id: "t1", kind: "table", object: orders, title: "orders", preview: false },
+        ],
+      }),
+    ],
+  });
+  useWorkspaces.getState().activateTab("w1", "t1");
+  usePendingChanges.setState({ tabs: {}, committing: {}, confirming: {}, awaitingReload: {} });
+  usePendingChanges.getState().addInsert("t1", orders);
+  useChrome.setState({ reloads: {} });
+  const user = await openActions();
+  const dialog = await screen.findByRole("dialog");
+  const item = (title: string) => within(dialog).getByText(title).closest("[cmdk-item]") as HTMLElement;
+  const a = strings.palette.action;
+  expect(within(item(a.goBack)).getByText(formatShortcut("Alt+ArrowLeft"))).toBeInTheDocument();
+  expect(within(dialog).queryByText(a.goForward)).not.toBeInTheDocument();
+  expect(within(item(a.discardChanges)).getByText(formatShortcut("Mod+Shift+Backspace"))).toBeInTheDocument();
+  expect(within(item(a.previewChanges)).getByText(formatShortcut("Mod+Shift+P"))).toBeInTheDocument();
+  expect(within(item(a.reloadTab)).getByText(formatShortcut("Alt+R"))).toBeInTheDocument();
+  await user.click(item(a.reloadTab));
+  expect(useChrome.getState().reloads.t1).toBe(1);
+  expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+});
+
 test("actions show their effective shortcut: a custom one replaces the default", async () => {
   useSettings.setState({
     settings: { ...DEFAULT_SETTINGS, keymap: { "query.new": "Mod+Shift+N", "tab.close": "not a spec" } },
@@ -252,7 +284,10 @@ test("palette_caps_results: 5 000 tables render at most 200 items and the best m
   const input = await screen.findByRole("combobox");
   await waitFor(() => expect(objectOptions().length).toBeGreaterThan(0));
   expect(objectOptions().length).toBeLessThanOrEqual(200);
-  await user.type(input, "tbl_4");
+  // Pasted, not typed: each keystroke ranks the 5 002 names and renders 200 items again, for
+  // queries this test does not check (#58). The combobox has the focus.
+  expect(input).toHaveFocus();
+  await user.paste("tbl_4");
   await waitFor(() => expect(firstName()).toBe("tbl_4"));
   expect(objectOptions().length).toBeLessThanOrEqual(200);
   expect(screen.getByText(/^Showing the first 200 of \d+\./)).toBeInTheDocument();
