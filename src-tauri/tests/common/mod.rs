@@ -103,10 +103,24 @@ pub fn urls_or_skip(var: &str, raw: Option<&str>, required: bool) -> Option<Vec<
     None
 }
 
-/// SQL Server is required, not skipped, when the run asked for it (`TABLEMAX_TEST_SQLSERVER=1`,
-/// as the SQL Server workflow of the CI does).
+/// Whether the run asked for SQL Server, from `raw`, the value of `TABLEMAX_TEST_SQLSERVER`:
+/// `1` asks for it (the SQL Server workflow of the CI does), absent or empty does not. Any
+/// other value panics, as `scripts/test-dbs.sh` refuses it: `true` or `0` must not end in
+/// tests that skip without a word.
+pub fn sqlserver_asked(raw: Option<&str>) -> bool {
+    match raw {
+        Some("1") => true,
+        None | Some("") => false,
+        Some(other) => panic!(
+            "TABLEMAX_TEST_SQLSERVER='{other}' is not understood: set it to 1 to run the SQL \
+             Server tests, or unset it"
+        ),
+    }
+}
+
+/// SQL Server is required, not skipped, when the run asked for it.
 fn mssql_required() -> bool {
-    std::env::var("TABLEMAX_TEST_SQLSERVER").is_ok_and(|v| v == "1")
+    sqlserver_asked(std::env::var("TABLEMAX_TEST_SQLSERVER").ok().as_deref())
 }
 
 /// SQL Server servers, login `sa`; `None` (skip) when the on-demand server was not started.
