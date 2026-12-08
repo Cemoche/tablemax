@@ -194,12 +194,20 @@ pub fn unique_schema() -> String {
     format!("t_{}", uuid::Uuid::new_v4().simple())
 }
 
-/// The TCP ports this process listens on, read from `/proc`: the sockets in the listening
-/// state that one of this process's descriptors refers to. Proves that nothing listens.
+/// The TCP ports this process listens on, read from `/proc`. Proves that nothing listens.
 #[cfg(target_os = "linux")]
 pub fn listening_ports() -> Vec<u16> {
-    let own: std::collections::HashSet<String> = std::fs::read_dir("/proc/self/fd")
-        .expect("/proc/self/fd")
+    listening_ports_of(std::process::id())
+}
+
+/// The TCP ports process `pid` listens on: the sockets in the listening state that one of
+/// its descriptors refers to (none when the process cannot be read).
+#[cfg(target_os = "linux")]
+pub fn listening_ports_of(pid: u32) -> Vec<u16> {
+    let Ok(descriptors) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
+        return Vec::new();
+    };
+    let own: std::collections::HashSet<String> = descriptors
         .filter_map(|entry| std::fs::read_link(entry.ok()?.path()).ok())
         .filter_map(|link| {
             let link = link.to_string_lossy();

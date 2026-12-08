@@ -4,7 +4,8 @@
 //!
 //! The tests at the end are those of #151: the tunnel is not a forwarder on a local
 //! port, and what does listen (a MySQL connection's relay, MongoDB's SOCKS end) serves
-//! this app only.
+//! this process only. "Another program" in them is another process: this test binary
+//! started again on `foreign_child`.
 mod common;
 
 use std::path::Path;
@@ -720,6 +721,267 @@ async fn tunnel_stream_is_a_channel_to_the_target() {
 
 /// A MySQL connection's relay, through the tunnel: once the driver's connection is
 /// confirmed nothing listens, and a second connection never reaches the SSH channel.
+/// A channel open whose caller stops waiting half-way (a connect timeout, a dropped
+/// future) must not stay open: russh only closes a channel that became a stream, and the
+/// SSH server would keep its connection to the database for the life of the tunnel.
+/// Seen from the server: connections that never said who they are.
+#[tokio::test]
+async fn an_abandoned_channel_open_leaves_nothing_on_the_server() {
+    use mysql_async::prelude::Queryable;
+    const WAITING: &str = "select count(*) from information_schema.processlist \
+                           where user = 'unauthenticated user'";
+    let (url, _, _) = mysql_targets().remove(0);
+    // Not through the tunnel: the server, asked directly.
+    let mut server = mysql_async::Conn::new(mysql_async::Opts::from_url(&url).unwrap())
+        .await
+        .unwrap();
+    let (_dir, tunnel) = mysql8_tunnel().await;
+
+    for i in 0..40u64 {
+        // Given up after 0 to 4 ms: before, while and after the SSH server answers.
+        let open = tokio::time::timeout(Duration::from_micros(i * 100), tunnel.open_stream());
+        drop(open.await);
+    }
+    // Other tests connect meanwhile, for an instant each; what was left behind would
+    // stay until the server's own 10 s limit.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let waiting: Option<i64> = server.query_first(WAITING).await.unwrap();
+        if waiting == Some(0) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{waiting:?} connections were left open on the server"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(tunnel.is_alive());
+    server.disconnect().await.unwrap();
+    tunnel.close().await;
+}
+
+// Another process, for the tests below (see `foreign_child`).
+const FOREIGN_ADDR: &str = "TABLEMAX_TEST_FOREIGN_ADDR";
+const FOREIGN_SEND: &str = "TABLEMAX_TEST_FOREIGN_SEND";
+const FOREIGN_HAMMER: &str = "TABLEMAX_TEST_FOREIGN_HAMMER";
+#[cfg(target_os = "linux")]
+const FOREIGN_VICTIM: &str = "TABLEMAX_TEST_FOREIGN_VICTIM";
+/// What the child prints before its result (the harness may print on the same line).
+const FOREIGN_REPORT: &str = "foreign-child-report=";
+
+fn foreign_command() -> std::process::Command {
+    let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+    cmd.args(["foreign_child", "--exact", "--ignored", "--nocapture"]);
+    cmd
+}
+
+fn foreign_report(out: std::process::Output) -> String {
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "foreign child failed:\n{stdout}");
+    let at = stdout
+        .find(FOREIGN_REPORT)
+        .unwrap_or_else(|| panic!("no report from the foreign child:\n{stdout}"));
+    let rest = &stdout[at + FOREIGN_REPORT.len()..];
+    rest.lines().next().unwrap_or("").to_string()
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn unhex(text: &str) -> Vec<u8> {
+    (0..text.len() / 2)
+        .map(|i| u8::from_str_radix(&text[2 * i..2 * i + 2], 16).unwrap())
+        .collect()
+}
+
+/// Another process connects to `addr`, sends `send` and reads until the connection
+/// closes: `None` when it was refused, else the bytes it received.
+async fn foreign_connect(addr: std::net::SocketAddr, send: &[u8]) -> Option<Vec<u8>> {
+    let mut cmd = foreign_command();
+    cmd.env(FOREIGN_ADDR, addr.to_string())
+        .env(FOREIGN_SEND, hex(send));
+    let out = tokio::task::spawn_blocking(move || cmd.output().unwrap())
+        .await
+        .unwrap();
+    match foreign_report(out).as_str() {
+        "refused" => None,
+        received => Some(unhex(received)),
+    }
+}
+
+/// Another process that connects as fast as it can, for as long as it lives.
+struct ForeignRacer(std::process::Child);
+
+impl ForeignRacer {
+    fn start(env: &str, value: &str) -> ForeignRacer {
+        use std::process::Stdio;
+        let child = foreign_command()
+            .env(env, value)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        ForeignRacer(child)
+    }
+
+    /// Connects in a loop to the port it was last given with [`ForeignRacer::aim`].
+    fn hammer() -> ForeignRacer {
+        Self::start(FOREIGN_HAMMER, "1")
+    }
+
+    /// Connects to every port this process listens on, as soon as it sees one.
+    #[cfg(target_os = "linux")]
+    fn of_this_process() -> ForeignRacer {
+        Self::start(FOREIGN_VICTIM, &std::process::id().to_string())
+    }
+
+    fn aim(&mut self, port: u16) {
+        use std::io::Write;
+        let stdin = self.0.stdin.as_mut().unwrap();
+        writeln!(stdin, "{port}").unwrap();
+        stdin.flush().unwrap();
+    }
+
+    /// Stops it: how many connections it made, and how many bytes they received.
+    async fn finish(mut self) -> (usize, usize) {
+        drop(self.0.stdin.take());
+        let out = tokio::task::spawn_blocking(move || self.0.wait_with_output().unwrap())
+            .await
+            .unwrap();
+        let report = foreign_report(out);
+        let number = |key: &str| -> usize {
+            let field = report.split_whitespace().find_map(|f| f.strip_prefix(key));
+            field
+                .unwrap_or_else(|| panic!("no {key} in {report:?}"))
+                .parse()
+                .unwrap()
+        };
+        (number("connected="), number("received="))
+    }
+}
+
+/// Not a test: the other process of the tests of #151.
+#[test]
+#[ignore = "run in a child process by the tests that need another program"]
+fn foreign_child() {
+    use std::io::{BufRead, Read, Write};
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+    // One connection: send, then read until it is closed.
+    if let Ok(addr) = std::env::var(FOREIGN_ADDR) {
+        let send = unhex(&std::env::var(FOREIGN_SEND).unwrap_or_default());
+        let Ok(mut stream) = std::net::TcpStream::connect(addr) else {
+            println!("{FOREIGN_REPORT}refused");
+            return;
+        };
+        stream
+            .set_read_timeout(Some(Duration::from_secs(15)))
+            .unwrap();
+        let _ = stream.write_all(&send);
+        let mut received = Vec::new();
+        let _ = stream.read_to_end(&mut received);
+        println!("{FOREIGN_REPORT}{}", hex(&received));
+        return;
+    }
+
+    // A racer, until its standard input closes; ports to hammer come as lines.
+    let stop = Arc::new(AtomicBool::new(false));
+    let aimed = Arc::new(AtomicU32::new(0));
+    {
+        let (stop, aimed) = (stop.clone(), aimed.clone());
+        std::thread::spawn(move || {
+            for line in std::io::stdin().lock().lines() {
+                let Ok(line) = line else { break };
+                if let Ok(port) = line.trim().parse::<u32>() {
+                    aimed.store(port, Ordering::SeqCst);
+                }
+            }
+            stop.store(true, Ordering::SeqCst);
+        });
+    }
+    let (mut connected, mut received) = (0usize, 0usize);
+    let mut buf = [0u8; 4096];
+    if std::env::var(FOREIGN_HAMMER).is_ok() {
+        while !stop.load(Ordering::SeqCst) {
+            let port = aimed.load(Ordering::SeqCst) as u16;
+            let Ok(mut stream) = std::net::TcpStream::connect(("127.0.0.1", port)) else {
+                std::thread::sleep(Duration::from_micros(20));
+                continue;
+            };
+            connected += 1;
+            // Until the relay closes it; never longer than a driver's handshake.
+            stream
+                .set_read_timeout(Some(Duration::from_millis(300)))
+                .unwrap();
+            while let Ok(n) = stream.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                received += n;
+            }
+        }
+    } else {
+        #[cfg(target_os = "linux")]
+        {
+            let victim: u32 = std::env::var(FOREIGN_VICTIM)
+                .expect("run by the tests of #151")
+                .parse()
+                .unwrap();
+            let mut held: Vec<std::net::TcpStream> = Vec::new();
+            let mut drain = |held: &mut Vec<std::net::TcpStream>| {
+                held.retain_mut(|s| match s.read(&mut buf) {
+                    Ok(0) => false,
+                    Ok(n) => {
+                        received += n;
+                        true
+                    }
+                    Err(e) => e.kind() == std::io::ErrorKind::WouldBlock,
+                });
+            };
+            while !stop.load(Ordering::SeqCst) {
+                for port in common::listening_ports_of(victim) {
+                    if let Ok(s) = std::net::TcpStream::connect(("127.0.0.1", port)) {
+                        connected += 1;
+                        s.set_nonblocking(true).unwrap();
+                        held.push(s);
+                    }
+                }
+                drain(&mut held);
+            }
+            // Whatever was still on its way.
+            std::thread::sleep(Duration::from_millis(300));
+            drain(&mut held);
+        }
+    }
+    println!("{FOREIGN_REPORT}connected={connected} received={received}");
+}
+
+/// The app's MySQL driver crate, in this process, dialing `addr` (a relay) with the
+/// test server's credentials: connects and runs a query.
+async fn mysql_driver_through(addr: std::net::SocketAddr) {
+    use mysql_async::prelude::Queryable;
+    let (url, kind, _) = mysql_targets().remove(0);
+    let server = params_from_url(&url, kind);
+    let opts = mysql_async::OptsBuilder::default()
+        .ip_or_hostname(addr.ip().to_string())
+        .tcp_port(addr.port())
+        .user(Some(server.user))
+        .pass(server.password)
+        .prefer_socket(false);
+    let mut conn = tokio::time::timeout(Duration::from_secs(10), mysql_async::Conn::new(opts))
+        .await
+        .expect("the driver must not be kept waiting")
+        .expect("the driver connects through its relay");
+    let one: Option<u8> = conn.query_first("select 1").await.unwrap();
+    assert_eq!(one, Some(1));
+    conn.disconnect().await.unwrap();
+}
+
+/// A MySQL connection's relay, through the tunnel: once the driver's connection is in
+/// nothing listens, and that connection keeps being forwarded.
 #[tokio::test]
 async fn relay_through_the_tunnel_serves_one_connection() {
     let (_dir, tunnel) = mysql8_tunnel().await;
@@ -727,12 +989,12 @@ async fn relay_through_the_tunnel_serves_one_connection() {
     let addr = hop.local_addr();
     let mut driver = TcpStream::connect(addr).await.unwrap();
     read_mysql_greeting(&mut driver).await;
-    hop.confirm().await.unwrap();
 
     assert!(
         TcpStream::connect(addr).await.is_err(),
         "nothing listens once the driver is connected"
     );
+    assert_eq!(foreign_connect(addr, b"").await, None);
     // The driver's connection is still forwarded: what it sends crosses the tunnel.
     assert_eq!(tunnel.traffic().totals().written, 0);
     driver.write_all(&[1, 0, 0, 1, 0]).await.unwrap();
@@ -741,53 +1003,65 @@ async fn relay_through_the_tunnel_serves_one_connection() {
         assert!(Instant::now() < deadline, "the relay stopped forwarding");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+    assert!(hop.take_failure().is_none());
     tunnel.close().await;
 }
 
-/// The race for a relay's port: another local program is connected before the driver.
-/// Both are dropped when the driver's connection arrives, nothing went to the SSH
-/// channel, and the driver is told why.
+/// The race for a relay's port, lost by the driver on purpose: another program
+/// connects FIRST and the driver only dials half a second later. The program gets no
+/// byte, no SSH channel is opened for it (nothing crosses the tunnel), and the driver
+/// then connects as usual.
 #[tokio::test]
-async fn relay_through_the_tunnel_forwards_nothing_to_a_racing_connection() {
+async fn another_program_that_comes_first_gets_nothing_and_the_driver_connects() {
     let (_dir, tunnel) = mysql8_tunnel().await;
-    let hop = OneShot::open(&route_via(&tunnel)).await.unwrap();
-    // Both are queued on the listener before the relay's task runs (this runtime has
-    // one thread, and these connects do not yield to it).
-    let other = std::net::TcpStream::connect(hop.local_addr()).unwrap();
-    let driver = std::net::TcpStream::connect(hop.local_addr()).unwrap();
-    for s in [&other, &driver] {
-        s.set_nonblocking(true).unwrap();
+    for round in 0..4 {
+        let before = tunnel.traffic().totals();
+        let hop = OneShot::open(&route_via(&tunnel)).await.unwrap();
+        let addr = hop.local_addr();
+        // A MySQL server greets first: a forwarded connection would receive bytes.
+        for _ in 0..2 {
+            let got = foreign_connect(addr, b"").await;
+            assert_eq!(got, Some(Vec::new()), "round {round}: closed, no greeting");
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(
+            tunnel.traffic().totals(),
+            before,
+            "round {round}: nothing crossed the tunnel for it"
+        );
+        assert!(hop.take_failure().is_none());
+
+        mysql_driver_through(addr).await;
+        assert!(tunnel.traffic().totals().read > before.read);
+        assert!(hop.take_failure().is_none(), "round {round}");
     }
-    let mut other = TcpStream::from_std(other).unwrap();
-    let mut driver = TcpStream::from_std(driver).unwrap();
-
-    assert_eq!(read_to_close(&mut other).await, b"", "no greeting for it");
-    assert_eq!(read_to_close(&mut driver).await, b"");
-    let e = hop.take_failure().expect("the driver is told why");
-    assert_eq!(e.kind, ErrorKind::Connection);
-    assert!(e.message.contains("another local program"), "{}", e.message);
-    assert_eq!(
-        tunnel.traffic().totals(),
-        Totals::default(),
-        "nothing crossed the tunnel"
-    );
-    assert!(tunnel.is_alive());
     tunnel.close().await;
 }
 
-/// A second connection during the driver's handshake: the relay cannot tell them
-/// apart, so both end; the second one got nothing.
-#[tokio::test]
-async fn relay_through_the_tunnel_ends_on_a_second_connection() {
+/// The same race with nothing arranged: another program connects to the relay's port in
+/// a loop, as fast as it can, from before the driver dials (at once, or a little
+/// later). Every driver connects, and the program never receives a byte.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_program_hammering_the_relay_port_never_gets_a_byte() {
     let (_dir, tunnel) = mysql8_tunnel().await;
-    let hop = OneShot::open(&route_via(&tunnel)).await.unwrap();
-    let mut first = TcpStream::connect(hop.local_addr()).await.unwrap();
-    read_mysql_greeting(&mut first).await;
-    let mut second = TcpStream::connect(hop.local_addr()).await.unwrap();
-    assert_eq!(read_to_close(&mut second).await, b"", "no greeting for it");
-    read_to_close(&mut first).await;
-    let e = hop.confirm().await.expect_err("the connection is gone");
-    assert!(e.message.contains("another local program"), "{}", e.message);
+    let mut racer = ForeignRacer::hammer();
+    for round in 0..40u64 {
+        let hop = OneShot::open(&route_via(&tunnel)).await.unwrap();
+        racer.aim(hop.local_addr().port());
+        // The driver dials at once, or after the program had time to get in first.
+        tokio::time::sleep(Duration::from_micros(
+            [0, 0, 200, 1000, 4000][round as usize % 5],
+        ))
+        .await;
+        mysql_driver_through(hop.local_addr()).await;
+        assert!(hop.take_failure().is_none(), "round {round}");
+    }
+    let (connected, received) = racer.finish().await;
+    assert!(
+        connected >= 5,
+        "the program did get to the relays: {connected}"
+    );
+    assert_eq!(received, 0, "and never received a byte");
     tunnel.close().await;
 }
 
@@ -884,6 +1158,17 @@ async fn socks_end_serves_only_who_has_the_secret() {
         "{:?}",
         waited.elapsed()
     );
+    // Another process, even with the secret: dropped before it is listened to.
+    let mut with_secret = vec![5, 1, 2, 1, hop.user.len() as u8];
+    with_secret.extend_from_slice(hop.user.as_bytes());
+    with_secret.push(hop.password.len() as u8);
+    with_secret.extend_from_slice(hop.password.as_bytes());
+    with_secret.extend_from_slice(&[5, 1, 0, 1, 127, 0, 0, 1, 0x0c, 0xea]);
+    assert_eq!(
+        foreign_connect(hop.addr, &with_secret).await,
+        Some(Vec::new()),
+        "no answer at all for another process"
+    );
     assert_eq!(
         tunnel.traffic().totals(),
         Totals::default(),
@@ -979,115 +1264,53 @@ async fn no_listener_child() {
     assert_eq!(listening_ports(), [0u16; 0]);
 }
 
-/// A local program that connects to every port this process opens while MySQL
-/// connections are made through a tunnel: it never gets a byte, and a connection attempt
-/// either succeeds untouched or fails saying why (never hangs, never talks to it).
-/// Alone in a child process: it would hit other tests' relays.
-///
-/// It connects a moment after it sees a port, so it comes second, during the driver's
-/// handshake; coming first is `relay_through_the_tunnel_forwards_nothing_to_a_racing_connection`.
+/// The whole connect path (`connect_mysql`, with its cancel and reconnect connections)
+/// while another program connects to every port this process listens on, as soon as it
+/// can see one in `/proc`: every attempt succeeds and the program never receives a byte.
+/// Alone in a child process, which is the one the program watches.
 #[cfg(target_os = "linux")]
 #[test]
-fn a_program_racing_for_the_relay_gets_nothing() {
+fn a_program_racing_for_the_relays_changes_nothing() {
     run_child("racing_program_child", &[], "racing_program_child");
 }
 
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "run by a_program_racing_for_the_relay_gets_nothing in a child process of its own"]
+#[ignore = "run by a_program_racing_for_the_relays_changes_nothing in a child process of its own"]
 async fn racing_program_child() {
-    use std::io::Read;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-
     let (url, kind, host) = mysql_targets().remove(0);
     let (_dir, tunnel) = mysql8_tunnel().await;
     let p = mysql_via(&tunnel, &url, kind, host);
+    // The program sees a listener of this process when there is one.
+    let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let racer = ForeignRacer::of_this_process();
+    let (mut seen, _) = tokio::time::timeout(Duration::from_secs(10), probe.accept())
+        .await
+        .expect("the program finds this process's listeners")
+        .unwrap();
+    seen.write_all(b"bait").await.unwrap();
+    drop(probe);
 
-    let stop = Arc::new(AtomicBool::new(false));
-    let connected = Arc::new(AtomicUsize::new(0));
-    let received = Arc::new(AtomicUsize::new(0));
-    let racer = {
-        let (stop, connected, received) = (stop.clone(), connected.clone(), received.clone());
-        std::thread::spawn(move || {
-            let mut held: Vec<std::net::TcpStream> = Vec::new();
-            let mut buf = [0u8; 256];
-            // Counts what a connection was sent; false once it is closed.
-            let mut open = |s: &mut std::net::TcpStream| match s.read(&mut buf) {
-                Ok(0) => false,
-                Ok(n) => {
-                    received.fetch_add(n, Ordering::SeqCst);
-                    true
-                }
-                Err(e) => e.kind() == std::io::ErrorKind::WouldBlock,
-            };
-            while !stop.load(Ordering::SeqCst) {
-                let ports = common::listening_ports();
-                if !ports.is_empty() {
-                    std::thread::sleep(Duration::from_micros(500));
-                }
-                for port in ports {
-                    if let Ok(s) = std::net::TcpStream::connect(("127.0.0.1", port)) {
-                        connected.fetch_add(1, Ordering::SeqCst);
-                        s.set_nonblocking(true).unwrap();
-                        held.push(s);
-                    }
-                }
-                held.retain_mut(&mut open);
-            }
-            // Whatever was still on its way.
-            std::thread::sleep(Duration::from_millis(200));
-            held.retain_mut(&mut open);
-        })
-    };
-
-    let mut refused = 0;
-    for attempt in 0..8 {
+    for attempt in 0..30 {
         let started = Instant::now();
-        match connect_sql(&p).await {
-            // It was too slow for this one: the connection is the driver's alone.
-            Ok(s) => {
-                assert_select_one(&s).await;
-                s.close().await.unwrap();
-            }
-            Err(e) => {
-                assert_eq!(
-                    e.kind,
-                    ErrorKind::Connection,
-                    "attempt {attempt}: {}",
-                    e.message
-                );
-                assert!(
-                    e.message.contains("another local program"),
-                    "attempt {attempt}: {}",
-                    e.message
-                );
-                refused += 1;
-            }
+        let s = connect_sql(&p)
+            .await
+            .unwrap_or_else(|e| panic!("attempt {attempt}: {}", e.message));
+        assert_select_one(&s).await;
+        if attempt % 10 == 0 {
+            assert_sleep_is_cancelled(&s, "select sleep(30)").await;
         }
+        s.close().await.unwrap();
         assert!(
-            started.elapsed() < Duration::from_secs(5),
-            "attempt {attempt} must not wait for a timeout: {:?}",
+            started.elapsed() < Duration::from_secs(8),
+            "attempt {attempt}: {:?}",
             started.elapsed()
         );
     }
-    stop.store(true, Ordering::SeqCst);
-    racer.join().unwrap();
-
-    assert!(
-        connected.load(Ordering::SeqCst) > 0,
-        "the racer found the relays"
-    );
-    assert!(refused > 0, "a raced attempt fails closed");
-    assert_eq!(
-        received.load(Ordering::SeqCst),
-        0,
-        "the racer never got a byte"
-    );
-
-    // Left alone, the same connection works again.
-    let s = connect_sql(&p).await.unwrap();
-    assert_select_one(&s).await;
-    s.close().await.unwrap();
+    drop(seen);
+    let (connected, received) = racer.finish().await;
+    assert!(connected >= 1, "the program was running");
+    assert_eq!(received, 4, "the bait, and not a byte from a relay");
     assert_eq!(common::listening_ports(), [0u16; 0]);
     tunnel.close().await;
 }
