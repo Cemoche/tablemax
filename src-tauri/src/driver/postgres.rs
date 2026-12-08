@@ -62,7 +62,7 @@ use super::meta::{
 };
 use super::query::{SqlParam, Statement};
 use super::sql::qualified;
-use super::tls::{SslMode, rustls_client_config};
+use super::tls::{SslMode, rustls_client_config_async};
 use super::{
     Canceller, ColumnMeta, ConnectParams, DbObject, Dialect, ObjectKind, ObjectRef, ResultSet,
     RowCount, Session, SessionBase, StatementOutcome,
@@ -260,8 +260,9 @@ impl Drop for AbortOnDrop {
 }
 
 pub async fn connect_postgres(p: &ConnectParams) -> AppResult<Arc<dyn Session>> {
-    let tls =
-        rustls_client_config(&p.ssl)?.map(|c| MakeRustlsConnect::new(Arc::unwrap_or_clone(c)));
+    let tls = rustls_client_config_async(&p.ssl)
+        .await?
+        .map(|c| MakeRustlsConnect::new(Arc::unwrap_or_clone(c)));
     let mut cfg = Config::new();
     cfg.host(&p.host)
         .user(&p.user)
