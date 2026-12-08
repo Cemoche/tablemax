@@ -67,6 +67,7 @@ use crate::store::{
     self, ConnectionConfig, ConnectionStore, PasswordMode, SshSettings, same_identity,
 };
 use crate::traffic::{RateWindow, Throughput, Traffic};
+use crate::transfer::jobs::Transfers;
 use crate::value::{CellValue, MAX_EDIT_BYTES, filtered_count_cap};
 
 /// `changes_apply` while another commit of the same workspace is running.
@@ -310,6 +311,8 @@ pub struct SessionManager {
     queries_dir: Option<PathBuf>,
     /// Completion catalogs per `(workspace, schema)`.
     catalogs: CatalogCache,
+    /// Running file exports and imports, and the files picked for an import.
+    transfers: Arc<Transfers>,
 }
 
 fn workspace_not_found(id: &str) -> AppError {
@@ -584,7 +587,13 @@ impl SessionManager {
             state: Mutex::new(State::default()),
             queries_dir: None,
             catalogs: CatalogCache::new(CATALOG_TTL),
+            transfers: Arc::new(Transfers::new()),
         }
+    }
+
+    /// The file transfer jobs (export, import) of every workspace.
+    pub fn transfers(&self) -> Arc<Transfers> {
+        self.transfers.clone()
     }
 
     /// Replaces the catalog cache lifetime (tests).
@@ -990,9 +999,10 @@ impl SessionManager {
         Ok(info)
     }
 
-    /// Closes the workspace, its SQL sessions (cancelling running batches), its
-    /// browse connection, then its SSH tunnel. Every close is attempted; the first
-    /// error is returned.
+    /// Closes the workspace: cancels its transfers first (waiting for them, at most
+    /// [`CANCEL_TIMEOUT`], while their connections and the tunnel still work), then its
+    /// SQL sessions (cancelling running batches), its browse connection, then its SSH
+    /// tunnel. Every close is attempted; the first error is returned.
     pub async fn close_workspace(&self, workspace_id: &str) -> AppResult<()> {
         let (ws, sessions) = {
             let mut st = self.state();
@@ -1007,6 +1017,8 @@ impl SessionManager {
                 .collect();
             (ws, sessions)
         };
+        // Removed from the map first: no new job connection can open meanwhile.
+        self.transfers.cancel_workspace(workspace_id).await;
         self.catalogs.forget(workspace_id);
         let mut first_err = None;
         for s in sessions {
@@ -1537,7 +1549,31 @@ impl SessionManager {
         workspace_id: &str,
         database: Option<&str>,
     ) -> AppResult<String> {
+        let session = self.connect_sql(workspace_id, database).await?;
+        self.register_sql_session(workspace_id, session).await
+    }
+
+    /// A dedicated connection for a transfer job (export or import of a table), opened
+    /// like [`Self::open_sql_session`] (workspace parameters and current database, same
+    /// tunnel, same keyring rule) but not registered as a query tab: the job closes it
+    /// when it ends. `Invalid` for a connection without SQL, before connecting.
+    pub async fn open_job_session(&self, workspace_id: &str) -> AppResult<Arc<dyn Session>> {
+        self.connect_sql(workspace_id, None).await
+    }
+
+    /// A new SQL connection of the workspace (see [`Self::open_sql_session_on`]).
+    async fn connect_sql(
+        &self,
+        workspace_id: &str,
+        database: Option<&str>,
+    ) -> AppResult<Arc<dyn Session>> {
         let mut r = self.reconnect_material(workspace_id)?;
+        if driver::capabilities(r.config.kind).documents {
+            return Err(AppError::new(
+                ErrorKind::Invalid,
+                "not supported by this connection",
+            ));
+        }
         if let Some(db) = database {
             if !driver::capabilities(r.config.kind).database_switch {
                 return Err(AppError::new(
@@ -1558,10 +1594,7 @@ impl SessionManager {
         let tunnel = self
             .live_tunnel(workspace_id, &r.config, &r.slot, r.ssh_secret, &r.traffic)
             .await?;
-        let session =
-            sql_only(connect(&r.config, password, tunnel.as_deref(), Some(&r.traffic)).await?)
-                .await?;
-        self.register_sql_session(workspace_id, session).await
+        sql_only(connect(&r.config, password, tunnel.as_deref(), Some(&r.traffic)).await?).await
     }
 
     async fn register_sql_session(
@@ -1615,7 +1648,7 @@ impl SessionManager {
     /// next workspace open. A deleted connection keeps the opened config's mode. Fails
     /// closed: a store error yields `ConfirmAll`. The frontend shows the same rule
     /// (`enforcedSafeMode` in src/lib/safeMode.ts).
-    async fn workspace_safe_mode(&self, workspace_id: &str) -> AppResult<SafeMode> {
+    pub(crate) async fn workspace_safe_mode(&self, workspace_id: &str) -> AppResult<SafeMode> {
         let opened = {
             let st = self.state();
             st.workspaces
@@ -2903,6 +2936,100 @@ mod tests {
         );
         fx.mgr.close_workspace("w-stub").await.unwrap();
         assert_eq!(cancels.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn job_session_is_dedicated() {
+        let fx = fixture();
+        let ws = sqlite_ws(&fx).await;
+        let wid = ws.workspace_id.clone();
+        let browse = fx.mgr.browse(&wid).await.unwrap();
+        // A long read holds the browse connection (one SQLite connection runs one call
+        // at a time).
+        let busy = {
+            let browse = browse.clone();
+            tokio::spawn(async move { browse.execute(INFINITE_CTE).await })
+        };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), browse.execute("SELECT 1"))
+                .await
+                .is_err(),
+            "the browse connection is busy"
+        );
+        let job = fx.mgr.open_job_session(&wid).await.unwrap();
+        let out = tokio::time::timeout(WAIT, job.execute("SELECT count(*) FROM items"))
+            .await
+            .expect("the job connection answers while the browse connection is busy")
+            .unwrap();
+        assert_eq!(out.result.unwrap().rows, vec![vec![CellValue::Int(2)]]);
+        // Not a query tab: closing the workspace does not know it, the job closes it.
+        assert!(fx.mgr.state().sessions.is_empty());
+        assert!(fx.mgr.state().workspaces[&wid].sql_sessions.is_empty());
+        job.close().await.unwrap();
+        browse.canceller().cancel().await.unwrap();
+        assert_eq!(busy.await.unwrap().unwrap_err().kind, ErrorKind::Cancelled);
+
+        let err = fx.mgr.open_job_session("unknown").await.err().unwrap();
+        assert_eq!(err.kind, ErrorKind::NotFound);
+        // A connection without SQL is refused before anything connects.
+        fx.mgr.state().workspaces.insert(
+            "w-docs".into(),
+            Workspace {
+                config: cfg(DriverKind::MongoDb, PasswordMode::None),
+                held_password: None,
+                held_ssh_secret: None,
+                tunnel: Default::default(),
+                browse: AnySession::Sql(browse),
+                browse_tunnel: None,
+                browse_lost: false,
+                sql_sessions: Vec::new(),
+                table_info: HashMap::new(),
+                table_info_gen: 0,
+                applying: None,
+                database: None,
+                traffic: Default::default(),
+                measured: false,
+                rate: Default::default(),
+            },
+        );
+        let err = fx.mgr.open_job_session("w-docs").await.err().unwrap();
+        assert_eq!(
+            (err.kind, err.message.as_str()),
+            (ErrorKind::Invalid, "not supported by this connection")
+        );
+    }
+
+    #[tokio::test]
+    async fn close_workspace_cancels_its_transfers() {
+        use crate::transfer::jobs::JobKind;
+        let fx = fixture();
+        let ws = sqlite_ws(&fx).await;
+        let other = sqlite_ws(&fx).await;
+        let transfers = fx.mgr.transfers();
+        let mine = transfers.begin(&ws.workspace_id, JobKind::Export).unwrap();
+        let theirs = transfers.begin(&other.workspace_id, JobKind::Import).unwrap();
+        let (mine_job, theirs_job) = (Arc::clone(&mine), Arc::clone(&theirs));
+        let cancels = Arc::new(AtomicUsize::new(0));
+        mine.set_canceller(Arc::new(CountingCanceller(cancels.clone(), Duration::ZERO)));
+        // The job ends once its driver cancel arrived, as a running export would.
+        let runner = {
+            let cancels = cancels.clone();
+            tokio::spawn(async move {
+                while cancels.load(Ordering::SeqCst) == 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                drop(mine);
+            })
+        };
+        fx.mgr.close_workspace(&ws.workspace_id).await.unwrap();
+        assert!(mine_job.is_cancelled());
+        assert!(mine_job.is_finished(), "the close waited for the job");
+        assert!(cancels.load(Ordering::SeqCst) >= 1);
+        assert!(!theirs_job.is_cancelled(), "another workspace's job keeps running");
+        runner.await.unwrap();
+        drop(theirs);
+        fx.mgr.close_workspace(&other.workspace_id).await.unwrap();
     }
 
     /// Serves a one-column table and counts `table_info` calls; `missing` is NotFound.
