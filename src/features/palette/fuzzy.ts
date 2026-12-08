@@ -80,21 +80,45 @@ function inOrder(q: readonly string[], s: Prepared, words: boolean): number {
   return Math.max(1, 1000 + hits * 30 - (last - first + 1 - q.length) * 10 - first - chars.length * 0.1);
 }
 
-/**
- * Fuzzy score of `query` against `text`: 0 = no match, higher is better. Case aside, and a
- * space, `_` or `-` matching any run of them (#41). Exact beats prefix beats substring (at a
- * word start first) beats in-order characters (those at word starts first); shorter text wins
- * within a tier. Cheap enough to score thousands of names per keystroke.
- */
-export function fuzzyScore(query: string, text: string): number {
-  const q = prepare(query).chars;
-  if (q.length === 0) return 1;
-  const s = prepare(text);
+/** Exact, prefix, substring, then in-order tiers of prepared `q` in `s`. */
+function score(q: readonly string[], s: Prepared): number {
   const n = s.chars.length;
   const at = indexOf(s.chars, q);
   if (at === 0) return n === q.length ? 3000 : 2000 - n;
   if (at > 0) return (s.starts[at] ? 1800 : 1500) - at * 10 - n;
   return Math.max(inOrder(q, s, true), inOrder(q, s, false));
+}
+
+/** `p` without its spaces: the character after one starts a word anyway. */
+function joined(p: Prepared): Prepared {
+  const out: Prepared = { chars: [], starts: [] };
+  p.chars.forEach((c, i) => {
+    if (c === " ") return;
+    out.chars.push(c);
+    out.starts.push(p.starts[i]);
+  });
+  return out;
+}
+
+/**
+ * Fuzzy score of `query` against `text`: 0 = no match, higher is better. Case aside, and a
+ * space, `_` or `-` matching any run of them, or a word start or nothing (`user acc` finds
+ * user_account, userAccount and useraccount, #41). Exact beats prefix beats substring (at a
+ * word start first) beats in-order characters (those at word starts first); shorter text wins
+ * within a tier. A query of separators only (`_`) finds the names holding it as typed. Cheap
+ * enough to score thousands of names per keystroke.
+ */
+export function fuzzyScore(query: string, text: string): number {
+  const typed = query.trim().toLowerCase();
+  if (!typed) return 1;
+  const q = prepare(query).chars;
+  if (q.length === 0) {
+    const at = text.toLowerCase().indexOf(typed);
+    return at < 0 ? 0 : Math.max(1, 1500 - at * 10 - text.length);
+  }
+  const s = prepare(text);
+  const best = score(q, s);
+  return q.includes(" ") ? Math.max(best, score(q.filter((c) => c !== " "), joined(s))) : best;
 }
 
 /** The best `limit` items scoring above 0, best first (stable for ties). */

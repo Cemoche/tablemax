@@ -30,6 +30,15 @@ test("user_acc_space: a space, _ or - in the query matches any of them in the na
   // As good as typing the name's own separator.
   expect(fuzzyScore("user acc", "user_account")).toBe(fuzzyScore("user_acc", "user_account"));
   expect(order("user acc", ["account_user", "user_account", "users"])).toEqual(["user_account"]);
+  // A space may also match a word start (camelCase) or nothing.
+  expect(order("user acc", ["account_user", "userAccount", "useraccount"])).toEqual(["userAccount", "useraccount"]);
+});
+
+test("a query of separators only is no empty query: it finds the names holding it (#41)", () => {
+  expect(fuzzyScore("_", "users")).toBe(0);
+  expect(fuzzyScore("_", "user_account")).toBeGreaterThan(0);
+  expect(order("_", ["users", "order_items", "orders"])).toEqual(["order_items"]);
+  expect(fuzzyScore("-", "user_account")).toBe(0);
 });
 
 test("word_boundary: letters starting the name's words rank first (#41)", () => {
