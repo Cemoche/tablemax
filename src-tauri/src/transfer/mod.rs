@@ -126,12 +126,37 @@ mod tests {
         );
     }
 
-    /// Files are picked from Rust: the webview gets no dialog or fs permission.
+    /// Files are picked from Rust: the webview gets no dialog or fs permission. Tauri
+    /// loads every file of `capabilities/` and any capability inline in
+    /// `tauri.conf.json`, so all three are pinned.
     #[test]
     fn capabilities_stay_core_default() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/capabilities");
+        let mut files: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        files.sort();
+        assert_eq!(files, vec!["default.json"], "one capability file only");
         let caps: serde_json::Value =
             serde_json::from_str(include_str!("../../capabilities/default.json")).unwrap();
-        assert_eq!(caps["permissions"], serde_json::json!(["core:default"]));
-        assert_eq!(caps["windows"], serde_json::json!(["main"]));
+        assert_eq!(
+            caps,
+            serde_json::json!({
+                "$schema": "../gen/schemas/desktop-schema.json",
+                "identifier": "default",
+                "description": "Capability for the main window",
+                "windows": ["main"],
+                "permissions": ["core:default"]
+            }),
+            "no other permission, window, webview, platform or remote URL"
+        );
+        let conf: serde_json::Value =
+            serde_json::from_str(include_str!("../../tauri.conf.json")).unwrap();
+        let security = &conf["app"]["security"];
+        assert!(
+            security.get("capabilities").is_none(),
+            "no capability declared in tauri.conf.json: {security}"
+        );
     }
 }
