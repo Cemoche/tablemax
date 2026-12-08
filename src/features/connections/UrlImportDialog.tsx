@@ -1,3 +1,4 @@
+import { Eye, EyeOff } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { parseConnectionUrl } from "../../lib/connectionUrl";
 import { strings } from "../../lib/strings";
@@ -11,6 +12,8 @@ interface Props {
 /** Modal to paste a connection URL; shows what the parser warns about before opening the form. */
 export function UrlImportDialog({ onResult, onCancel }: Props) {
   const [text, setText] = useState("");
+  // Masked by default: a pasted URL may carry user:password@.
+  const [revealed, setRevealed] = useState(false);
   useEffect(() => {
     // Taken (preventDefault): the connection form behind does not close on the same press.
     const onKey = (e: KeyboardEvent) => {
@@ -47,15 +50,27 @@ export function UrlImportDialog({ onResult, onCancel }: Props) {
         <h2 className="mb-2 text-lg font-semibold">{strings.url.dialogTitle}</h2>
         <label className="flex flex-col gap-1">
           <span className="text-muted">{strings.url.label}</span>
-          <input
-            autoFocus
-            autoComplete="off"
-            spellCheck={false}
-            value={text}
-            placeholder={strings.url.placeholder}
-            onChange={(e) => setText(e.target.value)}
-            className="w-full rounded-sm border border-border bg-bg px-2 py-1 font-mono outline-none focus-visible:focus-ring"
-          />
+          <div className="flex gap-2">
+            <input
+              autoFocus
+              autoComplete="off"
+              spellCheck={false}
+              type={revealed ? "text" : "password"}
+              value={text}
+              placeholder={strings.url.placeholder}
+              onChange={(e) => setText(e.target.value)}
+              className="min-w-0 flex-1 rounded-sm border border-border bg-bg px-2 py-1 font-mono outline-none focus-visible:focus-ring"
+            />
+            <button
+              type="button"
+              aria-pressed={revealed}
+              aria-label={revealed ? strings.url.hide : strings.url.show}
+              onClick={() => setRevealed((r) => !r)}
+              className="rounded-sm border border-border p-1 outline-none focus-visible:focus-ring"
+            >
+              {revealed ? <EyeOff size={16} aria-hidden /> : <Eye size={16} aria-hidden />}
+            </button>
+          </div>
         </label>
         {parsed && "error" in parsed && (
           <p role="alert" className="mt-2 text-danger-text">

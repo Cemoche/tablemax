@@ -52,6 +52,8 @@ export const strings = {
     dialogTitle: "Import from URL",
     label: "Connection URL",
     placeholder: "postgresql://user@host:5432/database",
+    show: "Show URL",
+    hide: "Hide URL",
     passwordNote: "The password in this URL will be pre-filled and is only saved when you save the connection.",
     warningsTitle: "Warnings",
     open: "Import",

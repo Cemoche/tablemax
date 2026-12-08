@@ -493,10 +493,16 @@ test("a stored MySQL connection in verify-ca mode shows verify-full", () => {
 
 test("Copy URL copies the URL without the password", async () => {
   const writeText = vi.fn().mockResolvedValue(undefined);
+  const original = Object.getOwnPropertyDescriptor(navigator, "clipboard");
   Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
-  render(<ConnectionForm connection={saved} onConnect={vi.fn()} />);
-  await userEvent.click(screen.getByRole("button", { name: "Copy URL" }));
-  expect(writeText).toHaveBeenCalledWith("postgresql://me@localhost:5432/app");
+  try {
+    render(<ConnectionForm connection={saved} onConnect={vi.fn()} />);
+    await userEvent.click(screen.getByRole("button", { name: "Copy URL" }));
+    expect(writeText).toHaveBeenCalledWith("postgresql://me@localhost:5432/app");
+  } finally {
+    if (original) Object.defineProperty(navigator, "clipboard", original);
+    else delete (navigator as unknown as Record<string, unknown>).clipboard;
+  }
 });
 
 test("a new connection has no Copy URL button", () => {
