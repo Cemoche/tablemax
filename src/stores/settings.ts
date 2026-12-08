@@ -46,17 +46,11 @@ const cleaned = (s: Settings): Settings => ({ ...s, keymap: cleanKeymap(s.keymap
 const clampTo = (key: "dataFontSize" | "editorFontSize", n: number) =>
   Math.min(SETTINGS_BOUNDS[key].max, Math.max(SETTINGS_BOUNDS[key].min, n));
 
-// Loads and updates reach the backend one at a time, in order. `latest` numbers the
-// updates so a superseded one never overwrites the optimistic state of a newer one;
-// `confirmed` is the last value the backend stored (a store field, so tests can reset it),
-// which a failed latest update reverts to. A superseded update that fails needs no revert
-// nor error: the newer one was built over its optimistic state, so it saves that change
-// too (and reports its own failure, if any).
+// Updates reach the backend one at a time, in order. `latest` numbers the updates so a
+// superseded one never overwrites the optimistic state of a newer one; `confirmed` is
+// the last value the backend stored (a store field, so tests can reset it), which a failed latest update reverts to.
 let latest = 0;
 let queue: Promise<void> = Promise.resolve();
-// The load in flight, if any: an update made meanwhile waits for it, so that it applies
-// over the user's settings rather than over the defaults shown until they arrive.
-let loading: Promise<void> | null = null;
 
 export const useSettings = create<SettingsState>((set, get) => ({
   settings: DEFAULT_SETTINGS,
@@ -64,28 +58,17 @@ export const useSettings = create<SettingsState>((set, get) => ({
   systemTitleBar: false,
   error: null,
   confirmed: DEFAULT_SETTINGS,
-  load: () => {
-    const run = async () => {
-      try {
-        const settings = cleaned(await ipc.settingsGet());
-        applyTheme(settings.theme);
-        applyInterfaceScale(settings.interfaceScale);
-        set({ settings, confirmed: settings, loaded: true, error: null, systemTitleBar: settings.useSystemTitleBar });
-      } catch (e) {
-        set({ loaded: true, error: toAppError(e).message });
-      }
-    };
-    // Behind the updates in flight, so it reads what they stored.
-    const done = queue.then(run);
-    queue = done;
-    loading = done;
-    void done.then(() => {
-      if (loading === done) loading = null;
-    });
-    return done;
+  load: async () => {
+    try {
+      const settings = cleaned(await ipc.settingsGet());
+      applyTheme(settings.theme);
+      applyInterfaceScale(settings.interfaceScale);
+      set({ settings, confirmed: settings, loaded: true, error: null, systemTitleBar: settings.useSystemTitleBar });
+    } catch (e) {
+      set({ loaded: true, error: toAppError(e).message });
+    }
   },
   update: (patch) => {
-    if (loading) return loading.then(() => get().update(patch));
     const seq = ++latest;
     const next = cleaned({ ...get().settings, ...patch });
     // Applies what `s` changes against the settings shown now (the zoom only when it moves).

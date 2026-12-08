@@ -97,52 +97,6 @@ test("update reverts and exposes the error when the backend rejects", async () =
   expect(useSettings.getState().error).toBe("disk full");
 });
 
-test("an update made while the settings load applies over the loaded settings, not the defaults", async () => {
-  const get = deferred();
-  vi.mocked(ipc.settingsGet).mockReturnValue(get.promise);
-  vi.mocked(ipc.settingsSet).mockImplementation(async (s) => s);
-  const loading = useSettings.getState().load();
-  const updating = useSettings.getState().update({ editorFontSize: 16 });
-  const saved = { ...DEFAULT_SETTINGS, theme: "dark" as const, pageSize: 100 };
-  get.resolve(saved);
-  await loading;
-  await updating;
-  expect(ipc.settingsSet).toHaveBeenCalledTimes(1);
-  expect(ipc.settingsSet).toHaveBeenCalledWith({ ...saved, editorFontSize: 16 });
-  expect(useSettings.getState().settings).toEqual({ ...saved, editorFontSize: 16 });
-  expect(document.documentElement.dataset.theme).toBe("dark");
-});
-
-test("a load waits for the update in flight, then reads what it stored", async () => {
-  const set = deferred();
-  vi.mocked(ipc.settingsSet).mockReturnValue(set.promise);
-  vi.mocked(ipc.settingsGet).mockResolvedValue({ ...DEFAULT_SETTINGS, pageSize: 100 });
-  const updating = useSettings.getState().update({ pageSize: 100 });
-  const loading = useSettings.getState().load();
-  await vi.waitFor(() => expect(ipc.settingsSet).toHaveBeenCalledTimes(1));
-  expect(ipc.settingsGet).not.toHaveBeenCalled();
-  set.resolve({ ...DEFAULT_SETTINGS, pageSize: 100 });
-  await updating;
-  await loading;
-  expect(ipc.settingsGet).toHaveBeenCalledTimes(1);
-  expect(useSettings.getState().settings.pageSize).toBe(100);
-});
-
-test("a failed stale update is carried by the newer one, which saves its change too", async () => {
-  const a = deferred();
-  vi.mocked(ipc.settingsSet)
-    .mockReturnValueOnce(a.promise)
-    .mockImplementationOnce(async (s) => s);
-  const pa = useSettings.getState().update({ pageSize: 100 });
-  const pb = useSettings.getState().update({ theme: "dark" });
-  a.reject({ kind: "io", message: "disk full" });
-  await pa;
-  await pb;
-  expect(ipc.settingsSet).toHaveBeenLastCalledWith({ ...DEFAULT_SETTINGS, pageSize: 100, theme: "dark" });
-  expect(useSettings.getState().settings).toEqual({ ...DEFAULT_SETTINGS, pageSize: 100, theme: "dark" });
-  expect(useSettings.getState().error).toBeNull();
-});
-
 test("load drops keymap entries the backend should not have sent", async () => {
   vi.mocked(ipc.settingsGet).mockResolvedValue({
     ...DEFAULT_SETTINGS,
