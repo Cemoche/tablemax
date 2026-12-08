@@ -16,6 +16,7 @@ import {
   type Tab,
   type Workspace,
   focusedPane,
+  keyValueCapabilities,
   normalizeSplit,
   paneActiveTabId,
   paneMru,
@@ -919,4 +920,21 @@ test("split_invariants_hold_after_every_action", async () => {
     expect.arrayContaining(["asked for others", "cancelled", "discarded", "switch refused", "switched"]),
   );
   expect(splitSteps).toBeGreaterThan(150);
+});
+
+test("splitPane opens a query tab in the new pane wherever a workspace has query tabs: a console on key-value", async () => {
+  await open();
+  const key: Tab = { id: "k", kind: "table", object: { schema: "db0", name: "user:1" }, title: "user:1", preview: false };
+  const base = ws();
+  const set = (capabilities: Capabilities) =>
+    useWorkspaces.setState({
+      workspaces: [{ ...base, dialect: null, capabilities, tabs: [key], activeTabId: "k", mru: ["k"], split: null }],
+    });
+  set(keyValueCapabilities);
+  useWorkspaces.getState().splitPane(base.id, "right");
+  expect(useWorkspaces.getState().workspaces[0].tabs.map((t) => [t.kind, t.pane ?? 0])).toEqual([["table", 0], ["query", 1]]);
+  // Without query tabs (documents) the new pane stays empty, as before.
+  set(DOC_CAPS);
+  useWorkspaces.getState().splitPane(base.id, "right");
+  expect(useWorkspaces.getState().workspaces[0].tabs.map((t) => t.kind)).toEqual(["table"]);
 });

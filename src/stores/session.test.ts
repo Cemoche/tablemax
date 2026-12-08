@@ -968,3 +968,26 @@ test("both panes naming the same active tab leave a clean mru", async () => {
   // The other pane takes its most recently used tab instead.
   expect(paneTitles(w, 0)).toContain(titleOf(w, w.split?.otherActiveTabId ?? null));
 });
+
+test("console_text_is_not_saved: a key-value workspace's query tab is stored empty (Redis plan Task 11)", () => {
+  // A console line may hold a password and only the backend can tell which one does.
+  const consoleTab = { id: "t9", kind: "query" as const, title: "Query 1", sql: "ACL SETUSER app on >s3cr3t-pw\nGET a", sqlSessionId: "s1" };
+  const redis = workspace({
+    dialect: null,
+    kind: "redis",
+    capabilities: keyValueCapabilities,
+    currentSchema: "db3",
+    tabs: [consoleTab],
+    activeTabId: "t9",
+    mru: ["t9"],
+  });
+  const saved = snapshot({ workspaces: [redis, workspace({ id: "w2", connectionId: "c2" })], activeWorkspaceId: "w1" });
+  expect(saved.workspaces[0].tabs).toEqual([{ kind: "query", title: "Query 1", sql: "" }]);
+  expect(JSON.stringify(saved)).not.toContain("s3cr3t-pw");
+  expect(JSON.stringify(saved)).not.toContain("SETUSER");
+  // Before its first connect too (restored: known by its driver only).
+  const restored = snapshot({ workspaces: [{ ...redis, capabilities: undefined, status: "disconnected" }], activeWorkspaceId: "w1" });
+  expect(JSON.stringify(restored)).not.toContain("s3cr3t-pw");
+  // A SQL tab's text is still saved as typed (#373 tracks that).
+  expect(saved.workspaces[1].tabs[1]).toMatchObject({ kind: "query", sql: "select 1" });
+});

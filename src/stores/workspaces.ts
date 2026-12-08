@@ -70,7 +70,7 @@ export type SplitDirection = "right" | "down";
  * it; `otherActiveTabId` is the active tab of the other pane. Invariants: no tab has
  * `pane: 1` without a split; each pane's active tab is one of its tabs, and a pane with tabs
  * has one; at most one preview tab per pane; a pane emptied by closing or moving its last
- * tab ends the split (only `splitPane` without a SQL editor leaves an empty pane).
+ * tab ends the split (only `splitPane` without query tabs, `canOpenQueryTab`, leaves an empty pane).
  */
 export interface SplitLayout {
   direction: SplitDirection;
@@ -1207,7 +1207,7 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
         activeTabId: null,
         split: { direction, ratio: SPLIT_RATIO_DEFAULT, focused: 1, otherActiveTabId: x.activeTabId },
       }));
-      if (capabilitiesOf(w).sqlEditor) get().openQueryTab(wsId);
+      if (canOpenQueryTab(capabilitiesOf(w))) get().openQueryTab(wsId);
     },
 
     closeSplit: (wsId) => {

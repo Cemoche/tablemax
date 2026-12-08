@@ -1,5 +1,5 @@
 import { strings } from "../../lib/strings";
-import { type Tab, type Workspace, capabilitiesOf, focusedPane, paneTabs, useWorkspaces } from "../../stores/workspaces";
+import { type Tab, type Workspace, canOpenQueryTab, capabilitiesOf, focusedPane, paneTabs, useWorkspaces } from "../../stores/workspaces";
 import { useCatalog } from "../../stores/catalog";
 import { useChrome } from "../../stores/chrome";
 import { usePendingChanges } from "../../stores/pendingChanges";
@@ -27,6 +27,8 @@ export interface Action {
   /** An action with a shortcut uses its keymap id (src/lib/keymap.ts); the palette shows its effective combination. */
   id: string;
   title: string;
+  /** The title when it depends on the workspace (`visibleActions` applies it). */
+  titleFor?: (ctx: ActionCtx) => string;
   /** Hidden when it returns false (default: always available). */
   when?: (ctx: ActionCtx) => boolean;
   run: (ctx: ActionCtx) => void;
@@ -63,7 +65,9 @@ export const ACTIONS: Action[] = [
   {
     id: "query.new",
     title: t.newQuery,
-    when: (c) => c.workspace !== null && capabilitiesOf(c.workspace).sqlEditor,
+    // On a key-value workspace (Redis) a query tab is the command console.
+    titleFor: (c) => (c.workspace && capabilitiesOf(c.workspace).keyValue ? strings.console.newConsole : t.newQuery),
+    when: (c) => c.workspace !== null && canOpenQueryTab(capabilitiesOf(c.workspace)),
     run: (c) => c.workspace && useWorkspaces.getState().openQueryTab(c.workspace.id),
   },
   {
@@ -248,4 +252,4 @@ export const ACTIONS: Action[] = [
 ];
 
 export const visibleActions = (ctx: ActionCtx): Action[] =>
-  ACTIONS.filter((a) => a.when?.(ctx) ?? true);
+  ACTIONS.filter((a) => a.when?.(ctx) ?? true).map((a) => (a.titleFor ? { ...a, title: a.titleFor(ctx) } : a));

@@ -10,11 +10,13 @@ import {
   type PaneIndex,
   type Tab,
   type Workspace,
+  canOpenQueryTab,
   capabilitiesOf,
   paneActiveTabId,
   sqlDialect,
   useWorkspaces,
 } from "../../stores/workspaces";
+import { RedisConsoleTab } from "../console/RedisConsoleTab";
 import { QueryTab } from "../editor/QueryTab";
 import { TableDataTab } from "../grid/TableDataTab";
 import { Sidebar, useSidebarShortcuts } from "../sidebar/Sidebar";
@@ -66,6 +68,8 @@ export function TabContent({ workspace, tab }: { workspace: Workspace; tab: Tab 
       />
     );
   }
+  // A key-value workspace (Redis): its query tab is the command console (Redis spec R20).
+  if (tab.kind === "query" && capabilitiesOf(workspace).keyValue) return <RedisConsoleTab workspace={workspace} tab={tab} />;
   return <QueryTab workspace={workspace} tab={tab} />;
 }
 
@@ -123,7 +127,9 @@ export function WorkspaceView({ workspace, connectError = null }: Props) {
   const { id, activeTabId, split } = workspace;
   const active = workspace.tabs.find((t) => t.id === activeTabId) ?? null;
   const newTabShortcut = useEffectiveShortcut("query.new");
-  const { sqlEditor } = capabilitiesOf(workspace);
+  const caps = capabilitiesOf(workspace);
+  // A query tab is a SQL editor, or the command console of a key-value workspace.
+  const queryTabs = canOpenQueryTab(caps);
 
   // A restored workspace has a placeholder id until it connects: nothing below may
   // reach the backend with it.
@@ -133,11 +139,11 @@ export function WorkspaceView({ workspace, connectError = null }: Props) {
   useTabShortcuts(id);
   useNavigationShortcuts(id, true);
   useAction("query.new", () => {
-    if (sqlEditor) openQueryTab(id);
+    if (queryTabs) openQueryTab(id);
   });
   // Ctrl+E (TablePlus ⌘E): the SQL editor, in a new SQL tab like the toolbar's SQL button.
   useAction("editor.open", () => {
-    if (sqlEditor) openQueryTab(id);
+    if (queryTabs) openQueryTab(id);
   });
   useAction("tab.close", () => {
     if (activeTabId) closeTab(id, activeTabId);
@@ -192,7 +198,11 @@ export function WorkspaceView({ workspace, connectError = null }: Props) {
     return (
       <div className="p-5">
         <p>{strings.workspace.noTabs}</p>
-        {sqlEditor && <p className="text-muted">{strings.workspace.noTabsHint(formatShortcut(newTabShortcut))}</p>}
+        {queryTabs && (
+          <p className="text-muted">
+            {(caps.keyValue ? strings.console.noTabsHint : strings.workspace.noTabsHint)(formatShortcut(newTabShortcut))}
+          </p>
+        )}
       </div>
     );
   };

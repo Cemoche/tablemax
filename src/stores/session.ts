@@ -28,6 +28,7 @@ import {
   type SplitDirection,
   type Tab,
   type Workspace,
+  capabilitiesOf,
   normalizeSplit,
   paneOf,
   useWorkspaces,
@@ -158,6 +159,14 @@ function withSplit(w: Workspace, sw: SessionWorkspace): SessionWorkspace {
 /** A split workspace as it would come back from the session (an empty pane ends it). */
 const saved = (w: Workspace) => (w.split ? normalizeSplit(w) : w);
 
+/**
+ * The text of a query tab as it is saved. A console (the query tab of a key-value workspace)
+ * saves none: one of its lines may hold a password (`ACL SETUSER`, `CONFIG SET requirepass`,
+ * `MIGRATE … AUTH`) and only the backend can tell which one does (Redis spec R12), so the
+ * tab comes back empty. A SQL tab's text is kept as typed (#373).
+ */
+const savedText = (w: Workspace, sql: string) => (capabilitiesOf(w).keyValue ? "" : sql);
+
 /** What the snapshot reads besides the workspaces store (absent: nothing of it). */
 export interface SnapshotSources {
   /** Grid views, foreign key trails and steps ahead per tab id (gridViews). */
@@ -231,7 +240,7 @@ export function snapshot(
         return {
           kind: "query",
           title: t.title,
-          sql: t.sql,
+          sql: savedText(w, t.sql),
           ...(t.savedName ? { savedName: t.savedName } : {}),
           ...(t.database ? { database: t.database } : {}),
           ...(autoLimit !== undefined ? { autoLimit } : {}),

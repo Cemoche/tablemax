@@ -6,9 +6,9 @@ import { KEYMAP_ACTIONS, SKIP_IN_EDITOR_ACTIONS, effectiveShortcuts } from "../.
 import { strings } from "../../lib/strings";
 import type { Capabilities } from "../../lib/types";
 import { DEFAULT_SETTINGS, useSettings } from "../../stores/settings";
-import { type Workspace, documentCapabilities, useWorkspaces } from "../../stores/workspaces";
+import { type Workspace, documentCapabilities, keyValueCapabilities, useWorkspaces } from "../../stores/workspaces";
 import { SettingsDialog } from "../settings/SettingsDialog";
-import { WorkspaceView } from "./WorkspaceView";
+import { TabContent, WorkspaceView } from "./WorkspaceView";
 
 /** Elements whose tooltip (#109) is `label`. */
 const byTooltip = (label: string) =>
@@ -16,7 +16,8 @@ const byTooltip = (label: string) =>
 
 vi.mock("../../lib/ipc");
 vi.mock("./ObjectSidebar", () => ({ ObjectSidebar: () => null }));
-vi.mock("../editor/QueryTab", () => ({ QueryTab: () => null }));
+vi.mock("../editor/QueryTab", () => ({ QueryTab: () => <div data-testid="sql-editor" /> }));
+vi.mock("../console/RedisConsoleTab", () => ({ RedisConsoleTab: () => <div data-testid="console" /> }));
 vi.mock("../grid/TableDataTab", () => ({ TableDataTab: () => null }));
 
 const workspace: Workspace = {
@@ -322,4 +323,41 @@ test("with no tab the content is no tabpanel", () => {
   expect(content).toHaveAttribute("data-tab-content");
   expect(content).not.toHaveAttribute("role");
   expect(content).not.toHaveAttribute("aria-labelledby");
+});
+
+// ---- Redis plan Task 11: a query tab of a key-value workspace is the command console ----
+
+/** A connected Redis workspace (its capabilities come from the backend, flag included). */
+const KEY_VALUE: Partial<Workspace> = { dialect: null, kind: "redis", capabilities: keyValueCapabilities, schemas: ["db0"], currentSchema: "db0" };
+
+test("ctrl_t_opens_a_console_on_key_value (and Mod+E, and the empty hint says so)", () => {
+  renderLive({ ...KEY_VALUE, tabs: [], activeTabId: null, mru: [] });
+  expect(screen.getByText(strings.console.noTabsHint("Ctrl+T"))).toBeInTheDocument();
+  press({ code: "KeyT" });
+  expect(tabs()).toHaveLength(1);
+  // The same kind of tab as a SQL tab (spec R20): restore, tab bar, MRU and close work as they are.
+  expect(tabs()[0]).toMatchObject({ kind: "query", title: expect.stringMatching(/^Query \d+$/), sql: "" });
+  expect(screen.getByTestId("console")).toBeInTheDocument();
+  expect(screen.queryByTestId("sql-editor")).toBeNull();
+  press({ code: "KeyE" });
+  expect(tabs()).toHaveLength(2);
+});
+
+test("query_tab_renders_console_on_key_value, and only there", () => {
+  cleanup();
+  const tab = workspace.tabs[0];
+  const shown = (over: Partial<Workspace>) => {
+    const r = render(<TabContent workspace={{ ...workspace, ...over }} tab={tab} />);
+    const ids = [...r.container.querySelectorAll("[data-testid]")].map((e) => e.getAttribute("data-testid"));
+    r.unmount();
+    return ids;
+  };
+  expect(shown(KEY_VALUE)).toEqual(["console"]);
+  // The capability decides, never the missing dialect: before its first connect a restored
+  // Redis workspace is known by its driver.
+  expect(shown({ dialect: null, kind: "redis", capabilities: undefined })).toEqual(["console"]);
+  // Any other workspace (SQL, or what the backend reports without the `redis` flag: no
+  // key-value capability) keeps the SQL editor: the console shows nowhere else.
+  expect(shown({})).toEqual(["sql-editor"]);
+  expect(shown({ capabilities: { ...keyValueCapabilities, keyValue: false, sqlEditor: true } })).toEqual(["sql-editor"]);
 });

@@ -7,7 +7,7 @@ import { useChrome } from "../../stores/chrome";
 import { useGridViews } from "../../stores/gridViews";
 import { usePendingChanges } from "../../stores/pendingChanges";
 import type { Workspace } from "../../stores/workspaces";
-import { documentCapabilities, useWorkspaces } from "../../stores/workspaces";
+import { documentCapabilities, keyValueCapabilities, useWorkspaces } from "../../stores/workspaces";
 import { registerEditorCommands } from "../editor/editorCommands";
 import { ACTIONS, type ActionCtx, visibleActions } from "./actions";
 
@@ -434,4 +434,23 @@ test("palette_split_actions_need_a_workspace: none without one; a disconnected o
   expect(paneTitles(ctx(ws({ dialect: null, capabilities: NO_SQL })))).toEqual([P.splitRight, P.splitDown]);
   // No tab at all: nothing to move, the rest stays.
   expect(paneTitles(ctx(ws({ tabs: [], activeTabId: null, mru: [] })))).toEqual([P.splitRight, P.splitDown]);
+});
+
+test("new_query_offered_on_key_value: as a console, and it opens a query tab", () => {
+  const t = strings.palette.action;
+  const openQueryTab = vi.spyOn(useWorkspaces.getState(), "openQueryTab").mockImplementation(() => {});
+  onTestFinished(() => openQueryTab.mockRestore());
+  const redis = ctx(ws({ dialect: null, kind: "redis", capabilities: keyValueCapabilities, tabs: [], activeTabId: null, mru: [] }));
+  const entry = visibleActions(redis).find((a) => a.id === "query.new");
+  // Named for what it opens there, with the same shortcut (the same action id).
+  expect(entry?.title).toBe(strings.console.newConsole);
+  expect(titles(redis)).not.toContain(t.newQuery);
+  entry?.run(redis);
+  expect(openQueryTab).toHaveBeenCalledExactlyOnceWith("w1");
+  // A SQL workspace keeps its wording; a document one still has neither.
+  expect(titles(ctx(ws()))).toContain(t.newQuery);
+  expect(titles(ctx(ws()))).not.toContain(strings.console.newConsole);
+  const docs = titles(ctx(ws({ dialect: null, capabilities: documentCapabilities })));
+  expect(docs).not.toContain(t.newQuery);
+  expect(docs).not.toContain(strings.console.newConsole);
 });

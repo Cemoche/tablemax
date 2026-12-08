@@ -10,7 +10,7 @@ import { useConnections } from "../../stores/connections";
 import { usePendingChanges } from "../../stores/pendingChanges";
 import { useQueryRuns } from "../../stores/queryRuns";
 import { DEFAULT_SETTINGS, __resetSettingsQueueForTests, useSettings } from "../../stores/settings";
-import { type Workspace, useWorkspaces } from "../../stores/workspaces";
+import { type Workspace, documentCapabilities, keyValueCapabilities, useWorkspaces } from "../../stores/workspaces";
 import { onWindowResized } from "../../lib/windowResize";
 import { SYSTEM_TITLE_BAR_GLOBAL } from "../../lib/windowFrame";
 import { expectSoftDisabled } from "../../test/softDisabled";
@@ -890,4 +890,21 @@ test("row_details_button_sql_tab (#115): on with result sets (or a run going), s
   expect(details()).toHaveAttribute("aria-pressed", "true");
   await user.click(details());
   expect(useChrome.getState().rowDetailsOpen).toBe(false);
+});
+
+test("a key-value workspace: the SQL button's place opens a console; a document workspace has neither", async () => {
+  const user = userEvent.setup();
+  const redis = ws({ dialect: null, kind: "redis", capabilities: keyValueCapabilities, tabs: [], activeTabId: null, mru: [] });
+  const first = setup(redis);
+  expect(screen.queryByRole("button", { name: t.sql })).toBeNull();
+  const button = screen.getByRole("button", { name: strings.console.openConsole });
+  // Its hint names the same action as the SQL button (Mod+E).
+  expect(button).toHaveAttribute("data-tooltip", strings.console.openConsole);
+  await user.click(button);
+  expect(useWorkspaces.getState().workspaces[0].tabs).toMatchObject([{ kind: "query" }]);
+  first.view.unmount();
+
+  setup(ws({ dialect: null, capabilities: documentCapabilities }));
+  expect(screen.queryByRole("button", { name: t.sql })).toBeNull();
+  expect(screen.queryByRole("button", { name: strings.console.openConsole })).toBeNull();
 });
