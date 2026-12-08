@@ -1636,6 +1636,7 @@ async fn key_types_hit_exactly_the_intended_row() {
                 let ts = ["'2024-01-02 03:04:05'", "'2024-01-02 03:04:06'"];
                 key_hits_one_row(&fx, "k_ts", "DATETIME", &ts, 1).await;
             }
+            Dialect::SqlServer => unreachable!("no SQL Server edits fixture"),
         }
     }
 }
@@ -1655,6 +1656,7 @@ async fn binary_columns_are_flagged_and_refuse_text() {
             }
             Dialect::MySql => "b BIT(8), b2 varbinary(8), b3 blob, n text".to_string(),
             Dialect::Sqlite => "b BLOB, b2 blob, b3 BLOB, n TEXT".to_string(),
+            Dialect::SqlServer => unreachable!("no SQL Server edits fixture"),
         };
         fx.run(&format!("CREATE TABLE {t} (id int PRIMARY KEY, {cols})"))
             .await;
