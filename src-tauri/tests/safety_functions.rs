@@ -58,6 +58,7 @@ async fn prod_workspace(fx: &Fx, url: &str, kind: DriverKind) -> String {
         ssh: None,
         safe_mode: None,
         mongo: None,
+        redis: None,
     };
     let saved = fx
         .mgr
