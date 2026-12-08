@@ -7,12 +7,14 @@ import { useModalFocus } from "../../lib/useModalFocus";
 import type { ConnectionConfig } from "../../lib/types";
 
 interface Props {
+  /** MongoDB URIs are taken (experimental flag on, #70). */
+  mongodb?: boolean;
   onResult: (config: Partial<ConnectionConfig>, password: string | null, sslExplicit: boolean) => void;
   onCancel: () => void;
 }
 
 /** Modal to paste a connection URL; shows what the parser warns about before opening the form. */
-export function UrlImportDialog({ onResult, onCancel }: Props) {
+export function UrlImportDialog({ onResult, onCancel, mongodb = false }: Props) {
   const [text, setText] = useState("");
   const ref = useRef<HTMLFormElement>(null);
   useModalFocus(ref);
@@ -32,12 +34,13 @@ export function UrlImportDialog({ onResult, onCancel }: Props) {
 
   const parsed = useMemo(() => {
     if (!text.trim()) return null;
+    if (!mongodb && /^\s*mongodb(\+srv)?:/i.test(text)) return { error: strings.url.mongoOff };
     try {
       return { ok: parseConnectionUrl(text) };
     } catch (e) {
       return { error: e instanceof Error ? e.message : strings.url.invalid };
     }
-  }, [text]);
+  }, [text, mongodb]);
   const ok = parsed && "ok" in parsed ? parsed.ok : null;
 
   return (
