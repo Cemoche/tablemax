@@ -698,6 +698,8 @@ fn app_db_uses_secure_delete() {
 }
 
 /// app.db, its folder and the saved queries are readable by their owner only.
+// Unix only: file modes. On Windows the files live in the user's profile, whose ACLs keep
+// them private; the app sets no ACL (spec distribution §5, decision 5).
 #[cfg(unix)]
 #[test]
 fn app_files_are_owner_only() {

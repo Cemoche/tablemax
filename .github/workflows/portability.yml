@@ -76,7 +76,7 @@ jobs:
     # ignored tests of the real OS keyring against the Windows Credential Manager.
     name: Rust tests on Windows
     runs-on: windows-latest
-    timeout-minutes: 60
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.96.0
