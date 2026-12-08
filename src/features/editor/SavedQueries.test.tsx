@@ -124,6 +124,45 @@ test("Mod+S on an unlinked tab asks for a name, then saves and renames the tab",
   expect(await screen.findByRole("button", { name: S.open("answer") })).toBeInTheDocument();
 });
 
+test("while the save runs the dialog's Save is off: a second press saves nothing more (#42)", async () => {
+  await setup();
+  pressModS();
+  let done = () => {};
+  vi.mocked(ipc.savedQueryWrite).mockImplementation(() => new Promise<void>((r) => (done = r)));
+  const dialog = screen.getByRole("dialog", { name: S.saveTitle });
+  await userEvent.type(within(dialog).getByRole("textbox", { name: S.nameLabel }), "answer");
+  const save = within(dialog).getByRole("button", { name: S.saveConfirm });
+  await userEvent.click(save);
+  await waitFor(() => expect(ipc.savedQueryWrite).toHaveBeenCalledOnce());
+  expect(save).toBeDisabled();
+  await userEvent.click(save);
+  await userEvent.keyboard("{Enter}");
+  vi.mocked(ipc.savedQueriesList).mockResolvedValue([sq("answer")]);
+  await act(async () => done());
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(ipc.savedQueryWrite).toHaveBeenCalledOnce();
+});
+
+test("while a rename runs the dialog's Rename is off (#42)", async () => {
+  await setupPanel({ title: "old", savedName: "old", savedSql: "select 1" }, [sq("old")]);
+  await userEvent.click(within(await openMenu("old")).getByRole("menuitem", { name: Q.rename }));
+  const dialog = screen.getByRole("dialog", { name: S.renameTitle });
+  const input = within(dialog).getByRole("textbox", { name: S.nameLabel });
+  await userEvent.clear(input);
+  await userEvent.type(input, "new");
+  let done = () => {};
+  vi.mocked(ipc.savedQueryRename).mockImplementation(() => new Promise<void>((r) => (done = r)));
+  const confirm = within(dialog).getByRole("button", { name: S.renameConfirm });
+  await userEvent.click(confirm);
+  await waitFor(() => expect(ipc.savedQueryRename).toHaveBeenCalledOnce());
+  expect(confirm).toBeDisabled();
+  await userEvent.keyboard("{Enter}");
+  vi.mocked(ipc.savedQueriesList).mockResolvedValue([sq("new")]);
+  await act(async () => done());
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(ipc.savedQueryRename).toHaveBeenCalledOnce();
+});
+
 test("the backend's name error stays in the dialog", async () => {
   await setup();
   pressModS();

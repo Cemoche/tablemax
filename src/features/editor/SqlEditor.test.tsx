@@ -5,10 +5,11 @@ import { EditorView } from "@codemirror/view";
 import { tags as t } from "@lezer/highlight";
 import { fireEvent, render, waitFor } from "@testing-library/react";
 import { afterEach, expect, onTestFinished, test, vi } from "vitest";
-import { act } from "react";
+import { act, useRef } from "react";
 import { useSettings, DEFAULT_SETTINGS } from "../../stores/settings";
 import { focusScopeOf } from "../../lib/keymap";
 import { applyTheme } from "../../lib/theme";
+import { useModalFocus } from "../../lib/useModalFocus";
 import { startCompletion } from "@codemirror/autocomplete";
 import {
   CM_COMPLETION_KEYMAP,
@@ -185,6 +186,36 @@ test("ctrl_space_in_editor_stays_completion: Ctrl+Space in the editor opens the 
   expect(event.defaultPrevented).toBe(true);
   expect(completionStatus(view.state)).not.toBeNull();
   await waitFor(() => expect(completion).toHaveBeenCalled());
+});
+
+test("an open completion closes when a modal opens over the editor (#42, Save query)", async () => {
+  const completion = vi.fn(() => ({ from: 0, options: [{ label: "select" }] }));
+  function Modal() {
+    const ref = useRef<HTMLDivElement>(null);
+    useModalFocus(ref);
+    return (
+      <div ref={ref} role="dialog" aria-modal="true" aria-label="Save query">
+        <input aria-label="Name" />
+      </div>
+    );
+  }
+  const { container, rerender } = render(
+    <SqlEditor value="sel" onChange={() => {}} dialect="postgres" onRun={() => {}} completionSource={completion} />,
+  );
+  const view = EditorView.findFromDOM(container.querySelector(".cm-content") as HTMLElement);
+  if (!view) throw new Error("no editor");
+  act(() => view.dispatch({ selection: { anchor: 3 } }));
+  act(() => {
+    startCompletion(view);
+  });
+  await waitFor(() => expect(completionStatus(view.state)).toBe("active"));
+  rerender(
+    <>
+      <SqlEditor value="sel" onChange={() => {}} dialect="postgres" onRun={() => {}} completionSource={completion} />
+      <Modal />
+    </>,
+  );
+  expect(completionStatus(view.state)).toBeNull();
 });
 
 test("editor_format_alternate: Ctrl+Shift+F formats too, in the editor's shortcut region", async () => {
