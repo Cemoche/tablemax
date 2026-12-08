@@ -59,40 +59,44 @@ fn read(conn: &Connection) -> AppResult<Option<String>> {
     .map_err(db_err)
 }
 
-/// What deleting a connection does to the stored session text.
-#[derive(Debug, PartialEq, Eq)]
-enum Purge {
-    /// Nothing of that connection in it.
-    Unchanged,
-    /// The text without the connection's workspaces.
-    Rewrite(String),
-    /// Not a session this version can filter, and it mentions the connection: drop it.
-    Delete,
+/// `json` without the workspaces of connection `id`, or `None` when nothing changes.
+///
+/// A version 1 session (a top-level `workspaces` list) loses the workspaces whose
+/// `connectionId` is `id`, and its active workspace index follows (null when the active one
+/// goes). A document of another shape (a later or earlier layout) loses every array element,
+/// at any depth, whose `connectionId` is `id`. The rest is kept, unknown fields included.
+/// Text serde_json cannot parse (a lone UTF-16 surrogate `JSON.parse` accepts, say) is left
+/// as is: the frontend leaves deleted connections out of its next save, which follows the
+/// connection list. The row itself is never dropped: other connections' tabs live there too.
+fn purge(json: &str, id: &str) -> Option<String> {
+    if id.is_empty() {
+        return None;
+    }
+    let mut doc = serde_json::from_str::<Value>(json).ok()?;
+    let changed = if doc.get("workspaces").is_some_and(Value::is_array) {
+        purge_v1(&mut doc, id)
+    } else {
+        strip(&mut doc, id)
+    };
+    changed.then(|| doc.to_string())
 }
 
-/// `json` without the workspaces (`workspaces[].connectionId`) of connection `id`; the
-/// active workspace index follows (null when the active one goes). The rest of the
-/// document is kept, unknown fields included.
-fn purge(json: &str, id: &str) -> Purge {
-    let unreadable = || {
-        if json.contains(id) {
-            Purge::Delete
-        } else {
-            Purge::Unchanged
-        }
-    };
-    let Ok(mut doc) = serde_json::from_str::<Value>(json) else {
-        return unreadable();
-    };
+/// `v` is an object whose `connectionId` is `id`.
+fn names(v: &Value, id: &str) -> bool {
+    v.get("connectionId").and_then(Value::as_str) == Some(id)
+}
+
+/// Version 1: drops the workspaces of `id` and moves the active workspace index along.
+fn purge_v1(doc: &mut Value, id: &str) -> bool {
     let active = doc.get("activeWorkspaceIndex").and_then(Value::as_u64);
     let Some(list) = doc.get_mut("workspaces").and_then(Value::as_array_mut) else {
-        return unreadable();
+        return false;
     };
     let before = list.len();
     let mut kept = Vec::with_capacity(before);
     let mut new_active = None;
     for (i, w) in std::mem::take(list).into_iter().enumerate() {
-        if w.get("connectionId").and_then(Value::as_str) == Some(id) {
+        if names(&w, id) {
             continue;
         }
         if Some(i as u64) == active {
@@ -100,12 +104,36 @@ fn purge(json: &str, id: &str) -> Purge {
         }
         kept.push(w);
     }
-    if kept.len() == before {
-        return Purge::Unchanged;
-    }
+    let changed = kept.len() != before;
     *list = kept;
-    doc["activeWorkspaceIndex"] = new_active.map_or(Value::Null, Value::from);
-    Purge::Rewrite(doc.to_string())
+    if changed {
+        doc["activeWorkspaceIndex"] = new_active.map_or(Value::Null, Value::from);
+    }
+    changed
+}
+
+/// Another shape: removes, at any depth, every array element naming `id` (serde_json's
+/// parse depth limit bounds the recursion). True when something was removed.
+fn strip(v: &mut Value, id: &str) -> bool {
+    match v {
+        Value::Array(items) => {
+            let before = items.len();
+            items.retain(|item| !names(item, id));
+            let mut changed = items.len() != before;
+            for item in items.iter_mut() {
+                changed |= strip(item, id);
+            }
+            changed
+        }
+        Value::Object(map) => {
+            let mut changed = false;
+            for item in map.values_mut() {
+                changed |= strip(item, id);
+            }
+            changed
+        }
+        _ => false,
+    }
 }
 
 /// Removes the workspaces of connection `id` from the stored session (their tabs may hold
@@ -115,13 +143,8 @@ pub(crate) fn forget_connection(conn: &Connection, id: &str) -> AppResult<()> {
         return Ok(());
     };
     match purge(&json, id) {
-        Purge::Unchanged => Ok(()),
-        Purge::Rewrite(text) => write(conn, &text),
-        Purge::Delete => {
-            conn.execute("DELETE FROM session_state WHERE id = 1", [])
-                .map_err(db_err)?;
-            Ok(())
-        }
+        Some(text) => write(conn, &text),
+        None => Ok(()),
     }
 }
 
@@ -130,10 +153,8 @@ mod tests {
     use super::*;
 
     fn rewritten(json: &str, id: &str) -> Value {
-        match purge(json, id) {
-            Purge::Rewrite(t) => serde_json::from_str(&t).unwrap(),
-            other => panic!("expected a rewrite, got {other:?}"),
-        }
+        let text = purge(json, id).expect("expected a rewrite");
+        serde_json::from_str(&text).unwrap()
     }
 
     const DOC: &str = r#"{"version":1,"activeWorkspaceIndex":2,"future":{"x":1},"workspaces":[
@@ -165,17 +186,36 @@ mod tests {
 
     #[test]
     fn purge_without_that_connection_changes_nothing() {
-        assert_eq!(purge(DOC, "zz"), Purge::Unchanged);
-        assert_eq!(purge(r#"{"version":1}"#, "a"), Purge::Unchanged);
-        assert_eq!(purge("{not json", "a"), Purge::Unchanged);
+        assert_eq!(purge(DOC, "zz"), None);
+        assert_eq!(purge(r#"{"version":1}"#, "a"), None);
+        assert_eq!(purge("{not json", "a"), None);
+        assert_eq!(purge(DOC, ""), None, "an empty id names nothing");
     }
 
     #[test]
-    fn an_unreadable_session_naming_the_connection_is_dropped() {
-        assert_eq!(purge(r#"{not json "conn-1""#, "conn-1"), Purge::Delete);
-        assert_eq!(
-            purge(r#"{"version":9,"windows":[{"connectionId":"conn-1"}]}"#, "conn-1"),
-            Purge::Delete
+    fn text_serde_cannot_parse_is_left_as_is() {
+        // JSON.stringify writes a lone surrogate as `\ud83d`; JSON.parse reads it back,
+        // serde_json refuses it. The other connections' tabs must survive.
+        let lone = r#"{"version":1,"activeWorkspaceIndex":0,"workspaces":[
+            {"connectionId":"a","tabs":[{"kind":"query","title":"\ud83d","sql":"select 1"}]},
+            {"connectionId":"b","tabs":[{"kind":"query","title":"Q","sql":"select 'b text'"}]}]}"#;
+        assert!(serde_json::from_str::<Value>(lone).is_err());
+        assert_eq!(purge(lone, "a"), None);
+        assert_eq!(purge(r#"{not json "conn-1""#, "conn-1"), None);
+    }
+
+    #[test]
+    fn another_layout_loses_the_connection_at_any_depth_and_keeps_the_rest() {
+        let doc = rewritten(
+            r#"{"version":2,"windows":[{"workspaces":[
+                {"connectionId":"a","tabs":[{"sql":"select 'a text'"}]},
+                {"connectionId":"b","tabs":[{"sql":"select 'b text'"}]}]}]}"#,
+            "a",
         );
+        let text = doc.to_string();
+        assert!(!text.contains("a text"), "{text}");
+        assert!(text.contains("b text"), "{text}");
+        assert_eq!(doc["version"], 2);
+        assert_eq!(doc["windows"][0]["workspaces"].as_array().unwrap().len(), 1);
     }
 }
