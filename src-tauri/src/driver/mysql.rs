@@ -398,8 +398,8 @@ fn build_opts(p: &ConnectParams, ssl: Option<SslOpts>) -> Opts {
 /// connection), the inner one the driver's.
 ///
 /// Routed (`route`): mysql_async dials TCP itself, so the connection goes through a
-/// one-shot relay opened for it alone (`relay::OneShot`): only the first connection to it
-/// is forwarded, and the attempt fails unless that one was this connection.
+/// one-shot relay opened for it alone (`relay::OneShot`), which forwards one connection,
+/// and only one that comes from this process.
 async fn try_conn(opts: &Opts, route: Option<&Route>) -> AppResult<Result<Conn, MyError>> {
     let timed = |opts: Opts| async move {
         tokio::time::timeout(CONNECT_TIMEOUT, Conn::new(opts))
@@ -415,19 +415,13 @@ async fn try_conn(opts: &Opts, route: Option<&Route>) -> AppResult<Result<Conn, 
         .ip_or_hostname(local.ip().to_string())
         .tcp_port(local.port())
         .into();
-    // Dropping `hop` on any early return below drops what the relay forwarded.
-    match timed(via).await? {
-        Ok(conn) => {
-            // Without the relay's word that it still forwards this connection, the
-            // connection is not used (dropping it closes its socket).
-            hop.confirm().await?;
-            Ok(Ok(conn))
-        }
-        Err(e) => match hop.take_failure() {
-            Some(dropped) => Err(dropped),
-            None => Ok(Err(e)),
-        },
+    let res = timed(via).await?;
+    if res.is_err()
+        && let Some(dropped) = hop.take_failure()
+    {
+        return Err(dropped);
     }
+    Ok(res)
 }
 
 async fn open_conn(opts: &Opts, route: Option<&Route>) -> AppResult<Conn> {

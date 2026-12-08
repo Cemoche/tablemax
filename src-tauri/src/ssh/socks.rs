@@ -6,6 +6,9 @@
 //! user, reach the database host behind the SSH server. This end therefore speaks SOCKS5
 //! (RFC 1928), which the driver supports, and:
 //!
+//! - only talks to this process: a connection whose other end is not a socket this
+//!   process holds ([`crate::peer`]) is dropped unread, and so is one that cannot be
+//!   checked;
 //! - asks for a username and password (RFC 1929) that only this process knows: a random
 //!   secret made for the tunnel, given to the driver in memory, never stored or logged.
 //!   A connection that does not present it is closed before any SSH channel is opened;
@@ -17,9 +20,19 @@
 //!   dropped, but no other program can take the port and pose as the server to a driver
 //!   that is still dialing it.
 //!
-//! What is left: the secret crosses loopback in clear text, so a process that can
-//! capture loopback traffic (root) can read it; such a process can read this one's
-//! memory anyway.
+//! What is left:
+//!
+//! - A port stays open on loopback for as long as the tunnel exists.
+//! - The secret crosses loopback in clear text. A process allowed to capture loopback
+//!   traffic can read it: `CAP_NET_RAW` on Linux (root, or for instance `dumpcap` for the
+//!   members of the `wireshark` group), access to the BPF devices on macOS, a capture
+//!   driver such as Npcap on Windows. That does not let it read this process's memory;
+//!   but the secret alone opens nothing, since the connection must also come from a
+//!   socket this process holds.
+//! - The check of the connection's origin is the one of [`crate::peer`], with its limits
+//!   (a socket shared with this process; Windows written but never run).
+//! - Another program can keep connecting: each connection costs one look at this
+//!   process's sockets before it is dropped, which delays the driver's own connections.
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
@@ -31,6 +44,7 @@ use tokio::task::{JoinHandle, JoinSet};
 
 use super::tunnel::Forward;
 use crate::error::{AppError, AppResult, ErrorKind};
+use crate::peer;
 use crate::traffic::forward;
 
 /// A client has this long to authenticate and send its request.
@@ -130,6 +144,10 @@ async fn serve(listener: TcpListener, target: Forward, secret: Arc<str>) {
                     // A closed tunnel leads nowhere; and too many clients that have not
                     // authenticated yet: closed unread.
                     if target.is_closed() {
+                        continue;
+                    }
+                    // Another program, or nobody knows whose: closed unread.
+                    if !matches!(peer::is_this_process(&sock).await, Ok(true)) {
                         continue;
                     }
                     if let Ok(permit) = handshakes.clone().try_acquire_owned() {

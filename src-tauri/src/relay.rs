@@ -17,29 +17,26 @@
 //! relay that forwarded whoever dials it would hand them a connection to the database
 //! server from this machine or, through SSH, from the SSH server's network. So:
 //!
-//! - **Only the first connection is ever forwarded.** Any other one is dropped unread.
-//! - **The port stays ours until the driver has its answer.** The listener is bound
-//!   without `SO_REUSEADDR` and kept until [`OneShot::confirm`] (the driver connected) or
-//!   until the `OneShot` is dropped (it failed or gave up), whatever happened to the
-//!   connection meanwhile. Nobody can therefore listen on that port while the driver may
-//!   still dial it: the driver cannot be led to talk to another program posing as the
-//!   server.
-//! - **Two connections before the confirmation end everything.** The relay cannot tell
-//!   the driver's connection from another one, so if a second one arrives before the
-//!   driver confirmed, both are dropped and the driver's attempt fails with an error
-//!   that says so. A program that dials the port before the driver does is thus found
-//!   out as soon as the driver's own connection arrives, which normally is before the
-//!   server has even been reached: the relay looks for a second connection first, each
-//!   time it runs, and forwards nothing after seeing one.
-//! - A driver that got its handshake through this relay was the first connection: only
-//!   that one is forwarded, and no other listener could have answered on the port.
-//! - After the confirmation nothing listens any more: the next connection of the same
-//!   driver gets a relay and a port of its own.
+//! - **Only a connection from this process is forwarded.** Before anything else is done
+//!   with an accepted connection, the operating system is asked whether its other end is
+//!   a socket this process holds ([`crate::peer`]). A connection from anywhere else is
+//!   dropped unread: the server is not reached for it, and the relay keeps listening, so
+//!   another program cannot take the driver's place nor keep it from connecting by
+//!   getting there first.
+//! - **When that cannot be found out, nothing is forwarded.** The relay records why,
+//!   drops the connection and forwards nothing more; the driver's attempt fails with
+//!   that reason.
+//! - **Exactly one.** The listener closes as soon as the driver's connection is in: the
+//!   next connection of the same driver gets a relay and a port of its own.
+//! - **The port is this relay's until then.** The listener is bound without
+//!   `SO_REUSEADDR` and kept until the driver's connection is in, or until the
+//!   `OneShot` is dropped (the driver failed or gave up): no other program can listen
+//!   there while the driver may still dial it.
 //!
-//! What is left: a program that wins the race for the port is forwarded until the
-//! driver's own connection shows up (microseconds to milliseconds later; for as long as
-//! the driver's connect timeout if the driver never dials). It must still authenticate
-//! to the database, and the user's attempt fails visibly.
+//! What is left: the check says which process holds the socket, not which code in it,
+//! and it holds for a socket another process shares with this one (passed over a Unix
+//! socket, or inherited); the operating systems the check exists for are listed in
+//! [`crate::peer`], with what was run on each.
 //!
 //! When the relay cannot reach the server, the driver only sees its local connection
 //! close, so the relay keeps the reason ([`OneShot::take_failure`]).
@@ -55,6 +52,7 @@ use tokio::net::{TcpListener, TcpSocket, TcpStream, lookup_host};
 use tokio::sync::oneshot;
 
 use crate::error::{AppError, AppResult, ErrorKind};
+use crate::peer;
 use crate::ssh::tunnel::{SshTunnel, TunnelStream};
 use crate::traffic::{Counted, Traffic, forward};
 
@@ -62,9 +60,9 @@ use crate::traffic::{Counted, Traffic, forward};
 /// a one-shot relay; the drivers give up after the same delay.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Connections a relay's listener may hold before they are accepted: enough to see a
-/// second one next to the driver's.
-const BACKLOG: u32 = 8;
+/// Connections a relay's listener may hold before they are accepted: the driver's must
+/// find room behind those of other programs, which are accepted only to be dropped.
+const BACKLOG: u32 = 128;
 
 /// A connection to the server that counts its bytes.
 pub enum ServerStream {
@@ -245,32 +243,28 @@ fn record(failure: &Failure, e: AppError) {
         .get_or_insert(e);
 }
 
-/// What the driver is told when a second connection reached its relay.
-fn intruded() -> AppError {
+/// What the driver is told when the relay could not find out whose connection it got.
+fn unverified(why: io::Error) -> AppError {
     AppError::new(
         ErrorKind::Connection,
-        "another local program connected to the port opened for this database connection; \
-         the connection was dropped to keep it private. Try again",
+        format!(
+            "cannot check that the connection to this app's local relay comes from this \
+             app, so nothing was sent through it: {why}"
+        ),
     )
 }
 
-/// The driver's "I am connected", carrying where the relay answers whether the
-/// connection it forwards is still up.
-type Confirmation = oneshot::Sender<bool>;
-
-/// A loopback relay for ONE connection (see the module docs).
+/// A loopback relay for ONE connection, this process's (see the module docs).
 pub struct OneShot {
     local_addr: SocketAddr,
     failure: Failure,
-    /// Sent by [`OneShot::confirm`]; dropped with the `OneShot`, which ends the relay.
-    confirmation: oneshot::Sender<Confirmation>,
+    /// Dropped with the `OneShot`: a listener still waiting closes at once.
+    _cancel: oneshot::Sender<()>,
 }
 
 impl OneShot {
-    /// Listens on a free loopback port; the first connection accepted is forwarded to
-    /// `route`'s server. Call [`OneShot::confirm`] once the driver is connected: until
-    /// then the relay holds the port and ends on a second connection, and dropping the
-    /// `OneShot` drops the connection.
+    /// Listens on a free loopback port; the first connection that comes from this
+    /// process is forwarded to `route`'s server, then the listener is closed.
     pub async fn open(route: &Route) -> AppResult<OneShot> {
         let io_err = |e: std::io::Error| {
             AppError::new(ErrorKind::Io, format!("cannot listen for the relay: {e}"))
@@ -284,17 +278,17 @@ impl OneShot {
         let listener = socket.listen(BACKLOG).map_err(io_err)?;
         let local_addr = listener.local_addr().map_err(io_err)?;
         let failure = Failure::default();
-        let (confirmation, confirmed) = oneshot::channel();
+        let (cancel, cancelled) = oneshot::channel();
         tokio::spawn(relay_one(
             listener,
             route.clone(),
             failure.clone(),
-            confirmed,
+            cancelled,
         ));
         Ok(OneShot {
             local_addr,
             failure,
-            confirmation,
+            _cancel: cancel,
         })
     }
 
@@ -303,136 +297,81 @@ impl OneShot {
         self.local_addr
     }
 
-    /// Why the relay dropped the connection, if it did: the server could not be reached,
-    /// or a second connection arrived (taken once).
+    /// Why the relay dropped the driver's connection, if it did: the server could not be
+    /// reached, or the connection could not be checked (taken once).
     pub fn take_failure(&self) -> Option<AppError> {
         self.failure
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .take()
     }
-
-    /// The driver is connected through this relay: the listener closes and the
-    /// connection is forwarded until it ends. Fails when the relay already dropped it
-    /// (see [`OneShot::take_failure`]); the driver's connection is then dead.
-    pub async fn confirm(self) -> AppResult<()> {
-        let (answer, answered) = oneshot::channel();
-        if self.confirmation.send(answer).is_ok() && answered.await.unwrap_or(false) {
-            return Ok(());
-        }
-        let failure = self
-            .failure
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .take();
-        Err(failure.unwrap_or_else(|| {
-            AppError::new(
-                ErrorKind::Connection,
-                "the connection's relay closed before the connection was established",
-            )
-        }))
-    }
-}
-
-/// How the wait for the driver's confirmation ended.
-enum Unconfirmed {
-    /// The driver confirmed: the forwarded connection is its own.
-    Confirmed(Confirmation),
-    /// The `OneShot` was dropped: the driver failed or gave up.
-    GaveUp,
-    /// A second connection arrived: one of the two is not the driver's.
-    Second,
-    /// The forwarded connection ended (closed, or the server could not be reached).
-    Ended,
 }
 
 async fn relay_one(
     listener: TcpListener,
     route: Route,
     failure: Failure,
-    mut confirmed: oneshot::Receiver<Confirmation>,
+    mut cancelled: oneshot::Receiver<()>,
 ) {
-    let accepted = tokio::select! {
-        // A connection already queued wins over a drop that came after it.
-        biased;
-        a = tokio::time::timeout(CONNECT_TIMEOUT, listener.accept()) => a.ok().and_then(Result::ok),
-        // Dropped: the driver no longer needs the relay. (Confirmed although nothing
-        // connected: there is nothing to forward.)
-        c = &mut confirmed => {
-            if let Ok(answer) = c {
-                let _ = answer.send(false);
+    let waited = tokio::time::sleep(CONNECT_TIMEOUT);
+    tokio::pin!(waited);
+    // The driver's connection: the first one whose other end this process holds.
+    let mut sock = loop {
+        let accepted = tokio::select! {
+            // A connection already queued wins over a drop that came after it.
+            biased;
+            accepted = listener.accept() => accepted,
+            // The `OneShot` was dropped: its driver no longer needs it.
+            _ = &mut cancelled => return,
+            // Nobody of this process came in time (the drivers give up after the same
+            // delay): nothing will be forwarded any more.
+            _ = &mut waited => return hold(listener, cancelled).await,
+        };
+        let Ok((sock, _)) = accepted else {
+            // Per-connection failures (e.g. too many open files): back off a little.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            continue;
+        };
+        match peer::is_this_process(&sock).await {
+            Ok(true) => break sock,
+            // Another program: dropped unread, and the driver is still awaited.
+            Ok(false) => {}
+            Err(e) => {
+                // Recorded before `sock` drops, so the driver's error comes after it.
+                record(&failure, unverified(e));
+                drop(sock);
+                return hold(listener, cancelled).await;
             }
-            return;
         }
     };
-    let Some((mut sock, _)) = accepted else {
-        // Nobody came in time (the drivers give up after the same delay): nothing will
-        // be forwarded any more, and the port is kept from others until the driver is
-        // done with the relay.
-        return hold(listener, confirmed, None).await;
-    };
+    // One connection only: nothing else is accepted, whatever happens next. The
+    // connection keeps being forwarded after its `OneShot` is dropped.
+    drop(listener);
     let _ = sock.set_nodelay(true);
-    // The one connection that is forwarded. Not started before the first look for a
-    // second connection below.
-    let mut forwarding = Box::pin(async {
-        match route.connect().await {
-            Ok((mut server, _)) => {
-                let _ = forward(&mut sock, &mut server).await;
-            }
-            // Recorded before `sock` drops, so the driver's error comes after it.
-            Err(e) => record(&failure, e),
+    match route.connect().await {
+        Ok((mut server, _)) => {
+            let _ = forward(&mut sock, &mut server).await;
         }
-    });
-    let end = tokio::select! {
-        // In this order: a second connection is seen before another byte is forwarded.
-        biased;
-        _ = listener.accept() => Unconfirmed::Second,
-        c = &mut confirmed => c.map_or(Unconfirmed::GaveUp, Unconfirmed::Confirmed),
-        _ = &mut forwarding => Unconfirmed::Ended,
-    };
-    match end {
-        Unconfirmed::Confirmed(answer) => {
-            drop(listener);
-            let _ = answer.send(true);
-            forwarding.await;
-            return;
-        }
-        Unconfirmed::GaveUp => return,
-        Unconfirmed::Second => record(&failure, intruded()),
-        Unconfirmed::Ended => {}
+        // Recorded before `sock` drops, so the driver's error comes after it.
+        Err(e) => record(&failure, e),
     }
-    // The connection closes now, so its driver fails at once; the port stays held until
-    // the driver is done with it.
-    drop(forwarding);
-    drop(sock);
-    hold(listener, confirmed, Some(&failure)).await;
 }
 
-/// Keeps a relay's port once it forwards nothing any more, until the driver is done with
-/// the relay: nobody else can listen there meanwhile, and whatever still connects is
-/// closed at once (the driver, if it comes now, fails instead of waiting). `had_one`:
-/// a connection was accepted before, so one that comes now makes two, and the driver is
-/// told (unless it already has a reason).
-async fn hold(
-    listener: TcpListener,
-    mut confirmed: oneshot::Receiver<Confirmation>,
-    had_one: Option<&Failure>,
-) {
+/// Keeps the port of a relay that forwards nothing any more until the driver is done
+/// with it (the `OneShot` is dropped): no other program can listen there meanwhile, and
+/// whatever still connects is closed at once (the driver, if it comes now, fails instead
+/// of waiting).
+async fn hold(listener: TcpListener, mut cancelled: oneshot::Receiver<()>) {
     loop {
         tokio::select! {
             biased;
-            c = &mut confirmed => {
-                if let Ok(answer) = c {
-                    let _ = answer.send(false);
-                }
-                return;
-            }
-            late = listener.accept() => match (late, had_one) {
-                (Ok(_), Some(failure)) => record(failure, intruded()),
-                (Ok(_), None) => {}
+            _ = &mut cancelled => return,
+            late = listener.accept() => {
                 // Per-connection failures (e.g. too many open files): back off a little.
-                (Err(_), _) => tokio::time::sleep(Duration::from_millis(100)).await,
-            },
+                if late.is_err() {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            }
         }
     }
 }
@@ -519,6 +458,18 @@ mod tests {
         false
     }
 
+    /// A connection to `addr` from another process, which sends `hello` and reads until
+    /// the relay closes it: what it received.
+    async fn foreign(addr: SocketAddr) -> Option<Vec<u8>> {
+        tokio::task::spawn_blocking(move || crate::peer::foreign::connect(addr, b"hello"))
+            .await
+            .unwrap()
+    }
+
+    fn count(accepted: &Arc<std::sync::atomic::AtomicUsize>) -> usize {
+        accepted.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     #[tokio::test]
     async fn one_shot_forwards_and_counts_exactly() {
         let (server, _) = doubling_server().await;
@@ -538,114 +489,88 @@ mod tests {
             }
         );
         assert!(hop.take_failure().is_none());
-        hop.confirm().await.unwrap();
     }
 
-    /// Once the driver's connection is confirmed, nothing listens any more: a second
-    /// connection to the relay's port is refused and never reaches the server.
+    /// Once the driver's connection is in, nothing listens any more: a second
+    /// connection to the relay's port is refused and never reaches the server, from
+    /// this process or from another one.
     #[tokio::test]
-    async fn confirmed_one_shot_stops_listening() {
+    async fn one_shot_refuses_a_second_connection() {
         let (server, accepted) = doubling_server().await;
         let (hop, _) = open(server).await;
         let addr = hop.local_addr();
         let mut first = TcpStream::connect(addr).await.unwrap();
         exchange(&mut first, b'x').await;
-        hop.confirm().await.unwrap();
 
         let second = TcpStream::connect(addr).await;
-        assert!(second.is_err(), "the listener is closed once confirmed");
-        assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 1);
-        // The confirmed connection keeps being forwarded.
+        assert!(
+            second.is_err(),
+            "the listener is closed after the driver's connection"
+        );
+        assert_eq!(foreign(addr).await, None, "refused for another process too");
+        assert_eq!(count(&accepted), 1);
+        // The driver's connection still works.
         exchange(&mut first, b'y').await;
     }
 
-    /// The race: another program dials the port before the driver does. The driver's own
-    /// connection then makes two, so both are dropped, nothing is forwarded to either
-    /// and the driver is told why.
+    /// The race for the port: another program connects BEFORE the driver does, as often
+    /// as it likes. It is dropped unread, the server is not reached for it, and the
+    /// driver, which comes later, connects as if nothing had happened.
     #[tokio::test]
-    async fn a_connection_that_came_before_the_driver_is_never_forwarded() {
+    async fn a_connection_from_another_process_is_never_forwarded() {
         let (server, accepted) = doubling_server().await;
         let (hop, traffic) = open(server).await;
-        // Both are queued on the listener before the relay's task runs (the test's
-        // runtime has one thread, and these connects do not yield to it).
-        let other = std::net::TcpStream::connect(hop.local_addr()).unwrap();
-        let driver = std::net::TcpStream::connect(hop.local_addr()).unwrap();
-        for s in [&other, &driver] {
-            s.set_nonblocking(true).unwrap();
-        }
-        let mut other = TcpStream::from_std(other).unwrap();
-        let mut driver = TcpStream::from_std(driver).unwrap();
-        let _ = other.write_all(b"hello").await;
-
-        assert_eq!(read_to_close(&mut other).await, b"");
-        assert_eq!(read_to_close(&mut driver).await, b"");
-        let e = hop.take_failure().expect("the driver is told why");
-        assert_eq!(e.kind, ErrorKind::Connection);
-        assert!(e.message.contains("another local program"), "{}", e.message);
-        // The server was not even dialed.
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 0);
-        assert_eq!(traffic.totals(), Totals::default());
-    }
-
-    /// A second connection while the driver's handshake is still going on: the relay
-    /// cannot know which of the two is the driver's, so both end and the confirmation
-    /// fails.
-    #[tokio::test]
-    async fn a_second_connection_before_the_confirmation_ends_both() {
-        let (server, accepted) = doubling_server().await;
-        let (hop, _) = open(server).await;
-        let mut first = TcpStream::connect(hop.local_addr()).await.unwrap();
-        exchange(&mut first, b'x').await;
-
-        let mut second = TcpStream::connect(hop.local_addr()).await.unwrap();
-        let _ = second.write_all(b"z").await;
-        assert_eq!(read_to_close(&mut second).await, b"");
-        assert_eq!(read_to_close(&mut first).await, b"");
-        assert_eq!(
-            accepted.load(std::sync::atomic::Ordering::SeqCst),
-            1,
-            "the second connection never reached the server"
-        );
-        let e = hop.confirm().await.expect_err("the connection is gone");
-        assert!(e.message.contains("another local program"), "{}", e.message);
-    }
-
-    /// The first connection was not the driver's and is already gone (a port scan):
-    /// the driver, coming after it, is not forwarded either, and is told why.
-    #[tokio::test]
-    async fn a_connection_after_the_first_one_left_is_dropped_too() {
-        let (server, accepted) = doubling_server().await;
-        let (hop, _) = open(server).await;
         let addr = hop.local_addr();
-        drop(TcpStream::connect(addr).await.unwrap());
-        // The relay reached the server for it, then saw it close.
-        for _ in 0..200 {
-            if accepted.load(std::sync::atomic::Ordering::SeqCst) == 1 {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+        for _ in 0..3 {
+            assert_eq!(
+                foreign(addr).await,
+                Some(Vec::new()),
+                "closed without a byte"
+            );
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        // Long after it: nothing was dialed, counted or blamed on the driver.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(count(&accepted), 0, "the server was never dialed for them");
+        assert_eq!(traffic.totals(), Totals::default());
+        assert!(hop.take_failure().is_none());
+
         let mut driver = TcpStream::connect(addr).await.unwrap();
-        let _ = driver.write_all(b"x").await;
-        assert_eq!(read_to_close(&mut driver).await, b"");
-        assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 1);
-        let e = hop.confirm().await.expect_err("nothing is forwarded");
-        assert!(e.message.contains("another local program"), "{}", e.message);
+        exchange(&mut driver, b'x').await;
+        assert_eq!(count(&accepted), 1);
+        assert!(hop.take_failure().is_none());
     }
 
-    /// Until the driver has its answer nobody else can listen on the relay's port,
-    /// even after the relay dropped its connection: the driver cannot be led to
-    /// another program there.
+    /// Another program that keeps connecting while the driver dials: the driver's
+    /// connection is the one that is forwarded, every time.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_driver_gets_through_whatever_else_connects() {
+        let (server, accepted) = doubling_server().await;
+        for round in 0..5 {
+            let (hop, _) = open(server).await;
+            let addr = hop.local_addr();
+            let others: Vec<_> = (0..3).map(|_| tokio::spawn(foreign(addr))).collect();
+            // In the middle of them, at a different moment each round.
+            tokio::time::sleep(Duration::from_millis(round * 7)).await;
+            let mut driver = TcpStream::connect(addr).await.unwrap();
+            exchange(&mut driver, b'd').await;
+            for other in others {
+                // Dropped unread, or refused once the driver was in.
+                let got = other.await.unwrap();
+                assert!(got.as_ref().is_none_or(|bytes| bytes.is_empty()), "{got:?}");
+            }
+            exchange(&mut driver, b'e').await;
+            assert!(hop.take_failure().is_none());
+        }
+        assert_eq!(count(&accepted), 5, "one server connection per driver");
+    }
+
+    /// While the relay waits for its driver nobody else can listen on its port, even
+    /// with `SO_REUSEADDR` and after other programs came and went: the driver cannot be
+    /// led to another program there.
     #[tokio::test]
-    async fn the_port_stays_held_until_the_driver_is_done() {
-        // A port nothing listens on: the relay drops the connection at once.
-        let closed = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let port = closed.local_addr().unwrap().port();
-        drop(closed);
-        let traffic = Arc::new(Traffic::default());
-        let hop = OneShot::open(&route(port, &traffic)).await.unwrap();
+    async fn the_port_stays_held_until_the_driver_is_in() {
+        let (server, _) = doubling_server().await;
+        let (hop, _) = open(server).await;
         let addr = hop.local_addr();
         let reuse = || {
             let s = TcpSocket::new_v4().unwrap();
@@ -653,21 +578,14 @@ mod tests {
             s.bind(addr)
         };
         assert!(reuse().is_err(), "held while it waits for the driver");
-
-        let mut c = TcpStream::connect(addr).await.unwrap();
-        assert_eq!(read_to_close(&mut c).await, b"");
-        assert!(hop.take_failure().is_some());
-        assert!(reuse().is_err(), "still held: the driver may dial late");
-        // A late connection is closed at once instead of being left to wait.
-        let mut late = TcpStream::connect(addr).await.unwrap();
-        assert_eq!(read_to_close(&mut late).await, b"");
-
-        drop(hop);
-        assert!(stops_listening(addr).await);
+        assert_eq!(foreign(addr).await, Some(Vec::new()));
+        assert!(reuse().is_err(), "still held: the driver has not come");
+        let mut driver = TcpStream::connect(addr).await.unwrap();
+        exchange(&mut driver, b'x').await;
     }
 
-    /// A relay nobody dialed in time forwards nothing any more, and still keeps its
-    /// port from others until its driver is done.
+    /// A relay nobody of this process dialed in time forwards nothing any more, and
+    /// still keeps its port from others until its driver is done.
     #[tokio::test(start_paused = true)]
     async fn one_shot_stops_forwarding_when_nobody_connects_in_time() {
         let (server, accepted) = doubling_server().await;
@@ -680,12 +598,12 @@ mod tests {
         let mut late = TcpStream::connect(addr).await.unwrap();
         let _ = late.write_all(b"x").await;
         assert_eq!(read_to_close(&mut late).await, b"");
-        assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 0);
-        assert!(hop.confirm().await.is_err());
+        assert_eq!(count(&accepted), 0);
+        drop(hop);
         assert!(stops_listening(addr).await);
     }
 
-    /// A `OneShot` dropped before anyone dials it (the driver's future was dropped)
+    /// A `OneShot` dropped before its driver dials it (the driver's future was dropped)
     /// stops listening at once, not after the timeout.
     #[tokio::test]
     async fn dropping_a_one_shot_closes_its_listener() {
@@ -697,21 +615,18 @@ mod tests {
             stops_listening(addr).await,
             "nothing listens once the OneShot is dropped"
         );
-        assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(count(&accepted), 0);
     }
 
-    /// A `OneShot` dropped without a confirmation (the driver failed, or it never was
-    /// the driver's connection) drops what it forwarded.
+    /// Dropping the `OneShot` after its connection was accepted does not cut it.
     #[tokio::test]
-    async fn dropping_an_unconfirmed_one_shot_drops_its_connection() {
+    async fn dropping_a_one_shot_keeps_its_connection() {
         let (server, _) = doubling_server().await;
         let (hop, _) = open(server).await;
-        let addr = hop.local_addr();
-        let mut c = TcpStream::connect(addr).await.unwrap();
+        let mut c = TcpStream::connect(hop.local_addr()).await.unwrap();
         exchange(&mut c, b'a').await;
         drop(hop);
-        assert_eq!(read_to_close(&mut c).await, b"");
-        assert!(stops_listening(addr).await);
+        exchange(&mut c, b'b').await;
     }
 
     #[tokio::test]
