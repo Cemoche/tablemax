@@ -69,7 +69,7 @@ pnpm install
 pnpm dev          # tauri dev
 pnpm test         # frontend tests (vitest)
 pnpm test:rust    # starts test databases, runs cargo tests
-pnpm lint         # tsc + clippy
+pnpm lint         # tsc (src + configs) + clippy --all-targets
 ```
 
 ## Contributing
