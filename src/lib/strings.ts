@@ -1159,6 +1159,27 @@ export const strings = {
     // Task 14
     export: {},
   },
+  /** The SVG charts of metrics board widgets (features/boards/charts). */
+  charts: {
+    /** A bar chart's summary, its accessible name after the widget title. */
+    barSummary: (categories: number, series: number) =>
+      `Bar chart, ${categories.toLocaleString("en-US")} ${categories === 1 ? "category" : "categories"}, ${series} series`,
+    lineSummary: (points: number, series: number) =>
+      `Line chart, ${points.toLocaleString("en-US")} ${points === 1 ? "point" : "points"}, ${series} series`,
+    /** The chart's accessible name: the widget title (when there is one), then the summary. */
+    label: (title: string, summary: string) => (title ? `${title}: ${summary}` : summary),
+    legend: "Legend",
+    /** A missing value (NULL) in the data table. */
+    noValue: "—",
+    /** The end of a category label cut to fit under its bar. */
+    ellipsis: "…",
+    /** Thousands, millions, billions, trillions on a value axis (25K, 1.5M). */
+    compactUnits: ["K", "M", "B", "T"],
+    months: ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"],
+    /** Time axis labels: a day ("Dec 9"), a month ("Jan 2027"). */
+    dayLabel: (month: string, day: number) => `${month} ${day}`,
+    monthLabel: (month: string, year: number) => `${month} ${year}`,
+  },
   selectPrompt: "Select a connection or create a new one",
   unknownError: "Something went wrong",
 } as const;

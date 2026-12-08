@@ -4,11 +4,43 @@ import type { ThemeSetting } from "./types";
 
 const DARK_QUERY = "(prefers-color-scheme: dark)";
 
-/** `system` removes the attribute so the OS color scheme decides (see tokens.css). */
-export function applyTheme(theme: ThemeSetting) {
+/**
+ * localStorage key of the theme shown last (#53): read at the next start before anything
+ * renders, so the window never shows the OS theme while `settings_get` is on its way.
+ * A copy for the first frame only; `settings.json` stays the source of truth.
+ */
+export const THEME_KEY = "tablemax.theme";
+
+const isTheme = (v: unknown): v is ThemeSetting => v === "system" || v === "light" || v === "dark";
+
+function setThemeAttribute(theme: ThemeSetting) {
   const root = document.documentElement;
   if (theme === "system") delete root.dataset.theme;
   else root.dataset.theme = theme;
+}
+
+/**
+ * `system` removes the attribute so the OS color scheme decides (see tokens.css). The theme
+ * is also remembered for the next start (`applyRememberedTheme`).
+ */
+export function applyTheme(theme: ThemeSetting) {
+  setThemeAttribute(theme);
+  try {
+    localStorage.setItem(THEME_KEY, theme);
+  } catch {
+    // No storage (private mode, quota): the next start shows the OS theme until the load.
+  }
+}
+
+/** At startup, before the first render: the theme shown last time, if any. */
+export function applyRememberedTheme(): void {
+  let saved: string | null = null;
+  try {
+    saved = localStorage.getItem(THEME_KEY);
+  } catch {
+    return;
+  }
+  if (isTheme(saved)) setThemeAttribute(saved);
 }
 
 /**
