@@ -1,7 +1,7 @@
 import { render, screen, within } from "@testing-library/react";
 import { expect, test } from "vitest";
 import { strings } from "../../../lib/strings";
-import { MAX_VALUE_COLUMNS } from "../limits";
+import { MAX_BARS, MAX_VALUE_COLUMNS } from "../limits";
 import { BarChart } from "./BarChart";
 import type { ChartData } from "./types";
 
@@ -165,4 +165,67 @@ test("many_categories_thin_their_labels", () => {
   );
   const cut = screen.getByRole("img", { name: /^cut:/ }).querySelector('text[data-tick="x"]')!;
   expect(cut.textContent).toMatch(new RegExp(`${strings.charts.ellipsis}$`));
+});
+
+// Robustness against database data (#419 review): the chart caps and cuts what it is given.
+
+/** Text and attributes a broken number would leave in the markup. */
+const BROKEN = /NaN|Infinity|e[+-]\d+[KMBT]/;
+
+test("huge_inputs_are_capped: 200,000 points draw at most MAX_BARS bars, without throwing", () => {
+  const points = Array.from({ length: 200_000 }, (_, i) => ({ x: `c${i}`, y: (i % 50) - 10 }));
+  const second = points.map((p) => ({ ...p, y: p.y * 2 }));
+  render(
+    <BarChart
+      data={{ xKind: "category", xLabel: "k", series: [{ name: "a", points }, { name: "b", points: second }] }}
+      width={400}
+      height={240}
+      title=""
+    />,
+  );
+  expect(bars(0)).toHaveLength(MAX_BARS);
+  expect(bars(1)).toHaveLength(MAX_BARS);
+  expect(screen.getByRole("img", { name: strings.charts.barSummary(MAX_BARS, 2) })).toBeInTheDocument();
+});
+
+test("long_labels_render_fast: 1,000 labels of 200,000 characters and a 1 MB series name", () => {
+  // Warm-up: module and renderer start-up are not what this measures.
+  const { unmount } = render(<BarChart data={sales} width={400} height={240} title="" />);
+  unmount();
+  const long = "x".repeat(200_000);
+  const data: ChartData = {
+    xKind: "category",
+    xLabel: "k",
+    series: [{ name: "n".repeat(1_000_000), points: Array.from({ length: 1000 }, (_, i) => ({ x: long, y: i })) }],
+  };
+  const start = performance.now();
+  render(<BarChart data={data} width={400} height={240} title="" />);
+  expect(performance.now() - start).toBeLessThan(1000);
+  // Cut before drawing: the legend, its tooltip and the axis labels stay short.
+  const legend = screen.getByRole("list", { name: strings.charts.legend });
+  expect(legend.outerHTML.length).toBeLessThan(2000);
+  for (const t of chart().querySelectorAll("text")) expect(t.textContent!.length).toBeLessThanOrEqual(201);
+});
+
+test("extreme_values_draw_no_nan: huge and tiny finite values keep every attribute and label finite", () => {
+  for (const ys of [
+    [1e308, -1e308],
+    [Number.MAX_VALUE],
+    [-Number.MAX_VALUE, Number.MAX_VALUE],
+    [5e-324],
+    [5e-324, 1e-310],
+    [1e300, 1],
+  ]) {
+    const { container, unmount } = render(
+      <BarChart
+        data={{ xKind: "category", xLabel: "k", series: [{ name: "n", points: ys.map((y, i) => ({ x: `c${i}`, y })) }] }}
+        width={400}
+        height={240}
+        title=""
+      />,
+    );
+    expect(container.innerHTML, String(ys)).not.toMatch(BROKEN);
+    expect(container.querySelectorAll("rect[data-series]"), String(ys)).toHaveLength(ys.length);
+    unmount();
+  }
 });

@@ -16,19 +16,19 @@ export interface ChartRow {
 export function chartRows(data: ChartData): { rows: ChartRow[]; index: number[][] } {
   const n = data.series.length;
   const rows: ChartRow[] = [];
-  const byKey = new Map<string, number>();
+  // The rows of each X by rank, keyed by the value itself (no key string built per point).
+  const byX = new Map<string | number, number[]>();
   const index: number[][] = data.series.map(() => []);
   data.series.forEach((s, si) => {
-    const seen = new Map<string, number>();
+    const seen = new Map<string | number, number>();
     s.points.forEach((p, j) => {
-      const base = `${typeof p.x}:${String(p.x)}`;
-      const rank = seen.get(base) ?? 0;
-      seen.set(base, rank + 1);
-      const key = `${base}#${rank}`;
-      let row = byKey.get(key);
+      const rank = seen.get(p.x) ?? 0;
+      seen.set(p.x, rank + 1);
+      let ranks = byX.get(p.x);
+      if (!ranks) byX.set(p.x, (ranks = []));
+      let row = ranks[rank];
       if (row === undefined) {
-        row = rows.length;
-        byKey.set(key, row);
+        row = ranks[rank] = rows.length;
         rows.push({ x: p.x, ys: new Array<number | null | undefined>(n).fill(undefined) });
       }
       rows[row].ys[si] = p.y;

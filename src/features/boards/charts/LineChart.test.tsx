@@ -1,6 +1,7 @@
 import { render, screen, within } from "@testing-library/react";
 import { expect, test } from "vitest";
 import { strings } from "../../../lib/strings";
+import { MAX_WIDGET_ROWS } from "../limits";
 import { LineChart } from "./LineChart";
 import type { ChartData, ChartSeries } from "./types";
 
@@ -112,4 +113,50 @@ test("category_axis_places_points_in_order", () => {
   const xs = markers(0).map((m) => Number(m.getAttribute("data-x")));
   expect(xs[0]).toBeLessThan(xs[1]);
   expect(xs[1]).toBeLessThan(xs[2]);
+});
+
+// Robustness against database data (#419 review): the chart caps and cuts what it is given.
+
+const BROKEN = /NaN|Infinity|e[+-]\d+[KMBT]/;
+
+test("huge_series_render_capped: 200,000 points draw the first MAX_WIDGET_ROWS, without throwing", () => {
+  const ys = Array.from({ length: 200_000 }, (_, i) => i % 100);
+  render(<LineChart data={{ xKind: "number", xLabel: "n", series: [series("a", ys), series("b", ys)] }} width={400} height={240} title="" />);
+  expect(screen.getByRole("img", { name: strings.charts.lineSummary(MAX_WIDGET_ROWS, 2) })).toBeInTheDocument();
+  for (const p of paths()) expect(p.getAttribute("d")!.match(/[ML]/g)).toHaveLength(MAX_WIDGET_ROWS);
+  const times = Array.from({ length: 200_000 }, (_, i) => i);
+  render(<LineChart data={{ xKind: "time", xLabel: "t", series: [series("c", times, (i) => i * 1000)] }} width={400} height={240} title="t" />);
+  expect(screen.getByRole("img", { name: strings.charts.label("t", strings.charts.lineSummary(MAX_WIDGET_ROWS, 1)) })).toBeInTheDocument();
+});
+
+test("long_labels_render_fast: 1,000 category labels of 200,000 characters and a 1 MB series name", () => {
+  const { unmount } = render(<LineChart data={{ xKind: "number", xLabel: "n", series: [series("a", [1, 2])] }} width={400} height={240} title="" />);
+  unmount();
+  const long = "x".repeat(200_000);
+  const data: ChartData = {
+    xKind: "category",
+    xLabel: "k",
+    series: [series("n".repeat(1_000_000), Array.from({ length: 1000 }, (_, i) => i), () => long)],
+  };
+  const start = performance.now();
+  render(<LineChart data={data} width={400} height={240} title="" />);
+  expect(performance.now() - start).toBeLessThan(1000);
+  expect(screen.getByRole("list", { name: strings.charts.legend }).outerHTML.length).toBeLessThan(2000);
+  for (const t of chart().querySelectorAll("text")) expect(t.textContent!.length).toBeLessThanOrEqual(201);
+});
+
+test("extreme_values_draw_no_nan: huge and tiny finite values on either axis keep everything finite", () => {
+  const cases: ChartData[] = [
+    { xKind: "number", xLabel: "n", series: [series("a", [1e308, -1e308, Number.MAX_VALUE])] },
+    { xKind: "number", xLabel: "n", series: [series("a", [5e-324, 1e-310, 5e-324])] },
+    { xKind: "number", xLabel: "n", series: [series("a", [1, 2, 3], (i) => [-1e308, 0, 1e308][i])] },
+    { xKind: "number", xLabel: "n", series: [series("a", [1, 2], (i) => [5e-324, 1e-310][i])] },
+    { xKind: "time", xLabel: "t", series: [series("a", [1, 2, 3], (i) => [-Number.MAX_VALUE, 0, Number.MAX_VALUE][i])] },
+    { xKind: "time", xLabel: "t", series: [series("a", [1, 2], (i) => [0, 8.64e15 + 1][i])] },
+  ];
+  for (const data of cases) {
+    const { container, unmount } = render(<LineChart data={data} width={400} height={240} title="" />);
+    expect(container.innerHTML, JSON.stringify(data.series[0].points)).not.toMatch(BROKEN);
+    unmount();
+  }
 });

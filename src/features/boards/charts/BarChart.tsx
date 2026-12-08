@@ -1,5 +1,6 @@
 import { strings } from "../../../lib/strings";
-import { categoryLabels, Legend, legendHeight, MAX_SERIES, SERIES_FILL, textWidth } from "./parts";
+import { MAX_BARS } from "../limits";
+import { boundSeries, categoryLabels, extent, Legend, legendHeight, SERIES_FILL, textWidth } from "./parts";
 import { chartRows } from "./rows";
 import { bandScale, formatTick, linearScale } from "./scale";
 import type { ChartProps } from "./types";
@@ -13,23 +14,23 @@ const isNumber = (v: number | null | undefined): v is number => typeof v === "nu
 
 /**
  * Grouped bars, one group per category and one bar per series in each, from the zero line
- * (always on the axis; negative values hang below it). An image for assistive technology,
- * named by its summary, followed by the legend; the data table is `ChartTable`.
+ * (always on the axis; negative values hang below it), `MAX_BARS` groups at most. An image
+ * for assistive technology, named by its summary, followed by the legend; the data table is
+ * `ChartTable`.
  */
 export function BarChart({ data, width, height, title }: ChartProps) {
-  const series = data.series.slice(0, MAX_SERIES);
-  const { rows, index } = chartRows({ ...data, series });
+  // The first MAX_BARS categories (MAX_BARS points per series, then MAX_BARS groups).
+  const series = boundSeries(data.series, MAX_BARS);
+  const { rows: allRows, index } = chartRows({ ...data, series });
+  const rows = allRows.slice(0, MAX_BARS);
   const names = series.map((s) => s.name);
   const legend = legendHeight(names, "bar", width);
   const svgHeight = Math.max(0, height - legend);
 
-  const values = rows.flatMap((r) => r.ys).filter(isNumber);
   const bottom = Math.max(TOP + 1, svgHeight - AXIS_H);
-  const y = linearScale(values.length ? [Math.min(...values), Math.max(...values)] : [0, 0], [bottom, TOP], {
-    includeZero: true,
-  });
+  const y = linearScale(extent(rows.flatMap((r) => r.ys)), [bottom, TOP], { includeZero: true });
   const yLabels = y.ticks.map(formatTick);
-  const left = Math.max(...yLabels.map(textWidth)) + 10;
+  const left = yLabels.reduce((w, l) => Math.max(w, textWidth(l)), 0) + 10;
   const right = Math.max(left + 1, width - RIGHT);
   const labels = rows.map((r) => String(r.x));
   const band = bandScale(labels, [left, right]);
@@ -76,7 +77,7 @@ export function BarChart({ data, width, height, title }: ChartProps) {
         ))}
         {series.map((s, si) =>
           s.points.map((p, j) => {
-            if (!isNumber(p.y)) return null;
+            if (!isNumber(p.y) || index[si][j] >= MAX_BARS) return null;
             const top = y.map(p.y);
             return (
               <rect

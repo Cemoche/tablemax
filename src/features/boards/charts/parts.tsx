@@ -2,6 +2,7 @@
 import { strings } from "../../../lib/strings";
 import { tipIfCut } from "../../../lib/tooltip";
 import type { BandScale } from "./scale";
+import type { ChartSeries } from "./types";
 
 /** One colour token per series, written in full so that Tailwind finds the class names. */
 export const SERIES_FILL = ["fill-chart-1", "fill-chart-2", "fill-chart-3", "fill-chart-4", "fill-chart-5", "fill-chart-6"];
@@ -29,14 +30,53 @@ export const CHAR_PX = 6.5;
 /** Space kept between two axis labels. */
 const LABEL_GAP = 6;
 const LEGEND_LINE = 16;
+/**
+ * Characters kept of a label or series name before anything measures or draws it: a chart
+ * never shows more, and a huge database value must not cost time (#419 review).
+ */
+export const MAX_LABEL_CHARS = 200;
 
-export const textWidth = (text: string) => Array.from(text).length * CHAR_PX;
+/** `text` cut to `MAX_LABEL_CHARS`, with an ellipsis when cut (never inside a surrogate pair). */
+export function clipText(text: string): string {
+  if (text.length <= MAX_LABEL_CHARS) return text;
+  const cut = text.slice(0, MAX_LABEL_CHARS);
+  return (/[\uD800-\uDBFF]$/.test(cut) ? cut.slice(0, -1) : cut) + strings.charts.ellipsis;
+}
+
+/**
+ * The series a chart draws: the first `MAX_SERIES`, their first `maxPoints` points, names and
+ * category labels cut by `clipText`. The charts are fed database data: they bound it
+ * themselves.
+ */
+export function boundSeries(series: ChartSeries[], maxPoints: number): ChartSeries[] {
+  return series.slice(0, MAX_SERIES).map((s) => ({
+    name: clipText(s.name),
+    points: s.points.slice(0, maxPoints).map((p) => (typeof p.x === "string" ? { x: clipText(p.x), y: p.y } : p)),
+  }));
+}
+
+/** Smallest and largest finite number of `values` ([0, 0] when none), without spreading them. */
+export function extent(values: Iterable<unknown>): [number, number] {
+  let lo = Infinity;
+  let hi = -Infinity;
+  for (const v of values) {
+    if (typeof v !== "number" || !Number.isFinite(v)) continue;
+    if (v < lo) lo = v;
+    if (v > hi) hi = v;
+  }
+  return lo <= hi ? [lo, hi] : [0, 0];
+}
+
+/** Estimated width of `text` (cut by `clipText` first: this counts UTF-16 units). */
+export const textWidth = (text: string) => text.length * CHAR_PX;
 
 /** `text` shortened with an ellipsis to fit `px` ("" when not even two characters fit). */
 export function fitLabel(text: string, px: number): string {
   if (textWidth(text) <= px) return text;
   const chars = Math.floor(px / CHAR_PX);
-  return chars < 2 ? "" : Array.from(text).slice(0, chars - 1).join("") + strings.charts.ellipsis;
+  if (chars < 2) return "";
+  const cut = text.slice(0, chars - 1);
+  return (/[\uD800-\uDBFF]$/.test(cut) ? cut.slice(0, -1) : cut) + strings.charts.ellipsis;
 }
 
 /**
@@ -49,7 +89,8 @@ export function categoryLabels(
   right: number,
 ): { i: number; x: number; anchor: "middle" | "start"; text: string }[] {
   if (!labels.length || band.step <= 0) return [];
-  const widest = Math.min(120, Math.max(...labels.map(textWidth)));
+  let widest = 0;
+  for (const l of labels) widest = Math.max(widest, Math.min(120, textWidth(l)));
   const every = Math.max(1, Math.ceil((widest + LABEL_GAP) / band.step));
   const out: { i: number; x: number; anchor: "middle" | "start"; text: string }[] = [];
   for (let i = 0; i < labels.length; i += every) {

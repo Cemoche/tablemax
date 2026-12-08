@@ -183,3 +183,45 @@ test("tick_labels_are_short", () => {
   expect(formatTick(0.1 + 0.2)).toBe("0.3");
   expect(formatTick(1e-7)).toBe("1e-7");
 });
+
+test("extreme_values_stay_finite: huge and tiny finite domains give finite ticks, positions and labels", () => {
+  const ok = (v: number) => Number.isFinite(v);
+  for (const domain of [
+    [-1e308, 1e308],
+    [Number.MAX_VALUE, Number.MAX_VALUE],
+    [-Number.MAX_VALUE, Number.MAX_VALUE],
+    [5e-324, 5e-324],
+    [5e-324, 1e-310],
+    [-1e-310, 5e-324],
+    [1, 1e300],
+  ] as [number, number][]) {
+    for (const includeZero of [false, true]) {
+      const s = linearScale(domain, [200, 0], { includeZero });
+      const name = `${domain} ${includeZero}`;
+      expect(s.ticks.length, name).toBeGreaterThanOrEqual(2);
+      expect(s.ticks.every(ok), name).toBe(true);
+      for (const v of [...s.ticks, ...domain, 0]) {
+        expect(ok(s.map(v)), `${name} map(${v})`).toBe(true);
+      }
+      for (const label of s.ticks.map(formatTick)) expect(label, name).not.toMatch(/NaN|Infinity|e[+-]\d+[KMBT]/);
+      // Ticks stay distinct and ordered.
+      for (let i = 1; i < s.ticks.length; i++) expect(s.ticks[i], name).toBeGreaterThan(s.ticks[i - 1]);
+    }
+  }
+  expect(formatTick(1e300)).toBe("1e+300");
+  expect(formatTick(-2.5e20)).toBe("-2.5e+20");
+  for (const domain of [
+    [-Number.MAX_VALUE, Number.MAX_VALUE],
+    [0, 8.64e15 + 1],
+    [-8.64e15 - 1, 0],
+  ] as [number, number][]) {
+    const t = timeScale(domain, [0, 600]);
+    expect(t.ticks.length, String(domain)).toBeGreaterThanOrEqual(1);
+    for (const tick of t.ticks) {
+      expect(ok(t.map(tick.at)), String(domain)).toBe(true);
+      expect(tick.label, String(domain)).not.toMatch(/NaN|Infinity/);
+    }
+    for (const v of domain) expect(ok(t.map(v)), `${domain} map(${v})`).toBe(true);
+  }
+  expect(formatTime(Number.MAX_VALUE)).not.toMatch(/NaN|Infinity/);
+});

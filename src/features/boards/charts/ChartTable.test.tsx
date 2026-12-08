@@ -1,6 +1,8 @@
 import { render, screen, within } from "@testing-library/react";
 import { expect, test } from "vitest";
 import { strings } from "../../../lib/strings";
+import { TIP_ATTR, TIP_OVERFLOW_ATTR } from "../../../lib/tooltip";
+import { MAX_WIDGET_ROWS } from "../limits";
 import { ChartTable } from "./ChartTable";
 import type { ChartData } from "./types";
 
@@ -70,4 +72,24 @@ test("time_and_number_rows_follow_the_axis", () => {
   render(<ChartTable data={numbered} caption="Sizes" />);
   const sized = within(screen.getByRole("table", { name: "Sizes" })).getAllByRole("row").slice(1);
   expect(sized.map((r) => within(r).getByRole("rowheader").textContent)).toEqual(["2.5", "10,000"]);
+});
+
+test("long_cells_are_cut_with_a_tooltip_and_rows_capped", () => {
+  const long = "a very long region name ".repeat(20);
+  const data: ChartData = {
+    xKind: "category",
+    xLabel: long,
+    series: [{ name: long, points: Array.from({ length: 5000 }, (_, i) => ({ x: i === 0 ? long : `r${i}`, y: i })) }],
+  };
+  render(<ChartTable data={data} caption="Big" />);
+  const table = screen.getByRole("table", { name: "Big" });
+  const rows = within(table).getAllByRole("row").slice(1);
+  expect(rows).toHaveLength(MAX_WIDGET_ROWS);
+  // The full text stays in the table, cut on screen, whole in the tooltip.
+  for (const cell of [...within(table).getAllByRole("columnheader"), within(rows[0]).getByRole("rowheader")]) {
+    expect(cell.textContent).toBe(long);
+    const text = cell.querySelector(`[${TIP_OVERFLOW_ATTR}]`)!;
+    expect(text).toHaveClass("truncate");
+    expect(text.getAttribute(TIP_ATTR)).toBe(long);
+  }
 });

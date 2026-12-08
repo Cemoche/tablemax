@@ -1,13 +1,15 @@
 import { strings } from "../../../lib/strings";
+import { MAX_WIDGET_ROWS } from "../limits";
 import {
+  boundSeries,
   categoryLabels,
   DASHES,
+  extent,
   Legend,
   legendHeight,
   Marker,
   MARKERS,
   MAX_MARKED_POINTS,
-  MAX_SERIES,
   SERIES_STROKE,
   textWidth,
 } from "./parts";
@@ -22,7 +24,6 @@ const RIGHT = 12;
 const isNumber = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
 /** Path coordinates to a hundredth of a pixel: a shorter `d`, the same drawing. */
 const round = (v: number) => Math.round(v * 100) / 100;
-const span = (xs: number[]): [number, number] => (xs.length ? [Math.min(...xs), Math.max(...xs)] : [0, 0]);
 
 interface XAxis {
   /** Pixel of a row (`null`: that X cannot be placed). */
@@ -37,16 +38,18 @@ interface XAxis {
  * by the legend; the data table is `ChartTable`.
  */
 export function LineChart({ data, width, height, title }: ChartProps) {
-  const series = data.series.slice(0, MAX_SERIES);
+  // The first MAX_WIDGET_ROWS points of each series: a widget result has no more rows, and
+  // "Time of refresh" keeps MAX_SAMPLES (fewer).
+  const series = boundSeries(data.series, MAX_WIDGET_ROWS);
   const { rows, index } = chartRows({ ...data, series });
   const names = series.map((s) => s.name);
   const legend = legendHeight(names, "line", width);
   const svgHeight = Math.max(0, height - legend);
 
   const bottom = Math.max(TOP + 1, svgHeight - AXIS_H);
-  const y = linearScale(span(rows.flatMap((r) => r.ys).filter(isNumber)), [bottom, TOP]);
+  const y = linearScale(extent(rows.flatMap((r) => r.ys)), [bottom, TOP]);
   const yLabels = y.ticks.map(formatTick);
-  const left = Math.max(...yLabels.map(textWidth)) + 10;
+  const left = yLabels.reduce((w, l) => Math.max(w, textWidth(l)), 0) + 10;
   const right = Math.max(left + 1, width - RIGHT);
   const x = xAxis(data.xKind, rows.map((r) => r.x), [left, right], width);
 
@@ -147,15 +150,14 @@ function xAxis(kind: ChartProps["data"]["xKind"], xs: (string | number)[], range
       labels: categoryLabels(labels, band, width).map((l) => ({ key: l.i, ...l })),
     };
   }
-  const numbers = xs.filter(isNumber);
   let map: (v: number) => number;
   let ticks: { at: number; text: string }[];
   if (kind === "time") {
-    const s = timeScale(span(numbers), range);
+    const s = timeScale(extent(xs), range);
     map = s.map;
     ticks = s.ticks.map((t) => ({ at: t.at, text: t.label }));
   } else {
-    const s = linearScale(span(numbers), range, { spacing: 70 });
+    const s = linearScale(extent(xs), range, { spacing: 70 });
     map = s.map;
     ticks = s.ticks.map((v) => ({ at: v, text: formatTick(v) }));
   }

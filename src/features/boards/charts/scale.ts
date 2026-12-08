@@ -42,16 +42,28 @@ const tickCount = (range: [number, number], spacing: number) =>
   clamp(Math.round(Math.abs(range[1] - range[0]) / spacing), 2, 10);
 
 /**
+ * Largest magnitude a value axis spans: room for the round bounds and steps around it
+ * without overflow. Beyond it (up to Number.MAX_VALUE) a value is drawn at the edge.
+ */
+const VALUE_LIMIT = 1e300;
+/** Smallest raw step: 10^-300, so that 10^-e stays finite. */
+const MIN_STEP = 1e-300;
+const MAX_LINEAR_TICKS = 100;
+const boundValue = (v: number) => Math.min(VALUE_LIMIT, Math.max(-VALUE_LIMIT, v));
+
+/**
  * Linear scale with "nice" ticks: the domain grows to the round values around it, so the
  * outer ticks are the ends of the range. `includeZero` (bars) puts 0 on the axis; a domain
- * of one value is widened around it.
+ * of one value is widened around it. Any finite input gives finite ticks and positions:
+ * magnitudes beyond 1e300 are drawn at the edge, a span under 1e-300 is drawn around 0.
  */
 export function linearScale(
   domain: [number, number],
   range: [number, number],
   opts: { includeZero?: boolean; spacing?: number } = {},
 ): LinearScale {
-  let [lo, hi] = Number.isFinite(domain[0]) && Number.isFinite(domain[1]) ? domain : [0, 0];
+  let [lo, hi] =
+    Number.isFinite(domain[0]) && Number.isFinite(domain[1]) ? [boundValue(domain[0]), boundValue(domain[1])] : [0, 0];
   if (lo > hi) [lo, hi] = [hi, lo];
   if (opts.includeZero) {
     lo = Math.min(lo, 0);
@@ -59,7 +71,10 @@ export function linearScale(
   }
   // One value (with includeZero, only 0 itself): a span around it.
   if (lo === hi) [lo, hi] = lo === 0 ? (opts.includeZero ? [0, 1] : [-1, 1]) : [lo - Math.abs(lo) / 10, hi + Math.abs(lo) / 10];
-  const raw = (hi - lo) / tickCount(range, opts.spacing ?? 40);
+  const count = tickCount(range, opts.spacing ?? 40);
+  // Subnormal spans (5e-324…): no power of ten that small, draw them around 0.
+  if (!((hi - lo) / count >= MIN_STEP)) [lo, hi] = [lo < 0 || !opts.includeZero ? -1 : 0, hi > 0 || !opts.includeZero ? 1 : 0];
+  const raw = (hi - lo) / count;
   // 1, 2 or 5 × 10^e, the closest to the raw step (geometric midpoints).
   let e = Math.floor(Math.log10(raw));
   const err = raw / 10 ** e;
@@ -70,11 +85,13 @@ export function linearScale(
   const step = value(1);
   const k0 = Math.floor(lo / step + 1e-9);
   const k1 = Math.ceil(hi / step - 1e-9);
-  const ticks: number[] = [];
-  for (let k = k0; k <= k1; k++) ticks.push(value(k) || 0);
+  let ticks: number[] = [];
+  if (k1 - k0 <= MAX_LINEAR_TICKS) for (let k = k0; k <= k1; k++) ticks.push(value(k) || 0);
+  // Safety net (precision lost at extreme magnitudes): the domain's ends as the only ticks.
+  if (ticks.length < 2 || ticks.some((t, i) => !Number.isFinite(t) || (i > 0 && t <= ticks[i - 1]))) ticks = [lo, hi];
   const [d0, d1] = [ticks[0], ticks[ticks.length - 1]];
   const [r0, r1] = range;
-  return { map: (v) => r0 + ((v - d0) / (d1 - d0)) * (r1 - r0), ticks };
+  return { map: (v) => r0 + ((boundValue(v) - d0) / (d1 - d0)) * (r1 - r0), ticks };
 }
 
 /** Tick steps of a time axis up to a week, in ms (months and years follow). */
@@ -105,6 +122,15 @@ const MONTH_STEPS = [1, 2, 3, 6];
 const MONTH = 30.44 * DAY;
 const YEAR = 365.25 * DAY;
 const MAX_TICKS = 50;
+/** The range of a JavaScript Date (±100,000,000 days): a time beyond it is drawn at the edge. */
+const TIME_LIMIT = 8.64e15;
+const boundTime = (ms: number) => Math.min(TIME_LIMIT, Math.max(-TIME_LIMIT, ms));
+/** 1 <month> <year> 00:00 UTC; unlike Date.UTC, years 0 to 99 stay themselves. */
+function utcMonth(year: number, month: number): number {
+  const d = new Date(0);
+  d.setUTCFullYear(year, month, 1);
+  return d.getTime();
+}
 
 const pad2 = (n: number) => String(n).padStart(2, "0");
 const month = (d: Date) => strings.charts.months[d.getUTCMonth()];
@@ -117,9 +143,9 @@ const dayLabel = (d: Date) => strings.charts.dayLabel(month(d), d.getUTCDate());
  * in the middle of one minute.
  */
 export function timeScale(domain: [number, number], range: [number, number], opts: { spacing?: number } = {}): TimeScale {
-  let [lo, hi] = Number.isFinite(domain[0]) && Number.isFinite(domain[1]) ? domain : [0, 0];
+  let [lo, hi] = Number.isFinite(domain[0]) && Number.isFinite(domain[1]) ? domain.map(boundTime) : [0, 0];
   if (lo > hi) [lo, hi] = [hi, lo];
-  if (lo === hi) [lo, hi] = [lo - 30 * SECOND, hi + 30 * SECOND];
+  if (lo === hi) [lo, hi] = [boundTime(lo - 30 * SECOND), boundTime(hi + 30 * SECOND)];
   const count = tickCount(range, opts.spacing ?? 90);
   const span = hi - lo;
   const ticks: TimeTick[] = [];
@@ -142,8 +168,8 @@ export function timeScale(domain: [number, number], range: [number, number], opt
       // Months whose index is a multiple of the step: Jan, Mar, May… for two.
       let y = start.getUTCFullYear();
       let mo = Math.ceil(start.getUTCMonth() / months) * months;
-      if (Date.UTC(y, mo, 1) < lo) mo += months;
-      for (let at = Date.UTC(y, mo, 1); at <= hi && ticks.length < MAX_TICKS; at = Date.UTC(y, mo, 1)) {
+      if (utcMonth(y, mo) < lo) mo += months;
+      for (let at = utcMonth(y, mo); at <= hi && ticks.length < MAX_TICKS; at = utcMonth(y, mo)) {
         const d = new Date(at);
         ticks.push({ at, label: strings.charts.monthLabel(month(d), d.getUTCFullYear()) });
         mo += months;
@@ -151,17 +177,17 @@ export function timeScale(domain: [number, number], range: [number, number], opt
       }
     } else {
       const years = linearScale([lo / YEAR, hi / YEAR], [0, count * 40]).ticks;
-      const n = Math.max(1, years[1] - years[0]);
+      const n = Math.max(1, Math.round(years[1] - years[0]));
       for (let y = Math.ceil(start.getUTCFullYear() / n) * n; ticks.length < MAX_TICKS; y += n) {
-        const at = Date.UTC(y, 0, 1);
+        const at = utcMonth(y, 0);
         if (at < lo) continue;
-        if (at > hi) break;
+        if (!(at <= hi)) break; // also past the Date range (NaN)
         ticks.push({ at, label: String(y) });
       }
     }
   }
   const [r0, r1] = range;
-  return { map: (ms) => r0 + ((ms - lo) / (hi - lo)) * (r1 - r0), ticks };
+  return { map: (ms) => r0 + ((boundTime(ms) - lo) / (hi - lo)) * (r1 - r0), ticks };
 }
 
 /** Bands for categories, side by side with a gap of a fifth of a band between them. */
@@ -182,21 +208,22 @@ export function groupDigits(digits: string): string {
 
 /** A value-axis label: short ("1,500", "25K", "1.5M", "0.25", "1e-7"). */
 export function formatTick(v: number): string {
-  if (!Number.isFinite(v)) return String(v);
+  if (!Number.isFinite(v)) return "";
   if (v === 0) return "0";
   const abs = Math.abs(v);
+  // Beyond trillions, or under 1e-4: scientific notation.
+  if (abs >= 1e15 || abs < 1e-4) return Number(v.toPrecision(3)).toExponential();
   if (abs >= 1e4) {
     const units = strings.charts.compactUnits;
     const i = Math.min(units.length, Math.floor(Math.log10(abs) / 3));
     return `${groupDigits(String(Number((v / 1000 ** i).toPrecision(6))))}${units[i - 1]}`;
   }
-  if (abs < 1e-4) return Number(v.toPrecision(3)).toExponential();
   return groupDigits(String(Number(v.toPrecision(12))));
 }
 
 /** A time in full, for the data table: "2026-12-08 14:00:00" (".250" when it has ms), in UTC. */
 export function formatTime(ms: number): string {
-  if (!Number.isFinite(ms)) return String(ms);
+  if (!(Math.abs(ms) <= TIME_LIMIT)) return String(ms);
   const d = new Date(ms);
   const date = `${d.getUTCFullYear()}-${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())}`;
   const time = `${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}:${pad2(d.getUTCSeconds())}`;
