@@ -196,9 +196,10 @@ mod tests {
             Ok(()) => {
                 let back = s.get(&k);
                 s.delete(&k).unwrap();
-                // 4,096 characters are 8,192 bytes in UTF-16: over the Windows limit.
-                assert!(!cfg!(windows), "the Credential Manager stored 8,192 bytes");
                 assert_eq!(back.unwrap().as_deref(), Some(value.as_str()));
+                // 4,096 characters are 8,192 bytes in UTF-16: over the Windows limit.
+                #[cfg(windows)]
+                panic!("the Credential Manager stored 8,192 bytes");
             }
             Err(e) => {
                 assert_eq!(e.kind, ErrorKind::Secret);
