@@ -976,7 +976,7 @@ test("message_sql: a very long statement is shown cut, never the whole text (#15
   expect(shown).toBe(strings.query.sqlCut(long.slice(0, shown.length - 1)));
 });
 
-test("message_error_mark: an error while Data is shown marks the Message tab, until Message is shown (#156)", async () => {
+test("message_error_mark: an error while Data is shown marks the Message tab, until Message has been shown (#156)", async () => {
   await setup("select 1; select boom");
   await runAll();
   await waitFor(() => expect(ipc.sqlExecute).toHaveBeenCalled());
@@ -996,9 +996,10 @@ test("message_error_mark: an error while Data is shown marks the Message tab, un
   await userEvent.click(message());
   expect(message()).toHaveAccessibleName(strings.query.messageTab);
   expect(message().querySelector("svg")).toBeNull();
-  // Back on Data: the mark again (the error is still there).
+  // Back on Data: the error has been seen, no mark again.
   await userEvent.click(screen.getByRole("tab", { name: strings.query.dataTab }));
-  expect(message()).toHaveAccessibleName(strings.query.messageTabError);
+  expect(message()).toHaveAccessibleName(strings.query.messageTab);
+  expect(message().querySelector("svg")).toBeNull();
 });
 
 describe("row details of the results (#115)", () => {

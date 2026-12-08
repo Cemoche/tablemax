@@ -81,6 +81,8 @@ export function ResultsPanel({ run, onShownRow, onToggleDetails, focusRequest, d
   const [chosen, setChosen] = useState<{ run: number; view: View } | null>(null);
   /** The row selected in the grid, for the result set it was selected in. */
   const [pick, setPick] = useState<ShownRow | null>(null);
+  /** The run whose error Message has shown: its mark on the Message tab is gone for good (#156). */
+  const [errorSeen, setErrorSeen] = useState<number | null>(null);
   const runShortcut = useEffectiveShortcut("editor.run");
   const uid = useId();
 
@@ -94,6 +96,7 @@ export function ResultsPanel({ run, onShownRow, onToggleDetails, focusRequest, d
   // the Message view): a row picked before is forgotten as soon as another set is on screen.
   if (pick !== null && pick.data !== shownData) setPick(null);
   const shownRow = pick && pick.data === shownData ? pick.row : null;
+  if (run?.error && view === "message" && errorSeen !== run.id) setErrorSeen(run.id);
   const onShownRowRef = useRef(onShownRow);
   onShownRowRef.current = onShownRow;
   useEffect(() => {
@@ -109,7 +112,7 @@ export function ResultsPanel({ run, onShownRow, onToggleDetails, focusRequest, d
   ];
   const ordered = [...run.results].sort((a, b) => a.index - b.index);
   // An error the Data view hides: the Message tab carries a mark until it is shown (#156).
-  const errorHidden = view === "data" && run.error !== null;
+  const errorHidden = view === "data" && run.error !== null && errorSeen !== run.id;
   const failedAt = run.error?.index ?? null;
 
   return (
