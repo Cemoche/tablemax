@@ -402,6 +402,8 @@ export const strings = {
       offset: "Offset",
       limit: "Limit",
       go: "Go",
+      /** Back to the page size setting (a limit typed here lasts for the tab). */
+      resetLimit: (setting: number) => `Reset limit to ${setting.toLocaleString("en-US")}`,
       offsetInvalid: "Offset: a whole number, 0 or more",
       limitInvalid: (min: number, max: number) =>
         `Limit: a whole number from ${min} to ${max.toLocaleString("en-US")}`,

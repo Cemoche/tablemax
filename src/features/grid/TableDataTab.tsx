@@ -573,6 +573,8 @@ function TableDataView({
                   offset: t.offset,
                   limit: t.pageSize,
                   onGo: t.goTo,
+                  setting: pageSizeSetting,
+                  onReset: t.ownLimit ? t.resetLimit : undefined,
                 },
               }
             : null

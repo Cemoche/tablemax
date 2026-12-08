@@ -1942,6 +1942,34 @@ test("page_popover_offset_limit: Go loads that offset and limit; the grid's Ctrl
   );
 });
 
+test("back_to_setting: the page popover's Reset limit gives the tab the page size setting again", async () => {
+  vi.mocked(ipc.tablePage).mockResolvedValue(page(100));
+  vi.mocked(ipc.tableCount).mockResolvedValue({ t: "exact", v: 900 });
+  useSettings.setState({ settings: { ...DEFAULT_SETTINGS, pageSize: 200 } });
+  render(<TableDataTab workspaceId="w1" tabId="t1" object={obj} dialect="postgres" />);
+  await waitFor(() => expect(ipc.tablePage).toHaveBeenLastCalledWith("w1", expect.objectContaining({ limit: 200 })));
+  const p = strings.grid.pagePopover;
+  await userEvent.click(screen.getByRole("button", { name: strings.grid.pageSettings }));
+  // The tab follows the setting: nothing to reset.
+  expect(screen.queryByRole("button", { name: p.resetLimit(200) })).toBeNull();
+  await userEvent.clear(screen.getByRole("textbox", { name: p.limit }));
+  await userEvent.type(screen.getByRole("textbox", { name: p.limit }), "100{Enter}");
+  await waitFor(() => expect(ipc.tablePage).toHaveBeenLastCalledWith("w1", expect.objectContaining({ limit: 100 })));
+  await userEvent.click(screen.getByRole("button", { name: strings.grid.pageSettings }));
+  await userEvent.clear(screen.getByRole("textbox", { name: p.offset }));
+  await userEvent.type(screen.getByRole("textbox", { name: p.offset }), "50");
+  await userEvent.click(screen.getByRole("button", { name: p.resetLimit(200) }));
+  await waitFor(() =>
+    expect(ipc.tablePage).toHaveBeenLastCalledWith("w1", expect.objectContaining({ offset: 50, limit: 200 })),
+  );
+  expect(useGridViews.getState().getView("t1").limit).toBeUndefined();
+  // Back on the setting: a new setting is followed again.
+  act(() => useSettings.setState({ settings: { ...DEFAULT_SETTINGS, pageSize: 400 } }));
+  await waitFor(() =>
+    expect(ipc.tablePage).toHaveBeenLastCalledWith("w1", expect.objectContaining({ offset: 0, limit: 400 })),
+  );
+});
+
 test("with the panel on, it is there while the page loads and after a failed load (empty)", async () => {
   vi.mocked(ipc.tablePage)
     .mockImplementationOnce(() => new Promise<ResultSet>(() => {}))
