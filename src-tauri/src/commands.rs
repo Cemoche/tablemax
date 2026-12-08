@@ -296,6 +296,22 @@ pub async fn filters_preview_sql(
         .await
 }
 
+/// The query bar's filter with "the field at `path` equals `value`" added (`value` in
+/// Extended JSON): "Filter by this value" of a document collection. Nothing is run.
+/// Parsed off the async runtime: a value can be a large part of a document.
+#[tauri::command]
+pub async fn documents_filter_with(
+    filter: String,
+    path: Vec<String>,
+    value: String,
+) -> AppResult<String> {
+    tokio::task::spawn_blocking(move || {
+        crate::driver::mongo::input::filter_with(&filter, &path, &value)
+    })
+    .await
+    .map_err(|e| AppError::new(ErrorKind::Io, e.to_string()))?
+}
+
 /// Cached per workspace; `refresh` re-reads it from the database.
 #[tauri::command]
 pub async fn table_info(
