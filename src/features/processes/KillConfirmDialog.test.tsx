@@ -6,7 +6,6 @@ import { TIP_ATTR } from "../../lib/tooltip";
 import type { EnvTag, KillAction, ProcessInfo, SafeMode } from "../../lib/types";
 import { expectModalFocus } from "../../test/modalFocus";
 import { KillConfirmDialog } from "./KillConfirmDialog";
-import type { KillRequest } from "./processKill";
 
 const S = strings.processes.kill;
 
@@ -26,7 +25,14 @@ const proc = (id: number, over: Partial<ProcessInfo> = {}): ProcessInfo => ({
   ...over,
 });
 
-const request = (action: KillAction, ...ids: number[]): KillRequest => ({
+/** What the dialog is given: the action, the frozen targets and the backend's statement for each. */
+interface Asked {
+  action: KillAction;
+  targets: ProcessInfo[];
+  statements: string[];
+}
+
+const request = (action: KillAction, ...ids: number[]): Asked => ({
   action,
   targets: ids.map((id) => proc(id)),
   statements: ids.map((id) =>
@@ -34,7 +40,7 @@ const request = (action: KillAction, ...ids: number[]): KillRequest => ({
   ),
 });
 
-function setup(req: KillRequest, env: { envTag?: EnvTag; mode?: SafeMode } = {}) {
+function setup(req: Asked, env: { envTag?: EnvTag; mode?: SafeMode } = {}) {
   const onConfirm = vi.fn();
   const onCancel = vi.fn();
   render(
