@@ -480,7 +480,14 @@ impl Builder {
             In | NotIn => {
                 let list: Vec<String> = v.iter().map(|x| self.compared(x, column)).collect();
                 let not = if f.op == NotIn { "NOT " } else { "" };
-                format!("{q} {not}IN ({})", list.join(", "))
+                if self.d == Dialect::Sqlite && sqlite_without_affinity(&column.type_name) {
+                    // SQLite's IN compares with the left operand's affinity, none here, so a
+                    // stored '42' would miss CAST('42' AS NUMERIC); `=` applies NUMERIC (#44).
+                    let any: Vec<String> = list.iter().map(|x| format!("{q} = {x}")).collect();
+                    format!("{not}({})", any.join(" OR "))
+                } else {
+                    format!("{q} {not}IN ({})", list.join(", "))
+                }
             }
             Between | NotBetween => {
                 let (lo, hi) = (self.compared(&v[0], column), self.compared(&v[1], column));
@@ -796,9 +803,23 @@ mod tests {
         let s = build_page(Dialect::Sqlite, &sqlite, &req).unwrap();
         assert_eq!(
             s.sql,
-            r#"SELECT * FROM "main"."order" WHERE "loose" = CAST(? AS NUMERIC) AND "blobby" IN (CAST(? AS NUMERIC), ?) AND "loose" BETWEEN CAST(? AS NUMERIC) AND CAST(? AS NUMERIC) AND "note" = ? AND "id" = ? ORDER BY "id" LIMIT 300 OFFSET 0"#
+            r#"SELECT * FROM "main"."order" WHERE "loose" = CAST(? AS NUMERIC) AND ("blobby" = CAST(? AS NUMERIC) OR "blobby" = ?) AND "loose" BETWEEN CAST(? AS NUMERIC) AND CAST(? AS NUMERIC) AND "note" = ? AND "id" = ? ORDER BY "id" LIMIT 300 OFFSET 0"#
         );
         assert_eq!(s.params, texts(&["42", "-1.5", "x", "1", "9", "7", "7"]));
+
+        let s = build_page(
+            Dialect::Sqlite,
+            &sqlite,
+            &req_with(vec![f("loose", FilterOp::NotIn, &["1", "2"])]),
+        )
+        .unwrap();
+        assert!(
+            s.sql.contains(
+                r#"WHERE NOT ("loose" = CAST(? AS NUMERIC) OR "loose" = CAST(? AS NUMERIC))"#
+            ),
+            "{}",
+            s.sql
+        );
 
         // MySQL / MariaDB FLOAT (single precision): the loaded double never equals the
         // column's value; the value is rounded to a FLOAT first. DOUBLE stays as is.

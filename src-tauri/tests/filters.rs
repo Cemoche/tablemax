@@ -956,6 +956,16 @@ async fn untyped_sqlite_and_mysql_float_values_match() {
         [1, 2]
     );
     assert_eq!(
+        fx.ids("loose", vec![f("k", FilterOp::NotIn, &["42", "43"])])
+            .await,
+        [3, 4]
+    );
+    assert_eq!(
+        fx.ids("loose", vec![f("k", FilterOp::Between, &["40", "50"])])
+            .await,
+        [1, 2]
+    );
+    assert_eq!(
         fx.ids("loose", vec![f("b", FilterOp::Eq, &["7"])]).await,
         [1]
     );
