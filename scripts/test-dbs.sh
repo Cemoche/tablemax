@@ -14,6 +14,7 @@
 #
 # SQL Server is on demand (about 2 GB of RAM, an amd64-only image): `up` starts it, and `env`
 # prints its URLs, only with TABLEMAX_TEST_SQLSERVER=1. Without it the SQL Server tests skip.
+# Any other value (0, true, yes…) is refused by `up` and `env`, never read as "no".
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -52,7 +53,19 @@ MONGO_URLS="mongodb://root:tablemax@127.0.0.1:${TABLEMAX_TEST_MONGO_PORT}/tablem
 MONGO_READER_URL="mongodb://reader:tablemax@127.0.0.1:${TABLEMAX_TEST_MONGO_PORT}/tablemax_test?authSource=admin"
 # SQL Server (compose profile `sqlserver`): sa, and reader (db_datareader on tablemax_test
 # only); both created with the fake, documented test password.
-SQLSERVER="${TABLEMAX_TEST_SQLSERVER:-}"
+case "${TABLEMAX_TEST_SQLSERVER:-}" in
+  1) SQLSERVER=1 ;;
+  "") SQLSERVER=0 ;;
+  *)
+    # `down` removes everything whatever the value.
+    if [[ "${1:-}" != down ]]; then
+      echo "$0: TABLEMAX_TEST_SQLSERVER='${TABLEMAX_TEST_SQLSERVER}' is not understood:" \
+        "set it to 1 to start SQL Server, or unset it" >&2
+      exit 2
+    fi
+    SQLSERVER=0
+    ;;
+esac
 MSSQL_PROFILE=(--profile sqlserver)
 MSSQL_URLS="sqlserver://sa:Tablemax-test-1@127.0.0.1:${TABLEMAX_TEST_MSSQL_PORT}/tablemax_test"
 MSSQL_READER_URL="sqlserver://reader:Tablemax-test-1@127.0.0.1:${TABLEMAX_TEST_MSSQL_PORT}/tablemax_test"

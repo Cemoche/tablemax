@@ -110,6 +110,7 @@ describe.skipIf(onWindows)("scripts/test-dbs.sh and SQL Server on demand", () =>
     const out = execFileSync(which("bash"), [join(root, "scripts/test-dbs.sh"), command], {
       cwd: tmp,
       encoding: "utf8",
+      stdio: "pipe",
       env: { ...clean, ...vars, PATH: bin },
     });
     const calls = readFileSync(log, "utf8").split("\n").filter((line) => line.startsWith("compose "));
@@ -120,7 +121,7 @@ describe.skipIf(onWindows)("scripts/test-dbs.sh and SQL Server on demand", () =>
 
   it("env prints no SQL Server URL unless it was asked for", () => {
     expect(run("env").out).not.toMatch(/MSSQL/);
-    expect(run("env", { TABLEMAX_TEST_SQLSERVER: "0" }).out).not.toMatch(/MSSQL/);
+    expect(run("env", { TABLEMAX_TEST_SQLSERVER: "" }).out).not.toMatch(/MSSQL/);
     expect(run("env", { TABLEMAX_TEST_MSSQL_PORT: "15331" }).out).not.toMatch(/MSSQL/);
   });
 
@@ -145,7 +146,25 @@ describe.skipIf(onWindows)("scripts/test-dbs.sh and SQL Server on demand", () =>
     const { calls } = run("up");
     expect(calls.some((call) => / up -d /.test(call))).toBe(true);
     expect(calls.join("\n")).not.toMatch(/sqlserver|mssql/);
-    expect(run("up", { TABLEMAX_TEST_SQLSERVER: "0" }).calls.join("\n")).not.toMatch(/sqlserver|mssql/);
+    expect(run("up", { TABLEMAX_TEST_SQLSERVER: "" }).calls.join("\n")).not.toMatch(/sqlserver|mssql/);
+  });
+
+  it("up and env refuse a value other than 1 instead of reading it as no", () => {
+    for (const value of ["0", "true", "yes", " 1"]) {
+      for (const command of ["up", "env"]) {
+        let error;
+        try {
+          run(command, { TABLEMAX_TEST_SQLSERVER: value });
+        } catch (e) {
+          error = e;
+        }
+        expect(error?.status, `${command} with '${value}'`).toBe(2);
+        expect(error.stderr).toContain(`TABLEMAX_TEST_SQLSERVER='${value}'`);
+        expect(error.stderr).toContain("set it to 1");
+        expect(error.stdout).toBe(""); // nothing for `eval` to take as a valid environment
+        expect(readFileSync(log, "utf8")).not.toMatch(/^compose /m); // and nothing started
+      }
+    }
   });
 
   it("up adds the sqlserver profile and seeds the server when asked", () => {
@@ -158,7 +177,7 @@ describe.skipIf(onWindows)("scripts/test-dbs.sh and SQL Server on demand", () =>
   });
 
   it("down always names the profile, so a SQL Server started earlier is removed too", () => {
-    for (const vars of [{}, { TABLEMAX_TEST_SQLSERVER: "1" }]) {
+    for (const vars of [{}, { TABLEMAX_TEST_SQLSERVER: "1" }, { TABLEMAX_TEST_SQLSERVER: "true" }]) {
       expect(run("down", vars).calls).toEqual([
         "compose -p tablemax-test -f docker-compose.test.yml --profile sqlserver down -v",
       ]);
