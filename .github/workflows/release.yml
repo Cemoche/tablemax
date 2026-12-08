@@ -64,7 +64,8 @@ jobs:
           mkdir -p packages
           cp src-tauri/target/release/bundle/deb/*.deb src-tauri/target/release/bundle/appimage/*.AppImage packages/
           ls -l packages
-          bash scripts/release-files.sh packages
+          # dist/ is the frontend build embedded in the app: the font licence must be in it.
+          bash scripts/release-files.sh packages dist
       - name: No binary needs a glibc newer than Ubuntu 22.04's
         run: bash scripts/release-smoke.sh glibc "$GLIBC_FLOOR" packages/*.deb packages/*.AppImage
       - uses: actions/upload-artifact@v7
