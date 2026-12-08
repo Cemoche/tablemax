@@ -1,7 +1,7 @@
 /**
  * Session restore: the open workspaces and their tabs survive a restart, a table tab with
- * its grid view (page, sort, filters, foreign key trail) and a SQL tab with its Auto LIMIT
- * choice.
+ * its grid view (page, sort, filters) and foreign key trail (Back and Forward steps), a SQL
+ * tab with its Auto LIMIT choice. Column layouts are not part of it.
  *
  * The snapshot holds no secret, no row of any table, no pending grid change, no SQL
  * session, no transaction and no connection: a restored workspace comes back
@@ -41,7 +41,7 @@ export interface SessionGridView {
   startOffset?: number;
 }
 
-/** A table the tab showed before following a foreign key, with its view then. */
+/** A table on a tab's foreign key trail (or ahead of it, for Forward), with its view. */
 export interface SessionTrailEntry {
   object: ObjectRef;
   view: SessionGridView;
@@ -50,8 +50,9 @@ export interface SessionTrailEntry {
 export type SessionTab =
   /**
    * `title` (optional, Task 4): the name the user gave the tab, when not the table's.
-   * `view` / `trail` (optional, #37): its grid view when not the default one, and the
-   * tables left by following foreign keys (oldest first).
+   * `view` / `trail` / `ahead` (optional, #37): its grid view when not the default one,
+   * the tables left by following foreign keys (oldest first) and those Back left, for
+   * Forward (the next one last).
    */
   | {
       kind: "table";
@@ -60,6 +61,7 @@ export type SessionTab =
       title?: string;
       view?: SessionGridView;
       trail?: SessionTrailEntry[];
+      ahead?: SessionTrailEntry[];
     }
   /**
    * `savedName` (optional, Plan 4 Task 8): the saved query the tab is linked to.
@@ -97,9 +99,10 @@ export const RESTORED_ID_PREFIX = "restored:";
 
 /** What the snapshot reads besides the workspaces store (absent: nothing of it). */
 export interface SnapshotSources {
-  /** Grid views and foreign key trails per tab id (gridViews). */
+  /** Grid views, foreign key trails and steps ahead per tab id (gridViews). */
   views?: Record<string, GridView>;
   trails?: Record<string, TrailEntry[]>;
+  ahead?: Record<string, TrailEntry[]>;
   /** Auto LIMIT overrides per tab id (autoLimit). */
   autoLimit?: Record<string, boolean>;
   /** The saved connections: a workspace of one deleted since is left out. */
@@ -136,18 +139,20 @@ export function snapshot(
   const index = (i: number) => (i < 0 ? null : i);
   const known = sources.connectionIds;
   const workspaces = known ? state.workspaces.filter((w) => known.has(w.connectionId)) : state.workspaces;
+  const steps = (list: TrailEntry[] | undefined) =>
+    (list ?? []).map((e): SessionTrailEntry => ({ object: objectRef(e.object), view: sessionView(e.view) }));
   const tableTab = (t: Extract<Tab, { kind: "table" }>): SessionTab => {
     const view = sources.views?.[t.id];
-    const trail = sources.trails?.[t.id] ?? [];
+    const trail = steps(sources.trails?.[t.id]);
+    const ahead = steps(sources.ahead?.[t.id]);
     return {
       kind: "table",
       object: objectRef(t.object),
       preview: t.preview,
       ...(t.title !== t.object.name ? { title: t.title } : {}),
       ...(view && !isDefaultView(view) ? { view: sessionView(view) } : {}),
-      ...(trail.length > 0
-        ? { trail: trail.map((e) => ({ object: objectRef(e.object), view: sessionView(e.view) })) }
-        : {}),
+      ...(trail.length > 0 ? { trail } : {}),
+      ...(ahead.length > 0 ? { ahead } : {}),
     };
   };
   return {
@@ -177,7 +182,7 @@ export function snapshot(
 // ---- Validation: required fields must be there with the right type; extra ones are
 // ignored (forward compatible within version 1) and dropped from the result. A tab of a
 // kind this version does not know (added later) is skipped, not fatal. An out-of-range
-// active index is clamped. The grid view, trail and Auto LIMIT of a tab (#37) are
+// active index is clamped. The grid view, trail, steps ahead and Auto LIMIT of a tab (#37) are
 // optional extras: one this version cannot read is dropped, the tab still comes back. ----
 
 type Obj = Record<string, unknown>;
@@ -245,7 +250,7 @@ function parseView(v: unknown): SessionGridView | null {
   };
 }
 
-/** A stored foreign key trail, or null when one of its steps cannot be read. */
+/** A stored foreign key trail (or steps ahead), or null when one of its steps cannot be read. */
 function parseTrail(v: unknown): SessionTrailEntry[] | null {
   if (!Array.isArray(v)) return null;
   const trail: SessionTrailEntry[] = [];
@@ -267,6 +272,7 @@ function parseTab(v: unknown): SessionTab | null {
     if (v.title !== undefined && typeof v.title !== "string") return null;
     const view = v.view === undefined ? null : parseView(v.view);
     const trail = v.trail === undefined ? null : parseTrail(v.trail);
+    const ahead = v.ahead === undefined ? null : parseTrail(v.ahead);
     return {
       kind: "table",
       object,
@@ -274,6 +280,7 @@ function parseTab(v: unknown): SessionTab | null {
       ...(typeof v.title === "string" ? { title: v.title } : {}),
       ...(view ? { view } : {}),
       ...(trail && trail.length > 0 ? { trail } : {}),
+      ...(ahead && ahead.length > 0 ? { ahead } : {}),
     };
   }
   if (v.kind === "query") {
@@ -352,7 +359,7 @@ const gridView = (v: SessionGridView): GridView => ({
 
 /** What restored tabs keep in other stores, by their new tab id. */
 interface RestoredTabState {
-  grids: Map<string, { view: GridView; trail: TrailEntry[] }>;
+  grids: Map<string, { view: GridView; trail: TrailEntry[]; ahead: TrailEntry[] }>;
   autoLimit: Map<string, boolean>;
 }
 
@@ -371,10 +378,13 @@ function restoredWorkspaces(
     const tabs = sw.tabs.map((t): Tab => {
       const id = crypto.randomUUID();
       if (t.kind === "table") {
-        if (t.view || t.trail) {
+        if (t.view || t.trail || t.ahead) {
+          const steps = (list: SessionTrailEntry[] | undefined) =>
+            (list ?? []).map((e): TrailEntry => ({ object: e.object, view: gridView(e.view) }));
           grids.set(id, {
             view: t.view ? gridView(t.view) : { page: 0, sort: null, filters: [] },
-            trail: (t.trail ?? []).map((e) => ({ object: e.object, view: gridView(e.view) })),
+            trail: steps(t.trail),
+            ahead: steps(t.ahead),
           });
         }
         return {
@@ -433,7 +443,7 @@ function restoredWorkspaces(
  */
 function applyRestored(r: ReturnType<typeof restoredWorkspaces>) {
   const grid = useGridViews.getState();
-  for (const [id, g] of r.grids) grid.setNavigation(id, g.view, g.trail);
+  for (const [id, g] of r.grids) grid.setNavigation(id, g.view, g.trail, g.ahead);
   useWorkspaces.getState().restoreWorkspaces(r.workspaces, r.activeId);
   const open = new Set(useWorkspaces.getState().workspaces.flatMap((w) => w.tabs.map((t) => t.id)));
   for (const id of r.grids.keys()) if (!open.has(id)) useGridViews.getState().dropView(id);
@@ -490,6 +500,7 @@ function liveSources(): SnapshotSources {
   return {
     views: grid.views,
     trails: grid.trails,
+    ahead: grid.ahead,
     autoLimit: useAutoLimit.getState().override,
     connectionIds: new Set(useConnections.getState().items.map((c) => c.id)),
   };
@@ -613,7 +624,7 @@ export function startSessionAutosave(): () => void {
     }),
     // Not the column layouts kept in the same store: they are not part of the session.
     useGridViews.subscribe((s, prev) => {
-      if (ready && (s.views !== prev.views || s.trails !== prev.trails)) schedule();
+      if (ready && (s.views !== prev.views || s.trails !== prev.trails || s.ahead !== prev.ahead)) schedule();
     }),
     useAutoLimit.subscribe((s, prev) => {
       if (ready && s.override !== prev.override) schedule();

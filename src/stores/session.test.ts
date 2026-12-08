@@ -76,7 +76,7 @@ beforeEach(() => {
   vi.useFakeTimers();
   useWorkspaces.setState({ workspaces: [], activeWorkspaceId: null, connectRequest: null });
   useConnections.setState({ items: [cfg("c1"), cfg("c2", { kind: "mariaDb", name: "Maria" })] });
-  useGridViews.setState({ views: {}, trails: {}, layouts: {} });
+  useGridViews.setState({ views: {}, trails: {}, ahead: {}, layouts: {} });
   useAutoLimit.setState({ override: {} });
   vi.mocked(ipc.sessionSave).mockResolvedValue(undefined);
   vi.mocked(ipc.sessionLoad).mockResolvedValue(null);
@@ -478,6 +478,7 @@ const usersView: GridView = {
 };
 const ordersView: GridView = { page: 0, sort: null, filters: [{ column: "user_id", op: "eq", values: ["7"] }], pageSize: 300 };
 
+const orders = () => ({ schema: "public", name: "orders" });
 const tableWorkspace = () =>
   workspace({
     tabs: [
@@ -489,9 +490,11 @@ const tableWorkspace = () =>
     mru: ["t1", "t2", "t3"],
   });
 
+const itemsView: GridView = { page: 1, sort: ["sku", "asc"], filters: [], pageSize: 300 };
 const extras = () => ({
   views: { t1: ordersView, t3: { page: 0, sort: null, filters: [], pageSize: 300 } },
   trails: { t1: [{ object: { schema: "public", name: "users" }, view: usersView }] },
+  ahead: { t1: [{ object: { schema: "public", name: "order_items" }, view: itemsView }] },
   autoLimit: { t2: false },
 });
 
@@ -504,6 +507,7 @@ test("a table tab keeps its grid view and foreign key trail, a query tab its Aut
       preview: false,
       view: { page: 0, sort: null, filters: [{ column: "user_id", op: "eq", values: ["7"] }], pageSize: 300 },
       trail: [{ object: { schema: "public", name: "users" }, view: usersView }],
+      ahead: [{ object: { schema: "public", name: "order_items" }, view: itemsView }],
     },
     { kind: "query", title: "Query 3", sql: "select 1", autoLimit: false },
     // Only the page size the grid latched: the default view, nothing stored.
@@ -532,13 +536,13 @@ test("an old snapshot, without grid views or Auto LIMIT, still loads", async () 
 
 test("restore puts the grid view, trail and Auto LIMIT back on the new tab ids", async () => {
   const s = snapshot({ workspaces: [tableWorkspace()], activeWorkspaceId: "w1" }, extras());
-  useGridViews.setState({ views: {}, trails: {} });
   vi.mocked(ipc.sessionLoad).mockResolvedValue(JSON.stringify(s));
   const stop = startSessionAutosave();
   await restoreSession();
   const [t1, t2, t3] = state().workspaces[0].tabs;
   expect(useGridViews.getState().getView(t1.id)).toEqual(ordersView);
   expect(useGridViews.getState().getTrail(t1.id)).toEqual([{ object: { schema: "public", name: "users" }, view: usersView }]);
+  expect(useGridViews.getState().getAhead(t1.id)).toEqual([{ object: { schema: "public", name: "order_items" }, view: itemsView }]);
   expect(useGridViews.getState().views).not.toHaveProperty(t3.id);
   expect(useAutoLimit.getState().override).toEqual({ [t2.id]: false });
   // Restoring a view is no user change: the preview tab stays a preview, nothing is written.
@@ -549,6 +553,7 @@ test("restore puts the grid view, trail and Auto LIMIT back on the new tab ids",
   expect(snapshot(state(), {
     views: useGridViews.getState().views,
     trails: useGridViews.getState().trails,
+    ahead: useGridViews.getState().ahead,
     autoLimit: useAutoLimit.getState().override,
   })).toEqual(s);
   stop();
@@ -576,12 +581,17 @@ test("a grid view, trail or Auto LIMIT this version cannot read drops only that 
     expect(parsed, what).not.toBeNull();
     expect(parsed?.workspaces[0].tabs[0], what).not.toHaveProperty("view");
     expect(parsed?.workspaces[0].tabs[0], what).toHaveProperty("trail");
+    expect(parsed?.workspaces[0].tabs[0], what).toHaveProperty("ahead");
   }
   const badTrail = JSON.parse(JSON.stringify(s));
   badTrail.workspaces[0].tabs[0].trail[0].object = { name: 3 };
   const parsed = parseSnapshot(JSON.stringify(badTrail));
   expect(parsed?.workspaces[0].tabs[0]).not.toHaveProperty("trail");
   expect(parsed?.workspaces[0].tabs[0]).toHaveProperty("view");
+  expect(parsed?.workspaces[0].tabs[0]).toHaveProperty("ahead");
+  const badAhead = JSON.parse(JSON.stringify(s));
+  badAhead.workspaces[0].tabs[0].ahead = [{ object: orders(), view: null }];
+  expect(parseSnapshot(JSON.stringify(badAhead))?.workspaces[0].tabs[0]).not.toHaveProperty("ahead");
   const badLimit = JSON.parse(JSON.stringify(s));
   badLimit.workspaces[0].tabs[1].autoLimit = "yes";
   expect(parseSnapshot(JSON.stringify(badLimit))?.workspaces[0].tabs[1]).toEqual({
