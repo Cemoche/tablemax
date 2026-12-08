@@ -7,7 +7,7 @@
 // Names are never truncated or normalised (display is the scene's job); a table's identity is
 // its exact (schema, name), never a label.
 
-import type { GraphLink, GraphTable, SchemaGraph } from "../../lib/types";
+import type { GraphColumn, GraphLink, GraphTable, SchemaGraph } from "../../lib/types";
 import { HEADER_H, MAX_ROWS, MAX_W, MIN_W, PAD_X, ROW_H } from "./metrics";
 import type { DiagramEdge, DiagramModel, DiagramNode, DiagramRow, Size } from "./types";
 
@@ -22,7 +22,8 @@ function keySignature(columns: readonly string[]): string {
 }
 
 interface TableInfo {
-  table: GraphTable;
+  name: string;
+  columns: GraphColumn[];
   pk: Set<string>;
   fk: Set<string>;
   /** Column name -> nullable (the first column of that name wins). */
@@ -31,150 +32,209 @@ interface TableInfo {
   unique: Set<string>;
 }
 
-/** Ghost nodes are collected while the edges resolve, then ordered. */
-interface Ghost {
-  node: DiagramNode;
-}
+const strings = (v: unknown): string[] =>
+  Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : [];
+
+const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null;
 
 /**
- * One `table` node per table (the first of a repeated name), one `external` node per table of
- * another schema that is referenced, one `missing` node per absent target of the same schema,
- * one edge per distinct link whose referencing table is in the graph.
+ * One `table` node per table, one `external` node per table of another schema that is
+ * referenced, one `missing` node per absent target of the same schema, one edge per distinct link
+ * whose referencing table is in the graph. The result does not depend on the order of the
+ * graph's tables or links: nodes are by name (tables, then ghosts by kind, schema, name), edges
+ * by (from, name, columns, to, refColumns); of tables sharing a name the smallest by JSON text
+ * is kept; malformed entries are skipped.
  *
  * Rows: the columns in definition order, `pk` / `fk` flagged. Past `MAX_ROWS` columns, the first
  * `MAX_ROWS` then the following key columns; `moreRows` counts the others. With `keysOnly`, only
- * the `pk` / `fk` columns (so `moreRows` is 0: nothing is "more", the rest is filtered out).
+ * the `pk` / `fk` columns, and `moreRows` counts the columns left out (so it is the true total).
  */
 export function buildModel(g: SchemaGraph, opts: { keysOnly: boolean }): DiagramModel {
-  const tables = Array.isArray(g?.tables) ? g.tables : [];
-  const links = Array.isArray(g?.links) ? g.links : [];
+  const rawTables: unknown[] = Array.isArray(g?.tables) ? g.tables : [];
+  const rawLinks: unknown[] = Array.isArray(g?.links) ? g.links : [];
   const schema = typeof g?.schema === "string" ? g.schema : "";
   const keysOnly = opts?.keysOnly === true;
 
+  // Tables by exact name; a repeated name keeps the smallest by JSON text (order-independent).
+  const picked = new Map<string, GraphTable[]>();
+  for (const t of rawTables) {
+    if (!isObject(t) || typeof t.name !== "string") continue;
+    const list = picked.get(t.name);
+    if (list) list.push(t as unknown as GraphTable);
+    else picked.set(t.name, [t as unknown as GraphTable]);
+  }
+  const names = Array.from(picked.keys()).sort(compare);
   const infos = new Map<string, TableInfo>();
-  for (const table of tables) {
-    if (!table || typeof table.name !== "string" || infos.has(table.name)) continue;
-    const columns = Array.isArray(table.columns) ? table.columns : [];
+  for (const name of names) {
+    const list = picked.get(name) as GraphTable[];
+    let table = list[0];
+    if (list.length > 1) {
+      let best = JSON.stringify(table);
+      for (const other of list.slice(1)) {
+        const text = JSON.stringify(other);
+        if (text < best) {
+          best = text;
+          table = other;
+        }
+      }
+    }
+    const columns = (Array.isArray(table.columns) ? table.columns : []).filter(
+      (c): c is GraphColumn => isObject(c) && typeof c.name === "string",
+    );
     const nullable = new Map<string, boolean>();
     for (const c of columns) if (!nullable.has(c.name)) nullable.set(c.name, c.nullable === true);
-    const primaryKey = Array.isArray(table.primaryKey) ? table.primaryKey : [];
+    const primaryKey = strings(table.primaryKey);
     const unique = new Set<string>();
     if (primaryKey.length > 0) unique.add(keySignature(primaryKey));
     for (const key of Array.isArray(table.uniqueKeys) ? table.uniqueKeys : []) {
-      if (Array.isArray(key) && key.length > 0) unique.add(keySignature(key));
+      const k = strings(key);
+      if (k.length > 0) unique.add(keySignature(k));
     }
-    infos.set(table.name, { table, pk: new Set(primaryKey), fk: new Set(), nullable, unique });
+    infos.set(name, { name, columns, pk: new Set(primaryKey), fk: new Set(), nullable, unique });
   }
 
-  // Foreign key columns, per referencing table.
-  const usable: GraphLink[] = [];
-  for (const link of links) {
-    const info = link && typeof link.table === "string" ? infos.get(link.table) : undefined;
+  // Links whose referencing table is in the graph; their foreign key columns.
+  interface Cleaned {
+    link: GraphLink;
+    columns: string[];
+    refColumns: string[];
+    refTable: string;
+    /** Referenced schema when it is another one, else null. */
+    other: string | null;
+  }
+  const cleaned: Cleaned[] = [];
+  for (const l of rawLinks) {
+    if (!isObject(l) || typeof l.table !== "string") continue;
+    const info = infos.get(l.table);
     if (!info) continue;
-    usable.push(link);
-    for (const c of Array.isArray(link.columns) ? link.columns : []) info.fk.add(c);
+    const link = l as unknown as GraphLink;
+    const columns = strings(link.columns);
+    for (const c of columns) info.fk.add(c);
+    const refSchema = typeof link.refSchema === "string" ? link.refSchema : null;
+    cleaned.push({
+      link,
+      columns,
+      refColumns: strings(link.refColumns),
+      refTable: typeof link.refTable === "string" ? link.refTable : "",
+      other: refSchema === null || refSchema === schema ? null : refSchema,
+    });
   }
 
-  // Nodes: the tables, in the graph's order.
+  // Table nodes, by name.
   const nodes: DiagramNode[] = [];
   const shown = new Map<string, Set<string>>(); // node id -> names of the rows it shows
   const usedIds = new Set<string>();
-  for (const [name, info] of infos) {
+  for (const name of names) {
+    const info = infos.get(name) as TableInfo;
     const rows: DiagramRow[] = [];
     let more = 0;
-    const columns = Array.isArray(info.table.columns) ? info.table.columns : [];
-    for (let i = 0; i < columns.length; i++) {
-      const c = columns[i];
+    for (let i = 0; i < info.columns.length; i++) {
+      const c = info.columns[i];
       const pk = info.pk.has(c.name);
       const fk = info.fk.has(c.name);
       const key = pk || fk;
-      if (keysOnly && !key) continue;
-      if (i >= MAX_ROWS && !key) {
+      if ((keysOnly || i >= MAX_ROWS) && !key) {
         more++;
         continue;
       }
-      rows.push({ name: c.name, type: c.typeName, pk, fk, nullable: c.nullable === true });
+      rows.push({ name: c.name, type: String(c.typeName ?? ""), pk, fk, nullable: c.nullable === true });
     }
     nodes.push({ id: name, kind: "table", schema, name, rows, moreRows: more });
     shown.set(name, new Set(rows.map((r) => r.name)));
     usedIds.add(name);
   }
 
-  // Ghost nodes, created the first time a link needs them.
-  const ghosts: Ghost[] = [];
-  const missingIds = new Map<string, string>();
-  const externalIds = new Map<string, Map<string, string>>();
-  const freeId = (wanted: string): string => {
-    let id = wanted;
-    for (let n = 2; usedIds.has(id); n++) id = `${wanted}#${n}`;
-    usedIds.add(id);
-    return id;
-  };
-  const missingNode = (name: string): string => {
-    let id = missingIds.get(name);
-    if (id === undefined) {
-      id = freeId(`missing:${name}`);
-      missingIds.set(name, id);
-      ghosts.push({ node: { id, kind: "missing", schema, name, rows: [], moreRows: 0 } });
-    }
-    return id;
-  };
-  const externalNode = (refSchema: string, name: string): string => {
-    let bySchema = externalIds.get(refSchema);
-    if (!bySchema) externalIds.set(refSchema, (bySchema = new Map()));
-    let id = bySchema.get(name);
-    if (id === undefined) {
-      id = freeId(`ext:${refSchema}.${name}`);
-      bySchema.set(name, id);
-      ghosts.push({ node: { id, kind: "external", schema: refSchema, name, rows: [], moreRows: 0 } });
-    }
-    return id;
-  };
-
-  const edges: DiagramEdge[] = [];
-  const seen = new Set<string>();
-  usable.forEach((link) => {
-    const columns = Array.isArray(link.columns) ? link.columns : [];
-    const refColumns = Array.isArray(link.refColumns) ? link.refColumns : [];
-    const refTable = typeof link.refTable === "string" ? link.refTable : "";
-    const sameSchema = link.refSchema == null || link.refSchema === schema;
-    let to: string;
-    if (sameSchema) to = infos.has(refTable) ? refTable : missingNode(refTable);
-    else to = externalNode(link.refSchema as string, refTable);
-
-    const dupKey = JSON.stringify([link.table, link.name, columns, to, refColumns]);
-    if (seen.has(dupKey)) return;
-    seen.add(dupKey);
-
-    const info = infos.get(link.table) as TableInfo;
-    const first = columns.length > 0 ? columns[0] : undefined;
-    const firstRef = refColumns.length > 0 ? refColumns[0] : undefined;
-    edges.push({
-      id: `edge:${edges.length}`,
-      name: link.name,
-      from: link.table,
-      fromRow: first !== undefined && shown.get(link.table)?.has(first) ? first : null,
-      to,
-      toRow: firstRef !== undefined && shown.get(to)?.has(firstRef) ? firstRef : null,
-      columns,
-      refColumns,
-      childOne: columns.length > 0 && info.unique.has(keySignature(columns)),
-      optional: columns.some((c) => info.nullable.get(c) === true),
-      self: to === link.table,
-      onUpdate: link.onUpdate,
-      onDelete: link.onDelete,
-    });
-  });
-
-  ghosts.sort(
-    (a, b) =>
-      compare(a.node.kind, b.node.kind) ||
-      compare(a.node.schema, b.node.schema) ||
-      compare(a.node.name, b.node.name),
+  // Ghost nodes, created in sorted order so that their ids do not depend on the links' order.
+  // The ids encode (schema, name) unambiguously (JSON text), with `#n` only against real tables.
+  const wanted: { kind: "external" | "missing"; schema: string; name: string }[] = [];
+  const seenGhost = new Set<string>();
+  for (const c of cleaned) {
+    const exists = c.other === null && infos.has(c.refTable);
+    if (exists) continue;
+    const kind = c.other === null ? "missing" : "external";
+    const gs = c.other === null ? schema : c.other;
+    const key = JSON.stringify([kind, gs, c.refTable]);
+    if (seenGhost.has(key)) continue;
+    seenGhost.add(key);
+    wanted.push({ kind, schema: gs, name: c.refTable });
+  }
+  wanted.sort(
+    (a, b) => compare(a.kind, b.kind) || compare(a.schema, b.schema) || compare(a.name, b.name),
   );
-  for (const g2 of ghosts) nodes.push(g2.node);
+  const ghostIds = new Map<string, string>();
+  for (const w of wanted) {
+    const base =
+      w.kind === "missing"
+        ? `missing:${JSON.stringify(w.name)}`
+        : `ext:${JSON.stringify([w.schema, w.name])}`;
+    let id = base;
+    for (let n = 2; usedIds.has(id); n++) id = `${base}#${n}`;
+    usedIds.add(id);
+    ghostIds.set(JSON.stringify([w.kind, w.schema, w.name]), id);
+    nodes.push({ id, kind: w.kind, schema: w.schema, name: w.name, rows: [], moreRows: 0 });
+  }
 
-  return { schema, nodes, edges };
+  // Edges, distinct, sorted; the id is the text of the fields that make a link distinct.
+  interface Pending {
+    edge: DiagramEdge;
+    cols: string;
+    refs: string;
+  }
+  const pending: Pending[] = [];
+  const seen = new Set<string>();
+  for (const c of cleaned) {
+    const link = c.link;
+    const from = link.table;
+    const to =
+      c.other === null && infos.has(c.refTable)
+        ? c.refTable
+        : (ghostIds.get(
+            JSON.stringify([c.other === null ? "missing" : "external", c.other ?? schema, c.refTable]),
+          ) as string);
+    const name = typeof link.name === "string" ? link.name : "";
+    const onUpdate = typeof link.onUpdate === "string" ? link.onUpdate : "";
+    const onDelete = typeof link.onDelete === "string" ? link.onDelete : "";
+    const cols = JSON.stringify(c.columns);
+    const refs = JSON.stringify(c.refColumns);
+    const key = JSON.stringify([from, name, cols, to, refs, onUpdate, onDelete]);
+    if (seen.has(key)) continue;
+    seen.add(key);
+
+    const info = infos.get(from) as TableInfo;
+    const first = c.columns[0];
+    const firstRef = c.refColumns[0];
+    pending.push({
+      cols,
+      refs,
+      edge: {
+        id: `edge:${key}`,
+        name,
+        from,
+        fromRow: first !== undefined && shown.get(from)?.has(first) ? first : null,
+        to,
+        toRow: firstRef !== undefined && shown.get(to)?.has(firstRef) ? firstRef : null,
+        columns: c.columns,
+        refColumns: c.refColumns,
+        childOne: c.columns.length > 0 && info.unique.has(keySignature(c.columns)),
+        optional: c.columns.some((x) => info.nullable.get(x) === true),
+        self: to === from,
+        onUpdate,
+        onDelete,
+      },
+    });
+  }
+  pending.sort(
+    (a, b) =>
+      compare(a.edge.from, b.edge.from) ||
+      compare(a.edge.name, b.edge.name) ||
+      compare(a.cols, b.cols) ||
+      compare(a.edge.to, b.edge.to) ||
+      compare(a.refs, b.refs) ||
+      compare(a.edge.onUpdate, b.edge.onUpdate) ||
+      compare(a.edge.onDelete, b.edge.onDelete),
+  );
+
+  return { schema, nodes, edges: pending.map((p) => p.edge) };
 }
 
 /** The node itself and what it touches, in both directions, up to `depth` links away. */

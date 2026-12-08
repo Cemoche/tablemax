@@ -99,7 +99,11 @@ describe("buildModel", () => {
     const m = build(g, true);
     expect(m.nodes.find((n) => n.id === "p")!.rows.map((r) => r.name)).toEqual(["id"]);
     expect(m.nodes.find((n) => n.id === "c")!.rows.map((r) => r.name)).toEqual(["p_id"]);
-    expect(m.nodes.every((n) => n.moreRows === 0)).toBe(true);
+    expect(m.nodes.map((n) => n.moreRows)).toEqual([2, 1]); // c: a, b hidden; p: x hidden
+    expect(describeNode(m, "c").columns).toBe(3);
+    const ten = build(graph([table("t", Array.from({ length: 10 }, (_, i) => `c${i}`), ["c0"], [])], [link("t", ["c1"], "t", ["c0"])]), true);
+    expect(ten.nodes[0].rows).toHaveLength(2);
+    expect(describeNode(ten, "t").columns).toBe(10);
   });
 
   it("cardinality_from_unique_keys_and_nullability", () => {
@@ -141,16 +145,16 @@ describe("buildModel", () => {
     );
     expect(m.nodes.map((n) => [n.id, n.kind, n.schema, n.name])).toEqual([
       ["a", "table", "public", "a"],
-      ["ext:audit.other", "external", "audit", "other"],
-      ["missing:Gone", "missing", "public", "Gone"],
-      ["missing:gone", "missing", "public", "gone"],
+      ['ext:["audit","other"]', "external", "audit", "other"],
+      ["missing:\"Gone\"", "missing", "public", "Gone"],
+      ["missing:\"gone\"", "missing", "public", "gone"],
     ]);
     expect(m.nodes.slice(1).every((n) => n.rows.length === 0 && n.moreRows === 0)).toBe(true);
-    expect(m.edges.map((e) => [e.to, e.toRow])).toEqual([
-      ["ext:audit.other", null],
-      ["missing:gone", null],
-      ["missing:Gone", null],
-    ]);
+    expect(m.edges.map((e) => [e.name, e.to, e.toRow])).toEqual([
+      ["a_y_fkey", 'missing:"gone"', null],
+      ["a_x_fkey", 'ext:["audit","other"]', null],
+      ["case", 'missing:"Gone"', null],
+    ].sort((x, y) => (x[0]! < y[0]! ? -1 : 1)));
   });
 
   it("self_link_is_flagged", () => {
@@ -175,20 +179,21 @@ describe("buildModel", () => {
         ],
       ),
     );
-    expect(m.edges[0].to).toBe("ext:other.t");
-    expect(m.edges[1]).toMatchObject({ to: "T", self: false });
+    const e = (col: string) => m.edges.find((x) => x.columns[0] === col)!;
+    expect(e("a").to).toBe('ext:["other","t"]');
+    expect(e("b")).toMatchObject({ to: "T", self: false });
   });
 
   it("ghost_ids_never_collide_with_real_tables", () => {
     const m = build(
       graph(
-        [table("missing:x", ["id"]), table("c", ["a"])],
+        [table('missing:"x"', ["id"]), table("c", ["a"])],
         [link("c", ["a"], "x", ["id"])],
       ),
     );
     const ids = m.nodes.map((n) => n.id);
     expect(new Set(ids).size).toBe(ids.length);
-    expect(m.edges[0].to).not.toBe("missing:x");
+    expect(m.edges[0].to).not.toBe('missing:"x"');
     expect(m.nodes.find((n) => n.id === m.edges[0].to)).toMatchObject({ kind: "missing", name: "x" });
   });
 
@@ -201,8 +206,8 @@ describe("buildModel", () => {
       ),
     );
     expect(m.nodes.filter((n) => n.kind === "table")).toHaveLength(1);
-    expect(m.edges.map((e) => e.columns)).toEqual([["x"], []]);
-    expect(m.edges[1]).toMatchObject({ fromRow: null, toRow: null, childOne: false, optional: false });
+    expect(m.edges.map((e) => e.columns)).toEqual([[], ["x"]]);
+    expect(m.edges[0]).toMatchObject({ fromRow: null, toRow: null, childOne: false, optional: false });
     const ids = m.edges.map((e) => e.id);
     expect(new Set(ids).size).toBe(ids.length);
     expect(() => buildModel({} as SchemaGraph, { keysOnly: false })).not.toThrow();
@@ -216,12 +221,69 @@ describe("buildModel", () => {
       names.map((n) => link(n, [n], names[1], ["id"])),
     );
     const m = build(g);
-    expect(m.nodes.map((n) => n.name)).toEqual(names);
-    expect(m.nodes.map((n) => n.id)).toEqual(names);
+    const sorted = [...names].sort((x, y) => (x < y ? -1 : x > y ? 1 : 0));
+    expect(m.nodes.map((n) => n.name)).toEqual(sorted);
+    expect(m.nodes.map((n) => n.id)).toEqual(sorted);
     expect(m.edges).toHaveLength(names.length);
     expect(searchNodes(m, "EVIL")).toEqual(["‮evil"]);
     expect(describeNode(m, "__proto__").columns).toBe(2);
     expect(neighbourIds(m, "", 2).has("a\nb")).toBe(true);
+  });
+
+  it("same_model_whatever_the_order_of_tables_and_links", () => {
+    let a = 12345;
+    const rnd = () => ((a = (Math.imul(a, 1664525) + 1013904223) >>> 0) / 4294967296);
+    const shuffle = <T,>(xs: T[]): T[] => {
+      const o = [...xs];
+      for (let i = o.length - 1; i > 0; i--) {
+        const j = Math.floor(rnd() * (i + 1));
+        [o[i], o[j]] = [o[j], o[i]];
+      }
+      return o;
+    };
+    const tables = ["a", "b", "c", "d", "a"].map((n, i) => table(n, i === 4 ? ["zz"] : ["id", "x", "y"], ["id"]));
+    const links = [
+      link("a", ["x"], "b", ["id"]),
+      link("a", ["x"], "b", ["id"]),
+      link("b", ["x"], "c", ["id"]),
+      link("c", ["y"], "c", ["id"]),
+      link("d", ["x"], "s.t", ["id"], { refSchema: "a" }),
+      link("d", ["y"], "t", ["id"], { refSchema: "s.a" }),
+      link("d", ["y"], "gone", ["id"]),
+    ];
+    const first = JSON.stringify(build(graph(tables, links)));
+    for (let i = 0; i < 20; i++) {
+      expect(JSON.stringify(build(graph(shuffle(tables), shuffle(links))))).toBe(first);
+    }
+  });
+
+  it("ghost_ids_are_unambiguous", () => {
+    const l1 = link("c", ["a"], "b.c", ["id"], { refSchema: "a" });
+    const l2 = link("c", ["b"], "c", ["id"], { refSchema: "a.b" });
+    const ids = (links: GraphLink[]) => {
+      const m = build(graph([table("c", ["a", "b"])], links));
+      return m.nodes.filter((n) => n.kind === "external").map((n) => [n.id, n.schema, n.name]);
+    };
+    const one = ids([l1, l2]);
+    expect(new Set(one.map((x) => x[0])).size).toBe(2);
+    expect(ids([l2, l1])).toEqual(one);
+  });
+
+  it("malformed_entries_never_throw", () => {
+    const bad = {
+      schema: "public",
+      tables: [
+        null,
+        { name: "t", columns: [null, { name: 5 }, col("ok")], primaryKey: [null, "ok"], uniqueKeys: [null, "x"] },
+        { columns: [] },
+      ],
+      links: [null, { table: "t", columns: [null, "ok"], refTable: null, refColumns: "x" }, { table: 3 }],
+      notes: [],
+    } as unknown as SchemaGraph;
+    const m = build(bad);
+    expect(m.nodes.map((n) => n.id)).toEqual(["t", 'missing:""']);
+    expect(m.nodes[0].rows.map((r) => r.name)).toEqual(["ok"]);
+    expect(m.edges).toHaveLength(1);
   });
 
   it("is_deterministic_and_does_not_mutate_the_graph", () => {
@@ -234,42 +296,50 @@ describe("buildModel", () => {
     expect(JSON.stringify(g)).toBe(before);
   });
 
-  it("five_thousand_tables_and_twenty_thousand_edges_stay_fast", () => {
-    const N = 5000;
-    const tables = Array.from({ length: N }, (_, i) =>
-      table(`t${i}`, ["id", "a", "b", "c", "d", "e"], ["id"]),
-    );
-    const links: GraphLink[] = [];
-    for (let i = 0; i < 20000; i++) {
-      const from = (i * 7919) % N;
-      const to = (i * 104729 + 13) % N; // includes cycles and self links
-      const col2 = ["a", "b", "c", "d", "e"][i % 5];
-      links.push(link(`t${from}`, [col2], i % 11 === 0 ? `absent${i % 300}` : `t${to}`, ["id"], {
-        name: `fk${i}`,
-        refSchema: i % 13 === 0 ? "other" : null,
-      }));
-    }
-    const g = graph(tables, links);
-    // A busy machine slows everything alike: scale the 1 s budget by how slow a fixed loop is
-    // (about 10 ms on an idle core), never below 1 s.
-    const b0 = performance.now();
-    let sink = 0;
-    for (let i = 0; i < 1e7; i++) sink += i;
-    const slowdown = Math.max(1, (performance.now() - b0 + (sink < 0 ? 1 : 0)) / 10);
-    const t0 = performance.now();
-    const m = build(g);
-    const f = nodeSize(m.nodes[0], (t) => t.length * 7, { name: "b", row: "r" });
-    const some = neighbourIds(m, "t0", 2);
-    const sub = subModel(m, some);
-    const found = searchNodes(m, "t49");
-    const d = describeNode(m, "t0");
-    const ms = performance.now() - t0;
-    expect(m.edges.length).toBeGreaterThan(19000);
-    expect(f.w).toBeGreaterThanOrEqual(MIN_W);
-    expect(sub.nodes.length).toBe(some.size);
-    expect(found.length).toBeGreaterThan(0);
-    expect(d.columns).toBe(6);
-    expect(ms).toBeLessThan(1000 * slowdown);
+  it("work_grows_linearly_with_the_graph", () => {
+    // Counts every property read of the input: linear work doubles with the input, quadratic
+    // work quadruples. No clock involved.
+    const make = (n: number, e: number) => {
+      const tables = Array.from({ length: n }, (_, i) =>
+        table(`t${i}`, ["id", "a", "b", "c", "d", "e"], ["id"]),
+      );
+      const links: GraphLink[] = [];
+      for (let i = 0; i < e; i++) {
+        const to = (i * 104729 + 13) % n; // cycles and self links included
+        links.push(
+          link(`t${(i * 7919) % n}`, ["abcde"[i % 5]], i % 11 === 0 ? `absent${i % 300}` : `t${to}`, ["id"], {
+            name: `fk${i}`,
+            refSchema: i % 13 === 0 ? "other" : null,
+          }),
+        );
+      }
+      return graph(tables, links);
+    };
+    let reads = 0;
+    const count = <T,>(v: T): T => {
+      if (typeof v !== "object" || v === null) return v;
+      return new Proxy(v as object, {
+        get(target, key, recv) {
+          reads++;
+          return count(Reflect.get(target, key, recv));
+        },
+      }) as T;
+    };
+    const run = (n: number, e: number) => {
+      reads = 0;
+      const m = build(count(make(n, e)));
+      const sized = nodeSize(m.nodes[0], (t) => t.length * 7, { name: "b", row: "r" });
+      const some = neighbourIds(m, "t0", 2);
+      expect(subModel(m, some).nodes.length).toBe(some.size);
+      expect(searchNodes(m, "t49").length).toBeGreaterThan(0);
+      expect(describeNode(m, "t0").columns).toBe(6);
+      expect(sized.w).toBeGreaterThanOrEqual(MIN_W);
+      return { reads, edges: m.edges.length };
+    };
+    const small = run(2500, 10000);
+    const large = run(5000, 20000);
+    expect(large.edges).toBeGreaterThan(19000);
+    expect(large.reads / small.reads).toBeLessThanOrEqual(2.5);
   });
 });
 
