@@ -64,5 +64,6 @@
   "editor.complete",
   "pane.split",
   "pane.focusNext",
-  "pane.focusPrevious"
+  "pane.focusPrevious",
+  "processes.open"
 ]

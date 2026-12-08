@@ -3,6 +3,7 @@ import { type KeymapActionId, alternateShortcuts, useAction, useEffectiveShortcu
 import { formatShortcut } from "../../lib/platform";
 import { useShortcut } from "../../lib/shortcuts";
 import { strings } from "../../lib/strings";
+import { useChrome, useOnRequest } from "../../stores/chrome";
 import { useConnections } from "../../stores/connections";
 import { usePendingChanges } from "../../stores/pendingChanges";
 import { useSettings } from "../../stores/settings";
@@ -18,6 +19,7 @@ import {
 import { DiagramTab } from "../diagram/DiagramTab";
 import { QueryTab } from "../editor/QueryTab";
 import { TableDataTab } from "../grid/TableDataTab";
+import { ProcessListDialog } from "../processes/ProcessListDialog";
 import { Sidebar, useSidebarShortcuts } from "../sidebar/Sidebar";
 import { focusActiveTab, inUnfocusedPane } from "./focusActiveTab";
 import { KeepViewOnReorder, usePaneSlots } from "./paneSlots";
@@ -125,7 +127,7 @@ export function WorkspaceView({ workspace, connectError = null }: Props) {
   const { id, activeTabId, split } = workspace;
   const active = workspace.tabs.find((t) => t.id === activeTabId) ?? null;
   const newTabShortcut = useEffectiveShortcut("query.new");
-  const { sqlEditor } = capabilitiesOf(workspace);
+  const { sqlEditor, processes } = capabilitiesOf(workspace);
 
   // A restored workspace has a placeholder id until it connects: nothing below may
   // reach the backend with it.
@@ -178,6 +180,32 @@ export function WorkspaceView({ workspace, connectError = null }: Props) {
     const nowhere = !el || el === document.body;
     if (focused === null ? ended && nowhere : nowhere || inUnfocusedPane(el)) focusActiveTab();
   }, [focused]);
+  // The Process List of this workspace's server (server admin spec §A.2): one dialog for the
+  // workspace, whatever its panes show, opened by Mod+. or by the palette's action. Only on a
+  // connected workspace whose connection lists its processes: otherwise the key is not bound
+  // (it is left to the system) and a request does nothing. Under a modal the key does nothing
+  // (useAction), its own dialog included.
+  const canListProcesses = connected && processes;
+  const [processListOpen, setProcessListOpen] = useState(false);
+  // The palette lists its action only while this view would answer it.
+  useEffect(() => {
+    if (!canListProcesses) return;
+    useChrome.getState().setProcessListHost(id, true);
+    return () => useChrome.getState().setProcessListHost(id, false);
+  }, [canListProcesses, id]);
+  // Closing gives the focus back to what had it at the press (the dialog's useModalFocus):
+  // the pane the keys were going to.
+  useAction("processes.open", () => setProcessListOpen(true), { enabled: canListProcesses });
+  const processListRequest = useChrome((s) => s.processListRequest);
+  useOnRequest(processListRequest, () => {
+    if (!canListProcesses) return;
+    // The palette that asked has closed, its field gone, and the focus is nowhere: the focused
+    // pane's content (the pane that had the focus when the palette opened) takes it first, so
+    // the dialog has an opener to give the focus back to, as for the shortcut.
+    const el = document.activeElement;
+    if (!el || el === document.body) focusActiveTab();
+    setProcessListOpen(true);
+  });
   const slots = usePaneSlots(workspace);
   const splitBox = useRef<HTMLDivElement>(null);
   // The layout said to a screen reader when it changes (the split button, the palette's
@@ -257,6 +285,7 @@ export function WorkspaceView({ workspace, connectError = null }: Props) {
           {heard.text}
         </span>
       </div>
+      {processListOpen && <ProcessListDialog workspace={workspace} onClose={() => setProcessListOpen(false)} />}
     </div>
   );
 }

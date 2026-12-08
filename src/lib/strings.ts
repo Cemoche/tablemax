@@ -1031,6 +1031,7 @@ export const strings = {
     "pane.split": "Split pane",
     "pane.focusNext": "Next pane",
     "pane.focusPrevious": "Previous pane",
+    "processes.open": "Show the process list",
   },
   session: {
     disconnected: "Disconnected",
@@ -1093,6 +1094,7 @@ export const strings = {
       discardChanges: "Discard changes",
       previewChanges: "Preview SQL",
       reloadTab: "Reload tab",
+      processList: "Process List",
       // Split view (#267).
       splitRight: "Split Pane Right",
       splitDown: "Split Pane Down",
@@ -1252,7 +1254,18 @@ export const strings = {
   /** ER diagrams (plan 2026-12-08-tablemax-er-diagrams-01): each task fills its own block. */
   diagram: {
     // Task 7
-    scene: {},
+    scene: {
+      /** The last row of a table box that does not show every column. */
+      moreColumns: (n: number) => `+ ${n.toLocaleString("en-US")} more ${n === 1 ? "column" : "columns"}`,
+      /** Under the name of a referenced table that the schema does not have. */
+      notFound: "not found",
+      /** The end of a name cut to fit its box. */
+      ellipsis: "…",
+      /** The canvas's accessible name and fallback text until the keyboard zone (Task 12) names the diagram. */
+      canvasLabel: (tables: number, relationships: number) =>
+        `Diagram: ${tables.toLocaleString("en-US")} ${tables === 1 ? "table" : "tables"}, ` +
+        `${relationships.toLocaleString("en-US")} ${relationships === 1 ? "relationship" : "relationships"}`,
+    },
     // Task 8
     tab: {
       /** The tab's title until the user renames it. */
