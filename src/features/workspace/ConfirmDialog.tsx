@@ -68,7 +68,7 @@ export function ConfirmDialog({
         className="w-80 rounded-md border border-border bg-surface p-4 shadow-lg"
       >
         <h2 className="mb-1 text-lg font-semibold">{title}</h2>
-        <p id={messageId} className="mb-3 text-muted">
+        <p id={messageId} className="mb-3 break-words text-muted">
           {message}
         </p>
         <div className="flex justify-end gap-2">

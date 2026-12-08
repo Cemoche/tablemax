@@ -19,6 +19,8 @@ export interface WindowCloseRequest {
   queries: number;
   /** Imports and exports in flight (closing cancels them). */
   transfers: number;
+  /** What is pending could not be computed: the question says it does not know. */
+  unchecked?: boolean;
   /** The session could not be written: this window's tabs may not come back. */
   saveFailed: boolean;
 }

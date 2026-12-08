@@ -648,22 +648,6 @@ export async function restoreSession(): Promise<void> {
 }
 
 /**
- * Pending grid changes of the open table tabs: how many, in how many tabs, and whether a
- * commit of some of them is still running or lost its connection (`unsure`: those changes
- * may be written or not, so quitting does not simply discard them).
- */
-export interface PendingTotals {
-  count: number;
-  tabs: number;
-  unsure: boolean;
-}
-
-export function pendingChangeTotals(): PendingTotals {
-  const { count, tabs, unsure } = windowCloseTotals();
-  return { count, tabs, unsure };
-}
-
-/**
  * What closing this window would lose or interrupt (`WindowCloseRequest` without the flags the
  * close flow adds): every tab of every workspace of this page (both panes of a split: the tabs
  * are one list), whose pending row and structure changes are counted, a running or lost commit
@@ -685,6 +669,8 @@ export function windowCloseTotals(): Omit<WindowCloseRequest, "quitting" | "save
         if (runs[t.id]?.running === true) queries += 1;
         continue;
       }
+      // Only table tabs hold changes; a tab of another kind (board, diagram, keys...) has no `object`.
+      if (t.kind !== "table") continue;
       const n = pending.count(t.id);
       const uncertain = pending.committing[t.id] === true || pending.tabs[t.id]?.outcomeUnknown === true;
       if (n === 0 && !uncertain) continue;
@@ -696,8 +682,8 @@ export function windowCloseTotals(): Omit<WindowCloseRequest, "quitting" | "save
       if (uncertain) unsure = true;
     }
   }
-  const ids = new Set(workspaces.map((w) => w.id));
-  const transfers = useTransfers.getState().transfers.filter((t) => t.status === "running" && ids.has(t.workspaceId)).length;
+  // Transfers live in this page's store: they are this window's.
+  const transfers = useTransfers.getState().transfers.filter((t) => t.status === "running").length;
   return { count, tabs, unsure, tables, queries, transfers };
 }
 
@@ -786,8 +772,25 @@ export function startSessionAutosave(): () => void {
    * request while the question shows only holds the close again.
    */
   const mayClose = async (request: FlushRequest): Promise<"close" | "quit" | "unheld" | "stay"> => {
-    const totals = windowCloseTotals();
-    const atStake = totals.count > 0 || totals.unsure || totals.queries > 0 || totals.transfers > 0;
+    const store = useWindowClose.getState();
+    if (store.request) {
+      // A question is open: hold again, open nothing and confirm nothing. A quit that arrives
+      // meanwhile turns the question into the quit one.
+      if (request.quitting && !store.request.quitting) useWindowClose.setState({ request: { ...store.request, quitting: true } });
+      try {
+        await ipc.windowCloseHold();
+      } catch {
+        // Nothing to do: the answer decides.
+      }
+      return "stay";
+    }
+    let totals: ReturnType<typeof windowCloseTotals> | null = null;
+    try {
+      totals = windowCloseTotals();
+    } catch {
+      // What is pending cannot be read: ask anyway, saying so (never close without a word).
+    }
+    const atStake = totals === null || totals.count > 0 || totals.unsure || totals.queries > 0 || totals.transfers > 0;
     if (discarded || !atStake) return "close";
     let held = false;
     try {
@@ -796,8 +799,8 @@ export function startSessionAutosave(): () => void {
       // Not held: the backend closes after its fallback delay, save what can be saved.
     }
     if (!held) return "unheld";
-    if (useWindowClose.getState().request) return "stay";
-    const discard = await useWindowClose.getState().ask({ ...totals, quitting: request.quitting, saveFailed: false });
+    const asked = totals ?? { count: 0, tabs: 0, unsure: true, tables: [], queries: 0, transfers: 0, unchecked: true };
+    const discard = await useWindowClose.getState().ask({ ...asked, quitting: request.quitting, saveFailed: false });
     if (discard) {
       discarded = true;
       return "quit";
@@ -812,7 +815,13 @@ export function startSessionAutosave(): () => void {
 
   let stopped = false;
   const onFlush = async (request: FlushRequest) => {
-    const decision = await mayClose(request);
+    let decision: Awaited<ReturnType<typeof mayClose>>;
+    try {
+      decision = await mayClose(request);
+    } catch {
+      // Never close by accident of an error: the close stays as the backend has it.
+      return;
+    }
     if (decision === "stay") return;
     let failed = false;
     const flush = (async () => {
@@ -831,8 +840,14 @@ export function startSessionAutosave(): () => void {
     if (decision === "quit" && failed) {
       // The user chose with a question open, so tell them the session did not get written and
       // let them still choose: Cancel keeps the window (the next change saves it again).
+      let totals: ReturnType<typeof windowCloseTotals> | null = null;
+      try {
+        totals = windowCloseTotals();
+      } catch {
+        // Told as unchecked below.
+      }
       const again = await useWindowClose.getState().ask({
-        ...windowCloseTotals(),
+        ...(totals ?? { count: 0, tabs: 0, unsure: true, tables: [], queries: 0, transfers: 0, unchecked: true }),
         quitting: request.quitting,
         saveFailed: true,
       });
@@ -849,7 +864,9 @@ export function startSessionAutosave(): () => void {
     try {
       await ipc.windowCloseConfirmed();
     } catch {
-      // The backend closes on its own after its fallback delay.
+      // The backend closes on its own after its fallback delay; if the window is still here,
+      // its next close asks again.
+      discarded = false;
     }
   };
   let unlisten: (() => void) | null = null;

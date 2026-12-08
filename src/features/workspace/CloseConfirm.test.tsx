@@ -168,3 +168,25 @@ test("cancel gives the focus back through guardFocusRestore (the focused pane in
   expect(opener).toHaveFocus();
   opener.remove();
 });
+
+test("a huge or hostile table name is cut, isolated and wrapped", async () => {
+  const huge = "x".repeat(1024 * 1024);
+  const hostile = "a\u202Eb\u2067c";
+  ask(req({ tables: [huge, hostile], count: 2, tabs: 2 }));
+  render(<CloseConfirm />);
+  const dialog = await screen.findByRole("dialog");
+  const text = dialog.getAttribute("aria-describedby");
+  const message = (text && document.getElementById(text)?.textContent) || "";
+  expect(message.length).toBeLessThan(300);
+  // The direction controls the name carried are gone; the cut name (it holds "…") is isolated.
+  expect(message).not.toMatch(/[\u202A-\u202E\u2066\u2067]/);
+  expect(message).toContain(", abc");
+  expect(message).toMatch(/\u2068x+…\u2069/);
+  expect(document.getElementById(text as string)).toHaveClass("break-words");
+});
+
+test("the tab question bounds its table name the same way", () => {
+  const msg = strings.grid.discardConfirm(1, "y".repeat(5000));
+  expect(msg.length).toBeLessThan(120);
+  expect(strings.grid.discardConfirm(2, "public.orders")).toBe("Discard 2 pending changes to public.orders?");
+});

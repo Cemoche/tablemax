@@ -13,6 +13,7 @@ import { formatShortcut } from "../../lib/platform";
 import { usePendingChanges } from "../../stores/pendingChanges";
 import { DEFAULT_SETTINGS, useSettings } from "../../stores/settings";
 import { type Workspace, sqlCapabilities, useWorkspaces } from "../../stores/workspaces";
+import { useWindowClose } from "../../stores/windowClose";
 import { registerEditorCommands } from "../editor/editorCommands";
 import { CommandPalette } from "./CommandPalette";
 
@@ -567,4 +568,23 @@ test("palette_process_list_row: not listed while the connection list is shown (n
   await openActions();
   expect(screen.getByText(strings.palette.action.newQuery)).toBeInTheDocument();
   expect(processListOption()).toBeUndefined();
+});
+
+test("the window's close question closes an open palette (its backdrop would cover the question)", async () => {
+  await open(MOD_P);
+  await screen.findByRole("dialog", { name: strings.palette.label });
+  act(() => {
+    void useWindowClose.getState().ask({
+      quitting: false,
+      count: 1,
+      tabs: 1,
+      unsure: false,
+      tables: ["t"],
+      queries: 0,
+      transfers: 0,
+      saveFailed: false,
+    });
+  });
+  await waitFor(() => expect(screen.queryByRole("dialog", { name: strings.palette.label })).toBeNull());
+  act(() => useWindowClose.getState().cancel());
 });

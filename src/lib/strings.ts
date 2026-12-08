@@ -2,10 +2,26 @@
 const truncatedNote = (rows: number, truncated: boolean) =>
   truncated ? ` (truncated to first ${rows.toLocaleString("en-US")})` : "";
 
+/** Longest table name a question prints; the rest is cut (a name is data, of any length). */
+const NAME_MAX = 60;
+/** Direction controls, which a name must not smuggle into a sentence (they reorder what follows). */
+const BIDI_CONTROLS = /[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/g;
+
+/**
+ * A table name (data) as a question prints it: direction controls removed, cut to NAME_MAX
+ * characters, and isolated (FSI...PDI) when it holds non-ASCII text so that right-to-left letters
+ * cannot reorder the sentence around them. Plain ASCII names are printed as they are.
+ */
+export function questionName(name: string): string {
+  const clean = [...name.slice(0, NAME_MAX * 4).replace(BIDI_CONTROLS, "")];
+  const text = clean.length > NAME_MAX ? `${clean.slice(0, NAME_MAX - 1).join("")}…` : clean.join("");
+  return /[^\x20-\x7e]/.test(text) ? `\u2068${text}\u2069` : text;
+}
+
 /** The first tables of a close question, then how many more (names are data: no markup). */
 function windowCloseTables(tables: readonly string[]): string {
   const shown = [...new Set(tables)];
-  const head = shown.slice(0, 3).join(", ");
+  const head = shown.slice(0, 3).map(questionName).join(", ");
   return shown.length > 3 ? `${head} and ${shown.length - 3} more` : head;
 }
 
@@ -655,7 +671,7 @@ export const strings = {
     discardTitle: "Discard pending changes?",
     /** `table` names the tab's table (split view: two tables may have pending changes). */
     discardConfirm: (n: number, table?: string | null) =>
-      `Discard ${n.toLocaleString("en-US")} pending ${n === 1 ? "change" : "changes"}${table ? ` to ${table}` : ""}?`,
+      `Discard ${n.toLocaleString("en-US")} pending ${n === 1 ? "change" : "changes"}${table ? ` to ${questionName(table)}` : ""}?`,
     discardConfirmWorkspace: (n: number, tabs: number) =>
       `Discard ${n.toLocaleString("en-US")} pending ${n === 1 ? "change" : "changes"} in ${tabs} ${tabs === 1 ? "tab" : "tabs"}?`,
     discardOk: "Discard",
@@ -1067,6 +1083,8 @@ export const strings = {
       queries: (n: number) => `${n.toLocaleString("en-US")} ${n === 1 ? "query is" : "queries are"} still running and will be cancelled.`,
       transfers: (n: number) =>
         `${n.toLocaleString("en-US")} ${n === 1 ? "import or export is" : "imports or exports are"} still in progress and will be cancelled.`,
+      /** The pending state could not be read: nothing is known about what would be lost. */
+      unchecked: "TableMax could not check what is pending in this window: closing may lose changes or interrupt work.",
       saveFailed: "The session could not be saved: this window's tabs may not come back at the next start.",
     },
     // Plan 4 review fixes: the restored database could not be selected again.

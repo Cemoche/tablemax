@@ -27,6 +27,7 @@ export function CloseConfirm() {
 export function windowCloseMessage(req: WindowCloseRequest): string {
   const w = strings.session.windowClose;
   const parts: string[] = [];
+  if (req.unchecked) parts.push(w.unchecked);
   if (req.count > 0 || req.unsure) {
     parts.push(req.unsure ? w.changesUnsure(req.count, req.tabs, req.tables) : w.changes(req.count, req.tabs, req.tables));
   }
@@ -49,7 +50,7 @@ function WindowCloseConfirm({ req }: { req: WindowCloseRequest }) {
   const cancel = useWindowClose((s) => s.cancel);
   // A running commit (or one that lost its connection) may be written, and a session that
   // could not be saved is not discarded either: "anyway", not "discard".
-  const unsure = req.unsure || req.saveFailed;
+  const unsure = req.unsure || req.saveFailed || req.unchecked === true;
   return (
     <ConfirmDialog
       title={req.quitting ? w.quitTitle : w.closeTitle}
@@ -58,7 +59,12 @@ function WindowCloseConfirm({ req }: { req: WindowCloseRequest }) {
       cancelLabel={w.cancel}
       aboveDialogs
       onConfirm={discard}
-      onCancel={cancel}
+      onCancel={() => {
+        cancel();
+        // An open palette closed for this question and took its field with it: the focused
+        // pane's content takes the focus (checked once the question has unmounted).
+        refocusAfterClose();
+      }}
     />
   );
 }
