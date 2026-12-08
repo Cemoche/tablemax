@@ -2406,10 +2406,7 @@ impl SessionManager {
     }
 
     /// Closes the taken workspaces at the same time; the first error.
-    fn close_all(
-        &self,
-        mut taken: Vec<TakenWorkspace>,
-    ) -> std::pin::Pin<Box<dyn Future<Output = AppResult<()>> + Send + '_>> {
+    fn close_all(&self, mut taken: Vec<TakenWorkspace>) -> Closing<'_> {
         Box::pin(async move {
             let Some((id, ws, sessions)) = taken.pop() else {
                 return Ok(());
@@ -2423,6 +2420,8 @@ impl SessionManager {
 
 /// A workspace taken out of the map: its id, itself and its SQL sessions.
 type TakenWorkspace = (String, Workspace, Vec<Arc<SqlSession>>);
+/// The close of several workspaces ([`SessionManager::close_all`]).
+type Closing<'a> = std::pin::Pin<Box<dyn Future<Output = AppResult<()>> + Send + 'a>>;
 
 fn history_entry(
     connection_id: &str,

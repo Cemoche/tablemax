@@ -255,7 +255,13 @@ mod tests {
             check(&fx.mgr, MAIN, &args).unwrap_or_else(|e| panic!("{args}: {e:?}"));
         }
         // Once the other window's workspace is closed, its ids name nothing any more.
-        let (workspace, session) = (fx.other.workspace.clone(), fx.other.session.clone());
+        let Held {
+            workspace,
+            session,
+            job,
+        } = fx.other;
+        // Its transfer ended: the close does not wait for it.
+        drop(job);
         fx.mgr.close_workspace(&workspace).await.unwrap();
         check(
             &fx.mgr,
