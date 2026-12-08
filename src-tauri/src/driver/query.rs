@@ -521,7 +521,8 @@ impl Builder {
         }
         let v = &f.values[0];
         let mut parts = Vec::new();
-        for c in info.columns.iter().filter(|c| !holds_bytes(self.d, c)) {
+        let d = self.d;
+        for c in info.columns.iter().filter(|c| !holds_bytes(d, c)) {
             let q = quote_ident(self.d, &c.name);
             let lhs = self.as_text(&q);
             parts.push(match f.op {

@@ -1744,8 +1744,9 @@ impl MySession {
 
     /// Neither the bound values (user data) nor the statement outlive a [`Self::run_prepared`]:
     /// cleared in one round trip (the variables first: a failed `DEALLOCATE` cannot skip
-    /// them). Run once the statement's cancel settled, so no `KILL QUERY` is aimed at it;
-    /// retried once for one that still landed. Best effort.
+    /// them). `run_bound` runs it once the statement's cancel settled, so no `KILL QUERY`
+    /// is aimed at it (`apply` after each statement of its transaction); retried once for
+    /// one that still landed. Best effort.
     async fn clear_prepared(conn: &mut Conn, params: usize, prepared: bool) {
         let clear: Vec<String> = std::iter::once(SQL_VAR.to_string())
             .chain(param_vars(params))
@@ -1947,7 +1948,7 @@ impl MySession {
             let mut result = if stmt.params.is_empty() {
                 Self::run_on(conn, json_cache, self.mariadb, &stmt.sql, false).await
             } else {
-                Self::run_prepared(
+                let (out, prepared) = Self::run_prepared(
                     conn,
                     json_cache,
                     self.mariadb,
@@ -1955,7 +1956,11 @@ impl MySession {
                     &stmt.params,
                     false,
                 )
-                .await
+                .await;
+                if !matches!(&out, Err(e) if e.kind == ErrorKind::ConnectionLost) {
+                    Self::clear_prepared(conn, stmt.params.len(), prepared).await;
+                }
+                out
             }
             .map(|(_, n)| n);
             if self.canceller.requested_seq.load(Ordering::SeqCst) == my_seq {
