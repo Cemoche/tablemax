@@ -501,6 +501,23 @@ test("Row details shows the selected row, follows it and edits it through the st
   expect(screen.getByRole("complementary", { name: strings.grid.rowDetails })).toBeInTheDocument();
 });
 
+test("Row details: a new row's field typed into and erased again goes back to DEFAULT", async () => {
+  vi.mocked(ipc.tablePage).mockResolvedValue(lines(1));
+  vi.mocked(ipc.tableCount).mockResolvedValue({ t: "exact", v: 1 });
+  render(<TableDataTab workspaceId="w1" tabId="t1" object={obj} dialect="postgres" />);
+  await waitFor(() => expect(grid?.editing?.model.cell(0, 3).editable).toBe(true));
+  toggleDetails();
+  await userEvent.click(screen.getByRole("button", { name: strings.grid.addRow }));
+  act(() => grid!.editing!.onSelect(0));
+  const note = () => screen.getByLabelText("note") as HTMLTextAreaElement;
+  expect(note()).toHaveAttribute("placeholder", strings.grid.defaultText);
+  await userEvent.type(note(), "a");
+  expect(pending().toChanges("t1")).toEqual([{ kind: "insert", values: [["note", { t: "text", v: "a" }]] }]);
+  await userEvent.type(note(), "{Backspace}");
+  expect(pending().toChanges("t1")).toEqual([{ kind: "insert", values: [] }]);
+  expect(note()).toHaveAttribute("placeholder", strings.grid.defaultText);
+});
+
 /** `lines(n)` with the given `line` values (in that order) and notes. */
 const linesWith = (keys: number[], note = (l: number) => `note ${l}`): ResultSet => ({
   columns: names.map((name) => ({ name, typeName: "x" })),
