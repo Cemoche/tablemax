@@ -48,6 +48,7 @@ const PG_CAPS: Capabilities = {
   databaseSwitch: true,
   throughput: true,
   keyValue: false,
+  boards: false,
 };
 
 /** The backend's WorkspaceInfo; capabilities follow the dialect unless given. */
@@ -222,7 +223,7 @@ test("closing a query tab drops its run state", async () => {
   const id = await open();
   useWorkspaces.getState().openQueryTab(id);
   const tab = ws().tabs[0];
-  useQueryRuns.getState().start(tab.id, 1);
+  useQueryRuns.getState().start(tab.id, ["select 1"]);
   useWorkspaces.getState().closeTab(id, tab.id);
   expect(useQueryRuns.getState().runs[tab.id]).toBeUndefined();
 });
@@ -793,6 +794,7 @@ test("before its first connect a document workspace has the document capabilitie
     databaseSwitch: false,
     throughput: false,
     keyValue: false,
+    boards: false,
   });
 });
 
@@ -810,6 +812,7 @@ test("capabilities_of_uses_kind_before_connect: Redis is key-value, MongoDB stay
     databaseSwitch: false,
     throughput: true,
     keyValue: true,
+    boards: false,
   });
   expect(capabilitiesOf(ws())).toBe(keyValueCapabilities);
   // MongoDB, and a workspace without a dialect saved before `kind` existed: documents.
@@ -997,6 +1000,14 @@ test("capability mirrors: throughput for PostgreSQL and MySQL, not SQLite or doc
   expect(keyValueCapabilities.throughput).toBe(true);
   // A restored workspace (no capabilities yet) follows its dialect.
   expect(capabilitiesOf({ dialect: "sqlite", capabilities: undefined }).throughput).toBe(false);
+});
+
+test("capability mirrors: metrics boards stay off on every engine until they ship", () => {
+  // Mirror of `driver::capabilities` (`capabilities_per_kind` in Rust).
+  for (const dialect of ["postgres", "mySql", "sqlite"] as const) {
+    expect(sqlCapabilities(dialect).boards, dialect).toBe(false);
+  }
+  expect(documentCapabilities.boards).toBe(false);
 });
 
 test("openQueryTab asks for the focus of the new tab (#39)", async () => {

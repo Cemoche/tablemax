@@ -319,6 +319,9 @@ pub struct Capabilities {
     pub throughput: bool,
     /// Keys and a command console instead of tables and SQL (Redis).
     pub key_value: bool,
+    /// Metrics boards (`boards.rs`): off on every engine until the feature ships. The
+    /// backend does not read it; it refuses boards by dialect.
+    pub boards: bool,
 }
 
 pub fn capabilities(kind: DriverKind) -> Capabilities {
@@ -332,6 +335,7 @@ pub fn capabilities(kind: DriverKind) -> Capabilities {
         database_switch: false,
         throughput: true,
         key_value: false,
+        boards: false,
     };
     match kind {
         DriverKind::Postgres => Capabilities {
@@ -355,6 +359,7 @@ pub fn capabilities(kind: DriverKind) -> Capabilities {
             // Not counted: the driver opens its own connections (several hosts, SRV).
             throughput: false,
             key_value: false,
+            boards: false,
         },
         DriverKind::Redis => Capabilities {
             sql_editor: false,
@@ -366,6 +371,7 @@ pub fn capabilities(kind: DriverKind) -> Capabilities {
             database_switch: false,
             throughput: true,
             key_value: true,
+            boards: false,
         },
     }
 }
@@ -429,6 +435,7 @@ mod tests {
             database_switch: false,
             throughput: true,
             key_value: false,
+            boards: false,
         };
         assert_eq!(
             capabilities(DriverKind::Postgres),
@@ -458,6 +465,7 @@ mod tests {
             database_switch: false,
             throughput: false,
             key_value: false,
+            boards: false,
         };
         assert_eq!(capabilities(DriverKind::MongoDb), only_documents);
         // Redis: keys and a console; its own stream is counted (#112).
@@ -471,6 +479,7 @@ mod tests {
             database_switch: false,
             throughput: true,
             key_value: true,
+            boards: false,
         };
         assert_eq!(capabilities(DriverKind::Redis), only_keys);
         assert_eq!(DriverKind::Redis.dialect(), None);
@@ -484,7 +493,7 @@ mod tests {
             serde_json::json!({
                 "sqlEditor": true, "gridEditing": true, "routines": true, "ddl": true,
                 "foreignKeys": true, "documents": false, "databaseSwitch": true,
-                "throughput": true, "keyValue": false
+                "throughput": true, "keyValue": false, "boards": false
             })
         );
         let wire = serde_json::to_value(capabilities(DriverKind::Redis)).unwrap();

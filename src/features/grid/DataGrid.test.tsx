@@ -495,7 +495,7 @@ test("results_grid_actions_parity (#141): the actions the SQL results grid takes
   const run: QueryRun = {
     id: 1,
     running: false,
-    total: 1,
+    statements: ["select 1"],
     results: [{ index: 0, outcome: { result: data, rowsAffected: null, elapsedMs: 1 } }],
     error: null,
     cancelled: false,

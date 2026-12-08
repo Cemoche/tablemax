@@ -338,6 +338,7 @@ export function sqlCapabilities(dialect: Dialect): Capabilities {
     // A SQLite file has no network traffic.
     throughput: dialect !== "sqlite",
     keyValue: false,
+    boards: false,
   };
 }
 
@@ -352,6 +353,7 @@ export const documentCapabilities: Capabilities = {
   databaseSwitch: false,
   throughput: false,
   keyValue: false,
+  boards: false,
 };
 
 /** The capabilities of a key-value connection (mirror of `driver::capabilities(Redis)`). */
@@ -365,6 +367,7 @@ export const keyValueCapabilities: Capabilities = {
   databaseSwitch: false,
   throughput: true,
   keyValue: true,
+  boards: false,
 };
 
 /**

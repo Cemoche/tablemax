@@ -239,6 +239,7 @@ test("SQLite has no network: no slot and no polling (#112)", async () => {
       databaseSwitch: false,
       throughput: false,
       keyValue: false,
+      boards: false,
     },
   });
   render(<StatusPill workspace={sqlite} />);

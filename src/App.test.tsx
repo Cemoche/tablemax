@@ -76,6 +76,7 @@ const info = {
     databaseSwitch: true,
     throughput: true,
     keyValue: false,
+    boards: false,
   },
 };
 const passwordRequired = { kind: "auth", message: "password required" };

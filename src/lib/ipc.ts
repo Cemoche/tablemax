@@ -4,6 +4,9 @@ import { Channel, invoke } from "@tauri-apps/api/core";
 import type {
   AppFlags,
   ApplyOutcome,
+  Board,
+  BoardSaveOutcome,
+  BoardSummary,
   Catalog,
   CellValue,
   CommandCheck,
@@ -29,6 +32,7 @@ import type {
   RowKey,
   Settings,
   StringValue,
+  StatementOutcome,
   TableInfo,
   Throughput,
   ValuePage,
@@ -251,6 +255,37 @@ export const savedQueryRename = (connectionId: string, from: string, to: string)
 
 export const savedQueryDelete = (connectionId: string, name: string) =>
   invoke<void>("saved_query_delete", { connectionId, name });
+
+// ---- Metrics boards (commands in boards.rs / manager.rs) ----
+
+/** The boards saved for a connection, sorted by name. */
+export const boardsList = (connectionId: string) =>
+  invoke<BoardSummary[]>("boards_list", { connectionId });
+
+export const boardGet = (boardId: string) => invoke<Board>("board_get", { boardId });
+
+/**
+ * Validates and saves the whole board (an empty `id` creates it). `changed`: it was saved
+ * elsewhere since it was read; nothing was written and `v` is the saved version.
+ */
+export const boardSave = (board: Board) => invoke<BoardSaveOutcome>("board_save", { board });
+
+export const boardDelete = (boardId: string) => invoke<void>("board_delete", { boardId });
+
+/**
+ * Opens a dedicated read-only session for a board tab (on the workspace's current
+ * database); close it with `sqlSessionClose`, cancel a query with `sqlCancel`.
+ */
+export const boardSessionOpen = (workspaceId: string) =>
+  invoke<string>("board_session_open", { workspaceId });
+
+/**
+ * Runs one widget query on a board session (one read statement, read-only transaction,
+ * capped rows, server time limit). Safe mode `confirmAll`: rejects with
+ * `confirmationRequired` unless `confirmed`.
+ */
+export const boardQuery = (sessionId: string, sql: string, confirmed = false) =>
+  invoke<StatementOutcome>("board_query", { sessionId, sql, confirmed });
 
 // ---- Completion catalog, routines and database switching ----
 

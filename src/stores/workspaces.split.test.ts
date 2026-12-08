@@ -52,6 +52,7 @@ const PG_CAPS: Capabilities = {
   databaseSwitch: true,
   throughput: true,
   keyValue: false,
+  boards: false,
 };
 
 const DOC_CAPS: Capabilities = {
