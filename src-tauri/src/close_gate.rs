@@ -193,6 +193,13 @@ pub trait CloseTarget: Clone + Send + 'static {
     fn close(&self);
     /// Runs `fire` once [`CLOSE_FALLBACK`] elapsed, off the event loop.
     fn after_fallback(&self, fire: Fallback);
+    /// Says on stderr that the fallback, not the page, closed this window. Best effort:
+    /// `eprintln!` panics when stderr is a closed pipe, a write whose error is dropped
+    /// does not.
+    fn fallback_closed(&self) {
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr(), "{}", fallback_notice(self.label()));
+    }
 }
 
 /// A close request of a window, or an exit request of the app (given the main window).
@@ -234,11 +241,13 @@ pub fn cancel_close<T: CloseTarget>(target: &T) -> bool {
 
 /// The fallback timer of `round` fired: closes the window that armed it, only while that
 /// round is still pending there (never while the user is asked, nor for an older round),
-/// and says so on stderr: a close that waited for the fallback is a page that did not answer.
+/// then says so on stderr: a close that waited for the fallback is a page that did not
+/// answer. The close comes first: the fallback is the safety net of a frozen page, and
+/// nothing about reporting it may keep the window open.
 pub fn fallback_close<T: CloseTarget>(target: &T, round: u64) {
     if target.gate().fallback(target.label(), round) {
-        eprintln!("{}", fallback_notice(target.label()));
         target.close();
+        target.fallback_closed();
     }
 }
 
@@ -401,6 +410,9 @@ mod tests {
         flushes: Arc<AtomicUsize>,
         closes: Arc<AtomicUsize>,
         fallbacks: Arc<Mutex<Vec<Option<Fallback>>>>,
+        notices: Arc<AtomicUsize>,
+        /// The fallback notice panics, as `eprintln!` does on a closed stderr.
+        notice_panics: bool,
     }
 
     impl Default for FakeWindow {
@@ -427,6 +439,10 @@ mod tests {
         fn after_fallback(&self, fire: Fallback) {
             self.fallbacks.lock().unwrap().push(Some(fire));
         }
+        fn fallback_closed(&self) {
+            self.notices.fetch_add(1, Ordering::SeqCst);
+            assert!(!self.notice_panics, "stderr is a closed pipe");
+        }
     }
 
     impl FakeWindow {
@@ -437,6 +453,8 @@ mod tests {
                 flushes: Arc::default(),
                 closes: Arc::default(),
                 fallbacks: Arc::default(),
+                notices: Arc::default(),
+                notice_panics: false,
             }
         }
         /// Another window of the same app: its own label, the app's one gate.
@@ -723,5 +741,61 @@ mod tests {
         assert!(!hold_close(&other));
         assert_eq!((main.counts(), other.counts()), ((0, 0), (1, 0)));
         assert!(on_close_requested(&main), "main's close still waits for its own page");
+    }
+
+    #[test]
+    fn handler_fallback_closes_before_it_reports() {
+        // The window is closed even when the notice cannot be written: reporting comes
+        // after the close, so a failure there (stderr closed) leaves no frozen window open.
+        let w = FakeWindow {
+            notice_panics: true,
+            ..FakeWindow::default()
+        };
+        assert!(on_close_requested(&w));
+        let fired = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| w.fire_fallback(0)));
+        assert!(fired.is_err(), "the fake's notice panicked");
+        assert_eq!(w.counts(), (1, 1), "the window was closed first");
+        assert_eq!(w.notices.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn handler_reports_only_a_close_by_the_fallback() {
+        let w = FakeWindow::default();
+        assert!(on_close_requested(&w));
+        confirm_close(&w);
+        w.fire_fallback(0);
+        assert_eq!(w.notices.load(Ordering::SeqCst), 0, "the page answered: nothing to report");
+        let silent = FakeWindow::default();
+        assert!(on_close_requested(&silent));
+        silent.fire_fallback(0);
+        assert_eq!((silent.counts(), silent.notices.load(Ordering::SeqCst)), ((1, 1), 1));
+    }
+
+    /// The body of `fn <name>(&self…)` in the `CloseTarget` of the real window.
+    fn real_window_method(name: &str) -> &'static str {
+        let source = include_str!("close_gate.rs");
+        let block = &source[source.find("CloseTarget for tauri::Window<R> {").unwrap()..];
+        let method = &block[block.find(&format!("    fn {name}(&self")).unwrap()..];
+        &method[..method.find("\n    }\n").unwrap()]
+    }
+
+    #[test]
+    fn real_window_flushes_its_own_page_only() {
+        // `emit` reaches the listeners of every window; the flush request goes to the
+        // closing window alone, as a `WebviewWindow` target (what its page listens on).
+        let body = real_window_method("request_flush");
+        assert!(body.contains("self.emit_to("), "{body}");
+        assert!(body.contains("EventTarget::webview_window(tauri::Window::label(self))"), "{body}");
+        assert!(!body.contains(".emit("), "{body}");
+    }
+
+    #[test]
+    fn nothing_on_the_fallback_path_panics_on_a_closed_stderr() {
+        // `eprintln!` panics when stderr is gone; inside the fallback's task that would
+        // leave a frozen window open for good.
+        let source = include_str!("close_gate.rs");
+        let production = &source[..source.find("#[cfg(test)]").unwrap()];
+        assert!(!production.contains(concat!("eprint", "ln!(")), "use a write whose error is dropped");
+        assert!(!production.contains(concat!("print", "ln!(")));
     }
 }
