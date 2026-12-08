@@ -4,15 +4,18 @@
 #   pwsh scripts/release-smoke-windows.ps1 -Installer <TableMax_<v>_x64-setup.exe> -Version <v>
 #       [-Seconds 20] [-Screenshot <file.png>]
 # Installs it silently for the current user; checks its uninstall entry
-# (HKCU\...\Uninstall\TableMax: DisplayVersion = <v>, InstallLocation under %LOCALAPPDATA%);
-# starts the executable found in InstallLocation; expects its main window "TableMax" within
-# 30 s and the app still running <Seconds> later; saves a screenshot of the screen; asks the
-# window to close as a user would (the app's close handshake, close_gate) and expects the app
-# to exit within 10 s; expects %APPDATA%\io.github.cemoche.tablemax\app.db; uninstalls
-# silently and expects the executable and the uninstall entry gone. Prints the WebView2
-# Runtime version. One line per check, "ok   ..." or "FAIL ..." (as scripts/release-smoke.sh),
-# then exit code 0 when every check passed, 1 otherwise. Windows only; refuses to run when
-# TableMax is already installed for this user. The data directory is left in place.
+# (HKCU\...\Uninstall\TableMax: DisplayVersion = <v>, InstallLocation under %LOCALAPPDATA%,
+# UninstallString = <InstallLocation>\uninstall.exe) and that no machine-wide (HKLM) entry
+# exists; starts the executable found in InstallLocation; expects its main window "TableMax"
+# within 30 s and the app still running <Seconds> later; saves a screenshot of the screen;
+# asks the window to close as a user would and expects the window gone before close_gate's
+# 2 s fallback (the frontend answered its session flush) and the app exited within 10 s;
+# expects %APPDATA%\io.github.cemoche.tablemax\app.db; uninstalls silently and expects the
+# executable and the uninstall entry gone and app.db kept. Prints the WebView2 Runtime
+# version. One line per check, "ok   ..." or "FAIL ..." (as scripts/release-smoke.sh), then
+# exit code 0 when every check passed, 1 otherwise. Windows only; refuses to run when
+# TableMax is already installed. On a failure after the installation it uninstalls again;
+# the data directory is always left in place.
 [CmdletBinding()]
 param(
   [Parameter(Mandatory)] [string] $Installer,
@@ -27,6 +30,9 @@ $ErrorActionPreference = 'Stop'
 $ProductName = 'TableMax'                   # productName in src-tauri/tauri.conf.json
 $Identifier = 'io.github.cemoche.tablemax'  # identifier: names the data directory
 $UninstallKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\$ProductName"
+$MachineUninstallKeys = @("HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\$ProductName",
+  "HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\$ProductName")
+$CloseFallback = 2       # seconds: CLOSE_FALLBACK in src-tauri/src/close_gate.rs
 $WindowTimeout = 30
 $ExitTimeout = 10
 $InstallTimeout = 300    # the installer may download the WebView2 bootstrapper
@@ -34,6 +40,9 @@ $UninstallTimeout = 60
 
 function Ok([string] $Message) { Write-Output "ok   $Message" }
 function Info([string] $Message) { Write-Output "info $Message" }
+# A failed check after which the next ones still mean something: reported, the run goes on.
+$script:SoftFailures = 0
+function Fail([string] $Message) { Write-Output "FAIL $Message"; $script:SoftFailures++ }
 
 # A registry value, or $null when the key has no such value.
 function Get-RegValue($Item, [string] $Name) {
@@ -105,6 +114,10 @@ try {
   if (Test-Path -LiteralPath $UninstallKey) {
     throw "$ProductName is already installed for this user ($UninstallKey): uninstall it first"
   }
+  $machine = @($MachineUninstallKeys | Where-Object { Test-Path -LiteralPath $_ })
+  if ($machine.Count -gt 0) { throw "$ProductName is already installed for all users ($($machine -join ', '))" }
+  Add-Type -Namespace TableMaxSmoke -Name User32 -MemberDefinition `
+    '[DllImport("user32.dll")] public static extern bool IsWindow(IntPtr hWnd);'
   $data = Join-Path $env:APPDATA $Identifier
   if (Test-Path -LiteralPath $data) { Info "data directory $data existed before this run" }
 
@@ -135,7 +148,15 @@ try {
   }
   $exe = $exes[0].FullName
   Ok "installed per user in $location, executable $($exes[0].Name)"
-  if (-not $uninstaller) { throw "uninstall entry $UninstallKey has no UninstallString" }
+  $expectedUninstaller = Join-Path $location 'uninstall.exe'
+  if (-not [string]::Equals($uninstaller, $expectedUninstaller, [StringComparison]::OrdinalIgnoreCase)) {
+    throw "uninstall entry UninstallString is '$uninstaller', expected '$expectedUninstaller'"
+  }
+  if (-not (Test-Path -LiteralPath $uninstaller -PathType Leaf)) { throw "no $uninstaller" }
+  Ok 'UninstallString is <InstallLocation>\uninstall.exe'
+  $machine = @($MachineUninstallKeys | Where-Object { Test-Path -LiteralPath $_ })
+  if ($machine.Count -gt 0) { throw "machine-wide uninstall entry $($machine -join ', '): not a per-user install" }
+  Ok 'no machine-wide (HKLM) uninstall entry'
 
   $webview = Get-WebView2Version
   if ($webview) { Info "WebView2 Runtime $webview" } else { Info 'WebView2 Runtime: no EdgeUpdate registry entry found' }
@@ -164,15 +185,35 @@ try {
     Ok "screenshot $path ($size)"
   }
 
-  # Close like a user (WM_CLOSE): the close handshake runs, then the app exits.
+  # Close like a user (WM_CLOSE). close_gate holds the window back until the frontend has
+  # saved its session and answered (window_close_confirmed), or closes it itself after its
+  # 2 s fallback, when the session may be lost. The window's lifetime tells the two apart;
+  # the process exit (WebView2 shutdown included) is checked on its own.
+  $app.Refresh()
+  $hwnd = $app.MainWindowHandle
+  if ($hwnd -eq [IntPtr]::Zero) { throw 'the main window is gone before the close request' }
   $clock.Restart()
   if (-not $app.CloseMainWindow()) { throw 'could not send the close message to the main window' }
-  if (-not $app.WaitForExit($ExitTimeout * 1000)) {
+  while ([TableMaxSmoke.User32]::IsWindow($hwnd) -and $clock.Elapsed.TotalSeconds -lt $ExitTimeout) {
+    Start-Sleep -Milliseconds 10
+  }
+  $closedAfter = $clock.Elapsed.TotalSeconds
+  if ([TableMaxSmoke.User32]::IsWindow($hwnd)) {
+    throw "the main window was still open ${ExitTimeout}s after it was asked to close"
+  }
+  $closed = 'main window closed {0:N2}s after the close request' -f $closedAfter
+  if ($closedAfter -ge $CloseFallback) {
+    Fail "$closed, at or past close_gate's ${CloseFallback}s fallback: the frontend did not answer its session flush in time"
+  } else {
+    Ok "$closed, before close_gate's ${CloseFallback}s fallback (the frontend answered its session flush)"
+  }
+  $left = [Math]::Max(0, $ExitTimeout * 1000 - [int] $clock.ElapsedMilliseconds)
+  if (-not $app.WaitForExit($left)) {
     throw "the app was still running ${ExitTimeout}s after its window was asked to close"
   }
   $app.WaitForExit()
   if ($app.ExitCode -ne 0) { throw "the app exited with $($app.ExitCode) after its window was asked to close" }
-  Ok ("app exited (code 0) {0:N1}s after its window was asked to close" -f $clock.Elapsed.TotalSeconds)
+  Ok ('app exited (code 0) {0:N2}s after the close request' -f $clock.Elapsed.TotalSeconds)
 
   $db = Join-Path $data 'app.db'
   if (-not (Test-Path -LiteralPath $db -PathType Leaf)) { throw "no $db after a run of the app" }
@@ -187,6 +228,9 @@ try {
   if (Test-Path -LiteralPath $exe) { throw "$exe still there ${UninstallTimeout}s after the silent uninstall" }
   if (-not $gone) { throw "uninstall entry $UninstallKey still there ${UninstallTimeout}s after the silent uninstall" }
   Ok 'uninstalled silently (/S): executable and uninstall entry gone'
+  if (-not (Test-Path -LiteralPath $db -PathType Leaf)) { throw "the silent uninstall removed ${db}, user data that must stay" }
+  Ok "user data kept by the uninstaller: $db"
+  if ($script:SoftFailures -gt 0) { $status = 1 }
 } catch {
   Write-Output "FAIL $($_.Exception.Message)"
   $status = 1
@@ -197,7 +241,11 @@ try {
   if ($installed -and -not $uninstalled -and $uninstaller -and (Test-Path -LiteralPath $uninstaller)) {
     try {
       $null = Invoke-Program $uninstaller @('/S') $UninstallTimeout
-      Info 'cleanup: ran the silent uninstall'
+      if (Wait-Until { -not (Test-Path -LiteralPath $UninstallKey) } $UninstallTimeout) {
+        Info 'cleanup: uninstalled silently'
+      } else {
+        Info "cleanup: $UninstallKey still there ${UninstallTimeout}s after the silent uninstall"
+      }
     } catch { Info "cleanup: the silent uninstall failed: $($_.Exception.Message)" }
   }
 }
