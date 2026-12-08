@@ -76,6 +76,8 @@ pub const COMMIT_ALREADY_RUNNING: &str = "a commit is already running in this wo
 pub const CANCEL_RESEND_INTERVAL: Duration = Duration::from_millis(100);
 /// Upper bound on how long `cancel` keeps re-sending.
 pub const CANCEL_TIMEOUT: Duration = Duration::from_secs(5);
+/// `cancel` when the statement still runs at [`CANCEL_TIMEOUT`].
+pub const CANCEL_TIMED_OUT: &str = "cancel timed out: the statement is still running";
 const POLL: Duration = Duration::from_millis(10);
 /// Upper bound on opening an SSH tunnel (config, connect, key exchange, auth), so a
 /// stalled server cannot hold a workspace (and its close) forever.
@@ -480,8 +482,9 @@ fn ssh_of(cfg: &ConnectionConfig) -> Option<&SshSettings> {
 /// even if another cancel loop is already active), then sends the driver cancel and
 /// re-sends it every [`CANCEL_RESEND_INTERVAL`] until the in-flight statement
 /// returns, for at most [`CANCEL_TIMEOUT`]. Only the re-send loop is deduplicated.
-/// On timeout the request stays recorded (the batch stops after the statement); the
-/// last canceller error, if any, is returned.
+/// On timeout the request stays recorded (the batch stops after the statement) but the
+/// statement still runs, so it is an error: the last canceller error if any, else
+/// Connection [`CANCEL_TIMED_OUT`].
 async fn request_cancel(entry: &SqlSession) -> AppResult<()> {
     let Some(ctl) = entry.current().clone() else {
         return Ok(());
@@ -500,7 +503,9 @@ async fn request_cancel(entry: &SqlSession) -> AppResult<()> {
     while ctl.in_statement.load(SeqCst) {
         let now = Instant::now();
         if now >= deadline {
-            return last_err.map_or(Ok(()), Err);
+            return Err(
+                last_err.unwrap_or_else(|| AppError::new(ErrorKind::Connection, CANCEL_TIMED_OUT))
+            );
         }
         last_err = match tokio::time::timeout(deadline - now, entry.canceller.cancel()).await {
             Ok(Ok(())) => None,
@@ -1731,7 +1736,9 @@ impl SessionManager {
         Ok(())
     }
 
-    /// Cancels the batch running on the session; `Ok(())` when idle.
+    /// Cancels the batch running on the session; `Ok(())` when idle or once the running
+    /// statement returned, an error when it still runs at [`CANCEL_TIMEOUT`] (the batch
+    /// still stops after it).
     pub async fn cancel(&self, session_id: &str) -> AppResult<()> {
         let entry = self.sql_entry(session_id)?;
         request_cancel(&entry).await
@@ -3425,7 +3432,12 @@ mod tests {
             tokio::spawn(async move { mgr.execute_batch(&s, sql(&["a"]), false, sink).await });
         c.wait_for("started0").await;
         let start = tokio::time::Instant::now();
-        fx.mgr.cancel(&sid).await.unwrap();
+        // Every cancel was sent fine, but the statement still runs: not a success.
+        let err = fx.mgr.cancel(&sid).await.unwrap_err();
+        assert_eq!(
+            (err.kind, err.message.as_str()),
+            (ErrorKind::Connection, CANCEL_TIMED_OUT)
+        );
         let took = start.elapsed();
         assert!(
             took >= Duration::from_secs(5) && took < Duration::from_secs(6),
