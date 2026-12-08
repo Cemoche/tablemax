@@ -304,8 +304,13 @@ export const strings = {
     // Task 4: capsule tab bar.
     back: "Back",
     forward: "Forward",
+    // The split button: a toggle (aria-pressed) that keeps this name; its tooltip says what a
+    // press does (#267).
     split: "Split view",
-    splitSoon: "Split view is not available yet",
+    splitRight: "Split Pane Right",
+    closeSplit: "Close Split Pane",
+    // Said to a screen reader when the layout changes (#267): the choice of a direction is heard.
+    splitAnnounce: { right: "Two panes, side by side", down: "Two panes, stacked", closed: "One pane" },
     // Split view (#17, #266): the two panes' names (first, second) by direction, and their separator.
     paneNames: { right: ["Left pane", "Right pane"], down: ["Top pane", "Bottom pane"] },
     resizePanes: "Resize panes",
@@ -314,6 +319,9 @@ export const strings = {
       newTab: "New tab",
       close: "Close",
       closeOthers: "Close others",
+      // #267: without a split the tab opens a pane on the right; with one it changes pane.
+      splitRight: "Split Right",
+      moveToOtherPane: "Move to Other Pane",
       rename: "Rename…",
       renameLabel: "Tab name",
       renameEmpty: "A tab needs a name",
@@ -1058,6 +1066,12 @@ export const strings = {
       discardChanges: "Discard changes",
       previewChanges: "Preview SQL",
       reloadTab: "Reload tab",
+      // Split view (#267).
+      splitRight: "Split Pane Right",
+      splitDown: "Split Pane Down",
+      closeSplit: "Close Split Pane",
+      focusOtherPane: "Focus Other Pane",
+      moveTabToOtherPane: "Move Tab to Other Pane",
     },
   },
   // Plan 4 Task 8: query history panel (right side of the SQL tab).
@@ -1334,6 +1348,111 @@ export const strings = {
       minutes: (m: number, s: number) => `${m} min ${String(s).padStart(2, "0")} s`,
       hours: (h: number, m: number) => `${h} h ${String(m).padStart(2, "0")} min`,
       days: (d: number, h: number) => `${d} d ${h} h`,
+    },
+    /** Stopping processes: the two actions, their confirmation and their results. */
+    kill: {
+      query: "Kill Query",
+      connection: "Kill Connection",
+      queryHint: "Stop the running statement of the selected processes; their sessions stay connected",
+      connectionHint: "Close the sessions of the selected processes; their open transactions are rolled back",
+      needSelection: "Select one or more processes first",
+      noSession: "The process list is not connected",
+      busy: "A kill is already in progress",
+      title: {
+        query: (n: number) => (n === 1 ? "Kill query?" : `Kill ${n.toLocaleString("en-US")} queries?`),
+        connection: (n: number) => (n === 1 ? "Kill connection?" : `Kill ${n.toLocaleString("en-US")} connections?`),
+      },
+      consequence: {
+        query: (n: number) =>
+          n === 1
+            ? "The running statement stops; the session stays connected."
+            : "The running statements stop; the sessions stay connected.",
+        connection: (n: number) =>
+          n === 1
+            ? "The session is closed and its open transaction is rolled back."
+            : "The sessions are closed and their open transactions are rolled back.",
+      },
+      on: (connection: string) => `Connection ${connection}`,
+      statements: (n: number) => (n === 1 ? "The statement that will be sent:" : "The statements that will be sent:"),
+      /** One target: its id, then who it is as the list showed it when the confirmation opened. */
+      target: (id: number, user: string | null, host: string | null, database: string | null) =>
+        [`Process ${id}`, [user, host].filter(Boolean).join("@"), database].filter(Boolean).join(" · "),
+      cancel: "Cancel",
+      confirm: {
+        query: (n: number) => (n === 1 ? "Kill Query" : `Kill ${n.toLocaleString("en-US")} Queries`),
+        connection: (n: number) => (n === 1 ? "Kill Connection" : `Kill ${n.toLocaleString("en-US")} Connections`),
+      },
+      alreadySent: "Already sent: waiting for the server",
+      results: "Kill results",
+      sending: (n: number) =>
+        n === 1
+          ? "Checking 1 process, then sending the kill…"
+          : `Checking ${n.toLocaleString("en-US")} processes, then sending the kill…`,
+      summary: (killed: number, failed: number) =>
+        failed === 0
+          ? `${killed.toLocaleString("en-US")} killed`
+          : `${killed.toLocaleString("en-US")} killed, ${failed.toLocaleString("en-US")} failed`,
+      killedLine: { query: (id: number) => `${id}: query killed`, connection: (id: number) => `${id}: connection killed` },
+      failedLine: (id: number, error: string) => `${id}: ${error}`,
+      /** Reasons written by the interface (the others are the server's own messages). */
+      otherSession: "not sent: another session has this id now",
+      gone: "not sent: it is not in the process list any more",
+      idleNow: "not sent: it is idle, there is no statement to stop",
+      otherQuery: "not sent: it runs another statement now",
+      reconnected: "not sent: the process list reconnected after this was confirmed",
+      noOutcome: "no result was reported for this process",
+      otherStatement: (sql: string) => `a statement other than the confirmed one was reported: ${sql}`,
+      previewMismatch: "the statements returned do not match the selected processes",
+      previewFailed: (message: string) => `Could not prepare the kill: ${message}`,
+      notSent: (message: string) => `Nothing was sent: ${message}`,
+      checkFailed: (message: string) => `the processes could not be checked before the kill (${message})`,
+      requestFailed: (message: string) =>
+        `The kill request failed: ${message}. No process is confirmed as killed; check the refreshed list.`,
+      dismiss: "Dismiss",
+    },
+  },
+  /** Progress and the transfer center (features/transfer, stores/transfers). Names and paths are data: never put them in a string here. */
+  transfer: {
+    center: "Transfers",
+    centerLabel: (running: number) =>
+      running === 0 ? "Transfers" : `Transfers, ${running} running`,
+    list: "Transfers",
+    /** The badge of running transfers, above 9. */
+    badgeMax: "9+",
+    /** Before the last two parts of a long path. */
+    pathLead: "…/",
+    /** Names the progress bar (a transfer's title is its aria-labelledby). */
+    progressValue: (pct: number, rows: string) => `${pct}%, ${rows}`,
+    kind: { export: "Export", import: "Import" },
+    status: { running: "Running", finished: "Done", failed: "Failed", cancelled: "Cancelled" },
+    cancelling: "Cancelling…",
+    cancelWait: "Cancelling: waiting for the transfer to stop.",
+    cancelFailed: (message: string) => `Could not cancel: ${message}`,
+    rows: (n: number) => `${n.toLocaleString("en-US")} ${n === 1 ? "row" : "rows"}`,
+    line: (n: number) => `Line ${n.toLocaleString("en-US")}`,
+    runInBackground: "Run in Background",
+    cancel: "Cancel",
+    copyPath: "Copy path",
+    copied: "Path copied",
+    copyFailed: "Could not copy the path",
+    close: "Close",
+    dismiss: "Dismiss",
+    notes: "Notes",
+    /** A failed or cancelled export wrote nothing under the chosen name (part files are removed). */
+    noFileExport: "No file was written. A file that already had this name is unchanged.",
+    /** A failed or cancelled import is one transaction: rolled back. */
+    nothingImported: "Nothing was imported: the transaction was rolled back.",
+    announce: {
+      finished: (name: string) => `Transfer finished: ${name}`,
+      cancelled: (name: string) => `Transfer cancelled: ${name}`,
+      failed: (name: string) => `Transfer failed: ${name}`,
+    },
+    sizeUnits: ["B", "KB", "MB", "GB", "TB"],
+    size: (value: string, unit: string) => `${value} ${unit}`,
+    elapsed: {
+      seconds: (s: number) => `${s} s`,
+      minutes: (m: number, s: number) => `${m} min ${String(s).padStart(2, "0")} s`,
+      hours: (h: number, m: number) => `${h} h ${String(m).padStart(2, "0")} min`,
     },
   },
   selectPrompt: "Select a connection or create a new one",
