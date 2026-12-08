@@ -19,10 +19,19 @@ const value = (kind: CellContent["kind"], display: string, copyText: string): Ce
 });
 
 /**
- * A float as the grid shows it: at most 15 significant digits (like the sqlite3 shell), so a
- * stored 15.3 does not read 15.299999999999999. Copy and the editor keep the exact value.
+ * A float as the grid shows it: at most 15 significant digits (the sqlite3 shell's `%.15g`),
+ * so a stored 15.3 does not read 15.299999999999999. A whole number that is exact (up to
+ * 2^53 - 1) keeps every digit; from 1e15 up anything else takes the exponent form, so a
+ * rounded value never looks exact. Copy and the editor keep the exact value.
  */
-const shortFloat = (n: number) => String(Number(n.toPrecision(15)));
+function shortFloat(n: number): string {
+  if (Number.isSafeInteger(n)) return String(n);
+  if (Math.abs(n) >= 1e15) {
+    const [mantissa, exp] = n.toExponential(14).split("e");
+    return `${mantissa.replace(/\.?0+$/, "")}e${exp}`;
+  }
+  return String(Number(n.toPrecision(15)));
+}
 
 /**
  * Pure mapping from a wire cell (or "default", the DEFAULT of a new row) to what the grid

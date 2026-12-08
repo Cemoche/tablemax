@@ -75,3 +75,18 @@ test("a float shows at most 15 significant digits but copies its exact value", (
   // An int keeps every digit.
   expect(cellContent({ t: "int", v: 9007199254740991 }).display).toBe("9007199254740991");
 });
+
+test("a whole float that is exact keeps every digit; a bigger or fractional one past 1e15 reads as rounded", () => {
+  // Exact whole numbers (up to 2^53 - 1): shown as they are, never rounded to look exact.
+  expect(cellContent({ t: "float", v: 1733660000123456 }).display).toBe("1733660000123456");
+  expect(cellContent({ t: "float", v: 9007199254740991 }).display).toBe("9007199254740991");
+  expect(cellContent({ t: "float", v: -9007199254740991 }).display).toBe("-9007199254740991");
+  // Past that, or with a fraction from 1e15 up: 15 digits in exponent form (%.15g), so the
+  // rounding shows.
+  expect(cellContent({ t: "float", v: 9007199254740994 })).toMatchObject({
+    display: "9.00719925474099e+15",
+    copyText: "9007199254740994",
+  });
+  expect(cellContent({ t: "float", v: 1234567890123456.8 }).display).toBe("1.23456789012346e+15");
+  expect(cellContent({ t: "float", v: -1e17 }).display).toBe("-1e+17");
+});
