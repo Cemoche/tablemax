@@ -423,3 +423,26 @@ test("single_tab_layout: the bar's right end has the split button and the tab li
   expect(screen.queryByRole("button", { name: /new/i })).toBeNull();
   expect(screen.getByRole("button", { name: strings.workspace.split })).toBeInTheDocument();
 });
+
+test("a filtered table tab shows a filter mark beside its title, the filters in its tooltip (#44)", () => {
+  const t: Tab = { id: "t1", kind: "table", object: users, title: "users", preview: false };
+  useGridViews.setState({ views: {}, trails: {}, ahead: {} });
+  setup([t, q("q1", "Query 1")]);
+  const tab = screen.getByRole("tab", { name: "users" });
+  expect(byTooltip(strings.workspace.tabFiltered("id = 42"))).toEqual([]);
+  act(() =>
+    useGridViews.getState().setView("t1", {
+      filters: [
+        { column: "id", op: "eq", values: ["42"] },
+        { column: "name", op: "isNull", values: [] },
+      ],
+    }),
+  );
+  const summary = "id = 42 AND name IS NULL";
+  const [mark] = byTooltip(strings.workspace.tabFiltered(summary));
+  expect(tab).toContainElement(mark);
+  // Named with the tab, for assistive tech too.
+  expect(tab).toHaveAccessibleName(new RegExp(`^users ?${strings.workspace.tabFiltered(summary)}$`));
+  act(() => useGridViews.getState().setView("t1", { filters: [] }));
+  expect(tab).toHaveAccessibleName("users");
+});

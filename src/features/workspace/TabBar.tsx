@@ -1,10 +1,12 @@
-import { ChevronLeft, ChevronRight, Columns2, X } from "lucide-react";
+import { ChevronLeft, ChevronRight, Columns2, Funnel, X } from "lucide-react";
 import { type KeyboardEvent, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { useEffectiveShortcut } from "../../lib/keymap";
 import { formatShortcut } from "../../lib/platform";
 import { softDisabled } from "../../lib/softDisabled";
 import { strings } from "../../lib/strings";
+import { formatQuickFilter } from "../../lib/quickFilter";
 import { tip, tipIfCut } from "../../lib/tooltip";
+import { useGridViews } from "../../stores/gridViews";
 import { usePendingChanges } from "../../stores/pendingChanges";
 import { type Tab, type Workspace, capabilitiesOf, isQueryModified, useWorkspaces } from "../../stores/workspaces";
 import {
@@ -249,6 +251,7 @@ export function TabBar({ workspace }: { workspace: Workspace }) {
                     >
                       {t.title}
                     </span>
+                    {t.kind === "table" && <TabFilterMark tabId={t.id} />}
                     {t.kind === "query" && t.database && workspace.database && t.database !== workspace.database && (
                       <span
                         {...tip(S.tabDatabase(t.database))}
@@ -336,5 +339,20 @@ function RenameField({ tab, onDone }: { tab: Tab; onDone: (name: string | null, 
         </span>
       )}
     </>
+  );
+}
+
+/**
+ * A table tab whose rows are filtered (a foreign key jump, the filter bar): a funnel beside
+ * its title, the filters in its tooltip and in the tab's name (#44).
+ */
+function TabFilterMark({ tabId }: { tabId: string }) {
+  const view = useGridViews((s) => s.views[tabId]);
+  if (!view || view.filters.length === 0) return null;
+  const label = strings.workspace.tabFiltered(formatQuickFilter(view.filters, view.combine));
+  return (
+    <span role="img" aria-label={label} {...tip(label)} className="flex shrink-0 items-center text-icon">
+      <Funnel aria-hidden="true" size={11} strokeWidth={1.8} />
+    </span>
   );
 }
