@@ -1,12 +1,12 @@
 name: CI
 
-# Every push to a branch other than main (issue branches get feedback before a PR exists),
-# and every pull request to main (checks the merge result).
+# Every pull request to main (checks the merge result), and by hand for a branch without a
+# PR. Pushes alone no longer run it: with a PR open, a push ran every job twice (push and
+# pull_request), which filled the Actions queue. Open the PR (a draft is fine) to get CI.
 on:
-  push:
-    branches-ignore: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
 
 # One run per event and ref: a new push cancels the previous run of the same branch.
 concurrency:
@@ -63,7 +63,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
-      - name: Clippy, tests included (stricter than the Rust half of pnpm lint)
+      - name: Clippy, tests included (the Rust half of pnpm lint)
         run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
       - name: Start the test databases and sshd
         run: bash scripts/test-dbs.sh up

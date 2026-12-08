@@ -1,13 +1,43 @@
 name: Portability
 
 # The code on Windows and macOS (spec distribution §3 A): clippy on both, vitest and tsc on
-# Windows, the Rust tests without a database server and the real keyring on Windows. The
-# Linux checks stay in ci.yml. Only pull requests that touch what these jobs build, and runs
-# by hand: free macOS runners are limited to 5 at a time and the jsdom tests depend on the
-# OS only through paths and line endings, where macOS behaves like Linux (spec distribution
-# §5, decision 2). Rust tests on macOS: job rust-tests-macos (plan distribution-01, Task 3).
+# Windows. The Linux checks stay in ci.yml. Rust tests on Windows and macOS: jobs
+# rust-tests-windows and rust-tests-macos (plan distribution-01, Tasks 2 and 3).
+#
+# When it runs: the account gets about 20 concurrent jobs (5 on macOS), and with ~30 pull
+# requests open, running these jobs on every pull request filled the queue for an hour.
+#  - on a pull request only when it touches what differs between systems (the workflow
+#    itself, SSH, file modes and paths, secrets, the Tauri config, dependencies);
+#  - on every push to main that touches the code: a break on Windows or macOS from an
+#    ordinary pull request shows on main within minutes and is fixed by a follow-up;
+#  - by hand (workflow_dispatch) on any branch.
 on:
   pull_request:
+    branches: [main]
+    paths:
+      - ".github/workflows/portability.yml"
+      - ".gitattributes"
+      - "src-tauri/src/ssh/**"
+      - "src-tauri/src/private_fs.rs"
+      - "src-tauri/src/secrets.rs"
+      - "src-tauri/src/migrate.rs"
+      - "src-tauri/src/store.rs"
+      - "src-tauri/src/saved_queries.rs"
+      - "src-tauri/src/lib.rs"
+      - "src-tauri/tauri*.conf.json"
+      - "src-tauri/capabilities/**"
+      - "src-tauri/Cargo.toml"
+      - "src-tauri/Cargo.lock"
+      - "src-tauri/build.rs"
+      # The integration tests rust-tests-windows runs, and their fixtures.
+      - "src-tauri/tests/sqlite_driver.rs"
+      - "src-tauri/tests/persistence.rs"
+      - "src-tauri/tests/tableplus_import.rs"
+      - "src-tauri/tests/safety.rs"
+      - "src-tauri/tests/fixtures/tableplus/**"
+      - "package.json"
+      - "pnpm-lock.yaml"
+  push:
     branches: [main]
     paths:
       - "src/**"
@@ -22,7 +52,8 @@ on:
       - ".github/workflows/portability.yml"
   workflow_dispatch:
 
-# One run per event and ref: a new push cancels the previous run of the same pull request.
+# One run per event and ref: a new push cancels the previous run of the same pull request
+# (and, on main, the run of the previous merge).
 concurrency:
   group: portability-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true

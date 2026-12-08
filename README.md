@@ -18,8 +18,9 @@ and newer** (glibc 2.35), and each release is smoke-tested on Ubuntu 24.04.
 - **Other distributions — AppImage** (`TableMax_<version>_amd64.AppImage`), bundles
   WebKitGTK, GTK and their libraries (X11/Wayland, fonts and Mesa EGL/GL come from the
   system, as for any AppImage): `chmod +x TableMax_*.AppImage && ./TableMax_*.AppImage`.
-  It needs FUSE 2 (`libfuse2t64` on Ubuntu 24.04, `libfuse2` on 22.04, `fuse-libs` on
-  Fedora); without it, run it with `APPIMAGE_EXTRACT_AND_RUN=1`. Its GTK hook picks a light
+  It mounts itself with FUSE: its runtime is static, so `libfuse2` is not needed, only a
+  setuid `fusermount3` or `fusermount` (packages `fuse3` or `fuse`); without one, run it with
+  `APPIMAGE_EXTRACT_AND_RUN=1`. Its GTK hook picks a light
   or dark Adwaita theme from the desktop's `color-scheme` setting, and the app's "System"
   theme follows that; `APPIMAGE_GTK_THEME=Adwaita:dark` forces dark.
 - Check a download: `sha256sum -c SHA256SUMS --ignore-missing`.
@@ -32,6 +33,22 @@ new as the build machine's (an AppImage built on Ubuntu 26.04 needs glibc 2.43 a
 24.04 with ``version `GLIBC_2.43' not found``). Build on the oldest distribution you want to
 support. Check a build with `bash scripts/release-smoke.sh glibc 2.35 <package>…`,
 `… deb <file.deb>` (clean `ubuntu:24.04` container) and `… appimage <file.AppImage>` (Xvfb).
+
+On its own, the AppImage step downloads its tools (linuxdeploy, its AppImage plugin, AppRun,
+the AppImage runtime) from moving GitHub releases, unchecked. The release build pins them
+by version and SHA-256 (`scripts/release-tools.sh`; `… list` shows them); to do the same:
+
+```bash
+bash scripts/release-tools.sh install              # into Tauri's cache, ~/.cache/tauri
+eval "$(bash scripts/release-tools.sh env)"        # appimagetool takes the pinned runtime
+pnpm build:app 2>&1 | tee build.log
+bash scripts/release-tools.sh check-log build.log  # no "Downloading https://…"
+bash scripts/release-tools.sh check src-tauri/target/release/bundle/appimage/*.AppImage
+```
+
+The pins are made for one Tauri CLI (`PINNED_FOR_CLI` in the script): a `@tauri-apps/cli`
+update in `pnpm-lock.yaml` fails the release script tests until the pins are checked
+against the new CLI and that line is updated.
 
 ### Cutting a release (maintainers)
 
@@ -178,7 +195,8 @@ middle (`1–300 of 1,250 rows`, `415 rows`, or `1 of 415 rows selected`), **Fil
   discarded.
 - **Row details** (`Ctrl+Space`, or `Space` in the grid): a panel on the right with the
   selected row's fields, a field search, indented JSON and long text loaded in full; edits
-  there are pending changes too. It stays open across tabs; drag its edge to resize.
+  there are pending changes too. It stays open across tabs and restarts; drag its edge to
+  resize.
 - **Filters** (`Ctrl+F` or **Filters**): a bar above the grid, one line per condition: a
   checkbox, the column (or **Any column**, or **Raw SQL**), the operator, the value,
   **Apply** (this condition alone), **−** and **+**. **Apply All** applies every ticked
@@ -239,14 +257,17 @@ last bullet).
 
 ## SQL editor
 
-- **Toolbar** above the editor: **No limit ⌄** (add a `LIMIT` to `SELECT` queries, the
-  value comes from the settings), **Beautify** (`Ctrl+I`, also `Ctrl+Shift+F`: the
+- **Toolbar** above the editor: **No limit ⌄** (add a `LIMIT` to `SELECT` queries: 100,
+  500, 1000 or the value of the settings, chosen per tab; a tab follows the settings until
+  you choose), **Beautify** (`Ctrl+I`, also `Ctrl+Shift+F`: the
   selection or all of it), **Save**, and **Run Current** (`Ctrl+Enter`: the statement under
   the cursor, or the selection) with its **⌄** for **Run All** (`Ctrl+Shift+Enter`). The
   statement Run Current would run has a tinted background.
 - **Results**: **Data** (the rows, one **Result N** tab per result set when there are
-  several, with the row count and the time) and **Message** (one line per statement: rows
-  returned or changed, errors, cancel). An error or a cancel shows Message. The row
+  several, with the row count and the time) and **Message** (each statement's SQL, as
+  sent, above what it did: rows returned or changed, its error; a cancel). An error or a
+  cancel shows Message; an error while you keep Data on screen puts a red mark on the
+  Message tab until you open it. The row
   details panel (`Space` or `Ctrl+Space` in the results grid, or the toolbar's right-panel
   button) shows the selected row of the result set on screen, read-only.
 - **Completion**: table and column names as you type; `Ctrl+Space` asks for it.
@@ -284,8 +305,9 @@ last bullet).
 five sections: **General** (system title bar, version), **Table** (page size, exact count
 threshold), **Editor** (Auto LIMIT), **Fonts & Themes** (System / Light / Dark, **Interface
 size** 90 % to 130 %, data and editor font sizes, editor font) and **Keymap**, where the
-shortcuts below can be changed (**Change**, then press the new combination; one already in
-use is refused) or reset. The grid's plain keys are fixed: `Enter` (Quick Look), `Space`
+shortcuts below can be changed (press one of an action's combinations, then the new one:
+only that combination changes, the action's other ones stay; one already in use is refused)
+or reset. The grid's plain keys are fixed: `Enter` (Quick Look), `Space`
 (row details), `Delete` (delete rows), `Esc` and `Ctrl+click`. While it has the focus the
 grid also keeps `Ctrl+A`, `Ctrl+Enter`, `Ctrl` / `Ctrl+Shift` / `Alt` with an arrow and `Esc`
 with any modifier: Settings refuses them only to the actions that would see them after the
