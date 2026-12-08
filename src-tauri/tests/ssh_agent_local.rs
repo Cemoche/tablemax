@@ -1,6 +1,7 @@
 //! The SSH agent of the machine, found the way a tunnel finds it (`ssh::agent`): on
-//! Windows the OpenSSH agent service, on macOS `SSH_AUTH_SOCK`. Run by the `ssh-agent` job
-//! of the Portability workflow (plan distribution-01, Task 4) after it added a fresh key
+//! Windows the OpenSSH agent service, on macOS `SSH_AUTH_SOCK`. Run in CI (plan
+//! distribution-01, Task 4) by the SSH agent workflow on Windows and by the
+//! `rust-tests-macos` job of the Portability workflow on macOS, after they added a fresh key
 //! whose comment is `TABLEMAX_TEST_AGENT_KEY_COMMENT`; ignored elsewhere, since it needs
 //! such an agent (on Linux, `tests/ssh_tunnel.rs` starts its own for a real login).
 //!
