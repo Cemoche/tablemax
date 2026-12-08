@@ -90,7 +90,7 @@ const ALLOWED: { file: string; has: string; reason: string }[] = [
     reason: "the cell editor, focused on open over the grid's focused cell; the caret shows the focus",
   },
   {
-    file: "src/features/workspace/WorkspaceView.tsx",
+    file: "src/features/workspace/PaneView.tsx",
     has: "min-h-0 flex-1 overflow-auto",
     reason: "a scroll region focused by code to keep the shortcuts' scope, not a control",
   },

@@ -1,9 +1,10 @@
 // Foreign key navigation inside one table tab: the tab's object (workspaces), its view and
-// its trail (gridViews) change together. Refused, like a page change, while changes are
-// pending (guardPending flags the tab with the reason).
+// its trail (gridViews) change together. Refused while changes are pending, row changes
+// like a page change and structure changes too (they belong to the table shown):
+// guardTableSwitch flags the tab with the reason.
 import type { Filter, ObjectRef } from "../../lib/types";
 import { type TrailEntry, useGridViews } from "../../stores/gridViews";
-import { guardPending } from "../../stores/pendingChanges";
+import { guardTableSwitch } from "../../stores/pendingChanges";
 import { useWorkspaces } from "../../stores/workspaces";
 
 /**
@@ -18,7 +19,7 @@ export function openReferenced(
   to: ObjectRef,
   filters: Filter[],
 ): boolean {
-  if (!guardPending(tabId)) return false;
+  if (!guardTableSwitch(tabId)) return false;
   const views = useGridViews.getState();
   const trail = [...views.getTrail(tabId), { object: from, view: views.getView(tabId) }];
   useWorkspaces.getState().navigateTableTab(workspaceId, tabId, to, { page: 0, sort: null, filters }, trail);
@@ -44,7 +45,7 @@ export function backTo(workspaceId: string, tabId: string, index: number): boole
   const trail = views.getTrail(tabId);
   const entry = trail[index];
   const now = shown(workspaceId, tabId);
-  if (!entry || !now || !guardPending(tabId)) return false;
+  if (!entry || !now || !guardTableSwitch(tabId)) return false;
   const ahead = [...views.getAhead(tabId), now, ...trail.slice(index + 1).reverse()];
   useWorkspaces.getState().navigateTableTab(workspaceId, tabId, entry.object, entry.view, trail.slice(0, index), ahead);
   return true;
@@ -64,7 +65,7 @@ export function forward(workspaceId: string, tabId: string): boolean {
   const ahead = views.getAhead(tabId);
   const entry = ahead[ahead.length - 1];
   const now = shown(workspaceId, tabId);
-  if (!entry || !now || !guardPending(tabId)) return false;
+  if (!entry || !now || !guardTableSwitch(tabId)) return false;
   useWorkspaces
     .getState()
     .navigateTableTab(workspaceId, tabId, entry.object, entry.view, [...views.getTrail(tabId), now], ahead.slice(0, -1));
