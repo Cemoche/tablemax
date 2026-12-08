@@ -607,6 +607,30 @@ test("the filter bar reloads page 0 filtered and a capped count shows 500,000+",
   expect(screen.getByRole("button", { name: strings.filters.button(1) })).toBeInTheDocument();
 });
 
+test("applied filters survive a tab switch (the tab is unmounted, then shown again)", async () => {
+  vi.mocked(ipc.tablePage).mockResolvedValue(lines(3));
+  vi.mocked(ipc.tableCount).mockResolvedValue({ t: "exact", v: 3 });
+  const ui = <TableDataTab workspaceId="w1" tabId="t1" object={obj} dialect="postgres" />;
+  const first = render(ui);
+  await waitFor(() => expect(screen.getByTestId("footer-range")).toHaveTextContent("3 rows"));
+  await userEvent.click(screen.getByRole("button", { name: strings.filters.button(0) }));
+  await userEvent.selectOptions(screen.getByRole("combobox", { name: strings.filters.columnLabel(1) }), "note");
+  await userEvent.type(screen.getByRole("textbox", { name: strings.filters.valueLabel(1) }), "note 1{Enter}");
+  const filters = [{ column: "note", op: "eq", values: ["note 1"] }];
+  await waitFor(() => expect(ipc.tablePage).toHaveBeenLastCalledWith("w1", expect.objectContaining({ filters })));
+  first.unmount();
+  vi.mocked(ipc.tablePage).mockClear();
+  vi.mocked(ipc.tableCount).mockClear();
+  render(ui);
+  // The rows and the count come back filtered; the bar is open with the applied row.
+  await waitFor(() => expect(ipc.tablePage).toHaveBeenCalledWith("w1", expect.objectContaining({ offset: 0, filters })));
+  expect(ipc.tablePage).not.toHaveBeenCalledWith("w1", expect.objectContaining({ filters: [] }));
+  expect(ipc.tableCount).toHaveBeenCalledWith("w1", obj, filters, "and");
+  expect(screen.getByRole("button", { name: strings.filters.button(1) })).toBeInTheDocument();
+  expect(screen.getByRole("combobox", { name: strings.filters.columnLabel(1) })).toHaveDisplayValue("note");
+  expect(screen.getByRole("textbox", { name: strings.filters.valueLabel(1) })).toHaveValue("note 1");
+});
+
 test("sql_preview: the filter bar's SQL asks the backend for the page's WHERE of the checked rows, shown with its values", async () => {
   vi.mocked(ipc.tablePage).mockResolvedValue(lines(3));
   vi.mocked(ipc.tableCount).mockResolvedValue({ t: "exact", v: 3 });
