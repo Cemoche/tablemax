@@ -266,9 +266,12 @@ threshold), **Editor** (Auto LIMIT), **Fonts & Themes** (System / Light / Dark, 
 size** 90 % to 130 %, data and editor font sizes, editor font) and **Keymap**, where the
 shortcuts below can be changed (**Change**, then press the new combination; one already in
 use is refused) or reset. The grid's plain keys are fixed: `Enter` (Quick Look), `Space`
-(row details), `Delete` (delete rows), `Esc` and `Ctrl+click`. So are the keys it keeps
-while it has the focus (`Ctrl+A`, `Ctrl+Enter`, `Ctrl` / `Ctrl+Shift` / `Alt` with an arrow,
-`Esc` with any modifier): Settings refuses them for the other actions.
+(row details), `Delete` (delete rows), `Esc` and `Ctrl+click`. While it has the focus the
+grid also keeps `Ctrl+A`, `Ctrl+Enter`, `Ctrl` / `Ctrl+Shift` / `Alt` with an arrow and `Esc`
+with any modifier: Settings refuses them only to the actions that would see them after the
+grid. Back / Forward, the page keys, the views, Columns, Reload and the row actions (row
+details, copy, duplicate, delete) read them first and may use them, as Back (`Alt+←`) and
+Previous page (`Ctrl+←`) do by default.
 
 The defaults, on Linux and Windows. On macOS `Ctrl` is `⌘` and `Alt` is `⌥`, except
 `Ctrl+Tab`, `Ctrl+Shift+Tab` and `Ctrl+Space`, which stay `Ctrl`; the other macOS
