@@ -14,9 +14,9 @@
 //! The `Client` is `&self`-usable: every call clones its handle out of a slot (a std mutex
 //! held only for the clone), so `canceller()` works while `execute` is in flight. The
 //! connection future runs on a tokio task; when it ends the session is flagged lost so
-//! later calls fail fast with `ConnectionLost`. `close` empties the slot: once the last
-//! call in flight returns, tokio-postgres sends Terminate and ends the connection (waited
-//! for at most `CLOSE_GRACE`, then the socket is dropped).
+//! later calls fail fast with `ConnectionLost`. `close` empties the slot and cancels the
+//! statement of a call still in flight: once the last call returns, tokio-postgres sends
+//! Terminate and ends the connection (all within `CLOSE_GRACE`, then the socket is dropped).
 //!
 //! Result decoding: the statement is `prepare`d only to learn the column types (OIDs),
 //! then run through `simple_query_raw` (text protocol, streamed so at most
@@ -29,7 +29,10 @@
 //! statement that cannot be prepared, we fall back to `simple_query` alone and all
 //! values come back as Text/Null. The columns are the server's own description of the
 //! rows whenever `prepare` gives none: the fallback (an empty result keeps its columns)
-//! and a statement prepared without columns that still sends rows (a `DO ALSO SELECT` rule).
+//! and a statement prepared without columns that still sends rows (a `DO ALSO SELECT` rule;
+//! `execute` then reports the command's row count too). Only the first result set of a
+//! statement is kept (rules can add more), its rows typed by `prepare` when it describes
+//! the same columns.
 //!
 //! bytea: the session asks for hex output at connect, but the user can change
 //! `bytea_output` (SET, or RESET ALL / DISCARD ALL back to a database or role default),
@@ -272,8 +275,8 @@ fn pg_ssl_mode(mode: SslMode) -> PgSslMode {
 /// "connection timed out" instead of hanging (tokio-postgres only bounds the TCP connect).
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// How long `close` waits for the calls in flight and the Terminate message before it
-/// drops the socket.
+/// How long `close` takes at most: cancelling the calls in flight, then waiting for them
+/// and the Terminate message, before it drops the socket.
 const CLOSE_GRACE: Duration = Duration::from_secs(2);
 
 struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
@@ -357,6 +360,16 @@ pub async fn connect_postgres(p: &ConnectParams) -> AppResult<Arc<dyn Session>> 
     }))
 }
 
+/// What [`PgSession::run`] got back.
+struct RunOutcome {
+    result: Option<ResultSet>,
+    /// The statement's row count (its CommandComplete).
+    affected: u64,
+    /// `prepare` described no result columns: a command, whose `affected` stands even
+    /// next to rows a rule sent with it.
+    command: bool,
+}
+
 impl PgSession {
     /// The client of a live session. A call keeps its clone until it returns, so the
     /// connection outlives a `close` issued meanwhile.
@@ -369,7 +382,7 @@ impl PgSession {
     }
 
     /// `full` keeps text and JSON values whole.
-    async fn run(&self, sql: &str, full: bool) -> AppResult<(Option<ResultSet>, u64)> {
+    async fn run(&self, sql: &str, full: bool) -> AppResult<RunOutcome> {
         let client = self.client()?;
         let types: Option<Vec<(String, Type)>> = match client.prepare(sql).await {
             Ok(stmt) => Some(
@@ -404,22 +417,32 @@ impl PgSession {
         let stream = client.simple_query_raw(sql).await.map_err(map_err)?;
         let mut stream = std::pin::pin!(stream);
         let mut rows: Vec<Vec<CellValue>> = Vec::new();
-        // The server's description of the rows (the first one: a single statement).
+        // The first result set the server describes is kept. A rule can send more for the
+        // same statement (each `DO ALSO SELECT`): drained, so every row kept has the
+        // columns of its own set.
         let mut described: Option<Vec<String>> = None;
+        let mut later_set = false;
+        // `prepare`'s types describe the kept set (same columns), else values stay text.
+        let mut typed: Option<&[(String, Type)]> = None;
         let mut affected = 0u64;
         let mut truncated = false;
         while let Some(m) = stream.next().await {
             match m.map_err(map_err)? {
+                SimpleQueryMessage::RowDescription(_) if described.is_some() => later_set = true,
                 SimpleQueryMessage::RowDescription(cols) => {
-                    described
-                        .get_or_insert_with(|| cols.iter().map(|c| c.name().to_string()).collect());
+                    let names: Vec<String> = cols.iter().map(|c| c.name().to_string()).collect();
+                    typed = types.as_deref().filter(|t| {
+                        t.len() == names.len() && t.iter().zip(&names).all(|((n, _), m)| n == m)
+                    });
+                    described = Some(names);
                 }
+                SimpleQueryMessage::Row(_) if later_set => {}
                 SimpleQueryMessage::Row(_) if rows.len() == MAX_RESULT_ROWS => truncated = true,
                 SimpleQueryMessage::Row(r) => {
                     let mut out = Vec::with_capacity(r.len());
                     for i in 0..r.len() {
                         let text = r.get(i);
-                        let ty = types.as_ref().and_then(|t| t.get(i)).map(|(_, t)| t);
+                        let ty = typed.and_then(|t| t.get(i)).map(|(_, t)| t);
                         out.push(match text {
                             None => CellValue::Null,
                             Some(s) => cell_from_text(ty, s, full),
@@ -431,26 +454,34 @@ impl PgSession {
                 _ => {}
             }
         }
-        let columns = match (&types, described) {
-            (Some(t), _) if !t.is_empty() => column_metas(t),
-            // No types from `prepare`: the server's own column names, untyped.
-            (_, Some(names)) if !names.is_empty() => names
-                .into_iter()
-                .map(|name| ColumnMeta {
-                    name,
-                    type_name: String::new(),
-                })
-                .collect(),
-            _ => return Ok((None, affected)),
+        // `prepare` described no columns: a command (INSERT…), whose row count stands
+        // even when a rule sent rows with it.
+        let command = types.as_ref().is_some_and(|t| t.is_empty());
+        let columns = match (described, typed) {
+            (Some(names), _) if names.is_empty() => None,
+            (Some(_), Some(t)) => Some(column_metas(t)),
+            // Not typed by `prepare` (it failed, or described other columns): the server's
+            // own column names, untyped.
+            (Some(names), None) => Some(
+                names
+                    .into_iter()
+                    .map(|name| ColumnMeta {
+                        name,
+                        type_name: String::new(),
+                    })
+                    .collect(),
+            ),
+            (None, _) => types.as_deref().filter(|t| !t.is_empty()).map(column_metas),
         };
-        Ok((
-            Some(ResultSet {
+        Ok(RunOutcome {
+            result: columns.map(|columns| ResultSet {
                 columns,
                 rows,
                 truncated,
             }),
             affected,
-        ))
+            command,
+        })
     }
 }
 
@@ -530,12 +561,15 @@ impl PgSession {
         if !stmt.params.is_empty() {
             return self.query_bound(stmt, full).await;
         }
-        let (rs, _) = self.run(&stmt.sql, full).await?;
-        Ok(rs.unwrap_or(ResultSet {
-            columns: vec![],
-            rows: vec![],
-            truncated: false,
-        }))
+        Ok(self
+            .run(&stmt.sql, full)
+            .await?
+            .result
+            .unwrap_or(ResultSet {
+                columns: vec![],
+                rows: vec![],
+                truncated: false,
+            }))
     }
 
     /// One statement of `apply`: the rows it touched.
@@ -1077,12 +1111,19 @@ impl SessionBase for PgSession {
     }
 
     async fn close(&self) -> AppResult<()> {
+        let deadline = tokio::time::Instant::now() + CLOSE_GRACE;
         self.lost.store(true, Ordering::SeqCst);
+        let client = self.client.lock().ok().and_then(|mut slot| slot.take());
+        // A call in flight holds a clone: its statement is cancelled first, or the close
+        // would wait for it (not every caller cancels before closing).
+        if client.as_ref().is_some_and(|c| Arc::strong_count(c) > 1) {
+            let _ = tokio::time::timeout_at(deadline, self.canceller().cancel()).await;
+        }
         // Without our handle the connection sends Terminate once the calls in flight end.
-        drop(self.client.lock().ok().and_then(|mut slot| slot.take()));
+        drop(client);
         let task = self.conn_task.lock().ok().and_then(|mut g| g.take());
         if let Some(mut task) = task
-            && tokio::time::timeout(CLOSE_GRACE, &mut task).await.is_err()
+            && tokio::time::timeout_at(deadline, &mut task).await.is_err()
         {
             task.abort();
         }
@@ -1236,14 +1277,11 @@ impl Session for PgSession {
     async fn execute(&self, sql: &str) -> AppResult<StatementOutcome> {
         let _gate = self.gate.read().await;
         let start = Instant::now();
-        let (result, affected) = self.run(sql, false).await?;
+        let out = self.run(sql, false).await?;
         Ok(StatementOutcome {
-            rows_affected: if result.is_none() {
-                Some(affected)
-            } else {
-                None
-            },
-            result,
+            // A command keeps its row count next to rows a rule sent (psql: "INSERT 0 3").
+            rows_affected: (out.result.is_none() || out.command).then_some(out.affected),
+            result: out.result,
             elapsed_ms: start.elapsed().as_millis() as u64,
         })
     }
