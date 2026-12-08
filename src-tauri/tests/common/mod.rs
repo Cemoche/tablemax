@@ -1,4 +1,5 @@
-//! Shared helpers for the database integration tests (PostgreSQL, MySQL/MariaDB, MongoDB).
+//! Shared helpers for the database integration tests (PostgreSQL, MySQL/MariaDB, MongoDB,
+//! SQL Server).
 #![allow(dead_code)]
 
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -76,6 +77,64 @@ pub fn mongo_urls() -> Vec<String> {
 /// User `reader` (`read` on tablemax_test only) on the first MongoDB server.
 pub fn mongo_reader_url() -> String {
     urls_from_env("TABLEMAX_TEST_MONGO_READER_URL").remove(0)
+}
+
+/// The URLs of a server that is started on demand, from `raw`, the value of `var`. When the
+/// variable is absent or empty: `None` with a message on stderr (the test returns at once:
+/// a skip), or a panic when the server is `required`, so a run that asked for the server
+/// never passes without it.
+pub fn urls_or_skip(var: &str, raw: Option<&str>, required: bool) -> Option<Vec<String>> {
+    let urls: Vec<String> = raw
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .collect();
+    if !urls.is_empty() {
+        return Some(urls);
+    }
+    let hint = "start SQL Server with `TABLEMAX_TEST_SQLSERVER=1 pnpm test:rust` \
+                (TABLEMAX_TEST_SQLSERVER=1 for scripts/test-dbs.sh up and env)";
+    if required {
+        panic!("{var} is not set although SQL Server is required here: {hint}");
+    }
+    eprintln!("skipped: {var} is not set; to run this test, {hint}");
+    None
+}
+
+/// Whether the run asked for SQL Server, from `raw`, the value of `TABLEMAX_TEST_SQLSERVER`:
+/// `1` asks for it (the SQL Server workflow of the CI does), absent or empty does not. Any
+/// other value panics, as `scripts/test-dbs.sh` refuses it: `true` or `0` must not end in
+/// tests that skip without a word.
+pub fn sqlserver_asked(raw: Option<&str>) -> bool {
+    match raw {
+        Some("1") => true,
+        None | Some("") => false,
+        Some(other) => panic!(
+            "TABLEMAX_TEST_SQLSERVER='{other}' is not understood: set it to 1 to run the SQL \
+             Server tests, or unset it"
+        ),
+    }
+}
+
+/// SQL Server is required, not skipped, when the run asked for it.
+fn mssql_required() -> bool {
+    sqlserver_asked(std::env::var("TABLEMAX_TEST_SQLSERVER").ok().as_deref())
+}
+
+/// SQL Server servers, login `sa`; `None` (skip) when the on-demand server was not started.
+/// A test starts with `let Some(urls) = common::mssql_urls() else { return };`.
+pub fn mssql_urls() -> Option<Vec<String>> {
+    let var = "TABLEMAX_TEST_MSSQL_URLS";
+    urls_or_skip(var, std::env::var(var).ok().as_deref(), mssql_required())
+}
+
+/// Login `reader` (`db_datareader` on tablemax_test only) on the first SQL Server; `None`
+/// (skip) when the on-demand server was not started.
+pub fn mssql_reader_url() -> Option<String> {
+    let var = "TABLEMAX_TEST_MSSQL_READER_URL";
+    urls_or_skip(var, std::env::var(var).ok().as_deref(), mssql_required()).map(|mut u| u.remove(0))
 }
 
 /// MongoDB params from `mongodb://user:pass@host:port/db?authSource=…` (TLS `Disable`;
