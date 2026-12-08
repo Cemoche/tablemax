@@ -65,6 +65,7 @@ import type {
   XAxis,
 } from "./types";
 import { RESIZE_DIRECTIONS, type ResizeDirection } from "./types";
+import type { TransferEvent, TransferStart } from "./types";
 import type {
   AlterOp,
   ColumnPatch,
@@ -97,6 +98,29 @@ test("ExecEvent fixtures", () => {
   const f = events[3];
   if (f.event === "statementFinished") expect(f.data.outcome.rowsAffected).toBe(3);
   expect(events[2].event).toBe("statementFailed");
+});
+
+// transfer/mod.rs TransferEvent and TransferStart (transfer_event_serde_shape on the Rust side).
+test("TransferEvent and TransferStart fixtures", () => {
+  const events: TransferEvent[] = [
+    JSON.parse('{"event":"progress","data":{"rows":256,"bytes":65536,"totalBytes":null}}'),
+    JSON.parse('{"event":"finished","data":{"rows":2,"bytes":10,"notes":["1 selected row no longer exists"]}}'),
+    JSON.parse('{"event":"failed","data":{"rows":3,"line":7,"error":{"kind":"query","message":"bad value"}}}'),
+    JSON.parse('{"event":"cancelled","data":{"rows":0}}'),
+  ];
+  const [progress, finished, failed, cancelled] = events;
+  if (progress.event === "progress") expect(progress.data.totalBytes).toBeNull();
+  if (finished.event === "finished") expect(finished.data.notes).toEqual(["1 selected row no longer exists"]);
+  if (failed.event === "failed") {
+    expect(failed.data.line).toBe(7);
+    expect(failed.data.error.kind).toBe("query");
+  }
+  if (cancelled.event === "cancelled") expect(cancelled.data.rows).toBe(0);
+  expect(events.map((e) => e.event)).toEqual(["progress", "finished", "failed", "cancelled"]);
+  // Every variant carries the rows done so far.
+  expect(events.map((e) => e.data.rows)).toEqual([256, 2, 3, 0]);
+  const start: TransferStart = JSON.parse('{"jobId":"j","fileName":"items.csv","path":"/home/u/items.csv"}');
+  expect(Object.keys(start)).toEqual(["jobId", "fileName", "path"]);
 });
 
 test("WorkspaceInfo, RowCount and ConnectionConfig fixtures", () => {

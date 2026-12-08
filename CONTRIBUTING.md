@@ -20,6 +20,9 @@ Design: [`docs/superpowers/specs/2026-10-16-tablemax-design.md`](docs/superpower
   puis `rustup update stable`), Docker avec `docker compose` v2,
   [`gh`](https://github.com/cli/cli#installation), Claude Code (`claude`).
 - Contrôle : `node --version; pnpm --version; rustc --version; docker compose version; jq --version; gh --version`.
+- Les tests SQL Server sont à la demande (`TABLEMAX_TEST_SQLSERVER=1`) : les demander démarre
+  l'image SQL Server de Microsoft, édition Developer, donc accepte ses conditions de licence
+  sur votre machine. Voir « Test databases » dans le [README](README.md#test-databases).
 
 ### Installation (une fois)
 
@@ -113,6 +116,9 @@ entier : `/plan-to-issues docs/superpowers/plans/<plan>.md --dry-run`, puis sans
   then `rustup update stable`), Docker with `docker compose` v2,
   [`gh`](https://github.com/cli/cli#installation), Claude Code (`claude`).
 - Check: `node --version; pnpm --version; rustc --version; docker compose version; jq --version; gh --version`.
+- The SQL Server tests are opt-in (`TABLEMAX_TEST_SQLSERVER=1`): opting in starts Microsoft's
+  SQL Server image, Developer edition, which means accepting its licence terms on your
+  machine. See "Test databases" in the [README](README.md#test-databases).
 
 ### Setup (once)
 

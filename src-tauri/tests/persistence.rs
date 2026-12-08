@@ -466,10 +466,36 @@ fn saved_query_write_is_atomic_and_round_trips() {
         ErrorKind::Invalid,
         "no silent overwrite"
     );
-    // Case-variants are distinct files on a case-sensitive filesystem: never clobbered.
-    #[cfg(target_os = "linux")]
-    {
-        saved_queries::write(&base, "c1", "x", "lower").unwrap();
+    // Names that differ only by case. Whether `x` and `X` are one file or two is the file
+    // system's answer, not the OS's (ext4: two; APFS and NTFS as installed: one), so the
+    // test asks the folder it writes to and checks that answer's rules.
+    saved_queries::write(&base, "c1", "x", "lower").unwrap();
+    let spellings_of_x = || -> Vec<String> {
+        saved_queries::list(&base, "c1")
+            .unwrap()
+            .into_iter()
+            .map(|q| q.name)
+            .filter(|n| n.eq_ignore_ascii_case("x"))
+            .collect()
+    };
+    if base.join("c1").join("X.sql").exists() {
+        // One file: a rename to the other spelling respells the query, nothing is lost.
+        saved_queries::rename(&base, "c1", "x", "X").unwrap();
+        assert_eq!(spellings_of_x(), ["X"]);
+        assert_eq!(saved_queries::read(&base, "c1", "X").unwrap(), "lower");
+        // Another query cannot take a name that differs from it only by case.
+        saved_queries::write(&base, "c1", "z", "other").unwrap();
+        let err = saved_queries::rename(&base, "c1", "z", "x").unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Invalid, "no silent overwrite");
+        assert_eq!(saved_queries::read(&base, "c1", "X").unwrap(), "lower");
+        assert_eq!(saved_queries::read(&base, "c1", "z").unwrap(), "other");
+        // Saving under the other spelling saves that same query (the frontend asks before
+        // it replaces one): still one file, with the new text.
+        saved_queries::write(&base, "c1", "x", "again").unwrap();
+        assert_eq!(spellings_of_x().len(), 1);
+        assert_eq!(saved_queries::read(&base, "c1", "X").unwrap(), "again");
+    } else {
+        // Two files: case-variants are never clobbered.
         saved_queries::write(&base, "c1", "X", "upper").unwrap();
         let err = saved_queries::rename(&base, "c1", "x", "X").unwrap_err();
         assert_eq!(err.kind, ErrorKind::Invalid);

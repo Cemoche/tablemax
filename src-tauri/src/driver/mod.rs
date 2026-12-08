@@ -560,6 +560,7 @@ mod tests {
             structure_editing: false,
             boards: false,
             diagrams: false,
+            users: false,
             processes: false,
         };
         assert_eq!(capabilities(DriverKind::Redis), only_keys);

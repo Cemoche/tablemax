@@ -1081,6 +1081,7 @@ test("sql_server_capabilities_and_dbo_default", async () => {
     ...sqlCapabilities("postgres"),
     structureEditing: false,
     boards: false,
+    users: false,
     processes: false,
   });
   expect(sqlCapabilities("sqlServer")).toMatchObject({ sqlEditor: true, gridEditing: true, documents: false });
