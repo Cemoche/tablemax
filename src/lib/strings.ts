@@ -877,6 +877,15 @@ export const strings = {
     disconnectedHint: "Select a tab or reconnect to load its data.",
     reconnect: "Reconnect",
     connecting: "Connecting…",
+    // #37: the restored workspace's connection was deleted since.
+    connectionDeleted: "Its connection was deleted: this workspace cannot reconnect.",
+    closeWorkspace: "Close workspace",
+    // #37: quitting with pending grid changes (they are not kept in the session).
+    quitTitle: "Quit with pending changes?",
+    quitMessage: (n: number, tabs: number) =>
+      `${n.toLocaleString("en-US")} pending ${n === 1 ? "change" : "changes"} in ${tabs} ${tabs === 1 ? "tab" : "tabs"} ${n === 1 ? "is" : "are"} not committed. Quitting discards ${n === 1 ? "it" : "them"}.`,
+    quitOk: "Discard and quit",
+    quitCancel: "Cancel",
     // Plan 4 review fixes: the restored database could not be selected again.
     databaseFallback: (wanted: string, actual: string | null) =>
       `Database ${wanted} is unavailable: connected to ${actual ?? "the default database"} instead, and its table tabs were closed.`,
