@@ -1,4 +1,4 @@
-import { act, render, screen, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, onTestFinished, test, vi } from "vitest";
 import { strings } from "../../lib/strings";
@@ -7,7 +7,7 @@ import { useChrome } from "../../stores/chrome";
 import { useGridViews } from "../../stores/gridViews";
 import { usePendingChanges } from "../../stores/pendingChanges";
 import { DEFAULT_SETTINGS, useSettings } from "../../stores/settings";
-import { type Tab, type Workspace, useWorkspaces } from "../../stores/workspaces";
+import { type SplitLayout, type Tab, type Workspace, useWorkspaces } from "../../stores/workspaces";
 import { expectSoftDisabled } from "../../test/softDisabled";
 import { TooltipLayer } from "../chrome/TooltipLayer";
 import { CloseConfirm } from "./CloseConfirm";
@@ -40,15 +40,28 @@ const base: Workspace = {
 
 const q = (id: string, title: string): Tab => ({ id, kind: "query", title, sql: "", sqlSessionId: null });
 
-function setup(tabs: Tab[], activeTabId: string | null = tabs[0]?.id ?? null) {
+/** The bar of the first pane and, for a split workspace, the second pane's under it (#267). */
+function setup(tabs: Tab[], activeTabId: string | null = tabs[0]?.id ?? null, split: SplitLayout | null = null) {
   useWorkspaces.setState({
-    workspaces: [{ ...base, tabs, activeTabId, mru: tabs.map((t) => t.id) }],
+    workspaces: [{ ...base, tabs, activeTabId, mru: tabs.map((t) => t.id), split }],
     activeWorkspaceId: "w1",
     closeRequest: null,
   });
   const Live = () => {
     const w = useWorkspaces((s) => s.workspaces[0]);
-    return w ? <TabBar workspace={w} /> : null;
+    if (!w) return null;
+    return (
+      <>
+        <div data-testid="bar-0">
+          <TabBar workspace={w} />
+        </div>
+        {w.split && (
+          <div data-testid="bar-1">
+            <TabBar workspace={w} pane={1} />
+          </div>
+        )}
+      </>
+    );
   };
   return render(
     <>
@@ -209,6 +222,7 @@ test("close_others: the tab menu closes the other tabs", async () => {
     strings.workspace.tabMenu.newTab,
     strings.workspace.tabMenu.close,
     strings.workspace.tabMenu.closeOthers,
+    strings.workspace.tabMenu.splitRight,
     strings.workspace.tabMenu.rename,
   ]);
   await userEvent.click(within(menu).getByRole("menuitem", { name: strings.workspace.tabMenu.closeOthers }));
@@ -290,11 +304,190 @@ test("back first goes back along the foreign key trail of the active table tab",
   expect(back).not.toHaveAttribute("aria-disabled");
 });
 
-test("the split button is disabled and says why", () => {
+// ---- Split view entries (#267): the split button and the tab menu. ----
+
+const splitButtons = () => screen.getAllByRole("button", { name: strings.workspace.split });
+const bar = (pane: 0 | 1) => within(screen.getByTestId(`bar-${pane}`));
+const menuLabels = () =>
+  within(screen.getByRole("menu", { name: strings.workspace.tabMenu.label }))
+    .getAllByRole("menuitem")
+    .map((m) => m.textContent);
+/** Two tabs on the left (a active), one on the right; the left pane focused. */
+const twoPanes = (): [Tab[], string, SplitLayout] => [
+  [q("a", "Query 1"), q("b", "Query 2"), { ...q("c", "Query 3"), pane: 1 }],
+  "a",
+  { direction: "right", ratio: 0.5, focused: 0, otherActiveTabId: "c" },
+];
+
+test("split_button_toggles_and_shows_shortcut: a toggle button, its tooltip the next press and the effective shortcut", async () => {
   setup([q("a", "Query 1")]);
-  const split = screen.getByRole("button", { name: strings.workspace.split });
-  expect(split).toHaveAttribute("aria-disabled", "true");
-  expect(split).toHaveAttribute("data-tooltip", strings.workspace.splitSoon);
+  const [split] = splitButtons();
+  // On, and a toggle: the name stays, aria-pressed tells the state.
+  expect(split).not.toHaveAttribute("aria-disabled");
+  expect(split).toBeEnabled();
+  expect(split).toHaveAttribute("aria-pressed", "false");
+  expect(split).toHaveAttribute("data-tooltip", strings.workspace.splitRight);
+  expect(split).toHaveAttribute("data-tooltip-key", "Ctrl+Shift+D");
+  expect(strings.workspace.splitRight).toBe("Split Pane Right");
+  expect(strings.workspace.closeSplit).toBe("Close Split Pane");
+
+  await userEvent.click(split);
+  // A second pane on the right, focused, with a new SQL tab (the store's toggleSplit).
+  expect(ws().split).toMatchObject({ direction: "right", focused: 1, otherActiveTabId: "a" });
+  expect(ws().tabs).toHaveLength(2);
+  expect(ws().tabs[1]).toMatchObject({ kind: "query", pane: 1 });
+  // Each pane's bar has the button, pressed, saying what the next press does.
+  expect(splitButtons()).toHaveLength(2);
+  for (const b of splitButtons()) {
+    expect(b).toHaveAttribute("aria-pressed", "true");
+    expect(b).toHaveAttribute("data-tooltip", strings.workspace.closeSplit);
+    expect(b).toHaveAttribute("data-tooltip-key", "Ctrl+Shift+D");
+    expect(b).toHaveAccessibleName(strings.workspace.split);
+  }
+
+  await userEvent.click(splitButtons()[0]);
+  // One pane again, no tab closed.
+  expect(ws().split ?? null).toBeNull();
+  expect(ws().tabs).toHaveLength(2);
+  expect(splitButtons()).toHaveLength(1);
+  expect(splitButtons()[0]).toHaveAttribute("aria-pressed", "false");
+
+  // The tooltip follows the keymap.
+  act(() => useSettings.setState({ settings: { ...DEFAULT_SETTINGS, keymap: { "pane.split": "Mod+Shift+Y" } } }));
+  expect(splitButtons()[0]).toHaveAttribute("data-tooltip-key", "Ctrl+Shift+Y");
+});
+
+test("the pressed split button differs by a shape and its icon, not only by a colour; the icon follows the direction", () => {
+  setup(...twoPanes());
+  const [split] = splitButtons();
+  // An outline around the pressed button, with its fill. A border kept when off (transparent:
+  // the icon does not move), and no ring: its box-shadow would replace the focus ring's band.
+  expect(split).toHaveClass("border", "border-transparent", "aria-pressed:border-text-2", "aria-pressed:bg-tab-sel");
+  expect(split.className).not.toMatch(/\bring-/);
+  expect(split.querySelector("svg")).toHaveAttribute("data-split-icon", "right");
+  act(() => useWorkspaces.getState().splitPane("w1", "down"));
+  expect(splitButtons()[0].querySelector("svg")).toHaveAttribute("data-split-icon", "down");
+  expect(splitButtons()[0]).toHaveAttribute("aria-pressed", "true");
+});
+
+test("split_button_has_focus_ring: the shared two-tone ring, and it is a Tab stop", async () => {
+  setup([q("a", "Query 1")]);
+  const [split] = splitButtons();
+  expect(split).toHaveClass("outline-none", "focus-visible:focus-ring");
+  expect(split.className).not.toMatch(/focus(-visible)?:(ring|outline|border)-/);
+  expect(split.tabIndex).toBe(0);
+  // Enter and Space press it (a native button).
+  split.focus();
+  await userEvent.keyboard("{Enter}");
+  expect(ws().split).toMatchObject({ direction: "right" });
+});
+
+test("the split button of a pane acts from its own pane: a click that moved no focus still focuses it first", () => {
+  // The right pane is focused; the left bar's button is clicked without a press (fireEvent
+  // moves no focus, as a button pressed in WebKit on macOS).
+  const [tabs] = twoPanes();
+  setup(tabs, "c", { direction: "right", ratio: 0.5, focused: 1, otherActiveTabId: "a" });
+  fireEvent.click(bar(0).getByRole("button", { name: strings.workspace.split }));
+  // Closing the split keeps the active tab of the pane the button is in.
+  expect(ws().split ?? null).toBeNull();
+  expect(ws().activeTabId).toBe("a");
+  expect(ws().tabs.map((t) => t.id)).toEqual(["a", "b", "c"]);
+});
+
+test("tab_menu_split_right_moves_the_tab: without a split, the tab opens a pane on the right, alone and focused", async () => {
+  setup([q("a", "Query 1"), q("b", "Query 2")]);
+  await userEvent.pointer({ keys: "[MouseRight]", target: tab("Query 2") });
+  expect(menuLabels()).toEqual([
+    strings.workspace.tabMenu.newTab,
+    strings.workspace.tabMenu.close,
+    strings.workspace.tabMenu.closeOthers,
+    strings.workspace.tabMenu.splitRight,
+    strings.workspace.tabMenu.rename,
+  ]);
+  expect(strings.workspace.tabMenu.splitRight).toBe("Split Right");
+  await userEvent.click(screen.getByRole("menuitem", { name: strings.workspace.tabMenu.splitRight }));
+  expect(ws().split).toMatchObject({ direction: "right", focused: 1, otherActiveTabId: "a" });
+  expect(ws().tabs.map((t) => [t.id, t.pane])).toEqual([
+    ["a", undefined],
+    ["b", 1],
+  ]);
+  expect(ws().activeTabId).toBe("b");
+  // The focus follows the tab into its new bar.
+  expect(bar(1).getByRole("tab", { name: "Query 2" })).toHaveFocus();
+});
+
+test("the tab menu's Move to Other Pane moves the tab to the other pane, from the keyboard too", async () => {
+  setup(...twoPanes());
+  bar(0).getByRole("tab", { name: "Query 2" }).focus();
+  await userEvent.keyboard("{Shift>}{F10}{/Shift}");
+  expect(menuLabels()).toEqual([
+    strings.workspace.tabMenu.newTab,
+    strings.workspace.tabMenu.close,
+    strings.workspace.tabMenu.closeOthers,
+    strings.workspace.tabMenu.moveToOtherPane,
+    strings.workspace.tabMenu.rename,
+  ]);
+  expect(strings.workspace.tabMenu.moveToOtherPane).toBe("Move to Other Pane");
+  // The shared menu keys reach it: End is Rename…, one up is the entry.
+  await userEvent.keyboard("{End}{ArrowUp}");
+  expect(screen.getByRole("menuitem", { name: strings.workspace.tabMenu.moveToOtherPane })).toHaveFocus();
+  await userEvent.keyboard("{Enter}");
+  expect(screen.queryByRole("menu")).toBeNull();
+  expect(ws().tabs.map((t) => [t.id, t.pane])).toEqual([
+    ["a", undefined],
+    ["c", 1],
+    ["b", 1],
+  ]);
+  expect(ws().split).toMatchObject({ focused: 1, otherActiveTabId: "a" });
+  expect(ws().activeTabId).toBe("b");
+  expect(bar(1).getByRole("tab", { name: "Query 2" })).toHaveFocus();
+});
+
+test("tab_menu_move_to_other_pane_hidden_for_only_tab: neither entry for the only tab of its pane", async () => {
+  // The only tab of an unsplit workspace: no Split Right.
+  const { unmount } = setup([q("a", "Query 1")]);
+  await userEvent.pointer({ keys: "[MouseRight]", target: tab("Query 1") });
+  expect(menuLabels()).toEqual([
+    strings.workspace.tabMenu.newTab,
+    strings.workspace.tabMenu.close,
+    strings.workspace.tabMenu.rename,
+  ]);
+  unmount();
+  // The only tab of the right pane: no Move to Other Pane (the store would refuse it).
+  setup(...twoPanes());
+  await userEvent.pointer({ keys: "[MouseRight]", target: bar(1).getByRole("tab", { name: "Query 3" }) });
+  expect(menuLabels()).toEqual([
+    strings.workspace.tabMenu.newTab,
+    strings.workspace.tabMenu.close,
+    strings.workspace.tabMenu.rename,
+  ]);
+  await userEvent.keyboard("{Escape}");
+  // A tab of the left pane, which has two, has it.
+  await userEvent.pointer({ keys: "[MouseRight]", target: bar(0).getByRole("tab", { name: "Query 1" }) });
+  expect(menuLabels()).toContain(strings.workspace.tabMenu.moveToOtherPane);
+});
+
+test("a tab moved while it commits or holds pending changes keeps them: no question, nothing dropped", async () => {
+  const table: Tab = { id: "t", kind: "table", object: users, title: "users", preview: false };
+  setup([table, q("a", "Query 1")]);
+  act(() => {
+    usePendingChanges.getState().addInsert("t", users);
+    usePendingChanges.setState({ committing: { t: true } });
+  });
+  await userEvent.pointer({ keys: "[MouseRight]", target: tab("users") });
+  // A running commit hides Close (the tab cannot close), not the move.
+  expect(menuLabels()).toEqual([
+    strings.workspace.tabMenu.newTab,
+    strings.workspace.tabMenu.closeOthers,
+    strings.workspace.tabMenu.splitRight,
+    strings.workspace.tabMenu.rename,
+  ]);
+  await userEvent.click(screen.getByRole("menuitem", { name: strings.workspace.tabMenu.splitRight }));
+  expect(ws().tabs.find((t) => t.id === "t")).toMatchObject({ pane: 1 });
+  expect(usePendingChanges.getState().count("t")).toBe(1);
+  expect(usePendingChanges.getState().committing).toEqual({ t: true });
+  expect(useWorkspaces.getState().closeRequest).toBeNull();
+  expect(screen.queryByRole("dialog")).toBeNull();
 });
 
 test("middle click closes a tab and a double click pins a preview tab", async () => {
