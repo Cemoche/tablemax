@@ -914,3 +914,80 @@ async fn sorted_pages_are_stable() {
         }
     }
 }
+
+/// #44: foreign key jumps (and typed filters) bind the loaded value as text. A SQLite column
+/// without type affinity keeps an integer an integer, and a MySQL / MariaDB FLOAT never
+/// equals the double the grid loaded: both must still find their row.
+#[tokio::test]
+async fn untyped_sqlite_and_mysql_float_values_match() {
+    let fx = sqlite_fixture().await;
+    let loose = fx.q("loose");
+    fx.run(&format!(
+        "CREATE TABLE {loose} (id INTEGER PRIMARY KEY, k, b BLOB)"
+    ))
+    .await;
+    for row in [
+        "(1, 42, 7)",
+        "(2, '43', NULL)",
+        "(3, 'abc', NULL)",
+        "(4, 4.5, NULL)",
+    ] {
+        fx.run(&format!("INSERT INTO {loose} VALUES {row}")).await;
+    }
+    assert_eq!(
+        fx.ids("loose", vec![f("k", FilterOp::Eq, &["42"])]).await,
+        [1]
+    );
+    assert_eq!(
+        fx.ids("loose", vec![f("k", FilterOp::Eq, &["43"])]).await,
+        [2]
+    );
+    assert_eq!(
+        fx.ids("loose", vec![f("k", FilterOp::Eq, &["abc"])]).await,
+        [3]
+    );
+    assert_eq!(
+        fx.ids("loose", vec![f("k", FilterOp::Eq, &["4.5"])]).await,
+        [4]
+    );
+    assert_eq!(
+        fx.ids("loose", vec![f("k", FilterOp::In, &["42", "43"])])
+            .await,
+        [1, 2]
+    );
+    assert_eq!(
+        fx.ids("loose", vec![f("b", FilterOp::Eq, &["7"])]).await,
+        [1]
+    );
+
+    for (url, kind) in mysql_targets() {
+        let fx = mysql_fixture(&url, kind).await;
+        let fl = fx.q("fl");
+        fx.run(&format!(
+            "CREATE TABLE {fl} (id int PRIMARY KEY, f FLOAT, d DOUBLE)"
+        ))
+        .await;
+        fx.run(&format!(
+            "INSERT INTO {fl} VALUES (1, 1.1, 1.1), (2, 2.5, 2.5)"
+        ))
+        .await;
+        // What the grid loaded for row 1, as the frontend writes it back.
+        let rs = fx.page("fl", vec![]).await.unwrap();
+        let loaded = match &rs.rows[0][1] {
+            CellValue::Float(x) => x.to_string(),
+            other => panic!("{kind:?}: {other:?}"),
+        };
+        for v in ["1.1", loaded.as_str()] {
+            assert_eq!(
+                fx.ids("fl", vec![f("f", FilterOp::Eq, &[v])]).await,
+                [1],
+                "{kind:?}: {v}"
+            );
+        }
+        assert_eq!(fx.ids("fl", vec![f("f", FilterOp::Lt, &["2"])]).await, [1]);
+        assert_eq!(
+            fx.ids("fl", vec![f("d", FilterOp::Eq, &["1.1"])]).await,
+            [1]
+        );
+    }
+}

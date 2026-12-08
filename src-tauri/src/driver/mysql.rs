@@ -2390,6 +2390,10 @@ impl Session for MySession {
         Dialect::MySql
     }
 
+    async fn backslash_escapes(&self) -> bool {
+        self.inner.lock().await.modes.backslash_escapes
+    }
+
     async fn query(&self, stmt: &Statement) -> AppResult<ResultSet> {
         self.query_with(stmt, false).await
     }

@@ -41,7 +41,7 @@ use tokio::time::Instant;
 use crate::driver::catalog::{CATALOG_TTL, Catalog, CatalogCache, DbRoutine};
 use crate::driver::dml::{
     ApplyOutcome, RowChange, RowKey, STALE_ROW, build_cell_size, build_cell_value, build_change,
-    render_preview, suggests_schema_change,
+    render_preview, render_preview_no_backslash_escapes, suggests_schema_change,
 };
 use crate::driver::meta::TableInfo;
 use crate::driver::query::{
@@ -1320,6 +1320,13 @@ impl SessionManager {
     ) -> AppResult<Vec<String>> {
         let (browse, stmts) = self.build_changes(workspace_id, obj, changes).await?;
         let d = browse.dialect();
+        // MySQL / MariaDB under NO_BACKSLASH_ESCAPES: `\` is shown single (#44).
+        if d == Dialect::MySql && !browse.backslash_escapes().await {
+            return Ok(stmts
+                .iter()
+                .map(render_preview_no_backslash_escapes)
+                .collect());
+        }
         Ok(stmts.iter().map(|s| render_preview(d, s)).collect())
     }
 

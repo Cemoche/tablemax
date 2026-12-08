@@ -15,7 +15,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::meta::TableInfo;
+use super::meta::{ColumnInfo, TableInfo};
 use super::sql::{qualified, quote_ident};
 use super::{Dialect, PageRequest, ResultSet, RowCount, SortDir};
 use crate::error::{AppError, AppResult, ErrorKind};
@@ -360,6 +360,25 @@ impl Builder {
         }
     }
 
+    /// A value a filter compares `column` with: [`Self::typed`], plus the conversions bound
+    /// text never gets (#44). A SQLite column without type affinity compares what it stores
+    /// as is (an integer never equals the text `'42'`): a plain number goes through
+    /// NUMERIC, which also lets a stored `'42'` match. A MySQL / MariaDB `FLOAT` (single
+    /// precision) never equals a double: the value is rounded to a FLOAT first.
+    fn compared(&mut self, v: &str, column: &ColumnInfo) -> String {
+        match self.d {
+            Dialect::Sqlite if sqlite_without_affinity(&column.type_name) && is_plain_number(v) => {
+                let p = self.bind(v);
+                format!("CAST({p} AS NUMERIC)")
+            }
+            Dialect::MySql if mysql_single_float(&column.base_type) => {
+                let p = self.bind(v);
+                format!("CAST({p} AS FLOAT)")
+            }
+            _ => self.typed(v, &column.base_type),
+        }
+    }
+
     /// A pattern (LIKE right-hand side).
     fn text(&mut self, v: &str) -> String {
         let p = self.bind(v);
@@ -443,7 +462,6 @@ impl Builder {
             .column(col)
             .ok_or_else(|| invalid(format!("unknown column {col}")))?;
         check_values(col, f)?;
-        let ty = column.base_type.as_str();
         let q = quote_ident(self.d, col);
         let v = &f.values;
         use FilterOp::*;
@@ -457,15 +475,15 @@ impl Builder {
                     Lte => "<=",
                     _ => ">=",
                 };
-                format!("{q} {op} {}", self.typed(&v[0], ty))
+                format!("{q} {op} {}", self.compared(&v[0], column))
             }
             In | NotIn => {
-                let list: Vec<String> = v.iter().map(|x| self.typed(x, ty)).collect();
+                let list: Vec<String> = v.iter().map(|x| self.compared(x, column)).collect();
                 let not = if f.op == NotIn { "NOT " } else { "" };
                 format!("{q} {not}IN ({})", list.join(", "))
             }
             Between | NotBetween => {
-                let (lo, hi) = (self.typed(&v[0], ty), self.typed(&v[1], ty));
+                let (lo, hi) = (self.compared(&v[0], column), self.compared(&v[1], column));
                 let not = if f.op == NotBetween { "NOT " } else { "" };
                 format!("{q} {not}BETWEEN {lo} AND {hi}")
             }
@@ -572,6 +590,23 @@ fn pg_display_typed(v: &str, base_type: &str, lit: String) -> String {
 }
 
 /// `^-?\d+$` (`parse` alone would also take a leading `+`).
+/// A SQLite declared type that gives its column no type affinity (BLOB affinity): none at
+/// all, or one holding `BLOB` and none of the words that come first in SQLite's rules.
+fn sqlite_without_affinity(type_name: &str) -> bool {
+    let t = type_name.to_ascii_uppercase();
+    let other = ["INT", "CHAR", "CLOB", "TEXT"]
+        .iter()
+        .any(|w| t.contains(w));
+    !other && (t.trim().is_empty() || t.contains("BLOB"))
+}
+
+/// A MySQL / MariaDB `FLOAT` column (single precision; `FLOAT(p)` above 24 is a DOUBLE and
+/// is shown so), signed or not.
+fn mysql_single_float(base_type: &str) -> bool {
+    let t = base_type.trim_start().to_ascii_lowercase();
+    t == "float" || t.starts_with("float(") || t.starts_with("float ")
+}
+
 fn is_plain_integer(v: &str) -> bool {
     let v = v.strip_prefix('-').unwrap_or(v);
     !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit())
@@ -608,7 +643,6 @@ fn check_values(col: &str, f: &Filter) -> AppResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::driver::meta::ColumnInfo;
     use crate::driver::{ObjectKind, ObjectRef};
 
     /// `base_type` = `type_name` without its modifier, like PostgreSQL's
@@ -735,6 +769,71 @@ mod tests {
         assert_eq!(
             s.sql,
             r#"SELECT * FROM "main"."order" WHERE "id" >= ? AND "note" <> ? ORDER BY "id" LIMIT 300 OFFSET 0"#
+        );
+    }
+
+    #[test]
+    fn values_that_bound_text_never_equals_are_cast() {
+        // #44: a SQLite column without type affinity (no declared type, or BLOB) compares
+        // an integer it stores with the bound text as is: a plain number goes through
+        // NUMERIC. Text stays text, and so do columns with an affinity.
+        let sqlite = info_with(
+            "main",
+            vec![
+                column("id", "INTEGER"),
+                column("loose", ""),
+                column("blobby", "BLOB"),
+                column("note", "TEXT"),
+            ],
+        );
+        let req = req_with(vec![
+            f("loose", FilterOp::Eq, &["42"]),
+            f("blobby", FilterOp::In, &["-1.5", "x"]),
+            f("loose", FilterOp::Between, &["1", "9"]),
+            f("note", FilterOp::Eq, &["7"]),
+            f("id", FilterOp::Eq, &["7"]),
+        ]);
+        let s = build_page(Dialect::Sqlite, &sqlite, &req).unwrap();
+        assert_eq!(
+            s.sql,
+            r#"SELECT * FROM "main"."order" WHERE "loose" = CAST(? AS NUMERIC) AND "blobby" IN (CAST(? AS NUMERIC), ?) AND "loose" BETWEEN CAST(? AS NUMERIC) AND CAST(? AS NUMERIC) AND "note" = ? AND "id" = ? ORDER BY "id" LIMIT 300 OFFSET 0"#
+        );
+        assert_eq!(s.params, texts(&["42", "-1.5", "x", "1", "9", "7", "7"]));
+
+        // MySQL / MariaDB FLOAT (single precision): the loaded double never equals the
+        // column's value; the value is rounded to a FLOAT first. DOUBLE stays as is.
+        let my = info_with(
+            "shop",
+            vec![
+                column("id", "int"),
+                column("f", "float"),
+                column("fu", "float unsigned"),
+                column("d", "double"),
+            ],
+        );
+        let req = req_with(vec![
+            f("f", FilterOp::Eq, &["1.1"]),
+            f("fu", FilterOp::Lt, &["2"]),
+            f("d", FilterOp::Eq, &["1.1"]),
+        ]);
+        let s = build_page(Dialect::MySql, &my, &req).unwrap();
+        assert_eq!(
+            s.sql,
+            "SELECT * FROM `shop`.`order` WHERE `f` = CAST(? AS FLOAT) AND `fu` < CAST(? AS FLOAT) AND `d` = ? ORDER BY `id` LIMIT 300 OFFSET 0"
+        );
+
+        // The preview shows the same conversion around the literal.
+        let shown = where_preview(
+            Dialect::Sqlite,
+            &sqlite,
+            &[f("loose", FilterOp::Eq, &["42"])],
+            FilterCombine::And,
+        )
+        .unwrap()
+        .display;
+        assert!(
+            shown.contains(r#""loose" = CAST('42' AS NUMERIC)"#),
+            "{shown}"
         );
     }
 

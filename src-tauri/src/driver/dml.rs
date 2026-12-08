@@ -286,6 +286,14 @@ pub fn render_preview(d: Dialect, stmt: &Statement) -> String {
     out
 }
 
+/// [`render_preview`] of a MySQL / MariaDB statement for a session whose sql_mode has
+/// `NO_BACKSLASH_ESCAPES` (#44): `\` is a plain character in a literal there, so only `'`
+/// is doubled. Those are SQLite's literal rules, with the same `?` placeholders and `X'…'`
+/// bytes, so the statement is rendered as SQLite would show it.
+pub fn render_preview_no_backslash_escapes(stmt: &Statement) -> String {
+    render_preview(Dialect::Sqlite, stmt)
+}
+
 /// A failed change whose error hints that the table's metadata is stale (a column or
 /// table that no longer exists): the cached `TableInfo` should be re-read.
 pub fn suggests_schema_change(e: &AppError) -> bool {
@@ -1306,5 +1314,35 @@ mod tests {
             ErrorKind::ConnectionLost,
             "no such table"
         )));
+    }
+
+    #[test]
+    fn mysql_preview_without_backslash_escapes() {
+        // #44: under NO_BACKSLASH_ESCAPES a backslash is a plain character: shown single,
+        // `'` still doubled; identifiers, placeholders and bytes as under the default mode.
+        let c = RowChange::Update {
+            key: std_key(),
+            set: set(&[("note", text(r"C:\new 'x'"))]),
+        };
+        let s = build_change(Dialect::MySql, &info("shop"), &c).unwrap();
+        assert_eq!(
+            render_preview_no_backslash_escapes(&s),
+            r"UPDATE `shop`.`order` SET `note` = 'C:\new ''x''' WHERE `id` = '7' AND `code` = 'a''b'"
+        );
+        assert_eq!(
+            render_preview(Dialect::MySql, &s),
+            r"UPDATE `shop`.`order` SET `note` = 'C:\\new ''x''' WHERE `id` = '7' AND `code` = 'a''b'"
+        );
+        let bytes = Statement {
+            sql: "UPDATE `t` SET `b` = ? WHERE `a` = ?".into(),
+            params: vec![
+                SqlParam::Bytes(vec![0x5c, 0x27]),
+                SqlParam::Text(r"\".into()),
+            ],
+        };
+        assert_eq!(
+            render_preview_no_backslash_escapes(&bytes),
+            r"UPDATE `t` SET `b` = X'5c27' WHERE `a` = '\'"
+        );
     }
 }
