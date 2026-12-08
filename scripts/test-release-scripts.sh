@@ -124,6 +124,17 @@ mk "$TMP/rel-hidden" "$TMP/rel-hidden/T.deb" "$TMP/rel-hidden/T.AppImage" "$TMP/
 expect "a hidden file is refused" 1 ".env" bash "$FILES" "$TMP/rel-hidden"
 expect "a missing directory is refused" 1 "no such directory" bash "$FILES" "$TMP/nope"
 
+# The font licence (OFL) must ship in the frontend build embedded in the app (#157).
+mkdir -p "$TMP/dist-ok/licenses" "$TMP/dist-none" "$TMP/dist-empty/licenses"
+echo "SIL OPEN FONT LICENSE" >"$TMP/dist-ok/licenses/JetBrainsMono-OFL.txt"
+: >"$TMP/dist-empty/licenses/JetBrainsMono-OFL.txt"
+expect "the packages pass when the frontend build holds the font licence" 0 "T_1_amd64.deb" \
+  bash "$FILES" "$TMP/rel-ok" "$TMP/dist-ok"
+expect "a missing font licence is refused" 1 "licenses/JetBrainsMono-OFL.txt" \
+  bash "$FILES" "$TMP/rel-ok" "$TMP/dist-none"
+expect "an empty font licence is refused" 1 "licenses/JetBrainsMono-OFL.txt" \
+  bash "$FILES" "$TMP/rel-ok" "$TMP/dist-empty"
+
 # --- version bump --------------------------------------------------------------------
 
 BUMP="$ROOT/scripts/release-bump.sh"

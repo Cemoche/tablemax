@@ -77,6 +77,7 @@ export const strings = {
     warning: (entry: string, message: string) => `${entry}: ${message}`,
     submit: (n: number) => `Import ${n} ${n === 1 ? "connection" : "connections"}`,
     importing: "Importing…",
+    stillSaving: "Still saving… waiting for the system keyring? You can close this window; the import keeps going.",
     done: (n: number) => `Imported ${n} ${n === 1 ? "connection" : "connections"}`,
     cancel: "Cancel",
     close: "Close",
@@ -394,6 +395,8 @@ export const strings = {
     columnsPopover: {
       label: "Columns shown",
       showAll: "Show all",
+      /** Forgets the table's widths, order and hidden columns (kept across sessions). */
+      reset: "Reset layout",
       /** The last shown column cannot be hidden. */
       lastShown: "At least one column stays shown",
     },
@@ -403,6 +406,8 @@ export const strings = {
       offset: "Offset",
       limit: "Limit",
       go: "Go",
+      /** Back to the page size setting (a limit typed here lasts for the tab). */
+      resetLimit: (setting: number) => `Reset limit to ${setting.toLocaleString("en-US")}`,
       offsetInvalid: "Offset: a whole number, 0 or more",
       limitInvalid: (min: number, max: number) =>
         `Limit: a whole number from ${min} to ${max.toLocaleString("en-US")}`,
@@ -443,6 +448,10 @@ export const strings = {
     editorLoading: "loading…",
     editorLoadFailed: (message: string) => `Could not load the full value: ${message}`,
     menuLabel: "Row actions",
+    /** The cell menu of a query result (read-only). */
+    resultMenuLabel: "Result actions",
+    /** The table a query result's SQL INSERT copy names: the result has none, the user replaces it. */
+    resultInsertTable: "table_name",
     menu: {
       quickLook: "Quick Look",
       /** Heading of the NULL / EMPTY / DEFAULT entries (their text is the placeholder). */
@@ -459,6 +468,13 @@ export const strings = {
       filterIsNull: (column: string) => `Quick filter ${column} IS NULL`,
       filterEqualsText: (value: string) => `= ${value}`,
       filterEquals: (column: string, value: string) => `Quick filter ${column} = ${value}`,
+      /** Heading of the sort entries: the keyboard's way to sort (the headers take no focus). */
+      sort: "Sort",
+      sortAscText: "Ascending",
+      sortAsc: (column: string) => `Sort by ${column} ascending`,
+      sortDescText: "Descending",
+      sortDesc: (column: string) => `Sort by ${column} descending`,
+      sortNone: "Remove sort",
       addRow: "Add row",
       duplicateRow: "Duplicate row",
       duplicateRows: (n: number) => `Duplicate ${n.toLocaleString("en-US")} rows`,

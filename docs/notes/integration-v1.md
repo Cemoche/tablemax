@@ -81,7 +81,7 @@ quitting with some; a SQL session opened while a switch runs may land on the old
 
 Final polish: CI should run `cargo clippy --all-targets -- -D warnings` (the review wave
 made it pass; `pnpm lint` and CI still run clippy without `--all-targets`). DONE: CI since
-77eb46d, `pnpm lint` since #48.
+77eb46d, `pnpm lint` since #222.
 
 8. **Preview tab × page size setting** (found in the smoke run, `integration-v1-smoke.md`):
    plan 5 Task 6 latches the page size into the grid view on mount, which plan 4's
