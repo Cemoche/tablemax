@@ -72,6 +72,7 @@ export function useTableEditing({ workspaceId, tabId, object, result, reload }: 
   const { info, error: infoError } = useTableInfo(workspaceId, object);
   const pending = usePendingChanges((s) => s.tabs[tabId]);
   const count = usePendingChanges((s) => s.count(tabId));
+  const rowCount = usePendingChanges((s) => s.rowCount(tabId));
   const blocked = usePendingChanges((s) => s.blocked[tabId] ?? false);
   const committing = usePendingChanges((s) => s.committing[tabId] ?? false);
   const awaitingReload = usePendingChanges((s) => s.awaitingReload[tabId] ?? false);
@@ -417,7 +418,10 @@ export function useTableEditing({ workspaceId, tabId, object, result, reload }: 
     readOnly,
     model,
     editing,
+    /** Row and structure changes. */
     count,
+    /** Row changes only: what blocks paging, sorting and filtering (spec D3). */
+    rowCount,
     blocked,
     committing,
     /** Edits refused (a commit runs or waits for confirmation, or its reload has not landed). */

@@ -130,6 +130,27 @@ describe("completion outside a qualifier", () => {
     expect(labels(await complete(pg, "sel|"))).not.toContain("STRAIGHT_JOIN");
   });
 
+  test("SQL Server: T-SQL keywords, and names quoted with brackets when needed", async () => {
+    const ms = buildCompletionSource(
+      { schema: "dbo", tables: [table("order", ["id", "user", "name"]), table("my table", ["a]b"]), table("orders", ["id"])] },
+      "sqlServer",
+      { otherCatalogs: [{ schema: "sales data", tables: [table("key", ["id"])] }] },
+    );
+    const r = await complete(ms, "select * from ord|");
+    expect(labels(r)).toEqual(expect.arrayContaining(["order", "orders", "SELECT"]));
+    expect(inserted(r, "order")).toBe("[order]");
+    expect(inserted(r, "orders")).toBe("orders");
+    expect(inserted(r, "my table")).toBe("[my table]");
+    expect(inserted(r, "sales data.key")).toBe("[sales data].[key]");
+    const columns = await complete(ms, 'select us| from "order" o');
+    expect(inserted(columns, "user")).toBe("[user]");
+    expect(inserted(columns, "name")).toBe("name");
+    // Keywords of the MSSQL dialect of lang-sql, not PostgreSQL's or MySQL's.
+    expect(labels(await complete(ms, "nvar|"))).toContain("NVARCHAR");
+    expect(labels(await complete(ms, "sel|"))).not.toContain("STRAIGHT_JOIN");
+    expect(labels(await complete(pg, "nvar|"))).not.toContain("NVARCHAR");
+  });
+
   test("columns of the statement's tables are offered too", async () => {
     const r = await complete(pg, "select tot| from \"order\" o");
     expect(labels(r)).toContain("total");
