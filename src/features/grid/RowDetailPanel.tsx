@@ -1,5 +1,5 @@
 import { Search, X } from "lucide-react";
-import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { toAppError } from "../../lib/errors";
 import * as ipc from "../../lib/ipc";
 import { strings } from "../../lib/strings";
@@ -314,10 +314,12 @@ function Field({
    * How the loaded JSON or long text is shown (indented, or loaded in full), unlike its
    * stored text: typing it back reverts the cell, whatever was typed in between.
    */
-  const loadedText =
-    cell.loaded?.t === "json" || (cell.loaded?.t === "longText" && full?.s === "ready")
-      ? shown(cell.loaded, full).text
-      : null;
+  const loaded = cell.loaded;
+  const loadedText = useMemo(
+    () =>
+      loaded?.t === "json" || (loaded?.t === "longText" && full?.s === "ready") ? shown(loaded, full).text : null,
+    [loaded, full],
+  );
   const noValue = cell.value === "default" || cell.value.t === "null";
   // Set NULL when the field holds a value, Set empty string when it holds none.
   const offered = actions.filter((a) =>

@@ -371,6 +371,7 @@ export const usePendingChanges = create<PendingState>((set, get) => {
     // Closed: no entry (an editor unmounting after its tab was dropped leaves nothing behind).
     setEditorOpen: (tabId, open) =>
       set((s) => {
+        if (open ? s.editorOpen[tabId] === true : !hasKey(s.editorOpen, tabId)) return s;
         const editorOpen = { ...s.editorOpen };
         if (open) editorOpen[tabId] = true;
         else delete editorOpen[tabId];

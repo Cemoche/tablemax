@@ -336,6 +336,10 @@ test("closing a tab with its editor open leaves no editor-open flag", () => {
   s().drop(T);
   s().setEditorOpen(T, false);
   expect(Object.keys(s().editorOpen)).toEqual([]);
+  // Nothing to change: the state is left as it is (no re-render of its readers).
+  const before = s();
+  s().setEditorOpen(T, false);
+  expect(s()).toBe(before);
 });
 
 test("changes are bound to the table of their first change", async () => {
