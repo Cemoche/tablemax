@@ -9,6 +9,7 @@ import { useChrome } from "../../stores/chrome";
 import { useConnections } from "../../stores/connections";
 import { usePendingChanges } from "../../stores/pendingChanges";
 import { useQueryRuns } from "../../stores/queryRuns";
+import { useTransfers } from "../../stores/transfers";
 import { DEFAULT_SETTINGS, __resetSettingsQueueForTests, useSettings } from "../../stores/settings";
 import { type Workspace, documentCapabilities, keyValueCapabilities, useWorkspaces } from "../../stores/workspaces";
 import { onWindowResized } from "../../lib/windowResize";
@@ -907,4 +908,18 @@ test("a key-value workspace: the SQL button's place opens a console; a document 
   setup(ws({ dialect: null, capabilities: documentCapabilities }));
   expect(screen.queryByRole("button", { name: t.sql })).toBeNull();
   expect(screen.queryByRole("button", { name: strings.console.openConsole })).toBeNull();
+});
+
+test("the transfer center shows only once a transfer exists, on every screen, beside the existing groups", () => {
+  useTransfers.setState({ transfers: [] });
+  const { rerender } = render(<AppToolbar workspace={ws()} onEditConnection={() => {}} />);
+  const before = screen.getAllByRole("group").map((g) => g.getAttribute("aria-label"));
+  expect(screen.queryByRole("group", { name: strings.transfer.center })).toBeNull();
+  act(() => useTransfers.getState().started({ workspaceId: "w1", kind: "export", title: "Export" }, { jobId: "j", fileName: "a.csv", path: "/a.csv" }));
+  expect(screen.getByRole("button", { name: strings.transfer.centerLabel(1) })).toBeInTheDocument();
+  const after = screen.getAllByRole("group").map((g) => g.getAttribute("aria-label"));
+  expect(after.filter((n) => n !== strings.transfer.center)).toEqual(before);
+  rerender(<AppToolbar workspace={null} onEditConnection={() => {}} />);
+  expect(screen.getByRole("button", { name: strings.transfer.centerLabel(1) })).toBeInTheDocument();
+  act(() => useTransfers.setState({ transfers: [] }));
 });

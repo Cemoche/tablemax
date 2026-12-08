@@ -205,6 +205,19 @@ export const ACTIONS: Action[] = [
       if (table) useChrome.getState().requestReload(table.id);
     },
   },
+  // The Process List (server admin spec §A.2): on a connected workspace whose connection lists
+  // its server's processes, while its view is on screen (`processListHost`: WorkspaceView owns
+  // the dialog and the shortcut; behind the connection list nobody would answer the request).
+  {
+    id: "processes.open",
+    title: t.processList,
+    when: (c) =>
+      connected(c) &&
+      c.workspace !== null &&
+      capabilitiesOf(c.workspace).processes &&
+      useChrome.getState().processListHost === c.workspace.id,
+    run: () => useChrome.getState().requestProcessList(),
+  },
   // Split view (#267): layout only, so they stay in a workspace that is not connected. They
   // act on the focused pane (the palette is outside the panes, opened from it), and the pane
   // the action focuses takes the focus when the palette closes. `pane.split` is one toggle:
