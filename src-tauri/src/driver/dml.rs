@@ -472,6 +472,11 @@ fn key_param(d: Dialect, col: &str, v: &CellValue) -> AppResult<SqlParam> {
     };
     Ok(SqlParam::Text(match v {
         CellValue::Null => return Err(invalid("row has a NULL key: it cannot be edited")),
+        CellValue::Absent => {
+            return Err(invalid(format!(
+                "row has no value for key {col}: it cannot be edited"
+            )));
+        }
         CellValue::LongText { .. } => return Err(truncated()),
         CellValue::Bytes { len, hex_preview } => {
             if *len > BYTES_PREVIEW as u64 {

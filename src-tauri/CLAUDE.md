@@ -7,7 +7,10 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
 - `driver/` — `Session` / `Canceller` traits and one driver per engine: `postgres.rs`
   (tokio-postgres), `mysql.rs` (mysql_async, MySQL + MariaDB), `sqlite.rs` (rusqlite),
   shared SQL helpers `sql.rs`, TLS settings `tls.rs`; `mongo/` (official `mongodb` crate,
-  read only, experimental; `options.rs`: client options and SSH refusals). `meta.rs`:
+  read only, experimental; `options.rs`: client options and SSH refusals; `bson_value.rs`:
+  BSON → cells, relaxed / canonical / shell document formats; `input.rs`: query bar input,
+  JSON5 read as Extended JSON, `$where` / `$function` / `$accumulator` refused, "filter by
+  this value"). `meta.rs`:
   table metadata (`TableInfo`: columns, keys, indexes, foreign keys, row key). `query.rs`: parameterized
   grid statements (`Statement`/`SqlParam`, filters, page and capped filtered count).
   `dml.rs`: row changes from the grid (`RowChange` → UPDATE/INSERT/DELETE, display-only
