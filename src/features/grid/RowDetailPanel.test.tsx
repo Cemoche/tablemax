@@ -251,8 +251,34 @@ test("a pending value is shown instead of the loaded one", () => {
   expect(field("note").value).toBe("edited");
   expect(field("doc").value).toBe("");
   expect(field("doc")).toHaveAttribute("placeholder", strings.grid.nullText);
-  // #145: an explicit placeholder colour (not preflight's 50 % currentColor) and an italic cue (#144).
-  expect(field("doc")).toHaveClass("placeholder:text-fg", "placeholder:italic");
+});
+
+test("placeholders (#144, #145): italic, in --text-2 on a plain field and in --text on an edited one", () => {
+  const pending: PendingTab = {
+    edits: {
+      [JSON.stringify(key)]: { key, set: { doc: { t: "null" } }, original: data().rows[0] },
+    },
+    inserts: [],
+    deletes: {},
+    errors: {},
+    error: null,
+    refusal: null,
+    outcomeUnknown: false,
+    object: obj,
+  };
+  // "note" NULL as loaded (editable), "total" NULL as loaded (generated: read-only), "doc" set to NULL.
+  renderPanel(data({ note: { t: "null" }, total: { t: "null" } }), { pending });
+  // An explicit colour, not preflight's 50 % currentColor (2.56:1 on the dark edited fill):
+  // the dim --text-2 where it reads 4.5:1 (--content), the field's --text on --modified,
+  // where --text-2 is under 4.5:1 (tokens.test.ts).
+  for (const name of ["note", "total"]) {
+    expect(field(name), name).toHaveAttribute("placeholder", strings.grid.nullText);
+    expect(field(name), name).toHaveClass("placeholder:italic", "placeholder:text-muted");
+    expect(field(name), name).not.toHaveClass("placeholder:text-fg");
+  }
+  expect(field("doc")).toHaveAttribute("placeholder", strings.grid.nullText);
+  expect(field("doc")).toHaveClass("bg-pending-edit", "placeholder:italic", "placeholder:text-fg");
+  expect(field("doc")).not.toHaveClass("placeholder:text-muted");
 });
 
 test("same rules as the grid: generated, binary and locked fields are read-only", () => {
