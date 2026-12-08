@@ -25,6 +25,7 @@ const DEFAULT_PORT: Record<DriverKind, number> = {
   sqlite: 0,
   sqlServer: 1433,
   mongoDb: 27017,
+  redis: 6379,
 };
 
 /** Does the driver take a client certificate and key? MongoDB and SQL Server take a CA file only. */
@@ -34,6 +35,7 @@ const takesClientCert = (kind: DriverKind): boolean => {
     case "mySql":
     case "mariaDb":
     case "sqlite":
+    case "redis":
       return true;
     case "sqlServer":
     case "mongoDb":

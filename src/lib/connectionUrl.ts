@@ -11,6 +11,7 @@ const SCHEME: Record<DriverKind, string> = {
   sqlite: "sqlite",
   sqlServer: "sqlserver",
   mongoDb: "mongodb",
+  redis: "redis",
 };
 
 const KIND: Record<string, DriverKind> = {
@@ -30,6 +31,7 @@ const DEFAULT_PORT: Record<DriverKind, number> = {
   sqlite: 0,
   sqlServer: 1433,
   mongoDb: 27017,
+  redis: 6379,
 };
 
 /**
@@ -46,6 +48,7 @@ function verifyCaWarning(kind: DriverKind): string | null {
     case "postgres":
     case "sqlite":
     case "mongoDb":
+    case "redis":
       return null;
   }
 }

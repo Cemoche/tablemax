@@ -539,6 +539,7 @@ fn sqlite_cfg(fx: &Fx) -> ConnectionConfig {
         ssh: None,
         safe_mode: None,
         mongo: None,
+        redis: None,
     }
 }
 

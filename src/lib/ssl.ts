@@ -66,6 +66,7 @@ export function sslModesFor(kind: DriverKind): SslMode[] {
   switch (kind) {
     case "postgres":
     case "sqlite":
+    case "redis":
       return ALL_MODES;
     case "mySql":
     case "mariaDb":
