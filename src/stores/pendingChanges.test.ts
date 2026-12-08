@@ -327,7 +327,19 @@ test("the editor-open flag is per tab", () => {
   s().setEditorOpen(T, true);
   expect(s().editorOpen[T]).toBe(true);
   s().setEditorOpen(T, false);
-  expect(s().editorOpen[T]).toBe(false);
+  expect(s().editorOpen[T]).toBeUndefined();
+});
+
+test("closing a tab with its editor open leaves no editor-open flag", () => {
+  s().setEditorOpen(T, true);
+  // The tab is dropped first; its editor closes (unmounts) after.
+  s().drop(T);
+  s().setEditorOpen(T, false);
+  expect(Object.keys(s().editorOpen)).toEqual([]);
+  // Nothing to change: the state is left as it is (no re-render of its readers).
+  const before = s();
+  s().setEditorOpen(T, false);
+  expect(s()).toBe(before);
 });
 
 test("changes are bound to the table of their first change", async () => {

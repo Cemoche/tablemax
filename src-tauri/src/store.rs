@@ -348,17 +348,34 @@ impl ConnectionStore {
         Ok(())
     }
 
+    /// True when a connection `id` is saved.
+    pub fn exists(&self, id: &str) -> AppResult<bool> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM connections WHERE id = ?1)",
+            params![id],
+            |r| r.get(0),
+        )
+        .map_err(io_err)
+    }
+
+    /// Deletes the connection, its workspaces in the stored session and its history, in
+    /// one transaction.
     pub fn delete(&self, id: &str) -> AppResult<()> {
         let conn = self.lock()?;
-        conn.execute("DELETE FROM connections WHERE id = ?1", params![id])
+        let tx = conn.unchecked_transaction().map_err(io_err)?;
+        // Its workspaces leave the stored session first (their tabs may hold SQL text the
+        // user typed); on failure the connection stays, so the delete can be retried.
+        crate::session_state::forget_connection(&tx, id)?;
+        tx.execute("DELETE FROM connections WHERE id = ?1", params![id])
             .map_err(io_err)?;
         // The history of a connection goes with it (it may hold sensitive values).
-        conn.execute(
+        tx.execute(
             "DELETE FROM query_history WHERE connection_id = ?1",
             params![id],
         )
         .map_err(io_err)?;
-        Ok(())
+        tx.commit().map_err(io_err)
     }
 }
 
@@ -541,6 +558,23 @@ mod tests {
 
     fn open(dir: &tempfile::TempDir) -> ConnectionStore {
         ConnectionStore::open(&dir.path().join("sub").join("app.db")).unwrap()
+    }
+
+    #[test]
+    fn delete_is_one_transaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(&dir);
+        let sec = MemorySecretStore::new();
+        let c = save_connection(&store, &sec, cfg("a", PasswordMode::Ask), None, None).unwrap();
+        store
+            .with_conn(|c| c.execute_batch("DROP TABLE query_history").map_err(io_err))
+            .unwrap();
+        assert!(store.delete(&c.id).is_err());
+        assert_eq!(
+            store.get(&c.id).unwrap().name,
+            "a",
+            "the history delete failed: the row stays"
+        );
     }
 
     #[test]

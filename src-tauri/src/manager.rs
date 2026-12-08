@@ -719,13 +719,27 @@ impl SessionManager {
         let (st, sec, id) = (self.store.clone(), self.secrets.clone(), id.to_string());
         let queries = self.queries_dir.clone();
         blocking(move || {
-            // Saved queries may hold sensitive values like the history: remove them
-            // first and keep the connection when that fails, so the user can retry
-            // (a missing folder is fine).
-            if let Some(dir) = queries {
-                saved_queries::remove_connection_dir(&dir, &id)?;
+            // Saved queries may hold sensitive values like the history: they go with
+            // the connection. Their folder is moved aside first (a failure there keeps
+            // everything, so the user can retry), then the connection is deleted. The
+            // folder goes back if the connection is still saved afterwards (fail-safe:
+            // also when that cannot be read), else it is removed. Whatever is left aside
+            // (the app died, a step failed) is settled at the next start
+            // (`saved_queries::recover_parked`).
+            let parked = match &queries {
+                Some(dir) => saved_queries::park_connection_dir(dir, &id)?,
+                None => None,
+            };
+            let deleted = store::delete_connection(&st, sec.as_ref(), &id);
+            if let Some(p) = parked {
+                // Best effort: the delete's own outcome is the one to report.
+                let _ = if deleted.is_err() && st.exists(&id).unwrap_or(true) {
+                    p.restore()
+                } else {
+                    p.remove()
+                };
             }
-            store::delete_connection(&st, sec.as_ref(), &id)
+            deleted
         })
         .await
     }
@@ -1551,7 +1565,7 @@ impl SessionManager {
                     "only PostgreSQL connections switch database; use the schema instead",
                 ));
             }
-            if db.is_empty() {
+            if db.trim().is_empty() {
                 return Err(AppError::new(ErrorKind::Invalid, "database name is empty"));
             }
         }
@@ -1747,14 +1761,21 @@ impl SessionManager {
 impl SessionManager {
     /// Tables, views and columns of `schema` for completion and the palette, cached per
     /// `(workspace, schema)` for [`CATALOG_TTL`]; `refresh` bypasses and refills the cache.
+    /// One fetch per key at a time: a miss that waited for another one's fetch is served
+    /// from the cache it filled. Shared, not copied (thousands of tables).
     pub async fn catalog(
         &self,
         workspace_id: &str,
         schema: Option<&str>,
         refresh: bool,
-    ) -> AppResult<Catalog> {
+    ) -> AppResult<Arc<Catalog>> {
         if !refresh && let Some(hit) = self.catalogs.get(workspace_id, schema) {
-            return Ok(Catalog::clone(&hit));
+            return Ok(hit);
+        }
+        let flight = self.catalogs.flight(workspace_id, schema);
+        let _fetching = flight.lock().await;
+        if !refresh && let Some(hit) = self.catalogs.get(workspace_id, schema) {
+            return Ok(hit);
         }
         // Taken before the fetch: a database switch in between discards the result.
         let generation = self.catalogs.generation(workspace_id);
@@ -1764,7 +1785,7 @@ impl SessionManager {
             .put(workspace_id, schema, generation, fresh.clone(), || {
                 self.state().workspaces.contains_key(workspace_id)
             });
-        Ok(Catalog::clone(&fresh))
+        Ok(fresh)
     }
 
     /// Functions and procedures of `schema` (every user schema when `None` on PostgreSQL).
@@ -1804,7 +1825,7 @@ impl SessionManager {
                 "only PostgreSQL connections switch database; use the schema instead",
             ));
         }
-        if database.is_empty() {
+        if database.trim().is_empty() {
             return Err(AppError::new(ErrorKind::Invalid, "database name is empty"));
         }
         self.unbind_stale_keyring(&mut r).await?;
@@ -2573,7 +2594,8 @@ mod tests {
                 "capabilities": {"sqlEditor": true, "gridEditing": true, "routines": true, "ddl": true,
                     "foreignKeys": true, "documents": false, "databaseSwitch": false,
                     "throughput": false, "boards": false,
-                    "structureEditing": driver::structure_editing_ready(DriverKind::Sqlite)}})
+                    "structureEditing": driver::structure_editing_ready(DriverKind::Sqlite),
+                    "processes": false}})
         );
         let rate = Throughput {
             read_per_sec: 1200,
@@ -2698,6 +2720,11 @@ mod tests {
         }
         async fn catalog(&self, schema: Option<&str>) -> AppResult<Catalog> {
             let n = self.0.fetch_add(1, Ordering::SeqCst) + 1;
+            // A fetch is never instant: a concurrent request gets to run meanwhile.
+            tokio::task::yield_now().await;
+            if schema == Some("fail") && n == 1 {
+                return Err(AppError::new(ErrorKind::Query, "stub failure"));
+            }
             Ok(Catalog {
                 schema: Some(format!("{}#{n}", schema.unwrap_or("-"))),
                 tables: vec![],
@@ -2768,7 +2795,13 @@ mod tests {
         let other = insert_catalog_workspace(&fx, "w2");
         let get = |ws: &'static str, schema: Option<&'static str>, refresh| {
             let mgr = &fx.mgr;
-            async move { mgr.catalog(ws, schema, refresh).await.unwrap().schema }
+            async move {
+                mgr.catalog(ws, schema, refresh)
+                    .await
+                    .unwrap()
+                    .schema
+                    .clone()
+            }
         };
         assert_eq!(get("w1", Some("a"), false).await.as_deref(), Some("a#1"));
         assert_eq!(get("w1", Some("a"), false).await.as_deref(), Some("a#1"));
@@ -2796,6 +2829,70 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn concurrent_catalog_misses_fetch_once() {
+        let fx = fixture();
+        let calls = insert_catalog_workspace(&fx, "w1");
+        let (a, b) = tokio::join!(
+            fx.mgr.catalog("w1", Some("a"), false),
+            fx.mgr.catalog("w1", Some("a"), false)
+        );
+        let (a, b) = (a.unwrap(), b.unwrap());
+        assert_eq!(a.schema.as_deref(), Some("a#1"));
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "the second miss joins the first"
+        );
+        // Both get the cached catalog itself, not a copy.
+        assert!(Arc::ptr_eq(&a, &b));
+        let hit = fx.mgr.catalog("w1", Some("a"), false).await.unwrap();
+        assert!(Arc::ptr_eq(&a, &hit));
+        // Other keys are fetched for themselves.
+        let (a, b) = tokio::join!(
+            fx.mgr.catalog("w1", Some("b"), false),
+            fx.mgr.catalog("w1", Some("c"), false)
+        );
+        assert_eq!(a.unwrap().schema.as_deref(), Some("b#2"));
+        assert_eq!(b.unwrap().schema.as_deref(), Some("c#3"));
+        // A refresh never reuses another request's answer: it fetches again.
+        let (a, b) = tokio::join!(
+            fx.mgr.catalog("w1", Some("a"), true),
+            fx.mgr.catalog("w1", Some("a"), true)
+        );
+        assert_eq!(a.unwrap().schema.as_deref(), Some("a#4"));
+        assert_eq!(b.unwrap().schema.as_deref(), Some("a#5"));
+    }
+
+    #[tokio::test]
+    async fn a_failed_or_dropped_catalog_fetch_releases_its_key() {
+        let fx = fixture();
+        let calls = insert_catalog_workspace(&fx, "w1");
+        // The first fetch fails: the miss waiting for it fetches for itself.
+        let (a, b) = tokio::join!(
+            fx.mgr.catalog("w1", Some("fail"), false),
+            fx.mgr.catalog("w1", Some("fail"), false)
+        );
+        assert_eq!(a.unwrap_err().kind, ErrorKind::Query);
+        assert_eq!(b.unwrap().schema.as_deref(), Some("fail#2"));
+        // A fetch dropped halfway (its caller went away) lets the waiting one fetch.
+        let waiting = fx.mgr.catalog("w1", Some("x"), false);
+        tokio::pin!(waiting);
+        let dropped = fx.mgr.catalog("w1", Some("x"), false);
+        tokio::select! {
+            biased;
+            _ = dropped => unreachable!("still fetching"),
+            _ = &mut waiting => unreachable!("waits for the other fetch"),
+            () = std::future::ready(()) => {}
+        }
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            3,
+            "the dropped fetch had started"
+        );
+        assert_eq!(waiting.await.unwrap().schema.as_deref(), Some("x#4"));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn catalog_expires_after_the_ttl() {
         let dir = tempfile::tempdir().unwrap();
         let secrets = Arc::new(MemorySecretStore::new());
@@ -2811,9 +2908,33 @@ mod tests {
         fx.mgr.catalog("w1", None, false).await.unwrap();
         fx.mgr.catalog("w1", None, false).await.unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 1);
-        tokio::time::sleep(Duration::from_millis(60)).await;
+        tokio::time::advance(Duration::from_millis(29)).await;
+        fx.mgr.catalog("w1", None, false).await.unwrap();
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "still fresh just before the TTL"
+        );
+        tokio::time::advance(Duration::from_millis(1)).await;
         fx.mgr.catalog("w1", None, false).await.unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn blank_database_names_are_invalid() {
+        let fx = fixture();
+        insert_catalog_workspace(&fx, "w1");
+        for name in ["", " ", "\t \n"] {
+            let e = fx.mgr.switch_database("w1", name).await.unwrap_err();
+            assert_eq!(e.kind, ErrorKind::Invalid, "{name:?}: {}", e.message);
+            assert_eq!(e.message, "database name is empty");
+            let e = fx
+                .mgr
+                .open_sql_session_on("w1", Some(name))
+                .await
+                .unwrap_err();
+            assert_eq!(e.kind, ErrorKind::Invalid, "{name:?}: {}", e.message);
+        }
     }
 
     #[tokio::test]
@@ -3729,6 +3850,67 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.kind, ErrorKind::Connection, "{}", err.message);
         assert_eq!(secrets.gets.load(Ordering::SeqCst), 1);
+    }
+
+    /// A delete that fails at the keyring keeps the connection AND its saved queries
+    /// (the user retries); one that succeeds leaves no folder behind.
+    #[tokio::test]
+    async fn failed_delete_keeps_the_saved_queries() {
+        let dir = tempfile::tempdir().unwrap();
+        let queries = dir.path().join("queries");
+        let mgr = manager(&dir, Arc::new(BrokenSecrets)).with_queries_dir(queries.clone());
+        let mut c = cfg(DriverKind::Postgres, PasswordMode::None);
+        c.id = "c1".into();
+        mgr.store.upsert(&c).unwrap();
+        mgr.saved_query_write("c1", "q", "select 1").await.unwrap();
+
+        let err = mgr.delete_connection("c1").await.unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Secret);
+        assert_eq!(mgr.list_connections().await.unwrap().len(), 1);
+        assert_eq!(mgr.saved_query_read("c1", "q").await.unwrap(), "select 1");
+        let names: Vec<String> = std::fs::read_dir(&queries)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["c1"], "nothing parked is left behind");
+
+        // The same delete with a working keyring removes the row and the folder.
+        let mgr =
+            manager(&dir, Arc::new(MemorySecretStore::new())).with_queries_dir(queries.clone());
+        mgr.delete_connection("c1").await.unwrap();
+        assert!(mgr.list_connections().await.unwrap().is_empty());
+        assert_eq!(std::fs::read_dir(&queries).unwrap().count(), 0);
+    }
+
+    /// The app died during a delete (folder moved aside, row kept), a query was saved
+    /// since, then a new delete fails: the old and the new queries are both kept.
+    #[tokio::test]
+    async fn failed_delete_after_a_crash_keeps_old_and_new_queries() {
+        let dir = tempfile::tempdir().unwrap();
+        let queries = dir.path().join("queries");
+        let mgr = manager(&dir, Arc::new(BrokenSecrets)).with_queries_dir(queries.clone());
+        let mut c = cfg(DriverKind::Postgres, PasswordMode::None);
+        c.id = "c1".into();
+        mgr.store.upsert(&c).unwrap();
+        mgr.saved_query_write("c1", "old", "select 1")
+            .await
+            .unwrap();
+        drop(saved_queries::park_connection_dir(&queries, "c1").unwrap());
+        mgr.saved_query_write("c1", "new", "select 2")
+            .await
+            .unwrap();
+
+        mgr.delete_connection("c1").await.unwrap_err();
+        let names: Vec<String> = mgr
+            .saved_queries_list("c1")
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|q| q.name)
+            .collect();
+        assert_eq!(names, ["new", "old"]);
+        assert_eq!(mgr.saved_query_read("c1", "old").await.unwrap(), "select 1");
+        assert_eq!(std::fs::read_dir(&queries).unwrap().count(), 1);
     }
 
     #[tokio::test]

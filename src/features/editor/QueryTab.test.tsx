@@ -634,8 +634,20 @@ test("the format command formats the whole text, and a parse error leaves it unt
   act(() => {
     runEditorCommand("t1", "format");
   });
-  expect(await screen.findByRole("status")).toHaveTextContent(strings.query.formatFailed);
+  await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent(strings.query.formatFailed));
   expect(view.state.doc.toString()).toBe("select (1");
+});
+
+test("the tab's notice is a live region already there, empty, before its first message (#42)", async () => {
+  editorMode.real = true;
+  await setup("select (1");
+  const region = screen.getByRole("status");
+  expect(region).toBeEmptyDOMElement();
+  act(() => {
+    runEditorCommand("t1", "format");
+  });
+  await waitFor(() => expect(region).toHaveTextContent(strings.query.formatFailed));
+  expect(screen.getByRole("status")).toBe(region);
 });
 
 test("formatting is refused for MySQL text with DELIMITER lines (sql-formatter would break them)", async () => {
@@ -646,7 +658,7 @@ test("formatting is refused for MySQL text with DELIMITER lines (sql-formatter w
   act(() => {
     runEditorCommand("t1", "format");
   });
-  expect(await screen.findByRole("status")).toHaveTextContent(strings.query.formatDelimiter);
+  await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent(strings.query.formatDelimiter));
   expect(view.state.doc.toString()).toBe(sql);
   // A selection inside the `//` region is refused too, even without the DELIMITER line.
   act(() => view.dispatch({ selection: { anchor: 13, head: 13 + "create procedure p()".length } }));

@@ -16,6 +16,7 @@ import { MenuButton } from "../grid/MenuButton";
 import { RowDetailPanel } from "../grid/RowDetailPanel";
 import { ConfirmRunDialog } from "../safety/ConfirmRunDialog";
 import { refreshSidebar } from "../sidebar/SidebarFooter";
+import { usePaneFocused } from "../workspace/paneContext";
 import { useLiveEnv } from "../workspace/useLiveEnv";
 import { runHasResults, useQueryRuns } from "../../stores/queryRuns";
 import { useSavedQueries } from "../../stores/savedQueries";
@@ -118,6 +119,9 @@ export function QueryTab({ workspace, tab }: Props) {
   // Name dialog of a first save (error: the backend's refusal); replace confirmation.
   const [saveDialog, setSaveDialog] = useState<{ error: string | null } | null>(null);
   const [replaceName, setReplaceName] = useState<string | null>(null);
+  // A save in flight: the dialog's Save is off and another press is dropped (no double write).
+  const [saving, setSaving] = useState(false);
+  const savingRef = useRef(false);
   const linkedName = tab.savedName ?? null;
   const modified = !!linkedName && typeof tab.savedSql === "string" && tab.savedSql !== text;
 
@@ -162,6 +166,15 @@ export function QueryTab({ workspace, tab }: Props) {
       saveTimer.current = null;
     }
     useWorkspaces.getState().updateTab(wsId, tabId, { sql: textRef.current });
+  }, [wsId, tabId]);
+
+  // A remount (the tab changed pane) starts from the text the old editor flushed into the
+  // store on its way out (its cleanup runs before this effect), not from the older prop.
+  useEffect(() => {
+    const sql = currentTab(wsId, tabId)?.sql;
+    if (sql === undefined || sql === textRef.current) return;
+    textRef.current = sql;
+    setText(sql);
   }, [wsId, tabId]);
 
   // Persist pending text when the tab unmounts (tab switch / close).
@@ -337,6 +350,18 @@ export function QueryTab({ workspace, tab }: Props) {
     }
   };
 
+  const saveAsOnce = async (name: string, confirmed = false) => {
+    if (savingRef.current) return;
+    savingRef.current = true;
+    setSaving(true);
+    try {
+      await saveAs(name, confirmed);
+    } finally {
+      savingRef.current = false;
+      setSaving(false);
+    }
+  };
+
   const save = async () => {
     flush();
     const name = currentTab(wsId, tabId)?.savedName;
@@ -374,7 +399,11 @@ export function QueryTab({ workspace, tab }: Props) {
   const detailsOpen = useChrome((s) => s.rowDetailsOpen);
   // Shown while the run has rows (or is running): no flicker on a re-run; none before a run
   // or for statements without rows, where the toolbar's button is off too.
-  const detailsShown = detailsOpen && runHasResults(run);
+  // Split view: the panel shows in the focused pane only.
+  const paneFocused = usePaneFocused();
+  const paneFocusedRef = useRef(paneFocused);
+  paneFocusedRef.current = paneFocused;
+  const detailsShown = detailsOpen && runHasResults(run) && paneFocused;
   const [shownRow, setShownRow] = useState<ShownRow | null>(null);
   const detailsData = shownRow?.data ?? null;
   const detailsModel = useMemo(
@@ -421,11 +450,10 @@ export function QueryTab({ workspace, tab }: Props) {
           <WandSparkles aria-hidden size={14} strokeWidth={1.6} />
           {strings.query.beautify}
         </button>
-        {notice && (
-          <span role="status" className="min-w-0 truncate text-sm text-warning">
-            {notice}
-          </span>
-        )}
+        {/* Mounted empty: a live region announces what changes in it, not its own arrival. */}
+        <span role="status" className="min-w-0 truncate text-sm text-warning">
+          {notice}
+        </span>
         <span className="ml-auto flex min-w-0 items-center gap-1 text-sm">
           {linkedName && (
             <span className="truncate text-muted" {...tip(strings.savedQueries.linked(linkedName))}>
@@ -500,9 +528,10 @@ export function QueryTab({ workspace, tab }: Props) {
                 // when the palette or the tab bar still holds it (#39).
                 const wanted = useWorkspaces.getState().focusTabId === tab.id;
                 if (wanted) useWorkspaces.getState().clearFocusTab();
-                // A modal that holds the focus keeps it.
+                // A modal that holds the focus keeps it. An idle focus is not taken from
+                // the other pane of a split (both panes mount their tabs at once).
                 const inModal = document.activeElement?.closest('[role="dialog"], [aria-modal="true"]');
-                if ((wanted && !inModal) || focusIsIdle()) v.focus();
+                if ((wanted && !inModal) || (focusIsIdle() && paneFocusedRef.current)) v.focus();
               }}
               tabId={tab.id}
               value={text}
@@ -552,7 +581,8 @@ export function QueryTab({ workspace, tab }: Props) {
           confirm={strings.savedQueries.saveConfirm}
           cancel={strings.savedQueries.cancel}
           error={saveDialog.error}
-          onSubmit={(name) => void saveAs(name)}
+          busy={saving}
+          onSubmit={(name) => void saveAsOnce(name)}
           onCancel={() => setSaveDialog(null)}
         />
       )}
@@ -562,7 +592,7 @@ export function QueryTab({ workspace, tab }: Props) {
           body={strings.savedQueries.replaceBody(replaceName)}
           confirm={strings.savedQueries.replaceConfirm}
           cancel={strings.savedQueries.cancel}
-          onConfirm={() => void saveAs(replaceName, true)}
+          onConfirm={() => void saveAsOnce(replaceName, true)}
           onCancel={() => setReplaceName(null)}
         />
       )}

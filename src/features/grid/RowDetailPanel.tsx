@@ -1,5 +1,5 @@
 import { Search, X } from "lucide-react";
-import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { toAppError } from "../../lib/errors";
 import * as ipc from "../../lib/ipc";
 import { strings } from "../../lib/strings";
@@ -307,6 +307,19 @@ function Field({
   const view = shown(cell.value, full);
   const waiting = cell.truncated && full?.s !== "ready";
   const editable = cell.editable && !waiting;
+  // Locked (a commit started): the field shows what is pending, never a keystroke the store
+  // refused in the moment before the lock reached it.
+  if (!editable && draft !== null) setDraft(null);
+  /**
+   * How the loaded JSON or long text is shown (indented, or loaded in full), unlike its
+   * stored text: typing it back reverts the cell, whatever was typed in between.
+   */
+  const loaded = cell.loaded;
+  const loadedText = useMemo(
+    () =>
+      loaded?.t === "json" || (loaded?.t === "longText" && full?.s === "ready") ? shown(loaded, full).text : null,
+    [loaded, full],
+  );
   const noValue = cell.value === "default" || cell.value.t === "null";
   // Set NULL when the field holds a value, Set empty string when it holds none.
   const offered = actions.filter((a) =>
@@ -317,7 +330,8 @@ function Field({
     start.current ??= { text: draft ?? view.text, value: cell.edited ? editValueOf(cell.value) : null };
     const from = start.current;
     setDraft(text);
-    if (from && text === from.text) {
+    if (text === loadedText) onAction("revertCell");
+    else if (from && text === from.text) {
       // Back to the start: the loaded value (revert, so JSON is never rewritten) or the
       // pending value it had (e.g. an empty string set on a NULL column stays '').
       if (from.value) onChange(from.value);
