@@ -251,6 +251,8 @@ test("a pending value is shown instead of the loaded one", () => {
   expect(field("note").value).toBe("edited");
   expect(field("doc").value).toBe("");
   expect(field("doc")).toHaveAttribute("placeholder", strings.grid.nullText);
+  // #145: an explicit placeholder colour (not preflight's 50 % currentColor) and an italic cue (#144).
+  expect(field("doc")).toHaveClass("placeholder:text-fg", "placeholder:italic");
 });
 
 test("same rules as the grid: generated, binary and locked fields are read-only", () => {

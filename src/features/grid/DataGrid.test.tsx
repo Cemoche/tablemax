@@ -272,7 +272,7 @@ test("zebra_rows: every other row uses --row-b; NULL is a dim placeholder", () =
   expect(editor!.getRowThemeOverride!(3)).toMatchObject({ bgCell: "#202020" });
   expect(editor!.getCellContent([1, 0])).toMatchObject({
     displayData: "NULL",
-    themeOverride: { textDark: "#737373", baseFontStyle: "11.5px" },
+    themeOverride: { textDark: "#737373", baseFontStyle: "italic 11.5px" },
   });
   expect(editor!.getCellContent([2, 0])).toMatchObject({ displayData: "EMPTY" });
   expect(editor!.getCellContent([0, 0]).themeOverride).toBeUndefined();
@@ -720,14 +720,14 @@ test("a placeholder on a change fill (inserted, deleted, edited) takes the fill'
   // DEFAULT on an inserted row and NULL on a deleted row: smaller, in the row's text.
   for (const row of [0, 1]) {
     const cell = editor!.getCellContent([2, row]);
-    expect(cell.themeOverride, `row ${row}`).toEqual({ baseFontStyle: "11.5px" });
+    expect(cell.themeOverride, `row ${row}`).toEqual({ baseFontStyle: "italic 11.5px" });
   }
   expect(editor!.getCellContent([2, 0])).toMatchObject({ displayData: strings.grid.defaultText });
   // NULL in an edited cell: the text that reads on --modified.
   expect(editor!.getCellContent([2, 2]).themeOverride).toMatchObject({
     bgCell: "#ffe18e",
     textDark: "#262626",
-    baseFontStyle: "11.5px",
+    baseFontStyle: "italic 11.5px",
   });
 });
 

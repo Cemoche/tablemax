@@ -100,6 +100,14 @@ test("light_theme_contrast", () => {
   }
 });
 
+test("row detail placeholder: --text reads 4.5:1 on the pending-edit fill and the plain field in every theme block (#145)", () => {
+  for (const selector of [LIGHT, DARK_MEDIA, DARK_FORCED]) {
+    const v = values(selector);
+    expect(contrastRatio(v["--text"], v["--modified"]), `${selector} text on modified`).toBeGreaterThanOrEqual(4.5);
+    expect(contrastRatio(v["--text"], v["--content"]), `${selector} text on content`).toBeGreaterThanOrEqual(4.5);
+  }
+});
+
 test("selection_contrast: white reads 4.5:1 on selected rows and filled controls (--accent-strong), not on the accent (#103)", () => {
   const white = values(LIGHT)["--row-selected-text"];
   for (const selector of [LIGHT, DARK_MEDIA, DARK_FORCED]) {

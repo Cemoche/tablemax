@@ -490,6 +490,12 @@ Coloration SQL : celle de TablePlus (mots-clés #529BD8, fonctions #7CB342 / #2E
 > `change_fill_text_contrast` (`gridTheme.test.ts`), placeholders (`DataGrid.test.tsx`),
 > champ modifié verrouillé (`RowDetailPanel.test.tsx`).
 
+> Amendement 2026-12 (#144, #145) : NULL / EMPTY / DEFAULT ne se distinguent plus d'un texte
+> littéral « NULL » par la seule couleur : en italique (`baseFontStyle: "italic 11.5px"`) sur
+> toutes les lignes, en plus de la taille réduite. Panneau détail de ligne : le placeholder du
+> champ prend `--text` en italique (au lieu des 50 % de currentColor de preflight, 2,56:1 en
+> sombre), au moins 4,5:1 sur `--modified` et `--content` (`tokens.test.ts`).
+
 > Amendement 2026-10-21 (#135) : un seul anneau de focus, à deux tons (décision de Cem) : un
 > contour `--accent` de 2 px et une bande de 1 px en nouveau `--focus-ring-inner`, #000000
 > (clair) / #FFFFFF (sombre), entre le contour et le contrôle. Utilitaires de

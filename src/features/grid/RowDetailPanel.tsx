@@ -363,7 +363,7 @@ function Field({
           setDraft(null);
           start.current = null;
         }}
-        className={`mt-1 block w-full resize-y rounded-sm border border-border px-2 py-1 font-mono outline-none focus-visible:focus-ring-inset ${
+        className={`mt-1 block w-full resize-y rounded-sm border border-border px-2 py-1 font-mono outline-none placeholder:italic placeholder:text-fg focus-visible:focus-ring-inset ${
           cell.edited ? "bg-pending-edit" : "bg-surface"
         } ${editable || cell.edited ? "text-fg" : "text-muted"}`}
       />
