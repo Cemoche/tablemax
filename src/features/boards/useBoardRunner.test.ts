@@ -1,11 +1,12 @@
 import { act, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import * as ipc from "../../lib/ipc";
+import { strings } from "../../lib/strings";
 import type { AppError, Board, CellValue, SafeMode, StatementOutcome, Widget } from "../../lib/types";
 import { useBoardRuns } from "../../stores/boardRuns";
 import type { Workspace } from "../../stores/workspaces";
-import { MAX_SAMPLES, MAX_WIDGETS, MAX_WIDGET_ROWS } from "./limits";
-import { useBoardRunner } from "./useBoardRunner";
+import { MAX_SAMPLES, MAX_SAMPLE_COLUMNS, MAX_WIDGETS, MAX_WIDGET_ROWS, WIDGET_TIMEOUT_SECS } from "./limits";
+import { WIDGET_DEADLINE_MS, sampleOf, useBoardRunner } from "./useBoardRunner";
 
 vi.mock("../../lib/ipc");
 
@@ -222,11 +223,11 @@ test("unmount_pauses_without_closing", async () => {
   await advance(SEC);
   expect(sent()).toHaveLength(3);
   first.unmount();
-  expect(vi.getTimerCount()).toBe(0);
-  // Its result still lands in the store.
+  // Its result still lands in the store; then nothing is left armed.
   await act(async () => slow.resolve(rows(42)));
   await settle();
   expect(tabState().widgets.a.outcome).toEqual(rows(42));
+  expect(vi.getTimerCount()).toBe(0);
 
   await advance(HOUR);
   expect(sent()).toHaveLength(3);
@@ -598,7 +599,7 @@ test("nothing is sent on the session while a dropped run is still on the wire", 
   await settle();
   rerender(props({ board: board("B", [widget("b", "select b", 1)]) }));
   act(() => result.current.start());
-  await advance(HOUR);
+  await advance(WIDGET_DEADLINE_MS / 2);
   // The backend refuses a second query on a busy session: the new board waits.
   expect(sent()).toEqual(["select a"]);
   await act(async () => slow.reject({ kind: "cancelled", message: "cancelled" }));
@@ -676,7 +677,11 @@ test("a closed tab sends nothing more, even with the hook still mounted", async 
   expect(queries()).toHaveLength(3);
   expect(tabState()).toBeUndefined();
   expect(result.current).toMatchObject({ runs: {}, started: false });
-  await expect(result.current.runAdHoc("select 1", false)).rejects.toMatchObject({ kind: "cancelled" });
+  await expect(result.current.runAdHoc("select 1", false)).rejects.toEqual({
+    kind: "cancelled",
+    message: strings.boardRunner.cancelled,
+  });
+  expect(strings.boardRunner.cancelled).not.toBe("");
 });
 
 test("a session that opens after its tab was closed is closed, not used", async () => {
@@ -807,6 +812,281 @@ test("a board still loading keeps the tab's state and runs nothing", async () =>
   await settle();
   expect(result.current.started).toBe(true);
   expect(queries()).toHaveLength(2);
+});
+
+test("a system clock set back does not freeze the board", async () => {
+  const { result } = mount({ board: board("b1", [widget("a", "select 1", 1)]) });
+  act(() => result.current.start());
+  await advance(2 * SEC);
+  expect(queries()).toHaveLength(3);
+  // One hour back (NTP, the user, a resumed laptop): the rounds go on at 1 per second.
+  vi.setSystemTime(Date.now() - HOUR);
+  await advance(10 * SEC);
+  expect(queries()).toHaveLength(13);
+  // And forward again: no burst either.
+  vi.setSystemTime(Date.now() + 2 * HOUR);
+  await advance(10 * SEC);
+  expect(queries()).toHaveLength(23);
+  // What is shown is the wall clock's.
+  expect(result.current.runs.a.updatedAt).toBe(Date.now());
+});
+
+test("a query that never answers blocks the board after the deadline; Retry opens a new session", async () => {
+  // Past the backend's own limits: its time limit, 5 s of backstop, 5 s of cancel.
+  expect(WIDGET_DEADLINE_MS).toBeGreaterThan((WIDGET_TIMEOUT_SECS + 10) * SEC);
+  vi.mocked(ipc.boardSessionOpen).mockResolvedValueOnce("s1").mockResolvedValueOnce("s2");
+  vi.mocked(ipc.boardQuery).mockReturnValueOnce(new Promise(() => {}));
+  const b = board("b1", [widget("a", "select pg_sleep(1e9)", 1), widget("b", "select 2", 1)]);
+  const { result } = mount({ board: b });
+  act(() => result.current.start());
+  await advance(WIDGET_DEADLINE_MS - 1);
+  expect(result.current.runs.a.status).toBe("running");
+  expect(result.current.blocked).toBeNull();
+  await advance(1);
+  // The session is given up (cancelled, closed), the widget says why, the board waits.
+  const noAnswer = { kind: "connectionLost", message: strings.boardRunner.noAnswer(WIDGET_DEADLINE_MS / SEC) };
+  expect(result.current).toMatchObject({ blocked: "connectionLost", paused: true });
+  expect(result.current.runs.a).toMatchObject({ status: "error", error: noAnswer });
+  expect(ipc.sqlCancel).toHaveBeenCalledWith("s1");
+  expect(ipc.sqlSessionClose).toHaveBeenCalledWith("s1");
+  expect(tabState().sessionId).toBeNull();
+
+  // Nothing reopens on its own, whatever is tried short of Retry.
+  act(() => {
+    result.current.stop();
+    result.current.start();
+    result.current.refreshAll();
+    result.current.setPaused(false);
+  });
+  await advance(3 * HOUR);
+  expect(queries()).toHaveLength(1);
+  expect(ipc.boardSessionOpen).toHaveBeenCalledTimes(1);
+  expect(vi.getTimerCount()).toBe(0);
+
+  // Retry: a new session (never a second query on the stuck connection), and both widgets run.
+  act(() => result.current.retryConnection());
+  await settle();
+  expect(ipc.boardSessionOpen).toHaveBeenCalledTimes(2);
+  expect(queries().slice(1)).toEqual([
+    ["s2", "select pg_sleep(1e9)", false],
+    ["s2", "select 2", false],
+  ]);
+  expect(result.current).toMatchObject({ blocked: null, paused: false });
+  expect(result.current.runs.a).toMatchObject({ status: "ok", error: null });
+});
+
+test("a session that never opens blocks the board too, and is closed if it opens late", async () => {
+  const opening = deferred<string>();
+  vi.mocked(ipc.boardSessionOpen).mockReturnValueOnce(opening.promise).mockResolvedValueOnce("s2");
+  const { result } = mount({ board: board("b1", [widget("a", "select 1", 1)]) });
+  act(() => result.current.start());
+  await advance(WIDGET_DEADLINE_MS);
+  expect(result.current).toMatchObject({ blocked: "connectionLost", paused: true });
+  expect(result.current.runs.a).toMatchObject({ status: "error", error: { kind: "connectionLost" } });
+  expect(ipc.boardQuery).not.toHaveBeenCalled();
+  // It opens after all: nobody owns it.
+  await act(async () => opening.resolve("late"));
+  await settle();
+  expect(ipc.sqlSessionClose).toHaveBeenCalledWith("late");
+  expect(tabState().sessionId).toBeNull();
+  expect(ipc.boardQuery).not.toHaveBeenCalled();
+
+  act(() => result.current.retryConnection());
+  await settle();
+  expect(queries()).toEqual([["s2", "select 1", false]]);
+});
+
+test("a preview that never answers is rejected after the deadline instead of hanging", async () => {
+  vi.mocked(ipc.boardQuery).mockReturnValueOnce(new Promise(() => {}));
+  const { result } = mount({ board: board("b1", [widget("a", "select 1", 1)]) });
+  let preview!: Promise<StatementOutcome>;
+  act(() => {
+    preview = result.current.runAdHoc("select pg_sleep(1e9)", false);
+  });
+  const failure = expect(preview).rejects.toEqual({
+    kind: "connectionLost",
+    message: strings.boardRunner.noAnswer(WIDGET_DEADLINE_MS / SEC),
+  });
+  await advance(WIDGET_DEADLINE_MS);
+  await failure;
+  expect(result.current.blocked).toBe("connectionLost");
+  expect(ipc.sqlSessionClose).toHaveBeenCalledWith("s1");
+});
+
+test("the render that brings an edited query never shows the old query's result", async () => {
+  const seen: Array<{ sql: string; value: CellValue | null; status: string }> = [];
+  vi.mocked(ipc.boardQuery).mockImplementation((_session, sql) => Promise.resolve(rows(sql === "select old" ? 1 : 2)));
+  const { result, rerender } = renderHook(
+    (p: Props) => {
+      const runner = useBoardRunner(p.workspace, TAB, p.board, p.mode);
+      const run = runner.runs.a;
+      seen.push({
+        sql: p.board?.widgets[0].sql ?? "",
+        value: run?.outcome?.result?.rows[0]?.[0] ?? null,
+        status: run?.status ?? "none",
+      });
+      return runner;
+    },
+    { initialProps: props({ board: board("b1", [widget("a", "select old", 60)]) }) },
+  );
+  act(() => result.current.start());
+  await settle();
+  expect(seen[seen.length - 1]).toEqual({ sql: "select old", value: int(1), status: "ok" });
+
+  rerender(props({ board: board("b1", [widget("a", "select new", 60)]) }));
+  await settle();
+  expect(seen[seen.length - 1]).toEqual({ sql: "select new", value: int(2), status: "ok" });
+  // Every render with the new text shows its own result or none: never the old 1.
+  const withNew = seen.filter((r) => r.sql === "select new");
+  expect(withNew.length).toBeGreaterThan(1);
+  expect(withNew[0]).toEqual({ sql: "select new", value: null, status: "idle" });
+  expect(withNew.filter((r) => r.value !== null).every((r) => r.value?.t === "int" && r.value.v === 2)).toBe(true);
+});
+
+test("nothing is sent until the cancel of a dropped run has been answered", async () => {
+  const slow = deferred<StatementOutcome>();
+  const cancel = deferred<void>();
+  vi.mocked(ipc.boardQuery).mockReturnValueOnce(slow.promise);
+  vi.mocked(ipc.sqlCancel).mockReturnValueOnce(cancel.promise);
+  const { result } = mount({ board: board("b1", [widget("a", "select a"), widget("b", "select b")]) });
+  act(() => result.current.start());
+  await settle();
+  act(() => result.current.stop());
+  expect(ipc.sqlCancel).toHaveBeenCalledTimes(1);
+  // The query ends (cancelled), the board is started again: the cancel is still on its way,
+  // and the backend would apply it to whatever the session runs when it lands.
+  await act(async () => slow.reject({ kind: "cancelled", message: "query cancelled" }));
+  act(() => result.current.start());
+  await advance(WIDGET_DEADLINE_MS / 2);
+  expect(sent()).toEqual(["select a"]);
+
+  await act(async () => cancel.resolve());
+  await settle();
+  expect(sent()).toEqual(["select a", "select a", "select b"]);
+  expect(result.current.runs).toMatchObject({ a: { status: "ok" }, b: { status: "ok" } });
+});
+
+test("a cancel that is never answered gives the session up instead of holding the board", async () => {
+  const slow = deferred<StatementOutcome>();
+  vi.mocked(ipc.boardQuery).mockReturnValueOnce(slow.promise);
+  vi.mocked(ipc.sqlCancel).mockReturnValueOnce(new Promise(() => {}));
+  const { result } = mount({ board: board("b1", [widget("a", "select a", 1)]) });
+  act(() => result.current.start());
+  await settle();
+  act(() => result.current.stop());
+  await act(async () => slow.reject({ kind: "cancelled", message: "query cancelled" }));
+  await advance(WIDGET_DEADLINE_MS);
+  expect(result.current.blocked).toBe("connectionLost");
+  expect(ipc.sqlSessionClose).toHaveBeenCalledWith("s1");
+  expect(tabState().sessionId).toBeNull();
+});
+
+test("a cancel the runner did not ask for is shown as an error, with a way to retry", async () => {
+  const cancelled: AppError = { kind: "cancelled", message: "query cancelled" };
+  vi.mocked(ipc.boardQuery).mockImplementation((_session, sql) =>
+    sql === "select 1" ? Promise.resolve(rows(1)) : Promise.reject(cancelled),
+  );
+  const b = board("b1", [widget("off", "select off"), widget("timed", "select timed", 1), widget("ok", "select 1", 1)]);
+  const { result } = mount({ board: b });
+  act(() => result.current.start());
+  await advance(4 * SEC);
+  // An Off widget does not stay blank for ever, a timed one backs off like any failure.
+  expect(result.current.runs.off).toMatchObject({ status: "error", error: cancelled, failures: 1 });
+  expect(result.current.runs.timed).toMatchObject({ status: "error", error: cancelled });
+  expect(sent().filter((sql) => sql === "select off")).toHaveLength(1);
+  expect(sent().filter((sql) => sql === "select timed")).toHaveLength(1);
+  expect(sent().filter((sql) => sql === "select 1")).toHaveLength(5);
+
+  vi.mocked(ipc.boardQuery).mockResolvedValue(rows(3));
+  act(() => result.current.refresh("off"));
+  await settle();
+  expect(result.current.runs.off).toMatchObject({ status: "ok", error: null, failures: 0 });
+});
+
+test("a reading keeps the columns the widget names, wherever they are in the row", async () => {
+  const names = Array.from({ length: 40 }, (_, i) => `c${i}`);
+  const wide: StatementOutcome = {
+    result: { columns: names.map((name) => ({ name, typeName: "int" })), rows: [names.map((_, i) => int(i))], truncated: false },
+    rowsAffected: null,
+    elapsedMs: 1,
+  };
+  vi.mocked(ipc.boardQuery).mockResolvedValue(wide);
+  const options = { labelColumn: "c38", valueColumns: ["c35", "nope", "c2"], xAxis: "refreshTime" as const };
+  const { result } = mount({ board: board("b1", [widget("line", "select * from wide", 1, { kind: "line", options })]) });
+  act(() => result.current.start());
+  await settle();
+  const [sample] = result.current.runs.line.samples;
+  expect(sample.columns).toHaveLength(MAX_SAMPLE_COLUMNS);
+  expect(sample.row).toHaveLength(MAX_SAMPLE_COLUMNS);
+  // The named ones are there with their own values, in the order of the row; the first columns fill the rest.
+  expect(sample.columns.slice(0, 30)).toEqual(names.slice(0, 30));
+  expect(sample.columns.slice(30)).toEqual(["c35", "c38"]);
+  expect(sample.row[sample.columns.indexOf("c35")]).toEqual(int(35));
+  expect(sample.row[sample.columns.indexOf("c38")]).toEqual(int(38));
+
+  // Nothing named: the first columns. A row shorter than its columns: what it has.
+  const plain = widget("w", "select 1", 1, { kind: "line" });
+  expect(sampleOf(wide, plain, 5)!.columns).toEqual(names.slice(0, MAX_SAMPLE_COLUMNS));
+  const short = { ...wide, result: { ...wide.result!, rows: [[int(0), int(1)]] } };
+  expect(sampleOf(short, plain, 5)).toEqual({ at: 5, columns: ["c0", "c1"], row: [int(0), int(1)] });
+  expect(sampleOf({ ...wide, result: { ...wide.result!, rows: [] } }, plain, 5)).toBeNull();
+});
+
+test("a start asked while the board is loading takes effect when it arrives", async () => {
+  const { result, rerender } = mount({ board: null });
+  act(() => result.current.start());
+  await advance(HOUR);
+  expect(ipc.boardQuery).not.toHaveBeenCalled();
+  expect(result.current.started).toBe(false);
+
+  rerender(props({ board: board("b1", [widget("a", "select 1")]) }));
+  await settle();
+  expect(result.current.started).toBe(true);
+  expect(sent()).toEqual(["select 1"]);
+
+  // Once: the next board shown is not started by that old request, and a stop forgets one.
+  rerender(props({ board: board("b2", [widget("z", "select 2")]) }));
+  await advance(HOUR);
+  expect(result.current.started).toBe(false);
+  rerender(props({ board: null }));
+  act(() => {
+    result.current.start();
+    result.current.stop();
+  });
+  rerender(props({ board: board("b3", [widget("y", "select 3")]) }));
+  await advance(HOUR);
+  expect(sent()).toEqual(["select 1"]);
+});
+
+test("a cancel that throws does not escape stop, and the board can start again", async () => {
+  const slow = deferred<StatementOutcome>();
+  vi.mocked(ipc.boardQuery).mockReturnValueOnce(slow.promise);
+  vi.mocked(ipc.sqlCancel).mockImplementation(() => {
+    throw new Error("ipc is gone");
+  });
+  const { result } = mount({ board: board("b1", [widget("a", "select 1")]) });
+  act(() => result.current.start());
+  await settle();
+  expect(() => act(() => result.current.stop())).not.toThrow();
+  expect(result.current.started).toBe(false);
+  await act(async () => slow.resolve(rows(1)));
+  act(() => result.current.start());
+  await settle();
+  expect(queries()).toHaveLength(2);
+});
+
+test("a result the runner cannot read is that widget's error and frees the board", async () => {
+  const malformed = { result: { columns: [{ name: "n", typeName: "int" }], truncated: false }, rowsAffected: null, elapsedMs: 1 };
+  vi.mocked(ipc.boardQuery).mockImplementation((_session, sql) =>
+    Promise.resolve(sql === "select bad" ? (malformed as unknown as StatementOutcome) : rows(1)),
+  );
+  const { result } = mount({ board: board("b1", [widget("bad", "select bad", 1), widget("good", "select 1", 1)]) });
+  act(() => result.current.start());
+  await advance(10 * SEC);
+  expect(result.current.runs.bad).toMatchObject({ status: "error", error: { kind: "io" }, outcome: null });
+  // The slot was given back: the other widget keeps its rate, the bad one backs off.
+  expect(sent().filter((sql) => sql === "select 1")).toHaveLength(11);
+  expect(sent().filter((sql) => sql === "select bad")).toHaveLength(2);
 });
 
 test("a tab shown twice (both panes) has one loop, and each tab its own", async () => {

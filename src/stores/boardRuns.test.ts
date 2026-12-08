@@ -1,8 +1,8 @@
 import { beforeEach, expect, test, vi } from "vitest";
-import { MAX_SAMPLES, MAX_WIDGET_ROWS } from "../features/boards/limits";
+import { MAX_SAMPLES, MAX_SAMPLE_COLUMNS, MAX_WIDGET_ROWS } from "../features/boards/limits";
 import * as ipc from "../lib/ipc";
 import type { CellValue, StatementOutcome } from "../lib/types";
-import { MAX_SAMPLE_COLUMNS, capOutcome, useBoardRuns } from "./boardRuns";
+import { capOutcome, idleRun, useBoardRuns } from "./boardRuns";
 
 vi.mock("../lib/ipc");
 
@@ -53,6 +53,7 @@ test("drop_cancels_and_closes_the_session", async () => {
     return Promise.resolve();
   });
   store().update("t1", { sessionId: "s1", sessionDatabase: "app", started: true });
+  store().track("t1", "w1", "select 1");
   store().setStatus("t1", "w1", "running");
 
   store().drop("t1");
@@ -87,6 +88,7 @@ test("drop without a session, or of an unknown tab, calls nothing", async () => 
 test("actions on a dropped tab do not bring its state back", () => {
   store().drop("t1");
   store().update("t1", { started: true });
+  store().track("t1", "w1", "select 1");
   store().setStatus("t1", "w1", "running");
   store().succeeded("t1", "w1", outcome([[int(1)]]), 10);
   store().failed("t1", "w1", { kind: "query", message: "boom" }, "error");
@@ -95,7 +97,47 @@ test("actions on a dropped tab do not bring its state back", () => {
   expect(store().tabs).toEqual({});
 });
 
+test("a widget has a run only once it is tracked, and a run is for one query text", () => {
+  // Not tracked (removed from the board, or another board's): a late result creates nothing.
+  store().setStatus("t1", "w1", "running");
+  store().succeeded("t1", "w1", outcome([[int(1)]]), 10);
+  store().failed("t1", "w1", { kind: "query", message: "boom" }, "error");
+  expect(tab().widgets).toEqual({});
+
+  store().track("t1", "w1", "select 1");
+  expect(tab().widgets.w1).toEqual(idleRun("select 1"));
+  store().succeeded("t1", "w1", outcome([[int(1)]]), 10, { at: 10, columns: ["n"], row: [int(1)] });
+  // The same text again: the run stays as it is.
+  const before = tab();
+  store().track("t1", "w1", "select 1");
+  expect(tab()).toBe(before);
+  expect(tab().widgets.w1).toMatchObject({ sql: "select 1", status: "ok", updatedAt: 10 });
+  // Another text: nothing of the old query is left.
+  store().track("t1", "w1", "select 2");
+  expect(tab().widgets.w1).toEqual({
+    sql: "select 2",
+    status: "idle",
+    outcome: null,
+    error: null,
+    updatedAt: null,
+    failures: 0,
+    samples: [],
+  });
+});
+
+test("an update that changes nothing keeps the same state object", () => {
+  store().update("t1", { started: true, paused: false });
+  const before = tab();
+  const tabs = store().tabs;
+  store().update("t1", { started: true });
+  store().update("t1", { paused: false, blocked: null, sessionId: null });
+  store().update("t1", {});
+  expect(tab()).toBe(before);
+  expect(store().tabs).toBe(tabs);
+});
+
 test("a result is capped before it is kept", () => {
+  store().track("t1", "w1", "select 1");
   const rows = Array.from({ length: MAX_WIDGET_ROWS + 500 }, (_, i) => [int(i)]);
   store().succeeded("t1", "w1", outcome(rows), 10);
   const kept = tab().widgets.w1.outcome!.result!;
@@ -116,6 +158,7 @@ test("a result is capped before it is kept", () => {
 });
 
 test("a success replaces the result, clears the error and keeps the samples bounded", () => {
+  store().track("t1", "w1", "select 1");
   store().failed("t1", "w1", { kind: "query", message: "boom" }, "error");
   store().failed("t1", "w1", { kind: "query", message: "boom" }, "error");
   expect(tab().widgets.w1).toMatchObject({ status: "error", failures: 2, outcome: null });
@@ -139,6 +182,7 @@ test("a reading keeps a bounded number of columns", () => {
   const width = MAX_SAMPLE_COLUMNS + 10;
   const columns = Array.from({ length: width }, (_, i) => `c${i}`);
   const row = columns.map((_, i) => int(i));
+  store().track("t1", "w1", "select 1");
   store().succeeded("t1", "w1", outcome([row], columns), 1, { at: 1, columns, row });
   const [sample] = tab().widgets.w1.samples;
   expect(sample.columns).toEqual(columns.slice(0, MAX_SAMPLE_COLUMNS));
@@ -146,6 +190,7 @@ test("a reading keeps a bounded number of columns", () => {
 });
 
 test("a failure keeps the last result (shown stale) and counts", () => {
+  store().track("t1", "w1", "select 1");
   store().succeeded("t1", "w1", outcome([[int(7)]]), 10);
   store().failed("t1", "w1", { kind: "query", message: "boom" }, "error");
   expect(tab().widgets.w1).toMatchObject({
@@ -164,6 +209,7 @@ test("showing another board forgets the widgets and the start, not the session n
   store().update("t1", { started: true, paused: true, blocked: "confirm", sessionId: "s1", sessionDatabase: "app" });
   store().confirmSql("t1", ["select 1", "select 1", "select 2"]);
   store().confirmSql("t1", ["select 2"]);
+  store().track("t1", "w1", "select 1");
   store().succeeded("t1", "w1", outcome([[int(1)]]), 10);
   expect(tab().confirmedSql).toEqual(["select 1", "select 2"]);
 
@@ -185,20 +231,14 @@ test("showing another board forgets the widgets and the start, not the session n
   });
 });
 
-test("reset and prune touch only the widgets named", () => {
-  store().succeeded("t1", "w1", outcome([[int(1)]]), 10, { at: 10, columns: ["n"], row: [int(1)] });
-  store().succeeded("t1", "w2", outcome([[int(2)]]), 11);
+test("prune forgets only the widgets left out", () => {
+  for (const id of ["w1", "w2", "w3"]) store().track("t1", id, `select ${id}`);
   store().succeeded("t1", "w3", outcome([[int(3)]]), 12);
-  store().resetWidget("t1", "w1");
-  expect(tab().widgets.w1).toEqual({
-    status: "idle",
-    outcome: null,
-    error: null,
-    updatedAt: null,
-    failures: 0,
-    samples: [],
-  });
   store().pruneWidgets("t1", ["w1", "w3", "w9"]);
   expect(Object.keys(tab().widgets)).toEqual(["w1", "w3"]);
   expect(tab().widgets.w3.updatedAt).toBe(12);
+  // Nothing to forget: the same state object.
+  const before = tab();
+  store().pruneWidgets("t1", ["w1", "w3"]);
+  expect(tab()).toBe(before);
 });

@@ -1,5 +1,5 @@
 import { create } from "zustand";
-import { MAX_SAMPLES, MAX_WIDGET_ROWS } from "../features/boards/limits";
+import { MAX_SAMPLES, MAX_SAMPLE_COLUMNS, MAX_WIDGET_ROWS } from "../features/boards/limits";
 import type { Sample } from "../features/boards/types";
 import * as ipc from "../lib/ipc";
 import type { AppError, StatementOutcome } from "../lib/types";
@@ -8,6 +8,8 @@ export type WidgetRunStatus = "idle" | "running" | "ok" | "error" | "stopped" | 
 
 /** What a board tab knows about one widget's query. */
 export interface WidgetRun {
+  /** The query text this run is about: a widget whose query differs has no run yet. */
+  sql: string;
   status: WidgetRunStatus;
   /** The last result, kept while a later run fails (shown as stale). */
   outcome: StatementOutcome | null;
@@ -43,20 +45,16 @@ export interface BoardRunState {
   widgets: Record<string, WidgetRun>;
 }
 
-/**
- * Columns a "Time of refresh" reading keeps (the first ones). Interface-only memory bound:
- * 500 readings of a 1,600-column row would be most of a million cells for one widget.
- */
-export const MAX_SAMPLE_COLUMNS = 32;
-
-const IDLE_RUN: WidgetRun = {
+/** A widget that has not run its query `sql` yet. */
+export const idleRun = (sql: string): WidgetRun => ({
+  sql,
   status: "idle",
   outcome: null,
   error: null,
   updatedAt: null,
   failures: 0,
   samples: [],
-};
+});
 
 const emptyTab = (): BoardRunState => ({
   boardId: null,
@@ -87,6 +85,11 @@ export function capOutcome(outcome: StatementOutcome): StatementOutcome {
   return { ...outcome, result: { ...result, rows, truncated: result.truncated || cut } };
 }
 
+/**
+ * A reading holds `MAX_SAMPLE_COLUMNS` cells at most: 500 readings of a 1,600-column row
+ * would be most of a million cells for one widget. The runner chooses which columns
+ * (`sampleOf`); this only makes sure nothing wider is kept.
+ */
 function capSample(sample: Sample): Sample {
   const width = Math.min(sample.columns.length, sample.row.length, MAX_SAMPLE_COLUMNS);
   if (sample.columns.length === width && sample.row.length === width) return sample;
@@ -98,7 +101,7 @@ interface BoardRunsState {
   tabs: Record<string, BoardRunState>;
   /** Creates the tab's state if it has none. */
   ensure: (tabId: string) => void;
-  /** Board-level fields; nothing for a tab without state (closed meanwhile). */
+  /** Board-level fields; nothing for a tab without state (closed meanwhile) or without a change. */
   update: (
     tabId: string,
     patch: Partial<Pick<BoardRunState, "started" | "sessionId" | "sessionDatabase" | "paused" | "blocked">>,
@@ -110,7 +113,12 @@ interface BoardRunsState {
   showBoard: (tabId: string, boardId: string) => void;
   /** Adds query texts confirmed by the user. */
   confirmSql: (tabId: string, sqls: readonly string[]) => void;
-  /** Moves a widget between `idle`, `running` and `needsConfirm`; its data stays. */
+  /**
+   * The widget's query is `sql`: a fresh idle run unless it already has one for that
+   * exact text (an edited query never keeps the old one's result, error or readings).
+   */
+  track: (tabId: string, widgetId: string, sql: string) => void;
+  /** Moves a tracked widget between `idle`, `running` and `needsConfirm`; its data stays. */
   setStatus: (tabId: string, widgetId: string, status: WidgetRunStatus) => void;
   /**
    * A run succeeded at `at`: the result (capped) replaces the last one, the error and the
@@ -120,8 +128,6 @@ interface BoardRunsState {
   succeeded: (tabId: string, widgetId: string, outcome: StatementOutcome, at: number, sample?: Sample | null) => void;
   /** A run failed: `error` to try again later, `stopped` for a query that never will run. */
   failed: (tabId: string, widgetId: string, error: AppError, status: "error" | "stopped") => void;
-  /** Back to a fresh idle run (its query changed). */
-  resetWidget: (tabId: string, widgetId: string) => void;
   /** Forgets the runs of widgets that are no longer on the board. */
   pruneWidgets: (tabId: string, keep: readonly string[]) => void;
   /**
@@ -143,18 +149,24 @@ export const useBoardRuns = create<BoardRunsState>((set, get) => {
       const next = fn(tab);
       return next === tab ? s : { tabs: { ...s.tabs, [tabId]: next } };
     });
+  /** Changes the run of a tracked widget; a widget the tab does not track has none to change. */
   const patchWidget = (tabId: string, widgetId: string, fn: (r: WidgetRun) => WidgetRun) =>
     patchTab(tabId, (t) => {
-      const run = t.widgets[widgetId] ?? IDLE_RUN;
+      const run = t.widgets[widgetId];
+      if (!run) return t;
       const next = fn(run);
-      return next === run && widgetId in t.widgets ? t : { ...t, widgets: { ...t.widgets, [widgetId]: next } };
+      return next === run ? t : { ...t, widgets: { ...t.widgets, [widgetId]: next } };
     });
 
   return {
     tabs: {},
     ensure: (tabId) =>
       set((s) => (s.tabs[tabId] ? s : { tabs: { ...s.tabs, [tabId]: emptyTab() } })),
-    update: (tabId, patch) => patchTab(tabId, (t) => ({ ...t, ...patch })),
+    update: (tabId, patch) =>
+      patchTab(tabId, (t) => {
+        const keys = Object.keys(patch) as Array<keyof typeof patch>;
+        return keys.every((k) => t[k] === patch[k]) ? t : { ...t, ...patch };
+      }),
     showBoard: (tabId, boardId) =>
       patchTab(tabId, (t) =>
         t.boardId === boardId
@@ -166,10 +178,15 @@ export const useBoardRuns = create<BoardRunsState>((set, get) => {
         const added = [...new Set(sqls)].filter((sql) => !t.confirmedSql.includes(sql));
         return added.length === 0 ? t : { ...t, confirmedSql: [...t.confirmedSql, ...added] };
       }),
+    track: (tabId, widgetId, sql) =>
+      patchTab(tabId, (t) =>
+        t.widgets[widgetId]?.sql === sql ? t : { ...t, widgets: { ...t.widgets, [widgetId]: idleRun(sql) } },
+      ),
     setStatus: (tabId, widgetId, status) =>
       patchWidget(tabId, widgetId, (r) => (r.status === status ? r : { ...r, status })),
     succeeded: (tabId, widgetId, outcome, at, sample) =>
       patchWidget(tabId, widgetId, (r) => ({
+        sql: r.sql,
         status: "ok",
         outcome: capOutcome(outcome),
         error: null,
@@ -179,7 +196,6 @@ export const useBoardRuns = create<BoardRunsState>((set, get) => {
       })),
     failed: (tabId, widgetId, error, status) =>
       patchWidget(tabId, widgetId, (r) => ({ ...r, status, error, failures: r.failures + 1 })),
-    resetWidget: (tabId, widgetId) => patchWidget(tabId, widgetId, () => IDLE_RUN),
     pruneWidgets: (tabId, keep) =>
       patchTab(tabId, (t) => {
         const kept = new Set(keep);
