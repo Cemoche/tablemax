@@ -492,6 +492,8 @@ export const strings = {
     editorLabel: "Cell value",
     editorLoading: "loading…",
     editorLoadFailed: (message: string) => `Could not load the full value: ${message}`,
+    /** A Duplicate whose long values were still loading when a commit started. */
+    duplicateNotAdded: "The duplicate was not added: a commit started while its values were loading.",
     menuLabel: "Row actions",
     /** The cell menu of a query result (read-only). */
     resultMenuLabel: "Result actions",
@@ -860,6 +862,10 @@ export const strings = {
     shortcutCollision: (label: string) => `Also used by ${label}. Change this shortcut or reset it.`,
     /** Who keeps a grid key (#149), in `shortcutConflict` / `shortcutCollision`. */
     gridKeysOwner: "the data grid",
+    /** Who keeps a key of CodeMirror's own (#41), in `shortcutConflict` / `shortcutCollision`. */
+    editorKeysOwner: "the SQL editor",
+    /** Who keeps Ctrl+C / X / V (#41), in `shortcutConflict` / `shortcutCollision`. */
+    clipboardKeysOwner: "copy, cut and paste",
     about: "About",
     version: "Version",
     versionUnknown: "…",
@@ -943,6 +949,19 @@ export const strings = {
     disconnectedHint: "Select a tab or reconnect to load its data.",
     reconnect: "Reconnect",
     connecting: "Connecting…",
+    // #37: the restored workspace's connection was deleted since.
+    connectionDeleted: "Its connection was deleted: this workspace cannot reconnect.",
+    closeWorkspace: "Close workspace",
+    // #37: quitting with pending grid changes (they are not kept in the session).
+    quitTitle: "Quit with pending changes?",
+    quitMessage: (n: number, tabs: number) =>
+      `${n.toLocaleString("en-US")} pending ${n === 1 ? "change" : "changes"} in ${tabs} ${tabs === 1 ? "tab" : "tabs"} ${n === 1 ? "is" : "are"} not committed. Quitting discards ${n === 1 ? "it" : "them"}.`,
+    quitOk: "Discard and quit",
+    quitCancel: "Cancel",
+    // A commit of some of them is running, or lost its connection: they may be written.
+    quitMessageUnsure: (n: number, tabs: number) =>
+      `${n.toLocaleString("en-US")} pending ${n === 1 ? "change" : "changes"} in ${tabs} ${tabs === 1 ? "tab" : "tabs"}: a commit is still running or its outcome is unknown, so quitting now may leave it applied or rolled back.`,
+    quitOkUnsure: "Quit anyway",
     // Plan 4 review fixes: the restored database could not be selected again.
     databaseFallback: (wanted: string, actual: string | null) =>
       `Database ${wanted} is unavailable: connected to ${actual ?? "the default database"} instead, and its table tabs were closed.`,
@@ -1052,6 +1071,17 @@ export const strings = {
     rename: "Rename…",
     delete: "Delete",
   },
+  /** A metrics board's layout grid (features/boards/BoardGrid): keyboard moves and their announcements. */
+  boardLayout: {
+    move: (title: string) => `Move ${title}`,
+    resize: (title: string) => `Resize ${title}`,
+    /** Read after the Move and Resize buttons' names. */
+    moveHint: "Arrow keys move the widget by one cell",
+    resizeHint: "Arrow keys change the widget's size by one cell",
+    /** Announced after each step; columns and rows count from 1. */
+    position: (title: string, column: number, row: number) => `${title}: column ${column}, row ${row}`,
+    size: (title: string, columns: number, rows: number) => `${title}: ${columns} columns by ${rows} rows`,
+  },
   /** The unified toolbar at the top of the window (features/chrome). */
   toolbar: {
     groups: {
@@ -1071,6 +1101,8 @@ export const strings = {
     safeMode: (mode: string) => `Safe mode: ${mode}`,
     safeModeMenu: "Safe mode",
     safeModeLater: "A looser mode applies the next time the connection opens.",
+    /** Closes the message of a failed safe mode save. */
+    dismissError: "Dismiss",
     database: "Open a database",
     sql: "Open SQL editor",
     sqlText: "SQL",
@@ -1120,6 +1152,27 @@ export const strings = {
     edit: "Edit",
     reconnect: "Reconnect",
     disconnect: "Disconnect",
+  },
+  /** The SVG charts of metrics board widgets (features/boards/charts). */
+  charts: {
+    /** A bar chart's summary, its accessible name after the widget title. */
+    barSummary: (categories: number, series: number) =>
+      `Bar chart, ${categories.toLocaleString("en-US")} ${categories === 1 ? "category" : "categories"}, ${series} series`,
+    lineSummary: (points: number, series: number) =>
+      `Line chart, ${points.toLocaleString("en-US")} ${points === 1 ? "point" : "points"}, ${series} series`,
+    /** The chart's accessible name: the widget title (when there is one), then the summary. */
+    label: (title: string, summary: string) => (title ? `${title}: ${summary}` : summary),
+    legend: "Legend",
+    /** A missing value (NULL) in the data table. */
+    noValue: "—",
+    /** The end of a category label cut to fit under its bar. */
+    ellipsis: "…",
+    /** Thousands, millions, billions, trillions on a value axis (25K, 1.5M). */
+    compactUnits: ["K", "M", "B", "T"],
+    months: ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"],
+    /** Time axis labels: a day ("Dec 9"), a month ("Jan 2027"). */
+    dayLabel: (month: string, day: number) => `${month} ${day}`,
+    monthLabel: (month: string, year: number) => `${month} ${year}`,
   },
   selectPrompt: "Select a connection or create a new one",
   unknownError: "Something went wrong",

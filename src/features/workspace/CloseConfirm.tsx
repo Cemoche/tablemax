@@ -1,5 +1,4 @@
 import { strings } from "../../lib/strings";
-import { useRestoreFocus } from "../../lib/useRestoreFocus";
 import { useWorkspaces } from "../../stores/workspaces";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { focusActiveTab } from "./focusActiveTab";
@@ -18,8 +17,7 @@ export function CloseConfirm() {
 type CloseRequest = NonNullable<ReturnType<typeof useWorkspaces.getState>["closeRequest"]>;
 
 function CloseConfirmDialog({ req }: { req: CloseRequest }) {
-  // Cancel: the focus goes back to what had it (the tab, the grid, the editor).
-  useRestoreFocus();
+  // Cancel: ConfirmDialog gives the focus back to what had it (the tab, the grid, the editor).
   const confirmClose = useWorkspaces((s) => s.confirmClose);
   const cancelClose = useWorkspaces((s) => s.cancelClose);
   return (

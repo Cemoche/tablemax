@@ -325,6 +325,7 @@ async fn filters_bind_values() {
             Dialect::MySql | Dialect::Sqlite => {
                 assert!(r.unwrap().rows.is_empty(), "{d:?}")
             }
+            Dialect::SqlServer => unreachable!("no SQL Server filters fixture"),
         }
         // Typed comparisons: numbers, not text order.
         assert_eq!(
