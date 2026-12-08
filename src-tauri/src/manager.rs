@@ -1560,7 +1560,7 @@ impl SessionManager {
                     "only PostgreSQL connections switch database; use the schema instead",
                 ));
             }
-            if db.is_empty() {
+            if db.trim().is_empty() {
                 return Err(AppError::new(ErrorKind::Invalid, "database name is empty"));
             }
         }
@@ -1820,7 +1820,7 @@ impl SessionManager {
                 "only PostgreSQL connections switch database; use the schema instead",
             ));
         }
-        if database.is_empty() {
+        if database.trim().is_empty() {
             return Err(AppError::new(ErrorKind::Invalid, "database name is empty"));
         }
         self.unbind_stale_keyring(&mut r).await?;
@@ -2879,6 +2879,23 @@ mod tests {
         tokio::time::advance(Duration::from_millis(1)).await;
         fx.mgr.catalog("w1", None, false).await.unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn blank_database_names_are_invalid() {
+        let fx = fixture();
+        insert_catalog_workspace(&fx, "w1");
+        for name in ["", " ", "\t \n"] {
+            let e = fx.mgr.switch_database("w1", name).await.unwrap_err();
+            assert_eq!(e.kind, ErrorKind::Invalid, "{name:?}: {}", e.message);
+            assert_eq!(e.message, "database name is empty");
+            let e = fx
+                .mgr
+                .open_sql_session_on("w1", Some(name))
+                .await
+                .unwrap_err();
+            assert_eq!(e.kind, ErrorKind::Invalid, "{name:?}: {}", e.message);
+        }
     }
 
     #[tokio::test]

@@ -127,6 +127,32 @@ impl SqliteSession {
     }
 }
 
+/// Columns of one catalog object, in definition order. An error of the object's own
+/// definition (SQLITE_ERROR: a view whose base table was dropped, a virtual table whose
+/// module is not loaded) lists it without columns instead of failing the whole catalog;
+/// any other error (cancelled, busy, I/O, corrupt…) fails the catalog, so a partial one
+/// is never cached as complete.
+fn object_columns(c: &Connection, schema: &str, name: &str) -> AppResult<Vec<CatalogColumn>> {
+    let read = || -> rusqlite::Result<Vec<CatalogColumn>> {
+        let mut st = c.prepare("SELECT name, type FROM pragma_table_info(?1, ?2) ORDER BY cid")?;
+        st.query_map([name, schema], |r| {
+            Ok(CatalogColumn {
+                name: r.get(0)?,
+                type_name: r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+            })
+        })?
+        .collect()
+    };
+    match read() {
+        Err(rusqlite::Error::SqliteFailure(f, _))
+            if f.extended_code & 0xff == rusqlite::ffi::SQLITE_ERROR =>
+        {
+            Ok(Vec::new())
+        }
+        other => other.map_err(map_err),
+    }
+}
+
 /// `full` keeps text whole.
 fn cell(v: ValueRef<'_>, full: bool) -> CellValue {
     match v {
@@ -571,8 +597,7 @@ impl SessionBase for SqliteSession {
 
     async fn catalog(&self, schema: Option<&str>) -> AppResult<Catalog> {
         let schema = schema.unwrap_or("main").to_string();
-        // One blocking call. Columns are read per object so that a broken view (its base
-        // table dropped) is listed without columns instead of failing the whole catalog.
+        // One blocking call; columns are read per object (see `object_columns`).
         self.with_conn(move |c| {
             let sql = format!(
                 "SELECT name, type FROM {}.sqlite_schema \
@@ -586,34 +611,21 @@ impl SessionBase for SqliteSession {
                 .map_err(map_err)?
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(map_err)?;
-            let columns_of = |name: &str| -> rusqlite::Result<Vec<CatalogColumn>> {
-                let mut st =
-                    c.prepare("SELECT name, type FROM pragma_table_info(?1, ?2) ORDER BY cid")?;
-                st.query_map([name, schema.as_str()], |r| {
-                    Ok(CatalogColumn {
-                        name: r.get(0)?,
-                        type_name: r.get::<_, Option<String>>(1)?.unwrap_or_default(),
-                    })
-                })?
-                .collect()
-            };
-            Ok(group_rows(
-                Some(schema.clone()),
-                objects.into_iter().flat_map(|(name, ty)| {
-                    let kind = if ty == "view" {
-                        ObjectKind::View
-                    } else {
-                        ObjectKind::Table
-                    };
-                    match columns_of(&name) {
-                        Ok(cols) if !cols.is_empty() => cols
-                            .into_iter()
-                            .map(|col| (name.clone(), kind, Some(col)))
-                            .collect::<Vec<_>>(),
-                        _ => vec![(name, kind, None)],
-                    }
-                }),
-            ))
+            let mut rows = Vec::new();
+            for (name, ty) in objects {
+                let kind = if ty == "view" {
+                    ObjectKind::View
+                } else {
+                    ObjectKind::Table
+                };
+                let cols = object_columns(c, &schema, &name)?;
+                if cols.is_empty() {
+                    rows.push((name, kind, None));
+                } else {
+                    rows.extend(cols.into_iter().map(|col| (name.clone(), kind, Some(col))));
+                }
+            }
+            Ok(group_rows(Some(schema.clone()), rows))
         })
         .await
     }
@@ -700,5 +712,37 @@ impl Session for SqliteSession {
 
     async fn list_routines(&self, _schema: Option<&str>) -> AppResult<Vec<DbRoutine>> {
         Ok(Vec::new())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn names(cols: Vec<CatalogColumn>) -> Vec<String> {
+        cols.into_iter().map(|c| c.name).collect()
+    }
+
+    #[test]
+    fn object_columns_tolerates_only_a_broken_definition() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "CREATE TABLE a (id INTEGER, v TEXT);
+             CREATE VIEW dangling AS SELECT id FROM a;
+             DROP TABLE a;
+             CREATE TABLE b (k INTEGER, j TEXT);",
+        )
+        .unwrap();
+        assert_eq!(names(object_columns(&c, "main", "b").unwrap()), ["k", "j"]);
+        // A view whose base table is gone: listed without columns.
+        assert!(object_columns(&c, "main", "dangling").unwrap().is_empty());
+        // An interrupt (a cancel) is not swallowed: while a statement runs, the next
+        // one is interrupted too.
+        let mut running = c.prepare("SELECT 1 UNION ALL SELECT 2").unwrap();
+        let mut rows = running.query([]).unwrap();
+        rows.next().unwrap();
+        c.get_interrupt_handle().interrupt();
+        let e = object_columns(&c, "main", "b").unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Cancelled, "{}", e.message);
     }
 }
