@@ -514,6 +514,48 @@ async fn deleting_connection_removes_history_and_queries() {
 }
 
 #[tokio::test]
+async fn deleting_connection_removes_its_session_tabs() {
+    let fx = fixture();
+    let a = fx
+        .mgr
+        .save_connection(sqlite_cfg(&fx), None, None)
+        .await
+        .unwrap();
+    let b = fx
+        .mgr
+        .save_connection(sqlite_cfg(&fx), None, None)
+        .await
+        .unwrap();
+    let session = format!(
+        r#"{{"version":1,"activeWorkspaceIndex":1,"workspaces":[
+            {{"connectionId":"{a}","currentSchema":null,"database":null,"activeTabIndex":0,
+              "tabs":[{{"kind":"query","title":"Query 1","sql":"select 'typed in a'"}}]}},
+            {{"connectionId":"{b}","currentSchema":null,"database":null,"activeTabIndex":0,
+              "tabs":[{{"kind":"query","title":"Query 1","sql":"select 'typed in b'"}}]}}]}}"#,
+        a = a.id,
+        b = b.id
+    );
+    fx.mgr.session_save(session).await.unwrap();
+
+    fx.mgr.delete_connection(&a.id).await.unwrap();
+    let left: serde_json::Value =
+        serde_json::from_str(&fx.mgr.session_load().await.unwrap().unwrap()).unwrap();
+    let text = left.to_string();
+    assert!(!text.contains("typed in a"), "{text}");
+    assert!(!text.contains(&a.id), "{text}");
+    assert!(text.contains("typed in b"), "{text}");
+    assert_eq!(left["workspaces"].as_array().unwrap().len(), 1);
+    assert_eq!(left["activeWorkspaceIndex"], 0);
+
+    // The last one: an empty session, still a valid document.
+    fx.mgr.delete_connection(&b.id).await.unwrap();
+    let left: serde_json::Value =
+        serde_json::from_str(&fx.mgr.session_load().await.unwrap().unwrap()).unwrap();
+    assert_eq!(left["workspaces"], serde_json::json!([]));
+    assert_eq!(left["activeWorkspaceIndex"], serde_json::Value::Null);
+}
+
+#[tokio::test]
 async fn saved_queries_require_an_existing_connection() {
     let fx = fixture();
     let err = fx
