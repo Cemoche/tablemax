@@ -1314,3 +1314,100 @@ async fn mysql_link_lost_after_a_write_keeps_its_outcome() {
         proxy.abort();
     }
 }
+
+/// The column type of `j` in `select j from <table>` (MariaDB: JSON from the cached
+/// CHECK constraints).
+async fn j_type(s: &Arc<dyn Session>, table: &str) -> String {
+    let rs = s
+        .execute(&format!("select j from {table}"))
+        .await
+        .unwrap()
+        .result
+        .unwrap();
+    assert!(
+        matches!(only(&rs)[0], CellValue::Json(_)),
+        "{table}: {:?}",
+        rs.rows
+    );
+    rs.columns[0].type_name.clone()
+}
+
+/// A JSON column added after the table's columns were cached is seen: the cache does not
+/// survive a statement that may change a table, whatever hides its keyword (leading
+/// comment, prepared statement, procedure).
+#[tokio::test]
+async fn mysql_json_columns_follow_disguised_ddl() {
+    for (url, kind) in targets() {
+        let (s, g) = open(&url, kind).await;
+        let n = &g.name;
+        let add = |t: &str| format!("alter table `{n}`.{t} add column j json default ('[1]')");
+        for t in ["t1", "t2", "t3", "t4"] {
+            s.execute(&format!("create table `{n}`.{t}(id int, s text)"))
+                .await
+                .unwrap();
+            s.execute(&format!("insert into `{n}`.{t} values (1, 'x')"))
+                .await
+                .unwrap();
+        }
+        s.execute(&format!(
+            "PREPARE a3 FROM '{}'",
+            add("t3").replace('\'', "''")
+        ))
+        .await
+        .unwrap();
+        s.execute(&format!("create procedure `{n}`.p4() {}", add("t4")))
+            .await
+            .unwrap();
+        let disguised = [
+            ("t1", format!("/* c */ {}", add("t1"))),
+            ("t2", format!("-- c\n{}", add("t2"))),
+            ("t3", "EXECUTE a3".to_string()),
+            ("t4", format!("CALL `{n}`.p4()")),
+        ];
+        for (t, ddl) in disguised {
+            // Caches the table's JSON columns (none yet: `s` is text).
+            s.execute(&format!("select * from `{n}`.{t}"))
+                .await
+                .unwrap();
+            s.execute(&ddl).await.unwrap();
+            assert_eq!(
+                j_type(&s, &format!("`{n}`.{t}")).await,
+                "json",
+                "{kind:?} {ddl}"
+            );
+        }
+    }
+}
+
+/// A JSON column added by another connection is seen once the table's structure is
+/// read again (`table_info`, what a refresh does).
+#[tokio::test]
+async fn mysql_json_columns_follow_a_structure_refresh() {
+    for (url, kind) in targets() {
+        let (s, g) = open(&url, kind).await;
+        let n = &g.name;
+        s.execute(&format!("create table `{n}`.t(id int, s text)"))
+            .await
+            .unwrap();
+        s.execute(&format!("insert into `{n}`.t values (1, 'x')"))
+            .await
+            .unwrap();
+        s.execute(&format!("select * from `{n}`.t")).await.unwrap();
+        let other = connect_mysql(&g.params).await.unwrap();
+        other
+            .execute(&format!(
+                "alter table `{n}`.t add column j json default ('[1]')"
+            ))
+            .await
+            .unwrap();
+        other.close().await.unwrap();
+        let obj = ObjectRef {
+            schema: Some(n.clone()),
+            name: "t".into(),
+        };
+        let info = s.table_info(&obj).await.unwrap();
+        let j = info.columns.iter().find(|c| c.name == "j").unwrap();
+        assert_eq!(j.type_name, "json", "{kind:?}");
+        assert_eq!(j_type(&s, &format!("`{n}`.t")).await, "json", "{kind:?}");
+    }
+}

@@ -22,7 +22,10 @@
 //! Non-UTF-8 text falls back to `bytes_value`; TINYINT(1) stays Int; BIT is bytes; YEAR is
 //! Temporal. MariaDB has no JSON column type (LONGTEXT + CHECK json_valid) and mysql_async
 //! cannot negotiate extended metadata, so JSON columns are recovered from
-//! information_schema.CHECK_CONSTRAINTS (cached per table, cleared on DDL).
+//! information_schema.CHECK_CONSTRAINTS, cached per table: cleared before any statement
+//! that is not a plain read (DDL can hide behind a comment, `EXECUTE`, `CALL`…), and
+//! refreshed for a table whenever its structure is read (`table_info`), which picks up
+//! changes made by other connections.
 //!
 //! Cancellation quirk: an interrupted `SELECT SLEEP()` returns a normal result, not error
 //! 1317; a cancel that lands during a row-returning statement is reported as Cancelled.
@@ -1583,12 +1586,22 @@ fn retry_reread(
     Ok(())
 }
 
-fn is_ddl(sql: &str) -> bool {
-    matches!(
-        first_word(sql).as_str(),
-        "create" | "alter" | "drop" | "rename"
-    )
+/// Statements that never change a table's definition.
+const TABLE_READS: [&str; 8] = [
+    "select", "with", "show", "describe", "desc", "explain", "table", "values",
+];
+
+/// Whether the JSON column cache may outlive `sql`: only a plain read keeps it. Anything
+/// else may change a table, even with no keyword in sight (a leading comment, `EXECUTE`,
+/// `CALL`, an anonymous block, an executable comment).
+fn keeps_json_cache(sql: &str, modes: Modes) -> bool {
+    let (toks, exec_comment) = lex(sql, modes, false);
+    !exec_comment && toks.first().is_some_and(|t| t.is_any(&TABLE_READS))
 }
+
+/// The CHECK clauses of one table (MariaDB JSON columns, see [`json_columns_in`]).
+const JSON_CHECKS_SQL: &str = "SELECT CAST(CHECK_CLAUSE AS CHAR) \
+     FROM information_schema.CHECK_CONSTRAINTS WHERE CONSTRAINT_SCHEMA = ? AND TABLE_NAME = ?";
 
 /// Column names constrained by `json_valid(`col`)` in a CHECK clause.
 fn json_columns_in(clause: &str, out: &mut HashSet<String>) {
@@ -1662,7 +1675,7 @@ impl MySession {
         let Some(conn) = inner.conn.as_mut() else {
             return Err(Self::gone());
         };
-        if is_ddl(sql) {
+        if self.mariadb && !keeps_json_cache(sql, inner.modes) {
             inner.json_cache.clear();
         }
         let my_seq = self.canceller.seq.fetch_add(1, Ordering::SeqCst) + 1;
@@ -1807,11 +1820,7 @@ impl MySession {
                 if !json_cache.contains_key(&key) {
                     // Best-effort: a failed lookup must not turn a good SELECT into an error.
                     let lookup: Result<Vec<Row>, MyError> = conn
-                        .exec(
-                            "SELECT CAST(CHECK_CLAUSE AS CHAR) FROM information_schema.CHECK_CONSTRAINTS \
-                             WHERE CONSTRAINT_SCHEMA = ? AND TABLE_NAME = ?",
-                            (key.0.clone(), key.1.clone()),
-                        )
+                        .exec(JSON_CHECKS_SQL, (key.0.clone(), key.1.clone()))
                         .await;
                     match lookup {
                         Ok(rows) => {
@@ -1990,11 +1999,26 @@ impl MySession {
         T: mysql_async::prelude::FromRow + Send + 'static,
         P: Into<mysql_async::Params> + Send,
     {
+        self.exec_rows_then(sql, params, |_, rows| rows).await
+    }
+
+    /// [`Self::exec_rows`], then `then` with the session state, under the same lock.
+    async fn exec_rows_then<T, P, R>(
+        &self,
+        sql: &str,
+        params: P,
+        then: impl FnOnce(&mut Inner, Vec<T>) -> R + Send,
+    ) -> AppResult<R>
+    where
+        T: mysql_async::prelude::FromRow + Send + 'static,
+        P: Into<mysql_async::Params> + Send,
+    {
         if self.lost.load(Ordering::SeqCst) {
             return Err(Self::gone());
         }
         let mut guard = self.inner.lock().await;
-        let Some(conn) = guard.conn.as_mut() else {
+        let inner = &mut *guard;
+        let Some(conn) = inner.conn.as_mut() else {
             return Err(Self::gone());
         };
         let rows = conn.exec::<Row, _, _>(sql, params).await.map_err(|e| {
@@ -2002,7 +2026,7 @@ impl MySession {
             self.note_loss(&err);
             err
         })?;
-        from_rows(rows)
+        Ok(then(inner, from_rows(rows)?))
     }
 
     /// `schema`, else the connection's current database (Invalid when none is selected).
@@ -2139,20 +2163,27 @@ impl MySession {
                 (db, name),
             )
             .await?;
-        // MariaDB has no JSON type: JSON is LONGTEXT + CHECK (json_valid(`col`)).
-        let mut json = HashSet::new();
-        if self.mariadb {
-            let checks: Vec<(Option<String>,)> = self
-                .exec_rows(
-                    "SELECT CAST(CHECK_CLAUSE AS CHAR) FROM information_schema.CHECK_CONSTRAINTS \
-                     WHERE CONSTRAINT_SCHEMA = ? AND TABLE_NAME = ?",
-                    (db, name),
-                )
-                .await?;
-            for clause in checks.into_iter().filter_map(|c| c.0) {
-                json_columns_in(&clause, &mut json);
-            }
-        }
+        // MariaDB has no JSON type: JSON is LONGTEXT + CHECK (json_valid(`col`)). Read now,
+        // it also replaces the table's entry in the result-decoding cache (under the same
+        // lock), so query results follow a structure refresh.
+        let json = if self.mariadb {
+            let key = (db.to_string(), name.to_string());
+            self.exec_rows_then(
+                JSON_CHECKS_SQL,
+                (db, name),
+                |inner, checks: Vec<(Option<String>,)>| {
+                    let mut json = HashSet::new();
+                    for clause in checks.into_iter().filter_map(|c| c.0) {
+                        json_columns_in(&clause, &mut json);
+                    }
+                    inner.json_cache.insert(key, json.clone());
+                    json
+                },
+            )
+            .await?
+        } else {
+            HashSet::new()
+        };
         Ok(rows
             .into_iter()
             .map(
@@ -2765,6 +2796,36 @@ mod tests {
         }
         for sql in ["select 1 as a$b", "select `$$`", "select '$$'", "select $a"] {
             assert!(refusal(sql, DEFAULT, None, false).is_none(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn only_plain_reads_keep_the_json_cache() {
+        for sql in [
+            "select * from t",
+            "  WITH x AS (select 1) select * from x",
+            "/* c */ SHOW TABLES",
+            "-- c\nexplain select 1",
+            "desc t",
+        ] {
+            assert!(keeps_json_cache(sql, DEFAULT), "{sql}");
+        }
+        for sql in [
+            "alter table t add j json",
+            "/* c */ alter table t add j json",
+            "-- c\nALTER TABLE t ADD j json",
+            "# c\ndrop table t",
+            "EXECUTE s",
+            "CALL p()",
+            "BEGIN NOT ATOMIC ALTER TABLE t ADD j json; END",
+            "/*! ALTER TABLE t ADD j json */",
+            "/*M!100000 ALTER TABLE t ADD j json */",
+            "select 1 /*!, 2 */",
+            "insert into t values (1)",
+            "(select 1)",
+            "",
+        ] {
+            assert!(!keeps_json_cache(sql, DEFAULT), "{sql}");
         }
     }
 
