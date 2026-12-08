@@ -117,7 +117,7 @@ test("closing a tab with pending changes asks to discard them", async () => {
   render(<View />);
   await userEvent.click(closeButtonOf("users"));
   const dialog = await screen.findByRole("dialog", { name: strings.grid.discardTitle });
-  expect(dialog).toHaveTextContent(strings.grid.discardConfirm(2));
+  expect(dialog).toHaveTextContent(strings.grid.discardConfirm(2, "public.users"));
   await userEvent.click(screen.getByRole("button", { name: strings.grid.discardCancel }));
   expect(current().tabs).toHaveLength(2);
   await userEvent.click(closeButtonOf("users"));

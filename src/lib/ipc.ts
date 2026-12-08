@@ -32,6 +32,9 @@ import type {
   WorkspaceInfo,
   HistoryEntry,
   SavedQuery,
+  KillAction,
+  KillOutcome,
+  ProcessList,
 } from "./types";
 import type { ResizeDirection } from "./types";
 import type { AlterOp, StructureOutcome, StructurePreview, TableAction } from "./types";
@@ -368,3 +371,24 @@ export const windowStartResize = (direction: ResizeDirection) =>
 
 /** Asks the window to close: the same path as the system close (session flush, close_gate). */
 export const windowClose = () => invoke<void>("window_close");
+
+// ---- Process List (on a dedicated session from sqlSessionOpen, never the browse one) ----
+
+/** The server's processes, without the list's own session; invalid on SQLite. */
+export const processesList = (sessionId: string) =>
+  invoke<ProcessList>("processes_list", { sessionId });
+
+/** The exact statements `processesKill` would send, one per id (display only, nothing sent). */
+export const processesKillSql = (sessionId: string, ids: number[], action: KillAction) =>
+  invoke<string[]>("processes_kill_sql", { sessionId, ids, action });
+
+/**
+ * Kills each id, independently (one outcome per id, with its error). Unconfirmed on a
+ * connection whose safe mode asks for it: rejects with confirmationRequired, nothing sent.
+ */
+export const processesKill = (
+  sessionId: string,
+  ids: number[],
+  action: KillAction,
+  confirmed: boolean,
+) => invoke<KillOutcome[]>("processes_kill", { sessionId, ids, action, confirmed });

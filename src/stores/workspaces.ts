@@ -341,6 +341,7 @@ export function sqlCapabilities(dialect: Dialect): Capabilities {
     throughput: dialect !== "sqlite",
     structureEditing: STRUCTURE_EDITING[dialect],
     boards: false,
+    processes: false,
   };
 }
 
@@ -356,6 +357,7 @@ export const documentCapabilities: Capabilities = {
   throughput: false,
   structureEditing: false,
   boards: false,
+  processes: false,
 };
 
 /**

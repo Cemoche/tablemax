@@ -48,6 +48,7 @@ const PG_CAPS: Capabilities = {
   throughput: true,
   structureEditing: STRUCTURE_EDITING.postgres,
   boards: false,
+  processes: false,
 };
 
 /** The backend's WorkspaceInfo; capabilities follow the dialect unless given. */
@@ -835,6 +836,7 @@ test("before its first connect a document workspace has the document capabilitie
     throughput: false,
     structureEditing: false,
     boards: false,
+    processes: false,
   });
 });
 
@@ -1040,6 +1042,14 @@ test("capability mirrors: metrics boards stay off on every engine until they shi
     expect(sqlCapabilities(dialect).boards, dialect).toBe(false);
   }
   expect(documentCapabilities.boards).toBe(false);
+});
+
+test("capability mirrors: processes off for every kind until the Process List ships", () => {
+  // Mirror of `driver::capabilities` (`capabilities_per_kind` in Rust).
+  for (const dialect of ["postgres", "mySql", "sqlite"] as const) {
+    expect(sqlCapabilities(dialect).processes).toBe(false);
+  }
+  expect(documentCapabilities.processes).toBe(false);
 });
 
 test("openQueryTab asks for the focus of the new tab (#39)", async () => {
