@@ -239,6 +239,20 @@ test("error shows message with Retry; connectionLost hints", async () => {
   expect(screen.getByTestId("footer-range")).toHaveTextContent("1 row");
 });
 
+test("Retry after a failed load works while changes are pending (a tab shown again)", async () => {
+  vi.mocked(ipc.tablePage).mockRejectedValueOnce({ kind: "connectionLost", message: "server gone" });
+  vi.mocked(ipc.tablePage).mockResolvedValue(lines(2));
+  vi.mocked(ipc.tableCount).mockResolvedValue({ t: "exact", v: 2 });
+  pending().toggleDelete("t1", obj, key(0));
+  render(<TableDataTab workspaceId="w1" tabId="t1" object={obj} dialect="postgres" />);
+  expect(await screen.findByText("server gone")).toBeInTheDocument();
+  await userEvent.click(screen.getByRole("button", { name: strings.grid.retry }));
+  await waitFor(() => expect(screen.getByTestId("footer-range")).toHaveTextContent("2 rows"));
+  expect(screen.queryByText("server gone")).toBeNull();
+  expect(screen.queryByText(strings.grid.commitOrDiscardFirst)).toBeNull();
+  expect(pending().count("t1")).toBe(1);
+});
+
 test("a read-only table shows why and offers no + Row", async () => {
   vi.mocked(ipc.tableInfo).mockResolvedValue(tableInfo({ rowKey: null, primaryKey: [] }));
   vi.mocked(ipc.tablePage).mockResolvedValue(lines(2));

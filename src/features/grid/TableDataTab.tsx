@@ -447,7 +447,7 @@ function TableDataView({
                   <p className="text-muted">{strings.grid.reopenHint}</p>
                 )}
               </div>
-              <button type="button" className={btn} onClick={t.reload}>
+              <button type="button" className={btn} onClick={t.retry}>
                 {strings.grid.retry}
               </button>
             </div>

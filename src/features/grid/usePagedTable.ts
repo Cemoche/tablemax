@@ -204,6 +204,9 @@ export function usePagedTable(
   const reload = useCallback(() => {
     if (usePendingChanges.getState().guardReload(tabId)) setTick((t) => t + 1);
   }, [tabId]);
+  // The Retry of a failed load: the same page again, also while changes are pending (it
+  // replaces no page the changes were made on, as when the tab is shown again).
+  const retry = useCallback(() => setTick((t) => t + 1), []);
 
   return {
     result,
@@ -227,6 +230,7 @@ export function usePagedTable(
     nextPage,
     prevPage,
     reload,
+    retry,
     loading,
     error,
     elapsedMs,
