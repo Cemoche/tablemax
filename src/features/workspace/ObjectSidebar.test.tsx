@@ -716,7 +716,9 @@ test("section_order: Functions, then Tables, then Views, as TablePlus (#154)", a
 /** Fake timers for one test: the grace the tables give the functions (#154). */
 function fakeTimers() {
   vi.useFakeTimers();
-  onTestFinished(() => vi.useRealTimers());
+  onTestFinished(() => {
+    vi.useRealTimers();
+  });
 }
 const advance = (ms: number) =>
   act(async () => {

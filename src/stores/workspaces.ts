@@ -9,7 +9,19 @@ import { usePendingChanges } from "./pendingChanges";
 import { useQueryRuns } from "./queryRuns";
 
 export type Tab =
-  | { id: string; kind: "table"; object: ObjectRef; title: string; preview: boolean }
+  | {
+      id: string;
+      kind: "table";
+      object: ObjectRef;
+      title: string;
+      preview: boolean;
+      /**
+       * The user named the tab (renameTab), even with its table's name: a foreign key step
+       * keeps that name (#154). Not saved: a restored tab is renamed when its title is not
+       * its table's.
+       */
+      renamed?: boolean;
+    }
   | {
       id: string;
       kind: "query";
@@ -675,7 +687,7 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
       // Both stores change before React renders again (one batch).
       useGridViews.getState().setNavigation(tabId, view, trail, ahead);
       // A tab titled after its table follows it; a renamed one keeps its name (#154).
-      const title = tab.title === tab.object.name ? object.name : tab.title;
+      const title = tab.renamed || tab.title !== tab.object.name ? tab.title : object.name;
       update(wsId, (w) => ({
         ...w,
         tabs: w.tabs.map((t) => (t.id === tabId && t.kind === "table" ? { ...t, object, title } : t)),
@@ -778,7 +790,12 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
       const name = title.trim();
       const ws = get().workspaces.find((w) => w.id === wsId);
       if (!name || !ws?.tabs.some((t) => t.id === tabId)) return false;
-      update(wsId, (w) => ({ ...w, tabs: w.tabs.map((t) => (t.id === tabId ? { ...t, title: name } : t)) }));
+      update(wsId, (w) => ({
+        ...w,
+        tabs: w.tabs.map((t) =>
+          t.id !== tabId ? t : t.kind === "table" ? { ...t, title: name, renamed: true } : { ...t, title: name },
+        ),
+      }));
       return true;
     },
 
