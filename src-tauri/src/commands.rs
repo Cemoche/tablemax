@@ -2,6 +2,7 @@
 //! names are the frontend contract (Tauri exposes snake_case params as camelCase).
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use serde::Deserialize;
 use tauri::ipc::Channel;
@@ -759,7 +760,7 @@ pub async fn catalog_get(
     workspace_id: String,
     schema: Option<String>,
     refresh: bool,
-) -> AppResult<Catalog> {
+) -> AppResult<Arc<Catalog>> {
     state
         .catalog(&workspace_id, schema.as_deref(), refresh)
         .await

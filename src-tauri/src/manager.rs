@@ -1756,14 +1756,21 @@ impl SessionManager {
 impl SessionManager {
     /// Tables, views and columns of `schema` for completion and the palette, cached per
     /// `(workspace, schema)` for [`CATALOG_TTL`]; `refresh` bypasses and refills the cache.
+    /// One fetch per key at a time: a miss that waited for another one's fetch is served
+    /// from the cache it filled. Shared, not copied (thousands of tables).
     pub async fn catalog(
         &self,
         workspace_id: &str,
         schema: Option<&str>,
         refresh: bool,
-    ) -> AppResult<Catalog> {
+    ) -> AppResult<Arc<Catalog>> {
         if !refresh && let Some(hit) = self.catalogs.get(workspace_id, schema) {
-            return Ok(Catalog::clone(&hit));
+            return Ok(hit);
+        }
+        let flight = self.catalogs.flight(workspace_id, schema);
+        let _fetching = flight.lock().await;
+        if !refresh && let Some(hit) = self.catalogs.get(workspace_id, schema) {
+            return Ok(hit);
         }
         // Taken before the fetch: a database switch in between discards the result.
         let generation = self.catalogs.generation(workspace_id);
@@ -1773,7 +1780,7 @@ impl SessionManager {
             .put(workspace_id, schema, generation, fresh.clone(), || {
                 self.state().workspaces.contains_key(workspace_id)
             });
-        Ok(Catalog::clone(&fresh))
+        Ok(fresh)
     }
 
     /// Functions and procedures of `schema` (every user schema when `None` on PostgreSQL).
@@ -2706,6 +2713,8 @@ mod tests {
         }
         async fn catalog(&self, schema: Option<&str>) -> AppResult<Catalog> {
             let n = self.0.fetch_add(1, Ordering::SeqCst) + 1;
+            // A fetch is never instant: a concurrent request gets to run meanwhile.
+            tokio::task::yield_now().await;
             Ok(Catalog {
                 schema: Some(format!("{}#{n}", schema.unwrap_or("-"))),
                 tables: vec![],
@@ -2776,7 +2785,13 @@ mod tests {
         let other = insert_catalog_workspace(&fx, "w2");
         let get = |ws: &'static str, schema: Option<&'static str>, refresh| {
             let mgr = &fx.mgr;
-            async move { mgr.catalog(ws, schema, refresh).await.unwrap().schema }
+            async move {
+                mgr.catalog(ws, schema, refresh)
+                    .await
+                    .unwrap()
+                    .schema
+                    .clone()
+            }
         };
         assert_eq!(get("w1", Some("a"), false).await.as_deref(), Some("a#1"));
         assert_eq!(get("w1", Some("a"), false).await.as_deref(), Some("a#1"));
@@ -2804,6 +2819,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn concurrent_catalog_misses_fetch_once() {
+        let fx = fixture();
+        let calls = insert_catalog_workspace(&fx, "w1");
+        let (a, b) = tokio::join!(
+            fx.mgr.catalog("w1", Some("a"), false),
+            fx.mgr.catalog("w1", Some("a"), false)
+        );
+        let (a, b) = (a.unwrap(), b.unwrap());
+        assert_eq!(a.schema.as_deref(), Some("a#1"));
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "the second miss joins the first"
+        );
+        // Both get the cached catalog itself, not a copy.
+        assert!(Arc::ptr_eq(&a, &b));
+        let hit = fx.mgr.catalog("w1", Some("a"), false).await.unwrap();
+        assert!(Arc::ptr_eq(&a, &hit));
+        // Other keys are fetched for themselves.
+        let (a, b) = tokio::join!(
+            fx.mgr.catalog("w1", Some("b"), false),
+            fx.mgr.catalog("w1", Some("c"), false)
+        );
+        assert_eq!(a.unwrap().schema.as_deref(), Some("b#2"));
+        assert_eq!(b.unwrap().schema.as_deref(), Some("c#3"));
+        // A refresh never reuses another request's answer: it fetches again.
+        let (a, b) = tokio::join!(
+            fx.mgr.catalog("w1", Some("a"), true),
+            fx.mgr.catalog("w1", Some("a"), true)
+        );
+        assert_eq!(a.unwrap().schema.as_deref(), Some("a#4"));
+        assert_eq!(b.unwrap().schema.as_deref(), Some("a#5"));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn catalog_expires_after_the_ttl() {
         let dir = tempfile::tempdir().unwrap();
         let secrets = Arc::new(MemorySecretStore::new());
@@ -2819,7 +2869,14 @@ mod tests {
         fx.mgr.catalog("w1", None, false).await.unwrap();
         fx.mgr.catalog("w1", None, false).await.unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 1);
-        tokio::time::sleep(Duration::from_millis(60)).await;
+        tokio::time::advance(Duration::from_millis(29)).await;
+        fx.mgr.catalog("w1", None, false).await.unwrap();
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "still fresh just before the TTL"
+        );
+        tokio::time::advance(Duration::from_millis(1)).await;
         fx.mgr.catalog("w1", None, false).await.unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
