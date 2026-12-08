@@ -8,9 +8,12 @@ import "@fontsource/jetbrains-mono/latin-ext-400.css";
 import "@fontsource/jetbrains-mono/latin-500.css";
 import "@fontsource/jetbrains-mono/latin-ext-500.css";
 import "./index.css";
+import { applyRememberedTheme } from "./lib/theme";
 import { useSettings } from "./stores/settings";
 
-// Applies the saved theme as early as possible; the defaults render meanwhile.
+// The theme shown last time, before anything renders (no frame of the OS theme, #53); then
+// the saved settings, which win. Changes made before they arrive wait for them.
+applyRememberedTheme();
 void useSettings.getState().load();
 
 ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
