@@ -1350,6 +1350,88 @@ export const strings = {
       days: (d: number, h: number) => `${d} d ${h} h`,
     },
   },
+  /** The command console of a key-value connection (Redis; plan redis-01 Task 11). */
+  console: {
+    /** A query tab of a key-value workspace is a console: the entries that open one. */
+    newConsole: "New console",
+    openConsole: "Open a console",
+    noTabsHint: (shortcut: string) => `Pick a key in the sidebar or press ${shortcut} for a console`,
+    toolbarLabel: "Console toolbar",
+    editorLabel: "Redis commands, one per line",
+    runCurrent: "Run Current",
+    runCurrentHint: "Run the command of the cursor's line, or the selected lines",
+    runAll: "Run All",
+    runMenu: "More run options",
+    runMenuLabel: "Run",
+    cancel: "Cancel",
+    clear: "Clear output",
+    copy: "Copy output",
+    copied: "Output copied",
+    copyFailed: (message: string) => `Could not copy the output: ${message}`,
+    /** The console's database (its own connection: `SELECT` moves it). */
+    dbLabel: (name: string) => `Database of the console: ${name}`,
+    outputLabel: "Console output",
+    outputEmpty: "No output yet. Run a command to see its reply here.",
+    alertsLabel: "Commands that were not sent",
+    dismissAlerts: "Dismiss",
+    /** A command of the output, named by its line in the editor when it was sent. */
+    lineLabel: (line: number) => `Line ${line.toLocaleString("en-US")}`,
+    /** A refusal or a malformed line: the backend's text, after the editor line. */
+    lineProblem: (line: number, detail: string) => `Line ${line.toLocaleString("en-US")}: ${detail}`,
+    moreProblems: (n: number) => `… and ${n.toLocaleString("en-US")} more`,
+    refusedNoReason: "this command is not available in the console",
+    nothingSent: "Nothing was sent.",
+    checkMismatch: "The commands could not be checked.",
+    confirmationVoid: "The text changed while the confirmation was open: run it again.",
+    runFailed: (message: string) => `Could not run: ${message}`,
+    running: (line: number) => `Running line ${line.toLocaleString("en-US")}…`,
+    runningBatch: "Running…",
+    elapsed: (ms: number) => `${ms.toLocaleString("en-US")} ms`,
+    /** Said once to a screen reader when a batch ends (the log itself is not a live region). */
+    batchDone: (commands: number, failed: number) =>
+      `${commands.toLocaleString("en-US")} ${commands === 1 ? "command" : "commands"} run${
+        failed > 0 ? `, ${failed.toLocaleString("en-US")} failed` : ""
+      }`,
+    batchCancelled: "Cancelled",
+    cancelledNote:
+      "Cancelled: the console's connection was closed. A command already sent may still have run on the server.",
+    lostNote: "The console's connection was lost. The next command opens a new one.",
+    reopenedNote: (name: string) => `New console connection on ${name}.`,
+    droppedNote: (n: number) =>
+      `The oldest output was dropped (${n.toLocaleString("en-US")} ${n === 1 ? "command" : "commands"}) to keep the console light.`,
+    /** Reply types, shown beside each reply. */
+    types: {
+      nil: "nil",
+      int: "integer",
+      simple: "status",
+      bulk: "bulk string",
+      error: "error",
+      array: "array",
+      unknown: "unknown type",
+    },
+    bulkSize: (bytes: number) => `${bytes.toLocaleString("en-US")} ${bytes === 1 ? "byte" : "bytes"}`,
+    arraySize: (items: number) => `${items.toLocaleString("en-US")} ${items === 1 ? "item" : "items"}`,
+    /** redis-cli's own wording for the replies (English, like the tool). */
+    reply: {
+      nil: "(nil)",
+      integer: (n: string) => `(integer) ${n}`,
+      error: (text: string) => `(error) ${text}`,
+      emptyArray: "(empty array)",
+      unknown: "(reply of an unknown type, not shown)",
+      tooDeep: "(nested reply not shown: too many levels)",
+      more: (n: number) => `… ${n.toLocaleString("en-US")} more`,
+      moreUnknown: "… more (truncated)",
+      textCut: " … (truncated)",
+      bulkCut: (bytes: number) => ` … (truncated, ${bytes.toLocaleString("en-US")} bytes in all)`,
+      replyCut: "… the rest of this reply is not shown (too long)",
+    },
+    confirm: {
+      dangerous: "Dangerous: server-wide or destructive",
+      /** A long batch shows only the lines to confirm. */
+      onlyFlagged: (shown: number, total: number) =>
+        `Showing ${shown.toLocaleString("en-US")} of the lines to confirm; ${total.toLocaleString("en-US")} lines would be sent in all.`,
+    },
+  },
   selectPrompt: "Select a connection or create a new one",
   unknownError: "Something went wrong",
 } as const;
