@@ -37,8 +37,10 @@
 //! - The lists were written from the engines' own catalogs where they have one, and
 //!   from their documentation otherwise: every volatile function of PostgreSQL 12 to
 //!   19 (`pg_proc.dat`) was reviewed, with the names older versions gave some of them;
-//!   MySQL 8.4 (built-in and loadable function references) and MariaDB 11; SQLite 3.46
-//!   and later. A function added by a later version is a read until it is added here.
+//!   the native functions of MySQL 5.7 and 8.4 and of MariaDB 11.4 and 11.8
+//!   (`sql/item_create.cc`) and MySQL 8.4's loadable function reference; the function
+//!   and pragma lists of SQLite 3.46. A function added by a later version is a read
+//!   until it is added here.
 //!   Tests fail when a volatile `pg_catalog` function of a tested PostgreSQL server, or
 //!   a `SQLITE_DIRECTONLY` function of the bundled SQLite, is neither listed nor
 //!   reviewed as harmless (`tests/safety_functions.rs`, `tests/safety.rs`).
@@ -199,9 +201,10 @@ const POSTGRES: Names = Names {
     ],
 };
 
-/// MySQL and MariaDB. Sources: MySQL "Built-In Function and Operator Reference" and
-/// "Loadable Function Reference"; MariaDB "Miscellaneous Functions", "SEQUENCE" and the
-/// Spider and Mroonga function pages.
+/// MySQL and MariaDB. Sources: the native function tables of both servers
+/// (`sql/item_create.cc`), where only the named locks have a side effect; MySQL's
+/// "Loadable Function Reference" for what plugins and components add; MariaDB
+/// "SEQUENCE" and the Spider and Mroonga function pages.
 const MYSQL: Names = Names {
     exact: &[
         // 1. MariaDB sequences (also `NEXT VALUE FOR seq` and `seq.nextval`, handled by
