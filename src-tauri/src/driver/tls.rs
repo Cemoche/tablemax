@@ -175,15 +175,16 @@ pub(crate) fn native_roots() -> Vec<CertificateDer<'static>> {
         .collect()
 }
 
-fn root_store(ca: Option<&[u8]>) -> AppResult<RootCertStore> {
+fn root_store(ca: Option<&[u8]>, ca_path: Option<&str>) -> AppResult<RootCertStore> {
     let mut roots = RootCertStore::empty();
     match ca {
         Some(pem) => {
+            let path = ca_path.unwrap_or("(unknown)");
             for cert in CertificateDer::pem_slice_iter(pem).flatten() {
                 roots.add(cert).map_err(|e| {
                     AppError::new(
                         ErrorKind::Invalid,
-                        format!("CA file holds an unusable certificate: {e}"),
+                        format!("CA file \"{path}\" holds an unusable certificate: {e}"),
                     )
                 })?;
             }
@@ -288,6 +289,22 @@ impl ServerCertVerifier for VerifyCaOnly {
     }
 }
 
+/// Runs blocking work (file reads, OS root store) off the async runtime.
+pub async fn off_runtime<T: Send + 'static>(
+    f: impl FnOnce() -> AppResult<T> + Send + 'static,
+) -> AppResult<T> {
+    // A join error carries the panic message: never forward it to the frontend.
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|_| AppError::new(ErrorKind::Io, "TLS setup failed"))?
+}
+
+/// `rustls_client_config` for async callers: the file reads happen on a blocking thread.
+pub async fn rustls_client_config_async(ssl: &SslConfig) -> AppResult<Option<Arc<ClientConfig>>> {
+    let ssl = ssl.clone();
+    off_runtime(move || rustls_client_config(&ssl)).await
+}
+
 /// The rustls client configuration for `ssl`, or `None` for `Disable`.
 pub fn rustls_client_config(ssl: &SslConfig) -> AppResult<Option<Arc<ClientConfig>>> {
     if ssl.mode == SslMode::Disable {
@@ -303,7 +320,7 @@ pub fn rustls_client_config(ssl: &SslConfig) -> AppResult<Option<Arc<ClientConfi
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(NoVerify(provider.clone()))),
         SslMode::VerifyCa => {
-            let roots = Arc::new(root_store(files.ca.as_deref())?);
+            let roots = Arc::new(root_store(files.ca.as_deref(), ssl.ca_file.as_deref())?);
             let inner = WebPkiServerVerifier::builder_with_provider(roots, provider.clone())
                 .build()
                 .map_err(|e| {
@@ -313,7 +330,9 @@ pub fn rustls_client_config(ssl: &SslConfig) -> AppResult<Option<Arc<ClientConfi
                 .dangerous()
                 .with_custom_certificate_verifier(Arc::new(VerifyCaOnly(inner)))
         }
-        SslMode::VerifyFull => builder.with_root_certificates(root_store(files.ca.as_deref())?),
+        SslMode::VerifyFull => {
+            builder.with_root_certificates(root_store(files.ca.as_deref(), ssl.ca_file.as_deref())?)
+        }
     };
     let config = match &files.identity {
         Some((cert, key)) => {
@@ -330,7 +349,11 @@ pub fn rustls_client_config(ssl: &SslConfig) -> AppResult<Option<Arc<ClientConfi
             builder.with_client_auth_cert(chain, key).map_err(|e| {
                 AppError::new(
                     ErrorKind::Invalid,
-                    format!("client certificate and client key are not usable together: {e}"),
+                    format!(
+                        "client certificate {} and client key {} are not usable together: {e}",
+                        ssl.cert_file.as_deref().unwrap_or("(unknown)"),
+                        ssl.key_file.as_deref().unwrap_or("(unknown)"),
+                    ),
                 )
             })?
         }
@@ -376,6 +399,29 @@ mod tests {
         assert_eq!(e.kind, ErrorKind::Invalid);
         assert!(e.message.contains("CA file"), "{}", e.message);
         assert!(e.message.contains("/nope/ca.pem"), "{}", e.message);
+    }
+
+    #[test]
+    fn unusable_ca_certificate_names_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bad-ca.pem");
+        // Valid PEM framing, but the DER inside is not a certificate.
+        std::fs::write(
+            &path,
+            "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
+        )
+        .unwrap();
+        let p = path.to_str().unwrap().to_string();
+        let e = rustls_client_config(&SslConfig {
+            mode: SslMode::VerifyFull,
+            ca_file: Some(p.clone()),
+            ..Default::default()
+        })
+        .unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Invalid);
+        assert!(e.message.contains("unusable certificate"), "{}", e.message);
+        assert!(e.message.contains(&p), "{}", e.message);
+        assert!(!e.message.contains("AAAA"), "{}", e.message);
     }
 
     #[test]
@@ -496,5 +542,120 @@ mod mongo_tests {
         );
         assert!(ssl_modes_for(DriverKind::Postgres).contains(&SslMode::Prefer));
         assert!(!ssl_modes_for(DriverKind::MySql).contains(&SslMode::VerifyCa));
+    }
+}
+
+/// The CA read must not block the async runtime: the FIFO's writer is a task on the same
+/// single-threaded runtime, so it only runs when the read happens on a blocking thread.
+#[cfg(all(test, unix))]
+mod blocking_tests {
+    use super::*;
+    use crate::driver::{ConnectParams, DriverKind};
+
+    /// Connects with a FIFO as CA file. The FIFO's writer runs on the (single) runtime
+    /// thread, so it only gets to run when the CA read does not block that thread.
+    fn connect_with_fifo_ca(kind: Option<DriverKind>, mode: SslMode) -> Result<String, String> {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("ca.pem");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let path = fifo.to_string_lossy().into_owned();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let p2 = path.clone();
+        let wrote = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let wrote2 = wrote.clone();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let r: Result<String, String> = rt.block_on(async move {
+                let writer = tokio::spawn({
+                    let p = p2.clone();
+                    async move {
+                        std::fs::write(&p, b"not pem").unwrap();
+                        wrote2.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                });
+                let ssl = SslConfig {
+                    mode,
+                    ca_file: Some(p2),
+                    ..Default::default()
+                };
+                let params = ConnectParams {
+                    kind: kind.unwrap_or(DriverKind::Postgres),
+                    host: "127.0.0.1".into(),
+                    port: 1,
+                    user: "u".into(),
+                    password: None,
+                    database: None,
+                    sqlite_path: None,
+                    ssl: ssl.clone(),
+                    dial: None,
+                    mongo: None,
+                    traffic: None,
+                };
+                let r = match kind {
+                    None => rustls_client_config_async(&ssl).await.map(|_| ()),
+                    Some(DriverKind::Postgres) => {
+                        crate::driver::postgres::connect_postgres(&params).await.map(|_| ())
+                    }
+                    Some(DriverKind::MySql) => {
+                        crate::driver::mysql::connect_mysql(&params).await.map(|_| ())
+                    }
+                    Some(DriverKind::MongoDb) => {
+                        crate::driver::mongo::connect_mongo(&params).await.map(|_| ())
+                    }
+                    _ => unreachable!(),
+                };
+                writer.await.unwrap();
+                Ok(match r {
+                    Ok(()) => "ok".to_string(),
+                    Err(e) => e.message,
+                })
+            });
+            let _ = tx.send(r);
+        });
+        match rx.recv_timeout(std::time::Duration::from_secs(5)) {
+            Ok(r) => r,
+            Err(_) if wrote.load(std::sync::atomic::Ordering::SeqCst) => {
+                Ok("SLOW (CA read did not block the runtime; connect still running)".into())
+            }
+            Err(_) => {
+                // Unblock the stuck reader so its thread can move on.
+                let _ = std::fs::write(&path, b"x");
+                Err("BLOCKED: the CA read blocked the runtime thread".into())
+            }
+        }
+    }
+
+    fn assert_not_blocked(kind: Option<DriverKind>, mode: SslMode) {
+        let r = connect_with_fifo_ca(kind, mode);
+        assert!(r.is_ok(), "{kind:?}: {r:?}");
+    }
+
+    #[test]
+    fn async_config_does_not_block_the_runtime() {
+        assert_not_blocked(None, SslMode::VerifyFull);
+    }
+
+    #[test]
+    fn postgres_connect_does_not_block_the_runtime() {
+        assert_not_blocked(Some(DriverKind::Postgres), SslMode::VerifyFull);
+    }
+
+    #[test]
+    fn mysql_connect_does_not_block_the_runtime() {
+        assert_not_blocked(Some(DriverKind::MySql), SslMode::VerifyFull);
+    }
+
+    #[test]
+    fn mongo_connect_does_not_block_the_runtime() {
+        assert_not_blocked(Some(DriverKind::MongoDb), SslMode::Require);
     }
 }

@@ -279,10 +279,15 @@ last bullet).
   typed: "Clear history" erases it for the connection (deleted rows are overwritten in
   `app.db`), and it is deleted with the connection.
 - **Session restore**: open workspaces and tabs come back after a restart, disconnected
-  until you activate them (`Ctrl+Shift+R` connects the one shown). The text of each SQL tab
-  is kept as typed, like an unsaved document, so whatever you typed there (a password
-  included) is stored in `app.db`. On Linux and macOS `app.db` and the saved queries are
-  readable by your user only.
+  until you activate them (`Ctrl+Shift+R` connects the one shown). A table tab keeps its
+  filters, sort, page and foreign key trail, a SQL tab the row limit picked in its limit
+  menu. The text of each SQL tab is kept as typed, like an unsaved document, and so are
+  the filter values, whether typed (raw SQL filters included) or taken from a cell
+  (following a foreign key, Quick filter): whatever you typed there (a password included)
+  and those cell values are stored in `app.db`. The rows of a page and pending grid changes
+  are not. Quitting with pending grid changes asks first. Deleting a connection also
+  removes its tabs from the stored session. On Linux and macOS `app.db` and the saved
+  queries are readable by your user only.
 - **Saved queries** (sidebar, **Queries**, per connection): `Ctrl+S` asks for a name the
   first time, then overwrites; the tab takes the name and shows a dot while it differs from
   the saved file. A click opens it (or its open tab); right-click for Run, Copy, Insert into

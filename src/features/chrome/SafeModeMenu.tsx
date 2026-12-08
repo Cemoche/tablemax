@@ -1,4 +1,4 @@
-import { Check, Lock, LockOpen } from "lucide-react";
+import { Check, Lock, LockOpen, X } from "lucide-react";
 import { type KeyboardEvent, useEffect, useId, useRef, useState } from "react";
 import { toAppError } from "../../lib/errors";
 import { defaultSafeMode, safeModeBannerText, safeModeLabel } from "../../lib/safeMode";
@@ -35,6 +35,12 @@ export function SafeModeMenu({ workspace }: { workspace: Workspace }) {
   const close = (refocus: boolean) => {
     setOpen(false);
     if (refocus) button.current?.focus();
+  };
+
+  /** The failed save's message is read: it goes, and so does the button's red (#153). */
+  const dismissError = () => {
+    setError(null);
+    button.current?.focus();
   };
 
   useEffect(() => {
@@ -135,9 +141,21 @@ export function SafeModeMenu({ workspace }: { workspace: Workspace }) {
         </span>
       )}
       {error && !open && (
-        <p role="alert" className="absolute top-full left-0 z-50 mt-1.5 w-72 rounded-md bg-content px-2 py-1 text-sm text-danger-text shadow-lg">
-          {error}
-        </p>
+        <div
+          role="alert"
+          className="absolute top-full left-0 z-50 mt-1.5 flex w-72 items-start gap-1 rounded-md bg-content py-1 pr-1 pl-2 text-sm shadow-lg"
+        >
+          <p className="min-w-0 flex-1 break-words text-danger-text">{error}</p>
+          <button
+            type="button"
+            aria-label={t.dismissError}
+            {...tip(t.dismissError)}
+            onClick={dismissError}
+            className="flex size-5 shrink-0 items-center justify-center rounded-sm text-icon outline-none hover:bg-seg-sel focus-visible:focus-ring"
+          >
+            <X aria-hidden size={14} />
+          </button>
+        </div>
       )}
     </div>
   );
