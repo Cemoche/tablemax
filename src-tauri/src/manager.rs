@@ -438,10 +438,10 @@ fn check_redis_config_with(cfg: &ConnectionConfig, enabled: bool) -> AppResult<(
             "Redis connections support the TLS modes disable, require, verify-ca and verify-full only",
         );
     }
-    if let Some(db) = cfg.database.as_deref().filter(|d| !d.is_empty()) {
-        if !db.bytes().all(|b| b.is_ascii_digit()) || db.parse::<u32>().is_err() {
-            return invalid("the Redis database must be a number (0, 1, 2…)");
-        }
+    let db = cfg.database.as_deref().unwrap_or_default();
+    let index = db.bytes().all(|b| b.is_ascii_digit()) && db.parse::<u32>().is_ok();
+    if !db.is_empty() && !index {
+        return invalid("the Redis database must be a number (0, 1, 2…)");
     }
     if let Some(redis) = &cfg.redis {
         if redis.separator.contains('\\') {
