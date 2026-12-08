@@ -112,6 +112,9 @@ const OUTSIDE_5_3: KeymapActionId[] = [
   "filters.column", // #103
   "filters.operator", // #103
   "connections.search", // #88
+  "pane.split", // windowing spec §A.4 S8 (split view)
+  "pane.focusNext", // windowing spec §A.4 S8
+  "pane.focusPrevious", // windowing spec §A.4 S8
 ];
 
 test("every_spec_shortcut_registered_with_default: each §5.3 row has its action, scope and defaults", () => {

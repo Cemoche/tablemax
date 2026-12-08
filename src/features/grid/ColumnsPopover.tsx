@@ -19,8 +19,9 @@ interface Props {
 
 /**
  * The columns shown (the keyboard way to hide and show them, Task 5's header menu having
- * none): one checkbox per column in display order, Show all. At least one column stays
- * shown. Not modal: Escape or a press outside closes it.
+ * none): one checkbox per column in display order, Show all, and Reset layout (forgets the
+ * table's widths, order and hidden columns). At least one column stays shown. Not modal:
+ * Escape or a press outside closes it.
  */
 export function ColumnsPopover({ columns, layoutKey, onClose }: Props) {
   const ref = useRef<HTMLDivElement>(null);
@@ -28,6 +29,10 @@ export function ColumnsPopover({ columns, layoutKey, onClose }: Props) {
   const stored = useGridViews((s) => s.layouts[layoutKey]);
   const layout = reconcileLayout(stored, columns);
   const shown = layout.order.filter((n) => !layout.hidden.includes(n));
+  /** The table has a layout of its own (kept across sessions): Reset layout forgets it. */
+  const kept =
+    stored !== undefined &&
+    (Object.keys(stored.widths).length > 0 || stored.order.length > 0 || stored.hidden.length > 0);
   const keymap = useSettings((st) => st.settings.keymap);
   useDismiss(ref, onClose);
   // The key that opened it closes it too, also from a checkbox (the tab's listener skips fields).
@@ -78,14 +83,24 @@ export function ColumnsPopover({ columns, layoutKey, onClose }: Props) {
           );
         })}
       </ul>
-      <button
-        type="button"
-        className={`${popoverButton} self-end`}
-        disabled={layout.hidden.length === 0}
-        onClick={() => setHidden([])}
-      >
-        {c.showAll}
-      </button>
+      <div className="flex justify-between gap-2">
+        <button
+          type="button"
+          className={popoverButton}
+          disabled={!kept}
+          onClick={() => useGridViews.getState().dropLayout(layoutKey)}
+        >
+          {c.reset}
+        </button>
+        <button
+          type="button"
+          className={popoverButton}
+          disabled={layout.hidden.length === 0}
+          onClick={() => setHidden([])}
+        >
+          {c.showAll}
+        </button>
+      </div>
     </div>
   );
 }

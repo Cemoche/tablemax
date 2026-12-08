@@ -98,6 +98,9 @@ test("the defaults are the combinations the code binds today", () => {
     "tab.reload": "Alt+R",
     "workspace.reconnect": "Mod+Shift+R",
     "editor.complete": "Ctrl+Space",
+    "pane.split": "Mod+Shift+D",
+    "pane.focusNext": "F6",
+    "pane.focusPrevious": "Shift+F6",
   });
   const scope = (id: KeymapActionId) => KEYMAP_ACTIONS.find((a) => a.id === id)?.scope;
   expect(scope("query.new")).toBe("global");
@@ -147,6 +150,8 @@ test("the defaults are the combinations the code binds today", () => {
   expect(scope("connection.open")).toBe("global");
   expect(scope("connection.new")).toBe("global");
   expect(scope("connections.search")).toBe("connectionList");
+  // Split view (#264): the panes' actions act from anywhere in the workspace.
+  for (const id of ["pane.split", "pane.focusNext", "pane.focusPrevious"] as const) expect(scope(id), id).toBe("global");
   for (const a of KEYMAP_ACTIONS) expect(a.label, a.id).not.toBe("");
 });
 
@@ -159,6 +164,33 @@ test("every default is valid and no two defaults conflict, on either platform", 
       }
     }
   }
+});
+
+test("pane_actions_have_no_conflict (#264): the split view keys are free in every scope, on either platform", () => {
+  for (const mac of [false, true]) {
+    for (const id of ["pane.split", "pane.focusNext", "pane.focusPrevious"] as const) {
+      expect(effectiveShortcuts(id, {}, mac), `${id} mac=${mac}`).toEqual([defaultShortcut(id, mac)]);
+      // Global overlaps every scope: no other action of any scope may use the same keys.
+      expect(conflictFor(id, defaultShortcut(id, mac), {}, mac), `${id} mac=${mac}`).toBeNull();
+      // Nor would a focused grid keep them.
+      expect(gridKeyFor(id, defaultShortcut(id, mac), mac), `${id} mac=${mac}`).toBe(false);
+    }
+    expect(defaultShortcut("pane.split", mac)).toBe("Mod+Shift+D");
+    expect(defaultShortcut("pane.focusNext", mac)).toBe("F6");
+    expect(defaultShortcut("pane.focusPrevious", mac)).toBe("Shift+F6");
+  }
+  // Mod+D (duplicate rows) stays apart from Mod+Shift+D.
+  expect(conflictFor("grid.duplicateRows", "Mod+Shift+D", {}, false)).toBe("pane.split");
+  expect(conflictFor("grid.duplicateRows", "Mod+D", {}, false)).toBeNull();
+});
+
+test("shift_f6_is_valid (#264): Shift with a function key is a shortcut, and F6 / Shift+F6 match", () => {
+  expect(isValidShortcut("Shift+F6")).toBe(true);
+  expect(isValidShortcut("F6")).toBe(true);
+  const ev = (shiftKey: boolean) => new KeyboardEvent("keydown", { key: "F6", code: "F6", shiftKey });
+  expect(matchShortcut(ev(false), "F6")).toBe(true);
+  expect(matchShortcut(ev(true), "F6")).toBe(false);
+  expect(matchShortcut(ev(true), "Shift+F6")).toBe(true);
 });
 
 test("workspace_shortcuts_cycle: the workspace actions also answer to Mod+Shift+PageUp / PageDown", () => {
