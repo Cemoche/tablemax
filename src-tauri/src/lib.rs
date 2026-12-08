@@ -7,6 +7,7 @@ pub mod history;
 pub mod import;
 pub mod manager;
 pub mod migrate;
+pub mod private_fs;
 pub mod relay;
 pub mod safety;
 pub mod saved_queries;
@@ -54,6 +55,11 @@ pub fn run() {
                     None
                 }
             };
+            // Owner-only data directory and files, whatever created them before (an earlier
+            // version, the webview, a script) and after the move above, which keeps modes.
+            for problem in private_fs::secure_data_dir(&dir) {
+                eprintln!("tablemax: could not make private: {problem}");
+            }
             let store = ConnectionStore::open(&dir.join("app.db"))?;
             if let Some(from) = moved_from
                 && let Err(e) = migrate::rebase_sqlite_paths(&store, &from, &dir)
