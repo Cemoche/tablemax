@@ -161,6 +161,31 @@ describe("toInsert", () => {
     ]);
     expect(out).toBe(`INSERT INTO "t" ("a", "b", "c") VALUES ('it''s', 1, X'ab');`);
   });
+  test("insert_copy_in_t_sql", () => {
+    const out = toInsert("sqlServer", { schema: "dbo", name: "we]ird" }, ["a]b", "n", "ok", "x", "bin", "at"], [
+      [
+        T("it's \\ here"),
+        N,
+        { t: "bool", v: true },
+        { t: "int", v: -3 },
+        { t: "bytes", v: { len: 2, hexPreview: "0aff" } },
+        { t: "temporal", v: "2026-12-08 10:00:00" },
+      ],
+      [T(""), N, { t: "bool", v: false }, { t: "decimal", v: "1.50" }, N, N],
+    ]);
+    expect(out).toBe(
+      "INSERT INTO [dbo].[we]]ird] ([a]]b], [n], [ok], [x], [bin], [at]) VALUES " +
+        "(N'it''s \\ here', NULL, 1, -3, 0x0aff, N'2026-12-08 10:00:00');\n" +
+        "INSERT INTO [dbo].[we]]ird] ([a]]b], [n], [ok], [x], [bin], [at]) VALUES " +
+        "(N'', NULL, 0, N'1.50', NULL, NULL);",
+    );
+    // A truncated value still skips its row.
+    const skipped = toInsert("sqlServer", { schema: null, name: "t" }, ["big"], [
+      [{ t: "longText", v: { preview: "abc", len: 9000 } }],
+    ]);
+    expect(skipped).not.toContain("INSERT");
+    expect(skipped).toContain("row 1 skipped");
+  });
   test("SQLite keeps the main schema, like the backend", () => {
     const out = toInsert("sqlite", { schema: "main", name: "t" }, ["a"], [[T("x")]]);
     expect(out).toBe(`INSERT INTO "main"."t" ("a") VALUES ('x');`);
