@@ -1,10 +1,19 @@
-import { beforeEach, expect, test, vi } from "vitest";
+import { act, renderHook } from "@testing-library/react";
+import { beforeEach, describe, expect, test, vi } from "vitest";
 import { insertValuesOf } from "../features/grid/editing";
+import { EMPTY_DRAFT, patchColumn, renameTable, toggleDropColumn } from "../features/structure/draft";
 import * as ipc from "../lib/ipc";
 import { strings } from "../lib/strings";
-import type { CellValue, RowKey } from "../lib/types";
+import type { CellValue, ColumnPatch, RowKey, StructureOutcome } from "../lib/types";
 import { tableInfo } from "../test/tableInfo";
-import { guardPending, rowKeyId, usePendingChanges } from "./pendingChanges";
+import {
+  guardPending,
+  guardTableSwitch,
+  rowKeyId,
+  tableKey,
+  usePendingChanges,
+  useTableRevision,
+} from "./pendingChanges";
 
 vi.mock("../lib/ipc");
 
@@ -612,4 +621,329 @@ test("a confirmed commit that loses its connection is an unknown outcome and ask
   expect(s().committingIn).toEqual({});
   expect(s().committing[T]).toBe(false);
   expect(ipc.changesPreview).toHaveBeenCalledTimes(1);
+});
+
+describe("structure drafts", () => {
+  const info = tableInfo();
+  const note = info.columns.find((c) => c.name === "note")!;
+  const orders = { schema: "public", name: "orders" };
+  const editNote = (patch: ColumnPatch, touched: string[] = []) =>
+    s().editStructure(T, obj, touched, (d) => patchColumn(d, note, patch));
+  const dropData = () => s().editStructure(T, obj, [], (d) => toggleDropColumn(d, "data"));
+  /** Two changes: drop `data`, then change `note` (entries in that order). */
+  const twoOps = () => {
+    editNote({ typeName: "varchar(20)" });
+    dropData();
+    return s().structureList(T);
+  };
+  const outcome = (over: Partial<StructureOutcome> = {}): StructureOutcome => ({
+    applied: true,
+    failedIndex: null,
+    error: null,
+    committed: 0,
+    ...over,
+  });
+  const askConfirmation = () =>
+    vi.mocked(ipc.structureApply).mockRejectedValueOnce({ kind: "confirmationRequired", message: "0,1" });
+  const preview = (statements: string[]) =>
+    vi.mocked(ipc.structurePreview).mockResolvedValueOnce({ statements, transactional: true, notes: [] });
+  const revision = () => s().revisions[tableKey("w1", obj)];
+
+  beforeEach(() => {
+    usePendingChanges.setState({ revisions: {}, structureCommits: {} });
+  });
+
+  test("structure_counts_in_count_not_in_the_row_guard", () => {
+    twoOps();
+    expect(s().count(T)).toBe(2);
+    expect(s().rowCount(T)).toBe(0);
+    expect(s().tabs[T].object).toEqual(obj);
+    // Page, sort and filters stay free, and so does a reload.
+    expect(guardPending(T)).toBe(true);
+    expect(s().guardReload(T)).toBe(true);
+    expect(s().blocked[T]).toBeFalsy();
+    // Showing another table in the tab is not: the draft belongs to this one.
+    expect(guardTableSwitch(T)).toBe(false);
+    expect(s().blocked[T]).toBe(true);
+    s().discard(T);
+    expect(s().count(T)).toBe(0);
+    expect(s().blocked[T]).toBe(false);
+    expect(guardTableSwitch(T)).toBe(true);
+    // With row changes both guards refuse, as guardPending always did.
+    s().toggleDelete(T, obj, key(1));
+    expect(guardTableSwitch(T)).toBe(false);
+    expect(guardPending(T)).toBe(false);
+    expect(s().rowCount(T)).toBe(1);
+    expect(s().count(T)).toBe(1);
+  });
+
+  test("row_and_structure_changes_exclude_each_other", async () => {
+    s().toggleDelete(T, obj, key(1));
+    expect(editNote({ nullable: false })).toBe(false);
+    expect(s().tabs[T].refusal).toBe(strings.structureEdit.store.rowChangesFirst);
+    expect(s().structureList(T)).toEqual([]);
+    expect(s().count(T)).toBe(1);
+    s().discard(T);
+    expect(editNote({ nullable: false })).toBe(true);
+    expect(s().tabs[T].refusal).toBeNull();
+    // Every row change is refused now, with the reason.
+    expect(s().setCell(T, obj, key(1), "note", { t: "null" }, row(1, "old"), columns)).toBe(false);
+    expect(s().tabs[T].refusal).toBe(strings.structureEdit.store.structureChangesFirst);
+    expect(s().addInsert(T, obj)).toBeNull();
+    expect(s().toggleDelete(T, obj, key(2))).toBe(false);
+    expect(s().rowCount(T)).toBe(0);
+    expect(s().count(T)).toBe(1);
+    // The next structure change clears the refusal.
+    expect(editNote({ typeName: "varchar(9)" })).toBe(true);
+    expect(s().tabs[T].refusal).toBeNull();
+    // Bound to their table, like row changes.
+    expect(s().editStructure(T, orders, [], (d) => toggleDropColumn(d, "id"))).toBe(false);
+    await expect(s().commit(T, "w1", orders)).resolves.toBe(false);
+    expect(s().tabs[T].refusal).toBe(strings.grid.otherTableChanges("order_lines"));
+    expect(ipc.structureApply).not.toHaveBeenCalled();
+    expect(s().structureDraft(T).columns.note).toEqual({ nullable: false, typeName: "varchar(9)" });
+    expect(s().structureDraft("other tab")).toBe(EMPTY_DRAFT);
+  });
+
+  test("structure_commit_sends_ops_and_clears", async () => {
+    const ops = twoOps().map((e) => e.op);
+    vi.mocked(ipc.structureApply).mockResolvedValueOnce(outcome());
+    await expect(s().commit(T, "w1", obj)).resolves.toBe(true);
+    expect(ipc.structureApply).toHaveBeenCalledWith("w1", obj, ops, false);
+    expect(ipc.changesApply).not.toHaveBeenCalled();
+    expect(s().count(T)).toBe(0);
+    expect(s().tabs[T].structure).toBeUndefined();
+    expect(s().tabs[T].object).toBeNull();
+    expect(s().applied[T]).toBe(1);
+    expect(s().committing[T]).toBe(false);
+    expect(s().committingIn).toEqual({});
+    // Locked until a page loaded after the commit lands, like rows.
+    expect(s().awaitingReload[T]).toBe(true);
+    expect(editNote({ nullable: false })).toBe(false);
+    s().pageSettled(T, s().epochOf(T), true);
+    expect(editNote({ nullable: false })).toBe(true);
+  });
+
+  test("a structure commit holds the workspace's commit slot and can be cancelled", async () => {
+    let resolve!: (o: StructureOutcome) => void;
+    vi.mocked(ipc.structureApply).mockImplementation(() => new Promise((r) => (resolve = r)));
+    vi.mocked(ipc.changesCancel).mockResolvedValue(undefined);
+    twoOps();
+    const done = s().commit(T, "w1", obj);
+    expect(s().committing[T]).toBe(true);
+    expect(s().committingIn.w1).toBe(T);
+    expect(editNote({ nullable: false })).toBe(false);
+    expect(s().revertChange(T, "dropColumn:data")).toBe(false);
+    expect(s().discard(T)).toBe(false);
+    await expect(s().commit(T, "w1", obj)).resolves.toBe(false);
+    s().toggleDelete("tab2", obj, key(1));
+    await expect(s().commit("tab2", "w1", obj)).resolves.toBe(false);
+    expect(s().tabs.tab2.refusal).toBe(strings.grid.otherTabCommitting);
+    await s().cancelCommit(T, "w1");
+    expect(ipc.changesCancel).toHaveBeenCalledWith("w1");
+    resolve(outcome());
+    await expect(done).resolves.toBe(true);
+    expect(ipc.structureApply).toHaveBeenCalledTimes(1);
+    expect(s().committingIn).toEqual({});
+    expect(s().tabs.tab2.refusal).toBeNull();
+  });
+
+  test("structure_confirmation_previews_every_statement", async () => {
+    const entries = twoOps();
+    const ops = entries.map((e) => e.op);
+    askConfirmation();
+    preview(["ALTER TABLE a", "ALTER TABLE b", "ALTER TABLE c"]);
+    await expect(s().commit(T, "w1", obj)).resolves.toBe(false);
+    expect(ipc.structurePreview).toHaveBeenCalledWith("w1", obj, ops);
+    expect(s().confirming[T]).toEqual({
+      kind: "structure",
+      workspaceId: "w1",
+      object: obj,
+      entries,
+      statements: ["ALTER TABLE a", "ALTER TABLE b", "ALTER TABLE c"],
+      flagged: [0, 1, 2],
+    });
+    // Nothing written, nothing failed.
+    expect(s().count(T)).toBe(2);
+    expect(s().tabs[T].error).toBeNull();
+    expect(s().committing[T]).toBe(false);
+    // Locked while the question is open; Cancel keeps the changes.
+    expect(editNote({ nullable: false })).toBe(false);
+    s().cancelConfirm(T);
+    expect(s().confirming[T]).toBeUndefined();
+    expect(s().structureList(T)).toEqual(entries);
+    expect(ipc.structureApply).toHaveBeenCalledTimes(1);
+  });
+
+  test("confirm_resends_the_same_ops", async () => {
+    const ops = twoOps().map((e) => e.op);
+    askConfirmation();
+    preview(["a", "b"]);
+    await s().commit(T, "w1", obj);
+    vi.mocked(ipc.structureApply).mockResolvedValueOnce(outcome());
+    await expect(s().confirmCommit(T)).resolves.toBe(true);
+    expect(ipc.structureApply).toHaveBeenCalledTimes(2);
+    expect(ipc.structureApply).toHaveBeenLastCalledWith("w1", obj, ops, true);
+    expect(ipc.structurePreview).toHaveBeenCalledTimes(1);
+    expect(ipc.changesApply).not.toHaveBeenCalled();
+    expect(s().confirming[T]).toBeUndefined();
+    expect(s().count(T)).toBe(0);
+    expect(s().applied[T]).toBe(1);
+  });
+
+  test("refused_op_marks_its_entry", async () => {
+    twoOps();
+    vi.mocked(ipc.structureApply).mockRejectedValueOnce({
+      kind: "invalid",
+      message: 'change 1: column "note" no longer exists',
+    });
+    await expect(s().commit(T, "w1", obj)).resolves.toBe(false);
+    expect(s().tabs[T].errors).toEqual({ "alterColumn:note": 'column "note" no longer exists' });
+    expect(s().tabs[T].error).toBeNull();
+    expect(s().count(T)).toBe(2);
+    // Touching the change clears its error.
+    editNote({ nullable: false }, ["alterColumn:note"]);
+    expect(s().tabs[T].errors).toEqual({});
+    // A refusal of the whole list is the tab's.
+    vi.mocked(ipc.structureApply).mockRejectedValueOnce({ kind: "invalid", message: "nothing to change" });
+    await s().commit(T, "w1", obj);
+    expect(s().tabs[T].error).toBe("nothing to change");
+    // The confirmation's preview refusing a change marks it too, and asks nothing.
+    askConfirmation();
+    vi.mocked(ipc.structurePreview).mockRejectedValueOnce({
+      kind: "invalid",
+      message: 'change 0: column "data" is used by a view',
+    });
+    await expect(s().commit(T, "w1", obj)).resolves.toBe(false);
+    expect(s().tabs[T].errors).toEqual({ "dropColumn:data": 'column "data" is used by a view' });
+    expect(s().confirming[T]).toBeUndefined();
+    // revertChange knows the structure ids.
+    expect(s().revertChange(T, "dropColumn:data")).toBe(true);
+    expect(s().tabs[T].errors).toEqual({});
+    expect(s().structureList(T).map((e) => e.id)).toEqual(["alterColumn:note"]);
+    expect(s().revertChange(T, "alterColumn:note")).toBe(true);
+    expect(s().count(T)).toBe(0);
+    expect(s().tabs[T].object).toBeNull();
+  });
+
+  test("failure_keeps_the_draft", async () => {
+    const entries = twoOps();
+    vi.mocked(ipc.structureApply).mockResolvedValueOnce(
+      outcome({ applied: false, failedIndex: 1, error: { kind: "query", message: "cannot cast type" } }),
+    );
+    await expect(s().commit(T, "w1", obj)).resolves.toBe(false);
+    expect(s().tabs[T].error).toBe(strings.structureEdit.store.statementFailed(2, "cannot cast type"));
+    expect(s().tabs[T].errors).toEqual({});
+    expect(s().structureList(T)).toEqual(entries);
+    expect(s().applied[T]).toBeUndefined();
+    expect(revision()).toBeUndefined();
+    expect(s().tabs[T].outcomeUnknown).toBe(false);
+    // The commit itself failed: its message as is.
+    vi.mocked(ipc.structureApply).mockResolvedValueOnce(
+      outcome({ applied: false, error: { kind: "query", message: "deadlock detected" } }),
+    );
+    await s().commit(T, "w1", obj);
+    expect(s().tabs[T].error).toBe("deadlock detected");
+    vi.mocked(ipc.structureApply).mockRejectedValueOnce({ kind: "cancelled", message: "query cancelled" });
+    await s().commit(T, "w1", obj);
+    expect(s().tabs[T].error).toBe(strings.grid.commitCancelled);
+    expect(s().structureList(T)).toEqual(entries);
+    expect(s().committingIn).toEqual({});
+  });
+
+  test("a structure commit losing its connection leaves the outcome unknown and the structure to reload", async () => {
+    twoOps();
+    const epoch = s().epochOf(T);
+    vi.mocked(ipc.structureApply).mockRejectedValueOnce({ kind: "connectionLost", message: "server gone" });
+    await expect(s().commit(T, "w1", obj)).resolves.toBe(false);
+    expect(s().tabs[T].outcomeUnknown).toBe(true);
+    expect(s().tabs[T].error).toBe("server gone");
+    expect(s().epochOf(T)).toBe(epoch + 1);
+    expect(revision()).toBe(1);
+    expect(s().count(T)).toBe(2);
+    // No second commit until a page loaded after it.
+    await expect(s().commit(T, "w1", obj)).resolves.toBe(false);
+    expect(ipc.structureApply).toHaveBeenCalledTimes(1);
+    s().pageSettled(T, s().epochOf(T), true);
+    expect(s().tabs[T].outcomeUnknown).toBe(false);
+  });
+
+  test("partial_outcome_discards_and_bumps_the_revision", async () => {
+    twoOps();
+    vi.mocked(ipc.structureApply).mockResolvedValueOnce(
+      outcome({ applied: false, failedIndex: 1, error: { kind: "query", message: "duplicate" }, committed: 1 }),
+    );
+    await expect(s().commit(T, "w1", obj)).resolves.toBe(false);
+    expect(s().count(T)).toBe(0);
+    expect(s().tabs[T].structure).toBeUndefined();
+    expect(s().tabs[T].error).toBe(strings.structureEdit.store.partiallyApplied(1));
+    expect(revision()).toBe(1);
+    expect(s().applied[T]).toBe(1);
+    expect(s().awaitingReload[T]).toBe(true);
+    expect(s().structureCommits[T]).toBeUndefined();
+  });
+
+  test("discard_and_drop_forget_the_draft", async () => {
+    twoOps();
+    expect(s().discard(T)).toBe(true);
+    expect(s().count(T)).toBe(0);
+    expect(s().tabs[T].structure).toBeUndefined();
+    expect(s().tabs[T].object).toBeNull();
+    twoOps();
+    vi.mocked(ipc.structureApply).mockResolvedValueOnce(outcome());
+    await s().commit(T, "w1", obj);
+    expect(s().structureCommits[T]).toBeDefined();
+    s().pageSettled(T, s().epochOf(T), true);
+    editNote({ nullable: false });
+    s().drop(T);
+    expect(s().tabs[T]).toBeUndefined();
+    expect(s().structureCommits[T]).toBeUndefined();
+    expect(s().count(T)).toBe(0);
+    expect(s().structureList(T)).toEqual([]);
+  });
+
+  test("success_bumps_the_revision_and_records_the_commit", async () => {
+    s().editStructure(T, obj, [], (d) => renameTable(d, info, "lines"));
+    const ops = s().structureList(T).map((e) => e.op);
+    expect(ops).toEqual([{ kind: "renameTable", name: "lines" }]);
+    const hook = renderHook(() => useTableRevision("w1", obj));
+    expect(hook.result.current).toBe(0);
+    vi.mocked(ipc.structureApply).mockResolvedValue(outcome());
+    await act(() => s().commit(T, "w1", obj));
+    expect(hook.result.current).toBe(1);
+    expect(s().structureCommits[T]).toEqual({ seq: expect.any(Number), workspaceId: "w1", object: obj, ops });
+    const first = s().structureCommits[T].seq;
+    // Another table, another workspace: their own revisions.
+    expect(s().revisions[tableKey("w1", orders)]).toBeUndefined();
+    expect(tableKey("w2", obj)).not.toBe(tableKey("w1", obj));
+    s().pageSettled(T, s().epochOf(T), true);
+    editNote({ nullable: false });
+    await act(() => s().commit(T, "w1", obj));
+    expect(hook.result.current).toBe(2);
+    expect(s().structureCommits[T].seq).toBeGreaterThan(first);
+    // A commit finishing after its tab was closed still says the table changed, and its
+    // record reaches the subscribers but does not stay.
+    s().pageSettled(T, s().epochOf(T), true);
+    editNote({ nullable: false });
+    let resolve!: (o: StructureOutcome) => void;
+    vi.mocked(ipc.structureApply).mockImplementationOnce(() => new Promise((r) => (resolve = r)));
+    const done = s().commit(T, "w1", obj);
+    s().drop(T);
+    expect(s().structureCommits[T]).toBeUndefined();
+    const seen: number[] = [];
+    const unsubscribe = usePendingChanges.subscribe((st, prev) => {
+      const c = st.structureCommits[T];
+      if (c && c !== prev.structureCommits[T]) seen.push(c.seq);
+    });
+    resolve(outcome());
+    await act(() => done);
+    unsubscribe();
+    expect(hook.result.current).toBe(3);
+    expect(seen).toHaveLength(1);
+    expect(seen[0]).toBeGreaterThan(first);
+    expect(s().structureCommits[T]).toBeUndefined();
+    expect(Object.keys(s().structureCommits)).toEqual([]);
+    expect(s().tabs[T]).toBeUndefined();
+    expect(s().applied[T]).toBeUndefined();
+  });
 });
