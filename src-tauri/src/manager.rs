@@ -2572,7 +2572,7 @@ mod tests {
             serde_json::json!({"workspaceId": "w", "connectionId": "c", "dialect": "sqlite", "serverVersion": "3", "database": null,
                 "capabilities": {"sqlEditor": true, "gridEditing": true, "routines": true, "ddl": true,
                     "foreignKeys": true, "documents": false, "databaseSwitch": false,
-                    "throughput": false}})
+                    "throughput": false, "processes": false}})
         );
         let rate = Throughput {
             read_per_sec: 1200,
