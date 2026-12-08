@@ -1,5 +1,5 @@
 import { ChevronDown, ChevronRight, Clock, RefreshCw } from "lucide-react";
-import { type KeyboardEvent, type RefObject, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { type KeyboardEvent, type RefObject, memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toAppError } from "../../lib/errors";
 import { softDisabled } from "../../lib/softDisabled";
 import { strings } from "../../lib/strings";
@@ -15,6 +15,7 @@ import { SidebarSearch } from "../sidebar/SidebarSearch";
 import { copyText } from "../sidebar/sqlActions";
 import { type TreeApi, treeRowHeight, useTypeahead, useVirtualTree } from "../sidebar/virtualTree";
 import { keyLabel, visibleText } from "./keyLabel";
+import { keyClipboardText } from "./keyName";
 import { type TreeRow, buildKeyTree, flattenTree, rowId } from "./keyTree";
 import { useKeyScan } from "./useKeyScan";
 
@@ -56,11 +57,14 @@ export function KeySidebar({ workspace }: { workspace: Workspace }) {
   const scan = useKeyScan(id, schema);
   const expanded = useKeyBrowser((s) => (schema !== null && s.scans[id]?.schema === schema ? s.scans[id].expanded : NONE));
   const fontSize = useSettings((s) => s.settings.dataFontSize);
-  const [notice, setNotice] = useState<string | null>(null);
+  /** What a copy has to say: it failed, or the name went as its escaped form. */
+  const [notice, setNotice] = useState<{ text: string; failed: boolean } | null>(null);
   /** The open menu and the row it came from (the focus goes back to it). */
   const [menu, setMenu] = useState<{ entry: KeyEntry; anchor: MenuAnchor; row: number } | null>(null);
   const menuRef = useRef(menu);
-  menuRef.current = menu;
+  useEffect(() => {
+    menuRef.current = menu;
+  }, [menu]);
   /** The row last clicked; until another tab is shown, it wins over the active tab's key. */
   const [selected, setSelected] = useState<string | null>(null);
   const tree = useRef<TreeApi | null>(null);
@@ -68,7 +72,9 @@ export function KeySidebar({ workspace }: { workspace: Workspace }) {
   // What is typed is sent once the typing pauses: every search is a scan on the server.
   const [typed, setTyped] = useState(scan.search);
   const sendSearch = useRef(scan.setSearch);
-  sendSearch.current = scan.setSearch;
+  useEffect(() => {
+    sendSearch.current = scan.setSearch;
+  });
   useEffect(() => {
     const timer = setTimeout(() => sendSearch.current(typed), SEARCH_DELAY_MS);
     return () => clearTimeout(timer);
@@ -97,16 +103,46 @@ export function KeySidebar({ workspace }: { workspace: Workspace }) {
   const activeKey =
     activeTab?.kind === "table" && activeTab.object.schema === schema ? `k:${activeTab.object.name}` : null;
 
+  // Stable handlers: a page that only moves the count does not draw the tree again.
+  const open = useCallback(
+    (entry: KeyEntry, permanent: boolean) => {
+      if (schema !== null) openTableTab(id, { schema, name: entry.key }, { preview: !permanent });
+    },
+    [id, schema, openTableTab],
+  );
+  const toggle = useCallback(
+    (path: string, shown: boolean) => {
+      if (schema !== null) useKeyBrowser.getState().setExpanded(id, schema, path, shown);
+    },
+    [id, schema],
+  );
+  const openRow = useCallback(
+    (entry: KeyEntry, permanent: boolean) => {
+      setSelected(`k:${entry.key}`);
+      open(entry, permanent);
+    },
+    [open],
+  );
+  const menuRow = useCallback((entry: KeyEntry, anchor: MenuAnchor, row: number) => {
+    setSelected(`k:${entry.key}`);
+    setMenu({ entry, anchor, row });
+  }, []);
+
   if (schema === null) return <section aria-label={S.label} className="flex min-h-0 flex-1 flex-col" />;
 
-  const open = (entry: KeyEntry, permanent: boolean) =>
-    openTableTab(id, { schema, name: entry.key }, { preview: !permanent });
   const menuItems = (entry: KeyEntry): MenuItem[] => [
     {
       label: S.menu.copyName,
       run: () => {
+        // The name itself when it is text; else its escaped form, and a line that says so.
+        const { text, exact } = keyClipboardText(entry.key);
         setNotice(null);
-        copyText(entry.key).catch((e) => setNotice(strings.sidebar.copyFailed(toAppError(e).message)));
+        copyText(text).then(
+          () => {
+            if (!exact) setNotice({ text: S.copiedEscaped, failed: false });
+          },
+          (e) => setNotice({ text: strings.sidebar.copyFailed(toAppError(e).message), failed: true }),
+        );
       },
     },
     { label: S.menu.openNewTab, run: () => open(entry, true) },
@@ -119,10 +155,12 @@ export function KeySidebar({ workspace }: { workspace: Workspace }) {
 
   const filtered = scan.search !== "" || scan.kind !== null;
   const more = !scan.done && !scan.capped;
-  const state = scan.capped
-    ? S.capped(KEY_CAP)
-    : scan.loading
-      ? S.scanning
+  const state = scan.loading
+    ? scan.loaded === 0
+      ? S.loading
+      : S.scanning
+    : scan.capped
+      ? S.capped(KEY_CAP)
       : scan.error
         ? null
         : scan.done
@@ -174,8 +212,8 @@ export function KeySidebar({ workspace }: { workspace: Workspace }) {
         </p>
       )}
       {notice && (
-        <p role="alert" className="px-3 py-1 text-danger-text">
-          {notice}
+        <p role="alert" className={`px-3 py-1 ${notice.failed ? "text-danger-text" : "text-text-2"}`}>
+          {notice.text}
         </p>
       )}
       <KeyTree
@@ -184,20 +222,20 @@ export function KeySidebar({ workspace }: { workspace: Workspace }) {
         rowHeight={treeRowHeight(fontSize)}
         fontSize={fontSize}
         selectedKey={selected ?? activeKey}
-        onToggle={(path, shown) => useKeyBrowser.getState().setExpanded(id, schema, path, shown)}
-        onOpen={(entry, permanent) => {
-          setSelected(`k:${entry.key}`);
-          open(entry, permanent);
-        }}
-        onMenu={(entry, anchor, row) => {
-          setSelected(`k:${entry.key}`);
-          setMenu({ entry, anchor, row });
-        }}
+        onToggle={toggle}
+        onOpen={openRow}
+        onMenu={menuRow}
       />
       <div className="flex shrink-0 flex-col gap-1 border-t border-sep px-2.5 py-1.5">
-        <div role="status" className="text-xs text-text-2">
-          <p>{scan.loading && scan.loaded === 0 ? S.loading : S.loaded(scan.loaded, scan.total)}</p>
-          {state && <p>{state}</p>}
+        {/* While keys load, the count moves under the eyes but is not read out page after
+            page: the live region then only says that a scan runs, and gives the count once,
+            when the loading ends (the end of the scan, Stop, the cap, an error). */}
+        <div className="text-xs text-text-2">
+          {scan.loading && scan.loaded > 0 && <p data-key-progress="">{S.loaded(scan.loaded, scan.total)}</p>}
+          <div role="status">
+            {!scan.loading && <p>{S.loaded(scan.loaded, scan.total)}</p>}
+            {state && <p>{state}</p>}
+          </div>
         </div>
         <div className="flex items-center gap-1">
           <button
@@ -270,7 +308,16 @@ interface KeyTreeProps {
  * back to the namespace), Enter (open the key for good), Space (preview), Shift+F10 (menu),
  * and type-ahead on the names.
  */
-function KeyTree({ apiRef, rows, rowHeight, fontSize, selectedKey, onToggle, onOpen, onMenu }: KeyTreeProps) {
+const KeyTree = memo(function KeyTree({
+  apiRef,
+  rows,
+  rowHeight,
+  fontSize,
+  selectedKey,
+  onToggle,
+  onOpen,
+  onMenu,
+}: KeyTreeProps) {
   const indexOfKey = useCallback(
     (key: string) => {
       const folder = key.startsWith("f:");
@@ -365,7 +412,7 @@ function KeyTree({ apiRef, rows, rowHeight, fontSize, selectedKey, onToggle, onO
       </div>
     </div>
   );
-}
+});
 
 interface KeyRowProps extends Pick<KeyTreeProps, "onToggle" | "onOpen" | "onMenu"> {
   row: TreeRow;

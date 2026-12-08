@@ -449,7 +449,6 @@ export const strings = {
     /** A name too long to show: its start, its length and a fingerprint of the whole name. */
     longName: (head: string, chars: number, fingerprint: string) =>
       `${head}… (${chars.toLocaleString("en-US")} characters, #${fingerprint})`,
-    expires: "expires",
     /** Accessible name of a key row: name, type, and "expires" when it has a TTL. */
     keyRow: (name: string, kind: string, expires: boolean) => `${name}, ${kind}${expires ? ", expires" : ""}`,
     /** Accessible name of a namespace row: name and loaded keys under it. */
@@ -483,6 +482,8 @@ export const strings = {
       copyName: "Copy Key Name",
       openNewTab: "Open in New Tab",
     },
+    /** After Copy Key Name on a name that is not text (bytes that are not UTF-8, a NUL). */
+    copiedEscaped: "Copied in its escaped form (\\xHH): this name is not plain text",
   },
   /** The column of open connections (workspaces) on the far left. */
   connectionsColumn: {

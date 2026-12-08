@@ -1,6 +1,6 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { beforeEach, expect, test, vi } from "vitest";
+import { beforeEach, expect, onTestFinished, test, vi } from "vitest";
 import * as ipc from "../../lib/ipc";
 import { strings } from "../../lib/strings";
 import type { ConnectionConfig, KeyEntry, KeyScan, KeyScanPage } from "../../lib/types";
@@ -13,9 +13,14 @@ import { inUnfocusedPane } from "../workspace/focusActiveTab";
 import { PANE_ATTR } from "../workspace/tabDom";
 import { KeySidebar, SEARCH_DELAY_MS } from "./KeySidebar";
 import { LABEL_MAX } from "./keyLabel";
-import { MAX_TREE_DEPTH } from "./keyTree";
+import { MAX_TREE_DEPTH, buildKeyTree } from "./keyTree";
 
 vi.mock("../../lib/ipc");
+// The real tree builder, counted (how often a Load all rebuilds the tree).
+vi.mock("./keyTree", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./keyTree")>();
+  return { ...actual, buildKeyTree: vi.fn(actual.buildKeyTree) };
+});
 
 const S = strings.keySidebar;
 
@@ -258,10 +263,13 @@ test("loading and counts are said in a status region; Load more, Load all and St
   await waitFor(() => expect(status()).toHaveTextContent(S.loaded(2, 1234)));
   expect(ipc.keysScan).toHaveBeenCalledTimes(2);
 
-  // Load all goes on page after page; Stop ends it and drops the page in flight.
+  // Load all goes on page after page: the region says a scan runs, the count is shown
+  // beside it, not in it. Stop ends it and drops the page in flight.
   await userEvent.click(button(S.loadAll));
   await waitFor(() => expect(ipc.keysScan).toHaveBeenCalledTimes(3));
-  expect(status()).toHaveTextContent(S.scanning);
+  expect(status().textContent).toBe(S.scanning);
+  expect(screen.getByText(S.loaded(2, 1234))).not.toBe(status());
+  expect(status()).not.toContainElement(screen.getByText(S.loaded(2, 1234)));
   expect(button(S.loadAll)).toHaveAttribute("aria-disabled", "true");
   await userEvent.click(button(S.stop));
   expect(status()).not.toHaveTextContent(S.scanning);
@@ -275,6 +283,90 @@ test("loading and counts are said in a status region; Load more, Load all and St
   expect(status()).toHaveTextContent(S.loaded(3, 1234));
   expect(button(S.loadMore)).toHaveAttribute("aria-disabled", "true");
 });
+
+/**
+ * A scan of `pages` pages of `size` keys each (the last one ends it), every page a turn
+ * later. `tick`: called when a page is asked for (a test moves its clock there). `served`
+ * counts the pages given back.
+ */
+function mockPages(pages: number, size: number, tick: () => void = () => {}) {
+  const progress = { asked: 0, served: 0 };
+  vi.mocked(ipc.keysScan).mockImplementation(async () => {
+    const at = progress.asked++;
+    tick();
+    await new Promise((r) => setTimeout(r, 0));
+    progress.served++;
+    return page(
+      Array.from({ length: size }, (_, i) => `ns${(at * size + i) % 50}:key${at * size + i}`),
+      at + 1 >= pages ? "0" : String(at + 1),
+    );
+  });
+  return progress;
+}
+/** Long scans on a busy machine: these tests wait on the pages, not on the clock. */
+const SLOW = { timeout: 50_000 };
+
+test(
+  "load_all_rebuilds_the_tree_a_few_times: 100 pages, not 100 trees",
+  async () => {
+    // A scan of 4 seconds on the test's own clock: 40 ms a page.
+    let clock = 1_000_000;
+    const now = vi.spyOn(Date, "now").mockImplementation(() => clock);
+    onTestFinished(() => now.mockRestore());
+    const progress = mockPages(100, 100, () => {
+      clock += 40;
+    });
+    render(<Harness />);
+    await waitFor(() => expect(status()).toHaveTextContent(S.loaded(100, 1234)));
+    vi.mocked(buildKeyTree).mockClear();
+    await userEvent.click(button(S.loadAll));
+    await waitFor(() => expect(progress.served).toBe(100), SLOW);
+    await waitFor(() => expect(status()).toHaveTextContent(S.scanDone));
+    expect(ipc.keysScan).toHaveBeenCalledTimes(100);
+    expect(status()).toHaveTextContent("10,000 of 1,234 keys loaded");
+    // One tree per refresh (every half second at most: 7 in those 4 seconds) and one at the
+    // end. The number of trees follows the time the scan takes, not its pages.
+    const builds = vi.mocked(buildKeyTree).mock.calls;
+    expect(builds.length).toBeGreaterThanOrEqual(2);
+    expect(builds.length).toBeLessThanOrEqual(10);
+    expect(builds[builds.length - 1][0]).toHaveLength(10_000);
+    // Each tree was built from more keys than the one before: a page between two refreshes
+    // gave the tree nothing to do.
+    const sizes = builds.map(([keys]) => keys.length);
+    expect([...sizes].sort((a, b) => a - b)).toEqual(sizes);
+    expect(new Set(sizes).size).toBe(sizes.length);
+    // Everything loaded is in the tree at the end.
+    expect(item(/^ns0, 200 keys$/)).toBeInTheDocument();
+  },
+  60_000,
+);
+
+test(
+  "the_status_region_is_quiet_during_load_all: a scan runs, then the count, once",
+  async () => {
+    const progress = mockPages(20, 50);
+    render(<Harness />);
+    await waitFor(() => expect(status()).toHaveTextContent(S.loaded(50, 1234)));
+    const said: string[] = [status().textContent ?? ""];
+    const observer = new MutationObserver(() => {
+      const text = status().textContent ?? "";
+      if (text !== said[said.length - 1]) said.push(text);
+    });
+    observer.observe(status(), { childList: true, subtree: true, characterData: true });
+    await userEvent.click(button(S.loadAll));
+    // The count moves on screen while the scan runs, outside the region.
+    await waitFor(() => expect(progress.served).toBeGreaterThanOrEqual(5), SLOW);
+    await waitFor(() => expect(screen.getByText(/^(?!50 )[\d,]+ of 1,234 keys loaded$/)).toBeInTheDocument());
+    if (progress.served < 20) expect(status().textContent).toBe(S.scanning);
+    await waitFor(() => expect(progress.served).toBe(20), SLOW);
+    await waitFor(() => expect(status()).toHaveTextContent(S.scanDone));
+    observer.disconnect();
+    expect(ipc.keysScan).toHaveBeenCalledTimes(20);
+    // Two changes for 19 pages: "Scanning…", then the count with the end of the scan.
+    expect(said.slice(1)).toEqual([S.scanning, `${S.loaded(1000, 1234)}${S.scanDone}`]);
+  },
+  60_000,
+);
 
 test("Refresh, and the toolbar's Reload, scan again from zero", async () => {
   render(<Harness />);
@@ -307,28 +399,44 @@ test("empty and failed scans say so", async () => {
   expect(await screen.findByRole("alert")).toHaveTextContent(S.scanFailed("the connection was lost"));
 });
 
-test("copy_key_name: the menu of a key, and the exact name of the data on the clipboard", async () => {
+test("copy_key_name: the menu of a key; the name itself on the clipboard, its escaped form when it is not text", async () => {
   const writeText = vi.fn().mockResolvedValue(undefined);
   Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
-  // A binary key, and one with a zero-width space the label spells out.
+  // The key a\b travels as a\\b; one with a line break and a zero-width space; a binary one.
+  const backslash = "a\\\\b";
+  const hidden = "pay\u200bload\\x0a";
   const binary = "bin\\x00\\xff:a\\\\b";
-  const hidden = "pay​load";
   useConnections.setState({ items: [connection("")] });
-  vi.mocked(ipc.keysScan).mockResolvedValue(page([binary, hidden]));
+  vi.mocked(ipc.keysScan).mockResolvedValue(page([backslash, hidden, binary]));
   render(<Harness />);
-  fireEvent.contextMenu(await findItem(`${binary}, string`));
+  const copy = async (row: HTMLElement) => {
+    fireEvent.contextMenu(row);
+    await userEvent.click(await screen.findByRole("menuitem", { name: S.menu.copyName }));
+  };
+  fireEvent.contextMenu(await findItem(`${backslash}, string`));
   const menu = await screen.findByRole("menu", { name: S.menuLabel });
   expect(within(menu).getAllByRole("menuitem").map((i) => i.textContent)).toEqual([S.menu.copyName, S.menu.openNewTab]);
   await userEvent.click(within(menu).getByRole("menuitem", { name: S.menu.copyName }));
+  // The name, not its escaped form.
+  expect(writeText).toHaveBeenLastCalledWith("a\\b");
+  expect(screen.queryByRole("alert")).toBeNull();
+
+  // The tree spells out what cannot be seen; the clipboard gets the characters themselves.
+  const row = item("pay\\xe2\\x80\\x8bload\\x0a, string");
+  expect(row).toHaveTextContent("pay\\xe2\\x80\\x8bload\\x0a");
+  await copy(row);
+  expect(writeText).toHaveBeenLastCalledWith("pay\u200bload\n");
+  expect(screen.queryByRole("alert")).toBeNull();
+
+  // Bytes that are not text cannot go on a text clipboard: the escaped form, and a line that says so.
+  await copy(item(`${binary}, string`));
   expect(writeText).toHaveBeenLastCalledWith(binary);
+  expect(await screen.findByRole("alert")).toHaveTextContent(S.copiedEscaped);
+  // The next copy clears it.
+  await copy(row);
+  expect(screen.queryByRole("alert")).toBeNull();
 
-  const row = item("pay\\xe2\\x80\\x8bload, string");
-  expect(row).toHaveTextContent("pay\\xe2\\x80\\x8bload");
-  fireEvent.contextMenu(row);
-  await userEvent.click(await screen.findByRole("menuitem", { name: S.menu.copyName }));
-  expect(writeText).toHaveBeenLastCalledWith(hidden);
-
-  // Open in New Tab: a permanent tab of that exact key.
+  // Open in New Tab: a permanent tab of that exact key (the wire form, not the copied text).
   fireEvent.contextMenu(row);
   await userEvent.click(await screen.findByRole("menuitem", { name: S.menu.openNewTab }));
   expect(ws().tabs).toHaveLength(1);
@@ -336,8 +444,7 @@ test("copy_key_name: the menu of a key, and the exact name of the data on the cl
 
   // A refused clipboard is reported.
   writeText.mockRejectedValueOnce(new Error("denied"));
-  fireEvent.contextMenu(row);
-  await userEvent.click(await screen.findByRole("menuitem", { name: S.menu.copyName }));
+  await copy(row);
   expect(await screen.findByRole("alert")).toHaveTextContent(strings.sidebar.copyFailed("denied"));
 });
 
