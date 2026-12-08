@@ -124,6 +124,69 @@ fn history_search_and_order() {
 }
 
 #[test]
+fn history_limit_zero_lists_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open_store(&dir);
+    history::record(&store, entry("c1", "select * from orders", 10)).unwrap();
+    history::record(&store, entry("c1", "select * from orders o", 20)).unwrap();
+    assert!(history::list(&store, "c1", None, 0).unwrap().is_empty());
+    assert!(
+        history::list(&store, "c1", Some("orders"), 0)
+            .unwrap()
+            .is_empty(),
+        "a search must not return one entry past a zero limit"
+    );
+}
+
+#[test]
+fn history_record_many_only_existing_skips_a_deleted_connection() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open_store(&dir);
+    let mut kept = ConnectionConfig {
+        id: "kept".into(),
+        name: "kept".into(),
+        color: "#888".into(),
+        env_tag: EnvTag::Local,
+        kind: DriverKind::Sqlite,
+        host: "localhost".into(),
+        port: 0,
+        user: String::new(),
+        database: None,
+        sqlite_path: Some("/tmp/kept.db".into()),
+        password_mode: PasswordMode::None,
+        group: None,
+        ssl: SslConfig::default(),
+        ssh: None,
+        safe_mode: None,
+        mongo: None,
+    };
+    store.upsert(&kept).unwrap();
+    kept.id = "gone".into();
+    store.upsert(&kept).unwrap();
+    store.delete("gone").unwrap();
+
+    // A batch that finishes after its connection was deleted: the deleted one's
+    // entries are skipped, the others are written, in the same call.
+    history::record_many(
+        &store,
+        vec![
+            entry("gone", "select 1", 10),
+            entry("kept", "select 2", 20),
+            entry("gone", "select 3", 30),
+        ],
+        true,
+    )
+    .unwrap();
+    assert!(history::list(&store, "gone", None, 10).unwrap().is_empty());
+    let kept = history::list(&store, "kept", None, 10).unwrap();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].sql, "select 2");
+    // Without the flag (single `record`), nothing is checked.
+    history::record_many(&store, vec![entry("gone", "select 4", 40)], false).unwrap();
+    assert_eq!(history::list(&store, "gone", None, 10).unwrap().len(), 1);
+}
+
+#[test]
 fn history_delete_removes_one_entry_of_its_connection() {
     let dir = tempfile::tempdir().unwrap();
     let store = open_store(&dir);
