@@ -10,9 +10,12 @@
 //! while `execute` is in flight. Cancellation opens a NEW connection with the same
 //! parameters (no database: the session's may have been dropped) and runs
 //! `KILL QUERY <connection id>`; the password is kept in memory only, inside the
-//! canceller, and never logged. That KILL hits whatever runs on the connection, so it is
-//! not sent when the targeted statement returned while the cancel connection was opening;
-//! once sent, the session waits (bounded) for its outcome before running anything else.
+//! canceller, and never logged. That KILL hits whatever runs on the connection, so a
+//! statement must not end while one is on its way: each KILL attempt counts itself in
+//! flight BEFORE checking that its statement is still running (otherwise it sends
+//! nothing), and every statement (`execute`, `query`, `apply`), once it stopped running,
+//! waits until no attempt is in flight (bounded by `KILL_SETTLE_TIMEOUT`) before the
+//! session runs anything else. Re-sent cancels are covered too: each attempt counts.
 //! MariaDB's `KILL QUERY ID` is not used: it needs the running query's id, read through
 //! the same race.
 //!
@@ -79,7 +82,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -110,8 +113,8 @@ use crate::value::{
 };
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-/// How long a statement that returned while its cancel was in flight waits for the
-/// `KILL QUERY` outcome (see [`MyCanceller::delivered`]).
+/// How long a statement that returned while a `KILL QUERY` was in flight waits for it
+/// (see [`MyCanceller::delivered`]).
 const KILL_SETTLE_TIMEOUT: Duration = Duration::from_secs(5);
 const BINARY_CHARSET: u16 = 63;
 const HIDDEN_SCHEMAS: [&str; 4] = ["mysql", "information_schema", "performance_schema", "sys"];
@@ -187,36 +190,50 @@ struct MyCanceller {
     /// interrupted statement may return normally before `cancelled_seq` is stored, and
     /// `apply` must still roll back.
     requested_seq: AtomicU64,
-    /// Sequence whose last cancel attempt finished (KILL delivered or failed).
-    settled_seq: AtomicU64,
-    settled: tokio::sync::Notify,
+    /// KILL attempts that may still reach the server (see [`KillInFlight`]).
+    kills_in_flight: AtomicUsize,
+    /// Notified each time an attempt stops being in flight.
+    kill_done: tokio::sync::Notify,
+}
+
+/// One KILL attempt counted in [`MyCanceller::kills_in_flight`]; dropping it (attempt
+/// finished, skipped, failed, or its future dropped) uncounts it and wakes the waiters.
+struct KillInFlight<'a>(&'a MyCanceller);
+
+impl<'a> KillInFlight<'a> {
+    fn new(c: &'a MyCanceller) -> Self {
+        c.kills_in_flight.fetch_add(1, Ordering::SeqCst);
+        KillInFlight(c)
+    }
+}
+
+impl Drop for KillInFlight<'_> {
+    fn drop(&mut self) {
+        self.0.kills_in_flight.fetch_sub(1, Ordering::SeqCst);
+        self.0.kill_done.notify_waiters();
+    }
 }
 
 impl MyCanceller {
-    fn settle(&self, seq: u64) {
-        self.settled_seq.store(seq, Ordering::SeqCst);
-        self.settled.notify_waiters();
-    }
-
-    /// Whether a `KILL QUERY` was delivered for statement `seq`. The server may send the
-    /// interrupted statement's result before the KILL's own reply reaches the canceller:
-    /// when a cancel was requested for `seq`, its outcome is awaited (bounded) first.
+    /// Called by the session once statement `seq` stopped running (`running` already
+    /// false), before it runs anything else: waits (bounded) until no KILL attempt is in
+    /// flight, since one would hit the next statement, then tells whether a `KILL QUERY`
+    /// was delivered for `seq`. The server may send an interrupted statement's result
+    /// before the KILL's own reply reaches the canceller, hence the wait first.
     async fn delivered(&self, seq: u64) -> bool {
-        if self.requested_seq.load(Ordering::SeqCst) == seq {
-            let settled = async {
-                loop {
-                    let notified = self.settled.notified();
-                    tokio::pin!(notified);
-                    // Registered before the check, so a settle in between is not missed.
-                    notified.as_mut().enable();
-                    if self.settled_seq.load(Ordering::SeqCst) >= seq {
-                        break;
-                    }
-                    notified.await;
+        let idle = async {
+            loop {
+                let notified = self.kill_done.notified();
+                tokio::pin!(notified);
+                // Registered before the check, so a drop in between is not missed.
+                notified.as_mut().enable();
+                if self.kills_in_flight.load(Ordering::SeqCst) == 0 {
+                    break;
                 }
-            };
-            let _ = tokio::time::timeout(KILL_SETTLE_TIMEOUT, settled).await;
-        }
+                notified.await;
+            }
+        };
+        let _ = tokio::time::timeout(KILL_SETTLE_TIMEOUT, idle).await;
         self.cancelled_seq.load(Ordering::SeqCst) == seq
     }
 }
@@ -229,19 +246,15 @@ impl Canceller for MyCanceller {
         }
         let target = self.seq.load(Ordering::SeqCst);
         self.requested_seq.store(target, Ordering::SeqCst);
-        let mut conn = match open_conn(&self.opts, self.route.as_ref()).await {
-            Ok(c) => c,
-            Err(e) => {
-                self.settle(target);
-                return Err(e);
-            }
-        };
-        // `KILL QUERY` targets the connection, not the statement: if the statement returned
-        // while this connection was opening (slow network, TLS, tunnel), the KILL would hit
-        // whatever the session runs next. A statement still running now waits for the
-        // KILL's outcome before the session moves on (`delivered`: `requested_seq` is set).
+        let mut conn = open_conn(&self.opts, self.route.as_ref()).await?;
+        // `KILL QUERY` targets the connection, not the statement. Counted in flight BEFORE
+        // the check (all SeqCst): either the check sees the statement ended (it returned
+        // while this connection was opening, or a later one runs) and nothing is sent, or
+        // the session, which clears `running` before waiting, sees this attempt and waits
+        // for it (`delivered`).
+        let in_flight = KillInFlight::new(self);
         if !self.running.load(Ordering::SeqCst) || self.seq.load(Ordering::SeqCst) != target {
-            self.settle(target);
+            drop(in_flight);
             let _ = conn.disconnect().await;
             return Ok(());
         }
@@ -250,11 +263,11 @@ impl Canceller for MyCanceller {
             .await
             .map_err(|e| map_err(&e, false));
         // Recorded only once the KILL was delivered, tagged with the statement it targeted,
-        // and settled before the disconnect: the statement may be waiting for it.
+        // and uncounted before the disconnect: the statement may be waiting for it.
         if res.is_ok() {
             self.cancelled_seq.store(target, Ordering::SeqCst);
         }
-        self.settle(target);
+        drop(in_flight);
         let _ = conn.disconnect().await;
         res
     }
@@ -514,8 +527,8 @@ pub async fn connect_mysql(p: &ConnectParams) -> AppResult<Arc<dyn Session>> {
             seq: AtomicU64::new(0),
             cancelled_seq: AtomicU64::new(0),
             requested_seq: AtomicU64::new(0),
-            settled_seq: AtomicU64::new(0),
-            settled: tokio::sync::Notify::new(),
+            kills_in_flight: AtomicUsize::new(0),
+            kill_done: tokio::sync::Notify::new(),
         }),
         version,
     }))
@@ -1559,8 +1572,9 @@ fn first_word(sql: &str) -> String {
 }
 
 /// Applies the result of a re-read of the session modes to the session state. A failed
-/// re-read leaves the state unknown (fail closed); only a lost link is returned, for the
-/// caller to report.
+/// re-read leaves the state unknown (fail closed); only a lost link is returned, and the
+/// caller marks the session lost (after a statement, `run_bound` still returns that
+/// statement's own outcome; the pre-statement retry reports the loss).
 fn absorb_reread(
     inner: &mut Inner,
     reread: Result<(Modes, Option<String>), AppError>,
@@ -1696,7 +1710,7 @@ impl MySession {
             Self::run_prepared(conn, &mut inner.json_cache, self.mariadb, sql, params, full).await
         };
         self.canceller.running.store(false, Ordering::SeqCst);
-        // Settled before the re-read below: a KILL still in flight would otherwise hit it.
+        // Before the re-read below: a KILL still in flight would otherwise hit it.
         let was_cancelled = self.canceller.delivered(my_seq).await;
         // After EVERY statement, success or error: a prepared, comment-wrapped or
         // dynamically built statement can change sql_mode or the client charset without
@@ -2493,6 +2507,9 @@ impl Session for MySession {
             .apply_on(conn, &mut inner.json_cache, stmts, expect_one, my_seq)
             .await;
         self.canceller.running.store(false, Ordering::SeqCst);
+        // Still under the lock: a KILL in flight would hit the session's next statement. A
+        // cancel requested for this call already rolled it back (see `apply_tx`).
+        self.canceller.delivered(my_seq).await;
         if let Err(e) = &out {
             self.note_loss(e);
         }
