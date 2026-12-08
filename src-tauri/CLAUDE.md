@@ -21,7 +21,9 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
 - `store.rs` — `ConnectionStore`: local SQLite `app.db` (connections without secrets).
 - `safety.rs` — safe mode: statement classification (read / write, strict and fail-safe),
   effective mode per connection (prod defaults to confirm writes), which statements of a
-  batch need a confirmation.
+  batch need a confirmation. `safety/side_effects.rs`: the built-in functions that make a
+  query a write (`pg_terminate_backend`, `nextval`, `GET_LOCK`…), per dialect, with the
+  rule for listing one; user-defined functions are not known and stay reads.
 - `settings.rs` — user settings in `<app_data_dir>/settings.json` (versioned, written
   atomically and owner-only, read field by field, values clamped, unsafe editor font
   family reset to "", keymap entries with an unknown action id or an invalid shortcut
