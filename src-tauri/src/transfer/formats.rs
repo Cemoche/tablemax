@@ -319,7 +319,7 @@ impl CsvEncoder {
             s.bytes()
                 .any(|b| b == d || b == b'"' || b == b'\r' || b == b'\n')
         } else {
-            s.contains(|c| c == delimiter || c == '"' || c == '\r' || c == '\n')
+            s.contains([delimiter, '"', '\r', '\n'])
         }
     }
 
