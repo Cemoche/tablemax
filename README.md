@@ -4,12 +4,71 @@ A free, fast desktop database client. Tauri 2 + React + TypeScript + Rust.
 
 **New here? Take the 10-minute tour: [docs/DEMO.md](docs/DEMO.md).**
 
-## Download (Linux)
+## Download
 
-Ready-made packages are on the **[Releases page](https://github.com/Cemoche/tablemax/releases)**
-(Linux x86_64 only for now; Windows and macOS are planned: [#21](https://github.com/Cemoche/tablemax/issues/21), [#20](https://github.com/Cemoche/tablemax/issues/20)). They are built on
-Ubuntu 22.04 by `.github/workflows/release.yml`, so they run on **Ubuntu 22.04, Debian 12
-and newer** (glibc 2.35), and each release is smoke-tested on Ubuntu 24.04.
+Ready-made packages are on the **[Releases page](https://github.com/Cemoche/tablemax/releases)**,
+built and smoke-tested by `.github/workflows/release.yml`:
+
+| System | File |
+|---|---|
+| [Windows](#windows) 10 (version 1809 or later) and 11, x64 | `TableMax_<version>_x64-setup.exe` (releases after 0.1.0) |
+| [Linux](#linux) x86_64: Ubuntu 22.04, Debian 12 and newer | `TableMax_<version>_amd64.deb` |
+| [Linux](#linux) x86_64: other distributions | `TableMax_<version>_amd64.AppImage` |
+| macOS | not available yet ([#20](https://github.com/Cemoche/tablemax/issues/20)) |
+
+Each release also has `SHA256SUMS`, the SHA-256 of every package, to check a download.
+
+### Windows
+
+`TableMax_<version>_x64-setup.exe` installs TableMax **for your user only**, in
+`%LOCALAPPDATA%\TableMax`, with a Start menu shortcut: it needs no administrator rights.
+Windows 11 and an up-to-date Windows 10 already have the WebView2 runtime the app needs;
+when it is missing, the installer downloads Microsoft's WebView2 installer and runs it.
+
+**The installer is not signed.** TableMax has no code-signing certificate, so Windows cannot
+tell who made the file, and warns about it. Do not click through on trust: check the file
+first, then pass the warnings.
+
+1. Download the installer and `SHA256SUMS` from the same release. The browser may say that
+   the file "isn't commonly downloaded": choose **Keep**.
+2. Check the download. In PowerShell, in the folder of the two files (`cd $HOME\Downloads`):
+
+   ```powershell
+   $expected = (Select-String -Path SHA256SUMS -Pattern '_x64-setup\.exe$').Line.Split(' ')[0]
+   (Get-FileHash TableMax_<version>_x64-setup.exe -Algorithm SHA256).Hash -eq $expected
+   ```
+
+   It must print `True`. `False` or an error: delete the file and download it again, from
+   the Releases page only. `True` means that the file is the one published on that page,
+   complete and unchanged; it is not a signature and does not say who built it.
+3. Run the installer. SmartScreen shows "Windows protected your PC": choose **More info**,
+   then **Run anyway**.
+
+Where things are:
+
+- App data (connections, `settings.json`, the app's `known_hosts`, saved queries):
+  `%APPDATA%\io.github.cemoche.tablemax\`. The WebView2 profile (cache) is in
+  `%LOCALAPPDATA%\io.github.cemoche.tablemax\`.
+- Saved passwords: the Windows Credential Manager (Control Panel → Credential Manager →
+  Windows Credentials → Generic Credentials), one entry per password, named
+  `<connection id>:<kind>.dev.tablemax.app`. Deleting a connection in TableMax deletes its
+  passwords.
+
+Uninstall from Settings → Apps → Installed apps ("Apps & features" on Windows 10) →
+TableMax → Uninstall. What stays behind:
+
+- **Your data stays**, so that a reinstall finds your connections: the release smoke test
+  checks that `app.db` is still there after an uninstall. To remove it too, tick "Delete the
+  application data" in the uninstaller (it deletes the two `io.github.cemoche.tablemax`
+  folders above), or delete them by hand.
+- **Saved passwords stay** in the Credential Manager, whatever you tick: delete the
+  connections in TableMax before uninstalling, or remove the entries ending in
+  `.dev.tablemax.app` by hand in the Credential Manager.
+
+### Linux
+
+The Linux packages are built on Ubuntu 22.04, so they run on **Ubuntu 22.04, Debian 12 and
+newer** (glibc 2.35), and each release is smoke-tested on Ubuntu 24.04.
 
 - **Ubuntu / Debian — `.deb`** (`TableMax_<version>_amd64.deb`, Debian package name
   `table-max`): `sudo apt install ./TableMax_<version>_amd64.deb`. apt pulls in WebKitGTK
@@ -60,12 +119,21 @@ the version from the commits since the last tag, and asks before pushing the tag
    through a normal issue and PR (that PR also runs the Release build and smoke tests).
 2. Once it is merged: `git tag -a v<version> origin/main -m "TableMax <version>" && git push origin v<version>`
    (`v<version>-beta.1` and the like make a prerelease).
-3. The Release workflow checks that the tag matches the three versions, builds, smoke-tests
-   and publishes the GitHub Release with both packages, `SHA256SUMS` and generated notes.
+3. The Release workflow checks that the tag matches the three versions, builds on Ubuntu
+   22.04 and on Windows, smoke-tests the packages (Ubuntu 24.04; the installer on Windows
+   Server 2022 and 2025: install, start, close, uninstall) and, when every smoke test passed,
+   publishes the GitHub Release with the `.deb`, the AppImage, the Windows installer,
+   `SHA256SUMS` (the three of them) and generated notes. It takes about 20 minutes.
    A failed run publishes nothing: fix, delete the tag, tag again. Then check the published
-   files: `gh release download v<version>` and `sha256sum -c SHA256SUMS`.
+   files: `gh release download v<version>` and `sha256sum -c SHA256SUMS` (three `OK` lines).
 
-Runtime notes: saving passwords in the keyring needs a Secret Service provider
+The Windows installer is published **unsigned**: there is no code-signing certificate, the
+workflow uses no secret besides its job token, and no update signature or update manifest
+is made yet. The release notes say so and give the SmartScreen steps and the checksum check
+of [Download › Windows](#windows); read them on the published release.
+
+Runtime notes (Linux; for Windows see [Download › Windows](#windows)): saving passwords in
+the keyring needs a Secret Service provider
 (GNOME Keyring or KWallet, present on standard desktops); without one, choose "Ask each
 time" for passwords. App data (connections, `settings.json`, the app's `known_hosts`, saved
 queries) lives in `~/.local/share/io.github.cemoche.tablemax/` (the app identifier). Builds
@@ -156,6 +224,24 @@ asked at each connect), never in `app.db`.
   bottom: **+** (new SQL tab), **⌄** (New SQL query, Refresh) and the schema picker.
 - **Tabs**: capsules sharing the bar, back / forward arrows (`Alt+←` / `Alt+→`), the list of
   all tabs (**⌄**). Right-click a tab for New tab / Close / Close others / Rename… (`F2`).
+- **Split view**: a workspace can show two panes, side by side or stacked, each with its own tab
+  bar (two panes at most, both on the same connection). Split with the button at the right end
+  of the tab bar, `Ctrl+Shift+D`, a tab's right-click menu (**Split Right**), or the palette
+  (**Split Pane Right** / **Split Pane Down**); the same button, shortcut or **Close Split Pane**
+  ends it, and no tab is closed when it ends. A new split opens a new SQL tab in the new pane
+  (an empty pane when the connection has no SQL editor). **Move to Other Pane** (tab menu) or
+  **Move Tab to Other Pane** (palette) sends a tab across; **Focus Other Pane** (`F6` /
+  `Shift+F6`, also in the palette) moves the focus. The focused pane has a filled tab capsule,
+  the other an outlined one; clicking in a pane focuses it. Shortcuts and the toolbar
+  (Discard, Preview, Commit, `Ctrl+S`, `Ctrl+I`…) act on the focused pane's tab only. Opening a
+  table from the sidebar or the palette uses the focused pane (or focuses the pane that has it
+  open already); each pane has its own preview tab. Drag the separator (or focus it and use the
+  arrow keys, `Home` / `End`; double-click for 50 / 50): each pane keeps a minimum size. Pending
+  changes, running queries and unsaved text survive splitting, moving and closing the split.
+  The layout (direction, share, focused pane, the tab shown in each pane, the pane of each tab)
+  is saved in the session and comes back at the next start; a version without split view opens
+  the same session with all tabs in one pane. Not supported yet: dragging tabs between panes,
+  more than two panes, panes of different connections (see the windowing spec).
 - **Open anything** (`Ctrl+P`): tables, views, tabs and connections; type `>` first for
   the actions (each with its shortcut).
 
@@ -304,6 +390,37 @@ last bullet).
   session's client character set is `big5`, `cp932`, `gb18030`, `gbk` or `sjis` (run
   `SET NAMES utf8mb4` to go back).
 
+## Safe mode
+
+Each connection has a safe mode, set in its form or from the toolbar: **Off**, **Confirm
+writes** or **Confirm all queries**. A connection tagged `prod` uses **Confirm writes**
+unless you choose another one. The statements that need a confirmation are shown in a
+dialog and nothing of the batch is sent until you confirm; grid commits go through the same
+dialog.
+
+With **Confirm writes**, a statement runs without asking only when TableMax is sure that it
+reads: `SELECT`, `WITH`, `VALUES`, `SHOW`, and `EXPLAIN` without `ANALYZE`. Everything else
+asks, and so does a query that:
+
+- writes or locks anyway (`SELECT … INTO`, `SELECT … FOR UPDATE`, a `WITH` holding an
+  `UPDATE`);
+- calls a built-in function known to act on the server or on other sessions:
+  `pg_terminate_backend`, `pg_cancel_backend`, `nextval`, `setval`, `set_config`, advisory
+  locks, large object writers, `dblink`…; MySQL / MariaDB `GET_LOCK` and MariaDB sequences;
+  SQLite `load_extension`;
+- TableMax cannot read with certainty.
+
+**Known limit: your own functions are not recognised.** TableMax knows built-in functions
+by name; it cannot know what other code does. A `SELECT` that calls a user-defined
+function, reads a view built on one, or calls a function of an extension that is not in its
+list (pg_cron `cron.schedule`, PostGIS `DropGeometryTable`, TimescaleDB, pg_net…) is taken
+for a read and runs without a confirmation. Only **Confirm all queries** covers these.
+Functions that only read a server file (`pg_read_file`, `LOAD_FILE`) or wait (`pg_sleep`,
+`SLEEP`) are reads too.
+
+The other way round, a name can ask for a confirmation it does not need: in PostgreSQL
+`x.f` calls `f(x)`, so a column named like one of these functions (`t.setval`) asks.
+
 ## Settings and keyboard shortcuts
 
 **Settings** (`Ctrl+,`, or the button at the bottom of the open connections column) has
@@ -401,6 +518,8 @@ Fedora/RHEL hosts work as is.
 
 `scripts/test-dbs.sh up|down|env` manages PostgreSQL 16 (port 54321), MySQL 8.4 (33061),
 MariaDB 11.4 (33062), MongoDB 7.0 (27117; users `root` and `reader`, read only on
+`tablemax_test`), ClickHouse 25.8 (HTTP on 18123, HTTPS on 18443 with the test
+certificate; users `tablemax` and `reader`, `readonly = 1` with `SELECT` on
 `tablemax_test`) and a test sshd (2222, user `tunnel`) via `docker-compose.test.yml`
 (project `tablemax-test`). `up` first runs `scripts/test-secrets.sh`, which generates the
 throwaway TLS certificates and SSH keys into `.test-secrets/` (gitignored; existing keys
@@ -410,17 +529,30 @@ The test sshd host keys (Ed25519 and ECDSA) are generated once in `.test-secrets
 so their fingerprints survive image rebuilds. `pnpm demo:db` seeds a demo database and
 registers demo connections.
 
+SQL Server 2022 is part of the stack on demand only: it needs about 2 GB of RAM and its
+image (2 GB on disk) exists for amd64 only. `TABLEMAX_TEST_SQLSERVER=1 pnpm test:rust` (or
+`TABLEMAX_TEST_SQLSERVER=1 scripts/test-dbs.sh up`, then the same variable for `env`) starts
+the `mssql` service on port 14331 and seeds it from `tests/docker/mssql-init.sql`: databases
+`tablemax_test` and `tablemax_other`, logins `sa` and `reader` (read only on
+`tablemax_test`), both with the fake test password `Tablemax-test-1`. Without the variable
+the container is not started and the SQL Server tests skip (`cargo test -- --nocapture`
+shows the message). The image is Microsoft's Developer edition, free for development and
+tests only; starting it accepts its licence terms (`ACCEPT_EULA=Y` in
+`docker-compose.test.yml`). `scripts/test-dbs.sh down` stops it with the rest.
+
 ### Two worktrees side by side
 
 Each checkout has its own `.test-secrets/`. To run the tests of two worktrees at the same
 time, give the second one its own compose project and host ports (the defaults are
-`tablemax-test`, 54321, 33061, 33062, 2222 and 27117), and keep them set for every
-command:
+`tablemax-test`, 54321, 33061, 33062, 2222 and 27117, then 18123 and 18443 for
+ClickHouse; plus `TABLEMAX_TEST_MSSQL_PORT`, default 14331, when both run SQL Server), and
+keep them set for every command:
 
 ```bash
 export TABLEMAX_TEST_PROJECT=tablemax-test-b TABLEMAX_TEST_PG_PORT=55321 \
   TABLEMAX_TEST_MYSQL_PORT=34061 TABLEMAX_TEST_MARIADB_PORT=34062 TABLEMAX_TEST_SSH_PORT=3222 \
-  TABLEMAX_TEST_MONGO_PORT=27217
+  TABLEMAX_TEST_MONGO_PORT=27217 \
+  TABLEMAX_TEST_CLICKHOUSE_PORT=19123 TABLEMAX_TEST_CLICKHOUSE_TLS_PORT=19443
 pnpm test:rust               # `env` then exports URLs with these ports
 scripts/test-dbs.sh down     # stops this project only
 ```

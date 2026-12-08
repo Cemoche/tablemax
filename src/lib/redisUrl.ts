@@ -45,9 +45,9 @@ export function redisDbIndex(text: string): number | null {
 }
 
 /**
- * Whether `host` can be a Redis host at all: no "@", "/" nor white space. A URL written
- * in a host field (`redis://user:password@host`, `:password@host`) fails it, so that it is
- * never saved, shown or copied as a host.
+ * Whether `host` can be a Redis host at all: no "@", "/" nor white space (the rule of the
+ * form's `hostProblem`). A URL written in a host field (`redis://user:password@host`,
+ * `:password@host`) fails it, so that `toRedisUrl` never writes it.
  */
 export const isRedisHost = (host: string): boolean => !/[@/\s]/.test(host);
 
@@ -176,6 +176,7 @@ export function toRedisUrl(cfg: ConnectionConfig): string {
   if (tls && mode !== "verifyFull") params.push(`sslmode=${TO_SSLMODE[mode]}`);
   params.push(...sshQuery(cfg.ssh));
   const query = params.length ? `?${params.join("&")}` : "";
-  const host = isRedisHost(cfg.host) ? bracket(cfg.host) : "";
+  const name = cfg.host.trim();
+  const host = isRedisHost(name) ? bracket(name) : "";
   return `${tls ? "rediss" : "redis"}://${user}${host}:${cfg.port}${db}${query}`;
 }

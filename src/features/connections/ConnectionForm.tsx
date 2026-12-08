@@ -1,15 +1,6 @@
 import { ArrowLeft, Link, Trash2 } from "lucide-react";
-import {
-  useEffect,
-  useId,
-  useLayoutEffect,
-  useRef,
-  useState,
-  type ClipboardEvent,
-  type DragEvent,
-  type InputHTMLAttributes,
-} from "react";
-import { parseConnectionUrl, toConnectionUrl } from "../../lib/connectionUrl";
+import { useEffect, useId, useRef, useState, type ClipboardEvent, type DragEvent } from "react";
+import { importConnectionUrl, looksLikeUrl, toConnectionUrl } from "../../lib/connectionUrl";
 import { toAppError } from "../../lib/errors";
 import * as ipc from "../../lib/ipc";
 import { isModalOpen } from "../../lib/shortcuts";
@@ -32,13 +23,15 @@ import {
   blankConnection,
   driverPatch,
   forBackend,
+  hostProblem as hostProblemOf,
   normalize,
   errorText,
   rebaseDraft,
-  redisHostError,
   redisProblem,
   sameDraft,
   sslChoiceOf,
+  tidyHost,
+  urlPasswordMovesStorage,
   withSslChoice,
   withUrlImport,
 } from "./connectionDraft";
@@ -55,7 +48,7 @@ import {
   primaryButtonClass,
   rowClass,
 } from "./formStyles";
-import { REDIS_HOST_ERROR_ID, RedisHostError, RedisSection } from "./RedisSection";
+import { RedisSection } from "./RedisSection";
 import { SafetySection } from "./SafetySection";
 import { SecretInput } from "./SecretInput";
 import { SshSection } from "./SshSection";
@@ -88,6 +81,8 @@ interface Props {
    * Default true.
    */
   active?: boolean;
+  /** SQL Server is offered for a new connection (experimental: `TABLEMAX_EXPERIMENTAL=sqlserver`, #327). */
+  sqlserver?: boolean;
   /** MongoDB is offered for a new connection (experimental: `TABLEMAX_EXPERIMENTAL=mongodb`). */
   mongodb?: boolean;
   /** Redis is offered for a new connection (experimental: `TABLEMAX_EXPERIMENTAL=redis`, #297). */
@@ -107,32 +102,8 @@ const TAGS = ["local", "dev", "staging", "prod"] as const;
 /** Password storages: a Redis server often has no password, so "none" is one of its. */
 const PASSWORD_MODES: PasswordMode[] = ["keyring", "ask"];
 const REDIS_PASSWORD_MODES: PasswordMode[] = ["keyring", "ask", "none"];
-/** A pasted text that is a Redis URL (it may carry a password). */
-const REDIS_URL = /^\s*rediss?:\/\//i;
 /** What the SSL mode line says itself, under its field: not repeated after a pasted URL. */
 const SSL_LINE_WARNINGS: string[] = [strings.ssl.cleartextWarning, strings.ssl.unverifiedWarning];
-
-/**
- * The Host field. Uncontrolled, as `SecretInput` (#372): React copies a controlled input's
- * value into its `value` attribute, and a URL typed here by mistake carries
- * `user:password@`. The draft's host reaches only the DOM property, set when it differs
- * (a URL import, a stored connection changed behind the form).
- */
-function HostInput({
-  value,
-  onValueChange,
-  ...rest
-}: Omit<InputHTMLAttributes<HTMLInputElement>, "value" | "defaultValue" | "onChange" | "className" | "id"> & {
-  value: string;
-  onValueChange: (value: string) => void;
-}) {
-  const ref = useRef<HTMLInputElement>(null);
-  useLayoutEffect(() => {
-    const el = ref.current;
-    if (el && el.value !== value) el.value = value;
-  }, [value]);
-  return <input {...rest} ref={ref} id="cf-host" className={fieldClass} onChange={(e) => onValueChange(e.target.value)} />;
-}
 
 /** A text field with a suggestion list (`list` naming a datalist with options): Group, SSH host. */
 function suggests(el: EventTarget | null): el is HTMLInputElement {
@@ -159,6 +130,7 @@ export function ConnectionForm({
   onClose,
   onDirtyChange,
   active = true,
+  sqlserver = false,
   mongodb = false,
   redis = false,
 }: Props) {
@@ -181,6 +153,7 @@ export function ConnectionForm({
   const [sslChoice, setSslChoice] = useState<SslMode | null>(() => sslChoiceOf(connection, false));
   const [confirmDelete, setConfirmDelete] = useState(false);
   const firstField = useRef<HTMLElement>(null);
+  const hostField = useRef<HTMLInputElement>(null);
   const deleteButton = useRef<HTMLButtonElement>(null);
   const [busy, setBusy] = useState<"test" | "save" | "connect" | null>(null);
   const [notice, setNotice] = useState<Notice>(null);
@@ -266,6 +239,7 @@ export function ConnectionForm({
     if (ssl.mode !== cfg.ssl.mode) setSslChoice(ssl.mode);
     setCfg((c) => ({ ...c, ssl }));
   };
+  const isSqlServer = cfg.kind === "sqlServer";
   const isSqlite = cfg.kind === "sqlite";
   const isMongo = cfg.kind === "mongoDb";
   const isRedis = cfg.kind === "redis";
@@ -295,26 +269,35 @@ export function ConnectionForm({
    * options, not valid), a Redis database or key separator the backend would refuse.
    */
   const blocked = isMongo ? mongoUri.error : redisProblem(cfg);
-  /** A Redis host that is not one (a URL typed there): said under Host, with a fixed text. */
-  const hostError = isRedis ? redisHostError(cfg.host) : null;
   const typed = !isSqlite && cfg.passwordMode === "keyring" && password !== "" ? password : null;
   const ssh = isSqlite ? null : cfg.ssh;
   const typedSsh =
     ssh && ssh.auth !== "agent" && ssh.secretMode === "keyring" && sshSecret !== "" ? sshSecret : null;
   const isExisting = cfg.id !== "";
+  // SQL Server (experimental, #327) comes after the other SQL engines while its flag is on;
+  // a saved SQL Server connection keeps its driver in the list without the flag.
+  const offered: DriverKind[] =
+    sqlserver || isSqlServer
+      ? [...drivers.slice(0, DRIVERS.length), "sqlServer", ...drivers.slice(DRIVERS.length)]
+      : drivers;
+  /**
+   * A Host that cannot be used (a URL or `user:password@host` typed in it, a SQL Server
+   * syntax the driver does not take): said under Host, and it holds Save, Test and Connect,
+   * which send the focus back to the field (its error is read with it).
+   */
+  const hostProblem = hostProblemOf(cfg);
 
   /** The saved SSH settings (to tell a stored secret), as saved now. */
   const stored = storedCfg ? storedCfg.ssh : connection?.id ? connection.ssh : null;
-  const outgoing = () => forBackend({ ...cfg, group: cfg.group?.trim() || null }, stored, typedSsh);
+  const outgoing = () => forBackend(tidyHost({ ...cfg, group: cfg.group?.trim() || null }), stored, typedSsh);
 
   const groups = [...new Set(items.map((c) => c.group?.trim()).filter((g): g is string => !!g))].sort(
     (a, b) => a.localeCompare(b),
   );
 
   const onCopyUrl = async () => {
-    // A Redis host that holds a typed URL would put its password on the clipboard.
-    const problem = redisProblem(cfg);
-    if (problem) return setNotice({ tone: "error", text: problem });
+    // A Host that holds a typed URL would put its password on the clipboard.
+    if (hostProblem) return hostField.current?.focus();
     try {
       await navigator.clipboard.writeText(toConnectionUrl(cfg));
       setNotice({ tone: "ok", text: strings.form.urlCopied });
@@ -354,6 +337,7 @@ export function ConnectionForm({
 
   const onTest = () => {
     if (blocked) return setNotice({ tone: "error", text: blocked });
+    if (hostProblem) return hostField.current?.focus();
     return run("test", async () => {
       const initial = { password: typed, sshSecret: typedSsh, acceptFingerprint: null };
       const version = await testFlow.start(initial, outgoing(), flowTarget(cfg));
@@ -363,12 +347,14 @@ export function ConnectionForm({
 
   const onSave = () => {
     if (blocked) return setNotice({ tone: "error", text: blocked });
+    if (hostProblem) return hostField.current?.focus();
     if (!cfg.name.trim()) return setNotice({ tone: "error", text: strings.form.nameRequired });
     return run("save", doSave);
   };
 
   const onConnectClick = async () => {
     if (blocked) return setNotice({ tone: "error", text: blocked });
+    if (hostProblem) return hostField.current?.focus();
     if (!cfg.name.trim()) return setNotice({ tone: "error", text: strings.form.nameRequired });
     const saved = await run("connect", doSave);
     if (saved) onConnect(saved, typed, typedSsh);
@@ -397,7 +383,8 @@ export function ConnectionForm({
 
   // Import from URL…: the URL's fields over the draft (the connection keeps its name,
   // colour, tag, group and safe mode); its password is typed in, saved with the connection.
-  // `warnings`: what the URL's parser warned about, when no dialog has shown it.
+  // `warnings`: what the URL's parser warned about, when no dialog has shown it (a URL
+  // pasted in Host); what the SSL mode line says itself is not repeated.
   const applyUrl = (
     imported: Partial<ConnectionConfig>,
     urlPassword: string | null,
@@ -409,12 +396,12 @@ export function ConnectionForm({
     setPassword(urlPassword ?? "");
     setSshSecret("");
     setSslChoice(sslChoiceOf(next, explicit));
-    // A Redis URL's password moves the storage to the keyring, where its field is: said.
-    const toKeyring = next.kind === "redis" && urlPassword !== null && cfg.passwordMode !== "keyring";
+    // The URL's password moved the storage to the keyring, where its field is: said.
+    const toKeyring = urlPasswordMovesStorage(cfg, imported, urlPassword);
     const said = warnings.filter((w) => !SSL_LINE_WARNINGS.includes(w));
     const lines = [
-      ...(toKeyring ? [strings.redisForm.passwordToKeyring] : []),
-      ...(said.length > 0 ? [strings.redisForm.urlWarnings(said)] : []),
+      ...(toKeyring ? [strings.url.passwordToKeyring] : []),
+      ...(said.length > 0 ? [strings.url.pastedWarnings(said)] : []),
     ];
     setNotice(lines.length > 0 ? { tone: said.length > 0 ? "warn" : "ok", text: lines.join(" ") } : null);
   };
@@ -423,27 +410,28 @@ export function ConnectionForm({
     closeUrlDialog();
   };
 
-  // A Redis URL pasted or dropped in Host (#297) is taken as an import, on any draft while
-  // Redis is offered (a new connection starts on PostgreSQL) and on a Redis draft always:
-  // the text never enters the field, where a `user:password@` would be on screen and then
-  // saved as the host. A URL that is refused changes nothing; its message holds no part of
-  // it. Returns whether `text` was such a URL (the event's own insertion is then prevented).
-  const takesRedisUrl = redis || isRedis;
-  const takeRedisUrl = (text: string): boolean => {
-    if (!REDIS_URL.test(text)) return false;
-    try {
-      const parsed = parseConnectionUrl(text);
-      applyUrl(parsed.config, parsed.password, parsed.sslExplicit, parsed.warnings);
-    } catch (err) {
-      setNotice({ tone: "error", text: err instanceof Error ? err.message : strings.url.invalid });
-    }
+  // A connection URL pasted or dropped in Host (#327) is taken as an import, whatever the
+  // driver: the text never enters the field, where a `user:password@` would be on screen and
+  // then saved as the host. It is read as Import from URL… reads it (`importConnectionUrl`):
+  // one that is refused changes nothing, and its message holds no part of it. Returns whether
+  // `text` was a URL (the event's own insertion is then prevented).
+  const takeUrl = (text: string): boolean => {
+    if (!looksLikeUrl(text)) return false;
+    const parsed = importConnectionUrl(text, { mongodb, sqlserver, redis });
+    if ("ok" in parsed) applyUrl(parsed.ok.config, parsed.ok.password, parsed.ok.sslExplicit, parsed.ok.warnings);
+    else setNotice({ tone: "error", text: parsed.error });
     return true;
   };
   const onHostPaste = (e: ClipboardEvent<HTMLInputElement>) => {
-    if (takeRedisUrl(e.clipboardData.getData("text"))) e.preventDefault();
+    if (takeUrl(e.clipboardData.getData("text"))) e.preventDefault();
   };
   const onHostDrop = (e: DragEvent<HTMLInputElement>) => {
-    if (takeRedisUrl(e.dataTransfer.getData("text"))) e.preventDefault();
+    if (takeUrl(e.dataTransfer.getData("text"))) e.preventDefault();
+  };
+  /** Leaving Host: no space around it; SQL Server's `server,1433` becomes Host and Port. */
+  const onHostBlur = () => {
+    const tidy = tidyHost(cfg);
+    if (tidy !== cfg) patch({ host: tidy.host, port: tidy.port });
   };
 
   return (
@@ -522,7 +510,7 @@ export function ConnectionForm({
             value={cfg.kind}
             onChange={(e) => setKind(e.target.value as DriverKind)}
           >
-            {drivers.map((k) => (
+            {offered.map((k) => (
               <option key={k} value={k}>
                 {strings.driver[k]}
               </option>
@@ -633,13 +621,21 @@ export function ConnectionForm({
                 {strings.form.host}
               </label>
               <div className="flex min-w-0 items-center gap-2">
-                <HostInput
+                {/* A SecretInput, shown as text: a URL or `user:password@host` typed here is held
+                    by the error under the field, and until it is corrected it stays out of the
+                    markup (a controlled input would copy it into its `value` attribute, #372). */}
+                <SecretInput
+                  id="cf-host"
+                  ref={hostField}
+                  revealed
+                  className={fieldClass}
+                  aria-invalid={hostProblem !== null || undefined}
+                  aria-describedby={hostProblem !== null ? "cf-host-error" : undefined}
                   value={cfg.host}
                   onValueChange={(host) => patch({ host })}
-                  aria-invalid={hostError ? true : undefined}
-                  aria-describedby={hostError ? REDIS_HOST_ERROR_ID : undefined}
-                  onPaste={takesRedisUrl ? onHostPaste : undefined}
-                  onDrop={takesRedisUrl ? onHostDrop : undefined}
+                  onPaste={onHostPaste}
+                  onDrop={onHostDrop}
+                  onBlur={onHostBlur}
                 />
                 <label htmlFor="cf-port" className={inlineLabelClass}>
                   {strings.form.port}
@@ -654,7 +650,14 @@ export function ConnectionForm({
                 />
               </div>
             </div>
-            {isRedis && <RedisHostError host={cfg.host} />}
+            {hostProblem !== null && (
+              <div data-form-row="" className="grid min-h-7 grid-cols-[104px_minmax(0,1fr)] items-center gap-x-3">
+                <span />
+                <p id="cf-host-error" role="alert" className="text-sm text-danger-text">
+                  {hostProblem}
+                </p>
+              </div>
+            )}
             {isMongo && <MongoHostsRow cfg={cfg} onPatch={patch} />}
             <div data-form-row="" className={rowClass}>
               <label htmlFor="cf-user" className={labelClass}>
@@ -708,6 +711,8 @@ export function ConnectionForm({
                 <input
                   id="cf-database"
                   className={fieldClass}
+                  // SQL Server: no database is the login's default one.
+                  placeholder={isSqlServer ? strings.sqlServer.form.databasePlaceholder : undefined}
                   value={cfg.database ?? ""}
                   onChange={(e) => patch({ database: e.target.value || null })}
                 />
@@ -752,7 +757,7 @@ export function ConnectionForm({
           </button>
         </div>
       </form>
-      {active && urlDialog && <UrlImportDialog mongodb={mongodb} redis={redis} onCancel={closeUrlDialog} onResult={onUrlResult} />}
+      {active && urlDialog && <UrlImportDialog mongodb={mongodb} sqlserver={sqlserver} redis={redis} onCancel={closeUrlDialog} onResult={onUrlResult} />}
       {active && confirmDelete && (
         <ConfirmDialog
           title={strings.connections.deleteTitle(cfg.name)}

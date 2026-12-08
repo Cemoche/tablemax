@@ -1,0 +1,24 @@
+<!-- Test-only read-only user of the ClickHouse test server (docker-compose.test.yml, service
+     clickhouse25): `reader`, fake test password `tablemax`, profile `readonly = 1` (no write,
+     no DDL, no setting change), SELECT on tablemax_test only. The read/write user `tablemax`
+     is created by the image from CLICKHOUSE_USER / CLICKHOUSE_PASSWORD. -->
+<clickhouse>
+    <profiles>
+        <tablemax_reader>
+            <readonly>1</readonly>
+        </tablemax_reader>
+    </profiles>
+    <users>
+        <reader>
+            <password>tablemax</password>
+            <profile>tablemax_reader</profile>
+            <quota>default</quota>
+            <networks>
+                <ip>::/0</ip>
+            </networks>
+            <grants>
+                <query>GRANT SELECT ON tablemax_test.*</query>
+            </grants>
+        </reader>
+    </users>
+</clickhouse>

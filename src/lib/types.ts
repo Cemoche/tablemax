@@ -46,6 +46,8 @@ export interface AppError {
 
 export type CellValue =
   | { t: "null" }
+  /** A document field that does not exist (MongoDB): blank, not NULL. */
+  | { t: "absent" }
   | { t: "bool"; v: boolean }
   | { t: "int"; v: number }
   | { t: "bigInt"; v: string }
@@ -105,6 +107,9 @@ export interface MongoSettings {
   /** Allowed advanced URI options, in the order they were given. */
   options: [string, string][];
 }
+
+/** How a whole MongoDB document is written out (driver/mongo/bson_value.rs DocFormat). */
+export type DocFormat = "relaxedJson" | "canonicalJson" | "shell";
 
 /** Redis-only connection settings (store.rs RedisSettings); no secret fields. */
 export interface RedisSettings {
@@ -218,6 +223,7 @@ export interface ResultSet {
 
 export interface StatementOutcome {
   result: ResultSet | null;
+  /** A command's row count: set when `result` is null, and also next to rows a command returned (a PostgreSQL rule's SELECT). */
   rowsAffected: number | null;
   elapsedMs: number;
 }
@@ -477,6 +483,27 @@ export type ExecEvent =
   | { event: "statementFinished"; data: { index: number; outcome: StatementOutcome } }
   | { event: "statementFailed"; data: { index: number; error: AppError } }
   | { event: "batchFinished"; data: { cancelled: boolean } };
+
+// ---- File transfers: export and import (transfer/mod.rs) ----
+
+/**
+ * What a running transfer reports on its channel: `progress` at most every 200 ms, then
+ * exactly one final event (`finished`, `failed` or `cancelled`). `bytes`: written (export)
+ * or read (import); `totalBytes`: the file size when known (import); `line`: the file line
+ * a failure is about (1 = the first line).
+ */
+export type TransferEvent =
+  | { event: "progress"; data: { rows: number; bytes: number; totalBytes: number | null } }
+  | { event: "finished"; data: { rows: number; bytes: number; notes: string[] } }
+  | { event: "failed"; data: { rows: number; line: number | null; error: AppError } }
+  | { event: "cancelled"; data: { rows: number } };
+
+/** A started transfer: its job id (for `transferCancel`) and the file, for display only. */
+export interface TransferStart {
+  jobId: string;
+  fileName: string;
+  path: string;
+}
 
 // ---- Key-value family (driver/keyvalue.rs): Redis keys, values and console ----
 // A key travels in an escaped form (driver/redis/key.rs): UTF-8 text as is, "\\" for a

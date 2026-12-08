@@ -296,6 +296,7 @@ function App() {
               connection={form.connection}
               draft={form.draft}
               active={!showWorkspace}
+              sqlserver={flags.sqlserver}
               mongodb={flags.mongodb}
               redis={flags.redis}
               onDirtyChange={(dirty) => {

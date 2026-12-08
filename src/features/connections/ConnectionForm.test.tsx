@@ -528,19 +528,511 @@ test("a URL import pre-fills the password and keeps the group suggestions, witho
   expect(ipc.connectionSave).not.toHaveBeenCalled();
 });
 
-test("SQL Server is not offered yet: not in the driver list, and its URL is refused (plan SQL Server, Task 7 adds it)", async () => {
-  const user = userEvent.setup();
-  // Even with the other experimental engine on.
-  render(<ConnectionForm connection={null} mongodb onConnect={vi.fn()} />);
-  const drivers = [...(screen.getByLabelText(strings.form.driver) as HTMLSelectElement).options];
-  expect(drivers.map((o) => o.value)).not.toContain("sqlServer");
-  expect(drivers.map((o) => o.textContent)).not.toContain(strings.driver.sqlServer);
-  await user.click(screen.getByRole("button", { name: strings.form.importUrl }));
-  const dialog = screen.getByRole("dialog", { name: strings.url.dialogTitle });
-  await user.type(within(dialog).getByLabelText(strings.url.label), "sqlserver://sa@db.example.com/shop");
-  expect(within(dialog).getByRole("alert")).toHaveTextContent(strings.url.invalid);
-  expect(within(dialog).getByRole("button", { name: strings.url.open })).toBeDisabled();
-  expect(screen.getByLabelText(strings.form.driver)).toHaveValue("postgres");
+describe("SQL Server (experimental, plan SQL Server step 1, #327)", () => {
+  const savedMs: ConnectionConfig = {
+    ...saved,
+    id: "ms1",
+    name: "Shop SQL Server",
+    kind: "sqlServer",
+    host: "db.example.com",
+    port: 1433,
+    user: "sa",
+    database: "shop",
+    ssl: { mode: "verifyFull", caFile: null, certFile: null, keyFile: null },
+  };
+  const driverOptions = () => [...(screen.getByLabelText(strings.form.driver) as HTMLSelectElement).options];
+  const field = (label: string) => screen.getByLabelText(label) as HTMLInputElement;
+  const headerTile = () => document.querySelector("form[data-connection-form] span[aria-hidden='true']");
+  const hostError = () => screen.queryByText(strings.sqlServer.form.namedInstance);
+  /** A new connection's form on SQL Server, the experimental flag on. */
+  const msForm = () => {
+    const view = render(<ConnectionForm connection={null} sqlserver onConnect={vi.fn()} />);
+    fireEvent.change(screen.getByLabelText(strings.form.driver), { target: { value: "sqlServer" } });
+    return view;
+  };
+
+  test("sql_server_hidden_without_flag: not in the driver list, nothing names it, and its URL is refused", async () => {
+    const user = userEvent.setup();
+    // Even with the other experimental engine on.
+    render(<ConnectionForm connection={null} mongodb onConnect={vi.fn()} />);
+    expect(driverOptions().map((o) => o.value)).toEqual(["postgres", "mySql", "mariaDb", "sqlite", "mongoDb"]);
+    expect(document.body.textContent).not.toMatch(/sql server/i);
+    await user.click(screen.getByRole("button", { name: strings.form.importUrl }));
+    const dialog = screen.getByRole("dialog", { name: strings.url.dialogTitle });
+    await user.type(within(dialog).getByLabelText(strings.url.label), "sqlserver://sa@db.example.com/shop");
+    expect(within(dialog).getByRole("alert")).toHaveTextContent(strings.url.invalid);
+    expect(within(dialog).getByRole("button", { name: strings.url.open })).toBeDisabled();
+    expect(screen.getByLabelText(strings.form.driver)).toHaveValue("postgres");
+    expect(document.body.textContent).not.toMatch(/sql server/i);
+  });
+
+  test("without the flag a SQL Server URL pasted in Host is refused like any unknown scheme: it never enters the field", async () => {
+    const user = userEvent.setup();
+    render(<ConnectionForm connection={null} mongodb onConnect={vi.fn()} />);
+    await user.click(field("Host"));
+    await user.paste("sqlserver://sa:off-s3cret@db.example.com/shop");
+    expect(field("Host")).toHaveValue("localhost");
+    expect(screen.getByLabelText(strings.form.driver)).toHaveValue("postgres");
+    expect(screen.getByRole("status").textContent).toBe(strings.url.invalid);
+    expect(document.body.textContent).not.toMatch(/sql server/i);
+    expect(document.body.innerHTML).not.toContain("off-s3cret");
+    expect((screen.getByLabelText(strings.form.password) as HTMLInputElement).value).toBe("");
+  });
+
+  test("sql_server_shown_with_flag: port 1433, verify-full for a remote host, prefer locally, its own tile", () => {
+    render(<ConnectionForm connection={null} sqlserver onConnect={vi.fn()} />);
+    // After the other SQL engines; the form still opens on PostgreSQL.
+    expect(driverOptions().map((o) => o.value)).toEqual(["postgres", "mySql", "mariaDb", "sqlite", "sqlServer"]);
+    expect(driverOptions().map((o) => o.textContent)).toContain(strings.driver.sqlServer);
+    expect(screen.getByLabelText(strings.form.driver)).toHaveValue("postgres");
+    fireEvent.change(screen.getByLabelText(strings.form.driver), { target: { value: "sqlServer" } });
+    expect(field("Port").value).toBe("1433");
+    expect(sslModes()).toEqual(["disable", "prefer", "require", "verifyFull"]);
+    expect(sslMode()).toBe("prefer"); // localhost
+    fireEvent.change(field("Host"), { target: { value: "db.example.com" } });
+    expect(sslMode()).toBe("verifyFull");
+    expect(headerTile()).toHaveTextContent("Ms");
+    expect(headerTile()?.className).toContain("bg-driver-ms");
+    // Leaving SQL Server puts the other engine's port back.
+    fireEvent.change(screen.getByLabelText(strings.form.driver), { target: { value: "mySql" } });
+    expect(field("Port").value).toBe("3306");
+  });
+
+  test("with MongoDB on too, SQL Server stays with the SQL engines", () => {
+    render(<ConnectionForm connection={null} mongodb sqlserver onConnect={vi.fn()} />);
+    expect(driverOptions().map((o) => o.value)).toEqual(["postgres", "mySql", "mariaDb", "sqlite", "sqlServer", "mongoDb"]);
+  });
+
+  test("a saved SQL Server connection keeps its driver without the flag; Copy URL writes sqlserver:// without a password", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    const original = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+    try {
+      render(<ConnectionForm connection={savedMs} onConnect={vi.fn()} />);
+      expect(screen.getByLabelText(strings.form.driver)).toHaveValue("sqlServer");
+      await userEvent.click(screen.getByRole("button", { name: strings.form.copyUrl }));
+      expect(writeText).toHaveBeenCalledWith("sqlserver://sa@db.example.com:1433/shop?sslmode=verify-full");
+    } finally {
+      if (original) Object.defineProperty(navigator, "clipboard", original);
+      else delete (navigator as unknown as Record<string, unknown>).clipboard;
+    }
+  });
+
+  test("the database is optional: its field says what an empty one means, and none is sent", async () => {
+    const user = userEvent.setup();
+    vi.mocked(ipc.connectionSave).mockImplementation(async (c) => ({ ...c, id: "new" }));
+    msForm();
+    expect(field(strings.form.database)).toHaveAttribute("placeholder", strings.sqlServer.form.databasePlaceholder);
+    await user.type(field(strings.form.name), "ms");
+    await user.click(screen.getByRole("button", { name: strings.form.save }));
+    await waitFor(() => expect(ipc.connectionSave).toHaveBeenCalledTimes(1));
+    expect(lastSaved()[0]).toMatchObject({ kind: "sqlServer", port: 1433, database: null });
+    // The other engines' Database field has no such hint.
+    fireEvent.change(screen.getByLabelText(strings.form.driver), { target: { value: "postgres" } });
+    expect(field(strings.form.database)).not.toHaveAttribute("placeholder");
+  });
+
+  test("named_instance_host_is_refused_with_hint: the error sits under Host and holds Test, Save and Connect", async () => {
+    const user = userEvent.setup();
+    const onConnect = vi.fn();
+    vi.mocked(ipc.connectionSave).mockImplementation(async (c) => ({ ...c, id: "new" }));
+    render(<ConnectionForm connection={null} sqlserver onConnect={onConnect} />);
+    fireEvent.change(screen.getByLabelText(strings.form.driver), { target: { value: "sqlServer" } });
+    await user.type(field(strings.form.name), "express");
+    expect(hostError()).toBeNull();
+    expect(field("Host")).not.toHaveAttribute("aria-invalid");
+    fireEvent.change(field("Host"), { target: { value: "srv\\SQLEXPRESS" } });
+    // Under the field it is about, announced, and tied to it.
+    const error = screen.getByRole("alert");
+    expect(error).toHaveTextContent(strings.sqlServer.form.namedInstance);
+    expect(error.closest("[data-form-row]")?.previousElementSibling).toBe(field("Host").closest("[data-form-row]"));
+    expect(field("Host")).toHaveAttribute("aria-invalid", "true");
+    expect(field("Host")).toHaveAttribute("aria-describedby", error.id);
+    // It says what to do, and never repeats what was typed.
+    expect(strings.sqlServer.form.namedInstance).toMatch(/port/i);
+    expect(error.textContent).not.toContain("SQLEXPRESS");
+    // Each button sends the focus back to the field in error instead of acting.
+    for (const name of [strings.form.test, strings.form.save, strings.form.connect]) {
+      await user.click(screen.getByRole("button", { name }));
+      expect(field("Host")).toHaveFocus();
+      expect(screen.queryByRole("status")).toBeNull();
+    }
+    // The instance name went nowhere.
+    expect(ipc.connectionTest).not.toHaveBeenCalled();
+    expect(ipc.connectionSave).not.toHaveBeenCalled();
+    expect(onConnect).not.toHaveBeenCalled();
+    // The instance's port instead: the error goes and Save goes through.
+    fireEvent.change(field("Host"), { target: { value: "srv" } });
+    fireEvent.change(field("Port"), { target: { value: "50123" } });
+    expect(hostError()).toBeNull();
+    expect(field("Host")).not.toHaveAttribute("aria-invalid");
+    await user.click(screen.getByRole("button", { name: strings.form.save }));
+    await waitFor(() => expect(ipc.connectionSave).toHaveBeenCalledTimes(1));
+    expect(lastSaved()[0]).toMatchObject({ kind: "sqlServer", host: "srv", port: 50123 });
+  });
+
+  test("a backslash in the host of another engine is not this form's to refuse", () => {
+    render(<ConnectionForm connection={null} sqlserver onConnect={vi.fn()} />);
+    fireEvent.change(field("Host"), { target: { value: "srv\\SQLEXPRESS" } });
+    expect(hostError()).toBeNull();
+    fireEvent.change(screen.getByLabelText(strings.form.driver), { target: { value: "sqlServer" } });
+    expect(hostError()).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText(strings.form.driver), { target: { value: "mySql" } });
+    expect(hostError()).toBeNull();
+  });
+
+  test("sql_server_ssl_section_has_no_client_certificate: CA… only, and a certificate picked before is dropped", async () => {
+    const user = userEvent.setup();
+    vi.mocked(ipc.connectionSave).mockImplementation(async (c) => c);
+    const withCert = { ...saved, ssl: { mode: "verifyFull" as const, caFile: "/ca.pem", certFile: "/c.pem", keyFile: "/k.pem" } };
+    render(<ConnectionForm connection={withCert} sqlserver onConnect={vi.fn()} />);
+    expect(screen.getByRole("button", { name: "Browse for Client certificate" })).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText(strings.form.driver), { target: { value: "sqlServer" } });
+    expect(screen.getByRole("button", { name: "Browse for CA certificate" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Browse for Client certificate" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Browse for Client key" })).toBeNull();
+    expect(screen.getByLabelText(strings.ssl.caFile)).toHaveValue("/ca.pem");
+    expect(screen.queryByLabelText(strings.ssl.certFile)).toBeNull();
+    expect(screen.queryByLabelText(strings.ssl.keyFile)).toBeNull();
+    await user.click(screen.getByRole("button", { name: strings.form.save }));
+    await waitFor(() => expect(ipc.connectionSave).toHaveBeenCalledTimes(1));
+    expect(lastSaved()[0].ssl).toEqual({ mode: "verifyFull", caFile: "/ca.pem", certFile: null, keyFile: null });
+  });
+
+  test("trusting the server's certificate is a choice, never a default, and is warned about", () => {
+    msForm();
+    const unverified = () => screen.queryByText(strings.ssl.unverifiedWarning);
+    const cleartext = () => screen.queryByText(strings.ssl.cleartextWarning);
+    fireEvent.change(field("Host"), { target: { value: "db.example.com" } });
+    // A remote host starts verified: encrypted, certificate and host name checked.
+    expect(sslMode()).toBe("verifyFull");
+    expect(unverified()).toBeNull();
+    expect(cleartext()).toBeNull();
+    // Require = encrypt and trust whatever certificate the server shows.
+    fireEvent.change(screen.getByLabelText("SSL mode"), { target: { value: "require" } });
+    expect(unverified()).toBeInTheDocument();
+    expect(unverified()).toHaveAttribute("role", "note");
+    for (const mode of ["prefer", "disable"]) {
+      fireEvent.change(screen.getByLabelText("SSL mode"), { target: { value: mode } });
+      expect(cleartext()).toBeInTheDocument();
+      expect(unverified()).toBeNull();
+    }
+    // The choice is the user's: another host does not bring verification back, nor hide the warning.
+    fireEvent.change(field("Host"), { target: { value: "db2.example.com" } });
+    expect(sslMode()).toBe("disable");
+    expect(cleartext()).toBeInTheDocument();
+  });
+
+  test("through an SSH tunnel verify-full stays offered and checks the host as typed", async () => {
+    const user = userEvent.setup();
+    vi.mocked(ipc.connectionSave).mockImplementation(async (c) => ({ ...c, id: "new" }));
+    msForm();
+    await user.type(field(strings.form.name), "tunnelled");
+    fireEvent.change(field("Host"), { target: { value: "mssql.internal" } });
+    fireEvent.click(screen.getByLabelText(strings.ssh.enable));
+    await user.type(screen.getByLabelText("SSH host"), "bastion");
+    expect(sslMode()).toBe("prefer");
+    const verifyFull = [...(screen.getByLabelText("SSL mode") as HTMLSelectElement).options].find(
+      (o) => o.value === "verifyFull",
+    );
+    expect(verifyFull?.disabled).toBe(false);
+    fireEvent.change(screen.getByLabelText("SSL mode"), { target: { value: "verifyFull" } });
+    expect(sslMode()).toBe("verifyFull");
+    await user.click(screen.getByRole("button", { name: strings.form.save }));
+    await waitFor(() => expect(ipc.connectionSave).toHaveBeenCalledTimes(1));
+    // The name the certificate is checked against is the server's, not the tunnel's end.
+    expect(lastSaved()[0]).toMatchObject({ host: "mssql.internal", port: 1433, ssl: { mode: "verifyFull" } });
+    expect(lastSaved()[0].ssh?.host).toBe("bastion");
+  });
+
+  test("SQL login only: no authentication mode to choose, no stub of one", () => {
+    msForm();
+    expect(screen.queryByLabelText(/authentication/i)).toBeNull();
+    expect(document.body.textContent).not.toMatch(/windows|entra|kerberos|ntlm|active directory|integrated/i);
+    const storage = [...(screen.getByLabelText(strings.form.passwordMode) as HTMLSelectElement).options];
+    expect(storage.map((o) => o.value)).toEqual(["keyring", "ask"]);
+    expect(screen.getByLabelText(strings.form.user)).toBeInTheDocument();
+    expect(screen.getByLabelText(strings.form.password)).toBeInTheDocument();
+  });
+
+  test("the password goes to the keyring call only: not in the markup, not in the saved settings", async () => {
+    const user = userEvent.setup();
+    vi.mocked(ipc.connectionSave).mockImplementation(async (c) => ({ ...c, id: "new" }));
+    msForm();
+    await user.type(field(strings.form.name), "ms");
+    const password = field(strings.form.password);
+    expect(password).toHaveAttribute("data-secret");
+    await user.type(password, "Sa-s3cret!");
+    expect(password.value).toBe("Sa-s3cret!");
+    expect(password.hasAttribute("value")).toBe(false);
+    expect(document.body.innerHTML).not.toContain("Sa-s3cret!");
+    await user.click(screen.getByRole("button", { name: strings.form.save }));
+    await waitFor(() => expect(ipc.connectionSave).toHaveBeenCalledTimes(1));
+    expect(JSON.stringify(lastSaved()[0])).not.toContain("Sa-s3cret!");
+    expect(lastSaved()[1]).toBe("Sa-s3cret!");
+    await waitFor(() => expect(password.value).toBe(""));
+    expect(document.body.innerHTML).not.toContain("Sa-s3cret!");
+  });
+
+  test("a failed Test shows the backend's message and nothing of the typed password", async () => {
+    const user = userEvent.setup();
+    vi.mocked(ipc.connectionTest).mockRejectedValue({ kind: "auth", message: "Login failed for user 'sa'" });
+    msForm();
+    await user.type(field(strings.form.password), "Sa-s3cret!");
+    await user.click(screen.getByRole("button", { name: strings.form.test }));
+    expect(await screen.findByRole("status")).toHaveTextContent("Login failed for user 'sa'");
+    expect(document.body.textContent).not.toContain("Sa-s3cret!");
+    expect(document.body.innerHTML).not.toContain("Sa-s3cret!");
+  });
+
+  test("Import from URL… takes sqlserver:// and mssql:// with the flag: the password goes to its field only", async () => {
+    const user = userEvent.setup();
+    vi.mocked(ipc.connectionSave).mockImplementation(async (c) => ({ ...c, id: "new" }));
+    render(<ConnectionForm connection={null} sqlserver onConnect={vi.fn()} />);
+    await importUrl("mssql://sa:url-s3cret@db.example.com/shop");
+    expect(screen.getByLabelText(strings.form.driver)).toHaveValue("sqlServer");
+    expect(field("Host")).toHaveValue("db.example.com");
+    expect(field("Port").value).toBe("1433");
+    expect(field(strings.form.user)).toHaveValue("sa");
+    expect(field(strings.form.database)).toHaveValue("shop");
+    expect(sslMode()).toBe("verifyFull");
+    const password = field(strings.form.password);
+    expect(password.value).toBe("url-s3cret");
+    expect(password.hasAttribute("value")).toBe(false);
+    expect(document.body.innerHTML).not.toContain("url-s3cret");
+    // No other field shows it.
+    const others = [...document.querySelectorAll("input, select, textarea")].filter((el) => el !== password);
+    for (const el of others) expect((el as HTMLInputElement).value).not.toContain("url-s3cret");
+    await user.click(screen.getByRole("button", { name: strings.form.save }));
+    await waitFor(() => expect(ipc.connectionSave).toHaveBeenCalledTimes(1));
+    expect(JSON.stringify(lastSaved()[0])).not.toContain("url-s3cret");
+    expect(lastSaved()[1]).toBe("url-s3cret");
+  });
+
+  test("a SQL Server URL that cannot be read says so without any part of it", async () => {
+    const user = userEvent.setup();
+    render(<ConnectionForm connection={null} sqlserver onConnect={vi.fn()} />);
+    await user.click(screen.getByRole("button", { name: strings.form.importUrl }));
+    const dialog = screen.getByRole("dialog", { name: strings.url.dialogTitle });
+    // A named instance is not a host a URL can carry.
+    await user.click(within(dialog).getByLabelText(strings.url.label));
+    await user.paste("sqlserver://sa:bad-s3cret@srv\\SQLEXPRESS/shop");
+    const alert = within(dialog).getByRole("alert");
+    expect(alert.textContent).toBe(strings.url.invalid);
+    expect(within(dialog).getByRole("button", { name: strings.url.open })).toBeDisabled();
+    expect(document.body.textContent).not.toContain("bad-s3cret");
+    expect(document.body.innerHTML).not.toContain("bad-s3cret");
+  });
+
+  test("a SQL Server URL pasted or dropped in Host is imported, never shown: its password goes to Password", async () => {
+    const user = userEvent.setup();
+    msForm();
+    await user.click(field("Host"));
+    await user.paste("  sqlserver://sa:paste-s3cret@db.example.com:1444/shop?sslmode=require");
+    expect(field("Host")).toHaveValue("db.example.com");
+    expect(field("Port").value).toBe("1444");
+    expect(field(strings.form.user)).toHaveValue("sa");
+    expect(field(strings.form.database)).toHaveValue("shop");
+    expect(sslMode()).toBe("require");
+    const password = field(strings.form.password);
+    expect(password.value).toBe("paste-s3cret");
+    expect(password.hasAttribute("value")).toBe(false);
+    expect(document.body.innerHTML).not.toContain("paste-s3cret");
+    // Dropped text is taken the same way.
+    const drop = { getData: () => "mssql://reader:drop-s3cret@db2.example.com/crm" };
+    fireEvent.drop(field("Host"), { dataTransfer: drop });
+    expect(field("Host")).toHaveValue("db2.example.com");
+    expect(field(strings.form.user)).toHaveValue("reader");
+    expect(field(strings.form.password).value).toBe("drop-s3cret");
+    expect(document.body.innerHTML).not.toContain("drop-s3cret");
+    // Any other pasted text is the host, as typed.
+    await user.clear(field("Host"));
+    await user.paste("db3.example.com");
+    expect(field("Host")).toHaveValue("db3.example.com");
+  });
+
+  test("a pasted SQL Server URL that cannot be read changes nothing and shows no part of itself", async () => {
+    const user = userEvent.setup();
+    msForm();
+    fireEvent.change(field("Host"), { target: { value: "db.example.com" } });
+    await user.click(field("Host"));
+    await user.paste("sqlserver://sa:bad-s3cret@srv\\SQLEXPRESS/shop");
+    expect(field("Host")).toHaveValue("db.example.com");
+    expect(field(strings.form.password).value).toBe("");
+    expect(screen.getByRole("status").textContent).toBe(strings.url.invalid);
+    expect(document.body.textContent).not.toContain("bad-s3cret");
+    expect(document.body.innerHTML).not.toContain("bad-s3cret");
+  });
+
+  test("a URL pasted in Host is imported whatever the driver: SQL Server's from a PostgreSQL form, PostgreSQL's too", async () => {
+    const user = userEvent.setup();
+    render(<ConnectionForm connection={null} sqlserver onConnect={vi.fn()} />);
+    expect(screen.getByLabelText(strings.form.driver)).toHaveValue("postgres");
+    await user.click(field("Host"));
+    await user.paste("sqlserver://sa:cross-s3cret@db.example.com,1444/shop");
+    expect(screen.getByLabelText(strings.form.driver)).toHaveValue("sqlServer");
+    expect(field("Host")).toHaveValue("db.example.com");
+    expect(field("Port").value).toBe("1444");
+    expect(field(strings.form.password).value).toBe("cross-s3cret");
+    expect(document.body.innerHTML).not.toContain("cross-s3cret");
+    // And back: a PostgreSQL URL pasted in the SQL Server form's Host.
+    await user.click(field("Host"));
+    await user.paste("postgresql://me:pg-s3cret@pg.example.com:5433/app");
+    expect(screen.getByLabelText(strings.form.driver)).toHaveValue("postgres");
+    expect(field("Host")).toHaveValue("pg.example.com");
+    expect(field("Port").value).toBe("5433");
+    expect(field(strings.form.password).value).toBe("pg-s3cret");
+    expect(document.body.innerHTML).not.toContain("pg-s3cret");
+    // A scheme that is no database's never enters the field either.
+    await user.click(field("Host"));
+    await user.paste("https://user:web-s3cret@example.com/x");
+    expect(field("Host")).toHaveValue("pg.example.com");
+    expect(screen.getByRole("status").textContent).toBe(strings.url.invalid);
+    expect(document.body.innerHTML).not.toContain("web-s3cret");
+  });
+
+  test.each([
+    ["a sqlserver:// URL", "sqlserver://sa:typed-s3cret@db.example.com"],
+    ["a mssql:// URL", "mssql://sa:typed-s3cret@db.example.com"],
+    ["user:password@host", "sa:typed-s3cret@db.example.com"],
+  ])("%s typed in Host is held: never saved, never tested, its password in no message nor in the markup", async (_what, typed) => {
+    const user = userEvent.setup();
+    const onConnect = vi.fn();
+    vi.mocked(ipc.connectionSave).mockImplementation(async (c) => ({ ...c, id: "new" }));
+    vi.mocked(ipc.connectionTest).mockResolvedValue("16.0");
+    render(<ConnectionForm connection={null} sqlserver onConnect={onConnect} />);
+    fireEvent.change(screen.getByLabelText(strings.form.driver), { target: { value: "sqlServer" } });
+    await user.type(field(strings.form.name), "typed");
+    // Typed a character at a time: a paste would be taken as an import.
+    await user.clear(field("Host"));
+    await user.type(field("Host"), typed);
+    expect(field("Host")).toHaveValue(typed);
+    expect(field("Host").hasAttribute("value")).toBe(false);
+    const alert = screen.getByRole("alert");
+    expect(alert.textContent).toBe(strings.form.hostOnly);
+    expect(field("Host")).toHaveAttribute("aria-invalid", "true");
+    expect(field("Host")).toHaveAttribute("aria-describedby", alert.id);
+    for (const name of [strings.form.test, strings.form.save, strings.form.connect]) {
+      await user.click(screen.getByRole("button", { name }));
+      expect(field("Host")).toHaveFocus();
+    }
+    expect(ipc.connectionTest).not.toHaveBeenCalled();
+    expect(ipc.connectionSave).not.toHaveBeenCalled();
+    expect(onConnect).not.toHaveBeenCalled();
+    expect(document.body.textContent).not.toContain("typed-s3cret");
+    expect(document.body.innerHTML).not.toContain("typed-s3cret");
+    // Corrected, the connection saves, and nothing of the password went with it.
+    await user.clear(field("Host"));
+    await user.type(field("Host"), "db.example.com");
+    expect(screen.queryByRole("alert")).toBeNull();
+    await user.click(screen.getByRole("button", { name: strings.form.save }));
+    await waitFor(() => expect(ipc.connectionSave).toHaveBeenCalledTimes(1));
+    expect(JSON.stringify(lastSaved())).not.toContain("typed-s3cret");
+    expect(lastSaved()[0]).toMatchObject({ kind: "sqlServer", host: "db.example.com" });
+  });
+
+  test("the Host field keeps its text out of the markup for every engine", async () => {
+    const user = userEvent.setup();
+    const { container } = render(<ConnectionForm connection={saved} onConnect={vi.fn()} />);
+    expect(field("Host")).toHaveValue("localhost");
+    expect(field("Host")).toHaveAttribute("type", "text");
+    await user.clear(field("Host"));
+    await user.type(field("Host"), "me:pg-typed@db.example.com");
+    expect(field("Host")).toHaveValue("me:pg-typed@db.example.com");
+    expect(field("Host").hasAttribute("value")).toBe(false);
+    expect(container.innerHTML).not.toContain("pg-typed");
+  });
+
+  test("server,port typed in Host becomes Host and Port on leaving the field", async () => {
+    const user = userEvent.setup();
+    vi.mocked(ipc.connectionSave).mockImplementation(async (c) => ({ ...c, id: "new" }));
+    msForm();
+    await user.type(field(strings.form.name), "comma");
+    await user.clear(field("Host"));
+    await user.type(field("Host"), "db.example.com,1444");
+    // While typing: no error, nothing moved yet.
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(field("Port").value).toBe("1433");
+    await user.tab();
+    expect(field("Host")).toHaveValue("db.example.com");
+    expect(field("Port").value).toBe("1444");
+    expect(sslMode()).toBe("verifyFull");
+    await user.click(screen.getByRole("button", { name: strings.form.save }));
+    await waitFor(() => expect(ipc.connectionSave).toHaveBeenCalledTimes(1));
+    expect(lastSaved()[0]).toMatchObject({ host: "db.example.com", port: 1444 });
+  });
+
+  test("server,port is never sent as the host, even when the field was not left", async () => {
+    vi.mocked(ipc.connectionSave).mockImplementation(async (c) => ({ ...c, id: "new" }));
+    msForm();
+    fireEvent.change(field(strings.form.name), { target: { value: "comma" } });
+    fireEvent.change(field("Host"), { target: { value: " db.example.com,1444 " } });
+    fireEvent.click(screen.getByRole("button", { name: strings.form.save }));
+    await waitFor(() => expect(ipc.connectionSave).toHaveBeenCalledTimes(1));
+    expect(lastSaved()[0]).toMatchObject({ host: "db.example.com", port: 1444 });
+  });
+
+  test.each([
+    ["a comma without a port", "db.example.com,abc", () => strings.sqlServer.form.commaPort],
+    ["a comma and port 0", "db.example.com,0", () => strings.sqlServer.form.commaPort],
+    ["a protocol prefix", "tcp:db.example.com", () => strings.sqlServer.form.protocolPrefix],
+    ["(local)", "(local)", () => strings.sqlServer.form.localAlias],
+    ["a dot", ".", () => strings.sqlServer.form.localAlias],
+  ])("%s in Host is refused with what to enter instead, and holds Test, Save and Connect", async (_what, host, message) => {
+    const user = userEvent.setup();
+    const onConnect = vi.fn();
+    msForm();
+    await user.type(field(strings.form.name), "syntax");
+    await user.clear(field("Host"));
+    await user.type(field("Host"), host);
+    await user.tab();
+    expect(field("Host")).toHaveValue(host);
+    expect(screen.getByRole("alert").textContent).toBe(message());
+    expect(field("Host")).toHaveAttribute("aria-invalid", "true");
+    for (const name of [strings.form.test, strings.form.save, strings.form.connect]) {
+      await user.click(screen.getByRole("button", { name }));
+      expect(field("Host")).toHaveFocus();
+    }
+    expect(ipc.connectionTest).not.toHaveBeenCalled();
+    expect(ipc.connectionSave).not.toHaveBeenCalled();
+    expect(onConnect).not.toHaveBeenCalled();
+  });
+
+  test("a URL's password under Ask each time: storage goes to the keyring with the password, and the form says so", async () => {
+    const user = userEvent.setup();
+    vi.mocked(ipc.connectionSave).mockImplementation(async (c) => ({ ...c, id: "new" }));
+    msForm();
+    await user.type(field(strings.form.name), "ask");
+    await user.selectOptions(screen.getByLabelText(strings.form.passwordMode), "ask");
+    expect(screen.queryByLabelText(strings.form.password, { selector: "input" })).toBeNull();
+    await user.click(field("Host"));
+    await user.paste("sqlserver://sa:ask-s3cret@db.example.com/shop");
+    expect(field("Host")).toHaveValue("db.example.com");
+    expect(screen.getByLabelText(strings.form.passwordMode)).toHaveValue("keyring");
+    expect(screen.getByRole("status").textContent).toBe(strings.url.passwordToKeyring);
+    const password = screen.getByLabelText(strings.form.password, { selector: "input" }) as HTMLInputElement;
+    expect(password.value).toBe("ask-s3cret");
+    expect(document.body.innerHTML).not.toContain("ask-s3cret");
+    await user.click(screen.getByRole("button", { name: strings.form.save }));
+    await waitFor(() => expect(ipc.connectionSave).toHaveBeenCalledTimes(1));
+    expect(lastSaved()[0].passwordMode).toBe("keyring");
+    expect(JSON.stringify(lastSaved()[0])).not.toContain("ask-s3cret");
+    expect(lastSaved()[1]).toBe("ask-s3cret");
+  });
+
+  test("Import from URL… follows the same storage rule; a URL without a password leaves Ask each time alone", async () => {
+    const user = userEvent.setup();
+    render(<ConnectionForm connection={null} sqlserver onConnect={vi.fn()} />);
+    await user.selectOptions(screen.getByLabelText(strings.form.passwordMode), "ask");
+    await importUrl("sqlserver://sa@db.example.com/shop");
+    expect(screen.getByLabelText(strings.form.passwordMode)).toHaveValue("ask");
+    expect(screen.queryByRole("status")).toBeNull();
+    await importUrl("postgresql://me:dlg-s3cret@db.example.com/app");
+    expect(screen.getByLabelText(strings.form.passwordMode)).toHaveValue("keyring");
+    expect(screen.getByRole("status").textContent).toBe(strings.url.passwordToKeyring);
+    expect((screen.getByLabelText(strings.form.password, { selector: "input" }) as HTMLInputElement).value).toBe("dlg-s3cret");
+    expect(document.body.innerHTML).not.toContain("dlg-s3cret");
+  });
 });
 
 test("the URL dialog opens masked again after Show URL and Cancel (#28)", async () => {
@@ -1477,15 +1969,19 @@ describe("Redis (experimental, #297)", () => {
     expect(driverOptions()).toEqual(["postgres", "mySql", "mariaDb", "sqlite"]);
     expect(screen.queryByLabelText(strings.redisForm.separator)).toBeNull();
     expect(document.body.textContent).not.toMatch(/redis/i);
-    // Its URLs are not valid ones, as before Redis existed, and a URL pasted in Host is
-    // left to the field as any text.
+    // Its URLs are not valid ones, as before Redis existed: in Import from URL…, and pasted
+    // in Host, where the shared handler takes any URL (it never enters the field).
     await importUrl("redis://localhost:6379/2");
     const dialog = screen.getByRole("dialog", { name: strings.url.dialogTitle });
     expect(within(dialog).getByRole("alert")).toHaveTextContent(strings.url.invalid);
     expect(document.body.textContent).not.toMatch(/redis/i);
     expect(screen.getByLabelText("Driver")).toHaveValue("postgres");
-    expect(paste(screen.getByLabelText("Host"), "redis://localhost:6379/2")).toBe(true);
+    expect(paste(screen.getByLabelText("Host"), "redis://:s3cretPW@cache.example.com:6379/2")).toBe(false);
+    expect(screen.getByRole("status")).toHaveTextContent(strings.url.invalid);
     expect(screen.getByLabelText("Driver")).toHaveValue("postgres");
+    expect(screen.getByLabelText("Host")).toHaveValue("localhost");
+    expect(document.body.textContent).not.toMatch(/redis|s3cretPW/i);
+    expect(document.body.innerHTML).not.toContain("s3cretPW");
     unmount();
     // MongoDB's flag does not bring Redis.
     render(<ConnectionForm connection={null} mongodb onConnect={vi.fn()} />);
@@ -1716,7 +2212,7 @@ describe("Redis (experimental, #297)", () => {
     await importUrl(`redis://:${SECRET}@localhost`);
     expect(storage()).toBe("keyring");
     expect(field("Password").value).toBe(SECRET);
-    expect(screen.getByRole("status")).toHaveTextContent(strings.redisForm.passwordToKeyring);
+    expect(screen.getByRole("status")).toHaveTextContent(strings.url.passwordToKeyring);
     // The connection keeps who it is, and its separator.
     expect(field("Name")).toHaveValue("Cache");
     expect(field("User")).toHaveValue("");
@@ -1740,14 +2236,13 @@ describe("Redis (experimental, #297)", () => {
     expect(sslMode()).toBe("verifyCa");
     expect(storage()).toBe("keyring");
     expect(field("Password").value).toBe(SECRET);
-    expect(screen.getByRole("status")).toHaveTextContent(strings.redisForm.passwordToKeyring);
+    expect(screen.getByRole("status")).toHaveTextContent(strings.url.passwordToKeyring);
     for (const el of container.querySelectorAll("input:not([data-secret]), select")) {
       expect((el as HTMLInputElement).value).not.toContain(SECRET);
     }
     expect(container.innerHTML).not.toContain(SECRET);
-    // Anything else is pasted as usual.
+    // A text that is not a URL is pasted as usual.
     expect(paste(host, "cache-2.example.com")).toBe(true);
-    expect(paste(host, "postgresql://u:pw@h/db")).toBe(true);
     // Dropped (dragged text): the same.
     const dropped = fireEvent.drop(host, {
       dataTransfer: { getData: (type: string) => (type === "text" ? `redis://:${SECRET}-2@127.0.0.1/7` : "") },
@@ -1800,16 +2295,20 @@ describe("Redis (experimental, #297)", () => {
         // Typed, a character at a time: no paste to intercept.
         await user.type(field("Host"), typed);
         expect(field("Host").value, typed).toBe(typed);
+        // The shared host rule (`hostProblem`), with its fixed text under the field.
         const alert = screen.getByRole("alert");
-        expect(alert, typed).toHaveTextContent(strings.redisForm.hostInvalid);
+        expect(alert, typed).toHaveTextContent(strings.form.hostOnly);
+        expect(alert.textContent, typed).not.toContain("s3cretPW");
         expect(field("Host"), typed).toHaveAttribute("aria-invalid", "true");
         expect(field("Host").getAttribute("aria-describedby"), typed).toBe(alert.id);
+        // Each button sends the focus back to the field in error instead of acting.
         for (const name of ["Save", "Test", "Connect", "Copy URL"]) {
           await user.click(screen.getByRole("button", { name }));
-          expect(screen.getByRole("status"), `${typed} ${name}`).toHaveTextContent(strings.redisForm.hostInvalid);
-          expect(screen.getByRole("status").textContent, `${typed} ${name}`).not.toContain("s3cretPW");
+          expect(field("Host"), `${typed} ${name}`).toHaveFocus();
+          expect(screen.queryByRole("status")?.textContent ?? "", `${typed} ${name}`).not.toContain("s3cretPW");
         }
         // The field holds what was typed in its DOM property only: nothing of it is in the markup.
+        expect(field("Host"), typed).not.toHaveAttribute("value");
         expect(container.innerHTML, typed).not.toContain("s3cretPW");
         expect(container.textContent, typed).not.toContain("s3cretPW");
       };
@@ -1831,21 +2330,6 @@ describe("Redis (experimental, #297)", () => {
       await waitFor(() => expect(ipc.connectionSave).toHaveBeenCalledTimes(1));
       expect(lastSaved()[0].host).toBe("cache-2.example.com");
     });
-  });
-
-  test("the Host field never mirrors its text into the markup, for any driver; a programmatic change still shows", async () => {
-    const { container } = render(<ConnectionForm connection={saved} redis onConnect={vi.fn()} />);
-    expect(field("Host")).toHaveValue("localhost");
-    expect(field("Host")).not.toHaveAttribute("value");
-    fireEvent.change(field("Host"), { target: { value: "typed.example.com" } });
-    expect(field("Host")).toHaveValue("typed.example.com");
-    expect(field("Host")).not.toHaveAttribute("value");
-    expect(container.innerHTML).not.toContain("typed.example.com");
-    // The draft has it: it follows into what the form computes from the host.
-    expect(sslMode()).toBe("verifyFull");
-    await importUrl("postgresql://me@imported.example.com/app");
-    expect(field("Host")).toHaveValue("imported.example.com");
-    expect(field("Host")).not.toHaveAttribute("value");
   });
 
   test("with the flag on, a Redis URL pasted or dropped in Host is an import on any draft, before the driver is chosen (review of #479)", () => {
@@ -1888,7 +2372,7 @@ describe("Redis (experimental, #297)", () => {
     expect(status.textContent).not.toContain("s3cretPW");
     // With a password: both are said.
     expect(paste(field("Host"), `rediss://:${SECRET}@h.example?foo=1`)).toBe(false);
-    expect(screen.getByRole("status")).toHaveTextContent(strings.redisForm.passwordToKeyring);
+    expect(screen.getByRole("status")).toHaveTextContent(strings.url.passwordToKeyring);
     expect(screen.getByRole("status")).toHaveTextContent(strings.url.unknownParam("foo"));
     // What the SSL mode line says itself is not said twice.
     expect(paste(field("Host"), "redis://cache.example.com")).toBe(false);

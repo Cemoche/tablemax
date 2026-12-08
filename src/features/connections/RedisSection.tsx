@@ -2,7 +2,7 @@ import type { ReactNode } from "react";
 import { strings } from "../../lib/strings";
 import { tip } from "../../lib/tooltip";
 import type { ConnectionConfig } from "../../lib/types";
-import { blankRedis, redisDatabaseError, redisHostError, redisSeparatorError } from "./connectionDraft";
+import { blankRedis, redisDatabaseError, redisSeparatorError } from "./connectionDraft";
 import { fieldClass, inlineLabelClass, labelClass, rowClass } from "./formStyles";
 
 // The Redis line of the connection form (plan redis-01 Task 2, spec §4 "Connexion"): the
@@ -25,18 +25,6 @@ function ErrorRow({ id, children }: { id: string; children: ReactNode }) {
       </p>
     </div>
   );
-}
-
-/** The id of the message under Host (the form's Host field points to it while it shows). */
-export const REDIS_HOST_ERROR_ID = "cf-host-error";
-
-/**
- * Under the form's Host line: a host that is not one (a URL typed there, `redisHostError`).
- * The text is fixed and repeats nothing of the field.
- */
-export function RedisHostError({ host }: { host: string }) {
-  const error = redisHostError(host);
-  return error ? <ErrorRow id={REDIS_HOST_ERROR_ID}>{error}</ErrorRow> : null;
 }
 
 /**

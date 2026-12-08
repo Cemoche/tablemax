@@ -1,4 +1,5 @@
-//! Shared helpers for the database integration tests (PostgreSQL, MySQL/MariaDB, MongoDB).
+//! Shared helpers for the database integration tests (PostgreSQL, MySQL/MariaDB, MongoDB,
+//! SQL Server, ClickHouse).
 #![allow(dead_code)]
 
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -76,6 +77,86 @@ pub fn mongo_urls() -> Vec<String> {
 /// User `reader` (`read` on tablemax_test only) on the first MongoDB server.
 pub fn mongo_reader_url() -> String {
     urls_from_env("TABLEMAX_TEST_MONGO_READER_URL").remove(0)
+}
+
+/// The URLs of a server that is started on demand, from `raw`, the value of `var`. When the
+/// variable is absent or empty: `None` with a message on stderr (the test returns at once:
+/// a skip), or a panic when the server is `required`, so a run that asked for the server
+/// never passes without it.
+pub fn urls_or_skip(var: &str, raw: Option<&str>, required: bool) -> Option<Vec<String>> {
+    let urls: Vec<String> = raw
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .collect();
+    if !urls.is_empty() {
+        return Some(urls);
+    }
+    let hint = "start SQL Server with `TABLEMAX_TEST_SQLSERVER=1 pnpm test:rust` \
+                (TABLEMAX_TEST_SQLSERVER=1 for scripts/test-dbs.sh up and env)";
+    if required {
+        panic!("{var} is not set although SQL Server is required here: {hint}");
+    }
+    eprintln!("skipped: {var} is not set; to run this test, {hint}");
+    None
+}
+
+/// Whether the run asked for SQL Server, from `raw`, the value of `TABLEMAX_TEST_SQLSERVER`:
+/// `1` asks for it (the SQL Server workflow of the CI does), absent or empty does not. Any
+/// other value panics, as `scripts/test-dbs.sh` refuses it: `true` or `0` must not end in
+/// tests that skip without a word.
+pub fn sqlserver_asked(raw: Option<&str>) -> bool {
+    match raw {
+        Some("1") => true,
+        None | Some("") => false,
+        Some(other) => panic!(
+            "TABLEMAX_TEST_SQLSERVER='{other}' is not understood: set it to 1 to run the SQL \
+             Server tests, or unset it"
+        ),
+    }
+}
+
+/// SQL Server is required, not skipped, when the run asked for it.
+fn mssql_required() -> bool {
+    sqlserver_asked(std::env::var("TABLEMAX_TEST_SQLSERVER").ok().as_deref())
+}
+
+/// SQL Server servers, login `sa`; `None` (skip) when the on-demand server was not started.
+/// A test starts with `let Some(urls) = common::mssql_urls() else { return };`.
+pub fn mssql_urls() -> Option<Vec<String>> {
+    let var = "TABLEMAX_TEST_MSSQL_URLS";
+    urls_or_skip(var, std::env::var(var).ok().as_deref(), mssql_required())
+}
+
+/// Login `reader` (`db_datareader` on tablemax_test only) on the first SQL Server; `None`
+/// (skip) when the on-demand server was not started.
+pub fn mssql_reader_url() -> Option<String> {
+    let var = "TABLEMAX_TEST_MSSQL_READER_URL";
+    urls_or_skip(var, std::env::var(var).ok().as_deref(), mssql_required()).map(|mut u| u.remove(0))
+}
+
+/// ClickHouse servers over HTTP (`http://user:pass@host:port/db`), user `tablemax` (every
+/// right).
+pub fn clickhouse_urls() -> Vec<String> {
+    urls_from_env("TABLEMAX_TEST_CLICKHOUSE_URLS")
+}
+
+/// User `reader` (`readonly = 1`, `SELECT` on tablemax_test only) on the first ClickHouse
+/// server.
+pub fn clickhouse_reader_url() -> String {
+    urls_from_env("TABLEMAX_TEST_CLICKHOUSE_READER_URL").remove(0)
+}
+
+/// Host port of the HTTPS interface of the first ClickHouse server (same host as its URL).
+pub fn clickhouse_tls_port() -> u16 {
+    let var = "TABLEMAX_TEST_CLICKHOUSE_TLS_PORT";
+    let raw = std::env::var(var).unwrap_or_else(|_| {
+        panic!("{var} is not set: run `pnpm test:rust` (scripts/test-dbs.sh up)")
+    });
+    raw.parse()
+        .unwrap_or_else(|_| panic!("{var} is not a port: {raw}"))
 }
 
 /// MongoDB params from `mongodb://user:pass@host:port/db?authSource=…` (TLS `Disable`;
@@ -170,16 +251,18 @@ pub fn ssh_file(name: &str) -> std::path::PathBuf {
     std::path::Path::new(&dir).join(name)
 }
 
-fn percent_decode(s: &str) -> String {
+/// Decodes `%XX` escapes (two hex digits); anything else, a lone `%` included, stays.
+pub fn percent_decode(s: &str) -> String {
     let b = s.as_bytes();
+    let hex = |c: u8| (c as char).to_digit(16);
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
         if b[i] == b'%'
-            && i + 2 < b.len()
-            && let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16)
+            && let Some(&[hi, lo]) = b.get(i + 1..i + 3)
+            && let (Some(hi), Some(lo)) = (hex(hi), hex(lo))
         {
-            out.push(v);
+            out.push((hi * 16 + lo) as u8);
             i += 3;
         } else {
             out.push(b[i]);

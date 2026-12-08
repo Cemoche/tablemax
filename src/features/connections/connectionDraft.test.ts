@@ -8,19 +8,21 @@ import {
   connectionSubtitle,
   driverPatch,
   forBackend,
+  hostProblem,
   mongoHostsText,
   normalize,
   parseMongoHosts,
   rebaseDraft,
   redisDatabaseError,
-  redisHostError,
   redisProblem,
   redisSeparatorError,
   sameDraft,
   sqliteFileDraft,
   sslModePicked,
   takeUriPassword,
+  tidyHost,
   unwrapMongoUri,
+  urlPasswordMovesStorage,
   withMongoUri,
   withSslChoice,
   withSslMode,
@@ -101,6 +103,102 @@ test("SQL Server drafts: no verify-ca, no client certificate", () => {
   // The password is kept like the other server drivers; no MongoDB settings.
   expect(normalize(remote).passwordMode).toBe("keyring");
   expect(normalize(remote).mongo ?? null).toBeNull();
+});
+
+describe("hostProblem: a Host that cannot be used, with fixed text (#327)", () => {
+  const ms = cfg(null, { kind: "sqlServer", host: "db.example.com", port: 1433 });
+  const t = strings.sqlServer.form;
+
+  test("a plain server name, an IP address or an IPv6 literal is fine", () => {
+    for (const host of ["srv", "db.example.com", "10.0.0.5", "::1", "[fe80::1]", " db.example.com "]) {
+      expect(hostProblem({ ...ms, host }), host).toBeNull();
+    }
+  });
+
+  test("a URL or user:password@host is not a server: its password would be saved as the host", () => {
+    const hosts = [
+      "sqlserver://sa:PW@db.example.com",
+      "mssql://sa:PW@db.example.com",
+      "sa:PW@db.example.com",
+      "sa@db.example.com",
+      "db.example.com/shop",
+      "db example com",
+      "db.example.com\tshop",
+    ];
+    for (const host of hosts) {
+      expect(hostProblem({ ...ms, host }), host).toBe(strings.form.hostOnly);
+      // Through a tunnel too.
+      expect(hostProblem({ ...ms, host, ssh: ssh() }), host).toBe(strings.form.hostOnly);
+    }
+  });
+
+  test("named instance: server\\INSTANCE says to give the port", () => {
+    expect(hostProblem({ ...ms, host: "srv\\SQLEXPRESS" })).toBe(t.namedInstance);
+    expect(hostProblem({ ...ms, host: "10.0.0.5\\INST", ssh: ssh() })).toBe(t.namedInstance);
+    expect(t.namedInstance).toMatch(/port/i);
+  });
+
+  test("protocol prefix: tcp:server, np:, lpc:, admin:", () => {
+    for (const host of ["tcp:db.example.com", "TCP:db.example.com,1433", "np:srv", "lpc:srv", "admin:srv"]) {
+      expect(hostProblem({ ...ms, host }), host).toBe(t.protocolPrefix);
+    }
+  });
+
+  test("local aliases: (local), (localdb)\\…, a dot", () => {
+    for (const host of ["(local)", "(LocalDB)\\MSSQLLocalDB", ".", " . "]) {
+      expect(hostProblem({ ...ms, host }), host).toBe(t.localAlias);
+    }
+  });
+
+  test("server,port is fine (tidyHost splits it); a comma without a port is not", () => {
+    expect(hostProblem({ ...ms, host: "db.example.com,1433" })).toBeNull();
+    // The port is still to be typed: no error flashes under the field.
+    expect(hostProblem({ ...ms, host: "db.example.com," })).toBeNull();
+    for (const host of ["db.example.com,0", "db.example.com,70000", "db.example.com,abc", "a,b,1433"]) {
+      expect(hostProblem({ ...ms, host }), host).toBe(t.commaPort);
+    }
+  });
+
+  test("only SQL Server and Redis (#297) are checked for now (#483); SQLite has no host", () => {
+    for (const kind of ["postgres", "mySql", "mariaDb", "mongoDb", "sqlite"] as const) {
+      for (const host of ["srv\\SQLEXPRESS", "/var/run/postgresql", "u:PW@h", "(local)", "h,1433"]) {
+        expect(hostProblem({ ...ms, kind, host }), `${kind} ${host}`).toBeNull();
+      }
+    }
+  });
+});
+
+test("tidyHost: SQL Server's server,port becomes Host and Port; spaces around a host go", () => {
+  const ms = cfg(null, { kind: "sqlServer", host: "db.example.com,1444", port: 1433 });
+  expect(tidyHost(ms)).toMatchObject({ host: "db.example.com", port: 1444 });
+  expect(tidyHost({ ...ms, host: " 10.0.0.5 , 50123 " })).toMatchObject({ host: "10.0.0.5", port: 50123 });
+  // Not a port: left for hostProblem to refuse.
+  const bad = { ...ms, host: "db.example.com,0" };
+  expect(tidyHost(bad)).toBe(bad);
+  expect(tidyHost({ ...ms, host: " db.example.com " })).toMatchObject({ host: "db.example.com", port: 1433 });
+  // A comma left without its port is dropped.
+  expect(tidyHost({ ...ms, host: "db.example.com, " })).toMatchObject({ host: "db.example.com", port: 1433 });
+  expect(tidyHost({ ...ms, kind: "mySql", host: "db.example.com," }).host).toBe("db.example.com,");
+  const clean = { ...ms, host: "db.example.com" };
+  expect(tidyHost(clean)).toBe(clean);
+  // A comma means nothing to the other engines.
+  expect(tidyHost({ ...ms, kind: "postgres" })).toMatchObject({ host: "db.example.com,1444", port: 1433 });
+  const lite = cfg(null, { kind: "sqlite", host: " x " });
+  expect(tidyHost(lite)).toBe(lite);
+});
+
+test("a URL's password sets the storage to the keyring, where its field is; without one the storage stays (#327)", () => {
+  const ask = cfg(null, { passwordMode: "ask" });
+  const imported = { kind: "sqlServer" as const, host: "db.example.com", port: 1433 };
+  expect(withUrlImport(ask, imported, "pw").passwordMode).toBe("keyring");
+  expect(urlPasswordMovesStorage(ask, imported, "pw")).toBe(true);
+  expect(withUrlImport(ask, imported, null).passwordMode).toBe("ask");
+  expect(withUrlImport(ask, imported).passwordMode).toBe("ask");
+  expect(urlPasswordMovesStorage(ask, imported, null)).toBe(false);
+  // Already the keyring: nothing to say.
+  expect(urlPasswordMovesStorage(cfg(null), imported, "pw")).toBe(false);
+  // The password is no part of the draft.
+  expect(JSON.stringify(withUrlImport(ask, imported, "s3cret"))).not.toContain("s3cret");
 });
 
 test("SQLite is sent without SSH settings", () => {
@@ -380,10 +478,9 @@ describe("Redis drafts (#297)", () => {
     expect(redisSeparatorError("123456789")).toBe(strings.redisForm.separatorTooLong);
   });
 
-  test("a Redis host with @, / or a space is not a host: a URL typed there carries its password (review of #479)", () => {
-    for (const ok of ["localhost", "cache.example.com", "10.0.0.5", "::1", "[::1]", "2001:db8::7", ""]) {
-      expect(redisHostError(ok), ok).toBeNull();
-      expect(redisProblem(redis({ host: ok })), ok).toBeNull();
+  test("a Redis host with @, / or a space inside is not a host: a URL typed there carries its password (review of #479)", () => {
+    for (const ok of ["localhost", "cache.example.com", "10.0.0.5", "::1", "[::1]", "2001:db8::7", "", " h ", "srv\\x"]) {
+      expect(hostProblem(redis({ host: ok })), ok).toBeNull();
     }
     for (const bad of [
       "redis://u:s3cretPW@cache.example.com",
@@ -391,17 +488,16 @@ describe("Redis drafts (#297)", () => {
       ":s3cretPW@h",
       "u@h",
       "h/2",
+      "/run/redis.sock",
       "h :6379",
-      " h",
-      "h\t",
     ]) {
-      expect(redisHostError(bad), bad).toBe(strings.redisForm.hostInvalid);
-      expect(redisProblem(redis({ host: bad })), bad).toBe(strings.redisForm.hostInvalid);
+      expect(hostProblem(redis({ host: bad })), bad).toBe(strings.form.hostOnly);
+      expect(hostProblem(redis({ host: bad, ssh: ssh() })), bad).toBe(strings.form.hostOnly);
     }
-    // A fixed message: it repeats nothing of the field.
-    expect(strings.redisForm.hostInvalid).not.toMatch(/s3cretPW|cache\.example/);
-    // The other drivers are not held (their forms have no such check yet).
-    expect(redisProblem({ ...blankConnection(), host: "u:pw@h" })).toBeNull();
+    // The one rule and the one fixed message of every checked engine: nothing of the field.
+    expect(strings.form.hostOnly).not.toMatch(/s3cretPW|cache\.example/);
+    // Not `redisProblem`'s: the Host has its own line and its own hold.
+    expect(redisProblem(redis({ host: "u:pw@h" }))).toBeNull();
   });
 
   test("forBackend writes a Redis database index in its plain form: 007 is 7 (review of #479)", () => {
@@ -442,8 +538,9 @@ describe("Redis drafts (#297)", () => {
     const pg = withUrlImport(redis({ redis: { separator: "/" } }), { kind: "postgres", host: "db", port: 5432, database: "shop" }, null);
     expect(pg).toMatchObject({ kind: "postgres", passwordMode: "keyring", database: "shop" });
     expect(pg.redis ?? null).toBeNull();
-    // The other engines: unchanged (the draft keeps its storage).
-    expect(withUrlImport({ ...blank, passwordMode: "ask" }, { kind: "mySql", host: "h" }, "pw").passwordMode).toBe("ask");
+    // The other engines: the shared rule (a URL's password sets the keyring), nothing of Redis.
+    expect(withUrlImport({ ...blank, passwordMode: "ask" }, { kind: "mySql", host: "h" }, "pw").passwordMode).toBe("keyring");
+    expect(withUrlImport({ ...blank, passwordMode: "ask" }, { kind: "mySql", host: "h" }, null).passwordMode).toBe("ask");
   });
 
   test("connectionSubtitle names a Redis database db<N>", () => {

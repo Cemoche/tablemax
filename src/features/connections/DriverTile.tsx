@@ -16,6 +16,7 @@ const TILES: Partial<Record<DriverKind, DriverTileLook>> = {
   postgres: { monogram: "Pg", className: "bg-driver-pg text-driver-pg-text" },
   mySql: { monogram: "My", className: "bg-driver-my text-driver-my-text" },
   mariaDb: { monogram: "Ma", className: "bg-driver-ma text-driver-ma-text" },
+  sqlServer: { monogram: "Ms", className: "bg-driver-ms text-driver-ms-text" },
   sqlite: { monogram: "SL", className: "bg-driver-sl text-driver-sl-text" },
   redis: { monogram: "Rd", className: "bg-driver-rd text-driver-rd-text" },
 };

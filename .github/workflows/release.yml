@@ -3,11 +3,13 @@ name: Release
 # Linux packages (.deb + AppImage) built on Ubuntu 22.04, so they run on 22.04 and newer
 # (glibc 2.35), smoke-tested on Ubuntu 24.04. The AppImage tools are pinned by version and
 # SHA-256 (scripts/release-tools.sh).
-# - tag v<version> (e.g. v0.2.0, v0.2.0-beta.1): build, test, publish a GitHub Release;
+# Windows installer (NSIS, x64, per user): jobs build-windows and smoke-windows. It is NOT
+# signed (the project has no code-signing certificate): the release notes and the README say
+# so, with the SmartScreen steps and how to check the download against SHA256SUMS.
+# - tag v<version> (e.g. v0.2.0, v0.2.0-beta.1): build, test, publish a GitHub Release with
+#   the Linux packages, the Windows installer and SHA256SUMS;
 # - pull request touching the packaging, or a manual run: build and test only, the
 #   packages are kept as workflow artifacts for 14 days.
-# Windows installer (NSIS, x64, per user, unsigned): jobs build-windows and smoke-windows,
-# built and smoke-tested but not published yet (plan distribution-01, Task 6).
 on:
   push:
     tags: ["v*"]
@@ -79,7 +81,7 @@ jobs:
           ls -l packages
           # dist/ is the frontend build embedded in the app: the font licence must be in it.
           dist="$(realpath -m "src-tauri/$(jq -r .build.frontendDist src-tauri/tauri.conf.json)")"
-          bash scripts/release-files.sh packages "$dist"
+          bash scripts/release-files.sh --platform linux packages "$dist"
       - name: No binary needs a glibc newer than Ubuntu 22.04's
         run: bash scripts/release-smoke.sh glibc "$GLIBC_FLOOR" packages/*.deb packages/*.AppImage
       - name: The AppImage was made with the pinned tools only
@@ -260,10 +262,47 @@ jobs:
         run: |
           Write-Output "::error::release-smoke-windows.ps1 passed on an empty file"
           exit 1
+      # README "Download" > Windows gives two PowerShell lines to check the installer against
+      # SHA256SUMS before passing the SmartScreen warning. They are run here as written (the
+      # file name aside), in Windows PowerShell 5.1, the one every Windows has, on a
+      # SHA256SUMS laid out as sha256sum writes it in the publish job (lower case, two
+      # spaces, LF): they must say True for the installer and False for a changed copy.
+      - name: The README's checksum check accepts the installer and refuses a changed copy
+        if: ${{ !cancelled() }}
+        shell: powershell
+        run: |
+          $version = (Get-Content -Raw src-tauri/tauri.conf.json | ConvertFrom-Json).version
+          $name = "TableMax_${version}_x64-setup.exe"
+          $work = Join-Path $env:RUNNER_TEMP 'checksum-check'
+          New-Item -ItemType Directory -Force -Path $work | Out-Null
+          Copy-Item -LiteralPath "packages/$name" -Destination $work
+          Set-Location -LiteralPath $work
+          $hash = (Get-FileHash -LiteralPath $name -Algorithm SHA256).Hash.ToLower()
+          $sums = ('0' * 64) + "  TableMax_${version}_amd64.deb`n" + "$hash  $name`n"
+          [IO.File]::WriteAllText((Join-Path $work 'SHA256SUMS'), $sums)
+          function Test-Download {
+            $expected = (Select-String -Path SHA256SUMS -Pattern '_x64-setup\.exe$').Line.Split(' ')[0]
+            (Get-FileHash $name -Algorithm SHA256).Hash -eq $expected
+          }
+          $genuine = Test-Download
+          Add-Content -LiteralPath $name -Value 'x'
+          $changed = Test-Download
+          Write-Output "PowerShell $($PSVersionTable.PSVersion): installer -> $genuine, changed copy -> $changed"
+          if ($genuine -isnot [bool] -or -not $genuine) {
+            Write-Output '::error::the README checksum check did not print True for the installer'
+            exit 1
+          }
+          if ($changed -isnot [bool] -or $changed) {
+            Write-Output '::error::the README checksum check did not print False for a changed copy'
+            exit 1
+          }
+          Write-Output 'ok   the README checksum check says True for the installer, False for a changed copy'
 
+  # Runs on a tag only, after every smoke test. It needs no secret besides the job token:
+  # nothing is signed here (no Windows code-signing certificate, no updater signature).
   publish:
     name: Publish the GitHub Release
-    needs: smoke
+    needs: [smoke, smoke-windows]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -271,13 +310,23 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v7
+      # The packages the smoke tests ran on, by artifact name: download-artifact fails when
+      # a download does not match the digest recorded at upload (digest-mismatch: error, its
+      # default).
       - uses: actions/download-artifact@v8
         with:
           name: tablemax-linux
           path: packages
+      - uses: actions/download-artifact@v8
+        with:
+          name: tablemax-windows
+          path: packages
       - name: Checksums
-        working-directory: packages
-        run: sha256sum -- *.deb *.AppImage | tee SHA256SUMS
+        run: |
+          # The .deb, the AppImage and the Windows installer, and nothing else in packages/.
+          list="$(bash scripts/release-files.sh packages)"
+          mapfile -t files <<<"$list"
+          (cd packages && sha256sum -- "${files[@]##*/}" | tee SHA256SUMS)
       - name: Create the release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -286,15 +335,23 @@ jobs:
           prerelease=()
           if [[ "$version" == *-* ]]; then prerelease=(--prerelease); fi
           notes="$(cat <<EOF
-          Linux x86_64, built on Ubuntu 22.04: runs on Ubuntu 22.04 / Debian 12 and newer.
+          **Windows** 10 (version 1809 or later) and 11, x64: download \`TableMax_${version}_x64-setup.exe\` and run it. It installs for your user only, without administrator rights.
+
+          - The installer is **not signed**: TableMax has no code-signing certificate, so Windows cannot tell who made the file and SmartScreen shows "Windows protected your PC". Check the download first (next line), then choose **More info → Run anyway**.
+          - Check the download: in PowerShell, \`Get-FileHash TableMax_${version}_x64-setup.exe -Algorithm SHA256\` must print the hash written before that file name in \`SHA256SUMS\` (upper or lower case). It shows that the file is the one published here, complete and unchanged; it is not a signature.
+
+          **Linux** x86_64, built on Ubuntu 22.04: runs on Ubuntu 22.04 / Debian 12 and newer.
 
           - **Ubuntu / Debian**: download the \`.deb\`, then \`sudo apt install ./TableMax_${version}_amd64.deb\` and run \`tablemax\`.
           - **Other distributions**: download the \`.AppImage\`, \`chmod +x\` it and run it (needs FUSE: \`fusermount3\` or \`fusermount\`; otherwise \`APPIMAGE_EXTRACT_AND_RUN=1\`).
           - Check the download: \`sha256sum -c SHA256SUMS --ignore-missing\`.
 
-          Windows and macOS builds are not available yet (#20, #21).
+          macOS: not available yet (#20).
           EOF
           )"
-          mapfile -t files < <(bash scripts/release-files.sh packages)
+          # Checked again with SHA256SUMS in place: it must list the three packages and match
+          # them. A failure stops here, before anything is public.
+          list="$(bash scripts/release-files.sh packages)"
+          mapfile -t files <<<"$list"
           gh release create "$GITHUB_REF_NAME" "${files[@]}" \
             --verify-tag --title "TableMax $version" --generate-notes --notes "$notes" "${prerelease[@]}"

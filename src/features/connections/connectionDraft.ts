@@ -5,8 +5,9 @@ import {
   isSshPassphraseRequired,
   isSshPasswordRequired,
 } from "../../lib/errors";
+import { splitCommaPort } from "../../lib/connectionUrl";
 import { MONGO_REPEATABLE_OPTION, mongoUriPassword } from "../../lib/mongoUri";
-import { isRedisHost, redisDbIndex } from "../../lib/redisUrl";
+import { redisDbIndex } from "../../lib/redisUrl";
 import { defaultSslMode, defaultSslModeFor, isLocalHost, sslModesFor } from "../../lib/ssl";
 import { strings } from "../../lib/strings";
 import {
@@ -32,7 +33,7 @@ const DEFAULT_PORT: Record<DriverKind, number> = {
 };
 
 /** Does the driver take a client certificate and key? MongoDB and SQL Server take a CA file only. */
-const takesClientCert = (kind: DriverKind): boolean => {
+export const takesClientCert = (kind: DriverKind): boolean => {
   switch (kind) {
     case "postgres":
     case "mySql":
@@ -80,15 +81,6 @@ export const blankRedis = (): RedisSettings => ({ separator: ":" });
 const REDIS_SEPARATOR_MAX_CHARS = 8;
 
 /**
- * What is wrong with a Redis host: it holds an "@", a "/" or white space, so it is a URL
- * (or a piece of one) written in the host field, maybe with its password. The message is
- * fixed: it repeats nothing of the field. Null when it is fine.
- */
-export function redisHostError(host: string): string | null {
-  return isRedisHost(host) ? null : strings.redisForm.hostInvalid;
-}
-
-/**
  * What is wrong with a Redis database field: it is an index (digits, 0 to 2^31 - 1), or
  * empty for database 0. Null when it is fine.
  */
@@ -104,18 +96,13 @@ export function redisSeparatorError(separator: string): string | null {
 }
 
 /**
- * Why a Redis draft cannot be saved, tested, opened or copied as a URL as it is: a host
- * that is not one (it would be saved with the password a typed URL carries), and what the
- * backend's `check_redis_config` would refuse, said next to the field instead. Null for a
- * draft that can, and for the other drivers.
+ * Why a Redis draft cannot be saved, tested or opened as it is (what the backend's
+ * `check_redis_config` would refuse, said next to the field instead); null for a draft
+ * that can, and for the other drivers. Its Host is checked with every engine's (`hostProblem`).
  */
 export function redisProblem(c: ConnectionConfig): string | null {
   if (c.kind !== "redis") return null;
-  return (
-    redisHostError(c.host) ??
-    redisDatabaseError(c.database) ??
-    redisSeparatorError((c.redis ?? blankRedis()).separator)
-  );
+  return redisDatabaseError(c.database) ?? redisSeparatorError((c.redis ?? blankRedis()).separator);
 }
 
 /**
@@ -240,6 +227,72 @@ export const sslChoiceOf = (c: ConnectionConfig | null, sslExplicit: boolean): S
   c && sslModePicked(c, sslExplicit) ? c.ssl.mode : null;
 
 /**
+ * The engines whose Host is checked as text: a server name or an IP address, nothing else.
+ * SQL Server and Redis (#297: no Unix socket yet, so no "/" either); the other engines
+ * join here (#483: PostgreSQL's Host may be a socket path, which starts with "/").
+ */
+const hostIsCheckedAsText = (kind: DriverKind): boolean => {
+  switch (kind) {
+    case "sqlServer":
+    case "redis":
+      return true;
+    case "postgres":
+    case "mySql":
+    case "mariaDb":
+    case "sqlite":
+    case "mongoDb":
+      return false;
+  }
+};
+
+/** `server,` with no port after the comma (yet). */
+const TRAILING_COMMA = /\s*,\s*$/;
+
+/**
+ * What SQL Server tools accept as a server and this form cannot use: `(local)`, `(localdb)…`
+ * and `.`; `server\INSTANCE`, which would have to be looked up on the server (SQL Browser,
+ * UDP 1434); a protocol prefix; a comma not followed by a port (`server,1433` itself is
+ * fine: `tidyHost` makes it Host and Port; so is `server,` while its port is being typed,
+ * which `tidyHost` reads as `server`).
+ */
+function sqlServerHostProblem(host: string): string | null {
+  const t = strings.sqlServer.form;
+  if (host === "." || host.startsWith("(")) return t.localAlias;
+  if (host.includes("\\")) return t.namedInstance;
+  if (/^(?:tcp|np|lpc|admin):/i.test(host)) return t.protocolPrefix;
+  const named = host.replace(TRAILING_COMMA, "");
+  if (named.includes(",") && splitCommaPort(named) === null) return t.commaPort;
+  return null;
+}
+
+/**
+ * Why the Host of `c` cannot be used, or null. The form says it under the field and holds
+ * Save, Test and Connect, so the text goes nowhere: not to the store, not to a command.
+ * A host with "@", "/" (so "://" too) or a space inside is a URL or `user:password@host`,
+ * not a server: saved, its password would sit in the stored settings. Every message is
+ * fixed text: what to do instead, nothing of what was typed.
+ */
+export function hostProblem(c: ConnectionConfig): string | null {
+  if (c.kind === "sqlite") return null;
+  const host = c.host.trim();
+  if (hostIsCheckedAsText(c.kind) && /[@/\s]/.test(host)) return strings.form.hostOnly;
+  return c.kind === "sqlServer" ? sqlServerHostProblem(host) : null;
+}
+
+/**
+ * `c` with its Host as the form keeps it once typed (on leaving the field, and before the
+ * config is sent): no space around it, and SQL Server's `server,1433` as Host and Port.
+ */
+export function tidyHost(c: ConnectionConfig): ConnectionConfig {
+  if (c.kind === "sqlite") return c;
+  const comma = c.kind === "sqlServer" ? splitCommaPort(c.host) : null;
+  if (comma) return { ...c, ...comma };
+  const trimmed = c.host.trim();
+  const host = c.kind === "sqlServer" ? trimmed.replace(TRAILING_COMMA, "") : trimmed;
+  return host === c.host ? c : { ...c, host };
+}
+
+/**
  * The config sent to the backend. The agent has no secret; key auth with no
  * passphrase typed nor stored (`stored` = the saved SSH settings) is an unencrypted
  * key ("none"), so Save does not ask for a passphrase the key does not have. A MongoDB
@@ -296,12 +349,11 @@ export function connectionSubtitle(c: ConnectionConfig): string {
 /**
  * The form's draft after Import from URL…: the URL's fields over `c`. The connection keeps
  * who it is (id, name, colour, tag, group, safe mode); a draft without a name takes the
- * database (the file name for SQLite, the host for Redis, else the host).
- *
- * `password` is the one the URL carried (it is not kept here: the form puts it in its
- * password field). Redis only: with one, storage goes to the keyring, where the form shows
- * that field; without one, a draft that becomes a Redis connection has no password (the
- * Redis default), and a Redis draft keeps its storage.
+ * database (the file name for SQLite, the host for Redis, else the host). A URL with a
+ * `password` sets the storage to the keyring, where the Password field is: under "Ask each
+ * time" the password would otherwise wait unseen in the form (`urlPasswordMovesStorage`
+ * tells the form to say so). Redis only: without a password in the URL, a draft that
+ * becomes a Redis connection has none (the Redis default), and a Redis draft keeps its storage.
  */
 export function withUrlImport(
   c: ConnectionConfig,
@@ -320,11 +372,11 @@ export function withUrlImport(
   };
   // MongoDB settings belong to a MongoDB connection only.
   if (next.kind !== "mongoDb" && next.mongo) next.mongo = null;
+  if (password !== null && next.kind !== "sqlite") next.passwordMode = "keyring";
   if (next.kind === "redis") {
     // The separator is a local choice, not in a URL.
     next.redis = (c.kind === "redis" ? c.redis : null) ?? blankRedis();
-    if (password !== null) next.passwordMode = "keyring";
-    else if (c.kind !== "redis") next.passwordMode = "none";
+    if (password === null && c.kind !== "redis") next.passwordMode = "none";
   } else if (c.kind === "redis") {
     next.redis = null;
     if (next.passwordMode === "none" && next.kind !== "sqlite") next.passwordMode = "keyring";
@@ -338,6 +390,13 @@ export function withUrlImport(
         : (next.database ?? next.host);
   return { ...next, name };
 }
+
+/** Did importing a URL with `password` over `c` change its password storage (`withUrlImport`)? */
+export const urlPasswordMovesStorage = (
+  c: ConnectionConfig,
+  imported: Partial<ConnectionConfig>,
+  password: string | null,
+): boolean => password !== null && imported.kind !== "sqlite" && c.passwordMode !== "keyring";
 
 /**
  * The form's draft after a MongoDB URI typed in its URI field: the URI's fields over `c`.
