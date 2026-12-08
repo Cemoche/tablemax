@@ -98,9 +98,14 @@ fn glob_match(pattern: &str, text: &str) -> bool {
 }
 
 /// `~/…` for paths under `home`, so messages do not spell out the user's home directory.
+/// The part under `home` is joined with `/` on every system (Windows included), like the
+/// paths written in the config file, never a mix of `/` and `\`.
 fn display_path(path: &Path, home: &Path) -> String {
     match path.strip_prefix(home) {
-        Ok(rest) => format!("~/{}", rest.display()),
+        Ok(rest) => {
+            let parts: Vec<_> = rest.iter().map(|c| c.to_string_lossy()).collect();
+            format!("~/{}", parts.join("/"))
+        }
         Err(_) => path.display().to_string(),
     }
 }

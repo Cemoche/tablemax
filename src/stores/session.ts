@@ -430,9 +430,9 @@ export function parseSnapshot(json: string): SessionSnapshot | null {
   return { version: 1, activeWorkspaceIndex: active, workspaces };
 }
 
-/** No dialect for a document connection (MongoDB). */
+/** No dialect for a document (MongoDB) or key-value (Redis) connection. */
 const dialectOf = (kind: DriverKind): Dialect | null =>
-  kind === "mongoDb" ? null : kind === "mariaDb" ? "mySql" : kind;
+  kind === "mongoDb" || kind === "redis" ? null : kind === "mariaDb" ? "mySql" : kind;
 
 /** The grid view a stored one stands for (a fresh copy). */
 const gridView = (v: SessionGridView): GridView => ({
@@ -514,6 +514,7 @@ function restoredWorkspaces(
       color: cfg.color,
       envTag: cfg.envTag,
       dialect: dialectOf(cfg.kind),
+      kind: cfg.kind,
       status: "disconnected",
       database: sw.database,
       // Until it connects, only the saved schema is known (the sidebar is not shown).

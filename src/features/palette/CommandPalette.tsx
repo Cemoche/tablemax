@@ -13,7 +13,7 @@ import { useChrome, useOnRequest } from "../../stores/chrome";
 import { useConnections } from "../../stores/connections";
 import { useSettings } from "../../stores/settings";
 import { type Workspace, capabilitiesOf, useWorkspaces } from "../../stores/workspaces";
-import { focusActiveTab } from "../workspace/focusActiveTab";
+import { focusActiveTab, inUnfocusedPane, restoreFocus } from "../workspace/focusActiveTab";
 import { tabKindLabel } from "../workspace/tabInfo";
 import { type ActionCtx, visibleActions } from "./actions";
 import { rank } from "./fuzzy";
@@ -85,12 +85,16 @@ export function CommandPalette(props: Props) {
     setSub(null);
     const el = returnFocus.current;
     returnFocus.current = null;
-    if (el instanceof HTMLElement) el.focus();
+    if (!(el instanceof HTMLElement)) return;
+    // Not into the pane that is not the focused one (split view): its content takes it.
+    if (inUnfocusedPane(el)) focusActiveTab();
+    else el.focus();
   };
   /**
    * Closes, runs the action (palette still mounted, so an action may focus its own
-   * target), then gives focus back to the opener only if nothing else holds it and the
-   * opener still exists: a tab or object the action opened keeps its own focus.
+   * target), then gives focus back to the opener only if nothing else holds it, the opener
+   * still exists and is not in the pane the action left (split view: a tab shown in the other
+   * pane focuses that pane, which keeps it): a tab or object the action opened keeps its own focus.
    */
   const closeAfter = (fn: () => void) => {
     const el = returnFocus.current;
@@ -102,8 +106,7 @@ export function CommandPalette(props: Props) {
     setTimeout(() => {
       const active = document.activeElement;
       if (active && active !== document.body) return;
-      if (el instanceof HTMLElement && el.isConnected) el.focus();
-      else focusActiveTab();
+      restoreFocus(el);
     }, 0);
   };
   const toggle = (m: Mode) => {

@@ -5,7 +5,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use crate::driver::DriverKind;
-use crate::driver::tls::{SslConfig, default_ssl_mode};
+use crate::driver::tls::{SslConfig, default_ssl_mode_for};
 use crate::error::{AppError, AppResult, ErrorKind};
 use crate::secrets::{SecretKey, SecretKind, SecretStore};
 
@@ -114,6 +114,23 @@ pub struct MongoSettings {
     pub options: Vec<(String, String)>,
 }
 
+/// Redis-only connection settings (spec R7). A missing field takes its default.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct RedisSettings {
+    /// Splits key names into the namespace tree of the sidebar; `""` = a flat list. No
+    /// `\`, 8 characters at most (checked by the session manager).
+    pub separator: String,
+}
+
+impl Default for RedisSettings {
+    fn default() -> Self {
+        Self {
+            separator: ":".into(),
+        }
+    }
+}
+
 /// Persisted connection settings. Contains no secret fields.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -143,6 +160,10 @@ pub struct ConnectionConfig {
     /// MongoDB settings; `None` for the other drivers and for every config saved before.
     #[serde(default)]
     pub mongo: Option<MongoSettings>,
+    /// Redis settings; `None` for the other drivers and for every config saved before
+    /// (a Redis config without them uses the defaults).
+    #[serde(default)]
+    pub redis: Option<RedisSettings>,
 }
 
 pub struct ConnectionStore {
@@ -289,7 +310,7 @@ impl ConnectionStore {
     }
 
     /// Parses a stored config. A config saved before SSL settings existed (no `ssl`
-    /// key) gets the default mode for its host (`default_ssl_mode`), not the serde
+    /// key) gets the default mode for its host (`default_ssl_mode_for`), not the serde
     /// default: a remote host must not silently switch to unverified TLS. SQLite has
     /// no TLS and keeps the default.
     fn parse(json: &str) -> AppResult<ConnectionConfig> {
@@ -297,7 +318,7 @@ impl ConnectionStore {
         let legacy = value.get("ssl").is_none();
         let mut cfg: ConnectionConfig = serde_json::from_value(value).map_err(io_err)?;
         if legacy && cfg.kind != DriverKind::Sqlite {
-            cfg.ssl.mode = default_ssl_mode(&cfg.host, cfg.ssh.is_some());
+            cfg.ssl.mode = default_ssl_mode_for(cfg.kind, &cfg.host, cfg.ssh.is_some());
         }
         Ok(cfg)
     }
@@ -348,20 +369,34 @@ impl ConnectionStore {
         Ok(())
     }
 
+    /// True when a connection `id` is saved.
+    pub fn exists(&self, id: &str) -> AppResult<bool> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM connections WHERE id = ?1)",
+            params![id],
+            |r| r.get(0),
+        )
+        .map_err(io_err)
+    }
+
+    /// Deletes the connection, its workspaces in the stored session and its history, in
+    /// one transaction.
     pub fn delete(&self, id: &str) -> AppResult<()> {
         let conn = self.lock()?;
+        let tx = conn.unchecked_transaction().map_err(io_err)?;
         // Its workspaces leave the stored session first (their tabs may hold SQL text the
         // user typed); on failure the connection stays, so the delete can be retried.
-        crate::session_state::forget_connection(&conn, id)?;
-        conn.execute("DELETE FROM connections WHERE id = ?1", params![id])
+        crate::session_state::forget_connection(&tx, id)?;
+        tx.execute("DELETE FROM connections WHERE id = ?1", params![id])
             .map_err(io_err)?;
         // The history of a connection goes with it (it may hold sensitive values).
-        conn.execute(
+        tx.execute(
             "DELETE FROM query_history WHERE connection_id = ?1",
             params![id],
         )
         .map_err(io_err)?;
-        Ok(())
+        tx.commit().map_err(io_err)
     }
 }
 
@@ -522,6 +557,7 @@ mod tests {
             ssh: None,
             safe_mode: None,
             mongo: None,
+            redis: None,
         }
     }
 
@@ -544,6 +580,23 @@ mod tests {
 
     fn open(dir: &tempfile::TempDir) -> ConnectionStore {
         ConnectionStore::open(&dir.path().join("sub").join("app.db")).unwrap()
+    }
+
+    #[test]
+    fn delete_is_one_transaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(&dir);
+        let sec = MemorySecretStore::new();
+        let c = save_connection(&store, &sec, cfg("a", PasswordMode::Ask), None, None).unwrap();
+        store
+            .with_conn(|c| c.execute_batch("DROP TABLE query_history").map_err(io_err))
+            .unwrap();
+        assert!(store.delete(&c.id).is_err());
+        assert_eq!(
+            store.get(&c.id).unwrap().name,
+            "a",
+            "the history delete failed: the row stays"
+        );
     }
 
     #[test]
@@ -1208,6 +1261,57 @@ mod tests {
             "passwordMode":"keyring","group":null}"##;
         let cfg: ConnectionConfig = serde_json::from_str(json).unwrap();
         assert_eq!(cfg.mongo, None);
+    }
+
+    #[test]
+    fn old_config_has_no_redis_settings() {
+        let json = r##"{"id":"pg","name":"old","color":"#888","envTag":"dev","kind":"postgres",
+            "host":"h","port":5432,"user":"u","database":null,"sqlitePath":null,
+            "passwordMode":"keyring","group":null}"##;
+        let cfg: ConnectionConfig = serde_json::from_str(json).unwrap();
+        assert_eq!(cfg.redis, None);
+        // A Redis config: the settings round-trip; a missing separator is ":".
+        let json = r##"{"id":"r","name":"cache","color":"#888","envTag":"dev","kind":"redis",
+            "host":"h","port":6379,"user":"","database":"3","sqlitePath":null,
+            "passwordMode":"none","group":null,
+            "ssl":{"mode":"verifyFull","caFile":null,"certFile":null,"keyFile":null},
+            "redis":{"separator":"/"}}"##;
+        let cfg: ConnectionConfig = serde_json::from_str(json).unwrap();
+        assert_eq!(cfg.kind, DriverKind::Redis);
+        assert_eq!(
+            cfg.redis,
+            Some(RedisSettings {
+                separator: "/".into()
+            })
+        );
+        let v = serde_json::to_value(&cfg).unwrap();
+        assert_eq!(v["redis"], serde_json::json!({"separator": "/"}));
+        assert_eq!(v["kind"], "redis");
+        let defaults: RedisSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(defaults.separator, ":");
+        assert_eq!(RedisSettings::default(), defaults);
+    }
+
+    #[test]
+    fn legacy_redis_config_without_ssl_gets_a_redis_mode() {
+        let json = |host: &str| {
+            format!(
+                r##"{{"id":"r","name":"n","color":"#888","envTag":"dev","kind":"redis",
+                "host":"{host}","port":6379,"user":"","database":null,"sqlitePath":null,
+                "passwordMode":"none","group":null}}"##
+            )
+        };
+        assert_eq!(
+            ConnectionStore::parse(&json("localhost")).unwrap().ssl.mode,
+            SslMode::Disable
+        );
+        assert_eq!(
+            ConnectionStore::parse(&json("cache.example.com"))
+                .unwrap()
+                .ssl
+                .mode,
+            SslMode::VerifyFull
+        );
     }
 
     #[test]
