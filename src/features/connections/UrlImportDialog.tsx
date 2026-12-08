@@ -1,8 +1,9 @@
 import { Eye } from "lucide-react";
-import { useEffect, useId, useMemo, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { parseConnectionUrl } from "../../lib/connectionUrl";
 import { strings } from "../../lib/strings";
 import { tip } from "../../lib/tooltip";
+import { useModalFocus } from "../../lib/useModalFocus";
 import type { ConnectionConfig } from "../../lib/types";
 import { SecretInput } from "./SecretInput";
 
@@ -16,6 +17,8 @@ interface Props {
 /** Modal to paste a connection URL; shows what the parser warns about before opening the form. */
 export function UrlImportDialog({ onResult, onCancel, mongodb = false }: Props) {
   const [text, setText] = useState("");
+  const ref = useRef<HTMLFormElement>(null);
+  useModalFocus(ref);
   // Masked by default: a pasted URL may carry user:password@. Local state: it dies with the dialog.
   const [revealed, setRevealed] = useState(false);
   const fieldId = useId();
@@ -44,6 +47,7 @@ export function UrlImportDialog({ onResult, onCancel, mongodb = false }: Props) 
   return (
     <div className="fixed inset-0 z-10 flex items-center justify-center bg-bg/70">
       <form
+        ref={ref}
         role="dialog"
         aria-modal="true"
         aria-label={strings.url.dialogTitle}

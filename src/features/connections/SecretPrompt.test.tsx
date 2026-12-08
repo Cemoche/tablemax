@@ -2,6 +2,7 @@ import { expect, test, vi } from "vitest";
 import { fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { SecretPrompt } from "./SecretPrompt";
+import { expectModalFocus } from "../../test/modalFocus";
 
 test("each variant has its own title and label, and focuses the field", () => {
   const { rerender } = render(
@@ -51,4 +52,10 @@ test("Escape cancels", () => {
   // Taken (default prevented): the connection form behind ignores this press (#118).
   expect(fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" })).toBe(false);
   expect(onCancel).toHaveBeenCalledTimes(1);
+});
+
+test("focus: Tab and Shift+Tab stay inside, even from the body, and closing gives the focus back to the opener (#42)", async () => {
+  await expectModalFocus(
+    <SecretPrompt kind="password" connectionName="Prod" onSubmit={vi.fn()} onCancel={vi.fn()} />,
+  );
 });

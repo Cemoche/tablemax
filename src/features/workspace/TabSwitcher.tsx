@@ -26,7 +26,8 @@ export function heldModifiers(spec: string, mac: boolean = isMac()): string[] {
  * entry; each extra press advances, `tab.previous` (Ctrl+Shift+Tab) goes back; releasing
  * the held modifier activates; Escape cancels. Literally Ctrl on every platform (not
  * `Mod`), as in the plan's defaults. A combination with no modifier to hold (F6) switches
- * once per press, to the tab the list would have selected. Not while a modal is open.
+ * once per press, to the tab the list would have selected. Not while a modal is open: one
+ * opening mid-hold cancels the switch, like the window losing the focus.
  */
 export function TabSwitcher({ workspace }: { workspace: Workspace }) {
   const activateTab = useWorkspaces((s) => s.activateTab);
@@ -50,6 +51,10 @@ export function TabSwitcher({ workspace }: { workspace: Workspace }) {
       const fwd = matchCombination(e, nextSpec);
       const back = !fwd && matchCombination(e, prevSpec);
       const cur = indexRef.current;
+      if (cur !== null && isModalOpen()) {
+        set(null); // a modal opened mid-hold: the switch is off, its keys are the modal's
+        return;
+      }
       if (cur !== null) {
         if (fwd || back) {
           e.preventDefault();
@@ -80,7 +85,8 @@ export function TabSwitcher({ workspace }: { workspace: Workspace }) {
       if (cur === null || !heldRef.current.includes(e.key)) return;
       const tab = tabsByMru(wsRef.current)[cur];
       set(null);
-      if (tab) activateTab(id, tab.id);
+      // Not behind a modal opened mid-hold.
+      if (tab && !isModalOpen()) activateTab(id, tab.id);
     };
     const cancel = () => set(null);
     window.addEventListener("keydown", onKeyDown);
