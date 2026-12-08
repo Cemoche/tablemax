@@ -193,3 +193,33 @@ fn percent_decode(s: &str) -> String {
 pub fn unique_schema() -> String {
     format!("t_{}", uuid::Uuid::new_v4().simple())
 }
+
+/// The TCP ports this process listens on, read from `/proc`: the sockets in the listening
+/// state that one of this process's descriptors refers to. Proves that nothing listens.
+#[cfg(target_os = "linux")]
+pub fn listening_ports() -> Vec<u16> {
+    let own: std::collections::HashSet<String> = std::fs::read_dir("/proc/self/fd")
+        .expect("/proc/self/fd")
+        .filter_map(|entry| std::fs::read_link(entry.ok()?.path()).ok())
+        .filter_map(|link| {
+            let link = link.to_string_lossy();
+            let inode = link.strip_prefix("socket:[")?.strip_suffix(']')?;
+            Some(inode.to_string())
+        })
+        .collect();
+    let mut ports = Vec::new();
+    for table in ["/proc/self/net/tcp", "/proc/self/net/tcp6"] {
+        let Ok(text) = std::fs::read_to_string(table) else {
+            continue;
+        };
+        // sl local_address rem_address st tx:rx tr:when retrnsmt uid timeout inode ...
+        for line in text.lines().skip(1) {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            if fields.len() > 9 && fields[3] == "0A" && own.contains(fields[9]) {
+                let port = fields[1].rsplit(':').next().unwrap_or_default();
+                ports.push(u16::from_str_radix(port, 16).expect("port in /proc/net/tcp"));
+            }
+        }
+    }
+    ports
+}
