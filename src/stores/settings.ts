@@ -24,12 +24,6 @@ export const DEFAULT_SETTINGS: Settings = {
 interface SettingsState {
   settings: Settings;
   loaded: boolean;
-  /**
-   * `useSystemTitleBar` as loaded at startup, which is when Rust builds the window with it:
-   * the window keeps that title bar until the next start, whatever the settings say
-   * meanwhile. A failed load counts as true (see `load`). Read it through `ownTitleBar`.
-   */
-  systemTitleBar: boolean;
   /** Message of the last failed load/update; cleared by the next successful one. */
   error: string | null;
   /** Last value stored by the backend; what a failed update reverts to. */
@@ -40,14 +34,6 @@ interface SettingsState {
   /** Font shortcuts: `delta` on the data and the editor font sizes, each within its bounds. */
   stepFontSizes: (delta: number) => Promise<void>;
 }
-
-/**
- * The window is frameless and the toolbar is its title bar: our window buttons, resize
- * grips, drag and double-press maximize. Unknown, so off, until the settings load (#153):
- * drawn before, they would show under the system title bar of a window Rust built with it.
- */
-export const ownTitleBar = (s: Pick<SettingsState, "loaded" | "systemTitleBar">): boolean =>
-  s.loaded && !s.systemTitleBar;
 
 /** The UI never trusts a keymap entry the backend or a caller did not validate. */
 const cleaned = (s: Settings): Settings => ({ ...s, keymap: cleanKeymap(s.keymap) });
@@ -64,7 +50,6 @@ let queue: Promise<void> = Promise.resolve();
 export const useSettings = create<SettingsState>((set, get) => ({
   settings: DEFAULT_SETTINGS,
   loaded: false,
-  systemTitleBar: false,
   error: null,
   confirmed: DEFAULT_SETTINGS,
   load: async () => {
@@ -72,12 +57,9 @@ export const useSettings = create<SettingsState>((set, get) => ({
       const settings = cleaned(await ipc.settingsGet());
       applyTheme(settings.theme);
       applyInterfaceScale(settings.interfaceScale);
-      set({ settings, confirmed: settings, loaded: true, error: null, systemTitleBar: settings.useSystemTitleBar });
+      set({ settings, confirmed: settings, loaded: true, error: null });
     } catch (e) {
-      // Which title bar Rust gave the window is unknown: assume the system one, never two
-      // title bars. (A failed `settings_get` means the IPC is unusable, and our window
-      // buttons go through it too.)
-      set({ loaded: true, systemTitleBar: true, error: toAppError(e).message });
+      set({ loaded: true, error: toAppError(e).message });
     }
   },
   update: (patch) => {

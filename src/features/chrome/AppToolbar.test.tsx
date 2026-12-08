@@ -12,6 +12,7 @@ import { useQueryRuns } from "../../stores/queryRuns";
 import { DEFAULT_SETTINGS, useSettings } from "../../stores/settings";
 import { type Workspace, useWorkspaces } from "../../stores/workspaces";
 import { onWindowResized } from "../../lib/windowResize";
+import { SYSTEM_TITLE_BAR_GLOBAL } from "../../lib/windowFrame";
 import { expectSoftDisabled } from "../../test/softDisabled";
 import { useCatalog } from "../../stores/catalog";
 import { CommandPalette } from "../palette/CommandPalette";
@@ -88,7 +89,8 @@ beforeEach(() => {
   vi.resetAllMocks();
   vi.spyOn(navigator, "platform", "get").mockReturnValue("Linux x86_64");
   useConnections.setState({ items: [cfg()] });
-  useSettings.setState({ settings: DEFAULT_SETTINGS, loaded: true, systemTitleBar: false });
+  useSettings.setState({ settings: DEFAULT_SETTINGS });
+  setBuiltTitleBar(undefined);
   useChrome.setState({
     rowDetailsOpen: false,
     reloads: {},
@@ -103,6 +105,13 @@ beforeEach(() => {
   useQueryRuns.setState({ runs: {} });
 });
 afterEach(() => vi.restoreAllMocks());
+
+/** What Rust tells the page it built (its initialization script); undefined: no script. */
+const setBuiltTitleBar = (system: boolean | undefined) => {
+  const w = window as unknown as Record<string, unknown>;
+  if (system === undefined) delete w[SYSTEM_TITLE_BAR_GLOBAL];
+  else w[SYSTEM_TITLE_BAR_GLOBAL] = system;
+};
 
 test("toolbar_groups_in_spec_order", () => {
   const { header } = setup();
@@ -329,21 +338,43 @@ test("triple_press_ignored (#153): a third press neither moves nor maximizes the
   expect(ipc.windowToggleMaximize).toHaveBeenCalledTimes(1);
 });
 
-test("window_chrome_settings_order (#153): no window buttons, grips or drag before the settings load", async () => {
+test("title_bar_from_the_window (#153): a frameless window gets our title bar, whatever the settings load does", async () => {
   onPlatform("Win32");
-  useSettings.setState({ loaded: false, systemTitleBar: false });
+  setBuiltTitleBar(false);
+  vi.mocked(ipc.settingsGet).mockRejectedValue({ kind: "io", message: "boom" });
+  await useSettings.getState().load();
   const user = userEvent.setup();
   const { header } = setup();
-  // Rust may have built the window with the system title bar: ours waits for the settings.
-  expect(screen.queryByRole("group", { name: strings.window.controls })).toBeNull();
+  // Rust built the window frameless: without our buttons, grips and drag nothing could move,
+  // minimize or close it with the mouse.
+  expect(within(header).getByRole("group", { name: strings.window.controls })).toBeInTheDocument();
+  expect(document.querySelectorAll("[data-resize]")).toHaveLength(8);
+  await user.pointer({ keys: "[MouseLeft]", target: header });
+  expect(ipc.windowStartDrag).toHaveBeenCalledTimes(1);
+});
+
+test("title_bar_from_the_window (#153): unknown (no script, settings never answer) draws ours: two title bars beat none", () => {
+  setBuiltTitleBar(undefined);
+  vi.mocked(ipc.settingsGet).mockReturnValue(new Promise(() => {}));
+  void useSettings.getState().load();
+  const { header } = setup();
+  expect(within(header).getByRole("group", { name: strings.window.controls })).toBeInTheDocument();
+});
+
+test("title_bar_from_the_window (#153): a decorated window gets none of ours, and a later settings update changes nothing", async () => {
+  onPlatform("Win32");
+  setBuiltTitleBar(true);
+  const user = userEvent.setup();
+  const { header } = setup();
+  expect(within(header).queryByRole("group", { name: strings.window.controls })).toBeNull();
   expect(document.querySelectorAll("[data-resize]")).toHaveLength(0);
+  // The setting takes effect at the next start only: the window keeps the title bar it has.
+  vi.mocked(ipc.settingsSet).mockImplementation(async (x) => x);
+  await act(() => useSettings.getState().update({ useSystemTitleBar: false }));
+  expect(within(header).queryByRole("group", { name: strings.window.controls })).toBeNull();
   await user.dblClick(header);
   expect(ipc.windowStartDrag).not.toHaveBeenCalled();
   expect(ipc.windowToggleMaximize).not.toHaveBeenCalled();
-
-  act(() => useSettings.setState({ loaded: true }));
-  expect(within(header).getByRole("group", { name: strings.window.controls })).toBeInTheDocument();
-  expect(document.querySelectorAll("[data-resize]")).toHaveLength(8);
 });
 
 test("a press on the discard dialog's overlay (portalled) never moves nor maximizes the window", async () => {
@@ -461,7 +492,7 @@ test("the space around the status pill moves and maximizes the window", async ()
 });
 
 test("system_title_bar_setting_hides_window_controls", async () => {
-  useSettings.setState({ systemTitleBar: true });
+  setBuiltTitleBar(true);
   const user = userEvent.setup();
   const { header } = setup();
   expect(within(header).queryByRole("group", { name: strings.window.controls })).toBeNull();

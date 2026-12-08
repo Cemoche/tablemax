@@ -4,6 +4,7 @@ import { createPortal } from "react-dom";
 import * as ipc from "../../lib/ipc";
 import { type KeymapActionId, useAction, useEffectiveShortcut } from "../../lib/keymap";
 import { formatShortcut } from "../../lib/platform";
+import { hasSystemTitleBar } from "../../lib/windowFrame";
 import { softDisabled } from "../../lib/softDisabled";
 import { strings } from "../../lib/strings";
 import { type TipProps, tip } from "../../lib/tooltip";
@@ -13,7 +14,6 @@ import { useChrome, useOnRequest } from "../../stores/chrome";
 import { useConnections } from "../../stores/connections";
 import { usePendingChanges } from "../../stores/pendingChanges";
 import { runHasResults, useQueryRuns } from "../../stores/queryRuns";
-import { ownTitleBar, useSettings } from "../../stores/settings";
 import { type Workspace, capabilitiesOf, useWorkspaces } from "../../stores/workspaces";
 import { focusActiveTab } from "../workspace/focusActiveTab";
 import { ConfirmDialog } from "../workspace/ConfirmDialog";
@@ -70,7 +70,8 @@ interface Props {
  * restores it.
  */
 export function AppToolbar({ workspace, connectError = null, onEditConnection }: Props) {
-  const ownBar = useSettings(ownTitleBar);
+  // Our title bar (window buttons, drag, double-press maximize) only on a frameless window.
+  const ownBar = !hasSystemTitleBar();
   useTrackMaximized();
   useAction("workspace.reload", () => reloadWorkspace(workspace));
   const settingsHint = useHint(strings.settings.open, "settings.open");
