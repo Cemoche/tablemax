@@ -111,12 +111,6 @@ describe("applyAutoLimit leaves other statements unchanged", () => {
     same("select * into outfile '/tmp/x' from t", "mySql");
   });
 
-  test("SQL Server: never a LIMIT (T-SQL has none)", () => {
-    same("select * from t", "sqlServer");
-    same("select a from [dbo].[t] where a = 1;", "sqlServer");
-    same("with c as (select 1 as a) select a from c", "sqlServer");
-  });
-
   test("anything the scanner cannot vouch for", () => {
     same("select (1 from t");
     same("select 1; select 2");
@@ -157,5 +151,135 @@ describe("applyAutoLimit never mistakes an identifier for a clause", () => {
   test("a locking clause before OFFSET leaves the statement alone", () => {
     expect(al("select * from t for update offset 5", "postgres")).toBe("select * from t for update offset 5");
     expect(al("select * from t offset 5 for update", "postgres")).toBe("select * from t LIMIT 1000 offset 5 for update");
+  });
+});
+
+describe("SQL Server: an automatic TOP, never a LIMIT (T-SQL has none)", () => {
+  const top = (sql: string) => applyAutoLimit(sql, "sqlServer", 300);
+  const same = (sql: string) => expect(top(sql), sql).toBe(sql);
+
+  test("tsql_auto_top", () => {
+    expect(top("SELECT a FROM t")).toBe("SELECT TOP (300) a FROM t");
+    expect(top("SELECT DISTINCT a FROM t")).toBe("SELECT DISTINCT TOP (300) a FROM t");
+    expect(top("select all a from t")).toBe("select all TOP (300) a from t");
+    expect(top("WITH c AS (SELECT a FROM t) SELECT a FROM c")).toBe("WITH c AS (SELECT a FROM t) SELECT TOP (300) a FROM c");
+    same("SELECT TOP 5 a FROM t");
+    same("SELECT DISTINCT TOP (5) PERCENT a FROM t");
+    same("SELECT a FROM t ORDER BY a OFFSET 10 ROWS FETCH NEXT 5 ROWS ONLY");
+    same("SELECT a FROM t UNION SELECT a FROM u");
+    same("SELECT a FROM t UNION ALL SELECT a FROM u");
+    same("SELECT a FROM t EXCEPT SELECT a FROM u");
+    same("SELECT a FROM t INTERSECT SELECT a FROM u");
+    same("SELECT a INTO #copy FROM t");
+    same("SELECT a INTO dbo.copy FROM t");
+  });
+
+  test("the clause goes after SELECT, whatever is around it", () => {
+    expect(top("select * from [dbo].[t] where a = 1;")).toBe("select TOP (300) * from [dbo].[t] where a = 1;");
+    expect(top("-- rows\nselect*from t -- all\n;")).toBe("-- rows\nselect TOP (300)*from t -- all\n;");
+    expect(top("select /* c */ distinct /* d */ a from t")).toBe("select /* c */ distinct TOP (300) /* d */ a from t");
+    expect(top(";with c (a) as (select 1), d as (select 2 as b) select a, b from c, d;")).toBe(
+      ";with c (a) as (select 1), d as (select 2 as b) select TOP (300) a, b from c, d;",
+    );
+    expect(top("select a from t with (nolock) where a in (select top 1 b from u) order by a option (recompile)")).toBe(
+      "select TOP (300) a from t with (nolock) where a in (select top 1 b from u) order by a option (recompile)",
+    );
+    expect(top("select case when a = 1 then 'x' else 'y' end, count(*) over (partition by b) from t group by a, b")).toBe(
+      "select TOP (300) case when a = 1 then 'x' else 'y' end, count(*) over (partition by b) from t group by a, b",
+    );
+    expect(top("select * from openquery(srv, 'select 1')")).toBe("select TOP (300) * from openquery(srv, 'select 1')");
+  });
+
+  test("never inside a CTE body, a subquery or the SELECT of another statement", () => {
+    expect(top("with c as (select a from t) select * from c")).toBe("with c as (select a from t) select TOP (300) * from c");
+    expect(top("select * from (select a from t) as s")).toBe("select TOP (300) * from (select a from t) as s");
+    same("insert into t select a from u");
+    same("insert into t (a) select a from u");
+    same("with c as (select 1 as a) insert into t select a from c");
+    same("with c as (select 1 as a) delete from t where a in (select a from c)");
+    same("with c as (select 1 as a) update t set a = 2");
+    same("with c as (select 1 as a) merge t using c on 1 = 1 when matched then delete;");
+    same("(select a from t)");
+    same("create view v as select a from t");
+    same("declare @x int = 1; select @x");
+    same("exec sp_who");
+    same("update t set a = (select max(a) from u)");
+  });
+
+  test("not when the text holds more than one statement, with or without `;`", () => {
+    same("select 1; select 2");
+    same("select a from t; delete from t");
+    same("select a from t delete from t");
+    same("select a from t drop table t");
+    same("select a from t\nselect b from u");
+    same("select a from t exec sp_who");
+    same("select a from t exec ..sp_who");
+    same("select a from t if @@rowcount > 0 print 'x'");
+    same("select a from t set nocount on");
+    same("select a from t\nGO\nselect b from u");
+    same("select a from t\nGO");
+    same("select 1 truncate table t");
+    same("select 1 use other");
+    same("select 1 waitfor delay '00:00:01'");
+    // A keyword glued to a number is still that keyword.
+    same("select 1into #t from u");
+    same("select 1union select 2");
+    same("select 1drop table t");
+    same("select a from t where b = 1delete from t");
+    // A line comment ends at a carriage return too: what follows it is code.
+    same("select a from t -- x\rdelete from t");
+    // A Unicode space separates words on the server: the DROP is seen.
+    same("select a from t\u00a0drop table t");
+  });
+
+  test("not when a TOP would change what the SELECT means", () => {
+    same("select a from t for xml path('r')");
+    same("select a, b from t for json auto");
+    same("select a from t for browse");
+    same("select @x = a from t");
+    same("select @s += name from t");
+    same("select @a = 1, @b = 2");
+    // A comparison with a variable is no assignment.
+    expect(top("select a from t where @x = a")).toBe("select TOP (300) a from t where @x = a");
+    expect(top("select @x as x, @@version")).toBe("select TOP (300) @x as x, @@version");
+  });
+
+  test("a comment, a string or a bracketed name holding `select` or `top` does not fool it", () => {
+    expect(top("select [top], [into], [select], [union] from t")).toBe("select TOP (300) [top], [into], [select], [union] from t");
+    expect(top('select "top", "offset" from "select"')).toBe('select TOP (300) "top", "offset" from "select"');
+    expect(top("select 'top', N'union select', 'into' from t")).toBe("select TOP (300) 'top', N'union select', 'into' from t");
+    expect(top("select a /* top 5 */ from t -- union select 1")).toBe("select TOP (300) a /* top 5 */ from t -- union select 1");
+    expect(top("/* select /* top */ */ select a from t")).toBe("/* select /* top */ */ select TOP (300) a from t");
+    expect(top("select t.top, t.[offset], offset.x from t")).toBe("select TOP (300) t.top, t.[offset], offset.x from t");
+    expect(top("select topper, intoxicated, #top.a, @top from #top")).toBe("select TOP (300) topper, intoxicated, #top.a, @top from #top");
+    // The bracketed name is the whole name: `]]` does not end it, `;` and quotes are inside it.
+    expect(top("select [a]]; drop table t; --] from t")).toBe("select TOP (300) [a]]; drop table t; --] from t");
+    expect(top("select [it's] from t")).toBe("select TOP (300) [it's] from t");
+    same("select [select] from t union select [top] from u");
+    same("-- select a from t\ndelete from t");
+    same("/* select */ delete from t");
+    same("[select] a from t");
+    same("'select a from t'");
+  });
+
+  test("anything the scanner cannot vouch for", () => {
+    same("select (a from t");
+    same("select a) from t");
+    same("select [a from t");
+    same("select 'a from t");
+    same("select N'a from t");
+    same('select "a from t');
+    same("select a from t /* /* */");
+    same("select");
+    same("select distinct");
+    same("with c as (select 1)");
+    same("");
+    same(";");
+    same("-- only a comment");
+  });
+
+  test("the number of rows is the one asked for", () => {
+    expect(applyAutoLimit("select a from t", "sqlServer", 1)).toBe("select TOP (1) a from t");
+    expect(applyAutoLimit("select a from t", "sqlServer", 100000)).toBe("select TOP (100000) a from t");
   });
 });
