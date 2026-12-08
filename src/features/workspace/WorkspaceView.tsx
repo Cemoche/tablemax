@@ -3,6 +3,7 @@ import { type KeymapActionId, alternateShortcuts, useAction, useEffectiveShortcu
 import { formatShortcut } from "../../lib/platform";
 import { useShortcut } from "../../lib/shortcuts";
 import { strings } from "../../lib/strings";
+import { useChrome, useOnRequest } from "../../stores/chrome";
 import { useConnections } from "../../stores/connections";
 import { usePendingChanges } from "../../stores/pendingChanges";
 import { useSettings } from "../../stores/settings";
@@ -18,6 +19,7 @@ import {
 import { QueryTab } from "../editor/QueryTab";
 import { TableDataTab } from "../grid/TableDataTab";
 import { Sidebar, useSidebarShortcuts } from "../sidebar/Sidebar";
+import { UsersDialog } from "../users/UsersDialog";
 import { focusActiveTab, inUnfocusedPane } from "./focusActiveTab";
 import { KeepViewOnReorder, usePaneSlots } from "./paneSlots";
 import { PaneView } from "./PaneView";
@@ -183,6 +185,32 @@ export function WorkspaceView({ workspace, connectError = null }: Props) {
   const layout = split ? split.direction : "closed";
   const [heard, setHeard] = useState({ layout, text: "" });
   if (heard.layout !== layout) setHeard({ layout, text: strings.workspace.splitAnnounce[layout] });
+  // Users and Privileges of this workspace's server (user management plan, Task 5): one dialog
+  // for the workspace, whatever its panes show, opened by the palette's action through the
+  // chrome store. Only on a connected workspace whose connection reads users: the palette
+  // lists the action only while this view offers it (`usersHost`), a request for another
+  // workspace or made before this view mounted does nothing, and the dialog goes with the
+  // connection. Closing gives the focus back to what had it (the dialog's `useModalFocus`).
+  const canShowUsers = connected && capabilitiesOf(workspace).users === true;
+  const [usersOpen, setUsersOpen] = useState(false);
+  useEffect(() => {
+    if (!canShowUsers) {
+      setUsersOpen(false);
+      return;
+    }
+    useChrome.getState().setUsersHost(id, true);
+    return () => useChrome.getState().setUsersHost(id, false);
+  }, [canShowUsers, id]);
+  const usersRequest = useChrome((s) => s.usersRequest);
+  useOnRequest(usersRequest?.seq ?? 0, () => {
+    if (!canShowUsers || usersRequest?.workspaceId !== id) return;
+    // The palette that asked has closed, its field gone, and the focus is nowhere: the focused
+    // pane's content (the pane that had the focus when the palette opened) takes it first, so
+    // the dialog has an opener to give the focus back to.
+    const el = document.activeElement;
+    if (!el || el === document.body) focusActiveTab();
+    setUsersOpen(true);
+  });
 
   /** What a pane shows: its active tab's content, or what stands in for it (one Reconnect, in the first pane). */
   const body = (pane: PaneIndex) => {
@@ -250,6 +278,7 @@ export function WorkspaceView({ workspace, connectError = null }: Props) {
         </div>
         <KeepViewOnReorder order={slots.join("")} root={splitBox} />
         <TabSwitcher workspace={workspace} />
+        {usersOpen && canShowUsers && <UsersDialog workspace={workspace} onClose={() => setUsersOpen(false)} />}
         {/* aria-live, not a second role="status": the workspace's notice is its status region. */}
         <span aria-live="polite" aria-atomic="true" data-split-announce="" className="sr-only">
           {heard.text}

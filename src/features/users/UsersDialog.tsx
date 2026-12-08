@@ -1,0 +1,384 @@
+import { type KeyboardEvent, useEffect, useId, useMemo, useRef, useState } from "react";
+import { moveMenuFocus } from "../../lib/menuFocus";
+import { strings } from "../../lib/strings";
+import { tipIfCut } from "../../lib/tooltip";
+import type { AccountRef, AccountSummary } from "../../lib/types";
+import { useModalFocus } from "../../lib/useModalFocus";
+import type { Workspace } from "../../stores/workspaces";
+import {
+  MAX_ACCOUNTS,
+  MAX_ATTRIBUTES,
+  MAX_PRIVILEGE_ROWS,
+  MAX_SHOWN_ACCOUNTS,
+  accountLabel,
+  attributeRows,
+  filterAccounts,
+  kindLabel,
+  limitationNote,
+  sameAccount,
+  shownHost,
+  shownMessage,
+  shownName,
+  typeAheadIndex,
+} from "./accountRows";
+import { useAccounts } from "./useAccounts";
+
+const S = strings.users;
+
+/** Keys typed in the list within this delay make one type-ahead text. */
+const TYPE_AHEAD_MS = 700;
+
+const focusRing = "outline-none focus-visible:focus-ring";
+const focusRingInset = "outline-none focus-visible:focus-ring-inset";
+const field = `h-7 rounded-md border border-pill-border bg-search px-2 text-text placeholder:text-text-2 ${focusRingInset}`;
+const button = `h-7 shrink-0 rounded-md border border-pill-border bg-btn px-3 text-text hover:bg-seg-sel ${focusRing}`;
+const smallButton = `h-6 shrink-0 rounded-md border border-pill-border bg-btn px-2 text-sm text-text hover:bg-seg-sel ${focusRing}`;
+const check = `h-3.5 w-3.5 accent-accent-control ${focusRing}`;
+const note = "text-sm text-text-2";
+/** A mark that is words in a box, never a colour alone; it takes the colour of its row's text. */
+const badge = "shrink-0 rounded-sm border border-current px-1 text-xs";
+
+interface Props {
+  /** The workspace (a connection, whatever its panes show) whose server is read. */
+  workspace: Pick<Workspace, "id" | "name">;
+  onClose: () => void;
+}
+
+/**
+ * Users and Privileges: the accounts and roles of the workspace's server on the left (a
+ * filter, "Show system accounts", a listbox), the selected account's attributes on the right
+ * (General). Read only: nothing here writes, and the only fields are the two filters.
+ *
+ * Everything shown is the server's data, drawn as text nodes of bounded length with
+ * invisible and reordering characters written out (`accountRows`). An identity is drawn
+ * from its two parts, name then host, as the backend gave them, and only those two strings
+ * are ever copied or sent back.
+ *
+ * The list: ↑ / ↓ / Home / End move and select (the detail follows, the last selection
+ * wins), typing goes to the next account that starts with the text, Enter or Space selects
+ * the focused row. At most
+ * `MAX_SHOWN_ACCOUNTS` rows are drawn, with a note; the filter reaches the others.
+ *
+ * Modal: Tab stays inside, Escape and Close close it, the focus goes back to what had it.
+ * Closing abandons the reads in flight (`useAccounts`).
+ */
+export function UsersDialog({ workspace, onClose }: Props) {
+  const ref = useRef<HTMLDivElement>(null);
+  useModalFocus(ref);
+  const titleId = useId();
+  const nameId = useId();
+  const generalId = useId();
+  const listRef = useRef<HTMLDivElement>(null);
+
+  const { list, loading, error, selected, detail, detailLoading, detailError, select, reload, retryDetail } =
+    useAccounts(workspace.id);
+
+  const [text, setText] = useState("");
+  const [showSystem, setShowSystem] = useState(false);
+  /** What the last Copy did, said once next to the buttons. */
+  const [copied, setCopied] = useState<"done" | "failed" | null>(null);
+  const typed = useRef({ text: "", at: 0 });
+
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+  useEffect(() => {
+    // On the document so Escape works wherever the focus is; only for the topmost dialog.
+    const onKey = (e: globalThis.KeyboardEvent) => {
+      if (e.key !== "Escape" || e.defaultPrevented || e.repeat) return;
+      const modals = [...document.querySelectorAll('[aria-modal="true"]')].filter((el) => !el.closest("[hidden]"));
+      if (modals[modals.length - 1] !== ref.current) return;
+      e.preventDefault();
+      onCloseRef.current();
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, []);
+
+  const accounts = list?.accounts;
+  const matching = useMemo(() => filterAccounts(accounts ?? [], text, showSystem), [accounts, text, showSystem]);
+  const rows = useMemo(() => matching.slice(0, MAX_SHOWN_ACCOUNTS), [matching]);
+  const labels = useMemo(() => rows.map((a) => accountLabel(a.account)), [rows]);
+  const selectedRow = rows.findIndex((a) => sameAccount(a.account, selected));
+  const tabStop = selectedRow >= 0 ? selectedRow : 0;
+  const summary: AccountSummary | null =
+    (selected && accounts?.find((a) => sameAccount(a.account, selected))) || null;
+
+  // A Copy result belongs to the account it was about.
+  const selectedName = selected?.name;
+  const selectedHost = selected?.host;
+  useEffect(() => setCopied(null), [selectedName, selectedHost]);
+
+  const options = () => [...(listRef.current?.querySelectorAll<HTMLElement>('[role="option"]') ?? [])];
+
+  /** The row that has the focus becomes the selection (the selection follows the keys). */
+  const selectFocused = () => {
+    const index = Number((document.activeElement as HTMLElement | null)?.dataset.index);
+    const row = Number.isInteger(index) ? rows[index] : undefined;
+    if (row) select(row.account);
+  };
+
+  const onListKey = (e: KeyboardEvent<HTMLDivElement>) => {
+    const items = options();
+    if (moveMenuFocus(e, items)) {
+      e.preventDefault();
+      typed.current.text = "";
+      selectFocused();
+      return;
+    }
+    if (e.ctrlKey || e.altKey || e.metaKey) return;
+    const now = Date.now();
+    const before = now - typed.current.at <= TYPE_AHEAD_MS ? typed.current.text : "";
+    // Enter or Space on a row that is not the selection (the list was entered with Tab while
+    // the selected account is filtered out) selects it. A space inside a typed text is text.
+    if (e.key === "Enter" || (e.key === " " && before === "")) {
+      e.preventDefault();
+      selectFocused();
+      return;
+    }
+    // Type-ahead: one printable character.
+    if ([...e.key].length !== 1) return;
+    e.preventDefault();
+    typed.current = { text: before + e.key, at: now };
+    const to = typeAheadIndex(labels, items.indexOf(document.activeElement as HTMLElement), typed.current.text);
+    if (to < 0 || !items[to]) return;
+    items[to].focus();
+    selectFocused();
+  };
+
+  /** Copies one part of the selected identity, exactly as the backend gave it: a string, nothing else. */
+  const copy = (part: string) => {
+    setCopied(null);
+    // Inside then(): a missing clipboard API rejects too.
+    void Promise.resolve()
+      .then(() => navigator.clipboard.writeText(part))
+      .then(
+        () => setCopied("done"),
+        () => setCopied("failed"),
+      );
+  };
+
+  const total = accounts?.length ?? 0;
+  const status = loading ? S.loading : list ? S.count(matching.length, total) : "";
+  const emptyText = !list || matching.length > 0 ? null : total === 0 ? S.noAccounts : text.trim() === "" ? S.emptyHidden(total) : S.empty;
+
+  const row = (a: AccountSummary, index: number) => {
+    const isSelected = index === selectedRow;
+    const host = shownHost(a.account);
+    const kind = kindLabel(a.kind);
+    const said = [labels[index], kind, a.locked ? S.locked : "", a.system ? S.system : ""].filter(Boolean);
+    return (
+      <div
+        key={index}
+        role="option"
+        aria-selected={isSelected}
+        aria-label={S.rowLabel(said)}
+        data-index={index}
+        tabIndex={index === tabStop ? 0 : -1}
+        onClick={() => select(a.account)}
+        className={`mx-1 flex h-7 shrink-0 cursor-default items-center gap-2 rounded-md px-2 text-text ${focusRingInset} ${
+          isSelected ? "bg-sel" : "hover:bg-row-b"
+        }`}
+      >
+        <span className="min-w-0 flex-1 truncate" {...tipIfCut(labels[index])}>
+          <span className={a.account.name === "" ? "italic" : undefined}>{shownName(a.account)}</span>
+          {host !== null && <span className="ml-1">{S.atHost(host)}</span>}
+        </span>
+        {a.locked && <span className={badge}>{S.locked}</span>}
+        {a.system && <span className={badge}>{S.system}</span>}
+        {/* The secondary text of a selected row is --text: --text-2 is under 4.5:1 on --sel. */}
+        <span className={`shrink-0 text-xs ${isSelected ? "text-text" : "text-text-2"}`}>{kind}</span>
+      </div>
+    );
+  };
+
+  const shownKind = summary?.kind ?? detail?.kind;
+  const identity = (account: AccountRef) => (
+    <dl className="grid shrink-0 grid-cols-[max-content_minmax(0,1fr)_max-content] items-center gap-x-3 gap-y-1 border-b border-sep px-4 py-3">
+      <dt className="text-text-2">{S.name}</dt>
+      <dd className={`min-w-0 font-medium break-all ${account.name === "" ? "italic" : ""}`}>{shownName(account)}</dd>
+      <dd>
+        {account.name !== "" && (
+          <button type="button" className={smallButton} onClick={() => copy(account.name)}>
+            {S.copyName}
+          </button>
+        )}
+      </dd>
+      {account.host !== null && (
+        <>
+          <dt className="text-text-2">{S.host}</dt>
+          <dd className="min-w-0 break-all">{shownHost(account)}</dd>
+          <dd>
+            {account.host !== "" && (
+              <button type="button" className={smallButton} onClick={() => copy(account.host ?? "")}>
+                {S.copyHost}
+              </button>
+            )}
+          </dd>
+        </>
+      )}
+      <dt className="text-text-2">{S.kindLabel}</dt>
+      <dd className="col-span-2 flex min-w-0 flex-wrap items-center gap-2">
+        <span>{shownKind === undefined ? S.none : kindLabel(shownKind)}</span>
+        {summary?.locked && <span className={badge}>{S.locked}</span>}
+        {summary?.system && <span className={badge}>{S.system}</span>}
+        <span role="status" className={note}>
+          {copied === "done" ? S.copied : copied === "failed" ? S.copyFailed : ""}
+        </span>
+      </dd>
+    </dl>
+  );
+
+  const attributes = detail ? attributeRows(detail.attributes) : [];
+  const detailNotes = detail
+    ? [
+        // A limitation the list already explains is not repeated under each account.
+        ...detail.limitations.filter((l) => !list?.limitations.includes(l)).map(limitationNote),
+        ...(detail.truncated ? [S.privilegesTruncated(MAX_PRIVILEGE_ROWS)] : []),
+        ...(detail.attributesCut ? [S.attributesCut(MAX_ATTRIBUTES)] : []),
+      ]
+    : [];
+
+  return (
+    <div className="fixed inset-0 z-30 flex items-center justify-center bg-bg/70">
+      <div
+        ref={ref}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={titleId}
+        aria-describedby={nameId}
+        className="flex h-[80vh] w-[60rem] max-w-[95vw] flex-col overflow-hidden rounded-xl border border-pill-border bg-content text-text shadow-lg"
+      >
+        <div className="flex h-12 shrink-0 items-center gap-3 border-b border-sep bg-win px-4">
+          <h2 id={titleId} className="shrink-0 font-semibold">
+            {S.title}
+          </h2>
+          <span id={nameId} className="min-w-0 flex-1 truncate text-text-2" {...tipIfCut(workspace.name)}>
+            {workspace.name}
+          </span>
+          <button type="button" className={button} onClick={onClose}>
+            {S.close}
+          </button>
+        </div>
+
+        <div className="flex min-h-0 flex-1">
+          <section aria-label={S.accounts} className="flex w-80 shrink-0 flex-col border-r border-sep">
+            <div className="flex shrink-0 flex-col gap-2 border-b border-sep px-3 py-2">
+              <input
+                type="text"
+                autoFocus
+                spellCheck={false}
+                autoComplete="off"
+                aria-label={S.filter}
+                placeholder={S.filter}
+                value={text}
+                onChange={(e) => setText(e.target.value)}
+                className={field}
+              />
+              <label className="flex items-center gap-1.5">
+                <input
+                  type="checkbox"
+                  checked={showSystem}
+                  onChange={(e) => setShowSystem(e.target.checked)}
+                  className={check}
+                />
+                {S.showSystem}
+              </label>
+            </div>
+
+            {error && (
+              <div className="flex shrink-0 flex-col items-start gap-2 border-b border-sep px-3 py-2">
+                <p role="alert" className="break-words text-danger-text">
+                  {S.loadFailed(shownMessage(error.message))}
+                </p>
+                <button type="button" className={button} onClick={reload}>
+                  {S.retry}
+                </button>
+              </div>
+            )}
+
+            {list && list.limitations.length > 0 && (
+              <ul className={`flex shrink-0 flex-col gap-1 border-b border-sep px-3 py-2 ${note}`}>
+                {list.limitations.map((l, i) => (
+                  <li key={i}>{limitationNote(l)}</li>
+                ))}
+              </ul>
+            )}
+
+            {emptyText && <p className={`shrink-0 px-3 py-2 ${note}`}>{emptyText}</p>}
+            <div
+              ref={listRef}
+              role="listbox"
+              aria-label={S.accounts}
+              aria-busy={loading}
+              onKeyDown={onListKey}
+              className="flex min-h-0 flex-1 flex-col gap-0.5 overflow-auto py-1"
+            >
+              {rows.map(row)}
+            </div>
+
+            <div className="flex shrink-0 flex-col gap-1 border-t border-sep px-3 py-2">
+              <p role="status" className="min-h-5">
+                {status}
+              </p>
+              {list?.cut && <p className={note}>{S.listCut(MAX_ACCOUNTS)}</p>}
+              {matching.length > rows.length && <p className={note}>{S.capped(rows.length, matching.length)}</p>}
+            </div>
+          </section>
+
+          <section aria-label={S.detail} className="flex min-w-0 flex-1 flex-col overflow-auto">
+            {selected === null ? (
+              <p className={`px-4 py-3 ${note}`}>{list && !loading ? S.noSelection : ""}</p>
+            ) : (
+              <>
+                {identity(selected)}
+                <div aria-busy={detailLoading} className="flex flex-col gap-2 px-4 py-3">
+                  <h3 id={generalId} className="font-semibold">
+                    {S.general}
+                  </h3>
+                  {detailLoading && <p className={note}>{S.detailLoading}</p>}
+                  {detailError && (
+                    <div className="flex flex-col items-start gap-2">
+                      <p role="alert" className="break-words text-danger-text">
+                        {S.detailFailed(shownMessage(detailError.message))}
+                      </p>
+                      <button type="button" className={button} onClick={retryDetail}>
+                        {S.retry}
+                      </button>
+                    </div>
+                  )}
+                  {detailNotes.length > 0 && (
+                    <ul className={`flex flex-col gap-1 ${note}`}>
+                      {detailNotes.map((line, i) => (
+                        <li key={i}>{line}</li>
+                      ))}
+                    </ul>
+                  )}
+                  {detail &&
+                    (attributes.length === 0 ? (
+                      <p className={note}>{S.noAttributes}</p>
+                    ) : (
+                      <dl
+                        aria-labelledby={generalId}
+                        className="grid grid-cols-[max-content_minmax(0,1fr)] gap-x-4 gap-y-1"
+                      >
+                        {attributes.map((a, i) => (
+                          <div key={i} className="contents">
+                            <dt className="max-w-64 break-words text-text-2">{a.label}</dt>
+                            <dd className="min-w-0 break-words">{a.value}</dd>
+                          </div>
+                        ))}
+                      </dl>
+                    ))}
+                </div>
+              </>
+            )}
+          </section>
+        </div>
+
+        <div className="shrink-0 border-t border-sep bg-win px-4 py-2">
+          <p className={note}>{S.readOnly}</p>
+        </div>
+      </div>
+    </div>
+  );
+}
