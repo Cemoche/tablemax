@@ -1,9 +1,14 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { toAppError } from "../../lib/errors";
+import { softDisabled } from "../../lib/softDisabled";
 import { strings } from "../../lib/strings";
-import { tipIfCut } from "../../lib/tooltip";
-import type { ProcessInfo } from "../../lib/types";
+import { tip, tipIfCut } from "../../lib/tooltip";
+import type { KillAction, ProcessInfo } from "../../lib/types";
 import { useModalFocus } from "../../lib/useModalFocus";
 import type { Workspace } from "../../stores/workspaces";
+import { useLiveEnv } from "../workspace/useLiveEnv";
+import { KillConfirmDialog } from "./KillConfirmDialog";
+import { type KillLine, type KillRequest, killReport, replacedTargets } from "./processKill";
 import {
   type ProcessSort,
   databasesOf,
@@ -32,6 +37,7 @@ const focusRing = "outline-none focus-visible:focus-ring";
 const focusRingInset = "outline-none focus-visible:focus-ring-inset";
 const field = `h-7 rounded-md border border-pill-border bg-search px-2 text-text placeholder:text-text-2 ${focusRingInset}`;
 const button = `h-7 shrink-0 rounded-md border border-pill-border bg-btn px-3 text-text hover:bg-seg-sel ${focusRing}`;
+const killButton = `${button} aria-disabled:text-icon-dim aria-disabled:hover:bg-btn`;
 const check = `h-3.5 w-3.5 accent-accent-control ${focusRing}`;
 const note = "text-sm text-text-2";
 
@@ -41,17 +47,31 @@ const DESC_FIRST: ReadonlySet<keyof ProcessInfo> = new Set(["seconds", "transact
 const clock = (at: number) =>
   new Date(at).toLocaleTimeString("en-US", { hourCycle: "h23", hour: "2-digit", minute: "2-digit", second: "2-digit" });
 
+/**
+ * What the last kill did, kept on screen until dismissed or the next one: being sent, a line
+ * per confirmed process, or why there is none (the statements could not be prepared, so
+ * nothing was asked; or the request itself failed, so nothing is known).
+ */
+type KillResult =
+  | { state: "sending"; count: number }
+  | { state: "done"; action: KillAction; lines: KillLine[] }
+  | { state: "failed"; message: string; before: "confirmation" | "outcome" };
+
 interface Props {
   /** The workspace (a connection, whatever its panes show) whose server is listed. */
-  workspace: Pick<Workspace, "id" | "name" | "dialect">;
+  workspace: Pick<Workspace, "id" | "name" | "dialect" | "connectionId" | "envTag" | "safeMode">;
   onClose: () => void;
 }
 
 /**
  * The Process List: the server's sessions read on a connection of the dialog's own, with a
  * text filter, a database filter, "Hide idle" / "Hide background", sorting by column,
- * Refresh and an automatic refresh (off by default). Read-only here: stopping a process
- * comes with its confirmation dialog.
+ * Refresh and an automatic refresh (off by default).
+ *
+ * "Kill Query" and "Kill Connection" stop the selected processes, always after a
+ * confirmation (`KillConfirmDialog`) of the backend's own statements for the processes
+ * selected when it opened: the list goes on refreshing under it, and neither a process that
+ * ends nor the pruned selection changes what was asked. The result is one line per process.
  *
  * Modal: Tab stays inside, Escape and Close close it, the focus goes back to the opener.
  */
@@ -62,7 +82,9 @@ export function ProcessListDialog({ workspace, onClose }: Props) {
   const nameId = useId();
   const autoId = useId();
 
-  const { list, loading, error, refresh, autoRefresh, setAutoRefresh, updatedAt } = useProcessList(workspace.id);
+  const { list, loading, error, refresh, autoRefresh, setAutoRefresh, updatedAt, sessionId, killSql, kill } =
+    useProcessList(workspace.id);
+  const env = useLiveEnv(workspace);
 
   const [choices] = useState(() => processListChoices(workspace.id));
   const [text, setText] = useState("");
@@ -73,6 +95,12 @@ export function ProcessListDialog({ workspace, onClose }: Props) {
   const [selection, setSelection] = useState<ProcessSelection>(NO_SELECTION);
   /** A read the user asked for (announced); the automatic ones stay silent. */
   const [asked, setAsked] = useState(false);
+  /** The confirmation on screen: what it asks about never changes while it is open. */
+  const [confirming, setConfirming] = useState<KillRequest | null>(null);
+  /** A kill being prepared (its statements asked) or sent: no second one meanwhile. */
+  const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false);
+  const [result, setResult] = useState<KillResult | null>(null);
 
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
@@ -123,6 +151,73 @@ export function ProcessListDialog({ workspace, onClose }: Props) {
   };
 
   const status = loading && (asked || !list) ? S.loading : list ? S.count(matching.length, list.processes.length) : "";
+
+  const selected = useMemo(() => rows.filter((p) => shownSelection.ids.has(p.id)), [rows, shownSelection]);
+  /** Why the kill buttons are off; null when they act. */
+  const killOff =
+    busy || confirming !== null
+      ? S.kill.busy
+      : sessionId === null
+        ? S.kill.noSession
+        : selected.length === 0
+          ? S.kill.needSelection
+          : null;
+
+  /** Freezes the selected processes, asks the backend for their statements, then asks the user. */
+  const askKill = async (action: KillAction) => {
+    if (busyRef.current || killOff !== null) return;
+    const targets = selected;
+    busyRef.current = true;
+    setBusy(true);
+    try {
+      const statements = await killSql(
+        targets.map((p) => p.id),
+        action,
+      );
+      // One statement per process, or what would run cannot be shown: then nothing is asked.
+      if (statements.length !== targets.length) throw { kind: "invalid", message: S.kill.previewMismatch };
+      // A confirmation opens: the reason an earlier one could not is out of date.
+      setResult((r) => (r?.state === "failed" && r.before === "confirmation" ? null : r));
+      setConfirming({ action, targets, statements });
+    } catch (e) {
+      setResult({ state: "failed", before: "confirmation", message: S.kill.previewFailed(toAppError(e).message) });
+    } finally {
+      busyRef.current = false;
+      setBusy(false);
+    }
+  };
+
+  /** The confirmation was accepted: sends what it showed, once, and reports each process. */
+  const sendKill = async () => {
+    const request = confirming;
+    if (busyRef.current || !request) return;
+    busyRef.current = true;
+    setBusy(true);
+    setConfirming(null);
+    // An id the list now shows under another session is held back: that session was never
+    // shown in the confirmation. Everything else goes as confirmed, also a process that ended.
+    const held = replacedTargets(request.targets, list?.processes);
+    const ids = request.targets.map((p) => p.id).filter((id) => !held.has(id));
+    setResult({ state: "sending", count: ids.length });
+    try {
+      const outcomes = ids.length > 0 ? await kill(ids, request.action) : [];
+      setResult({ state: "done", action: request.action, lines: killReport(request, held, outcomes) });
+    } catch (e) {
+      setResult({ state: "failed", before: "outcome", message: S.kill.requestFailed(toAppError(e).message) });
+    } finally {
+      busyRef.current = false;
+      setBusy(false);
+    }
+  };
+
+  const dismissResult = () => {
+    setResult(null);
+    // The button that had the focus goes away with the results.
+    ref.current?.querySelector<HTMLElement>('[role="grid"]')?.focus();
+  };
+
+  const killed = result?.state === "done" ? result.lines.filter((l) => l.error === null) : [];
+  const failed = result?.state === "done" ? result.lines.filter((l) => l.error !== null) : [];
 
   return (
     <div className="fixed inset-0 z-30 flex items-center justify-center bg-bg/70">
@@ -214,12 +309,75 @@ export function ProcessListDialog({ workspace, onClose }: Props) {
           <button type="button" aria-busy={loading} className={button} onClick={onRefresh}>
             {S.refresh}
           </button>
+          <span aria-hidden="true" className="h-5 border-l border-sep" />
+          <button
+            type="button"
+            className={killButton}
+            {...softDisabled(killOff !== null, () => void askKill("query"))}
+            {...tip(killOff ?? S.kill.queryHint)}
+          >
+            {S.kill.query}
+          </button>
+          <button
+            type="button"
+            className={killButton}
+            {...softDisabled(killOff !== null, () => void askKill("connection"))}
+            {...tip(killOff ?? S.kill.connectionHint)}
+          >
+            {S.kill.connection}
+          </button>
         </div>
 
         {error && (
           <p role="alert" className="shrink-0 border-b border-sep px-4 py-2 text-danger-text">
             {S.loadFailed(error.message)}
           </p>
+        )}
+
+        {result && (
+          <section
+            aria-label={S.kill.results}
+            tabIndex={0}
+            className={`flex max-h-32 shrink-0 items-start gap-3 overflow-auto border-b border-sep bg-win px-4 py-2 ${focusRingInset}`}
+          >
+            <div className="flex min-w-0 flex-1 flex-col gap-1">
+              {(result.state === "failed" || failed.length > 0) && (
+                <div role="alert" className="text-danger-text">
+                  {result.state === "failed" ? (
+                    <p className="break-words">{result.message}</p>
+                  ) : (
+                    <>
+                      <p>{S.kill.summary(killed.length, failed.length)}</p>
+                      <ul>
+                        {failed.map((l) => (
+                          <li key={l.id} className="break-words">
+                            {S.kill.failedLine(l.id, l.error ?? "")}
+                          </li>
+                        ))}
+                      </ul>
+                    </>
+                  )}
+                </div>
+              )}
+              {/* There from the moment a kill is sent, so its outcome is a change of this live region. */}
+              <div role="status">
+                {result.state === "sending" && <p>{S.kill.sending(result.count)}</p>}
+                {result.state === "done" && failed.length === 0 && <p>{S.kill.summary(killed.length, 0)}</p>}
+                {result.state === "done" && killed.length > 0 && (
+                  <ul className={note}>
+                    {killed.map((l) => (
+                      <li key={l.id}>{S.kill.killedLine[result.action](l.id)}</li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            </div>
+            {result.state !== "sending" && (
+              <button type="button" className={`sticky top-0 ${button}`} onClick={dismissResult}>
+                {S.kill.dismiss}
+              </button>
+            )}
+          </section>
         )}
 
         <ProcessTable
@@ -261,6 +419,19 @@ export function ProcessListDialog({ workspace, onClose }: Props) {
           <p className={note}>{S.rightsNote}</p>
         </div>
       </div>
+      {/* Inside this overlay (the list's own stacking context), after the panel: painted over it. */}
+      {confirming && (
+        <KillConfirmDialog
+          action={confirming.action}
+          targets={confirming.targets}
+          statements={confirming.statements}
+          connectionName={workspace.name}
+          envTag={env.envTag}
+          mode={env.mode}
+          onConfirm={() => void sendKill()}
+          onCancel={() => setConfirming(null)}
+        />
+      )}
     </div>
   );
 }
