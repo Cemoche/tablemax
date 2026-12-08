@@ -94,6 +94,35 @@ services:
       timeout: 5s
       retries: 60
 
+  # ClickHouse 25.8 (LTS): HTTP on 8123 and HTTPS on 8443, with the server certificate of the
+  # test CA (tests/docker/clickhouse/config.d/tablemax.xml). Users: `tablemax` (every right,
+  # created by the image from the variables below) and `reader` (readonly = 1, SELECT on
+  # tablemax_test only: tests/docker/clickhouse/users.d/reader.xml). The image is pinned by
+  # tag and digest (the 25.8 tag moves with every patch release).
+  clickhouse25:
+    image: clickhouse/clickhouse-server:25.8.33.6@sha256:0152dd511befe6a2c2ef53e930726179669b08116da78500b37c51c96ff5ee77
+    environment:
+      CLICKHOUSE_DB: tablemax_test
+      CLICKHOUSE_USER: tablemax
+      CLICKHOUSE_PASSWORD: tablemax
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
+    ulimits:
+      nofile:
+        soft: 262144
+        hard: 262144
+    volumes:
+      - ./.test-secrets/tls:/tls:ro,z
+      - ./tests/docker/clickhouse/config.d/tablemax.xml:/etc/clickhouse-server/config.d/tablemax.xml:ro,z
+      - ./tests/docker/clickhouse/users.d/reader.xml:/etc/clickhouse-server/users.d/reader.xml:ro,z
+    ports:
+      - "127.0.0.1:${TABLEMAX_TEST_CLICKHOUSE_PORT:-18123}:8123"
+      - "127.0.0.1:${TABLEMAX_TEST_CLICKHOUSE_TLS_PORT:-18443}:8443"
+    healthcheck:
+      test: ["CMD-SHELL", "clickhouse-client --host clickhouse25 --user tablemax --password tablemax --query 'SELECT 1'"]
+      interval: 2s
+      timeout: 5s
+      retries: 60
+
   # SQL Server 2022, Developer edition (free for development and tests; never ship or host
   # it). On demand only: it needs about 2 GB of RAM and its image is amd64 only, so it sits
   # in the `sqlserver` profile, which `scripts/test-dbs.sh up` adds when
@@ -122,7 +151,8 @@ services:
       retries: 40
 
   # SSH tunnel endpoint. On the project's default network, so it reaches the databases
-  # as pg16:5432, mysql8:3306, mariadb11:3306, mongo7:27017 and, when started, mssql:1433.
+  # as pg16:5432, mysql8:3306, mariadb11:3306, mongo7:27017, clickhouse25:8123 (HTTP) or
+  # clickhouse25:8443 (HTTPS) and, when started, mssql:1433.
   sshd:
     build: tests/docker/sshd
     volumes:

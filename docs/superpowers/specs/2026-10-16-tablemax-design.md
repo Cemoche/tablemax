@@ -106,8 +106,12 @@ estimé, LIMIT auto, raccourcis clavier personnalisables.
 
 Autres drivers (SQL Server, Redis, MongoDB, ClickHouse…), diagrammes ER, metrics boards, chat
 IA, import/export de fichiers (CSV/JSON/SQL/Excel), backup/restore, gestion des utilisateurs,
-liste des process, édition de structure (ALTER via UI), split view, plusieurs fenêtres,
+liste des process, édition de structure (ALTER via UI), plusieurs fenêtres,
 mise à jour automatique, packaging macOS/Windows.
+
+> Amendement 2026-12-08 (#17, #268) : la split view (deux volets dans un workspace) est faite à
+> l'étape 1 ; voir `2026-12-08-tablemax-windowing-design.md`, partie A. Les glisser-déposer
+> d'onglets, plus de deux volets et les volets de deux connexions restent à faire (étapes 2 et 3).
 
 ## 4. Anti-objectifs (échec même si « ça marche »)
 
