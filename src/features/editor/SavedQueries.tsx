@@ -27,6 +27,8 @@ export function SavedQueries({ workspace }: { workspace: Workspace }) {
   const [notice, setNotice] = useState<string | null>(null);
   const [renaming, setRenaming] = useState<string | null>(null);
   const [renameError, setRenameError] = useState<string | null>(null);
+  /** A rename in flight: the dialog's button is off, another press is dropped. */
+  const [renameBusy, setRenameBusy] = useState(false);
   const [deleting, setDeleting] = useState<string | null>(null);
   /** The open menu and its row's button (the focus goes back there on close). */
   const [menu, setMenu] = useState<{ name: string; anchor: MenuAnchor; trigger: HTMLElement } | null>(null);
@@ -61,12 +63,16 @@ export function SavedQueries({ workspace }: { workspace: Workspace }) {
   const rename = async (to: string) => {
     if (!renaming) return;
     if (to === renaming) return setRenaming(null);
+    if (renameBusy) return;
+    setRenameBusy(true);
     try {
       await useSavedQueries.getState().rename(connectionId, renaming, to);
       setRenaming(null);
       setRenameError(null);
     } catch (e) {
       setRenameError(toAppError(e).message);
+    } finally {
+      setRenameBusy(false);
     }
   };
 
@@ -165,6 +171,7 @@ export function SavedQueries({ workspace }: { workspace: Workspace }) {
           confirm={S.renameConfirm}
           cancel={S.cancel}
           error={renameError}
+          busy={renameBusy}
           onSubmit={(name) => void rename(name)}
           onCancel={() => setRenaming(null)}
         />
