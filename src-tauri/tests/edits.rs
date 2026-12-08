@@ -1562,8 +1562,7 @@ async fn a_running_count_is_cancelled_by_its_id() {
         let res = tokio::time::timeout(WAIT, count).await.unwrap().unwrap();
         assert_eq!(res.unwrap_err().kind, ErrorKind::Cancelled, "{k:?}");
         assert!(started.elapsed() < Duration::from_secs(8), "{k:?}");
-        // A cancel re-sent just before the count failed may still be on its way.
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        // Straight away: no cancel of the count is left to hit the next statements.
         assert_eq!(fx.page("cnt").await.rows.len(), 3, "{k:?}");
         let n = fx
             .mgr
@@ -1580,6 +1579,69 @@ async fn a_running_count_is_cancelled_by_its_id() {
                 .unwrap();
             assert_eq!(left.rows[0], [CellValue::Null, CellValue::Null], "{k:?}");
         }
+    }
+}
+
+/// A count queued behind a commit (which holds the browse connection for its whole
+/// transaction, here waiting on a row lock) is stopped without touching the commit: the
+/// count's cancel is armed only once its own statement holds the connection.
+#[tokio::test]
+async fn stopping_a_count_queued_behind_a_commit_leaves_the_commit_alone() {
+    for fx in all_fixtures().await {
+        if fx.d() == Dialect::Sqlite {
+            continue;
+        }
+        let t = fx.q("q");
+        fx.run(&format!("CREATE TABLE {t} (id int PRIMARY KEY, v int)"))
+            .await;
+        fx.run(&format!("INSERT INTO {t} VALUES (1, 1), (2, 2)"))
+            .await;
+        let k = fx.kind;
+        let obj = fx.obj("q");
+        // Someone else holds row 1.
+        fx.run(fx.pick("BEGIN", "START TRANSACTION", "")).await;
+        fx.run(&format!("UPDATE {t} SET v = 10 WHERE id = 1")).await;
+
+        let commit = {
+            let (mgr, ws, obj) = (fx.mgr.clone(), fx.ws.clone(), obj.clone());
+            let changes = vec![update(int_key(1), &[("v", text("11"))])];
+            tokio::spawn(async move { mgr.changes_apply(&ws, &obj, &changes, false).await })
+        };
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let id_pos = vec![Filter {
+            column: Some("id".into()),
+            op: FilterOp::Gt,
+            values: vec!["0".into()],
+        }];
+        let count = {
+            let (mgr, ws, obj) = (fx.mgr.clone(), fx.ws.clone(), obj.clone());
+            tokio::spawn(async move {
+                mgr.table_count_with_id(&ws, &obj, &id_pos, FilterCombine::And, 1000, Some("q"))
+                    .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let cancel = {
+            let (mgr, ws) = (fx.mgr.clone(), fx.ws.clone());
+            tokio::spawn(async move { mgr.table_count_cancel(&ws, "q").await })
+        };
+        // The cancel keeps trying for a while: the commit must go on waiting meanwhile.
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let commit_waits = !commit.is_finished();
+        fx.run("ROLLBACK").await;
+        let applied = tokio::time::timeout(WAIT, commit).await.unwrap().unwrap();
+        let counted = tokio::time::timeout(WAIT, count).await.unwrap().unwrap();
+        tokio::time::timeout(WAIT, cancel)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_or_else(|e| panic!("{k:?}: {e:?}"));
+        assert!(commit_waits, "{k:?}: the count's cancel ended the commit");
+        let o = applied.unwrap_or_else(|e| panic!("{k:?}: the commit failed: {e:?}"));
+        assert!(o.applied, "{k:?}: {:?}", o.error);
+        assert_eq!(o.affected, vec![1], "{k:?}");
+        assert_eq!(counted.unwrap_err().kind, ErrorKind::Cancelled, "{k:?}");
+        assert_eq!(cell(&fx.page("q").await, 0, "v"), CellValue::Int(11), "{k:?}");
     }
 }
 

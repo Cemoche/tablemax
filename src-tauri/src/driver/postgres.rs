@@ -38,7 +38,9 @@
 //! `dml::apply_lock_timeout_secs`), each statement through `execute_raw` (its row count),
 //! then `COMMIT` (or `ROLLBACK`). The `Client` pipelines concurrent calls on one
 //! connection, so a page fetch issued meanwhile would run inside the transaction: every
-//! call takes `gate` shared, `apply` takes it exclusive for the whole transaction.
+//! call takes `gate` shared, `apply` takes it exclusive for the whole transaction. So does
+//! `query_cancellable`, while its cancel is armed: the cancel request reaches the server
+//! for the backend, not for a statement, and must only meet that query.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -60,6 +62,7 @@ use super::meta::{
     ColumnInfo, ForeignKeyInfo, IndexInfo, TableInfo, derive_row_key, non_null_default,
     object_not_found,
 };
+use super::cancel::StatementCancel;
 use super::query::{SqlParam, Statement};
 use super::sql::qualified;
 use super::tls::{SslMode, rustls_client_config};
@@ -506,6 +509,11 @@ impl PgSession {
     /// (no text wrapper).
     async fn query_with(&self, stmt: &Statement, full: bool) -> AppResult<ResultSet> {
         let _gate = self.gate.read().await;
+        self.query_held(stmt, full).await
+    }
+
+    /// [`Self::query_with`] under a gate the caller holds.
+    async fn query_held(&self, stmt: &Statement, full: bool) -> AppResult<ResultSet> {
         if !stmt.params.is_empty() {
             return self.query_bound(stmt, full).await;
         }
@@ -1034,6 +1042,7 @@ impl SessionBase for PgSession {
     }
 
     async fn catalog(&self, schema: Option<&str>) -> AppResult<Catalog> {
+        let _gate = self.gate.read().await;
         self.check()?;
         let schema = schema.unwrap_or("public").to_string();
         // One query; LEFT JOIN keeps column-less tables. Ordered by attnum = definition order.
@@ -1070,6 +1079,7 @@ impl SessionBase for PgSession {
     }
 
     async fn list_databases(&self) -> AppResult<Vec<String>> {
+        let _gate = self.gate.read().await;
         self.check()?;
         let rows = self
             .client
@@ -1096,6 +1106,20 @@ impl Session for PgSession {
 
     async fn query_full(&self, stmt: &Statement) -> AppResult<ResultSet> {
         self.query_with(stmt, true).await
+    }
+
+    /// Takes the gate exclusive, like `apply`: a commit in progress ends first, and no
+    /// other call is pipelined on the connection while the cancel is armed.
+    async fn query_cancellable(
+        &self,
+        stmt: &Statement,
+        cancel: &StatementCancel,
+    ) -> AppResult<ResultSet> {
+        let _gate = self.gate.write().await;
+        cancel.arm(self.canceller())?;
+        let out = self.query_held(stmt, false).await;
+        cancel.disarm().await;
+        out
     }
 
     async fn apply(&self, stmts: &[Statement], expect_one: &[bool]) -> AppResult<ApplyOutcome> {
@@ -1195,6 +1219,7 @@ impl Session for PgSession {
     }
 
     async fn list_routines(&self, schema: Option<&str>) -> AppResult<Vec<DbRoutine>> {
+        let _gate = self.gate.read().await;
         self.check()?;
         let schema = schema.map(String::from);
         let rows = self

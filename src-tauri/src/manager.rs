@@ -43,6 +43,7 @@ use crate::driver::dml::{
     ApplyOutcome, RowChange, RowKey, STALE_ROW, build_cell_size, build_cell_value, build_change,
     render_preview, suggests_schema_change,
 };
+use crate::driver::cancel::StatementCancel;
 use crate::driver::meta::TableInfo;
 use crate::driver::query::{
     Filter, FilterCombine, Statement, WherePreview, build_filtered_count, build_page, read_count,
@@ -224,49 +225,13 @@ struct Counts {
 /// Control flags of one count started with an id, installed in its workspace while it runs.
 #[derive(Default)]
 struct CountCtl {
-    /// Cancel was requested: the count's statement must not start, or is being interrupted.
-    cancel_requested: AtomicBool,
-    /// The browse connection's canceller while the count's statement runs on it; `None`
-    /// before and after (nothing to interrupt then).
-    canceller: Mutex<Option<Arc<dyn Canceller>>>,
+    /// The count's statement: the driver arms it only while the statement holds the
+    /// browse connection alone (`Session::query_cancellable`).
+    cancel: StatementCancel,
     /// The count returned.
     finished: AtomicBool,
     /// A cancel loop is re-sending cancels for this count.
     cancelling: AtomicBool,
-}
-
-impl CountCtl {
-    fn canceller(&self) -> Option<Arc<dyn Canceller>> {
-        self.canceller
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-    }
-
-    fn set_canceller(&self, canceller: Option<Arc<dyn Canceller>>) {
-        *self.canceller.lock().unwrap_or_else(|e| e.into_inner()) = canceller;
-    }
-
-    /// Runs `count`, a statement on the connection `canceller` interrupts, reachable by
-    /// [`SessionManager::table_count_cancel`] meanwhile. `Cancelled` without running it
-    /// when a cancel was requested before.
-    async fn run<T>(
-        &self,
-        canceller: Arc<dyn Canceller>,
-        count: impl Future<Output = AppResult<T>>,
-    ) -> AppResult<T> {
-        // Published before the flag is read: a cancel requested before this point is seen
-        // here, one requested after sees the canceller.
-        self.set_canceller(Some(canceller));
-        if self.cancel_requested.load(SeqCst) {
-            self.set_canceller(None);
-            return Err(count_cancelled());
-        }
-        let out = count.await;
-        // Its statement is over: a late cancel must not reach the next one.
-        self.set_canceller(None);
-        out
-    }
 }
 
 fn count_cancelled() -> AppError {
@@ -296,13 +261,14 @@ impl Drop for EndCount<'_> {
     }
 }
 
-/// Re-sends `canceller()`'s cancel (when there is one) every [`CANCEL_RESEND_INTERVAL`]
-/// until `finished`, for at most [`CANCEL_TIMEOUT`]; returns once finished (or at the
-/// deadline, with the last canceller error if any).
-async fn resend_cancel(
-    finished: &AtomicBool,
-    canceller: impl Fn() -> Option<Arc<dyn Canceller>>,
-) -> AppResult<()> {
+/// Calls `send` (a cancel, when there is something to cancel) every
+/// [`CANCEL_RESEND_INTERVAL`] until `finished`, for at most [`CANCEL_TIMEOUT`]; returns once
+/// finished (or at the deadline, with the last cancel error if any).
+async fn resend_cancel<F, Fut>(finished: &AtomicBool, send: F) -> AppResult<()>
+where
+    F: Fn() -> Fut,
+    Fut: Future<Output = AppResult<()>>,
+{
     let deadline = Instant::now() + CANCEL_TIMEOUT;
     let mut last_err = None;
     while !finished.load(SeqCst) {
@@ -310,16 +276,14 @@ async fn resend_cancel(
         if now >= deadline {
             return last_err.map_or(Ok(()), Err);
         }
-        if let Some(canceller) = canceller() {
-            last_err = match tokio::time::timeout(deadline - now, canceller.cancel()).await {
-                Ok(Ok(())) => None,
-                Ok(Err(e)) => Some(e),
-                Err(_) => Some(AppError::new(
-                    ErrorKind::Connection,
-                    "cancel request timed out",
-                )),
-            };
-        }
+        last_err = match tokio::time::timeout(deadline - now, send()).await {
+            Ok(Ok(())) => None,
+            Ok(Err(e)) => Some(e),
+            Err(_) => Some(AppError::new(
+                ErrorKind::Connection,
+                "cancel request timed out",
+            )),
+        };
         let next = (now + CANCEL_RESEND_INTERVAL).min(deadline);
         while !finished.load(SeqCst) && Instant::now() < next {
             tokio::time::sleep(POLL).await;
@@ -1545,7 +1509,14 @@ impl SessionManager {
         if ctl.cancelling.swap(true, SeqCst) {
             return Ok(());
         }
-        resend_cancel(&ctl.finished, || ctl.canceller()).await
+        let ctl = &*ctl;
+        resend_cancel(&ctl.finished, move || async move {
+            match ctl.canceller() {
+                Some(canceller) => canceller.cancel().await,
+                None => Ok(()),
+            }
+        })
+        .await
     }
 
     /// The whole value of one cell (text and JSON never cut; bytes stay a preview), found
@@ -1621,13 +1592,14 @@ impl SessionManager {
         });
         let ctl = ctl.as_deref();
         if filters.is_empty() {
+            // The engine's estimate or a count below the threshold: only a cancel that
+            // came first stops it.
+            if ctl.is_some_and(|c| c.cancel.is_requested()) {
+                return Err(count_cancelled());
+            }
             return self
                 .on_browse_any(workspace_id, |b| async move {
-                    let count = b.base().count_rows(obj, exact_threshold);
-                    match ctl {
-                        Some(ctl) => ctl.run(b.base().canceller(), count).await,
-                        None => count.await,
-                    }
+                    b.base().count_rows(obj, exact_threshold).await
                 })
                 .await;
         }
@@ -1637,10 +1609,9 @@ impl SessionManager {
             let info = info.clone();
             async move {
                 let stmt = build_filtered_count(browse.dialect(), &info, filters, combine, cap)?;
-                let count = browse.query(&stmt);
                 let rs = match ctl {
-                    Some(ctl) => ctl.run(browse.canceller(), count).await?,
-                    None => count.await?,
+                    Some(ctl) => browse.query_cancellable(&stmt, &ctl.cancel).await?,
+                    None => browse.query(&stmt).await?,
                 };
                 read_count(&rs, cap)
             }
@@ -1671,14 +1642,16 @@ impl SessionManager {
         Ok(ctl)
     }
 
-    /// Stops the count started with `count_id` ([`Self::table_count_with_id`]): it does not
-    /// start its statement, or the statement is interrupted on the browse connection (which
-    /// stays usable), and the count fails with `Cancelled`. Re-sends the cancel every
-    /// [`CANCEL_RESEND_INTERVAL`] while the statement runs, until the count returns, for at
-    /// most [`CANCEL_TIMEOUT`]. An id that is not running is remembered (the cancel may have
-    /// overtaken its count) and `Ok`. A cancel reaches whatever runs on the browse
-    /// connection at that moment: a page sent just before the count may be the one
-    /// interrupted.
+    /// Stops the count started with `count_id` ([`Self::table_count_with_id`]): a filtered
+    /// count does not start its statement, or the statement is interrupted on the browse
+    /// connection (which stays usable), and the count fails with `Cancelled`; an unfiltered
+    /// one only stops before it starts. The driver interrupts the count's statement and
+    /// nothing else: its cancel is only armed while the statement holds the connection
+    /// alone (after a commit or a page it waited behind) and is never sent once the
+    /// statement returned (`Session::query_cancellable`). Re-sent every
+    /// [`CANCEL_RESEND_INTERVAL`] while armed, until the count returns, for at most
+    /// [`CANCEL_TIMEOUT`]. An id that is not running is remembered (the cancel may have
+    /// overtaken its count) and `Ok`.
     pub async fn table_count_cancel(&self, workspace_id: &str, count_id: &str) -> AppResult<()> {
         let ctl = {
             let mut st = self.state();
@@ -1700,11 +1673,15 @@ impl SessionManager {
                 }
             }
         };
-        ctl.cancel_requested.store(true, SeqCst);
+        ctl.cancel.request();
         if ctl.cancelling.swap(true, SeqCst) {
             return Ok(());
         }
-        resend_cancel(&ctl.finished, || ctl.canceller()).await
+        let ctl = &*ctl;
+        resend_cancel(&ctl.finished, move || async move {
+            ctl.cancel.send().await.map(|_| ())
+        })
+        .await
     }
 
     /// The WHERE clause the grid's page uses for `filters` joined by `combine`, with its
@@ -3301,7 +3278,7 @@ mod tests {
         tokio::time::timeout(WAIT, async {
             loop {
                 let ctl = fx.mgr.state().workspaces[ws].counts.running.get(id).cloned();
-                if let Some(ctl) = ctl.filter(|c| c.canceller().is_some()) {
+                if let Some(ctl) = ctl.filter(|c| c.cancel.is_armed()) {
                     return ctl;
                 }
                 tokio::time::sleep(POLL).await;

@@ -182,8 +182,13 @@ out; lines it resolved in part keep only what is still open.
 - Focus is not restored to the grid after Alt+1; the `contentEditable` guard of the
   shortcuts is untested in jsdom.
 - Known behaviour: a high `exact_count_threshold` setting makes filtered counts scan up to
-  that many rows on the browse connection. Since #45 a count still running after 0.5 s shows
-  a Stop button in the footer (`table_count_cancel`), and a tab stops its count when its
-  filters change or it closes; a stopped count shows "at least" the rows paged so far. The
-  cancel reaches whatever runs on the browse connection at that moment (a page sent just
-  before the count may be the one interrupted; Reload fixes it).
+  that many rows on the browse connection. Since #45 a filtered count still running after
+  0.5 s shows a Stop button in the footer (`table_count_cancel`), and a tab stops its count
+  when its filters change, on reload or when it closes; a stopped count shows "at least" the
+  rows paged so far (exact on a page that is not full). The driver arms the count's cancel
+  only while its statement holds the browse connection alone (a commit or page in progress
+  ends first: PostgreSQL gate, MySQL connection lock, SQLite mutex) and sends none once the
+  statement returned (`Session::query_cancellable`). Left: on PostgreSQL a cancel request
+  still on its way when the count ends by itself may reach the next statement (the
+  protocol's asynchronous cancel, see Task 3). Unfiltered counts (estimate or capped exact
+  count) have no Stop.

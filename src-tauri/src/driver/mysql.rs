@@ -81,6 +81,7 @@ use mysql_async::{
     Value,
 };
 
+use super::cancel::StatementCancel;
 use super::catalog::{Catalog, CatalogColumn, DbRoutine, RoutineKind, group_rows};
 use super::dml::{self, ApplyOutcome};
 use super::meta::{
@@ -1623,16 +1624,19 @@ impl MySession {
     }
 
     async fn run(&self, sql: &str) -> AppResult<(Option<ResultSet>, u64)> {
-        self.run_bound(sql, &[], false).await
+        self.run_bound(sql, &[], false, None).await
     }
 
     /// Runs one statement (with its bound parameters) under the connection lock.
     /// Returns (result set, rows affected); `full` keeps text and JSON values whole.
+    /// `cancel` is armed while this statement holds the lock, before anything of it runs,
+    /// and disarmed (its `KILL QUERY`s ended) before the cleanup that follows it.
     async fn run_bound(
         &self,
         sql: &str,
         params: &[SqlParam],
         full: bool,
+        cancel: Option<&StatementCancel>,
     ) -> AppResult<(Option<ResultSet>, u64)> {
         if self.lost.load(Ordering::SeqCst) {
             return Err(Self::gone());
@@ -1655,6 +1659,9 @@ impl MySession {
         if is_ddl(sql) {
             inner.json_cache.clear();
         }
+        if let Some(cancel) = cancel {
+            cancel.arm(self.canceller.clone())?;
+        }
         let my_seq = self.canceller.seq.fetch_add(1, Ordering::SeqCst) + 1;
         self.canceller.running.store(true, Ordering::SeqCst);
         let (out, prepared) = if params.is_empty() {
@@ -1665,6 +1672,9 @@ impl MySession {
         } else {
             Self::run_prepared(conn, &mut inner.json_cache, self.mariadb, sql, params, full).await
         };
+        if let Some(cancel) = cancel {
+            cancel.disarm().await;
+        }
         self.canceller.running.store(false, Ordering::SeqCst);
         // Settled before the cleanup and the re-read below: a KILL still in flight would
         // otherwise hit them (and could leave the bound values set).
@@ -1882,9 +1892,14 @@ impl MySession {
         ))
     }
 
-    /// `query` / `query_full`; `full` keeps text and JSON values whole.
-    async fn query_with(&self, stmt: &Statement, full: bool) -> AppResult<ResultSet> {
-        let (rs, _) = self.run_bound(&stmt.sql, &stmt.params, full).await?;
+    /// `query` / `query_full` / `query_cancellable`; `full` keeps text and JSON values whole.
+    async fn query_with(
+        &self,
+        stmt: &Statement,
+        full: bool,
+        cancel: Option<&StatementCancel>,
+    ) -> AppResult<ResultSet> {
+        let (rs, _) = self.run_bound(&stmt.sql, &stmt.params, full, cancel).await?;
         Ok(rs.unwrap_or(ResultSet {
             columns: vec![],
             rows: vec![],
@@ -2420,11 +2435,19 @@ impl Session for MySession {
     }
 
     async fn query(&self, stmt: &Statement) -> AppResult<ResultSet> {
-        self.query_with(stmt, false).await
+        self.query_with(stmt, false, None).await
     }
 
     async fn query_full(&self, stmt: &Statement) -> AppResult<ResultSet> {
-        self.query_with(stmt, true).await
+        self.query_with(stmt, true, None).await
+    }
+
+    async fn query_cancellable(
+        &self,
+        stmt: &Statement,
+        cancel: &StatementCancel,
+    ) -> AppResult<ResultSet> {
+        self.query_with(stmt, false, Some(cancel)).await
     }
 
     async fn apply(&self, stmts: &[Statement], expect_one: &[bool]) -> AppResult<ApplyOutcome> {

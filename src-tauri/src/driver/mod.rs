@@ -1,3 +1,4 @@
+pub mod cancel;
 pub mod catalog;
 pub mod dml;
 pub mod meta;
@@ -21,6 +22,7 @@ use crate::relay::Route;
 use crate::store::MongoSettings;
 use crate::traffic::Traffic;
 use crate::value::CellValue;
+use cancel::StatementCancel;
 use catalog::{Catalog, DbRoutine};
 use dml::ApplyOutcome;
 use meta::TableInfo;
@@ -232,6 +234,21 @@ pub trait Session: SessionBase {
     /// `query` with text and JSON values whole (no `TEXT_PREVIEW_CHARS` cut); bytes stay
     /// a preview. For loading one cell to edit it.
     async fn query_full(&self, stmt: &Statement) -> AppResult<ResultSet>;
+    /// `query` that `cancel` stops: the driver arms it only once the statement holds the
+    /// connection alone (after a commit or page in progress there), so its cancel never
+    /// interrupts anything else, and disarms it before releasing the connection. A cancel
+    /// requested before is `Cancelled` without running anything. The default (no driver
+    /// support) only honours a cancel requested before it starts.
+    async fn query_cancellable(
+        &self,
+        stmt: &Statement,
+        cancel: &StatementCancel,
+    ) -> AppResult<ResultSet> {
+        if cancel.is_requested() {
+            return Err(cancel::cancelled());
+        }
+        self.query(stmt).await
+    }
     /// Runs `stmts` in one transaction (see `dml`): each statement whose `expect_one` flag
     /// is set must touch exactly one row. At the first error or other row count everything
     /// is rolled back and the outcome says which statement failed and why (the database's
