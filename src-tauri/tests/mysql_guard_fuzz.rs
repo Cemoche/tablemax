@@ -15,11 +15,18 @@
 //! whether the canary `INSERT` ran, and a user variable whether a hidden `INTO` ran.
 //! A text the guard refuses is never dangerous, so it is not sent.
 //!
-//! `guard_matches_the_servers_on_a_fixed_seed` runs with every `cargo test`: the
-//! regression corpus (every divergence found so far) and a fixed-seed sample; the same
-//! inputs on every run, bounded by counts and not by time.
+//! With every `cargo test`: the oracle's own check, the regression corpus (`CORPUS`:
+//! every family of divergence found so far), the texts refused on purpose
+//! (`KNOWN_REFUSALS`) and a fixed-seed sample
+//! (`guard_matches_the_servers_on_a_fixed_seed`): the same texts on every run, bounded
+//! by counts and not by time.
 //!
-//! The long run is ignored by default. From a checkout with the test databases up
+//! Generators: lexical (`hidden_semicolon`, `hidden_write`, `exec_mix`, `soup`),
+//! routine bodies (`routine`) and other `CREATE`s (`create_other`). They only try what
+//! they were written to try: a shape the guard newly accepts goes in here first.
+//!
+//! The long run (`guard_fuzz_long`) is ignored by default; it also lists the bodies the
+//! guard refuses although a server runs them as one statement. From a checkout with the test databases up
 //! (`scripts/test-dbs.sh up && eval "$(scripts/test-dbs.sh env)"`):
 //!
 //! ```text
@@ -1196,7 +1203,7 @@ fn modes_for(index: usize) -> Vec<&'static str> {
     modes
 }
 
-/// Runs `fuzz` on every server and mode, a few at a time, and fails on any divergence.
+/// Runs `fuzz` on every server and mode at once, and fails on any divergence.
 async fn fuzz_all(seed: u64, iters: u64, functional: bool) {
     let divergences = fuzz_every_server(seed, iters, functional).await;
     assert!(
@@ -1207,6 +1214,7 @@ async fn fuzz_all(seed: u64, iters: u64, functional: bool) {
     );
 }
 
+/// The divergences of every server and mode (one job each, its own seed).
 async fn fuzz_every_server(seed: u64, iters: u64, functional: bool) -> BTreeSet<String> {
     let mut jobs = Vec::new();
     for (index, url) in mysql_urls().into_iter().enumerate() {
@@ -1443,12 +1451,6 @@ async fn known_refusals_are_one_statement_for_a_server() {
             "{sql:?} is one statement for no server: it does not belong in KNOWN_REFUSALS"
         );
     }
-}
-
-/// EXPLORATION ONLY (removed before the PR): a long run in CI.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn explore() {
-    fuzz_all(53, 250_000, true).await;
 }
 
 /// Fixed seed, fixed counts: the same texts on every run.
