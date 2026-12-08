@@ -904,3 +904,435 @@ test("a split restored from the session (#404) obeys the focus rule on first pai
   expect(leftEditor?.hasFocus).toBe(false);
   expect(within(right()).getByRole("tabpanel", { name: "Query 2" })).toBeInTheDocument();
 });
+
+// ---- Task 5 (#267): the split button, the tab menu and the palette entries. ----
+
+const follows = (a: Node, b: Node) => (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0;
+/** The DOM order (Tab key, screen readers) is the screen's: left pane, separator, right pane. */
+const expectScreenOrder = () => {
+  const sep = screen.getByRole("separator", { name: strings.workspace.resizePanes });
+  expect(paneGroups()).toEqual([left(), right()]);
+  expect(follows(left(), sep)).toBe(true);
+  expect(follows(sep, right())).toBe(true);
+  expect(follows(panelOf(left()), panelOf(right()))).toBe(true);
+  expect([...document.querySelectorAll("[data-tab-content]")].map((p) => p.id)).toEqual([
+    tabPanelDomId("w1", 0),
+    tabPanelDomId("w1", 1),
+  ]);
+};
+const splitButton = (pane: HTMLElement) => within(pane).getByRole("button", { name: strings.workspace.split });
+/** Opens the tab menu of `name` in `pane` and clicks `entry`, without a press (fireEvent moves no focus). */
+const tabMenu = (pane: HTMLElement, name: string, entry: string) => {
+  fireEvent.contextMenu(within(pane).getByRole("tab", { name }));
+  fireEvent.click(screen.getByRole("menuitem", { name: entry }));
+};
+const announced = () => document.querySelector("[data-split-announce]")?.textContent;
+/** Query 1 (shown, its editor) and users on the left, orders on the right; the left pane focused. */
+const sqlLeft = () =>
+  ws({ activeTabId: "q1", mru: ["q1", "t2", "t1"], split: { direction: "right", ratio: 0.5, focused: 0, otherActiveTabId: "t2" } });
+
+test("the split button splits (a new SQL tab on the right, its editor focused) and ends the split, no tab closed", async () => {
+  const user = userEvent.setup();
+  setup(single());
+  await gridsReady(1);
+  const button = screen.getByRole("button", { name: strings.workspace.split });
+  expect(button).toHaveAttribute("aria-pressed", "false");
+  await user.click(button);
+  const added = current().activeTabId as string;
+  expect(current().split).toMatchObject({ direction: "right", focused: 1, otherActiveTabId: "t1" });
+  expect(current().tabs.map((t) => t.id)).toEqual(["t1", "q1", "t2", added]);
+  expectScreenOrder();
+  const view = await editor();
+  await waitFor(() => expect(view.hasFocus).toBe(true));
+  expect(splitButton(left())).toHaveAttribute("aria-pressed", "true");
+  expect(splitButton(right())).toHaveAttribute("aria-pressed", "true");
+  expect(announced()).toBe(strings.workspace.splitAnnounce.right);
+  typeIn(view, "select 7");
+
+  await user.click(splitButton(right()));
+  expect(current().split ?? null).toBeNull();
+  expect(current().tabs.map((t) => t.id)).toEqual(["t1", "q1", "t2", added]);
+  expect(current().activeTabId).toBe(added);
+  // The same editor, with what was typed.
+  expect(editors()).toEqual([view]);
+  expect(view.state.doc.toString()).toBe("select 7");
+  expect(announced()).toBe(strings.workspace.splitAnnounce.closed);
+  expect(screen.getByRole("button", { name: strings.workspace.split })).toHaveAttribute("aria-pressed", "false");
+});
+
+test("macOS: the other pane's split button, pressed without taking the focus, acts from its own pane and the focus is never left nowhere", async () => {
+  useWorkspaces.setState({ workspaces: [rightFocused()], activeWorkspaceId: "w1", closeRequest: null });
+  render(
+    <>
+      <Live />
+      <CloseConfirm />
+    </>,
+  );
+  await gridsReady();
+  act(() => {
+    usePendingChanges.getState().addInsert("t1", users);
+    usePendingChanges.getState().addInsert("t2", orders);
+    usePendingChanges.getState().addInsert("t2", orders);
+  });
+  act(() => panelOf(right()).focus());
+  const leftGrid = within(left()).getByTestId("grid");
+  const pages = vi.mocked(ipc.tablePage).mock.calls.length;
+  // The press focuses the left pane first (PaneView), the click ends the split from it.
+  const button = splitButton(left());
+  fireEvent.mouseDown(button);
+  expect(current().split?.focused).toBe(0);
+  focusInside(left());
+  fireEvent.click(button);
+  expect(current().split ?? null).toBeNull();
+  expect(current().activeTabId).toBe("t1");
+  expect(current().tabs.map((t) => t.id)).toEqual(["t1", "q1", "t2"]);
+  // Nothing lost, nothing asked, nothing reloaded: the left table's grid stayed mounted.
+  expect(usePendingChanges.getState().count("t1")).toBe(1);
+  expect(usePendingChanges.getState().count("t2")).toBe(2);
+  expect(useWorkspaces.getState().closeRequest).toBeNull();
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(screen.getByTestId("grid")).toBe(leftGrid);
+  expect(vi.mocked(ipc.tablePage).mock.calls.length).toBe(pages);
+  expect(ipc.changesApply).not.toHaveBeenCalled();
+  expect(document.activeElement).not.toBe(document.body);
+  expect(document.querySelector("[data-pane]")).toContainElement(document.activeElement as HTMLElement);
+});
+
+test("a click alone on the other pane's split button (no press) still ends the split from its pane, the focus in the pane left", async () => {
+  const user = userEvent.setup();
+  useWorkspaces.setState({ workspaces: [rightFocused()], activeWorkspaceId: "w1", closeRequest: null });
+  render(
+    <>
+      <Live />
+      <CloseConfirm />
+    </>,
+  );
+  await gridsReady();
+  act(() => {
+    usePendingChanges.getState().addInsert("t1", users);
+    usePendingChanges.getState().addInsert("t2", orders);
+  });
+  act(() => panelOf(right()).focus());
+  fireEvent.click(splitButton(left()));
+  expect(current().split ?? null).toBeNull();
+  // The pane the button is in keeps its tab; the focus left the closed pane's content for it.
+  expect(current().activeTabId).toBe("t1");
+  await waitFor(() => expect(document.querySelector("[data-tab-content]")).toHaveFocus());
+  // The keys now act on the table on screen: closing it asks, and names it.
+  await user.keyboard("{Control>}w{/Control}");
+  const ask = await screen.findByRole("dialog", { name: strings.grid.discardTitle });
+  expect(ask).toHaveTextContent(strings.grid.discardConfirm(1, "public.users"));
+  await user.click(within(ask).getByRole("button", { name: strings.grid.discardCancel }));
+  expect(usePendingChanges.getState().count("t1")).toBe(1);
+  expect(usePendingChanges.getState().count("t2")).toBe(1);
+});
+
+test("Move to Other Pane: the moved SQL tab keeps its editor and unsaved text, and the DOM order follows the screen (compareDocumentPosition)", async () => {
+  setup(sqlLeft());
+  await gridsReady(1);
+  const view = await editor();
+  typeIn(view, " -- unsaved");
+  // Within the save debounce: the store still has the older text.
+  expect(sqlOf("q1")).toBe("select 1");
+  act(() => view.focus());
+  expectScreenOrder();
+  tabMenu(left(), "Query 1", strings.workspace.tabMenu.moveToOtherPane);
+  expect(current().tabs.map((t) => [t.id, t.pane])).toEqual([
+    ["t1", undefined],
+    ["t2", 1],
+    ["q1", 1],
+  ]);
+  expect(current().split).toMatchObject({ focused: 1, otherActiveTabId: "t1" });
+  expect(current().activeTabId).toBe("q1");
+  // The same editor (no remount), now in the right pane, with the text typed.
+  expect(editors()).toEqual([view]);
+  expect(view.dom.isConnected).toBe(true);
+  expect(right()).toContainElement(view.dom);
+  expect(view.state.doc.toString()).toBe("select 1 -- unsaved");
+  await waitFor(() => expect(sqlOf("q1")).toBe("select 1 -- unsaved"));
+  // Left pane before right pane in the DOM, though the two slots swapped panes.
+  expectScreenOrder();
+  expect(barTabs(left()).map((t) => t.textContent)).toEqual(["users"]);
+  expect(barTabs(right()).map((t) => t.textContent)).toEqual(["orders", "Query 1"]);
+  // The focus followed the tab into the focused pane's bar: never in the pane it left.
+  expect(within(right()).getByRole("tab", { name: "Query 1" })).toHaveFocus();
+  expect(current().split?.focused).toBe(1);
+  // And back: right to left, the order still the screen's, the editor still the same.
+  tabMenu(right(), "Query 1", strings.workspace.tabMenu.moveToOtherPane);
+  expect(current().tabs.find((t) => t.id === "q1")?.pane).toBeUndefined();
+  expect(current().split).toMatchObject({ focused: 0, otherActiveTabId: "t2" });
+  expectScreenOrder();
+  expect(editors()).toEqual([view]);
+  expect(left()).toContainElement(view.dom);
+  expect(view.state.doc.toString()).toBe("select 1 -- unsaved");
+  expect(within(left()).getByRole("tab", { name: "Query 1" })).toHaveFocus();
+});
+
+/**
+ * jsdom keeps the focus and the scroll offsets of a node that moves in the DOM; a browser
+ * drops both (the node leaves the document for an instant). For the test, a connected node
+ * that is inserted again loses them, as in WebKit.
+ */
+function movesDropFocusAndScroll() {
+  const proto = Node.prototype;
+  const { insertBefore, appendChild } = proto;
+  const drop = (node: Node) => {
+    if (!(node instanceof Element) || !node.isConnected) return;
+    const active = document.activeElement;
+    if (active instanceof HTMLElement && node.contains(active)) active.blur();
+    for (const el of [node, ...node.querySelectorAll("*")]) {
+      if (el.scrollTop !== 0) el.scrollTop = 0;
+      if (el.scrollLeft !== 0) el.scrollLeft = 0;
+    }
+  };
+  proto.insertBefore = function <T extends Node>(this: Node, node: T, ref: Node | null) {
+    drop(node);
+    return insertBefore.call(this, node, ref) as T;
+  };
+  proto.appendChild = function <T extends Node>(this: Node, node: T) {
+    drop(node);
+    return appendChild.call(this, node) as T;
+  };
+  onTestFinished(() => {
+    proto.insertBefore = insertBefore;
+    proto.appendChild = appendChild;
+  });
+}
+
+test("Move to Other Pane: the DOM reorder gives the focus back to the element that had it, and keeps scroll offsets", async () => {
+  setup(sqlLeft());
+  await gridsReady(1);
+  const view = await editor();
+  movesDropFocusAndScroll();
+  // A control of the tab that is not where the pane's focus goes by default (the editor).
+  const run = within(left()).getByRole("button", { name: strings.query.runCurrent });
+  act(() => run.focus());
+  expect(current().split?.focused).toBe(0);
+  const scroller = view.scrollDOM;
+  scroller.scrollTop = 120;
+  act(() => useWorkspaces.getState().moveTabToOtherPane("w1", "q1"));
+  expectScreenOrder();
+  expect(right()).toContainElement(run);
+  expect(run).toHaveFocus();
+  expect(current().split?.focused).toBe(1);
+  expect(scroller.scrollTop).toBe(120);
+  expect(editors()).toEqual([view]);
+});
+
+test("Move to Other Pane from the other pane's tab menu: a table tab keeps its pending changes and its grid (no reload, nothing asked)", async () => {
+  // The right pane is focused, the caret in it; the menu is the left pane's.
+  useWorkspaces.setState({ workspaces: [rightFocused()], activeWorkspaceId: "w1", closeRequest: null });
+  render(
+    <>
+      <Live />
+      <CloseConfirm />
+    </>,
+  );
+  await gridsReady();
+  act(() => {
+    usePendingChanges.getState().addInsert("t1", users);
+    usePendingChanges.getState().addInsert("t1", users);
+    usePendingChanges.getState().addInsert("t2", orders);
+  });
+  act(() => panelOf(right()).focus());
+  const grid = within(left()).getByTestId("grid");
+  const pages = vi.mocked(ipc.tablePage).mock.calls.length;
+  // The menu opens without a press (fireEvent): it takes the focus, so its pane is the focused one.
+  fireEvent.contextMenu(within(left()).getByRole("tab", { name: "users" }));
+  expect(current().split?.focused).toBe(0);
+  focusInside(left());
+  fireEvent.click(screen.getByRole("menuitem", { name: strings.workspace.tabMenu.moveToOtherPane }));
+  expect(current().tabs.find((t) => t.id === "t1")).toMatchObject({ pane: 1 });
+  expect(usePendingChanges.getState().count("t2")).toBe(1);
+  expect(current().split).toMatchObject({ focused: 1, otherActiveTabId: "q1" });
+  expectScreenOrder();
+  expect(within(right()).getByTestId("grid")).toBe(grid);
+  expect(vi.mocked(ipc.tablePage).mock.calls.length).toBe(pages);
+  expect(usePendingChanges.getState().count("t1")).toBe(2);
+  expect(useWorkspaces.getState().closeRequest).toBeNull();
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(ipc.changesApply).not.toHaveBeenCalled();
+  focusInside(right());
+});
+
+test("a tab moved or left by Close split while its query or its commit runs keeps running: nothing is cancelled", async () => {
+  setup(sqlLeft());
+  await gridsReady(1);
+  act(() => {
+    useQueryRuns.getState().start("q1", ["select pg_sleep(60)"]);
+    usePendingChanges.getState().addInsert("t2", orders);
+    usePendingChanges.setState({ committing: { t2: true } });
+  });
+  const run = useQueryRuns.getState().runs.q1;
+  tabMenu(left(), "Query 1", strings.workspace.tabMenu.moveToOtherPane);
+  expect(current().tabs.find((t) => t.id === "q1")).toMatchObject({ pane: 1 });
+  // orders (committing) is no longer the tab shown on the right: its commit goes on.
+  fireEvent.click(splitButton(left()));
+  expect(current().split ?? null).toBeNull();
+  expect(current().tabs.map((t) => t.id)).toEqual(["t1", "t2", "q1"]);
+  expect(useQueryRuns.getState().runs.q1).toBe(run);
+  expect(run.running).toBe(true);
+  expect(usePendingChanges.getState().committing).toEqual({ t2: true });
+  expect(usePendingChanges.getState().count("t2")).toBe(1);
+  expect(ipc.sqlCancel).not.toHaveBeenCalled();
+  expect(ipc.changesCancel).not.toHaveBeenCalled();
+  expect(ipc.sqlSessionClose).not.toHaveBeenCalled();
+});
+
+test("the tab menu's Split Right, without a split: the active SQL tab opens the right pane with its editor and text; the left pane comes first in the DOM", async () => {
+  setup(single({ activeTabId: "q1", mru: ["q1", "t1", "t2"] }));
+  const view = await editor();
+  typeIn(view, " + 1");
+  tabMenu(document.body, "Query 1", strings.workspace.tabMenu.splitRight);
+  expect(current().split).toMatchObject({ direction: "right", focused: 1, otherActiveTabId: "t1" });
+  await gridsReady(1);
+  expectScreenOrder();
+  expect(editors()).toEqual([view]);
+  expect(right()).toContainElement(view.dom);
+  expect(view.state.doc.toString()).toBe("select 1 + 1");
+  expect(within(right()).getByRole("tab", { name: "Query 1" })).toHaveFocus();
+  expect(announced()).toBe(strings.workspace.splitAnnounce.right);
+});
+
+test("the tab menu closing never gives the focus to the pane that is not the focused one (Escape, after the other pane took the focus)", async () => {
+  const user = userEvent.setup();
+  setup();
+  await gridsReady();
+  fireEvent.contextMenu(within(left()).getByRole("tab", { name: "users" }));
+  expect(screen.getByRole("menuitem", { name: strings.workspace.tabMenu.moveToOtherPane })).toBeInTheDocument();
+  // While the menu is open the store focuses the right pane (a table opened there, say).
+  act(() => useWorkspaces.getState().focusPane("w1", 1));
+  await user.keyboard("{Escape}");
+  expect(screen.queryByRole("menu")).toBeNull();
+  expect(current().split?.focused).toBe(1);
+  focusInside(right());
+});
+
+/** The workspace with the palette; `pick` opens it, lists the actions and clicks one without a press. */
+function withPalette(w: Workspace) {
+  useWorkspaces.setState({ workspaces: [w], activeWorkspaceId: "w1", closeRequest: null });
+  render(
+    <>
+      <Live />
+      <CommandPalette onOpenConnection={vi.fn()} onNewConnection={vi.fn()} onShowConnections={vi.fn()} onOpenSqliteFile={vi.fn()} onShowWorkspace={vi.fn()} />
+    </>,
+  );
+  const user = userEvent.setup();
+  return async (title: string) => {
+    await user.keyboard("{Control>}p{/Control}");
+    await user.type(await screen.findByRole("combobox"), `>${title}`);
+    const option = await waitFor(() => {
+      const o = screen.getAllByRole("option").find((x) => x.textContent?.startsWith(title));
+      expect(o).toBeDefined();
+      return o as HTMLElement;
+    });
+    fireEvent.click(option);
+    await waitFor(() => expect(screen.queryByRole("combobox")).toBeNull());
+    // The palette's give-back runs after a tick.
+    await act(() => new Promise((r) => setTimeout(r, 10)));
+  };
+}
+const P = strings.palette.action;
+
+test("palette: Split Pane Down, Split Pane Right, Focus Other Pane and Close Split Pane; the focus ends in the focused pane each time", async () => {
+  vi.mocked(ipc.catalogGet).mockResolvedValue({ schema: "public", tables: [] } as Catalog);
+  const pick = await withPalette(single());
+  await gridsReady(1);
+  act(() => screen.getByRole("tab", { name: "users" }).focus());
+  expect(announced()).toBe("");
+
+  await pick(P.splitDown);
+  const added = current().activeTabId as string;
+  expect(current().split).toMatchObject({ direction: "down", focused: 1, otherActiveTabId: "t1" });
+  const top = screen.getByRole("group", { name: strings.workspace.paneNames.down[0] });
+  const bottom = screen.getByRole("group", { name: strings.workspace.paneNames.down[1] });
+  expect(follows(top, bottom)).toBe(true);
+  expect(screen.getByRole("separator")).toHaveAttribute("aria-orientation", "horizontal");
+  // The direction chosen is said (a screen reader hears it), and the button shows it.
+  expect(announced()).toBe(strings.workspace.splitAnnounce.down);
+  expect(splitButton(top).querySelector("svg")).toHaveAttribute("data-split-icon", "down");
+  const view = await editor();
+  await waitFor(() => expect(view.hasFocus).toBe(true));
+  focusInside(bottom);
+
+  // With a split, the direction entry only turns it: no tab added, the same editor.
+  await pick(P.splitRight);
+  expect(current().split).toMatchObject({ direction: "right", focused: 1 });
+  expect(current().tabs).toHaveLength(4);
+  expect(announced()).toBe(strings.workspace.splitAnnounce.right);
+  expectScreenOrder();
+  expect(editors()).toEqual([view]);
+  focusInside(right());
+
+  await pick(P.focusOtherPane);
+  expect(current().split?.focused).toBe(0);
+  expect(current().activeTabId).toBe("t1");
+  focusInside(left());
+
+  await pick(P.closeSplit);
+  expect(current().split ?? null).toBeNull();
+  expect(current().tabs.map((t) => t.id)).toEqual(["t1", "q1", "t2", added]);
+  expect(current().activeTabId).toBe("t1");
+  expect(announced()).toBe(strings.workspace.splitAnnounce.closed);
+  expect(document.activeElement).not.toBe(document.body);
+  expect(document.querySelector("[data-pane]")).toContainElement(document.activeElement as HTMLElement);
+});
+
+test("palette: Move Tab to Other Pane moves the focused pane's tab with its editor; the focus follows it and the DOM order is the screen's", async () => {
+  vi.mocked(ipc.catalogGet).mockResolvedValue({ schema: "public", tables: [] } as Catalog);
+  const pick = await withPalette(sqlLeft());
+  await gridsReady(1);
+  const view = await editor();
+  typeIn(view, " -- kept");
+  act(() => view.focus());
+  await pick(P.moveTabToOtherPane);
+  expect(current().tabs.find((t) => t.id === "q1")).toMatchObject({ pane: 1 });
+  expect(current().split).toMatchObject({ focused: 1, otherActiveTabId: "t1" });
+  expectScreenOrder();
+  expect(editors()).toEqual([view]);
+  expect(right()).toContainElement(view.dom);
+  expect(view.state.doc.toString()).toBe("select 1 -- kept");
+  // The opener (the editor) is in the focused pane now: it takes the focus back.
+  expect(view.hasFocus).toBe(true);
+  focusInside(right());
+});
+
+test("a workspace that is not connected: the split button and the tab menu change the layout only, one Reconnect, no connect asked", async () => {
+  useConnections.setState({ items: [{ id: "c1", name: "PG" } as ConnectionConfig] });
+  setup(single({ status: "disconnected" }));
+  const tabsBefore = current().tabs.length;
+  fireEvent.click(screen.getByRole("button", { name: strings.workspace.split }));
+  expect(current().split).toMatchObject({ direction: "right", focused: 1 });
+  expect(current().tabs).toHaveLength(tabsBefore + 1);
+  expect(paneGroups()).toEqual([left(), right()]);
+  expect(screen.getAllByRole("button", { name: strings.session.reconnect })).toHaveLength(1);
+  expect(left()).toContainElement(screen.getByRole("button", { name: strings.session.reconnect }));
+  tabMenu(left(), "users", strings.workspace.tabMenu.moveToOtherPane);
+  expect(current().tabs.find((t) => t.id === "t1")).toMatchObject({ pane: 1 });
+  fireEvent.click(splitButton(right()));
+  expect(current().split ?? null).toBeNull();
+  expect(current().tabs).toHaveLength(tabsBefore + 1);
+  // Layout only: no connect was asked, nothing reached the backend with the placeholder id.
+  expect(useWorkspaces.getState().connectRequest).toBeNull();
+  expect(current().status).toBe("disconnected");
+  for (const call of [ipc.tablePage, ipc.tableInfo, ipc.sqlSessionOpen, ipc.catalogGet, ipc.changesApply]) {
+    expect(call).not.toHaveBeenCalled();
+  }
+  // While it connects (or reconnects in place), the same: the layout changes, the content waits.
+  act(() => useWorkspaces.setState({ workspaces: [{ ...current(), status: "connecting" }] }));
+  fireEvent.click(screen.getByRole("button", { name: strings.workspace.split }));
+  expect(current().split).toMatchObject({ direction: "right" });
+  expect(screen.getAllByText(strings.session.connecting)).toHaveLength(1);
+  expect(ipc.sqlSessionOpen).not.toHaveBeenCalled();
+});
+
+test("a split restored on first paint is not announced; only a change of layout is", async () => {
+  setup();
+  await gridsReady();
+  expect(announced()).toBe("");
+  act(() => useWorkspaces.getState().splitPane("w1", "down"));
+  expect(announced()).toBe(strings.workspace.splitAnnounce.down);
+  const region = document.querySelector("[data-split-announce]") as HTMLElement;
+  expect(region).toHaveAttribute("aria-live", "polite");
+  expect(region).toHaveClass("sr-only");
+});

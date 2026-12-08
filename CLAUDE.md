@@ -24,7 +24,8 @@ Any global rule about Azure DevOps, Ticky, `develop` or Husky hooks does not app
   (`release-bump.sh`, `release-check-version.sh`, `release-smoke.sh`, `release-files.sh`,
   `release-tools.sh`: pinned AppImage tools) and their tests, CI package install
   (`ci-apt-install.sh`: time-limited downloads, falls back to the main Ubuntu archive).
-- `tests/docker/` — test container files (PostgreSQL TLS entrypoint, test sshd).
+- `tests/docker/` — test container files (PostgreSQL TLS entrypoint, test sshd, ClickHouse
+  server and user settings).
 - `docker-compose.test.yml` — test databases and sshd.
 - `.claude/` — shared Claude Code config: `settings.json`, `hooks/`, `skills/` (the workflow below).
 - `.github/` — issue forms, PR template, CI (`workflows/ci.yml`), Linux release (`workflows/release.yml`).
@@ -39,6 +40,7 @@ pnpm lint                      # tsc (src + vite/vitest configs) + cargo clippy 
 pnpm test:rust                 # starts the test databases, then cargo test
 pnpm demo:db                   # seeds a demo database and registers demo connections
 scripts/test-dbs.sh up|down|env  # test containers; `env` prints the TABLEMAX_TEST_* exports
+TABLEMAX_TEST_SQLSERVER=1 pnpm test:rust   # the same with SQL Server (on demand: about 2 GB of RAM)
 pnpm test:hooks                # tests of the Claude Code hooks
 bash scripts/check-no-secrets.sh   # no token or private key in tracked files
 ```
@@ -120,8 +122,8 @@ Small commits, local until you push the branch. Stage files by name (no `git add
 - The UI never freezes: database I/O is async and cancellable, grids are virtualized.
 - No write to a `prod`-tagged database without confirmation when safe mode is on.
 - Committed files hold no real token or password. The test passwords `tablemax`,
-  `tunnel-pass` and `fixture-pass` are fake and documented; generated keys and certs go to
-  `.test-secrets/` (gitignored).
+  `tunnel-pass`, `fixture-pass` and `Tablemax-test-1` (SQL Server, which refuses a simpler
+  one) are fake and documented; generated keys and certs go to `.test-secrets/` (gitignored).
 
 ## Superpowers plugin
 

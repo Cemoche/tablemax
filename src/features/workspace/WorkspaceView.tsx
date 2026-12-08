@@ -1,4 +1,4 @@
-import { type CSSProperties, useEffect, useState } from "react";
+import { type CSSProperties, useEffect, useRef, useState } from "react";
 import { type KeymapActionId, alternateShortcuts, useAction, useEffectiveShortcut } from "../../lib/keymap";
 import { formatShortcut } from "../../lib/platform";
 import { useShortcut } from "../../lib/shortcuts";
@@ -21,7 +21,7 @@ import { TableDataTab } from "../grid/TableDataTab";
 import { ProcessListDialog } from "../processes/ProcessListDialog";
 import { Sidebar, useSidebarShortcuts } from "../sidebar/Sidebar";
 import { focusActiveTab, inUnfocusedPane } from "./focusActiveTab";
-import { usePaneSlots } from "./paneSlots";
+import { KeepViewOnReorder, usePaneSlots } from "./paneSlots";
 import { PaneView } from "./PaneView";
 import { SplitSeparator } from "./SplitSeparator";
 import { paneDomId } from "./tabDom";
@@ -167,11 +167,16 @@ export function WorkspaceView({ workspace, connectError = null }: Props) {
   // sidebar, the palette, back / forward), a focus left in the pane it leaves, or nowhere,
   // follows into it: no key may act in one pane while the caret is in the other. A focus
   // outside the panes (sidebar, toolbar, a dialog) stays where it is.
+  // When the split ends and the focus went with the pane that closed (the split button of
+  // the other pane, pressed without taking the focus), the pane left takes it: never nowhere.
   const focused = split ? split.focused : null;
+  const wasSplit = useRef(focused !== null);
   useEffect(() => {
-    if (focused === null) return;
+    const ended = wasSplit.current && focused === null;
+    wasSplit.current = focused !== null;
     const el = document.activeElement;
-    if (!el || el === document.body || inUnfocusedPane(el)) focusActiveTab();
+    const nowhere = !el || el === document.body;
+    if (focused === null ? ended && nowhere : nowhere || inUnfocusedPane(el)) focusActiveTab();
   }, [focused]);
   // The Process List of this workspace's server (server admin spec §A.2): one dialog for the
   // workspace, whatever its panes show, opened by Mod+. or by the palette's action. Only on a
@@ -199,7 +204,13 @@ export function WorkspaceView({ workspace, connectError = null }: Props) {
     if (!el || el === document.body) focusActiveTab();
     setProcessListOpen(true);
   });
-  const { slots, dom } = usePaneSlots(workspace);
+  const slots = usePaneSlots(workspace);
+  const splitBox = useRef<HTMLDivElement>(null);
+  // The layout said to a screen reader when it changes (the split button, the palette's
+  // Split Pane Right / Down, Mod+Shift+D), not on the first paint of a restored split.
+  const layout = split ? split.direction : "closed";
+  const [heard, setHeard] = useState({ layout, text: "" });
+  if (heard.layout !== layout) setHeard({ layout, text: strings.workspace.splitAnnounce[layout] });
 
   /** What a pane shows: its active tab's content, or what stands in for it (one Reconnect, in the first pane). */
   const body = (pane: PaneIndex) => {
@@ -227,7 +238,7 @@ export function WorkspaceView({ workspace, connectError = null }: Props) {
       </button>
     </div>
   );
-  /** A pane's place (CSS order, see usePaneSlots) and share of the split box, never under its minimum size. */
+  /** A pane's place (CSS order, the same as its DOM place) and share of the split box, never under its minimum size. */
   const paneStyle = (pane: PaneIndex): CSSProperties | undefined => {
     if (!split) return undefined;
     const share = pane === 0 ? split.ratio : Math.round((1 - split.ratio) * 100) / 100;
@@ -235,9 +246,10 @@ export function WorkspaceView({ workspace, connectError = null }: Props) {
     return { order: pane * 2, flexGrow: share, flexBasis: 0, ...min };
   };
   // Each pane renders in a slot that keeps its tab mounted when the tab changes pane (one
-  // keyed list, so a slot never remounts for its place).
-  const panes = dom.map((slot) => {
-    const pane = slots.indexOf(slot) as PaneIndex;
+  // keyed list, so a slot never remounts for its place), in screen order: the first pane
+  // before the second in the DOM, also after a tab moved to the other pane (KeepViewOnReorder).
+  const panes = slots.map((slot, index) => {
+    const pane = index as PaneIndex;
     return (
       <PaneView key={slot} workspace={workspace} pane={pane} banner={pane === 0 ? notice : null} style={paneStyle(pane)}>
         {body(pane)}
@@ -258,10 +270,18 @@ export function WorkspaceView({ workspace, connectError = null }: Props) {
     <div className="flex h-full min-h-0 flex-col">
       <div className="flex min-h-0 flex-1">
         {connected && sidebarVisible && <Sidebar workspace={workspace} />}
-        <div className={`flex min-h-0 min-w-0 flex-1 ${split?.direction === "down" ? "flex-col" : "flex-row"}`}>
+        <div
+          ref={splitBox}
+          className={`flex min-h-0 min-w-0 flex-1 ${split?.direction === "down" ? "flex-col" : "flex-row"}`}
+        >
           {[panes[0], separator, panes[1]].filter(Boolean)}
         </div>
+        <KeepViewOnReorder order={slots.join("")} root={splitBox} />
         <TabSwitcher workspace={workspace} />
+        {/* aria-live, not a second role="status": the workspace's notice is its status region. */}
+        <span aria-live="polite" aria-atomic="true" data-split-announce="" className="sr-only">
+          {heard.text}
+        </span>
       </div>
       {processListOpen && <ProcessListDialog workspace={workspace} onClose={() => setProcessListOpen(false)} />}
     </div>
