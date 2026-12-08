@@ -60,6 +60,7 @@ pub fn run() {
             for problem in private_fs::secure_data_dir(&dir) {
                 eprintln!("tablemax: could not make private: {problem}");
             }
+            settings::remove_stale_temp_files(&dir);
             let store = ConnectionStore::open(&dir.join("app.db"))?;
             if let Some(from) = moved_from
                 && let Err(e) = migrate::rebase_sqlite_paths(&store, &from, &dir)

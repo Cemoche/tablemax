@@ -12,6 +12,7 @@ use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
@@ -336,6 +337,38 @@ fn parse(bytes: &[u8]) -> Option<Settings> {
 
 /// Numbers the temp files of `save`, so concurrent saves never share one.
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+/// Name of `save`'s temp files: prefix, pid-counter, suffix.
+const TMP_PREFIX: &str = ".settings-";
+const TMP_SUFFIX: &str = ".tmp";
+/// A temp file older than this is a leftover of a save that crashed (a save takes
+/// milliseconds); a younger one may be another running instance's save in progress.
+const STALE_TMP_AGE: Duration = Duration::from_secs(60);
+
+/// At startup: removes the temp files a crashed `save` left in `dir` (regular files with
+/// `save`'s temp name, older than `STALE_TMP_AGE`). Best effort; returns how many went.
+pub fn remove_stale_temp_files(dir: &Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let now = SystemTime::now();
+    let stale = |m: &std::fs::Metadata| {
+        m.is_file()
+            && m.modified()
+                .is_ok_and(|t| now.duration_since(t).is_ok_and(|age| age >= STALE_TMP_AGE))
+    };
+    entries
+        .flatten()
+        .filter(|e| {
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            // `DirEntry::metadata` does not follow a symbolic link.
+            name.starts_with(TMP_PREFIX)
+                && name.ends_with(TMP_SUFFIX)
+                && e.metadata().is_ok_and(|m| stale(&m))
+                && std::fs::remove_file(e.path()).is_ok()
+        })
+        .count()
+}
 
 /// Writes the clamped settings atomically: an owner-only temp file in the same directory
 /// (created new, so never through a link), synced, renamed over the target (which
@@ -351,12 +384,14 @@ pub fn save(path: &Path, settings: &Settings) -> AppResult<()> {
     private_fs::create_private_dir_all(dir).map_err(io)?;
     // Same directory as the target so the rename stays on one filesystem.
     let tmp = dir.join(format!(
-        ".settings-{}-{}.tmp",
+        "{TMP_PREFIX}{}-{}{TMP_SUFFIX}",
         std::process::id(),
         TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
     ));
+    // Created here, so a failure below removes only this save's own file: whatever was
+    // already at that name (`create_new` failing) is left alone.
+    let mut file = private_fs::create_new_private_file(&tmp).map_err(io)?;
     let result = (|| {
-        let mut file = private_fs::create_new_private_file(&tmp)?;
         file.write_all(&json)?;
         file.sync_all()?;
         drop(file);
@@ -576,6 +611,26 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "{}");
         assert!(std::fs::symlink_metadata(path(&dir)).unwrap().is_file());
         assert_eq!(mode(&path(&dir)), 0o600);
+    }
+
+    #[test]
+    fn stale_temp_files_are_removed_at_startup() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join(".settings-1-0.tmp");
+        let fresh = dir.path().join(".settings-2-0.tmp");
+        let other = dir.path().join("other.tmp");
+        let hour_ago = SystemTime::now() - Duration::from_secs(3600);
+        for (p, at) in [(&old, Some(hour_ago)), (&fresh, None), (&other, Some(hour_ago))] {
+            std::fs::write(p, "{").unwrap();
+            if let Some(at) = at {
+                std::fs::File::options().write(true).open(p).unwrap().set_modified(at).unwrap();
+            }
+        }
+        assert_eq!(remove_stale_temp_files(dir.path()), 1);
+        assert!(!old.exists());
+        assert!(fresh.exists(), "may be another instance's save in progress");
+        assert!(other.exists(), "not a settings temp file");
+        assert_eq!(remove_stale_temp_files(&dir.path().join("missing")), 0);
     }
 
     #[test]
