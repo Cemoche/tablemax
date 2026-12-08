@@ -1,6 +1,6 @@
 import { ArrowLeft, Link, Trash2 } from "lucide-react";
 import { useEffect, useId, useRef, useState, type ClipboardEvent, type DragEvent } from "react";
-import { parseConnectionUrl, toConnectionUrl } from "../../lib/connectionUrl";
+import { importConnectionUrl, looksLikeUrl, toConnectionUrl } from "../../lib/connectionUrl";
 import { toAppError } from "../../lib/errors";
 import * as ipc from "../../lib/ipc";
 import { isModalOpen } from "../../lib/shortcuts";
@@ -23,12 +23,14 @@ import {
   blankConnection,
   driverPatch,
   forBackend,
+  hostProblem as hostProblemOf,
   normalize,
   errorText,
   rebaseDraft,
   sameDraft,
-  sqlServerHostProblem,
   sslChoiceOf,
+  tidyHost,
+  urlPasswordMovesStorage,
   withSslChoice,
   withUrlImport,
 } from "./connectionDraft";
@@ -95,9 +97,6 @@ function suggests(el: EventTarget | null): el is HTMLInputElement {
   const id = el.getAttribute("list");
   return id !== null && document.getElementById(id)?.querySelector("option") != null;
 }
-
-/** A pasted text that is a SQL Server URL (it may carry a password). */
-const SQL_SERVER_URL = /^\s*(?:sqlserver|mssql):\/\//i;
 
 /**
  * The compact connection form (spec §2.4, §5.2): 620 px wide, labels right-aligned in a
@@ -259,14 +258,15 @@ export function ConnectionForm({
       ? [...drivers.slice(0, DRIVERS.length), "sqlServer", ...drivers.slice(DRIVERS.length)]
       : drivers;
   /**
-   * A SQL Server host naming an instance: said under Host, and it holds Save, Test and
-   * Connect, which send the focus back to the field (its error is read with it).
+   * A Host that cannot be used (a URL or `user:password@host` typed in it, a SQL Server
+   * syntax the driver does not take): said under Host, and it holds Save, Test and Connect,
+   * which send the focus back to the field (its error is read with it).
    */
-  const hostProblem = sqlServerHostProblem(cfg);
+  const hostProblem = hostProblemOf(cfg);
 
   /** The saved SSH settings (to tell a stored secret), as saved now. */
   const stored = storedCfg ? storedCfg.ssh : connection?.id ? connection.ssh : null;
-  const outgoing = () => forBackend({ ...cfg, group: cfg.group?.trim() || null }, stored, typedSsh);
+  const outgoing = () => forBackend(tidyHost({ ...cfg, group: cfg.group?.trim() || null }), stored, typedSsh);
 
   const groups = [...new Set(items.map((c) => c.group?.trim()).filter((g): g is string => !!g))].sort(
     (a, b) => a.localeCompare(b),
@@ -359,37 +359,42 @@ export function ConnectionForm({
   // Import from URL…: the URL's fields over the draft (the connection keeps its name,
   // colour, tag, group and safe mode); its password is typed in, saved with the connection.
   const applyUrl = (imported: Partial<ConnectionConfig>, urlPassword: string | null, explicit: boolean) => {
-    const next = normalize(withUrlImport(cfg, imported));
+    const next = normalize(withUrlImport(cfg, imported, urlPassword));
     setCfg(next);
     setPassword(urlPassword ?? "");
     setSshSecret("");
     setSslChoice(sslChoiceOf(next, explicit));
-    setNotice(null);
+    // The URL's password moved the storage to the keyring, where its field is: said.
+    const toKeyring = urlPasswordMovesStorage(cfg, imported, urlPassword);
+    setNotice(toKeyring ? { tone: "ok", text: strings.url.passwordToKeyring } : null);
   };
   const onUrlResult = (imported: Partial<ConnectionConfig>, urlPassword: string | null, explicit: boolean) => {
     applyUrl(imported, urlPassword, explicit);
     closeUrlDialog();
   };
 
-  // A SQL Server URL pasted or dropped in Host (#327) is taken as an import: the text never
-  // enters the field, where a `user:password@` would be on screen, in the markup and then
-  // saved as the host. A URL that cannot be read changes nothing, and its message is fixed
-  // text. Returns whether `text` was such a URL (the event's own insertion is then prevented).
-  const takeSqlServerUrl = (text: string): boolean => {
-    if (!SQL_SERVER_URL.test(text)) return false;
-    try {
-      const parsed = parseConnectionUrl(text);
-      applyUrl(parsed.config, parsed.password, parsed.sslExplicit);
-    } catch {
-      setNotice({ tone: "error", text: strings.url.invalid });
-    }
+  // A connection URL pasted or dropped in Host (#327) is taken as an import, whatever the
+  // driver: the text never enters the field, where a `user:password@` would be on screen and
+  // then saved as the host. It is read as Import from URL… reads it (`importConnectionUrl`):
+  // one that is refused changes nothing, and its message holds no part of it. Returns whether
+  // `text` was a URL (the event's own insertion is then prevented).
+  const takeUrl = (text: string): boolean => {
+    if (!looksLikeUrl(text)) return false;
+    const parsed = importConnectionUrl(text, { mongodb, sqlserver });
+    if ("ok" in parsed) applyUrl(parsed.ok.config, parsed.ok.password, parsed.ok.sslExplicit);
+    else setNotice({ tone: "error", text: parsed.error });
     return true;
   };
-  const onSqlServerHostPaste = (e: ClipboardEvent<HTMLInputElement>) => {
-    if (takeSqlServerUrl(e.clipboardData.getData("text"))) e.preventDefault();
+  const onHostPaste = (e: ClipboardEvent<HTMLInputElement>) => {
+    if (takeUrl(e.clipboardData.getData("text"))) e.preventDefault();
   };
-  const onSqlServerHostDrop = (e: DragEvent<HTMLInputElement>) => {
-    if (takeSqlServerUrl(e.dataTransfer.getData("text"))) e.preventDefault();
+  const onHostDrop = (e: DragEvent<HTMLInputElement>) => {
+    if (takeUrl(e.dataTransfer.getData("text"))) e.preventDefault();
+  };
+  /** Leaving Host: no space around it; SQL Server's `server,1433` becomes Host and Port. */
+  const onHostBlur = () => {
+    const tidy = tidyHost(cfg);
+    if (tidy !== cfg) patch({ host: tidy.host, port: tidy.port });
   };
 
   return (
@@ -579,16 +584,21 @@ export function ConnectionForm({
                 {strings.form.host}
               </label>
               <div className="flex min-w-0 items-center gap-2">
-                <input
+                {/* A SecretInput, shown as text: a URL or `user:password@host` typed here is held
+                    by the error under the field, and until it is corrected it stays out of the
+                    markup (a controlled input would copy it into its `value` attribute, #372). */}
+                <SecretInput
                   id="cf-host"
                   ref={hostField}
+                  revealed
                   className={fieldClass}
                   aria-invalid={hostProblem !== null || undefined}
                   aria-describedby={hostProblem !== null ? "cf-host-error" : undefined}
                   value={cfg.host}
-                  onChange={(e) => patch({ host: e.target.value })}
-                  onPaste={isSqlServer ? onSqlServerHostPaste : undefined}
-                  onDrop={isSqlServer ? onSqlServerHostDrop : undefined}
+                  onValueChange={(host) => patch({ host })}
+                  onPaste={onHostPaste}
+                  onDrop={onHostDrop}
+                  onBlur={onHostBlur}
                 />
                 <label htmlFor="cf-port" className={inlineLabelClass}>
                   {strings.form.port}

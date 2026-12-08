@@ -5,6 +5,7 @@ import {
   isSshPassphraseRequired,
   isSshPasswordRequired,
 } from "../../lib/errors";
+import { splitCommaPort } from "../../lib/connectionUrl";
 import { MONGO_REPEATABLE_OPTION, mongoUriPassword } from "../../lib/mongoUri";
 import { defaultSslMode, isLocalHost, sslModesFor } from "../../lib/ssl";
 import { strings } from "../../lib/strings";
@@ -172,14 +173,69 @@ export const sslChoiceOf = (c: ConnectionConfig | null, sslExplicit: boolean): S
   c && sslModePicked(c, sslExplicit) ? c.ssl.mode : null;
 
 /**
- * Why the host of a SQL Server connection cannot be used, or null: `server\INSTANCE` names
- * an instance, which would have to be looked up on the server (SQL Browser, UDP 1434) and
- * is not supported yet. The backend refuses it too (`check_sqlserver_config_with`); the
- * form says it under the field and holds Save, Test and Connect, so the name goes nowhere.
- * The text is fixed: what to do instead, nothing of what was typed.
+ * The engines whose Host is checked as text: a server name or an IP address, nothing else.
+ * SQL Server for now; the other engines join here (#483: PostgreSQL's Host may be a socket
+ * path, which starts with "/").
  */
-export function sqlServerHostProblem(c: ConnectionConfig): string | null {
-  return c.kind === "sqlServer" && c.host.includes("\\") ? strings.sqlServer.form.namedInstance : null;
+const hostIsCheckedAsText = (kind: DriverKind): boolean => {
+  switch (kind) {
+    case "sqlServer":
+      return true;
+    case "postgres":
+    case "mySql":
+    case "mariaDb":
+    case "sqlite":
+    case "mongoDb":
+    case "redis":
+      return false;
+  }
+};
+
+/** `server,` with no port after the comma (yet). */
+const TRAILING_COMMA = /\s*,\s*$/;
+
+/**
+ * What SQL Server tools accept as a server and this form cannot use: `(local)`, `(localdb)…`
+ * and `.`; `server\INSTANCE`, which would have to be looked up on the server (SQL Browser,
+ * UDP 1434); a protocol prefix; a comma not followed by a port (`server,1433` itself is
+ * fine: `tidyHost` makes it Host and Port; so is `server,` while its port is being typed,
+ * which `tidyHost` reads as `server`).
+ */
+function sqlServerHostProblem(host: string): string | null {
+  const t = strings.sqlServer.form;
+  if (host === "." || host.startsWith("(")) return t.localAlias;
+  if (host.includes("\\")) return t.namedInstance;
+  if (/^(?:tcp|np|lpc|admin):/i.test(host)) return t.protocolPrefix;
+  const named = host.replace(TRAILING_COMMA, "");
+  if (named.includes(",") && splitCommaPort(named) === null) return t.commaPort;
+  return null;
+}
+
+/**
+ * Why the Host of `c` cannot be used, or null. The form says it under the field and holds
+ * Save, Test and Connect, so the text goes nowhere: not to the store, not to a command.
+ * A host with "@", "/" (so "://" too) or a space inside is a URL or `user:password@host`,
+ * not a server: saved, its password would sit in the stored settings. Every message is
+ * fixed text: what to do instead, nothing of what was typed.
+ */
+export function hostProblem(c: ConnectionConfig): string | null {
+  if (c.kind === "sqlite") return null;
+  const host = c.host.trim();
+  if (hostIsCheckedAsText(c.kind) && /[@/\s]/.test(host)) return strings.form.hostOnly;
+  return c.kind === "sqlServer" ? sqlServerHostProblem(host) : null;
+}
+
+/**
+ * `c` with its Host as the form keeps it once typed (on leaving the field, and before the
+ * config is sent): no space around it, and SQL Server's `server,1433` as Host and Port.
+ */
+export function tidyHost(c: ConnectionConfig): ConnectionConfig {
+  if (c.kind === "sqlite") return c;
+  const comma = c.kind === "sqlServer" ? splitCommaPort(c.host) : null;
+  if (comma) return { ...c, ...comma };
+  const trimmed = c.host.trim();
+  const host = c.kind === "sqlServer" ? trimmed.replace(TRAILING_COMMA, "") : trimmed;
+  return host === c.host ? c : { ...c, host };
 }
 
 /**
@@ -233,9 +289,15 @@ export function connectionSubtitle(c: ConnectionConfig): string {
 /**
  * The form's draft after Import from URL…: the URL's fields over `c`. The connection keeps
  * who it is (id, name, colour, tag, group, safe mode); a draft without a name takes the
- * database (the file name for SQLite, else the host).
+ * database (the file name for SQLite, else the host). A URL with a `password` sets the
+ * storage to the keyring, where the Password field is: under "Ask each time" the password
+ * would otherwise wait unseen in the form (`urlPasswordMovesStorage` tells the form to say so).
  */
-export function withUrlImport(c: ConnectionConfig, imported: Partial<ConnectionConfig>): ConnectionConfig {
+export function withUrlImport(
+  c: ConnectionConfig,
+  imported: Partial<ConnectionConfig>,
+  password: string | null = null,
+): ConnectionConfig {
   const next: ConnectionConfig = {
     ...c,
     ...imported,
@@ -248,10 +310,18 @@ export function withUrlImport(c: ConnectionConfig, imported: Partial<ConnectionC
   };
   // MongoDB settings belong to a MongoDB connection only.
   if (next.kind !== "mongoDb" && next.mongo) next.mongo = null;
+  if (password !== null && next.kind !== "sqlite") next.passwordMode = "keyring";
   if (next.name.trim()) return next;
   const name = next.kind === "sqlite" ? (next.sqlitePath?.split("/").pop() ?? "") : (next.database ?? next.host);
   return { ...next, name };
 }
+
+/** Did importing a URL with `password` over `c` change its password storage (`withUrlImport`)? */
+export const urlPasswordMovesStorage = (
+  c: ConnectionConfig,
+  imported: Partial<ConnectionConfig>,
+  password: string | null,
+): boolean => password !== null && imported.kind !== "sqlite" && c.passwordMode !== "keyring";
 
 /**
  * The form's draft after a MongoDB URI typed in its URI field: the URI's fields over `c`.

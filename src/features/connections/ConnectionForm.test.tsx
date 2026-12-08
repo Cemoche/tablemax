@@ -566,13 +566,17 @@ describe("SQL Server (experimental, plan SQL Server step 1, #327)", () => {
     expect(document.body.textContent).not.toMatch(/sql server/i);
   });
 
-  test("without the flag a SQL Server URL pasted in Host is plain text: no import", async () => {
+  test("without the flag a SQL Server URL pasted in Host is refused like any unknown scheme: it never enters the field", async () => {
     const user = userEvent.setup();
-    render(<ConnectionForm connection={null} onConnect={vi.fn()} />);
-    await user.clear(field("Host"));
-    await user.paste("sqlserver://sa@db.example.com/shop");
-    expect(field("Host")).toHaveValue("sqlserver://sa@db.example.com/shop");
+    render(<ConnectionForm connection={null} mongodb onConnect={vi.fn()} />);
+    await user.click(field("Host"));
+    await user.paste("sqlserver://sa:off-s3cret@db.example.com/shop");
+    expect(field("Host")).toHaveValue("localhost");
     expect(screen.getByLabelText(strings.form.driver)).toHaveValue("postgres");
+    expect(screen.getByRole("status").textContent).toBe(strings.url.invalid);
+    expect(document.body.textContent).not.toMatch(/sql server/i);
+    expect(document.body.innerHTML).not.toContain("off-s3cret");
+    expect((screen.getByLabelText(strings.form.password) as HTMLInputElement).value).toBe("");
   });
 
   test("sql_server_shown_with_flag: port 1433, verify-full for a remote host, prefer locally, its own tile", () => {
@@ -860,19 +864,174 @@ describe("SQL Server (experimental, plan SQL Server step 1, #327)", () => {
     expect(document.body.innerHTML).not.toContain("bad-s3cret");
   });
 
-  test("with Ask each time, a pasted URL's password is not kept anywhere", async () => {
+  test("a URL pasted in Host is imported whatever the driver: SQL Server's from a PostgreSQL form, PostgreSQL's too", async () => {
+    const user = userEvent.setup();
+    render(<ConnectionForm connection={null} sqlserver onConnect={vi.fn()} />);
+    expect(screen.getByLabelText(strings.form.driver)).toHaveValue("postgres");
+    await user.click(field("Host"));
+    await user.paste("sqlserver://sa:cross-s3cret@db.example.com,1444/shop");
+    expect(screen.getByLabelText(strings.form.driver)).toHaveValue("sqlServer");
+    expect(field("Host")).toHaveValue("db.example.com");
+    expect(field("Port").value).toBe("1444");
+    expect(field(strings.form.password).value).toBe("cross-s3cret");
+    expect(document.body.innerHTML).not.toContain("cross-s3cret");
+    // And back: a PostgreSQL URL pasted in the SQL Server form's Host.
+    await user.click(field("Host"));
+    await user.paste("postgresql://me:pg-s3cret@pg.example.com:5433/app");
+    expect(screen.getByLabelText(strings.form.driver)).toHaveValue("postgres");
+    expect(field("Host")).toHaveValue("pg.example.com");
+    expect(field("Port").value).toBe("5433");
+    expect(field(strings.form.password).value).toBe("pg-s3cret");
+    expect(document.body.innerHTML).not.toContain("pg-s3cret");
+    // A scheme that is no database's never enters the field either.
+    await user.click(field("Host"));
+    await user.paste("https://user:web-s3cret@example.com/x");
+    expect(field("Host")).toHaveValue("pg.example.com");
+    expect(screen.getByRole("status").textContent).toBe(strings.url.invalid);
+    expect(document.body.innerHTML).not.toContain("web-s3cret");
+  });
+
+  test.each([
+    ["a sqlserver:// URL", "sqlserver://sa:typed-s3cret@db.example.com"],
+    ["a mssql:// URL", "mssql://sa:typed-s3cret@db.example.com"],
+    ["user:password@host", "sa:typed-s3cret@db.example.com"],
+  ])("%s typed in Host is held: never saved, never tested, its password in no message nor in the markup", async (_what, typed) => {
+    const user = userEvent.setup();
+    const onConnect = vi.fn();
+    vi.mocked(ipc.connectionSave).mockImplementation(async (c) => ({ ...c, id: "new" }));
+    vi.mocked(ipc.connectionTest).mockResolvedValue("16.0");
+    render(<ConnectionForm connection={null} sqlserver onConnect={onConnect} />);
+    fireEvent.change(screen.getByLabelText(strings.form.driver), { target: { value: "sqlServer" } });
+    await user.type(field(strings.form.name), "typed");
+    // Typed a character at a time: a paste would be taken as an import.
+    await user.clear(field("Host"));
+    await user.type(field("Host"), typed);
+    expect(field("Host")).toHaveValue(typed);
+    expect(field("Host").hasAttribute("value")).toBe(false);
+    const alert = screen.getByRole("alert");
+    expect(alert.textContent).toBe(strings.form.hostOnly);
+    expect(field("Host")).toHaveAttribute("aria-invalid", "true");
+    expect(field("Host")).toHaveAttribute("aria-describedby", alert.id);
+    for (const name of [strings.form.test, strings.form.save, strings.form.connect]) {
+      await user.click(screen.getByRole("button", { name }));
+      expect(field("Host")).toHaveFocus();
+    }
+    expect(ipc.connectionTest).not.toHaveBeenCalled();
+    expect(ipc.connectionSave).not.toHaveBeenCalled();
+    expect(onConnect).not.toHaveBeenCalled();
+    expect(document.body.textContent).not.toContain("typed-s3cret");
+    expect(document.body.innerHTML).not.toContain("typed-s3cret");
+    // Corrected, the connection saves, and nothing of the password went with it.
+    await user.clear(field("Host"));
+    await user.type(field("Host"), "db.example.com");
+    expect(screen.queryByRole("alert")).toBeNull();
+    await user.click(screen.getByRole("button", { name: strings.form.save }));
+    await waitFor(() => expect(ipc.connectionSave).toHaveBeenCalledTimes(1));
+    expect(JSON.stringify(lastSaved())).not.toContain("typed-s3cret");
+    expect(lastSaved()[0]).toMatchObject({ kind: "sqlServer", host: "db.example.com" });
+  });
+
+  test("the Host field keeps its text out of the markup for every engine", async () => {
+    const user = userEvent.setup();
+    const { container } = render(<ConnectionForm connection={saved} onConnect={vi.fn()} />);
+    expect(field("Host")).toHaveValue("localhost");
+    expect(field("Host")).toHaveAttribute("type", "text");
+    await user.clear(field("Host"));
+    await user.type(field("Host"), "me:pg-typed@db.example.com");
+    expect(field("Host")).toHaveValue("me:pg-typed@db.example.com");
+    expect(field("Host").hasAttribute("value")).toBe(false);
+    expect(container.innerHTML).not.toContain("pg-typed");
+  });
+
+  test("server,port typed in Host becomes Host and Port on leaving the field", async () => {
+    const user = userEvent.setup();
+    vi.mocked(ipc.connectionSave).mockImplementation(async (c) => ({ ...c, id: "new" }));
+    msForm();
+    await user.type(field(strings.form.name), "comma");
+    await user.clear(field("Host"));
+    await user.type(field("Host"), "db.example.com,1444");
+    // While typing: no error, nothing moved yet.
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(field("Port").value).toBe("1433");
+    await user.tab();
+    expect(field("Host")).toHaveValue("db.example.com");
+    expect(field("Port").value).toBe("1444");
+    expect(sslMode()).toBe("verifyFull");
+    await user.click(screen.getByRole("button", { name: strings.form.save }));
+    await waitFor(() => expect(ipc.connectionSave).toHaveBeenCalledTimes(1));
+    expect(lastSaved()[0]).toMatchObject({ host: "db.example.com", port: 1444 });
+  });
+
+  test("server,port is never sent as the host, even when the field was not left", async () => {
+    vi.mocked(ipc.connectionSave).mockImplementation(async (c) => ({ ...c, id: "new" }));
+    msForm();
+    fireEvent.change(field(strings.form.name), { target: { value: "comma" } });
+    fireEvent.change(field("Host"), { target: { value: " db.example.com,1444 " } });
+    fireEvent.click(screen.getByRole("button", { name: strings.form.save }));
+    await waitFor(() => expect(ipc.connectionSave).toHaveBeenCalledTimes(1));
+    expect(lastSaved()[0]).toMatchObject({ host: "db.example.com", port: 1444 });
+  });
+
+  test.each([
+    ["a comma without a port", "db.example.com,abc", () => strings.sqlServer.form.commaPort],
+    ["a comma and port 0", "db.example.com,0", () => strings.sqlServer.form.commaPort],
+    ["a protocol prefix", "tcp:db.example.com", () => strings.sqlServer.form.protocolPrefix],
+    ["(local)", "(local)", () => strings.sqlServer.form.localAlias],
+    ["a dot", ".", () => strings.sqlServer.form.localAlias],
+  ])("%s in Host is refused with what to enter instead, and holds Test, Save and Connect", async (_what, host, message) => {
+    const user = userEvent.setup();
+    const onConnect = vi.fn();
+    msForm();
+    await user.type(field(strings.form.name), "syntax");
+    await user.clear(field("Host"));
+    await user.type(field("Host"), host);
+    await user.tab();
+    expect(field("Host")).toHaveValue(host);
+    expect(screen.getByRole("alert").textContent).toBe(message());
+    expect(field("Host")).toHaveAttribute("aria-invalid", "true");
+    for (const name of [strings.form.test, strings.form.save, strings.form.connect]) {
+      await user.click(screen.getByRole("button", { name }));
+      expect(field("Host")).toHaveFocus();
+    }
+    expect(ipc.connectionTest).not.toHaveBeenCalled();
+    expect(ipc.connectionSave).not.toHaveBeenCalled();
+    expect(onConnect).not.toHaveBeenCalled();
+  });
+
+  test("a URL's password under Ask each time: storage goes to the keyring with the password, and the form says so", async () => {
     const user = userEvent.setup();
     vi.mocked(ipc.connectionSave).mockImplementation(async (c) => ({ ...c, id: "new" }));
     msForm();
     await user.type(field(strings.form.name), "ask");
     await user.selectOptions(screen.getByLabelText(strings.form.passwordMode), "ask");
+    expect(screen.queryByLabelText(strings.form.password, { selector: "input" })).toBeNull();
     await user.click(field("Host"));
     await user.paste("sqlserver://sa:ask-s3cret@db.example.com/shop");
     expect(field("Host")).toHaveValue("db.example.com");
+    expect(screen.getByLabelText(strings.form.passwordMode)).toHaveValue("keyring");
+    expect(screen.getByRole("status").textContent).toBe(strings.url.passwordToKeyring);
+    const password = screen.getByLabelText(strings.form.password, { selector: "input" }) as HTMLInputElement;
+    expect(password.value).toBe("ask-s3cret");
     expect(document.body.innerHTML).not.toContain("ask-s3cret");
     await user.click(screen.getByRole("button", { name: strings.form.save }));
     await waitFor(() => expect(ipc.connectionSave).toHaveBeenCalledTimes(1));
-    expect(JSON.stringify(lastSaved())).not.toContain("ask-s3cret");
+    expect(lastSaved()[0].passwordMode).toBe("keyring");
+    expect(JSON.stringify(lastSaved()[0])).not.toContain("ask-s3cret");
+    expect(lastSaved()[1]).toBe("ask-s3cret");
+  });
+
+  test("Import from URL… follows the same storage rule; a URL without a password leaves Ask each time alone", async () => {
+    const user = userEvent.setup();
+    render(<ConnectionForm connection={null} sqlserver onConnect={vi.fn()} />);
+    await user.selectOptions(screen.getByLabelText(strings.form.passwordMode), "ask");
+    await importUrl("sqlserver://sa@db.example.com/shop");
+    expect(screen.getByLabelText(strings.form.passwordMode)).toHaveValue("ask");
+    expect(screen.queryByRole("status")).toBeNull();
+    await importUrl("postgresql://me:dlg-s3cret@db.example.com/app");
+    expect(screen.getByLabelText(strings.form.passwordMode)).toHaveValue("keyring");
+    expect(screen.getByRole("status").textContent).toBe(strings.url.passwordToKeyring);
+    expect((screen.getByLabelText(strings.form.password, { selector: "input" }) as HTMLInputElement).value).toBe("dlg-s3cret");
+    expect(document.body.innerHTML).not.toContain("dlg-s3cret");
   });
 });
 

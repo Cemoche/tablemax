@@ -7,16 +7,18 @@ import {
   connectionSubtitle,
   driverPatch,
   forBackend,
+  hostProblem,
   mongoHostsText,
   normalize,
   parseMongoHosts,
   rebaseDraft,
   sameDraft,
   sqliteFileDraft,
-  sqlServerHostProblem,
   sslModePicked,
   takeUriPassword,
+  tidyHost,
   unwrapMongoUri,
+  urlPasswordMovesStorage,
   withMongoUri,
   withSslChoice,
   withSslMode,
@@ -99,22 +101,100 @@ test("SQL Server drafts: no verify-ca, no client certificate", () => {
   expect(normalize(remote).mongo ?? null).toBeNull();
 });
 
-test("a SQL Server host naming an instance is a problem that says to give the port (#327)", () => {
-  const ms = cfg(null, { kind: "sqlServer", host: "srv\\SQLEXPRESS", port: 1433 });
-  expect(sqlServerHostProblem(ms)).toBe(strings.sqlServer.form.namedInstance);
-  expect(sqlServerHostProblem({ ...ms, host: "10.0.0.5\\INST" })).toBe(strings.sqlServer.form.namedInstance);
-  // Through a tunnel too: the instance would still have to be looked up.
-  expect(sqlServerHostProblem({ ...ms, ssh: ssh() })).toBe(strings.sqlServer.form.namedInstance);
-  // The message is fixed text: what to do instead, nothing of what was typed.
-  expect(strings.sqlServer.form.namedInstance).toMatch(/port/i);
-  // A plain host, an IP address or an IPv6 literal is fine.
-  for (const host of ["srv", "db.example.com", "10.0.0.5", "::1", "[fe80::1]"]) {
-    expect(sqlServerHostProblem({ ...ms, host }), host).toBeNull();
-  }
-  // Only SQL Server reads a backslash this way.
-  for (const kind of ["postgres", "mySql", "mariaDb", "mongoDb"] as const) {
-    expect(sqlServerHostProblem({ ...ms, kind }), kind).toBeNull();
-  }
+describe("hostProblem: a Host that cannot be used, with fixed text (#327)", () => {
+  const ms = cfg(null, { kind: "sqlServer", host: "db.example.com", port: 1433 });
+  const t = strings.sqlServer.form;
+
+  test("a plain server name, an IP address or an IPv6 literal is fine", () => {
+    for (const host of ["srv", "db.example.com", "10.0.0.5", "::1", "[fe80::1]", " db.example.com "]) {
+      expect(hostProblem({ ...ms, host }), host).toBeNull();
+    }
+  });
+
+  test("a URL or user:password@host is not a server: its password would be saved as the host", () => {
+    const hosts = [
+      "sqlserver://sa:PW@db.example.com",
+      "mssql://sa:PW@db.example.com",
+      "sa:PW@db.example.com",
+      "sa@db.example.com",
+      "db.example.com/shop",
+      "db example com",
+      "db.example.com\tshop",
+    ];
+    for (const host of hosts) {
+      expect(hostProblem({ ...ms, host }), host).toBe(strings.form.hostOnly);
+      // Through a tunnel too.
+      expect(hostProblem({ ...ms, host, ssh: ssh() }), host).toBe(strings.form.hostOnly);
+    }
+  });
+
+  test("named instance: server\\INSTANCE says to give the port", () => {
+    expect(hostProblem({ ...ms, host: "srv\\SQLEXPRESS" })).toBe(t.namedInstance);
+    expect(hostProblem({ ...ms, host: "10.0.0.5\\INST", ssh: ssh() })).toBe(t.namedInstance);
+    expect(t.namedInstance).toMatch(/port/i);
+  });
+
+  test("protocol prefix: tcp:server, np:, lpc:, admin:", () => {
+    for (const host of ["tcp:db.example.com", "TCP:db.example.com,1433", "np:srv", "lpc:srv", "admin:srv"]) {
+      expect(hostProblem({ ...ms, host }), host).toBe(t.protocolPrefix);
+    }
+  });
+
+  test("local aliases: (local), (localdb)\\…, a dot", () => {
+    for (const host of ["(local)", "(LocalDB)\\MSSQLLocalDB", ".", " . "]) {
+      expect(hostProblem({ ...ms, host }), host).toBe(t.localAlias);
+    }
+  });
+
+  test("server,port is fine (tidyHost splits it); a comma without a port is not", () => {
+    expect(hostProblem({ ...ms, host: "db.example.com,1433" })).toBeNull();
+    // The port is still to be typed: no error flashes under the field.
+    expect(hostProblem({ ...ms, host: "db.example.com," })).toBeNull();
+    for (const host of ["db.example.com,0", "db.example.com,70000", "db.example.com,abc", "a,b,1433"]) {
+      expect(hostProblem({ ...ms, host }), host).toBe(t.commaPort);
+    }
+  });
+
+  test("only SQL Server is checked for now (#483); SQLite has no host", () => {
+    for (const kind of ["postgres", "mySql", "mariaDb", "mongoDb", "redis", "sqlite"] as const) {
+      for (const host of ["srv\\SQLEXPRESS", "/var/run/postgresql", "u:PW@h", "(local)", "h,1433"]) {
+        expect(hostProblem({ ...ms, kind, host }), `${kind} ${host}`).toBeNull();
+      }
+    }
+  });
+});
+
+test("tidyHost: SQL Server's server,port becomes Host and Port; spaces around a host go", () => {
+  const ms = cfg(null, { kind: "sqlServer", host: "db.example.com,1444", port: 1433 });
+  expect(tidyHost(ms)).toMatchObject({ host: "db.example.com", port: 1444 });
+  expect(tidyHost({ ...ms, host: " 10.0.0.5 , 50123 " })).toMatchObject({ host: "10.0.0.5", port: 50123 });
+  // Not a port: left for hostProblem to refuse.
+  const bad = { ...ms, host: "db.example.com,0" };
+  expect(tidyHost(bad)).toBe(bad);
+  expect(tidyHost({ ...ms, host: " db.example.com " })).toMatchObject({ host: "db.example.com", port: 1433 });
+  // A comma left without its port is dropped.
+  expect(tidyHost({ ...ms, host: "db.example.com, " })).toMatchObject({ host: "db.example.com", port: 1433 });
+  expect(tidyHost({ ...ms, kind: "mySql", host: "db.example.com," }).host).toBe("db.example.com,");
+  const clean = { ...ms, host: "db.example.com" };
+  expect(tidyHost(clean)).toBe(clean);
+  // A comma means nothing to the other engines.
+  expect(tidyHost({ ...ms, kind: "postgres" })).toMatchObject({ host: "db.example.com,1444", port: 1433 });
+  const lite = cfg(null, { kind: "sqlite", host: " x " });
+  expect(tidyHost(lite)).toBe(lite);
+});
+
+test("a URL's password sets the storage to the keyring, where its field is; without one the storage stays (#327)", () => {
+  const ask = cfg(null, { passwordMode: "ask" });
+  const imported = { kind: "sqlServer" as const, host: "db.example.com", port: 1433 };
+  expect(withUrlImport(ask, imported, "pw").passwordMode).toBe("keyring");
+  expect(urlPasswordMovesStorage(ask, imported, "pw")).toBe(true);
+  expect(withUrlImport(ask, imported, null).passwordMode).toBe("ask");
+  expect(withUrlImport(ask, imported).passwordMode).toBe("ask");
+  expect(urlPasswordMovesStorage(ask, imported, null)).toBe(false);
+  // Already the keyring: nothing to say.
+  expect(urlPasswordMovesStorage(cfg(null), imported, "pw")).toBe(false);
+  // The password is no part of the draft.
+  expect(JSON.stringify(withUrlImport(ask, imported, "s3cret"))).not.toContain("s3cret");
 });
 
 test("SQLite is sent without SSH settings", () => {
