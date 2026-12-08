@@ -96,10 +96,74 @@ jobs:
       - name: AppImage starts and stays up in a clean ubuntu:24.04 container (desktop libraries only)
         run: bash scripts/release-smoke.sh appimage packages/*.AppImage 20 ubuntu:24.04
 
+  # Windows: src-tauri/tauri.windows.conf.json, merged into tauri.conf.json by the Tauri CLI,
+  # makes an NSIS installer only (per user, x64, WebView2 by the downloaded bootstrapper).
+  build-windows:
+    name: Build on Windows
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 10
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          check-latest: true
+          cache: pnpm
+      - uses: dtolnay/rust-toolchain@1.96.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+      - run: pnpm install --frozen-lockfile
+      - name: Build the installer
+        run: pnpm build:app
+      # Tauri links the C runtime statically (build.windows.staticVCRuntime, on by default):
+      # nothing to install besides the app and WebView2.
+      - name: The executable does not need the Visual C++ redistributable
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $dumpbin = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 `
+            -find 'VC\Tools\MSVC\**\bin\Hostx64\x64\dumpbin.exe' | Select-Object -First 1
+          if (-not $dumpbin) { throw 'dumpbin.exe not found by vswhere' }
+          $out = & $dumpbin /nologo /dependents src-tauri\target\release\tablemax.exe
+          if ($LASTEXITCODE -ne 0) { throw "dumpbin exited with $LASTEXITCODE" }
+          $dlls = @($out | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '\.dll$' })
+          $dlls
+          if ($dlls.Count -eq 0) { throw 'dumpbin listed no DLL: wrong output format?' }
+          $redist = @($dlls | Where-Object { $_ -match '^(vcruntime|msvcp|concrt|vccorlib)\d' })
+          if ($redist.Count -gt 0) { throw "tablemax.exe needs the Visual C++ redistributable: $($redist -join ', ')" }
+          Write-Output "ok   tablemax.exe imports $($dlls.Count) DLLs, none of the Visual C++ redistributable"
+      - name: Collect the installer
+        run: |
+          $version = (Get-Content -Raw src-tauri/tauri.conf.json | ConvertFrom-Json).version
+          New-Item -ItemType Directory -Force -Path packages | Out-Null
+          Copy-Item -LiteralPath "src-tauri/target/release/bundle/nsis/TableMax_${version}_x64-setup.exe" -Destination packages/
+          Get-ChildItem packages
+      - uses: actions/upload-artifact@v7
+        with:
+          name: tablemax-windows
+          path: packages/
+          retention-days: 14
+          if-no-files-found: error
+      # TEMPORARY (plan distribution-01 Task 5, step 3; removed before merge): a prerelease
+      # version must get through the NSIS bundler.
+      - name: A prerelease version builds an installer (temporary check)
+        continue-on-error: true
+        run: |
+          $config = Join-Path $env:RUNNER_TEMP 'prerelease.json'
+          Set-Content -LiteralPath $config -Value '{"version":"9.9.9-beta.1"}'
+          pnpm tauri build --config $config
+          if ($LASTEXITCODE -ne 0) { throw "tauri build exited with $LASTEXITCODE" }
+          Get-ChildItem src-tauri/target/release/bundle/nsis
+          Get-Item -LiteralPath src-tauri/target/release/bundle/nsis/TableMax_9.9.9-beta.1_x64-setup.exe
+
   # Spec distribution §3 B: installed, started, closed and uninstalled on Windows Server 2022
   # and 2025 by scripts/release-smoke-windows.ps1, which must also fail on a fake installer.
   smoke-windows:
     name: Smoke test on ${{ matrix.os }}
+    needs: build-windows
     strategy:
       fail-fast: false
       matrix:
@@ -108,6 +172,10 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: tablemax-windows
+          path: packages
       - name: The installer installs; the app starts, shows its window, closes and uninstalls
         run: |
           $version = (Get-Content -Raw src-tauri/tauri.conf.json | ConvertFrom-Json).version
