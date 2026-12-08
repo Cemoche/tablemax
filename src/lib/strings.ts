@@ -281,6 +281,10 @@ export const strings = {
     tabKind: { table: "Table", query: "Query" },
     switchDatabasePending: (n: number) =>
       `Commit or discard the ${n} pending change${n === 1 ? "" : "s"} first: switching the database closes the table tabs`,
+    // #40: a second switch while one runs; the schemas of the new database failed.
+    switchDatabaseRunning: "A database switch is already running",
+    schemasFailedAfterSwitch: (database: string, message: string) =>
+      `Switched to database ${database}, but its schemas could not be listed: ${message}`,
     // Plan 4 review fixes: a query tab keeps the database of its session.
     tabDatabase: (database: string) => `Runs on database ${database}`,
     dismissNotice: "Dismiss",
@@ -1078,6 +1082,8 @@ export const strings = {
     safeMode: (mode: string) => `Safe mode: ${mode}`,
     safeModeMenu: "Safe mode",
     safeModeLater: "A looser mode applies the next time the connection opens.",
+    /** Closes the message of a failed safe mode save. */
+    dismissError: "Dismiss",
     database: "Open a database",
     sql: "Open SQL editor",
     sqlText: "SQL",

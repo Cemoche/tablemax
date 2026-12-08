@@ -203,7 +203,17 @@ export function CommandPalette({
     () => rank(workspace?.schemas ?? [], query, (n) => n, MAX_PER_GROUP),
     [workspace?.schemas, query],
   );
-  const dbItems = useMemo(() => rank(databases ?? [], query, (n) => n, MAX_PER_GROUP), [databases, query]);
+  // The current database is always in its list, with its ✓, also when the server does not
+  // list it (a template database, #40).
+  const currentDatabase = workspace?.database ?? null;
+  const dbItems = useMemo(() => {
+    const listed = databases ?? [];
+    const all =
+      databases !== null && currentDatabase !== null && !listed.includes(currentDatabase)
+        ? [currentDatabase, ...listed]
+        : listed;
+    return rank(all, query, (n) => n, MAX_PER_GROUP);
+  }, [databases, currentDatabase, query]);
 
   if (!open) return null;
 
