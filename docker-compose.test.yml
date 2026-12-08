@@ -94,8 +94,35 @@ services:
       timeout: 5s
       retries: 60
 
+  # SQL Server 2022, Developer edition (free for development and tests; never ship or host
+  # it). On demand only: it needs about 2 GB of RAM and its image is amd64 only, so it sits
+  # in the `sqlserver` profile, which `scripts/test-dbs.sh up` adds when
+  # TABLEMAX_TEST_SQLSERVER=1. The image is pinned by tag and digest (2022-latest moves, and
+  # the sqlcmd path below changed between images). TLS is offered, not forced
+  # (tests/docker/mssql.conf). `scripts/test-dbs.sh up` then runs tests/docker/mssql-init.sql:
+  # databases tablemax_test and tablemax_other, schema `fixture`, login `reader`.
+  mssql:
+    image: mcr.microsoft.com/mssql/server:2022-CU27-GDR2-ubuntu-22.04@sha256:11927f5edc5122658e90b3a80ee36e8aef779310bf771415c1d89271859c73fd
+    platform: linux/amd64
+    profiles: ["sqlserver"]
+    environment:
+      ACCEPT_EULA: "Y"
+      MSSQL_PID: Developer
+      MSSQL_SA_PASSWORD: Tablemax-test-1
+    volumes:
+      - ./.test-secrets/tls:/tls:ro,z
+      - ./tests/docker/mssql.conf:/var/opt/mssql/mssql.conf:ro,z
+      - ./tests/docker/mssql-init.sql:/mssql-init.sql:ro,z
+    ports:
+      - "127.0.0.1:${TABLEMAX_TEST_MSSQL_PORT:-14331}:1433"
+    healthcheck:
+      test: ["CMD", "/opt/mssql-tools18/bin/sqlcmd", "-C", "-S", "localhost", "-U", "sa", "-P", "Tablemax-test-1", "-Q", "SELECT 1", "-b"]
+      interval: 3s
+      timeout: 5s
+      retries: 40
+
   # SSH tunnel endpoint. On the project's default network, so it reaches the databases
-  # as pg16:5432, mysql8:3306, mariadb11:3306 and mongo7:27017.
+  # as pg16:5432, mysql8:3306, mariadb11:3306, mongo7:27017 and, when started, mssql:1433.
   sshd:
     build: tests/docker/sshd
     volumes:
