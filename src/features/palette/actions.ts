@@ -163,8 +163,8 @@ export const ACTIONS: Action[] = [
       if (c.workspace) showSidebarSegment(c.workspace.id, "history");
     },
   },
-  // #154: the toolbar's Discard / Preview and the table tab's reload. Chosen in the list,
-  // Discard acts at once like its button (only its one-key shortcut asks first).
+  // #154: the toolbar's Discard / Preview and the table tab's reload. Discard asks first, like
+  // its shortcut (nothing undoes it): the toolbar shows the same dialog.
   {
     id: "grid.discard",
     title: t.discardChanges,
@@ -174,7 +174,7 @@ export const ACTIONS: Action[] = [
     },
     run: (c) => {
       const p = pendingTab(c);
-      if (p) usePendingChanges.getState().discard(p.id);
+      if (p) useChrome.getState().requestDiscard(p.id);
     },
   },
   {

@@ -266,10 +266,13 @@ test("Discard and Preview act on the active table tab's pending changes; Reload 
   usePendingChanges.setState({ committing: { t1: true } });
   expect(titles(ctx(live()))).not.toContain(t.discardChanges);
   usePendingChanges.setState({ committing: {} });
+  // Discard asks first, like its shortcut (nothing undoes it): the toolbar's dialog answers.
+  useChrome.setState({ discardRequest: null });
   const discard = find(ctx(live()), "grid.discard");
   expect(discard?.title).toBe(t.discardChanges);
   discard?.run(ctx(live()));
-  expect(usePendingChanges.getState().count("t1")).toBe(0);
+  expect(useChrome.getState().discardRequest).toEqual({ tabId: "t1", seq: 1 });
+  expect(usePendingChanges.getState().count("t1")).toBe(1);
 });
 
 test("Discard, Preview and Reload tab are table tab entries of a connected workspace", () => {
