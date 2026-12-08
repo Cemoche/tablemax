@@ -1394,8 +1394,7 @@ async fn mysql_kill_in_flight_after_a_failed_attempt_is_awaited() {
             .canceller()
             .cancel()
             .await
-            .err()
-            .expect("refused connection");
+            .expect_err("refused connection");
         assert_eq!(failed.kind, ErrorKind::Connection, "{kind:?}");
         let canceller = s.canceller();
         let resent = tokio::spawn(async move { canceller.cancel().await });
@@ -1447,7 +1446,7 @@ async fn mysql_kill_in_flight_after_apply_is_awaited() {
         wait_running(&admin, id, "sleep(0.5)").await;
         let canceller = s.canceller();
         let cancel = tokio::spawn(async move { canceller.cancel().await });
-        let e = apply.await.unwrap().err().expect("cancelled commit");
+        let e = apply.await.unwrap().expect_err("cancelled commit");
         assert_eq!(e.kind, ErrorKind::Cancelled, "{kind:?}");
         assert_slept(
             s.execute("select sleep(2)").await,
