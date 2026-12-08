@@ -79,6 +79,8 @@ pub const CANCEL_RESEND_INTERVAL: Duration = Duration::from_millis(100);
 pub const CANCEL_TIMEOUT: Duration = Duration::from_secs(5);
 /// Upper bound on waiting for a connection to close: a driver's close may wait for the
 /// statement in flight (MySQL takes the connection lock), which may ignore its cancel.
+/// Closing a busy session first cancels (up to [`CANCEL_TIMEOUT`]), so it takes up to
+/// 10 s in all.
 pub const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 /// `cancel` when the statement still runs at [`CANCEL_TIMEOUT`].
 pub const CANCEL_TIMED_OUT: &str = "cancel timed out: the statement is still running";
@@ -317,6 +319,17 @@ pub struct SessionManager {
     queries_dir: Option<PathBuf>,
     /// Completion catalogs per `(workspace, schema)`.
     catalogs: CatalogCache,
+    /// Held (inside the blocking work, never across an `.await`) by a save or a delete of
+    /// a connection, which writes the keyring then the row, and by each keyring read with
+    /// its identity check ([`Self::bound_secret`]): a read never sees a connection half
+    /// saved, its old identity with its new secret.
+    identity: Arc<Mutex<()>>,
+}
+
+/// Takes the connection identity lock ([`SessionManager::identity`]).
+fn lock_identity(identity: &Mutex<()>) -> MutexGuard<'_, ()> {
+    // It guards no data: a poisoned lock is as good as a clean one.
+    identity.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 fn workspace_not_found(id: &str) -> AppError {
@@ -486,17 +499,25 @@ fn ssh_of(cfg: &ConnectionConfig) -> Option<&SshSettings> {
 /// Records `cancel_requested` on the batch first (so no further statement starts,
 /// even if another cancel loop is already active), then sends the driver cancel and
 /// re-sends it every [`CANCEL_RESEND_INTERVAL`] until the in-flight statement
-/// returns, for at most [`CANCEL_TIMEOUT`]. Only the re-send loop is deduplicated.
-/// On timeout the request stays recorded (the batch stops after the statement) but the
-/// statement still runs, so it is an error: the last canceller error if any, else
-/// Connection [`CANCEL_TIMED_OUT`].
+/// returns, for at most [`CANCEL_TIMEOUT`]. On timeout the request stays recorded (the
+/// batch stops after the statement) but the statement still runs, so it is an error: the
+/// last canceller error if any, else Connection [`CANCEL_TIMED_OUT`]. Only the re-send
+/// loop is deduplicated: a cancel made while another one re-sends waits for that loop and
+/// has the same contract (Ok once the statement returned, else Connection
+/// [`CANCEL_TIMED_OUT`]).
 async fn request_cancel(entry: &SqlSession) -> AppResult<()> {
     let Some(ctl) = entry.current().clone() else {
         return Ok(());
     };
     ctl.cancel_requested.store(true, SeqCst);
     if ctl.cancelling.swap(true, SeqCst) {
-        // Another loop is already re-sending for this batch.
+        // Another loop is already re-sending for this batch: wait for its outcome.
+        while ctl.cancelling.load(SeqCst) && ctl.in_statement.load(SeqCst) {
+            tokio::time::sleep(POLL).await;
+        }
+        if ctl.in_statement.load(SeqCst) {
+            return Err(AppError::new(ErrorKind::Connection, CANCEL_TIMED_OUT));
+        }
         return Ok(());
     }
     // Count the loop before reading `in_statement`: a batch starting after this point
@@ -528,7 +549,8 @@ async fn request_cancel(entry: &SqlSession) -> AppResult<()> {
     Ok(())
 }
 
-/// Stops whatever runs on the session, then closes its connection ([`close_bounded`]).
+/// Stops whatever runs on the session, then closes its connection ([`close_bounded`]):
+/// up to [`CANCEL_TIMEOUT`] + [`CLOSE_TIMEOUT`] (10 s) when the statement ignores both.
 async fn shutdown_sql(entry: &SqlSession) -> AppResult<()> {
     let _ = request_cancel(entry).await;
     close_bounded(AnySession::Sql(entry.session.clone())).await
@@ -539,11 +561,38 @@ async fn shutdown_sql(entry: &SqlSession) -> AppResult<()> {
 /// bound it still completes in the background once that statement returns; nothing uses
 /// the connection any more, so that is not an error.
 async fn close_bounded(session: AnySession) -> AppResult<()> {
+    // Past the bound this close is abandoned to the background. The stuck statement can
+    // still commit when it is an autocommit write or a COMMIT (unavoidable, as before);
+    // inside an explicit transaction nothing more is sent, so the server rolls it back
+    // only when the connection is torn down (no explicit ROLLBACK; on a direct MySQL
+    // connection its row locks are held until then). Through SSH the tunnel may close
+    // before the abandoned close finishes, which only ends that connection sooner.
     let close = tokio::spawn(async move { session.base().close().await });
     match tokio::time::timeout(CLOSE_TIMEOUT, close).await {
         Ok(Ok(closed)) => closed,
         Ok(Err(e)) => Err(AppError::new(ErrorKind::Io, e.to_string())),
         Err(_) => Ok(()),
+    }
+}
+
+/// Ends a browse rebuild ([`SessionManager::browse_any`]): closes the replaced connection
+/// (`old`, already gone) and returns `fresh`; or, when the workspace was closed while
+/// `fresh` was being opened (`old` = `None`), closes `fresh` and reports the workspace
+/// NotFound. Each close is [`close_bounded`].
+async fn settle_browse_swap(
+    workspace_id: &str,
+    old: Option<AnySession>,
+    fresh: AnySession,
+) -> AppResult<AnySession> {
+    match old {
+        Some(old) => {
+            let _ = close_bounded(old).await;
+            Ok(fresh)
+        }
+        None => {
+            let _ = close_bounded(fresh).await;
+            Err(workspace_not_found(workspace_id))
+        }
     }
 }
 
@@ -607,6 +656,7 @@ impl SessionManager {
             state: Mutex::new(State::default()),
             queries_dir: None,
             catalogs: CatalogCache::new(CATALOG_TTL),
+            identity: Arc::default(),
         }
     }
 
@@ -660,8 +710,16 @@ impl SessionManager {
         ssh_secret: Option<String>,
     ) -> AppResult<ConnectionConfig> {
         check_mongo_config(&cfg)?;
-        let (st, sec) = (self.store.clone(), self.secrets.clone());
-        blocking(move || store::save_connection(&st, sec.as_ref(), cfg, password, ssh_secret)).await
+        let (st, sec, identity) = (
+            self.store.clone(),
+            self.secrets.clone(),
+            self.identity.clone(),
+        );
+        blocking(move || {
+            let _identity = lock_identity(&identity);
+            store::save_connection(&st, sec.as_ref(), cfg, password, ssh_secret)
+        })
+        .await
     }
 
     /// Reads the TablePlus export at `path` (decrypted with `password`) and keeps its
@@ -740,7 +798,7 @@ impl SessionManager {
 
     pub async fn delete_connection(&self, id: &str) -> AppResult<()> {
         let (st, sec, id) = (self.store.clone(), self.secrets.clone(), id.to_string());
-        let queries = self.queries_dir.clone();
+        let (queries, identity) = (self.queries_dir.clone(), self.identity.clone());
         blocking(move || {
             // Saved queries may hold sensitive values like the history: remove them
             // first and keep the connection when that fails, so the user can retry
@@ -748,6 +806,7 @@ impl SessionManager {
             if let Some(dir) = queries {
                 saved_queries::remove_connection_dir(&dir, &id)?;
             }
+            let _identity = lock_identity(&identity);
             store::delete_connection(&st, sec.as_ref(), &id)
         })
         .await
@@ -807,17 +866,20 @@ impl SessionManager {
     /// The keyring secret `kind` of the saved connection `cfg.id`, read only while that
     /// connection still has `cfg`'s identity (`same_identity`); `None` when it does not
     /// (edited to another target, or deleted), and then nothing is read. The check and
-    /// the read run in one blocking call right before connecting: a reconnect checks the
-    /// identity earlier ([`Self::unbind_stale_keyring`]), then may wait for the reconnect
-    /// lock and a tunnel reopen, and an edit made meanwhile must not send the new target's
-    /// secret to the old one.
+    /// the read run in one blocking call right before connecting, under the identity lock
+    /// a save or a delete holds: a reconnect checks the identity earlier
+    /// ([`Self::unbind_stale_keyring`]), then may wait for the reconnect lock and a tunnel
+    /// reopen, and an edit made meanwhile (or half done: a save writes the new secret
+    /// before the row) must not send the new target's secret to the old one.
     async fn bound_secret(
         &self,
         cfg: &ConnectionConfig,
         kind: SecretKind,
     ) -> AppResult<Option<Option<String>>> {
         let (store, secrets, cfg) = (self.store.clone(), self.secrets.clone(), cfg.clone());
+        let identity = self.identity.clone();
         blocking(move || {
+            let _identity = lock_identity(&identity);
             match store.get(&cfg.id) {
                 Ok(saved) if same_identity(&saved, &cfg) => {}
                 Ok(_) => return Ok(None),
@@ -1043,8 +1105,9 @@ impl SessionManager {
     }
 
     /// Closes the workspace: its SQL sessions (cancelling running batches) and its browse
-    /// connection all at once, each within its cancel and close bounds, then its SSH
-    /// tunnel. Every close is attempted; the first error is returned.
+    /// connection all at once, each within its cancel and close bounds (so up to 10 s
+    /// whatever their number, see [`CLOSE_TIMEOUT`]), then its SSH tunnel. Every close is
+    /// attempted; the first error is returned.
     pub async fn close_workspace(&self, workspace_id: &str) -> AppResult<()> {
         let (ws, sessions) = {
             let mut st = self.state();
@@ -1261,18 +1324,7 @@ impl SessionManager {
             })
         };
         drop(current);
-        match old {
-            Some(old) => {
-                // Its connection is already gone; bounded in case the driver waits.
-                let _ = tokio::time::timeout(CANCEL_TIMEOUT, old.base().close()).await;
-                Ok(fresh)
-            }
-            None => {
-                // The workspace was closed while we were reconnecting.
-                let _ = close_bounded(fresh).await;
-                Err(workspace_not_found(workspace_id))
-            }
-        }
+        settle_browse_swap(workspace_id, old, fresh).await
     }
 
     /// Runs a read on the browse connection. When it fails because the connection is
@@ -1654,6 +1706,8 @@ impl SessionManager {
         }
     }
 
+    /// Removes the SQL session, cancels its batch and closes its connection: up to 10 s
+    /// when the statement ignores both (see [`CLOSE_TIMEOUT`]).
     pub async fn close_sql_session(&self, session_id: &str) -> AppResult<()> {
         let entry = {
             let mut st = self.state();
@@ -1909,8 +1963,7 @@ impl SessionManager {
             return Err(workspace_not_found(workspace_id));
         };
         self.catalogs.invalidate(workspace_id);
-        // Bounded, like the browse swap in `browse_any`.
-        let _ = tokio::time::timeout(CANCEL_TIMEOUT, old.base().close()).await;
+        let _ = close_bounded(old).await;
         Ok(WorkspaceInfo {
             workspace_id: workspace_id.to_string(),
             connection_id,
@@ -3103,6 +3156,47 @@ mod tests {
         );
     }
 
+    /// The end of a browse rebuild (`browse_any`), both ways, with the connection to close
+    /// held by a statement: the workspace closed while the fresh connection was being
+    /// opened (fresh closed, NotFound), and the normal swap (old closed, fresh returned).
+    /// Each returns within the close bound.
+    #[tokio::test(start_paused = true)]
+    async fn browse_rebuild_closes_within_the_bound_both_ways() {
+        let stuck = || Arc::new(StubbornSession::new(HOUR, Duration::ZERO, Arc::default()));
+
+        let fresh = stuck();
+        let _query = busy(&fresh).await;
+        let start = Instant::now();
+        let err = settle_browse_swap("closed", None, AnySession::Sql(fresh))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(err.kind, ErrorKind::NotFound);
+        assert!(
+            start.elapsed() <= CLOSE_TIMEOUT + SLACK,
+            "{:?}",
+            start.elapsed()
+        );
+
+        let (old, fresh) = (stuck(), stuck());
+        let _query = busy(&old).await;
+        let start = Instant::now();
+        let fresh: Arc<dyn Session> = fresh;
+        let got = settle_browse_swap(
+            "w",
+            Some(AnySession::Sql(old)),
+            AnySession::Sql(fresh.clone()),
+        )
+        .await
+        .unwrap();
+        assert!(Arc::ptr_eq(got.sql().unwrap(), &fresh));
+        assert!(
+            start.elapsed() <= CLOSE_TIMEOUT + SLACK,
+            "{:?}",
+            start.elapsed()
+        );
+    }
+
     /// Serves a one-column table and counts `table_info` calls; `missing` is NotFound.
     /// Each `table_info` call waits for `.1` (tests hold it to keep a read in flight).
     struct MetaSession(Arc<AtomicUsize>, Arc<tokio::sync::Mutex<()>>);
@@ -3643,6 +3737,44 @@ mod tests {
         assert_eq!(c.all(), ["started0", "finished0", "batch:true"]);
     }
 
+    /// A second cancel while the first one re-sends has the same contract: it returns when
+    /// the statement stopped, or with the timeout error, never Ok while it still runs. One
+    /// loop re-sends for both.
+    #[tokio::test(start_paused = true)]
+    async fn a_concurrent_cancel_has_the_same_contract() {
+        let fx = fixture();
+        for (delay, stops) in [(HOUR, false), (Duration::from_millis(500), true)] {
+            let (sid, cancels) = stubborn_session(&fx, delay).await;
+            let mut c = Collector::new();
+            let sink = c.sink();
+            let (mgr, s) = (fx.mgr.clone(), sid.clone());
+            let batch =
+                tokio::spawn(async move { mgr.execute_batch(&s, sql(&["a"]), false, sink).await });
+            c.wait_for("started0").await;
+            let (mgr, s) = (fx.mgr.clone(), sid.clone());
+            let first = tokio::spawn(async move { mgr.cancel(&s).await });
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let second = fx.mgr.cancel(&sid).await;
+            let first = first.await.unwrap();
+            for (which, got) in [("first", first), ("second", second)] {
+                match (stops, got) {
+                    (true, Ok(())) => {}
+                    (false, Err(e)) => assert_eq!(
+                        (e.kind, e.message.as_str()),
+                        (ErrorKind::Connection, CANCEL_TIMED_OUT),
+                        "{which}"
+                    ),
+                    (_, got) => panic!("{which} cancel, statement stops: {stops}: {got:?}"),
+                }
+            }
+            let n = cancels.load(Ordering::SeqCst);
+            assert!(n <= 60, "one loop re-sends, got {n}");
+            if stops {
+                batch.await.unwrap().unwrap();
+            }
+        }
+    }
+
     /// A cancel loop from batch 1 outlives it (its re-sent cancel is slow). A cancel
     /// issued while batch 2 waits for that loop must still stop batch 2 before its
     /// first statement.
@@ -4052,6 +4184,134 @@ mod tests {
             None
         );
         assert_eq!(secrets.gets.load(Ordering::SeqCst), 1, "keyring not read");
+    }
+
+    /// A keyring whose next `set` once armed pauses right after writing, until released:
+    /// a save stopped between its keyring write and its row write.
+    struct PausingSecrets {
+        inner: MemorySecretStore,
+        armed: AtomicBool,
+        written: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+        release: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    }
+
+    impl SecretStore for PausingSecrets {
+        fn available(&self) -> bool {
+            true
+        }
+        fn set(&self, k: &SecretKey, v: &str) -> AppResult<()> {
+            self.inner.set(k, v)?;
+            if self.armed.swap(false, Ordering::SeqCst) {
+                if let Some(written) = self.written.lock().unwrap().take() {
+                    let _ = written.send(());
+                }
+                if let Some(release) = self.release.lock().unwrap().take() {
+                    let _ = release.recv();
+                }
+            }
+            Ok(())
+        }
+        fn get(&self, k: &SecretKey) -> AppResult<Option<String>> {
+            self.inner.get(k)
+        }
+        fn delete(&self, k: &SecretKey) -> AppResult<()> {
+            self.inner.delete(k)
+        }
+    }
+
+    /// Saves `opened` (with `password` / `ssh_secret`), then starts saving `edit` with the
+    /// new secrets and returns once that save wrote the keyring, paused before its row:
+    /// the manager, the paused save and the sender that lets it go on.
+    async fn paused_save(
+        dir: &tempfile::TempDir,
+        opened: ConnectionConfig,
+        secrets: (Option<&str>, Option<&str>),
+        edit: impl FnOnce(&mut ConnectionConfig),
+        new_secrets: (Option<&str>, Option<&str>),
+    ) -> (
+        Arc<SessionManager>,
+        ConnectionConfig,
+        tokio::task::JoinHandle<AppResult<ConnectionConfig>>,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        let (written_tx, written_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let store = Arc::new(PausingSecrets {
+            inner: MemorySecretStore::new(),
+            armed: AtomicBool::new(false),
+            written: Mutex::new(Some(written_tx)),
+            release: Mutex::new(Some(release_rx)),
+        });
+        let mgr = Arc::new(manager(dir, store.clone()));
+        let own = |s: Option<&str>| s.map(String::from);
+        let opened = mgr
+            .save_connection(opened, own(secrets.0), own(secrets.1))
+            .await
+            .unwrap();
+        let mut moved = opened.clone();
+        edit(&mut moved);
+        store.armed.store(true, Ordering::SeqCst);
+        let (m, pw, ssh) = (mgr.clone(), own(new_secrets.0), own(new_secrets.1));
+        let save = tokio::spawn(async move { m.save_connection(moved, pw, ssh).await });
+        tokio::task::spawn_blocking(move || written_rx.recv().unwrap())
+            .await
+            .unwrap();
+        (mgr, opened, save, release_tx)
+    }
+
+    /// A save writes the new secret before the row: a keyring read in between would see
+    /// the old identity and get the new server's password. It waits for the save instead,
+    /// then sees the new identity and reads nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn keyring_read_waits_for_a_save_between_its_secret_and_its_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mgr, opened, save, release) = paused_save(
+            &dir,
+            cfg(DriverKind::Postgres, PasswordMode::Keyring),
+            (Some("old-pw"), None),
+            |c| c.host = "other-server".into(),
+            (Some("new-pw"), None),
+        )
+        .await;
+        let (m, o) = (mgr.clone(), opened.clone());
+        let mut read = tokio::spawn(async move { m.resolve_password(&o, None).await });
+        if let Ok(early) = tokio::time::timeout(Duration::from_millis(300), &mut read).await {
+            panic!("read during the save: {early:?}");
+        }
+        release.send(()).unwrap();
+        save.await.unwrap().unwrap();
+        let err = read.await.unwrap().unwrap_err();
+        assert_eq!(
+            (err.kind, err.message.as_str()),
+            (ErrorKind::Auth, "password required")
+        );
+    }
+
+    /// Same for the SSH secret: the old identity gets none, never the new one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ssh_secret_read_waits_for_a_save_between_its_secret_and_its_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = cfg(DriverKind::Postgres, PasswordMode::Ask);
+        c.ssh = Some(ssh(SshAuth::Password));
+        let (mgr, opened, save, release) = paused_save(
+            &dir,
+            c,
+            (None, Some("old-ssh-pw")),
+            |c| c.ssh.as_mut().unwrap().host = "other-bastion".into(),
+            (None, Some("new-ssh-pw")),
+        )
+        .await;
+        let (m, o) = (mgr.clone(), opened.clone());
+        let mut read = tokio::spawn(async move {
+            let tunnel = o.ssh.clone().unwrap();
+            m.resolve_ssh_secret(&o, &tunnel, None).await
+        });
+        if let Ok(early) = tokio::time::timeout(Duration::from_millis(300), &mut read).await {
+            panic!("read during the save: {early:?}");
+        }
+        release.send(()).unwrap();
+        save.await.unwrap().unwrap();
+        assert_eq!(read.await.unwrap().unwrap(), None);
     }
 
     #[tokio::test(start_paused = true)]
