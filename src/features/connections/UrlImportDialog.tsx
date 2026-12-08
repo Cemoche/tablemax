@@ -10,14 +10,22 @@ import { SecretInput } from "./SecretInput";
 interface Props {
   /** MongoDB URIs are taken (experimental flag on, #70). */
   mongodb?: boolean;
-  /** `redis://` and `rediss://` URLs are taken (experimental flag on, #297). */
+  /**
+   * SQL Server URLs are taken (experimental flag on). Off, they are not a valid URL, as
+   * before the driver existed: nothing names it until the connection form offers it.
+   */
+  sqlserver?: boolean;
+  /**
+   * `redis://` and `rediss://` URLs are taken (experimental flag on, #297). Off, they are
+   * not a valid URL, as before the driver existed: nothing names Redis without its flag.
+   */
   redis?: boolean;
   onResult: (config: Partial<ConnectionConfig>, password: string | null, sslExplicit: boolean) => void;
   onCancel: () => void;
 }
 
 /** Modal to paste a connection URL; shows what the parser warns about before opening the form. */
-export function UrlImportDialog({ onResult, onCancel, mongodb = false, redis = false }: Props) {
+export function UrlImportDialog({ onResult, onCancel, mongodb = false, sqlserver = false, redis = false }: Props) {
   const [text, setText] = useState("");
   const ref = useRef<HTMLFormElement>(null);
   useModalFocus(ref);
@@ -38,13 +46,14 @@ export function UrlImportDialog({ onResult, onCancel, mongodb = false, redis = f
   const parsed = useMemo(() => {
     if (!text.trim()) return null;
     if (!mongodb && /^\s*mongodb(\+srv)?:/i.test(text)) return { error: strings.url.mongoOff };
-    if (!redis && /^\s*rediss?:/i.test(text)) return { error: strings.url.redisOff };
+    if (!sqlserver && /^\s*(sqlserver|mssql):/i.test(text)) return { error: strings.url.invalid };
+    if (!redis && /^\s*rediss?:/i.test(text)) return { error: strings.url.invalid };
     try {
       return { ok: parseConnectionUrl(text) };
     } catch (e) {
       return { error: e instanceof Error ? e.message : strings.url.invalid };
     }
-  }, [text, mongodb, redis]);
+  }, [text, mongodb, sqlserver, redis]);
   const ok = parsed && "ok" in parsed ? parsed.ok : null;
 
   return (

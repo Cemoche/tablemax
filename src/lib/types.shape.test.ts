@@ -14,6 +14,7 @@ import type {
   ConsoleEvent,
   DbKeyspace,
   DbRoutine,
+  Dialect,
   DriverKind,
   ErrorKind,
   ExecEvent,
@@ -317,6 +318,38 @@ test("Catalog and DbRoutine", () => {
   expect(c.tables[0].kind).toBe("view");
   const r: DbRoutine = JSON.parse('{"schema":"s","name":"f","kind":"procedure"}');
   expect(r.kind).toBe("procedure");
+});
+
+// driver/mod.rs DriverKind::SqlServer and Dialect::SqlServer (both "sqlServer" on the wire),
+// flags.rs AppFlags.sqlserver.
+test("sql_server_shapes", () => {
+  const c: ConnectionConfig = JSON.parse(`{
+    "id":"s","name":"n","color":"swatch-1","envTag":"dev","kind":"sqlServer",
+    "host":"h","port":1433,"user":"sa","database":null,"sqlitePath":null,
+    "passwordMode":"keyring","group":null,
+    "ssl":{"mode":"verifyFull","caFile":"/ca.pem","certFile":null,"keyFile":null},"ssh":null,
+    "safeMode":null
+  }`);
+  const kind: DriverKind = c.kind;
+  expect(kind).toBe("sqlServer");
+  const info: Pick<WorkspaceInfo, "dialect"> = JSON.parse('{"dialect":"sqlServer"}');
+  const dialect: Dialect | null = info.dialect;
+  expect(dialect).toBe("sqlServer");
+  // Every member of the two unions (a missing or extra key fails tsc).
+  const kinds: Record<DriverKind, true> = {
+    postgres: true,
+    mySql: true,
+    mariaDb: true,
+    sqlite: true,
+    sqlServer: true,
+    mongoDb: true,
+    redis: true,
+  };
+  const dialects: Record<Dialect, true> = { postgres: true, mySql: true, sqlite: true, sqlServer: true };
+  expect(Object.keys(kinds)).toContain("sqlServer");
+  expect(Object.keys(dialects)).toContain("sqlServer");
+  const flags: AppFlags = JSON.parse('{"mongodb":false,"sqlserver":true}');
+  expect(flags).toEqual({ mongodb: false, sqlserver: true });
 });
 
 // Literal JSON as store.rs (MongoSettings) and flags.rs (AppFlags) serialise it.

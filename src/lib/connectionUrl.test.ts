@@ -72,6 +72,52 @@ test("verify-ca on mysql becomes verify-full with a warning", () => {
   expect(r.warnings).toEqual(["verify-ca is not supported for MySQL; using verify-full"]);
 });
 
+test("parses_and_writes_sqlserver_urls", () => {
+  // mssql:// and sqlserver:// both read as SQL Server; the port defaults to 1433.
+  const short = parseConnectionUrl("mssql://u@h/db");
+  expect(short.config).toMatchObject({ kind: "sqlServer", host: "h", port: 1433, user: "u", database: "db" });
+  expect(short.config.sqlitePath).toBeNull();
+  expect(short.config.ssl?.mode).toBe("verifyFull"); // the default of a remote host
+  expect(short.sslExplicit).toBe(false);
+  expect(short.warnings).toEqual([]);
+  const full = parseConnectionUrl("SQLServer://sa:pw@db.example.com:14330/shop?sslmode=require&ssh=me@bastion:2222");
+  expect(full.config).toMatchObject({
+    kind: "sqlServer",
+    host: "db.example.com",
+    port: 14330,
+    user: "sa",
+    database: "shop",
+    ssl: { mode: "require" },
+    ssh: { host: "bastion", port: 2222, user: "me" },
+  });
+  expect(full.password).toBe("pw");
+  expect(full.sslExplicit).toBe(true);
+  // No database: the login's default one.
+  expect(parseConnectionUrl("sqlserver://sa@localhost").config).toMatchObject({
+    database: null,
+    port: 1433,
+    ssl: { mode: "prefer" },
+  });
+
+  // Written with the sqlserver scheme, never a password; the sslmode is read back.
+  const cfg: ConnectionConfig = { ...pgCfg, kind: "sqlServer", port: 1433, user: "sa", database: "shop" };
+  for (const mode of ["disable", "prefer", "require", "verifyFull"] as const) {
+    const url = toConnectionUrl({ ...cfg, ssl: { ...noSsl, mode } });
+    expect(url.startsWith("sqlserver://sa@db.example.com:1433/shop?sslmode=")).toBe(true);
+    const back = parseConnectionUrl(url);
+    expect(back.config).toMatchObject({ kind: "sqlServer", port: 1433, database: "shop", ssl: { mode } });
+    expect(back.sslExplicit).toBe(true);
+    expect(back.warnings).toEqual([]);
+  }
+  expect(toConnectionUrl({ ...cfg, host: "localhost", database: null })).toBe("sqlserver://sa@localhost:1433");
+
+  // verify-ca is not offered for SQL Server: read and written as verify-full.
+  const ca = parseConnectionUrl("sqlserver://sa@db.example.com/shop?sslmode=verify-ca");
+  expect(ca.config.ssl?.mode).toBe("verifyFull");
+  expect(ca.warnings).toEqual([strings.sqlServer.url.verifyCa]);
+  expect(toConnectionUrl({ ...cfg, ssl: { ...noSsl, mode: "verifyCa" } })).toContain("sslmode=verify-full");
+});
+
 test("ipv6 host", () => {
   const r = parseConnectionUrl("postgresql://u@[::1]:5433/db");
   expect(r.config).toMatchObject({ host: "::1", port: 5433, database: "db" });

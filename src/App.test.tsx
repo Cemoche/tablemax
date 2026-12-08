@@ -313,7 +313,7 @@ test("the experimental flags come from the backend: MongoDB is offered only when
   await user.keyboard("{Control>}n{/Control}");
   expect(drivers()).not.toContain("mongoDb");
   unmount();
-  vi.mocked(ipc.appFlags).mockResolvedValue({ mongodb: true, redis: false });
+  vi.mocked(ipc.appFlags).mockResolvedValue({ mongodb: true, sqlserver: false, redis: false });
   render(<App />);
   await screen.findByRole("option", { name: "Prod PG" });
   await waitFor(() => expect(ipc.appFlags).toHaveBeenCalled());
@@ -333,11 +333,11 @@ test("Redis is offered only when the backend says its experimental flag is on; o
     await user.keyboard("{Control>}n{/Control}");
     return view;
   };
-  // No answer, an answer without the flag, the other flag alone, a failed read: no Redis anywhere.
+  // No answer, an answer without the flag, the other flags alone, a failed read: no Redis anywhere.
   const off: (() => void)[] = [
     () => {},
-    () => vi.mocked(ipc.appFlags).mockResolvedValue({ mongodb: false, redis: false }),
-    () => vi.mocked(ipc.appFlags).mockResolvedValue({ mongodb: true, redis: false }),
+    () => vi.mocked(ipc.appFlags).mockResolvedValue({ mongodb: false, sqlserver: false, redis: false }),
+    () => vi.mocked(ipc.appFlags).mockResolvedValue({ mongodb: true, sqlserver: true, redis: false }),
     () => vi.mocked(ipc.appFlags).mockRejectedValue({ kind: "io", message: "no flags" }),
   ];
   for (const [i, arrange] of off.entries()) {
@@ -348,12 +348,13 @@ test("Redis is offered only when the backend says its experimental flag is on; o
     await user.click(screen.getByRole("button", { name: strings.form.importUrl }));
     const dialog = screen.getByRole("dialog", { name: strings.url.dialogTitle });
     await user.type(within(dialog).getByLabelText(strings.url.label), "redis://localhost");
-    expect(within(dialog).getByRole("alert"), `${i}`).toHaveTextContent(strings.url.redisOff);
+    expect(within(dialog).getByRole("alert"), `${i}`).toHaveTextContent(strings.url.invalid);
+    expect(document.body.textContent, `${i}`).not.toMatch(/redis/i);
     expect(within(dialog).getByRole("button", { name: strings.url.open }), `${i}`).toBeDisabled();
     unmount();
     vi.mocked(ipc.appFlags).mockClear();
   }
-  vi.mocked(ipc.appFlags).mockResolvedValue({ mongodb: false, redis: true });
+  vi.mocked(ipc.appFlags).mockResolvedValue({ mongodb: false, sqlserver: false, redis: true });
   await openForm();
   await waitFor(() => expect(drivers()).toContain("redis"));
   expect(drivers()).not.toContain("mongoDb");

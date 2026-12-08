@@ -32,6 +32,17 @@ test("look-alikes of local hosts are not local", () => {
   }
 });
 
+// Mirror of ssl_modes_for (driver/tls.rs).
+test("sql_server_ssl_modes", () => {
+  expect(sslModesFor("sqlServer")).toEqual(["disable", "prefer", "require", "verifyFull"]);
+  // The other drivers keep theirs.
+  expect(sslModesFor("postgres")).toEqual(["disable", "prefer", "require", "verifyCa", "verifyFull"]);
+  expect(sslModesFor("sqlite")).toEqual(["disable", "prefer", "require", "verifyCa", "verifyFull"]);
+  expect(sslModesFor("mySql")).toEqual(["disable", "prefer", "require", "verifyFull"]);
+  expect(sslModesFor("mariaDb")).toEqual(["disable", "prefer", "require", "verifyFull"]);
+  expect(sslModesFor("mongoDb")).toEqual(["disable", "require", "verifyFull"]);
+});
+
 test("TLS risk of a mode for a remote host reached directly", () => {
   const remote = "db.example.com";
   expect(tlsRisk(remote, false, "disable")).toBe("cleartext");

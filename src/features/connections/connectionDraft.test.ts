@@ -68,6 +68,40 @@ test("withSslMode defaults until picked and never keeps verify-ca on MySQL", () 
   expect(withSslMode({ ...verifyCa, kind: "mariaDb" }, true).ssl.mode).toBe("verifyFull");
 });
 
+test("default_port_1433", () => {
+  const pg = cfg(null, { host: "db.example.com" });
+  const patch = driverPatch(pg, "sqlServer");
+  expect(patch).toMatchObject({ kind: "sqlServer", port: 1433, passwordMode: "keyring", mongo: null });
+  // Leaving SQL Server puts the other driver's port back.
+  const ms = { ...pg, ...patch };
+  expect(driverPatch(ms, "postgres").port).toBe(5432);
+  expect(driverPatch(ms, "mySql").port).toBe(3306);
+  // SQLite has no port: the one in place stays.
+  expect(driverPatch(ms, "sqlite").port).toBe(1433);
+});
+
+test("SQL Server drafts: no verify-ca, no client certificate", () => {
+  const remote = cfg(null, { kind: "sqlServer", host: "db.example.com", port: 1433 });
+  // Defaults as the other SQL drivers: verify-full for a remote host, prefer locally or over SSH.
+  expect(withSslMode(remote, false).ssl.mode).toBe("verifyFull");
+  expect(withSslMode({ ...remote, host: "localhost" }, false).ssl.mode).toBe("prefer");
+  expect(withSslMode({ ...remote, ssh: ssh() }, false).ssl.mode).toBe("prefer");
+  // verify-ca is not offered: the closest stricter mode; the four offered ones are kept.
+  expect(withSslChoice(remote, "verifyCa").ssl.mode).toBe("verifyFull");
+  for (const mode of ["disable", "prefer", "require", "verifyFull"] as const) {
+    expect(withSslChoice(remote, mode).ssl.mode).toBe(mode);
+  }
+  expect(normalize({ ...remote, ssl: { ...remote.ssl, mode: "verifyCa" } }).ssl.mode).toBe("verifyFull");
+  // Switching to SQL Server drops the client certificate and key it cannot use; the CA file stays.
+  const pg = cfg(null, { ssl: { mode: "verifyFull", caFile: "/ca.pem", certFile: "/c.pem", keyFile: "/k.pem" } });
+  expect(driverPatch(pg, "sqlServer").ssl).toEqual({ mode: "verifyFull", caFile: "/ca.pem", certFile: null, keyFile: null });
+  expect(driverPatch(pg, "mariaDb").ssl).toBeUndefined();
+  expect(driverPatch(pg, "sqlite").ssl).toBeUndefined();
+  // The password is kept like the other server drivers; no MongoDB settings.
+  expect(normalize(remote).passwordMode).toBe("keyring");
+  expect(normalize(remote).mongo ?? null).toBeNull();
+});
+
 test("SQLite is sent without SSH settings", () => {
   const lite = cfg(ssh({ auth: "password" }), { kind: "sqlite" });
   expect(forBackend(lite, null, null).ssh).toBeNull();
