@@ -870,8 +870,8 @@ test("results_tabs_data_message: Data for rows, Message for statements without r
   expect(screen.getByTestId("grid")).toHaveAttribute("data-rows", "2");
   await userEvent.click(tab(strings.query.resultTab(2)));
   expect(screen.getByTestId("grid")).toHaveAttribute("data-rows", "5");
-  // The grid is the panel of the selected Result N tab.
-  const setPanel = screen.getByTestId("grid").parentElement as HTMLElement;
+  // The grid is the panel of the selected Result N tab (with its copy notice and menu).
+  const setPanel = screen.getByTestId("grid").closest('[role="tabpanel"]') as HTMLElement;
   expect(setPanel).toHaveAttribute("role", "tabpanel");
   expect(setPanel).toHaveAccessibleName(strings.query.resultTab(2));
   expect(tab(strings.query.resultTab(2))).toHaveAttribute("aria-controls", setPanel.id);
@@ -1053,4 +1053,41 @@ describe("row details of the results (#115)", () => {
     expect(panel()).toBeNull();
     expect(useChrome.getState().rowDetailsOpen).toBe(true);
   });
+});
+
+test("a tab the user just opened takes the focus even when another element holds it (#39)", async () => {
+  editorMode.real = true;
+  const opener = document.createElement("button");
+  document.body.append(opener);
+  opener.focus();
+  useWorkspaces.setState({ focusTabId: "t1" });
+  await setup("");
+  expect(editorView().hasFocus).toBe(true);
+  expect(useWorkspaces.getState().focusTabId).toBeNull();
+  opener.remove();
+});
+
+test("a restored tab does not steal the focus from another element (#39)", async () => {
+  editorMode.real = true;
+  const other = document.createElement("button");
+  document.body.append(other);
+  other.focus();
+  await setup("");
+  expect(document.activeElement).toBe(other);
+  other.remove();
+});
+
+test("a dialog that holds the focus keeps it; the focus request is still cleared (#39)", async () => {
+  editorMode.real = true;
+  const dialog = document.createElement("div");
+  dialog.setAttribute("role", "dialog");
+  const field = document.createElement("input");
+  dialog.append(field);
+  document.body.append(dialog);
+  field.focus();
+  useWorkspaces.setState({ focusTabId: "t1" });
+  await setup("");
+  expect(document.activeElement).toBe(field);
+  expect(useWorkspaces.getState().focusTabId).toBeNull();
+  dialog.remove();
 });

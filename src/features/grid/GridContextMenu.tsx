@@ -1,3 +1,4 @@
+import { Check } from "lucide-react";
 import { type KeyboardEvent, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { menuItems, moveMenuFocus } from "../../lib/menuFocus";
 import { ariaShortcut, formatShortcut } from "../../lib/platform";
@@ -14,11 +15,15 @@ export interface MenuEntry {
   indent?: boolean;
   /** The canonical spec of the keys that do the same (shown on the right). */
   shortcut?: string;
+  /** One of a set of choices (a radio item): whether it is the current one (a check mark). */
+  checked?: boolean;
 }
 
 export type MenuItem = MenuEntry | { heading: string } | "separator";
 
 const isEntry = (i: MenuItem): i is MenuEntry => typeof i === "object" && "onSelect" in i;
+/** The entries the focus moves between (radio items included). */
+const ENTRIES = '[role="menuitem"]:not(:disabled), [role="menuitemradio"]:not(:disabled)';
 
 /** The non-empty groups, one separator between two groups. */
 export function joinMenuGroups(groups: MenuItem[][]): MenuItem[] {
@@ -75,7 +80,7 @@ export function GridContextMenu({ x, y, label, items, onClose }: Props) {
   }, [x, y]);
 
   useEffect(() => {
-    ref.current?.querySelector<HTMLButtonElement>('[role="menuitem"]:not(:disabled)')?.focus();
+    ref.current?.querySelector<HTMLButtonElement>(ENTRIES)?.focus();
     const onKey = (e: globalThis.KeyboardEvent) => {
       if (e.key === "Escape") {
         e.preventDefault();
@@ -123,7 +128,8 @@ export function GridContextMenu({ x, y, label, items, onClose }: Props) {
           <button
             key={`${i}\u0000${item.ariaLabel ?? item.label}`}
             type="button"
-            role="menuitem"
+            role={item.checked === undefined ? "menuitem" : "menuitemradio"}
+            aria-checked={item.checked}
             // With a shortcut hint, the name stays the label alone (the hint is aria-keyshortcuts).
             aria-label={item.ariaLabel ?? (item.shortcut ? item.label : undefined)}
             aria-keyshortcuts={item.shortcut ? ariaShortcut(item.shortcut) : undefined}
@@ -132,8 +138,12 @@ export function GridContextMenu({ x, y, label, items, onClose }: Props) {
               close("item");
               item.onSelect();
             }}
-            className={`group mx-1 flex items-center gap-4 rounded-md py-1 text-left outline-none hover:bg-accent-strong hover:text-accent-contrast focus-visible:bg-accent-strong focus-visible:text-accent-contrast focus-visible:focus-ring-inset disabled:text-text-2 disabled:hover:bg-transparent ${item.indent ? "pr-3 pl-6" : "px-3"}`}
+            className={`group relative mx-1 flex items-center gap-4 rounded-md py-1 text-left outline-none hover:bg-accent-strong hover:text-accent-contrast focus-visible:bg-accent-strong focus-visible:text-accent-contrast focus-visible:focus-ring-inset disabled:text-text-2 disabled:hover:bg-transparent ${item.indent ? "pr-3 pl-6" : "px-3"}`}
           >
+            {item.checked !== undefined && (
+              // In the indent, left of the label: the labels stay aligned.
+              <Check aria-hidden size={14} className={`absolute left-1.5 ${item.checked ? "" : "invisible"}`} />
+            )}
             <span className="min-w-0 flex-1 truncate">{item.label}</span>
             {item.shortcut && (
               // 70 % at rest; opaque on the highlighted row (white at 70 % on --accent-strong: ≈3.5:1, #107).

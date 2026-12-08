@@ -133,3 +133,28 @@ test("highlighted_row_contrast: hovered / focused rows are --accent-strong, the 
   const hint = item.querySelector("[aria-hidden='true']");
   expect(hint).toHaveClass("opacity-70", "group-enabled:group-hover:opacity-100", "group-focus-visible:opacity-100");
 });
+
+test("an entry with a checked state is a radio item: aria-checked, and the arrows reach it", async () => {
+  const pick = vi.fn();
+  render(
+    <GridContextMenu
+      x={10}
+      y={20}
+      label="Row actions"
+      items={[
+        { label: "Copy", onSelect: vi.fn() },
+        { heading: "Sort" },
+        { label: "Ascending", checked: false, indent: true, onSelect: vi.fn() },
+        { label: "Descending", checked: true, indent: true, onSelect: pick },
+      ]}
+      onClose={vi.fn()}
+    />,
+  );
+  expect(screen.getByRole("menuitemradio", { name: "Ascending" })).toHaveAttribute("aria-checked", "false");
+  expect(screen.getByRole("menuitemradio", { name: "Descending" })).toHaveAttribute("aria-checked", "true");
+  expect(screen.getByRole("menuitem", { name: "Copy" })).not.toHaveAttribute("aria-checked");
+  await userEvent.keyboard("{ArrowDown}{ArrowDown}");
+  expect(screen.getByRole("menuitemradio", { name: "Descending" })).toHaveFocus();
+  await userEvent.keyboard("{Enter}");
+  expect(pick).toHaveBeenCalledOnce();
+});
