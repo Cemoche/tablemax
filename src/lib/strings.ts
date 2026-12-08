@@ -51,6 +51,7 @@ export const strings = {
     sshPasswordIgnored: "ssh password in the URL was ignored",
     mongoTlsConflict: (option: string) => `tls=false conflicts with ${option}`,
     mongoRefused: (names: string[]) => `MongoDB options not supported: ${names.join(", ")}`,
+    mongoOff: "MongoDB support is experimental and switched off: start TableMax with TABLEMAX_EXPERIMENTAL=mongodb",
     dialogTitle: "Import from URL",
     label: "Connection URL",
     placeholder: "postgresql://user@host:5432/database",
@@ -77,6 +78,7 @@ export const strings = {
     warning: (entry: string, message: string) => `${entry}: ${message}`,
     submit: (n: number) => `Import ${n} ${n === 1 ? "connection" : "connections"}`,
     importing: "Importing…",
+    stillSaving: "Still saving… waiting for the system keyring? You can close this window; the import keeps going.",
     done: (n: number) => `Imported ${n} ${n === 1 ? "connection" : "connections"}`,
     cancel: "Cancel",
     close: "Close",
@@ -196,6 +198,42 @@ export const strings = {
     unverifiedWarning:
       "The certificate of this host is not verified: traffic is encrypted, but anyone on the network path could pose as the server. Use a verify mode or an SSH tunnel.",
   },
+  /** The MongoDB lines of the connection form (#70). */
+  mongo: {
+    uri: "URI",
+    uriPlaceholder: "mongodb://host:27017/database",
+    ignored: (names: string[]) => `Not kept (unsupported here): ${names.join(", ")}`,
+    otherHosts: "Other hosts",
+    otherHostsPlaceholder: "host:27017, host:27017",
+    srv: "SRV record",
+    /** Tooltip of the SRV box. */
+    srvHint: "mongodb+srv://: the host is a DNS name that lists the servers (TLS on by default)",
+    authSource: "Auth database",
+    /** Placeholders of Auth database: what is used when it is empty. */
+    defaultAuthSource: "admin",
+    externalAuthSource: "$external",
+    passwordToKeyring: "The password from the URI is in the Password field: storage set to the keyring.",
+    mechanism: "Mechanism",
+    mechanisms: {
+      default: "Default",
+      scramSha1: "SCRAM-SHA-1",
+      scramSha256: "SCRAM-SHA-256",
+      plain: "LDAP (PLAIN)",
+    },
+    replicaSet: "Replica set",
+    replicaSetPlaceholder: "None: one server, or discovered",
+    options: "Options",
+    addOption: "Add option",
+    optionName: (n: number) => `Option ${n}`,
+    optionValue: (n: number) => `Value of option ${n}`,
+    removeOption: (name: string) => `Remove ${name}`,
+    ldapCleartext:
+      "LDAP sends the password in clear text without TLS: use Require or Verify unless the network is trusted.",
+    sshLimits:
+      "Through an SSH tunnel: one host only (no SRV record, other hosts or replica set) and TLS Disable or Require; the tunnel already encrypts the way to the SSH server.",
+    sshUnavailable:
+      "An SSH tunnel leads to one host: it cannot be used with an SRV record, other hosts or a replica set.",
+  },
   ssh: {
     enable: "Over SSH",
     /** The Over SSH box. */
@@ -243,6 +281,10 @@ export const strings = {
     tabKind: { table: "Table", query: "Query" },
     switchDatabasePending: (n: number) =>
       `Commit or discard the ${n} pending change${n === 1 ? "" : "s"} first: switching the database closes the table tabs`,
+    // #40: a second switch while one runs; the schemas of the new database failed.
+    switchDatabaseRunning: "A database switch is already running",
+    schemasFailedAfterSwitch: (database: string, message: string) =>
+      `Switched to database ${database}, but its schemas could not be listed: ${message}`,
     // Plan 4 review fixes: a query tab keeps the database of its session.
     tabDatabase: (database: string) => `Runs on database ${database}`,
     dismissNotice: "Dismiss",
@@ -284,6 +326,8 @@ export const strings = {
     resultsLabel: "Results",
     dataTab: "Data",
     messageTab: "Message",
+    /** The Message tab's name while Data is shown and the run failed (#156). */
+    messageTabError: "Message (error)",
     resultSetsLabel: "Result sets",
     resultTab: (n: number) => `Result ${n}`,
     resultHeader: (rows: number, ms: number, truncated = false) =>
@@ -296,6 +340,8 @@ export const strings = {
     done: (stmt: number, ms: number) => `Statement ${stmt}: done (${ms} ms)`,
     failed: (stmt: number, message: string) => `Statement ${stmt}: ${message}`,
     failedNoIndex: (message: string) => message,
+    /** A statement's SQL in Message, cut after its first characters (#156). */
+    sqlCut: (head: string) => `${head}…`,
     connectionLostHint: "Connection lost — run again to reconnect",
     empty: (shortcut: string) => `Write a query and press ${shortcut} to run it`,
     autoLimitHint: (rows: number) => `Run adds LIMIT ${rows} to SELECT statements that have none`,
@@ -394,6 +440,8 @@ export const strings = {
     columnsPopover: {
       label: "Columns shown",
       showAll: "Show all",
+      /** Forgets the table's widths, order and hidden columns (kept across sessions). */
+      reset: "Reset layout",
       /** The last shown column cannot be hidden. */
       lastShown: "At least one column stays shown",
     },
@@ -403,6 +451,8 @@ export const strings = {
       offset: "Offset",
       limit: "Limit",
       go: "Go",
+      /** Back to the page size setting (a limit typed here lasts for the tab). */
+      resetLimit: (setting: number) => `Reset limit to ${setting.toLocaleString("en-US")}`,
       offsetInvalid: "Offset: a whole number, 0 or more",
       limitInvalid: (min: number, max: number) =>
         `Limit: a whole number from ${min} to ${max.toLocaleString("en-US")}`,
@@ -443,6 +493,10 @@ export const strings = {
     editorLoading: "loading…",
     editorLoadFailed: (message: string) => `Could not load the full value: ${message}`,
     menuLabel: "Row actions",
+    /** The cell menu of a query result (read-only). */
+    resultMenuLabel: "Result actions",
+    /** The table a query result's SQL INSERT copy names: the result has none, the user replaces it. */
+    resultInsertTable: "table_name",
     menu: {
       quickLook: "Quick Look",
       /** Heading of the NULL / EMPTY / DEFAULT entries (their text is the placeholder). */
@@ -459,6 +513,13 @@ export const strings = {
       filterIsNull: (column: string) => `Quick filter ${column} IS NULL`,
       filterEqualsText: (value: string) => `= ${value}`,
       filterEquals: (column: string, value: string) => `Quick filter ${column} = ${value}`,
+      /** Heading of the sort entries: the keyboard's way to sort (the headers take no focus). */
+      sort: "Sort",
+      sortAscText: "Ascending",
+      sortAsc: (column: string) => `Sort by ${column} ascending`,
+      sortDescText: "Descending",
+      sortDesc: (column: string) => `Sort by ${column} descending`,
+      sortNone: "Remove sort",
       addRow: "Add row",
       duplicateRow: "Duplicate row",
       duplicateRows: (n: number) => `Duplicate ${n.toLocaleString("en-US")} rows`,
@@ -787,9 +848,10 @@ export const strings = {
       NumpadSubtract: "Num −",
     } as Record<string, string>,
     keySeparator: "+",
-    changeShortcut: "Change",
     resetShortcut: "Reset",
-    changeShortcutFor: (label: string) => `Change shortcut: ${label}`,
+    /** The button of one combination of an action (#156): `keys` is the combination it shows. */
+    changeShortcutFor: (label: string, keys: string) => `Change shortcut: ${label} (${keys})`,
+    changeShortcutHint: "Change this combination",
     resetShortcutFor: (label: string) => `Reset shortcut: ${label}`,
     recording: "Press a combination…",
     shortcutInvalid: "That combination cannot be used as a shortcut",
@@ -798,8 +860,6 @@ export const strings = {
     shortcutCollision: (label: string) => `Also used by ${label}. Change this shortcut or reset it.`,
     /** Who keeps a grid key (#149), in `shortcutConflict` / `shortcutCollision`. */
     gridKeysOwner: "the data grid",
-    /** Between the combinations of one action (its default and alternates). */
-    shortcutListSeparator: ", ",
     about: "About",
     version: "Version",
     versionUnknown: "…",
@@ -874,6 +934,9 @@ export const strings = {
     "tab.reload": "Reload the data of the table tab",
     "workspace.reconnect": "Reconnect a disconnected connection",
     "editor.complete": "Show completions (SQL editor)",
+    "pane.split": "Split pane",
+    "pane.focusNext": "Next pane",
+    "pane.focusPrevious": "Previous pane",
   },
   session: {
     disconnected: "Disconnected",
@@ -1008,6 +1071,8 @@ export const strings = {
     safeMode: (mode: string) => `Safe mode: ${mode}`,
     safeModeMenu: "Safe mode",
     safeModeLater: "A looser mode applies the next time the connection opens.",
+    /** Closes the message of a failed safe mode save. */
+    dismissError: "Dismiss",
     database: "Open a database",
     sql: "Open SQL editor",
     sqlText: "SQL",

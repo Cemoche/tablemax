@@ -109,8 +109,12 @@ export const NAMED_KEYS: readonly (readonly [string, string])[] = [
   ["Backspace", "Backspace"], ["Delete", "Delete"], ["ArrowUp", "ArrowUp"], ["ArrowDown", "ArrowDown"],
   ["ArrowLeft", "ArrowLeft"], ["ArrowRight", "ArrowRight"], ["PageUp", "PageUp"], ["PageDown", "PageDown"],
   ["NumpadAdd", "+"], ["NumpadSubtract", "-"], ["NumpadDivide", "/"], ["NumpadMultiply", "*"],
-  ["NumpadDecimal", "."], ["Numpad1", "1"], ["F5", "F5"],
+  ["NumpadDecimal", "."], ["Numpad1", "1"], ["F5", "F5"], ["F6", "F6"],
 ];
+
+/** The named keys a default may use bare or with Shift alone (the grammar allows it on F1–F12: F6, Shift+F6). */
+const FUNCTION_KEYS = NAMED_KEYS.filter(([code]) => /^F\d+$/.test(code));
+const FUNCTION_KEY_CHORDS = [{}, { shiftKey: true }] as const;
 
 /** The modifier chords the defaults use off macOS, plus Ctrl+Alt (Windows reports AltGr so). */
 export const CHORDS = [
@@ -123,7 +127,10 @@ export const CHORDS = [
 
 export type Chord = (typeof CHORDS)[number];
 
-/** Every keydown of `name` with one of `CHORDS`: one per key position and chord. */
+/**
+ * Every keydown of `name` with one of `CHORDS`: one per key position and chord; plus the
+ * function keys bare and with Shift alone.
+ */
 export function presses(name: LayoutName): KeyboardEventInit[] {
   const out: KeyboardEventInit[] = [];
   const keys: Layout = LAYOUTS[name];
@@ -131,6 +138,9 @@ export function presses(name: LayoutName): KeyboardEventInit[] {
     const shift = "shiftKey" in chord;
     for (const [code, [base, shifted]] of Object.entries(keys)) out.push({ code, key: shift ? shifted : base, ...chord });
     for (const [code, key] of NAMED_KEYS) out.push({ code, key, ...chord });
+  }
+  for (const chord of FUNCTION_KEY_CHORDS) {
+    for (const [code, key] of FUNCTION_KEYS) out.push({ code, key, ...chord });
   }
   return out;
 }

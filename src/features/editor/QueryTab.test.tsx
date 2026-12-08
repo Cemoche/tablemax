@@ -523,6 +523,27 @@ test("the configured value is the one sent and the one the button, menu and hint
   expect(vi.mocked(ipc.sqlExecute).mock.calls[0][1]).toEqual(["select * from t LIMIT 50"]);
 });
 
+test("limit_presets: the menu offers No limit, 100, 500, 1000 and the settings' value, per tab (#156)", async () => {
+  autoLimitSettings(true, 250);
+  await setup("select * from t");
+  await userEvent.click(limitButton());
+  const items = screen.getAllByRole("menuitemradio");
+  expect(items.map((i) => i.textContent)).toEqual([
+    strings.query.noLimit,
+    ...[100, 250, 500, 1000].map((n) => strings.query.limitRows(n)),
+  ]);
+  expect(screen.getByRole("menuitemradio", { name: strings.query.limitRows(250) })).toHaveAttribute("aria-checked", "true");
+  await userEvent.click(screen.getByRole("menuitemradio", { name: strings.query.limitRows(500) }));
+  expectLimit(500);
+  expect(limitButton()).toHaveAttribute("data-tooltip", strings.query.autoLimitHint(500));
+  // The pick holds for this tab, whatever the settings do next.
+  act(() => autoLimitSettings(false));
+  expectLimit(500);
+  await runAll();
+  await waitFor(() => expect(ipc.sqlExecute).toHaveBeenCalled());
+  expect(vi.mocked(ipc.sqlExecute).mock.calls[0][1]).toEqual(["select * from t LIMIT 500"]);
+});
+
 test("default off: no LIMIT", async () => {
   autoLimitSettings(false, 50);
   await setup("select * from t");
@@ -858,8 +879,8 @@ test("results_tabs_data_message: Data for rows, Message for statements without r
   expect(screen.getByTestId("grid")).toHaveAttribute("data-rows", "2");
   await userEvent.click(tab(strings.query.resultTab(2)));
   expect(screen.getByTestId("grid")).toHaveAttribute("data-rows", "5");
-  // The grid is the panel of the selected Result N tab.
-  const setPanel = screen.getByTestId("grid").parentElement as HTMLElement;
+  // The grid is the panel of the selected Result N tab (with its copy notice and menu).
+  const setPanel = screen.getByTestId("grid").closest('[role="tabpanel"]') as HTMLElement;
   expect(setPanel).toHaveAttribute("role", "tabpanel");
   expect(setPanel).toHaveAccessibleName(strings.query.resultTab(2));
   expect(tab(strings.query.resultTab(2))).toHaveAttribute("aria-controls", setPanel.id);
@@ -922,6 +943,63 @@ test("a tab chosen by hand stays chosen while the run goes on", async () => {
     emit({ event: "batchFinished", data: { cancelled: false } });
   });
   expect(screen.getByRole("tab", { name: strings.query.messageTab })).toHaveAttribute("aria-selected", "true");
+});
+
+test("message_sql: Message shows each statement's SQL text above what it did, the failed one above its error (#156)", async () => {
+  await setup("select 1;\n  update t\n  set a = 1;\nselect boom");
+  await runAll();
+  await waitFor(() => expect(ipc.sqlExecute).toHaveBeenCalled());
+  act(() => {
+    emit({ event: "statementFinished", data: { index: 0, outcome: { result: rs(1), rowsAffected: null, elapsedMs: 1 } } });
+    emit({ event: "statementFinished", data: { index: 1, outcome: { result: null, rowsAffected: 2, elapsedMs: 1 } } });
+    emit({ event: "statementFailed", data: { index: 2, error: { kind: "query", message: "no column boom" } } });
+    emit({ event: "batchFinished", data: { cancelled: false } });
+  });
+  const items = within(screen.getByRole("tabpanel")).getAllByRole("listitem");
+  expect(items.map((li) => li.querySelector("pre")?.textContent)).toEqual(["select 1", "update t\n  set a = 1", "select boom"]);
+  expect(items[0]).toHaveTextContent(strings.query.statementRows(1, 1, 1));
+  expect(items[1]).toHaveTextContent(strings.query.rowsAffected(2, 2, 1));
+  expect(within(items[2]).getByRole("alert")).toHaveTextContent(strings.query.failed(3, "no column boom"));
+});
+
+test("message_sql: a very long statement is shown cut, never the whole text (#156)", async () => {
+  const long = `select '${"x".repeat(5000)}'`;
+  await setup(long);
+  await runAll();
+  await waitFor(() => expect(ipc.sqlExecute).toHaveBeenCalled());
+  act(() => {
+    emit({ event: "statementFinished", data: { index: 0, outcome: { result: null, rowsAffected: null, elapsedMs: 1 } } });
+    emit({ event: "batchFinished", data: { cancelled: false } });
+  });
+  const shown = within(screen.getByRole("tabpanel")).getByRole("listitem").querySelector("pre")?.textContent ?? "";
+  expect(shown.length).toBeLessThan(long.length);
+  expect(shown).toBe(strings.query.sqlCut(long.slice(0, shown.length - 1)));
+});
+
+test("message_error_mark: an error while Data is shown marks the Message tab, until Message has been shown (#156)", async () => {
+  await setup("select 1; select boom");
+  await runAll();
+  await waitFor(() => expect(ipc.sqlExecute).toHaveBeenCalled());
+  act(() => emit({ event: "statementFinished", data: { index: 0, outcome: { result: rs(1), rowsAffected: null, elapsedMs: 1 } } }));
+  // Data chosen by hand while the run goes on: it stays when the error comes.
+  await userEvent.click(screen.getByRole("tab", { name: strings.query.dataTab }));
+  const message = () => screen.getByRole("tab", { name: new RegExp(`^${strings.query.messageTab}`) });
+  expect(message()).toHaveAccessibleName(strings.query.messageTab);
+  act(() => {
+    emit({ event: "statementFailed", data: { index: 1, error: { kind: "query", message: "boom" } } });
+    emit({ event: "batchFinished", data: { cancelled: false } });
+  });
+  expect(screen.getByRole("tab", { name: strings.query.dataTab })).toHaveAttribute("aria-selected", "true");
+  expect(message()).toHaveAccessibleName(strings.query.messageTabError);
+  expect(message().querySelector("svg")).toHaveClass("text-danger-text");
+  // Shown: the error is in view, no mark.
+  await userEvent.click(message());
+  expect(message()).toHaveAccessibleName(strings.query.messageTab);
+  expect(message().querySelector("svg")).toBeNull();
+  // Back on Data: the error has been seen, no mark again.
+  await userEvent.click(screen.getByRole("tab", { name: strings.query.dataTab }));
+  expect(message()).toHaveAccessibleName(strings.query.messageTab);
+  expect(message().querySelector("svg")).toBeNull();
 });
 
 describe("row details of the results (#115)", () => {
@@ -1041,4 +1119,97 @@ describe("row details of the results (#115)", () => {
     expect(panel()).toBeNull();
     expect(useChrome.getState().rowDetailsOpen).toBe(true);
   });
+});
+
+describe("schema changes refresh the sidebar (#40)", () => {
+  const finished = (index: number) =>
+    emit({ event: "statementFinished", data: { index, outcome: { result: null, rowsAffected: 0, elapsedMs: 1 } } });
+
+  test("a batch with a successful CREATE reloads the sidebar and rebuilds the catalog, once at its end", async () => {
+    useChrome.setState({ reloads: {} });
+    await setup("create function f() returns int as $$ select 1 $$ language sql; select 1");
+    await runAll();
+    await waitFor(() => expect(ipc.sqlExecute).toHaveBeenCalled());
+    act(() => finished(0));
+    expect(useChrome.getState().reloads.w1).toBeUndefined();
+    act(() => {
+      emit({ event: "statementFinished", data: { index: 1, outcome: { result: rs(1), rowsAffected: null, elapsedMs: 1 } } });
+      emit({ event: "batchFinished", data: { cancelled: false } });
+      resolveExec();
+    });
+    expect(useChrome.getState().reloads.w1).toBe(1);
+    expect(ipc.catalogGet).toHaveBeenLastCalledWith("w1", "public", true);
+  });
+
+  test("also when the tab is no longer shown when the batch ends", async () => {
+    useChrome.setState({ reloads: {} });
+    const { unmount } = await setup("drop table t");
+    await runAll();
+    await waitFor(() => expect(ipc.sqlExecute).toHaveBeenCalled());
+    unmount();
+    act(() => {
+      finished(0);
+      emit({ event: "batchFinished", data: { cancelled: false } });
+      resolveExec();
+    });
+    expect(useChrome.getState().reloads.w1).toBe(1);
+  });
+
+  test("a failed CREATE or a batch of queries does not", async () => {
+    useChrome.setState({ reloads: {} });
+    await setup("create table t (id int); select 1");
+    await runAll();
+    await waitFor(() => expect(ipc.sqlExecute).toHaveBeenCalled());
+    act(() => {
+      emit({ event: "statementFailed", data: { index: 0, error: { kind: "query", message: "exists" } } });
+      emit({ event: "batchFinished", data: { cancelled: false } });
+      resolveExec();
+    });
+    expect(useChrome.getState().reloads.w1).toBeUndefined();
+    await runAll();
+    await waitFor(() => expect(ipc.sqlExecute).toHaveBeenCalledTimes(2));
+    act(() => {
+      emit({ event: "statementFinished", data: { index: 1, outcome: { result: rs(1), rowsAffected: null, elapsedMs: 1 } } });
+      emit({ event: "batchFinished", data: { cancelled: false } });
+      resolveExec();
+    });
+    expect(useChrome.getState().reloads.w1).toBeUndefined();
+  });
+});
+
+test("a tab the user just opened takes the focus even when another element holds it (#39)", async () => {
+  editorMode.real = true;
+  const opener = document.createElement("button");
+  document.body.append(opener);
+  opener.focus();
+  useWorkspaces.setState({ focusTabId: "t1" });
+  await setup("");
+  expect(editorView().hasFocus).toBe(true);
+  expect(useWorkspaces.getState().focusTabId).toBeNull();
+  opener.remove();
+});
+
+test("a restored tab does not steal the focus from another element (#39)", async () => {
+  editorMode.real = true;
+  const other = document.createElement("button");
+  document.body.append(other);
+  other.focus();
+  await setup("");
+  expect(document.activeElement).toBe(other);
+  other.remove();
+});
+
+test("a dialog that holds the focus keeps it; the focus request is still cleared (#39)", async () => {
+  editorMode.real = true;
+  const dialog = document.createElement("div");
+  dialog.setAttribute("role", "dialog");
+  const field = document.createElement("input");
+  dialog.append(field);
+  document.body.append(dialog);
+  field.focus();
+  useWorkspaces.setState({ focusTabId: "t1" });
+  await setup("");
+  expect(document.activeElement).toBe(field);
+  expect(useWorkspaces.getState().focusTabId).toBeNull();
+  dialog.remove();
 });

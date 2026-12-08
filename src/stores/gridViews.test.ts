@@ -1,11 +1,26 @@
-import { beforeEach, expect, test, vi } from "vitest";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import * as ipc from "../lib/ipc";
-import { useGridViews } from "./gridViews";
+import {
+  COLUMN_LAYOUTS_KEY,
+  LAYOUT_SAVE_MS,
+  MAX_LAYOUTS,
+  flushLayouts,
+  loadLayouts,
+  trimLayouts,
+  useGridViews,
+} from "./gridViews";
 import { useWorkspaces } from "./workspaces";
 
 vi.mock("../lib/ipc");
 
-beforeEach(() => useGridViews.setState({ views: {}, trails: {}, ahead: {}, layouts: {} }));
+beforeEach(() => {
+  useGridViews.setState({ views: {}, trails: {}, ahead: {}, layouts: {} });
+  flushLayouts();
+  localStorage.removeItem(COLUMN_LAYOUTS_KEY);
+});
+afterEach(() => {
+  vi.useRealTimers();
+});
 
 const step = (name: string) => ({ object: { schema: "public", name }, view: { page: 1, sort: null, filters: [] } });
 
@@ -102,4 +117,57 @@ test("column layouts are kept per table, not per tab, and survive the tab", () =
   useGridViews.getState().resetLayout(key, "order");
   expect(layout(key)).toEqual({ widths: { id: 80 }, order: [], hidden: [] });
   expect("getLayout" in useGridViews.getState()).toBe(false);
+});
+
+test("saved_layouts: column layouts are written to localStorage shortly after a change and read back at start", () => {
+  vi.useFakeTimers();
+  const key = JSON.stringify(["c1", "db", "public", "users"]);
+  const v = useGridViews.getState();
+  v.setLayout(key, { widths: { id: 80 } });
+  v.setLayout(key, { order: ["name", "id"], hidden: ["name"] });
+  // A drag reports many widths: written once, after it settles.
+  expect(localStorage.getItem(COLUMN_LAYOUTS_KEY)).toBeNull();
+  vi.advanceTimersByTime(LAYOUT_SAVE_MS);
+  expect(loadLayouts()).toEqual({ [key]: { widths: { id: 80 }, order: ["name", "id"], hidden: ["name"] } });
+
+  // Reset layout forgets the table (and the saved copy) altogether.
+  useGridViews.getState().dropLayout(key);
+  expect(useGridViews.getState().layouts).not.toHaveProperty(key);
+  vi.advanceTimersByTime(LAYOUT_SAVE_MS);
+  expect(loadLayouts()).toEqual({});
+});
+
+test("saved_layouts: what is read back is checked (a broken or foreign value counts as nothing)", () => {
+  const key = JSON.stringify(["c1", null, "main", "t"]);
+  localStorage.setItem(COLUMN_LAYOUTS_KEY, "{not json");
+  expect(loadLayouts()).toEqual({});
+  localStorage.setItem(COLUMN_LAYOUTS_KEY, JSON.stringify({ v: 99, layouts: [[key, { widths: {}, order: [], hidden: [] }]] }));
+  expect(loadLayouts()).toEqual({});
+  localStorage.setItem(
+    COLUMN_LAYOUTS_KEY,
+    JSON.stringify({
+      v: 1,
+      layouts: [
+        [key, { widths: { a: 90, b: "wide", c: null }, order: ["a", 3, "b"], hidden: "a" }],
+        ["bad", "not a layout"],
+        [7, { widths: {}, order: [], hidden: [] }],
+      ],
+    }),
+  );
+  expect(loadLayouts()).toEqual({ [key]: { widths: { a: 90 }, order: ["a", "b"], hidden: [] } });
+});
+
+test("saved_layouts: past the cap, the tables changed least recently are forgotten", () => {
+  const layouts = Object.fromEntries(
+    Array.from({ length: MAX_LAYOUTS + 2 }, (_, i) => [`t${i}`, { widths: { a: 60 + i }, order: [], hidden: [] }]),
+  );
+  const kept = trimLayouts(layouts);
+  expect(Object.keys(kept)).toHaveLength(MAX_LAYOUTS);
+  expect(kept).not.toHaveProperty("t0");
+  expect(kept).not.toHaveProperty("t1");
+  expect(kept).toHaveProperty(`t${MAX_LAYOUTS + 1}`);
+  // A change makes a table the most recent one.
+  useGridViews.setState({ layouts: { a: { widths: {}, order: [], hidden: [] }, b: { widths: {}, order: [], hidden: [] } } });
+  useGridViews.getState().setLayout("a", { hidden: ["x"] });
+  expect(Object.keys(useGridViews.getState().layouts)).toEqual(["b", "a"]);
 });

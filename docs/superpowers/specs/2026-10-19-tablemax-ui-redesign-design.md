@@ -149,6 +149,10 @@ l'identité (nom, logo, monogrammes des moteurs) est la nôtre.
 > voit donc pas une seconde fois. Échap dans le panneau rend le focus à la grille des résultats
 > (à l'éditeur quand aucune grille n'est affichée, vue Message).
 
+> Amendement 2026-12-08 (#156) : l'interrupteur est gardé d'un lancement à l'autre, comme la
+> largeur (par machine, `localStorage`), comme TablePlus garde son panneau de droite ; il
+> n'est plus « ouvert pour la session » seulement.
+
 > Amendement 2026-10-20 (#104) : la pastille de statut prend la largeur libre (une marge de
 > chaque côté reste une zone de glisser-déplacer) et se lit « [TAG] Moteur version : SSH :
 > nom de la connexion : base : schéma.objet » : un badge par tag (`LOCAL`, `DEV`, `STAGING`,
@@ -314,6 +318,16 @@ l'identité (nom, logo, monogrammes des moteurs) est la nôtre.
 > d'avant a emporté le focus) met le focus dans son éditeur, pour taper ou `Ctrl+Space`
 > aussitôt ; un clic sur un onglet laisse le focus sur l'onglet.
 
+> Amendement 2026-12-08 (#156) : le menu « No limit ⌄ » propose No limit, Limit 100, 500,
+> 1000 et la valeur du réglage `autoLimitValue` (triés, sans doublon ; une valeur choisie
+> avant un changement du réglage reste listée), par onglet et en mémoire seulement ; un
+> onglet sans choix suit le réglage (`autoLimitDefault`). Message : chaque instruction
+> exécutée montre son SQL (le texte envoyé, Auto LIMIT compris, rogné aux bords, coupé après
+> 2 000 caractères avec « … ») au-dessus de son résultat, l'instruction en échec au-dessus de
+> son erreur (`QueryRun.statements`). Quand Data est affiché et que l'exécution a une erreur
+> (Data choisi à la main), l'onglet Message porte une icône d'alerte `--danger-text` et se
+> nomme « Message (error) » jusqu'à ce qu'il soit affiché.
+
 ### 2.6 Raccourcis et interactions
 - Tableau du §5.3 : raccourcis de TablePlus macOS, `⌘` → `Ctrl`, `⌥` → `Alt`, `⌃⌘` →
   `Ctrl+Alt` sauf conflit avec le bureau ; tous dans le registre de raccourcis existant
@@ -426,6 +440,17 @@ Coloration SQL : celle de TablePlus (mots-clés #529BD8, fonctions #7CB342 / #2E
 > à partir de sa première ligne de code (un commentaire après le `;` précédent n'est pas
 > coloré), seulement sans sélection (la sélection s'exécute alors), et plus de bande de ligne
 > active ; rien au-delà de 200 000 caractères (le texte est redécoupé à chaque frappe).
+
+> Amendement 2026-12-08 (#156) : un texte sélectionné garde sa couleur (la sélection est
+> dessinée dessous) : les couleurs de texte SQL lisent aussi ≥ 4,5:1 sur `--sql-selection`,
+> même teinte, retouchées (clair / sombre) : `--sql-keyword` #256CA7 / #7BB3E1,
+> `--sql-function` #2C7730 / #85BD4B, `--sql-number` #1D00FF (inchangé) / #C698FF,
+> `--sql-string` #C72255 / #DB9D9D, `--sql-comment` #007A26 / #00C840 ; pire cas sur la
+> sélection 4,55:1 (clair, commentaires) / 4,56:1 (sombre, chaînes) ; la bande et la
+> sélection ne changent pas. La bande de la requête courante commence à un commentaire
+> exécutable MySQL (`/*! … */`, du code pour le serveur). Les tokens `--env-*` disparaissent :
+> le point du dialogue de confirmation du safe mode prend la teinte de texte du tag
+> (`--tag-<tag>-text`, ≥ 3:1 sur le dialogue, test `env_tag_dots`).
 
 > Amendement 2026-10-21 (#107) : règle — un fond d'accent plein sous un texte (contrôle rempli,
 > ligne surlignée ou sélectionnée) est `--accent-strong` (blanc `--accent-contrast` à 5,8:1
@@ -686,6 +711,16 @@ en-tête de grille 30, lignes 26, numéros 46 ; barre du bas 42, contrôles 26 ;
 > combinaisons sans touche et leur raison (de : Ctrl+]) ; une combinaison listée doit rester
 > sans touche. us, fr, us(dvorak), il, gr, ru inchangés.
 
+> Amendement 2026-12-08 (#156) : une entrée du keymap liste les combinaisons de l'action,
+> la principale d'abord puis les alternatives, séparées par une espace (`Ctrl+Tab Mod+J
+> Mod+PageDown`) ; au plus 4, chacune dans la grammaire, sans doublon, vérifié des deux côtés
+> (`keymapEntrySpecs` / `is_valid_keymap_entry`) ; une entrée d'une seule combinaison les
+> remplace toutes, comme avant. Réglages, comme le champ de raccourci de TablePlus : chaque
+> combinaison d'une ligne est un bouton (« Change shortcut: <action> (<touches>) ») qui
+> enregistre une nouvelle combinaison à sa place, les autres gardées ; une combinaison que
+> l'action a déjà, ou qu'une grille focalisée garde (#149), est refusée ; revenir aux défauts (même écrits autrement) efface l'entrée ;
+> Reset remet toutes les combinaisons par défaut. Le bouton « Change » disparaît.
+
 Règle : un raccourci n'existe que dans son contexte (grille, éditeur, barre de filtres) quand
 TablePlus le réutilise (⌘I, ⌘F, ⌘←) ; tous restent réassignables (registre existant) ; un
 conflit avec un raccourci courant du bureau GNOME (Ctrl+Alt+flèches) est évité.
@@ -722,6 +757,16 @@ conflit avec un raccourci courant du bureau GNOME (Ctrl+Alt+flèches) est évit�
 > all des colonnes, Edit / Reconnect du popover de connexion, Clear de l'historique, Undo
 > des changements en attente, Refresh de la structure, boutons des dialogues).
 
+> Amendement 2026-12-08 (#40) : un lot d'un onglet SQL où un `CREATE`, `ALTER`, `DROP` ou
+> `RENAME` a réussi recharge la barre latérale et le catalogue de complétion à sa fin (comme
+> Refresh), même si l'onglet n'est plus affiché. Un clic (ou Espace) sur une fonction la
+> sélectionne seulement ; Entrée, le double clic, Maj+F10 et la touche Menu ouvrent son menu.
+> Un menu ouvert se ferme quand les listes se rechargent ou que le schéma ou la base change. La
+> liste des bases (`Ctrl+K`) montre toujours la base courante, même absente de la liste du
+> serveur. Un changement de base pose base, schémas et schéma d'un coup ; un échec des schémas
+> après un changement réussi s'affiche en bandeau du workspace ; un second changement pendant
+> qu'un autre tourne est refusé avec un message.
+
 > Amendement 2026-12-08 (#154) : barre latérale dans l'ordre de TablePlus, **Functions, Tables,
 > Views** (Functions toujours masqué sans fonction) ; les tables attendent les fonctions au plus
 > 250 ms après leur propre réponse (en général les deux arrivent ensemble et rien ne bouge), une
@@ -737,6 +782,38 @@ conflit avec un raccourci courant du bureau GNOME (Ctrl+Alt+flèches) est évit�
 > (onglet de table connecté), avec leurs raccourcis effectifs. Discard choisi dans la liste
 > demande d'abord, comme son raccourci (même dialogue « Discard pending changes? », rien ne
 > l'annule) ; seul le bouton de la barre agit tout de suite.
+
+> Amendement 2026-12-08 (#155, finitions de la grille) :
+> - **Tri au clavier** : les en-têtes de Glide ne prennent pas le focus ; le menu de cellule
+>   (clic droit, touche Menu ou Shift+F10) a un groupe « Sort » sur la colonne de la cellule :
+>   Ascending, Descending (éléments radio, le sens actuel coché), et Remove sort quand la
+>   table est triée sur cette colonne.
+> - **Dispositions de colonnes** (largeurs, ordre, colonnes masquées) gardées d'une session à
+>   l'autre, par table (connexion, base, schéma, table), dans le `localStorage` de la machine
+>   (`tablemax.columnLayouts`, écrit 400 ms après le dernier changement et à la fermeture ;
+>   au plus 300 tables, les moins récemment changées oubliées ; une valeur illisible compte
+>   pour rien). « Reset layout » dans le popover Columns oublie celle de la table.
+> - **DEFAULT sur une ligne existante** : `SET colonne = DEFAULT` sur PostgreSQL et
+>   MySQL / MariaDB ; SQLite n'en a pas dans un UPDATE : l'expression par défaut de la colonne
+>   telle que le schéma la garde, entre parenthèses (sur ses propres lignes si elle contient
+>   un commentaire `--`), sinon NULL ; un défaut écrit comme un seul identifiant (`"abc"`,
+>   `` `abc` ``, `[abc]`, `abc`, hors TRUE / FALSE) est une chaîne pour SQLite et s'écrit
+>   `'abc'`. L'aperçu SQL recopie les commentaires tels quels (ni `'` ni `?` n'y comptent).
+>   Proposé dans « Set value » quand la colonne a un défaut ou accepte NULL et n'est pas une
+>   colonne de clé (clé primaire ou clé de ligne : une nouvelle clé en ferait une autre
+>   ligne) ; une ligne nouvelle le propose toujours ; jamais sur une colonne générée.
+> - **Menu de cellule des résultats** d'un onglet SQL (lecture seule) : Quick Look, Copy rows,
+>   Copy rows as (TSV, CSV, CSV + header, JSON, Markdown, SQL INSERT dans une table nommée
+>   `table_name`, à remplacer : un résultat n'a pas de table), Copy selected cells ; même
+>   avis de copie (valeurs coupées) au-dessus de la grille.
+> - **Popover de page** : une limite choisie là vaut pour l'onglet ; « Reset limit to N »
+>   (N = réglage de taille de page, seulement quand l'onglet a sa propre limite) y revient,
+>   depuis l'offset saisi, et l'onglet suit de nouveau le réglage.
+> - **Filtre appliqué** : en plus de la teinte (≈ 1,2:1 sur la barre), une barre de 3 px au
+>   bord gauche de la ligne, en `--accent-control` (≥ 3:1 sur la teinte et sur la barre).
+> - **Compteur des modifications** de la barre d'outils : une capsule `--accent-strong` à côté
+>   de l'icône de Commit, dans le bouton (qui s'élargit), 11 px, au lieu d'une pastille de
+>   10 px sur son coin.
 
 ### 5.5 Précisions (relecture du 2026-10-19)
 - **Palettes** : l'action existante `palette.all` (aujourd'hui Ctrl+K) devient Open Anything et

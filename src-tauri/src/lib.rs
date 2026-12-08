@@ -1,3 +1,4 @@
+pub mod boards;
 pub mod close_gate;
 pub mod commands;
 pub mod driver;
@@ -7,6 +8,7 @@ pub mod history;
 pub mod import;
 pub mod manager;
 pub mod migrate;
+pub mod private_fs;
 pub mod relay;
 pub mod safety;
 pub mod saved_queries;
@@ -55,6 +57,12 @@ pub fn run() {
                     None
                 }
             };
+            // Owner-only data directory and files, whatever created them before (an earlier
+            // version, the webview, a script) and after the move above, which keeps modes.
+            for problem in private_fs::secure_data_dir(&dir) {
+                eprintln!("tablemax: could not make private: {problem}");
+            }
+            settings::remove_stale_temp_files(&dir);
             let store = ConnectionStore::open(&dir.join("app.db"))?;
             if let Some(from) = moved_from
                 && let Err(e) = migrate::rebase_sqlite_paths(&store, &from, &dir)
@@ -74,11 +82,15 @@ pub fn run() {
                     .with_queries_dir(dir.join("queries")),
             );
             app.manage(close_gate::CloseGate::default());
-            // The frameless window's saved interface size and title bar choice, applied
-            // before the page shows.
-            if let Some(main) = app.get_webview_window("main") {
-                commands::apply_window_settings(&main, &settings::load(&dir.join("settings.json")));
-            }
+            // The main window, built here rather than by Tauri (`"create": false`), last so
+            // its page finds the state managed: with the saved title bar from its first frame
+            // (its page told which, `build_window`) and the saved interface size before the
+            // page shows.
+            let saved = settings::load(&dir.join("settings.json"));
+            let config = commands::main_window_config(&app.config().app.windows, &saved)
+                .ok_or("tauri.conf.json has no window labelled \"main\"")?;
+            let main = commands::build_window(app.handle(), &config)?;
+            commands::apply_window_zoom(&main, &saved);
             Ok(())
         })
         // Closing the main window waits for the frontend to flush its session (see

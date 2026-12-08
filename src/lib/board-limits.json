@@ -1,0 +1,17 @@
+{
+  "boardVersion": 1,
+  "refreshChoices": [1, 2, 5, 10, 30, 60, 300, 900, 1800],
+  "gridColumns": 12,
+  "minW": 2,
+  "minH": 2,
+  "maxH": 12,
+  "maxY": 1000,
+  "maxWidgets": 50,
+  "maxSqlBytes": 65536,
+  "maxNameChars": 120,
+  "maxValueColumns": 6,
+  "maxWidgetRows": 1000,
+  "maxBars": 100,
+  "maxSamples": 500,
+  "widgetTimeoutSecs": 30
+}

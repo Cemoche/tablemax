@@ -12,6 +12,7 @@ import { useQueryRuns } from "../../stores/queryRuns";
 import { DEFAULT_SETTINGS, useSettings } from "../../stores/settings";
 import { type Workspace, useWorkspaces } from "../../stores/workspaces";
 import { onWindowResized } from "../../lib/windowResize";
+import { SYSTEM_TITLE_BAR_GLOBAL } from "../../lib/windowFrame";
 import { expectSoftDisabled } from "../../test/softDisabled";
 import { useCatalog } from "../../stores/catalog";
 import { CommandPalette } from "../palette/CommandPalette";
@@ -88,7 +89,8 @@ beforeEach(() => {
   vi.resetAllMocks();
   vi.spyOn(navigator, "platform", "get").mockReturnValue("Linux x86_64");
   useConnections.setState({ items: [cfg()] });
-  useSettings.setState({ settings: DEFAULT_SETTINGS, systemTitleBar: false });
+  useSettings.setState({ settings: DEFAULT_SETTINGS });
+  setBuiltTitleBar(undefined);
   useChrome.setState({
     rowDetailsOpen: false,
     reloads: {},
@@ -103,6 +105,13 @@ beforeEach(() => {
   useQueryRuns.setState({ runs: {} });
 });
 afterEach(() => vi.restoreAllMocks());
+
+/** What Rust tells the page it built (its initialization script); undefined: no script. */
+const setBuiltTitleBar = (system: boolean | undefined) => {
+  const w = window as unknown as Record<string, unknown>;
+  if (system === undefined) delete w[SYSTEM_TITLE_BAR_GLOBAL];
+  else w[SYSTEM_TITLE_BAR_GLOBAL] = system;
+};
 
 test("toolbar_groups_in_spec_order", () => {
   const { header } = setup();
@@ -243,8 +252,15 @@ test("commit_group_replaces_the_edit_strip: pending count, Cancel while committi
     usePendingChanges.getState().addInsert("t1", obj);
   });
   // The count shows on Commit and is part of its description.
-  expect(within(commit).getByTestId("pending-count")).toHaveTextContent("2");
+  const badge = within(commit).getByTestId("pending-count");
+  expect(badge).toHaveTextContent("2");
   expect(commit).toHaveAccessibleDescription(strings.grid.pendingCount(2));
+  // Restyled with the redesign (#155): a capsule beside the icon, inside the pill button
+  // (which widens for it), not a 10 px dot over its rounded corner.
+  expect(badge).not.toHaveClass("absolute");
+  expect(badge.className).not.toMatch(/text-\[10px\]/);
+  expect(badge).toHaveClass("bg-accent-strong", "text-accent-contrast", "rounded-full");
+  expect(commit).toHaveClass("w-auto");
 
   // Committing: Discard's place holds Cancel the commit (the strip's Cancel).
   act(() => usePendingChanges.setState({ committing: { t1: true }, committingIn: { w1: "t1" } }));
@@ -317,6 +333,55 @@ test("double_click_toolbar_toggles_maximize", async () => {
   await user.dblClick(screen.getByRole("button", { name: t.reload }));
   expect(ipc.windowToggleMaximize).toHaveBeenCalledTimes(1);
   expect(ipc.windowStartDrag).toHaveBeenCalledTimes(1);
+});
+
+test("triple_press_ignored (#153): a third press neither moves nor maximizes the window", async () => {
+  const user = userEvent.setup();
+  const { header } = setup();
+  await user.tripleClick(header);
+  // Press 1 moves, press 2 maximizes; press 3 (detail 3) would start a move of the window
+  // it just maximized, which the desktop takes as "drag to restore".
+  expect(ipc.windowStartDrag).toHaveBeenCalledTimes(1);
+  expect(ipc.windowToggleMaximize).toHaveBeenCalledTimes(1);
+});
+
+test("title_bar_from_the_window (#153): a frameless window gets our title bar, whatever the settings load does", async () => {
+  onPlatform("Win32");
+  setBuiltTitleBar(false);
+  vi.mocked(ipc.settingsGet).mockRejectedValue({ kind: "io", message: "boom" });
+  await useSettings.getState().load();
+  const user = userEvent.setup();
+  const { header } = setup();
+  // Rust built the window frameless: without our buttons, grips and drag nothing could move,
+  // minimize or close it with the mouse.
+  expect(within(header).getByRole("group", { name: strings.window.controls })).toBeInTheDocument();
+  expect(document.querySelectorAll("[data-resize]")).toHaveLength(8);
+  await user.pointer({ keys: "[MouseLeft]", target: header });
+  expect(ipc.windowStartDrag).toHaveBeenCalledTimes(1);
+});
+
+test("title_bar_from_the_window (#153): unknown (no script, settings never answer) draws ours: two title bars beat none", () => {
+  setBuiltTitleBar(undefined);
+  vi.mocked(ipc.settingsGet).mockReturnValue(new Promise(() => {}));
+  void useSettings.getState().load();
+  const { header } = setup();
+  expect(within(header).getByRole("group", { name: strings.window.controls })).toBeInTheDocument();
+});
+
+test("title_bar_from_the_window (#153): a decorated window gets none of ours, and a later settings update changes nothing", async () => {
+  onPlatform("Win32");
+  setBuiltTitleBar(true);
+  const user = userEvent.setup();
+  const { header } = setup();
+  expect(within(header).queryByRole("group", { name: strings.window.controls })).toBeNull();
+  expect(document.querySelectorAll("[data-resize]")).toHaveLength(0);
+  // The setting takes effect at the next start only: the window keeps the title bar it has.
+  vi.mocked(ipc.settingsSet).mockImplementation(async (x) => x);
+  await act(() => useSettings.getState().update({ useSystemTitleBar: false }));
+  expect(within(header).queryByRole("group", { name: strings.window.controls })).toBeNull();
+  await user.dblClick(header);
+  expect(ipc.windowStartDrag).not.toHaveBeenCalled();
+  expect(ipc.windowToggleMaximize).not.toHaveBeenCalled();
 });
 
 test("a press on the discard dialog's overlay (portalled) never moves nor maximizes the window", async () => {
@@ -434,7 +499,7 @@ test("the space around the status pill moves and maximizes the window", async ()
 });
 
 test("system_title_bar_setting_hides_window_controls", async () => {
-  useSettings.setState({ systemTitleBar: true });
+  setBuiltTitleBar(true);
   const user = userEvent.setup();
   const { header } = setup();
   expect(within(header).queryByRole("group", { name: strings.window.controls })).toBeNull();
@@ -727,6 +792,30 @@ test("a failed safe mode save is the button's description, not only its tooltip 
   expect(button).not.toHaveClass("text-icon");
 });
 
+test("safe_mode_error_dismiss (#153): the failed save's message has a Dismiss button", async () => {
+  const user = userEvent.setup();
+  vi.mocked(ipc.connectionSave).mockRejectedValue({ kind: "io", message: "disk full" });
+  const { header } = setup();
+  const button = screen.getByRole("button", { name: t.safeMode(strings.safety.bannerModeConfirmWrites) });
+  await user.click(button);
+  await user.click(within(screen.getByRole("menu")).getAllByRole("menuitemradio")[3]);
+  const alert = await screen.findByRole("alert");
+  expect(alert).toHaveTextContent("disk full");
+  // A press on the message is not a press on the title bar.
+  await user.pointer({ keys: "[MouseLeft]", target: within(alert).getByText(/disk full/) });
+  expect(ipc.windowStartDrag).not.toHaveBeenCalled();
+  const dismiss = within(alert).getByRole("button", { name: t.dismissError });
+  expect(dismiss).toHaveAttribute("data-tooltip", t.dismissError);
+  await user.click(dismiss);
+  expect(screen.queryByRole("alert")).toBeNull();
+  // The error is acknowledged: the button is back to its label, its colour and its focus.
+  expect(button).not.toHaveAccessibleDescription();
+  expect(button).toHaveAttribute("data-tooltip", t.safeMode(strings.safety.bannerModeConfirmWrites));
+  expect(button).toHaveClass("text-icon");
+  expect(button).toHaveFocus();
+  expect(within(header).queryByText(/disk full/)).toBeNull();
+});
+
 test("the command palette button opens Open anything with Ctrl+P in its tooltip (#104)", async () => {
   const user = userEvent.setup();
   setup();
@@ -772,7 +861,7 @@ test("row_details_button_sql_tab (#115): on with result sets (or a run going), s
   const run = (over: object) =>
     act(() =>
       useQueryRuns.setState({
-        runs: { q1: { id: 1, running: false, total: 1, results: [], error: null, cancelled: false, ...over } },
+        runs: { q1: { id: 1, running: false, statements: ["select 1"], results: [], error: null, cancelled: false, ...over } },
       }),
     );
   // Statements without rows: still off.
