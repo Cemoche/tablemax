@@ -1008,6 +1008,8 @@ export const strings = {
     safeMode: (mode: string) => `Safe mode: ${mode}`,
     safeModeMenu: "Safe mode",
     safeModeLater: "A looser mode applies the next time the connection opens.",
+    /** Closes the message of a failed safe mode save. */
+    dismissError: "Dismiss",
     database: "Open a database",
     sql: "Open SQL editor",
     sqlText: "SQL",

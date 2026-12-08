@@ -88,7 +88,7 @@ beforeEach(() => {
   vi.resetAllMocks();
   vi.spyOn(navigator, "platform", "get").mockReturnValue("Linux x86_64");
   useConnections.setState({ items: [cfg()] });
-  useSettings.setState({ settings: DEFAULT_SETTINGS, systemTitleBar: false });
+  useSettings.setState({ settings: DEFAULT_SETTINGS, loaded: true, systemTitleBar: false });
   useChrome.setState({
     rowDetailsOpen: false,
     reloads: {},
@@ -317,6 +317,33 @@ test("double_click_toolbar_toggles_maximize", async () => {
   await user.dblClick(screen.getByRole("button", { name: t.reload }));
   expect(ipc.windowToggleMaximize).toHaveBeenCalledTimes(1);
   expect(ipc.windowStartDrag).toHaveBeenCalledTimes(1);
+});
+
+test("triple_press_ignored (#153): a third press neither moves nor maximizes the window", async () => {
+  const user = userEvent.setup();
+  const { header } = setup();
+  await user.tripleClick(header);
+  // Press 1 moves, press 2 maximizes; press 3 (detail 3) would start a move of the window
+  // it just maximized, which the desktop takes as "drag to restore".
+  expect(ipc.windowStartDrag).toHaveBeenCalledTimes(1);
+  expect(ipc.windowToggleMaximize).toHaveBeenCalledTimes(1);
+});
+
+test("window_chrome_settings_order (#153): no window buttons, grips or drag before the settings load", async () => {
+  onPlatform("Win32");
+  useSettings.setState({ loaded: false, systemTitleBar: false });
+  const user = userEvent.setup();
+  const { header } = setup();
+  // Rust may have built the window with the system title bar: ours waits for the settings.
+  expect(screen.queryByRole("group", { name: strings.window.controls })).toBeNull();
+  expect(document.querySelectorAll("[data-resize]")).toHaveLength(0);
+  await user.dblClick(header);
+  expect(ipc.windowStartDrag).not.toHaveBeenCalled();
+  expect(ipc.windowToggleMaximize).not.toHaveBeenCalled();
+
+  act(() => useSettings.setState({ loaded: true }));
+  expect(within(header).getByRole("group", { name: strings.window.controls })).toBeInTheDocument();
+  expect(document.querySelectorAll("[data-resize]")).toHaveLength(8);
 });
 
 test("a press on the discard dialog's overlay (portalled) never moves nor maximizes the window", async () => {
@@ -725,6 +752,30 @@ test("a failed safe mode save is the button's description, not only its tooltip 
   // The icon turns red: --danger-text alone, without text-icon (a later rule, it would win, #129).
   expect(button).toHaveClass("text-danger-text");
   expect(button).not.toHaveClass("text-icon");
+});
+
+test("safe_mode_error_dismiss (#153): the failed save's message has a Dismiss button", async () => {
+  const user = userEvent.setup();
+  vi.mocked(ipc.connectionSave).mockRejectedValue({ kind: "io", message: "disk full" });
+  const { header } = setup();
+  const button = screen.getByRole("button", { name: t.safeMode(strings.safety.bannerModeConfirmWrites) });
+  await user.click(button);
+  await user.click(within(screen.getByRole("menu")).getAllByRole("menuitemradio")[3]);
+  const alert = await screen.findByRole("alert");
+  expect(alert).toHaveTextContent("disk full");
+  // A press on the message is not a press on the title bar.
+  await user.pointer({ keys: "[MouseLeft]", target: within(alert).getByText(/disk full/) });
+  expect(ipc.windowStartDrag).not.toHaveBeenCalled();
+  const dismiss = within(alert).getByRole("button", { name: t.dismissError });
+  expect(dismiss).toHaveAttribute("data-tooltip", t.dismissError);
+  await user.click(dismiss);
+  expect(screen.queryByRole("alert")).toBeNull();
+  // The error is acknowledged: the button is back to its label, its colour and its focus.
+  expect(button).not.toHaveAccessibleDescription();
+  expect(button).toHaveAttribute("data-tooltip", t.safeMode(strings.safety.bannerModeConfirmWrites));
+  expect(button).toHaveClass("text-icon");
+  expect(button).toHaveFocus();
+  expect(within(header).queryByText(/disk full/)).toBeNull();
 });
 
 test("the command palette button opens Open anything with Ctrl+P in its tooltip (#104)", async () => {

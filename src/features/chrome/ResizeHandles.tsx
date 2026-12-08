@@ -3,7 +3,7 @@ import * as ipc from "../../lib/ipc";
 import { isLinux } from "../../lib/platform";
 import type { ResizeDirection } from "../../lib/types";
 import { useChrome } from "../../stores/chrome";
-import { useSettings } from "../../stores/settings";
+import { ownTitleBar, useSettings } from "../../stores/settings";
 
 /** Edges 4 px thick, corners 10 px square, above everything (dialogs included). */
 const HANDLES: { dir: ResizeDirection; className: string }[] = [
@@ -20,16 +20,16 @@ const HANDLES: { dir: ResizeDirection; className: string }[] = [
 /**
  * Invisible grips along the edges and corners of the frameless window: a press starts a
  * native resize from that side (Rust `window_start_resize`). Not rendered:
- * - with the system title bar (native borders then);
+ * - with the system title bar (native borders then), or before the settings say which;
  * - while maximized (a maximized window has nothing to resize; the grips would take the
  *   presses along the screen edges);
  * - on Linux, where the Tauri runtime already gives undecorated windows a native 5 px
  *   resize border (tauri-runtime-wry `undecorated_resizing`, off while maximized).
  */
 export function ResizeHandles() {
-  const systemTitleBar = useSettings((s) => s.systemTitleBar);
+  const ownBar = useSettings(ownTitleBar);
   const maximized = useChrome((s) => s.maximized);
-  if (systemTitleBar || maximized || isLinux()) return null;
+  if (!ownBar || maximized || isLinux()) return null;
   const start = (dir: ResizeDirection) => (e: MouseEvent) => {
     if (e.button !== 0) return;
     e.preventDefault();

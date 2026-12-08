@@ -1,7 +1,7 @@
 import { beforeEach, expect, test, vi } from "vitest";
 import * as ipc from "../lib/ipc";
 import type { Settings } from "../lib/types";
-import { DEFAULT_SETTINGS, useSettings } from "./settings";
+import { DEFAULT_SETTINGS, ownTitleBar, useSettings } from "./settings";
 
 vi.mock("../lib/ipc");
 
@@ -25,6 +25,28 @@ test("a failed load keeps the defaults, marks the store loaded and exposes the e
   expect(useSettings.getState().loaded).toBe(true);
   expect(useSettings.getState().settings).toEqual(DEFAULT_SETTINGS);
   expect(useSettings.getState().error).toBe("boom");
+});
+
+test("window_chrome_settings_order (#153): our title bar is drawn only once the settings say so", async () => {
+  useSettings.setState({ systemTitleBar: false });
+  // Not loaded yet: Rust may have built the window with the system title bar.
+  expect(ownTitleBar(useSettings.getState())).toBe(false);
+  vi.mocked(ipc.settingsGet).mockResolvedValue(DEFAULT_SETTINGS);
+  await useSettings.getState().load();
+  expect(ownTitleBar(useSettings.getState())).toBe(true);
+
+  useSettings.setState({ loaded: false });
+  vi.mocked(ipc.settingsGet).mockResolvedValue({ ...DEFAULT_SETTINGS, useSystemTitleBar: true });
+  await useSettings.getState().load();
+  expect(ownTitleBar(useSettings.getState())).toBe(false);
+
+  // A failed load cannot tell which title bar the window has: the system one is assumed
+  // (never two title bars; the IPC that failed would fail our window buttons too).
+  useSettings.setState({ loaded: false, systemTitleBar: false });
+  vi.mocked(ipc.settingsGet).mockRejectedValue({ kind: "io", message: "boom" });
+  await useSettings.getState().load();
+  expect(useSettings.getState().systemTitleBar).toBe(true);
+  expect(ownTitleBar(useSettings.getState())).toBe(false);
 });
 
 test("update applies optimistically, then the clamped value from the backend", async () => {
