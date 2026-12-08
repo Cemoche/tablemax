@@ -262,8 +262,9 @@ impl Drop for EndCount<'_> {
 }
 
 /// Calls `send` (a cancel, when there is something to cancel) every
-/// [`CANCEL_RESEND_INTERVAL`] until `finished`, for at most [`CANCEL_TIMEOUT`]; returns once
-/// finished (or at the deadline, with the last cancel error if any).
+/// [`CANCEL_RESEND_INTERVAL`] until `finished`, for at most [`CANCEL_TIMEOUT`]. `Ok` once
+/// finished; at the deadline the work still runs, so it is an error: the last cancel error
+/// if any, else Connection "cancel timed out: the statement is still running".
 async fn resend_cancel<F, Fut>(finished: &AtomicBool, send: F) -> AppResult<()>
 where
     F: Fn() -> Fut,
@@ -274,7 +275,12 @@ where
     while !finished.load(SeqCst) {
         let now = Instant::now();
         if now >= deadline {
-            return last_err.map_or(Ok(()), Err);
+            return Err(last_err.unwrap_or_else(|| {
+                AppError::new(
+                    ErrorKind::Connection,
+                    "cancel timed out: the statement is still running",
+                )
+            }));
         }
         last_err = match tokio::time::timeout(deadline - now, send()).await {
             Ok(Ok(())) => None,
@@ -1492,8 +1498,8 @@ impl SessionManager {
     /// transaction starts, or the running statement (e.g. waiting for a row lock) is
     /// interrupted and everything is rolled back. Re-sends the cancel every
     /// [`CANCEL_RESEND_INTERVAL`] until the commit returns, for at most
-    /// [`CANCEL_TIMEOUT`]; returns once the commit ended (or at the deadline, with the
-    /// last canceller error if any).
+    /// [`CANCEL_TIMEOUT`]; `Ok` once the commit ended, an error when it still runs at the
+    /// deadline (the last canceller error, else Connection "cancel timed out").
     pub async fn changes_cancel(&self, workspace_id: &str) -> AppResult<()> {
         let ctl = self
             .state()
@@ -1650,8 +1656,9 @@ impl SessionManager {
     /// alone (after a commit or a page it waited behind) and is never sent once the
     /// statement returned (`Session::query_cancellable`). Re-sent every
     /// [`CANCEL_RESEND_INTERVAL`] while armed, until the count returns, for at most
-    /// [`CANCEL_TIMEOUT`]. An id that is not running is remembered (the cancel may have
-    /// overtaken its count) and `Ok`.
+    /// [`CANCEL_TIMEOUT`]: an error when it still runs then (e.g. still queued behind a
+    /// commit; it stops once it gets the connection). An id that is not running is
+    /// remembered (the cancel may have overtaken its count) and `Ok`.
     pub async fn table_count_cancel(&self, workspace_id: &str, count_id: &str) -> AppResult<()> {
         let ctl = {
             let mut st = self.state();
@@ -3371,6 +3378,26 @@ mod tests {
             fx.mgr.table_count_cancel("nope", "x").await.unwrap_err().kind,
             ErrorKind::NotFound
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cancel_still_unfinished_at_its_deadline_is_an_error() {
+        let sends = AtomicUsize::new(0);
+        let e = resend_cancel(&AtomicBool::new(false), || async {
+            sends.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Connection);
+        assert!(e.message.contains("still running"), "{}", e.message);
+        assert!(sends.load(Ordering::SeqCst) > 1, "re-sent until the deadline");
+        // Finished: Ok, nothing sent.
+        let none = resend_cancel(&AtomicBool::new(true), || async {
+            Err(AppError::new(ErrorKind::Invalid, "nothing runs: never sent"))
+        })
+        .await;
+        assert!(none.is_ok());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -116,8 +116,10 @@ out; lines it resolved in part keep only what is still open.
 - SQLite column without type affinity holding an integer key: compared with bound text,
   it reports a false stale row. A PG `BEFORE` trigger returning NULL is reported as a stale
   row too.
-- PostgreSQL's asynchronous cancel may hit the next statement on the same connection; the
-  failed-ROLLBACK paths are untested (the reconnect after them is). (A cancel that lands on
+- PostgreSQL's asynchronous cancel could hit the next statement on the same connection:
+  since #45 a cancel waits for the server to close the request's connection (TCP routes;
+  not over a Unix socket). The failed-ROLLBACK paths are untested (the reconnect after
+  them is). (A cancel that lands on
   the COMMIT itself is now reported as an unknown outcome.)
 - `suggests_schema_change` matches English error messages: a localized PostgreSQL server
   does not invalidate the cached metadata after a schema change (the user can refresh).
@@ -188,7 +190,7 @@ out; lines it resolved in part keep only what is still open.
   rows paged so far (exact on a page that is not full). The driver arms the count's cancel
   only while its statement holds the browse connection alone (a commit or page in progress
   ends first: PostgreSQL gate, MySQL connection lock, SQLite mutex) and sends none once the
-  statement returned (`Session::query_cancellable`). Left: on PostgreSQL a cancel request
-  still on its way when the count ends by itself may reach the next statement (the
-  protocol's asynchronous cancel, see Task 3). Unfiltered counts (estimate or capped exact
-  count) have no Stop.
+  statement returned (`Session::query_cancellable`). A PostgreSQL cancel returns only once
+  the server has closed the request's connection (it signals the backend first), on every
+  TCP route; over a Unix socket it still returns once the request is written. Unfiltered
+  counts (estimate or capped exact count) have no Stop.
