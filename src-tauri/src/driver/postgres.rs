@@ -337,7 +337,8 @@ impl PgSession {
         Ok(())
     }
 
-    /// `full` keeps text and JSON values whole.
+    /// `full` keeps text and JSON values whole. A client-side error is a lost link only
+    /// when the client is closed ([`Self::map_live_err`]), as on the parameterized path.
     async fn run(&self, sql: &str, full: bool) -> AppResult<(Option<ResultSet>, u64)> {
         self.check()?;
         let types: Option<Vec<(String, Type)>> = match self.client.prepare(sql).await {
@@ -357,10 +358,10 @@ impl PgSession {
                     return Err(if db.message().contains("multiple commands") {
                         AppError::new(ErrorKind::Invalid, "execute accepts exactly one statement")
                     } else {
-                        map_err(e)
+                        self.map_live_err(e)
                     });
                 }
-                let err = map_err(e);
+                let err = self.map_live_err(e);
                 if matches!(err.kind, ErrorKind::Cancelled | ErrorKind::ConnectionLost) {
                     return Err(err);
                 }
@@ -370,14 +371,18 @@ impl PgSession {
         // Streamed so memory stays bounded by MAX_RESULT_ROWS: rows past the cap are
         // read and discarded (the protocol must be drained to keep the session in sync);
         // a cancel still interrupts the server and surfaces as an error here.
-        let stream = self.client.simple_query_raw(sql).await.map_err(map_err)?;
+        let stream = self
+            .client
+            .simple_query_raw(sql)
+            .await
+            .map_err(|e| self.map_live_err(e))?;
         let mut stream = std::pin::pin!(stream);
         let mut rows: Vec<Vec<CellValue>> = Vec::new();
         let mut names: Vec<String> = Vec::new();
         let mut affected = 0u64;
         let mut truncated = false;
         while let Some(m) = stream.next().await {
-            match m.map_err(map_err)? {
+            match m.map_err(|e| self.map_live_err(e))? {
                 SimpleQueryMessage::Row(_) if rows.len() == MAX_RESULT_ROWS => truncated = true,
                 SimpleQueryMessage::Row(r) => {
                     if names.is_empty() {

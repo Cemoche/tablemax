@@ -15,7 +15,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::meta::TableInfo;
+use super::meta::{ColumnInfo, TableInfo};
 use super::sql::{qualified, quote_ident};
 use super::{Dialect, PageRequest, ResultSet, RowCount, SortDir};
 use crate::error::{AppError, AppResult, ErrorKind};
@@ -470,13 +470,16 @@ impl Builder {
                 format!("{q} {not}BETWEEN {lo} AND {hi}")
             }
             Like | NotLike | Ilike => {
-                let op = match (f.op, self.d) {
-                    (NotLike, _) => "NOT LIKE",
-                    (Ilike, Dialect::Postgres) => "ILIKE",
-                    _ => "LIKE",
-                };
                 let lhs = self.pattern_lhs(&q);
-                format!("{lhs} {op} {}", self.text(&v[0]))
+                let pat = self.text(&v[0]);
+                match (f.op, self.d) {
+                    (NotLike, _) => format!("{lhs} NOT LIKE {pat}"),
+                    (Ilike, Dialect::Postgres) => format!("{lhs} ILIKE {pat}"),
+                    // LIKE under a `_bin` (or binary) collation compares case-sensitively:
+                    // both sides lowered. SQLite's LIKE already folds ASCII case.
+                    (Ilike, Dialect::MySql) => format!("LOWER({lhs}) LIKE LOWER({pat})"),
+                    _ => format!("{lhs} LIKE {pat}"),
+                }
             }
             Contains | NotContains => {
                 let op = if f.op == NotContains {
@@ -502,8 +505,9 @@ impl Builder {
         }
     }
 
-    /// `(CAST(c1 AS text) <op> … OR …)` over the non-binary columns; `NotContains` is
-    /// joined by AND and lets NULL cells through (a NULL contains nothing).
+    /// `(CAST(c1 AS text) <op> … OR …)` over the columns that hold no bytes
+    /// ([`holds_bytes`]); `NotContains` is joined by AND and lets NULL cells through (a NULL
+    /// contains nothing).
     fn any_column_condition(&mut self, info: &TableInfo, f: &Filter) -> AppResult<String> {
         use FilterOp::*;
         if !matches!(f.op, Eq | Contains | NotContains | Like) {
@@ -517,7 +521,7 @@ impl Builder {
         }
         let v = &f.values[0];
         let mut parts = Vec::new();
-        for c in info.columns.iter().filter(|c| !c.binary) {
+        for c in info.columns.iter().filter(|c| !holds_bytes(self.d, c)) {
             let q = quote_ident(self.d, &c.name);
             let lhs = self.as_text(&q);
             parts.push(match f.op {
@@ -546,6 +550,17 @@ impl Builder {
         }
         Ok(format!("({})", parts.join(join)))
     }
+}
+
+/// A binary column, or a PostgreSQL array of `bytea` (its text form is escaped hex, not
+/// text to search). An array of a domain over `bytea` keeps the domain's name in
+/// `base_type` and is not recognised.
+fn holds_bytes(d: Dialect, c: &ColumnInfo) -> bool {
+    c.binary
+        || (d == Dialect::Postgres
+            && c.base_type
+                .strip_suffix("[]")
+                .is_some_and(|elem| elem.trim_end_matches("[]") == "bytea"))
 }
 
 /// How the preview shows `v` compared with a PostgreSQL column of type `base_type`, `lit`
@@ -760,7 +775,9 @@ mod tests {
         // `!` is the escape character: backslashes are plain data.
         assert_eq!(s.params, texts(&["a!_b\\c!!"]));
 
-        // Like keeps the user's pattern as is; Ilike is plain LIKE outside PostgreSQL.
+        // Like keeps the user's pattern as is; Ilike is plain LIKE on SQLite (ASCII case
+        // folding) and LOWER() on both sides on MySQL, where a `_bin` collation's LIKE
+        // compares case-sensitively.
         let req = req_with(vec![
             f("note", FilterOp::Like, &["a%"]),
             f("note", FilterOp::Ilike, &["B_"]),
@@ -773,6 +790,18 @@ mod tests {
             s.sql
         );
         assert_eq!(s.params, texts(&["a%", "B_"]));
+        let s = build_page(Dialect::MySql, &my_info(), &req).unwrap();
+        assert!(
+            s.sql
+                .contains("WHERE `note` LIKE ? AND LOWER(`note`) LIKE LOWER(?) ORDER"),
+            "{}",
+            s.sql
+        );
+        assert_eq!(s.params, texts(&["a%", "B_"]));
+        let shown = where_preview(Dialect::MySql, &my_info(), &req.filters, FilterCombine::And)
+            .unwrap()
+            .display;
+        assert_eq!(shown, "WHERE `note` LIKE 'a%' AND LOWER(`note`) LIKE LOWER('B_')");
         let s = build_page(Dialect::Postgres, &pg_info(), &req).unwrap();
         assert!(
             s.sql.contains(
@@ -900,6 +929,26 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(e.kind, ErrorKind::Invalid);
+
+        // PostgreSQL bytea arrays hold bytes too (their text form is escaped hex): skipped;
+        // other arrays are searched.
+        let arrays = info_with(
+            "public",
+            vec![
+                column("id", "integer"),
+                column("blobs", "bytea[]"),
+                column("tags", "text[]"),
+            ],
+        );
+        let s = build_page(
+            Dialect::Postgres,
+            &arrays,
+            &req_with(vec![any(FilterOp::Contains, "7a")]),
+        )
+        .unwrap();
+        assert!(!s.sql.contains(r#""blobs""#), "{}", s.sql);
+        assert!(s.sql.contains(r#"CAST("tags" AS text) LIKE"#), "{}", s.sql);
+        assert_eq!(s.params.len(), 2);
 
         // Only binary columns: nothing can match.
         let bin = info_with("main", vec![column("pic", "blob")]);

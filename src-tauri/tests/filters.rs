@@ -366,7 +366,8 @@ async fn contains_matches_literal_percent() {
             [2],
             "{d:?}"
         );
-        // Ilike is case-insensitive everywhere (PostgreSQL ILIKE, LIKE elsewhere).
+        // Ilike is case-insensitive everywhere (PostgreSQL ILIKE, LOWER() on both sides of
+        // LIKE on MySQL, LIKE on SQLite).
         assert_eq!(
             fx.ids("item", vec![f("note", FilterOp::Ilike, &["ZZ%"])])
                 .await,
@@ -780,6 +781,95 @@ async fn mysql_filters_work_across_collations() {
         assert_eq!(
             fx.ids("coll", vec![any(FilterOp::Contains, "Ét")]).await,
             [1],
+            "{kind:?}"
+        );
+        // ILIKE ignores case under a `_bin` collation too (LIKE does not there).
+        assert_eq!(
+            fx.ids("coll", vec![f("c", FilterOp::Ilike, &["XY"])]).await,
+            [1, 2],
+            "{kind:?}"
+        );
+        assert_eq!(
+            fx.ids("coll", vec![f("c", FilterOp::Like, &["XY"])]).await,
+            Vec::<i64>::new(),
+            "{kind:?}"
+        );
+        assert_eq!(
+            fx.ids("coll", vec![f("b", FilterOp::Ilike, &["åSA"])]).await,
+            [1],
+            "{kind:?}"
+        );
+    }
+}
+
+/// The any-column filter never searches bytes, also inside a PostgreSQL array (`bytea[]`,
+/// whose text form is escaped hex); other arrays are searched.
+#[tokio::test]
+async fn pg_any_column_skips_bytea_arrays() {
+    for url in pg_urls() {
+        let fx = pg_fixture(&url).await;
+        let t = fx.q("arr");
+        fx.run(&format!(
+            "CREATE TABLE {t} (id int PRIMARY KEY, blobs bytea[], tags text[])"
+        ))
+        .await;
+        fx.run(&format!(
+            "INSERT INTO {t} VALUES (1, ARRAY['\\x7a7a'::bytea], ARRAY['x']), \
+             (2, NULL, ARRAY['7a7a'])"
+        ))
+        .await;
+        assert_eq!(
+            fx.ids("arr", vec![any(FilterOp::Contains, "7a7a")]).await,
+            [2]
+        );
+    }
+}
+
+/// A cancel aimed at a parameterized statement never leaves its bound values or its
+/// prepared statement in the session, even when `KILL QUERY` is sent again and again until
+/// the statement has returned (the manager re-sends a cancel until then).
+#[tokio::test]
+async fn mysql_cancel_never_leaves_bound_values_set() {
+    for (url, kind) in mysql_targets() {
+        let fx = mysql_fixture(&url, kind).await;
+        let info = fx.s.table_info(&fx.obj("item")).await.unwrap();
+        let req = PageRequest {
+            object: fx.obj("item"),
+            limit: 10,
+            offset: 0,
+            sort: None,
+            filters: vec![f("n", FilterOp::Gt, &["0"]), raw("SLEEP(30) = 0")],
+            combine: FilterCombine::And,
+        };
+        let stmt = build_page(fx.d(), &info, &req).unwrap();
+        let s = fx.s.clone();
+        let run = tokio::spawn(async move { s.query(&stmt).await });
+        let canceller = fx.s.canceller();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let res = tokio::time::timeout(Duration::from_secs(10), async {
+            while !run.is_finished() {
+                let _ = canceller.cancel().await;
+                // Yields to the query (a cancel with nothing running returns at once).
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            run.await.unwrap()
+        })
+        .await
+        .expect("cancel timed out");
+        assert_eq!(res.unwrap_err().kind, ErrorKind::Cancelled, "{kind:?}");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let left =
+            fx.s.execute("SELECT @__tablemax_sql, @__tablemax_p1")
+                .await
+                .unwrap()
+                .result
+                .unwrap();
+        assert_eq!(left.rows[0], [CellValue::Null, CellValue::Null], "{kind:?}");
+        let gone = fx.s.execute("EXECUTE __tablemax_q").await.unwrap_err();
+        assert_eq!(gone.kind, ErrorKind::Query, "{kind:?}: {}", gone.message);
+        assert_eq!(
+            fx.ids("item", vec![f("id", FilterOp::Eq, &["3"])]).await,
+            [3],
             "{kind:?}"
         );
     }
