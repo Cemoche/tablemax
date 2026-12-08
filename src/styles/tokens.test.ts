@@ -232,6 +232,15 @@ test("tab text is readable on the capsules in both themes (ruling R3: surfaces u
   expect(values(LIGHT)["--tab-sel"]).toBe("#FFFFFF");
 });
 
+test("split view (#266): the unfocused pane's outlined capsule (an --text-2 ring on the tab bar's --win) reads 4.5:1 in every theme block", () => {
+  // The ring is the only cue that a pane is not the focused one (its active capsule is not
+  // filled): held to the text bar, above the 3:1 of a non-text cue.
+  for (const selector of [LIGHT, DARK_MEDIA, DARK_FORCED]) {
+    const v = { ...values(LIGHT), ...values(selector) };
+    expect(contrastRatio(v["--text-2"], v["--win"]), `${selector} text-2 on win`).toBeGreaterThanOrEqual(4.5);
+  }
+});
+
 test("an applied filter row's tint keeps its text readable in both themes (ruling R3: the text, not the surface)", () => {
   for (const selector of [LIGHT, DARK_MEDIA, DARK_FORCED]) {
     const v = values(selector);

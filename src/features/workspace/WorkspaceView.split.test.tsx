@@ -1,5 +1,5 @@
 import { EditorView } from "@codemirror/view";
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useRef, useState } from "react";
 import { beforeEach, expect, onTestFinished, test, vi } from "vitest";
@@ -10,6 +10,7 @@ import { useCatalog } from "../../stores/catalog";
 import { useChrome } from "../../stores/chrome";
 import { usePendingChanges } from "../../stores/pendingChanges";
 import { useQueryRuns } from "../../stores/queryRuns";
+import { restoreSession, snapshot } from "../../stores/session";
 import { DEFAULT_SETTINGS, useSettings } from "../../stores/settings";
 import { type Tab, type Workspace, useWorkspaces } from "../../stores/workspaces";
 import { tableInfo } from "../../test/tableInfo";
@@ -20,6 +21,7 @@ import { AppToolbar } from "../chrome/AppToolbar";
 import type { DataGridProps } from "../grid/DataGrid";
 import { CommandPalette } from "../palette/CommandPalette";
 import { restoreFocusOnClose } from "../sidebar/ContextMenu";
+import { CloseConfirm } from "./CloseConfirm";
 import { restoreFocus } from "./focusActiveTab";
 import { tabPanelDomId } from "./tabDom";
 import { TabContent, WorkspaceView } from "./WorkspaceView";
@@ -666,4 +668,121 @@ test("a disconnected split workspace shows one Reconnect, in the first pane", as
   const reconnect = screen.getAllByRole("button", { name: strings.session.reconnect });
   expect(reconnect).toHaveLength(1);
   expect(left()).toContainElement(reconnect[0]);
+});
+
+// ---- Re-review of #407. ----
+
+/** Users and Query 1 on the left, orders on the right, focused; the history went q1 → t1 → t2. */
+const rightFocused = () =>
+  ws({
+    activeTabId: "t2",
+    mru: ["t2", "t1", "q1"],
+    split: { direction: "right", ratio: 0.5, focused: 1, otherActiveTabId: "t1" },
+    nav: { entries: [{ tabId: "q1" }, { tabId: "t1", object: users }, { tabId: "t2", object: orders }], index: 2 },
+  });
+const focusInside = (pane: HTMLElement) => expect(pane).toContainElement(document.activeElement as HTMLElement);
+
+test("macOS: a press on the other pane's Back that moves no focus focuses that pane first, and Back acts from it", async () => {
+  setup(rightFocused());
+  await gridsReady();
+  act(() => panelOf(right()).focus());
+  // fireEvent moves no focus: a button pressed in WebKit on macOS takes none.
+  const back = within(left()).getByRole("button", { name: strings.workspace.back });
+  fireEvent.mouseDown(back);
+  expect(current().split?.focused).toBe(0);
+  focusInside(left());
+  fireEvent.click(back);
+  // From the left pane, whose users tab is shown, Back goes to the step before it.
+  expect(current().split?.focused).toBe(0);
+  expect(current().activeTabId).toBe("q1");
+  focusInside(left());
+  // A click alone (no press first) on the left pane's Forward, the right pane focused: the
+  // bar's own pane still takes the focus before it acts.
+  act(() => useWorkspaces.getState().focusPane("w1", 1));
+  await waitFor(() => focusInside(right()));
+  fireEvent.click(within(left()).getByRole("button", { name: strings.workspace.forward }));
+  expect(current().split?.focused).toBe(0);
+  expect(current().activeTabId).toBe("t1");
+  await waitFor(() => focusInside(left()));
+});
+
+test("macOS: a press on a grid button of the other pane that moves no focus acts there, and Ctrl+S then commits that pane's table", async () => {
+  const user = userEvent.setup();
+  setup(rightFocused());
+  await gridsReady();
+  act(() => panelOf(right()).focus());
+  act(() => usePendingChanges.getState().addInsert("t2", orders));
+  const add = within(left()).getByRole("button", { name: strings.grid.addRow });
+  fireEvent.mouseDown(add);
+  fireEvent.click(add);
+  expect(current().split?.focused).toBe(0);
+  focusInside(left());
+  expect(usePendingChanges.getState().count("t1")).toBe(1);
+  expect(usePendingChanges.getState().count("t2")).toBe(1);
+  await user.keyboard("{Control>}s{/Control}");
+  await waitFor(() => expect(usePendingChanges.getState().count("t1")).toBe(0));
+  expect(ipc.changesApply).toHaveBeenCalledTimes(1);
+  expect(ipc.changesApply).toHaveBeenCalledWith("w1", users, expect.anything(), false);
+  expect(usePendingChanges.getState().count("t2")).toBe(1);
+});
+
+test("the Discard and close questions name the table (two panes, two tables with pending changes)", async () => {
+  const user = userEvent.setup();
+  useWorkspaces.setState({ workspaces: [ws()], activeWorkspaceId: "w1", closeRequest: null });
+  function Toolbar() {
+    const w = useWorkspaces((st) => st.workspaces[0]);
+    return <AppToolbar workspace={w} onEditConnection={vi.fn()} />;
+  }
+  render(
+    <>
+      <Toolbar />
+      <Live />
+      <CloseConfirm />
+    </>,
+  );
+  await gridsReady();
+  act(() => {
+    usePendingChanges.getState().addInsert("t1", users);
+    usePendingChanges.getState().addInsert("t2", orders);
+    usePendingChanges.getState().addInsert("t2", orders);
+  });
+  act(() => panelOf(left()).focus());
+  await user.keyboard("{Control>}{Shift>}{Backspace}{/Shift}{/Control}");
+  const ask = screen.getByRole("dialog", { name: strings.grid.discardTitle });
+  expect(ask).toHaveTextContent(strings.grid.discardConfirm(1, "public.users"));
+  await user.click(within(ask).getByRole("button", { name: strings.grid.discardCancel }));
+  // Closing the right pane's table asks about that one.
+  await user.keyboard("[F6]");
+  await user.keyboard("{Control>}w{/Control}");
+  const close = await screen.findByRole("dialog", { name: strings.grid.discardTitle });
+  expect(close).toHaveTextContent(strings.grid.discardConfirm(2, "public.orders"));
+  expect(strings.grid.discardConfirm(2, "public.orders")).toBe("Discard 2 pending changes to public.orders?");
+});
+
+test("a split restored from the session (#404) obeys the focus rule on first paint", async () => {
+  const saved = ws({
+    tabs: [Q1, T1, Q2],
+    activeTabId: "q2",
+    mru: ["q2", "q1", "t1"],
+    split: { direction: "right", ratio: 0.4, focused: 1, otherActiveTabId: "q1" },
+  });
+  vi.mocked(ipc.sessionLoad).mockResolvedValue(JSON.stringify(snapshot({ workspaces: [saved], activeWorkspaceId: "w1" })));
+  // The saved connection the workspace comes back for.
+  useConnections.setState({
+    items: [{ id: "c1", name: "PG", color: "swatch-1", envTag: "local", kind: "postgres" } as ConnectionConfig],
+  });
+  useWorkspaces.setState({ workspaces: [], activeWorkspaceId: null, closeRequest: null });
+  await restoreSession();
+  const restored = current();
+  expect(restored.split).toMatchObject({ direction: "right", ratio: 0.4, focused: 1 });
+  // Connected (as the connect flow leaves it): the first paint shows both panes' SQL tabs.
+  act(() => useWorkspaces.setState({ workspaces: [{ ...restored, status: "connected" }], activeWorkspaceId: restored.id }));
+  render(<Live />);
+  await waitFor(() => expect(editors()).toHaveLength(2));
+  await waitFor(() => focusInside(right()));
+  expect(current().split?.focused).toBe(1);
+  // The left pane's editor did not take the idle focus (both panes mount at once).
+  const leftEditor = editors().find((v) => left().contains(v.dom));
+  expect(leftEditor?.hasFocus).toBe(false);
+  expect(within(right()).getByRole("tabpanel", { name: "Query 2" })).toBeInTheDocument();
 });
