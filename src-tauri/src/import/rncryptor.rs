@@ -13,7 +13,7 @@ use sha2::Sha256;
 use crate::error::{AppError, AppResult, ErrorKind};
 
 const VERSION: u8 = 3;
-/// Options bit 0: keys derived from a password (else raw keys, no salts).
+/// Options byte of password-based data: bit 0 set, nothing else (v3 defines no other bit).
 const PASSWORD_BASED: u8 = 0x01;
 const PBKDF2_ROUNDS: u32 = 10_000;
 /// version + options + encryption salt + HMAC salt + IV.
@@ -43,7 +43,7 @@ fn mac(password: &str, hmac_salt: &[u8], signed: &[u8]) -> Hmac<Sha256> {
 pub fn decrypt(data: &[u8], password: &str) -> AppResult<Vec<u8>> {
     if data.len() < HEADER_LEN + BLOCK_LEN + HMAC_LEN
         || data[0] != VERSION
-        || data[1] & PASSWORD_BASED == 0
+        || data[1] != PASSWORD_BASED
     {
         return Err(rejected());
     }
@@ -225,6 +225,20 @@ mod tests {
         let mut ct = hex(VECTORS[1].ciphertext);
         ct[1] = 0;
         assert_rejected(decrypt(&ct, VECTORS[1].password));
+    }
+
+    #[test]
+    fn options_other_than_exactly_password_based_are_rejected() {
+        // Valid data whose options byte is 0x03 (bit 0 set plus another bit), re-signed so
+        // that only the options check can refuse it.
+        let plain = b"[]";
+        let mut data = encrypt(plain, "pw", ([7; 8], [9; 8]), [3; 16]);
+        assert_eq!(decrypt(&data, "pw").unwrap(), plain);
+        data[1] = 0x03;
+        let at = data.len() - HMAC_LEN;
+        let tag = mac("pw", &data[10..18], &data[..at]).finalize().into_bytes();
+        data[at..].copy_from_slice(&tag);
+        assert_rejected(decrypt(&data, "pw"));
     }
 
     #[test]
