@@ -95,13 +95,18 @@ pub fn classify(dialect: Dialect, sql: &str) -> StatementClass {
 /// `/* */`, MySQL `#`, executable comments `/*! */` / `/*M! */` and optimizer hints); no `,`
 /// outside parentheses; something to read. `Err` is the reason, from the server's default
 /// reading when it fails there, else a hint about backslashes (the only thing the other
-/// readings change once comments are refused).
+/// readings change once comments are refused). Fails closed, like [`classify`]: a dialect
+/// with no reading (SQL Server for now) has no expression.
 pub(crate) fn single_expression(dialect: Dialect, text: &str) -> Result<(), &'static str> {
+    let readings = lexings(dialect);
+    if readings.is_empty() {
+        return Err("cannot be read in this SQL dialect yet");
+    }
     if text.contains('\0') {
         return Err("contains a NUL character");
     }
     let chars: Vec<char> = text.chars().collect();
-    for (n, &lexing) in lexings(dialect).iter().enumerate() {
+    for (n, &lexing) in readings.iter().enumerate() {
         if let Err(reason) = one_expression(&chars, lexing) {
             return Err(if n == 0 {
                 reason
@@ -1046,6 +1051,14 @@ mod tests {
             for &d in *dialects {
                 assert_eq!(single_expression(d, text), Err(*why), "{d:?}: {text:?}");
             }
+        }
+        // No T-SQL reading yet: nothing is an expression there.
+        for text in ["0", "int", "'a'"] {
+            assert_eq!(
+                single_expression(Dialect::SqlServer, text),
+                Err("cannot be read in this SQL dialect yet"),
+                "{text:?}"
+            );
         }
         // Not comments: MySQL `--` needs a space after it; `#` is an operator elsewhere.
         assert_eq!(single_expression(Dialect::MySql, "0 --1"), Ok(()));

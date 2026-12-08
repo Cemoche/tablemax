@@ -102,6 +102,11 @@ mod tests {
         assert!(check_default(Dialect::MySql, r"'a\'b'").is_err());
         // SQLite: a backslash is a plain character.
         assert_eq!(message(check_default(Dialect::Sqlite, r"'a\'")), Ok(()));
+        // A dialect the lexer cannot read yet accepts nothing.
+        assert_eq!(
+            message(check_type(Dialect::SqlServer, "int")),
+            Err("type: cannot be read in this SQL dialect yet".into())
+        );
     }
 
     #[test]
