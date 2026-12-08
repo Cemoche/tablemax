@@ -788,17 +788,16 @@ export const strings = {
       NumpadSubtract: "Num −",
     } as Record<string, string>,
     keySeparator: "+",
-    changeShortcut: "Change",
     resetShortcut: "Reset",
-    changeShortcutFor: (label: string) => `Change shortcut: ${label}`,
+    /** The button of one combination of an action (#156): `keys` is the combination it shows. */
+    changeShortcutFor: (label: string, keys: string) => `Change shortcut: ${label} (${keys})`,
+    changeShortcutHint: "Change this combination",
     resetShortcutFor: (label: string) => `Reset shortcut: ${label}`,
     recording: "Press a combination…",
     shortcutInvalid: "That combination cannot be used as a shortcut",
     shortcutConflict: (label: string) => `Already used by ${label}`,
     /** A saved custom binding that another action now uses too (a newer default, #90). */
     shortcutCollision: (label: string) => `Also used by ${label}. Change this shortcut or reset it.`,
-    /** Between the combinations of one action (its default and alternates). */
-    shortcutListSeparator: ", ",
     about: "About",
     version: "Version",
     versionUnknown: "…",

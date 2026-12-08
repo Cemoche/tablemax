@@ -393,7 +393,7 @@ export interface Settings {
   exactCountThreshold: number;
   autoLimitDefault: boolean;
   autoLimitValue: number;
-  /** Action id to shortcut; empty = defaults. */
+  /** Action id to its combinations (one spec, or several separated by spaces, #156); empty = defaults. */
   keymap: Record<string, string>;
   /** Native zoom of the whole interface, 0.9–1.3 in steps of 0.05 (1 = 100 %). */
   interfaceScale: number;

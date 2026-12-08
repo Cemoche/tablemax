@@ -441,7 +441,12 @@ test("Tab cycles inside the dialog", async () => {
   }
 });
 
-const changeButton = (label: string) => screen.getByRole("button", { name: strings.settings.changeShortcutFor(label) });
+/** The button of combination `i` of a row (0: its main one, then its alternates, #156). */
+const changeButton = (label: string, i = 0) => {
+  // The names of the row's buttons start with this ("…: <label> (" then the keys).
+  const prefix = strings.settings.changeShortcutFor(label, "").slice(0, -1);
+  return screen.getAllByRole("button", { name: (name) => name.startsWith(prefix) })[i];
+};
 const queryReset = (label: string) => screen.queryByRole("button", { name: strings.settings.resetShortcutFor(label) });
 const paletteLabel = strings.keymap["palette.all"];
 
@@ -516,6 +521,9 @@ test("a combination used by another action is refused with its label and saves n
   await userEvent.keyboard("{Control>}k{/Control}");
   expect(screen.getByText(strings.settings.shortcutConflict(strings.keymap["database.open"]))).toBeInTheDocument();
   expect(ipc.settingsSet).not.toHaveBeenCalled();
+  // Still recording (the button shows the prompt): its name keeps the combination it holds.
+  expect(changeButton(paletteLabel)).toHaveAccessibleName(strings.settings.changeShortcutFor(paletteLabel, "Ctrl+P"));
+  await userEvent.keyboard("{Escape}");
   expect(shortcutOf(paletteLabel)).toBe("Ctrl+P");
 });
 
@@ -530,8 +538,8 @@ test("results_grid_keys_vs_query_tab (#141): a grid key the SQL results grid rea
   await userEvent.click(changeButton(details));
   await userEvent.keyboard("{Control>}s{/Control}");
   expect(screen.getByText(strings.settings.shortcutConflict(save))).toBeInTheDocument();
-  expect(shortcutOf(details)).toBe("Ctrl+Space");
   await userEvent.keyboard("{Escape}");
+  expect(shortcutOf(details)).toBe("Ctrl+Space");
   // Copy cells likewise.
   await userEvent.click(changeButton(strings.keymap["grid.copyCells"]));
   await userEvent.keyboard("{Control>}s{/Control}");
@@ -541,7 +549,7 @@ test("results_grid_keys_vs_query_tab (#141): a grid key the SQL results grid rea
   await userEvent.click(changeButton(save));
   await userEvent.keyboard("{Control>} {/Control}");
   expect(screen.getByText(strings.settings.shortcutConflict(details))).toBeInTheDocument();
-  expect(shortcutOf(save)).toBe("Ctrl+S");
+  expect(changeButton(save)).toHaveAccessibleName(strings.settings.changeShortcutFor(save, "Ctrl+S"));
   expect(ipc.settingsSet).not.toHaveBeenCalled();
   // A grid key of table tabs only (Duplicate rows, Ctrl+D) is still free for Save query.
   await userEvent.keyboard("{Control>}d{/Control}");
@@ -698,7 +706,11 @@ test("recording the default combination in another spelling stores no override (
 });
 
 test("an override spelled differently from the default is removed when its default is recorded", async () => {
-  useSettings.setState({ settings: { ...DEFAULT_SETTINGS, keymap: { "tab.next": "Mod+Tab" } }, confirmed: DEFAULT_SETTINGS });
+  // The whole list, spelled otherwise: Mod+Tab is Ctrl+Tab off macOS.
+  useSettings.setState({
+    settings: { ...DEFAULT_SETTINGS, keymap: { "tab.next": "Mod+Tab Mod+] Mod+PageDown" } },
+    confirmed: DEFAULT_SETTINGS,
+  });
   await setupKeymap();
   expect(queryReset(strings.keymap["tab.next"])).toBeNull();
 });
@@ -715,6 +727,50 @@ test("on macOS Meta records as Mod and Ctrl stays Ctrl", async () => {
     ...DEFAULT_SETTINGS,
     keymap: { "palette.all": "Mod+Shift+Y", "tab.close": "Ctrl+J" },
   });
+});
+
+test("single_alternate_rebind: one combination of a row is recorded on its own, the others kept (#156)", async () => {
+  await setupKeymap();
+  const label = strings.keymap["tab.next"];
+  // Each combination is its own button, named with the keys it shows.
+  expect(changeButton(label, 1)).toHaveAccessibleName(strings.settings.changeShortcutFor(label, "Ctrl+]"));
+  await userEvent.click(changeButton(label, 1));
+  expect(changeButton(label, 1)).toHaveTextContent(strings.settings.recording);
+  await userEvent.keyboard("{Control>}j{/Control}");
+  expect(ipc.settingsSet).toHaveBeenLastCalledWith({ ...DEFAULT_SETTINGS, keymap: { "tab.next": "Ctrl+Tab Mod+J Mod+PageDown" } });
+  expect(shortcutsOf(label)).toEqual(["Ctrl+Tab", "Ctrl+J", "Ctrl+PageDown"]);
+  // Then the main one: the edited alternate stays.
+  await userEvent.click(changeButton(label, 0));
+  await userEvent.keyboard("{Alt>}n{/Alt}");
+  expect(ipc.settingsSet).toHaveBeenLastCalledWith({ ...DEFAULT_SETTINGS, keymap: { "tab.next": "Alt+N Mod+J Mod+PageDown" } });
+  expect(shortcutsOf(label)).toEqual(["Alt+N", "Ctrl+J", "Ctrl+PageDown"]);
+  // Reset brings every default back.
+  await userEvent.click(queryReset(label) as HTMLElement);
+  expect(ipc.settingsSet).toHaveBeenLastCalledWith({ ...DEFAULT_SETTINGS, keymap: {} });
+  expect(shortcutsOf(label)).toEqual(["Ctrl+Tab", "Ctrl+]", "Ctrl+PageDown"]);
+});
+
+test("single_alternate_rebind: a combination the action already has is refused (#156)", async () => {
+  await setupKeymap();
+  const label = strings.keymap["editor.format"];
+  await userEvent.click(changeButton(label, 1));
+  await userEvent.keyboard("{Control>}i{/Control}");
+  expect(screen.getByRole("alert")).toHaveTextContent(strings.settings.shortcutConflict(label));
+  expect(ipc.settingsSet).not.toHaveBeenCalled();
+});
+
+test("single_alternate_rebind: recording an alternate's own default back removes the entry (#156)", async () => {
+  useSettings.setState({
+    settings: { ...DEFAULT_SETTINGS, keymap: { "editor.format": "Mod+I Mod+Shift+G" } },
+    confirmed: DEFAULT_SETTINGS,
+  });
+  await setupKeymap();
+  const label = strings.keymap["editor.format"];
+  expect(queryReset(label)).not.toBeNull();
+  await userEvent.click(changeButton(label, 1));
+  await userEvent.keyboard("{Control>}{Shift>}f{/Shift}{/Control}");
+  expect(ipc.settingsSet).toHaveBeenLastCalledWith({ ...DEFAULT_SETTINGS, keymap: {} });
+  expect(queryReset(label)).toBeNull();
 });
 
 function Probe({ onFire }: { onFire: () => void }) {

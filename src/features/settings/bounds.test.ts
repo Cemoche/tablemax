@@ -52,6 +52,17 @@ test("cleanKeymap keeps known ids with valid specs only (mirrors Settings::clamp
   ).toEqual({ "editor.run": "Mod+Shift+R" });
 });
 
+test("cleanKeymap keeps an entry listing several combinations, all valid, at most KEYMAP_COMBOS_MAX (#156)", () => {
+  expect(
+    cleanKeymap({
+      "tab.next": "Ctrl+Tab Mod+J Mod+PageDown",
+      "tab.previous": "Ctrl+Shift+Tab Mod-K",
+      "editor.format": "Mod+I  Mod+Shift+F",
+      "font.increase": "F1 F2 F3 F4 F5",
+    }),
+  ).toEqual({ "tab.next": "Ctrl+Tab Mod+J Mod+PageDown" });
+});
+
 test("cleanKeymap gives an empty keymap for anything but an object", () => {
   for (const bad of [null, undefined, "Mod+K", 3, ["editor.run"]]) {
     expect(cleanKeymap(bad), String(bad)).toEqual({});

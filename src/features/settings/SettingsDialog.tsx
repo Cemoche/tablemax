@@ -6,14 +6,16 @@ import {
   type ShortcutScope,
   conflictAnywhere,
   conflictFor,
-  defaultShortcut,
-  effectiveShortcut,
+  defaultShortcuts,
   effectiveShortcuts,
   isValidShortcut,
   sameCombination,
+  sameCombinations,
   useEffectiveShortcut,
+  withCombination,
 } from "../../lib/keymap";
 import { strings } from "../../lib/strings";
+import { tip } from "../../lib/tooltip";
 import { useRestoreFocus } from "../../lib/useRestoreFocus";
 import type { Settings, ThemeSetting } from "../../lib/types";
 import { useSettings } from "../../stores/settings";
@@ -213,21 +215,28 @@ function specFromEvent(e: KeyboardEvent, mac: boolean): string {
   return [...mods, key].join("+");
 }
 
+/**
+ * One action of the Keymap section: each of its combinations (the main one, then its
+ * alternates) is a button that records a new one in its place, the others kept (#156); Reset
+ * brings every default back.
+ */
 function KeyboardRow({ id, label }: { id: KeymapActionId; label: string }) {
   const keymap = useSettings((s) => s.settings.keymap);
   const update = useSettings((s) => s.update);
-  const [recording, setRecording] = useState(false);
+  /** The combination being recorded (its index in the row), or null. */
+  const [recording, setRecording] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
   const keymapRef = useRef(keymap);
   keymapRef.current = keymap;
-  const overridden = Object.prototype.hasOwnProperty.call(keymap, id) && !sameCombination(effectiveShortcut(id, keymap), defaultShortcut(id));
+  const combos = effectiveShortcuts(id, keymap);
+  const overridden = Object.prototype.hasOwnProperty.call(keymap, id) && !sameCombinations(combos, defaultShortcuts(id));
   // A saved binding another action now uses as well (a default added later, #90): flagged,
   // never rewritten behind the user's back.
-  const collision = overridden ? conflictFor(id, effectiveShortcut(id, keymap), keymap) : null;
-  const combos = effectiveShortcuts(id, keymap);
+  const collision = overridden ? (combos.map((spec) => conflictFor(id, spec, keymap)).find((o) => o !== null) ?? null) : null;
 
   useEffect(() => {
-    if (!recording) return;
+    if (recording === null) return;
+    const at = recording;
     // Installed before this listener: a press is named with the layout script it shows (#131).
     installLayoutTracker();
     // Capture phase on the document: nothing else (the dialog's Escape, global shortcuts) sees the key.
@@ -235,7 +244,7 @@ function KeyboardRow({ id, label }: { id: KeymapActionId; label: string }) {
       if (MODIFIER_CODES.test(e.code) || e.key === "Dead" || e.key === "Process") return;
       const bare = !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey;
       if (e.code === "Tab" && bare) {
-        setRecording(false); // focus navigation: let the browser move on
+        setRecording(null); // focus navigation: let the browser move on
         return;
       }
       e.preventDefault();
@@ -243,7 +252,7 @@ function KeyboardRow({ id, label }: { id: KeymapActionId; label: string }) {
       e.stopImmediatePropagation();
       if (e.repeat) return;
       if (e.code === "Escape" && bare) {
-        setRecording(false);
+        setRecording(null);
         setError(null);
         return;
       }
@@ -258,13 +267,16 @@ function KeyboardRow({ id, label }: { id: KeymapActionId; label: string }) {
         setError(S.shortcutConflict(strings.keymap[other]));
         return;
       }
-      setRecording(false);
+      // Another combination of this action, on either platform.
+      const list = effectiveShortcuts(id, current);
+      if ([isMac(), !isMac()].some((mac) => list.some((s, i) => i !== at && sameCombination(s, spec, mac)))) {
+        setError(S.shortcutConflict(strings.keymap[id]));
+        return;
+      }
+      setRecording(null);
       setError(null);
-      if (sameCombination(spec, effectiveShortcut(id, current))) return;
-      const next = { ...current };
-      if (sameCombination(spec, defaultShortcut(id))) delete next[id];
-      else next[id] = spec;
-      void update({ keymap: next });
+      if (sameCombination(spec, list[at])) return;
+      void update({ keymap: withCombination(current, id, at, spec) });
     };
     document.addEventListener("keydown", onKey, true);
     return () => document.removeEventListener("keydown", onKey, true);
@@ -292,29 +304,28 @@ function KeyboardRow({ id, label }: { id: KeymapActionId; label: string }) {
       <div className="flex items-center justify-between gap-4">
         <span className="min-w-0">{label}</span>
         <span className="flex items-center gap-2">
-          <span className="flex flex-wrap justify-end gap-x-1 text-text-2">
+          <span className="flex flex-wrap justify-end gap-1">
             {combos.map((spec, i) => (
-              <span key={spec}>
-                <kbd className="font-mono">{formatShortcut(spec)}</kbd>
-                {i < combos.length - 1 && S.shortcutListSeparator}
-              </span>
+              <button
+                // One button per position: the main combination, then each alternate.
+                key={i}
+                type="button"
+                aria-label={S.changeShortcutFor(label, formatShortcut(spec))}
+                {...tip(S.changeShortcutHint)}
+                className={smallButton}
+                onClick={() => {
+                  setError(null);
+                  setRecording(i);
+                }}
+                onBlur={() => {
+                  setRecording(null);
+                  setError(null);
+                }}
+              >
+                {recording === i ? S.recording : <kbd className="font-mono">{formatShortcut(spec)}</kbd>}
+              </button>
             ))}
           </span>
-          <button
-            type="button"
-            aria-label={S.changeShortcutFor(label)}
-            className={smallButton}
-            onClick={() => {
-              setError(null);
-              setRecording(true);
-            }}
-            onBlur={() => {
-              setRecording(false);
-              setError(null);
-            }}
-          >
-            {recording ? S.recording : S.changeShortcut}
-          </button>
           {overridden && (
             <button
               type="button"
