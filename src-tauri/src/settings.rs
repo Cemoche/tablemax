@@ -2,8 +2,10 @@
 //! and owner-only (`private_fs`). Out-of-range values are clamped to their bounds; a
 //! field that does not read gives that field's default (a number that does not fit its
 //! type is clamped too), the others are kept; an unreadable file gives defaults and is
-//! never rewritten by `load`. A save keeps the keys this version does not know, and keeps
-//! a file `load` cannot read aside (`settings.json.invalid`) rather than losing it. An
+//! never rewritten by `load`. The file is read through one handle, never through a link,
+//! at most `SETTINGS_FILE_MAX` bytes (`read_current`). A save keeps the keys this version
+//! does not know, keeps a file `load` cannot parse aside (`settings.json.invalid`) rather
+//! than losing it, and refuses to replace a file it cannot read at all. An
 //! editor font family outside the safe grammar
 //! (`is_valid_font_family`) is reset to "" (the default font) by `clamped`, on load and on
 //! save alike, without touching the other fields. Keymap entries with an unknown action id
@@ -11,18 +13,27 @@
 //! are dropped one by one; a malformed keymap never makes the load fail.
 
 use std::collections::BTreeMap;
-use std::io::Write;
+use std::fs::File;
+use std::io::{self, Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::error::{AppError, AppResult, ErrorKind};
 use crate::private_fs;
 
+/// Written in every save, informational only: every version checks every field on load and
+/// never trusts a value because of `version`. A save writes this number even over a file
+/// a newer version wrote (keeping that file's keys it does not know), so a newer version
+/// must not rely on `version` either.
 pub const SETTINGS_VERSION: u32 = 1;
+/// Largest settings file read (1 MiB; the real one holds a few kilobytes). A larger one
+/// counts as unreadable: `load` gives the defaults, `save` keeps it aside once and writes a
+/// small one, so neither a load (one per `table_count`) nor a save ever copies a huge file.
+pub const SETTINGS_FILE_MAX: u64 = 1 << 20;
 pub const EDITOR_FONT_SIZE: (u32, u32) = (10, 24);
 /// Font size of the data (grid, sidebar tree), same bounds as the editor's.
 pub const DATA_FONT_SIZE: (u32, u32) = (10, 24);
@@ -333,11 +344,68 @@ pub fn clamp_interface_scale(scale: f32) -> f32 {
 /// Reads the settings file. A missing, unreadable or invalid file gives the defaults and
 /// is left untouched; a field that does not read falls back alone (`parse`).
 pub fn load(path: &Path) -> Settings {
-    std::fs::read(path)
-        .ok()
-        .and_then(|bytes| parse(&bytes))
-        .map(Settings::clamped)
-        .unwrap_or_default()
+    match read_current(path) {
+        Ok(Current::Bytes(bytes)) => parse(&bytes).map(Settings::clamped).unwrap_or_default(),
+        _ => Settings::default(),
+    }
+}
+
+/// What `read_current` finds at the settings path.
+enum Current {
+    /// Nothing, or a symbolic link: never read through, replaced by a save.
+    Missing,
+    /// A regular file of at most `SETTINGS_FILE_MAX` bytes.
+    Bytes(Vec<u8>),
+    /// A larger regular file: its first `SETTINGS_FILE_MAX` + 1 bytes, and the handle to
+    /// read the rest.
+    TooLarge(Vec<u8>, File),
+}
+
+/// Reads the settings file through one handle: opened without following a link (Unix),
+/// checked to be a regular file on that handle, at most `SETTINGS_FILE_MAX` + 1 bytes
+/// read. Any error but "missing" (no permission, not a regular file) comes back, so that
+/// `save` never replaces a file it could not read.
+fn read_current(path: &Path) -> io::Result<Current> {
+    let mut file = match open_no_follow(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Current::Missing),
+        // A link is refused by the open (ELOOP, or EMLINK on some BSDs): never read.
+        Err(_) if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) => {
+            return Ok(Current::Missing);
+        }
+        Err(e) => return Err(e),
+    };
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"));
+    }
+    let mut head = Vec::new();
+    (&mut file).take(SETTINGS_FILE_MAX + 1).read_to_end(&mut head)?;
+    Ok(if head.len() as u64 > SETTINGS_FILE_MAX {
+        Current::TooLarge(head, file)
+    } else {
+        Current::Bytes(head)
+    })
+}
+
+/// Opens `path` for reading, refusing a symbolic link at the last component; non-blocking,
+/// so a FIFO put there opens at once (and is then refused as not a regular file).
+#[cfg(unix)]
+fn open_no_follow(path: &Path) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+}
+
+/// No `O_NOFOLLOW` here: the link is checked before the open (a swap in between is not
+/// covered; Windows keeps the user profile private anyway).
+#[cfg(not(unix))]
+fn open_no_follow(path: &Path) -> io::Result<File> {
+    if std::fs::symlink_metadata(path)?.file_type().is_symlink() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "a symbolic link"));
+    }
+    File::open(path)
 }
 
 /// The settings in `bytes`, field by field when the whole object does not read, so that
@@ -346,7 +414,6 @@ pub fn load(path: &Path) -> Settings {
 /// fits in one), then clamped like any value; any other field that does not read gives
 /// its default. Not a JSON object: `None`. A leading byte order mark is skipped.
 fn parse(bytes: &[u8]) -> Option<Settings> {
-    use serde_json::Map;
     let value: Value = serde_json::from_slice(without_bom(bytes)).ok()?;
     if let Ok(settings) = Settings::deserialize(&value) {
         return Some(settings);
@@ -412,47 +479,61 @@ pub fn remove_stale_temp_files(dir: &Path) -> usize {
 }
 
 /// Writes the clamped settings atomically and owner-only (`write_atomically`). The file
-/// there now, when it is a regular file (never read through a link), is not lost (#53):
-/// its keys this version does not know (a newer version's settings) are kept, and a file
-/// `load` cannot read is first kept aside as `settings.json.invalid` (the save fails if it
-/// cannot be). A missing directory is created owner-only.
+/// there now is not lost (#53): its keys this version does not know (a newer version's
+/// settings) are kept; one `load` cannot parse, or larger than `SETTINGS_FILE_MAX`, is first
+/// kept aside as `settings.json.invalid` (the save fails if it cannot be); and one that
+/// cannot be read at all (no permission, not a regular file) fails the save and is left as
+/// it is. A link there is replaced, never read. A missing directory is created owner-only.
 pub fn save(path: &Path, settings: &Settings) -> AppResult<()> {
-    let io = |e: std::io::Error| AppError::new(ErrorKind::Io, e.to_string());
+    let io = |e: io::Error| AppError::new(ErrorKind::Io, e.to_string());
     let json_error = |e: serde_json::Error| AppError::new(ErrorKind::Io, e.to_string());
-    let value = serde_json::to_value(settings.clone().clamped()).map_err(json_error)?;
-    let Value::Object(mut fields) = value else {
-        return Err(AppError::new(ErrorKind::Io, "settings are not a JSON object"));
-    };
+    // Through the JSON text, not `to_value`: an f32 stays short there (1.1, not
+    // 1.100000023841858).
+    let text = serde_json::to_vec(&settings.clone().clamped()).map_err(json_error)?;
+    let mut fields: Map<String, Value> = serde_json::from_slice(&text).map_err(json_error)?;
     let dir = path
         .parent()
         .ok_or_else(|| AppError::new(ErrorKind::Io, "settings path has no parent directory"))?;
     private_fs::create_private_dir_all(dir).map_err(io)?;
-    // Never read through a link: what it points at stays out of our files.
-    let current = match std::fs::symlink_metadata(path) {
-        Ok(m) if m.is_file() => std::fs::read(path).ok(),
-        _ => None,
-    };
-    if let Some(current) = current {
-        match serde_json::from_slice::<Value>(without_bom(&current)) {
+    let current = read_current(path).map_err(|e| {
+        AppError::new(
+            ErrorKind::Io,
+            format!("{}: could not be read, left as it is: {e}", path.display()),
+        )
+    })?;
+    let aside = path.with_extension("json.invalid");
+    match current {
+        Current::Missing => {}
+        Current::Bytes(bytes) => match serde_json::from_slice::<Value>(without_bom(&bytes)) {
             Ok(Value::Object(saved)) => {
                 for (key, value) in saved {
                     fields.entry(key).or_insert(value);
                 }
             }
-            // An empty file (a crash before any write) holds nothing to keep.
-            _ if current.trim_ascii().is_empty() => {}
-            _ => write_atomically(dir, &path.with_extension("json.invalid"), &current).map_err(io)?,
-        }
+            // An empty file (a crash before any write, a lone byte order mark) holds
+            // nothing to keep.
+            _ if without_bom(&bytes).trim_ascii().is_empty() => {}
+            _ => write_atomically(dir, &aside, |f| f.write_all(&bytes)).map_err(io)?,
+        },
+        Current::TooLarge(head, mut rest) => write_atomically(dir, &aside, |f| {
+            f.write_all(&head)?;
+            io::copy(&mut rest, f).map(drop)
+        })
+        .map_err(io)?,
     }
     let json = serde_json::to_vec_pretty(&fields).map_err(json_error)?;
-    write_atomically(dir, path, &json).map_err(io)
+    write_atomically(dir, path, |f| f.write_all(&json)).map_err(io)
 }
 
-/// Writes `bytes` to `target` atomically: an owner-only temp file in `dir`, the target's
+/// Writes `target` atomically with `write`: an owner-only temp file in `dir`, the target's
 /// directory (created new, so never through a link), synced, renamed over the target
 /// (which replaces a link there rather than writing through it), then the directory synced
 /// so the rename survives a crash.
-fn write_atomically(dir: &Path, target: &Path, bytes: &[u8]) -> std::io::Result<()> {
+fn write_atomically(
+    dir: &Path,
+    target: &Path,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<()> {
     // Same directory as the target so the rename stays on one filesystem.
     let tmp = dir.join(format!(
         "{TMP_PREFIX}{}-{}{TMP_SUFFIX}",
@@ -463,7 +544,7 @@ fn write_atomically(dir: &Path, target: &Path, bytes: &[u8]) -> std::io::Result<
     // already at that name (`create_new` failing) is left alone.
     let mut file = private_fs::create_new_private_file(&tmp)?;
     let result = (|| {
-        file.write_all(bytes)?;
+        write(&mut file)?;
         file.sync_all()?;
         drop(file);
         std::fs::rename(&tmp, target)
@@ -747,6 +828,8 @@ mod tests {
         save(&path(&fresh), &Settings::default()).unwrap();
         std::fs::write(path(&fresh), " \n").unwrap();
         save(&path(&fresh), &s).unwrap();
+        std::fs::write(path(&fresh), "\u{feff}").unwrap();
+        save(&path(&fresh), &s).unwrap();
         assert_eq!(std::fs::read_dir(fresh.path()).unwrap().count(), 1);
     }
 
@@ -768,6 +851,93 @@ mod tests {
         let raw: serde_json::Value =
             serde_json::from_slice(&std::fs::read(path(&dir)).unwrap()).unwrap();
         assert!(raw.get("futureThing").is_none(), "{raw}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_at_the_kept_copy_is_replaced_not_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let precious = dir.path().join("precious");
+        std::fs::write(&precious, "keep me").unwrap();
+        let aside = dir.path().join("settings.json.invalid");
+        std::os::unix::fs::symlink(&precious, &aside).unwrap();
+        std::fs::write(path(&dir), "not json {").unwrap();
+        save(&path(&dir), &Settings::default()).unwrap();
+        assert_eq!(std::fs::read_to_string(&precious).unwrap(), "keep me");
+        assert!(std::fs::symlink_metadata(&aside).unwrap().is_file());
+        assert_eq!(std::fs::read_to_string(&aside).unwrap(), "not json {");
+        assert_eq!(mode(&aside), 0o600);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_never_replaces_a_file_it_cannot_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let saved = r#"{"theme":"dark","pageSize":1000,"futureThing":1}"#;
+        std::fs::write(path(&dir), saved).unwrap();
+        std::fs::set_permissions(path(&dir), std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Root reads anything: nothing to check there.
+        let unreadable = std::fs::read(path(&dir)).is_err();
+        if unreadable {
+            assert_eq!(load(&path(&dir)), Settings::default());
+            let e = save(&path(&dir), &Settings::default()).unwrap_err();
+            assert_eq!(e.kind, ErrorKind::Io);
+            assert!(e.message.contains("left as it is"), "{}", e.message);
+        }
+        std::fs::set_permissions(path(&dir), std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(std::fs::read_to_string(path(&dir)).unwrap(), saved);
+        assert!(!dir.path().join("settings.json.invalid").exists());
+    }
+
+    #[test]
+    fn save_never_replaces_what_is_not_a_regular_file() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(path(&dir)).unwrap();
+        std::fs::write(path(&dir).join("inside"), "x").unwrap();
+        assert_eq!(load(&path(&dir)), Settings::default());
+        assert!(save(&path(&dir), &Settings::default()).is_err());
+        assert_eq!(std::fs::read_to_string(path(&dir).join("inside")).unwrap(), "x");
+    }
+
+    #[test]
+    fn an_oversized_file_is_kept_aside_once_and_replaced_by_a_small_one() {
+        // A huge unknown key would otherwise be read on every load and copied by every save.
+        let dir = tempfile::tempdir().unwrap();
+        let aside = dir.path().join("settings.json.invalid");
+        let big = format!(
+            r#"{{"theme":"dark","futureThing":"{}"}}"#,
+            "x".repeat(SETTINGS_FILE_MAX as usize)
+        );
+        std::fs::write(path(&dir), &big).unwrap();
+        assert_eq!(load(&path(&dir)), Settings::default());
+        save(&path(&dir), &Settings::default()).unwrap();
+        assert!(std::fs::metadata(path(&dir)).unwrap().len() < 4096);
+        assert_eq!(load(&path(&dir)), Settings::default());
+        assert!(std::fs::read(&aside).unwrap() == big.as_bytes());
+        // The next save finds a small file: nothing is copied again.
+        std::fs::write(&aside, "older copy").unwrap();
+        save(&path(&dir), &Settings::default()).unwrap();
+        assert_eq!(std::fs::read_to_string(&aside).unwrap(), "older copy");
+        // Exactly the limit still reads.
+        let pad = "x".repeat(SETTINGS_FILE_MAX as usize - 25);
+        let at_limit = format!(r#"{{"pageSize":100,"pad":"{pad}"}}"#);
+        assert_eq!(at_limit.len() as u64, SETTINGS_FILE_MAX);
+        std::fs::write(path(&dir), &at_limit).unwrap();
+        assert_eq!(load(&path(&dir)).page_size, 100);
+    }
+
+    #[test]
+    fn the_interface_scale_is_written_short() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Settings {
+            interface_scale: 1.1,
+            ..Settings::default()
+        };
+        save(&path(&dir), &s).unwrap();
+        let text = std::fs::read_to_string(path(&dir)).unwrap();
+        assert!(text.contains(r#""interfaceScale": 1.1,"#), "{text}");
+        assert_eq!(load(&path(&dir)).interface_scale, 1.1);
     }
 
     #[test]
