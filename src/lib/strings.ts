@@ -778,6 +778,32 @@ export const strings = {
     primary: "primary",
     openReferenced: (table: string) => `Open table ${table} in a new tab`,
   },
+  /** Structure editing (plan 2026-12-08): one sub-object per task, each adds keys only to its own. */
+  structureEdit: {
+    // Task 12
+    store: {
+      rowChangesFirst: "Commit or discard the row changes first",
+      structureChangesFirst: "Commit or discard the structure changes first",
+      /** `n`: the failing statement of the commit, 1-based. */
+      statementFailed: (n: number, message: string) => `Statement ${n} failed: ${message}`,
+      partiallyApplied: (n: number) =>
+        `Only part of the commit was applied (${n.toLocaleString("en-US")} ${n === 1 ? "statement" : "statements"}): the other structure changes were discarded`,
+    },
+    // Task 13
+    changes: {
+      label: "Structure changes",
+    },
+    // Task 14
+    columns: {
+      add: "+ Column",
+      addHint: "Add a column",
+    },
+    // Task 15
+    indexes: {
+      add: "+ Index",
+      addHint: "Add an index",
+    },
+  },
   settings: {
     open: "Settings",
     title: "Settings",
