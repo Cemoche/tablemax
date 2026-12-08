@@ -1417,7 +1417,12 @@ impl SessionManager {
     ) -> AppResult<Vec<String>> {
         let (browse, stmts) = self.build_changes(workspace_id, obj, changes).await?;
         let d = browse.dialect();
-        Ok(stmts.iter().map(|s| render_preview(d, s)).collect())
+        // MySQL / MariaDB under a known NO_BACKSLASH_ESCAPES: `\` is shown single (#44).
+        let escapes = d != Dialect::MySql || browse.backslash_escapes().await;
+        Ok(stmts
+            .iter()
+            .map(|s| render_preview(d, s, escapes))
+            .collect())
     }
 
     /// Applies `changes` in one transaction on the browse connection (the only write path

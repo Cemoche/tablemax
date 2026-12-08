@@ -299,6 +299,8 @@ export const strings = {
     // Plan 4 review fixes: a query tab keeps the database of its session.
     tabDatabase: (database: string) => `Runs on database ${database}`,
     dismissNotice: "Dismiss",
+    /** #44: the filter mark beside a filtered table tab's title (its tooltip and name). */
+    tabFiltered: (summary: string) => `Filtered: ${summary}`,
     // Task 4: capsule tab bar.
     back: "Back",
     forward: "Forward",
@@ -571,6 +573,16 @@ export const strings = {
     /** Drawn at the right of a foreign key cell that links to a row (Mod+click opens it). */
     fkIndicator: "↗",
     fkLinkButton: (table: string) => `→ ${table}`,
+    /** #44: a key whose referenced row cannot be opened; its menu entry (disabled) says why. */
+    openReferencedBlocked: (why: string) => `Open referenced row: ${why}`,
+    openReferencedInBlocked: (table: string, why: string) => `Open referenced row in ${table}: ${why}`,
+    fkBlocked: {
+      binary: "a binary key cannot be matched",
+      json: "a json key cannot be compared",
+      truncated: "the key is too long to match",
+    },
+    /** #44: above the copy entries when the rows copied hold pending changes. */
+    copyIncludesPending: "Copies include pending changes",
     /** Accessible names of the "Copy rows as" entries. */
     copyAs: {
       tsv: "Copy rows as TSV",
