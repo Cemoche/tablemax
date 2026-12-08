@@ -31,6 +31,8 @@ export type MenuCloseReason = "escape" | "item" | "tab" | "outside";
  * press, before the control's click. Engines that focus the pressed control did so before
  * this check, which then changes nothing for them. The control is the user's own press, not
  * a give-back: it is not held to the split view's rule (PaneView focused its pane first).
+ * A press whose default was prevented names no control (`pressTarget`): its handler chose to
+ * keep the focus off what was pressed.
  */
 export function restoreFocusOnClose(
   reason: MenuCloseReason,
@@ -53,6 +55,15 @@ export function restoreFocusOnClose(
     }
     guardFocusRestore(restore);
   }, 0);
+}
+
+/**
+ * What a press that closes a menu hands to `restoreFocusOnClose`: its target, unless a
+ * handler prevented its default, which is how a control says "do not focus me" (a button that
+ * leaves the focus in the editor). No engine focuses such a control, so neither do we.
+ */
+export function pressTarget(e: MouseEvent): EventTarget | null {
+  return e.defaultPrevented ? null : e.target;
 }
 
 /** Where a menu opens: the pointer, or under the focused row for the keyboard. */
@@ -114,7 +125,7 @@ export function ContextMenu({
     const onDown = (e: MouseEvent) => {
       const target = e.target as Node;
       if (ref.current?.contains(target) || trigger?.current?.contains(target)) return;
-      closeRef.current("outside", e.target);
+      closeRef.current("outside", pressTarget(e));
     };
     document.addEventListener("keydown", onKey);
     document.addEventListener("mousedown", onDown);

@@ -3,7 +3,7 @@ import { type KeyboardEvent, useEffect, useLayoutEffect, useRef, useState } from
 import { menuItems, moveMenuFocus } from "../../lib/menuFocus";
 import { softDisabled } from "../../lib/softDisabled";
 import { ariaShortcut, formatShortcut } from "../../lib/platform";
-import { type MenuCloseReason, restoreFocusOnClose } from "../sidebar/ContextMenu";
+import { type MenuCloseReason, pressTarget, restoreFocusOnClose } from "../sidebar/ContextMenu";
 
 export interface MenuEntry {
   /** What the entry shows. */
@@ -99,7 +99,7 @@ export function GridContextMenu({ x, y, label, items, onClose }: Props) {
       }
     };
     const onDown = (e: MouseEvent) => {
-      if (ref.current && !ref.current.contains(e.target as Node)) closeOn.current("outside", e.target);
+      if (ref.current && !ref.current.contains(e.target as Node)) closeOn.current("outside", pressTarget(e));
     };
     window.addEventListener("keydown", onKey);
     window.addEventListener("mousedown", onDown);

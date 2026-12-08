@@ -189,6 +189,22 @@ test("a control that took the focus itself keeps it: the pressed control is not 
   expect(screen.getByRole("textbox", { name: "field" })).toHaveFocus();
 });
 
+test("a control that refuses the focus (its press prevents the default) is not focused: back to the row", async () => {
+  render(
+    <>
+      <Row />
+      <button type="button" onMouseDown={(e) => e.preventDefault()}>
+        keeps the focus away
+      </button>
+    </>,
+  );
+  const row = screen.getByRole("button", { name: "row" });
+  await userEvent.click(row);
+  pressLikeWebKit(screen.getByRole("button", { name: "keeps the focus away" }));
+  await settle();
+  expect(row).toHaveFocus();
+});
+
 test("restoreFocusOnClose: only an outside press follows a pressed control", async () => {
   render(
     <>
