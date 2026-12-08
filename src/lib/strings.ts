@@ -57,6 +57,8 @@ export const strings = {
     placeholder: "postgresql://user@host:5432/database",
     show: "Show URL",
     passwordNote: "The password in this URL will be pre-filled and is only saved when you save the connection.",
+    /** After an import whose URL had a password while the storage was not the keyring. */
+    passwordToKeyring: "The password from the URL is in the Password field: storage set to the keyring.",
     warningsTitle: "Warnings",
     open: "Import",
     cancel: "Cancel",
@@ -116,6 +118,9 @@ export const strings = {
     urlCopyFailed: "Could not copy the URL",
     colorLabel: (n: number) => `Color ${n}`,
     importUrl: "Import from URL…",
+    /** Under Host when it holds more than a server (a URL, user@host, a path, a space). Fixed text. */
+    hostOnly:
+      "Host takes a server name or IP address only: no user, password, path or space. To use a connection URL, choose Import from URL…",
   },
   env: { local: "local", dev: "dev", staging: "staging", prod: "prod" },
   safety: {
@@ -207,7 +212,19 @@ export const strings = {
     // Task 6
     editor: {},
     // Task 7
-    form: {},
+    form: {
+      /** Placeholder of Database: what an empty one means. */
+      databasePlaceholder: "The login's default database",
+      /** Under Host when it names an instance (`server\INSTANCE`). Fixed text: nothing of what was typed. */
+      namedInstance:
+        "Named instances (server\\INSTANCE) are not supported yet: enter the server alone as Host and the instance's port as Port.",
+      /** Under Host for `tcp:server`, `np:…`, `lpc:…`, `admin:…`. */
+      protocolPrefix: "Protocol prefixes (tcp:, np:, lpc:, admin:) are not supported: enter the server name alone.",
+      /** Under Host for `(local)`, `(localdb)…` and `.`. */
+      localAlias: "(local), (localdb) and . are not supported: enter localhost or the server's name.",
+      /** Under Host for a comma that is not followed by a port (`server,1433` becomes Host and Port). */
+      commaPort: "After a comma, Host takes a port from 1 to 65535 (server,1433): or enter the port in Port.",
+    },
   },
   /** The MongoDB lines of the connection form (#70). */
   mongo: {
@@ -1377,6 +1394,67 @@ export const strings = {
       minutes: (m: number, s: number) => `${m} min ${String(s).padStart(2, "0")} s`,
       hours: (h: number, m: number) => `${h} h ${String(m).padStart(2, "0")} min`,
       days: (d: number, h: number) => `${d} d ${h} h`,
+    },
+    /** Stopping processes: the two actions, their confirmation and their results. */
+    kill: {
+      query: "Kill Query",
+      connection: "Kill Connection",
+      queryHint: "Stop the running statement of the selected processes; their sessions stay connected",
+      connectionHint: "Close the sessions of the selected processes; their open transactions are rolled back",
+      needSelection: "Select one or more processes first",
+      noSession: "The process list is not connected",
+      busy: "A kill is already in progress",
+      title: {
+        query: (n: number) => (n === 1 ? "Kill query?" : `Kill ${n.toLocaleString("en-US")} queries?`),
+        connection: (n: number) => (n === 1 ? "Kill connection?" : `Kill ${n.toLocaleString("en-US")} connections?`),
+      },
+      consequence: {
+        query: (n: number) =>
+          n === 1
+            ? "The running statement stops; the session stays connected."
+            : "The running statements stop; the sessions stay connected.",
+        connection: (n: number) =>
+          n === 1
+            ? "The session is closed and its open transaction is rolled back."
+            : "The sessions are closed and their open transactions are rolled back.",
+      },
+      on: (connection: string) => `Connection ${connection}`,
+      statements: (n: number) => (n === 1 ? "The statement that will be sent:" : "The statements that will be sent:"),
+      /** One target: its id, then who it is as the list showed it when the confirmation opened. */
+      target: (id: number, user: string | null, host: string | null, database: string | null) =>
+        [`Process ${id}`, [user, host].filter(Boolean).join("@"), database].filter(Boolean).join(" · "),
+      cancel: "Cancel",
+      confirm: {
+        query: (n: number) => (n === 1 ? "Kill Query" : `Kill ${n.toLocaleString("en-US")} Queries`),
+        connection: (n: number) => (n === 1 ? "Kill Connection" : `Kill ${n.toLocaleString("en-US")} Connections`),
+      },
+      alreadySent: "Already sent: waiting for the server",
+      results: "Kill results",
+      sending: (n: number) =>
+        n === 1
+          ? "Checking 1 process, then sending the kill…"
+          : `Checking ${n.toLocaleString("en-US")} processes, then sending the kill…`,
+      summary: (killed: number, failed: number) =>
+        failed === 0
+          ? `${killed.toLocaleString("en-US")} killed`
+          : `${killed.toLocaleString("en-US")} killed, ${failed.toLocaleString("en-US")} failed`,
+      killedLine: { query: (id: number) => `${id}: query killed`, connection: (id: number) => `${id}: connection killed` },
+      failedLine: (id: number, error: string) => `${id}: ${error}`,
+      /** Reasons written by the interface (the others are the server's own messages). */
+      otherSession: "not sent: another session has this id now",
+      gone: "not sent: it is not in the process list any more",
+      idleNow: "not sent: it is idle, there is no statement to stop",
+      otherQuery: "not sent: it runs another statement now",
+      reconnected: "not sent: the process list reconnected after this was confirmed",
+      noOutcome: "no result was reported for this process",
+      otherStatement: (sql: string) => `a statement other than the confirmed one was reported: ${sql}`,
+      previewMismatch: "the statements returned do not match the selected processes",
+      previewFailed: (message: string) => `Could not prepare the kill: ${message}`,
+      notSent: (message: string) => `Nothing was sent: ${message}`,
+      checkFailed: (message: string) => `the processes could not be checked before the kill (${message})`,
+      requestFailed: (message: string) =>
+        `The kill request failed: ${message}. No process is confirmed as killed; check the refreshed list.`,
+      dismiss: "Dismiss",
     },
   },
   /** Progress and the transfer center (features/transfer, stores/transfers). Names and paths are data: never put them in a string here. */

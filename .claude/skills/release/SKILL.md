@@ -9,8 +9,12 @@ argument-hint: "[version, e.g. 0.2.0 or 0.2.0-beta.1]"
 Argument: `$ARGUMENTS` (optional version, without `v`). This follows README "Cutting a
 release": the version lives in `package.json`, `src-tauri/tauri.conf.json`,
 `src-tauri/Cargo.toml` and `src-tauri/Cargo.lock`; a pushed tag `v<version>` on a `main`
-commit makes `.github/workflows/release.yml` build on Ubuntu 22.04, smoke-test on 24.04 and
-publish the GitHub Release (`.deb`, AppImage, `SHA256SUMS`).
+commit makes `.github/workflows/release.yml` build on Ubuntu 22.04 and on Windows, smoke-test
+the Linux packages on Ubuntu 24.04 and the Windows installer on Windows Server 2022 and 2025,
+and, when every smoke test passed, publish the GitHub Release (`.deb`, AppImage, Windows
+installer, `SHA256SUMS`). The Windows installer is **not signed** (no code-signing
+certificate): the release notes and README "Download" say so. Nothing here needs a secret,
+a signing key or an update manifest.
 
 **Hard rules**
 - **Pushing the tag publishes a public release: never push it without the user's explicit
@@ -85,7 +89,8 @@ prints the version.
 1. Issue (form sections, like `/new-issue`), labels `type:chore`, `status:in-progress`,
    `area:infra`, `size:S`, assigned to the user cutting the release: title
    `Release v<version>`; Context = last release and the changes list; To do = bump, tag,
-   publish; Acceptance = release published with both packages and `SHA256SUMS`, checksums OK.
+   publish; Acceptance = release published with the three packages (`.deb`, AppImage, Windows
+   installer) and `SHA256SUMS`, checksums OK.
    Put it on the board (Stage "In progress"), as `/new-issue` step 7 does.
 2. Worktree, anchored to the main checkout (not to the current worktree):
    ```bash
@@ -101,8 +106,10 @@ prints the version.
    git commit -m "🔥 chore(release): v<version>"       # + the Co-Authored-By trailer
    ```
 4. Ship it as `/ship` does (push, PR with `Closes #<n>`, `status:review`). The PR changes
-   `tauri.conf.json`, so it also runs the Release workflow's build and smoke tests (no
-   publish): wait until **every** check is green (`gh pr checks <pr>`). A red check stops the
+   `tauri.conf.json`, so it also runs the Release workflow's builds and smoke tests, Linux
+   and Windows (no publish): wait until **every** check is green (`gh pr checks <pr>`),
+   "Smoke test on windows-2022" and "Smoke test on windows-2025" included: they install,
+   start, close and uninstall the installer of this exact version. A red check stops the
    release: report it; it gets fixed through its own issue.
 5. Ask the user to merge (hard rules). Once merged: `git fetch origin`, and
    `SHA` = `gh pr view <pr> --json mergeCommit --jq .mergeCommit.oid`.
@@ -125,8 +132,9 @@ merged after the version PR, say so: tagging `SHA` releases without them.
 ## 5. Confirm, then tag
 
 Show: version, tag `v<version>`, commit (short sha + title), prerelease or not, the
-user-visible changes, and that pushing the tag publishes a public GitHub Release. Ask for an
-explicit yes. After the yes:
+user-visible changes, the files it will publish (`.deb`, AppImage, **unsigned** Windows
+installer, `SHA256SUMS`), and that pushing the tag publishes a public GitHub Release. Ask
+for an explicit yes. After the yes:
 
 ```bash
 git tag -a "v<version>" "$SHA" -m "TableMax <version>"
@@ -139,19 +147,23 @@ The run for the tag can take a few seconds to appear; select it by tag, never "t
 
 ```bash
 gh run list --workflow release.yml --branch "v<version>" --event push --limit 1 --json databaseId,status
-gh run watch <id> --exit-status --interval 60     # about 10 minutes; run it in the background
+gh run watch <id> --exit-status --interval 60     # about 20 minutes; run it in the background
 ```
 
-Tell the user it is running and roughly how long it takes.
+Tell the user it is running and roughly how long it takes. Its jobs: "Build on Ubuntu 22.04",
+"Smoke test on Ubuntu 24.04", "Build on Windows", "Smoke test on windows-2022", "Smoke test
+on windows-2025", then "Publish the GitHub Release", which starts only when every smoke test
+passed.
 
 ## 7. If the run fails
 
 `gh run view <id> --log-failed`, then check whether something was published
 (`gh release view "v<version>"`):
 
-- **"release not found"** (the publish job never ran, or `gh` removed its draft): nothing is
-  public. File the problem as an issue (`/new-issue`, type bug, with the log excerpt), fix it
-  through the normal flow, and once the fix is on `main`, ask the user before moving the tag:
+- **"release not found"** (the publish job never ran, for instance because a Linux or
+  Windows build or smoke test failed, or `gh` removed its draft): nothing is public. File
+  the problem as an issue (`/new-issue`, type bug, with the log excerpt), fix it through the
+  normal flow, and once the fix is on `main`, ask the user before moving the tag:
   ```bash
   git push origin --delete "v<version>" && git tag -d "v<version>"
   ```
@@ -163,16 +175,35 @@ Tell the user it is running and roughly how long it takes.
 
 ```bash
 d="$(mktemp -d)" && gh release download "v<version>" --dir "$d"
-(cd "$d" && sha256sum -c SHA256SUMS)                                   # every line OK
+(cd "$d" && sha256sum -c SHA256SUMS)                                   # three lines, every one OK
+grep -c . "$d/SHA256SUMS"                                              # 3: .deb, AppImage, installer
 dpkg-deb -f "$d/TableMax_<version>_amd64.deb" Package Version          # table-max, <version> (Debian/Ubuntu hosts)
+file -b "$d/TableMax_<version>_x64-setup.exe"                          # PE32 executable … Nullsoft Installer self-extracting archive
 gh release view "v<version>" --json url,isPrerelease,assets --jq '.url, .isPrerelease, [.assets[].name]'
+gh release view "v<version>" --json body --jq .body | grep -o -e 'not signed' -e 'Run anyway' -e 'Get-FileHash' | sort -u   # all three
 ```
 
-Expect exactly `TableMax_<version>_amd64.deb`, `TableMax_<version>_amd64.AppImage` and
-`SHA256SUMS`. Then move the issue's board item to "Done" and remove its `status:*` label (the
-merged PR closed the issue).
+Expect exactly `TableMax_<version>_amd64.deb`, `TableMax_<version>_amd64.AppImage`,
+`TableMax_<version>_x64-setup.exe` and `SHA256SUMS`.
+
+Windows, without a Windows machine: the installer cannot be run here, and it is unsigned, so
+there is no signature to check. What stands for it is the run of step 6: its two
+"Smoke test on windows-…" jobs installed, started, closed and uninstalled the very file that
+was published (the publish job downloads the artifact they tested, and the download fails on
+a digest mismatch).
+
+```bash
+gh run view <id> --json jobs --jq '.jobs[] | select(.name | startswith("Smoke test on windows")) | [.name, .conclusion] | @tsv'   # two lines, success
+gh run download <id> --pattern 'tablemax-windows-screenshot-*' --dir "$d/screenshots"   # look at both: the TableMax window
+```
+
+Then move the issue's board item to "Done" and remove its `status:*` label (the merged PR
+closed the issue).
 
 ## 9. Report
 
-One short message: the release URL, its files and sizes, the checksum result, and the install
-commands from README "Download (Linux)", ready to send to users.
+One short message: the release URL, its files and sizes, the checksum result, the result of
+the two Windows smoke tests, and the install instructions from README "Download" ("Windows"
+and "Linux"), ready to send to users. For Windows, always pass on that the installer is not
+signed, with the checksum check before the SmartScreen steps (More info → Run anyway): never
+the SmartScreen steps alone.

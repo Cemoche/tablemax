@@ -2,6 +2,7 @@ import { sslModesFor, tlsRisk } from "../../lib/ssl";
 import { strings } from "../../lib/strings";
 import { tip } from "../../lib/tooltip";
 import type { DriverKind, FilePurpose, SslConfig, SslMode } from "../../lib/types";
+import { takesClientCert } from "./connectionDraft";
 import { FileField, useFilePick } from "./FileField";
 import { buttonBaseClass, fieldClass, labelClass, rowClass } from "./formStyles";
 
@@ -46,8 +47,8 @@ function BrowseButton({ file, ssl, onChange }: { file: (typeof FILES)[number]; s
 export function SslSection({ kind, host, overSsh, ssl, onChange }: Props) {
   const risk = tlsRisk(host, overSsh, ssl.mode);
   const mongo = kind === "mongoDb";
-  // MongoDB has no client certificate (spec mongodb §5): CA… only.
-  const files = mongo ? FILES.filter((f) => f.key === "caFile") : FILES;
+  // MongoDB (spec mongodb §5) and SQL Server (spec sqlserver §3) have no client certificate: CA… only.
+  const files = takesClientCert(kind) ? FILES : FILES.filter((f) => f.key === "caFile");
   return (
     <>
       <div data-form-row="" className={rowClass}>
