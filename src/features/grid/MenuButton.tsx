@@ -1,5 +1,6 @@
 import { Check } from "lucide-react";
 import { type KeyboardEvent, type ReactNode, useEffect, useId, useRef, useState } from "react";
+import { menuItems, moveMenuFocus } from "../../lib/menuFocus";
 import { ariaShortcut, formatShortcut } from "../../lib/platform";
 import { tip } from "../../lib/tooltip";
 
@@ -37,8 +38,8 @@ const itemClass =
 
 /**
  * A button that opens a menu below it (WAI-ARIA menu button): the focus moves to the checked
- * or first item; ↑ / ↓ (wrapping), Home and End move it; Enter or Space chooses; Escape
- * closes and gives the focus back to the button; Tab or a press outside closes it. A choice
+ * or first item; ↑ / ↓ (wrapping), Home and End move it; Enter or Space chooses; Escape or
+ * Tab closes and gives the focus back to the button; a press outside closes it. A choice
  * gives the focus back to the button before it acts, so an action that moves the focus wins.
  */
 export function MenuButton({
@@ -77,29 +78,14 @@ export function MenuButton({
   }, [open]);
 
   const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
-    const list = [...(menu.current?.querySelectorAll<HTMLElement>("[role^='menuitem']") ?? [])];
-    const at = list.indexOf(document.activeElement as HTMLElement);
-    const go = (i: number) => list[(i + list.length) % list.length]?.focus();
-    const plain = !e.ctrlKey && !e.metaKey && !e.altKey;
-    if (e.key === "Escape") {
-      // Not the filter bar's Escape (it would hide the bar): the menu's.
+    if (e.key === "Escape" || e.key === "Tab") {
+      // Not the filter bar's Escape (it would hide the bar): the menu's. Tab must not leave
+      // the focus on the body once the menu is gone.
       e.preventDefault();
       e.stopPropagation();
       close(true);
-    } else if (e.key === "ArrowDown" && plain) {
+    } else if (moveMenuFocus(e, menuItems(menu.current))) {
       e.preventDefault();
-      go(at + 1);
-    } else if (e.key === "ArrowUp" && plain) {
-      e.preventDefault();
-      go(at - 1);
-    } else if (e.key === "Home" && plain) {
-      e.preventDefault();
-      go(0);
-    } else if (e.key === "End" && plain) {
-      e.preventDefault();
-      go(list.length - 1);
-    } else if (e.key === "Tab") {
-      close(false);
     }
   };
 

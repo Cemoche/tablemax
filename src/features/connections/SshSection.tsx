@@ -4,6 +4,7 @@ import { strings } from "../../lib/strings";
 import type { PasswordMode, SshAuth, SshSettings } from "../../lib/types";
 import { FileField } from "./FileField";
 import { boxRowClass, fieldClass, inlineLabelClass, labelClass } from "./formStyles";
+import { SecretInput } from "./SecretInput";
 
 interface Props {
   ssh: SshSettings | null;
@@ -171,15 +172,13 @@ export function SshSection({ ssh, stored, onChange, secret, onSecretChange, unav
               </label>
               <div className="flex min-w-0 items-center gap-2">
                 {ssh.secretMode === "keyring" && (
-                  <input
+                  <SecretInput
                     id="cf-ssh-secret"
-                    type="password"
                     aria-label={isKey ? strings.ssh.passphrase : strings.ssh.password}
                     className={fieldClass}
-                    autoComplete="off"
                     value={secret}
                     placeholder={secretStored ? strings.form.passwordStored : ""}
-                    onChange={(e) => onSecretChange(e.target.value)}
+                    onValueChange={onSecretChange}
                   />
                 )}
                 <select

@@ -8,8 +8,7 @@ import { useWorkspaces } from "./workspaces";
  * The row limit of each SQL tab ("No limit ⌄" menu): the LIMIT its Run adds to SELECTs, or
  * none. A tab follows the settings (`autoLimitDefault` on: `autoLimitValue` rows; off: no
  * limit) until a limit is picked in its menu: that choice (rows, or null for No limit) is an
- * override, kept in memory only (not part of the session snapshot) and forgotten when the
- * tab closes.
+ * override, kept in the session snapshot (#37) and forgotten when the tab closes.
  */
 interface AutoLimitState {
   /** Tabs whose limit was picked by hand: rows, or null for No limit. */

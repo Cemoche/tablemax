@@ -5,7 +5,7 @@ import * as ipc from "../../lib/ipc";
 import { strings } from "../../lib/strings";
 import type { ConnectionConfig } from "../../lib/types";
 import { useConnections } from "../../stores/connections";
-import { type Workspace, useWorkspaces } from "../../stores/workspaces";
+import { type Workspace, sqlCapabilities, useWorkspaces } from "../../stores/workspaces";
 import { StatusPill, shortVersion } from "./StatusPill";
 
 vi.mock("../../lib/ipc");
@@ -229,16 +229,7 @@ test("SQLite has no network: no slot and no polling (#112)", async () => {
     database: null,
     currentSchema: "main",
     activeTabId: "q1",
-    capabilities: {
-      sqlEditor: true,
-      gridEditing: true,
-      routines: true,
-      ddl: true,
-      foreignKeys: true,
-      documents: false,
-      databaseSwitch: false,
-      throughput: false,
-    },
+    capabilities: sqlCapabilities("sqlite"),
   });
   render(<StatusPill workspace={sqlite} />);
   await new Promise((r) => setTimeout(r, 20));

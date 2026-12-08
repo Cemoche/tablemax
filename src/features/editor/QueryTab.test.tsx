@@ -634,8 +634,20 @@ test("the format command formats the whole text, and a parse error leaves it unt
   act(() => {
     runEditorCommand("t1", "format");
   });
-  expect(await screen.findByRole("status")).toHaveTextContent(strings.query.formatFailed);
+  await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent(strings.query.formatFailed));
   expect(view.state.doc.toString()).toBe("select (1");
+});
+
+test("the tab's notice is a live region already there, empty, before its first message (#42)", async () => {
+  editorMode.real = true;
+  await setup("select (1");
+  const region = screen.getByRole("status");
+  expect(region).toBeEmptyDOMElement();
+  act(() => {
+    runEditorCommand("t1", "format");
+  });
+  await waitFor(() => expect(region).toHaveTextContent(strings.query.formatFailed));
+  expect(screen.getByRole("status")).toBe(region);
 });
 
 test("formatting is refused for MySQL text with DELIMITER lines (sql-formatter would break them)", async () => {
@@ -646,7 +658,7 @@ test("formatting is refused for MySQL text with DELIMITER lines (sql-formatter w
   act(() => {
     runEditorCommand("t1", "format");
   });
-  expect(await screen.findByRole("status")).toHaveTextContent(strings.query.formatDelimiter);
+  await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent(strings.query.formatDelimiter));
   expect(view.state.doc.toString()).toBe(sql);
   // A selection inside the `//` region is refused too, even without the DELIMITER line.
   act(() => view.dispatch({ selection: { anchor: 13, head: 13 + "create procedure p()".length } }));
@@ -1118,6 +1130,62 @@ describe("row details of the results (#115)", () => {
     });
     expect(panel()).toBeNull();
     expect(useChrome.getState().rowDetailsOpen).toBe(true);
+  });
+});
+
+describe("schema changes refresh the sidebar (#40)", () => {
+  const finished = (index: number) =>
+    emit({ event: "statementFinished", data: { index, outcome: { result: null, rowsAffected: 0, elapsedMs: 1 } } });
+
+  test("a batch with a successful CREATE reloads the sidebar and rebuilds the catalog, once at its end", async () => {
+    useChrome.setState({ reloads: {} });
+    await setup("create function f() returns int as $$ select 1 $$ language sql; select 1");
+    await runAll();
+    await waitFor(() => expect(ipc.sqlExecute).toHaveBeenCalled());
+    act(() => finished(0));
+    expect(useChrome.getState().reloads.w1).toBeUndefined();
+    act(() => {
+      emit({ event: "statementFinished", data: { index: 1, outcome: { result: rs(1), rowsAffected: null, elapsedMs: 1 } } });
+      emit({ event: "batchFinished", data: { cancelled: false } });
+      resolveExec();
+    });
+    expect(useChrome.getState().reloads.w1).toBe(1);
+    expect(ipc.catalogGet).toHaveBeenLastCalledWith("w1", "public", true);
+  });
+
+  test("also when the tab is no longer shown when the batch ends", async () => {
+    useChrome.setState({ reloads: {} });
+    const { unmount } = await setup("drop table t");
+    await runAll();
+    await waitFor(() => expect(ipc.sqlExecute).toHaveBeenCalled());
+    unmount();
+    act(() => {
+      finished(0);
+      emit({ event: "batchFinished", data: { cancelled: false } });
+      resolveExec();
+    });
+    expect(useChrome.getState().reloads.w1).toBe(1);
+  });
+
+  test("a failed CREATE or a batch of queries does not", async () => {
+    useChrome.setState({ reloads: {} });
+    await setup("create table t (id int); select 1");
+    await runAll();
+    await waitFor(() => expect(ipc.sqlExecute).toHaveBeenCalled());
+    act(() => {
+      emit({ event: "statementFailed", data: { index: 0, error: { kind: "query", message: "exists" } } });
+      emit({ event: "batchFinished", data: { cancelled: false } });
+      resolveExec();
+    });
+    expect(useChrome.getState().reloads.w1).toBeUndefined();
+    await runAll();
+    await waitFor(() => expect(ipc.sqlExecute).toHaveBeenCalledTimes(2));
+    act(() => {
+      emit({ event: "statementFinished", data: { index: 1, outcome: { result: rs(1), rowsAffected: null, elapsedMs: 1 } } });
+      emit({ event: "batchFinished", data: { cancelled: false } });
+      resolveExec();
+    });
+    expect(useChrome.getState().reloads.w1).toBeUndefined();
   });
 });
 
