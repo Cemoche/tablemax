@@ -109,6 +109,14 @@ A new command = function in `commands.rs` + entry in `tauri::generate_handler!` 
   `TABLEMAX_TEST_SSH_DIR`), printed by `scripts/test-dbs.sh env`.
   They panic with a hint when the variables are missing. Each test loops over every URL
   (the version matrix).
+- SQL Server is on demand: `TABLEMAX_TEST_MSSQL_URLS` and `TABLEMAX_TEST_MSSQL_READER_URL`
+  exist only when the stack was started with `TABLEMAX_TEST_SQLSERVER=1`. Its tests live in
+  `tests/sqlserver_*.rs` and start with
+  `let Some(urls) = common::mssql_urls() else { return };`: without the server they skip
+  with a message (they do not panic), and with `TABLEMAX_TEST_SQLSERVER=1` set a missing
+  URL is a failure. CI runs them in `.github/workflows/sqlserver.yml` (pull requests that
+  touch SQL Server paths), not in the ordinary Backend job. A test that writes creates its
+  own schema `t_<random>` in `tablemax_test` and drops it at the end.
 - Run everything: `pnpm test:rust`. One file, containers already up:
   `eval "$(scripts/test-dbs.sh env)" && cargo test --manifest-path src-tauri/Cargo.toml --test postgres_driver`.
   Unit tests only (no Docker): `cargo test --manifest-path src-tauri/Cargo.toml --lib`.
