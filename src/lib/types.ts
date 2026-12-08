@@ -223,6 +223,7 @@ export interface ResultSet {
 
 export interface StatementOutcome {
   result: ResultSet | null;
+  /** A command's row count: set when `result` is null, and also next to rows a command returned (a PostgreSQL rule's SELECT). */
   rowsAffected: number | null;
   elapsedMs: number;
 }
