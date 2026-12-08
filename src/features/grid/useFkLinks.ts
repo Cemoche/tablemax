@@ -70,6 +70,7 @@ export function useFkLinks({ workspaceId, tabId, object, dialect, info, data, mo
         return {
           label: several ? strings.grid.openReferencedInBlocked(b.object.name, why) : strings.grid.openReferencedBlocked(why),
           disabled: true,
+          reachable: true,
           onSelect: () => {},
         };
       }),

@@ -342,6 +342,9 @@ function RenameField({ tab, onDone }: { tab: Tab; onDone: (name: string | null, 
   );
 }
 
+/** The longest filter summary a tab's filter mark shows (tooltip and name). */
+export const FILTER_HINT_MAX = 200;
+
 /**
  * A table tab whose rows are filtered (a foreign key jump, the filter bar): a funnel beside
  * its title, the filters in its tooltip and in the tab's name (#44).
@@ -349,7 +352,10 @@ function RenameField({ tab, onDone }: { tab: Tab; onDone: (name: string | null, 
 function TabFilterMark({ tabId }: { tabId: string }) {
   const view = useGridViews((s) => s.views[tabId]);
   if (!view || view.filters.length === 0) return null;
-  const label = strings.workspace.tabFiltered(formatQuickFilter(view.filters, view.combine));
+  const summary = formatQuickFilter(view.filters, view.combine);
+  // Long filter lists (an IN of many values, raw SQL) are cut: the filter bar shows them whole.
+  const short = summary.length > FILTER_HINT_MAX ? `${summary.slice(0, FILTER_HINT_MAX - 1)}…` : summary;
+  const label = strings.workspace.tabFiltered(short);
   return (
     <span role="img" aria-label={label} {...tip(label)} className="flex shrink-0 items-center text-icon">
       <Funnel aria-hidden="true" size={11} strokeWidth={1.8} />

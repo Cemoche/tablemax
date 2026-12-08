@@ -11,7 +11,7 @@ import { type Tab, type Workspace, useWorkspaces } from "../../stores/workspaces
 import { expectSoftDisabled } from "../../test/softDisabled";
 import { TooltipLayer } from "../chrome/TooltipLayer";
 import { CloseConfirm } from "./CloseConfirm";
-import { TabBar } from "./TabBar";
+import { FILTER_HINT_MAX, TabBar } from "./TabBar";
 
 /** Elements whose tooltip (#109) is `label`. */
 const byTooltip = (label: string) =>
@@ -445,4 +445,19 @@ test("a filtered table tab shows a filter mark beside its title, the filters in 
   expect(tab).toHaveAccessibleName(new RegExp(`^users ?${strings.workspace.tabFiltered(summary)}$`));
   act(() => useGridViews.getState().setView("t1", { filters: [] }));
   expect(tab).toHaveAccessibleName("users");
+});
+
+test("the filter mark cuts a long filter list (#44)", () => {
+  const t: Tab = { id: "t1", kind: "table", object: users, title: "users", preview: false };
+  useGridViews.setState({ views: {}, trails: {}, ahead: {} });
+  setup([t]);
+  const values = Array.from({ length: 400 }, (_, i) => String(i));
+  act(() => useGridViews.getState().setView("t1", { filters: [{ column: "id", op: "in", values }] }));
+  const [mark] = [...document.querySelectorAll<HTMLElement>("[data-tooltip]")].filter((e) =>
+    e.dataset.tooltip?.startsWith(strings.workspace.tabFiltered("")),
+  );
+  const shown = mark.dataset.tooltip!.slice(strings.workspace.tabFiltered("").length);
+  expect(shown).toHaveLength(FILTER_HINT_MAX);
+  expect(shown.endsWith("…")).toBe(true);
+  expect(mark).toHaveAccessibleName(strings.workspace.tabFiltered(shown));
 });

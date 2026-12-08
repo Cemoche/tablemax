@@ -51,6 +51,7 @@ test("a binary key's menu entry is disabled and says why (#44)", () => {
     {
       label: strings.grid.openReferencedBlocked(strings.grid.fkBlocked.binary),
       disabled: true,
+      reachable: true,
       onSelect: expect.any(Function),
     },
   ]);
