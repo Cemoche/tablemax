@@ -209,10 +209,18 @@ fn kill_answer(dialect: Dialect, answer: &StatementOutcome) -> Option<String> {
         .as_ref()
         .and_then(|rs| rs.rows.first())
         .and_then(|row| row.first());
+    // The driver hands the boolean over untyped (`t` / `f`) when it could not describe
+    // the statement first: a signal that was sent must not read as a failure.
+    let sent = match sent {
+        Some(CellValue::Bool(sent)) => Some(*sent),
+        Some(CellValue::Text(text)) if text == "t" => Some(true),
+        Some(CellValue::Text(text)) if text == "f" => Some(false),
+        _ => None,
+    };
     match sent {
-        Some(CellValue::Bool(true)) => None,
-        Some(CellValue::Bool(false)) => Some(NO_SUCH_PROCESS.to_string()),
-        _ => Some("unexpected answer from the server".to_string()),
+        Some(true) => None,
+        Some(false) => Some(NO_SUCH_PROCESS.to_string()),
+        None => Some("unexpected answer from the server".to_string()),
     }
 }
 
@@ -1218,9 +1226,13 @@ mod tests {
                 ),
                 ("SELECT pg_cancel_backend(12)", one(CellValue::Bool(true))),
                 ("SELECT pg_cancel_backend(13)", one(CellValue::Null)),
+                // The same booleans, untyped.
+                ("SELECT pg_cancel_backend(14)", one(txt("t"))),
+                ("SELECT pg_cancel_backend(15)", one(txt("f"))),
+                ("SELECT pg_cancel_backend(16)", one(txt("true"))),
             ],
         );
-        let got = kill(&pg, &[10, 11, 12, 13], KillAction::Query)
+        let got = kill(&pg, &[10, 11, 12, 13, 14, 15, 16], KillAction::Query)
             .await
             .unwrap();
         assert_eq!(
@@ -1236,6 +1248,13 @@ mod tests {
                 outcome(
                     13,
                     "SELECT pg_cancel_backend(13)",
+                    Some("unexpected answer from the server")
+                ),
+                outcome(14, "SELECT pg_cancel_backend(14)", None),
+                outcome(15, "SELECT pg_cancel_backend(15)", Some(NO_SUCH_PROCESS)),
+                outcome(
+                    16,
+                    "SELECT pg_cancel_backend(16)",
                     Some("unexpected answer from the server")
                 ),
             ]
