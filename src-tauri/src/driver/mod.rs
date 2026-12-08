@@ -6,6 +6,7 @@ pub mod meta;
 pub mod mongo;
 pub mod mysql;
 pub mod postgres;
+pub mod processes;
 pub mod query;
 pub mod sql;
 pub mod sqlite;
@@ -314,6 +315,9 @@ pub struct Capabilities {
     /// Users and privileges can be read (`driver::accounts`). Off everywhere until the
     /// Users and Privileges dialog is complete (user management étape 1, last task).
     pub users: bool,
+    /// The Process List (`processes::*`). Off everywhere until the dialog ships; the
+    /// backend does not read it (it refuses by dialect).
+    pub processes: bool,
 }
 
 /// Structure editing is offered once the task that ships it for a driver turns its arm on
@@ -348,6 +352,7 @@ pub fn capabilities(kind: DriverKind) -> Capabilities {
         structure_editing: structure_editing_ready(kind),
         boards: false,
         users: false,
+        processes: false,
     };
     match kind {
         DriverKind::Postgres => Capabilities {
@@ -373,6 +378,7 @@ pub fn capabilities(kind: DriverKind) -> Capabilities {
             structure_editing: false,
             boards: false,
             users: false,
+            processes: false,
         },
     }
 }
@@ -431,6 +437,7 @@ mod tests {
             structure_editing: false,
             boards: false,
             users: false,
+            processes: false,
         };
         assert_eq!(
             capabilities(DriverKind::Postgres),
@@ -471,6 +478,7 @@ mod tests {
             structure_editing: false,
             boards: false,
             users: false,
+            processes: false,
         };
         assert_eq!(capabilities(DriverKind::MongoDb), only_documents);
         assert!(!structure_editing_ready(DriverKind::MongoDb));
@@ -480,8 +488,9 @@ mod tests {
             serde_json::json!({
                 "sqlEditor": true, "gridEditing": true, "routines": true, "ddl": true,
                 "foreignKeys": true, "documents": false, "databaseSwitch": true,
-                "throughput": true, "boards": false, "users": false,
-                "structureEditing": structure_editing_ready(DriverKind::Postgres)
+                "throughput": true, "boards": false,
+                "structureEditing": structure_editing_ready(DriverKind::Postgres),
+                "users": false, "processes": false
             })
         );
     }

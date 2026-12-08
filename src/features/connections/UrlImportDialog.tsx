@@ -1,9 +1,11 @@
 import { Eye } from "lucide-react";
-import { useEffect, useId, useMemo, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { parseConnectionUrl } from "../../lib/connectionUrl";
 import { strings } from "../../lib/strings";
 import { tip } from "../../lib/tooltip";
+import { useModalFocus } from "../../lib/useModalFocus";
 import type { ConnectionConfig } from "../../lib/types";
+import { SecretInput } from "./SecretInput";
 
 interface Props {
   /** MongoDB URIs are taken (experimental flag on, #70). */
@@ -15,6 +17,8 @@ interface Props {
 /** Modal to paste a connection URL; shows what the parser warns about before opening the form. */
 export function UrlImportDialog({ onResult, onCancel, mongodb = false }: Props) {
   const [text, setText] = useState("");
+  const ref = useRef<HTMLFormElement>(null);
+  useModalFocus(ref);
   // Masked by default: a pasted URL may carry user:password@. Local state: it dies with the dialog.
   const [revealed, setRevealed] = useState(false);
   const fieldId = useId();
@@ -43,6 +47,7 @@ export function UrlImportDialog({ onResult, onCancel, mongodb = false }: Props) 
   return (
     <div className="fixed inset-0 z-10 flex items-center justify-center bg-bg/70">
       <form
+        ref={ref}
         role="dialog"
         aria-modal="true"
         aria-label={strings.url.dialogTitle}
@@ -58,15 +63,14 @@ export function UrlImportDialog({ onResult, onCancel, mongodb = false }: Props) 
             {strings.url.label}
           </label>
           <div className="flex gap-2">
-            {/* Uncontrolled: React would copy a controlled value into the `value` attribute. */}
-            <input
+            {/* A SecretInput: the URL (its password included) stays out of the markup. */}
+            <SecretInput
               id={fieldId}
               autoFocus
-              autoComplete="off"
-              spellCheck={false}
-              type={revealed ? "text" : "password"}
+              revealed={revealed}
               placeholder={strings.url.placeholder}
-              onChange={(e) => setText(e.target.value)}
+              value={text}
+              onValueChange={setText}
               className="min-w-0 flex-1 rounded-sm border border-border bg-bg px-2 py-1 font-mono outline-none focus-visible:focus-ring"
             />
             {/* A toggle keeps its name; aria-pressed tells the state (like the toolbar's). */}

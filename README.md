@@ -318,7 +318,10 @@ grid also keeps `Ctrl+A`, `Ctrl+Enter`, `Ctrl` / `Ctrl+Shift` / `Alt` with an ar
 with any modifier: Settings refuses them only to the actions that would see them after the
 grid. Back / Forward, the page keys, the views, Columns, Reload and the row actions (row
 details, copy, duplicate, delete) read them first and may use them, as Back (`Alt+←`) and
-Previous page (`Ctrl+←`) do by default.
+Previous page (`Ctrl+←`) do by default. The SQL editor's own keys (`Ctrl+F` find, `Ctrl+Z`
+/ `Ctrl+Y` undo / redo, `Ctrl+D` next occurrence, `F3`, `Alt` / `Ctrl` with an arrow…) are
+refused to the editor's actions and to the global and SQL tab ones, and `Ctrl+C` / `Ctrl+X`
+/ `Ctrl+V` to every action.
 
 The defaults, on Linux and Windows. On macOS `Ctrl` is `⌘` and `Alt` is `⌥`, except
 `Ctrl+Tab`, `Ctrl+Shift+Tab` and `Ctrl+Space`, which stay `Ctrl`; the other macOS
