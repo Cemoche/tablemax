@@ -672,14 +672,22 @@ async fn mysql8_tunnel() -> (TempDir, Arc<SshTunnel>) {
     (dir, tunnel.unwrap())
 }
 
-/// The start of a MySQL server greeting: a 4-byte packet header, then protocol 10.
+/// Reads a MySQL server greeting whole: a packet (3-byte length, sequence number) whose
+/// payload starts with protocol version 10.
 async fn read_mysql_greeting<S: tokio::io::AsyncRead + Unpin>(s: &mut S) {
-    let mut head = [0u8; 5];
-    tokio::time::timeout(Duration::from_secs(5), s.read_exact(&mut head))
+    let greeting = async {
+        let mut head = [0u8; 4];
+        s.read_exact(&mut head).await?;
+        let len = u32::from_le_bytes([head[0], head[1], head[2], 0]) as usize;
+        let mut payload = vec![0u8; len];
+        s.read_exact(&mut payload).await?;
+        std::io::Result::Ok(payload)
+    };
+    let payload = tokio::time::timeout(Duration::from_secs(5), greeting)
         .await
         .expect("the server's greeting must come through")
         .unwrap();
-    assert_eq!(head[4], 10, "MySQL protocol version, got {head:?}");
+    assert_eq!(payload.first(), Some(&10), "MySQL protocol version");
 }
 
 /// What a dropped connection still gives: nothing (end of stream or a reset), within 5 s.
@@ -725,17 +733,14 @@ async fn relay_through_the_tunnel_serves_one_connection() {
         TcpStream::connect(addr).await.is_err(),
         "nothing listens once the driver is connected"
     );
-    // The driver's connection is still forwarded: an unexpected packet is answered
-    // (an error packet) or the server closes, but the relay did not cut it.
+    // The driver's connection is still forwarded: what it sends crosses the tunnel.
+    assert_eq!(tunnel.traffic().totals().written, 0);
     driver.write_all(&[1, 0, 0, 1, 0]).await.unwrap();
-    let mut answer = [0u8; 1];
-    let _ = tokio::time::timeout(Duration::from_secs(5), driver.read(&mut answer))
-        .await
-        .expect("the server reacts through the relay");
-    assert!(
-        tunnel.traffic().totals().written >= 5,
-        "the packet crossed the tunnel"
-    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while tunnel.traffic().totals().written < 5 {
+        assert!(Instant::now() < deadline, "the relay stopped forwarding");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     tunnel.close().await;
 }
 
