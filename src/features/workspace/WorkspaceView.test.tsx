@@ -2,7 +2,7 @@ import { act, cleanup, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import * as ipc from "../../lib/ipc";
-import { KEYMAP_ACTIONS, SKIP_IN_EDITOR_ACTIONS } from "../../lib/keymap";
+import { KEYMAP_ACTIONS, SKIP_IN_EDITOR_ACTIONS, effectiveShortcuts } from "../../lib/keymap";
 import { strings } from "../../lib/strings";
 import type { Capabilities } from "../../lib/types";
 import { DEFAULT_SETTINGS, useSettings } from "../../stores/settings";
@@ -141,6 +141,27 @@ test("skip_in_editor (#41): of the global actions bound here, only SKIP_IN_EDITO
   }
   expect(bound).toEqual(expect.arrayContaining(["query.new", "tab.close", "tab.next", "sidebar.search", "tab.goto1"]));
   expect(skipping).toEqual(SKIP_IN_EDITOR_ACTIONS);
+});
+
+test("a hand-edited keymap entry with an unknown modifier falls back to the defaults; the view mounts (#41)", () => {
+  // parseSpec throws on "Cmd": the entry must never reach useShortcut (no error boundary).
+  act(() => useSettings.setState({ settings: { ...DEFAULT_SETTINGS, keymap: { "tab.next": "Ctrl+Tab Cmd+K" } } }));
+  expect(() =>
+    renderLive({
+      tabs: [
+        { id: "a", kind: "query", title: "Query 1", sql: "", sqlSessionId: null },
+        { id: "b", kind: "query", title: "Query 2", sql: "", sqlSessionId: null },
+      ],
+      activeTabId: "a",
+      mru: ["a", "b"],
+    }),
+  ).not.toThrow();
+  expect(effectiveShortcuts("tab.next", useSettings.getState().settings.keymap)).toEqual(effectiveShortcuts("tab.next", {}));
+  // The default alternate Ctrl+] still moves on; a plain K does nothing.
+  press({ code: "KeyK", key: "k", ctrlKey: false });
+  expect(useWorkspaces.getState().workspaces[0].activeTabId).toBe("a");
+  press({ code: "BracketRight", key: "]" });
+  expect(useWorkspaces.getState().workspaces[0].activeTabId).toBe("b");
 });
 
 /** Renders the store's workspace and keeps it in sync with the store. */
