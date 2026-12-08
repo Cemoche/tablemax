@@ -127,6 +127,19 @@
   --sql-comment: #007A26;
   --sql-current: #F3EEDE;
   --sql-selection: #FFEA84;
+  /* Metrics board charts (boards spec §4 "Couleurs"): six series colours, 3:1 on --content
+     (WCAG 1.4.11, tokens.test.ts chart_series_contrast), blue, orange, teal, gold, violet,
+     magenta in that order (each neighbour pair stays apart under protan, deutan and tritan
+     simulation); the grid (a quiet guide) and the axis (3:1). Lines add markers and dashes,
+     bars their order and the legend: colour never carries a series alone. */
+  --chart-1: #1F6FD1;
+  --chart-2: #C9530A;
+  --chart-3: #008C7D;
+  --chart-4: #9A6B00;
+  --chart-5: #7650D8;
+  --chart-6: #C8357A;
+  --chart-grid: #E6E6E6;
+  --chart-axis: #808080;
   /* Not in §5.1: status colors, kept until the components using them are redone. */
   --danger: #c62828;
   /* The fill of a destructive button under its label (#128): --danger keeps the hue but
@@ -257,6 +270,14 @@
     --sql-comment: #00C840;
     --sql-current: #30363F;
     --sql-selection: #003F84;
+    --chart-1: #4C9AF0;
+    --chart-2: #E8793A;
+    --chart-3: #0FA898;
+    --chart-4: #C38E12;
+    --chart-5: #957BEE;
+    --chart-6: #E86AA6;
+    --chart-grid: #333333;
+    --chart-axis: #7A7A7A;
     --danger: #ff6b6b;
     --danger-strong: #CC3333;
     --danger-text: #FF9999;
@@ -346,6 +367,14 @@
   --sql-comment: #00C840;
   --sql-current: #30363F;
   --sql-selection: #003F84;
+  --chart-1: #4C9AF0;
+  --chart-2: #E8793A;
+  --chart-3: #0FA898;
+  --chart-4: #C38E12;
+  --chart-5: #957BEE;
+  --chart-6: #E86AA6;
+  --chart-grid: #333333;
+  --chart-axis: #7A7A7A;
   --danger: #ff6b6b;
   --danger-strong: #CC3333;
   --danger-text: #FF9999;

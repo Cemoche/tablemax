@@ -52,9 +52,9 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: System packages (Tauri, test tools)
+        timeout-minutes: 12
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          bash scripts/ci-apt-install.sh \
             libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev \
             libayatana-appindicator3-dev librsvg2-dev jq openssl openssh-client sqlite3
       - uses: dtolnay/rust-toolchain@1.96.0
