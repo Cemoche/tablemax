@@ -226,7 +226,9 @@ export function QueryTab({ workspace, tab }: Props) {
       }
       const sid = sessionId;
       // A CREATE / ALTER / DROP / RENAME that went through: the sidebar and the completion
-      // catalog reload once the batch ends (#40), also when the tab is no longer shown.
+      // catalog reload once the batch ends (#40), also when the tab is no longer shown. A
+      // tab pinned to the database the workspace left (PostgreSQL switch) reloads the
+      // workspace's current one: a wasted reload, harmless.
       let schemaChanged = false;
       await ipc.sqlExecute(
         sid,
