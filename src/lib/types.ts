@@ -448,6 +448,8 @@ export interface Capabilities {
   structureEditing: boolean;
   /** Metrics boards (off everywhere until the feature ships). */
   boards: boolean;
+  /** ER diagrams (`schema_graph`): SQL drivers, while `TABLEMAX_EXPERIMENTAL=diagrams` is set. */
+  diagrams: boolean;
   /** The Process List; off everywhere until its dialog ships. */
   processes: boolean;
 }
@@ -654,6 +656,52 @@ export interface DbRoutine {
   schema: string | null;
   name: string;
   kind: RoutineKind;
+}
+
+// ---- Schema graph for ER diagrams (driver/graph.rs) ----
+
+export interface GraphColumn {
+  name: string;
+  typeName: string;
+  nullable: boolean;
+}
+
+export interface GraphTable {
+  name: string;
+  /** In definition order. */
+  columns: GraphColumn[];
+  /** Empty when the table has none. */
+  primaryKey: string[];
+  /** Other unique keys: never the primary key again, never twice the same columns. */
+  uniqueKeys: string[][];
+}
+
+/** A foreign key of `table` (a table of the graph). */
+export interface GraphLink {
+  name: string;
+  table: string;
+  columns: string[];
+  /** null when the referenced table is in the graph's schema; else that other schema. */
+  refSchema: string | null;
+  /** May name a table absent from the graph (a dangling SQLite reference). */
+  refTable: string;
+  refColumns: string[];
+  /** `NO ACTION`, `RESTRICT`, `CASCADE`, `SET NULL` or `SET DEFAULT`, as the server reports. */
+  onUpdate: string;
+  onDelete: string;
+}
+
+/** Something the read could not fully read (a table listed without its columns). */
+export type GraphNote = { kind: "columnsUnreadable"; table: string; message: string };
+
+export interface SchemaGraph {
+  /** The schema read, resolved (`public`, the current database, `main`). */
+  schema: string;
+  /** Sorted by name. */
+  tables: GraphTable[];
+  /** Sorted by table, then name. */
+  links: GraphLink[];
+  notes: GraphNote[];
 }
 
 // ---- Metrics boards (boards.rs) ----
