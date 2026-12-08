@@ -7,16 +7,16 @@ import { formatShortcut } from "../../lib/platform";
 import { isModalOpen } from "../../lib/shortcuts";
 import { strings } from "../../lib/strings";
 import type { ConnectionConfig } from "../../lib/types";
+import { useFocusTrap } from "../../lib/useModalFocus";
 import { catalogKey, useCatalog } from "../../stores/catalog";
 import { useChrome, useOnRequest } from "../../stores/chrome";
 import { useConnections } from "../../stores/connections";
 import { useSettings } from "../../stores/settings";
-import { capabilitiesOf, useWorkspaces } from "../../stores/workspaces";
+import { type Workspace, capabilitiesOf, useWorkspaces } from "../../stores/workspaces";
 import { focusActiveTab } from "../workspace/focusActiveTab";
 import { tabKindLabel } from "../workspace/tabInfo";
 import { type ActionCtx, visibleActions } from "./actions";
-import { fuzzyScore, rank } from "./fuzzy";
-
+import { rank } from "./fuzzy";
 
 /** At most this many items are rendered per group (a 5 000-table schema stays fluid). */
 export const MAX_PER_GROUP = 200;
@@ -49,13 +49,18 @@ const hintClass = "text-sm opacity-70 group-data-[selected=true]:opacity-100";
 const headingClass =
   "[&_[cmdk-group-heading]]:px-2 [&_[cmdk-group-heading]]:py-1 [&_[cmdk-group-heading]]:text-sm [&_[cmdk-group-heading]]:text-muted";
 
-export function CommandPalette({
-  onOpenConnection,
-  onNewConnection,
-  onShowConnections,
-  onOpenSqliteFile,
-  onShowWorkspace,
-}: Props) {
+/** The active workspace, read when needed: the closed palette subscribes to no store. */
+function activeWorkspace(): Workspace | null {
+  const s = useWorkspaces.getState();
+  return s.workspaces.find((w) => w.id === s.activeWorkspaceId) ?? null;
+}
+
+/**
+ * Open Anything (Mod+P) and the database / schema picker (Mod+K). This part holds the open
+ * state and the shortcuts and reads no store while closed, so workspace, catalog and
+ * connection changes do not re-render it (#41); `PaletteBody`, mounted while open, follows them.
+ */
+export function CommandPalette(props: Props) {
   const [mode, setMode] = useState<Mode | null>(null);
   const [query, setQuery] = useState("");
   const [sub, setSub] = useState<Sub>(null);
@@ -64,20 +69,8 @@ export function CommandPalette({
   const returnFocus = useRef<Element | null>(null);
   /** The query a sub-list gives back on Escape: the actions when it was opened from them. */
   const subReturn = useRef("");
-
-  const workspaces = useWorkspaces((s) => s.workspaces);
-  const activeId = useWorkspaces((s) => s.activeWorkspaceId);
-  const connections = useConnections((s) => s.items);
-  const keymap = useSettings((s) => s.settings.keymap);
-  const workspace = workspaces.find((w) => w.id === activeId) ?? null;
-  const connected = workspace?.status === "connected";
-  const schema = workspace?.currentSchema ?? null;
-  const wsId = workspace?.id ?? null;
-  const key = wsId && schema !== null ? catalogKey(wsId, schema) : null;
-  const entry = useCatalog((s) => (wsId ? s.catalogs[wsId]?.[schema ?? ""] : undefined));
-  const catalogError = useCatalog((s) => (key ? (s.errors[key] ?? null) : null));
-  const catalogLoading = useCatalog((s) => (key ? s.loading[key] === true : false));
-  const open = mode !== null;
+  /** Bumped by each database list request and on leaving it: a late answer is dropped (#41). */
+  const subRequest = useRef(0);
 
   const openPalette = (m: Mode) => {
     returnFocus.current = document.activeElement;
@@ -87,6 +80,7 @@ export function CommandPalette({
     setMode(m);
   };
   const close = () => {
+    subRequest.current++;
     setMode(null);
     setSub(null);
     const el = returnFocus.current;
@@ -101,6 +95,7 @@ export function CommandPalette({
   const closeAfter = (fn: () => void) => {
     const el = returnFocus.current;
     returnFocus.current = null;
+    subRequest.current++;
     setMode(null);
     setSub(null);
     fn();
@@ -132,24 +127,29 @@ export function CommandPalette({
     else if (mode === null) toggle("all");
   });
 
-  // The catalog loads once per (workspace, schema); only a connected workspace has one.
-  useEffect(() => {
-    if (open && connected && wsId && schema !== null) void useCatalog.getState().ensureCatalog(wsId, schema);
-  }, [open, connected, wsId, schema]);
-
   const enterSub = (s: Exclude<Sub, null>, back = "") => {
     subReturn.current = back;
     setSub(s);
     setQuery("");
     setSubError(null);
+    const seq = ++subRequest.current;
+    const workspace = activeWorkspace();
     if (s === "database" && workspace) {
       setDatabases(null);
-      ipc.databasesList(workspace.id).then(setDatabases, (e) => setSubError(toAppError(e).message));
+      ipc.databasesList(workspace.id).then(
+        (names) => {
+          if (seq === subRequest.current) setDatabases(names);
+        },
+        (e) => {
+          if (seq === subRequest.current) setSubError(`${strings.palette.loadSubFailed}: ${toAppError(e).message}`);
+        },
+      );
     }
   };
   /** Opens the palette on the database (or schema) list of a connected workspace. */
   const openPicker = () => {
-    if (!workspace || !connected) return;
+    const workspace = activeWorkspace();
+    if (!workspace || workspace.status !== "connected") return;
     const target: Exclude<Sub, null> | null = capabilitiesOf(workspace).databaseSwitch
       ? "database"
       : workspace.schemas.length > 0
@@ -167,10 +167,81 @@ export function CommandPalette({
     enterSub(target);
   };
   const back = () => {
+    subRequest.current++;
     setSub(null);
     setQuery(subReturn.current);
     setSubError(null);
   };
+
+  if (mode === null) return null;
+  return (
+    <PaletteBody
+      {...props}
+      query={query}
+      setQuery={setQuery}
+      sub={sub}
+      subError={subError}
+      setSubError={setSubError}
+      databases={databases}
+      enterSub={enterSub}
+      back={back}
+      close={close}
+      closeAfter={closeAfter}
+    />
+  );
+}
+
+interface BodyProps extends Props {
+  query: string;
+  setQuery: (query: string) => void;
+  sub: Sub;
+  subError: string | null;
+  setSubError: (message: string | null) => void;
+  databases: string[] | null;
+  enterSub: (s: Exclude<Sub, null>, back?: string) => void;
+  back: () => void;
+  close: () => void;
+  closeAfter: (fn: () => void) => void;
+}
+
+/** The open palette: the lists, following the workspaces, the catalog and the connections. */
+function PaletteBody({
+  onOpenConnection,
+  onNewConnection,
+  onShowConnections,
+  onOpenSqliteFile,
+  onShowWorkspace,
+  query,
+  setQuery,
+  sub,
+  subError,
+  setSubError,
+  databases,
+  enterSub,
+  back,
+  close,
+  closeAfter,
+}: BodyProps) {
+  const workspaces = useWorkspaces((s) => s.workspaces);
+  const activeId = useWorkspaces((s) => s.activeWorkspaceId);
+  const connections = useConnections((s) => s.items);
+  const keymap = useSettings((s) => s.settings.keymap);
+  const workspace = workspaces.find((w) => w.id === activeId) ?? null;
+  const connected = workspace?.status === "connected";
+  const schema = workspace?.currentSchema ?? null;
+  const wsId = workspace?.id ?? null;
+  const key = wsId && schema !== null ? catalogKey(wsId, schema) : null;
+  const entry = useCatalog((s) => (wsId ? s.catalogs[wsId]?.[schema ?? ""] : undefined));
+  const catalogError = useCatalog((s) => (key ? (s.errors[key] ?? null) : null));
+  const catalogLoading = useCatalog((s) => (key ? s.loading[key] === true : false));
+  // Tab stays in the palette (the shell gives the focus back on close); mounted only while open.
+  const dialogRef = useRef<HTMLDivElement>(null);
+  useFocusTrap(dialogRef);
+
+  // The catalog loads once per (workspace, schema); only a connected workspace has one.
+  useEffect(() => {
+    if (connected && wsId && schema !== null) void useCatalog.getState().ensureCatalog(wsId, schema);
+  }, [connected, wsId, schema]);
 
   const ctx: ActionCtx = {
     workspace,
@@ -198,14 +269,22 @@ export function CommandPalette({
     () => rank(connections, query, (c) => c.name, MAX_PER_GROUP),
     [connections, query],
   );
-  const actions = actionMode ? visibleActions(ctx).filter((a) => fuzzyScore(actionQuery, a.title) > 0) : [];
+  const actions = actionMode ? rank(visibleActions(ctx), actionQuery, (a) => a.title, MAX_PER_GROUP).items : [];
   const schemaItems = useMemo(
     () => rank(workspace?.schemas ?? [], query, (n) => n, MAX_PER_GROUP),
     [workspace?.schemas, query],
   );
-  const dbItems = useMemo(() => rank(databases ?? [], query, (n) => n, MAX_PER_GROUP), [databases, query]);
-
-  if (!open) return null;
+  // The current database is always in its list, with its ✓, also when the server does not
+  // list it (a template database, #40).
+  const currentDatabase = workspace?.database ?? null;
+  const dbItems = useMemo(() => {
+    const listed = databases ?? [];
+    const all =
+      databases !== null && currentDatabase !== null && !listed.includes(currentDatabase)
+        ? [currentDatabase, ...listed]
+        : listed;
+    return rank(all, query, (n) => n, MAX_PER_GROUP);
+  }, [databases, currentDatabase, query]);
 
   const run = (fn: () => void) => () => closeAfter(fn);
 
@@ -386,6 +465,7 @@ export function CommandPalette({
       }}
     >
       <div
+        ref={dialogRef}
         role="dialog"
         aria-modal="true"
         aria-label={strings.palette.label}
