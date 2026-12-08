@@ -137,6 +137,7 @@ pub fn run() {
             commands::sql_session_close,
             commands::sql_execute,
             commands::sql_cancel,
+            commands::schema_graph,
             commands::settings_get,
             commands::settings_set,
             commands::window_set_title,

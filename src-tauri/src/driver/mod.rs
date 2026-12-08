@@ -1,5 +1,6 @@
 pub mod catalog;
 pub mod dml;
+pub mod graph;
 pub mod meta;
 pub mod mongo;
 pub mod mysql;
@@ -23,6 +24,7 @@ use crate::traffic::Traffic;
 use crate::value::CellValue;
 use catalog::{Catalog, DbRoutine};
 use dml::ApplyOutcome;
+use graph::SchemaGraph;
 use meta::TableInfo;
 use query::{Filter, FilterCombine, Statement};
 use tls::SslConfig;
@@ -246,6 +248,12 @@ pub trait Session: SessionBase {
     /// Functions and procedures of `schema` (PostgreSQL: every non-system schema when
     /// `None`). SQLite has none.
     async fn list_routines(&self, schema: Option<&str>) -> AppResult<Vec<DbRoutine>>;
+    /// The tables of `schema` with their keys and foreign keys, for a diagram, in a fixed
+    /// number of catalog reads (`graph`); `None` = the default schema of the engine.
+    /// Cancellable through `canceller()`. `Invalid` where the driver has none.
+    async fn schema_graph(&self, _schema: Option<&str>) -> AppResult<SchemaGraph> {
+        Err(not_supported())
+    }
 }
 
 /// A live document session (collections of documents instead of SQL tables).
@@ -303,6 +311,8 @@ pub struct Capabilities {
     /// The bytes the workspace moves over the network are counted (`workspace_throughput`):
     /// PostgreSQL, MySQL and MariaDB, direct or through SSH.
     pub throughput: bool,
+    /// ER diagrams of a schema (`Session::schema_graph`): the SQL drivers.
+    pub diagrams: bool,
 }
 
 pub fn capabilities(kind: DriverKind) -> Capabilities {
@@ -315,6 +325,7 @@ pub fn capabilities(kind: DriverKind) -> Capabilities {
         documents: false,
         database_switch: false,
         throughput: true,
+        diagrams: true,
     };
     match kind {
         DriverKind::Postgres => Capabilities {
@@ -337,6 +348,7 @@ pub fn capabilities(kind: DriverKind) -> Capabilities {
             database_switch: false,
             // Not counted: the driver opens its own connections (several hosts, SRV).
             throughput: false,
+            diagrams: false,
         },
     }
 }
@@ -392,6 +404,7 @@ mod tests {
             documents: false,
             database_switch: false,
             throughput: true,
+            diagrams: true,
         };
         assert_eq!(
             capabilities(DriverKind::Postgres),
@@ -420,6 +433,7 @@ mod tests {
             documents: true,
             database_switch: false,
             throughput: false,
+            diagrams: false,
         };
         assert_eq!(capabilities(DriverKind::MongoDb), only_documents);
         let wire = serde_json::to_value(capabilities(DriverKind::Postgres)).unwrap();
@@ -428,7 +442,8 @@ mod tests {
             serde_json::json!({
                 "sqlEditor": true, "gridEditing": true, "routines": true, "ddl": true,
                 "foreignKeys": true, "documents": false, "databaseSwitch": true,
-                "throughput": true
+                "throughput": true,
+                "diagrams": true
             })
         );
     }

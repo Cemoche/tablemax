@@ -10,6 +10,7 @@ use tauri_plugin_dialog::DialogExt;
 
 use crate::driver::catalog::{Catalog, DbRoutine};
 use crate::driver::dml::{ApplyOutcome, RowChange, RowKey};
+use crate::driver::graph::SchemaGraph;
 use crate::driver::meta::TableInfo;
 use crate::driver::query::{Filter, FilterCombine, WherePreview};
 use crate::driver::{DbObject, ObjectRef, PageRequest, ResultSet, RowCount};
@@ -419,6 +420,18 @@ pub async fn sql_execute(
 #[tauri::command]
 pub async fn sql_cancel(state: State<'_, SessionManager>, session_id: String) -> AppResult<()> {
     state.cancel(&session_id).await
+}
+
+/// The ER graph of `schema` (`None` = the engine's default), read on the dedicated SQL
+/// session `session_id` as its batch: `sql_cancel` stops it. Catalog reads only: no
+/// history, no safe mode.
+#[tauri::command]
+pub async fn schema_graph(
+    state: State<'_, SessionManager>,
+    session_id: String,
+    schema: Option<String>,
+) -> AppResult<SchemaGraph> {
+    state.schema_graph(&session_id, schema.as_deref()).await
 }
 
 fn settings_path(app: &AppHandle) -> AppResult<PathBuf> {
