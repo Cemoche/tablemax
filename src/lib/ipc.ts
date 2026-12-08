@@ -341,6 +341,15 @@ export const workspaceSwitchDatabase = (workspaceId: string, database: string) =
 /** Really closes the main window once the session was flushed (Rust held the close back). */
 export const windowCloseConfirmed = () => invoke<void>("window_close_confirmed");
 
+/**
+ * Holds the pending close while the user is asked about pending grid changes (the backend's
+ * fallback no longer closes the window). False when no close is pending.
+ */
+export const windowCloseHold = () => invoke<boolean>("window_close_hold");
+
+/** The user kept the window: the pending close is dropped, the next one asks again. */
+export const windowCloseCancelled = () => invoke<void>("window_close_cancelled");
+
 // ---- Frameless window (commands.rs): done in Rust so the capabilities stay at core:default ----
 
 export const windowMinimize = () => invoke<void>("window_minimize");

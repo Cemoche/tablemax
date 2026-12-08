@@ -176,6 +176,21 @@ test("a connect error is shown in the disconnected workspace", async () => {
   expect(reconnect()).toBeInTheDocument();
 });
 
+test("a restored workspace whose connection was deleted says so and offers Close, not a dead Reconnect", async () => {
+  const user = userEvent.setup();
+  render(<App />);
+  await screen.findByRole("tab", { name: "users" });
+  expect(screen.queryByText(strings.session.connectionDeleted)).toBeNull();
+  // Deleted from the connections screen while the workspace stays open.
+  act(() => useConnections.setState({ items: [] }));
+  expect(await screen.findByText(strings.session.connectionDeleted)).toBeInTheDocument();
+  expect(reconnect()).toBeNull();
+  await user.click(screen.getByRole("button", { name: strings.session.closeWorkspace }));
+  expect(useWorkspaces.getState().workspaces).toEqual([]);
+  expect(ipc.workspaceOpen).not.toHaveBeenCalled();
+  expect(ipc.workspaceClose).not.toHaveBeenCalled();
+});
+
 test("selecting a disconnected workspace in the connections column connects it", async () => {
   const user = userEvent.setup();
   render(<App />);
