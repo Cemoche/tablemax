@@ -47,7 +47,9 @@
 //!   function taking an argument that is not covered (`tests/safety.rs`). MySQL and
 //!   MariaDB have no such catalog to test against.
 //! - Matching is by name only (see `calls_side_effect_function` in `safety.rs`): a user
-//!   function named like a listed one asks for a confirmation too.
+//!   function named like a listed one asks for a confirmation too. In PostgreSQL so does
+//!   a column or a relation named like one after a `.` (`t.setval`), because `x.f` calls
+//!   `f(x)` there.
 
 use crate::driver::Dialect;
 
@@ -109,6 +111,15 @@ const POSTGRES: Names = Names {
         "pg_drop_replication_slot",
         "pg_replication_slot_advance",
         "pg_sync_replication_slots",
+        // 1. Replication origins, name by name: the family has readers, and a prefix
+        //    would also take the `pg_replication_origin_status` view after a `.`.
+        "pg_replication_origin_advance",
+        "pg_replication_origin_create",
+        "pg_replication_origin_drop",
+        "pg_replication_origin_session_reset",
+        "pg_replication_origin_session_setup",
+        "pg_replication_origin_xact_reset",
+        "pg_replication_origin_xact_setup",
         // 1. Index maintenance: rewrites index pages.
         "brin_desummarize_range",
         "brin_summarize_new_values",
@@ -158,12 +169,13 @@ const POSTGRES: Names = Names {
         // 4. Session settings, like `SET` (`current_setting` only reads).
         "set_config",
         // 5. Server files: `lo_export` writes one; adminpack (up to PostgreSQL 16)
-        //    writes, renames and deletes them.
+        //    writes, renames and deletes them, and rotates the log.
         "lo_export",
         "pg_file_rename",
         "pg_file_sync",
         "pg_file_unlink",
         "pg_file_write",
+        "pg_logfile_rotate",
         // 6. Notifications reach every listening session.
         "pg_notify",
         // 6. SQL given as text: the query runs inside the function. Core functions,
@@ -188,9 +200,6 @@ const POSTGRES: Names = Names {
         //    `peek` variants do not, but hold the slot), `pg_logical_emit_message`
         //    writes to the WAL.
         "pg_logical_",
-        // 1. Replication origins: create, drop, advance, session and transaction setup
-        //    (the family's few readers come along).
-        "pg_replication_origin_",
         // 2. `pg_stat_reset`, `pg_stat_reset_shared`, `…_single_table_counters`,
         //    `…_slru`, `…_replication_slot`, `…_subscription_stats`, `…_backend_stats`.
         "pg_stat_reset",
@@ -364,6 +373,10 @@ mod tests {
         assert!(is_listed(pg, "DBLINK_EXEC"));
         assert!(!is_listed(pg, "PG_TERMINATE_BACKEND2"));
         assert!(!is_listed(pg, "PG_ADVISORY"));
+        // Replication origins are listed name by name: the view is not a function.
+        assert!(is_listed(pg, "PG_REPLICATION_ORIGIN_DROP"));
+        assert!(!is_listed(pg, "PG_REPLICATION_ORIGIN_STATUS"));
+        assert!(!is_listed(pg, "PG_REPLICATION_ORIGIN_PROGRESS"));
         assert!(!is_listed(pg, "CURRVAL"));
         assert!(!is_listed(pg, "PG_SLEEP"));
         // A prefix never splits a character of a non-ASCII name.

@@ -134,6 +134,10 @@ async fn confirmed(fx: &Fx, sid: &str, sql: &str) -> Option<CellValue> {
     first_cell(rows_of(sql, run(fx, sid, &[sql], true).await.unwrap()))
 }
 
+/// Characters that look like spaces, or like nothing, and are not ASCII: no-break space,
+/// next line, line separator, ideographic space, byte order mark.
+const NOT_SPACES: [char; 5] = ['\u{a0}', '\u{85}', '\u{2028}', '\u{3000}', '\u{feff}'];
+
 fn int(cell: &CellValue) -> i64 {
     match cell {
         CellValue::Int(n) => *n,
@@ -163,6 +167,12 @@ async fn pg_terminate_and_cancel_backend_need_confirmation_on_prod() {
             format!(
                 "select * from pg_stat_activity where pid = {pid} and pg_terminate_backend(pid)"
             ),
+            // Attribute notation: PostgreSQL calls f(x) for x.f, without a parenthesis.
+            format!("select ({pid}).pg_terminate_backend"),
+            format!("select ({pid}).\"pg_cancel_backend\""),
+            format!("select (pid).pg_cancel_backend from pg_stat_activity where pid = {pid}"),
+            format!("select pid.pg_terminate_backend from pg_stat_activity where pid = {pid}"),
+            format!("select ({pid}) . U&\"pg\\005fterminate_backend\""),
         ] {
             assert_needs_confirmation(&fx, &sid, &sql).await;
         }
@@ -183,8 +193,8 @@ async fn pg_terminate_and_cancel_backend_need_confirmation_on_prod() {
         assert_eq!(err.kind, ErrorKind::ConfirmationRequired);
         assert_eq!(err.message, "1");
 
-        // Confirmed, it runs.
-        let done = confirmed(&fx, &sid, &terminate).await;
+        // Confirmed, it runs: the attribute notation is a real call.
+        let done = confirmed(&fx, &sid, &format!("select ({pid}).pg_terminate_backend")).await;
         assert_eq!(done, Some(CellValue::Bool(true)), "{url}");
     }
 }
@@ -211,6 +221,10 @@ async fn pg_sequence_lock_and_setting_calls_need_confirmation_on_prod() {
             format!("select pg_advisory_lock({key})"),
             format!("select pg_try_advisory_lock({key})"),
             "select set_config('application_name', 'issue-374', false)".to_string(),
+            // Attribute notation.
+            format!("select ('{seq}'::regclass).nextval"),
+            format!("select ({key}::bigint).pg_advisory_lock"),
+            format!("select ({key}::bigint).\"pg_try_advisory_lock\""),
         ] {
             assert_needs_confirmation(&fx, &sid, &sql).await;
         }
@@ -234,9 +248,25 @@ async fn pg_sequence_lock_and_setting_calls_need_confirmation_on_prod() {
             1,
             "{url}"
         );
+        // The attribute notation is a real call: confirmed, it advances the sequence
+        // and takes the lock.
+        let second = confirmed(&fx, &sid, &format!("select ('{seq}'::regclass).nextval")).await;
+        assert_eq!(second.as_ref().map(int), Some(2), "{url}");
 
-        confirmed(&fx, &sid, &format!("select pg_advisory_lock({key})")).await;
+        confirmed(
+            &fx,
+            &sid,
+            &format!("select ({key}::bigint).pg_advisory_lock"),
+        )
+        .await;
         assert_eq!(int(&read(&fx, &sid, &held).await), 1, "{url}");
+        // A non-ASCII "space" or a byte order mark is an identifier character for
+        // PostgreSQL, as the classifier reads it: these are column aliases, not `INTO`
+        // (it would be a syntax error) or a skipped mark.
+        for c in NOT_SPACES {
+            let alias = format!("select 7 as a{c}into, 8 as {c}update");
+            assert_eq!(int(&read(&fx, &sid, &alias).await), 7, "{url}: {c:?}");
+        }
         assert_needs_confirmation(&fx, &sid, &format!("select pg_advisory_unlock({key})")).await;
         assert_eq!(int(&read(&fx, &sid, &held).await), 1, "{url}");
         confirmed(&fx, &sid, "select pg_advisory_unlock_all()").await;
@@ -382,6 +412,9 @@ const PG_REVIEWED_HARMLESS: &[&str] = &[
     "pg_read_file",
     "pg_read_file_old",
     "pg_relation_size",
+    "pg_replication_origin_progress",
+    "pg_replication_origin_session_is_setup",
+    "pg_replication_origin_session_progress",
     "pg_safe_snapshot_blocking_pids",
     "pg_sequence_last_value",
     "pg_show_all_file_settings",
@@ -507,6 +540,42 @@ async fn mysql_named_lock_calls_need_confirmation_on_prod() {
         assert_eq!(int(&read(&fx, &sid, &free).await), 0, "{url}");
         let released = confirmed(&fx, &sid, &format!("select release_lock('{lock}')")).await;
         assert_eq!(released.as_ref().map(int), Some(1), "{url}");
+    }
+}
+
+/// A single-byte client character set makes a space of one byte of some non-ASCII
+/// characters (0xA0 in latin1: the second byte of `à` and of U+00A0), so what is one
+/// name for the classifier and for a UTF-8 session is a name, a space and a keyword.
+#[tokio::test]
+async fn mysql_words_cut_by_a_single_byte_charset_need_confirmation_on_prod() {
+    for (index, url) in mysql_urls().iter().enumerate() {
+        let kind = if index == 0 {
+            DriverKind::MySql
+        } else {
+            DriverKind::MariaDb
+        };
+        let fx = fixture();
+        let ws = prod_workspace(&fx, url, kind).await;
+        let sid = fx.mgr.open_sql_session(&ws).await.unwrap();
+        // With the driver's UTF-8 session these characters are part of the alias (a
+        // space there would be a syntax error).
+        for c in NOT_SPACES.into_iter().chain(['\u{e0}']) {
+            let alias = format!("select 7 as a{c}b, 8 as {c}c");
+            assert_eq!(int(&read(&fx, &sid, &alias).await), 7, "{url}: {c:?}");
+        }
+
+        confirmed(&fx, &sid, "set names latin1").await;
+        let write = "select 1 as a\u{e0}into @issue374v";
+        assert_needs_confirmation(&fx, &sid, write).await;
+        assert_needs_confirmation(&fx, &sid, "select 2 as a\u{a0}into @issue374v").await;
+        assert_eq!(
+            int(&read(&fx, &sid, "select @issue374v is null").await),
+            1,
+            "{url}"
+        );
+        // Confirmed, the server does read it as `… AS aÃ INTO @issue374v`.
+        confirmed(&fx, &sid, write).await;
+        assert_eq!(int(&read(&fx, &sid, "select @issue374v").await), 1, "{url}");
     }
 }
 

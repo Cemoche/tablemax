@@ -156,6 +156,9 @@ fn lexings(dialect: Dialect) -> &'static [Lexing] {
     }
 }
 
+/// The byte order mark, U+FEFF (see its SQLite case in [`tokens`]).
+const BOM: char = '\u{feff}';
+
 /// Whitespace for the SQL lexers (ASCII only: other characters can be identifier parts).
 fn is_space(c: char) -> bool {
     matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c')
@@ -312,6 +315,12 @@ fn tokens(chars: &[char], lx: Lexing) -> Option<Vec<Tok>> {
                 }
             }
         } else if is_word_start(c, lx.dialect) {
+            if lx.dialect == Dialect::Sqlite && c == BOM {
+                // SQLite skips a byte order mark at the start of a token like a space:
+                // `\u{feff}update` is `UPDATE`.
+                i += 1;
+                continue;
+            }
             let start = i;
             while i < n && is_word_char(chars[i]) {
                 i += 1;
@@ -320,6 +329,10 @@ fn tokens(chars: &[char], lx: Lexing) -> Option<Vec<Tok>> {
                 .iter()
                 .collect::<String>()
                 .to_ascii_uppercase();
+            if lx.dialect == Dialect::Sqlite && word.contains(BOM) {
+                // Inside a name it should be part of it; not worth trusting.
+                return None;
+            }
             if pg && word == "E" && chars.get(i) == Some(&'\'') {
                 // PostgreSQL escape string: E'…' always takes backslash escapes.
                 i = skip_quoted(chars, i + 1, '\'', true)?;
@@ -371,20 +384,27 @@ fn writes_or_locks(dialect: Dialect, toks: &[Tok]) -> bool {
 /// (`"pg_terminate_backend"(1)`, MySQL `` `get_lock`(…) ``, SQLite `[load_extension](…)`;
 /// string quotes too: no query has a string right before a `(`).
 ///
+/// PostgreSQL also calls `f(x)` when it is written `x.f`, without any `(`
+/// (`(1234).pg_terminate_backend`, `(pid).pg_cancel_backend`, `('s'::regclass).nextval`,
+/// `pid.pg_cancel_backend` for a column `pid`): there, a listed name directly after a
+/// `.` is a call. This takes a column or a relation named like a listed function for
+/// one (`t.setval`, `public.dblink_log`).
+///
 /// Fails closed where the name cannot be compared:
-/// - PostgreSQL `U&"…"(…)`, with or without `UESCAPE`: its Unicode escapes are not
-///   decoded;
+/// - PostgreSQL `U&"…"`, with or without `UESCAPE`, before a `(` or after a `.`: its
+///   Unicode escapes are not decoded;
 /// - MySQL / MariaDB names with a non-ASCII character: both servers look loadable
 ///   functions up through an accent-insensitive collation (`sql_udf.cc`). Native
 ///   functions are not (`gét_lock` does not exist on MySQL 8.4 and MariaDB 11.4).
 ///
-/// Forms without a `(`: MariaDB `NEXT VALUE FOR seq` and `seq.nextval`, and the names
-/// in [`side_effects::bare`] (SQLite table-valued functions are tables too).
+/// Other forms without a `(`: MariaDB `NEXT VALUE FOR seq` and `seq.nextval`, and the
+/// names in [`side_effects::bare`] (SQLite table-valued functions are tables too).
 ///
 /// `SHOW` and `EXPLAIN` are checked like queries: MySQL and MariaDB evaluate the
 /// condition of `SHOW … WHERE`, and run the subquery of a derived table to explain
 /// the query around it (`EXPLAIN SELECT * FROM (SELECT GET_LOCK(…)) t` takes the lock).
 fn calls_side_effect_function(dialect: Dialect, toks: &[Tok]) -> bool {
+    let pg = dialect == Dialect::Postgres;
     let name_at = |i: usize| match toks.get(i)? {
         Tok::Word(w) => Some(w.as_str()),
         Tok::Quoted(q) => q.as_deref(),
@@ -395,22 +415,23 @@ fn calls_side_effect_function(dialect: Dialect, toks: &[Tok]) -> bool {
     };
     toks.iter().enumerate().any(|(i, t)| match t {
         Tok::Open => {
-            i > 0
-                && (name_at(i - 1).is_some_and(listed)
-                    || (dialect == Dialect::Postgres && is_unicode_quoted(&toks[..i])))
-        }
-        Tok::Word(w) if w == "NEXT" => {
-            is_word_at(toks, i + 1, "VALUE") && is_word_at(toks, i + 2, "FOR")
+            i > 0 && (name_at(i - 1).is_some_and(listed) || (pg && is_unicode_quoted(&toks[..i])))
         }
         Tok::Word(_) | Tok::Quoted(Some(_)) => {
             let name = name_at(i).unwrap_or_default();
+            let after_dot = i > 0 && toks[i - 1] == Tok::Punct('.');
             side_effects::bare(dialect)
                 .iter()
                 .any(|b| name.eq_ignore_ascii_case(b))
-                || (dialect == Dialect::MySql
-                    && name == "NEXTVAL"
-                    && i > 0
-                    && toks[i - 1] == Tok::Punct('.'))
+                || (name == "NEXT"
+                    && is_word_at(toks, i + 1, "VALUE")
+                    && is_word_at(toks, i + 2, "FOR"))
+                || (after_dot
+                    && match dialect {
+                        Dialect::Postgres => listed(name) || starts_unicode_quoted(&toks[i..]),
+                        Dialect::MySql => name == "NEXTVAL",
+                        Dialect::Sqlite => false,
+                    })
         }
         _ => false,
     })
@@ -430,7 +451,42 @@ fn is_unicode_quoted(toks: &[Tok]) -> bool {
     matches!(toks, [.., Tok::Word(u), Tok::Punct('&'), Tok::Quoted(_)] if u == "U")
 }
 
+/// True when `toks` starts with a PostgreSQL Unicode-escaped identifier: `U&"…"`.
+fn starts_unicode_quoted(toks: &[Tok]) -> bool {
+    matches!(toks, [Tok::Word(u), Tok::Punct('&'), Tok::Quoted(_), ..] if u == "U")
+}
+
+/// Classifies one reading of a statement. MySQL and MariaDB get a second look when a
+/// word has a non-ASCII character: the classifier reads it as the server does with a
+/// UTF-8 client character set (the driver's), where it is an identifier character.
+/// With a single-byte one (after `SET NAMES latin1`) each of its UTF-8 bytes is a
+/// character of its own, and some are spaces (the second byte of `à` and of a no-break
+/// space is one in latin1): `SELECT 1 AS à INTO @v` without the spaces writes `@v`. So
+/// the statement must also be a read with every such word cut at these characters.
 fn classify_tokens(dialect: Dialect, toks: &[Tok]) -> StatementClass {
+    let class = classify_reading(dialect, toks);
+    let non_ascii_word = |t: &Tok| matches!(t, Tok::Word(w) if !w.is_ascii());
+    if class == StatementClass::Write
+        || dialect != Dialect::MySql
+        || !toks.iter().any(non_ascii_word)
+    {
+        return class;
+    }
+    let mut cut = Vec::with_capacity(toks.len());
+    for tok in toks {
+        match tok {
+            Tok::Word(w) if !w.is_ascii() => cut.extend(
+                w.split(|c: char| !c.is_ascii())
+                    .filter(|part| !part.is_empty())
+                    .map(|part| Tok::Word(part.to_string())),
+            ),
+            other => cut.push(other.clone()),
+        }
+    }
+    classify_reading(dialect, &cut)
+}
+
+fn classify_reading(dialect: Dialect, toks: &[Tok]) -> StatementClass {
     // Code after a `;` is another statement (some drivers run them all in one call).
     let end = toks
         .iter()
@@ -1137,7 +1193,6 @@ mod tests {
                 "select 1 -- pg_terminate_backend(1)",
                 "select 1 /* get_lock('a', 1) load_extension('x') */",
                 "select nextval, setval, get_lock, load_extension from t",
-                "select t.setval from t",
                 "select \"pg_terminate_backend\" from t",
                 "select pg_terminate_backend from t where get_lock in (1, 2)",
                 "select a as pg_terminate_backend from t",
@@ -1173,9 +1228,19 @@ mod tests {
                 "select load_extension('x')",
                 "select U&\"d\\0061t\\+000061\" from t",
                 "select u & \"mask\" from t",
-                // Not PostgreSQL syntax, and no call either.
-                "select s.nextval from s",
                 "select pragma_optimize from t",
+                // After a `.`, only listed names are calls.
+                "select t.name, t.currval, (t.a).lastval from t",
+                "select (1).pg_sleep, (now()).date",
+                "select * from pg_catalog.pg_replication_origin_status",
+                "select * from pg_catalog.pg_stat_activity a where a.pid <> pg_backend_pid()",
+                "select t.U from t where t.U & 1 = 1",
+                "select 1234.5, 1.e3 from t",
+                // A non-ASCII character is an identifier character, whatever it looks
+                // like: these are names, not keywords after a space.
+                "select 1 as a\u{a0}into",
+                "select 1 as \u{feff}update",
+                "select 1 as x\u{3000}delete from t",
             ],
             Read,
         );
@@ -1188,6 +1253,9 @@ mod tests {
                 "select load_file('/etc/hostname')",
                 "select last_insert_id(), uuid(), uuid_short(), connection_id()",
                 "select lastval(s), previous value for s",
+                "select t.setval, t.get_lock from t",
+                "select pr\u{e9}nom, soci\u{e9}t\u{e9} from clients where r\u{e9}gion = 'Ardennes'",
+                "with donn\u{e9}es as (select 1 as a) select a from donn\u{e9}es",
                 "select group_replication_get_write_concurrency()",
                 "select pg_terminate_backend(1)",
                 "select load_extension('x')",
@@ -1204,12 +1272,101 @@ mod tests {
                 "select * from pragma_function_list",
                 "select readfile('x')",
                 "select fts3_tokenizer from t",
+                "select t.setval, t.load_extension from t",
+                // A byte order mark at the start of a token is a space for SQLite.
+                "\u{feff}select 1",
+                "select \u{feff}1 \u{feff}, \u{feff}'a' \u{feff}from \u{feff}t \u{feff}",
+                "select '\u{feff}update', \"a\u{feff}delete\" from t",
                 "select random(), changes(), last_insert_rowid(), sqlite_version()",
                 "select pg_terminate_backend(1)",
                 "select get_lock('a', 1)",
                 "select s.nextval from s",
             ],
             Read,
+        );
+    }
+
+    /// #374 review: PostgreSQL calls `f(x)` when it is written `x.f`, without a `(`.
+    #[test]
+    fn postgres_attribute_notation_is_a_call() {
+        check(
+            &[Dialect::Postgres],
+            &[
+                "select (1234).pg_terminate_backend",
+                "select (2147483646).\"pg_cancel_backend\"",
+                "select (pid).pg_cancel_backend from pg_stat_activity",
+                "select pid.pg_cancel_backend from pg_stat_activity",
+                "select a.pid.pg_terminate_backend from pg_stat_activity a",
+                "select ('zz374seq'::regclass).nextval",
+                "select (374374374::bigint).pg_advisory_lock",
+                "select (pg_backend_pid()).pg_cancel_backend",
+                "select (1234) . PG_TERMINATE_BACKEND",
+                "select (1234)./* now */pg_terminate_backend",
+                "select (1234) -- now\n.\n\"pg_terminate_backend\"",
+                "select (array[1234])[1].pg_terminate_backend",
+                "select ('jobs').lo_import",
+                "select ('s'::regclass).pg_try_advisory_xact_lock_shared",
+                "with k as (select (1234).pg_terminate_backend) select * from k",
+                "select 1 where (1234).pg_terminate_backend",
+                "explain select (1234).pg_terminate_backend",
+                // Unicode escapes are not decoded: any `U&"…"` after a `.`.
+                "select (1234).U&\"pg\\005fterminate_backend\"",
+                "select (1234).u&\"pg!005fterminate_backend\" uescape '!'",
+                // The price: a column or a relation named like a listed function.
+                "select t.setval from t",
+                "select s.nextval from s",
+                "select * from public.dblink_log",
+            ],
+            Write,
+        );
+    }
+
+    /// #374 review: what the server reads as a space and the lexer as part of a word.
+    #[test]
+    fn spaces_only_the_server_sees_are_writes() {
+        // SQLite skips a byte order mark at the start of a token. Already wrong before
+        // #374: these changed rows of a prod database without a confirmation.
+        check(
+            &[Dialect::Sqlite],
+            &[
+                "with x as (select 1) \u{feff}update items set name = 'pwned'",
+                "with x as (select 1) \u{feff}delete from items",
+                "with x as (select 1) \u{feff}replace \u{feff}into items values (1, 'x')",
+                "with x as (select 1) \u{feff}insert into items values (9, 'x')",
+                "select * \u{feff}into t2 from t",
+                "select 1 \u{feff}; \u{feff}delete from items",
+                "\u{feff}\u{feff}delete from items",
+                "explain \u{feff}analyze select 1",
+                "select \u{feff}load_extension('x')",
+                "select load_extension \u{feff}('x')",
+                "select * from \u{feff}pragma_optimize",
+                "select optimize \u{feff}(docs) from docs",
+                // Inside a name it is not worth trusting either way.
+                "select load_extension\u{feff}('x')",
+                "select a\u{feff}b from t",
+                "select 1 as upd\u{feff}ate",
+            ],
+            Write,
+        );
+        // MySQL and MariaDB with a single-byte client character set: every byte of a
+        // non-ASCII character is a character, and 0xA0 is a space in latin1 (the second
+        // byte of U+00A0 and of `à`).
+        check(
+            &[Dialect::MySql],
+            &[
+                "select 1 as a\u{a0}into @v",
+                "select 1 as a\u{e0}into outfile '/tmp/x'",
+                "select 1 as \u{e0}into @v",
+                "select a from t\u{a0}for update",
+                "select a from t x\u{a0}lock in share mode",
+                "with x as (select 1) \u{a0}delete from t",
+                "select 1 as a\u{3000}into @v",
+                "select \u{e0}get_lock('a', 1)",
+                "select get_lock\u{a0}('a', 1)",
+                "show databases where \u{a0}get_lock('a', 1) = 5",
+                "explain select 1 from (select \u{a0}get_lock('a', 1)) t",
+            ],
+            Write,
         );
     }
 

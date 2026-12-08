@@ -248,6 +248,56 @@ async fn side_effect_function_calls_need_confirmation_on_prod() {
     );
 }
 
+/// #374 review: SQLite skips a byte order mark at the start of a token like a space, so
+/// `\u{feff}update` is `UPDATE`. The classifier took it for a name: these ran on a prod
+/// file without a confirmation.
+#[tokio::test]
+async fn writes_behind_a_byte_order_mark_need_confirmation() {
+    let fx = fixture();
+    let (_, sid) = session(&fx, EnvTag::Prod, None).await;
+    let update = "with x as (select 1) \u{feff}update items set name = 'pwned'";
+    for statement in [
+        update,
+        "with x as (select 1) \u{feff}delete from items",
+        "with x as (select 1) \u{feff}replace \u{feff}into items values (1, 'pwned')",
+        "\u{feff}delete from items",
+        "select \u{feff}load_extension('/nonexistent/issue-374.so')",
+        "select load_extension \u{feff}('/nonexistent/issue-374.so')",
+        "select * from \u{feff}pragma_optimize",
+    ] {
+        let events = Events::default();
+        let err = fx
+            .mgr
+            .execute_batch(&sid, sql(&[statement]), false, events.sink())
+            .await
+            .expect_err(statement);
+        assert_eq!(err.kind, ErrorKind::ConfirmationRequired, "{statement}");
+        assert_eq!(err.message, "0", "{statement}");
+        assert!(events.all().is_empty(), "{statement}: {:?}", events.all());
+        assert_eq!(names(&fx.db_path), ["a", "b"], "{statement}");
+    }
+    // A read that starts with one (a file saved with a BOM) still runs unconfirmed.
+    let events = Events::default();
+    fx.mgr
+        .execute_batch(
+            &sid,
+            sql(&["\u{feff}select \u{feff}name from \u{feff}items"]),
+            false,
+            events.sink(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(events.all(), ["started0", "finished0", "batch:false"]);
+    // Confirmed, the engine does run it as an UPDATE: the confirmation was needed.
+    let events = Events::default();
+    fx.mgr
+        .execute_batch(&sid, sql(&[update]), true, events.sink())
+        .await
+        .unwrap();
+    assert_eq!(events.all(), ["started0", "finished0", "batch:false"]);
+    assert_eq!(names(&fx.db_path), ["pwned", "pwned"]);
+}
+
 fn sqlite_names(sql: &str) -> Vec<String> {
     let c = rusqlite::Connection::open_in_memory().unwrap();
     let mut stmt = c.prepare(sql).unwrap();
