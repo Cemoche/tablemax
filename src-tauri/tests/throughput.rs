@@ -54,6 +54,7 @@ fn config(url: &str, kind: DriverKind) -> (ConnectionConfig, Option<String>) {
         ssh: None,
         safe_mode: None,
         mongo: None,
+        redis: None,
     };
     (cfg, p.password)
 }
