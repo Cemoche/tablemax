@@ -287,6 +287,7 @@ const NO_SQL: Capabilities = {
   documents: true,
   databaseSwitch: false,
   throughput: false,
+  boards: false,
 };
 
 test("without the capabilities: no routines, no CREATE and no SELECT script", async () => {
@@ -526,9 +527,8 @@ test("the selection follows the active tab once another tab is shown", async () 
   render(<Live />);
   await userEvent.click(await screen.findByRole("treeitem", { name: "orders" }));
   expect(item("orders")).toHaveAttribute("aria-selected", "true");
-  // A routine click (its menu) selects it; then another tab is shown: the selection follows it.
+  // A routine click selects it; then another tab is shown: the selection follows it.
   await userEvent.click(await screen.findByRole("treeitem", { name: "do_thing" }));
-  await userEvent.keyboard("{Escape}");
   expect(item("do_thing")).toHaveAttribute("aria-selected", "true");
   act(() => useWorkspaces.getState().openTableTab("w1", { schema: "public", name: "Accounts" }));
   expect(item("do_thing")).toHaveAttribute("aria-selected", "false");
@@ -800,4 +800,83 @@ test("column_list_retry: a column list closed while loading, then failed, loads 
   expect(await screen.findByRole("treeitem", { name: "id" })).toBeInTheDocument();
   expect(screen.queryByRole("treeitem", { name: S.columnsFailed("boom") })).toBeNull();
   expect(ipc.tableInfo).toHaveBeenCalledTimes(2);
+});
+
+test("a routine click selects it without opening its menu; Enter, a double click and Shift+F10 open it (#40)", async () => {
+  render(<ObjectSidebar workspace={workspace} />);
+  const fn = await screen.findByRole("treeitem", { name: "do_thing" });
+  await userEvent.click(fn);
+  expect(fn).toHaveAttribute("aria-selected", "true");
+  expect(screen.queryByRole("menu")).toBeNull();
+  // Space, like a click on a table, only selects.
+  fn.focus();
+  await userEvent.keyboard(" ");
+  expect(screen.queryByRole("menu")).toBeNull();
+  await userEvent.keyboard("{Enter}");
+  expect(screen.getByRole("menu")).toBeInTheDocument();
+  await userEvent.keyboard("{Escape}");
+  expect(fn).toHaveFocus();
+  await userEvent.dblClick(fn);
+  expect(screen.getByRole("menu")).toBeInTheDocument();
+  await userEvent.keyboard("{Escape}");
+  await userEvent.keyboard("{Shift>}{F10}{/Shift}");
+  expect(screen.getByRole("menu")).toBeInTheDocument();
+});
+
+test("an open menu closes on Reload and on another schema, the focus back on the tree (#40)", async () => {
+  const Live = () => <ObjectSidebar workspace={useWorkspaces((s) => s.workspaces[0])} />;
+  render(<Live />);
+  const orders = await screen.findByRole("treeitem", { name: "orders" });
+  orders.focus();
+  await userEvent.keyboard("{Shift>}{F10}{/Shift}");
+  expect(screen.getByRole("menu")).toBeInTheDocument();
+  // The toolbar's Reload (Mod+R), pressed while the menu has the focus.
+  act(() => useChrome.getState().requestReload("w1"));
+  expect(screen.queryByRole("menu")).toBeNull();
+  await waitFor(() => expect(item("orders")).toHaveFocus());
+
+  await userEvent.keyboard("{Shift>}{F10}{/Shift}");
+  expect(screen.getByRole("menu")).toBeInTheDocument();
+  act(() => useWorkspaces.getState().setSchema("w1", "audit"));
+  expect(screen.queryByRole("menu")).toBeNull();
+});
+
+test("Ctrl+Tab moves the highlight with the active tab, also after a row was clicked (#40)", async () => {
+  const Live = () => <ObjectSidebar workspace={useWorkspaces((s) => s.workspaces[0])} />;
+  render(<Live />);
+  const s = useWorkspaces.getState();
+  act(() => {
+    s.openTableTab("w1", { schema: "public", name: "orders" });
+    s.openTableTab("w1", { schema: "public", name: "Accounts" });
+  });
+  const [orders, accounts] = useWorkspaces.getState().workspaces[0].tabs;
+  expect(await screen.findByRole("treeitem", { name: "Accounts" })).toHaveAttribute("aria-selected", "true");
+  await userEvent.click(item("do_thing"));
+  // The tab switcher (Ctrl+Tab) activates the tab it lands on.
+  act(() => useWorkspaces.getState().activateTab("w1", orders.id));
+  expect(item("orders")).toHaveAttribute("aria-selected", "true");
+  expect(item("do_thing")).toHaveAttribute("aria-selected", "false");
+  act(() => useWorkspaces.getState().activateTab("w1", accounts.id));
+  expect(item("Accounts")).toHaveAttribute("aria-selected", "true");
+  expect(item("orders")).toHaveAttribute("aria-selected", "false");
+});
+
+test("a database switch lists the new database once, never with the old schema (#40)", async () => {
+  vi.mocked(ipc.workspaceSwitchDatabase).mockResolvedValue({ workspaceId: "w1", dialect: "postgres", database: "other" } as never);
+  useWorkspaces.setState({ workspaces: [{ ...workspace, database: "app", currentSchema: "audit" }] });
+  const Live = () => <ObjectSidebar workspace={useWorkspaces((s) => s.workspaces[0])} />;
+  render(<Live />);
+  await screen.findByRole("treeitem", { name: "orders" });
+  expect(ipc.objectsList).toHaveBeenCalledTimes(1);
+  vi.mocked(ipc.schemasList).mockResolvedValue(["public"]);
+  await act(() => useWorkspaces.getState().switchDatabase("w1", "other"));
+  await waitFor(() => expect(ipc.objectsList).toHaveBeenCalledTimes(2));
+  expect(vi.mocked(ipc.objectsList).mock.calls).toEqual([
+    ["w1", "audit"],
+    ["w1", "public"],
+  ]);
+  expect(vi.mocked(ipc.routinesList).mock.calls).toEqual([
+    ["w1", "audit"],
+    ["w1", "public"],
+  ]);
 });

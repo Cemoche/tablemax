@@ -7,8 +7,8 @@
 //! editor font family outside the safe grammar
 //! (`is_valid_font_family`) is reset to "" (the default font) by `clamped`, on load and on
 //! save alike, without touching the other fields. Keymap entries with an unknown action id
-//! or a spec outside the shortcut grammar (`is_valid_shortcut`) are dropped one by one; a
-//! malformed keymap never makes the load fail.
+//! or a value that is not a list of specs in the shortcut grammar (`is_valid_keymap_entry`)
+//! are dropped one by one; a malformed keymap never makes the load fail.
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -189,11 +189,37 @@ pub fn is_valid_shortcut(spec: &str) -> bool {
     (function_key || char_key || named_key) && (function_key || seen.iter().any(|m| *m != "Shift"))
 }
 
-/// The entries of `keymap` with a known action id and a valid spec, at most `max` of them.
+/// Most combinations one keymap entry lists (an action has 3 at most by default).
+pub const KEYMAP_COMBOS_MAX: usize = 4;
+
+/// A keymap entry lists the action's combinations, main one first (#156): one spec, or
+/// several separated by single spaces (no spec contains one), each valid
+/// (`is_valid_shortcut`), no two the same (modifiers in any order), at most
+/// `KEYMAP_COMBOS_MAX`. Mirrors `keymapEntrySpecs` in src/lib/keymapRegistry.ts.
+pub fn is_valid_keymap_entry(entry: &str) -> bool {
+    let specs: Vec<&str> = entry.split(' ').collect();
+    if specs.len() > KEYMAP_COMBOS_MAX || !specs.iter().all(|s| is_valid_shortcut(s)) {
+        return false;
+    }
+    // Modifiers in a fixed order, so `Mod+Shift+J` and `Shift+Mod+J` are one combination.
+    let sorted: std::collections::BTreeSet<String> = specs
+        .iter()
+        .map(|s| {
+            let mut parts: Vec<&str> = s.split('+').collect();
+            let key = parts.pop().unwrap_or_default();
+            parts.sort_unstable();
+            parts.push(key);
+            parts.join("+")
+        })
+        .collect();
+    sorted.len() == specs.len()
+}
+
+/// The entries of `keymap` with a known action id and a valid entry, at most `max` of them.
 fn clean_keymap(keymap: BTreeMap<String, String>, max: usize) -> BTreeMap<String, String> {
     keymap
         .into_iter()
-        .filter(|(id, spec)| KEYMAP_ACTION_IDS.contains(&id.as_str()) && is_valid_shortcut(spec))
+        .filter(|(id, spec)| KEYMAP_ACTION_IDS.contains(&id.as_str()) && is_valid_keymap_entry(spec))
         .take(max)
         .collect()
 }
@@ -239,7 +265,8 @@ pub struct Settings {
     pub exact_count_threshold: u64,
     pub auto_limit_default: bool,
     pub auto_limit_value: u32,
-    /// Action id to shortcut; empty = defaults. Cleaned by `clamped` (`clean_keymap`).
+    /// Action id to its combinations (one spec, or several separated by spaces, #156);
+    /// empty = defaults. Cleaned by `clamped` (`clean_keymap`).
     #[serde(deserialize_with = "lenient_keymap")]
     pub keymap: BTreeMap<String, String>,
     /// Zoom factor of the whole interface (`commands::window_set_zoom`); 1.0 = 100 %.
@@ -247,7 +274,8 @@ pub struct Settings {
     /// Font size of the data: grid and sidebar tree.
     pub data_font_size: u32,
     /// Native window decorations instead of the frameless window with the toolbar as its
-    /// title bar; applied at startup (`commands::apply_window_settings`).
+    /// title bar; applied at startup, when `setup` builds the window
+    /// (`commands::main_window_config`).
     pub use_system_title_bar: bool,
 }
 
@@ -1014,6 +1042,37 @@ mod tests {
             BTreeMap::from([("editor.run".to_string(), "Mod+Shift+R".to_string())])
         );
         assert_eq!(c.page_size, 100);
+    }
+
+    #[test]
+    fn a_keymap_entry_may_list_several_combinations() {
+        // #156: the action's whole list, main combination first, one space between specs
+        // (mirrors `keymapEntrySpecs` in src/lib/keymapRegistry.ts).
+        for ok in ["Mod+K", "Ctrl+Tab Mod+J Mod+PageDown", "F1 F2 F3 F4"] {
+            assert!(is_valid_keymap_entry(ok), "should accept {ok:?}");
+        }
+        for bad in [
+            "",
+            " ",
+            "Mod+K ",
+            " Mod+K",
+            "Mod+K  Mod+J",
+            "Mod+K Mod-J",
+            "Mod+K,Mod+J",
+            "Mod+K\tMod+J",
+            "F1 F2 F3 F4 F5",
+            "Mod+J Mod+J",
+            "Mod+Shift+J Shift+Mod+J",
+        ] {
+            assert!(!is_valid_keymap_entry(bad), "should reject {bad:?}");
+        }
+        let mut s = Settings::default();
+        s.keymap.insert("tab.next".into(), "Ctrl+Tab Mod+J Mod+PageDown".into());
+        s.keymap.insert("tab.previous".into(), "Ctrl+Shift+Tab Mod-K".into());
+        assert_eq!(
+            s.clamped().keymap,
+            BTreeMap::from([("tab.next".to_string(), "Ctrl+Tab Mod+J Mod+PageDown".to_string())])
+        );
     }
 
     #[test]

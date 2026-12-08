@@ -86,7 +86,7 @@ works by hand.
   `revert`/`am` on a `main`/`master` checkout of this repo (gitignored files excepted);
   `.claude/settings.json` asks before `git push` and GitHub writes (`gh issue create|edit`,
   `gh pr create|edit|merge`) and denies force pushes, pushes to `main` and
-  `gh pr merge --admin`; CI runs on every push and PR. No branch protection is configured on
+  `gh pr merge --admin`; CI runs on every PR (open one, a draft is fine, to get CI on a branch). No branch protection is configured on
   GitHub yet, so GitHub itself enforces nothing.
 - New issue from a description: **`/new-issue <text>`**, or just describe the bug, fix or
   feature and ask to file it (form sections, labels, size, duplicate check, preview, board).

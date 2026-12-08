@@ -25,11 +25,6 @@ interface SettingsState {
   settings: Settings;
   loaded: boolean;
   /**
-   * `useSystemTitleBar` as loaded at startup, which is when Rust applies it: the window
-   * keeps that title bar until the next start, whatever the settings say meanwhile.
-   */
-  systemTitleBar: boolean;
-  /**
    * Message of the last failed load/update, an older update's included; cleared by the next
    * successful load or latest update (which stored every change shown).
    */
@@ -71,10 +66,13 @@ const enqueue = (run: () => Promise<void>): Promise<void> => {
   return done;
 };
 
+/** `stored` with the changes not stored yet on top: what to show once it is read. */
+const withPending = (stored: Settings): Settings =>
+  cleaned(pending.reduce<Settings>((s, p) => ({ ...s, ...p.patch }), stored));
+
 export const useSettings = create<SettingsState>((set, get) => ({
   settings: DEFAULT_SETTINGS,
   loaded: false,
-  systemTitleBar: false,
   error: null,
   confirmed: DEFAULT_SETTINGS,
   load: () =>
@@ -82,10 +80,10 @@ export const useSettings = create<SettingsState>((set, get) => ({
       try {
         const stored = cleaned(await ipc.settingsGet());
         // Changes asked meanwhile stay on screen, on top of what was read; their updates send them next.
-        const settings = cleaned(pending.reduce<Settings>((s, p) => ({ ...s, ...p.patch }), stored));
+        const settings = withPending(stored);
         applyTheme(settings.theme);
         applyInterfaceScale(settings.interfaceScale);
-        set({ settings, confirmed: stored, loaded: true, error: null, systemTitleBar: stored.useSystemTitleBar });
+        set({ settings, confirmed: stored, loaded: true, error: null });
       } catch (e) {
         set({ loaded: true, error: toAppError(e).message });
       }

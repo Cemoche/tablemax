@@ -1,4 +1,4 @@
-import { KEYMAP_ACTIONS, isValidShortcut } from "../../lib/keymapRegistry";
+import { KEYMAP_ACTIONS, keymapEntrySpecs } from "../../lib/keymapRegistry";
 
 /** Inclusive bounds of the numeric settings. They mirror the constants of src-tauri/src/settings.rs. */
 export const SETTINGS_BOUNDS = {
@@ -62,8 +62,8 @@ export const KEYMAP_MAX_ENTRIES = 96;
 
 /**
  * Mirrors the keymap cleaning of `Settings::clamped` in src-tauri/src/settings.rs: only
- * entries with a known action id and a string value in the shortcut grammar
- * (`isValidShortcut`), at most `max` of them; anything but a plain object gives `{}`.
+ * entries with a known action id and a valid entry (`keymapEntrySpecs`: one or more specs in
+ * the shortcut grammar), at most `max` of them; anything but a plain object gives `{}`.
  */
 export function cleanKeymap(raw: unknown, max: number = KEYMAP_MAX_ENTRIES): Record<string, string> {
   const out: Record<string, string> = {};
@@ -73,7 +73,7 @@ export function cleanKeymap(raw: unknown, max: number = KEYMAP_MAX_ENTRIES): Rec
     if (kept >= max) break;
     if (!Object.prototype.hasOwnProperty.call(raw, id)) continue;
     const spec = (raw as Record<string, unknown>)[id];
-    if (typeof spec === "string" && isValidShortcut(spec)) {
+    if (typeof spec === "string" && keymapEntrySpecs(spec) !== null) {
       out[id] = spec;
       kept++;
     }
