@@ -158,3 +158,35 @@ test("an entry with a checked state is a radio item: aria-checked, and the arrow
   await userEvent.keyboard("{Enter}");
   expect(pick).toHaveBeenCalledOnce();
 });
+
+test("an off entry that says why stays reachable by the arrow keys and does nothing (#44)", async () => {
+  const onClose = vi.fn();
+  const why = vi.fn();
+  render(
+    <GridContextMenu
+      x={10}
+      y={20}
+      label="Row actions"
+      items={[
+        { label: "Quick Look", onSelect: vi.fn() },
+        { label: "Open referenced row: a binary key cannot be matched", disabled: true, reachable: true, onSelect: why },
+        { label: "Native off", disabled: true, onSelect: vi.fn() },
+      ]}
+      onClose={onClose}
+    />,
+  );
+  const reason = screen.getByRole("menuitem", { name: /binary key/ });
+  expect(reason).toHaveAttribute("aria-disabled", "true");
+  expect(reason).not.toBeDisabled();
+  expect(screen.getByRole("menuitem", { name: "Quick Look" })).toHaveFocus();
+  await userEvent.keyboard("{ArrowDown}");
+  expect(reason).toHaveFocus();
+  // The natively disabled one is skipped: back to the first.
+  await userEvent.keyboard("{ArrowDown}");
+  expect(screen.getByRole("menuitem", { name: "Quick Look" })).toHaveFocus();
+  await userEvent.click(reason);
+  reason.focus();
+  await userEvent.keyboard("{Enter}{ }");
+  expect(why).not.toHaveBeenCalled();
+  expect(onClose).not.toHaveBeenCalled();
+});

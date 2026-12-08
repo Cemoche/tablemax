@@ -1,17 +1,27 @@
 name: CI
 
-# Every pull request to main (checks the merge result), and by hand for a branch without a
-# PR. Pushes alone no longer run it: with a PR open, a push ran every job twice (push and
-# pull_request), which filled the Actions queue. Open the PR (a draft is fine) to get CI.
+# Every pull request to main (checks the merge result), every push to main, and by hand for a
+# branch without a PR. Pushes to other branches do not run it: with a PR open, a push ran
+# every job twice (push and pull_request), which filled the Actions queue. Open the PR (a
+# draft is fine) to get CI.
+#
+# The run on main does two things. It tells us that main itself is green: two pull requests
+# that are each green can break main together. And it is the only run that saves the Rust
+# cache: a cache saved by a pull request is scoped to that pull request, so no other run can
+# use it and it only eats the 10 GB repository limit.
 on:
   pull_request:
     branches: [main]
+  push:
+    branches: [main]
   workflow_dispatch:
 
-# One run per event and ref: a new push cancels the previous run of the same branch.
+# One run per event and ref: a new push cancels the previous run of the same pull request.
+# On main a run is never cancelled (it would never finish on a busy day, and nothing would
+# save the cache): GitHub keeps the run in progress and only the latest waiting one.
 concurrency:
   group: ci-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name != 'push' }}
 
 permissions:
   contents: read
@@ -41,7 +51,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     # The test stack's compose project and host ports, spelled out (scripts/test-dbs.sh
-    # defaults): the logs step below reads the same project.
+    # defaults): the logs step below reads the same project. SQL Server is not started here
+    # (its tests skip); sqlserver.yml runs them when a pull request touches SQL Server.
     env:
       TABLEMAX_TEST_PROJECT: tablemax-test-ci
       TABLEMAX_TEST_PG_PORT: "54321"
@@ -49,6 +60,8 @@ jobs:
       TABLEMAX_TEST_MARIADB_PORT: "33062"
       TABLEMAX_TEST_SSH_PORT: "2222"
       TABLEMAX_TEST_MONGO_PORT: "27117"
+      TABLEMAX_TEST_CLICKHOUSE_PORT: "18123"
+      TABLEMAX_TEST_CLICKHOUSE_TLS_PORT: "18443"
     steps:
       - uses: actions/checkout@v7
       - name: System packages (Tauri, test tools)
@@ -63,6 +76,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Clippy, tests included (the Rust half of pnpm lint)
         run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
       - name: Start the test databases and sshd

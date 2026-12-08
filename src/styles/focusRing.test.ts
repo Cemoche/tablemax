@@ -109,6 +109,11 @@ const ALLOWED: { file: string; has: string; reason: string }[] = [
     has: "absolute top-full z-50 mt-1.5 w-80",
     reason: "a popover container focused by code (tabIndex -1); its controls draw the ring",
   },
+  {
+    file: "src/features/transfer/TransferCenter.tsx",
+    has: "absolute top-full right-0 z-50 mt-1.5 flex max-h-96 w-80",
+    reason: "a popover container focused by code (tabIndex -1); its controls draw the ring",
+  },
 ];
 
 // The exception lists spell paths with "/"; the scan gives the OS separator ("\\" on Windows).
@@ -222,7 +227,8 @@ test("checkbox_accent: native checkboxes and radios take --accent-control, never
 type Scope = Record<string, string[]>;
 
 function constants(text: string): Scope {
-  const out: Scope = {};
+  // No prototype: an imported name like `valueOf` or `toString` is not a constant of every file.
+  const out: Scope = Object.create(null);
   const add = (name: string, value: string) => (out[name] ??= []).push(value);
   // A constant, or a function of a few arguments returning one (`const tab = (on) => \`…\``).
   const value = /(?:^|\n)\s*(?:export )?const (\w+)\s*=\s*(?:\([^()]*\)\s*=>\s*)?("(?:[^"\\\n]|\\.)*"|`(?:[^`\\]|\\.)*`)/g;

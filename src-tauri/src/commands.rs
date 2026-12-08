@@ -11,6 +11,7 @@ use tauri_plugin_dialog::DialogExt;
 
 use crate::driver::catalog::{Catalog, DbRoutine};
 use crate::driver::dml::{ApplyOutcome, RowChange, RowKey};
+use crate::driver::graph::SchemaGraph;
 use crate::driver::meta::TableInfo;
 use crate::driver::query::{Filter, FilterCombine, WherePreview};
 use crate::driver::{DbObject, ObjectRef, PageRequest, ResultSet, RowCount};
@@ -423,6 +424,43 @@ pub async fn sql_cancel(state: State<'_, SessionManager>, session_id: String) ->
     state.cancel(&session_id).await
 }
 
+/// Cancels a file transfer (export or import): re-sends its driver cancel until it ends,
+/// for at most `CANCEL_TIMEOUT`. An unknown or finished job is a no-op. The job reports
+/// `cancelled` on its own event channel.
+#[tauri::command]
+pub async fn transfer_cancel(state: State<'_, SessionManager>, job_id: String) -> AppResult<()> {
+    state.transfers().cancel(&job_id).await
+}
+
+/// Refuses diagram commands while they are experimental (`enabled` is
+/// `experimental("diagrams")`); the plan's Task 15 removes this guard.
+fn ensure_diagrams_enabled(enabled: bool) -> AppResult<()> {
+    if enabled {
+        Ok(())
+    } else {
+        Err(AppError::new(
+            ErrorKind::Invalid,
+            format!(
+                "ER diagrams are experimental and switched off; set {}=diagrams to use them",
+                crate::flags::ENV_VAR
+            ),
+        ))
+    }
+}
+
+/// The ER graph of `schema` (`None` = the engine's default), read on the dedicated SQL
+/// session `session_id` as its batch: `sql_cancel` stops it. Catalog reads only: no
+/// history, no safe mode. `Invalid` while `TABLEMAX_EXPERIMENTAL` does not name `diagrams`.
+#[tauri::command]
+pub async fn schema_graph(
+    state: State<'_, SessionManager>,
+    session_id: String,
+    schema: Option<String>,
+) -> AppResult<SchemaGraph> {
+    ensure_diagrams_enabled(crate::flags::experimental("diagrams"))?;
+    state.schema_graph(&session_id, schema.as_deref()).await
+}
+
 fn settings_path(app: &AppHandle) -> AppResult<PathBuf> {
     let dir = app
         .path()
@@ -480,20 +518,23 @@ pub fn window_set_zoom(window: tauri::WebviewWindow, scale: f64) -> AppResult<()
         .map_err(|e| AppError::new(ErrorKind::Io, e.to_string()))
 }
 
-/// The frontend flushed its session: really close the window (see `close_gate`). Does
-/// nothing when no close is pending (a stray call never lets later closes through unasked).
+/// The page of the calling window flushed its session: really close that window (see
+/// `close_gate`). Does nothing when no close of it is pending (a stray call never lets later
+/// closes through unasked). Like the two commands below it acts on the window Tauri resolved
+/// the call from, never on a label sent by a page: a window cannot confirm, hold or cancel
+/// the close of another one.
 #[tauri::command]
 pub fn window_close_confirmed(window: tauri::Window) {
     crate::close_gate::confirm_close(&window);
 }
 
-/// The frontend asks the user before the pending close (pending grid changes): the 2 s
-/// fallback no longer closes the window, which is brought back and focused (closed from the
-/// taskbar while minimized, the question would otherwise show where nobody sees it). False
-/// when no close is pending (or it already went through).
+/// The page of the calling window asks its user before the pending close (pending grid
+/// changes): the 2 s fallback no longer closes that window, which is brought back and focused
+/// (closed from the taskbar while minimized, the question would otherwise show where nobody
+/// sees it). False when no close of it is pending (or it already went through).
 #[tauri::command]
-pub fn window_close_hold(window: tauri::Window, gate: State<'_, crate::close_gate::CloseGate>) -> bool {
-    let held = gate.hold();
+pub fn window_close_hold(window: tauri::Window) -> bool {
+    let held = crate::close_gate::hold_close(&window);
     if held {
         // Best effort: the question shows either way.
         let _ = window.unminimize();
@@ -503,10 +544,11 @@ pub fn window_close_hold(window: tauri::Window, gate: State<'_, crate::close_gat
     held
 }
 
-/// The user kept the window open: the pending close is dropped, the next one asks again.
+/// The user kept the calling window open: its pending close is dropped, the next one asks
+/// again.
 #[tauri::command]
-pub fn window_close_cancelled(gate: State<'_, crate::close_gate::CloseGate>) {
-    gate.cancel();
+pub fn window_close_cancelled(window: tauri::Window) {
+    crate::close_gate::cancel_close(&window);
 }
 
 // ---- Frameless window (toolbar title bar) ----
@@ -637,6 +679,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn schema_graph_needs_the_diagrams_flag() {
+        assert!(ensure_diagrams_enabled(true).is_ok());
+        let err = ensure_diagrams_enabled(false).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Invalid);
+        assert_eq!(
+            err.message,
+            "ER diagrams are experimental and switched off; set TABLEMAX_EXPERIMENTAL=diagrams to use them"
+        );
+    }
+
+    #[test]
     fn file_purpose_serde_names() {
         let p = |s: &str| serde_json::from_value::<FilePurpose>(serde_json::json!(s)).unwrap();
         assert_eq!(p("caCert"), FilePurpose::CaCert);
@@ -670,6 +723,28 @@ mod tests {
         }
         for bad in ["north", "Up", "", "NORTH"] {
             assert!(serde_json::from_value::<ResizeDirection>(serde_json::json!(bad)).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn close_commands_act_on_the_calling_window_only() {
+        // The window a close command acts on is the one Tauri says called it
+        // (`tauri::Window`, resolved from the invoking webview), never a label sent by a
+        // page. So each of these commands takes that window and nothing a page can choose,
+        // and hands it to the gate, which keys on its label (`close_gate::CloseTarget`).
+        let source = include_str!("commands.rs");
+        for (name, call) in [
+            ("window_close_confirmed", "crate::close_gate::confirm_close(&window)"),
+            ("window_close_hold", "crate::close_gate::hold_close(&window)"),
+            ("window_close_cancelled", "crate::close_gate::cancel_close(&window)"),
+        ] {
+            let from = source
+                .find(&format!("pub fn {name}("))
+                .unwrap_or_else(|| panic!("{name} not found"));
+            let command = &source[from..from + source[from..].find("\n}\n").unwrap()];
+            let params = &command[command.find('(').unwrap() + 1..command.find(')').unwrap()];
+            assert_eq!(params.trim().trim_end_matches(','), "window: tauri::Window", "{name}");
+            assert!(command.contains(call), "{name} must call {call}:\n{command}");
         }
     }
 
