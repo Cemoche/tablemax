@@ -62,3 +62,16 @@ test("an i64 beyond 2^53 parsed from the Rust wire JSON keeps its exact digits",
   // What the old Int encoding would have produced: a rounded JS number.
   expect(String(JSON.parse("9223372036854775807"))).not.toBe("9223372036854775807");
 });
+
+test("a float shows at most 15 significant digits but copies its exact value", () => {
+  const c = cellContent({ t: "float", v: 15.299999999999999 });
+  expect(c).toMatchObject({ kind: "number", display: "15.3", copyText: "15.299999999999999" });
+  expect(cellContent({ t: "float", v: 0.1 + 0.2 })).toMatchObject({ display: "0.3", copyText: "0.30000000000000004" });
+  // Values that fit in 15 digits are shown as they are, exponents included.
+  expect(cellContent({ t: "float", v: 123456.789 }).display).toBe("123456.789");
+  expect(cellContent({ t: "float", v: -2.5e-7 }).display).toBe("-2.5e-7");
+  expect(cellContent({ t: "float", v: 1e21 }).display).toBe("1e+21");
+  expect(cellContent({ t: "float", v: 1.2345678901234567e30 }).display).toBe("1.23456789012346e+30");
+  // An int keeps every digit.
+  expect(cellContent({ t: "int", v: 9007199254740991 }).display).toBe("9007199254740991");
+});
