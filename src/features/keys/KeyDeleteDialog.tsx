@@ -10,11 +10,15 @@ import { useModalFocus } from "../../lib/useModalFocus";
 import { type Workspace, useWorkspaces } from "../../stores/workspaces";
 import { tagDotClass } from "../chrome/swatch";
 import { useLiveEnv } from "../workspace/useLiveEnv";
-import { quoteArg, shownKey, visibleKey } from "./stringFormat";
+import { keyLabel, visibleText } from "./keyDisplay";
+import { quoteArg } from "./stringFormat";
 
 const d = strings.keyTab.delete;
 
-/** The most characters of a key name written in the dialog (a key may be megabytes long). */
+/**
+ * The longest key name (UTF-16 units) written whole in the dialog, with its exact command; a
+ * longer one (a key may be megabytes long) is shown by its label.
+ */
 export const DELETE_NAME_SHOWN = 4096;
 
 const btnBase =
@@ -99,13 +103,14 @@ export function KeyDeleteDialog({ workspace, object, onDone, onCancel }: Props) 
     );
   };
 
-  // As drawn: a character that hides or reorders text is written as its bytes (`visibleKey`),
+  // As drawn: a character that hides or reorders text is written as its bytes (`visibleText`),
   // which the command keeps byte for byte ("\xe2\x80\xae" between quotes is that character).
-  const whole = object.name.length > DELETE_NAME_SHOWN ? null : visibleKey(object.name);
-  const cut = whole === null || whole.length > DELETE_NAME_SHOWN;
-  const shown = shownKey(object.name, DELETE_NAME_SHOWN);
-  // The command of a cut name is cut too, never quoted from half a name.
-  const command = d.unlink(cut || whole === null ? shown : quoteArg(whole));
+  // A name too long for the dialog is shown by its label (start, length, fingerprint), and
+  // so is its command: never a command quoted from half a name.
+  const whole = object.name.length > DELETE_NAME_SHOWN ? null : visibleText(object.name);
+  const cut = whole === null;
+  const shown = whole ?? keyLabel(object.name);
+  const command = d.unlink(whole === null ? shown : quoteArg(whole));
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-bg/70">
       <div

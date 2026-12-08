@@ -4,10 +4,10 @@ import { strings } from "../../lib/strings";
 import { TIP_ATTR, TIP_KEY_ATTR, TIP_OVERFLOW_ATTR } from "../../lib/tooltip";
 import type { KeyInfo } from "../../lib/types";
 import { DEFAULT_SETTINGS, useSettings } from "../../stores/settings";
+import { keyLabel } from "./keyDisplay";
 import {
   EXPIRY_RELOAD_MAX_MS,
   EXPIRY_RELOAD_MIN_MS,
-  KEY_NAME_SHOWN,
   KeyHeader,
   expiryReloadFloor,
   formatTtl,
@@ -165,7 +165,7 @@ test("the size of a collection counts elements; the type is the server's word, s
   expect(container.querySelector("img, b, a")).toBeNull();
   // A type as long as a novel stays a few characters in the page.
   update(info({ kind: "x".repeat(5000) }), T0);
-  expect(fact(h.type)?.length).toBeLessThan(100);
+  expect(fact(h.type)?.length).toBeLessThan(320);
 });
 
 test("the key name is the escaped form as is, cut by the layout with a tooltip, and Copy takes it whole", async () => {
@@ -186,7 +186,7 @@ test("the key name is the escaped form as is, cut by the layout with a tooltip, 
   expect(await screen.findByText(h.copied)).toHaveAttribute("role", "status");
 });
 
-test("a name of megabytes is cut in the page (never inside an escape); Copy still takes every byte", async () => {
+test("a name of megabytes is shown by its label (start, length, fingerprint); Copy still takes every byte", async () => {
   vi.useRealTimers();
   const writeText = vi.fn().mockRejectedValue(new Error("denied"));
   Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
@@ -194,9 +194,11 @@ test("a name of megabytes is cut in the page (never inside an escape); Copy stil
   mount({}, { name });
   const heading = screen.getByRole("heading", { level: 2 });
   const shown = heading.textContent ?? "";
-  expect(shown.length).toBeLessThanOrEqual(KEY_NAME_SHOWN + 1);
-  expect(shown.endsWith("\\xff…")).toBe(true);
-  expect((heading.getAttribute(TIP_ATTR) ?? "").length).toBeLessThanOrEqual(KEY_NAME_SHOWN + 1);
+  expect(shown).toBe(keyLabel(name));
+  expect(shown.length).toBeLessThan(320);
+  // Cut between two escapes, then the length and a mark of the whole name.
+  expect(shown).toMatch(/^k:(\\xff)+… \(2,000,002 characters, #[0-9a-f]{16}\)$/);
+  expect(heading.getAttribute(TIP_ATTR)).toBe(shown);
   fireEvent.click(screen.getByRole("button", { name: h.copyName }));
   expect(writeText).toHaveBeenCalledWith(name);
   expect(await screen.findByText(h.copyFailed)).toBeInTheDocument();

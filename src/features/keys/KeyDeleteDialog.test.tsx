@@ -7,6 +7,7 @@ import type { ConnectionConfig, ObjectRef } from "../../lib/types";
 import { useConnections } from "../../stores/connections";
 import { type Tab, type Workspace, keyValueCapabilities, useWorkspaces } from "../../stores/workspaces";
 import { DELETE_NAME_SHOWN, KeyDeleteDialog } from "./KeyDeleteDialog";
+import { keyLabel } from "./keyDisplay";
 
 vi.mock("../../lib/ipc");
 
@@ -193,7 +194,8 @@ test("lookalike_keys_are_other_keys: only the tab of these exact bytes closes, i
     split: { direction: "right", ratio: 0.5, focused: 0, otherActiveTabId: "d" },
   });
   const { onDone } = mount(workspace, decomposed);
-  expect(screen.getByLabelText(d.key).textContent).toBe("cafe\u0301");
+  // The decomposed accent is spelled out: it does not read like the composed "café" of tab a.
+  expect(screen.getByLabelText(d.key).textContent).toBe("cafe\\xcc\\x81");
   fireEvent.click(confirmButton());
   await waitFor(() => expect(onDone).toHaveBeenCalled());
   expect(vi.mocked(ipc.keyDelete).mock.calls[0][1]).toEqual({ schema: "db3", name: "cafe\u0301" });
@@ -205,8 +207,10 @@ test("a key name of megabytes is cut in the dialog and said to be; the whole key
   vi.mocked(ipc.keyDelete).mockResolvedValue(true);
   const name = "big:" + "\\xff".repeat(300_000);
   mount(ws({ tabs: [keyTab("t1", { schema: "db3", name })] }), { schema: "db3", name });
-  expect((screen.getByLabelText(d.key).textContent ?? "").length).toBeLessThanOrEqual(DELETE_NAME_SHOWN + 1);
-  expect((command() ?? "").length).toBeLessThanOrEqual(DELETE_NAME_SHOWN + 8);
+  expect(name.length).toBeGreaterThan(DELETE_NAME_SHOWN);
+  expect(screen.getByLabelText(d.key).textContent).toBe(keyLabel(name));
+  expect((screen.getByLabelText(d.key).textContent ?? "").length).toBeLessThan(320);
+  expect(command()).toBe(d.unlink(keyLabel(name)));
   expect(screen.getByText(d.nameCut(name.length))).toBeInTheDocument();
   fireEvent.click(confirmButton());
   await waitFor(() => expect(tabIds()).toEqual([]));

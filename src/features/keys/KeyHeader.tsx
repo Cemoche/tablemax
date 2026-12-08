@@ -7,16 +7,10 @@ import { strings } from "../../lib/strings";
 import { tip, tipIfCut } from "../../lib/tooltip";
 import type { KeyInfo } from "../../lib/types";
 import { usePaneFocused } from "../workspace/paneContext";
-import { shownKey } from "./stringFormat";
+import { keyLabel } from "./keyDisplay";
 
 const h = strings.keyTab.header;
 
-/**
- * The most characters of a key name, a type or an encoding put in the page: a key may be
- * megabytes long. Copy still takes the whole name.
- */
-export const KEY_NAME_SHOWN = 1024;
-const WORD_SHOWN = 64;
 
 /**
  * The reload at the end of a TTL never comes sooner than this after the info it follows. A
@@ -112,8 +106,9 @@ interface Props {
 
 /**
  * The header of a key tab: name (copy), type, live TTL, size, encoding, memory, Refresh
- * and Delete…. A region named "Key details"; every server text is a text node, cut to a
- * bounded length, its invisible and reordering characters written as bytes (`shownKey`).
+ * and Delete…. A region named "Key details"; every server text is a text node shown by its
+ * label (`keyLabel`: invisible and reordering characters as bytes, a long one cut): a key
+ * may be megabytes long. Copy still takes the whole name.
  */
 export function KeyHeader({
   name,
@@ -143,15 +138,15 @@ export function KeyHeader({
   // The note belongs to the key it was copied from.
   useEffect(() => setCopy("idle"), [name]);
 
-  const shown = shownKey(name, KEY_NAME_SHOWN);
+  const shown = keyLabel(name);
   const facts: { label: string; value: string }[] = [
-    { label: h.type, value: shownKey(info.kind, WORD_SHOWN) },
+    { label: h.type, value: keyLabel(info.kind) },
     { label: h.ttl, value: seconds === null ? h.noExpiry : seconds === 0 ? h.expired : formatTtl(seconds) },
   ];
   if (info.length !== null) {
     facts.push({ label: h.size, value: info.kind === "string" ? strings.keyTab.bytes(info.length) : h.elements(info.length) });
   }
-  if (info.encoding !== null) facts.push({ label: h.encoding, value: shownKey(info.encoding, WORD_SHOWN) });
+  if (info.encoding !== null) facts.push({ label: h.encoding, value: keyLabel(info.encoding) });
   if (info.memoryBytes !== null) facts.push({ label: h.memory, value: strings.keyTab.bytes(info.memoryBytes) });
 
   return (

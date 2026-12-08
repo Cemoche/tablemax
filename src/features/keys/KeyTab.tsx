@@ -11,7 +11,7 @@ import { focusActiveTab } from "../workspace/focusActiveTab";
 import { KeyDeleteDialog } from "./KeyDeleteDialog";
 import { KeyHeader, expiryReloadFloor, ttlOf } from "./KeyHeader";
 import { StringViewer } from "./StringViewer";
-import { shownKey } from "./stringFormat";
+import { keyLabel } from "./keyDisplay";
 
 const k = strings.keyTab;
 
@@ -151,7 +151,7 @@ export function KeyTab({ workspaceId, tabId, object }: Props) {
           <p role="status" className="font-semibold">
             {k.notFound}
           </p>
-          <p className="max-w-full truncate font-mono text-text-2">{shownKey(object.name, 256)}</p>
+          <p className="max-w-full truncate font-mono text-text-2">{keyLabel(object.name)}</p>
           <p className="text-text-2">{k.notFoundHint}</p>
           {refresh}
         </div>

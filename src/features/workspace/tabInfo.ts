@@ -1,6 +1,30 @@
 import { strings } from "../../lib/strings";
 import type { ObjectRef } from "../../lib/types";
-import { type PaneIndex, type Tab, type Workspace, focusedPane, paneMru, paneTabs } from "../../stores/workspaces";
+import {
+  type PaneIndex,
+  type Tab,
+  type Workspace,
+  capabilitiesOf,
+  focusedPane,
+  paneMru,
+  paneTabs,
+} from "../../stores/workspaces";
+import { keyLabel } from "../keys/keyDisplay";
+
+/**
+ * The title a tab is SHOWN with (tab bar, its tooltip and close button, tab switcher, tab
+ * list, palette). The store keeps `title === object.name` for a tab nobody renamed, and in a
+ * key-value workspace that name is a whole Redis key: any bytes, megabytes at worst. Such a
+ * tab is shown by the key's label (`keyLabel`: invisible and reordering characters as
+ * `\xHH`, a long name cut with its length and a fingerprint), never by the raw name. A tab
+ * the user renamed, and every tab of another kind of workspace, keeps its title.
+ */
+export function tabTitle(t: Tab, w: Pick<Workspace, "capabilities" | "dialect" | "kind">): string {
+  if (t.kind === "table" && t.title === t.object.name && capabilitiesOf(w).keyValue) {
+    return keyLabel(t.title);
+  }
+  return t.title;
+}
 
 export const tabKindLabel = (t: Tab) => strings.workspace.tabKind[t.kind];
 export const tabSchema = (t: Tab) => (t.kind === "table" ? (t.object.schema ?? "") : "");

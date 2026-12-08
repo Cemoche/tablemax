@@ -9,6 +9,7 @@ import { parseSnapshot, snapshot } from "../../stores/session";
 import { DEFAULT_SETTINGS, useSettings } from "../../stores/settings";
 import { type Tab, type Workspace, keyValueCapabilities, useWorkspaces } from "../../stores/workspaces";
 import { KeyTab } from "./KeyTab";
+import { keyLabel } from "./keyDisplay";
 
 vi.mock("../../lib/ipc");
 // CodeMirror measures text ranges, which jsdom does not lay out.
@@ -337,14 +338,22 @@ test("lookalike_keys_are_separate_tabs: a tab is one (workspace, database, exact
   expect(useWorkspaces.getState().workspaces[0].activeTabId).toBe(tabs[tabs.length - 1].id);
   // Each tab reads its own key: the name goes to the backend unchanged (never normalised).
   vi.mocked(ipc.keyInfo).mockResolvedValue(info({ kind: "hash" }));
+  const shownNames: string[] = [];
   for (const t of tabs) {
     if (t.kind !== "table") continue;
     const view = render(<KeyTab workspaceId="w1" tabId={t.id} object={t.object} />);
     await waitFor(() => expect(header()).toBeInTheDocument());
     expect(vi.mocked(ipc.keyInfo).mock.lastCall?.[1]).toEqual(t.object);
-    expect(screen.getByRole("heading", { level: 2 }).textContent).toBe(t.object.name);
+    // Shown by its label: the name itself, or its escaped spelling when the eye could not
+    // tell it from another (decomposed accent, a space at the end).
+    const shown = screen.getByRole("heading", { level: 2 }).textContent ?? "";
+    expect(shown).toBe(keyLabel(t.object.name));
+    shownNames.push(`${t.object.schema} ${shown}`);
     view.unmount();
   }
+  expect(new Set(shownNames).size).toBe(LOOKALIKES.length);
+  expect(shownNames).toContain("db3 cafe\\xcc\\x81");
+  expect(shownNames).toContain("db3 A\\x20");
 });
 
 test("key_tabs_come_back_from_the_session_byte_for_byte (a key tab is a table tab: restored with the others)", () => {

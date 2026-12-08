@@ -784,6 +784,9 @@ export const strings = {
     refresh: "Refresh",
     refreshing: "Refreshing…",
     noViewer: "No viewer for this type yet",
+    /** A key name too long to show: its start, its length and a fingerprint of the whole name. */
+    longName: (head: string, chars: number, fingerprint: string) =>
+      `${head}… (${chars.toLocaleString("en-US")} characters, #${fingerprint})`,
     header: {
       label: "Key details",
       copyName: "Copy key name",
