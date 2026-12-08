@@ -1397,10 +1397,19 @@ fn has_dollar_quote(sql: &str, modes: Modes) -> bool {
     })
 }
 
+/// True when `sql` holds a comment that never ends, or an executable comment that
+/// servers would not all end at the same place (see [`lex`]).
+fn has_untrusted_comment(sql: &str, modes: Modes) -> bool {
+    [false, true]
+        .into_iter()
+        .any(|exec_as_comment| lex(sql, modes, exec_as_comment).untrusted)
+}
+
 /// Why `sql` must not be sent, checked before anything reaches the server: an unsafe
 /// client character set (only an ASCII-only `SET …` passes, to switch back), a NUL
 /// byte (the servers end a line comment there, the lexer at the end of the line), a
-/// dollar-quoted body, or more than one statement.
+/// dollar-quoted body, a comment the servers would not all read alike, or more than
+/// one statement.
 fn refusal(
     sql: &str,
     modes: Modes,
@@ -1433,6 +1442,9 @@ fn refusal(
             "dollar-quoted bodies are not supported",
         ));
     }
+    if has_untrusted_comment(sql, modes) {
+        return Some(AppError::new(ErrorKind::Invalid, UNTRUSTED_COMMENT));
+    }
     if has_multiple_statements(sql, modes) {
         return Some(AppError::new(
             ErrorKind::Invalid,
@@ -1441,6 +1453,10 @@ fn refusal(
     }
     None
 }
+
+/// The refusal of [`has_untrusted_comment`].
+const UNTRUSTED_COMMENT: &str = "a comment without an end, or a /*! … */ comment that not every \
+     server reads the same way, is not supported";
 
 /// What the single-statement guard answers for `sql` on a session whose `sql_mode` is
 /// `sql_mode` (client character set: a safe one): `None` when the text would be sent,
@@ -2961,6 +2977,16 @@ mod tests {
         ] {
             assert!(has_multiple_statements(sql, DEFAULT), "{sql}");
         }
+        let said = |sql: &str| refusal(sql, DEFAULT, None, false).map(|e| e.message);
+        assert_eq!(said("select 1;/*").as_deref(), Some(UNTRUSTED_COMMENT));
+        assert_eq!(
+            said("select 1 /*!99999 /* */ # */; delete from t").as_deref(),
+            Some(UNTRUSTED_COMMENT)
+        );
+        assert_eq!(
+            said("select 1; delete from t").as_deref(),
+            Some("execute accepts exactly one statement")
+        );
         assert!(!has_multiple_statements("select 1;/**/", DEFAULT));
         assert!(!has_multiple_statements(
             "select 1; /* closed */ -- c",

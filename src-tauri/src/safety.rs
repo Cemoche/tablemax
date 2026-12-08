@@ -81,13 +81,13 @@ pub fn classify(dialect: Dialect, sql: &str) -> StatementClass {
         return StatementClass::Write;
     }
     let chars: Vec<char> = sql.chars().collect();
-    // Without an executable comment there is one reading of them.
-    let exec_readings =
-        if dialect == Dialect::MySql && (sql.contains("/*!") || sql.contains("/*M!")) {
-            1 << MAX_EXEC_COMMENTS
-        } else {
-            1
-        };
+    // Each executable comment a reading can meet doubles the readings (none: one).
+    let exec_comments = if dialect == Dialect::MySql {
+        sql.matches("/*!").count() + sql.matches("/*M!").count()
+    } else {
+        0
+    };
+    let exec_readings = 1 << exec_comments.min(MAX_EXEC_COMMENTS as usize);
     for &lexing in lexings(dialect) {
         for exec_code in 0..exec_readings {
             match tokens(
