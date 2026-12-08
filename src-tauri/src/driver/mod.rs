@@ -4,6 +4,7 @@ pub mod meta;
 pub mod mongo;
 pub mod mysql;
 pub mod postgres;
+pub mod processes;
 pub mod query;
 pub mod sql;
 pub mod sqlite;
@@ -303,6 +304,9 @@ pub struct Capabilities {
     /// The bytes the workspace moves over the network are counted (`workspace_throughput`):
     /// PostgreSQL, MySQL and MariaDB, direct or through SSH.
     pub throughput: bool,
+    /// The Process List (`processes::*`). Off everywhere until the dialog ships; the
+    /// backend does not read it (it refuses by dialect).
+    pub processes: bool,
 }
 
 pub fn capabilities(kind: DriverKind) -> Capabilities {
@@ -315,6 +319,7 @@ pub fn capabilities(kind: DriverKind) -> Capabilities {
         documents: false,
         database_switch: false,
         throughput: true,
+        processes: false,
     };
     match kind {
         DriverKind::Postgres => Capabilities {
@@ -337,6 +342,7 @@ pub fn capabilities(kind: DriverKind) -> Capabilities {
             database_switch: false,
             // Not counted: the driver opens its own connections (several hosts, SRV).
             throughput: false,
+            processes: false,
         },
     }
 }
@@ -392,6 +398,7 @@ mod tests {
             documents: false,
             database_switch: false,
             throughput: true,
+            processes: false,
         };
         assert_eq!(
             capabilities(DriverKind::Postgres),
@@ -420,6 +427,7 @@ mod tests {
             documents: true,
             database_switch: false,
             throughput: false,
+            processes: false,
         };
         assert_eq!(capabilities(DriverKind::MongoDb), only_documents);
         let wire = serde_json::to_value(capabilities(DriverKind::Postgres)).unwrap();
@@ -428,7 +436,7 @@ mod tests {
             serde_json::json!({
                 "sqlEditor": true, "gridEditing": true, "routines": true, "ddl": true,
                 "foreignKeys": true, "documents": false, "databaseSwitch": true,
-                "throughput": true
+                "throughput": true, "processes": false
             })
         );
     }

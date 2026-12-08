@@ -353,6 +353,8 @@ export interface Capabilities {
   databaseSwitch: boolean;
   /** Its network bytes are counted (`workspace_throughput`): PostgreSQL, MySQL, MariaDB. */
   throughput: boolean;
+  /** The Process List; off everywhere until its dialog ships. */
+  processes: boolean;
 }
 
 /** Bytes per second moved by a workspace's connections (`workspace_throughput`, #112). */
@@ -469,3 +471,47 @@ export const RESIZE_DIRECTIONS = [
 ] as const;
 
 export type ResizeDirection = (typeof RESIZE_DIRECTIONS)[number];
+
+// driver/processes.rs (camelCase on the wire): the Process List.
+
+/** One server process (a session or a background worker). */
+export interface ProcessInfo {
+  /** PostgreSQL pid, MySQL / MariaDB thread id (at most 2^53 − 1). */
+  id: number;
+  user: string | null;
+  /** `address:port` of the client; null for a local socket or a background process. */
+  host: string | null;
+  database: string | null;
+  /** PostgreSQL `application_name`; null on MySQL / MariaDB. */
+  application: string | null;
+  /** PostgreSQL `state`, MySQL / MariaDB `Command`. */
+  state: string | null;
+  /** PostgreSQL `wait_event_type: wait_event`, MySQL / MariaDB `State`. */
+  wait: string | null;
+  /** Time in the current state. */
+  seconds: number | null;
+  /** Age of the open transaction (PostgreSQL only). */
+  transactionSeconds: number | null;
+  /** The statement text, cut like a cell. */
+  query: string | null;
+  idle: boolean;
+  /** Not a client session (PostgreSQL background worker, MySQL system thread). */
+  background: boolean;
+}
+
+export interface ProcessList {
+  /** Without the list's own session. */
+  processes: ProcessInfo[];
+  /** Capped at 10 000 processes. */
+  truncated: boolean;
+}
+
+/** Stop the running statement (the session stays) or the whole connection. */
+export type KillAction = "query" | "connection";
+
+/** One kill: the exact statement sent and its error (null: signal sent / thread killed). */
+export interface KillOutcome {
+  id: number;
+  sql: string;
+  error: string | null;
+}

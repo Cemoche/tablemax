@@ -160,6 +160,7 @@ const NO_SQL: Capabilities = {
   documents: true,
   databaseSwitch: false,
   throughput: false,
+  processes: false,
 };
 
 test("without the SQL editor capability there is no new SQL tab: no button, no Mod+T", () => {
