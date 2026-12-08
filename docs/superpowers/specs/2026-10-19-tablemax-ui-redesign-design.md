@@ -782,6 +782,18 @@ conflit avec un raccourci courant du bureau GNOME (Ctrl+Alt+flèches) est évit�
 > touches avec l'onglet SQL. `DataGrid.test.tsx` compare la liste aux touches que la grille
 > de résultats prend.
 
+> Amendement 2026-12-08 (#149) : Glide garde aussi ses propres touches quand une grille a le
+> focus et les arrête là (`GRID_KEYS` : Ctrl+A, Ctrl+Enter, Ctrl / Ctrl+Shift / Alt + flèche,
+> Échap avec n'importe quel modificateur ; les touches sans modificateur, Shift seul et
+> Home / End sont hors de la grammaire). Settings refuse (enregistreur) et signale (raccourci
+> enregistré, jamais réécrit) ces touches pour une action `global`, `tableTab` ou `queryTab`
+> qui les lit après la grille (« Already used by the data grid ») ; les autres portées ne
+> voient jamais une touche de la grille. Exceptions, les actions qui lisent leurs touches avant
+> Glide : celles que le keydown de DataGrid prend (détail de ligne, copie, dupliquer, supprimer,
+> page précédente / suivante) et celles en phase de capture (Back / Forward, vues, Columns,
+> Reload) ; `grid.setValue` passe par l'`activateCell` de Glide et reste soumis à la règle.
+> `DataGrid.test.tsx` compare `GRID_KEYS` aux raccourcis de Glide 6.0.3 et la liste du keydown.
+
 ## 6. Laissé au constructeur
 - Le jeu d'icônes libre (style traits fins, licence compatible GPL, livré dans le bundle) et le
   dessin de nos icônes d'objets.
