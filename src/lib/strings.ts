@@ -1328,7 +1328,9 @@ export const strings = {
       alreadySent: "Already sent: waiting for the server",
       results: "Kill results",
       sending: (n: number) =>
-        n === 1 ? "Sending the kill to 1 process…" : `Sending the kill to ${n.toLocaleString("en-US")} processes…`,
+        n === 1
+          ? "Checking 1 process, then sending the kill…"
+          : `Checking ${n.toLocaleString("en-US")} processes, then sending the kill…`,
       summary: (killed: number, failed: number) =>
         failed === 0
           ? `${killed.toLocaleString("en-US")} killed`
@@ -1337,10 +1339,16 @@ export const strings = {
       failedLine: (id: number, error: string) => `${id}: ${error}`,
       /** Reasons written by the interface (the others are the server's own messages). */
       otherSession: "not sent: another session has this id now",
+      gone: "not sent: it is not in the process list any more",
+      idleNow: "not sent: it is idle, there is no statement to stop",
+      otherQuery: "not sent: it runs another statement now",
+      reconnected: "not sent: the process list reconnected after this was confirmed",
       noOutcome: "no result was reported for this process",
       otherStatement: (sql: string) => `a statement other than the confirmed one was reported: ${sql}`,
       previewMismatch: "the statements returned do not match the selected processes",
       previewFailed: (message: string) => `Could not prepare the kill: ${message}`,
+      notSent: (message: string) => `Nothing was sent: ${message}`,
+      checkFailed: (message: string) => `the processes could not be checked before the kill (${message})`,
       requestFailed: (message: string) =>
         `The kill request failed: ${message}. No process is confirmed as killed; check the refreshed list.`,
       dismiss: "Dismiss",

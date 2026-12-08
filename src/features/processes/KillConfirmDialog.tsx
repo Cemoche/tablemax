@@ -1,4 +1,4 @@
-import { type KeyboardEvent, useEffect, useId, useRef, useState } from "react";
+import { type KeyboardEvent, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { safeModeBannerText } from "../../lib/safeMode";
 import { softDisabled } from "../../lib/softDisabled";
 import { strings } from "../../lib/strings";
@@ -74,7 +74,9 @@ export function KillConfirmDialog({
   };
 
   const onCancelRef = useRef(onCancel);
-  onCancelRef.current = onCancel;
+  useLayoutEffect(() => {
+    onCancelRef.current = onCancel;
+  });
   useEffect(() => {
     // On the document so Escape cancels wherever the focus is; only for the topmost dialog,
     // and once per press (its repeats never reach the dialog behind).

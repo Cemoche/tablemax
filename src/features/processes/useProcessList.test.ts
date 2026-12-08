@@ -2,9 +2,10 @@ import { act, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import * as ipc from "../../lib/ipc";
 import { strings } from "../../lib/strings";
-import type { AppError, KillOutcome, ProcessInfo, ProcessList } from "../../lib/types";
+import type { AppError, KillAction, KillOutcome, ProcessInfo, ProcessList } from "../../lib/types";
 import { type Workspace, useWorkspaces } from "../../stores/workspaces";
-import { forgetProcessListChoices, useProcessList } from "./useProcessList";
+import type { KillRequest } from "./processKill";
+import { type KillAnswer, forgetProcessListChoices, useProcessList } from "./useProcessList";
 
 vi.mock("../../lib/ipc");
 
@@ -295,28 +296,150 @@ test("the auto refresh choice is kept per workspace until the app quits", async 
 const killed = (...ids: number[]): KillOutcome[] =>
   ids.map((id) => ({ id, sql: `SELECT pg_cancel_backend(${id})`, error: null }));
 
-test("kill sends the ids confirmed, on the list's session, then reads the list once", async () => {
+/** A confirmed request for `ids`, frozen on session `sessionId` from the rows of `proc`. */
+const request = (ids: number[], action: KillAction = "query", sessionId = "s1"): KillRequest => ({
+  action,
+  targets: ids.map(proc),
+  statements: ids.map((id) => `SELECT pg_cancel_backend(${id})`),
+  sessionId,
+  dialect: "postgres",
+});
+
+/** The IPC calls that reached the server, in order. */
+const calls = () =>
+  [
+    ...vi.mocked(ipc.processesList).mock.invocationCallOrder.map((n) => [n, "list"] as const),
+    ...vi.mocked(ipc.processesKill).mock.invocationCallOrder.map((n) => [n, "kill"] as const),
+  ]
+    .sort((a, b) => a[0] - b[0])
+    .map(([, name]) => name);
+
+test("kill reads the list once to check its targets, sends the ids confirmed, then reads once more", async () => {
   const { result } = renderHook(() => useProcessList("w1"));
   await flush();
   vi.mocked(ipc.processesKillSql).mockResolvedValue(["SELECT pg_cancel_backend(2)"]);
-  expect(await result.current.killSql([2], "query")).toEqual(["SELECT pg_cancel_backend(2)"]);
+  // The preview names the session that gave it: the one the targets are frozen on.
+  expect(await result.current.killSql([2], "query")).toEqual({
+    sessionId: "s1",
+    statements: ["SELECT pg_cancel_backend(2)"],
+  });
   expect(ipc.processesKillSql).toHaveBeenCalledWith("s1", [2], "query");
   expect(ipc.processesKill).not.toHaveBeenCalled();
 
+  // Auto refresh is off: the list on screen is as old as the dialog. Minutes later…
+  await advance(600_000);
+  expect(ipc.processesList).toHaveBeenCalledTimes(1);
   vi.mocked(ipc.processesKill).mockResolvedValue(killed(2));
-  vi.mocked(ipc.processesList).mockResolvedValue(listOf(1));
-  let outcomes!: KillOutcome[];
+  let answer!: KillAnswer;
   await act(async () => {
-    outcomes = await result.current.kill([2], "query");
+    answer = await result.current.kill(request([2]));
   });
-  expect(outcomes).toEqual(killed(2));
+  expect(answer).toEqual({ held: new Map(), outcomes: killed(2) });
   // Confirmed by the caller's dialog: the backend's safe mode guard gets `confirmed`.
   expect(ipc.processesKill).toHaveBeenCalledTimes(1);
   expect(ipc.processesKill).toHaveBeenCalledWith("s1", [2], "query", true);
-  expect(ipc.processesList).toHaveBeenCalledTimes(2);
-  expect(result.current.list).toEqual(listOf(1));
+  // …the targets were read again right before the kill, on the same session, and once after.
+  expect(calls()).toEqual(["list", "list", "kill", "list"]);
+  expect(vi.mocked(ipc.processesList).mock.calls.every(([id]) => id === "s1")).toBe(true);
   await advance(60_000);
-  expect(ipc.processesList).toHaveBeenCalledTimes(2);
+  expect(ipc.processesList).toHaveBeenCalledTimes(3);
+});
+
+test("a target that is not the session confirmed any more is held back by the check; the others are sent", async () => {
+  const { result } = renderHook(() => useProcessList("w1"));
+  await flush();
+  // Read before the kill: 1 ended and its id went to a session of the same account over the
+  // same local socket (no client address), on another database with another application;
+  // 3 is gone; 2 is still the session confirmed.
+  vi.mocked(ipc.processesList).mockResolvedValue({
+    processes: [{ ...proc(1), database: "billing", application: "payroll-batch" }, proc(2)],
+    truncated: false,
+  });
+  vi.mocked(ipc.processesKill).mockResolvedValue([
+    { id: 2, sql: "SELECT pg_terminate_backend(2)", error: null },
+  ]);
+  let answer!: KillAnswer;
+  await act(async () => {
+    answer = await result.current.kill(request([1, 2, 3], "connection"));
+  });
+  expect(ipc.processesKill).toHaveBeenCalledTimes(1);
+  expect(ipc.processesKill).toHaveBeenCalledWith("s1", [2], "connection", true);
+  expect(answer.held).toEqual(
+    new Map([
+      [1, strings.processes.kill.otherSession],
+      [3, strings.processes.kill.gone],
+    ]),
+  );
+  // The list read for the check is the one shown.
+  expect(result.current.list?.processes.map((p) => p.id)).toEqual([1, 2]);
+});
+
+test("Kill Query on a session gone idle sends nothing and reads nothing more; the auto refresh goes on", async () => {
+  const { result } = renderHook(() => useProcessList("w1"));
+  await flush();
+  act(() => result.current.setAutoRefresh(2));
+  vi.mocked(ipc.processesList).mockResolvedValue({
+    processes: [{ ...proc(1), idle: true, state: "idle" }],
+    truncated: false,
+  });
+  let answer!: KillAnswer;
+  await act(async () => {
+    answer = await result.current.kill(request([1], "query"));
+  });
+  expect(answer).toEqual({ held: new Map([[1, strings.processes.kill.idleNow]]), outcomes: [] });
+  expect(ipc.processesKill).not.toHaveBeenCalled();
+  expect(calls()).toEqual(["list", "list"]);
+  await advance(2000);
+  expect(calls()).toEqual(["list", "list", "list"]);
+});
+
+test("after a reconnect the frozen ids are not sent to the new session", async () => {
+  const { result } = renderHook(() => useProcessList("w1"));
+  await flush();
+  const frozen = request([1, 2], "connection", "s1");
+  // The list's session is lost and reopened (perhaps on a restarted server) before the confirm.
+  vi.mocked(ipc.processesList).mockRejectedValueOnce(lost);
+  await act(() => result.current.refresh());
+  expect(result.current.sessionId).toBe("s2");
+  expect(ipc.processesList).toHaveBeenCalledTimes(3);
+
+  let answer!: KillAnswer;
+  await act(async () => {
+    answer = await result.current.kill(frozen);
+  });
+  const why = strings.processes.kill.reconnected;
+  expect(answer).toEqual({
+    held: new Map([
+      [1, why],
+      [2, why],
+    ]),
+    outcomes: [],
+  });
+  expect(ipc.processesKill).not.toHaveBeenCalled();
+  expect(ipc.processesList).toHaveBeenCalledTimes(3);
+});
+
+test("a check that cannot read the list sends nothing, and does not move the kill to a reopened session", async () => {
+  const { result } = renderHook(() => useProcessList("w1"));
+  await flush();
+  // The session is dead: the check fails on it, and so does the read that follows.
+  vi.mocked(ipc.processesList).mockRejectedValueOnce(lost).mockRejectedValueOnce(lost);
+  let error: unknown;
+  await act(async () => {
+    error = await result.current.kill(request([1])).catch((e) => e);
+  });
+  expect(error).toEqual({
+    kind: "connectionLost",
+    message: strings.processes.kill.checkFailed(lost.message),
+    sent: false,
+  });
+  expect(ipc.processesKill).not.toHaveBeenCalled();
+  // The list itself recovers as usual (a new session), for the next attempt.
+  await flush();
+  expect(calls()).toEqual(["list", "list", "list", "list"]);
+  expect(vi.mocked(ipc.processesList).mock.calls.map(([id]) => id)).toEqual(["s1", "s1", "s1", "s2"]);
+  expect(result.current.sessionId).toBe("s2");
+  expect(result.current.list).toEqual(listOf(1, 2));
 });
 
 test("kill waits for the read in flight and no automatic read starts under it", async () => {
@@ -328,73 +451,118 @@ test("kill waits for the read in flight and no automatic read starts under it", 
   await advance(2000);
   expect(ipc.processesList).toHaveBeenCalledTimes(2);
 
-  // The session runs one call at a time: the kill is not sent under the read.
+  // The session runs one call at a time: neither the check nor the kill start under the read.
   const sending = deferred<KillOutcome[]>();
   vi.mocked(ipc.processesKill).mockReturnValue(sending.promise);
-  let done: KillOutcome[] | null = null;
+  let done: KillAnswer | null = null;
   act(() => {
-    void result.current.kill([1], "connection").then((o) => {
-      done = o;
+    void result.current.kill(request([1], "connection")).then((a) => {
+      done = a;
     });
   });
   await flush();
+  expect(ipc.processesList).toHaveBeenCalledTimes(2);
   expect(ipc.processesKill).not.toHaveBeenCalled();
   // A second kill while one waits or runs is refused, not queued.
-  await expect(result.current.kill([2], "connection")).rejects.toMatchObject({ kind: "invalid" });
+  await expect(result.current.kill(request([2], "connection"))).rejects.toMatchObject({ kind: "invalid", sent: false });
 
-  vi.mocked(ipc.processesList).mockResolvedValue(listOf(2));
+  vi.mocked(ipc.processesList).mockResolvedValue(listOf(1, 2));
   await act(async () => slow.resolve(listOf(1, 2)));
   expect(ipc.processesKill).toHaveBeenCalledTimes(1);
   expect(ipc.processesKill).toHaveBeenCalledWith("s1", [1], "connection", true);
+  expect(calls()).toEqual(["list", "list", "list", "kill"]);
 
   // While the kill runs, neither the timer nor Refresh reads.
   await advance(30_000);
   await act(() => void result.current.refresh());
-  expect(ipc.processesList).toHaveBeenCalledTimes(2);
-
-  await act(async () => sending.resolve(killed(1)));
-  expect(done).toEqual(killed(1));
-  // One read after the kill, then the automatic ones again, from its end.
   expect(ipc.processesList).toHaveBeenCalledTimes(3);
+
+  vi.mocked(ipc.processesList).mockResolvedValue(listOf(2));
+  await act(async () => sending.resolve(killed(1)));
+  expect(done).toEqual({ held: new Map(), outcomes: killed(1) });
+  // One read after the kill, then the automatic ones again, from its end.
+  expect(ipc.processesList).toHaveBeenCalledTimes(4);
   expect(result.current.list).toEqual(listOf(2));
   await advance(1999);
-  expect(ipc.processesList).toHaveBeenCalledTimes(3);
-  await advance(1);
   expect(ipc.processesList).toHaveBeenCalledTimes(4);
+  await advance(1);
+  expect(ipc.processesList).toHaveBeenCalledTimes(5);
 });
 
-test("a kill request that fails is rejected with its error, and the list is still read once", async () => {
+test("a kill request that fails says the statements may have been sent, and the list is still read once", async () => {
   const { result } = renderHook(() => useProcessList("w1"));
   await flush();
   vi.mocked(ipc.processesKill).mockRejectedValue(lost);
   let error: unknown;
   await act(async () => {
-    error = await result.current.kill([1], "query").catch((e) => e);
+    error = await result.current.kill(request([1])).catch((e) => e);
   });
-  expect(error).toEqual(lost);
+  expect(error).toEqual({ ...lost, sent: true });
   expect(ipc.processesKill).toHaveBeenCalledTimes(1);
-  expect(ipc.processesList).toHaveBeenCalledTimes(2);
+  expect(calls().slice(0, 4)).toEqual(["list", "list", "kill", "list"]);
 });
 
-test("without a session nothing is previewed nor sent; closing during a kill cancels it", async () => {
+test("without a session nothing is previewed nor sent", async () => {
   vi.mocked(ipc.sqlSessionOpen).mockRejectedValue({ kind: "connection", message: "refused" });
-  const off = renderHook(() => useProcessList("w1"));
+  const { result } = renderHook(() => useProcessList("w1"));
   await flush();
-  await expect(off.result.current.killSql([1], "query")).rejects.toMatchObject({ kind: "connection" });
-  await expect(off.result.current.kill([1], "query")).rejects.toMatchObject({ kind: "connection" });
+  await expect(result.current.killSql([1], "query")).rejects.toMatchObject({ kind: "connection" });
+  await expect(result.current.kill(request([1]))).rejects.toMatchObject({ kind: "connection", sent: false });
   expect(ipc.processesKillSql).not.toHaveBeenCalled();
   expect(ipc.processesKill).not.toHaveBeenCalled();
-  off.unmount();
+});
 
-  vi.mocked(ipc.sqlSessionOpen).mockResolvedValue("s9");
-  const on = renderHook(() => useProcessList("w1"));
+test("closing during a kill cancels nothing: the session is closed once the kill has answered", async () => {
+  const { result, unmount } = renderHook(() => useProcessList("w1"));
   await flush();
-  vi.mocked(ipc.processesKill).mockReturnValue(deferred<KillOutcome[]>().promise);
-  act(() => void on.result.current.kill([1], "query").catch(() => {}));
+  const sending = deferred<KillOutcome[]>();
+  vi.mocked(ipc.processesKill).mockReturnValue(sending.promise);
+  let answer: KillAnswer | null = null;
+  act(() => {
+    void result.current.kill(request([1, 2], "connection")).then((a) => {
+      answer = a;
+    });
+  });
   await flush();
   expect(ipc.processesKill).toHaveBeenCalledTimes(1);
-  on.unmount();
+
+  // A cancel now could stop the batch between the two processes, with nobody told.
+  unmount();
   await flush();
-  expect(ipc.sqlCancel).toHaveBeenCalledWith("s9");
-  expect(ipc.sqlSessionClose).toHaveBeenCalledWith("s9");
+  await advance(60_000);
+  expect(ipc.sqlCancel).not.toHaveBeenCalled();
+  expect(ipc.sqlSessionClose).not.toHaveBeenCalled();
+
+  await act(async () => sending.resolve(killed(1, 2)));
+  expect(answer).toEqual({ held: new Map(), outcomes: killed(1, 2) });
+  expect(ipc.sqlCancel).not.toHaveBeenCalled();
+  expect(ipc.sqlSessionClose).toHaveBeenCalledTimes(1);
+  expect(ipc.sqlSessionClose).toHaveBeenCalledWith("s1");
+  // Closed: no read after it.
+  expect(calls()).toEqual(["list", "list", "kill"]);
+});
+
+test("closing while a kill still waits or checks sends nothing: the read is cancelled as usual", async () => {
+  const { result, unmount } = renderHook(() => useProcessList("w1"));
+  await flush();
+  // The check's read is in flight when the dialog closes.
+  const check = deferred<ProcessList>();
+  vi.mocked(ipc.processesList).mockReturnValue(check.promise);
+  let error: unknown = null;
+  act(() => {
+    void result.current.kill(request([1], "connection")).catch((e) => {
+      error = e;
+    });
+  });
+  await flush();
+  expect(ipc.processesList).toHaveBeenCalledTimes(2);
+  unmount();
+  await flush();
+  expect(ipc.sqlCancel).toHaveBeenCalledWith("s1");
+  expect(ipc.sqlSessionClose).toHaveBeenCalledTimes(1);
+
+  await act(async () => check.resolve(listOf(1, 2)));
+  expect(error).toMatchObject({ kind: "connection", sent: false });
+  expect(ipc.processesKill).not.toHaveBeenCalled();
+  expect(ipc.sqlSessionClose).toHaveBeenCalledTimes(1);
 });

@@ -1,7 +1,7 @@
 import { expect, test } from "vitest";
 import { strings } from "../../lib/strings";
-import type { ProcessInfo } from "../../lib/types";
-import { type KillRequest, killReport, replacedTargets, sameSession } from "./processKill";
+import type { Dialect, KillAction, ProcessInfo } from "../../lib/types";
+import { type KillRequest, heldBack, killReport, sameSession, statementsMatch } from "./processKill";
 
 const S = strings.processes.kill;
 
@@ -21,28 +21,86 @@ const proc = (id: number, over: Partial<ProcessInfo> = {}): ProcessInfo => ({
   ...over,
 });
 
-const request = (...ids: number[]): KillRequest => ({
-  action: "connection",
-  targets: ids.map((id) => proc(id)),
-  statements: ids.map((id) => `SELECT pg_terminate_backend(${id})`),
+const request = (action: KillAction, targets: ProcessInfo[], dialect: Dialect = "postgres"): KillRequest => ({
+  action,
+  targets,
+  statements: targets.map((t) =>
+    action === "query" ? `SELECT pg_cancel_backend(${t.id})` : `SELECT pg_terminate_backend(${t.id})`,
+  ),
+  sessionId: "s1",
+  dialect,
 });
 
-test("a session is the same while its id, account and client address stay; what it runs may change", () => {
-  expect(sameSession(proc(7), proc(7, { state: "idle", query: null, seconds: 90, database: "audit" }))).toBe(true);
-  expect(sameSession(proc(7), proc(7, { host: "10.0.0.5:51001" }))).toBe(false);
-  expect(sameSession(proc(7), proc(7, { user: "reporting" }))).toBe(false);
-  expect(sameSession(proc(7), proc(8))).toBe(false);
+test("a session is the same while its id, account, client address and application stay; what it runs may change", () => {
+  const moved = { state: "idle", idle: true, query: null, seconds: 90, wait: "Client: ClientRead" };
+  expect(sameSession(proc(7), proc(7, moved), "postgres")).toBe(true);
+  expect(sameSession(proc(7), proc(7, { host: "10.0.0.5:51001" }), "postgres")).toBe(false);
+  expect(sameSession(proc(7), proc(7, { user: "reporting" }), "postgres")).toBe(false);
+  expect(sameSession(proc(7), proc(7, { application: "pgbench" }), "postgres")).toBe(false);
+  expect(sameSession(proc(7), proc(7, { background: true }), "postgres")).toBe(false);
+  expect(sameSession(proc(7), proc(8), "postgres")).toBe(false);
 });
 
-test("only a target whose id another session took is held back; one that ended is not", () => {
+test("the database belongs to a PostgreSQL session for its life; a MySQL session changes it with USE", () => {
+  expect(sameSession(proc(7), proc(7, { database: "audit" }), "postgres")).toBe(false);
+  expect(sameSession(proc(7), proc(7, { database: "audit" }), "mySql")).toBe(true);
+});
+
+test("a reused id over a local socket (no client address) is told apart by its database and application", () => {
+  const before = proc(7, { host: null, database: "shop", application: "TableMax" });
+  const after = proc(7, { host: null, database: "billing", application: "payroll-batch" });
+  expect(sameSession(before, after, "postgres")).toBe(false);
+  expect(heldBack(request("connection", [before]), [after])).toEqual(new Map([[7, S.otherSession]]));
+});
+
+test("held back before a kill: a target that is gone, or whose id another session has", () => {
   const targets = [proc(1), proc(2), proc(3)];
-  const latest = [proc(1), proc(3, { user: "billing", host: "10.0.0.9:40000" }), proc(4)];
-  expect([...replacedTargets(targets, latest)]).toEqual([3]);
-  expect(replacedTargets(targets, undefined).size).toBe(0);
+  const fresh = [proc(1, { state: "idle", idle: true, query: "COMMIT" }), proc(3, { user: "billing" }), proc(4)];
+  // Kill Connection: what the session runs does not matter, who it is does.
+  expect(heldBack(request("connection", targets), fresh)).toEqual(
+    new Map([
+      [2, S.gone],
+      [3, S.otherSession],
+    ]),
+  );
+  expect(heldBack(request("connection", targets), [])).toEqual(
+    new Map([
+      [1, S.gone],
+      [2, S.gone],
+      [3, S.gone],
+    ]),
+  );
+});
+
+test("Kill Query is also held back when the session is idle or runs another statement now", () => {
+  const targets = [proc(1, { query: "UPDATE a" }), proc(2, { query: "UPDATE b" }), proc(3, { query: "UPDATE c" })];
+  const fresh = [
+    proc(1, { query: "UPDATE a", seconds: 300 }),
+    proc(2, { query: "UPDATE b", idle: true, state: "idle" }),
+    proc(3, { query: "DELETE FROM c" }),
+  ];
+  expect(heldBack(request("query", targets), fresh)).toEqual(
+    new Map([
+      [2, S.idleNow],
+      [3, S.otherQuery],
+    ]),
+  );
+  expect(heldBack(request("connection", targets), fresh).size).toBe(0);
+});
+
+test("the statements shown must be one per target and name its id, or nothing is asked", () => {
+  const targets = [proc(11), proc(115)];
+  expect(statementsMatch(targets, ["SELECT pg_cancel_backend(11)", "SELECT pg_cancel_backend(115)"])).toBe(true);
+  expect(statementsMatch(targets, ["KILL QUERY 11", "KILL QUERY 115"])).toBe(true);
+  expect(statementsMatch(targets, ["KILL QUERY 11"])).toBe(false);
+  // Swapped, or a number that only contains the id.
+  expect(statementsMatch(targets, ["KILL QUERY 115", "KILL QUERY 11"])).toBe(false);
+  expect(statementsMatch([proc(11)], ["KILL QUERY 115"])).toBe(false);
+  expect(statementsMatch([proc(11)], ["KILL QUERY 211"])).toBe(false);
 });
 
 test("one line per confirmed target, in the confirmed order, with the server's own messages", () => {
-  const lines = killReport(request(1, 2, 3), new Set(), [
+  const lines = killReport(request("connection", [proc(1), proc(2), proc(3)]), new Map(), [
     { id: 3, sql: "SELECT pg_terminate_backend(3)", error: "must be a superuser to terminate superuser process" },
     { id: 1, sql: "SELECT pg_terminate_backend(1)", error: null },
     { id: 2, sql: "SELECT pg_terminate_backend(2)", error: "no such process (it may have ended)" },
@@ -55,7 +113,7 @@ test("one line per confirmed target, in the confirmed order, with the server's o
 });
 
 test("a target is never reported killed without the server saying so for the confirmed statement", () => {
-  const lines = killReport(request(1, 2, 3, 4), new Set([4]), [
+  const lines = killReport(request("connection", [proc(1), proc(2), proc(3), proc(4)]), new Map([[4, S.gone]]), [
     { id: 1, sql: "SELECT pg_terminate_backend(1)", error: null },
     // Another statement than the one shown in the confirmation.
     { id: 2, sql: "SELECT pg_cancel_backend(2)", error: null },
@@ -66,6 +124,6 @@ test("a target is never reported killed without the server saying so for the con
     { id: 1, error: null },
     { id: 2, error: S.otherStatement("SELECT pg_cancel_backend(2)") },
     { id: 3, error: S.noOutcome },
-    { id: 4, error: S.otherSession },
+    { id: 4, error: S.gone },
   ]);
 });

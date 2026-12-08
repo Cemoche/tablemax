@@ -505,11 +505,20 @@ const confirmation = (action: KillAction, n: number) => screen.getByRole("dialog
 const noConfirmation = () => expect(screen.getAllByRole("dialog")).toHaveLength(1);
 const results = () => screen.getByRole("region", { name: K.results });
 const linesOf = (el: HTMLElement) => within(el).queryAllByRole("listitem").map((li) => li.textContent);
+const untickHideIdle = () => fireEvent.click(screen.getByRole("checkbox", { name: S.hideIdle }));
 /** Selects the rows of `ids` with presses (the first alone, the others with Ctrl). */
 function select(...ids: number[]) {
   ids.forEach((id, i) => fireEvent.click(rows()[shownIds().indexOf(id)], { ctrlKey: i > 0 }));
   expect(selectedIds().sort()).toEqual([...ids].sort());
 }
+/** The lists read and the kills sent, in the order they reached the backend. */
+const serverCalls = () =>
+  [
+    ...vi.mocked(ipc.processesList).mock.invocationCallOrder.map((n) => [n, "list"] as const),
+    ...vi.mocked(ipc.processesKill).mock.invocationCallOrder.map((n) => [n, "kill"] as const),
+  ]
+    .sort((a, b) => a[0] - b[0])
+    .map(([, name]) => name);
 /** The layer of an overlay: the number of its `z-…` class. */
 const layerOf = (el: HTMLElement) => Number(/(?:^|\s)z-(\d+)(?:\s|$)/.exec(el.className)?.[1]);
 
@@ -559,20 +568,23 @@ test("confirm_kills_with_confirmed_and_refreshes", async () => {
   select(11, 15);
   await userEvent.click(killButton("connection"));
   expect(ipc.processesKillSql).toHaveBeenCalledWith("s1", [11, 15], "connection");
-  // The next read: both are gone.
-  vi.mocked(ipc.processesList).mockResolvedValue(listOf([proc(14, { seconds: 5 }), proc(16, { seconds: 2 })]));
+  // Read for the check: both are still there. Read after the kill: both are gone.
+  vi.mocked(ipc.processesList)
+    .mockResolvedValueOnce(listOf(sample))
+    .mockResolvedValue(listOf([proc(14, { seconds: 5 }), proc(16, { seconds: 2 })]));
   await userEvent.click(within(confirmation("connection", 2)).getByRole("button", { name: K.confirm.connection(2) }));
 
   expect(ipc.processesKill).toHaveBeenCalledTimes(1);
   expect(ipc.processesKill).toHaveBeenCalledWith("s1", [11, 15], "connection", true);
+  // Checked right before, on the list's session, and refreshed once after.
+  expect(serverCalls()).toEqual(["list", "list", "kill", "list"]);
   noConfirmation();
   // One outcome per process, announced politely with the count; no alert when all went well.
   const status = within(results()).getByRole("status");
   expect(status).toHaveTextContent(K.summary(2, 0));
   expect(linesOf(status)).toEqual([K.killedLine.connection(11), K.killedLine.connection(15)]);
   expect(within(results()).queryByRole("alert")).toBeNull();
-  // The list was read once more, and the processes that ended are not selected any more.
-  expect(ipc.processesList).toHaveBeenCalledTimes(2);
+  // The processes that ended are not selected any more.
   expect(shownIds()).toEqual([14, 16]);
   expect(selectedIds()).toEqual([]);
   expect(killButton("connection")).toHaveAttribute(TIP_ATTR, K.needSelection);
@@ -625,7 +637,7 @@ test("per_process_errors_are_listed", async () => {
 
   // They stay through the reads that follow, until dismissed.
   await userEvent.click(screen.getByRole("button", { name: S.refresh }));
-  expect(ipc.processesList).toHaveBeenCalledTimes(3);
+  expect(ipc.processesList).toHaveBeenCalledTimes(4);
   expect(within(results()).getByRole("alert")).toHaveTextContent(K.summary(1, 2));
   await userEvent.click(within(results()).getByRole("button", { name: K.dismiss }));
   expect(screen.queryByRole("region", { name: K.results })).toBeNull();
@@ -648,7 +660,7 @@ test("selection_follows_ids_across_refresh", async () => {
   expect(linesOf(confirmation("query", 1))).toEqual([expect.stringContaining(sql("query", 15))]);
 });
 
-test("the targets are frozen while the confirmation is open: a process that ends underneath changes nothing", async () => {
+test("the targets are frozen while the confirmation is open: the list changing underneath changes nothing", async () => {
   vi.useFakeTimers();
   killingBackend();
   render(<ProcessListDialog workspace={workspace()} onClose={vi.fn()} />);
@@ -660,7 +672,7 @@ test("the targets are frozen while the confirmation is open: a process that ends
   const box = confirmation("connection", 2);
   const shown = linesOf(box);
 
-  // The automatic refresh goes on underneath: 11 ended, 14 moved up, 16 is new.
+  // The automatic refresh goes on underneath: 11 is not in this read, 14 moved up, 16 is new.
   vi.mocked(ipc.processesList).mockResolvedValue(
     listOf([proc(15, { seconds: 14 }), proc(14, { seconds: 60 }), proc(16, { seconds: 300 })]),
   );
@@ -674,48 +686,69 @@ test("the targets are frozen while the confirmation is open: a process that ends
   expect(linesOf(box)).toEqual(shown);
   expect(ipc.processesKillSql).toHaveBeenCalledTimes(1);
 
-  vi.mocked(ipc.processesKill).mockResolvedValue([
-    done("connection", 11, "no such process (it may have ended)"),
-    done("connection", 15),
-  ]);
+  // The read made for the check decides, not the selection: both are the sessions confirmed.
+  vi.mocked(ipc.processesList).mockResolvedValue(listOf(sample));
   fireEvent.click(within(box).getByRole("button", { name: K.confirm.connection(2) }));
   await act(async () => {});
-  // Exactly the ids confirmed: not the pruned selection, nor a row that took their place.
   expect(ipc.processesKill).toHaveBeenCalledTimes(1);
   expect(ipc.processesKill).toHaveBeenCalledWith("s1", [11, 15], "connection", true);
-  expect(linesOf(within(results()).getByRole("alert"))).toEqual(["11: no such process (it may have ended)"]);
+  expect(linesOf(within(results()).getByRole("status"))).toEqual([
+    K.killedLine.connection(11),
+    K.killedLine.connection(15),
+  ]);
+});
+
+test("a process that ended while the confirmation was open is not sent, and says so", async () => {
+  killingBackend();
+  await open();
+  select(11, 15);
+  await userEvent.click(killButton("connection"));
+  vi.mocked(ipc.processesList).mockResolvedValue(listOf([proc(15, { seconds: 14 }), proc(14, { seconds: 60 })]));
+  await userEvent.click(within(confirmation("connection", 2)).getByRole("button", { name: K.confirm.connection(2) }));
+  expect(ipc.processesKill).toHaveBeenCalledTimes(1);
+  expect(ipc.processesKill).toHaveBeenCalledWith("s1", [15], "connection", true);
+  const alert = within(results()).getByRole("alert");
+  expect(alert).toHaveTextContent(K.summary(1, 1));
+  expect(linesOf(alert)).toEqual([K.failedLine(11, K.gone)]);
   expect(linesOf(within(results()).getByRole("status"))).toEqual([K.killedLine.connection(15)]);
 });
 
-test("an id that another session took while the confirmation was open is not sent", async () => {
+test("the targets are read again before the kill: a list minutes old is never trusted", async () => {
   vi.useFakeTimers();
   killingBackend();
+  // Sessions over a local socket: no client address to tell them apart.
+  const local = [
+    proc(11, { seconds: 40, host: null, application: "TableMax" }),
+    proc(15, { seconds: 12, host: null, application: "TableMax" }),
+  ];
+  vi.mocked(ipc.processesList).mockResolvedValue(listOf(local));
   render(<ProcessListDialog workspace={workspace()} onClose={vi.fn()} />);
   await act(async () => {});
-  fireEvent.change(screen.getByRole("combobox", { name: S.autoRefresh }), { target: { value: "2" } });
   select(11, 15);
   fireEvent.click(killButton("connection"));
   await act(async () => {});
   const box = confirmation("connection", 2);
 
-  // 15 ended and the server gave its id to a new session of another account.
+  // Auto refresh is off (the default): ten minutes pass and nothing is read. Meanwhile 15
+  // ended and its id went to a new session of the same account, on the same socket, for
+  // another database and application.
+  await act(async () => void (await vi.advanceTimersByTimeAsync(600_000)));
+  expect(ipc.processesList).toHaveBeenCalledTimes(1);
   vi.mocked(ipc.processesList).mockResolvedValue(
-    listOf([
-      proc(11, { seconds: 42, user: "billing", query: "VACUUM orders", state: "idle" }),
-      proc(15, { seconds: 0, user: "payroll", host: "10.0.0.77:40222" }),
-    ]),
+    listOf([local[0], proc(15, { seconds: 3, host: null, database: "payroll", application: "payroll-batch" })]),
   );
-  await act(async () => void (await vi.advanceTimersByTimeAsync(2000)));
   fireEvent.click(within(box).getByRole("button", { name: K.confirm.connection(2) }));
   await act(async () => {});
 
-  // Nobody confirmed killing that session: its statement is held back, and it says so.
-  expect(ipc.processesKill).toHaveBeenCalledTimes(1);
+  // A read between the confirmation and the kill, then only the session confirmed is sent.
+  expect(serverCalls()).toEqual(["list", "list", "kill", "list"]);
   expect(ipc.processesKill).toHaveBeenCalledWith("s1", [11], "connection", true);
   const alert = within(results()).getByRole("alert");
   expect(alert).toHaveTextContent(K.summary(1, 1));
   expect(linesOf(alert)).toEqual([K.failedLine(15, K.otherSession)]);
+  // Never reported as killed.
   expect(linesOf(within(results()).getByRole("status"))).toEqual([K.killedLine.connection(11)]);
+  expect(results()).not.toHaveTextContent(K.killedLine.connection(15));
 });
 
 test("when every target changed hands nothing is sent at all", async () => {
@@ -724,12 +757,74 @@ test("when every target changed hands nothing is sent at all", async () => {
   select(15);
   await userEvent.click(killButton("query"));
   vi.mocked(ipc.processesList).mockResolvedValue(listOf([proc(15, { seconds: 1, host: "10.0.0.77:40222" })]));
-  // (The read is the one a user-level refresh would do; here the confirmation is over it.)
-  fireEvent.click(screen.getByRole("button", { name: S.refresh }));
-  await act(async () => {});
   await userEvent.click(within(confirmation("query", 1)).getByRole("button", { name: K.confirm.query(1) }));
   expect(ipc.processesKill).not.toHaveBeenCalled();
+  expect(serverCalls()).toEqual(["list", "list"]);
   expect(linesOf(within(results()).getByRole("alert"))).toEqual([K.failedLine(15, K.otherSession)]);
+});
+
+test("Kill Query on a session that went idle, or runs another statement, sends nothing and claims nothing", async () => {
+  killingBackend();
+  await open();
+  select(11, 15);
+  await userEvent.click(killButton("query"));
+  // Both statements ended meanwhile: 11 is idle, 15 runs something else.
+  vi.mocked(ipc.processesList).mockResolvedValue(
+    listOf([
+      proc(11, { seconds: 2, user: "billing", query: "UPDATE orders SET paid = true", state: "idle", idle: true }),
+      proc(15, { seconds: 1, query: "SELECT now()" }),
+    ]),
+  );
+  await userEvent.click(within(confirmation("query", 2)).getByRole("button", { name: K.confirm.query(2) }));
+  expect(ipc.processesKill).not.toHaveBeenCalled();
+  const alert = within(results()).getByRole("alert");
+  expect(alert).toHaveTextContent(K.summary(0, 2));
+  expect(linesOf(alert)).toEqual([K.failedLine(11, K.idleNow), K.failedLine(15, K.otherQuery)]);
+  expect(results()).not.toHaveTextContent(K.killedLine.query(11));
+
+  // Kill Connection does not look at what a session runs: the same two sessions are sent.
+  untickHideIdle();
+  select(11, 15);
+  await userEvent.click(killButton("connection"));
+  await userEvent.click(within(confirmation("connection", 2)).getByRole("button", { name: K.confirm.connection(2) }));
+  expect(ipc.processesKill).toHaveBeenCalledTimes(1);
+  expect(ipc.processesKill).toHaveBeenCalledWith("s1", [11, 15], "connection", true);
+});
+
+test("after the list reconnected, the ids frozen on the old session are not sent to the new one", async () => {
+  killingBackend();
+  await open();
+  select(11, 15);
+  await userEvent.click(killButton("connection"));
+  const box = confirmation("connection", 2);
+
+  // The list's session is lost and reopened under the confirmation (the server may have
+  // restarted: its process ids mean nothing any more), with the very same rows.
+  vi.mocked(ipc.sqlSessionOpen).mockResolvedValue("s2");
+  vi.mocked(ipc.processesList).mockRejectedValueOnce({ kind: "connectionLost", message: "server closed the connection" });
+  fireEvent.click(screen.getByRole("button", { name: S.refresh }));
+  await act(async () => {});
+  expect(ipc.processesList).toHaveBeenLastCalledWith("s2");
+  expect(shownIds()).toEqual([11, 15, 14]);
+
+  await userEvent.click(within(box).getByRole("button", { name: K.confirm.connection(2) }));
+  expect(ipc.processesKill).not.toHaveBeenCalled();
+  const alert = within(results()).getByRole("alert");
+  expect(alert).toHaveTextContent(K.summary(0, 2));
+  expect(linesOf(alert)).toEqual([K.failedLine(11, K.reconnected), K.failedLine(15, K.reconnected)]);
+});
+
+test("a check that cannot read the list sends nothing and says that nothing was sent", async () => {
+  killingBackend();
+  await open();
+  select(11);
+  await userEvent.click(killButton("connection"));
+  vi.mocked(ipc.processesList).mockRejectedValueOnce({ kind: "query", message: "permission denied for pg_stat_activity" });
+  await userEvent.click(within(confirmation("connection", 1)).getByRole("button", { name: K.confirm.connection(1) }));
+  expect(ipc.processesKill).not.toHaveBeenCalled();
+  expect(within(results()).getByRole("alert")).toHaveTextContent(
+    K.notSent(K.checkFailed("permission denied for pg_stat_activity")),
+  );
 });
 
 test("on a prod connection under safe mode the kill goes through the confirmation, with the environment", async () => {
@@ -828,6 +923,7 @@ test("a kill in flight cannot be sent twice: the buttons are off, with the reaso
   const opener = killButton("query");
   await userEvent.click(opener);
   await userEvent.dblClick(within(confirmation("query", 1)).getByRole("button", { name: K.confirm.query(1) }));
+  await act(async () => {});
   expect(ipc.processesKill).toHaveBeenCalledTimes(1);
   noConfirmation();
   expect(opener).toHaveFocus();
@@ -849,7 +945,7 @@ test("a kill in flight cannot be sent twice: the buttons are off, with the reaso
   // Kill Query leaves the session: it is still listed and selected, and can be asked again.
   expect(selectedIds()).toEqual([11]);
   expect(killButton("query")).not.toHaveAttribute("aria-disabled");
-  expect(ipc.processesList).toHaveBeenCalledTimes(2);
+  expect(serverCalls()).toEqual(["list", "list", "kill", "list"]);
 });
 
 test("a kill request that fails claims no success, says so in an alert, and the list is read again", async () => {
@@ -863,7 +959,7 @@ test("a kill request that fails claims no success, says so in an alert, and the 
   expect(alert).toHaveTextContent(K.requestFailed("server closed the connection"));
   expect(results()).not.toHaveTextContent(K.killedLine.connection(11));
   expect(results()).not.toHaveTextContent(K.summary(2, 0));
-  expect(ipc.processesList).toHaveBeenCalledTimes(2);
+  expect(serverCalls()).toEqual(["list", "list", "kill", "list"]);
 });
 
 test("a preview that fails or does not match the selection opens no confirmation", async () => {
@@ -877,6 +973,11 @@ test("a preview that fails or does not match the selection opens no confirmation
 
   // One statement for two processes: what would run cannot be shown, so nothing is asked.
   vi.mocked(ipc.processesKillSql).mockResolvedValueOnce([sql("query", 11)]);
+  await userEvent.click(killButton("query"));
+  noConfirmation();
+  expect(within(results()).getByRole("alert")).toHaveTextContent(K.previewFailed(K.previewMismatch));
+  // Two statements, but for the wrong processes: the same.
+  vi.mocked(ipc.processesKillSql).mockResolvedValueOnce([sql("query", 15), sql("query", 11)]);
   await userEvent.click(killButton("query"));
   noConfirmation();
   expect(within(results()).getByRole("alert")).toHaveTextContent(K.previewFailed(K.previewMismatch));

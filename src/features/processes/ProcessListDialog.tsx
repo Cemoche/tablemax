@@ -8,7 +8,7 @@ import { useModalFocus } from "../../lib/useModalFocus";
 import type { Workspace } from "../../stores/workspaces";
 import { useLiveEnv } from "../workspace/useLiveEnv";
 import { KillConfirmDialog } from "./KillConfirmDialog";
-import { type KillLine, type KillRequest, killReport, replacedTargets } from "./processKill";
+import { type KillLine, type KillRequest, killReport, statementsMatch } from "./processKill";
 import {
   type ProcessSort,
   databasesOf,
@@ -20,6 +20,7 @@ import { NO_SELECTION, type ProcessSelection, ProcessTable, keepSelected } from 
 import {
   AUTO_REFRESH_CHOICES,
   type AutoRefresh,
+  type KillFailure,
   processListChoices,
   rememberProcessListChoices,
   useProcessList,
@@ -70,8 +71,10 @@ interface Props {
  *
  * "Kill Query" and "Kill Connection" stop the selected processes, always after a
  * confirmation (`KillConfirmDialog`) of the backend's own statements for the processes
- * selected when it opened: the list goes on refreshing under it, and neither a process that
- * ends nor the pruned selection changes what was asked. The result is one line per process.
+ * selected when it opened: the list goes on refreshing under it, and the pruned selection
+ * never changes what was asked. Once confirmed, the targets are read again and only those
+ * that are still the sessions confirmed are sent (`useProcessList`). The result is one line
+ * per process.
  *
  * Modal: Tab stays inside, Escape and Close close it, the focus goes back to the opener.
  */
@@ -170,15 +173,22 @@ export function ProcessListDialog({ workspace, onClose }: Props) {
     busyRef.current = true;
     setBusy(true);
     try {
-      const statements = await killSql(
+      const preview = await killSql(
         targets.map((p) => p.id),
         action,
       );
-      // One statement per process, or what would run cannot be shown: then nothing is asked.
-      if (statements.length !== targets.length) throw { kind: "invalid", message: S.kill.previewMismatch };
+      // One statement per process, naming it, or what would run cannot be shown: then
+      // nothing is asked.
+      if (!statementsMatch(targets, preview.statements)) throw { kind: "invalid", message: S.kill.previewMismatch };
       // A confirmation opens: the reason an earlier one could not is out of date.
       setResult((r) => (r?.state === "failed" && r.before === "confirmation" ? null : r));
-      setConfirming({ action, targets, statements });
+      setConfirming({
+        action,
+        targets,
+        statements: preview.statements,
+        sessionId: preview.sessionId,
+        dialect: workspace.dialect,
+      });
     } catch (e) {
       setResult({ state: "failed", before: "confirmation", message: S.kill.previewFailed(toAppError(e).message) });
     } finally {
@@ -194,16 +204,20 @@ export function ProcessListDialog({ workspace, onClose }: Props) {
     busyRef.current = true;
     setBusy(true);
     setConfirming(null);
-    // An id the list now shows under another session is held back: that session was never
-    // shown in the confirmation. Everything else goes as confirmed, also a process that ended.
-    const held = replacedTargets(request.targets, list?.processes);
-    const ids = request.targets.map((p) => p.id).filter((id) => !held.has(id));
-    setResult({ state: "sending", count: ids.length });
+    setResult({ state: "sending", count: request.targets.length });
     try {
-      const outcomes = ids.length > 0 ? await kill(ids, request.action) : [];
+      // The hook reads the targets again and holds back those that are not the sessions
+      // confirmed any more: only what the confirmation showed can be sent, or less.
+      const { held, outcomes } = await kill(request);
       setResult({ state: "done", action: request.action, lines: killReport(request, held, outcomes) });
     } catch (e) {
-      setResult({ state: "failed", before: "outcome", message: S.kill.requestFailed(toAppError(e).message) });
+      const { message } = toAppError(e);
+      const nothingSent = (e as Partial<KillFailure> | null)?.sent === false;
+      setResult({
+        state: "failed",
+        before: "outcome",
+        message: nothingSent ? S.kill.notSent(message) : S.kill.requestFailed(message),
+      });
     } finally {
       busyRef.current = false;
       setBusy(false);
