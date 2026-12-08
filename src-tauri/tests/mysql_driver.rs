@@ -1274,3 +1274,43 @@ async fn mysql_late_cancel_does_not_hit_the_next_statement() {
         proxy.abort();
     }
 }
+
+/// The link dies right after a write ran, before the session-state re-read: the write's
+/// own outcome is reported (it is applied), and the session is lost from then on.
+#[tokio::test]
+async fn mysql_link_lost_after_a_write_keeps_its_outcome() {
+    for (url, kind) in targets() {
+        let (s, g) = open(&url, kind).await;
+        let n = &g.name;
+        s.execute(&format!("create table `{n}`.t(a int)"))
+            .await
+            .unwrap();
+        s.execute(&format!("insert into `{n}`.t values (1)"))
+            .await
+            .unwrap();
+        let (addr, proxy) =
+            start_proxy(upstream_of(&url, kind), Duration::ZERO, Some("cut-here")).await;
+        // Cleartext, so the proxy can see the statement.
+        let mut p = via_proxy(&url, kind, addr);
+        p.ssl = ssl(SslMode::Disable, None);
+        let cut = connect_mysql(&p).await.unwrap();
+        let out = cut
+            .execute(&format!("update `{n}`.t set a = 2 /* cut-here */"))
+            .await;
+        let out = match out {
+            Ok(out) => out,
+            Err(e) => panic!("{kind:?}: the applied update was reported as {e:?}"),
+        };
+        assert_eq!(out.rows_affected, Some(1), "{kind:?}");
+        let e = cut.execute("select 1").await.err().unwrap();
+        assert_eq!(e.kind, ErrorKind::ConnectionLost, "{kind:?}");
+        let rs = s
+            .execute(&format!("select a from `{n}`.t"))
+            .await
+            .unwrap()
+            .result
+            .unwrap();
+        assert_eq!(only(&rs)[0], CellValue::Int(2), "{kind:?}");
+        proxy.abort();
+    }
+}

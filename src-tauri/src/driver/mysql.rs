@@ -40,7 +40,9 @@
 //! visible keyword. The re-read never assumes defaults (no row or NULL is an error; its
 //! `LIMIT 1` defeats `sql_select_limit`); if it fails while the link is up, the session
 //! state is unknown: the next statement first retries it, and a second failure reports
-//! the session lost so it gets rebuilt. The lexer reads the
+//! the session lost so it gets rebuilt. A link lost during the re-read ends the session,
+//! but the statement's own outcome (an applied write, its rows) is still returned. The
+//! lexer reads the
 //! text as UTF-8 (what the driver sends): when the session's client character set is one
 //! whose multi-byte characters can end with an ASCII byte such as `\` (big5, cp932,
 //! gb18030, gbk, sjis), the server would tokenize differently, so every statement is
@@ -1679,9 +1681,10 @@ impl MySession {
         let link_lost = matches!(&out, Err(e) if e.kind == ErrorKind::ConnectionLost);
         if !link_lost {
             let reread = read_session_modes(conn).await;
+            // A link lost now only ends the session (the next call reports it): the
+            // statement already ran, and a write may be applied, so its own outcome stands.
             if let Err(err) = absorb_reread(inner, reread) {
                 self.note_loss(&err);
-                return Err(err);
             }
         }
         match out {
