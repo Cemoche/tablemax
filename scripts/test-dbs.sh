@@ -79,9 +79,9 @@ case "${1:-}" in
     echo "export TABLEMAX_TEST_TLS_DIR=${SECRETS_ROOT}/.test-secrets/tls"
     echo "export TABLEMAX_TEST_SSH=127.0.0.1:${TABLEMAX_TEST_SSH_PORT}"
     echo "export TABLEMAX_TEST_SSH_DIR=${SECRETS_ROOT}/.test-secrets/ssh"
-    # MongoDB and ClickHouse are experimental until they ship (flags.rs); each name is
-    # removed with its flag.
-    echo "export TABLEMAX_EXPERIMENTAL=mongodb,clickhouse"
+    # MongoDB, Redis and ClickHouse are experimental until they ship (flags.rs); each
+    # name is removed with its flag.
+    echo "export TABLEMAX_EXPERIMENTAL=mongodb,redis,clickhouse"
     ;;
   *)
     echo "usage: $0 up|down|env" >&2

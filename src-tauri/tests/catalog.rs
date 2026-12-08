@@ -447,6 +447,7 @@ async fn save(m: &Mgr, url: &str, kind: DriverKind) -> String {
         ssh: None,
         safe_mode: None,
         mongo: None,
+        redis: None,
     };
     m.mgr
         .save_connection(cfg, p.password.clone(), None)
