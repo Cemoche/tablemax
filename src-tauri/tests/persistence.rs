@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use tablemax_lib::driver::DriverKind;
 use tablemax_lib::driver::tls::SslConfig;
-use tablemax_lib::error::ErrorKind;
+use tablemax_lib::error::{AppError, ErrorKind};
 use tablemax_lib::history::{self, HISTORY_CAP, NewHistoryEntry};
 use tablemax_lib::manager::SessionManager;
 use tablemax_lib::saved_queries;
@@ -277,6 +277,18 @@ fn saved_query_names_are_confined() {
         "q*",
         "a\nb",
         &long,
+        // Windows device names: any extension, trailing spaces, digit 0 and the
+        // superscript digits, the console names.
+        "nul .x",
+        "con ",
+        "com0",
+        "LPT0",
+        "com¹",
+        "lpt²",
+        "COM³.txt",
+        "conin$",
+        "CONOUT$",
+        "conout$.sql",
     ];
     for name in hostile {
         let err = saved_queries::write(&base, "c1", name, "select 1")
@@ -348,6 +360,55 @@ fn saved_query_names_fit_the_file_name_limit() {
         assert_eq!(saved_queries::read(&base, "c1", &name).unwrap(), "select 1");
     }
     assert_eq!(saved_queries::list(&base, "c1").unwrap().len(), 2);
+}
+
+/// A connection delete the app did not live to finish leaves the folder moved aside: the
+/// startup pass puts it back when the connection is still saved (nothing overwritten),
+/// and removes it when the connection is gone.
+#[test]
+fn parked_queries_are_recovered_at_startup() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("queries");
+    for id in ["kept", "gone", "busy"] {
+        saved_queries::write(&base, id, "q", &format!("select '{id}'")).unwrap();
+        // The crash: the folder was moved aside, nothing else happened.
+        drop(saved_queries::park_connection_dir(&base, id).unwrap());
+        assert!(saved_queries::list(&base, id).unwrap().is_empty());
+    }
+    // Meanwhile a query of the same name was saved again for "busy".
+    saved_queries::write(&base, "busy", "q", "select 'new'").unwrap();
+
+    let problems = saved_queries::recover_parked(&base, |id| Ok(id != "gone"));
+    assert!(problems.is_empty(), "{problems:?}");
+    assert_eq!(saved_queries::read(&base, "kept", "q").unwrap(), "select 'kept'");
+    let busy: Vec<String> = saved_queries::list(&base, "busy")
+        .unwrap()
+        .into_iter()
+        .map(|q| q.name)
+        .collect();
+    assert_eq!(busy, ["q", "q (recovered)"]);
+    assert_eq!(saved_queries::read(&base, "busy", "q").unwrap(), "select 'new'");
+    assert_eq!(
+        saved_queries::read(&base, "busy", "q (recovered)").unwrap(),
+        "select 'busy'"
+    );
+    let mut left: Vec<String> = std::fs::read_dir(&base)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    left.sort();
+    assert_eq!(left, ["busy", "kept"], "the deleted connection's folder is gone");
+
+    // When the store cannot tell, the folder stays where it is, for the next start.
+    saved_queries::write(&base, "unsure", "q", "select 1").unwrap();
+    drop(saved_queries::park_connection_dir(&base, "unsure").unwrap());
+    let problems = saved_queries::recover_parked(&base, |_| {
+        Err(AppError::new(ErrorKind::Io, "store unavailable"))
+    });
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(base.join(".deleting-unsure").exists());
+    // No queries folder at all: nothing to do.
+    assert!(saved_queries::recover_parked(&dir.path().join("none"), |_| Ok(true)).is_empty());
 }
 
 #[test]

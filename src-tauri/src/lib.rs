@@ -67,6 +67,11 @@ pub fn run() {
             {
                 eprintln!("tablemax: could not update SQLite paths after the move: {}", e.message);
             }
+            // Before any command: the saved queries of a connection delete the app did not
+            // live to finish go back to their connection, or away with it.
+            for problem in saved_queries::recover_parked(&dir.join("queries"), |id| store.exists(id)) {
+                eprintln!("tablemax: could not recover saved queries: {problem}");
+            }
             let known_hosts = KnownHosts {
                 system: app
                     .path()

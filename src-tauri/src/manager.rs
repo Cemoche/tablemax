@@ -721,20 +721,25 @@ impl SessionManager {
         blocking(move || {
             // Saved queries may hold sensitive values like the history: they go with
             // the connection. Their folder is moved aside first (a failure there keeps
-            // everything, so the user can retry), put back if deleting the connection
-            // fails (keyring, app.db), and removed once it is gone.
+            // everything, so the user can retry), then the connection is deleted. The
+            // folder goes back if the connection is still saved afterwards (fail-safe:
+            // also when that cannot be read), else it is removed. Whatever is left aside
+            // (the app died, a step failed) is settled at the next start
+            // (`saved_queries::recover_parked`).
             let parked = match &queries {
                 Some(dir) => saved_queries::park_connection_dir(dir, &id)?,
                 None => None,
             };
-            if let Err(e) = store::delete_connection(&st, sec.as_ref(), &id) {
-                if let Some(p) = parked {
-                    // Best effort: the delete's own error is the one to report.
-                    let _ = p.restore();
-                }
-                return Err(e);
+            let deleted = store::delete_connection(&st, sec.as_ref(), &id);
+            if let Some(p) = parked {
+                // Best effort: the delete's own outcome is the one to report.
+                let _ = if deleted.is_err() && st.exists(&id).unwrap_or(true) {
+                    p.restore()
+                } else {
+                    p.remove()
+                };
             }
-            parked.map_or(Ok(()), saved_queries::Parked::remove)
+            deleted
         })
         .await
     }
@@ -3841,6 +3846,33 @@ mod tests {
         mgr.delete_connection("c1").await.unwrap();
         assert!(mgr.list_connections().await.unwrap().is_empty());
         assert_eq!(std::fs::read_dir(&queries).unwrap().count(), 0);
+    }
+
+    /// The app died during a delete (folder moved aside, row kept), a query was saved
+    /// since, then a new delete fails: the old and the new queries are both kept.
+    #[tokio::test]
+    async fn failed_delete_after_a_crash_keeps_old_and_new_queries() {
+        let dir = tempfile::tempdir().unwrap();
+        let queries = dir.path().join("queries");
+        let mgr = manager(&dir, Arc::new(BrokenSecrets)).with_queries_dir(queries.clone());
+        let mut c = cfg(DriverKind::Postgres, PasswordMode::None);
+        c.id = "c1".into();
+        mgr.store.upsert(&c).unwrap();
+        mgr.saved_query_write("c1", "old", "select 1").await.unwrap();
+        drop(saved_queries::park_connection_dir(&queries, "c1").unwrap());
+        mgr.saved_query_write("c1", "new", "select 2").await.unwrap();
+
+        mgr.delete_connection("c1").await.unwrap_err();
+        let names: Vec<String> = mgr
+            .saved_queries_list("c1")
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|q| q.name)
+            .collect();
+        assert_eq!(names, ["new", "old"]);
+        assert_eq!(mgr.saved_query_read("c1", "old").await.unwrap(), "select 1");
+        assert_eq!(std::fs::read_dir(&queries).unwrap().count(), 1);
     }
 
     #[tokio::test]

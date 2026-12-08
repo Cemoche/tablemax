@@ -35,6 +35,16 @@ fn io_err(e: impl std::fmt::Display) -> AppError {
     AppError::new(ErrorKind::Io, format!("saved queries: {e}"))
 }
 
+/// An error on a query file's own path: a name the file system finds too long
+/// (ENAMETOOLONG: an eCryptfs home caps names at 143 bytes) is the name's fault.
+fn fs_err(e: std::io::Error) -> AppError {
+    if e.kind() == std::io::ErrorKind::InvalidFilename {
+        invalid_name()
+    } else {
+        io_err(e)
+    }
+}
+
 fn invalid_name() -> AppError {
     AppError::new(ErrorKind::Invalid, "invalid query name")
 }
@@ -43,17 +53,25 @@ fn not_found(name: &str) -> AppError {
     AppError::new(ErrorKind::NotFound, format!("saved query {name} not found"))
 }
 
-const RESERVED: [&str; 4] = ["con", "prn", "aux", "nul"];
+const RESERVED: [&str; 6] = ["con", "prn", "aux", "nul", "conin$", "conout$"];
 
 fn is_reserved(name: &str) -> bool {
-    // Windows reserves the device name with any extension ("con.sql" included).
-    let stem = name.split('.').next().unwrap_or(name).to_lowercase();
+    // Windows reserves the device names with any extension ("con.sql" included) and
+    // ignores the spaces ending the stem ("nul .x"); COM and LPT take a digit 0-9 or a
+    // superscript 1-3.
+    let stem = name.split('.').next().unwrap_or(name).trim_end_matches(' ');
+    let stem = stem.to_lowercase();
     if RESERVED.contains(&stem.as_str()) {
         return true;
     }
     ["com", "lpt"].iter().any(|p| {
-        stem.strip_prefix(p)
-            .is_some_and(|d| d.len() == 1 && matches!(d.as_bytes()[0], b'1'..=b'9'))
+        stem.strip_prefix(p).is_some_and(|d| {
+            let mut c = d.chars();
+            matches!(
+                (c.next(), c.next()),
+                (Some('0'..='9' | '¹' | '²' | '³'), None)
+            )
+        })
     })
 }
 
@@ -110,7 +128,7 @@ fn plain_file(path: &Path, name: &str) -> AppResult<fs::Metadata> {
         Ok(m) if m.is_file() => Ok(m),
         Ok(_) => Err(invalid_name()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(not_found(name)),
-        Err(e) => Err(io_err(e)),
+        Err(e) => Err(fs_err(e)),
     }
 }
 
@@ -165,7 +183,7 @@ pub fn list(base: &Path, connection_id: &str) -> AppResult<Vec<SavedQuery>> {
 pub fn read(base: &Path, connection_id: &str, name: &str) -> AppResult<String> {
     let path = file_path(base, connection_id, name)?;
     plain_file(&path, name)?;
-    fs::read_to_string(&path).map_err(io_err)
+    fs::read_to_string(&path).map_err(fs_err)
 }
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -199,7 +217,7 @@ pub fn write(base: &Path, connection_id: &str, name: &str, sql: &str) -> AppResu
     })();
     if let Err(e) = result {
         let _ = fs::remove_file(&tmp);
-        return Err(io_err(e));
+        return Err(fs_err(e));
     }
     Ok(())
 }
@@ -235,13 +253,13 @@ pub fn rename(base: &Path, connection_id: &str, from: &str, to: &str) -> AppResu
             "a query with that name already exists",
         ));
     }
-    fs::rename(&src, &dst).map_err(io_err)
+    fs::rename(&src, &dst).map_err(fs_err)
 }
 
 pub fn delete(base: &Path, connection_id: &str, name: &str) -> AppResult<()> {
     let path = file_path(base, connection_id, name)?;
     plain_file(&path, name)?;
-    fs::remove_file(&path).map_err(io_err)
+    fs::remove_file(&path).map_err(fs_err)
 }
 
 fn remove_dir_if_any(dir: &Path) -> AppResult<()> {
@@ -253,8 +271,9 @@ fn remove_dir_if_any(dir: &Path) -> AppResult<()> {
 }
 
 /// A connection's folder moved aside while its connection is being deleted: put back
-/// ([`Parked::restore`]) when the delete fails, removed ([`Parked::remove`]) when it
-/// succeeds.
+/// ([`Parked::restore`]) when the connection is still saved afterwards, removed
+/// ([`Parked::remove`]) when it is gone. A folder left aside by a delete the app did not
+/// live to finish is dealt with at the next start ([`recover_parked`]).
 #[derive(Debug)]
 pub struct Parked {
     home: PathBuf,
@@ -263,31 +282,146 @@ pub struct Parked {
 
 /// Moves a connection's folder aside (one rename in the same folder, so the queries are
 /// never half gone), before its connection is deleted. `None` when it has no folder. A
-/// folder left aside by an earlier, interrupted delete of the same connection is taken
-/// over when the folder itself is gone, dropped otherwise.
+/// folder already aside (an earlier delete that did not finish) is never dropped: merged
+/// back into the folder first, or taken over when there is no folder.
 pub fn park_connection_dir(base: &Path, connection_id: &str) -> AppResult<Option<Parked>> {
-    let home = conn_dir(base, connection_id)?;
-    let aside = base.join(format!("{PARKED_PREFIX}{connection_id}"));
     let parked = Parked {
-        home: home.clone(),
-        aside: aside.clone(),
+        home: conn_dir(base, connection_id)?,
+        aside: base.join(format!("{PARKED_PREFIX}{connection_id}")),
     };
-    if fs::symlink_metadata(&home).is_err() {
-        return Ok(fs::symlink_metadata(&aside).is_ok().then_some(parked));
+    let home = fs::symlink_metadata(&parked.home).is_ok();
+    let aside = fs::symlink_metadata(&parked.aside).is_ok();
+    match (home, aside) {
+        (false, false) => return Ok(None),
+        (false, true) => return Ok(Some(parked)),
+        (true, true) => merge_into(&parked.aside, &parked.home)?,
+        (true, false) => {}
     }
-    remove_dir_if_any(&aside)?;
-    fs::rename(&home, &aside).map_err(io_err)?;
+    fs::rename(&parked.home, &parked.aside).map_err(io_err)?;
     Ok(Some(parked))
 }
 
 impl Parked {
-    /// The connection is still there: its folder goes back in place.
+    /// The connection is still saved: its queries go back (merged with any saved since,
+    /// nothing overwritten).
     pub fn restore(self) -> AppResult<()> {
-        fs::rename(&self.aside, &self.home).map_err(io_err)
+        merge_into(&self.aside, &self.home)
     }
 
     /// The connection is gone: so are its queries.
     pub fn remove(self) -> AppResult<()> {
         remove_dir_if_any(&self.aside)
+    }
+}
+
+/// Moves every entry of `from` into `into` (a plain rename when `into` is missing), never
+/// overwriting: a taken name gets a free `<stem> (recovered N)` variant. Leftover
+/// temporary files are dropped. `from` is removed once everything moved.
+fn merge_into(from: &Path, into: &Path) -> AppResult<()> {
+    if fs::symlink_metadata(into).is_err() {
+        return fs::rename(from, into).map_err(io_err);
+    }
+    for entry in fs::read_dir(from).map_err(io_err)? {
+        let entry = entry.map_err(io_err)?;
+        let Ok(name) = entry.file_name().into_string() else {
+            return Err(io_err(format!("unexpected file in {}", from.display())));
+        };
+        if name.starts_with(".tmp-") {
+            continue;
+        }
+        let target = free_name(into, &name)
+            .ok_or_else(|| io_err(format!("no free name for {name} in {}", into.display())))?;
+        fs::rename(entry.path(), into.join(target)).map_err(io_err)?;
+    }
+    remove_dir_if_any(from)
+}
+
+/// `name` when it is free in `dir`, else the first free `<stem> (recovered)`,
+/// `<stem> (recovered 2)`… For a query the stem is shortened until the name is valid.
+fn free_name(dir: &Path, name: &str) -> Option<String> {
+    let taken = |n: &str| fs::symlink_metadata(dir.join(n)).is_ok();
+    if !taken(name) {
+        return Some(name.to_string());
+    }
+    let ext = format!(".{EXT}");
+    let (stem, ext, query) = match name.strip_suffix(&ext) {
+        Some(stem) => (stem, ext.as_str(), true),
+        None => (name, "", false),
+    };
+    for n in 1..1000 {
+        let suffix = if n == 1 {
+            " (recovered)".to_string()
+        } else {
+            format!(" (recovered {n})")
+        };
+        let mut stem = stem.to_string();
+        let candidate = loop {
+            let candidate = format!("{stem}{suffix}");
+            if !query || validate_name(&candidate).is_ok() {
+                break Some(candidate);
+            }
+            if stem.pop().is_none() {
+                break None;
+            }
+        };
+        if let Some(candidate) = candidate.map(|c| format!("{c}{ext}"))
+            && !taken(&candidate)
+        {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Startup pass, before any command: a folder moved aside by a connection delete the app
+/// did not live to finish goes back to its connection when `saved` says it still exists
+/// (merged, nothing overwritten), and is removed when it is gone. When `saved` fails, the
+/// folder stays aside until a later start. Returns what could not be done, for the log.
+pub fn recover_parked(base: &Path, saved: impl Fn(&str) -> AppResult<bool>) -> Vec<String> {
+    let rd = match fs::read_dir(base) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(e) => return vec![format!("{}: {e}", base.display())],
+    };
+    let mut problems = Vec::new();
+    for entry in rd.flatten() {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        let Some(id) = name.strip_prefix(PARKED_PREFIX) else {
+            continue;
+        };
+        if validate_connection_id(id).is_err() {
+            continue;
+        }
+        let parked = Parked {
+            home: base.join(id),
+            aside: entry.path(),
+        };
+        let done = match saved(id) {
+            Ok(true) => parked.restore(),
+            Ok(false) => parked.remove(),
+            Err(e) => Err(e),
+        };
+        if let Err(e) = done {
+            problems.push(format!("{}: {}", entry.path().display(), e.message));
+        }
+    }
+    problems
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_name_too_long_for_the_file_system_is_invalid() {
+        // ENAMETOOLONG: an eCryptfs home caps names at 143 bytes, below our own cap.
+        let e = fs_err(std::io::Error::from(std::io::ErrorKind::InvalidFilename));
+        assert_eq!((e.kind, e.message.as_str()), (ErrorKind::Invalid, "invalid query name"));
+        #[cfg(target_os = "linux")]
+        assert_eq!(fs_err(std::io::Error::from_raw_os_error(36)).kind, ErrorKind::Invalid);
+        let e = fs_err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+        assert_eq!(e.kind, ErrorKind::Io);
     }
 }
