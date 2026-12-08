@@ -236,18 +236,24 @@ async fn path_starting_with_file_scheme_is_a_plain_path() {
 async fn cancel_interrupts_long_query() {
     let (_d, s) = open().await;
     let s2 = s.clone();
-    let h = tokio::spawn(async move {
+    let mut h = tokio::spawn(async move {
         s2.execute(
             "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c) SELECT count(*) FROM c",
         )
         .await
     });
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    s.canceller().cancel().await.unwrap();
-    let res = tokio::time::timeout(Duration::from_secs(2), h)
-        .await
-        .expect("cancel took too long")
-        .unwrap();
+    // An interrupt only stops a statement that is already running: re-send it until the
+    // query returns (as `SessionManager::cancel` does) rather than guess when it starts.
+    let res = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            s.canceller().cancel().await.unwrap();
+            if let Ok(joined) = tokio::time::timeout(Duration::from_millis(20), &mut h).await {
+                break joined.unwrap();
+            }
+        }
+    })
+    .await
+    .expect("cancel took too long");
     assert_eq!(res.unwrap_err().kind, ErrorKind::Cancelled);
 }
 
