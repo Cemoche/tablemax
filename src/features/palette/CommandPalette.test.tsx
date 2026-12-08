@@ -1,5 +1,6 @@
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { Profiler } from "react";
 import { beforeEach, expect, test, vi } from "vitest";
 import * as ipc from "../../lib/ipc";
 import { strings } from "../../lib/strings";
@@ -386,4 +387,68 @@ test("selected_row_contrast: the selected row is --accent-strong with white text
   expect(option.className).not.toMatch(/(^|\s)data-\[selected=true\]:bg-accent(\s|$)/);
   // White at 70 % over --accent-strong reads ≈3.5:1: the shortcut is opaque on the selected row.
   expect(option.querySelector("kbd")).toHaveClass("opacity-70", "group-data-[selected=true]:opacity-100");
+});
+
+test("palette_ranks_actions: the actions come best match first, not in registry order (#41)", async () => {
+  const user = await openActions();
+  await user.type(screen.getByRole("combobox"), "open");
+  // Both start with the word; the shorter title first (Open SQLite file… comes first in the registry).
+  const titles = screen.getAllByRole("option").map((o) => o.firstElementChild?.textContent);
+  expect(titles).toEqual([strings.palette.action.openHistory, strings.palette.action.openSqliteFile]);
+});
+
+test("palette_enter_selects: Enter runs the first match (#41)", async () => {
+  const user = await open(MOD_P);
+  await user.type(await screen.findByRole("combobox"), "order i");
+  await waitFor(() => expect(firstName()).toBe("order_items"));
+  await user.keyboard("{Enter}");
+  const w = useWorkspaces.getState().workspaces[0];
+  expect(w.tabs.find((t) => t.kind === "table")).toMatchObject({ object: { name: "order_items" } });
+  expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+});
+
+test("palette_stale_sub_list: a database list arriving late never replaces a newer one (#41)", async () => {
+  let late: (names: string[]) => void = () => {};
+  vi.mocked(ipc.databasesList)
+    .mockImplementationOnce(() => new Promise((resolve) => (late = resolve)))
+    .mockResolvedValueOnce(["b_one", "b_two"]);
+  useWorkspaces.setState({ workspaces: [workspace(), workspace({ id: "w2", connectionId: "c2" })] });
+  const user = await open(MOD_K);
+  await screen.findByText(strings.palette.loading);
+  await user.keyboard("{Escape}");
+  // Another workspace's list: the first one's answer comes after it.
+  act(() => useWorkspaces.setState({ activeWorkspaceId: "w2" }));
+  await user.keyboard(MOD_K);
+  await screen.findByText("b_one");
+  expect(ipc.databasesList).toHaveBeenLastCalledWith("w2");
+  await act(async () => late(["a_one"]));
+  expect(screen.queryByText("a_one")).not.toBeInTheDocument();
+  expect(screen.getByText("b_two")).toBeInTheDocument();
+});
+
+test("a database list failure says what failed (#41)", async () => {
+  vi.mocked(ipc.databasesList).mockRejectedValue({ kind: "io", message: "boom" });
+  await open(MOD_K);
+  expect(await screen.findByRole("alert")).toHaveTextContent(`${strings.palette.loadSubFailed}: boom`);
+});
+
+test("palette_closed_no_rerender: a closed palette does not re-render on workspace or catalog changes (#41)", async () => {
+  let renders = 0;
+  render(
+    <Profiler id="palette" onRender={() => renders++}>
+      <CommandPalette onOpenConnection={vi.fn()} onNewConnection={vi.fn()} onShowConnections={vi.fn()} onOpenSqliteFile={vi.fn()} onShowWorkspace={vi.fn()} />
+    </Profiler>,
+  );
+  const before = renders;
+  act(() => useWorkspaces.getState().openQueryTab("w1"));
+  act(() => useWorkspaces.setState({ workspaces: [workspace({ currentSchema: "audit" })] }));
+  act(() => useCatalog.setState({ catalogs: { w1: {} } }));
+  act(() => useConnections.setState({ items: [conn, { ...conn, id: "c2" }] }));
+  expect(renders).toBe(before);
+  // Open, it follows them.
+  await userEvent.setup().keyboard(MOD_P);
+  await screen.findByRole("dialog");
+  const open = renders;
+  act(() => useWorkspaces.getState().openQueryTab("w1"));
+  expect(renders).toBeGreaterThan(open);
 });
