@@ -292,14 +292,18 @@ interface WorkspacesState {
   /**
    * The user's Reconnect (#123: Ctrl+Shift+R, the connection popover), like TablePlus's: a
    * disconnected workspace requests its connect; a connected one asks App to reconnect it
-   * in place (`connectRequest` with `live`), after asking first (`reconnectAsk`) while a
-   * query runs in one of its tabs (the run is cancelled). It waits, with a notice saying
-   * why, while a grid commit runs or a cell editor is open in it, and does nothing while it
-   * connects or switches database. Pending grid changes stay in their tabs: nothing to ask.
+   * in place (`connectRequest` with `live`), after asking first (`reconnectAsk`) when one of
+   * its SQL tabs holds a session or runs a query: the session's transaction, temporary
+   * tables and settings go with it, a running query is cancelled. It waits, with a notice
+   * saying why, while a grid commit runs or a cell editor is open in it, and does nothing
+   * while it connects or switches database. Pending grid changes stay in their tabs.
    */
   reconnect: (wsId: string) => void;
-  /** A live reconnect waiting for "Reconnect anyway?": `running` queries would be cancelled. */
-  reconnectAsk: { wsId: string; running: number } | null;
+  /**
+   * A live reconnect waiting for "Reconnect?": it closes the sessions of `sessions` SQL tabs,
+   * `running` of them running a query.
+   */
+  reconnectAsk: { wsId: string; running: number; sessions: number } | null;
   confirmReconnect: () => void;
   cancelReconnect: () => void;
   /**
@@ -767,6 +771,10 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
     // Backend workspaceClose also closes the workspace's SQL sessions.
     queryCounters.delete(id);
     const closing = get().workspaces.find((w) => w.id === id);
+    // A reconnect in flight closes the backend workspace when it ends: an open of the same
+    // connection from now on must not join it.
+    const dying = reconnecting.get(id);
+    if (closing && dying && opening.get(closing.connectionId) === dying) opening.delete(closing.connectionId);
     const pendingFocus = get().focusTabId;
     if (pendingFocus && closing?.tabs.some((t) => t.id === pendingFocus)) set({ focusTabId: null });
     for (const t of closing?.tabs ?? []) {
@@ -1277,9 +1285,12 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
         return;
       }
       const runs = useQueryRuns.getState().runs;
-      const running = w.tabs.filter((t) => t.kind === "query" && runs[t.id]?.running).length;
-      if (running > 0) {
-        set({ reconnectAsk: { wsId, running } });
+      const queries = w.tabs.filter((t) => t.kind === "query");
+      const running = queries.filter((t) => runs[t.id]?.running).length;
+      // A run whose session is still opening has none yet, and loses it all the same.
+      const sessions = queries.filter((t) => (t.kind === "query" && t.sqlSessionId) || runs[t.id]?.running).length;
+      if (sessions > 0) {
+        set({ reconnectAsk: { wsId, running, sessions } });
         return;
       }
       set({ connectRequest: { workspaceId: wsId, live: true } });
@@ -1303,9 +1314,9 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
         return Promise.resolve();
       }
       // An open of the same connection meanwhile joins it (openWorkspace).
-      const p = doReconnect(wsId).finally(() => {
+      const p: Promise<void> = doReconnect(wsId).finally(() => {
         reconnecting.delete(wsId);
-        opening.delete(w.connectionId);
+        if (opening.get(w.connectionId) === p) opening.delete(w.connectionId);
       });
       reconnecting.set(wsId, p);
       opening.set(w.connectionId, p);

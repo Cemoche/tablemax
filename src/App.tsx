@@ -7,9 +7,9 @@ import { ConnectionForm } from "./features/connections/ConnectionForm";
 import { ImportDialog } from "./features/connections/ImportDialog";
 import { ConnectionList } from "./features/connections/ConnectionList";
 import { WelcomePane } from "./features/connections/WelcomePane";
-import { flowTarget, useConnectFlow } from "./features/connections/useConnectFlow";
+import { flowPrompts, flowTarget, useConnectFlow } from "./features/connections/useConnectFlow";
 import { sqliteFileDraft } from "./features/connections/connectionDraft";
-import { toAppError } from "./lib/errors";
+import { isHostKeyChanged, toAppError } from "./lib/errors";
 import * as ipc from "./lib/ipc";
 import { AppToolbar } from "./features/chrome/AppToolbar";
 import { ResizeHandles } from "./features/chrome/ResizeHandles";
@@ -227,15 +227,24 @@ function App() {
 
   /**
    * Reconnect on a connected workspace (#123): in place, no prompt (the secrets it was opened
-   * with, else the keyring). A failure leaves it disconnected with the error shown, and the
-   * next Reconnect runs the connect flow, prompts included.
+   * with, else the keyring). A failure leaves it disconnected. An error the connect flow
+   * prompts for (a secret no longer in the keyring, an unknown host key) runs that flow at
+   * once; any other is shown, a changed host key with its warning, and the next Reconnect
+   * runs the flow.
    */
   const reconnectLive = async (wsId: string, connectionId: string) => {
     setConnectError(null);
     try {
       await useWorkspaces.getState().reconnectWorkspace(wsId);
     } catch (e) {
-      setConnectError({ connectionId, message: toAppError(e).message });
+      const err = toAppError(e);
+      const cfg = useConnections.getState().items.find((c) => c.id === connectionId);
+      if (cfg && flowPrompts(err, flowTarget(cfg))) {
+        void open(cfg);
+        return;
+      }
+      const message = isHostKeyChanged(err) ? strings.ssh.hostKeyChanged(err.message, err.host) : err.message;
+      setConnectError({ connectionId, message });
     }
   };
 

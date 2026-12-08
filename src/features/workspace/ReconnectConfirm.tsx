@@ -4,17 +4,18 @@ import { useWorkspaces } from "../../stores/workspaces";
 import { ConfirmDialog } from "./ConfirmDialog";
 
 /**
- * "Reconnect?" before a live reconnect cancels the queries running in the workspace (#123).
+ * "Reconnect?" before a live reconnect closes the SQL sessions of the workspace's SQL tabs
+ * (#123): their transactions, temporary tables and settings, and the queries they run.
  * Mounted once at the app root, like CloseConfirm.
  */
 export function ReconnectConfirm() {
   const ask = useWorkspaces((s) => s.reconnectAsk);
   const name = useWorkspaces((s) => s.workspaces.find((w) => w.id === ask?.wsId)?.name ?? "");
   if (!ask) return null;
-  return <ReconnectConfirmDialog name={name} running={ask.running} />;
+  return <ReconnectConfirmDialog name={name} running={ask.running} sessions={ask.sessions} />;
 }
 
-function ReconnectConfirmDialog({ name, running }: { name: string; running: number }) {
+function ReconnectConfirmDialog({ name, running, sessions }: { name: string; running: number; sessions: number }) {
   // Cancel: the focus goes back to what had it (the editor, the grid, the popover's trigger).
   useRestoreFocus();
   const confirm = useWorkspaces((s) => s.confirmReconnect);
@@ -22,7 +23,7 @@ function ReconnectConfirmDialog({ name, running }: { name: string; running: numb
   return (
     <ConfirmDialog
       title={strings.workspace.reconnectTitle}
-      message={strings.workspace.reconnectRunning(name, running)}
+      message={strings.workspace.reconnectMessage(name, running, sessions)}
       confirmLabel={strings.workspace.reconnectOk}
       cancelLabel={strings.workspace.reconnectCancel}
       onConfirm={confirm}

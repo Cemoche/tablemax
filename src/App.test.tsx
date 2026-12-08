@@ -209,12 +209,12 @@ test("Ctrl+Shift+R reconnects a connected workspace in place, tabs kept (#123)",
   expect(ipc.workspaceOpen).toHaveBeenCalledTimes(1);
   expect(ipc.workspaceClose).not.toHaveBeenCalled();
 
-  // A running query: asked first; Keep running changes nothing.
+  // A running query: asked first; Cancel changes nothing.
   const queryTab = useWorkspaces.getState().workspaces[0].tabs[1].id;
   act(() => useQueryRuns.getState().start(queryTab, 1));
   await user.keyboard("{Control>}{Shift>}r{/Shift}{/Control}");
   const ask = await screen.findByRole("dialog", { name: strings.workspace.reconnectTitle });
-  expect(ask).toHaveTextContent(strings.workspace.reconnectRunning("Prod PG", 1));
+  expect(ask).toHaveTextContent(strings.workspace.reconnectMessage("Prod PG", 1, 1));
   await user.click(within(ask).getByRole("button", { name: strings.workspace.reconnectCancel }));
   expect(ipc.workspaceReconnect).toHaveBeenCalledTimes(1);
   act(() => useQueryRuns.getState().drop(queryTab));
@@ -230,6 +230,44 @@ test("Ctrl+Shift+R reconnects a connected workspace in place, tabs kept (#123)",
   await user.click(reconnect()!);
   expect(await screen.findByText("table data in w2")).toBeInTheDocument();
   expect(ipc.workspaceReconnect).toHaveBeenCalledTimes(2);
+});
+
+/** Renders App with the restored workspace connected as w1. */
+const connectedApp = async () => {
+  const user = userEvent.setup();
+  render(<App />);
+  await screen.findByRole("tab", { name: "users" });
+  vi.mocked(ipc.workspaceOpen).mockResolvedValueOnce(info);
+  await user.click(tab("users"));
+  expect(await screen.findByText("table data in w1")).toBeInTheDocument();
+  return user;
+};
+
+test("a reconnect that meets a changed host key shows the warning, not the bare fingerprint (#123)", async () => {
+  const user = await connectedApp();
+  vi.mocked(ipc.workspaceReconnect).mockRejectedValueOnce({
+    kind: "hostKeyChanged",
+    message: "SHA256:x",
+    host: "h:22",
+  });
+  await user.keyboard("{Control>}{Shift>}r{/Shift}{/Control}");
+  expect(await screen.findByText(strings.ssh.hostKeyChanged("SHA256:x", "h:22"))).toBeInTheDocument();
+  expect(useWorkspaces.getState().workspaces[0].status).toBe("disconnected");
+  // Nothing is retried on its own after a changed key.
+  expect(ipc.workspaceOpen).toHaveBeenCalledTimes(1);
+});
+
+test("a reconnect whose secret is gone runs the connect flow, which asks for it (#123)", async () => {
+  const user = await connectedApp();
+  vi.mocked(ipc.workspaceReconnect).mockRejectedValueOnce(passwordRequired);
+  vi.mocked(ipc.workspaceOpen).mockRejectedValueOnce(passwordRequired).mockResolvedValueOnce({ ...info, workspaceId: "w2" });
+  await user.keyboard("{Control>}{Shift>}r{/Shift}{/Control}");
+  const prompt = await screen.findByRole("dialog", { name: strings.secretPrompt.password.title });
+  await user.type(within(prompt).getByLabelText(strings.secretPrompt.password.label), "pw");
+  await user.click(within(prompt).getByRole("button", { name: strings.secretPrompt.ok }));
+  expect(await screen.findByText("table data in w2")).toBeInTheDocument();
+  expect(ipc.workspaceOpen).toHaveBeenLastCalledWith("c1", "pw", null, null);
+  expect(screen.queryByText(passwordRequired.message)).toBeNull();
 });
 
 test("selecting a disconnected workspace in the connections column connects it", async () => {

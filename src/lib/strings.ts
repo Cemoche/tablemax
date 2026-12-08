@@ -287,12 +287,22 @@ export const strings = {
     // #123: Reconnect on a connected workspace.
     reconnectBusy: "Finish the commit or the cell edit in progress, then reconnect",
     reconnectTitle: "Reconnect?",
-    reconnectRunning: (name: string, n: number) =>
-      n === 1
-        ? `A query is running on ${name}. Reconnecting cancels it.`
-        : `${n} queries are running on ${name}. Reconnecting cancels them.`,
+    /**
+     * Before a live reconnect closes the SQL sessions of `sessions` SQL tabs, `running` of
+     * them running a query: what is lost with them.
+     */
+    reconnectMessage: (name: string, running: number, sessions: number) =>
+      `${
+        running === 0
+          ? ""
+          : running === 1
+            ? "A query is running: reconnecting cancels it. "
+            : `${running} queries are running: reconnecting cancels them. `
+      }Reconnecting ${name} closes the session${sessions === 1 ? "" : "s"} of ${
+        sessions === 1 ? "1 SQL tab" : `${sessions} SQL tabs`
+      }: an uncommitted transaction is rolled back, and temporary tables and session settings (search path, variables, USE) are lost.`,
     reconnectOk: "Reconnect",
-    reconnectCancel: "Keep running",
+    reconnectCancel: "Cancel",
     // Task 4: capsule tab bar.
     back: "Back",
     forward: "Forward",
