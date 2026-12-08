@@ -21,7 +21,12 @@ type Props = Omit<
  * input is uncontrolled, and the parent's value reaches only the DOM property, set here when
  * it differs (emptied after Save, a new SSH authentication; pre-filled by a URL import).
  * No autofill, no spell checking. `src/styles/secretInput.test.ts` refuses a password input
- * anywhere else.
+ * anywhere else; `data-secret` lets the test setup fail any test in which this field, revealed
+ * or not, gets a `value` attribute (`src/test/secretLeaks.ts`).
+ *
+ * The field is re-synced only when `value` changes: a parent that rejects or filters a
+ * keystroke (keeps `value` as it was) leaves the typed text in the field, out of step with
+ * its state. Callers must take every change as typed (`onValueChange={setSecret}`).
  */
 export function SecretInput({ value, onValueChange, revealed = false, className, ref, ...rest }: Props) {
   const own = useRef<HTMLInputElement | null>(null);
@@ -41,6 +46,7 @@ export function SecretInput({ value, onValueChange, revealed = false, className,
     <input
       {...rest}
       ref={setRef}
+      data-secret=""
       type={revealed ? "text" : "password"}
       autoComplete="off"
       spellCheck={false}

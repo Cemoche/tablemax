@@ -1,5 +1,5 @@
 import { readFileSync, readdirSync } from "node:fs";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import { expect, test } from "vitest";
 
 // Secret fields (#372): React copies a controlled input's value into its `value` attribute,
@@ -56,8 +56,9 @@ test("secret_input_only: every password field is a SecretInput (#372)", () => {
   // The scan must see the app, not an empty or wrong directory.
   expect(files.length).toBeGreaterThan(100);
   expect(files).toContain(SECRET_INPUT);
+  // src/test/ is test support, not the app: secretLeaks.ts names password inputs in its selectors.
   const bad = files
-    .filter((f) => f !== SECRET_INPUT)
+    .filter((f) => f !== SECRET_INPUT && !f.startsWith(join("src", "test") + sep))
     .flatMap((f) => passwordInputs(readFileSync(f, "utf8")).map((m) => `${f}: ${m}`));
   expect(bad).toEqual([]);
   // The component is the one place that draws a password field.
@@ -73,4 +74,9 @@ test("secret_input_uncontrolled: SecretInput hands no value to React, autofill a
   expect(tag).not.toMatch(/\s(?:value|defaultValue)=/);
   expect(tag).toMatch(/\sautoComplete="off"/);
   expect(tag).toMatch(/\sspellCheck=\{false\}/);
+  // Marked for the runtime check of src/test/setup.ts (secretLeaks.ts), revealed or not.
+  expect(tag).toMatch(/\sdata-secret=""/);
+  // Nor by code: the value property is the only thing it writes (no default value, no attribute).
+  expect(text).not.toContain(".defaultValue");
+  expect(text).not.toContain("setAttribute(");
 });
