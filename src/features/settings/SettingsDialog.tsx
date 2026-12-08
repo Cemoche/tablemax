@@ -4,13 +4,14 @@ import {
   KEYMAP_ACTIONS,
   type KeymapActionId,
   type ShortcutScope,
+  type BuiltinKeyOwner,
+  builtinKeyAnywhere,
+  builtinKeyFor,
   conflictAnywhere,
   conflictFor,
   defaultShortcut,
   effectiveShortcut,
   effectiveShortcuts,
-  gridKeyAnywhere,
-  gridKeyFor,
   isValidShortcut,
   sameCombination,
   useEffectiveShortcut,
@@ -215,6 +216,13 @@ function specFromEvent(e: KeyboardEvent, mac: boolean): string {
   return [...mods, key].join("+");
 }
 
+/** Who keeps a built-in key, as `shortcutConflict` / `shortcutCollision` name it. */
+const BUILTIN_OWNERS: Record<BuiltinKeyOwner, string> = {
+  clipboard: S.clipboardKeysOwner,
+  grid: S.gridKeysOwner,
+  editor: S.editorKeysOwner,
+};
+
 function KeyboardRow({ id, label }: { id: KeymapActionId; label: string }) {
   const keymap = useSettings((s) => s.settings.keymap);
   const update = useSettings((s) => s.update);
@@ -223,12 +231,13 @@ function KeyboardRow({ id, label }: { id: KeymapActionId; label: string }) {
   const keymapRef = useRef(keymap);
   keymapRef.current = keymap;
   const overridden = Object.prototype.hasOwnProperty.call(keymap, id) && !sameCombination(effectiveShortcut(id, keymap), defaultShortcut(id));
-  // A saved binding another action now uses as well (a default added later, #90), or one a
-  // focused grid keeps for itself (#149): flagged, never rewritten behind the user's back.
+  // A saved binding another action now uses as well (a default added later, #90), or a
+  // built-in key (#149, #41: the grid's, the editor's, copy and paste): flagged, never
+  // rewritten behind the user's back.
   const saved = effectiveShortcut(id, keymap);
   const other = overridden ? conflictFor(id, saved, keymap) : null;
-  const collision =
-    other !== null ? strings.keymap[other] : overridden && gridKeyFor(id, saved) ? S.gridKeysOwner : null;
+  const builtin = overridden ? builtinKeyFor(id, saved) : null;
+  const collision = other !== null ? strings.keymap[other] : builtin !== null ? BUILTIN_OWNERS[builtin] : null;
   const combos = effectiveShortcuts(id, keymap);
 
   useEffect(() => {
@@ -263,8 +272,9 @@ function KeyboardRow({ id, label }: { id: KeymapActionId; label: string }) {
         setError(S.shortcutConflict(strings.keymap[other]));
         return;
       }
-      if (gridKeyAnywhere(id, spec)) {
-        setError(S.shortcutConflict(S.gridKeysOwner));
+      const builtin = builtinKeyAnywhere(id, spec);
+      if (builtin !== null) {
+        setError(S.shortcutConflict(BUILTIN_OWNERS[builtin]));
         return;
       }
       setRecording(false);

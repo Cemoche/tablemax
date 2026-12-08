@@ -2,6 +2,7 @@ import { act, cleanup, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import * as ipc from "../../lib/ipc";
+import { KEYMAP_ACTIONS, SKIP_IN_EDITOR_ACTIONS } from "../../lib/keymap";
 import { strings } from "../../lib/strings";
 import type { Capabilities } from "../../lib/types";
 import { DEFAULT_SETTINGS, useSettings } from "../../stores/settings";
@@ -64,6 +65,15 @@ test("Mod+T opens a query tab and Mod+W closes the active tab", () => {
   press({ code: "KeyW" });
   expect(tabs()).toHaveLength(1);
 });
+  expect(tabs()).toHaveLength(2);
+  const added = tabs()[1];
+  expect(added).toMatchObject({ kind: "query" });
+  expect(ws().activeTabId).toBe(added.id);
+  press({ code: "KeyW" });
+  // The new (active) tab went, not the first one, which is active again.
+  expect(tabs().map((t) => t.id)).toEqual(["a"]);
+  expect(ws().activeTabId).toBe("a");
+});
 
 test("neither fires on repeat", () => {
   press({ code: "KeyT", repeat: true });
@@ -111,6 +121,28 @@ test("a held Mod+T opens exactly one tab", () => {
   press({ code: "KeyT" });
   for (let i = 0; i < 5; i++) press({ code: "KeyT", repeat: true });
   expect(tabs()).toHaveLength(2);
+});
+
+test("skip_in_editor (#41): of the global actions bound here, only SKIP_IN_EDITOR_ACTIONS ignore a key typed in a field", () => {
+  const field = document.body.appendChild(document.createElement("textarea"));
+  const prevented = (target: EventTarget) => {
+    const e = new KeyboardEvent("keydown", { bubbles: true, cancelable: true, ctrlKey: true, code: "F12", key: "F12" });
+    act(() => {
+      target.dispatchEvent(e);
+    });
+    return e.defaultPrevented;
+  };
+  const bound: string[] = [];
+  const skipping: string[] = [];
+  // Each global and SQL tab action in turn on Ctrl+F12: taken outside a field, then in one.
+  for (const a of KEYMAP_ACTIONS.filter((x) => x.scope === "global" || x.scope === "queryTab")) {
+    act(() => useSettings.setState({ settings: { ...DEFAULT_SETTINGS, keymap: { [a.id]: "Mod+F12" } } }));
+    if (!prevented(document.body)) continue; // bound elsewhere (App, the toolbar, the SQL tab…)
+    bound.push(a.id);
+    if (!prevented(field)) skipping.push(a.id);
+  }
+  expect(bound).toEqual(expect.arrayContaining(["query.new", "tab.close", "tab.next", "sidebar.search", "tab.goto1"]));
+  expect(skipping).toEqual(SKIP_IN_EDITOR_ACTIONS);
 });
 
 /** Renders the store's workspace and keeps it in sync with the store. */

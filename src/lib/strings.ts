@@ -795,6 +795,10 @@ export const strings = {
     shortcutCollision: (label: string) => `Also used by ${label}. Change this shortcut or reset it.`,
     /** Who keeps a grid key (#149), in `shortcutConflict` / `shortcutCollision`. */
     gridKeysOwner: "the data grid",
+    /** Who keeps a key of CodeMirror's own (#41), in `shortcutConflict` / `shortcutCollision`. */
+    editorKeysOwner: "the SQL editor",
+    /** Who keeps Ctrl+C / X / V (#41), in `shortcutConflict` / `shortcutCollision`. */
+    clipboardKeysOwner: "copy, cut and paste",
     /** Between the combinations of one action (its default and alternates). */
     shortcutListSeparator: ", ",
     about: "About",
