@@ -3,6 +3,7 @@ import { fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { strings } from "../../lib/strings";
 import { HostKeyPrompt } from "./HostKeyPrompt";
+import { expectModalFocus } from "../../test/modalFocus";
 
 const FP = "SHA256:abcDEF0123456789abcDEF0123456789abcDEF01234";
 
@@ -29,4 +30,10 @@ test("Escape and Cancel call onCancel", async () => {
   expect(onCancel).toHaveBeenCalledTimes(1);
   await userEvent.setup().click(screen.getByRole("button", { name: "Cancel" }));
   expect(onCancel).toHaveBeenCalledTimes(2);
+});
+
+test("focus: Tab and Shift+Tab stay inside, even from the body, and closing gives the focus back to the opener (#42)", async () => {
+  await expectModalFocus(
+    <HostKeyPrompt host="h" fingerprint={FP} onTrust={vi.fn()} onCancel={vi.fn()} />,
+  );
 });

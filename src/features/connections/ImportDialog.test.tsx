@@ -5,6 +5,7 @@ import * as ipc from "../../lib/ipc";
 import type { ConnectionConfig, ImportPreview } from "../../lib/types";
 import { useConnections } from "../../stores/connections";
 import { ImportDialog } from "./ImportDialog";
+import { expectModalFocus } from "../../test/modalFocus";
 
 vi.mock("../../lib/ipc");
 
@@ -185,4 +186,10 @@ test("unmounting with a pending import discards it", async () => {
   unmount();
   expect(ipc.importTablePlusDiscard).toHaveBeenCalledWith("imp-1");
   expect(ipc.importTablePlusDiscard).toHaveBeenCalledTimes(1);
+});
+
+test("focus: Tab and Shift+Tab stay inside, even from the body, and closing gives the focus back to the opener (#42)", async () => {
+  await expectModalFocus(
+    <ImportDialog onClose={vi.fn()} />,
+  );
 });

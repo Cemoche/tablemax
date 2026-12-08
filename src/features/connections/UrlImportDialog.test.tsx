@@ -3,6 +3,7 @@ import { fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { strings } from "../../lib/strings";
 import { UrlImportDialog } from "./UrlImportDialog";
+import { expectModalFocus } from "../../test/modalFocus";
 
 test("shows warnings and returns the config and password", async () => {
   const user = userEvent.setup();
@@ -28,4 +29,10 @@ test("Escape cancels and takes the press (the connection form behind ignores it,
   render(<UrlImportDialog onResult={vi.fn()} onCancel={onCancel} />);
   expect(fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" })).toBe(false);
   expect(onCancel).toHaveBeenCalledTimes(1);
+});
+
+test("focus: Tab and Shift+Tab stay inside, even from the body, and closing gives the focus back to the opener (#42)", async () => {
+  await expectModalFocus(
+    <UrlImportDialog onResult={vi.fn()} onCancel={vi.fn()} />,
+  );
 });

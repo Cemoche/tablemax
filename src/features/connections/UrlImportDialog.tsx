@@ -1,6 +1,7 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { parseConnectionUrl } from "../../lib/connectionUrl";
 import { strings } from "../../lib/strings";
+import { useModalFocus } from "../../lib/useModalFocus";
 import type { ConnectionConfig } from "../../lib/types";
 
 interface Props {
@@ -11,6 +12,8 @@ interface Props {
 /** Modal to paste a connection URL; shows what the parser warns about before opening the form. */
 export function UrlImportDialog({ onResult, onCancel }: Props) {
   const [text, setText] = useState("");
+  const ref = useRef<HTMLFormElement>(null);
+  useModalFocus(ref);
   useEffect(() => {
     // Taken (preventDefault): the connection form behind does not close on the same press.
     const onKey = (e: KeyboardEvent) => {
@@ -35,6 +38,7 @@ export function UrlImportDialog({ onResult, onCancel }: Props) {
   return (
     <div className="fixed inset-0 z-10 flex items-center justify-center bg-bg/70">
       <form
+        ref={ref}
         role="dialog"
         aria-modal="true"
         aria-label={strings.url.dialogTitle}

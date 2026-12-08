@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type FormEvent } from "react";
 import { isImportExpired, isWrongExportPassword, toAppError } from "../../lib/errors";
 import * as ipc from "../../lib/ipc";
 import { strings } from "../../lib/strings";
+import { useModalFocus } from "../../lib/useModalFocus";
 import type { AppError, ImportItem, ImportPreview, ImportWarning } from "../../lib/types";
 import { useConnections } from "../../stores/connections";
 
@@ -46,6 +47,8 @@ export function ImportDialog({ onClose }: Props) {
   const [busy, setBusy] = useState(false);
   /** The previewed import not committed yet (discarded on close). */
   const pending = useRef<string | null>(null);
+  const ref = useRef<HTMLFormElement>(null);
+  useModalFocus(ref);
   const mounted = useRef(true);
 
   const discard = (importId: string) => void ipc.importTablePlusDiscard(importId).catch(() => {});
@@ -172,6 +175,7 @@ export function ImportDialog({ onClose }: Props) {
   return (
     <div className="fixed inset-0 z-10 flex items-center justify-center bg-bg/70">
       <form
+        ref={ref}
         role="dialog"
         aria-modal="true"
         aria-label={strings.import.title}

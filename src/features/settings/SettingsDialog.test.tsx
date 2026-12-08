@@ -441,6 +441,35 @@ test("Tab cycles inside the dialog", async () => {
   }
 });
 
+test("after a click on the background (focus on body), Tab enters at Close and Shift+Tab at the last field", async () => {
+  render(
+    <>
+      <button type="button">behind</button>
+      <SettingsDialog onClose={vi.fn()} />
+      <button type="button">after</button>
+    </>,
+  );
+  const close = screen.getByRole("button", { name: strings.settings.close });
+  await userEvent.click(screen.getByRole("dialog"));
+  (document.activeElement as HTMLElement).blur();
+  await userEvent.tab();
+  expect(close).toHaveFocus();
+  (document.activeElement as HTMLElement).blur();
+  await userEvent.tab({ shift: true });
+  const panel = screen.getByRole("tabpanel");
+  expect(panel).toContainElement(document.activeElement as HTMLElement);
+  // From Close, Shift+Tab wraps to that same last stop; the unselected sections are no stops.
+  const last = document.activeElement;
+  close.focus();
+  await userEvent.tab({ shift: true });
+  expect(document.activeElement).toBe(last);
+  await userEvent.tab();
+  await userEvent.tab();
+  expect(screen.getByRole("tab", { name: SEC.general })).toHaveFocus();
+  await userEvent.tab();
+  expect(panel).toContainElement(document.activeElement as HTMLElement);
+});
+
 const changeButton = (label: string) => screen.getByRole("button", { name: strings.settings.changeShortcutFor(label) });
 const queryReset = (label: string) => screen.queryByRole("button", { name: strings.settings.resetShortcutFor(label) });
 const paletteLabel = strings.keymap["palette.all"];
