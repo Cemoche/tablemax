@@ -2,6 +2,7 @@ import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import * as ipc from "../../lib/ipc";
+import { CAPTURE_PHASE_ACTIONS, KEYMAP_ACTIONS } from "../../lib/keymap";
 import { strings } from "../../lib/strings";
 import type { ConnectionConfig } from "../../lib/types";
 import { useChrome } from "../../stores/chrome";
@@ -546,6 +547,37 @@ test("reload_tab_and_reconnect: Alt+R reloads the table tab only; Ctrl+Shift+R r
   useWorkspaces.setState({ requestConnect });
   await user.keyboard("{Control>}{Shift>}r{/Shift}{/Control}");
   expect(requestConnect).not.toHaveBeenCalled();
+});
+
+test("capture_phase_actions (#149): the toolbar's Reload takes a grid key before the focused grid, its other keys do not", async () => {
+  const user = userEvent.setup();
+  // A stand-in for the focused grid: it records the key and stops it, as Glide does.
+  const grid = document.createElement("div");
+  grid.tabIndex = 0;
+  document.body.append(grid);
+  let reached = false;
+  grid.addEventListener("keydown", (e) => {
+    if (e.code === "KeyA") reached = true;
+    e.stopPropagation();
+  });
+  // Each action in turn on Ctrl+A (Glide's select all): only a capture-phase action sees it.
+  const covered: string[] = [];
+  try {
+    for (const a of KEYMAP_ACTIONS) {
+      useSettings.setState({ settings: { ...DEFAULT_SETTINGS, keymap: { [a.id]: "Mod+A" } } });
+      const { view } = setup();
+      grid.focus();
+      reached = false;
+      await user.keyboard("{Control>}a{/Control}");
+      if (!reached) covered.push(a.id);
+      view.unmount();
+    }
+  } finally {
+    grid.remove();
+  }
+  expect(covered).toEqual(["tab.reload"]);
+  expect(CAPTURE_PHASE_ACTIONS).toContain("tab.reload");
+  expect(useChrome.getState().reloads).toEqual({ t1: 1 });
 });
 
 test("Ctrl+Shift+R reconnects the disconnected workspace on screen (#90)", async () => {

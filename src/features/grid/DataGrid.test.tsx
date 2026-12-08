@@ -9,11 +9,20 @@ import type {
 import { CompactSelection, InnerGridCellKind, type MarkerCell, markerCellRenderer } from "@glideapps/glide-data-grid";
 import { act, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { resolve } from "node:path";
+import { existsSync } from "node:fs";
+import { createRequire } from "node:module";
+import { dirname, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { type ReactNode, useState } from "react";
 import { afterAll, beforeAll, beforeEach, expect, test, vi } from "vitest";
-import { GRID_KEYS, KEYMAP_ACTIONS, actionsAlsoIn, gridKeyFor, isValidShortcut } from "../../lib/keymap";
+import {
+  GRID_KEYDOWN_ACTIONS,
+  GRID_KEYS,
+  KEYMAP_ACTIONS,
+  actionsAlsoIn,
+  gridKeyFor,
+  isValidShortcut,
+} from "../../lib/keymap";
 import { strings } from "../../lib/strings";
 import type { ResultSet } from "../../lib/types";
 import { useGridViews } from "../../stores/gridViews";
@@ -523,9 +532,14 @@ const fromGlide = (hotkey: string) => {
 test("grid_keys_parity (#149): GRID_KEYS are the combinations of Glide's own keybindings the grammar can name", async () => {
   render(<Selecting ed={editing()} />);
   // Glide 6.0.3's defaults with DataGrid's keybindings, as Glide realizes them (not exported
-  // by the package: its module is loaded by path).
-  const path = resolve("node_modules/@glideapps/glide-data-grid/dist/esm/data-editor/data-editor-keybindings.js");
-  const glide = await import(/* @vite-ignore */ pathToFileURL(path).href);
+  // by the package: its module is loaded by path, next to the package's entry point).
+  const entry = createRequire(import.meta.url).resolve("@glideapps/glide-data-grid");
+  const file = resolve(dirname(entry), "../esm/data-editor/data-editor-keybindings.js");
+  expect(existsSync(file), "Glide moved realizeKeybinds: find it again and re-check GRID_KEYS").toBe(true);
+  const glide = await import(/* @vite-ignore */ pathToFileURL(file).href);
+  expect(typeof glide.realizeKeybinds, "Glide renamed realizeKeybinds: find it again and re-check GRID_KEYS").toBe(
+    "function",
+  );
   const realized: Record<string, unknown> = glide.realizeKeybinds({ ...glide.keybindingDefaults, ...editor!.keybindings });
   // activateCell is grid.setValue's own binding (an action, checked by conflictFor); copy,
   // cut and paste are clipboard events, not keys.
@@ -535,11 +549,15 @@ test("grid_keys_parity (#149): GRID_KEYS are the combinations of Glide's own key
     .filter((h) => h !== "");
   expect(hotkeys.length).toBeGreaterThan(30);
   const anyModifier = hotkeys.filter((h) => h.startsWith("any+")).map((h) => h.slice(4));
-  const named = hotkeys
-    .filter((h) => !h.startsWith("any+"))
-    .map(fromGlide)
-    .filter(isValidShortcut);
+  const specs = hotkeys.filter((h) => !h.startsWith("any+")).map(fromGlide);
+  const named = specs.filter(isValidShortcut);
   expect([...new Set(named)].sort()).toEqual([...GRID_KEYS].sort());
+  // What the grammar cannot name: a plain or Shift-only key, or Home / End.
+  for (const spec of specs.filter((s) => !isValidShortcut(s))) {
+    const mods = spec.split("+");
+    const key = mods.pop();
+    expect(mods.every((m) => m === "Shift") || key === "Home" || key === "End", spec).toBe(true);
+  }
   // Escape with any modifier (Glide's any+Escape clears the selection).
   expect([...new Set(anyModifier)]).toEqual(["Escape"]);
   for (const spec of ["Ctrl+Escape", "Alt+Shift+Escape", "Meta+Escape"]) expect(gridKeyFor("query.save", spec, false)).toBe(true);
@@ -562,14 +580,7 @@ test("grid_keys_before_glide (#149): the grid actions DataGrid's keydown takes a
     act(() => useSettings.setState({ settings: { ...DEFAULT_SETTINGS, keymap: { [a.id]: "Mod+A" } } }));
     return vi.mocked(press("a", "KeyA", { ctrlKey: true }).cancel).mock.calls.length > 0;
   }).map((a) => a.id);
-  expect(taken).toEqual([
-    "grid.rowDetails",
-    "grid.copyCells",
-    "grid.duplicateRows",
-    "grid.deleteRows",
-    "grid.previousPage",
-    "grid.nextPage",
-  ]);
+  expect(taken).toEqual(GRID_KEYDOWN_ACTIONS);
   for (const id of taken) expect(gridKeyFor(id, "Mod+A", false), id).toBe(false);
   expect(onRowsAction).toHaveBeenCalledTimes(2);
 });

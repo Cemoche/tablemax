@@ -396,26 +396,36 @@ export const GRID_KEYS: readonly string[] = [
 const GRID_SCOPES: readonly ShortcutScope[] = ["global", "tableTab", "queryTab"];
 
 /**
- * The actions that read their keys before Glide does, so `GRID_KEYS` stay free for them:
- * DataGrid matches the grid ones in its keydown, ahead of Glide's keybindings
- * (DataGrid.test.tsx checks them); the others listen in the capture phase (navigation.ts,
- * TableBottomBar, TableDataTab's Columns, AppToolbar's Reload).
+ * The grid actions DataGrid matches in its keydown, ahead of Glide's keybindings, in registry
+ * order (DataGrid.test.tsx checks the list): `GRID_KEYS` stay free for them.
  */
-const BEFORE_GRID: ReadonlySet<KeymapActionId> = new Set<KeymapActionId>([
+export const GRID_KEYDOWN_ACTIONS: readonly KeymapActionId[] = [
   "grid.rowDetails",
   "grid.copyCells",
   "grid.duplicateRows",
   "grid.deleteRows",
   "grid.previousPage",
   "grid.nextPage",
-  "nav.back",
-  "nav.forward",
+];
+
+/**
+ * The actions whose window listener runs in the capture phase, before the focused grid sees
+ * the key (navigation.ts, TableBottomBar, TableDataTab's Columns, AppToolbar's Reload), in
+ * registry order (TableDataTab.test.tsx and AppToolbar.test.tsx check the list): `GRID_KEYS`
+ * stay free for them.
+ */
+export const CAPTURE_PHASE_ACTIONS: readonly KeymapActionId[] = [
   "grid.viewData",
   "grid.viewStructure",
   "grid.viewIndex",
+  "nav.back",
+  "nav.forward",
   "grid.columns",
   "tab.reload",
-]);
+];
+
+/** The actions that read their keys before Glide does. */
+const BEFORE_GRID: ReadonlySet<KeymapActionId> = new Set([...GRID_KEYDOWN_ACTIONS, ...CAPTURE_PHASE_ACTIONS]);
 
 /**
  * Would a focused data grid keep `spec` for itself, so that action `id` never fires there?
