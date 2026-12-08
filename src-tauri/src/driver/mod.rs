@@ -323,8 +323,8 @@ pub fn structure_editing_ready(kind: DriverKind) -> bool {
         DriverKind::MariaDb => false,
         // Task 10
         DriverKind::Sqlite => false,
-        // Read-only documents: never.
-        DriverKind::MongoDb => false,
+        // MongoDB (read-only documents) and any driver added later: off until its own task.
+        _ => false,
     }
 }
 

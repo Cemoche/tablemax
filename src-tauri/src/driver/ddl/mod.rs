@@ -63,7 +63,8 @@ pub struct NewColumn {
     pub type_name: String,
     pub nullable: bool,
     pub default: ColumnDefault,
-    /// `None` or `""`: no comment.
+    /// `None` or `""`: no comment. A comment containing a NUL character is refused
+    /// (validation, before any SQL is written).
     #[serde(default)]
     pub comment: Option<String>,
 }
@@ -81,7 +82,8 @@ pub struct ColumnPatch {
     pub nullable: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default: Option<ColumnDefault>,
-    /// `Some("")` clears the comment.
+    /// `Some("")` clears the comment. A comment containing a NUL character is refused
+    /// (validation, before any SQL is written).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub comment: Option<String>,
 }
@@ -257,7 +259,6 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::driver::{ObjectKind, ObjectRef};
 
     #[test]
     fn alter_ops_wire_shape() {
@@ -429,45 +430,14 @@ mod tests {
         );
     }
 
-    fn table() -> TableInfo {
-        TableInfo {
-            object: ObjectRef {
-                schema: Some("s".into()),
-                name: "t".into(),
-            },
-            kind: ObjectKind::Table,
-            columns: vec![],
-            primary_key: vec![],
-            indexes: vec![],
-            foreign_keys: vec![],
-            row_key: None,
-            has_rowid: false,
-        }
-    }
-
+    /// Each engine (and `table_action`) tests its own refusal until its task writes it.
     #[test]
-    fn plan_is_not_available_yet() {
-        let dialects = [
-            DialectContext::Postgres(postgres::PgContext::default()),
-            DialectContext::MySql(mysql::MyContext::default()),
-            DialectContext::Sqlite(sqlite::SqliteContext::default()),
-        ];
-        let ops = [AlterOp::DropColumn { name: "a".into() }];
-        for dialect in dialects {
-            let ctx = DdlContext {
-                info: table(),
-                dialect,
-            };
-            let err = plan(&ctx, &ops).expect_err("no generator yet");
-            assert_eq!(err.kind, ErrorKind::Invalid, "{:?}", ctx.dialect);
-            assert_eq!(
-                err.message,
-                "structure editing is not available for this connection"
-            );
-            let err = table_action::plan_table_action(&ctx, &TableAction::Drop { cascade: false })
-                .expect_err("no table actions yet");
-            assert_eq!(err.kind, ErrorKind::Invalid);
-        }
-        assert_eq!(not_available().kind, ErrorKind::Invalid);
+    fn not_available_is_invalid() {
+        let err = not_available();
+        assert_eq!(err.kind, ErrorKind::Invalid);
+        assert_eq!(
+            err.message,
+            "structure editing is not available for this connection"
+        );
     }
 }

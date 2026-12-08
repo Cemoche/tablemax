@@ -18,3 +18,32 @@ pub struct PgContext {
 pub fn plan(_info: &TableInfo, _ctx: &PgContext, _ops: &[AlterOp]) -> AppResult<DdlPlan> {
     Err(not_available())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::driver::{ObjectKind, ObjectRef};
+    use crate::error::ErrorKind;
+
+    /// Task 3 replaces this test with the generator's.
+    #[test]
+    fn not_available_yet() {
+        let info = TableInfo {
+            object: ObjectRef {
+                schema: Some("public".into()),
+                name: "t".into(),
+            },
+            kind: ObjectKind::Table,
+            columns: vec![],
+            primary_key: vec![],
+            indexes: vec![],
+            foreign_keys: vec![],
+            row_key: None,
+            has_rowid: false,
+        };
+        let ops = [AlterOp::DropColumn { name: "a".into() }];
+        let err = plan(&info, &PgContext::default(), &ops).expect_err("no generator yet");
+        assert_eq!(err.kind, ErrorKind::Invalid);
+        assert_eq!(err.message, not_available().message);
+    }
+}

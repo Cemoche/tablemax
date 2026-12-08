@@ -11,7 +11,10 @@ pub fn quote_ident(d: Dialect, ident: &str) -> String {
 /// doubled too when the text has a backslash, so it reads the same whatever
 /// `standard_conforming_strings` is. MySQL / MariaDB: `'` doubled, and `\` doubled when
 /// `backslash_escapes` (the session's sql_mode lacks `NO_BACKSLASH_ESCAPES`). SQLite: `'`
-/// doubled. `backslash_escapes` only matters on MySQL.
+/// doubled. `backslash_escapes` only matters on MySQL, and `false` is allowed only when the
+/// session's sql_mode (with `NO_BACKSLASH_ESCAPES`) was read on the very connection that runs
+/// the statement: on a stock server, a text quoted with `false` can close the literal early
+/// (`x\'` becomes `'x\''`, then the rest of the text is SQL). When unsure, pass `true`.
 pub fn quote_literal(d: Dialect, text: &str, backslash_escapes: bool) -> String {
     match d {
         Dialect::MySql if backslash_escapes => {
