@@ -49,6 +49,7 @@ const iconButton = `flex size-7 shrink-0 items-center justify-center rounded-md 
  * filled in the focused pane and outlined (an inset ring) in the other: a shape, not only a colour.
  */
 export function TabBar({ workspace, pane = 0 }: { workspace: Workspace; pane?: PaneIndex }) {
+  const focusPane = useWorkspaces((s) => s.focusPane);
   const activateTab = useWorkspaces((s) => s.activateTab);
   const closeTab = useWorkspaces((s) => s.closeTab);
   const closeOtherTabs = useWorkspaces((s) => s.closeOtherTabs);
@@ -71,6 +72,15 @@ export function TabBar({ workspace, pane = 0 }: { workspace: Workspace; pane?: P
    * keyboard or the menu ("active"), a tab after its rename by Enter or Escape.
    */
   const refocus = useRef<string | null>(null);
+  /**
+   * The bar's own actions (back, forward, the tab menu's New tab) act from this bar's pane,
+   * never from whichever pane was focused: it takes the focus first (a click that moved no
+   * focus, as on macOS, included).
+   */
+  const own = (act: () => void) => {
+    focusPane(id, pane);
+    act();
+  };
   const tabButton = (tabId: string | null) =>
     tabId ? (document.getElementById(tabDomId(id, tabId)) as HTMLElement | null) : null;
 
@@ -141,7 +151,7 @@ export function TabBar({ workspace, pane = 0 }: { workspace: Workspace; pane?: P
   };
 
   const menuItems = (tabId: string): MenuItem[] => [
-    ...(sqlEditor ? [{ label: S.tabMenu.newTab, run: () => openQueryTab(id) }] : []),
+    ...(sqlEditor ? [{ label: S.tabMenu.newTab, run: () => own(() => openQueryTab(id)) }] : []),
     ...(committing[tabId] === true ? [] : [{ label: S.tabMenu.close, run: () => close(tabId) }]),
     ...(tabs.length > 1
       ? [
@@ -166,7 +176,7 @@ export function TabBar({ workspace, pane = 0 }: { workspace: Workspace; pane?: P
         type="button"
         aria-label={S.back}
         {...tip(S.back, backShortcut)}
-        {...softDisabled(!can.back, () => goBack(id))}
+        {...softDisabled(!can.back, () => own(() => goBack(id)))}
         className={iconButton}
       >
         <ChevronLeft aria-hidden="true" size={16} />
@@ -175,7 +185,7 @@ export function TabBar({ workspace, pane = 0 }: { workspace: Workspace; pane?: P
         type="button"
         aria-label={S.forward}
         {...tip(S.forward, forwardShortcut)}
-        {...softDisabled(!can.forward, () => goForward(id))}
+        {...softDisabled(!can.forward, () => own(() => goForward(id)))}
         className={iconButton}
       >
         <ChevronRight aria-hidden="true" size={16} />
