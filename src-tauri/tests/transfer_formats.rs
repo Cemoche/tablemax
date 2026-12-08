@@ -115,7 +115,7 @@ fn row(i: u64) -> Vec<CellValue> {
         CellValue::Int(i as i64),
         CellValue::Text(format!("name {i}")),
         CellValue::Null,
-        CellValue::Bool(i % 2 == 0),
+        CellValue::Bool(i.is_multiple_of(2)),
     ]
 }
 
@@ -158,7 +158,7 @@ fn ten_million_rows_stream_in_constant_memory() {
         json_want += 1;
         for i in 0..ROWS {
             let row = row(i);
-            let (d, b) = (digits(i), if i % 2 == 0 { 4 } else { 5 });
+            let (d, b) = (digits(i), if i.is_multiple_of(2) { 4 } else { 5 });
 
             // `<i>,name <i>,,<bool>` + CRLF.
             csv.write_row(&mut csv_out.chunk, &row).unwrap();
