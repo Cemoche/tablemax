@@ -9,7 +9,7 @@ import { strings } from "../../lib/strings";
 import { type TipProps, tip } from "../../lib/tooltip";
 import type { ConnectionConfig } from "../../lib/types";
 import { useCatalog } from "../../stores/catalog";
-import { useChrome } from "../../stores/chrome";
+import { useChrome, useOnRequest } from "../../stores/chrome";
 import { useConnections } from "../../stores/connections";
 import { usePendingChanges } from "../../stores/pendingChanges";
 import { runHasResults, useQueryRuns } from "../../stores/queryRuns";
@@ -178,15 +178,21 @@ function WorkspaceTools({
   const [discardAsk, setDiscardAsk] = useState<{ tabId: string; count: number; back: Element | null } | null>(
     null,
   );
-  useAction(
-    "grid.discard",
-    () => {
-      if (table && count > 0 && !busy && !committing) {
-        setDiscardAsk({ tabId: table.id, count, back: document.activeElement });
-      }
-    },
-    { enabled: table !== null, skipInEditable: true },
-  );
+  const askDiscard = (back: Element | null) => {
+    if (table && count > 0 && !busy && !committing) setDiscardAsk({ tabId: table.id, count, back });
+  };
+  useAction("grid.discard", () => askDiscard(document.activeElement), {
+    enabled: table !== null,
+    skipInEditable: true,
+  });
+  // The palette's Discard changes asks the same (#154). The palette has closed: the focus
+  // goes back to what it restored, else to the active tab.
+  const discardRequest = useChrome((s) => s.discardRequest);
+  useOnRequest(discardRequest?.seq ?? 0, () => {
+    if (!table || discardRequest?.tabId !== table.id) return;
+    const el = document.activeElement;
+    askDiscard(el && el !== document.body ? el : null);
+  });
   const answerDiscard = (discard: boolean) => {
     const ask = discardAsk;
     setDiscardAsk(null);

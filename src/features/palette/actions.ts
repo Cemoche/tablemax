@@ -1,8 +1,11 @@
 import { strings } from "../../lib/strings";
 import { type Tab, type Workspace, capabilitiesOf, useWorkspaces } from "../../stores/workspaces";
 import { useCatalog } from "../../stores/catalog";
+import { useChrome } from "../../stores/chrome";
+import { usePendingChanges } from "../../stores/pendingChanges";
 import { hasEditorCommand, runEditorCommand } from "../editor/editorCommands";
 import { showSidebarSegment } from "../../stores/sidebar";
+import { canGo, goBack, goForward } from "../workspace/navigation";
 import { tabsByMru } from "../workspace/tabInfo";
 
 /** What an action can see and do: the active workspace and tab, plus palette callbacks. */
@@ -32,6 +35,18 @@ export interface Action {
 const t = strings.palette.action;
 const connected = (c: ActionCtx) => c.workspace?.status === "connected";
 const queryTab = (c: ActionCtx) => (c.tab?.kind === "query" ? c.tab : null);
+/** The active table tab of a connected workspace (a disconnected one shows no tab content). */
+const tableTab = (c: ActionCtx) => (connected(c) && c.tab?.kind === "table" ? c.tab : null);
+/** That tab, when it has pending changes (the toolbar's Discard / Preview are on then). */
+const pendingTab = (c: ActionCtx) => {
+  const table = tableTab(c);
+  return table && usePendingChanges.getState().count(table.id) > 0 ? table : null;
+};
+/** A commit runs, waits for its confirmation or for the reload after it: Discard is off. */
+const committing = (tabId: string) => {
+  const p = usePendingChanges.getState();
+  return p.committing[tabId] === true || p.confirming[tabId] !== undefined || p.awaitingReload[tabId] === true;
+};
 
 /** Tabs other than the active one, in MRU order. */
 function others(c: ActionCtx): Tab[] {
@@ -112,6 +127,19 @@ export const ACTIONS: Action[] = [
       if (q) runEditorCommand(q.id, "toggleComment");
     },
   },
+  // #154: the tab bar's arrows (a table's foreign key steps first, then the tabs visited).
+  {
+    id: "nav.back",
+    title: t.goBack,
+    when: (c) => c.workspace !== null && canGo(c.workspace).back,
+    run: (c) => c.workspace && goBack(c.workspace.id),
+  },
+  {
+    id: "nav.forward",
+    title: t.goForward,
+    when: (c) => c.workspace !== null && canGo(c.workspace).forward,
+    run: (c) => c.workspace && goForward(c.workspace.id),
+  },
   {
     id: "sidebar.toggle",
     title: t.toggleSidebar,
@@ -133,6 +161,38 @@ export const ACTIONS: Action[] = [
     when: connected,
     run: (c) => {
       if (c.workspace) showSidebarSegment(c.workspace.id, "history");
+    },
+  },
+  // #154: the toolbar's Discard / Preview and the table tab's reload. Discard asks first, like
+  // its shortcut (nothing undoes it): the toolbar shows the same dialog.
+  {
+    id: "grid.discard",
+    title: t.discardChanges,
+    when: (c) => {
+      const p = pendingTab(c);
+      return p !== null && !committing(p.id);
+    },
+    run: (c) => {
+      const p = pendingTab(c);
+      if (p) useChrome.getState().requestDiscard(p.id);
+    },
+  },
+  {
+    id: "grid.preview",
+    title: t.previewChanges,
+    when: (c) => pendingTab(c) !== null,
+    run: (c) => {
+      const p = pendingTab(c);
+      if (p) useChrome.getState().requestPreview(p.id);
+    },
+  },
+  {
+    id: "tab.reload",
+    title: t.reloadTab,
+    when: (c) => tableTab(c) !== null,
+    run: (c) => {
+      const table = tableTab(c);
+      if (table) useChrome.getState().requestReload(table.id);
     },
   },
 ];

@@ -722,6 +722,22 @@ conflit avec un raccourci courant du bureau GNOME (Ctrl+Alt+flèches) est évit�
 > all des colonnes, Edit / Reconnect du popover de connexion, Clear de l'historique, Undo
 > des changements en attente, Refresh de la structure, boutons des dialogues).
 
+> Amendement 2026-12-08 (#154) : barre latérale dans l'ordre de TablePlus, **Functions, Tables,
+> Views** (Functions toujours masqué sans fonction) ; les tables attendent les fonctions au plus
+> 250 ms après leur propre réponse (en général les deux arrivent ensemble et rien ne bouge), une
+> liste de fonctions lente ou bloquée ne retient jamais les tables : Functions s'insère alors
+> au-dessus quand elle arrive ; une liste de colonnes en échec
+> est rechargée à la réouverture, même si l'échec est arrivé ligne fermée. Forward refait les
+> pas de clé étrangère que Back a défaits dans l'onglet de table affiché (vue Data), chacun
+> avec sa vue, avant l'historique des onglets ; un saut par le fil d'Ariane met les tables
+> sautées en avant ; un nouveau pas de clé étrangère efface les pas en avant (comme un
+> navigateur). Un onglet de table renommé garde son nom le long du fil. Palette (`>`) : Go back
+> / Go forward (présents seulement quand un pas existe), Discard changes / Preview SQL (onglet
+> de table avec des changements en attente ; Discard absent pendant un commit), Reload tab
+> (onglet de table connecté), avec leurs raccourcis effectifs. Discard choisi dans la liste
+> demande d'abord, comme son raccourci (même dialogue « Discard pending changes? », rien ne
+> l'annule) ; seul le bouton de la barre agit tout de suite.
+
 ### 5.5 Précisions (relecture du 2026-10-19)
 - **Palettes** : l'action existante `palette.all` (aujourd'hui Ctrl+K) devient Open Anything et
   passe à **Ctrl+P** (garde son identifiant, donc les réassignations des utilisateurs) : objets
