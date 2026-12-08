@@ -303,6 +303,51 @@ test("Ctrl+N opens a new connection's form; its back button returns to the list"
   expect(screen.getByRole("option", { name: "Prod PG" })).toBeInTheDocument();
 });
 
+test("SQL Server is offered only when the backend says its experimental flag is on; off by default and on a failed read (#327)", async () => {
+  const user = userEvent.setup();
+  vi.mocked(ipc.sessionLoad).mockResolvedValue(null);
+  const drivers = () =>
+    [...(screen.getByLabelText(strings.form.driver) as HTMLSelectElement).options].map((o) => o.value);
+  /** The app with a new connection's form open; returns what closes it. */
+  const openForm = async () => {
+    const { unmount } = render(<App />);
+    await screen.findByRole("option", { name: "Prod PG" });
+    await waitFor(() => expect(ipc.appFlags).toHaveBeenCalled());
+    await user.keyboard("{Control>}n{/Control}");
+    await screen.findByLabelText(strings.form.driver);
+    return unmount;
+  };
+  // The flags not read yet (the mock answers nothing): the stable engines only.
+  let close = await openForm();
+  expect(drivers()).toEqual(["postgres", "mySql", "mariaDb", "sqlite"]);
+  close();
+  // Off, with another experimental engine on.
+  vi.mocked(ipc.appFlags).mockResolvedValue({ mongodb: true, sqlserver: false, redis: false });
+  close = await openForm();
+  await waitFor(() => expect(drivers()).toContain("mongoDb"));
+  expect(drivers()).not.toContain("sqlServer");
+  close();
+  // A backend that does not know the flag yet answers without it: off.
+  vi.mocked(ipc.appFlags).mockResolvedValue({ mongodb: false, redis: false } as never);
+  close = await openForm();
+  expect(drivers()).toEqual(["postgres", "mySql", "mariaDb", "sqlite"]);
+  close();
+  // A failed read leaves it off.
+  vi.mocked(ipc.appFlags).mockRejectedValue({ kind: "io", message: "no backend" });
+  close = await openForm();
+  expect(drivers()).toEqual(["postgres", "mySql", "mariaDb", "sqlite"]);
+  close();
+  vi.mocked(ipc.appFlags).mockResolvedValue({ mongodb: false, sqlserver: true, redis: false });
+  await openForm();
+  await waitFor(() => expect(drivers()).toEqual(["postgres", "mySql", "mariaDb", "sqlite", "sqlServer"]));
+  // And its URL is taken by Import from URL… (off, the dialog refuses it: UrlImportDialog.test.tsx).
+  await user.click(screen.getByRole("button", { name: strings.form.importUrl }));
+  const dialog = screen.getByRole("dialog", { name: strings.url.dialogTitle });
+  await user.type(within(dialog).getByLabelText(strings.url.label), "sqlserver://sa@db.example.com/shop");
+  expect(within(dialog).queryByRole("alert")).toBeNull();
+  expect(within(dialog).getByRole("button", { name: strings.url.open })).toBeEnabled();
+});
+
 test("the experimental flags come from the backend: MongoDB is offered only when it is on (#70)", async () => {
   const user = userEvent.setup();
   vi.mocked(ipc.sessionLoad).mockResolvedValue(null);

@@ -35,6 +35,8 @@ on:
       - "src-tauri/tests/tableplus_import.rs"
       - "src-tauri/tests/safety.rs"
       - "src-tauri/tests/fixtures/tableplus/**"
+      # The real agent test rust-tests-macos runs (it came from the SSH agent workflow).
+      - "src-tauri/tests/ssh_agent_local.rs"
       - "package.json"
       - "pnpm-lock.yaml"
   push:
@@ -124,3 +126,91 @@ jobs:
         run: cargo test --manifest-path src-tauri/Cargo.toml --test sqlite_driver --test persistence --test tableplus_import --test safety
       - name: Real Credential Manager (ignored keyring tests)
         run: cargo test --manifest-path src-tauri/Cargo.toml --lib secrets::tests -- --ignored
+
+  rust-tests-macos:
+    # The same tests as rust-tests-windows, on APFS (names that differ only by case are one
+    # file, /var is a link to /private/var) and with Unix file modes; then the ignored tests
+    # of the real OS keyring against a Keychain made for this job; then the ignored tests of
+    # a real ssh-agent (SSH_AUTH_SOCK), which the SSH agent workflow used to run on a macOS
+    # runner of its own.
+    name: Rust tests on macOS
+    runs-on: macos-latest
+    timeout-minutes: 45
+    env:
+      TABLEMAX_TEST_AGENT_KEY_COMMENT: tablemax-ci
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.96.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+          # Saved from main only: a pull request's cache is scoped to it (10 GB limit).
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Build the tests
+        id: build
+        run: cargo test --manifest-path src-tauri/Cargo.toml --no-run --lib --test sqlite_driver --test persistence --test tableplus_import --test safety --test ssh_agent_local
+      # macOS runners are the scarce ones (5 at a time for the whole account): once the
+      # tests are built, every test step runs even when an earlier one failed, and cargo
+      # goes on after a failing test binary, so that one run shows every failure.
+      - name: Unit tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml --lib
+      - name: Integration tests without a server
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: cargo test --manifest-path src-tauri/Cargo.toml --no-fail-fast --test sqlite_driver --test persistence --test tableplus_import --test safety
+      # The keyring crate (4.2: apple-native-keyring-store, feature "keychain") passes the
+      # default keychain of the user domain to every call it makes. The tests get a keychain
+      # of their own: created for this job under RUNNER_TEMP (create-keychain also adds it
+      # to the user search list), unlocked, made that default, and deleted by the last
+      # step. The runner's login keychain is left alone. "tablemax" is the documented fake
+      # test password (CLAUDE.md); it protects nothing: the keychain only ever holds the
+      # fake values the two tests write and delete.
+      - name: Temporary default keychain for the keyring tests
+        id: keychain
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          keychain="$RUNNER_TEMP/tmx-ci.keychain-db"
+          # The default keychain to put back at the end (none on this runner: empty file).
+          { security default-keychain -d user || true; } > "$RUNNER_TEMP/tmx-ci-default-keychain"
+          security create-keychain -p tablemax "$keychain"
+          # A new keychain locks after five idle minutes and on sleep, and a locked keychain
+          # asks for its password in a window: one hour instead, longer than the job.
+          security set-keychain-settings -t 3600 "$keychain"
+          security unlock-keychain -p tablemax "$keychain"
+          security default-keychain -d user -s "$keychain"
+          # For the log, and checked: the tests below write to the temporary keychain.
+          security list-keychains -d user
+          security default-keychain -d user | grep -F "tmx-ci.keychain-db"
+      - name: Real Keychain (ignored keyring tests)
+        if: ${{ !cancelled() && steps.keychain.outcome == 'success' }}
+        timeout-minutes: 5
+        run: cargo test --manifest-path src-tauri/Cargo.toml --lib secrets::tests -- --ignored
+      # The key is made for the run in RUNNER_TEMP, without a passphrase, and never leaves
+      # the runner; nothing prints it or its fingerprint. The agent is a fresh one, not the
+      # one launchd offers; only the steps after this one get its socket.
+      - name: Start ssh-agent and add a fresh key
+        id: agent
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          eval "$(ssh-agent -s)"
+          echo "SSH_AUTH_SOCK=$SSH_AUTH_SOCK" >> "$GITHUB_ENV"
+          echo "SSH_AGENT_PID=$SSH_AGENT_PID" >> "$GITHUB_ENV"
+          ssh-keygen -q -t ed25519 -N "" -C "$TABLEMAX_TEST_AGENT_KEY_COMMENT" -f "$RUNNER_TEMP/tmx_agent_ed25519"
+          ssh-add "$RUNNER_TEMP/tmx_agent_ed25519"
+      - name: Real ssh-agent (ignored agent tests)
+        if: ${{ !cancelled() && steps.agent.outcome == 'success' }}
+        timeout-minutes: 5
+        run: cargo test --manifest-path src-tauri/Cargo.toml --test ssh_agent_local -- --ignored
+      # Best effort (the runner is thrown away after the job): a failure here is printed
+      # and does not turn the job red.
+      - name: Put the default keychain back, delete the temporary one, stop the agent
+        if: ${{ always() }}
+        run: |
+          set +e
+          keychain="$RUNNER_TEMP/tmx-ci.keychain-db"
+          previous="$(sed -e 's/^[[:space:]]*"//' -e 's/"[[:space:]]*$//' "$RUNNER_TEMP/tmx-ci-default-keychain" 2>/dev/null)"
+          if [ -n "$previous" ]; then security default-keychain -d user -s "$previous"; fi
+          if [ -f "$keychain" ]; then security delete-keychain "$keychain"; fi
+          security default-keychain -d user
+          security list-keychains -d user
+          if [ -n "${SSH_AGENT_PID:-}" ]; then ssh-agent -k; fi
+          exit 0

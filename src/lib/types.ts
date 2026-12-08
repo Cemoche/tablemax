@@ -46,6 +46,8 @@ export interface AppError {
 
 export type CellValue =
   | { t: "null" }
+  /** A document field that does not exist (MongoDB): blank, not NULL. */
+  | { t: "absent" }
   | { t: "bool"; v: boolean }
   | { t: "int"; v: number }
   | { t: "bigInt"; v: string }
@@ -105,6 +107,9 @@ export interface MongoSettings {
   /** Allowed advanced URI options, in the order they were given. */
   options: [string, string][];
 }
+
+/** How a whole MongoDB document is written out (driver/mongo/bson_value.rs DocFormat). */
+export type DocFormat = "relaxedJson" | "canonicalJson" | "shell";
 
 /** Redis-only connection settings (store.rs RedisSettings); no secret fields. */
 export interface RedisSettings {
@@ -219,6 +224,7 @@ export interface ResultSet {
 
 export interface StatementOutcome {
   result: ResultSet | null;
+  /** A command's row count: set when `result` is null, and also next to rows a command returned (a PostgreSQL rule's SELECT). */
   rowsAffected: number | null;
   elapsedMs: number;
 }
@@ -450,6 +456,8 @@ export interface Capabilities {
   boards: boolean;
   /** ER diagrams (`schema_graph`): SQL drivers, while `TABLEMAX_EXPERIMENTAL=diagrams` is set. */
   diagrams: boolean;
+  /** Users and privileges can be read (`users_list`, `user_detail`); off until its dialog is complete. */
+  users: boolean;
   /** The Process List; off everywhere until its dialog ships. */
   processes: boolean;
 }
@@ -478,6 +486,27 @@ export type ExecEvent =
   | { event: "statementFinished"; data: { index: number; outcome: StatementOutcome } }
   | { event: "statementFailed"; data: { index: number; error: AppError } }
   | { event: "batchFinished"; data: { cancelled: boolean } };
+
+// ---- File transfers: export and import (transfer/mod.rs) ----
+
+/**
+ * What a running transfer reports on its channel: `progress` at most every 200 ms, then
+ * exactly one final event (`finished`, `failed` or `cancelled`). `bytes`: written (export)
+ * or read (import); `totalBytes`: the file size when known (import); `line`: the file line
+ * a failure is about (1 = the first line).
+ */
+export type TransferEvent =
+  | { event: "progress"; data: { rows: number; bytes: number; totalBytes: number | null } }
+  | { event: "finished"; data: { rows: number; bytes: number; notes: string[] } }
+  | { event: "failed"; data: { rows: number; line: number | null; error: AppError } }
+  | { event: "cancelled"; data: { rows: number } };
+
+/** A started transfer: its job id (for `transferCancel`) and the file, for display only. */
+export interface TransferStart {
+  jobId: string;
+  fileName: string;
+  path: string;
+}
 
 // ---- Key-value family (driver/keyvalue.rs): Redis keys, values and console ----
 // A key travels in an escaped form (driver/redis/key.rs): UTF-8 text as is, "\\" for a
@@ -760,6 +789,79 @@ export interface BoardSummary {
 export interface BoardSaveOutcome {
   t: "saved" | "changed";
   v: Board;
+}
+
+// ---- Users and privileges, read only (driver/accounts/mod.rs) ----
+
+/** A PostgreSQL role (`host` null), a MySQL / MariaDB account `name@host`, or a MariaDB role (`host` null). */
+export interface AccountRef {
+  name: string;
+  host: string | null;
+}
+
+/** `user`: can log in; `role`: cannot. */
+export type AccountKind = "user" | "role";
+
+/** A catalog the connection's account cannot read; the interface writes a note for each. */
+export type Limitation = "ownAccountOnly" | "rolesHidden" | "routinesHidden";
+
+export type PrivilegeScope = "global" | "database" | "schema" | "table" | "column" | "routine" | "sequence";
+
+/** Why a privilege applies besides a direct grant: the account owns the object, or PUBLIC has it. */
+export type Via = "owner" | "public";
+
+export interface AccountSummary {
+  account: AccountRef;
+  kind: AccountKind;
+  /** Built-in account (`pg_*` roles, `mysql.sys`…), hidden by default. */
+  system: boolean;
+  locked: boolean;
+}
+
+export interface AccountList {
+  /** Sorted by name, then host. */
+  accounts: AccountSummary[];
+  limitations: Limitation[];
+}
+
+/** A stable key (labels in `strings.users.attribute`); booleans are "true" / "false". */
+export interface AccountAttribute {
+  key: string;
+  /** Null: not applicable or unlimited. */
+  value: string | null;
+}
+
+export interface RoleGrant {
+  role: AccountRef;
+  /** Granted with the admin option. */
+  admin: boolean;
+}
+
+export interface PrivilegeRow {
+  scope: PrivilegeScope;
+  /** Null for a global privilege; else "db", "schema", "schema.table", "db.table", "schema.func(args)". */
+  object: string | null;
+  column: string | null;
+  privilege: string;
+  grantable: boolean;
+  /** Null for a direct grant. */
+  via: Via | null;
+}
+
+export interface AccountDetail {
+  account: AccountRef;
+  kind: AccountKind;
+  attributes: AccountAttribute[];
+  /** Roles the account is a member of. */
+  memberOf: RoleGrant[];
+  /** Accounts that are members of this one (a role). */
+  members: RoleGrant[];
+  privileges: PrivilegeRow[];
+  /** More than 5,000 privilege rows: only the first ones are kept. */
+  truncated: boolean;
+  /** PostgreSQL: the database whose objects were read. */
+  database: string | null;
+  limitations: Limitation[];
 }
 
 // ---- Window (commands.rs) ----

@@ -397,7 +397,6 @@ mod tests {
 
     #[test]
     fn prefer_without_files_builds_a_config() {
-        install_crypto_provider();
         assert!(
             rustls_client_config(&SslConfig::default())
                 .unwrap()
