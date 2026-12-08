@@ -112,6 +112,7 @@ fn config(kind: DriverKind, p: Option<&ConnectParams>, sqlite: Option<String>) -
         ssh: None,
         safe_mode: None,
         mongo: None,
+        redis: None,
     }
 }
 
