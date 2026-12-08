@@ -147,17 +147,6 @@ jobs:
           path: packages/
           retention-days: 14
           if-no-files-found: error
-      # TEMPORARY (plan distribution-01 Task 5, step 3; removed before merge): a prerelease
-      # version must get through the NSIS bundler.
-      - name: A prerelease version builds an installer (temporary check)
-        continue-on-error: true
-        run: |
-          $config = Join-Path $env:RUNNER_TEMP 'prerelease.json'
-          Set-Content -LiteralPath $config -Value '{"version":"9.9.9-beta.1"}'
-          pnpm tauri build --config $config
-          if ($LASTEXITCODE -ne 0) { throw "tauri build exited with $LASTEXITCODE" }
-          Get-ChildItem src-tauri/target/release/bundle/nsis
-          Get-Item -LiteralPath src-tauri/target/release/bundle/nsis/TableMax_9.9.9-beta.1_x64-setup.exe
 
   # Spec distribution §3 B: installed, started, closed and uninstalled on Windows Server 2022
   # and 2025 by scripts/release-smoke-windows.ps1, which must also fail on a fake installer.
