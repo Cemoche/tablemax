@@ -60,11 +60,9 @@ test("the empty-workspace hint names the effective new-tab shortcut", () => {
 });
 
 test("Mod+T opens a query tab and Mod+W closes the active tab", () => {
+  renderLive({}); // the view follows the store, as in the app
+  const ws = () => useWorkspaces.getState().workspaces[0];
   press({ code: "KeyT" });
-  expect(tabs()).toHaveLength(2);
-  press({ code: "KeyW" });
-  expect(tabs()).toHaveLength(1);
-});
   expect(tabs()).toHaveLength(2);
   const added = tabs()[1];
   expect(added).toMatchObject({ kind: "query" });

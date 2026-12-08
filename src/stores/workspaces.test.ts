@@ -176,6 +176,22 @@ test("closing active tab activates its right neighbour, else left", async () => 
   expect(ws().activeTabId).toBeNull();
 });
 
+test("with no mru (a restored workspace), closing the active tab falls back to its right neighbour, else its left", async () => {
+  const id = await open();
+  const s = useWorkspaces.getState();
+  for (let i = 0; i < 3; i++) s.openQueryTab(id);
+  const [a, b, c] = ws().tabs.map((t) => t.id);
+  const noMru = (activeTabId: string) =>
+    useWorkspaces.setState((st) => ({ workspaces: st.workspaces.map((w) => ({ ...w, activeTabId, mru: [] })) }));
+  noMru(b);
+  s.closeTab(id, b);
+  expect(ws().activeTabId).toBe(c);
+  noMru(c);
+  s.closeTab(id, c);
+  expect(ws().activeTabId).toBe(a);
+  expect(ws().mru).toEqual([]);
+});
+
 test("closing an inactive tab keeps the active one", async () => {
   const id = await open();
   const s = useWorkspaces.getState();
