@@ -3982,6 +3982,7 @@ mod tests {
                 table_info: HashMap::new(),
                 table_info_gen: 0,
                 applying: None,
+                reconnecting: false,
                 database: None,
                 traffic: Default::default(),
                 measured: false,
