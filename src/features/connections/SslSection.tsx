@@ -45,6 +45,9 @@ function BrowseButton({ file, ssl, onChange }: { file: (typeof FILES)[number]; s
  */
 export function SslSection({ kind, host, overSsh, ssl, onChange }: Props) {
   const risk = tlsRisk(host, overSsh, ssl.mode);
+  const mongo = kind === "mongoDb";
+  // MongoDB has no client certificate (spec mongodb §5): CA… only.
+  const files = mongo ? FILES.filter((f) => f.key === "caFile") : FILES;
   return (
     <>
       <div data-form-row="" className={rowClass}>
@@ -59,17 +62,18 @@ export function SslSection({ kind, host, overSsh, ssl, onChange }: Props) {
             onChange={(e) => onChange({ ...ssl, mode: e.target.value as SslMode })}
           >
             {sslModesFor(kind).map((m) => (
-              <option key={m} value={m}>
+              // MongoDB through SSH: no verify-full (see the note under the Over SSH box).
+              <option key={m} value={m} disabled={mongo && overSsh && m === "verifyFull"}>
                 {strings.ssl.modes[m]}
               </option>
             ))}
           </select>
-          {FILES.map((f) => (
+          {files.map((f) => (
             <BrowseButton key={f.key} file={f} ssl={ssl} onChange={onChange} />
           ))}
         </div>
       </div>
-      {FILES.filter((f) => ssl[f.key] !== null).map((f) => (
+      {files.filter((f) => ssl[f.key] !== null).map((f) => (
         <FileField
           key={f.key}
           id={`ssl-${f.key}`}

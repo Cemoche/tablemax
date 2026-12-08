@@ -5,41 +5,62 @@ import { useSettings } from "./settings";
 import { useWorkspaces } from "./workspaces";
 
 /**
- * "Auto LIMIT" checkbox of each SQL tab. A tab follows `settings.autoLimitDefault` until
- * the user toggles its checkbox: that explicit choice is an override, kept in memory only
- * (not part of the session snapshot) and forgotten when the tab closes.
+ * The row limit of each SQL tab ("No limit ⌄" menu): the LIMIT its Run adds to SELECTs, or
+ * none. A tab follows the settings (`autoLimitDefault` on: `autoLimitValue` rows; off: no
+ * limit) until a limit is picked in its menu: that choice (rows, or null for No limit) is an
+ * override, kept in the session snapshot (#37) and forgotten when the tab closes.
  */
 interface AutoLimitState {
-  /** Tabs whose checkbox was toggled by hand, with the chosen value. */
-  override: Record<string, boolean>;
-  setAutoLimit: (tabId: string, on: boolean) => void;
+  /** Tabs whose limit was picked by hand: rows, or null for No limit. */
+  override: Record<string, number | null>;
+  setAutoLimit: (tabId: string, rows: number | null) => void;
 }
 
 export const useAutoLimit = create<AutoLimitState>((set) => ({
   override: {},
-  setAutoLimit: (tabId, on) => set((s) => ({ override: { ...s.override, [tabId]: on } })),
+  setAutoLimit: (tabId, rows) => set((s) => ({ override: { ...s.override, [tabId]: rows } })),
 }));
 
-/** Effective Auto LIMIT of a tab: its override, else the default from the settings. */
-export function autoLimitOn(tabId: string): boolean {
-  return useAutoLimit.getState().override[tabId] ?? useSettings.getState().settings.autoLimitDefault;
+/** The limit the settings give a tab nobody picked one for. */
+const defaultLimit = (autoLimitDefault: boolean, autoLimitValue: number): number | null =>
+  autoLimitDefault ? autoLimitValue : null;
+
+/** Effective row limit of a tab (null: none): its override, else the default from the settings. */
+export function autoLimitOf(tabId: string): number | null {
+  const picked = useAutoLimit.getState().override[tabId];
+  if (picked !== undefined) return picked;
+  const { autoLimitDefault, autoLimitValue } = useSettings.getState().settings;
+  return defaultLimit(autoLimitDefault, autoLimitValue);
 }
 
-/** React hook form of `autoLimitOn`. */
-export function useAutoLimitOn(tabId: string): boolean {
-  const override = useAutoLimit((s) => s.override[tabId]);
-  const byDefault = useSettings((s) => s.settings.autoLimitDefault);
-  return override ?? byDefault;
+/** React hook form of `autoLimitOf`. */
+export function useAutoLimitOf(tabId: string): number | null {
+  const picked = useAutoLimit((s) => s.override[tabId]);
+  const byDefault = useSettings((s) => defaultLimit(s.settings.autoLimitDefault, s.settings.autoLimitValue));
+  return picked !== undefined ? picked : byDefault;
+}
+
+/** The fixed choices of the limit menu, besides No limit and the settings' value (#156). */
+export const LIMIT_PRESETS: readonly number[] = [100, 500, 1000];
+
+/**
+ * The row counts the limit menu offers, ascending, once each: the presets, the settings'
+ * value, and the tab's current limit (a value picked before the settings changed stays
+ * listed, so the checked item is always there).
+ */
+export function limitMenuValues(settingValue: number, current: number | null): number[] {
+  const all = new Set([...LIMIT_PRESETS, settingValue, ...(current === null ? [] : [current])]);
+  return [...all].sort((a, b) => a - b);
 }
 
 /**
- * The texts a run of `stmts` sends: with `LIMIT <settings.autoLimitValue>` appended to the
- * SELECTs when the tab's Auto LIMIT is on. Computed once per run attempt; a confirmation
- * shows and resends this exact array (Ruling R10: what is shown is what runs).
+ * The texts a run of `stmts` sends: with `LIMIT <rows>` appended to the SELECTs when the tab
+ * has a row limit (`autoLimitOf`). Computed once per run attempt; a confirmation shows and
+ * resends this exact array (Ruling R10: what is shown is what runs).
  */
 export function autoLimitTexts(tabId: string, stmts: { text: string }[], dialect: Dialect): string[] {
-  if (!autoLimitOn(tabId)) return stmts.map((s) => s.text);
-  const rows = useSettings.getState().settings.autoLimitValue;
+  const rows = autoLimitOf(tabId);
+  if (rows === null) return stmts.map((s) => s.text);
   return stmts.map((s) => applyAutoLimit(s.text, dialect, rows));
 }
 

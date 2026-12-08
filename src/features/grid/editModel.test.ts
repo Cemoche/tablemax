@@ -2,7 +2,7 @@ import { beforeEach, expect, test } from "vitest";
 import { strings } from "../../lib/strings";
 import type { CellValue, ResultSet, RowKey } from "../../lib/types";
 import { rowKeyId, usePendingChanges } from "../../stores/pendingChanges";
-import { tableInfo } from "../../test/tableInfo";
+import { col, tableInfo } from "../../test/tableInfo";
 import { buildGridModel, menuActions } from "./editModel";
 
 const T = "tab1";
@@ -64,6 +64,32 @@ test("inserts come first, then the page rows with their pending state", () => {
   expect(m.rows[0]).toMatchObject({ kind: "insert", tempId: a });
 });
 
+test("numeric columns: by their loaded values, else by their type; new rows have no row number", () => {
+  const data = rs([row(1), row(2, { t: "null" })]);
+  s().addInsert(T, obj);
+  const m = model(data);
+  // id, order_id, line: ints; note: text; total: decimal; data: NULL only, so its type (bytea).
+  expect(m.numeric).toEqual([true, true, true, false, true, false]);
+  // Loaded rows keep their number on the page, whatever is inserted above them.
+  expect([0, 1, 2].map((r) => m.rowNumber(r))).toEqual([null, 1, 2]);
+  // An empty page (a new row in an empty table): the column's type decides.
+  expect(model(rs([])).numeric).toEqual([true, true, true, false, true, false]);
+  // A column mixing numbers and text (SQLite) is not numeric.
+  expect(model(rs([row(1), row(2, int(5))])).numeric[3]).toBe(false);
+  expect(model(rs([row(1, int(4)), row(2, int(5))])).numeric[3]).toBe(true);
+});
+
+test("numeric types of every dialect, modifiers and unsigned aside", () => {
+  const types = ["int unsigned", "double precision", "DECIMAL", "bigint", "real", "tinyint", "interval", "point", "money", "varchar"];
+  const info = tableInfo({ columns: types.map((t, i) => col(`c${i}`, { typeName: t, baseType: t })) });
+  const data: ResultSet = { columns: types.map((_, i) => ({ name: `c${i}`, typeName: "x" })), rows: [], truncated: false };
+  expect(buildGridModel(data, info, undefined, false).numeric).toEqual([
+    true, true, true, true, true, true, false, false, false, false,
+  ]);
+  // Without the table info (not loaded yet): numbers only from the values.
+  expect(buildGridModel(data, null, undefined, false).numeric).toEqual(types.map(() => false));
+});
+
 test("a failed change marks its row", () => {
   const data = rs([row(1)]);
   s().toggleDelete(T, obj, key(1));
@@ -104,10 +130,28 @@ test("menu actions depend on the row and the cell", () => {
     "duplicateRow",
     "deleteRow",
   ]);
-  // Edited cell of a loaded row: no DEFAULT outside an insert.
-  expect(menuActions(m, 1, 3)).toEqual(["setNull", "setEmpty", "revertCell", "duplicateRow", "deleteRow"]);
-  // NOT NULL, unedited integer cell: no empty string either (not a text column).
+  // Edited cell of a loaded row: DEFAULT too (an UPDATE writes the column's default, here NULL).
+  expect(menuActions(m, 1, 3)).toEqual([
+    "setNull",
+    "setEmpty",
+    "setDefault",
+    "revertCell",
+    "duplicateRow",
+    "deleteRow",
+  ]);
+  // NOT NULL integer cell without a default: no NULL, no DEFAULT (it would write NULL), and no
+  // empty string either (not a text column).
   expect(menuActions(m, 1, 1)).toEqual(["duplicateRow", "deleteRow"]);
+  // With a default it takes DEFAULT, except on a key column (a new key would be another row).
+  const withDefault = tableInfo({
+    columns: tableInfo().columns.map((c) => (c.name === "order_id" || c.name === "id" ? { ...c, default: "42" } : c)),
+  });
+  expect(menuActions(model(data, withDefault), 1, 0)).toEqual(["setDefault", "duplicateRow", "deleteRow"]);
+  expect(menuActions(model(data, withDefault), 1, 1)).toEqual(["duplicateRow", "deleteRow"]);
+  const pkOnly = tableInfo({ ...withDefault, primaryKey: ["id"] });
+  expect(menuActions(model(data, pkOnly), 1, 0)).toEqual(["duplicateRow", "deleteRow"]);
+  // A new row still offers it on its key columns (the INSERT leaves them out).
+  expect(menuActions(model(data, withDefault), 0, 1)).toContain("setDefault");
   const varchar = tableInfo({
     columns: tableInfo().columns.map((c) =>
       c.name === "order_id" ? { ...c, typeName: "varchar(10)", baseType: "character varying" } : c,

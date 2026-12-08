@@ -4,6 +4,9 @@ import { Channel, invoke } from "@tauri-apps/api/core";
 import type {
   AppFlags,
   ApplyOutcome,
+  Board,
+  BoardSaveOutcome,
+  BoardSummary,
   Catalog,
   CellValue,
   ConnectionConfig,
@@ -22,6 +25,7 @@ import type {
   RowCount,
   RowKey,
   Settings,
+  StatementOutcome,
   TableInfo,
   Throughput,
   WherePreview,
@@ -30,6 +34,7 @@ import type {
   SavedQuery,
 } from "./types";
 import type { ResizeDirection } from "./types";
+import type { AlterOp, StructureOutcome, StructurePreview, TableAction } from "./types";
 
 export const connectionsList = () => invoke<ConnectionConfig[]>("connections_list");
 
@@ -159,6 +164,45 @@ export const changesApply = (
 export const changesCancel = (workspaceId: string) =>
   invoke<void>("changes_cancel", { workspaceId });
 
+// ---- Structure editing (commands of plan 2026-12-08: structure_* in Task 7, table_action_*
+// in Task 11). Only called when the workspace's capabilities have `structureEditing`.
+
+/**
+ * The exact SQL a structure commit of `ops` would run, planned on the structure read from
+ * the database now; never executed. Rejects with invalid "change <i>: <reason>" (index in
+ * `ops`), or invalid for the whole list ("nothing to change", a view).
+ */
+export const structurePreview = (workspaceId: string, object: ObjectRef, ops: AlterOp[]) =>
+  invoke<StructurePreview>("structure_preview", { workspaceId, object, ops });
+
+/**
+ * Plans `ops` again on the structure read now and runs them on the browse connection (all
+ * or nothing on PostgreSQL and SQLite; one statement on MySQL / MariaDB). Rejects like
+ * `structurePreview`, with confirmationRequired on a protected connection when not
+ * `confirmed` (before anything is read), cancelled (`changesCancel`), or connectionLost
+ * (outcome unknown).
+ */
+export const structureApply = (
+  workspaceId: string,
+  object: ObjectRef,
+  ops: AlterOp[],
+  confirmed = false,
+) => invoke<StructureOutcome>("structure_apply", { workspaceId, object, ops, confirmed });
+
+/** The exact SQL that truncating or dropping the table would run; never executed. */
+export const tableActionPreview = (workspaceId: string, object: ObjectRef, action: TableAction) =>
+  invoke<StructurePreview>("table_action_preview", { workspaceId, object, action });
+
+/** Truncates or drops the table; rejects like `structureApply`. */
+export const tableActionApply = (
+  workspaceId: string,
+  object: ObjectRef,
+  action: TableAction,
+  confirmed = false,
+) => invoke<StructureOutcome>("table_action_apply", { workspaceId, object, action, confirmed });
+
+// ---- end of structure editing
+
 /** The whole value of a cell (text/JSON never cut); notFound when the row is gone. */
 export const cellValue = (workspaceId: string, object: ObjectRef, key: RowKey, column: string) =>
   invoke<CellValue>("cell_value", { workspaceId, object, key, column });
@@ -243,6 +287,37 @@ export const savedQueryRename = (connectionId: string, from: string, to: string)
 export const savedQueryDelete = (connectionId: string, name: string) =>
   invoke<void>("saved_query_delete", { connectionId, name });
 
+// ---- Metrics boards (commands in boards.rs / manager.rs) ----
+
+/** The boards saved for a connection, sorted by name. */
+export const boardsList = (connectionId: string) =>
+  invoke<BoardSummary[]>("boards_list", { connectionId });
+
+export const boardGet = (boardId: string) => invoke<Board>("board_get", { boardId });
+
+/**
+ * Validates and saves the whole board (an empty `id` creates it). `changed`: it was saved
+ * elsewhere since it was read; nothing was written and `v` is the saved version.
+ */
+export const boardSave = (board: Board) => invoke<BoardSaveOutcome>("board_save", { board });
+
+export const boardDelete = (boardId: string) => invoke<void>("board_delete", { boardId });
+
+/**
+ * Opens a dedicated read-only session for a board tab (on the workspace's current
+ * database); close it with `sqlSessionClose`, cancel a query with `sqlCancel`.
+ */
+export const boardSessionOpen = (workspaceId: string) =>
+  invoke<string>("board_session_open", { workspaceId });
+
+/**
+ * Runs one widget query on a board session (one read statement, read-only transaction,
+ * capped rows, server time limit). Safe mode `confirmAll`: rejects with
+ * `confirmationRequired` unless `confirmed`.
+ */
+export const boardQuery = (sessionId: string, sql: string, confirmed = false) =>
+  invoke<StatementOutcome>("board_query", { sessionId, sql, confirmed });
+
 // ---- Completion catalog, routines and database switching ----
 
 /** Tables, views and columns of a schema; cached 5 minutes per workspace and schema. */
@@ -265,6 +340,15 @@ export const workspaceSwitchDatabase = (workspaceId: string, database: string) =
 
 /** Really closes the main window once the session was flushed (Rust held the close back). */
 export const windowCloseConfirmed = () => invoke<void>("window_close_confirmed");
+
+/**
+ * Holds the pending close while the user is asked about pending grid changes (the backend's
+ * fallback no longer closes the window). False when no close is pending.
+ */
+export const windowCloseHold = () => invoke<boolean>("window_close_hold");
+
+/** The user kept the window: the pending close is dropped, the next one asks again. */
+export const windowCloseCancelled = () => invoke<void>("window_close_cancelled");
 
 // ---- Frameless window (commands.rs): done in Rust so the capabilities stay at core:default ----
 

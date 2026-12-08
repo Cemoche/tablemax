@@ -6,19 +6,26 @@ import {
   DEFAULT_KEYMAP,
   KEYMAP_ACTIONS,
   type KeymapActionId,
+  SKIP_IN_EDITOR_ACTIONS,
   actionsAlsoIn,
+  builtinKeyAnywhere,
+  builtinKeyFor,
   conflictAnywhere,
   alternateShortcuts,
   conflictFor,
   defaultShortcut,
+  editorKeyFor,
   effectiveShortcut,
   effectiveShortcuts,
   focusScopeOf,
   gridKeyAnywhere,
   gridKeyFor,
   isKeymapActionId,
+  KEYMAP_COMBOS_MAX,
+  keymapEntrySpecs,
   shadowingAction,
   isValidShortcut,
+  withCombination,
   useAction,
   useEffectiveShortcut,
 } from "./keymap";
@@ -98,6 +105,9 @@ test("the defaults are the combinations the code binds today", () => {
     "tab.reload": "Alt+R",
     "workspace.reconnect": "Mod+Shift+R",
     "editor.complete": "Ctrl+Space",
+    "pane.split": "Mod+Shift+D",
+    "pane.focusNext": "F6",
+    "pane.focusPrevious": "Shift+F6",
   });
   const scope = (id: KeymapActionId) => KEYMAP_ACTIONS.find((a) => a.id === id)?.scope;
   expect(scope("query.new")).toBe("global");
@@ -147,6 +157,8 @@ test("the defaults are the combinations the code binds today", () => {
   expect(scope("connection.open")).toBe("global");
   expect(scope("connection.new")).toBe("global");
   expect(scope("connections.search")).toBe("connectionList");
+  // Split view (#264): the panes' actions act from anywhere in the workspace.
+  for (const id of ["pane.split", "pane.focusNext", "pane.focusPrevious"] as const) expect(scope(id), id).toBe("global");
   for (const a of KEYMAP_ACTIONS) expect(a.label, a.id).not.toBe("");
 });
 
@@ -159,6 +171,33 @@ test("every default is valid and no two defaults conflict, on either platform", 
       }
     }
   }
+});
+
+test("pane_actions_have_no_conflict (#264): the split view keys are free in every scope, on either platform", () => {
+  for (const mac of [false, true]) {
+    for (const id of ["pane.split", "pane.focusNext", "pane.focusPrevious"] as const) {
+      expect(effectiveShortcuts(id, {}, mac), `${id} mac=${mac}`).toEqual([defaultShortcut(id, mac)]);
+      // Global overlaps every scope: no other action of any scope may use the same keys.
+      expect(conflictFor(id, defaultShortcut(id, mac), {}, mac), `${id} mac=${mac}`).toBeNull();
+      // Nor would a focused grid keep them.
+      expect(gridKeyFor(id, defaultShortcut(id, mac), mac), `${id} mac=${mac}`).toBe(false);
+    }
+    expect(defaultShortcut("pane.split", mac)).toBe("Mod+Shift+D");
+    expect(defaultShortcut("pane.focusNext", mac)).toBe("F6");
+    expect(defaultShortcut("pane.focusPrevious", mac)).toBe("Shift+F6");
+  }
+  // Mod+D (duplicate rows) stays apart from Mod+Shift+D.
+  expect(conflictFor("grid.duplicateRows", "Mod+Shift+D", {}, false)).toBe("pane.split");
+  expect(conflictFor("grid.duplicateRows", "Mod+D", {}, false)).toBeNull();
+});
+
+test("shift_f6_is_valid (#264): Shift with a function key is a shortcut, and F6 / Shift+F6 match", () => {
+  expect(isValidShortcut("Shift+F6")).toBe(true);
+  expect(isValidShortcut("F6")).toBe(true);
+  const ev = (shiftKey: boolean) => new KeyboardEvent("keydown", { key: "F6", code: "F6", shiftKey });
+  expect(matchShortcut(ev(false), "F6")).toBe(true);
+  expect(matchShortcut(ev(true), "F6")).toBe(false);
+  expect(matchShortcut(ev(true), "Shift+F6")).toBe(true);
 });
 
 test("workspace_shortcuts_cycle: the workspace actions also answer to Mod+Shift+PageUp / PageDown", () => {
@@ -318,6 +357,52 @@ test("effectiveShortcut takes a valid override and falls back on unknown or inva
   expect(effectiveShortcut("query.new", Object.create({ "query.new": "Mod+N" }))).toBe("Mod+T");
 });
 
+test("single_alternate_entry: an entry lists the action's combinations, main one first, separated by spaces (#156)", () => {
+  expect(keymapEntrySpecs("Mod+K")).toEqual(["Mod+K"]);
+  expect(keymapEntrySpecs("Ctrl+Tab Mod+J Mod+PageDown")).toEqual(["Ctrl+Tab", "Mod+J", "Mod+PageDown"]);
+  for (const bad of ["", " ", "Mod+K ", " Mod+K", "Mod+K  Mod+J", "Mod+K Mod-J", "Mod+K,Mod+J", "Mod+J Mod+J", "Mod+Shift+J Shift+Mod+J", 42, null]) {
+    expect(keymapEntrySpecs(bad), JSON.stringify(bad)).toBeNull();
+  }
+  const fkeys = (n: number) => Array.from({ length: n }, (_, i) => `F${i + 1}`).join(" ");
+  expect(keymapEntrySpecs(fkeys(KEYMAP_COMBOS_MAX))).toHaveLength(KEYMAP_COMBOS_MAX);
+  expect(keymapEntrySpecs(fkeys(KEYMAP_COMBOS_MAX + 1))).toBeNull();
+  // Every action's defaults fit in one entry.
+  for (const a of KEYMAP_ACTIONS) {
+    for (const mac of [false, true]) {
+      expect(effectiveShortcuts(a.id, {}, mac).length, a.id).toBeLessThanOrEqual(KEYMAP_COMBOS_MAX);
+    }
+  }
+});
+
+test("single_alternate_entry: the effective combinations are the entry's list; a single spec still replaces them all", () => {
+  const keymap = { "tab.next": "Ctrl+Tab Mod+J Mod+PageDown" };
+  expect(effectiveShortcuts("tab.next", keymap, false)).toEqual(["Ctrl+Tab", "Mod+J", "Mod+PageDown"]);
+  expect(effectiveShortcut("tab.next", keymap, false)).toBe("Ctrl+Tab");
+  expect(alternateShortcuts("tab.next", keymap, false)).toEqual(["Mod+J", "Mod+PageDown"]);
+  expect(effectiveShortcuts("tab.next", { "tab.next": "Alt+N" }, false)).toEqual(["Alt+N"]);
+  expect(alternateShortcuts("tab.next", { "tab.next": "Alt+N" }, false)).toEqual([]);
+  // A bad list falls back on the defaults, as a bad spec does.
+  expect(effectiveShortcuts("tab.next", { "tab.next": "Ctrl+Tab Mod-J" }, false)).toEqual(["Ctrl+Tab", "Mod+]", "Mod+PageDown"]);
+});
+
+test("single_alternate_rebind: withCombination changes one combination and keeps the others (#156)", () => {
+  // An alternate: the main combination and the other alternate stay.
+  expect(withCombination({}, "tab.next", 1, "Mod+J", false)).toEqual({ "tab.next": "Ctrl+Tab Mod+J Mod+PageDown" });
+  // The main one, on top of an edited alternate.
+  expect(withCombination({ "tab.next": "Ctrl+Tab Mod+J Mod+PageDown" }, "tab.next", 0, "Alt+N", false)).toEqual({
+    "tab.next": "Alt+N Mod+J Mod+PageDown",
+  });
+  // Back to the defaults (spelled either way): the entry goes.
+  expect(withCombination({ "tab.next": "Ctrl+Tab Mod+J Mod+PageDown", "query.new": "Mod+N" }, "tab.next", 1, "Ctrl+]", false)).toEqual(
+    { "query.new": "Mod+N" },
+  );
+  // A one-combination action: the entry is that combination, as before.
+  expect(withCombination({}, "query.new", 0, "Mod+Shift+N", false)).toEqual({ "query.new": "Mod+Shift+N" });
+  expect(withCombination({ "query.new": "Mod+Shift+N" }, "query.new", 0, "Mod+T", false)).toEqual({});
+  // An entry saved before #156 (one combination for all) is edited as the list it shows.
+  expect(withCombination({ "tab.next": "Alt+N" }, "tab.next", 0, "Alt+M", false)).toEqual({ "tab.next": "Alt+M" });
+});
+
 test("isKeymapActionId knows the registry ids only", () => {
   expect(isKeymapActionId("editor.format")).toBe(true);
   expect(isKeymapActionId("connection.edit")).toBe(false);
@@ -453,6 +538,63 @@ test("grid_keys (#149): Glide's own keys are refused to the actions a focused gr
   for (const mac of [false, true]) {
     for (const a of KEYMAP_ACTIONS) {
       for (const spec of effectiveShortcuts(a.id, {}, mac)) expect(gridKeyFor(a.id, spec, mac), `${a.id} ${spec}`).toBe(false);
+    }
+  }
+});
+
+test("editor_keys (#41): CodeMirror's own keys are refused to the actions that act in the SQL editor", () => {
+  for (const mac of [false, true]) {
+    // The editor's actions (its keymap runs first and wins) and the global and SQL tab ones
+    // (their window listener acts after CodeMirror's): find, undo, select next occurrence.
+    for (const id of ["editor.run", "editor.complete", "query.save", "query.new", "tab.next"] as const) {
+      for (const spec of ["Mod+F", "Mod+Z", "Mod+D", "F3", "Mod+Shift+\\"]) {
+        expect(editorKeyFor(id, spec, mac), `${id} ${spec} mac=${mac}`).toBe(true);
+      }
+      // Keys the editor gave up to the app's (spec §5.5) or never had.
+      for (const spec of ["Mod+Enter", "Mod+I", "Mod+/", "Mod+[", "Mod+Shift+K", "Ctrl+Space", "Mod+J"]) {
+        expect(editorKeyFor(id, spec, mac), `${id} ${spec} mac=${mac}`).toBe(false);
+      }
+    }
+    // Scopes never active in the editor, and Back / Forward, which skip the keys typed there.
+    for (const id of ["grid.commit", "grid.filters", "filters.add", "connections.search", "nav.back"] as const) {
+      expect(editorKeyFor(id, "Mod+F", mac), id).toBe(false);
+    }
+  }
+  expect(SKIP_IN_EDITOR_ACTIONS).toEqual(["nav.back", "nav.forward"]);
+  // Per platform: CodeMirror's macOS keymap has Emacs moves on Ctrl, its Linux one Alt+L.
+  expect(editorKeyFor("query.save", "Ctrl+B", true)).toBe(true);
+  expect(editorKeyFor("query.save", "Ctrl+B", false)).toBe(false);
+  expect(editorKeyFor("query.save", "Alt+L", false)).toBe(true);
+  expect(editorKeyFor("query.save", "Alt+L", true)).toBe(false);
+  // Ctrl+Shift+[ / ] (CodeMirror's fold keys off macOS) are the workspace keys: dropped.
+  expect(editorKeyFor("query.save", "Mod+Shift+[", false)).toBe(false);
+  expect(editorKeyFor("query.save", "Mod-F", false)).toBe(false);
+});
+
+test("builtin_keys (#41): the clipboard keys are refused to every action; grid before editor", () => {
+  for (const mac of [false, true]) {
+    for (const a of KEYMAP_ACTIONS) {
+      for (const spec of ["Mod+C", "Mod+X", "Mod+V"]) expect(builtinKeyFor(a.id, spec, mac), `${a.id} ${spec}`).toBe("clipboard");
+      expect(builtinKeyFor(a.id, "Mod+Shift+C", mac) === "clipboard", a.id).toBe(false);
+    }
+  }
+  // Mod is Cmd on macOS: Ctrl+C copies on Linux only, so it is refused (the keymap may move).
+  expect(builtinKeyFor("grid.commit", "Ctrl+C", true)).toBeNull();
+  expect(builtinKeyAnywhere("grid.commit", "Ctrl+C")).toBe("clipboard");
+  expect(builtinKeyFor("query.save", "Mod+A", false)).toBe("grid");
+  expect(builtinKeyFor("editor.run", "Mod+A", false)).toBe("editor");
+  expect(builtinKeyFor("editor.run", "Mod+F", false)).toBe("editor");
+  expect(builtinKeyFor("grid.filters", "Mod+F", false)).toBeNull();
+  expect(builtinKeyAnywhere("query.save", "Ctrl+B")).toBe("editor");
+  expect(builtinKeyAnywhere("query.save", "Mod+J")).toBeNull();
+  expect(builtinKeyAnywhere("query.save", "Cmd+C")).toBeNull();
+  // No default is a built-in key for its action, on either platform, checked on both (the
+  // recorder refuses with builtinKeyAnywhere, so Reset or a default re-recorded never is).
+  for (const mac of [false, true]) {
+    for (const a of KEYMAP_ACTIONS) {
+      for (const spec of effectiveShortcuts(a.id, {}, mac)) {
+        for (const on of [false, true]) expect(builtinKeyFor(a.id, spec, on), `${a.id} ${spec} mac=${mac} on mac=${on}`).toBeNull();
+      }
     }
   }
 });

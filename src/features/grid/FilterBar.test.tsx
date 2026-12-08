@@ -25,6 +25,7 @@ beforeEach(() => {
 });
 
 interface SetupProps {
+  blocked?: string | null;
   open?: boolean;
   filters?: Filter[];
   combine?: FilterCombine;
@@ -33,10 +34,11 @@ interface SetupProps {
   start?: { column: string; seq: number } | null;
 }
 
-function ui({ open = true, filters = [], combine = "and", dialect = "postgres", focusSeq = 0, start = null }: SetupProps = {}) {
+function ui({ open = true, filters = [], combine = "and", dialect = "postgres", focusSeq = 0, start = null, blocked = null }: SetupProps = {}) {
   return (
     <FilterBar
       id="fb"
+      blocked={blocked}
       open={open}
       dialect={dialect}
       columns={cols}
@@ -87,6 +89,28 @@ test("apply_row_applies_only_that_filter: Apply and Enter apply their own row al
   await userEvent.type(value(1), "{Enter}");
   expect(onApply).toHaveBeenLastCalledWith([eq("status", "paid")], "and");
   expect(onApply).toHaveBeenCalledTimes(2);
+});
+
+test("while changes are pending Apply, Apply All and Clear are off and their tooltip says why", async () => {
+  const why = strings.grid.commitOrDiscardFirst;
+  const { rerender } = setup({ blocked: why });
+  await userEvent.type(value(1), "x");
+  const buttons = [
+    screen.getByRole("button", { name: f.applyRow(1) }),
+    screen.getByRole("button", { name: f.applyAll }),
+    screen.getByRole("button", { name: f.clear }),
+  ];
+  for (const b of buttons) {
+    expect(b).toHaveAttribute("aria-disabled", "true");
+    expect(b).toHaveAttribute("data-tooltip", why);
+    await userEvent.click(b);
+  }
+  expect(onApply).not.toHaveBeenCalled();
+  // Committed or discarded: on again.
+  rerender(ui({ blocked: null }));
+  for (const b of buttons) expect(b).not.toHaveAttribute("aria-disabled");
+  await userEvent.click(buttons[0]);
+  expect(onApply).toHaveBeenCalledWith([{ column: "status", op: "eq", values: ["x"] }], "and");
 });
 
 test("apply_all_and_or: Apply All joins the checked rows with AND or OR (buttons and Ctrl+Enter / Ctrl+Shift+Enter)", async () => {
@@ -278,13 +302,21 @@ test("Ctrl+F in the bar closes it (the table tab's Filters key)", async () => {
 test("applied rows are tinted and say so; an edit or a refused apply drops the tint", async () => {
   await twoRows();
   expect(rowGroup(1)).not.toHaveAttribute("data-applied");
+  const mark = (row: number) => within(rowGroup(row)).queryByTestId("applied-mark");
+  expect(mark(1)).toBeNull();
   await userEvent.click(screen.getByRole("button", { name: f.applyAll }));
   // The parent applies: the view now holds these filters.
   expect(rowGroup(1)).toHaveAttribute("data-applied", "true");
   expect(rowGroup(1)).toHaveAccessibleName(f.rowLabel(1, true));
+  // Not by colour alone (the tint is ≈ 1.2:1 on the bar): a bar on the row's left edge, in
+  // --accent-control (3:1 on the tint, tokens.test.ts).
+  expect(mark(1)).toHaveClass("bg-accent-control");
+  expect(mark(1)).toHaveAttribute("aria-hidden", "true");
   await userEvent.type(value(1), "!");
   expect(rowGroup(1)).not.toHaveAttribute("data-applied");
+  expect(mark(1)).toBeNull();
   expect(rowGroup(2)).toHaveAttribute("data-applied", "true");
+  expect(mark(2)).not.toBeNull();
   onApply.mockReturnValue(false);
   await userEvent.click(screen.getByRole("button", { name: f.applyRow(1) }));
   expect(rowGroup(1)).not.toHaveAttribute("data-applied");
