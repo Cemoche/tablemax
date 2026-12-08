@@ -84,13 +84,19 @@ pub const NO_SUCH_PROCESS: &str = "no such process (it may have ended)";
 /// `KillOutcome::error` of the targets after a cancelled kill: nothing was sent for them.
 pub const NOT_SENT: &str = "not sent: the kill was cancelled";
 
-fn no_processes() -> AppError {
-    AppError::new(ErrorKind::Invalid, NO_PROCESSES)
+/// Why a dialect without a process list here is refused (step 1 covers PostgreSQL, MySQL
+/// and MariaDB): nothing is ever sent to such a session.
+fn unsupported(dialect: Dialect) -> AppError {
+    let message = match dialect {
+        Dialect::Sqlite => NO_PROCESSES,
+        _ => "the Process List does not support this server",
+    };
+    AppError::new(ErrorKind::Invalid, message)
 }
 
 /// The processes of the server `s` is connected to, without `s` itself. At most
 /// `MAX_RESULT_ROWS` of them (`truncated` beyond, the cap of `Session::execute`).
-/// SQLite: `Invalid` (`NO_PROCESSES`).
+/// SQLite: `Invalid` (`NO_PROCESSES`); SQL Server: `Invalid` too.
 pub async fn list(s: &dyn Session) -> AppResult<ProcessList> {
     match s.dialect() {
         Dialect::Postgres => {
@@ -108,30 +114,34 @@ pub async fn list(s: &dyn Session) -> AppResult<ProcessList> {
                 truncated: rs.truncated,
             })
         }
-        Dialect::Sqlite => Err(no_processes()),
+        Dialect::Sqlite | Dialect::SqlServer => Err(unsupported(s.dialect())),
     }
 }
 
 /// The statement that stops process `id`: fixed text around the integer. `Invalid` for an
 /// id no server process can have (0, above `i32::MAX` on PostgreSQL, above 2^53 − 1
-/// anywhere: the frontend could not have read it exactly) and for SQLite.
+/// anywhere: the frontend could not have read it exactly) and for a dialect without a
+/// process list here (SQLite, SQL Server).
 pub fn kill_sql(dialect: Dialect, id: u64, action: KillAction) -> AppResult<String> {
-    let max = match dialect {
-        Dialect::Postgres => i32::MAX as u64,
-        Dialect::MySql => JS_MAX_SAFE_INTEGER,
-        Dialect::Sqlite => return Err(no_processes()),
+    // One arm per dialect, no catch-all: a dialect added later gets no `KILL` by accident.
+    let (max, sql) = match (dialect, action) {
+        (Dialect::Postgres, KillAction::Query) => {
+            (i32::MAX as u64, format!("SELECT pg_cancel_backend({id})"))
+        }
+        (Dialect::Postgres, KillAction::Connection) => (
+            i32::MAX as u64,
+            format!("SELECT pg_terminate_backend({id})"),
+        ),
+        (Dialect::MySql, KillAction::Query) => (JS_MAX_SAFE_INTEGER, format!("KILL QUERY {id}")),
+        (Dialect::MySql, KillAction::Connection) => {
+            (JS_MAX_SAFE_INTEGER, format!("KILL CONNECTION {id}"))
+        }
+        (Dialect::Sqlite | Dialect::SqlServer, _) => return Err(unsupported(dialect)),
     };
     if id == 0 || id > max {
         return Err(AppError::new(ErrorKind::Invalid, "process id out of range"));
     }
-    Ok(match (dialect, action) {
-        (Dialect::Postgres, KillAction::Query) => format!("SELECT pg_cancel_backend({id})"),
-        (Dialect::Postgres, KillAction::Connection) => {
-            format!("SELECT pg_terminate_backend({id})")
-        }
-        (_, KillAction::Query) => format!("KILL QUERY {id}"),
-        (_, KillAction::Connection) => format!("KILL CONNECTION {id}"),
-    })
+    Ok(sql)
 }
 
 /// Stops each process of `ids`, one statement per id, and says what happened to each: a
@@ -144,8 +154,8 @@ pub fn kill_sql(dialect: Dialect, id: u64, action: KillAction) -> AppResult<Stri
 /// of `s` during a kill ends the run: the remaining targets get `NOT_SENT`.
 pub async fn kill(s: &dyn Session, ids: &[u64], action: KillAction) -> AppResult<Vec<KillOutcome>> {
     let dialect = s.dialect();
-    if dialect == Dialect::Sqlite {
-        return Err(no_processes());
+    if !matches!(dialect, Dialect::Postgres | Dialect::MySql) {
+        return Err(unsupported(dialect));
     }
     let statements = ids
         .iter()
@@ -179,7 +189,7 @@ pub async fn kill(s: &dyn Session, ids: &[u64], action: KillAction) -> AppResult
 
 /// What the server's answer to a kill statement means (`None`: done).
 fn kill_answer(dialect: Dialect, answer: &StatementOutcome) -> Option<String> {
-    if dialect != Dialect::Postgres {
+    if dialect == Dialect::MySql {
         // `KILL` answers OK or an error.
         return None;
     }
@@ -216,7 +226,7 @@ async fn own_id(s: &dyn Session) -> AppResult<u64> {
     let sql = match s.dialect() {
         Dialect::Postgres => "SELECT pg_backend_pid()",
         Dialect::MySql => "SELECT CONNECTION_ID()",
-        Dialect::Sqlite => return Err(no_processes()),
+        Dialect::Sqlite | Dialect::SqlServer => return Err(unsupported(s.dialect())),
     };
     let rs = rows(s.execute(sql).await?)?;
     rs.rows
@@ -495,7 +505,23 @@ mod tests {
                 (e.kind, e.message.as_str()),
                 (ErrorKind::Invalid, NO_PROCESSES)
             );
+            // Not a `KILL` by default: SQL Server is not part of the Process List.
+            let e = kill_sql(Dialect::SqlServer, 1234, action).unwrap_err();
+            assert_eq!(e.kind, ErrorKind::Invalid);
         }
+    }
+
+    #[tokio::test]
+    async fn an_unsupported_dialect_is_sent_nothing() {
+        let s = Scripted::new(Dialect::SqlServer, vec![]);
+        assert_eq!(list(&s).await.unwrap_err().kind, ErrorKind::Invalid);
+        for action in [KillAction::Query, KillAction::Connection] {
+            for ids in [vec![1234], vec![]] {
+                let e = kill(&s, &ids, action).await.unwrap_err();
+                assert_eq!(e.kind, ErrorKind::Invalid);
+            }
+        }
+        assert!(s.sent().is_empty(), "{:?}", s.sent());
     }
 
     #[test]
