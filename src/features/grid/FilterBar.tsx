@@ -653,14 +653,21 @@ export function FilterBar({
         >
           {hints}
         </p>
-        <button type="button" className={button} {...tip(blocked ?? f.clearTitle)} {...softDisabled(blocked !== null, clearAll)}>
+        <button
+          type="button"
+          className={button}
+          {...tip(blocked ?? f.clearTitle)}
+          {...softDisabled(blocked !== null, clearAll)}
+        >
           {f.clear}
         </button>
         <div className="flex">
           <button
             type="button"
             className={`${button} rounded-r-none`}
-            {...(blocked ? tip(blocked) : hint(f.applyAll, mode === "or" ? "filters.applyAllOr" : "filters.applyAll"))}
+            {...(blocked
+              ? tip(blocked)
+              : hint(f.applyAll, mode === "or" ? "filters.applyAllOr" : "filters.applyAll"))}
             aria-keyshortcuts={ariaShortcut(shortcut(mode === "or" ? "filters.applyAllOr" : "filters.applyAll"))}
             {...softDisabled(blocked !== null, () => applyAll(mode))}
           >
