@@ -1,6 +1,7 @@
 pub mod catalog;
 pub mod ddl;
 pub mod dml;
+pub mod graph;
 pub mod keyvalue;
 pub mod meta;
 pub mod mongo;
@@ -28,6 +29,7 @@ use crate::traffic::Traffic;
 use crate::value::CellValue;
 use catalog::{Catalog, DbRoutine};
 use dml::ApplyOutcome;
+use graph::SchemaGraph;
 use keyvalue::KeyValueSession;
 use meta::TableInfo;
 use query::{Filter, FilterCombine, Statement};
@@ -256,6 +258,18 @@ pub trait Session: SessionBase {
     /// Functions and procedures of `schema` (PostgreSQL: every non-system schema when
     /// `None`). SQLite has none.
     async fn list_routines(&self, schema: Option<&str>) -> AppResult<Vec<DbRoutine>>;
+    /// Whether `\` escapes inside this session's string literals: MySQL / MariaDB unless
+    /// their sql_mode has `NO_BACKSLASH_ESCAPES`. The SQL preview writes its literals to
+    /// match (#44). PostgreSQL (its preview writes `E''`) and SQLite: false.
+    async fn backslash_escapes(&self) -> bool {
+        false
+    }
+    /// The tables of `schema` with their keys and foreign keys, for a diagram, in a fixed
+    /// number of catalog reads (`graph`); `None` = the default schema of the engine.
+    /// Cancellable through `canceller()`. `Invalid` where the driver has none.
+    async fn schema_graph(&self, _schema: Option<&str>) -> AppResult<SchemaGraph> {
+        Err(not_supported())
+    }
 }
 
 /// A live document session (collections of documents instead of SQL tables).
@@ -331,6 +345,8 @@ pub struct Capabilities {
     /// Metrics boards (`boards.rs`): off on every engine until the feature ships. The
     /// backend does not read it; it refuses boards by dialect.
     pub boards: bool,
+    /// ER diagrams of a schema (`Session::schema_graph`): the SQL drivers.
+    pub diagrams: bool,
     /// The Process List (`processes::*`). Off everywhere until the dialog ships; the
     /// backend does not read it (it refuses by dialect).
     pub processes: bool,
@@ -368,6 +384,7 @@ pub fn capabilities(kind: DriverKind) -> Capabilities {
         throughput: true,
         structure_editing: structure_editing_ready(kind),
         boards: false,
+        diagrams: true,
         processes: false,
     };
     match kind {
@@ -406,6 +423,7 @@ pub fn capabilities(kind: DriverKind) -> Capabilities {
             throughput: false,
             structure_editing: false,
             boards: false,
+            diagrams: false,
             processes: false,
         },
         DriverKind::Redis => Capabilities {
@@ -420,6 +438,7 @@ pub fn capabilities(kind: DriverKind) -> Capabilities {
             throughput: true,
             structure_editing: false,
             boards: false,
+            diagrams: false,
             processes: false,
         },
     }
@@ -556,6 +575,7 @@ mod tests {
             throughput: true,
             structure_editing: false,
             boards: false,
+            diagrams: true,
             processes: false,
         };
         assert_eq!(
@@ -625,6 +645,7 @@ mod tests {
             throughput: false,
             structure_editing: false,
             boards: false,
+            diagrams: false,
             processes: false,
         };
         assert_eq!(capabilities(DriverKind::MongoDb), only_documents);
@@ -642,6 +663,7 @@ mod tests {
             throughput: true,
             structure_editing: false,
             boards: false,
+            diagrams: false,
             processes: false,
         };
         assert_eq!(capabilities(DriverKind::Redis), only_keys);
@@ -658,7 +680,7 @@ mod tests {
                 "keyValue": false,
                 "sqlEditor": true, "gridEditing": true, "routines": true, "ddl": true,
                 "foreignKeys": true, "documents": false, "databaseSwitch": true,
-                "throughput": true, "boards": false,
+                "throughput": true, "boards": false, "diagrams": true,
                 "structureEditing": structure_editing_ready(DriverKind::Postgres),
                 "processes": false
             })
