@@ -192,6 +192,12 @@ export const sqlExecute = (
 
 export const sqlCancel = (sessionId: string) => invoke<void>("sql_cancel", { sessionId });
 
+/**
+ * Cancels a file transfer (export or import); resolves once it ended or after 5 s. The
+ * transfer's own channel then reports `cancelled`. An unknown or finished job is a no-op.
+ */
+export const transferCancel = (jobId: string) => invoke<void>("transfer_cancel", { jobId });
+
 /** Sets the calling window's title (no JS permission needed: done in Rust). */
 export const windowSetTitle = (title: string) => invoke<void>("window_set_title", { title });
 

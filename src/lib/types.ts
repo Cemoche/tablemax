@@ -380,6 +380,27 @@ export type ExecEvent =
   | { event: "statementFailed"; data: { index: number; error: AppError } }
   | { event: "batchFinished"; data: { cancelled: boolean } };
 
+// ---- File transfers: export and import (transfer/mod.rs) ----
+
+/**
+ * What a running transfer reports on its channel: `progress` at most every 200 ms, then
+ * exactly one final event (`finished`, `failed` or `cancelled`). `bytes`: written (export)
+ * or read (import); `totalBytes`: the file size when known (import); `line`: the file line
+ * a failure is about (1 = the first line).
+ */
+export type TransferEvent =
+  | { event: "progress"; data: { rows: number; bytes: number; totalBytes: number | null } }
+  | { event: "finished"; data: { rows: number; bytes: number; notes: string[] } }
+  | { event: "failed"; data: { rows: number; line: number | null; error: AppError } }
+  | { event: "cancelled"; data: { rows: number } };
+
+/** A started transfer: its job id (for `transferCancel`) and the file, for display only. */
+export interface TransferStart {
+  jobId: string;
+  fileName: string;
+  path: string;
+}
+
 // settings.rs (camelCase on the wire).
 export type ThemeSetting = "system" | "light" | "dark";
 
