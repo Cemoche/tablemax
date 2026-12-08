@@ -507,10 +507,13 @@ test("builtin_keys (#41): the clipboard keys are refused to every action; grid b
   expect(builtinKeyAnywhere("query.save", "Ctrl+B")).toBe("editor");
   expect(builtinKeyAnywhere("query.save", "Mod+J")).toBeNull();
   expect(builtinKeyAnywhere("query.save", "Cmd+C")).toBeNull();
-  // No default is a built-in key for its action, on either platform.
+  // No default is a built-in key for its action, on either platform, checked on both (the
+  // recorder refuses with builtinKeyAnywhere, so Reset or a default re-recorded never is).
   for (const mac of [false, true]) {
     for (const a of KEYMAP_ACTIONS) {
-      for (const spec of effectiveShortcuts(a.id, {}, mac)) expect(builtinKeyFor(a.id, spec, mac), `${a.id} ${spec}`).toBeNull();
+      for (const spec of effectiveShortcuts(a.id, {}, mac)) {
+        for (const on of [false, true]) expect(builtinKeyFor(a.id, spec, on), `${a.id} ${spec} mac=${mac} on mac=${on}`).toBeNull();
+      }
     }
   }
 });
