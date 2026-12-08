@@ -1076,6 +1076,8 @@ export const strings = {
       openSqliteFile: "Open SQLite file…",
       changeSchema: "Change schema…",
       changeDatabase: "Change database…",
+      // User management plan, Task 5 (no shortcut).
+      users: "Users and Privileges",
       format: "Format query",
       toggleComment: "Toggle comment",
       toggleSidebar: "Toggle sidebar",
@@ -1432,6 +1434,98 @@ export const strings = {
         `The kill request failed: ${message}. No process is confirmed as killed; check the refreshed list.`,
       dismiss: "Dismiss",
     },
+  },
+  // Users and Privileges (user management plan, Task 5): a read-only dialog. Account names,
+  // hosts, attribute keys and values, and error messages are the server's data, shown as text.
+  users: {
+    title: "Users and Privileges",
+    close: "Close",
+    accounts: "Accounts",
+    filter: "Filter users",
+    showSystem: "Show system accounts",
+    kind: { user: "User", role: "Role" },
+    locked: "Locked",
+    system: "System",
+    /** An account whose name is empty (MySQL and MariaDB have one per host). */
+    anonymous: "(anonymous)",
+    /** The host part of an identity, after the name: `name@host`. */
+    atHost: (host: string) => `@${host}`,
+    /** The name of a list row, said whole: the identity, then what the row shows beside it. */
+    rowLabel: (parts: string[]) => parts.join(", "),
+    loading: "Reading the accounts…",
+    count: (shown: number, total: number) =>
+      shown === total
+        ? `${total.toLocaleString("en-US")} ${total === 1 ? "account" : "accounts"}`
+        : `${shown.toLocaleString("en-US")} of ${total.toLocaleString("en-US")} accounts`,
+    empty: "No account matches the filter.",
+    emptyHidden: (hidden: number) =>
+      `${hidden.toLocaleString("en-US")} system ${hidden === 1 ? "account is" : "accounts are"} hidden.`,
+    noAccounts: "The server listed no account.",
+    loadFailed: (message: string) => `Could not read the accounts: ${message}`,
+    retry: "Retry",
+    /** The dialog keeps this many accounts of a longer list. */
+    listCut: (kept: number) =>
+      `The server has more accounts: only the first ${kept.toLocaleString("en-US")} are listed.`,
+    capped: (shown: number, matching: number) =>
+      `Showing the first ${shown.toLocaleString("en-US")} of ${matching.toLocaleString("en-US")} matching accounts. Filter the list to see the others.`,
+    /** What the connection's account may not read (`Limitation`), one note each. */
+    limitation: {
+      ownAccountOnly:
+        "Only your own account is listed: this connection's account may not read the other accounts (on MySQL and MariaDB that takes SELECT on the mysql database).",
+      rolesHidden: "Role memberships are not shown: this connection's account may not read them.",
+      routinesHidden: "Privileges on routines are not shown: this connection's account may not read them.",
+    },
+    limitationOther: (key: string) => `Part of this information could not be read (${key}).`,
+    detail: "Account details",
+    noSelection: "Select an account to see its attributes.",
+    detailLoading: "Reading the account…",
+    detailFailed: (message: string) => `Could not read this account: ${message}`,
+    /** The answer was not an account list or the account asked for: nothing of it is shown. */
+    unreadable: "the server's answer could not be read",
+    general: "General",
+    name: "Name",
+    host: "Host",
+    kindLabel: "Type",
+    copyName: "Copy name",
+    copyHost: "Copy host",
+    copied: "Copied",
+    copyFailed: "Could not copy",
+    noAttributes: "This account shows no attribute.",
+    attributesCut: (kept: number) => `Only the first ${kept.toLocaleString("en-US")} attributes are shown.`,
+    /** `AccountDetail.truncated`: the backend kept the first privilege rows only. */
+    privilegesTruncated: (kept: number) =>
+      `This account has more privileges than were read: only the first ${kept.toLocaleString("en-US")} are kept.`,
+    yes: "Yes",
+    no: "No",
+    /** A value the server left out: not applicable, or unlimited. */
+    none: "—",
+    /** A name or value longer than the dialog shows: its start, then this. */
+    cut: (start: string, length: number) => `${start}… (${length.toLocaleString("en-US")} characters)`,
+    /** Labels of the attribute keys (plan, Global Constraints); an unknown key is shown as it came. */
+    attribute: {
+      superuser: "Superuser",
+      inherit: "Inherits privileges of its roles",
+      createRole: "Can create roles",
+      createDb: "Can create databases",
+      canLogin: "Can log in",
+      replication: "Replication",
+      bypassRls: "Bypasses row-level security",
+      connectionLimit: "Connection limit",
+      validUntil: "Password valid until",
+      authPlugin: "Authentication plugin",
+      locked: "Locked",
+      passwordExpired: "Password expired",
+      passwordLastChanged: "Password last changed",
+      passwordLifetime: "Password lifetime",
+      maxQueriesPerHour: "Max queries per hour",
+      maxUpdatesPerHour: "Max updates per hour",
+      maxConnectionsPerHour: "Max connections per hour",
+      maxUserConnections: "Max simultaneous connections",
+      ssl: "TLS requirement",
+      defaultRole: "Default role",
+      maxStatementTime: "Max statement time",
+    },
+    readOnly: "Read-only: editing users and privileges comes later.",
   },
   /** Progress and the transfer center (features/transfer, stores/transfers). Names and paths are data: never put them in a string here. */
   transfer: {
