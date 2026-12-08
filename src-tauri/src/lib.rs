@@ -75,11 +75,12 @@ pub fn run() {
             app.manage(close_gate::CloseGate::default());
             // The main window, built here rather than by Tauri (`"create": false`), last so
             // its page finds the state managed: with the saved title bar from its first frame
-            // and the saved interface size before the page shows.
+            // (its page told which, `build_window`) and the saved interface size before the
+            // page shows.
             let saved = settings::load(&dir.join("settings.json"));
             let config = commands::main_window_config(&app.config().app.windows, &saved)
                 .ok_or("tauri.conf.json has no window labelled \"main\"")?;
-            let main = tauri::WebviewWindowBuilder::from_config(app.handle(), &config)?.build()?;
+            let main = commands::build_window(app.handle(), &config)?;
             commands::apply_window_zoom(&main, &saved);
             Ok(())
         })

@@ -579,6 +579,28 @@ pub fn main_window_config(
     Some(config)
 }
 
+/// The page-side name of the title bar a window was built with (`title_bar_script`), read by
+/// `src/lib/windowFrame.ts` (pinned by `title_bar_global_matches_the_frontend`).
+pub const TITLE_BAR_GLOBAL: &str = "__TABLEMAX_SYSTEM_TITLE_BAR__";
+
+/// The initialization script that tells a window's page, before any of its scripts runs,
+/// whether the window has the system title bar (`decorations`): the page draws its own title
+/// bar only on a frameless window, from its first frame, whatever its settings load does.
+pub fn title_bar_script(decorations: bool) -> String {
+    format!("Object.defineProperty(window, {TITLE_BAR_GLOBAL:?}, {{ value: {decorations} }});")
+}
+
+/// Builds a window from `config`, its page told which title bar it has (`title_bar_script`).
+/// Every window goes through here, so none shows two title bars or none at all (#153).
+pub fn build_window<R: tauri::Runtime, M: Manager<R>>(
+    manager: &M,
+    config: &tauri::utils::config::WindowConfig,
+) -> tauri::Result<tauri::WebviewWindow<R>> {
+    tauri::WebviewWindowBuilder::from_config(manager, config)?
+        .initialization_script(title_bar_script(config.decorations))
+        .build()
+}
+
 /// At startup, before the page shows: the saved interface size (no visible zoom jump; the
 /// frontend still applies later changes with `window_set_zoom`).
 pub fn apply_window_zoom(window: &tauri::WebviewWindow, settings: &Settings) {
@@ -640,15 +662,53 @@ mod tests {
     }
 
     #[test]
-    fn main_window_is_built_by_setup() {
-        // Tauri must not create it: `setup` builds it with the saved title bar (#153), and a
-        // second window labelled "main" would fail to build.
-        let windows = shipped_windows();
-        let main: Vec<_> = windows.iter().filter(|w| w.label == "main").collect();
-        assert_eq!(main.len(), 1, "{windows:?}");
-        assert!(!main[0].create, "the main window needs \"create\": false");
-        // Frameless unless the settings ask for the system title bar.
-        assert!(!main[0].decorations);
+    fn every_config_file_leaves_main_to_setup() {
+        // Tauri must not build `main` itself: `setup` builds it with the saved title bar (#153),
+        // and a second window labelled "main" would fail to build (a crash at launch). A
+        // platform file (`tauri.macos.conf.json`…) replaces `app.windows` wholesale, so each
+        // file that lists windows is checked, not only the base one.
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut files: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|n| n.starts_with("tauri") && n.ends_with(".conf.json"))
+            .collect();
+        files.sort();
+        assert!(files.iter().any(|f| f == "tauri.conf.json"), "{files:?}");
+        for name in &files {
+            let conf: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join(name)).unwrap()).unwrap();
+            let Some(windows) = conf["app"].get("windows") else {
+                assert_ne!(name, "tauri.conf.json", "the base config lists the windows");
+                continue;
+            };
+            let windows: Vec<tauri::utils::config::WindowConfig> = serde_json::from_value(windows.clone()).unwrap();
+            let main: Vec<_> = windows.iter().filter(|w| w.label == "main").collect();
+            assert_eq!(main.len(), 1, "{name}: {windows:?}");
+            assert!(!main[0].create, "{name}: the main window needs \"create\": false");
+            // Frameless unless the settings ask for the system title bar.
+            assert!(!main[0].decorations, "{name}");
+        }
+    }
+
+    #[test]
+    fn title_bar_script_tells_the_page() {
+        assert_eq!(
+            title_bar_script(true),
+            r#"Object.defineProperty(window, "__TABLEMAX_SYSTEM_TITLE_BAR__", { value: true });"#
+        );
+        assert_eq!(
+            title_bar_script(false),
+            r#"Object.defineProperty(window, "__TABLEMAX_SYSTEM_TITLE_BAR__", { value: false });"#
+        );
+    }
+
+    #[test]
+    fn title_bar_global_matches_the_frontend() {
+        let reader = include_str!("../../src/lib/windowFrame.ts");
+        assert!(
+            reader.contains(&format!("SYSTEM_TITLE_BAR_GLOBAL = {TITLE_BAR_GLOBAL:?};")),
+            "src/lib/windowFrame.ts must read {TITLE_BAR_GLOBAL}"
+        );
     }
 
     #[test]

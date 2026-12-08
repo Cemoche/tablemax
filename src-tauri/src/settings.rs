@@ -235,7 +235,8 @@ pub struct Settings {
     /// Font size of the data: grid and sidebar tree.
     pub data_font_size: u32,
     /// Native window decorations instead of the frameless window with the toolbar as its
-    /// title bar; applied at startup (`commands::apply_window_settings`).
+    /// title bar; applied at startup, when `setup` builds the window
+    /// (`commands::main_window_config`).
     pub use_system_title_bar: bool,
 }
 
