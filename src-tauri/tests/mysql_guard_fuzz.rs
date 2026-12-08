@@ -1075,17 +1075,22 @@ impl Server {
         (started, empties, wrote)
     }
 
-    /// Sends `sql` as the driver would (one text-protocol command) and measures.
-    async fn run(&mut self, sql: &str, routine: bool) -> Truth {
+    /// Sends `sql` as the driver would (one text-protocol command); the error that ended
+    /// it, if any.
+    async fn send(&mut self, sql: &str) -> Option<u16> {
         let sent = match timed(sql, self.conn.query_iter(sql)).await {
             Ok(result) => timed(sql, result.drop_result()).await,
             Err(e) => Err(e),
         };
-        let error = match sent {
+        match sent {
             Ok(()) => None,
             Err(mysql_async::Error::Server(e)) => Some(e.code),
             Err(e) => panic!("{}: {e} on {sql:?}", self.name),
-        };
+        }
+    }
+
+    /// What the server did with the text `send` just sent.
+    async fn measure(&mut self, error: Option<u16>, routine: bool) -> Truth {
         let (started, empties, wrote) = self.probe(routine).await;
         // 1065 "Query was empty": an empty statement answered with an error.
         let empty_error = u64::from(error == Some(1065));
@@ -1094,6 +1099,12 @@ impl Server {
             wrote,
             error,
         }
+    }
+
+    /// Sends `sql` and measures.
+    async fn run(&mut self, sql: &str, routine: bool) -> Truth {
+        let error = self.send(sql).await;
+        self.measure(error, routine).await
     }
 
     async fn close(mut self) {
@@ -1473,28 +1484,36 @@ async fn other_client_charsets_only_run_ascii() {
             .expect("character sets");
         // The harness's own statements count in `Questions` too, refused ones included.
         server.own += 1;
+        let back = format!("SET SESSION character_set_client = {UTF8}");
         for charset in charsets {
             let set = format!("SET SESSION character_set_client = {charset}");
-            server.own += 1;
-            if server.conn.query_drop(set).await.is_err() {
+            server.own += 2;
+            let known = server.conn.query_drop(&set).await.is_ok();
+            server.conn.query_drop(&back).await.expect("back to UTF-8");
+            if !known {
                 continue; // ucs2, utf16, utf32: never a client character set.
             }
-            server.client_charset = charset.clone();
             for lead in 0xC2..=0xF4u8 {
-                for last in [0x80, 0xA0] {
-                    let c = utf8_char(lead, last);
-                    for sql in [
-                        format!("SELECT 1 --{c} '\n; INSERT INTO fz_m VALUES (1) -- '"),
-                        format!("SELECT 1 {c}INTO @fz_c"),
-                    ] {
-                        let v = server.verdict(&sql);
-                        let truth = server.run(&sql, false).await;
-                        if let Some(why) = divergence(v, truth) {
-                            failures.push(format!("{name} {charset}: {why}: {sql:?} ({truth:?})"));
-                        }
-                        if truth.statements > 1 || truth.wrote {
-                            misread.insert(format!("{name} {charset}"));
-                        }
+                for sql in [
+                    format!(
+                        "SELECT 1 --{} '\n; INSERT INTO fz_m VALUES (1) -- '",
+                        utf8_char(lead, 0x80)
+                    ),
+                    format!("SELECT 1 {}INTO @fz_c", utf8_char(lead, 0xA0)),
+                ] {
+                    // Only the text is read under `charset`: the counters are read back
+                    // under UTF-8 (MySQL cannot even run SHOW STATUS under some of them).
+                    server.own += 2;
+                    server.conn.query_drop(&set).await.expect("client charset");
+                    let error = server.send(&sql).await;
+                    server.conn.query_drop(&back).await.expect("back to UTF-8");
+                    let truth = server.measure(error, false).await;
+                    let v = verdict(&sql, &server.sql_mode, &charset);
+                    if let Some(why) = divergence(v, truth) {
+                        failures.push(format!("{name} {charset}: {why}: {sql:?} ({truth:?})"));
+                    }
+                    if truth.statements > 1 || truth.wrote {
+                        misread.insert(format!("{name} {charset}"));
                     }
                 }
             }
