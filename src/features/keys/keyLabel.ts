@@ -12,6 +12,11 @@ import { strings } from "../../lib/strings";
  * `\xHH` escape, byte by byte. The label is then another escaped spelling of the same bytes
  * (the backend's `unescape` gives the same key for both), so two different names never get
  * the same label.
+ *
+ * Two spellings of the same letters also look alike: "é" in one code point (NFC) and "e"
+ * followed by a combining accent (NFD, what macOS writes). A name that is not in NFC shows
+ * what makes it differ as bytes: its combining marks, its conjoining Hangul jamo, and the
+ * characters NFC replaces by another (the ångström sign for "Å").
  */
 
 /** A name longer than this (UTF-16 units) is shown cut: megabyte names stay out of the DOM. */
@@ -32,9 +37,24 @@ function bytesOf(char: string): string {
   return out;
 }
 
+// In a name that is not NFC: combining marks, conjoining jamo (they compose syllables).
+const COMPOSING = /[\p{M}\u1100-\u11ff\ua960-\ua97f\ud7b0-\ud7ff]/gu;
+const NOT_ASCII = /[^\x00-\x7f]/;
+
+/** `text`, not in NFC, with what a normalization would change written `\xHH`. */
+function denormalized(text: string): string {
+  let out = "";
+  for (const char of text.replace(COMPOSING, bytesOf)) {
+    // A character NFC replaces by another one (escapes are ASCII: left alone).
+    out += char.charCodeAt(0) > 0x7f && char.normalize("NFC") !== char ? bytesOf(char) : char;
+  }
+  return out;
+}
+
 /** `text` with every character that cannot be told apart on screen written `\xHH`. */
 export function visibleText(text: string): string {
-  return text.replace(HIDDEN, bytesOf).replace(EDGE_SPACES, (run) => "\\x20".repeat(run.length));
+  const spelled = NOT_ASCII.test(text) && text.normalize("NFC") !== text ? denormalized(text) : text;
+  return spelled.replace(HIDDEN, bytesOf).replace(EDGE_SPACES, (run) => "\\x20".repeat(run.length));
 }
 
 /**

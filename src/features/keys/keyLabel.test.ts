@@ -60,7 +60,7 @@ test("display_is_never_lossy: two different names never get the same label", () 
 
 test("display_is_never_lossy: a label is another escaped spelling of the same bytes (random names)", () => {
   // Pieces an escaped key is made of, with the characters the label rewrites.
-  const pieces = ["a", "B", ":", " ", "é", "日", "🙂", "\\\\", "\\x00", "\\xff", "\\x0a", "x", "0", "​", "‍", "‮", " ", "﻿", " ", "­", "️", "\u{e0041}"];
+  const pieces = ["a", "B", ":", " ", "é", "日", "🙂", "\\\\", "\\x00", "\\xff", "\\x0a", "x", "0", "​", "‍", "‮", " ", "﻿", " ", "­", "️", "\u{e0041}", "\u0301", "\u212b", "\u1161"];
   let seed = 303;
   const rand = (n: number) => {
     seed = (Math.imul(seed, 1103515245) + 12345) >>> 0;
@@ -76,6 +76,35 @@ test("display_is_never_lossy: a label is another escaped spelling of the same by
     const other = seen.get(label);
     if (other !== undefined) expect(other).toBe(name);
     seen.set(label, name);
+  }
+});
+
+test("nfc_and_nfd_names_differ: the same letters spelled with other code points do not look the same", () => {
+  const nfc = "caf\u00e9";
+  const nfd = "cafe\u0301";
+  expect(nfd.normalize("NFC")).toBe(nfc);
+  // The composed form is shown as it is; the decomposed one shows its accent as bytes.
+  expect(keyLabel(nfc)).toBe("café");
+  expect(keyLabel(nfd)).toBe("cafe\\xcc\\x81");
+  expect(keyLabel(nfd)).not.toBe(keyLabel(nfc));
+  const pairs: [string, string][] = [
+    ["\u00c5", "A\u030a"], // Å, and A with a combining ring
+    ["\u00c5", "\u212b"], // Å, and the ångström sign (NFC replaces it: no mark to show)
+    ["\uac00", "\u1100\u1161"], // a Hangul syllable, and its two jamo
+    ["\u1ea1\u0301", "a\u0301\u0323"], // marks in another order
+    ["\u03a9", "\u2126"], // omega, and the ohm sign
+    ["\u0915\u093c", "\u0958"], // two code points in NFC, and the single letter NFC never keeps
+  ];
+  for (const [a, b] of pairs) {
+    expect(a.normalize("NFC"), a).toBe(b.normalize("NFC"));
+    expect(keyLabel(a), `${a} / ${b}`).not.toBe(keyLabel(b));
+    // What is left to read in the two labels is not the same text either.
+    expect(keyLabel(b)).toContain("\\x");
+  }
+  // Text in NFC keeps its marks: Arabic vowel signs, a Devanagari vowel sign, Vietnamese.
+  for (const name of ["\u0645\u064f", "\u0915\u093f", "Vi\u1ec7t", "\u1ea1\u0301"]) {
+    expect(name.normalize("NFC")).toBe(name);
+    expect(keyLabel(name)).toBe(name);
   }
 });
 
