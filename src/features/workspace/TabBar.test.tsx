@@ -11,7 +11,7 @@ import { type Tab, type Workspace, useWorkspaces } from "../../stores/workspaces
 import { expectSoftDisabled } from "../../test/softDisabled";
 import { TooltipLayer } from "../chrome/TooltipLayer";
 import { CloseConfirm } from "./CloseConfirm";
-import { TabBar } from "./TabBar";
+import { FILTER_HINT_MAX, TabBar } from "./TabBar";
 
 /** Elements whose tooltip (#109) is `label`. */
 const byTooltip = (label: string) =>
@@ -422,4 +422,42 @@ test("single_tab_layout: the bar's right end has the split button and the tab li
   // New SQL tabs come from the toolbar's SQL button, the sidebar's + and Mod+T.
   expect(screen.queryByRole("button", { name: /new/i })).toBeNull();
   expect(screen.getByRole("button", { name: strings.workspace.split })).toBeInTheDocument();
+});
+
+test("a filtered table tab shows a filter mark beside its title, the filters in its tooltip (#44)", () => {
+  const t: Tab = { id: "t1", kind: "table", object: users, title: "users", preview: false };
+  useGridViews.setState({ views: {}, trails: {}, ahead: {} });
+  setup([t, q("q1", "Query 1")]);
+  const tab = screen.getByRole("tab", { name: "users" });
+  expect(byTooltip(strings.workspace.tabFiltered("id = 42"))).toEqual([]);
+  act(() =>
+    useGridViews.getState().setView("t1", {
+      filters: [
+        { column: "id", op: "eq", values: ["42"] },
+        { column: "name", op: "isNull", values: [] },
+      ],
+    }),
+  );
+  const summary = "id = 42 AND name IS NULL";
+  const [mark] = byTooltip(strings.workspace.tabFiltered(summary));
+  expect(tab).toContainElement(mark);
+  // Named with the tab, for assistive tech too.
+  expect(tab).toHaveAccessibleName(new RegExp(`^users ?${strings.workspace.tabFiltered(summary)}$`));
+  act(() => useGridViews.getState().setView("t1", { filters: [] }));
+  expect(tab).toHaveAccessibleName("users");
+});
+
+test("the filter mark cuts a long filter list (#44)", () => {
+  const t: Tab = { id: "t1", kind: "table", object: users, title: "users", preview: false };
+  useGridViews.setState({ views: {}, trails: {}, ahead: {} });
+  setup([t]);
+  const values = Array.from({ length: 400 }, (_, i) => String(i));
+  act(() => useGridViews.getState().setView("t1", { filters: [{ column: "id", op: "in", values }] }));
+  const [mark] = [...document.querySelectorAll<HTMLElement>("[data-tooltip]")].filter((e) =>
+    e.dataset.tooltip?.startsWith(strings.workspace.tabFiltered("")),
+  );
+  const shown = mark.dataset.tooltip!.slice(strings.workspace.tabFiltered("").length);
+  expect(shown).toHaveLength(FILTER_HINT_MAX);
+  expect(shown.endsWith("…")).toBe(true);
+  expect(mark).toHaveAccessibleName(strings.workspace.tabFiltered(shown));
 });
