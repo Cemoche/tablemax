@@ -16,8 +16,12 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   `dml.rs`: row changes from the grid (`RowChange` → UPDATE/INSERT/DELETE, display-only
   preview, full cell value statements); `Session::apply` runs them in one transaction.
   `Session::stream_rows` (file exports): every row of one statement, values whole (bytes
-  too), sent in `RowBatch`es of `STREAM_BATCH_ROWS` through a bounded channel; cancellable,
-  and a reader that goes away stops the read on the server.
+  too), sent in `RowBatch`es of `STREAM_BATCH_ROWS` through a bounded channel; reads only,
+  cancellable, and a reader that goes away stops the read on the server.
+  `accounts/`: users, roles and privileges, read only (`list_accounts`, `account_detail`
+  dispatch by dialect to `postgres.rs` / `mysql.rs`; every statement in the file's
+  `ALL_SQL`, tested to be a read that never names a password or hash column nor reads
+  `*`: `accounts::secrets_in`, `safety::star_outside_count`).
 - `ssh/` — tunnels with russh (`tunnel.rs`), `~/.ssh/config` aliases (`config.rs`),
   host key checks (`known_hosts.rs`).
 - `import/` — connection import from other tools' exports (`tableplus.rs`, `rncryptor.rs`);
@@ -37,6 +41,12 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
 - `manager.rs` — `SessionManager`: open workspaces, dedicated SQL sessions, batches,
   cancellation, secret resolution.
 - `store.rs` — `ConnectionStore`: local SQLite `app.db` (connections without secrets).
+  Migrations are appended to `MIGRATIONS` (never edited or reordered) and stay additive;
+  a `user_version` higher than the build knows is left alone.
+- `boards.rs` — metrics boards: wire types, shared limits (`src/lib/board-limits.json`),
+  validation of a whole board (every widget query one read in the connection's dialect,
+  bounds, overlaps) and storage in `app.db` (`boards`, names unique per connection,
+  optimistic saves on `updatedAt`, deleted with the connection).
 - `safety.rs` — safe mode: statement classification (read / write, strict and fail-safe),
   effective mode per connection (prod defaults to confirm writes), which statements of a
   batch need a confirmation. `safety/side_effects.rs`: the built-in functions that make a

@@ -16,7 +16,9 @@ type Props = Omit<
 
 /**
  * The app's only password field (#372): DB passwords, SSH passwords, key passphrases, the
- * TablePlus export password, a pasted URL. React copies a controlled input's value into its
+ * TablePlus export password, a pasted URL, and the connection form's Host (shown as text: a
+ * URL or `user:password@host` typed there is refused, and must not reach the markup while
+ * it is on screen). React copies a controlled input's value into its
  * `value` attribute, so the secret would sit in the markup (innerHTML, the inspector): this
  * input is uncontrolled, and the parent's value reaches only the DOM property, set here when
  * it differs (emptied after Save, a new SSH authentication; pre-filled by a URL import).
