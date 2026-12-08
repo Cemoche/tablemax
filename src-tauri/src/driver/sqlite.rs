@@ -17,6 +17,7 @@ use async_trait::async_trait;
 use rusqlite::types::{ToSqlOutput, ValueRef};
 use rusqlite::{Connection, InterruptHandle, OpenFlags, OptionalExtension, ToSql};
 
+use super::cancel::StatementCancel;
 use super::catalog::{Catalog, CatalogColumn, DbRoutine, group_rows};
 use super::dml::{self, ApplyOutcome};
 use super::meta::{
@@ -135,6 +136,33 @@ impl SqliteSession {
         })
         .await
         .map_err(|e| AppError::new(ErrorKind::Io, e.to_string()))?
+    }
+}
+
+/// Columns of one catalog object, in definition order. A problem of the object itself (a
+/// view whose base table was dropped, a virtual table whose module is not loaded, a
+/// column name that is not UTF-8) lists it without columns instead of failing the whole
+/// catalog; a database error other than SQLITE_ERROR (cancelled, busy, I/O, corrupt, out
+/// of memory) fails the catalog, so a partial one is never cached as complete.
+fn object_columns(c: &Connection, schema: &str, name: &str) -> AppResult<Vec<CatalogColumn>> {
+    let read = || -> rusqlite::Result<Vec<CatalogColumn>> {
+        let mut st = c.prepare("SELECT name, type FROM pragma_table_info(?1, ?2) ORDER BY cid")?;
+        st.query_map([name, schema], |r| {
+            Ok(CatalogColumn {
+                name: r.get(0)?,
+                type_name: r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+            })
+        })?
+        .collect()
+    };
+    match read() {
+        Ok(cols) => Ok(cols),
+        Err(rusqlite::Error::SqliteFailure(f, msg))
+            if f.extended_code & 0xff != rusqlite::ffi::SQLITE_ERROR =>
+        {
+            Err(map_err(rusqlite::Error::SqliteFailure(f, msg)))
+        }
+        Err(_) => Ok(Vec::new()),
     }
 }
 
@@ -582,8 +610,7 @@ impl SessionBase for SqliteSession {
 
     async fn catalog(&self, schema: Option<&str>) -> AppResult<Catalog> {
         let schema = schema.unwrap_or("main").to_string();
-        // One blocking call. Columns are read per object so that a broken view (its base
-        // table dropped) is listed without columns instead of failing the whole catalog.
+        // One blocking call; columns are read per object (see `object_columns`).
         self.with_conn(move |c| {
             let sql = format!(
                 "SELECT name, type FROM {}.sqlite_schema \
@@ -597,34 +624,21 @@ impl SessionBase for SqliteSession {
                 .map_err(map_err)?
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(map_err)?;
-            let columns_of = |name: &str| -> rusqlite::Result<Vec<CatalogColumn>> {
-                let mut st =
-                    c.prepare("SELECT name, type FROM pragma_table_info(?1, ?2) ORDER BY cid")?;
-                st.query_map([name, schema.as_str()], |r| {
-                    Ok(CatalogColumn {
-                        name: r.get(0)?,
-                        type_name: r.get::<_, Option<String>>(1)?.unwrap_or_default(),
-                    })
-                })?
-                .collect()
-            };
-            Ok(group_rows(
-                Some(schema.clone()),
-                objects.into_iter().flat_map(|(name, ty)| {
-                    let kind = if ty == "view" {
-                        ObjectKind::View
-                    } else {
-                        ObjectKind::Table
-                    };
-                    match columns_of(&name) {
-                        Ok(cols) if !cols.is_empty() => cols
-                            .into_iter()
-                            .map(|col| (name.clone(), kind, Some(col)))
-                            .collect::<Vec<_>>(),
-                        _ => vec![(name, kind, None)],
-                    }
-                }),
-            ))
+            let mut rows = Vec::new();
+            for (name, ty) in objects {
+                let kind = if ty == "view" {
+                    ObjectKind::View
+                } else {
+                    ObjectKind::Table
+                };
+                let cols = object_columns(c, &schema, &name)?;
+                if cols.is_empty() {
+                    rows.push((name, kind, None));
+                } else {
+                    rows.extend(cols.into_iter().map(|col| (name.clone(), kind, Some(col))));
+                }
+            }
+            Ok(group_rows(Some(schema.clone()), rows))
         })
         .await
     }
@@ -646,6 +660,30 @@ impl Session for SqliteSession {
 
     async fn query_full(&self, stmt: &Statement) -> AppResult<ResultSet> {
         self.query_with(stmt, true).await
+    }
+
+    /// Armed under the connection's mutex: an interrupt with no statement running is a
+    /// no-op, so it can only stop this one.
+    async fn query_cancellable(
+        &self,
+        stmt: &Statement,
+        cancel: &StatementCancel,
+    ) -> AppResult<ResultSet> {
+        let stmt = stmt.clone();
+        let (cancel, canceller) = (cancel.clone(), self.canceller());
+        self.with_conn(move |c| {
+            cancel.arm(canceller)?;
+            let out = c.prepare(&stmt.sql).map_err(map_err).and_then(|mut prepared| {
+                read_rows(
+                    &mut prepared,
+                    rusqlite::params_from_iter(stmt.params.iter()),
+                    false,
+                )
+            });
+            cancel.disarm_blocking();
+            out
+        })
+        .await
     }
 
     async fn apply(&self, stmts: &[Statement], expect_one: &[bool]) -> AppResult<ApplyOutcome> {
@@ -720,5 +758,149 @@ impl Session for SqliteSession {
 
     async fn list_routines(&self, _schema: Option<&str>) -> AppResult<Vec<DbRoutine>> {
         Ok(Vec::new())
+    }
+
+    async fn stream_rows(&self, stmt: &Statement, out: super::RowSender) -> AppResult<u64> {
+        self.stream_with(stmt, out).await
+    }
+}
+
+/// `Session::stream_rows`: reads only (the safe-mode classifier, then SQLite's own
+/// `sqlite3_stmt_readonly` and a result with columns, all before the first step). One
+/// `with_conn` call (the connection stays locked for the whole stream) steps the statement and hands each full batch to the reader with
+/// `blocking_send`, which waits while the channel is full. The interrupt handle stops a
+/// running stream (the next step fails); a reader that goes away stops it at the next
+/// batch, and dropping the statement resets it.
+mod stream {
+    use rusqlite::Connection;
+    use rusqlite::types::ValueRef;
+
+    use super::{SqliteSession, cell, map_err};
+    use crate::driver::query::Statement;
+    use crate::driver::{
+        ColumnMeta, Dialect, RowBatch, RowBuffer, RowSender, not_a_read, refuse_unless_read,
+        stream_cancelled,
+    };
+    use crate::error::{AppError, AppResult, ErrorKind};
+    use crate::value::{CellValue, bytes_whole};
+
+    /// A value for a file: text whole and every byte of a blob.
+    fn whole_cell(v: ValueRef<'_>) -> CellValue {
+        match v {
+            ValueRef::Blob(b) => bytes_whole(b),
+            v => cell(v, true),
+        }
+    }
+
+    fn stream_on(c: &Connection, stmt: &Statement, out: &RowSender) -> AppResult<u64> {
+        // rusqlite refuses anything after the first statement before running it.
+        let mut prepared = c.prepare(&stmt.sql).map_err(|e| match e {
+            rusqlite::Error::MultipleStatement => {
+                AppError::new(ErrorKind::Invalid, "execute accepts exactly one statement")
+            }
+            e => map_err(e),
+        })?;
+        // Reads only: SQLite's own verdict on the prepared statement, and rows to send.
+        if !prepared.readonly() || prepared.column_count() == 0 {
+            return Err(not_a_read());
+        }
+        let columns: Vec<ColumnMeta> = prepared
+            .columns()
+            .iter()
+            .map(|c| ColumnMeta {
+                name: c.name().to_string(),
+                type_name: c.decl_type().unwrap_or("").to_string(),
+            })
+            .collect();
+        let n = columns.len();
+        let send = |batch: RowBatch| out.blocking_send(batch).map_err(|_| stream_cancelled());
+        send(RowBatch::Columns(columns))?;
+        let mut buf = RowBuffer::default();
+        let mut rows = prepared
+            .query(rusqlite::params_from_iter(stmt.params.iter()))
+            .map_err(map_err)?;
+        while let Some(row) = rows.next().map_err(map_err)? {
+            let mut cells = Vec::with_capacity(n);
+            for i in 0..n {
+                cells.push(whole_cell(row.get_ref(i).map_err(map_err)?));
+            }
+            if let Some(batch) = buf.push(cells) {
+                send(batch)?;
+            }
+        }
+        if let Some(batch) = buf.rest() {
+            send(batch)?;
+        }
+        Ok(buf.count())
+    }
+
+    impl SqliteSession {
+        pub(super) async fn stream_with(&self, stmt: &Statement, out: RowSender) -> AppResult<u64> {
+            refuse_unless_read(Dialect::Sqlite, &stmt.sql)?;
+            let stmt = stmt.clone();
+            self.with_conn(move |c| stream_on(c, &stmt, &out)).await
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn names(cols: Vec<CatalogColumn>) -> Vec<String> {
+        cols.into_iter().map(|c| c.name).collect()
+    }
+
+    #[test]
+    fn object_columns_fails_only_on_a_database_error() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "CREATE TABLE a (id INTEGER, v TEXT);
+             CREATE VIEW dangling AS SELECT id FROM a;
+             DROP TABLE a;
+             CREATE TABLE b (k INTEGER, j TEXT);",
+        )
+        .unwrap();
+        assert_eq!(names(object_columns(&c, "main", "b").unwrap()), ["k", "j"]);
+        // A view whose base table is gone: listed without columns.
+        assert!(object_columns(&c, "main", "dangling").unwrap().is_empty());
+        // An interrupt (a cancel) is not swallowed: while a statement runs, the next
+        // one is interrupted too.
+        let mut running = c.prepare("SELECT 1 UNION ALL SELECT 2").unwrap();
+        let mut rows = running.query([]).unwrap();
+        rows.next().unwrap();
+        c.get_interrupt_handle().interrupt();
+        let e = object_columns(&c, "main", "b").unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Cancelled, "{}", e.message);
+    }
+
+    /// A column name that is not valid UTF-8 (a file written by another tool) lists its
+    /// table without columns: the other objects keep theirs.
+    #[tokio::test]
+    async fn a_column_name_that_is_not_utf8_lists_its_table_without_columns() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.db");
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(
+                "CREATE TABLE bad (x INTEGER);
+                 CREATE TABLE good (k INTEGER);
+                 PRAGMA writable_schema = ON;
+                 UPDATE sqlite_schema
+                    SET sql = 'CREATE TABLE bad (\"' || CAST(X'FF' AS TEXT) || '\" INTEGER)'
+                  WHERE name = 'bad';",
+            )
+            .unwrap();
+        }
+        let c = Connection::open(&path).unwrap();
+        assert!(object_columns(&c, "main", "bad").unwrap().is_empty());
+        let s = connect_sqlite(&path).await.unwrap();
+        let cat = s.catalog(None).await.unwrap();
+        let got: Vec<(&str, usize)> = cat
+            .tables
+            .iter()
+            .map(|t| (t.name.as_str(), t.columns.len()))
+            .collect();
+        assert_eq!(got, [("bad", 0), ("good", 1)]);
     }
 }

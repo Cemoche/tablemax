@@ -1,8 +1,19 @@
 import { create } from "zustand";
 import * as ipc from "../lib/ipc";
 import { toAppError } from "../lib/errors";
+import { MAX_NAME_CHARS } from "../features/boards/limits";
 import { strings } from "../lib/strings";
-import type { Capabilities, ConnectionConfig, Dialect, EnvTag, ObjectRef, SafeMode, WorkspaceInfo } from "../lib/types";
+import type {
+  Capabilities,
+  ConnectionConfig,
+  Dialect,
+  DriverKind,
+  EnvTag,
+  ObjectRef,
+  SafeMode,
+  WorkspaceInfo,
+} from "../lib/types";
+import { useBoardRuns } from "./boardRuns";
 import { useChrome } from "./chrome";
 import { useConnections } from "./connections";
 import { type GridView, type TrailEntry, useGridViews } from "./gridViews";
@@ -44,6 +55,18 @@ export type Tab =
        * database; the tab bar shows it when it differs from the workspace's.
        */
       database?: string | null;
+      /** The tab's pane in a split workspace: absent = the first pane (see `SplitLayout`). */
+      pane?: 1;
+    }
+  | {
+      /** Never reused: the tab's runs and its read-only session (`boardRuns`) go by this id. */
+      id: string;
+      /** The workspace's Metrics Board tab (one per workspace, `openBoardTab`). */
+      kind: "board";
+      /** The name of the board shown; `strings.boards.tabTitle` until one is. */
+      title: string;
+      /** The board shown, saved with the session (null: none yet, or none left). */
+      boardId: string | null;
       /** The tab's pane in a split workspace: absent = the first pane (see `SplitLayout`). */
       pane?: 1;
     };
@@ -108,8 +131,13 @@ export interface Workspace {
   /** Tag and safe mode the workspace was opened with (the saved connection may change since). */
   envTag: EnvTag;
   safeMode?: SafeMode | null;
-  /** Null for a connection without SQL (documents); decide with `capabilitiesOf`, not this. */
+  /** Null for a connection without SQL (documents, keys); decide with `capabilitiesOf`, not this. */
   dialect: Dialect | null;
+  /**
+   * The driver of its connection, set when it opens or is restored. Absent on workspaces
+   * built before it existed: `capabilitiesOf` then falls back on the dialect.
+   */
+  kind?: DriverKind;
   /**
    * What the connection offers (WorkspaceInfo.capabilities). Absent until the first
    * connect (a restored workspace): read it through `capabilitiesOf`.
@@ -186,6 +214,17 @@ interface WorkspacesState {
   ) => void;
   /** In the focused pane; `sql` is the initial content of the new tab (default empty). */
   openQueryTab: (wsId: string, sql?: string) => void;
+  /**
+   * Shows the workspace's Metrics Board tab (one per workspace: one board session at a time),
+   * wherever it is, else opens it in the focused pane. Nothing on a connection without
+   * metrics boards (`canOpenBoards`).
+   */
+  openBoardTab: (wsId: string) => void;
+  /**
+   * The board a board tab shows, and its name as the tab's title (cut to `MAX_NAME_CHARS`;
+   * `strings.boards.tabTitle` for none). No-op for another tab.
+   */
+  setBoardTabBoard: (wsId: string, tabId: string, boardId: string | null, title: string) => void;
   /** The query tab opened by the user that must take the focus once its editor mounts (#39). */
   focusTabId: string | null;
   clearFocusTab: () => void;
@@ -202,7 +241,8 @@ interface WorkspacesState {
   /**
    * Closes a tab. A table tab with pending changes is not closed: `closeRequest` asks the
    * user first (confirmClose / cancelClose). A tab whose commit is running is not closed.
-   * Its pane activates its most recently used tab; a pane left empty ends the split.
+   * Its pane activates its most recently used tab; a pane left empty ends the split. A
+   * board tab's runs end with it (`useBoardRuns.drop`: its query is cancelled, its session closed).
    */
   closeTab: (wsId: string, tabId: string) => void;
   /**
@@ -223,7 +263,10 @@ interface WorkspacesState {
    * closes none.
    */
   closeOtherTabs: (wsId: string, keepTabId: string) => void;
-  /** Renames a tab to `title` trimmed; false (and nothing changes) when that is empty. */
+  /**
+   * Renames a tab to `title` trimmed; false (and nothing changes) when that is empty, or for
+   * a board tab (named after its board, which is renamed in the board list).
+   */
   renameTab: (wsId: string, tabId: string, title: string) => boolean;
   /**
    * One step back (-1) or forward (1) in the workspace's history (one for both panes: a step
@@ -319,6 +362,8 @@ const switching = new Set<string>();
  * the comment lines, so those tasks merge without conflicts.
  */
 export const STRUCTURE_EDITING: Record<Dialect, boolean> = {
+  // SQL Server (plan 2026-12-08 SQL Server step 1): its structure is read-only.
+  sqlServer: false,
   // Task 8
   postgres: false,
   // Task 9
@@ -327,25 +372,35 @@ export const STRUCTURE_EDITING: Record<Dialect, boolean> = {
   sqlite: false,
 };
 
+/** Dialects whose connection moves to another database of the server (the others use the schema). */
+const SWITCHES_DATABASE: Record<Dialect, boolean> = { postgres: true, mySql: false, sqlite: false, sqlServer: true };
+
 /** The capabilities of a SQL connection of `dialect` (mirror of `driver::capabilities`). */
 export function sqlCapabilities(dialect: Dialect): Capabilities {
   return {
+    keyValue: false,
     sqlEditor: true,
     gridEditing: true,
     routines: true,
     ddl: true,
     foreignKeys: true,
     documents: false,
-    databaseSwitch: dialect === "postgres",
+    databaseSwitch: SWITCHES_DATABASE[dialect],
     // A SQLite file has no network traffic.
     throughput: dialect !== "sqlite",
     structureEditing: STRUCTURE_EDITING[dialect],
     boards: false,
+    // Only the backend knows the experimental flag: off until the connection reports it.
+    diagrams: false,
+    // Off until the Users and Privileges dialog is complete (user management étape 1).
+    users: false,
+    processes: false,
   };
 }
 
 /** The capabilities of a document connection (mirror of `driver::capabilities(MongoDb)`). */
 export const documentCapabilities: Capabilities = {
+  keyValue: false,
   sqlEditor: false,
   gridEditing: false,
   routines: false,
@@ -356,15 +411,52 @@ export const documentCapabilities: Capabilities = {
   throughput: false,
   structureEditing: false,
   boards: false,
+  diagrams: false,
+  users: false,
+  processes: false,
+};
+
+/** The capabilities of a key-value connection (mirror of `driver::capabilities(Redis)`). */
+export const keyValueCapabilities: Capabilities = {
+  keyValue: true,
+  sqlEditor: false,
+  gridEditing: false,
+  routines: false,
+  ddl: false,
+  foreignKeys: false,
+  documents: false,
+  databaseSwitch: false,
+  throughput: true,
+  structureEditing: false,
+  boards: false,
+  diagrams: false,
+  users: false,
+  processes: false,
 };
 
 /**
  * What the interface may offer on `w`: what its connection reported, else (before its
- * first connect) the SQL capabilities of its dialect, or the document capabilities
- * when it has none (MongoDB).
+ * first connect) the SQL capabilities of its dialect, the key-value capabilities for a
+ * Redis connection, or the document capabilities (MongoDB, and a workspace without a
+ * dialect nor a known driver).
  */
-export function capabilitiesOf(w: Pick<Workspace, "capabilities" | "dialect">): Capabilities {
-  return w.capabilities ?? (w.dialect ? sqlCapabilities(w.dialect) : documentCapabilities);
+export function capabilitiesOf(w: Pick<Workspace, "capabilities" | "dialect" | "kind">): Capabilities {
+  if (w.capabilities) return w.capabilities;
+  if (w.dialect) return sqlCapabilities(w.dialect);
+  return w.kind === "redis" ? keyValueCapabilities : documentCapabilities;
+}
+
+/** Whether the workspace opens query tabs: a SQL editor, or a command console (keys). */
+export function canOpenQueryTab(c: Capabilities): boolean {
+  return c.sqlEditor || c.keyValue;
+}
+
+/**
+ * Whether the workspace shows metrics boards: the capability, on a SQL connection only (a
+ * widget is one SQL read; the backend refuses the others whatever the flag says).
+ */
+export function canOpenBoards(c: Capabilities): boolean {
+  return c.boards && c.sqlEditor;
 }
 
 /**
@@ -389,9 +481,20 @@ export function defaultSchema(
       return pick(database) ?? schemas[0] ?? null;
     case "sqlite":
       return pick("main") ?? schemas[0] ?? null;
+    case "sqlServer":
+      return pick("dbo") ?? schemas[0] ?? null;
     default:
       return schemas[0] ?? null;
   }
+}
+
+/**
+ * The schema a key-value workspace opens on: the logical database of its connection
+ * (`WorkspaceInfo.database`, "db<n>"), else db0.
+ */
+export function defaultKeyValueSchema(schemas: string[], database: string | null): string | null {
+  const pick = (name: string | null) => (name && schemas.includes(name) ? name : null);
+  return pick(database) ?? pick("db0") ?? schemas[0] ?? null;
 }
 
 const touch = (mru: string[], id: string) => [id, ...mru.filter((x) => x !== id)];
@@ -513,13 +616,17 @@ function mergePanes(w: Workspace): Workspace {
 
 /**
  * Restores the split invariants (see `SplitLayout`) on a workspace from elsewhere (the
- * session, tests): a split that makes no sense is dropped, its ratio clamped; a pane
- * without tabs ends it; `pane: 1` without a split is dropped; active tabs outside their
- * pane are taken from the pane's mru; extra preview tabs of a pane are pinned. A
- * consistent workspace comes back unchanged (the same object).
+ * session, tests): a `pane` other than exactly 1 is dropped (the tab is in pane 0); a split
+ * that makes no sense is dropped, its ratio clamped; a pane without tabs ends it; `pane: 1`
+ * without a split is dropped; active tabs outside their pane are taken from the pane's mru;
+ * extra preview tabs of a pane are pinned. A consistent workspace comes back unchanged (the
+ * same object), so normalizing twice changes nothing more.
  */
 export function normalizeSplit(w0: Workspace): Workspace {
   let w = w0;
+  if (w.tabs.some((t) => t.pane !== undefined && t.pane !== 1)) {
+    w = { ...w, tabs: w.tabs.map((t) => (t.pane === 1 ? t : unpane(t))) };
+  }
   const s = w.split;
   if (s) {
     const valid = (s.direction === "right" || s.direction === "down") && (s.focused === 0 || s.focused === 1);
@@ -742,12 +849,15 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
       envTag: cfg.envTag,
       safeMode: cfg.safeMode ?? null,
       dialect: info.dialect,
+      kind: cfg.kind,
       capabilities: info.capabilities,
       status: "connected",
       serverVersion: info.serverVersion,
       database: info.database,
       schemas,
-      currentSchema: defaultSchema(info.dialect, schemas, cfg.database),
+      currentSchema: capabilitiesOf({ capabilities: info.capabilities, dialect: info.dialect, kind: cfg.kind }).keyValue
+        ? defaultKeyValueSchema(schemas, info.database)
+        : defaultSchema(info.dialect, schemas, cfg.database),
       tabs: [],
       activeTabId: null,
       mru: [],
@@ -768,6 +878,8 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
       useChrome.getState().forget(t.id);
       useQueryRuns.getState().drop(t.id);
       usePendingChanges.getState().drop(t.id);
+      // A board tab: its query in flight is cancelled and its runner ends (boardRuns).
+      useBoardRuns.getState().drop(t.id);
     }
     set((s) => {
       const idx = s.workspaces.findIndex((w) => w.id === id);
@@ -796,6 +908,8 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
     useQueryRuns.getState().drop(tabId);
     usePendingChanges.getState().drop(tabId);
     useChrome.getState().forget(tabId);
+    // A board tab: the only thing that ends its runner and closes its session (boardRuns).
+    useBoardRuns.getState().drop(tabId);
     update(wsId, (w) => withoutTab(w, tabId));
   };
 
@@ -859,6 +973,7 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
               ...w,
               id: newId,
               dialect,
+              kind: cfg.kind,
               capabilities,
               status: "connected",
               serverVersion: info.serverVersion,
@@ -867,7 +982,9 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
               currentSchema:
                 w.currentSchema !== null && schemas.includes(w.currentSchema)
                   ? w.currentSchema
-                  : defaultSchema(dialect, schemas, cfg.database),
+                  : capabilitiesOf({ capabilities, dialect, kind: cfg.kind }).keyValue
+                    ? defaultKeyValueSchema(schemas, database)
+                    : defaultSchema(dialect, schemas, cfg.database),
               ...(unavailable !== null && {
                 notice: strings.session.databaseFallback(unavailable, database),
               }),
@@ -1038,6 +1155,34 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
       if (get().workspaces.some((w) => w.tabs.some((t) => t.id === tabId))) set({ focusTabId: tabId });
     },
 
+    openBoardTab: (wsId) => {
+      const w = get().workspaces.find((x) => x.id === wsId);
+      if (!w || !canOpenBoards(capabilitiesOf(w))) return;
+      update(wsId, (x) => {
+        const existing = x.tabs.find((t) => t.kind === "board");
+        if (existing) return show(x, existing.id);
+        // A new id each time: the runs of a closed board tab are never another tab's.
+        const tab: Tab = {
+          id: crypto.randomUUID(),
+          kind: "board",
+          title: strings.boards.tabTitle,
+          boardId: null,
+          ...inPane(focusedPane(x)),
+        };
+        return normalizeSplit(visit({ ...x, tabs: [...x.tabs, tab] }, tab.id));
+      });
+      get().requestConnect(wsId);
+    },
+
+    setBoardTabBoard: (wsId, tabId, boardId, title) => {
+      const name = [...title.trim()].slice(0, MAX_NAME_CHARS).join("") || strings.boards.tabTitle;
+      update(wsId, (w) => {
+        const t = w.tabs.find((x) => x.id === tabId);
+        if (t?.kind !== "board" || (t.boardId === boardId && t.title === name)) return w;
+        return { ...w, tabs: w.tabs.map((x) => (x === t ? { ...t, boardId, title: name } : x)) };
+      });
+    },
+
     focusTabId: null,
     clearFocusTab: () => set({ focusTabId: null }),
 
@@ -1086,7 +1231,8 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
     renameTab: (wsId, tabId, title) => {
       const name = title.trim();
       const ws = get().workspaces.find((w) => w.id === wsId);
-      if (!name || !ws?.tabs.some((t) => t.id === tabId)) return false;
+      const tab = ws?.tabs.find((t) => t.id === tabId);
+      if (!name || !tab || tab.kind === "board") return false;
       update(wsId, (w) => ({
         ...w,
         tabs: w.tabs.map((t) =>
@@ -1277,5 +1423,21 @@ usePendingChanges.subscribe((state, prev) => {
         useWorkspaces.getState().pinTab(w.id, tabId);
       }
     }
+  }
+});
+
+// A board tab's runs end with the tab, on every path. The store's own closes drop them
+// themselves (`doCloseTab`, `doCloseWorkspace`); this is for any other way a tab that was in
+// the store leaves it: its session and its runner must never outlive it. A tab that only
+// changes pane, or whose workspace connects under a new id, keeps its id and so its runs.
+useWorkspaces.subscribe((state, prev) => {
+  if (state.workspaces === prev.workspaces) return;
+  const running = Object.keys(useBoardRuns.getState().tabs);
+  if (running.length === 0) return;
+  const ids = (list: Workspace[]) => new Set(list.flatMap((w) => w.tabs.map((t) => t.id)));
+  const before = ids(prev.workspaces);
+  const now = ids(state.workspaces);
+  for (const tabId of running) {
+    if (before.has(tabId) && !now.has(tabId)) useBoardRuns.getState().drop(tabId);
   }
 });

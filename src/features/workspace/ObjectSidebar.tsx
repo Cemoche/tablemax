@@ -1,19 +1,9 @@
 import { ChevronDown, ChevronRight } from "lucide-react";
-import {
-  type KeyboardEvent,
-  type RefObject,
-  type UIEvent,
-  useEffect,
-  useImperativeHandle,
-  useLayoutEffect,
-  useMemo,
-  useRef,
-  useState,
-} from "react";
+import { type KeyboardEvent, type RefObject, useEffect, useMemo, useRef, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { toAppError } from "../../lib/errors";
 import * as ipc from "../../lib/ipc";
-import { qualifiedName } from "../../lib/sqlIdent";
+import { firstRowsSql } from "../../lib/sqlIdent";
 import { strings } from "../../lib/strings";
 import { tipIfCut } from "../../lib/tooltip";
 import type { ColumnInfo, DbObject, DbRoutine } from "../../lib/types";
@@ -26,6 +16,9 @@ import { ContextMenu, type MenuAnchor, type MenuItem, restoreFocusOnClose } from
 import { ObjectIcon } from "../sidebar/ObjectIcon";
 import { SidebarSearch, nameMatches } from "../sidebar/SidebarSearch";
 import { copyText } from "../sidebar/sqlActions";
+import { type TreeApi, treeRowHeight, useVirtualTree } from "../sidebar/virtualTree";
+
+export { type TreeApi, treeRowHeight };
 
 const S = strings.sidebar;
 
@@ -47,16 +40,8 @@ type Row =
   /** Its columns are loading, or failed to load. */
   | { type: "columnsStatus"; parent: string; label: string; failed: boolean };
 
-/** Rows kept rendered above and below the visible ones. */
-const OVERSCAN = 12;
-/** Before the tree is measured (and in tests, where nothing is laid out). */
-const FALLBACK_VIEWPORT = 800;
-
 /** How long the tables wait for the functions shown above them (#154). */
 export const FUNCTIONS_GRACE_MS = 250;
-
-/** Spec §5.2: 24 px rows at the default 13 px; taller only for big data fonts. */
-export const treeRowHeight = (fontSize: number) => Math.max(24, Math.ceil(fontSize * 1.6));
 
 const entryName = (e: Entry) => (e.type === "object" ? e.object.name : e.routine.name);
 const entryKey = (e: Entry) =>
@@ -349,10 +334,7 @@ export function ObjectSidebar({ workspace }: { workspace: Workspace }) {
               label: S.menu.selectTop,
               ariaLabel: S.menu.copySelectTop,
               indent: true,
-              run: () =>
-                void copyText(
-                  `SELECT * FROM ${qualifiedName(sqlDialect(workspace), o.schema, o.name)} LIMIT 100;`,
-                ).catch(fail),
+              run: () => void copyText(firstRowsSql(sqlDialect(workspace), o.schema, o.name, 100)).catch(fail),
             },
           ]
         : []),
@@ -431,15 +413,6 @@ export function ObjectSidebar({ workspace }: { workspace: Workspace }) {
   );
 }
 
-/** What the Items tab asks of its tree. */
-export interface TreeApi {
-  /**
-   * Focuses the row with key `key` (an `entryKey`), else row `fallback` (clamped), scrolled
-   * into view (rendered first if needed).
-   */
-  focusKey: (key: string, fallback: number) => void;
-}
-
 interface TreeProps {
   apiRef: RefObject<TreeApi | null>;
   rows: Row[];
@@ -511,90 +484,15 @@ const isChild = (r: Row | undefined) => r?.type === "column" || r?.type === "col
  * (collapse, or back to the section), Enter (open), Space (preview), Shift+F10 (menu).
  */
 function Tree({ apiRef, rows, rowHeight, fontSize, selectedKey, onToggle, onToggleObject, onSelect, onMenu }: TreeProps) {
-  const scroller = useRef<HTMLDivElement>(null);
-  const [scrollTop, setScrollTop] = useState(0);
-  const [viewport, setViewport] = useState(FALLBACK_VIEWPORT);
-  /**
-   * The row that last had the focus (the Tab stop), by key so a search, a collapse or a
-   * refresh keeps it on the same row; its index then, for when the key is gone.
-   */
-  const [focused, setFocused] = useState<{ key: string; index: number } | null>(null);
-  /** A row to focus once it is rendered (keys past the rendered ones). */
-  const pendingFocus = useRef<number | null>(null);
   const meta = useMemo(() => rowMeta(rows), [rows]);
-
-  useLayoutEffect(() => {
-    const el = scroller.current;
-    if (!el) return;
-    const measure = () => setViewport(el.clientHeight || FALLBACK_VIEWPORT);
-    measure();
-    const ro = new ResizeObserver(measure);
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, []);
-
-  const indexOfKey = (key: string) => rows.findIndex((r) => rowKey(r) === key);
-  const clampRow = (n: number) => Math.max(0, Math.min(rows.length - 1, n));
-  const selectedIndex = selectedKey === null ? -1 : indexOfKey(selectedKey);
-  const focusedIndex = focused ? indexOfKey(focused.key) : -1;
-  const tabStop =
-    rows.length === 0
-      ? -1
-      : focusedIndex >= 0
-        ? focusedIndex
-        : focused
-          ? clampRow(focused.index)
-          : selectedIndex >= 0
-            ? selectedIndex
-            : 0;
-
-  const first = Math.max(0, Math.floor(scrollTop / rowHeight) - OVERSCAN);
-  const last = Math.min(rows.length, Math.ceil((scrollTop + viewport) / rowHeight) + OVERSCAN);
-  const indices: number[] = [];
-  // The Tab stop is always in the DOM, even scrolled away, so Tab can reach the tree.
-  if (tabStop >= 0 && tabStop < first) indices.push(tabStop);
-  for (let i = first; i < last; i++) indices.push(i);
-  if (tabStop >= last) indices.push(tabStop);
-
-  useEffect(() => {
-    const n = pendingFocus.current;
-    if (n === null) return;
-    const el = scroller.current?.querySelector<HTMLElement>(`[data-row-index="${n}"]`);
-    if (el) {
-      pendingFocus.current = null;
-      el.focus();
-    }
-  });
-
-  const focusRow = (wanted: number) => {
-    const el = scroller.current;
-    if (!el || rows.length === 0) return;
-    const n = clampRow(wanted);
-    setFocused({ key: rowKey(rows[n]), index: n });
-    const top = n * rowHeight;
-    if (top < el.scrollTop) el.scrollTop = top;
-    else if (top + rowHeight > el.scrollTop + viewport) el.scrollTop = top + rowHeight - viewport;
-    const target = el.querySelector<HTMLElement>(`[data-row-index="${n}"]`);
-    if (target) target.focus();
-    else {
-      pendingFocus.current = n;
-      setScrollTop(el.scrollTop);
-    }
-  };
-  const focusRef = useRef(focusRow);
-  focusRef.current = focusRow;
-  const keyIndexRef = useRef(indexOfKey);
-  keyIndexRef.current = indexOfKey;
-  useImperativeHandle(
+  const { scroller, indices, focusRow, moveFocus, rowProps, onScroll, height } = useVirtualTree({
     apiRef,
-    () => ({
-      focusKey: (key, fallback) => {
-        const n = keyIndexRef.current(key);
-        focusRef.current(n >= 0 ? n : fallback);
-      },
-    }),
-    [],
-  );
+    count: rows.length,
+    rowHeight,
+    keyAt: (index) => rowKey(rows[index]),
+    indexOfKey: (key) => rows.findIndex((r) => rowKey(r) === key),
+    selectedKey,
+  });
 
   const menuAt = (row: Entry, index: number, el: HTMLElement) => {
     const r = el.getBoundingClientRect();
@@ -607,19 +505,11 @@ function Tree({ apiRef, rows, rowHeight, fontSize, selectedKey, onToggle, onTogg
     const row = rows[at];
     if (!Number.isFinite(at) || !row) return;
     const m = meta[at];
+    if (moveFocus(e.key, at)) {
+      e.preventDefault();
+      return;
+    }
     switch (e.key) {
-      case "ArrowDown":
-        focusRow(at + 1);
-        break;
-      case "ArrowUp":
-        focusRow(at - 1);
-        break;
-      case "Home":
-        focusRow(0);
-        break;
-      case "End":
-        focusRow(rows.length - 1);
-        break;
       case "ArrowRight":
         if (row.type === "section") {
           if (!row.expanded) onToggle(row.key);
@@ -665,13 +555,10 @@ function Tree({ apiRef, rows, rowHeight, fontSize, selectedKey, onToggle, onTogg
     const m = meta[index];
     const common = {
       role: "treeitem",
-      "data-row-index": index,
       "aria-level": m.level,
       "aria-setsize": m.setSize,
       "aria-posinset": m.posInSet,
-      tabIndex: index === tabStop ? 0 : -1,
-      onFocus: () => setFocused({ key: rowKey(row), index }),
-      style: { top: index * rowHeight, height: rowHeight },
+      ...rowProps(index),
     } as const;
     if (row.type === "section") {
       const Chevron = row.expanded ? ChevronDown : ChevronRight;
@@ -773,12 +660,12 @@ function Tree({ apiRef, rows, rowHeight, fontSize, selectedKey, onToggle, onTogg
       role="tree"
       aria-label={S.treeLabel}
       data-tree=""
-      onScroll={(e: UIEvent<HTMLDivElement>) => setScrollTop(e.currentTarget.scrollTop)}
+      onScroll={onScroll}
       onKeyDown={onKeyDown}
       style={{ fontSize }}
       className="relative min-h-0 flex-1 overflow-y-auto pb-1 font-mono"
     >
-      <div style={{ height: rows.length * rowHeight }} className="relative">
+      <div style={{ height }} className="relative">
         {shown}
       </div>
     </div>

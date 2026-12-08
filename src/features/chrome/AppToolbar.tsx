@@ -17,10 +17,12 @@ import { runHasResults, useQueryRuns } from "../../stores/queryRuns";
 import { type Workspace, capabilitiesOf, useWorkspaces } from "../../stores/workspaces";
 import { focusActiveTab } from "../workspace/focusActiveTab";
 import { ConfirmDialog } from "../workspace/ConfirmDialog";
+import { tableLabel } from "../workspace/tabInfo";
 import { ConnectionPopover } from "./ConnectionPopover";
 import { SafeModeMenu } from "./SafeModeMenu";
 import { StatusPill } from "./StatusPill";
 import { ICON, iconButton, pillGroup } from "./toolbarStyles";
+import { TransferCenter } from "../transfer/TransferCenter";
 import { WindowControls } from "./WindowControls";
 import { toggleMaximize, useTrackMaximized } from "./windowState";
 
@@ -115,6 +117,8 @@ export function AppToolbar({ workspace, connectError = null, onEditConnection }:
           <span className="flex-1 text-center font-semibold text-text-2">{strings.appName}</span>
         </>
       )}
+      {/* Per application: also on the connections screen, while a transfer exists. */}
+      <TransferCenter />
       {ownBar && <WindowControls />}
     </header>
   );
@@ -178,11 +182,17 @@ function WorkspaceTools({
   // in a field: not there), Reload the table tab only, Reconnect a disconnected workspace.
   // Discard's shortcut asks first (one Shift away from Ctrl+Backspace, and no undo); its
   // button, a deliberate press, discards at once. Enter discards, Escape / Cancel keep.
-  const [discardAsk, setDiscardAsk] = useState<{ tabId: string; count: number; back: Element | null } | null>(
-    null,
-  );
+  const [discardAsk, setDiscardAsk] = useState<{
+    tabId: string;
+    count: number;
+    back: Element | null;
+    /** The table, named in the question (split view: two tables may have pending changes). */
+    name: string;
+  } | null>(null);
   const askDiscard = (back: Element | null) => {
-    if (table && count > 0 && !busy && !committing) setDiscardAsk({ tabId: table.id, count, back });
+    if (table && count > 0 && !busy && !committing) {
+      setDiscardAsk({ tabId: table.id, count, back, name: tableLabel(table.object) });
+    }
   };
   useAction("grid.discard", () => askDiscard(document.activeElement), {
     enabled: table !== null,
@@ -406,7 +416,7 @@ function WorkspaceTools({
         createPortal(
           <ConfirmDialog
             title={strings.grid.discardTitle}
-            message={strings.grid.discardConfirm(discardAsk.count)}
+            message={strings.grid.discardConfirm(discardAsk.count, discardAsk.name)}
             confirmLabel={strings.grid.discardOk}
             cancelLabel={strings.grid.discardCancel}
             initialFocus="confirm"

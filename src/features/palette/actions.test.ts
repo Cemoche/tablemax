@@ -1,4 +1,4 @@
-import { beforeEach, expect, test, vi } from "vitest";
+import { beforeEach, expect, onTestFinished, test, vi } from "vitest";
 import { isKeymapActionId } from "../../lib/keymap";
 import { formatShortcut } from "../../lib/platform";
 import { strings } from "../../lib/strings";
@@ -7,7 +7,7 @@ import { useChrome } from "../../stores/chrome";
 import { useGridViews } from "../../stores/gridViews";
 import { usePendingChanges } from "../../stores/pendingChanges";
 import type { Workspace } from "../../stores/workspaces";
-import { documentCapabilities, useWorkspaces } from "../../stores/workspaces";
+import { documentCapabilities, keyValueCapabilities, sqlCapabilities, useWorkspaces } from "../../stores/workspaces";
 import { registerEditorCommands } from "../editor/editorCommands";
 import { ACTIONS, type ActionCtx, visibleActions } from "./actions";
 
@@ -49,6 +49,7 @@ const titles = (c: ActionCtx) => visibleActions(c).map((a) => a.title);
 beforeEach(() => {
   vi.resetAllMocks();
   useWorkspaces.setState({ workspaces: [], activeWorkspaceId: null, sidebarVisible: true });
+  useChrome.setState({ processListHost: null });
 });
 
 test("an action whose when() is false is hidden", () => {
@@ -109,6 +110,28 @@ test("next and previous follow the MRU order like Ctrl+Tab", () => {
   expect(useWorkspaces.getState().workspaces[0].activeTabId).toBe("q2");
 });
 
+test("next and previous stay in the focused pane of a split workspace (#266)", () => {
+  const t = strings.palette.action;
+  const q3 = { id: "q3", kind: "query" as const, title: "Query 3", sql: "", sqlSessionId: null };
+  // q2 is the most recently used tab after q1, but it sits in the other pane.
+  const split = ws({
+    tabs: [...ws().tabs.map((x) => (x.id === "q2" ? { ...x, pane: 1 as const } : x)), q3],
+    mru: ["q1", "q2", "q3"],
+    split: { direction: "right", ratio: 0.5, focused: 0, otherActiveTabId: "q2" },
+  });
+  useWorkspaces.setState({ workspaces: [split], activeWorkspaceId: "w1" });
+  const c = ctx(split);
+  visibleActions(c).find((a) => a.id === "tab.next")?.run(c);
+  expect(useWorkspaces.getState().workspaces[0].activeTabId).toBe("q3");
+  expect(useWorkspaces.getState().workspaces[0].split?.focused).toBe(0);
+  visibleActions(c).find((a) => a.id === "tab.previous")?.run(c);
+  expect(useWorkspaces.getState().workspaces[0].activeTabId).toBe("q3");
+  // The focused pane's only tab has nothing to move to, whatever the other pane holds.
+  const lone = { ...split, activeTabId: "q2", split: { ...split.split!, focused: 1 as const, otherActiveTabId: "q1" } };
+  expect(titles(ctx(lone))).not.toContain(t.nextTab);
+  expect(titles(ctx(lone))).not.toContain(t.previousTab);
+});
+
 test("the palette actions with a shortcut are the keymap registry's actions of the same id", () => {
   expect(ACTIONS.filter((a) => isKeymapActionId(a.id)).map((a) => a.id)).toEqual([
     "query.new",
@@ -126,6 +149,12 @@ test("the palette actions with a shortcut are the keymap registry's actions of t
     "grid.discard",
     "grid.preview",
     "tab.reload",
+    "processes.open",
+    // #267: Split Pane Right and Close Split Pane are the two sides of the one toggle
+    // (never listed together), Focus Other Pane is Next pane.
+    "pane.split",
+    "pane.split",
+    "pane.focusNext",
   ]);
   expect(ACTIONS.some((a) => "shortcut" in a)).toBe(false);
 });
@@ -277,4 +306,211 @@ test("Discard, Preview and Reload tab are table tab entries of a connected works
   const off = ids(ctx(tableWs({ status: "disconnected" })));
   for (const id of ["grid.discard", "grid.preview", "tab.reload"]) expect(off).not.toContain(id);
   expect(ids(ctx(tableWs()))).toEqual(expect.arrayContaining(["grid.discard", "grid.preview", "tab.reload"]));
+});
+
+// ---- Process list entry point (process list plan, Task 5) ----
+
+/** A connection that lists its server's processes, and the same one without it. */
+const WITH_PROCESSES: Capabilities = { ...sqlCapabilities("postgres"), processes: true };
+const WITHOUT_PROCESSES: Capabilities = { ...sqlCapabilities("postgres"), processes: false };
+
+test("palette_shows_process_list_only_with_the_capability", () => {
+  const t = strings.palette.action;
+  const ids = (c: ActionCtx) => visibleActions(c).map((a) => a.id);
+  // The workspace's view is on screen and offers its Process List (WorkspaceView sets it).
+  useChrome.setState({ processListHost: "w1", processListRequest: 0 });
+  const on = ctx(ws({ capabilities: WITH_PROCESSES }));
+  expect(titles(on)).toContain(t.processList);
+  const action = visibleActions(on).find((a) => a.title === t.processList);
+  // The keymap action's id: the palette shows its shortcut.
+  expect(action?.id).toBe("processes.open");
+  expect(isKeymapActionId("processes.open")).toBe(true);
+  // It asks the workspace view for its dialog.
+  action?.run(on);
+  expect(useChrome.getState().processListRequest).toBe(1);
+
+  // Without the capability the action is not listed.
+  expect(ids(ctx(ws({ capabilities: WITHOUT_PROCESSES })))).not.toContain("processes.open");
+  expect(ids(ctx(ws({ dialect: "sqlite", capabilities: sqlCapabilities("sqlite") })))).not.toContain("processes.open");
+  expect(ids(ctx(ws({ dialect: null, capabilities: documentCapabilities })))).not.toContain("processes.open");
+  // Nor without a workspace (the connections screen).
+  expect(ids(ctx(null))).not.toContain("processes.open");
+});
+
+test("palette_hides_process_list_while_not_connected, and while the workspace's view is not on screen", () => {
+  const ids = (c: ActionCtx) => visibleActions(c).map((a) => a.id);
+  useChrome.setState({ processListHost: "w1" });
+  expect(ids(ctx(ws({ capabilities: WITH_PROCESSES })))).toContain("processes.open");
+  for (const status of ["disconnected", "connecting"] as const) {
+    expect(ids(ctx(ws({ capabilities: WITH_PROCESSES, status }))), status).not.toContain("processes.open");
+  }
+  // The connection list is shown over the active workspace: no view would answer the request.
+  useChrome.setState({ processListHost: null });
+  expect(ids(ctx(ws({ capabilities: WITH_PROCESSES })))).not.toContain("processes.open");
+  // Another workspace's view is the one on screen.
+  useChrome.setState({ processListHost: "w2" });
+  expect(ids(ctx(ws({ capabilities: WITH_PROCESSES })))).not.toContain("processes.open");
+});
+
+// ---- Split view (#267): the palette's pane entries. ----
+
+const P = strings.palette.action;
+const PANE_TITLES: string[] = [P.splitRight, P.splitDown, P.closeSplit, P.focusOtherPane, P.moveTabToOtherPane];
+const paneTitles = (c: ActionCtx) => titles(c).filter((x) => PANE_TITLES.includes(x));
+const q3 = { id: "q3", kind: "query" as const, title: "Query 3", sql: "", sqlSessionId: null };
+/** q1 (active) and q3 on the left, q2 on the right; the left pane focused. */
+const splitWs = (over: Partial<Workspace> = {}) =>
+  ws({
+    tabs: [ws().tabs[0], { ...ws().tabs[1], pane: 1 as const }, q3],
+    mru: ["q1", "q2", "q3"],
+    split: { direction: "right", ratio: 0.5, focused: 0, otherActiveTabId: "q2" },
+    ...over,
+  });
+/** Replaces the store's pane actions by spies for the test. */
+function spyPaneActions() {
+  const real = useWorkspaces.getState();
+  const spies = {
+    splitPane: vi.fn(),
+    closeSplit: vi.fn(),
+    toggleSplit: vi.fn(),
+    focusOtherPane: vi.fn(),
+    moveTabToOtherPane: vi.fn(),
+  };
+  onTestFinished(() =>
+    useWorkspaces.setState({
+      splitPane: real.splitPane,
+      closeSplit: real.closeSplit,
+      toggleSplit: real.toggleSplit,
+      focusOtherPane: real.focusOtherPane,
+      moveTabToOtherPane: real.moveTabToOtherPane,
+    }),
+  );
+  useWorkspaces.setState(spies);
+  return spies;
+}
+const runTitled = (c: ActionCtx, title: string) => {
+  const a = visibleActions(c).find((x) => x.title === title);
+  expect(a, title).toBeDefined();
+  a?.run(c);
+  return a;
+};
+
+test("palette_split_actions_follow_state: the entries listed follow the split, each calling its store action", () => {
+  expect([P.splitRight, P.splitDown, P.closeSplit, P.focusOtherPane, P.moveTabToOtherPane]).toEqual([
+    "Split Pane Right",
+    "Split Pane Down",
+    "Close Split Pane",
+    "Focus Other Pane",
+    "Move Tab to Other Pane",
+  ]);
+  const spies = spyPaneActions();
+  const calls = () => Object.fromEntries(Object.entries(spies).map(([k, f]) => [k, f.mock.calls]));
+  const none = { splitPane: [], closeSplit: [], toggleSplit: [], focusOtherPane: [], moveTabToOtherPane: [] };
+
+  // Without a split: Split Pane Right (the pane.split toggle, with its shortcut) and Split Pane Down.
+  const one = ctx(ws());
+  expect(paneTitles(one)).toEqual([P.splitRight, P.splitDown]);
+  expect(runTitled(one, P.splitRight)?.id).toBe("pane.split");
+  expect(calls()).toEqual({ ...none, splitPane: [["w1", "right"]] });
+  expect(isKeymapActionId(runTitled(one, P.splitDown)?.id ?? "")).toBe(false);
+  expect(calls()).toEqual({ ...none, splitPane: [["w1", "right"], ["w1", "down"]] });
+  for (const f of Object.values(spies)) f.mockClear();
+
+  // Split side by side: close, focus the other pane, move the active tab, stack the panes.
+  const side = ctx(splitWs());
+  expect(paneTitles(side)).toEqual([P.closeSplit, P.focusOtherPane, P.moveTabToOtherPane, P.splitDown]);
+  expect(runTitled(side, P.closeSplit)?.id).toBe("pane.split");
+  expect(runTitled(side, P.focusOtherPane)?.id).toBe("pane.focusNext");
+  expect(isKeymapActionId(runTitled(side, P.moveTabToOtherPane)?.id ?? "")).toBe(false);
+  runTitled(side, P.splitDown);
+  expect(calls()).toEqual({
+    ...none,
+    closeSplit: [["w1"]],
+    focusOtherPane: [["w1"]],
+    moveTabToOtherPane: [["w1", "q1"]],
+    splitPane: [["w1", "down"]],
+  });
+  for (const f of Object.values(spies)) f.mockClear();
+
+  // Stacked: the direction entry is Split Pane Right, and it is not the toggle (no Mod+Shift+D
+  // next to it: that key would close the split).
+  const stacked = ctx(splitWs({ split: { direction: "down", ratio: 0.5, focused: 0, otherActiveTabId: "q2" } }));
+  expect(paneTitles(stacked)).toEqual([P.closeSplit, P.focusOtherPane, P.moveTabToOtherPane, P.splitRight]);
+  expect(isKeymapActionId(runTitled(stacked, P.splitRight)?.id ?? "")).toBe(false);
+  expect(calls()).toEqual({ ...none, splitPane: [["w1", "right"]] });
+
+  // The only tab of its pane cannot move (the right pane holds q2 alone).
+  const lone = ctx(splitWs({ activeTabId: "q2", split: { direction: "right", ratio: 0.5, focused: 1, otherActiveTabId: "q1" } }));
+  expect(paneTitles(lone)).toEqual([P.closeSplit, P.focusOtherPane, P.splitDown]);
+  // The ids listed together are unique (the palette keys its rows by id).
+  for (const c of [one, side, stacked, lone]) {
+    const ids = visibleActions(c).map((a) => a.id);
+    expect(new Set(ids).size).toBe(ids.length);
+  }
+});
+
+test("the palette's pane entries change the real store: split, stack, focus, move, close, no tab closed", () => {
+  useWorkspaces.setState({ workspaces: [ws()], activeWorkspaceId: "w1" });
+  const now = () => useWorkspaces.getState().workspaces[0];
+  const live = () => ctx(now());
+  runTitled(live(), P.splitDown);
+  expect(now().split).toMatchObject({ direction: "down", focused: 1, otherActiveTabId: "q1" });
+  expect(now().tabs).toHaveLength(3);
+  runTitled(live(), P.splitRight);
+  expect(now().split).toMatchObject({ direction: "right", focused: 1 });
+  runTitled(live(), P.focusOtherPane);
+  expect(now().split).toMatchObject({ focused: 0 });
+  expect(now().activeTabId).toBe("q1");
+  runTitled(live(), P.moveTabToOtherPane);
+  expect(now().tabs.find((x) => x.id === "q1")).toMatchObject({ pane: 1 });
+  expect(now().split).toMatchObject({ focused: 1, otherActiveTabId: "q2" });
+  runTitled(live(), P.closeSplit);
+  expect(now().split ?? null).toBeNull();
+  expect(now().tabs).toHaveLength(3);
+  expect(now().activeTabId).toBe("q1");
+});
+
+test("palette_split_actions_need_a_workspace: none without one; a disconnected or connecting one keeps them (layout only)", () => {
+  expect(paneTitles(ctx(null))).toEqual([]);
+  for (const status of ["disconnected", "connecting"] as const) {
+    expect(paneTitles(ctx(ws({ status })))).toEqual([P.splitRight, P.splitDown]);
+    expect(paneTitles(ctx(splitWs({ status })))).toEqual([P.closeSplit, P.focusOtherPane, P.moveTabToOtherPane, P.splitDown]);
+  }
+  // No SQL editor (documents): the split opens an empty pane, the entries are there.
+  expect(paneTitles(ctx(ws({ dialect: null, capabilities: NO_SQL })))).toEqual([P.splitRight, P.splitDown]);
+  // No tab at all: nothing to move, the rest stays.
+  expect(paneTitles(ctx(ws({ tabs: [], activeTabId: null, mru: [] })))).toEqual([P.splitRight, P.splitDown]);
+});
+
+// ---- Metrics boards étape 1, Task 8 ----
+
+test("metrics_board_action_needs_the_capability", () => {
+  const title = strings.palette.action.metricsBoard;
+  const boards: Capabilities = { ...sqlCapabilities("postgres"), boards: true };
+  // Off on every driver until the feature ships: the palette does not offer it.
+  expect(titles(ctx(ws()))).not.toContain(title);
+  for (const dialect of ["postgres", "mySql", "sqlite", "sqlServer"] as const) {
+    expect(titles(ctx(ws({ dialect, capabilities: sqlCapabilities(dialect) }))), dialect).not.toContain(title);
+  }
+  expect(titles(ctx(ws({ capabilities: boards })))).toContain(title);
+  // Never on documents or keys, whatever the connection reports; never while disconnected.
+  expect(titles(ctx(ws({ dialect: null, kind: "mongoDb", capabilities: { ...documentCapabilities, boards: true } })))).not.toContain(title);
+  expect(titles(ctx(ws({ dialect: null, kind: "redis", capabilities: { ...keyValueCapabilities, boards: true } })))).not.toContain(title);
+  expect(titles(ctx(ws({ dialect: null, kind: "mongoDb" })))).not.toContain(title);
+  expect(titles(ctx(ws({ capabilities: boards, status: "disconnected" })))).not.toContain(title);
+  expect(titles(ctx(null))).not.toContain(title);
+  // No shortcut (spec M16): not an action of the keymap registry.
+  expect(isKeymapActionId("boards.open")).toBe(false);
+});
+
+test("Metrics Board opens the workspace's board tab, once", () => {
+  const w = ws({ capabilities: { ...sqlCapabilities("postgres"), boards: true } });
+  useWorkspaces.setState({ workspaces: [w], activeWorkspaceId: w.id });
+  const action = ACTIONS.find((a) => a.id === "boards.open");
+  const current = () => useWorkspaces.getState().workspaces[0];
+  action?.run(ctx(current()));
+  action?.run(ctx(current()));
+  const board = current().tabs.filter((t) => t.kind === "board");
+  expect(board).toHaveLength(1);
+  expect(current().activeTabId).toBe(board[0].id);
 });

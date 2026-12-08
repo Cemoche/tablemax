@@ -43,6 +43,45 @@ test("Escape and a click outside close the menu", async () => {
   expect(a).not.toHaveBeenCalled();
 });
 
+test("Tab and Shift+Tab close the menu and give the focus back to what had it (#42)", async () => {
+  function Page({ open, onClose }: { open: boolean; onClose: () => void }) {
+    return (
+      <div>
+        <button type="button">grid</button>
+        {open && (
+          <GridContextMenu x={10} y={20} label="Row actions" items={[{ label: "Set NULL", onSelect: vi.fn() }]} onClose={onClose} />
+        )}
+        <button type="button">after</button>
+      </div>
+    );
+  }
+  for (const shift of [false, true]) {
+    const onClose = vi.fn();
+    const { rerender, unmount } = render(<Page open={false} onClose={onClose} />);
+    const grid = screen.getByRole("button", { name: "grid" });
+    grid.focus();
+    rerender(<Page open onClose={onClose} />);
+    expect(screen.getByRole("menuitem", { name: "Set NULL" })).toHaveFocus();
+    await userEvent.tab({ shift });
+    expect(onClose).toHaveBeenCalledWith("tab");
+    rerender(<Page open={false} onClose={onClose} />);
+    expect(grid).toHaveFocus();
+    unmount();
+  }
+});
+
+test("the menu stays inside the window", () => {
+  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue({ width: 200, height: 300 } as DOMRect);
+  try {
+    render(<GridContextMenu x={window.innerWidth - 10} y={window.innerHeight - 10} label="m" items={[]} onClose={vi.fn()} />);
+    const menu = screen.getByRole("menu");
+    expect(menu.style.left).toBe(`${window.innerWidth - 204}px`);
+    expect(menu.style.top).toBe(`${window.innerHeight - 304}px`);
+  } finally {
+    vi.restoreAllMocks();
+  }
+});
+
 test("joinMenuGroups puts one separator between non-empty groups", () => {
   const a = { label: "a", onSelect: () => {} };
   const b = { label: "b", onSelect: () => {} };
@@ -118,4 +157,36 @@ test("an entry with a checked state is a radio item: aria-checked, and the arrow
   expect(screen.getByRole("menuitemradio", { name: "Descending" })).toHaveFocus();
   await userEvent.keyboard("{Enter}");
   expect(pick).toHaveBeenCalledOnce();
+});
+
+test("an off entry that says why stays reachable by the arrow keys and does nothing (#44)", async () => {
+  const onClose = vi.fn();
+  const why = vi.fn();
+  render(
+    <GridContextMenu
+      x={10}
+      y={20}
+      label="Row actions"
+      items={[
+        { label: "Quick Look", onSelect: vi.fn() },
+        { label: "Open referenced row: a binary key cannot be matched", disabled: true, reachable: true, onSelect: why },
+        { label: "Native off", disabled: true, onSelect: vi.fn() },
+      ]}
+      onClose={onClose}
+    />,
+  );
+  const reason = screen.getByRole("menuitem", { name: /binary key/ });
+  expect(reason).toHaveAttribute("aria-disabled", "true");
+  expect(reason).not.toBeDisabled();
+  expect(screen.getByRole("menuitem", { name: "Quick Look" })).toHaveFocus();
+  await userEvent.keyboard("{ArrowDown}");
+  expect(reason).toHaveFocus();
+  // The natively disabled one is skipped: back to the first.
+  await userEvent.keyboard("{ArrowDown}");
+  expect(screen.getByRole("menuitem", { name: "Quick Look" })).toHaveFocus();
+  await userEvent.click(reason);
+  reason.focus();
+  await userEvent.keyboard("{Enter}{ }");
+  expect(why).not.toHaveBeenCalled();
+  expect(onClose).not.toHaveBeenCalled();
 });

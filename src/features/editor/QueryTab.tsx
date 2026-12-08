@@ -16,18 +16,19 @@ import { MenuButton } from "../grid/MenuButton";
 import { RowDetailPanel } from "../grid/RowDetailPanel";
 import { ConfirmRunDialog } from "../safety/ConfirmRunDialog";
 import { refreshSidebar } from "../sidebar/SidebarFooter";
+import { usePaneFocused } from "../workspace/paneContext";
 import { useLiveEnv } from "../workspace/useLiveEnv";
 import { runHasResults, useQueryRuns } from "../../stores/queryRuns";
 import { useSavedQueries } from "../../stores/savedQueries";
 import { useSettings } from "../../stores/settings";
-import { type Tab, type Workspace, sqlDialect, useWorkspaces } from "../../stores/workspaces";
+import { type Tab, type Workspace, capabilitiesOf, sqlDialect, useWorkspaces } from "../../stores/workspaces";
 import { buildCompletionSource } from "./completion";
 import { ConfirmDialog, NameDialog } from "./Dialogs";
 import { runEditorCommand } from "./editorCommands";
 import { changesSchema } from "./schemaChange";
 import { ResultsPanel, type ShownRow } from "./ResultsPanel";
 import { type EditorSelection, type RunMode, SqlEditor, insertAtCursor } from "./SqlEditor";
-import { type Statement, delimiterAt, splitStatements, statementAt } from "./splitStatements";
+import { type Statement, delimiterAt, splitBatches, splitStatements, statementAt } from "./splitStatements";
 
 const SAVE_DEBOUNCE_MS = 300;
 
@@ -118,6 +119,9 @@ export function QueryTab({ workspace, tab }: Props) {
   // Name dialog of a first save (error: the backend's refusal); replace confirmation.
   const [saveDialog, setSaveDialog] = useState<{ error: string | null } | null>(null);
   const [replaceName, setReplaceName] = useState<string | null>(null);
+  // A save in flight: the dialog's Save is off and another press is dropped (no double write).
+  const [saving, setSaving] = useState(false);
+  const savingRef = useRef(false);
   const linkedName = tab.savedName ?? null;
   const modified = !!linkedName && typeof tab.savedSql === "string" && tab.savedSql !== text;
 
@@ -164,6 +168,15 @@ export function QueryTab({ workspace, tab }: Props) {
     useWorkspaces.getState().updateTab(wsId, tabId, { sql: textRef.current });
   }, [wsId, tabId]);
 
+  // A remount (the tab changed pane) starts from the text the old editor flushed into the
+  // store on its way out (its cleanup runs before this effect), not from the older prop.
+  useEffect(() => {
+    const sql = currentTab(wsId, tabId)?.sql;
+    if (sql === undefined || sql === textRef.current) return;
+    textRef.current = sql;
+    setText(sql);
+  }, [wsId, tabId]);
+
   // Persist pending text when the tab unmounts (tab switch / close).
   useEffect(
     () => () => {
@@ -207,10 +220,13 @@ export function QueryTab({ workspace, tab }: Props) {
     let sessionId = currentSessionId(wsId, tabId);
     try {
       if (!sessionId) {
-        // PostgreSQL: the tab stays on the database of its first session, even after the
-        // workspace switched database (a lost session reopens there).
+        // A connection that switches database (PostgreSQL, SQL Server): the tab stays on the
+        // database of its first session, even after the workspace switched database (a lost
+        // session reopens there).
         const current = useWorkspaces.getState().workspaces.find((w) => w.id === wsId)?.database ?? null;
-        const database = dialect === "postgres" ? (currentTab(wsId, tabId)?.database ?? current) : null;
+        const database = capabilitiesOf(workspace).databaseSwitch
+          ? (currentTab(wsId, tabId)?.database ?? current)
+          : null;
         const opened = await ipc.sqlSessionOpen(wsId, database);
         if (!tabExists(wsId, tabId)) {
           // Tab closed while the session was opening: nothing owns it any more.
@@ -269,6 +285,22 @@ export function QueryTab({ workspace, tab }: Props) {
   const runMode = (mode: RunMode) => {
     // Auto LIMIT is applied once, here: the texts sent are the ones a confirmation shows and resends.
     const send = (stmts: Statement[]) => void execute(autoLimitTexts(tabId, stmts, dialect));
+    if (dialect === "sqlServer") {
+      // The unit sent is the batch, whole (the text between two GO lines, as SSMS does):
+      // T-SQL needs no `;` between statements, and variables live for a batch. Each text is
+      // classified by safe mode and run by the server as it is shown in a confirmation.
+      const { from, to, head } = selRef.current;
+      if (mode === "all" || from !== to) {
+        const { batches, error } = splitBatches(mode === "all" ? textRef.current : textRef.current.slice(from, to));
+        setNotice(error);
+        if (!error) send(batches);
+        return;
+      }
+      // Run Current: the statement under the cursor (cut at `;`, never inside a block).
+      setNotice(null);
+      const one = statementAt(splitStatements(textRef.current, dialect), head);
+      return send(one ? [one] : []);
+    }
     const all = splitStatements(textRef.current, dialect);
     if (mode === "all") return send(all);
     const { from, to, head } = selRef.current;
@@ -337,6 +369,18 @@ export function QueryTab({ workspace, tab }: Props) {
     }
   };
 
+  const saveAsOnce = async (name: string, confirmed = false) => {
+    if (savingRef.current) return;
+    savingRef.current = true;
+    setSaving(true);
+    try {
+      await saveAs(name, confirmed);
+    } finally {
+      savingRef.current = false;
+      setSaving(false);
+    }
+  };
+
   const save = async () => {
     flush();
     const name = currentTab(wsId, tabId)?.savedName;
@@ -374,7 +418,11 @@ export function QueryTab({ workspace, tab }: Props) {
   const detailsOpen = useChrome((s) => s.rowDetailsOpen);
   // Shown while the run has rows (or is running): no flicker on a re-run; none before a run
   // or for statements without rows, where the toolbar's button is off too.
-  const detailsShown = detailsOpen && runHasResults(run);
+  // Split view: the panel shows in the focused pane only.
+  const paneFocused = usePaneFocused();
+  const paneFocusedRef = useRef(paneFocused);
+  paneFocusedRef.current = paneFocused;
+  const detailsShown = detailsOpen && runHasResults(run) && paneFocused;
   const [shownRow, setShownRow] = useState<ShownRow | null>(null);
   const detailsData = shownRow?.data ?? null;
   const detailsModel = useMemo(
@@ -395,7 +443,11 @@ export function QueryTab({ workspace, tab }: Props) {
       >
         <MenuButton
           label={strings.query.limitButton(limitText)}
-          title={strings.query.autoLimitHint(limit ?? autoLimitRows)}
+          title={
+            dialect === "sqlServer"
+              ? strings.sqlServer.editor.autoTopHint(limit ?? autoLimitRows)
+              : strings.query.autoLimitHint(limit ?? autoLimitRows)
+          }
           menuLabel={strings.query.limitMenu}
           className={btn}
           items={[
@@ -421,11 +473,10 @@ export function QueryTab({ workspace, tab }: Props) {
           <WandSparkles aria-hidden size={14} strokeWidth={1.6} />
           {strings.query.beautify}
         </button>
-        {notice && (
-          <span role="status" className="min-w-0 truncate text-sm text-warning">
-            {notice}
-          </span>
-        )}
+        {/* Mounted empty: a live region announces what changes in it, not its own arrival. */}
+        <span role="status" className="min-w-0 truncate text-sm text-warning">
+          {notice}
+        </span>
         <span className="ml-auto flex min-w-0 items-center gap-1 text-sm">
           {linkedName && (
             <span className="truncate text-muted" {...tip(strings.savedQueries.linked(linkedName))}>
@@ -500,9 +551,10 @@ export function QueryTab({ workspace, tab }: Props) {
                 // when the palette or the tab bar still holds it (#39).
                 const wanted = useWorkspaces.getState().focusTabId === tab.id;
                 if (wanted) useWorkspaces.getState().clearFocusTab();
-                // A modal that holds the focus keeps it.
+                // A modal that holds the focus keeps it. An idle focus is not taken from
+                // the other pane of a split (both panes mount their tabs at once).
                 const inModal = document.activeElement?.closest('[role="dialog"], [aria-modal="true"]');
-                if ((wanted && !inModal) || focusIsIdle()) v.focus();
+                if ((wanted && !inModal) || (focusIsIdle() && paneFocusedRef.current)) v.focus();
               }}
               tabId={tab.id}
               value={text}
@@ -552,7 +604,8 @@ export function QueryTab({ workspace, tab }: Props) {
           confirm={strings.savedQueries.saveConfirm}
           cancel={strings.savedQueries.cancel}
           error={saveDialog.error}
-          onSubmit={(name) => void saveAs(name)}
+          busy={saving}
+          onSubmit={(name) => void saveAsOnce(name)}
           onCancel={() => setSaveDialog(null)}
         />
       )}
@@ -562,7 +615,7 @@ export function QueryTab({ workspace, tab }: Props) {
           body={strings.savedQueries.replaceBody(replaceName)}
           confirm={strings.savedQueries.replaceConfirm}
           cancel={strings.savedQueries.cancel}
-          onConfirm={() => void saveAs(replaceName, true)}
+          onConfirm={() => void saveAsOnce(replaceName, true)}
           onCancel={() => setReplaceName(null)}
         />
       )}

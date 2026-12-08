@@ -6,6 +6,7 @@ import * as ipc from "./lib/ipc";
 import { strings } from "./lib/strings";
 import type { ConnectionConfig } from "./lib/types";
 import { useConnections } from "./stores/connections";
+import { useFlags } from "./stores/flags";
 import type { SessionSnapshot } from "./stores/session";
 import { sqlCapabilities, useWorkspaces } from "./stores/workspaces";
 
@@ -75,6 +76,7 @@ beforeEach(() => {
   unhandled.length = 0;
   proc.on("unhandledRejection", onUnhandled);
   vi.spyOn(navigator, "platform", "get").mockReturnValue("Linux x86_64");
+  useFlags.setState({ mongodb: false, sqlserver: false, redis: false });
   useWorkspaces.setState({ workspaces: [], activeWorkspaceId: null, connectRequest: null });
   useConnections.setState({ items: [] });
   vi.mocked(ipc.connectionsList).mockResolvedValue([cfg()]);
@@ -174,6 +176,21 @@ test("a connect error is shown in the disconnected workspace", async () => {
   await user.click(reconnect()!);
   expect(await screen.findByText("connection refused")).toBeInTheDocument();
   expect(reconnect()).toBeInTheDocument();
+});
+
+test("a restored workspace whose connection was deleted says so and offers Close, not a dead Reconnect", async () => {
+  const user = userEvent.setup();
+  render(<App />);
+  await screen.findByRole("tab", { name: "users" });
+  expect(screen.queryByText(strings.session.connectionDeleted)).toBeNull();
+  // Deleted from the connections screen while the workspace stays open.
+  act(() => useConnections.setState({ items: [] }));
+  expect(await screen.findByText(strings.session.connectionDeleted)).toBeInTheDocument();
+  expect(reconnect()).toBeNull();
+  await user.click(screen.getByRole("button", { name: strings.session.closeWorkspace }));
+  expect(useWorkspaces.getState().workspaces).toEqual([]);
+  expect(ipc.workspaceOpen).not.toHaveBeenCalled();
+  expect(ipc.workspaceClose).not.toHaveBeenCalled();
 });
 
 test("selecting a disconnected workspace in the connections column connects it", async () => {
@@ -288,6 +305,51 @@ test("Ctrl+N opens a new connection's form; its back button returns to the list"
   expect(screen.getByRole("option", { name: "Prod PG" })).toBeInTheDocument();
 });
 
+test("SQL Server is offered only when the backend says its experimental flag is on; off by default and on a failed read (#327)", async () => {
+  const user = userEvent.setup();
+  vi.mocked(ipc.sessionLoad).mockResolvedValue(null);
+  const drivers = () =>
+    [...(screen.getByLabelText(strings.form.driver) as HTMLSelectElement).options].map((o) => o.value);
+  /** The app with a new connection's form open; returns what closes it. */
+  const openForm = async () => {
+    const { unmount } = render(<App />);
+    await screen.findByRole("option", { name: "Prod PG" });
+    await waitFor(() => expect(ipc.appFlags).toHaveBeenCalled());
+    await user.keyboard("{Control>}n{/Control}");
+    await screen.findByLabelText(strings.form.driver);
+    return unmount;
+  };
+  // The flags not read yet (the mock answers nothing): the stable engines only.
+  let close = await openForm();
+  expect(drivers()).toEqual(["postgres", "mySql", "mariaDb", "sqlite"]);
+  close();
+  // Off, with another experimental engine on.
+  vi.mocked(ipc.appFlags).mockResolvedValue({ mongodb: true, sqlserver: false, redis: false });
+  close = await openForm();
+  await waitFor(() => expect(drivers()).toContain("mongoDb"));
+  expect(drivers()).not.toContain("sqlServer");
+  close();
+  // A backend that does not know the flag yet answers without it: off.
+  vi.mocked(ipc.appFlags).mockResolvedValue({ mongodb: false, redis: false } as never);
+  close = await openForm();
+  expect(drivers()).toEqual(["postgres", "mySql", "mariaDb", "sqlite"]);
+  close();
+  // A failed read leaves it off.
+  vi.mocked(ipc.appFlags).mockRejectedValue({ kind: "io", message: "no backend" });
+  close = await openForm();
+  expect(drivers()).toEqual(["postgres", "mySql", "mariaDb", "sqlite"]);
+  close();
+  vi.mocked(ipc.appFlags).mockResolvedValue({ mongodb: false, sqlserver: true, redis: false });
+  await openForm();
+  await waitFor(() => expect(drivers()).toEqual(["postgres", "mySql", "mariaDb", "sqlite", "sqlServer"]));
+  // And its URL is taken by Import from URL… (off, the dialog refuses it: UrlImportDialog.test.tsx).
+  await user.click(screen.getByRole("button", { name: strings.form.importUrl }));
+  const dialog = screen.getByRole("dialog", { name: strings.url.dialogTitle });
+  await user.type(within(dialog).getByLabelText(strings.url.label), "sqlserver://sa@db.example.com/shop");
+  expect(within(dialog).queryByRole("alert")).toBeNull();
+  expect(within(dialog).getByRole("button", { name: strings.url.open })).toBeEnabled();
+});
+
 test("the experimental flags come from the backend: MongoDB is offered only when it is on (#70)", async () => {
   const user = userEvent.setup();
   vi.mocked(ipc.sessionLoad).mockResolvedValue(null);
@@ -298,7 +360,7 @@ test("the experimental flags come from the backend: MongoDB is offered only when
   await user.keyboard("{Control>}n{/Control}");
   expect(drivers()).not.toContain("mongoDb");
   unmount();
-  vi.mocked(ipc.appFlags).mockResolvedValue({ mongodb: true });
+  vi.mocked(ipc.appFlags).mockResolvedValue({ mongodb: true, sqlserver: false, redis: false });
   render(<App />);
   await screen.findByRole("option", { name: "Prod PG" });
   await waitFor(() => expect(ipc.appFlags).toHaveBeenCalled());
@@ -407,6 +469,28 @@ describe("unsaved edits in the connection form are never dropped silently", () =
     await user.click(within(await screen.findByRole("dialog", { name: strings.connections.discardTitle })).getByRole("button", { name: strings.connections.discardOk }));
     expect(screen.getByRole("heading", { name: strings.form.newTitle })).toBeInTheDocument();
     expect(nameField()).toHaveValue("");
+  });
+
+  test("Cancel after the palette's Show connections puts the focus back in the form, not on the body (#42)", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+    await screen.findByRole("option", { name: "Dev PG" });
+    await editRow(user, "Dev PG");
+    await user.type(nameField(), " 2");
+    await user.keyboard("{Control>}p{/Control}");
+    await user.type(within(await screen.findByRole("dialog", { name: strings.palette.label })).getByRole("combobox"), ">");
+    await user.click(await screen.findByText(strings.palette.action.showConnections));
+    const ask = await screen.findByRole("dialog", { name: strings.connections.discardTitle });
+    // The opener (the palette's field) is gone by now.
+    expect(screen.queryByRole("dialog", { name: strings.palette.label })).toBeNull();
+    await user.click(within(ask).getByRole("button", { name: strings.connections.discardCancel }));
+    expect(discardDialog()).toBeNull();
+    expect(nameField()).toHaveValue("Dev PG 2");
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 10));
+    });
+    expect(document.activeElement).not.toBe(document.body);
+    expect(document.querySelector("form[data-connection-form]")).toContainElement(document.activeElement as HTMLElement);
   });
 
   test("Escape on a clean form returns to the list at once: focus on the selected row, else the search (#118)", async () => {

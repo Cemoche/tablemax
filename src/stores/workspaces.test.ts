@@ -11,8 +11,12 @@ import {
   STRUCTURE_EDITING,
   type Workspace,
   canNavigate,
+  canOpenQueryTab,
   capabilitiesOf,
+  defaultKeyValueSchema,
+  defaultSchema,
   documentCapabilities,
+  keyValueCapabilities,
   sqlCapabilities,
   useWorkspaces,
 } from "./workspaces";
@@ -37,18 +41,7 @@ const cfg = (over: Partial<ConnectionConfig> = {}): ConnectionConfig => ({
   ...over,
 });
 
-const PG_CAPS: Capabilities = {
-  sqlEditor: true,
-  gridEditing: true,
-  routines: true,
-  ddl: true,
-  foreignKeys: true,
-  documents: false,
-  databaseSwitch: true,
-  throughput: true,
-  structureEditing: STRUCTURE_EDITING.postgres,
-  boards: false,
-};
+const PG_CAPS: Capabilities = { ...sqlCapabilities("postgres") };
 
 /** The backend's WorkspaceInfo; capabilities follow the dialect unless given. */
 const info = (over: Partial<WorkspaceInfo> = {}): WorkspaceInfo => ({
@@ -184,6 +177,22 @@ test("closing active tab activates its right neighbour, else left", async () => 
   s.activateTab(id, a);
   s.closeTab(id, a);
   expect(ws().activeTabId).toBeNull();
+});
+
+test("with no mru (a restored workspace), closing the active tab falls back to its right neighbour, else its left", async () => {
+  const id = await open();
+  const s = useWorkspaces.getState();
+  for (let i = 0; i < 3; i++) s.openQueryTab(id);
+  const [a, b, c] = ws().tabs.map((t) => t.id);
+  const noMru = (activeTabId: string) =>
+    useWorkspaces.setState((st) => ({ workspaces: st.workspaces.map((w) => ({ ...w, activeTabId, mru: [] })) }));
+  noMru(b);
+  s.closeTab(id, b);
+  expect(ws().activeTabId).toBe(c);
+  noMru(c);
+  s.closeTab(id, c);
+  expect(ws().activeTabId).toBe(a);
+  expect(ws().mru).toEqual([]);
 });
 
 test("closing an inactive tab keeps the active one", async () => {
@@ -809,6 +818,7 @@ test("toggleSidebar flips the app-level sidebar flag", () => {
 test("before its first connect a document workspace has the document capabilities", () => {
   restore();
   expect(capabilitiesOf({ ...ws(), dialect: null })).toEqual({
+    keyValue: false,
     sqlEditor: false,
     gridEditing: false,
     routines: false,
@@ -819,7 +829,85 @@ test("before its first connect a document workspace has the document capabilitie
     throughput: false,
     structureEditing: false,
     boards: false,
+    diagrams: false,
+    users: false,
+    processes: false,
   });
+});
+
+test("capabilities_of_uses_kind_before_connect: Redis is key-value, MongoDB stays documents", () => {
+  restore({ dialect: null, kind: "redis" });
+  expect(ws().capabilities).toBeUndefined();
+  expect(capabilitiesOf(ws())).toBe(keyValueCapabilities);
+  // Mirror of `driver::capabilities(Redis)` (`capabilities_per_kind` in Rust): keys and a
+  // console (its own stream is counted), nothing of the SQL or document families.
+  const kv = keyValueCapabilities;
+  expect([kv.keyValue, kv.throughput]).toEqual([true, true]);
+  expect([kv.sqlEditor, kv.gridEditing, kv.routines, kv.ddl, kv.foreignKeys]).toEqual([false, false, false, false, false]);
+  expect([kv.documents, kv.databaseSwitch, kv.structureEditing, kv.boards]).toEqual([false, false, false, false]);
+  expect(kv.processes).toBe(false);
+  expect(sqlCapabilities("postgres").keyValue).toBe(false);
+  expect(documentCapabilities.keyValue).toBe(false);
+  // MongoDB, and a workspace without a dialect saved before `kind` existed: documents.
+  expect(capabilitiesOf({ ...ws(), kind: "mongoDb" })).toBe(documentCapabilities);
+  expect(capabilitiesOf({ ...ws(), kind: undefined })).toBe(documentCapabilities);
+  // A SQL workspace follows its dialect, whatever its kind says.
+  expect(capabilitiesOf({ ...ws(), dialect: "postgres", kind: "postgres" })).toEqual(PG_CAPS);
+  // What the connection reported wins.
+  expect(capabilitiesOf({ ...ws(), capabilities: PG_CAPS })).toBe(PG_CAPS);
+});
+
+test("can_open_query_tab: a SQL editor or a key-value console", () => {
+  expect(canOpenQueryTab(PG_CAPS)).toBe(true);
+  expect(canOpenQueryTab(sqlCapabilities("sqlite"))).toBe(true);
+  expect(canOpenQueryTab(keyValueCapabilities)).toBe(true);
+  expect(canOpenQueryTab(documentCapabilities)).toBe(false);
+});
+
+test("a workspace records the driver of its connection when it opens or reconnects", async () => {
+  useConnections.setState({ items: [cfg({ kind: "redis", port: 6379, database: "3" })] });
+  const caps = keyValueCapabilities;
+  vi.mocked(ipc.workspaceOpen).mockResolvedValue(info({ dialect: null, capabilities: caps, database: "db3" }));
+  vi.mocked(ipc.schemasList).mockResolvedValue(["db0", "db3"]);
+  await open();
+  expect(ws()).toMatchObject({ kind: "redis", dialect: null, capabilities: caps });
+  // Restored without a kind (an older state), it gets it on connect.
+  useWorkspaces.setState({ workspaces: [], activeWorkspaceId: null });
+  restore({ dialect: null, kind: undefined, tabs: [], activeTabId: null, mru: [] });
+  await useWorkspaces.getState().openWorkspace("c1");
+  expect(ws()).toMatchObject({ status: "connected", kind: "redis" });
+});
+
+test("default_schema_is_the_connection_db: a key-value workspace opens on its database, else on db0", async () => {
+  const dbs = ["db0", "db1", "db2", "db3"];
+  useConnections.setState({ items: [cfg({ kind: "redis", port: 6379, database: "3" })] });
+  vi.mocked(ipc.schemasList).mockResolvedValue(dbs);
+  // The backend names the database it opened ("db<n>", `WorkspaceInfo.database`).
+  vi.mocked(ipc.workspaceOpen).mockResolvedValue(
+    info({ dialect: null, capabilities: keyValueCapabilities, database: "db3" }),
+  );
+  await open();
+  expect(ws()).toMatchObject({ currentSchema: "db3", schemas: dbs, database: "db3" });
+  expect(defaultKeyValueSchema(dbs, "db3")).toBe("db3");
+  // Unknown or absent: db0, then whatever comes first.
+  expect(defaultKeyValueSchema(dbs, "db9")).toBe("db0");
+  expect(defaultKeyValueSchema(dbs, null)).toBe("db0");
+  expect(defaultKeyValueSchema(["db5", "db7"], "3")).toBe("db5");
+  expect(defaultKeyValueSchema([], "db3")).toBeNull();
+
+  // A restored workspace that connects: its saved database if it still exists, else the connection's.
+  for (const [saved, expected] of [["db1", "db1"], ["db42", "db3"], [null, "db3"]] as const) {
+    useWorkspaces.setState({ workspaces: [], activeWorkspaceId: null });
+    restore({ dialect: null, kind: "redis", currentSchema: saved, tabs: [], activeTabId: null, mru: [] });
+    await useWorkspaces.getState().openWorkspace("c1");
+    expect(ws(), String(saved)).toMatchObject({ status: "connected", currentSchema: expected });
+  }
+  // The other families keep their rule (the first schema for documents, public for PostgreSQL).
+  useWorkspaces.setState({ workspaces: [], activeWorkspaceId: null });
+  useConnections.setState({ items: [cfg({ kind: "mongoDb", database: "db3" })] });
+  vi.mocked(ipc.workspaceOpen).mockResolvedValue(info({ dialect: null, capabilities: documentCapabilities, database: "db3" }));
+  await open();
+  expect(ws().currentSchema).toBe("db0");
 });
 
 // ---- Task 4: capsule tab bar (navigation history, rename, close others, positional moves) ----
@@ -1004,8 +1092,57 @@ test("capability mirrors: throughput for PostgreSQL and MySQL, not SQLite or doc
   expect(sqlCapabilities("mySql").throughput).toBe(true);
   expect(sqlCapabilities("sqlite").throughput).toBe(false);
   expect(documentCapabilities.throughput).toBe(false);
+  expect(keyValueCapabilities.throughput).toBe(true);
   // A restored workspace (no capabilities yet) follows its dialect.
   expect(capabilitiesOf({ dialect: "sqlite", capabilities: undefined }).throughput).toBe(false);
+});
+
+test("capability mirrors: no diagrams before the connection says so (experimental flag)", () => {
+  // Rust turns `diagrams` on only with TABLEMAX_EXPERIMENTAL=diagrams (`diagrams_on`).
+  expect(sqlCapabilities("postgres").diagrams).toBe(false);
+  expect(sqlCapabilities("sqlite").diagrams).toBe(false);
+  expect(documentCapabilities.diagrams).toBe(false);
+  expect(keyValueCapabilities.diagrams).toBe(false);
+  expect(capabilitiesOf({ dialect: "mySql", capabilities: undefined }).diagrams).toBe(false);
+  expect(capabilitiesOf({ dialect: "mySql", capabilities: { ...PG_CAPS, diagrams: true } }).diagrams).toBe(true);
+});
+
+test("sql_server_capabilities_and_dbo_default", async () => {
+  // Mirror of `driver::capabilities(SqlServer)` (`capabilities_per_kind` in Rust): PostgreSQL's,
+  // with every capability another plan added switched off.
+  expect(sqlCapabilities("sqlServer")).toEqual({
+    ...sqlCapabilities("postgres"),
+    structureEditing: false,
+    boards: false,
+    users: false,
+    processes: false,
+  });
+  expect(sqlCapabilities("sqlServer")).toMatchObject({ sqlEditor: true, gridEditing: true, documents: false });
+  expect(sqlCapabilities("sqlServer").databaseSwitch).toBe(true);
+  expect(sqlCapabilities("sqlServer").throughput).toBe(true);
+  expect(STRUCTURE_EDITING.sqlServer).toBe(false);
+  // A restored workspace (no capabilities yet) follows its dialect.
+  expect(capabilitiesOf({ dialect: "sqlServer", capabilities: undefined }).databaseSwitch).toBe(true);
+  // The other dialects did not move.
+  expect(sqlCapabilities("postgres").databaseSwitch).toBe(true);
+  expect(sqlCapabilities("mySql").databaseSwitch).toBe(false);
+  expect(sqlCapabilities("sqlite").databaseSwitch).toBe(false);
+
+  // dbo when the database has it, else the first schema.
+  expect(defaultSchema("sqlServer", ["audit", "dbo", "sales"], "shop")).toBe("dbo");
+  expect(defaultSchema("sqlServer", ["audit", "sales"], "shop")).toBe("audit");
+  expect(defaultSchema("sqlServer", [], null)).toBeNull();
+  // The names of the other engines mean nothing here.
+  expect(defaultSchema("sqlServer", ["main", "public", "shop"], "shop")).toBe("main");
+
+  // Through the store: a workspace opened on SQL Server lands on dbo.
+  useConnections.setState({ items: [cfg({ kind: "sqlServer", port: 1433, database: "shop" })] });
+  vi.mocked(ipc.workspaceOpen).mockResolvedValue(
+    info({ dialect: "sqlServer", database: "shop", capabilities: sqlCapabilities("sqlServer") }),
+  );
+  vi.mocked(ipc.schemasList).mockResolvedValue(["audit", "dbo", "guest"]);
+  await open();
+  expect(ws()).toMatchObject({ dialect: "sqlServer", currentSchema: "dbo", database: "shop" });
 });
 
 test("capability mirrors: structure editing follows STRUCTURE_EDITING, never on documents", () => {
@@ -1014,7 +1151,7 @@ test("capability mirrors: structure editing follows STRUCTURE_EDITING, never on 
     expect(sqlCapabilities(d).structureEditing).toBe(STRUCTURE_EDITING[d]);
     expect(capabilitiesOf({ dialect: d, capabilities: undefined }).structureEditing).toBe(STRUCTURE_EDITING[d]);
   }
-  expect(Object.keys(STRUCTURE_EDITING).sort()).toEqual(["mySql", "postgres", "sqlite"]);
+  expect(Object.keys(STRUCTURE_EDITING).sort()).toEqual(["mySql", "postgres", "sqlServer", "sqlite"]);
   expect(documentCapabilities.structureEditing).toBe(false);
 });
 
@@ -1024,6 +1161,14 @@ test("capability mirrors: metrics boards stay off on every engine until they shi
     expect(sqlCapabilities(dialect).boards, dialect).toBe(false);
   }
   expect(documentCapabilities.boards).toBe(false);
+});
+
+test("capability mirrors: processes off for every kind until the Process List ships", () => {
+  // Mirror of `driver::capabilities` (`capabilities_per_kind` in Rust).
+  for (const dialect of ["postgres", "mySql", "sqlite"] as const) {
+    expect(sqlCapabilities(dialect).processes).toBe(false);
+  }
+  expect(documentCapabilities.processes).toBe(false);
 });
 
 test("openQueryTab asks for the focus of the new tab (#39)", async () => {
@@ -1037,4 +1182,13 @@ test("closing the new tab before its editor mounts clears the focus request (#39
   useWorkspaces.getState().openQueryTab(id);
   useWorkspaces.getState().closeTab(id, ws().activeTabId as string);
   expect(useWorkspaces.getState().focusTabId).toBeNull();
+});
+
+test("capability mirrors: users stays off everywhere until its dialog is complete", () => {
+  // Mirror of `driver::capabilities` (`capabilities_per_kind` in Rust); the last task of
+  // the user management étape 1 plan turns it on for PostgreSQL, MySQL and MariaDB.
+  expect(sqlCapabilities("postgres").users).toBe(false);
+  expect(sqlCapabilities("mySql").users).toBe(false);
+  expect(sqlCapabilities("sqlite").users).toBe(false);
+  expect(documentCapabilities.users).toBe(false);
 });

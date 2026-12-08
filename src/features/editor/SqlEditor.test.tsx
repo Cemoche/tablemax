@@ -5,10 +5,11 @@ import { EditorView } from "@codemirror/view";
 import { tags as t } from "@lezer/highlight";
 import { fireEvent, render, waitFor } from "@testing-library/react";
 import { afterEach, expect, onTestFinished, test, vi } from "vitest";
-import { act } from "react";
+import { act, useRef } from "react";
 import { useSettings, DEFAULT_SETTINGS } from "../../stores/settings";
 import { focusScopeOf } from "../../lib/keymap";
 import { applyTheme } from "../../lib/theme";
+import { useModalFocus } from "../../lib/useModalFocus";
 import { startCompletion } from "@codemirror/autocomplete";
 import {
   CM_COMPLETION_KEYMAP,
@@ -18,6 +19,7 @@ import {
   insertAtCursor,
   sqlHighlightStyle,
 } from "./SqlEditor";
+import { splitStatements, statementAt } from "./splitStatements";
 
 // CodeMirror measures text ranges (a pick scrolls the cursor into view), which jsdom does not lay out.
 if (!Range.prototype.getClientRects) {
@@ -187,6 +189,36 @@ test("ctrl_space_in_editor_stays_completion: Ctrl+Space in the editor opens the 
   await waitFor(() => expect(completion).toHaveBeenCalled());
 });
 
+test("an open completion closes when a modal opens over the editor (#42, Save query)", async () => {
+  const completion = vi.fn(() => ({ from: 0, options: [{ label: "select" }] }));
+  function Modal() {
+    const ref = useRef<HTMLDivElement>(null);
+    useModalFocus(ref);
+    return (
+      <div ref={ref} role="dialog" aria-modal="true" aria-label="Save query">
+        <input aria-label="Name" />
+      </div>
+    );
+  }
+  const { container, rerender } = render(
+    <SqlEditor value="sel" onChange={() => {}} dialect="postgres" onRun={() => {}} completionSource={completion} />,
+  );
+  const view = EditorView.findFromDOM(container.querySelector(".cm-content") as HTMLElement);
+  if (!view) throw new Error("no editor");
+  act(() => view.dispatch({ selection: { anchor: 3 } }));
+  act(() => {
+    startCompletion(view);
+  });
+  await waitFor(() => expect(completionStatus(view.state)).toBe("active"));
+  rerender(
+    <>
+      <SqlEditor value="sel" onChange={() => {}} dialect="postgres" onRun={() => {}} completionSource={completion} />
+      <Modal />
+    </>,
+  );
+  expect(completionStatus(view.state)).toBeNull();
+});
+
 test("editor_format_alternate: Ctrl+Shift+F formats too, in the editor's shortcut region", async () => {
   const spy = vi.spyOn(navigator, "platform", "get").mockReturnValue("Linux x86_64");
   onTestFinished(() => spy.mockRestore());
@@ -339,6 +371,50 @@ test("the statement under the cursor is highlighted, not while a selection is ma
   expect(current()).toEqual(["select 3"]);
   act(() => view.dispatch({ selection: { anchor: 0, head: 4 } }));
   expect(current()).toEqual([]);
+});
+
+test("SQL Server: the band covers everything Run Current sends, never less", () => {
+  // T-SQL needs no `;` between statements and the splitter cuts nowhere else: with the cursor
+  // on `select 1`, the DELETE runs too. The band is what shows it (also outside safe mode).
+  const sql = [
+    "select 0;",
+    "select 1",
+    "delete from t",
+    ";",
+    "IF @ok = 1",
+    "BEGIN",
+    "  select 2;",
+    "  delete from u;",
+    "END;",
+    "GO",
+    "select 3",
+    "drop table v",
+  ].join("\n");
+  const { container } = render(<SqlEditor value={sql} onChange={() => {}} dialect="sqlServer" onRun={() => {}} />);
+  const view = EditorView.findFromDOM(container.querySelector(".cm-content") as HTMLElement);
+  if (!view) throw new Error("no editor");
+  const current = () => [...container.querySelectorAll(".cm-line.cm-currentStatement")].map((l) => l.textContent);
+  /** Puts the cursor in `text`; returns the text Run Current would send from there (QueryTab's `runMode`). */
+  const cursorIn = (text: string) => {
+    const at = sql.indexOf(text) + 2;
+    act(() => view.dispatch({ selection: { anchor: at } }));
+    const sent = statementAt(splitStatements(sql, "sqlServer"), at)?.text ?? "";
+    // Whatever the case: every line of what is sent is in the band.
+    expect(current().join("\n"), text).toContain(sent);
+    return sent;
+  };
+  for (const line of ["select 1", "delete from t"]) {
+    expect(cursorIn(line), line).toBe("select 1\ndelete from t");
+    expect(current(), line).toEqual(["select 1", "delete from t"]);
+  }
+  // A block: every line of it, from its IF to its END, wherever the cursor is inside.
+  for (const line of ["IF @ok", "BEGIN", "select 2", "delete from u", "END;"]) {
+    expect(cursorIn(line), line).toBe("IF @ok = 1\nBEGIN\n  select 2;\n  delete from u;\nEND");
+    expect(current(), line).toEqual(["IF @ok = 1", "BEGIN", "  select 2;", "  delete from u;", "END;"]);
+  }
+  // After the GO line: the rest of that batch, and nothing of the one before.
+  expect(cursorIn("select 3")).toBe("select 3\ndrop table v");
+  expect(current()).toEqual(["select 3", "drop table v"]);
 });
 
 test("the band starts at the statement's first code line: a comment after the previous `;` is not banded", () => {

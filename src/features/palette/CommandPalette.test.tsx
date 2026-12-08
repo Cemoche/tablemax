@@ -1,5 +1,6 @@
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { Profiler } from "react";
 import { beforeEach, expect, test, vi } from "vitest";
 import * as ipc from "../../lib/ipc";
 import { strings } from "../../lib/strings";
@@ -11,7 +12,7 @@ import { useConnections } from "../../stores/connections";
 import { formatShortcut } from "../../lib/platform";
 import { usePendingChanges } from "../../stores/pendingChanges";
 import { DEFAULT_SETTINGS, useSettings } from "../../stores/settings";
-import { type Workspace, useWorkspaces } from "../../stores/workspaces";
+import { type Workspace, keyValueCapabilities, sqlCapabilities, useWorkspaces } from "../../stores/workspaces";
 import { registerEditorCommands } from "../editor/editorCommands";
 import { CommandPalette } from "./CommandPalette";
 
@@ -69,7 +70,7 @@ beforeEach(() => {
   useConnections.setState({ items: [conn] });
   useSettings.setState({ settings: DEFAULT_SETTINGS });
   useWorkspaces.setState({ workspaces: [workspace()], activeWorkspaceId: "w1", sidebarVisible: true });
-  useChrome.setState({ paletteRequest: null });
+  useChrome.setState({ paletteRequest: null, processListHost: null });
   vi.mocked(ipc.catalogGet).mockResolvedValue(catalog(["users", "orders", "order_items"]));
 });
 
@@ -201,6 +202,33 @@ test("Escape closes and Mod+P toggles", async () => {
   expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
 });
 
+test("Tab and Shift+Tab keep the focus in the palette, even from the body (#42)", async () => {
+  const user = userEvent.setup();
+  render(
+    <>
+      <button type="button">behind</button>
+      <CommandPalette onOpenConnection={vi.fn()} onNewConnection={vi.fn()} onShowConnections={vi.fn()} onOpenSqliteFile={vi.fn()} onShowWorkspace={vi.fn()} />
+      <button type="button">after</button>
+    </>,
+  );
+  await user.keyboard(MOD_P);
+  const input = await screen.findByRole("combobox");
+  expect(input).toHaveFocus();
+  await user.tab();
+  expect(input).toHaveFocus();
+  await user.tab({ shift: true });
+  expect(input).toHaveFocus();
+  act(() => input.blur());
+  await user.tab();
+  expect(input).toHaveFocus();
+  await user.keyboard("{Escape}");
+  expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  // Closed: Tab moves through the page again.
+  screen.getByRole("button", { name: "behind" }).focus();
+  await user.tab();
+  expect(screen.getByRole("button", { name: "after" })).toHaveFocus();
+});
+
 test("a custom palette combination opens and closes it; Mod+P no longer does", async () => {
   useSettings.setState({ settings: { ...DEFAULT_SETTINGS, keymap: { "palette.all": "Alt+K" } } });
   const user = await open(MOD_P);
@@ -246,6 +274,24 @@ test("Mod+K picks a schema where the database cannot be switched; nothing when d
   useWorkspaces.setState({ workspaces: [workspace({ status: "disconnected" })] });
   await user.keyboard(MOD_K);
   expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+});
+
+test("ctrl_k_lists_redis_databases: Mod+K on a key-value workspace picks one of db0…dbN", async () => {
+  const dbs = ["db0", "db1", "db2", "db15"];
+  useWorkspaces.setState({
+    workspaces: [
+      workspace({ dialect: null, kind: "redis", capabilities: keyValueCapabilities, database: "db0", schemas: dbs, currentSchema: "db0" }),
+    ],
+  });
+  const user = await open(MOD_K);
+  const dialog = await screen.findByRole("dialog");
+  expect(within(dialog).getByRole("combobox")).toHaveAttribute("placeholder", strings.palette.schemaPlaceholder);
+  const listed = within(dialog).getAllByRole("option").map((o) => o.firstElementChild?.textContent);
+  expect(listed).toEqual(dbs);
+  // Logical databases are not switched like PostgreSQL's: no database list is asked.
+  expect(ipc.databasesList).not.toHaveBeenCalled();
+  await user.click(within(dialog).getByText("db15"));
+  expect(useWorkspaces.getState().workspaces[0].currentSchema).toBe("db15");
 });
 
 test("the toolbar's Open Anything and database buttons open the palette", async () => {
@@ -428,4 +474,115 @@ test("selected_row_contrast: the selected row is --accent-strong with white text
   expect(option.className).not.toMatch(/(^|\s)data-\[selected=true\]:bg-accent(\s|$)/);
   // White at 70 % over --accent-strong reads ≈3.5:1: the shortcut is opaque on the selected row.
   expect(option.querySelector("kbd")).toHaveClass("opacity-70", "group-data-[selected=true]:opacity-100");
+});
+
+test("palette_ranks_actions: the actions come best match first, not in registry order (#41)", async () => {
+  const user = await openActions();
+  await user.type(screen.getByRole("combobox"), "open");
+  // Both start with the word; the shorter title first (Open SQLite file… comes first in the registry).
+  const titles = screen.getAllByRole("option").map((o) => o.firstElementChild?.textContent);
+  expect(titles).toEqual([strings.palette.action.openHistory, strings.palette.action.openSqliteFile]);
+});
+
+test("palette_enter_selects: Enter runs the first match (#41)", async () => {
+  const user = await open(MOD_P);
+  await user.type(await screen.findByRole("combobox"), "order i");
+  await waitFor(() => expect(firstName()).toBe("order_items"));
+  await user.keyboard("{Enter}");
+  const w = useWorkspaces.getState().workspaces[0];
+  expect(w.tabs.find((t) => t.kind === "table")).toMatchObject({ object: { name: "order_items" } });
+  expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+});
+
+test("palette_stale_sub_list: a database list arriving late never replaces a newer one (#41)", async () => {
+  let late: (names: string[]) => void = () => {};
+  vi.mocked(ipc.databasesList)
+    .mockImplementationOnce(() => new Promise((resolve) => (late = resolve)))
+    .mockResolvedValueOnce(["b_one", "b_two"]);
+  useWorkspaces.setState({ workspaces: [workspace(), workspace({ id: "w2", connectionId: "c2" })] });
+  const user = await open(MOD_K);
+  await screen.findByText(strings.palette.loading);
+  await user.keyboard("{Escape}");
+  // Another workspace's list: the first one's answer comes after it.
+  act(() => useWorkspaces.setState({ activeWorkspaceId: "w2" }));
+  await user.keyboard(MOD_K);
+  await screen.findByText("b_one");
+  expect(ipc.databasesList).toHaveBeenLastCalledWith("w2");
+  await act(async () => late(["a_one"]));
+  expect(screen.queryByText("a_one")).not.toBeInTheDocument();
+  expect(screen.getByText("b_two")).toBeInTheDocument();
+});
+
+test("a database list failure says what failed (#41)", async () => {
+  vi.mocked(ipc.databasesList).mockRejectedValue({ kind: "io", message: "boom" });
+  await open(MOD_K);
+  expect(await screen.findByRole("alert")).toHaveTextContent(`${strings.palette.loadSubFailed}: boom`);
+});
+
+test("palette_closed_no_rerender: a closed palette does not re-render on workspace or catalog changes (#41)", async () => {
+  let renders = 0;
+  render(
+    <Profiler id="palette" onRender={() => renders++}>
+      <CommandPalette onOpenConnection={vi.fn()} onNewConnection={vi.fn()} onShowConnections={vi.fn()} onOpenSqliteFile={vi.fn()} onShowWorkspace={vi.fn()} />
+    </Profiler>,
+  );
+  const before = renders;
+  act(() => useWorkspaces.getState().openQueryTab("w1"));
+  act(() => useWorkspaces.setState({ workspaces: [workspace({ currentSchema: "audit" })] }));
+  act(() => useCatalog.setState({ catalogs: { w1: {} } }));
+  act(() => useConnections.setState({ items: [conn, { ...conn, id: "c2" }] }));
+  expect(renders).toBe(before);
+  // Open, it follows them.
+  await userEvent.setup().keyboard(MOD_P);
+  await screen.findByRole("dialog");
+  const open = renders;
+  act(() => useWorkspaces.getState().openQueryTab("w1"));
+  expect(renders).toBeGreaterThan(open);
+});
+
+// ---- Process list entry point (process list plan, Task 5) ----
+
+const WITH_PROCESSES = { ...sqlCapabilities("postgres"), processes: true };
+const processListOption = () =>
+  screen.queryAllByRole("option").find((o) => o.getAttribute("data-value") === "action:processes.open");
+
+test("palette_process_list_row: listed with its shortcut on a connected workspace that has the capability, and it asks for the dialog", async () => {
+  useWorkspaces.setState({ workspaces: [workspace({ capabilities: WITH_PROCESSES })], activeWorkspaceId: "w1" });
+  // The workspace's view is on screen (WorkspaceView offers its Process List).
+  useChrome.setState({ processListRequest: 0, processListHost: "w1" });
+  const user = await openActions();
+  const row = processListOption() as HTMLElement;
+  expect(row).toHaveTextContent(strings.palette.action.processList);
+  expect(within(row).getByText("Ctrl+.")).toBeInTheDocument();
+  await user.click(row);
+  expect(useChrome.getState().processListRequest).toBe(1);
+  expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+});
+
+test("palette_process_list_row: not listed without the capability", async () => {
+  useChrome.setState({ processListHost: "w1" });
+  await openActions();
+  expect(screen.getByText(strings.palette.action.newQuery)).toBeInTheDocument();
+  expect(processListOption()).toBeUndefined();
+  expect(screen.queryByText(strings.palette.action.processList)).not.toBeInTheDocument();
+});
+
+test("palette_process_list_row: not listed while the workspace is disconnected", async () => {
+  useWorkspaces.setState({
+    workspaces: [workspace({ capabilities: WITH_PROCESSES, status: "disconnected" })],
+    activeWorkspaceId: "w1",
+  });
+  useChrome.setState({ processListHost: "w1" });
+  const user = await openActions();
+  await user.type(screen.getByRole("combobox"), "process");
+  expect(processListOption()).toBeUndefined();
+  expect(screen.queryByText(strings.palette.action.processList)).not.toBeInTheDocument();
+});
+
+test("palette_process_list_row: not listed while the connection list is shown (no workspace view to open the dialog)", async () => {
+  useWorkspaces.setState({ workspaces: [workspace({ capabilities: WITH_PROCESSES })], activeWorkspaceId: "w1" });
+  useChrome.setState({ processListHost: null });
+  await openActions();
+  expect(screen.getByText(strings.palette.action.newQuery)).toBeInTheDocument();
+  expect(processListOption()).toBeUndefined();
 });

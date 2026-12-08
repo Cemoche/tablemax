@@ -5,7 +5,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use crate::driver::DriverKind;
-use crate::driver::tls::{SslConfig, default_ssl_mode};
+use crate::driver::tls::{SslConfig, default_ssl_mode_for};
 use crate::error::{AppError, AppResult, ErrorKind};
 use crate::secrets::{SecretKey, SecretKind, SecretStore};
 
@@ -114,6 +114,23 @@ pub struct MongoSettings {
     pub options: Vec<(String, String)>,
 }
 
+/// Redis-only connection settings (spec R7). A missing field takes its default.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct RedisSettings {
+    /// Splits key names into the namespace tree of the sidebar; `""` = a flat list. No
+    /// `\`, 8 characters at most (checked by the session manager).
+    pub separator: String,
+}
+
+impl Default for RedisSettings {
+    fn default() -> Self {
+        Self {
+            separator: ":".into(),
+        }
+    }
+}
+
 /// Persisted connection settings. Contains no secret fields.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -143,11 +160,58 @@ pub struct ConnectionConfig {
     /// MongoDB settings; `None` for the other drivers and for every config saved before.
     #[serde(default)]
     pub mongo: Option<MongoSettings>,
+    /// Redis settings; `None` for the other drivers and for every config saved before
+    /// (a Redis config without them uses the defaults).
+    #[serde(default)]
+    pub redis: Option<RedisSettings>,
 }
 
 pub struct ConnectionStore {
     conn: Mutex<Connection>,
 }
+
+/// The migrations of `app.db`, in order: entry `i` takes `PRAGMA user_version` from `i`
+/// to `i + 1`, in one transaction. A new one is appended (never edit, reorder or remove
+/// one) and stays additive, so the data of an older build keeps working.
+const MIGRATIONS: &[&str] = &[
+    // 1: saved connections (no secrets).
+    "CREATE TABLE IF NOT EXISTS connections(
+         id TEXT PRIMARY KEY,
+         name TEXT NOT NULL,
+         config_json TEXT NOT NULL
+     );",
+    // 2 (Plan 4): query history and the restorable session.
+    "CREATE TABLE IF NOT EXISTS query_history(
+         id INTEGER PRIMARY KEY,
+         connection_id TEXT NOT NULL,
+         sql TEXT NOT NULL,
+         executed_at INTEGER NOT NULL,
+         elapsed_ms INTEGER,
+         rows INTEGER,
+         error TEXT
+     );
+     CREATE INDEX IF NOT EXISTS query_history_by_connection
+         ON query_history(connection_id, executed_at DESC);
+     CREATE TABLE IF NOT EXISTS session_state(
+         id INTEGER PRIMARY KEY CHECK (id = 1),
+         version INTEGER NOT NULL,
+         json TEXT NOT NULL,
+         saved_at INTEGER NOT NULL
+     );",
+    // 3: metrics boards (`boards.rs`), one validated JSON document per board, names unique
+    // per connection; the UNIQUE index also serves lookups by connection.
+    "CREATE TABLE IF NOT EXISTS boards(
+         id TEXT PRIMARY KEY,
+         connection_id TEXT NOT NULL,
+         name TEXT NOT NULL,
+         json TEXT NOT NULL,
+         updated_at INTEGER NOT NULL,
+         UNIQUE(connection_id, name)
+     );",
+];
+
+/// The `user_version` the migrations bring `app.db` to.
+pub const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
 
 fn io_err(e: impl std::fmt::Display) -> AppError {
     AppError::new(ErrorKind::Io, format!("connection store: {e}"))
@@ -227,55 +291,36 @@ impl ConnectionStore {
         conn.execute_batch("PRAGMA secure_delete = ON;")
             .map_err(io_err)?;
         Self::migrate(&conn)?;
+        Self::drop_orphans(&conn);
         Ok(Self {
             conn: Mutex::new(conn),
         })
     }
 
+    /// Runs the migrations `app.db` has not seen yet, each in its own transaction. A
+    /// `user_version` higher than this build knows (a newer build's file) is left alone.
     fn migrate(conn: &Connection) -> AppResult<()> {
         let v: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .map_err(io_err)?;
-        if v < 1 {
-            conn.execute_batch(
-                "BEGIN;
-                 CREATE TABLE IF NOT EXISTS connections(
-                     id TEXT PRIMARY KEY,
-                     name TEXT NOT NULL,
-                     config_json TEXT NOT NULL
-                 );
-                 PRAGMA user_version = 1;
-                 COMMIT;",
-            )
-            .map_err(io_err)?;
-        }
-        if v < 2 {
-            // Plan 4: query history and the restorable session. Existing rows are kept.
-            conn.execute_batch(
-                "BEGIN;
-                 CREATE TABLE IF NOT EXISTS query_history(
-                     id INTEGER PRIMARY KEY,
-                     connection_id TEXT NOT NULL,
-                     sql TEXT NOT NULL,
-                     executed_at INTEGER NOT NULL,
-                     elapsed_ms INTEGER,
-                     rows INTEGER,
-                     error TEXT
-                 );
-                 CREATE INDEX IF NOT EXISTS query_history_by_connection
-                     ON query_history(connection_id, executed_at DESC);
-                 CREATE TABLE IF NOT EXISTS session_state(
-                     id INTEGER PRIMARY KEY CHECK (id = 1),
-                     version INTEGER NOT NULL,
-                     json TEXT NOT NULL,
-                     saved_at INTEGER NOT NULL
-                 );
-                 PRAGMA user_version = 2;
-                 COMMIT;",
-            )
-            .map_err(io_err)?;
+        let done = usize::try_from(v).unwrap_or(0);
+        for (i, sql) in MIGRATIONS.iter().enumerate().skip(done) {
+            let tx = conn.unchecked_transaction().map_err(io_err)?;
+            tx.execute_batch(sql).map_err(io_err)?;
+            tx.pragma_update(None, "user_version", i as i64 + 1)
+                .map_err(io_err)?;
+            tx.commit().map_err(io_err)?;
         }
         Ok(())
+    }
+
+    /// Boards whose connection is gone (an older build deleted the connection and left
+    /// them) are deleted. Best effort: a file this build cannot clean still opens.
+    fn drop_orphans(conn: &Connection) {
+        let _ = conn.execute(
+            "DELETE FROM boards WHERE connection_id NOT IN (SELECT id FROM connections)",
+            [],
+        );
     }
 
     /// Runs `f` on the store's connection (blocking; callers use `spawn_blocking`).
@@ -289,7 +334,7 @@ impl ConnectionStore {
     }
 
     /// Parses a stored config. A config saved before SSL settings existed (no `ssl`
-    /// key) gets the default mode for its host (`default_ssl_mode`), not the serde
+    /// key) gets the default mode for its host (`default_ssl_mode_for`), not the serde
     /// default: a remote host must not silently switch to unverified TLS. SQLite has
     /// no TLS and keeps the default.
     fn parse(json: &str) -> AppResult<ConnectionConfig> {
@@ -297,7 +342,7 @@ impl ConnectionStore {
         let legacy = value.get("ssl").is_none();
         let mut cfg: ConnectionConfig = serde_json::from_value(value).map_err(io_err)?;
         if legacy && cfg.kind != DriverKind::Sqlite {
-            cfg.ssl.mode = default_ssl_mode(&cfg.host, cfg.ssh.is_some());
+            cfg.ssl.mode = default_ssl_mode_for(cfg.kind, &cfg.host, cfg.ssh.is_some());
         }
         Ok(cfg)
     }
@@ -348,17 +393,37 @@ impl ConnectionStore {
         Ok(())
     }
 
+    /// True when a connection `id` is saved.
+    pub fn exists(&self, id: &str) -> AppResult<bool> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM connections WHERE id = ?1)",
+            params![id],
+            |r| r.get(0),
+        )
+        .map_err(io_err)
+    }
+
+    /// Deletes the connection, its workspaces in the stored session, its boards and its
+    /// history, in one transaction.
     pub fn delete(&self, id: &str) -> AppResult<()> {
         let conn = self.lock()?;
-        conn.execute("DELETE FROM connections WHERE id = ?1", params![id])
+        let tx = conn.unchecked_transaction().map_err(io_err)?;
+        // Its workspaces leave the stored session first (their tabs may hold SQL text the
+        // user typed); on failure the connection stays, so the delete can be retried.
+        crate::session_state::forget_connection(&tx, id)?;
+        // Its boards go with it (their queries may hold values, like the history).
+        tx.execute("DELETE FROM boards WHERE connection_id = ?1", params![id])
+            .map_err(io_err)?;
+        tx.execute("DELETE FROM connections WHERE id = ?1", params![id])
             .map_err(io_err)?;
         // The history of a connection goes with it (it may hold sensitive values).
-        conn.execute(
+        tx.execute(
             "DELETE FROM query_history WHERE connection_id = ?1",
             params![id],
         )
         .map_err(io_err)?;
-        Ok(())
+        tx.commit().map_err(io_err)
     }
 }
 
@@ -519,6 +584,7 @@ mod tests {
             ssh: None,
             safe_mode: None,
             mongo: None,
+            redis: None,
         }
     }
 
@@ -541,6 +607,23 @@ mod tests {
 
     fn open(dir: &tempfile::TempDir) -> ConnectionStore {
         ConnectionStore::open(&dir.path().join("sub").join("app.db")).unwrap()
+    }
+
+    #[test]
+    fn delete_is_one_transaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(&dir);
+        let sec = MemorySecretStore::new();
+        let c = save_connection(&store, &sec, cfg("a", PasswordMode::Ask), None, None).unwrap();
+        store
+            .with_conn(|c| c.execute_batch("DROP TABLE query_history").map_err(io_err))
+            .unwrap();
+        assert!(store.delete(&c.id).is_err());
+        assert_eq!(
+            store.get(&c.id).unwrap().name,
+            "a",
+            "the history delete failed: the row stays"
+        );
     }
 
     #[test]
@@ -711,8 +794,8 @@ mod tests {
     fn chmod_refused_by_the_file_system_is_tolerated() {
         use std::io::{Error, ErrorKind as IoKind};
         assert!(tolerate_no_chmod(Err(Error::from_raw_os_error(1))).is_ok());
-        #[cfg(target_os = "linux")]
-        assert!(tolerate_no_chmod(Err(Error::from_raw_os_error(95))).is_ok());
+        // This system's ENOTSUP: 95 on Linux, 45 on macOS.
+        assert!(tolerate_no_chmod(Err(Error::from_raw_os_error(libc::ENOTSUP))).is_ok());
         assert!(tolerate_no_chmod(Err(Error::from(IoKind::Unsupported))).is_ok());
         assert!(tolerate_no_chmod(Ok(())).is_ok());
         // Not found, EACCES, EIO... stay fatal.
@@ -1208,6 +1291,57 @@ mod tests {
     }
 
     #[test]
+    fn old_config_has_no_redis_settings() {
+        let json = r##"{"id":"pg","name":"old","color":"#888","envTag":"dev","kind":"postgres",
+            "host":"h","port":5432,"user":"u","database":null,"sqlitePath":null,
+            "passwordMode":"keyring","group":null}"##;
+        let cfg: ConnectionConfig = serde_json::from_str(json).unwrap();
+        assert_eq!(cfg.redis, None);
+        // A Redis config: the settings round-trip; a missing separator is ":".
+        let json = r##"{"id":"r","name":"cache","color":"#888","envTag":"dev","kind":"redis",
+            "host":"h","port":6379,"user":"","database":"3","sqlitePath":null,
+            "passwordMode":"none","group":null,
+            "ssl":{"mode":"verifyFull","caFile":null,"certFile":null,"keyFile":null},
+            "redis":{"separator":"/"}}"##;
+        let cfg: ConnectionConfig = serde_json::from_str(json).unwrap();
+        assert_eq!(cfg.kind, DriverKind::Redis);
+        assert_eq!(
+            cfg.redis,
+            Some(RedisSettings {
+                separator: "/".into()
+            })
+        );
+        let v = serde_json::to_value(&cfg).unwrap();
+        assert_eq!(v["redis"], serde_json::json!({"separator": "/"}));
+        assert_eq!(v["kind"], "redis");
+        let defaults: RedisSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(defaults.separator, ":");
+        assert_eq!(RedisSettings::default(), defaults);
+    }
+
+    #[test]
+    fn legacy_redis_config_without_ssl_gets_a_redis_mode() {
+        let json = |host: &str| {
+            format!(
+                r##"{{"id":"r","name":"n","color":"#888","envTag":"dev","kind":"redis",
+                "host":"{host}","port":6379,"user":"","database":null,"sqlitePath":null,
+                "passwordMode":"none","group":null}}"##
+            )
+        };
+        assert_eq!(
+            ConnectionStore::parse(&json("localhost")).unwrap().ssl.mode,
+            SslMode::Disable
+        );
+        assert_eq!(
+            ConnectionStore::parse(&json("cache.example.com"))
+                .unwrap()
+                .ssl
+                .mode,
+            SslMode::VerifyFull
+        );
+    }
+
+    #[test]
     fn mongo_settings_wire_shape() {
         let m = MongoSettings {
             srv: true,
@@ -1231,5 +1365,67 @@ mod tests {
             serde_json::to_value(DriverKind::MongoDb).unwrap(),
             serde_json::json!("mongoDb")
         );
+    }
+
+    /// Every table and index of the file, sorted.
+    fn schema(conn: &Connection) -> Vec<String> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT type || ' ' || name FROM sqlite_master
+                 WHERE name NOT LIKE 'sqlite_%' ORDER BY 1",
+            )
+            .unwrap();
+        stmt.query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    }
+
+    fn user_version(conn: &Connection) -> i64 {
+        conn.query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn every_older_version_migrates_to_the_latest() {
+        let dir = tempfile::tempdir().unwrap();
+        let fresh = dir.path().join("fresh.db");
+        drop(ConnectionStore::open(&fresh).unwrap());
+        let latest = schema(&Connection::open(&fresh).unwrap());
+        assert_eq!(SCHEMA_VERSION, MIGRATIONS.len() as i64);
+        for table in ["connections", "query_history", "session_state", "boards"] {
+            assert!(latest.contains(&format!("table {table}")), "{latest:?}");
+        }
+        for k in 0..MIGRATIONS.len() {
+            // A file written by the build whose last migration was number k.
+            let path = dir.path().join(format!("v{k}.db"));
+            {
+                let c = Connection::open(&path).unwrap();
+                for sql in &MIGRATIONS[..k] {
+                    c.execute_batch(sql).unwrap();
+                }
+                c.pragma_update(None, "user_version", k as i64).unwrap();
+            }
+            drop(ConnectionStore::open(&path).unwrap());
+            let c = Connection::open(&path).unwrap();
+            assert_eq!(user_version(&c), SCHEMA_VERSION, "from {k}");
+            assert_eq!(schema(&c), latest, "from {k}");
+        }
+    }
+
+    #[test]
+    fn a_newer_version_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.db");
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch("CREATE TABLE later(x);").unwrap();
+            c.pragma_update(None, "user_version", SCHEMA_VERSION + 5)
+                .unwrap();
+        }
+        drop(ConnectionStore::open(&path).unwrap());
+        let c = Connection::open(&path).unwrap();
+        assert_eq!(user_version(&c), SCHEMA_VERSION + 5);
+        assert_eq!(schema(&c), ["table later"]);
     }
 }

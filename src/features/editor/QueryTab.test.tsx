@@ -12,7 +12,7 @@ import { useChrome } from "../../stores/chrome";
 import { useConnections } from "../../stores/connections";
 import { useQueryRuns } from "../../stores/queryRuns";
 import { DEFAULT_SETTINGS, useSettings } from "../../stores/settings";
-import { type Workspace, useWorkspaces } from "../../stores/workspaces";
+import { type Workspace, sqlCapabilities, useWorkspaces } from "../../stores/workspaces";
 import type { DataGridProps } from "../grid/DataGrid";
 import { runEditorCommand } from "./editorCommands";
 import { QueryTab } from "./QueryTab";
@@ -313,6 +313,47 @@ test("a query tab keeps its database: a lost session reopens there after a datab
   await waitFor(() => expect(ipc.sqlExecute).toHaveBeenCalledTimes(2));
   expect(ipc.sqlSessionOpen).toHaveBeenLastCalledWith("w1", "app");
   expect(useWorkspaces.getState().workspaces[0].tabs[0]).toMatchObject({ sqlSessionId: "s2", database: "app" });
+});
+
+test("tab_keeps_its_database_when_the_workspace_switches", async () => {
+  // SQL Server switches database like PostgreSQL: the capability decides, not the dialect.
+  vi.mocked(ipc.sqlSessionClose).mockResolvedValue(undefined);
+  await setup("select 1", "sqlServer");
+  act(() => useWorkspaces.setState((s) => ({ workspaces: s.workspaces.map((w) => ({ ...w, database: "app" })) })));
+  await runAll();
+  await waitFor(() => expect(ipc.sqlExecute).toHaveBeenCalledTimes(1));
+  expect(ipc.sqlSessionOpen).toHaveBeenLastCalledWith("w1", "app");
+  expect(useWorkspaces.getState().workspaces[0].tabs[0]).toMatchObject({ sqlSessionId: "s1", database: "app" });
+  act(() => {
+    emit({ event: "statementFailed", data: { index: 0, error: { kind: "connectionLost", message: "lost" } } });
+    emit({ event: "batchFinished", data: { cancelled: false } });
+  });
+  // The workspace moved to another database meanwhile: the tab reopens on its own.
+  act(() => useWorkspaces.setState((s) => ({ workspaces: s.workspaces.map((w) => ({ ...w, database: "other" })) })));
+  vi.mocked(ipc.sqlSessionOpen).mockResolvedValue("s2");
+  await runAll();
+  await waitFor(() => expect(ipc.sqlExecute).toHaveBeenCalledTimes(2));
+  expect(ipc.sqlSessionOpen).toHaveBeenLastCalledWith("w1", "app");
+  expect(useWorkspaces.getState().workspaces[0].tabs[0]).toMatchObject({ sqlSessionId: "s2", database: "app" });
+});
+
+test("the reported capabilities decide whether a query tab pins a database, not the dialect", async () => {
+  // A PostgreSQL-dialect connection whose backend says it does not switch database.
+  const r = await setup("select 1");
+  r.unmount();
+  const ws = {
+    ...useWorkspaces.getState().workspaces[0],
+    database: "app",
+    capabilities: { ...sqlCapabilities("postgres"), databaseSwitch: false },
+  };
+  useWorkspaces.setState({ workspaces: [ws] });
+  const tab = ws.tabs[0];
+  if (tab.kind !== "query") throw new Error("x");
+  render(<QueryTab workspace={ws} tab={tab} />);
+  await act(async () => {});
+  await runAll();
+  await waitFor(() => expect(ipc.sqlExecute).toHaveBeenCalled());
+  expect(ipc.sqlSessionOpen).toHaveBeenCalledWith("w1", null);
 });
 
 test("only PostgreSQL query tabs pin a database", async () => {
@@ -634,8 +675,35 @@ test("the format command formats the whole text, and a parse error leaves it unt
   act(() => {
     runEditorCommand("t1", "format");
   });
-  expect(await screen.findByRole("status")).toHaveTextContent(strings.query.formatFailed);
+  await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent(strings.query.formatFailed));
   expect(view.state.doc.toString()).toBe("select (1");
+});
+
+test("the tab's notice is a live region already there, empty, before its first message (#42)", async () => {
+  editorMode.real = true;
+  await setup("select (1");
+  const region = screen.getByRole("status");
+  expect(region).toBeEmptyDOMElement();
+  act(() => {
+    runEditorCommand("t1", "format");
+  });
+  await waitFor(() => expect(region).toHaveTextContent(strings.query.formatFailed));
+  expect(screen.getByRole("status")).toBe(region);
+});
+
+test("the format command formats T-SQL in the real editor (brackets, N'…', TOP)", async () => {
+  editorMode.real = true;
+  await setup("select top 5 [my col], N'it''s' from [dbo].[t] where a = 1", "sqlServer");
+  const view = editorView();
+  act(() => {
+    expect(runEditorCommand("t1", "format")).toBe(true);
+  });
+  // sql-formatter's "transactsql": the brackets and the N prefix are kept as they are.
+  await waitFor(() =>
+    expect(view.state.doc.toString()).toBe(
+      "SELECT\n  TOP 5 [my col],\n  N'it''s'\nFROM\n  [dbo].[t]\nWHERE\n  a = 1",
+    ),
+  );
 });
 
 test("formatting is refused for MySQL text with DELIMITER lines (sql-formatter would break them)", async () => {
@@ -646,7 +714,7 @@ test("formatting is refused for MySQL text with DELIMITER lines (sql-formatter w
   act(() => {
     runEditorCommand("t1", "format");
   });
-  expect(await screen.findByRole("status")).toHaveTextContent(strings.query.formatDelimiter);
+  await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent(strings.query.formatDelimiter));
   expect(view.state.doc.toString()).toBe(sql);
   // A selection inside the `//` region is refused too, even without the DELIMITER line.
   act(() => view.dispatch({ selection: { anchor: 13, head: 13 + "create procedure p()".length } }));
@@ -1212,4 +1280,101 @@ test("a dialog that holds the focus keeps it; the focus request is still cleared
   expect(document.activeElement).toBe(field);
   expect(useWorkspaces.getState().focusTabId).toBeNull();
   dialog.remove();
+});
+
+describe("SQL Server: GO batches, T-SQL statements and the automatic TOP", () => {
+  const sent = (call = 0) => vi.mocked(ipc.sqlExecute).mock.calls[call][1];
+  const ctrlEnter = { key: "Enter", code: "Enter", keyCode: 13, ctrlKey: true };
+
+  test("run_all_sends_batches_on_sql_server", async () => {
+    await setup("DECLARE @x int = 1; SELECT @x;\nGO\nselect 1 drop table t\ngo 2 -- twice\n-- nothing here\nGO", "sqlServer");
+    await runAll();
+    await waitFor(() => expect(ipc.sqlExecute).toHaveBeenCalledTimes(1));
+    // One element per batch, whole: the variable and its SELECT travel together, and the
+    // backend classifies `select 1 drop table t` as the one text it is.
+    expect(sent()).toEqual(["DECLARE @x int = 1; SELECT @x;", "select 1 drop table t", "select 1 drop table t"]);
+  });
+
+  test("run_current_statement_sends_one_statement", async () => {
+    editorMode.real = true;
+    const sql = "DECLARE @x int = 1; SELECT @x;\nGO\nBEGIN TRY\n  SELECT 1;\n  SELECT 2;\nEND TRY\nBEGIN CATCH\n  THROW;\nEND CATCH;\nselect [a;b] from t";
+    await setup(sql, "sqlServer");
+    const view = editorView();
+    // The cursor in `SELECT @x`: that statement alone, cut at its `;`.
+    act(() => view.dispatch({ selection: { anchor: sql.indexOf("SELECT @x") + 3 } }));
+    press(view, ctrlEnter);
+    await waitFor(() => expect(ipc.sqlExecute).toHaveBeenCalledTimes(1));
+    expect(sent(0)).toEqual(["SELECT @x"]);
+    act(() => emit({ event: "batchFinished", data: { cancelled: false } }));
+    // The cursor inside the TRY block: the whole TRY / CATCH statement, `;` included.
+    act(() => view.dispatch({ selection: { anchor: sql.indexOf("SELECT 2") } }));
+    press(view, ctrlEnter);
+    await waitFor(() => expect(ipc.sqlExecute).toHaveBeenCalledTimes(2));
+    expect(sent(1)).toEqual(["BEGIN TRY\n  SELECT 1;\n  SELECT 2;\nEND TRY\nBEGIN CATCH\n  THROW;\nEND CATCH"]);
+    act(() => emit({ event: "batchFinished", data: { cancelled: false } }));
+    // A `;` in a bracketed name ends nothing.
+    act(() => view.dispatch({ selection: { anchor: sql.length } }));
+    press(view, ctrlEnter);
+    await waitFor(() => expect(ipc.sqlExecute).toHaveBeenCalledTimes(3));
+    expect(sent(2)).toEqual(["select [a;b] from t"]);
+  });
+
+  test("Run Selection sends the batches of the selection", async () => {
+    editorMode.real = true;
+    const sql = "select 0;\nDECLARE @x int = 1; SELECT @x;\nGO\nselect 2;\nselect 3";
+    await setup(sql, "sqlServer");
+    const view = editorView();
+    act(() => view.dispatch({ selection: { anchor: sql.indexOf("DECLARE"), head: sql.indexOf("select 3") } }));
+    press(view, ctrlEnter);
+    await waitFor(() => expect(ipc.sqlExecute).toHaveBeenCalledTimes(1));
+    expect(sent()).toEqual(["DECLARE @x int = 1; SELECT @x;", "select 2;"]);
+  });
+
+  test("a GO count over 1000 runs nothing and says why", async () => {
+    await setup("select 1\nGO 1001\nselect 2", "sqlServer");
+    await runAll();
+    expect(screen.getByRole("status")).toHaveTextContent(strings.sqlServer.editor.goCountTooLarge);
+    expect(ipc.sqlExecute).not.toHaveBeenCalled();
+    expect(ipc.sqlSessionOpen).not.toHaveBeenCalled();
+    await userEvent.clear(screen.getByLabelText("SQL editor"));
+    await userEvent.type(screen.getByLabelText("SQL editor"), "select 1");
+    await runAll();
+    await waitFor(() => expect(ipc.sqlExecute).toHaveBeenCalledTimes(1));
+    expect(sent()).toEqual(["select 1"]);
+    expect(screen.getByRole("status")).toBeEmptyDOMElement();
+  });
+
+  test("the automatic TOP goes on a batch that is one SELECT, and the confirmation shows the text that runs", async () => {
+    autoLimitSettings(true, 300);
+    await setup("select a from [dbo].[t]\nGO\nselect a from t delete from t\nGO\nselect distinct a from t;", "sqlServer");
+    expect(limitButton()).toHaveAttribute("data-tooltip", strings.sqlServer.editor.autoTopHint(300));
+    vi.mocked(ipc.sqlExecute).mockRejectedValueOnce({ kind: "confirmationRequired", message: "1" });
+    await runAll();
+    const texts = ["select TOP (300) a from [dbo].[t]", "select a from t delete from t", "select distinct TOP (300) a from t;"];
+    const dialog = await screen.findByRole("dialog");
+    const items = within(dialog).getAllByRole("listitem");
+    expect(items.map((li) => li.textContent)).toEqual(texts.map((t) => expect.stringContaining(t)));
+    expect(items[1]).toHaveAttribute("data-flagged", "true");
+    await userEvent.click(within(dialog).getByRole("button", { name: "Run" }));
+    await waitFor(() => expect(ipc.sqlExecute).toHaveBeenCalledTimes(2));
+    expect(sent(0)).toEqual(texts);
+    expect(sent(1)).toEqual(texts);
+    expect(vi.mocked(ipc.sqlExecute).mock.calls[1][3]).toBe(true);
+    act(() => resolveExec());
+  });
+
+  test("No limit: the batches go as they are written", async () => {
+    autoLimitSettings(false, 300);
+    await setup("select a from t", "sqlServer");
+    await runAll();
+    await waitFor(() => expect(ipc.sqlExecute).toHaveBeenCalledTimes(1));
+    expect(sent()).toEqual(["select a from t"]);
+  });
+
+  test("the other dialects still send statements, and know no GO line", async () => {
+    await setup("DECLARE @x int = 1; SELECT @x;\nGO\nselect 2", "mySql");
+    await runAll();
+    await waitFor(() => expect(ipc.sqlExecute).toHaveBeenCalledTimes(1));
+    expect(sent()).toEqual(["DECLARE @x int = 1", "SELECT @x", "GO\nselect 2"]);
+  });
 });

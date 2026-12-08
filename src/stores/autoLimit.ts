@@ -8,8 +8,7 @@ import { useWorkspaces } from "./workspaces";
  * The row limit of each SQL tab ("No limit ⌄" menu): the LIMIT its Run adds to SELECTs, or
  * none. A tab follows the settings (`autoLimitDefault` on: `autoLimitValue` rows; off: no
  * limit) until a limit is picked in its menu: that choice (rows, or null for No limit) is an
- * override, kept in memory only (not part of the session snapshot) and forgotten when the
- * tab closes.
+ * override, kept in the session snapshot (#37) and forgotten when the tab closes.
  */
 interface AutoLimitState {
   /** Tabs whose limit was picked by hand: rows, or null for No limit. */
@@ -56,13 +55,19 @@ export function limitMenuValues(settingValue: number, current: number | null): n
 
 /**
  * The texts a run of `stmts` sends: with `LIMIT <rows>` appended to the SELECTs when the tab
- * has a row limit (`autoLimitOf`). Computed once per run attempt; a confirmation shows and
- * resends this exact array (Ruling R10: what is shown is what runs).
+ * has a row limit (`autoLimitOf`); SQL Server gets `TOP (<rows>)`. Computed once per run
+ * attempt; a confirmation shows and resends this exact array (Ruling R10: what is shown is
+ * what runs).
  */
 export function autoLimitTexts(tabId: string, stmts: { text: string }[], dialect: Dialect): string[] {
   const rows = autoLimitOf(tabId);
   if (rows === null) return stmts.map((s) => s.text);
-  return stmts.map((s) => applyAutoLimit(s.text, dialect, rows));
+  // `GO 1000` gives the same batch a thousand times in a row: it is read once.
+  let last: { stmt: { text: string }; sent: string } | null = null;
+  return stmts.map((stmt) => {
+    if (last?.stmt !== stmt) last = { stmt, sent: applyAutoLimit(stmt.text, dialect, rows) };
+    return last.sent;
+  });
 }
 
 // Forget closed tabs.

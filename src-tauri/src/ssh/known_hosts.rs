@@ -11,8 +11,9 @@ pub enum HostKeyVerdict {
     Unknown {
         fingerprint: String,
     },
-    /// The host has recorded keys and none is the presented one (same algorithm or
-    /// not): never trusted.
+    /// A file records another key of the presented key's algorithm for the host
+    /// without the presented one, or the host has recorded keys and none is the
+    /// presented one (whatever their algorithm): never trusted.
     Changed {
         fingerprint: String,
     },
@@ -52,16 +53,67 @@ pub fn preferred_host_key_algorithms(recorded: &[Algorithm]) -> Vec<Algorithm> {
     first.into_iter().chain(rest).collect()
 }
 
+/// What one file says about the presented key.
 enum FileVerdict {
+    /// The file marks the presented key `@revoked` (the reason names the line).
+    Revoked(String),
+    /// The file records the presented key for the host, whatever else it records for
+    /// it (OpenSSH accepts any recorded key: one name may stand for several servers).
     Known,
+    /// Nothing recorded for the host.
     Unknown,
+    /// Keys recorded for the host, none the presented one, one of them of its type.
     Changed,
+    /// Keys recorded for the host, all of other types than the presented one.
+    OtherTypes,
     Unverifiable(String),
+}
+
+impl FileVerdict {
+    fn revoked(&self) -> Option<&str> {
+        match self {
+            FileVerdict::Revoked(reason) => Some(reason.as_str()),
+            _ => None,
+        }
+    }
+
+    fn unverifiable(&self) -> Option<&str> {
+        match self {
+            FileVerdict::Unverifiable(reason) => Some(reason.as_str()),
+            _ => None,
+        }
+    }
+}
+
+/// The line number of `path` that marks `key` `@revoked`, whatever the line's host
+/// pattern (stricter than OpenSSH, which applies it). Fields may be separated by spaces
+/// or tabs. A line whose key does not parse is skipped: it cannot hold the presented
+/// key, which did parse.
+fn revoked_line(path: &Path, key: &PublicKey) -> Result<Option<usize>, String> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    let revokes = |line: &str| {
+        let mut fields = line.split([' ', '\t']).filter(|f| !f.is_empty());
+        fields.next() == Some("@revoked")
+            && fields
+                .nth(2)
+                .and_then(|b64| russh::keys::parse_public_key_base64(b64).ok())
+                .is_some_and(|k| k.key_data() == key.key_data())
+    };
+    Ok(text.lines().position(revokes).map(|i| i + 1))
 }
 
 /// The keys `path` records for `host:port` (none when the file does not exist). The
 /// file is opened first: russh reads a file it cannot open (e.g. permission denied) as
 /// empty, which would turn a known host into a first contact.
+///
+/// Marker lines never count as keys of the host: russh takes `@revoked` /
+/// `@cert-authority` for the host pattern, which never matches. `revoked_line` reads
+/// the `@revoked` lines; a `@cert-authority` key is not a host key (host certificates
+/// are not trusted through a CA: only their underlying key is pinned).
 fn recorded_keys(path: &Path, host: &str, port: u16) -> Result<Vec<PublicKey>, String> {
     let reason = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
     match std::fs::File::open(path) {
@@ -75,19 +127,51 @@ fn recorded_keys(path: &Path, host: &str, port: u16) -> Result<Vec<PublicKey>, S
     }
 }
 
-/// russh's `check_known_hosts_path` only reports a changed key of the same algorithm
-/// and reads a recorded key of another algorithm as unknown: compare with every
-/// recorded key of the host instead.
+/// russh's `check_known_hosts_path` reads a recorded key of another algorithm as
+/// unknown: compare with every recorded key of the host instead.
 fn check_file(path: &Path, host: &str, port: u16, key: &PublicKey) -> FileVerdict {
-    match recorded_keys(path, host, port) {
-        Err(reason) => FileVerdict::Unverifiable(reason),
-        Ok(keys) if keys.is_empty() => FileVerdict::Unknown,
-        Ok(keys) if keys.iter().any(|k| k.key_data() == key.key_data()) => FileVerdict::Known,
-        Ok(_) => FileVerdict::Changed,
+    match revoked_line(path, key) {
+        Err(reason) => return FileVerdict::Unverifiable(reason),
+        Ok(Some(line)) => {
+            return FileVerdict::Revoked(format!(
+                "{}:{line} marks key {} as @revoked",
+                path.display(),
+                fingerprint(key)
+            ));
+        }
+        Ok(None) => {}
+    }
+    let keys = match recorded_keys(path, host, port) {
+        Ok(keys) => keys,
+        Err(reason) => return FileVerdict::Unverifiable(reason),
+    };
+    // Parsed RSA keys are all `Rsa { hash: None }`; ECDSA curves are distinct
+    // algorithms, as in OpenSSH.
+    let presented = key.algorithm();
+    if keys.is_empty() {
+        FileVerdict::Unknown
+    } else if keys.iter().any(|k| k.key_data() == key.key_data()) {
+        FileVerdict::Known
+    } else if keys.iter().any(|k| k.algorithm() == presented) {
+        FileVerdict::Changed
+    } else {
+        FileVerdict::OtherTypes
     }
 }
 
 impl KnownHosts {
+    /// Checks the presented key against both files taken together, so that how the
+    /// keys are split between them does not raise a false alarm. Refused (Unverifiable,
+    /// never a trust prompt) when any file marks it `@revoked`, whatever the host
+    /// pattern. Known when some file records the key and no file records another key of
+    /// its type without it. Keys of other types alone do not contradict a file that
+    /// records the presented key; when no file does, they make it Changed (the client
+    /// asks for the recorded types first).
+    ///
+    /// On the entries it reads, this never accepts a key OpenSSH would refuse: OpenSSH
+    /// accepts any recorded key of the host that is not revoked. russh does not match
+    /// every entry OpenSSH does (wildcard or negated host patterns, another letter case,
+    /// fields separated by tabs): such entries are not read.
     pub fn verify(&self, host: &str, port: u16, key: &PublicKey) -> HostKeyVerdict {
         let verdicts: Vec<FileVerdict> = self
             .system
@@ -96,24 +180,32 @@ impl KnownHosts {
             .map(|p| check_file(p, host, port, key))
             .collect();
         let fingerprint = fingerprint(key);
-        // Changed > Unverifiable > Known > Unknown.
-        if verdicts.iter().any(|v| matches!(v, FileVerdict::Changed)) {
+        let any = |want: fn(&FileVerdict) -> bool| verdicts.iter().any(want);
+        // Revoked > Changed > Unverifiable > Known > OtherTypes (Changed) > Unknown. An
+        // unreadable file may record the presented key, so it outranks OtherTypes but
+        // not a same-type conflict.
+        let revoked: Vec<&str> = verdicts.iter().filter_map(FileVerdict::revoked).collect();
+        if !revoked.is_empty() {
+            return HostKeyVerdict::Unverifiable {
+                reason: revoked.join("; "),
+            };
+        }
+        if any(|v| matches!(v, FileVerdict::Changed)) {
             return HostKeyVerdict::Changed { fingerprint };
         }
         let reasons: Vec<&str> = verdicts
             .iter()
-            .filter_map(|v| match v {
-                FileVerdict::Unverifiable(r) => Some(r.as_str()),
-                _ => None,
-            })
+            .filter_map(FileVerdict::unverifiable)
             .collect();
         if !reasons.is_empty() {
             return HostKeyVerdict::Unverifiable {
                 reason: reasons.join("; "),
             };
         }
-        if verdicts.iter().any(|v| matches!(v, FileVerdict::Known)) {
+        if any(|v| matches!(v, FileVerdict::Known)) {
             HostKeyVerdict::Known
+        } else if any(|v| matches!(v, FileVerdict::OtherTypes)) {
+            HostKeyVerdict::Changed { fingerprint }
         } else {
             HostKeyVerdict::Unknown { fingerprint }
         }
@@ -397,6 +489,7 @@ mod tests {
         assert_eq!(prefs[3], Algorithm::Ed25519);
     }
 
+    // Unix only: the file is made unreadable with mode 000, which Windows does not have.
     #[cfg(unix)]
     #[test]
     fn unreadable_file_is_unverifiable() {
@@ -411,6 +504,30 @@ mod tests {
         }
         let verdict = kh.verify("db.example", 22, &k);
         std::fs::set_permissions(&kh.app, std::fs::Permissions::from_mode(0o600)).unwrap();
+        match verdict {
+            HostKeyVerdict::Unverifiable { reason } => {
+                assert!(reason.contains("known_hosts"), "{reason}")
+            }
+            other => panic!("expected Unverifiable, got {other:?}"),
+        }
+    }
+
+    // Windows variant of the test above (no chmod there): another program holds the file
+    // open without sharing, so it cannot be opened for reading.
+    #[cfg(windows)]
+    #[test]
+    fn unreadable_file_is_unverifiable() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (kh, k) = (kh(dir.path()), key());
+        kh.trust("db.example", 22, &k).unwrap();
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&kh.app)
+            .unwrap();
+        let verdict = kh.verify("db.example", 22, &k);
+        drop(held);
         match verdict {
             HostKeyVerdict::Unverifiable { reason } => {
                 assert!(reason.contains("known_hosts"), "{reason}")
@@ -444,5 +561,231 @@ mod tests {
                 fingerprint: fingerprint(&k1)
             }
         );
+    }
+
+    /// `KnownHosts` with a system file holding `sys` and an app file holding `app`
+    /// (each a list of keys recorded for `db.example:22`).
+    fn two_files(dir: &Path, sys: &[&PublicKey], app: &[&PublicKey]) -> KnownHosts {
+        let kh = KnownHosts {
+            system: Some(dir.join("sys")),
+            ..kh(dir)
+        };
+        for k in sys {
+            let path = kh.system.as_ref().unwrap();
+            russh::keys::known_hosts::learn_known_hosts_path("db.example", 22, k, path).unwrap();
+        }
+        for k in app {
+            kh.trust("db.example", 22, k).unwrap();
+        }
+        kh
+    }
+
+    #[test]
+    fn other_algorithm_in_one_file_does_not_hide_the_key_known_by_the_other() {
+        let (ed, rsa) = (key(), rsa_key());
+        // System file: RSA; app file: the presented Ed25519 key.
+        let dir = tempfile::tempdir().unwrap();
+        let kh = two_files(dir.path(), &[&rsa], &[&ed]);
+        assert_eq!(kh.verify("db.example", 22, &ed), HostKeyVerdict::Known);
+        assert_eq!(kh.verify("db.example", 22, &rsa), HostKeyVerdict::Known);
+        // The other way round.
+        let dir = tempfile::tempdir().unwrap();
+        let kh = two_files(dir.path(), &[&ed], &[&rsa]);
+        assert_eq!(kh.verify("db.example", 22, &ed), HostKeyVerdict::Known);
+        assert_eq!(kh.verify("db.example", 22, &rsa), HostKeyVerdict::Known);
+        // ECDSA curves are distinct algorithms, like in OpenSSH.
+        let p384 = PrivateKey::random(
+            &mut rand::rng(),
+            Algorithm::Ecdsa {
+                curve: russh::keys::EcdsaCurve::NistP384,
+            },
+        )
+        .unwrap()
+        .public_key()
+        .clone();
+        let p256 = ecdsa_key();
+        let dir = tempfile::tempdir().unwrap();
+        let kh = two_files(dir.path(), &[&p384], &[&p256]);
+        assert_eq!(kh.verify("db.example", 22, &p256), HostKeyVerdict::Known);
+    }
+
+    #[test]
+    fn same_algorithm_key_in_another_file_is_still_changed() {
+        let (rsa, known, other) = (rsa_key(), key(), key());
+        // System file: RSA + another Ed25519 key; app file: the presented Ed25519 key.
+        let dir = tempfile::tempdir().unwrap();
+        let kh = two_files(dir.path(), &[&rsa, &other], &[&known]);
+        let changed = HostKeyVerdict::Changed {
+            fingerprint: fingerprint(&known),
+        };
+        assert_eq!(kh.verify("db.example", 22, &known), changed);
+        // The other way round: the conflicting key in the app file.
+        let dir = tempfile::tempdir().unwrap();
+        let kh = two_files(dir.path(), &[&known], &[&rsa, &other]);
+        assert_eq!(kh.verify("db.example", 22, &known), changed);
+    }
+
+    #[test]
+    fn key_recorded_nowhere_is_changed_when_both_files_record_other_algorithms() {
+        let (rsa, ec, presented) = (rsa_key(), ecdsa_key(), key());
+        let dir = tempfile::tempdir().unwrap();
+        let kh = two_files(dir.path(), &[&rsa], &[&ec]);
+        let before = std::fs::read_to_string(&kh.app).unwrap();
+        assert_eq!(
+            kh.verify("db.example", 22, &presented),
+            HostKeyVerdict::Changed {
+                fingerprint: fingerprint(&presented)
+            }
+        );
+        assert_eq!(std::fs::read_to_string(&kh.app).unwrap(), before);
+    }
+
+    #[test]
+    fn same_algorithm_keys_in_one_file_accept_any_of_them() {
+        // One name, several servers (OpenSSH accepts any recorded key): unchanged.
+        let (k1, k2) = (key(), key());
+        let dir = tempfile::tempdir().unwrap();
+        let kh = two_files(dir.path(), &[&k1, &k2], &[]);
+        assert_eq!(kh.verify("db.example", 22, &k1), HostKeyVerdict::Known);
+        assert_eq!(kh.verify("db.example", 22, &k2), HostKeyVerdict::Known);
+        // A third key of the same algorithm is a change.
+        let k3 = key();
+        assert_eq!(
+            kh.verify("db.example", 22, &k3),
+            HostKeyVerdict::Changed {
+                fingerprint: fingerprint(&k3)
+            }
+        );
+    }
+
+    #[test]
+    fn unreadable_entry_and_other_algorithm_elsewhere_is_unverifiable() {
+        // The unparsable system line may record the presented key: never Known, never
+        // offered for trust.
+        let (rsa, ed) = (rsa_key(), key());
+        let dir = tempfile::tempdir().unwrap();
+        let sys = dir.path().join("sys");
+        std::fs::write(&sys, "db.example ssh-ed25519 !!!notbase64!!!\n").unwrap();
+        let kh = KnownHosts {
+            system: Some(sys),
+            ..kh(dir.path())
+        };
+        kh.trust("db.example", 22, &rsa).unwrap();
+        assert!(matches!(
+            kh.verify("db.example", 22, &ed),
+            HostKeyVerdict::Unverifiable { .. }
+        ));
+        // A same-algorithm different key is a change whatever the other file holds.
+        kh.trust("db.example", 22, &key()).unwrap();
+        assert_eq!(
+            kh.verify("db.example", 22, &ed),
+            HostKeyVerdict::Changed {
+                fingerprint: fingerprint(&ed)
+            }
+        );
+    }
+
+    /// A marker line (`@revoked`, `@cert-authority`) for `key`.
+    fn marker_line(marker: &str, hosts: &str, key: &PublicKey) -> String {
+        format!("{marker} {hosts} {}\n", key.to_openssh().unwrap())
+    }
+
+    /// The verdict is a refusal naming the `@revoked` line (never a trust prompt).
+    fn assert_revoked(verdict: &HostKeyVerdict, key: &PublicKey, line: &str) {
+        match verdict {
+            HostKeyVerdict::Unverifiable { reason } => {
+                assert!(reason.contains(line), "{reason}");
+                assert!(reason.contains("@revoked"), "{reason}");
+                assert!(reason.contains(&fingerprint(key)), "{reason}");
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn revoked_key_alone_is_refused_and_never_trusted() {
+        let dir = tempfile::tempdir().unwrap();
+        let k = key();
+        let sys = dir.path().join("sys");
+        // Whatever the host pattern, and with tabs between the fields.
+        let line = marker_line("@revoked", "*", &k).replacen(' ', "\t", 2);
+        std::fs::write(&sys, format!("# revoked keys\n{line}")).unwrap();
+        let kh = KnownHosts {
+            system: Some(sys),
+            ..kh(dir.path())
+        };
+        let verdict = kh.verify("db.example", 22, &k);
+        assert_revoked(&verdict, &k, "sys:2");
+        // The tunnel trusts only `Unknown` with the accepted fingerprint: accepting this
+        // one writes nothing to the app file.
+        let accept = fingerprint(&k);
+        assert!(!matches!(
+            &verdict,
+            HostKeyVerdict::Unknown { fingerprint } if *fingerprint == accept
+        ));
+        assert!(!kh.app.exists());
+    }
+
+    #[test]
+    fn revoked_key_is_refused_even_if_the_other_file_trusts_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let k = key();
+        let kh = two_files(dir.path(), &[], &[&k]);
+        std::fs::write(
+            kh.system.as_ref().unwrap(),
+            marker_line("@revoked", "db.example", &k),
+        )
+        .unwrap();
+        assert_revoked(&kh.verify("db.example", 22, &k), &k, "sys:1");
+    }
+
+    #[test]
+    fn revoked_key_with_other_algorithms_recorded_is_refused() {
+        // System file: `@revoked K` and an RSA key of the host; app file: K.
+        let dir = tempfile::tempdir().unwrap();
+        let (k, rsa) = (key(), rsa_key());
+        let kh = two_files(dir.path(), &[&rsa], &[&k]);
+        let sys = kh.system.clone().unwrap();
+        let recorded = std::fs::read_to_string(&sys).unwrap();
+        let revoked = marker_line("@revoked", "db.example", &k);
+        std::fs::write(&sys, format!("{revoked}{recorded}")).unwrap();
+        assert_revoked(&kh.verify("db.example", 22, &k), &k, "sys:1");
+        // Also when the app file revokes it.
+        let dir = tempfile::tempdir().unwrap();
+        let kh = two_files(dir.path(), &[&k], &[&rsa]);
+        let app = std::fs::read_to_string(&kh.app).unwrap();
+        std::fs::write(&kh.app, format!("{app}{revoked}")).unwrap();
+        let line = format!("known_hosts:{}", app.lines().count() + 1);
+        assert_revoked(&kh.verify("db.example", 22, &k), &k, &line);
+    }
+
+    #[test]
+    fn revoked_lines_of_other_keys_change_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (k, other) = (key(), key());
+        let kh = two_files(dir.path(), &[], &[&k]);
+        let lines = format!(
+            "@revoked * ssh-ed25519 !!!notbase64!!!\n{}",
+            marker_line("@revoked", "db.example", &other)
+        );
+        std::fs::write(kh.system.as_ref().unwrap(), lines).unwrap();
+        assert_eq!(kh.verify("db.example", 22, &k), HostKeyVerdict::Known);
+    }
+
+    #[test]
+    fn cert_authority_keys_are_not_host_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ca, k) = (key(), key());
+        let kh = two_files(dir.path(), &[], &[]);
+        let sys = kh.system.clone().unwrap();
+        std::fs::write(&sys, marker_line("@cert-authority", "db.example", &ca)).unwrap();
+        // The CA key presented as a host key is not known by its CA line...
+        assert!(matches!(
+            kh.verify("db.example", 22, &ca),
+            HostKeyVerdict::Unknown { .. }
+        ));
+        // ...and a CA line does not contradict the host key trusted in the app file.
+        kh.trust("db.example", 22, &k).unwrap();
+        assert_eq!(kh.verify("db.example", 22, &k), HostKeyVerdict::Known);
     }
 }

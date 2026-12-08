@@ -25,6 +25,7 @@ beforeEach(() => {
 });
 
 interface SetupProps {
+  blocked?: string | null;
   open?: boolean;
   filters?: Filter[];
   combine?: FilterCombine;
@@ -33,10 +34,11 @@ interface SetupProps {
   start?: { column: string; seq: number } | null;
 }
 
-function ui({ open = true, filters = [], combine = "and", dialect = "postgres", focusSeq = 0, start = null }: SetupProps = {}) {
+function ui({ open = true, filters = [], combine = "and", dialect = "postgres", focusSeq = 0, start = null, blocked = null }: SetupProps = {}) {
   return (
     <FilterBar
       id="fb"
+      blocked={blocked}
       open={open}
       dialect={dialect}
       columns={cols}
@@ -87,6 +89,28 @@ test("apply_row_applies_only_that_filter: Apply and Enter apply their own row al
   await userEvent.type(value(1), "{Enter}");
   expect(onApply).toHaveBeenLastCalledWith([eq("status", "paid")], "and");
   expect(onApply).toHaveBeenCalledTimes(2);
+});
+
+test("while changes are pending Apply, Apply All and Clear are off and their tooltip says why", async () => {
+  const why = strings.grid.commitOrDiscardFirst;
+  const { rerender } = setup({ blocked: why });
+  await userEvent.type(value(1), "x");
+  const buttons = [
+    screen.getByRole("button", { name: f.applyRow(1) }),
+    screen.getByRole("button", { name: f.applyAll }),
+    screen.getByRole("button", { name: f.clear }),
+  ];
+  for (const b of buttons) {
+    expect(b).toHaveAttribute("aria-disabled", "true");
+    expect(b).toHaveAttribute("data-tooltip", why);
+    await userEvent.click(b);
+  }
+  expect(onApply).not.toHaveBeenCalled();
+  // Committed or discarded: on again.
+  rerender(ui({ blocked: null }));
+  for (const b of buttons) expect(b).not.toHaveAttribute("aria-disabled");
+  await userEvent.click(buttons[0]);
+  expect(onApply).toHaveBeenCalledWith([{ column: "status", op: "eq", values: ["x"] }], "and");
 });
 
 test("apply_all_and_or: Apply All joins the checked rows with AND or OR (buttons and Ctrl+Enter / Ctrl+Shift+Enter)", async () => {
@@ -408,6 +432,22 @@ test("a Raw SQL row says how it is read: filter syntax (bound) or SQL as written
     ],
     "and",
   );
+});
+
+test("a Raw SQL row with ILIKE on MySQL says to write LIKE and is not applied", async () => {
+  setup({ dialect: "mySql" });
+  await userEvent.selectOptions(column(1), f.rawSql);
+  const raw = screen.getByRole("textbox", { name: f.rawLabel(1) });
+  await userEvent.type(raw, "notes ILIKE 'a%'");
+  expect(within(rowGroup(1)).getByTestId("raw-reading")).toHaveTextContent(f.rawRead.useLike);
+  expect(raw).toHaveAccessibleDescription(`${f.ilikePostgresOnly("mySql")} ${f.rawRead.applyNote}`);
+  await userEvent.click(screen.getByRole("button", { name: f.applyRow(1) }));
+  expect(screen.getByRole("alert")).toHaveTextContent(f.ilikePostgresOnly("mySql"));
+  expect(onApply).not.toHaveBeenCalled();
+  // LIKE is applied.
+  await userEvent.clear(raw);
+  await userEvent.type(raw, "notes LIKE 'a%'{Enter}");
+  expect(onApply).toHaveBeenLastCalledWith([{ column: "notes", op: "like", values: ["a%"] }], "and");
 });
 
 test("applying one row sets the join control back to AND (what is applied now)", async () => {

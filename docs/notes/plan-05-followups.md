@@ -21,7 +21,7 @@ rulings are below.
 
 ### Task 2 — safe mode backend
 - Ruling R8: classifier details beyond the plan: EXPLAIN is a read only without any ANALYZE/ANALYSE token; a WITH holding any INSERT/UPDATE/DELETE/MERGE keyword is a write; `LOCK IN SHARE MODE` is a write; a string with several statements is a write; a store read failure at execute fails closed (`ConfirmAll`). The plan asks for "strict et prudent"; a false positive only costs a confirm click — cost if wrong: some harmless reads ask for confirmation on prod.
-- Ruling R9: a SELECT calling side-effecting functions (`nextval`, `pg_terminate_backend`, user functions) stays a read: the spec defines reads syntactically (first keyword) and a function deny-list would be incomplete and give false confidence — cost if wrong: such a SELECT runs on prod without confirmation in confirmWrites mode (confirmAll still covers it).
+- Ruling R9: a SELECT calling side-effecting functions (`nextval`, `pg_terminate_backend`, user functions) stays a read: the spec defines reads syntactically (first keyword) and a function deny-list would be incomplete and give false confidence — cost if wrong: such a SELECT runs on prod without confirmation in confirmWrites mode (confirmAll still covers it). SUPERSEDED (#374): `SELECT pg_terminate_backend(…)` running on prod without a confirmation is exactly what safe mode is there to stop. A query calling a built-in function with side effects is now a write: a curated per-dialect list in `src-tauri/src/safety/side_effects.rs`, with the rule for listing a function and its limits. The incompleteness R9 feared is real and stated there: user-defined functions and unlisted extensions stay reads.
 - Ruling R10: `confirmed` is a plain per-call flag, not bound to a hash of the statements shown; the frontend must resend exactly the statements it displayed (QueryTab does, and a test pins it) — cost if wrong: a frontend bug could confirm a different batch than shown.
 - Ruling R11: accepted the implementer's extension: unversioned `/*! … */` is also lexed both ways (a statement made only of an executable comment is a write), with new false positives (PG `explain (format 'json')`, MySQL `EXPLAIN FOR CONNECTION`, tables named like keywords), all fail-safe — cost if wrong: extra confirmation clicks on prod.
 
@@ -43,7 +43,7 @@ rulings are below.
 - Ruling B-R2: the backend `render_preview` (`dml.rs`) writes PostgreSQL literals as `E'…'` / `E'\\x…'`, like the frontend's `quoteString` / `bytesLiteral`, so the confirmation preview reads the same under any `standard_conforming_strings` (cec5bc3) — cost if wrong: none (display only).
 - Open: `conflictFor` ignores CodeMirror's built-in keys (Mod+F, Mod+Z, Mod+D…) and Glide's own keys (Ctrl+C / Ctrl+A); a custom binding wins (Prec.highest / capture), so nothing breaks silently, but the built-in stops working.
 - Open: Auto LIMIT per-tab overrides are kept in memory only, not in Plan 4's session snapshot (documented choice).
-- Open: filtered counts at a high `exact_count_threshold` hold the browse connection without a user-facing cancel (already in `plan-03-followups.md`, "Deferred (Task 8)").
+- Resolved by #45: a filtered count that runs long can be stopped from the footer (see `plan-03-followups.md`, "Deferred (Task 8)").
 
 ## Deferred minors
 
@@ -59,7 +59,7 @@ rulings are below.
 - Final fix wave: the font grammar is ASCII only, so a font whose name has non-ASCII letters (CJK font names…) cannot be set; widen to Unicode letters on both sides if users ask.
 
 ### Safe mode (Task 2, Task 3)
-- Task 2: MySQL lexers (safety.rs, mysql.rs `has_multiple_statements`) read every digit after `/*!` as the version, where MySQL reads 5–6; fail-safe.
+- Task 2: done (#51). It was not fail-safe in `safety.rs`: MySQL 8.4 reads five version digits (six only before a space) and MariaDB five or six, so in `/*!500001e1INTO @v */` the sixth digit starts the number `1e1` and `INTO` is a keyword. The classifier now reads five digits as the version, fewer as code, and calls six or more a write; the driver guard does not depend on the version (it refuses an executable comment that would not end at the same place whatever the server makes of it).
 - Task 3: cancelling ConfirmRunDialog dropped the tab's previous results: done in Task 6 (Phase A) (snapshot restored on refusal).
 - Task 3: ConfirmRunDialog: window-level Ctrl+T / Ctrl+W fired while it was open, and focus was not restored to the editor: done in Task 6 (Phase B) (023dc67 modal-aware shortcuts; 396553f, ea98060 `useRestoreFocus`). Escape worked only while focus was inside the overlay: done in Task 6 (Phase B) (41abddf: Escape on a `document` listener while mounted).
 - Task 3: ConfirmRunDialog's Tab trap still works only while focus is inside the overlay: after a click on a non-focusable area (focus on `<body>`), Tab moves to the first focusable element of the page, possibly behind the dialog. SettingsDialog has the same gap. Global shortcuts stay inert (the dialog is `aria-modal`), so nothing unsafe follows.

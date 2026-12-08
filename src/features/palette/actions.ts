@@ -1,5 +1,13 @@
 import { strings } from "../../lib/strings";
-import { type Tab, type Workspace, capabilitiesOf, useWorkspaces } from "../../stores/workspaces";
+import {
+  type Tab,
+  type Workspace,
+  canOpenBoards,
+  capabilitiesOf,
+  focusedPane,
+  paneTabs,
+  useWorkspaces,
+} from "../../stores/workspaces";
 import { useCatalog } from "../../stores/catalog";
 import { useChrome } from "../../stores/chrome";
 import { usePendingChanges } from "../../stores/pendingChanges";
@@ -52,6 +60,12 @@ const committing = (tabId: string) => {
 function others(c: ActionCtx): Tab[] {
   return c.workspace ? tabsByMru(c.workspace).filter((x) => x.id !== c.workspace?.activeTabId) : [];
 }
+
+/** The split of the workspace on screen, if it is split. */
+const splitOf = (c: ActionCtx) => c.workspace?.split ?? null;
+/** The active tab, when its pane has another one (the only tab of a pane does not move). */
+const movableTab = (c: ActionCtx) =>
+  c.workspace && c.tab && paneTabs(c.workspace, focusedPane(c.workspace)).length > 1 ? c.tab : null;
 
 export const ACTIONS: Action[] = [
   {
@@ -194,6 +208,71 @@ export const ACTIONS: Action[] = [
       const table = tableTab(c);
       if (table) useChrome.getState().requestReload(table.id);
     },
+  },
+  // The Process List (server admin spec §A.2): on a connected workspace whose connection lists
+  // its server's processes, while its view is on screen (`processListHost`: WorkspaceView owns
+  // the dialog and the shortcut; behind the connection list nobody would answer the request).
+  {
+    id: "processes.open",
+    title: t.processList,
+    when: (c) =>
+      connected(c) &&
+      c.workspace !== null &&
+      capabilitiesOf(c.workspace).processes &&
+      useChrome.getState().processListHost === c.workspace.id,
+    run: () => useChrome.getState().requestProcessList(),
+  },
+  // Split view (#267): layout only, so they stay in a workspace that is not connected. They
+  // act on the focused pane (the palette is outside the panes, opened from it), and the pane
+  // the action focuses takes the focus when the palette closes. `pane.split` is one toggle:
+  // Split Pane Right without a split, Close Split Pane with one, never both listed.
+  {
+    id: "pane.split",
+    title: t.splitRight,
+    when: (c) => c.workspace !== null && !splitOf(c),
+    run: (c) => c.workspace && useWorkspaces.getState().splitPane(c.workspace.id, "right"),
+  },
+  {
+    id: "pane.split",
+    title: t.closeSplit,
+    when: (c) => splitOf(c) !== null,
+    run: (c) => c.workspace && useWorkspaces.getState().closeSplit(c.workspace.id),
+  },
+  {
+    id: "pane.focusNext",
+    title: t.focusOtherPane,
+    when: (c) => splitOf(c) !== null,
+    run: (c) => c.workspace && useWorkspaces.getState().focusOtherPane(c.workspace.id),
+  },
+  {
+    id: "pane.moveTab",
+    title: t.moveTabToOtherPane,
+    when: (c) => splitOf(c) !== null && movableTab(c) !== null,
+    run: (c) => {
+      const tab = movableTab(c);
+      if (c.workspace && tab) useWorkspaces.getState().moveTabToOtherPane(c.workspace.id, tab.id);
+    },
+  },
+  // The other direction of a split (not the toggle: its key would close the split).
+  {
+    id: "pane.splitRight",
+    title: t.splitRight,
+    when: (c) => splitOf(c)?.direction === "down",
+    run: (c) => c.workspace && useWorkspaces.getState().splitPane(c.workspace.id, "right"),
+  },
+  {
+    id: "pane.splitDown",
+    title: t.splitDown,
+    when: (c) => c.workspace !== null && splitOf(c)?.direction !== "down",
+    run: (c) => c.workspace && useWorkspaces.getState().splitPane(c.workspace.id, "down"),
+  },
+  // Metrics boards: the workspace's board tab, shown or opened in the focused pane. No
+  // shortcut (spec M16), so not a keymap action.
+  {
+    id: "boards.open",
+    title: t.metricsBoard,
+    when: (c) => connected(c) && c.workspace !== null && canOpenBoards(capabilitiesOf(c.workspace)),
+    run: (c) => c.workspace && useWorkspaces.getState().openBoardTab(c.workspace.id),
   },
 ];
 

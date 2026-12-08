@@ -57,6 +57,8 @@ export const strings = {
     placeholder: "postgresql://user@host:5432/database",
     show: "Show URL",
     passwordNote: "The password in this URL will be pre-filled and is only saved when you save the connection.",
+    /** After an import whose URL had a password while the storage was not the keyring. */
+    passwordToKeyring: "The password from the URL is in the Password field: storage set to the keyring.",
     warningsTitle: "Warnings",
     open: "Import",
     cancel: "Cancel",
@@ -116,6 +118,9 @@ export const strings = {
     urlCopyFailed: "Could not copy the URL",
     colorLabel: (n: number) => `Color ${n}`,
     importUrl: "Import from URL…",
+    /** Under Host when it holds more than a server (a URL, user@host, a path, a space). Fixed text. */
+    hostOnly:
+      "Host takes a server name or IP address only: no user, password, path or space. To use a connection URL, choose Import from URL…",
   },
   env: { local: "local", dev: "dev", staging: "staging", prod: "prod" },
   safety: {
@@ -142,7 +147,9 @@ export const strings = {
     mySql: "MySQL",
     mariaDb: "MariaDB",
     sqlite: "SQLite",
+    sqlServer: "SQL Server",
     mongoDb: "MongoDB",
+    redis: "Redis",
   },
   passwordMode: {
     keyring: "Keyring",
@@ -197,6 +204,32 @@ export const strings = {
       "Traffic to this host may be unencrypted and its certificate is not checked: use a verify mode or an SSH tunnel.",
     unverifiedWarning:
       "The certificate of this host is not verified: traffic is encrypted, but anyone on the network path could pose as the server. Use a verify mode or an SSH tunnel.",
+  },
+  /** SQL Server (plan 2026-12-08 SQL Server step 1): each task adds keys to its own part only. */
+  sqlServer: {
+    // Task 3
+    url: { verifyCa: "verify-ca is not supported for SQL Server; using verify-full" },
+    // Task 6
+    editor: {
+      goCountTooLarge: "A GO count must be between 1 and 1000. Nothing was run.",
+      tooManyBatches: "The GO counts add up to more than 100,000 batch runs. Nothing was run.",
+      batchesTooLarge: "The GO counts repeat more than 16 million characters of SQL. Nothing was run.",
+      autoTopHint: (rows: number) => `Run adds TOP (${rows}) to a batch that is one SELECT without TOP or OFFSET`,
+    },
+    // Task 7
+    form: {
+      /** Placeholder of Database: what an empty one means. */
+      databasePlaceholder: "The login's default database",
+      /** Under Host when it names an instance (`server\INSTANCE`). Fixed text: nothing of what was typed. */
+      namedInstance:
+        "Named instances (server\\INSTANCE) are not supported yet: enter the server alone as Host and the instance's port as Port.",
+      /** Under Host for `tcp:server`, `np:…`, `lpc:…`, `admin:…`. */
+      protocolPrefix: "Protocol prefixes (tcp:, np:, lpc:, admin:) are not supported: enter the server name alone.",
+      /** Under Host for `(local)`, `(localdb)…` and `.`. */
+      localAlias: "(local), (localdb) and . are not supported: enter localhost or the server's name.",
+      /** Under Host for a comma that is not followed by a port (`server,1433` becomes Host and Port). */
+      commaPort: "After a comma, Host takes a port from 1 to 65535 (server,1433): or enter the port in Port.",
+    },
   },
   /** The MongoDB lines of the connection form (#70). */
   mongo: {
@@ -278,7 +311,7 @@ export const strings = {
     tabListLabel: "All tabs",
     tabListEmpty: "No matching tab",
     tabSwitcherLabel: "Recent tabs",
-    tabKind: { table: "Table", query: "Query" },
+    tabKind: { table: "Table", query: "Query", board: "Board" },
     switchDatabasePending: (n: number) =>
       `Commit or discard the ${n} pending change${n === 1 ? "" : "s"} first: switching the database closes the table tabs`,
     // #40: a second switch while one runs; the schemas of the new database failed.
@@ -288,16 +321,29 @@ export const strings = {
     // Plan 4 review fixes: a query tab keeps the database of its session.
     tabDatabase: (database: string) => `Runs on database ${database}`,
     dismissNotice: "Dismiss",
+    /** #44: the filter mark beside a filtered table tab's title (its tooltip and name). */
+    tabFiltered: (summary: string) => `Filtered: ${summary}`,
     // Task 4: capsule tab bar.
     back: "Back",
     forward: "Forward",
+    // The split button: a toggle (aria-pressed) that keeps this name; its tooltip says what a
+    // press does (#267).
     split: "Split view",
-    splitSoon: "Split view is not available yet",
+    splitRight: "Split Pane Right",
+    closeSplit: "Close Split Pane",
+    // Said to a screen reader when the layout changes (#267): the choice of a direction is heard.
+    splitAnnounce: { right: "Two panes, side by side", down: "Two panes, stacked", closed: "One pane" },
+    // Split view (#17, #266): the two panes' names (first, second) by direction, and their separator.
+    paneNames: { right: ["Left pane", "Right pane"], down: ["Top pane", "Bottom pane"] },
+    resizePanes: "Resize panes",
     tabMenu: {
       label: "Tab actions",
       newTab: "New tab",
       close: "Close",
       closeOthers: "Close others",
+      // #267: without a split the tab opens a pane on the right; with one it changes pane.
+      splitRight: "Split Right",
+      moveToOtherPane: "Move to Other Pane",
       rename: "Rename…",
       renameLabel: "Tab name",
       renameEmpty: "A tab needs a name",
@@ -408,6 +454,59 @@ export const strings = {
     copyFailed: (message: string) => `Could not copy: ${message}`,
     clipboardUnavailable: "the clipboard is not available",
   },
+  /** The Items tab of a key-value workspace (Redis plan, Task 8): databases and the key tree. */
+  keySidebar: {
+    label: "Keys",
+    treeLabel: "Keys of the database",
+    database: "Database",
+    /** A database in the picker: "db3 · 1,234 keys"; just its name while the count is unknown. */
+    databaseOption: (schema: string, keys: number | null) =>
+      keys === null ? schema : `${schema} · ${keys.toLocaleString("en-US")} ${keys === 1 ? "key" : "keys"}`,
+    search: "Search for key…",
+    searchLabel: "Search keys",
+    type: "Key type",
+    allTypes: "All types",
+    /** A segment between two separators with nothing in it ("a::b"), and the key named "". */
+    emptySegment: "(empty)",
+    /** A name too long to show: its start, its length and a fingerprint of the whole name. */
+    longName: (head: string, chars: number, fingerprint: string) =>
+      `${head}… (${chars.toLocaleString("en-US")} characters, #${fingerprint})`,
+    /** Accessible name of a key row: name, type, and "expires" when it has a TTL. */
+    keyRow: (name: string, kind: string, expires: boolean) => `${name}, ${kind}${expires ? ", expires" : ""}`,
+    /** Accessible name of a namespace row: name and loaded keys under it. */
+    folderRow: (name: string, count: number) =>
+      `${name}, ${count.toLocaleString("en-US")} ${count === 1 ? "key" : "keys"}`,
+    loading: "Loading keys…",
+    loaded: (loaded: number, total: number | null) =>
+      total === null
+        ? `${loaded.toLocaleString("en-US")} ${loaded === 1 ? "key" : "keys"} loaded`
+        : `${loaded.toLocaleString("en-US")} of ${total.toLocaleString("en-US")} keys loaded`,
+    scanning: "Scanning…",
+    scanDone: "End of the scan",
+    noKeys: "No keys in this database",
+    noMatch: "No matching key",
+    noMatchYet: "No matching key so far: load more to keep scanning",
+    capped: (cap: number) =>
+      `Only the first ${cap.toLocaleString("en-US")} keys are kept: narrow the search to see others`,
+    loadMore: "Load more",
+    loadAll: "Load all",
+    stop: "Stop",
+    refresh: "Refresh",
+    loadMoreHint: "Scan the next batch of keys",
+    loadAllHint: (cap: number) => `Scan to the end, up to ${cap.toLocaleString("en-US")} keys`,
+    stopHint: "Stop loading keys",
+    nothingMore: "Every key of the scan is loaded",
+    notLoading: "No scan is running",
+    scanFailed: (message: string) => `Could not load keys: ${message}`,
+    databasesFailed: (message: string) => `Could not count the keys: ${message}`,
+    menuLabel: "Key actions",
+    menu: {
+      copyName: "Copy Key Name",
+      openNewTab: "Open in New Tab",
+    },
+    /** After Copy Key Name on a name that is not text (bytes that are not UTF-8, a NUL). */
+    copiedEscaped: "Copied in its escaped form (\\xHH): this name is not plain text",
+  },
   /** The column of open connections (workspaces) on the far left. */
   connectionsColumn: {
     label: "Open connections",
@@ -492,6 +591,8 @@ export const strings = {
     editorLabel: "Cell value",
     editorLoading: "loading…",
     editorLoadFailed: (message: string) => `Could not load the full value: ${message}`,
+    /** A Duplicate whose long values were still loading when a commit started. */
+    duplicateNotAdded: "The duplicate was not added: a commit started while its values were loading.",
     menuLabel: "Row actions",
     /** The cell menu of a query result (read-only). */
     resultMenuLabel: "Result actions",
@@ -555,6 +656,16 @@ export const strings = {
     /** Drawn at the right of a foreign key cell that links to a row (Mod+click opens it). */
     fkIndicator: "↗",
     fkLinkButton: (table: string) => `→ ${table}`,
+    /** #44: a key whose referenced row cannot be opened; its menu entry (disabled) says why. */
+    openReferencedBlocked: (why: string) => `Open referenced row: ${why}`,
+    openReferencedInBlocked: (table: string, why: string) => `Open referenced row in ${table}: ${why}`,
+    fkBlocked: {
+      binary: "a binary key cannot be matched",
+      json: "a json key cannot be compared",
+      truncated: "the key is too long to match",
+    },
+    /** #44: above the copy entries when the rows copied hold pending changes. */
+    copyIncludesPending: "Copies include pending changes",
     /** Accessible names of the "Copy rows as" entries. */
     copyAs: {
       tsv: "Copy rows as TSV",
@@ -588,8 +699,9 @@ export const strings = {
       back: "Back",
     },
     discardTitle: "Discard pending changes?",
-    discardConfirm: (n: number) =>
-      `Discard ${n.toLocaleString("en-US")} pending ${n === 1 ? "change" : "changes"}?`,
+    /** `table` names the tab's table (split view: two tables may have pending changes). */
+    discardConfirm: (n: number, table?: string | null) =>
+      `Discard ${n.toLocaleString("en-US")} pending ${n === 1 ? "change" : "changes"}${table ? ` to ${table}` : ""}?`,
     discardConfirmWorkspace: (n: number, tabs: number) =>
       `Discard ${n.toLocaleString("en-US")} pending ${n === 1 ? "change" : "changes"} in ${tabs} ${tabs === 1 ? "tab" : "tabs"}?`,
     discardOk: "Discard",
@@ -629,6 +741,11 @@ export const strings = {
       indexHint: "Show the indexes",
     },
     countAtLeast: (n: number) => `${n.toLocaleString("en-US")}+`,
+    /** The button next to the counter while a count runs long (it holds the connection). */
+    countStop: "Stop counting",
+    countStopHint: "Stop counting the rows",
+    /** The counter after a stopped count: the range, of at least the rows seen so far. */
+    countCancelled: (range: string) => `${range}, count cancelled`,
   },
   filters: {
     /** The bottom bar's button (the count of applied filters). */
@@ -727,6 +844,13 @@ export const strings = {
     rawEmpty: "enter an SQL condition",
     rawOrNeedsSql:
       "Under OR, write this row as plain SQL with the database's own quoting (or one condition per row)",
+    /** A Raw SQL row with ILIKE on MySQL / SQLite, which have no ILIKE. */
+    ilikePostgresOnly: (dialect: "mySql" | "sqlite" | "sqlServer") =>
+      dialect === "mySql"
+        ? "ILIKE is PostgreSQL only: write LIKE, which ignores case on MySQL (except under a _bin collation)"
+        : dialect === "sqlite"
+          ? "ILIKE is PostgreSQL only: write LIKE, which ignores case on SQLite (ASCII letters)"
+          : "ILIKE is PostgreSQL only: write LIKE, which ignores case on SQL Server under a case-insensitive (CI) collation",
     /** How a Raw SQL row is read, shown next to it. */
     rawRead: {
       bound: "filter",
@@ -734,6 +858,8 @@ export const strings = {
       sql: "SQL",
       sqlHint: "Sent to the database as written",
       error: "needs SQL",
+      /** ILIKE on MySQL / SQLite / SQL Server (`ilikePostgresOnly`). */
+      useLike: "use LIKE",
       /** Added to each reading's long text. */
       applyNote: "This is how Apply All reads it; the row's own Apply always joins with AND.",
     },
@@ -777,6 +903,32 @@ export const strings = {
     generated: "generated",
     primary: "primary",
     openReferenced: (table: string) => `Open table ${table} in a new tab`,
+  },
+  /** Structure editing (plan 2026-12-08): one sub-object per task, each adds keys only to its own. */
+  structureEdit: {
+    // Task 12
+    store: {
+      rowChangesFirst: "Commit or discard the row changes first",
+      structureChangesFirst: "Commit or discard the structure changes first",
+      /** `n`: the failing statement of the commit, 1-based. */
+      statementFailed: (n: number, message: string) => `Statement ${n} failed: ${message}`,
+      partiallyApplied: (n: number) =>
+        `Only part of the commit was applied (${n.toLocaleString("en-US")} ${n === 1 ? "statement" : "statements"}): the other structure changes were discarded`,
+    },
+    // Task 13
+    changes: {
+      label: "Structure changes",
+    },
+    // Task 14
+    columns: {
+      add: "+ Column",
+      addHint: "Add a column",
+    },
+    // Task 15
+    indexes: {
+      add: "+ Index",
+      addHint: "Add an index",
+    },
   },
   settings: {
     open: "Settings",
@@ -860,6 +1012,10 @@ export const strings = {
     shortcutCollision: (label: string) => `Also used by ${label}. Change this shortcut or reset it.`,
     /** Who keeps a grid key (#149), in `shortcutConflict` / `shortcutCollision`. */
     gridKeysOwner: "the data grid",
+    /** Who keeps a key of CodeMirror's own (#41), in `shortcutConflict` / `shortcutCollision`. */
+    editorKeysOwner: "the SQL editor",
+    /** Who keeps Ctrl+C / X / V (#41), in `shortcutConflict` / `shortcutCollision`. */
+    clipboardKeysOwner: "copy, cut and paste",
     about: "About",
     version: "Version",
     versionUnknown: "…",
@@ -937,12 +1093,26 @@ export const strings = {
     "pane.split": "Split pane",
     "pane.focusNext": "Next pane",
     "pane.focusPrevious": "Previous pane",
+    "processes.open": "Show the process list",
   },
   session: {
     disconnected: "Disconnected",
     disconnectedHint: "Select a tab or reconnect to load its data.",
     reconnect: "Reconnect",
     connecting: "Connecting…",
+    // #37: the restored workspace's connection was deleted since.
+    connectionDeleted: "Its connection was deleted: this workspace cannot reconnect.",
+    closeWorkspace: "Close workspace",
+    // #37: quitting with pending grid changes (they are not kept in the session).
+    quitTitle: "Quit with pending changes?",
+    quitMessage: (n: number, tabs: number) =>
+      `${n.toLocaleString("en-US")} pending ${n === 1 ? "change" : "changes"} in ${tabs} ${tabs === 1 ? "tab" : "tabs"} ${n === 1 ? "is" : "are"} not committed. Quitting discards ${n === 1 ? "it" : "them"}.`,
+    quitOk: "Discard and quit",
+    quitCancel: "Cancel",
+    // A commit of some of them is running, or lost its connection: they may be written.
+    quitMessageUnsure: (n: number, tabs: number) =>
+      `${n.toLocaleString("en-US")} pending ${n === 1 ? "change" : "changes"} in ${tabs} ${tabs === 1 ? "tab" : "tabs"}: a commit is still running or its outcome is unknown, so quitting now may leave it applied or rolled back.`,
+    quitOkUnsure: "Quit anyway",
     // Plan 4 review fixes: the restored database could not be selected again.
     databaseFallback: (wanted: string, actual: string | null) =>
       `Database ${wanted} is unavailable: connected to ${actual ?? "the default database"} instead, and its table tabs were closed.`,
@@ -986,6 +1156,15 @@ export const strings = {
       discardChanges: "Discard changes",
       previewChanges: "Preview SQL",
       reloadTab: "Reload tab",
+      processList: "Process List",
+      // Split view (#267).
+      splitRight: "Split Pane Right",
+      splitDown: "Split Pane Down",
+      closeSplit: "Close Split Pane",
+      focusOtherPane: "Focus Other Pane",
+      moveTabToOtherPane: "Move Tab to Other Pane",
+      // Metrics boards (no shortcut, spec M16).
+      metricsBoard: "Metrics Board",
     },
   },
   // Plan 4 Task 8: query history panel (right side of the SQL tab).
@@ -1051,6 +1230,17 @@ export const strings = {
     insert: "Insert into SQL editor",
     rename: "Rename…",
     delete: "Delete",
+  },
+  /** A metrics board's layout grid (features/boards/BoardGrid): keyboard moves and their announcements. */
+  boardLayout: {
+    move: (title: string) => `Move ${title}`,
+    resize: (title: string) => `Resize ${title}`,
+    /** Read after the Move and Resize buttons' names. */
+    moveHint: "Arrow keys move the widget by one cell",
+    resizeHint: "Arrow keys change the widget's size by one cell",
+    /** Announced after each step; columns and rows count from 1. */
+    position: (title: string, column: number, row: number) => `${title}: column ${column}, row ${row}`,
+    size: (title: string, columns: number, rows: number) => `${title}: ${columns} columns by ${rows} rows`,
   },
   /** The unified toolbar at the top of the window (features/chrome). */
   toolbar: {
@@ -1122,6 +1312,309 @@ export const strings = {
     edit: "Edit",
     reconnect: "Reconnect",
     disconnect: "Disconnect",
+  },
+  /** ER diagrams (plan 2026-12-08-tablemax-er-diagrams-01): each task fills its own block. */
+  diagram: {
+    // Task 7
+    scene: {
+      /** The last row of a table box that does not show every column. */
+      moreColumns: (n: number) => `+ ${n.toLocaleString("en-US")} more ${n === 1 ? "column" : "columns"}`,
+      /** Under the name of a referenced table that the schema does not have. */
+      notFound: "not found",
+      /** The end of a name cut to fit its box. */
+      ellipsis: "…",
+      /** The canvas's accessible name and fallback text until the keyboard zone (Task 12) names the diagram. */
+      canvasLabel: (tables: number, relationships: number) =>
+        `Diagram: ${tables.toLocaleString("en-US")} ${tables === 1 ? "table" : "tables"}, ` +
+        `${relationships.toLocaleString("en-US")} ${relationships === 1 ? "relationship" : "relationships"}`,
+    },
+    // Task 8
+    tab: {},
+    // Task 9
+    canvas: {},
+    // Task 10
+    layout: {},
+    // Task 11
+    panel: {},
+    // Task 12
+    keyboard: {},
+    // Task 14
+    export: {},
+  },
+  /** The SVG charts of metrics board widgets (features/boards/charts). */
+  charts: {
+    /** A bar chart's summary, its accessible name after the widget title. */
+    barSummary: (categories: number, series: number) =>
+      `Bar chart, ${categories.toLocaleString("en-US")} ${categories === 1 ? "category" : "categories"}, ${series} series`,
+    lineSummary: (points: number, series: number) =>
+      `Line chart, ${points.toLocaleString("en-US")} ${points === 1 ? "point" : "points"}, ${series} series`,
+    /** The chart's accessible name: the widget title (when there is one), then the summary. */
+    label: (title: string, summary: string) => (title ? `${title}: ${summary}` : summary),
+    legend: "Legend",
+    /** A missing value (NULL) in the data table. */
+    noValue: "—",
+    /** The end of a category label cut to fit under its bar. */
+    ellipsis: "…",
+    /** Thousands, millions, billions, trillions on a value axis (25K, 1.5M). */
+    compactUnits: ["K", "M", "B", "T"],
+    months: ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"],
+    /** Time axis labels: a day ("Dec 9"), a month ("Jan 2027"). */
+    dayLabel: (month: string, day: number) => `${month} ${day}`,
+    monthLabel: (month: string, year: number) => `${month} ${year}`,
+  },
+  widgets: {
+    /** A widget whose query has not answered yet. */
+    noData: "No data yet",
+    noRows: "No rows",
+    /** The statement ran but gave no result set (nothing a widget can show). */
+    noResultSet: "The query returned no result set.",
+    /** A value widget whose value column is not in the result. */
+    noValue: "No value to show",
+    /** A chart without a single number to draw. */
+    noNumbers: "No numeric values to draw",
+    /** A widget body that failed to draw (the board keeps running). */
+    renderFailed: "This widget could not be drawn.",
+    /** The backend kept only the first rows of the result. */
+    truncated: (rows: number) => `Showing the first ${rows.toLocaleString("en-US")} rows`,
+    missingColumns: (names: readonly string[]) =>
+      `${names.length === 1 ? "Column" : "Columns"} not found: ${names.join(", ")}`,
+    ignoredValues: (n: number) =>
+      `${n.toLocaleString("en-US")} ${n === 1 ? "value is not a number and was" : "values are not numbers and were"} left out`,
+    barsCapped: (shown: number, total: number) =>
+      `Showing the first ${shown.toLocaleString("en-US")} of ${total.toLocaleString("en-US")} categories`,
+    rowsWithoutX: (n: number) =>
+      `${n.toLocaleString("en-US")} ${n === 1 ? "row has" : "rows have"} no X value and ${n === 1 ? "was" : "were"} left out`,
+    /** The X column of a "Time of refresh" line chart, in its data table. */
+    refreshTime: "Time",
+    showData: "Show data",
+    showChart: "Show chart",
+    /** The data table of a chart (its caption and its scrolling region), after the widget title. */
+    chartData: (title: string) => (title ? `${title}: data` : "Chart data"),
+    /** The list of notes under a widget (rows cut, columns not found…). */
+    notes: "Notes",
+  },
+  /** Errors the metrics board runner makes itself (features/boards/useBoardRunner). */
+  boardRunner: {
+    /** A query, or the opening of the session, that got no answer before the runner's deadline. */
+    noAnswer: (seconds: number) => `The database did not answer within ${seconds} s`,
+    /** A preview given up because its board tab was left or closed (error kind `cancelled`). */
+    cancelled: "query cancelled",
+  },
+  /** The Metrics Board tab and its list of boards (features/boards/BoardTab, BoardList). */
+  boards: {
+    /** The tab's title until a board is shown. */
+    tabTitle: "Metrics Board",
+    listLabel: "Boards",
+    /** The listbox inside that section. */
+    listboxLabel: "Board list",
+    newBoard: "New Board",
+    rename: "Rename",
+    duplicate: "Duplicate",
+    delete: "Delete",
+    /** Rename, Duplicate and Delete without a board selected. */
+    selectFirst: "Select a board first",
+    /** The name of a new board: "Board 1", "Board 2"… */
+    defaultName: (n: number) => `Board ${n}`,
+    /** The name of a duplicate: "Sales copy", then "Sales copy 2"… */
+    copyName: (name: string, n: number) => (n <= 1 ? `${name} copy` : `${name} copy ${n}`),
+    /** A stored board whose name is empty. */
+    unnamed: "Untitled board",
+    widgetCount: (n: number) => (n === 1 ? "1 widget" : `${n.toLocaleString("en-US")} widgets`),
+    /** A row of the list as it is read: its name, then its count ("Board 52, 0 widgets", never "Board 520 widgets"). */
+    rowLabel: (name: string, count: string) => `${name}, ${count}`,
+    renameLabel: "Board name",
+    nameEmpty: "Name the board.",
+    nameTaken: (name: string) => `A board named "${name}" already exists.`,
+    deleteTitle: "Delete board",
+    deleteBody: (name: string, widgets: number) =>
+      widgets === 0
+        ? `Delete "${name}"? This cannot be undone.`
+        : `Delete "${name}" and its ${widgets === 1 ? "widget" : `${widgets.toLocaleString("en-US")} widgets`}? This cannot be undone.`,
+    deleteConfirm: "Delete",
+    cancel: "Cancel",
+    loading: "Loading…",
+    retry: "Try again",
+    listFailed: (message: string) => `Could not load the boards: ${message}`,
+    listCut: (shown: number) => `Showing the first ${shown.toLocaleString("en-US")} boards.`,
+    empty: "No boards yet",
+    emptyHint: "Create one with New Board.",
+    /** Announced after each change of the list. */
+    created: (name: string) => `${name} created`,
+    renamed: (name: string) => `Renamed to ${name}`,
+    duplicated: (name: string) => `${name} created`,
+    deleted: (name: string) => `${name} deleted`,
+    actionFailed: (message: string) => `Boards: ${message}`,
+    changedElsewhere: "This board was changed in another tab; it was reloaded.",
+    /** The board a restored tab showed is not in the list any more; another one is shown. */
+    missing: "The board this tab showed no longer exists.",
+    foreign: "This board belongs to another connection.",
+    unreadable: "This board could not be read.",
+    loadFailed: (message: string) => `Could not load the board: ${message}`,
+    saveFailed: (message: string) => `Could not save the board: ${message}`,
+    noWidgets: "This board has no widgets yet.",
+    choose: "Select a board in the list.",
+    /** A board tab on a connection without metrics boards (restored from another version or connection kind). */
+    unavailable: "Metrics boards are not available on this connection.",
+    closeTab: "Close tab",
+  },
+  /** The Process List dialog (server sessions; plan process-list-01). */
+  processes: {
+    title: "Process List",
+    close: "Close",
+    filter: "Filter processes",
+    database: "Database",
+    allDatabases: "All databases",
+    hideIdle: "Hide idle",
+    hideBackground: "Hide background",
+    autoRefresh: "Auto refresh",
+    autoRefreshOff: "Off",
+    autoRefreshEvery: (seconds: number) => `${seconds} s`,
+    refresh: "Refresh",
+    loading: "Reading the process list…",
+    count: (shown: number, total: number) =>
+      `${shown.toLocaleString("en-US")} of ${total.toLocaleString("en-US")} ${total === 1 ? "process" : "processes"}`,
+    updatedAt: (time: string) => `Updated at ${time}`,
+    gridLabel: "Processes",
+    columns: {
+      id: "ID",
+      user: "User",
+      host: "Host",
+      database: "Database",
+      application: "Application",
+      state: "State",
+      wait: "Waiting",
+      seconds: "Time",
+      transactionSeconds: "Transaction",
+      query: "Query",
+    },
+    sortAsc: "▲",
+    sortDesc: "▼",
+    empty: "No process matches the filters.",
+    loadFailed: (message: string) => `Could not read the process list: ${message}`,
+    /** The reason given to `loadFailed` when the workspace is not connected. */
+    disconnected: "the connection is closed",
+    truncated: (read: number) =>
+      `The server has more processes: only the first ${read.toLocaleString("en-US")} were read.`,
+    capped: (shown: number, matching: number) =>
+      `Showing the first ${shown.toLocaleString("en-US")} of ${matching.toLocaleString("en-US")} matching processes. Filter the list to see the others.`,
+    rightsNote:
+      "Only the sessions your account may see are listed: MySQL and MariaDB show other accounts' sessions only with the PROCESS privilege, and PostgreSQL hides other roles' statements without pg_read_all_stats.",
+    statement: "Statement",
+    statementOf: (id: number) => `Statement of process ${id}`,
+    statementHint: "Select a process to read its whole statement.",
+    noStatement: "This process shows no statement.",
+    ellipsis: "…",
+    duration: {
+      seconds: (s: number) => `${s} s`,
+      minutes: (m: number, s: number) => `${m} min ${String(s).padStart(2, "0")} s`,
+      hours: (h: number, m: number) => `${h} h ${String(m).padStart(2, "0")} min`,
+      days: (d: number, h: number) => `${d} d ${h} h`,
+    },
+    /** Stopping processes: the two actions, their confirmation and their results. */
+    kill: {
+      query: "Kill Query",
+      connection: "Kill Connection",
+      queryHint: "Stop the running statement of the selected processes; their sessions stay connected",
+      connectionHint: "Close the sessions of the selected processes; their open transactions are rolled back",
+      needSelection: "Select one or more processes first",
+      noSession: "The process list is not connected",
+      busy: "A kill is already in progress",
+      title: {
+        query: (n: number) => (n === 1 ? "Kill query?" : `Kill ${n.toLocaleString("en-US")} queries?`),
+        connection: (n: number) => (n === 1 ? "Kill connection?" : `Kill ${n.toLocaleString("en-US")} connections?`),
+      },
+      consequence: {
+        query: (n: number) =>
+          n === 1
+            ? "The running statement stops; the session stays connected."
+            : "The running statements stop; the sessions stay connected.",
+        connection: (n: number) =>
+          n === 1
+            ? "The session is closed and its open transaction is rolled back."
+            : "The sessions are closed and their open transactions are rolled back.",
+      },
+      on: (connection: string) => `Connection ${connection}`,
+      statements: (n: number) => (n === 1 ? "The statement that will be sent:" : "The statements that will be sent:"),
+      /** One target: its id, then who it is as the list showed it when the confirmation opened. */
+      target: (id: number, user: string | null, host: string | null, database: string | null) =>
+        [`Process ${id}`, [user, host].filter(Boolean).join("@"), database].filter(Boolean).join(" · "),
+      cancel: "Cancel",
+      confirm: {
+        query: (n: number) => (n === 1 ? "Kill Query" : `Kill ${n.toLocaleString("en-US")} Queries`),
+        connection: (n: number) => (n === 1 ? "Kill Connection" : `Kill ${n.toLocaleString("en-US")} Connections`),
+      },
+      alreadySent: "Already sent: waiting for the server",
+      results: "Kill results",
+      sending: (n: number) =>
+        n === 1
+          ? "Checking 1 process, then sending the kill…"
+          : `Checking ${n.toLocaleString("en-US")} processes, then sending the kill…`,
+      summary: (killed: number, failed: number) =>
+        failed === 0
+          ? `${killed.toLocaleString("en-US")} killed`
+          : `${killed.toLocaleString("en-US")} killed, ${failed.toLocaleString("en-US")} failed`,
+      killedLine: { query: (id: number) => `${id}: query killed`, connection: (id: number) => `${id}: connection killed` },
+      failedLine: (id: number, error: string) => `${id}: ${error}`,
+      /** Reasons written by the interface (the others are the server's own messages). */
+      otherSession: "not sent: another session has this id now",
+      gone: "not sent: it is not in the process list any more",
+      idleNow: "not sent: it is idle, there is no statement to stop",
+      otherQuery: "not sent: it runs another statement now",
+      reconnected: "not sent: the process list reconnected after this was confirmed",
+      noOutcome: "no result was reported for this process",
+      otherStatement: (sql: string) => `a statement other than the confirmed one was reported: ${sql}`,
+      previewMismatch: "the statements returned do not match the selected processes",
+      previewFailed: (message: string) => `Could not prepare the kill: ${message}`,
+      notSent: (message: string) => `Nothing was sent: ${message}`,
+      checkFailed: (message: string) => `the processes could not be checked before the kill (${message})`,
+      requestFailed: (message: string) =>
+        `The kill request failed: ${message}. No process is confirmed as killed; check the refreshed list.`,
+      dismiss: "Dismiss",
+    },
+  },
+  /** Progress and the transfer center (features/transfer, stores/transfers). Names and paths are data: never put them in a string here. */
+  transfer: {
+    center: "Transfers",
+    centerLabel: (running: number) =>
+      running === 0 ? "Transfers" : `Transfers, ${running} running`,
+    list: "Transfers",
+    /** The badge of running transfers, above 9. */
+    badgeMax: "9+",
+    /** Before the last two parts of a long path. */
+    pathLead: "…/",
+    /** Names the progress bar (a transfer's title is its aria-labelledby). */
+    progressValue: (pct: number, rows: string) => `${pct}%, ${rows}`,
+    kind: { export: "Export", import: "Import" },
+    status: { running: "Running", finished: "Done", failed: "Failed", cancelled: "Cancelled" },
+    cancelling: "Cancelling…",
+    cancelWait: "Cancelling: waiting for the transfer to stop.",
+    cancelFailed: (message: string) => `Could not cancel: ${message}`,
+    rows: (n: number) => `${n.toLocaleString("en-US")} ${n === 1 ? "row" : "rows"}`,
+    line: (n: number) => `Line ${n.toLocaleString("en-US")}`,
+    runInBackground: "Run in Background",
+    cancel: "Cancel",
+    copyPath: "Copy path",
+    copied: "Path copied",
+    copyFailed: "Could not copy the path",
+    close: "Close",
+    dismiss: "Dismiss",
+    notes: "Notes",
+    /** A failed or cancelled export wrote nothing under the chosen name (part files are removed). */
+    noFileExport: "No file was written. A file that already had this name is unchanged.",
+    /** A failed or cancelled import is one transaction: rolled back. */
+    nothingImported: "Nothing was imported: the transaction was rolled back.",
+    announce: {
+      finished: (name: string) => `Transfer finished: ${name}`,
+      cancelled: (name: string) => `Transfer cancelled: ${name}`,
+      failed: (name: string) => `Transfer failed: ${name}`,
+    },
+    sizeUnits: ["B", "KB", "MB", "GB", "TB"],
+    size: (value: string, unit: string) => `${value} ${unit}`,
+    elapsed: {
+      seconds: (s: number) => `${s} s`,
+      minutes: (m: number, s: number) => `${m} min ${String(s).padStart(2, "0")} s`,
+      hours: (h: number, m: number) => `${h} h ${String(m).padStart(2, "0")} min`,
+    },
   },
   selectPrompt: "Select a connection or create a new one",
   unknownError: "Something went wrong",

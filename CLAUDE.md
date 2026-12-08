@@ -22,8 +22,10 @@ Any global rule about Azure DevOps, Ticky, `develop` or Husky hooks does not app
 - `scripts/` — test stack (`test-dbs.sh`, `test-secrets.sh`), `demo-db.sh`, team tooling
   (`plan-to-issues.mjs`, `github-bootstrap.sh`, `check-no-secrets.sh`), release checks
   (`release-bump.sh`, `release-check-version.sh`, `release-smoke.sh`, `release-files.sh`,
-  `release-tools.sh`: pinned AppImage tools) and their tests.
-- `tests/docker/` — test container files (PostgreSQL TLS entrypoint, test sshd).
+  `release-tools.sh`: pinned AppImage tools) and their tests, CI package install
+  (`ci-apt-install.sh`: time-limited downloads, falls back to the main Ubuntu archive).
+- `tests/docker/` — test container files (PostgreSQL TLS entrypoint, test sshd, ClickHouse
+  server and user settings).
 - `docker-compose.test.yml` — test databases and sshd.
 - `.claude/` — shared Claude Code config: `settings.json`, `hooks/`, `skills/` (the workflow below).
 - `.github/` — issue forms, PR template, CI (`workflows/ci.yml`), Linux release (`workflows/release.yml`).
@@ -38,6 +40,7 @@ pnpm lint                      # tsc (src + vite/vitest configs) + cargo clippy 
 pnpm test:rust                 # starts the test databases, then cargo test
 pnpm demo:db                   # seeds a demo database and registers demo connections
 scripts/test-dbs.sh up|down|env  # test containers; `env` prints the TABLEMAX_TEST_* exports
+TABLEMAX_TEST_SQLSERVER=1 pnpm test:rust   # the same with SQL Server (on demand: about 2 GB of RAM)
 pnpm test:hooks                # tests of the Claude Code hooks
 bash scripts/check-no-secrets.sh   # no token or private key in tracked files
 ```
@@ -86,7 +89,7 @@ works by hand.
   `revert`/`am` on a `main`/`master` checkout of this repo (gitignored files excepted);
   `.claude/settings.json` asks before `git push` and GitHub writes (`gh issue create|edit`,
   `gh pr create|edit|merge`) and denies force pushes, pushes to `main` and
-  `gh pr merge --admin`; CI runs on every PR (open one, a draft is fine, to get CI on a branch). No branch protection is configured on
+  `gh pr merge --admin`; CI runs on every PR (open one, a draft is fine, to get CI on a branch) and on every push to `main`. No branch protection is configured on
   GitHub yet, so GitHub itself enforces nothing.
 - New issue from a description: **`/new-issue <text>`**, or just describe the bug, fix or
   feature and ask to file it (form sections, labels, size, duplicate check, preview, board).
@@ -119,8 +122,8 @@ Small commits, local until you push the branch. Stage files by name (no `git add
 - The UI never freezes: database I/O is async and cancellable, grids are virtualized.
 - No write to a `prod`-tagged database without confirmation when safe mode is on.
 - Committed files hold no real token or password. The test passwords `tablemax`,
-  `tunnel-pass` and `fixture-pass` are fake and documented; generated keys and certs go to
-  `.test-secrets/` (gitignored).
+  `tunnel-pass`, `fixture-pass` and `Tablemax-test-1` (SQL Server, which refuses a simpler
+  one) are fake and documented; generated keys and certs go to `.test-secrets/` (gitignored).
 
 ## Superpowers plugin
 

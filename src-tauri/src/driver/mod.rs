@@ -1,11 +1,17 @@
+pub mod accounts;
+pub mod cancel;
 pub mod catalog;
 pub mod ddl;
 pub mod dml;
+pub mod graph;
+pub mod keyvalue;
 pub mod meta;
 pub mod mongo;
 pub mod mysql;
 pub mod postgres;
+pub mod processes;
 pub mod query;
+pub mod redis;
 pub mod sql;
 pub mod sqlite;
 pub mod tls;
@@ -22,8 +28,11 @@ use crate::relay::Route;
 use crate::store::MongoSettings;
 use crate::traffic::Traffic;
 use crate::value::CellValue;
+use cancel::StatementCancel;
 use catalog::{Catalog, DbRoutine};
 use dml::ApplyOutcome;
+use graph::SchemaGraph;
+use keyvalue::KeyValueSession;
 use meta::TableInfo;
 use query::{Filter, FilterCombine, Statement};
 use tls::SslConfig;
@@ -36,6 +45,7 @@ pub enum DriverKind {
     MariaDb,
     Sqlite,
     MongoDb,
+    Redis,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -44,16 +54,17 @@ pub enum Dialect {
     Postgres,
     MySql,
     Sqlite,
+    SqlServer,
 }
 
 impl DriverKind {
-    /// The SQL dialect of the driver; `None` for a document database.
+    /// The SQL dialect of the driver; `None` for a document or key-value database.
     pub fn dialect(self) -> Option<Dialect> {
         match self {
             DriverKind::Postgres => Some(Dialect::Postgres),
             DriverKind::MySql | DriverKind::MariaDb => Some(Dialect::MySql),
             DriverKind::Sqlite => Some(Dialect::Sqlite),
-            DriverKind::MongoDb => None,
+            DriverKind::MongoDb | DriverKind::Redis => None,
         }
     }
 }
@@ -195,6 +206,85 @@ pub trait Canceller: Send + Sync {
     async fn cancel(&self) -> AppResult<()>;
 }
 
+/// One message of [`Session::stream_rows`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum RowBatch {
+    /// The statement's columns: the first message, sent once.
+    Columns(Vec<ColumnMeta>),
+    /// The next rows (1 to `STREAM_BATCH_ROWS`), every value whole.
+    Rows(Vec<Vec<CellValue>>),
+}
+
+/// Where [`Session::stream_rows`] sends its batches. A bounded channel: when it is full the
+/// driver waits (and the server with it), so a slow reader slows the read down instead of
+/// filling memory.
+pub type RowSender = tokio::sync::mpsc::Sender<RowBatch>;
+
+/// Rows per `RowBatch::Rows`.
+pub const STREAM_BATCH_ROWS: usize = 256;
+/// Batches a stream's channel holds: with `STREAM_BATCH_ROWS`, what may wait in memory
+/// between the driver and its reader.
+pub const STREAM_QUEUE: usize = 4;
+
+/// Groups the rows of a stream into `RowBatch::Rows` of `STREAM_BATCH_ROWS` and counts them.
+#[derive(Default)]
+pub(crate) struct RowBuffer {
+    rows: Vec<Vec<CellValue>>,
+    count: u64,
+}
+
+impl RowBuffer {
+    /// Adds a row; returns the batch to send once it is full.
+    pub(crate) fn push(&mut self, row: Vec<CellValue>) -> Option<RowBatch> {
+        self.rows.push(row);
+        self.count += 1;
+        (self.rows.len() == STREAM_BATCH_ROWS).then(|| {
+            RowBatch::Rows(std::mem::replace(
+                &mut self.rows,
+                Vec::with_capacity(STREAM_BATCH_ROWS),
+            ))
+        })
+    }
+
+    /// The last, partial batch (`None` when nothing is left).
+    pub(crate) fn rest(&mut self) -> Option<RowBatch> {
+        (!self.rows.is_empty()).then(|| RowBatch::Rows(std::mem::take(&mut self.rows)))
+    }
+
+    /// Rows pushed so far.
+    pub(crate) fn count(&self) -> u64 {
+        self.count
+    }
+
+    /// Sends the last batch: the row count, or `Cancelled` when the reader is gone.
+    pub(crate) async fn finish(mut self, out: &RowSender) -> AppResult<u64> {
+        if let Some(batch) = self.rest() {
+            out.send(batch).await.map_err(|_| stream_cancelled())?;
+        }
+        Ok(self.count)
+    }
+}
+
+/// A stream ended by a cancel or by its reader going away.
+pub(crate) fn stream_cancelled() -> AppError {
+    AppError::new(ErrorKind::Cancelled, "query cancelled")
+}
+
+/// A statement `stream_rows` refuses: not a plain read, or no result columns.
+pub(crate) fn not_a_read() -> AppError {
+    AppError::new(ErrorKind::Invalid, "only a read-only query can be exported")
+}
+
+/// `stream_rows` runs reads only, whatever the safe mode: refused before anything runs
+/// unless the safe-mode classifier calls `sql` a plain read (a write, a lock, a side-effect
+/// function, several statements: never streamed). Each driver also requires result columns.
+pub(crate) fn refuse_unless_read(d: Dialect, sql: &str) -> AppResult<()> {
+    match crate::safety::classify(d, sql) {
+        crate::safety::StatementClass::Read => Ok(()),
+        _ => Err(not_a_read()),
+    }
+}
+
 /// What every live session does, whatever its data model: list, count, cancel, close.
 /// All methods take `&self`: each driver guards its connection with an internal mutex
 /// so `canceller()` stays usable during a running call. A cancelled call returns
@@ -233,6 +323,21 @@ pub trait Session: SessionBase {
     /// `query` with text and JSON values whole (no `TEXT_PREVIEW_CHARS` cut); bytes stay
     /// a preview. For loading one cell to edit it.
     async fn query_full(&self, stmt: &Statement) -> AppResult<ResultSet>;
+    /// `query` that `cancel` stops: the driver arms it only once the statement holds the
+    /// connection alone (after a commit or page in progress there), so its cancel never
+    /// interrupts anything else, and disarms it before releasing the connection. A cancel
+    /// requested before is `Cancelled` without running anything. The default (no driver
+    /// support) only honours a cancel requested before it starts.
+    async fn query_cancellable(
+        &self,
+        stmt: &Statement,
+        cancel: &StatementCancel,
+    ) -> AppResult<ResultSet> {
+        if cancel.is_requested() {
+            return Err(cancel::cancelled());
+        }
+        self.query(stmt).await
+    }
     /// Runs `stmts` in one transaction (see `dml`): each statement whose `expect_one` flag
     /// is set must touch exactly one row. At the first error or other row count everything
     /// is rolled back and the outcome says which statement failed and why (the database's
@@ -247,16 +352,41 @@ pub trait Session: SessionBase {
     /// Functions and procedures of `schema` (PostgreSQL: every non-system schema when
     /// `None`). SQLite has none.
     async fn list_routines(&self, schema: Option<&str>) -> AppResult<Vec<DbRoutine>>;
+    /// Whether `\` escapes inside this session's string literals: MySQL / MariaDB unless
+    /// their sql_mode has `NO_BACKSLASH_ESCAPES`. The SQL preview writes its literals to
+    /// match (#44). PostgreSQL (its preview writes `E''`) and SQLite: false.
+    async fn backslash_escapes(&self) -> bool {
+        false
+    }
+    /// The tables of `schema` with their keys and foreign keys, for a diagram, in a fixed
+    /// number of catalog reads (`graph`); `None` = the default schema of the engine.
+    /// Cancellable through `canceller()`. `Invalid` where the driver has none.
+    async fn schema_graph(&self, _schema: Option<&str>) -> AppResult<SchemaGraph> {
+        Err(not_supported())
+    }
+    /// Runs one statement and sends its rows to `out` as they are read, for a file export:
+    /// `RowBatch::Columns` once, then `RowBatch::Rows` of at most `STREAM_BATCH_ROWS` rows.
+    /// No row limit, every value whole (text, JSON and bytes: `CellValue::Bytes.hex_preview`
+    /// holds all `len * 2` digits). Returns the number of rows. A cancel through
+    /// `canceller()` ends it as `Cancelled`; so does a receiver that goes away (the read
+    /// stops on the server and the session stays usable, no lock or transaction left).
+    /// Reads only: a statement the safe-mode classifier does not call a plain read
+    /// (`safety::classify`), one that returns no columns, or more than one statement is
+    /// `Invalid`, refused before anything runs. Nothing else runs on the session meanwhile.
+    async fn stream_rows(&self, _stmt: &Statement, _out: RowSender) -> AppResult<u64> {
+        Err(not_supported())
+    }
 }
 
 /// A live document session (collections of documents instead of SQL tables).
 pub trait DocumentSession: SessionBase {}
 
-/// A session of either family, as `connect` opens it.
+/// A session of any family, as `connect` opens it.
 #[derive(Clone)]
 pub enum AnySession {
     Sql(Arc<dyn Session>),
     Documents(Arc<dyn DocumentSession>),
+    KeyValue(Arc<dyn KeyValueSession>),
 }
 
 fn not_supported() -> AppError {
@@ -269,6 +399,7 @@ impl AnySession {
         match self {
             AnySession::Sql(s) => s.as_ref(),
             AnySession::Documents(s) => s.as_ref(),
+            AnySession::KeyValue(s) => s.as_ref(),
         }
     }
 
@@ -276,7 +407,7 @@ impl AnySession {
     pub fn sql(&self) -> AppResult<&Arc<dyn Session>> {
         match self {
             AnySession::Sql(s) => Ok(s),
-            AnySession::Documents(_) => Err(not_supported()),
+            _ => Err(not_supported()),
         }
     }
 
@@ -284,7 +415,15 @@ impl AnySession {
     pub fn documents(&self) -> AppResult<&Arc<dyn DocumentSession>> {
         match self {
             AnySession::Documents(s) => Ok(s),
-            AnySession::Sql(_) => Err(not_supported()),
+            _ => Err(not_supported()),
+        }
+    }
+
+    /// The key-value session; `Invalid` for any other family.
+    pub fn key_value(&self) -> AppResult<&Arc<dyn KeyValueSession>> {
+        match self {
+            AnySession::KeyValue(s) => Ok(s),
+            _ => Err(not_supported()),
         }
     }
 }
@@ -293,6 +432,8 @@ impl AnySession {
 #[derive(Serialize, Clone, Copy, PartialEq, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct Capabilities {
+    /// Keys and a command console instead of tables and SQL (Redis).
+    pub key_value: bool,
     pub sql_editor: bool,
     pub grid_editing: bool,
     pub routines: bool,
@@ -302,7 +443,7 @@ pub struct Capabilities {
     /// The workspace can move its connection to another database (PostgreSQL).
     pub database_switch: bool,
     /// The bytes the workspace moves over the network are counted (`workspace_throughput`):
-    /// PostgreSQL, MySQL and MariaDB, direct or through SSH.
+    /// PostgreSQL, MySQL, MariaDB and Redis, direct or through SSH.
     pub throughput: bool,
     /// Tables can be altered from the Structure and Index views, truncated and dropped
     /// (`driver::ddl`): `structure_editing_ready` of the driver.
@@ -310,6 +451,14 @@ pub struct Capabilities {
     /// Metrics boards (`boards.rs`): off on every engine until the feature ships. The
     /// backend does not read it; it refuses boards by dialect.
     pub boards: bool,
+    /// ER diagrams of a schema (`Session::schema_graph`): the SQL drivers.
+    pub diagrams: bool,
+    /// Users and privileges can be read (`driver::accounts`). Off everywhere until the
+    /// Users and Privileges dialog is complete (user management étape 1, last task).
+    pub users: bool,
+    /// The Process List (`processes::*`). Off everywhere until the dialog ships; the
+    /// backend does not read it (it refuses by dialect).
+    pub processes: bool,
 }
 
 /// Structure editing is offered once the task that ships it for a driver turns its arm on
@@ -333,6 +482,7 @@ pub fn structure_editing_ready(kind: DriverKind) -> bool {
 
 pub fn capabilities(kind: DriverKind) -> Capabilities {
     let sql = Capabilities {
+        key_value: false,
         sql_editor: true,
         grid_editing: true,
         routines: true,
@@ -343,6 +493,9 @@ pub fn capabilities(kind: DriverKind) -> Capabilities {
         throughput: true,
         structure_editing: structure_editing_ready(kind),
         boards: false,
+        diagrams: true,
+        users: false,
+        processes: false,
     };
     match kind {
         DriverKind::Postgres => Capabilities {
@@ -356,6 +509,7 @@ pub fn capabilities(kind: DriverKind) -> Capabilities {
             ..sql
         },
         DriverKind::MongoDb => Capabilities {
+            key_value: false,
             sql_editor: false,
             grid_editing: false,
             routines: false,
@@ -367,6 +521,25 @@ pub fn capabilities(kind: DriverKind) -> Capabilities {
             throughput: false,
             structure_editing: false,
             boards: false,
+            diagrams: false,
+            users: false,
+            processes: false,
+        },
+        DriverKind::Redis => Capabilities {
+            key_value: true,
+            sql_editor: false,
+            grid_editing: false,
+            routines: false,
+            ddl: false,
+            foreign_keys: false,
+            documents: false,
+            database_switch: false,
+            throughput: true,
+            structure_editing: false,
+            boards: false,
+            diagrams: false,
+            users: false,
+            processes: false,
         },
     }
 }
@@ -376,6 +549,13 @@ pub async fn connect(params: &ConnectParams) -> AppResult<AnySession> {
         DriverKind::MongoDb => {
             crate::flags::ensure_mongodb_enabled(crate::flags::experimental("mongodb"))?;
             return mongo::connect_mongo(params).await;
+        }
+        DriverKind::Redis => {
+            crate::flags::ensure_redis_enabled(crate::flags::experimental("redis"))?;
+            return Err(AppError::new(
+                ErrorKind::Invalid,
+                "the Redis driver is not built yet",
+            ));
         }
         DriverKind::Sqlite => match &params.sqlite_path {
             Some(path) => sqlite::connect_sqlite(path).await,
@@ -414,6 +594,7 @@ mod tests {
     #[test]
     fn capabilities_per_kind() {
         let sql_but_switch = Capabilities {
+            key_value: false,
             sql_editor: true,
             grid_editing: true,
             routines: true,
@@ -424,6 +605,9 @@ mod tests {
             throughput: true,
             structure_editing: false,
             boards: false,
+            diagrams: true,
+            users: false,
+            processes: false,
         };
         assert_eq!(
             capabilities(DriverKind::Postgres),
@@ -453,6 +637,7 @@ mod tests {
             }
         );
         let only_documents = Capabilities {
+            key_value: false,
             sql_editor: false,
             grid_editing: false,
             routines: false,
@@ -463,19 +648,51 @@ mod tests {
             throughput: false,
             structure_editing: false,
             boards: false,
+            diagrams: false,
+            users: false,
+            processes: false,
         };
         assert_eq!(capabilities(DriverKind::MongoDb), only_documents);
         assert!(!structure_editing_ready(DriverKind::MongoDb));
+        // Redis: keys and a console; its own stream is counted (#112).
+        let only_keys = Capabilities {
+            key_value: true,
+            sql_editor: false,
+            grid_editing: false,
+            routines: false,
+            ddl: false,
+            foreign_keys: false,
+            documents: false,
+            database_switch: false,
+            throughput: true,
+            structure_editing: false,
+            boards: false,
+            diagrams: false,
+            users: false,
+            processes: false,
+        };
+        assert_eq!(capabilities(DriverKind::Redis), only_keys);
+        assert!(!structure_editing_ready(DriverKind::Redis));
+        assert_eq!(DriverKind::Redis.dialect(), None);
+        assert_eq!(
+            serde_json::to_value(DriverKind::Redis).unwrap(),
+            serde_json::json!("redis")
+        );
         let wire = serde_json::to_value(capabilities(DriverKind::Postgres)).unwrap();
         assert_eq!(
             wire,
             serde_json::json!({
+                "keyValue": false,
                 "sqlEditor": true, "gridEditing": true, "routines": true, "ddl": true,
                 "foreignKeys": true, "documents": false, "databaseSwitch": true,
-                "throughput": true, "boards": false,
-                "structureEditing": structure_editing_ready(DriverKind::Postgres)
+                "throughput": true, "boards": false, "diagrams": true,
+                "structureEditing": structure_editing_ready(DriverKind::Postgres),
+                "users": false, "processes": false
             })
         );
+        let wire = serde_json::to_value(capabilities(DriverKind::Redis)).unwrap();
+        assert_eq!(wire["keyValue"], true);
+        assert_eq!(wire["sqlEditor"], false);
     }
 
     /// Structure editing stays off until the task that ships a driver turns it on.
@@ -539,6 +756,134 @@ mod tests {
 
     impl DocumentSession for StubDocuments {}
 
+    /// A SQL session that keeps every default method (`stream_rows`).
+    #[async_trait]
+    impl Session for StubDocuments {
+        fn dialect(&self) -> Dialect {
+            Dialect::Sqlite
+        }
+        async fn query(&self, _stmt: &Statement) -> AppResult<ResultSet> {
+            Err(not_supported())
+        }
+        async fn query_full(&self, _stmt: &Statement) -> AppResult<ResultSet> {
+            Err(not_supported())
+        }
+        async fn apply(&self, _stmts: &[Statement], _one: &[bool]) -> AppResult<ApplyOutcome> {
+            Err(not_supported())
+        }
+        async fn table_info(&self, _obj: &ObjectRef) -> AppResult<TableInfo> {
+            Err(not_supported())
+        }
+        async fn table_ddl(&self, _obj: &ObjectRef) -> AppResult<String> {
+            Err(not_supported())
+        }
+        async fn execute(&self, _sql: &str) -> AppResult<StatementOutcome> {
+            Err(not_supported())
+        }
+        async fn list_routines(&self, _schema: Option<&str>) -> AppResult<Vec<DbRoutine>> {
+            Err(not_supported())
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_rows_is_not_supported_by_default() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(STREAM_QUEUE);
+        let stmt = Statement {
+            sql: "SELECT 1".into(),
+            params: vec![],
+        };
+        let err = StubDocuments.stream_rows(&stmt, tx).await.unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Invalid);
+        assert!(
+            err.message.contains("not supported by this connection"),
+            "{}",
+            err.message
+        );
+        assert!(rx.recv().await.is_none(), "nothing sent");
+    }
+
+    #[tokio::test]
+    async fn row_buffer_sends_full_batches_then_the_rest() {
+        let row = |i: i64| vec![CellValue::Int(i)];
+        let mut buf = RowBuffer::default();
+        let mut sent = Vec::new();
+        for i in 0..(2 * STREAM_BATCH_ROWS as i64 + 3) {
+            if let Some(batch) = buf.push(row(i)) {
+                sent.push(batch);
+            }
+        }
+        assert_eq!(sent.len(), 2, "two full batches");
+        for (b, batch) in sent.iter().enumerate() {
+            let RowBatch::Rows(rows) = batch else {
+                panic!("rows expected");
+            };
+            assert_eq!(rows.len(), STREAM_BATCH_ROWS);
+            assert_eq!(rows[0], row((b * STREAM_BATCH_ROWS) as i64));
+        }
+        assert_eq!(buf.count(), 2 * STREAM_BATCH_ROWS as u64 + 3);
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(STREAM_QUEUE);
+        assert_eq!(
+            buf.finish(&tx).await.unwrap(),
+            2 * STREAM_BATCH_ROWS as u64 + 3
+        );
+        let last = rx.recv().await.unwrap();
+        assert_eq!(
+            last,
+            RowBatch::Rows((2 * STREAM_BATCH_ROWS as i64..).take(3).map(row).collect())
+        );
+        // Nothing left: no empty batch.
+        assert_eq!(RowBuffer::default().finish(&tx).await.unwrap(), 0);
+        drop(tx);
+        assert!(rx.recv().await.is_none());
+
+        // A reader that is gone ends the stream as Cancelled.
+        let mut buf = RowBuffer::default();
+        buf.push(row(1));
+        let (tx, rx) = tokio::sync::mpsc::channel(STREAM_QUEUE);
+        drop(rx);
+        assert_eq!(
+            buf.finish(&tx).await.unwrap_err().kind,
+            ErrorKind::Cancelled
+        );
+    }
+
+    /// A key-value session that implements nothing: the trait's default bodies.
+    struct StubKeys;
+
+    #[async_trait]
+    impl SessionBase for StubKeys {
+        fn server_version(&self) -> String {
+            "keys 1".into()
+        }
+        async fn list_schemas(&self) -> AppResult<Vec<String>> {
+            Ok(vec!["db0".into()])
+        }
+        async fn list_objects(&self, _schema: Option<&str>) -> AppResult<Vec<DbObject>> {
+            Ok(vec![])
+        }
+        async fn count_rows(&self, _obj: &ObjectRef, _exact: u64) -> AppResult<RowCount> {
+            Ok(RowCount::Exact(0))
+        }
+        fn canceller(&self) -> Arc<dyn Canceller> {
+            Arc::new(NoCancel)
+        }
+        async fn close(&self) -> AppResult<()> {
+            Ok(())
+        }
+        async fn catalog(&self, _schema: Option<&str>) -> AppResult<Catalog> {
+            Ok(Catalog {
+                schema: None,
+                tables: vec![],
+            })
+        }
+        async fn list_databases(&self) -> AppResult<Vec<String>> {
+            Ok(vec![])
+        }
+    }
+
+    impl KeyValueSession for StubKeys {}
+
     #[tokio::test]
     async fn any_session_family_errors() {
         let docs = AnySession::Documents(Arc::new(StubDocuments));
@@ -568,6 +913,59 @@ mod tests {
         assert_eq!(sql.sql().unwrap().dialect(), Dialect::Sqlite);
         let schemas = sql.base().list_schemas().await.unwrap();
         assert!(schemas.contains(&"main".to_string()), "{schemas:?}");
+        let err = sql.key_value().err().expect("SQL has no keys");
+        assert_eq!(err.kind, ErrorKind::Invalid);
+        assert!(docs.key_value().is_err());
         sql.base().close().await.unwrap();
+
+        let keys = AnySession::KeyValue(Arc::new(StubKeys));
+        for err in [
+            keys.sql().err().expect("keys are not SQL"),
+            keys.documents().err().expect("keys are not documents"),
+        ] {
+            assert_eq!(err.kind, ErrorKind::Invalid);
+            assert!(
+                err.message.contains("not supported by this connection"),
+                "{}",
+                err.message
+            );
+        }
+        assert_eq!(keys.base().server_version(), "keys 1");
+        assert_eq!(keys.base().list_schemas().await.unwrap(), ["db0"]);
+        // Until the driver implements them, the methods refuse (Invalid), never panic.
+        let kv = keys.key_value().unwrap();
+        let err = kv.keyspace().await.unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Invalid);
+        assert!(err.message.contains("not available yet"), "{}", err.message);
+        assert_eq!(
+            kv.delete_key(0, b"k").await.unwrap_err().kind,
+            ErrorKind::Invalid
+        );
+        assert_eq!(kv.current_db(), 0);
+    }
+
+    #[tokio::test]
+    async fn redis_connect_is_refused_until_the_driver_exists() {
+        let params = ConnectParams {
+            kind: DriverKind::Redis,
+            host: "127.0.0.1".into(),
+            port: 1,
+            user: "".into(),
+            password: None,
+            database: None,
+            sqlite_path: None,
+            ssl: SslConfig::default(),
+            dial: None,
+            mongo: None,
+            traffic: None,
+        };
+        // Flag on or off, nothing is dialed: always Invalid (no Connection error).
+        let err = connect(&params).await.err().expect("no Redis driver yet");
+        assert_eq!(err.kind, ErrorKind::Invalid);
+        assert!(
+            err.message.contains("experimental") || err.message.contains("not built yet"),
+            "{}",
+            err.message
+        );
     }
 }

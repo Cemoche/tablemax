@@ -123,13 +123,17 @@ pub fn record_many(
     })
 }
 
-/// Most recent first. `search` is a case-insensitive substring of the SQL text.
+/// Most recent first, at most `limit` entries (none for 0). `search` is a
+/// case-insensitive substring of the SQL text.
 pub fn list(
     store: &ConnectionStore,
     connection_id: &str,
     search: Option<&str>,
     limit: u32,
 ) -> AppResult<Vec<HistoryEntry>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
     let needle = search.filter(|s| !s.is_empty()).map(str::to_lowercase);
     store.with_conn(|conn| {
         // At most HISTORY_CAP rows per connection: filtering in Rust keeps the match

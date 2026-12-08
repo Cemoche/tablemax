@@ -9,7 +9,8 @@ import { useChrome } from "../../stores/chrome";
 import { useConnections } from "../../stores/connections";
 import { usePendingChanges } from "../../stores/pendingChanges";
 import { useQueryRuns } from "../../stores/queryRuns";
-import { DEFAULT_SETTINGS, useSettings } from "../../stores/settings";
+import { useTransfers } from "../../stores/transfers";
+import { DEFAULT_SETTINGS, __resetSettingsQueueForTests, useSettings } from "../../stores/settings";
 import { type Workspace, useWorkspaces } from "../../stores/workspaces";
 import { onWindowResized } from "../../lib/windowResize";
 import { SYSTEM_TITLE_BAR_GLOBAL } from "../../lib/windowFrame";
@@ -87,6 +88,8 @@ const buttonNames = (header: HTMLElement) =>
 
 beforeEach(() => {
   vi.resetAllMocks();
+  // Some tests leave the settings load failed or hanging: later updates must not wait on it.
+  __resetSettingsQueueForTests();
   vi.spyOn(navigator, "platform", "get").mockReturnValue("Linux x86_64");
   useConnections.setState({ items: [cfg()] });
   useSettings.setState({ settings: DEFAULT_SETTINGS });
@@ -576,7 +579,7 @@ test("discard_preview_shortcuts: Ctrl+Shift+Backspace / Ctrl+Shift+P act like th
   opener.focus();
   await user.keyboard("{Control>}{Shift>}{Backspace}{/Shift}{/Control}");
   const ask = screen.getByRole("dialog", { name: strings.grid.discardTitle });
-  expect(ask).toHaveTextContent(strings.grid.discardConfirm(1));
+  expect(ask).toHaveTextContent(strings.grid.discardConfirm(1, "public.orders"));
   expect(discard).not.toHaveBeenCalled();
   await user.click(within(ask).getByRole("button", { name: strings.grid.discardCancel }));
   expect(screen.queryByRole("dialog")).toBeNull();
@@ -621,7 +624,7 @@ test("palette_discard_asks: Discard changes from the palette asks like its short
   };
   await pick();
   const ask = await screen.findByRole("dialog", { name: strings.grid.discardTitle });
-  expect(ask).toHaveTextContent(strings.grid.discardConfirm(1));
+  expect(ask).toHaveTextContent(strings.grid.discardConfirm(1, "public.orders"));
   expect(usePendingChanges.getState().count("t1")).toBe(1);
   // Escape keeps the changes; Enter (Discard has the focus) discards them.
   await user.keyboard("{Escape}");
@@ -744,7 +747,16 @@ test("a looser saved mode stays enforced until the next open, and the menu says 
   expect(within(menu).getByText(t.safeModeLater)).toBeInTheDocument();
   await user.keyboard("{Escape}");
   expect(screen.queryByRole("menu")).toBeNull();
-  expect(screen.getByRole("button", { name: t.safeMode(strings.safety.bannerModeConfirmWrites) })).toHaveFocus();
+  const button = screen.getByRole("button", { name: t.safeMode(strings.safety.bannerModeConfirmWrites) });
+  expect(button).toHaveFocus();
+  // Tab closes it too, and the focus does not fall to the body (#42).
+  await user.keyboard("{Enter}");
+  await user.keyboard("{ArrowDown}{End}");
+  const radios = within(screen.getByRole("menu")).getAllByRole("menuitemradio");
+  expect(radios[radios.length - 1]).toHaveFocus();
+  await user.keyboard("{Tab}");
+  expect(screen.queryByRole("menu")).toBeNull();
+  expect(button).toHaveFocus();
 });
 
 test("the connections screen shows only the settings, the title and the window buttons", () => {
@@ -879,4 +891,18 @@ test("row_details_button_sql_tab (#115): on with result sets (or a run going), s
   expect(details()).toHaveAttribute("aria-pressed", "true");
   await user.click(details());
   expect(useChrome.getState().rowDetailsOpen).toBe(false);
+});
+
+test("the transfer center shows only once a transfer exists, on every screen, beside the existing groups", () => {
+  useTransfers.setState({ transfers: [] });
+  const { rerender } = render(<AppToolbar workspace={ws()} onEditConnection={() => {}} />);
+  const before = screen.getAllByRole("group").map((g) => g.getAttribute("aria-label"));
+  expect(screen.queryByRole("group", { name: strings.transfer.center })).toBeNull();
+  act(() => useTransfers.getState().started({ workspaceId: "w1", kind: "export", title: "Export" }, { jobId: "j", fileName: "a.csv", path: "/a.csv" }));
+  expect(screen.getByRole("button", { name: strings.transfer.centerLabel(1) })).toBeInTheDocument();
+  const after = screen.getAllByRole("group").map((g) => g.getAttribute("aria-label"));
+  expect(after.filter((n) => n !== strings.transfer.center)).toEqual(before);
+  rerender(<AppToolbar workspace={null} onEditConnection={() => {}} />);
+  expect(screen.getByRole("button", { name: strings.transfer.centerLabel(1) })).toBeInTheDocument();
+  act(() => useTransfers.setState({ transfers: [] }));
 });

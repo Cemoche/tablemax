@@ -20,11 +20,13 @@ the integration branch (integration/v1), not here.
 - Ruling R7: the "Open history" palette action is added by T8 (with HistoryPanel), not T6 — cost: none.
 - Ruling R8: palette "Change schema…" / "Change database…" (PG only) switch the palette to a sub-list of schemas / databases (databases_list) — cost: none.
 - Ruling R9: Auto LIMIT checkbox state is per tab in memory, not in the session snapshot (Plan 5 turns it into a setting) — cost: resets to off after restart.
+  - Amended by #37: a tab's own Auto LIMIT choice is in the snapshot (optional `autoLimit`, still version 1), as are a table tab's grid view and foreign key trail (`view`, `trail`).
 - Ruling R10: T8 adds an optional `savedName: string | null` to snapshot query tabs (still version 1; parseSnapshot accepts it absent) so a restored tab stays linked to its saved query — cost: none.
 - Ruling R11: palette Objects = tables/views of the active workspace's current schema from the catalog store (loaded once per schema) — cost: objects of other schemas need a schema switch first.
 - Ruling R12: fix that test to build the known_hosts host from the configured SSH port (test-only commit, folded into the Task 2 dispatch) — why: full `pnpm test:rust` must be green on the alternate stack the README documents — cost: tiny conflict risk if Plan 3 touches the same test (unlikely).
 - Ruling R13 (T4): on restart the previously active workspace is restored as active but disconnected (Reconnect button); connect starts only on a user action (tab activation, workspace selection, Reconnect) — why: plan "rien ne se connecte avant activation" — cost: one extra click after restart for the last workspace.
 - Ruling R14 (T4): parseSnapshot rejects missing/invalid required fields but ignores unknown extra fields within version 1 — why: lets T8 add optional savedName without a version bump — cost: a malformed extra field is silently dropped.
+  - Amended by #37: an out-of-range active tab or workspace index is clamped; an unreadable `view`, `trail` or `autoLimit` drops only that field.
 - Ruling R15 (T4): restored PG database differing from the default is re-applied via workspaceSwitchDatabase after connect; failure keeps the default db — cost: user lands on the default db if the saved one vanished.
   - Amended by the fix wave: on that fallback the restored table tabs are closed and a notice is shown (see below).
 - Ruling R16 (T4 ⚠️): keep the plan-mandated beforeunload save; whether it fires/completes on a Tauri/WebKitGTK window close is checked in the Task 8 manual check; no onCloseRequested hook (would need core:window:allow-destroy beyond core:default) — cost if wrong: changes in the last <1 s before quitting are lost (the 1 s debounce saves everything else).
@@ -61,10 +63,10 @@ the integration branch (integration/v1), not here.
 ### Still open from the final review (fix-wave scope excluded them)
 - M1: completion detail shows the raw kind enum (`table`/`view`) instead of a `strings.ts` label (completion.ts) — marked FIX-BEFORE-MERGE by the review; not in this wave's findings.
 - Manual #4: Ctrl+T / palette "New SQL tab" do not focus the new editor — marked FIX-BEFORE-MERGE by the review; not in this wave's findings.
-- M3: `session_state` keeps a deleted connection's tab text until the next session save (delete_connection purges history and saved queries only).
+- M3: `session_state` keeps a deleted connection's tab text until the next session save (delete_connection purges history and saved queries only). — DONE in #37 (delete_connection removes its workspaces from `session_state`).
 - M5: driver/mysql.rs (~2 100 lines, ~900 of lexer + Compound tracker) and manager.rs (~2 600 lines) should be split; extract the lexer into `driver/mysql_lexer.rs`.
-- M6: `window_close_confirmed` while the close gate is Idle flips it to Allowed for good (guard: confirm only from Pending); the Rust window handler is untested (the manual re-check covers it).
-- The MySQL single-statement guard still deserves an adversarial pass (differential fuzzing of `has_multiple_statements` against the real server parser), owned by Cem (R27).
+- M6: `window_close_confirmed` while the close gate is Idle flips it to Allowed for good (guard: confirm only from Pending); the Rust window handler is untested (the manual re-check covers it). — DONE in #37 (confirm only from Pending/Held; the handler stays covered by the manual check).
+- Done (#51): the adversarial pass of the MySQL single-statement guard. `src-tauri/tests/mysql_guard_fuzz.rs` compares the guard and `safety::classify` with what MySQL 8.4 and MariaDB 11.4 run (fixed-seed sample and regression corpus in every `cargo test`, long run ignored, command in the file's header). The divergences it found are fixed and listed in its `CORPUS`; what the guard refuses although a server would run it as one statement is listed in its `KNOWN_REFUSALS`.
 - macOS Cmd+Q and the other quit paths of R30: Plan 5 packaging prerequisite (`RunEvent::ExitRequested` → same flush).
 
 ### From the task ledger
@@ -72,7 +74,7 @@ the integration branch (integration/v1), not here.
 - Task 1: minor (deferred): history::list limit=0 with search returns 1 entry (history.rs)
 - Task 1: minor (deferred): name cap is 120 chars not bytes — 120 CJK/emoji chars exceed ext4 NAME_MAX → Io error instead of Invalid
 - Task 1: minor (deferred): history rows can be orphaned if a connection is deleted mid-batch (pending write lands after purge)
-- Task 1: minor (deferred): load_session detects missing table by matching "no such table" string
+- Task 1: minor (deferred): load_session detects missing table by matching "no such table" string — DONE in #37 (checks `sqlite_master`)
 - Task 1: minor (deferred): types.shape.test.ts import order nit (SavedQuery)
 - Task 1: minor (deferred): no test for record_many only_existing=true skipping a deleted connection
 - Task 1: minor (deferred): folder-first delete: if the row delete fails after the folder is gone, queries are lost but connection stays (retry works)
@@ -94,9 +96,9 @@ the integration branch (integration/v1), not here.
 - Task 3: minor (deferred): Mod+T/Mod+W tests check counts only (not kind/active, not which tab closed); useShortcut assigns ref during render; macOS now Cmd+T/W instead of Ctrl (per Mod rule — note in PR)
 - Task 4: minor (deferred → T6 pointer): Mod+T / new tab on a disconnected workspace adds a tab but doesn't requestConnect; palette (T6) must go through activateTab/setActiveWorkspace/requestConnect
 - Task 4: minor (deferred): close-while-connecting then immediate reopen joins the stale in-flight promise (needs 2nd click)
-- Task 4: minor (deferred): a change during initial restore becomes baseline, saved only on a later change
-- Task 4: minor (deferred): failed sessionSave retried only on next change, not on beforeunload
-- Task 4: minor (deferred): restored workspace whose connection was deleted while open → Reconnect is a dead button, no message
+- Task 4: minor (deferred): a change during initial restore becomes baseline, saved only on a later change — DONE in #37
+- Task 4: minor (deferred): failed sessionSave retried only on next change, not on beforeunload — DONE in #37
+- Task 4: minor (deferred): restored workspace whose connection was deleted while open → Reconnect is a dead button, no message — DONE in #37 (message + Close workspace)
 - Task 4: minor (deferred): stray eslint-disable comment in App.tsx (project runs no eslint)
 - Task 4: minor (deferred): App.tsx writes a ref during render (pure-render lint would flag)
 - Task 5: minor (deferred): db select value has no option when database null/not listed (inject current db)
@@ -120,17 +122,17 @@ the integration branch (integration/v1), not here.
 - Task 7: minor (deferred): OFFSET followed by `(`/number in expression position still treated as clause (`select offset(1) from t` MySQL function named offset); `offset -1` leaves statement unchanged
 - Task 8: minor (deferred, pre-existing): flaky mysql_driver cancel tests (mysql_dial_targets_…, mysql_cancel_over_tls) ~1/5–10 full-file runs, reproduced at 1df23c2 (a real driver race, fixed on integration/v1 in 91b2bfc; seen once more in this fix wave); palette_caps_results hit 5 s timeout once under load avg ~27
 - Task 8: minor (deferred): Dialogs.tsx focus never restored (opener captured after autoFocus) — report claimed otherwise
-- Task 8: minor (deferred): MariaDB FOR…DO…END FOR loops refused by driver / mis-split by frontend (safe, functional gap)
+- Task 8: minor (documented as refused, #51: `KNOWN_REFUSALS` in `src-tauri/tests/mysql_guard_fuzz.rs`): MariaDB FOR…DO…END FOR loops refused by driver / mis-split by frontend (safe, functional gap; accepting them means teaching the driver tracker, the frontend splitter and the fuzzer's generator together)
 - Task 8: minor (deferred): Clear history disabled when filtered list empty; NameDialog never receives busy (double submit); other tabs linked to same saved name keep stale savedSql
 - Task 8: minor (deferred): history refresh relies on fixed 500 ms delay; Run on a `DELIMITER ;` line runs previous stmt; (MySQL 9 JS routines are now refused, see the fix-wave rulings)
-- Task 8: minor (deferred, fail-closed limits): unquoted `end` in IF/WHILE condition refused; `(SELECT …)` statement in a body refused; label named `begin` refused
+- Task 8: minor (documented as refused, #51: `KNOWN_REFUSALS` in `src-tauri/tests/mysql_guard_fuzz.rs`, each checked to be one statement for a server): unquoted `end` in IF/WHILE condition refused; `(SELECT …)` statement in a body refused. Not a gap: a label named `begin` is a syntax error for MySQL 8.4 and MariaDB 11.4 too. Fixed in #51 (found by the harness's list of refused bodies): a `DO expr` statement in a body was refused by the driver and broke the body apart in the frontend splitter
 - Task 8: minor (deferred): separator-less second CREATE tested only in Rust, not in the splitter; integration refusals assert error kind only (guard_x survival covers harm)
 - Task 8: minor (deferred, manual #3): completion popup stays visible over the Save-query modal until editor click
 - Task 8: minor (deferred, manual #5): sidebar highlight not synced with active tab after Ctrl+Tab
-- Fix R28: minor (deferred): window_close_confirmed called while gate Idle flips it to Allowed for good (guard: confirm only from Pending); Rust window handler untested (manual re-check covers)
+- Fix R28: minor (deferred): window_close_confirmed called while gate Idle flips it to Allowed for good (guard: confirm only from Pending); Rust window handler untested (manual re-check covers) — DONE in #37 (same as M6)
 
 Partly resolved: "history rows can be orphaned if a connection is deleted mid-batch" —
 `record_many(…, only_existing = true)` already checks the connection inside its
 transaction; only the test is missing (next ledger line). "parseSnapshot drops whole
 session for one unknown tab kind / out-of-range index": unknown kinds are now skipped; an
-out-of-range index still invalidates the session.
+out-of-range index is clamped since #37.

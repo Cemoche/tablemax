@@ -20,10 +20,13 @@ import { OpenConnectionsColumn } from "./features/chrome/OpenConnectionsColumn";
 import { useChrome, useOnRequest } from "./stores/chrome";
 import { CloseConfirm } from "./features/workspace/CloseConfirm";
 import { ConfirmDialog } from "./features/workspace/ConfirmDialog";
+import { QuitConfirm } from "./features/workspace/QuitConfirm";
 import { WorkspaceView } from "./features/workspace/WorkspaceView";
 import { strings } from "./lib/strings";
-import type { AppFlags, ConnectionConfig } from "./lib/types";
+import type { ConnectionConfig } from "./lib/types";
+import { tabStops } from "./lib/useModalFocus";
 import { useConnections } from "./stores/connections";
+import { useFlags } from "./stores/flags";
 import { restoreSession, startSessionAutosave } from "./stores/session";
 import { useWorkspaces } from "./stores/workspaces";
 
@@ -55,13 +58,13 @@ function App() {
   );
   const [importDialog, setImportDialog] = useState(false);
   /** Experimental features (`TABLEMAX_EXPERIMENTAL`), all off until the backend says otherwise. */
-  const [flags, setFlags] = useState<AppFlags>({ mongodb: false });
+  const flags = useFlags();
   useEffect(() => {
     let live = true;
     void (async () => {
       try {
         const f = await ipc.appFlags();
-        if (live && f) setFlags(f);
+        if (live && f) useFlags.setState(f);
       } catch {
         // Left off: an experimental feature never shows by mistake.
       }
@@ -294,6 +297,7 @@ function App() {
               connection={form.connection}
               draft={form.draft}
               active={!showWorkspace}
+              sqlserver={flags.sqlserver}
               mongodb={flags.mongodb}
               onDirtyChange={(dirty) => {
                 formDirty.current = dirty;
@@ -318,12 +322,19 @@ function App() {
       {settingsOpen && <SettingsDialog onClose={() => setSettingsOpen(false)} />}
       {importDialog && <ImportDialog onClose={() => setImportDialog(false)} />}
       <CloseConfirm />
+      <QuitConfirm />
       {discardAsk && (
         <ConfirmDialog
           title={strings.connections.discardTitle}
           message={strings.connections.discardMessage(discardAsk.name)}
           confirmLabel={strings.connections.discardOk}
           cancelLabel={strings.connections.discardCancel}
+          // Asked from the palette, the element that had the focus (its field) is gone:
+          // Cancel goes back to the form whose edits it kept.
+          fallbackFocus={() => {
+            const formEl = document.querySelector<HTMLElement>("form[data-connection-form]");
+            return formEl ? tabStops(formEl)[0] : null;
+          }}
           onConfirm={() => {
             setDiscardAsk(null);
             discardAsk.run();

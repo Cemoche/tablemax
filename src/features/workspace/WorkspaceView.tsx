@@ -1,16 +1,32 @@
+import { type CSSProperties, useEffect, useRef, useState } from "react";
 import { type KeymapActionId, alternateShortcuts, useAction, useEffectiveShortcut } from "../../lib/keymap";
 import { formatShortcut } from "../../lib/platform";
 import { useShortcut } from "../../lib/shortcuts";
 import { strings } from "../../lib/strings";
+import { useChrome, useOnRequest } from "../../stores/chrome";
+import { useConnections } from "../../stores/connections";
 import { usePendingChanges } from "../../stores/pendingChanges";
 import { useSettings } from "../../stores/settings";
-import { type Tab, type Workspace, capabilitiesOf, sqlDialect, useWorkspaces } from "../../stores/workspaces";
+import {
+  type PaneIndex,
+  type Tab,
+  type Workspace,
+  capabilitiesOf,
+  paneActiveTabId,
+  sqlDialect,
+  useWorkspaces,
+} from "../../stores/workspaces";
+import { BoardTab } from "../boards/BoardTab";
 import { QueryTab } from "../editor/QueryTab";
 import { TableDataTab } from "../grid/TableDataTab";
+import { ProcessListDialog } from "../processes/ProcessListDialog";
 import { Sidebar, useSidebarShortcuts } from "../sidebar/Sidebar";
-import { TabBar } from "./TabBar";
+import { focusActiveTab, inUnfocusedPane } from "./focusActiveTab";
+import { KeepViewOnReorder, usePaneSlots } from "./paneSlots";
+import { PaneView } from "./PaneView";
+import { SplitSeparator } from "./SplitSeparator";
+import { paneDomId } from "./tabDom";
 import { TabSwitcher } from "./TabSwitcher";
-import { tabDomId, tabPanelDomId } from "./tabDom";
 import { useNavigationShortcuts } from "./navigation";
 
 /**
@@ -53,26 +69,33 @@ export function TabContent({ workspace, tab }: { workspace: Workspace; tab: Tab 
       />
     );
   }
+  if (tab.kind === "board") return <BoardTab workspace={workspace} tab={tab} />;
   return <QueryTab workspace={workspace} tab={tab} />;
 }
 
-/** In place of the tab content while the workspace has no backend connection. */
+/**
+ * In place of the tab content while the workspace has no backend connection. A restored
+ * workspace whose connection was deleted since can never connect: it says so and offers to
+ * close it instead of a Reconnect that would do nothing.
+ */
 function Disconnected({ workspace, error }: { workspace: Workspace; error: string | null }) {
   const requestConnect = useWorkspaces((s) => s.requestConnect);
+  const closeWorkspace = useWorkspaces((s) => s.closeWorkspace);
+  const deleted = useConnections((s) => !s.items.some((c) => c.id === workspace.connectionId));
   if (workspace.status === "connecting") {
     return <p className="p-5 text-muted">{strings.session.connecting}</p>;
   }
   return (
     <div className="flex flex-col items-start gap-2 p-5">
       <p className="font-semibold">{strings.session.disconnected}</p>
-      <p className="text-muted">{strings.session.disconnectedHint}</p>
-      {error && <p className="text-danger-text">{error}</p>}
+      <p className="text-muted">{deleted ? strings.session.connectionDeleted : strings.session.disconnectedHint}</p>
+      {error && !deleted && <p className="text-danger-text">{error}</p>}
       <button
         type="button"
-        onClick={() => requestConnect(workspace.id)}
+        onClick={() => (deleted ? void closeWorkspace(workspace.id) : requestConnect(workspace.id))}
         className="rounded-sm border border-border px-3 py-1 hover:bg-surface-2 outline-none focus-visible:focus-ring"
       >
-        {strings.session.reconnect}
+        {deleted ? strings.session.closeWorkspace : strings.session.reconnect}
       </button>
     </div>
   );
@@ -84,15 +107,27 @@ interface Props {
   connectError?: string | null;
 }
 
+/**
+ * The minimum size of a pane of a split workspace, beside the other (width) or stacked
+ * (height); never more than half the split box, so that on a narrow window (a wide sidebar
+ * at the 960 px minimum) both panes stay on screen, their contents clipped or scrolled
+ * inside them, rather than the second pane pushed out of view.
+ */
+const PANE_MIN_WIDTH = "min(280px, calc(50% - 1px))";
+const PANE_MIN_HEIGHT = "min(160px, calc(50% - 1px))";
+
 export function WorkspaceView({ workspace, connectError = null }: Props) {
   const openQueryTab = useWorkspaces((s) => s.openQueryTab);
   const closeTab = useWorkspaces((s) => s.closeTab);
   const sidebarVisible = useWorkspaces((s) => s.sidebarVisible);
   const dismissNotice = useWorkspaces((s) => s.dismissNotice);
-  const { id, activeTabId } = workspace;
+  const toggleSplit = useWorkspaces((s) => s.toggleSplit);
+  const focusOtherPane = useWorkspaces((s) => s.focusOtherPane);
+  const setSplitRatio = useWorkspaces((s) => s.setSplitRatio);
+  const { id, activeTabId, split } = workspace;
   const active = workspace.tabs.find((t) => t.id === activeTabId) ?? null;
   const newTabShortcut = useEffectiveShortcut("query.new");
-  const { sqlEditor } = capabilitiesOf(workspace);
+  const { sqlEditor, processes } = capabilitiesOf(workspace);
 
   // A restored workspace has a placeholder id until it connects: nothing below may
   // reach the backend with it.
@@ -119,53 +154,138 @@ export function WorkspaceView({ workspace, connectError = null }: Props) {
     if (usePendingChanges.getState().editorOpen[active.id]) return;
     void usePendingChanges.getState().commit(active.id, id, active.object);
   });
+  // Split view: Mod+Shift+D splits (a new SQL tab on the right) or ends the split; F6 /
+  // Shift+F6 go to the other pane (two panes: both are "the other one") and into its content.
+  // Without a split F6 is left alone.
+  useAction("pane.split", () => toggleSplit(id));
+  const otherPane = () => {
+    focusOtherPane(id);
+    focusActiveTab();
+  };
+  useAction("pane.focusNext", otherPane, { enabled: !!split });
+  useAction("pane.focusPrevious", otherPane, { enabled: !!split });
+  // The store's focused pane and the DOM focus always agree (PaneView makes the focus in a
+  // pane focus it). When the store focuses the other pane itself (a tab shown there from the
+  // sidebar, the palette, back / forward), a focus left in the pane it leaves, or nowhere,
+  // follows into it: no key may act in one pane while the caret is in the other. A focus
+  // outside the panes (sidebar, toolbar, a dialog) stays where it is.
+  // When the split ends and the focus went with the pane that closed (the split button of
+  // the other pane, pressed without taking the focus), the pane left takes it: never nowhere.
+  const focused = split ? split.focused : null;
+  const wasSplit = useRef(focused !== null);
+  useEffect(() => {
+    const ended = wasSplit.current && focused === null;
+    wasSplit.current = focused !== null;
+    const el = document.activeElement;
+    const nowhere = !el || el === document.body;
+    if (focused === null ? ended && nowhere : nowhere || inUnfocusedPane(el)) focusActiveTab();
+  }, [focused]);
+  // The Process List of this workspace's server (server admin spec §A.2): one dialog for the
+  // workspace, whatever its panes show, opened by Mod+. or by the palette's action. Only on a
+  // connected workspace whose connection lists its processes: otherwise the key is not bound
+  // (it is left to the system) and a request does nothing. Under a modal the key does nothing
+  // (useAction), its own dialog included.
+  const canListProcesses = connected && processes;
+  const [processListOpen, setProcessListOpen] = useState(false);
+  // The palette lists its action only while this view would answer it.
+  useEffect(() => {
+    if (!canListProcesses) return;
+    useChrome.getState().setProcessListHost(id, true);
+    return () => useChrome.getState().setProcessListHost(id, false);
+  }, [canListProcesses, id]);
+  // Closing gives the focus back to what had it at the press (the dialog's useModalFocus):
+  // the pane the keys were going to.
+  useAction("processes.open", () => setProcessListOpen(true), { enabled: canListProcesses });
+  const processListRequest = useChrome((s) => s.processListRequest);
+  useOnRequest(processListRequest, () => {
+    if (!canListProcesses) return;
+    // The palette that asked has closed, its field gone, and the focus is nowhere: the focused
+    // pane's content (the pane that had the focus when the palette opened) takes it first, so
+    // the dialog has an opener to give the focus back to, as for the shortcut.
+    const el = document.activeElement;
+    if (!el || el === document.body) focusActiveTab();
+    setProcessListOpen(true);
+  });
+  const slots = usePaneSlots(workspace);
+  const splitBox = useRef<HTMLDivElement>(null);
+  // The layout said to a screen reader when it changes (the split button, the palette's
+  // Split Pane Right / Down, Mod+Shift+D), not on the first paint of a restored split.
+  const layout = split ? split.direction : "closed";
+  const [heard, setHeard] = useState({ layout, text: "" });
+  if (heard.layout !== layout) setHeard({ layout, text: strings.workspace.splitAnnounce[layout] });
+
+  /** What a pane shows: its active tab's content, or what stands in for it (one Reconnect, in the first pane). */
+  const body = (pane: PaneIndex) => {
+    const tab = workspace.tabs.find((t) => t.id === paneActiveTabId(workspace, pane)) ?? null;
+    if (!connected) return pane === 0 ? <Disconnected workspace={workspace} error={connectError} /> : null;
+    if (tab) return <TabContent key={tab.id} workspace={workspace} tab={tab} />;
+    return (
+      <div className="p-5">
+        <p>{strings.workspace.noTabs}</p>
+        {sqlEditor && <p className="text-muted">{strings.workspace.noTabsHint(formatShortcut(newTabShortcut))}</p>}
+      </div>
+    );
+  };
+  const notice = workspace.notice && (
+    <div className="flex items-center gap-2 border-b border-border bg-surface px-3 py-1 text-sm">
+      <span role="status" className="min-w-0 flex-1 text-warning">
+        {workspace.notice}
+      </span>
+      <button
+        type="button"
+        onClick={() => dismissNotice(id)}
+        className="shrink-0 rounded-sm border border-border px-2 py-0.5 hover:bg-surface-2 outline-none focus-visible:focus-ring"
+      >
+        {strings.workspace.dismissNotice}
+      </button>
+    </div>
+  );
+  /** A pane's place (CSS order, the same as its DOM place) and share of the split box, never under its minimum size. */
+  const paneStyle = (pane: PaneIndex): CSSProperties | undefined => {
+    if (!split) return undefined;
+    const share = pane === 0 ? split.ratio : Math.round((1 - split.ratio) * 100) / 100;
+    const min = split.direction === "down" ? { minHeight: PANE_MIN_HEIGHT } : { minWidth: PANE_MIN_WIDTH };
+    return { order: pane * 2, flexGrow: share, flexBasis: 0, ...min };
+  };
+  // Each pane renders in a slot that keeps its tab mounted when the tab changes pane (one
+  // keyed list, so a slot never remounts for its place), in screen order: the first pane
+  // before the second in the DOM, also after a tab moved to the other pane (KeepViewOnReorder).
+  const panes = slots.map((slot, index) => {
+    const pane = index as PaneIndex;
+    return (
+      <PaneView key={slot} workspace={workspace} pane={pane} banner={pane === 0 ? notice : null} style={paneStyle(pane)}>
+        {body(pane)}
+      </PaneView>
+    );
+  });
+  const separator = split && (
+    <SplitSeparator
+      key="separator"
+      direction={split.direction}
+      ratio={split.ratio}
+      controls={paneDomId(id, 0)}
+      onRatio={(r) => setSplitRatio(id, r)}
+    />
+  );
 
   return (
     <div className="flex h-full min-h-0 flex-col">
       <div className="flex min-h-0 flex-1">
         {connected && sidebarVisible && <Sidebar workspace={workspace} />}
-        <div className="flex min-w-0 flex-1 flex-col">
-          <TabBar workspace={workspace} />
-          {workspace.notice && (
-            <div className="flex items-center gap-2 border-b border-border bg-surface px-3 py-1 text-sm">
-              <span role="status" className="min-w-0 flex-1 text-warning">
-                {workspace.notice}
-              </span>
-              <button
-                type="button"
-                onClick={() => dismissNotice(id)}
-                className="shrink-0 rounded-sm border border-border px-2 py-0.5 hover:bg-surface-2 outline-none focus-visible:focus-ring"
-              >
-                {strings.workspace.dismissNotice}
-              </button>
-            </div>
-          )}
-          <TabSwitcher workspace={workspace} />
-          {/* The active tab's panel, named by the tab (aria-labelledby wins over aria-label). */}
-          <div
-            data-tab-content=""
-            tabIndex={-1}
-            id={tabPanelDomId(id)}
-            role={active ? "tabpanel" : undefined}
-            aria-labelledby={active ? tabDomId(id, active.id) : undefined}
-            aria-label={strings.workspace.tabContentLabel}
-            className="min-h-0 flex-1 overflow-auto outline-none"
-          >
-            {!connected ? (
-              <Disconnected workspace={workspace} error={connectError} />
-            ) : active ? (
-              <TabContent key={active.id} workspace={workspace} tab={active} />
-            ) : (
-              <div className="p-5">
-                <p>{strings.workspace.noTabs}</p>
-                {sqlEditor && (
-                  <p className="text-muted">{strings.workspace.noTabsHint(formatShortcut(newTabShortcut))}</p>
-                )}
-              </div>
-            )}
-          </div>
+        <div
+          ref={splitBox}
+          className={`flex min-h-0 min-w-0 flex-1 ${split?.direction === "down" ? "flex-col" : "flex-row"}`}
+        >
+          {[panes[0], separator, panes[1]].filter(Boolean)}
         </div>
+        <KeepViewOnReorder order={slots.join("")} root={splitBox} />
+        <TabSwitcher workspace={workspace} />
+        {/* aria-live, not a second role="status": the workspace's notice is its status region. */}
+        <span aria-live="polite" aria-atomic="true" data-split-announce="" className="sr-only">
+          {heard.text}
+        </span>
       </div>
+      {processListOpen && <ProcessListDialog workspace={workspace} onClose={() => setProcessListOpen(false)} />}
     </div>
   );
 }

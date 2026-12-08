@@ -9,7 +9,9 @@ const SCHEME: Record<DriverKind, string> = {
   mySql: "mysql",
   mariaDb: "mariadb",
   sqlite: "sqlite",
+  sqlServer: "sqlserver",
   mongoDb: "mongodb",
+  redis: "redis",
 };
 
 const KIND: Record<string, DriverKind> = {
@@ -18,9 +20,38 @@ const KIND: Record<string, DriverKind> = {
   mysql: "mySql",
   mariadb: "mariaDb",
   sqlite: "sqlite",
+  sqlserver: "sqlServer",
+  mssql: "sqlServer",
 };
 
-const DEFAULT_PORT: Record<DriverKind, number> = { postgres: 5432, mySql: 3306, mariaDb: 3306, sqlite: 0, mongoDb: 27017 };
+const DEFAULT_PORT: Record<DriverKind, number> = {
+  postgres: 5432,
+  mySql: 3306,
+  mariaDb: 3306,
+  sqlite: 0,
+  sqlServer: 1433,
+  mongoDb: 27017,
+  redis: 6379,
+};
+
+/**
+ * The warning of a verify-ca that became verify-full, for the drivers without verify-ca
+ * (`sslModesFor`); null for the others.
+ */
+function verifyCaWarning(kind: DriverKind): string | null {
+  switch (kind) {
+    case "mySql":
+    case "mariaDb":
+      return strings.url.verifyCaMysql;
+    case "sqlServer":
+      return strings.sqlServer.url.verifyCa;
+    case "postgres":
+    case "sqlite":
+    case "mongoDb":
+    case "redis":
+      return null;
+  }
+}
 
 const LIBPQ: Record<SslMode, string> = {
   disable: "disable",
@@ -63,9 +94,10 @@ export function toConnectionUrl(cfg: ConnectionConfig): string {
   const user = cfg.user ? `${encodeURIComponent(cfg.user)}@` : "";
   const db = cfg.database ? `/${encodeURIComponent(cfg.database)}` : "";
   const params: string[] = [];
-  // verify-ca is not offered for MySQL/MariaDB (the backend refuses it): a legacy config
-  // exports verify-full, the mode its form shows and saves (connectionDraft `normalize`).
-  const mode = cfg.ssl.mode === "verifyCa" && (cfg.kind === "mySql" || cfg.kind === "mariaDb") ? "verifyFull" : cfg.ssl.mode;
+  // verify-ca is not offered for MySQL/MariaDB nor SQL Server (the backend refuses it): a
+  // legacy config exports verify-full, the mode its form shows and saves (connectionDraft
+  // `normalize`).
+  const mode = cfg.ssl.mode === "verifyCa" && verifyCaWarning(cfg.kind) !== null ? "verifyFull" : cfg.ssl.mode;
   // Omitted only for prefer on a local host or tunnel, where parsing restores it.
   if (!(mode === "prefer" && defaultSslMode(cfg.host, cfg.ssh !== null) === "prefer")) {
     params.push(`sslmode=${LIBPQ[mode]}`);
@@ -108,13 +140,57 @@ const decode = (s: string) => {
   }
 };
 
-export function parseConnectionUrl(input: string): {
+/**
+ * SQL Server's `server,port` (what SSMS and ADO connection strings write) as host and port,
+ * or null when `host` is not that form: one comma, a host before it, a port from 1 to 65535
+ * after it.
+ */
+export function splitCommaPort(host: string): { host: string; port: number } | null {
+  const m = /^([^,]+),\s*(\d{1,5})$/.exec(host.trim());
+  if (!m) return null;
+  const port = Number(m[2]);
+  const name = m[1].trim();
+  return name !== "" && port >= 1 && port <= 65535 ? { host: name, port } : null;
+}
+
+/** What a pasted connection URL gives (`parseConnectionUrl`). */
+export interface ParsedConnectionUrl {
   config: Partial<ConnectionConfig>;
   password: string | null;
   /** The URL carried a valid sslmode / ssl-mode (else the mode is just a default). */
   sslExplicit: boolean;
   warnings: string[];
-} {
+}
+
+/** The experimental engines whose URLs are taken (`AppFlags`); the stable ones always are. */
+export interface UrlImportFlags {
+  mongodb?: boolean;
+  sqlserver?: boolean;
+}
+
+/** A text that starts like a URL of any scheme (`scheme://`): it may carry `user:password@`. */
+export const looksLikeUrl = (text: string): boolean => /^\s*[a-z][a-z0-9+.-]*:\/\//i.test(text);
+
+/**
+ * `text` as a connection to import, or why not: the one answer of Import from URL… and of a
+ * URL pasted or dropped in the form's Host field. The URL of an experimental engine that is
+ * off is refused before it is parsed (SQL Server: as any unknown scheme, nothing names the
+ * engine). No error text holds any part of the URL's user, password or host.
+ */
+export function importConnectionUrl(
+  text: string,
+  flags: UrlImportFlags,
+): { ok: ParsedConnectionUrl } | { error: string } {
+  if (!flags.mongodb && /^\s*mongodb(\+srv)?:/i.test(text)) return { error: strings.url.mongoOff };
+  if (!flags.sqlserver && /^\s*(sqlserver|mssql):/i.test(text)) return { error: strings.url.invalid };
+  try {
+    return { ok: parseConnectionUrl(text) };
+  } catch (e) {
+    return { error: e instanceof Error ? e.message : strings.url.invalid };
+  }
+}
+
+export function parseConnectionUrl(input: string): ParsedConnectionUrl {
   const invalid = () => new Error(strings.url.invalid);
   const text = input.trim();
   const scheme = /^([a-z][a-z0-9+.-]*):\/\//i.exec(text)?.[1].toLowerCase();
@@ -144,10 +220,18 @@ export function parseConnectionUrl(input: string): {
       warnings,
     };
   }
-  const host = url.hostname.replace(/^\[|\]$/g, "");
+  let host = url.hostname.replace(/^\[|\]$/g, "");
   if (!host) throw invalid();
-  const port = url.port ? Number(url.port) : DEFAULT_PORT[kind];
-  const isMysql = kind === "mySql" || kind === "mariaDb";
+  let port = url.port ? Number(url.port) : DEFAULT_PORT[kind];
+  if (kind === "sqlServer") {
+    // `server,1433`: the port SQL Server tools write after a comma, not part of the name.
+    const comma = splitCommaPort(host);
+    if (comma && !url.port) ({ host, port } = comma);
+    else if (host.includes(",")) throw invalid();
+    // Port 0 is no port: the backend refuses it at Save, better said here.
+    if (port < 1) throw invalid();
+  }
+  const noVerifyCa = verifyCaWarning(kind);
   const warnings: string[] = [];
   let mode: SslMode | null = null;
   let ssh: SshSettings | null = null;
@@ -171,9 +255,9 @@ export function parseConnectionUrl(input: string): {
     ssh = { ...ssh, auth: sshAuth, secretMode: sshAuth === "agent" ? "none" : "keyring" };
   }
   const sslExplicit = mode !== null;
-  if (mode === "verifyCa" && isMysql) {
+  if (mode === "verifyCa" && noVerifyCa !== null) {
     mode = "verifyFull";
-    warnings.push(strings.url.verifyCaMysql);
+    warnings.push(noVerifyCa);
   }
   const password = url.password ? decode(url.password) : null;
   const database = decode(url.pathname.replace(/^\//, ""));

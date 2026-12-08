@@ -2,6 +2,9 @@
 // Rejected promises carry an AppError (use toAppError from ./errors to normalise).
 import { Channel, invoke } from "@tauri-apps/api/core";
 import type {
+  AccountDetail,
+  AccountList,
+  AccountRef,
   AppFlags,
   ApplyOutcome,
   Board,
@@ -9,7 +12,10 @@ import type {
   BoardSummary,
   Catalog,
   CellValue,
+  CommandCheck,
   ConnectionConfig,
+  ConsoleEvent,
+  DbKeyspace,
   DbObject,
   DbRoutine,
   ExecEvent,
@@ -18,20 +24,30 @@ import type {
   FilterCombine,
   ImportPreview,
   ImportResult,
+  KeyInfo,
+  KeyScan,
+  KeyScanPage,
   ObjectRef,
   PageRequest,
   ResultSet,
   RowChange,
   RowCount,
   RowKey,
+  SchemaGraph,
   Settings,
+  StringValue,
   StatementOutcome,
   TableInfo,
   Throughput,
+  ValuePage,
+  ValueRequest,
   WherePreview,
   WorkspaceInfo,
   HistoryEntry,
   SavedQuery,
+  KillAction,
+  KillOutcome,
+  ProcessList,
 } from "./types";
 import type { ResizeDirection } from "./types";
 import type { AlterOp, StructureOutcome, StructurePreview, TableAction } from "./types";
@@ -107,14 +123,23 @@ export const tablePage = (workspaceId: string, request: PageRequest) =>
 
 /**
  * Above the exact count threshold (a setting) the count is an estimate; with filters it
- * is capped (estimate = the threshold beyond).
+ * is capped (estimate = the threshold beyond). With a `countId` (unique in the app),
+ * `tableCountCancel` can stop it: it then rejects with `cancelled`.
  */
 export const tableCount = (
   workspaceId: string,
   object: ObjectRef,
   filters: Filter[] = [],
   combine: FilterCombine = "and",
-) => invoke<RowCount>("table_count", { workspaceId, object, filters, combine });
+  countId?: string,
+) => invoke<RowCount>("table_count", { workspaceId, object, filters, combine, countId });
+
+/**
+ * Stops the count started with `countId` (no-op once it ended): its statement is
+ * interrupted on the browse connection, which stays usable.
+ */
+export const tableCountCancel = (workspaceId: string, countId: string) =>
+  invoke<void>("table_count_cancel", { workspaceId, countId });
 
 /**
  * The WHERE clause the grid's page uses for these filters (`WHERE …`, or "" without
@@ -127,6 +152,14 @@ export const filtersPreviewSql = (
   filters: Filter[],
   combine: FilterCombine = "and",
 ) => invoke<WherePreview>("filters_preview_sql", { workspaceId, object, filters, combine });
+
+/**
+ * The filter with "the field at `path` equals `value`" added (`value` in Extended JSON):
+ * "Filter by this value" of a document collection. Rejects with an `invalid` "filter: …"
+ * error when the filter does not parse.
+ */
+export const documentsFilterWith = (filter: string, path: string[], value: string) =>
+  invoke<string>("documents_filter_with", { filter, path, value });
 
 /** Cached per workspace; `refresh` re-reads it from the database. */
 export const tableInfo = (workspaceId: string, object: ObjectRef, refresh: boolean) =>
@@ -237,6 +270,20 @@ export const sqlExecute = (
 
 export const sqlCancel = (sessionId: string) => invoke<void>("sql_cancel", { sessionId });
 
+/**
+ * Cancels a file transfer (export or import); resolves once it ended or after 5 s. The
+ * transfer's own channel then reports `cancelled`. An unknown or finished job is a no-op.
+ */
+export const transferCancel = (jobId: string) => invoke<void>("transfer_cancel", { jobId });
+
+/**
+ * The ER graph of `schema` (null = the engine's default), read on the dedicated SQL session
+ * `sessionId` as its batch: `sqlCancel(sessionId)` stops it (rejects with `cancelled`), a
+ * batch already running there makes it reject with `invalid`. Catalog reads only.
+ */
+export const schemaGraph = (sessionId: string, schema: string | null) =>
+  invoke<SchemaGraph>("schema_graph", { sessionId, schema });
+
 /** Sets the calling window's title (no JS permission needed: done in Rust). */
 export const windowSetTitle = (title: string) => invoke<void>("window_set_title", { title });
 
@@ -248,7 +295,7 @@ export const settingsGet = () => invoke<Settings>("settings_get");
 /** Saves the settings; resolves with the stored value (out-of-range numbers clamped). */
 export const settingsSet = (settings: Settings) => invoke<Settings>("settings_set", { settings });
 
-/** Feature flags of the running app (MongoDB is experimental, see flags.rs). */
+/** Feature flags of the running app (MongoDB and Redis are experimental, see flags.rs). */
 export const appFlags = () => invoke<AppFlags>("app_flags");
 
 /** The app version (from the package info). */
@@ -338,8 +385,88 @@ export const databasesList = (workspaceId: string) =>
 export const workspaceSwitchDatabase = (workspaceId: string, database: string) =>
   invoke<WorkspaceInfo>("workspace_switch_database", { workspaceId, database });
 
-/** Really closes the main window once the session was flushed (Rust held the close back). */
+// ---- Users and privileges (read only, on the workspace's browse connection) ----
+
+/** The server's accounts and roles; SQLite rejects with `invalid`. */
+export const usersList = (workspaceId: string) => invoke<AccountList>("users_list", { workspaceId });
+
+/** Attributes, role memberships and privileges of one account; `notFound` when it is gone. */
+export const userDetail = (workspaceId: string, account: AccountRef) =>
+  invoke<AccountDetail>("user_detail", { workspaceId, account });
+
+// ---- Key-value connections (Redis): keys, values, console ----
+// A key is an ObjectRef { schema: "db<n>", name: <escaped key> } (see types.ts). The
+// commands come with the Redis driver (plan redis-01, Tasks 4, 5 and 7).
+
+/** Every logical database of the workspace with its key count, empty ones included. */
+export const keyspaceList = (workspaceId: string) =>
+  invoke<DbKeyspace[]>("keyspace_list", { workspaceId });
+
+/** One bounded SCAN step of `schema` ("db<n>"); go on with the page's cursor until "0". */
+export const keysScan = (workspaceId: string, schema: string, scan: KeyScan) =>
+  invoke<KeyScanPage>("keys_scan", { workspaceId, schema, scan });
+
+/** Type, TTL, size, encoding and memory of a key; notFound when it does not exist. */
+export const keyInfo = (workspaceId: string, object: ObjectRef) =>
+  invoke<KeyInfo>("key_info", { workspaceId, object });
+
+/** One page of a hash, list, set, sorted set or stream; invalid for a string. */
+export const keyValuePage = (workspaceId: string, object: ObjectRef, request: ValueRequest) =>
+  invoke<ValuePage>("key_value_page", { workspaceId, object, request });
+
+/** A string value: its first MiB, or with `full` up to the edit limit (16 MiB). */
+export const keyStringValue = (workspaceId: string, object: ObjectRef, full: boolean) =>
+  invoke<StringValue>("key_string_value", { workspaceId, object, full });
+
+/**
+ * Deletes a key (UNLINK); resolves false when it did not exist. Without `confirmed`, a
+ * connection whose safe mode wants writes confirmed rejects with confirmationRequired
+ * ("0") before anything is sent; the interface always confirms first and sends true.
+ */
+export const keyDelete = (workspaceId: string, object: ObjectRef, confirmed = false) =>
+  invoke<boolean>("key_delete", { workspaceId, object, confirmed });
+
+/**
+ * The class of each console line (no server call). Rejects with invalid "<index>: <detail>"
+ * for a line that does not parse.
+ */
+export const consoleCheck = (workspaceId: string, lines: string[]) =>
+  invoke<CommandCheck[]>("console_check", { workspaceId, lines });
+
+/**
+ * Runs console lines on a dedicated session (`sqlSessionOpen`), streaming ConsoleEvents
+ * to `onEvent`; stops at the first error. Like `sqlExecute`: the end is the
+ * `batchFinished` event, not the promise. Before anything is sent it rejects with invalid
+ * "<index>: <reason>" (a line that does not parse, a refused command) or
+ * confirmationRequired (the indices to confirm); re-run with `confirmed = true` once the
+ * user confirmed. Cancel with `sqlCancel`.
+ */
+export const consoleRun = (
+  sessionId: string,
+  lines: string[],
+  confirmed: boolean,
+  onEvent: (e: ConsoleEvent) => void,
+) => {
+  const channel = new Channel<ConsoleEvent>();
+  channel.onmessage = onEvent;
+  return invoke<void>("console_run", { sessionId, lines, confirmed, onEvent: channel });
+};
+
+/**
+ * Really closes this window once its session was flushed (Rust held the close back). Like
+ * the two calls below it acts on the calling window, which Rust takes from Tauri: no label
+ * is sent, so a window cannot act on the close of another one.
+ */
 export const windowCloseConfirmed = () => invoke<void>("window_close_confirmed");
+
+/**
+ * Holds this window's pending close while the user is asked about pending grid changes (the
+ * backend's fallback no longer closes the window). False when no close is pending.
+ */
+export const windowCloseHold = () => invoke<boolean>("window_close_hold");
+
+/** The user kept this window: its pending close is dropped, the next one asks again. */
+export const windowCloseCancelled = () => invoke<void>("window_close_cancelled");
 
 // ---- Frameless window (commands.rs): done in Rust so the capabilities stay at core:default ----
 
@@ -359,3 +486,24 @@ export const windowStartResize = (direction: ResizeDirection) =>
 
 /** Asks the window to close: the same path as the system close (session flush, close_gate). */
 export const windowClose = () => invoke<void>("window_close");
+
+// ---- Process List (on a dedicated session from sqlSessionOpen, never the browse one) ----
+
+/** The server's processes, without the list's own session; invalid on SQLite. */
+export const processesList = (sessionId: string) =>
+  invoke<ProcessList>("processes_list", { sessionId });
+
+/** The exact statements `processesKill` would send, one per id (display only, nothing sent). */
+export const processesKillSql = (sessionId: string, ids: number[], action: KillAction) =>
+  invoke<string[]>("processes_kill_sql", { sessionId, ids, action });
+
+/**
+ * Kills each id, independently (one outcome per id, with its error). Unconfirmed on a
+ * connection whose safe mode asks for it: rejects with confirmationRequired, nothing sent.
+ */
+export const processesKill = (
+  sessionId: string,
+  ids: number[],
+  action: KillAction,
+  confirmed: boolean,
+) => invoke<KillOutcome[]>("processes_kill", { sessionId, ids, action, confirmed });

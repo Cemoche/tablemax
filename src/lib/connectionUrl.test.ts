@@ -1,5 +1,5 @@
 import { expect, test } from "vitest";
-import { parseConnectionUrl, toConnectionUrl } from "./connectionUrl";
+import { importConnectionUrl, looksLikeUrl, parseConnectionUrl, splitCommaPort, toConnectionUrl } from "./connectionUrl";
 import { strings } from "./strings";
 import type { ConnectionConfig } from "./types";
 
@@ -70,6 +70,108 @@ test("verify-ca on mysql becomes verify-full with a warning", () => {
   const r = parseConnectionUrl("mariadb://u@db.example.com/app?sslmode=verify-ca");
   expect(r.config).toMatchObject({ kind: "mariaDb", ssl: { mode: "verifyFull" } });
   expect(r.warnings).toEqual(["verify-ca is not supported for MySQL; using verify-full"]);
+});
+
+test("a SQL Server URL's server,port is its host and port; port 0 and a stray comma are not a URL (#327)", () => {
+  expect(parseConnectionUrl("sqlserver://sa:pw@db.example.com,1444/shop").config).toMatchObject({
+    kind: "sqlServer",
+    host: "db.example.com",
+    port: 1444,
+    database: "shop",
+  });
+  const bad = [
+    "sqlserver://sa:pw@db.example.com:0/shop",
+    "sqlserver://sa:pw@db.example.com,0/shop",
+    "sqlserver://sa:pw@db.example.com,70000/shop",
+    "sqlserver://sa:pw@db.example.com,abc/shop",
+    "sqlserver://sa:pw@db.example.com,1444:1445/shop",
+    "mssql://sa:pw@a,b,1433/shop",
+  ];
+  for (const url of bad) expect(() => parseConnectionUrl(url), url).toThrow(strings.url.invalid);
+  // The other engines' hosts are read as before.
+  expect(parseConnectionUrl("postgresql://u@h:0/db").config.port).toBe(0);
+});
+
+test("splitCommaPort: server,port with a port from 1 to 65535, nothing else", () => {
+  expect(splitCommaPort("db.example.com,1433")).toEqual({ host: "db.example.com", port: 1433 });
+  expect(splitCommaPort(" 10.0.0.5, 50123 ")).toEqual({ host: "10.0.0.5", port: 50123 });
+  for (const host of ["db.example.com", "db,0", "db,65536", "db,", ",1433", "db,14a", "a,b,1433", "db,1433,"]) {
+    expect(splitCommaPort(host), host).toBeNull();
+  }
+});
+
+test("importConnectionUrl: one answer for the dialog and a paste in Host; an experimental engine's URL only with its flag", () => {
+  const off = {};
+  expect(importConnectionUrl("postgresql://me:pw@localhost/app", off)).toMatchObject({
+    ok: { config: { kind: "postgres", host: "localhost" }, password: "pw" },
+  });
+  for (const url of ["sqlserver://sa:s3cret@db.example.com/shop", "  MSSQL://sa:s3cret@db.example.com/shop"]) {
+    // As any unknown scheme: nothing names the engine, nothing of the URL is repeated.
+    expect(importConnectionUrl(url, off)).toEqual({ error: strings.url.invalid });
+    expect(importConnectionUrl(url, { mongodb: true })).toEqual({ error: strings.url.invalid });
+    expect(importConnectionUrl(url, { sqlserver: true })).toMatchObject({
+      ok: { config: { kind: "sqlServer", host: "db.example.com" }, password: "s3cret" },
+    });
+  }
+  expect(importConnectionUrl("mongodb://u:s3cret@h/db", off)).toEqual({ error: strings.url.mongoOff });
+  expect(importConnectionUrl("mongodb://u:s3cret@h/db", { mongodb: true })).toMatchObject({ ok: { password: "s3cret" } });
+  for (const url of ["https://u:s3cret@example.com/x", "sqlserver://sa:s3cret@srv\\SQLEXPRESS/shop", "not a url"]) {
+    const answer = importConnectionUrl(url, { mongodb: true, sqlserver: true });
+    expect(answer, url).toEqual({ error: strings.url.invalid });
+  }
+  // What a paste in Host takes for a URL: any scheme://, with or without a space before.
+  for (const text of ["postgresql://h", " sqlserver://h", "https://example.com", "x+y.z-1://h"]) {
+    expect(looksLikeUrl(text), text).toBe(true);
+  }
+  for (const text of ["db.example.com", "sa:pw@db.example.com", "tcp:db.example.com", "::1", "/var/run/postgresql", ""]) {
+    expect(looksLikeUrl(text), text).toBe(false);
+  }
+});
+
+test("parses_and_writes_sqlserver_urls", () => {
+  // mssql:// and sqlserver:// both read as SQL Server; the port defaults to 1433.
+  const short = parseConnectionUrl("mssql://u@h/db");
+  expect(short.config).toMatchObject({ kind: "sqlServer", host: "h", port: 1433, user: "u", database: "db" });
+  expect(short.config.sqlitePath).toBeNull();
+  expect(short.config.ssl?.mode).toBe("verifyFull"); // the default of a remote host
+  expect(short.sslExplicit).toBe(false);
+  expect(short.warnings).toEqual([]);
+  const full = parseConnectionUrl("SQLServer://sa:pw@db.example.com:14330/shop?sslmode=require&ssh=me@bastion:2222");
+  expect(full.config).toMatchObject({
+    kind: "sqlServer",
+    host: "db.example.com",
+    port: 14330,
+    user: "sa",
+    database: "shop",
+    ssl: { mode: "require" },
+    ssh: { host: "bastion", port: 2222, user: "me" },
+  });
+  expect(full.password).toBe("pw");
+  expect(full.sslExplicit).toBe(true);
+  // No database: the login's default one.
+  expect(parseConnectionUrl("sqlserver://sa@localhost").config).toMatchObject({
+    database: null,
+    port: 1433,
+    ssl: { mode: "prefer" },
+  });
+
+  // Written with the sqlserver scheme, never a password; the sslmode is read back.
+  const cfg: ConnectionConfig = { ...pgCfg, kind: "sqlServer", port: 1433, user: "sa", database: "shop" };
+  for (const mode of ["disable", "prefer", "require", "verifyFull"] as const) {
+    const url = toConnectionUrl({ ...cfg, ssl: { ...noSsl, mode } });
+    expect(url.startsWith("sqlserver://sa@db.example.com:1433/shop?sslmode=")).toBe(true);
+    const back = parseConnectionUrl(url);
+    expect(back.config).toMatchObject({ kind: "sqlServer", port: 1433, database: "shop", ssl: { mode } });
+    expect(back.sslExplicit).toBe(true);
+    expect(back.warnings).toEqual([]);
+  }
+  expect(toConnectionUrl({ ...cfg, host: "localhost", database: null })).toBe("sqlserver://sa@localhost:1433");
+
+  // verify-ca is not offered for SQL Server: read and written as verify-full.
+  const ca = parseConnectionUrl("sqlserver://sa@db.example.com/shop?sslmode=verify-ca");
+  expect(ca.config.ssl?.mode).toBe("verifyFull");
+  expect(ca.warnings).toEqual([strings.sqlServer.url.verifyCa]);
+  expect(toConnectionUrl({ ...cfg, ssl: { ...noSsl, mode: "verifyCa" } })).toContain("sslmode=verify-full");
 });
 
 test("ipv6 host", () => {

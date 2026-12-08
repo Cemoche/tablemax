@@ -157,6 +157,34 @@ test("filters_button_accent: Filters has a search icon and is filled with the de
   expect(button).toHaveAttribute("aria-expanded", "true");
 });
 
+test("count_cancel: a slow count offers Stop next to the counter; it calls back and keeps its tooltip", async () => {
+  const stopCount = vi.fn();
+  const { rerender } = render(
+    <>
+      <TableBottomBar view="data" onView={vi.fn()} panelIds={ids} data={data({ counter: "1–300 of … rows", stopCount })} />
+      <TooltipLayer />
+    </>,
+  );
+  const stop = screen.getByRole("button", { name: g.countStop });
+  expect(stop).toHaveAttribute("data-tooltip", g.countStopHint);
+  expect(stop).not.toHaveAttribute("title");
+  // Right after the counter, outside its box: the counter stays where it was.
+  expect(screen.getByTestId("footer-range").nextElementSibling).toBe(stop);
+  expect(stop.className).toMatch(/(^|\s)absolute(\s|$)/);
+  expect(stop.className).toMatch(/(^|\s)left-full(\s|$)/);
+  await userEvent.click(stop);
+  expect(stopCount).toHaveBeenCalledTimes(1);
+  // The count ended: no button, and its focus moves on to Filters.
+  stop.focus();
+  const filtersRef = createRef<HTMLButtonElement>();
+  const ended = data();
+  rerender(
+    <TableBottomBar view="data" onView={vi.fn()} panelIds={ids} data={{ ...ended, filters: { ...ended.filters, ref: filtersRef } }} />,
+  );
+  expect(screen.queryByRole("button", { name: g.countStop })).toBeNull();
+  expect(screen.getByRole("button", { name: strings.filters.button(0) })).toHaveFocus();
+});
+
 test("a read-only table has no + Row; the structure view shows only the view switch", () => {
   const { rerender } = render(
     <TableBottomBar view="data" onView={vi.fn()} panelIds={ids} data={data({ addRow: undefined })} />,
@@ -236,4 +264,43 @@ test("buttons act: + Row, Filters, pages; the page popover goes to an offset; Co
   expect(screen.getByRole("dialog", { name: g.columnsPopover.label })).toBeInTheDocument();
   await userEvent.keyboard("{Escape}");
   expect(d.columns.onOpenChange).toHaveBeenLastCalledWith(false);
+});
+
+test("structure_view_shows_the_add_button", async () => {
+  const user = userEvent.setup();
+  const e = strings.structureEdit;
+  const add = { label: e.columns.add, hint: e.columns.addHint, onClick: vi.fn(), disabled: false, ref: createRef<HTMLButtonElement>() };
+  const { rerender } = render(
+    <>
+      <TooltipLayer />
+      <TableBottomBar view="structure" onView={vi.fn()} panelIds={ids} data={null} add={add} />
+    </>,
+  );
+  const bar = screen.getByRole("group", { name: g.bottomBar });
+  // Where + Row sits in the data view, with its shortcut (Ctrl+I, grid.addRow).
+  const names = [...bar.querySelectorAll('[role="tab"], button')].map((el) => el.textContent);
+  expect(names).toEqual([g.view.data, g.view.structure, g.view.index, e.columns.add]);
+  const button = screen.getByRole("button", { name: e.columns.add });
+  expect(add.ref.current).toBe(button);
+  expect(button).toHaveAttribute("data-tooltip", e.columns.addHint);
+  expect(button).toHaveAttribute("data-tooltip-key", "Ctrl+I");
+  expect(button).toHaveAttribute("aria-keyshortcuts", "Control+I");
+  await user.click(button);
+  expect(add.onClick).toHaveBeenCalledTimes(1);
+  await user.unhover(button);
+  // Off (a commit runs, or row changes are pending): its tooltip still says why.
+  const off = { ...add, label: e.indexes.add, hint: e.store.rowChangesFirst, onClick: vi.fn(), disabled: true };
+  rerender(
+    <>
+      <TooltipLayer />
+      <TableBottomBar view="index" onView={vi.fn()} panelIds={ids} data={null} add={off} />
+    </>,
+  );
+  await expectSoftDisabled(user, screen.getByRole("button", { name: e.indexes.add }), e.store.rowChangesFirst, () =>
+    off.onClick.mock.calls.length > 0,
+  );
+  // The rows are shown: + Row, never the structure's button.
+  rerender(<TableBottomBar view="data" onView={vi.fn()} panelIds={ids} data={data()} add={add} />);
+  expect(screen.queryByRole("button", { name: e.columns.add })).toBeNull();
+  expect(screen.getByRole("button", { name: g.addRow })).toBeInTheDocument();
 });

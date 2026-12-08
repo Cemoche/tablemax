@@ -1,4 +1,4 @@
-import { ChevronLeft, ChevronRight, Search, Settings2 } from "lucide-react";
+import { ChevronLeft, ChevronRight, CircleStop, Search, Settings2 } from "lucide-react";
 import { type KeyboardEvent, type RefObject, useEffect, useRef, useState } from "react";
 import { type KeymapActionId, useAction, useEffectiveShortcut } from "../../lib/keymap";
 import { ariaShortcut, formatShortcut } from "../../lib/platform";
@@ -42,6 +42,8 @@ export interface BottomBarData {
   counter: string;
   /** A page is loading. */
   busy: boolean;
+  /** Stops the row count: only while a count runs long (it holds the connection). */
+  stopCount?: () => void;
   filters: {
     open: boolean;
     /** Applied filters. */
@@ -85,6 +87,11 @@ interface Props {
   panelIds: Partial<Record<TableView, string>>;
   /** Null while the structure is shown: only the view switch then. */
   data: BottomBarData | null;
+  /**
+   * + Column / + Index while the structure or the indexes are shown (`data` null), where
+   * + Row sits and with its shortcut (grid.addRow); absent when the table cannot be altered.
+   */
+  add?: { label: string; hint: string; onClick: () => void; disabled: boolean; ref: RefObject<HTMLButtonElement | null> };
 }
 
 /** 26 px controls of the 42 px bar (spec §5.2), the toolbar's look. */
@@ -107,7 +114,7 @@ const VIEW_TEXT: Record<TableView, { label: string; hint: string }> = {
  * The bar under the grid (spec §2.3): [Data | Structure | Index] · + Row · centred, the
  * selected rows' count or the row count · Filters · Columns · [‹ | offset and limit | ›].
  */
-export function TableBottomBar({ view, onView, tabsRef, panelIds, data }: Props) {
+export function TableBottomBar({ view, onView, tabsRef, panelIds, data, add }: Props) {
   const v = strings.grid.view;
   const g = strings.grid;
   const shortcut = {
@@ -121,6 +128,17 @@ export function TableBottomBar({ view, onView, tabsRef, panelIds, data }: Props)
     next: useEffectiveShortcut("grid.nextPage"),
   } satisfies Record<string, string>;
   const keys = (spec: string) => ariaShortcut(spec);
+
+  // The Stop of a slow count goes once the count ends: its focus moves on to Filters, the
+  // next control, instead of falling back to the page.
+  const stopFocused = useRef(false);
+  const hasStop = data?.stopCount !== undefined;
+  const filtersRef = data?.filters.ref;
+  useEffect(() => {
+    if (hasStop || !stopFocused.current) return;
+    stopFocused.current = false;
+    filtersRef?.current?.focus();
+  }, [hasStop, filtersRef]);
 
   // Arrows move the selection (and the focus) along the switch; one Tab stop.
   const focusTab = useRef(false);
@@ -176,6 +194,18 @@ export function TableBottomBar({ view, onView, tabsRef, panelIds, data }: Props)
             </button>
           ))}
         </div>
+        {!data && add && (
+          <button
+            ref={add.ref}
+            type="button"
+            className={control}
+            {...tip(add.hint, formatShortcut(shortcut.addRow))}
+            aria-keyshortcuts={keys(shortcut.addRow)}
+            {...softDisabled(add.disabled, add.onClick)}
+          >
+            {add.label}
+          </button>
+        )}
         {data?.addRow && (
           <button
             ref={data.addRow.ref}
@@ -191,14 +221,30 @@ export function TableBottomBar({ view, onView, tabsRef, panelIds, data }: Props)
         )}
       </div>
       {data ? (
-        <span
-          data-testid="footer-range"
-          aria-live="polite"
-          aria-busy={data.busy}
-          className={`truncate text-center tabular-nums ${data.busy ? "text-text-2" : ""}`}
-        >
-          {data.counter}
-        </span>
+        // The Stop sits outside the counter's box (absolute): the counter does not move.
+        <div className="relative flex min-w-0 items-center justify-center">
+          <span
+            data-testid="footer-range"
+            aria-live="polite"
+            aria-busy={data.busy}
+            className={`truncate text-center tabular-nums ${data.busy ? "text-text-2" : ""}`}
+          >
+            {data.counter}
+          </span>
+          {data.stopCount && (
+            <button
+              type="button"
+              aria-label={g.countStop}
+              {...tip(g.countStopHint)}
+              className={`${control} absolute top-1/2 left-full ml-1.5 w-7 -translate-y-1/2 px-0`}
+              onClick={data.stopCount}
+              onFocus={() => (stopFocused.current = true)}
+              onBlur={() => (stopFocused.current = false)}
+            >
+              <CircleStop {...ICON} />
+            </button>
+          )}
+        </div>
       ) : (
         <span />
       )}
