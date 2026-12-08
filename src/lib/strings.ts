@@ -142,6 +142,7 @@ export const strings = {
     mySql: "MySQL",
     mariaDb: "MariaDB",
     sqlite: "SQLite",
+    sqlServer: "SQL Server",
     mongoDb: "MongoDB",
     redis: "Redis",
   },
@@ -198,6 +199,15 @@ export const strings = {
       "Traffic to this host may be unencrypted and its certificate is not checked: use a verify mode or an SSH tunnel.",
     unverifiedWarning:
       "The certificate of this host is not verified: traffic is encrypted, but anyone on the network path could pose as the server. Use a verify mode or an SSH tunnel.",
+  },
+  /** SQL Server (plan 2026-12-08 SQL Server step 1): each task adds keys to its own part only. */
+  sqlServer: {
+    // Task 3
+    url: { verifyCa: "verify-ca is not supported for SQL Server; using verify-full" },
+    // Task 6
+    editor: {},
+    // Task 7
+    form: {},
   },
   /** The MongoDB lines of the connection form (#70). */
   mongo: {
@@ -1204,6 +1214,60 @@ export const strings = {
     /** Time axis labels: a day ("Dec 9"), a month ("Jan 2027"). */
     dayLabel: (month: string, day: number) => `${month} ${day}`,
     monthLabel: (month: string, year: number) => `${month} ${year}`,
+  },
+  /** The Process List dialog (server sessions; plan process-list-01). */
+  processes: {
+    title: "Process List",
+    close: "Close",
+    filter: "Filter processes",
+    database: "Database",
+    allDatabases: "All databases",
+    hideIdle: "Hide idle",
+    hideBackground: "Hide background",
+    autoRefresh: "Auto refresh",
+    autoRefreshOff: "Off",
+    autoRefreshEvery: (seconds: number) => `${seconds} s`,
+    refresh: "Refresh",
+    loading: "Reading the process list…",
+    count: (shown: number, total: number) =>
+      `${shown.toLocaleString("en-US")} of ${total.toLocaleString("en-US")} ${total === 1 ? "process" : "processes"}`,
+    updatedAt: (time: string) => `Updated at ${time}`,
+    gridLabel: "Processes",
+    columns: {
+      id: "ID",
+      user: "User",
+      host: "Host",
+      database: "Database",
+      application: "Application",
+      state: "State",
+      wait: "Waiting",
+      seconds: "Time",
+      transactionSeconds: "Transaction",
+      query: "Query",
+    },
+    sortAsc: "▲",
+    sortDesc: "▼",
+    empty: "No process matches the filters.",
+    loadFailed: (message: string) => `Could not read the process list: ${message}`,
+    /** The reason given to `loadFailed` when the workspace is not connected. */
+    disconnected: "the connection is closed",
+    truncated: (read: number) =>
+      `The server has more processes: only the first ${read.toLocaleString("en-US")} were read.`,
+    capped: (shown: number, matching: number) =>
+      `Showing the first ${shown.toLocaleString("en-US")} of ${matching.toLocaleString("en-US")} matching processes. Filter the list to see the others.`,
+    rightsNote:
+      "Only the sessions your account may see are listed: MySQL and MariaDB show other accounts' sessions only with the PROCESS privilege, and PostgreSQL hides other roles' statements without pg_read_all_stats.",
+    statement: "Statement",
+    statementOf: (id: number) => `Statement of process ${id}`,
+    statementHint: "Select a process to read its whole statement.",
+    noStatement: "This process shows no statement.",
+    ellipsis: "…",
+    duration: {
+      seconds: (s: number) => `${s} s`,
+      minutes: (m: number, s: number) => `${m} min ${String(s).padStart(2, "0")} s`,
+      hours: (h: number, m: number) => `${h} h ${String(m).padStart(2, "0")} min`,
+      days: (d: number, h: number) => `${d} d ${h} h`,
+    },
   },
   selectPrompt: "Select a connection or create a new one",
   unknownError: "Something went wrong",
