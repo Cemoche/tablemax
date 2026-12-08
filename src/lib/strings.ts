@@ -1058,6 +1058,23 @@ export const strings = {
     reconnect: "Reconnect",
     disconnect: "Disconnect",
   },
+  /** ER diagrams (plan 2026-12-08-tablemax-er-diagrams-01): each task fills its own block. */
+  diagram: {
+    // Task 7
+    scene: {},
+    // Task 8
+    tab: {},
+    // Task 9
+    canvas: {},
+    // Task 10
+    layout: {},
+    // Task 11
+    panel: {},
+    // Task 12
+    keyboard: {},
+    // Task 14
+    export: {},
+  },
   selectPrompt: "Select a connection or create a new one",
   unknownError: "Something went wrong",
 } as const;

@@ -287,6 +287,7 @@ const NO_SQL: Capabilities = {
   documents: true,
   databaseSwitch: false,
   throughput: false,
+  diagrams: false,
 };
 
 test("without the capabilities: no routines, no CREATE and no SELECT script", async () => {

@@ -256,6 +256,8 @@ export function sqlCapabilities(dialect: Dialect): Capabilities {
     databaseSwitch: dialect === "postgres",
     // A SQLite file has no network traffic.
     throughput: dialect !== "sqlite",
+    // Only the backend knows the experimental flag: off until the connection reports it.
+    diagrams: false,
   };
 }
 
@@ -269,6 +271,7 @@ export const documentCapabilities: Capabilities = {
   documents: true,
   databaseSwitch: false,
   throughput: false,
+  diagrams: false,
 };
 
 /**

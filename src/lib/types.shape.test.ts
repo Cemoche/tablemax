@@ -24,6 +24,7 @@ import type {
   Settings,
   RowCount,
   SafeMode,
+  SchemaGraph,
   SshAuth,
   SslMode,
   TableInfo,
@@ -61,7 +62,7 @@ test("WorkspaceInfo, RowCount and ConnectionConfig fixtures", () => {
   const info: WorkspaceInfo = JSON.parse(
     '{"workspaceId":"w","connectionId":"c","dialect":"sqlite","serverVersion":"3","database":null,' +
       '"capabilities":{"sqlEditor":true,"gridEditing":true,"routines":true,"ddl":true,"foreignKeys":true,' +
-      '"documents":false,"databaseSwitch":false,"throughput":false}}',
+      '"documents":false,"databaseSwitch":false,"throughput":false,"diagrams":true}}',
   );
   expect(info.dialect).toBe("sqlite");
   const caps: Capabilities = info.capabilities;
@@ -74,6 +75,7 @@ test("WorkspaceInfo, RowCount and ConnectionConfig fixtures", () => {
     documents: false,
     databaseSwitch: false,
     throughput: false,
+    diagrams: true,
   });
   const docs: WorkspaceInfo = { ...info, dialect: null, capabilities: { ...caps, documents: true } };
   expect(docs.dialect).toBeNull();
@@ -279,6 +281,41 @@ test("Catalog and DbRoutine", () => {
   expect(c.tables[0].kind).toBe("view");
   const r: DbRoutine = JSON.parse('{"schema":"s","name":"f","kind":"procedure"}');
   expect(r.kind).toBe("procedure");
+});
+
+// driver/graph.rs graph_serde_shape (literal JSON as serialised).
+test("SchemaGraph (schema_graph)", () => {
+  const g: SchemaGraph = JSON.parse(`{
+    "schema":"public",
+    "tables":[
+      {"name":"t","columns":[{"name":"id","typeName":"int","nullable":false}],"primaryKey":["id"],"uniqueKeys":[]},
+      {"name":"vt","columns":[],"primaryKey":[],"uniqueKeys":[]}
+    ],
+    "links":[
+      {"name":"t_out","table":"t","columns":["id"],"refSchema":"other","refTable":"p","refColumns":["id"],
+       "onUpdate":"NO ACTION","onDelete":"CASCADE"},
+      {"name":"t_self","table":"t","columns":["id"],"refSchema":null,"refTable":"t","refColumns":["id"],
+       "onUpdate":"NO ACTION","onDelete":"CASCADE"}
+    ],
+    "notes":[{"kind":"columnsUnreadable","table":"vt","message":"no such module: m"}]
+  }`);
+  expect(Object.keys(g)).toEqual(["schema", "tables", "links", "notes"]);
+  expect(Object.keys(g.tables[0])).toEqual(["name", "columns", "primaryKey", "uniqueKeys"]);
+  expect(g.tables[0].columns[0]).toEqual({ name: "id", typeName: "int", nullable: false });
+  expect(Object.keys(g.links[0])).toEqual([
+    "name",
+    "table",
+    "columns",
+    "refSchema",
+    "refTable",
+    "refColumns",
+    "onUpdate",
+    "onDelete",
+  ]);
+  expect(g.links[1].refSchema).toBeNull();
+  const note = g.notes[0];
+  expect(note.kind).toBe("columnsUnreadable");
+  expect(note).toEqual({ kind: "columnsUnreadable", table: "vt", message: "no such module: m" });
 });
 
 // Literal JSON as store.rs (MongoSettings) and flags.rs (AppFlags) serialise it.
