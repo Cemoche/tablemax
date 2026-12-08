@@ -9,6 +9,8 @@ import {
   defaultShortcut,
   effectiveShortcut,
   effectiveShortcuts,
+  gridKeyAnywhere,
+  gridKeyFor,
   isValidShortcut,
   sameCombination,
   useEffectiveShortcut,
@@ -221,9 +223,12 @@ function KeyboardRow({ id, label }: { id: KeymapActionId; label: string }) {
   const keymapRef = useRef(keymap);
   keymapRef.current = keymap;
   const overridden = Object.prototype.hasOwnProperty.call(keymap, id) && !sameCombination(effectiveShortcut(id, keymap), defaultShortcut(id));
-  // A saved binding another action now uses as well (a default added later, #90): flagged,
-  // never rewritten behind the user's back.
-  const collision = overridden ? conflictFor(id, effectiveShortcut(id, keymap), keymap) : null;
+  // A saved binding another action now uses as well (a default added later, #90), or one a
+  // focused grid keeps for itself (#149): flagged, never rewritten behind the user's back.
+  const saved = effectiveShortcut(id, keymap);
+  const other = overridden ? conflictFor(id, saved, keymap) : null;
+  const collision =
+    other !== null ? strings.keymap[other] : overridden && gridKeyFor(id, saved) ? S.gridKeysOwner : null;
   const combos = effectiveShortcuts(id, keymap);
 
   useEffect(() => {
@@ -256,6 +261,10 @@ function KeyboardRow({ id, label }: { id: KeymapActionId; label: string }) {
       const other = conflictAnywhere(id, spec, current);
       if (other !== null) {
         setError(S.shortcutConflict(strings.keymap[other]));
+        return;
+      }
+      if (gridKeyAnywhere(id, spec)) {
+        setError(S.shortcutConflict(S.gridKeysOwner));
         return;
       }
       setRecording(false);
@@ -334,7 +343,7 @@ function KeyboardRow({ id, label }: { id: KeymapActionId; label: string }) {
       )}
       {collision && !error && (
         <p role="status" className="text-sm text-danger-text">
-          {S.shortcutCollision(strings.keymap[collision])}
+          {S.shortcutCollision(collision)}
         </p>
       )}
     </li>

@@ -363,8 +363,10 @@ function Field({
           setDraft(null);
           start.current = null;
         }}
-        className={`mt-1 block w-full resize-y rounded-sm border border-border px-2 py-1 font-mono outline-none focus-visible:focus-ring-inset ${
-          cell.edited ? "bg-pending-edit" : "bg-surface"
+        // NULL / DEFAULT placeholders: italic (#144), dim where --text-2 reads 4.5:1, in the
+        // field's text on --modified where it does not (#145, as the grid on change fills).
+        className={`mt-1 block w-full resize-y rounded-sm border border-border px-2 py-1 font-mono outline-none placeholder:italic focus-visible:focus-ring-inset ${
+          cell.edited ? "bg-pending-edit placeholder:text-fg" : "bg-surface placeholder:text-muted"
         } ${editable || cell.edited ? "text-fg" : "text-muted"}`}
       />
       {full?.s === "loading" && <p className="text-xs text-muted">{strings.grid.editorLoading}</p>}
