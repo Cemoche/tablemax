@@ -390,6 +390,8 @@ export function sqlCapabilities(dialect: Dialect): Capabilities {
     throughput: dialect !== "sqlite",
     structureEditing: STRUCTURE_EDITING[dialect],
     boards: false,
+    // Only the backend knows the experimental flag: off until the connection reports it.
+    diagrams: false,
     processes: false,
   };
 }
@@ -407,6 +409,7 @@ export const documentCapabilities: Capabilities = {
   throughput: false,
   structureEditing: false,
   boards: false,
+  diagrams: false,
   processes: false,
 };
 
@@ -423,6 +426,7 @@ export const keyValueCapabilities: Capabilities = {
   throughput: true,
   structureEditing: false,
   boards: false,
+  diagrams: false,
   processes: false,
 };
 

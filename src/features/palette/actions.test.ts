@@ -1,4 +1,4 @@
-import { beforeEach, expect, test, vi } from "vitest";
+import { beforeEach, expect, onTestFinished, test, vi } from "vitest";
 import { isKeymapActionId } from "../../lib/keymap";
 import { formatShortcut } from "../../lib/platform";
 import { strings } from "../../lib/strings";
@@ -148,6 +148,11 @@ test("the palette actions with a shortcut are the keymap registry's actions of t
     "grid.discard",
     "grid.preview",
     "tab.reload",
+    // #267: Split Pane Right and Close Split Pane are the two sides of the one toggle
+    // (never listed together), Focus Other Pane is Next pane.
+    "pane.split",
+    "pane.split",
+    "pane.focusNext",
   ]);
   expect(ACTIONS.some((a) => "shortcut" in a)).toBe(false);
 });
@@ -299,6 +304,136 @@ test("Discard, Preview and Reload tab are table tab entries of a connected works
   const off = ids(ctx(tableWs({ status: "disconnected" })));
   for (const id of ["grid.discard", "grid.preview", "tab.reload"]) expect(off).not.toContain(id);
   expect(ids(ctx(tableWs()))).toEqual(expect.arrayContaining(["grid.discard", "grid.preview", "tab.reload"]));
+});
+
+// ---- Split view (#267): the palette's pane entries. ----
+
+const P = strings.palette.action;
+const PANE_TITLES: string[] = [P.splitRight, P.splitDown, P.closeSplit, P.focusOtherPane, P.moveTabToOtherPane];
+const paneTitles = (c: ActionCtx) => titles(c).filter((x) => PANE_TITLES.includes(x));
+const q3 = { id: "q3", kind: "query" as const, title: "Query 3", sql: "", sqlSessionId: null };
+/** q1 (active) and q3 on the left, q2 on the right; the left pane focused. */
+const splitWs = (over: Partial<Workspace> = {}) =>
+  ws({
+    tabs: [ws().tabs[0], { ...ws().tabs[1], pane: 1 as const }, q3],
+    mru: ["q1", "q2", "q3"],
+    split: { direction: "right", ratio: 0.5, focused: 0, otherActiveTabId: "q2" },
+    ...over,
+  });
+/** Replaces the store's pane actions by spies for the test. */
+function spyPaneActions() {
+  const real = useWorkspaces.getState();
+  const spies = {
+    splitPane: vi.fn(),
+    closeSplit: vi.fn(),
+    toggleSplit: vi.fn(),
+    focusOtherPane: vi.fn(),
+    moveTabToOtherPane: vi.fn(),
+  };
+  onTestFinished(() =>
+    useWorkspaces.setState({
+      splitPane: real.splitPane,
+      closeSplit: real.closeSplit,
+      toggleSplit: real.toggleSplit,
+      focusOtherPane: real.focusOtherPane,
+      moveTabToOtherPane: real.moveTabToOtherPane,
+    }),
+  );
+  useWorkspaces.setState(spies);
+  return spies;
+}
+const runTitled = (c: ActionCtx, title: string) => {
+  const a = visibleActions(c).find((x) => x.title === title);
+  expect(a, title).toBeDefined();
+  a?.run(c);
+  return a;
+};
+
+test("palette_split_actions_follow_state: the entries listed follow the split, each calling its store action", () => {
+  expect([P.splitRight, P.splitDown, P.closeSplit, P.focusOtherPane, P.moveTabToOtherPane]).toEqual([
+    "Split Pane Right",
+    "Split Pane Down",
+    "Close Split Pane",
+    "Focus Other Pane",
+    "Move Tab to Other Pane",
+  ]);
+  const spies = spyPaneActions();
+  const calls = () => Object.fromEntries(Object.entries(spies).map(([k, f]) => [k, f.mock.calls]));
+  const none = { splitPane: [], closeSplit: [], toggleSplit: [], focusOtherPane: [], moveTabToOtherPane: [] };
+
+  // Without a split: Split Pane Right (the pane.split toggle, with its shortcut) and Split Pane Down.
+  const one = ctx(ws());
+  expect(paneTitles(one)).toEqual([P.splitRight, P.splitDown]);
+  expect(runTitled(one, P.splitRight)?.id).toBe("pane.split");
+  expect(calls()).toEqual({ ...none, splitPane: [["w1", "right"]] });
+  expect(isKeymapActionId(runTitled(one, P.splitDown)?.id ?? "")).toBe(false);
+  expect(calls()).toEqual({ ...none, splitPane: [["w1", "right"], ["w1", "down"]] });
+  for (const f of Object.values(spies)) f.mockClear();
+
+  // Split side by side: close, focus the other pane, move the active tab, stack the panes.
+  const side = ctx(splitWs());
+  expect(paneTitles(side)).toEqual([P.closeSplit, P.focusOtherPane, P.moveTabToOtherPane, P.splitDown]);
+  expect(runTitled(side, P.closeSplit)?.id).toBe("pane.split");
+  expect(runTitled(side, P.focusOtherPane)?.id).toBe("pane.focusNext");
+  expect(isKeymapActionId(runTitled(side, P.moveTabToOtherPane)?.id ?? "")).toBe(false);
+  runTitled(side, P.splitDown);
+  expect(calls()).toEqual({
+    ...none,
+    closeSplit: [["w1"]],
+    focusOtherPane: [["w1"]],
+    moveTabToOtherPane: [["w1", "q1"]],
+    splitPane: [["w1", "down"]],
+  });
+  for (const f of Object.values(spies)) f.mockClear();
+
+  // Stacked: the direction entry is Split Pane Right, and it is not the toggle (no Mod+Shift+D
+  // next to it: that key would close the split).
+  const stacked = ctx(splitWs({ split: { direction: "down", ratio: 0.5, focused: 0, otherActiveTabId: "q2" } }));
+  expect(paneTitles(stacked)).toEqual([P.closeSplit, P.focusOtherPane, P.moveTabToOtherPane, P.splitRight]);
+  expect(isKeymapActionId(runTitled(stacked, P.splitRight)?.id ?? "")).toBe(false);
+  expect(calls()).toEqual({ ...none, splitPane: [["w1", "right"]] });
+
+  // The only tab of its pane cannot move (the right pane holds q2 alone).
+  const lone = ctx(splitWs({ activeTabId: "q2", split: { direction: "right", ratio: 0.5, focused: 1, otherActiveTabId: "q1" } }));
+  expect(paneTitles(lone)).toEqual([P.closeSplit, P.focusOtherPane, P.splitDown]);
+  // The ids listed together are unique (the palette keys its rows by id).
+  for (const c of [one, side, stacked, lone]) {
+    const ids = visibleActions(c).map((a) => a.id);
+    expect(new Set(ids).size).toBe(ids.length);
+  }
+});
+
+test("the palette's pane entries change the real store: split, stack, focus, move, close, no tab closed", () => {
+  useWorkspaces.setState({ workspaces: [ws()], activeWorkspaceId: "w1" });
+  const now = () => useWorkspaces.getState().workspaces[0];
+  const live = () => ctx(now());
+  runTitled(live(), P.splitDown);
+  expect(now().split).toMatchObject({ direction: "down", focused: 1, otherActiveTabId: "q1" });
+  expect(now().tabs).toHaveLength(3);
+  runTitled(live(), P.splitRight);
+  expect(now().split).toMatchObject({ direction: "right", focused: 1 });
+  runTitled(live(), P.focusOtherPane);
+  expect(now().split).toMatchObject({ focused: 0 });
+  expect(now().activeTabId).toBe("q1");
+  runTitled(live(), P.moveTabToOtherPane);
+  expect(now().tabs.find((x) => x.id === "q1")).toMatchObject({ pane: 1 });
+  expect(now().split).toMatchObject({ focused: 1, otherActiveTabId: "q2" });
+  runTitled(live(), P.closeSplit);
+  expect(now().split ?? null).toBeNull();
+  expect(now().tabs).toHaveLength(3);
+  expect(now().activeTabId).toBe("q1");
+});
+
+test("palette_split_actions_need_a_workspace: none without one; a disconnected or connecting one keeps them (layout only)", () => {
+  expect(paneTitles(ctx(null))).toEqual([]);
+  for (const status of ["disconnected", "connecting"] as const) {
+    expect(paneTitles(ctx(ws({ status })))).toEqual([P.splitRight, P.splitDown]);
+    expect(paneTitles(ctx(splitWs({ status })))).toEqual([P.closeSplit, P.focusOtherPane, P.moveTabToOtherPane, P.splitDown]);
+  }
+  // No SQL editor (documents): the split opens an empty pane, the entries are there.
+  expect(paneTitles(ctx(ws({ dialect: null, capabilities: NO_SQL })))).toEqual([P.splitRight, P.splitDown]);
+  // No tab at all: nothing to move, the rest stays.
+  expect(paneTitles(ctx(ws({ tabs: [], activeTabId: null, mru: [] })))).toEqual([P.splitRight, P.splitDown]);
 });
 
 // ---- Metrics boards étape 1, Task 8 ----

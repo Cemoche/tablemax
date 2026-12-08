@@ -153,6 +153,7 @@ test("the tab bar names the board tab after its board, cut with its tooltip; the
     W.tabMenu.newTab,
     W.tabMenu.close,
     W.tabMenu.closeOthers,
+    W.tabMenu.splitRight,
   ]);
   await user.keyboard("{Escape}");
   // A SQL tab still has it.
