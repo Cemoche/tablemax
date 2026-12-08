@@ -237,7 +237,7 @@ mod tests {
             serde_json::from_str(include_str!("../../src/lib/board-limits.json")).unwrap();
         let mut fixture = fixture.as_object().unwrap().clone();
         // Interface-only caps (chart drawing).
-        for ui_only in ["maxBars", "maxSamples"] {
+        for ui_only in ["maxBars", "maxSamples", "maxSampleColumns"] {
             assert!(fixture.remove(ui_only).is_some(), "{ui_only}");
         }
         let ours = json!({
