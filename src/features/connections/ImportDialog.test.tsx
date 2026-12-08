@@ -186,3 +186,39 @@ test("unmounting with a pending import discards it", async () => {
   expect(ipc.importTablePlusDiscard).toHaveBeenCalledWith("imp-1");
   expect(ipc.importTablePlusDiscard).toHaveBeenCalledTimes(1);
 });
+
+test("Escape and Cancel do nothing while the commit runs", async () => {
+  const user = userEvent.setup();
+  const onClose = vi.fn();
+  vi.mocked(ipc.importTablePlusPreview).mockResolvedValue(preview);
+  let finish!: (r: { saved: ConnectionConfig[]; warnings: [] }) => void;
+  vi.mocked(ipc.importTablePlusCommit).mockReturnValue(new Promise((resolve) => (finish = resolve)));
+  render(<ImportDialog onClose={onClose} />);
+  await choose(user, "fixture-pass");
+  await user.click(await screen.findByRole("button", { name: "Import 2 connections" }));
+
+  expect(screen.getByRole("button", { name: "Cancel" })).toBeDisabled();
+  await user.keyboard("{Escape}");
+  expect(onClose).not.toHaveBeenCalled();
+  expect(ipc.importTablePlusDiscard).not.toHaveBeenCalled();
+
+  finish({ saved: [{ ...preview.items[0].config, id: "n1" }], warnings: [] });
+  expect(await screen.findByText("Imported 1 connection")).toBeInTheDocument();
+  await user.keyboard("{Escape}");
+  expect(onClose).toHaveBeenCalledTimes(1);
+  expect(ipc.importTablePlusDiscard).not.toHaveBeenCalled();
+});
+
+test("a failed commit lets the dialog close again", async () => {
+  const user = userEvent.setup();
+  const onClose = vi.fn();
+  vi.mocked(ipc.importTablePlusPreview).mockResolvedValue(preview);
+  vi.mocked(ipc.importTablePlusCommit).mockRejectedValue({ kind: "io", message: "disk full" });
+  render(<ImportDialog onClose={onClose} />);
+  await choose(user, "fixture-pass");
+  await user.click(await screen.findByRole("button", { name: "Import 2 connections" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent("disk full");
+  await user.keyboard("{Escape}");
+  expect(onClose).toHaveBeenCalledTimes(1);
+  expect(ipc.importTablePlusDiscard).toHaveBeenCalledWith("imp-1");
+});

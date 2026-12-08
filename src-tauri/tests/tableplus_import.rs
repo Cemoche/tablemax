@@ -658,6 +658,41 @@ async fn discard_drops_the_pending_import() {
     assert!(fx.mgr.list_connections().await.unwrap().is_empty());
 }
 
+#[tokio::test]
+async fn discard_and_commit_forget_the_remembered_file() {
+    let fx = memory_manager();
+    let picks = Mutex::new(0);
+    let pick = || async {
+        *picks.lock().unwrap() += 1;
+        Ok(Some(fixture("group")))
+    };
+    let preview = fx
+        .mgr
+        .import_tableplus_preview_picked(PASSWORD.into(), false, pick)
+        .await
+        .unwrap()
+        .unwrap();
+    fx.mgr.import_tableplus_discard(&preview.import_id);
+    // Reuse is asked, but nothing is remembered: the picker opens again.
+    let preview = fx
+        .mgr
+        .import_tableplus_preview_picked(PASSWORD.into(), true, pick)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(*picks.lock().unwrap(), 2);
+    fx.mgr
+        .import_tableplus_commit(&preview.import_id, &[0])
+        .await
+        .unwrap();
+    fx.mgr
+        .import_tableplus_preview_picked(PASSWORD.into(), true, pick)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(*picks.lock().unwrap(), 3);
+}
+
 /// A keyring that is unavailable: every call fails.
 struct NoKeyring;
 

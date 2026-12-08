@@ -44,12 +44,15 @@ export function ImportDialog({ onClose }: Props) {
   const [state, setState] = useState<Step>({ step: "password" });
   const [error, setError] = useState<AppError | null>(null);
   const [busy, setBusy] = useState(false);
+  /** A commit is running: closing now would discard the import under it. */
+  const [committing, setCommitting] = useState(false);
   /** The previewed import not committed yet (discarded on close). */
   const pending = useRef<string | null>(null);
   const mounted = useRef(true);
 
   const discard = (importId: string) => void ipc.importTablePlusDiscard(importId).catch(() => {});
   const close = () => {
+    if (committing) return;
     if (pending.current) discard(pending.current);
     pending.current = null;
     onClose();
@@ -99,6 +102,7 @@ export function ImportDialog({ onClose }: Props) {
 
   const commit = async (preview: ImportPreview, checked: Set<number>) => {
     setBusy(true);
+    setCommitting(true);
     setError(null);
     try {
       const indexes = [...checked].sort((a, b) => a - b);
@@ -119,7 +123,10 @@ export function ImportDialog({ onClose }: Props) {
         setState({ step: "password" });
       }
     } finally {
-      if (mounted.current) setBusy(false);
+      if (mounted.current) {
+        setBusy(false);
+        setCommitting(false);
+      }
     }
   };
 
@@ -228,7 +235,7 @@ export function ImportDialog({ onClose }: Props) {
               {strings.import.close}
             </button>
           ) : (
-            <button type="button" onClick={close} className={BUTTON}>
+            <button type="button" onClick={close} disabled={committing} className={BUTTON}>
               {strings.import.cancel}
             </button>
           )}
