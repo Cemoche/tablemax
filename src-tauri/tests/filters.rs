@@ -14,7 +14,7 @@ use common::{mysql_urls, params_from_url, pg_urls, unique_schema};
 use tablemax_lib::driver::mysql::connect_mysql;
 use tablemax_lib::driver::postgres::connect_postgres;
 use tablemax_lib::driver::query::{
-    Filter, FilterCombine, FilterOp, build_filtered_count, build_page, read_count,
+    Filter, FilterCombine, FilterOp, Statement, build_filtered_count, build_page, read_count,
 };
 use tablemax_lib::driver::sqlite::connect_sqlite;
 use tablemax_lib::driver::{
@@ -913,5 +913,120 @@ async fn sorted_pages_are_stable() {
                 .collect();
             assert_eq!(seen, want, "{d:?} {dir:?}");
         }
+    }
+}
+
+/// #44: foreign key jumps (and typed filters) bind the loaded value as text. A SQLite column
+/// without type affinity keeps an integer an integer, and a MySQL / MariaDB FLOAT is shown
+/// (and loaded) rounded: both must still find their row, an untyped key through its index.
+#[tokio::test]
+async fn untyped_sqlite_and_mysql_float_values_match() {
+    let fx = sqlite_fixture().await;
+    let loose = fx.q("loose");
+    fx.run(&format!(
+        "CREATE TABLE {loose} (id INTEGER PRIMARY KEY, k, b BLOB)"
+    ))
+    .await;
+    for row in [
+        "(1, 42, 7)",
+        "(2, '43', NULL)",
+        "(3, 'abc', NULL)",
+        "(4, 4.5, NULL)",
+    ] {
+        fx.run(&format!("INSERT INTO {loose} VALUES {row}")).await;
+    }
+    let ids = |op: FilterOp, col: &str, values: &[&str]| fx.ids("loose", vec![f(col, op, values)]);
+    assert_eq!(ids(FilterOp::Eq, "k", &["42"]).await, [1]);
+    assert_eq!(ids(FilterOp::Eq, "k", &["43"]).await, [2]);
+    assert_eq!(ids(FilterOp::Eq, "k", &["abc"]).await, [3]);
+    assert_eq!(ids(FilterOp::Eq, "k", &["4.5"]).await, [4]);
+    assert_eq!(ids(FilterOp::Neq, "k", &["42"]).await, [2, 3, 4]);
+    assert_eq!(ids(FilterOp::In, "k", &["42", "43"]).await, [1, 2]);
+    assert_eq!(ids(FilterOp::NotIn, "k", &["42", "43"]).await, [3, 4]);
+    assert_eq!(ids(FilterOp::Between, "k", &["40", "50"]).await, [1, 2]);
+    assert_eq!(ids(FilterOp::Eq, "b", &["7"]).await, [1]);
+    // A long IN list (a jump never makes one, a filter may): no expression depth limit.
+    let many = Filter {
+        column: Some("k".into()),
+        op: FilterOp::In,
+        values: (1..=1500).map(|i| i.to_string()).collect(),
+    };
+    assert_eq!(fx.ids("loose", vec![many]).await, [1, 2]);
+
+    // An untyped primary key is still searched through its index.
+    let p = fx.q("p");
+    fx.run(&format!("CREATE TABLE {p} (id PRIMARY KEY, name)"))
+        .await;
+    fx.run(&format!("INSERT INTO {p} VALUES (42, 'x'), ('43', 'y')"))
+        .await;
+    let req = PageRequest {
+        object: fx.obj("p"),
+        limit: 300,
+        offset: 0,
+        sort: None,
+        filters: vec![f("id", FilterOp::Eq, &["42"])],
+        combine: FilterCombine::And,
+    };
+    let info = fx.s.table_info(&req.object).await.unwrap();
+    let stmt = build_page(fx.d(), &info, &req).unwrap();
+    let plan =
+        fx.s.query(&Statement {
+            sql: format!("EXPLAIN QUERY PLAN {}", stmt.sql),
+            params: stmt.params.clone(),
+        })
+        .await
+        .unwrap();
+    let plan = format!("{:?}", plan.rows);
+    assert!(plan.contains("SEARCH") && !plan.contains("SCAN"), "{plan}");
+    let rs = fx.s.query(&stmt).await.unwrap();
+    assert_eq!(rs.rows.len(), 1);
+    assert_eq!(rs.rows[0][1], CellValue::Text("x".into()));
+
+    for (url, kind) in mysql_targets() {
+        let fx = mysql_fixture(&url, kind).await;
+        let fl = fx.q("fl");
+        fx.run(&format!(
+            "CREATE TABLE {fl} (id int PRIMARY KEY, f FLOAT UNIQUE, d DOUBLE)"
+        ))
+        .await;
+        fx.run(&format!(
+            "INSERT INTO {fl} VALUES (1, 1.1, 1.1), (2, 2.5, 2.5), (3, 123456.789, 0)"
+        ))
+        .await;
+        // What the grid loaded for each row, as the frontend writes it back (MySQL shows
+        // 123456.789 as 123457).
+        let rs = fx.page("fl", vec![]).await.unwrap();
+        for (row, id) in rs.rows.iter().zip([1, 2, 3]) {
+            let loaded = match &row[1] {
+                CellValue::Float(x) => x.to_string(),
+                other => panic!("{kind:?}: {other:?}"),
+            };
+            assert_eq!(
+                fx.ids("fl", vec![f("f", FilterOp::Eq, &[loaded.as_str()])])
+                    .await,
+                [id],
+                "{kind:?}: {loaded}"
+            );
+        }
+        let ids = |op: FilterOp, col: &str, values: &[&str]| fx.ids("fl", vec![f(col, op, values)]);
+        assert_eq!(ids(FilterOp::Eq, "f", &["1.1"]).await, [1], "{kind:?}");
+        assert_eq!(
+            ids(FilterOp::Eq, "f", &["123456.789"]).await,
+            [3],
+            "{kind:?}"
+        );
+        assert_eq!(ids(FilterOp::Neq, "f", &["1.1"]).await, [2, 3], "{kind:?}");
+        assert_eq!(
+            ids(FilterOp::In, "f", &["1.1", "2.5"]).await,
+            [1, 2],
+            "{kind:?}"
+        );
+        assert_eq!(
+            ids(FilterOp::NotIn, "f", &["1.1"]).await,
+            [2, 3],
+            "{kind:?}"
+        );
+        assert_eq!(ids(FilterOp::Lt, "f", &["2"]).await, [1], "{kind:?}");
+        assert_eq!(ids(FilterOp::Eq, "d", &["1.1"]).await, [1], "{kind:?}");
     }
 }

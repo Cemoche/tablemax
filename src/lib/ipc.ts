@@ -30,6 +30,7 @@ import type {
   RowChange,
   RowCount,
   RowKey,
+  SchemaGraph,
   Settings,
   StringValue,
   StatementOutcome,
@@ -248,6 +249,14 @@ export const sqlExecute = (
 };
 
 export const sqlCancel = (sessionId: string) => invoke<void>("sql_cancel", { sessionId });
+
+/**
+ * The ER graph of `schema` (null = the engine's default), read on the dedicated SQL session
+ * `sessionId` as its batch: `sqlCancel(sessionId)` stops it (rejects with `cancelled`), a
+ * batch already running there makes it reject with `invalid`. Catalog reads only.
+ */
+export const schemaGraph = (sessionId: string, schema: string | null) =>
+  invoke<SchemaGraph>("schema_graph", { sessionId, schema });
 
 /** Sets the calling window's title (no JS permission needed: done in Rust). */
 export const windowSetTitle = (title: string) => invoke<void>("window_set_title", { title });

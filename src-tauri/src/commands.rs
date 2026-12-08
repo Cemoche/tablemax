@@ -12,6 +12,7 @@ use tauri_plugin_dialog::DialogExt;
 use crate::boards::{Board, BoardSaveOutcome, BoardSummary};
 use crate::driver::catalog::{Catalog, DbRoutine};
 use crate::driver::dml::{ApplyOutcome, RowChange, RowKey};
+use crate::driver::graph::SchemaGraph;
 use crate::driver::meta::TableInfo;
 use crate::driver::query::{Filter, FilterCombine, WherePreview};
 use crate::driver::{DbObject, ObjectRef, PageRequest, ResultSet, RowCount};
@@ -424,6 +425,35 @@ pub async fn sql_cancel(state: State<'_, SessionManager>, session_id: String) ->
     state.cancel(&session_id).await
 }
 
+/// Refuses diagram commands while they are experimental (`enabled` is
+/// `experimental("diagrams")`); the plan's Task 15 removes this guard.
+fn ensure_diagrams_enabled(enabled: bool) -> AppResult<()> {
+    if enabled {
+        Ok(())
+    } else {
+        Err(AppError::new(
+            ErrorKind::Invalid,
+            format!(
+                "ER diagrams are experimental and switched off; set {}=diagrams to use them",
+                crate::flags::ENV_VAR
+            ),
+        ))
+    }
+}
+
+/// The ER graph of `schema` (`None` = the engine's default), read on the dedicated SQL
+/// session `session_id` as its batch: `sql_cancel` stops it. Catalog reads only: no
+/// history, no safe mode. `Invalid` while `TABLEMAX_EXPERIMENTAL` does not name `diagrams`.
+#[tauri::command]
+pub async fn schema_graph(
+    state: State<'_, SessionManager>,
+    session_id: String,
+    schema: Option<String>,
+) -> AppResult<SchemaGraph> {
+    ensure_diagrams_enabled(crate::flags::experimental("diagrams"))?;
+    state.schema_graph(&session_id, schema.as_deref()).await
+}
+
 fn settings_path(app: &AppHandle) -> AppResult<PathBuf> {
     let dir = app
         .path()
@@ -636,6 +666,17 @@ pub fn apply_window_zoom(window: &tauri::WebviewWindow, settings: &Settings) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn schema_graph_needs_the_diagrams_flag() {
+        assert!(ensure_diagrams_enabled(true).is_ok());
+        let err = ensure_diagrams_enabled(false).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Invalid);
+        assert_eq!(
+            err.message,
+            "ER diagrams are experimental and switched off; set TABLEMAX_EXPERIMENTAL=diagrams to use them"
+        );
+    }
 
     #[test]
     fn file_purpose_serde_names() {
