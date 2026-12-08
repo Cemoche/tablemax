@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Tests for scripts/release-check-version.sh, the glibc check of scripts/release-smoke.sh,
-# scripts/release-files.sh and scripts/release-bump.sh.
-# Usage: bash scripts/test-release-scripts.sh   (needs jq, dpkg-deb, objdump; no network)
+# scripts/release-files.sh, scripts/release-bump.sh and scripts/release-tools.sh.
+# Usage: bash scripts/test-release-scripts.sh
+#   (needs jq, dpkg-deb, objdump, objcopy, readelf, curl; no network: file:// URLs only)
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -214,6 +215,113 @@ bump_fixture "$TMP/bump-drift" 0.1.0
 sed -i 's/^version = "0.1.0"$/version = "0.0.9"/' "$TMP/bump-drift/src-tauri/Cargo.toml"
 expect "files that disagree before the bump are refused" 1 "disagree" \
   env RELEASE_ROOT="$TMP/bump-drift" bash "$BUMP" 0.2.0
+
+# --- pinned AppImage tools -----------------------------------------------------------
+
+TOOLS="$ROOT/scripts/release-tools.sh"
+sha() { sha256sum "$1" | cut -d' ' -f1; }
+src="$TMP/tools-src"
+mkdir -p "$src"
+printf 'apprun\n' >"$src/AppRun"
+printf 'linuxdeploy\n' >"$src/linuxdeploy.AppImage"
+# The runtime: a copy of `true` plus the section appimagetool fills in (.digest_md5).
+printf '0123456789abcdef' >"$TMP/digest"
+objcopy --add-section .digest_md5="$TMP/digest" "$(type -P true)" "$src/runtime"
+cat >"$TMP/pins" <<EOF
+# name the bundler looks for, SHA-256, URL
+AppRun-x86_64 $(sha "$src/AppRun") file://$src/AppRun
+
+linuxdeploy-0000000-x86_64.AppImage $(sha "$src/linuxdeploy.AppImage") file://$src/linuxdeploy.AppImage
+type2-runtime-x86_64 $(sha "$src/runtime") file://$src/runtime
+EOF
+tools() { env RELEASE_TOOLS_PINS="$TMP/pins" bash "$TOOLS" "$@"; }
+
+expect "install downloads each pinned tool and checks its SHA-256" 0 \
+  "ok   type2-runtime-x86_64" tools install "$TMP/tools"
+if cmp -s "$src/AppRun" "$TMP/tools/AppRun-x86_64" \
+   && cmp -s "$src/linuxdeploy.AppImage" "$TMP/tools/linuxdeploy-0000000-x86_64.AppImage" \
+   && [[ -x "$TMP/tools/AppRun-x86_64" && -x "$TMP/tools/type2-runtime-x86_64" ]]; then
+  ok "install writes each tool, executable, under the name the bundler looks for"
+else
+  fail "install writes each tool, executable, under the name the bundler looks for"; ls -la "$TMP/tools"
+fi
+# The bundler patches linuxdeploy in place (it zeroes 3 bytes at offset 8): a new install
+# puts the checked file back.
+printf '\0\0\0' | dd of="$TMP/tools/linuxdeploy-0000000-x86_64.AppImage" bs=1 seek=8 conv=notrunc 2>/dev/null
+expect "install runs again over an existing directory" 0 "ok   AppRun-x86_64" tools install "$TMP/tools"
+if cmp -s "$src/linuxdeploy.AppImage" "$TMP/tools/linuxdeploy-0000000-x86_64.AppImage"; then
+  ok "a new install replaces a tool changed since"
+else
+  fail "a new install replaces a tool changed since"
+fi
+expect "env points appimagetool at the pinned runtime" 0 \
+  "export LDAI_RUNTIME_FILE=$TMP/tools/type2-runtime-x86_64" tools env "$TMP/tools"
+expect "env refuses a directory without the pinned runtime" 1 "run install first" \
+  tools env "$TMP/no-tools"
+
+# The last pin is wrong: the tools before it, though fine, must not be installed either.
+sed "s/^type2-runtime-x86_64 [0-9a-f]*/type2-runtime-x86_64 $(printf '0%.0s' {1..64})/" "$TMP/pins" >"$TMP/pins-bad"
+expect "a SHA-256 mismatch fails and names the tool" 1 "type2-runtime-x86_64: SHA-256 mismatch" \
+  env RELEASE_TOOLS_PINS="$TMP/pins-bad" bash "$TOOLS" install "$TMP/tools-bad"
+if [[ -z "$(ls -A "$TMP/tools-bad" 2>/dev/null)" ]]; then ok "a SHA-256 mismatch installs nothing"; else
+  fail "a SHA-256 mismatch installs nothing"; ls -la "$TMP/tools-bad"
+fi
+sed "s#file://$src/runtime#file://$src/missing#" "$TMP/pins" >"$TMP/pins-404"
+expect "a failed download fails and names the tool" 1 "type2-runtime-x86_64: download failed" \
+  env RELEASE_TOOLS_PINS="$TMP/pins-404" bash "$TOOLS" install "$TMP/tools-404"
+
+# An AppImage made by appimagetool: the runtime with its digest section filled in, then the
+# squashfs payload.
+appimage_from() { # $1 = runtime, $2 = output
+  local off
+  cp "$1" "$2"
+  off="$(grep -obUa 0123456789abcdef "$2" | head -1 | cut -d: -f1)"
+  printf 'fedcba9876543210' | dd of="$2" bs=1 seek="$off" conv=notrunc 2>/dev/null
+  printf 'hsqs payload\n' >>"$2"
+}
+appimage_from "$src/runtime" "$TMP/T.AppImage"
+expect "check passes when the bundler fetched nothing and the AppImage holds the pinned runtime" 0 \
+  "T.AppImage starts with the pinned AppImage runtime" tools check "$TMP/T.AppImage" "$TMP/tools"
+
+# What the bundler does on every build: it rewrites the plugin scripts embedded in the CLI
+# and patches linuxdeploy. Dated a minute ahead so that -newer sees them on any filesystem.
+later="@$(($(date +%s) + 60))"
+for f in linuxdeploy-plugin-gtk.sh linuxdeploy-plugin-gstreamer.sh; do
+  printf '#!/bin/sh\n' >"$TMP/tools/$f"; touch -d "$later" "$TMP/tools/$f"
+done
+touch -d "$later" "$TMP/tools/linuxdeploy-0000000-x86_64.AppImage"
+expect "embedded plugin scripts and the patched linuxdeploy are not downloads" 0 \
+  "the bundler downloaded no tool" tools check "$TMP/T.AppImage" "$TMP/tools"
+printf 'other\n' >"$TMP/tools/linuxdeploy-1234567-x86_64.AppImage"
+touch -d "$later" "$TMP/tools/linuxdeploy-1234567-x86_64.AppImage"
+expect "a tool the bundler downloaded during the build fails the check and is named" 1 \
+  "linuxdeploy-1234567-x86_64.AppImage" tools check "$TMP/T.AppImage" "$TMP/tools"
+rm "$TMP/tools/linuxdeploy-1234567-x86_64.AppImage"
+
+objcopy --add-section .digest_md5="$TMP/digest" "$(type -P false)" "$TMP/other-runtime"
+appimage_from "$TMP/other-runtime" "$TMP/other.AppImage"
+expect "an AppImage made with another runtime fails the check" 1 \
+  "other.AppImage does not start with the pinned AppImage runtime" \
+  tools check "$TMP/other.AppImage" "$TMP/tools"
+expect "check needs an install first" 1 "run install first" \
+  tools check "$TMP/T.AppImage" "$TMP/no-tools"
+expect "check needs an existing AppImage" 1 "no such file" \
+  tools check "$TMP/nope.AppImage" "$TMP/tools"
+
+# The real pin table: a SHA-256 and a release that does not move for every tool.
+list="$(bash "$TOOLS" list 2>&1)"; rc=$?
+bad=""
+release_url='^https://github\.com/[^/]+/[^/]+/releases/download/[^/]+/[^/]+$'
+while read -r name sum url extra; do
+  [[ -n "$name" && -z "$extra" && "$sum" =~ ^[0-9a-f]{64}$ && "$url" =~ $release_url \
+     && "$url" != */continuous/* ]] || bad+="${name:-<empty line>} "
+done <<<"$list"
+if [[ $rc -eq 0 && -n "$list" && -z "$bad" && "$list" == *"type2-runtime-x86_64 "* ]]; then
+  ok "every real pin has a SHA-256 and a fixed GitHub release (no continuous build)"
+else
+  fail "every real pin has a SHA-256 and a fixed GitHub release (exit $rc, bad lines: ${bad:-none}; list: $list)"
+fi
+expect "release-tools.sh without a subcommand prints usage" 2 "Usage:" bash "$TOOLS"
 
 echo
 if [[ $failures -eq 0 ]]; then echo "all release script tests passed"; else
