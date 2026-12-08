@@ -8,8 +8,9 @@ import { useChrome, useOnRequest } from "../../stores/chrome";
 import { useGridViews } from "../../stores/gridViews";
 import { usePendingChanges } from "../../stores/pendingChanges";
 import { useSettings } from "../../stores/settings";
-import { useWorkspaces } from "../../stores/workspaces";
+import { capabilitiesOf, useWorkspaces } from "../../stores/workspaces";
 import { ConfirmRunDialog } from "../safety/ConfirmRunDialog";
+import { addColumn, addIndex, columnNamesAfter } from "../structure/draft";
 import { IndexView } from "../structure/IndexView";
 import { StructureTab } from "../structure/StructureTab";
 import { type LiveEnvSource, useLiveEnv } from "../workspace/useLiveEnv";
@@ -391,6 +392,41 @@ function TableDataView({
     },
     { enabled: active && e.editable, skipInEditable: true },
   );
+  // + Column (Structure view) and + Index (Index view): a table of a connection that can
+  // alter tables (spec §3). Both go through the store's structure draft; Ctrl+I is theirs
+  // while their view is shown.
+  const structureEditing = useWorkspaces((st) => {
+    const w = st.workspaces.find((x) => x.id === workspaceId);
+    return w ? capabilitiesOf(w).structureEditing : false;
+  });
+  const rowChanges = usePendingChanges((st) => st.rowCount(tabId));
+  const addStructureRef = useRef<HTMLButtonElement>(null);
+  const tableInfo = e.info?.kind === "table" ? e.info : null;
+  const addText = view === "structure" ? strings.structureEdit.columns : strings.structureEdit.indexes;
+  const addStructure = () =>
+    usePendingChanges
+      .getState()
+      .editStructure(tabId, object, [], (d) =>
+        view === "structure" && tableInfo ? addColumn(d, dialect, columnNamesAfter(tableInfo, d)).draft : addIndex(d).draft,
+      );
+  const structureAdd =
+    structureEditing && tableInfo && !active
+      ? {
+          label: addText.add,
+          // Off while row changes are pending: the tooltip says why.
+          hint: rowChanges > 0 ? strings.structureEdit.store.rowChangesFirst : addText.addHint,
+          onClick: addStructure,
+          disabled: e.locked || rowChanges > 0,
+          ref: addStructureRef,
+        }
+      : undefined;
+  useAction(
+    "grid.addRow",
+    () => {
+      if (!e.locked) addStructure();
+    },
+    { enabled: structureAdd !== undefined, skipInEditable: true },
+  );
   const menuItems = target
     ? joinMenuGroups(
         target.col === null
@@ -554,6 +590,7 @@ function TableDataView({
         onView={onView}
         tabsRef={toggleRef}
         panelIds={panelIds}
+        add={structureAdd}
         data={
           active
             ? {
