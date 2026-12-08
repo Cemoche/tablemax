@@ -2,6 +2,7 @@ import { expect, test } from "vitest";
 import { parseConnectionUrl, toConnectionUrl } from "./connectionUrl";
 import { MONGO_ALLOWED_OPTIONS, MONGO_REFUSED_OPTIONS, parseMongoUri, toMongoUri } from "./mongoUri";
 import { sslModesFor } from "./ssl";
+import { strings } from "./strings";
 import type { ConnectionConfig } from "./types";
 
 const base: ConnectionConfig = {
@@ -141,4 +142,40 @@ test("connectionUrl_delegates_mongodb_schemes", () => {
 
 test("mongo_ssl_modes", () => {
   expect(sslModesFor("mongoDb")).toEqual(["disable", "require", "verifyFull"]);
+});
+
+test("a password with a raw /, ? or # ends at its @, like the Node.js driver: no part of it in another field (#70)", () => {
+  for (const [uri, password, host] of [
+    ["mongodb://alice:12/cret@db.example.com/shop", "12/cret", "db.example.com"],
+    ["mongodb://alice:12/cret@mongo7/shop", "12/cret", "mongo7"],
+    ["mongodb://alice:pa?ss@db.example.com/shop", "pa?ss", "db.example.com"],
+    ["mongodb://alice:pa#ss@db.example.com/shop", "pa#ss", "db.example.com"],
+    ["mongodb://alice:12?x=1@db.example.com/shop", "12?x=1", "db.example.com"],
+    ["mongodb://alice:p@ss@db.example.com/shop", "p@ss", "db.example.com"],
+  ]) {
+    const r = parseMongoUri(uri);
+    expect(r.password, uri).toBe(password);
+    expect(r.patch, uri).toMatchObject({ host, port: 27017, user: "alice", database: "shop" });
+    expect(r.ignored, uri).toEqual([]);
+  }
+});
+
+test("a database name MongoDB cannot have is refused, not guessed (#70)", () => {
+  for (const uri of ["mongodb://h/a/b", "mongodb://h/a@b", "mongodb://h/my.db", "mongodb://h/a%2Fb", "mongodb://h/a$b", "mongodb://h/a%20b"]) {
+    expect(() => parseMongoUri(uri), uri).toThrow(strings.url.invalid);
+  }
+  // Percent-encoded, an @ is a name like any other.
+  expect(parseMongoUri("mongodb://h/a%40b").patch.database).toBe("a@b");
+});
+
+test("a repeated option keeps its last value, except readPreferenceTags (a list) (#70)", () => {
+  const r = parseMongoUri(
+    "mongodb://h/?appName=a&readPreferenceTags=dc:ny&appName=b&readPreferenceTags=dc:sf&readPreferenceTags=",
+  );
+  expect(r.patch.mongo?.options).toEqual([
+    ["readPreferenceTags", "dc:ny"],
+    ["appName", "b"],
+    ["readPreferenceTags", "dc:sf"],
+    ["readPreferenceTags", ""],
+  ]);
 });

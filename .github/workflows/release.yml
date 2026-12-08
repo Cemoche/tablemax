@@ -1,7 +1,8 @@
 name: Release
 
 # Linux packages (.deb + AppImage) built on Ubuntu 22.04, so they run on 22.04 and newer
-# (glibc 2.35), smoke-tested on Ubuntu 24.04.
+# (glibc 2.35), smoke-tested on Ubuntu 24.04. The AppImage tools are pinned by version and
+# SHA-256 (scripts/release-tools.sh).
 # - tag v<version> (e.g. v0.2.0, v0.2.0-beta.1): build, test, publish a GitHub Release;
 # - pull request touching the packaging, or a manual run: build and test only, the
 #   packages are kept as workflow artifacts for 14 days.
@@ -15,6 +16,7 @@ on:
     paths:
       - .github/workflows/release.yml
       - scripts/release-*
+      - pnpm-lock.yaml # a Tauri CLI update can rename the AppImage tools it looks for
       - vite.config.ts
       - src-tauri/tauri.conf.json
       - src-tauri/tauri.*.conf.json
@@ -60,8 +62,15 @@ jobs:
         with:
           workspaces: src-tauri
       - run: pnpm install --frozen-lockfile
+      - name: AppImage tools pinned by version and SHA-256 (linuxdeploy, its plugin, AppRun, runtime)
+        run: |
+          bash scripts/release-tools.sh cli
+          bash scripts/release-tools.sh install
       - name: Build the packages
-        run: pnpm build:app
+        run: |
+          pinned="$(bash scripts/release-tools.sh env)" # fails the step, unlike a bare eval "$(…)"
+          eval "$pinned"
+          pnpm build:app 2>&1 | tee "$RUNNER_TEMP/build.log"
       # Not dist/: that is where Vite writes the frontend build (#60).
       - name: Collect the packages
         run: |
@@ -73,6 +82,10 @@ jobs:
           bash scripts/release-files.sh packages "$dist"
       - name: No binary needs a glibc newer than Ubuntu 22.04's
         run: bash scripts/release-smoke.sh glibc "$GLIBC_FLOOR" packages/*.deb packages/*.AppImage
+      - name: The AppImage was made with the pinned tools only
+        run: |
+          bash scripts/release-tools.sh check-log "$RUNNER_TEMP/build.log"
+          bash scripts/release-tools.sh check packages/*.AppImage
       - uses: actions/upload-artifact@v7
         with:
           name: tablemax-linux
@@ -221,7 +234,7 @@ jobs:
           Linux x86_64, built on Ubuntu 22.04: runs on Ubuntu 22.04 / Debian 12 and newer.
 
           - **Ubuntu / Debian**: download the \`.deb\`, then \`sudo apt install ./TableMax_${version}_amd64.deb\` and run \`tablemax\`.
-          - **Other distributions**: download the \`.AppImage\`, \`chmod +x\` it and run it (needs FUSE 2, or \`APPIMAGE_EXTRACT_AND_RUN=1\`).
+          - **Other distributions**: download the \`.AppImage\`, \`chmod +x\` it and run it (needs FUSE: \`fusermount3\` or \`fusermount\`; otherwise \`APPIMAGE_EXTRACT_AND_RUN=1\`).
           - Check the download: \`sha256sum -c SHA256SUMS --ignore-missing\`.
 
           Windows and macOS builds are not available yet (#20, #21).

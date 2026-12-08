@@ -22,7 +22,7 @@ import { CloseConfirm } from "./features/workspace/CloseConfirm";
 import { ConfirmDialog } from "./features/workspace/ConfirmDialog";
 import { WorkspaceView } from "./features/workspace/WorkspaceView";
 import { strings } from "./lib/strings";
-import type { ConnectionConfig } from "./lib/types";
+import type { AppFlags, ConnectionConfig } from "./lib/types";
 import { useConnections } from "./stores/connections";
 import { restoreSession, startSessionAutosave } from "./stores/session";
 import { useWorkspaces } from "./stores/workspaces";
@@ -54,6 +54,22 @@ function App() {
     null,
   );
   const [importDialog, setImportDialog] = useState(false);
+  /** Experimental features (`TABLEMAX_EXPERIMENTAL`), all off until the backend says otherwise. */
+  const [flags, setFlags] = useState<AppFlags>({ mongodb: false });
+  useEffect(() => {
+    let live = true;
+    void (async () => {
+      try {
+        const f = await ipc.appFlags();
+        if (live && f) setFlags(f);
+      } catch {
+        // Left off: an experimental feature never shows by mistake.
+      }
+    })();
+    return () => {
+      live = false;
+    };
+  }, []);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const listSearch = useRef<HTMLInputElement>(null);
   /** Where the focus goes once the list is back on screen: its search, or the selected row. */
@@ -278,6 +294,7 @@ function App() {
               connection={form.connection}
               draft={form.draft}
               active={!showWorkspace}
+              mongodb={flags.mongodb}
               onDirtyChange={(dirty) => {
                 formDirty.current = dirty;
               }}

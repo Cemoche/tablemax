@@ -63,7 +63,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
-      - name: Clippy, tests included (stricter than the Rust half of pnpm lint)
+      - name: Clippy, tests included (the Rust half of pnpm lint)
         run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
       - name: Start the test databases and sshd
         run: bash scripts/test-dbs.sh up
