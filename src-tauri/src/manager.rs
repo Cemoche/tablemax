@@ -44,6 +44,7 @@ use crate::driver::dml::{
     ApplyOutcome, RowChange, RowKey, STALE_ROW, build_cell_size, build_cell_value, build_change,
     render_preview, suggests_schema_change,
 };
+use crate::driver::graph::SchemaGraph;
 use crate::driver::meta::TableInfo;
 use crate::driver::query::{
     Filter, FilterCombine, Statement, WherePreview, build_filtered_count, build_page, read_count,
@@ -54,6 +55,7 @@ use crate::driver::{
     PageRequest, ResultSet, RowCount, Session, SessionBase, StatementOutcome,
 };
 use crate::error::{AppError, AppResult, ErrorKind};
+use crate::flags;
 use crate::history::{self, HistoryEntry, NewHistoryEntry};
 use crate::import::{self, IMPORT_TTL, ImportPreview, ImportResult, LastPick, PendingImports};
 use crate::safety::{self, SafeMode};
@@ -68,6 +70,7 @@ use crate::store::{
     self, ConnectionConfig, ConnectionStore, PasswordMode, SshSettings, same_identity,
 };
 use crate::traffic::{RateWindow, Throughput, Traffic};
+use crate::transfer::jobs::Transfers;
 use crate::value::{CellValue, MAX_EDIT_BYTES, filtered_count_cap};
 
 /// `changes_apply` while another commit of the same workspace is running.
@@ -288,6 +291,31 @@ impl Drop for EndBatch<'_> {
     }
 }
 
+/// Claims the session for one batch: refused (`Invalid`) while another runs there. The
+/// returned guard uninstalls the batch's ctl when dropped. A cancel loop left over from a
+/// previous batch may still have a re-sent cancel in flight; this waits for it to land
+/// (at most [`CANCEL_TIMEOUT`]) so it cannot hit the new batch. A cancel requested for the
+/// new batch meanwhile is recorded on its ctl, for the caller to honour.
+async fn begin_batch(entry: &SqlSession) -> AppResult<(Arc<BatchCtl>, EndBatch<'_>)> {
+    let ctl = Arc::new(BatchCtl::default());
+    {
+        let mut cur = entry.current();
+        if cur.is_some() {
+            return Err(AppError::new(
+                ErrorKind::Invalid,
+                "a query is already running",
+            ));
+        }
+        *cur = Some(ctl.clone());
+    }
+    let end = EndBatch(entry, ctl.clone());
+    let deadline = Instant::now() + CANCEL_TIMEOUT;
+    while entry.resend_loops.load(SeqCst) > 0 && Instant::now() < deadline {
+        tokio::time::sleep(POLL).await;
+    }
+    Ok((ctl, end))
+}
+
 /// Decrements the session's live cancel-loop count and frees the batch's loop slot.
 struct EndResendLoop<'a>(&'a SqlSession, &'a BatchCtl);
 
@@ -319,6 +347,8 @@ pub struct SessionManager {
     queries_dir: Option<PathBuf>,
     /// Completion catalogs per `(workspace, schema)`.
     catalogs: CatalogCache,
+    /// Running file exports and imports, and the files picked for an import.
+    transfers: Arc<Transfers>,
     /// Held (inside the blocking work, never across an `.await`) by a save or a delete of
     /// a connection, which writes the keyring then the row, and by each keyring read with
     /// its identity check ([`Self::bound_secret`]): a read never sees a connection half
@@ -383,8 +413,15 @@ fn counted(cfg: &ConnectionConfig) -> bool {
 fn workspace_capabilities(cfg: &ConnectionConfig) -> Capabilities {
     Capabilities {
         throughput: counted(cfg),
+        diagrams: diagrams_on(cfg.kind, std::env::var(flags::ENV_VAR).ok().as_deref()),
         ..driver::capabilities(cfg.kind)
     }
+}
+
+/// Whether a workspace of `kind` offers ER diagrams: its driver draws them and, while they
+/// are being built, `experimental` (the `TABLEMAX_EXPERIMENTAL` value) names `diagrams`.
+fn diagrams_on(kind: DriverKind, experimental: Option<&str>) -> bool {
+    driver::capabilities(kind).diagrams && flags::experimental_in(experimental, "diagrams")
 }
 
 fn connect_params(
@@ -696,8 +733,14 @@ impl SessionManager {
             state: Mutex::new(State::default()),
             queries_dir: None,
             catalogs: CatalogCache::new(CATALOG_TTL),
+            transfers: Arc::new(Transfers::new()),
             identity: Arc::default(),
         }
+    }
+
+    /// The file transfer jobs (export, import) of every workspace.
+    pub fn transfers(&self) -> Arc<Transfers> {
+        self.transfers.clone()
     }
 
     /// Replaces the catalog cache lifetime (tests).
@@ -1163,10 +1206,12 @@ impl SessionManager {
         Ok(info)
     }
 
-    /// Closes the workspace: its SQL sessions (cancelling running batches) and its browse
-    /// connection all at once, each within its cancel and close bounds (so up to 10 s
-    /// whatever their number, see [`CLOSE_TIMEOUT`]), then its SSH tunnel. Every close is
-    /// attempted; the first error is returned.
+    /// Closes the workspace: cancels its transfers first (waiting for them, at most
+    /// [`CANCEL_TIMEOUT`], while their connections and the tunnel still work), then its
+    /// SQL sessions (cancelling running batches) and its browse connection all at once,
+    /// each within its cancel and close bounds (so up to 10 s whatever their number, see
+    /// [`CLOSE_TIMEOUT`]), then its SSH tunnel. Every close is attempted; the first error
+    /// is returned.
     pub async fn close_workspace(&self, workspace_id: &str) -> AppResult<()> {
         let (ws, sessions) = {
             let mut st = self.state();
@@ -1181,6 +1226,8 @@ impl SessionManager {
                 .collect();
             (ws, sessions)
         };
+        // Removed from the map first: no new job connection can open meanwhile.
+        self.transfers.cancel_workspace(workspace_id).await;
         self.catalogs.forget(workspace_id);
         // Concurrently: N stuck connections cost one cancel bound and one close bound.
         let mut closing = JoinSet::new();
@@ -1491,7 +1538,12 @@ impl SessionManager {
     ) -> AppResult<Vec<String>> {
         let (browse, stmts) = self.build_changes(workspace_id, obj, changes).await?;
         let d = browse.dialect();
-        Ok(stmts.iter().map(|s| render_preview(d, s)).collect())
+        // MySQL / MariaDB under a known NO_BACKSLASH_ESCAPES: `\` is shown single (#44).
+        let escapes = d != Dialect::MySql || browse.backslash_escapes().await;
+        Ok(stmts
+            .iter()
+            .map(|s| render_preview(d, s, escapes))
+            .collect())
     }
 
     /// Applies `changes` in one transaction on the browse connection (the only write path
@@ -1708,7 +1760,42 @@ impl SessionManager {
         workspace_id: &str,
         database: Option<&str>,
     ) -> AppResult<String> {
+        let session = self.connect_sql(workspace_id, database).await?;
+        self.register_sql_session(workspace_id, session).await
+    }
+
+    /// A dedicated connection for a transfer job (export or import of a table), opened
+    /// like [`Self::open_sql_session`] (workspace parameters and current database, same
+    /// tunnel, same keyring rule) but not registered as a query tab: the job closes it
+    /// when it ends. `Invalid` for a connection without SQL, before connecting; `NotFound`
+    /// (connection closed) when the workspace was closed while connecting. Call it after
+    /// `Transfers::begin`, and check `Job::is_cancelled` after `Job::set_canceller`: a
+    /// close after this check cancels the job.
+    pub async fn open_job_session(&self, workspace_id: &str) -> AppResult<Arc<dyn Session>> {
+        let session = self.connect_sql(workspace_id, None).await?;
+        let open = self.state().workspaces.contains_key(workspace_id);
+        if open {
+            Ok(session)
+        } else {
+            // Closed while we were connecting: the job must not get a live connection.
+            let _ = session.close().await;
+            Err(workspace_not_found(workspace_id))
+        }
+    }
+
+    /// A new SQL connection of the workspace (see [`Self::open_sql_session_on`]).
+    async fn connect_sql(
+        &self,
+        workspace_id: &str,
+        database: Option<&str>,
+    ) -> AppResult<Arc<dyn Session>> {
         let mut r = self.reconnect_material(workspace_id)?;
+        if driver::capabilities(r.config.kind).documents {
+            return Err(AppError::new(
+                ErrorKind::Invalid,
+                "not supported by this connection",
+            ));
+        }
         if let Some(db) = database {
             if !driver::capabilities(r.config.kind).database_switch {
                 return Err(AppError::new(
@@ -1731,10 +1818,7 @@ impl SessionManager {
         let tunnel = self
             .live_tunnel(workspace_id, &opened, &r.slot, r.ssh_secret, &r.traffic)
             .await?;
-        let session =
-            sql_only(connect(&r.config, password, tunnel.as_deref(), Some(&r.traffic)).await?)
-                .await?;
-        self.register_sql_session(workspace_id, session).await
+        sql_only(connect(&r.config, password, tunnel.as_deref(), Some(&r.traffic)).await?).await
     }
 
     async fn register_sql_session(
@@ -1790,7 +1874,7 @@ impl SessionManager {
     /// next workspace open. A deleted connection keeps the opened config's mode. Fails
     /// closed: a store error yields `ConfirmAll`. The frontend shows the same rule
     /// (`enforcedSafeMode` in src/lib/safeMode.ts).
-    async fn workspace_safe_mode(&self, workspace_id: &str) -> AppResult<SafeMode> {
+    pub(crate) async fn workspace_safe_mode(&self, workspace_id: &str) -> AppResult<SafeMode> {
         let opened = {
             let st = self.state();
             st.workspaces
@@ -1843,25 +1927,8 @@ impl SessionManager {
                 ));
             }
         }
-        let ctl = Arc::new(BatchCtl::default());
-        {
-            let mut cur = entry.current();
-            if cur.is_some() {
-                return Err(AppError::new(
-                    ErrorKind::Invalid,
-                    "a query is already running",
-                ));
-            }
-            *cur = Some(ctl.clone());
-        }
-        let _end = EndBatch(&entry, ctl.clone());
-        // A cancel loop left over from a previous batch may still have a re-sent cancel
-        // in flight; let it land before our first statement. A cancel requested for
-        // this batch meanwhile is recorded on `ctl` and honoured below.
-        let deadline = Instant::now() + CANCEL_TIMEOUT;
-        while entry.resend_loops.load(SeqCst) > 0 && Instant::now() < deadline {
-            tokio::time::sleep(POLL).await;
-        }
+        // A cancel requested for this batch while it starts is honoured below.
+        let (ctl, _end) = begin_batch(&entry).await?;
 
         let history_conn = self
             .state()
@@ -1912,6 +1979,42 @@ impl SessionManager {
     pub async fn cancel(&self, session_id: &str) -> AppResult<()> {
         let entry = self.sql_entry(session_id)?;
         request_cancel(&entry).await
+    }
+
+    /// Runs one read on a dedicated SQL session as its batch (see [`Self::execute_batch`]):
+    /// refused while a batch runs there (and a batch is refused meanwhile),
+    /// [`Self::cancel`] sends the driver's cancel, and an error that follows a cancel
+    /// request is `Cancelled`. No history, no safe mode: for catalog reads only.
+    async fn read_on_session<T, F, Fut>(&self, session_id: &str, read: F) -> AppResult<T>
+    where
+        F: FnOnce(Arc<dyn Session>) -> Fut,
+        Fut: Future<Output = AppResult<T>>,
+    {
+        let entry = self.sql_entry(session_id)?;
+        let (ctl, _end) = begin_batch(&entry).await?;
+        let cancelled = || AppError::new(ErrorKind::Cancelled, "query cancelled");
+        // In flight before the flag is read, as in `execute_batch`.
+        ctl.in_statement.store(true, SeqCst);
+        if ctl.cancel_requested.load(SeqCst) {
+            return Err(cancelled());
+        }
+        let result = read(entry.session.clone()).await;
+        ctl.in_statement.store(false, SeqCst);
+        match result {
+            Err(_) if ctl.cancel_requested.load(SeqCst) => Err(cancelled()),
+            other => other,
+        }
+    }
+
+    /// The ER graph of `schema` (`None` = the engine's default) read on the dedicated SQL
+    /// session `session_id`, as its batch ([`Self::read_on_session`]); never on `browse`.
+    pub async fn schema_graph(
+        &self,
+        session_id: &str,
+        schema: Option<&str>,
+    ) -> AppResult<SchemaGraph> {
+        self.read_on_session(session_id, |s| async move { s.schema_graph(schema).await })
+            .await
     }
 }
 
@@ -2757,6 +2860,8 @@ mod tests {
             workspace_id: "w".into(),
             connection_id: "c".into(),
             dialect: Some(Dialect::Sqlite),
+            // The driver's capabilities: `diagrams` true here, while a real workspace
+            // says false without the experimental flag (`workspace_capabilities`).
             capabilities: driver::capabilities(DriverKind::Sqlite),
             server_version: "3".into(),
             database: None,
@@ -2767,7 +2872,7 @@ mod tests {
             serde_json::json!({"workspaceId": "w", "connectionId": "c", "dialect": "sqlite", "serverVersion": "3", "database": null,
                 "capabilities": {"keyValue": false, "sqlEditor": true, "gridEditing": true, "routines": true, "ddl": true,
                     "foreignKeys": true, "documents": false, "databaseSwitch": false,
-                    "throughput": false, "boards": false,
+                    "throughput": false, "boards": false, "diagrams": true,
                     "structureEditing": driver::structure_editing_ready(DriverKind::Sqlite),
                     "processes": false}})
         );
@@ -3363,6 +3468,125 @@ mod tests {
             "{:?}",
             start.elapsed()
         );
+    }
+
+    #[tokio::test]
+    async fn job_session_is_dedicated() {
+        let fx = fixture();
+        let ws = sqlite_ws(&fx).await;
+        let wid = ws.workspace_id.clone();
+        let browse = fx.mgr.browse(&wid).await.unwrap();
+        // A long read holds the browse connection (one SQLite connection runs one call
+        // at a time).
+        let busy = {
+            let browse = browse.clone();
+            tokio::spawn(async move { browse.execute(INFINITE_CTE).await })
+        };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), browse.execute("SELECT 1"))
+                .await
+                .is_err(),
+            "the browse connection is busy"
+        );
+        let job = fx.mgr.open_job_session(&wid).await.unwrap();
+        let out = tokio::time::timeout(WAIT, job.execute("SELECT count(*) FROM items"))
+            .await
+            .expect("the job connection answers while the browse connection is busy")
+            .unwrap();
+        assert_eq!(out.result.unwrap().rows, vec![vec![CellValue::Int(2)]]);
+        // Not a query tab: closing the workspace does not know it, the job closes it.
+        assert!(fx.mgr.state().sessions.is_empty());
+        assert!(fx.mgr.state().workspaces[&wid].sql_sessions.is_empty());
+        job.close().await.unwrap();
+        browse.canceller().cancel().await.unwrap();
+        assert_eq!(busy.await.unwrap().unwrap_err().kind, ErrorKind::Cancelled);
+
+        let err = fx.mgr.open_job_session("unknown").await.err().unwrap();
+        assert_eq!(err.kind, ErrorKind::NotFound);
+        // A connection without SQL is refused before anything connects.
+        fx.mgr.state().workspaces.insert(
+            "w-docs".into(),
+            Workspace {
+                config: cfg(DriverKind::MongoDb, PasswordMode::None),
+                held_password: None,
+                held_ssh_secret: None,
+                tunnel: Default::default(),
+                browse: AnySession::Sql(browse),
+                browse_tunnel: None,
+                browse_lost: false,
+                sql_sessions: Vec::new(),
+                table_info: HashMap::new(),
+                table_info_gen: 0,
+                applying: None,
+                database: None,
+                traffic: Default::default(),
+                measured: false,
+                rate: Default::default(),
+            },
+        );
+        let err = fx.mgr.open_job_session("w-docs").await.err().unwrap();
+        assert_eq!(
+            (err.kind, err.message.as_str()),
+            (ErrorKind::Invalid, "not supported by this connection")
+        );
+    }
+
+    #[tokio::test]
+    async fn job_session_racing_a_close_is_closed() {
+        let fx = fixture();
+        let ws = sqlite_ws(&fx).await;
+        // Another program holds the database: opening the job's connection waits for it
+        // (busy timeout) while the workspace is closed.
+        let locker = rusqlite::Connection::open(&fx.db_path).unwrap();
+        locker.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        let opening = {
+            let (mgr, wid) = (fx.mgr.clone(), ws.workspace_id.clone());
+            tokio::spawn(async move { mgr.open_job_session(&wid).await })
+        };
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!opening.is_finished(), "the connection waits for the lock");
+        fx.mgr.close_workspace(&ws.workspace_id).await.unwrap();
+        locker.execute_batch("ROLLBACK").unwrap();
+        let err = tokio::time::timeout(WAIT, opening)
+            .await
+            .expect("the open ends once the lock is released")
+            .unwrap()
+            .err()
+            .expect("no connection for a job of a closed workspace");
+        assert_eq!(err.kind, ErrorKind::NotFound, "{}", err.message);
+    }
+
+    #[tokio::test]
+    async fn close_workspace_cancels_its_transfers() {
+        use crate::transfer::jobs::JobKind;
+        let fx = fixture();
+        let ws = sqlite_ws(&fx).await;
+        let other = sqlite_ws(&fx).await;
+        let transfers = fx.mgr.transfers();
+        let mine = transfers.begin(&ws.workspace_id, JobKind::Export).unwrap();
+        let theirs = transfers.begin(&other.workspace_id, JobKind::Import).unwrap();
+        let (mine_job, theirs_job) = (Arc::clone(&mine), Arc::clone(&theirs));
+        let cancels = Arc::new(AtomicUsize::new(0));
+        mine.set_canceller(Arc::new(CountingCanceller(cancels.clone(), Duration::ZERO)));
+        // The job ends once its driver cancel arrived, as a running export would.
+        let runner = {
+            let cancels = cancels.clone();
+            tokio::spawn(async move {
+                while cancels.load(Ordering::SeqCst) == 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                drop(mine);
+            })
+        };
+        fx.mgr.close_workspace(&ws.workspace_id).await.unwrap();
+        assert!(mine_job.is_cancelled());
+        assert!(mine_job.is_finished(), "the close waited for the job");
+        assert!(cancels.load(Ordering::SeqCst) >= 1);
+        assert!(!theirs_job.is_cancelled(), "another workspace's job keeps running");
+        runner.await.unwrap();
+        drop(theirs);
+        fx.mgr.close_workspace(&other.workspace_id).await.unwrap();
     }
 
     /// Serves a one-column table and counts `table_info` calls; `missing` is NotFound.
@@ -4858,6 +5082,8 @@ mod tests {
             caps,
             Capabilities {
                 throughput: false,
+                // Decided by the experimental flag (`diagrams_capability_needs_the_flag`).
+                diagrams: caps.diagrams,
                 ..driver::capabilities(DriverKind::Postgres)
             }
         );
@@ -4865,5 +5091,234 @@ mod tests {
         let mut tunneled = socket.clone();
         tunneled.ssh = Some(ssh(SshAuth::Password));
         assert!(workspace_capabilities(&tunneled).throughput);
+    }
+
+    // ---- ER diagrams: the schema graph read on a dedicated session ----
+
+    /// A session whose first `schema_graph` (and every `execute`) waits for its canceller,
+    /// then fails like an interrupted driver call; later reads answer at once.
+    struct GraphSession {
+        reads: Arc<AtomicUsize>,
+        cancel: Arc<tokio::sync::Notify>,
+    }
+
+    struct NotifyCanceller(Arc<tokio::sync::Notify>);
+
+    #[async_trait]
+    impl Canceller for NotifyCanceller {
+        async fn cancel(&self) -> AppResult<()> {
+            self.0.notify_one();
+            Ok(())
+        }
+    }
+
+    impl GraphSession {
+        async fn interrupted(&self) -> AppError {
+            self.cancel.notified().await;
+            AppError::new(ErrorKind::Query, "interrupted")
+        }
+    }
+
+    #[async_trait]
+    impl SessionBase for GraphSession {
+        fn server_version(&self) -> String {
+            "stub".into()
+        }
+        async fn list_schemas(&self) -> AppResult<Vec<String>> {
+            Ok(vec![])
+        }
+        async fn list_objects(&self, _: Option<&str>) -> AppResult<Vec<DbObject>> {
+            Ok(vec![])
+        }
+        async fn count_rows(&self, _: &ObjectRef, _: u64) -> AppResult<RowCount> {
+            Ok(RowCount::Exact(0))
+        }
+        fn canceller(&self) -> Arc<dyn Canceller> {
+            Arc::new(NotifyCanceller(self.cancel.clone()))
+        }
+        async fn close(&self) -> AppResult<()> {
+            Ok(())
+        }
+        async fn catalog(&self, _: Option<&str>) -> AppResult<Catalog> {
+            Ok(Catalog {
+                schema: None,
+                tables: vec![],
+            })
+        }
+        async fn list_databases(&self) -> AppResult<Vec<String>> {
+            Ok(vec![])
+        }
+    }
+
+    #[async_trait]
+    impl Session for GraphSession {
+        fn dialect(&self) -> Dialect {
+            Dialect::Sqlite
+        }
+        async fn query(&self, _: &Statement) -> AppResult<ResultSet> {
+            Err(AppError::new(ErrorKind::Invalid, "stub"))
+        }
+        async fn query_full(&self, _: &Statement) -> AppResult<ResultSet> {
+            Err(AppError::new(ErrorKind::Invalid, "stub"))
+        }
+        async fn apply(&self, _: &[Statement], _: &[bool]) -> AppResult<ApplyOutcome> {
+            Err(AppError::new(ErrorKind::Invalid, "stub"))
+        }
+        async fn table_info(&self, _: &ObjectRef) -> AppResult<TableInfo> {
+            Err(AppError::new(ErrorKind::Invalid, "stub"))
+        }
+        async fn table_ddl(&self, _: &ObjectRef) -> AppResult<String> {
+            Err(AppError::new(ErrorKind::Invalid, "stub"))
+        }
+        async fn execute(&self, _: &str) -> AppResult<StatementOutcome> {
+            Err(self.interrupted().await)
+        }
+        async fn list_routines(&self, _: Option<&str>) -> AppResult<Vec<DbRoutine>> {
+            Ok(vec![])
+        }
+        async fn schema_graph(&self, schema: Option<&str>) -> AppResult<SchemaGraph> {
+            if self.reads.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Err(self.interrupted().await);
+            }
+            Ok(crate::driver::graph::GraphBuilder::new(schema.unwrap_or("main"), true).finish())
+        }
+    }
+
+    async fn graph_session(fx: &Fx) -> (String, Arc<AtomicUsize>) {
+        let ws = sqlite_ws(fx).await;
+        let reads = Arc::new(AtomicUsize::new(0));
+        let session: Arc<dyn Session> = Arc::new(GraphSession {
+            reads: reads.clone(),
+            cancel: Arc::default(),
+        });
+        let sid = fx
+            .mgr
+            .register_sql_session(&ws.workspace_id, session)
+            .await
+            .unwrap();
+        (sid, reads)
+    }
+
+    /// Starts the (blocking) first read of a `GraphSession` and waits until it runs.
+    async fn start_graph_read(
+        fx: &Fx,
+        sid: &str,
+        reads: &AtomicUsize,
+    ) -> tokio::task::JoinHandle<AppResult<SchemaGraph>> {
+        let (mgr, s) = (fx.mgr.clone(), sid.to_string());
+        let read = tokio::spawn(async move { mgr.schema_graph(&s, Some("public")).await });
+        tokio::time::timeout(WAIT, async {
+            while reads.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the read did not start");
+        read
+    }
+
+    #[tokio::test]
+    async fn schema_graph_runs_as_the_session_batch() {
+        let fx = fixture();
+        let (sid, reads) = graph_session(&fx).await;
+        let read = start_graph_read(&fx, &sid, &reads).await;
+        // While the graph is read, the session takes no batch and no second read.
+        let err = fx
+            .mgr
+            .execute_batch(&sid, sql(&["select 1"]), false, |_| {})
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Invalid);
+        assert_eq!(err.message, "a query is already running");
+        let err = fx.mgr.schema_graph(&sid, None).await.unwrap_err();
+        assert_eq!(err.message, "a query is already running");
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+        fx.mgr.cancel(&sid).await.unwrap();
+        let _ = tokio::time::timeout(WAIT, read)
+            .await
+            .expect("read did not stop");
+
+        // And while a batch runs, no read (a fresh session: no cancel left to wake it).
+        let (sid, reads) = graph_session(&fx).await;
+        let mut c = Collector::new();
+        let sink = c.sink();
+        let (mgr, s) = (fx.mgr.clone(), sid.clone());
+        let batch = tokio::spawn(async move {
+            mgr.execute_batch(&s, sql(&["select 1"]), false, sink)
+                .await
+        });
+        c.wait_for("started0").await;
+        let err = fx.mgr.schema_graph(&sid, None).await.unwrap_err();
+        assert_eq!(err.message, "a query is already running");
+        fx.mgr.cancel(&sid).await.unwrap();
+        tokio::time::timeout(WAIT, batch)
+            .await
+            .expect("batch did not stop")
+            .unwrap()
+            .unwrap();
+        assert_eq!(reads.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn schema_graph_is_cancelled_through_cancel() {
+        let fx = fixture();
+        let (sid, reads) = graph_session(&fx).await;
+        let read = start_graph_read(&fx, &sid, &reads).await;
+        tokio::time::timeout(WAIT, fx.mgr.cancel(&sid))
+            .await
+            .expect("cancel timed out")
+            .unwrap();
+        // The driver failed with its own error: after a cancel it is `Cancelled`.
+        let err = tokio::time::timeout(WAIT, read)
+            .await
+            .expect("read did not stop")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Cancelled);
+        // The session is free again and the cancel does not leak into the next read.
+        let g = fx.mgr.schema_graph(&sid, None).await.unwrap();
+        assert_eq!(g.schema, "main");
+        assert!(g.tables.is_empty());
+    }
+
+    #[tokio::test]
+    async fn stub_sessions_do_not_draw_diagrams() {
+        let fx = fixture();
+        let (sid, _) = stubborn_session(&fx, Duration::ZERO).await;
+        let err = fx.mgr.schema_graph(&sid, None).await.unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Invalid);
+        assert_eq!(err.message, "not supported by this connection");
+        // The refusal released the session.
+        let c = Collector::new();
+        fx.mgr
+            .execute_batch(&sid, sql(&["select 1"]), false, c.sink())
+            .await
+            .unwrap();
+        assert_eq!(c.all(), ["started0", "finished0", "batch:false"]);
+    }
+
+    #[tokio::test]
+    async fn unknown_session_is_not_found() {
+        let fx = fixture();
+        let err = fx.mgr.schema_graph("nope", None).await.unwrap_err();
+        assert_eq!(err.kind, ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn diagrams_capability_needs_the_flag() {
+        for kind in [
+            DriverKind::Postgres,
+            DriverKind::MySql,
+            DriverKind::MariaDb,
+            DriverKind::Sqlite,
+        ] {
+            assert!(diagrams_on(kind, Some("diagrams")), "{kind:?}");
+            assert!(diagrams_on(kind, Some("mongodb, diagrams")), "{kind:?}");
+            assert!(!diagrams_on(kind, None), "{kind:?}");
+            assert!(!diagrams_on(kind, Some("mongodb")), "{kind:?}");
+        }
+        assert!(!diagrams_on(DriverKind::MongoDb, Some("diagrams,mongodb")));
+        assert!(!diagrams_on(DriverKind::MongoDb, None));
+        assert!(!diagrams_on(DriverKind::Redis, Some("diagrams")));
     }
 }
