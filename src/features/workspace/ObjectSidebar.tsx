@@ -68,7 +68,7 @@ const rowKey = (r: Row) =>
         : entryKey(r);
 
 /**
- * The sidebar's Items tab: the schema's tables, views and routines in a virtualized tree
+ * The sidebar's Items tab: the schema's functions, tables and views in a virtualized tree
  * (only the rows in view are in the DOM, so thousands of objects stay fast), with the
  * search box and its options. A click opens a preview tab, a double click a permanent one.
  */
@@ -116,40 +116,27 @@ export function ObjectSidebar({ workspace }: { workspace: Workspace }) {
     () => setReload((n) => n + 1),
   );
 
+  // The functions sit above the tables (#154): both lists land together, so the tree never
+  // shifts under the pointer when the functions answer last. A failed function list only
+  // hides Functions.
   useEffect(() => {
     let stale = false;
     setLoading(true);
     setError(null);
-    ipc
-      .objectsList(id, currentSchema)
-      .then((list) => {
-        if (!stale) setObjects(list);
-      })
-      .catch((e) => {
-        if (!stale) {
-          setObjects([]);
-          setError(toAppError(e).message);
-        }
-      })
-      .finally(() => {
-        if (!stale) setLoading(false);
-      });
-    return () => {
-      stale = true;
-    };
-  }, [id, currentSchema, database, reload]);
-
-  useEffect(() => {
-    if (!caps.routines) return;
-    let stale = false;
-    ipc
-      .routinesList(id, currentSchema)
-      .then((list) => {
-        if (!stale) setRoutines(list);
-      })
-      .catch(() => {
-        if (!stale) setRoutines([]);
-      });
+    const listed = ipc.objectsList(id, currentSchema).then(
+      (list) => ({ list, error: null }),
+      (e: unknown) => ({ list: [] as DbObject[], error: toAppError(e).message }),
+    );
+    const functions = caps.routines
+      ? ipc.routinesList(id, currentSchema).catch((): DbRoutine[] => [])
+      : Promise.resolve([]);
+    void Promise.all([listed, functions]).then(([{ list, error }, fns]) => {
+      if (stale) return;
+      setObjects(list);
+      setRoutines(fns);
+      setError(error);
+      setLoading(false);
+    });
     return () => {
       stale = true;
     };
@@ -206,15 +193,15 @@ export function ObjectSidebar({ workspace }: { workspace: Workspace }) {
 
   const toggleObject = (object: DbObject) => {
     const key = entryKey({ type: "object", object });
-    const closing = opened[key] !== undefined;
     setOpened((o) => {
       const next = { ...o };
       if (next[key]) delete next[key];
       else next[key] = object;
       return next;
     });
-    // A failed load is tried again at the next open.
-    if (closing && columns[key]?.state === "error")
+    // A failed load is tried again at the next open, also one that failed after its row
+    // was closed (#154).
+    if (columns[key]?.state === "error")
       setColumns((c) => {
         const next = { ...c };
         delete next[key];
@@ -258,15 +245,16 @@ export function ObjectSidebar({ workspace }: { workspace: Workspace }) {
         object,
         expanded: opened[entryKey({ type: "object", object })] !== undefined,
       }));
-    section("tables", S.tables, objectRows(tables), showTables);
-    section("views", S.views, objectRows(views), showViews);
-    // Functions: only when the engine has some in this schema.
+    // Functions, Tables, Views, as TablePlus (#154); Functions only when the engine has
+    // some in this schema.
     section(
       "routines",
       S.routines,
       shownRoutines.map((routine) => ({ type: "routine", routine })),
       caps.routines && routines.length > 0,
     );
+    section("tables", S.tables, objectRows(tables), showTables);
+    section("views", S.views, objectRows(views), showViews);
     return out;
   }, [tables, views, shownRoutines, routines.length, collapsed, opened, columns, showTables, showViews, caps.routines]);
 
