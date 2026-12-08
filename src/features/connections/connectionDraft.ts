@@ -23,7 +23,24 @@ const DEFAULT_PORT: Record<DriverKind, number> = {
   mySql: 3306,
   mariaDb: 3306,
   sqlite: 0,
+  sqlServer: 1433,
   mongoDb: 27017,
+  redis: 6379,
+};
+
+/** Does the driver take a client certificate and key? MongoDB and SQL Server take a CA file only. */
+const takesClientCert = (kind: DriverKind): boolean => {
+  switch (kind) {
+    case "postgres":
+    case "mySql":
+    case "mariaDb":
+    case "sqlite":
+    case "redis":
+      return true;
+    case "sqlServer":
+    case "mongoDb":
+      return false;
+  }
 };
 
 export const blankConnection = (): ConnectionConfig => ({
@@ -95,8 +112,8 @@ export const driverPatch = (c: ConnectionConfig, kind: DriverKind): Partial<Conn
         : c.passwordMode,
   // The MongoDB settings exist on a MongoDB connection only.
   mongo: kind === "mongoDb" ? (c.mongo ?? blankMongo()) : null,
-  // MongoDB takes no client certificate (its form has no field to clear one).
-  ...(kind === "mongoDb" ? { ssl: { ...c.ssl, certFile: null, keyFile: null } } : {}),
+  // MongoDB and SQL Server take no client certificate (their forms have no field to clear one).
+  ...(takesClientCert(kind) ? {} : { ssl: { ...c.ssl, certFile: null, keyFile: null } }),
 });
 
 /**

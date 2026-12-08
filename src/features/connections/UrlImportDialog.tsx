@@ -10,12 +10,17 @@ import { SecretInput } from "./SecretInput";
 interface Props {
   /** MongoDB URIs are taken (experimental flag on, #70). */
   mongodb?: boolean;
+  /**
+   * SQL Server URLs are taken (experimental flag on). Off, they are not a valid URL, as
+   * before the driver existed: nothing names it until the connection form offers it.
+   */
+  sqlserver?: boolean;
   onResult: (config: Partial<ConnectionConfig>, password: string | null, sslExplicit: boolean) => void;
   onCancel: () => void;
 }
 
 /** Modal to paste a connection URL; shows what the parser warns about before opening the form. */
-export function UrlImportDialog({ onResult, onCancel, mongodb = false }: Props) {
+export function UrlImportDialog({ onResult, onCancel, mongodb = false, sqlserver = false }: Props) {
   const [text, setText] = useState("");
   const ref = useRef<HTMLFormElement>(null);
   useModalFocus(ref);
@@ -36,12 +41,13 @@ export function UrlImportDialog({ onResult, onCancel, mongodb = false }: Props) 
   const parsed = useMemo(() => {
     if (!text.trim()) return null;
     if (!mongodb && /^\s*mongodb(\+srv)?:/i.test(text)) return { error: strings.url.mongoOff };
+    if (!sqlserver && /^\s*(sqlserver|mssql):/i.test(text)) return { error: strings.url.invalid };
     try {
       return { ok: parseConnectionUrl(text) };
     } catch (e) {
       return { error: e instanceof Error ? e.message : strings.url.invalid };
     }
-  }, [text, mongodb]);
+  }, [text, mongodb, sqlserver]);
   const ok = parsed && "ok" in parsed ? parsed.ok : null;
 
   return (
