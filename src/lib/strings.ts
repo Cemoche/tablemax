@@ -1026,6 +1026,7 @@ export const strings = {
     "pane.split": "Split pane",
     "pane.focusNext": "Next pane",
     "pane.focusPrevious": "Previous pane",
+    "processes.open": "Show the process list",
   },
   session: {
     disconnected: "Disconnected",
@@ -1088,6 +1089,7 @@ export const strings = {
       discardChanges: "Discard changes",
       previewChanges: "Preview SQL",
       reloadTab: "Reload tab",
+      processList: "Process List",
       // Split view (#267).
       splitRight: "Split Pane Right",
       splitDown: "Split Pane Down",

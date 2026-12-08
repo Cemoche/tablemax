@@ -115,6 +115,7 @@ const OUTSIDE_5_3: KeymapActionId[] = [
   "pane.split", // windowing spec §A.4 S8 (split view)
   "pane.focusNext", // windowing spec §A.4 S8
   "pane.focusPrevious", // windowing spec §A.4 S8
+  "processes.open", // server admin spec §A.2 (process list)
 ];
 
 test("every_spec_shortcut_registered_with_default: each §5.3 row has its action, scope and defaults", () => {
