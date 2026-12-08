@@ -43,6 +43,8 @@ export interface RowNumberStyle {
   failed: (row: number) => boolean;
   /** Number colour of a failed row (`--danger-text`, #129), unless selected; empty: `text`. */
   failedText: string;
+  /** The number of display row `row` (null: none, a new row); absent: the row's position. */
+  number?: (row: number) => number | null;
 }
 
 /**
@@ -75,13 +77,15 @@ export function rowNumberRenderer(style: () => RowNumberStyle): Renderer {
     }
     ctx.fillStyle =
       (selected && s.selectedText) || (!selected && s.failed(row) && s.failedText) || s.text || theme.textLight;
+    const n = s.number ? s.number(row) : marker.row;
     ctx.font = font;
     ctx.textAlign = "right";
-    ctx.fillText(
-      String(marker.row),
-      rect.x + rect.width - ROW_NUMBER_PAD,
-      rect.y + rect.height / 2 + getMiddleCenterBias(ctx, font),
-    );
+    if (n !== null)
+      ctx.fillText(
+        String(n),
+        rect.x + rect.width - ROW_NUMBER_PAD,
+        rect.y + rect.height / 2 + getMiddleCenterBias(ctx, font),
+      );
     ctx.restore();
   };
   // No drawPrep: `draw` sets its own font and alignment and restores the context.

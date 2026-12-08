@@ -49,6 +49,7 @@ const PG_CAPS: Capabilities = {
   structureEditing: STRUCTURE_EDITING.postgres,
   boards: false,
   diagrams: false,
+  processes: false,
 };
 
 /** The backend's WorkspaceInfo; capabilities follow the dialect unless given. */
@@ -185,6 +186,22 @@ test("closing active tab activates its right neighbour, else left", async () => 
   s.activateTab(id, a);
   s.closeTab(id, a);
   expect(ws().activeTabId).toBeNull();
+});
+
+test("with no mru (a restored workspace), closing the active tab falls back to its right neighbour, else its left", async () => {
+  const id = await open();
+  const s = useWorkspaces.getState();
+  for (let i = 0; i < 3; i++) s.openQueryTab(id);
+  const [a, b, c] = ws().tabs.map((t) => t.id);
+  const noMru = (activeTabId: string) =>
+    useWorkspaces.setState((st) => ({ workspaces: st.workspaces.map((w) => ({ ...w, activeTabId, mru: [] })) }));
+  noMru(b);
+  s.closeTab(id, b);
+  expect(ws().activeTabId).toBe(c);
+  noMru(c);
+  s.closeTab(id, c);
+  expect(ws().activeTabId).toBe(a);
+  expect(ws().mru).toEqual([]);
 });
 
 test("closing an inactive tab keeps the active one", async () => {
@@ -821,6 +838,7 @@ test("before its first connect a document workspace has the document capabilitie
     structureEditing: false,
     boards: false,
     diagrams: false,
+    processes: false,
   });
 });
 
@@ -1035,6 +1053,14 @@ test("capability mirrors: metrics boards stay off on every engine until they shi
     expect(sqlCapabilities(dialect).boards, dialect).toBe(false);
   }
   expect(documentCapabilities.boards).toBe(false);
+});
+
+test("capability mirrors: processes off for every kind until the Process List ships", () => {
+  // Mirror of `driver::capabilities` (`capabilities_per_kind` in Rust).
+  for (const dialect of ["postgres", "mySql", "sqlite"] as const) {
+    expect(sqlCapabilities(dialect).processes).toBe(false);
+  }
+  expect(documentCapabilities.processes).toBe(false);
 });
 
 test("openQueryTab asks for the focus of the new tab (#39)", async () => {

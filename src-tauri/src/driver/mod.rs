@@ -6,6 +6,7 @@ pub mod meta;
 pub mod mongo;
 pub mod mysql;
 pub mod postgres;
+pub mod processes;
 pub mod query;
 pub mod sql;
 pub mod sqlite;
@@ -320,6 +321,9 @@ pub struct Capabilities {
     pub boards: bool,
     /// ER diagrams of a schema (`Session::schema_graph`): the SQL drivers.
     pub diagrams: bool,
+    /// The Process List (`processes::*`). Off everywhere until the dialog ships; the
+    /// backend does not read it (it refuses by dialect).
+    pub processes: bool,
 }
 
 /// Structure editing is offered once the task that ships it for a driver turns its arm on
@@ -354,6 +358,7 @@ pub fn capabilities(kind: DriverKind) -> Capabilities {
         structure_editing: structure_editing_ready(kind),
         boards: false,
         diagrams: true,
+        processes: false,
     };
     match kind {
         DriverKind::Postgres => Capabilities {
@@ -379,6 +384,7 @@ pub fn capabilities(kind: DriverKind) -> Capabilities {
             structure_editing: false,
             boards: false,
             diagrams: false,
+            processes: false,
         },
     }
 }
@@ -437,6 +443,7 @@ mod tests {
             structure_editing: false,
             boards: false,
             diagrams: true,
+            processes: false,
         };
         assert_eq!(
             capabilities(DriverKind::Postgres),
@@ -477,6 +484,7 @@ mod tests {
             structure_editing: false,
             boards: false,
             diagrams: false,
+            processes: false,
         };
         assert_eq!(capabilities(DriverKind::MongoDb), only_documents);
         assert!(!structure_editing_ready(DriverKind::MongoDb));
@@ -487,7 +495,8 @@ mod tests {
                 "sqlEditor": true, "gridEditing": true, "routines": true, "ddl": true,
                 "foreignKeys": true, "documents": false, "databaseSwitch": true,
                 "throughput": true, "boards": false, "diagrams": true,
-                "structureEditing": structure_editing_ready(DriverKind::Postgres)
+                "structureEditing": structure_editing_ready(DriverKind::Postgres),
+                "processes": false
             })
         );
     }

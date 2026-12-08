@@ -21,6 +21,10 @@ import type {
   FilterCombine,
   FilterOp,
   PageRequest,
+  KillAction,
+  KillOutcome,
+  ProcessInfo,
+  ProcessList,
   ResultSet,
   RowChange,
   SavedQuery,
@@ -78,7 +82,8 @@ test("WorkspaceInfo, RowCount and ConnectionConfig fixtures", () => {
   const info: WorkspaceInfo = JSON.parse(
     '{"workspaceId":"w","connectionId":"c","dialect":"sqlite","serverVersion":"3","database":null,' +
       '"capabilities":{"sqlEditor":true,"gridEditing":true,"routines":true,"ddl":true,"foreignKeys":true,' +
-      '"documents":false,"databaseSwitch":false,"throughput":false,"structureEditing":false,"boards":false,"diagrams":false}}',
+      '"documents":false,"databaseSwitch":false,"throughput":false,"structureEditing":false,"boards":false,"diagrams":false,' +
+      '"processes":false}}',
   );
   expect(info.dialect).toBe("sqlite");
   const caps: Capabilities = info.capabilities;
@@ -95,6 +100,7 @@ test("WorkspaceInfo, RowCount and ConnectionConfig fixtures", () => {
     boards: false,
     // What a workspace reports without TABLEMAX_EXPERIMENTAL=diagrams.
     diagrams: false,
+    processes: false,
   });
   const docs: WorkspaceInfo = { ...info, dialect: null, capabilities: { ...caps, documents: true } };
   expect(docs.dialect).toBeNull();
@@ -485,4 +491,44 @@ test("Metrics boards", () => {
   expect(saved.v.widgets).toHaveLength(2);
   const summary: BoardSummary = JSON.parse('{"id":"7f0c","name":"Magento","widgetCount":2,"updatedAt":1765190000000}');
   expect(summary.widgetCount).toBe(2);
+});
+
+// driver/processes.rs process_types_wire_shape (literal JSON as serialised).
+test("ProcessList, ProcessInfo, KillAction and KillOutcome (Process List)", () => {
+  const list: ProcessList = JSON.parse(
+    '{"processes":[{"id":1234,"user":"app","host":"10.0.0.5:51234","database":"shop",' +
+      '"application":"TableMax","state":"active","wait":"Lock: relation","seconds":12,' +
+      '"transactionSeconds":30,"query":"select pg_sleep(30)","idle":false,"background":false}],' +
+      '"truncated":true}',
+  );
+  expect(list.truncated).toBe(true);
+  expect(list.processes[0].transactionSeconds).toBe(30);
+  const bare: ProcessInfo = JSON.parse(
+    '{"id":7,"user":null,"host":null,"database":null,"application":null,"state":null,' +
+      '"wait":null,"seconds":null,"transactionSeconds":null,"query":null,"idle":true,"background":true}',
+  );
+  const keys: (keyof ProcessInfo)[] = [
+    "id",
+    "user",
+    "host",
+    "database",
+    "application",
+    "state",
+    "wait",
+    "seconds",
+    "transactionSeconds",
+    "query",
+    "idle",
+    "background",
+  ];
+  expect(Object.keys(bare)).toEqual(keys);
+  expect(bare.query).toBeNull();
+  const actions: KillAction[] = JSON.parse('["query","connection"]');
+  expect(actions).toEqual(["query", "connection"]);
+  const outcome: KillOutcome = JSON.parse(
+    '{"id":1234,"sql":"KILL QUERY 1234","error":"no such process (it may have ended)"}',
+  );
+  expect(Object.keys(outcome)).toEqual(["id", "sql", "error"]);
+  const sent: KillOutcome = { id: 5, sql: "SELECT pg_cancel_backend(5)", error: null };
+  expect(sent.error).toBeNull();
 });
