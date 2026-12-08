@@ -418,9 +418,15 @@ mod tests {
     fn a_name_too_long_for_the_file_system_is_invalid() {
         // ENAMETOOLONG: an eCryptfs home caps names at 143 bytes, below our own cap.
         let e = fs_err(std::io::Error::from(std::io::ErrorKind::InvalidFilename));
-        assert_eq!((e.kind, e.message.as_str()), (ErrorKind::Invalid, "invalid query name"));
+        assert_eq!(
+            (e.kind, e.message.as_str()),
+            (ErrorKind::Invalid, "invalid query name")
+        );
         #[cfg(target_os = "linux")]
-        assert_eq!(fs_err(std::io::Error::from_raw_os_error(36)).kind, ErrorKind::Invalid);
+        assert_eq!(
+            fs_err(std::io::Error::from_raw_os_error(36)).kind,
+            ErrorKind::Invalid
+        );
         let e = fs_err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
         assert_eq!(e.kind, ErrorKind::Io);
     }

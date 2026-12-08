@@ -380,7 +380,11 @@ mod tests {
         w.fire_fallback(0);
         assert_eq!(w.counts(), (1, 1));
         confirm_close(&w);
-        assert_eq!(w.counts(), (1, 1), "a late confirmation closes nothing more");
+        assert_eq!(
+            w.counts(),
+            (1, 1),
+            "a late confirmation closes nothing more"
+        );
     }
 
     #[test]

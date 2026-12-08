@@ -380,14 +380,20 @@ fn parked_queries_are_recovered_at_startup() {
 
     let problems = saved_queries::recover_parked(&base, |id| Ok(id != "gone"));
     assert!(problems.is_empty(), "{problems:?}");
-    assert_eq!(saved_queries::read(&base, "kept", "q").unwrap(), "select 'kept'");
+    assert_eq!(
+        saved_queries::read(&base, "kept", "q").unwrap(),
+        "select 'kept'"
+    );
     let busy: Vec<String> = saved_queries::list(&base, "busy")
         .unwrap()
         .into_iter()
         .map(|q| q.name)
         .collect();
     assert_eq!(busy, ["q", "q (recovered)"]);
-    assert_eq!(saved_queries::read(&base, "busy", "q").unwrap(), "select 'new'");
+    assert_eq!(
+        saved_queries::read(&base, "busy", "q").unwrap(),
+        "select 'new'"
+    );
     assert_eq!(
         saved_queries::read(&base, "busy", "q (recovered)").unwrap(),
         "select 'busy'"
@@ -397,7 +403,11 @@ fn parked_queries_are_recovered_at_startup() {
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
     left.sort();
-    assert_eq!(left, ["busy", "kept"], "the deleted connection's folder is gone");
+    assert_eq!(
+        left,
+        ["busy", "kept"],
+        "the deleted connection's folder is gone"
+    );
 
     // When the store cannot tell, the folder stays where it is, for the next start.
     saved_queries::write(&base, "unsure", "q", "select 1").unwrap();

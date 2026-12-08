@@ -2883,7 +2883,11 @@ mod tests {
             _ = &mut waiting => unreachable!("waits for the other fetch"),
             () = std::future::ready(()) => {}
         }
-        assert_eq!(calls.load(Ordering::SeqCst), 3, "the dropped fetch had started");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            3,
+            "the dropped fetch had started"
+        );
         assert_eq!(waiting.await.unwrap().schema.as_deref(), Some("x#4"));
     }
 
@@ -3887,9 +3891,13 @@ mod tests {
         let mut c = cfg(DriverKind::Postgres, PasswordMode::None);
         c.id = "c1".into();
         mgr.store.upsert(&c).unwrap();
-        mgr.saved_query_write("c1", "old", "select 1").await.unwrap();
+        mgr.saved_query_write("c1", "old", "select 1")
+            .await
+            .unwrap();
         drop(saved_queries::park_connection_dir(&queries, "c1").unwrap());
-        mgr.saved_query_write("c1", "new", "select 2").await.unwrap();
+        mgr.saved_query_write("c1", "new", "select 2")
+            .await
+            .unwrap();
 
         mgr.delete_connection("c1").await.unwrap_err();
         let names: Vec<String> = mgr
