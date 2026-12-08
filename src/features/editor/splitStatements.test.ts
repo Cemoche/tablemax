@@ -272,3 +272,22 @@ test("a second CREATE without a separator is not presented as a statement of its
   expect(st[0]).toBe("create procedure p() begin end create procedure q() begin select 1");
   expect(st.some((s) => /^create procedure q/i.test(s))).toBe(false);
 });
+
+// #51: `DO expr` is a statement (the Rust tracker and this one took it for a loop's DO and gave up).
+test("a DO statement in a body does not break the body apart", () => {
+  for (const single of [
+    "create procedure p() begin do 1; do sleep(0), release_lock('x'); end",
+    "create procedure p() begin if @a then do 1; else do 2; end if; end",
+    "create procedure p() loop do 1; end loop",
+    "create procedure p() begin while @a do do 1; end while; end",
+    "create procedure p() do 1",
+  ]) {
+    expect(texts(`${single};\ndrop table x;`, "mySql"), single).toEqual([single, "drop table x"]);
+  }
+  // `do begin` is `DO` of a column named begin: no block, the DROP is its own statement.
+  expect(texts("create procedure p() begin do begin; end; drop table x; end", "mySql")).toEqual([
+    "create procedure p() begin do begin; end",
+    "drop table x",
+    "end",
+  ]);
+});

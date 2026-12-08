@@ -774,10 +774,9 @@ const TYPE_MODS: [&str; 7] = [
     "UNSIGNED", "SIGNED", "ZEROFILL", "BINARY", "ASCII", "UNICODE", "BYTE",
 ];
 
-/// Words that are never the first word of a plain statement in a body.
-const CONTROL: [&str; 8] = [
-    "END", "ELSE", "ELSEIF", "WHEN", "UNTIL", "THEN", "DO", "DECLARE",
-];
+/// Words that never start a plain statement of a body. `DO` is not one of them: `DO expr`
+/// is a statement, and the `DO` of a WHILE is read with its condition.
+const CONTROL: [&str; 7] = ["END", "ELSE", "ELSEIF", "WHEN", "UNTIL", "THEN", "DECLARE"];
 
 /// Follows the compound statement the tokens belong to (`CREATE PROCEDURE/FUNCTION/
 /// TRIGGER/EVENT` whose body is a compound statement, MariaDB `BEGIN NOT ATOMIC … END`),
@@ -2993,6 +2992,34 @@ mod tests {
         assert!(refusal(r"select 'a\0b'", DEFAULT, None, false).is_none());
         assert!(guard_refusal("select 1; #\0 delete from t", "").is_some());
         assert!(guard_refusal("select 1; # delete from t", "ANSI_QUOTES").is_none());
+    }
+
+    /// #51: the fuzzer's list of bodies refused for no reason was led by the `DO`
+    /// statement, taken for the `DO` of a loop.
+    #[test]
+    fn a_do_statement_is_a_statement() {
+        for single in [
+            "create procedure p() begin do 1; do sleep(0), release_lock('x'); end",
+            "create procedure p() begin if @a then do 1; else do 2; end if; end;",
+            "create procedure p() loop do 1; end loop",
+            "create procedure p() begin while @a do do 1; end while; end",
+            "create procedure p() begin do begin; select 1; end",
+            "create procedure p() do 1",
+            "begin not atomic do 1; do 2; end",
+        ] {
+            assert!(!has_multiple_statements(single, DEFAULT), "{single}");
+        }
+        for multi in [
+            "create procedure p() do 1; drop table x",
+            "create procedure p() do begin; drop table x; end",
+            "create procedure p() begin do begin; end; drop table x; end",
+            "create procedure p() begin do 1; end; drop table x",
+            // `do` is no label.
+            "create procedure p() begin do: loop select 1; end loop; end; drop table x; end loop",
+            "create event e on schedule every 1 day do do begin; drop table x; end",
+        ] {
+            assert!(has_multiple_statements(multi, DEFAULT), "{multi}");
+        }
     }
 
     /// #51: a keyword standing for a name before the kind of object (`DEFINER = event`)

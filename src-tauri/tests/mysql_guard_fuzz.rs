@@ -1076,6 +1076,13 @@ impl Server {
 // The run
 // ---------------------------------------------------------------------------------------
 
+/// A line of the run's report, written straight to stderr: the test harness does not
+/// capture it, so the counts show in the log of a run that passes too.
+fn report(line: &str) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr(), "{line}");
+}
+
 #[derive(Default)]
 struct Stats {
     generated: u64,
@@ -1168,14 +1175,14 @@ async fn fuzz(url: String, mode: &'static str, seed: u64, iters: u64, functional
             break;
         }
     }
-    println!(
+    report(&format!(
         "{}: {} generated, {} accepted and sent, {} of them ran, {} divergences",
         server.name,
         stats.generated,
         stats.sent,
         stats.ran,
         stats.divergences.len()
-    );
+    ));
     server.close().await;
     stats
 }
@@ -1229,11 +1236,11 @@ async fn fuzz_every_server(seed: u64, iters: u64, functional: bool) -> BTreeSet<
     if functional {
         let mut shortest: Vec<&String> = over_refused.iter().collect();
         shortest.sort_by_key(|s| s.len());
-        println!(
+        report(&format!(
             "{over_refused_total} bodies refused although a server runs them as one statement; the shortest:"
-        );
-        for sql in shortest.iter().take(60) {
-            println!("  {sql:?}");
+        ));
+        for sql in shortest.iter().take(80) {
+            report(&format!("  {sql:?}"));
         }
     }
     divergences
@@ -1388,8 +1395,9 @@ async fn the_corpus_holds_on_every_server() {
 
 /// Texts the guard refuses although a server runs them as one statement: what failing
 /// closed costs, written down (#51). When the guard learns one of these shapes, the
-/// fuzzer has to learn it first; then the line moves out of this list.
-const KNOWN_REFUSALS: [&str; 12] = [
+/// fuzzer has to learn it first; then the line moves out of this list. (A label named
+/// `begin`, once on this list, is refused by both servers too.)
+const KNOWN_REFUSALS: [&str; 11] = [
     // MariaDB `FOR` loops.
     "CREATE PROCEDURE fz_p() BEGIN FOR i IN 1..3 DO SELECT i; END FOR; END",
     // `end` as a column name in a condition (it is not a reserved word).
@@ -1397,8 +1405,6 @@ const KNOWN_REFUSALS: [&str; 12] = [
     "CREATE PROCEDURE fz_p() BEGIN WHILE (SELECT end FROM fz_t LIMIT 1) < 0 DO SELECT 1; END WHILE; END",
     // A parenthesized query as a statement of a body.
     "CREATE PROCEDURE fz_p() BEGIN (SELECT 1); SELECT 2; END",
-    // A label named `begin`.
-    "CREATE PROCEDURE fz_p() BEGIN begin: LOOP LEAVE begin; END LOOP begin; SELECT 2; END",
     // An executable comment anywhere in a compound statement.
     "CREATE PROCEDURE fz_p() BEGIN SELECT 1 /*!50000 + 1 */; SELECT 2; END",
     // An executable comment holding a comment, or a quote it does not close.
@@ -1439,23 +1445,16 @@ async fn known_refusals_are_one_statement_for_a_server() {
     }
 }
 
-/// EXPLORATION ONLY (removed before the PR): a long run in CI, always shown.
+/// EXPLORATION ONLY (removed before the PR): a long run in CI.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn explore() {
-    let all = fuzz_every_server(52, 250_000, true).await;
-    let mut sorted: Vec<&String> = all.iter().collect();
-    sorted.sort_by_key(|s| s.len());
-    println!("EXPLORE: {} divergences", all.len());
-    for d in sorted.iter().take(200) {
-        println!("X {d}");
-    }
-    panic!("exploration output above");
+    fuzz_all(53, 250_000, true).await;
 }
 
 /// Fixed seed, fixed counts: the same texts on every run.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn guard_matches_the_servers_on_a_fixed_seed() {
-    fuzz_all(0x5EED_0051, 4_000, false).await;
+    fuzz_all(0x5EED_0051, 20_000, false).await;
 }
 
 /// The long run (see the module docs).

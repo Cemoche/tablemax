@@ -94,7 +94,8 @@ const PLAIN_CREATE = new Set([
   "RESOURCE",
 ]);
 const TYPE_MODS = ["UNSIGNED", "SIGNED", "ZEROFILL", "BINARY", "ASCII", "UNICODE", "BYTE"];
-const CONTROL = ["END", "ELSE", "ELSEIF", "WHEN", "UNTIL", "THEN", "DO", "DECLARE"];
+/** Words that never start a plain statement of a body (`DO` does: the `DO expr` statement). */
+const CONTROL = ["END", "ELSE", "ELSEIF", "WHEN", "UNTIL", "THEN", "DECLARE"];
 /** Statements a SQLite trigger body may start with. */
 const SQLITE_TRIGGER_STMT = ["INSERT", "UPDATE", "DELETE", "REPLACE", "SELECT", "WITH"];
 
