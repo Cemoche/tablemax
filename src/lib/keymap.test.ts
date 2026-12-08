@@ -324,11 +324,12 @@ test("effectiveShortcut takes a valid override and falls back on unknown or inva
 test("single_alternate_entry: an entry lists the action's combinations, main one first, separated by spaces (#156)", () => {
   expect(keymapEntrySpecs("Mod+K")).toEqual(["Mod+K"]);
   expect(keymapEntrySpecs("Ctrl+Tab Mod+J Mod+PageDown")).toEqual(["Ctrl+Tab", "Mod+J", "Mod+PageDown"]);
-  for (const bad of ["", " ", "Mod+K ", " Mod+K", "Mod+K  Mod+J", "Mod+K Mod-J", "Mod+K,Mod+J", 42, null]) {
+  for (const bad of ["", " ", "Mod+K ", " Mod+K", "Mod+K  Mod+J", "Mod+K Mod-J", "Mod+K,Mod+J", "Mod+J Mod+J", "Mod+Shift+J Shift+Mod+J", 42, null]) {
     expect(keymapEntrySpecs(bad), JSON.stringify(bad)).toBeNull();
   }
-  expect(keymapEntrySpecs(Array(KEYMAP_COMBOS_MAX).fill("F5").join(" "))).toHaveLength(KEYMAP_COMBOS_MAX);
-  expect(keymapEntrySpecs(Array(KEYMAP_COMBOS_MAX + 1).fill("F5").join(" "))).toBeNull();
+  const fkeys = (n: number) => Array.from({ length: n }, (_, i) => `F${i + 1}`).join(" ");
+  expect(keymapEntrySpecs(fkeys(KEYMAP_COMBOS_MAX))).toHaveLength(KEYMAP_COMBOS_MAX);
+  expect(keymapEntrySpecs(fkeys(KEYMAP_COMBOS_MAX + 1))).toBeNull();
   // Every action's defaults fit in one entry.
   for (const a of KEYMAP_ACTIONS) {
     for (const mac of [false, true]) {

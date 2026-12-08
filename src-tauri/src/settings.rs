@@ -182,10 +182,25 @@ pub const KEYMAP_COMBOS_MAX: usize = 4;
 
 /// A keymap entry lists the action's combinations, main one first (#156): one spec, or
 /// several separated by single spaces (no spec contains one), each valid
-/// (`is_valid_shortcut`), at most `KEYMAP_COMBOS_MAX`. Mirrors `keymapEntrySpecs` in
-/// src/lib/keymapRegistry.ts.
+/// (`is_valid_shortcut`), no two the same (modifiers in any order), at most
+/// `KEYMAP_COMBOS_MAX`. Mirrors `keymapEntrySpecs` in src/lib/keymapRegistry.ts.
 pub fn is_valid_keymap_entry(entry: &str) -> bool {
-    entry.split(' ').count() <= KEYMAP_COMBOS_MAX && entry.split(' ').all(is_valid_shortcut)
+    let specs: Vec<&str> = entry.split(' ').collect();
+    if specs.len() > KEYMAP_COMBOS_MAX || !specs.iter().all(|s| is_valid_shortcut(s)) {
+        return false;
+    }
+    // Modifiers in a fixed order, so `Mod+Shift+J` and `Shift+Mod+J` are one combination.
+    let sorted: std::collections::BTreeSet<String> = specs
+        .iter()
+        .map(|s| {
+            let mut parts: Vec<&str> = s.split('+').collect();
+            let key = parts.pop().unwrap_or_default();
+            parts.sort_unstable();
+            parts.push(key);
+            parts.join("+")
+        })
+        .collect();
+    sorted.len() == specs.len()
 }
 
 /// The entries of `keymap` with a known action id and a valid entry, at most `max` of them.
@@ -738,6 +753,8 @@ mod tests {
             "Mod+K,Mod+J",
             "Mod+K\tMod+J",
             "F1 F2 F3 F4 F5",
+            "Mod+J Mod+J",
+            "Mod+Shift+J Shift+Mod+J",
         ] {
             assert!(!is_valid_keymap_entry(bad), "should reject {bad:?}");
         }

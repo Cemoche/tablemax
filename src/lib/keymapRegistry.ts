@@ -260,16 +260,24 @@ export function isValidShortcut(spec: string): boolean {
  */
 export const KEYMAP_COMBOS_MAX = 4;
 
+/** A valid spec with its modifiers in a fixed order: two specs that only order them differently match. */
+const sortedSpec = (spec: string): string => {
+  const parts = spec.split("+");
+  const key = parts.pop() as string;
+  return [...parts.sort(), key].join("+");
+};
+
 /**
  * The combinations a keymap entry lists, main one first, or null when it is no valid entry
  * (#156; mirrors `is_valid_keymap_entry` in src-tauri/src/settings.rs): one spec, or several
  * separated by single spaces (no spec contains one), each in the grammar
- * (`isValidShortcut`), at most `KEYMAP_COMBOS_MAX`.
+ * (`isValidShortcut`), no two the same (modifiers in any order), at most `KEYMAP_COMBOS_MAX`.
  */
 export function keymapEntrySpecs(entry: unknown): string[] | null {
   if (typeof entry !== "string") return null;
   const specs = entry.split(" ");
-  return specs.length <= KEYMAP_COMBOS_MAX && specs.every(isValidShortcut) ? specs : null;
+  if (specs.length > KEYMAP_COMBOS_MAX || !specs.every(isValidShortcut)) return null;
+  return new Set(specs.map(sortedSpec)).size === specs.length ? specs : null;
 }
 
 /** The default combination of `id` followed by its default alternates. */

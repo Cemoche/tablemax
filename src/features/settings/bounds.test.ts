@@ -59,6 +59,7 @@ test("cleanKeymap keeps an entry listing several combinations, all valid, at mos
       "tab.previous": "Ctrl+Shift+Tab Mod-K",
       "editor.format": "Mod+I  Mod+Shift+F",
       "font.increase": "F1 F2 F3 F4 F5",
+      "font.decrease": "Mod+J Mod+J",
     }),
   ).toEqual({ "tab.next": "Ctrl+Tab Mod+J Mod+PageDown" });
 });
