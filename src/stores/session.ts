@@ -1,7 +1,7 @@
 /**
  * Session restore: the open workspaces and their tabs survive a restart, a table tab with
  * its grid view (page, sort, filters) and foreign key trail (Back and Forward steps), a SQL
- * tab with its Auto LIMIT choice. Column layouts are not part of it.
+ * tab with the row limit picked in its limit menu. Column layouts are not part of it.
  *
  * The snapshot holds no secret, no page of rows, no pending grid change, no SQL session,
  * no transaction and no connection (filter values may hold cell values: following a
@@ -68,10 +68,18 @@ export type SessionTab =
   /**
    * `savedName` (optional, Plan 4 Task 8): the saved query the tab is linked to.
    * `database` (optional, Plan 4 review): the database its SQL session was opened on.
-   * `autoLimit` (optional, #37): its Auto LIMIT checkbox, when toggled by hand.
+   * `autoLimit` (optional, #37): the row limit picked in its limit menu (rows, or null for
+   * No limit); absent, it follows the settings.
    * The SQL text is kept as typed: it is the user's own unsaved document, like a file.
    */
-  | { kind: "query"; title: string; sql: string; savedName?: string; database?: string; autoLimit?: boolean };
+  | {
+      kind: "query";
+      title: string;
+      sql: string;
+      savedName?: string;
+      database?: string;
+      autoLimit?: number | null;
+    };
 
 export interface SessionWorkspace {
   connectionId: string;
@@ -105,8 +113,8 @@ export interface SnapshotSources {
   views?: Record<string, GridView>;
   trails?: Record<string, TrailEntry[]>;
   ahead?: Record<string, TrailEntry[]>;
-  /** Auto LIMIT overrides per tab id (autoLimit). */
-  autoLimit?: Record<string, boolean>;
+  /** Row limits picked per tab id (autoLimit: rows, or null for No limit). */
+  autoLimit?: Record<string, number | null>;
   /** The saved connections: a workspace of one deleted since is left out. */
   connectionIds?: ReadonlySet<string>;
 }
@@ -174,7 +182,7 @@ export function snapshot(
           sql: t.sql,
           ...(t.savedName ? { savedName: t.savedName } : {}),
           ...(t.database ? { database: t.database } : {}),
-          ...(typeof autoLimit === "boolean" ? { autoLimit } : {}),
+          ...(autoLimit !== undefined ? { autoLimit } : {}),
         };
       }),
     })),
@@ -198,6 +206,10 @@ const clampIndex = (v: unknown, len: number): number | null | undefined => {
   if (!Number.isSafeInteger(v)) return undefined;
   return len === 0 ? null : Math.min(Math.max(v as number, 0), len - 1);
 };
+
+/** A picked row limit: rows within the settings' bounds, or null for No limit. */
+const isRowLimit = (v: unknown): v is number | null =>
+  v === null || isInt(v, SETTINGS_BOUNDS.autoLimitValue.min, SETTINGS_BOUNDS.autoLimitValue.max);
 
 /** Tab kinds this version restores; another string kind is skipped. */
 const KNOWN_TAB_KINDS = ["table", "query"];
@@ -295,7 +307,7 @@ function parseTab(v: unknown): SessionTab | null {
       sql: v.sql,
       ...(typeof v.savedName === "string" ? { savedName: v.savedName } : {}),
       ...(typeof v.database === "string" ? { database: v.database } : {}),
-      ...(typeof v.autoLimit === "boolean" ? { autoLimit: v.autoLimit } : {}),
+      ...(isRowLimit(v.autoLimit) ? { autoLimit: v.autoLimit } : {}),
     };
   }
   return null;
@@ -362,7 +374,7 @@ const gridView = (v: SessionGridView): GridView => ({
 /** What restored tabs keep in other stores, by their new tab id. */
 interface RestoredTabState {
   grids: Map<string, { view: GridView; trail: TrailEntry[]; ahead: TrailEntry[] }>;
-  autoLimit: Map<string, boolean>;
+  autoLimit: Map<string, number | null>;
 }
 
 /** Disconnected workspaces for `snap`; connections deleted since are dropped. */

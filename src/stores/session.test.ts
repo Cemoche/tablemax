@@ -495,7 +495,8 @@ const extras = () => ({
   views: { t1: ordersView, t3: { page: 0, sort: null, filters: [], pageSize: 300 } },
   trails: { t1: [{ object: { schema: "public", name: "users" }, view: usersView }] },
   ahead: { t1: [{ object: { schema: "public", name: "order_items" }, view: itemsView }] },
-  autoLimit: { t2: false },
+  // t2: "No limit" picked in its limit menu.
+  autoLimit: { t2: null },
 });
 
 test("a table tab keeps its grid view and foreign key trail, a query tab its Auto LIMIT (optional fields)", () => {
@@ -509,7 +510,7 @@ test("a table tab keeps its grid view and foreign key trail, a query tab its Aut
       trail: [{ object: { schema: "public", name: "users" }, view: usersView }],
       ahead: [{ object: { schema: "public", name: "order_items" }, view: itemsView }],
     },
-    { kind: "query", title: "Query 3", sql: "select 1", autoLimit: false },
+    { kind: "query", title: "Query 3", sql: "select 1", autoLimit: null },
     // Only the page size the grid latched: the default view, nothing stored.
     { kind: "table", object: { schema: "public", name: "items" }, preview: true },
   ]);
@@ -544,7 +545,7 @@ test("restore puts the grid view, trail and Auto LIMIT back on the new tab ids",
   expect(useGridViews.getState().getTrail(t1.id)).toEqual([{ object: { schema: "public", name: "users" }, view: usersView }]);
   expect(useGridViews.getState().getAhead(t1.id)).toEqual([{ object: { schema: "public", name: "order_items" }, view: itemsView }]);
   expect(useGridViews.getState().views).not.toHaveProperty(t3.id);
-  expect(useAutoLimit.getState().override).toEqual({ [t2.id]: false });
+  expect(useAutoLimit.getState().override).toEqual({ [t2.id]: null });
   // Restoring a view is no user change: the preview tab stays a preview, nothing is written.
   expect(t3).toMatchObject({ kind: "table", preview: true });
   await vi.advanceTimersByTimeAsync(3000);
@@ -593,12 +594,13 @@ test("a grid view, trail or Auto LIMIT this version cannot read drops only that 
   badAhead.workspaces[0].tabs[0].ahead = [{ object: orders(), view: null }];
   expect(parseSnapshot(JSON.stringify(badAhead))?.workspaces[0].tabs[0]).not.toHaveProperty("ahead");
   const badLimit = JSON.parse(JSON.stringify(s));
-  badLimit.workspaces[0].tabs[1].autoLimit = "yes";
-  expect(parseSnapshot(JSON.stringify(badLimit))?.workspaces[0].tabs[1]).toEqual({
-    kind: "query",
-    title: "Query 3",
-    sql: "select 1",
-  });
+  const noLimit = { kind: "query", title: "Query 3", sql: "select 1" };
+  for (const bad of [true, "yes", 0, 1.5, 2_000_000]) {
+    badLimit.workspaces[0].tabs[1].autoLimit = bad;
+    expect(parseSnapshot(JSON.stringify(badLimit))?.workspaces[0].tabs[1], String(bad)).toEqual(noLimit);
+  }
+  badLimit.workspaces[0].tabs[1].autoLimit = 500;
+  expect(parseSnapshot(JSON.stringify(badLimit))?.workspaces[0].tabs[1]).toEqual({ ...noLimit, autoLimit: 500 });
   // "and" is the default: read, not stored.
   const and = JSON.parse(JSON.stringify(s));
   and.workspaces[0].tabs[0].trail[0].view.combine = "and";
@@ -623,10 +625,10 @@ test("autosave follows grid view and Auto LIMIT changes, not column layouts", as
   await vi.advanceTimersByTimeAsync(1000);
   expect(ipc.sessionSave).toHaveBeenCalledTimes(2);
   expect(savedJson(1).workspaces[0].tabs[0].view.filters).toEqual([{ column: "id", op: "gt", values: ["5"] }]);
-  useAutoLimit.getState().setAutoLimit("t2", true);
+  useAutoLimit.getState().setAutoLimit("t2", 500);
   await vi.advanceTimersByTimeAsync(1000);
   expect(ipc.sessionSave).toHaveBeenCalledTimes(3);
-  expect(savedJson(2).workspaces[0].tabs[1].autoLimit).toBe(true);
+  expect(savedJson(2).workspaces[0].tabs[1].autoLimit).toBe(500);
   useGridViews.getState().setLayout("c1/app/public/orders", { widths: { id: 80 } });
   await vi.advanceTimersByTimeAsync(3000);
   expect(ipc.sessionSave).toHaveBeenCalledTimes(3);
