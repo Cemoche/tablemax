@@ -1595,6 +1595,7 @@ test("cell_menu_items: Quick Look, Set value, copies, quick filters and the row 
     strings.grid.menu.quickLook,
     strings.grid.menu.setNull,
     strings.grid.menu.setEmpty,
+    strings.grid.menu.setDefault,
     strings.grid.menu.copyRows,
     strings.grid.copyAs.tsv,
     strings.grid.copyAs.csv,
@@ -1641,6 +1642,24 @@ test("Set value and Delete act on every selected row, through the pending change
   act(() => grid!.editing!.onContextMenu(2, null, 5, 5, { rows: [1, 2], cols: [0, 1, 2, 3, 4, 5] }));
   await userEvent.click(screen.getByRole("menuitem", { name: strings.grid.menu.restoreRows(2) }));
   expect(pending().toChanges("t1").filter((c) => c.kind === "delete")).toEqual([]);
+});
+
+test("Set value DEFAULT on a loaded row: an UPDATE to the column's default, shown as DEFAULT", async () => {
+  vi.mocked(ipc.tablePage).mockResolvedValue(lines(2));
+  vi.mocked(ipc.tableCount).mockResolvedValue({ t: "exact", v: 2 });
+  render(<TableDataTab workspaceId="w1" tabId="t1" object={obj} dialect="postgres" />);
+  await waitFor(() => expect(grid?.editing?.model.cell(1, 3).editable).toBe(true));
+  act(() => grid!.editing!.onContextMenu(1, 3, 5, 5, { rows: [0, 1], cols: [3] }));
+  await userEvent.click(screen.getByRole("menuitem", { name: strings.grid.menu.setDefault }));
+  expect(pending().toChanges("t1")).toEqual([
+    { kind: "update", key: key(0), set: [["note", { t: "default" }]] },
+    { kind: "update", key: key(1), set: [["note", { t: "default" }]] },
+  ]);
+  expect(grid!.editing!.model.cell(1, 3)).toMatchObject({ value: "default", edited: true });
+  // Revert gives the loaded value back.
+  act(() => grid!.editing!.onContextMenu(1, 3, 5, 5));
+  await userEvent.click(screen.getByRole("menuitem", { name: strings.grid.menu.revertCell }));
+  expect(pending().toChanges("t1")).toEqual([{ kind: "update", key: key(0), set: [["note", { t: "default" }]] }]);
 });
 
 test("grid keys: Delete and Ctrl+D act on the selected rows; Ctrl+Shift+C copies the selected cells", async () => {
