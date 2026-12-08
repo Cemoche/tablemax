@@ -119,6 +119,65 @@ pub fn classify(dialect: Dialect, sql: &str) -> StatementClass {
 /// as code or as a comment: 2^n readings); with more it is a `Write`.
 const MAX_EXEC_COMMENTS: u32 = 4;
 
+/// Whether `text` is one SQL expression that cannot reach past the place it is written
+/// into (a column type or default inside a DDL statement: `ddl::fragment`), under every
+/// reading of the lexer that [`classify`] uses (server settings that change how strings
+/// end, MySQL executable comments): no NUL character; every string, quoted identifier and
+/// dollar-quoted string closed; parentheses balanced; no `;`; no comment of any kind (`--`,
+/// `/* */`, MySQL `#`, executable comments `/*! */` / `/*M! */` and optimizer hints); no `,`
+/// outside parentheses; something to read. `Err` is the reason, from the server's default
+/// reading when it fails there, else a hint about backslashes (the only thing the other
+/// readings change once comments are refused). Fails closed, like [`classify`]: a dialect
+/// with no reading (SQL Server for now) has no expression.
+pub(crate) fn single_expression(dialect: Dialect, text: &str) -> Result<(), &'static str> {
+    let readings = lexings(dialect);
+    if readings.is_empty() {
+        return Err("cannot be read in this SQL dialect yet");
+    }
+    if text.contains('\0') {
+        return Err("contains a NUL character");
+    }
+    let chars: Vec<char> = text.chars().collect();
+    for (n, &lexing) in readings.iter().enumerate() {
+        if let Err(reason) = one_expression(&chars, lexing) {
+            return Err(if n == 0 {
+                reason
+            } else {
+                "a backslash in quotes reads differently under another server setting \
+                 (write a quote as '')"
+            });
+        }
+    }
+    Ok(())
+}
+
+/// [`single_expression`] under one reading.
+fn one_expression(chars: &[char], lexing: Lexing) -> Result<(), &'static str> {
+    const UNBALANCED: &str = "unbalanced parentheses";
+    let mut comment = false;
+    let toks = lex(chars, lexing, &mut comment);
+    if comment {
+        return Err("comments are not allowed");
+    }
+    let toks = toks.ok_or("unterminated quote")?;
+    if toks.is_empty() {
+        return Err("empty");
+    }
+    let mut depth = 0usize;
+    for t in &toks {
+        match t {
+            Tok::Semi => return Err("a ';' would end the statement"),
+            Tok::Open => depth += 1,
+            Tok::Close => depth = depth.checked_sub(1).ok_or(UNBALANCED)?,
+            Tok::Punct(',') if depth == 0 => {
+                return Err("more than one expression (a ',' outside parentheses)");
+            }
+            _ => {}
+        }
+    }
+    if depth == 0 { Ok(()) } else { Err(UNBALANCED) }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 enum Tok {
     /// An unquoted word (keyword or identifier), uppercased.
@@ -249,6 +308,13 @@ fn find(chars: &[char], from: usize, s: &[char]) -> Option<usize> {
 /// The statement's significant tokens (comments dropped), or `None` when it cannot be
 /// read to its end.
 fn tokens(chars: &[char], lx: Lexing) -> Option<Vec<Tok>> {
+    lex(chars, lx, &mut false)
+}
+
+/// [`tokens`], also setting `saw_comment` as soon as a comment starts (executable comments
+/// included, whether read as code or as a comment), even when the text cannot be read to
+/// its end.
+fn lex(chars: &[char], lx: Lexing, saw_comment: &mut bool) -> Option<Vec<Tok>> {
     let mysql = lx.dialect == Dialect::MySql;
     let pg = lx.dialect == Dialect::Postgres;
     let n = chars.len();
@@ -273,11 +339,13 @@ fn tokens(chars: &[char], lx: Lexing) -> Option<Vec<Tok>> {
                     .is_none_or(|&c| is_space(c) || c.is_ascii_control())))
             || (c == '#' && mysql)
         {
+            *saw_comment = true;
             // To the end of the line: `\n`, and for PostgreSQL `\r` too.
             while i < n && chars[i] != '\n' && !(pg && chars[i] == '\r') {
                 i += 1;
             }
         } else if c == '/' && next == Some('*') {
+            *saw_comment = true;
             let exec = mysql && (starts_with(chars, i, "/*!") || starts_with(chars, i, "/*M!"));
             let as_code = exec && (lx.exec_code >> exec_seen) & 1 == 1;
             if exec {
@@ -1574,6 +1642,120 @@ mod tests {
         // Just a comment outside MySQL; in MySQL also read as a comment (a server below
         // the version runs nothing), so not a recognised read either.
         check(&ALL, &["/*!50000 select 1 */", "/*!select 1*/"], Write);
+    }
+
+    #[test]
+    fn single_expression_reads_every_lexing() {
+        // One expression under every reading of every dialect.
+        for d in ALL {
+            for text in [
+                "0",
+                "now()",
+                "'it''s'",
+                "numeric(12, 2)",
+                "(1 + (2 * 3))",
+                "enum('a', 'b;c', '-- x', '/* y */')",
+            ] {
+                assert_eq!(single_expression(d, text), Ok(()), "{d:?}: {text:?}");
+            }
+        }
+        // One expression when a backslash is a plain character (MySQL NO_BACKSLASH_ESCAPES,
+        // PostgreSQL standard_conforming_strings on) and not when it escapes (the MySQL
+        // default), or the other way round: refused either way.
+        let backslash = "a backslash in quotes reads differently under another server \
+                         setting (write a quote as '')";
+        for (d, text, why) in [
+            // Unterminated under the default reading.
+            (Dialect::MySql, r"'a\'", "unterminated quote"),
+            // One string by default; a string, a word and an open quote without escapes.
+            (Dialect::MySql, r"'a\'b'", backslash),
+            // One string by default; a second statement without escapes.
+            (Dialect::MySql, r"'a\'; drop table t; -- '", backslash),
+            // One string by default; a top-level comma without escapes or with ANSI_QUOTES.
+            (Dialect::MySql, r#""a\" , 1 ""#, backslash),
+            // One string by default; unterminated with standard_conforming_strings off.
+            (Dialect::Postgres, r"'a\'", backslash),
+            (Dialect::Postgres, r"'a\' || 1 || '", "unterminated quote"),
+        ] {
+            assert_eq!(single_expression(d, text), Err(why), "{d:?}: {text:?}");
+        }
+        // SQLite has a single reading: a backslash is a plain character.
+        assert_eq!(single_expression(Dialect::Sqlite, r"'a\'"), Ok(()));
+        // An escape string reads the same under both PostgreSQL settings.
+        assert_eq!(single_expression(Dialect::Postgres, r"E'a\'b'"), Ok(()));
+    }
+
+    #[test]
+    fn single_expression_names_the_reason() {
+        let cases: &[(&[Dialect], &str, &str)] = &[
+            (&ALL, "", "empty"),
+            (&ALL, " \n\t", "empty"),
+            (&ALL, "\0", "contains a NUL character"),
+            (&ALL, "'a\0'", "contains a NUL character"),
+            (&ALL, "'abc", "unterminated quote"),
+            (&ALL, "\"abc", "unterminated quote"),
+            (
+                &[Dialect::MySql, Dialect::Sqlite],
+                "`abc",
+                "unterminated quote",
+            ),
+            (&[Dialect::Sqlite], "[abc", "unterminated quote"),
+            (&[Dialect::Postgres], "$$abc", "unterminated quote"),
+            (&ALL, "(1", "unbalanced parentheses"),
+            (&ALL, "1)", "unbalanced parentheses"),
+            (&ALL, "(1))(", "unbalanced parentheses"),
+            (&ALL, "int; drop table t", "a ';' would end the statement"),
+            (&ALL, "0;", "a ';' would end the statement"),
+            (&ALL, "0 -- x", "comments are not allowed"),
+            (&ALL, "0 /* x */", "comments are not allowed"),
+            (&ALL, "0 /* unterminated", "comments are not allowed"),
+            (&ALL, "/*! 1; drop table t */", "comments are not allowed"),
+            (&[Dialect::MySql], "0 # x", "comments are not allowed"),
+            (
+                &[Dialect::MySql],
+                "0 /*+ hint */",
+                "comments are not allowed",
+            ),
+            (
+                &[Dialect::MySql],
+                "/*M!100100 0 */",
+                "comments are not allowed",
+            ),
+            (&[Dialect::MySql], "0 --", "comments are not allowed"),
+            (
+                &[Dialect::Postgres],
+                "0 /* a /* b */ c */",
+                "comments are not allowed",
+            ),
+            (
+                &ALL,
+                "1, 2",
+                "more than one expression (a ',' outside parentheses)",
+            ),
+            (
+                &ALL,
+                "int, drop column a",
+                "more than one expression (a ',' outside parentheses)",
+            ),
+        ];
+        for (dialects, text, why) in cases {
+            for &d in *dialects {
+                assert_eq!(single_expression(d, text), Err(*why), "{d:?}: {text:?}");
+            }
+        }
+        // No T-SQL reading yet: nothing is an expression there.
+        for text in ["0", "int", "'a'"] {
+            assert_eq!(
+                single_expression(Dialect::SqlServer, text),
+                Err("cannot be read in this SQL dialect yet"),
+                "{text:?}"
+            );
+        }
+        // Not comments: MySQL `--` needs a space after it; `#` is an operator elsewhere.
+        assert_eq!(single_expression(Dialect::MySql, "0 --1"), Ok(()));
+        assert_eq!(single_expression(Dialect::Postgres, "1 # 2"), Ok(()));
+        // Commas inside parentheses and quotes are fine.
+        assert_eq!(single_expression(Dialect::Postgres, "f(1, (2, 3))"), Ok(()));
     }
 
     #[test]
