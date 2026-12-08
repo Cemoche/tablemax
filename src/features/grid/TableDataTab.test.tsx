@@ -1040,6 +1040,27 @@ test("Alt+2 shows the structure and Alt+1 the data, not while typing or with a m
   expect(selected(v.structure)).toBe("true");
 });
 
+test("Alt+1 from another view puts the focus back in the grid; a click on the Data tab keeps it there", async () => {
+  const user = userEvent.setup();
+  vi.mocked(ipc.tablePage).mockResolvedValue(lines(2));
+  vi.mocked(ipc.tableCount).mockResolvedValue({ t: "exact", v: 2 });
+  render(<TableDataTab workspaceId="w1" tabId="t1" object={obj} dialect="postgres" />);
+  await screen.findByTestId("grid");
+  const asked = grid!.focusRequest ?? 0;
+  await user.keyboard("{Alt>}2{/Alt}");
+  const structure = await screen.findByTestId("structure");
+  structure.tabIndex = -1;
+  structure.focus();
+  await user.keyboard("{Alt>}1{/Alt}");
+  expect(screen.getByRole("tab", { name: strings.grid.view.data })).toHaveAttribute("aria-selected", "true");
+  expect(grid!.focusRequest).toBe(asked + 1);
+  // The view switch clicked: the focus stays on its Data tab.
+  await user.click(screen.getByRole("tab", { name: strings.grid.view.structure }));
+  await user.click(screen.getByRole("tab", { name: strings.grid.view.data }));
+  expect(screen.getByRole("tab", { name: strings.grid.view.data })).toHaveFocus();
+  expect(grid!.focusRequest).toBe(asked + 1);
+});
+
 test("index_view_key: Alt+3 shows the indexes as their own view, from the table info already cached", async () => {
   const user = userEvent.setup();
   vi.mocked(ipc.tableInfo).mockResolvedValue(

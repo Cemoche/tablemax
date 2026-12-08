@@ -213,6 +213,16 @@ function TableDataView({
   const [quickLook, setQuickLook] = useState<{ row: number; col: number } | null>(null);
   /** Bumped to put the focus back in the grid (Escape in the row details). */
   const [gridFocus, setGridFocus] = useState(0);
+  // Back to the rows from another view (Alt+1): a focus left in the view just hidden, or
+  // lost to the page, goes to the grid. A click on the Data tab keeps it on the tab.
+  const wasActive = useRef(active);
+  useEffect(() => {
+    const back = active && !wasActive.current;
+    wasActive.current = active;
+    if (!back) return;
+    const at = document.activeElement;
+    if (!at || at === document.body || at.closest("[hidden]")) setGridFocus((n) => n + 1);
+  }, [active]);
   /** Rows selected in the grid: the bottom bar's centre says "1 of 415 rows selected". */
   const [selectedRows, setSelectedRows] = useState(0);
   const [filterStart, setFilterStart] = useState<{ column: string; seq: number } | null>(null);
