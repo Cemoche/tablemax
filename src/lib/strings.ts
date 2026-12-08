@@ -299,6 +299,8 @@ export const strings = {
     // Plan 4 review fixes: a query tab keeps the database of its session.
     tabDatabase: (database: string) => `Runs on database ${database}`,
     dismissNotice: "Dismiss",
+    /** #44: the filter mark beside a filtered table tab's title (its tooltip and name). */
+    tabFiltered: (summary: string) => `Filtered: ${summary}`,
     // Task 4: capsule tab bar.
     back: "Back",
     forward: "Forward",
@@ -579,6 +581,16 @@ export const strings = {
     /** Drawn at the right of a foreign key cell that links to a row (Mod+click opens it). */
     fkIndicator: "↗",
     fkLinkButton: (table: string) => `→ ${table}`,
+    /** #44: a key whose referenced row cannot be opened; its menu entry (disabled) says why. */
+    openReferencedBlocked: (why: string) => `Open referenced row: ${why}`,
+    openReferencedInBlocked: (table: string, why: string) => `Open referenced row in ${table}: ${why}`,
+    fkBlocked: {
+      binary: "a binary key cannot be matched",
+      json: "a json key cannot be compared",
+      truncated: "the key is too long to match",
+    },
+    /** #44: above the copy entries when the rows copied hold pending changes. */
+    copyIncludesPending: "Copies include pending changes",
     /** Accessible names of the "Copy rows as" entries. */
     copyAs: {
       tsv: "Copy rows as TSV",
@@ -1208,6 +1220,23 @@ export const strings = {
     reconnect: "Reconnect",
     disconnect: "Disconnect",
   },
+  /** ER diagrams (plan 2026-12-08-tablemax-er-diagrams-01): each task fills its own block. */
+  diagram: {
+    // Task 7
+    scene: {},
+    // Task 8
+    tab: {},
+    // Task 9
+    canvas: {},
+    // Task 10
+    layout: {},
+    // Task 11
+    panel: {},
+    // Task 12
+    keyboard: {},
+    // Task 14
+    export: {},
+  },
   /** The SVG charts of metrics board widgets (features/boards/charts). */
   charts: {
     /** A bar chart's summary, its accessible name after the widget title. */
@@ -1228,6 +1257,44 @@ export const strings = {
     /** Time axis labels: a day ("Dec 9"), a month ("Jan 2027"). */
     dayLabel: (month: string, day: number) => `${month} ${day}`,
     monthLabel: (month: string, year: number) => `${month} ${year}`,
+  },
+  widgets: {
+    /** A widget whose query has not answered yet. */
+    noData: "No data yet",
+    noRows: "No rows",
+    /** The statement ran but gave no result set (nothing a widget can show). */
+    noResultSet: "The query returned no result set.",
+    /** A value widget whose value column is not in the result. */
+    noValue: "No value to show",
+    /** A chart without a single number to draw. */
+    noNumbers: "No numeric values to draw",
+    /** A widget body that failed to draw (the board keeps running). */
+    renderFailed: "This widget could not be drawn.",
+    /** The backend kept only the first rows of the result. */
+    truncated: (rows: number) => `Showing the first ${rows.toLocaleString("en-US")} rows`,
+    missingColumns: (names: readonly string[]) =>
+      `${names.length === 1 ? "Column" : "Columns"} not found: ${names.join(", ")}`,
+    ignoredValues: (n: number) =>
+      `${n.toLocaleString("en-US")} ${n === 1 ? "value is not a number and was" : "values are not numbers and were"} left out`,
+    barsCapped: (shown: number, total: number) =>
+      `Showing the first ${shown.toLocaleString("en-US")} of ${total.toLocaleString("en-US")} categories`,
+    rowsWithoutX: (n: number) =>
+      `${n.toLocaleString("en-US")} ${n === 1 ? "row has" : "rows have"} no X value and ${n === 1 ? "was" : "were"} left out`,
+    /** The X column of a "Time of refresh" line chart, in its data table. */
+    refreshTime: "Time",
+    showData: "Show data",
+    showChart: "Show chart",
+    /** The data table of a chart (its caption and its scrolling region), after the widget title. */
+    chartData: (title: string) => (title ? `${title}: data` : "Chart data"),
+    /** The list of notes under a widget (rows cut, columns not found…). */
+    notes: "Notes",
+  },
+  /** Errors the metrics board runner makes itself (features/boards/useBoardRunner). */
+  boardRunner: {
+    /** A query, or the opening of the session, that got no answer before the runner's deadline. */
+    noAnswer: (seconds: number) => `The database did not answer within ${seconds} s`,
+    /** A preview given up because its board tab was left or closed (error kind `cancelled`). */
+    cancelled: "query cancelled",
   },
   /** The Process List dialog (server sessions; plan process-list-01). */
   processes: {

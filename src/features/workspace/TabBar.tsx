@@ -1,10 +1,12 @@
-import { ChevronLeft, ChevronRight, Columns2, Rows2, X } from "lucide-react";
+import { ChevronLeft, ChevronRight, Columns2, Funnel, Rows2, X } from "lucide-react";
 import { type KeyboardEvent, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { useEffectiveShortcut } from "../../lib/keymap";
 import { formatShortcut } from "../../lib/platform";
 import { softDisabled } from "../../lib/softDisabled";
 import { strings } from "../../lib/strings";
+import { formatQuickFilter } from "../../lib/quickFilter";
 import { tip, tipIfCut } from "../../lib/tooltip";
+import { useGridViews } from "../../stores/gridViews";
 import { usePendingChanges } from "../../stores/pendingChanges";
 import {
   type PaneIndex,
@@ -307,6 +309,7 @@ export function TabBar({ workspace, pane = 0 }: { workspace: Workspace; pane?: P
                     >
                       {t.title}
                     </span>
+                    {t.kind === "table" && <TabFilterMark tabId={t.id} />}
                     {t.kind === "query" && t.database && workspace.database && t.database !== workspace.database && (
                       <span
                         {...tip(S.tabDatabase(t.database))}
@@ -406,5 +409,26 @@ function RenameField({ tab, onDone }: { tab: Tab; onDone: (name: string | null, 
         </span>
       )}
     </>
+  );
+}
+
+/** The longest filter summary a tab's filter mark shows (tooltip and name). */
+export const FILTER_HINT_MAX = 200;
+
+/**
+ * A table tab whose rows are filtered (a foreign key jump, the filter bar): a funnel beside
+ * its title, the filters in its tooltip and in the tab's name (#44).
+ */
+function TabFilterMark({ tabId }: { tabId: string }) {
+  const view = useGridViews((s) => s.views[tabId]);
+  if (!view || view.filters.length === 0) return null;
+  const summary = formatQuickFilter(view.filters, view.combine);
+  // Long filter lists (an IN of many values, raw SQL) are cut: the filter bar shows them whole.
+  const short = summary.length > FILTER_HINT_MAX ? `${summary.slice(0, FILTER_HINT_MAX - 1)}…` : summary;
+  const label = strings.workspace.tabFiltered(short);
+  return (
+    <span role="img" aria-label={label} {...tip(label)} className="flex shrink-0 items-center text-icon">
+      <Funnel aria-hidden="true" size={11} strokeWidth={1.8} />
+    </span>
   );
 }
