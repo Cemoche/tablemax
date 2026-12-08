@@ -1,14 +1,20 @@
-import { expect, test } from "vitest";
+import { describe, expect, test } from "vitest";
 import type { ConnectionConfig, SshSettings } from "../../lib/types";
 import {
   blankConnection,
+  blankMongo,
   connectionSubtitle,
+  driverPatch,
   forBackend,
+  mongoHostsText,
   normalize,
+  parseMongoHosts,
   rebaseDraft,
   sameDraft,
   sqliteFileDraft,
   sslModePicked,
+  takeUriPassword,
+  withMongoUri,
   withSslMode,
   withUrlImport,
 } from "./connectionDraft";
@@ -144,4 +150,83 @@ test("sqliteFileDraft: a new SQLite connection on the file, named after it witho
   expect(sqliteFileDraft("/x/archive.tar.db").name).toBe("archive.tar");
   expect(sqliteFileDraft("/x/noext").name).toBe("noext");
   expect(sqliteFileDraft("/x/.hidden").name).toBe(".hidden");
+});
+
+describe("MongoDB drafts (#70)", () => {
+  const mongo = (over: Partial<ConnectionConfig> = {}): ConnectionConfig =>
+    normalize({ ...blankConnection(), ...driverPatch(blankConnection(), "mongoDb"), ...over });
+  const ssl = (mode: ConnectionConfig["ssl"]["mode"]) => ({ ...blankConnection().ssl, mode });
+
+  test("switching to MongoDB adds its settings and port 27017; leaving it drops them", () => {
+    const m = mongo();
+    expect(m.port).toBe(27017);
+    expect(m.mongo).toEqual(blankMongo());
+    const back = { ...m, ...driverPatch(m, "postgres") };
+    expect(back.port).toBe(5432);
+    expect(back.mongo ?? null).toBeNull();
+    // A loaded MongoDB connection without its settings gets the defaults (the backend needs them).
+    expect(normalize({ ...blankConnection(), kind: "mongoDb", ssl: ssl("disable") }).mongo).toEqual(blankMongo());
+  });
+
+  test("default TLS: disable on a local host or through SSH, verify-full for a remote host or SRV", () => {
+    expect(mongo({ host: "localhost" }).ssl.mode).toBe("disable");
+    expect(mongo({ host: "db.example.com" }).ssl.mode).toBe("verifyFull");
+    expect(mongo({ host: "db.example.com", ssh: ssh() }).ssl.mode).toBe("disable");
+    expect(mongo({ host: "localhost", mongo: { ...blankMongo(), srv: true } }).ssl.mode).toBe("verifyFull");
+  });
+
+  test("a picked mode MongoDB does not offer falls back; verify-full through SSH becomes require", () => {
+    const local = mongo({ host: "localhost" });
+    expect(withSslMode({ ...local, ssl: ssl("prefer") }, true).ssl.mode).toBe("disable");
+    expect(withSslMode({ ...local, ssl: ssl("verifyCa") }, true).ssl.mode).toBe("verifyFull");
+    expect(withSslMode({ ...local, ssl: ssl("verifyFull"), ssh: ssh() }, true).ssl.mode).toBe("require");
+    expect(withSslMode({ ...local, ssl: ssl("require"), ssh: ssh() }, true).ssl.mode).toBe("require");
+    // A stored MongoDB mode equal to its own default keeps following host and SSH.
+    expect(sslModePicked(mongo({ host: "localhost" }), false)).toBe(false);
+    expect(sslModePicked(mongo({ host: "db.example.com" }), false)).toBe(false);
+    expect(sslModePicked({ ...mongo({ host: "localhost" }), ssl: ssl("require") }, false)).toBe(true);
+  });
+
+  test("withMongoUri: the URI's fields over the draft, which keeps its name, SSH and password storage", () => {
+    const draft = mongo({ name: "Shop", passwordMode: "ask", ssh: ssh() });
+    const next = withMongoUri(draft, {
+      kind: "mongoDb",
+      host: "db.example.com",
+      port: 27018,
+      user: "alice",
+      database: "shop",
+      ssl: ssl("verifyFull"),
+      ssh: null,
+      mongo: { ...blankMongo(), authSource: "admin" },
+    });
+    expect(next).toMatchObject({ name: "Shop", passwordMode: "ask", host: "db.example.com", port: 27018 });
+    expect(next.ssh).toEqual(ssh());
+    // The URI states the TLS mode; through the tunnel verify-full is not possible.
+    expect(next.ssl.mode).toBe("require");
+    expect(next.mongo?.authSource).toBe("admin");
+  });
+
+  test("takeUriPassword: the password leaves the URI text, valid or not", () => {
+    expect(takeUriPassword("mongodb://alice:s3cret@db/shop")).toEqual({ text: "mongodb://alice@db/shop", password: "s3cret" });
+    expect(takeUriPassword("mongodb+srv://a:p%40ss@cluster0.example.net")).toEqual({
+      text: "mongodb+srv://a@cluster0.example.net",
+      password: "p@ss",
+    });
+    // Not yet valid (no host): the password is taken all the same.
+    expect(takeUriPassword("mongodb://alice:s3cret@")).toEqual({ text: "mongodb://alice@", password: "s3cret" });
+    expect(takeUriPassword("mongodb://alice:@db")).toEqual({ text: "mongodb://alice@db", password: null });
+    expect(takeUriPassword("mongodb://alice@db/x?a=b:c@d")).toEqual({ text: "mongodb://alice@db/x?a=b:c@d", password: null });
+    expect(takeUriPassword("mongodb://db")).toEqual({ text: "mongodb://db", password: null });
+  });
+
+  test("other hosts: a comma-separated list, the default port added", () => {
+    expect(parseMongoHosts("h2, h3:27018,,[::1]:27019 ")).toEqual(["h2:27017", "h3:27018", "[::1]:27019"]);
+    expect(parseMongoHosts(" ")).toEqual([]);
+    expect(mongoHostsText(["h2:27017", "h3:27018"])).toBe("h2:27017, h3:27018");
+  });
+
+  test("forBackend drops advanced options without a value", () => {
+    const m = mongo({ mongo: { ...blankMongo(), options: [["appName", "tm"], ["maxPoolSize", " "]] } });
+    expect(forBackend(m, null, null).mongo?.options).toEqual([["appName", "tm"]]);
+  });
 });

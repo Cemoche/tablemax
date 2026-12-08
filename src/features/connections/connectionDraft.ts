@@ -5,14 +5,16 @@ import {
   isSshPassphraseRequired,
   isSshPasswordRequired,
 } from "../../lib/errors";
-import { defaultSslMode, sslModesFor } from "../../lib/ssl";
+import { defaultSslMode, isLocalHost, sslModesFor } from "../../lib/ssl";
 import { strings } from "../../lib/strings";
 import {
   SWATCHES,
   type AppError,
   type ConnectionConfig,
   type DriverKind,
+  type MongoSettings,
   type SshSettings,
+  type SslMode,
 } from "../../lib/types";
 
 const DEFAULT_PORT: Record<DriverKind, number> = {
@@ -40,13 +42,25 @@ export const blankConnection = (): ConnectionConfig => ({
   ssh: null,
 });
 
+/** The MongoDB settings of a new MongoDB connection: one host, SCRAM, no option. */
+export const blankMongo = (): MongoSettings => ({
+  srv: false,
+  extraHosts: [],
+  authSource: null,
+  authMechanism: "default",
+  replicaSet: null,
+  options: [],
+});
+
 /**
  * A loaded config as the form edits it. SQLite has no password: never keyring/ask (the
  * backend forces "none" too). A stored verify-ca on MySQL/MariaDB (unsupported there)
- * shows as verify-full, the closest stricter mode, instead of a blank select.
+ * shows as verify-full, the closest stricter mode, instead of a blank select. A MongoDB
+ * connection always has its MongoDB settings (the backend refuses one without).
  */
 export const normalize = (c: ConnectionConfig): ConnectionConfig => {
-  const out = withSslMode(c, true);
+  const withMongo = c.kind === "mongoDb" && !c.mongo ? { ...c, mongo: blankMongo() } : c;
+  const out = withSslMode(withMongo, true);
   const noPassword = out.kind === "sqlite" && out.passwordMode !== "none";
   return noPassword ? { ...out, passwordMode: "none" } : out;
 };
@@ -78,16 +92,40 @@ export const driverPatch = (c: ConnectionConfig, kind: DriverKind): Partial<Conn
       : c.kind === "sqlite" && c.passwordMode === "none"
         ? "keyring"
         : c.passwordMode,
+  // The MongoDB settings exist on a MongoDB connection only.
+  mongo: kind === "mongoDb" ? (c.mongo ?? blankMongo()) : null,
 });
+
+/**
+ * The SSL mode a connection starts with (and follows until the user picks one): SQL
+ * drivers as `defaultSslMode`; MongoDB, which has no opportunistic TLS, disable on a local
+ * host or through SSH and verify-full for a remote host or an SRV record (spec §5).
+ */
+export function defaultModeFor(c: ConnectionConfig): SslMode {
+  if (c.kind !== "mongoDb") return defaultSslMode(c.host, c.ssh !== null);
+  if (c.ssh !== null) return "disable";
+  return c.mongo?.srv || !isLocalHost(c.host) ? "verifyFull" : "disable";
+}
+
+/**
+ * A MongoDB mode for `mode`: verify-ca becomes verify-full, prefer the default for the
+ * host; through SSH verify-full becomes require (the certificate would be checked against
+ * 127.0.0.1, `check_tunnel` refuses it).
+ */
+function mongoMode(c: ConnectionConfig, mode: SslMode): SslMode {
+  const m = mode === "verifyCa" ? "verifyFull" : mode === "prefer" ? defaultModeFor(c) : mode;
+  return m === "verifyFull" && c.ssh !== null ? "require" : m;
+}
 
 /**
  * `c` with an SSL mode its driver supports: the default for its host and SSH tunnel
  * while the user has not picked a mode, and verify-full instead of verify-ca on
- * MySQL/MariaDB (the closest stricter mode).
+ * MySQL/MariaDB (the closest stricter mode); MongoDB as `mongoMode`.
  */
 export function withSslMode(c: ConnectionConfig, picked: boolean): ConnectionConfig {
-  const mode = picked ? c.ssl.mode : defaultSslMode(c.host, c.ssh !== null);
-  const allowed = sslModesFor(c.kind).includes(mode) ? mode : "verifyFull";
+  const mode = picked ? c.ssl.mode : defaultModeFor(c);
+  const allowed =
+    c.kind === "mongoDb" ? mongoMode(c, mode) : sslModesFor(c.kind).includes(mode) ? mode : "verifyFull";
   return allowed === c.ssl.mode ? c : { ...c, ssl: { ...c.ssl, mode: allowed } };
 }
 
@@ -100,13 +138,14 @@ export function withSslMode(c: ConnectionConfig, picked: boolean): ConnectionCon
  */
 export function sslModePicked(c: ConnectionConfig | null, sslExplicit: boolean): boolean {
   if (!c) return false;
-  return sslExplicit || c.ssl.mode !== defaultSslMode(c.host, c.ssh !== null);
+  return sslExplicit || c.ssl.mode !== defaultModeFor(c);
 }
 
 /**
  * The config sent to the backend. The agent has no secret; key auth with no
  * passphrase typed nor stored (`stored` = the saved SSH settings) is an unencrypted
- * key ("none"), so Save does not ask for a passphrase the key does not have.
+ * key ("none"), so Save does not ask for a passphrase the key does not have. A MongoDB
+ * advanced option left without a value is not sent.
  */
 export function forBackend(
   c: ConnectionConfig,
@@ -114,6 +153,10 @@ export function forBackend(
   typedSshSecret: string | null,
 ): ConnectionConfig {
   if (c.kind === "sqlite") return c.ssh ? { ...c, ssh: null } : c;
+  if (c.kind === "mongoDb" && c.mongo?.options.some(([, v]) => v.trim() === "")) {
+    const options = c.mongo.options.filter(([, v]) => v.trim() !== "");
+    return forBackend({ ...c, mongo: { ...c.mongo, options } }, stored, typedSshSecret);
+  }
   const ssh = c.ssh;
   if (!ssh) return c;
   const passphraseStored = stored?.auth === "key" && stored.secretMode === "keyring";
@@ -161,10 +204,54 @@ export function withUrlImport(c: ConnectionConfig, imported: Partial<ConnectionC
     group: c.group,
     safeMode: c.safeMode,
   };
+  // MongoDB settings belong to a MongoDB connection only.
+  if (next.kind !== "mongoDb" && next.mongo) next.mongo = null;
   if (next.name.trim()) return next;
   const name = next.kind === "sqlite" ? (next.sqlitePath?.split("/").pop() ?? "") : (next.database ?? next.host);
   return { ...next, name };
 }
+
+/**
+ * The form's draft after a MongoDB URI typed in its URI field: the URI's fields over `c`.
+ * The URI has no SSH tunnel nor password storage, so the draft keeps its own; its TLS
+ * mode is the URI's (as picked), made possible through the tunnel.
+ */
+export function withMongoUri(c: ConnectionConfig, patch: Partial<ConnectionConfig>): ConnectionConfig {
+  const passwordMode = c.passwordMode === "none" ? "keyring" : c.passwordMode;
+  return withSslMode({ ...c, ...patch, ssh: c.ssh, passwordMode }, true);
+}
+
+/**
+ * A typed MongoDB URI without its password (the user info's part after ":"), so that the
+ * URI field never shows one: the password goes to the password field. Works on a URI
+ * that is not valid yet; null password when there is none.
+ */
+export function takeUriPassword(text: string): { text: string; password: string | null } {
+  const m = /^(\s*mongodb(?:\+srv)?:\/\/)([^/?#]*)/i.exec(text);
+  const authority = m?.[2] ?? "";
+  const at = authority.lastIndexOf("@");
+  const colon = authority.slice(0, Math.max(at, 0)).indexOf(":");
+  if (!m || at < 0 || colon < 0) return { text, password: null };
+  let password: string | null = authority.slice(colon + 1, at);
+  try {
+    password = decodeURIComponent(password);
+  } catch {
+    // Kept as typed.
+  }
+  const rest = m[1] + authority.slice(0, colon) + authority.slice(at) + text.slice(m[0].length);
+  return { text: rest, password: password || null };
+}
+
+/** The "Other hosts" field: comma-separated `host[:port]`, 27017 when no port is given. */
+export function parseMongoHosts(text: string): string[] {
+  return text
+    .split(",")
+    .map((h) => h.trim())
+    .filter((h) => h !== "")
+    .map((h) => (/:\d+$/.test(h.replace(/^\[[^\]]*\]/, "")) ? h : `${h}:27017`));
+}
+
+export const mongoHostsText = (hosts: string[]): string => hosts.join(", ");
 
 /** A canonical text of a draft: keys sorted, an absent field the same as null. */
 function canonical(v: unknown): string {
