@@ -1,6 +1,7 @@
 import { beforeEach, expect, test, vi } from "vitest";
 import * as ipc from "../lib/ipc";
 import type { Settings } from "../lib/types";
+import { THEME_KEY } from "../lib/theme";
 import { DEFAULT_SETTINGS, useSettings } from "./settings";
 
 vi.mock("../lib/ipc");
@@ -8,6 +9,7 @@ vi.mock("../lib/ipc");
 beforeEach(() => {
   vi.resetAllMocks();
   delete document.documentElement.dataset.theme;
+  localStorage.clear();
   useSettings.setState({ settings: DEFAULT_SETTINGS, confirmed: DEFAULT_SETTINGS, loaded: false, error: null });
 });
 
@@ -45,6 +47,9 @@ test("update applies optimistically, then the clamped value from the backend", a
   expect(useSettings.getState().settings.editorFontSize).toBe(24);
   expect(useSettings.getState().error).toBeNull();
 });
+
+/** Lets every pending promise callback run. */
+const flush = () => new Promise((r) => setTimeout(r, 0));
 
 function deferred() {
   let resolve!: (s: Settings) => void;
@@ -156,4 +161,97 @@ test("the title bar choice is the one the window started with: a later update do
   await useSettings.getState().update({ useSystemTitleBar: false });
   expect(useSettings.getState().settings.useSystemTitleBar).toBe(false);
   expect(useSettings.getState().systemTitleBar).toBe(true);
+});
+
+test("load_update_sequencing (#53): a change made before the load lands on the loaded settings, not the defaults", async () => {
+  const saved: Settings = {
+    ...DEFAULT_SETTINGS,
+    theme: "dark",
+    pageSize: 1000,
+    keymap: { "editor.run": "Mod+R" },
+  };
+  const get = deferred();
+  vi.mocked(ipc.settingsGet).mockReturnValue(get.promise);
+  vi.mocked(ipc.settingsSet).mockImplementation(async (s) => s);
+  const loading = useSettings.getState().load();
+  // A font shortcut pressed at once: shown at once, but not saved over a file not read yet.
+  const updating = useSettings.getState().update({ editorFontSize: 15 });
+  expect(useSettings.getState().settings.editorFontSize).toBe(15);
+  await flush();
+  expect(ipc.settingsSet).not.toHaveBeenCalled();
+  get.resolve(saved);
+  await loading;
+  // The pending change stays on screen, on top of what was loaded.
+  expect(useSettings.getState().settings).toEqual({ ...saved, editorFontSize: 15 });
+  expect(document.documentElement.dataset.theme).toBe("dark");
+  await updating;
+  expect(ipc.settingsSet).toHaveBeenCalledTimes(1);
+  expect(ipc.settingsSet).toHaveBeenCalledWith({ ...saved, editorFontSize: 15 });
+  expect(useSettings.getState().settings).toEqual({ ...saved, editorFontSize: 15 });
+  expect(useSettings.getState().confirmed).toEqual({ ...saved, editorFontSize: 15 });
+});
+
+test("a load waits for the update in flight, so it never shows a value read before that save", async () => {
+  const set = deferred();
+  vi.mocked(ipc.settingsSet).mockReturnValue(set.promise);
+  vi.mocked(ipc.settingsGet).mockResolvedValue({ ...DEFAULT_SETTINGS, pageSize: 100 });
+  const updating = useSettings.getState().update({ pageSize: 100 });
+  const loading = useSettings.getState().load();
+  await flush();
+  expect(ipc.settingsGet).not.toHaveBeenCalled();
+  set.resolve({ ...DEFAULT_SETTINGS, pageSize: 100 });
+  await updating;
+  await loading;
+  expect(ipc.settingsGet).toHaveBeenCalledTimes(1);
+  expect(useSettings.getState().settings.pageSize).toBe(100);
+});
+
+test("a failed stale update shows its error; the newer update re-sends its change and clears it once saved", async () => {
+  const a = deferred();
+  const b = deferred();
+  vi.mocked(ipc.settingsSet).mockReturnValueOnce(a.promise).mockReturnValueOnce(b.promise);
+  const pa = useSettings.getState().update({ theme: "dark" });
+  const pb = useSettings.getState().update({ pageSize: 100 });
+  a.reject({ kind: "io", message: "disk full" });
+  await pa;
+  // Not dropped: the failure shows while the newer update, which still carries it, runs.
+  expect(useSettings.getState().error).toBe("disk full");
+  expect(useSettings.getState().settings).toEqual({ ...DEFAULT_SETTINGS, theme: "dark", pageSize: 100 });
+  await vi.waitFor(() => expect(ipc.settingsSet).toHaveBeenCalledTimes(2));
+  expect(ipc.settingsSet).toHaveBeenLastCalledWith({ ...DEFAULT_SETTINGS, theme: "dark", pageSize: 100 });
+  b.resolve({ ...DEFAULT_SETTINGS, theme: "dark", pageSize: 100 });
+  await pb;
+  expect(useSettings.getState().error).toBeNull();
+  expect(useSettings.getState().settings).toEqual({ ...DEFAULT_SETTINGS, theme: "dark", pageSize: 100 });
+});
+
+test("the theme shown is remembered for the next start's first frame", async () => {
+  vi.mocked(ipc.settingsGet).mockResolvedValue({ ...DEFAULT_SETTINGS, theme: "dark" });
+  await useSettings.getState().load();
+  expect(localStorage.getItem(THEME_KEY)).toBe("dark");
+  vi.mocked(ipc.settingsSet).mockRejectedValue({ kind: "io", message: "disk full" });
+  await useSettings.getState().update({ theme: "light" });
+  // Reverted with the failed update.
+  expect(localStorage.getItem(THEME_KEY)).toBe("dark");
+  vi.mocked(ipc.settingsSet).mockImplementation(async (s) => s);
+  await useSettings.getState().update({ theme: "system" });
+  expect(localStorage.getItem(THEME_KEY)).toBe("system");
+});
+
+test("a font step asked before the load steps from the saved sizes, not the defaults", async () => {
+  const get = deferred();
+  vi.mocked(ipc.settingsGet).mockReturnValue(get.promise);
+  vi.mocked(ipc.settingsSet).mockImplementation(async (s) => s);
+  const loading = useSettings.getState().load();
+  const stepping = useSettings.getState().stepFontSizes(1);
+  get.resolve({ ...DEFAULT_SETTINGS, theme: "dark", editorFontSize: 18, dataFontSize: 16 });
+  await loading;
+  await stepping;
+  expect(ipc.settingsSet).toHaveBeenCalledTimes(1);
+  expect(ipc.settingsSet).toHaveBeenCalledWith({
+    ...DEFAULT_SETTINGS,
+    theme: "dark",
+    editorFontSize: 19,
+    dataFontSize: 17,
+  });
 });
