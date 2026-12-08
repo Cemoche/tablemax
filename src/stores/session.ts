@@ -3,10 +3,11 @@
  * its grid view (page, sort, filters) and foreign key trail (Back and Forward steps), a SQL
  * tab with its Auto LIMIT choice. Column layouts are not part of it.
  *
- * The snapshot holds no secret, no row of any table, no pending grid change, no SQL
- * session, no transaction and no connection: a restored workspace comes back
- * `disconnected` and connects when the user activates it (the connect flow asks for the
- * secrets as usual). A session file that cannot be read (invalid JSON, unknown version,
+ * The snapshot holds no secret, no page of rows, no pending grid change, no SQL session,
+ * no transaction and no connection (filter values may hold cell values: following a
+ * foreign key and Quick filter copy them, and a raw filter is free SQL text): a restored
+ * workspace comes back `disconnected` and connects when the user activates it (the
+ * connect flow asks for the secrets as usual). A session file that cannot be read (invalid JSON, unknown version,
  * bad shape) is ignored, and is not overwritten before the user changes something.
  * Quitting with pending grid changes asks first (they would be lost).
  */
@@ -27,8 +28,9 @@ import { type Tab, type Workspace, useWorkspaces } from "./workspaces";
 /**
  * A table tab's grid view (#37): what the user chose (page, sort, applied filters and how
  * they are joined, the page popover's limit and offset) and the page size the tab latched,
- * so the same rows come back. Filter values are the user's own criteria, like the text of
- * a SQL tab.
+ * so the same rows come back. Filter values are stored as they are: typed by the user (a
+ * raw filter is free SQL text, like a SQL tab's) or copied from a cell (following a
+ * foreign key, Quick filter).
  */
 export interface SessionGridView {
   page: number;
@@ -538,28 +540,40 @@ export async function restoreSession(): Promise<void> {
   void hydrateSavedLinks();
 }
 
-/** Pending grid changes of the open table tabs: how many, in how many tabs. */
-export function pendingChangeTotals(): { count: number; tabs: number } {
+/**
+ * Pending grid changes of the open table tabs: how many, in how many tabs, and whether a
+ * commit of some of them is still running or lost its connection (`unsure`: those changes
+ * may be written or not, so quitting does not simply discard them).
+ */
+export interface PendingTotals {
+  count: number;
+  tabs: number;
+  unsure: boolean;
+}
+
+export function pendingChangeTotals(): PendingTotals {
   const pending = usePendingChanges.getState();
   let count = 0;
   let tabs = 0;
+  let unsure = false;
   for (const w of useWorkspaces.getState().workspaces) {
     for (const t of w.tabs) {
       const n = t.kind === "table" ? pending.count(t.id) : 0;
-      if (n > 0) {
-        count += n;
-        tabs += 1;
-      }
+      if (n === 0) continue;
+      count += n;
+      tabs += 1;
+      if (pending.committing[t.id] === true || pending.tabs[t.id]?.outcomeUnknown) unsure = true;
     }
   }
-  return { count, tabs };
+  return { count, tabs, unsure };
 }
 
 /**
  * The question asked before the window closes with pending grid changes (they are not
- * part of the session: quitting loses them). `QuitConfirm` shows it.
+ * part of the session: quitting loses them, or leaves a running commit to its fate).
+ * `QuitConfirm` shows it.
  */
-export const useQuitRequest = create<{ request: { count: number; tabs: number } | null }>(() => ({
+export const useQuitRequest = create<{ request: PendingTotals | null }>(() => ({
   request: null,
 }));
 let quitAnswer: ((quit: boolean) => void) | null = null;
@@ -644,10 +658,12 @@ export function startSessionAutosave(): () => void {
   let quitting = false;
   /**
    * Pending grid changes: holds the close and asks. `close` goes on as usual, `quit` goes
-   * on after the user agreed (the backend's fallback no longer runs), `stay` keeps the
-   * window. A close request while the question shows only holds the close again.
+   * on after the user agreed (the backend's fallback no longer runs), `unheld` saves what
+   * it can without confirming (no close is pending, or the backend is closing on its own),
+   * `stay` keeps the window. A close request while the question shows only holds the close
+   * again.
    */
-  const mayQuit = async (): Promise<"close" | "quit" | "stay"> => {
+  const mayQuit = async (): Promise<"close" | "quit" | "unheld" | "stay"> => {
     const totals = pendingChangeTotals();
     if (quitting || totals.count === 0) return "close";
     let held = false;
@@ -656,7 +672,7 @@ export function startSessionAutosave(): () => void {
     } catch {
       // Not held: the backend closes after its fallback delay, save what can be saved.
     }
-    if (!held) return "close";
+    if (!held) return "unheld";
     if (useQuitRequest.getState().request) return "stay";
     const quit = await new Promise<boolean>((resolve) => {
       quitAnswer = resolve;
@@ -688,6 +704,7 @@ export function startSessionAutosave(): () => void {
     // The close is held: no fallback closes the window if the write hangs, so stop waiting.
     if (decision === "quit") await Promise.race([flush, new Promise((r) => setTimeout(r, QUIT_SAVE_TIMEOUT_MS))]);
     else await flush;
+    if (decision === "unheld") return;
     try {
       await ipc.windowCloseConfirmed();
     } catch {

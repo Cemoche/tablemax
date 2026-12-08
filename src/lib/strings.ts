@@ -945,6 +945,10 @@ export const strings = {
       `${n.toLocaleString("en-US")} pending ${n === 1 ? "change" : "changes"} in ${tabs} ${tabs === 1 ? "tab" : "tabs"} ${n === 1 ? "is" : "are"} not committed. Quitting discards ${n === 1 ? "it" : "them"}.`,
     quitOk: "Discard and quit",
     quitCancel: "Cancel",
+    // A commit of some of them is running, or lost its connection: they may be written.
+    quitMessageUnsure: (n: number, tabs: number) =>
+      `${n.toLocaleString("en-US")} pending ${n === 1 ? "change" : "changes"} in ${tabs} ${tabs === 1 ? "tab" : "tabs"}: a commit is still running or its outcome is unknown, so quitting now may leave it applied or rolled back.`,
+    quitOkUnsure: "Quit anyway",
     // Plan 4 review fixes: the restored database could not be selected again.
     databaseFallback: (wanted: string, actual: string | null) =>
       `Database ${wanted} is unavailable: connected to ${actual ?? "the default database"} instead, and its table tabs were closed.`,

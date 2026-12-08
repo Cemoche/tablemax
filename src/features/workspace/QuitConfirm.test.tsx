@@ -27,7 +27,7 @@ test("nothing shows without a quit question", () => {
 
 test("asks about the pending changes; Cancel (focused) keeps the window, the other button quits", async () => {
   const answer = vi.mocked(session.answerQuit);
-  session.useQuitRequest.setState({ request: { count: 3, tabs: 2 } });
+  session.useQuitRequest.setState({ request: { count: 3, tabs: 2, unsure: false } });
   render(<QuitConfirm />);
   const dialog = screen.getByRole("dialog", { name: strings.session.quitTitle });
   expect(dialog).toHaveTextContent(strings.session.quitMessage(3, 2));
@@ -38,7 +38,7 @@ test("asks about the pending changes; Cancel (focused) keeps the window, the oth
   await userEvent.click(screen.getByRole("button", { name: strings.session.quitCancel }));
   expect(answer).toHaveBeenLastCalledWith(false);
   expect(screen.queryByRole("dialog")).toBeNull();
-  session.useQuitRequest.setState({ request: { count: 1, tabs: 1 } });
+  session.useQuitRequest.setState({ request: { count: 1, tabs: 1, unsure: false } });
   expect(await screen.findByText(strings.session.quitMessage(1, 1))).toBeInTheDocument();
   await userEvent.click(screen.getByRole("button", { name: strings.session.quitOk }));
   expect(answer).toHaveBeenLastCalledWith(true);
@@ -46,8 +46,19 @@ test("asks about the pending changes; Cancel (focused) keeps the window, the oth
 
 test("Escape cancels", async () => {
   const answer = vi.mocked(session.answerQuit);
-  session.useQuitRequest.setState({ request: { count: 1, tabs: 1 } });
+  session.useQuitRequest.setState({ request: { count: 1, tabs: 1, unsure: false } });
   render(<QuitConfirm />);
   await userEvent.keyboard("{Escape}");
   expect(answer).toHaveBeenCalledWith(false);
+});
+
+test("while a commit runs (or lost its connection) it does not claim quitting discards the changes", async () => {
+  const answer = vi.mocked(session.answerQuit);
+  session.useQuitRequest.setState({ request: { count: 2, tabs: 1, unsure: true } });
+  render(<QuitConfirm />);
+  const dialog = screen.getByRole("dialog", { name: strings.session.quitTitle });
+  expect(dialog).toHaveTextContent(strings.session.quitMessageUnsure(2, 1));
+  expect(dialog).not.toHaveTextContent(/discards/);
+  await userEvent.click(screen.getByRole("button", { name: strings.session.quitOkUnsure }));
+  expect(answer).toHaveBeenCalledWith(true);
 });

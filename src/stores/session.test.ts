@@ -607,7 +607,7 @@ test("a grid view, trail or Auto LIMIT this version cannot read drops only that 
   expect(tab?.kind === "table" && tab.trail?.[0].view.filters).toHaveLength(2);
 });
 
-test("the snapshot keeps no row data: only the view the user chose", () => {
+test("the snapshot keeps no loaded rows: only the view (its filter values may come from cells)", () => {
   const leaky = { ...ordersView, rows: [["secret row"]], rowCount: 9 } as GridView;
   const s = snapshot({ workspaces: [tableWorkspace()], activeWorkspaceId: "w1" }, { views: { t1: leaky } });
   expect(JSON.stringify(s)).not.toMatch(/secret row|rowCount/);

@@ -67,7 +67,7 @@ beforeEach(() => {
   vi.mocked(ipc.windowCloseCancelled).mockImplementation(async () => {
     calls.push("cancel");
   });
-  usePendingChanges.setState({ tabs: {} });
+  usePendingChanges.setState({ tabs: {}, committing: {} });
   useQuitRequest.setState({ request: null });
   vi.mocked(onFlushRequested).mockImplementation(async (h) => {
     requestFlush = h;
@@ -195,7 +195,7 @@ test("with pending grid changes the close is held and the user asked; Cancel kee
   pendingEdits();
   await flushRequested();
   expect(calls).toEqual(["hold"]);
-  expect(useQuitRequest.getState().request).toEqual({ count: 3, tabs: 2 });
+  expect(useQuitRequest.getState().request).toEqual({ count: 3, tabs: 2, unsure: false });
   // The backend's fallback is held: nothing closes while the question shows.
   await vi.advanceTimersByTimeAsync(500);
   expect(ipc.windowCloseConfirmed).not.toHaveBeenCalled();
@@ -248,7 +248,7 @@ test("without pending grid changes nothing is asked", async () => {
   stop();
 });
 
-test("a close the backend no longer holds (its fallback fired) is not asked about", async () => {
+test("a close the backend no longer holds (its fallback fired) is not asked about nor confirmed", async () => {
   vi.mocked(ipc.windowCloseHold).mockResolvedValue(false);
   const stop = startSessionAutosave();
   await restoreSession();
@@ -256,7 +256,30 @@ test("a close the backend no longer holds (its fallback fired) is not asked abou
   pendingEdits();
   await flushRequested();
   expect(useQuitRequest.getState().request).toBeNull();
-  expect(calls).toEqual(["save", "close"]);
+  // The session is still written; the close is the backend's own (or there is none).
+  expect(calls).toEqual(["save"]);
+  expect(ipc.windowCloseConfirmed).not.toHaveBeenCalled();
+  stop();
+});
+
+test("a running commit or a lost one is reported, so the question does not claim a discard", async () => {
+  const stop = startSessionAutosave();
+  await restoreSession();
+  useWorkspaces.setState({ workspaces: [withTables()], activeWorkspaceId: "w1" });
+  pendingEdits();
+  usePendingChanges.setState((s) => ({ committing: { ...s.committing, t2: true } }));
+  await flushRequested();
+  expect(useQuitRequest.getState().request).toEqual({ count: 3, tabs: 2, unsure: true });
+  answerQuit(false);
+  await vi.advanceTimersByTimeAsync(0);
+  usePendingChanges.setState((s) => ({
+    committing: {},
+    tabs: { ...s.tabs, t3: { ...s.tabs.t3, outcomeUnknown: true } },
+  }));
+  await flushRequested();
+  expect(useQuitRequest.getState().request).toEqual({ count: 3, tabs: 2, unsure: true });
+  answerQuit(false);
+  await vi.advanceTimersByTimeAsync(0);
   stop();
 });
 
