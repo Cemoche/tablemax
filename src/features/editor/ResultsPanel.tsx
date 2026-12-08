@@ -222,6 +222,10 @@ export function ResultsPanel({ run, onShownRow, onToggleDetails, focusRequest, d
                         ? strings.query.done(r.index + 1, r.outcome.elapsedMs)
                         : strings.query.rowsAffected(r.index + 1, r.outcome.rowsAffected, r.outcome.elapsedMs)}
                   </p>
+                  {/* A command that also returned rows (a PostgreSQL rule's SELECT): its own count too. */}
+                  {r.outcome.result && r.outcome.rowsAffected !== null && (
+                    <p>{strings.query.rowsAffected(r.index + 1, r.outcome.rowsAffected, r.outcome.elapsedMs)}</p>
+                  )}
                 </li>
               ))}
               {run.error && failedAt !== null && (

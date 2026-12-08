@@ -29,7 +29,7 @@
 //! connection, writes never do. [`SessionManager::reconnect_workspace`] (the user's
 //! Reconnect) closes everything of a live workspace and goes through the same rebuild.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
@@ -40,11 +40,13 @@ use serde::Serialize;
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
+use crate::boards::{self, Board, BoardSaveOutcome, BoardSummary};
 use crate::driver::catalog::{CATALOG_TTL, Catalog, CatalogCache, DbRoutine};
 use crate::driver::dml::{
     ApplyOutcome, RowChange, RowKey, STALE_ROW, build_cell_size, build_cell_value, build_change,
     render_preview, suggests_schema_change,
 };
+use crate::driver::cancel::StatementCancel;
 use crate::driver::graph::SchemaGraph;
 use crate::driver::meta::TableInfo;
 use crate::driver::query::{
@@ -174,6 +176,8 @@ struct Workspace {
     /// A user reconnect ([`SessionManager::reconnect_workspace`]) is in flight: checked with
     /// `applying` under the state lock, so a commit and a reconnect never overlap.
     reconnecting: bool,
+    /// The counts started with an id ([`SessionManager::table_count_with_id`]).
+    counts: Counts,
     /// PostgreSQL database chosen by `switch_database`. Kept apart from `config`
     /// (the saved connection's identity, which guards the keyring on reconnect) and
     /// applied to the browse connection and to every SQL session opened afterwards.
@@ -238,6 +242,92 @@ impl Drop for EndReconnect<'_> {
             ws.reconnecting = false;
         }
     }
+}
+
+/// How many ids [`Counts::cancelled_early`] keeps.
+const EARLY_CANCELS_KEPT: usize = 32;
+
+/// The running counts of a workspace that can be stopped, by id.
+#[derive(Default)]
+struct Counts {
+    running: HashMap<String, Arc<CountCtl>>,
+    /// Ids cancelled before their count was installed: the cancel and the count are two
+    /// commands, and the cancel can overtake the count. Such a count stops at once. The
+    /// oldest go first.
+    cancelled_early: VecDeque<String>,
+}
+
+/// Control flags of one count started with an id, installed in its workspace while it runs.
+#[derive(Default)]
+struct CountCtl {
+    /// The count's statement: the driver arms it only while the statement holds the
+    /// browse connection alone (`Session::query_cancellable`).
+    cancel: StatementCancel,
+    /// The count returned.
+    finished: AtomicBool,
+    /// A cancel loop is re-sending cancels for this count.
+    cancelling: AtomicBool,
+}
+
+fn count_cancelled() -> AppError {
+    AppError::new(ErrorKind::Cancelled, "count cancelled")
+}
+
+/// Marks the count finished and uninstalls its ctl (also on error, panic or drop).
+struct EndCount<'a> {
+    mgr: &'a SessionManager,
+    workspace_id: &'a str,
+    id: &'a str,
+    ctl: Arc<CountCtl>,
+}
+
+impl Drop for EndCount<'_> {
+    fn drop(&mut self) {
+        self.ctl.finished.store(true, SeqCst);
+        if let Some(ws) = self.mgr.state().workspaces.get_mut(self.workspace_id)
+            && ws
+                .counts
+                .running
+                .get(self.id)
+                .is_some_and(|c| Arc::ptr_eq(c, &self.ctl))
+        {
+            ws.counts.running.remove(self.id);
+        }
+    }
+}
+
+/// Calls `send` (a cancel, when there is something to cancel) every
+/// [`CANCEL_RESEND_INTERVAL`] until `finished`, for at most [`CANCEL_TIMEOUT`]. `Ok` once
+/// finished; at the deadline the work still runs, so it is an error: the last cancel error
+/// if any, else Connection [`CANCEL_TIMED_OUT`].
+async fn resend_cancel<F, Fut>(finished: &AtomicBool, send: F) -> AppResult<()>
+where
+    F: Fn() -> Fut,
+    Fut: Future<Output = AppResult<()>>,
+{
+    let deadline = Instant::now() + CANCEL_TIMEOUT;
+    let mut last_err = None;
+    while !finished.load(SeqCst) {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(
+                last_err.unwrap_or_else(|| AppError::new(ErrorKind::Connection, CANCEL_TIMED_OUT))
+            );
+        }
+        last_err = match tokio::time::timeout(deadline - now, send()).await {
+            Ok(Ok(())) => None,
+            Ok(Err(e)) => Some(e),
+            Err(_) => Some(AppError::new(
+                ErrorKind::Connection,
+                "cancel request timed out",
+            )),
+        };
+        let next = (now + CANCEL_RESEND_INTERVAL).min(deadline);
+        while !finished.load(SeqCst) && Instant::now() < next {
+            tokio::time::sleep(POLL).await;
+        }
+    }
+    Ok(())
 }
 
 /// A workspace's reconnect parameters (held secrets are copies, dropped after use).
@@ -1221,6 +1311,7 @@ impl SessionManager {
                 table_info_gen: 0,
                 applying: None,
                 reconnecting: false,
+                counts: Counts::default(),
                 database: None,
                 traffic,
                 measured,
@@ -1742,8 +1833,8 @@ impl SessionManager {
     /// transaction starts, or the running statement (e.g. waiting for a row lock) is
     /// interrupted and everything is rolled back. Re-sends the cancel every
     /// [`CANCEL_RESEND_INTERVAL`] until the commit returns, for at most
-    /// [`CANCEL_TIMEOUT`]; returns once the commit ended (or at the deadline, with the
-    /// last canceller error if any).
+    /// [`CANCEL_TIMEOUT`]; `Ok` once the commit ended, an error when it still runs at the
+    /// deadline (the last canceller error, else Connection [`CANCEL_TIMED_OUT`]).
     pub async fn changes_cancel(&self, workspace_id: &str) -> AppResult<()> {
         let ctl = self
             .state()
@@ -1759,29 +1850,14 @@ impl SessionManager {
         if ctl.cancelling.swap(true, SeqCst) {
             return Ok(());
         }
-        let deadline = Instant::now() + CANCEL_TIMEOUT;
-        let mut last_err = None;
-        while !ctl.finished.load(SeqCst) {
-            let now = Instant::now();
-            if now >= deadline {
-                return last_err.map_or(Ok(()), Err);
+        let ctl = &*ctl;
+        resend_cancel(&ctl.finished, move || async move {
+            match ctl.canceller() {
+                Some(canceller) => canceller.cancel().await,
+                None => Ok(()),
             }
-            if let Some(canceller) = ctl.canceller() {
-                last_err = match tokio::time::timeout(deadline - now, canceller.cancel()).await {
-                    Ok(Ok(())) => None,
-                    Ok(Err(e)) => Some(e),
-                    Err(_) => Some(AppError::new(
-                        ErrorKind::Connection,
-                        "cancel request timed out",
-                    )),
-                };
-            }
-            let next = (now + CANCEL_RESEND_INTERVAL).min(deadline);
-            while !ctl.finished.load(SeqCst) && Instant::now() < next {
-                tokio::time::sleep(POLL).await;
-            }
-        }
-        Ok(())
+        })
+        .await
     }
 
     /// The whole value of one cell (text and JSON never cut; bytes stay a preview), found
@@ -1828,7 +1904,40 @@ impl SessionManager {
         combine: FilterCombine,
         exact_threshold: u64,
     ) -> AppResult<RowCount> {
+        self.table_count_with_id(workspace_id, obj, filters, combine, exact_threshold, None)
+            .await
+    }
+
+    /// [`Self::table_count`]; with a `count_id` (unique in the workspace while it runs),
+    /// [`Self::table_count_cancel`] can stop it: it then fails with `Cancelled`. A count
+    /// whose id was cancelled before it started fails with `Cancelled` at once; an id
+    /// already running is `Invalid`.
+    pub async fn table_count_with_id(
+        &self,
+        workspace_id: &str,
+        obj: &ObjectRef,
+        filters: &[Filter],
+        combine: FilterCombine,
+        exact_threshold: u64,
+        count_id: Option<&str>,
+    ) -> AppResult<RowCount> {
+        let ctl = match count_id {
+            Some(id) => Some(self.begin_count(workspace_id, id)?),
+            None => None,
+        };
+        let _end = count_id.zip(ctl.clone()).map(|(id, ctl)| EndCount {
+            mgr: self,
+            workspace_id,
+            id,
+            ctl,
+        });
+        let ctl = ctl.as_deref();
         if filters.is_empty() {
+            // The engine's estimate or a count below the threshold: only a cancel that
+            // came first stops it.
+            if ctl.is_some_and(|c| c.cancel.is_requested()) {
+                return Err(count_cancelled());
+            }
             return self
                 .on_browse_any(workspace_id, |b| async move {
                     b.base().count_rows(obj, exact_threshold).await
@@ -1841,8 +1950,78 @@ impl SessionManager {
             let info = info.clone();
             async move {
                 let stmt = build_filtered_count(browse.dialect(), &info, filters, combine, cap)?;
-                read_count(&browse.query(&stmt).await?, cap)
+                let rs = match ctl {
+                    Some(ctl) => browse.query_cancellable(&stmt, &ctl.cancel).await?,
+                    None => browse.query(&stmt).await?,
+                };
+                read_count(&rs, cap)
             }
+        })
+        .await
+    }
+
+    /// Installs the ctl of count `id` in the workspace (see [`Self::table_count_with_id`]).
+    fn begin_count(&self, workspace_id: &str, id: &str) -> AppResult<Arc<CountCtl>> {
+        let mut st = self.state();
+        let counts = &mut st
+            .workspaces
+            .get_mut(workspace_id)
+            .ok_or_else(|| workspace_not_found(workspace_id))?
+            .counts;
+        if let Some(at) = counts.cancelled_early.iter().position(|c| c == id) {
+            counts.cancelled_early.remove(at);
+            return Err(count_cancelled());
+        }
+        if counts.running.contains_key(id) {
+            return Err(AppError::new(
+                ErrorKind::Invalid,
+                "a count with this id is already running",
+            ));
+        }
+        let ctl = Arc::new(CountCtl::default());
+        counts.running.insert(id.to_string(), ctl.clone());
+        Ok(ctl)
+    }
+
+    /// Stops the count started with `count_id` ([`Self::table_count_with_id`]): a filtered
+    /// count does not start its statement, or the statement is interrupted on the browse
+    /// connection (which stays usable), and the count fails with `Cancelled`; an unfiltered
+    /// one only stops before it starts. The driver interrupts the count's statement and
+    /// nothing else: its cancel is only armed while the statement holds the connection
+    /// alone (after a commit or a page it waited behind) and is never sent once the
+    /// statement returned (`Session::query_cancellable`). Re-sent every
+    /// [`CANCEL_RESEND_INTERVAL`] while armed, until the count returns, for at most
+    /// [`CANCEL_TIMEOUT`]: an error when it still runs then (e.g. still queued behind a
+    /// commit; it stops once it gets the connection). An id that is not running is
+    /// remembered (the cancel may have overtaken its count) and `Ok`.
+    pub async fn table_count_cancel(&self, workspace_id: &str, count_id: &str) -> AppResult<()> {
+        let ctl = {
+            let mut st = self.state();
+            let counts = &mut st
+                .workspaces
+                .get_mut(workspace_id)
+                .ok_or_else(|| workspace_not_found(workspace_id))?
+                .counts;
+            match counts.running.get(count_id) {
+                Some(ctl) => ctl.clone(),
+                None => {
+                    if !counts.cancelled_early.iter().any(|c| c == count_id) {
+                        if counts.cancelled_early.len() == EARLY_CANCELS_KEPT {
+                            counts.cancelled_early.pop_front();
+                        }
+                        counts.cancelled_early.push_back(count_id.to_string());
+                    }
+                    return Ok(());
+                }
+            }
+        };
+        ctl.cancel.request();
+        if ctl.cancelling.swap(true, SeqCst) {
+            return Ok(());
+        }
+        let ctl = &*ctl;
+        resend_cancel(&ctl.finished, move || async move {
+            ctl.cancel.send().await.map(|_| ())
         })
         .await
     }
@@ -2285,10 +2464,10 @@ fn history_entry(
     let (elapsed_ms, rows, error) = match result {
         Ok(o) => (
             Some(o.elapsed_ms),
-            o.result
-                .as_ref()
-                .map(|r| r.rows.len() as u64)
-                .or(o.rows_affected),
+            // A command's own count first: rows a PostgreSQL rule returned with it are not
+            // the rows it wrote.
+            o.rows_affected
+                .or_else(|| o.result.as_ref().map(|r| r.rows.len() as u64)),
             None,
         ),
         Err(e) => (None, None, Some(e.message.clone())),
@@ -2418,6 +2597,40 @@ impl SessionManager {
     }
 }
 
+// ---- Metrics boards (storage in boards.rs) ----
+
+impl SessionManager {
+    pub async fn boards_list(&self, connection_id: &str) -> AppResult<Vec<BoardSummary>> {
+        let (st, id) = (self.store.clone(), connection_id.to_string());
+        blocking(move || boards::list(&st, &id)).await
+    }
+
+    pub async fn board_get(&self, board_id: &str) -> AppResult<Board> {
+        let (st, id) = (self.store.clone(), board_id.to_string());
+        blocking(move || boards::get(&st, &id)).await
+    }
+
+    /// Validates `board` in the dialect of its saved connection (unknown → `NotFound`,
+    /// MongoDB → `Invalid`), then saves it (see [`boards::save`]).
+    pub async fn board_save(&self, board: Board) -> AppResult<BoardSaveOutcome> {
+        let st = self.store.clone();
+        blocking(move || {
+            let dialect = st
+                .get(&board.connection_id)?
+                .kind
+                .dialect()
+                .ok_or_else(|| AppError::new(ErrorKind::Invalid, boards::NO_SQL_BOARDS))?;
+            boards::save(&st, board, dialect)
+        })
+        .await
+    }
+
+    pub async fn board_delete(&self, board_id: &str) -> AppResult<()> {
+        let (st, id) = (self.store.clone(), board_id.to_string());
+        blocking(move || boards::delete(&st, &id)).await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -2441,6 +2654,35 @@ mod tests {
     const WAIT: Duration = Duration::from_secs(10);
     const INFINITE_CTE: &str = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c) \
                                 SELECT count(*) FROM c";
+
+    #[test]
+    fn history_counts_a_command_by_its_row_count_even_with_rows() {
+        let set = |n: usize| ResultSet {
+            columns: vec![crate::driver::ColumnMeta {
+                name: "answer".into(),
+                type_name: String::new(),
+            }],
+            rows: vec![vec![CellValue::Int(42)]; n],
+            truncated: false,
+        };
+        let rows = |result: Option<ResultSet>, rows_affected: Option<u64>| {
+            history_entry(
+                "c",
+                "q",
+                &Ok(StatementOutcome {
+                    result,
+                    rows_affected,
+                    elapsed_ms: 1,
+                }),
+            )
+            .rows
+        };
+        // A PostgreSQL INSERT whose DO ALSO SELECT rule sent one row: 3 rows inserted.
+        assert_eq!(rows(Some(set(1)), Some(3)), Some(3));
+        assert_eq!(rows(Some(set(2)), None), Some(2));
+        assert_eq!(rows(None, Some(5)), Some(5));
+        assert_eq!(rows(None, None), None);
+    }
 
     struct Fx {
         _dir: tempfile::TempDir,
@@ -3335,7 +3577,7 @@ mod tests {
                     "foreignKeys": true, "documents": false, "databaseSwitch": false,
                     "throughput": false, "boards": false, "diagrams": true,
                     "structureEditing": driver::structure_editing_ready(DriverKind::Sqlite),
-                    "processes": false}})
+                    "users": false, "processes": false}})
         );
         let rate = Throughput {
             read_per_sec: 1200,
@@ -3535,6 +3777,7 @@ mod tests {
                 table_info_gen: 0,
                 applying: None,
                 reconnecting: false,
+                counts: Counts::default(),
                 database: None,
                 traffic: Default::default(),
                 measured: false,
@@ -3784,6 +4027,7 @@ mod tests {
                 table_info_gen: 0,
                 applying: None,
                 reconnecting: false,
+                counts: Counts::default(),
                 database: None,
                 traffic: Default::default(),
                 measured: false,
@@ -3983,6 +4227,7 @@ mod tests {
                 table_info_gen: 0,
                 applying: None,
                 reconnecting: false,
+                counts: Counts::default(),
                 database: None,
                 traffic: Default::default(),
                 measured: false,
@@ -4153,6 +4398,7 @@ mod tests {
                 table_info_gen: 0,
                 applying: None,
                 reconnecting: false,
+                counts: Counts::default(),
                 database: None,
                 traffic: Default::default(),
                 measured: false,
@@ -4227,6 +4473,162 @@ mod tests {
                 .kind,
             ErrorKind::Invalid
         );
+    }
+
+    /// A filter SQLite takes seconds to evaluate (a recursive count to a billion).
+    fn slow_filter() -> Filter {
+        filter(
+            None,
+            FilterOp::Raw,
+            &["(WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c \
+               WHERE x < 1000000000) SELECT count(*) FROM c) > 0"],
+        )
+    }
+
+    /// The ctl of count `id`, once its statement runs on the browse connection.
+    async fn running_count(fx: &Fx, ws: &str, id: &str) -> Arc<CountCtl> {
+        tokio::time::timeout(WAIT, async {
+            loop {
+                let ctl = fx.mgr.state().workspaces[ws].counts.running.get(id).cloned();
+                if let Some(ctl) = ctl.filter(|c| c.cancel.is_armed()) {
+                    return ctl;
+                }
+                tokio::time::sleep(POLL).await;
+            }
+        })
+        .await
+        .expect("the count never started")
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn count_cancel_stops_a_running_count_and_the_browse_connection_stays_usable() {
+        let fx = fixture();
+        let ws = sqlite_ws(&fx).await.workspace_id;
+        let items = obj(Some("main"), "items");
+        let slow = vec![slow_filter()];
+        let count = {
+            let (mgr, ws, items) = (fx.mgr.clone(), ws.clone(), items.clone());
+            tokio::spawn(async move {
+                mgr.table_count_with_id(&ws, &items, &slow, FilterCombine::And, 10, Some("c1"))
+                    .await
+            })
+        };
+        running_count(&fx, &ws, "c1").await;
+        let started = Instant::now();
+        tokio::time::timeout(WAIT, fx.mgr.table_count_cancel(&ws, "c1"))
+            .await
+            .expect("cancel timed out")
+            .unwrap();
+        let res = tokio::time::timeout(WAIT, count).await.unwrap().unwrap();
+        assert_eq!(res.unwrap_err().kind, ErrorKind::Cancelled);
+        assert!(started.elapsed() < CANCEL_TIMEOUT);
+        assert!(fx.mgr.state().workspaces[&ws].counts.running.is_empty());
+        // The browse connection goes on: a page, then counts with and without filters.
+        let rows = fx.mgr.table_page(&ws, &page(items.clone(), vec![])).await;
+        assert_eq!(rows.unwrap().rows.len(), 2);
+        let only_b = vec![filter(Some("name"), FilterOp::Eq, &["b"])];
+        let n = fx
+            .mgr
+            .table_count_with_id(&ws, &items, &only_b, FilterCombine::And, 10, Some("c2"))
+            .await;
+        assert_eq!(n.unwrap(), RowCount::Exact(1));
+        let n = fx
+            .mgr
+            .table_count_with_id(&ws, &items, &[], FilterCombine::And, 10, Some("c3"))
+            .await;
+        assert_eq!(n.unwrap(), RowCount::Exact(2));
+        assert!(fx.mgr.state().workspaces[&ws].counts.running.is_empty());
+        // A cancel once it ended is a no-op.
+        fx.mgr.table_count_cancel(&ws, "c2").await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn count_cancel_that_overtakes_its_count_stops_it_at_once() {
+        let fx = fixture();
+        let ws = sqlite_ws(&fx).await.workspace_id;
+        let items = obj(Some("main"), "items");
+        let slow = vec![slow_filter()];
+        // The cancel command arrives first: the count never runs its statement.
+        fx.mgr.table_count_cancel(&ws, "early").await.unwrap();
+        let started = Instant::now();
+        let e = fx
+            .mgr
+            .table_count_with_id(&ws, &items, &slow, FilterCombine::And, 10, Some("early"))
+            .await
+            .unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Cancelled);
+        assert!(started.elapsed() < Duration::from_secs(1));
+        // Used once: the same id counts normally afterwards.
+        let n = fx
+            .mgr
+            .table_count_with_id(&ws, &items, &[], FilterCombine::And, 10, Some("early"))
+            .await;
+        assert_eq!(n.unwrap(), RowCount::Exact(2));
+        // Only the latest early cancels are kept.
+        for i in 0..=EARLY_CANCELS_KEPT {
+            fx.mgr.table_count_cancel(&ws, &format!("e{i}")).await.unwrap();
+        }
+        let counts = |id: &str| {
+            let (mgr, ws, items) = (fx.mgr.clone(), ws.clone(), items.clone());
+            let id = id.to_string();
+            async move {
+                mgr.table_count_with_id(&ws, &items, &[], FilterCombine::And, 10, Some(&id))
+                    .await
+            }
+        };
+        assert_eq!(counts("e0").await.unwrap(), RowCount::Exact(2));
+        let last = format!("e{EARLY_CANCELS_KEPT}");
+        assert_eq!(counts(&last).await.unwrap_err().kind, ErrorKind::Cancelled);
+        assert_eq!(
+            fx.mgr.table_count_cancel("nope", "x").await.unwrap_err().kind,
+            ErrorKind::NotFound
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cancel_still_unfinished_at_its_deadline_is_an_error() {
+        let sends = AtomicUsize::new(0);
+        let e = resend_cancel(&AtomicBool::new(false), || async {
+            sends.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Connection);
+        assert!(e.message.contains("still running"), "{}", e.message);
+        assert!(sends.load(Ordering::SeqCst) > 1, "re-sent until the deadline");
+        // Finished: Ok, nothing sent.
+        let none = resend_cancel(&AtomicBool::new(true), || async {
+            Err(AppError::new(ErrorKind::Invalid, "nothing runs: never sent"))
+        })
+        .await;
+        assert!(none.is_ok());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn count_ids_are_unique_while_running() {
+        let fx = fixture();
+        let ws = sqlite_ws(&fx).await.workspace_id;
+        let items = obj(Some("main"), "items");
+        let slow = vec![slow_filter()];
+        let count = {
+            let (mgr, ws, items, slow) = (fx.mgr.clone(), ws.clone(), items.clone(), slow.clone());
+            tokio::spawn(async move {
+                mgr.table_count_with_id(&ws, &items, &slow, FilterCombine::And, 10, Some("dup"))
+                    .await
+            })
+        };
+        running_count(&fx, &ws, "dup").await;
+        let e = fx
+            .mgr
+            .table_count_with_id(&ws, &items, &[], FilterCombine::And, 10, Some("dup"))
+            .await
+            .unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Invalid);
+        // The refused one left the running count (and its cancel) alone.
+        fx.mgr.table_count_cancel(&ws, "dup").await.unwrap();
+        let res = tokio::time::timeout(WAIT, count).await.unwrap().unwrap();
+        assert_eq!(res.unwrap_err().kind, ErrorKind::Cancelled);
     }
 
     #[tokio::test]
@@ -5443,6 +5845,7 @@ mod tests {
             table_info_gen: 0,
             applying: None,
             reconnecting: false,
+            counts: Counts::default(),
             database: None,
             traffic,
             measured,
@@ -5557,6 +5960,41 @@ mod tests {
         let mut tunneled = socket.clone();
         tunneled.ssh = Some(ssh(SshAuth::Password));
         assert!(workspace_capabilities(&tunneled).throughput);
+    }
+
+    /// A board needs a saved connection; it is stored, read and deleted by id.
+    #[tokio::test]
+    async fn board_crud_needs_a_saved_connection() {
+        let fx = fixture();
+        let board = |connection_id: &str| boards::Board {
+            id: String::new(),
+            connection_id: connection_id.into(),
+            name: "Board 1".into(),
+            version: boards::BOARD_VERSION,
+            locked: false,
+            widgets: vec![],
+            updated_at: 0,
+        };
+        let e = fx.mgr.board_save(board("nope")).await.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::NotFound, "{}", e.message);
+        assert!(fx.mgr.boards_list("nope").await.unwrap().is_empty());
+
+        let conn = fx
+            .mgr
+            .save_connection(sqlite_cfg(&fx), None, None)
+            .await
+            .unwrap();
+        let BoardSaveOutcome::Saved(saved) = fx.mgr.board_save(board(&conn.id)).await.unwrap()
+        else {
+            panic!("not saved");
+        };
+        assert_eq!(fx.mgr.board_get(&saved.id).await.unwrap(), saved);
+        assert_eq!(fx.mgr.boards_list(&conn.id).await.unwrap().len(), 1);
+        fx.mgr.board_delete(&saved.id).await.unwrap();
+        let e = fx.mgr.board_get(&saved.id).await.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::NotFound, "{}", e.message);
+        // Deleting again is fine.
+        fx.mgr.board_delete(&saved.id).await.unwrap();
     }
 
     // ---- ER diagrams: the schema graph read on a dedicated session ----

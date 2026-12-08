@@ -4,7 +4,7 @@ Stack: React 19, TypeScript, Zustand 5 (stores in `src/stores/`), Tailwind 4, Gl
 Grid (canvas), CodeMirror 6, icons from `lucide-react` (plus our own SVGs). Feature code
 lives in `src/features/<area>/`: `chrome` (toolbar, status pill, window controls, open
 connections column, tooltips), `connections`, `editor`, `grid`, `palette` (Open anything),
-`safety`, `settings`, `sidebar`, `structure`, `workspace` (tab bar, tab content).
+`safety`, `settings`, `sidebar`, `structure`, `transfer` (progress and the transfer center of exports and imports; `stores/transfers.ts` holds them per application, progress coalesced to one store update per 250 ms, a bounded history of finished jobs; names, paths and errors are data: text nodes cut with `tipIfCut`, never a link), `workspace` (tab bar, tab content).
 The UI follows the redesign spec `docs/superpowers/specs/2026-10-19-tablemax-ui-redesign-design.md`
 (its dated amendments record what was built).
 

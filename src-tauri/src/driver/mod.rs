@@ -1,3 +1,5 @@
+pub mod accounts;
+pub mod cancel;
 pub mod catalog;
 pub mod ddl;
 pub mod dml;
@@ -26,6 +28,7 @@ use crate::relay::Route;
 use crate::store::MongoSettings;
 use crate::traffic::Traffic;
 use crate::value::CellValue;
+use cancel::StatementCancel;
 use catalog::{Catalog, DbRoutine};
 use dml::ApplyOutcome;
 use graph::SchemaGraph;
@@ -203,6 +206,85 @@ pub trait Canceller: Send + Sync {
     async fn cancel(&self) -> AppResult<()>;
 }
 
+/// One message of [`Session::stream_rows`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum RowBatch {
+    /// The statement's columns: the first message, sent once.
+    Columns(Vec<ColumnMeta>),
+    /// The next rows (1 to `STREAM_BATCH_ROWS`), every value whole.
+    Rows(Vec<Vec<CellValue>>),
+}
+
+/// Where [`Session::stream_rows`] sends its batches. A bounded channel: when it is full the
+/// driver waits (and the server with it), so a slow reader slows the read down instead of
+/// filling memory.
+pub type RowSender = tokio::sync::mpsc::Sender<RowBatch>;
+
+/// Rows per `RowBatch::Rows`.
+pub const STREAM_BATCH_ROWS: usize = 256;
+/// Batches a stream's channel holds: with `STREAM_BATCH_ROWS`, what may wait in memory
+/// between the driver and its reader.
+pub const STREAM_QUEUE: usize = 4;
+
+/// Groups the rows of a stream into `RowBatch::Rows` of `STREAM_BATCH_ROWS` and counts them.
+#[derive(Default)]
+pub(crate) struct RowBuffer {
+    rows: Vec<Vec<CellValue>>,
+    count: u64,
+}
+
+impl RowBuffer {
+    /// Adds a row; returns the batch to send once it is full.
+    pub(crate) fn push(&mut self, row: Vec<CellValue>) -> Option<RowBatch> {
+        self.rows.push(row);
+        self.count += 1;
+        (self.rows.len() == STREAM_BATCH_ROWS).then(|| {
+            RowBatch::Rows(std::mem::replace(
+                &mut self.rows,
+                Vec::with_capacity(STREAM_BATCH_ROWS),
+            ))
+        })
+    }
+
+    /// The last, partial batch (`None` when nothing is left).
+    pub(crate) fn rest(&mut self) -> Option<RowBatch> {
+        (!self.rows.is_empty()).then(|| RowBatch::Rows(std::mem::take(&mut self.rows)))
+    }
+
+    /// Rows pushed so far.
+    pub(crate) fn count(&self) -> u64 {
+        self.count
+    }
+
+    /// Sends the last batch: the row count, or `Cancelled` when the reader is gone.
+    pub(crate) async fn finish(mut self, out: &RowSender) -> AppResult<u64> {
+        if let Some(batch) = self.rest() {
+            out.send(batch).await.map_err(|_| stream_cancelled())?;
+        }
+        Ok(self.count)
+    }
+}
+
+/// A stream ended by a cancel or by its reader going away.
+pub(crate) fn stream_cancelled() -> AppError {
+    AppError::new(ErrorKind::Cancelled, "query cancelled")
+}
+
+/// A statement `stream_rows` refuses: not a plain read, or no result columns.
+pub(crate) fn not_a_read() -> AppError {
+    AppError::new(ErrorKind::Invalid, "only a read-only query can be exported")
+}
+
+/// `stream_rows` runs reads only, whatever the safe mode: refused before anything runs
+/// unless the safe-mode classifier calls `sql` a plain read (a write, a lock, a side-effect
+/// function, several statements: never streamed). Each driver also requires result columns.
+pub(crate) fn refuse_unless_read(d: Dialect, sql: &str) -> AppResult<()> {
+    match crate::safety::classify(d, sql) {
+        crate::safety::StatementClass::Read => Ok(()),
+        _ => Err(not_a_read()),
+    }
+}
+
 /// What every live session does, whatever its data model: list, count, cancel, close.
 /// All methods take `&self`: each driver guards its connection with an internal mutex
 /// so `canceller()` stays usable during a running call. A cancelled call returns
@@ -241,6 +323,21 @@ pub trait Session: SessionBase {
     /// `query` with text and JSON values whole (no `TEXT_PREVIEW_CHARS` cut); bytes stay
     /// a preview. For loading one cell to edit it.
     async fn query_full(&self, stmt: &Statement) -> AppResult<ResultSet>;
+    /// `query` that `cancel` stops: the driver arms it only once the statement holds the
+    /// connection alone (after a commit or page in progress there), so its cancel never
+    /// interrupts anything else, and disarms it before releasing the connection. A cancel
+    /// requested before is `Cancelled` without running anything. The default (no driver
+    /// support) only honours a cancel requested before it starts.
+    async fn query_cancellable(
+        &self,
+        stmt: &Statement,
+        cancel: &StatementCancel,
+    ) -> AppResult<ResultSet> {
+        if cancel.is_requested() {
+            return Err(cancel::cancelled());
+        }
+        self.query(stmt).await
+    }
     /// Runs `stmts` in one transaction (see `dml`): each statement whose `expect_one` flag
     /// is set must touch exactly one row. At the first error or other row count everything
     /// is rolled back and the outcome says which statement failed and why (the database's
@@ -265,6 +362,18 @@ pub trait Session: SessionBase {
     /// number of catalog reads (`graph`); `None` = the default schema of the engine.
     /// Cancellable through `canceller()`. `Invalid` where the driver has none.
     async fn schema_graph(&self, _schema: Option<&str>) -> AppResult<SchemaGraph> {
+        Err(not_supported())
+    }
+    /// Runs one statement and sends its rows to `out` as they are read, for a file export:
+    /// `RowBatch::Columns` once, then `RowBatch::Rows` of at most `STREAM_BATCH_ROWS` rows.
+    /// No row limit, every value whole (text, JSON and bytes: `CellValue::Bytes.hex_preview`
+    /// holds all `len * 2` digits). Returns the number of rows. A cancel through
+    /// `canceller()` ends it as `Cancelled`; so does a receiver that goes away (the read
+    /// stops on the server and the session stays usable, no lock or transaction left).
+    /// Reads only: a statement the safe-mode classifier does not call a plain read
+    /// (`safety::classify`), one that returns no columns, or more than one statement is
+    /// `Invalid`, refused before anything runs. Nothing else runs on the session meanwhile.
+    async fn stream_rows(&self, _stmt: &Statement, _out: RowSender) -> AppResult<u64> {
         Err(not_supported())
     }
 }
@@ -344,6 +453,9 @@ pub struct Capabilities {
     pub boards: bool,
     /// ER diagrams of a schema (`Session::schema_graph`): the SQL drivers.
     pub diagrams: bool,
+    /// Users and privileges can be read (`driver::accounts`). Off everywhere until the
+    /// Users and Privileges dialog is complete (user management étape 1, last task).
+    pub users: bool,
     /// The Process List (`processes::*`). Off everywhere until the dialog ships; the
     /// backend does not read it (it refuses by dialect).
     pub processes: bool,
@@ -382,6 +494,7 @@ pub fn capabilities(kind: DriverKind) -> Capabilities {
         structure_editing: structure_editing_ready(kind),
         boards: false,
         diagrams: true,
+        users: false,
         processes: false,
     };
     match kind {
@@ -409,6 +522,7 @@ pub fn capabilities(kind: DriverKind) -> Capabilities {
             structure_editing: false,
             boards: false,
             diagrams: false,
+            users: false,
             processes: false,
         },
         DriverKind::Redis => Capabilities {
@@ -424,6 +538,7 @@ pub fn capabilities(kind: DriverKind) -> Capabilities {
             structure_editing: false,
             boards: false,
             diagrams: false,
+            users: false,
             processes: false,
         },
     }
@@ -491,6 +606,7 @@ mod tests {
             structure_editing: false,
             boards: false,
             diagrams: true,
+            users: false,
             processes: false,
         };
         assert_eq!(
@@ -533,6 +649,7 @@ mod tests {
             structure_editing: false,
             boards: false,
             diagrams: false,
+            users: false,
             processes: false,
         };
         assert_eq!(capabilities(DriverKind::MongoDb), only_documents);
@@ -551,6 +668,7 @@ mod tests {
             structure_editing: false,
             boards: false,
             diagrams: false,
+            users: false,
             processes: false,
         };
         assert_eq!(capabilities(DriverKind::Redis), only_keys);
@@ -569,7 +687,7 @@ mod tests {
                 "foreignKeys": true, "documents": false, "databaseSwitch": true,
                 "throughput": true, "boards": false, "diagrams": true,
                 "structureEditing": structure_editing_ready(DriverKind::Postgres),
-                "processes": false
+                "users": false, "processes": false
             })
         );
         let wire = serde_json::to_value(capabilities(DriverKind::Redis)).unwrap();
@@ -637,6 +755,98 @@ mod tests {
     }
 
     impl DocumentSession for StubDocuments {}
+
+    /// A SQL session that keeps every default method (`stream_rows`).
+    #[async_trait]
+    impl Session for StubDocuments {
+        fn dialect(&self) -> Dialect {
+            Dialect::Sqlite
+        }
+        async fn query(&self, _stmt: &Statement) -> AppResult<ResultSet> {
+            Err(not_supported())
+        }
+        async fn query_full(&self, _stmt: &Statement) -> AppResult<ResultSet> {
+            Err(not_supported())
+        }
+        async fn apply(&self, _stmts: &[Statement], _one: &[bool]) -> AppResult<ApplyOutcome> {
+            Err(not_supported())
+        }
+        async fn table_info(&self, _obj: &ObjectRef) -> AppResult<TableInfo> {
+            Err(not_supported())
+        }
+        async fn table_ddl(&self, _obj: &ObjectRef) -> AppResult<String> {
+            Err(not_supported())
+        }
+        async fn execute(&self, _sql: &str) -> AppResult<StatementOutcome> {
+            Err(not_supported())
+        }
+        async fn list_routines(&self, _schema: Option<&str>) -> AppResult<Vec<DbRoutine>> {
+            Err(not_supported())
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_rows_is_not_supported_by_default() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(STREAM_QUEUE);
+        let stmt = Statement {
+            sql: "SELECT 1".into(),
+            params: vec![],
+        };
+        let err = StubDocuments.stream_rows(&stmt, tx).await.unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Invalid);
+        assert!(
+            err.message.contains("not supported by this connection"),
+            "{}",
+            err.message
+        );
+        assert!(rx.recv().await.is_none(), "nothing sent");
+    }
+
+    #[tokio::test]
+    async fn row_buffer_sends_full_batches_then_the_rest() {
+        let row = |i: i64| vec![CellValue::Int(i)];
+        let mut buf = RowBuffer::default();
+        let mut sent = Vec::new();
+        for i in 0..(2 * STREAM_BATCH_ROWS as i64 + 3) {
+            if let Some(batch) = buf.push(row(i)) {
+                sent.push(batch);
+            }
+        }
+        assert_eq!(sent.len(), 2, "two full batches");
+        for (b, batch) in sent.iter().enumerate() {
+            let RowBatch::Rows(rows) = batch else {
+                panic!("rows expected");
+            };
+            assert_eq!(rows.len(), STREAM_BATCH_ROWS);
+            assert_eq!(rows[0], row((b * STREAM_BATCH_ROWS) as i64));
+        }
+        assert_eq!(buf.count(), 2 * STREAM_BATCH_ROWS as u64 + 3);
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(STREAM_QUEUE);
+        assert_eq!(
+            buf.finish(&tx).await.unwrap(),
+            2 * STREAM_BATCH_ROWS as u64 + 3
+        );
+        let last = rx.recv().await.unwrap();
+        assert_eq!(
+            last,
+            RowBatch::Rows((2 * STREAM_BATCH_ROWS as i64..).take(3).map(row).collect())
+        );
+        // Nothing left: no empty batch.
+        assert_eq!(RowBuffer::default().finish(&tx).await.unwrap(), 0);
+        drop(tx);
+        assert!(rx.recv().await.is_none());
+
+        // A reader that is gone ends the stream as Cancelled.
+        let mut buf = RowBuffer::default();
+        buf.push(row(1));
+        let (tx, rx) = tokio::sync::mpsc::channel(STREAM_QUEUE);
+        drop(rx);
+        assert_eq!(
+            buf.finish(&tx).await.unwrap_err().kind,
+            ErrorKind::Cancelled
+        );
+    }
 
     /// A key-value session that implements nothing: the trait's default bodies.
     struct StubKeys;

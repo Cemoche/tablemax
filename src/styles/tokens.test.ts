@@ -1,6 +1,7 @@
 /// <reference types="node" />
 import { readFileSync } from "node:fs";
 import { expect, test } from "vitest";
+import { FADED_ALPHA } from "../features/diagram/draw";
 import { contrastRatio } from "../lib/contrast";
 
 // Read from disk (path from the repo root, where vitest runs): vitest replaces CSS
@@ -277,6 +278,24 @@ test("driver tiles: each engine's monogram reads 4.5:1 on its tile, the same in 
   }
 });
 
+test("the SQL Server tile: its monogram reads 4.5:1 on a colour no other engine has, the same in both themes (#327)", () => {
+  const light = values(LIGHT);
+  expect(light["--driver-ms"]).toMatch(/^#[0-9A-F]{6}$/i);
+  expect(light["--driver-ms-text"]).toMatch(/^#[0-9A-F]{6}$/i);
+  expect(contrastRatio(light["--driver-ms-text"], light["--driver-ms"])).toBeGreaterThanOrEqual(4.5);
+  const tiles = Object.keys(light).filter((k) => /^--driver-[a-z]+$/.test(k) && k !== "--driver-ms");
+  expect(tiles.length).toBeGreaterThanOrEqual(5);
+  for (const t of tiles) expect(light[t].toLowerCase(), t).not.toBe(light["--driver-ms"].toLowerCase());
+  for (const selector of [DARK_MEDIA, DARK_FORCED]) {
+    expect(values(selector)["--driver-ms"], selector).toBeUndefined();
+    expect(values(selector)["--driver-ms-text"], selector).toBeUndefined();
+  }
+  // Exposed to Tailwind as bg-driver-ms / text-driver-ms-text.
+  const index = readFileSync("src/index.css", "utf8");
+  expect(index).toContain("--color-driver-ms: var(--driver-ms);");
+  expect(index).toContain("--color-driver-ms-text: var(--driver-ms-text);");
+});
+
 test("connection colour dots (list, form swatches) stand out from the content (3:1) in both themes (#88)", () => {
   for (const selector of [LIGHT, DARK_MEDIA, DARK_FORCED]) {
     const v = values(selector);
@@ -296,6 +315,26 @@ test("connection list rows: the subtitle reads 4.5:1 at rest, hovered and select
     // Selected rows show the subtitle in --text (--text-2 is 3.9:1 on the light --sel).
     expect(ratio("--text", "--sel"), `${selector} selected`).toBeGreaterThanOrEqual(4.5);
   }
+});
+
+test("board list rows: the name and the widget count read 4.5:1 at rest, hovered and selected, in every theme (metrics boards)", () => {
+  // features/boards/BoardList: rows on the list's --side, hovered --seg-sel, selected --sel.
+  for (const selector of [LIGHT, DARK_MEDIA, DARK_FORCED]) {
+    const v = { ...values(LIGHT), ...values(selector) };
+    const ratio = (fg: string, bg: string) => contrastRatio(v[fg], v[bg]);
+    for (const bg of ["--side", "--seg-sel", "--sel"]) {
+      expect(ratio("--text", bg), `${selector} name on ${bg}`).toBeGreaterThanOrEqual(4.5);
+    }
+    // The count is in --text-2 at rest only: hovered and selected rows show it in --text
+    // (--text-2 is under 4.5:1 on the light --seg-sel and on --sel).
+    expect(ratio("--text-2", "--side"), `${selector} count at rest`).toBeGreaterThanOrEqual(4.5);
+    expect(ratio("--text", "--seg-sel"), `${selector} count hovered`).toBeGreaterThanOrEqual(4.5);
+    expect(ratio("--text", "--sel"), `${selector} count selected`).toBeGreaterThanOrEqual(4.5);
+  }
+  // Why the count changes colour: --text-2 does not make it on those two.
+  const light = values(LIGHT);
+  expect(contrastRatio(light["--text-2"], light["--seg-sel"])).toBeLessThan(4.5);
+  expect(contrastRatio(light["--text-2"], light["--sel"])).toBeLessThan(4.5);
 });
 
 test("sql_editor_contrast: the SQL text colours read 4.5:1 on the editor, the current-statement band and the selection, in both themes (#89, #156)", () => {
@@ -673,6 +712,66 @@ test("chart_series_contrast: each chart series and the axis read 3:1 on --conten
   // Exposed to Tailwind as fill-chart-<n>, stroke-chart-<n>, stroke-chart-grid, stroke-chart-axis.
   const index = readFileSync("src/index.css", "utf8");
   for (const t of [...CHART_SERIES, "--chart-grid", "--chart-axis"]) {
+    expect(index, t).toContain(`--color-${t.slice(2)}: var(${t});`);
+  }
+});
+
+// Every colour pair the ER diagram draws (features/diagram/draw.ts, diagramTheme.ts), in the
+// light block and both dark blocks.
+test("diagram_contrast: the diagram's texts read 4.5:1, its lines, marks and focus ring 3:1, in both themes (ER diagrams)", () => {
+  for (const selector of [LIGHT, DARK_MEDIA, DARK_FORCED]) {
+    const own = values(selector);
+    const v = { ...values(LIGHT), ...own };
+    const ratio = (fg: string, bg: string) => contrastRatio(v[fg], v[bg]);
+    for (const t of ["--diagram-line", "--diagram-match"]) expect(own[t], `${selector} ${t}`).toMatch(/^#[0-9A-F]{6}$/i);
+
+    // Text. Table names (--text) on a header (--grid-head), on a found table's header
+    // (--diagram-match) and on a name plate (both fills); column names on the rows (--row-a).
+    for (const bg of ["--grid-head", "--diagram-match", "--row-a"]) {
+      expect(ratio("--text", bg), `${selector} text on ${bg}`).toBeGreaterThanOrEqual(4.5);
+    }
+    // Column types, the PK / FK badges and "+ N more columns" (--text-2) on the rows; the
+    // "not found" note on a plain header (on a found one it is drawn in --text).
+    for (const bg of ["--row-a", "--grid-head"]) {
+      expect(ratio("--text-2", bg), `${selector} text-2 on ${bg}`).toBeGreaterThanOrEqual(4.5);
+    }
+    // Why not --text-2 on a found header: under 4.5:1 in light.
+    if (selector === LIGHT) expect(ratio("--text-2", "--diagram-match")).toBeLessThan(4.5);
+
+    // Lines (graphical objects, 3:1). Borders and links (--diagram-line) on the canvas
+    // (--content) and against a table's fills; the crow's foot marks and the "zero or one"
+    // circle (emptied with --content) are drawn with the same line.
+    // A found table's border and the line under its header lie against the match fill too.
+    for (const bg of ["--content", "--grid-head", "--row-a", "--diagram-match"]) {
+      expect(ratio("--diagram-line", bg), `${selector} line on ${bg}`).toBeGreaterThanOrEqual(3);
+    }
+    // The links of the selected or hovered table and its border (--accent-control), also when
+    // the search found that table (--diagram-match); they are wider too, so the colour is not
+    // the only cue.
+    for (const bg of ["--content", "--grid-head", "--row-a", "--diagram-match"]) {
+      expect(ratio("--accent-control", bg), `${selector} active line on ${bg}`).toBeGreaterThanOrEqual(3);
+    }
+    // The other links while a table is selected: faded (FADED_ALPHA over the canvas), still 3:1,
+    // and quieter than a plain link.
+    const faded = over(v["--diagram-line"], v["--content"], FADED_ALPHA);
+    expect(contrastRatio(faded, v["--content"]), `${selector} faded line`).toBeGreaterThanOrEqual(3);
+    expect(contrastRatio(faded, v["--content"]), `${selector} faded vs plain`).toBeLessThan(ratio("--diagram-line", "--content"));
+
+    // A found table: its bar is drawn in --text on the match fill (4.5:1 above); the fill
+    // itself is a tint, told apart from a plain header by the bar, not by its colour.
+    expect(v["--diagram-match"].toUpperCase(), `${selector} match differs`).not.toBe(v["--grid-head"].toUpperCase());
+
+    // The focus ring of the focused table: the inner band (--focus-ring-inner) inside the box,
+    // on its fills, and 3:1 apart from the outer band (--accent), which sits on the canvas edge.
+    for (const bg of ["--content", "--grid-head", "--row-a", "--diagram-match"]) {
+      expect(ratio("--focus-ring-inner", bg), `${selector} focus inner on ${bg}`).toBeGreaterThanOrEqual(3);
+    }
+    expect(ratio("--accent", "--focus-ring-inner"), `${selector} focus bands`).toBeGreaterThanOrEqual(3);
+    expect(ratio("--accent", "--content"), `${selector} focus outer on content`).toBeGreaterThanOrEqual(3);
+  }
+  // Exposed to Tailwind (the Tables panel and the toolbar of the next tasks use the same colours).
+  const index = readFileSync("src/index.css", "utf8");
+  for (const t of ["--diagram-line", "--diagram-match"]) {
     expect(index, t).toContain(`--color-${t.slice(2)}: var(${t});`);
   }
 });
