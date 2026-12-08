@@ -4,15 +4,19 @@
 //! Cancel: every call of a session races its session's cancel signal, so `canceller()`
 //! returns at once from whatever is in flight (`Cancelled`; the abandoned operation's
 //! connection is dropped by the driver). Reads that can run long carry a `maxTimeMS`, so
-//! nothing abandoned keeps running on the server.
+//! nothing abandoned keeps running on the server. The document reads of one collection
+//! (`query`) also race a signal of their own (`reads_canceller`), so the interface stops
+//! one tab's query without failing what the rest of the workspace has in flight.
 
 pub mod bson_value;
 pub mod input;
 pub mod options;
+pub mod query;
 
+use std::collections::HashMap;
 use std::future::Future;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -23,8 +27,7 @@ use tokio::sync::Notify;
 
 use super::catalog::{Catalog, CatalogTable};
 use super::{
-    AnySession, Canceller, ConnectParams, DbObject, DocumentSession, ObjectKind, ObjectRef,
-    RowCount, SessionBase,
+    AnySession, Canceller, ConnectParams, DbObject, ObjectKind, ObjectRef, RowCount, SessionBase,
 };
 use crate::error::{AppError, AppResult, ErrorKind};
 
@@ -188,6 +191,8 @@ pub async fn connect_mongo(p: &ConnectParams) -> AppResult<AnySession> {
         version,
         database,
         cancel: Arc::new(Notify::new()),
+        read_scopes: Mutex::default(),
+        id_sorted: Mutex::default(),
         closed: AtomicBool::new(false),
     })))
 }
@@ -200,6 +205,13 @@ pub struct MongoSession {
     database: Option<String>,
     /// Woken by the canceller: every call in flight returns `Cancelled`.
     cancel: Arc<Notify>,
+    /// Cancel signals of the document reads, one per collection that has (or had) reads
+    /// in flight, by [`MongoSession::scope_key`]. Short lock, never held across `.await`.
+    read_scopes: Mutex<HashMap<String, Arc<Notify>>>,
+    /// Whether a page without a sort of the user is sorted by `_id` (a plain collection)
+    /// or left in natural order (a view, a time series), by [`MongoSession::scope_key`]:
+    /// asked once per collection and session (`query`).
+    id_sorted: Mutex<HashMap<String, bool>>,
     closed: AtomicBool,
 }
 
@@ -230,6 +242,49 @@ impl MongoSession {
             _ = cancel => Err(cancelled()),
             r = fut => r,
         }
+    }
+
+    /// [`Self::run`] for a document read of `obj`: also given up (`Cancelled`) when the
+    /// reads of that collection are cancelled (`DocumentSession::reads_canceller`).
+    async fn run_read<T, F>(&self, obj: &ObjectRef, fut: F) -> AppResult<T>
+    where
+        F: Future<Output = AppResult<T>>,
+    {
+        let scope = self.read_scope(obj);
+        // Created before the read starts, as in `run`.
+        let scoped = scope.notified();
+        self.run(async {
+            tokio::select! {
+                biased;
+                _ = scoped => Err(cancelled()),
+                r = fut => r,
+            }
+        })
+        .await
+    }
+
+    /// `database.collection` of `obj` (a database name has no `.`): the key of its cancel
+    /// signal and of what the session remembers about it.
+    fn scope_key(&self, obj: &ObjectRef) -> String {
+        let db = obj
+            .schema
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(self.database.as_deref())
+            .unwrap_or_default();
+        format!("{db}.{}", obj.name)
+    }
+
+    /// The cancel signal of the document reads of `obj`.
+    fn read_scope(&self, obj: &ObjectRef) -> Arc<Notify> {
+        /// Signals kept before the ones nobody waits on are dropped.
+        const KEPT: usize = 64;
+        let mut scopes = self.read_scopes.lock().unwrap_or_else(|e| e.into_inner());
+        if scopes.len() >= KEPT {
+            scopes.retain(|_, signal| Arc::strong_count(signal) > 1);
+        }
+        scopes.entry(self.scope_key(obj)).or_default().clone()
     }
 
     fn db(&self, schema: Option<&str>) -> Option<Database> {
@@ -424,8 +479,6 @@ impl SessionBase for MongoSession {
         self.list_schemas().await
     }
 }
-
-impl DocumentSession for MongoSession {}
 
 #[cfg(test)]
 mod tests {

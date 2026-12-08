@@ -56,6 +56,13 @@ pub fn parse_object(field: &str, text: &str) -> AppResult<Option<Document>> {
     Ok(Some(doc))
 }
 
+/// One Extended JSON value the interface sends back (`field` names it in the error): a
+/// document's `_id` in the form a page gave it. Same reader and limits as [`parse_object`];
+/// the value is data to compare with, so no operator is looked for in it.
+pub fn parse_value(field: &str, text: &str) -> AppResult<Bson> {
+    read(text).map_err(|e| invalid(field, e))
+}
+
 /// The hint: an object gives the index keys, a JSON string or bare text (one line, not
 /// JSON5) the index name; `None` when blank.
 pub fn parse_hint(text: &str) -> AppResult<Option<Hint>> {
