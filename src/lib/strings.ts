@@ -874,6 +874,9 @@ export const strings = {
     "tab.reload": "Reload the data of the table tab",
     "workspace.reconnect": "Reconnect a disconnected connection",
     "editor.complete": "Show completions (SQL editor)",
+    "pane.split": "Split pane",
+    "pane.focusNext": "Next pane",
+    "pane.focusPrevious": "Previous pane",
   },
   session: {
     disconnected: "Disconnected",
