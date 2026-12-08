@@ -3,7 +3,7 @@ import { type KeyboardEvent, type RefObject, useEffect, useMemo, useRef, useStat
 import { useShallow } from "zustand/react/shallow";
 import { toAppError } from "../../lib/errors";
 import * as ipc from "../../lib/ipc";
-import { qualifiedName } from "../../lib/sqlIdent";
+import { firstRowsSql } from "../../lib/sqlIdent";
 import { strings } from "../../lib/strings";
 import { tipIfCut } from "../../lib/tooltip";
 import type { ColumnInfo, DbObject, DbRoutine } from "../../lib/types";
@@ -334,10 +334,7 @@ export function ObjectSidebar({ workspace }: { workspace: Workspace }) {
               label: S.menu.selectTop,
               ariaLabel: S.menu.copySelectTop,
               indent: true,
-              run: () =>
-                void copyText(
-                  `SELECT * FROM ${qualifiedName(sqlDialect(workspace), o.schema, o.name)} LIMIT 100;`,
-                ).catch(fail),
+              run: () => void copyText(firstRowsSql(sqlDialect(workspace), o.schema, o.name, 100)).catch(fail),
             },
           ]
         : []),

@@ -58,7 +58,7 @@ function App() {
   );
   const [importDialog, setImportDialog] = useState(false);
   /** Experimental features (`TABLEMAX_EXPERIMENTAL`), all off until the backend says otherwise. */
-  const [flags, setFlags] = useState<AppFlags>({ mongodb: false, redis: false });
+  const [flags, setFlags] = useState<AppFlags>({ mongodb: false, sqlserver: false, redis: false });
   useEffect(() => {
     let live = true;
     void (async () => {

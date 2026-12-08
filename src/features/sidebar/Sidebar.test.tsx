@@ -43,7 +43,7 @@ beforeEach(() => {
     focusSearch: false,
   });
   useSavedQueries.setState({ lists: {} });
-  useFlags.setState({ mongodb: false, redis: false });
+  useFlags.setState({ mongodb: false, sqlserver: false, redis: false });
   useKeyBrowser.setState({ scans: {}, keyspaces: {} });
   useWorkspaces.setState({ workspaces: [ws("w1"), ws("w2")], activeWorkspaceId: "w1", sidebarVisible: true });
   vi.mocked(ipc.objectsList).mockResolvedValue([{ schema: "public", name: "orders", kind: "table" }]);

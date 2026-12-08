@@ -79,6 +79,8 @@ export function isStructureEntryId(id: string): boolean {
  * suggestion, like its `column_<n>` name).
  */
 export const NEW_COLUMN_TYPE: Record<Dialect, string> = {
+  // SQL Server's structure is read-only for now (`STRUCTURE_EDITING`): not offered yet.
+  sqlServer: "nvarchar(255)",
   postgres: "text",
   mySql: "varchar(255)",
   sqlite: "TEXT",
