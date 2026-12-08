@@ -239,6 +239,20 @@ test("error shows message with Retry; connectionLost hints", async () => {
   expect(screen.getByTestId("footer-range")).toHaveTextContent("1 row");
 });
 
+test("Retry after a failed load works while changes are pending (a tab shown again)", async () => {
+  vi.mocked(ipc.tablePage).mockRejectedValueOnce({ kind: "connectionLost", message: "server gone" });
+  vi.mocked(ipc.tablePage).mockResolvedValue(lines(2));
+  vi.mocked(ipc.tableCount).mockResolvedValue({ t: "exact", v: 2 });
+  pending().toggleDelete("t1", obj, key(0));
+  render(<TableDataTab workspaceId="w1" tabId="t1" object={obj} dialect="postgres" />);
+  expect(await screen.findByText("server gone")).toBeInTheDocument();
+  await userEvent.click(screen.getByRole("button", { name: strings.grid.retry }));
+  await waitFor(() => expect(screen.getByTestId("footer-range")).toHaveTextContent("2 rows"));
+  expect(screen.queryByText("server gone")).toBeNull();
+  expect(screen.queryByText(strings.grid.commitOrDiscardFirst)).toBeNull();
+  expect(pending().count("t1")).toBe(1);
+});
+
 test("a read-only table shows why and offers no + Row", async () => {
   vi.mocked(ipc.tableInfo).mockResolvedValue(tableInfo({ rowKey: null, primaryKey: [] }));
   vi.mocked(ipc.tablePage).mockResolvedValue(lines(2));
@@ -441,7 +455,7 @@ test("the grid reports when its cell editor is open", async () => {
   act(() => grid!.editing!.onEditorOpen(true));
   expect(pending().editorOpen.t1).toBe(true);
   act(() => grid!.editing!.onEditorOpen(false));
-  expect(pending().editorOpen.t1).toBe(false);
+  expect(pending().editorOpen.t1).toBeUndefined();
 });
 
 test("the pending changes panel opens with the first change", async () => {
@@ -485,6 +499,23 @@ test("Row details shows the selected row, follows it and edits it through the st
   expect(screen.queryByRole("complementary", { name: strings.grid.rowDetails })).toBeNull();
   await userEvent.keyboard("{Control>} {/Control}");
   expect(screen.getByRole("complementary", { name: strings.grid.rowDetails })).toBeInTheDocument();
+});
+
+test("Row details: a new row's field typed into and erased again goes back to DEFAULT", async () => {
+  vi.mocked(ipc.tablePage).mockResolvedValue(lines(1));
+  vi.mocked(ipc.tableCount).mockResolvedValue({ t: "exact", v: 1 });
+  render(<TableDataTab workspaceId="w1" tabId="t1" object={obj} dialect="postgres" />);
+  await waitFor(() => expect(grid?.editing?.model.cell(0, 3).editable).toBe(true));
+  toggleDetails();
+  await userEvent.click(screen.getByRole("button", { name: strings.grid.addRow }));
+  act(() => grid!.editing!.onSelect(0));
+  const note = () => screen.getByLabelText("note") as HTMLTextAreaElement;
+  expect(note()).toHaveAttribute("placeholder", strings.grid.defaultText);
+  await userEvent.type(note(), "a");
+  expect(pending().toChanges("t1")).toEqual([{ kind: "insert", values: [["note", { t: "text", v: "a" }]] }]);
+  await userEvent.type(note(), "{Backspace}");
+  expect(pending().toChanges("t1")).toEqual([{ kind: "insert", values: [] }]);
+  expect(note()).toHaveAttribute("placeholder", strings.grid.defaultText);
 });
 
 /** `lines(n)` with the given `line` values (in that order) and notes. */
@@ -576,6 +607,30 @@ test("the filter bar reloads page 0 filtered and a capped count shows 500,000+",
   expect(screen.getByRole("button", { name: strings.filters.button(1) })).toBeInTheDocument();
 });
 
+test("applied filters survive a tab switch (the tab is unmounted, then shown again)", async () => {
+  vi.mocked(ipc.tablePage).mockResolvedValue(lines(3));
+  vi.mocked(ipc.tableCount).mockResolvedValue({ t: "exact", v: 3 });
+  const ui = <TableDataTab workspaceId="w1" tabId="t1" object={obj} dialect="postgres" />;
+  const first = render(ui);
+  await waitFor(() => expect(screen.getByTestId("footer-range")).toHaveTextContent("3 rows"));
+  await userEvent.click(screen.getByRole("button", { name: strings.filters.button(0) }));
+  await userEvent.selectOptions(screen.getByRole("combobox", { name: strings.filters.columnLabel(1) }), "note");
+  await userEvent.type(screen.getByRole("textbox", { name: strings.filters.valueLabel(1) }), "note 1{Enter}");
+  const filters = [{ column: "note", op: "eq", values: ["note 1"] }];
+  await waitFor(() => expect(ipc.tablePage).toHaveBeenLastCalledWith("w1", expect.objectContaining({ filters })));
+  first.unmount();
+  vi.mocked(ipc.tablePage).mockClear();
+  vi.mocked(ipc.tableCount).mockClear();
+  render(ui);
+  // The rows and the count come back filtered; the bar is open with the applied row.
+  await waitFor(() => expect(ipc.tablePage).toHaveBeenCalledWith("w1", expect.objectContaining({ offset: 0, filters })));
+  expect(ipc.tablePage).not.toHaveBeenCalledWith("w1", expect.objectContaining({ filters: [] }));
+  expect(ipc.tableCount).toHaveBeenCalledWith("w1", obj, filters, "and");
+  expect(screen.getByRole("button", { name: strings.filters.button(1) })).toBeInTheDocument();
+  expect(screen.getByRole("combobox", { name: strings.filters.columnLabel(1) })).toHaveDisplayValue("note");
+  expect(screen.getByRole("textbox", { name: strings.filters.valueLabel(1) })).toHaveValue("note 1");
+});
+
 test("sql_preview: the filter bar's SQL asks the backend for the page's WHERE of the checked rows, shown with its values", async () => {
   vi.mocked(ipc.tablePage).mockResolvedValue(lines(3));
   vi.mocked(ipc.tableCount).mockResolvedValue({ t: "exact", v: 3 });
@@ -642,11 +697,17 @@ test("a filter change with pending changes is blocked like a page change", async
   await userEvent.click(screen.getByRole("button", { name: strings.filters.button(0) }));
   await userEvent.selectOptions(screen.getByRole("combobox", { name: strings.filters.columnLabel(1) }), "id");
   const value = screen.getByRole("textbox", { name: strings.filters.valueLabel(1) });
+  // Apply All is off and says why; Enter in the row is refused with the message.
+  const applyAll = screen.getByRole("button", { name: strings.filters.applyAll });
+  expect(applyAll).toHaveAttribute("aria-disabled", "true");
+  expect(applyAll).toHaveAttribute("data-tooltip", strings.grid.commitOrDiscardFirst);
   await userEvent.type(value, "1{Enter}");
   expect(await screen.findByText(strings.grid.commitOrDiscardFirst)).toBeInTheDocument();
   expect(value).toHaveValue("1");
   expect(ipc.tablePage).toHaveBeenCalledTimes(1);
   expect(useGridViews.getState().getView("t1").filters).toEqual([]);
+  discard();
+  expect(applyAll).not.toHaveAttribute("aria-disabled");
 });
 
 const ordersRef = { schema: "public", name: "orders" };
@@ -979,6 +1040,27 @@ test("Alt+2 shows the structure and Alt+1 the data, not while typing or with a m
   expect(selected(v.structure)).toBe("true");
 });
 
+test("Alt+1 from another view puts the focus back in the grid; a click on the Data tab keeps it there", async () => {
+  const user = userEvent.setup();
+  vi.mocked(ipc.tablePage).mockResolvedValue(lines(2));
+  vi.mocked(ipc.tableCount).mockResolvedValue({ t: "exact", v: 2 });
+  render(<TableDataTab workspaceId="w1" tabId="t1" object={obj} dialect="postgres" />);
+  await screen.findByTestId("grid");
+  const asked = grid!.focusRequest ?? 0;
+  await user.keyboard("{Alt>}2{/Alt}");
+  const structure = await screen.findByTestId("structure");
+  structure.tabIndex = -1;
+  structure.focus();
+  await user.keyboard("{Alt>}1{/Alt}");
+  expect(screen.getByRole("tab", { name: strings.grid.view.data })).toHaveAttribute("aria-selected", "true");
+  expect(grid!.focusRequest).toBe(asked + 1);
+  // The view switch clicked: the focus stays on its Data tab.
+  await user.click(screen.getByRole("tab", { name: strings.grid.view.structure }));
+  await user.click(screen.getByRole("tab", { name: strings.grid.view.data }));
+  expect(screen.getByRole("tab", { name: strings.grid.view.data })).toHaveFocus();
+  expect(grid!.focusRequest).toBe(asked + 1);
+});
+
 test("index_view_key: Alt+3 shows the indexes as their own view, from the table info already cached", async () => {
   const user = userEvent.setup();
   vi.mocked(ipc.tableInfo).mockResolvedValue(
@@ -1251,6 +1333,34 @@ test("a Duplicate row finishing while a menu is open: the menu still acts on its
     { kind: "update", key: key(1), set: [["note", { t: "null" }]] },
     expect.objectContaining({ kind: "insert" }),
   ]);
+});
+
+test("a duplicate still loading when a commit starts is not added, and says so", async () => {
+  const data = lines(2);
+  data.rows[0][3] = { t: "longText", v: { preview: "abc", len: 20000 } };
+  vi.mocked(ipc.tablePage).mockResolvedValue(data);
+  vi.mocked(ipc.tableCount).mockResolvedValue({ t: "exact", v: 2 });
+  let loaded: (v: CellValue) => void = () => {};
+  vi.mocked(ipc.cellValue).mockReturnValue(new Promise<CellValue>((r) => (loaded = r)));
+  let applied: (o: Awaited<ReturnType<typeof ipc.changesApply>>) => void = () => {};
+  vi.mocked(ipc.changesApply).mockReturnValue(new Promise((r) => (applied = r)));
+  render(<TableDataTab workspaceId="w1" tabId="t1" object={obj} dialect="postgres" />);
+  await waitFor(() => expect(grid?.editing?.model.cell(1, 3).editable).toBe(true));
+  pending().toggleDelete("t1", obj, key(1));
+  act(() => grid!.editing!.onContextMenu(0, 3, 5, 5));
+  await userEvent.click(screen.getByRole("menuitem", { name: strings.grid.menu.duplicateRow }));
+  // The commit starts while the long value loads: the duplicate cannot join it.
+  let done!: Promise<boolean>;
+  act(() => {
+    done = pending().commit("t1", "w1", obj);
+  });
+  await act(async () => loaded({ t: "text", v: "full text" }));
+  expect(screen.getByText(strings.grid.duplicateNotAdded)).toBeInTheDocument();
+  expect(pending().toChanges("t1")).toEqual([{ kind: "delete", key: key(1) }]);
+  await act(async () => {
+    applied({ applied: true, affected: [1], failedIndex: null, error: null });
+    await done;
+  });
 });
 
 test("a menu open across a commit (Mod+S) and its reload closes", async () => {

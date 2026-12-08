@@ -89,7 +89,9 @@ The UI follows the redesign spec `docs/superpowers/specs/2026-10-19-tablemax-ui-
   from `src/lib/errors.ts`, and branch on `kind`, not on free text (except the helpers
   already in `errors.ts`).
 - Secrets typed by the user go to the backend once and are never stored in a store,
-  `localStorage` or logs.
+  `localStorage` or logs. A password field is a `<SecretInput>`
+  (`src/features/connections/SecretInput.tsx`), never an `<input type="password">`: a
+  controlled input copies its value into the markup (`src/styles/secretInput.test.ts`, #372).
 
 ## Tests
 

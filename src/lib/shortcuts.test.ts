@@ -135,6 +135,29 @@ test("modifiers must match exactly", () => {
   expect(matchShortcut(key({ code: "KeyF", ctrlKey: true, altKey: true }), "Mod+F")).toBe(false);
 });
 
+test("an unknown modifier name is rejected with a message, never read as no modifier (#41)", () => {
+  platform("Linux x86_64");
+  // "Cmd+K" was read as a plain K: it fired on every K typed.
+  expect(() => matchCombination(key({ code: "KeyK", key: "k" }), "Cmd+K")).toThrow('Unknown modifier "Cmd" in shortcut "Cmd+K"');
+  expect(() => matchShortcut(key({ code: "KeyK", ctrlKey: true }), "Control+K")).toThrow(/Unknown modifier "Control"/);
+  // Known names in any case still match.
+  expect(matchCombination(key({ code: "KeyK", ctrlKey: true }), "ctrl+k")).toBe(true);
+  const handler = vi.fn();
+  vi.spyOn(console, "error").mockImplementation(() => {});
+  expect(() => renderHook(() => useShortcut(["Mod+J", "Cmd+K"], handler))).toThrow('Unknown modifier "Cmd" in shortcut "Cmd+K"');
+});
+
+test("useShortcut runs the handler of the last render", () => {
+  platform("Linux x86_64");
+  const first = vi.fn();
+  const second = vi.fn();
+  const { rerender } = renderHook(({ fn }) => useShortcut("Mod+K", fn), { initialProps: { fn: first } });
+  rerender({ fn: second });
+  window.dispatchEvent(key({ code: "KeyK", ctrlKey: true }));
+  expect(first).not.toHaveBeenCalled();
+  expect(second).toHaveBeenCalledTimes(1);
+});
+
 test("auto-repeat never matches", () => {
   platform("Linux x86_64");
   expect(matchShortcut(key({ code: "KeyK", ctrlKey: true, repeat: true }), "Mod+K")).toBe(false);

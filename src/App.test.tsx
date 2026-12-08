@@ -424,6 +424,28 @@ describe("unsaved edits in the connection form are never dropped silently", () =
     expect(nameField()).toHaveValue("");
   });
 
+  test("Cancel after the palette's Show connections puts the focus back in the form, not on the body (#42)", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+    await screen.findByRole("option", { name: "Dev PG" });
+    await editRow(user, "Dev PG");
+    await user.type(nameField(), " 2");
+    await user.keyboard("{Control>}p{/Control}");
+    await user.type(within(await screen.findByRole("dialog", { name: strings.palette.label })).getByRole("combobox"), ">");
+    await user.click(await screen.findByText(strings.palette.action.showConnections));
+    const ask = await screen.findByRole("dialog", { name: strings.connections.discardTitle });
+    // The opener (the palette's field) is gone by now.
+    expect(screen.queryByRole("dialog", { name: strings.palette.label })).toBeNull();
+    await user.click(within(ask).getByRole("button", { name: strings.connections.discardCancel }));
+    expect(discardDialog()).toBeNull();
+    expect(nameField()).toHaveValue("Dev PG 2");
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 10));
+    });
+    expect(document.activeElement).not.toBe(document.body);
+    expect(document.querySelector("form[data-connection-form]")).toContainElement(document.activeElement as HTMLElement);
+  });
+
   test("Escape on a clean form returns to the list at once: focus on the selected row, else the search (#118)", async () => {
     const user = userEvent.setup();
     render(<App />);
