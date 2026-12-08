@@ -1366,6 +1366,16 @@ fn refusal(
     None
 }
 
+/// What the single-statement guard answers for `sql` on a session whose `sql_mode` is
+/// `sql_mode` (client character set: a safe one): `None` when the text would be sent,
+/// else the refusal message. For the differential fuzz harness
+/// (`tests/mysql_guard_fuzz.rs`), which compares it with what real servers run; the
+/// driver itself goes through [`refusal`] with the session's state.
+#[doc(hidden)]
+pub fn guard_refusal(sql: &str, sql_mode: &str) -> Option<String> {
+    refusal(sql, Modes::from_sql_mode(sql_mode), None, false).map(|e| e.message)
+}
+
 fn type_name(col: &Column) -> String {
     use ColumnType::*;
     let unsigned = col.flags().contains(ColumnFlags::UNSIGNED_FLAG);

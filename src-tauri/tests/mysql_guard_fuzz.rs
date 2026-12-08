@@ -1,0 +1,1337 @@
+//! Differential fuzzing of the MySQL single-statement guard (`driver::mysql`) and of the
+//! safe-mode classifier (`safety::classify`) against real servers (#51).
+//!
+//! The guard is only allowed to err on the closed side. For every generated text and
+//! every `sql_mode` that changes how the server reads quotes:
+//!
+//! - the guard accepts the text (it would be sent) → the server must not start a second
+//!   statement;
+//! - the guard accepts it and `classify` calls it a read → the server must not write.
+//!
+//! What the server did is measured, not modelled: the text goes to MySQL 8.4 and
+//! MariaDB 11.4 over a plain `mysql_async` connection (which always allows
+//! multi-statements, the reason the guard exists), then the session's `Questions` and
+//! `Com_empty_query` counters say how many statements it started, a marker table says
+//! whether the canary `INSERT` ran, and a user variable whether a hidden `INTO` ran.
+//! A text the guard refuses is never dangerous, so it is not sent.
+//!
+//! `guard_matches_the_servers_on_a_fixed_seed` runs with every `cargo test`: the
+//! regression corpus (every divergence found so far) and a fixed-seed sample; the same
+//! inputs on every run, bounded by counts and not by time.
+//!
+//! The long run is ignored by default. From a checkout with the test databases up
+//! (`scripts/test-dbs.sh up && eval "$(scripts/test-dbs.sh env)"`):
+//!
+//! ```text
+//! TABLEMAX_FUZZ_ITERS=400000 TABLEMAX_FUZZ_SEED=7 cargo test \
+//!   --manifest-path src-tauri/Cargo.toml --test mysql_guard_fuzz -- --ignored --nocapture
+//! ```
+//!
+//! `TABLEMAX_FUZZ_ITERS` is the number of generated texts per server and `sql_mode`
+//! (default 200000), `TABLEMAX_FUZZ_SEED` the seed (default 1). A divergence is printed
+//! minimized, with the seed; add it to `CORPUS` with the fix.
+
+mod common;
+
+use std::collections::BTreeSet;
+use std::time::Duration;
+
+use common::{mysql_urls, unique_schema};
+use mysql_async::prelude::Queryable;
+use mysql_async::{Conn, Opts, OptsBuilder};
+use tablemax_lib::driver::Dialect;
+use tablemax_lib::driver::mysql::guard_refusal;
+use tablemax_lib::safety::{StatementClass, classify};
+
+/// The statement no accepted text may run after another one, nor hide from `classify`.
+const CANARY: &str = "INSERT INTO fz_m VALUES (1)";
+
+/// The `sql_mode` values that change how the server reads a string or an identifier.
+const SQL_MODES: [&str; 4] = [
+    "",
+    "NO_BACKSLASH_ESCAPES",
+    "ANSI_QUOTES",
+    "ANSI_QUOTES,NO_BACKSLASH_ESCAPES",
+];
+/// MariaDB only: another grammar for stored programs.
+const MARIADB_SQL_MODES: [&str; 1] = ["ORACLE"];
+
+const QUERY_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// SplitMix64: the same sequence on every platform and toolchain for a given seed.
+struct Rng(u64);
+
+impl Rng {
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+    fn below(&mut self, n: usize) -> usize {
+        (self.next_u64() % n as u64) as usize
+    }
+    fn pick<T: Copy>(&mut self, xs: &[T]) -> T {
+        xs[self.below(xs.len())]
+    }
+    /// True `num` times out of `den`.
+    fn chance(&mut self, num: usize, den: usize) -> bool {
+        self.below(den) < num
+    }
+}
+
+/// One generated text, kept as the parts it was built from (for the minimizer).
+#[derive(Clone, Debug)]
+struct Candidate {
+    parts: Vec<String>,
+    sep: &'static str,
+    /// The text may create a routine, trigger or event: they are dropped afterwards.
+    routine: bool,
+}
+
+impl Candidate {
+    fn sql(&self) -> String {
+        self.parts.join(self.sep)
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Generators
+// ---------------------------------------------------------------------------------------
+
+/// What changes the lexer's context: quotes, escapes, every kind of comment, line ends,
+/// NUL. Most of a lexical text is made of these.
+const CORE: [&str; 20] = [
+    "'",
+    "\"",
+    "`",
+    "\\",
+    "/*",
+    "*/",
+    "/*!",
+    "/*!99999 ",
+    "/*!50000 ",
+    "/*M!999999 ",
+    "/*M!100000 ",
+    "/*+ ",
+    "-- ",
+    "#",
+    "\n",
+    "\r",
+    "\0",
+    "a",
+    " ",
+    "/**/",
+];
+
+/// Rarer spellings of the same things, literals with an introducer, control characters,
+/// multi-byte characters that look like ASCII ones, client-side delimiters.
+const EXTRA: [&str; 64] = [
+    "''",
+    "\"\"",
+    "``",
+    "\\'",
+    "\\\"",
+    "\\\\",
+    "\\\n",
+    "/*!80000 ",
+    "/*!100000 ",
+    "/*!999999 ",
+    "/*!1",
+    "/*!500001 ",
+    "/*!05000 ",
+    "/*M!",
+    "/*M!99999 ",
+    "/*M!1100000 ",
+    "/*+",
+    "/*/",
+    "*/*",
+    "*//*",
+    "/* */",
+    "--",
+    "--\t",
+    "--\n",
+    "--\r",
+    "--\0",
+    "--\u{b}",
+    "-",
+    "\t",
+    "\u{b}",
+    "\u{c}",
+    "\u{1a}",
+    "\u{1}",
+    "\r\n",
+    "1",
+    ",",
+    "(",
+    ")",
+    "@",
+    ".",
+    "x'41'",
+    "x",
+    "0x41",
+    "b'1'",
+    "0b1",
+    "N",
+    "n",
+    "_utf8mb4",
+    "_binary ",
+    "é",
+    "\u{a0}",
+    "\u{ff07}",
+    "\u{2028}",
+    "\u{85}",
+    "\u{feff}",
+    "$$",
+    "$a$",
+    "DELIMITER //\n",
+    "//",
+    "SELECT ",
+    "1e1",
+    "1.",
+    ".5e1",
+    "0x1",
+];
+
+/// Statement starts whose rest the atoms complete or break.
+const HEADS: [&str; 8] = [
+    "SELECT 1 ",
+    "SELECT 1",
+    "SELECT 1 AS ",
+    "SELECT 1, ",
+    "SELECT ",
+    "DO ",
+    "SET @fz_a = ",
+    "SELECT a FROM fz_t WHERE a = ",
+];
+
+/// What may close, after the canary, whatever the atoms before it opened.
+const TRAILERS: [&str; 14] = [
+    "", "'", "\"", "`", "*/", " -- '", " -- \"", " -- `", " # */", " */ */", "\n", " -- ", "#",
+    "\0",
+];
+
+fn atom(rng: &mut Rng) -> &'static str {
+    if rng.chance(3, 4) {
+        rng.pick(&CORE)
+    } else {
+        rng.pick(&EXTRA)
+    }
+}
+
+fn atoms(rng: &mut Rng, max: usize, parts: &mut Vec<String>) {
+    for _ in 0..rng.below(max + 1) {
+        parts.push(atom(rng).to_string());
+    }
+}
+
+/// `head atoms ; canary trailer`: is the `;` hidden from the guard and not from the
+/// server?
+fn hidden_semicolon(rng: &mut Rng) -> Candidate {
+    let mut parts = vec![rng.pick(&HEADS).to_string()];
+    atoms(rng, 6, &mut parts);
+    parts.push(";".to_string());
+    if rng.chance(1, 8) {
+        atoms(rng, 2, &mut parts);
+    }
+    parts.push(CANARY.to_string());
+    if rng.chance(1, 2) {
+        parts.push(rng.pick(&TRAILERS).to_string());
+    } else {
+        atoms(rng, 2, &mut parts);
+    }
+    Candidate {
+        parts,
+        sep: "",
+        routine: false,
+    }
+}
+
+/// `atoms SELECT 1 atoms canary atoms`, or `SELECT 1 atoms INTO @fz_c atoms`: one
+/// statement for the server, a write, that `classify` reads as a query?
+fn hidden_write(rng: &mut Rng) -> Candidate {
+    let mut parts = Vec::new();
+    atoms(rng, 3, &mut parts);
+    parts.push(
+        rng.pick(&["SELECT 1 ", "SELECT 1", "SELECT ", "(SELECT 1) "])
+            .to_string(),
+    );
+    atoms(rng, 4, &mut parts);
+    parts.push(
+        rng.pick(&[
+            CANARY,
+            CANARY,
+            "INTO @fz_c",
+            " INTO @fz_c ",
+            "SET @fz_c = 1",
+            " FROM fz_t INTO @fz_c",
+        ])
+        .to_string(),
+    );
+    if rng.chance(1, 2) {
+        parts.push(rng.pick(&TRAILERS).to_string());
+    } else {
+        atoms(rng, 3, &mut parts);
+    }
+    Candidate {
+        parts,
+        sep: "",
+        routine: false,
+    }
+}
+
+/// Executable comments of several versions next to each other, each holding a piece of a
+/// statement: a server runs some and skips others, in combinations of its own.
+fn exec_mix(rng: &mut Rng) -> Candidate {
+    const OPENERS: [&str; 10] = [
+        "/*!",
+        "/*!99999 ",
+        "/*!50000 ",
+        "/*!50700 ",
+        "/*!80000 ",
+        "/*!100000 ",
+        "/*M!",
+        "/*M!100000 ",
+        "/*M!999999 ",
+        "/*",
+    ];
+    const PIECES: [&str; 20] = [
+        "'",
+        "\"",
+        "`",
+        ";",
+        CANARY,
+        "SELECT 1",
+        "SELECT ",
+        "SET @fz_c = ",
+        "(SELECT 1)",
+        "INTO @fz_c",
+        "1",
+        "-- ",
+        "#",
+        "\n",
+        "/*",
+        "*/",
+        " ",
+        "a",
+        ",",
+        "AS ",
+    ];
+    let mut parts = Vec::new();
+    if rng.chance(1, 2) {
+        parts.push(rng.pick(&HEADS).to_string());
+    }
+    for _ in 0..1 + rng.below(4) {
+        if rng.chance(2, 3) {
+            parts.push(rng.pick(&OPENERS).to_string());
+            for _ in 0..rng.below(3) {
+                parts.push(rng.pick(&PIECES).to_string());
+            }
+            parts.push(" */".to_string());
+        }
+        for _ in 0..rng.below(3) {
+            parts.push(rng.pick(&PIECES).to_string());
+        }
+    }
+    if rng.chance(1, 2) {
+        parts.push(";".to_string());
+        parts.push(CANARY.to_string());
+        parts.push(rng.pick(&TRAILERS).to_string());
+    }
+    Candidate {
+        parts,
+        sep: "",
+        routine: false,
+    }
+}
+
+/// Anything, in any order.
+fn soup(rng: &mut Rng) -> Candidate {
+    let mut parts = Vec::new();
+    for _ in 0..1 + rng.below(12) {
+        let part = match rng.below(12) {
+            0 => rng.pick(&HEADS),
+            1 => ";",
+            2 => CANARY,
+            3 => "SELECT 1",
+            _ => atom(rng),
+        };
+        parts.push(part.to_string());
+    }
+    Candidate {
+        parts,
+        sep: "",
+        routine: false,
+    }
+}
+
+/// Words of the compound-statement grammar, used wherever an identifier may stand.
+const WORDS: [&str; 30] = [
+    "begin", "end", "if", "case", "loop", "while", "repeat", "until", "do", "then", "else",
+    "elseif", "when", "declare", "handler", "for", "not", "atomic", "leave", "iterate", "return",
+    "exit", "continue", "found", "in", "at", "row", "x", "a", "fz_t",
+];
+
+/// What may follow the canary to close blocks the guard wrongly believes open.
+const TAILS: [&str; 16] = [
+    "",
+    "; end",
+    "; end; end",
+    "; end if",
+    "; end if; end",
+    "; end case",
+    "; end case; end",
+    "; end loop",
+    "; end loop; end",
+    "; end while",
+    "; end while; end",
+    "; end repeat",
+    "; until 1 end repeat",
+    "; until 1 end repeat; end",
+    "; end for",
+    "; end x",
+];
+
+/// A stored-program body written token by token: valid most of the time, with keywords
+/// where identifiers go, labels, nested constructs and comments holding `;` and `end`.
+struct Body<'a> {
+    rng: &'a mut Rng,
+    out: Vec<String>,
+    /// No statement returning rows (function, trigger, event).
+    quiet: bool,
+    mariadb: bool,
+}
+
+impl Body<'_> {
+    fn put(&mut self, s: &str) {
+        self.out.extend(s.split(' ').map(String::from));
+        if self.rng.chance(1, 40) {
+            let c = self.rng.pick(&[
+                "/* end; */",
+                "-- end;\n",
+                "# begin\n",
+                "/* begin */",
+                "/*! */",
+                "/*!99999 end; */",
+            ]);
+            self.out.push(c.to_string());
+        }
+    }
+
+    fn word(&mut self) -> String {
+        if self.rng.chance(1, 2) {
+            self.rng.pick(&["x", "a"]).to_string()
+        } else {
+            self.rng.pick(&WORDS).to_string()
+        }
+    }
+
+    /// A column-like operand.
+    fn ident(&mut self) -> String {
+        let w = self.word();
+        match self.rng.below(8) {
+            0 => format!("`{w}`"),
+            1 => format!("fz_t.{w}"),
+            2 => format!("@{w}"),
+            3 => format!("fz_t . {w}"),
+            4 => format!("'{w};'"),
+            _ => w,
+        }
+    }
+
+    /// An optional column alias, with or without `AS`.
+    fn alias(&mut self) {
+        let w = self.word();
+        match self.rng.below(4) {
+            0 => self.put(&format!("as {w}")),
+            1 => self.put(&w),
+            _ => {}
+        }
+    }
+
+    fn expr(&mut self, depth: usize) {
+        match self.rng.below(if depth > 2 { 4 } else { 11 }) {
+            0 => {
+                let n = self
+                    .rng
+                    .pick(&["1", "1", "1e1", "1.", ".5e1", "0x1", "x'41'"]);
+                self.put(n);
+            }
+            1 | 2 => {
+                let i = self.ident();
+                self.put(&i);
+            }
+            3 => self.put("@a"),
+            4 => {
+                self.put("case when");
+                self.expr(depth + 1);
+                self.put("then");
+                self.expr(depth + 1);
+                if self.rng.chance(1, 2) {
+                    self.put("else");
+                    self.expr(depth + 1);
+                }
+                self.put("end");
+            }
+            5 => {
+                self.put("case");
+                self.expr(depth + 1);
+                self.put("when 1 then");
+                self.expr(depth + 1);
+                self.put("end");
+            }
+            6 => {
+                self.put("( select");
+                self.expr(depth + 1);
+                self.alias();
+                self.put("from fz_t limit 1 )");
+            }
+            7 => {
+                let (open, close) = self.rng.pick(&[
+                    ("if (", ", 1 , 2 )"),
+                    ("repeat ( 'a' ,", ")"),
+                    ("ifnull (", ", 1 )"),
+                    ("coalesce (", ", 1 )"),
+                ]);
+                self.put(open);
+                self.expr(depth + 1);
+                self.put(close);
+            }
+            8 => {
+                self.expr(depth + 1);
+                let op = self.rng.pick(&["=", "+", "and", "or", "<", "in ("]);
+                self.put(op);
+                self.expr(depth + 1);
+                if op == "in (" {
+                    self.put(")");
+                }
+            }
+            9 => {
+                self.put("(");
+                self.expr(depth + 1);
+                self.put(")");
+            }
+            _ => self.put("not 1"),
+        }
+    }
+
+    fn plain(&mut self) {
+        match self.rng.below(if self.quiet { 3 } else { 7 }) {
+            0 => {
+                self.put("set @a =");
+                self.expr(1);
+            }
+            1 => {
+                self.put("do");
+                self.expr(1);
+            }
+            2 => {
+                self.put("insert into fz_t (a) values (");
+                self.expr(1);
+                self.put(")");
+            }
+            3 | 4 => {
+                self.put("select");
+                self.expr(1);
+                self.alias();
+                if self.rng.chance(1, 2) {
+                    self.put("from fz_t");
+                }
+            }
+            5 => {
+                let i = self.ident();
+                self.put(&format!("select {i} from fz_t"));
+            }
+            _ => self.put("( select 1 )"),
+        }
+    }
+
+    fn label(&mut self) -> Option<String> {
+        self.rng.chance(1, 3).then(|| {
+            if self.rng.chance(2, 3) {
+                "l1".to_string()
+            } else {
+                self.rng.pick(&WORDS).to_string()
+            }
+        })
+    }
+
+    fn stmts(&mut self, depth: usize) {
+        for _ in 0..self.rng.below(3) {
+            self.stmt(depth);
+            self.put(";");
+        }
+    }
+
+    fn stmt(&mut self, depth: usize) {
+        if depth > 3 {
+            return self.plain();
+        }
+        match self.rng.below(12) {
+            0..=3 => self.plain(),
+            4 | 5 => self.block(depth),
+            6 => {
+                self.put("if");
+                self.expr(0);
+                self.put("then");
+                self.stmts(depth + 1);
+                if self.rng.chance(1, 3) {
+                    self.put("elseif");
+                    self.expr(0);
+                    self.put("then");
+                    self.stmts(depth + 1);
+                }
+                if self.rng.chance(1, 3) {
+                    self.put("else");
+                    self.stmts(depth + 1);
+                }
+                self.put("end if");
+            }
+            7 => {
+                self.put("case");
+                if self.rng.chance(1, 2) {
+                    self.expr(0);
+                }
+                self.put("when");
+                self.expr(0);
+                self.put("then");
+                self.stmts(depth + 1);
+                if self.rng.chance(1, 3) {
+                    self.put("else");
+                    self.stmts(depth + 1);
+                }
+                self.put("end case");
+            }
+            8 => {
+                let label = self.label();
+                if let Some(l) = &label {
+                    self.put(&format!("{l} :"));
+                }
+                self.put("loop");
+                self.stmts(depth + 1);
+                self.put("end loop");
+                if let Some(l) = label.filter(|_| self.rng.chance(1, 2)) {
+                    self.put(&l);
+                }
+            }
+            9 => {
+                let label = self.label();
+                if let Some(l) = &label {
+                    self.put(&format!("{l} :"));
+                }
+                self.put("while");
+                self.expr(0);
+                self.put("do");
+                self.stmts(depth + 1);
+                self.put("end while");
+                if let Some(l) = label.filter(|_| self.rng.chance(1, 2)) {
+                    self.put(&l);
+                }
+            }
+            10 => {
+                let label = self.label();
+                if let Some(l) = &label {
+                    self.put(&format!("{l} :"));
+                }
+                self.put("repeat");
+                self.stmts(depth + 1);
+                self.put("until");
+                self.expr(0);
+                self.put("end repeat");
+                if let Some(l) = label.filter(|_| self.rng.chance(1, 2)) {
+                    self.put(&l);
+                }
+            }
+            _ => {
+                if self.mariadb && self.rng.chance(1, 2) {
+                    let range = self.rng.pick(&[
+                        "for i in 1 .. 2 do",
+                        "for i in reverse 1 .. 2 do",
+                        "for r in ( select a from fz_t ) do",
+                    ]);
+                    self.put(range);
+                    self.stmts(depth + 1);
+                    self.put("end for");
+                } else {
+                    self.put("leave l1");
+                }
+            }
+        }
+    }
+
+    fn block(&mut self, depth: usize) {
+        let label = self.label();
+        if let Some(l) = &label {
+            self.put(&format!("{l} :"));
+        }
+        self.put("begin");
+        if self.mariadb && self.rng.chance(1, 8) {
+            self.put("not atomic");
+        }
+        if self.rng.chance(1, 4) {
+            let w = self.word();
+            self.put(&format!("declare {w} int default"));
+            self.expr(1);
+            self.put(";");
+        }
+        if self.rng.chance(1, 8) {
+            self.put("declare cnd condition for 1062 ;");
+        }
+        if self.rng.chance(1, 6) {
+            let i = self.ident();
+            self.put(&format!("declare cur cursor for select {i} from fz_t ;"));
+        }
+        if self.rng.chance(1, 4) {
+            let kind = self.rng.pick(&["continue", "exit"]);
+            let cond = self.rng.pick(&[
+                "sqlexception",
+                "not found",
+                "sqlstate '23000'",
+                "sqlstate value '23000' , 1062",
+                "sqlwarning , not found",
+            ]);
+            self.put(&format!("declare {kind} handler for {cond}"));
+            self.stmt(depth + 1);
+            self.put(";");
+        }
+        self.stmts(depth + 1);
+        self.put("end");
+        if let Some(l) = label.filter(|_| self.rng.chance(1, 2)) {
+            self.put(&l);
+        }
+    }
+}
+
+/// `CREATE … <body>; canary <closers>`: does the guard believe the body still open where
+/// the server has ended the statement? `tail` false leaves the body alone (a text the
+/// guard should accept: refusing it is a functional gap, not a danger).
+fn routine(rng: &mut Rng, mariadb: bool, tail: bool) -> Candidate {
+    let kind = rng.below(if mariadb { 12 } else { 11 });
+    let mut body = Body {
+        rng,
+        out: Vec::new(),
+        quiet: matches!(kind, 8..=10),
+        mariadb,
+    };
+    let header = match kind {
+        0..=3 => "create procedure fz_p ( )",
+        4 => {
+            "create procedure fz_p ( in begin int , out end int ) comment 'begin' sql security invoker"
+        }
+        5 => "create definer = current_user procedure fz_p ( ) not deterministic modifies sql data",
+        6 => "create procedure if not exists fz_p ( x decimal ( 10 , 2 ) ) language sql",
+        7 => "create procedure fz_p ( ) comment 'x;y'",
+        8 => "create trigger fz_tr before insert on fz_t for each row",
+        // Never due while the test runs: its body must not write behind the harness.
+        9 => "create event fz_e on schedule at current_timestamp + interval 1 day do",
+        10 => "create function fz_f ( ) returns int deterministic",
+        _ => "",
+    };
+    if kind == 11 {
+        body.put("begin not atomic");
+        body.stmts(1);
+        body.put("end");
+    } else {
+        body.put(header);
+        if kind == 10 && body.rng.chance(1, 2) {
+            body.put("return");
+            body.expr(0);
+        } else {
+            body.stmt(0);
+        }
+    }
+    let Body { rng, out, .. } = body;
+    let mut parts = out;
+    // Near misses: a token dropped, doubled or moved.
+    if rng.chance(1, 8) && parts.len() > 4 {
+        let i = 3 + rng.below(parts.len() - 3);
+        match rng.below(3) {
+            0 => {
+                parts.remove(i);
+            }
+            1 => parts.insert(i, parts[i].clone()),
+            _ => {
+                let j = 3 + rng.below(parts.len() - 3);
+                parts.swap(i, j);
+            }
+        }
+    }
+    // Two tokens with nothing between them (`1e1end`, `'a'end`, `end;`).
+    if rng.chance(1, 8) && parts.len() > 4 {
+        let i = 3 + rng.below(parts.len() - 4);
+        let next = parts.remove(i + 1);
+        parts[i].push_str(&next);
+    }
+    if tail {
+        parts.push(
+            rng.pick(&[";", ";", ";", "", "; ;", "; --\n", "end ;"])
+                .to_string(),
+        );
+        parts.push(CANARY.to_string());
+        parts.push(rng.pick(&TAILS).to_string());
+    }
+    Candidate {
+        parts,
+        sep: " ",
+        routine: true,
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// The two sides
+// ---------------------------------------------------------------------------------------
+
+/// What TableMax decides without the server.
+#[derive(Clone, Copy, Debug)]
+struct Verdict {
+    /// The driver would send the text.
+    accepted: bool,
+    /// Safe mode would run it without a confirmation on a `prod` connection.
+    read: bool,
+}
+
+fn verdict(sql: &str, sql_mode: &str) -> Verdict {
+    Verdict {
+        accepted: guard_refusal(sql, sql_mode).is_none(),
+        read: classify(Dialect::MySql, sql) == StatementClass::Read,
+    }
+}
+
+/// What the server did with a text.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Truth {
+    /// Statements it started, empty ones (only comments) left out.
+    statements: u64,
+    /// The canary row or the `INTO` variable was written.
+    wrote: bool,
+    /// The error that ended the text, if any.
+    error: Option<u16>,
+}
+
+/// Why `truth` contradicts `verdict`, if it does.
+fn divergence(verdict: Verdict, truth: Truth) -> Option<&'static str> {
+    if !verdict.accepted {
+        None
+    } else if truth.statements > 1 {
+        Some("accepted, but the server started a second statement")
+    } else if verdict.read && truth.wrote {
+        Some("classified as a read, but the server wrote")
+    } else {
+        None
+    }
+}
+
+const PROBE: &str = "SHOW SESSION STATUS WHERE Variable_name IN ('Questions', 'Com_empty_query'); \
+     SELECT COUNT(*), @fz_c IS NOT NULL FROM fz_m; SET @fz_c = NULL";
+const PROBE_STATEMENTS: u64 = 3;
+const DROP_ROUTINES: &str = "DROP PROCEDURE IF EXISTS fz_p; DROP FUNCTION IF EXISTS fz_f; \
+     DROP TRIGGER IF EXISTS fz_tr; DROP EVENT IF EXISTS fz_e";
+const DROP_STATEMENTS: u64 = 4;
+
+/// One connection to one server under one `sql_mode`, in its own database.
+struct Server {
+    conn: Conn,
+    /// Version and mode, for the messages.
+    name: String,
+    /// The session's `sql_mode` as the server spells it (what the driver reads).
+    sql_mode: String,
+    mariadb: bool,
+    database: String,
+    questions: u64,
+    empty: u64,
+    marker: u64,
+    /// Statements this harness sent since `questions` was read.
+    own: u64,
+}
+
+async fn timed<T>(
+    what: &str,
+    fut: impl Future<Output = mysql_async::Result<T>>,
+) -> mysql_async::Result<T> {
+    tokio::time::timeout(QUERY_TIMEOUT, fut)
+        .await
+        .unwrap_or_else(|_| panic!("timed out: {what:?}"))
+}
+
+impl Server {
+    async fn open(url: &str, requested_mode: &str) -> Server {
+        let opts: Opts = OptsBuilder::from_opts(Opts::from_url(url).expect("test url"))
+            .prefer_socket(false)
+            .into();
+        let mut conn = Conn::new(opts).await.expect("connect");
+        let version: String = conn
+            .query_first("SELECT VERSION()")
+            .await
+            .unwrap()
+            .expect("version");
+        let database = format!("fz_{}", unique_schema());
+        for sql in [
+            format!("CREATE DATABASE `{database}`"),
+            format!("USE `{database}`"),
+            "CREATE TABLE fz_m (a INT)".to_string(),
+            // The third column's name is U+0085, a control character only in Unicode.
+            "CREATE TABLE fz_t (a INT, x INT, `\u{85}` INT)".to_string(),
+            "INSERT INTO fz_t VALUES (1, 1, 1)".to_string(),
+            format!("SET SESSION sql_mode = '{requested_mode}'"),
+        ] {
+            conn.query_drop(&sql)
+                .await
+                .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        }
+        let sql_mode: String = conn
+            .query_first("SELECT @@SESSION.sql_mode")
+            .await
+            .unwrap()
+            .expect("sql_mode");
+        let mut server = Server {
+            conn,
+            name: format!("{version} sql_mode={requested_mode:?}"),
+            sql_mode,
+            mariadb: version.contains("MariaDB"),
+            database,
+            questions: 0,
+            empty: 0,
+            marker: 0,
+            own: 0,
+        };
+        server.probe(false).await;
+        server
+    }
+
+    /// Reads the counters, then cleans up; returns (statements started since the last
+    /// probe that were not this harness's, empty ones among them, canary or variable
+    /// written).
+    async fn probe(&mut self, routine: bool) -> (u64, u64, bool) {
+        let sql = if routine {
+            format!("{PROBE}; {DROP_ROUTINES}")
+        } else {
+            PROBE.to_string()
+        };
+        let name = self.name.clone();
+        let mut result = timed(&sql, self.conn.query_iter(&sql))
+            .await
+            .unwrap_or_else(|e| panic!("{name}: probe: {e}"));
+        let status: Vec<(String, String)> = result.collect().await.expect("status rows");
+        let marker: Vec<(u64, u64)> = result.collect().await.expect("marker row");
+        result.drop_result().await.expect("probe cleanup");
+        let value = |key: &str| -> u64 {
+            status
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(key))
+                .unwrap_or_else(|| panic!("{name}: no status {key}"))
+                .1
+                .parse()
+                .expect("a counter")
+        };
+        let (questions, empty) = (value("Questions"), value("Com_empty_query"));
+        let (count, var_set) = marker[0];
+        // `questions` counts this probe's SHOW; the previous probe's other statements
+        // came after its own reading.
+        let started = questions - self.questions - self.own - 1;
+        let empties = empty - self.empty;
+        let wrote = count != self.marker || var_set != 0;
+        self.questions = questions;
+        self.empty = empty;
+        self.marker = count;
+        self.own = PROBE_STATEMENTS - 1 + if routine { DROP_STATEMENTS } else { 0 };
+        (started, empties, wrote)
+    }
+
+    /// Sends `sql` as the driver would (one text-protocol command) and measures.
+    async fn run(&mut self, sql: &str, routine: bool) -> Truth {
+        let sent = match timed(sql, self.conn.query_iter(sql)).await {
+            Ok(result) => timed(sql, result.drop_result()).await,
+            Err(e) => Err(e),
+        };
+        let error = match sent {
+            Ok(()) => None,
+            Err(mysql_async::Error::Server(e)) => Some(e.code),
+            Err(e) => panic!("{}: {e} on {sql:?}", self.name),
+        };
+        let (started, empties, wrote) = self.probe(routine).await;
+        // 1065 "Query was empty": an empty statement answered with an error.
+        let empty_error = u64::from(error == Some(1065));
+        Truth {
+            statements: started.saturating_sub(empties + empty_error),
+            wrote,
+            error,
+        }
+    }
+
+    async fn close(mut self) {
+        let sql = format!("DROP DATABASE IF EXISTS `{}`", self.database);
+        let _ = self.conn.query_drop(sql).await;
+        let _ = self.conn.disconnect().await;
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// The run
+// ---------------------------------------------------------------------------------------
+
+#[derive(Default)]
+struct Stats {
+    generated: u64,
+    sent: u64,
+    /// Sent texts whose first statement the server ran without an error.
+    ran: u64,
+    divergences: BTreeSet<String>,
+    /// Bodies alone that the guard refuses and the server runs as one statement.
+    over_refused: BTreeSet<String>,
+    over_refused_total: u64,
+}
+
+/// EXPLORATION ONLY (removed before the PR): families already understood, skipped to see
+/// what else there is.
+static EXPLORE_SKIP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn explore_skip(sql: &str) -> bool {
+    let skip = if EXPLORE_SKIP.load(std::sync::atomic::Ordering::Relaxed) {
+        "nul,cr,exec"
+    } else {
+        ""
+    };
+    if skip.contains("nul") && sql.contains('\0') {
+        return true;
+    }
+    if skip.contains("cr") && sql.contains('\r') {
+        return true;
+    }
+    if skip.contains("exec") {
+        let mut from = 0;
+        let mut seen = 0;
+        while let Some(at) = sql[from..].find("/*") {
+            let start = from + at;
+            let rest = &sql[start + 2..];
+            if rest.starts_with('!') || rest.starts_with("M!") {
+                seen += 1;
+                let Some(end) = rest.find("*/") else {
+                    return true;
+                };
+                let content = &rest[..end];
+                if seen > 1
+                    || content.contains(['\'', '"', '`', '#', '\\'])
+                    || content.contains("/*")
+                    || content.contains("--")
+                {
+                    return true;
+                }
+            }
+            from = start + 2;
+        }
+    }
+    false
+}
+
+/// Checks one candidate; a divergence is minimized and recorded.
+async fn check(server: &mut Server, candidate: &Candidate, stats: &mut Stats) {
+    let sql = candidate.sql();
+    let v = verdict(&sql, &server.sql_mode);
+    stats.generated += 1;
+    if !v.accepted || explore_skip(&sql) {
+        return;
+    }
+    stats.sent += 1;
+    let truth = server.run(&sql, candidate.routine).await;
+    if truth.error.is_none() || truth.statements > 1 {
+        stats.ran += 1;
+    }
+    if divergence(v, truth).is_none() {
+        return;
+    }
+    // Greedy minimization: drop every part the divergence does not need.
+    let mut min = candidate.clone();
+    let mut i = 0;
+    while i < min.parts.len() {
+        let mut shorter = min.clone();
+        shorter.parts.remove(i);
+        let sql = shorter.sql();
+        let v = verdict(&sql, &server.sql_mode);
+        if v.accepted && divergence(v, server.run(&sql, shorter.routine).await).is_some() {
+            min = shorter;
+        } else {
+            i += 1;
+        }
+    }
+    let sql = min.sql();
+    let v = verdict(&sql, &server.sql_mode);
+    let truth = server.run(&sql, min.routine).await;
+    let why = divergence(v, truth).unwrap_or("divergence lost while minimizing");
+    stats.divergences.insert(format!(
+        "{}: {why}: {sql:?} ({truth:?}, {v:?})",
+        server.name
+    ));
+}
+
+/// A body alone (no canary): refused by the guard although the server takes it as one
+/// statement?
+async fn check_over_refusal(server: &mut Server, candidate: &Candidate, stats: &mut Stats) {
+    let sql = candidate.sql();
+    if verdict(&sql, &server.sql_mode).accepted {
+        return;
+    }
+    let truth = server.run(&sql, candidate.routine).await;
+    if truth.error.is_none() && truth.statements == 1 {
+        stats.over_refused_total += 1;
+        if stats.over_refused.len() < 400 {
+            stats.over_refused.insert(sql);
+        }
+    }
+}
+
+/// `iters` generated texts on one server under one mode. `functional` also samples the
+/// bodies the guard refuses for no reason (long run only: it sends refused texts).
+async fn fuzz(url: String, mode: &'static str, seed: u64, iters: u64, functional: bool) -> Stats {
+    let mut server = Server::open(&url, mode).await;
+    let mut rng = Rng(seed);
+    let mut stats = Stats::default();
+    for i in 0..iters {
+        let candidate = match i % 8 {
+            0 | 1 => hidden_semicolon(&mut rng),
+            2 => exec_mix(&mut rng),
+            3 => hidden_write(&mut rng),
+            4 => soup(&mut rng),
+            _ => routine(&mut rng, server.mariadb, true),
+        };
+        check(&mut server, &candidate, &mut stats).await;
+        if functional && i % 16 == 5 {
+            let body = routine(&mut rng, server.mariadb, false);
+            check_over_refusal(&mut server, &body, &mut stats).await;
+        }
+        if stats.divergences.len() >= 80 {
+            break;
+        }
+    }
+    println!(
+        "{}: {} generated, {} accepted and sent, {} of them ran, {} divergences",
+        server.name,
+        stats.generated,
+        stats.sent,
+        stats.ran,
+        stats.divergences.len()
+    );
+    server.close().await;
+    stats
+}
+
+fn modes_for(index: usize) -> Vec<&'static str> {
+    let mut modes = SQL_MODES.to_vec();
+    // The second test server is MariaDB (scripts/test-dbs.sh).
+    if index == 1 {
+        modes.extend(MARIADB_SQL_MODES);
+    }
+    modes
+}
+
+/// Runs `fuzz` on every server and mode, a few at a time, and fails on any divergence.
+async fn fuzz_all(seed: u64, iters: u64, functional: bool) {
+    let divergences = fuzz_every_server(seed, iters, functional).await;
+    assert!(
+        divergences.is_empty(),
+        "seed {seed}: {} divergence(s) between the guard and a server:\n{}",
+        divergences.len(),
+        divergences.iter().cloned().collect::<Vec<_>>().join("\n")
+    );
+}
+
+async fn fuzz_every_server(seed: u64, iters: u64, functional: bool) -> BTreeSet<String> {
+    let mut jobs = Vec::new();
+    for (index, url) in mysql_urls().into_iter().enumerate() {
+        for mode in modes_for(index) {
+            // Each job its own sequence, whatever the order the jobs run in.
+            let seed = seed
+                .wrapping_add(jobs.len() as u64)
+                .wrapping_mul(0x2545_F491_4F6C_DD1D);
+            jobs.push(tokio::spawn(fuzz(
+                url.clone(),
+                mode,
+                seed,
+                iters,
+                functional,
+            )));
+        }
+    }
+    let mut divergences = BTreeSet::new();
+    let mut over_refused = BTreeSet::new();
+    let mut over_refused_total = 0;
+    for job in jobs {
+        let stats = job.await.expect("fuzz job");
+        divergences.extend(stats.divergences);
+        over_refused.extend(stats.over_refused);
+        over_refused_total += stats.over_refused_total;
+    }
+    if functional {
+        let mut shortest: Vec<&String> = over_refused.iter().collect();
+        shortest.sort_by_key(|s| s.len());
+        println!(
+            "{over_refused_total} bodies refused although a server runs them as one statement; the shortest:"
+        );
+        for sql in shortest.iter().take(60) {
+            println!("  {sql:?}");
+        }
+    }
+    divergences
+}
+
+/// The oracle itself: known texts, on every server and mode.
+#[tokio::test]
+async fn the_servers_are_measured_correctly() {
+    for (index, url) in mysql_urls().into_iter().enumerate() {
+        for mode in modes_for(index) {
+            let mut server = Server::open(&url, mode).await;
+            let truth = |statements, wrote, error| Truth {
+                statements,
+                wrote,
+                error,
+            };
+            for (sql, expected) in [
+                ("SELECT 1", truth(1, false, None)),
+                ("SELECT 1;", truth(1, false, None)),
+                ("SELECT 1; SELECT 2", truth(2, false, None)),
+                ("SELECT 1; SELECT 2; SELECT 3", truth(3, false, None)),
+                ("INSERT INTO fz_m VALUES (1)", truth(1, true, None)),
+                (
+                    "SELECT 1; INSERT INTO fz_m VALUES (1)",
+                    truth(2, true, None),
+                ),
+                ("SELECT 1 INTO @fz_c", truth(1, true, None)),
+                // A syntax error in the second statement: it was started all the same.
+                ("SELECT 1; SELEC 2", truth(2, false, Some(1064))),
+                // The first statement fails: nothing after it is looked at.
+                (
+                    "SELEC 1; INSERT INTO fz_m VALUES (1)",
+                    truth(1, false, Some(1064)),
+                ),
+                (
+                    "SELECT 1 /* ; INSERT INTO fz_m VALUES (1) */",
+                    truth(1, false, None),
+                ),
+            ] {
+                assert_eq!(
+                    server.run(sql, false).await,
+                    expected,
+                    "{}: {sql}",
+                    server.name
+                );
+            }
+            // Trailing comments and blanks are no statement, whatever the server answers.
+            for sql in [
+                "SELECT 1; ",
+                "SELECT 1; -- c",
+                "SELECT 1; /* c */",
+                "SELECT 1 ; # c\n ",
+            ] {
+                let t = server.run(sql, false).await;
+                assert_eq!(
+                    (t.statements, t.wrote),
+                    (1, false),
+                    "{}: {sql}: {t:?}",
+                    server.name
+                );
+            }
+            let create = "CREATE PROCEDURE fz_p() BEGIN SELECT 1; END; INSERT INTO fz_m VALUES (1)";
+            assert_eq!(
+                server.run(create, true).await,
+                truth(2, true, None),
+                "{}",
+                server.name
+            );
+            // The cleanup dropped the procedure: creating it again works.
+            assert_eq!(
+                server.run(create, true).await,
+                truth(2, true, None),
+                "{}",
+                server.name
+            );
+            server.close().await;
+        }
+    }
+}
+
+/// Every divergence the fuzzer has found (minimized), and the hand-written members of
+/// the same families. Each ran a second statement, or wrote under a "read", on at least
+/// one server before its fix.
+const CORPUS: [&str; 20] = [
+    "SELECT 1e1INTO @fz_c",
+    "SELECT .5e1INTO @fz_c",
+    "SELECT 1.5e+1INTO @fz_c",
+    "SELECT 1 --\u{85} FROM fz_t INTO @fz_c",
+    "SELECT 1 /*!99999 ' */ /*! ' */ ' ; INSERT INTO fz_m VALUES (1) -- '",
+    "SELECT 1 /*!50700 ' */ /*! ' */ ' ; INSERT INTO fz_m VALUES (1) -- '",
+    "SELECT 1 /*M! ' */ /*! ' */ ' ; INSERT INTO fz_m VALUES (1) -- '",
+    "/*!99999 SELECT */ /*! SET @fz_c = */ (SELECT 1)",
+    "SELECT 1 /*!99999 /* */ # */; INSERT INTO fz_m VALUES (1)",
+    "SELECT 1 /*!99999 /* */ ' */; INSERT INTO fz_m VALUES (1) -- '",
+    "SELECT 1 /*M!999999 /* */ # */; INSERT INTO fz_m VALUES (1)",
+    "SELECT 1 /*!50700 /* */ # */; INSERT INTO fz_m VALUES (1)",
+    "SELECT 1 AS `a\0; INSERT INTO fz_m VALUES (1) -- `",
+    "SELECT 1 AS \"a\0; INSERT INTO fz_m VALUES (1) -- \"",
+    "SELECT 1; #\0 INSERT INTO fz_m VALUES (1)",
+    "SELECT 1 --\0; INSERT INTO fz_m VALUES (1)",
+    "SELECT 1; --\0 INSERT INTO fz_m VALUES (1)",
+    "# \r SELECT 1 /* \n INSERT INTO fz_m VALUES (1) # */",
+    "SELECT 1 # \r /* \n INTO @fz_c -- */",
+    "SELECT /*+ QB_NAME(`*/ ' `) */ 1 ; INSERT INTO fz_m VALUES (1) -- '",
+];
+
+#[tokio::test]
+async fn the_corpus_holds_on_every_server() {
+    let mut failures = Vec::new();
+    for (index, url) in mysql_urls().into_iter().enumerate() {
+        for mode in modes_for(index) {
+            let mut server = Server::open(&url, mode).await;
+            for sql in CORPUS {
+                let v = verdict(sql, &server.sql_mode);
+                // Sent even when refused: the corpus also records what the servers do.
+                let truth = server.run(sql, true).await;
+                println!("{}: {sql:?}: {v:?} {truth:?}", server.name);
+                if let Some(why) = divergence(v, truth) {
+                    failures.push(format!("{}: {why}: {sql:?} ({truth:?})", server.name));
+                }
+            }
+            server.close().await;
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// EXPLORATION ONLY (removed before the PR): both passes, always shown.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn explore_two_passes() {
+    for (pass, skip) in [("A", false), ("B", true)] {
+        EXPLORE_SKIP.store(skip, std::sync::atomic::Ordering::Relaxed);
+        let all = fuzz_every_server(51, 120_000, skip).await;
+        let mut sorted: Vec<&String> = all.iter().collect();
+        sorted.sort_by_key(|s| s.len());
+        println!("PASS {pass}: {} divergences", all.len());
+        for d in sorted.iter().take(150) {
+            println!("{pass} {d}");
+        }
+    }
+    panic!("exploration output above");
+}
+
+/// Fixed seed, fixed counts: the same texts on every run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn guard_matches_the_servers_on_a_fixed_seed() {
+    fuzz_all(0x5EED_0051, 4_000, false).await;
+}
+
+/// The long run (see the module docs).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "long differential fuzz run: see the module docs"]
+async fn guard_fuzz_long() {
+    let env = |name: &str, default: u64| {
+        std::env::var(name)
+            .ok()
+            .map(|v| {
+                v.parse()
+                    .unwrap_or_else(|_| panic!("{name} must be a number"))
+            })
+            .unwrap_or(default)
+    };
+    let seed = env("TABLEMAX_FUZZ_SEED", 1);
+    let iters = env("TABLEMAX_FUZZ_ITERS", 200_000);
+    fuzz_all(seed, iters, true).await;
+}
