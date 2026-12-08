@@ -71,11 +71,19 @@ fn is_openssh_pipe(name: &str) -> bool {
     name.eq_ignore_ascii_case(OPENSSH_PIPE)
 }
 
-fn is_local_pipe(name: &str) -> bool {
-    name.len() > LOCAL_PIPE_PREFIX.len()
-        && name
-            .get(..LOCAL_PIPE_PREFIX.len())
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(LOCAL_PIPE_PREFIX))
+/// A pipe of this machine and nothing else: `\\.\pipe\<name>` where the name has no
+/// separator, no control character and is not only dots. `\\.\` paths are normalized
+/// (`/` becomes `\`, `..` goes up to `\\.\`), so `\\.\pipe\..\UNC\host\pipe\a` would open
+/// a remote SMB pipe (and send NTLM to the host) and `\\.\pipe\..\C:\f` a plain file.
+/// A pipe name never holds a backslash anyway.
+fn is_local_pipe(sock: &str) -> bool {
+    let Some((prefix, name)) = sock.split_at_checked(LOCAL_PIPE_PREFIX.len()) else {
+        return false;
+    };
+    prefix.eq_ignore_ascii_case(LOCAL_PIPE_PREFIX)
+        && !name.is_empty()
+        && !name.chars().all(|c| c == '.')
+        && !name.chars().any(|c| c == '\\' || c == '/' || c.is_control())
 }
 
 /// Where to look for an agent, in order, given the value of `SSH_AUTH_SOCK`.
@@ -248,6 +256,34 @@ mod tests {
                 "{sock}"
             );
         }
+    }
+
+    #[test]
+    fn windows_rejects_pipe_traversal() {
+        // `\\.\` paths are normalized and `..` stops only at `\\.\`: these would open a
+        // remote SMB pipe (NTLM sent to the host) or a plain file, not a local pipe.
+        for sock in [
+            r"\\.\pipe\..\UNC\host\pipe\a",
+            r"\\.\pipe\..\C:\f",
+            r"\\.\pipe\x/../../UNC/h/pipe/a",
+            r"\\.\pipe\x\..\..\UNC\h\pipe\a",
+            r"\\.\pipe\a\b",
+            r"\\.\pipe\..",
+            r"\\.\pipe\.",
+            r"\\.\pipe\...",
+            "\\\\.\\pipe\\a\0b",
+        ] {
+            assert_eq!(
+                agent_endpoints(AgentOs::Windows, Some(OsStr::new(sock))),
+                vec![pipe(r"\\.\pipe\openssh-ssh-agent"), AgentEndpoint::Pageant],
+                "{sock}"
+            );
+        }
+        // A name with dots in it is still a name.
+        assert_eq!(
+            agent_endpoints(AgentOs::Windows, Some(OsStr::new(r"\\.\pipe\my..agent.1")))[0],
+            pipe(r"\\.\pipe\my..agent.1")
+        );
     }
 
     #[test]
