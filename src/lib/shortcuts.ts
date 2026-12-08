@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useLayoutEffect, useRef } from "react";
 import { isMac } from "./platform";
 
 /**
@@ -175,46 +175,63 @@ export function matchShortcut(e: KeyboardEvent, spec: string): boolean {
   return !e.repeat && matchCombination(e, spec);
 }
 
+/** The modifiers a spec holds, `Mod` resolved for the platform. */
+interface SpecModifiers {
+  ctrl: boolean;
+  meta: boolean;
+  shift: boolean;
+  alt: boolean;
+}
+
 /**
- * `matchShortcut` without the auto-repeat rule: are these the keys of `spec`? For a handler
- * that must swallow the repeats of its own combination (so a default binding of the same
- * keys does not act on them) without running the action again.
+ * The key and modifiers of `spec`. A modifier name (any case) is Mod, Ctrl, Meta, Alt or
+ * Shift; any other name throws (#41): "Cmd+K" would otherwise read as a plain K.
  */
-export function matchCombination(e: KeyboardEvent, spec: string): boolean {
+function parseSpec(spec: string): { key: string; mods: SpecModifiers } {
   const parts = spec.split("+");
   const key = parts.pop() as string;
-  let ctrl = false;
-  let meta = false;
-  let shift = false;
-  let alt = false;
+  const mods = { ctrl: false, meta: false, shift: false, alt: false };
   for (const m of parts) {
     switch (m.toLowerCase()) {
       case "mod":
-        if (isMac()) meta = true;
-        else ctrl = true;
+        if (isMac()) mods.meta = true;
+        else mods.ctrl = true;
         break;
       case "ctrl":
-        ctrl = true;
+        mods.ctrl = true;
         break;
       case "meta":
-        meta = true;
+        mods.meta = true;
         break;
       case "shift":
-        shift = true;
+        mods.shift = true;
         break;
       case "alt":
-        alt = true;
+        mods.alt = true;
         break;
+      default:
+        throw new Error(`Unknown modifier "${m}" in shortcut "${spec}"`);
     }
   }
+  return { key, mods };
+}
+
+/**
+ * `matchShortcut` without the auto-repeat rule: are these the keys of `spec`? For a handler
+ * that must swallow the repeats of its own combination (so a default binding of the same
+ * keys does not act on them) without running the action again. Throws on an unknown
+ * modifier name.
+ */
+export function matchCombination(e: KeyboardEvent, spec: string): boolean {
+  const { key, mods } = parseSpec(spec);
   const press = keyPressOf(e);
   return (
     press.key !== "" &&
     press.key === specKey(key) &&
-    e.ctrlKey === ctrl &&
-    e.metaKey === meta &&
-    press.shift === shift &&
-    e.altKey === alt
+    e.ctrlKey === mods.ctrl &&
+    e.metaKey === mods.meta &&
+    press.shift === mods.shift &&
+    e.altKey === mods.alt
   );
 }
 
@@ -275,7 +292,7 @@ export function isEditableTarget(target: EventTarget | null): boolean {
  * Not while a modal is open (unless `allowInModal`) nor, with `skipInEditable`, in a field.
  * A held combination acts once: its auto-repeats are prevented (and stopped) like the
  * press, so they never reach the default action or the focused element, but `handler`
- * does not run again.
+ * does not run again. A spec with an unknown modifier name ("Cmd+K") throws when it registers.
  */
 export function useShortcut(
   spec: string | readonly string[],
@@ -283,7 +300,12 @@ export function useShortcut(
   opts: ShortcutOptions = {},
 ): void {
   const handlerRef = useRef(handler);
-  handlerRef.current = handler;
+  const yieldRef = useRef(opts.yieldTo);
+  // After the render commits, never during it (a render React drops must not leave its handler).
+  useLayoutEffect(() => {
+    handlerRef.current = handler;
+    yieldRef.current = opts.yieldTo;
+  });
   const {
     allowInModal = false,
     capture = false,
@@ -291,13 +313,12 @@ export function useShortcut(
     skipInEditable = false,
     enabled = true,
   } = opts;
-  const yieldRef = useRef(opts.yieldTo);
-  yieldRef.current = opts.yieldTo;
   const key = typeof spec === "string" ? spec : spec.join("\n");
   useEffect(() => {
     if (!enabled) return;
-    installLayoutTracker(); // before this listener, which then reads the state after the press
     const specs = key.split("\n");
+    for (const s of specs) parseSpec(s); // an unknown modifier name throws at once, not at a press
+    installLayoutTracker(); // before this listener, which then reads the state after the press
     const onKey = (e: KeyboardEvent) => {
       if (!specs.some((s) => matchCombination(e, s))) return;
       if (skipInEditable && isEditableTarget(e.target)) return;

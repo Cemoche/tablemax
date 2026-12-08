@@ -9,7 +9,10 @@ import type {
   BoardSummary,
   Catalog,
   CellValue,
+  CommandCheck,
   ConnectionConfig,
+  ConsoleEvent,
+  DbKeyspace,
   DbObject,
   DbRoutine,
   ExecEvent,
@@ -18,6 +21,9 @@ import type {
   FilterCombine,
   ImportPreview,
   ImportResult,
+  KeyInfo,
+  KeyScan,
+  KeyScanPage,
   ObjectRef,
   PageRequest,
   ResultSet,
@@ -25,13 +31,19 @@ import type {
   RowCount,
   RowKey,
   Settings,
+  StringValue,
   StatementOutcome,
   TableInfo,
   Throughput,
+  ValuePage,
+  ValueRequest,
   WherePreview,
   WorkspaceInfo,
   HistoryEntry,
   SavedQuery,
+  KillAction,
+  KillOutcome,
+  ProcessList,
 } from "./types";
 import type { ResizeDirection } from "./types";
 import type { AlterOp, StructureOutcome, StructurePreview, TableAction } from "./types";
@@ -256,7 +268,7 @@ export const settingsGet = () => invoke<Settings>("settings_get");
 /** Saves the settings; resolves with the stored value (out-of-range numbers clamped). */
 export const settingsSet = (settings: Settings) => invoke<Settings>("settings_set", { settings });
 
-/** Feature flags of the running app (MongoDB is experimental, see flags.rs). */
+/** Feature flags of the running app (MongoDB and Redis are experimental, see flags.rs). */
 export const appFlags = () => invoke<AppFlags>("app_flags");
 
 /** The app version (from the package info). */
@@ -346,6 +358,64 @@ export const databasesList = (workspaceId: string) =>
 export const workspaceSwitchDatabase = (workspaceId: string, database: string) =>
   invoke<WorkspaceInfo>("workspace_switch_database", { workspaceId, database });
 
+// ---- Key-value connections (Redis): keys, values, console ----
+// A key is an ObjectRef { schema: "db<n>", name: <escaped key> } (see types.ts). The
+// commands come with the Redis driver (plan redis-01, Tasks 4, 5 and 7).
+
+/** Every logical database of the workspace with its key count, empty ones included. */
+export const keyspaceList = (workspaceId: string) =>
+  invoke<DbKeyspace[]>("keyspace_list", { workspaceId });
+
+/** One bounded SCAN step of `schema` ("db<n>"); go on with the page's cursor until "0". */
+export const keysScan = (workspaceId: string, schema: string, scan: KeyScan) =>
+  invoke<KeyScanPage>("keys_scan", { workspaceId, schema, scan });
+
+/** Type, TTL, size, encoding and memory of a key; notFound when it does not exist. */
+export const keyInfo = (workspaceId: string, object: ObjectRef) =>
+  invoke<KeyInfo>("key_info", { workspaceId, object });
+
+/** One page of a hash, list, set, sorted set or stream; invalid for a string. */
+export const keyValuePage = (workspaceId: string, object: ObjectRef, request: ValueRequest) =>
+  invoke<ValuePage>("key_value_page", { workspaceId, object, request });
+
+/** A string value: its first MiB, or with `full` up to the edit limit (16 MiB). */
+export const keyStringValue = (workspaceId: string, object: ObjectRef, full: boolean) =>
+  invoke<StringValue>("key_string_value", { workspaceId, object, full });
+
+/**
+ * Deletes a key (UNLINK); resolves false when it did not exist. Without `confirmed`, a
+ * connection whose safe mode wants writes confirmed rejects with confirmationRequired
+ * ("0") before anything is sent; the interface always confirms first and sends true.
+ */
+export const keyDelete = (workspaceId: string, object: ObjectRef, confirmed = false) =>
+  invoke<boolean>("key_delete", { workspaceId, object, confirmed });
+
+/**
+ * The class of each console line (no server call). Rejects with invalid "<index>: <detail>"
+ * for a line that does not parse.
+ */
+export const consoleCheck = (workspaceId: string, lines: string[]) =>
+  invoke<CommandCheck[]>("console_check", { workspaceId, lines });
+
+/**
+ * Runs console lines on a dedicated session (`sqlSessionOpen`), streaming ConsoleEvents
+ * to `onEvent`; stops at the first error. Like `sqlExecute`: the end is the
+ * `batchFinished` event, not the promise. Before anything is sent it rejects with invalid
+ * "<index>: <reason>" (a line that does not parse, a refused command) or
+ * confirmationRequired (the indices to confirm); re-run with `confirmed = true` once the
+ * user confirmed. Cancel with `sqlCancel`.
+ */
+export const consoleRun = (
+  sessionId: string,
+  lines: string[],
+  confirmed: boolean,
+  onEvent: (e: ConsoleEvent) => void,
+) => {
+  const channel = new Channel<ConsoleEvent>();
+  channel.onmessage = onEvent;
+  return invoke<void>("console_run", { sessionId, lines, confirmed, onEvent: channel });
+};
+
 /** Really closes the main window once the session was flushed (Rust held the close back). */
 export const windowCloseConfirmed = () => invoke<void>("window_close_confirmed");
 
@@ -376,3 +446,24 @@ export const windowStartResize = (direction: ResizeDirection) =>
 
 /** Asks the window to close: the same path as the system close (session flush, close_gate). */
 export const windowClose = () => invoke<void>("window_close");
+
+// ---- Process List (on a dedicated session from sqlSessionOpen, never the browse one) ----
+
+/** The server's processes, without the list's own session; invalid on SQLite. */
+export const processesList = (sessionId: string) =>
+  invoke<ProcessList>("processes_list", { sessionId });
+
+/** The exact statements `processesKill` would send, one per id (display only, nothing sent). */
+export const processesKillSql = (sessionId: string, ids: number[], action: KillAction) =>
+  invoke<string[]>("processes_kill_sql", { sessionId, ids, action });
+
+/**
+ * Kills each id, independently (one outcome per id, with its error). Unconfirmed on a
+ * connection whose safe mode asks for it: rejects with confirmationRequired, nothing sent.
+ */
+export const processesKill = (
+  sessionId: string,
+  ids: number[],
+  action: KillAction,
+  confirmed: boolean,
+) => invoke<KillOutcome[]>("processes_kill", { sessionId, ids, action, confirmed });

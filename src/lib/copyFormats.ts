@@ -159,8 +159,23 @@ export function toJson(columns: string[], rows: CellValue[][]): string {
 }
 
 /**
- * SQL literal of a complete cell. Booleans: TRUE/FALSE, but 1/0 on SQLite (portable to old
- * versions). Strings: see quoteString (MySQL NO_BACKSLASH_ESCAPES caveat applies to the script).
+ * A boolean literal: TRUE/FALSE, but 1/0 on SQLite (portable to old versions) and on SQL
+ * Server (`bit`; T-SQL has no boolean literal).
+ */
+function boolLiteral(d: Dialect, v: boolean): string {
+  switch (d) {
+    case "postgres":
+    case "mySql":
+      return v ? "TRUE" : "FALSE";
+    case "sqlite":
+    case "sqlServer":
+      return v ? "1" : "0";
+  }
+}
+
+/**
+ * SQL literal of a complete cell. Booleans: see boolLiteral. Strings: see quoteString (MySQL
+ * NO_BACKSLASH_ESCAPES caveat applies to the script).
  */
 function sqlLiteral(d: Dialect, c: CellValue): string {
   switch (c.t) {
@@ -168,7 +183,7 @@ function sqlLiteral(d: Dialect, c: CellValue): string {
     case "absent": // document fields only: collections have no INSERT copy
       return "NULL";
     case "bool":
-      return d === "sqlite" ? (c.v ? "1" : "0") : c.v ? "TRUE" : "FALSE";
+      return boolLiteral(d, c.v);
     case "int":
     case "float":
       return Number.isFinite(c.v) ? String(c.v) : quoteString(d, String(c.v));

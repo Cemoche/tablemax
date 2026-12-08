@@ -8,20 +8,35 @@ import type {
   Catalog,
   Capabilities,
   CellValue,
+  CommandCheck,
+  CommandClass,
   ConnectionConfig,
+  ConsoleEvent,
+  DbKeyspace,
   DocFormat,
   DbRoutine,
+  Dialect,
+  DriverKind,
   ErrorKind,
   ExecEvent,
   FilePurpose,
   HistoryEntry,
   ImportPreview,
   ImportResult,
+  KeyInfo,
+  KeyScan,
+  KeyScanPage,
   EditValue,
   Filter,
   FilterCombine,
   FilterOp,
   PageRequest,
+  RedisSettings,
+  RespReply,
+  KillAction,
+  KillOutcome,
+  ProcessInfo,
+  ProcessList,
   ResultSet,
   RowChange,
   SavedQuery,
@@ -30,8 +45,11 @@ import type {
   SafeMode,
   SshAuth,
   SslMode,
+  StringValue,
   TableInfo,
   Throughput,
+  ValuePage,
+  ValueRequest,
   WherePreview,
   Widget,
   WidgetKind,
@@ -84,12 +102,14 @@ test("ExecEvent fixtures", () => {
 test("WorkspaceInfo, RowCount and ConnectionConfig fixtures", () => {
   const info: WorkspaceInfo = JSON.parse(
     '{"workspaceId":"w","connectionId":"c","dialect":"sqlite","serverVersion":"3","database":null,' +
-      '"capabilities":{"sqlEditor":true,"gridEditing":true,"routines":true,"ddl":true,"foreignKeys":true,' +
-      '"documents":false,"databaseSwitch":false,"throughput":false,"structureEditing":false,"boards":false}}',
+      '"capabilities":{"keyValue":false,"sqlEditor":true,"gridEditing":true,"routines":true,"ddl":true,"foreignKeys":true,' +
+      '"documents":false,"databaseSwitch":false,"throughput":false,"structureEditing":false,"boards":false,' +
+      '"processes":false}}',
   );
   expect(info.dialect).toBe("sqlite");
   const caps: Capabilities = info.capabilities;
   expect(caps).toEqual({
+    keyValue: false,
     sqlEditor: true,
     gridEditing: true,
     routines: true,
@@ -100,6 +120,7 @@ test("WorkspaceInfo, RowCount and ConnectionConfig fixtures", () => {
     throughput: false,
     structureEditing: false,
     boards: false,
+    processes: false,
   });
   const docs: WorkspaceInfo = { ...info, dialect: null, capabilities: { ...caps, documents: true } };
   expect(docs.dialect).toBeNull();
@@ -307,6 +328,38 @@ test("Catalog and DbRoutine", () => {
   expect(r.kind).toBe("procedure");
 });
 
+// driver/mod.rs DriverKind::SqlServer and Dialect::SqlServer (both "sqlServer" on the wire),
+// flags.rs AppFlags.sqlserver.
+test("sql_server_shapes", () => {
+  const c: ConnectionConfig = JSON.parse(`{
+    "id":"s","name":"n","color":"swatch-1","envTag":"dev","kind":"sqlServer",
+    "host":"h","port":1433,"user":"sa","database":null,"sqlitePath":null,
+    "passwordMode":"keyring","group":null,
+    "ssl":{"mode":"verifyFull","caFile":"/ca.pem","certFile":null,"keyFile":null},"ssh":null,
+    "safeMode":null
+  }`);
+  const kind: DriverKind = c.kind;
+  expect(kind).toBe("sqlServer");
+  const info: Pick<WorkspaceInfo, "dialect"> = JSON.parse('{"dialect":"sqlServer"}');
+  const dialect: Dialect | null = info.dialect;
+  expect(dialect).toBe("sqlServer");
+  // Every member of the two unions (a missing or extra key fails tsc).
+  const kinds: Record<DriverKind, true> = {
+    postgres: true,
+    mySql: true,
+    mariaDb: true,
+    sqlite: true,
+    sqlServer: true,
+    mongoDb: true,
+    redis: true,
+  };
+  const dialects: Record<Dialect, true> = { postgres: true, mySql: true, sqlite: true, sqlServer: true };
+  expect(Object.keys(kinds)).toContain("sqlServer");
+  expect(Object.keys(dialects)).toContain("sqlServer");
+  const flags: AppFlags = JSON.parse('{"mongodb":false,"sqlserver":true}');
+  expect(flags).toEqual({ mongodb: false, sqlserver: true });
+});
+
 // Literal JSON as store.rs (MongoSettings) and flags.rs (AppFlags) serialise it.
 test("MongoDB connection settings and app flags", () => {
   const c: ConnectionConfig = JSON.parse(`{
@@ -346,6 +399,92 @@ test("Throughput (workspace_throughput, #112)", () => {
   expect(rate).toEqual({ readPerSec: 1200, writtenPerSec: 34 });
   const none: Throughput | null = JSON.parse("null");
   expect(none).toBeNull();
+});
+
+// Literal JSON as driver/mod.rs (capabilities_per_kind), store.rs
+// (old_config_has_no_redis_settings) and flags.rs (redis_flag_parsing_and_refusal) write it.
+test("Redis driver kind, capabilities, settings and app flags", () => {
+  const kind: DriverKind = JSON.parse('"redis"');
+  const caps: Capabilities = JSON.parse(
+    '{"keyValue":true,"sqlEditor":false,"gridEditing":false,"routines":false,"ddl":false,"foreignKeys":false,' +
+      '"documents":false,"databaseSwitch":false,"throughput":true,"structureEditing":false,"boards":false,' +
+      '"processes":false}',
+  );
+  expect(caps.keyValue).toBe(true);
+  expect(caps.throughput).toBe(true);
+  const c: ConnectionConfig = JSON.parse(`{
+    "id":"r","name":"cache","color":"swatch-1","envTag":"dev","kind":"redis",
+    "host":"h","port":6379,"user":"","database":"3","sqlitePath":null,
+    "passwordMode":"none","group":null,
+    "ssl":{"mode":"verifyFull","caFile":null,"certFile":null,"keyFile":null},"ssh":null,
+    "redis":{"separator":"/"}
+  }`);
+  expect(c.kind).toBe(kind);
+  const settings: RedisSettings | null | undefined = c.redis;
+  expect(settings).toEqual({ separator: "/" });
+  const flags: AppFlags = JSON.parse('{"mongodb":false,"redis":true}');
+  expect(flags.redis).toBe(true);
+});
+
+// Literal JSON of driver/keyvalue.rs `key_value_wire_shapes`.
+test("Key-value wire types (keyspace, scan, key info, values)", () => {
+  const ks: DbKeyspace = JSON.parse('{"schema":"db3","keys":12,"expires":2}');
+  expect(ks).toEqual({ schema: "db3", keys: 12, expires: 2 });
+  const scan: KeyScan = { cursor: "0", search: "user", kind: "hash" };
+  expect(Object.keys(scan)).toEqual(["cursor", "search", "kind"]);
+  const page: KeyScanPage = JSON.parse(
+    '{"keys":[{"key":"a:\\\\x00","kind":"hash","ttlMs":null}],"cursor":"18446744073709551615"}',
+  );
+  expect(page.keys[0]).toEqual({ key: "a:\\x00", kind: "hash", ttlMs: null });
+  expect(page.cursor).toBe("18446744073709551615");
+  const info: KeyInfo = JSON.parse(
+    '{"key":"k","kind":"string","ttlMs":1500,"length":3,"encoding":"embstr","memoryBytes":null}',
+  );
+  expect(info.ttlMs).toBe(1500);
+  expect(info.memoryBytes).toBeNull();
+  const req: ValueRequest = { from: "", count: 300, search: "a*" };
+  expect(Object.keys(req)).toEqual(["from", "count", "search"]);
+  const vp: ValuePage = JSON.parse(
+    '{"result":{"columns":[{"name":"field","typeName":"text"}],"rows":[[{"t":"text","v":"f"}]],"truncated":false},' +
+      '"next":"17","total":null}',
+  );
+  expect(vp.result.columns[0].name).toBe("field");
+  expect(vp.next).toBe("17");
+  const sv: StringValue = JSON.parse('{"len":5,"base64":"aGVsbG8=","truncated":false}');
+  expect(atob(sv.base64)).toBe("hello");
+});
+
+// Literal JSON of driver/keyvalue.rs `key_value_wire_shapes`.
+test("Console wire types (RespReply, CommandCheck, ConsoleEvent)", () => {
+  const reply: RespReply = JSON.parse(`{"t":"array","v":{"items":[
+    {"t":"nil"},
+    {"t":"int","v":-1},
+    {"t":"bigInt","v":"9007199254740993"},
+    {"t":"simple","v":"OK"},
+    {"t":"bulk","v":{"text":"\\\\xff","len":1,"binary":true,"truncated":false}},
+    {"t":"error","v":"WRONGTYPE x"},
+    {"t":"array","v":{"items":[],"len":0,"truncated":false}}
+  ],"len":9,"truncated":true}}`);
+  if (reply.t !== "array") throw new Error("array expected");
+  expect(reply.v.len).toBe(9);
+  expect(reply.v.items.map((r) => r.t)).toEqual(["nil", "int", "bigInt", "simple", "bulk", "error", "array"]);
+  const bulk = reply.v.items[4];
+  if (bulk.t === "bulk") expect(bulk.v).toEqual({ text: "\\xff", len: 1, binary: true, truncated: false });
+  const classes: CommandClass[] = JSON.parse('["read","write","admin","refused"]');
+  expect(classes).toHaveLength(4);
+  const check: CommandCheck = JSON.parse('{"class":"refused","reason":"r"}');
+  expect(check.class).toBe("refused");
+  const events: ConsoleEvent[] = JSON.parse(`[
+    {"event":"commandStarted","data":{"index":0}},
+    {"event":"commandFinished","data":{"index":1,"reply":{"t":"int","v":5},"elapsedMs":3,"db":2}},
+    {"event":"commandFailed","data":{"index":2,"error":{"kind":"query","message":"ERR x"}}},
+    {"event":"batchFinished","data":{"cancelled":true}}
+  ]`);
+  const fin = events[1];
+  if (fin.event === "commandFinished") expect(fin.data).toEqual({ index: 1, reply: { t: "int", v: 5 }, elapsedMs: 3, db: 2 });
+  const failed = events[2];
+  if (failed.event === "commandFailed") expect(failed.data.error.kind).toBe("query");
+  expect(events.map((e) => e.event)).toEqual(["commandStarted", "commandFinished", "commandFailed", "batchFinished"]);
 });
 
 // driver/ddl/mod.rs alter_ops_wire_shape: the same JSON, both directions.
@@ -455,4 +594,44 @@ test("Metrics boards", () => {
   expect(saved.v.widgets).toHaveLength(2);
   const summary: BoardSummary = JSON.parse('{"id":"7f0c","name":"Magento","widgetCount":2,"updatedAt":1765190000000}');
   expect(summary.widgetCount).toBe(2);
+});
+
+// driver/processes.rs process_types_wire_shape (literal JSON as serialised).
+test("ProcessList, ProcessInfo, KillAction and KillOutcome (Process List)", () => {
+  const list: ProcessList = JSON.parse(
+    '{"processes":[{"id":1234,"user":"app","host":"10.0.0.5:51234","database":"shop",' +
+      '"application":"TableMax","state":"active","wait":"Lock: relation","seconds":12,' +
+      '"transactionSeconds":30,"query":"select pg_sleep(30)","idle":false,"background":false}],' +
+      '"truncated":true}',
+  );
+  expect(list.truncated).toBe(true);
+  expect(list.processes[0].transactionSeconds).toBe(30);
+  const bare: ProcessInfo = JSON.parse(
+    '{"id":7,"user":null,"host":null,"database":null,"application":null,"state":null,' +
+      '"wait":null,"seconds":null,"transactionSeconds":null,"query":null,"idle":true,"background":true}',
+  );
+  const keys: (keyof ProcessInfo)[] = [
+    "id",
+    "user",
+    "host",
+    "database",
+    "application",
+    "state",
+    "wait",
+    "seconds",
+    "transactionSeconds",
+    "query",
+    "idle",
+    "background",
+  ];
+  expect(Object.keys(bare)).toEqual(keys);
+  expect(bare.query).toBeNull();
+  const actions: KillAction[] = JSON.parse('["query","connection"]');
+  expect(actions).toEqual(["query", "connection"]);
+  const outcome: KillOutcome = JSON.parse(
+    '{"id":1234,"sql":"KILL QUERY 1234","error":"no such process (it may have ended)"}',
+  );
+  expect(Object.keys(outcome)).toEqual(["id", "sql", "error"]);
+  const sent: KillOutcome = { id: 5, sql: "SELECT pg_cancel_backend(5)", error: null };
+  expect(sent.error).toBeNull();
 });

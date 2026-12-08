@@ -3,10 +3,20 @@ import type { Dialect, ObjectRef } from "./types";
 // Quoting for generated SQL. Mirrors src-tauri/src/driver/sql.rs (quote_ident, qualified)
 // and the literal escaping of src-tauri/src/driver/dml.rs (render_preview). Keep them in sync.
 
-/** Always-quoted identifier for the dialect (closing quote character doubled). */
+/**
+ * Always-quoted identifier for the dialect (closing quote character doubled): `"x"` on
+ * PostgreSQL and SQLite, backticks on MySQL, `[x]` on SQL Server (only `]` is doubled).
+ */
 export function quoteIdent(dialect: Dialect, name: string): string {
-  const q = dialect === "mySql" ? "`" : '"';
-  return `${q}${name.split(q).join(q + q)}${q}`;
+  switch (dialect) {
+    case "postgres":
+    case "sqlite":
+      return `"${name.split('"').join('""')}"`;
+    case "mySql":
+      return `\`${name.split("`").join("``")}\``;
+    case "sqlServer":
+      return `[${name.split("]").join("]]")}]`;
+  }
 }
 
 /** `schema.name` quoted for the dialect; SQLite's `main` schema is omitted. */
@@ -29,18 +39,54 @@ export function qualifiedObject(dialect: Dialect, obj: ObjectRef): string {
  * A text literal. `'` is doubled everywhere. PostgreSQL: a string with a backslash is
  * written `E'…'` with `\` doubled, so it reads the same whatever standard_conforming_strings
  * is; other strings stay `'…'`. MySQL doubles `\` (correct in the default sql_mode; under
- * NO_BACKSLASH_ESCAPES the doubled backslashes would be read literally). SQLite has no escapes.
+ * NO_BACKSLASH_ESCAPES the doubled backslashes would be read literally). SQLite has no
+ * escapes. SQL Server: `N'…'` (Unicode, whatever the database collation); `\` is an ordinary
+ * character in T-SQL.
  */
 export function quoteString(d: Dialect, s: string): string {
   const q = s.split("'").join("''");
-  if (d === "mySql") return `'${q.split("\\").join("\\\\")}'`;
-  if (d === "postgres" && s.includes("\\")) return `E'${q.split("\\").join("\\\\")}'`;
-  return `'${q}'`;
+  switch (d) {
+    case "mySql":
+      return `'${q.split("\\").join("\\\\")}'`;
+    case "postgres":
+      return s.includes("\\") ? `E'${q.split("\\").join("\\\\")}'` : `'${q}'`;
+    case "sqlite":
+      return `'${q}'`;
+    case "sqlServer":
+      return `N'${q}'`;
+  }
 }
 
-/** A binary literal from hex digits: `E'\\x…'` on PostgreSQL (mode-independent), `X'…'` elsewhere. */
+/**
+ * A binary literal from hex digits: `E'\\x…'` on PostgreSQL (mode-independent), `X'…'` on
+ * MySQL and SQLite, `0x…` on SQL Server.
+ */
 export function bytesLiteral(d: Dialect, hex: string): string {
-  return d === "postgres" ? `E'\\\\x${hex}'` : `X'${hex}'`;
+  switch (d) {
+    case "postgres":
+      return `E'\\\\x${hex}'`;
+    case "mySql":
+    case "sqlite":
+      return `X'${hex}'`;
+    case "sqlServer":
+      return `0x${hex}`;
+  }
+}
+
+/**
+ * `SELECT` of the first `n` rows of a table, as the sidebar copies it: `LIMIT n`, and
+ * `TOP n` on SQL Server (T-SQL has no LIMIT).
+ */
+export function firstRowsSql(dialect: Dialect, schema: string | null, name: string, n: number): string {
+  const table = qualifiedName(dialect, schema, name);
+  switch (dialect) {
+    case "postgres":
+    case "mySql":
+    case "sqlite":
+      return `SELECT * FROM ${table} LIMIT ${n};`;
+    case "sqlServer":
+      return `SELECT TOP ${n} * FROM ${table};`;
+  }
 }
 
 const words = (s: string) => new Set(s.trim().split(/\s+/));
@@ -99,6 +145,27 @@ const RESERVED: Record<Dialect, Set<string>> = {
     PRIMARY REFERENCES RETURNING RIGHT SELECT SET TABLE THEN TO TRANSACTION UNION UNIQUE
     UPDATE USING VALUES WHEN WHERE WINDOW WITH
   `),
+  // T-SQL "Reserved Keywords" (SQL Server list of the Microsoft documentation; WITHIN is
+  // listed there as WITHIN GROUP).
+  sqlServer: words(`
+    ADD ALL ALTER AND ANY AS ASC AUTHORIZATION BACKUP BEGIN BETWEEN BREAK BROWSE BULK BY
+    CASCADE CASE CHECK CHECKPOINT CLOSE CLUSTERED COALESCE COLLATE COLUMN COMMIT COMPUTE
+    CONSTRAINT CONTAINS CONTAINSTABLE CONTINUE CONVERT CREATE CROSS CURRENT CURRENT_DATE
+    CURRENT_TIME CURRENT_TIMESTAMP CURRENT_USER CURSOR DATABASE DBCC DEALLOCATE DECLARE
+    DEFAULT DELETE DENY DESC DISK DISTINCT DISTRIBUTED DOUBLE DROP DUMP ELSE END ERRLVL ESCAPE
+    EXCEPT EXEC EXECUTE EXISTS EXIT EXTERNAL FETCH FILE FILLFACTOR FOR FOREIGN FREETEXT
+    FREETEXTTABLE FROM FULL FUNCTION GOTO GRANT GROUP HAVING HOLDLOCK IDENTITY IDENTITY_INSERT
+    IDENTITYCOL IF IN INDEX INNER INSERT INTERSECT INTO IS JOIN KEY KILL LEFT LIKE LINENO LOAD
+    MERGE NATIONAL NOCHECK NONCLUSTERED NOT NULL NULLIF OF OFF OFFSETS ON OPEN OPENDATASOURCE
+    OPENQUERY OPENROWSET OPENXML OPTION OR ORDER OUTER OVER PERCENT PIVOT PLAN PRECISION
+    PRIMARY PRINT PROC PROCEDURE PUBLIC RAISERROR READ READTEXT RECONFIGURE REFERENCES
+    REPLICATION RESTORE RESTRICT RETURN REVERT REVOKE RIGHT ROLLBACK ROWCOUNT ROWGUIDCOL RULE
+    SAVE SCHEMA SECURITYAUDIT SELECT SEMANTICKEYPHRASETABLE SEMANTICSIMILARITYDETAILSTABLE
+    SEMANTICSIMILARITYTABLE SESSION_USER SET SETUSER SHUTDOWN SOME STATISTICS SYSTEM_USER
+    TABLE TABLESAMPLE TEXTSIZE THEN TO TOP TRAN TRANSACTION TRIGGER TRUNCATE TRY_CONVERT
+    TSEQUAL UNION UNIQUE UNPIVOT UPDATE UPDATETEXT USE USER VALUES VARYING VIEW WAITFOR WHEN
+    WHERE WHILE WITH WITHIN WRITETEXT
+  `),
 };
 
 export const isReservedWord = (dialect: Dialect, word: string): boolean =>
@@ -107,7 +174,7 @@ export const isReservedWord = (dialect: Dialect, word: string): boolean =>
 /**
  * The identifier as it must be typed: bare when it can be (a plain name that is not a
  * reserved word, all lower case in PostgreSQL, which folds unquoted names), else quoted
- * with `quoteIdent`.
+ * with `quoteIdent`. The other dialects, SQL Server included, keep a bare name's case.
  */
 export function quoteIdentIfNeeded(dialect: Dialect, name: string): string {
   const plain = dialect === "postgres" ? /^[a-z_][a-z0-9_]*$/ : /^[A-Za-z_][A-Za-z0-9_]*$/;

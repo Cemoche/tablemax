@@ -5470,6 +5470,7 @@ dependencies = [
  "hmac",
  "json5",
  "keyring",
+ "libc",
  "mongodb",
  "mysql_async",
  "pbkdf2",

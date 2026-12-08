@@ -7,7 +7,7 @@ import {
 } from "@codemirror/autocomplete";
 import { defaultKeymap, isolateHistory, toggleComment, toggleLineComment } from "@codemirror/commands";
 import { HighlightStyle, LanguageSupport, syntaxHighlighting } from "@codemirror/language";
-import { MySQL, PostgreSQL, SQLite } from "@codemirror/lang-sql";
+import { MSSQL, MySQL, PostgreSQL, type SQLDialect, SQLite } from "@codemirror/lang-sql";
 import { EditorSelection as CmSelection, Prec, RangeSetBuilder, type Text } from "@codemirror/state";
 import { Decoration, type DecorationSet, EditorView, ViewPlugin, type ViewUpdate, keymap } from "@codemirror/view";
 import { tags as t } from "@lezer/highlight";
@@ -71,8 +71,18 @@ const EDITOR_REGION = EditorView.contentAttributes.of({ [FOCUS_SCOPE_ATTR]: "edi
 /** Does `e` press one of `specs`? */
 const pressed = (e: KeyboardEvent, specs: readonly string[]) => specs.some((s) => matchShortcut(e, s));
 
-export const DIALECTS = { postgres: PostgreSQL, mySql: MySQL, sqlite: SQLite } as const;
-const FORMAT_LANGUAGE = { postgres: "postgresql", mySql: "mysql", sqlite: "sqlite" } as const;
+export const DIALECTS: Record<Dialect, SQLDialect> = {
+  postgres: PostgreSQL,
+  mySql: MySQL,
+  sqlite: SQLite,
+  sqlServer: MSSQL,
+};
+const FORMAT_LANGUAGE = {
+  postgres: "postgresql",
+  mySql: "mysql",
+  sqlite: "sqlite",
+  sqlServer: "transactsql",
+} as const satisfies Record<Dialect, string>;
 
 type Formatter = (typeof import("sql-formatter"))["format"];
 let formatter: Promise<Formatter> | null = null;
@@ -403,6 +413,8 @@ export function SqlEditor({
         autocompletion: false,
         defaultKeymap: false,
         completionKeymap: false,
+        // No fold gutter, and Ctrl+Shift+[ / ] are the workspace keys off macOS (#41).
+        foldKeymap: false,
       }}
       onChange={onChange}
       onCreateEditor={(view) => {
