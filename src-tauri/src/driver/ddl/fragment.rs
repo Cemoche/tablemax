@@ -5,6 +5,20 @@
 //! it with `;`, hide text in a comment or start another clause after a `,`. Names and
 //! comments never come through here: they are quoted (`sql::quote_ident`,
 //! `sql::quote_literal`).
+//!
+//! **Generators MUST write the checked text verbatim**: no `trim()`, no case or Unicode
+//! normalization, nothing added inside it. What was checked is then what runs; a trimmed
+//! text can read differently (PostgreSQL reads NBSP + `$a$` as one word, but `$a$` alone
+//! opens a dollar-quoted string), which is why padding is refused here instead.
+//!
+//! Beyond one expression, a fragment is refused when it holds what an engine reads in a way
+//! the lexer does not model, or what could make the previewed SQL misread: leading or
+//! trailing whitespace, control and format characters (bidi overrides, zero-width
+//! characters, line breaks), on MySQL / MariaDB anything but ASCII (a client character set
+//! such as GBK or SJIS can end a multi-byte character with `\`; the session's is not known
+//! here) and `$`, `[`, `]` outside quotes (MySQL 9 dollar-quoted strings, MariaDB
+//! `SQL_MODE=MSSQL` bracket names), on SQLite `$`, `@`, `:`, `#`, `?` outside quotes
+//! (parameters; `$a(…)` swallows text up to its `)`).
 
 use crate::driver::Dialect;
 use crate::error::{AppError, AppResult, ErrorKind};
@@ -14,33 +28,119 @@ use crate::safety::single_expression;
 pub const MAX_FRAGMENT_CHARS: usize = 256;
 
 /// A column type as typed (`numeric(12, 2)`, `enum('a','b')`, `timestamp with time zone`):
-/// not empty, at most [`MAX_FRAGMENT_CHARS`] characters, one expression.
-/// `Invalid` "type: <reason>".
+/// see the module documentation. `Invalid` "type: <reason>".
 pub fn check_type(d: Dialect, text: &str) -> AppResult<()> {
     check("type", d, text)
 }
 
-/// A column default as typed, an SQL expression (`0`, `'it''s'`, `now()`): same rule as
+/// A column default as typed, an SQL expression (`0`, `'it''s'`, `now()`): same rules as
 /// [`check_type`]. `Invalid` "default: <reason>".
 pub fn check_default(d: Dialect, text: &str) -> AppResult<()> {
     check("default", d, text)
 }
 
 fn check(what: &str, d: Dialect, text: &str) -> AppResult<()> {
-    let reason = if text.trim().is_empty() {
-        "empty".to_string()
-    } else if text.chars().count() > MAX_FRAGMENT_CHARS {
-        format!("longer than {MAX_FRAGMENT_CHARS} characters")
-    } else {
-        match single_expression(d, text) {
-            Ok(()) => return Ok(()),
-            Err(reason) => reason.to_string(),
-        }
+    match refusal(d, text) {
+        None => Ok(()),
+        Some(reason) => Err(AppError::new(
+            ErrorKind::Invalid,
+            format!("{what}: {reason}"),
+        )),
+    }
+}
+
+/// Why `text` cannot be written into a statement, if it cannot.
+fn refusal(d: Dialect, text: &str) -> Option<String> {
+    if text.trim().is_empty() {
+        return Some("empty".into());
+    }
+    if text.chars().count() > MAX_FRAGMENT_CHARS {
+        return Some(format!("longer than {MAX_FRAGMENT_CHARS} characters"));
+    }
+    if text.trim() != text {
+        return Some("starts or ends with whitespace".into());
+    }
+    if let Some(c) = text.chars().find(|&c| is_control_or_format(c)) {
+        return Some(control_or_format(c));
+    }
+    if d == Dialect::MySql && !text.is_ascii() {
+        return Some("only ASCII characters are accepted on MySQL / MariaDB".into());
+    }
+    if let Err(reason) = single_expression(d, text) {
+        return Some(reason.into());
+    }
+    let (chars, reason) = match d {
+        Dialect::MySql => (
+            &['$', '[', ']'][..],
+            "$, [ and ] are only accepted inside quotes on MySQL / MariaDB",
+        ),
+        Dialect::Sqlite => (
+            &['$', '@', ':', '#', '?'][..],
+            "$, @, :, # and ? are only accepted inside quotes on SQLite",
+        ),
+        Dialect::Postgres | Dialect::SqlServer => return None,
     };
-    Err(AppError::new(
-        ErrorKind::Invalid,
-        format!("{what}: {reason}"),
-    ))
+    outside_quotes(d, text, chars).then(|| reason.into())
+}
+
+/// Whether one of `chars` stands outside every string and quoted name under some reading of
+/// `text`, which [`single_expression`] accepts: each of them is turned into a `;`, which
+/// [`single_expression`] refuses wherever a reading sees code. Quotes do not move, since none
+/// of these characters opens, closes or escapes a quote in the lexer's readings of MySQL
+/// (`$`, `[`, `]`) or SQLite (`$`, `@`, `:`, `#`, `?`). The lexer is reused, not copied.
+fn outside_quotes(d: Dialect, text: &str, chars: &[char]) -> bool {
+    if !text.contains(chars) {
+        return false;
+    }
+    let probe: String = text
+        .chars()
+        .map(|c| if chars.contains(&c) { ';' } else { c })
+        .collect();
+    single_expression(d, &probe).is_err()
+}
+
+/// The reason given for a control or format character.
+pub(super) fn control_or_format(c: char) -> String {
+    format!(
+        "contains the control or format character U+{:04X}",
+        c as u32
+    )
+}
+
+/// Unicode format characters (general category Cf, Unicode 16): invisible, and some reorder
+/// the text around them (U+202E), so a preview holding one may not read as what runs.
+const FORMAT_CHARS: &[(char, char)] = &[
+    ('\u{00AD}', '\u{00AD}'),
+    ('\u{0600}', '\u{0605}'),
+    ('\u{061C}', '\u{061C}'),
+    ('\u{06DD}', '\u{06DD}'),
+    ('\u{070F}', '\u{070F}'),
+    ('\u{0890}', '\u{0891}'),
+    ('\u{08E2}', '\u{08E2}'),
+    ('\u{180E}', '\u{180E}'),
+    ('\u{200B}', '\u{200F}'),
+    ('\u{202A}', '\u{202E}'),
+    ('\u{2060}', '\u{2064}'),
+    ('\u{2066}', '\u{206F}'),
+    ('\u{FEFF}', '\u{FEFF}'),
+    ('\u{FFF9}', '\u{FFFB}'),
+    ('\u{110BD}', '\u{110BD}'),
+    ('\u{110CD}', '\u{110CD}'),
+    ('\u{13430}', '\u{1343F}'),
+    ('\u{1BCA0}', '\u{1BCA3}'),
+    ('\u{1D173}', '\u{1D17A}'),
+    ('\u{E0001}', '\u{E0001}'),
+    ('\u{E0020}', '\u{E007F}'),
+];
+
+/// A control character (Cc: NUL, tab, line feed, VT, CR, NEL…), a line or paragraph
+/// separator (U+2028, U+2029) or a format character ([`FORMAT_CHARS`]).
+pub(super) fn is_control_or_format(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{2028}' | '\u{2029}')
+        || FORMAT_CHARS
+            .iter()
+            .any(|&(low, high)| (low..=high).contains(&c))
 }
 
 #[cfg(test)]
@@ -65,7 +165,6 @@ mod tests {
                 "varchar(255)",
                 "enum('a','b;c')",
                 "timestamp with time zone",
-                "int[]",
                 "double precision",
                 "int unsigned",
                 "character varying(20)",
@@ -84,6 +183,10 @@ mod tests {
             ] {
                 assert_eq!(message(check_default(d, v)), Ok(()), "{d:?}: {v:?}");
             }
+        }
+        // Array types: PostgreSQL (SQLite reads `[]` as a quoted name; MySQL has none).
+        for d in [Dialect::Postgres, Dialect::Sqlite] {
+            assert_eq!(message(check_type(d, "int[]")), Ok(()), "{d:?}");
         }
         // A backslash in an escape string reads the same under both PostgreSQL settings.
         assert_eq!(
@@ -126,6 +229,8 @@ mod tests {
             "\0",
             "",
             "   ",
+            " 0",
+            "0\n",
         ];
         for d in ALL {
             for text in refused {
@@ -159,7 +264,7 @@ mod tests {
         );
         assert_eq!(
             message(check_default(Dialect::Postgres, "0\0")),
-            Err("default: contains a NUL character".into())
+            Err("default: contains the control or format character U+0000".into())
         );
         assert_eq!(
             message(check_type(Dialect::MySql, "  ")),
@@ -169,9 +274,12 @@ mod tests {
 
     #[test]
     fn fragment_length_limit() {
-        for d in ALL {
+        // Characters, not bytes (MySQL takes ASCII only: see below).
+        for d in [Dialect::Postgres, Dialect::Sqlite] {
             let longest = format!("'{}'", "é".repeat(MAX_FRAGMENT_CHARS - 2));
             assert_eq!(message(check_default(d, &longest)), Ok(()), "{d:?}");
+        }
+        for d in ALL {
             let longest = "a".repeat(MAX_FRAGMENT_CHARS);
             assert_eq!(message(check_type(d, &longest)), Ok(()), "{d:?}");
             let longer = "a".repeat(MAX_FRAGMENT_CHARS + 1);
@@ -183,6 +291,137 @@ mod tests {
                 message(check_default(d, &format!("'{longer}'"))),
                 Err("default: longer than 256 characters".into())
             );
+        }
+    }
+
+    /// What is checked is what runs: a generator writes the text verbatim, so padding that a
+    /// `trim()` would remove is refused rather than read two ways (PostgreSQL reads NBSP +
+    /// `$a$` as one word here, a dollar-quoted string once trimmed).
+    #[test]
+    fn fragment_is_written_as_checked() {
+        let padded = "starts or ends with whitespace";
+        for d in ALL {
+            for text in [
+                " 0",
+                "0 ",
+                "\t0",
+                "0\t",
+                "\n0",
+                "0\n",
+                "\u{A0}0",
+                "0\u{A0}",
+                "\u{3000}0",
+                "0\u{3000}",
+            ] {
+                assert_eq!(
+                    message(check_default(d, text)),
+                    Err(format!("default: {padded}")),
+                    "{d:?}: {text:?}"
+                );
+                assert_eq!(
+                    message(check_type(d, &text.replace('0', "int"))),
+                    Err(format!("type: {padded}")),
+                    "{d:?}: {text:?}"
+                );
+            }
+        }
+        assert_eq!(
+            message(check_default(
+                Dialect::Postgres,
+                "\u{A0}$a$ ' $a$ ; drop table t ; --'"
+            )),
+            Err(format!("default: {padded}"))
+        );
+        // Inner spaces are fine.
+        assert_eq!(
+            message(check_type(Dialect::Postgres, "double  precision")),
+            Ok(())
+        );
+    }
+
+    /// Engine readings the safe mode's lexer does not model are refused outside quotes:
+    /// MySQL 9 dollar quotes and MariaDB `SQL_MODE=MSSQL` brackets, SQLite parameters (a
+    /// `$a(…)` parameter swallows text up to its `)`).
+    #[test]
+    fn fragment_refuses_what_the_lexer_does_not_model() {
+        let mysql = "$, [ and ] are only accepted inside quotes on MySQL / MariaDB";
+        let sqlite = "$, @, :, # and ? are only accepted inside quotes on SQLite";
+        for (d, text, why) in [
+            (Dialect::MySql, "$a$ ' $a$ ; drop table t ; -- '", mysql),
+            (Dialect::MySql, "$$ ' $$ ; drop table t ; -- '", mysql),
+            (Dialect::MySql, "[a'] ; drop table t ; -- ']", mysql),
+            (Dialect::MySql, "a]", mysql),
+            (Dialect::Sqlite, "($a(')) ; drop table t ; --'))", sqlite),
+            (Dialect::Sqlite, "?", sqlite),
+            (Dialect::Sqlite, "?1", sqlite),
+            (Dialect::Sqlite, ":a", sqlite),
+            (Dialect::Sqlite, "@a", sqlite),
+            (Dialect::Sqlite, "#a", sqlite),
+            (Dialect::Sqlite, "$a", sqlite),
+        ] {
+            assert_eq!(
+                message(check_default(d, text)),
+                Err(format!("default: {why}")),
+                "{d:?}: {text:?}"
+            );
+        }
+        // Inside a string (or a quoted name), they are plain characters.
+        for (d, text) in [
+            (Dialect::MySql, "('[]')"),
+            (Dialect::MySql, "'$5'"),
+            (Dialect::MySql, "'$a$'"),
+            (Dialect::Sqlite, "'12:00:00'"),
+            (Dialect::Sqlite, "'#fff'"),
+            (Dialect::Sqlite, "'a@b.c'"),
+            (Dialect::Sqlite, "'$5?'"),
+            (Dialect::Postgres, "'$5'"),
+            (Dialect::Postgres, "$$a; b$$"),
+        ] {
+            assert_eq!(message(check_default(d, text)), Ok(()), "{d:?}: {text:?}");
+        }
+    }
+
+    /// MySQL / MariaDB: only ASCII, since a client character set such as GBK or SJIS can
+    /// end a multi-byte character with `\` and the validator does not know the session's.
+    #[test]
+    fn fragment_is_ascii_on_mysql() {
+        assert_eq!(
+            message(check_default(Dialect::MySql, "'café'")),
+            Err("default: only ASCII characters are accepted on MySQL / MariaDB".into())
+        );
+        assert_eq!(message(check_default(Dialect::MySql, "'cafe'")), Ok(()));
+        for d in [Dialect::Postgres, Dialect::Sqlite] {
+            assert_eq!(message(check_default(d, "'café'")), Ok(()), "{d:?}");
+        }
+    }
+
+    /// Control and format characters (bidi overrides, zero-width, BOM, line breaks…) can
+    /// make the previewed SQL read differently from what runs: refused anywhere.
+    #[test]
+    fn fragment_refuses_control_and_format_characters() {
+        for d in ALL {
+            for (text, code) in [
+                ("'a\u{202E}b'", "202E"),
+                ("'a\u{FEFF}b'", "FEFF"),
+                ("'a\u{200B}b'", "200B"),
+                ("'a\u{2066}b'", "2066"),
+                ("'a\u{AD}b'", "00AD"),
+                ("'a\u{2028}b'", "2028"),
+                ("'a\u{0B}b'", "000B"),
+                ("'a\rb'", "000D"),
+                ("'a\nb'", "000A"),
+                ("1 +\t2", "0009"),
+                ("'a\u{85}b'", "0085"),
+                ("'a\u{E0041}b'", "E0041"),
+            ] {
+                assert_eq!(
+                    message(check_default(d, text)),
+                    Err(format!(
+                        "default: contains the control or format character U+{code}"
+                    )),
+                    "{d:?}: {text:?}"
+                );
+            }
         }
     }
 }

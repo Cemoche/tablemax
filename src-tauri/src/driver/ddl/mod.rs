@@ -255,18 +255,25 @@ impl DialectContext {
 const PG_MAX_NAME_BYTES: usize = 63;
 /// MySQL / MariaDB refuse a name longer than 64 characters.
 const MYSQL_MAX_NAME_CHARS: usize = 64;
+/// SQLite has no limit of its own: this one keeps a name readable.
+const SQLITE_MAX_NAME_CHARS: usize = 255;
+/// How much of a name an error message shows ([`shown`]).
+const SHOWN_NAME_CHARS: usize = 64;
 /// MySQL / MariaDB refuse a longer column comment in strict mode and cut it, with a warning
 /// only, otherwise: refused here in both modes.
 const MYSQL_MAX_COMMENT_CHARS: usize = 1024;
 
 /// Checks `ops` against the table as it is now (`info`, read from the database for this
 /// preview or commit) before any SQL is written; [`plan`] calls it first, so a generator
-/// only sees changes that apply. `Invalid` "nothing to change" or "<name> is a view" for the
-/// whole list, else "change <i>: <reason>" for the first refused change (0-based, in list
-/// order). Rules (spec §4 "Règles communes"):
+/// only sees changes that apply. `Invalid` "nothing to change" or `"<name>" is a view` for
+/// the whole list (never starting with "change ", whatever the name), else "change <i>:
+/// <reason>" for the first refused change (0-based, in list order; the index always comes
+/// from here). Names in messages are quoted, cut and escaped ([`shown`]). Rules (spec §4
+/// "Règles communes"):
 /// - a table, and at least one change;
-/// - names (column, index, table) not empty, without NUL or leading / trailing whitespace,
-///   at most 63 bytes on PostgreSQL and 64 characters on MySQL / MariaDB;
+/// - names (column, index, table) not empty, without leading / trailing whitespace, NUL,
+///   control or format characters, at most 63 bytes on PostgreSQL, 64 characters on MySQL /
+///   MariaDB, 255 on SQLite;
 /// - a column or index a change names exists (exact name), and an existing column has one
 ///   change at most; a patch changes something, and a rename gives another name;
 /// - column names after the commit are unique (case-insensitive on MySQL and SQLite, exact
@@ -288,8 +295,13 @@ pub fn validate(info: &TableInfo, d: Dialect, ops: &[AlterOp]) -> AppResult<()> 
     if d == Dialect::SqlServer {
         return Err(not_available());
     }
-    if info.kind == ObjectKind::View {
-        return Err(invalid(format!("{} is a view", info.object.name)));
+    if info.kind != ObjectKind::Table {
+        let what = if info.kind == ObjectKind::View {
+            "a view"
+        } else {
+            "not a table"
+        };
+        return Err(invalid(format!("{} is {what}", shown(&info.object.name))));
     }
     if ops.is_empty() {
         return Err(invalid("nothing to change".into()));
@@ -410,19 +422,20 @@ impl<'a> Commit<'a> {
             }
             AlterOp::AlterColumn { name, patch } => {
                 let col = self.existing_column(i, name)?;
+                let n = shown(name);
                 if *patch == ColumnPatch::default() {
-                    return Err(format!("nothing to change on column \"{name}\""));
+                    return Err(format!("nothing to change on column {n}"));
                 }
                 if let Some(new) = &patch.name {
                     check_name(d, "column", new)?;
                     if new == name {
-                        return Err(format!("column \"{name}\" already has that name"));
+                        return Err(format!("column {n} already has that name"));
                     }
                     self.check_column_name(i, new)?;
                 }
                 if col.generated && (patch.type_name.is_some() || patch.default.is_some()) {
                     return Err(format!(
-                        "column \"{name}\" is generated: its type and default cannot change"
+                        "column {n} is generated: its type and default cannot change"
                     ));
                 }
                 if let Some(type_name) = &patch.type_name {
@@ -440,7 +453,7 @@ impl<'a> Commit<'a> {
             AlterOp::DropColumn { name } => {
                 self.existing_column(i, name)?;
                 if self.info.primary_key.contains(name) {
-                    return Err(format!("column \"{name}\" is part of the primary key"));
+                    return Err(format!("column {} is part of the primary key", shown(name)));
                 }
                 if self.last_column_drop == Some(i) {
                     return Err("cannot drop every column of the table".into());
@@ -455,7 +468,7 @@ impl<'a> Commit<'a> {
                 }
                 for (k, column) in index.columns.iter().enumerate() {
                     if index.columns[..k].iter().any(|c| same_name(d, c, column)) {
-                        return Err(format!("column \"{column}\" is twice in the index"));
+                        return Err(format!("column {} is twice in the index", shown(column)));
                     }
                     if !self
                         .final_columns
@@ -463,21 +476,22 @@ impl<'a> Commit<'a> {
                         .any(|(c, _)| same_name(d, c, column))
                     {
                         return Err(format!(
-                            "column \"{column}\" of the index is not in the table after this \
-                             commit"
+                            "column {} of the index is not in the table after this commit",
+                            shown(column)
                         ));
                     }
                 }
                 Ok(())
             }
             AlterOp::DropIndex { name } => {
+                let n = shown(name);
                 let Some(index) = self.info.indexes.iter().find(|x| x.name == *name) else {
-                    return Err(format!("index \"{name}\" does not exist"));
+                    return Err(format!("index {n} does not exist"));
                 };
                 if let Some(&j) = self.index_drop.get(name.as_str())
                     && j != i
                 {
-                    return Err(format!("index \"{name}\" is already dropped by change {j}"));
+                    return Err(format!("index {n} is already dropped by change {j}"));
                 }
                 if index.primary {
                     return Err("the primary key index cannot be dropped".into());
@@ -486,8 +500,7 @@ impl<'a> Commit<'a> {
                     && name.to_ascii_lowercase().starts_with("sqlite_autoindex_")
                 {
                     return Err(format!(
-                        "index \"{name}\" belongs to a UNIQUE or PRIMARY KEY constraint of the \
-                         table"
+                        "index {n} belongs to a UNIQUE or PRIMARY KEY constraint of the table"
                     ));
                 }
                 Ok(())
@@ -500,7 +513,7 @@ impl<'a> Commit<'a> {
                     return Err(format!("the table is already renamed by change {j}"));
                 }
                 if *name == self.info.object.name {
-                    return Err(format!("the table is already named \"{name}\""));
+                    return Err(format!("the table is already named {}", shown(name)));
                 }
                 Ok(())
             }
@@ -512,10 +525,11 @@ impl<'a> Commit<'a> {
         let info: &'a TableInfo = self.info;
         let col = info
             .column(name)
-            .ok_or_else(|| format!("column \"{name}\" does not exist"))?;
+            .ok_or_else(|| format!("column {} does not exist", shown(name)))?;
         match self.column_change.get(name) {
             Some(&j) if j != i => Err(format!(
-                "column \"{name}\" is already changed by change {j}"
+                "column {} is already changed by change {j}",
+                shown(name)
             )),
             _ => Ok(col),
         }
@@ -531,8 +545,9 @@ impl<'a> Commit<'a> {
             .find(|(old, j)| *j != i && same_name(d, old, name))
         {
             return Err(format!(
-                "column \"{old}\" is dropped or renamed by change {j}: commit that first, then \
-                 reuse its name"
+                "column {} is dropped or renamed by change {j}: commit that first, then reuse \
+                 its name",
+                shown(old)
             ));
         }
         let taken = self
@@ -540,8 +555,8 @@ impl<'a> Commit<'a> {
             .iter()
             .find(|(other, by)| by.is_none_or(|j| j < i) && same_name(d, other, name));
         match taken {
-            Some((_, None)) => Err(format!("a column named \"{name}\" already exists")),
-            Some((_, Some(j))) => Err(format!("change {j} already names a column \"{name}\"")),
+            Some((_, None)) => Err(format!("a column named {} already exists", shown(name))),
+            Some((_, Some(j))) => Err(format!("change {j} already names a column {}", shown(name))),
             None => Ok(()),
         }
     }
@@ -558,18 +573,20 @@ impl<'a> Commit<'a> {
         {
             return Err(match self.index_drop.get(index.name.as_str()) {
                 Some(j) => format!(
-                    "index \"{}\" is dropped by change {j}: commit that first, then reuse its \
-                     name",
-                    index.name
+                    "index {} is dropped by change {j}: commit that first, then reuse its name",
+                    shown(&index.name)
                 ),
-                None => format!("an index named \"{name}\" already exists"),
+                None => format!("an index named {} already exists", shown(name)),
             });
         }
         let earlier = self.ops[..i].iter().position(
             |op| matches!(op, AlterOp::AddIndex { index } if same_name(d, &index.name, name)),
         );
         match earlier {
-            Some(j) => Err(format!("change {j} already adds an index named \"{name}\"")),
+            Some(j) => Err(format!(
+                "change {j} already adds an index named {}",
+                shown(name)
+            )),
             None => Ok(()),
         }
     }
@@ -588,7 +605,28 @@ fn same_name(d: Dialect, a: &str, b: &str) -> bool {
     }
 }
 
-/// A column, index or table name the commit gives (`what` names it in the reason).
+/// How a name appears in a message: quoted, at most [`SHOWN_NAME_CHARS`] characters (`…`
+/// after a longer one), control and format characters escaped (`\u{202e}`). A name that is
+/// only looked up is never length-checked, so a message stays short whatever it holds.
+fn shown(name: &str) -> String {
+    let mut out = String::from("\"");
+    for (k, c) in name.chars().enumerate() {
+        if k == SHOWN_NAME_CHARS {
+            out.push('…');
+            break;
+        }
+        if fragment::is_control_or_format(c) {
+            out.extend(c.escape_unicode());
+        } else {
+            out.push(c);
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// A column, index or table name the commit gives (`what` names it in the reason; the name
+/// itself is never echoed).
 fn check_name(d: Dialect, what: &str, name: &str) -> Result<(), String> {
     if name.trim().is_empty() {
         return Err(format!("{what} name is empty"));
@@ -599,12 +637,18 @@ fn check_name(d: Dialect, what: &str, name: &str) -> Result<(), String> {
     if name.trim() != name {
         return Err(format!("{what} name starts or ends with whitespace"));
     }
+    if let Some(c) = name.chars().find(|&c| fragment::is_control_or_format(c)) {
+        return Err(format!("{what} name {}", fragment::control_or_format(c)));
+    }
     match d {
         Dialect::Postgres if name.len() > PG_MAX_NAME_BYTES => Err(format!(
             "{what} name is longer than {PG_MAX_NAME_BYTES} bytes"
         )),
         Dialect::MySql if name.chars().count() > MYSQL_MAX_NAME_CHARS => Err(format!(
             "{what} name is longer than {MYSQL_MAX_NAME_CHARS} characters"
+        )),
+        Dialect::Sqlite if name.chars().count() > SQLITE_MAX_NAME_CHARS => Err(format!(
+            "{what} name is longer than {SQLITE_MAX_NAME_CHARS} characters"
         )),
         _ => Ok(()),
     }
@@ -1384,9 +1428,17 @@ mod tests {
                 &format!("change 0: {what} name is longer than 64 characters"),
             );
         }
-        // SQLite has no limit of its own.
-        for (_, op) in ops(&"a".repeat(300)) {
+        // SQLite has no limit of its own: 255 characters keep a name readable.
+        for (_, op) in ops(&"é".repeat(255)) {
             ok(Sqlite, &t, &[op]);
+        }
+        for (what, op) in ops(&"é".repeat(256)) {
+            refused(
+                Sqlite,
+                &t,
+                &[op],
+                &format!("change 0: {what} name is longer than 255 characters"),
+            );
         }
     }
 
@@ -1401,6 +1453,29 @@ mod tests {
                 ("x ", "starts or ends with whitespace"),
                 ("x\n", "starts or ends with whitespace"),
                 ("x\0y", "contains a NUL character"),
+                // Control and format characters could make the preview misread.
+                (
+                    "x\u{202E}y",
+                    "contains the control or format character U+202E",
+                ),
+                (
+                    "\u{FEFF}x",
+                    "contains the control or format character U+FEFF",
+                ),
+                (
+                    "x\u{200B}y",
+                    "contains the control or format character U+200B",
+                ),
+                (
+                    "x\u{0B}y",
+                    "contains the control or format character U+000B",
+                ),
+                ("x\ry", "contains the control or format character U+000D"),
+                ("x\ny", "contains the control or format character U+000A"),
+                (
+                    "x\u{2029}y",
+                    "contains the control or format character U+2029",
+                ),
             ] {
                 for (what, op) in [
                     ("column", add(name)),
@@ -1425,8 +1500,8 @@ mod tests {
         };
         for d in ALL {
             // The whole list: no change index.
-            refused(d, &view, &[not_null("a")], "t is a view");
-            refused(d, &view, &[], "t is a view");
+            refused(d, &view, &[not_null("a")], "\"t\" is a view");
+            refused(d, &view, &[], "\"t\" is a view");
             refused(d, &t, &[], "nothing to change");
             refused(
                 d,
@@ -1551,7 +1626,10 @@ mod tests {
                 },
                 dialect,
             };
-            assert_eq!(message(&view, &[not_null("a")]), Some("t is a view".into()));
+            assert_eq!(
+                message(&view, &[not_null("a")]),
+                Some("\"t\" is a view".into())
+            );
         }
         assert_eq!(
             DialectContext::Postgres(postgres::PgContext::default()).dialect(),
@@ -1572,5 +1650,90 @@ mod tests {
         let err = validate(&table(), Dialect::SqlServer, &[add("x")]).expect_err("fail closed");
         assert_eq!(err.kind, ErrorKind::Invalid);
         assert_eq!(err.message, not_available().message);
+    }
+
+    /// The frontend's `refusedChange` (`/^change (\d+): /`): the change a refusal names.
+    fn refused_change(message: &str) -> Option<usize> {
+        let rest = message.strip_prefix("change ")?;
+        let digits = rest.chars().take_while(char::is_ascii_digit).count();
+        if digits == 0 || !rest[digits..].starts_with(": ") {
+            return None;
+        }
+        rest[..digits].parse().ok()
+    }
+
+    /// The change index always comes from the code, never from a name.
+    #[test]
+    fn a_name_cannot_pass_for_a_change_index() {
+        let tricky = "change 0: x";
+        let view = TableInfo {
+            kind: ObjectKind::View,
+            object: ObjectRef {
+                schema: Some("s".into()),
+                name: tricky.into(),
+            },
+            ..table()
+        };
+        for d in ALL {
+            let err = check(d, &view, &[not_null("a")]).expect_err("a view");
+            assert_eq!(err, "\"change 0: x\" is a view");
+            assert_eq!(refused_change(&err), None, "{err}");
+            let err = check(d, &table(), &[add("x"), drop_column("change 7: y")])
+                .expect_err("unknown column");
+            assert_eq!(refused_change(&err), Some(1), "{err}");
+            let err = check(d, &table(), &[]).expect_err("nothing");
+            assert_eq!(refused_change(&err), None, "{err}");
+        }
+        assert_eq!(refused_change("change 12: why"), Some(12));
+    }
+
+    /// A name that is only looked up is never length-checked: messages show at most a
+    /// short, escaped prefix of it.
+    #[test]
+    fn messages_stay_short_with_huge_names() {
+        let t = table();
+        for huge in ["a".repeat(1 << 20), "\u{202E}".repeat(1 << 18)] {
+            let view = TableInfo {
+                kind: ObjectKind::View,
+                object: ObjectRef {
+                    schema: None,
+                    name: huge.clone(),
+                },
+                ..table()
+            };
+            for d in ALL {
+                let mut messages = vec![check(d, &view, &[]).expect_err("a view")];
+                for op in [
+                    not_null(&huge),
+                    drop_column(&huge),
+                    drop_index(&huge),
+                    add_index("i", &[huge.as_str()]),
+                    add(&huge),
+                    rename("a", &huge),
+                    add_index(&huge, &["b"]),
+                    rename_table(&huge),
+                ] {
+                    messages.push(check(d, &t, &[op]).expect_err("refused"));
+                }
+                for m in messages {
+                    let head: String = m.chars().take(80).collect();
+                    assert!(m.len() < 1024, "{d:?}: {} bytes: {head}", m.len());
+                    assert!(!m.contains('\u{202E}'), "{d:?}: not escaped: {head}");
+                }
+            }
+        }
+        // Escaped and cut, but recognisable.
+        let err = check(
+            Postgres,
+            &t,
+            &[drop_column(&format!("{}\u{202E}z", "x".repeat(70)))],
+        )
+        .expect_err("unknown");
+        assert_eq!(
+            err,
+            format!("change 0: column \"{}…\" does not exist", "x".repeat(64))
+        );
+        let err = check(Postgres, &t, &[drop_column("x\u{202E}y")]).expect_err("unknown");
+        assert_eq!(err, "change 0: column \"x\\u{202e}y\" does not exist");
     }
 }
