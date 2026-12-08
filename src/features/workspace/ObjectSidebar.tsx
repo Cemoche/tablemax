@@ -101,6 +101,8 @@ export function ObjectSidebar({ workspace }: { workspace: Workspace }) {
    * goes back to that row on close, even if the rows moved meanwhile.
    */
   const [menu, setMenu] = useState<{ entry: Entry; anchor: MenuAnchor; row: number } | null>(null);
+  const menuRef = useRef(menu);
+  menuRef.current = menu;
   /** The row last clicked; until another tab is shown, it wins over the active tab's object. */
   const [selected, setSelected] = useState<string | null>(null);
   const tree = useRef<TreeApi | null>(null);
@@ -167,8 +169,20 @@ export function ObjectSidebar({ workspace }: { workspace: Workspace }) {
     };
   }, [id, caps.routines, currentSchema, database, reload]);
 
+  // The lists reload or change under an open menu: it closes (#40), and the focus goes back
+  // to its row when the menu had it.
+  const dropMenu = () => {
+    const open = menuRef.current;
+    if (!open) return;
+    setMenu(null);
+    restoreFocusOnClose("outside", () => tree.current?.focusKey(entryKey(open.entry), open.row));
+  };
+  const dropMenuRef = useRef(dropMenu);
+  dropMenuRef.current = dropMenu;
+
   // Another schema or database: nothing stays open, nothing is kept.
   useEffect(() => {
+    dropMenuRef.current();
     columnsGen.current += 1;
     inflight.current.clear();
     staleKeys.current.clear();
@@ -180,6 +194,7 @@ export function ObjectSidebar({ workspace }: { workspace: Workspace }) {
   // other load reads the backend's cache, shared with the grid tabs (refresh=false).
   useEffect(() => {
     if (reload === 0) return;
+    dropMenuRef.current();
     columnsGen.current += 1;
     inflight.current.clear();
     staleKeys.current = new Set(Object.keys(columnsRef.current));
@@ -434,7 +449,10 @@ interface TreeProps {
   onToggle: (key: string) => void;
   /** Opens or closes a table or view on its columns. */
   onToggleObject: (object: DbObject) => void;
-  /** Click (preview) or double click / Enter (permanent) on an object; a routine opens its menu. */
+  /**
+   * Click (preview) or double click / Enter (permanent) on an object; a click on a routine
+   * only selects it (its double click and Enter open its menu).
+   */
   onSelect: (entry: Entry, permanent: boolean) => void;
   onMenu: (entry: Entry, anchor: MenuAnchor, row: number) => void;
 }
@@ -620,8 +638,11 @@ function Tree({ apiRef, rows, rowHeight, fontSize, selectedKey, onToggle, onTogg
       case "Enter":
       case " ":
         if (row.type === "section") onToggle(row.key);
-        else if (row.type === "routine") menuAt(row, at, target);
-        else if (row.type === "object") onSelect(row, e.key === "Enter");
+        else if (row.type === "routine") {
+          // No routine tab yet: Enter (like a double click) opens its menu, Space selects it.
+          if (e.key === "Enter") menuAt(row, at, target);
+          else onSelect(row, false);
+        } else if (row.type === "object") onSelect(row, e.key === "Enter");
         break;
       case "ContextMenu":
       case "F10":
@@ -709,12 +730,10 @@ function Tree({ apiRef, rows, rowHeight, fontSize, selectedKey, onToggle, onTogg
         aria-selected={selected}
         {...tipIfCut(name)}
         data-object-row={row.type === "object" ? name : undefined}
-        onClick={(e) => {
-          if (row.type === "routine") menuAt(row, index, e.currentTarget);
-          else onSelect(row, false);
-        }}
-        onDoubleClick={() => {
+        onClick={() => onSelect(row, false)}
+        onDoubleClick={(e) => {
           if (row.type === "object") onSelect(row, true);
+          else menuAt(row, index, e.currentTarget);
         }}
         onContextMenu={(e) => {
           e.preventDefault();

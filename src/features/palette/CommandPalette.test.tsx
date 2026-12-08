@@ -202,6 +202,33 @@ test("Escape closes and Mod+P toggles", async () => {
   expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
 });
 
+test("Tab and Shift+Tab keep the focus in the palette, even from the body (#42)", async () => {
+  const user = userEvent.setup();
+  render(
+    <>
+      <button type="button">behind</button>
+      <CommandPalette onOpenConnection={vi.fn()} onNewConnection={vi.fn()} onShowConnections={vi.fn()} onOpenSqliteFile={vi.fn()} onShowWorkspace={vi.fn()} />
+      <button type="button">after</button>
+    </>,
+  );
+  await user.keyboard(MOD_P);
+  const input = await screen.findByRole("combobox");
+  expect(input).toHaveFocus();
+  await user.tab();
+  expect(input).toHaveFocus();
+  await user.tab({ shift: true });
+  expect(input).toHaveFocus();
+  act(() => input.blur());
+  await user.tab();
+  expect(input).toHaveFocus();
+  await user.keyboard("{Escape}");
+  expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  // Closed: Tab moves through the page again.
+  screen.getByRole("button", { name: "behind" }).focus();
+  await user.tab();
+  expect(screen.getByRole("button", { name: "after" })).toHaveFocus();
+});
+
 test("a custom palette combination opens and closes it; Mod+P no longer does", async () => {
   useSettings.setState({ settings: { ...DEFAULT_SETTINGS, keymap: { "palette.all": "Alt+K" } } });
   const user = await open(MOD_P);
@@ -224,6 +251,16 @@ test("ctrl_k_opens_database_picker", async () => {
   vi.mocked(ipc.schemasList).mockResolvedValue(["public"]);
   await user.click(screen.getByText("other"));
   await waitFor(() => expect(ipc.workspaceSwitchDatabase).toHaveBeenCalledWith("w1", "other"));
+});
+
+test("the database list always shows the current database, also when the server does not list it (#40)", async () => {
+  useWorkspaces.setState({ workspaces: [workspace({ database: "template_app" })] });
+  vi.mocked(ipc.databasesList).mockResolvedValue(["app", "other"]);
+  await open(MOD_K);
+  const dialog = await screen.findByRole("dialog");
+  await within(dialog).findByText("other");
+  const options = within(dialog).getAllByRole("option");
+  expect(options.map((o) => o.textContent)).toEqual(["template_app✓", "app", "other"]);
 });
 
 test("Mod+K picks a schema where the database cannot be switched; nothing when disconnected", async () => {

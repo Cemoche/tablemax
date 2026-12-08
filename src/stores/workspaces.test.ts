@@ -1,4 +1,4 @@
-import { beforeEach, expect, test, vi } from "vitest";
+import { beforeEach, expect, onTestFinished, test, vi } from "vitest";
 import * as ipc from "../lib/ipc";
 import { strings } from "../lib/strings";
 import type { Capabilities, ConnectionConfig, WorkspaceInfo } from "../lib/types";
@@ -7,7 +7,15 @@ import { useGridViews } from "./gridViews";
 import { usePendingChanges } from "./pendingChanges";
 import { useQueryRuns } from "./queryRuns";
 import { useChrome } from "./chrome";
-import { type Workspace, canNavigate, capabilitiesOf, documentCapabilities, sqlCapabilities, useWorkspaces } from "./workspaces";
+import {
+  STRUCTURE_EDITING,
+  type Workspace,
+  canNavigate,
+  capabilitiesOf,
+  documentCapabilities,
+  sqlCapabilities,
+  useWorkspaces,
+} from "./workspaces";
 
 vi.mock("../lib/ipc");
 
@@ -38,6 +46,8 @@ const PG_CAPS: Capabilities = {
   documents: false,
   databaseSwitch: true,
   throughput: true,
+  structureEditing: STRUCTURE_EDITING.postgres,
+  boards: false,
 };
 
 /** The backend's WorkspaceInfo; capabilities follow the dialect unless given. */
@@ -557,6 +567,7 @@ test("before its first connect a workspace has the SQL capabilities of its diale
     ...PG_CAPS,
     databaseSwitch: false,
     throughput: false,
+    structureEditing: STRUCTURE_EDITING.sqlite,
   });
 });
 
@@ -756,15 +767,35 @@ test("switchDatabase refuses while a table tab has pending changes, before any b
   expect(ws().database).toBe("other");
 });
 
-test("switchDatabase keeps the store on the new database when schemasList fails", async () => {
+test("switchDatabase stays on the new database when schemasList fails, and says so in a notice (#40)", async () => {
   const id = await open();
   vi.mocked(ipc.workspaceSwitchDatabase).mockResolvedValue(info({ database: "other" }));
   vi.mocked(ipc.schemasList).mockRejectedValue({ kind: "io", message: "boom" });
-  await expect(useWorkspaces.getState().switchDatabase(id, "other")).rejects.toBeTruthy();
-  expect(ws()).toMatchObject({ database: "other", schemas: [], currentSchema: null });
+  // The switch itself went through: no "Could not switch database".
+  await useWorkspaces.getState().switchDatabase(id, "other");
+  expect(ws()).toMatchObject({
+    database: "other",
+    schemas: [],
+    currentSchema: null,
+    notice: strings.workspace.schemasFailedAfterSwitch("other", "boom"),
+  });
 });
 
-test("switchDatabase failure leaves the workspace untouched; concurrent calls are ignored", async () => {
+test("switchDatabase changes database, schemas and schema in one update (#40)", async () => {
+  const id = await open();
+  useWorkspaces.getState().setSchema(id, "audit");
+  const seen: [string | null, string | null][] = [];
+  const unsubscribe = useWorkspaces.subscribe((s) => seen.push([s.workspaces[0].database, s.workspaces[0].currentSchema]));
+  onTestFinished(unsubscribe);
+  vi.mocked(ipc.workspaceSwitchDatabase).mockResolvedValue(info({ database: "other" }));
+  vi.mocked(ipc.schemasList).mockResolvedValue(["public"]);
+  await useWorkspaces.getState().switchDatabase(id, "other");
+  // Never the new database with the old schema (a wasted objectsList on a schema it may not have).
+  expect(seen).not.toContainEqual(["other", "audit"]);
+  expect(ws()).toMatchObject({ database: "other", schemas: ["public"], currentSchema: "public" });
+});
+
+test("switchDatabase failure leaves the workspace untouched; a second switch while one runs is refused (#40)", async () => {
   const id = await open();
   useWorkspaces.getState().openTableTab(id, { schema: "public", name: "t1" });
   vi.mocked(ipc.workspaceSwitchDatabase).mockRejectedValueOnce({ kind: "invalid", message: "nope" });
@@ -773,10 +804,14 @@ test("switchDatabase failure leaves the workspace untouched; concurrent calls ar
   let release: (v: ReturnType<typeof info>) => void = () => {};
   vi.mocked(ipc.workspaceSwitchDatabase).mockReturnValueOnce(new Promise((r) => (release = r)));
   const first = useWorkspaces.getState().switchDatabase(id, "a");
-  await useWorkspaces.getState().switchDatabase(id, "b");
+  await expect(useWorkspaces.getState().switchDatabase(id, "b")).rejects.toEqual({
+    kind: "invalid",
+    message: strings.workspace.switchDatabaseRunning,
+  });
   release(info({ database: "a" }));
   await first;
   expect(ipc.workspaceSwitchDatabase).toHaveBeenCalledTimes(2);
+  expect(ws().database).toBe("a");
 });
 
 test("toggleSidebar flips the app-level sidebar flag", () => {
@@ -798,6 +833,8 @@ test("before its first connect a document workspace has the document capabilitie
     documents: true,
     databaseSwitch: false,
     throughput: false,
+    structureEditing: false,
+    boards: false,
   });
 });
 
@@ -947,6 +984,36 @@ test("closing a table tab forgets its Data / Structure view", async () => {
   expect(useChrome.getState().tableViews[t]).toBeUndefined();
 });
 
+test("chrome_maps_pruned (#153): closing a tab or a workspace drops its toolbar requests", async () => {
+  useChrome.setState({ reloads: {}, previews: {}, runRequests: {}, editorInserts: {}, tableViews: {} });
+  const id = await open();
+  const s = useWorkspaces.getState();
+  s.openTableTab(id, users);
+  s.openTableTab(id, { schema: "public", name: "orders" });
+  s.openQueryTab(id);
+  const [table, other, query] = ids();
+  const chrome = useChrome.getState();
+  chrome.requestReload(id);
+  chrome.requestReload(table);
+  chrome.requestPreview(table);
+  chrome.setTableView(table, "index");
+  chrome.requestReload(other);
+  chrome.requestRun(query);
+  chrome.requestInsert(query, "select 1");
+
+  s.closeTab(id, table);
+  s.closeTab(id, query);
+  const left = useChrome.getState();
+  expect(left.reloads).toEqual({ [id]: 1, [other]: 1 });
+  expect(left.previews).toEqual({});
+  expect(left.tableViews).toEqual({});
+  expect(left.runRequests).toEqual({});
+  expect(left.editorInserts).toEqual({});
+
+  await s.closeWorkspace(id);
+  expect(useChrome.getState().reloads).toEqual({});
+});
+
 test("capability mirrors: throughput for PostgreSQL and MySQL, not SQLite or documents (#112)", () => {
   // Mirror of `driver::capabilities` (`capabilities_per_kind` in Rust).
   expect(sqlCapabilities("postgres").throughput).toBe(true);
@@ -955,6 +1022,24 @@ test("capability mirrors: throughput for PostgreSQL and MySQL, not SQLite or doc
   expect(documentCapabilities.throughput).toBe(false);
   // A restored workspace (no capabilities yet) follows its dialect.
   expect(capabilitiesOf({ dialect: "sqlite", capabilities: undefined }).throughput).toBe(false);
+});
+
+test("capability mirrors: structure editing follows STRUCTURE_EDITING, never on documents", () => {
+  // Mirror of `driver::structure_editing_ready` (`capabilities_per_kind` in Rust).
+  for (const d of ["postgres", "mySql", "sqlite"] as const) {
+    expect(sqlCapabilities(d).structureEditing).toBe(STRUCTURE_EDITING[d]);
+    expect(capabilitiesOf({ dialect: d, capabilities: undefined }).structureEditing).toBe(STRUCTURE_EDITING[d]);
+  }
+  expect(Object.keys(STRUCTURE_EDITING).sort()).toEqual(["mySql", "postgres", "sqlite"]);
+  expect(documentCapabilities.structureEditing).toBe(false);
+});
+
+test("capability mirrors: metrics boards stay off on every engine until they ship", () => {
+  // Mirror of `driver::capabilities` (`capabilities_per_kind` in Rust).
+  for (const dialect of ["postgres", "mySql", "sqlite"] as const) {
+    expect(sqlCapabilities(dialect).boards, dialect).toBe(false);
+  }
+  expect(documentCapabilities.boards).toBe(false);
 });
 
 test("openQueryTab asks for the focus of the new tab (#39)", async () => {

@@ -757,6 +757,16 @@ conflit avec un raccourci courant du bureau GNOME (Ctrl+Alt+flèches) est évit�
 > all des colonnes, Edit / Reconnect du popover de connexion, Clear de l'historique, Undo
 > des changements en attente, Refresh de la structure, boutons des dialogues).
 
+> Amendement 2026-12-08 (#40) : un lot d'un onglet SQL où un `CREATE`, `ALTER`, `DROP` ou
+> `RENAME` a réussi recharge la barre latérale et le catalogue de complétion à sa fin (comme
+> Refresh), même si l'onglet n'est plus affiché. Un clic (ou Espace) sur une fonction la
+> sélectionne seulement ; Entrée, le double clic, Maj+F10 et la touche Menu ouvrent son menu.
+> Un menu ouvert se ferme quand les listes se rechargent ou que le schéma ou la base change. La
+> liste des bases (`Ctrl+K`) montre toujours la base courante, même absente de la liste du
+> serveur. Un changement de base pose base, schémas et schéma d'un coup ; un échec des schémas
+> après un changement réussi s'affiche en bandeau du workspace ; un second changement pendant
+> qu'un autre tourne est refusé avec un message.
+
 > Amendement 2026-12-08 (#154) : barre latérale dans l'ordre de TablePlus, **Functions, Tables,
 > Views** (Functions toujours masqué sans fonction) ; les tables attendent les fonctions au plus
 > 250 ms après leur propre réponse (en général les deux arrivent ensemble et rien ne bouge), une

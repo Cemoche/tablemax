@@ -1,3 +1,4 @@
+pub mod boards;
 pub mod close_gate;
 pub mod commands;
 pub mod driver;
@@ -80,15 +81,20 @@ pub fn run() {
                     .with_queries_dir(dir.join("queries")),
             );
             app.manage(close_gate::CloseGate::default());
-            // The frameless window's saved interface size and title bar choice, applied
-            // before the page shows.
-            if let Some(main) = app.get_webview_window("main") {
-                commands::apply_window_settings(&main, &settings::load(&dir.join("settings.json")));
-            }
+            // The main window, built here rather than by Tauri (`"create": false`), last so
+            // its page finds the state managed: with the saved title bar from its first frame
+            // (its page told which, `build_window`) and the saved interface size before the
+            // page shows.
+            let saved = settings::load(&dir.join("settings.json"));
+            let config = commands::main_window_config(&app.config().app.windows, &saved)
+                .ok_or("tauri.conf.json has no window labelled \"main\"")?;
+            let main = commands::build_window(app.handle(), &config)?;
+            commands::apply_window_zoom(&main, &saved);
             Ok(())
         })
         // Closing the main window waits for the frontend to flush its session (see
-        // `close_gate`); a 2 s fallback closes anyway.
+        // `close_gate`); a 2 s fallback closes anyway, unless the frontend holds the close
+        // while it asks about pending grid changes.
         .on_window_event(|window, event| {
             use close_gate::{CLOSE_FALLBACK, CloseDecision, CloseGate, FLUSH_EVENT};
             if window.label() != "main" {
@@ -100,14 +106,14 @@ pub fn run() {
             let gate = window.state::<CloseGate>();
             match gate.on_close_requested() {
                 CloseDecision::Allow => {}
-                CloseDecision::Defer { first } => {
+                CloseDecision::Defer { arm } => {
                     api.prevent_close();
-                    if first {
+                    if let Some(round) = arm {
                         let _ = window.emit(FLUSH_EVENT, ());
                         let w = window.clone();
                         tauri::async_runtime::spawn(async move {
                             tokio::time::sleep(CLOSE_FALLBACK).await;
-                            if w.state::<CloseGate>().confirm() {
+                            if w.state::<CloseGate>().fallback(round) {
                                 let _ = w.close();
                             }
                         });
@@ -164,6 +170,8 @@ pub fn run() {
             commands::databases_list,
             commands::workspace_switch_database,
             commands::window_close_confirmed,
+            commands::window_close_hold,
+            commands::window_close_cancelled,
             commands::window_minimize,
             commands::window_toggle_maximize,
             commands::window_is_maximized,

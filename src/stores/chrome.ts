@@ -105,7 +105,12 @@ interface ChromeState {
    */
   tableViews: Record<string, "data" | "structure" | "index">;
   setTableView: (tabId: string, view: "data" | "structure" | "index") => void;
-  dropTableView: (tabId: string) => void;
+  /**
+   * Drops what the maps keep for a tab or a workspace that closed (its view, its reload,
+   * preview, run and insert requests), so they do not pile up for the session (#153).
+   * Called by the workspaces store when a tab or workspace goes.
+   */
+  forget: (id: string) => void;
 }
 
 const bump = (m: Record<string, number>, id: string) => ({ ...m, [id]: (m[id] ?? 0) + 1 });
@@ -115,6 +120,9 @@ const omit = <T,>(m: Record<string, T>, id: string): Record<string, T> => {
   delete c[id];
   return c;
 };
+
+/** `m` without `id`; `m` itself when it has no such key (no new object, no re-render). */
+const without = <T,>(m: Record<string, T>, id: string): Record<string, T> => (id in m ? omit(m, id) : m);
 
 export const useChrome = create<ChromeState>((set, get) => ({
   rowDetailsOpen: loadRowDetailsOpen(),
@@ -155,7 +163,18 @@ export const useChrome = create<ChromeState>((set, get) => ({
   tableViews: {},
   setTableView: (tabId, view) =>
     set((s) => (s.tableViews[tabId] === view ? s : { tableViews: { ...s.tableViews, [tabId]: view } })),
-  dropTableView: (tabId) => set((s) => (tabId in s.tableViews ? { tableViews: omit(s.tableViews, tabId) } : s)),
+  forget: (id) =>
+    set((s) =>
+      [s.reloads, s.previews, s.runRequests, s.editorInserts, s.tableViews].some((m) => id in m)
+        ? {
+            reloads: without(s.reloads, id),
+            previews: without(s.previews, id),
+            runRequests: without(s.runRequests, id),
+            editorInserts: without(s.editorInserts, id),
+            tableViews: without(s.tableViews, id),
+          }
+        : s,
+    ),
 }));
 
 /**

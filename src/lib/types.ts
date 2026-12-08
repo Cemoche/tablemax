@@ -339,6 +339,84 @@ export interface ApplyOutcome {
   error: AppError | null;
 }
 
+// ---- Structure editing (driver/ddl/mod.rs) ----
+
+/** A column's default: none, DEFAULT NULL, or a SQL expression as typed (`0`, `'a'`, `now()`). */
+export type ColumnDefault = { t: "none" } | { t: "null" } | { t: "expression"; v: string };
+
+export interface NewColumn {
+  name: string;
+  /** The SQL type as typed (`numeric(12, 2)`). */
+  typeName: string;
+  nullable: boolean;
+  default: ColumnDefault;
+  /** Absent, null or "": no comment. */
+  comment?: string | null;
+}
+
+/** What changes on an existing column; a field left out stays as it is. */
+export interface ColumnPatch {
+  name?: string;
+  typeName?: string;
+  nullable?: boolean;
+  default?: ColumnDefault;
+  /** "" clears the comment. */
+  comment?: string;
+}
+
+export interface NewIndex {
+  name: string;
+  columns: string[];
+  unique: boolean;
+}
+
+/** One structure change of a table; the backend writes the SQL (`structure_preview`). */
+export type AlterOp =
+  | { kind: "addColumn"; column: NewColumn }
+  | { kind: "alterColumn"; name: string; patch: ColumnPatch }
+  | { kind: "dropColumn"; name: string }
+  | { kind: "addIndex"; index: NewIndex }
+  | { kind: "dropIndex"; name: string }
+  | { kind: "renameTable"; name: string };
+
+/** Truncate or drop a whole table (`table_action_preview`); options left out are off. */
+export type TableAction =
+  | { kind: "truncate"; cascade?: boolean; restartIdentity?: boolean }
+  | { kind: "drop"; cascade?: boolean };
+
+/** What the preview of a structure commit warns about. */
+export type DdlNote =
+  /** SQLite: the table is rebuilt (new table, copy, swap). */
+  | { kind: "tableRebuild" }
+  /** The statements do not run in one transaction (MySQL / MariaDB). */
+  | { kind: "nonTransactional" }
+  /** MySQL / MariaDB without a strict sql_mode: a type change may truncate values silently. */
+  | { kind: "notStrictSqlMode" }
+  /** Indexes the commit drops along with a dropped column. */
+  | { kind: "indexesAffected"; names: string[] };
+
+/** The exact SQL a structure commit runs (never executed by the preview). */
+export interface StructurePreview {
+  statements: string[];
+  /** All statements run in one transaction (all or nothing). */
+  transactional: boolean;
+  notes: DdlNote[];
+}
+
+/**
+ * Result of structure_apply / table_action_apply. Not applied: `failedIndex` is the
+ * statement of the plan that failed (null when the commit itself failed); `committed` is
+ * how many statements stayed applied (always 0 when all or nothing).
+ */
+export interface StructureOutcome {
+  applied: boolean;
+  failedIndex: number | null;
+  error: AppError | null;
+  committed: number;
+}
+
+// ---- end of structure editing ----
+
 export type RowCount = { t: "exact"; v: number } | { t: "estimate"; v: number };
 
 /** What the interface may offer on a connection (driver::Capabilities). */
@@ -353,6 +431,10 @@ export interface Capabilities {
   databaseSwitch: boolean;
   /** Its network bytes are counted (`workspace_throughput`): PostgreSQL, MySQL, MariaDB. */
   throughput: boolean;
+  /** Tables can be altered, truncated and dropped (`driver::structure_editing_ready`). */
+  structureEditing: boolean;
+  /** Metrics boards (off everywhere until the feature ships). */
+  boards: boolean;
 }
 
 /** Bytes per second moved by a workspace's connections (`workspace_throughput`, #112). */
@@ -452,6 +534,64 @@ export interface DbRoutine {
   schema: string | null;
   name: string;
   kind: RoutineKind;
+}
+
+// ---- Metrics boards (boards.rs) ----
+
+export type WidgetKind = "value" | "table" | "bar" | "line";
+
+/** What a line chart's x axis shows: a result column, or the time of each refresh. */
+export type XAxis = "column" | "refreshTime";
+
+/** Grid cells (12 columns, see `features/boards/limits.ts`). */
+export interface WidgetLayout {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+export interface WidgetOptions {
+  labelColumn: string | null;
+  valueColumns: string[];
+  xAxis: XAxis;
+}
+
+export interface Widget {
+  id: string;
+  title: string;
+  kind: WidgetKind;
+  /** One read statement. */
+  sql: string;
+  /** Seconds between refreshes, one of `REFRESH_CHOICES`; null = Off. */
+  refreshSecs: number | null;
+  layout: WidgetLayout;
+  options: WidgetOptions;
+}
+
+export interface Board {
+  /** Empty for a board not saved yet. */
+  id: string;
+  connectionId: string;
+  name: string;
+  version: number;
+  locked: boolean;
+  widgets: Widget[];
+  /** Milliseconds since the Unix epoch, set by the backend. */
+  updatedAt: number;
+}
+
+export interface BoardSummary {
+  id: string;
+  name: string;
+  widgetCount: number;
+  updatedAt: number;
+}
+
+/** `changed`: the board was saved elsewhere since it was read; `v` is the saved version. */
+export interface BoardSaveOutcome {
+  t: "saved" | "changed";
+  v: Board;
 }
 
 // ---- Window (commands.rs) ----
