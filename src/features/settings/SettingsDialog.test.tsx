@@ -441,6 +441,34 @@ test("Tab cycles inside the dialog", async () => {
   }
 });
 
+test("after a click on the background (focus on body), Tab and Shift+Tab come back to Close; Shift+Tab from Close wraps to the last field", async () => {
+  render(
+    <>
+      <button type="button">behind</button>
+      <SettingsDialog onClose={vi.fn()} />
+      <button type="button">after</button>
+    </>,
+  );
+  const close = screen.getByRole("button", { name: strings.settings.close });
+  await userEvent.click(screen.getByRole("dialog"));
+  (document.activeElement as HTMLElement).blur();
+  await userEvent.tab();
+  expect(close).toHaveFocus();
+  (document.activeElement as HTMLElement).blur();
+  await userEvent.tab({ shift: true });
+  expect(close).toHaveFocus();
+  // From Close, Shift+Tab wraps to the shown section's last stop; the unselected sections are no stops.
+  await userEvent.tab({ shift: true });
+  const panel = screen.getByRole("tabpanel");
+  expect(panel).toContainElement(document.activeElement as HTMLElement);
+  await userEvent.tab();
+  expect(close).toHaveFocus();
+  await userEvent.tab();
+  expect(screen.getByRole("tab", { name: SEC.general })).toHaveFocus();
+  await userEvent.tab();
+  expect(panel).toContainElement(document.activeElement as HTMLElement);
+});
+
 /** The button of combination `i` of a row (0: its main one, then its alternates, #156). */
 const changeButton = (label: string, i = 0) => {
   // The names of the row's buttons start with this ("…: <label> (" then the keys).

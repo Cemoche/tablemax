@@ -3,6 +3,7 @@ import { type KeymapActionId, alternateShortcuts, useAction, useEffectiveShortcu
 import { formatShortcut } from "../../lib/platform";
 import { useShortcut } from "../../lib/shortcuts";
 import { strings } from "../../lib/strings";
+import { useConnections } from "../../stores/connections";
 import { usePendingChanges } from "../../stores/pendingChanges";
 import { useSettings } from "../../stores/settings";
 import {
@@ -68,23 +69,29 @@ export function TabContent({ workspace, tab }: { workspace: Workspace; tab: Tab 
   return <QueryTab workspace={workspace} tab={tab} />;
 }
 
-/** In place of the tab content while the workspace has no backend connection. */
+/**
+ * In place of the tab content while the workspace has no backend connection. A restored
+ * workspace whose connection was deleted since can never connect: it says so and offers to
+ * close it instead of a Reconnect that would do nothing.
+ */
 function Disconnected({ workspace, error }: { workspace: Workspace; error: string | null }) {
   const requestConnect = useWorkspaces((s) => s.requestConnect);
+  const closeWorkspace = useWorkspaces((s) => s.closeWorkspace);
+  const deleted = useConnections((s) => !s.items.some((c) => c.id === workspace.connectionId));
   if (workspace.status === "connecting") {
     return <p className="p-5 text-muted">{strings.session.connecting}</p>;
   }
   return (
     <div className="flex flex-col items-start gap-2 p-5">
       <p className="font-semibold">{strings.session.disconnected}</p>
-      <p className="text-muted">{strings.session.disconnectedHint}</p>
-      {error && <p className="text-danger-text">{error}</p>}
+      <p className="text-muted">{deleted ? strings.session.connectionDeleted : strings.session.disconnectedHint}</p>
+      {error && !deleted && <p className="text-danger-text">{error}</p>}
       <button
         type="button"
-        onClick={() => requestConnect(workspace.id)}
+        onClick={() => (deleted ? void closeWorkspace(workspace.id) : requestConnect(workspace.id))}
         className="rounded-sm border border-border px-3 py-1 hover:bg-surface-2 outline-none focus-visible:focus-ring"
       >
-        {strings.session.reconnect}
+        {deleted ? strings.session.closeWorkspace : strings.session.reconnect}
       </button>
     </div>
   );

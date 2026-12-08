@@ -3,15 +3,22 @@ import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { strings } from "../../lib/strings";
 import { tip } from "../../lib/tooltip";
 import { type PaneIndex, type Workspace, paneTabs, useWorkspaces } from "../../stores/workspaces";
+import { restoreFocusOnClose } from "../sidebar/ContextMenu";
 import { tabKindLabel, tabSchema } from "./tabInfo";
 
-/** The ⌄ button at the end of the tab bar: a filterable list of every tab of its pane. */
+/**
+ * The ⌄ button at the end of the tab bar: a filterable list of every tab of its pane (a
+ * combobox: the filter keeps the focus, ↑ / ↓ move the highlight, Enter or a click
+ * activates). Escape, Tab and a choice close it and give the focus back to the button; so
+ * does a press outside, when nothing else took the focus.
+ */
 export function TabList({ workspace, pane = 0 }: { workspace: Workspace; pane?: PaneIndex }) {
   const activateTab = useWorkspaces((s) => s.activateTab);
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [hi, setHi] = useState(0);
   const root = useRef<HTMLDivElement>(null);
+  const button = useRef<HTMLButtonElement>(null);
   const listId = useId();
 
   const shown = useMemo(() => {
@@ -21,33 +28,35 @@ export function TabList({ workspace, pane = 0 }: { workspace: Workspace; pane?: 
     return tabs.filter((t) => `${t.title} ${tabKindLabel(t)} ${tabSchema(t)}`.toLowerCase().includes(q));
   }, [workspace, pane, query]);
 
-  const close = () => {
+  const close = (refocus: boolean) => {
     setOpen(false);
     setQuery("");
     setHi(0);
+    if (refocus) button.current?.focus();
   };
+  // The focus goes back to the button first, so a tab that focuses itself on activation wins.
   const pick = (tabId: string) => {
+    close(true);
     activateTab(workspace.id, tabId);
-    close();
   };
+  const closeRef = useRef(close);
+  closeRef.current = close;
 
   useEffect(() => {
     if (!open) return;
     const onDown = (e: MouseEvent) => {
-      if (!root.current?.contains(e.target as Node)) {
-        setOpen(false);
-        setQuery("");
-        setHi(0);
-      }
+      if (root.current?.contains(e.target as Node)) return;
+      closeRef.current(false);
+      restoreFocusOnClose("outside", () => button.current?.focus());
     };
     document.addEventListener("mousedown", onDown);
     return () => document.removeEventListener("mousedown", onDown);
   }, [open]);
 
   const onKeyDown = (e: React.KeyboardEvent) => {
-    if (e.key === "Escape") {
+    if (e.key === "Escape" || e.key === "Tab") {
       e.preventDefault();
-      close();
+      close(true);
     } else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
       e.preventDefault();
       if (shown.length === 0) return;
@@ -62,12 +71,13 @@ export function TabList({ workspace, pane = 0 }: { workspace: Workspace; pane?: 
   return (
     <div ref={root} className="relative shrink-0">
       <button
+        ref={button}
         type="button"
         aria-label={strings.workspace.tabList}
         {...tip(strings.workspace.tabList)}
         aria-haspopup="listbox"
         aria-expanded={open}
-        onClick={() => (open ? close() : setOpen(true))}
+        onClick={() => (open ? close(false) : setOpen(true))}
         className="flex size-7 items-center justify-center rounded-md text-icon outline-none hover:bg-tab focus-visible:focus-ring"
       >
         <ChevronDown aria-hidden="true" size={16} />
@@ -76,6 +86,9 @@ export function TabList({ workspace, pane = 0 }: { workspace: Workspace; pane?: 
         <div className="absolute right-0 top-full z-40 mt-1 w-72 rounded-lg border border-pill-border bg-pill text-text shadow-lg">
           <input
             type="search"
+            role="combobox"
+            aria-expanded="true"
+            aria-autocomplete="list"
             aria-label={strings.workspace.tabListFilter}
             placeholder={strings.workspace.tabListFilter}
             value={query}
@@ -89,40 +102,38 @@ export function TabList({ workspace, pane = 0 }: { workspace: Workspace; pane?: 
             aria-activedescendant={shown[hi] ? `${listId}-${shown[hi].id}` : undefined}
             className="w-full rounded-t-lg border-b border-pill-border bg-search px-2 py-1 text-text outline-none focus-visible:focus-ring-inset"
           />
-          {shown.length === 0 ? (
-            <p className="p-2 text-text-2">{strings.workspace.tabListEmpty}</p>
-          ) : (
-            <ul
-              id={listId}
-              role="listbox"
-              aria-label={strings.workspace.tabListLabel}
-              className="max-h-72 overflow-y-auto py-1"
-            >
-              {shown.map((t, i) => (
-                <li
-                  key={t.id}
-                  id={`${listId}-${t.id}`}
-                  role="option"
-                  aria-selected={i === hi}
-                  tabIndex={-1}
-                  onClick={() => pick(t.id)}
-                  onKeyDown={onKeyDown}
-                  onMouseMove={() => setHi(i)}
-                  className={`flex cursor-pointer items-center justify-between gap-2 px-3 py-1 ${
-                    i === hi ? "bg-accent-strong text-accent-contrast" : ""
-                  }`}
-                >
-                  <span className={`truncate ${t.kind === "table" && t.preview ? "italic" : ""}`}>
-                    {t.title}
-                  </span>
-                  <span className={`shrink-0 text-xs ${i === hi ? "" : "text-text-2"}`}>
-                    {tabKindLabel(t)}
-                    {tabSchema(t) && ` · ${tabSchema(t)}`}
-                  </span>
-                </li>
-              ))}
-            </ul>
-          )}
+          {shown.length === 0 && <p className="p-2 text-text-2">{strings.workspace.tabListEmpty}</p>}
+          {/* Always there (empty and hidden when nothing matches): the filter's aria-controls. */}
+          <ul
+            id={listId}
+            role="listbox"
+            aria-label={strings.workspace.tabListLabel}
+            className="max-h-72 overflow-y-auto py-1 empty:hidden"
+          >
+            {shown.map((t, i) => (
+              <li
+                key={t.id}
+                id={`${listId}-${t.id}`}
+                role="option"
+                aria-selected={i === hi}
+                tabIndex={-1}
+                onClick={() => pick(t.id)}
+                onKeyDown={onKeyDown}
+                onMouseMove={() => setHi(i)}
+                className={`flex cursor-pointer items-center justify-between gap-2 px-3 py-1 ${
+                  i === hi ? "bg-accent-strong text-accent-contrast" : ""
+                }`}
+              >
+                <span className={`truncate ${t.kind === "table" && t.preview ? "italic" : ""}`}>
+                  {t.title}
+                </span>
+                <span className={`shrink-0 text-xs ${i === hi ? "" : "text-text-2"}`}>
+                  {tabKindLabel(t)}
+                  {tabSchema(t) && ` · ${tabSchema(t)}`}
+                </span>
+              </li>
+            ))}
+          </ul>
         </div>
       )}
     </div>

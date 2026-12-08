@@ -304,7 +304,7 @@ function attr(tag: string, name: string): string | null {
  * Not scanned: dotted components (`<Command.Input>`), `contentEditable` elements and
  * `<summary>` (none draws a ring today; the outline-none scan above still sees their classes).
  */
-const FORWARDING = ["MenuButton"];
+const FORWARDING = ["MenuButton", "SecretInput"];
 
 /** The focusable elements of a TSX text whose className does not draw the shared ring. */
 function unringedFocusables(source: string, file: string): string[] {
@@ -360,6 +360,11 @@ const UNRINGED_ALLOWED: { file: string; has: string; reason: string }[] = [
     file: "src/features/grid/MenuButton.tsx",
     has: "<button ref={button}",
     reason: "takes its caller's className: the <MenuButton> call sites are scanned (FORWARDING)",
+  },
+  {
+    file: "src/features/connections/SecretInput.tsx",
+    has: "<input {...rest}",
+    reason: "takes its caller's className: the <SecretInput> call sites are scanned (FORWARDING)",
   },
 ];
 
