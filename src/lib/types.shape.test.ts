@@ -370,7 +370,7 @@ test("MongoDB connection settings and app flags", () => {
   expect(flags.mongodb).toBe(false);
   expect(flags.clickhouse).toBe(true);
   // Every flag is required: a missing one is a type error, not `undefined` at run time.
-  // @ts-expect-error clickhouse is missing
+  // @ts-expect-error the other flags are missing
   const partial: AppFlags = { mongodb: false };
   expect(partial.mongodb).toBe(false);
 });

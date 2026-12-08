@@ -69,11 +69,14 @@ pub fn default_ssl_mode(host: &str, over_ssh: bool) -> SslMode {
 }
 
 /// [`default_ssl_mode`] for a driver. Redis has no `Prefer` (its TLS is not negotiated
-/// in the protocol): `Disable` for a local host or through an SSH tunnel.
+/// in the protocol), nor has ClickHouse (HTTP or HTTPS): `Disable` for a local host or
+/// through an SSH tunnel.
 pub fn default_ssl_mode_for(kind: DriverKind, host: &str, over_ssh: bool) -> SslMode {
     match kind {
-        DriverKind::Redis if over_ssh || is_local_host(host) => SslMode::Disable,
-        DriverKind::Redis => SslMode::VerifyFull,
+        DriverKind::ClickHouse | DriverKind::Redis if over_ssh || is_local_host(host) => {
+            SslMode::Disable
+        }
+        DriverKind::ClickHouse | DriverKind::Redis => SslMode::VerifyFull,
         _ => default_ssl_mode(host, over_ssh),
     }
 }
@@ -575,6 +578,23 @@ mod clickhouse_tests {
                 SslMode::VerifyFull
             ]
         );
+    }
+
+    /// The default of a ClickHouse connection is a mode ClickHouse offers: `VerifyFull`
+    /// for a remote host reached directly, `Disable` for a local host or through SSH.
+    #[test]
+    fn default_ssl_mode_for_clickhouse() {
+        let k = DriverKind::ClickHouse;
+        for (host, over_ssh, expected) in [
+            ("ch.example.com", false, SslMode::VerifyFull),
+            ("ch.example.com", true, SslMode::Disable),
+            ("localhost", false, SslMode::Disable),
+            ("127.0.0.1", true, SslMode::Disable),
+        ] {
+            let mode = default_ssl_mode_for(k, host, over_ssh);
+            assert_eq!(mode, expected, "{host} {over_ssh}");
+            assert!(ssl_modes_for(k).contains(&mode), "{host} {over_ssh}");
+        }
     }
 }
 
