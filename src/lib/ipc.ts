@@ -2,6 +2,9 @@
 // Rejected promises carry an AppError (use toAppError from ./errors to normalise).
 import { Channel, invoke } from "@tauri-apps/api/core";
 import type {
+  AccountDetail,
+  AccountList,
+  AccountRef,
   AppFlags,
   ApplyOutcome,
   Board,
@@ -140,6 +143,14 @@ export const filtersPreviewSql = (
   filters: Filter[],
   combine: FilterCombine = "and",
 ) => invoke<WherePreview>("filters_preview_sql", { workspaceId, object, filters, combine });
+
+/**
+ * The filter with "the field at `path` equals `value`" added (`value` in Extended JSON):
+ * "Filter by this value" of a document collection. Rejects with an `invalid` "filter: …"
+ * error when the filter does not parse.
+ */
+export const documentsFilterWith = (filter: string, path: string[], value: string) =>
+  invoke<string>("documents_filter_with", { filter, path, value });
 
 /** Cached per workspace; `refresh` re-reads it from the database. */
 export const tableInfo = (workspaceId: string, object: ObjectRef, refresh: boolean) =>
@@ -365,6 +376,15 @@ export const databasesList = (workspaceId: string) =>
 export const workspaceSwitchDatabase = (workspaceId: string, database: string) =>
   invoke<WorkspaceInfo>("workspace_switch_database", { workspaceId, database });
 
+// ---- Users and privileges (read only, on the workspace's browse connection) ----
+
+/** The server's accounts and roles; SQLite rejects with `invalid`. */
+export const usersList = (workspaceId: string) => invoke<AccountList>("users_list", { workspaceId });
+
+/** Attributes, role memberships and privileges of one account; `notFound` when it is gone. */
+export const userDetail = (workspaceId: string, account: AccountRef) =>
+  invoke<AccountDetail>("user_detail", { workspaceId, account });
+
 // ---- Key-value connections (Redis): keys, values, console ----
 // A key is an ObjectRef { schema: "db<n>", name: <escaped key> } (see types.ts). The
 // commands come with the Redis driver (plan redis-01, Tasks 4, 5 and 7).
@@ -423,16 +443,20 @@ export const consoleRun = (
   return invoke<void>("console_run", { sessionId, lines, confirmed, onEvent: channel });
 };
 
-/** Really closes the main window once the session was flushed (Rust held the close back). */
+/**
+ * Really closes this window once its session was flushed (Rust held the close back). Like
+ * the two calls below it acts on the calling window, which Rust takes from Tauri: no label
+ * is sent, so a window cannot act on the close of another one.
+ */
 export const windowCloseConfirmed = () => invoke<void>("window_close_confirmed");
 
 /**
- * Holds the pending close while the user is asked about pending grid changes (the backend's
- * fallback no longer closes the window). False when no close is pending.
+ * Holds this window's pending close while the user is asked about pending grid changes (the
+ * backend's fallback no longer closes the window). False when no close is pending.
  */
 export const windowCloseHold = () => invoke<boolean>("window_close_hold");
 
-/** The user kept the window: the pending close is dropped, the next one asks again. */
+/** The user kept this window: its pending close is dropped, the next one asks again. */
 export const windowCloseCancelled = () => invoke<void>("window_close_cancelled");
 
 // ---- Frameless window (commands.rs): done in Rust so the capabilities stay at core:default ----

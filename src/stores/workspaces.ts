@@ -392,6 +392,8 @@ export function sqlCapabilities(dialect: Dialect): Capabilities {
     boards: false,
     // Only the backend knows the experimental flag: off until the connection reports it.
     diagrams: false,
+    // Off until the Users and Privileges dialog is complete (user management étape 1).
+    users: false,
     processes: false,
   };
 }
@@ -410,6 +412,7 @@ export const documentCapabilities: Capabilities = {
   structureEditing: false,
   boards: false,
   diagrams: false,
+  users: false,
   processes: false,
 };
 
@@ -427,6 +430,7 @@ export const keyValueCapabilities: Capabilities = {
   structureEditing: false,
   boards: false,
   diagrams: false,
+  users: false,
   processes: false,
 };
 
