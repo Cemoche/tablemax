@@ -1,4 +1,5 @@
-// Mirrors is_local_host / default_ssl_mode of src-tauri/src/driver/tls.rs.
+// Mirrors is_local_host / default_ssl_mode / default_ssl_mode_for / ssl_modes_for of
+// src-tauri/src/driver/tls.rs.
 import type { DriverKind, SslMode } from "./types";
 
 const IPV4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
@@ -53,16 +54,31 @@ export function defaultSslMode(host: string, overSsh: boolean): SslMode {
   return overSsh || isLocalHost(host) ? "prefer" : "verifyFull";
 }
 
+/**
+ * `defaultSslMode` for a driver (mirror of `tls::default_ssl_mode_for`). Redis has no
+ * "prefer" (its TLS is not negotiated in the protocol): disable for a local host or
+ * through an SSH tunnel, verifyFull for a remote host reached directly.
+ */
+export function defaultSslModeFor(kind: DriverKind, host: string, overSsh: boolean): SslMode {
+  if (kind !== "redis") return defaultSslMode(host, overSsh);
+  return overSsh || isLocalHost(host) ? "disable" : "verifyFull";
+}
+
 const ALL_MODES: SslMode[] = ["disable", "prefer", "require", "verifyCa", "verifyFull"];
 
 const MONGO_MODES: SslMode[] = ["disable", "require", "verifyFull"];
 
+/** No "prefer": TLS or not is decided before the first byte, there is nothing to fall back from. */
+const REDIS_MODES: SslMode[] = ["disable", "require", "verifyCa", "verifyFull"];
+
 /**
  * Modes offered for a driver: MySQL/MariaDB do not support verifyCa yet (mysql_async);
- * MongoDB only disable, require and verifyFull (mirror of `tls::ssl_modes_for`).
+ * MongoDB only disable, require and verifyFull; Redis all but prefer, which would be a
+ * silent fall back to clear text (mirror of `tls::ssl_modes_for`).
  */
 export function sslModesFor(kind: DriverKind): SslMode[] {
   if (kind === "mongoDb") return MONGO_MODES;
+  if (kind === "redis") return REDIS_MODES;
   return kind === "mySql" || kind === "mariaDb" ? ALL_MODES.filter((m) => m !== "verifyCa") : ALL_MODES;
 }
 

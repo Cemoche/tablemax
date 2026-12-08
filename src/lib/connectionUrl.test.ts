@@ -103,7 +103,7 @@ test("default ssl mode follows the host when sslmode is absent", () => {
 });
 
 test("rejects unknown scheme and garbage", () => {
-  expect(() => parseConnectionUrl("redis://x")).toThrow("Not a valid connection URL");
+  expect(() => parseConnectionUrl("ftp://x")).toThrow("Not a valid connection URL");
   expect(() => parseConnectionUrl("not a url")).toThrow("Not a valid connection URL");
 });
 
@@ -194,4 +194,61 @@ test("a legacy MySQL verifyCa connection exports verify-full (#27)", () => {
   expect(url).not.toContain("verify-ca");
   const pg = toConnectionUrl({ ...pgCfg, ssl: { ...pgCfg.ssl, mode: "verifyCa" } });
   expect(pg).toContain("sslmode=verify-ca");
+});
+
+test("unix_scheme_refused", () => {
+  // Unix sockets are a later step (Redis spec §3): refused with a message of their own.
+  for (const url of [
+    "unix:///var/run/redis/redis.sock",
+    "unix:/var/run/redis.sock?db=2",
+    "redis+unix:///run/redis.sock",
+    "rediss+unix:///run/redis.sock",
+    "UNIX:///run/redis.sock",
+    "  unix:///run/redis.sock",
+  ]) {
+    expect(() => parseConnectionUrl(url), url).toThrow(strings.url.unixRefused);
+  }
+  // The message never repeats the URL (a redis+unix URL may carry a password).
+  expect(() => parseConnectionUrl("redis+unix://:s3cret@/run/redis.sock")).toThrow(strings.url.unixRefused);
+  expect(strings.url.unixRefused).not.toContain("s3cret");
+});
+
+test("redis_delegated_both_ways", () => {
+  const r = parseConnectionUrl("rediss://alice:s3cret@cache.example.com:6380/2?foo=1");
+  expect(r.config).toMatchObject({
+    kind: "redis",
+    host: "cache.example.com",
+    port: 6380,
+    user: "alice",
+    database: "2",
+    ssl: { mode: "verifyFull" },
+    ssh: null,
+  });
+  expect(r.password).toBe("s3cret");
+  expect(JSON.stringify(r.config)).not.toContain("s3cret");
+  expect(r.warnings).toEqual([strings.url.unknownParam("foo")]);
+  // The scheme states the TLS mode: it does not follow the host afterwards.
+  expect(r.sslExplicit).toBe(true);
+  expect(parseConnectionUrl("redis://localhost").sslExplicit).toBe(true);
+  expect(parseConnectionUrl("redis://localhost").config.ssl?.mode).toBe("disable");
+  // Its own refusals come through as they are.
+  expect(() => parseConnectionUrl("redis://h/abc")).toThrow(strings.url.redisDatabase);
+  expect(() => parseConnectionUrl("rediss://h?sslmode=disable")).toThrow(strings.url.redisTlsConflict);
+
+  const redis: ConnectionConfig = {
+    ...pgCfg,
+    kind: "redis",
+    host: "cache.example.com",
+    port: 6380,
+    user: "alice",
+    database: "2",
+    passwordMode: "keyring",
+    ssl: { ...noSsl, mode: "verifyFull" },
+    redis: { separator: ":" },
+  };
+  expect(toConnectionUrl(redis)).toBe("rediss://alice@cache.example.com:6380/2");
+  expect(toConnectionUrl({ ...redis, user: "", database: null, ssl: { ...noSsl, mode: "disable" } })).toBe(
+    "redis://cache.example.com:6380",
+  );
+  expect(parseConnectionUrl(toConnectionUrl(redis)).config).toMatchObject({ kind: "redis", user: "alice", database: "2" });
 });

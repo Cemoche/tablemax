@@ -52,6 +52,15 @@ export const strings = {
     mongoTlsConflict: (option: string) => `tls=false conflicts with ${option}`,
     mongoRefused: (names: string[]) => `MongoDB options not supported: ${names.join(", ")}`,
     mongoOff: "MongoDB support is experimental and switched off: start TableMax with TABLEMAX_EXPERIMENTAL=mongodb",
+    /** Redis URLs (redisUrl.ts, #297). None of these messages repeats a part of the URL. */
+    redisOff: "Redis support is experimental and switched off: start TableMax with TABLEMAX_EXPERIMENTAL=redis",
+    redisDatabase: "The database of a Redis URL is its index: a whole number from 0, as in redis://host:6379/2",
+    redisTlsConflict: "rediss:// means TLS: it cannot go with sslmode=disable (redis:// is the URL without TLS)",
+    redisNoPrefer:
+      "Redis has no opportunistic TLS (it would fall back to clear text): sslmode is disable, require, verify-ca or verify-full",
+    redisInsecureIgnored: "#insecure was ignored: it only applies to rediss://",
+    redisFragmentIgnored: "the part after # was ignored",
+    unixRefused: "Unix sockets are not supported yet: give a host and a port",
     dialogTitle: "Import from URL",
     label: "Connection URL",
     placeholder: "postgresql://user@host:5432/database",
@@ -234,6 +243,20 @@ export const strings = {
       "Through an SSH tunnel: one host only (no SRV record, other hosts or replica set) and TLS Disable or Require; the tunnel already encrypts the way to the SSH server.",
     sshUnavailable:
       "An SSH tunnel leads to one host: it cannot be used with an SRV record, other hosts or a replica set.",
+  },
+  /** The Redis lines of the connection form (#297). */
+  redisForm: {
+    /** Placeholders: what is used when the field is empty. */
+    userPlaceholder: "default",
+    databasePlaceholder: "0",
+    databaseInvalid: "The database is its index: a whole number from 0 (0, 1, 2…)",
+    separator: "Key separator",
+    separatorPlaceholder: "None",
+    /** Tooltip of the key separator. */
+    separatorHint: "Splits key names into the sidebar's folders (user:42 is 42 in user); empty: a flat list",
+    separatorBackslash: "The key separator cannot contain a backslash",
+    separatorTooLong: "The key separator is 8 characters at most",
+    passwordToKeyring: "The password from the URL is in the Password field: storage set to the keyring.",
   },
   ssh: {
     enable: "Over SSH",
