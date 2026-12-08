@@ -230,8 +230,10 @@ export function currentStatementHighlight(dialect: Dialect) {
     const stmt = statementAt(split.stmts, sel.head);
     if (!stmt) return Decoration.none;
     // A comment after the previous `;` belongs to this statement: the band starts at its
-    // first code line.
-    const code = tokenize(state.sliceDoc(stmt.from, stmt.to), dialect).find((tok) => !isComment(tok));
+    // first code line. A MySQL executable comment (`/*! … */`) is code: the server runs it.
+    const code = tokenize(state.sliceDoc(stmt.from, stmt.to), dialect).find(
+      (tok) => !isComment(tok) || tok.executable,
+    );
     const start = stmt.from + (code?.from ?? 0);
     const builder = new RangeSetBuilder<Decoration>();
     const last = state.doc.lineAt(stmt.to).number;

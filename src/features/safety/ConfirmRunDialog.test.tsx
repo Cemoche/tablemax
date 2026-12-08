@@ -144,3 +144,10 @@ test("Cancel gives the focus back to the element that had it before the dialog",
   expect(screen.queryByRole("dialog")).toBeNull();
   expect(editor).toHaveFocus();
 });
+
+test("the title's dot takes the environment tag's colour from the --tag-* tokens (#156)", () => {
+  setup();
+  const dot = screen.getByRole("heading", { name: strings.safety.dialogTitle }).querySelector("[aria-hidden]");
+  expect(dot).toHaveClass("bg-tag-prod-text");
+  expect(dot?.className).not.toMatch(/env-/);
+});

@@ -228,7 +228,7 @@ test("closing a query tab drops its run state", async () => {
   const id = await open();
   useWorkspaces.getState().openQueryTab(id);
   const tab = ws().tabs[0];
-  useQueryRuns.getState().start(tab.id, 1);
+  useQueryRuns.getState().start(tab.id, ["select 1"]);
   useWorkspaces.getState().closeTab(id, tab.id);
   expect(useQueryRuns.getState().runs[tab.id]).toBeUndefined();
 });
@@ -955,4 +955,17 @@ test("capability mirrors: throughput for PostgreSQL and MySQL, not SQLite or doc
   expect(documentCapabilities.throughput).toBe(false);
   // A restored workspace (no capabilities yet) follows its dialect.
   expect(capabilitiesOf({ dialect: "sqlite", capabilities: undefined }).throughput).toBe(false);
+});
+
+test("openQueryTab asks for the focus of the new tab (#39)", async () => {
+  const id = await open();
+  useWorkspaces.getState().openQueryTab(id);
+  expect(useWorkspaces.getState().focusTabId).toBe(ws().activeTabId);
+});
+
+test("closing the new tab before its editor mounts clears the focus request (#39)", async () => {
+  const id = await open();
+  useWorkspaces.getState().openQueryTab(id);
+  useWorkspaces.getState().closeTab(id, ws().activeTabId as string);
+  expect(useWorkspaces.getState().focusTabId).toBeNull();
 });

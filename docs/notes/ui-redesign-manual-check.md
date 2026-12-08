@@ -354,7 +354,7 @@ Screenshots: `<pass>-filters.png`, `<pass>-filters-sql.png`
       box with the placeholder.
 - [ ] A view or a table without a key: read-only fields, no Set NULL buttons.
 - [ ] Resize: drag the left edge (min 240, never more than 60 % of the content area) or
-      ← / → on it; the width is kept after a restart.
+      ← / → on it; the width is kept after a restart, and so is open / closed (#156).
 - [ ] Escape in a field, or `Ctrl+Space` there, gives the focus back to the grid.
 - [ ] Switching to a slow table: the panel stays, "No row selected", until the rows arrive.
 
@@ -373,13 +373,17 @@ Screenshots: `<pass>-row-details.png`
 - [ ] The current statement's background follows the cursor (not on a comment after the
       previous `;`); a selection hides the band and uses the selection colour.
 - [ ] No limit ⌄ → Limit 1000: the button reads "Limit 1000" and a SELECT gets LIMIT 1000.
+      The menu lists No limit, 100, 500, 1000 and the Settings value; each tab keeps its own
+      (#156).
+- [ ] Selected text keeps its colours and stays readable on the selection, both themes (#156).
 - [ ] Beautify / `Ctrl+I` / `Ctrl+Shift+F` format the selection or all; `Ctrl+Z` restores.
 - [ ] Run Current runs the statement under the cursor; ⌄ → Run All (`Ctrl+Shift+Enter`).
       During `select pg_sleep(5)` Run is greyed and Cancel shows; Cancel → Message says
       Cancelled. **(PG)**
 - [ ] Results: a SELECT shows Data with "N rows · ms"; an UPDATE alone shows Message;
       two SELECTs show Result 1 / Result 2; an error shows in Message; ← / → between Data
-      and Message.
+      and Message. Message shows each statement's SQL above its result; an error while Data
+      is shown puts a red alert icon on the Message tab (#156).
 - [ ] Completion: `Ctrl+Space` opens it; after switching tabs (click, `Ctrl+1…9`,
       `Ctrl+Tab`) or workspaces and back, it still opens, without clicking in the editor
       after a keyboard switch.
@@ -481,7 +485,8 @@ Result / notes:
       the editor font (`JetBrains Mono, monospace`; an invalid name shows an error).
 - [ ] Keymap: groups Everywhere, Table tabs, Filter bar, SQL tabs, SQL editor, Connection
       list; each row shows all its keys (Next tab: "Ctrl+Tab, Ctrl+], Ctrl+PageDown");
-      Change → press a combination; one in use is refused with its owner; Reset.
+      a combination's button → press a new one (only that combination changes, #156); one
+      in use is refused with its owner; Reset.
 - [ ] The dialog fits at 130 % in a 960 × 600 window (the section scrolls, not the window).
 
 Result / notes:

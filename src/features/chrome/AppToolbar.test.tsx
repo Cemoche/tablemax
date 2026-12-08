@@ -243,8 +243,15 @@ test("commit_group_replaces_the_edit_strip: pending count, Cancel while committi
     usePendingChanges.getState().addInsert("t1", obj);
   });
   // The count shows on Commit and is part of its description.
-  expect(within(commit).getByTestId("pending-count")).toHaveTextContent("2");
+  const badge = within(commit).getByTestId("pending-count");
+  expect(badge).toHaveTextContent("2");
   expect(commit).toHaveAccessibleDescription(strings.grid.pendingCount(2));
+  // Restyled with the redesign (#155): a capsule beside the icon, inside the pill button
+  // (which widens for it), not a 10 px dot over its rounded corner.
+  expect(badge).not.toHaveClass("absolute");
+  expect(badge.className).not.toMatch(/text-\[10px\]/);
+  expect(badge).toHaveClass("bg-accent-strong", "text-accent-contrast", "rounded-full");
+  expect(commit).toHaveClass("w-auto");
 
   // Committing: Discard's place holds Cancel the commit (the strip's Cancel).
   act(() => usePendingChanges.setState({ committing: { t1: true }, committingIn: { w1: "t1" } }));
@@ -772,7 +779,7 @@ test("row_details_button_sql_tab (#115): on with result sets (or a run going), s
   const run = (over: object) =>
     act(() =>
       useQueryRuns.setState({
-        runs: { q1: { id: 1, running: false, total: 1, results: [], error: null, cancelled: false, ...over } },
+        runs: { q1: { id: 1, running: false, statements: ["select 1"], results: [], error: null, cancelled: false, ...over } },
       }),
     );
   // Statements without rows: still off.

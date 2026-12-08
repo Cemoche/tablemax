@@ -316,7 +316,7 @@ export interface TableInfo {
   hasRowid: boolean;
 }
 
-/** driver/dml.rs EditValue: `default` (the column's default) only in an insert. */
+/** driver/dml.rs EditValue: `default` is the column's default (left out of an INSERT, DEFAULT in an UPDATE). */
 export type EditValue = { t: "null" } | { t: "default" } | { t: "text"; v: string };
 
 /** The loaded values of the row key columns, as [column, value] pairs. */
@@ -393,7 +393,7 @@ export interface Settings {
   exactCountThreshold: number;
   autoLimitDefault: boolean;
   autoLimitValue: number;
-  /** Action id to shortcut; empty = defaults. */
+  /** Action id to its combinations (one spec, or several separated by spaces, #156); empty = defaults. */
   keymap: Record<string, string>;
   /** Native zoom of the whole interface, 0.9–1.3 in steps of 0.05 (1 = 100 %). */
   interfaceScale: number;
