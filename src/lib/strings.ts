@@ -208,6 +208,7 @@ export const strings = {
     editor: {
       goCountTooLarge: "A GO count must be between 1 and 1000. Nothing was run.",
       tooManyBatches: "The GO counts add up to more than 100,000 batch runs. Nothing was run.",
+      batchesTooLarge: "The GO counts repeat more than 16 million characters of SQL. Nothing was run.",
       autoTopHint: (rows: number) => `Run adds TOP (${rows}) to a batch that is one SELECT without TOP or OFFSET`,
     },
     // Task 7

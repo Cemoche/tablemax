@@ -232,6 +232,43 @@ describe("SQL Server: an automatic TOP, never a LIMIT (T-SQL has none)", () => {
     same("select a from t\u00a0drop table t");
   });
 
+  test("Service Broker and signature statements are statements too", () => {
+    same("select a from t send on conversation @h message type m");
+    same("select a from t receive top (1) * from q");
+    same("select a from t move conversation @h to @g");
+    same("select a from t get conversation group @g from q");
+    same("select a from t add signature to p by certificate c");
+    same("select a from t end conversation @h");
+    same("select case when a = 1 then 2 end conversation from t");
+    // A lone END closes a CASE of the select list.
+    expect(top("select case when a = 1 then 2 end from t")).toBe("select TOP (300) case when a = 1 then 2 end from t");
+    expect(top("select case when a = 1 then 2 end as conversation from t")).toBe(
+      "select TOP (300) case when a = 1 then 2 end as conversation from t",
+    );
+  });
+
+  test("fail closed on a character that is neither ASCII nor a letter, outside strings, names and comments", () => {
+    // A currency sign starts a money constant on the server: the DROP is a statement.
+    same("select £1drop table t");
+    same("select €5delete from t");
+    same("select ¥drop table t");
+    same("select ₹1 from t");
+    // Spaces the lexer cannot vouch for: no-break, zero-width, line and paragraph separators.
+    same("select a\u00a0from t");
+    same("select a from t\u200b");
+    same("select a\u2028from t");
+    same("select a\u0085from t");
+    same("select a\u3000from t");
+    same("select 😀 from t");
+    same("select a from t where b = ١");
+    // Letters are names, and anything goes inside a string, a delimited name or a comment.
+    expect(top("select é, ñandú, 名前 from t")).toBe("select TOP (300) é, ñandú, 名前 from t");
+    expect(top("select '£1', N'€\u00a0😀', [¥ \u200b], \"₹\" from t -- £\u2028 /* € */")).toBe(
+      "select TOP (300) '£1', N'€\u00a0😀', [¥ \u200b], \"₹\" from t -- £\u2028 /* € */",
+    );
+    expect(top("/* £ */ select a from t")).toBe("/* £ */ select TOP (300) a from t");
+  });
+
   test("not when a TOP would change what the SELECT means", () => {
     same("select a from t for xml path('r')");
     same("select a, b from t for json auto");

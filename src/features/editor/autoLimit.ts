@@ -1,5 +1,5 @@
 import type { Dialect } from "../../lib/types";
-import { isComment, isPunct, tokenize, wordOf } from "./sqlLexer";
+import { isComment, isPunct, tokenize, tsqlWork, wordOf } from "./sqlLexer";
 
 /** Leading keywords of a `WITH …` statement whose main part is not a SELECT. */
 const NOT_SELECT = new Set(["INSERT", "UPDATE", "DELETE", "MERGE", "VALUES", "TABLE"]);
@@ -110,20 +110,24 @@ export function applyAutoLimit(sql: string, dialect: Dialect, limit: number): st
 /**
  * T-SQL words that start a statement. Statements need no `;` between them (`select 1 drop
  * table t` is a batch of two), so one of these at depth 0 after the SELECT means the text is
- * not a single SELECT. The list is the safe-mode one (spec §4) plus the DML verbs and FETCH,
- * without the rowset functions (`OPENQUERY`…: part of a FROM). Some are not reserved
- * (`ENABLE`, `GO`, `SEND`…): a column named so costs the automatic TOP, never a wrong rewrite.
+ * not a single SELECT. The list is the safe-mode one (spec §4) plus the DML verbs, FETCH and
+ * the Service Broker and signature statements (`SEND`, `RECEIVE`, `MOVE CONVERSATION`, `GET
+ * CONVERSATION GROUP`, `ADD SIGNATURE`; `END CONVERSATION` is read in `applyAutoTop`), without
+ * the rowset functions (`OPENQUERY`…: part of a FROM). Some are not reserved (`ENABLE`, `GO`,
+ * `SEND`, `GET`, `MOVE`…): a column named so costs the automatic TOP, never a wrong rewrite.
  */
 const TSQL_STATEMENT_WORDS = new Set(
   (
-    "SELECT INSERT UPDATE DELETE MERGE ALTER BACKUP BEGIN BREAK BULK CHECKPOINT CLOSE COMMIT CONTINUE CREATE " +
-    "DBCC DEALLOCATE DECLARE DENY DISABLE DROP ENABLE EXEC EXECUTE FETCH GO GOTO GRANT IF KILL OPEN PRINT " +
-    "RAISERROR READTEXT RECEIVE RECONFIGURE RESTORE RETURN REVERT REVOKE ROLLBACK SAVE SEND SET SETUSER " +
+    "SELECT INSERT UPDATE DELETE MERGE ADD ALTER BACKUP BEGIN BREAK BULK CHECKPOINT CLOSE COMMIT CONTINUE CREATE " +
+    "DBCC DEALLOCATE DECLARE DENY DISABLE DROP ENABLE EXEC EXECUTE FETCH GET GO GOTO GRANT IF KILL MOVE OPEN " +
+    "PRINT RAISERROR READTEXT RECEIVE RECONFIGURE RESTORE RETURN REVERT REVOKE ROLLBACK SAVE SEND SET SETUSER " +
     "SHUTDOWN THROW TRUNCATE UPDATETEXT USE WAITFOR WHILE WRITETEXT"
   ).split(" "),
 );
 /** Clauses of the SELECT itself that rule the automatic TOP out (see `applyAutoTop`). */
 const TSQL_NO_TOP = new Set(["TOP", "OFFSET", "INTO", "UNION", "EXCEPT", "INTERSECT", "FOR"]);
+/** A character that is neither ASCII nor a letter. */
+const NOT_ASCII_NOT_LETTER = /[^\u0000-\u007f\p{L}]/u;
 
 /**
  * SQL Server: adds `TOP (<limit>)` after `SELECT [ALL | DISTINCT]` when the text is one plain
@@ -137,13 +141,24 @@ const TSQL_NO_TOP = new Set(["TOP", "OFFSET", "INTO", "UNION", "EXCEPT", "INTERS
  * - `SELECT @x = …` (an assignment returns no rows, and a TOP changes the value it leaves);
  * - a first word that is not SELECT or WITH (`INSERT … SELECT`, `(SELECT …)`, `DECLARE …`), a
  *   WITH whose statement is not a SELECT, an unbalanced parenthesis, or a string, name or
- *   comment that is not closed.
+ *   comment that is not closed;
+ * - outside strings, delimited names and comments, a character that is neither ASCII nor a
+ *   letter: a currency sign starts a money constant on the server (`£1drop table t`), and how
+ *   it reads U+00A0, U+200B and their like is not known here. Fail closed: no TOP.
  * Only depth-0 words count, and never the words of a comment, a string, a `[…]` or `"…"`
  * name or a qualified name (`t.top`): a TOP in a subquery or in a CTE body changes nothing.
  */
 function applyAutoTop(sql: string, limit: number): string {
   const tokens = tokenize(sql, "sqlServer");
   if (tokens.some((t) => !t.closed)) return sql;
+  let read = 0;
+  for (const t of tokens) {
+    tsqlWork.steps++;
+    if (t.kind !== "string" && t.kind !== "qident" && !isComment(t)) continue;
+    if (NOT_ASCII_NOT_LETTER.test(sql.slice(read, t.from))) return sql;
+    read = t.to;
+  }
+  if (NOT_ASCII_NOT_LETTER.test(sql.slice(read))) return sql;
   const code = tokens.filter((t) => !isComment(t));
   let start = 0;
   let end = code.length;
@@ -162,6 +177,7 @@ function applyAutoTop(sql: string, limit: number): string {
   let select = first === "SELECT" ? start : -1;
   let fromSeen = false;
   for (let i = start; i < end; i++) {
+    tsqlWork.steps++;
     const t = code[i];
     if (isPunct(sql, t, ";")) return sql;
     if (isPunct(sql, t, "(")) {
@@ -186,6 +202,8 @@ function applyAutoTop(sql: string, limit: number): string {
       continue;
     }
     if (TSQL_NO_TOP.has(w) || TSQL_STATEMENT_WORDS.has(w)) return sql;
+    // `END CONVERSATION` is a statement (a lone END closes a CASE of the select list).
+    if (w === "END" && wordOf(sql, code[i + 1]) === "CONVERSATION") return sql;
     if (w === "FROM") fromSeen = true;
     else if (!fromSeen && w.startsWith("@") && assigns(i + 1)) return sql;
   }

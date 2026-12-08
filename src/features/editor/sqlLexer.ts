@@ -59,6 +59,13 @@ const isTsqlWordStart = (c: string) =>
 const isTsqlWordChar = (c: string) => isTsqlWordStart(c) || isDigit(c) || c === "$";
 const isHexDigit = (c: string) => isDigit(c) || (c >= "a" && c <= "f") || (c >= "A" && c <= "F");
 
+/**
+ * Loop steps taken by the T-SQL scanner, the T-SQL splitters and the automatic TOP since it
+ * was last set to zero. Nothing in the app reads it: the tests check that the steps grow
+ * with the length of the text and not with its square (a clock would depend on the machine).
+ */
+export const tsqlWork = { steps: 0 };
+
 function tokenizeTsql(sql: string): Token[] {
   const out: Token[] = [];
   const n = sql.length;
@@ -68,6 +75,7 @@ function tokenizeTsql(sql: string): Token[] {
   const delimited = (start: number, close: string): [number, boolean] => {
     let j = start + 1;
     while (j < n) {
+      tsqlWork.steps++;
       if (sql[j] !== close) j++;
       else if (sql[j + 1] === close) j += 2;
       else return [j + 1, true];
@@ -77,27 +85,34 @@ function tokenizeTsql(sql: string): Token[] {
   /** End of the number starting at `start` (a digit, or the `.` of `.5`). */
   const number = (start: number): number => {
     let j = start;
+    const run = (is: (c: string) => boolean) => {
+      while (j < n && is(sql[j])) {
+        tsqlWork.steps++;
+        j++;
+      }
+    };
     if (sql[j] === "0" && (sql[j + 1] === "x" || sql[j + 1] === "X")) {
       j += 2;
-      while (j < n && isHexDigit(sql[j])) j++;
+      run(isHexDigit);
       return j;
     }
-    while (j < n && isDigit(sql[j])) j++;
+    run(isDigit);
     if (sql[j] === ".") {
       j++;
-      while (j < n && isDigit(sql[j])) j++;
+      run(isDigit);
     }
     if (sql[j] === "e" || sql[j] === "E") {
       const k = sql[j + 1] === "+" || sql[j + 1] === "-" ? j + 2 : j + 1;
       if (k < n && isDigit(sql[k])) {
         j = k;
-        while (j < n && isDigit(sql[j])) j++;
+        run(isDigit);
       }
     }
     return j;
   };
 
   while (i < n) {
+    tsqlWork.steps++;
     const c = sql[i];
     const next = sql[i + 1] ?? "";
     let kind: TokenKind;
@@ -109,12 +124,16 @@ function tokenizeTsql(sql: string): Token[] {
     } else if (c === "-" && next === "-") {
       kind = "lineComment";
       end = i + 2;
-      while (end < n && sql[end] !== "\n" && sql[end] !== "\r") end++;
+      while (end < n && sql[end] !== "\n" && sql[end] !== "\r") {
+        tsqlWork.steps++;
+        end++;
+      }
     } else if (c === "/" && next === "*") {
       kind = "blockComment";
       let depth = 1;
       end = i + 2;
       while (end < n && depth > 0) {
+        tsqlWork.steps++;
         if (sql[end] === "*" && sql[end + 1] === "/") {
           depth--;
           end += 2;
@@ -145,7 +164,10 @@ function tokenizeTsql(sql: string): Token[] {
     } else if (isTsqlWordStart(c) || (c === "$" && isTsqlWordStart(next))) {
       kind = "word";
       end = i + 1;
-      while (end < n && isTsqlWordChar(sql[end])) end++;
+      while (end < n && isTsqlWordChar(sql[end])) {
+        tsqlWork.steps++;
+        end++;
+      }
     } else {
       kind = "punct";
       end = i + 1;

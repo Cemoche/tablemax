@@ -2,7 +2,7 @@ import { expect, test } from "vitest";
 import { strings } from "../../lib/strings";
 import { applyAutoLimit } from "./autoLimit";
 import { type Statement, delimiterAt, splitBatches, splitStatements, statementAt } from "./splitStatements";
-import { tokenize } from "./sqlLexer";
+import { tokenize, tsqlWork } from "./sqlLexer";
 
 const texts = (sql: string, d: Parameters<typeof splitStatements>[1] = "postgres") =>
   splitStatements(sql, d).map((s) => s.text);
@@ -273,6 +273,13 @@ test("go_separates_batches_only_on_its_own_line", () => {
   expect(batches("select 1\r\n  GO  -- fin\r\nselect 2")).toEqual(["select 1", "select 2"]);
   expect(batches("select 1\n\tGO--x; select 9\nselect 2")).toEqual(["select 1", "select 2"]);
   expect(batches("GO\nselect 1\nGO")).toEqual(["select 1"]);
+  // Comments may follow GO on its line: block comments that end there, then a `--` one.
+  expect(batches("select 1\nGO /* x */\nselect 2\ngo/* a /* b */ */ /* c */ -- d\nselect 3\nGO 2 /* twice */")).toEqual([
+    "select 1",
+    "select 2",
+    "select 3",
+    "select 3",
+  ]);
   // A GO line splits wherever the statement is: inside parentheses or a block too (SSMS).
   expect(batches("select (1\nGO\n)")).toEqual(["select (1", ")"]);
   expect(batches("begin\nselect 1;\nGO\nend")).toEqual(["begin\nselect 1;", "end"]);
@@ -295,7 +302,10 @@ test("go_separates_batches_only_on_its_own_line", () => {
     "select 1 GO",
     "select 1\nGO select 2",
     "select 1\nGO;",
-    "select 1\nGO /* x */",
+    "select 1\nGO /* x\n*/",
+    "select 1\nGO /* x */ select 2",
+    "select 1\nGO /* x",
+    "select 1\n/* x */ GO",
     "select 1 /* x */ GO",
     "select 1\n/* x\n*/ GO",
     "select 1\n;GO",
@@ -354,6 +364,14 @@ test("go_count_repeats_the_batch", () => {
     error: strings.sqlServer.editor.tooManyBatches,
   });
   expect(splitBatches("select 1\nGO 1000\n".repeat(100)).batches).toHaveLength(100_000);
+  // Repeated batches are bounded in size too: 1 MB under GO 1000 would be a gigabyte.
+  const big = `select '${"x".repeat(1 << 20)}'`;
+  expect(splitBatches(`${big}\nGO 1000`)).toEqual({ batches: [], error: strings.sqlServer.editor.batchesTooLarge });
+  expect(splitBatches(`${big}\nGO 17`).error).toBe(strings.sqlServer.editor.batchesTooLarge);
+  expect(splitBatches(`${big}\nGO 15`).batches).toHaveLength(15);
+  // The copies are one object, not fifteen megabytes; a script without a count has no limit.
+  expect(new Set(splitBatches(`${big}\nGO 15`).batches).size).toBe(1);
+  expect(splitBatches(`${big}\nGO\n`.repeat(20)).batches).toHaveLength(20);
 });
 
 test("semicolons_split_inside_a_batch", () => {
@@ -425,8 +443,7 @@ test("END closes the right opener, and words that only look like keywords open n
   // `END catch`: the END of the CASE, then an alias; the CATCH block is still open.
   const alias = "BEGIN CATCH SELECT CASE WHEN 1 = 1 THEN 1 END catch; SELECT 2; END CATCH";
   expect(tsql(`${alias}; SELECT 3`)).toEqual([alias, "SELECT 3"]);
-  // END TRY closes its TRY and what was left open inside it; a plain END closes no TRY.
-  expect(tsql("BEGIN TRY BEGIN SELECT 1; END TRY; SELECT 2")).toEqual(["BEGIN TRY BEGIN SELECT 1; END TRY", "SELECT 2"]);
+  // A plain END closes no TRY.
   expect(tsql("BEGIN TRY SELECT 1; END; SELECT 2; END TRY; SELECT 3")).toEqual([
     "BEGIN TRY SELECT 1; END; SELECT 2; END TRY",
     "SELECT 3",
@@ -436,10 +453,6 @@ test("END closes the right opener, and words that only look like keywords open n
   expect(tsql("SELECT CASE WHEN a THEN 1; BEGIN SELECT 2; END; SELECT 3")).toEqual([
     "SELECT CASE WHEN a THEN 1",
     "BEGIN SELECT 2; END",
-    "SELECT 3",
-  ]);
-  expect(tsql("BEGIN SELECT CASE WHEN a THEN 1; SELECT 2; END; SELECT 3")).toEqual([
-    "BEGIN SELECT CASE WHEN a THEN 1; SELECT 2; END",
     "SELECT 3",
   ]);
   // Names, strings and comments are not keywords.
@@ -461,6 +474,34 @@ test("END closes the right opener, and words that only look like keywords open n
     "SELECT 3",
     "SELECT 4",
   ]);
+});
+
+test("a statement is never cut out of the block it is written in", () => {
+  // A `;` inside parentheses ends nothing, and closes no CASE: its END is the CASE's, the
+  // DELETE stays in its block (Run Current on it runs the block, with whatever guards it).
+  const block = "begin select case when 1=1 then (select 1; ) end; delete from t; end";
+  expect(tsql(block)).toEqual([block]);
+  expect(tsql(`if @ok = 1 ${block}; select 2`)).toEqual([`if @ok = 1 ${block}`, "select 2"]);
+  // Text that is not well formed keeps its block open to the end of the batch: nothing in it
+  // becomes a statement of its own, and the server refuses the whole.
+  for (const open of [
+    "BEGIN SELECT (CASE WHEN a THEN 1; END; DELETE FROM t; END; SELECT 3", // CASE and ( left open
+    "BEGIN SELECT CASE WHEN a THEN 1; DELETE FROM t; END; SELECT 3", // the END is the CASE's
+    "BEGIN TRY BEGIN SELECT 1; END TRY; DELETE FROM t; SELECT 3", // END TRY before the inner END
+    "BEGIN CATCH BEGIN TRY SELECT 1; END CATCH; DELETE FROM t; END TRY; SELECT 3",
+    "BEGIN TRY SELECT 1; END CATCH; DELETE FROM t; SELECT 3",
+    "BEGIN SELECT 1; END TRY; DELETE FROM t; SELECT 3",
+  ]) {
+    expect(tsql(`SELECT 0; ${open}\nGO\nSELECT 9`), open).toEqual(["SELECT 0", open, "SELECT 9"]);
+  }
+  // A CASE without END takes the next END: the DELETE is still inside the block.
+  expect(tsql("BEGIN SELECT CASE WHEN a THEN 1; END; DELETE FROM t; END; SELECT 3")).toEqual([
+    "BEGIN SELECT CASE WHEN a THEN 1; END; DELETE FROM t; END",
+    "SELECT 3",
+  ]);
+  // A string that is not closed runs to the end of the text, GO lines included.
+  const unclosed = "IF @a = 1 BEGIN DELETE FROM t; SELECT 'x; END; SELECT 3\nGO\nSELECT 9";
+  expect(tsql(`SELECT 0; ${unclosed}`)).toEqual(["SELECT 0", unclosed]);
 });
 
 test("module_definition_runs_to_the_batch_end", () => {
@@ -553,7 +594,7 @@ function rng(seed: number) {
 
 const PIECES = [
   ..."\n\n\n\r\t  ;;()[]'\"`\\/*-.,=@#$:",
-  "GO", "go", "GO 3", "GO 0", "GO 2000", "\nGO\n", "\n go -- x\n", "\r\nGO 2\r\n", "GOTO", "--", "-- c", "/*", "*/", "/* x */", "''", "]]", '""',
+  "GO", "go", "GO 3", "GO 0", "GO 2000", "\nGO\n", "\n go -- x\n", "\r\nGO 2\r\n", "\nGO /* c */", "GOTO", "--", "-- c", "/*", "*/", "/* x */", "''", "]]", '""',
   "N'", "[a]", "'s'", "BEGIN", "END", "TRY", "CATCH", "CASE", "WHEN", "ELSE", "IF", "WHILE", "TRAN", "TRANSACTION", "DISTRIBUTED",
   "CONVERSATION", "CREATE", "ALTER", "OR", "PROCEDURE", "VIEW", "FUNCTION", "TRIGGER", "AS", "SELECT", "DISTINCT", "TOP", "FROM", "INTO",
   "UNION", "WITH", "DELETE", "DROP", "EXEC", "@x", "@@y", "#t", "##g", "0x1F", "1", "2.5", "1e3", "a", "t", "é", " ", "　", "\u0001", "😀",
@@ -569,8 +610,32 @@ function randomSql(next: () => number): string {
   return out;
 }
 
-/** A GO separator line, written independently of the splitter. */
-const GO_LINE = /^[\u0000-\u0020\u0085\s]*go(?:[\u0000-\u0020\u0085\s]+\d+)?[\u0000-\u0020\u0085\s]*(?:--[^\n\r]*)?$/i;
+/** Is `line` a GO separator line? Written apart from the splitter, to check it. */
+function isGoLine(line: string): boolean {
+  const ws = "[\\u0000-\\u0020\\u0085\\s]";
+  const head = new RegExp(`^${ws}*go(?:${ws}+\\d+)?`, "i").exec(line);
+  if (!head) return false;
+  let rest = line.slice(head[0].length);
+  for (;;) {
+    rest = rest.replace(new RegExp(`^${ws}+`), "");
+    if (rest === "" || rest.startsWith("--")) return true;
+    if (!rest.startsWith("/*")) return false;
+    // One block comment, nested ones included.
+    let depth = 0;
+    let i = 0;
+    do {
+      if (rest.startsWith("/*", i)) {
+        depth++;
+        i += 2;
+      } else if (rest.startsWith("*/", i)) {
+        depth--;
+        i += 2;
+      } else i++;
+    } while (depth > 0 && i < rest.length);
+    if (depth > 0) return false;
+    rest = rest.slice(i);
+  }
+}
 const lineOf = (sql: string, pos: number) => {
   let a = pos;
   while (a > 0 && sql[a - 1] !== "\n" && sql[a - 1] !== "\r") a--;
@@ -603,7 +668,7 @@ function checkParts(sql: string, parts: Statement[], seed: number) {
     const inside = k < distinct.length && distinct[k].from <= t.from && t.to <= distinct[k].to;
     if (inside) continue;
     if (t.kind === "punct" && sql[t.from] === ";") continue;
-    expect(GO_LINE.test(lineOf(sql, t.from)), `seed ${seed}: ${JSON.stringify(sql)} leaves code out at ${t.from}`).toBe(true);
+    expect(isGoLine(lineOf(sql, t.from)), `seed ${seed}: ${JSON.stringify(sql)} leaves code out at ${t.from}`).toBe(true);
   }
 }
 
@@ -625,9 +690,10 @@ test("property: T-SQL splitting loses no byte, never throws, and splitting a par
     const stmts = splitStatements(sql, "sqlServer");
     checkParts(sql, stmts, seed);
     for (const s of stmts) {
-      // A statement that starts with GO after a `;` on the same line is no GO line in the
-      // script, and would be one alone: the only part that does not split into itself.
-      if (/^go(?![\w@#$])/i.test(s.text)) continue;
+      // A `;` on a line that would be a GO line without it (`select 1; GO`, `GO /* c */;`):
+      // no GO line in the script, one in the statement taken alone. The only parts that do
+      // not split into themselves; the server refuses their GO.
+      if (splitBatches(s.text).batches.length !== 1 || splitBatches(s.text).batches[0].text !== s.text) continue;
       expect(splitStatements(s.text, "sqlServer").map((x) => x.text), `seed ${seed}: ${JSON.stringify(sql)}`).toEqual([s.text]);
     }
     const { batches: b, error } = splitBatches(sql);
@@ -655,24 +721,42 @@ test("property: one megabyte of hostile T-SQL is read in linear time", () => {
   // Each shape feeds one loop of the lexer or of the splitters with its worst input.
   const shapes = [
     "[", "[]]", "'", "/*", "--\n", ";", "(", "\u00a0", "@", "1e", "0x", // lexer runs
-    "GO\n", "GO ", " GO", "GO 2 -- x\n", "x\nGO 1000\n", // GO lines: before, after, counts
+    "GO\n", "GO ", " GO", "GO 2 -- x\n", "GO /* c */ ", "GO /* c */\n", "x\nGO 1000\n", "GO 1 2\n", // GO lines: before, after, counts
     "BEGIN ", "CASE ", "END TRY ", "BEGIN /* c */ ", "END -- c\n", "ELSE x; ", "CREATE OR ALTER ", // blocks, look-ahead, glue
     "select [a]]b], N'it''s' from t -- c\n",
   ].map((piece) => fill(piece));
   shapes.push(fill("BEGIN ", MB / 2) + fill("END TRY ", MB / 2), fill("BEGIN TRY CASE ", MB / 2) + fill("END CATCH END TRY ", MB / 2));
-  /** Milliseconds one megabyte may take. A quadratic step would need minutes, not seconds. */
-  const BUDGET = 20_000;
-  const timed = (run: () => unknown) => {
-    const started = performance.now();
+  /**
+   * Loop steps per character of text. The scanner and the splitters count their own steps
+   * (`tsqlWork`): the count depends on the text alone, not on the machine. The worst shape
+   * takes 3 steps per character; a quadratic step would take hundreds of thousands.
+   */
+  const STEPS_PER_CHAR = 6;
+  const steps = (run: () => unknown) => {
+    tsqlWork.steps = 0;
     run();
-    return performance.now() - started;
+    return tsqlWork.steps / MB;
   };
+  let worst = 0;
   shapes.forEach((sql, i) => {
     expect(sql.length).toBe(MB);
-    expect(timed(() => splitStatements(sql, "sqlServer")), `splitStatements, shape ${i}`).toBeLessThan(BUDGET);
-    expect(timed(() => splitBatches(sql)), `splitBatches, shape ${i}`).toBeLessThan(BUDGET);
-    if (i % 4 === 0) expect(timed(() => applyAutoLimit(sql, "sqlServer", 100)), `applyAutoLimit, shape ${i}`).toBeLessThan(BUDGET);
+    const used = [steps(() => splitStatements(sql, "sqlServer")), steps(() => splitBatches(sql))];
+    for (const n of used) expect(n, `shape ${i}: ${JSON.stringify(sql.slice(0, 24))}`).toBeLessThan(STEPS_PER_CHAR);
+    worst = Math.max(worst, ...used);
   });
+  // The automatic TOP: one megabyte SELECT it rewrites, and texts it reads to the end to refuse.
+  const select = `select ${fill("a, (b), [c], 'd', /* e */ ", MB - 14)} from t`;
+  expect(steps(() => expect(applyAutoLimit(select, "sqlServer", 100)).toHaveLength(MB + 10))).toBeLessThan(STEPS_PER_CHAR);
+  for (const refused of [`select ${fill("(", MB - 7)}`, `select ${fill("a ", MB - 8)}£`, `select ${fill("a, ", MB - 16)} into #t`]) {
+    expect(steps(() => expect(applyAutoLimit(refused, "sqlServer", 100)).toBe(refused))).toBeLessThan(STEPS_PER_CHAR);
+  }
+  // The counter does count: the bound above is not met by counting nothing.
+  expect(worst).toBeGreaterThan(1);
+  // Twice the text, twice the steps (and not four times).
+  const half = steps(() => splitStatements(fill("BEGIN TRY CASE x; END /* c */ ", MB / 2), "sqlServer"));
+  const whole = steps(() => splitStatements(fill("BEGIN TRY CASE x; END /* c */ ", MB), "sqlServer"));
+  expect(whole / half).toBeGreaterThan(1.9);
+  expect(whole / half).toBeLessThan(2.1);
   // The hard cases give what they should, at that size too.
   expect(splitStatements(fill("["), "sqlServer")).toHaveLength(1);
   expect(splitStatements(fill("select 1;\n"), "sqlServer")).toHaveLength(Math.ceil(MB / 10));
