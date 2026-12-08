@@ -8,6 +8,7 @@ import { usePendingChanges } from "./pendingChanges";
 import { useQueryRuns } from "./queryRuns";
 import { useChrome } from "./chrome";
 import {
+  STRUCTURE_EDITING,
   type Workspace,
   canNavigate,
   canOpenQueryTab,
@@ -38,18 +39,7 @@ const cfg = (over: Partial<ConnectionConfig> = {}): ConnectionConfig => ({
   ...over,
 });
 
-const PG_CAPS: Capabilities = {
-  sqlEditor: true,
-  gridEditing: true,
-  routines: true,
-  ddl: true,
-  foreignKeys: true,
-  documents: false,
-  databaseSwitch: true,
-  throughput: true,
-  keyValue: false,
-  boards: false,
-};
+const PG_CAPS: Capabilities = { ...sqlCapabilities("postgres") };
 
 /** The backend's WorkspaceInfo; capabilities follow the dialect unless given. */
 const info = (over: Partial<WorkspaceInfo> = {}): WorkspaceInfo => ({
@@ -552,6 +542,7 @@ test("before its first connect a workspace has the SQL capabilities of its diale
     ...PG_CAPS,
     databaseSwitch: false,
     throughput: false,
+    structureEditing: STRUCTURE_EDITING.sqlite,
   });
 });
 
@@ -809,6 +800,7 @@ test("toggleSidebar flips the app-level sidebar flag", () => {
 test("before its first connect a document workspace has the document capabilities", () => {
   restore();
   expect(capabilitiesOf({ ...ws(), dialect: null })).toEqual({
+    keyValue: false,
     sqlEditor: false,
     gridEditing: false,
     routines: false,
@@ -817,7 +809,7 @@ test("before its first connect a document workspace has the document capabilitie
     documents: true,
     databaseSwitch: false,
     throughput: false,
-    keyValue: false,
+    structureEditing: false,
     boards: false,
   });
 });
@@ -825,20 +817,15 @@ test("before its first connect a document workspace has the document capabilitie
 test("capabilities_of_uses_kind_before_connect: Redis is key-value, MongoDB stays documents", () => {
   restore({ dialect: null, kind: "redis" });
   expect(ws().capabilities).toBeUndefined();
-  // Mirror of `driver::capabilities(Redis)` (`capabilities_per_kind` in Rust).
-  expect(capabilitiesOf(ws())).toEqual({
-    sqlEditor: false,
-    gridEditing: false,
-    routines: false,
-    ddl: false,
-    foreignKeys: false,
-    documents: false,
-    databaseSwitch: false,
-    throughput: true,
-    keyValue: true,
-    boards: false,
-  });
   expect(capabilitiesOf(ws())).toBe(keyValueCapabilities);
+  // Mirror of `driver::capabilities(Redis)` (`capabilities_per_kind` in Rust): keys and a
+  // console (its own stream is counted), nothing of the SQL or document families.
+  const kv = keyValueCapabilities;
+  expect([kv.keyValue, kv.throughput]).toEqual([true, true]);
+  expect([kv.sqlEditor, kv.gridEditing, kv.routines, kv.ddl, kv.foreignKeys]).toEqual([false, false, false, false, false]);
+  expect([kv.documents, kv.databaseSwitch, kv.structureEditing, kv.boards]).toEqual([false, false, false, false]);
+  expect(sqlCapabilities("postgres").keyValue).toBe(false);
+  expect(documentCapabilities.keyValue).toBe(false);
   // MongoDB, and a workspace without a dialect saved before `kind` existed: documents.
   expect(capabilitiesOf({ ...ws(), kind: "mongoDb" })).toBe(documentCapabilities);
   expect(capabilitiesOf({ ...ws(), kind: undefined })).toBe(documentCapabilities);
@@ -1015,6 +1002,36 @@ test("closing a table tab forgets its Data / Structure view", async () => {
   expect(useChrome.getState().tableViews[t]).toBeUndefined();
 });
 
+test("chrome_maps_pruned (#153): closing a tab or a workspace drops its toolbar requests", async () => {
+  useChrome.setState({ reloads: {}, previews: {}, runRequests: {}, editorInserts: {}, tableViews: {} });
+  const id = await open();
+  const s = useWorkspaces.getState();
+  s.openTableTab(id, users);
+  s.openTableTab(id, { schema: "public", name: "orders" });
+  s.openQueryTab(id);
+  const [table, other, query] = ids();
+  const chrome = useChrome.getState();
+  chrome.requestReload(id);
+  chrome.requestReload(table);
+  chrome.requestPreview(table);
+  chrome.setTableView(table, "index");
+  chrome.requestReload(other);
+  chrome.requestRun(query);
+  chrome.requestInsert(query, "select 1");
+
+  s.closeTab(id, table);
+  s.closeTab(id, query);
+  const left = useChrome.getState();
+  expect(left.reloads).toEqual({ [id]: 1, [other]: 1 });
+  expect(left.previews).toEqual({});
+  expect(left.tableViews).toEqual({});
+  expect(left.runRequests).toEqual({});
+  expect(left.editorInserts).toEqual({});
+
+  await s.closeWorkspace(id);
+  expect(useChrome.getState().reloads).toEqual({});
+});
+
 test("capability mirrors: throughput for PostgreSQL and MySQL, not SQLite or documents (#112)", () => {
   // Mirror of `driver::capabilities` (`capabilities_per_kind` in Rust).
   expect(sqlCapabilities("postgres").throughput).toBe(true);
@@ -1024,6 +1041,16 @@ test("capability mirrors: throughput for PostgreSQL and MySQL, not SQLite or doc
   expect(keyValueCapabilities.throughput).toBe(true);
   // A restored workspace (no capabilities yet) follows its dialect.
   expect(capabilitiesOf({ dialect: "sqlite", capabilities: undefined }).throughput).toBe(false);
+});
+
+test("capability mirrors: structure editing follows STRUCTURE_EDITING, never on documents", () => {
+  // Mirror of `driver::structure_editing_ready` (`capabilities_per_kind` in Rust).
+  for (const d of ["postgres", "mySql", "sqlite"] as const) {
+    expect(sqlCapabilities(d).structureEditing).toBe(STRUCTURE_EDITING[d]);
+    expect(capabilitiesOf({ dialect: d, capabilities: undefined }).structureEditing).toBe(STRUCTURE_EDITING[d]);
+  }
+  expect(Object.keys(STRUCTURE_EDITING).sort()).toEqual(["mySql", "postgres", "sqlite"]);
+  expect(documentCapabilities.structureEditing).toBe(false);
 });
 
 test("capability mirrors: metrics boards stay off on every engine until they ship", () => {

@@ -326,9 +326,25 @@ const opening = new Map<string, Promise<void>>();
 /** Workspaces with a database switch in flight. */
 const switching = new Set<string>();
 
+/**
+ * Structure editing per dialect (mirror of `driver::structure_editing_ready`): each entry
+ * turns on with the task that ships its driver (plan 2026-12-08 structure editing: Task 8
+ * PostgreSQL, Task 9 MySQL and MariaDB, Task 10 SQLite). One entry per line, kept apart by
+ * the comment lines, so those tasks merge without conflicts.
+ */
+export const STRUCTURE_EDITING: Record<Dialect, boolean> = {
+  // Task 8
+  postgres: false,
+  // Task 9
+  mySql: false,
+  // Task 10
+  sqlite: false,
+};
+
 /** The capabilities of a SQL connection of `dialect` (mirror of `driver::capabilities`). */
 export function sqlCapabilities(dialect: Dialect): Capabilities {
   return {
+    keyValue: false,
     sqlEditor: true,
     gridEditing: true,
     routines: true,
@@ -338,13 +354,14 @@ export function sqlCapabilities(dialect: Dialect): Capabilities {
     databaseSwitch: dialect === "postgres",
     // A SQLite file has no network traffic.
     throughput: dialect !== "sqlite",
-    keyValue: false,
+    structureEditing: STRUCTURE_EDITING[dialect],
     boards: false,
   };
 }
 
 /** The capabilities of a document connection (mirror of `driver::capabilities(MongoDb)`). */
 export const documentCapabilities: Capabilities = {
+  keyValue: false,
   sqlEditor: false,
   gridEditing: false,
   routines: false,
@@ -353,12 +370,13 @@ export const documentCapabilities: Capabilities = {
   documents: true,
   databaseSwitch: false,
   throughput: false,
-  keyValue: false,
+  structureEditing: false,
   boards: false,
 };
 
 /** The capabilities of a key-value connection (mirror of `driver::capabilities(Redis)`). */
 export const keyValueCapabilities: Capabilities = {
+  keyValue: true,
   sqlEditor: false,
   gridEditing: false,
   routines: false,
@@ -367,7 +385,7 @@ export const keyValueCapabilities: Capabilities = {
   documents: false,
   databaseSwitch: false,
   throughput: true,
-  keyValue: true,
+  structureEditing: false,
   boards: false,
 };
 
@@ -723,7 +741,7 @@ function placeTable(
 /** Forgets the view state of a preview tab that another table replaced. */
 function forgetReplaced(tabId: string) {
   useGridViews.getState().dropView(tabId);
-  useChrome.getState().dropTableView(tabId);
+  useChrome.getState().forget(tabId);
 }
 
 /** The highest `n` of the query tabs titled `strings.workspace.queryTitle(n)`. */
@@ -784,9 +802,10 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
     const closing = get().workspaces.find((w) => w.id === id);
     const pendingFocus = get().focusTabId;
     if (pendingFocus && closing?.tabs.some((t) => t.id === pendingFocus)) set({ focusTabId: null });
+    useChrome.getState().forget(id);
     for (const t of closing?.tabs ?? []) {
       useGridViews.getState().dropView(t.id);
-      useChrome.getState().dropTableView(t.id);
+      useChrome.getState().forget(t.id);
       useQueryRuns.getState().drop(t.id);
       usePendingChanges.getState().drop(t.id);
     }
@@ -816,7 +835,7 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
     useGridViews.getState().dropView(tabId);
     useQueryRuns.getState().drop(tabId);
     usePendingChanges.getState().drop(tabId);
-    useChrome.getState().dropTableView(tabId);
+    useChrome.getState().forget(tabId);
     update(wsId, (w) => withoutTab(w, tabId));
   };
 

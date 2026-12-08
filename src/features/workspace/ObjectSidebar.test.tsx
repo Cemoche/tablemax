@@ -7,7 +7,7 @@ import type { Capabilities } from "../../lib/types";
 import { useChrome } from "../../stores/chrome";
 import { useSettings } from "../../stores/settings";
 import { useSidebar } from "../../stores/sidebar";
-import { type Workspace, useWorkspaces } from "../../stores/workspaces";
+import { type Workspace, documentCapabilities, useWorkspaces } from "../../stores/workspaces";
 import { FUNCTIONS_GRACE_MS, ObjectSidebar } from "./ObjectSidebar";
 
 vi.mock("../../lib/ipc");
@@ -278,18 +278,7 @@ test("switching database reloads objects and routines even when the schema stays
 });
 
 /** A connection without SQL (e.g. a document database). */
-const NO_SQL: Capabilities = {
-  sqlEditor: false,
-  gridEditing: false,
-  routines: false,
-  ddl: false,
-  foreignKeys: false,
-  documents: true,
-  databaseSwitch: false,
-  throughput: false,
-  keyValue: false,
-  boards: false,
-};
+const NO_SQL: Capabilities = { ...documentCapabilities };
 
 test("without the capabilities: no routines, no CREATE and no SELECT script", async () => {
   render(<ObjectSidebar workspace={{ ...workspace, dialect: null, capabilities: NO_SQL }} />);

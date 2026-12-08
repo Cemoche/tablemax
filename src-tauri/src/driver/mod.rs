@@ -1,4 +1,5 @@
 pub mod catalog;
+pub mod ddl;
 pub mod dml;
 pub mod keyvalue;
 pub mod meta;
@@ -306,6 +307,8 @@ impl AnySession {
 #[derive(Serialize, Clone, Copy, PartialEq, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct Capabilities {
+    /// Keys and a command console instead of tables and SQL (Redis).
+    pub key_value: bool,
     pub sql_editor: bool,
     pub grid_editing: bool,
     pub routines: bool,
@@ -317,15 +320,36 @@ pub struct Capabilities {
     /// The bytes the workspace moves over the network are counted (`workspace_throughput`):
     /// PostgreSQL, MySQL, MariaDB and Redis, direct or through SSH.
     pub throughput: bool,
-    /// Keys and a command console instead of tables and SQL (Redis).
-    pub key_value: bool,
+    /// Tables can be altered from the Structure and Index views, truncated and dropped
+    /// (`driver::ddl`): `structure_editing_ready` of the driver.
+    pub structure_editing: bool,
     /// Metrics boards (`boards.rs`): off on every engine until the feature ships. The
     /// backend does not read it; it refuses boards by dialect.
     pub boards: bool,
 }
 
+/// Structure editing is offered once the task that ships it for a driver turns its arm on
+/// (plan `2026-12-08-tablemax-structure-editing-01.md`: Task 8 PostgreSQL, Task 9 MySQL and
+/// MariaDB, Task 10 SQLite); never on MongoDB. One arm per line, kept apart by the comment
+/// lines, so those tasks merge without conflicts. Mirror: `STRUCTURE_EDITING` in
+/// `src/stores/workspaces.ts`.
+pub fn structure_editing_ready(kind: DriverKind) -> bool {
+    match kind {
+        // Task 8
+        DriverKind::Postgres => false,
+        // Task 9
+        DriverKind::MySql => false,
+        DriverKind::MariaDb => false,
+        // Task 10
+        DriverKind::Sqlite => false,
+        // MongoDB (read-only documents) and any driver added later: off until its own task.
+        _ => false,
+    }
+}
+
 pub fn capabilities(kind: DriverKind) -> Capabilities {
     let sql = Capabilities {
+        key_value: false,
         sql_editor: true,
         grid_editing: true,
         routines: true,
@@ -334,7 +358,7 @@ pub fn capabilities(kind: DriverKind) -> Capabilities {
         documents: false,
         database_switch: false,
         throughput: true,
-        key_value: false,
+        structure_editing: structure_editing_ready(kind),
         boards: false,
     };
     match kind {
@@ -349,6 +373,7 @@ pub fn capabilities(kind: DriverKind) -> Capabilities {
             ..sql
         },
         DriverKind::MongoDb => Capabilities {
+            key_value: false,
             sql_editor: false,
             grid_editing: false,
             routines: false,
@@ -358,10 +383,11 @@ pub fn capabilities(kind: DriverKind) -> Capabilities {
             database_switch: false,
             // Not counted: the driver opens its own connections (several hosts, SRV).
             throughput: false,
-            key_value: false,
+            structure_editing: false,
             boards: false,
         },
         DriverKind::Redis => Capabilities {
+            key_value: true,
             sql_editor: false,
             grid_editing: false,
             routines: false,
@@ -370,7 +396,7 @@ pub fn capabilities(kind: DriverKind) -> Capabilities {
             documents: false,
             database_switch: false,
             throughput: true,
-            key_value: true,
+            structure_editing: false,
             boards: false,
         },
     }
@@ -426,6 +452,7 @@ mod tests {
     #[test]
     fn capabilities_per_kind() {
         let sql_but_switch = Capabilities {
+            key_value: false,
             sql_editor: true,
             grid_editing: true,
             routines: true,
@@ -434,28 +461,38 @@ mod tests {
             documents: false,
             database_switch: false,
             throughput: true,
-            key_value: false,
+            structure_editing: false,
             boards: false,
         };
         assert_eq!(
             capabilities(DriverKind::Postgres),
             Capabilities {
                 database_switch: true,
+                structure_editing: structure_editing_ready(DriverKind::Postgres),
                 ..sql_but_switch
             }
         );
         for kind in [DriverKind::MySql, DriverKind::MariaDb] {
-            assert_eq!(capabilities(kind), sql_but_switch, "{kind:?}");
+            assert_eq!(
+                capabilities(kind),
+                Capabilities {
+                    structure_editing: structure_editing_ready(kind),
+                    ..sql_but_switch
+                },
+                "{kind:?}"
+            );
         }
         // A file has no network traffic to count (#112).
         assert_eq!(
             capabilities(DriverKind::Sqlite),
             Capabilities {
                 throughput: false,
+                structure_editing: structure_editing_ready(DriverKind::Sqlite),
                 ..sql_but_switch
             }
         );
         let only_documents = Capabilities {
+            key_value: false,
             sql_editor: false,
             grid_editing: false,
             routines: false,
@@ -464,12 +501,14 @@ mod tests {
             documents: true,
             database_switch: false,
             throughput: false,
-            key_value: false,
+            structure_editing: false,
             boards: false,
         };
         assert_eq!(capabilities(DriverKind::MongoDb), only_documents);
+        assert!(!structure_editing_ready(DriverKind::MongoDb));
         // Redis: keys and a console; its own stream is counted (#112).
         let only_keys = Capabilities {
+            key_value: true,
             sql_editor: false,
             grid_editing: false,
             routines: false,
@@ -478,10 +517,11 @@ mod tests {
             documents: false,
             database_switch: false,
             throughput: true,
-            key_value: true,
+            structure_editing: false,
             boards: false,
         };
         assert_eq!(capabilities(DriverKind::Redis), only_keys);
+        assert!(!structure_editing_ready(DriverKind::Redis));
         assert_eq!(DriverKind::Redis.dialect(), None);
         assert_eq!(
             serde_json::to_value(DriverKind::Redis).unwrap(),
@@ -491,14 +531,31 @@ mod tests {
         assert_eq!(
             wire,
             serde_json::json!({
+                "keyValue": false,
                 "sqlEditor": true, "gridEditing": true, "routines": true, "ddl": true,
                 "foreignKeys": true, "documents": false, "databaseSwitch": true,
-                "throughput": true, "keyValue": false, "boards": false
+                "throughput": true, "boards": false,
+                "structureEditing": structure_editing_ready(DriverKind::Postgres)
             })
         );
         let wire = serde_json::to_value(capabilities(DriverKind::Redis)).unwrap();
         assert_eq!(wire["keyValue"], true);
         assert_eq!(wire["sqlEditor"], false);
+    }
+
+    /// Structure editing stays off until the task that ships a driver turns it on.
+    /// Each of Tasks 8 to 10 removes only its own assertion line(s), never the comment
+    /// lines, so their branches merge without conflicts.
+    #[test]
+    fn structure_editing_not_ready_yet() {
+        // Task 8
+        assert!(!structure_editing_ready(DriverKind::Postgres));
+        // Task 9
+        assert!(!structure_editing_ready(DriverKind::MySql));
+        assert!(!structure_editing_ready(DriverKind::MariaDb));
+        // Task 10
+        assert!(!structure_editing_ready(DriverKind::Sqlite));
+        // End of the per-driver lines.
     }
 
     /// A document session with no data: enough to exercise `AnySession` before the

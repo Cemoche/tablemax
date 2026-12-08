@@ -43,6 +43,7 @@ import type {
   SavedQuery,
 } from "./types";
 import type { ResizeDirection } from "./types";
+import type { AlterOp, StructureOutcome, StructurePreview, TableAction } from "./types";
 
 export const connectionsList = () => invoke<ConnectionConfig[]>("connections_list");
 
@@ -171,6 +172,45 @@ export const changesApply = (
 /** Cancels the workspace's commit in flight (no-op when none): it rejects with cancelled. */
 export const changesCancel = (workspaceId: string) =>
   invoke<void>("changes_cancel", { workspaceId });
+
+// ---- Structure editing (commands of plan 2026-12-08: structure_* in Task 7, table_action_*
+// in Task 11). Only called when the workspace's capabilities have `structureEditing`.
+
+/**
+ * The exact SQL a structure commit of `ops` would run, planned on the structure read from
+ * the database now; never executed. Rejects with invalid "change <i>: <reason>" (index in
+ * `ops`), or invalid for the whole list ("nothing to change", a view).
+ */
+export const structurePreview = (workspaceId: string, object: ObjectRef, ops: AlterOp[]) =>
+  invoke<StructurePreview>("structure_preview", { workspaceId, object, ops });
+
+/**
+ * Plans `ops` again on the structure read now and runs them on the browse connection (all
+ * or nothing on PostgreSQL and SQLite; one statement on MySQL / MariaDB). Rejects like
+ * `structurePreview`, with confirmationRequired on a protected connection when not
+ * `confirmed` (before anything is read), cancelled (`changesCancel`), or connectionLost
+ * (outcome unknown).
+ */
+export const structureApply = (
+  workspaceId: string,
+  object: ObjectRef,
+  ops: AlterOp[],
+  confirmed = false,
+) => invoke<StructureOutcome>("structure_apply", { workspaceId, object, ops, confirmed });
+
+/** The exact SQL that truncating or dropping the table would run; never executed. */
+export const tableActionPreview = (workspaceId: string, object: ObjectRef, action: TableAction) =>
+  invoke<StructurePreview>("table_action_preview", { workspaceId, object, action });
+
+/** Truncates or drops the table; rejects like `structureApply`. */
+export const tableActionApply = (
+  workspaceId: string,
+  object: ObjectRef,
+  action: TableAction,
+  confirmed = false,
+) => invoke<StructureOutcome>("table_action_apply", { workspaceId, object, action, confirmed });
+
+// ---- end of structure editing
 
 /** The whole value of a cell (text/JSON never cut); notFound when the row is gone. */
 export const cellValue = (workspaceId: string, object: ObjectRef, key: RowKey, column: string) =>
