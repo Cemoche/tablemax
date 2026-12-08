@@ -14,6 +14,17 @@ export const LIMIT_MAX = SETTINGS_BOUNDS.pageSize.max;
 
 const nf = new Intl.NumberFormat("en-US");
 
+/**
+ * The page to load next while looking for the last page with rows: page `lo` has rows (or
+ * is page 0), page `hi` loaded empty. `guess` (from a count, exact or estimated) is tried
+ * first when it falls below `hi`; else the gap is halved, so a search takes a few requests.
+ */
+export function pastEndProbe(lo: number, hi: number, guess: number | null): number {
+  if (hi - lo <= 1) return lo;
+  if (guess !== null && guess < hi) return Math.max(lo, guess);
+  return Math.floor((lo + hi) / 2);
+}
+
 /** With filters an estimate is the capped count (at least that many rows): "<threshold>+" (the exact count threshold setting). */
 export function formatRowCount(c: RowCount | null, filtered = false): string {
   if (!c) return strings.grid.countUnknown;
@@ -62,6 +73,18 @@ export function usePagedTable(
   const sortDir = sort?.[1] ?? null;
   // Effects depend on the filters' content (and how they are joined), not on the array's identity.
   const filterKey = JSON.stringify([filters, combine]);
+  /** The rows a page number refers to (all but the number; a reload starts afresh). */
+  const viewKey = JSON.stringify([workspaceId, object.schema, object.name, sort, filterKey, pageSize, startOffset, tick]);
+  /**
+   * A page past the end (its rows deleted, here or elsewhere) loaded empty: the last page
+   * with rows is looked for between `lo` (has rows, or is page 0) and `hi` (empty). The
+   * pages probed meanwhile are not shown, and do not unlock a tab waiting for its reload.
+   */
+  const search = useRef<{ key: string; lo: number; hi: number } | null>(null);
+  /** The last page shown with rows: Next from it to an empty page comes straight back. */
+  const lastShown = useRef<{ key: string; page: number } | null>(null);
+  /** A page known to be empty after the one shown: Next stops there (an estimate cannot tell). */
+  const [emptyAfter, setEmptyAfter] = useState<{ key: string; page: number } | null>(null);
 
   useEffect(() => {
     const mine = ++seq.current;
@@ -81,17 +104,36 @@ export function usePagedTable(
       })
       .then((r) => {
         if (mine !== seq.current) return;
-        pending.pageSettled(tabId, epoch, true);
-        // A page past the end (its rows deleted, here or elsewhere) loads the last page with
-        // rows instead: the one an exact count gives, else one page back. Not while changes
-        // are pending (they belong to this page).
-        const v = useGridViews.getState().getView(tabId);
-        if (r.rows.length === 0 && v.page > 0 && usePendingChanges.getState().count(tabId) === 0) {
-          const c = lastCount.current;
-          const last = c?.t === "exact" ? Math.ceil((c.v - (v.startOffset ?? 0)) / pageSize) - 1 : v.page - 1;
-          useGridViews.getState().setView(tabId, { page: Math.max(0, Math.min(v.page - 1, last)) });
-          return;
+        const views = useGridViews.getState();
+        const v = views.getView(tabId);
+        const at = (v.startOffset ?? 0) + v.page * pageSize === offset ? v.page : null;
+        const probing = search.current?.key === viewKey ? search.current : null;
+        // Past the end: probe for the last page with rows instead of showing this one. Not
+        // while changes are pending (they belong to the rows shown).
+        if (at !== null && at > 0 && usePendingChanges.getState().count(tabId) === 0) {
+          let next: number | null = null;
+          if (r.rows.length === 0) {
+            const shown = lastShown.current?.key === viewKey ? lastShown.current.page : null;
+            const from = probing?.lo ?? shown;
+            const lo = from !== null && from < at ? from : 0;
+            // The count guides the first step only (it may predate a commit).
+            const c = probing ? null : lastCount.current;
+            search.current = { key: viewKey, lo, hi: at };
+            next = pastEndProbe(lo, at, c ? Math.ceil((c.v - startOffset) / pageSize) - 1 : null);
+          } else if (probing && r.rows.length === pageSize && probing.hi - at > 1) {
+            // A full page below the empty one: the last page is further on.
+            search.current = { key: viewKey, lo: at, hi: probing.hi };
+            next = pastEndProbe(at, probing.hi, null);
+          }
+          if (next !== null) {
+            views.setView(tabId, { page: next });
+            return;
+          }
         }
+        search.current = null;
+        if (probing) setEmptyAfter({ key: viewKey, page: probing.hi });
+        if (at !== null && r.rows.length > 0) lastShown.current = { key: viewKey, page: at };
+        pending.pageSettled(tabId, epoch, true);
         setResult(r);
         setError(null);
         setElapsedMs(Math.round(performance.now() - started));
@@ -99,6 +141,7 @@ export function usePagedTable(
       })
       .catch((e) => {
         if (mine !== seq.current) return;
+        search.current = null;
         pending.pageSettled(tabId, epoch, false);
         setError(toAppError(e));
         setLoading(false);
@@ -136,7 +179,10 @@ export function usePagedTable(
   const pageCount = rowCount ? Math.max(1, Math.ceil((rowCount.v - startOffset) / pageSize)) : page + 1;
   // An estimate (or a capped filtered count) may be off either way: only a full page
   // offers the next one.
-  const hasNext = !rowCount || rowCount.t === "estimate" ? fullPage : offset + pageSize < rowCount.v;
+  // A page found empty after this one (a search past the end) stops Next there.
+  const endKnown = emptyAfter?.key === viewKey && page + 1 >= emptyAfter.page;
+  const hasNext =
+    !endKnown && (!rowCount || rowCount.t === "estimate" ? fullPage : offset + pageSize < rowCount.v);
   useEffect(() => {
     lastCount.current = rowCount;
   }, [rowCount]);
