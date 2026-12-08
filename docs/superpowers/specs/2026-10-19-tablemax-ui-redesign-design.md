@@ -738,6 +738,16 @@ conflit avec un raccourci courant du bureau GNOME (Ctrl+Alt+flèches) est évit�
 > demande d'abord, comme son raccourci (même dialogue « Discard pending changes? », rien ne
 > l'annule) ; seul le bouton de la barre agit tout de suite.
 
+> Amendement 2026-12-08 (#40) : un lot d'un onglet SQL où un `CREATE`, `ALTER`, `DROP` ou
+> `RENAME` a réussi recharge la barre latérale et le catalogue de complétion à sa fin (comme
+> Refresh), même si l'onglet n'est plus affiché. Un clic (ou Espace) sur une fonction la
+> sélectionne seulement ; Entrée, le double clic, Maj+F10 et la touche Menu ouvrent son menu.
+> Un menu ouvert se ferme quand les listes se rechargent ou que le schéma ou la base change. La
+> liste des bases (`Ctrl+K`) montre toujours la base courante, même absente de la liste du
+> serveur. Un changement de base pose base, schémas et schéma d'un coup ; un échec des schémas
+> après un changement réussi s'affiche en bandeau du workspace ; un second changement pendant
+> qu'un autre tourne est refusé avec un message.
+
 ### 5.5 Précisions (relecture du 2026-10-19)
 - **Palettes** : l'action existante `palette.all` (aujourd'hui Ctrl+K) devient Open Anything et
   passe à **Ctrl+P** (garde son identifiant, donc les réassignations des utilisateurs) : objets
