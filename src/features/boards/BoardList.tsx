@@ -10,7 +10,7 @@ import type { Board, BoardSummary } from "../../lib/types";
 import { ConfirmDialog } from "../workspace/ConfirmDialog";
 import { BOARD_VERSION, MAX_NAME_CHARS } from "./limits";
 import { inUnfocusedPane } from "../workspace/focusActiveTab";
-import { MAX_BOARDS_LISTED, loadBoard, readBoard, readSummaries } from "./useBoardDocument";
+import { MAX_BOARDS_LISTED, listedRows, loadBoard, readBoard, readSummaries, summaryOf } from "./useBoardDocument";
 
 const S = strings.boards;
 const iconButton =
@@ -59,7 +59,6 @@ interface Props {
  */
 export function BoardList({ connectionId, selectedId, onSelect, onBoards, reloadKey }: Props) {
   const [boards, setBoards] = useState<BoardSummary[] | null>(null);
-  const [cut, setCut] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   /** The last change, announced (`role="status"`), and the last failure (`role="alert"`). */
   const [said, setSaid] = useState("");
@@ -73,6 +72,8 @@ export function BoardList({ connectionId, selectedId, onSelect, onBoards, reload
   const busyRef = useRef(false);
   const listRef = useRef<HTMLUListElement>(null);
   const requests = useRef(0);
+  /** The read asked last: one that it overtook hands back its list instead of its own. */
+  const latest = useRef<Promise<BoardSummary[] | null> | null>(null);
   /** The option to focus once it is rendered (after a rename or a delete from the keyboard). */
   const focusNext = useRef<string | null>(null);
   /** False once unmounted: a change that ends later tells the tab nothing. */
@@ -89,31 +90,39 @@ export function BoardList({ connectionId, selectedId, onSelect, onBoards, reload
     if (alive.current) callbacks.current.onSelect(board);
   };
 
-  /** Reads the list; a read that is not the last one asked changes nothing. */
-  const load = useCallback(async (): Promise<BoardSummary[] | null> => {
+  /**
+   * Reads the list: its boards, or null when it could not be read (the list then says why).
+   * A read overtaken by a newer one changes nothing itself and answers with the newer read's
+   * list: being overtaken is not a failure (null only once the list is unmounted).
+   */
+  const load = useCallback((): Promise<BoardSummary[] | null> => {
     const request = ++requests.current;
-    try {
-      const read = readSummaries(await ipc.boardsList(connectionId));
-      if (request !== requests.current) return null;
-      setBoards(read.boards);
-      setCut(read.cut);
-      setLoadError(null);
-      callbacks.current.onBoards?.(read.boards);
-      return read.boards;
-    } catch (e) {
-      if (request !== requests.current) return null;
-      setBoards(null);
-      setCut(false);
-      setLoadError(toAppError(e).message);
-      callbacks.current.onBoards?.(null);
-      return null;
-    }
+    const read = (async (): Promise<BoardSummary[] | null> => {
+      try {
+        const list = readSummaries(await ipc.boardsList(connectionId));
+        if (request !== requests.current) return latest.current;
+        setBoards(list);
+        setLoadError(null);
+        callbacks.current.onBoards?.(list);
+        return list;
+      } catch (e) {
+        if (request !== requests.current) return latest.current;
+        setBoards(null);
+        setLoadError(toAppError(e).message);
+        callbacks.current.onBoards?.(null);
+        return null;
+      }
+    })();
+    latest.current = read;
+    return read;
   }, [connectionId]);
 
   useEffect(() => {
     void load();
     return () => {
+      // Overtaken by the read of the next run of this effect, if any (none: unmounted).
       requests.current++;
+      latest.current = null;
     };
   }, [load, reloadKey]);
 
@@ -155,10 +164,11 @@ export function BoardList({ connectionId, selectedId, onSelect, onBoards, reload
     const outcome = await ipc.boardSave(board);
     const id = outcome?.v?.id;
     const saved = typeof id === "string" ? readBoard(outcome.v, connectionId, id) : "unreadable";
-    // The list first: the tab only shows a board its list holds.
+    if (typeof saved === "string") throw { kind: "invalid", message: S.unreadable };
+    // The list first: the tab only shows a board its list holds. The board is there whatever
+    // the read gives (a list that could not be read says so itself).
     const list = await load();
-    const made = typeof saved === "string" ? undefined : list?.find((b) => b.id === saved.id);
-    if (!made) throw { kind: "invalid", message: S.unreadable };
+    const made = list?.find((b) => b.id === saved.id) ?? summaryOf(saved);
     setSaid(done(shownName(made)));
     setStop(made.id);
     select(made);
@@ -187,8 +197,10 @@ export function BoardList({ connectionId, selectedId, onSelect, onBoards, reload
     run(async () => {
       const board = await loadBoard(connectionId, target.id);
       const outcome = await ipc.boardSave({ ...board, name });
+      const stored = readBoard(outcome?.v, connectionId, target.id);
       const list = await load();
-      const now = list?.find((b) => b.id === target.id);
+      // The board as the store has it now, even when the list could not be read again.
+      const now = list?.find((b) => b.id === target.id) ?? (typeof stored === "string" ? undefined : summaryOf(stored));
       // Saved elsewhere since it was read: the stored board stays as it is, and it is said.
       setSaid(outcome?.t === "changed" ? S.changedElsewhere : S.renamed(now ? shownName(now) : name));
       // The board shown is read again by its tab (its name, its `updatedAt`).
@@ -211,7 +223,8 @@ export function BoardList({ connectionId, selectedId, onSelect, onBoards, reload
       await load();
     });
 
-  const list = boards ?? [];
+  // Uniqueness and lookups are on every board; only the rows drawn are cut.
+  const { rows: list, cut } = listedRows(boards ?? [], selectedId);
   const selected = list.find((b) => b.id === selectedId) ?? null;
   const tabStop = list.find((b) => b.id === stop) ?? selected ?? list[0] ?? null;
   const options = () => [...(listRef.current?.querySelectorAll<HTMLElement>("[role='option']") ?? [])];
@@ -302,13 +315,13 @@ export function BoardList({ connectionId, selectedId, onSelect, onBoards, reload
         )}
         {boards !== null && list.length === 0 && <p className="px-1.5 py-1 text-text-2">{S.empty}</p>}
         {list.length > 0 && (
-          <ul ref={listRef} role="listbox" aria-label={S.listLabel}>
+          <ul ref={listRef} role="listbox" aria-label={S.listboxLabel}>
             {list.map((b) =>
               renaming === b.id ? (
                 <li key={b.id} role="presentation">
                   <RenameField
                     board={b}
-                    others={list.filter((x) => x.id !== b.id)}
+                    others={(boards ?? []).filter((x) => x.id !== b.id)}
                     onDone={(name, byKey) => {
                       setRenaming(null);
                       // Leaving the field by a press elsewhere lets the focus go there.
@@ -322,13 +335,14 @@ export function BoardList({ connectionId, selectedId, onSelect, onBoards, reload
                   key={b.id}
                   role="option"
                   data-board-id={b.id}
+                  aria-label={S.rowLabel(shownName(b), S.widgetCount(b.widgetCount))}
                   aria-selected={b.id === selectedId}
                   tabIndex={b.id === tabStop?.id ? 0 : -1}
                   onFocus={() => setStop(b.id)}
                   onClick={() => onSelect(b)}
                   onDoubleClick={() => !busyRef.current && setRenaming(b.id)}
                   onKeyDown={(e) => onOptionKeyDown(e, b)}
-                  className={`flex h-6 cursor-default items-center gap-2 rounded-md px-1.5 text-text outline-none focus-visible:focus-ring-inset ${
+                  className={`group flex h-6 cursor-default items-center gap-2 rounded-md px-1.5 text-text outline-none focus-visible:focus-ring-inset ${
                     b.id === selectedId ? "bg-sel" : "hover:bg-seg-sel"
                   }`}
                 >
@@ -336,7 +350,11 @@ export function BoardList({ connectionId, selectedId, onSelect, onBoards, reload
                   <span {...tipIfCut(shownName(b))} className="min-w-0 flex-1 truncate">
                     {shownName(b)}
                   </span>
-                  <span className="shrink-0 text-xs text-text-2">{S.widgetCount(b.widgetCount)}</span>
+                  {/* --text-2 reads 4.5:1 on the list's background only: on the selected and
+                      on the hovered row the count is in --text (tokens.test.ts). */}
+                  <span className={`shrink-0 text-xs ${b.id === selectedId ? "text-text" : "text-text-2 group-hover:text-text"}`}>
+                    {S.widgetCount(b.widgetCount)}
+                  </span>
                 </li>
               ),
             )}

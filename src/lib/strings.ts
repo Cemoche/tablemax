@@ -1325,6 +1325,8 @@ export const strings = {
     /** The tab's title until a board is shown. */
     tabTitle: "Metrics Board",
     listLabel: "Boards",
+    /** The listbox inside that section. */
+    listboxLabel: "Board list",
     newBoard: "New Board",
     rename: "Rename",
     duplicate: "Duplicate",
@@ -1338,6 +1340,8 @@ export const strings = {
     /** A stored board whose name is empty. */
     unnamed: "Untitled board",
     widgetCount: (n: number) => (n === 1 ? "1 widget" : `${n.toLocaleString("en-US")} widgets`),
+    /** A row of the list as it is read: its name, then its count ("Board 52, 0 widgets", never "Board 520 widgets"). */
+    rowLabel: (name: string, count: string) => `${name}, ${count}`,
     renameLabel: "Board name",
     nameEmpty: "Name the board.",
     nameTaken: (name: string) => `A board named "${name}" already exists.`,

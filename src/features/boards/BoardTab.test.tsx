@@ -15,6 +15,7 @@ import {
 } from "../../stores/workspaces";
 import { fakeBoardStore, testBoard, testWidget } from "../../test/boards";
 import { BoardTab } from "./BoardTab";
+import { MAX_BOARDS_LISTED } from "./useBoardDocument";
 
 vi.mock("../../lib/ipc");
 // Each step waits on several reads in a row: the default second is short on a busy machine.
@@ -136,6 +137,18 @@ test("a board of another connection is never read: the tab shows one of its own"
   expect(tab().boardId).toBe("b1");
   expect(notice()).toContain(S.missing);
   expectNothingRan();
+});
+
+test("a board the list does not draw (past its cut) is still the tab's board, not a missing one", async () => {
+  const many = Array.from({ length: MAX_BOARDS_LISTED + 20 }, (_, i) => testBoard(`b${i + 1}`, `Board ${i + 1}`));
+  fakeBoardStore(many);
+  const last = many[many.length - 1];
+  show(last.id);
+  expect(await heading()).toHaveTextContent(last.name);
+  expect(tab()).toMatchObject({ boardId: last.id, title: last.name });
+  expect(notice()).not.toContain(S.missing);
+  expect(gets()).toEqual([last.id]);
+  expect(option(last.name)).toHaveAttribute("aria-selected", "true");
 });
 
 test("no boards at all: an empty state with New Board, which makes and shows the first one", async () => {

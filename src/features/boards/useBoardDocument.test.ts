@@ -3,10 +3,11 @@ import { beforeEach, expect, test, vi } from "vitest";
 import * as ipc from "../../lib/ipc";
 import { strings } from "../../lib/strings";
 import type { Board, BoardSaveOutcome, Widget } from "../../lib/types";
-import { MAX_NAME_CHARS, MAX_WIDGETS } from "./limits";
+import { MAX_NAME_CHARS, MAX_SQL_BYTES, MAX_WIDGETS } from "./limits";
 import {
   MAX_BOARDS_LISTED,
   isBoardProblem,
+  listedRows,
   readBoard,
   readSummaries,
   refreshChoice,
@@ -234,8 +235,16 @@ test("readBoard takes nothing on trust from a stored board", () => {
   }
 });
 
-test("readSummaries cleans, sorts and bounds the list", () => {
-  const { boards, cut } = readSummaries([
+test("a stored query is measured in UTF-8 bytes, as the backend does", () => {
+  // Two bytes per character: under the limit in characters, over it in bytes.
+  const wide = "é".repeat(MAX_SQL_BYTES / 2 + 1);
+  const fits = "é".repeat(MAX_SQL_BYTES / 2);
+  const read = readBoard({ ...board(), widgets: [widget("w1", { sql: wide }), widget("w2", { sql: fits }), widget("w3", { sql: "x".repeat(MAX_SQL_BYTES + 1) })] }, "c1", "b1");
+  expect(typeof read === "string" ? read : read.widgets.map((w) => w.id)).toEqual(["w2"]);
+});
+
+test("readSummaries cleans and sorts the list; only the rows drawn are cut, never the board shown", () => {
+  const boards = readSummaries([
     { id: "b3", name: "board 10", widgetCount: 3, updatedAt: 3 },
     { id: "b1", name: "Board 2", widgetCount: -4, updatedAt: 1 },
     { id: "b2", name: 12, widgetCount: 1e12, updatedAt: -5 },
@@ -247,19 +256,26 @@ test("readSummaries cleans, sorts and bounds the list", () => {
     null,
     "b9",
   ]);
-  expect(cut).toBe(false);
   expect(boards).toEqual([
     { id: "b2", name: "", widgetCount: MAX_WIDGETS, updatedAt: 0 },
     { id: "b1", name: "Board 2", widgetCount: 0, updatedAt: 1 },
     { id: "b3", name: "board 10", widgetCount: 3, updatedAt: 3 },
     { id: "b4", name: "z".repeat(MAX_NAME_CHARS), widgetCount: 2, updatedAt: 0 },
   ]);
-  expect(readSummaries({ not: "a list" })).toEqual({ boards: [], cut: false });
-  expect(readSummaries(null)).toEqual({ boards: [], cut: false });
+  expect(readSummaries({ not: "a list" })).toEqual([]);
+  expect(readSummaries(null)).toEqual([]);
+  expect(listedRows(boards, "b3")).toEqual({ rows: boards, cut: false });
 
+  // Every board is kept (a board is looked up by id in the whole list)…
   const long = readSummaries(Array.from({ length: MAX_BOARDS_LISTED + 5 }, (_, i) => ({ id: `b${i}`, name: `Board ${i}`, widgetCount: 0, updatedAt: i })));
-  expect(long.boards).toHaveLength(MAX_BOARDS_LISTED);
-  expect(long.cut).toBe(true);
+  expect(long).toHaveLength(MAX_BOARDS_LISTED + 5);
+  // …the rows drawn are bounded, and the board shown is one of them wherever it sorts.
+  expect(listedRows(long, null)).toMatchObject({ cut: true, rows: { length: MAX_BOARDS_LISTED } });
+  expect(listedRows(long, "b3").rows).toHaveLength(MAX_BOARDS_LISTED);
+  const past = long[MAX_BOARDS_LISTED + 2];
+  const drawn = listedRows(long, past.id).rows;
+  expect(drawn).toHaveLength(MAX_BOARDS_LISTED + 1);
+  expect(drawn[MAX_BOARDS_LISTED]).toBe(past);
 });
 
 test("refreshChoice is one of the rates offered, or Off", () => {

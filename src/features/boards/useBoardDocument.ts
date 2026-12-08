@@ -25,7 +25,7 @@ import { refreshIntervalMs } from "./scheduler";
 export const MAX_ID_CHARS = 64;
 /** A label or value column name, in characters (mirror of `MAX_COLUMN_CHARS`, boards.rs). */
 const MAX_COLUMN_CHARS = 256;
-/** Boards listed per connection (interface only): a longer list is cut, and says so. */
+/** Rows the board list draws (interface only): a longer list is cut there, and says so. */
 export const MAX_BOARDS_LISTED = 500;
 
 const S = strings.boards;
@@ -87,11 +87,17 @@ function readOptions(v: unknown): WidgetOptions {
   };
 }
 
+/** The UTF-8 size of `text`, as the backend counts a query (not its UTF-16 length). */
+function utf8Bytes(text: string): number {
+  // A string longer than the limit in UTF-16 units is longer in bytes too: not encoded.
+  return text.length > MAX_SQL_BYTES ? text.length : new TextEncoder().encode(text).length;
+}
+
 /** A stored widget, or null when it has no usable id, kind or query (it is left out). */
 function readWidget(v: unknown): Widget | null {
   if (!isObj(v) || !isBoardId(v.id) || typeof v.sql !== "string") return null;
   const kind = WIDGET_KINDS.find((k) => k === v.kind);
-  if (!kind || v.sql.length > MAX_SQL_BYTES) return null;
+  if (!kind || utf8Bytes(v.sql) > MAX_SQL_BYTES) return null;
   return {
     id: v.id,
     title: boardName(v.title),
@@ -145,12 +151,20 @@ export function byName(a: BoardSummary, b: BoardSummary): number {
   );
 }
 
+/** A board as the list names it. */
+export const summaryOf = (board: Board): BoardSummary => ({
+  id: board.id,
+  name: board.name,
+  widgetCount: board.widgets.length,
+  updatedAt: board.updatedAt,
+});
+
 /**
- * What `boards_list` returned, as a list that can be shown: entries with a usable id (once
- * each), names cut, widget counts within `0…MAX_WIDGETS`, sorted by name, and
- * `MAX_BOARDS_LISTED` at most (`cut` says the list was longer).
+ * What `boards_list` returned, as a list that can be used: entries with a usable id (once
+ * each), names cut, widget counts within `0…MAX_WIDGETS`, sorted by name. All of them: a
+ * board is looked up by id in the whole list; only what is drawn is cut (`listedRows`).
  */
-export function readSummaries(raw: unknown): { boards: BoardSummary[]; cut: boolean } {
+export function readSummaries(raw: unknown): BoardSummary[] {
   const boards: BoardSummary[] = [];
   const seen = new Set<string>();
   for (const v of Array.isArray(raw) ? raw : []) {
@@ -163,8 +177,18 @@ export function readSummaries(raw: unknown): { boards: BoardSummary[]; cut: bool
       updatedAt: timestamp(v.updatedAt),
     });
   }
-  boards.sort(byName);
-  return { boards: boards.slice(0, MAX_BOARDS_LISTED), cut: boards.length > MAX_BOARDS_LISTED };
+  return boards.sort(byName);
+}
+
+/**
+ * The rows the list draws: the first `MAX_BOARDS_LISTED` boards, plus the board shown when
+ * it sorts past them (it is never missing from its own list). `cut`: there are more boards.
+ */
+export function listedRows(boards: readonly BoardSummary[], selectedId: string | null): { rows: BoardSummary[]; cut: boolean } {
+  const rows = boards.slice(0, MAX_BOARDS_LISTED);
+  const selected = boards.find((b) => b.id === selectedId);
+  if (selected && !rows.includes(selected)) rows.push(selected);
+  return { rows, cut: boards.length > MAX_BOARDS_LISTED };
 }
 
 /** The error of a board that cannot be shown (the backend has no error for it). */

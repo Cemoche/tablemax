@@ -9,6 +9,7 @@ import type { Board, BoardSummary } from "../../lib/types";
 import { fakeBoardStore, testBoard, testWidget } from "../../test/boards";
 import { BoardList } from "./BoardList";
 import { MAX_NAME_CHARS, MAX_WIDGETS } from "./limits";
+import { MAX_BOARDS_LISTED } from "./useBoardDocument";
 
 vi.mock("../../lib/ipc");
 // Each step waits on several reads in a row: the default second is short on a busy machine.
@@ -41,7 +42,7 @@ const THREE = (): Board[] => [
 const options = () => screen.getAllByRole("option");
 const names = () => options().map((o) => o.firstElementChild?.textContent);
 const option = (name: string) => screen.getByRole("option", { name: new RegExp(`^${name}`) });
-const ready = () => screen.findByRole("listbox", { name: S.listLabel });
+const ready = () => screen.findByRole("listbox", { name: S.listboxLabel });
 
 beforeEach(() => {
   vi.resetAllMocks();
@@ -58,6 +59,19 @@ test("lists_boards_by_name", async () => {
   expect(option("Board 2")).toHaveAttribute("aria-selected", "false");
   expect(within(option("Sales")).getByText(S.widgetCount(2))).toBeInTheDocument();
   expect(within(option("board 10")).getByText(S.widgetCount(1))).toBeInTheDocument();
+  // Read as two parts ("Board 2, 0 widgets"), not run together.
+  expect(option("Board 2")).toHaveAccessibleName(S.rowLabel("Board 2", S.widgetCount(0)));
+  // The section and its listbox have their own names.
+  expect(screen.getByRole("region", { name: S.listLabel })).toContainElement(screen.getByRole("listbox", { name: S.listboxLabel }));
+  expect(S.listboxLabel).not.toBe(S.listLabel);
+  // The count is in --text-2 on the list's background only: in --text on the selected row,
+  // and on a hovered one (4.5:1, tokens.test.ts).
+  const count = (name: string) => option(name).lastElementChild as HTMLElement;
+  expect(count("Sales")).toHaveClass("text-text");
+  expect(count("Sales")).not.toHaveClass("text-text-2");
+  expect(count("Board 2")).toHaveClass("text-text-2", "group-hover:text-text");
+  expect(option("Board 2")).toHaveClass("group", "hover:bg-seg-sel");
+  expect(option("Sales")).toHaveClass("bg-sel");
   // Listing reads no board and runs nothing.
   expect(ipc.boardGet).not.toHaveBeenCalled();
   expect(ipc.boardSessionOpen).not.toHaveBeenCalled();
@@ -417,4 +431,103 @@ test("the list is read again when its tab says the board shown was saved", async
   boards.set("b2", { ...(boards.get("b2") as Board), name: "Sales 2027" });
   rerender(<BoardList connectionId="c1" selectedId="b2" onSelect={vi.fn()} reloadKey={1} />);
   await waitFor(() => expect(names()).toEqual(["Board 2", "board 10", "Sales 2027"]));
+});
+
+/** The next `boards_list` answers when the test says so. */
+function holdNextList() {
+  const list = vi.mocked(ipc.boardsList).getMockImplementation() as typeof ipc.boardsList;
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => (release = resolve));
+  vi.mocked(ipc.boardsList).mockImplementationOnce(async (c) => {
+    await held;
+    return list(c);
+  });
+  return () => release();
+}
+
+test("New Board whose list read is overtaken by a newer read still shows the board: overtaken is not failed", async () => {
+  const user = userEvent.setup();
+  const onSelect = vi.fn();
+  fakeBoardStore(THREE());
+  const view = (key: number) => <BoardList connectionId="c1" selectedId="b2" onSelect={onSelect} reloadKey={key} />;
+  const { rerender } = render(view(0));
+  await ready();
+  // New Board reads the list (to choose the name), saves, then reads it again: that read is held.
+  const list = vi.mocked(ipc.boardsList).getMockImplementation() as typeof ipc.boardsList;
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => (release = resolve));
+  vi.mocked(ipc.boardsList)
+    .mockImplementationOnce(list)
+    .mockImplementationOnce(async (c) => {
+      await held;
+      return list(c);
+    });
+  await user.click(screen.getByRole("button", { name: S.newBoard }));
+  await waitFor(() => expect(ipc.boardSave).toHaveBeenCalledTimes(1));
+  await waitFor(() => expect(ipc.boardsList).toHaveBeenCalledTimes(3));
+  // The tab asks for another read meanwhile (the board shown was saved): it overtakes the held one.
+  rerender(view(1));
+  await waitFor(() => expect(ipc.boardsList).toHaveBeenCalledTimes(4));
+  release();
+  await waitFor(() => expect(onSelect).toHaveBeenCalledWith(expect.objectContaining({ id: "new-1", name: "Board 1" })));
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(screen.getByRole("status")).toHaveTextContent(S.created("Board 1"));
+  expect(names()).toEqual(["Board 1", "Board 2", "board 10", "Sales"]);
+});
+
+test("a rename whose list read is overtaken still tells the tab to read its board again", async () => {
+  const user = userEvent.setup();
+  const onSelect = vi.fn();
+  fakeBoardStore(THREE());
+  const view = (key: number) => <BoardList connectionId="c1" selectedId="b2" onSelect={onSelect} reloadKey={key} />;
+  const { rerender } = render(view(0));
+  await ready();
+  const release = holdNextList();
+  await user.click(screen.getByRole("button", { name: S.rename }));
+  const field = screen.getByRole("textbox", { name: S.renameLabel });
+  await user.clear(field);
+  await user.type(field, "Revenue{Enter}");
+  await waitFor(() => expect(ipc.boardSave).toHaveBeenCalledTimes(1));
+  await waitFor(() => expect(ipc.boardsList).toHaveBeenCalledTimes(2));
+  rerender(view(1));
+  await waitFor(() => expect(ipc.boardsList).toHaveBeenCalledTimes(3));
+  release();
+  await waitFor(() => expect(onSelect).toHaveBeenCalledWith(expect.objectContaining({ id: "b2", name: "Revenue" })));
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(screen.getByRole("status")).toHaveTextContent(S.renamed("Revenue"));
+});
+
+test("a rename saved while the list cannot be read again still tells the tab, and the list says why it is not there", async () => {
+  const user = userEvent.setup();
+  const onSelect = vi.fn();
+  fakeBoardStore(THREE());
+  render(<BoardList connectionId="c1" selectedId="b2" onSelect={onSelect} />);
+  await ready();
+  vi.mocked(ipc.boardsList).mockRejectedValueOnce({ kind: "io", message: "boards: database is locked" });
+  await user.click(screen.getByRole("button", { name: S.rename }));
+  const field = screen.getByRole("textbox", { name: S.renameLabel });
+  await user.clear(field);
+  await user.type(field, "Revenue{Enter}");
+  await waitFor(() => expect(onSelect).toHaveBeenCalledWith(expect.objectContaining({ id: "b2", name: "Revenue" })));
+  expect(screen.getByRole("alert")).toHaveTextContent(S.listFailed("boards: database is locked"));
+});
+
+test("more boards than the list draws: the rows are cut and say so, names stay unique over all of them, a new board past the cut is shown", async () => {
+  const user = userEvent.setup();
+  const onSelect = vi.fn();
+  // "Board 1" … "Board 502": New Board must not reuse a name it does not draw.
+  const boards = fakeBoardStore(Array.from({ length: MAX_BOARDS_LISTED + 2 }, (_, i) => testBoard(`b${i + 1}`, `Board ${i + 1}`)));
+  render(<Harness initial="b1" onSelect={onSelect} />);
+  await ready();
+  expect(options()).toHaveLength(MAX_BOARDS_LISTED);
+  expect(screen.getByText(S.listCut(MAX_BOARDS_LISTED))).toBeInTheDocument();
+
+  await user.click(screen.getByRole("button", { name: S.newBoard }));
+  const name = `Board ${MAX_BOARDS_LISTED + 3}`;
+  await waitFor(() => expect(onSelect).toHaveBeenLastCalledWith(expect.objectContaining({ id: "new-1", name })));
+  expect(boards.get("new-1")?.name).toBe(name);
+  expect(screen.queryByRole("alert")).toBeNull();
+  // It sorts past the cut: its row is drawn all the same, selected.
+  expect(options()).toHaveLength(MAX_BOARDS_LISTED + 1);
+  expect(option(name)).toHaveAttribute("aria-selected", "true");
 });

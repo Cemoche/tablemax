@@ -316,6 +316,26 @@ test("connection list rows: the subtitle reads 4.5:1 at rest, hovered and select
   }
 });
 
+test("board list rows: the name and the widget count read 4.5:1 at rest, hovered and selected, in every theme (metrics boards)", () => {
+  // features/boards/BoardList: rows on the list's --side, hovered --seg-sel, selected --sel.
+  for (const selector of [LIGHT, DARK_MEDIA, DARK_FORCED]) {
+    const v = { ...values(LIGHT), ...values(selector) };
+    const ratio = (fg: string, bg: string) => contrastRatio(v[fg], v[bg]);
+    for (const bg of ["--side", "--seg-sel", "--sel"]) {
+      expect(ratio("--text", bg), `${selector} name on ${bg}`).toBeGreaterThanOrEqual(4.5);
+    }
+    // The count is in --text-2 at rest only: hovered and selected rows show it in --text
+    // (--text-2 is under 4.5:1 on the light --seg-sel and on --sel).
+    expect(ratio("--text-2", "--side"), `${selector} count at rest`).toBeGreaterThanOrEqual(4.5);
+    expect(ratio("--text", "--seg-sel"), `${selector} count hovered`).toBeGreaterThanOrEqual(4.5);
+    expect(ratio("--text", "--sel"), `${selector} count selected`).toBeGreaterThanOrEqual(4.5);
+  }
+  // Why the count changes colour: --text-2 does not make it on those two.
+  const light = values(LIGHT);
+  expect(contrastRatio(light["--text-2"], light["--seg-sel"])).toBeLessThan(4.5);
+  expect(contrastRatio(light["--text-2"], light["--sel"])).toBeLessThan(4.5);
+});
+
 test("sql_editor_contrast: the SQL text colours read 4.5:1 on the editor, the current-statement band and the selection, in both themes (#89, #156)", () => {
   const SQL_TEXT = ["--sql-keyword", "--sql-function", "--sql-number", "--sql-string", "--sql-comment"];
   for (const selector of [LIGHT, DARK_MEDIA, DARK_FORCED]) {
