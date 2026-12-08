@@ -15,6 +15,7 @@ import { StructureTab } from "../structure/StructureTab";
 import { type LiveEnvSource, useLiveEnv } from "../workspace/useLiveEnv";
 import { Breadcrumb } from "./Breadcrumb";
 import { cellContent } from "./cellContent";
+import { CopyNotice } from "./CopyNotice";
 import { reconcileLayout } from "./columnLayout";
 import { DataGrid, type GridEditing } from "./DataGrid";
 import { isTruncated } from "./editing";
@@ -203,7 +204,7 @@ function TableDataView({
     },
   };
   const target = e.menuTarget;
-  // Column layout of this table, kept for the session (see DataGrid); the menu's whole-row
+  // Column layout of this table, kept across sessions (gridViews, see DataGrid); the menu's whole-row
   // copies follow the columns as shown.
   const connectionId = useWorkspaces((st) => st.workspaces.find((w) => w.id === workspaceId)?.connectionId);
   const database = useWorkspaces((st) => st.workspaces.find((w) => w.id === workspaceId)?.database ?? null);
@@ -212,6 +213,16 @@ function TableDataView({
   const [quickLook, setQuickLook] = useState<{ row: number; col: number } | null>(null);
   /** Bumped to put the focus back in the grid (Escape in the row details). */
   const [gridFocus, setGridFocus] = useState(0);
+  // Back to the rows from another view (Alt+1): a focus left in the view just hidden, or
+  // lost to the page, goes to the grid. A click on the Data tab keeps it on the tab.
+  const wasActive = useRef(active);
+  useEffect(() => {
+    const back = active && !wasActive.current;
+    wasActive.current = active;
+    if (!back) return;
+    const at = document.activeElement;
+    if (!at || at === document.body || at.closest("[hidden]")) setGridFocus((n) => n + 1);
+  }, [active]);
   /** Rows selected in the grid: the bottom bar's centre says "1 of 415 rows selected". */
   const [selectedRows, setSelectedRows] = useState(0);
   const [filterStart, setFilterStart] = useState<{ column: string; seq: number } | null>(null);
@@ -323,6 +334,34 @@ function TableDataView({
     }
     return items;
   };
+  /** Sorts by the cell's column (the header's sort, which the keyboard cannot reach). */
+  const sortItems = (col: number): MenuItem[] => {
+    const name = e.model?.columns[col];
+    if (name === undefined) return [];
+    const m = strings.grid.menu;
+    // Radio items: the direction the rows are sorted by this column now is checked.
+    const dir = t.sort?.[0] === name ? t.sort[1] : null;
+    return [
+      { heading: m.sort },
+      {
+        label: m.sortAscText,
+        ariaLabel: m.sortAsc(name),
+        indent: true,
+        checked: dir === "asc",
+        onSelect: () => t.setSortTo(name, "asc"),
+      },
+      {
+        label: m.sortDescText,
+        ariaLabel: m.sortDesc(name),
+        indent: true,
+        checked: dir === "desc",
+        onSelect: () => t.setSortTo(name, "desc"),
+      },
+      ...(dir !== null
+        ? [{ label: m.sortNone, indent: true, onSelect: () => t.setSortTo(name, null) }]
+        : []),
+    ];
+  };
   const quickLookItems = (row: number, col: number): MenuItem[] => [
     { label: strings.grid.menu.quickLook, shortcut: "Enter", onSelect: () => setQuickLook({ row, col }) },
   ];
@@ -372,6 +411,7 @@ function TableDataView({
               e.setValueItems,
               copy.menuItems(target.block, shownCols),
               quickFilterItems(target.row, target.col),
+              sortItems(target.col),
               e.rowItems,
             ],
       )
@@ -405,6 +445,7 @@ function TableDataView({
                 }
                 focusSeq={filterFocus}
                 start={filterStart}
+                blocked={e.count > 0 ? strings.grid.commitOrDiscardFirst : null}
               />
             </div>
           )}
@@ -417,7 +458,7 @@ function TableDataView({
                   <p className="text-muted">{strings.grid.reopenHint}</p>
                 )}
               </div>
-              <button type="button" className={btn} onClick={t.reload}>
+              <button type="button" className={btn} onClick={t.retry}>
                 {strings.grid.retry}
               </button>
             </div>
@@ -440,22 +481,7 @@ function TableDataView({
               {!e.outcomeUnknown && <p className="text-muted">{strings.grid.nothingWritten}</p>}
             </div>
           )}
-          {copy.notice && (
-            <div
-              role={copy.notice.error ? "alert" : "status"}
-              className={`flex items-center gap-2 border-b border-border px-3 py-1 text-sm ${copy.notice.error ? "text-danger-text" : "text-muted"}`}
-            >
-              <span className="min-w-0 flex-1 break-words">{copy.notice.text}</span>
-              <button
-                type="button"
-                aria-label={strings.grid.dismiss}
-                onClick={copy.dismiss}
-                className="shrink-0 rounded-sm px-1.5 text-fg hover:bg-surface-2 outline-none focus-visible:focus-ring"
-              >
-                {strings.grid.dismissText}
-              </button>
-            </div>
-          )}
+          {copy.notice && <CopyNotice notice={copy.notice} onDismiss={copy.dismiss} />}
           {e.blocked && e.count > 0 && (
             <div role="status" className="border-b border-border px-3 py-1 text-sm text-warning">
               {strings.grid.commitOrDiscardFirst}
@@ -572,6 +598,8 @@ function TableDataView({
                   offset: t.offset,
                   limit: t.pageSize,
                   onGo: t.goTo,
+                  setting: pageSizeSetting,
+                  onReset: t.ownLimit ? t.resetLimit : undefined,
                 },
               }
             : null

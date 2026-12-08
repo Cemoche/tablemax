@@ -184,6 +184,8 @@ pub(crate) fn make_file_private(path: &Path) -> std::io::Result<()> {
 
 /// EPERM (1) / ENOTSUP (95 on Linux, 45 on macOS and the BSDs) from a chmod: the file
 /// system cannot change modes, so the default stays. Everything else is a real error.
+/// Unix only, like the chmod it filters.
+#[cfg(unix)]
 fn tolerate_no_chmod(r: std::io::Result<()>) -> std::io::Result<()> {
     const EPERM: i32 = 1;
     const ENOTSUP: i32 = if cfg!(target_os = "linux") { 95 } else { 45 };
@@ -348,6 +350,9 @@ impl ConnectionStore {
 
     pub fn delete(&self, id: &str) -> AppResult<()> {
         let conn = self.lock()?;
+        // Its workspaces leave the stored session first (their tabs may hold SQL text the
+        // user typed); on failure the connection stays, so the delete can be retried.
+        crate::session_state::forget_connection(&conn, id)?;
         conn.execute("DELETE FROM connections WHERE id = ?1", params![id])
             .map_err(io_err)?;
         // The history of a connection goes with it (it may hold sensitive values).
@@ -702,6 +707,9 @@ mod tests {
         assert_eq!(store.get(&saved.id).unwrap_err().kind, ErrorKind::NotFound);
     }
 
+    // Unix only: Windows has no file modes and make_file_private does no chmod there (the
+    // profile's ACLs keep the files private, spec distribution §5, decision 5).
+    #[cfg(unix)]
     #[test]
     fn chmod_refused_by_the_file_system_is_tolerated() {
         use std::io::{Error, ErrorKind as IoKind};

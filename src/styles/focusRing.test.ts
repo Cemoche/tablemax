@@ -1,5 +1,5 @@
 import { existsSync, readFileSync, readdirSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, join, normalize } from "node:path";
 import { expect, test } from "vitest";
 
 // Focus rings (#135): one two-tone ring for the whole app, the `focus-ring` (outside the
@@ -111,7 +111,9 @@ const ALLOWED: { file: string; has: string; reason: string }[] = [
   },
 ];
 
-const allowed = (file: string, literal: string) => ALLOWED.some((a) => a.file === file && literal.includes(a.has));
+// The exception lists spell paths with "/"; the scan gives the OS separator ("\\" on Windows).
+const sameFile = (a: string, b: string) => normalize(a) === normalize(b);
+const allowed = (file: string, literal: string) => ALLOWED.some((a) => sameFile(a.file, file) && literal.includes(a.has));
 
 test("split separates variants from the utility, brackets included", () => {
   expect(split("focus-visible:-outline-offset-2")).toEqual({ variants: "focus-visible:", utility: "-outline-offset-2" });
@@ -302,7 +304,7 @@ function attr(tag: string, name: string): string | null {
  * Not scanned: dotted components (`<Command.Input>`), `contentEditable` elements and
  * `<summary>` (none draws a ring today; the outline-none scan above still sees their classes).
  */
-const FORWARDING = ["MenuButton"];
+const FORWARDING = ["MenuButton", "SecretInput"];
 
 /** The focusable elements of a TSX text whose className does not draw the shared ring. */
 function unringedFocusables(source: string, file: string): string[] {
@@ -359,6 +361,11 @@ const UNRINGED_ALLOWED: { file: string; has: string; reason: string }[] = [
     has: "<button ref={button}",
     reason: "takes its caller's className: the <MenuButton> call sites are scanned (FORWARDING)",
   },
+  {
+    file: "src/features/connections/SecretInput.tsx",
+    has: "<input {...rest}",
+    reason: "takes its caller's className: the <SecretInput> call sites are scanned (FORWARDING)",
+  },
 ];
 
 test("unringedFocusables finds focusables without the shared ring, through constants", () => {
@@ -406,7 +413,7 @@ test("focus_ring_everywhere: every focusable element draws the shared ring, or U
   for (const b of buttons) expect(ringed(resolve(b, scopeOf(readFileSync(controls, "utf8"), controls))), b).toBe(true);
   const bad = files.flatMap((f) =>
     unringedFocusables(readFileSync(f, "utf8"), f)
-      .filter((m) => !UNRINGED_ALLOWED.some((a) => a.file === f && m.includes(a.has)))
+      .filter((m) => !UNRINGED_ALLOWED.some((a) => sameFile(a.file, f) && m.includes(a.has)))
       .map((m) => `${f}: ${m}`),
   );
   expect(bad).toEqual([]);

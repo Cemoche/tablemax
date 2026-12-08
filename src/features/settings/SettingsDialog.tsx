@@ -4,19 +4,22 @@ import {
   KEYMAP_ACTIONS,
   type KeymapActionId,
   type ShortcutScope,
+  type BuiltinKeyOwner,
+  builtinKeyAnywhere,
+  builtinKeyFor,
   conflictAnywhere,
   conflictFor,
-  defaultShortcut,
-  effectiveShortcut,
+  defaultShortcuts,
   effectiveShortcuts,
-  gridKeyAnywhere,
-  gridKeyFor,
   isValidShortcut,
   sameCombination,
+  sameCombinations,
   useEffectiveShortcut,
+  withCombination,
 } from "../../lib/keymap";
 import { strings } from "../../lib/strings";
-import { useRestoreFocus } from "../../lib/useRestoreFocus";
+import { tip } from "../../lib/tooltip";
+import { useModalFocus } from "../../lib/useModalFocus";
 import type { Settings, ThemeSetting } from "../../lib/types";
 import { useSettings } from "../../stores/settings";
 import {
@@ -38,7 +41,6 @@ const input = `h-7 rounded-md border border-pill-border bg-search px-2 text-text
 const button = `h-7 shrink-0 rounded-md border border-pill-border bg-btn px-3 text-text hover:bg-seg-sel ${focusRing}`;
 const smallButton = `h-6 shrink-0 rounded-md border border-pill-border bg-btn px-2 text-sm text-text hover:bg-seg-sel ${focusRing}`;
 const hint = "text-sm text-text-2";
-const FOCUSABLE = 'button, input, select, textarea, [href], [tabindex]:not([tabindex="-1"])';
 
 const THEMES: { value: ThemeSetting; label: string }[] = [
   { value: "system", label: S.themeSystem },
@@ -215,24 +217,55 @@ function specFromEvent(e: KeyboardEvent, mac: boolean): string {
   return [...mods, key].join("+");
 }
 
+/** Who keeps a built-in key, as `shortcutConflict` / `shortcutCollision` name it. */
+const BUILTIN_OWNERS: Record<BuiltinKeyOwner, string> = {
+  clipboard: S.clipboardKeysOwner,
+  grid: S.gridKeysOwner,
+  editor: S.editorKeysOwner,
+};
+
+/**
+ * One action of the Keymap section: each of its combinations (the main one, then its
+ * alternates) is a button that records a new one in its place, the others kept (#156); Reset
+ * brings every default back.
+ */
 function KeyboardRow({ id, label }: { id: KeymapActionId; label: string }) {
   const keymap = useSettings((s) => s.settings.keymap);
   const update = useSettings((s) => s.update);
-  const [recording, setRecording] = useState(false);
+  /** The combination being recorded (its index in the row), or null. */
+  const [recording, setRecording] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
   const keymapRef = useRef(keymap);
   keymapRef.current = keymap;
-  const overridden = Object.prototype.hasOwnProperty.call(keymap, id) && !sameCombination(effectiveShortcut(id, keymap), defaultShortcut(id));
-  // A saved binding another action now uses as well (a default added later, #90), or one a
-  // focused grid keeps for itself (#149): flagged, never rewritten behind the user's back.
-  const saved = effectiveShortcut(id, keymap);
-  const other = overridden ? conflictFor(id, saved, keymap) : null;
-  const collision =
-    other !== null ? strings.keymap[other] : overridden && gridKeyFor(id, saved) ? S.gridKeysOwner : null;
   const combos = effectiveShortcuts(id, keymap);
+  const overridden = Object.prototype.hasOwnProperty.call(keymap, id) && !sameCombinations(combos, defaultShortcuts(id));
+  // A saved binding another action now uses as well (a default added later, #90), else a
+  // built-in key (#149, #41: the grid's, the editor's, copy and paste), on any of the
+  // action's combinations (#156): flagged on its button, never rewritten behind the user's back.
+  const owners: ((spec: string) => string | null)[] = [
+    (spec) => {
+      const other = conflictFor(id, spec, keymap);
+      return other !== null ? strings.keymap[other] : null;
+    },
+    (spec) => {
+      const builtin = builtinKeyFor(id, spec);
+      return builtin !== null ? BUILTIN_OWNERS[builtin] : null;
+    },
+  ];
+  let collision: string | null = null;
+  let collidingAt = -1;
+  for (const owner of overridden ? owners : []) {
+    collidingAt = combos.findIndex((spec) => owner(spec) !== null);
+    if (collidingAt >= 0) {
+      collision = owner(combos[collidingAt]);
+      break;
+    }
+  }
+  const collisionId = useId();
 
   useEffect(() => {
-    if (!recording) return;
+    if (recording === null) return;
+    const at = recording;
     // Installed before this listener: a press is named with the layout script it shows (#131).
     installLayoutTracker();
     // Capture phase on the document: nothing else (the dialog's Escape, global shortcuts) sees the key.
@@ -240,7 +273,7 @@ function KeyboardRow({ id, label }: { id: KeymapActionId; label: string }) {
       if (MODIFIER_CODES.test(e.code) || e.key === "Dead" || e.key === "Process") return;
       const bare = !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey;
       if (e.code === "Tab" && bare) {
-        setRecording(false); // focus navigation: let the browser move on
+        setRecording(null); // focus navigation: let the browser move on
         return;
       }
       e.preventDefault();
@@ -248,7 +281,7 @@ function KeyboardRow({ id, label }: { id: KeymapActionId; label: string }) {
       e.stopImmediatePropagation();
       if (e.repeat) return;
       if (e.code === "Escape" && bare) {
-        setRecording(false);
+        setRecording(null);
         setError(null);
         return;
       }
@@ -263,17 +296,21 @@ function KeyboardRow({ id, label }: { id: KeymapActionId; label: string }) {
         setError(S.shortcutConflict(strings.keymap[other]));
         return;
       }
-      if (gridKeyAnywhere(id, spec)) {
-        setError(S.shortcutConflict(S.gridKeysOwner));
+      const builtin = builtinKeyAnywhere(id, spec);
+      if (builtin !== null) {
+        setError(S.shortcutConflict(BUILTIN_OWNERS[builtin]));
         return;
       }
-      setRecording(false);
+      // Another combination of this action, on either platform.
+      const list = effectiveShortcuts(id, current);
+      if ([isMac(), !isMac()].some((mac) => list.some((s, i) => i !== at && sameCombination(s, spec, mac)))) {
+        setError(S.shortcutConflict(strings.keymap[id]));
+        return;
+      }
+      setRecording(null);
       setError(null);
-      if (sameCombination(spec, effectiveShortcut(id, current))) return;
-      const next = { ...current };
-      if (sameCombination(spec, defaultShortcut(id))) delete next[id];
-      else next[id] = spec;
-      void update({ keymap: next });
+      if (sameCombination(spec, list[at])) return;
+      void update({ keymap: withCombination(current, id, at, spec) });
     };
     document.addEventListener("keydown", onKey, true);
     return () => document.removeEventListener("keydown", onKey, true);
@@ -301,29 +338,38 @@ function KeyboardRow({ id, label }: { id: KeymapActionId; label: string }) {
       <div className="flex items-center justify-between gap-4">
         <span className="min-w-0">{label}</span>
         <span className="flex items-center gap-2">
-          <span className="flex flex-wrap justify-end gap-x-1 text-text-2">
+          <span className="flex flex-wrap justify-end gap-1">
             {combos.map((spec, i) => (
-              <span key={spec}>
-                <kbd className="font-mono">{formatShortcut(spec)}</kbd>
-                {i < combos.length - 1 && S.shortcutListSeparator}
-              </span>
+              <button
+                // One button per position: the main combination, then each alternate.
+                key={i}
+                type="button"
+                aria-label={S.changeShortcutFor(label, formatShortcut(spec))}
+                // The combination the collision note is about (#41).
+                aria-describedby={i === collidingAt && collision && !error ? collisionId : undefined}
+                {...tip(S.changeShortcutHint)}
+                className={smallButton}
+                onClick={() => {
+                  setError(null);
+                  setRecording(i);
+                }}
+                onBlur={() => {
+                  setRecording(null);
+                  setError(null);
+                }}
+              >
+                {recording === i ? (
+                  S.recording
+                ) : (
+                  <kbd
+                    className={`font-mono ${i === collidingAt && collision ? "underline decoration-danger decoration-wavy" : ""}`}
+                  >
+                    {formatShortcut(spec)}
+                  </kbd>
+                )}
+              </button>
             ))}
           </span>
-          <button
-            type="button"
-            aria-label={S.changeShortcutFor(label)}
-            className={smallButton}
-            onClick={() => {
-              setError(null);
-              setRecording(true);
-            }}
-            onBlur={() => {
-              setRecording(false);
-              setError(null);
-            }}
-          >
-            {recording ? S.recording : S.changeShortcut}
-          </button>
           {overridden && (
             <button
               type="button"
@@ -342,7 +388,7 @@ function KeyboardRow({ id, label }: { id: KeymapActionId; label: string }) {
         </p>
       )}
       {collision && !error && (
-        <p role="status" className="text-sm text-danger-text">
+        <p id={collisionId} role="status" className="text-sm text-danger-text">
           {S.shortcutCollision(collision)}
         </p>
       )}
@@ -521,11 +567,13 @@ function SectionContent({ section, version }: { section: SectionId; version: str
  * and numbers on Enter or blur; the interface size zooms the window at once).
  */
 export function SettingsDialog({ onClose }: { onClose: () => void }) {
-  useRestoreFocus();
+  const dialogRef = useRef<HTMLDivElement>(null);
+  // Tab stays inside, even after a press on the background; the hidden sections stay
+  // mounted (their drafts survive a switch) and are skipped.
+  useModalFocus(dialogRef);
   const error = useSettings((s) => s.error);
   const [version, setVersion] = useState<string | null>(null);
   const [section, setSection] = useState<SectionId>("general");
-  const dialogRef = useRef<HTMLDivElement>(null);
   const closeRef = useRef<HTMLButtonElement>(null);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
@@ -554,28 +602,6 @@ export function SettingsDialog({ onClose }: { onClose: () => void }) {
     };
   }, []);
 
-  const onKeyDown = (e: ReactKeyboardEvent) => {
-    if (e.key !== "Tab") return;
-    // The hidden sections stay mounted (their drafts survive a switch): skip them.
-    const items = Array.from(dialogRef.current?.querySelectorAll<HTMLElement>(FOCUSABLE) ?? []).filter(
-      (el) => !el.closest("[hidden]"),
-    );
-    if (items.length === 0) return;
-    const first = items[0];
-    const last = items[items.length - 1];
-    const active = document.activeElement;
-    if (!dialogRef.current?.contains(active)) {
-      e.preventDefault();
-      first.focus();
-    } else if (e.shiftKey && active === first) {
-      e.preventDefault();
-      last.focus();
-    } else if (!e.shiftKey && active === last) {
-      e.preventDefault();
-      first.focus();
-    }
-  };
-
   const onTabKeyDown = (e: ReactKeyboardEvent) => {
     const i = SECTIONS.indexOf(section);
     const next =
@@ -595,7 +621,7 @@ export function SettingsDialog({ onClose }: { onClose: () => void }) {
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-bg/70" onKeyDown={onKeyDown}>
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-bg/70">
       <div
         ref={dialogRef}
         role="dialog"

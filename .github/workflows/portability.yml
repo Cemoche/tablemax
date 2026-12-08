@@ -1,0 +1,95 @@
+name: Portability
+
+# The code on Windows and macOS (spec distribution §3 A): clippy on both, vitest and tsc on
+# Windows. The Linux checks stay in ci.yml. Rust tests on Windows and macOS: jobs
+# rust-tests-windows and rust-tests-macos (plan distribution-01, Tasks 2 and 3).
+#
+# When it runs: the account gets about 20 concurrent jobs (5 on macOS), and with ~30 pull
+# requests open, running these jobs on every pull request filled the queue for an hour.
+#  - on a pull request only when it touches what differs between systems (the workflow
+#    itself, SSH, file modes and paths, secrets, the Tauri config, dependencies);
+#  - on every push to main that touches the code: a break on Windows or macOS from an
+#    ordinary pull request shows on main within minutes and is fixed by a follow-up;
+#  - by hand (workflow_dispatch) on any branch.
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - ".github/workflows/portability.yml"
+      - ".gitattributes"
+      - "src-tauri/src/ssh/**"
+      - "src-tauri/src/private_fs.rs"
+      - "src-tauri/src/secrets.rs"
+      - "src-tauri/src/migrate.rs"
+      - "src-tauri/src/lib.rs"
+      - "src-tauri/tauri*.conf.json"
+      - "src-tauri/capabilities/**"
+      - "src-tauri/Cargo.toml"
+      - "src-tauri/Cargo.lock"
+      - "src-tauri/build.rs"
+      - "package.json"
+      - "pnpm-lock.yaml"
+  push:
+    branches: [main]
+    paths:
+      - "src/**"
+      - "src-tauri/**"
+      - "scripts/**"
+      - "package.json"
+      - "pnpm-lock.yaml"
+      - "vite.config.ts"
+      - "vitest.config.ts"
+      - "tsconfig*.json"
+      - ".gitattributes"
+      - ".github/workflows/portability.yml"
+  workflow_dispatch:
+
+# One run per event and ref: a new push cancels the previous run of the same pull request
+# (and, on main, the run of the previous merge).
+concurrency:
+  group: portability-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  frontend-windows:
+    name: Frontend on Windows (vitest, tsc)
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 10
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          check-latest: true # jsdom needs Node >= 22.22; a cached older 22.x would fail
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm test
+      - name: Type check (the TypeScript half of pnpm lint)
+        run: pnpm exec tsc --noEmit && pnpm exec tsc -p tsconfig.node.json --noEmit
+
+  clippy:
+    name: Clippy (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.96.0
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+          # The runner label: windows-latest and a pinned windows-20xx share an OS type.
+          key: ${{ matrix.os }}
+      - name: Clippy, tests included (same command as the Linux backend job)
+        run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings

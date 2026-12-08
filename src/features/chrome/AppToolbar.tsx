@@ -4,6 +4,7 @@ import { createPortal } from "react-dom";
 import * as ipc from "../../lib/ipc";
 import { type KeymapActionId, useAction, useEffectiveShortcut } from "../../lib/keymap";
 import { formatShortcut } from "../../lib/platform";
+import { hasSystemTitleBar } from "../../lib/windowFrame";
 import { softDisabled } from "../../lib/softDisabled";
 import { strings } from "../../lib/strings";
 import { type TipProps, tip } from "../../lib/tooltip";
@@ -13,7 +14,6 @@ import { useChrome, useOnRequest } from "../../stores/chrome";
 import { useConnections } from "../../stores/connections";
 import { usePendingChanges } from "../../stores/pendingChanges";
 import { runHasResults, useQueryRuns } from "../../stores/queryRuns";
-import { useSettings } from "../../stores/settings";
 import { type Workspace, capabilitiesOf, useWorkspaces } from "../../stores/workspaces";
 import { focusActiveTab } from "../workspace/focusActiveTab";
 import { ConfirmDialog } from "../workspace/ConfirmDialog";
@@ -26,8 +26,8 @@ import { toggleMaximize, useTrackMaximized } from "./windowState";
 
 const t = strings.toolbar;
 
-/** Presses on these never move the window. */
-const INTERACTIVE = "button, a, input, select, textarea, [role='menu'], [role='dialog']";
+/** Presses on these never move the window (an alert: the safe mode save error). */
+const INTERACTIVE = "button, a, input, select, textarea, [role='menu'], [role='dialog'], [role='alert']";
 
 function Group({ label, children }: { label: string; children: ReactNode }) {
   return (
@@ -70,7 +70,8 @@ interface Props {
  * restores it.
  */
 export function AppToolbar({ workspace, connectError = null, onEditConnection }: Props) {
-  const systemTitleBar = useSettings((s) => s.systemTitleBar);
+  // Our title bar (window buttons, drag, double-press maximize) only on a frameless window.
+  const ownBar = !hasSystemTitleBar();
   useTrackMaximized();
   useAction("workspace.reload", () => reloadWorkspace(workspace));
   const settingsHint = useHint(strings.settings.open, "settings.open");
@@ -78,7 +79,9 @@ export function AppToolbar({ workspace, connectError = null, onEditConnection }:
   const columnShown = useWorkspaces((s) => s.workspaces.length > 0);
 
   const onMouseDown = (e: MouseEvent<HTMLElement>) => {
-    if (systemTitleBar || e.button !== 0) return;
+    // Only presses 1 and 2 count, as in Tauri's own drag regions: a third one (detail 3+)
+    // would move the window the second press just maximized, a drag to restore it (#153).
+    if (!ownBar || e.button !== 0 || e.detail > 2) return;
     // React events bubble along the React tree, portals included: a press in a portalled
     // dialog or popover (its overlay too) is not on the toolbar.
     if (!e.currentTarget.contains(e.target as Node)) return;
@@ -112,7 +115,7 @@ export function AppToolbar({ workspace, connectError = null, onEditConnection }:
           <span className="flex-1 text-center font-semibold text-text-2">{strings.appName}</span>
         </>
       )}
-      {!systemTitleBar && <WindowControls />}
+      {ownBar && <WindowControls />}
     </header>
   );
 }
@@ -311,14 +314,16 @@ function WorkspaceTools({
           {...softDisabled(commitOff, () => {
             if (table) void usePendingChanges.getState().commit(table.id, workspace.id, table.object);
           })}
-          className={`${iconButton} relative`}
+          // With changes, the button widens for their count: a capsule beside the icon, inside
+          // the pill (#155), not a dot over its corner.
+          className={count > 0 ? `${iconButton} w-auto gap-1 pr-1.5 pl-2` : iconButton}
         >
           <ListChecks aria-hidden {...ICON} />
           {count > 0 && (
             <span
               data-testid="pending-count"
               aria-hidden="true"
-              className="absolute -top-0.5 -right-0.5 min-w-3.5 rounded-full bg-accent-strong px-0.75 text-center text-[10px] leading-3.5 font-semibold text-accent-contrast tabular-nums"
+              className="min-w-4.5 rounded-full bg-accent-strong px-1 text-center text-[11px] leading-4.5 font-semibold text-accent-contrast tabular-nums"
             >
               {count > 99 ? t.pendingCountMax : count}
             </span>

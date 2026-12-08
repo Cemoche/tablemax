@@ -46,6 +46,11 @@ interface Props {
   focusSeq: number;
   /** "Filter with column" (grid header menu): each new `seq` starts a row on `column` and focuses its value. */
   start?: { column: string; seq: number } | null;
+  /**
+   * Why no filter can be applied now (changes are pending), else null: Apply, Apply All and
+   * Clear are off, with this as their tooltip.
+   */
+  blocked?: string | null;
 }
 
 const f = strings.filters;
@@ -100,8 +105,8 @@ const without = <T,>(s: Set<T>, v: T) => {
  * `[⚙] [Export] [SQL]`, the shortcut hints (from the live keymap), `[Clear] [Apply All ⌄]`;
  * the ⌄ menu applies with AND (Ctrl+Enter) or OR (Ctrl+Shift+Enter). Ctrl+↑ / Ctrl+↓ move
  * between rows, the jump keys to the row's column and operator; Escape hides the bar.
- * Applied rows are tinted. Its keys act only while the focus is in the bar, and never reach
- * the table tab (where Ctrl+I adds a row).
+ * Applied rows are tinted, with a bar on their left edge. Its keys act only while the
+ * focus is in the bar, and never reach the table tab (where Ctrl+I adds a row).
  */
 export function FilterBar({
   id,
@@ -115,6 +120,7 @@ export function FilterBar({
   previewSql,
   focusSeq,
   start = null,
+  blocked = null,
 }: Props) {
   const ref = useRef<HTMLDivElement>(null);
   const uid = useId();
@@ -433,8 +439,16 @@ export function FilterBar({
               aria-label={f.rowLabel(row, isApplied)}
               data-row-id={d.id}
               data-applied={isApplied ? "true" : undefined}
-              className={`-mx-1.5 flex h-[38px] items-center gap-1.5 rounded-md px-1.5 ${isApplied ? "bg-filter-applied" : ""}`}
+              className={`relative -mx-1.5 flex h-[38px] items-center gap-1.5 rounded-md px-1.5 ${isApplied ? "bg-filter-applied" : ""}`}
             >
+              {/* Applied: a bar on the left edge too, the tint alone being ≈ 1.2:1 on the bar (#155). */}
+              {isApplied && (
+                <span
+                  data-testid="applied-mark"
+                  aria-hidden="true"
+                  className="pointer-events-none absolute inset-y-1.5 left-0 w-[3px] rounded-full bg-accent-control"
+                />
+              )}
               <input
                 type="checkbox"
                 data-field="enabled"
@@ -556,8 +570,8 @@ export function FilterBar({
                 data-field="apply"
                 className={button}
                 aria-label={f.applyRow(row)}
-                {...tip(f.applyRow(row), formatShortcut("Enter"))}
-                onClick={() => applyRow(d.id)}
+                {...(blocked ? tip(blocked) : tip(f.applyRow(row), formatShortcut("Enter")))}
+                {...softDisabled(blocked !== null, () => applyRow(d.id))}
               >
                 {f.applyRowText}
               </button>
@@ -639,16 +653,23 @@ export function FilterBar({
         >
           {hints}
         </p>
-        <button type="button" className={button} {...tip(f.clearTitle)} onClick={clearAll}>
+        <button
+          type="button"
+          className={button}
+          {...tip(blocked ?? f.clearTitle)}
+          {...softDisabled(blocked !== null, clearAll)}
+        >
           {f.clear}
         </button>
         <div className="flex">
           <button
             type="button"
             className={`${button} rounded-r-none`}
-            {...hint(f.applyAll, mode === "or" ? "filters.applyAllOr" : "filters.applyAll")}
+            {...(blocked
+              ? tip(blocked)
+              : hint(f.applyAll, mode === "or" ? "filters.applyAllOr" : "filters.applyAll"))}
             aria-keyshortcuts={ariaShortcut(shortcut(mode === "or" ? "filters.applyAllOr" : "filters.applyAll"))}
-            onClick={() => applyAll(mode)}
+            {...softDisabled(blocked !== null, () => applyAll(mode))}
           >
             {f.applyAll}
           </button>

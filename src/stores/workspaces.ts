@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import * as ipc from "../lib/ipc";
+import { toAppError } from "../lib/errors";
 import { strings } from "../lib/strings";
 import type { Capabilities, ConnectionConfig, Dialect, EnvTag, ObjectRef, SafeMode, WorkspaceInfo } from "../lib/types";
 import { useChrome } from "./chrome";
@@ -21,6 +22,8 @@ export type Tab =
        * its table's.
        */
       renamed?: boolean;
+      /** The tab's pane in a split workspace: absent = the first pane (see `SplitLayout`). */
+      pane?: 1;
     }
   | {
       id: string;
@@ -41,7 +44,38 @@ export type Tab =
        * database; the tab bar shows it when it differs from the workspace's.
        */
       database?: string | null;
+      /** The tab's pane in a split workspace: absent = the first pane (see `SplitLayout`). */
+      pane?: 1;
     };
+
+/** A pane of a split workspace: 0 is the left (or top) one, 1 the right (or bottom) one. */
+export type PaneIndex = 0 | 1;
+
+/** Where the second pane goes: beside the first ("right") or under it ("down"). */
+export type SplitDirection = "right" | "down";
+
+/**
+ * A workspace split in two panes (split view). The workspace keeps one flat list of tabs, each
+ * tab carrying its pane (`pane: 1`, absent = pane 0). `focused` is the pane the user works in:
+ * its active tab is `Workspace.activeTabId`, so everything that reads the active tab follows
+ * it; `otherActiveTabId` is the active tab of the other pane. Invariants: no tab has
+ * `pane: 1` without a split; each pane's active tab is one of its tabs, and a pane with tabs
+ * has one; at most one preview tab per pane; a pane emptied by closing or moving its last
+ * tab ends the split (only `splitPane` without a SQL editor leaves an empty pane).
+ */
+export interface SplitLayout {
+  direction: SplitDirection;
+  /** The first pane's share of the width (right) or height (down). */
+  ratio: number;
+  focused: PaneIndex;
+  otherActiveTabId: string | null;
+}
+
+/** The first pane's share: default, bounds and keyboard step. */
+export const SPLIT_RATIO_DEFAULT = 0.5;
+export const SPLIT_RATIO_MIN = 0.2;
+export const SPLIT_RATIO_MAX = 0.8;
+export const SPLIT_RATIO_STEP = 0.05;
 
 /**
  * A step of a workspace's back / forward history: the tab visited and, for a table tab, the
@@ -99,6 +133,8 @@ export interface Workspace {
   notice?: string | null;
   /** Tabs visited, for back / forward (absent until the first visit; not saved in the session). */
   nav?: NavHistory;
+  /** Two panes (absent/null: one). */
+  split?: SplitLayout | null;
 }
 
 interface WorkspacesState {
@@ -127,9 +163,9 @@ interface WorkspacesState {
   setActiveWorkspace: (id: string) => void;
   setSchema: (wsId: string, schema: string) => void;
   /**
-   * `preview: true` (sidebar single click) reuses the workspace's one preview tab;
-   * the default opens a pinned tab. An object already open is just activated
-   * (and pinned when opened without `preview`).
+   * Opens in the focused pane. `preview: true` (sidebar single click) reuses that pane's one
+   * preview tab; the default opens a pinned tab. An object already open is just activated,
+   * in whichever pane, which takes the focus (and pinned when opened without `preview`).
    */
   openTableTab: (wsId: string, object: ObjectRef, opts?: { preview?: boolean }) => void;
   /** Turns a preview tab into a regular one (no-op otherwise). */
@@ -148,21 +184,25 @@ interface WorkspacesState {
     trail: TrailEntry[],
     ahead?: TrailEntry[],
   ) => void;
-  /** `sql` is the initial content of the new tab (default empty). */
+  /** In the focused pane; `sql` is the initial content of the new tab (default empty). */
   openQueryTab: (wsId: string, sql?: string) => void;
+  /** The query tab opened by the user that must take the focus once its editor mounts (#39). */
+  focusTabId: string | null;
+  clearFocusTab: () => void;
   /**
    * PostgreSQL only: switches the workspace's database, closes its table tabs (they
    * would otherwise query the new database under the old title; query tabs stay, they
    * keep their own SQL sessions), then reloads its schemas and resets the current
    * schema. Rejects with the workspace unchanged when the switch itself fails. Once the
    * switch succeeded the store follows the backend: a schemas failure leaves no schemas
-   * and rejects. A second call while one runs for the same workspace is ignored. Rejects
-   * with `invalid` and calls nothing while a table tab has pending changes.
+   * and sets the workspace's notice (it resolves). Rejects with `invalid` and calls nothing
+   * while a table tab has pending changes or another switch runs for the same workspace.
    */
   switchDatabase: (wsId: string, database: string) => Promise<void>;
   /**
    * Closes a tab. A table tab with pending changes is not closed: `closeRequest` asks the
    * user first (confirmClose / cancelClose). A tab whose commit is running is not closed.
+   * Its pane activates its most recently used tab; a pane left empty ends the split.
    */
   closeTab: (wsId: string, tabId: string) => void;
   /**
@@ -178,26 +218,54 @@ interface WorkspacesState {
     tabIds?: string[];
   } | null;
   /**
-   * Closes every tab but `keepTabId` (tabs whose commit runs stay). With pending changes in
-   * any of them, asks once first (`closeRequest` with `tabIds`); cancel closes none.
+   * Closes every tab of `keepTabId`'s pane but that one (tabs whose commit runs stay). With
+   * pending changes in any of them, asks once first (`closeRequest` with `tabIds`); cancel
+   * closes none.
    */
   closeOtherTabs: (wsId: string, keepTabId: string) => void;
   /** Renames a tab to `title` trimmed; false (and nothing changes) when that is empty. */
   renameTab: (wsId: string, tabId: string, title: string) => boolean;
   /**
-   * One step back (-1) or forward (1) in the workspace's history: skips closed tabs and the
-   * tab shown; a table whose preview tab was replaced opens again in the preview tab. False
-   * when there is no such step.
+   * One step back (-1) or forward (1) in the workspace's history (one for both panes: a step
+   * in the other pane focuses it): skips closed tabs and the active tab; a table whose
+   * preview tab was replaced opens again in the focused pane's preview tab. False when
+   * there is no such step.
    */
   navigate: (wsId: string, dir: -1 | 1) => boolean;
-  /** The previous (-1) or next (1) tab in tab bar order, wrapping around. */
+  /** The previous (-1) or next (1) tab of the focused pane in tab bar order, wrapping around. */
   cycleTab: (wsId: string, dir: -1 | 1) => void;
-  /** Activates the tab at `index` in tab bar order (nothing past the last tab). */
+  /** Activates the focused pane's tab at `index` in tab bar order (nothing past its last tab). */
   activateTabAt: (wsId: string, index: number) => void;
+  /**
+   * Without a split: opens a second pane (right or down), focused, with a new query tab when
+   * the connection has a SQL editor, else empty. With one: only changes its direction.
+   */
+  splitPane: (wsId: string, direction: SplitDirection) => void;
+  /**
+   * Back to one pane, closing no tab: the second pane's tabs follow the first's, the focused
+   * pane's active tab stays active (one preview tab is kept: the active one, else the most
+   * recently used).
+   */
+  closeSplit: (wsId: string) => void;
+  /** `splitPane(wsId, "right")` without a split, else `closeSplit`. */
+  toggleSplit: (wsId: string) => void;
+  /** Focuses `pane` (its active tab becomes `activeTabId`); history and mru unchanged. */
+  focusPane: (wsId: string, pane: PaneIndex) => void;
+  focusOtherPane: (wsId: string) => void;
+  /**
+   * Moves a tab to the end of the other pane, active there, focused, and pinned. Without a
+   * split, the tab alone opens a pane on the right. Refused for the only tab of its pane.
+   */
+  moveTabToOtherPane: (wsId: string, tabId: string) => void;
+  /** The first pane's share, clamped to [SPLIT_RATIO_MIN, SPLIT_RATIO_MAX], to the hundredth. */
+  setSplitRatio: (wsId: string, ratio: number) => void;
   /** Discards the pending changes of `closeRequest` and closes its tab or workspace. */
   confirmClose: () => Promise<void>;
   cancelClose: () => void;
-  /** Activating a tab of a disconnected workspace requests its connect. */
+  /**
+   * Activates a tab, focusing its pane. Activating a tab of a disconnected workspace
+   * requests its connect.
+   */
   activateTab: (wsId: string, tabId: string) => void;
   /** Patches a query tab (no-op for table tabs). */
   updateTab: (
@@ -215,16 +283,16 @@ interface WorkspacesState {
   /** Hides the workspace's notice. */
   dismissNotice: (wsId: string) => void;
   /**
-   * Adds restored (disconnected) workspaces, skipping connections already open, and
-   * activates `activeId` unless a workspace is already active.
+   * Adds restored (disconnected) workspaces (`normalizeSplit`), skipping connections already
+   * open, and activates `activeId` unless a workspace is already active.
    */
   restoreWorkspaces: (workspaces: Workspace[], activeId: string | null) => void;
   /** Asks App to connect a disconnected workspace (no-op otherwise). */
   requestConnect: (wsId: string) => void;
   clearConnectRequest: () => void;
   /**
-   * Activates the query tab linked to the saved query `name`, else opens a new query tab
-   * titled `name` with `sql`, linked to it (Plan 4 Task 8).
+   * Activates the query tab linked to the saved query `name` (focusing its pane), else opens
+   * a new query tab in the focused pane titled `name` with `sql`, linked to it (Plan 4 Task 8).
    */
   openSavedQueryTab: (wsId: string, name: string, sql: string) => void;
   /** App-level: is the object sidebar shown? (the palette's "Toggle sidebar") */
@@ -244,6 +312,21 @@ const opening = new Map<string, Promise<void>>();
 /** Workspaces with a database switch in flight. */
 const switching = new Set<string>();
 
+/**
+ * Structure editing per dialect (mirror of `driver::structure_editing_ready`): each entry
+ * turns on with the task that ships its driver (plan 2026-12-08 structure editing: Task 8
+ * PostgreSQL, Task 9 MySQL and MariaDB, Task 10 SQLite). One entry per line, kept apart by
+ * the comment lines, so those tasks merge without conflicts.
+ */
+export const STRUCTURE_EDITING: Record<Dialect, boolean> = {
+  // Task 8
+  postgres: false,
+  // Task 9
+  mySql: false,
+  // Task 10
+  sqlite: false,
+};
+
 /** The capabilities of a SQL connection of `dialect` (mirror of `driver::capabilities`). */
 export function sqlCapabilities(dialect: Dialect): Capabilities {
   return {
@@ -256,6 +339,8 @@ export function sqlCapabilities(dialect: Dialect): Capabilities {
     databaseSwitch: dialect === "postgres",
     // A SQLite file has no network traffic.
     throughput: dialect !== "sqlite",
+    structureEditing: STRUCTURE_EDITING[dialect],
+    boards: false,
   };
 }
 
@@ -269,6 +354,8 @@ export const documentCapabilities: Capabilities = {
   documents: true,
   databaseSwitch: false,
   throughput: false,
+  structureEditing: false,
+  boards: false,
 };
 
 /**
@@ -309,6 +396,202 @@ export function defaultSchema(
 
 const touch = (mru: string[], id: string) => [id, ...mru.filter((x) => x !== id)];
 
+// ---- Split view: two panes (see `SplitLayout`) ----
+
+/** The pane a tab belongs to when its workspace is split. */
+export function paneOf(t: Tab): PaneIndex {
+  return t.pane === 1 ? 1 : 0;
+}
+
+/** The pane the user works in (0 without a split). */
+export function focusedPane(w: Workspace): PaneIndex {
+  return w.split ? w.split.focused : 0;
+}
+
+/** The tabs of `pane`, in tab bar order (without a split: every tab in pane 0, none in 1). */
+export function paneTabs(w: Workspace, pane: PaneIndex): Tab[] {
+  if (!w.split) return pane === 0 ? w.tabs : [];
+  return w.tabs.filter((t) => paneOf(t) === pane);
+}
+
+/** The active tab of `pane`. */
+export function paneActiveTabId(w: Workspace, pane: PaneIndex): string | null {
+  if (pane === focusedPane(w)) return w.activeTabId;
+  return w.split?.otherActiveTabId ?? null;
+}
+
+/** The tabs of `pane`, most recently used first (the workspace's mru, filtered). */
+export function paneMru(w: Workspace, pane: PaneIndex): string[] {
+  const ids = new Set(paneTabs(w, pane).map((t) => t.id));
+  return w.mru.filter((id) => ids.has(id));
+}
+
+const otherPane = (pane: PaneIndex): PaneIndex => (pane === 0 ? 1 : 0);
+
+/** `pane` as the field of a tab (pane 0 is the absence of the field). */
+const inPane = (pane: PaneIndex): { pane?: 1 } => (pane === 1 ? { pane: 1 } : {});
+
+/** The tab without its pane (back in pane 0). */
+function unpane(t: Tab): Tab {
+  if (t.pane === undefined) return t;
+  const copy = { ...t };
+  delete copy.pane;
+  return copy;
+}
+
+/** The pane of `t` in `w` (0 without a split). */
+const paneIn = (w: Workspace, t: Tab): PaneIndex => (w.split ? paneOf(t) : 0);
+
+function clampRatio(ratio: number): number {
+  const r = Math.min(SPLIT_RATIO_MAX, Math.max(SPLIT_RATIO_MIN, ratio));
+  return Math.round(r * 100) / 100;
+}
+
+/** `w` with `id` as the active tab of `pane`. */
+function setPaneActive(w: Workspace, pane: PaneIndex, id: string | null): Workspace {
+  if (pane === focusedPane(w)) return { ...w, activeTabId: id };
+  return w.split ? { ...w, split: { ...w.split, otherActiveTabId: id } } : w;
+}
+
+/** Focuses the other pane: the two active tabs swap places. */
+function swapFocus(w: Workspace): Workspace {
+  if (!w.split) return w;
+  const { focused, otherActiveTabId } = w.split;
+  return {
+    ...w,
+    activeTabId: otherActiveTabId,
+    split: { ...w.split, focused: otherPane(focused), otherActiveTabId: w.activeTabId },
+  };
+}
+
+/** Focuses the pane of `tabId` when it is not the focused one. */
+function focusOn(w: Workspace, tabId: string): Workspace {
+  const t = w.tabs.find((x) => x.id === tabId);
+  return w.split && t && paneOf(t) !== w.split.focused ? swapFocus(w) : w;
+}
+
+/**
+ * The tab to activate in a pane whose active tab left: of `rest` (the pane's other tabs),
+ * the most recently used, else the neighbour of the place it left (`idx`).
+ */
+function successor(mru: string[], rest: Tab[], idx: number): string | null {
+  const ids = new Set(rest.map((t) => t.id));
+  return mru.find((id) => ids.has(id)) ?? (rest[idx] ?? rest[idx - 1])?.id ?? null;
+}
+
+/**
+ * At most one preview tab per pane: the pane's active tab, else its most recently used
+ * preview tab, stays one; the others are pinned (no tab is closed).
+ */
+function onePreviewPerPane(w: Workspace): Workspace {
+  const pin = new Set<string>();
+  for (const pane of [0, 1] as const) {
+    const previews = paneTabs(w, pane).filter((t) => t.kind === "table" && t.preview);
+    if (previews.length < 2) continue;
+    const act = paneActiveTabId(w, pane);
+    const rank = (t: Tab) => {
+      if (t.id === act) return -1;
+      const i = w.mru.indexOf(t.id);
+      return i < 0 ? Number.POSITIVE_INFINITY : i;
+    };
+    const keep = previews.reduce((best, t) => (rank(t) < rank(best) ? t : best));
+    for (const t of previews) if (t !== keep) pin.add(t.id);
+  }
+  if (pin.size === 0) return w;
+  return { ...w, tabs: w.tabs.map((t) => (t.kind === "table" && pin.has(t.id) ? { ...t, preview: false } : t)) };
+}
+
+/**
+ * One pane again: the second pane's tabs after the first's, the focused pane's active tab
+ * active (else the other pane's), one preview tab at most.
+ */
+function mergePanes(w: Workspace): Workspace {
+  const tabs = [...paneTabs(w, 0), ...paneTabs(w, 1).map(unpane)];
+  const activeTabId = w.activeTabId ?? w.split?.otherActiveTabId ?? null;
+  return onePreviewPerPane({ ...w, tabs, activeTabId, split: null });
+}
+
+/**
+ * Restores the split invariants (see `SplitLayout`) on a workspace from elsewhere (the
+ * session, tests): a `pane` other than exactly 1 is dropped (the tab is in pane 0); a split
+ * that makes no sense is dropped, its ratio clamped; a pane without tabs ends it; `pane: 1`
+ * without a split is dropped; active tabs outside their pane are taken from the pane's mru;
+ * extra preview tabs of a pane are pinned. A consistent workspace comes back unchanged (the
+ * same object), so normalizing twice changes nothing more.
+ */
+export function normalizeSplit(w0: Workspace): Workspace {
+  let w = w0;
+  if (w.tabs.some((t) => t.pane !== undefined && t.pane !== 1)) {
+    w = { ...w, tabs: w.tabs.map((t) => (t.pane === 1 ? t : unpane(t))) };
+  }
+  const s = w.split;
+  if (s) {
+    const valid = (s.direction === "right" || s.direction === "down") && (s.focused === 0 || s.focused === 1);
+    const ratio = Number.isFinite(s.ratio) ? clampRatio(s.ratio) : SPLIT_RATIO_DEFAULT;
+    if (!valid) w = { ...w, split: null };
+    else if (ratio !== s.ratio) w = { ...w, split: { ...s, ratio } };
+  }
+  if (!w.split) {
+    if (w.tabs.some((t) => t.pane !== undefined)) w = { ...w, tabs: w.tabs.map(unpane) };
+  } else if (paneTabs(w, 0).length === 0 || paneTabs(w, 1).length === 0) {
+    w = mergePanes(w);
+  }
+  for (const pane of w.split ? ([0, 1] as const) : ([0] as const)) {
+    const tabs = paneTabs(w, pane);
+    const act = paneActiveTabId(w, pane);
+    if (act === null ? tabs.length === 0 : tabs.some((t) => t.id === act)) continue;
+    w = setPaneActive(w, pane, paneMru(w, pane)[0] ?? tabs[0]?.id ?? null);
+  }
+  return onePreviewPerPane(w);
+}
+
+/**
+ * The workspace without the tab `tabId` (its per-tab state is the caller's): its pane
+ * activates its most recently used tab when the tab was active there; a split whose pane
+ * it leaves empty ends.
+ */
+function withoutTab(w: Workspace, tabId: string): Workspace {
+  const gone = w.tabs.find((t) => t.id === tabId);
+  if (!gone) return w;
+  const pane = paneIn(w, gone);
+  const before = paneTabs(w, pane);
+  const rest = before.filter((t) => t !== gone);
+  const tabs = w.tabs.filter((t) => t !== gone);
+  const mru = w.mru.filter((x) => x !== tabId && tabs.some((t) => t.id === x));
+  const was = paneActiveTabId(w, pane);
+  const act = was === tabId ? successor(mru, rest, before.indexOf(gone)) : was;
+  const next = setPaneActive({ ...w, tabs, mru, nav: dropFromNav(w.nav, tabId) }, pane, act);
+  return w.split && rest.length === 0 ? mergePanes(next) : next;
+}
+
+/**
+ * Moves `tabId` to the end of the other pane, active and focused there, pinned (moving is a
+ * deliberate gesture, like the first change that pins a preview tab). Without a split, it
+ * opens a pane on the right. Unchanged for the only tab of its pane.
+ */
+function moveToOtherPane(w0: Workspace, tabId: string): Workspace {
+  const tab = w0.tabs.find((t) => t.id === tabId);
+  if (!tab) return w0;
+  const from = paneIn(w0, tab);
+  const source = paneTabs(w0, from);
+  if (source.length < 2) return w0;
+  const w = seeded(w0);
+  const split: SplitLayout = w.split ?? {
+    direction: "right",
+    ratio: SPLIT_RATIO_DEFAULT,
+    focused: 0,
+    otherActiveTabId: null,
+  };
+  const was = paneActiveTabId(w, from);
+  const rest = source.filter((t) => t !== tab);
+  const left = was === tabId ? successor(w.mru, rest, source.indexOf(tab)) : was;
+  const to = otherPane(from);
+  const base = unpane(tab);
+  const moved: Tab = base.kind === "table" ? { ...base, preview: false, ...inPane(to) } : { ...base, ...inPane(to) };
+  const tabs = [...w.tabs.filter((t) => t !== tab), moved];
+  return visit({ ...w, tabs, activeTabId: tabId, split: { ...split, focused: to, otherActiveTabId: left } }, tabId);
+}
+
 const sameObject = (a: ObjectRef, b: ObjectRef) => a.schema === b.schema && a.name === b.name;
 
 /** At most this many back / forward steps are kept per workspace. */
@@ -329,9 +612,9 @@ function seeded(w: Workspace): Workspace {
 }
 
 /**
- * Shows `tabId` (already in `w.tabs`) as a visit: active, most recent, and a new history step
- * after the current one (the forward steps are dropped). Visiting the current step again
- * only refreshes it.
+ * Shows `tabId` (already in `w.tabs`, in the focused pane) as a visit: active, most recent,
+ * and a new history step after the current one (the forward steps are dropped). Visiting the
+ * current step again only refreshes it. `show` focuses the tab's pane first.
  */
 function visit(w0: Workspace, tabId: string): Workspace {
   const w = seeded(w0);
@@ -345,6 +628,11 @@ function visit(w0: Workspace, tabId: string): Workspace {
     next = { entries, index: entries.length - 1 };
   }
   return { ...w, activeTabId: tabId, mru: touch(w.mru, tabId), nav: next };
+}
+
+/** Visits `tabId`, focusing its pane first. */
+function show(w: Workspace, tabId: string): Workspace {
+  return visit(focusOn(seeded(w), tabId), tabId);
 }
 
 /** The history without the steps of a closed tab (the same tab twice in a row collapses). */
@@ -385,9 +673,9 @@ export function canNavigate(w: Workspace, dir: -1 | 1): boolean {
 }
 
 /**
- * Puts `object` in a table tab of `w` without activating it: an open tab of it (pinned when
- * opened without `preview`), else a new tab, in place of the preview tab for `preview`.
- * `dropped`: the preview tab replaced.
+ * Puts `object` in a table tab of `w` without activating it: an open tab of it, in either
+ * pane (pinned when opened without `preview`), else a new tab in the focused pane, in place
+ * of that pane's preview tab for `preview`. `dropped`: the preview tab replaced.
  */
 function placeTable(
   w: Workspace,
@@ -402,8 +690,9 @@ function placeTable(
         : w.tabs;
     return { w: { ...w, tabs }, tabId: existing.id, dropped: null };
   }
-  const tab: Tab = { id: crypto.randomUUID(), kind: "table", object, title: object.name, preview };
-  const old = preview ? w.tabs.find((t) => t.kind === "table" && t.preview) : undefined;
+  const pane = focusedPane(w);
+  const tab: Tab = { id: crypto.randomUUID(), kind: "table", object, title: object.name, preview, ...inPane(pane) };
+  const old = preview ? w.tabs.find((t) => t.kind === "table" && t.preview && paneIn(w, t) === pane) : undefined;
   if (old) {
     return {
       w: { ...w, tabs: w.tabs.map((t) => (t.id === old.id ? tab : t)), mru: w.mru.filter((x) => x !== old.id) },
@@ -417,7 +706,7 @@ function placeTable(
 /** Forgets the view state of a preview tab that another table replaced. */
 function forgetReplaced(tabId: string) {
   useGridViews.getState().dropView(tabId);
-  useChrome.getState().dropTableView(tabId);
+  useChrome.getState().forget(tabId);
 }
 
 /** The highest `n` of the query tabs titled `strings.workspace.queryTitle(n)`. */
@@ -475,9 +764,12 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
     // Backend workspaceClose also closes the workspace's SQL sessions.
     queryCounters.delete(id);
     const closing = get().workspaces.find((w) => w.id === id);
+    const pendingFocus = get().focusTabId;
+    if (pendingFocus && closing?.tabs.some((t) => t.id === pendingFocus)) set({ focusTabId: null });
+    useChrome.getState().forget(id);
     for (const t of closing?.tabs ?? []) {
       useGridViews.getState().dropView(t.id);
-      useChrome.getState().dropTableView(t.id);
+      useChrome.getState().forget(t.id);
       useQueryRuns.getState().drop(t.id);
       usePendingChanges.getState().drop(t.id);
     }
@@ -500,23 +792,15 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
     const ws = get().workspaces.find((w) => w.id === wsId);
     const tab = ws?.tabs.find((t) => t.id === tabId);
     if (!ws || !tab) return;
+    if (get().focusTabId === tabId) set({ focusTabId: null });
     if (tab.kind === "query" && tab.sqlSessionId) {
       void ipc.sqlSessionClose(tab.sqlSessionId)?.catch(() => {});
     }
     useGridViews.getState().dropView(tabId);
     useQueryRuns.getState().drop(tabId);
     usePendingChanges.getState().drop(tabId);
-    useChrome.getState().dropTableView(tabId);
-    update(wsId, (w) => {
-      const idx = w.tabs.findIndex((t) => t.id === tabId);
-      const tabs = w.tabs.filter((t) => t.id !== tabId);
-      const mru = w.mru.filter((x) => x !== tabId && tabs.some((t) => t.id === x));
-      const activeTabId =
-        w.activeTabId === tabId
-          ? (mru[0] ?? (tabs[idx] ?? tabs[idx - 1])?.id ?? null)
-          : w.activeTabId;
-      return { ...w, tabs, activeTabId, mru, nav: dropFromNav(w.nav, tabId) };
-    });
+    useChrome.getState().forget(tabId);
+    update(wsId, (w) => withoutTab(w, tabId));
   };
 
   /**
@@ -575,7 +859,7 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
     set((s) => ({
       workspaces: s.workspaces.map((w) =>
         w.id === placeholderId
-          ? {
+          ? normalizeSplit({
               ...w,
               id: newId,
               dialect,
@@ -591,7 +875,7 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
               ...(unavailable !== null && {
                 notice: strings.session.databaseFallback(unavailable, database),
               }),
-            }
+            })
           : w,
       ),
       activeWorkspaceId: s.activeWorkspaceId === placeholderId ? newId : s.activeWorkspaceId,
@@ -669,7 +953,7 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
       update(wsId, (w) => {
         const r = placeTable(seeded(w), object, opts?.preview ?? false);
         dropped = r.dropped;
-        return visit(r.w, r.tabId);
+        return show(r.w, r.tabId);
       });
       if (dropped) forgetReplaced(dropped);
     },
@@ -695,7 +979,8 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
     },
 
     switchDatabase: async (wsId, database) => {
-      if (switching.has(wsId)) return;
+      // A second pick while one switch runs would be dropped: say so (#40).
+      if (switching.has(wsId)) throw { kind: "invalid", message: strings.workspace.switchDatabaseRunning };
       // The switch closes the table tabs; one with pending changes would only ask to
       // discard them after the backend switched (and its commit would then write to the
       // same-named table of the new database). Refuse first, as the error the sidebar
@@ -714,37 +999,51 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
         for (const t of stale) {
           if (t.kind === "table") get().closeTab(wsId, t.id);
         }
-        update(wsId, (w) => ({ ...w, database: db }));
+        // Database, schemas and schema change together (#40): the sidebar never lists the
+        // old schema on the new database. The switch itself went through even when the
+        // schemas fail: a notice says so, not "Could not switch database". Both updates
+        // normalize the split: a pane left without tabs closes (#390).
         let schemas: string[];
         try {
           schemas = await ipc.schemasList(wsId);
         } catch (e) {
-          update(wsId, (w) => ({ ...w, schemas: [], currentSchema: null }));
-          throw e;
+          const notice = strings.workspace.schemasFailedAfterSwitch(db, toAppError(e).message);
+          update(wsId, (w) => normalizeSplit({ ...w, database: db, schemas: [], currentSchema: null, notice }));
+          return;
         }
-        update(wsId, (w) => ({
-          ...w,
-          schemas,
-          currentSchema: defaultSchema(w.dialect, schemas, db),
-        }));
+        update(wsId, (w) =>
+          normalizeSplit({
+            ...w,
+            database: db,
+            schemas,
+            currentSchema: defaultSchema(w.dialect, schemas, db),
+          }),
+        );
       } finally {
         switching.delete(wsId);
       }
     },
 
-    openQueryTab: (wsId, sql = "") =>
+    openQueryTab: (wsId, sql = "") => {
+      const tabId = crypto.randomUUID();
       update(wsId, (w) => {
         const n = (queryCounters.get(wsId) ?? 0) + 1;
         queryCounters.set(wsId, n);
         const tab: Tab = {
-          id: crypto.randomUUID(),
+          id: tabId,
           kind: "query",
           title: strings.workspace.queryTitle(n),
           sql,
           sqlSessionId: null,
+          ...inPane(focusedPane(w)),
         };
         return visit({ ...w, tabs: [...w.tabs, tab] }, tab.id);
-      }),
+      });
+      if (get().workspaces.some((w) => w.tabs.some((t) => t.id === tabId))) set({ focusTabId: tabId });
+    },
+
+    focusTabId: null,
+    clearFocusTab: () => set({ focusTabId: null }),
 
     closeTab: (wsId, tabId) => {
       const tab = get().workspaces.find((w) => w.id === wsId)?.tabs.find((t) => t.id === tabId);
@@ -774,8 +1073,10 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
     cancelClose: () => set({ closeRequest: null }),
 
     closeOtherTabs: (wsId, keepTabId) => {
-      const tabs = get().workspaces.find((w) => w.id === wsId)?.tabs ?? [];
-      if (!tabs.some((t) => t.id === keepTabId)) return;
+      const w = get().workspaces.find((x) => x.id === wsId);
+      const keep = w?.tabs.find((t) => t.id === keepTabId);
+      if (!w || !keep) return;
+      const tabs = paneTabs(w, paneIn(w, keep));
       const others = tabs.filter((t) => t.id !== keepTabId && !get().isCommitting(wsId, t.id)).map((t) => t.id);
       const counts = others.map((id) => usePendingChanges.getState().count(id)).filter((n) => n > 0);
       if (counts.length > 0) {
@@ -807,12 +1108,16 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
       let dropped: string | null = null;
       update(wsId, (x) => {
         const nav = x.nav as NavHistory;
-        if (tab) return { ...x, activeTabId: tab.id, mru: touch(x.mru, tab.id), nav: { ...nav, index: at } };
-        // Its preview tab was replaced: the table comes back in the preview tab.
+        if (tab) {
+          const y = focusOn(x, tab.id);
+          return { ...y, activeTabId: tab.id, mru: touch(y.mru, tab.id), nav: { ...nav, index: at } };
+        }
+        // Its preview tab was replaced: the table comes back in the (focused pane's) preview tab.
         const r = placeTable(x, entry.object as ObjectRef, true);
         dropped = r.dropped;
+        const y = focusOn(r.w, r.tabId);
         const entries = nav.entries.map((e, i) => (i === at ? { ...e, tabId: r.tabId } : e));
-        return { ...r.w, activeTabId: r.tabId, mru: touch(r.w.mru, r.tabId), nav: { entries, index: at } };
+        return { ...y, activeTabId: r.tabId, mru: touch(y.mru, r.tabId), nav: { entries, index: at } };
       });
       if (dropped) forgetReplaced(dropped);
       get().requestConnect(wsId);
@@ -821,20 +1126,68 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
 
     cycleTab: (wsId, dir) => {
       const w = get().workspaces.find((x) => x.id === wsId);
-      if (!w || w.tabs.length === 0) return;
-      const i = w.tabs.findIndex((t) => t.id === w.activeTabId);
-      const n = w.tabs.length;
+      const tabs = w ? paneTabs(w, focusedPane(w)) : [];
+      if (!w || tabs.length === 0) return;
+      const i = tabs.findIndex((t) => t.id === w.activeTabId);
+      const n = tabs.length;
       const next = i < 0 ? (dir > 0 ? 0 : n - 1) : (i + dir + n) % n;
-      get().activateTab(wsId, w.tabs[next].id);
+      get().activateTab(wsId, tabs[next].id);
     },
 
     activateTabAt: (wsId, index) => {
-      const tab = get().workspaces.find((x) => x.id === wsId)?.tabs[index];
+      const w = get().workspaces.find((x) => x.id === wsId);
+      const tab = w && paneTabs(w, focusedPane(w))[index];
       if (tab) get().activateTab(wsId, tab.id);
     },
 
+    splitPane: (wsId, direction) => {
+      const w = get().workspaces.find((x) => x.id === wsId);
+      if (!w) return;
+      if (w.split) {
+        if (w.split.direction !== direction) update(wsId, (x) => (x.split ? { ...x, split: { ...x.split, direction } } : x));
+        return;
+      }
+      update(wsId, (x) => ({
+        ...seeded(x),
+        activeTabId: null,
+        split: { direction, ratio: SPLIT_RATIO_DEFAULT, focused: 1, otherActiveTabId: x.activeTabId },
+      }));
+      if (capabilitiesOf(w).sqlEditor) get().openQueryTab(wsId);
+    },
+
+    closeSplit: (wsId) => {
+      if (get().workspaces.find((x) => x.id === wsId)?.split) update(wsId, mergePanes);
+    },
+
+    toggleSplit: (wsId) => {
+      const w = get().workspaces.find((x) => x.id === wsId);
+      if (w?.split) get().closeSplit(wsId);
+      else if (w) get().splitPane(wsId, "right");
+    },
+
+    focusPane: (wsId, pane) => {
+      const w = get().workspaces.find((x) => x.id === wsId);
+      if (w?.split && w.split.focused !== pane) update(wsId, swapFocus);
+    },
+
+    focusOtherPane: (wsId) => {
+      const w = get().workspaces.find((x) => x.id === wsId);
+      if (w?.split) get().focusPane(wsId, otherPane(w.split.focused));
+    },
+
+    moveTabToOtherPane: (wsId, tabId) => {
+      const w = get().workspaces.find((x) => x.id === wsId);
+      if (w && moveToOtherPane(w, tabId) !== w) update(wsId, (x) => moveToOtherPane(x, tabId));
+    },
+
+    setSplitRatio: (wsId, ratio) => {
+      const w = get().workspaces.find((x) => x.id === wsId);
+      if (!w?.split || !Number.isFinite(ratio) || clampRatio(ratio) === w.split.ratio) return;
+      update(wsId, (x) => (x.split ? { ...x, split: { ...x.split, ratio: clampRatio(ratio) } } : x));
+    },
+
     activateTab: (wsId, tabId) => {
-      update(wsId, (w) => (w.tabs.some((t) => t.id === tabId) ? visit(w, tabId) : w));
+      update(wsId, (w) => (w.tabs.some((t) => t.id === tabId) ? show(w, tabId) : w));
       get().requestConnect(wsId);
     },
 
@@ -852,7 +1205,7 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
       for (const w of list) {
         if (open.has(w.connectionId)) continue;
         open.add(w.connectionId);
-        added.push(w);
+        added.push(normalizeSplit(w));
         queryCounters.set(w.id, lastQueryNumber(w.tabs));
       }
       set((s) => ({
@@ -874,7 +1227,7 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
     openSavedQueryTab: (wsId, name, sql) =>
       update(wsId, (w) => {
         const linked = w.tabs.find((t) => t.kind === "query" && t.savedName === name);
-        if (linked) return visit(w, linked.id);
+        if (linked) return show(w, linked.id);
         const tab: Tab = {
           id: crypto.randomUUID(),
           kind: "query",
@@ -883,6 +1236,7 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
           sqlSessionId: null,
           savedName: name,
           savedSql: sql,
+          ...inPane(focusedPane(w)),
         };
         return visit({ ...w, tabs: [...w.tabs, tab] }, tab.id);
       }),
