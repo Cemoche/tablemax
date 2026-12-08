@@ -859,3 +859,23 @@ test("Ctrl+Tab moves the highlight with the active tab, also after a row was cli
   expect(item("Accounts")).toHaveAttribute("aria-selected", "true");
   expect(item("orders")).toHaveAttribute("aria-selected", "false");
 });
+
+test("a database switch lists the new database once, never with the old schema (#40)", async () => {
+  vi.mocked(ipc.workspaceSwitchDatabase).mockResolvedValue({ workspaceId: "w1", dialect: "postgres", database: "other" } as never);
+  useWorkspaces.setState({ workspaces: [{ ...workspace, database: "app", currentSchema: "audit" }] });
+  const Live = () => <ObjectSidebar workspace={useWorkspaces((s) => s.workspaces[0])} />;
+  render(<Live />);
+  await screen.findByRole("treeitem", { name: "orders" });
+  expect(ipc.objectsList).toHaveBeenCalledTimes(1);
+  vi.mocked(ipc.schemasList).mockResolvedValue(["public"]);
+  await act(() => useWorkspaces.getState().switchDatabase("w1", "other"));
+  await waitFor(() => expect(ipc.objectsList).toHaveBeenCalledTimes(2));
+  expect(vi.mocked(ipc.objectsList).mock.calls).toEqual([
+    ["w1", "audit"],
+    ["w1", "public"],
+  ]);
+  expect(vi.mocked(ipc.routinesList).mock.calls).toEqual([
+    ["w1", "audit"],
+    ["w1", "public"],
+  ]);
+});
