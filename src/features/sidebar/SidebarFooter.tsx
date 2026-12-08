@@ -80,9 +80,9 @@ export function SidebarFooter({ workspace }: { workspace: Workspace }) {
             ...(sqlEditor ? [{ label: S.newQuery, run: newQuery }] : []),
             { label: S.refresh, run: () => refreshSidebar(workspace) },
           ]}
-          onClose={(reason) => {
+          onClose={(reason, pressed) => {
             setMenu(null);
-            restoreFocusOnClose(reason, () => more.current?.focus());
+            restoreFocusOnClose(reason, () => more.current?.focus(), pressed);
           }}
         />
       )}

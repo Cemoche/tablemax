@@ -94,3 +94,24 @@ test("a press outside the ⌄ menu gives the focus back only when nothing else t
   await act(() => new Promise((r) => setTimeout(r, 20)));
   expect(editor).toHaveFocus();
 });
+
+test("outside_press_focus_follows_the_pressed_control: a press on + while the ⌄ menu is open leaves the focus on + (#158)", async () => {
+  render(<SidebarFooter workspace={ws} />);
+  const more = screen.getByRole("button", { name: S.more });
+  const add = screen.getByRole("button", { name: S.newQuery });
+  await userEvent.click(more);
+  expect(screen.getByRole("menu")).toBeInTheDocument();
+  const focused: string[] = [];
+  more.addEventListener("focus", () => focused.push("more"));
+  add.addEventListener("focus", () => focused.push("add"));
+  // WebKit on macOS: a pressed button gets the events and no focus.
+  fireEvent.mouseDown(add);
+  fireEvent.mouseUp(add);
+  fireEvent.click(add);
+  expect(screen.queryByRole("menu")).toBeNull();
+  await act(() => new Promise((r) => setTimeout(r, 20)));
+  // The button did its work, and the focus is on it without a stop on ⌄.
+  expect(useWorkspaces.getState().workspaces[0].tabs).toHaveLength(1);
+  expect(add).toHaveFocus();
+  expect(focused).toEqual(["add"]);
+});

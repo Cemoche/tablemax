@@ -65,12 +65,17 @@ export function GridContextMenu({ x, y, label, items, onClose }: Props) {
   const opener = useRef<Element | null>(null);
   if (opener.current === null) opener.current = document.activeElement;
 
-  const close = (reason: MenuCloseReason) => {
+  /** `pressed`: the target of the outside press that closes the menu (reason "outside"). */
+  const close = (reason: MenuCloseReason, pressed?: EventTarget | null) => {
     closeRef.current(reason);
     const el = opener.current;
-    restoreFocusOnClose(reason, () => {
-      if (el instanceof HTMLElement && el.isConnected && el !== document.body) el.focus();
-    });
+    restoreFocusOnClose(
+      reason,
+      () => {
+        if (el instanceof HTMLElement && el.isConnected && el !== document.body) el.focus();
+      },
+      pressed,
+    );
   };
   const closeOn = useRef(close);
   closeOn.current = close;
@@ -94,7 +99,7 @@ export function GridContextMenu({ x, y, label, items, onClose }: Props) {
       }
     };
     const onDown = (e: MouseEvent) => {
-      if (ref.current && !ref.current.contains(e.target as Node)) closeOn.current("outside");
+      if (ref.current && !ref.current.contains(e.target as Node)) closeOn.current("outside", e.target);
     };
     window.addEventListener("keydown", onKey);
     window.addEventListener("mousedown", onDown);

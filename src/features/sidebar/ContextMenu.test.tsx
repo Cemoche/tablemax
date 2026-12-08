@@ -1,4 +1,4 @@
-import { render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useRef, useState } from "react";
 import { expect, test, vi } from "vitest";
@@ -22,9 +22,9 @@ function Row({ onRun = () => {} }: { onRun?: () => void }) {
             { heading: "Copy" },
             { label: "Name", ariaLabel: "Copy name", run: () => {}, indent: true },
           ]}
-          onClose={(reason) => {
+          onClose={(reason, pressed) => {
             setOpen(false);
-            restoreFocusOnClose(reason, () => row.current?.focus());
+            restoreFocusOnClose(reason, () => row.current?.focus(), pressed);
           }}
         />
       )}
@@ -83,4 +83,135 @@ test("the menu stays inside the window and scrolls when taller than it", () => {
   } finally {
     vi.restoreAllMocks();
   }
+});
+
+/** A press as WebKit on macOS delivers it on a button: the events, and no focus change. */
+const pressLikeWebKit = (el: Element) => {
+  fireEvent.mouseDown(el);
+  fireEvent.mouseUp(el);
+  fireEvent.click(el);
+};
+const settle = () => act(() => new Promise((r) => setTimeout(r, 20)));
+
+test("outside_press_focus_follows_the_pressed_control: a button WebKit leaves unfocused takes the focus, not the row (#158)", async () => {
+  render(<Row />);
+  const row = screen.getByRole("button", { name: "row" });
+  const after = screen.getByRole("button", { name: "after" });
+  await userEvent.click(row);
+  expect(screen.getByRole("menuitem", { name: "Open" })).toHaveFocus();
+  const focused: string[] = [];
+  row.addEventListener("focus", () => focused.push("row"));
+  after.addEventListener("focus", () => focused.push("after"));
+  pressLikeWebKit(after);
+  expect(screen.queryByRole("menu")).toBeNull();
+  await settle();
+  // The pressed control has the focus, and the row never took it on the way.
+  expect(after).toHaveFocus();
+  expect(focused).toEqual(["after"]);
+});
+
+test("an outside press inside a control focuses the control (its icon was pressed)", async () => {
+  render(
+    <>
+      <Row />
+      <button type="button" aria-label="with icon">
+        <svg data-testid="glyph" />
+      </button>
+    </>,
+  );
+  await userEvent.click(screen.getByRole("button", { name: "row" }));
+  pressLikeWebKit(screen.getByTestId("glyph"));
+  await settle();
+  expect(screen.getByRole("button", { name: "with icon" })).toHaveFocus();
+});
+
+test("an outside press on a control that cannot take the focus gives it back to the row", async () => {
+  render(
+    <>
+      <Row />
+      <button type="button" disabled>
+        off
+      </button>
+    </>,
+  );
+  const row = screen.getByRole("button", { name: "row" });
+  await userEvent.click(row);
+  pressLikeWebKit(screen.getByRole("button", { name: "off" }));
+  await settle();
+  expect(row).toHaveFocus();
+});
+
+test("an outside press on a control removed by its own press gives the focus back to the row", async () => {
+  function Vanishing() {
+    const [shown, setShown] = useState(true);
+    return shown ? (
+      <button type="button" onMouseDown={() => setShown(false)}>
+        gone
+      </button>
+    ) : null;
+  }
+  render(
+    <>
+      <Row />
+      <Vanishing />
+    </>,
+  );
+  const row = screen.getByRole("button", { name: "row" });
+  await userEvent.click(row);
+  fireEvent.mouseDown(screen.getByRole("button", { name: "gone" }));
+  await settle();
+  expect(row).toHaveFocus();
+});
+
+test("a control that took the focus itself keeps it: the pressed control is not forced over it", async () => {
+  // The press on "opens a field" moves the focus to a field (as a button opening a popover
+  // does on click): the menu must not pull it back to the pressed button.
+  function Opener() {
+    const field = useRef<HTMLInputElement>(null);
+    return (
+      <>
+        <button type="button" onMouseDown={() => field.current?.focus()}>
+          opens a field
+        </button>
+        <input ref={field} aria-label="field" />
+      </>
+    );
+  }
+  render(
+    <>
+      <Row />
+      <Opener />
+    </>,
+  );
+  await userEvent.click(screen.getByRole("button", { name: "row" }));
+  fireEvent.mouseDown(screen.getByRole("button", { name: "opens a field" }));
+  await settle();
+  expect(screen.getByRole("textbox", { name: "field" })).toHaveFocus();
+});
+
+test("restoreFocusOnClose: only an outside press follows a pressed control", async () => {
+  render(
+    <>
+      <button type="button">opener</button>
+      <button type="button">pressed</button>
+    </>,
+  );
+  const opener = screen.getByRole("button", { name: "opener" });
+  const pressed = screen.getByRole("button", { name: "pressed" });
+  // Escape, Tab and an item give the focus back at once, whatever was pressed before.
+  for (const reason of ["escape", "tab", "item"] as const) {
+    (document.activeElement as HTMLElement | null)?.blur();
+    restoreFocusOnClose(reason, () => opener.focus(), pressed);
+    expect(opener).toHaveFocus();
+  }
+  // An outside close without a press (the lists reloaded under the menu): back to the opener.
+  (document.activeElement as HTMLElement).blur();
+  restoreFocusOnClose("outside", () => opener.focus());
+  await settle();
+  expect(opener).toHaveFocus();
+  // A press on what takes no focus at all (the page's background): back to the opener too.
+  (document.activeElement as HTMLElement).blur();
+  restoreFocusOnClose("outside", () => opener.focus(), document.body);
+  await settle();
+  expect(opener).toHaveFocus();
 });

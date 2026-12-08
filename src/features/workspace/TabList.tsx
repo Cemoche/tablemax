@@ -47,7 +47,7 @@ export function TabList({ workspace, pane = 0 }: { workspace: Workspace; pane?: 
     const onDown = (e: MouseEvent) => {
       if (root.current?.contains(e.target as Node)) return;
       closeRef.current(false);
-      restoreFocusOnClose("outside", () => button.current?.focus());
+      restoreFocusOnClose("outside", () => button.current?.focus(), e.target);
     };
     document.addEventListener("mousedown", onDown);
     return () => document.removeEventListener("mousedown", onDown);

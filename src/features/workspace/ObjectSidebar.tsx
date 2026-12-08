@@ -417,10 +417,10 @@ export function ObjectSidebar({ workspace }: { workspace: Workspace }) {
           label={S.menuLabel}
           anchor={menu.anchor}
           items={menuItems(menu.entry)}
-          onClose={(reason) => {
+          onClose={(reason, pressed) => {
             setMenu(null);
             const { entry, row } = menu;
-            restoreFocusOnClose(reason, () => tree.current?.focusKey(entryKey(entry), row));
+            restoreFocusOnClose(reason, () => tree.current?.focusKey(entryKey(entry), row), pressed);
           }}
         />
       )}
