@@ -13,7 +13,11 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   `dml.rs`: row changes from the grid (`RowChange` → UPDATE/INSERT/DELETE, display-only
   preview, full cell value statements); `Session::apply` runs them in one transaction.
 - `ssh/` — tunnels with russh (`tunnel.rs`), `~/.ssh/config` aliases (`config.rs`),
-  host key checks (`known_hosts.rs`).
+  host key checks (`known_hosts.rs`), MongoDB's loopback end of a tunnel (`socks.rs`).
+  A tunnel is never a forwarder on a local port (#151, see "Loopback listeners").
+- `relay.rs` — the connections to a server that the app opens itself (`Route`: over TCP
+  to count the bytes, or on an SSH channel) and the one-connection relay MySQL needs
+  (`OneShot`); `traffic.rs` — byte counters of a workspace.
 - `import/` — connection import from other tools' exports (`tableplus.rs`, `rncryptor.rs`);
   parsed secrets stay in memory in the backend only.
 - `manager.rs` — `SessionManager`: open workspaces, dedicated SQL sessions, batches,
@@ -72,6 +76,19 @@ A new command = function in `commands.rs` + entry in `tauri::generate_handler!` 
   `HeldSecret` in `manager.rs`, `SshAuthMaterial` in `ssh/tunnel.rs`) and a test proving it.
 - Secrets are read from the keyring right before connecting; they are never written to
   `app.db` or any file.
+
+## Loopback listeners
+
+A port on `127.0.0.1` can be dialed by any local process and by other local users: one
+that forwards what connects to it is a way into the server's network (through SSH, the
+network behind the SSH server). So:
+
+- Prefer no listener: give the driver a stream (`relay::Route::connect`, as PostgreSQL does).
+- A driver that only dials TCP gets a `relay::OneShot` per connection, and calls
+  `confirm()` once connected; never a listener that outlives the connection attempt.
+- A driver that dials whenever it wants (MongoDB) goes through `ssh::socks`, which asks
+  every connection for a secret of this process.
+- Bind such a listener with `TcpSocket` (no `SO_REUSEADDR`), never `TcpListener::bind`.
 
 ## TLS
 
