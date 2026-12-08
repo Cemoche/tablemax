@@ -1,6 +1,8 @@
 import { describe, expect, test } from "vitest";
-import type { CellValue } from "./types";
+import fixture from "../../src-tauri/tests/fixtures/transfer/formats.json";
+import type { CellValue, Dialect, ObjectRef } from "./types";
 import { toCsv, toInsert, toJson, toMarkdown, toTsv } from "./copyFormats";
+import { qualifiedObject, quoteIdent } from "./sqlIdent";
 
 const T = (v: string): CellValue => ({ t: "text", v });
 const N: CellValue = { t: "null" };
@@ -282,5 +284,79 @@ describe("INSERT quoting per engine (Copy rows as INSERT)", () => {
     expect(toInsert("sqlite", { schema: "main", name: "t" }, names, [row])).toBe(
       'INSERT INTO "main"."t" ("na""me", "fl`ag", "n") VALUES (\'O\'\'Brien \\ x\', 0, NULL);',
     );
+  });
+});
+
+/**
+ * One case of `src-tauri/tests/fixtures/transfer/formats.json`, the file the export
+ * writers of the backend are tested against too (`formats_match_the_shared_fixture` in
+ * `src-tauri/src/transfer/formats.rs`): `copy` is what the copies of this file give,
+ * `file` what an export writes.
+ */
+interface FormatCase {
+  name: string;
+  dialect: Dialect;
+  object: ObjectRef;
+  columns: string[];
+  rows: CellValue[][];
+  copy: { csv: string; csvHeader: string; tsv: string; json: string; insert: string };
+  /** `csv`: default options; `tsv`: tab and LF; `insert3`: three rows per statement. */
+  file: { csv: string; tsv: string; json: string; insert: string; insert3: string };
+}
+
+describe("copy formats and export files (shared fixture)", () => {
+  const cases = fixture as unknown as FormatCase[];
+
+  // An exported file is the copy plus the differences a file needs, and nothing else.
+  // 1. Every record ends with a line break, the last one too. 2. A record made of one
+  // empty field is written `""` (CSV readers skip an empty line).
+  const fileDelimited = (c: FormatCase, to: typeof toCsv, eol: string) =>
+    [to(c.columns, []), ...c.rows.map((row) => to(c.columns, [row], { header: false }))]
+      .map((record) => (record === "" ? '""' : record) + eol)
+      .join("");
+  // 3. Several rows per INSERT: the tuples of the copy's statements, one per line.
+  const fileInsertBy = (c: FormatCase, n: number) => {
+    const head = `INSERT INTO ${qualifiedObject(c.dialect, c.object)} (${c.columns
+      .map((name) => quoteIdent(c.dialect, name))
+      .join(", ")}) VALUES`;
+    const tuples = c.rows.map((row) => {
+      const statement = toInsert(c.dialect, c.object, c.columns, [row]);
+      expect(statement.startsWith(`${head} (`) && statement.endsWith(");"), c.name).toBe(true);
+      return statement.slice(head.length + 1, -1);
+    });
+    let out = "";
+    for (let i = 0; i < tuples.length; i += n) out += `${head}\n${tuples.slice(i, i + n).join(",\n")};\n`;
+    return out;
+  };
+
+  test("copy_formats_match_the_shared_fixture", () => {
+    expect(cases.length).toBeGreaterThanOrEqual(40);
+    expect(new Set(cases.map((c) => c.name)).size).toBe(cases.length);
+    for (const c of cases) {
+      // The copies give the fixture's text…
+      expect(toCsv(c.columns, c.rows, { header: false }), c.name).toBe(c.copy.csv);
+      expect(toCsv(c.columns, c.rows), c.name).toBe(c.copy.csvHeader);
+      expect(toTsv(c.columns, c.rows), c.name).toBe(c.copy.tsv);
+      expect(toJson(c.columns, c.rows), c.name).toBe(c.copy.json);
+      expect(toInsert(c.dialect, c.object, c.columns, c.rows), c.name).toBe(c.copy.insert);
+      // … and the files are those copies with the differences above.
+      expect(c.file.csv, c.name).toBe(fileDelimited(c, toCsv, "\r\n"));
+      expect(c.file.tsv, c.name).toBe(fileDelimited(c, toTsv, "\n"));
+      expect(c.file.json, c.name).toBe(`${c.copy.json}\n`);
+      expect(c.file.insert, c.name).toBe(c.copy.insert === "" ? "" : `${c.copy.insert}\n`);
+      expect(c.file.insert3, c.name).toBe(fileInsertBy(c, 3));
+    }
+  });
+
+  test("the fixture covers every dialect and holds no truncated value", () => {
+    for (const dialect of ["postgres", "mySql", "sqlite", "sqlServer"] as const) {
+      expect(cases.some((c) => c.dialect === dialect), dialect).toBe(true);
+    }
+    // A truncated value is copied as its preview but refused by an export: no case has one.
+    const truncated = (v: CellValue) =>
+      v.t === "longText" || (v.t === "bytes" && v.v.hexPreview.length !== v.v.len * 2);
+    expect(cases.flatMap((c) => c.rows.flat()).filter(truncated)).toEqual([]);
+    // Every row has one cell per column (a copy pads a short row, an export refuses it).
+    expect(cases.filter((c) => c.rows.some((row) => row.length !== c.columns.length))).toEqual([]);
   });
 });
