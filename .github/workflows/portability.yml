@@ -48,7 +48,7 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm test
       - name: Type check (the TypeScript half of pnpm lint)
-        run: pnpm exec tsc --noEmit
+        run: pnpm exec tsc --noEmit && pnpm exec tsc -p tsconfig.node.json --noEmit
 
   clippy:
     name: Clippy (${{ matrix.os }})
