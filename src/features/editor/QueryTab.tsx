@@ -417,11 +417,10 @@ export function QueryTab({ workspace, tab }: Props) {
           <WandSparkles aria-hidden size={14} strokeWidth={1.6} />
           {strings.query.beautify}
         </button>
-        {notice && (
-          <span role="status" className="min-w-0 truncate text-sm text-warning">
-            {notice}
-          </span>
-        )}
+        {/* Mounted empty: a live region announces what changes in it, not its own arrival. */}
+        <span role="status" className="min-w-0 truncate text-sm text-warning">
+          {notice}
+        </span>
         <span className="ml-auto flex min-w-0 items-center gap-1 text-sm">
           {linkedName && (
             <span className="truncate text-muted" {...tip(strings.savedQueries.linked(linkedName))}>
