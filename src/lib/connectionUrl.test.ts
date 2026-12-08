@@ -1,5 +1,5 @@
 import { expect, test } from "vitest";
-import { parseConnectionUrl, toConnectionUrl } from "./connectionUrl";
+import { importConnectionUrl, looksLikeUrl, parseConnectionUrl, splitCommaPort, toConnectionUrl } from "./connectionUrl";
 import { strings } from "./strings";
 import type { ConnectionConfig } from "./types";
 
@@ -70,6 +70,62 @@ test("verify-ca on mysql becomes verify-full with a warning", () => {
   const r = parseConnectionUrl("mariadb://u@db.example.com/app?sslmode=verify-ca");
   expect(r.config).toMatchObject({ kind: "mariaDb", ssl: { mode: "verifyFull" } });
   expect(r.warnings).toEqual(["verify-ca is not supported for MySQL; using verify-full"]);
+});
+
+test("a SQL Server URL's server,port is its host and port; port 0 and a stray comma are not a URL (#327)", () => {
+  expect(parseConnectionUrl("sqlserver://sa:pw@db.example.com,1444/shop").config).toMatchObject({
+    kind: "sqlServer",
+    host: "db.example.com",
+    port: 1444,
+    database: "shop",
+  });
+  const bad = [
+    "sqlserver://sa:pw@db.example.com:0/shop",
+    "sqlserver://sa:pw@db.example.com,0/shop",
+    "sqlserver://sa:pw@db.example.com,70000/shop",
+    "sqlserver://sa:pw@db.example.com,abc/shop",
+    "sqlserver://sa:pw@db.example.com,1444:1445/shop",
+    "mssql://sa:pw@a,b,1433/shop",
+  ];
+  for (const url of bad) expect(() => parseConnectionUrl(url), url).toThrow(strings.url.invalid);
+  // The other engines' hosts are read as before.
+  expect(parseConnectionUrl("postgresql://u@h:0/db").config.port).toBe(0);
+});
+
+test("splitCommaPort: server,port with a port from 1 to 65535, nothing else", () => {
+  expect(splitCommaPort("db.example.com,1433")).toEqual({ host: "db.example.com", port: 1433 });
+  expect(splitCommaPort(" 10.0.0.5, 50123 ")).toEqual({ host: "10.0.0.5", port: 50123 });
+  for (const host of ["db.example.com", "db,0", "db,65536", "db,", ",1433", "db,14a", "a,b,1433", "db,1433,"]) {
+    expect(splitCommaPort(host), host).toBeNull();
+  }
+});
+
+test("importConnectionUrl: one answer for the dialog and a paste in Host; an experimental engine's URL only with its flag", () => {
+  const off = {};
+  expect(importConnectionUrl("postgresql://me:pw@localhost/app", off)).toMatchObject({
+    ok: { config: { kind: "postgres", host: "localhost" }, password: "pw" },
+  });
+  for (const url of ["sqlserver://sa:s3cret@db.example.com/shop", "  MSSQL://sa:s3cret@db.example.com/shop"]) {
+    // As any unknown scheme: nothing names the engine, nothing of the URL is repeated.
+    expect(importConnectionUrl(url, off)).toEqual({ error: strings.url.invalid });
+    expect(importConnectionUrl(url, { mongodb: true })).toEqual({ error: strings.url.invalid });
+    expect(importConnectionUrl(url, { sqlserver: true })).toMatchObject({
+      ok: { config: { kind: "sqlServer", host: "db.example.com" }, password: "s3cret" },
+    });
+  }
+  expect(importConnectionUrl("mongodb://u:s3cret@h/db", off)).toEqual({ error: strings.url.mongoOff });
+  expect(importConnectionUrl("mongodb://u:s3cret@h/db", { mongodb: true })).toMatchObject({ ok: { password: "s3cret" } });
+  for (const url of ["https://u:s3cret@example.com/x", "sqlserver://sa:s3cret@srv\\SQLEXPRESS/shop", "not a url"]) {
+    const answer = importConnectionUrl(url, { mongodb: true, sqlserver: true });
+    expect(answer, url).toEqual({ error: strings.url.invalid });
+  }
+  // What a paste in Host takes for a URL: any scheme://, with or without a space before.
+  for (const text of ["postgresql://h", " sqlserver://h", "https://example.com", "x+y.z-1://h"]) {
+    expect(looksLikeUrl(text), text).toBe(true);
+  }
+  for (const text of ["db.example.com", "sa:pw@db.example.com", "tcp:db.example.com", "::1", "/var/run/postgresql", ""]) {
+    expect(looksLikeUrl(text), text).toBe(false);
+  }
 });
 
 test("parses_and_writes_sqlserver_urls", () => {

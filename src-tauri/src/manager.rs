@@ -36,8 +36,10 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use serde::Serialize;
+use tokio::task::JoinSet;
 use tokio::time::Instant;
 
+use crate::boards::{self, Board, BoardSaveOutcome, BoardSummary};
 use crate::driver::catalog::{CATALOG_TTL, Catalog, CatalogCache, DbRoutine};
 use crate::driver::dml::{
     ApplyOutcome, RowChange, RowKey, STALE_ROW, build_cell_size, build_cell_value, build_change,
@@ -69,6 +71,7 @@ use crate::store::{
     self, ConnectionConfig, ConnectionStore, PasswordMode, SshSettings, same_identity,
 };
 use crate::traffic::{RateWindow, Throughput, Traffic};
+use crate::transfer::jobs::Transfers;
 use crate::value::{CellValue, MAX_EDIT_BYTES, filtered_count_cap};
 
 /// `changes_apply` while another commit of the same workspace is running.
@@ -78,6 +81,13 @@ pub const COMMIT_ALREADY_RUNNING: &str = "a commit is already running in this wo
 pub const CANCEL_RESEND_INTERVAL: Duration = Duration::from_millis(100);
 /// Upper bound on how long `cancel` keeps re-sending.
 pub const CANCEL_TIMEOUT: Duration = Duration::from_secs(5);
+/// Upper bound on waiting for a connection to close: a driver's close may wait for the
+/// statement in flight (MySQL takes the connection lock), which may ignore its cancel.
+/// Closing a busy session first cancels (up to [`CANCEL_TIMEOUT`]), so it takes up to
+/// 10 s in all.
+pub const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+/// `cancel` when the statement still runs at [`CANCEL_TIMEOUT`].
+pub const CANCEL_TIMED_OUT: &str = "cancel timed out: the statement is still running";
 const POLL: Duration = Duration::from_millis(10);
 /// Upper bound on opening an SSH tunnel (config, connect, key exchange, auth), so a
 /// stalled server cannot hold a workspace (and its close) forever.
@@ -221,7 +231,8 @@ struct Reconnect {
 
 impl Reconnect {
     /// Points `config` at the switched-to database. Call after `unbind_stale_keyring`,
-    /// which compares `config` with the saved connection.
+    /// and read the secrets with the config from before: both compare it with the saved
+    /// connection.
     fn apply_database(&mut self) {
         if let Some(db) = self.database.take() {
             self.config.database = Some(db);
@@ -337,6 +348,19 @@ pub struct SessionManager {
     queries_dir: Option<PathBuf>,
     /// Completion catalogs per `(workspace, schema)`.
     catalogs: CatalogCache,
+    /// Running file exports and imports, and the files picked for an import.
+    transfers: Arc<Transfers>,
+    /// Held (inside the blocking work, never across an `.await`) by a save or a delete of
+    /// a connection, which writes the keyring then the row, and by each keyring read with
+    /// its identity check ([`Self::bound_secret`]): a read never sees a connection half
+    /// saved, its old identity with its new secret.
+    identity: Arc<Mutex<()>>,
+}
+
+/// Takes the connection identity lock ([`SessionManager::identity`]).
+fn lock_identity(identity: &Mutex<()>) -> MutexGuard<'_, ()> {
+    // It guards no data: a poisoned lock is as good as a clean one.
+    identity.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 fn workspace_not_found(id: &str) -> AppError {
@@ -553,16 +577,25 @@ fn ssh_of(cfg: &ConnectionConfig) -> Option<&SshSettings> {
 /// Records `cancel_requested` on the batch first (so no further statement starts,
 /// even if another cancel loop is already active), then sends the driver cancel and
 /// re-sends it every [`CANCEL_RESEND_INTERVAL`] until the in-flight statement
-/// returns, for at most [`CANCEL_TIMEOUT`]. Only the re-send loop is deduplicated.
-/// On timeout the request stays recorded (the batch stops after the statement); the
-/// last canceller error, if any, is returned.
+/// returns, for at most [`CANCEL_TIMEOUT`]. On timeout the request stays recorded (the
+/// batch stops after the statement) but the statement still runs, so it is an error: the
+/// last canceller error if any, else Connection [`CANCEL_TIMED_OUT`]. Only the re-send
+/// loop is deduplicated: a cancel made while another one re-sends waits for that loop and
+/// has the same contract (Ok once the statement returned, else Connection
+/// [`CANCEL_TIMED_OUT`]).
 async fn request_cancel(entry: &SqlSession) -> AppResult<()> {
     let Some(ctl) = entry.current().clone() else {
         return Ok(());
     };
     ctl.cancel_requested.store(true, SeqCst);
     if ctl.cancelling.swap(true, SeqCst) {
-        // Another loop is already re-sending for this batch.
+        // Another loop is already re-sending for this batch: wait for its outcome.
+        while ctl.cancelling.load(SeqCst) && ctl.in_statement.load(SeqCst) {
+            tokio::time::sleep(POLL).await;
+        }
+        if ctl.in_statement.load(SeqCst) {
+            return Err(AppError::new(ErrorKind::Connection, CANCEL_TIMED_OUT));
+        }
         return Ok(());
     }
     // Count the loop before reading `in_statement`: a batch starting after this point
@@ -574,7 +607,9 @@ async fn request_cancel(entry: &SqlSession) -> AppResult<()> {
     while ctl.in_statement.load(SeqCst) {
         let now = Instant::now();
         if now >= deadline {
-            return last_err.map_or(Ok(()), Err);
+            return Err(
+                last_err.unwrap_or_else(|| AppError::new(ErrorKind::Connection, CANCEL_TIMED_OUT))
+            );
         }
         last_err = match tokio::time::timeout(deadline - now, entry.canceller.cancel()).await {
             Ok(Ok(())) => None,
@@ -592,10 +627,51 @@ async fn request_cancel(entry: &SqlSession) -> AppResult<()> {
     Ok(())
 }
 
-/// Stops whatever runs on the session, then closes its connection.
+/// Stops whatever runs on the session, then closes its connection ([`close_bounded`]):
+/// up to [`CANCEL_TIMEOUT`] + [`CLOSE_TIMEOUT`] (10 s) when the statement ignores both.
 async fn shutdown_sql(entry: &SqlSession) -> AppResult<()> {
     let _ = request_cancel(entry).await;
-    entry.session.close().await
+    close_bounded(AnySession::Sql(entry.session.clone())).await
+}
+
+/// Closes `session`, waiting at most [`CLOSE_TIMEOUT`]: a driver's close may wait for a
+/// statement that ignored its cancel. The close runs in a task of its own, so past the
+/// bound it still completes in the background once that statement returns; nothing uses
+/// the connection any more, so that is not an error.
+async fn close_bounded(session: AnySession) -> AppResult<()> {
+    // Past the bound this close is abandoned to the background. The stuck statement can
+    // still commit when it is an autocommit write or a COMMIT (unavoidable, as before);
+    // inside an explicit transaction nothing more is sent, so the server rolls it back
+    // only when the connection is torn down (no explicit ROLLBACK; on a direct MySQL
+    // connection its row locks are held until then). Through SSH the tunnel may close
+    // before the abandoned close finishes, which only ends that connection sooner.
+    let close = tokio::spawn(async move { session.base().close().await });
+    match tokio::time::timeout(CLOSE_TIMEOUT, close).await {
+        Ok(Ok(closed)) => closed,
+        Ok(Err(e)) => Err(AppError::new(ErrorKind::Io, e.to_string())),
+        Err(_) => Ok(()),
+    }
+}
+
+/// Ends a browse rebuild ([`SessionManager::browse_any`]): closes the replaced connection
+/// (`old`, already gone) and returns `fresh`; or, when the workspace was closed while
+/// `fresh` was being opened (`old` = `None`), closes `fresh` and reports the workspace
+/// NotFound. Each close is [`close_bounded`].
+async fn settle_browse_swap(
+    workspace_id: &str,
+    old: Option<AnySession>,
+    fresh: AnySession,
+) -> AppResult<AnySession> {
+    match old {
+        Some(old) => {
+            let _ = close_bounded(old).await;
+            Ok(fresh)
+        }
+        None => {
+            let _ = close_bounded(fresh).await;
+            Err(workspace_not_found(workspace_id))
+        }
+    }
 }
 
 /// The whole value of one cell through `browse` (see [`SessionManager::cell_value`]).
@@ -658,7 +734,14 @@ impl SessionManager {
             state: Mutex::new(State::default()),
             queries_dir: None,
             catalogs: CatalogCache::new(CATALOG_TTL),
+            transfers: Arc::new(Transfers::new()),
+            identity: Arc::default(),
         }
+    }
+
+    /// The file transfer jobs (export, import) of every workspace.
+    pub fn transfers(&self) -> Arc<Transfers> {
+        self.transfers.clone()
     }
 
     /// Replaces the catalog cache lifetime (tests).
@@ -712,8 +795,16 @@ impl SessionManager {
     ) -> AppResult<ConnectionConfig> {
         check_mongo_config(&cfg)?;
         check_redis_config(&cfg)?;
-        let (st, sec) = (self.store.clone(), self.secrets.clone());
-        blocking(move || store::save_connection(&st, sec.as_ref(), cfg, password, ssh_secret)).await
+        let (st, sec, identity) = (
+            self.store.clone(),
+            self.secrets.clone(),
+            self.identity.clone(),
+        );
+        blocking(move || {
+            let _identity = lock_identity(&identity);
+            store::save_connection(&st, sec.as_ref(), cfg, password, ssh_secret)
+        })
+        .await
     }
 
     /// Reads the TablePlus export at `path` (decrypted with `password`) and keeps its
@@ -792,7 +883,7 @@ impl SessionManager {
 
     pub async fn delete_connection(&self, id: &str) -> AppResult<()> {
         let (st, sec, id) = (self.store.clone(), self.secrets.clone(), id.to_string());
-        let queries = self.queries_dir.clone();
+        let (queries, identity) = (self.queries_dir.clone(), self.identity.clone());
         blocking(move || {
             // Saved queries may hold sensitive values like the history: they go with
             // the connection. Their folder is moved aside first (a failure there keeps
@@ -805,7 +896,10 @@ impl SessionManager {
                 Some(dir) => saved_queries::park_connection_dir(dir, &id)?,
                 None => None,
             };
-            let deleted = store::delete_connection(&st, sec.as_ref(), &id);
+            let deleted = {
+                let _identity = lock_identity(&identity);
+                store::delete_connection(&st, sec.as_ref(), &id)
+            };
             if let Some(p) = parked {
                 // Best effort: the delete's own outcome is the one to report.
                 let _ = if deleted.is_err() && st.exists(&id).unwrap_or(true) {
@@ -822,10 +916,11 @@ impl SessionManager {
     /// Password for connecting with `cfg`: SQLite → always none (the keyring is never
     /// touched); `None` mode → none; `Ask` → the argument or an Auth error (before any
     /// network I/O); `Keyring` → the argument if given, else the stored secret (only for
-    /// saved configs, i.e. non-empty id).
+    /// saved configs, i.e. non-empty id, still having `cfg`'s identity: see
+    /// [`Self::bound_secret`]; otherwise Auth "password required").
     ///
-    /// `cfg` must be the stored config for `cfg.id` (or have an empty id): callers
-    /// holding a frontend-supplied config check `same_identity` first.
+    /// Callers holding a frontend-supplied config check `same_identity` first, to fail
+    /// before any I/O; the keyring read checks it again.
     async fn resolve_password(
         &self,
         cfg: &ConnectionConfig,
@@ -843,18 +938,17 @@ impl SessionManager {
                 if password.is_some() || cfg.id.is_empty() {
                     return Ok(password);
                 }
-                let secrets = self.secrets.clone();
-                let key = SecretKey::new(cfg.id.clone(), SecretKind::DbPassword);
-                blocking(move || secrets.get(&key)).await
+                self.bound_secret(cfg, SecretKind::DbPassword)
+                    .await?
+                    .ok_or_else(|| AppError::new(ErrorKind::Auth, "password required"))
             }
         }
     }
 
     /// SSH secret for `ssh` (password or passphrase; none for the agent): the argument
     /// if given (whatever the mode), else the stored secret in `Keyring` mode for saved
-    /// configs (non-empty id), else none.
-    ///
-    /// Same contract as [`Self::resolve_password`] for `cfg`.
+    /// configs (non-empty id) still having `cfg`'s identity ([`Self::bound_secret`]),
+    /// else none.
     async fn resolve_ssh_secret(
         &self,
         cfg: &ConnectionConfig,
@@ -867,9 +961,35 @@ impl SessionManager {
         if secret.is_some() || ssh.secret_mode != PasswordMode::Keyring || cfg.id.is_empty() {
             return Ok(secret);
         }
-        let secrets = self.secrets.clone();
-        let key = SecretKey::new(cfg.id.clone(), kind);
-        blocking(move || secrets.get(&key)).await
+        Ok(self.bound_secret(cfg, kind).await?.flatten())
+    }
+
+    /// The keyring secret `kind` of the saved connection `cfg.id`, read only while that
+    /// connection still has `cfg`'s identity (`same_identity`); `None` when it does not
+    /// (edited to another target, or deleted), and then nothing is read. The check and
+    /// the read run in one blocking call right before connecting, under the identity lock
+    /// a save or a delete holds: a reconnect checks the identity earlier
+    /// ([`Self::unbind_stale_keyring`]), then may wait for the reconnect lock and a tunnel
+    /// reopen, and an edit made meanwhile (or half done: a save writes the new secret
+    /// before the row) must not send the new target's secret to the old one.
+    async fn bound_secret(
+        &self,
+        cfg: &ConnectionConfig,
+        kind: SecretKind,
+    ) -> AppResult<Option<Option<String>>> {
+        let (store, secrets, cfg) = (self.store.clone(), self.secrets.clone(), cfg.clone());
+        let identity = self.identity.clone();
+        blocking(move || {
+            let _identity = lock_identity(&identity);
+            match store.get(&cfg.id) {
+                Ok(saved) if same_identity(&saved, &cfg) => {}
+                Ok(_) => return Ok(None),
+                Err(e) if e.kind == ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(e),
+            }
+            secrets.get(&SecretKey::new(cfg.id, kind)).map(Some)
+        })
+        .await
     }
 
     /// Opens the SSH tunnel of `cfg` to its DB `host:port`, or `None` without SSH.
@@ -1087,9 +1207,12 @@ impl SessionManager {
         Ok(info)
     }
 
-    /// Closes the workspace, its SQL sessions (cancelling running batches), its
-    /// browse connection, then its SSH tunnel. Every close is attempted; the first
-    /// error is returned.
+    /// Closes the workspace: cancels its transfers first (waiting for them, at most
+    /// [`CANCEL_TIMEOUT`], while their connections and the tunnel still work), then its
+    /// SQL sessions (cancelling running batches) and its browse connection all at once,
+    /// each within its cancel and close bounds (so up to 10 s whatever their number, see
+    /// [`CLOSE_TIMEOUT`]), then its SSH tunnel. Every close is attempted; the first error
+    /// is returned.
     pub async fn close_workspace(&self, workspace_id: &str) -> AppResult<()> {
         let (ws, sessions) = {
             let mut st = self.state();
@@ -1104,18 +1227,27 @@ impl SessionManager {
                 .collect();
             (ws, sessions)
         };
+        // Removed from the map first: no new job connection can open meanwhile.
+        self.transfers.cancel_workspace(workspace_id).await;
         self.catalogs.forget(workspace_id);
-        let mut first_err = None;
+        // Concurrently: N stuck connections cost one cancel bound and one close bound.
+        let mut closing = JoinSet::new();
         for s in sessions {
-            if let Err(e) = shutdown_sql(&s).await {
+            closing.spawn(async move { shutdown_sql(&s).await });
+        }
+        let browse = ws.browse.clone();
+        closing.spawn(async move {
+            // A hung browse query (page, count) would otherwise hold the close (MySQL's
+            // close waits for the connection lock). Best-effort and bounded.
+            let _ = tokio::time::timeout(CANCEL_TIMEOUT, browse.base().canceller().cancel()).await;
+            close_bounded(browse).await
+        });
+        let mut first_err = None;
+        while let Some(done) = closing.join_next().await {
+            let closed = done.unwrap_or_else(|e| Err(AppError::new(ErrorKind::Io, e.to_string())));
+            if let Err(e) = closed {
                 first_err.get_or_insert(e);
             }
-        }
-        // A hung browse query (page, count) would otherwise block the close (MySQL's close
-        // waits for the connection lock). Best-effort and bounded.
-        let _ = tokio::time::timeout(CANCEL_TIMEOUT, ws.browse.base().canceller().cancel()).await;
-        if let Err(e) = ws.browse.base().close().await {
-            first_err.get_or_insert(e);
         }
         if let Some(t) = ws.tunnel.lock().await.take() {
             t.close().await;
@@ -1180,7 +1312,8 @@ impl SessionManager {
     /// another target and must never be read for this one. Then only the secrets held
     /// by the workspace are used: no DB password held in Keyring mode is Auth "password
     /// required", and the SSH secret is treated as not stored (Auth "ssh password
-    /// required" / "ssh passphrase required" when the tunnel needs it).
+    /// required" / "ssh passphrase required" when the tunnel needs it). This early check
+    /// fails before any I/O; each keyring read checks again ([`Self::bound_secret`]).
     async fn unbind_stale_keyring(&self, r: &mut Reconnect) -> AppResult<()> {
         let cfg = &r.config;
         if cfg.kind == DriverKind::Sqlite || cfg.id.is_empty() {
@@ -1298,18 +1431,7 @@ impl SessionManager {
             })
         };
         drop(current);
-        match old {
-            Some(old) => {
-                // Its connection is already gone; bounded in case the driver waits.
-                let _ = tokio::time::timeout(CANCEL_TIMEOUT, old.base().close()).await;
-                Ok(fresh)
-            }
-            None => {
-                // The workspace was closed while we were reconnecting.
-                let _ = fresh.base().close().await;
-                Err(workspace_not_found(workspace_id))
-            }
-        }
+        settle_browse_swap(workspace_id, old, fresh).await
     }
 
     /// Runs a read on the browse connection. When it fails because the connection is
@@ -1639,7 +1761,42 @@ impl SessionManager {
         workspace_id: &str,
         database: Option<&str>,
     ) -> AppResult<String> {
+        let session = self.connect_sql(workspace_id, database).await?;
+        self.register_sql_session(workspace_id, session).await
+    }
+
+    /// A dedicated connection for a transfer job (export or import of a table), opened
+    /// like [`Self::open_sql_session`] (workspace parameters and current database, same
+    /// tunnel, same keyring rule) but not registered as a query tab: the job closes it
+    /// when it ends. `Invalid` for a connection without SQL, before connecting; `NotFound`
+    /// (connection closed) when the workspace was closed while connecting. Call it after
+    /// `Transfers::begin`, and check `Job::is_cancelled` after `Job::set_canceller`: a
+    /// close after this check cancels the job.
+    pub async fn open_job_session(&self, workspace_id: &str) -> AppResult<Arc<dyn Session>> {
+        let session = self.connect_sql(workspace_id, None).await?;
+        let open = self.state().workspaces.contains_key(workspace_id);
+        if open {
+            Ok(session)
+        } else {
+            // Closed while we were connecting: the job must not get a live connection.
+            let _ = session.close().await;
+            Err(workspace_not_found(workspace_id))
+        }
+    }
+
+    /// A new SQL connection of the workspace (see [`Self::open_sql_session_on`]).
+    async fn connect_sql(
+        &self,
+        workspace_id: &str,
+        database: Option<&str>,
+    ) -> AppResult<Arc<dyn Session>> {
         let mut r = self.reconnect_material(workspace_id)?;
+        if driver::capabilities(r.config.kind).documents {
+            return Err(AppError::new(
+                ErrorKind::Invalid,
+                "not supported by this connection",
+            ));
+        }
         if let Some(db) = database {
             if !driver::capabilities(r.config.kind).database_switch {
                 return Err(AppError::new(
@@ -1652,18 +1809,17 @@ impl SessionManager {
             }
         }
         self.unbind_stale_keyring(&mut r).await?;
+        // The workspace's own config: the keyring reads check it against the saved one.
+        let opened = r.config.clone();
         r.apply_database();
         if let Some(db) = database {
             r.config.database = Some(db.to_string());
         }
-        let password = self.resolve_password(&r.config, r.password).await?;
+        let password = self.resolve_password(&opened, r.password).await?;
         let tunnel = self
-            .live_tunnel(workspace_id, &r.config, &r.slot, r.ssh_secret, &r.traffic)
+            .live_tunnel(workspace_id, &opened, &r.slot, r.ssh_secret, &r.traffic)
             .await?;
-        let session =
-            sql_only(connect(&r.config, password, tunnel.as_deref(), Some(&r.traffic)).await?)
-                .await?;
-        self.register_sql_session(workspace_id, session).await
+        sql_only(connect(&r.config, password, tunnel.as_deref(), Some(&r.traffic)).await?).await
     }
 
     async fn register_sql_session(
@@ -1689,11 +1845,13 @@ impl SessionManager {
             Ok(id)
         } else {
             // The workspace was closed while we were connecting.
-            let _ = session.close().await;
+            let _ = close_bounded(AnySession::Sql(session)).await;
             Err(workspace_not_found(workspace_id))
         }
     }
 
+    /// Removes the SQL session, cancels its batch and closes its connection: up to 10 s
+    /// when the statement ignores both (see [`CLOSE_TIMEOUT`]).
     pub async fn close_sql_session(&self, session_id: &str) -> AppResult<()> {
         let entry = {
             let mut st = self.state();
@@ -1717,7 +1875,7 @@ impl SessionManager {
     /// next workspace open. A deleted connection keeps the opened config's mode. Fails
     /// closed: a store error yields `ConfirmAll`. The frontend shows the same rule
     /// (`enforcedSafeMode` in src/lib/safeMode.ts).
-    async fn workspace_safe_mode(&self, workspace_id: &str) -> AppResult<SafeMode> {
+    pub(crate) async fn workspace_safe_mode(&self, workspace_id: &str) -> AppResult<SafeMode> {
         let opened = {
             let st = self.state();
             st.workspaces
@@ -1816,7 +1974,9 @@ impl SessionManager {
         Ok(())
     }
 
-    /// Cancels the batch running on the session; `Ok(())` when idle.
+    /// Cancels the batch running on the session; `Ok(())` when idle or once the running
+    /// statement returned, an error when it still runs at [`CANCEL_TIMEOUT`] (the batch
+    /// still stops after it).
     pub async fn cancel(&self, session_id: &str) -> AppResult<()> {
         let entry = self.sql_entry(session_id)?;
         request_cancel(&entry).await
@@ -1969,12 +2129,11 @@ impl SessionManager {
         drop(current);
         let Some((old, connection_id)) = swapped else {
             // The workspace was closed while we were connecting.
-            let _ = fresh.base().close().await;
+            let _ = close_bounded(fresh).await;
             return Err(workspace_not_found(workspace_id));
         };
         self.catalogs.invalidate(workspace_id);
-        // Bounded, like the browse swap in `browse_any`.
-        let _ = tokio::time::timeout(CANCEL_TIMEOUT, old.base().close()).await;
+        let _ = close_bounded(old).await;
         Ok(WorkspaceInfo {
             workspace_id: workspace_id.to_string(),
             connection_id,
@@ -1994,10 +2153,10 @@ fn history_entry(
     let (elapsed_ms, rows, error) = match result {
         Ok(o) => (
             Some(o.elapsed_ms),
-            o.result
-                .as_ref()
-                .map(|r| r.rows.len() as u64)
-                .or(o.rows_affected),
+            // A command's own count first: rows a PostgreSQL rule returned with it are not
+            // the rows it wrote.
+            o.rows_affected
+                .or_else(|| o.result.as_ref().map(|r| r.rows.len() as u64)),
             None,
         ),
         Err(e) => (None, None, Some(e.message.clone())),
@@ -2127,6 +2286,40 @@ impl SessionManager {
     }
 }
 
+// ---- Metrics boards (storage in boards.rs) ----
+
+impl SessionManager {
+    pub async fn boards_list(&self, connection_id: &str) -> AppResult<Vec<BoardSummary>> {
+        let (st, id) = (self.store.clone(), connection_id.to_string());
+        blocking(move || boards::list(&st, &id)).await
+    }
+
+    pub async fn board_get(&self, board_id: &str) -> AppResult<Board> {
+        let (st, id) = (self.store.clone(), board_id.to_string());
+        blocking(move || boards::get(&st, &id)).await
+    }
+
+    /// Validates `board` in the dialect of its saved connection (unknown → `NotFound`,
+    /// MongoDB → `Invalid`), then saves it (see [`boards::save`]).
+    pub async fn board_save(&self, board: Board) -> AppResult<BoardSaveOutcome> {
+        let st = self.store.clone();
+        blocking(move || {
+            let dialect = st
+                .get(&board.connection_id)?
+                .kind
+                .dialect()
+                .ok_or_else(|| AppError::new(ErrorKind::Invalid, boards::NO_SQL_BOARDS))?;
+            boards::save(&st, board, dialect)
+        })
+        .await
+    }
+
+    pub async fn board_delete(&self, board_id: &str) -> AppResult<()> {
+        let (st, id) = (self.store.clone(), board_id.to_string());
+        blocking(move || boards::delete(&st, &id)).await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -2150,6 +2343,35 @@ mod tests {
     const WAIT: Duration = Duration::from_secs(10);
     const INFINITE_CTE: &str = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c) \
                                 SELECT count(*) FROM c";
+
+    #[test]
+    fn history_counts_a_command_by_its_row_count_even_with_rows() {
+        let set = |n: usize| ResultSet {
+            columns: vec![crate::driver::ColumnMeta {
+                name: "answer".into(),
+                type_name: String::new(),
+            }],
+            rows: vec![vec![CellValue::Int(42)]; n],
+            truncated: false,
+        };
+        let rows = |result: Option<ResultSet>, rows_affected: Option<u64>| {
+            history_entry(
+                "c",
+                "q",
+                &Ok(StatementOutcome {
+                    result,
+                    rows_affected,
+                    elapsed_ms: 1,
+                }),
+            )
+            .rows
+        };
+        // A PostgreSQL INSERT whose DO ALSO SELECT rule sent one row: 3 rows inserted.
+        assert_eq!(rows(Some(set(1)), Some(3)), Some(3));
+        assert_eq!(rows(Some(set(2)), None), Some(2));
+        assert_eq!(rows(None, Some(5)), Some(5));
+        assert_eq!(rows(None, None), None);
+    }
 
     struct Fx {
         _dir: tempfile::TempDir,
@@ -2623,13 +2845,14 @@ mod tests {
     #[tokio::test]
     async fn password_resolution_rules() {
         let fx = fixture();
-        let mut k = cfg(DriverKind::Postgres, PasswordMode::Keyring);
-        k.id = "c1".into();
-        fx.secrets
-            .set(
-                &SecretKey::new("c1", SecretKind::DbPassword),
-                "from-keyring",
+        let k = fx
+            .mgr
+            .save_connection(
+                cfg(DriverKind::Postgres, PasswordMode::Keyring),
+                Some("from-keyring".into()),
+                None,
             )
+            .await
             .unwrap();
         let r = |c: ConnectionConfig, p: Option<&str>| {
             let mgr = fx.mgr.clone();
@@ -2647,6 +2870,20 @@ mod tests {
         let mut unsaved = k.clone();
         unsaved.id = String::new();
         assert_eq!(r(unsaved, None).await.unwrap(), None);
+        // An id the store does not know (deleted connection) owns no stored password.
+        let mut gone = k.clone();
+        gone.id = "c-deleted".into();
+        fx.secrets
+            .set(
+                &SecretKey::new("c-deleted", SecretKind::DbPassword),
+                "stale",
+            )
+            .unwrap();
+        let err = r(gone, None).await.unwrap_err();
+        assert_eq!(
+            (err.kind, err.message.as_str()),
+            (ErrorKind::Auth, "password required")
+        );
         let none = cfg(DriverKind::Postgres, PasswordMode::None);
         assert_eq!(r(none, Some("arg")).await.unwrap(), None);
         let ask = cfg(DriverKind::Postgres, PasswordMode::Ask);
@@ -2701,7 +2938,7 @@ mod tests {
                     "foreignKeys": true, "documents": false, "databaseSwitch": false,
                     "throughput": false, "boards": false, "diagrams": true,
                     "structureEditing": driver::structure_editing_ready(DriverKind::Sqlite),
-                    "processes": false}})
+                    "users": false, "processes": false}})
         );
         let rate = Throughput {
             read_per_sec: 1200,
@@ -2717,11 +2954,24 @@ mod tests {
         );
     }
 
-    /// A session whose statements ignore cancellation and take `delay` to complete.
+    /// A session whose statements ignore cancellation and take `delay` to complete. Like
+    /// MySQL's, its close waits for the statement in flight (`running`).
     struct StubbornSession {
         delay: Duration,
         cancel_delay: Duration,
         cancels: Arc<AtomicUsize>,
+        running: tokio::sync::Mutex<()>,
+    }
+
+    impl StubbornSession {
+        fn new(delay: Duration, cancel_delay: Duration, cancels: Arc<AtomicUsize>) -> Self {
+            Self {
+                delay,
+                cancel_delay,
+                cancels,
+                running: tokio::sync::Mutex::new(()),
+            }
+        }
     }
 
     /// Counts cancels; each takes `.1` to complete (a slow KILL over a new connection).
@@ -2754,6 +3004,7 @@ mod tests {
             Arc::new(CountingCanceller(self.cancels.clone(), self.cancel_delay))
         }
         async fn close(&self) -> AppResult<()> {
+            let _ = self.running.lock().await;
             Ok(())
         }
         async fn catalog(&self, _: Option<&str>) -> AppResult<Catalog> {
@@ -2788,6 +3039,7 @@ mod tests {
             Err(AppError::new(ErrorKind::Invalid, "stub"))
         }
         async fn execute(&self, _: &str) -> AppResult<StatementOutcome> {
+            let _running = self.running.lock().await;
             tokio::time::sleep(self.delay).await;
             Ok(StatementOutcome {
                 result: None,
@@ -3093,11 +3345,8 @@ mod tests {
     ) -> (String, Arc<AtomicUsize>) {
         let ws = sqlite_ws(fx).await;
         let cancels = Arc::new(AtomicUsize::new(0));
-        let session: Arc<dyn Session> = Arc::new(StubbornSession {
-            delay,
-            cancel_delay,
-            cancels: cancels.clone(),
-        });
+        let session: Arc<dyn Session> =
+            Arc::new(StubbornSession::new(delay, cancel_delay, cancels.clone()));
         let sid = fx
             .mgr
             .register_sql_session(&ws.workspace_id, session)
@@ -3110,13 +3359,20 @@ mod tests {
     async fn close_workspace_cancels_the_browse_query_first() {
         let fx = fixture();
         let cancels = Arc::new(AtomicUsize::new(0));
-        let browse: Arc<dyn Session> = Arc::new(StubbornSession {
-            delay: Duration::ZERO,
-            cancel_delay: Duration::ZERO,
-            cancels: cancels.clone(),
-        });
-        fx.mgr.state().workspaces.insert(
-            "w-stub".into(),
+        let browse: Arc<dyn Session> = Arc::new(StubbornSession::new(
+            Duration::ZERO,
+            Duration::ZERO,
+            cancels.clone(),
+        ));
+        insert_stub_workspace(&fx.mgr, "w-stub", browse);
+        fx.mgr.close_workspace("w-stub").await.unwrap();
+        assert_eq!(cancels.load(Ordering::SeqCst), 1);
+    }
+
+    /// A workspace (PostgreSQL, no secrets, no tunnel) whose browse connection is `browse`.
+    fn insert_stub_workspace(mgr: &SessionManager, id: &str, browse: Arc<dyn Session>) {
+        mgr.state().workspaces.insert(
+            id.into(),
             Workspace {
                 config: cfg(DriverKind::Postgres, PasswordMode::None),
                 held_password: None,
@@ -3135,8 +3391,266 @@ mod tests {
                 rate: Default::default(),
             },
         );
+    }
+
+    /// A statement that runs for an hour and ignores its cancel.
+    const HOUR: Duration = Duration::from_secs(3600);
+    /// Virtual-time margin over a bound (poll steps).
+    const SLACK: Duration = Duration::from_millis(100);
+
+    /// Starts `session.execute` (an hour long): the session is busy until it returns.
+    async fn busy(session: &Arc<StubbornSession>) -> tokio::task::JoinHandle<()> {
+        let s = session.clone();
+        let task = tokio::spawn(async move {
+            let _ = s.execute("a").await;
+        });
+        while session.running.try_lock().is_ok() {
+            tokio::task::yield_now().await;
+        }
+        task
+    }
+
+    /// A statement that ignores its cancel must not hold up closing its session (MySQL's
+    /// close waits for the statement in flight): the close gives up waiting after its
+    /// bound and the session is gone at once.
+    #[tokio::test(start_paused = true)]
+    async fn close_sql_session_is_bounded_when_the_statement_ignores_cancel() {
+        let fx = fixture();
+        let (sid, cancels) = stubborn_session(&fx, HOUR).await;
+        let mut c = Collector::new();
+        let sink = c.sink();
+        let (mgr, s) = (fx.mgr.clone(), sid.clone());
+        let _batch =
+            tokio::spawn(async move { mgr.execute_batch(&s, sql(&["a"]), false, sink).await });
+        c.wait_for("started0").await;
+        let start = Instant::now();
+        fx.mgr.close_sql_session(&sid).await.unwrap();
+        let took = start.elapsed();
+        assert!(
+            took >= CANCEL_TIMEOUT && took <= CANCEL_TIMEOUT + CLOSE_TIMEOUT + SLACK,
+            "{took:?}"
+        );
+        assert!(cancels.load(Ordering::SeqCst) > 0);
+        assert_eq!(
+            fx.mgr.cancel(&sid).await.unwrap_err().kind,
+            ErrorKind::NotFound
+        );
+    }
+
+    /// Closing a workspace stops its connections all at once: with three of them stuck
+    /// (two SQL sessions and the browse connection), it takes one cancel bound and one
+    /// close bound, not one per connection.
+    #[tokio::test(start_paused = true)]
+    async fn close_workspace_closes_its_connections_concurrently() {
+        let fx = fixture();
+        let stuck = || Arc::new(StubbornSession::new(HOUR, Duration::ZERO, Arc::default()));
+        let browse = stuck();
+        insert_stub_workspace(&fx.mgr, "w-stub", browse.clone());
+        let mut batches = Vec::new();
+        for _ in 0..2 {
+            let sid = fx
+                .mgr
+                .register_sql_session("w-stub", stuck())
+                .await
+                .unwrap();
+            let mut c = Collector::new();
+            let sink = c.sink();
+            let (mgr, s) = (fx.mgr.clone(), sid.clone());
+            batches.push(tokio::spawn(async move {
+                mgr.execute_batch(&s, sql(&["a"]), false, sink).await
+            }));
+            c.wait_for("started0").await;
+        }
+        let _browse_query = busy(&browse).await;
+        let start = Instant::now();
         fx.mgr.close_workspace("w-stub").await.unwrap();
-        assert_eq!(cancels.load(Ordering::SeqCst), 1);
+        let took = start.elapsed();
+        assert!(took <= CANCEL_TIMEOUT + CLOSE_TIMEOUT + SLACK, "{took:?}");
+        assert_eq!(
+            fx.mgr.browse("w-stub").await.err().unwrap().kind,
+            ErrorKind::NotFound
+        );
+    }
+
+    /// A connection opened for a workspace closed meanwhile is closed without waiting
+    /// past the close bound for a statement that holds it.
+    #[tokio::test(start_paused = true)]
+    async fn connection_for_a_closed_workspace_is_closed_within_the_bound() {
+        let fx = fixture();
+        let session = Arc::new(StubbornSession::new(HOUR, Duration::ZERO, Arc::default()));
+        let _query = busy(&session).await;
+        let start = Instant::now();
+        let err = fx
+            .mgr
+            .register_sql_session("closed", session)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::NotFound);
+        assert!(
+            start.elapsed() <= CLOSE_TIMEOUT + SLACK,
+            "{:?}",
+            start.elapsed()
+        );
+    }
+
+    /// The end of a browse rebuild (`browse_any`), both ways, with the connection to close
+    /// held by a statement: the workspace closed while the fresh connection was being
+    /// opened (fresh closed, NotFound), and the normal swap (old closed, fresh returned).
+    /// Each returns within the close bound.
+    #[tokio::test(start_paused = true)]
+    async fn browse_rebuild_closes_within_the_bound_both_ways() {
+        let stuck = || Arc::new(StubbornSession::new(HOUR, Duration::ZERO, Arc::default()));
+
+        let fresh = stuck();
+        let _query = busy(&fresh).await;
+        let start = Instant::now();
+        let err = settle_browse_swap("closed", None, AnySession::Sql(fresh))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(err.kind, ErrorKind::NotFound);
+        assert!(
+            start.elapsed() <= CLOSE_TIMEOUT + SLACK,
+            "{:?}",
+            start.elapsed()
+        );
+
+        let (old, fresh) = (stuck(), stuck());
+        let _query = busy(&old).await;
+        let start = Instant::now();
+        let fresh: Arc<dyn Session> = fresh;
+        let got = settle_browse_swap(
+            "w",
+            Some(AnySession::Sql(old)),
+            AnySession::Sql(fresh.clone()),
+        )
+        .await
+        .unwrap();
+        assert!(Arc::ptr_eq(got.sql().unwrap(), &fresh));
+        assert!(
+            start.elapsed() <= CLOSE_TIMEOUT + SLACK,
+            "{:?}",
+            start.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn job_session_is_dedicated() {
+        let fx = fixture();
+        let ws = sqlite_ws(&fx).await;
+        let wid = ws.workspace_id.clone();
+        let browse = fx.mgr.browse(&wid).await.unwrap();
+        // A long read holds the browse connection (one SQLite connection runs one call
+        // at a time).
+        let busy = {
+            let browse = browse.clone();
+            tokio::spawn(async move { browse.execute(INFINITE_CTE).await })
+        };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), browse.execute("SELECT 1"))
+                .await
+                .is_err(),
+            "the browse connection is busy"
+        );
+        let job = fx.mgr.open_job_session(&wid).await.unwrap();
+        let out = tokio::time::timeout(WAIT, job.execute("SELECT count(*) FROM items"))
+            .await
+            .expect("the job connection answers while the browse connection is busy")
+            .unwrap();
+        assert_eq!(out.result.unwrap().rows, vec![vec![CellValue::Int(2)]]);
+        // Not a query tab: closing the workspace does not know it, the job closes it.
+        assert!(fx.mgr.state().sessions.is_empty());
+        assert!(fx.mgr.state().workspaces[&wid].sql_sessions.is_empty());
+        job.close().await.unwrap();
+        browse.canceller().cancel().await.unwrap();
+        assert_eq!(busy.await.unwrap().unwrap_err().kind, ErrorKind::Cancelled);
+
+        let err = fx.mgr.open_job_session("unknown").await.err().unwrap();
+        assert_eq!(err.kind, ErrorKind::NotFound);
+        // A connection without SQL is refused before anything connects.
+        fx.mgr.state().workspaces.insert(
+            "w-docs".into(),
+            Workspace {
+                config: cfg(DriverKind::MongoDb, PasswordMode::None),
+                held_password: None,
+                held_ssh_secret: None,
+                tunnel: Default::default(),
+                browse: AnySession::Sql(browse),
+                browse_tunnel: None,
+                browse_lost: false,
+                sql_sessions: Vec::new(),
+                table_info: HashMap::new(),
+                table_info_gen: 0,
+                applying: None,
+                database: None,
+                traffic: Default::default(),
+                measured: false,
+                rate: Default::default(),
+            },
+        );
+        let err = fx.mgr.open_job_session("w-docs").await.err().unwrap();
+        assert_eq!(
+            (err.kind, err.message.as_str()),
+            (ErrorKind::Invalid, "not supported by this connection")
+        );
+    }
+
+    #[tokio::test]
+    async fn job_session_racing_a_close_is_closed() {
+        let fx = fixture();
+        let ws = sqlite_ws(&fx).await;
+        // Another program holds the database: opening the job's connection waits for it
+        // (busy timeout) while the workspace is closed.
+        let locker = rusqlite::Connection::open(&fx.db_path).unwrap();
+        locker.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        let opening = {
+            let (mgr, wid) = (fx.mgr.clone(), ws.workspace_id.clone());
+            tokio::spawn(async move { mgr.open_job_session(&wid).await })
+        };
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!opening.is_finished(), "the connection waits for the lock");
+        fx.mgr.close_workspace(&ws.workspace_id).await.unwrap();
+        locker.execute_batch("ROLLBACK").unwrap();
+        let err = tokio::time::timeout(WAIT, opening)
+            .await
+            .expect("the open ends once the lock is released")
+            .unwrap()
+            .err()
+            .expect("no connection for a job of a closed workspace");
+        assert_eq!(err.kind, ErrorKind::NotFound, "{}", err.message);
+    }
+
+    #[tokio::test]
+    async fn close_workspace_cancels_its_transfers() {
+        use crate::transfer::jobs::JobKind;
+        let fx = fixture();
+        let ws = sqlite_ws(&fx).await;
+        let other = sqlite_ws(&fx).await;
+        let transfers = fx.mgr.transfers();
+        let mine = transfers.begin(&ws.workspace_id, JobKind::Export).unwrap();
+        let theirs = transfers.begin(&other.workspace_id, JobKind::Import).unwrap();
+        let (mine_job, theirs_job) = (Arc::clone(&mine), Arc::clone(&theirs));
+        let cancels = Arc::new(AtomicUsize::new(0));
+        mine.set_canceller(Arc::new(CountingCanceller(cancels.clone(), Duration::ZERO)));
+        // The job ends once its driver cancel arrived, as a running export would.
+        let runner = {
+            let cancels = cancels.clone();
+            tokio::spawn(async move {
+                while cancels.load(Ordering::SeqCst) == 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                drop(mine);
+            })
+        };
+        fx.mgr.close_workspace(&ws.workspace_id).await.unwrap();
+        assert!(mine_job.is_cancelled());
+        assert!(mine_job.is_finished(), "the close waited for the job");
+        assert!(cancels.load(Ordering::SeqCst) >= 1);
+        assert!(!theirs_job.is_cancelled(), "another workspace's job keeps running");
+        runner.await.unwrap();
+        drop(theirs);
+        fx.mgr.close_workspace(&other.workspace_id).await.unwrap();
     }
 
     /// Serves a one-column table and counts `table_info` calls; `missing` is NotFound.
@@ -3659,7 +4173,12 @@ mod tests {
             tokio::spawn(async move { mgr.execute_batch(&s, sql(&["a"]), false, sink).await });
         c.wait_for("started0").await;
         let start = tokio::time::Instant::now();
-        fx.mgr.cancel(&sid).await.unwrap();
+        // Every cancel was sent fine, but the statement still runs: not a success.
+        let err = fx.mgr.cancel(&sid).await.unwrap_err();
+        assert_eq!(
+            (err.kind, err.message.as_str()),
+            (ErrorKind::Connection, CANCEL_TIMED_OUT)
+        );
         let took = start.elapsed();
         assert!(
             took >= Duration::from_secs(5) && took < Duration::from_secs(6),
@@ -3672,6 +4191,44 @@ mod tests {
         );
         batch.await.unwrap().unwrap();
         assert_eq!(c.all(), ["started0", "finished0", "batch:true"]);
+    }
+
+    /// A second cancel while the first one re-sends has the same contract: it returns when
+    /// the statement stopped, or with the timeout error, never Ok while it still runs. One
+    /// loop re-sends for both.
+    #[tokio::test(start_paused = true)]
+    async fn a_concurrent_cancel_has_the_same_contract() {
+        let fx = fixture();
+        for (delay, stops) in [(HOUR, false), (Duration::from_millis(500), true)] {
+            let (sid, cancels) = stubborn_session(&fx, delay).await;
+            let mut c = Collector::new();
+            let sink = c.sink();
+            let (mgr, s) = (fx.mgr.clone(), sid.clone());
+            let batch =
+                tokio::spawn(async move { mgr.execute_batch(&s, sql(&["a"]), false, sink).await });
+            c.wait_for("started0").await;
+            let (mgr, s) = (fx.mgr.clone(), sid.clone());
+            let first = tokio::spawn(async move { mgr.cancel(&s).await });
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let second = fx.mgr.cancel(&sid).await;
+            let first = first.await.unwrap();
+            for (which, got) in [("first", first), ("second", second)] {
+                match (stops, got) {
+                    (true, Ok(())) => {}
+                    (false, Err(e)) => assert_eq!(
+                        (e.kind, e.message.as_str()),
+                        (ErrorKind::Connection, CANCEL_TIMED_OUT),
+                        "{which}"
+                    ),
+                    (_, got) => panic!("{which} cancel, statement stops: {stops}: {got:?}"),
+                }
+            }
+            let n = cancels.load(Ordering::SeqCst);
+            assert!(n <= 60, "one loop re-sends, got {n}");
+            if stops {
+                batch.await.unwrap().unwrap();
+            }
+        }
     }
 
     /// A cancel loop from batch 1 outlives it (its re-sent cancel is slow). A cancel
@@ -4047,6 +4604,233 @@ mod tests {
         assert_eq!(secrets.gets.load(Ordering::SeqCst), 0, "keyring never read");
     }
 
+    fn counting_secrets() -> Arc<CountingSecrets> {
+        Arc::new(CountingSecrets {
+            inner: MemorySecretStore::new(),
+            gets: AtomicUsize::new(0),
+        })
+    }
+
+    /// A reconnect checks the saved connection's identity before it waits for the
+    /// workspace's reconnect lock (and, through SSH, a tunnel reopen of up to 30 s). The
+    /// connection edited to another server meanwhile must not have its new password read
+    /// and sent to the server the workspace is on: the check runs again right before the
+    /// keyring read.
+    #[tokio::test(start_paused = true)]
+    async fn reconnect_rechecks_the_identity_right_before_reading_the_keyring() {
+        let secrets = counting_secrets();
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = Arc::new(manager(&dir, secrets.clone()));
+        // Nothing listens on port 1: reaching the driver gives a Connection error.
+        let mut c = cfg(DriverKind::Postgres, PasswordMode::Keyring);
+        c.host = "127.0.0.1".into();
+        c.port = 1;
+        let saved = mgr
+            .save_connection(c, Some("old-pw".into()), None)
+            .await
+            .unwrap();
+        insert_stub_workspace(&mgr, "w", Arc::new(CatalogSession(Arc::default())));
+        let slot = {
+            let mut st = mgr.state();
+            let ws = st.workspaces.get_mut("w").unwrap();
+            ws.config = saved.clone();
+            ws.browse_lost = true;
+            ws.tunnel.clone()
+        };
+        let reconnect_lock = slot.lock().await;
+        let (m, id) = (mgr.clone(), "w");
+        let reconnect = tokio::spawn(async move { m.browse_any(id).await.map(|_| ()) });
+        // Virtual time: the reconnect has passed its first check and waits for the lock.
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(!reconnect.is_finished());
+        let mut moved = saved.clone();
+        moved.host = "127.0.0.2".into();
+        mgr.save_connection(moved, Some("new-pw".into()), None)
+            .await
+            .unwrap();
+        drop(reconnect_lock);
+        let err = reconnect.await.unwrap().unwrap_err();
+        assert_eq!(
+            (err.kind, err.message.as_str()),
+            (ErrorKind::Auth, "password required")
+        );
+        assert_eq!(secrets.gets.load(Ordering::SeqCst), 0, "keyring never read");
+    }
+
+    /// Same for the SSH secret: once the saved connection points at another SSH server,
+    /// the secret stored for it is treated as not stored (never read).
+    #[tokio::test]
+    async fn ssh_secret_is_read_only_while_the_identity_is_unchanged() {
+        let secrets = counting_secrets();
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = manager(&dir, secrets.clone());
+        let mut c = cfg(DriverKind::Postgres, PasswordMode::Ask);
+        c.ssh = Some(ssh(SshAuth::Password));
+        let opened = mgr
+            .save_connection(c, None, Some("ssh-pw".into()))
+            .await
+            .unwrap();
+        let tunnel = opened.ssh.clone().unwrap();
+        assert_eq!(
+            mgr.resolve_ssh_secret(&opened, &tunnel, None)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("ssh-pw")
+        );
+        assert_eq!(secrets.gets.load(Ordering::SeqCst), 1);
+
+        let mut moved = opened.clone();
+        moved.ssh.as_mut().unwrap().host = "other-bastion".into();
+        mgr.save_connection(moved, None, Some("other-pw".into()))
+            .await
+            .unwrap();
+        assert_eq!(
+            mgr.resolve_ssh_secret(&opened, &tunnel, None)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(secrets.gets.load(Ordering::SeqCst), 1, "keyring not read");
+        // A deleted connection owns no secret either.
+        mgr.delete_connection(&opened.id).await.unwrap();
+        assert_eq!(
+            mgr.resolve_ssh_secret(&opened, &tunnel, None)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(secrets.gets.load(Ordering::SeqCst), 1, "keyring not read");
+    }
+
+    /// A keyring whose next `set` once armed pauses right after writing, until released:
+    /// a save stopped between its keyring write and its row write.
+    struct PausingSecrets {
+        inner: MemorySecretStore,
+        armed: AtomicBool,
+        written: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+        release: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    }
+
+    impl SecretStore for PausingSecrets {
+        fn available(&self) -> bool {
+            true
+        }
+        fn set(&self, k: &SecretKey, v: &str) -> AppResult<()> {
+            self.inner.set(k, v)?;
+            if self.armed.swap(false, Ordering::SeqCst) {
+                if let Some(written) = self.written.lock().unwrap().take() {
+                    let _ = written.send(());
+                }
+                if let Some(release) = self.release.lock().unwrap().take() {
+                    let _ = release.recv();
+                }
+            }
+            Ok(())
+        }
+        fn get(&self, k: &SecretKey) -> AppResult<Option<String>> {
+            self.inner.get(k)
+        }
+        fn delete(&self, k: &SecretKey) -> AppResult<()> {
+            self.inner.delete(k)
+        }
+    }
+
+    /// Saves `opened` (with `password` / `ssh_secret`), then starts saving `edit` with the
+    /// new secrets and returns once that save wrote the keyring, paused before its row:
+    /// the manager, the paused save and the sender that lets it go on.
+    async fn paused_save(
+        dir: &tempfile::TempDir,
+        opened: ConnectionConfig,
+        secrets: (Option<&str>, Option<&str>),
+        edit: impl FnOnce(&mut ConnectionConfig),
+        new_secrets: (Option<&str>, Option<&str>),
+    ) -> (
+        Arc<SessionManager>,
+        ConnectionConfig,
+        tokio::task::JoinHandle<AppResult<ConnectionConfig>>,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        let (written_tx, written_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let store = Arc::new(PausingSecrets {
+            inner: MemorySecretStore::new(),
+            armed: AtomicBool::new(false),
+            written: Mutex::new(Some(written_tx)),
+            release: Mutex::new(Some(release_rx)),
+        });
+        let mgr = Arc::new(manager(dir, store.clone()));
+        let own = |s: Option<&str>| s.map(String::from);
+        let opened = mgr
+            .save_connection(opened, own(secrets.0), own(secrets.1))
+            .await
+            .unwrap();
+        let mut moved = opened.clone();
+        edit(&mut moved);
+        store.armed.store(true, Ordering::SeqCst);
+        let (m, pw, ssh) = (mgr.clone(), own(new_secrets.0), own(new_secrets.1));
+        let save = tokio::spawn(async move { m.save_connection(moved, pw, ssh).await });
+        tokio::task::spawn_blocking(move || written_rx.recv().unwrap())
+            .await
+            .unwrap();
+        (mgr, opened, save, release_tx)
+    }
+
+    /// A save writes the new secret before the row: a keyring read in between would see
+    /// the old identity and get the new server's password. It waits for the save instead,
+    /// then sees the new identity and reads nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn keyring_read_waits_for_a_save_between_its_secret_and_its_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mgr, opened, save, release) = paused_save(
+            &dir,
+            cfg(DriverKind::Postgres, PasswordMode::Keyring),
+            (Some("old-pw"), None),
+            |c| c.host = "other-server".into(),
+            (Some("new-pw"), None),
+        )
+        .await;
+        let (m, o) = (mgr.clone(), opened.clone());
+        let mut read = tokio::spawn(async move { m.resolve_password(&o, None).await });
+        if let Ok(early) = tokio::time::timeout(Duration::from_millis(300), &mut read).await {
+            panic!("read during the save: {early:?}");
+        }
+        release.send(()).unwrap();
+        save.await.unwrap().unwrap();
+        let err = read.await.unwrap().unwrap_err();
+        assert_eq!(
+            (err.kind, err.message.as_str()),
+            (ErrorKind::Auth, "password required")
+        );
+    }
+
+    /// Same for the SSH secret: the old identity gets none, never the new one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ssh_secret_read_waits_for_a_save_between_its_secret_and_its_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = cfg(DriverKind::Postgres, PasswordMode::Ask);
+        c.ssh = Some(ssh(SshAuth::Password));
+        let (mgr, opened, save, release) = paused_save(
+            &dir,
+            c,
+            (None, Some("old-ssh-pw")),
+            |c| c.ssh.as_mut().unwrap().host = "other-bastion".into(),
+            (None, Some("new-ssh-pw")),
+        )
+        .await;
+        let (m, o) = (mgr.clone(), opened.clone());
+        let mut read = tokio::spawn(async move {
+            let tunnel = o.ssh.clone().unwrap();
+            m.resolve_ssh_secret(&o, &tunnel, None).await
+        });
+        if let Ok(early) = tokio::time::timeout(Duration::from_millis(300), &mut read).await {
+            panic!("read during the save: {early:?}");
+        }
+        release.send(()).unwrap();
+        save.await.unwrap().unwrap();
+        assert_eq!(read.await.unwrap().unwrap(), None);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn stalled_ssh_open_times_out() {
         let start = Instant::now();
@@ -4240,11 +5024,11 @@ mod tests {
 
     /// A connected stub workspace (no server) whose traffic goes to `traffic`.
     fn counted_stub(traffic: Arc<Traffic>, measured: bool) -> Workspace {
-        let browse: Arc<dyn Session> = Arc::new(StubbornSession {
-            delay: Duration::ZERO,
-            cancel_delay: Duration::ZERO,
-            cancels: Arc::new(AtomicUsize::new(0)),
-        });
+        let browse: Arc<dyn Session> = Arc::new(StubbornSession::new(
+            Duration::ZERO,
+            Duration::ZERO,
+            Arc::default(),
+        ));
         Workspace {
             config: cfg(DriverKind::Postgres, PasswordMode::None),
             held_password: None,
@@ -4371,6 +5155,41 @@ mod tests {
         let mut tunneled = socket.clone();
         tunneled.ssh = Some(ssh(SshAuth::Password));
         assert!(workspace_capabilities(&tunneled).throughput);
+    }
+
+    /// A board needs a saved connection; it is stored, read and deleted by id.
+    #[tokio::test]
+    async fn board_crud_needs_a_saved_connection() {
+        let fx = fixture();
+        let board = |connection_id: &str| boards::Board {
+            id: String::new(),
+            connection_id: connection_id.into(),
+            name: "Board 1".into(),
+            version: boards::BOARD_VERSION,
+            locked: false,
+            widgets: vec![],
+            updated_at: 0,
+        };
+        let e = fx.mgr.board_save(board("nope")).await.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::NotFound, "{}", e.message);
+        assert!(fx.mgr.boards_list("nope").await.unwrap().is_empty());
+
+        let conn = fx
+            .mgr
+            .save_connection(sqlite_cfg(&fx), None, None)
+            .await
+            .unwrap();
+        let BoardSaveOutcome::Saved(saved) = fx.mgr.board_save(board(&conn.id)).await.unwrap()
+        else {
+            panic!("not saved");
+        };
+        assert_eq!(fx.mgr.board_get(&saved.id).await.unwrap(), saved);
+        assert_eq!(fx.mgr.boards_list(&conn.id).await.unwrap().len(), 1);
+        fx.mgr.board_delete(&saved.id).await.unwrap();
+        let e = fx.mgr.board_get(&saved.id).await.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::NotFound, "{}", e.message);
+        // Deleting again is fine.
+        fx.mgr.board_delete(&saved.id).await.unwrap();
     }
 
     // ---- ER diagrams: the schema graph read on a dedicated session ----

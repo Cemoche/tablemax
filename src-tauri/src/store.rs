@@ -170,6 +170,49 @@ pub struct ConnectionStore {
     conn: Mutex<Connection>,
 }
 
+/// The migrations of `app.db`, in order: entry `i` takes `PRAGMA user_version` from `i`
+/// to `i + 1`, in one transaction. A new one is appended (never edit, reorder or remove
+/// one) and stays additive, so the data of an older build keeps working.
+const MIGRATIONS: &[&str] = &[
+    // 1: saved connections (no secrets).
+    "CREATE TABLE IF NOT EXISTS connections(
+         id TEXT PRIMARY KEY,
+         name TEXT NOT NULL,
+         config_json TEXT NOT NULL
+     );",
+    // 2 (Plan 4): query history and the restorable session.
+    "CREATE TABLE IF NOT EXISTS query_history(
+         id INTEGER PRIMARY KEY,
+         connection_id TEXT NOT NULL,
+         sql TEXT NOT NULL,
+         executed_at INTEGER NOT NULL,
+         elapsed_ms INTEGER,
+         rows INTEGER,
+         error TEXT
+     );
+     CREATE INDEX IF NOT EXISTS query_history_by_connection
+         ON query_history(connection_id, executed_at DESC);
+     CREATE TABLE IF NOT EXISTS session_state(
+         id INTEGER PRIMARY KEY CHECK (id = 1),
+         version INTEGER NOT NULL,
+         json TEXT NOT NULL,
+         saved_at INTEGER NOT NULL
+     );",
+    // 3: metrics boards (`boards.rs`), one validated JSON document per board, names unique
+    // per connection; the UNIQUE index also serves lookups by connection.
+    "CREATE TABLE IF NOT EXISTS boards(
+         id TEXT PRIMARY KEY,
+         connection_id TEXT NOT NULL,
+         name TEXT NOT NULL,
+         json TEXT NOT NULL,
+         updated_at INTEGER NOT NULL,
+         UNIQUE(connection_id, name)
+     );",
+];
+
+/// The `user_version` the migrations bring `app.db` to.
+pub const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
+
 fn io_err(e: impl std::fmt::Display) -> AppError {
     AppError::new(ErrorKind::Io, format!("connection store: {e}"))
 }
@@ -248,55 +291,36 @@ impl ConnectionStore {
         conn.execute_batch("PRAGMA secure_delete = ON;")
             .map_err(io_err)?;
         Self::migrate(&conn)?;
+        Self::drop_orphans(&conn);
         Ok(Self {
             conn: Mutex::new(conn),
         })
     }
 
+    /// Runs the migrations `app.db` has not seen yet, each in its own transaction. A
+    /// `user_version` higher than this build knows (a newer build's file) is left alone.
     fn migrate(conn: &Connection) -> AppResult<()> {
         let v: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .map_err(io_err)?;
-        if v < 1 {
-            conn.execute_batch(
-                "BEGIN;
-                 CREATE TABLE IF NOT EXISTS connections(
-                     id TEXT PRIMARY KEY,
-                     name TEXT NOT NULL,
-                     config_json TEXT NOT NULL
-                 );
-                 PRAGMA user_version = 1;
-                 COMMIT;",
-            )
-            .map_err(io_err)?;
-        }
-        if v < 2 {
-            // Plan 4: query history and the restorable session. Existing rows are kept.
-            conn.execute_batch(
-                "BEGIN;
-                 CREATE TABLE IF NOT EXISTS query_history(
-                     id INTEGER PRIMARY KEY,
-                     connection_id TEXT NOT NULL,
-                     sql TEXT NOT NULL,
-                     executed_at INTEGER NOT NULL,
-                     elapsed_ms INTEGER,
-                     rows INTEGER,
-                     error TEXT
-                 );
-                 CREATE INDEX IF NOT EXISTS query_history_by_connection
-                     ON query_history(connection_id, executed_at DESC);
-                 CREATE TABLE IF NOT EXISTS session_state(
-                     id INTEGER PRIMARY KEY CHECK (id = 1),
-                     version INTEGER NOT NULL,
-                     json TEXT NOT NULL,
-                     saved_at INTEGER NOT NULL
-                 );
-                 PRAGMA user_version = 2;
-                 COMMIT;",
-            )
-            .map_err(io_err)?;
+        let done = usize::try_from(v).unwrap_or(0);
+        for (i, sql) in MIGRATIONS.iter().enumerate().skip(done) {
+            let tx = conn.unchecked_transaction().map_err(io_err)?;
+            tx.execute_batch(sql).map_err(io_err)?;
+            tx.pragma_update(None, "user_version", i as i64 + 1)
+                .map_err(io_err)?;
+            tx.commit().map_err(io_err)?;
         }
         Ok(())
+    }
+
+    /// Boards whose connection is gone (an older build deleted the connection and left
+    /// them) are deleted. Best effort: a file this build cannot clean still opens.
+    fn drop_orphans(conn: &Connection) {
+        let _ = conn.execute(
+            "DELETE FROM boards WHERE connection_id NOT IN (SELECT id FROM connections)",
+            [],
+        );
     }
 
     /// Runs `f` on the store's connection (blocking; callers use `spawn_blocking`).
@@ -380,14 +404,17 @@ impl ConnectionStore {
         .map_err(io_err)
     }
 
-    /// Deletes the connection, its workspaces in the stored session and its history, in
-    /// one transaction.
+    /// Deletes the connection, its workspaces in the stored session, its boards and its
+    /// history, in one transaction.
     pub fn delete(&self, id: &str) -> AppResult<()> {
         let conn = self.lock()?;
         let tx = conn.unchecked_transaction().map_err(io_err)?;
         // Its workspaces leave the stored session first (their tabs may hold SQL text the
         // user typed); on failure the connection stays, so the delete can be retried.
         crate::session_state::forget_connection(&tx, id)?;
+        // Its boards go with it (their queries may hold values, like the history).
+        tx.execute("DELETE FROM boards WHERE connection_id = ?1", params![id])
+            .map_err(io_err)?;
         tx.execute("DELETE FROM connections WHERE id = ?1", params![id])
             .map_err(io_err)?;
         // The history of a connection goes with it (it may hold sensitive values).
@@ -767,8 +794,8 @@ mod tests {
     fn chmod_refused_by_the_file_system_is_tolerated() {
         use std::io::{Error, ErrorKind as IoKind};
         assert!(tolerate_no_chmod(Err(Error::from_raw_os_error(1))).is_ok());
-        #[cfg(target_os = "linux")]
-        assert!(tolerate_no_chmod(Err(Error::from_raw_os_error(95))).is_ok());
+        // This system's ENOTSUP: 95 on Linux, 45 on macOS.
+        assert!(tolerate_no_chmod(Err(Error::from_raw_os_error(libc::ENOTSUP))).is_ok());
         assert!(tolerate_no_chmod(Err(Error::from(IoKind::Unsupported))).is_ok());
         assert!(tolerate_no_chmod(Ok(())).is_ok());
         // Not found, EACCES, EIO... stay fatal.
@@ -1338,5 +1365,67 @@ mod tests {
             serde_json::to_value(DriverKind::MongoDb).unwrap(),
             serde_json::json!("mongoDb")
         );
+    }
+
+    /// Every table and index of the file, sorted.
+    fn schema(conn: &Connection) -> Vec<String> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT type || ' ' || name FROM sqlite_master
+                 WHERE name NOT LIKE 'sqlite_%' ORDER BY 1",
+            )
+            .unwrap();
+        stmt.query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    }
+
+    fn user_version(conn: &Connection) -> i64 {
+        conn.query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn every_older_version_migrates_to_the_latest() {
+        let dir = tempfile::tempdir().unwrap();
+        let fresh = dir.path().join("fresh.db");
+        drop(ConnectionStore::open(&fresh).unwrap());
+        let latest = schema(&Connection::open(&fresh).unwrap());
+        assert_eq!(SCHEMA_VERSION, MIGRATIONS.len() as i64);
+        for table in ["connections", "query_history", "session_state", "boards"] {
+            assert!(latest.contains(&format!("table {table}")), "{latest:?}");
+        }
+        for k in 0..MIGRATIONS.len() {
+            // A file written by the build whose last migration was number k.
+            let path = dir.path().join(format!("v{k}.db"));
+            {
+                let c = Connection::open(&path).unwrap();
+                for sql in &MIGRATIONS[..k] {
+                    c.execute_batch(sql).unwrap();
+                }
+                c.pragma_update(None, "user_version", k as i64).unwrap();
+            }
+            drop(ConnectionStore::open(&path).unwrap());
+            let c = Connection::open(&path).unwrap();
+            assert_eq!(user_version(&c), SCHEMA_VERSION, "from {k}");
+            assert_eq!(schema(&c), latest, "from {k}");
+        }
+    }
+
+    #[test]
+    fn a_newer_version_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.db");
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch("CREATE TABLE later(x);").unwrap();
+            c.pragma_update(None, "user_version", SCHEMA_VERSION + 5)
+                .unwrap();
+        }
+        drop(ConnectionStore::open(&path).unwrap());
+        let c = Connection::open(&path).unwrap();
+        assert_eq!(user_version(&c), SCHEMA_VERSION + 5);
+        assert_eq!(schema(&c), ["table later"]);
     }
 }
