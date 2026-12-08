@@ -15,6 +15,7 @@ import { buildGridModel } from "../grid/editModel";
 import { MenuButton } from "../grid/MenuButton";
 import { RowDetailPanel } from "../grid/RowDetailPanel";
 import { ConfirmRunDialog } from "../safety/ConfirmRunDialog";
+import { usePaneFocused } from "../workspace/paneContext";
 import { useLiveEnv } from "../workspace/useLiveEnv";
 import { runHasResults, useQueryRuns } from "../../stores/queryRuns";
 import { useSavedQueries } from "../../stores/savedQueries";
@@ -360,7 +361,11 @@ export function QueryTab({ workspace, tab }: Props) {
   const detailsOpen = useChrome((s) => s.rowDetailsOpen);
   // Shown while the run has rows (or is running): no flicker on a re-run; none before a run
   // or for statements without rows, where the toolbar's button is off too.
-  const detailsShown = detailsOpen && runHasResults(run);
+  // Split view: the panel shows in the focused pane only.
+  const paneFocused = usePaneFocused();
+  const paneFocusedRef = useRef(paneFocused);
+  paneFocusedRef.current = paneFocused;
+  const detailsShown = detailsOpen && runHasResults(run) && paneFocused;
   const [shownRow, setShownRow] = useState<ShownRow | null>(null);
   const detailsData = shownRow?.data ?? null;
   const detailsModel = useMemo(
@@ -481,9 +486,10 @@ export function QueryTab({ workspace, tab }: Props) {
                 // when the palette or the tab bar still holds it (#39).
                 const wanted = useWorkspaces.getState().focusTabId === tab.id;
                 if (wanted) useWorkspaces.getState().clearFocusTab();
-                // A modal that holds the focus keeps it.
+                // A modal that holds the focus keeps it. An idle focus is not taken from
+                // the other pane of a split (both panes mount their tabs at once).
                 const inModal = document.activeElement?.closest('[role="dialog"], [aria-modal="true"]');
-                if ((wanted && !inModal) || focusIsIdle()) v.focus();
+                if ((wanted && !inModal) || (focusIsIdle() && paneFocusedRef.current)) v.focus();
               }}
               tabId={tab.id}
               value={text}

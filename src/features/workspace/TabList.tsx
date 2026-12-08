@@ -2,11 +2,11 @@ import { ChevronDown } from "lucide-react";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { strings } from "../../lib/strings";
 import { tip } from "../../lib/tooltip";
-import { type Workspace, useWorkspaces } from "../../stores/workspaces";
+import { type PaneIndex, type Workspace, paneTabs, useWorkspaces } from "../../stores/workspaces";
 import { tabKindLabel, tabSchema } from "./tabInfo";
 
-/** The ⌄ button at the end of the tab bar: a filterable list of every tab. */
-export function TabList({ workspace }: { workspace: Workspace }) {
+/** The ⌄ button at the end of the tab bar: a filterable list of every tab of its pane. */
+export function TabList({ workspace, pane = 0 }: { workspace: Workspace; pane?: PaneIndex }) {
   const activateTab = useWorkspaces((s) => s.activateTab);
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
@@ -15,12 +15,11 @@ export function TabList({ workspace }: { workspace: Workspace }) {
   const listId = useId();
 
   const shown = useMemo(() => {
+    const tabs = paneTabs(workspace, pane);
     const q = query.trim().toLowerCase();
-    if (!q) return workspace.tabs;
-    return workspace.tabs.filter((t) =>
-      `${t.title} ${tabKindLabel(t)} ${tabSchema(t)}`.toLowerCase().includes(q),
-    );
-  }, [workspace.tabs, query]);
+    if (!q) return tabs;
+    return tabs.filter((t) => `${t.title} ${tabKindLabel(t)} ${tabSchema(t)}`.toLowerCase().includes(q));
+  }, [workspace, pane, query]);
 
   const close = () => {
     setOpen(false);
