@@ -1,6 +1,6 @@
 import { ArrowLeft, Link, Trash2 } from "lucide-react";
-import { useEffect, useId, useRef, useState } from "react";
-import { toConnectionUrl } from "../../lib/connectionUrl";
+import { useEffect, useId, useRef, useState, type ClipboardEvent, type DragEvent } from "react";
+import { parseConnectionUrl, toConnectionUrl } from "../../lib/connectionUrl";
 import { toAppError } from "../../lib/errors";
 import * as ipc from "../../lib/ipc";
 import { isModalOpen } from "../../lib/shortcuts";
@@ -27,6 +27,7 @@ import {
   errorText,
   rebaseDraft,
   sameDraft,
+  sqlServerHostProblem,
   sslChoiceOf,
   withSslChoice,
   withUrlImport,
@@ -76,6 +77,8 @@ interface Props {
    * Default true.
    */
   active?: boolean;
+  /** SQL Server is offered for a new connection (experimental: `TABLEMAX_EXPERIMENTAL=sqlserver`, #327). */
+  sqlserver?: boolean;
   /** MongoDB is offered for a new connection (experimental: `TABLEMAX_EXPERIMENTAL=mongodb`). */
   mongodb?: boolean;
 }
@@ -92,6 +95,9 @@ function suggests(el: EventTarget | null): el is HTMLInputElement {
   const id = el.getAttribute("list");
   return id !== null && document.getElementById(id)?.querySelector("option") != null;
 }
+
+/** A pasted text that is a SQL Server URL (it may carry a password). */
+const SQL_SERVER_URL = /^\s*(?:sqlserver|mssql):\/\//i;
 
 /**
  * The compact connection form (spec §2.4, §5.2): 620 px wide, labels right-aligned in a
@@ -111,6 +117,7 @@ export function ConnectionForm({
   onClose,
   onDirtyChange,
   active = true,
+  sqlserver = false,
   mongodb = false,
 }: Props) {
   /** What the form starts from: the connection, else the draft, else a blank one. */
@@ -132,6 +139,7 @@ export function ConnectionForm({
   const [sslChoice, setSslChoice] = useState<SslMode | null>(() => sslChoiceOf(connection, false));
   const [confirmDelete, setConfirmDelete] = useState(false);
   const firstField = useRef<HTMLElement>(null);
+  const hostField = useRef<HTMLInputElement>(null);
   const deleteButton = useRef<HTMLButtonElement>(null);
   const [busy, setBusy] = useState<"test" | "save" | "connect" | null>(null);
   const [notice, setNotice] = useState<Notice>(null);
@@ -217,6 +225,7 @@ export function ConnectionForm({
     if (ssl.mode !== cfg.ssl.mode) setSslChoice(ssl.mode);
     setCfg((c) => ({ ...c, ssl }));
   };
+  const isSqlServer = cfg.kind === "sqlServer";
   const isSqlite = cfg.kind === "sqlite";
   const isMongo = cfg.kind === "mongoDb";
   // A saved MongoDB connection keeps its driver in the list without the flag.
@@ -243,6 +252,17 @@ export function ConnectionForm({
   const typedSsh =
     ssh && ssh.auth !== "agent" && ssh.secretMode === "keyring" && sshSecret !== "" ? sshSecret : null;
   const isExisting = cfg.id !== "";
+  // SQL Server (experimental, #327) comes after the other SQL engines while its flag is on;
+  // a saved SQL Server connection keeps its driver in the list without the flag.
+  const offered: DriverKind[] =
+    sqlserver || isSqlServer
+      ? [...drivers.slice(0, DRIVERS.length), "sqlServer", ...drivers.slice(DRIVERS.length)]
+      : drivers;
+  /**
+   * A SQL Server host naming an instance: said under Host, and it holds Save, Test and
+   * Connect, which send the focus back to the field (its error is read with it).
+   */
+  const hostProblem = sqlServerHostProblem(cfg);
 
   /** The saved SSH settings (to tell a stored secret), as saved now. */
   const stored = storedCfg ? storedCfg.ssh : connection?.id ? connection.ssh : null;
@@ -292,6 +312,7 @@ export function ConnectionForm({
 
   const onTest = () => {
     if (blocked) return setNotice({ tone: "error", text: blocked });
+    if (hostProblem) return hostField.current?.focus();
     return run("test", async () => {
       const initial = { password: typed, sshSecret: typedSsh, acceptFingerprint: null };
       const version = await testFlow.start(initial, outgoing(), flowTarget(cfg));
@@ -301,12 +322,14 @@ export function ConnectionForm({
 
   const onSave = () => {
     if (blocked) return setNotice({ tone: "error", text: blocked });
+    if (hostProblem) return hostField.current?.focus();
     if (!cfg.name.trim()) return setNotice({ tone: "error", text: strings.form.nameRequired });
     return run("save", doSave);
   };
 
   const onConnectClick = async () => {
     if (blocked) return setNotice({ tone: "error", text: blocked });
+    if (hostProblem) return hostField.current?.focus();
     if (!cfg.name.trim()) return setNotice({ tone: "error", text: strings.form.nameRequired });
     const saved = await run("connect", doSave);
     if (saved) onConnect(saved, typed, typedSsh);
@@ -335,14 +358,38 @@ export function ConnectionForm({
 
   // Import from URL…: the URL's fields over the draft (the connection keeps its name,
   // colour, tag, group and safe mode); its password is typed in, saved with the connection.
-  const onUrlResult = (imported: Partial<ConnectionConfig>, urlPassword: string | null, explicit: boolean) => {
+  const applyUrl = (imported: Partial<ConnectionConfig>, urlPassword: string | null, explicit: boolean) => {
     const next = normalize(withUrlImport(cfg, imported));
     setCfg(next);
     setPassword(urlPassword ?? "");
     setSshSecret("");
     setSslChoice(sslChoiceOf(next, explicit));
     setNotice(null);
+  };
+  const onUrlResult = (imported: Partial<ConnectionConfig>, urlPassword: string | null, explicit: boolean) => {
+    applyUrl(imported, urlPassword, explicit);
     closeUrlDialog();
+  };
+
+  // A SQL Server URL pasted or dropped in Host (#327) is taken as an import: the text never
+  // enters the field, where a `user:password@` would be on screen, in the markup and then
+  // saved as the host. A URL that cannot be read changes nothing, and its message is fixed
+  // text. Returns whether `text` was such a URL (the event's own insertion is then prevented).
+  const takeSqlServerUrl = (text: string): boolean => {
+    if (!SQL_SERVER_URL.test(text)) return false;
+    try {
+      const parsed = parseConnectionUrl(text);
+      applyUrl(parsed.config, parsed.password, parsed.sslExplicit);
+    } catch {
+      setNotice({ tone: "error", text: strings.url.invalid });
+    }
+    return true;
+  };
+  const onSqlServerHostPaste = (e: ClipboardEvent<HTMLInputElement>) => {
+    if (takeSqlServerUrl(e.clipboardData.getData("text"))) e.preventDefault();
+  };
+  const onSqlServerHostDrop = (e: DragEvent<HTMLInputElement>) => {
+    if (takeSqlServerUrl(e.dataTransfer.getData("text"))) e.preventDefault();
   };
 
   return (
@@ -421,7 +468,7 @@ export function ConnectionForm({
             value={cfg.kind}
             onChange={(e) => setKind(e.target.value as DriverKind)}
           >
-            {drivers.map((k) => (
+            {offered.map((k) => (
               <option key={k} value={k}>
                 {strings.driver[k]}
               </option>
@@ -532,7 +579,17 @@ export function ConnectionForm({
                 {strings.form.host}
               </label>
               <div className="flex min-w-0 items-center gap-2">
-                <input id="cf-host" className={fieldClass} value={cfg.host} onChange={(e) => patch({ host: e.target.value })} />
+                <input
+                  id="cf-host"
+                  ref={hostField}
+                  className={fieldClass}
+                  aria-invalid={hostProblem !== null || undefined}
+                  aria-describedby={hostProblem !== null ? "cf-host-error" : undefined}
+                  value={cfg.host}
+                  onChange={(e) => patch({ host: e.target.value })}
+                  onPaste={isSqlServer ? onSqlServerHostPaste : undefined}
+                  onDrop={isSqlServer ? onSqlServerHostDrop : undefined}
+                />
                 <label htmlFor="cf-port" className={inlineLabelClass}>
                   {strings.form.port}
                 </label>
@@ -546,6 +603,14 @@ export function ConnectionForm({
                 />
               </div>
             </div>
+            {hostProblem !== null && (
+              <div data-form-row="" className="grid min-h-7 grid-cols-[104px_minmax(0,1fr)] items-center gap-x-3">
+                <span />
+                <p id="cf-host-error" role="alert" className="text-sm text-danger-text">
+                  {hostProblem}
+                </p>
+              </div>
+            )}
             {isMongo && <MongoHostsRow cfg={cfg} onPatch={patch} />}
             <div data-form-row="" className={rowClass}>
               <label htmlFor="cf-user" className={labelClass}>
@@ -589,6 +654,8 @@ export function ConnectionForm({
               <input
                 id="cf-database"
                 className={fieldClass}
+                // SQL Server: no database is the login's default one.
+                placeholder={isSqlServer ? strings.sqlServer.form.databasePlaceholder : undefined}
                 value={cfg.database ?? ""}
                 onChange={(e) => patch({ database: e.target.value || null })}
               />
@@ -632,7 +699,7 @@ export function ConnectionForm({
           </button>
         </div>
       </form>
-      {active && urlDialog && <UrlImportDialog mongodb={mongodb} onCancel={closeUrlDialog} onResult={onUrlResult} />}
+      {active && urlDialog && <UrlImportDialog mongodb={mongodb} sqlserver={sqlserver} onCancel={closeUrlDialog} onResult={onUrlResult} />}
       {active && confirmDelete && (
         <ConfirmDialog
           title={strings.connections.deleteTitle(cfg.name)}

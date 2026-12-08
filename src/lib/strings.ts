@@ -207,7 +207,13 @@ export const strings = {
     // Task 6
     editor: {},
     // Task 7
-    form: {},
+    form: {
+      /** Placeholder of Database: what an empty one means. */
+      databasePlaceholder: "The login's default database",
+      /** Under Host when it names an instance (`server\INSTANCE`). Fixed text: nothing of what was typed. */
+      namedInstance:
+        "Named instances (server\\INSTANCE) are not supported yet: enter the server alone as Host and the instance's port as Port.",
+    },
   },
   /** The MongoDB lines of the connection form (#70). */
   mongo: {

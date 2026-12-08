@@ -1,5 +1,6 @@
 import { describe, expect, test } from "vitest";
 import type { ConnectionConfig, SshSettings } from "../../lib/types";
+import { strings } from "../../lib/strings";
 import {
   blankConnection,
   blankMongo,
@@ -12,6 +13,7 @@ import {
   rebaseDraft,
   sameDraft,
   sqliteFileDraft,
+  sqlServerHostProblem,
   sslModePicked,
   takeUriPassword,
   unwrapMongoUri,
@@ -95,6 +97,24 @@ test("SQL Server drafts: no verify-ca, no client certificate", () => {
   // The password is kept like the other server drivers; no MongoDB settings.
   expect(normalize(remote).passwordMode).toBe("keyring");
   expect(normalize(remote).mongo ?? null).toBeNull();
+});
+
+test("a SQL Server host naming an instance is a problem that says to give the port (#327)", () => {
+  const ms = cfg(null, { kind: "sqlServer", host: "srv\\SQLEXPRESS", port: 1433 });
+  expect(sqlServerHostProblem(ms)).toBe(strings.sqlServer.form.namedInstance);
+  expect(sqlServerHostProblem({ ...ms, host: "10.0.0.5\\INST" })).toBe(strings.sqlServer.form.namedInstance);
+  // Through a tunnel too: the instance would still have to be looked up.
+  expect(sqlServerHostProblem({ ...ms, ssh: ssh() })).toBe(strings.sqlServer.form.namedInstance);
+  // The message is fixed text: what to do instead, nothing of what was typed.
+  expect(strings.sqlServer.form.namedInstance).toMatch(/port/i);
+  // A plain host, an IP address or an IPv6 literal is fine.
+  for (const host of ["srv", "db.example.com", "10.0.0.5", "::1", "[fe80::1]"]) {
+    expect(sqlServerHostProblem({ ...ms, host }), host).toBeNull();
+  }
+  // Only SQL Server reads a backslash this way.
+  for (const kind of ["postgres", "mySql", "mariaDb", "mongoDb"] as const) {
+    expect(sqlServerHostProblem({ ...ms, kind }), kind).toBeNull();
+  }
 });
 
 test("SQLite is sent without SSH settings", () => {

@@ -94,6 +94,8 @@
   --color-driver-my-text: var(--driver-my-text);
   --color-driver-ma: var(--driver-ma);
   --color-driver-ma-text: var(--driver-ma-text);
+  --color-driver-ms: var(--driver-ms);
+  --color-driver-ms-text: var(--driver-ms-text);
   --color-driver-sl: var(--driver-sl);
   --color-driver-sl-text: var(--driver-sl-text);
   --color-driver-other: var(--driver-other);

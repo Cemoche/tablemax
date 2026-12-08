@@ -29,7 +29,7 @@ const DEFAULT_PORT: Record<DriverKind, number> = {
 };
 
 /** Does the driver take a client certificate and key? MongoDB and SQL Server take a CA file only. */
-const takesClientCert = (kind: DriverKind): boolean => {
+export const takesClientCert = (kind: DriverKind): boolean => {
   switch (kind) {
     case "postgres":
     case "mySql":
@@ -170,6 +170,17 @@ export function sslModePicked(c: ConnectionConfig | null, sslExplicit: boolean):
 /** The user's SSL choice for `withSslChoice` in a config loaded into the form (`sslModePicked`). */
 export const sslChoiceOf = (c: ConnectionConfig | null, sslExplicit: boolean): SslMode | null =>
   c && sslModePicked(c, sslExplicit) ? c.ssl.mode : null;
+
+/**
+ * Why the host of a SQL Server connection cannot be used, or null: `server\INSTANCE` names
+ * an instance, which would have to be looked up on the server (SQL Browser, UDP 1434) and
+ * is not supported yet. The backend refuses it too (`check_sqlserver_config_with`); the
+ * form says it under the field and holds Save, Test and Connect, so the name goes nowhere.
+ * The text is fixed: what to do instead, nothing of what was typed.
+ */
+export function sqlServerHostProblem(c: ConnectionConfig): string | null {
+  return c.kind === "sqlServer" && c.host.includes("\\") ? strings.sqlServer.form.namedInstance : null;
+}
 
 /**
  * The config sent to the backend. The agent has no secret; key auth with no
