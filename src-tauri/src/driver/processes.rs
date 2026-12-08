@@ -11,6 +11,15 @@
 //!   (`TEXT_PREVIEW_CHARS`), never logged and never put into an error message.
 //! - Callers guard the kills (safe mode, confirmation): `kill` runs its statements itself,
 //!   they do not go through `safety::classify`.
+//! - `KillOutcome::sql` is the very `String` `kill_sql` returns for that id and action,
+//!   and the one that is sent: a caller that showed `kill_sql`'s text for confirmation can
+//!   compare the two byte for byte.
+//! - `KillOutcome::error` is text without a kind. `OWN_CONNECTION`, `NO_SUCH_PROCESS` and
+//!   `NOT_SENT` are fixed texts a caller may compare exactly; anything else is the server's
+//!   own refusal (a missing privilege, for instance), which `AppError` hands over as text
+//!   only (no error code).
+//! - A target is an id alone: the list does not carry when a session started, so an id
+//!   the server gave to a new session between the list and the kill cannot be told apart.
 
 use serde::{Deserialize, Serialize};
 
@@ -1110,6 +1119,90 @@ mod tests {
         let got = kill(&my, &[9], KillAction::Query).await.unwrap();
         assert_eq!(got, vec![outcome(9, "KILL QUERY 9", Some(OWN_CONNECTION))]);
         assert_eq!(my.sent(), vec!["SELECT CONNECTION_ID()"]);
+    }
+
+    /// The confirmation shows `kill_sql`'s text and the interface compares it with each
+    /// outcome: what `kill` reports, and what it sends, is that text byte for byte.
+    #[tokio::test]
+    async fn kill_reports_and_sends_exactly_the_kill_sql_text() {
+        let targets = [
+            (
+                Dialect::Postgres,
+                "SELECT pg_backend_pid()",
+                i32::MAX as u64,
+            ),
+            (
+                Dialect::MySql,
+                "SELECT CONNECTION_ID()",
+                JS_MAX_SAFE_INTEGER,
+            ),
+        ];
+        for (dialect, own_sql, max) in targets {
+            for action in [KillAction::Query, KillAction::Connection] {
+                // Its own id (7) in the middle: reported with the same text, never sent.
+                let ids = [1, 10, 7, 1234, 100, max];
+                let (answer, prefix) = match dialect {
+                    Dialect::Postgres => (one(CellValue::Bool(true)), "SELECT pg_"),
+                    _ => (Answer::Done, "KILL "),
+                };
+                let s = Scripted::new(
+                    dialect,
+                    vec![(own_sql, one(CellValue::Int(7))), (prefix, answer)],
+                );
+                let got = kill(&s, &ids, action).await.unwrap();
+                let shown: Vec<String> = ids
+                    .iter()
+                    .map(|&id| kill_sql(dialect, id, action).unwrap())
+                    .collect();
+                assert_eq!(got.len(), ids.len());
+                for ((outcome, &id), shown) in got.iter().zip(&ids).zip(&shown) {
+                    assert_eq!(outcome.id, id);
+                    assert_eq!(outcome.sql.as_bytes(), shown.as_bytes(), "{dialect:?} {id}");
+                    let error = (id == 7).then(|| OWN_CONNECTION.to_string());
+                    assert_eq!(outcome.error, error, "{dialect:?} {id}");
+                }
+                let sent: Vec<String> = ids
+                    .iter()
+                    .zip(&shown)
+                    .filter(|(id, _)| **id != 7)
+                    .map(|(_, sql)| sql.clone())
+                    .collect();
+                assert_eq!(s.sent()[0], own_sql);
+                assert_eq!(s.sent()[1..], sent[..], "{dialect:?}");
+            }
+        }
+
+        // A refused, an unknown and an unsent target keep the text too.
+        let my = Scripted::new(
+            Dialect::MySql,
+            vec![
+                ("SELECT CONNECTION_ID()", one(CellValue::Int(7))),
+                (
+                    "KILL CONNECTION 10",
+                    Answer::Fail(ErrorKind::Query, "Unknown thread id: 10"),
+                ),
+                (
+                    "KILL CONNECTION 11",
+                    Answer::Fail(ErrorKind::Cancelled, "query cancelled"),
+                ),
+            ],
+        );
+        let got = kill(&my, &[10, 11, 12], KillAction::Connection)
+            .await
+            .unwrap();
+        for outcome in &got {
+            let shown = kill_sql(Dialect::MySql, outcome.id, KillAction::Connection).unwrap();
+            assert_eq!(outcome.sql.as_bytes(), shown.as_bytes());
+            assert!(outcome.error.is_some());
+        }
+    }
+
+    /// `KillOutcome::error` has no kind: these three texts are what a caller can compare.
+    #[test]
+    fn kill_outcome_texts_are_fixed() {
+        assert_eq!(OWN_CONNECTION, "this is the process list's own connection");
+        assert_eq!(NO_SUCH_PROCESS, "no such process (it may have ended)");
+        assert_eq!(NOT_SENT, "not sent: the kill was cancelled");
     }
 
     #[tokio::test]
