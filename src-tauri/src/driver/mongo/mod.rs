@@ -71,13 +71,22 @@ fn selection_message(message: &str) -> String {
     }
 }
 
+/// The driver's "proxy host" is the SSH tunnel's local end (the only proxy this app ever
+/// gives it, see `options`): said as what the user set up.
+fn name_the_tunnel(message: &str) -> String {
+    message.replace(
+        "An error occurred when connecting to a proxy host",
+        "cannot connect through the SSH tunnel",
+    )
+}
+
 /// The message of a driver error without its debug wrapping (labels, sources).
 fn describe(e: &mongodb::error::Error) -> String {
     use mongodb::error::ErrorKind as K;
     match e.kind.as_ref() {
         K::Command(c) => format!("{} ({})", c.message, c.code_name),
-        K::ServerSelection { message, .. } => selection_message(message),
-        kind => kind.to_string(),
+        K::ServerSelection { message, .. } => name_the_tunnel(&selection_message(message)),
+        kind => name_the_tunnel(&kind.to_string()),
     }
 }
 
@@ -109,6 +118,7 @@ fn map_error(e: &mongodb::error::Error, connected: bool) -> AppError {
         | K::ServerSelection { .. }
         | K::ConnectionPoolCleared { .. }
         | K::DnsResolve { .. }
+        | K::ProxyConnect { .. }
         | K::Shutdown => network,
         _ => ErrorKind::Query,
     };
@@ -460,6 +470,15 @@ mod tests {
             "cannot reach the server: I/O error: invalid peer certificate: UnknownIssuer"
         );
         assert_eq!(selection_message("no servers"), "no servers");
+        // Through SSH the driver's "proxy host" is the tunnel: the user set up no proxy.
+        let through_ssh = "Server selection timeout: No available servers. Topology: { Type: \
+                           Single, Servers: [ { Address: db:27017, Type: Unknown, Error: Kind: \
+                           An error occurred when connecting to a proxy host: Host unreachable, \
+                           labels: {}, source: None } ] }";
+        assert_eq!(
+            name_the_tunnel(&selection_message(through_ssh)),
+            "cannot reach the server: cannot connect through the SSH tunnel: Host unreachable"
+        );
         assert!(is_too_old(
             "Server at h:1 reports wire version 8, but this version of the MongoDB Rust \
              driver requires at least 9 (MongoDB 4.4)."
