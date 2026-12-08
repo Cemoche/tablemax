@@ -433,6 +433,8 @@ export interface Capabilities {
   throughput: boolean;
   /** Tables can be altered, truncated and dropped (`driver::structure_editing_ready`). */
   structureEditing: boolean;
+  /** Metrics boards (off everywhere until the feature ships). */
+  boards: boolean;
 }
 
 /** Bytes per second moved by a workspace's connections (`workspace_throughput`, #112). */
@@ -473,7 +475,7 @@ export interface Settings {
   exactCountThreshold: number;
   autoLimitDefault: boolean;
   autoLimitValue: number;
-  /** Action id to shortcut; empty = defaults. */
+  /** Action id to its combinations (one spec, or several separated by spaces, #156); empty = defaults. */
   keymap: Record<string, string>;
   /** Native zoom of the whole interface, 0.9–1.3 in steps of 0.05 (1 = 100 %). */
   interfaceScale: number;
@@ -532,6 +534,64 @@ export interface DbRoutine {
   schema: string | null;
   name: string;
   kind: RoutineKind;
+}
+
+// ---- Metrics boards (boards.rs) ----
+
+export type WidgetKind = "value" | "table" | "bar" | "line";
+
+/** What a line chart's x axis shows: a result column, or the time of each refresh. */
+export type XAxis = "column" | "refreshTime";
+
+/** Grid cells (12 columns, see `features/boards/limits.ts`). */
+export interface WidgetLayout {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+export interface WidgetOptions {
+  labelColumn: string | null;
+  valueColumns: string[];
+  xAxis: XAxis;
+}
+
+export interface Widget {
+  id: string;
+  title: string;
+  kind: WidgetKind;
+  /** One read statement. */
+  sql: string;
+  /** Seconds between refreshes, one of `REFRESH_CHOICES`; null = Off. */
+  refreshSecs: number | null;
+  layout: WidgetLayout;
+  options: WidgetOptions;
+}
+
+export interface Board {
+  /** Empty for a board not saved yet. */
+  id: string;
+  connectionId: string;
+  name: string;
+  version: number;
+  locked: boolean;
+  widgets: Widget[];
+  /** Milliseconds since the Unix epoch, set by the backend. */
+  updatedAt: number;
+}
+
+export interface BoardSummary {
+  id: string;
+  name: string;
+  widgetCount: number;
+  updatedAt: number;
+}
+
+/** `changed`: the board was saved elsewhere since it was read; `v` is the saved version. */
+export interface BoardSaveOutcome {
+  t: "saved" | "changed";
+  v: Board;
 }
 
 // ---- Window (commands.rs) ----

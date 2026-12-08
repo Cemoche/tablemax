@@ -339,6 +339,7 @@ export function sqlCapabilities(dialect: Dialect): Capabilities {
     // A SQLite file has no network traffic.
     throughput: dialect !== "sqlite",
     structureEditing: STRUCTURE_EDITING[dialect],
+    boards: false,
   };
 }
 
@@ -353,6 +354,7 @@ export const documentCapabilities: Capabilities = {
   databaseSwitch: false,
   throughput: false,
   structureEditing: false,
+  boards: false,
 };
 
 /**

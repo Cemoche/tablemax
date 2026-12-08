@@ -307,6 +307,9 @@ pub struct Capabilities {
     /// Tables can be altered from the Structure and Index views, truncated and dropped
     /// (`driver::ddl`): `structure_editing_ready` of the driver.
     pub structure_editing: bool,
+    /// Metrics boards (`boards.rs`): off on every engine until the feature ships. The
+    /// backend does not read it; it refuses boards by dialect.
+    pub boards: bool,
 }
 
 /// Structure editing is offered once the task that ships it for a driver turns its arm on
@@ -339,6 +342,7 @@ pub fn capabilities(kind: DriverKind) -> Capabilities {
         database_switch: false,
         throughput: true,
         structure_editing: structure_editing_ready(kind),
+        boards: false,
     };
     match kind {
         DriverKind::Postgres => Capabilities {
@@ -362,6 +366,7 @@ pub fn capabilities(kind: DriverKind) -> Capabilities {
             // Not counted: the driver opens its own connections (several hosts, SRV).
             throughput: false,
             structure_editing: false,
+            boards: false,
         },
     }
 }
@@ -418,6 +423,7 @@ mod tests {
             database_switch: false,
             throughput: true,
             structure_editing: false,
+            boards: false,
         };
         assert_eq!(
             capabilities(DriverKind::Postgres),
@@ -456,6 +462,7 @@ mod tests {
             database_switch: false,
             throughput: false,
             structure_editing: false,
+            boards: false,
         };
         assert_eq!(capabilities(DriverKind::MongoDb), only_documents);
         assert!(!structure_editing_ready(DriverKind::MongoDb));
@@ -465,7 +472,7 @@ mod tests {
             serde_json::json!({
                 "sqlEditor": true, "gridEditing": true, "routines": true, "ddl": true,
                 "foreignKeys": true, "documents": false, "databaseSwitch": true,
-                "throughput": true,
+                "throughput": true, "boards": false,
                 "structureEditing": structure_editing_ready(DriverKind::Postgres)
             })
         );

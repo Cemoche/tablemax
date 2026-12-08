@@ -2,6 +2,9 @@ import { expect, test } from "vitest";
 import type {
   AppFlags,
   ApplyOutcome,
+  Board,
+  BoardSaveOutcome,
+  BoardSummary,
   Catalog,
   Capabilities,
   CellValue,
@@ -29,7 +32,11 @@ import type {
   TableInfo,
   Throughput,
   WherePreview,
+  Widget,
+  WidgetKind,
+  WidgetOptions,
   WorkspaceInfo,
+  XAxis,
 } from "./types";
 import { RESIZE_DIRECTIONS, type ResizeDirection } from "./types";
 import type {
@@ -70,7 +77,7 @@ test("WorkspaceInfo, RowCount and ConnectionConfig fixtures", () => {
   const info: WorkspaceInfo = JSON.parse(
     '{"workspaceId":"w","connectionId":"c","dialect":"sqlite","serverVersion":"3","database":null,' +
       '"capabilities":{"sqlEditor":true,"gridEditing":true,"routines":true,"ddl":true,"foreignKeys":true,' +
-      '"documents":false,"databaseSwitch":false,"throughput":false,"structureEditing":false}}',
+      '"documents":false,"databaseSwitch":false,"throughput":false,"structureEditing":false,"boards":false}}',
   );
   expect(info.dialect).toBe("sqlite");
   const caps: Capabilities = info.capabilities;
@@ -84,6 +91,7 @@ test("WorkspaceInfo, RowCount and ConnectionConfig fixtures", () => {
     databaseSwitch: false,
     throughput: false,
     structureEditing: false,
+    boards: false,
   });
   const docs: WorkspaceInfo = { ...info, dialect: null, capabilities: { ...caps, documents: true } };
   expect(docs.dialect).toBeNull();
@@ -400,4 +408,43 @@ test("AlterOp, TableAction, StructurePreview and StructureOutcome", () => {
   expect(failed.error?.kind).toBe("query");
   const done: StructureOutcome = JSON.parse('{"applied":true,"failedIndex":null,"error":null,"committed":0}');
   expect(done).toEqual({ applied: true, failedIndex: null, error: null, committed: 0 });
+});
+
+// boards.rs board_wire_shape (the same literal JSON).
+test("Metrics boards", () => {
+  const board: Board = JSON.parse(`{
+    "id":"7f0c","connectionId":"c41a","name":"Magento","version":1,"locked":false,"updatedAt":1765190000000,
+    "widgets":[
+      {"id":"a1","title":"Pending orders","kind":"value",
+       "sql":"SELECT count(*) FROM sales_order WHERE state = 'pending'",
+       "refreshSecs":60,"layout":{"x":0,"y":0,"w":3,"h":2},
+       "options":{"labelColumn":null,"valueColumns":[],"xAxis":"column"}},
+      {"id":"b2","title":"Connections","kind":"line",
+       "sql":"SHOW GLOBAL STATUS LIKE 'Threads_connected'",
+       "refreshSecs":null,"layout":{"x":3,"y":0,"w":6,"h":4},
+       "options":{"labelColumn":null,"valueColumns":["Value"],"xAxis":"refreshTime"}}
+    ]
+  }`);
+  expect(Object.keys(board).sort()).toEqual(
+    ["connectionId", "id", "locked", "name", "updatedAt", "version", "widgets"],
+  );
+  const [value, line]: Widget[] = board.widgets;
+  expect(Object.keys(value).sort()).toEqual(["id", "kind", "layout", "options", "refreshSecs", "sql", "title"]);
+  expect(value.refreshSecs).toBe(60);
+  // Off: no automatic refresh.
+  expect(line.refreshSecs).toBeNull();
+  expect(line.layout).toEqual({ x: 3, y: 0, w: 6, h: 4 });
+  const options: WidgetOptions = line.options;
+  expect(options).toEqual({ labelColumn: null, valueColumns: ["Value"], xAxis: "refreshTime" });
+  const kinds: WidgetKind[] = ["value", "table", "bar", "line"];
+  expect(kinds).toContain(line.kind);
+  const axes: XAxis[] = ["column", "refreshTime"];
+  expect(axes).toContain(value.options.xAxis);
+  const outcome: BoardSaveOutcome = JSON.parse(`{"t":"changed","v":${JSON.stringify(board)}}`);
+  expect(outcome.t).toBe("changed");
+  expect(outcome.v).toEqual(board);
+  const saved: BoardSaveOutcome = { t: "saved", v: board };
+  expect(saved.v.widgets).toHaveLength(2);
+  const summary: BoardSummary = JSON.parse('{"id":"7f0c","name":"Magento","widgetCount":2,"updatedAt":1765190000000}');
+  expect(summary.widgetCount).toBe(2);
 });
