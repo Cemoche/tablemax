@@ -83,6 +83,8 @@ struct CacheState {
     /// Bumped when a workspace's catalogs become invalid; a fetch that started before
     /// the bump is not stored.
     generations: HashMap<String, u64>,
+    /// One lock per key, held during a fetch (see [`CatalogCache::flight`]).
+    flights: HashMap<Key, Arc<tokio::sync::Mutex<()>>>,
 }
 
 /// Catalogs per `(workspace, schema)`. Short std lock, never held across `.await`.
@@ -110,6 +112,16 @@ impl CatalogCache {
             .entries
             .get(&(workspace.to_string(), schema.map(String::from)))?;
         (at.elapsed() < self.ttl).then(|| cat.clone())
+    }
+
+    /// The lock a fetch of `(workspace, schema)` holds: a miss takes it, then looks in
+    /// the cache again before fetching, so concurrent misses fetch once.
+    pub fn flight(&self, workspace: &str, schema: Option<&str>) -> Arc<tokio::sync::Mutex<()>> {
+        self.lock()
+            .flights
+            .entry((workspace.to_string(), schema.map(String::from)))
+            .or_default()
+            .clone()
     }
 
     /// Generation to hand back to [`Self::put`]; take it before fetching.
@@ -148,6 +160,7 @@ impl CatalogCache {
     pub fn forget(&self, workspace: &str) {
         let mut st = self.lock();
         st.entries.retain(|(w, _), _| w != workspace);
+        st.flights.retain(|(w, _), _| w != workspace);
         st.generations.remove(workspace);
     }
 }
@@ -227,5 +240,17 @@ mod tests {
         assert!(cache.get("w", None).is_some());
         cache.forget("w");
         assert!(cache.get("w", None).is_none());
+    }
+
+    #[test]
+    fn flights_are_per_key_and_forgotten_with_the_workspace() {
+        let cache = CatalogCache::new(CATALOG_TTL);
+        let a = cache.flight("w", Some("a"));
+        assert!(Arc::ptr_eq(&a, &cache.flight("w", Some("a"))));
+        assert!(!Arc::ptr_eq(&a, &cache.flight("w", Some("b"))));
+        assert!(!Arc::ptr_eq(&a, &cache.flight("v", Some("a"))));
+        cache.forget("w");
+        assert!(!Arc::ptr_eq(&a, &cache.flight("w", Some("a"))));
+        assert_eq!(cache.lock().flights.len(), 2, "v/a, and w/a taken again");
     }
 }
