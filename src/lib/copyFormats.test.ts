@@ -118,6 +118,11 @@ describe("toJson", () => {
     const out = toJson(["__proto__", "x"], [[T("p"), { t: "int", v: 1 }]]);
     expect(out).toBe('[\n  {\n    "__proto__": "p",\n    "x": 1\n  }\n]');
   });
+  test("an absent document field is left out, unlike NULL", () => {
+    const out = toJson(["a", "b", "c"], [[{ t: "absent" }, N, { t: "int", v: 1 }]]);
+    expect(out).toBe('[\n  {\n    "b": null,\n    "c": 1\n  }\n]');
+    expect(toJson(["a"], [[{ t: "absent" }]])).toBe("[\n  {}\n]");
+  });
   test("duplicate column names: last value wins", () => {
     expect(JSON.parse(toJson(["a", "a"], [[T("1"), T("2")]]))).toEqual([{ a: "2" }]);
   });
