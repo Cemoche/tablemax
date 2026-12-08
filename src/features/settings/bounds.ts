@@ -1,4 +1,4 @@
-import { KEYMAP_ACTIONS, isValidShortcut } from "../../lib/keymapRegistry";
+import { KEYMAP_ACTIONS, keymapEntrySpecs } from "../../lib/keymapRegistry";
 
 /** Inclusive bounds of the numeric settings. They mirror the constants of src-tauri/src/settings.rs. */
 export const SETTINGS_BOUNDS = {
@@ -33,17 +33,22 @@ export function parseBounded(key: NumericSettingKey, text: string): number | nul
 }
 
 export const FONT_FAMILY_MAX = 200;
-const FONT_NAME = /^[A-Za-z0-9 _-]*[A-Za-z0-9_-][A-Za-z0-9 _-]*$/;
+/**
+ * Letters and digits of any script (`char::is_alphanumeric` in Rust: the Unicode Alphabetic
+ * property, or a Number category), space, `-` and `_`; at least one non-space.
+ */
+const FONT_NAME = /^[\p{Alphabetic}\p{N} _-]*[\p{Alphabetic}\p{N}_-][\p{Alphabetic}\p{N} _-]*$/u;
 
 /**
  * Mirrors `is_valid_font_family` in src-tauri/src/settings.rs: "" (default font), or
- * comma-separated names, each unquoted (ASCII letters, digits, spaces, `-`, `_`) or wholly
- * quoted with `'` or `"` around the same characters; at most 200 characters. ASCII only on
- * purpose, so nothing CSS reads as syntax (`; { } ( ) : / \ < >`, stray quotes) can pass.
+ * comma-separated names, each unquoted (letters and digits of any script, spaces, `-`, `_`)
+ * or wholly quoted with `'` or `"` around the same characters; at most 200 characters
+ * (code points). CSS syntax is ASCII and the only ASCII allowed is letters, digits, space,
+ * `-` and `_`, so nothing CSS reads as syntax (`; { } ( ) : / \ < >`, stray quotes) can pass.
  */
 export function isValidFontFamily(text: string): boolean {
   if (text === "") return true;
-  if (text.length > FONT_FAMILY_MAX) return false;
+  if ([...text].length > FONT_FAMILY_MAX) return false;
   return text.split(",").every((part) => {
     const p = part.replace(/^ +| +$/g, "");
     if (FONT_NAME.test(p)) return true;
@@ -57,8 +62,8 @@ export const KEYMAP_MAX_ENTRIES = 96;
 
 /**
  * Mirrors the keymap cleaning of `Settings::clamped` in src-tauri/src/settings.rs: only
- * entries with a known action id and a string value in the shortcut grammar
- * (`isValidShortcut`), at most `max` of them; anything but a plain object gives `{}`.
+ * entries with a known action id and a valid entry (`keymapEntrySpecs`: one or more specs in
+ * the shortcut grammar), at most `max` of them; anything but a plain object gives `{}`.
  */
 export function cleanKeymap(raw: unknown, max: number = KEYMAP_MAX_ENTRIES): Record<string, string> {
   const out: Record<string, string> = {};
@@ -68,7 +73,7 @@ export function cleanKeymap(raw: unknown, max: number = KEYMAP_MAX_ENTRIES): Rec
     if (kept >= max) break;
     if (!Object.prototype.hasOwnProperty.call(raw, id)) continue;
     const spec = (raw as Record<string, unknown>)[id];
-    if (typeof spec === "string" && isValidShortcut(spec)) {
+    if (typeof spec === "string" && keymapEntrySpecs(spec) !== null) {
       out[id] = spec;
       kept++;
     }

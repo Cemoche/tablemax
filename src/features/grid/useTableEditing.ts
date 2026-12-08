@@ -72,6 +72,7 @@ export function useTableEditing({ workspaceId, tabId, object, result, reload }: 
   const { info, error: infoError } = useTableInfo(workspaceId, object);
   const pending = usePendingChanges((s) => s.tabs[tabId]);
   const count = usePendingChanges((s) => s.count(tabId));
+  const rowCount = usePendingChanges((s) => s.rowCount(tabId));
   const blocked = usePendingChanges((s) => s.blocked[tabId] ?? false);
   const committing = usePendingChanges((s) => s.committing[tabId] ?? false);
   const awaitingReload = usePendingChanges((s) => s.awaitingReload[tabId] ?? false);
@@ -195,7 +196,12 @@ export function useTableEditing({ workspaceId, tabId, object, result, reload }: 
       if (live.current) setHint(strings.grid.editorLoadFailed(toAppError(e).message));
       return;
     }
-    if (live.current) store().addInsert(tabId, object, values);
+    if (!live.current || store().addInsert(tabId, object, values) !== null) return;
+    // Refused because a commit started meanwhile (the tab is locked): said, not dropped silently.
+    const st = store();
+    if (st.committing[tabId] || st.awaitingReload[tabId] || st.confirming[tabId]) {
+      setHint(strings.grid.duplicateNotAdded);
+    }
   };
 
   const runAction = (a: MenuAction, row: number, col: number | null) => {
@@ -412,7 +418,10 @@ export function useTableEditing({ workspaceId, tabId, object, result, reload }: 
     readOnly,
     model,
     editing,
+    /** Row and structure changes. */
     count,
+    /** Row changes only: what blocks paging, sorting and filtering (spec D3). */
+    rowCount,
     blocked,
     committing,
     /** Edits refused (a commit runs or waits for confirmation, or its reload has not landed). */

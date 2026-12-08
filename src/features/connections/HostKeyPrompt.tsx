@@ -1,5 +1,6 @@
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
 import { strings } from "../../lib/strings";
+import { useModalFocus } from "../../lib/useModalFocus";
 
 interface Props {
   /** The SSH server whose key is checked ("host:port" after ~/.ssh/config). */
@@ -12,6 +13,8 @@ interface Props {
 
 /** Modal asking to trust the key of an SSH server known_hosts has no key for. */
 export function HostKeyPrompt({ host, fingerprint, onTrust, onCancel }: Props) {
+  const ref = useRef<HTMLDivElement>(null);
+  useModalFocus(ref);
   useEffect(() => {
     // Taken (preventDefault): the connection form behind does not close on the same press.
     const onKey = (e: KeyboardEvent) => {
@@ -25,6 +28,7 @@ export function HostKeyPrompt({ host, fingerprint, onTrust, onCancel }: Props) {
   return (
     <div className="fixed inset-0 z-10 flex items-center justify-center bg-bg/70">
       <div
+        ref={ref}
         role="dialog"
         aria-modal="true"
         aria-label={strings.ssh.unknownHostTitle}

@@ -2,24 +2,38 @@
 //! and owner-only (`private_fs`). Out-of-range values are clamped to their bounds; a
 //! field that does not read gives that field's default (a number that does not fit its
 //! type is clamped too), the others are kept; an unreadable file gives defaults and is
-//! never rewritten by `load`. An editor font family outside the safe grammar
+//! never rewritten by `load`. The file is read through one handle, never through a link,
+//! at most `SETTINGS_FILE_MAX` bytes (`read_current`). A save keeps the keys this version
+//! does not know, keeps a file `load` cannot parse aside (`settings.json.invalid`) rather
+//! than losing it, and refuses to replace a file it cannot read at all. An
+//! editor font family outside the safe grammar
 //! (`is_valid_font_family`) is reset to "" (the default font) by `clamped`, on load and on
 //! save alike, without touching the other fields. Keymap entries with an unknown action id
-//! or a spec outside the shortcut grammar (`is_valid_shortcut`) are dropped one by one; a
-//! malformed keymap never makes the load fail.
+//! or a value that is not a list of specs in the shortcut grammar (`is_valid_keymap_entry`)
+//! are dropped one by one; a malformed keymap never makes the load fail.
 
 use std::collections::BTreeMap;
-use std::io::Write;
+use std::fs::File;
+use std::io::{self, Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 
 use crate::error::{AppError, AppResult, ErrorKind};
 use crate::private_fs;
 
+/// Written in every save, informational only: every version checks every field on load and
+/// never trusts a value because of `version`. A save writes this number even over a file
+/// a newer version wrote (keeping that file's keys it does not know), so a newer version
+/// must not rely on `version` either.
 pub const SETTINGS_VERSION: u32 = 1;
+/// Largest settings file read (1 MiB; the real one holds a few kilobytes). A larger one
+/// counts as unreadable: `load` gives the defaults, `save` keeps it aside once and writes a
+/// small one, so neither a load (one per `table_count`) nor a save ever copies a huge file.
+pub const SETTINGS_FILE_MAX: u64 = 1 << 20;
 pub const EDITOR_FONT_SIZE: (u32, u32) = (10, 24);
 /// Font size of the data (grid, sidebar tree), same bounds as the editor's.
 pub const DATA_FONT_SIZE: (u32, u32) = (10, 24);
@@ -32,21 +46,23 @@ pub const EDITOR_FONT_FAMILY_MAX: usize = 200;
 
 /// The font families the editor accepts (mirrored by `isValidFontFamily` in
 /// src/features/settings/bounds.ts): "" (default font), or comma-separated names, each
-/// unquoted (ASCII letters, digits, spaces, `-`, `_`) or wholly quoted with `'` or `"`
-/// around the same characters; at most 200 characters. ASCII only on purpose: it keeps
-/// the grammar trivially free of anything CSS could read as syntax (`; { } ( ) : / \ < >`,
-/// stray quotes, escapes); a font whose name has other characters is not settable yet.
+/// unquoted (letters and digits of any script, spaces, `-`, `_`) or wholly quoted with `'`
+/// or `"` around the same characters; at most 200 characters (not bytes). CSS syntax is
+/// ASCII and the only ASCII allowed is letters, digits, space, `-` and `_`, so nothing CSS
+/// could read as syntax (`; { } ( ) : / \ < >`, stray quotes, escapes) passes; outside
+/// ASCII only letters and digits do (`char::is_alphanumeric`: no punctuation, symbol,
+/// space or format character), so CJK font names can be set (#53).
 pub fn is_valid_font_family(s: &str) -> bool {
     if s.is_empty() {
         return true;
     }
-    if s.len() > EDITOR_FONT_FAMILY_MAX {
+    if s.chars().count() > EDITOR_FONT_FAMILY_MAX {
         return false;
     }
     let name_ok = |n: &str| {
         !n.trim().is_empty()
             && n.chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == ' ' || c == '-' || c == '_')
+                .all(|c| c.is_alphanumeric() || c == ' ' || c == '-' || c == '_')
     };
     s.split(',').all(|part| {
         let p = part.trim_matches(' ');
@@ -184,11 +200,37 @@ pub fn is_valid_shortcut(spec: &str) -> bool {
     (function_key || char_key || named_key) && (function_key || seen.iter().any(|m| *m != "Shift"))
 }
 
-/// The entries of `keymap` with a known action id and a valid spec, at most `max` of them.
+/// Most combinations one keymap entry lists (an action has 3 at most by default).
+pub const KEYMAP_COMBOS_MAX: usize = 4;
+
+/// A keymap entry lists the action's combinations, main one first (#156): one spec, or
+/// several separated by single spaces (no spec contains one), each valid
+/// (`is_valid_shortcut`), no two the same (modifiers in any order), at most
+/// `KEYMAP_COMBOS_MAX`. Mirrors `keymapEntrySpecs` in src/lib/keymapRegistry.ts.
+pub fn is_valid_keymap_entry(entry: &str) -> bool {
+    let specs: Vec<&str> = entry.split(' ').collect();
+    if specs.len() > KEYMAP_COMBOS_MAX || !specs.iter().all(|s| is_valid_shortcut(s)) {
+        return false;
+    }
+    // Modifiers in a fixed order, so `Mod+Shift+J` and `Shift+Mod+J` are one combination.
+    let sorted: std::collections::BTreeSet<String> = specs
+        .iter()
+        .map(|s| {
+            let mut parts: Vec<&str> = s.split('+').collect();
+            let key = parts.pop().unwrap_or_default();
+            parts.sort_unstable();
+            parts.push(key);
+            parts.join("+")
+        })
+        .collect();
+    sorted.len() == specs.len()
+}
+
+/// The entries of `keymap` with a known action id and a valid entry, at most `max` of them.
 fn clean_keymap(keymap: BTreeMap<String, String>, max: usize) -> BTreeMap<String, String> {
     keymap
         .into_iter()
-        .filter(|(id, spec)| KEYMAP_ACTION_IDS.contains(&id.as_str()) && is_valid_shortcut(spec))
+        .filter(|(id, spec)| KEYMAP_ACTION_IDS.contains(&id.as_str()) && is_valid_keymap_entry(spec))
         .take(max)
         .collect()
 }
@@ -234,7 +276,8 @@ pub struct Settings {
     pub exact_count_threshold: u64,
     pub auto_limit_default: bool,
     pub auto_limit_value: u32,
-    /// Action id to shortcut; empty = defaults. Cleaned by `clamped` (`clean_keymap`).
+    /// Action id to its combinations (one spec, or several separated by spaces, #156);
+    /// empty = defaults. Cleaned by `clamped` (`clean_keymap`).
     #[serde(deserialize_with = "lenient_keymap")]
     pub keymap: BTreeMap<String, String>,
     /// Zoom factor of the whole interface (`commands::window_set_zoom`); 1.0 = 100 %.
@@ -242,7 +285,8 @@ pub struct Settings {
     /// Font size of the data: grid and sidebar tree.
     pub data_font_size: u32,
     /// Native window decorations instead of the frameless window with the toolbar as its
-    /// title bar; applied at startup (`commands::apply_window_settings`).
+    /// title bar; applied at startup, when `setup` builds the window
+    /// (`commands::main_window_config`).
     pub use_system_title_bar: bool,
 }
 
@@ -300,21 +344,77 @@ pub fn clamp_interface_scale(scale: f32) -> f32 {
 /// Reads the settings file. A missing, unreadable or invalid file gives the defaults and
 /// is left untouched; a field that does not read falls back alone (`parse`).
 pub fn load(path: &Path) -> Settings {
-    std::fs::read(path)
-        .ok()
-        .and_then(|bytes| parse(&bytes))
-        .map(Settings::clamped)
-        .unwrap_or_default()
+    match read_current(path) {
+        Ok(Current::Bytes(bytes)) => parse(&bytes).map(Settings::clamped).unwrap_or_default(),
+        _ => Settings::default(),
+    }
+}
+
+/// What `read_current` finds at the settings path.
+enum Current {
+    /// Nothing, or a symbolic link: never read through, replaced by a save.
+    Missing,
+    /// A regular file of at most `SETTINGS_FILE_MAX` bytes.
+    Bytes(Vec<u8>),
+    /// A larger regular file: its first `SETTINGS_FILE_MAX` + 1 bytes, and the handle to
+    /// read the rest.
+    TooLarge(Vec<u8>, File),
+}
+
+/// Reads the settings file through one handle: opened without following a link (Unix),
+/// checked to be a regular file on that handle, at most `SETTINGS_FILE_MAX` + 1 bytes
+/// read. Any error but "missing" (no permission, not a regular file) comes back, so that
+/// `save` never replaces a file it could not read.
+fn read_current(path: &Path) -> io::Result<Current> {
+    let mut file = match open_no_follow(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Current::Missing),
+        // A link is refused by the open (ELOOP, or EMLINK on some BSDs): never read.
+        Err(_) if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) => {
+            return Ok(Current::Missing);
+        }
+        Err(e) => return Err(e),
+    };
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"));
+    }
+    let mut head = Vec::new();
+    (&mut file).take(SETTINGS_FILE_MAX + 1).read_to_end(&mut head)?;
+    Ok(if head.len() as u64 > SETTINGS_FILE_MAX {
+        Current::TooLarge(head, file)
+    } else {
+        Current::Bytes(head)
+    })
+}
+
+/// Opens `path` for reading, refusing a symbolic link at the last component; non-blocking,
+/// so a FIFO put there opens at once (and is then refused as not a regular file).
+#[cfg(unix)]
+fn open_no_follow(path: &Path) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+}
+
+/// No `O_NOFOLLOW` here: the link is checked before the open (a swap in between is not
+/// covered; Windows keeps the user profile private anyway).
+#[cfg(not(unix))]
+fn open_no_follow(path: &Path) -> io::Result<File> {
+    if std::fs::symlink_metadata(path)?.file_type().is_symlink() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "a symbolic link"));
+    }
+    File::open(path)
 }
 
 /// The settings in `bytes`, field by field when the whole object does not read, so that
 /// one bad value never resets the others. A number that does not fit its field's type
 /// (negative, fractional, too large) is read as the nearest `u32` (every numeric bound
 /// fits in one), then clamped like any value; any other field that does not read gives
-/// its default. Not a JSON object: `None`.
+/// its default. Not a JSON object: `None`. A leading byte order mark is skipped.
 fn parse(bytes: &[u8]) -> Option<Settings> {
-    use serde_json::{Map, Value};
-    let value: Value = serde_json::from_slice(bytes).ok()?;
+    let value: Value = serde_json::from_slice(without_bom(bytes)).ok()?;
     if let Ok(settings) = Settings::deserialize(&value) {
         return Some(settings);
     }
@@ -336,6 +436,11 @@ fn parse(bytes: &[u8]) -> Option<Settings> {
         })
         .collect();
     Settings::deserialize(&Value::Object(kept)).ok()
+}
+
+/// `bytes` without the UTF-8 byte order mark some editors put at the start of a file.
+fn without_bom(bytes: &[u8]) -> &[u8] {
+    bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes)
 }
 
 /// Numbers the temp files of `save`, so concurrent saves never share one.
@@ -373,18 +478,62 @@ pub fn remove_stale_temp_files(dir: &Path) -> usize {
         .count()
 }
 
-/// Writes the clamped settings atomically: an owner-only temp file in the same directory
-/// (created new, so never through a link), synced, renamed over the target (which
-/// replaces a link there rather than writing through it), then the directory synced so
-/// the rename survives a crash. A missing directory is created owner-only.
+/// Writes the clamped settings atomically and owner-only (`write_atomically`). The file
+/// there now is not lost (#53): its keys this version does not know (a newer version's
+/// settings) are kept; one `load` cannot parse, or larger than `SETTINGS_FILE_MAX`, is first
+/// kept aside as `settings.json.invalid` (the save fails if it cannot be); and one that
+/// cannot be read at all (no permission, not a regular file) fails the save and is left as
+/// it is. A link there is replaced, never read. A missing directory is created owner-only.
 pub fn save(path: &Path, settings: &Settings) -> AppResult<()> {
-    let io = |e: std::io::Error| AppError::new(ErrorKind::Io, e.to_string());
-    let json = serde_json::to_vec_pretty(&settings.clone().clamped())
-        .map_err(|e| AppError::new(ErrorKind::Io, e.to_string()))?;
+    let io = |e: io::Error| AppError::new(ErrorKind::Io, e.to_string());
+    let json_error = |e: serde_json::Error| AppError::new(ErrorKind::Io, e.to_string());
+    // Through the JSON text, not `to_value`: an f32 stays short there (1.1, not
+    // 1.100000023841858).
+    let text = serde_json::to_vec(&settings.clone().clamped()).map_err(json_error)?;
+    let mut fields: Map<String, Value> = serde_json::from_slice(&text).map_err(json_error)?;
     let dir = path
         .parent()
         .ok_or_else(|| AppError::new(ErrorKind::Io, "settings path has no parent directory"))?;
     private_fs::create_private_dir_all(dir).map_err(io)?;
+    let current = read_current(path).map_err(|e| {
+        AppError::new(
+            ErrorKind::Io,
+            format!("{}: could not be read, left as it is: {e}", path.display()),
+        )
+    })?;
+    let aside = path.with_extension("json.invalid");
+    match current {
+        Current::Missing => {}
+        Current::Bytes(bytes) => match serde_json::from_slice::<Value>(without_bom(&bytes)) {
+            Ok(Value::Object(saved)) => {
+                for (key, value) in saved {
+                    fields.entry(key).or_insert(value);
+                }
+            }
+            // An empty file (a crash before any write, a lone byte order mark) holds
+            // nothing to keep.
+            _ if without_bom(&bytes).trim_ascii().is_empty() => {}
+            _ => write_atomically(dir, &aside, |f| f.write_all(&bytes)).map_err(io)?,
+        },
+        Current::TooLarge(head, mut rest) => write_atomically(dir, &aside, |f| {
+            f.write_all(&head)?;
+            io::copy(&mut rest, f).map(drop)
+        })
+        .map_err(io)?,
+    }
+    let json = serde_json::to_vec_pretty(&fields).map_err(json_error)?;
+    write_atomically(dir, path, |f| f.write_all(&json)).map_err(io)
+}
+
+/// Writes `target` atomically with `write`: an owner-only temp file in `dir`, the target's
+/// directory (created new, so never through a link), synced, renamed over the target
+/// (which replaces a link there rather than writing through it), then the directory synced
+/// so the rename survives a crash.
+fn write_atomically(
+    dir: &Path,
+    target: &Path,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<()> {
     // Same directory as the target so the rename stays on one filesystem.
     let tmp = dir.join(format!(
         "{TMP_PREFIX}{}-{}{TMP_SUFFIX}",
@@ -393,16 +542,16 @@ pub fn save(path: &Path, settings: &Settings) -> AppResult<()> {
     ));
     // Created here, so a failure below removes only this save's own file: whatever was
     // already at that name (`create_new` failing) is left alone.
-    let mut file = private_fs::create_new_private_file(&tmp).map_err(io)?;
+    let mut file = private_fs::create_new_private_file(&tmp)?;
     let result = (|| {
-        file.write_all(&json)?;
+        write(&mut file)?;
         file.sync_all()?;
         drop(file);
-        std::fs::rename(&tmp, path)
+        std::fs::rename(&tmp, target)
     })();
     if let Err(e) = result {
         let _ = std::fs::remove_file(&tmp);
-        return Err(io(e));
+        return Err(e);
     }
     private_fs::sync_dir(dir);
     Ok(())
@@ -582,6 +731,10 @@ mod tests {
         assert_eq!(s.page_size, 100);
     }
 
+    // The `#[cfg(unix)]` tests of this module check file modes (0600, 0700, an unreadable
+    // 000) and symbolic links made with `std::os::unix::fs::symlink`: they run on Linux and
+    // on macOS. Windows has no file modes (the profile's ACLs keep the files private, spec
+    // distribution §5, decision 5); a link at the settings path is not tested there.
     #[cfg(unix)]
     fn mode(p: &Path) -> u32 {
         use std::os::unix::fs::PermissionsExt;
@@ -614,6 +767,181 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "{}");
         assert!(std::fs::symlink_metadata(path(&dir)).unwrap().is_file());
         assert_eq!(mode(&path(&dir)), 0o600);
+    }
+
+    #[test]
+    fn a_byte_order_mark_is_tolerated() {
+        // Left by some editors at the start of a hand-edited file (#53).
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(path(&dir), "\u{feff}{\"theme\":\"dark\",\"pageSize\":100}").unwrap();
+        let s = load(&path(&dir));
+        assert_eq!((s.theme, s.page_size), (Theme::Dark, 100));
+        std::fs::write(path(&dir), "\u{feff}{\"theme\":\"dark\",\"pageSize\":-5}").unwrap();
+        let s = load(&path(&dir));
+        assert_eq!((s.theme, s.page_size), (Theme::Dark, 50));
+    }
+
+    #[test]
+    fn save_keeps_the_keys_this_version_does_not_know() {
+        // A newer version's settings survive a change made in this one (#53).
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            path(&dir),
+            r#"{"theme":"dark","pageSize":"many","futureThing":{"a":[1,2]},"futureFlag":true}"#,
+        )
+        .unwrap();
+        let s = Settings {
+            page_size: 100,
+            ..load(&path(&dir))
+        };
+        save(&path(&dir), &s).unwrap();
+        let raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path(&dir)).unwrap()).unwrap();
+        assert_eq!(raw["futureThing"], serde_json::json!({"a": [1, 2]}));
+        assert_eq!(raw["futureFlag"], true);
+        // Known keys hold the saved values, the bad one included.
+        assert_eq!(raw["pageSize"], 100);
+        assert_eq!(raw["theme"], "dark");
+        assert_eq!(load(&path(&dir)), s);
+    }
+
+    #[test]
+    fn save_keeps_an_unreadable_file_aside_instead_of_losing_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let aside = dir.path().join("settings.json.invalid");
+        // A hand edit that broke the JSON (trailing comma): the app runs on the defaults,
+        // and its first save keeps the broken text next to the new file (#53).
+        let broken = r#"{"theme":"dark","keymap":{"editor.run":"Mod+R"},}"#;
+        std::fs::write(path(&dir), broken).unwrap();
+        assert_eq!(load(&path(&dir)), Settings::default());
+        let s = Settings {
+            page_size: 100,
+            ..Settings::default()
+        };
+        save(&path(&dir), &s).unwrap();
+        assert_eq!(load(&path(&dir)), s);
+        assert_eq!(std::fs::read_to_string(&aside).unwrap(), broken);
+        #[cfg(unix)]
+        assert_eq!(mode(&aside), 0o600);
+        // A later save over the now valid file leaves the kept copy alone.
+        save(&path(&dir), &Settings::default()).unwrap();
+        assert_eq!(std::fs::read_to_string(&aside).unwrap(), broken);
+        // A valid file is never set aside, nor an empty one (nothing to keep).
+        let fresh = tempfile::tempdir().unwrap();
+        save(&path(&fresh), &s).unwrap();
+        save(&path(&fresh), &Settings::default()).unwrap();
+        std::fs::write(path(&fresh), " \n").unwrap();
+        save(&path(&fresh), &s).unwrap();
+        std::fs::write(path(&fresh), "\u{feff}").unwrap();
+        save(&path(&fresh), &s).unwrap();
+        assert_eq!(std::fs::read_dir(fresh.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_reads_nothing_through_a_symlink() {
+        // Whatever a link in its place points at is neither merged nor copied aside.
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("elsewhere");
+        std::fs::write(&target, "not settings, maybe private").unwrap();
+        std::os::unix::fs::symlink(&target, path(&dir)).unwrap();
+        save(&path(&dir), &Settings::default()).unwrap();
+        assert!(!dir.path().join("settings.json.invalid").exists());
+        let json = dir.path().join("elsewhere.json");
+        std::fs::write(&json, r#"{"futureThing":1}"#).unwrap();
+        std::fs::remove_file(path(&dir)).unwrap();
+        std::os::unix::fs::symlink(&json, path(&dir)).unwrap();
+        save(&path(&dir), &Settings::default()).unwrap();
+        let raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path(&dir)).unwrap()).unwrap();
+        assert!(raw.get("futureThing").is_none(), "{raw}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_at_the_kept_copy_is_replaced_not_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let precious = dir.path().join("precious");
+        std::fs::write(&precious, "keep me").unwrap();
+        let aside = dir.path().join("settings.json.invalid");
+        std::os::unix::fs::symlink(&precious, &aside).unwrap();
+        std::fs::write(path(&dir), "not json {").unwrap();
+        save(&path(&dir), &Settings::default()).unwrap();
+        assert_eq!(std::fs::read_to_string(&precious).unwrap(), "keep me");
+        assert!(std::fs::symlink_metadata(&aside).unwrap().is_file());
+        assert_eq!(std::fs::read_to_string(&aside).unwrap(), "not json {");
+        assert_eq!(mode(&aside), 0o600);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_never_replaces_a_file_it_cannot_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let saved = r#"{"theme":"dark","pageSize":1000,"futureThing":1}"#;
+        std::fs::write(path(&dir), saved).unwrap();
+        std::fs::set_permissions(path(&dir), std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Root reads anything: nothing to check there.
+        let unreadable = std::fs::read(path(&dir)).is_err();
+        if unreadable {
+            assert_eq!(load(&path(&dir)), Settings::default());
+            let e = save(&path(&dir), &Settings::default()).unwrap_err();
+            assert_eq!(e.kind, ErrorKind::Io);
+            assert!(e.message.contains("left as it is"), "{}", e.message);
+        }
+        std::fs::set_permissions(path(&dir), std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(std::fs::read_to_string(path(&dir)).unwrap(), saved);
+        assert!(!dir.path().join("settings.json.invalid").exists());
+    }
+
+    #[test]
+    fn save_never_replaces_what_is_not_a_regular_file() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(path(&dir)).unwrap();
+        std::fs::write(path(&dir).join("inside"), "x").unwrap();
+        assert_eq!(load(&path(&dir)), Settings::default());
+        assert!(save(&path(&dir), &Settings::default()).is_err());
+        assert_eq!(std::fs::read_to_string(path(&dir).join("inside")).unwrap(), "x");
+    }
+
+    #[test]
+    fn an_oversized_file_is_kept_aside_once_and_replaced_by_a_small_one() {
+        // A huge unknown key would otherwise be read on every load and copied by every save.
+        let dir = tempfile::tempdir().unwrap();
+        let aside = dir.path().join("settings.json.invalid");
+        let big = format!(
+            r#"{{"theme":"dark","futureThing":"{}"}}"#,
+            "x".repeat(SETTINGS_FILE_MAX as usize)
+        );
+        std::fs::write(path(&dir), &big).unwrap();
+        assert_eq!(load(&path(&dir)), Settings::default());
+        save(&path(&dir), &Settings::default()).unwrap();
+        assert!(std::fs::metadata(path(&dir)).unwrap().len() < 4096);
+        assert_eq!(load(&path(&dir)), Settings::default());
+        assert!(std::fs::read(&aside).unwrap() == big.as_bytes());
+        // The next save finds a small file: nothing is copied again.
+        std::fs::write(&aside, "older copy").unwrap();
+        save(&path(&dir), &Settings::default()).unwrap();
+        assert_eq!(std::fs::read_to_string(&aside).unwrap(), "older copy");
+        // Exactly the limit still reads.
+        let pad = "x".repeat(SETTINGS_FILE_MAX as usize - 25);
+        let at_limit = format!(r#"{{"pageSize":100,"pad":"{pad}"}}"#);
+        assert_eq!(at_limit.len() as u64, SETTINGS_FILE_MAX);
+        std::fs::write(path(&dir), &at_limit).unwrap();
+        assert_eq!(load(&path(&dir)).page_size, 100);
+    }
+
+    #[test]
+    fn the_interface_scale_is_written_short() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Settings {
+            interface_scale: 1.1,
+            ..Settings::default()
+        };
+        save(&path(&dir), &s).unwrap();
+        let text = std::fs::read_to_string(path(&dir)).unwrap();
+        assert!(text.contains(r#""interfaceScale": 1.1,"#), "{text}");
+        assert_eq!(load(&path(&dir)).interface_scale, 1.1);
     }
 
     #[test]
@@ -687,9 +1015,20 @@ mod tests {
             "JetBrains Mono, monospace",
             "'Source Code Pro',monospace",
             "my_font-2",
+            // Names in any script (#53): letters and digits of every language.
+            "Fíra Côde",
+            "微软雅黑",
+            "\"ヒラギノ角ゴ ProN W3\", monospace",
+            "'Noto Sans CJK KR', 나눔고딕코딩",
+            "ＭＳ ゴシック",
+            "Шрифт-2",
         ] {
             assert!(is_valid_font_family(ok), "should accept {ok:?}");
         }
+        // 200 characters, not bytes.
+        assert!(is_valid_font_family(&"黑".repeat(200)));
+        assert!(is_valid_font_family(&"\u{20000}".repeat(200)));
+        assert!(!is_valid_font_family(&"黑".repeat(201)));
         let too_long = "a".repeat(201);
         for bad in [
             "x; } .a { color: red",
@@ -709,6 +1048,15 @@ mod tests {
             "\"a\"b",
             "Fira\nCode",
             too_long.as_str(),
+            // Non-ASCII that is not a letter or digit: punctuation, symbols, format characters.
+            "a；b",
+            "a｛b｝",
+            "a\u{202e}b",
+            "a\u{200b}b",
+            "a\u{3000}b",
+            "a\u{a0}b",
+            "a•b",
+            "a☃",
         ] {
             assert!(!is_valid_font_family(bad), "should reject {bad:?}");
         }
@@ -868,6 +1216,37 @@ mod tests {
             BTreeMap::from([("editor.run".to_string(), "Mod+Shift+R".to_string())])
         );
         assert_eq!(c.page_size, 100);
+    }
+
+    #[test]
+    fn a_keymap_entry_may_list_several_combinations() {
+        // #156: the action's whole list, main combination first, one space between specs
+        // (mirrors `keymapEntrySpecs` in src/lib/keymapRegistry.ts).
+        for ok in ["Mod+K", "Ctrl+Tab Mod+J Mod+PageDown", "F1 F2 F3 F4"] {
+            assert!(is_valid_keymap_entry(ok), "should accept {ok:?}");
+        }
+        for bad in [
+            "",
+            " ",
+            "Mod+K ",
+            " Mod+K",
+            "Mod+K  Mod+J",
+            "Mod+K Mod-J",
+            "Mod+K,Mod+J",
+            "Mod+K\tMod+J",
+            "F1 F2 F3 F4 F5",
+            "Mod+J Mod+J",
+            "Mod+Shift+J Shift+Mod+J",
+        ] {
+            assert!(!is_valid_keymap_entry(bad), "should reject {bad:?}");
+        }
+        let mut s = Settings::default();
+        s.keymap.insert("tab.next".into(), "Ctrl+Tab Mod+J Mod+PageDown".into());
+        s.keymap.insert("tab.previous".into(), "Ctrl+Shift+Tab Mod-K".into());
+        assert_eq!(
+            s.clamped().keymap,
+            BTreeMap::from([("tab.next".to_string(), "Ctrl+Tab Mod+J Mod+PageDown".to_string())])
+        );
     }
 
     #[test]

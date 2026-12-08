@@ -87,6 +87,11 @@ interface Props {
   panelIds: Partial<Record<TableView, string>>;
   /** Null while the structure is shown: only the view switch then. */
   data: BottomBarData | null;
+  /**
+   * + Column / + Index while the structure or the indexes are shown (`data` null), where
+   * + Row sits and with its shortcut (grid.addRow); absent when the table cannot be altered.
+   */
+  add?: { label: string; hint: string; onClick: () => void; disabled: boolean; ref: RefObject<HTMLButtonElement | null> };
 }
 
 /** 26 px controls of the 42 px bar (spec §5.2), the toolbar's look. */
@@ -109,7 +114,7 @@ const VIEW_TEXT: Record<TableView, { label: string; hint: string }> = {
  * The bar under the grid (spec §2.3): [Data | Structure | Index] · + Row · centred, the
  * selected rows' count or the row count · Filters · Columns · [‹ | offset and limit | ›].
  */
-export function TableBottomBar({ view, onView, tabsRef, panelIds, data }: Props) {
+export function TableBottomBar({ view, onView, tabsRef, panelIds, data, add }: Props) {
   const v = strings.grid.view;
   const g = strings.grid;
   const shortcut = {
@@ -189,6 +194,18 @@ export function TableBottomBar({ view, onView, tabsRef, panelIds, data }: Props)
             </button>
           ))}
         </div>
+        {!data && add && (
+          <button
+            ref={add.ref}
+            type="button"
+            className={control}
+            {...tip(add.hint, formatShortcut(shortcut.addRow))}
+            aria-keyshortcuts={keys(shortcut.addRow)}
+            {...softDisabled(add.disabled, add.onClick)}
+          >
+            {add.label}
+          </button>
+        )}
         {data?.addRow && (
           <button
             ref={data.addRow.ref}

@@ -2,7 +2,7 @@ import { type KeyboardEvent, useEffect, useId, useRef, useState } from "react";
 import { toAppError } from "../../lib/errors";
 import { strings } from "../../lib/strings";
 import type { CellValue } from "../../lib/types";
-import { useRestoreFocus } from "../../lib/useRestoreFocus";
+import { useModalFocus } from "../../lib/useModalFocus";
 import { cellContent } from "./cellContent";
 import { isTruncated } from "./editing";
 import { prettyJson } from "./prettyJson";
@@ -40,10 +40,10 @@ interface Props {
  * A modal dialog: Escape or Close closes it and the focus goes back to the grid.
  */
 export function QuickLook({ column, value, load, onClose }: Props) {
-  useRestoreFocus();
+  const dialogRef = useRef<HTMLDivElement>(null);
+  useModalFocus(dialogRef);
   const titleId = useId();
   const bodyRef = useRef<HTMLPreElement>(null);
-  const closeRef = useRef<HTMLButtonElement>(null);
   const truncated = value !== "default" && isTruncated(value);
   const [full, setFull] = useState<{ s: "loading" } | { s: "ready"; v: CellValue } | { s: "failed"; m: string } | null>(
     truncated && load ? { s: "loading" } : null,
@@ -82,16 +82,13 @@ export function QuickLook({ column, value, load, onClose }: Props) {
       e.preventDefault();
       e.stopPropagation();
       onClose();
-    } else if (e.key === "Tab") {
-      // Two stops: the value and Close.
-      e.preventDefault();
-      (document.activeElement === closeRef.current ? bodyRef : closeRef).current?.focus();
     }
   };
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-bg/70" onKeyDown={onKeyDown}>
       <div
+        ref={dialogRef}
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}
@@ -102,7 +99,6 @@ export function QuickLook({ column, value, load, onClose }: Props) {
             {strings.grid.quickLook.title(column)}
           </h2>
           <button
-            ref={closeRef}
             type="button"
             onClick={onClose}
             className="rounded-md border border-pill-border px-2 py-0.5 outline-none hover:bg-seg-sel focus-visible:focus-ring"

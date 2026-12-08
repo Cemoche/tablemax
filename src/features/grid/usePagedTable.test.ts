@@ -4,7 +4,7 @@ import * as ipc from "../../lib/ipc";
 import type { ResultSet } from "../../lib/types";
 import { useGridViews } from "../../stores/gridViews";
 import { usePendingChanges } from "../../stores/pendingChanges";
-import { COUNT_STOP_DELAY_MS, formatRowCount, usePagedTable } from "./usePagedTable";
+import { COUNT_STOP_DELAY_MS, formatRowCount, pastEndProbe, usePagedTable } from "./usePagedTable";
 
 vi.mock("../../lib/ipc");
 
@@ -73,6 +73,116 @@ test("paging bounds and page count", async () => {
   await waitFor(() => expect(ipc.tablePage).toHaveBeenLastCalledWith("w1", expect.objectContaining({ offset: 600 })));
 });
 
+const offsets = () => vi.mocked(ipc.tablePage).mock.calls.map(([, req]) => req.offset);
+
+test("pastEndProbe: the count's guess first, then halves the gap", () => {
+  expect(pastEndProbe(0, 1, null)).toBe(0);
+  expect(pastEndProbe(0, 40, null)).toBe(20);
+  expect(pastEndProbe(20, 40, null)).toBe(30);
+  // A guess below the empty page is tried (never under a page known to have rows)…
+  expect(pastEndProbe(0, 40, 3)).toBe(3);
+  expect(pastEndProbe(5, 40, 3)).toBe(5);
+  // …one at or past it (a count from before the rows went) is not.
+  expect(pastEndProbe(0, 40, 41)).toBe(20);
+  expect(pastEndProbe(6, 7, 3)).toBe(6);
+});
+
+test("a page past the end (its rows deleted) moves to the last page that has rows; the tab stays locked meanwhile", async () => {
+  const { result } = renderHook(() => usePagedTable("w1", obj, "t1", 300));
+  await waitFor(() => expect(result.current.pageCount).toBe(3));
+  act(() => result.current.nextPage());
+  act(() => result.current.nextPage());
+  await waitFor(() => expect(result.current.loading).toBe(false));
+  const shown = result.current.result;
+  // The 50 rows of page 3 are deleted and committed: the tab is locked until a page loads.
+  usePendingChanges.setState({ awaitingReload: { t1: true }, epoch: { t1: 1 } });
+  vi.mocked(ipc.tablePage).mockClear();
+  vi.mocked(ipc.tableCount).mockResolvedValue({ t: "exact", v: 600 });
+  let page2!: (r: ResultSet) => void;
+  vi.mocked(ipc.tablePage).mockImplementation((_w, req) =>
+    req.offset >= 600 ? Promise.resolve(rs(0)) : new Promise((r) => (page2 = r)),
+  );
+  act(() => result.current.reload());
+  await waitFor(() => expect(offsets()).toEqual([600, 300]));
+  // The empty page is neither shown nor unlocking: the deleted rows stay read-only.
+  expect(usePendingChanges.getState().awaitingReload.t1).toBe(true);
+  expect(result.current.result).toBe(shown);
+  expect(result.current.loading).toBe(true);
+  await act(async () => page2(rs(300)));
+  expect(result.current.page).toBe(1);
+  expect(result.current.result?.rows).toHaveLength(300);
+  expect(usePendingChanges.getState().awaitingReload.t1).toBe(false);
+  expect(result.current.pageCount).toBe(2);
+});
+
+test("an empty page jumps to the last page an exact count gives, in one request", async () => {
+  vi.mocked(ipc.tableCount).mockResolvedValue({ t: "exact", v: 120 });
+  vi.mocked(ipc.tablePage).mockImplementation(async (_w, req) => rs(req.offset === 0 ? 120 : 0));
+  const { result } = renderHook(() => usePagedTable("w1", obj, "t1", 300));
+  await waitFor(() => expect(result.current.rowCount).toEqual({ t: "exact", v: 120 }));
+  // A view left on page 4 (its rows deleted elsewhere since).
+  act(() => useGridViews.getState().setView("t1", { page: 3 }));
+  await waitFor(() => expect(offsets()).toEqual([0, 900, 0]));
+  await waitFor(() => expect(result.current.loading).toBe(false));
+  expect(result.current.page).toBe(0);
+  expect(result.current.result?.rows).toHaveLength(120);
+});
+
+test("with an estimate the search halves the gap: page 41 finds page 3 in a few requests", async () => {
+  // 750 rows: pages 1 and 2 full, page 3 has 150; the estimate is far off.
+  vi.mocked(ipc.tableCount).mockResolvedValue({ t: "estimate", v: 20000 });
+  vi.mocked(ipc.tablePage).mockImplementation(async (_w, req) => rs(Math.max(0, Math.min(300, 750 - req.offset))));
+  useGridViews.getState().setView("t1", { page: 40 });
+  const { result } = renderHook(() => usePagedTable("w1", obj, "t1", 300));
+  await waitFor(() => expect(result.current.result?.rows).toHaveLength(150));
+  expect(result.current.page).toBe(2);
+  // 40 → 20 → 10 → 5 → 2 (empty, empty, empty, empty, 150 rows).
+  expect(offsets()).toEqual([12000, 6000, 3000, 1500, 600]);
+});
+
+test("a full page below the empty one: the search goes on up, and Next stops on the last full page", async () => {
+  // 900 rows: pages 1 to 3 full, page 4 empty; an estimate says more.
+  vi.mocked(ipc.tableCount).mockResolvedValue({ t: "estimate", v: 5000 });
+  vi.mocked(ipc.tablePage).mockImplementation(async (_w, req) => rs(Math.max(0, Math.min(300, 900 - req.offset))));
+  useGridViews.getState().setView("t1", { page: 4 });
+  const { result } = renderHook(() => usePagedTable("w1", obj, "t1", 300));
+  await waitFor(() => expect(result.current.loading).toBe(false));
+  // 4 (empty) → 2 (full) → 3 (empty) → 2 again, shown.
+  expect(offsets()).toEqual([1200, 600, 900, 600]);
+  expect(result.current.page).toBe(2);
+  // The page after it is known empty: no Next, though the page is full and the count an estimate.
+  expect(result.current.hasNext).toBe(false);
+});
+
+test("Next from a full last page under an estimate comes straight back and then stops", async () => {
+  vi.mocked(ipc.tableCount).mockResolvedValue({ t: "estimate", v: 1000 });
+  vi.mocked(ipc.tablePage).mockImplementation(async (_w, req) => rs(req.offset === 0 ? 300 : 0));
+  const { result } = renderHook(() => usePagedTable("w1", obj, "t1", 300));
+  await waitFor(() => expect(result.current.rowCount).not.toBeNull());
+  await waitFor(() => expect(result.current.loading).toBe(false));
+  expect(result.current.hasNext).toBe(true);
+  act(() => result.current.nextPage());
+  await waitFor(() => expect(offsets()).toEqual([0, 300, 0]));
+  await waitFor(() => expect(result.current.loading).toBe(false));
+  expect(result.current.page).toBe(0);
+  expect(result.current.hasNext).toBe(false);
+  // A reload may find new rows: Next is offered again.
+  act(() => result.current.reload());
+  await waitFor(() => expect(result.current.loading).toBe(false));
+  expect(result.current.hasNext).toBe(true);
+});
+
+test("an empty page with pending changes stays where it is", async () => {
+  vi.mocked(ipc.tablePage).mockResolvedValue(rs(0));
+  useGridViews.getState().setView("t1", { page: 1 });
+  act(() => usePendingChanges.getState().addInsert("t1", obj));
+  const { result } = renderHook(() => usePagedTable("w1", obj, "t1", 300));
+  await waitFor(() => expect(result.current.loading).toBe(false));
+  expect(result.current.page).toBe(1);
+  expect(ipc.tablePage).toHaveBeenCalledTimes(1);
+  expect(usePendingChanges.getState().blocked.t1).toBeFalsy();
+});
+
 test("view state survives remount", async () => {
   const a = renderHook(() => usePagedTable("w1", obj, "t1", 300));
   await waitFor(() => expect(a.result.current.pageCount).toBe(3));
@@ -104,26 +214,43 @@ test("errors surface and reload retries", async () => {
   expect(ipc.tableCount).toHaveBeenCalledTimes(2);
 });
 
+test("Retry after a failed load asks for the same page again, even with changes pending", async () => {
+  vi.mocked(ipc.tablePage).mockRejectedValueOnce({ kind: "connectionLost", message: "gone" });
+  act(() => usePendingChanges.getState().addInsert("t1", obj));
+  const { result } = renderHook(() => usePagedTable("w1", obj, "t1", 300));
+  await waitFor(() => expect(result.current.error?.kind).toBe("connectionLost"));
+  // Reload stays refused like paging; Retry replaces no page shown.
+  act(() => result.current.reload());
+  expect(ipc.tablePage).toHaveBeenCalledTimes(1);
+  act(() => result.current.retry());
+  await waitFor(() => expect(result.current.error).toBeNull());
+  expect(result.current.result?.rows).toHaveLength(3);
+  expect(ipc.tablePage).toHaveBeenLastCalledWith("w1", expect.objectContaining({ offset: 0 }));
+  expect(usePendingChanges.getState().count("t1")).toBe(1);
+});
+
 test("estimate count renders with ≈", () => {
   expect(formatRowCount({ t: "estimate", v: 1234567 })).toBe("≈ 1,234,567");
   expect(formatRowCount({ t: "exact", v: 1234567 })).toBe("1,234,567");
   expect(formatRowCount(null)).toBe("…");
 });
 
-test("unmounting before the response resolves updates no state", async () => {
+test("a page arriving after unmount is dropped: it does not unlock a tab waiting for its reload", async () => {
+  // React drops state updates after an unmount silently: the store is what the guard keeps
+  // untouched (a commit locked the tab until a page loads; the next mount loads its own).
+  usePendingChanges.setState({ awaitingReload: { t1: true } });
   let resolvePage!: (r: ResultSet) => void;
   vi.mocked(ipc.tablePage).mockImplementation(() => new Promise((r) => (resolvePage = r)));
   let resolveCount!: (c: { t: "exact"; v: number }) => void;
   vi.mocked(ipc.tableCount).mockImplementation(() => new Promise((r) => (resolveCount = r)));
   const spy = vi.spyOn(console, "error").mockImplementation(() => {});
-  const { result, unmount } = renderHook(() => usePagedTable("w1", obj, "t1", 300));
+  const { unmount } = renderHook(() => usePagedTable("w1", obj, "t1", 300));
   unmount();
   await act(async () => {
     resolvePage(rs(3));
     resolveCount({ t: "exact", v: 3 });
   });
-  expect(result.current.result).toBeNull();
-  expect(result.current.rowCount).toBeNull();
+  expect(usePendingChanges.getState().awaitingReload.t1).toBe(true);
   expect(spy).not.toHaveBeenCalled();
 });
 
@@ -440,4 +567,29 @@ test("goTo is refused while changes are pending, and invalid numbers change noth
   expect(usePendingChanges.getState().blocked.t1).toBe(true);
   expect(result.current.offset).toBe(0);
   expect(ipc.tablePage).toHaveBeenCalledTimes(1);
+});
+
+test("a structure draft leaves the page size and the past-the-end check free (spec D3)", async () => {
+  // A pending rename: structure changes only, no row change.
+  act(() => {
+    usePendingChanges.getState().editStructure("t1", obj, [], (d) => ({ ...d, rename: "users_v2" }));
+  });
+  expect(usePendingChanges.getState().count("t1")).toBe(1);
+  expect(usePendingChanges.getState().rowCount("t1")).toBe(0);
+  // A page left past the end still moves to the last page that has rows.
+  vi.mocked(ipc.tableCount).mockResolvedValue({ t: "exact", v: 120 });
+  vi.mocked(ipc.tablePage).mockImplementation(async (_w, req) => rs(req.offset === 0 ? 120 : 0));
+  useGridViews.getState().setView("t1", { page: 3 });
+  const { result, rerender } = renderHook(({ size }) => usePagedTable("w1", obj, "t1", size), {
+    initialProps: { size: 300 },
+  });
+  await waitFor(() => expect(result.current.result?.rows).toHaveLength(120));
+  expect(offsets()[0]).toBe(900);
+  expect(offsets()[offsets().length - 1]).toBe(0);
+  expect(result.current.page).toBe(0);
+  // A new page size setting is adopted.
+  rerender({ size: 50 });
+  await waitFor(() => expect(result.current.pageSize).toBe(50));
+  await waitFor(() => expect(ipc.tablePage).toHaveBeenLastCalledWith("w1", expect.objectContaining({ limit: 50, offset: 0 })));
+  expect(usePendingChanges.getState().count("t1")).toBe(1);
 });

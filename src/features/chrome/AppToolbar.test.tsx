@@ -9,9 +9,11 @@ import { useChrome } from "../../stores/chrome";
 import { useConnections } from "../../stores/connections";
 import { usePendingChanges } from "../../stores/pendingChanges";
 import { useQueryRuns } from "../../stores/queryRuns";
-import { DEFAULT_SETTINGS, useSettings } from "../../stores/settings";
+import { useTransfers } from "../../stores/transfers";
+import { DEFAULT_SETTINGS, __resetSettingsQueueForTests, useSettings } from "../../stores/settings";
 import { type Workspace, useWorkspaces } from "../../stores/workspaces";
 import { onWindowResized } from "../../lib/windowResize";
+import { SYSTEM_TITLE_BAR_GLOBAL } from "../../lib/windowFrame";
 import { expectSoftDisabled } from "../../test/softDisabled";
 import { useCatalog } from "../../stores/catalog";
 import { CommandPalette } from "../palette/CommandPalette";
@@ -86,9 +88,12 @@ const buttonNames = (header: HTMLElement) =>
 
 beforeEach(() => {
   vi.resetAllMocks();
+  // Some tests leave the settings load failed or hanging: later updates must not wait on it.
+  __resetSettingsQueueForTests();
   vi.spyOn(navigator, "platform", "get").mockReturnValue("Linux x86_64");
   useConnections.setState({ items: [cfg()] });
-  useSettings.setState({ settings: DEFAULT_SETTINGS, systemTitleBar: false });
+  useSettings.setState({ settings: DEFAULT_SETTINGS });
+  setBuiltTitleBar(undefined);
   useChrome.setState({
     rowDetailsOpen: false,
     reloads: {},
@@ -103,6 +108,13 @@ beforeEach(() => {
   useQueryRuns.setState({ runs: {} });
 });
 afterEach(() => vi.restoreAllMocks());
+
+/** What Rust tells the page it built (its initialization script); undefined: no script. */
+const setBuiltTitleBar = (system: boolean | undefined) => {
+  const w = window as unknown as Record<string, unknown>;
+  if (system === undefined) delete w[SYSTEM_TITLE_BAR_GLOBAL];
+  else w[SYSTEM_TITLE_BAR_GLOBAL] = system;
+};
 
 test("toolbar_groups_in_spec_order", () => {
   const { header } = setup();
@@ -326,6 +338,55 @@ test("double_click_toolbar_toggles_maximize", async () => {
   expect(ipc.windowStartDrag).toHaveBeenCalledTimes(1);
 });
 
+test("triple_press_ignored (#153): a third press neither moves nor maximizes the window", async () => {
+  const user = userEvent.setup();
+  const { header } = setup();
+  await user.tripleClick(header);
+  // Press 1 moves, press 2 maximizes; press 3 (detail 3) would start a move of the window
+  // it just maximized, which the desktop takes as "drag to restore".
+  expect(ipc.windowStartDrag).toHaveBeenCalledTimes(1);
+  expect(ipc.windowToggleMaximize).toHaveBeenCalledTimes(1);
+});
+
+test("title_bar_from_the_window (#153): a frameless window gets our title bar, whatever the settings load does", async () => {
+  onPlatform("Win32");
+  setBuiltTitleBar(false);
+  vi.mocked(ipc.settingsGet).mockRejectedValue({ kind: "io", message: "boom" });
+  await useSettings.getState().load();
+  const user = userEvent.setup();
+  const { header } = setup();
+  // Rust built the window frameless: without our buttons, grips and drag nothing could move,
+  // minimize or close it with the mouse.
+  expect(within(header).getByRole("group", { name: strings.window.controls })).toBeInTheDocument();
+  expect(document.querySelectorAll("[data-resize]")).toHaveLength(8);
+  await user.pointer({ keys: "[MouseLeft]", target: header });
+  expect(ipc.windowStartDrag).toHaveBeenCalledTimes(1);
+});
+
+test("title_bar_from_the_window (#153): unknown (no script, settings never answer) draws ours: two title bars beat none", () => {
+  setBuiltTitleBar(undefined);
+  vi.mocked(ipc.settingsGet).mockReturnValue(new Promise(() => {}));
+  void useSettings.getState().load();
+  const { header } = setup();
+  expect(within(header).getByRole("group", { name: strings.window.controls })).toBeInTheDocument();
+});
+
+test("title_bar_from_the_window (#153): a decorated window gets none of ours, and a later settings update changes nothing", async () => {
+  onPlatform("Win32");
+  setBuiltTitleBar(true);
+  const user = userEvent.setup();
+  const { header } = setup();
+  expect(within(header).queryByRole("group", { name: strings.window.controls })).toBeNull();
+  expect(document.querySelectorAll("[data-resize]")).toHaveLength(0);
+  // The setting takes effect at the next start only: the window keeps the title bar it has.
+  vi.mocked(ipc.settingsSet).mockImplementation(async (x) => x);
+  await act(() => useSettings.getState().update({ useSystemTitleBar: false }));
+  expect(within(header).queryByRole("group", { name: strings.window.controls })).toBeNull();
+  await user.dblClick(header);
+  expect(ipc.windowStartDrag).not.toHaveBeenCalled();
+  expect(ipc.windowToggleMaximize).not.toHaveBeenCalled();
+});
+
 test("a press on the discard dialog's overlay (portalled) never moves nor maximizes the window", async () => {
   const user = userEvent.setup();
   usePendingChanges.setState({ discard: vi.fn() });
@@ -441,7 +502,7 @@ test("the space around the status pill moves and maximizes the window", async ()
 });
 
 test("system_title_bar_setting_hides_window_controls", async () => {
-  useSettings.setState({ systemTitleBar: true });
+  setBuiltTitleBar(true);
   const user = userEvent.setup();
   const { header } = setup();
   expect(within(header).queryByRole("group", { name: strings.window.controls })).toBeNull();
@@ -518,7 +579,7 @@ test("discard_preview_shortcuts: Ctrl+Shift+Backspace / Ctrl+Shift+P act like th
   opener.focus();
   await user.keyboard("{Control>}{Shift>}{Backspace}{/Shift}{/Control}");
   const ask = screen.getByRole("dialog", { name: strings.grid.discardTitle });
-  expect(ask).toHaveTextContent(strings.grid.discardConfirm(1));
+  expect(ask).toHaveTextContent(strings.grid.discardConfirm(1, "public.orders"));
   expect(discard).not.toHaveBeenCalled();
   await user.click(within(ask).getByRole("button", { name: strings.grid.discardCancel }));
   expect(screen.queryByRole("dialog")).toBeNull();
@@ -563,7 +624,7 @@ test("palette_discard_asks: Discard changes from the palette asks like its short
   };
   await pick();
   const ask = await screen.findByRole("dialog", { name: strings.grid.discardTitle });
-  expect(ask).toHaveTextContent(strings.grid.discardConfirm(1));
+  expect(ask).toHaveTextContent(strings.grid.discardConfirm(1, "public.orders"));
   expect(usePendingChanges.getState().count("t1")).toBe(1);
   // Escape keeps the changes; Enter (Discard has the focus) discards them.
   await user.keyboard("{Escape}");
@@ -686,7 +747,16 @@ test("a looser saved mode stays enforced until the next open, and the menu says 
   expect(within(menu).getByText(t.safeModeLater)).toBeInTheDocument();
   await user.keyboard("{Escape}");
   expect(screen.queryByRole("menu")).toBeNull();
-  expect(screen.getByRole("button", { name: t.safeMode(strings.safety.bannerModeConfirmWrites) })).toHaveFocus();
+  const button = screen.getByRole("button", { name: t.safeMode(strings.safety.bannerModeConfirmWrites) });
+  expect(button).toHaveFocus();
+  // Tab closes it too, and the focus does not fall to the body (#42).
+  await user.keyboard("{Enter}");
+  await user.keyboard("{ArrowDown}{End}");
+  const radios = within(screen.getByRole("menu")).getAllByRole("menuitemradio");
+  expect(radios[radios.length - 1]).toHaveFocus();
+  await user.keyboard("{Tab}");
+  expect(screen.queryByRole("menu")).toBeNull();
+  expect(button).toHaveFocus();
 });
 
 test("the connections screen shows only the settings, the title and the window buttons", () => {
@@ -734,6 +804,30 @@ test("a failed safe mode save is the button's description, not only its tooltip 
   expect(button).not.toHaveClass("text-icon");
 });
 
+test("safe_mode_error_dismiss (#153): the failed save's message has a Dismiss button", async () => {
+  const user = userEvent.setup();
+  vi.mocked(ipc.connectionSave).mockRejectedValue({ kind: "io", message: "disk full" });
+  const { header } = setup();
+  const button = screen.getByRole("button", { name: t.safeMode(strings.safety.bannerModeConfirmWrites) });
+  await user.click(button);
+  await user.click(within(screen.getByRole("menu")).getAllByRole("menuitemradio")[3]);
+  const alert = await screen.findByRole("alert");
+  expect(alert).toHaveTextContent("disk full");
+  // A press on the message is not a press on the title bar.
+  await user.pointer({ keys: "[MouseLeft]", target: within(alert).getByText(/disk full/) });
+  expect(ipc.windowStartDrag).not.toHaveBeenCalled();
+  const dismiss = within(alert).getByRole("button", { name: t.dismissError });
+  expect(dismiss).toHaveAttribute("data-tooltip", t.dismissError);
+  await user.click(dismiss);
+  expect(screen.queryByRole("alert")).toBeNull();
+  // The error is acknowledged: the button is back to its label, its colour and its focus.
+  expect(button).not.toHaveAccessibleDescription();
+  expect(button).toHaveAttribute("data-tooltip", t.safeMode(strings.safety.bannerModeConfirmWrites));
+  expect(button).toHaveClass("text-icon");
+  expect(button).toHaveFocus();
+  expect(within(header).queryByText(/disk full/)).toBeNull();
+});
+
 test("the command palette button opens Open anything with Ctrl+P in its tooltip (#104)", async () => {
   const user = userEvent.setup();
   setup();
@@ -779,7 +873,7 @@ test("row_details_button_sql_tab (#115): on with result sets (or a run going), s
   const run = (over: object) =>
     act(() =>
       useQueryRuns.setState({
-        runs: { q1: { id: 1, running: false, total: 1, results: [], error: null, cancelled: false, ...over } },
+        runs: { q1: { id: 1, running: false, statements: ["select 1"], results: [], error: null, cancelled: false, ...over } },
       }),
     );
   // Statements without rows: still off.
@@ -797,4 +891,18 @@ test("row_details_button_sql_tab (#115): on with result sets (or a run going), s
   expect(details()).toHaveAttribute("aria-pressed", "true");
   await user.click(details());
   expect(useChrome.getState().rowDetailsOpen).toBe(false);
+});
+
+test("the transfer center shows only once a transfer exists, on every screen, beside the existing groups", () => {
+  useTransfers.setState({ transfers: [] });
+  const { rerender } = render(<AppToolbar workspace={ws()} onEditConnection={() => {}} />);
+  const before = screen.getAllByRole("group").map((g) => g.getAttribute("aria-label"));
+  expect(screen.queryByRole("group", { name: strings.transfer.center })).toBeNull();
+  act(() => useTransfers.getState().started({ workspaceId: "w1", kind: "export", title: "Export" }, { jobId: "j", fileName: "a.csv", path: "/a.csv" }));
+  expect(screen.getByRole("button", { name: strings.transfer.centerLabel(1) })).toBeInTheDocument();
+  const after = screen.getAllByRole("group").map((g) => g.getAttribute("aria-label"));
+  expect(after.filter((n) => n !== strings.transfer.center)).toEqual(before);
+  rerender(<AppToolbar workspace={null} onEditConnection={() => {}} />);
+  expect(screen.getByRole("button", { name: strings.transfer.centerLabel(1) })).toBeInTheDocument();
+  act(() => useTransfers.setState({ transfers: [] }));
 });

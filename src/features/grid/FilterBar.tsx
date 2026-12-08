@@ -46,6 +46,11 @@ interface Props {
   focusSeq: number;
   /** "Filter with column" (grid header menu): each new `seq` starts a row on `column` and focuses its value. */
   start?: { column: string; seq: number } | null;
+  /**
+   * Why no filter can be applied now (changes are pending), else null: Apply, Apply All and
+   * Clear are off, with this as their tooltip.
+   */
+  blocked?: string | null;
 }
 
 const f = strings.filters;
@@ -115,6 +120,7 @@ export function FilterBar({
   previewSql,
   focusSeq,
   start = null,
+  blocked = null,
 }: Props) {
   const ref = useRef<HTMLDivElement>(null);
   const uid = useId();
@@ -568,8 +574,8 @@ export function FilterBar({
                 data-field="apply"
                 className={button}
                 aria-label={f.applyRow(row)}
-                {...tip(f.applyRow(row), formatShortcut("Enter"))}
-                onClick={() => applyRow(d.id)}
+                {...(blocked ? tip(blocked) : tip(f.applyRow(row), formatShortcut("Enter")))}
+                {...softDisabled(blocked !== null, () => applyRow(d.id))}
               >
                 {f.applyRowText}
               </button>
@@ -651,16 +657,23 @@ export function FilterBar({
         >
           {hints}
         </p>
-        <button type="button" className={button} {...tip(f.clearTitle)} onClick={clearAll}>
+        <button
+          type="button"
+          className={button}
+          {...tip(blocked ?? f.clearTitle)}
+          {...softDisabled(blocked !== null, clearAll)}
+        >
           {f.clear}
         </button>
         <div className="flex">
           <button
             type="button"
             className={`${button} rounded-r-none`}
-            {...hint(f.applyAll, mode === "or" ? "filters.applyAllOr" : "filters.applyAll")}
+            {...(blocked
+              ? tip(blocked)
+              : hint(f.applyAll, mode === "or" ? "filters.applyAllOr" : "filters.applyAll"))}
             aria-keyshortcuts={ariaShortcut(shortcut(mode === "or" ? "filters.applyAllOr" : "filters.applyAll"))}
-            onClick={() => applyAll(mode)}
+            {...softDisabled(blocked !== null, () => applyAll(mode))}
           >
             {f.applyAll}
           </button>

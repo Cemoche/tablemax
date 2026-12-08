@@ -6,6 +6,8 @@
 //! connection is dropped by the driver). Reads that can run long carry a `maxTimeMS`, so
 //! nothing abandoned keeps running on the server.
 
+pub mod bson_value;
+pub mod input;
 pub mod options;
 
 use std::future::Future;
@@ -148,7 +150,11 @@ fn closed() -> AppError {
 /// authentication, version ≥ 4.4) and `buildInfo` (version string).
 pub async fn connect_mongo(p: &ConnectParams) -> AppResult<AnySession> {
     let opts = options::client_options(p).await?;
-    let client = Client::with_options(opts).map_err(|e| map_connect_error(&e, None))?;
+    // `with_options` reads the CA / client certificate files: keep it off the runtime.
+    let client = super::tls::off_runtime(move || {
+        Client::with_options(opts).map_err(|e| map_connect_error(&e, None))
+    })
+    .await?;
     let admin = client.database("admin");
     let password = p.password.as_deref();
     let version = async {
