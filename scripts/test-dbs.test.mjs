@@ -1,6 +1,7 @@
 import { execFileSync } from "node:child_process";
 import {
-  chmodSync, cpSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync,
+  chmodSync, cpSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync,
+  writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -118,5 +119,104 @@ describe.skipIf(onWindows)("scripts/test-dbs.sh env", () => {
     const flags = /TABLEMAX_EXPERIMENTAL=(.*)/.exec(clickhouseEnv({}))[1].split(",");
     expect(flags).toContain("mongodb");
     expect(flags).toContain("clickhouse");
+  });
+});
+
+// SQL Server is on demand (about 2 GB of RAM): only TABLEMAX_TEST_SQLSERVER=1 starts it and
+// prints its URLs. A fake docker records every call, one per line.
+describe.skipIf(onWindows)("scripts/test-dbs.sh and SQL Server on demand", () => {
+  if (onWindows) return;
+  const root = join(tmp, "mssql");
+  const bin = join(tmp, "bin-mssql");
+  const log = join(tmp, "mssql-docker.log");
+  mkdirSync(join(root, "scripts"), { recursive: true });
+  cpSync(join(import.meta.dirname, "test-dbs.sh"), join(root, "scripts/test-dbs.sh"));
+  writeFileSync(join(root, "scripts/test-secrets.sh"), "exit 0\n"); // no openssl, no keys
+  mkdirSync(bin, { recursive: true });
+  for (const tool of ["bash", "git", "head", "dirname"]) symlinkSync(which(tool), join(bin, tool));
+  writeFileSync(join(bin, "docker"), `#!/bin/bash\necho "$*" >> '${log}'\n`);
+  chmodSync(join(bin, "docker"), 0o755);
+
+  // Runs one sub-command; `vars` replaces every TABLEMAX_TEST_* of the caller.
+  const run = (command, vars = {}) => {
+    const clean = Object.fromEntries(
+      Object.entries(process.env).filter(([name]) => !name.startsWith("TABLEMAX_TEST_")),
+    );
+    writeFileSync(log, "");
+    const out = execFileSync(which("bash"), [join(root, "scripts/test-dbs.sh"), command], {
+      cwd: tmp,
+      encoding: "utf8",
+      stdio: "pipe",
+      env: { ...clean, ...vars, PATH: bin },
+    });
+    const calls = readFileSync(log, "utf8").split("\n").filter((line) => line.startsWith("compose "));
+    return { out, calls };
+  };
+  const SA = "sqlserver://sa:Tablemax-test-1@127.0.0.1";
+  const READER = "sqlserver://reader:Tablemax-test-1@127.0.0.1";
+
+  it("env prints no SQL Server URL unless it was asked for", () => {
+    expect(run("env").out).not.toMatch(/MSSQL/);
+    expect(run("env", { TABLEMAX_TEST_SQLSERVER: "" }).out).not.toMatch(/MSSQL/);
+    expect(run("env", { TABLEMAX_TEST_MSSQL_PORT: "15331" }).out).not.toMatch(/MSSQL/);
+  });
+
+  it("env prints the sa and reader URLs when asked, on the chosen port", () => {
+    const { out } = run("env", { TABLEMAX_TEST_SQLSERVER: "1" });
+    expect(out).toContain(`export TABLEMAX_TEST_MSSQL_URLS=${SA}:14331/tablemax_test\n`);
+    expect(out).toContain(`export TABLEMAX_TEST_MSSQL_READER_URL=${READER}:14331/tablemax_test\n`);
+    const other = run("env", { TABLEMAX_TEST_SQLSERVER: "1", TABLEMAX_TEST_MSSQL_PORT: "15331" }).out;
+    expect(other).toContain(`export TABLEMAX_TEST_MSSQL_URLS=${SA}:15331/tablemax_test\n`);
+    expect(other).toContain(`export TABLEMAX_TEST_MSSQL_READER_URL=${READER}:15331/tablemax_test\n`);
+  });
+
+  it("env switches the experimental SQL Server flag on, asked or not", () => {
+    for (const vars of [{}, { TABLEMAX_TEST_SQLSERVER: "1" }]) {
+      const flags = /TABLEMAX_EXPERIMENTAL=(.*)/.exec(run("env", vars).out)[1].split(",");
+      expect(flags).toContain("mongodb");
+      expect(flags).toContain("sqlserver");
+    }
+  });
+
+  it("up leaves SQL Server out by default", () => {
+    const { calls } = run("up");
+    expect(calls.some((call) => / up -d /.test(call))).toBe(true);
+    expect(calls.join("\n")).not.toMatch(/sqlserver|mssql/);
+    expect(run("up", { TABLEMAX_TEST_SQLSERVER: "" }).calls.join("\n")).not.toMatch(/sqlserver|mssql/);
+  });
+
+  it("up and env refuse a value other than 1 instead of reading it as no", () => {
+    for (const value of ["0", "true", "yes", " 1"]) {
+      for (const command of ["up", "env"]) {
+        let error;
+        try {
+          run(command, { TABLEMAX_TEST_SQLSERVER: value });
+        } catch (e) {
+          error = e;
+        }
+        expect(error?.status, `${command} with '${value}'`).toBe(2);
+        expect(error.stderr).toContain(`TABLEMAX_TEST_SQLSERVER='${value}'`);
+        expect(error.stderr).toContain("set it to 1");
+        expect(error.stdout).toBe(""); // nothing for `eval` to take as a valid environment
+        expect(readFileSync(log, "utf8")).not.toMatch(/^compose /m); // and nothing started
+      }
+    }
+  });
+
+  it("up adds the sqlserver profile and seeds the server when asked", () => {
+    const { calls } = run("up", { TABLEMAX_TEST_SQLSERVER: "1", TABLEMAX_TEST_PROJECT: "p1" });
+    const up = calls.findIndex((call) => / up -d /.test(call));
+    const seed = calls.findIndex((call) => / exec -T mssql .*sqlcmd .*-b .*-i \/mssql-init\.sql/.test(call));
+    expect(calls[up]).toMatch(/^compose -p p1 -f docker-compose\.test\.yml --profile sqlserver up -d /);
+    expect(seed).toBeGreaterThan(up);
+    expect(calls[seed]).toMatch(/^compose -p p1 /);
+  });
+
+  it("down always names the profile, so a SQL Server started earlier is removed too", () => {
+    for (const vars of [{}, { TABLEMAX_TEST_SQLSERVER: "1" }, { TABLEMAX_TEST_SQLSERVER: "true" }]) {
+      expect(run("down", vars).calls).toEqual([
+        "compose -p tablemax-test -f docker-compose.test.yml --profile sqlserver down -v",
+      ]);
+    }
   });
 });

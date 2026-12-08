@@ -7,7 +7,7 @@ import { afterAll, describe, expect, it } from "vitest";
 // The server certificate of the test stack carries one DNS name per service that offers TLS.
 // A checkout whose .test-secrets/ predates a service gets a new server certificate from the
 // same CA on the next run; nothing else changes.
-const NAMES = ["localhost", "pg16", "mysql8", "mariadb11", "mongo7", "clickhouse25"];
+const NAMES = ["localhost", "pg16", "mysql8", "mariadb11", "mongo7", "mssql", "clickhouse25"];
 
 // test-secrets.sh is a bash script for Linux/macOS dev machines (openssl, ssh-keygen); not
 // meant to run on Windows. (vitest still runs the factory of a skipped suite.)
@@ -55,8 +55,8 @@ describe.skipIf(onWindows)("scripts/test-secrets.sh server certificate", () => {
   });
 
   it.each([
-    ["material from before mongo7 and clickhouse25", "mongo7 clickhouse25", ["localhost", "pg16", "mysql8", "mariadb11"]],
-    ["material from before one service", "mongo7", NAMES.filter((name) => name !== "mongo7")],
+    ["material from before mongo7, mssql and clickhouse25", "mongo7 mssql clickhouse25", ["localhost", "pg16", "mysql8", "mariadb11"]],
+    ["material from before mssql", "mssql", NAMES.filter((name) => name !== "mssql")],
     // A longer name that only starts like a wanted one does not count for it.
     ["a look-alike name", "clickhouse25", [...NAMES.filter((name) => name !== "clickhouse25"), "clickhouse255"]],
   ])("re-issues the certificate from the same CA: %s", (_case, missing, olderNames) => {
