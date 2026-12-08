@@ -84,6 +84,42 @@ describe.skipIf(onWindows)("scripts/test-dbs.sh env", () => {
     mkdirSync(join(worktree, ".test-secrets"), { recursive: true });
     expect(dirs(env(worktree, noDocker))).toEqual(secretsOf(worktree));
   });
+
+  // ClickHouse: two URLs over HTTP (owner and read-only user) and the HTTPS host port.
+  const clickhouseEnv = (ports) => {
+    const { TABLEMAX_TEST_CLICKHOUSE_PORT: _http, TABLEMAX_TEST_CLICKHOUSE_TLS_PORT: _tls, ...rest } =
+      process.env;
+    return execFileSync(which("bash"), [join(main, "scripts/test-dbs.sh"), "env"], {
+      cwd: tmp,
+      encoding: "utf8",
+      env: { ...rest, ...ports, PATH: noDocker },
+    });
+  };
+
+  it("prints the three ClickHouse variables with the default ports", () => {
+    const out = clickhouseEnv({});
+    expect(out.split("\n").filter((line) => line.includes("CLICKHOUSE"))).toEqual([
+      "export TABLEMAX_TEST_CLICKHOUSE_URLS='http://tablemax:tablemax@127.0.0.1:18123/tablemax_test'",
+      "export TABLEMAX_TEST_CLICKHOUSE_READER_URL='http://reader:tablemax@127.0.0.1:18123/tablemax_test'",
+      "export TABLEMAX_TEST_CLICKHOUSE_TLS_PORT=18443",
+    ]);
+  });
+
+  it("prints the ClickHouse variables with the chosen ports", () => {
+    const out = clickhouseEnv({
+      TABLEMAX_TEST_CLICKHOUSE_PORT: "19123",
+      TABLEMAX_TEST_CLICKHOUSE_TLS_PORT: "19443",
+    });
+    expect(out).toContain("@127.0.0.1:19123/tablemax_test'\n");
+    expect(out).not.toContain(":18123/");
+    expect(out).toContain("export TABLEMAX_TEST_CLICKHOUSE_TLS_PORT=19443\n");
+  });
+
+  it("switches the experimental ClickHouse flag on, beside MongoDB", () => {
+    const flags = /TABLEMAX_EXPERIMENTAL=(.*)/.exec(clickhouseEnv({}))[1].split(",");
+    expect(flags).toContain("mongodb");
+    expect(flags).toContain("clickhouse");
+  });
 });
 
 // SQL Server is on demand (about 2 GB of RAM): only TABLEMAX_TEST_SQLSERVER=1 starts it and

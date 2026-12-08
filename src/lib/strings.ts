@@ -1379,6 +1379,50 @@ export const strings = {
       days: (d: number, h: number) => `${d} d ${h} h`,
     },
   },
+  /** Progress and the transfer center (features/transfer, stores/transfers). Names and paths are data: never put them in a string here. */
+  transfer: {
+    center: "Transfers",
+    centerLabel: (running: number) =>
+      running === 0 ? "Transfers" : `Transfers, ${running} running`,
+    list: "Transfers",
+    /** The badge of running transfers, above 9. */
+    badgeMax: "9+",
+    /** Before the last two parts of a long path. */
+    pathLead: "…/",
+    /** Names the progress bar (a transfer's title is its aria-labelledby). */
+    progressValue: (pct: number, rows: string) => `${pct}%, ${rows}`,
+    kind: { export: "Export", import: "Import" },
+    status: { running: "Running", finished: "Done", failed: "Failed", cancelled: "Cancelled" },
+    cancelling: "Cancelling…",
+    cancelWait: "Cancelling: waiting for the transfer to stop.",
+    cancelFailed: (message: string) => `Could not cancel: ${message}`,
+    rows: (n: number) => `${n.toLocaleString("en-US")} ${n === 1 ? "row" : "rows"}`,
+    line: (n: number) => `Line ${n.toLocaleString("en-US")}`,
+    runInBackground: "Run in Background",
+    cancel: "Cancel",
+    copyPath: "Copy path",
+    copied: "Path copied",
+    copyFailed: "Could not copy the path",
+    close: "Close",
+    dismiss: "Dismiss",
+    notes: "Notes",
+    /** A failed or cancelled export wrote nothing under the chosen name (part files are removed). */
+    noFileExport: "No file was written. A file that already had this name is unchanged.",
+    /** A failed or cancelled import is one transaction: rolled back. */
+    nothingImported: "Nothing was imported: the transaction was rolled back.",
+    announce: {
+      finished: (name: string) => `Transfer finished: ${name}`,
+      cancelled: (name: string) => `Transfer cancelled: ${name}`,
+      failed: (name: string) => `Transfer failed: ${name}`,
+    },
+    sizeUnits: ["B", "KB", "MB", "GB", "TB"],
+    size: (value: string, unit: string) => `${value} ${unit}`,
+    elapsed: {
+      seconds: (s: number) => `${s} s`,
+      minutes: (m: number, s: number) => `${m} min ${String(s).padStart(2, "0")} s`,
+      hours: (h: number, m: number) => `${h} h ${String(m).padStart(2, "0")} min`,
+    },
+  },
   selectPrompt: "Select a connection or create a new one",
   unknownError: "Something went wrong",
 } as const;
