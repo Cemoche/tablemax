@@ -303,6 +303,8 @@ export const strings = {
     // Plan 4 review fixes: a query tab keeps the database of its session.
     tabDatabase: (database: string) => `Runs on database ${database}`,
     dismissNotice: "Dismiss",
+    /** #44: the filter mark beside a filtered table tab's title (its tooltip and name). */
+    tabFiltered: (summary: string) => `Filtered: ${summary}`,
     // Task 4: capsule tab bar.
     back: "Back",
     forward: "Forward",
@@ -575,6 +577,16 @@ export const strings = {
     /** Drawn at the right of a foreign key cell that links to a row (Mod+click opens it). */
     fkIndicator: "↗",
     fkLinkButton: (table: string) => `→ ${table}`,
+    /** #44: a key whose referenced row cannot be opened; its menu entry (disabled) says why. */
+    openReferencedBlocked: (why: string) => `Open referenced row: ${why}`,
+    openReferencedInBlocked: (table: string, why: string) => `Open referenced row in ${table}: ${why}`,
+    fkBlocked: {
+      binary: "a binary key cannot be matched",
+      json: "a json key cannot be compared",
+      truncated: "the key is too long to match",
+    },
+    /** #44: above the copy entries when the rows copied hold pending changes. */
+    copyIncludesPending: "Copies include pending changes",
     /** Accessible names of the "Copy rows as" entries. */
     copyAs: {
       tsv: "Copy rows as TSV",
@@ -1198,6 +1210,23 @@ export const strings = {
     reconnect: "Reconnect",
     disconnect: "Disconnect",
   },
+  /** ER diagrams (plan 2026-12-08-tablemax-er-diagrams-01): each task fills its own block. */
+  diagram: {
+    // Task 7
+    scene: {},
+    // Task 8
+    tab: {},
+    // Task 9
+    canvas: {},
+    // Task 10
+    layout: {},
+    // Task 11
+    panel: {},
+    // Task 12
+    keyboard: {},
+    // Task 14
+    export: {},
+  },
   /** The SVG charts of metrics board widgets (features/boards/charts). */
   charts: {
     /** A bar chart's summary, its accessible name after the widget title. */
@@ -1218,6 +1247,13 @@ export const strings = {
     /** Time axis labels: a day ("Dec 9"), a month ("Jan 2027"). */
     dayLabel: (month: string, day: number) => `${month} ${day}`,
     monthLabel: (month: string, year: number) => `${month} ${year}`,
+  },
+  /** Errors the metrics board runner makes itself (features/boards/useBoardRunner). */
+  boardRunner: {
+    /** A query, or the opening of the session, that got no answer before the runner's deadline. */
+    noAnswer: (seconds: number) => `The database did not answer within ${seconds} s`,
+    /** A preview given up because its board tab was left or closed (error kind `cancelled`). */
+    cancelled: "query cancelled",
   },
   /** The Process List dialog (server sessions; plan process-list-01). */
   processes: {
