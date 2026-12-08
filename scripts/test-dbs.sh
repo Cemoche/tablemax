@@ -18,6 +18,26 @@ export TABLEMAX_TEST_MYSQL_PORT="${TABLEMAX_TEST_MYSQL_PORT:-33061}"
 export TABLEMAX_TEST_MARIADB_PORT="${TABLEMAX_TEST_MARIADB_PORT:-33062}"
 export TABLEMAX_TEST_SSH_PORT="${TABLEMAX_TEST_SSH_PORT:-2222}"
 export TABLEMAX_TEST_MONGO_PORT="${TABLEMAX_TEST_MONGO_PORT:-27117}"
+
+# Where `env` points the TLS and SSH test material. It must match the running stack (every
+# checkout generates its own CA and keys), so: the checkout that owns the running stack of
+# this compose project (its working_dir label); else, no stack or no docker, this checkout's
+# .test-secrets/, else (a worktree before `up`) the main checkout's.
+SECRETS_ROOT="$(pwd)"
+stack_dir=""
+if command -v docker >/dev/null 2>&1; then
+  cid="$(docker ps -q --filter "label=com.docker.compose.project=${TABLEMAX_TEST_PROJECT:-tablemax-test}" \
+    --filter "label=com.docker.compose.service=pg16" 2>/dev/null | head -1 || true)"
+  if [[ -n "$cid" ]]; then
+    stack_dir="$(docker inspect -f '{{ index .Config.Labels "com.docker.compose.project.working_dir" }}' "$cid" 2>/dev/null || true)"
+  fi
+fi
+if [[ -n "$stack_dir" && -d "$stack_dir/.test-secrets" ]]; then
+  SECRETS_ROOT="$stack_dir"
+elif [[ ! -d .test-secrets ]]; then
+  main_root="$(cd "$(git rev-parse --git-common-dir 2>/dev/null)/.." 2>/dev/null && pwd || true)"
+  [[ -n "$main_root" && -d "$main_root/.test-secrets" ]] && SECRETS_ROOT="$main_root"
+fi
 COMPOSE=(docker compose -p "${TABLEMAX_TEST_PROJECT:-tablemax-test}" -f docker-compose.test.yml)
 
 PG_URLS="postgres://postgres:tablemax@127.0.0.1:${TABLEMAX_TEST_PG_PORT}/tablemax_test"
@@ -45,9 +65,9 @@ case "${1:-}" in
     echo "export TABLEMAX_TEST_MYSQL_URLS=${MYSQL_URLS}"
     echo "export TABLEMAX_TEST_MONGO_URLS='${MONGO_URLS}'"
     echo "export TABLEMAX_TEST_MONGO_READER_URL='${MONGO_READER_URL}'"
-    echo "export TABLEMAX_TEST_TLS_DIR=$(pwd)/.test-secrets/tls"
+    echo "export TABLEMAX_TEST_TLS_DIR=${SECRETS_ROOT}/.test-secrets/tls"
     echo "export TABLEMAX_TEST_SSH=127.0.0.1:${TABLEMAX_TEST_SSH_PORT}"
-    echo "export TABLEMAX_TEST_SSH_DIR=$(pwd)/.test-secrets/ssh"
+    echo "export TABLEMAX_TEST_SSH_DIR=${SECRETS_ROOT}/.test-secrets/ssh"
     # MongoDB is experimental until it ships (flags.rs); removed with the flag.
     echo "export TABLEMAX_EXPERIMENTAL=mongodb"
     ;;
