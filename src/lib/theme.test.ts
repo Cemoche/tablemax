@@ -1,7 +1,7 @@
 import { act, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, expect, test, vi } from "vitest";
 import * as ipc from "./ipc";
-import { applyInterfaceScale, applyTheme, useResolvedDark } from "./theme";
+import { THEME_KEY, applyInterfaceScale, applyRememberedTheme, applyTheme, useResolvedDark } from "./theme";
 
 vi.mock("./ipc");
 
@@ -73,4 +73,38 @@ test("applyInterfaceScale sets the native zoom and swallows a failure", async ()
   expect(ipc.windowSetZoom).toHaveBeenCalledWith(1.3);
   // The rejection is handled: no unhandled rejection fails the run.
   await Promise.resolve();
+});
+
+test("applyTheme remembers the theme; applyRememberedTheme applies it at the next start (#53)", () => {
+  localStorage.clear();
+  applyTheme("dark");
+  expect(localStorage.getItem(THEME_KEY)).toBe("dark");
+  delete document.documentElement.dataset.theme;
+  applyRememberedTheme();
+  expect(document.documentElement.dataset.theme).toBe("dark");
+  applyTheme("system");
+  document.documentElement.dataset.theme = "light";
+  applyRememberedTheme();
+  expect(document.documentElement.hasAttribute("data-theme")).toBe(false);
+});
+
+test("applyRememberedTheme ignores junk, nothing stored and an unusable storage", () => {
+  localStorage.clear();
+  applyRememberedTheme();
+  expect(document.documentElement.hasAttribute("data-theme")).toBe(false);
+  localStorage.setItem(THEME_KEY, "purple");
+  applyRememberedTheme();
+  expect(document.documentElement.hasAttribute("data-theme")).toBe(false);
+  localStorage.clear();
+  const get = vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
+    throw new DOMException("denied", "SecurityError");
+  });
+  const set = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+    throw new DOMException("full", "QuotaExceededError");
+  });
+  expect(() => applyRememberedTheme()).not.toThrow();
+  expect(() => applyTheme("dark")).not.toThrow();
+  expect(document.documentElement.dataset.theme).toBe("dark");
+  get.mockRestore();
+  set.mockRestore();
 });

@@ -183,6 +183,18 @@ test("the status pill text is readable on every connection tint and in every sta
   }
 });
 
+test("env_tag_dots: the environment dot of a confirmation reads 3:1 on the dialog; the --env-* tokens are gone (#156)", () => {
+  for (const selector of [LIGHT, DARK_MEDIA, DARK_FORCED]) {
+    const v = { ...values(LIGHT), ...values(selector) };
+    for (const tag of ["local", "dev", "staging", "prod"]) {
+      // The dot is the tag's text shade (tagDotClass) on the dialog's --content.
+      expect(contrastRatio(v[`--tag-${tag}-text`], v["--content"]), `${selector} ${tag} dot`).toBeGreaterThanOrEqual(3);
+    }
+  }
+  expect(css).not.toMatch(/--env-/);
+  expect(readFileSync("src/index.css", "utf8")).not.toMatch(/--color-env-|--env-/);
+});
+
 test("connection tile icons and object icons stand out (3:1, non-text) in both themes (#104)", () => {
   for (const selector of [LIGHT, DARK_MEDIA, DARK_FORCED]) {
     const v = values(selector);
@@ -218,6 +230,15 @@ test("tab text is readable on the capsules in both themes (ruling R3: surfaces u
   // The light §5.1 surfaces stay as they were.
   expect(values(LIGHT)["--tab"]).toBe("#DCDCDC");
   expect(values(LIGHT)["--tab-sel"]).toBe("#FFFFFF");
+});
+
+test("split view (#266): the unfocused pane's outlined capsule (an --text-2 ring on the tab bar's --win) reads 4.5:1 in every theme block", () => {
+  // The ring is the only cue that a pane is not the focused one (its active capsule is not
+  // filled): held to the text bar, above the 3:1 of a non-text cue.
+  for (const selector of [LIGHT, DARK_MEDIA, DARK_FORCED]) {
+    const v = { ...values(LIGHT), ...values(selector) };
+    expect(contrastRatio(v["--text-2"], v["--win"]), `${selector} text-2 on win`).toBeGreaterThanOrEqual(4.5);
+  }
 });
 
 test("an applied filter row's tint keeps its text readable in both themes (ruling R3: the text, not the surface)", () => {
@@ -277,7 +298,7 @@ test("connection list rows: the subtitle reads 4.5:1 at rest, hovered and select
   }
 });
 
-test("sql_editor_contrast: the SQL text colours read 4.5:1 on the editor and on the current-statement band, in both themes (#89)", () => {
+test("sql_editor_contrast: the SQL text colours read 4.5:1 on the editor, the current-statement band and the selection, in both themes (#89, #156)", () => {
   const SQL_TEXT = ["--sql-keyword", "--sql-function", "--sql-number", "--sql-string", "--sql-comment"];
   for (const selector of [LIGHT, DARK_MEDIA, DARK_FORCED]) {
     const v = { ...values(LIGHT), ...values(selector) };
@@ -285,7 +306,8 @@ test("sql_editor_contrast: the SQL text colours read 4.5:1 on the editor and on 
       expect(values(selector)[t], `${selector} ${t}`).toMatch(/^#[0-9A-F]{6}$/i);
     }
     for (const fg of SQL_TEXT) {
-      for (const bg of ["--content", "--sql-current"]) {
+      // Selected text keeps its colour (the selection is drawn under it): it reads there too (#156).
+      for (const bg of ["--content", "--sql-current", "--sql-selection"]) {
         expect(contrastRatio(v[fg], v[bg]), `${selector} ${fg} on ${bg}`).toBeGreaterThanOrEqual(4.5);
       }
     }
@@ -623,4 +645,34 @@ test("checkbox_contrast: a checked box (accent-color --accent-control) reads 3:1
   const dark = { ...light, ...values(DARK_FORCED) };
   expect(contrastRatio(dark["--accent"], dark["--pill"])).toBeLessThan(3);
   expect(contrastRatio(light["--accent"], light["--seg-sel"])).toBeLessThan(3);
+});
+
+/** The six series colours of the boards' charts (spec 2026-12-08-tablemax-metrics-boards-design.md §4 "Couleurs"). */
+const CHART_SERIES = [1, 2, 3, 4, 5, 6].map((n) => `--chart-${n}`);
+
+test("chart_series_contrast: each chart series and the axis read 3:1 on --content, the grid stays fainter, in both themes (boards, WCAG 1.4.11)", () => {
+  for (const selector of [LIGHT, DARK_MEDIA, DARK_FORCED]) {
+    const own = values(selector);
+    const v = { ...values(LIGHT), ...own };
+    for (const t of [...CHART_SERIES, "--chart-grid", "--chart-axis"]) {
+      expect(own[t], `${selector} ${t}`).toMatch(/^#[0-9A-F]{6}$/i);
+    }
+    // Bars, lines and markers are graphical objects: 3:1 against the widget (--content).
+    for (const t of CHART_SERIES) {
+      expect(contrastRatio(v[t], v["--content"]), `${selector} ${t} on content`).toBeGreaterThanOrEqual(3);
+    }
+    expect(contrastRatio(v["--chart-axis"], v["--content"]), `${selector} axis`).toBeGreaterThanOrEqual(3);
+    // The grid is a guide, quieter than the axis and the series.
+    expect(contrastRatio(v["--chart-grid"], v["--content"]), `${selector} grid`).toBeLessThan(
+      contrastRatio(v["--chart-axis"], v["--content"]),
+    );
+    expect(contrastRatio(v["--chart-grid"], v["--content"]), `${selector} grid visible`).toBeGreaterThan(1.1);
+    // Six different colours; tick labels and legends use --text-2 (4.5:1 on --content, above).
+    expect(new Set(CHART_SERIES.map((t) => v[t].toUpperCase())).size, selector).toBe(6);
+  }
+  // Exposed to Tailwind as fill-chart-<n>, stroke-chart-<n>, stroke-chart-grid, stroke-chart-axis.
+  const index = readFileSync("src/index.css", "utf8");
+  for (const t of [...CHART_SERIES, "--chart-grid", "--chart-axis"]) {
+    expect(index, t).toContain(`--color-${t.slice(2)}: var(${t});`);
+  }
 });

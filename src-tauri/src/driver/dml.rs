@@ -5,17 +5,19 @@
 //! Every value is a bound parameter, cast like the filters (`query`): PostgreSQL writes
 //! `CAST($n::text AS <base_type>)`, the type without its modifier, so the column itself
 //! enforces `varchar(n)` / `numeric(p,s)` on assignment (an error, never a silent
-//! truncation); MySQL and SQLite bind the text as is. Rows are found by their row key
-//! (`TableInfo::row_key`) with the values the grid loaded; `Session::apply` then checks
-//! that each UPDATE / DELETE touched exactly one row.
+//! truncation); MySQL, SQLite and SQL Server bind the text as is. Rows are found by their
+//! row key (`TableInfo::row_key`) with the values the grid loaded; `Session::apply` then
+//! checks that each UPDATE / DELETE touched exactly one row.
 
+use std::iter::Peekable;
+use std::str::Chars;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
 use super::meta::{ColumnInfo, TableInfo};
 use super::query::{Builder, SqlParam, Statement};
-use super::sql::{qualified, quote_ident};
+use super::sql::{qualified, quote_ident, quote_literal};
 use super::{Dialect, ObjectKind};
 use crate::error::{AppError, AppResult, ErrorKind};
 use crate::value::{BYTES_PREVIEW, CellValue, decode_hex};
@@ -97,8 +99,8 @@ fn invalid(msg: impl Into<String>) -> AppError {
 
 /// The UPDATE / INSERT / DELETE for one change, refused (`Invalid`) when the table is
 /// read-only, a column is unknown or generated (`Default` included, except in an insert,
-/// which leaves the column out), or the row key is incomplete or unusable (NULL or
-/// truncated value).
+/// which leaves the column out) or, on SQL Server, an identity column (likewise), or the
+/// row key is incomplete or unusable (NULL or truncated value).
 pub fn build_change(d: Dialect, info: &TableInfo, c: &RowChange) -> AppResult<Statement> {
     editable(info)?;
     let table = qualified(d, &info.object);
@@ -110,7 +112,7 @@ pub fn build_change(d: Dialect, info: &TableInfo, c: &RowChange) -> AppResult<St
             }
             let mut parts = Vec::with_capacity(set.len());
             for (col, v) in once_each(set)? {
-                let column = writable(info, col)?;
+                let column = writable(d, info, col)?;
                 let rhs = match v {
                     EditValue::Null => "NULL".to_string(),
                     EditValue::Default => default_value(d, column),
@@ -131,11 +133,11 @@ pub fn build_change(d: Dialect, info: &TableInfo, c: &RowChange) -> AppResult<St
                         continue;
                     }
                     EditValue::Null => {
-                        writable(info, col)?;
+                        writable(d, info, col)?;
                         "NULL".to_string()
                     }
                     EditValue::Text(t) => {
-                        let column = text_column(writable(info, col)?)?;
+                        let column = text_column(writable(d, info, col)?)?;
                         b.typed(t, &column.base_type)
                     }
                 };
@@ -145,7 +147,7 @@ pub fn build_change(d: Dialect, info: &TableInfo, c: &RowChange) -> AppResult<St
             b.sql = if cols.is_empty() {
                 match d {
                     Dialect::MySql => format!("INSERT INTO {table} () VALUES ()"),
-                    Dialect::Postgres | Dialect::Sqlite => {
+                    Dialect::Postgres | Dialect::Sqlite | Dialect::SqlServer => {
                         format!("INSERT INTO {table} DEFAULT VALUES")
                     }
                 }
@@ -165,8 +167,8 @@ pub fn build_change(d: Dialect, info: &TableInfo, c: &RowChange) -> AppResult<St
     Ok(b.finish())
 }
 
-/// What `SET column = …` writes for `Default`. PostgreSQL and MySQL/MariaDB take the
-/// `DEFAULT` keyword. SQLite has none in an UPDATE: the column's default expression as
+/// What `SET column = …` writes for `Default`. PostgreSQL, MySQL/MariaDB and SQL Server
+/// take the `DEFAULT` keyword. SQLite has none in an UPDATE: the column's default expression as
 /// the schema holds it (`ColumnInfo::default`, the text SQLite stores for it), in
 /// parentheses so it stays one expression, else NULL, which is what an INSERT leaving the
 /// column out writes. The text is the database's own, never the user's; one that holds a
@@ -175,7 +177,7 @@ pub fn build_change(d: Dialect, info: &TableInfo, c: &RowChange) -> AppResult<St
 /// written as a string literal, never read as a column.
 fn default_value(d: Dialect, column: &ColumnInfo) -> String {
     match (d, &column.default) {
-        (Dialect::Postgres | Dialect::MySql, _) => "DEFAULT".to_string(),
+        (Dialect::Postgres | Dialect::MySql | Dialect::SqlServer, _) => "DEFAULT".to_string(),
         (Dialect::Sqlite, None) => "NULL".to_string(),
         (Dialect::Sqlite, Some(expr)) => match sqlite_word_default(expr) {
             Some(word) => format!("('{}')", word.replace('\'', "''")),
@@ -241,6 +243,7 @@ pub fn build_cell_size(
         Dialect::Postgres => format!("octet_length(CAST({q} AS text))"),
         Dialect::MySql => format!("OCTET_LENGTH({q})"),
         Dialect::Sqlite => format!("length(CAST({q} AS BLOB))"),
+        Dialect::SqlServer => format!("DATALENGTH({q})"),
     };
     cell_select(d, info, key, &size).map(Some)
 }
@@ -267,30 +270,29 @@ fn cell_select(d: Dialect, info: &TableInfo, key: &RowKey, expr: &str) -> AppRes
     Ok(b.finish())
 }
 
-/// The statement with each parameter replaced by an escaped literal (`'…'`, `'` doubled;
-/// MySQL also doubles `\`). PostgreSQL writes a text with a backslash as `E'…'` with `\`
-/// doubled and bytes as `E'\\x…'`, so the preview reads the same whatever
-/// `standard_conforming_strings` is; bytes are `X'…'` on MySQL and SQLite. Same literals as
-/// the frontend's `quoteString`/`bytesLiteral` (src/lib/sqlIdent.ts). Quoted identifiers,
-/// literals and comments (`--` to the end of the line, `/* … */`) are copied as they are.
-/// For display only: never executed.
-pub fn render_preview(d: Dialect, stmt: &Statement) -> String {
+/// The statement with each parameter replaced by an escaped literal (texts through
+/// `sql::quote_literal`: `'…'`, `'` doubled; MySQL also doubles `\`). PostgreSQL writes a
+/// text with a backslash as `E'…'` with `\` doubled and bytes as `E'\\x…'`, so the preview
+/// reads the same whatever `standard_conforming_strings` is; bytes are `X'…'` on MySQL and
+/// SQLite. SQL Server writes `N'…'` and `0x…`, reads `@P<n>` (every digit: `@P10` is the
+/// tenth) and copies `[…]` names as is. Same literals as the frontend's
+/// `quoteString`/`bytesLiteral` (src/lib/sqlIdent.ts). Quoted identifiers, literals and
+/// comments (`--` to the end of the line, `/* … */`) are copied as they are.
+/// `backslash_escapes`: the session's own reading of `\` (MySQL / MariaDB,
+/// `Session::backslash_escapes`, true unless its sql_mode is known to have
+/// NO_BACKSLASH_ESCAPES); pass `true` when unsure (#44). For display only: never executed.
+pub fn render_preview(d: Dialect, stmt: &Statement, backslash_escapes: bool) -> String {
     let literal = |p: &SqlParam| match p {
         // MySQL treats `\` as an escape under its default sql_mode: doubled, so the preview
-        // never shows another value (or a quote that closes the literal). Under
-        // NO_BACKSLASH_ESCAPES the preview shows the backslashes doubled.
-        SqlParam::Text(t) if d == Dialect::MySql => {
-            format!("'{}'", t.replace('\\', "\\\\").replace('\'', "''"))
-        }
-        SqlParam::Text(t) if d == Dialect::Postgres && t.contains('\\') => {
-            format!("E'{}'", t.replace('\\', "\\\\").replace('\'', "''"))
-        }
-        SqlParam::Text(t) => format!("'{}'", t.replace('\'', "''")),
+        // never shows another value (or a quote that closes the literal). Under a known
+        // NO_BACKSLASH_ESCAPES it is a plain character: shown single.
+        SqlParam::Text(t) => quote_literal(d, t, backslash_escapes),
         SqlParam::Bytes(b) => {
             let hex: String = b.iter().map(|x| format!("{x:02x}")).collect();
             match d {
                 Dialect::Postgres => format!("E'\\\\x{hex}'"),
                 Dialect::MySql | Dialect::Sqlite => format!("X'{hex}'"),
+                Dialect::SqlServer => format!("0x{hex}"),
             }
         }
     };
@@ -300,20 +302,8 @@ pub fn render_preview(d: Dialect, stmt: &Statement) -> String {
     while let Some(c) = chars.next() {
         match c {
             // Quoted identifiers and literals are copied as is (a doubled quote stays inside).
-            '\'' | '"' | '`' => {
-                out.push(c);
-                while let Some(x) = chars.next() {
-                    out.push(x);
-                    if x == c {
-                        if chars.peek() == Some(&c) {
-                            out.push(c);
-                            chars.next();
-                        } else {
-                            break;
-                        }
-                    }
-                }
-            }
+            '\'' | '"' | '`' => copy_quoted(&mut out, &mut chars, c, c),
+            '[' if d == Dialect::SqlServer => copy_quoted(&mut out, &mut chars, '[', ']'),
             // Comments are copied as is too (a SQLite default's text may hold one, with a
             // quote or a `?` that is neither a literal nor a parameter).
             '-' if chars.peek() == Some(&'-') => {
@@ -340,24 +330,15 @@ pub fn render_preview(d: Dialect, stmt: &Statement) -> String {
                 }
             }
             '$' if d == Dialect::Postgres && chars.peek().is_some_and(char::is_ascii_digit) => {
-                let mut n = String::new();
-                while let Some(x) = chars.peek().copied().filter(char::is_ascii_digit) {
-                    n.push(x);
-                    chars.next();
-                }
-                match n
-                    .parse::<usize>()
-                    .ok()
-                    .and_then(|i| stmt.params.get(i.wrapping_sub(1)))
-                {
-                    Some(p) => out.push_str(&literal(p)),
-                    None => {
-                        out.push('$');
-                        out.push_str(&n);
-                    }
-                }
+                let n = take_digits(&mut chars);
+                push_numbered(&mut out, "$", &n, stmt, &literal);
             }
-            '?' if d != Dialect::Postgres => {
+            '@' if d == Dialect::SqlServer && placeholder_follows(&chars) => {
+                chars.next();
+                let n = take_digits(&mut chars);
+                push_numbered(&mut out, "@P", &n, stmt, &literal);
+            }
+            '?' if matches!(d, Dialect::MySql | Dialect::Sqlite) => {
                 match stmt.params.get(next) {
                     Some(p) => out.push_str(&literal(p)),
                     None => out.push('?'),
@@ -368,6 +349,60 @@ pub fn render_preview(d: Dialect, stmt: &Statement) -> String {
         }
     }
     out
+}
+
+/// Copies a quoted name or literal opened by `open` up to its `close` (a doubled `close`
+/// stays inside).
+fn copy_quoted(out: &mut String, chars: &mut Peekable<Chars<'_>>, open: char, close: char) {
+    out.push(open);
+    while let Some(x) = chars.next() {
+        out.push(x);
+        if x == close {
+            if chars.peek() == Some(&close) {
+                out.push(close);
+                chars.next();
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+/// Whether `P` and a digit come next (after `@`: a SQL Server placeholder).
+fn placeholder_follows(chars: &Peekable<Chars<'_>>) -> bool {
+    let mut ahead = chars.clone();
+    ahead.next() == Some('P') && ahead.next().is_some_and(|x| x.is_ascii_digit())
+}
+
+/// The digits that follow, all of them (`$10` / `@P10` is the tenth parameter).
+fn take_digits(chars: &mut Peekable<Chars<'_>>) -> String {
+    let mut n = String::new();
+    while let Some(x) = chars.peek().copied().filter(char::is_ascii_digit) {
+        n.push(x);
+        chars.next();
+    }
+    n
+}
+
+/// The literal of parameter `n` (1-based), or the placeholder as written when there is none.
+fn push_numbered(
+    out: &mut String,
+    prefix: &str,
+    n: &str,
+    stmt: &Statement,
+    literal: &dyn Fn(&SqlParam) -> String,
+) {
+    match n
+        .parse::<usize>()
+        .ok()
+        .and_then(|i| stmt.params.get(i.wrapping_sub(1)))
+    {
+        Some(p) => out.push_str(&literal(p)),
+        None => {
+            out.push_str(prefix);
+            out.push_str(n);
+        }
+    }
 }
 
 /// A failed change whose error hints that the table's metadata is stale (a column or
@@ -383,6 +418,8 @@ pub fn suggests_schema_change(e: &AppError) -> bool {
         "no such table",
         "does not exist",
         "doesn't exist",
+        "invalid column name",
+        "invalid object name",
     ]
     .iter()
     .any(|hint| m.contains(hint))
@@ -414,10 +451,18 @@ fn text_column(c: &ColumnInfo) -> AppResult<&ColumnInfo> {
     Ok(c)
 }
 
-fn writable<'a>(info: &'a TableInfo, col: &str) -> AppResult<&'a ColumnInfo> {
+/// A column that may be given a value (text or NULL). SQL Server refuses any value for an
+/// identity column (without `IDENTITY_INSERT`), so it is refused here, before anything is
+/// sent; `Default` leaves it to the server.
+fn writable<'a>(d: Dialect, info: &'a TableInfo, col: &str) -> AppResult<&'a ColumnInfo> {
     let c = known(info, col)?;
     if c.generated {
         return Err(invalid(format!("{col} is a generated column")));
+    }
+    if d == Dialect::SqlServer && c.auto_increment {
+        return Err(invalid(format!(
+            "{col} is an identity column: SQL Server generates its value"
+        )));
     }
     Ok(c)
 }
@@ -957,7 +1002,7 @@ mod tests {
             r#"UPDATE "public"."we""ird`$1?" SET "a$1" = CAST($1::text AS text), "q?" = CAST($2::text AS text) WHERE "id" = CAST($3::text AS integer) AND "code" = CAST($4::text AS text)"#
         );
         assert_eq!(
-            render_preview(Dialect::Postgres, &s),
+            render_preview(Dialect::Postgres, &s, true),
             r#"UPDATE "public"."we""ird`$1?" SET "a$1" = CAST('x'::text AS text), "q?" = CAST('y'::text AS text) WHERE "id" = CAST('7'::text AS integer) AND "code" = CAST('a''b'::text AS text)"#
         );
         let s = build_change(Dialect::MySql, &t, &c).unwrap();
@@ -966,12 +1011,12 @@ mod tests {
             "UPDATE `public`.`we\"ird``$1?` SET `a$1` = ?, `q?` = ? WHERE `id` = ? AND `code` = ?"
         );
         assert_eq!(
-            render_preview(Dialect::MySql, &s),
+            render_preview(Dialect::MySql, &s, true),
             "UPDATE `public`.`we\"ird``$1?` SET `a$1` = 'x', `q?` = 'y' WHERE `id` = '7' AND `code` = 'a''b'"
         );
         let s = build_change(Dialect::Sqlite, &t, &c).unwrap();
         assert_eq!(
-            render_preview(Dialect::Sqlite, &s),
+            render_preview(Dialect::Sqlite, &s, true),
             r#"UPDATE "public"."we""ird`$1?" SET "a$1" = 'x', "q?" = 'y' WHERE "id" = '7' AND "code" = 'a''b'"#
         );
     }
@@ -988,7 +1033,7 @@ mod tests {
                 set: set(&[("note", EditValue::Default)]),
             };
             let s = build_change(Dialect::Sqlite, &t, &c).unwrap();
-            let shown = render_preview(Dialect::Sqlite, &s);
+            let shown = render_preview(Dialect::Sqlite, &s, true);
             assert!(shown.contains(default), "{shown}");
             assert!(
                 shown.ends_with(r#"WHERE "id" = '7' AND "code" = 'a''b'"#),
@@ -1001,7 +1046,7 @@ mod tests {
             params: texts(&["1", "2"]),
         };
         assert_eq!(
-            render_preview(Dialect::Sqlite, &s),
+            render_preview(Dialect::Sqlite, &s, true),
             r#"SELECT "a--b" FROM t WHERE x = '1' AND y = '2'"#
         );
     }
@@ -1018,7 +1063,7 @@ mod tests {
             (Dialect::Sqlite, "main"),
         ] {
             let s = build_change(d, &info(schema), &c).unwrap();
-            let p = render_preview(d, &s);
+            let p = render_preview(d, &s, true);
             assert_ne!(p, s.sql);
             assert!(p.contains("'it''s ''; DROP TABLE x; --'"), "{p}");
             assert!(!p.contains('?') && !p.contains("$1"), "{p}");
@@ -1031,7 +1076,7 @@ mod tests {
             ],
         };
         assert_eq!(
-            render_preview(Dialect::Postgres, &bytes),
+            render_preview(Dialect::Postgres, &bytes, true),
             r"DELETE FROM t WHERE b = E'\\xdead' AND c = 'x'"
         );
         let bytes = Statement {
@@ -1039,11 +1084,11 @@ mod tests {
             params: vec![SqlParam::Bytes(vec![0x00, 0xff])],
         };
         assert_eq!(
-            render_preview(Dialect::MySql, &bytes),
+            render_preview(Dialect::MySql, &bytes, true),
             "DELETE FROM t WHERE b = X'00ff'"
         );
         assert_eq!(
-            render_preview(Dialect::Sqlite, &bytes),
+            render_preview(Dialect::Sqlite, &bytes, true),
             "DELETE FROM t WHERE b = X'00ff'"
         );
         // MySQL: backslashes are escapes under the default sql_mode, so they are doubled
@@ -1057,16 +1102,16 @@ mod tests {
             params: texts(&[r"C:\new", r"\'; DROP TABLE users; -- ", "plain"]),
         };
         assert_eq!(
-            render_preview(Dialect::MySql, &tricky),
+            render_preview(Dialect::MySql, &tricky, true),
             r"DELETE FROM t WHERE a = 'C:\\new' AND b = '\\''; DROP TABLE users; -- '"
         );
         assert_eq!(
-            render_preview(Dialect::Sqlite, &tricky),
+            render_preview(Dialect::Sqlite, &tricky, true),
             r"DELETE FROM t WHERE a = 'C:\new' AND b = '\''; DROP TABLE users; -- '"
         );
         // PostgreSQL: a backslash makes it an E'' literal (same reading in every string mode).
         assert_eq!(
-            render_preview(Dialect::Postgres, &tricky_pg),
+            render_preview(Dialect::Postgres, &tricky_pg, true),
             r"DELETE FROM t WHERE a = E'C:\\new' AND b = E'\\''; DROP TABLE users; -- ' AND c = 'plain'"
         );
         // $10 is the tenth parameter, not $1 followed by 0.
@@ -1078,7 +1123,7 @@ mod tests {
             params: (1..=10).map(|i| SqlParam::Text(format!("v{i}"))).collect(),
         };
         assert_eq!(
-            render_preview(Dialect::Postgres, &many),
+            render_preview(Dialect::Postgres, &many, true),
             "'v1','v2','v3','v4','v5','v6','v7','v8','v9','v10'"
         );
     }
@@ -1494,6 +1539,211 @@ mod tests {
         assert!(!suggests_schema_change(&AppError::new(
             ErrorKind::ConnectionLost,
             "no such table"
+        )));
+    }
+
+    #[test]
+    fn mysql_preview_without_backslash_escapes() {
+        // #44: under NO_BACKSLASH_ESCAPES a backslash is a plain character: shown single,
+        // `'` still doubled; identifiers, placeholders and bytes as under the default mode.
+        let c = RowChange::Update {
+            key: std_key(),
+            set: set(&[("note", text(r"C:\new 'x'"))]),
+        };
+        let s = build_change(Dialect::MySql, &info("shop"), &c).unwrap();
+        assert_eq!(
+            render_preview(Dialect::MySql, &s, false),
+            r"UPDATE `shop`.`order` SET `note` = 'C:\new ''x''' WHERE `id` = '7' AND `code` = 'a''b'"
+        );
+        assert_eq!(
+            render_preview(Dialect::MySql, &s, true),
+            r"UPDATE `shop`.`order` SET `note` = 'C:\\new ''x''' WHERE `id` = '7' AND `code` = 'a''b'"
+        );
+        let bytes = Statement {
+            sql: "UPDATE `t` SET `b` = ? WHERE `a` = ?".into(),
+            params: vec![
+                SqlParam::Bytes(vec![0x5c, 0x27]),
+                SqlParam::Text(r"\".into()),
+            ],
+        };
+        assert_eq!(
+            render_preview(Dialect::MySql, &bytes, false),
+            r"UPDATE `t` SET `b` = X'5c27' WHERE `a` = '\'"
+        );
+    }
+
+    #[test]
+    fn sql_server_update_and_delete() {
+        let s = build_change(Dialect::SqlServer, &info("dbo"), &update()).unwrap();
+        assert_eq!(
+            s.sql,
+            "UPDATE [dbo].[order] SET [amount] = @P1, [note] = NULL WHERE [id] = @P2 AND [code] = @P3"
+        );
+        assert_eq!(s.params, texts(&["12.30", "7", "a'b"]));
+        let del = RowChange::Delete {
+            key: key(&[
+                ("id", CellValue::Bool(true)),
+                ("code", CellValue::Text("x".into())),
+            ]),
+        };
+        let s = build_change(Dialect::SqlServer, &info("dbo"), &del).unwrap();
+        assert_eq!(
+            s.sql,
+            "DELETE FROM [dbo].[order] WHERE [id] = @P1 AND [code] = @P2"
+        );
+        // A bit is written 1 / 0.
+        assert_eq!(s.params, texts(&["1", "x"]));
+    }
+
+    #[test]
+    fn sql_server_insert_default_values() {
+        let c = RowChange::Insert {
+            values: set(&[("id", EditValue::Default)]),
+        };
+        let s = build_change(Dialect::SqlServer, &info("dbo"), &c).unwrap();
+        assert_eq!(s.sql, "INSERT INTO [dbo].[order] DEFAULT VALUES");
+        assert!(s.params.is_empty());
+        let empty = RowChange::Insert { values: vec![] };
+        assert_eq!(
+            build_change(Dialect::SqlServer, &info("dbo"), &empty)
+                .unwrap()
+                .sql,
+            "INSERT INTO [dbo].[order] DEFAULT VALUES"
+        );
+        let c = RowChange::Insert {
+            values: set(&[("code", text("a")), ("note", EditValue::Null)]),
+        };
+        let s = build_change(Dialect::SqlServer, &info("dbo"), &c).unwrap();
+        assert_eq!(
+            s.sql,
+            "INSERT INTO [dbo].[order] ([code], [note]) VALUES (@P1, NULL)"
+        );
+        assert_eq!(s.params, texts(&["a"]));
+    }
+
+    #[test]
+    fn sql_server_cell_size_uses_datalength() {
+        let t = info("dbo");
+        let k = std_key();
+        let s = build_cell_size(Dialect::SqlServer, &t, &k, "note")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            s.sql,
+            "SELECT DATALENGTH([note]) FROM [dbo].[order] WHERE [id] = @P1 AND [code] = @P2"
+        );
+        assert_eq!(s.params, texts(&["7", "a'b"]));
+        let s = build_cell_value(Dialect::SqlServer, &t, &k, "note").unwrap();
+        assert_eq!(
+            s.sql,
+            "SELECT [note] FROM [dbo].[order] WHERE [id] = @P1 AND [code] = @P2"
+        );
+        let mut bin = info("dbo");
+        bin.columns[5].type_name = "varbinary(max)".into();
+        assert!(
+            build_cell_size(Dialect::SqlServer, &bin, &k, "data")
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn sql_server_render_preview_reads_two_digit_placeholders() {
+        // `@P10` is the tenth parameter, not `@P1` followed by 0.
+        let many = Statement {
+            sql: (1..=10)
+                .rev()
+                .map(|i| format!("@P{i}"))
+                .collect::<Vec<_>>()
+                .join(","),
+            params: (1..=10).map(|i| SqlParam::Text(format!("v{i}"))).collect(),
+        };
+        assert_eq!(
+            render_preview(Dialect::SqlServer, &many, true),
+            "N'v10',N'v9',N'v8',N'v7',N'v6',N'v5',N'v4',N'v3',N'v2',N'v1'"
+        );
+        // Bracketed names (with `]]`) and literals are copied as is, `?` and `$1` are
+        // plain text, bytes are `0x…`, backslashes are not escapes.
+        let s = Statement {
+            sql: "UPDATE [s].[we]]ird @P1 ?] SET [a$1] = @P2, [b] = N'@P1' + @P1 \
+                  WHERE [k] = @P3 AND [c] LIKE N'%' + @P1 + N'%' ESCAPE '!' AND [d] = @P9"
+                .into(),
+            params: vec![
+                SqlParam::Text(r"it's C:\new".into()),
+                SqlParam::Text("x".into()),
+                SqlParam::Bytes(vec![0x0a, 0xff]),
+            ],
+        };
+        assert_eq!(
+            render_preview(Dialect::SqlServer, &s, true),
+            r"UPDATE [s].[we]]ird @P1 ?] SET [a$1] = N'x', [b] = N'@P1' + N'it''s C:\new' WHERE [k] = 0x0aff AND [c] LIKE N'%' + N'it''s C:\new' + N'%' ESCAPE '!' AND [d] = @P9"
+        );
+        // Built statements round-trip.
+        let mut t = info("dbo");
+        t.object.name = "we]ird @P1".into();
+        let c = RowChange::Update {
+            key: std_key(),
+            set: set(&[("note", text("it's"))]),
+        };
+        let s = build_change(Dialect::SqlServer, &t, &c).unwrap();
+        assert_eq!(
+            render_preview(Dialect::SqlServer, &s, true),
+            "UPDATE [dbo].[we]]ird @P1] SET [note] = N'it''s' WHERE [id] = N'7' AND [code] = N'a''b'"
+        );
+    }
+
+    #[test]
+    fn identity_value_is_refused() {
+        let t = info("dbo");
+        let d = Dialect::SqlServer;
+        let identity = "id is an identity column: SQL Server generates its value";
+        for v in [text("8"), EditValue::Null] {
+            let ins = RowChange::Insert {
+                values: set(&[("id", v.clone()), ("code", text("a"))]),
+            };
+            assert_eq!(err(d, &t, &ins), identity);
+            let upd = RowChange::Update {
+                key: std_key(),
+                set: set(&[("id", v)]),
+            };
+            assert_eq!(err(d, &t, &upd), identity);
+        }
+        // DEFAULT on an UPDATE is refused too: an identity column cannot be updated.
+        let upd = RowChange::Update {
+            key: std_key(),
+            set: set(&[("id", EditValue::Default)]),
+        };
+        assert_eq!(err(d, &t, &upd), identity);
+        // Left to the server: accepted.
+        let ins = RowChange::Insert {
+            values: set(&[("id", EditValue::Default), ("code", text("a"))]),
+        };
+        assert_eq!(
+            build_change(d, &t, &ins).unwrap().sql,
+            "INSERT INTO [dbo].[order] ([code]) VALUES (@P1)"
+        );
+        // Other engines write auto-increment columns as before.
+        for d in [Dialect::Postgres, Dialect::MySql, Dialect::Sqlite] {
+            let ins = RowChange::Insert {
+                values: set(&[("id", text("8")), ("code", text("a"))]),
+            };
+            assert!(build_change(d, &t, &ins).is_ok(), "{d:?}");
+            let upd = RowChange::Update {
+                key: std_key(),
+                set: set(&[("id", text("8"))]),
+            };
+            assert!(build_change(d, &t, &upd).is_ok(), "{d:?}");
+        }
+    }
+
+    #[test]
+    fn schema_change_hints_cover_sql_server() {
+        let q = |m: &str| AppError::new(ErrorKind::Query, m);
+        for m in ["Invalid column name 'x'.", "Invalid object name 'dbo.t'."] {
+            assert!(suggests_schema_change(&q(m)), "{m}");
+        }
+        assert!(!suggests_schema_change(&q(
+            "Violation of PRIMARY KEY constraint 'pk_t'."
         )));
     }
 }

@@ -1,10 +1,10 @@
 // TypeScript mirrors of the Rust serde types (all camelCase on the wire).
 // Sources: src-tauri/src/{value,error,store,manager,commands}.rs,
-// driver/{mod,tls,meta,query,dml}.rs and import/{mod,tableplus}.rs.
+// driver/{mod,tls,meta,query,dml,keyvalue}.rs and import/{mod,tableplus}.rs.
 // Pinned by types.shape.test.ts.
 
-export type DriverKind = "postgres" | "mySql" | "mariaDb" | "sqlite" | "mongoDb";
-export type Dialect = "postgres" | "mySql" | "sqlite";
+export type DriverKind = "postgres" | "mySql" | "mariaDb" | "sqlite" | "sqlServer" | "mongoDb" | "redis";
+export type Dialect = "postgres" | "mySql" | "sqlite" | "sqlServer";
 export type EnvTag = "local" | "dev" | "staging" | "prod";
 export type PasswordMode = "keyring" | "ask" | "none";
 /**
@@ -59,7 +59,7 @@ export type CellValue =
 
 /**
  * libpq-style TLS modes (driver/tls.rs). MySQL/MariaDB do not support verifyCa yet;
- * MongoDB offers disable, require and verifyFull only.
+ * MongoDB offers disable, require and verifyFull only; Redis everything but prefer.
  */
 export type SslMode = "disable" | "prefer" | "require" | "verifyCa" | "verifyFull";
 
@@ -106,9 +106,17 @@ export interface MongoSettings {
   options: [string, string][];
 }
 
+/** Redis-only connection settings (store.rs RedisSettings); no secret fields. */
+export interface RedisSettings {
+  /** Splits key names into the sidebar's namespace tree; "" = a flat list. Default ":". */
+  separator: string;
+}
+
 /** Feature flags of the running app (flags.rs AppFlags). */
 export interface AppFlags {
   mongodb: boolean;
+  sqlserver: boolean;
+  redis: boolean;
 }
 
 /**
@@ -136,6 +144,8 @@ export interface ConnectionConfig {
   safeMode?: SafeMode | null;
   /** MongoDB settings; null or absent for the other drivers. */
   mongo?: MongoSettings | null;
+  /** Redis settings; null or absent for the other drivers (defaults apply). */
+  redis?: RedisSettings | null;
 }
 
 /** Something an import could not carry over as is (import/tableplus.rs ImportWarning). */
@@ -339,10 +349,90 @@ export interface ApplyOutcome {
   error: AppError | null;
 }
 
+// ---- Structure editing (driver/ddl/mod.rs) ----
+
+/** A column's default: none, DEFAULT NULL, or a SQL expression as typed (`0`, `'a'`, `now()`). */
+export type ColumnDefault = { t: "none" } | { t: "null" } | { t: "expression"; v: string };
+
+export interface NewColumn {
+  name: string;
+  /** The SQL type as typed (`numeric(12, 2)`). */
+  typeName: string;
+  nullable: boolean;
+  default: ColumnDefault;
+  /** Absent, null or "": no comment. */
+  comment?: string | null;
+}
+
+/** What changes on an existing column; a field left out stays as it is. */
+export interface ColumnPatch {
+  name?: string;
+  typeName?: string;
+  nullable?: boolean;
+  default?: ColumnDefault;
+  /** "" clears the comment. */
+  comment?: string;
+}
+
+export interface NewIndex {
+  name: string;
+  columns: string[];
+  unique: boolean;
+}
+
+/** One structure change of a table; the backend writes the SQL (`structure_preview`). */
+export type AlterOp =
+  | { kind: "addColumn"; column: NewColumn }
+  | { kind: "alterColumn"; name: string; patch: ColumnPatch }
+  | { kind: "dropColumn"; name: string }
+  | { kind: "addIndex"; index: NewIndex }
+  | { kind: "dropIndex"; name: string }
+  | { kind: "renameTable"; name: string };
+
+/** Truncate or drop a whole table (`table_action_preview`); options left out are off. */
+export type TableAction =
+  | { kind: "truncate"; cascade?: boolean; restartIdentity?: boolean }
+  | { kind: "drop"; cascade?: boolean };
+
+/** What the preview of a structure commit warns about. */
+export type DdlNote =
+  /** SQLite: the table is rebuilt (new table, copy, swap). */
+  | { kind: "tableRebuild" }
+  /** The statements do not run in one transaction (MySQL / MariaDB). */
+  | { kind: "nonTransactional" }
+  /** MySQL / MariaDB without a strict sql_mode: a type change may truncate values silently. */
+  | { kind: "notStrictSqlMode" }
+  /** Indexes the commit drops along with a dropped column. */
+  | { kind: "indexesAffected"; names: string[] };
+
+/** The exact SQL a structure commit runs (never executed by the preview). */
+export interface StructurePreview {
+  statements: string[];
+  /** All statements run in one transaction (all or nothing). */
+  transactional: boolean;
+  notes: DdlNote[];
+}
+
+/**
+ * Result of structure_apply / table_action_apply. Not applied: `failedIndex` is the
+ * statement of the plan that failed (null when the commit itself failed); `committed` is
+ * how many statements stayed applied (always 0 when all or nothing).
+ */
+export interface StructureOutcome {
+  applied: boolean;
+  failedIndex: number | null;
+  error: AppError | null;
+  committed: number;
+}
+
+// ---- end of structure editing ----
+
 export type RowCount = { t: "exact"; v: number } | { t: "estimate"; v: number };
 
 /** What the interface may offer on a connection (driver::Capabilities). */
 export interface Capabilities {
+  /** Keys and a command console instead of tables and SQL (Redis). */
+  keyValue: boolean;
   sqlEditor: boolean;
   gridEditing: boolean;
   routines: boolean;
@@ -351,8 +441,16 @@ export interface Capabilities {
   documents: boolean;
   /** The workspace can move to another database (PostgreSQL). */
   databaseSwitch: boolean;
-  /** Its network bytes are counted (`workspace_throughput`): PostgreSQL, MySQL, MariaDB. */
+  /** Its network bytes are counted (`workspace_throughput`): PostgreSQL, MySQL, MariaDB, Redis. */
   throughput: boolean;
+  /** Tables can be altered, truncated and dropped (`driver::structure_editing_ready`). */
+  structureEditing: boolean;
+  /** Metrics boards (off everywhere until the feature ships). */
+  boards: boolean;
+  /** ER diagrams (`schema_graph`): SQL drivers, while `TABLEMAX_EXPERIMENTAL=diagrams` is set. */
+  diagrams: boolean;
+  /** The Process List; off everywhere until its dialog ships. */
+  processes: boolean;
 }
 
 /** Bytes per second moved by a workspace's connections (`workspace_throughput`, #112). */
@@ -366,7 +464,7 @@ export interface Throughput {
 export interface WorkspaceInfo {
   workspaceId: string;
   connectionId: string;
-  /** Null for a connection without SQL (documents). */
+  /** Null for a connection without SQL (documents, keys). */
   dialect: Dialect | null;
   capabilities: Capabilities;
   serverVersion: string;
@@ -378,6 +476,132 @@ export type ExecEvent =
   | { event: "statementStarted"; data: { index: number } }
   | { event: "statementFinished"; data: { index: number; outcome: StatementOutcome } }
   | { event: "statementFailed"; data: { index: number; error: AppError } }
+  | { event: "batchFinished"; data: { cancelled: boolean } };
+
+// ---- File transfers: export and import (transfer/mod.rs) ----
+
+/**
+ * What a running transfer reports on its channel: `progress` at most every 200 ms, then
+ * exactly one final event (`finished`, `failed` or `cancelled`). `bytes`: written (export)
+ * or read (import); `totalBytes`: the file size when known (import); `line`: the file line
+ * a failure is about (1 = the first line).
+ */
+export type TransferEvent =
+  | { event: "progress"; data: { rows: number; bytes: number; totalBytes: number | null } }
+  | { event: "finished"; data: { rows: number; bytes: number; notes: string[] } }
+  | { event: "failed"; data: { rows: number; line: number | null; error: AppError } }
+  | { event: "cancelled"; data: { rows: number } };
+
+/** A started transfer: its job id (for `transferCancel`) and the file, for display only. */
+export interface TransferStart {
+  jobId: string;
+  fileName: string;
+  path: string;
+}
+
+// ---- Key-value family (driver/keyvalue.rs): Redis keys, values and console ----
+// A key travels in an escaped form (driver/redis/key.rs): UTF-8 text as is, "\\" for a
+// backslash, "\xHH" for a control byte or a byte that is not UTF-8. A logical database is
+// the schema "db<n>"; an open key is ObjectRef { schema: "db3", name: <escaped key> }.
+
+/** The keys of one logical database. */
+export interface DbKeyspace {
+  /** "db<n>". */
+  schema: string;
+  keys: number;
+  /** Keys with a TTL. */
+  expires: number;
+}
+
+/** One step of a key scan (SCAN, never KEYS). */
+export interface KeyScan {
+  /** "0" to start; the previous page's `cursor` to go on. */
+  cursor: string;
+  /** What the user typed; "" = every key. */
+  search: string;
+  /** A Redis type ("string", "hash"…) to keep only; null = every type. */
+  kind: string | null;
+}
+
+export interface KeyEntry {
+  /** Escaped form. */
+  key: string;
+  /** Redis type (TYPE). */
+  kind: string;
+  /** Time to live in milliseconds; null = no expiry. */
+  ttlMs: number | null;
+}
+
+export interface KeyScanPage {
+  keys: KeyEntry[];
+  /** Where the next page starts; "0" = the scan is over. A string: it may exceed 2^53. */
+  cursor: string;
+}
+
+/** The header of a key tab; a field the server refuses (ACL) or does not know is null. */
+export interface KeyInfo {
+  key: string;
+  kind: string;
+  ttlMs: number | null;
+  /** Bytes of a string, elements of a collection. */
+  length: number | null;
+  encoding: string | null;
+  memoryBytes: number | null;
+}
+
+/** One page of a collection value (hash, list, set, zset, stream). */
+export interface ValueRequest {
+  /** "" = the start; else the previous page's `next`. */
+  from: string;
+  count: number;
+  /** Hash fields and set members only. */
+  search: string;
+}
+
+export interface ValuePage {
+  result: ResultSet;
+  /** Where the next page starts; null = no more. */
+  next: string | null;
+  /** Elements of the whole value, when known. */
+  total: number | null;
+}
+
+/** A string value: exact bytes in base64, cut at the asked maximum. */
+export interface StringValue {
+  /** Bytes of the whole value. */
+  len: number;
+  base64: string;
+  truncated: boolean;
+}
+
+/** A console reply (RESP2), capped for the interface. */
+export type RespReply =
+  | { t: "nil" }
+  | { t: "int"; v: number }
+  /** An integer beyond ±(2^53 − 1), in decimal. */
+  | { t: "bigInt"; v: string }
+  | { t: "simple"; v: string }
+  /** `text`: UTF-8, else the escaped form (`binary`); `len` = bytes of the whole value. */
+  | { t: "bulk"; v: { text: string; len: number; binary: boolean; truncated: boolean } }
+  | { t: "error"; v: string }
+  /** `len` = elements of the whole reply. */
+  | { t: "array"; v: { items: RespReply[]; len: number; truncated: boolean } };
+
+/** What a console command may do (spec R11): its safe-mode guard. */
+export type CommandClass = "read" | "write" | "admin" | "refused";
+
+export interface CommandCheck {
+  class: CommandClass;
+  /** Why a refused command is never sent. */
+  reason: string | null;
+}
+
+/** Streamed by consoleRun; `index` is the position in the list of lines sent. */
+export type ConsoleEvent =
+  | { event: "commandStarted"; data: { index: number } }
+  /** `db`: the console's database after the command (SELECT moves it). */
+  | { event: "commandFinished"; data: { index: number; reply: RespReply; elapsedMs: number; db: number } }
+  | { event: "commandFailed"; data: { index: number; error: AppError } }
   | { event: "batchFinished"; data: { cancelled: boolean } };
 
 // settings.rs (camelCase on the wire).
@@ -393,7 +617,7 @@ export interface Settings {
   exactCountThreshold: number;
   autoLimitDefault: boolean;
   autoLimitValue: number;
-  /** Action id to shortcut; empty = defaults. */
+  /** Action id to its combinations (one spec, or several separated by spaces, #156); empty = defaults. */
   keymap: Record<string, string>;
   /** Native zoom of the whole interface, 0.9–1.3 in steps of 0.05 (1 = 100 %). */
   interfaceScale: number;
@@ -454,6 +678,110 @@ export interface DbRoutine {
   kind: RoutineKind;
 }
 
+// ---- Schema graph for ER diagrams (driver/graph.rs) ----
+
+export interface GraphColumn {
+  name: string;
+  typeName: string;
+  nullable: boolean;
+}
+
+export interface GraphTable {
+  name: string;
+  /** In definition order. */
+  columns: GraphColumn[];
+  /** Empty when the table has none. */
+  primaryKey: string[];
+  /** Other unique keys: never the primary key again, never twice the same columns. */
+  uniqueKeys: string[][];
+}
+
+/** A foreign key of `table` (a table of the graph). */
+export interface GraphLink {
+  name: string;
+  table: string;
+  columns: string[];
+  /** null when the referenced table is in the graph's schema; else that other schema. */
+  refSchema: string | null;
+  /** May name a table absent from the graph (a dangling SQLite reference). */
+  refTable: string;
+  refColumns: string[];
+  /** `NO ACTION`, `RESTRICT`, `CASCADE`, `SET NULL` or `SET DEFAULT`, as the server reports. */
+  onUpdate: string;
+  onDelete: string;
+}
+
+/** Something the read could not fully read (a table listed without its columns). */
+export type GraphNote = { kind: "columnsUnreadable"; table: string; message: string };
+
+export interface SchemaGraph {
+  /** The schema read, resolved (`public`, the current database, `main`). */
+  schema: string;
+  /** Sorted by name. */
+  tables: GraphTable[];
+  /** Sorted by table, then name. */
+  links: GraphLink[];
+  notes: GraphNote[];
+}
+
+// ---- Metrics boards (boards.rs) ----
+
+export type WidgetKind = "value" | "table" | "bar" | "line";
+
+/** What a line chart's x axis shows: a result column, or the time of each refresh. */
+export type XAxis = "column" | "refreshTime";
+
+/** Grid cells (12 columns, see `features/boards/limits.ts`). */
+export interface WidgetLayout {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+export interface WidgetOptions {
+  labelColumn: string | null;
+  valueColumns: string[];
+  xAxis: XAxis;
+}
+
+export interface Widget {
+  id: string;
+  title: string;
+  kind: WidgetKind;
+  /** One read statement. */
+  sql: string;
+  /** Seconds between refreshes, one of `REFRESH_CHOICES`; null = Off. */
+  refreshSecs: number | null;
+  layout: WidgetLayout;
+  options: WidgetOptions;
+}
+
+export interface Board {
+  /** Empty for a board not saved yet. */
+  id: string;
+  connectionId: string;
+  name: string;
+  version: number;
+  locked: boolean;
+  widgets: Widget[];
+  /** Milliseconds since the Unix epoch, set by the backend. */
+  updatedAt: number;
+}
+
+export interface BoardSummary {
+  id: string;
+  name: string;
+  widgetCount: number;
+  updatedAt: number;
+}
+
+/** `changed`: the board was saved elsewhere since it was read; `v` is the saved version. */
+export interface BoardSaveOutcome {
+  t: "saved" | "changed";
+  v: Board;
+}
+
 // ---- Window (commands.rs) ----
 
 /** The edge or corner a frameless window is resized from (`window_start_resize`). */
@@ -469,3 +797,47 @@ export const RESIZE_DIRECTIONS = [
 ] as const;
 
 export type ResizeDirection = (typeof RESIZE_DIRECTIONS)[number];
+
+// driver/processes.rs (camelCase on the wire): the Process List.
+
+/** One server process (a session or a background worker). */
+export interface ProcessInfo {
+  /** PostgreSQL pid, MySQL / MariaDB thread id (at most 2^53 − 1). */
+  id: number;
+  user: string | null;
+  /** `address:port` of the client; null for a local socket or a background process. */
+  host: string | null;
+  database: string | null;
+  /** PostgreSQL `application_name`; null on MySQL / MariaDB. */
+  application: string | null;
+  /** PostgreSQL `state`, MySQL / MariaDB `Command`. */
+  state: string | null;
+  /** PostgreSQL `wait_event_type: wait_event`, MySQL / MariaDB `State`. */
+  wait: string | null;
+  /** Time in the current state. */
+  seconds: number | null;
+  /** Age of the open transaction (PostgreSQL only). */
+  transactionSeconds: number | null;
+  /** The statement text, cut like a cell. */
+  query: string | null;
+  idle: boolean;
+  /** Not a client session (PostgreSQL background worker, MySQL system thread). */
+  background: boolean;
+}
+
+export interface ProcessList {
+  /** Without the list's own session. */
+  processes: ProcessInfo[];
+  /** Capped at 10 000 processes. */
+  truncated: boolean;
+}
+
+/** Stop the running statement (the session stays) or the whole connection. */
+export type KillAction = "query" | "connection";
+
+/** One kill: the exact statement sent and its error (null: signal sent / thread killed). */
+export interface KillOutcome {
+  id: number;
+  sql: string;
+  error: string | null;
+}

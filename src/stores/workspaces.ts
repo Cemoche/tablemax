@@ -1,7 +1,17 @@
 import { create } from "zustand";
 import * as ipc from "../lib/ipc";
+import { toAppError } from "../lib/errors";
 import { strings } from "../lib/strings";
-import type { Capabilities, ConnectionConfig, Dialect, EnvTag, ObjectRef, SafeMode, WorkspaceInfo } from "../lib/types";
+import type {
+  Capabilities,
+  ConnectionConfig,
+  Dialect,
+  DriverKind,
+  EnvTag,
+  ObjectRef,
+  SafeMode,
+  WorkspaceInfo,
+} from "../lib/types";
 import { useChrome } from "./chrome";
 import { useConnections } from "./connections";
 import { type GridView, type TrailEntry, useGridViews } from "./gridViews";
@@ -107,8 +117,13 @@ export interface Workspace {
   /** Tag and safe mode the workspace was opened with (the saved connection may change since). */
   envTag: EnvTag;
   safeMode?: SafeMode | null;
-  /** Null for a connection without SQL (documents); decide with `capabilitiesOf`, not this. */
+  /** Null for a connection without SQL (documents, keys); decide with `capabilitiesOf`, not this. */
   dialect: Dialect | null;
+  /**
+   * The driver of its connection, set when it opens or is restored. Absent on workspaces
+   * built before it existed: `capabilitiesOf` then falls back on the dialect.
+   */
+  kind?: DriverKind;
   /**
    * What the connection offers (WorkspaceInfo.capabilities). Absent until the first
    * connect (a restored workspace): read it through `capabilitiesOf`.
@@ -195,8 +210,8 @@ interface WorkspacesState {
    * keep their own SQL sessions), then reloads its schemas and resets the current
    * schema. Rejects with the workspace unchanged when the switch itself fails. Once the
    * switch succeeded the store follows the backend: a schemas failure leaves no schemas
-   * and rejects. A second call while one runs for the same workspace is ignored. Rejects
-   * with `invalid` and calls nothing while a table tab has pending changes.
+   * and sets the workspace's notice (it resolves). Rejects with `invalid` and calls nothing
+   * while a table tab has pending changes or another switch runs for the same workspace.
    */
   switchDatabase: (wsId: string, database: string) => Promise<void>;
   /**
@@ -342,23 +357,50 @@ const switching = new Set<string>();
 /** Live reconnects in flight, by workspace id. */
 const reconnecting = new Map<string, Promise<void>>();
 
+/**
+ * Structure editing per dialect (mirror of `driver::structure_editing_ready`): each entry
+ * turns on with the task that ships its driver (plan 2026-12-08 structure editing: Task 8
+ * PostgreSQL, Task 9 MySQL and MariaDB, Task 10 SQLite). One entry per line, kept apart by
+ * the comment lines, so those tasks merge without conflicts.
+ */
+export const STRUCTURE_EDITING: Record<Dialect, boolean> = {
+  // SQL Server (plan 2026-12-08 SQL Server step 1): its structure is read-only.
+  sqlServer: false,
+  // Task 8
+  postgres: false,
+  // Task 9
+  mySql: false,
+  // Task 10
+  sqlite: false,
+};
+
+/** Dialects whose connection moves to another database of the server (the others use the schema). */
+const SWITCHES_DATABASE: Record<Dialect, boolean> = { postgres: true, mySql: false, sqlite: false, sqlServer: true };
+
 /** The capabilities of a SQL connection of `dialect` (mirror of `driver::capabilities`). */
 export function sqlCapabilities(dialect: Dialect): Capabilities {
   return {
+    keyValue: false,
     sqlEditor: true,
     gridEditing: true,
     routines: true,
     ddl: true,
     foreignKeys: true,
     documents: false,
-    databaseSwitch: dialect === "postgres",
+    databaseSwitch: SWITCHES_DATABASE[dialect],
     // A SQLite file has no network traffic.
     throughput: dialect !== "sqlite",
+    structureEditing: STRUCTURE_EDITING[dialect],
+    boards: false,
+    // Only the backend knows the experimental flag: off until the connection reports it.
+    diagrams: false,
+    processes: false,
   };
 }
 
 /** The capabilities of a document connection (mirror of `driver::capabilities(MongoDb)`). */
 export const documentCapabilities: Capabilities = {
+  keyValue: false,
   sqlEditor: false,
   gridEditing: false,
   routines: false,
@@ -367,15 +409,44 @@ export const documentCapabilities: Capabilities = {
   documents: true,
   databaseSwitch: false,
   throughput: false,
+  structureEditing: false,
+  boards: false,
+  diagrams: false,
+  processes: false,
+};
+
+/** The capabilities of a key-value connection (mirror of `driver::capabilities(Redis)`). */
+export const keyValueCapabilities: Capabilities = {
+  keyValue: true,
+  sqlEditor: false,
+  gridEditing: false,
+  routines: false,
+  ddl: false,
+  foreignKeys: false,
+  documents: false,
+  databaseSwitch: false,
+  throughput: true,
+  structureEditing: false,
+  boards: false,
+  diagrams: false,
+  processes: false,
 };
 
 /**
  * What the interface may offer on `w`: what its connection reported, else (before its
- * first connect) the SQL capabilities of its dialect, or the document capabilities
- * when it has none (MongoDB).
+ * first connect) the SQL capabilities of its dialect, the key-value capabilities for a
+ * Redis connection, or the document capabilities (MongoDB, and a workspace without a
+ * dialect nor a known driver).
  */
-export function capabilitiesOf(w: Pick<Workspace, "capabilities" | "dialect">): Capabilities {
-  return w.capabilities ?? (w.dialect ? sqlCapabilities(w.dialect) : documentCapabilities);
+export function capabilitiesOf(w: Pick<Workspace, "capabilities" | "dialect" | "kind">): Capabilities {
+  if (w.capabilities) return w.capabilities;
+  if (w.dialect) return sqlCapabilities(w.dialect);
+  return w.kind === "redis" ? keyValueCapabilities : documentCapabilities;
+}
+
+/** Whether the workspace opens query tabs: a SQL editor, or a command console (keys). */
+export function canOpenQueryTab(c: Capabilities): boolean {
+  return c.sqlEditor || c.keyValue;
 }
 
 /**
@@ -400,6 +471,8 @@ export function defaultSchema(
       return pick(database) ?? schemas[0] ?? null;
     case "sqlite":
       return pick("main") ?? schemas[0] ?? null;
+    case "sqlServer":
+      return pick("dbo") ?? schemas[0] ?? null;
     default:
       return schemas[0] ?? null;
   }
@@ -524,13 +597,17 @@ function mergePanes(w: Workspace): Workspace {
 
 /**
  * Restores the split invariants (see `SplitLayout`) on a workspace from elsewhere (the
- * session, tests): a split that makes no sense is dropped, its ratio clamped; a pane
- * without tabs ends it; `pane: 1` without a split is dropped; active tabs outside their
- * pane are taken from the pane's mru; extra preview tabs of a pane are pinned. A
- * consistent workspace comes back unchanged (the same object).
+ * session, tests): a `pane` other than exactly 1 is dropped (the tab is in pane 0); a split
+ * that makes no sense is dropped, its ratio clamped; a pane without tabs ends it; `pane: 1`
+ * without a split is dropped; active tabs outside their pane are taken from the pane's mru;
+ * extra preview tabs of a pane are pinned. A consistent workspace comes back unchanged (the
+ * same object), so normalizing twice changes nothing more.
  */
 export function normalizeSplit(w0: Workspace): Workspace {
   let w = w0;
+  if (w.tabs.some((t) => t.pane !== undefined && t.pane !== 1)) {
+    w = { ...w, tabs: w.tabs.map((t) => (t.pane === 1 ? t : unpane(t))) };
+  }
   const s = w.split;
   if (s) {
     const valid = (s.direction === "right" || s.direction === "down") && (s.focused === 0 || s.focused === 1);
@@ -713,7 +790,7 @@ function placeTable(
 /** Forgets the view state of a preview tab that another table replaced. */
 function forgetReplaced(tabId: string) {
   useGridViews.getState().dropView(tabId);
-  useChrome.getState().dropTableView(tabId);
+  useChrome.getState().forget(tabId);
 }
 
 /** The highest `n` of the query tabs titled `strings.workspace.queryTitle(n)`. */
@@ -753,6 +830,7 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
       envTag: cfg.envTag,
       safeMode: cfg.safeMode ?? null,
       dialect: info.dialect,
+      kind: cfg.kind,
       capabilities: info.capabilities,
       status: "connected",
       serverVersion: info.serverVersion,
@@ -777,9 +855,10 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
     if (closing && dying && opening.get(closing.connectionId) === dying) opening.delete(closing.connectionId);
     const pendingFocus = get().focusTabId;
     if (pendingFocus && closing?.tabs.some((t) => t.id === pendingFocus)) set({ focusTabId: null });
+    useChrome.getState().forget(id);
     for (const t of closing?.tabs ?? []) {
       useGridViews.getState().dropView(t.id);
-      useChrome.getState().dropTableView(t.id);
+      useChrome.getState().forget(t.id);
       useQueryRuns.getState().drop(t.id);
       usePendingChanges.getState().drop(t.id);
     }
@@ -809,7 +888,7 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
     useGridViews.getState().dropView(tabId);
     useQueryRuns.getState().drop(tabId);
     usePendingChanges.getState().drop(tabId);
-    useChrome.getState().dropTableView(tabId);
+    useChrome.getState().forget(tabId);
     update(wsId, (w) => withoutTab(w, tabId));
   };
 
@@ -873,6 +952,7 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
               ...w,
               id: newId,
               dialect,
+              kind: cfg.kind,
               capabilities,
               status: "connected",
               serverVersion: info.serverVersion,
@@ -1038,7 +1118,8 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
     },
 
     switchDatabase: async (wsId, database) => {
-      if (switching.has(wsId)) return;
+      // A second pick while one switch runs would be dropped: say so (#40).
+      if (switching.has(wsId)) throw { kind: "invalid", message: strings.workspace.switchDatabaseRunning };
       // The switch closes the table tabs; one with pending changes would only ask to
       // discard them after the backend switched (and its commit would then write to the
       // same-named table of the new database). Refuse first, as the error the sidebar
@@ -1057,19 +1138,26 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
         for (const t of stale) {
           if (t.kind === "table") get().closeTab(wsId, t.id);
         }
-        update(wsId, (w) => normalizeSplit({ ...w, database: db }));
+        // Database, schemas and schema change together (#40): the sidebar never lists the
+        // old schema on the new database. The switch itself went through even when the
+        // schemas fail: a notice says so, not "Could not switch database". Both updates
+        // normalize the split: a pane left without tabs closes (#390).
         let schemas: string[];
         try {
           schemas = await ipc.schemasList(wsId);
         } catch (e) {
-          update(wsId, (w) => ({ ...w, schemas: [], currentSchema: null }));
-          throw e;
+          const notice = strings.workspace.schemasFailedAfterSwitch(db, toAppError(e).message);
+          update(wsId, (w) => normalizeSplit({ ...w, database: db, schemas: [], currentSchema: null, notice }));
+          return;
         }
-        update(wsId, (w) => ({
-          ...w,
-          schemas,
-          currentSchema: defaultSchema(w.dialect, schemas, db),
-        }));
+        update(wsId, (w) =>
+          normalizeSplit({
+            ...w,
+            database: db,
+            schemas,
+            currentSchema: defaultSchema(w.dialect, schemas, db),
+          }),
+        );
       } finally {
         switching.delete(wsId);
       }

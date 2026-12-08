@@ -8,7 +8,7 @@ import type { ConnectionConfig } from "./lib/types";
 import { useConnections } from "./stores/connections";
 import type { SessionSnapshot } from "./stores/session";
 import { useQueryRuns } from "./stores/queryRuns";
-import { useWorkspaces } from "./stores/workspaces";
+import { sqlCapabilities, useWorkspaces } from "./stores/workspaces";
 
 vi.mock("./lib/ipc");
 vi.mock("./features/grid/TableDataTab", () => ({
@@ -67,16 +67,7 @@ const info = {
   dialect: "postgres" as const,
   serverVersion: "16",
   database: "app",
-  capabilities: {
-    sqlEditor: true,
-    gridEditing: true,
-    routines: true,
-    ddl: true,
-    foreignKeys: true,
-    documents: false,
-    databaseSwitch: true,
-    throughput: true,
-  },
+  capabilities: sqlCapabilities("postgres"),
 };
 const passwordRequired = { kind: "auth", message: "password required" };
 
@@ -211,7 +202,7 @@ test("Ctrl+Shift+R reconnects a connected workspace in place, tabs kept (#123)",
 
   // A running query: asked first; Cancel changes nothing.
   const queryTab = useWorkspaces.getState().workspaces[0].tabs[1].id;
-  act(() => useQueryRuns.getState().start(queryTab, 1));
+  act(() => useQueryRuns.getState().start(queryTab, ["select 1"]));
   await user.keyboard("{Control>}{Shift>}r{/Shift}{/Control}");
   const ask = await screen.findByRole("dialog", { name: strings.workspace.reconnectTitle });
   expect(ask).toHaveTextContent(strings.workspace.reconnectMessage("Prod PG", 1, 1));
@@ -268,6 +259,21 @@ test("a reconnect whose secret is gone runs the connect flow, which asks for it 
   expect(await screen.findByText("table data in w2")).toBeInTheDocument();
   expect(ipc.workspaceOpen).toHaveBeenLastCalledWith("c1", "pw", null, null);
   expect(screen.queryByText(passwordRequired.message)).toBeNull();
+});
+
+test("a restored workspace whose connection was deleted says so and offers Close, not a dead Reconnect", async () => {
+  const user = userEvent.setup();
+  render(<App />);
+  await screen.findByRole("tab", { name: "users" });
+  expect(screen.queryByText(strings.session.connectionDeleted)).toBeNull();
+  // Deleted from the connections screen while the workspace stays open.
+  act(() => useConnections.setState({ items: [] }));
+  expect(await screen.findByText(strings.session.connectionDeleted)).toBeInTheDocument();
+  expect(reconnect()).toBeNull();
+  await user.click(screen.getByRole("button", { name: strings.session.closeWorkspace }));
+  expect(useWorkspaces.getState().workspaces).toEqual([]);
+  expect(ipc.workspaceOpen).not.toHaveBeenCalled();
+  expect(ipc.workspaceClose).not.toHaveBeenCalled();
 });
 
 test("selecting a disconnected workspace in the connections column connects it", async () => {
@@ -392,7 +398,7 @@ test("the experimental flags come from the backend: MongoDB is offered only when
   await user.keyboard("{Control>}n{/Control}");
   expect(drivers()).not.toContain("mongoDb");
   unmount();
-  vi.mocked(ipc.appFlags).mockResolvedValue({ mongodb: true });
+  vi.mocked(ipc.appFlags).mockResolvedValue({ mongodb: true, sqlserver: false, redis: false });
   render(<App />);
   await screen.findByRole("option", { name: "Prod PG" });
   await waitFor(() => expect(ipc.appFlags).toHaveBeenCalled());
@@ -501,6 +507,28 @@ describe("unsaved edits in the connection form are never dropped silently", () =
     await user.click(within(await screen.findByRole("dialog", { name: strings.connections.discardTitle })).getByRole("button", { name: strings.connections.discardOk }));
     expect(screen.getByRole("heading", { name: strings.form.newTitle })).toBeInTheDocument();
     expect(nameField()).toHaveValue("");
+  });
+
+  test("Cancel after the palette's Show connections puts the focus back in the form, not on the body (#42)", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+    await screen.findByRole("option", { name: "Dev PG" });
+    await editRow(user, "Dev PG");
+    await user.type(nameField(), " 2");
+    await user.keyboard("{Control>}p{/Control}");
+    await user.type(within(await screen.findByRole("dialog", { name: strings.palette.label })).getByRole("combobox"), ">");
+    await user.click(await screen.findByText(strings.palette.action.showConnections));
+    const ask = await screen.findByRole("dialog", { name: strings.connections.discardTitle });
+    // The opener (the palette's field) is gone by now.
+    expect(screen.queryByRole("dialog", { name: strings.palette.label })).toBeNull();
+    await user.click(within(ask).getByRole("button", { name: strings.connections.discardCancel }));
+    expect(discardDialog()).toBeNull();
+    expect(nameField()).toHaveValue("Dev PG 2");
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 10));
+    });
+    expect(document.activeElement).not.toBe(document.body);
+    expect(document.querySelector("form[data-connection-form]")).toContainElement(document.activeElement as HTMLElement);
   });
 
   test("Escape on a clean form returns to the list at once: focus on the selected row, else the search (#118)", async () => {
