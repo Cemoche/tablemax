@@ -244,14 +244,17 @@ test("a font step asked before the load steps from the saved sizes, not the defa
   vi.mocked(ipc.settingsSet).mockImplementation(async (s) => s);
   const loading = useSettings.getState().load();
   const stepping = useSettings.getState().stepFontSizes(1);
-  get.resolve({ ...DEFAULT_SETTINGS, theme: "dark", editorFontSize: 18, dataFontSize: 16 });
+  // Nothing is shown or sent before the saved sizes are known.
+  expect(useSettings.getState().settings.editorFontSize).toBe(DEFAULT_SETTINGS.editorFontSize);
+  get.resolve({ ...DEFAULT_SETTINGS, theme: "dark", editorFontSize: 20, dataFontSize: 16 });
   await loading;
   await stepping;
+  // Saved 20 + 1 gives 21, not the default 13 + 1.
   expect(ipc.settingsSet).toHaveBeenCalledTimes(1);
   expect(ipc.settingsSet).toHaveBeenCalledWith({
     ...DEFAULT_SETTINGS,
     theme: "dark",
-    editorFontSize: 19,
+    editorFontSize: 21,
     dataFontSize: 17,
   });
 });
