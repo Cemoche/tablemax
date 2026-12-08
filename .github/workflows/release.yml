@@ -187,12 +187,6 @@ jobs:
       fail-fast: false
       matrix:
         os: [windows-2022, windows-2025]
-        include:
-          # Known failure allowed on this leg only, and only for the window-close timing:
-          # with WebView2 131 the app took 2.9 to 4.5 s to exit after a close request (0.1 s on
-          # windows-2025), past close_gate's 2 s fallback. See the "Known failure" step.
-          - os: windows-2022
-            known_slow_close: true
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
@@ -202,8 +196,6 @@ jobs:
           name: tablemax-windows
           path: packages
       - name: The installer installs; the app starts, shows its window, closes and uninstalls
-        id: smoke
-        continue-on-error: ${{ matrix.known_slow_close == true }}
         run: |
           $version = (Get-Content -Raw src-tauri/tauri.conf.json | ConvertFrom-Json).version
           pwsh -NoProfile -File scripts/release-smoke-windows.ps1 `
@@ -219,17 +211,6 @@ jobs:
           if ($timing.Count -eq 0) { $timing = @('(no close measured: the smoke test stopped before)') }
           $summary = @("### Close on ${{ matrix.os }}", '') + @($timing | ForEach-Object { "- $_" })
           Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value $summary
-      - name: Known failure on windows-2022, the slow window close and nothing else
-        if: ${{ !cancelled() && matrix.known_slow_close && steps.smoke.outcome == 'failure' }}
-        run: |
-          $fails = @(Get-Content -LiteralPath "$env:RUNNER_TEMP/smoke.log" | Where-Object { $_ -like 'FAIL *' })
-          if ($fails.Count -ne 1 -or $fails[0] -notlike 'FAIL main window closed *') {
-            Write-Output "::error::the smoke test failed on more than the known slow close: $($fails -join ' | ')"
-            exit 1
-          }
-          $text = "KNOWN FAILURE on ${{ matrix.os }}: $($fails[0].Substring(5))"
-          Write-Output "::warning::$text"
-          Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value @('', "**$text.** Allowed on this leg only, until the app issue is fixed.")
       - uses: actions/upload-artifact@v7
         if: ${{ !cancelled() }}
         with:
