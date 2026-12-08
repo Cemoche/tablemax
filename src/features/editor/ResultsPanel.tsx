@@ -2,9 +2,9 @@ import { type KeyboardEvent, useEffect, useId, useRef, useState } from "react";
 import { useEffectiveShortcut } from "../../lib/keymap";
 import { formatShortcut } from "../../lib/platform";
 import { strings } from "../../lib/strings";
-import type { ResultSet } from "../../lib/types";
+import type { Dialect, ResultSet } from "../../lib/types";
 import type { QueryRun } from "../../stores/queryRuns";
-import { DataGrid } from "../grid/DataGrid";
+import { ResultGrid } from "../grid/ResultGrid";
 
 type View = "data" | "message";
 
@@ -49,6 +49,8 @@ interface Props {
   onToggleDetails?: () => void;
   /** Each new value puts the focus in the results grid (Escape in the row details). */
   focusRequest?: number;
+  /** The connection's dialect: the results' cell menu copies rows as SQL INSERT in it. */
+  dialect?: Dialect;
 }
 
 /**
@@ -58,7 +60,7 @@ interface Props {
  * rows, an error or a cancel are only seen there); a tab chosen by hand stays until the
  * next run.
  */
-export function ResultsPanel({ run, onShownRow, onToggleDetails, focusRequest }: Props) {
+export function ResultsPanel({ run, onShownRow, onToggleDetails, focusRequest, dialect }: Props) {
   // Both choices hold for the run they were made in only.
   const [selected, setSelected] = useState<{ run: number; index: number } | null>(null);
   const [chosen, setChosen] = useState<{ run: number; view: View } | null>(null);
@@ -163,9 +165,9 @@ export function ResultsPanel({ run, onShownRow, onToggleDetails, focusRequest }:
                   "aria-labelledby": `${uid}-set-${active?.index}`,
                 })}
               >
-                <DataGrid
+                <ResultGrid
                   data={result}
-                  sortable={false}
+                  dialect={dialect}
                   onSelectRow={(row) => setPick({ data: result, row })}
                   onToggleDetails={onToggleDetails}
                   focusRequest={focusRequest}

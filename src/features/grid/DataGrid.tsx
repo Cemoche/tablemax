@@ -130,6 +130,19 @@ export interface DataGridProps {
   onSelectedRows?: (count: number) => void;
   /** Each new value puts the focus in the grid (Escape in the row details); not the first. */
   focusRequest?: number;
+  /**
+   * A read-only grid's cell menu (query results, #155): a right click, the ContextMenu key or
+   * Shift+F10, as `editing.onContextMenu` (which a table grid uses instead), plus the data
+   * columns shown in display order (Copy rows copies them).
+   */
+  onContextMenu?: (
+    row: number,
+    col: number | null,
+    x: number,
+    y: number,
+    selection: CellBlock | null,
+    shownCols: number[],
+  ) => void;
 }
 
 const EMPTY_SELECTION: GridSelection = { columns: CompactSelection.empty(), rows: CompactSelection.empty() };
@@ -251,6 +264,7 @@ export function DataGrid({
   onPageKey,
   onSelectedRows,
   focusRequest = 0,
+  onContextMenu,
 }: DataGridProps) {
   const g = useGridTheme();
   const { theme, muted: mutedOverride, edit: editThemes, rows: rowThemes, rowNumbers } = g;
@@ -272,6 +286,13 @@ export function DataGrid({
 
   const editingRef = useRef(editing);
   editingRef.current = editing;
+  /** The cell menu: the table grid's (editing), else a read-only grid's own. */
+  const menuRef = useRef<((row: number, col: number | null, x: number, y: number, s: CellBlock | null) => void) | null>(
+    null,
+  );
+  menuRef.current =
+    editing?.onContextMenu ??
+    (onContextMenu ? (row, col, x, y, s) => onContextMenu(row, col, x, y, s, shownRef.current) : null);
   /** The cell last activated (Alt+Enter / double click): the one the editor opens on (display col). */
   const activated = useRef<Item | null>(null);
   /** Cancels the open cell editor (set while one is open). */
@@ -607,14 +628,14 @@ export function DataGrid({
       return;
     }
     const menuKey = code === "ContextMenu" || (code === "F10" && e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey);
-    if (menuKey && editingRef.current) {
+    if (menuKey && menuRef.current) {
       // The cell menu from the keyboard, under the active cell (or the grid's corner for rows).
       const cur = selectionRef.current.current?.cell;
       const row = cur?.[1] ?? selectedRows()[0];
       if (row === undefined || !take()) return;
       const area =
         e.bounds ?? (document.activeElement instanceof HTMLElement ? document.activeElement.getBoundingClientRect() : null);
-      editingRef.current.onContextMenu(
+      menuRef.current(
         row,
         cur ? dataCol(cur[0]) : null,
         area ? area.x : 0,
@@ -785,6 +806,18 @@ export function DataGrid({
           ed.onOpenLink(row, c);
         }}
         drawCell={drawCell}
+        {...((editing || onContextMenu) && {
+          onCellContextMenu: ([col, row]: Item, e: CellClickedEventArgs) => {
+            e.preventDefault();
+            menuRef.current?.(
+              row,
+              col < 0 ? null : dataCol(col),
+              e.bounds.x + e.localEventX,
+              e.bounds.y + e.localEventY,
+              currentBlock(),
+            );
+          },
+        })}
         {...(editing && {
           provideEditor,
           // Delete would clear the selected cells to "": NULL/empty are explicit menu choices.
@@ -805,16 +838,6 @@ export function DataGrid({
             }
             const at = target.id === null ? null : ed.rowById(target.id);
             if (at !== null) ed.onEdit(at, target.col, v.data);
-          },
-          onCellContextMenu: ([col, row]: Item, e: CellClickedEventArgs) => {
-            e.preventDefault();
-            editingRef.current?.onContextMenu(
-              row,
-              col < 0 ? null : dataCol(col),
-              e.bounds.x + e.localEventX,
-              e.bounds.y + e.localEventY,
-              currentBlock(),
-            );
           },
         })}
       />
