@@ -116,8 +116,6 @@ export function resolveColumns(result: ResultSet, options: WidgetOptions, kind: 
 
 /** A number written with plain digits: what thousands separators can be put into. */
 const PLAIN_NUMBER = /^([+-]?)(\d+)(\.\d+)?$/;
-/** A text that reads as one number (no leading zeros: "007" is a code, not seven). */
-const CANONICAL_NUMBER = /^-?(?:0|[1-9]\d*)(?:\.\d+)?$/;
 
 /**
  * Thousands commas in a number's digits ("-1234567.50" → "-1,234,567.50"), working on the
@@ -144,7 +142,15 @@ function clip(text: string, max: number): string {
   return (/[\uD800-\uDBFF]$/.test(cut) ? cut.slice(0, -1) : cut) + strings.charts.ellipsis;
 }
 
-/** A cell as the value widget writes it: numbers grouped by thousands, the rest like the grid. */
+/**
+ * A cell as the value widget writes it: a number grouped by thousands, the rest like the grid.
+ *
+ * A number is a cell the driver typed as one (`int`, `float`, `bigInt`, `decimal`), which it
+ * does from the column's declared type (PostgreSQL, MySQL, MariaDB) or, for SQLite, from the
+ * stored value (an expression like `count(*)` has no declared type: `typeName` is empty).
+ * A text is never grouped because it looks like a number: a text column holds years, ids,
+ * zip codes and phone numbers, shown as written ("2024", "007").
+ */
 function display(cell: CellValue): { text: string; placeholder: boolean } {
   switch (cell.t) {
     case "bigInt":
@@ -154,14 +160,11 @@ function display(cell: CellValue): { text: string; placeholder: boolean } {
     case "int":
     case "float":
       return { text: groupThousands(cellContent(cell).display), placeholder: false };
-    case "text": {
-      const t = cell.v.length <= MAX_NUMBER_CHARS ? cell.v.trim() : "";
-      if (CANONICAL_NUMBER.test(t)) return { text: groupThousands(t), placeholder: false };
-      break;
+    default: {
+      const c = cellContent(cell);
+      return { text: c.display, placeholder: c.placeholder };
     }
   }
-  const c = cellContent(cell);
-  return { text: c.display, placeholder: c.placeholder };
 }
 
 export interface WidgetValue {
@@ -175,9 +178,10 @@ export interface WidgetValue {
 
 /**
  * What a value widget shows: the value column of the first row (the other rows are not
- * read), and the label column's cell as a detail line when one is chosen. Decimals and big
- * integers keep every digit (grouped by thousands on their text, never through a `Number`);
- * a very long value is cut. `null`: no row, or no value column.
+ * read), and the label column's cell as a detail line when one is chosen. Numeric cells are
+ * grouped by thousands, decimals and big integers on their digits (never through a `Number`);
+ * a text is shown as written, even when it reads as a number. A very long value is cut.
+ * `null`: no row, or no value column.
  */
 export function valueOf(result: ResultSet, options: WidgetOptions): WidgetValue | null {
   const row = result.rows[0];

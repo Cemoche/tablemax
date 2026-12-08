@@ -106,6 +106,12 @@ test("value_widget_survives_any_cell", () => {
   expect(screen.getByText("0")).toBeInTheDocument();
   one(text("NaN"));
   expect(screen.getByText("NaN")).toBeInTheDocument();
+  // A text that looks like a number (a year, a code) is shown as written, not grouped.
+  one(text("2024"));
+  expect(screen.getByText("2024")).toBeInTheDocument();
+  expect(screen.queryByText("2,024")).toBeNull();
+  one(int(2024));
+  expect(screen.getByText("2,024")).toBeInTheDocument();
   one(NULL);
   expect(screen.getByText(strings.grid.nullText)).toBeInTheDocument();
   one({ t: "bytes", v: { len: 4, hexPreview: "deadbeef" } });

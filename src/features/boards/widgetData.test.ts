@@ -346,14 +346,12 @@ test("decimal_text_keeps_exact_digits_for_value", () => {
   expect(one(decimal("1234567.1000"))!.text).toBe("1,234,567.1000");
   expect(one(decimal("0.000000000000000000001"))!.text).toBe("0.000000000000000000001");
   expect(one(decimal("123456789012345678901234567890.123456789"))!.text).toBe("123,456,789,012,345,678,901,234,567,890.123456789");
-  expect(one(text("1024"))!.text).toBe("1,024");
   expect(one(float(1234.5))!.text).toBe("1,234.5");
   expect(one(float(-0))!.text).toBe("0");
   // Values that are not plain digits show as written.
   expect(one(decimal("NaN"))!.text).toBe("NaN");
   expect(one(text("Infinity"))!.text).toBe("Infinity");
   expect(one(float(1e21))!.text).toBe("1e+21");
-  expect(one(text("007"))!.text).toBe("007");
   // NULL and the empty string are placeholders, like in the grid.
   expect(one(NULL)).toEqual({ text: strings.grid.nullText, detail: null, placeholder: true });
   expect(one(text(""))).toEqual({ text: strings.grid.emptyText, detail: null, placeholder: true });
@@ -369,6 +367,44 @@ test("decimal_text_keeps_exact_digits_for_value", () => {
   const digits = one(decimal("9".repeat(131_072)))!.text;
   expect(digits.startsWith("99,999,999,")).toBe(true);
   expect(digits.length).toBeLessThanOrEqual(1001);
+});
+
+test("text_that_looks_like_a_number_is_shown_as_written", () => {
+  /** One cell under a column of that declared type, as the driver names it. */
+  const typed = (typeName: string, cell: CellValue) =>
+    valueOf({ columns: [{ name: "v", typeName }], rows: [[cell]], truncated: false }, options())!.text;
+  // A text column holds years, ids, zip codes, phone numbers: never grouped, whatever it looks like.
+  for (const typeName of ["text", "varchar", "bpchar", "char", "TEXT", "VARCHAR(10)", ""]) {
+    for (const written of ["2024", "007", "1e5", "75001", "-1234567.50", " 1024 ", "+33123456789"]) {
+      expect(typed(typeName, text(written)), `${typeName || "(no type)"} ${written}`).toBe(written);
+    }
+  }
+  // MySQL's status values are text too: shown as sent.
+  expect(
+    valueOf(
+      result(["Variable_name", "Value"], [[text("Threads_connected"), text("12345")]]),
+      options({ valueColumns: ["Value"], labelColumn: "Variable_name" }),
+    ),
+  ).toEqual({ text: "12345", detail: "Threads_connected", placeholder: false });
+  // A text cell is never a number here, even under a numeric type name (no driver sends that).
+  expect(typed("int4", text("2024"))).toBe("2024");
+  // Integer, decimal, bigint and float columns: the driver types their cells, grouped.
+  expect(typed("int4", int(2024))).toBe("2,024");
+  expect(typed("int8", int(1234567))).toBe("1,234,567");
+  expect(typed("int8", bigInt("9223372036854775807"))).toBe("9,223,372,036,854,775,807");
+  expect(typed("bigint unsigned", bigInt("18446744073709551615"))).toBe("18,446,744,073,709,551,615");
+  expect(typed("numeric", decimal("1234567.50"))).toBe("1,234,567.50");
+  expect(typed("decimal", decimal("-1234.5"))).toBe("-1,234.5");
+  expect(typed("float8", float(1234.5))).toBe("1,234.5");
+  expect(typed("INTEGER", int(1024))).toBe("1,024");
+  // SQLite gives no declared type to an expression (count(*)): the cell's own type decides.
+  expect(typed("", int(1234567))).toBe("1,234,567");
+  expect(typed("", float(1234.25))).toBe("1,234.25");
+  // The detail line follows the same rule.
+  const detail = (cell: CellValue) =>
+    valueOf(result(["label", "n"], [[cell, int(1)]]), options({ labelColumn: "label", valueColumns: ["n"] }))!.detail;
+  expect(detail(text("2024"))).toBe("2024");
+  expect(detail(int(2024))).toBe("2,024");
 });
 
 test("thousands_are_grouped_on_the_digits", () => {
