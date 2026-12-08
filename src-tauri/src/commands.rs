@@ -424,6 +424,14 @@ pub async fn sql_cancel(state: State<'_, SessionManager>, session_id: String) ->
     state.cancel(&session_id).await
 }
 
+/// Cancels a file transfer (export or import): re-sends its driver cancel until it ends,
+/// for at most `CANCEL_TIMEOUT`. An unknown or finished job is a no-op. The job reports
+/// `cancelled` on its own event channel.
+#[tauri::command]
+pub async fn transfer_cancel(state: State<'_, SessionManager>, job_id: String) -> AppResult<()> {
+    state.transfers().cancel(&job_id).await
+}
+
 /// Refuses diagram commands while they are experimental (`enabled` is
 /// `experimental("diagrams")`); the plan's Task 15 removes this guard.
 fn ensure_diagrams_enabled(enabled: bool) -> AppResult<()> {
