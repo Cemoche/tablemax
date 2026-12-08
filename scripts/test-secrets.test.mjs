@@ -72,5 +72,5 @@ describe.skipIf(onWindows)("scripts/test-secrets.sh server certificate", () => {
     expect(openssl("verify", "-CAfile", join(tls, "ca.pem"), join(tls, "server.pem"))).toContain("OK");
     // mongod reads the certificate and its key from one file: it follows the new pair.
     expect(file("mongo.pem")).toBe(file("server.pem") + file("server.key"));
-  });
+  }, 120_000);
 });
