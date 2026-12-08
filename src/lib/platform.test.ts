@@ -118,3 +118,19 @@ test("Linux detection: the desktop, not Android; the user agent only without a p
   expect(isLinux()).toBe(true);
   vi.unstubAllGlobals();
 });
+
+test("jsdom_user_agent_is_not_an_os: the test runner's OS changes no detection", () => {
+  // jsdom puts process.platform in its user agent ("Mozilla/5.0 (darwin) …", "(win32)",
+  // "(linux)") and leaves navigator.platform empty: none of these may read as an OS, so no
+  // test behaves differently on the Windows or macOS CI runners.
+  for (const os of ["darwin", "win32", "linux"]) {
+    const ua = `Mozilla/5.0 (${os}) AppleWebKit/537.36 (KHTML, like Gecko) jsdom/30.1.3`;
+    expect(isMac("", ua)).toBe(false);
+    expect(isWindows("", ua)).toBe(false);
+    expect(isLinux("", ua)).toBe(false);
+  }
+  // The navigator this run actually has.
+  expect(isMac()).toBe(false);
+  expect(isWindows()).toBe(false);
+  expect(isLinux()).toBe(false);
+});

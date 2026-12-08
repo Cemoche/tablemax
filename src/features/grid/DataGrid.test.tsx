@@ -701,6 +701,35 @@ test("the ContextMenu key and Shift+F10 open the cell menu of the active cell", 
   expect(ed.onContextMenu).toHaveBeenCalledTimes(2);
 });
 
+test("results_cell_menu: a read-only grid reports a right click and the menu keys, with the columns shown (#155)", () => {
+  const onContextMenu = vi.fn();
+  useGridViews.setState({ views: {}, trails: {}, layouts: {} });
+  render(<DataGrid data={data} sortable={false} onContextMenu={onContextMenu} />);
+  // "note" moved first: the columns shown, as data columns in display order.
+  act(() => editor!.onColumnMoved!(2, 0));
+  act(() =>
+    editor!.onGridSelectionChange!({
+      columns: CompactSelection.empty(),
+      rows: CompactSelection.empty(),
+      current: { cell: [0, 1], range: { x: 0, y: 1, width: 1, height: 1 }, rangeStack: [] },
+    }),
+  );
+  const ev = click();
+  act(() => editor!.onCellContextMenu!([0, 2], ev));
+  expect(ev.preventDefault).toHaveBeenCalled();
+  expect(onContextMenu).toHaveBeenLastCalledWith(2, 2, 103, 54, { rows: [1], cols: [2] }, [2, 0, 1]);
+  expect(press("ContextMenu", "ContextMenu").cancel).toHaveBeenCalled();
+  expect(onContextMenu).toHaveBeenLastCalledWith(1, 2, 0, 30, { rows: [1], cols: [2] }, [2, 0, 1]);
+  press("F10", "F10", { shiftKey: true });
+  expect(onContextMenu).toHaveBeenCalledTimes(3);
+});
+
+test("a read-only grid without a menu leaves the right click and the menu keys alone", () => {
+  render(<DataGrid data={data} sortable={false} />);
+  expect(editor!.onCellContextMenu).toBeUndefined();
+  expect(press("ContextMenu", "ContextMenu").cancel).not.toHaveBeenCalled();
+});
+
 test("an edited cell on a selected row keeps its edit colour with readable text (fix 1)", () => {
   const ed = editing();
   const model = ed.model;

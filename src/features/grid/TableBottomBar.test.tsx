@@ -34,6 +34,7 @@ function data(over: Partial<BottomBarData> = {}): BottomBarData {
       offset: 0,
       limit: 300,
       onGo: vi.fn(() => true),
+      setting: 300,
     },
     ...over,
   };

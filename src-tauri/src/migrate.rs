@@ -50,7 +50,7 @@ pub fn migrate_data_dir(current: &Path, previous: &[&str]) -> io::Result<Outcome
         return Ok(Outcome::NothingToDo);
     };
 
-    fs::create_dir_all(current)?;
+    crate::private_fs::create_private_dir_all(current)?;
     let (mut moved, mut left) = (0, 0);
     for entry in fs::read_dir(&from)? {
         let entry = entry?;

@@ -278,13 +278,21 @@ test("Ctrl+F in the bar closes it (the table tab's Filters key)", async () => {
 test("applied rows are tinted and say so; an edit or a refused apply drops the tint", async () => {
   await twoRows();
   expect(rowGroup(1)).not.toHaveAttribute("data-applied");
+  const mark = (row: number) => within(rowGroup(row)).queryByTestId("applied-mark");
+  expect(mark(1)).toBeNull();
   await userEvent.click(screen.getByRole("button", { name: f.applyAll }));
   // The parent applies: the view now holds these filters.
   expect(rowGroup(1)).toHaveAttribute("data-applied", "true");
   expect(rowGroup(1)).toHaveAccessibleName(f.rowLabel(1, true));
+  // Not by colour alone (the tint is ≈ 1.2:1 on the bar): a bar on the row's left edge, in
+  // --accent-control (3:1 on the tint, tokens.test.ts).
+  expect(mark(1)).toHaveClass("bg-accent-control");
+  expect(mark(1)).toHaveAttribute("aria-hidden", "true");
   await userEvent.type(value(1), "!");
   expect(rowGroup(1)).not.toHaveAttribute("data-applied");
+  expect(mark(1)).toBeNull();
   expect(rowGroup(2)).toHaveAttribute("data-applied", "true");
+  expect(mark(2)).not.toBeNull();
   onApply.mockReturnValue(false);
   await userEvent.click(screen.getByRole("button", { name: f.applyRow(1) }));
   expect(rowGroup(1)).not.toHaveAttribute("data-applied");

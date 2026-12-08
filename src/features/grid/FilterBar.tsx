@@ -100,8 +100,8 @@ const without = <T,>(s: Set<T>, v: T) => {
  * `[⚙] [Export] [SQL]`, the shortcut hints (from the live keymap), `[Clear] [Apply All ⌄]`;
  * the ⌄ menu applies with AND (Ctrl+Enter) or OR (Ctrl+Shift+Enter). Ctrl+↑ / Ctrl+↓ move
  * between rows, the jump keys to the row's column and operator; Escape hides the bar.
- * Applied rows are tinted. Its keys act only while the focus is in the bar, and never reach
- * the table tab (where Ctrl+I adds a row).
+ * Applied rows are tinted, with a bar on their left edge. Its keys act only while the
+ * focus is in the bar, and never reach the table tab (where Ctrl+I adds a row).
  */
 export function FilterBar({
   id,
@@ -433,8 +433,16 @@ export function FilterBar({
               aria-label={f.rowLabel(row, isApplied)}
               data-row-id={d.id}
               data-applied={isApplied ? "true" : undefined}
-              className={`-mx-1.5 flex h-[38px] items-center gap-1.5 rounded-md px-1.5 ${isApplied ? "bg-filter-applied" : ""}`}
+              className={`relative -mx-1.5 flex h-[38px] items-center gap-1.5 rounded-md px-1.5 ${isApplied ? "bg-filter-applied" : ""}`}
             >
+              {/* Applied: a bar on the left edge too, the tint alone being ≈ 1.2:1 on the bar (#155). */}
+              {isApplied && (
+                <span
+                  data-testid="applied-mark"
+                  aria-hidden="true"
+                  className="pointer-events-none absolute inset-y-1.5 left-0 w-[3px] rounded-full bg-accent-control"
+                />
+              )}
               <input
                 type="checkbox"
                 data-field="enabled"

@@ -22,7 +22,7 @@ $ pnpm lint
 ## Checklist
 
 - [ ] `pnpm test` green
-- [ ] `pnpm lint` green (tsc + clippy `-D warnings`)
+- [ ] `pnpm lint` green (tsc + clippy `--all-targets -D warnings`)
 - [ ] `pnpm test:rust` green (if `src-tauri/`, `docker-compose.test.yml`, `tests/docker/` or test scripts changed)
 - [ ] No secret, token, real password or private key in the diff
 - [ ] User-visible strings in `src/lib/strings.ts`

@@ -80,7 +80,8 @@ export const importTablePlusCommit = (importId: string, indexes: number[]) =>
   invoke<ImportResult>("import_tableplus_commit", { importId, indexes });
 
 /** Drops a previewed import that will not be committed (and its secrets). */
-export const importTablePlusDiscard = (importId: string) =>
+/** Drops a previewed import (null: none) and forgets the remembered export file. */
+export const importTablePlusDiscard = (importId: string | null) =>
   invoke<void>("import_tableplus_discard", { importId });
 
 export const workspaceClose = (workspaceId: string) =>

@@ -229,6 +229,19 @@ export function usePagedTable(
     },
     [tabId, setView],
   );
+  /**
+   * The page popover's Reset limit: the page size setting again (followed when it changes),
+   * from row `at`. False when `at` is out of bounds or changes are pending.
+   */
+  const resetLimit = useCallback(
+    (at: number) => {
+      if (!Number.isSafeInteger(at) || at < 0) return false;
+      if (!guardPending(tabId)) return false;
+      setView(tabId, { limit: undefined, pageSize: wantedPageSize, startOffset: at === 0 ? undefined : at, page: 0 });
+      return true;
+    },
+    [tabId, setView, wantedPageSize],
+  );
   // Refused like paging while changes are pending (after a commit nothing is pending),
   // except after a commit whose outcome is unknown: the user must reload to check.
   const reload = useCallback(() => {
@@ -244,6 +257,9 @@ export function usePagedTable(
     pageSize,
     offset,
     goTo,
+    /** A limit chosen in the page popover replaces the page size setting for the tab. */
+    ownLimit,
+    resetLimit,
     rowCount,
     countState,
     cancelCount,
