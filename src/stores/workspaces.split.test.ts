@@ -1,6 +1,7 @@
 // Split view étape 1, Task 1: two panes in the workspace store (no interface yet).
 import { beforeEach, expect, test, vi } from "vitest";
 import * as ipc from "../lib/ipc";
+import { strings } from "../lib/strings";
 import type { Capabilities, ConnectionConfig, ObjectRef, WorkspaceInfo } from "../lib/types";
 import { useChrome } from "./chrome";
 import { useConnections } from "./connections";
@@ -463,6 +464,45 @@ test("switch_database_may_end_the_split", async () => {
   expect(ws().tabs[0].pane).toBeUndefined();
   expect(active()).toBe(q);
   expect(ws().tabs.some((t) => t.id === a)).toBe(false);
+});
+
+test("switch_database_may_end_the_split_also_when_the_schemas_fail (#40)", async () => {
+  const { id, a, q } = await splitWithQuery();
+  s().openTableTab(id, table("c"));
+  s().moveTabToOtherPane(id, q);
+  expect(ids(1)).toEqual([tab("c")]);
+  vi.mocked(ipc.workspaceSwitchDatabase).mockResolvedValue(info({ database: "other" }));
+  vi.mocked(ipc.schemasList).mockRejectedValue({ kind: "io", message: "boom" });
+  await s().switchDatabase(id, "other");
+  expect(ws().split).toBeNull();
+  expect(ws().tabs.map((t) => t.id)).toEqual([q]);
+  expect(ws().tabs[0].pane).toBeUndefined();
+  expect(active()).toBe(q);
+  expect(ws().tabs.some((t) => t.id === a)).toBe(false);
+  expect(ws()).toMatchObject({
+    database: "other",
+    schemas: [],
+    currentSchema: null,
+    notice: strings.workspace.schemasFailedAfterSwitch("other", "boom"),
+  });
+});
+
+test.each([
+  ["the schemas load", false],
+  ["the schemas fail", true],
+])("switch_database_with_only_table_tabs_in_both_panes_ends_the_split (%s, #40)", async (_, fail) => {
+  const { id, q } = await splitWithQuery();
+  s().openTableTab(id, table("c"));
+  s().closeTab(id, q);
+  // Pane 0: a, b; pane 1: c.
+  expect(ids(1)).toEqual([tab("c")]);
+  vi.mocked(ipc.workspaceSwitchDatabase).mockResolvedValue(info({ database: "other" }));
+  if (fail) vi.mocked(ipc.schemasList).mockRejectedValue({ kind: "io", message: "boom" });
+  await s().switchDatabase(id, "other");
+  expect(ws().split).toBeNull();
+  expect(ws().tabs).toEqual([]);
+  expect(active()).toBeNull();
+  expect(ws().database).toBe("other");
 });
 
 test("switch_database_keeps_a_split_whose_panes_keep_tabs", async () => {
