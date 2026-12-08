@@ -1,6 +1,7 @@
-//! Metrics board widget queries (`driver::readonly`): every run sends its own read-only
-//! settings and server-side time limit, PostgreSQL and MySQL / MariaDB queries run in a
-//! read-only transaction that always ends in `ROLLBACK`, SQLite runs reads only.
+//! Metrics board widget queries (`driver::readonly`): only one read statement is sent,
+//! every run sends its own read-only settings and server-side time limit, PostgreSQL and
+//! MySQL / MariaDB queries run in a read-only transaction that always ends in `ROLLBACK`,
+//! and a session runs one sequence at a time.
 //! PostgreSQL, MySQL 8.4, MariaDB 11.4 and a temporary SQLite file.
 //! Requires the test databases: `eval "$(bash scripts/test-dbs.sh env)"`.
 
@@ -10,9 +11,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use common::{mysql_urls, params_from_url, pg_urls};
-use tablemax_lib::boards::MAX_WIDGET_ROWS;
+use tablemax_lib::boards::{MAX_WIDGET_ROWS, NOT_A_READ};
 use tablemax_lib::driver::readonly::{
-    IDLE_LIMIT_FLOOR, SQLITE_READS_ONLY, WIDGET_TIMEOUT, prepare, run,
+    IDLE_LIMIT_FLOOR, NO_EXECUTABLE_COMMENTS, WIDGET_TIMEOUT, prepare, run,
 };
 use tablemax_lib::driver::tls::SslConfig;
 use tablemax_lib::driver::{ConnectParams, DriverKind, Session, StatementOutcome};
@@ -52,7 +53,8 @@ impl Drop for Cleanup {
 }
 
 /// One engine: an ordinary session that owns the test objects, and a board session
-/// prepared by `readonly::prepare`. The table `tmx_board_<n>` holds three rows.
+/// prepared by `readonly::prepare`. The table `tmx_board_<n>` holds three rows; on
+/// PostgreSQL, MySQL and MariaDB the function `tmx_board_<n>_f()` inserts one.
 struct Target {
     label: String,
     kind: DriverKind,
@@ -72,30 +74,8 @@ impl Target {
         self.kind == kind
     }
 
-    /// Statements that write to the test table and reach the database: on SQLite behind
-    /// a `WITH` (this layer sends only SELECT, WITH and VALUES there), so `query_only` is
-    /// what refuses them.
-    fn writes(&self) -> [String; 3] {
-        let tb = &self.table;
-        let with = if self.is(DriverKind::Sqlite) {
-            "WITH z AS (SELECT 0) "
-        } else {
-            ""
-        };
-        [
-            if self.is(DriverKind::Sqlite) {
-                format!("WITH n(id, v) AS (VALUES (9, 90)) INSERT INTO {tb} (id, v) SELECT id, v FROM n")
-            } else {
-                format!("INSERT INTO {tb} (id, v) VALUES (9, 90)")
-            },
-            format!("{with}UPDATE {tb} SET v = 0"),
-            format!("{with}DELETE FROM {tb}"),
-        ]
-    }
-
-    fn insert(&self) -> String {
-        let [insert, _, _] = self.writes();
-        insert
+    fn is_mysql_family(&self) -> bool {
+        matches!(self.kind, DriverKind::MySql | DriverKind::MariaDb)
     }
 
     async fn plain(&self, sql: &str) -> StatementOutcome {
@@ -115,6 +95,30 @@ impl Target {
             .unwrap_or_else(|e| panic!("{}: {sql}: {:?} {}", self.label, e.kind, e.message))
     }
 
+    /// Writes to the test table that pass the statement check and reach the database,
+    /// which must refuse them: data-modifying `WITH` where the engine has it, and the
+    /// writing function.
+    fn writes(&self) -> Vec<String> {
+        let tb = &self.table;
+        let with_insert = format!(
+            "WITH n(id, v) AS (VALUES (9, 90)) INSERT INTO {tb} (id, v) SELECT id, v FROM n"
+        );
+        let with_update = format!("WITH z AS (SELECT 0) UPDATE {tb} SET v = 0");
+        let with_delete = format!("WITH z AS (SELECT 0) DELETE FROM {tb}");
+        let function = format!("SELECT {tb}_f()");
+        match self.kind {
+            DriverKind::Postgres => vec![with_insert, with_update, with_delete, function],
+            DriverKind::MySql => vec![function, with_update, with_delete],
+            DriverKind::MariaDb => vec![function],
+            _ => vec![with_insert, with_update, with_delete],
+        }
+    }
+
+    /// The first of [`Target::writes`].
+    fn insert(&self) -> String {
+        self.writes().remove(0)
+    }
+
     /// The database refuses `sql` as a write (not, say, as a syntax error).
     async fn refused(&self, sql: &str) {
         let e = self
@@ -122,6 +126,16 @@ impl Target {
             .await
             .expect_err(&format!("{}: {sql}", self.label));
         assert!(says_read_only(&e), "{}: {sql}: {}", self.label, e.message);
+    }
+
+    /// `run` refuses `sql` before sending anything.
+    async fn not_sent(&self, sql: &str, message: &str) {
+        let e = self
+            .run(sql)
+            .await
+            .expect_err(&format!("{}: {sql}", self.label));
+        assert_eq!(e.kind, ErrorKind::Invalid, "{}: {sql}", self.label);
+        assert_eq!(e.message, message, "{}: {sql}", self.label);
     }
 
     /// Rows of the test table, read by the ordinary session.
@@ -208,21 +222,34 @@ async fn target(label: String, params: ConnectParams, timeout: Duration) -> Targ
     let kind = params.kind;
     let table = unique();
     let plain = connect(&params).await;
-    let cleanup = match kind {
-        DriverKind::Postgres => vec![
-            format!("DROP FUNCTION IF EXISTS {table}_f()"),
-            format!("DROP FUNCTION IF EXISTS {table}_rw()"),
-            format!("DROP TABLE IF EXISTS {table}_ddl"),
-            format!("DROP TABLE IF EXISTS {table}"),
-        ],
-        DriverKind::MySql | DriverKind::MariaDb => vec![
-            format!("DROP FUNCTION IF EXISTS {table}_f"),
-            format!("DROP FUNCTION IF EXISTS {table}_g"),
-            format!("DROP TABLE IF EXISTS {table}_ddl"),
-            format!("DROP TABLE IF EXISTS {table}"),
-        ],
-        // The temporary directory goes with the file.
-        _ => vec![],
+    let (cleanup, function) = match kind {
+        DriverKind::Postgres => (
+            vec![
+                format!("DROP FUNCTION IF EXISTS {table}_f()"),
+                format!("DROP FUNCTION IF EXISTS {table}_rw()"),
+                format!("DROP TABLE IF EXISTS {table}_ddl"),
+                format!("DROP TABLE IF EXISTS {table}"),
+            ],
+            Some(format!(
+                "CREATE FUNCTION {table}_f() RETURNS int LANGUAGE sql AS \
+                 $$ INSERT INTO {table} (id, v) VALUES (100, 1); SELECT 1 $$"
+            )),
+        ),
+        DriverKind::MySql | DriverKind::MariaDb => (
+            vec![
+                format!("DROP FUNCTION IF EXISTS {table}_f"),
+                format!("DROP FUNCTION IF EXISTS {table}_g"),
+                format!("DROP TABLE IF EXISTS {table}_ddl"),
+                format!("DROP TABLE IF EXISTS {table}"),
+            ],
+            // DETERMINISTIC: accepted with the binary log on.
+            Some(format!(
+                "CREATE FUNCTION {table}_f() RETURNS INT MODIFIES SQL DATA DETERMINISTIC \
+                 BEGIN INSERT INTO {table} (id, v) VALUES (100, 1); RETURN 1; END"
+            )),
+        ),
+        // The temporary directory goes with the file; no stored functions.
+        _ => (vec![], None),
     };
     let cleanup = Cleanup {
         params: params.clone(),
@@ -238,6 +265,9 @@ async fn target(label: String, params: ConnectParams, timeout: Duration) -> Targ
         ))
         .await
         .unwrap();
+    if let Some(function) = function {
+        plain.execute(&function).await.unwrap();
+    }
     let board = connect(&params).await;
     prepare(board.as_ref(), timeout)
         .await
@@ -324,24 +354,117 @@ async fn writes_are_refused_by_the_database() {
     }
 }
 
-/// MySQL and MariaDB commit implicitly before DDL, which ends the read-only transaction
-/// first: read-only as the session default refuses it all the same. SQLite: this layer
-/// does not send it.
+/// `safety::classify` does not look inside functions: the database refuses the write.
 #[tokio::test]
-async fn ddl_is_refused_by_the_database() {
+async fn writing_functions_are_refused() {
+    for t in targets(WIDGET_TIMEOUT).await {
+        if t.is(DriverKind::Sqlite) {
+            continue;
+        }
+        t.refused(&format!("SELECT {}_f()", t.table)).await;
+        assert_eq!(t.count().await, 3, "{}", t.label);
+        // The session is still usable.
+        assert_eq!(int(&first(&t.run_ok("SELECT 1").await)), 1, "{}", t.label);
+    }
+}
+
+/// Statements a read-only transaction does not stop never reach the database: one line
+/// per family, each of which wrote, ran code or changed the server when it got through.
+#[tokio::test]
+async fn what_a_transaction_does_not_stop_is_never_sent() {
     for t in targets(WIDGET_TIMEOUT).await {
         let tb = &t.table;
-        for sql in [
+        let mut lines = vec![
+            format!("INSERT INTO {tb} (id, v) VALUES (60, 1)"),
             format!("CREATE TABLE {tb}_ddl (a int)"),
             format!("DROP TABLE {tb}"),
-        ] {
-            let e = t.run(&sql).await.expect_err(&sql);
-            let filtered = t.is(DriverKind::Sqlite) && e.message == SQLITE_READS_ONLY;
-            assert!(filtered || says_read_only(&e), "{}: {sql}: {}", t.label, e.message);
+            format!("SELECT 1; INSERT INTO {tb} (id, v) VALUES (60, 1)"),
+            "CALL p()".to_string(),
+            "SET autocommit = 0".to_string(),
+        ];
+        let mut hidden = vec![];
+        match t.kind {
+            DriverKind::Postgres => lines.extend([
+                "COPY (SELECT 1) TO '/tmp/tmx_board_copy'".to_string(),
+                format!("COPY {tb} TO PROGRAM 'cat > /tmp/tmx_board_copy'"),
+                "CHECKPOINT".to_string(),
+                "PREPARE tmx_board_q AS SELECT 1".to_string(),
+                "PREPARE TRANSACTION 'tmx_board_x'".to_string(),
+                "SET TRANSACTION READ WRITE".to_string(),
+                format!("/* /* */ SELECT 1 */ DELETE FROM {tb}"),
+            ]),
+            DriverKind::MySql | DriverKind::MariaDb => {
+                lines.extend([
+                    format!(
+                        "BEGIN NOT ATOMIC START TRANSACTION READ WRITE; \
+                         INSERT INTO {tb} (id, v) VALUES (61, 1); COMMIT; END"
+                    ),
+                    format!("IF 1 THEN INSERT INTO {tb} (id, v) VALUES (62, 1); END IF"),
+                    "DO SLEEP(3)".to_string(),
+                    "SET STATEMENT max_statement_time = 0 FOR SELECT SLEEP(3)".to_string(),
+                    "FLUSH LOGS".to_string(),
+                    "SET GLOBAL max_connections = 151".to_string(),
+                    format!("HANDLER {tb} OPEN"),
+                    "SELECT 1 INTO OUTFILE '/tmp/tmx_board_outfile'".to_string(),
+                    // From the guard's fuzz corpus (`mysql_guard_fuzz.rs`): a line comment
+                    // ends at `\n` only.
+                    format!("# \r SELECT 1 /* \n INSERT INTO {tb} (id, v) VALUES (72, 1) # */"),
+                ]);
+                hidden.extend([
+                    // From the fuzz corpus: committed a row through the first version of
+                    // this sequence on MySQL 8.4.
+                    format!(
+                        "SELECT 1 /*!99999 /* */ # */; START TRANSACTION READ WRITE; \
+                         INSERT INTO {tb} (id, v) VALUES (70, 1); COMMIT"
+                    ),
+                    format!(
+                        "SELECT 1 /*!99999 ' */ /*! ' */ ' */ ; \
+                         INSERT INTO {tb} (id, v) VALUES (71, 1) -- '"
+                    ),
+                    "SELECT /*+ SET_VAR(max_execution_time = 0) */ 1".to_string(),
+                ]);
+            }
+            _ => lines.extend([
+                "PRAGMA journal_mode = WAL".to_string(),
+                "PRAGMA query_only = OFF".to_string(),
+                "EXPLAIN PRAGMA query_only = 0".to_string(),
+                "SELECT 1; PRAGMA locking_mode = EXCLUSIVE".to_string(),
+            ]),
         }
+        for sql in &lines {
+            t.not_sent(sql, NOT_A_READ).await;
+        }
+        for sql in &hidden {
+            t.not_sent(sql, NO_EXECUTABLE_COMMENTS).await;
+        }
+        assert_eq!(t.count().await, 3, "{}", t.label);
         let probe = t.plain.execute(&format!("SELECT * FROM {tb}_ddl")).await;
         assert!(probe.is_err(), "{}: the table was created", t.label);
+        if t.is_mysql_family() {
+            let autocommit = t.run_ok("SELECT @@SESSION.autocommit").await;
+            assert_eq!(int(&first(&autocommit)), 1, "{}", t.label);
+        }
+    }
+}
+
+/// `EXPLAIN ANALYZE` runs its statement: still inside the read-only transaction.
+#[tokio::test]
+async fn explain_analyze_stays_read_only() {
+    for t in targets(WIDGET_TIMEOUT).await {
+        if t.is(DriverKind::Sqlite) {
+            continue;
+        }
+        let tb = &t.table;
+        for sql in [
+            format!("EXPLAIN ANALYZE UPDATE {tb} SET v = 0"),
+            format!("EXPLAIN ANALYZE DELETE FROM {tb}"),
+            format!("EXPLAIN ANALYZE SELECT {tb}_f()"),
+        ] {
+            t.run(&sql).await.expect_err(&sql);
+        }
         assert_eq!(t.count().await, 3, "{}", t.label);
+        let out = t.plain(&format!("SELECT sum(v) FROM {tb}")).await;
+        assert_eq!(int(&first(&out)), 60, "{}", t.label);
     }
 }
 
@@ -360,29 +483,35 @@ async fn unprepared_session_cannot_write() {
     }
 }
 
-/// `safety::classify` does not look inside functions: the database refuses the write.
+/// Runs sharing a session take turns: none of them ends up outside its transaction (on
+/// PostgreSQL the driver pipelines concurrent calls on one connection).
 #[tokio::test]
-async fn writing_functions_are_refused() {
+async fn concurrent_run_cannot_escape_the_transaction() {
     for t in targets(WIDGET_TIMEOUT).await {
-        let tb = &t.table;
-        let create = match t.kind {
-            DriverKind::Postgres => format!(
-                "CREATE FUNCTION {tb}_f() RETURNS int LANGUAGE sql AS \
-                 $$ INSERT INTO {tb} (id, v) VALUES (100, 1); SELECT 1 $$"
-            ),
-            // DETERMINISTIC: accepted with the binary log on.
-            DriverKind::MySql | DriverKind::MariaDb => format!(
-                "CREATE FUNCTION {tb}_f() RETURNS INT MODIFIES SQL DATA DETERMINISTIC \
-                 BEGIN INSERT INTO {tb} (id, v) VALUES (100, 1); RETURN 1; END"
-            ),
-            // No stored functions.
-            _ => continue,
-        };
-        t.plain(&create).await;
-        t.refused(&format!("SELECT {tb}_f()")).await;
+        let insert = t.insert();
+        let mut tasks = Vec::new();
+        for i in 0..24 {
+            let board = t.board.clone();
+            let sql = if i % 2 == 0 {
+                insert.clone()
+            } else {
+                "SELECT 1".to_string()
+            };
+            let timeout = t.timeout;
+            tasks.push(tokio::spawn(async move {
+                (i, run(board.as_ref(), &sql, timeout).await)
+            }));
+        }
+        for task in tasks {
+            let (i, res) = task.await.unwrap();
+            if i % 2 == 0 {
+                let e = res.expect_err("a write");
+                assert!(says_read_only(&e), "{}: {}", t.label, e.message);
+            } else {
+                res.unwrap_or_else(|e| panic!("{}: {}", t.label, e.message));
+            }
+        }
         assert_eq!(t.count().await, 3, "{}", t.label);
-        // The session is still usable.
-        assert_eq!(int(&first(&t.run_ok("SELECT 1").await)), 1, "{}", t.label);
     }
 }
 
@@ -422,7 +551,8 @@ async fn setting_changes_do_not_survive() {
                     .execute("SET SESSION TRANSACTION READ WRITE")
                     .await
                     .unwrap();
-                t.refused(&format!("CREATE TABLE {tb}_ddl (a int)")).await;
+                let ro = t.run_ok("SELECT @@SESSION.transaction_read_only").await;
+                assert_eq!(int(&first(&ro)), 1, "{}", t.label);
                 t.refused(&t.insert()).await;
                 let limit = t.run_ok(&format!("SELECT @@SESSION.{var}")).await;
                 let limit: f64 = text(&first(&limit)).parse().unwrap();
@@ -467,7 +597,7 @@ async fn postgres_settings_stay_inside_the_transaction() {
 
 /// PostgreSQL refuses to switch a transaction to read-write once it has run a query: the
 /// run's own `set_config` query comes first, so a widget cannot do it, directly or from a
-/// function.
+/// function. (`SET TRANSACTION …` itself is not a read and is never sent.)
 #[tokio::test]
 async fn read_write_switch_is_refused() {
     for t in targets(WIDGET_TIMEOUT).await {
@@ -475,19 +605,14 @@ async fn read_write_switch_is_refused() {
             continue;
         }
         let tb = &t.table;
-        for sql in [
-            "SET TRANSACTION READ WRITE",
-            "SET transaction_read_only = off",
-            "SELECT set_config('transaction_read_only', 'off', true)",
-        ] {
-            let e = t.run(sql).await.expect_err(sql);
-            assert!(
-                e.message.contains("before any query"),
-                "{}: {sql}: {}",
-                t.label,
-                e.message
-            );
-        }
+        let sql = "SELECT set_config('transaction_read_only', 'off', true)";
+        let e = t.run(sql).await.expect_err(sql);
+        assert!(
+            e.message.contains("before any query"),
+            "{}: {}",
+            t.label,
+            e.message
+        );
         t.plain(&format!(
             "CREATE FUNCTION {tb}_rw() RETURNS int LANGUAGE sql AS \
              $$ SELECT set_config('transaction_read_only', 'off', true); \
@@ -523,7 +648,7 @@ async fn abandoned_run_is_ended_by_the_server() {
 }
 
 /// SQLite: `query_only` stops data writes only. Pragmas, `VACUUM INTO` and `ATTACH`
-/// never reach the database; a pragma hidden after a `SELECT` cannot switch writes on.
+/// never reach the database.
 #[tokio::test]
 async fn sqlite_refuses_pragmas_and_file_writes() {
     for t in targets(WIDGET_TIMEOUT).await {
@@ -535,29 +660,44 @@ async fn sqlite_refuses_pragmas_and_file_writes() {
         let other = dir.join("other.db");
         for sql in [
             "PRAGMA journal_mode = WAL".to_string(),
-            "PRAGMA query_only = OFF".to_string(),
-            "EXPLAIN PRAGMA query_only = 0".to_string(),
             format!("VACUUM INTO '{}'", copy.display()),
             format!("ATTACH DATABASE '{}' AS o", other.display()),
         ] {
-            let e = t.run(&sql).await.expect_err(&sql);
-            assert_eq!(e.kind, ErrorKind::Invalid, "{sql}");
-            assert_eq!(e.message, SQLITE_READS_ONLY, "{sql}");
+            t.not_sent(&sql, NOT_A_READ).await;
         }
         let mode = t.plain("PRAGMA journal_mode").await;
         assert_eq!(text(&first(&mode)), "delete");
         assert!(!copy.exists(), "VACUUM INTO created {copy:?}");
         assert!(!other.exists(), "ATTACH created {other:?}");
-        // rusqlite compiles a second statement before refusing it, and compiling a flag
-        // pragma applies it: the next run turns `query_only` back on.
-        t.run("SELECT 1; PRAGMA query_only = OFF")
-            .await
-            .expect_err("one statement only");
-        t.refused(&t.insert()).await;
-        assert_eq!(t.count().await, 3);
         // Pragma values stay readable through their table-valued functions.
         let size = t.run_ok("SELECT * FROM pragma_page_count").await;
         assert!(int(&first(&size)) > 0);
+    }
+}
+
+/// SQLite compiles a second statement before refusing it, and some pragmas act while
+/// compiled: nothing after a `;` is ever sent.
+#[tokio::test]
+async fn sqlite_tail_is_never_compiled() {
+    for t in targets(WIDGET_TIMEOUT).await {
+        if !t.is(DriverKind::Sqlite) {
+            continue;
+        }
+        for sql in [
+            "SELECT 1; PRAGMA locking_mode = EXCLUSIVE",
+            "SELECT 1; PRAGMA query_only = OFF",
+            "SELECT 1 /* ; */ ; -- x\n PRAGMA locking_mode = EXCLUSIVE",
+        ] {
+            t.not_sent(sql, NOT_A_READ).await;
+        }
+        t.run_ok("SELECT count(*) FROM pragma_page_count").await;
+        let mode = t.run_ok("SELECT * FROM pragma_locking_mode").await;
+        assert_eq!(text(&first(&mode)), "normal");
+        // Another connection still writes (an exclusive lock would block it).
+        t.plain(&format!("INSERT INTO {} (id, v) VALUES (50, 1)", t.table))
+            .await;
+        assert_eq!(t.count().await, 4);
+        t.refused(&t.insert()).await;
     }
 }
 
@@ -624,21 +764,35 @@ async fn rows_are_capped() {
 }
 
 /// The `ROLLBACK` after a failed query ends the aborted transaction: the next query runs.
+/// An error found while the statement is parsed (an unknown table: the usual widget typo)
+/// keeps its own message: on PostgreSQL it aborts the transaction before the driver's
+/// fallback runs, which then only met "current transaction is aborted".
 #[tokio::test]
 async fn session_is_usable_after_an_error() {
     for t in targets(WIDGET_TIMEOUT).await {
-        let failing = match t.kind {
-            DriverKind::Postgres => "SELECT 1 / 0".to_string(),
-            _ => format!("SELECT * FROM {}_missing", t.table),
-        };
-        for _ in 0..2 {
-            let e = t.run(&failing).await.expect_err(&failing);
-            assert_eq!(e.kind, ErrorKind::Query, "{}: {}", t.label, e.message);
-            let out = t
-                .run_ok(&format!("SELECT count(*) FROM {}", t.table))
-                .await;
-            assert_eq!(int(&first(&out)), 3, "{}", t.label);
+        let missing = format!("{}_missing", t.table);
+        let mut failing = vec![format!("SELECT * FROM {missing}")];
+        if t.is(DriverKind::Postgres) {
+            failing.push("SELECT 1 / 0".to_string());
         }
+        for sql in &failing {
+            for _ in 0..2 {
+                let e = t.run(sql).await.expect_err(sql);
+                assert_eq!(e.kind, ErrorKind::Query, "{}: {}", t.label, e.message);
+                assert!(
+                    !e.message.contains("current transaction is aborted"),
+                    "{}: {}",
+                    t.label,
+                    e.message
+                );
+                let out = t
+                    .run_ok(&format!("SELECT count(*) FROM {}", t.table))
+                    .await;
+                assert_eq!(int(&first(&out)), 3, "{}", t.label);
+            }
+        }
+        let e = t.run(&failing[0]).await.unwrap_err();
+        assert!(e.message.contains(&missing), "{}: {}", t.label, e.message);
     }
 }
 

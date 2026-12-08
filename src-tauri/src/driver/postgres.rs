@@ -384,6 +384,7 @@ impl PgSession {
     /// `full` keeps text and JSON values whole.
     async fn run(&self, sql: &str, full: bool) -> AppResult<RunOutcome> {
         let client = self.client()?;
+        let mut parse_err: Option<AppError> = None;
         let types: Option<Vec<(String, Type)>> = match client.prepare(sql).await {
             Ok(stmt) => Some(
                 stmt.columns()
@@ -408,8 +409,18 @@ impl PgSession {
                 if matches!(err.kind, ErrorKind::Cancelled | ErrorKind::ConnectionLost) {
                     return Err(err);
                 }
+                parse_err = Some(err);
                 None // fall back to the text protocol alone
             }
+        };
+        // Inside a transaction block the failed `prepare` aborted the transaction, so the
+        // fallback can only answer 25P02 ("current transaction is aborted"): the error
+        // `prepare` met (an unknown table, a typo) is the one to report.
+        let map_err = |e: tokio_postgres::Error| match &parse_err {
+            Some(first) if e.code() == Some(&SqlState::IN_FAILED_SQL_TRANSACTION) => {
+                AppError::new(first.kind, first.message.clone())
+            }
+            _ => map_err(e),
         };
         // Streamed so memory stays bounded by MAX_RESULT_ROWS: rows past the cap are
         // read and discarded (the protocol must be drained to keep the session in sync);

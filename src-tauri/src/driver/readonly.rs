@@ -1,50 +1,75 @@
 //! Metrics board widget queries (spec `2026-12-08-tablemax-metrics-boards-design.md`,
-//! decisions M4 and M7): the database-side read-only barrier, as functions on any
-//! `&dyn Session` (no trait or driver change).
+//! decisions M4 and M7): the read-only barrier below the manager's classifier, as
+//! functions on any `&dyn Session` (no trait change).
 //!
-//! [`run`] does not rely on anything done to the session before: it sends its settings
-//! around every query, so a session that was never prepared, or whose settings something
-//! changed since, is held to the same rules. When a setting is refused the query is not
-//! sent.
+//! [`run`] does not rely on its caller nor on anything done to the session before. For
+//! every query it:
 //!
-//! - PostgreSQL: `BEGIN READ ONLY`, then one `SELECT set_config(…, true)` that sets the
-//!   time limit (`statement_timeout`) and an idle limit (`idle_in_transaction_session_timeout`)
-//!   for this transaction only, then the query, then `ROLLBACK`. Nothing is set at session
-//!   level: behind a transaction-pooling proxy (PgBouncer, Supavisor) a session setting
-//!   would land on a pooled server connection and reach other clients. The `SELECT` also
-//!   takes the transaction's first snapshot, after which PostgreSQL refuses to switch it to
-//!   read-write (`SET TRANSACTION READ WRITE`, `set_config('transaction_read_only', …)`).
-//!   The idle limit ends a transaction whose `ROLLBACK` never comes (a dropped future).
-//! - MySQL / MariaDB: `SET SESSION max_execution_time` (MariaDB `max_statement_time`) and
-//!   `SET SESSION TRANSACTION READ ONLY`, then `START TRANSACTION READ ONLY`, the query and
-//!   `ROLLBACK`. `ROLLBACK` does not undo session variables, and a stored function can set
-//!   them, so they are sent again before every query. Read-only as the session default
-//!   matters because both servers commit implicitly before DDL, which ends the read-only
-//!   transaction before the statement runs.
-//! - SQLite: `PRAGMA query_only = ON` before every query (it stops data writes), and only
-//!   `SELECT`, `WITH` or `VALUES` statements: `query_only` does not stop every pragma
-//!   (`journal_mode = WAL` rewrites the file header; flag pragmas act while the statement
-//!   is compiled, even under `EXPLAIN`), nor `VACUUM INTO` or `ATTACH`, which create files.
-//!   Pragma values stay readable through their `pragma_<name>` table-valued functions,
-//!   which SQLite offers only without side effects. A second statement after a `SELECT`
-//!   is refused by rusqlite, which compiles it first: a flag pragma there can still flip a
-//!   connection flag (`query_only` included, turned back on by the next run), never write.
+//! 1. **checks the text before anything is sent**: one statement whose first word is a
+//!    read of its engine (PostgreSQL `SELECT`, `WITH`, `VALUES`, `TABLE`, `SHOW`,
+//!    `EXPLAIN`; MySQL / MariaDB the same and `DESCRIBE`, `DESC`; SQLite `SELECT`, `WITH`,
+//!    `VALUES`), under every reading of the text that `safety::classify` knows (its lexer,
+//!    reused: string syntaxes per server setting, PostgreSQL nested comments and dollar
+//!    quotes, MySQL executable comments read as code and as comments). Only `;` may
+//!    follow a `;`. On MySQL / MariaDB, executable comments and optimizer hints (`/*!`,
+//!    `/*M!`, `/*+`, anywhere in the text) and `INTO OUTFILE` / `INTO DUMPFILE` are
+//!    refused as well. This stops what a read-only transaction does not: MariaDB
+//!    `BEGIN NOT ATOMIC … END` and `IF … END IF` blocks and `CALL` (which can commit and
+//!    start a read-write transaction of their own), `DO`, `SET`, `FLUSH`, `HANDLER`,
+//!    `SET STATEMENT … FOR`, PostgreSQL `COPY … TO` (a file or a program), `CHECKPOINT`,
+//!    `PREPARE`, and SQLite pragmas, `VACUUM INTO` and `ATTACH`. It also keeps SQLite
+//!    from compiling a second statement: rusqlite compiles it before refusing it, and some
+//!    pragmas act while compiled (`locking_mode`, `hard_heap_limit`, `query_only`).
+//! 2. **takes the session's turn**: one sequence at a time per session (a lock keyed by
+//!    the session), so two calls never interleave their statements (on PostgreSQL the
+//!    driver pipelines concurrent calls, and a query could land after another call's
+//!    `ROLLBACK`, outside any transaction).
+//! 3. **sends its settings around the query**, and nothing else when one is refused:
+//!    - PostgreSQL: `BEGIN READ ONLY`, then one `SELECT set_config(…, true)` that sets the
+//!      time limit (`statement_timeout`) and an idle limit
+//!      (`idle_in_transaction_session_timeout`, at least [`IDLE_LIMIT_FLOOR`]) for this
+//!      transaction only, then the query, then `ROLLBACK`. Nothing is set at session
+//!      level: behind a transaction-pooling proxy (PgBouncer, Supavisor) a session
+//!      setting would reach other clients. The `SELECT` takes the transaction's first
+//!      snapshot, after which PostgreSQL refuses to make it read-write.
+//!    - MySQL / MariaDB: `SET SESSION max_execution_time` (MariaDB `max_statement_time`)
+//!      and `SET SESSION TRANSACTION READ ONLY`, then `START TRANSACTION READ ONLY`, the
+//!      query and `ROLLBACK`. `ROLLBACK` does not undo session variables and a stored
+//!      function can set them, so they are sent before every query.
+//!    - SQLite: `PRAGMA query_only = ON` (it stops data writes), then the query.
+//! 4. **always ends the transaction**: `ROLLBACK` after a success, an error, a cancel or a
+//!    failed `BEGIN`, sent once more if a late cancel interrupts it; if it still fails the
+//!    session is closed and the call returns `ConnectionLost`.
 //!
-//! `ROLLBACK` is sent after a success, an error or a cancel, and also after a failed
-//! `BEGIN`. A `ROLLBACK` that fails twice leaves the session in an unknown state: it is
-//! closed and the call returns `ConnectionLost`.
+//! Known limits (the manager classifies every widget query with `safety::classify` before
+//! it gets here, and its list of built-in functions with side effects,
+//! `safety/side_effects.rs`, covers most of them; it is not reused here on purpose: this
+//! layer stays a barrier that is tested on its own against the databases):
+//! - locks that outlive `ROLLBACK`: PostgreSQL session advisory locks
+//!   (`pg_advisory_lock`), MySQL / MariaDB `GET_LOCK`;
+//! - PostgreSQL functions that act outside the transaction and are allowed in a read-only
+//!   one: `pg_logical_emit_message(false, …)`, `pg_reload_conf()`, `pg_stat_reset()`,
+//!   `pg_terminate_backend()`…, and reading server files (`pg_read_file`, with the rights);
+//! - user-defined functions: their data writes fail in the read-only transaction, but on
+//!   MySQL / MariaDB they can change session variables (sent again before the next query);
+//! - a MySQL / MariaDB proxy that multiplexes connections could send the two `SET SESSION`
+//!   and the query to different servers (not verified);
+//! - a dropped [`run`] future leaves its transaction open: PostgreSQL ends the session at
+//!   the idle limit; MySQL / MariaDB keep it until the next query (whose
+//!   `START TRANSACTION` ends it) or the server's `wait_timeout`; SQLite opens none;
+//! - SQLite has no server-side time limit (the manager's backstop cancels), and a long
+//!   read in rollback-journal mode holds a lock that blocks other connections' writes.
 //!
-//! What this layer does not stop: statements that change server or session state without
-//! writing data (MySQL `SET GLOBAL`, `KILL`, advisory locks…) and a MySQL query that
-//! raises its own limit with an optimizer hint. The manager classifies every widget query
-//! before it gets here (`safety::classify`, which refuses `SET`) and bounds its time.
-//! Every text sent here is built from integers, never from the interface.
+//! Every text sent besides the query is built from integers, never from the interface.
 
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use super::{Dialect, Session, StatementOutcome};
-use crate::boards::{MAX_WIDGET_ROWS, WIDGET_TIMEOUT_SECS};
+use crate::boards::{MAX_WIDGET_ROWS, NOT_A_READ, WIDGET_TIMEOUT_SECS};
 use crate::error::{AppError, AppResult, ErrorKind};
+use crate::safety;
 
 /// Server-side time limit of a widget query (`boards::WIDGET_TIMEOUT_SECS`).
 pub const WIDGET_TIMEOUT: Duration = Duration::from_secs(WIDGET_TIMEOUT_SECS);
@@ -53,9 +78,9 @@ pub const WIDGET_TIMEOUT: Duration = Duration::from_secs(WIDGET_TIMEOUT_SECS);
 /// own statements must never trip it.
 pub const IDLE_LIMIT_FLOOR: Duration = Duration::from_secs(5);
 
-/// `run` on SQLite with anything but a `SELECT`, `WITH` or `VALUES` statement.
-pub const SQLITE_READS_ONLY: &str = "on SQLite a widget runs one SELECT, WITH or VALUES \
-     statement (read a pragma with its pragma_<name> table-valued function)";
+/// MySQL / MariaDB: a widget query holding an executable comment or an optimizer hint.
+pub const NO_EXECUTABLE_COMMENTS: &str =
+    "a widget query cannot hold executable comments or optimizer hints (/*! */, /*+ */)";
 
 /// An engine this module has no read-only rules for.
 pub const ENGINE_NOT_SUPPORTED: &str = "widget queries are not supported on this engine";
@@ -125,32 +150,120 @@ fn seconds(ms: u128) -> String {
     }
 }
 
+/// First words of a widget statement, per engine (see the module docs).
+fn first_keywords(dialect: Dialect) -> &'static [&'static str] {
+    match dialect {
+        Dialect::Postgres => &["SELECT", "WITH", "VALUES", "TABLE", "SHOW", "EXPLAIN"],
+        Dialect::MySql => &[
+            "SELECT", "WITH", "VALUES", "TABLE", "SHOW", "EXPLAIN", "DESCRIBE", "DESC",
+        ],
+        Dialect::Sqlite => &["SELECT", "WITH", "VALUES"],
+        Dialect::SqlServer => &[],
+    }
+}
+
+/// Words that make a read write a file on the server (MySQL `SELECT … INTO OUTFILE`).
+fn banned_words(dialect: Dialect) -> &'static [&'static str] {
+    match dialect {
+        Dialect::MySql => &["OUTFILE", "DUMPFILE"],
+        _ => &[],
+    }
+}
+
+/// Step 1 of [`run`]: `Invalid` when `sql` is not one read statement of its engine.
+fn check_statement(dialect: Dialect, sql: &str) -> AppResult<()> {
+    if dialect == Dialect::MySql
+        && ["/*!", "/*M!", "/*m!", "/*+"]
+            .iter()
+            .any(|code| sql.contains(code))
+    {
+        return Err(AppError::new(ErrorKind::Invalid, NO_EXECUTABLE_COMMENTS));
+    }
+    if safety::one_statement_starting_with(
+        dialect,
+        sql,
+        first_keywords(dialect),
+        banned_words(dialect),
+    ) {
+        Ok(())
+    } else {
+        Err(AppError::new(ErrorKind::Invalid, NOT_A_READ))
+    }
+}
+
+type TurnLock = Arc<tokio::sync::Mutex<()>>;
+
+/// One lock per live session, keyed by its address; an entry is dropped when its last
+/// user lets go.
+static TURNS: LazyLock<Mutex<HashMap<usize, TurnLock>>> = LazyLock::new(Default::default);
+
+fn turn_key(s: &dyn Session) -> usize {
+    std::ptr::from_ref(s).cast::<()>() as usize
+}
+
+/// The session's turn, held from the first statement of a sequence to its `ROLLBACK`.
+struct Turn {
+    key: usize,
+    lock: Option<TurnLock>,
+    guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl Turn {
+    async fn take(s: &dyn Session) -> Turn {
+        let key = turn_key(s);
+        let lock = TURNS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(key)
+            .or_default()
+            .clone();
+        let guard = lock.clone().lock_owned().await;
+        Turn {
+            key,
+            lock: Some(lock),
+            guard: Some(guard),
+        }
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        self.guard.take();
+        let mut turns = TURNS.lock().unwrap_or_else(|e| e.into_inner());
+        // Nobody else holds or waits for it: only the map's reference and ours are left.
+        if self.lock.take().is_some_and(|l| Arc::strong_count(&l) == 2) {
+            turns.remove(&self.key);
+        }
+    }
+}
+
 /// Checks, once, that the session accepts every setting `run` sends (all of it but the
 /// query), so a board session fails when it opens rather than at its first widget. `run`
 /// does not depend on it.
 pub async fn prepare(s: &dyn Session, timeout: Duration) -> AppResult<()> {
-    guarded(s, None, timeout).await.map(|_| ())
+    let plan = guard(s, timeout)?;
+    let _turn = Turn::take(s).await;
+    sequence(s, &plan, None).await.map(|_| ())
 }
 
 /// Runs one widget query under the read-only rules of its engine (see the module docs),
 /// with `timeout` as the server-side limit. The rows are cut at `MAX_WIDGET_ROWS`
 /// (`truncated`); a widget never reports `rows_affected`.
 pub async fn run(s: &dyn Session, sql: &str, timeout: Duration) -> AppResult<StatementOutcome> {
-    if s.dialect() == Dialect::Sqlite && !sqlite_statement_allowed(sql) {
-        return Err(AppError::new(ErrorKind::Invalid, SQLITE_READS_ONLY));
-    }
-    match guarded(s, Some(sql), timeout).await? {
+    let plan = guard(s, timeout)?;
+    check_statement(s.dialect(), sql)?;
+    let _turn = Turn::take(s).await;
+    match sequence(s, &plan, Some(sql)).await? {
         Some(out) => Ok(widget_outcome(out)),
         None => Err(AppError::new(ErrorKind::Query, "no outcome")),
     }
 }
 
-async fn guarded(
+async fn sequence(
     s: &dyn Session,
+    plan: &Guard,
     sql: Option<&str>,
-    timeout: Duration,
 ) -> AppResult<Option<StatementOutcome>> {
-    let plan = guard(s, timeout)?;
     for text in &plan.session {
         s.execute(text).await?;
     }
@@ -210,35 +323,6 @@ async fn rollback(s: &dyn Session) -> AppResult<()> {
     ))
 }
 
-/// SQLite: the first keyword after whitespace and comments is `SELECT`, `WITH` or
-/// `VALUES`. Anything unclear (an unterminated comment, no keyword) is refused. The driver
-/// runs one statement only (rusqlite refuses a second one), so the first keyword decides.
-fn sqlite_statement_allowed(sql: &str) -> bool {
-    matches!(
-        first_keyword(sql).as_deref(),
-        Some("SELECT" | "WITH" | "VALUES")
-    )
-}
-
-fn first_keyword(sql: &str) -> Option<String> {
-    let mut rest = sql;
-    loop {
-        rest = rest.trim_start();
-        if let Some(after) = rest.strip_prefix("--") {
-            rest = after.split_once('\n').map_or("", |(_, next)| next);
-        } else if let Some(after) = rest.strip_prefix("/*") {
-            rest = after.split_once("*/")?.1;
-        } else {
-            break;
-        }
-    }
-    let word: String = rest
-        .chars()
-        .take_while(|c| c.is_ascii_alphabetic())
-        .collect();
-    (!word.is_empty()).then(|| word.to_ascii_uppercase())
-}
-
 fn widget_outcome(mut out: StatementOutcome) -> StatementOutcome {
     if let Some(set) = out.result.as_mut()
         && set.rows.len() > MAX_WIDGET_ROWS
@@ -252,8 +336,6 @@ fn widget_outcome(mut out: StatementOutcome) -> StatementOutcome {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, Mutex};
-
     use async_trait::async_trait;
 
     use super::*;
@@ -269,7 +351,8 @@ mod tests {
     type Reply = Box<dyn Fn(&str) -> AppResult<StatementOutcome> + Send + Sync>;
 
     /// Records every text sent to `execute` (and `close` as `"<close>"`); answers through
-    /// `reply`, which sees each text in turn.
+    /// `reply`, which sees each text in turn. Every call yields first, as a real driver
+    /// does, so concurrent callers interleave unless something keeps them apart.
     struct Recorder {
         dialect: Dialect,
         version: &'static str,
@@ -401,6 +484,7 @@ mod tests {
             Err(stub())
         }
         async fn execute(&self, sql: &str) -> AppResult<StatementOutcome> {
+            tokio::task::yield_now().await;
             self.log.lock().unwrap().push(sql.to_string());
             (self.reply)(sql)
         }
@@ -544,6 +628,36 @@ mod tests {
         }
     }
 
+    /// Two calls on one session never interleave their statements: on PostgreSQL the
+    /// second call's query could otherwise land after the first call's `ROLLBACK`.
+    #[tokio::test]
+    async fn concurrent_runs_do_not_interleave() {
+        for engine in [PG, MYSQL, MARIADB, SQLITE] {
+            let s = Recorder::new(engine.0, engine.1);
+            let (a, b) = tokio::join!(
+                run(&s, "SELECT 1", WIDGET_TIMEOUT),
+                run(&s, "SELECT 2", WIDGET_TIMEOUT),
+            );
+            a.unwrap();
+            b.unwrap();
+            let log = s.log();
+            let one = full_run(engine, "SELECT 1");
+            let two = full_run(engine, "SELECT 2");
+            let in_order = [one.clone(), two.clone()].concat();
+            let reversed = [two, one].concat();
+            assert!(log == in_order || log == reversed, "{}: {log:?}", engine.1);
+        }
+    }
+
+    /// The lock of a session is forgotten once nobody holds it.
+    #[tokio::test]
+    async fn turns_are_forgotten_after_use() {
+        let s = Recorder::new(SQLITE.0, SQLITE.1);
+        run(&s, "SELECT 1", WIDGET_TIMEOUT).await.unwrap();
+        let key = turn_key(&s);
+        assert!(!TURNS.lock().unwrap().contains_key(&key));
+    }
+
     /// A session that was never prepared gets the same rules: `run` needs nothing else.
     #[tokio::test]
     async fn run_does_not_need_prepare() {
@@ -612,50 +726,189 @@ mod tests {
         assert_eq!(out.rows_affected, None);
     }
 
-    /// SQLite: only SELECT, WITH and VALUES reach the database, nothing at all otherwise.
-    #[tokio::test]
-    async fn sqlite_runs_only_select_with_and_values() {
-        for sql in [
-            "PRAGMA query_only = OFF",
-            "pragma journal_mode = WAL",
-            "PRAGMA wal_checkpoint",
-            "PRAGMA table_info(t)",
-            "  /* note */ -- line\n PRAGMA query_only = 0",
-            "EXPLAIN PRAGMA query_only = 0",
-            "EXPLAIN SELECT 1",
-            "VACUUM INTO '/tmp/copy.db'",
-            "ATTACH DATABASE '/tmp/other.db' AS o",
-            "INSERT INTO t VALUES (1)",
-            "/* unterminated SELECT 1",
-            "-- only a comment",
+    /// What reaches no engine at all: refused before the lock, the settings or the query.
+    fn refused_everywhere() -> Vec<&'static str> {
+        vec![
             "",
+            "-- only a comment",
+            "/* unterminated SELECT 1",
             "(SELECT 1)",
-        ] {
-            let s = Recorder::new(SQLITE.0, SQLITE.1);
-            let e = run(&s, sql, WIDGET_TIMEOUT).await.unwrap_err();
-            assert_eq!(e.kind, ErrorKind::Invalid, "{sql}");
-            assert_eq!(e.message, SQLITE_READS_ONLY);
-            assert!(s.log().is_empty(), "{sql}: {:?}", s.log());
-        }
-        for sql in [
-            "SELECT 1",
-            "select * from pragma_page_count",
-            "WITH a AS (SELECT 1) SELECT * FROM a",
-            "VALUES (1), (2)",
-            "-- totals\n/* by day */ SELECT 1",
-        ] {
-            let s = Recorder::new(SQLITE.0, SQLITE.1);
-            run(&s, sql, WIDGET_TIMEOUT).await.unwrap();
-            assert_eq!(s.log(), ["PRAGMA query_only = ON", sql]);
-        }
+            "SELECTX 1",
+            "INSERT INTO t VALUES (1)",
+            "UPDATE t SET a = 1",
+            "DELETE FROM t",
+            "CREATE TABLE x (a int)",
+            "DROP TABLE t",
+            "CALL p()",
+            "SET x = 1",
+            "BEGIN",
+            "COMMIT",
+            "SELECT 1; SELECT 2",
+            "SELECT 1; DELETE FROM t",
+            "SELECT 1 /* ; */ ; -- x\n DELETE FROM t",
+            "SELECT 1\0",
+        ]
     }
 
-    /// Other engines keep their own statement rules (the classifier, the transaction).
     #[tokio::test]
-    async fn statement_kinds_are_not_filtered_on_other_engines() {
-        let s = Recorder::new(MYSQL.0, MYSQL.1);
-        run(&s, "SHOW GLOBAL STATUS", WIDGET_TIMEOUT).await.unwrap();
-        assert!(s.log().iter().any(|t| t == "SHOW GLOBAL STATUS"));
+    async fn statements_are_checked_before_anything_is_sent() {
+        let refused: [((Dialect, &str), Vec<&str>); 4] = [
+            (
+                PG,
+                vec![
+                    "COPY (SELECT 1) TO '/tmp/f'",
+                    "COPY t TO PROGRAM 'cat > /tmp/f'",
+                    "CHECKPOINT",
+                    "PREPARE q AS SELECT 1",
+                    "PREPARE TRANSACTION 'x'",
+                    "DO $$ BEGIN END $$",
+                    "SET TRANSACTION READ WRITE",
+                    "LISTEN x",
+                    "VACUUM",
+                    "LOCK TABLE t",
+                    "/* /* */ SELECT 1 */ CALL p()",
+                    "SELECT $$;$$; CALL p()",
+                ],
+            ),
+            (
+                MYSQL,
+                vec![
+                    "DO SLEEP(3)",
+                    "FLUSH LOGS",
+                    "SET GLOBAL max_connections = 151",
+                    "HANDLER t OPEN",
+                    "SET autocommit = 0",
+                    "START TRANSACTION READ WRITE",
+                    "LOCK TABLES t READ",
+                    "KILL 1",
+                    "SELECT 1 INTO OUTFILE '/tmp/x'",
+                    "SELECT 1 INTO DUMPFILE '/tmp/x'",
+                    "SELECT 1 FROM t INTO/**/OUTFILE '/tmp/x'",
+                    "# c\nCALL p()",
+                    "-- c\nCALL p()",
+                    "--CALL p()\nSELECT 1",
+                    "SELECT 'a\\'; DO 1; -- '",
+                    "SELECT \"a\\\"; DO 1; -- \"",
+                ],
+            ),
+            (
+                MARIADB,
+                vec![
+                    "BEGIN NOT ATOMIC START TRANSACTION READ WRITE; \
+                     INSERT INTO t VALUES (61, 'x'); COMMIT; END",
+                    "IF 1 THEN INSERT INTO t VALUES (62, 'x'); END IF",
+                    "SET STATEMENT max_statement_time = 0 FOR SELECT SLEEP(3)",
+                    "ANALYZE SELECT 1",
+                    "# \r SELECT 1 /* \n INSERT INTO t VALUES (72, 1) # */",
+                ],
+            ),
+            (
+                SQLITE,
+                vec![
+                    "PRAGMA query_only = OFF",
+                    "pragma journal_mode = WAL",
+                    "PRAGMA wal_checkpoint",
+                    "PRAGMA table_info(t)",
+                    "  /* note */ -- line\n PRAGMA query_only = 0",
+                    "EXPLAIN PRAGMA query_only = 0",
+                    "EXPLAIN SELECT 1",
+                    "VACUUM INTO '/tmp/copy.db'",
+                    "ATTACH DATABASE '/tmp/other.db' AS o",
+                    "SELECT 1; PRAGMA locking_mode = EXCLUSIVE",
+                    "SELECT 1; PRAGMA hard_heap_limit = 50000",
+                    "SELECT [a;b]; PRAGMA query_only = 0",
+                    "SELECT 'a\\'; PRAGMA query_only = 0; --'",
+                    "\u{feff}PRAGMA query_only = 0",
+                ],
+            ),
+        ];
+        for (engine, own) in refused {
+            for sql in refused_everywhere().into_iter().chain(own) {
+                let s = Recorder::new(engine.0, engine.1);
+                let e = run(&s, sql, WIDGET_TIMEOUT).await.unwrap_err();
+                assert_eq!(e.kind, ErrorKind::Invalid, "{}: {sql:?}", engine.1);
+                assert_eq!(e.message, NOT_A_READ, "{}: {sql:?}", engine.1);
+                assert!(s.log().is_empty(), "{}: {sql:?}: {:?}", engine.1, s.log());
+            }
+        }
+        // MySQL / MariaDB executable comments and optimizer hints: not even read.
+        for sql in [
+            "/*!50000 CALL p() */ SELECT 1",
+            "SELECT 1 /*!99999 /* */ # */; START TRANSACTION READ WRITE; \
+             INSERT INTO t VALUES (70, 'x'); COMMIT",
+            "SELECT 1 /*!99999 ' */ /*! ' */ ' */ ; INSERT INTO t VALUES (71, 1) -- '",
+            "/*M!100000 DO 1 */ SELECT 1",
+            "SELECT /*+ MAX_EXECUTION_TIME(0) */ 1",
+            "SELECT /*+ SET_VAR(max_execution_time = 0) */ 1",
+        ] {
+            for engine in [MYSQL, MARIADB] {
+                let s = Recorder::new(engine.0, engine.1);
+                let e = run(&s, sql, WIDGET_TIMEOUT).await.unwrap_err();
+                assert_eq!(e.message, NO_EXECUTABLE_COMMENTS, "{sql}");
+                assert!(s.log().is_empty());
+            }
+        }
+        let accepted: [((Dialect, &str), Vec<&str>); 3] = [
+            (
+                PG,
+                vec![
+                    "SELECT 1",
+                    "with a as (select 1) select * from a",
+                    "VALUES (1)",
+                    "TABLE t",
+                    "SHOW statement_timeout",
+                    "EXPLAIN SELECT 1",
+                    "/* a /* nested */ comment */ SELECT 1",
+                    "-- c\r\nSELECT 1",
+                    "SELECT $$;$$, ';', E'\\';'",
+                    // Writes the database itself refuses (read-only transaction).
+                    "WITH x AS (DELETE FROM t RETURNING *) SELECT * FROM x",
+                    "EXPLAIN ANALYZE DELETE FROM t",
+                ],
+            ),
+            (
+                MYSQL,
+                vec![
+                    "SELECT 1",
+                    "SHOW GLOBAL STATUS LIKE 'Threads%'",
+                    "EXPLAIN SELECT 1",
+                    "DESCRIBE t",
+                    "DESC t",
+                    "TABLE t",
+                    "VALUES ROW(1)",
+                    "WITH a AS (SELECT 1) SELECT * FROM a",
+                    "# note\nSELECT 1",
+                    "-- note\nSELECT 1",
+                    "SELECT ';' AS sep, 'it''s', `c;d`",
+                    "SELECT 1;",
+                    "SELECT 1 -- ; DO 1",
+                    "SELECT 'outfile' AS word",
+                ],
+            ),
+            (
+                SQLITE,
+                vec![
+                    "SELECT 1",
+                    "select * from pragma_page_count",
+                    "WITH a AS (SELECT 1) SELECT * FROM a",
+                    "VALUES (1), (2)",
+                    "-- totals\n/* by day */ SELECT 1",
+                    "SELECT 1;",
+                    "SELECT 1; -- end",
+                    "SELECT ';', [a;b], \"c;d\", `e;f`",
+                    "\u{feff}SELECT 1",
+                ],
+            ),
+        ];
+        for (engine, list) in accepted {
+            for sql in list {
+                let s = Recorder::new(engine.0, engine.1);
+                run(&s, sql, WIDGET_TIMEOUT)
+                    .await
+                    .unwrap_or_else(|e| panic!("{}: {sql:?}: {}", engine.1, e.message));
+                assert!(s.log().iter().any(|t| t == sql), "{}: {sql:?}", engine.1);
+            }
+        }
     }
 
     #[tokio::test]
