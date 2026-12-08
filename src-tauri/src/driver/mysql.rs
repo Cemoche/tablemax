@@ -2656,8 +2656,9 @@ mod stream {
     use mysql_async::{Column, Conn, Error as MyError, Row, Value};
 
     use super::{
-        BINARY_CHARSET, MySession, SQL_VAR, STMT_NAME, absorb_reread, cell_from_value, from_rows,
-        json_columns_in, map_err, read_session_modes, refusal, type_name,
+        BINARY_CHARSET, JSON_CHECKS_SQL, MySession, SQL_VAR, STMT_NAME, absorb_reread,
+        cell_from_value, from_rows, json_columns_in, map_err, read_session_modes, refusal,
+        type_name,
     };
     use crate::driver::query::{SqlParam, Statement};
     use crate::driver::{
@@ -2709,11 +2710,7 @@ mod stream {
             if !json_cache.contains_key(&key) {
                 // Best-effort: a failed lookup must not turn a good SELECT into an error.
                 let lookup: Result<Vec<Row>, MyError> = conn
-                    .exec(
-                        "SELECT CAST(CHECK_CLAUSE AS CHAR) FROM information_schema.CHECK_CONSTRAINTS \
-                         WHERE CONSTRAINT_SCHEMA = ? AND TABLE_NAME = ?",
-                        (key.0.clone(), key.1.clone()),
-                    )
+                    .exec(JSON_CHECKS_SQL, (key.0.clone(), key.1.clone()))
                     .await;
                 match lookup {
                     Ok(rows) => {
@@ -2855,9 +2852,10 @@ mod stream {
             }
             if !link_lost {
                 let reread = read_session_modes(conn).await;
+                // As `run_bound`: a link lost now only ends the session (the next call
+                // reports it); the stream's own outcome stands.
                 if let Err(err) = absorb_reread(inner, reread) {
                     self.note_loss(&err);
-                    return Err(err);
                 }
             }
             match res {

@@ -1336,11 +1336,13 @@ mod stream {
     use std::pin::Pin;
 
     use futures_util::{Stream, StreamExt};
-    use tokio_postgres::SimpleQueryMessage;
     use tokio_postgres::error::SqlState;
     use tokio_postgres::types::Type;
+    use tokio_postgres::{Client, SimpleQueryMessage};
 
-    use super::{PgSession, bound, cell_from_text, column_metas, map_err, text_wrapper};
+    use super::{
+        PgSession, bound, cell_from_text, column_metas, decode_bytea_escape, map_err, text_wrapper,
+    };
     use crate::driver::query::Statement;
     use crate::driver::{
         Dialect, RowBatch, RowBuffer, RowSender, SessionBase, not_a_read, refuse_unless_read,
@@ -1350,16 +1352,19 @@ mod stream {
     use crate::value::{CellValue, bytes_whole, decode_hex};
 
     /// A value for a file: as [`cell_from_text`] with text and JSON whole, and every byte
-    /// of a `bytea`. A `bytea` that does not decode is refused: a file never gets its
-    /// text in place of the bytes.
+    /// of a `bytea`, in either output format (hex, or `escape` when the session's
+    /// `bytea_output` was changed). A `bytea` that does not decode is refused: a file never
+    /// gets its text in place of the bytes.
     fn whole_cell(ty: &Type, s: &str) -> AppResult<CellValue> {
         if *ty != Type::BYTEA {
             return Ok(cell_from_text(Some(ty), s, true));
         }
-        s.strip_prefix("\\x")
-            .and_then(decode_hex)
-            .map(|b| bytes_whole(&b))
-            .ok_or_else(|| AppError::new(ErrorKind::Query, "a bytea value could not be decoded"))
+        match s.strip_prefix("\\x") {
+            Some(hex) => decode_hex(hex),
+            None => decode_bytea_escape(s),
+        }
+        .map(|b| bytes_whole(&b))
+        .ok_or_else(|| AppError::new(ErrorKind::Query, "a bytea value could not be decoded"))
     }
 
     /// One row for a file, column `i`'s text from `get(i)` (`None` = NULL).
@@ -1392,8 +1397,9 @@ mod stream {
         ) -> AppResult<u64> {
             refuse_unless_read(Dialect::Postgres, &stmt.sql)?;
             let _gate = self.gate.write().await;
-            self.check()?;
-            let prepared = match self.client.prepare(&stmt.sql).await {
+            // Held until the stream ends: a `close` meanwhile cancels the query first.
+            let client = self.client()?;
+            let prepared = match client.prepare(&stmt.sql).await {
                 Ok(p) => p,
                 Err(e) if multiple_commands(&e) => {
                     return Err(AppError::new(
@@ -1421,20 +1427,20 @@ mod stream {
                 .await
                 .map_err(|_| stream_cancelled())?;
             if stmt.params.is_empty() {
-                self.stream_simple(&stmt.sql, &types, out).await
+                self.stream_simple(&client, &stmt.sql, &types, out).await
             } else {
-                self.stream_bound(stmt, &types, out).await
+                self.stream_bound(&client, stmt, &types, out).await
             }
         }
 
         async fn stream_simple(
             &self,
+            client: &Client,
             sql: &str,
             types: &[Type],
             out: &RowSender,
         ) -> AppResult<u64> {
-            let stream = self
-                .client
+            let stream = client
                 .simple_query_raw(sql)
                 .await
                 .map_err(|e| self.map_live_err(e))?;
@@ -1459,12 +1465,12 @@ mod stream {
 
         async fn stream_bound(
             &self,
+            client: &Client,
             stmt: &Statement,
             types: &[Type],
             out: &RowSender,
         ) -> AppResult<u64> {
-            let stream = self
-                .client
+            let stream = client
                 .query_raw(text_wrapper(&stmt.sql, types.len()).as_str(), bound(stmt))
                 .await
                 .map_err(|e| self.map_live_err(e))?;

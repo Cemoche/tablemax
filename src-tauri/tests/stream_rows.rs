@@ -603,6 +603,42 @@ async fn values_are_whole() {
     }
 }
 
+/// PostgreSQL: a session whose `bytea_output` was set to `escape` (by the user, or a
+/// database or role default after `RESET ALL`) still streams every byte, on both paths.
+#[tokio::test]
+async fn escape_bytea_streams_whole_bytes() {
+    // Every byte value, `\` (0x5c) and NUL included, then some more.
+    let bytes: Vec<u8> = (0..=255u8).cycle().take(1000).collect();
+    let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    for url in pg_urls() {
+        let fx = pg_fixture(&url).await;
+        let blobs = fx.q("blobs");
+        fx.run(&format!("CREATE TABLE {blobs} (b bytea)")).await;
+        fx.run(&format!(
+            "INSERT INTO {blobs} VALUES (decode('{hex}', 'hex'))"
+        ))
+        .await;
+        fx.run("SET bytea_output = 'escape'").await;
+        let want = vec![vec![CellValue::Bytes {
+            len: 1000,
+            hex_preview: hex.clone(),
+        }]];
+        for stmt in [
+            plain(format!("SELECT b FROM {blobs}")),
+            Statement {
+                sql: format!("SELECT b FROM {blobs} WHERE length(b) > CAST($1::text AS integer)"),
+                params: vec![SqlParam::Text("0".into())],
+            },
+        ] {
+            let what = stmt.sql.clone();
+            let (task, rx) = spawn_stream(&fx.s, stmt, STREAM_QUEUE);
+            let (_, rows) = collect(fx.kind, rx).await;
+            assert_eq!(task.await.unwrap().unwrap(), 1, "{what}");
+            assert_eq!(rows, want, "{what}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn stream_with_params() {
     for fx in all_fixtures().await {
