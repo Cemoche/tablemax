@@ -91,13 +91,7 @@ pub fn classify(dialect: Dialect, sql: &str) -> StatementClass {
         return StatementClass::Write;
     }
     let chars: Vec<char> = sql.chars().collect();
-    // Each executable comment a reading can meet doubles the readings (none: one).
-    let exec_comments = if dialect == Dialect::MySql {
-        sql.matches("/*!").count() + sql.matches("/*M!").count()
-    } else {
-        0
-    };
-    let exec_readings = 1 << exec_comments.min(MAX_EXEC_COMMENTS as usize);
+    let exec_readings = exec_readings(dialect, sql);
     for &lexing in readings {
         for exec_code in 0..exec_readings {
             match tokens(
@@ -118,6 +112,51 @@ pub fn classify(dialect: Dialect, sql: &str) -> StatementClass {
 /// Executable comments a MySQL statement may hold and still be read every way (each one
 /// as code or as a comment: 2^n readings); with more it is a `Write`.
 const MAX_EXEC_COMMENTS: u32 = 4;
+
+/// How many ways the MySQL executable comments of `sql` are read: each one a reading can
+/// meet doubles them (none, or another dialect: one). Reading `n` of them has bit `i` of
+/// [`Lexing::exec_code`] set when the `i`th comment is code.
+fn exec_readings(dialect: Dialect, sql: &str) -> u32 {
+    let exec_comments = if dialect == Dialect::MySql {
+        sql.matches("/*!").count() + sql.matches("/*M!").count()
+    } else {
+        0
+    };
+    1 << exec_comments.min(MAX_EXEC_COMMENTS as usize)
+}
+
+/// True when `sql` has a `*` other than the one of `count(*)` (`t.*`, `DISTINCT *`,
+/// `SELECT*FROM`, in a subquery…) under any reading [`classify`] knows, or cannot be read
+/// to its end. A `*` in a string literal, a quoted identifier or a comment does not count
+/// and none of them can hide one; a MySQL executable comment is code. For statements that
+/// must name every column they read (`driver::accounts`). Fails closed: a dialect with no
+/// reading (SQL Server for now) always has one.
+#[cfg(test)]
+pub(crate) fn star_outside_count(dialect: Dialect, sql: &str) -> bool {
+    let chars: Vec<char> = sql.chars().collect();
+    let readings = lexings(dialect);
+    // Every reading of the executable comments too: one of them is the code reading.
+    let exec_readings = exec_readings(dialect, sql);
+    let star = |lexing: Lexing| match tokens(&chars, lexing) {
+        None => true,
+        Some(toks) => toks.iter().enumerate().any(|(k, t)| {
+            let count = k >= 2
+                && toks[k - 1] == Tok::Open
+                && toks[k - 2] == Tok::Word("COUNT".into())
+                && toks.get(k + 1) == Some(&Tok::Close);
+            *t == Tok::Punct('*') && !count
+        }),
+    };
+    readings.is_empty()
+        || readings.iter().any(|&lexing| {
+            (0..exec_readings).any(|exec_code| {
+                star(Lexing {
+                    exec_code,
+                    ..lexing
+                })
+            })
+        })
+}
 
 /// Whether `text` is one SQL expression that cannot reach past the place it is written
 /// into (a column type or default inside a DDL statement: `ddl::fragment`), under every

@@ -139,6 +139,7 @@ pub fn run() {
             commands::table_page,
             commands::table_count,
             commands::filters_preview_sql,
+            commands::documents_filter_with,
             commands::table_info,
             commands::table_ddl,
             commands::changes_preview,

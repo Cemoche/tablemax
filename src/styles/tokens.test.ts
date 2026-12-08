@@ -277,6 +277,24 @@ test("driver tiles: each engine's monogram reads 4.5:1 on its tile, the same in 
   }
 });
 
+test("the SQL Server tile: its monogram reads 4.5:1 on a colour no other engine has, the same in both themes (#327)", () => {
+  const light = values(LIGHT);
+  expect(light["--driver-ms"]).toMatch(/^#[0-9A-F]{6}$/i);
+  expect(light["--driver-ms-text"]).toMatch(/^#[0-9A-F]{6}$/i);
+  expect(contrastRatio(light["--driver-ms-text"], light["--driver-ms"])).toBeGreaterThanOrEqual(4.5);
+  const tiles = Object.keys(light).filter((k) => /^--driver-[a-z]+$/.test(k) && k !== "--driver-ms");
+  expect(tiles.length).toBeGreaterThanOrEqual(5);
+  for (const t of tiles) expect(light[t].toLowerCase(), t).not.toBe(light["--driver-ms"].toLowerCase());
+  for (const selector of [DARK_MEDIA, DARK_FORCED]) {
+    expect(values(selector)["--driver-ms"], selector).toBeUndefined();
+    expect(values(selector)["--driver-ms-text"], selector).toBeUndefined();
+  }
+  // Exposed to Tailwind as bg-driver-ms / text-driver-ms-text.
+  const index = readFileSync("src/index.css", "utf8");
+  expect(index).toContain("--color-driver-ms: var(--driver-ms);");
+  expect(index).toContain("--color-driver-ms-text: var(--driver-ms-text);");
+});
+
 test("connection colour dots (list, form swatches) stand out from the content (3:1) in both themes (#88)", () => {
   for (const selector of [LIGHT, DARK_MEDIA, DARK_FORCED]) {
     const v = values(selector);
