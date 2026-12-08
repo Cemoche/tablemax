@@ -1121,6 +1121,62 @@ describe("row details of the results (#115)", () => {
   });
 });
 
+describe("schema changes refresh the sidebar (#40)", () => {
+  const finished = (index: number) =>
+    emit({ event: "statementFinished", data: { index, outcome: { result: null, rowsAffected: 0, elapsedMs: 1 } } });
+
+  test("a batch with a successful CREATE reloads the sidebar and rebuilds the catalog, once at its end", async () => {
+    useChrome.setState({ reloads: {} });
+    await setup("create function f() returns int as $$ select 1 $$ language sql; select 1");
+    await runAll();
+    await waitFor(() => expect(ipc.sqlExecute).toHaveBeenCalled());
+    act(() => finished(0));
+    expect(useChrome.getState().reloads.w1).toBeUndefined();
+    act(() => {
+      emit({ event: "statementFinished", data: { index: 1, outcome: { result: rs(1), rowsAffected: null, elapsedMs: 1 } } });
+      emit({ event: "batchFinished", data: { cancelled: false } });
+      resolveExec();
+    });
+    expect(useChrome.getState().reloads.w1).toBe(1);
+    expect(ipc.catalogGet).toHaveBeenLastCalledWith("w1", "public", true);
+  });
+
+  test("also when the tab is no longer shown when the batch ends", async () => {
+    useChrome.setState({ reloads: {} });
+    const { unmount } = await setup("drop table t");
+    await runAll();
+    await waitFor(() => expect(ipc.sqlExecute).toHaveBeenCalled());
+    unmount();
+    act(() => {
+      finished(0);
+      emit({ event: "batchFinished", data: { cancelled: false } });
+      resolveExec();
+    });
+    expect(useChrome.getState().reloads.w1).toBe(1);
+  });
+
+  test("a failed CREATE or a batch of queries does not", async () => {
+    useChrome.setState({ reloads: {} });
+    await setup("create table t (id int); select 1");
+    await runAll();
+    await waitFor(() => expect(ipc.sqlExecute).toHaveBeenCalled());
+    act(() => {
+      emit({ event: "statementFailed", data: { index: 0, error: { kind: "query", message: "exists" } } });
+      emit({ event: "batchFinished", data: { cancelled: false } });
+      resolveExec();
+    });
+    expect(useChrome.getState().reloads.w1).toBeUndefined();
+    await runAll();
+    await waitFor(() => expect(ipc.sqlExecute).toHaveBeenCalledTimes(2));
+    act(() => {
+      emit({ event: "statementFinished", data: { index: 1, outcome: { result: rs(1), rowsAffected: null, elapsedMs: 1 } } });
+      emit({ event: "batchFinished", data: { cancelled: false } });
+      resolveExec();
+    });
+    expect(useChrome.getState().reloads.w1).toBeUndefined();
+  });
+});
+
 test("a tab the user just opened takes the focus even when another element holds it (#39)", async () => {
   editorMode.real = true;
   const opener = document.createElement("button");
