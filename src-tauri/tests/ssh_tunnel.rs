@@ -1013,9 +1013,9 @@ async fn relay_through_the_tunnel_serves_one_connection() {
 /// then connects as usual.
 #[tokio::test]
 async fn another_program_that_comes_first_gets_nothing_and_the_driver_connects() {
-    let (_dir, tunnel) = mysql8_tunnel().await;
     for round in 0..4 {
-        let before = tunnel.traffic().totals();
+        // A tunnel of its own each round: what it counted is this round's alone.
+        let (_dir, tunnel) = mysql8_tunnel().await;
         let hop = OneShot::open(&route_via(&tunnel)).await.unwrap();
         let addr = hop.local_addr();
         // A MySQL server greets first: a forwarded connection would receive bytes.
@@ -1026,16 +1026,16 @@ async fn another_program_that_comes_first_gets_nothing_and_the_driver_connects()
         tokio::time::sleep(Duration::from_millis(500)).await;
         assert_eq!(
             tunnel.traffic().totals(),
-            before,
+            Totals::default(),
             "round {round}: nothing crossed the tunnel for it"
         );
         assert!(hop.take_failure().is_none());
 
         mysql_driver_through(addr).await;
-        assert!(tunnel.traffic().totals().read > before.read);
+        assert!(tunnel.traffic().totals().read > 0);
         assert!(hop.take_failure().is_none(), "round {round}");
+        tunnel.close().await;
     }
-    tunnel.close().await;
 }
 
 /// The same race with nothing arranged: another program connects to the relay's port in
