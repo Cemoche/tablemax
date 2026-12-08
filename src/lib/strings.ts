@@ -974,6 +974,7 @@ export const strings = {
     "pane.split": "Split pane",
     "pane.focusNext": "Next pane",
     "pane.focusPrevious": "Previous pane",
+    "processes.open": "Show the process list",
   },
   session: {
     disconnected: "Disconnected",
@@ -1036,6 +1037,7 @@ export const strings = {
       discardChanges: "Discard changes",
       previewChanges: "Preview SQL",
       reloadTab: "Reload tab",
+      processList: "Process List",
     },
   },
   // Plan 4 Task 8: query history panel (right side of the SQL tab).

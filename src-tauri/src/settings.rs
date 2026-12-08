@@ -142,6 +142,7 @@ pub const KEYMAP_ACTION_IDS: &[&str] = &[
     "pane.split",
     "pane.focusNext",
     "pane.focusPrevious",
+    "processes.open",
 ];
 /// At most this many keymap entries are kept (defensive: one per known id fits well below).
 pub const KEYMAP_MAX_ENTRIES: usize = 96;

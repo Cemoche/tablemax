@@ -346,6 +346,7 @@ differences are in the last column.
 | | `Ctrl+Shift+H` | Show the query history | |
 | | `Ctrl+R` | Reload the sidebar and the table data | |
 | | `Ctrl+Shift+R` | Connect the disconnected connection shown | |
+| | `Ctrl+.` | Process list of the connection's server (where available) | |
 | | `Ctrl+=` (`Ctrl+Shift+=`, `Ctrl+Num +`) / `Ctrl+-` (`Ctrl+Num −`) | Larger / smaller data and editor fonts | |
 | Workspace | `Ctrl+Shift+D` | Split the workspace into two panes, or close the split | |
 | | `F6` | Next pane | |
