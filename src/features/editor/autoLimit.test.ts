@@ -111,6 +111,12 @@ describe("applyAutoLimit leaves other statements unchanged", () => {
     same("select * into outfile '/tmp/x' from t", "mySql");
   });
 
+  test("SQL Server: never a LIMIT (T-SQL has none)", () => {
+    same("select * from t", "sqlServer");
+    same("select a from [dbo].[t] where a = 1;", "sqlServer");
+    same("with c as (select 1 as a) select a from c", "sqlServer");
+  });
+
   test("anything the scanner cannot vouch for", () => {
     same("select (1 from t");
     same("select 1; select 2");
