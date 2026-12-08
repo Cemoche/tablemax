@@ -221,6 +221,16 @@ test("an applied filter row's tint keeps its text readable in both themes (rulin
   expect(contrastRatio(values(LIGHT)["--text-2"], values(LIGHT)["--filter-applied"])).toBeLessThan(4.5);
 });
 
+test("an applied filter row's mark reads 3:1 on the tint and the bar: the cue is not the tint's colour alone (#155)", () => {
+  for (const selector of [LIGHT, DARK_MEDIA, DARK_FORCED]) {
+    const v = { ...values(LIGHT), ...values(selector) };
+    expect(contrastRatio(v["--accent-control"], v["--filter-applied"]), `${selector} mark on tint`).toBeGreaterThanOrEqual(3);
+    expect(contrastRatio(v["--accent-control"], v["--side"]), `${selector} mark on bar`).toBeGreaterThanOrEqual(3);
+  }
+  // The tint alone does not reach 3:1 against the bar.
+  expect(contrastRatio(values(LIGHT)["--filter-applied"], values(LIGHT)["--side"])).toBeLessThan(3);
+});
+
 test("driver tiles: each engine's monogram reads 4.5:1 on its tile, the same in both themes (#88)", () => {
   const light = values(LIGHT);
   const tiles = ["pg", "my", "ma", "sl", "other"];
