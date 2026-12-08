@@ -32,8 +32,12 @@ import type {
   WorkspaceInfo,
   HistoryEntry,
   SavedQuery,
+  KillAction,
+  KillOutcome,
+  ProcessList,
 } from "./types";
 import type { ResizeDirection } from "./types";
+import type { AlterOp, StructureOutcome, StructurePreview, TableAction } from "./types";
 
 export const connectionsList = () => invoke<ConnectionConfig[]>("connections_list");
 
@@ -162,6 +166,45 @@ export const changesApply = (
 /** Cancels the workspace's commit in flight (no-op when none): it rejects with cancelled. */
 export const changesCancel = (workspaceId: string) =>
   invoke<void>("changes_cancel", { workspaceId });
+
+// ---- Structure editing (commands of plan 2026-12-08: structure_* in Task 7, table_action_*
+// in Task 11). Only called when the workspace's capabilities have `structureEditing`.
+
+/**
+ * The exact SQL a structure commit of `ops` would run, planned on the structure read from
+ * the database now; never executed. Rejects with invalid "change <i>: <reason>" (index in
+ * `ops`), or invalid for the whole list ("nothing to change", a view).
+ */
+export const structurePreview = (workspaceId: string, object: ObjectRef, ops: AlterOp[]) =>
+  invoke<StructurePreview>("structure_preview", { workspaceId, object, ops });
+
+/**
+ * Plans `ops` again on the structure read now and runs them on the browse connection (all
+ * or nothing on PostgreSQL and SQLite; one statement on MySQL / MariaDB). Rejects like
+ * `structurePreview`, with confirmationRequired on a protected connection when not
+ * `confirmed` (before anything is read), cancelled (`changesCancel`), or connectionLost
+ * (outcome unknown).
+ */
+export const structureApply = (
+  workspaceId: string,
+  object: ObjectRef,
+  ops: AlterOp[],
+  confirmed = false,
+) => invoke<StructureOutcome>("structure_apply", { workspaceId, object, ops, confirmed });
+
+/** The exact SQL that truncating or dropping the table would run; never executed. */
+export const tableActionPreview = (workspaceId: string, object: ObjectRef, action: TableAction) =>
+  invoke<StructurePreview>("table_action_preview", { workspaceId, object, action });
+
+/** Truncates or drops the table; rejects like `structureApply`. */
+export const tableActionApply = (
+  workspaceId: string,
+  object: ObjectRef,
+  action: TableAction,
+  confirmed = false,
+) => invoke<StructureOutcome>("table_action_apply", { workspaceId, object, action, confirmed });
+
+// ---- end of structure editing
 
 /** The whole value of a cell (text/JSON never cut); notFound when the row is gone. */
 export const cellValue = (workspaceId: string, object: ObjectRef, key: RowKey, column: string) =>
@@ -307,6 +350,15 @@ export const workspaceSwitchDatabase = (workspaceId: string, database: string) =
 /** Really closes the main window once the session was flushed (Rust held the close back). */
 export const windowCloseConfirmed = () => invoke<void>("window_close_confirmed");
 
+/**
+ * Holds the pending close while the user is asked about pending grid changes (the backend's
+ * fallback no longer closes the window). False when no close is pending.
+ */
+export const windowCloseHold = () => invoke<boolean>("window_close_hold");
+
+/** The user kept the window: the pending close is dropped, the next one asks again. */
+export const windowCloseCancelled = () => invoke<void>("window_close_cancelled");
+
 // ---- Frameless window (commands.rs): done in Rust so the capabilities stay at core:default ----
 
 export const windowMinimize = () => invoke<void>("window_minimize");
@@ -325,3 +377,24 @@ export const windowStartResize = (direction: ResizeDirection) =>
 
 /** Asks the window to close: the same path as the system close (session flush, close_gate). */
 export const windowClose = () => invoke<void>("window_close");
+
+// ---- Process List (on a dedicated session from sqlSessionOpen, never the browse one) ----
+
+/** The server's processes, without the list's own session; invalid on SQLite. */
+export const processesList = (sessionId: string) =>
+  invoke<ProcessList>("processes_list", { sessionId });
+
+/** The exact statements `processesKill` would send, one per id (display only, nothing sent). */
+export const processesKillSql = (sessionId: string, ids: number[], action: KillAction) =>
+  invoke<string[]>("processes_kill_sql", { sessionId, ids, action });
+
+/**
+ * Kills each id, independently (one outcome per id, with its error). Unconfirmed on a
+ * connection whose safe mode asks for it: rejects with confirmationRequired, nothing sent.
+ */
+export const processesKill = (
+  sessionId: string,
+  ids: number[],
+  action: KillAction,
+  confirmed: boolean,
+) => invoke<KillOutcome[]>("processes_kill", { sessionId, ids, action, confirmed });

@@ -2616,7 +2616,9 @@ mod tests {
             serde_json::json!({"workspaceId": "w", "connectionId": "c", "dialect": "sqlite", "serverVersion": "3", "database": null,
                 "capabilities": {"sqlEditor": true, "gridEditing": true, "routines": true, "ddl": true,
                     "foreignKeys": true, "documents": false, "databaseSwitch": false,
-                    "throughput": false, "boards": false}})
+                    "throughput": false, "boards": false,
+                    "structureEditing": driver::structure_editing_ready(DriverKind::Sqlite),
+                    "processes": false}})
         );
         let rate = Throughput {
             read_per_sec: 1200,

@@ -1,0 +1,77 @@
+name: SSH agent
+
+# A real SSH agent found the way a tunnel finds it (plan distribution-01, Task 4): the
+# OpenSSH agent service of Windows (its named pipe), ssh-agent on macOS (SSH_AUTH_SOCK).
+# Pageant is not tested here (no PuTTY on the runners): its place in the order is a unit
+# test, a real try is a manual check.
+#
+# When it runs: only on pull requests that touch the agent code (src-tauri/src/ssh), its
+# test, the Rust dependencies or this file, and by hand. A Windows and a macOS runner for
+# every Portability trigger would cost too much of the shared queue (5 macOS runners).
+# Later, its steps fold into the rust-tests-windows (#395) and rust-tests-macos (Task 3)
+# jobs of portability.yml, and this workflow goes away: no separate macOS job is left.
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "src-tauri/src/ssh/**"
+      - "src-tauri/tests/ssh_agent_local.rs"
+      - "src-tauri/Cargo.toml"
+      - "src-tauri/Cargo.lock"
+      - ".github/workflows/ssh-agent.yml"
+  workflow_dispatch:
+
+# One run per event and ref: a new push cancels the previous run of the same pull request.
+concurrency:
+  group: ssh-agent-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  ssh-agent:
+    name: SSH agent (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      TABLEMAX_TEST_AGENT_KEY_COMMENT: tablemax-ci
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.96.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+          key: ${{ matrix.os }}
+      - name: Build the agent test
+        run: cargo test --manifest-path src-tauri/Cargo.toml --test ssh_agent_local --no-run
+      # The key is made for the run in RUNNER_TEMP, without a passphrase, and never leaves
+      # the runner; nothing prints it or its fingerprint.
+      - name: Start the OpenSSH agent service and add a fresh key (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          # The service is disabled on the runner image; the System32 tools talk to its pipe
+          # (Git's own ssh-add, also on PATH, would not).
+          Set-Service ssh-agent -StartupType Manual
+          Start-Service ssh-agent
+          $openssh = Join-Path $env:WINDIR 'System32\OpenSSH'
+          $key = Join-Path $env:RUNNER_TEMP 'tmx_agent_ed25519'
+          & (Join-Path $openssh 'ssh-keygen.exe') -q -t ed25519 -N '' -C $env:TABLEMAX_TEST_AGENT_KEY_COMMENT -f $key
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & (Join-Path $openssh 'ssh-add.exe') $key
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Start ssh-agent and add a fresh key (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          eval "$(ssh-agent -s)"
+          echo "SSH_AUTH_SOCK=$SSH_AUTH_SOCK" >> "$GITHUB_ENV"
+          echo "SSH_AGENT_PID=$SSH_AGENT_PID" >> "$GITHUB_ENV"
+          ssh-keygen -q -t ed25519 -N "" -C "$TABLEMAX_TEST_AGENT_KEY_COMMENT" -f "$RUNNER_TEMP/tmx_agent_ed25519"
+          ssh-add "$RUNNER_TEMP/tmx_agent_ed25519"
+      - name: Agent tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml --test ssh_agent_local -- --ignored
