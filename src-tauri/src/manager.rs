@@ -36,6 +36,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use serde::Serialize;
+use tokio::task::JoinSet;
 use tokio::time::Instant;
 
 use crate::driver::catalog::{CATALOG_TTL, Catalog, CatalogCache, DbRoutine};
@@ -76,6 +77,9 @@ pub const COMMIT_ALREADY_RUNNING: &str = "a commit is already running in this wo
 pub const CANCEL_RESEND_INTERVAL: Duration = Duration::from_millis(100);
 /// Upper bound on how long `cancel` keeps re-sending.
 pub const CANCEL_TIMEOUT: Duration = Duration::from_secs(5);
+/// Upper bound on waiting for a connection to close: a driver's close may wait for the
+/// statement in flight (MySQL takes the connection lock), which may ignore its cancel.
+pub const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 /// `cancel` when the statement still runs at [`CANCEL_TIMEOUT`].
 pub const CANCEL_TIMED_OUT: &str = "cancel timed out: the statement is still running";
 const POLL: Duration = Duration::from_millis(10);
@@ -523,10 +527,23 @@ async fn request_cancel(entry: &SqlSession) -> AppResult<()> {
     Ok(())
 }
 
-/// Stops whatever runs on the session, then closes its connection.
+/// Stops whatever runs on the session, then closes its connection ([`close_bounded`]).
 async fn shutdown_sql(entry: &SqlSession) -> AppResult<()> {
     let _ = request_cancel(entry).await;
-    entry.session.close().await
+    close_bounded(AnySession::Sql(entry.session.clone())).await
+}
+
+/// Closes `session`, waiting at most [`CLOSE_TIMEOUT`]: a driver's close may wait for a
+/// statement that ignored its cancel. The close runs in a task of its own, so past the
+/// bound it still completes in the background once that statement returns; nothing uses
+/// the connection any more, so that is not an error.
+async fn close_bounded(session: AnySession) -> AppResult<()> {
+    let close = tokio::spawn(async move { session.base().close().await });
+    match tokio::time::timeout(CLOSE_TIMEOUT, close).await {
+        Ok(Ok(closed)) => closed,
+        Ok(Err(e)) => Err(AppError::new(ErrorKind::Io, e.to_string())),
+        Err(_) => Ok(()),
+    }
 }
 
 /// The whole value of one cell through `browse` (see [`SessionManager::cell_value`]).
@@ -995,9 +1012,9 @@ impl SessionManager {
         Ok(info)
     }
 
-    /// Closes the workspace, its SQL sessions (cancelling running batches), its
-    /// browse connection, then its SSH tunnel. Every close is attempted; the first
-    /// error is returned.
+    /// Closes the workspace: its SQL sessions (cancelling running batches) and its browse
+    /// connection all at once, each within its cancel and close bounds, then its SSH
+    /// tunnel. Every close is attempted; the first error is returned.
     pub async fn close_workspace(&self, workspace_id: &str) -> AppResult<()> {
         let (ws, sessions) = {
             let mut st = self.state();
@@ -1013,17 +1030,24 @@ impl SessionManager {
             (ws, sessions)
         };
         self.catalogs.forget(workspace_id);
-        let mut first_err = None;
+        // Concurrently: N stuck connections cost one cancel bound and one close bound.
+        let mut closing = JoinSet::new();
         for s in sessions {
-            if let Err(e) = shutdown_sql(&s).await {
+            closing.spawn(async move { shutdown_sql(&s).await });
+        }
+        let browse = ws.browse.clone();
+        closing.spawn(async move {
+            // A hung browse query (page, count) would otherwise hold the close (MySQL's
+            // close waits for the connection lock). Best-effort and bounded.
+            let _ = tokio::time::timeout(CANCEL_TIMEOUT, browse.base().canceller().cancel()).await;
+            close_bounded(browse).await
+        });
+        let mut first_err = None;
+        while let Some(done) = closing.join_next().await {
+            let closed = done.unwrap_or_else(|e| Err(AppError::new(ErrorKind::Io, e.to_string())));
+            if let Err(e) = closed {
                 first_err.get_or_insert(e);
             }
-        }
-        // A hung browse query (page, count) would otherwise block the close (MySQL's close
-        // waits for the connection lock). Best-effort and bounded.
-        let _ = tokio::time::timeout(CANCEL_TIMEOUT, ws.browse.base().canceller().cancel()).await;
-        if let Err(e) = ws.browse.base().close().await {
-            first_err.get_or_insert(e);
         }
         if let Some(t) = ws.tunnel.lock().await.take() {
             t.close().await;
@@ -1214,7 +1238,7 @@ impl SessionManager {
             }
             None => {
                 // The workspace was closed while we were reconnecting.
-                let _ = fresh.base().close().await;
+                let _ = close_bounded(fresh).await;
                 Err(workspace_not_found(workspace_id))
             }
         }
@@ -1592,7 +1616,7 @@ impl SessionManager {
             Ok(id)
         } else {
             // The workspace was closed while we were connecting.
-            let _ = session.close().await;
+            let _ = close_bounded(AnySession::Sql(session)).await;
             Err(workspace_not_found(workspace_id))
         }
     }
@@ -1848,7 +1872,7 @@ impl SessionManager {
         drop(current);
         let Some((old, connection_id)) = swapped else {
             // The workspace was closed while we were connecting.
-            let _ = fresh.base().close().await;
+            let _ = close_bounded(fresh).await;
             return Err(workspace_not_found(workspace_id));
         };
         self.catalogs.invalidate(workspace_id);
@@ -2589,11 +2613,24 @@ mod tests {
         );
     }
 
-    /// A session whose statements ignore cancellation and take `delay` to complete.
+    /// A session whose statements ignore cancellation and take `delay` to complete. Like
+    /// MySQL's, its close waits for the statement in flight (`running`).
     struct StubbornSession {
         delay: Duration,
         cancel_delay: Duration,
         cancels: Arc<AtomicUsize>,
+        running: tokio::sync::Mutex<()>,
+    }
+
+    impl StubbornSession {
+        fn new(delay: Duration, cancel_delay: Duration, cancels: Arc<AtomicUsize>) -> Self {
+            Self {
+                delay,
+                cancel_delay,
+                cancels,
+                running: tokio::sync::Mutex::new(()),
+            }
+        }
     }
 
     /// Counts cancels; each takes `.1` to complete (a slow KILL over a new connection).
@@ -2626,6 +2663,7 @@ mod tests {
             Arc::new(CountingCanceller(self.cancels.clone(), self.cancel_delay))
         }
         async fn close(&self) -> AppResult<()> {
+            let _ = self.running.lock().await;
             Ok(())
         }
         async fn catalog(&self, _: Option<&str>) -> AppResult<Catalog> {
@@ -2660,6 +2698,7 @@ mod tests {
             Err(AppError::new(ErrorKind::Invalid, "stub"))
         }
         async fn execute(&self, _: &str) -> AppResult<StatementOutcome> {
+            let _running = self.running.lock().await;
             tokio::time::sleep(self.delay).await;
             Ok(StatementOutcome {
                 result: None,
@@ -2866,11 +2905,8 @@ mod tests {
     ) -> (String, Arc<AtomicUsize>) {
         let ws = sqlite_ws(fx).await;
         let cancels = Arc::new(AtomicUsize::new(0));
-        let session: Arc<dyn Session> = Arc::new(StubbornSession {
-            delay,
-            cancel_delay,
-            cancels: cancels.clone(),
-        });
+        let session: Arc<dyn Session> =
+            Arc::new(StubbornSession::new(delay, cancel_delay, cancels.clone()));
         let sid = fx
             .mgr
             .register_sql_session(&ws.workspace_id, session)
@@ -2883,13 +2919,20 @@ mod tests {
     async fn close_workspace_cancels_the_browse_query_first() {
         let fx = fixture();
         let cancels = Arc::new(AtomicUsize::new(0));
-        let browse: Arc<dyn Session> = Arc::new(StubbornSession {
-            delay: Duration::ZERO,
-            cancel_delay: Duration::ZERO,
-            cancels: cancels.clone(),
-        });
-        fx.mgr.state().workspaces.insert(
-            "w-stub".into(),
+        let browse: Arc<dyn Session> = Arc::new(StubbornSession::new(
+            Duration::ZERO,
+            Duration::ZERO,
+            cancels.clone(),
+        ));
+        insert_stub_workspace(&fx.mgr, "w-stub", browse);
+        fx.mgr.close_workspace("w-stub").await.unwrap();
+        assert_eq!(cancels.load(Ordering::SeqCst), 1);
+    }
+
+    /// A workspace (PostgreSQL, no secrets, no tunnel) whose browse connection is `browse`.
+    fn insert_stub_workspace(mgr: &SessionManager, id: &str, browse: Arc<dyn Session>) {
+        mgr.state().workspaces.insert(
+            id.into(),
             Workspace {
                 config: cfg(DriverKind::Postgres, PasswordMode::None),
                 held_password: None,
@@ -2908,8 +2951,106 @@ mod tests {
                 rate: Default::default(),
             },
         );
+    }
+
+    /// A statement that runs for an hour and ignores its cancel.
+    const HOUR: Duration = Duration::from_secs(3600);
+    /// Virtual-time margin over a bound (poll steps).
+    const SLACK: Duration = Duration::from_millis(100);
+
+    /// Starts `session.execute` (an hour long): the session is busy until it returns.
+    async fn busy(session: &Arc<StubbornSession>) -> tokio::task::JoinHandle<()> {
+        let s = session.clone();
+        let task = tokio::spawn(async move {
+            let _ = s.execute("a").await;
+        });
+        while session.running.try_lock().is_ok() {
+            tokio::task::yield_now().await;
+        }
+        task
+    }
+
+    /// A statement that ignores its cancel must not hold up closing its session (MySQL's
+    /// close waits for the statement in flight): the close gives up waiting after its
+    /// bound and the session is gone at once.
+    #[tokio::test(start_paused = true)]
+    async fn close_sql_session_is_bounded_when_the_statement_ignores_cancel() {
+        let fx = fixture();
+        let (sid, cancels) = stubborn_session(&fx, HOUR).await;
+        let mut c = Collector::new();
+        let sink = c.sink();
+        let (mgr, s) = (fx.mgr.clone(), sid.clone());
+        let _batch =
+            tokio::spawn(async move { mgr.execute_batch(&s, sql(&["a"]), false, sink).await });
+        c.wait_for("started0").await;
+        let start = Instant::now();
+        fx.mgr.close_sql_session(&sid).await.unwrap();
+        let took = start.elapsed();
+        assert!(
+            took >= CANCEL_TIMEOUT && took <= CANCEL_TIMEOUT + CLOSE_TIMEOUT + SLACK,
+            "{took:?}"
+        );
+        assert!(cancels.load(Ordering::SeqCst) > 0);
+        assert_eq!(
+            fx.mgr.cancel(&sid).await.unwrap_err().kind,
+            ErrorKind::NotFound
+        );
+    }
+
+    /// Closing a workspace stops its connections all at once: with three of them stuck
+    /// (two SQL sessions and the browse connection), it takes one cancel bound and one
+    /// close bound, not one per connection.
+    #[tokio::test(start_paused = true)]
+    async fn close_workspace_closes_its_connections_concurrently() {
+        let fx = fixture();
+        let stuck = || Arc::new(StubbornSession::new(HOUR, Duration::ZERO, Arc::default()));
+        let browse = stuck();
+        insert_stub_workspace(&fx.mgr, "w-stub", browse.clone());
+        let mut batches = Vec::new();
+        for _ in 0..2 {
+            let sid = fx
+                .mgr
+                .register_sql_session("w-stub", stuck())
+                .await
+                .unwrap();
+            let mut c = Collector::new();
+            let sink = c.sink();
+            let (mgr, s) = (fx.mgr.clone(), sid.clone());
+            batches.push(tokio::spawn(async move {
+                mgr.execute_batch(&s, sql(&["a"]), false, sink).await
+            }));
+            c.wait_for("started0").await;
+        }
+        let _browse_query = busy(&browse).await;
+        let start = Instant::now();
         fx.mgr.close_workspace("w-stub").await.unwrap();
-        assert_eq!(cancels.load(Ordering::SeqCst), 1);
+        let took = start.elapsed();
+        assert!(took <= CANCEL_TIMEOUT + CLOSE_TIMEOUT + SLACK, "{took:?}");
+        assert_eq!(
+            fx.mgr.browse("w-stub").await.err().unwrap().kind,
+            ErrorKind::NotFound
+        );
+    }
+
+    /// A connection opened for a workspace closed meanwhile is closed without waiting
+    /// past the close bound for a statement that holds it.
+    #[tokio::test(start_paused = true)]
+    async fn connection_for_a_closed_workspace_is_closed_within_the_bound() {
+        let fx = fixture();
+        let session = Arc::new(StubbornSession::new(HOUR, Duration::ZERO, Arc::default()));
+        let _query = busy(&session).await;
+        let start = Instant::now();
+        let err = fx
+            .mgr
+            .register_sql_session("closed", session)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::NotFound);
+        assert!(
+            start.elapsed() <= CLOSE_TIMEOUT + SLACK,
+            "{:?}",
+            start.elapsed()
+        );
     }
 
     /// Serves a one-column table and counts `table_info` calls; `missing` is NotFound.
@@ -3873,11 +4014,11 @@ mod tests {
 
     /// A connected stub workspace (no server) whose traffic goes to `traffic`.
     fn counted_stub(traffic: Arc<Traffic>, measured: bool) -> Workspace {
-        let browse: Arc<dyn Session> = Arc::new(StubbornSession {
-            delay: Duration::ZERO,
-            cancel_delay: Duration::ZERO,
-            cancels: Arc::new(AtomicUsize::new(0)),
-        });
+        let browse: Arc<dyn Session> = Arc::new(StubbornSession::new(
+            Duration::ZERO,
+            Duration::ZERO,
+            Arc::default(),
+        ));
         Workspace {
             config: cfg(DriverKind::Postgres, PasswordMode::None),
             held_password: None,
