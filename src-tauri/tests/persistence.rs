@@ -568,6 +568,10 @@ fn wire_shapes_are_camel_case() {
     );
 }
 
+// Unix only: the folder is made undeletable with a read-only mode, which Windows does not
+// have. The Windows variant (a file of the folder held open) comes with plan
+// distribution-01, Task 2.
+#[cfg(unix)]
 #[tokio::test]
 async fn failed_queries_cleanup_keeps_the_connection() {
     let fx = fixture();

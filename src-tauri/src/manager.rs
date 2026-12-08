@@ -727,19 +727,25 @@ impl SessionManager {
             .map(Some)
     }
 
-    /// Drops a pending import and its secrets (unknown or expired id: nothing to do).
-    pub fn import_tableplus_discard(&self, import_id: &str) {
-        self.imports.discard(import_id);
+    /// Drops a pending import and its secrets (none, unknown or expired id: nothing to do)
+    /// and forgets the remembered export file: the import dialog is closing.
+    pub fn import_tableplus_discard(&self, import_id: Option<&str>) {
+        if let Some(id) = import_id {
+            self.imports.discard(id);
+        }
+        self.import_pick.clear();
     }
 
-    /// Saves the entries of a pending import at `indexes` and drops the import (NotFound
-    /// "import expired" when unknown or older than its TTL).
+    /// Saves the entries of a pending import at `indexes`, drops the import and forgets
+    /// the remembered export file (NotFound "import expired" when unknown or older than
+    /// its TTL: the file stays remembered, so the retry can re-read it).
     pub async fn import_tableplus_commit(
         &self,
         import_id: &str,
         indexes: &[usize],
     ) -> AppResult<ImportResult> {
         let entries = self.imports.take(import_id, indexes)?;
+        self.import_pick.clear();
         let (st, sec) = (self.store.clone(), self.secrets.clone());
         blocking(move || Ok(import::commit_entries(&st, sec.as_ref(), entries))).await
     }

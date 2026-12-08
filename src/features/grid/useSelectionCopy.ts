@@ -46,7 +46,7 @@ export function blockValues(
 /** Text of `rows` in `format` (rows as the grid shows them; INSERT for `object` in `dialect`). */
 function formatRows(
   format: CopyFormat,
-  dialect: Dialect,
+  dialect: Dialect | null,
   object: ObjectRef,
   columns: string[],
   rows: CellValue[][],
@@ -63,15 +63,16 @@ function formatRows(
     case "markdown":
       return toMarkdown(columns, rows);
     case "insert":
-      return toInsert(dialect, object, columns, rows);
+      return dialect ? toInsert(dialect, object, columns, rows) : "";
   }
 }
 
 /**
  * The grid menu's copy entries (Copy rows, Copy rows as …, Copy selected cells), Copy
  * selected cells for its key, and what the last copy has to say (inline, for NOTICE_MS).
+ * Without a dialect (a query result whose connection has none) there is no SQL INSERT copy.
  */
-export function useSelectionCopy(model: GridModel | null, dialect: Dialect, object: ObjectRef) {
+export function useSelectionCopy(model: GridModel | null, dialect: Dialect | null, object: ObjectRef) {
   const [notice, setNotice] = useState<{ error: boolean; text: string } | null>(null);
   const copyCellsKey = useSettings((s) => effectiveShortcut("grid.copyCells", s.settings.keymap));
 
@@ -120,7 +121,7 @@ export function useSelectionCopy(model: GridModel | null, dialect: Dialect, obje
     return [
       { label: strings.grid.menu.copyRows, disabled: none, onSelect: () => copy("tsv", rowsBlock) },
       { heading: strings.grid.menu.copyRowsAs },
-      ...FORMATS.map(
+      ...FORMATS.filter((f) => f !== "insert" || dialect !== null).map(
         (f): MenuItem => ({
           label: strings.grid.copyAsText[f],
           ariaLabel: strings.grid.copyAs[f],

@@ -59,3 +59,17 @@ test("the password never appears in the warnings or the note (#28)", async () =>
   expect(screen.getByText('unknown parameter "foo"')).toBeInTheDocument();
   expect(container.innerHTML).not.toContain("s3cret");
 });
+
+test("a MongoDB URI is refused while MongoDB is experimental and off, taken when on (#70)", async () => {
+  const user = userEvent.setup();
+  const onResult = vi.fn();
+  const { unmount } = render(<UrlImportDialog onResult={onResult} onCancel={vi.fn()} />);
+  await user.type(screen.getByLabelText("Connection URL"), "mongodb://db.example.com/shop");
+  expect(screen.getByRole("alert")).toHaveTextContent(strings.url.mongoOff);
+  expect(screen.getByRole("button", { name: strings.url.open })).toBeDisabled();
+  unmount();
+  render(<UrlImportDialog mongodb onResult={onResult} onCancel={vi.fn()} />);
+  await user.type(screen.getByLabelText("Connection URL"), "mongodb://db.example.com/shop");
+  await user.click(screen.getByRole("button", { name: strings.url.open }));
+  expect(onResult).toHaveBeenCalledWith(expect.objectContaining({ kind: "mongoDb", host: "db.example.com" }), null, true);
+});

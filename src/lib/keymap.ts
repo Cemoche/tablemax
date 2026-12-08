@@ -1,3 +1,4 @@
+import { usePaneFocused } from "../features/workspace/paneContext";
 import { useSettings } from "../stores/settings";
 import {
   FOCUS_SCOPES,
@@ -60,13 +61,16 @@ export function useEffectiveShortcuts(id: KeymapActionId): string[] {
  * Binds action `id` to its effective combinations (`useShortcut` with the specs the keymap
  * gives it: the default and its alternates, or the custom one): a combination changed in
  * the settings takes effect at once, the old ones stop. A key that an action of the focused
- * region's scope takes (`shadowingAction`) is left to it.
+ * region's scope takes (`shadowingAction`) is left to it. Under a pane that is not focused
+ * (`PaneContext`, split view) nothing is bound, whatever the action's scope.
  */
 export function useAction(id: KeymapActionId, handler: (e: KeyboardEvent) => void, opts?: ShortcutOptions): void {
   // Joined so the hook sees a stable value (a new array each render would rebind).
   const specs = useSettings((s) => effectiveShortcuts(id, s.settings.keymap).join("\n"));
+  const paneFocused = usePaneFocused();
   useShortcut(specs.split("\n"), handler, {
     ...opts,
+    enabled: (opts?.enabled ?? true) && paneFocused,
     yieldTo: (e) => shadowingAction(id, e, useSettings.getState().settings.keymap) !== null || (opts?.yieldTo?.(e) ?? false),
   });
 }

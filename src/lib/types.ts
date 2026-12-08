@@ -325,7 +325,7 @@ export interface TableInfo {
   hasRowid: boolean;
 }
 
-/** driver/dml.rs EditValue: `default` (the column's default) only in an insert. */
+/** driver/dml.rs EditValue: `default` is the column's default (left out of an INSERT, DEFAULT in an UPDATE). */
 export type EditValue = { t: "null" } | { t: "default" } | { t: "text"; v: string };
 
 /** The loaded values of the row key columns, as [column, value] pairs. */
