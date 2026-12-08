@@ -802,8 +802,8 @@ async fn closed_catalogs_become_limitations() {
             ]
         );
         assert_eq!(d.database.as_deref(), Some(db.as_str()));
-        let notes = row(PrivilegeScope::Table, "public.notes", None, "SELECT", false, None);
-        assert_eq!(direct(&d), [notes.clone()]);
+        let notes = || row(PrivilegeScope::Table, "public.notes", None, "SELECT", false, None);
+        assert_eq!(direct(&d), [notes()]);
         // Another role cannot be told apart from a missing one.
         let err = account_detail(low.as_ref(), &role(&fx.params.user))
             .await
@@ -827,7 +827,7 @@ async fn closed_catalogs_become_limitations() {
             d.limitations,
             [Limitation::RolesHidden, Limitation::RoutinesHidden]
         );
-        assert_eq!(direct(&d), [notes]);
+        assert_eq!(direct(&d), [notes()]);
         let d = account_detail(low.as_ref(), &role(&fx.params.user)).await.unwrap();
         assert_eq!(attribute(&d, "superuser"), Some("true"));
 

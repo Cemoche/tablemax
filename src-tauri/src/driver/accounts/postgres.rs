@@ -453,7 +453,7 @@ async fn role(
     s: &dyn Session,
     a: &AccountRef,
 ) -> AppResult<(String, AccountKind, Vec<AccountAttribute>)> {
-    let rows = read(s, ROLE_SQL, &[&a.name]).await?;
+    let rows = read(s, ROLE_SQL, &[a.name.as_str()]).await?;
     // The comparison is redone here: only the exact name is that role.
     let row = match rows.as_slice() {
         [row] if text(row, 1)?.as_deref() == Some(a.name.as_str()) => row,
@@ -602,7 +602,7 @@ pub async fn detail_capped(
     for sql in sources {
         // One row more than the room left tells a full list from a cut one.
         let room = (cap + 1 - privileges.len()).to_string();
-        for row in read(s, sql, &[&role_oid, &room]).await? {
+        for row in read(s, sql, &[role_oid.as_str(), room.as_str()]).await? {
             privileges.push(privilege(&row)?);
         }
         if privileges.len() > cap {
