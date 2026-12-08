@@ -728,7 +728,7 @@ mod tests {
             database: None,
             sqlite_path: None,
             ssl: SslConfig::default(),
-            dial: None,
+            tunnel: None,
             mongo: None,
             traffic: None,
         };
