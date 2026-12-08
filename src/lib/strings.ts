@@ -49,6 +49,7 @@ export const strings = {
     sshPasswordIgnored: "ssh password in the URL was ignored",
     mongoTlsConflict: (option: string) => `tls=false conflicts with ${option}`,
     mongoRefused: (names: string[]) => `MongoDB options not supported: ${names.join(", ")}`,
+    mongoOff: "MongoDB support is experimental and switched off: start TableMax with TABLEMAX_EXPERIMENTAL=mongodb",
     dialogTitle: "Import from URL",
     label: "Connection URL",
     placeholder: "postgresql://user@host:5432/database",
@@ -192,6 +193,38 @@ export const strings = {
       "Traffic to this host may be unencrypted and its certificate is not checked: use a verify mode or an SSH tunnel.",
     unverifiedWarning:
       "The certificate of this host is not verified: traffic is encrypted, but anyone on the network path could pose as the server. Use a verify mode or an SSH tunnel.",
+  },
+  /** The MongoDB lines of the connection form (#70). */
+  mongo: {
+    uri: "URI",
+    uriPlaceholder: "mongodb://host:27017/database",
+    ignored: (names: string[]) => `Not kept (unsupported here): ${names.join(", ")}`,
+    otherHosts: "Other hosts",
+    otherHostsPlaceholder: "host:27017, host:27017",
+    srv: "SRV record",
+    /** Tooltip of the SRV box. */
+    srvHint: "mongodb+srv://: the host is a DNS name that lists the servers (TLS on by default)",
+    authSource: "Auth database",
+    mechanism: "Mechanism",
+    mechanisms: {
+      default: "Default",
+      scramSha1: "SCRAM-SHA-1",
+      scramSha256: "SCRAM-SHA-256",
+      plain: "LDAP (PLAIN)",
+    },
+    replicaSet: "Replica set",
+    replicaSetPlaceholder: "None: one server, or discovered",
+    options: "Options",
+    addOption: "Add option",
+    optionName: (n: number) => `Option ${n}`,
+    optionValue: (n: number) => `Value of option ${n}`,
+    removeOption: (name: string) => `Remove ${name}`,
+    ldapCleartext:
+      "LDAP sends the password in clear text without TLS: use Require or Verify unless the network is trusted.",
+    sshLimits:
+      "Through an SSH tunnel: one host only (no SRV record, other hosts or replica set) and TLS Disable or Require; the tunnel already encrypts the way to the SSH server.",
+    sshUnavailable:
+      "An SSH tunnel leads to one host: it cannot be used with an SRV record, other hosts or a replica set.",
   },
   ssh: {
     enable: "Over SSH",

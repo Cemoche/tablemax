@@ -1,0 +1,308 @@
+import { X } from "lucide-react";
+import { useState, type ReactNode } from "react";
+import { MONGO_ALLOWED_OPTIONS, parseMongoUri, toMongoUri } from "../../lib/mongoUri";
+import { strings } from "../../lib/strings";
+import { tip } from "../../lib/tooltip";
+import type { ConnectionConfig, MongoAuth, MongoSettings } from "../../lib/types";
+import { blankMongo, mongoHostsText, parseMongoHosts, takeUriPassword, withMongoUri } from "./connectionDraft";
+import { buttonClass, fieldClass, iconButtonClass, inlineLabelClass, labelClass, rowClass } from "./formStyles";
+
+// The MongoDB lines of the connection form (plan mongodb-01 Task 6, spec §3 "Connexion"):
+// the URI kept in sync with the fields, other hosts and SRV, authentication, replica set,
+// advanced options, and the notes on what an SSH tunnel cannot carry. Host, port, user,
+// password, database, TLS and SSH are the form's shared lines.
+
+interface RowsProps {
+  cfg: ConnectionConfig;
+  onPatch: (p: Partial<ConnectionConfig>) => void;
+}
+
+const MECHANISMS: MongoAuth[] = ["default", "scramSha1", "scramSha256", "plain"];
+const checkboxClass = "accent-accent-control outline-none focus-visible:focus-ring";
+
+const settingsOf = (cfg: ConnectionConfig): MongoSettings => cfg.mongo ?? blankMongo();
+
+/** A line of text in the field column, under the field it is about. */
+function NoteRow({ id, role, tone, children }: { id?: string; role: "alert" | "note"; tone: string; children: ReactNode }) {
+  return (
+    <div data-form-row="" className="grid min-h-7 grid-cols-[104px_minmax(0,1fr)] items-center gap-x-3">
+      <span />
+      <p id={id} role={role} className={`text-sm ${tone}`}>
+        {children}
+      </p>
+    </div>
+  );
+}
+
+/** The URI field's state: what it shows, and what is wrong with a typed URI. */
+export interface MongoUriField {
+  text: string;
+  onChange: (text: string) => void;
+  /** Why the typed URI cannot be used (not valid, refused options); Save, Test and Connect wait. */
+  error: string | null;
+  /** Options of the typed URI that are not kept. */
+  ignored: string[];
+}
+
+interface Typed {
+  text: string;
+  /** The URI of the draft this text was typed for (`toMongoUri`). */
+  uri: string;
+  error: string | null;
+  ignored: string[];
+}
+
+/**
+ * The URI field, in sync with the fields both ways. A typed URI fills the fields at once
+ * (`onApply` with the new draft) and stays as typed while the draft is the one it gave; an
+ * edit of a field changes the draft's URI, and the field shows that one. A URI that is not
+ * valid, or carries a refused option, changes no field and is reported. A password in the
+ * typed text never stays there: it goes to `onPassword`.
+ */
+export function useMongoUri(
+  cfg: ConnectionConfig,
+  onApply: (next: ConnectionConfig) => void,
+  onPassword: (password: string) => void,
+): MongoUriField {
+  const [typed, setTyped] = useState<Typed | null>(null);
+  const current = cfg.kind === "mongoDb" ? toMongoUri(cfg) : "";
+  const live = typed !== null && typed.uri === current ? typed : null;
+  const onChange = (raw: string) => {
+    const { text, password } = takeUriPassword(raw);
+    if (password !== null) onPassword(password);
+    const keep = (error: string | null, ignored: string[] = []) => setTyped({ text, uri: current, error, ignored });
+    if (text.trim() === "") return keep(null);
+    let parsed: ReturnType<typeof parseMongoUri>;
+    try {
+      parsed = parseMongoUri(text);
+    } catch (e) {
+      return keep(e instanceof Error ? e.message : strings.url.invalid);
+    }
+    if (parsed.refused.length > 0) return keep(strings.url.mongoRefused(parsed.refused), parsed.ignored);
+    const next = withMongoUri(cfg, parsed.patch);
+    onApply(next);
+    setTyped({ text, uri: toMongoUri(next), error: null, ignored: parsed.ignored });
+  };
+  return { text: live?.text ?? current, onChange, error: live?.error ?? null, ignored: live?.ignored ?? [] };
+}
+
+/** The URI line (first of the MongoDB lines), with its error or the options it does not keep. */
+export function MongoUriRow({ field }: { field: MongoUriField }) {
+  const described = [field.error && "cf-mongo-uri-error", field.ignored.length > 0 && "cf-mongo-uri-ignored"]
+    .filter(Boolean)
+    .join(" ");
+  return (
+    <>
+      <div data-form-row="" className={rowClass}>
+        <label htmlFor="cf-mongo-uri" className={labelClass}>
+          {strings.mongo.uri}
+        </label>
+        <input
+          id="cf-mongo-uri"
+          className={`${fieldClass} font-mono`}
+          autoComplete="off"
+          spellCheck={false}
+          placeholder={strings.mongo.uriPlaceholder}
+          aria-invalid={field.error !== null || undefined}
+          aria-describedby={described || undefined}
+          value={field.text}
+          onChange={(e) => field.onChange(e.target.value)}
+        />
+      </div>
+      {field.error && (
+        <NoteRow id="cf-mongo-uri-error" role="alert" tone="text-danger-text">
+          {field.error}
+        </NoteRow>
+      )}
+      {field.ignored.length > 0 && (
+        <NoteRow id="cf-mongo-uri-ignored" role="note" tone="text-warning">
+          {strings.mongo.ignored(field.ignored)}
+        </NoteRow>
+      )}
+    </>
+  );
+}
+
+const sameHosts = (a: string[], b: string[]) => a.length === b.length && a.every((h, i) => h === b[i]);
+
+/**
+ * Other hosts (comma-separated, after the Host line's) and the SRV box. SRV takes one DNS
+ * name: no other host. Through SSH neither can be turned on (one host only).
+ */
+export function MongoHostsRow({ cfg, onPatch }: RowsProps) {
+  const m = settingsOf(cfg);
+  const set = (p: Partial<MongoSettings>) => onPatch({ mongo: { ...m, ...p } });
+  // The text as typed ("h2, " while typing the next one) while it means the stored hosts.
+  const [text, setText] = useState(() => mongoHostsText(m.extraHosts));
+  const shown = sameHosts(parseMongoHosts(text), m.extraHosts) ? text : mongoHostsText(m.extraHosts);
+  const overSsh = cfg.ssh !== null;
+  return (
+    <div data-form-row="" className={rowClass}>
+      <label htmlFor="cf-mongo-hosts" className={labelClass}>
+        {strings.mongo.otherHosts}
+      </label>
+      <div className="flex min-w-0 items-center gap-2">
+        <input
+          id="cf-mongo-hosts"
+          className={fieldClass}
+          placeholder={strings.mongo.otherHostsPlaceholder}
+          disabled={m.srv || (overSsh && m.extraHosts.length === 0)}
+          value={shown}
+          onChange={(e) => {
+            setText(e.target.value);
+            set({ extraHosts: parseMongoHosts(e.target.value) });
+          }}
+        />
+        <label className="flex h-7 shrink-0 items-center gap-2 text-text" {...tip(strings.mongo.srvHint)}>
+          <input
+            type="checkbox"
+            className={checkboxClass}
+            checked={m.srv}
+            disabled={overSsh && !m.srv}
+            onChange={(e) => set(e.target.checked ? { srv: true, extraHosts: [] } : { srv: false })}
+          />
+          {strings.mongo.srv}
+        </label>
+      </div>
+    </div>
+  );
+}
+
+/**
+ * Authentication (auth database and mechanism, the LDAP-without-TLS warning), replica set
+ * and advanced options: the MongoDB lines after Database.
+ */
+export function MongoSection({ cfg, onPatch }: RowsProps) {
+  const m = settingsOf(cfg);
+  const set = (p: Partial<MongoSettings>) => onPatch({ mongo: { ...m, ...p } });
+  const plain = m.authMechanism === "plain";
+  // LDAP authenticates against $external; SCRAM against the database, else admin.
+  const setMechanism = (authMechanism: MongoAuth) => {
+    const switching = (authMechanism === "plain") !== plain;
+    set(switching ? { authMechanism, authSource: null } : { authMechanism });
+  };
+  const options = m.options;
+  const setOption = (i: number, kv: [string, string]) => set({ options: options.map((o, j) => (j === i ? kv : o)) });
+  const addOption = () => {
+    const used = new Set(options.map(([k]) => k));
+    const key = MONGO_ALLOWED_OPTIONS.find((k) => !used.has(k)) ?? MONGO_ALLOWED_OPTIONS[0];
+    set({ options: [...options, [key, ""]] });
+  };
+  const optionsLabel = <span className={labelClass}>{strings.mongo.options}</span>;
+
+  return (
+    <>
+      <div data-form-row="" className={rowClass}>
+        <label htmlFor="cf-mongo-auth-source" className={labelClass}>
+          {strings.mongo.authSource}
+        </label>
+        <div className="flex min-w-0 items-center gap-2">
+          <input
+            id="cf-mongo-auth-source"
+            className={fieldClass}
+            placeholder={plain ? "$external" : (cfg.database ?? "admin")}
+            value={m.authSource ?? ""}
+            onChange={(e) => set({ authSource: e.target.value || null })}
+          />
+          <label htmlFor="cf-mongo-mechanism" className={inlineLabelClass}>
+            {strings.mongo.mechanism}
+          </label>
+          <select
+            id="cf-mongo-mechanism"
+            className={`${fieldClass} w-40 shrink-0`}
+            value={m.authMechanism}
+            onChange={(e) => setMechanism(e.target.value as MongoAuth)}
+          >
+            {MECHANISMS.map((k) => (
+              <option key={k} value={k}>
+                {strings.mongo.mechanisms[k]}
+              </option>
+            ))}
+          </select>
+        </div>
+      </div>
+      {plain && cfg.ssl.mode === "disable" && (
+        <NoteRow role="note" tone="text-warning">
+          {strings.mongo.ldapCleartext}
+        </NoteRow>
+      )}
+      <div data-form-row="" className={rowClass}>
+        <label htmlFor="cf-mongo-replica-set" className={labelClass}>
+          {strings.mongo.replicaSet}
+        </label>
+        <input
+          id="cf-mongo-replica-set"
+          className={fieldClass}
+          placeholder={strings.mongo.replicaSetPlaceholder}
+          disabled={cfg.ssh !== null && !m.replicaSet}
+          value={m.replicaSet ?? ""}
+          onChange={(e) => set({ replicaSet: e.target.value || null })}
+        />
+      </div>
+      {options.map(([key, value], i) => (
+        <div key={i} data-form-row="" className={rowClass}>
+          {i === 0 ? optionsLabel : <span />}
+          <div className="flex min-w-0 items-center gap-2">
+            <select
+              aria-label={strings.mongo.optionName(i + 1)}
+              className={`${fieldClass} w-56 shrink-0`}
+              value={key}
+              onChange={(e) => setOption(i, [e.target.value, value])}
+            >
+              {MONGO_ALLOWED_OPTIONS.map((k) => (
+                <option key={k} value={k}>
+                  {k}
+                </option>
+              ))}
+            </select>
+            <input
+              aria-label={strings.mongo.optionValue(i + 1)}
+              className={fieldClass}
+              autoComplete="off"
+              spellCheck={false}
+              value={value}
+              onChange={(e) => setOption(i, [key, e.target.value])}
+            />
+            <button
+              type="button"
+              className={iconButtonClass}
+              aria-label={strings.mongo.removeOption(key)}
+              {...tip(strings.mongo.removeOption(key))}
+              onClick={() => set({ options: options.filter((_, j) => j !== i) })}
+            >
+              <X aria-hidden className="size-4" />
+            </button>
+          </div>
+        </div>
+      ))}
+      <div data-form-row="" className={rowClass}>
+        {options.length === 0 ? optionsLabel : <span />}
+        <div className="flex min-w-0 items-center">
+          <button type="button" className={buttonClass} onClick={addOption}>
+            {strings.mongo.addOption}
+          </button>
+        </div>
+      </div>
+    </>
+  );
+}
+
+/** An SRV record, other hosts or a replica set: no SSH tunnel (it leads to one host). */
+export function mongoSshBlocked(cfg: ConnectionConfig): boolean {
+  const m = settingsOf(cfg);
+  return m.srv || m.extraHosts.length > 0 || (m.replicaSet ?? "").trim() !== "";
+}
+
+/**
+ * Under the Over SSH box: what a tunnel allows (TLS verify-full, SRV, other hosts and
+ * replica set are off through it), or why the box is off. Mirrors `mongo::options::check_tunnel`.
+ */
+export function MongoSshNote({ cfg }: { cfg: ConnectionConfig }) {
+  const text = cfg.ssh !== null ? strings.mongo.sshLimits : mongoSshBlocked(cfg) ? strings.mongo.sshUnavailable : null;
+  if (!text) return null;
+  return (
+    <NoteRow role="note" tone="text-text-2">
+      {text}
+    </NoteRow>
+  );
+}

@@ -31,6 +31,7 @@ import {
   withUrlImport,
 } from "./connectionDraft";
 import { DriverTile } from "./DriverTile";
+import { MongoHostsRow, MongoSection, MongoSshNote, MongoUriRow, mongoSshBlocked, useMongoUri } from "./MongoSection";
 import {
   buttonClass,
   fieldClass,
@@ -73,12 +74,14 @@ interface Props {
    * Default true.
    */
   active?: boolean;
+  /** MongoDB is offered for a new connection (experimental: `TABLEMAX_EXPERIMENTAL=mongodb`). */
+  mongodb?: boolean;
 }
 
 type Notice = { tone: "ok" | "error"; text: string } | null;
 
-/** The engines the form offers (MongoDB has its own form, on its own branch). */
-const DRIVERS = ["postgres", "mySql", "mariaDb", "sqlite"] as const;
+/** The engines the form offers; MongoDB too while its experimental flag is on (#70). */
+const DRIVERS: DriverKind[] = ["postgres", "mySql", "mariaDb", "sqlite"];
 const TAGS = ["local", "dev", "staging", "prod"] as const;
 
 /** A text field with a suggestion list (`list` naming a datalist with options): Group, SSH host. */
@@ -106,6 +109,7 @@ export function ConnectionForm({
   onClose,
   onDirtyChange,
   active = true,
+  mongodb = false,
 }: Props) {
   /** What the form starts from: the connection, else the draft, else a blank one. */
   const initial = () => normalize(connection ?? draft ?? blankConnection());
@@ -210,6 +214,20 @@ export function ConnectionForm({
     setCfg((c) => ({ ...c, ssl }));
   };
   const isSqlite = cfg.kind === "sqlite";
+  const isMongo = cfg.kind === "mongoDb";
+  // A saved MongoDB connection keeps its driver in the list without the flag.
+  const drivers: DriverKind[] = mongodb || isMongo ? [...DRIVERS, "mongoDb"] : DRIVERS;
+  // The URI field states the TLS mode, as a URL import does.
+  const mongoUri = useMongoUri(
+    cfg,
+    (next) => {
+      setCfg(next);
+      setSslPicked(true);
+    },
+    setPassword,
+  );
+  /** A typed URI that cannot be used (refused options, not valid) holds Save, Test and Connect. */
+  const blocked = isMongo ? mongoUri.error : null;
   const typed = !isSqlite && cfg.passwordMode === "keyring" && password !== "" ? password : null;
   const ssh = isSqlite ? null : cfg.ssh;
   const typedSsh =
@@ -262,19 +280,23 @@ export function ConnectionForm({
     return saved;
   };
 
-  const onTest = () =>
-    run("test", async () => {
+  const onTest = () => {
+    if (blocked) return setNotice({ tone: "error", text: blocked });
+    return run("test", async () => {
       const initial = { password: typed, sshSecret: typedSsh, acceptFingerprint: null };
       const version = await testFlow.start(initial, outgoing(), flowTarget(cfg));
       if (version !== undefined) setNotice({ tone: "ok", text: strings.form.testOk(version) });
     });
+  };
 
   const onSave = () => {
+    if (blocked) return setNotice({ tone: "error", text: blocked });
     if (!cfg.name.trim()) return setNotice({ tone: "error", text: strings.form.nameRequired });
     return run("save", doSave);
   };
 
   const onConnectClick = async () => {
+    if (blocked) return setNotice({ tone: "error", text: blocked });
     if (!cfg.name.trim()) return setNotice({ tone: "error", text: strings.form.nameRequired });
     const saved = await run("connect", doSave);
     if (saved) onConnect(saved, typed, typedSsh);
@@ -389,7 +411,7 @@ export function ConnectionForm({
             value={cfg.kind}
             onChange={(e) => setKind(e.target.value as DriverKind)}
           >
-            {DRIVERS.map((k) => (
+            {drivers.map((k) => (
               <option key={k} value={k}>
                 {strings.driver[k]}
               </option>
@@ -494,6 +516,7 @@ export function ConnectionForm({
           </div>
         ) : (
           <>
+            {isMongo && <MongoUriRow field={mongoUri} />}
             <div data-form-row="" className={rowClass}>
               <label htmlFor="cf-host" className={labelClass}>
                 {strings.form.host}
@@ -507,11 +530,13 @@ export function ConnectionForm({
                   id="cf-port"
                   type="number"
                   className={`${fieldClass} w-24 shrink-0`}
+                  disabled={isMongo && cfg.mongo?.srv === true}
                   value={cfg.port}
                   onChange={(e) => patch({ port: Number(e.target.value) })}
                 />
               </div>
             </div>
+            {isMongo && <MongoHostsRow cfg={cfg} onPatch={patch} />}
             <div data-form-row="" className={rowClass}>
               <label htmlFor="cf-user" className={labelClass}>
                 {strings.form.user}
@@ -560,6 +585,7 @@ export function ConnectionForm({
                 onChange={(e) => patch({ database: e.target.value || null })}
               />
             </div>
+            {isMongo && <MongoSection cfg={cfg} onPatch={patch} />}
             <SslSection kind={cfg.kind} host={cfg.host} overSsh={ssh !== null} ssl={cfg.ssl} onChange={setSsl} />
             <SshSection
               ssh={ssh}
@@ -567,7 +593,9 @@ export function ConnectionForm({
               onChange={(next) => patch({ ssh: next })}
               secret={sshSecret}
               onSecretChange={setSshSecret}
+              unavailable={isMongo && mongoSshBlocked(cfg)}
             />
+            {isMongo && <MongoSshNote cfg={cfg} />}
           </>
         )}
 
@@ -596,7 +624,7 @@ export function ConnectionForm({
           </button>
         </div>
       </form>
-      {active && urlDialog && <UrlImportDialog onCancel={closeUrlDialog} onResult={onUrlResult} />}
+      {active && urlDialog && <UrlImportDialog mongodb={mongodb} onCancel={closeUrlDialog} onResult={onUrlResult} />}
       {active && confirmDelete && (
         <ConfirmDialog
           title={strings.connections.deleteTitle(cfg.name)}
