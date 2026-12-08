@@ -1,11 +1,15 @@
 //! The file an export writes: a hidden part file next to the chosen one
-//! (`.<name>.<8 hex>.tablemax-part`), written by a blocking thread fed through a bounded
-//! channel, synced and renamed to the chosen name only once complete. Abort, error or a
-//! sink dropped without commit remove the part file; an existing file with the chosen
-//! name is replaced only by the final rename.
+//! (`.<name>.<8 hex>.tablemax-part`, owner-only on Unix), written by a blocking thread fed
+//! through a bounded channel, synced and moved to the chosen name only once complete.
+//! Abort, error or a sink dropped without commit remove the part file.
+//!
+//! Replacing: a file that existed under the chosen name when the sink was created was
+//! confirmed by the save dialog, and the final rename replaces it. One that did not exist
+//! then is never replaced: the part is hard-linked to the chosen name, which fails when
+//! a file appeared there meanwhile (another export of the same table, …).
 
 use std::ffi::OsString;
-use std::fs::{File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -13,8 +17,9 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-use super::jobs::Job;
+use super::jobs::{Job, PartPaths};
 use crate::error::{AppError, AppResult, ErrorKind};
+use crate::private_fs;
 
 /// Size of the pieces a formatter hands to the writer.
 pub const CHUNK_BYTES: usize = 64 * 1024;
@@ -22,8 +27,8 @@ pub const CHUNK_BYTES: usize = 64 * 1024;
 pub const CHUNK_QUEUE: usize = 8;
 const PART_SUFFIX: &str = ".tablemax-part";
 
-/// The part file of `target`: hidden, in the same folder (so the final rename stays on
-/// one file system), with a random 8-hex-digit tag.
+/// The part file of `target`: hidden, in the same folder (so the final move stays on one
+/// file system), with a random 8-hex-digit tag.
 pub fn part_path(target: &Path) -> AppResult<PathBuf> {
     let name = target
         .file_name()
@@ -43,18 +48,72 @@ fn writer_gone() -> AppError {
     AppError::new(ErrorKind::Io, "the file writer stopped")
 }
 
+fn cancelled() -> AppError {
+    AppError::new(ErrorKind::Cancelled, "export cancelled")
+}
+
+fn appeared(target: &Path) -> AppError {
+    let name = target
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    AppError::new(
+        ErrorKind::Io,
+        format!("could not save the file: {name} was created meanwhile, it was kept"),
+    )
+}
+
+/// How the complete part becomes the chosen file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Finish {
+    /// A file existed under the chosen name: the save dialog confirmed replacing it.
+    Replace,
+    /// None existed: a file that appeared meanwhile is kept.
+    Keep,
+}
+
+/// Moves the complete `part` to `target` (see [`Finish`]), then syncs the folder.
+fn finish(part: &Path, target: &Path, how: Finish) -> AppResult<()> {
+    let save_err = |e| io_err("could not save the file", e);
+    match how {
+        Finish::Replace => fs::rename(part, target).map_err(save_err)?,
+        // A hard link never replaces: it fails when the name is taken.
+        Finish::Keep => match fs::hard_link(part, target) {
+            Ok(()) => {
+                let _ = fs::remove_file(part);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Err(appeared(target));
+            }
+            // No hard links on this file system (FAT, some network shares): look, then
+            // rename (a file created in between would be replaced).
+            Err(_) => {
+                if fs::symlink_metadata(target).is_ok() {
+                    return Err(appeared(target));
+                }
+                fs::rename(part, target).map_err(save_err)?;
+            }
+        },
+    }
+    if let Some(dir) = target.parent() {
+        private_fs::sync_dir(dir);
+    }
+    Ok(())
+}
+
 enum Cmd {
     Chunk(Vec<u8>),
     Commit,
 }
 
-/// Writes the chunks until `Commit` (then flush, `sync_all`, rename: `Some(bytes)`) or
-/// until the channel closes (`None`: aborted).
+/// Writes the chunks until `Commit` (then flush, `sync_all`, [`finish`]: `Some(bytes)`)
+/// or until the channel closes (`None`: aborted).
 fn write_all(
     file: File,
     rx: &mut mpsc::Receiver<Cmd>,
     part: &Path,
     target: &Path,
+    how: Finish,
 ) -> AppResult<Option<u64>> {
     let mut out = BufWriter::with_capacity(CHUNK_BYTES, file);
     let mut written = 0u64;
@@ -72,8 +131,7 @@ fn write_all(
                 file.sync_all()
                     .map_err(|e| io_err("could not write the file", e))?;
                 drop(file);
-                std::fs::rename(part, target)
-                    .map_err(|e| io_err("could not save the file", e))?;
+                finish(part, target, how)?;
                 return Ok(Some(written));
             }
         }
@@ -81,28 +139,34 @@ fn write_all(
     Ok(None)
 }
 
-/// The writer thread: its error is stored in `failure` before the channel closes, so a
-/// `write` that finds the channel closed reports it.
-fn run_writer(
-    file: File,
-    mut rx: mpsc::Receiver<Cmd>,
-    part: &Path,
-    target: &Path,
-    failure: &Mutex<Option<AppError>>,
-) -> AppResult<u64> {
-    let outcome = write_all(file, &mut rx, part, target);
-    if let Err(e) = &outcome {
-        *failure.lock().unwrap_or_else(|e| e.into_inner()) = Some(e.clone());
-    }
-    drop(rx);
-    match outcome {
-        Ok(Some(written)) => Ok(written),
-        other => {
-            let _ = std::fs::remove_file(part);
-            Err(other
-                .err()
-                .unwrap_or_else(|| AppError::new(ErrorKind::Cancelled, "export cancelled")))
+/// What the writer thread works on.
+struct Writer {
+    part: PathBuf,
+    target: PathBuf,
+    how: Finish,
+    parts: PartPaths,
+    failure: Arc<Mutex<Option<AppError>>>,
+}
+
+impl Writer {
+    /// The writer thread: its error is stored in `failure` before the channel closes, so
+    /// a `write` that finds the channel closed reports it. The part file is gone (moved or
+    /// removed) when it returns, and no longer registered on the job.
+    fn run(self, file: File, mut rx: mpsc::Receiver<Cmd>) -> AppResult<u64> {
+        let outcome = write_all(file, &mut rx, &self.part, &self.target, self.how);
+        if let Err(e) = &outcome {
+            *self.failure.lock().unwrap_or_else(|e| e.into_inner()) = Some(e.clone());
         }
+        drop(rx);
+        let result = match outcome {
+            Ok(Some(written)) => Ok(written),
+            other => {
+                let _ = fs::remove_file(&self.part);
+                Err(other.err().unwrap_or_else(cancelled))
+            }
+        };
+        self.parts.remove(&self.part);
+        result
     }
 }
 
@@ -115,39 +179,53 @@ pub struct FileSink {
 }
 
 impl FileSink {
-    /// Creates the part file of `target` (`create_new`) and starts its writer thread; the
-    /// part path is recorded on `job` (removed at app exit). A cancelled job creates
+    /// Creates the part file of `target` (exclusive, never through a link, 0600 on Unix)
+    /// and starts its writer thread. The part is registered on `job` (removed at app
+    /// exit) until it is moved or removed. Notes whether `target` exists now (the save
+    /// dialog confirmed replacing it; see the module doc). A cancelled job creates
     /// nothing (`Cancelled`).
     pub async fn create(target: PathBuf, job: &Job) -> AppResult<FileSink> {
         if job.is_cancelled() {
-            return Err(AppError::new(ErrorKind::Cancelled, "export cancelled"));
+            return Err(cancelled());
         }
         let part = part_path(&target)?;
-        // Recorded first: an app exit while the file is being created still removes it.
-        job.set_part_path(Some(part.clone()));
-        let open = part.clone();
-        let file = tokio::task::spawn_blocking(move || {
-            OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&open)
+        let parts = job.part_paths();
+        // Registered first: an app exit while the file is being created still removes it.
+        parts.add(part.clone());
+        let (open, look) = (part.clone(), target.clone());
+        let opened = tokio::task::spawn_blocking(move || {
+            let replace = fs::symlink_metadata(&look).is_ok();
+            private_fs::create_new_private_file(&open)
+                .map(|file| (file, replace))
                 .map_err(|e| io_err("could not create the file", e))
         })
         .await
-        .map_err(|e| AppError::new(ErrorKind::Io, e.to_string()))?;
-        let file = match file {
-            Ok(file) => file,
+        .unwrap_or_else(|e| Err(AppError::new(ErrorKind::Io, e.to_string())));
+        let (file, replace) = match opened {
+            Ok(opened) => opened,
             Err(e) => {
-                job.set_part_path(None);
+                parts.remove(&part);
                 return Err(e);
             }
         };
+        // Cancelled (or the app exiting) while the file was being created.
+        if job.is_cancelled() {
+            drop(file);
+            let gone = part.clone();
+            let _ = tokio::task::spawn_blocking(move || fs::remove_file(gone)).await;
+            parts.remove(&part);
+            return Err(cancelled());
+        }
         let (tx, rx) = mpsc::channel(CHUNK_QUEUE);
         let failure = Arc::new(Mutex::new(None));
-        let shared = failure.clone();
-        let writer = tokio::task::spawn_blocking(move || {
-            run_writer(file, rx, &part, &target, &shared)
-        });
+        let writer = Writer {
+            part,
+            target,
+            how: if replace { Finish::Replace } else { Finish::Keep },
+            parts,
+            failure: failure.clone(),
+        };
+        let writer = tokio::task::spawn_blocking(move || writer.run(file, rx));
         Ok(FileSink {
             tx,
             writer,
@@ -169,8 +247,8 @@ impl FileSink {
             .unwrap_or_else(writer_gone))
     }
 
-    /// Writes what is queued, flushes, syncs and renames the part file to the chosen
-    /// name; returns the bytes written. On error the part file is removed.
+    /// Writes what is queued, flushes, syncs and moves the part file to the chosen name;
+    /// returns the bytes written. On error the part file is removed.
     pub async fn commit(self) -> AppResult<u64> {
         let FileSink { tx, writer, .. } = self;
         // A closed channel means the writer already failed: its error comes from `writer`.
@@ -198,7 +276,7 @@ mod tests {
 
     /// The file names in `dir`, sorted.
     fn names(dir: &Path) -> Vec<String> {
-        let mut v: Vec<String> = std::fs::read_dir(dir)
+        let mut v: Vec<String> = fs::read_dir(dir)
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
@@ -240,12 +318,40 @@ mod tests {
         let listed = names(dir.path());
         assert_eq!(listed.len(), 1);
         assert!(is_part_of(&listed[0], "out.csv"), "{listed:?}");
+        assert_eq!(job.part_paths().list(), vec![dir.path().join(&listed[0])]);
         sink.write(b"a,b\r\n".to_vec()).await.unwrap();
         sink.write(b"1,2\r\n".to_vec()).await.unwrap();
         assert!(!target.exists(), "nothing under the chosen name before commit");
         assert_eq!(sink.commit().await.unwrap(), 10);
-        assert_eq!(std::fs::read_to_string(&target).unwrap(), "a,b\r\n1,2\r\n");
+        assert_eq!(fs::read_to_string(&target).unwrap(), "a,b\r\n1,2\r\n");
         assert_eq!(names(dir.path()), vec!["out.csv"]);
+        assert!(job.part_paths().list().is_empty(), "no part left to clean up");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn part_file_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let dir = tempfile::tempdir().unwrap();
+        let t = Transfers::new();
+        let job = t.begin("w", JobKind::Export).unwrap();
+        let targets = [
+            (dir.path().join("new.csv"), false),
+            (dir.path().join("old.csv"), true),
+        ];
+        for (target, existed) in targets {
+            if existed {
+                fs::write(&target, "old").unwrap();
+                fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
+            }
+            let sink = FileSink::create(target.clone(), &job).await.unwrap();
+            let part = job.part_paths().list().pop().unwrap();
+            assert_eq!(mode(&part), 0o600, "{}", part.display());
+            sink.write(b"x".to_vec()).await.unwrap();
+            sink.commit().await.unwrap();
+            assert_eq!(mode(&target), 0o600, "{}", target.display());
+        }
     }
 
     #[tokio::test]
@@ -259,12 +365,13 @@ mod tests {
         sink.write(b"[\n".to_vec()).await.unwrap();
         sink.abort().await;
         assert!(names(dir.path()).is_empty());
+        assert!(job.part_paths().list().is_empty());
 
         let sink = FileSink::create(target.clone(), &job).await.unwrap();
         sink.write(b"[\n".to_vec()).await.unwrap();
         drop(sink);
         tokio::time::timeout(Duration::from_secs(10), async {
-            while !names(dir.path()).is_empty() {
+            while !names(dir.path()).is_empty() || !job.part_paths().list().is_empty() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
@@ -277,43 +384,65 @@ mod tests {
         let err = FileSink::create(target, &cancelled).await.err().unwrap();
         assert_eq!(err.kind, ErrorKind::Cancelled);
         assert!(names(dir.path()).is_empty());
+        assert!(cancelled.part_paths().list().is_empty());
     }
 
     #[tokio::test]
     async fn existing_target_is_replaced_only_at_commit() {
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("out.sql");
-        std::fs::write(&target, "old").unwrap();
+        fs::write(&target, "old").unwrap();
         let t = Transfers::new();
         let job = t.begin("w", JobKind::Export).unwrap();
 
         let sink = FileSink::create(target.clone(), &job).await.unwrap();
         sink.write(b"new".to_vec()).await.unwrap();
-        assert_eq!(std::fs::read_to_string(&target).unwrap(), "old");
+        assert_eq!(fs::read_to_string(&target).unwrap(), "old");
         sink.abort().await;
-        assert_eq!(std::fs::read_to_string(&target).unwrap(), "old");
+        assert_eq!(fs::read_to_string(&target).unwrap(), "old");
         assert_eq!(names(dir.path()), vec!["out.sql"]);
 
         let sink = FileSink::create(target.clone(), &job).await.unwrap();
         sink.write(b"new".to_vec()).await.unwrap();
-        assert_eq!(std::fs::read_to_string(&target).unwrap(), "old");
+        assert_eq!(fs::read_to_string(&target).unwrap(), "old");
         sink.commit().await.unwrap();
-        assert_eq!(std::fs::read_to_string(&target).unwrap(), "new");
+        assert_eq!(fs::read_to_string(&target).unwrap(), "new");
         assert_eq!(names(dir.path()), vec!["out.sql"]);
+    }
+
+    /// Two exports of `items` both propose `items.csv`, and the dialog asked neither time
+    /// (no file yet): the second to finish must not replace the first.
+    #[tokio::test]
+    async fn target_created_meanwhile_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("items.csv");
+        let t = Transfers::new();
+        let job = t.begin("w", JobKind::Export).unwrap();
+        let first = FileSink::create(target.clone(), &job).await.unwrap();
+        let second = FileSink::create(target.clone(), &job).await.unwrap();
+        first.write(b"first".to_vec()).await.unwrap();
+        second.write(b"second".to_vec()).await.unwrap();
+        assert_eq!(second.commit().await.unwrap(), 6);
+        let err = first.commit().await.unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Io);
+        assert!(err.message.contains("items.csv"), "{}", err.message);
+        assert_eq!(fs::read_to_string(&target).unwrap(), "second");
+        assert_eq!(names(dir.path()), vec!["items.csv"], "no part left");
+        assert!(job.part_paths().list().is_empty());
     }
 
     #[tokio::test]
     async fn writer_error_surfaces_as_io() {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().join("exports");
-        std::fs::create_dir(&dir).unwrap();
+        fs::create_dir(&dir).unwrap();
         let target = dir.join("out.csv");
         let t = Transfers::new();
         let job = t.begin("w", JobKind::Export).unwrap();
         let sink = FileSink::create(target.clone(), &job).await.unwrap();
         sink.write(vec![b'x'; CHUNK_BYTES]).await.unwrap();
         // The folder disappears while the export runs.
-        std::fs::remove_dir_all(&dir).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
         let mut result = Ok(());
         for _ in 0..4 {
             result = sink.write(vec![b'y'; CHUNK_BYTES]).await;

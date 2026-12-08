@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 use std::ops::Deref;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -46,8 +46,8 @@ pub struct Job {
     finished: watch::Sender<bool>,
     /// The connection the job runs on, once it has one.
     canceller: Mutex<Option<Arc<dyn Canceller>>>,
-    /// The part file being written, removed at app exit.
-    part_path: Mutex<Option<PathBuf>>,
+    /// The part files being written, removed at app exit.
+    parts: PartPaths,
 }
 
 impl std::fmt::Debug for Job {
@@ -77,7 +77,7 @@ impl Job {
             cancelling: AtomicBool::new(false),
             finished: watch::Sender::new(false),
             canceller: Mutex::new(None),
-            part_path: Mutex::new(None),
+            parts: PartPaths::default(),
         }
     }
 
@@ -99,14 +99,38 @@ impl Job {
         *lock(&self.canceller) = Some(canceller);
     }
 
-    /// The part file the job writes (removed by [`Transfers::shutdown`]), `None` once it
-    /// was renamed or removed.
-    pub fn set_part_path(&self, path: Option<PathBuf>) {
-        *lock(&self.part_path) = path;
+    /// The part files the job writes (removed by [`Transfers::shutdown`]): a writer adds
+    /// its part before creating it and removes it once renamed or deleted.
+    pub fn part_paths(&self) -> PartPaths {
+        self.parts.clone()
     }
 
     fn canceller(&self) -> Option<Arc<dyn Canceller>> {
         lock(&self.canceller).clone()
+    }
+}
+
+/// The part files of one job (a job may write several, e.g. a dump then its gzip). A
+/// shared handle: a writer thread keeps it to remove its part once done.
+#[derive(Clone, Default)]
+pub struct PartPaths(Arc<Mutex<Vec<PathBuf>>>);
+
+impl PartPaths {
+    pub fn add(&self, path: PathBuf) {
+        lock(&self.0).push(path);
+    }
+
+    pub fn remove(&self, path: &Path) {
+        lock(&self.0).retain(|p| p != path);
+    }
+
+    /// The registered paths (tests, diagnostics).
+    pub fn list(&self) -> Vec<PathBuf> {
+        lock(&self.0).clone()
+    }
+
+    fn take_all(&self) -> Vec<PathBuf> {
+        std::mem::take(&mut *lock(&self.0))
     }
 }
 
@@ -256,8 +280,9 @@ impl Transfers {
     pub fn shutdown(&self) {
         let jobs: Vec<Arc<Job>> = lock(&self.jobs).values().cloned().collect();
         for job in jobs {
+            // Flag first: a writer creating its part checks it after the file exists.
             job.cancelled.store(true, SeqCst);
-            if let Some(part) = lock(&job.part_path).take() {
+            for part in job.parts.take_all() {
                 let _ = std::fs::remove_file(part);
             }
         }
@@ -464,16 +489,24 @@ mod tests {
     #[test]
     fn shutdown_removes_part_files() {
         let dir = tempfile::tempdir().unwrap();
-        let part = dir.path().join(".out.csv.0123abcd.tablemax-part");
+        let part = dir.path().join(".out.sql.0123abcd.tablemax-part");
+        let gzip = dir.path().join(".out.sql.gz.4567cdef.tablemax-part");
         std::fs::write(&part, "half a file").unwrap();
+        std::fs::write(&gzip, "half a gzip").unwrap();
         let kept = dir.path().join("out.csv");
         std::fs::write(&kept, "a finished export").unwrap();
         let t = Transfers::new();
         let writing = t.begin("w", JobKind::Export).unwrap();
-        writing.set_part_path(Some(part.clone()));
+        writing.part_paths().add(part.clone());
+        writing.part_paths().add(gzip.clone());
+        let done = dir.path().join(".done.csv.89abcdef.tablemax-part");
+        writing.part_paths().add(done.clone());
+        writing.part_paths().remove(&done);
+        assert_eq!(writing.part_paths().list(), vec![part.clone(), gzip.clone()]);
         let idle = t.begin("w", JobKind::Import).unwrap();
         t.shutdown();
-        assert!(!part.exists());
+        assert!(!part.exists() && !gzip.exists());
+        assert!(writing.part_paths().list().is_empty());
         assert!(kept.exists());
         assert!(writing.is_cancelled() && idle.is_cancelled());
         // A second call (or a part already gone) is harmless.
