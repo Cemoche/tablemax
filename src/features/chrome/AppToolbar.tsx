@@ -4,6 +4,7 @@ import { createPortal } from "react-dom";
 import * as ipc from "../../lib/ipc";
 import { type KeymapActionId, useAction, useEffectiveShortcut } from "../../lib/keymap";
 import { formatShortcut } from "../../lib/platform";
+import { hasSystemTitleBar } from "../../lib/windowFrame";
 import { softDisabled } from "../../lib/softDisabled";
 import { strings } from "../../lib/strings";
 import { type TipProps, tip } from "../../lib/tooltip";
@@ -13,21 +14,22 @@ import { useChrome, useOnRequest } from "../../stores/chrome";
 import { useConnections } from "../../stores/connections";
 import { usePendingChanges } from "../../stores/pendingChanges";
 import { runHasResults, useQueryRuns } from "../../stores/queryRuns";
-import { useSettings } from "../../stores/settings";
 import { type Workspace, capabilitiesOf, useWorkspaces } from "../../stores/workspaces";
 import { focusActiveTab } from "../workspace/focusActiveTab";
 import { ConfirmDialog } from "../workspace/ConfirmDialog";
+import { tableLabel } from "../workspace/tabInfo";
 import { ConnectionPopover } from "./ConnectionPopover";
 import { SafeModeMenu } from "./SafeModeMenu";
 import { StatusPill } from "./StatusPill";
 import { ICON, iconButton, pillGroup } from "./toolbarStyles";
+import { TransferCenter } from "../transfer/TransferCenter";
 import { WindowControls } from "./WindowControls";
 import { toggleMaximize, useTrackMaximized } from "./windowState";
 
 const t = strings.toolbar;
 
-/** Presses on these never move the window. */
-const INTERACTIVE = "button, a, input, select, textarea, [role='menu'], [role='dialog']";
+/** Presses on these never move the window (an alert: the safe mode save error). */
+const INTERACTIVE = "button, a, input, select, textarea, [role='menu'], [role='dialog'], [role='alert']";
 
 function Group({ label, children }: { label: string; children: ReactNode }) {
   return (
@@ -70,7 +72,8 @@ interface Props {
  * restores it.
  */
 export function AppToolbar({ workspace, connectError = null, onEditConnection }: Props) {
-  const systemTitleBar = useSettings((s) => s.systemTitleBar);
+  // Our title bar (window buttons, drag, double-press maximize) only on a frameless window.
+  const ownBar = !hasSystemTitleBar();
   useTrackMaximized();
   useAction("workspace.reload", () => reloadWorkspace(workspace));
   const settingsHint = useHint(strings.settings.open, "settings.open");
@@ -78,7 +81,9 @@ export function AppToolbar({ workspace, connectError = null, onEditConnection }:
   const columnShown = useWorkspaces((s) => s.workspaces.length > 0);
 
   const onMouseDown = (e: MouseEvent<HTMLElement>) => {
-    if (systemTitleBar || e.button !== 0) return;
+    // Only presses 1 and 2 count, as in Tauri's own drag regions: a third one (detail 3+)
+    // would move the window the second press just maximized, a drag to restore it (#153).
+    if (!ownBar || e.button !== 0 || e.detail > 2) return;
     // React events bubble along the React tree, portals included: a press in a portalled
     // dialog or popover (its overlay too) is not on the toolbar.
     if (!e.currentTarget.contains(e.target as Node)) return;
@@ -112,7 +117,9 @@ export function AppToolbar({ workspace, connectError = null, onEditConnection }:
           <span className="flex-1 text-center font-semibold text-text-2">{strings.appName}</span>
         </>
       )}
-      {!systemTitleBar && <WindowControls />}
+      {/* Per application: also on the connections screen, while a transfer exists. */}
+      <TransferCenter />
+      {ownBar && <WindowControls />}
     </header>
   );
 }
@@ -175,11 +182,17 @@ function WorkspaceTools({
   // in a field: not there), Reload the table tab only, Reconnect a disconnected workspace.
   // Discard's shortcut asks first (one Shift away from Ctrl+Backspace, and no undo); its
   // button, a deliberate press, discards at once. Enter discards, Escape / Cancel keep.
-  const [discardAsk, setDiscardAsk] = useState<{ tabId: string; count: number; back: Element | null } | null>(
-    null,
-  );
+  const [discardAsk, setDiscardAsk] = useState<{
+    tabId: string;
+    count: number;
+    back: Element | null;
+    /** The table, named in the question (split view: two tables may have pending changes). */
+    name: string;
+  } | null>(null);
   const askDiscard = (back: Element | null) => {
-    if (table && count > 0 && !busy && !committing) setDiscardAsk({ tabId: table.id, count, back });
+    if (table && count > 0 && !busy && !committing) {
+      setDiscardAsk({ tabId: table.id, count, back, name: tableLabel(table.object) });
+    }
   };
   useAction("grid.discard", () => askDiscard(document.activeElement), {
     enabled: table !== null,
@@ -403,7 +416,7 @@ function WorkspaceTools({
         createPortal(
           <ConfirmDialog
             title={strings.grid.discardTitle}
-            message={strings.grid.discardConfirm(discardAsk.count)}
+            message={strings.grid.discardConfirm(discardAsk.count, discardAsk.name)}
             confirmLabel={strings.grid.discardOk}
             cancelLabel={strings.grid.discardCancel}
             initialFocus="confirm"

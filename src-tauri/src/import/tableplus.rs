@@ -131,6 +131,7 @@ impl Parsed {
             ssh: None,
             safe_mode: None,
             mongo: None,
+            redis: None,
         };
         if kind == DriverKind::Sqlite {
             config.sqlite_path = Some(text(obj, "DatabasePath")).filter(|p| !p.is_empty());
@@ -219,6 +220,7 @@ fn default_port(kind: DriverKind) -> u16 {
         DriverKind::MySql | DriverKind::MariaDb => 3306,
         DriverKind::Sqlite => 0,
         DriverKind::MongoDb => 27017,
+        DriverKind::Redis => 6379,
     }
 }
 

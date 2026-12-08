@@ -12,7 +12,7 @@ import { useChrome } from "../../stores/chrome";
 import { useConnections } from "../../stores/connections";
 import { useQueryRuns } from "../../stores/queryRuns";
 import { DEFAULT_SETTINGS, useSettings } from "../../stores/settings";
-import { type Workspace, useWorkspaces } from "../../stores/workspaces";
+import { type Workspace, sqlCapabilities, useWorkspaces } from "../../stores/workspaces";
 import type { DataGridProps } from "../grid/DataGrid";
 import { runEditorCommand } from "./editorCommands";
 import { QueryTab } from "./QueryTab";
@@ -313,6 +313,47 @@ test("a query tab keeps its database: a lost session reopens there after a datab
   await waitFor(() => expect(ipc.sqlExecute).toHaveBeenCalledTimes(2));
   expect(ipc.sqlSessionOpen).toHaveBeenLastCalledWith("w1", "app");
   expect(useWorkspaces.getState().workspaces[0].tabs[0]).toMatchObject({ sqlSessionId: "s2", database: "app" });
+});
+
+test("tab_keeps_its_database_when_the_workspace_switches", async () => {
+  // SQL Server switches database like PostgreSQL: the capability decides, not the dialect.
+  vi.mocked(ipc.sqlSessionClose).mockResolvedValue(undefined);
+  await setup("select 1", "sqlServer");
+  act(() => useWorkspaces.setState((s) => ({ workspaces: s.workspaces.map((w) => ({ ...w, database: "app" })) })));
+  await runAll();
+  await waitFor(() => expect(ipc.sqlExecute).toHaveBeenCalledTimes(1));
+  expect(ipc.sqlSessionOpen).toHaveBeenLastCalledWith("w1", "app");
+  expect(useWorkspaces.getState().workspaces[0].tabs[0]).toMatchObject({ sqlSessionId: "s1", database: "app" });
+  act(() => {
+    emit({ event: "statementFailed", data: { index: 0, error: { kind: "connectionLost", message: "lost" } } });
+    emit({ event: "batchFinished", data: { cancelled: false } });
+  });
+  // The workspace moved to another database meanwhile: the tab reopens on its own.
+  act(() => useWorkspaces.setState((s) => ({ workspaces: s.workspaces.map((w) => ({ ...w, database: "other" })) })));
+  vi.mocked(ipc.sqlSessionOpen).mockResolvedValue("s2");
+  await runAll();
+  await waitFor(() => expect(ipc.sqlExecute).toHaveBeenCalledTimes(2));
+  expect(ipc.sqlSessionOpen).toHaveBeenLastCalledWith("w1", "app");
+  expect(useWorkspaces.getState().workspaces[0].tabs[0]).toMatchObject({ sqlSessionId: "s2", database: "app" });
+});
+
+test("the reported capabilities decide whether a query tab pins a database, not the dialect", async () => {
+  // A PostgreSQL-dialect connection whose backend says it does not switch database.
+  const r = await setup("select 1");
+  r.unmount();
+  const ws = {
+    ...useWorkspaces.getState().workspaces[0],
+    database: "app",
+    capabilities: { ...sqlCapabilities("postgres"), databaseSwitch: false },
+  };
+  useWorkspaces.setState({ workspaces: [ws] });
+  const tab = ws.tabs[0];
+  if (tab.kind !== "query") throw new Error("x");
+  render(<QueryTab workspace={ws} tab={tab} />);
+  await act(async () => {});
+  await runAll();
+  await waitFor(() => expect(ipc.sqlExecute).toHaveBeenCalled());
+  expect(ipc.sqlSessionOpen).toHaveBeenCalledWith("w1", null);
 });
 
 test("only PostgreSQL query tabs pin a database", async () => {
@@ -634,8 +675,35 @@ test("the format command formats the whole text, and a parse error leaves it unt
   act(() => {
     runEditorCommand("t1", "format");
   });
-  expect(await screen.findByRole("status")).toHaveTextContent(strings.query.formatFailed);
+  await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent(strings.query.formatFailed));
   expect(view.state.doc.toString()).toBe("select (1");
+});
+
+test("the tab's notice is a live region already there, empty, before its first message (#42)", async () => {
+  editorMode.real = true;
+  await setup("select (1");
+  const region = screen.getByRole("status");
+  expect(region).toBeEmptyDOMElement();
+  act(() => {
+    runEditorCommand("t1", "format");
+  });
+  await waitFor(() => expect(region).toHaveTextContent(strings.query.formatFailed));
+  expect(screen.getByRole("status")).toBe(region);
+});
+
+test("the format command formats T-SQL in the real editor (brackets, N'…', TOP)", async () => {
+  editorMode.real = true;
+  await setup("select top 5 [my col], N'it''s' from [dbo].[t] where a = 1", "sqlServer");
+  const view = editorView();
+  act(() => {
+    expect(runEditorCommand("t1", "format")).toBe(true);
+  });
+  // sql-formatter's "transactsql": the brackets and the N prefix are kept as they are.
+  await waitFor(() =>
+    expect(view.state.doc.toString()).toBe(
+      "SELECT\n  TOP 5 [my col],\n  N'it''s'\nFROM\n  [dbo].[t]\nWHERE\n  a = 1",
+    ),
+  );
 });
 
 test("formatting is refused for MySQL text with DELIMITER lines (sql-formatter would break them)", async () => {
@@ -646,7 +714,7 @@ test("formatting is refused for MySQL text with DELIMITER lines (sql-formatter w
   act(() => {
     runEditorCommand("t1", "format");
   });
-  expect(await screen.findByRole("status")).toHaveTextContent(strings.query.formatDelimiter);
+  await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent(strings.query.formatDelimiter));
   expect(view.state.doc.toString()).toBe(sql);
   // A selection inside the `//` region is refused too, even without the DELIMITER line.
   act(() => view.dispatch({ selection: { anchor: 13, head: 13 + "create procedure p()".length } }));
@@ -1118,6 +1186,62 @@ describe("row details of the results (#115)", () => {
     });
     expect(panel()).toBeNull();
     expect(useChrome.getState().rowDetailsOpen).toBe(true);
+  });
+});
+
+describe("schema changes refresh the sidebar (#40)", () => {
+  const finished = (index: number) =>
+    emit({ event: "statementFinished", data: { index, outcome: { result: null, rowsAffected: 0, elapsedMs: 1 } } });
+
+  test("a batch with a successful CREATE reloads the sidebar and rebuilds the catalog, once at its end", async () => {
+    useChrome.setState({ reloads: {} });
+    await setup("create function f() returns int as $$ select 1 $$ language sql; select 1");
+    await runAll();
+    await waitFor(() => expect(ipc.sqlExecute).toHaveBeenCalled());
+    act(() => finished(0));
+    expect(useChrome.getState().reloads.w1).toBeUndefined();
+    act(() => {
+      emit({ event: "statementFinished", data: { index: 1, outcome: { result: rs(1), rowsAffected: null, elapsedMs: 1 } } });
+      emit({ event: "batchFinished", data: { cancelled: false } });
+      resolveExec();
+    });
+    expect(useChrome.getState().reloads.w1).toBe(1);
+    expect(ipc.catalogGet).toHaveBeenLastCalledWith("w1", "public", true);
+  });
+
+  test("also when the tab is no longer shown when the batch ends", async () => {
+    useChrome.setState({ reloads: {} });
+    const { unmount } = await setup("drop table t");
+    await runAll();
+    await waitFor(() => expect(ipc.sqlExecute).toHaveBeenCalled());
+    unmount();
+    act(() => {
+      finished(0);
+      emit({ event: "batchFinished", data: { cancelled: false } });
+      resolveExec();
+    });
+    expect(useChrome.getState().reloads.w1).toBe(1);
+  });
+
+  test("a failed CREATE or a batch of queries does not", async () => {
+    useChrome.setState({ reloads: {} });
+    await setup("create table t (id int); select 1");
+    await runAll();
+    await waitFor(() => expect(ipc.sqlExecute).toHaveBeenCalled());
+    act(() => {
+      emit({ event: "statementFailed", data: { index: 0, error: { kind: "query", message: "exists" } } });
+      emit({ event: "batchFinished", data: { cancelled: false } });
+      resolveExec();
+    });
+    expect(useChrome.getState().reloads.w1).toBeUndefined();
+    await runAll();
+    await waitFor(() => expect(ipc.sqlExecute).toHaveBeenCalledTimes(2));
+    act(() => {
+      emit({ event: "statementFinished", data: { index: 1, outcome: { result: rs(1), rowsAffected: null, elapsedMs: 1 } } });
+      emit({ event: "batchFinished", data: { cancelled: false } });
+      resolveExec();
+    });
+    expect(useChrome.getState().reloads.w1).toBeUndefined();
   });
 });
 

@@ -2,6 +2,7 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { expect, test, vi } from "vitest";
 import { ConfirmDialog } from "./ConfirmDialog";
+import { expectModalFocus } from "../../test/modalFocus";
 
 const setup = (initialFocus?: "cancel" | "confirm") => {
   const onConfirm = vi.fn();
@@ -64,4 +65,10 @@ test("a held Escape acts once: its repeats keep the question open, a fresh press
   expect(onCancel).not.toHaveBeenCalled();
   expect(fireEvent.keyDown(dialog, { key: "Escape" })).toBe(false);
   expect(onCancel).toHaveBeenCalledOnce();
+});
+
+test("focus: Tab and Shift+Tab stay inside, even from the body, and closing gives the focus back to the opener (#42)", async () => {
+  await expectModalFocus(
+    <ConfirmDialog title="Discard?" message="m" confirmLabel="Discard" cancelLabel="Cancel" onConfirm={vi.fn()} onCancel={vi.fn()} />,
+  );
 });

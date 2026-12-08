@@ -14,12 +14,27 @@ export const LIMIT_MAX = SETTINGS_BOUNDS.pageSize.max;
 
 const nf = new Intl.NumberFormat("en-US");
 
+/**
+ * The page to load next while looking for the last page with rows: page `lo` has rows (or
+ * is page 0), page `hi` loaded empty. `guess` (from a count, exact or estimated) is tried
+ * first when it falls below `hi`; else the gap is halved, so a search takes a few requests.
+ */
+export function pastEndProbe(lo: number, hi: number, guess: number | null): number {
+  if (hi - lo <= 1) return lo;
+  if (guess !== null && guess < hi) return Math.max(lo, guess);
+  return Math.floor((lo + hi) / 2);
+}
+
 /** With filters an estimate is the capped count (at least that many rows): "<threshold>+" (the exact count threshold setting). */
 export function formatRowCount(c: RowCount | null, filtered = false): string {
   if (!c) return strings.grid.countUnknown;
   if (c.t === "exact") return nf.format(c.v);
   return filtered ? strings.grid.countAtLeast(c.v) : strings.grid.estimatePrefix + nf.format(c.v);
 }
+
+/** Which rows a page of `object` holds, all but their place: the table, filters and how they join. */
+export const pageFiltersKey = (object: ObjectRef, filters: Filter[], combine: FilterCombine = "and") =>
+  JSON.stringify([object.schema, object.name, filters, combine]);
 
 export function usePagedTable(
   workspaceId: string,
@@ -28,12 +43,12 @@ export function usePagedTable(
   wantedPageSize = DEFAULT_PAGE_SIZE,
 ) {
   // The tab latches its page size in its view (it survives tab switches, like the pending
-  // changes): a new setting is adopted only while nothing is pending (paging is refused then,
-  // and the offsets stay consistent), and always restarts at page 0. A limit chosen in the
-  // page popover replaces the setting for the tab.
+  // changes): a new setting is adopted only while no row change is pending (paging is refused
+  // then, and the offsets stay consistent; structure changes leave paging free), and always
+  // restarts at page 0. A limit chosen in the page popover replaces the setting for the tab.
   const view = useGridViews((s) => s.views[tabId]) ?? useGridViews.getState().getView(tabId);
   const pageSize = view.limit ?? view.pageSize ?? wantedPageSize;
-  const pendingCount = usePendingChanges((s) => s.count(tabId));
+  const pendingCount = usePendingChanges((s) => s.rowCount(tabId));
   const ownLimit = view.limit !== undefined;
   useEffect(() => {
     if (ownLimit) return;
@@ -48,6 +63,8 @@ export function usePagedTable(
   const startOffset = view.startOffset ?? 0;
   const offset = startOffset + page * pageSize;
   const [result, setResult] = useState<ResultSet | null>(null);
+  /** `pageFiltersKey` of the request `result` answers (the view may already ask for another). */
+  const [resultKey, setResultKey] = useState<string | null>(null);
   const [rowCount, setRowCount] = useState<RowCount | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<AppError | null>(null);
@@ -55,15 +72,30 @@ export function usePagedTable(
   const [tick, setTick] = useState(0);
   const seq = useRef(0);
   const countSeq = useRef(0);
+  /** The last count shown, for a page that loads past the end. */
+  const lastCount = useRef<RowCount | null>(null);
 
   const sortCol = sort?.[0] ?? null;
   const sortDir = sort?.[1] ?? null;
   // Effects depend on the filters' content (and how they are joined), not on the array's identity.
   const filterKey = JSON.stringify([filters, combine]);
+  /** The rows a page number refers to (all but the number; a reload starts afresh). */
+  const viewKey = JSON.stringify([workspaceId, object.schema, object.name, sort, filterKey, pageSize, startOffset, tick]);
+  /**
+   * A page past the end (its rows deleted, here or elsewhere) loaded empty: the last page
+   * with rows is looked for between `lo` (has rows, or is page 0) and `hi` (empty). The
+   * pages probed meanwhile are not shown, and do not unlock a tab waiting for its reload.
+   */
+  const search = useRef<{ key: string; lo: number; hi: number } | null>(null);
+  /** The last page shown with rows: Next from it to an empty page comes straight back. */
+  const lastShown = useRef<{ key: string; page: number } | null>(null);
+  /** A page known to be empty after the one shown: Next stops there (an estimate cannot tell). */
+  const [emptyAfter, setEmptyAfter] = useState<{ key: string; page: number } | null>(null);
 
   useEffect(() => {
     const mine = ++seq.current;
     const started = performance.now();
+    const requestKey = pageFiltersKey(object, filters, combine);
     // A page requested after a commit ended unlocks the tab once it settles.
     const pending = usePendingChanges.getState();
     const epoch = pending.epochOf(tabId);
@@ -79,14 +111,45 @@ export function usePagedTable(
       })
       .then((r) => {
         if (mine !== seq.current) return;
+        const views = useGridViews.getState();
+        const v = views.getView(tabId);
+        const at = (v.startOffset ?? 0) + v.page * pageSize === offset ? v.page : null;
+        const probing = search.current?.key === viewKey ? search.current : null;
+        // Past the end: probe for the last page with rows instead of showing this one. Not
+        // while row changes are pending (they belong to the rows shown).
+        if (at !== null && at > 0 && usePendingChanges.getState().rowCount(tabId) === 0) {
+          let next: number | null = null;
+          if (r.rows.length === 0) {
+            const shown = lastShown.current?.key === viewKey ? lastShown.current.page : null;
+            const from = probing?.lo ?? shown;
+            const lo = from !== null && from < at ? from : 0;
+            // The count guides the first step only (it may predate a commit).
+            const c = probing ? null : lastCount.current;
+            search.current = { key: viewKey, lo, hi: at };
+            next = pastEndProbe(lo, at, c ? Math.ceil((c.v - startOffset) / pageSize) - 1 : null);
+          } else if (probing && r.rows.length === pageSize && probing.hi - at > 1) {
+            // A full page below the empty one: the last page is further on.
+            search.current = { key: viewKey, lo: at, hi: probing.hi };
+            next = pastEndProbe(at, probing.hi, null);
+          }
+          if (next !== null) {
+            views.setView(tabId, { page: next });
+            return;
+          }
+        }
+        search.current = null;
+        if (probing) setEmptyAfter({ key: viewKey, page: probing.hi });
+        if (at !== null && r.rows.length > 0) lastShown.current = { key: viewKey, page: at };
         pending.pageSettled(tabId, epoch, true);
         setResult(r);
+        setResultKey(requestKey);
         setError(null);
         setElapsedMs(Math.round(performance.now() - started));
         setLoading(false);
       })
       .catch((e) => {
         if (mine !== seq.current) return;
+        search.current = null;
         pending.pageSettled(tabId, epoch, false);
         setError(toAppError(e));
         setLoading(false);
@@ -124,7 +187,13 @@ export function usePagedTable(
   const pageCount = rowCount ? Math.max(1, Math.ceil((rowCount.v - startOffset) / pageSize)) : page + 1;
   // An estimate (or a capped filtered count) may be off either way: only a full page
   // offers the next one.
-  const hasNext = !rowCount || rowCount.t === "estimate" ? fullPage : offset + pageSize < rowCount.v;
+  // A page found empty after this one (a search past the end) stops Next there.
+  const endKnown = emptyAfter?.key === viewKey && page + 1 >= emptyAfter.page;
+  const hasNext =
+    !endKnown && (!rowCount || rowCount.t === "estimate" ? fullPage : offset + pageSize < rowCount.v);
+  useEffect(() => {
+    lastCount.current = rowCount;
+  }, [rowCount]);
 
   // Page, sort and filter changes are refused while changes are pending (they would apply to
   // rows the user no longer sees); guardPending flags the tab with the reason.
@@ -204,9 +273,14 @@ export function usePagedTable(
   const reload = useCallback(() => {
     if (usePendingChanges.getState().guardReload(tabId)) setTick((t) => t + 1);
   }, [tabId]);
+  // The Retry of a failed load: the same page again, also while changes are pending (it
+  // replaces no page the changes were made on, as when the tab is shown again).
+  const retry = useCallback(() => setTick((t) => t + 1), []);
 
   return {
     result,
+    /** Which request `result` answers (`pageFiltersKey`). */
+    resultKey,
     page,
     pageCount,
     hasNext,
@@ -227,6 +301,7 @@ export function usePagedTable(
     nextPage,
     prevPage,
     reload,
+    retry,
     loading,
     error,
     elapsedMs,

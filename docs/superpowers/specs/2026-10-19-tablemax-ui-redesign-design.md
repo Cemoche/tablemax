@@ -757,6 +757,16 @@ conflit avec un raccourci courant du bureau GNOME (Ctrl+Alt+flèches) est évit�
 > all des colonnes, Edit / Reconnect du popover de connexion, Clear de l'historique, Undo
 > des changements en attente, Refresh de la structure, boutons des dialogues).
 
+> Amendement 2026-12-08 (#40) : un lot d'un onglet SQL où un `CREATE`, `ALTER`, `DROP` ou
+> `RENAME` a réussi recharge la barre latérale et le catalogue de complétion à sa fin (comme
+> Refresh), même si l'onglet n'est plus affiché. Un clic (ou Espace) sur une fonction la
+> sélectionne seulement ; Entrée, le double clic, Maj+F10 et la touche Menu ouvrent son menu.
+> Un menu ouvert se ferme quand les listes se rechargent ou que le schéma ou la base change. La
+> liste des bases (`Ctrl+K`) montre toujours la base courante, même absente de la liste du
+> serveur. Un changement de base pose base, schémas et schéma d'un coup ; un échec des schémas
+> après un changement réussi s'affiche en bandeau du workspace ; un second changement pendant
+> qu'un autre tourne est refusé avec un message.
+
 > Amendement 2026-12-08 (#154) : barre latérale dans l'ordre de TablePlus, **Functions, Tables,
 > Views** (Functions toujours masqué sans fonction) ; les tables attendent les fonctions au plus
 > 250 ms après leur propre réponse (en général les deux arrivent ensemble et rien ne bouge), une
@@ -877,6 +887,30 @@ conflit avec un raccourci courant du bureau GNOME (Ctrl+Alt+flèches) est évit�
 > Reload) ; `grid.setValue` passe par l'`activateCell` de Glide et reste soumis à la règle.
 > `DataGrid.test.tsx` compare `GRID_KEYS` aux raccourcis de Glide 6.0.3 et la liste du keydown.
 
+> Amendement 2026-12-08 (#41) : les touches propres à CodeMirror dans l'éditeur SQL
+> (`EDITOR_KEYS`, par plateforme : Ctrl+F chercher, Ctrl+Z / Ctrl+Y annuler / rétablir,
+> Ctrl+D occurrence suivante, Alt / Ctrl + flèches, F3, F8…) sont refusées par Settings
+> (enregistreur) et signalées (raccourci enregistré, jamais réécrit, « the SQL editor ») pour
+> les actions qui agissent dans l'éditeur : celles de l'éditeur (son keymap passe avant celui
+> de CodeMirror) et les actions `global` / `queryTab` (leur écouteur de fenêtre agit aussi),
+> sauf Back / Forward qui ignorent les touches tapées dans un champ (`SKIP_IN_EDITOR_ACTIONS`).
+> Les touches que l'éditeur cède déjà à l'application (Ctrl+Enter, Ctrl+I, Ctrl+/, Ctrl+[ / ],
+> Ctrl+Shift+K, Ctrl+Espace) restent libres ; l'éditeur abandonne aussi les touches de
+> repli de CodeMirror (pas de gouttière de repli, et Ctrl+Shift+[ / ] sont les touches des
+> workspaces hors macOS). Ctrl+C / Ctrl+X / Ctrl+V (copier, couper, coller : la grille, l'éditeur
+> et tous les champs) sont refusées à toutes les actions (« copy, cut and paste »).
+> `SqlEditor.keys.test.tsx` compare `EDITOR_KEYS` au keymap réel de l'éditeur. Les actions de
+> l'onglet de table sans `skipInEditable` (détail de ligne, Preview, Commit) peuvent encore
+> prendre une touche d'édition à un champ de cet onglet : hors de cette règle.
+
+> Amendement 2026-12-08 (#44) : un saut de clé étrangère vers une seule ligne la sélectionne
+> (le panneau de détail ouvert la montre) ; Back et Forward ne sélectionnent rien. Une clé dont
+> la valeur ne peut pas être retrouvée (binaire, texte coupé, `json` PostgreSQL) n'a pas de
+> lien : le menu de cellule montre « Open referenced row » désactivé avec la raison. Un onglet
+> de table filtré montre un entonnoir à côté de son titre, les filtres dans son info-bulle et
+> dans son nom accessible. Les entrées de copie disent quand les lignes copiées portent des
+> changements en attente (la copie montre ce qui est affiché).
+
 ## 6. Laissé au constructeur
 - Le jeu d'icônes libre (style traits fins, licence compatible GPL, livré dans le bundle) et le
   dessin de nos icônes d'objets.
@@ -891,3 +925,8 @@ conflit avec un raccourci courant du bureau GNOME (Ctrl+Alt+flèches) est évit�
   respectées.
 - La vérification visuelle : captures avant / après de chaque écran dans la PR, en sombre et en
   clair, sur un bureau Linux.
+
+> Amendement 2026-12-08 (#17, étape 1, #268) : le bouton de séparation de §2.3 est actif. Il
+> sépare le workspace en deux volets (`Ctrl+Shift+D`, « Split Pane Right » / « Close Split
+> Pane » dans l'info-bulle), chacun avec sa barre d'onglets ; spec et décisions :
+> `2026-12-08-tablemax-windowing-design.md`, partie A.

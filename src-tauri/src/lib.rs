@@ -18,11 +18,13 @@ pub mod settings;
 pub mod ssh;
 pub mod store;
 pub mod traffic;
+pub mod transfer;
 pub mod value;
+pub mod windows;
 
 use std::sync::Arc;
 
-use tauri::{Emitter, Manager};
+use tauri::Manager;
 
 use crate::manager::SessionManager;
 use crate::secrets::KeyringSecretStore;
@@ -68,6 +70,11 @@ pub fn run() {
             {
                 eprintln!("tablemax: could not update SQLite paths after the move: {}", e.message);
             }
+            // Before any command: the saved queries of a connection delete the app did not
+            // live to finish go back to their connection, or away with it.
+            for problem in saved_queries::recover_parked(&dir.join("queries"), |id| store.exists(id)) {
+                eprintln!("tablemax: could not recover saved queries: {problem}");
+            }
             let known_hosts = KnownHosts {
                 system: app
                     .path()
@@ -81,40 +88,37 @@ pub fn run() {
                     .with_queries_dir(dir.join("queries")),
             );
             app.manage(close_gate::CloseGate::default());
-            // The frameless window's saved interface size and title bar choice, applied
-            // before the page shows.
-            if let Some(main) = app.get_webview_window("main") {
-                commands::apply_window_settings(&main, &settings::load(&dir.join("settings.json")));
-            }
+            app.manage(windows::WindowRegistry::default());
+            // The main window, built here rather than by Tauri (`"create": false`), last so
+            // its page finds the state managed: with the saved title bar from its first frame
+            // (its page told which, `build_window`) and the saved interface size before the
+            // page shows.
+            let saved = settings::load(&dir.join("settings.json"));
+            let config = commands::main_window_config(&app.config().app.windows, &saved)
+                .ok_or("tauri.conf.json has no window labelled \"main\"")?;
+            let main = commands::build_window(app.handle(), &config)?;
+            app.state::<windows::WindowRegistry>().opened(main.label());
+            commands::apply_window_zoom(&main, &saved);
             Ok(())
         })
-        // Closing the main window waits for the frontend to flush its session (see
-        // `close_gate`); a 2 s fallback closes anyway.
-        .on_window_event(|window, event| {
-            use close_gate::{CLOSE_FALLBACK, CloseDecision, CloseGate, FLUSH_EVENT};
-            if window.label() != "main" {
-                return;
-            }
-            let tauri::WindowEvent::CloseRequested { api, .. } = event else {
-                return;
-            };
-            let gate = window.state::<CloseGate>();
-            match gate.on_close_requested() {
-                CloseDecision::Allow => {}
-                CloseDecision::Defer { first } => {
+        // Closing a window waits for its page to flush its session (see `close_gate`, one
+        // gate per window); a 2 s fallback closes anyway, unless the page holds the close
+        // while it asks about pending grid changes. The registry follows the open windows
+        // and their focus; a destroyed window leaves neither an entry nor a gate behind.
+        .on_window_event(|window, event| match event {
+            tauri::WindowEvent::CloseRequested { api, .. } => {
+                if close_gate::on_close_requested(window) {
                     api.prevent_close();
-                    if first {
-                        let _ = window.emit(FLUSH_EVENT, ());
-                        let w = window.clone();
-                        tauri::async_runtime::spawn(async move {
-                            tokio::time::sleep(CLOSE_FALLBACK).await;
-                            if w.state::<CloseGate>().confirm() {
-                                let _ = w.close();
-                            }
-                        });
-                    }
                 }
             }
+            tauri::WindowEvent::Focused(true) => {
+                window.state::<windows::WindowRegistry>().focused(window.label());
+            }
+            tauri::WindowEvent::Destroyed => {
+                window.state::<windows::WindowRegistry>().destroyed(window.label());
+                window.state::<close_gate::CloseGate>().forget(window.label());
+            }
+            _ => {}
         })
         .invoke_handler(tauri::generate_handler![
             commands::app_flags,
@@ -135,6 +139,7 @@ pub fn run() {
             commands::table_page,
             commands::table_count,
             commands::filters_preview_sql,
+            commands::documents_filter_with,
             commands::table_info,
             commands::table_ddl,
             commands::changes_preview,
@@ -145,6 +150,7 @@ pub fn run() {
             commands::sql_session_close,
             commands::sql_execute,
             commands::sql_cancel,
+            commands::schema_graph,
             commands::settings_get,
             commands::settings_set,
             commands::window_set_title,
@@ -165,13 +171,42 @@ pub fn run() {
             commands::databases_list,
             commands::workspace_switch_database,
             commands::window_close_confirmed,
+            commands::window_close_hold,
+            commands::window_close_cancelled,
             commands::window_minimize,
             commands::window_toggle_maximize,
             commands::window_is_maximized,
             commands::window_start_drag,
             commands::window_start_resize,
             commands::window_close,
+            commands::transfer_cancel,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|app, event| {
+            // A programmatic exit (`AppHandle::exit`) flushes like a window close: it
+            // is held, the main window is closed once the frontend confirmed (or after
+            // the fallback), and the app then exits as its last window closed. Exits
+            // that are not requests are out of reach: the window already gone
+            // (`code: None`), a restart (cannot be prevented), and macOS Cmd+Q, which
+            // terminates without an `ExitRequested`.
+            if let tauri::RunEvent::ExitRequested {
+                api,
+                code: Some(code),
+                ..
+            } = &event
+                && *code != tauri::RESTART_EXIT_CODE
+                && let Some(main) = app.get_webview_window("main")
+                && close_gate::on_close_requested(&main.as_ref().window())
+            {
+                api.prevent_exit();
+            }
+            // No partial export file outlives the app: running transfers are flagged
+            // cancelled and their part files removed.
+            if let tauri::RunEvent::Exit = event
+                && let Some(manager) = app.try_state::<SessionManager>()
+            {
+                manager.transfers().shutdown();
+            }
+        });
 }

@@ -24,6 +24,8 @@ pub const JS_MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 #[serde(tag = "t", content = "v", rename_all = "camelCase")]
 pub enum CellValue {
     Null,
+    /// A document field that does not exist (MongoDB): shown blank, unlike `Null`.
+    Absent,
     Bool(bool),
     Int(i64),
     BigInt(String),
@@ -87,6 +89,15 @@ pub fn json_cell(s: String, full: bool) -> CellValue {
         CellValue::Json(s)
     } else {
         json_value(s)
+    }
+}
+
+/// Decimal cell (exact digits): whole when `full`, else capped like text (PostgreSQL's
+/// `numeric` holds up to 131,072 digits before the point).
+pub fn decimal_cell(s: String, full: bool) -> CellValue {
+    match text_cell(s, full) {
+        CellValue::Text(s) => CellValue::Decimal(s),
+        long => long,
     }
 }
 
@@ -262,6 +273,10 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&CellValue::Null).unwrap(),
             r#"{"t":"null"}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&CellValue::Absent).unwrap(),
+            r#"{"t":"absent"}"#
         );
     }
 }
