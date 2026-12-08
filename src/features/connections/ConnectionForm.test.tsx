@@ -528,6 +528,23 @@ test("a URL import pre-fills the password and keeps the group suggestions, witho
   expect(ipc.connectionSave).not.toHaveBeenCalled();
 });
 
+test("the URL dialog opens masked again after Show URL and Cancel (#28)", async () => {
+  const user = userEvent.setup();
+  render(<ConnectionForm connection={null} onConnect={vi.fn()} />);
+  await user.click(screen.getByRole("button", { name: strings.form.importUrl }));
+  let dialog = screen.getByRole("dialog", { name: strings.url.dialogTitle });
+  await user.type(within(dialog).getByLabelText(strings.url.label), "postgresql://me:s3cret@localhost/app");
+  await user.click(within(dialog).getByRole("button", { name: strings.url.show }));
+  expect(within(dialog).getByLabelText(strings.url.label)).toHaveAttribute("type", "text");
+  await user.click(within(dialog).getByRole("button", { name: strings.url.cancel }));
+  await user.click(screen.getByRole("button", { name: strings.form.importUrl }));
+  dialog = screen.getByRole("dialog", { name: strings.url.dialogTitle });
+  const field = within(dialog).getByLabelText(strings.url.label) as HTMLInputElement;
+  expect(field).toHaveAttribute("type", "password");
+  expect(field.value).toBe("");
+  expect(within(dialog).getByRole("button", { name: strings.url.show })).toHaveAttribute("aria-pressed", "false");
+});
+
 test("a URL without sslmode follows the host default", async () => {
   render(<ConnectionForm connection={null} onConnect={vi.fn()} />);
   await importUrl("postgresql://me@localhost:5432/app");

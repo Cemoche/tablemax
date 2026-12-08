@@ -1,7 +1,8 @@
-import { Eye, EyeOff } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { Eye } from "lucide-react";
+import { useEffect, useId, useMemo, useState } from "react";
 import { parseConnectionUrl } from "../../lib/connectionUrl";
 import { strings } from "../../lib/strings";
+import { tip } from "../../lib/tooltip";
 import type { ConnectionConfig } from "../../lib/types";
 
 interface Props {
@@ -12,8 +13,9 @@ interface Props {
 /** Modal to paste a connection URL; shows what the parser warns about before opening the form. */
 export function UrlImportDialog({ onResult, onCancel }: Props) {
   const [text, setText] = useState("");
-  // Masked by default: a pasted URL may carry user:password@.
+  // Masked by default: a pasted URL may carry user:password@. Local state: it dies with the dialog.
   const [revealed, setRevealed] = useState(false);
+  const fieldId = useId();
   useEffect(() => {
     // Taken (preventDefault): the connection form behind does not close on the same press.
     const onKey = (e: KeyboardEvent) => {
@@ -48,30 +50,35 @@ export function UrlImportDialog({ onResult, onCancel }: Props) {
         className="w-[32rem] rounded-md border border-border bg-surface p-4 shadow-lg"
       >
         <h2 className="mb-2 text-lg font-semibold">{strings.url.dialogTitle}</h2>
-        <label className="flex flex-col gap-1">
-          <span className="text-muted">{strings.url.label}</span>
+        <div className="flex flex-col gap-1">
+          <label htmlFor={fieldId} className="text-muted">
+            {strings.url.label}
+          </label>
           <div className="flex gap-2">
+            {/* Uncontrolled: React would copy a controlled value into the `value` attribute. */}
             <input
+              id={fieldId}
               autoFocus
               autoComplete="off"
               spellCheck={false}
               type={revealed ? "text" : "password"}
-              value={text}
               placeholder={strings.url.placeholder}
               onChange={(e) => setText(e.target.value)}
               className="min-w-0 flex-1 rounded-sm border border-border bg-bg px-2 py-1 font-mono outline-none focus-visible:focus-ring"
             />
+            {/* A toggle keeps its name; aria-pressed tells the state (like the toolbar's). */}
             <button
               type="button"
               aria-pressed={revealed}
-              aria-label={revealed ? strings.url.hide : strings.url.show}
+              aria-label={strings.url.show}
+              {...tip(strings.url.show)}
               onClick={() => setRevealed((r) => !r)}
-              className="rounded-sm border border-border p-1 outline-none focus-visible:focus-ring"
+              className="rounded-sm border border-border p-1 text-icon outline-none hover:bg-seg-sel aria-pressed:bg-seg-sel focus-visible:focus-ring"
             >
-              {revealed ? <EyeOff size={16} aria-hidden /> : <Eye size={16} aria-hidden />}
+              <Eye size={16} aria-hidden />
             </button>
           </div>
-        </label>
+        </div>
         {parsed && "error" in parsed && (
           <p role="alert" className="mt-2 text-danger-text">
             {parsed.error}
