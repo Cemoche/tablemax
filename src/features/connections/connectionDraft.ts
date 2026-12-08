@@ -5,6 +5,7 @@ import {
   isSshPassphraseRequired,
   isSshPasswordRequired,
 } from "../../lib/errors";
+import { MONGO_REPEATABLE_OPTION, mongoUriPassword } from "../../lib/mongoUri";
 import { defaultSslMode, isLocalHost, sslModesFor } from "../../lib/ssl";
 import { strings } from "../../lib/strings";
 import {
@@ -94,6 +95,8 @@ export const driverPatch = (c: ConnectionConfig, kind: DriverKind): Partial<Conn
         : c.passwordMode,
   // The MongoDB settings exist on a MongoDB connection only.
   mongo: kind === "mongoDb" ? (c.mongo ?? blankMongo()) : null,
+  // MongoDB takes no client certificate (its form has no field to clear one).
+  ...(kind === "mongoDb" ? { ssl: { ...c.ssl, certFile: null, keyFile: null } } : {}),
 });
 
 /**
@@ -118,16 +121,22 @@ function mongoMode(c: ConnectionConfig, mode: SslMode): SslMode {
 }
 
 /**
- * `c` with an SSL mode its driver supports: the default for its host and SSH tunnel
- * while the user has not picked a mode, and verify-full instead of verify-ca on
- * MySQL/MariaDB (the closest stricter mode); MongoDB as `mongoMode`.
+ * `c` with the SSL mode of the user's `choice` (null: none, the default for its host and
+ * SSH tunnel), as its driver supports it: verify-full instead of verify-ca on MySQL/MariaDB
+ * (the closest stricter mode); MongoDB as `mongoMode`. The choice outlives what the driver
+ * or the tunnel make of it: a verify-full that is require through SSH is verify-full again
+ * once the tunnel is removed.
  */
-export function withSslMode(c: ConnectionConfig, picked: boolean): ConnectionConfig {
-  const mode = picked ? c.ssl.mode : defaultModeFor(c);
+export function withSslChoice(c: ConnectionConfig, choice: SslMode | null): ConnectionConfig {
+  const mode = choice ?? defaultModeFor(c);
   const allowed =
     c.kind === "mongoDb" ? mongoMode(c, mode) : sslModesFor(c.kind).includes(mode) ? mode : "verifyFull";
   return allowed === c.ssl.mode ? c : { ...c, ssl: { ...c.ssl, mode: allowed } };
 }
+
+/** `withSslChoice` with the mode `c` holds as the choice (`picked`), or none. */
+export const withSslMode = (c: ConnectionConfig, picked: boolean): ConnectionConfig =>
+  withSslChoice(c, picked ? c.ssl.mode : null);
 
 /**
  * Whether the SSL mode of a config loaded into the form counts as picked by the user
@@ -141,6 +150,10 @@ export function sslModePicked(c: ConnectionConfig | null, sslExplicit: boolean):
   return sslExplicit || c.ssl.mode !== defaultModeFor(c);
 }
 
+/** The user's SSL choice for `withSslChoice` in a config loaded into the form (`sslModePicked`). */
+export const sslChoiceOf = (c: ConnectionConfig | null, sslExplicit: boolean): SslMode | null =>
+  c && sslModePicked(c, sslExplicit) ? c.ssl.mode : null;
+
 /**
  * The config sent to the backend. The agent has no secret; key auth with no
  * passphrase typed nor stored (`stored` = the saved SSH settings) is an unencrypted
@@ -153,8 +166,9 @@ export function forBackend(
   typedSshSecret: string | null,
 ): ConnectionConfig {
   if (c.kind === "sqlite") return c.ssh ? { ...c, ssh: null } : c;
-  if (c.kind === "mongoDb" && c.mongo?.options.some(([, v]) => v.trim() === "")) {
-    const options = c.mongo.options.filter(([, v]) => v.trim() !== "");
+  const sent = ([k, v]: [string, string]) => v.trim() !== "" || k === MONGO_REPEATABLE_OPTION;
+  if (c.kind === "mongoDb" && c.mongo && !c.mongo.options.every(sent)) {
+    const options = c.mongo.options.filter(sent);
     return forBackend({ ...c, mongo: { ...c.mongo, options } }, stored, typedSshSecret);
   }
   const ssh = c.ssh;
@@ -227,19 +241,27 @@ export function withMongoUri(c: ConnectionConfig, patch: Partial<ConnectionConfi
  * that is not valid yet; null password when there is none.
  */
 export function takeUriPassword(text: string): { text: string; password: string | null } {
-  const m = /^(\s*mongodb(?:\+srv)?:\/\/)([^/?#]*)/i.exec(text);
-  const authority = m?.[2] ?? "";
-  const at = authority.lastIndexOf("@");
-  const colon = authority.slice(0, Math.max(at, 0)).indexOf(":");
-  if (!m || at < 0 || colon < 0) return { text, password: null };
-  let password: string | null = authority.slice(colon + 1, at);
+  const span = mongoUriPassword(text);
+  const raw = span ? text.slice(span.start + 1, span.end) : "";
+  // No password yet: a ":" just typed after the user name stays where it is.
+  if (!span || raw === "") return { text, password: null };
+  let password = raw;
   try {
-    password = decodeURIComponent(password);
+    password = decodeURIComponent(raw);
   } catch {
     // Kept as typed.
   }
-  const rest = m[1] + authority.slice(0, colon) + authority.slice(at) + text.slice(m[0].length);
-  return { text: rest, password: password || null };
+  return { text: text.slice(0, span.start) + text.slice(span.end), password };
+}
+
+const WRAPPED = /^\s*(?:(?:export\s+)?[A-Za-z_][A-Za-z0-9_]*\s*=\s*)?(["'`]?)(mongodb(?:\+srv)?:\/\/[^\s"'`]*)\1\s*;?\s*$/i;
+
+/**
+ * The URI of a paste that wraps it in quotes or a `NAME=` line (a `.env` or shell line), or
+ * the text itself when it is just a URI; null for anything else.
+ */
+export function unwrapMongoUri(text: string): string | null {
+  return WRAPPED.exec(text)?.[2] ?? null;
 }
 
 /** The "Other hosts" field: comma-separated `host[:port]`, 27017 when no port is given. */

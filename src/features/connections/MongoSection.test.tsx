@@ -54,6 +54,25 @@ test("advanced options: only the allowed ones, added, edited and removed", async
   expect(screen.queryByLabelText(strings.mongo.optionName(2))).toBeNull();
 });
 
+test("an option name is used once (readPreferenceTags, a list, may repeat) (review of #280)", async () => {
+  const user = userEvent.setup();
+  render(<Harness initial={start({ options: [["appName", "tm"]] })} seen={vi.fn()} />);
+  await user.click(screen.getByRole("button", { name: strings.mongo.addOption }));
+  const second = field(strings.mongo.optionName(2)) as unknown as HTMLSelectElement;
+  const off = [...second.options].filter((o) => o.disabled).map((o) => o.value);
+  expect(off).toEqual(["appName"]);
+  const first = field(strings.mongo.optionName(1)) as unknown as HTMLSelectElement;
+  expect([...first.options].filter((o) => o.disabled).map((o) => o.value)).toEqual([second.value]);
+  // Every other name taken: the next one is readPreferenceTags, again and again.
+  const all = MONGO_ALLOWED_OPTIONS.map((k): [string, string] => [k, "1"]);
+  cleanup();
+  render(<Harness initial={start({ options: all })} seen={vi.fn()} />);
+  await user.click(screen.getByRole("button", { name: strings.mongo.addOption }));
+  const added = field(strings.mongo.optionName(all.length + 1)) as unknown as HTMLSelectElement;
+  expect(added.value).toBe("readPreferenceTags");
+  expect([...added.options].filter((o) => o.disabled).map((o) => o.value)).not.toContain("readPreferenceTags");
+});
+
 test("the mechanism picks its auth database: $external for LDAP, else the database or admin", () => {
   const seen = vi.fn();
   render(<Harness initial={start({ authSource: "admin" }, { database: "shop" })} seen={seen} />);
@@ -67,7 +86,7 @@ test("the mechanism picks its auth database: $external for LDAP, else the databa
   expect(field(strings.mongo.authSource)).toHaveValue("admin");
   fireEvent.change(mechanism, { target: { value: "plain" } });
   expect(field(strings.mongo.authSource)).toHaveValue("");
-  expect(field(strings.mongo.authSource)).toHaveAttribute("placeholder", "$external");
+  expect(field(strings.mongo.authSource)).toHaveAttribute("placeholder", strings.mongo.externalAuthSource);
   fireEvent.change(mechanism, { target: { value: "scramSha256" } });
   expect(field(strings.mongo.authSource)).toHaveAttribute("placeholder", "shop");
   fireEvent.change(field(strings.mongo.authSource), { target: { value: "users" } });

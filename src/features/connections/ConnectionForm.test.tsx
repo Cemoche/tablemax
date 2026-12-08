@@ -1205,7 +1205,7 @@ describe("MongoDB (experimental, #70)", () => {
     fireEvent.change(field(strings.mongo.mechanism), { target: { value: "plain" } });
     expect(screen.getByText(strings.mongo.ldapCleartext)).toBeInTheDocument();
     // LDAP authenticates against $external.
-    expect(field(strings.mongo.authSource)).toHaveAttribute("placeholder", "$external");
+    expect(field(strings.mongo.authSource)).toHaveAttribute("placeholder", strings.mongo.externalAuthSource);
     expect(uri().value).toContain("authSource=%24external&authMechanism=PLAIN");
     fireEvent.change(screen.getByLabelText("SSL mode"), { target: { value: "require" } });
     expect(screen.queryByText(strings.mongo.ldapCleartext)).toBeNull();
@@ -1251,6 +1251,97 @@ describe("MongoDB (experimental, #70)", () => {
     fireEvent.change(screen.getByLabelText("Driver"), { target: { value: "postgres" } });
     expect(field("Port")).toHaveValue(5432);
     expect(screen.queryByLabelText(strings.mongo.uri)).toBeNull();
+  });
+
+  test("a URI password with a raw /, ? or #, quoted or after NAME=, goes to Password and never into a field (review of #280)", () => {
+    for (const [pasted, secret] of [
+      ["mongodb://alice:12/cret@db.example.com/shop", "12/cret"],
+      ["mongodb://alice:pa?ss@db.example.com/shop", "pa?ss"],
+      ["mongodb://alice:pa#ss@db.example.com/shop", "pa#ss"],
+      ['"mongodb://alice:s3cret@db.example.com/shop"', "s3cret"],
+      ["MONGO_URL=mongodb://alice:s3cret@db.example.com/shop", "s3cret"],
+    ]) {
+      cleanup();
+      mongoForm();
+      typeUri(pasted);
+      expect(field("Password"), pasted).toHaveValue(secret);
+      expect(uri().getAttribute("value"), pasted).toBe("mongodb://alice@db.example.com/shop");
+      expect(uri().value, pasted).not.toContain(secret);
+      expect(field("Host"), pasted).toHaveValue("db.example.com");
+      expect(field("Database"), pasted).toHaveValue("shop");
+      expect(screen.queryByRole("alert"), pasted).toBeNull();
+    }
+  });
+
+  test("a URI password with storage Ask each time: storage goes to the keyring with the password, and says so (review of #280)", () => {
+    mongoForm();
+    fireEvent.change(field("Password storage"), { target: { value: "ask" } });
+    expect(document.getElementById("cf-password")).toBeNull();
+    typeUri("mongodb://alice:s3cret@db.example.com/shop");
+    expect(field("Password storage")).toHaveValue("keyring");
+    expect(field("Password")).toHaveValue("s3cret");
+    expect(screen.getByRole("status")).toHaveTextContent(strings.mongo.passwordToKeyring);
+  });
+
+  test("a chosen verify-full is require through SSH and comes back without it (review of #280)", () => {
+    mongoForm();
+    fireEvent.change(screen.getByLabelText("SSL mode"), { target: { value: "verifyFull" } });
+    fireEvent.click(screen.getByLabelText(strings.ssh.enable));
+    expect(sslMode()).toBe("require");
+    fireEvent.click(screen.getByLabelText(strings.ssh.enable));
+    expect(sslMode()).toBe("verifyFull");
+    // Another mode chosen under the tunnel stays the choice.
+    fireEvent.click(screen.getByLabelText(strings.ssh.enable));
+    fireEvent.change(screen.getByLabelText("SSL mode"), { target: { value: "disable" } });
+    fireEvent.click(screen.getByLabelText(strings.ssh.enable));
+    expect(sslMode()).toBe("disable");
+  });
+
+  test("a URI with tls=true typed through SSH shows what the form holds: require (review of #280)", () => {
+    mongoForm();
+    fireEvent.click(screen.getByLabelText(strings.ssh.enable));
+    typeUri("mongodb://db.example.com/shop?tls=true");
+    expect(sslMode()).toBe("require");
+    expect(uri().value).toBe("mongodb://db.example.com:27017/shop?authSource=shop&tls=true&tlsAllowInvalidCertificates=true");
+    // Without the tunnel the URI's verify-full comes back.
+    fireEvent.click(screen.getByLabelText(strings.ssh.enable));
+    expect(sslMode()).toBe("verifyFull");
+  });
+
+  test("a PostgreSQL client certificate and key are dropped when switching to MongoDB (review of #280)", async () => {
+    const user = userEvent.setup();
+    vi.mocked(ipc.connectionSave).mockImplementation(async (c) => c);
+    const withCert = { ...saved, ssl: { mode: "verifyFull" as const, caFile: "/ca.pem", certFile: "/c.pem", keyFile: "/k.pem" } };
+    render(<ConnectionForm connection={withCert} mongodb onConnect={vi.fn()} />);
+    fireEvent.change(screen.getByLabelText("Driver"), { target: { value: "mongoDb" } });
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(ipc.connectionSave).toHaveBeenCalledTimes(1));
+    expect(lastSaved()[0].ssl).toMatchObject({ caFile: "/ca.pem", certFile: null, keyFile: null });
+  });
+
+  test("a : typed in the URI's user part stays, the caret too; the password typed after it leaves (review of #280)", async () => {
+    const user = userEvent.setup();
+    mongoForm();
+    typeUri("mongodb://alice@db.example.com/shop");
+    const at = "mongodb://alice".length;
+    await user.type(uri(), ":", { initialSelectionStart: at, initialSelectionEnd: at });
+    expect(uri().value).toBe("mongodb://alice:@db.example.com/shop");
+    expect(uri().selectionStart).toBe(at + 1);
+    // Typed there, the password goes to Password a character at a time; the ":" and caret stay.
+    await user.keyboard("pw");
+    expect(field("Password")).toHaveValue("pw");
+    expect(uri().getAttribute("value")).toBe("mongodb://alice:@db.example.com/shop");
+    expect(uri().selectionStart).toBe(at + 1);
+  });
+
+  test("off fields look off; the auth database defaults come from the strings", () => {
+    mongoForm();
+    fireEvent.click(field(strings.mongo.srv));
+    expect(field("Port")).toBeDisabled();
+    for (const el of [field("Port"), field(strings.mongo.otherHosts), field(strings.mongo.replicaSet)]) {
+      expect(el.className).toMatch(/\bdisabled:opacity-50\b/);
+    }
+    expect(field(strings.mongo.authSource)).toHaveAttribute("placeholder", strings.mongo.defaultAuthSource);
   });
 
   test("Import from URL… takes a MongoDB URI with the flag", async () => {

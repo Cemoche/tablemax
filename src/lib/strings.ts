@@ -208,6 +208,10 @@ export const strings = {
     /** Tooltip of the SRV box. */
     srvHint: "mongodb+srv://: the host is a DNS name that lists the servers (TLS on by default)",
     authSource: "Auth database",
+    /** Placeholders of Auth database: what is used when it is empty. */
+    defaultAuthSource: "admin",
+    externalAuthSource: "$external",
+    passwordToKeyring: "The password from the URI is in the Password field: storage set to the keyring.",
     mechanism: "Mechanism",
     mechanisms: {
       default: "Default",

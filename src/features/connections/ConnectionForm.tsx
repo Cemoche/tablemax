@@ -13,6 +13,7 @@ import {
   type EnvTag,
   type PasswordMode,
   type SslConfig,
+  type SslMode,
 } from "../../lib/types";
 import { useConnections } from "../../stores/connections";
 import { dotClass } from "../chrome/swatch";
@@ -26,8 +27,8 @@ import {
   errorText,
   rebaseDraft,
   sameDraft,
-  sslModePicked,
-  withSslMode,
+  sslChoiceOf,
+  withSslChoice,
   withUrlImport,
 } from "./connectionDraft";
 import { DriverTile } from "./DriverTile";
@@ -122,10 +123,12 @@ export function ConnectionForm({
   const [password, setPassword] = useState("");
   const [sshSecret, setSshSecret] = useState("");
   /**
-   * The SSL mode follows host and SSH (defaultSslMode) until the user picks one. A
-   * loaded connection keeps a non-default mode, and a URL import a mode its URL stated.
+   * The SSL mode the user chose; until then (null) it follows host and SSH (defaultSslMode).
+   * A loaded connection keeps a non-default mode, a URL import or the MongoDB URI field a
+   * mode its URL stated. The choice outlives the tunnel: a MongoDB verify-full is require
+   * through SSH and verify-full again without it (withSslChoice).
    */
-  const [sslPicked, setSslPicked] = useState(sslModePicked(connection, false));
+  const [sslChoice, setSslChoice] = useState<SslMode | null>(() => sslChoiceOf(connection, false));
   const [confirmDelete, setConfirmDelete] = useState(false);
   const firstField = useRef<HTMLElement>(null);
   const deleteButton = useRef<HTMLButtonElement>(null);
@@ -152,7 +155,7 @@ export function ConnectionForm({
     setBaseline(normalize(connection ?? blankConnection()));
     setPassword("");
     setSshSecret("");
-    setSslPicked(sslModePicked(connection, false));
+    setSslChoice(sslChoiceOf(connection, false));
     setNotice(null);
   }, [connection]);
 
@@ -208,23 +211,29 @@ export function ConnectionForm({
   dirtyChange.current = onDirtyChange;
   useEffect(() => dirtyChange.current?.(dirty), [dirty]);
 
-  const patch = (p: Partial<ConnectionConfig>) => setCfg((c) => withSslMode({ ...c, ...p }, sslPicked));
+  const patch = (p: Partial<ConnectionConfig>) => setCfg((c) => withSslChoice({ ...c, ...p }, sslChoice));
   const setSsl = (ssl: SslConfig) => {
-    if (ssl.mode !== cfg.ssl.mode) setSslPicked(true);
+    if (ssl.mode !== cfg.ssl.mode) setSslChoice(ssl.mode);
     setCfg((c) => ({ ...c, ssl }));
   };
   const isSqlite = cfg.kind === "sqlite";
   const isMongo = cfg.kind === "mongoDb";
   // A saved MongoDB connection keeps its driver in the list without the flag.
   const drivers: DriverKind[] = mongodb || isMongo ? [...DRIVERS, "mongoDb"] : DRIVERS;
-  // The URI field states the TLS mode, as a URL import does.
+  // The URI field states the TLS mode, as a URL import does; a password typed in it is
+  // offered for the keyring (spec mongodb §3), so "Ask each time" switches to the keyring.
   const mongoUri = useMongoUri(
     cfg,
-    (next) => {
+    (next, choice) => {
       setCfg(next);
-      setSslPicked(true);
+      setSslChoice(choice);
     },
-    setPassword,
+    (pw, append) => {
+      setPassword((p) => (append ? p + pw : pw));
+      if (cfg.passwordMode === "keyring") return;
+      setCfg((c) => ({ ...c, passwordMode: "keyring" }));
+      setNotice({ tone: "ok", text: strings.mongo.passwordToKeyring });
+    },
   );
   /** A typed URI that cannot be used (refused options, not valid) holds Save, Test and Connect. */
   const blocked = isMongo ? mongoUri.error : null;
@@ -330,7 +339,7 @@ export function ConnectionForm({
     setCfg(next);
     setPassword(urlPassword ?? "");
     setSshSecret("");
-    setSslPicked(sslModePicked(next, explicit));
+    setSslChoice(sslChoiceOf(next, explicit));
     setNotice(null);
     closeUrlDialog();
   };

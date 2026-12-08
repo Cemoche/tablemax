@@ -1,10 +1,23 @@
 import { X } from "lucide-react";
-import { useState, type ReactNode } from "react";
-import { MONGO_ALLOWED_OPTIONS, parseMongoUri, toMongoUri } from "../../lib/mongoUri";
+import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import {
+  MONGO_ALLOWED_OPTIONS,
+  MONGO_REPEATABLE_OPTION,
+  mongoUriPassword,
+  parseMongoUri,
+  toMongoUri,
+} from "../../lib/mongoUri";
 import { strings } from "../../lib/strings";
 import { tip } from "../../lib/tooltip";
-import type { ConnectionConfig, MongoAuth, MongoSettings } from "../../lib/types";
-import { blankMongo, mongoHostsText, parseMongoHosts, takeUriPassword, withMongoUri } from "./connectionDraft";
+import type { ConnectionConfig, MongoAuth, MongoSettings, SslMode } from "../../lib/types";
+import {
+  blankMongo,
+  mongoHostsText,
+  parseMongoHosts,
+  takeUriPassword,
+  unwrapMongoUri,
+  withMongoUri,
+} from "./connectionDraft";
 import { buttonClass, fieldClass, iconButtonClass, inlineLabelClass, labelClass, rowClass } from "./formStyles";
 
 // The MongoDB lines of the connection form (plan mongodb-01 Task 6, spec §3 "Connexion"):
@@ -37,7 +50,8 @@ function NoteRow({ id, role, tone, children }: { id?: string; role: "alert" | "n
 /** The URI field's state: what it shows, and what is wrong with a typed URI. */
 export interface MongoUriField {
   text: string;
-  onChange: (text: string) => void;
+  /** Takes what the user typed; returns what the field shows now (without a password). */
+  onChange: (text: string) => string;
   /** Why the typed URI cannot be used (not valid, refused options); Save, Test and Connect wait. */
   error: string | null;
   /** Options of the typed URI that are not kept. */
@@ -54,23 +68,43 @@ interface Typed {
 
 /**
  * The URI field, in sync with the fields both ways. A typed URI fills the fields at once
- * (`onApply` with the new draft) and stays as typed while the draft is the one it gave; an
- * edit of a field changes the draft's URI, and the field shows that one. A URI that is not
- * valid, or carries a refused option, changes no field and is reported. A password in the
- * typed text never stays there: it goes to `onPassword`.
+ * (`onApply` with the new draft and the URI's TLS mode, the user's choice) and stays as
+ * typed while the draft is the one it gave and the form took it as it is (through SSH a
+ * `tls=true` is require: the field then shows the draft's URI). An edit of a field changes
+ * the draft's URI, and the field shows that one. A URI that is not valid, or carries a
+ * refused option, changes no field and is reported. A paste in quotes or after `NAME=` is
+ * read as its URI.
+ *
+ * A password in the typed text never stays there: it goes to `onPassword`, with storage
+ * switched to the keyring when it was "ask" (the draft given to `onApply` has it too). Its
+ * text leaves the field with its ":", except when typed into an empty `user:@` slot: then
+ * the ":" stays and each character typed there is added to the password (`append`).
  */
 export function useMongoUri(
   cfg: ConnectionConfig,
-  onApply: (next: ConnectionConfig) => void,
-  onPassword: (password: string) => void,
+  onApply: (next: ConnectionConfig, sslChoice: SslMode) => void,
+  onPassword: (password: string, append: boolean) => void,
 ): MongoUriField {
   const [typed, setTyped] = useState<Typed | null>(null);
   const current = cfg.kind === "mongoDb" ? toMongoUri(cfg) : "";
   const live = typed !== null && typed.uri === current ? typed : null;
-  const onChange = (raw: string) => {
-    const { text, password } = takeUriPassword(raw);
-    if (password !== null) onPassword(password);
-    const keep = (error: string | null, ignored: string[] = []) => setTyped({ text, uri: current, error, ignored });
+  const shown = live?.text ?? current;
+  const onChange = (raw: string): string => {
+    const taken = takeUriPassword(raw);
+    const span = mongoUriPassword(raw);
+    let text = taken.text;
+    let base = cfg;
+    if (taken.password !== null && span) {
+      const intoSlot = raw.slice(0, span.start + 1) + raw.slice(span.end) === shown;
+      if (intoSlot) text = shown;
+      onPassword(taken.password, intoSlot);
+      if (cfg.passwordMode !== "keyring") base = { ...cfg, passwordMode: "keyring" };
+    }
+    text = unwrapMongoUri(text) ?? text;
+    const keep = (error: string | null, ignored: string[] = []) => {
+      setTyped({ text, uri: current, error, ignored });
+      return text;
+    };
     if (text.trim() === "") return keep(null);
     let parsed: ReturnType<typeof parseMongoUri>;
     try {
@@ -79,15 +113,31 @@ export function useMongoUri(
       return keep(e instanceof Error ? e.message : strings.url.invalid);
     }
     if (parsed.refused.length > 0) return keep(strings.url.mongoRefused(parsed.refused), parsed.ignored);
-    const next = withMongoUri(cfg, parsed.patch);
-    onApply(next);
-    setTyped({ text, uri: toMongoUri(next), error: null, ignored: parsed.ignored });
+    const next = withMongoUri(base, parsed.patch);
+    onApply(next, parsed.patch.ssl?.mode ?? next.ssl.mode);
+    const uri = toMongoUri(next);
+    const asTyped = toMongoUri({ ...base, ...parsed.patch }) === uri;
+    setTyped({ text: asTyped ? text : uri, uri, error: null, ignored: parsed.ignored });
+    return asTyped ? text : uri;
   };
-  return { text: live?.text ?? current, onChange, error: live?.error ?? null, ignored: live?.ignored ?? [] };
+  return { text: shown, onChange, error: live?.error ?? null, ignored: live?.ignored ?? [] };
 }
 
 /** The URI line (first of the MongoDB lines), with its error or the options it does not keep. */
 export function MongoUriRow({ field }: { field: MongoUriField }) {
+  const input = useRef<HTMLInputElement>(null);
+  // Where the caret goes once the field shows other text than typed (a password taken out):
+  // where it was, less what left before it; not at the end, where setting a value puts it.
+  const caret = useRef<number | null>(null);
+  useLayoutEffect(() => {
+    const el = input.current;
+    const at = caret.current;
+    caret.current = null;
+    if (el && at !== null && document.activeElement === el) {
+      const pos = Math.min(at, el.value.length);
+      el.setSelectionRange(pos, pos);
+    }
+  });
   const described = [field.error && "cf-mongo-uri-error", field.ignored.length > 0 && "cf-mongo-uri-ignored"]
     .filter(Boolean)
     .join(" ");
@@ -98,6 +148,7 @@ export function MongoUriRow({ field }: { field: MongoUriField }) {
           {strings.mongo.uri}
         </label>
         <input
+          ref={input}
           id="cf-mongo-uri"
           className={`${fieldClass} font-mono`}
           autoComplete="off"
@@ -106,7 +157,12 @@ export function MongoUriRow({ field }: { field: MongoUriField }) {
           aria-invalid={field.error !== null || undefined}
           aria-describedby={described || undefined}
           value={field.text}
-          onChange={(e) => field.onChange(e.target.value)}
+          onChange={(e) => {
+            const typed = e.target.value;
+            const pos = e.target.selectionStart ?? typed.length;
+            const shown = field.onChange(typed);
+            if (shown !== typed) caret.current = Math.max(0, pos - (typed.length - shown.length));
+          }}
         />
       </div>
       {field.error && (
@@ -183,9 +239,11 @@ export function MongoSection({ cfg, onPatch }: RowsProps) {
   };
   const options = m.options;
   const setOption = (i: number, kv: [string, string]) => set({ options: options.map((o, j) => (j === i ? kv : o)) });
+  // An option name is used once, but tag sets (a list) may repeat.
+  const taken = (k: string, row: number) =>
+    k !== MONGO_REPEATABLE_OPTION && options.some(([o], j) => j !== row && o === k);
   const addOption = () => {
-    const used = new Set(options.map(([k]) => k));
-    const key = MONGO_ALLOWED_OPTIONS.find((k) => !used.has(k)) ?? MONGO_ALLOWED_OPTIONS[0];
+    const key = MONGO_ALLOWED_OPTIONS.find((k) => !options.some(([o]) => o === k)) ?? MONGO_REPEATABLE_OPTION;
     set({ options: [...options, [key, ""]] });
   };
   const optionsLabel = <span className={labelClass}>{strings.mongo.options}</span>;
@@ -200,7 +258,7 @@ export function MongoSection({ cfg, onPatch }: RowsProps) {
           <input
             id="cf-mongo-auth-source"
             className={fieldClass}
-            placeholder={plain ? "$external" : (cfg.database ?? "admin")}
+            placeholder={plain ? strings.mongo.externalAuthSource : (cfg.database ?? strings.mongo.defaultAuthSource)}
             value={m.authSource ?? ""}
             onChange={(e) => set({ authSource: e.target.value || null })}
           />
@@ -250,7 +308,7 @@ export function MongoSection({ cfg, onPatch }: RowsProps) {
               onChange={(e) => setOption(i, [e.target.value, value])}
             >
               {MONGO_ALLOWED_OPTIONS.map((k) => (
-                <option key={k} value={k}>
+                <option key={k} value={k} disabled={taken(k, i)}>
                   {k}
                 </option>
               ))}
