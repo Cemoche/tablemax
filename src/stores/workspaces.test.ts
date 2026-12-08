@@ -7,7 +7,16 @@ import { useGridViews } from "./gridViews";
 import { usePendingChanges } from "./pendingChanges";
 import { useQueryRuns } from "./queryRuns";
 import { useChrome } from "./chrome";
-import { type Workspace, canNavigate, capabilitiesOf, documentCapabilities, sqlCapabilities, useWorkspaces } from "./workspaces";
+import {
+  type Workspace,
+  canNavigate,
+  canOpenQueryTab,
+  capabilitiesOf,
+  documentCapabilities,
+  keyValueCapabilities,
+  sqlCapabilities,
+  useWorkspaces,
+} from "./workspaces";
 
 vi.mock("../lib/ipc");
 
@@ -38,6 +47,7 @@ const PG_CAPS: Capabilities = {
   documents: false,
   databaseSwitch: true,
   throughput: true,
+  keyValue: false,
 };
 
 /** The backend's WorkspaceInfo; capabilities follow the dialect unless given. */
@@ -782,7 +792,54 @@ test("before its first connect a document workspace has the document capabilitie
     documents: true,
     databaseSwitch: false,
     throughput: false,
+    keyValue: false,
   });
+});
+
+test("capabilities_of_uses_kind_before_connect: Redis is key-value, MongoDB stays documents", () => {
+  restore({ dialect: null, kind: "redis" });
+  expect(ws().capabilities).toBeUndefined();
+  // Mirror of `driver::capabilities(Redis)` (`capabilities_per_kind` in Rust).
+  expect(capabilitiesOf(ws())).toEqual({
+    sqlEditor: false,
+    gridEditing: false,
+    routines: false,
+    ddl: false,
+    foreignKeys: false,
+    documents: false,
+    databaseSwitch: false,
+    throughput: true,
+    keyValue: true,
+  });
+  expect(capabilitiesOf(ws())).toBe(keyValueCapabilities);
+  // MongoDB, and a workspace without a dialect saved before `kind` existed: documents.
+  expect(capabilitiesOf({ ...ws(), kind: "mongoDb" })).toBe(documentCapabilities);
+  expect(capabilitiesOf({ ...ws(), kind: undefined })).toBe(documentCapabilities);
+  // A SQL workspace follows its dialect, whatever its kind says.
+  expect(capabilitiesOf({ ...ws(), dialect: "postgres", kind: "postgres" })).toEqual(PG_CAPS);
+  // What the connection reported wins.
+  expect(capabilitiesOf({ ...ws(), capabilities: PG_CAPS })).toBe(PG_CAPS);
+});
+
+test("can_open_query_tab: a SQL editor or a key-value console", () => {
+  expect(canOpenQueryTab(PG_CAPS)).toBe(true);
+  expect(canOpenQueryTab(sqlCapabilities("sqlite"))).toBe(true);
+  expect(canOpenQueryTab(keyValueCapabilities)).toBe(true);
+  expect(canOpenQueryTab(documentCapabilities)).toBe(false);
+});
+
+test("a workspace records the driver of its connection when it opens or reconnects", async () => {
+  useConnections.setState({ items: [cfg({ kind: "redis", port: 6379, database: "3" })] });
+  const caps = keyValueCapabilities;
+  vi.mocked(ipc.workspaceOpen).mockResolvedValue(info({ dialect: null, capabilities: caps, database: "db3" }));
+  vi.mocked(ipc.schemasList).mockResolvedValue(["db0", "db3"]);
+  await open();
+  expect(ws()).toMatchObject({ kind: "redis", dialect: null, capabilities: caps });
+  // Restored without a kind (an older state), it gets it on connect.
+  useWorkspaces.setState({ workspaces: [], activeWorkspaceId: null });
+  restore({ dialect: null, kind: undefined, tabs: [], activeTabId: null, mru: [] });
+  await useWorkspaces.getState().openWorkspace("c1");
+  expect(ws()).toMatchObject({ status: "connected", kind: "redis" });
 });
 
 // ---- Task 4: capsule tab bar (navigation history, rename, close others, positional moves) ----
@@ -937,6 +994,7 @@ test("capability mirrors: throughput for PostgreSQL and MySQL, not SQLite or doc
   expect(sqlCapabilities("mySql").throughput).toBe(true);
   expect(sqlCapabilities("sqlite").throughput).toBe(false);
   expect(documentCapabilities.throughput).toBe(false);
+  expect(keyValueCapabilities.throughput).toBe(true);
   // A restored workspace (no capabilities yet) follows its dialect.
   expect(capabilitiesOf({ dialect: "sqlite", capabilities: undefined }).throughput).toBe(false);
 });

@@ -163,9 +163,9 @@ export function parseSnapshot(json: string): SessionSnapshot | null {
   return { version: 1, activeWorkspaceIndex: v.activeWorkspaceIndex, workspaces };
 }
 
-/** No dialect for a document connection (MongoDB). */
+/** No dialect for a document (MongoDB) or key-value (Redis) connection. */
 const dialectOf = (kind: DriverKind): Dialect | null =>
-  kind === "mongoDb" ? null : kind === "mariaDb" ? "mySql" : kind;
+  kind === "mongoDb" || kind === "redis" ? null : kind === "mariaDb" ? "mySql" : kind;
 
 /** Disconnected workspaces for `snap`; connections deleted since are dropped. */
 function restoredWorkspaces(snap: SessionSnapshot): { workspaces: Workspace[]; activeId: string | null } {
@@ -209,6 +209,7 @@ function restoredWorkspaces(snap: SessionSnapshot): { workspaces: Workspace[]; a
       color: cfg.color,
       envTag: cfg.envTag,
       dialect: dialectOf(cfg.kind),
+      kind: cfg.kind,
       status: "disconnected",
       database: sw.database,
       // Until it connects, only the saved schema is known (the sidebar is not shown).

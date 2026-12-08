@@ -21,6 +21,7 @@ const DEFAULT_PORT: Record<DriverKind, number> = {
   mariaDb: 3306,
   sqlite: 0,
   mongoDb: 27017,
+  redis: 6379,
 };
 
 export const blankConnection = (): ConnectionConfig => ({

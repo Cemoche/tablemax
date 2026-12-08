@@ -141,6 +141,7 @@ export const strings = {
     mariaDb: "MariaDB",
     sqlite: "SQLite",
     mongoDb: "MongoDB",
+    redis: "Redis",
   },
   passwordMode: {
     keyring: "Keyring",
