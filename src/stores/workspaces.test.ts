@@ -951,3 +951,16 @@ test("capability mirrors: no diagrams before the connection says so (experimenta
   expect(capabilitiesOf({ dialect: "mySql", capabilities: undefined }).diagrams).toBe(false);
   expect(capabilitiesOf({ dialect: "mySql", capabilities: { ...PG_CAPS, diagrams: true } }).diagrams).toBe(true);
 });
+
+test("openQueryTab asks for the focus of the new tab (#39)", async () => {
+  const id = await open();
+  useWorkspaces.getState().openQueryTab(id);
+  expect(useWorkspaces.getState().focusTabId).toBe(ws().activeTabId);
+});
+
+test("closing the new tab before its editor mounts clears the focus request (#39)", async () => {
+  const id = await open();
+  useWorkspaces.getState().openQueryTab(id);
+  useWorkspaces.getState().closeTab(id, ws().activeTabId as string);
+  expect(useWorkspaces.getState().focusTabId).toBeNull();
+});

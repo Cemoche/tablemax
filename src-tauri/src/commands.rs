@@ -148,13 +148,14 @@ pub async fn import_tableplus_preview(
         .await
 }
 
-/// Drops a previewed import that will not be committed (its secrets with it).
+/// Closes the import dialog: drops the previewed import that will not be committed (its
+/// secrets with it, none when `import_id` is null) and forgets the remembered export file.
 #[tauri::command]
 pub async fn import_tableplus_discard(
     state: State<'_, SessionManager>,
-    import_id: String,
+    import_id: Option<String>,
 ) -> AppResult<()> {
-    state.import_tableplus_discard(&import_id);
+    state.import_tableplus_discard(import_id.as_deref());
     Ok(())
 }
 

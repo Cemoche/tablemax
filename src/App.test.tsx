@@ -298,6 +298,24 @@ test("Ctrl+N opens a new connection's form; its back button returns to the list"
   expect(screen.getByRole("option", { name: "Prod PG" })).toBeInTheDocument();
 });
 
+test("the experimental flags come from the backend: MongoDB is offered only when it is on (#70)", async () => {
+  const user = userEvent.setup();
+  vi.mocked(ipc.sessionLoad).mockResolvedValue(null);
+  const drivers = () =>
+    [...(screen.getByLabelText(strings.form.driver) as HTMLSelectElement).options].map((o) => o.value);
+  const { unmount } = render(<App />);
+  await screen.findByRole("option", { name: "Prod PG" });
+  await user.keyboard("{Control>}n{/Control}");
+  expect(drivers()).not.toContain("mongoDb");
+  unmount();
+  vi.mocked(ipc.appFlags).mockResolvedValue({ mongodb: true });
+  render(<App />);
+  await screen.findByRole("option", { name: "Prod PG" });
+  await waitFor(() => expect(ipc.appFlags).toHaveBeenCalled());
+  await user.keyboard("{Control>}n{/Control}");
+  await waitFor(() => expect(drivers()).toContain("mongoDb"));
+});
+
 test("the row menu's Edit… opens the connection's form; Create connection… a new one", async () => {
   const user = userEvent.setup();
   vi.mocked(ipc.sessionLoad).mockResolvedValue(null);
