@@ -385,6 +385,7 @@ fn tokens(sql: &str) -> Vec<Token> {
 mod tests {
     use super::*;
     use crate::driver::ObjectKind;
+    use crate::driver::ddl::fragment;
     use crate::driver::meta::ColumnInfo;
 
     fn column(name: &str, type_name: &str, nullable: bool, default: Option<&str>) -> ColumnInfo {
@@ -704,8 +705,13 @@ mod tests {
     #[test]
     fn typed_fragments_are_written_byte_for_byte() {
         // What `ddl::fragment` checked is what runs: no trimming, no rewriting.
-        let type_name = "numeric( 12 ,\t2 )";
-        let default = "'  é\u{a0}  '::text";
+        let type_name = "numeric( 12 ,  2 )";
+        let default = "'  \u{e9}\u{a0}  '::text";
+        let narrow = "character  varying(20)";
+        for fragment in [type_name, default, narrow] {
+            assert!(fragment::check_type(PG, fragment).is_ok(), "{fragment}");
+            assert!(fragment::check_default(PG, fragment).is_ok(), "{fragment}");
+        }
         let ops = [
             alter(
                 "price",
@@ -718,7 +724,7 @@ mod tests {
             alter(
                 "note",
                 ColumnPatch {
-                    type_name: Some("character  varying(20)".into()),
+                    type_name: Some(narrow.into()),
                     ..ColumnPatch::default()
                 },
             ),
@@ -736,7 +742,7 @@ mod tests {
                 "ALTER TABLE \"public\".\"t\" ALTER COLUMN \"price\" DROP DEFAULT,\n  \
                  ALTER COLUMN \"price\" TYPE {type_name},\n  \
                  ALTER COLUMN \"price\" SET DEFAULT {default},\n  \
-                 ALTER COLUMN \"note\" TYPE character  varying(20),\n  \
+                 ALTER COLUMN \"note\" TYPE {narrow},\n  \
                  ADD COLUMN \"x\" {type_name} NOT NULL DEFAULT {default}"
             )]
         );
