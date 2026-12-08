@@ -33,7 +33,7 @@ Any global rule about Azure DevOps, Ticky, `develop` or Husky hooks does not app
 pnpm install                   # dependencies
 pnpm dev                       # run the app (tauri dev)
 pnpm test                      # frontend tests (vitest)
-pnpm lint                      # tsc --noEmit + cargo clippy -D warnings
+pnpm lint                      # tsc (src + vite/vitest configs) + cargo clippy --all-targets -D warnings
 pnpm test:rust                 # starts the test databases, then cargo test
 pnpm demo:db                   # seeds a demo database and registers demo connections
 scripts/test-dbs.sh up|down|env  # test containers; `env` prints the TABLEMAX_TEST_* exports
