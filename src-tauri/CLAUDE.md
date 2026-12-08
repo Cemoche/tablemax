@@ -12,6 +12,9 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   grid statements (`Statement`/`SqlParam`, filters, page and capped filtered count).
   `dml.rs`: row changes from the grid (`RowChange` → UPDATE/INSERT/DELETE, display-only
   preview, full cell value statements); `Session::apply` runs them in one transaction.
+  `Session::stream_rows` (file exports): every row of one statement, values whole (bytes
+  too), sent in `RowBatch`es of `STREAM_BATCH_ROWS` through a bounded channel; cancellable,
+  and a reader that goes away stops the read on the server.
 - `ssh/` — tunnels with russh (`tunnel.rs`), `~/.ssh/config` aliases (`config.rs`),
   host key checks (`known_hosts.rs`).
 - `import/` — connection import from other tools' exports (`tableplus.rs`, `rncryptor.rs`);
