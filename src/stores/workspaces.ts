@@ -436,6 +436,15 @@ export function defaultSchema(
   }
 }
 
+/**
+ * The schema a key-value workspace opens on: the logical database of its connection
+ * (`WorkspaceInfo.database`, "db<n>"), else db0.
+ */
+export function defaultKeyValueSchema(schemas: string[], database: string | null): string | null {
+  const pick = (name: string | null) => (name && schemas.includes(name) ? name : null);
+  return pick(database) ?? pick("db0") ?? schemas[0] ?? null;
+}
+
 const touch = (mru: string[], id: string) => [id, ...mru.filter((x) => x !== id)];
 
 // ---- Split view: two panes (see `SplitLayout`) ----
@@ -794,7 +803,9 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
       serverVersion: info.serverVersion,
       database: info.database,
       schemas,
-      currentSchema: defaultSchema(info.dialect, schemas, cfg.database),
+      currentSchema: capabilitiesOf({ capabilities: info.capabilities, dialect: info.dialect, kind: cfg.kind }).keyValue
+        ? defaultKeyValueSchema(schemas, info.database)
+        : defaultSchema(info.dialect, schemas, cfg.database),
       tabs: [],
       activeTabId: null,
       mru: [],
@@ -915,7 +926,9 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
               currentSchema:
                 w.currentSchema !== null && schemas.includes(w.currentSchema)
                   ? w.currentSchema
-                  : defaultSchema(dialect, schemas, cfg.database),
+                  : capabilitiesOf({ capabilities, dialect, kind: cfg.kind }).keyValue
+                    ? defaultKeyValueSchema(schemas, database)
+                    : defaultSchema(dialect, schemas, cfg.database),
               ...(unavailable !== null && {
                 notice: strings.session.databaseFallback(unavailable, database),
               }),

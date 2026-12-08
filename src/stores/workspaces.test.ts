@@ -13,6 +13,7 @@ import {
   canNavigate,
   canOpenQueryTab,
   capabilitiesOf,
+  defaultKeyValueSchema,
   documentCapabilities,
   keyValueCapabilities,
   sqlCapabilities,
@@ -872,6 +873,38 @@ test("a workspace records the driver of its connection when it opens or reconnec
   restore({ dialect: null, kind: undefined, tabs: [], activeTabId: null, mru: [] });
   await useWorkspaces.getState().openWorkspace("c1");
   expect(ws()).toMatchObject({ status: "connected", kind: "redis" });
+});
+
+test("default_schema_is_the_connection_db: a key-value workspace opens on its database, else on db0", async () => {
+  const dbs = ["db0", "db1", "db2", "db3"];
+  useConnections.setState({ items: [cfg({ kind: "redis", port: 6379, database: "3" })] });
+  vi.mocked(ipc.schemasList).mockResolvedValue(dbs);
+  // The backend names the database it opened ("db<n>", `WorkspaceInfo.database`).
+  vi.mocked(ipc.workspaceOpen).mockResolvedValue(
+    info({ dialect: null, capabilities: keyValueCapabilities, database: "db3" }),
+  );
+  await open();
+  expect(ws()).toMatchObject({ currentSchema: "db3", schemas: dbs, database: "db3" });
+  expect(defaultKeyValueSchema(dbs, "db3")).toBe("db3");
+  // Unknown or absent: db0, then whatever comes first.
+  expect(defaultKeyValueSchema(dbs, "db9")).toBe("db0");
+  expect(defaultKeyValueSchema(dbs, null)).toBe("db0");
+  expect(defaultKeyValueSchema(["db5", "db7"], "3")).toBe("db5");
+  expect(defaultKeyValueSchema([], "db3")).toBeNull();
+
+  // A restored workspace that connects: its saved database if it still exists, else the connection's.
+  for (const [saved, expected] of [["db1", "db1"], ["db42", "db3"], [null, "db3"]] as const) {
+    useWorkspaces.setState({ workspaces: [], activeWorkspaceId: null });
+    restore({ dialect: null, kind: "redis", currentSchema: saved, tabs: [], activeTabId: null, mru: [] });
+    await useWorkspaces.getState().openWorkspace("c1");
+    expect(ws(), String(saved)).toMatchObject({ status: "connected", currentSchema: expected });
+  }
+  // The other families keep their rule (the first schema for documents, public for PostgreSQL).
+  useWorkspaces.setState({ workspaces: [], activeWorkspaceId: null });
+  useConnections.setState({ items: [cfg({ kind: "mongoDb", database: "db3" })] });
+  vi.mocked(ipc.workspaceOpen).mockResolvedValue(info({ dialect: null, capabilities: documentCapabilities, database: "db3" }));
+  await open();
+  expect(ws().currentSchema).toBe("db0");
 });
 
 // ---- Task 4: capsule tab bar (navigation history, rename, close others, positional moves) ----
