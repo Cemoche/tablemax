@@ -10,10 +10,14 @@ const bytesComplete = (v: { len: number; hexPreview: string }) => v.hexPreview.l
 const isTruncated = (c: CellValue) =>
   c.t === "longText" || (c.t === "bytes" && !bytesComplete(c.v));
 
-/** Text of a cell for TSV/CSV/JSON: NULL empty, truncated values as their preview, bytes as `0x<hex>`. */
+/**
+ * Text of a cell for TSV/CSV/JSON: NULL and an absent document field empty, truncated values
+ * as their preview, bytes as `0x<hex>`.
+ */
 function cellCopyText(c: CellValue): string {
   switch (c.t) {
     case "null":
+    case "absent":
       return "";
     case "bool":
     case "int":
@@ -134,15 +138,19 @@ function jsonText(c: CellValue): string {
 
 /**
  * Array of objects keyed by column name, 2-space indent (a json cell is spliced in compact).
- * bigInt/decimal stay strings, json keeps its exact text (no number rounding), NULL is null.
- * Built by hand, so a column named `__proto__` is a normal key. With duplicate column names
- * the last value wins, at the first one's position.
+ * bigInt/decimal stay strings, json keeps its exact text (no number rounding), NULL is null,
+ * an absent document field has no key. Built by hand, so a column named `__proto__` is a
+ * normal key. With duplicate column names the last value wins, at the first one's position.
  */
 export function toJson(columns: string[], rows: CellValue[][]): string {
   if (rows.length === 0) return "[]";
   const items = rows.map((row) => {
     const entries = new Map<string, string>();
-    columns.forEach((name, i) => entries.set(name, jsonText(row[i] ?? { t: "null" })));
+    columns.forEach((name, i) => {
+      const c = row[i] ?? { t: "null" };
+      // An absent document field is not in the document: no key (NULL is a key with null).
+      if (c.t !== "absent") entries.set(name, jsonText(c));
+    });
     if (entries.size === 0) return "  {}";
     const body = [...entries].map(([k, v]) => `    ${JSON.stringify(k)}: ${v}`);
     return `  {\n${body.join(",\n")}\n  }`;
@@ -172,6 +180,7 @@ function boolLiteral(d: Dialect, v: boolean): string {
 function sqlLiteral(d: Dialect, c: CellValue): string {
   switch (c.t) {
     case "null":
+    case "absent": // document fields only: collections have no INSERT copy
       return "NULL";
     case "bool":
       return boolLiteral(d, c.v);
