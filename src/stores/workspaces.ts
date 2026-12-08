@@ -478,6 +478,8 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
     // Backend workspaceClose also closes the workspace's SQL sessions.
     queryCounters.delete(id);
     const closing = get().workspaces.find((w) => w.id === id);
+    const pendingFocus = get().focusTabId;
+    if (pendingFocus && closing?.tabs.some((t) => t.id === pendingFocus)) set({ focusTabId: null });
     for (const t of closing?.tabs ?? []) {
       useGridViews.getState().dropView(t.id);
       useChrome.getState().dropTableView(t.id);
@@ -503,6 +505,7 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
     const ws = get().workspaces.find((w) => w.id === wsId);
     const tab = ws?.tabs.find((t) => t.id === tabId);
     if (!ws || !tab) return;
+    if (get().focusTabId === tabId) set({ focusTabId: null });
     if (tab.kind === "query" && tab.sqlSessionId) {
       void ipc.sqlSessionClose(tab.sqlSessionId)?.catch(() => {});
     }

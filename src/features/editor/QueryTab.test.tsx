@@ -1064,3 +1064,18 @@ test("a restored tab does not steal the focus from another element (#39)", async
   expect(document.activeElement).toBe(other);
   other.remove();
 });
+
+test("a dialog that holds the focus keeps it; the focus request is still cleared (#39)", async () => {
+  editorMode.real = true;
+  const dialog = document.createElement("div");
+  dialog.setAttribute("role", "dialog");
+  const field = document.createElement("input");
+  dialog.append(field);
+  document.body.append(dialog);
+  field.focus();
+  useWorkspaces.setState({ focusTabId: "t1" });
+  await setup("");
+  expect(document.activeElement).toBe(field);
+  expect(useWorkspaces.getState().focusTabId).toBeNull();
+  dialog.remove();
+});

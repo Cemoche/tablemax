@@ -481,7 +481,9 @@ export function QueryTab({ workspace, tab }: Props) {
                 // when the palette or the tab bar still holds it (#39).
                 const wanted = useWorkspaces.getState().focusTabId === tab.id;
                 if (wanted) useWorkspaces.getState().clearFocusTab();
-                if (wanted || focusIsIdle()) v.focus();
+                // A modal that holds the focus keeps it.
+                const inModal = document.activeElement?.closest('[role="dialog"], [aria-modal="true"]');
+                if ((wanted && !inModal) || focusIsIdle()) v.focus();
               }}
               tabId={tab.id}
               value={text}

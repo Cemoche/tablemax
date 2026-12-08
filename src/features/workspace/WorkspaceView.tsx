@@ -86,7 +86,6 @@ interface Props {
 
 export function WorkspaceView({ workspace, connectError = null }: Props) {
   const openQueryTab = useWorkspaces((s) => s.openQueryTab);
-  const requestConnect = useWorkspaces((s) => s.requestConnect);
   const closeTab = useWorkspaces((s) => s.closeTab);
   const sidebarVisible = useWorkspaces((s) => s.sidebarVisible);
   const dismissNotice = useWorkspaces((s) => s.dismissNotice);
@@ -102,15 +101,13 @@ export function WorkspaceView({ workspace, connectError = null }: Props) {
   useSidebarShortcuts(id, connected);
   useTabShortcuts(id);
   useNavigationShortcuts(id, true);
-  // A disconnected workspace has no session for a SQL tab: Ctrl+T asks to connect (#39).
-  const openOrConnect = () => {
-    if (!sqlEditor) return;
-    if (workspace.status === "disconnected") requestConnect(id);
-    else openQueryTab(id);
-  };
-  useAction("query.new", openOrConnect);
+  useAction("query.new", () => {
+    if (sqlEditor) openQueryTab(id);
+  });
   // Ctrl+E (TablePlus ⌘E): the SQL editor, in a new SQL tab like the toolbar's SQL button.
-  useAction("editor.open", openOrConnect);
+  useAction("editor.open", () => {
+    if (sqlEditor) openQueryTab(id);
+  });
   useAction("tab.close", () => {
     if (activeTabId) closeTab(id, activeTabId);
   });

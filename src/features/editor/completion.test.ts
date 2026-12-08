@@ -1,8 +1,8 @@
 import { type Completion, CompletionContext, type CompletionResult, type CompletionSource } from "@codemirror/autocomplete";
 import { EditorState } from "@codemirror/state";
 import { describe, expect, test, vi } from "vitest";
-import type { Catalog, CatalogTable } from "../../lib/types";
 import { strings } from "../../lib/strings";
+import type { Catalog, CatalogTable } from "../../lib/types";
 import { buildCompletionSource } from "./completion";
 
 const table = (name: string, columns: string[], kind: CatalogTable["kind"] = "table"): CatalogTable => ({
