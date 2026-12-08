@@ -52,6 +52,12 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   (`PREVIOUS_IDENTIFIERS`) at startup, before anything opens it; a new identifier change
   adds the old one at the front of that list. The keyring service name (`secrets::SERVICE`)
   does not follow the identifier.
+- `menu.rs` — the macOS application menu (`macos_menu_spec`: data, tested on every system;
+  labels and keys in `src/lib/macos-menu.json`, shared with the frontend). `install`
+  registers it on macOS only. An item of ours sends `menu-action` (a keymap action id) to
+  the focused window; Quit is an item of ours that calls `AppHandle::exit`, which `lib.rs`
+  takes through `close_gate::exit_requested` (the native Quit would end the process without
+  the close handshake). Never add the predefined Quit or Close Window.
 - `commands.rs` — Tauri commands, thin async wrappers over `SessionManager`. Their names
   and parameters are the frontend contract.
 - `error.rs` — `AppError`; `value.rs` — typed cell values.
