@@ -34,7 +34,8 @@ for svc in mysql8:mysql mariadb11:mariadb; do
 done
 
 echo "seeding sqlite → $SQLITE_FILE"
-mkdir -p "$(dirname "$SQLITE_FILE")"
+# Owner-only, like the data directory TableMax creates (it tightens an existing one too).
+(umask 077 && mkdir -p "$(dirname "$SQLITE_FILE")")
 rm -f "$SQLITE_FILE"
 sqlite3 -bail "$SQLITE_FILE" < scripts/demo/sqlite.sql
 
