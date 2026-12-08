@@ -731,6 +731,42 @@ test("a placeholder on a change fill (inserted, deleted, edited) takes the fill'
   });
 });
 
+test("placeholders_italic (#144): a placeholder is italic on zebra and selected rows and on an edited cell of a selected row; a literal \"NULL\" string stays upright", () => {
+  const ed = editing();
+  const model = ed.model;
+  // Column "note": row 0 set to NULL (edited), row 1 NULL (a zebra row), row 2 the text "NULL".
+  const cells = {
+    ...model,
+    cell: (r: number, c: number) =>
+      c !== 2
+        ? model.cell(r, c)
+        : r === 2
+          ? { ...model.cell(r, c), value: { t: "text" as const, v: "NULL" } }
+          : { ...model.cell(r, c), value: { t: "null" as const }, edited: r === 0 },
+  };
+  render(<Selecting ed={{ ...ed, model: cells }} />);
+  const italic = "italic 11.5px";
+  expect(editor!.getRowThemeOverride!(1)).toMatchObject({ bgCell: "#202020" });
+  expect(editor!.getCellContent([2, 1])).toMatchObject({
+    displayData: strings.grid.nullText,
+    themeOverride: { textDark: "#737373", baseFontStyle: italic },
+  });
+  expect(editor!.getCellContent([2, 2])).toMatchObject({ displayData: "NULL", themeOverride: undefined });
+  // Every row selected (white on the accent): placeholders keep the row's text, still italic;
+  // the edited one keeps --modified; the literal string stays upright.
+  act(() => editor!.onCellClicked!([-1, 0], click()));
+  act(() => editor!.onCellClicked!([-1, 2], click({ shiftKey: true })));
+  expect(rowsOf()).toEqual([0, 1, 2]);
+  expect(editor!.getCellContent([2, 1]).themeOverride).toEqual({ baseFontStyle: italic });
+  expect(editor!.getCellContent([2, 0]).themeOverride).toMatchObject({
+    bgCell: "#ffe18e",
+    accentLight: "#ffe18e",
+    textDark: "#262626",
+    baseFontStyle: italic,
+  });
+  expect(editor!.getCellContent([2, 2]).themeOverride).toBeUndefined();
+});
+
 test("a whole-row selection marks its block, so a hidden column does not shrink it to one row (fix 2)", () => {
   const ed = editing();
   render(<Selecting ed={ed} layoutKey="hide" />);
