@@ -139,7 +139,11 @@ fn stack_answers_ping() {
         assert_eq!(response.body, "Ok.\n", "{url}");
         // The read/write user of the URL reaches its database.
         let db = query(&url, "SELECT currentDatabase()");
-        assert_eq!((db.status, db.body.as_str()), (200, "tablemax_test\n"), "{url}");
+        assert_eq!(
+            (db.status, db.body.as_str()),
+            (200, "tablemax_test\n"),
+            "{url}"
+        );
     }
 }
 
@@ -197,7 +201,13 @@ fn https_port_presents_the_test_certificate() {
     }
     // Not for another name, and not signed by an unrelated CA.
     let other_name = https_ping("ca.pem", "clickhouse.invalid");
-    assert!(other_name.is_err(), "the certificate must not match any name");
+    assert!(
+        other_name.is_err(),
+        "the certificate must not match any name"
+    );
     let other_ca = https_ping("foreign-ca.pem", "localhost");
-    assert!(other_ca.is_err(), "the certificate must come from the test CA");
+    assert!(
+        other_ca.is_err(),
+        "the certificate must come from the test CA"
+    );
 }
