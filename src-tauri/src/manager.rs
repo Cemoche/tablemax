@@ -27,6 +27,13 @@
 //! saw `ConnectionLost`, or its tunnel died, the next `browse()` rebuilds it (once per
 //! loss, under the workspace's reconnect lock); reads (`on_browse`) retry once on the new
 //! connection, writes never do.
+//!
+//! Windows: a workspace belongs to the window that opened it (its label, which the
+//! commands take from Tauri, never from a page). A connection is open in one window at a
+//! time ([`SessionManager::open_workspace_for`]), a window only reaches its own workspaces,
+//! SQL sessions and transfers ([`SessionManager::check_workspace_owner`] and its two
+//! siblings, called for every command by `window_guard`), and a window that goes away has
+//! its workspaces closed ([`SessionManager::close_owned_by`]).
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -91,6 +98,14 @@ const POLL: Duration = Duration::from_millis(10);
 /// Upper bound on opening an SSH tunnel (config, connect, key exchange, auth), so a
 /// stalled server cannot hold a workspace (and its close) forever.
 pub const SSH_OPEN_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// `open_workspace_for` on a connection another window holds (open, or being opened).
+pub const OPEN_IN_OTHER_WINDOW: &str = "This connection is open in another window.";
+/// A command on a workspace, a SQL session or a transfer of another window. Fixed text: it
+/// names neither that window nor its connection, and repeats no id.
+pub const NOT_THIS_WINDOW: &str = "This workspace is open in another window.";
+/// `open_workspace_for` whose window was closed, or its page reloaded, while it connected.
+pub const WINDOW_CLOSED: &str = "the window was closed while the connection was opening";
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -330,6 +345,99 @@ impl Drop for EndResendLoop<'_> {
 struct State {
     workspaces: HashMap<String, Workspace>,
     sessions: HashMap<String, Arc<SqlSession>>,
+    /// The window (label) each open workspace belongs to, by workspace id: written with
+    /// the workspace, removed with it ([`State::take_workspace`]). A workspace without an
+    /// entry is the first window's ([`crate::windows::MAIN`]).
+    owners: HashMap<String, String>,
+    /// Workspaces being opened ([`SessionManager::open_workspace_for`]), by claim number:
+    /// their connection is already held for their window.
+    opening: HashMap<u64, Claim>,
+    /// How many claims were handed out.
+    claims: u64,
+}
+
+/// A workspace being opened: the connection, and the window it is opened for.
+struct Claim {
+    connection_id: String,
+    owner: String,
+}
+
+impl State {
+    /// The window that owns the open workspace `workspace_id`; `None` when no such
+    /// workspace is open.
+    fn owner_of(&self, workspace_id: &str) -> Option<&str> {
+        self.workspaces.contains_key(workspace_id).then(|| {
+            self.owners
+                .get(workspace_id)
+                .map_or(crate::windows::MAIN, String::as_str)
+        })
+    }
+
+    /// The window that holds the connection: one of its workspaces is open there, or is
+    /// being opened there.
+    fn owner_of_connection(&self, connection_id: &str) -> Option<&str> {
+        if connection_id.is_empty() {
+            // Not a saved connection: nothing to hold.
+            return None;
+        }
+        self.workspaces
+            .iter()
+            .find(|(_, ws)| ws.config.id == connection_id)
+            .and_then(|(id, _)| self.owner_of(id))
+            .or_else(|| {
+                self.opening
+                    .values()
+                    .find(|c| c.connection_id == connection_id)
+                    .map(|c| c.owner.as_str())
+            })
+    }
+
+    /// Takes the workspace out of the map, with its owner entry and its SQL sessions:
+    /// from here on nothing finds them, and the caller closes them
+    /// ([`SessionManager::close_taken`]).
+    fn take_workspace(&mut self, workspace_id: &str) -> Option<(Workspace, Vec<Arc<SqlSession>>)> {
+        let ws = self.workspaces.remove(workspace_id)?;
+        self.owners.remove(workspace_id);
+        let sessions = ws
+            .sql_sessions
+            .iter()
+            .filter_map(|id| self.sessions.remove(id))
+            .collect();
+        Some((ws, sessions))
+    }
+}
+
+/// A workspace being opened for a window: its [`Claim`], dropped when the open ends
+/// (opened, failed, or its future dropped).
+struct Opening<'a> {
+    mgr: &'a SessionManager,
+    claim: u64,
+}
+
+impl Opening<'_> {
+    /// Hands the opened workspace to the window that claimed it. When the claim is gone
+    /// ([`SessionManager::close_owned_by`]: that window was closed, or its page reloaded,
+    /// while the connection was opening), nothing is inserted and the workspace comes back
+    /// to be closed. One lock for the check and the insertion.
+    fn settle(&self, workspace_id: &str, ws: Workspace) -> Option<Workspace> {
+        let mut st = self.mgr.state();
+        let Some(owner) = st.opening.get(&self.claim).map(|c| c.owner.clone()) else {
+            return Some(ws);
+        };
+        st.owners.insert(workspace_id.to_string(), owner);
+        st.workspaces.insert(workspace_id.to_string(), ws);
+        None
+    }
+}
+
+impl Drop for Opening<'_> {
+    fn drop(&mut self) {
+        self.mgr.state().opening.remove(&self.claim);
+    }
+}
+
+fn not_this_window() -> AppError {
+    AppError::new(ErrorKind::OpenInOtherWindow, NOT_THIS_WINDOW)
 }
 
 pub struct SessionManager {
@@ -1137,11 +1245,60 @@ impl SessionManager {
         result
     }
 
-    /// Opens a workspace on the saved connection: SSH tunnel first when configured
-    /// (`accept_fingerprint` trusts an unknown host key the user confirmed), then the
-    /// browse connection through it.
+    /// [`Self::open_workspace_for`] the first window ([`crate::windows::MAIN`]): the form
+    /// of the tests and of any caller that has no window. The `workspace_open` command
+    /// always names its window.
     pub async fn open_workspace(
         &self,
+        connection_id: &str,
+        password: Option<String>,
+        ssh_secret: Option<String>,
+        accept_fingerprint: Option<String>,
+    ) -> AppResult<WorkspaceInfo> {
+        self.open_workspace_for(
+            crate::windows::MAIN,
+            connection_id,
+            password,
+            ssh_secret,
+            accept_fingerprint,
+        )
+        .await
+    }
+
+    /// Opens a workspace on the saved connection for the window `owner` (its label): SSH
+    /// tunnel first when configured (`accept_fingerprint` trusts an unknown host key the
+    /// user confirmed), then the browse connection through it.
+    ///
+    /// A connection is open in one window at a time: while another window holds it (a
+    /// workspace open there, or being opened), this is refused with `OpenInOtherWindow`
+    /// ([`OPEN_IN_OTHER_WINDOW`]) before the store, any secret, the tunnel or the
+    /// connection is touched. The same window may open it again, as before. The connection
+    /// is held from that check on, so two windows opening it at once cannot both get it.
+    /// When `owner` goes away meanwhile ([`Self::close_owned_by`]), what was opened is
+    /// closed and the call ends with `Cancelled` ([`WINDOW_CLOSED`]).
+    pub async fn open_workspace_for(
+        &self,
+        owner: &str,
+        connection_id: &str,
+        password: Option<String>,
+        ssh_secret: Option<String>,
+        accept_fingerprint: Option<String>,
+    ) -> AppResult<WorkspaceInfo> {
+        let opening = self.claim_connection(connection_id, owner)?;
+        self.open_claimed(
+            opening,
+            connection_id,
+            password,
+            ssh_secret,
+            accept_fingerprint,
+        )
+        .await
+    }
+
+    /// The rest of [`Self::open_workspace_for`], once the connection is held (`opening`).
+    async fn open_claimed(
+        &self,
+        opening: Opening<'_>,
         connection_id: &str,
         password: Option<String>,
         ssh_secret: Option<String>,
@@ -1183,8 +1340,8 @@ impl SessionManager {
             server_version: browse.base().server_version(),
             database,
         };
-        self.state().workspaces.insert(
-            info.workspace_id.clone(),
+        let unclaimed = opening.settle(
+            &info.workspace_id,
             Workspace {
                 config,
                 held_password,
@@ -1203,6 +1360,11 @@ impl SessionManager {
                 rate: RateWindow::default(),
             },
         );
+        if let Some(ws) = unclaimed {
+            // Its window went away while it connected: nobody would ever close it.
+            let _ = self.close_taken(&info.workspace_id, ws, Vec::new()).await;
+            return Err(AppError::new(ErrorKind::Cancelled, WINDOW_CLOSED));
+        }
         Ok(info)
     }
 
@@ -1213,19 +1375,21 @@ impl SessionManager {
     /// [`CLOSE_TIMEOUT`]), then its SSH tunnel. Every close is attempted; the first error
     /// is returned.
     pub async fn close_workspace(&self, workspace_id: &str) -> AppResult<()> {
-        let (ws, sessions) = {
-            let mut st = self.state();
-            let ws = st
-                .workspaces
-                .remove(workspace_id)
-                .ok_or_else(|| workspace_not_found(workspace_id))?;
-            let sessions: Vec<_> = ws
-                .sql_sessions
-                .iter()
-                .filter_map(|id| st.sessions.remove(id))
-                .collect();
-            (ws, sessions)
-        };
+        let (ws, sessions) = self
+            .state()
+            .take_workspace(workspace_id)
+            .ok_or_else(|| workspace_not_found(workspace_id))?;
+        self.close_taken(workspace_id, ws, sessions).await
+    }
+
+    /// Closes a workspace already taken out of the map ([`State::take_workspace`]) with its
+    /// SQL sessions, as [`Self::close_workspace`] describes.
+    async fn close_taken(
+        &self,
+        workspace_id: &str,
+        ws: Workspace,
+        sessions: Vec<Arc<SqlSession>>,
+    ) -> AppResult<()> {
         // Removed from the map first: no new job connection can open meanwhile.
         self.transfers.cancel_workspace(workspace_id).await;
         self.catalogs.forget(workspace_id);
@@ -2144,6 +2308,121 @@ impl SessionManager {
     }
 }
 
+/// Windows own their workspaces (see the module note).
+impl SessionManager {
+    /// Holds the connection for a workspace `owner` is about to open, unless another
+    /// window holds it. One lock for the check and the claim.
+    fn claim_connection(&self, connection_id: &str, owner: &str) -> AppResult<Opening<'_>> {
+        let mut st = self.state();
+        if st
+            .owner_of_connection(connection_id)
+            .is_some_and(|held_by| held_by != owner)
+        {
+            return Err(AppError::new(
+                ErrorKind::OpenInOtherWindow,
+                OPEN_IN_OTHER_WINDOW,
+            ));
+        }
+        st.claims += 1;
+        let claim = st.claims;
+        st.opening.insert(
+            claim,
+            Claim {
+                connection_id: connection_id.to_string(),
+                owner: owner.to_string(),
+            },
+        );
+        Ok(Opening { mgr: self, claim })
+    }
+
+    /// The window (label) that holds the connection: one of its workspaces is open there,
+    /// or is being opened there. `None` when no window does.
+    pub fn owner_of_connection(&self, connection_id: &str) -> Option<String> {
+        self.state()
+            .owner_of_connection(connection_id)
+            .map(str::to_string)
+    }
+
+    /// Refuses the window `label` a workspace of another window: `OpenInOtherWindow`
+    /// ([`NOT_THIS_WINDOW`]). An id that names no open workspace passes: the operation
+    /// itself then answers as it always did (`NotFound`, or nothing to do).
+    pub fn check_workspace_owner(&self, label: &str, workspace_id: &str) -> AppResult<()> {
+        match self.state().owner_of(workspace_id) {
+            Some(owner) if owner != label => Err(not_this_window()),
+            _ => Ok(()),
+        }
+    }
+
+    /// [`Self::check_workspace_owner`] for a SQL session (a query tab's, a diagram's, a
+    /// board's, a process list's: every dedicated session): it follows its workspace.
+    pub fn check_session_owner(&self, label: &str, session_id: &str) -> AppResult<()> {
+        let st = self.state();
+        let owner = st
+            .sessions
+            .get(session_id)
+            .and_then(|s| st.owner_of(&s.workspace_id));
+        match owner {
+            Some(owner) if owner != label => Err(not_this_window()),
+            _ => Ok(()),
+        }
+    }
+
+    /// [`Self::check_workspace_owner`] for a transfer job: it follows its workspace.
+    pub fn check_job_owner(&self, label: &str, job_id: &str) -> AppResult<()> {
+        match self.transfers.workspace_of(job_id) {
+            Some(workspace_id) => self.check_workspace_owner(label, &workspace_id),
+            None => Ok(()),
+        }
+    }
+
+    /// Closes everything the window `label` holds: called when that window is destroyed,
+    /// and when its page loads (a reloaded page knows none of the workspaces the previous
+    /// one opened). Its workspaces leave the map at once, all under one lock, and the
+    /// connections it is still opening are closed as soon as they are open
+    /// ([`Opening::settle`]); then each workspace is closed like [`Self::close_workspace`]
+    /// (transfers, SQL sessions, browse connection, tunnel, each within its bounds), all
+    /// at the same time. No workspace of another window is touched. Every close is
+    /// attempted; the first error is returned. A label that owns nothing is `Ok`.
+    pub async fn close_owned_by(&self, label: &str) -> AppResult<()> {
+        let taken: Vec<TakenWorkspace> = {
+            let mut guard = self.state();
+            let st = &mut *guard;
+            st.opening.retain(|_, c| c.owner != label);
+            let ids: Vec<String> = st
+                .workspaces
+                .keys()
+                .filter(|id| st.owner_of(id) == Some(label))
+                .cloned()
+                .collect();
+            ids.into_iter()
+                .filter_map(|id| {
+                    let (ws, sessions) = st.take_workspace(&id)?;
+                    Some((id, ws, sessions))
+                })
+                .collect()
+        };
+        self.close_all(taken).await
+    }
+
+    /// Closes the taken workspaces at the same time; the first error.
+    fn close_all(
+        &self,
+        mut taken: Vec<TakenWorkspace>,
+    ) -> std::pin::Pin<Box<dyn Future<Output = AppResult<()>> + Send + '_>> {
+        Box::pin(async move {
+            let Some((id, ws, sessions)) = taken.pop() else {
+                return Ok(());
+            };
+            let (one, others) =
+                tokio::join!(self.close_taken(&id, ws, sessions), self.close_all(taken));
+            one.and(others)
+        })
+    }
+}
+
+/// A workspace taken out of the map: its id, itself and its SQL sessions.
+type TakenWorkspace = (String, Workspace, Vec<Arc<SqlSession>>);
+
 fn history_entry(
     connection_id: &str,
     sql: &str,
@@ -2287,6 +2566,9 @@ impl SessionManager {
 
 #[cfg(test)]
 mod tests {
+    /// Windows own their workspaces: `manager/tests/window_owners.rs`.
+    mod window_owners;
+
     use std::path::PathBuf;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};

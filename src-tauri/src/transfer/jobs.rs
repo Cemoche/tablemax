@@ -251,6 +251,12 @@ impl Transfers {
         }
     }
 
+    /// The workspace a running job belongs to (`None`: unknown or finished). A job follows
+    /// its workspace: only the window that owns the workspace may act on it.
+    pub fn workspace_of(&self, job_id: &str) -> Option<String> {
+        lock(&self.jobs).get(job_id).map(|j| j.workspace_id.clone())
+    }
+
     /// Cancels every job of the workspace and waits for them to end, for at most
     /// [`CANCEL_TIMEOUT`].
     pub async fn cancel_workspace(&self, workspace_id: &str) {
