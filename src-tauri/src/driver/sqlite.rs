@@ -79,7 +79,13 @@ pub async fn connect_sqlite(path: &Path) -> AppResult<Arc<dyn Session>> {
                     format!("database file not found: {}", path.display()),
                 )
             } else {
-                AppError::new(ErrorKind::Connection, e.to_string())
+                AppError::new(
+                    ErrorKind::Connection,
+                    e.to_string().replace(
+                        &open_path.display().to_string(),
+                        &path.display().to_string(),
+                    ),
+                )
             }
         })?;
         // Opening is lazy; touch the file so a non-database file fails here.
@@ -692,13 +698,19 @@ impl Session for SqliteSession {
                     elapsed_ms: start.elapsed().as_millis() as u64,
                 })
             } else {
-                // `changes()` keeps the last DML count across DDL; the delta of
-                // `total_changes()` is 0 for a statement that changed no row.
+                // `changes()` keeps the last DML count across DDL, so trust it only when
+                // `total_changes()` moved. It excludes trigger and cascade rows, like
+                // the other engines (the total would count them).
                 let before = c.total_changes();
                 stmt.execute([]).map_err(map_err)?;
+                let n = if c.total_changes() == before {
+                    0
+                } else {
+                    c.changes()
+                };
                 Ok(StatementOutcome {
                     result: None,
-                    rows_affected: Some(c.total_changes() - before),
+                    rows_affected: Some(n),
                     elapsed_ms: start.elapsed().as_millis() as u64,
                 })
             }

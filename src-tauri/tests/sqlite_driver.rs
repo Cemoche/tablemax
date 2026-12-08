@@ -189,6 +189,36 @@ async fn ddl_after_dml_reports_zero_rows_affected() {
 }
 
 #[tokio::test]
+async fn trigger_rows_are_not_counted() {
+    let (_d, s) = open().await;
+    s.execute("CREATE TABLE t (a)").await.unwrap();
+    s.execute("CREATE TABLE log (x)").await.unwrap();
+    s.execute(
+        "CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO log VALUES (1); INSERT INTO log VALUES (2); END",
+    )
+    .await
+    .unwrap();
+    let out = s.execute("INSERT INTO t VALUES (1)").await.unwrap();
+    assert_eq!(out.rows_affected, Some(1));
+}
+
+#[tokio::test]
+async fn cascaded_rows_are_not_counted() {
+    let (_d, s) = open().await;
+    s.execute("PRAGMA foreign_keys=ON").await.unwrap();
+    s.execute("CREATE TABLE p (id INTEGER PRIMARY KEY)")
+        .await
+        .unwrap();
+    s.execute("CREATE TABLE c (pid INTEGER REFERENCES p(id) ON DELETE CASCADE)")
+        .await
+        .unwrap();
+    s.execute("INSERT INTO p VALUES (1)").await.unwrap();
+    s.execute("INSERT INTO c VALUES (1),(1),(1)").await.unwrap();
+    let out = s.execute("DELETE FROM p WHERE id = 1").await.unwrap();
+    assert_eq!(out.rows_affected, Some(1));
+}
+
+#[tokio::test]
 async fn path_starting_with_file_scheme_is_a_plain_path() {
     let dir = tempfile::tempdir().unwrap();
     let real = dir.path().join("t.db");
