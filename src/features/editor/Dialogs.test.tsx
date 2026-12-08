@@ -75,8 +75,9 @@ test("Tab and Shift+Tab stay in the dialog, even after the focus fell to the bod
   await userEvent.tab();
   expect(cancel).toHaveFocus();
   (document.activeElement as HTMLElement).blur();
+  // The safe default (Cancel), never the destructive button first.
   await userEvent.tab({ shift: true });
-  expect(del).toHaveFocus();
+  expect(cancel).toHaveFocus();
 });
 
 test("a busy NameDialog does not submit again (Enter or its button)", async () => {

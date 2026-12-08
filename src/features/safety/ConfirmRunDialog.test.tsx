@@ -93,7 +93,7 @@ test("Tab keeps toggling between the two buttons", async () => {
   expect(run).toHaveFocus();
 });
 
-test("after a click on the background (focus on body), Tab and Shift+Tab stay in the dialog", async () => {
+test("after a click on the background (focus on body), Tab and Shift+Tab come back to Cancel, never Run first", async () => {
   render(
     <>
       <button type="button">behind</button>
@@ -107,6 +107,8 @@ test("after a click on the background (focus on body), Tab and Shift+Tab stay in
   await userEvent.tab();
   expect(cancel).toHaveFocus();
   (document.activeElement as HTMLElement).blur();
+  await userEvent.tab({ shift: true });
+  expect(cancel).toHaveFocus();
   await userEvent.tab({ shift: true });
   expect(run).toHaveFocus();
 });

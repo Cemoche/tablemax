@@ -44,15 +44,51 @@ test("Tab and Shift+Tab wrap inside the dialog", async () => {
   expect(last).toHaveFocus();
 });
 
-test("after a click on the background (focus on body), Tab enters the dialog at its first stop, Shift+Tab at its last", async () => {
+test("after a click on the background (focus on body), Tab and Shift+Tab enter at the element the dialog focused first", async () => {
   render(<Page open />);
+  const first = screen.getByRole("button", { name: "first" });
+  await userEvent.tab();
   (document.activeElement as HTMLElement).blur();
   expect(document.body).toHaveFocus();
   await userEvent.tab();
-  expect(screen.getByRole("button", { name: "first" })).toHaveFocus();
+  expect(first).toHaveFocus();
   (document.activeElement as HTMLElement).blur();
+  // Never the last button first (a destructive one sits there): the dialog's own default.
   await userEvent.tab({ shift: true });
-  expect(screen.getByRole("button", { name: "last" })).toHaveFocus();
+  expect(first).toHaveFocus();
+});
+
+test("a dialog that focused nothing on open is entered at its last stop going back; that stop becomes its default", async () => {
+  function Bare() {
+    const ref = useRef<HTMLDivElement>(null);
+    useModalFocus(ref);
+    return (
+      <div ref={ref} role="dialog" aria-modal="true" aria-label="bare">
+        <button type="button">one</button>
+        <button type="button">two</button>
+      </div>
+    );
+  }
+  render(<Bare />);
+  await userEvent.tab({ shift: true });
+  expect(screen.getByRole("button", { name: "two" })).toHaveFocus();
+  (document.activeElement as HTMLElement).blur();
+  await userEvent.tab();
+  expect(screen.getByRole("button", { name: "two" })).toHaveFocus();
+});
+
+test("a dialog with no stop keeps the focus on itself, never behind it", async () => {
+  render(
+    <Page open>
+      <p>Saving…</p>
+    </Page>,
+  );
+  const dialog = screen.getByRole("dialog");
+  await userEvent.tab();
+  expect(dialog).toHaveFocus();
+  expect(dialog).toHaveAttribute("tabindex", "-1");
+  await userEvent.tab({ shift: true });
+  expect(dialog).toHaveFocus();
 });
 
 test("focus left behind the dialog is brought back by Tab", async () => {
@@ -146,6 +182,78 @@ test("only the topmost dialog traps Tab; closing it gives the focus back to the 
   expect(screen.getByRole("button", { name: "u2" })).toHaveFocus();
   await userEvent.tab();
   expect(screen.getByRole("button", { name: "u1" })).toHaveFocus();
+});
+
+test("closing a dialog under another one never gives the focus behind the one still open", async () => {
+  function Two({ a, b }: { a: boolean; b: boolean }) {
+    return (
+      <>
+        <button type="button">opener of a</button>
+        {a && <Dialog name="a" />}
+        {b && (
+          <Dialog name="b">
+            <button type="button" autoFocus>
+              b default
+            </button>
+            <button type="button">b other</button>
+          </Dialog>
+        )}
+      </>
+    );
+  }
+  const { rerender } = render(<Two a={false} b={false} />);
+  screen.getByRole("button", { name: "opener of a" }).focus();
+  rerender(<Two a b={false} />);
+  rerender(<Two a b />);
+  expect(screen.getByRole("button", { name: "b default" })).toHaveFocus();
+  // A press on b's background, then a closes (its own timer, a store change…).
+  (document.activeElement as HTMLElement).blur();
+  rerender(<Two a={false} b />);
+  expect(screen.getByRole("button", { name: "b default" })).toHaveFocus();
+});
+
+test("an opener that is gone gives way to the dialog still open, else to the caller's fallback", async () => {
+  function WithFallback() {
+    const ref = useRef<HTMLDivElement>(null);
+    useModalFocus(ref, () => document.getElementById("fallback"));
+    return (
+      <div ref={ref} role="dialog" aria-modal="true" aria-label="ask">
+        <button type="button" autoFocus>
+          cancel
+        </button>
+      </div>
+    );
+  }
+  function App({ opener, ask, under }: { opener: boolean; ask: boolean; under: boolean }) {
+    return (
+      <>
+        {opener && <input aria-label="palette field" />}
+        <button type="button" id="fallback">
+          form field
+        </button>
+        {under && (
+          <Dialog name="under">
+            <button type="button" autoFocus>
+              under default
+            </button>
+          </Dialog>
+        )}
+        {ask && <WithFallback />}
+      </>
+    );
+  }
+  const { rerender } = render(<App opener ask={false} under={false} />);
+  screen.getByRole("textbox", { name: "palette field" }).focus();
+  // The palette closes in the same commit that opens the question.
+  rerender(<App opener={false} ask under={false} />);
+  rerender(<App opener={false} ask={false} under={false} />);
+  expect(screen.getByRole("button", { name: "form field" })).toHaveFocus();
+
+  rerender(<App opener under ask={false} />);
+  screen.getByRole("textbox", { name: "palette field" }).focus();
+  rerender(<App opener={false} under ask />);
+  rerender(<App opener={false} under ask={false} />);
+  expect(screen.getByRole("button", { name: "under default" })).toHaveFocus();
 });
 
 test("closing the dialog gives the focus back to its opener", async () => {

@@ -441,7 +441,7 @@ test("Tab cycles inside the dialog", async () => {
   }
 });
 
-test("after a click on the background (focus on body), Tab enters at Close and Shift+Tab at the last field", async () => {
+test("after a click on the background (focus on body), Tab and Shift+Tab come back to Close; Shift+Tab from Close wraps to the last field", async () => {
   render(
     <>
       <button type="button">behind</button>
@@ -456,14 +456,13 @@ test("after a click on the background (focus on body), Tab enters at Close and S
   expect(close).toHaveFocus();
   (document.activeElement as HTMLElement).blur();
   await userEvent.tab({ shift: true });
+  expect(close).toHaveFocus();
+  // From Close, Shift+Tab wraps to the shown section's last stop; the unselected sections are no stops.
+  await userEvent.tab({ shift: true });
   const panel = screen.getByRole("tabpanel");
   expect(panel).toContainElement(document.activeElement as HTMLElement);
-  // From Close, Shift+Tab wraps to that same last stop; the unselected sections are no stops.
-  const last = document.activeElement;
-  close.focus();
-  await userEvent.tab({ shift: true });
-  expect(document.activeElement).toBe(last);
   await userEvent.tab();
+  expect(close).toHaveFocus();
   await userEvent.tab();
   expect(screen.getByRole("tab", { name: SEC.general })).toHaveFocus();
   await userEvent.tab();

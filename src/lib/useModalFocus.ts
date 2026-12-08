@@ -1,5 +1,5 @@
-import { type RefObject, useEffect } from "react";
-import { useRestoreFocus } from "./useRestoreFocus";
+import { type RefObject, useLayoutEffect, useRef } from "react";
+import { canRestoreTo, useRestoreFocus } from "./useRestoreFocus";
 
 const CANDIDATES =
   'a[href], area[href], button, input, select, textarea, iframe, summary, [tabindex], [contenteditable]:not([contenteditable="false"])';
@@ -29,37 +29,71 @@ export function tabStops(root: HTMLElement): HTMLElement[] {
   });
 }
 
+/** An open trap: its dialog, and the element the dialog focused first (its safe default). */
+interface Trap {
+  ref: RefObject<HTMLElement | null>;
+  initial: HTMLElement | null;
+}
+
+/** The open traps, oldest first: only the last one (the topmost dialog) handles Tab. */
+const traps: Trap[] = [];
+const openListeners = new Set<() => void>();
+
+/** Focuses the first of `order` that takes the focus (one laid out invisible does not). */
+function focusFirst(order: HTMLElement[]): boolean {
+  for (const el of order) {
+    el.focus();
+    if (document.activeElement === el) return true;
+  }
+  return false;
+}
+
+/** Holds the focus on the dialog itself when it has no stop (never behind it). */
+function focusContainer(root: HTMLElement): void {
+  if (!root.hasAttribute("tabindex")) root.tabIndex = -1;
+  root.focus();
+}
+
 /**
- * Moves the focus to the next (or previous) Tab stop of `root`, wrapping. From outside the
- * dialog (the body after a press on its background, the page behind) it enters at the first
- * stop, or the last one going back. A stop that does not take the focus (laid out
- * invisible) is passed over.
+ * Where the focus enters a dialog from outside it (the body after a press on its
+ * background, the page behind, a closed dialog over it): the element it focused first (Cancel,
+ * its field: never a destructive button it did not choose), else its first stop (its last
+ * going back), else the dialog itself.
  */
-function moveFocus(root: HTMLElement, back: boolean): void {
+function enter(trap: Trap, back = false): void {
+  const root = trap.ref.current;
+  if (!root) return;
   const stops = tabStops(root);
+  const initial = trap.initial;
+  const order = initial && root.contains(initial) && stops.includes(initial) ? [initial] : [];
+  order.push(...(back ? [...stops].reverse() : stops));
+  if (!focusFirst(order)) focusContainer(root);
+}
+
+/** Tab inside the dialog: the next (or previous) stop, wrapping. */
+function moveFocus(trap: Trap, back: boolean): void {
+  const root = trap.ref.current;
+  if (!root) return;
   const active = document.activeElement;
+  if (!active || active === root || !root.contains(active)) {
+    enter(trap, back);
+    return;
+  }
+  const stops = tabStops(root);
   let order: HTMLElement[];
   const at = stops.indexOf(active as HTMLElement);
   if (at >= 0) {
     order = [...stops.slice(at + 1), ...stops.slice(0, at)];
     if (back) order.reverse();
-  } else if (active && active !== root && root.contains(active)) {
+    order.push(stops[at]); // the only stop: it keeps the focus
+  } else {
     // Inside but not a stop (a read-only body, a radio of the group): from where it is.
     const after = stops.filter((el) => active.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING);
     const before = stops.filter((el) => !after.includes(el));
     order = back ? [...before.reverse(), ...after.reverse()] : [...after, ...before];
-  } else {
-    order = back ? [...stops].reverse() : stops;
   }
-  for (const el of order) {
-    el.focus();
-    if (document.activeElement === el) return;
-  }
+  if (!focusFirst(order)) focusContainer(root);
 }
-
-/** The open traps, oldest first: only the last one (the topmost dialog) handles Tab. */
-const traps: object[] = [];
-const openListeners = new Set<() => void>();
 
 /**
  * Calls `listener` each time a modal opens (a trap becomes active), e.g. to close a popup
@@ -75,36 +109,64 @@ export function onModalOpen(listener: () => void): () => void {
 /**
  * Keeps Tab and Shift+Tab inside `ref` while `active`: a `document` listener, so it also
  * works when the focus fell to the body (a press on the dialog's background) or stayed on
- * the page behind. With modals stacked, only the last opened one acts. Tab with Ctrl, Alt
- * or Meta and a Tab already handled (`defaultPrevented`) are left alone.
+ * the page behind; from there it enters at the element the dialog focused first. With
+ * modals stacked, only the last opened one acts. Tab with Ctrl, Alt or Meta and a Tab
+ * already handled (`defaultPrevented`) are left alone.
  */
 export function useFocusTrap(ref: RefObject<HTMLElement | null>, active = true): void {
-  useEffect(() => {
+  // A layout effect: the trap holds before the first paint, and is gone from the stack
+  // before a closing dialog's focus restore (a passive cleanup) looks at it.
+  useLayoutEffect(() => {
     if (!active) return;
-    const me = {};
-    traps.push(me);
+    const root = ref.current;
+    const trap: Trap = { ref, initial: null };
+    // The element the dialog focuses first: already focused (autoFocus runs before layout
+    // effects), else the first one focused inside it (a focus effect of the dialog).
+    const now = document.activeElement;
+    if (root && now instanceof HTMLElement && now !== root && root.contains(now)) trap.initial = now;
+    const onFocusIn = (e: FocusEvent) => {
+      if (trap.initial === null && e.target instanceof HTMLElement && e.target !== root) trap.initial = e.target;
+    };
+    root?.addEventListener("focusin", onFocusIn);
+    traps.push(trap);
     for (const listener of [...openListeners]) listener();
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Tab" || e.defaultPrevented || e.ctrlKey || e.altKey || e.metaKey) return;
-      const root = ref.current;
-      if (traps[traps.length - 1] !== me || !root) return;
+      if (traps[traps.length - 1] !== trap || !ref.current) return;
       e.preventDefault();
-      moveFocus(root, e.shiftKey);
+      moveFocus(trap, e.shiftKey);
     };
     document.addEventListener("keydown", onKey);
     return () => {
       document.removeEventListener("keydown", onKey);
-      traps.splice(traps.indexOf(me), 1);
+      root?.removeEventListener("focusin", onFocusIn);
+      traps.splice(traps.indexOf(trap), 1);
     };
   }, [ref, active]);
 }
 
 /**
- * Focus handling of a modal dialog, in one call: Tab stays inside it (`useFocusTrap`) and
- * the focus goes back to its opener when it closes (`useRestoreFocus`). The dialog still
- * chooses its own first focus (`autoFocus` or an effect) and handles its own Escape.
+ * Focus handling of a modal dialog, in one call: Tab stays inside it (`useFocusTrap`) and,
+ * when it closes with the focus on the body, the focus goes back to its opener
+ * (`useRestoreFocus`). With another dialog still open, the focus never goes behind it: the
+ * opener if it is inside that dialog, else that dialog's entry point. With none, an opener
+ * that is gone (a closed palette's field) gives way to `fallback` (where the caller wants it).
+ * The dialog still chooses its own first focus (`autoFocus` or an effect) and its own Escape.
  */
-export function useModalFocus(ref: RefObject<HTMLElement | null>): void {
-  useRestoreFocus();
+export function useModalFocus(ref: RefObject<HTMLElement | null>, fallback?: () => Element | null | undefined): void {
+  const fallbackRef = useRef(fallback);
+  fallbackRef.current = fallback;
+  useRestoreFocus((opener) => {
+    const top = traps[traps.length - 1];
+    const topRoot = top?.ref.current;
+    if (top && topRoot?.isConnected) {
+      if (canRestoreTo(opener) && topRoot.contains(opener)) return opener;
+      enter(top);
+      return null;
+    }
+    if (canRestoreTo(opener)) return opener;
+    const other = fallbackRef.current?.();
+    return canRestoreTo(other) ? other : null;
+  });
   useFocusTrap(ref);
 }
