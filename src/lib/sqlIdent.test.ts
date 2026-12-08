@@ -1,5 +1,14 @@
 import { expect, test } from "vitest";
-import { bytesLiteral, qualifiedName, qualifiedObject, quoteIdent, quoteIdentIfNeeded, quoteString } from "./sqlIdent";
+import {
+  bytesLiteral,
+  firstRowsSql,
+  isReservedWord,
+  qualifiedName,
+  qualifiedObject,
+  quoteIdent,
+  quoteIdentIfNeeded,
+  quoteString,
+} from "./sqlIdent";
 
 test("quoteIdent doubles the dialect's quote character", () => {
   expect(quoteIdent("postgres", 'we"ird')).toBe('"we""ird"');
@@ -41,6 +50,62 @@ test("quoteIdentIfNeeded leaves plain names bare and quotes the rest", () => {
   expect(quoteIdentIfNeeded("postgres", "name")).toBe("name");
   expect(quoteIdentIfNeeded("mySql", "status")).toBe("status");
   expect(quoteIdentIfNeeded("postgres", "key")).toBe("key");
+});
+
+// Same cases as quote_ident_brackets_for_sql_server and quote_literal_per_dialect_and_mode
+// (driver/sql.rs) and display_literal (driver/query.rs).
+test("quotes_sql_server_identifiers_and_literals", () => {
+  expect(quoteIdent("sqlServer", "a]b")).toBe("[a]]b]");
+  expect(quoteIdent("sqlServer", "we]ird")).toBe("[we]]ird]");
+  // Only `]` is doubled: `[`, `"` and a backtick are ordinary characters between brackets.
+  expect(quoteIdent("sqlServer", 'a[b"c`')).toBe('[a[b"c`]');
+  expect(quoteIdent("sqlServer", "]")).toBe("[]]]");
+  expect(quoteIdent("sqlServer", "")).toBe("[]");
+  expect(qualifiedName("sqlServer", "dbo", "t")).toBe("[dbo].[t]");
+  expect(qualifiedName("sqlServer", null, "t]")).toBe("[t]]]");
+  // No schema is left out on SQL Server (`main` is SQLite's).
+  expect(qualifiedName("sqlServer", "main", "t")).toBe("[main].[t]");
+  expect(qualifiedObject("sqlServer", { schema: "s", name: "t" })).toBe("[s].[t]");
+  expect(qualifiedObject("sqlServer", { schema: null, name: "t]" })).toBe("[t]]]");
+  // N'…' with `'` doubled; `\` is an ordinary character in T-SQL.
+  expect(quoteString("sqlServer", "it's")).toBe("N'it''s'");
+  expect(quoteString("sqlServer", "a\\b")).toBe("N'a\\b'");
+  expect(quoteString("sqlServer", "\\'")).toBe("N'\\'''");
+  expect(quoteString("sqlServer", "")).toBe("N''");
+  expect(quoteString("sqlServer", 'é ] [ "')).toBe(`N'é ] [ "'`);
+  expect(bytesLiteral("sqlServer", "0aff")).toBe("0x0aff");
+  expect(bytesLiteral("sqlServer", "")).toBe("0x");
+});
+
+test("sql_server_reserved_words_are_quoted", () => {
+  expect(quoteIdentIfNeeded("sqlServer", "order")).toBe("[order]");
+  expect(quoteIdentIfNeeded("sqlServer", "user")).toBe("[user]");
+  expect(quoteIdentIfNeeded("sqlServer", "User")).toBe("[User]");
+  expect(quoteIdentIfNeeded("sqlServer", "TOP")).toBe("[TOP]");
+  expect(quoteIdentIfNeeded("sqlServer", "key")).toBe("[key]");
+  expect(quoteIdentIfNeeded("sqlServer", "merge")).toBe("[merge]");
+  // Not reserved in T-SQL: bare, and the case is kept (no folding).
+  expect(quoteIdentIfNeeded("sqlServer", "name")).toBe("name");
+  expect(quoteIdentIfNeeded("sqlServer", "status")).toBe("status");
+  expect(quoteIdentIfNeeded("sqlServer", "limit")).toBe("limit");
+  expect(quoteIdentIfNeeded("sqlServer", "MyCol")).toBe("MyCol");
+  // Anything that is not a plain name.
+  expect(quoteIdentIfNeeded("sqlServer", "my table")).toBe("[my table]");
+  expect(quoteIdentIfNeeded("sqlServer", "a]b")).toBe("[a]]b]");
+  expect(quoteIdentIfNeeded("sqlServer", "1st")).toBe("[1st]");
+  expect(quoteIdentIfNeeded("sqlServer", "")).toBe("[]");
+  // Each dialect keeps its own list.
+  expect(isReservedWord("sqlServer", "ilike")).toBe(false);
+  expect(isReservedWord("postgres", "top")).toBe(false);
+  expect(isReservedWord("sqlServer", "within")).toBe(true);
+});
+
+test("first_rows_sql_per_dialect", () => {
+  expect(firstRowsSql("postgres", "public", "t", 100)).toBe('SELECT * FROM "public"."t" LIMIT 100;');
+  expect(firstRowsSql("mySql", "shop", "t", 100)).toBe("SELECT * FROM `shop`.`t` LIMIT 100;");
+  expect(firstRowsSql("sqlite", "main", "t", 100)).toBe('SELECT * FROM "t" LIMIT 100;');
+  expect(firstRowsSql("sqlServer", "dbo", "we]ird", 100)).toBe("SELECT TOP 100 * FROM [dbo].[we]]ird];");
+  expect(firstRowsSql("sqlServer", null, "t", 5)).toBe("SELECT TOP 5 * FROM [t];");
 });
 
 test("qualifiedObject keeps the schema, SQLite main included, like the backend", () => {

@@ -30,6 +30,9 @@ test("filter values: numbers, strings and temporal text as is; bool per dialect"
   expect(fkFilterValue("postgres", { t: "bool", v: true })).toBe("true");
   expect(fkFilterValue("mySql", { t: "bool", v: false })).toBe("0");
   expect(fkFilterValue("sqlite", { t: "bool", v: true })).toBe("1");
+  // SQL Server `bit`.
+  expect(fkFilterValue("sqlServer", { t: "bool", v: true })).toBe("1");
+  expect(fkFilterValue("sqlServer", { t: "bool", v: false })).toBe("0");
 });
 
 test("NULL, truncated and binary values cannot be a filter value", () => {
