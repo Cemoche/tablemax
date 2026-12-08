@@ -44,9 +44,9 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         run: bash scripts/release-check-version.sh "$GITHUB_REF_NAME"
       - name: System packages (Tauri)
+        timeout-minutes: 12
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          bash scripts/ci-apt-install.sh \
             libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev \
             libayatana-appindicator3-dev librsvg2-dev libfuse2 jq
       - uses: pnpm/action-setup@v6
