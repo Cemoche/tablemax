@@ -1,5 +1,9 @@
 import { expect, test } from "vitest";
 import type {
+  AccountDetail,
+  AccountKind,
+  AccountList,
+  AccountRef,
   AppFlags,
   ApplyOutcome,
   Board,
@@ -17,6 +21,9 @@ import type {
   ImportPreview,
   ImportResult,
   EditValue,
+  Limitation,
+  PrivilegeScope,
+  Via,
   Filter,
   FilterCombine,
   FilterOp,
@@ -77,7 +84,7 @@ test("WorkspaceInfo, RowCount and ConnectionConfig fixtures", () => {
   const info: WorkspaceInfo = JSON.parse(
     '{"workspaceId":"w","connectionId":"c","dialect":"sqlite","serverVersion":"3","database":null,' +
       '"capabilities":{"sqlEditor":true,"gridEditing":true,"routines":true,"ddl":true,"foreignKeys":true,' +
-      '"documents":false,"databaseSwitch":false,"throughput":false,"structureEditing":false,"boards":false}}',
+      '"documents":false,"databaseSwitch":false,"throughput":false,"structureEditing":false,"boards":false,"users":false}}',
   );
   expect(info.dialect).toBe("sqlite");
   const caps: Capabilities = info.capabilities;
@@ -92,6 +99,7 @@ test("WorkspaceInfo, RowCount and ConnectionConfig fixtures", () => {
     throughput: false,
     structureEditing: false,
     boards: false,
+    users: false,
   });
   const docs: WorkspaceInfo = { ...info, dialect: null, capabilities: { ...caps, documents: true } };
   expect(docs.dialect).toBeNull();
@@ -447,4 +455,61 @@ test("Metrics boards", () => {
   expect(saved.v.widgets).toHaveLength(2);
   const summary: BoardSummary = JSON.parse('{"id":"7f0c","name":"Magento","widgetCount":2,"updatedAt":1765190000000}');
   expect(summary.widgetCount).toBe(2);
+});
+
+// driver/accounts/mod.rs account_types_wire_shape (literal JSON as serialised).
+test("Users and privileges: AccountList, AccountDetail and AccountRef", () => {
+  const list: AccountList = JSON.parse(`{
+    "accounts":[{"account":{"name":"app","host":"%"},"kind":"user","system":false,"locked":true}],
+    "limitations":["ownAccountOnly"]
+  }`);
+  expect(list.accounts[0].account.host).toBe("%");
+  expect(Object.keys(list.accounts[0])).toEqual(["account", "kind", "system", "locked"]);
+  const d: AccountDetail = JSON.parse(`{
+    "account":{"name":"readers","host":null},"kind":"role",
+    "attributes":[{"key":"connectionLimit","value":null},{"key":"createDb","value":"true"}],
+    "memberOf":[{"role":{"name":"staff","host":null},"admin":true}],
+    "members":[{"role":{"name":"app","host":null},"admin":false}],
+    "privileges":[
+      {"scope":"column","object":"public.orders","column":"total","privilege":"UPDATE","grantable":true,"via":null},
+      {"scope":"database","object":"shop","column":null,"privilege":"CONNECT","grantable":false,"via":"public"}],
+    "truncated":true,"database":"shop","limitations":["rolesHidden","routinesHidden"]
+  }`);
+  expect(Object.keys(d)).toEqual([
+    "account",
+    "kind",
+    "attributes",
+    "memberOf",
+    "members",
+    "privileges",
+    "truncated",
+    "database",
+    "limitations",
+  ]);
+  expect(Object.keys(d.privileges[0])).toEqual(["scope", "object", "column", "privilege", "grantable", "via"]);
+  expect(d.memberOf[0].admin).toBe(true);
+  expect(d.attributes[0].value).toBeNull();
+  expect(d.privileges[1].via).toBe("public");
+  // Every variant: `satisfies` keeps each list exactly the TS union, the JSON is Rust's.
+  const scopes = {
+    global: 1,
+    database: 1,
+    schema: 1,
+    table: 1,
+    column: 1,
+    routine: 1,
+    sequence: 1,
+  } satisfies Record<PrivilegeScope, 1>;
+  expect(Object.keys(scopes)).toEqual(
+    JSON.parse('["global","database","schema","table","column","routine","sequence"]'),
+  );
+  const kinds = { user: 1, role: 1 } satisfies Record<AccountKind, 1>;
+  expect(Object.keys(kinds)).toEqual(JSON.parse('["user","role"]'));
+  const via = { owner: 1, public: 1 } satisfies Record<Via, 1>;
+  expect(Object.keys(via)).toEqual(JSON.parse('["owner","public"]'));
+  const limitations = { ownAccountOnly: 1, rolesHidden: 1, routinesHidden: 1 } satisfies Record<Limitation, 1>;
+  expect(Object.keys(limitations)).toEqual(JSON.parse('["ownAccountOnly","rolesHidden","routinesHidden"]'));
+  // Sent back by `userDetail`.
+  const a: AccountRef = { name: "a", host: null };
+  expect(a).toEqual(JSON.parse('{"name":"a","host":null}'));
 });

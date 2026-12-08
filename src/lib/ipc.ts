@@ -2,6 +2,9 @@
 // Rejected promises carry an AppError (use toAppError from ./errors to normalise).
 import { Channel, invoke } from "@tauri-apps/api/core";
 import type {
+  AccountDetail,
+  AccountList,
+  AccountRef,
   AppFlags,
   ApplyOutcome,
   Board,
@@ -337,6 +340,15 @@ export const databasesList = (workspaceId: string) =>
  */
 export const workspaceSwitchDatabase = (workspaceId: string, database: string) =>
   invoke<WorkspaceInfo>("workspace_switch_database", { workspaceId, database });
+
+// ---- Users and privileges (read only, on the workspace's browse connection) ----
+
+/** The server's accounts and roles; SQLite rejects with `invalid`. */
+export const usersList = (workspaceId: string) => invoke<AccountList>("users_list", { workspaceId });
+
+/** Attributes, role memberships and privileges of one account; `notFound` when it is gone. */
+export const userDetail = (workspaceId: string, account: AccountRef) =>
+  invoke<AccountDetail>("user_detail", { workspaceId, account });
 
 /** Really closes the main window once the session was flushed (Rust held the close back). */
 export const windowCloseConfirmed = () => invoke<void>("window_close_confirmed");

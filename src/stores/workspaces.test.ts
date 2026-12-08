@@ -48,6 +48,7 @@ const PG_CAPS: Capabilities = {
   throughput: true,
   structureEditing: STRUCTURE_EDITING.postgres,
   boards: false,
+  users: false,
 };
 
 /** The backend's WorkspaceInfo; capabilities follow the dialect unless given. */
@@ -819,6 +820,7 @@ test("before its first connect a document workspace has the document capabilitie
     throughput: false,
     structureEditing: false,
     boards: false,
+    users: false,
   });
 });
 
@@ -1037,4 +1039,13 @@ test("closing the new tab before its editor mounts clears the focus request (#39
   useWorkspaces.getState().openQueryTab(id);
   useWorkspaces.getState().closeTab(id, ws().activeTabId as string);
   expect(useWorkspaces.getState().focusTabId).toBeNull();
+});
+
+test("capability mirrors: users stays off everywhere until its dialog is complete", () => {
+  // Mirror of `driver::capabilities` (`capabilities_per_kind` in Rust); the last task of
+  // the user management étape 1 plan turns it on for PostgreSQL, MySQL and MariaDB.
+  expect(sqlCapabilities("postgres").users).toBe(false);
+  expect(sqlCapabilities("mySql").users).toBe(false);
+  expect(sqlCapabilities("sqlite").users).toBe(false);
+  expect(documentCapabilities.users).toBe(false);
 });

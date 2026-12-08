@@ -1,3 +1,4 @@
+pub mod accounts;
 pub mod catalog;
 pub mod ddl;
 pub mod dml;
@@ -310,6 +311,9 @@ pub struct Capabilities {
     /// Metrics boards (`boards.rs`): off on every engine until the feature ships. The
     /// backend does not read it; it refuses boards by dialect.
     pub boards: bool,
+    /// Users and privileges can be read (`driver::accounts`). Off everywhere until the
+    /// Users and Privileges dialog is complete (user management étape 1, last task).
+    pub users: bool,
 }
 
 /// Structure editing is offered once the task that ships it for a driver turns its arm on
@@ -343,6 +347,7 @@ pub fn capabilities(kind: DriverKind) -> Capabilities {
         throughput: true,
         structure_editing: structure_editing_ready(kind),
         boards: false,
+        users: false,
     };
     match kind {
         DriverKind::Postgres => Capabilities {
@@ -367,6 +372,7 @@ pub fn capabilities(kind: DriverKind) -> Capabilities {
             throughput: false,
             structure_editing: false,
             boards: false,
+            users: false,
         },
     }
 }
@@ -424,6 +430,7 @@ mod tests {
             throughput: true,
             structure_editing: false,
             boards: false,
+            users: false,
         };
         assert_eq!(
             capabilities(DriverKind::Postgres),
@@ -463,6 +470,7 @@ mod tests {
             throughput: false,
             structure_editing: false,
             boards: false,
+            users: false,
         };
         assert_eq!(capabilities(DriverKind::MongoDb), only_documents);
         assert!(!structure_editing_ready(DriverKind::MongoDb));
@@ -472,7 +480,7 @@ mod tests {
             serde_json::json!({
                 "sqlEditor": true, "gridEditing": true, "routines": true, "ddl": true,
                 "foreignKeys": true, "documents": false, "databaseSwitch": true,
-                "throughput": true, "boards": false,
+                "throughput": true, "boards": false, "users": false,
                 "structureEditing": structure_editing_ready(DriverKind::Postgres)
             })
         );

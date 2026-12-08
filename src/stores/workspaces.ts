@@ -341,6 +341,8 @@ export function sqlCapabilities(dialect: Dialect): Capabilities {
     throughput: dialect !== "sqlite",
     structureEditing: STRUCTURE_EDITING[dialect],
     boards: false,
+    // Off until the Users and Privileges dialog is complete (user management étape 1).
+    users: false,
   };
 }
 
@@ -356,6 +358,7 @@ export const documentCapabilities: Capabilities = {
   throughput: false,
   structureEditing: false,
   boards: false,
+  users: false,
 };
 
 /**
