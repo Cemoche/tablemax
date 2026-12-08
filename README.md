@@ -102,10 +102,10 @@ open connection, `Ctrl+Shift+K` shows the list again.
 - **SSH tunnels**: password, private key (passphrase asked when the key is encrypted) or
   SSH agent. `~/.ssh/config` aliases are resolved (`HostName`, `User`, `Port`,
   `IdentityFile`). An unknown host key is shown as a `SHA256:…` fingerprint to confirm,
-  then saved in the app's `known_hosts`; a changed key blocks the connection. A tunnel is
-  not a forwarded port on your machine: only TableMax's own connections go through it,
-  so other programs and other users of the machine cannot reach the database host
-  through it.
+  then saved in the app's `known_hosts`; a changed key blocks the connection. A tunnel does
+  not open a forwarding port on your machine for anyone to use: TableMax lets only its
+  own connections through it, so that other programs and other users of the machine
+  do not get to the database host that way.
 - **MongoDB** (experimental, shown only with `TABLEMAX_EXPERIMENTAL=mongodb`): MongoDB
   4.4 or newer (older servers are refused with an explanation). TLS modes `disable`,
   `require` and `verify-full`, checked against the bundled Mozilla roots or the CA file
