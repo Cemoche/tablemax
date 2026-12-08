@@ -149,6 +149,10 @@ l'identité (nom, logo, monogrammes des moteurs) est la nôtre.
 > voit donc pas une seconde fois. Échap dans le panneau rend le focus à la grille des résultats
 > (à l'éditeur quand aucune grille n'est affichée, vue Message).
 
+> Amendement 2026-12-08 (#156) : l'interrupteur est gardé d'un lancement à l'autre, comme la
+> largeur (par machine, `localStorage`), comme TablePlus garde son panneau de droite ; il
+> n'est plus « ouvert pour la session » seulement.
+
 > Amendement 2026-10-20 (#104) : la pastille de statut prend la largeur libre (une marge de
 > chaque côté reste une zone de glisser-déplacer) et se lit « [TAG] Moteur version : SSH :
 > nom de la connexion : base : schéma.objet » : un badge par tag (`LOCAL`, `DEV`, `STAGING`,
@@ -314,6 +318,16 @@ l'identité (nom, logo, monogrammes des moteurs) est la nôtre.
 > d'avant a emporté le focus) met le focus dans son éditeur, pour taper ou `Ctrl+Space`
 > aussitôt ; un clic sur un onglet laisse le focus sur l'onglet.
 
+> Amendement 2026-12-08 (#156) : le menu « No limit ⌄ » propose No limit, Limit 100, 500,
+> 1000 et la valeur du réglage `autoLimitValue` (triés, sans doublon ; une valeur choisie
+> avant un changement du réglage reste listée), par onglet et en mémoire seulement ; un
+> onglet sans choix suit le réglage (`autoLimitDefault`). Message : chaque instruction
+> exécutée montre son SQL (le texte envoyé, Auto LIMIT compris, rogné aux bords, coupé après
+> 2 000 caractères avec « … ») au-dessus de son résultat, l'instruction en échec au-dessus de
+> son erreur (`QueryRun.statements`). Quand Data est affiché et que l'exécution a une erreur
+> (Data choisi à la main), l'onglet Message porte une icône d'alerte `--danger-text` et se
+> nomme « Message (error) » jusqu'à ce qu'il soit affiché.
+
 ### 2.6 Raccourcis et interactions
 - Tableau du §5.3 : raccourcis de TablePlus macOS, `⌘` → `Ctrl`, `⌥` → `Alt`, `⌃⌘` →
   `Ctrl+Alt` sauf conflit avec le bureau ; tous dans le registre de raccourcis existant
@@ -426,6 +440,17 @@ Coloration SQL : celle de TablePlus (mots-clés #529BD8, fonctions #7CB342 / #2E
 > à partir de sa première ligne de code (un commentaire après le `;` précédent n'est pas
 > coloré), seulement sans sélection (la sélection s'exécute alors), et plus de bande de ligne
 > active ; rien au-delà de 200 000 caractères (le texte est redécoupé à chaque frappe).
+
+> Amendement 2026-12-08 (#156) : un texte sélectionné garde sa couleur (la sélection est
+> dessinée dessous) : les couleurs de texte SQL lisent aussi ≥ 4,5:1 sur `--sql-selection`,
+> même teinte, retouchées (clair / sombre) : `--sql-keyword` #256CA7 / #7BB3E1,
+> `--sql-function` #2C7730 / #85BD4B, `--sql-number` #1D00FF (inchangé) / #C698FF,
+> `--sql-string` #C72255 / #DB9D9D, `--sql-comment` #007A26 / #00C840 ; pire cas sur la
+> sélection 4,55:1 (clair, commentaires) / 4,56:1 (sombre, chaînes) ; la bande et la
+> sélection ne changent pas. La bande de la requête courante commence à un commentaire
+> exécutable MySQL (`/*! … */`, du code pour le serveur). Les tokens `--env-*` disparaissent :
+> le point du dialogue de confirmation du safe mode prend la teinte de texte du tag
+> (`--tag-<tag>-text`, ≥ 3:1 sur le dialogue, test `env_tag_dots`).
 
 > Amendement 2026-10-21 (#107) : règle — un fond d'accent plein sous un texte (contrôle rempli,
 > ligne surlignée ou sélectionnée) est `--accent-strong` (blanc `--accent-contrast` à 5,8:1
@@ -669,6 +694,16 @@ en-tête de grille 30, lignes 26, numéros 46 ; barre du bas 42, contrôles 26 ;
 > action (au moins une combinaison accessible), avec une liste explicite par disposition des
 > combinaisons sans touche et leur raison (de : Ctrl+]) ; une combinaison listée doit rester
 > sans touche. us, fr, us(dvorak), il, gr, ru inchangés.
+
+> Amendement 2026-12-08 (#156) : une entrée du keymap liste les combinaisons de l'action,
+> la principale d'abord puis les alternatives, séparées par une espace (`Ctrl+Tab Mod+J
+> Mod+PageDown`) ; au plus 4, chacune dans la grammaire, vérifié des deux côtés
+> (`keymapEntrySpecs` / `is_valid_keymap_entry`) ; une entrée d'une seule combinaison les
+> remplace toutes, comme avant. Réglages, comme le champ de raccourci de TablePlus : chaque
+> combinaison d'une ligne est un bouton (« Change shortcut: <action> (<touches>) ») qui
+> enregistre une nouvelle combinaison à sa place, les autres gardées ; une combinaison que
+> l'action a déjà est refusée ; revenir aux défauts (même écrits autrement) efface l'entrée ;
+> Reset remet toutes les combinaisons par défaut. Le bouton « Change » disparaît.
 
 Règle : un raccourci n'existe que dans son contexte (grille, éditeur, barre de filtres) quand
 TablePlus le réutilise (⌘I, ⌘F, ⌘←) ; tous restent réassignables (registre existant) ; un
