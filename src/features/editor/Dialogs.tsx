@@ -1,10 +1,10 @@
 import { type FormEvent, type KeyboardEvent, type ReactNode, useId, useRef, useState } from "react";
-import { useRestoreFocus } from "../../lib/useRestoreFocus";
+import { useModalFocus } from "../../lib/useModalFocus";
 
 /**
  * Small in-app modal dialogs of the SQL tab (Plan 4 Task 8): `aria-modal` (so app
- * shortcuts pause while they are open), Escape cancels, Tab stays inside, and focus
- * returns to where it was when the dialog closes.
+ * shortcuts pause while they are open), Escape cancels, Tab stays inside (even after a press
+ * on the background), and focus returns to where it was when the dialog closes.
  */
 function Modal({
   role,
@@ -24,26 +24,12 @@ function Modal({
   const titleId = useId();
   const bodyId = useId();
   const ref = useRef<HTMLFormElement>(null);
-  useRestoreFocus();
+  useModalFocus(ref);
   const onKeyDown = (e: KeyboardEvent) => {
     if (e.key === "Escape") {
       e.preventDefault();
       e.stopPropagation();
       onCancel();
-    } else if (e.key === "Tab" && ref.current) {
-      const items = Array.from(
-        ref.current.querySelectorAll<HTMLElement>("input, button:not([disabled])"),
-      );
-      if (items.length === 0) return;
-      const first = items[0];
-      const last = items[items.length - 1];
-      if (e.shiftKey && document.activeElement === first) {
-        e.preventDefault();
-        last.focus();
-      } else if (!e.shiftKey && document.activeElement === last) {
-        e.preventDefault();
-        first.focus();
-      }
     }
   };
   const submit = (e: FormEvent) => {
