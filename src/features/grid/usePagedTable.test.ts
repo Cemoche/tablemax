@@ -486,7 +486,7 @@ test("a structure draft leaves the page size and the past-the-end check free (sp
   });
   await waitFor(() => expect(result.current.result?.rows).toHaveLength(120));
   expect(offsets()[0]).toBe(900);
-  expect(offsets().at(-1)).toBe(0);
+  expect(offsets()[offsets().length - 1]).toBe(0);
   expect(result.current.page).toBe(0);
   // A new page size setting is adopted.
   rerender({ size: 50 });
