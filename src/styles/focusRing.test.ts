@@ -111,7 +111,7 @@ const ALLOWED: { file: string; has: string; reason: string }[] = [
   },
   {
     file: "src/features/transfer/TransferCenter.tsx",
-    has: "absolute top-full right-0 z-50 mt-1.5 w-80",
+    has: "absolute top-full right-0 z-50 mt-1.5 flex max-h-96 w-80",
     reason: "a popover container focused by code (tabIndex -1); its controls draw the ring",
   },
 ];
