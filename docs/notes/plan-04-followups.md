@@ -63,9 +63,9 @@ the integration branch (integration/v1), not here.
 ### Still open from the final review (fix-wave scope excluded them)
 - M1: completion detail shows the raw kind enum (`table`/`view`) instead of a `strings.ts` label (completion.ts) — marked FIX-BEFORE-MERGE by the review; not in this wave's findings.
 - Manual #4: Ctrl+T / palette "New SQL tab" do not focus the new editor — marked FIX-BEFORE-MERGE by the review; not in this wave's findings.
-- M3: `session_state` keeps a deleted connection's tab text until the next session save (delete_connection purges history and saved queries only).
+- M3: `session_state` keeps a deleted connection's tab text until the next session save (delete_connection purges history and saved queries only). — DONE in #37 (delete_connection removes its workspaces from `session_state`).
 - M5: driver/mysql.rs (~2 100 lines, ~900 of lexer + Compound tracker) and manager.rs (~2 600 lines) should be split; extract the lexer into `driver/mysql_lexer.rs`.
-- M6: `window_close_confirmed` while the close gate is Idle flips it to Allowed for good (guard: confirm only from Pending); the Rust window handler is untested (the manual re-check covers it).
+- M6: `window_close_confirmed` while the close gate is Idle flips it to Allowed for good (guard: confirm only from Pending); the Rust window handler is untested (the manual re-check covers it). — DONE in #37 (confirm only from Pending/Held; the handler stays covered by the manual check).
 - The MySQL single-statement guard still deserves an adversarial pass (differential fuzzing of `has_multiple_statements` against the real server parser), owned by Cem (R27).
 - macOS Cmd+Q and the other quit paths of R30: Plan 5 packaging prerequisite (`RunEvent::ExitRequested` → same flush).
 
@@ -74,7 +74,7 @@ the integration branch (integration/v1), not here.
 - Task 1: minor (deferred): history::list limit=0 with search returns 1 entry (history.rs)
 - Task 1: minor (deferred): name cap is 120 chars not bytes — 120 CJK/emoji chars exceed ext4 NAME_MAX → Io error instead of Invalid
 - Task 1: minor (deferred): history rows can be orphaned if a connection is deleted mid-batch (pending write lands after purge)
-- Task 1: minor (deferred): load_session detects missing table by matching "no such table" string
+- Task 1: minor (deferred): load_session detects missing table by matching "no such table" string — DONE in #37 (checks `sqlite_master`)
 - Task 1: minor (deferred): types.shape.test.ts import order nit (SavedQuery)
 - Task 1: minor (deferred): no test for record_many only_existing=true skipping a deleted connection
 - Task 1: minor (deferred): folder-first delete: if the row delete fails after the folder is gone, queries are lost but connection stays (retry works)
@@ -96,9 +96,9 @@ the integration branch (integration/v1), not here.
 - Task 3: minor (deferred): Mod+T/Mod+W tests check counts only (not kind/active, not which tab closed); useShortcut assigns ref during render; macOS now Cmd+T/W instead of Ctrl (per Mod rule — note in PR)
 - Task 4: minor (deferred → T6 pointer): Mod+T / new tab on a disconnected workspace adds a tab but doesn't requestConnect; palette (T6) must go through activateTab/setActiveWorkspace/requestConnect
 - Task 4: minor (deferred): close-while-connecting then immediate reopen joins the stale in-flight promise (needs 2nd click)
-- Task 4: minor (deferred): a change during initial restore becomes baseline, saved only on a later change
-- Task 4: minor (deferred): failed sessionSave retried only on next change, not on beforeunload
-- Task 4: minor (deferred): restored workspace whose connection was deleted while open → Reconnect is a dead button, no message
+- Task 4: minor (deferred): a change during initial restore becomes baseline, saved only on a later change — DONE in #37
+- Task 4: minor (deferred): failed sessionSave retried only on next change, not on beforeunload — DONE in #37
+- Task 4: minor (deferred): restored workspace whose connection was deleted while open → Reconnect is a dead button, no message — DONE in #37 (message + Close workspace)
 - Task 4: minor (deferred): stray eslint-disable comment in App.tsx (project runs no eslint)
 - Task 4: minor (deferred): App.tsx writes a ref during render (pure-render lint would flag)
 - Task 5: minor (deferred): db select value has no option when database null/not listed (inject current db)
@@ -129,10 +129,10 @@ the integration branch (integration/v1), not here.
 - Task 8: minor (deferred): separator-less second CREATE tested only in Rust, not in the splitter; integration refusals assert error kind only (guard_x survival covers harm)
 - Task 8: minor (deferred, manual #3): completion popup stays visible over the Save-query modal until editor click
 - Task 8: minor (deferred, manual #5): sidebar highlight not synced with active tab after Ctrl+Tab
-- Fix R28: minor (deferred): window_close_confirmed called while gate Idle flips it to Allowed for good (guard: confirm only from Pending); Rust window handler untested (manual re-check covers)
+- Fix R28: minor (deferred): window_close_confirmed called while gate Idle flips it to Allowed for good (guard: confirm only from Pending); Rust window handler untested (manual re-check covers) — DONE in #37 (same as M6)
 
 Partly resolved: "history rows can be orphaned if a connection is deleted mid-batch" —
 `record_many(…, only_existing = true)` already checks the connection inside its
 transaction; only the test is missing (next ledger line). "parseSnapshot drops whole
 session for one unknown tab kind / out-of-range index": unknown kinds are now skipped; an
-out-of-range index still invalidates the session.
+out-of-range index is clamped since #37.
