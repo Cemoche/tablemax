@@ -14,6 +14,8 @@ import type {
   ConsoleEvent,
   DbKeyspace,
   DocFormat,
+  DocumentPage,
+  DocumentQuery,
   DbRoutine,
   Dialect,
   DriverKind,
@@ -87,6 +89,41 @@ test("CellValue fixtures", () => {
 test("DocFormat fixtures", () => {
   const formats: DocFormat[] = JSON.parse('["relaxedJson","canonicalJson","shell"]');
   expect(formats).toEqual(["relaxedJson", "canonicalJson", "shell"] satisfies DocFormat[]);
+});
+
+// Literal JSON from the Rust serde test document_query_wire_names (driver/mongo/query.rs).
+test("DocumentQuery and DocumentPage fixtures", () => {
+  const query: DocumentQuery = JSON.parse(
+    `{"filter":"{a: 1}","project":"{a: 1}","sort":"{a: -1}","collation":"{locale: 'fr'}","hint":"a_1","skip":5,"limit":10,"maxTimeMs":2000}`,
+  );
+  expect(query).toEqual({
+    filter: "{a: 1}",
+    project: "{a: 1}",
+    sort: "{a: -1}",
+    collation: "{locale: 'fr'}",
+    hint: "a_1",
+    skip: 5,
+    limit: 10,
+    maxTimeMs: 2000,
+  } satisfies DocumentQuery);
+
+  const page: DocumentPage = JSON.parse(
+    String.raw`{"columns":["_id","a"],"rows":[[{"t":"int","v":1},{"t":"text","v":"x"}]],"docs":[{"ejson":"{\n  \"_id\": 1,\n  \"a\": \"x\"\n}","size":23}],"ids":["{\"$numberInt\": \"1\"}"],"truncated":false,"columnsCapped":false}`,
+  );
+  expect(page).toEqual({
+    columns: ["_id", "a"],
+    rows: [
+      [
+        { t: "int", v: 1 },
+        { t: "text", v: "x" },
+      ],
+    ],
+    docs: [{ ejson: '{\n  "_id": 1,\n  "a": "x"\n}', size: 23 }],
+    ids: ['{"$numberInt": "1"}'],
+    truncated: false,
+    columnsCapped: false,
+  } satisfies DocumentPage);
+  expect(page.rows[0]).toHaveLength(page.columns.length);
 });
 
 test("ExecEvent fixtures", () => {

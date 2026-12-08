@@ -13,6 +13,8 @@ use crate::driver::catalog::{Catalog, DbRoutine};
 use crate::driver::dml::{ApplyOutcome, RowChange, RowKey};
 use crate::driver::graph::SchemaGraph;
 use crate::driver::meta::TableInfo;
+use crate::driver::mongo::bson_value::DocFormat;
+use crate::driver::mongo::query::{DocumentPage, DocumentQuery};
 use crate::driver::query::{Filter, FilterCombine, WherePreview};
 use crate::driver::{DbObject, ObjectRef, PageRequest, ResultSet, RowCount};
 use crate::error::{AppError, AppResult, ErrorKind};
@@ -310,6 +312,91 @@ pub async fn documents_filter_with(
     })
     .await
     .map_err(|e| AppError::new(ErrorKind::Io, e.to_string()))?
+}
+
+/// One page of a collection or view of documents: `limit` documents from `offset` of what
+/// `query` (the query bar, parsed as data) selects; `known_columns` are the columns the
+/// table view already shows. Reads only; stopped by `documents_cancel`.
+#[tauri::command]
+pub async fn documents_page(
+    state: State<'_, SessionManager>,
+    workspace_id: String,
+    object: ObjectRef,
+    query: DocumentQuery,
+    offset: u64,
+    limit: u32,
+    known_columns: Vec<String>,
+) -> AppResult<DocumentPage> {
+    state
+        .documents_page(
+            &workspace_id,
+            &object,
+            &query,
+            offset,
+            limit,
+            &known_columns,
+        )
+        .await
+}
+
+/// How many documents `query` selects: the collection's estimate without a filter, counted
+/// up to the exact count threshold of the settings (read at each call) with one.
+#[tauri::command]
+pub async fn documents_count(
+    app: AppHandle,
+    state: State<'_, SessionManager>,
+    workspace_id: String,
+    object: ObjectRef,
+    query: DocumentQuery,
+) -> AppResult<RowCount> {
+    let path = settings_path(&app)?;
+    let settings = tokio::task::spawn_blocking(move || settings::load(&path))
+        .await
+        .map_err(|e| AppError::new(ErrorKind::Io, e.to_string()))?;
+    state
+        .documents_count(
+            &workspace_id,
+            &object,
+            &query,
+            settings.exact_count_threshold,
+        )
+        .await
+}
+
+/// Top-level field names of a sample of the collection, `_id` first.
+#[tauri::command]
+pub async fn documents_fields(
+    state: State<'_, SessionManager>,
+    workspace_id: String,
+    object: ObjectRef,
+) -> AppResult<Vec<String>> {
+    state.documents_fields(&workspace_id, &object).await
+}
+
+/// The whole document whose `_id` is `id` (canonical Extended JSON, as a page's `ids`
+/// gives it), written in `format`.
+#[tauri::command]
+pub async fn document_get(
+    state: State<'_, SessionManager>,
+    workspace_id: String,
+    object: ObjectRef,
+    id: String,
+    format: DocFormat,
+) -> AppResult<String> {
+    state
+        .document_get(&workspace_id, &object, &id, format)
+        .await
+}
+
+/// Cancels the document reads in flight on `object` (they reject with `cancelled`); a
+/// no-op when there is none. An error when a read still runs after 5 s.
+#[tauri::command]
+pub async fn documents_cancel(
+    state: State<'_, SessionManager>,
+    workspace_id: String,
+    object: ObjectRef,
+) -> AppResult<()> {
+    state.documents_cancel(&workspace_id, &object).await
 }
 
 /// Cached per workspace; `refresh` re-reads it from the database.
