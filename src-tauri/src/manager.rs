@@ -2216,10 +2216,10 @@ fn history_entry(
     let (elapsed_ms, rows, error) = match result {
         Ok(o) => (
             Some(o.elapsed_ms),
-            o.result
-                .as_ref()
-                .map(|r| r.rows.len() as u64)
-                .or(o.rows_affected),
+            // A command's own count first: rows a PostgreSQL rule returned with it are not
+            // the rows it wrote.
+            o.rows_affected
+                .or_else(|| o.result.as_ref().map(|r| r.rows.len() as u64)),
             None,
         ),
         Err(e) => (None, None, Some(e.message.clone())),
@@ -2372,6 +2372,35 @@ mod tests {
     const WAIT: Duration = Duration::from_secs(10);
     const INFINITE_CTE: &str = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c) \
                                 SELECT count(*) FROM c";
+
+    #[test]
+    fn history_counts_a_command_by_its_row_count_even_with_rows() {
+        let set = |n: usize| ResultSet {
+            columns: vec![crate::driver::ColumnMeta {
+                name: "answer".into(),
+                type_name: String::new(),
+            }],
+            rows: vec![vec![CellValue::Int(42)]; n],
+            truncated: false,
+        };
+        let rows = |result: Option<ResultSet>, rows_affected: Option<u64>| {
+            history_entry(
+                "c",
+                "q",
+                &Ok(StatementOutcome {
+                    result,
+                    rows_affected,
+                    elapsed_ms: 1,
+                }),
+            )
+            .rows
+        };
+        // A PostgreSQL INSERT whose DO ALSO SELECT rule sent one row: 3 rows inserted.
+        assert_eq!(rows(Some(set(1)), Some(3)), Some(3));
+        assert_eq!(rows(Some(set(2)), None), Some(2));
+        assert_eq!(rows(None, Some(5)), Some(5));
+        assert_eq!(rows(None, None), None);
+    }
 
     struct Fx {
         _dir: tempfile::TempDir,

@@ -1,4 +1,5 @@
 import { beforeEach, expect, test } from "vitest";
+import { tsqlWork } from "../features/editor/sqlLexer";
 import { autoLimitOf, autoLimitTexts, limitMenuValues, useAutoLimit } from "./autoLimit";
 import { DEFAULT_SETTINGS, useSettings } from "./settings";
 import { type Workspace, useWorkspaces } from "./workspaces";
@@ -79,4 +80,27 @@ test("limit presets: 100 / 500 / 1000 and the settings' value, in order, once ea
   expect(limitMenuValues(2000, 500)).toEqual([100, 500, 1000, 2000]);
   // A value picked before the settings changed stays listed (and checked).
   expect(limitMenuValues(2000, 300)).toEqual([100, 300, 500, 1000, 2000]);
+});
+
+test("SQL Server: a batch repeated by GO n is read once, and every copy is sent with its TOP", () => {
+  setDefault(true, 300);
+  const batch = { text: "select a from t" };
+  const other = { text: "select a from t" };
+  const sent = autoLimitTexts("t1", [batch, batch, batch, other, { text: "delete from t" }, batch], "sqlServer");
+  expect(sent).toEqual([
+    "select TOP (300) a from t",
+    "select TOP (300) a from t",
+    "select TOP (300) a from t",
+    "select TOP (300) a from t",
+    "delete from t",
+    "select TOP (300) a from t",
+  ]);
+  // The three copies in a row are one string, read once.
+  tsqlWork.steps = 0;
+  autoLimitTexts("t1", [batch], "sqlServer");
+  const once = tsqlWork.steps;
+  expect(once).toBeGreaterThan(0);
+  tsqlWork.steps = 0;
+  autoLimitTexts("t1", Array.from({ length: 1000 }, () => batch), "sqlServer");
+  expect(tsqlWork.steps).toBe(once);
 });

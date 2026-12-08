@@ -48,6 +48,7 @@ fn names(objects: &[DbObject]) -> Vec<(String, ObjectKind)> {
 fn seeded() -> Vec<(String, ObjectKind)> {
     vec![
         ("customers".into(), ObjectKind::Table),
+        ("odd_names".into(), ObjectKind::Table),
         ("orders".into(), ObjectKind::Table),
         ("paid_orders".into(), ObjectKind::View),
     ]
@@ -312,4 +313,58 @@ async fn cancel_returns_at_once() {
     c.cancel().await.unwrap();
     assert!(s.list_schemas().await.unwrap().contains(&DB.to_string()));
     s.close().await.unwrap();
+}
+
+/// The filters of "Filter by this value" (`input::filter_with`) select the right
+/// documents on the server, read by `reader`: fields named `a.b`, `$x` and "" (`$getField`),
+/// nested paths, and a regex or an operator-like document compared as values
+/// (`tablemax_test.odd_names`, seeded by `tests/docker/mongo-init.js`).
+#[tokio::test]
+async fn filter_with_reaches_odd_names() {
+    use mongodb::bson::{Document, doc};
+    use tablemax_lib::driver::mongo::input::{filter_with, parse_object};
+
+    let client = mongodb::Client::with_uri_str(mongo_reader_url())
+        .await
+        .unwrap();
+    let coll = client.database(DB).collection::<Document>("odd_names");
+    let cases: [(&[&str], &str, &[i32]); 8] = [
+        (&["a.b"], "1", &[1]),
+        (&["$x"], r#""$y""#, &[1]),
+        (&[""], r#""f""#, &[2]),
+        (&["a", "b.c"], "2", &[2]),
+        (&["a", "b"], "1", &[1]),
+        (
+            &["re"],
+            r#"{"$regularExpression": {"pattern": "^a", "options": ""}}"#,
+            &[1],
+        ),
+        (&["d"], r#"{"$gt": 1}"#, &[1]),
+        (&["d"], "5", &[2]),
+    ];
+    for (path, value, want) in cases {
+        let path: Vec<String> = path.iter().map(|s| s.to_string()).collect();
+        let text = filter_with("", &path, value).unwrap();
+        let filter = parse_object("filter", &text).unwrap().unwrap();
+        let mut cursor = coll.find(filter).sort(doc! {"_id": 1}).await.unwrap();
+        let mut ids = Vec::new();
+        while cursor.advance().await.unwrap() {
+            ids.push(
+                cursor
+                    .deserialize_current()
+                    .unwrap()
+                    .get_i32("_id")
+                    .unwrap(),
+            );
+        }
+        assert_eq!(ids, want, "{path:?} = {value}: {text}");
+    }
+    // A second odd name joins the first with $and.
+    let once = filter_with("", &["a.b".into()], "2").unwrap();
+    for (value, found) in [(r#""z""#, true), (r#""$y""#, false)] {
+        let text = filter_with(&once, &["$x".into()], value).unwrap();
+        let filter = parse_object("filter", &text).unwrap().unwrap();
+        let n = coll.count_documents(filter).await.unwrap();
+        assert_eq!(n, u64::from(found), "{text}");
+    }
 }
