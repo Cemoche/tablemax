@@ -9,10 +9,10 @@
 # .test-secrets/tls/
 #   ca.pem / ca.key                 test CA
 #   server.pem / server.key         server cert signed by the CA; SAN = localhost, pg16,
-#                                   mysql8, mariadb11, mongo7 (deliberately NO
+#                                   mysql8, mariadb11, mongo7, mssql (deliberately NO
 #                                   IP:127.0.0.1, so connecting to 127.0.0.1 with
 #                                   verify-full must fail); re-issued by the same CA when
-#                                   its SAN lacks mongo7 (material from before mongo7)
+#                                   its SAN lacks mongo7 or mssql (older material)
 #   mongo.pem                       server.pem + server.key in one file (mongod),
 #                                   rewritten on every run
 #   foreign-ca.pem / foreign-ca.key an unrelated CA (verify-ca must reject the server)
@@ -74,7 +74,7 @@ server_leaf() { # needs $TMP/ca.pem and $TMP/ca.key
 basicConstraints=CA:FALSE
 keyUsage=critical,digitalSignature,keyEncipherment
 extendedKeyUsage=serverAuth
-subjectAltName=DNS:localhost,DNS:pg16,DNS:mysql8,DNS:mariadb11,DNS:mongo7
+subjectAltName=DNS:localhost,DNS:pg16,DNS:mysql8,DNS:mariadb11,DNS:mongo7,DNS:mssql
 EOF
   leaf server "/CN=localhost" "$TMP/server.ext"
 }
@@ -123,16 +123,17 @@ ssh_material() {
   install -m 0644 "$TMP/authorized_keys" "$SSH_DIR/authorized_keys"
 }
 
-# Material generated before mongo7 existed: a new server certificate from the same CA (the
-# other files, and everything that trusts the CA, stay valid).
+# Material generated before mongo7 or mssql existed: a new server certificate from the same
+# CA (the other files, and everything that trusts the CA, stay valid).
 renew_server_for_mongo() {
-  openssl x509 -noout -ext subjectAltName -in "$TLS_DIR/server.pem" 2>/dev/null \
-    | grep -q 'DNS:mongo7' && return 0
+  local san
+  san=$(openssl x509 -noout -ext subjectAltName -in "$TLS_DIR/server.pem" 2>/dev/null || true)
+  [[ $san == *DNS:mongo7* && $san == *DNS:mssql* ]] && return 0
   cp "$TLS_DIR/ca.pem" "$TLS_DIR/ca.key" "$TMP/"
   server_leaf
   install -m 0644 "$TMP/server.pem" "$TLS_DIR/server.pem"
   install -m 0644 "$TMP/server.key" "$TLS_DIR/server.key"
-  echo "test server certificate re-issued with mongo7 in $TLS_DIR"
+  echo "test server certificate re-issued with mongo7 and mssql in $TLS_DIR"
 }
 
 mongo_pem() {
