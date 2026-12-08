@@ -722,6 +722,22 @@ conflit avec un raccourci courant du bureau GNOME (Ctrl+Alt+flèches) est évit�
 > all des colonnes, Edit / Reconnect du popover de connexion, Clear de l'historique, Undo
 > des changements en attente, Refresh de la structure, boutons des dialogues).
 
+> Amendement 2026-12-08 (#154) : barre latérale dans l'ordre de TablePlus, **Functions, Tables,
+> Views** (Functions toujours masqué sans fonction) ; les tables attendent les fonctions au plus
+> 250 ms après leur propre réponse (en général les deux arrivent ensemble et rien ne bouge), une
+> liste de fonctions lente ou bloquée ne retient jamais les tables : Functions s'insère alors
+> au-dessus quand elle arrive ; une liste de colonnes en échec
+> est rechargée à la réouverture, même si l'échec est arrivé ligne fermée. Forward refait les
+> pas de clé étrangère que Back a défaits dans l'onglet de table affiché (vue Data), chacun
+> avec sa vue, avant l'historique des onglets ; un saut par le fil d'Ariane met les tables
+> sautées en avant ; un nouveau pas de clé étrangère efface les pas en avant (comme un
+> navigateur). Un onglet de table renommé garde son nom le long du fil. Palette (`>`) : Go back
+> / Go forward (présents seulement quand un pas existe), Discard changes / Preview SQL (onglet
+> de table avec des changements en attente ; Discard absent pendant un commit), Reload tab
+> (onglet de table connecté), avec leurs raccourcis effectifs. Discard choisi dans la liste
+> demande d'abord, comme son raccourci (même dialogue « Discard pending changes? », rien ne
+> l'annule) ; seul le bouton de la barre agit tout de suite.
+
 ### 5.5 Précisions (relecture du 2026-10-19)
 - **Palettes** : l'action existante `palette.all` (aujourd'hui Ctrl+K) devient Open Anything et
   passe à **Ctrl+P** (garde son identifiant, donc les réassignations des utilisateurs) : objets
@@ -781,6 +797,18 @@ conflit avec un raccourci courant du bureau GNOME (Ctrl+Alt+flèches) est évit�
 > ligne). Les autres actions de grille (onglet de table seul) partagent toujours leurs
 > touches avec l'onglet SQL. `DataGrid.test.tsx` compare la liste aux touches que la grille
 > de résultats prend.
+
+> Amendement 2026-12-08 (#149) : Glide garde aussi ses propres touches quand une grille a le
+> focus et les arrête là (`GRID_KEYS` : Ctrl+A, Ctrl+Enter, Ctrl / Ctrl+Shift / Alt + flèche,
+> Échap avec n'importe quel modificateur ; les touches sans modificateur, Shift seul et
+> Home / End sont hors de la grammaire). Settings refuse (enregistreur) et signale (raccourci
+> enregistré, jamais réécrit) ces touches pour une action `global`, `tableTab` ou `queryTab`
+> qui les lit après la grille (« Already used by the data grid ») ; les autres portées ne
+> voient jamais une touche de la grille. Exceptions, les actions qui lisent leurs touches avant
+> Glide : celles que le keydown de DataGrid prend (détail de ligne, copie, dupliquer, supprimer,
+> page précédente / suivante) et celles en phase de capture (Back / Forward, vues, Columns,
+> Reload) ; `grid.setValue` passe par l'`activateCell` de Glide et reste soumis à la règle.
+> `DataGrid.test.tsx` compare `GRID_KEYS` aux raccourcis de Glide 6.0.3 et la liste du keydown.
 
 ## 6. Laissé au constructeur
 - Le jeu d'icônes libre (style traits fins, licence compatible GPL, livré dans le bundle) et le

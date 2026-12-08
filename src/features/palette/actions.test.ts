@@ -3,6 +3,9 @@ import { isKeymapActionId } from "../../lib/keymap";
 import { formatShortcut } from "../../lib/platform";
 import { strings } from "../../lib/strings";
 import type { Capabilities } from "../../lib/types";
+import { useChrome } from "../../stores/chrome";
+import { useGridViews } from "../../stores/gridViews";
+import { usePendingChanges } from "../../stores/pendingChanges";
 import type { Workspace } from "../../stores/workspaces";
 import { useWorkspaces } from "../../stores/workspaces";
 import { registerEditorCommands } from "../editor/editorCommands";
@@ -125,8 +128,13 @@ test("the palette actions with a shortcut are the keymap registry's actions of t
     "connection.open",
     "editor.format",
     "editor.comment",
+    "nav.back",
+    "nav.forward",
     "sidebar.toggle",
     "history.toggle",
+    "grid.discard",
+    "grid.preview",
+    "tab.reload",
   ]);
   expect(ACTIONS.some((a) => "shortcut" in a)).toBe(false);
 });
@@ -174,4 +182,108 @@ test("Show connections is connection.open's entry, available anywhere (#119)", (
   action?.run(c);
   expect(c.showConnections).toHaveBeenCalled();
   expect(titles(ctx(ws()))).toContain(strings.palette.action.showConnections);
+});
+
+// ---- #154: Go back / Go forward, Discard / Preview, Reload tab ----
+
+const orders = { schema: "public", name: "orders" };
+const customers = { schema: "public", name: "customers" };
+const tableWs = (over: Partial<Workspace> = {}) =>
+  ws({
+    tabs: [{ id: "t1", kind: "table", object: orders, title: "orders", preview: false }, ws().tabs[0]],
+    activeTabId: "t1",
+    mru: ["t1", "q1"],
+    ...over,
+  });
+const live = () => useWorkspaces.getState().workspaces[0];
+const find = (c: ActionCtx, id: string) => visibleActions(c).find((a) => a.id === id);
+
+function resetPending() {
+  usePendingChanges.setState({
+    tabs: {},
+    blocked: {},
+    committing: {},
+    committingIn: {},
+    confirming: {},
+    applied: {},
+    editorOpen: {},
+    awaitingReload: {},
+    epoch: {},
+  });
+}
+
+test("Go back and Go forward walk the tabs visited, shown only when there is a step", () => {
+  const t = strings.palette.action;
+  useGridViews.setState({ views: {}, trails: {}, ahead: {} });
+  useChrome.setState({ tableViews: {} });
+  useWorkspaces.setState({ workspaces: [ws()], activeWorkspaceId: "w1" });
+  expect(titles(ctx(live()))).not.toContain(t.goBack);
+  expect(titles(ctx(live()))).not.toContain(t.goForward);
+  useWorkspaces.getState().activateTab("w1", "q2");
+  const back = find(ctx(live()), "nav.back");
+  expect(back?.title).toBe(t.goBack);
+  expect(titles(ctx(live()))).not.toContain(t.goForward);
+  back?.run(ctx(live()));
+  expect(live().activeTabId).toBe("q1");
+  const fwd = find(ctx(live()), "nav.forward");
+  expect(fwd?.title).toBe(t.goForward);
+  fwd?.run(ctx(live()));
+  expect(live().activeTabId).toBe("q2");
+});
+
+test("Go back follows the foreign key trail first, and Go forward redoes the step", () => {
+  resetPending();
+  useChrome.setState({ tableViews: {} });
+  const view = { page: 0, sort: null, filters: [] };
+  useGridViews.setState({ views: {}, trails: { t1: [{ object: customers, view }] }, ahead: {} });
+  useWorkspaces.setState({ workspaces: [tableWs()], activeWorkspaceId: "w1" });
+  find(ctx(live()), "nav.back")?.run(ctx(live()));
+  expect(live().tabs[0]).toMatchObject({ object: customers });
+  expect(titles(ctx(live()))).not.toContain(strings.palette.action.goBack);
+  find(ctx(live()), "nav.forward")?.run(ctx(live()));
+  expect(live().tabs[0]).toMatchObject({ object: orders });
+});
+
+test("Discard and Preview act on the active table tab's pending changes; Reload tab reloads it", () => {
+  const t = strings.palette.action;
+  resetPending();
+  useChrome.setState({ reloads: {}, previews: {} });
+  useWorkspaces.setState({ workspaces: [tableWs()], activeWorkspaceId: "w1" });
+  // Nothing pending: no Discard, no Preview; Reload tab is there.
+  expect(titles(ctx(live()))).not.toContain(t.discardChanges);
+  expect(titles(ctx(live()))).not.toContain(t.previewChanges);
+  const reload = find(ctx(live()), "tab.reload");
+  expect(reload?.title).toBe(t.reloadTab);
+  reload?.run(ctx(live()));
+  expect(useChrome.getState().reloads.t1).toBe(1);
+
+  usePendingChanges.getState().addInsert("t1", orders);
+  const preview = find(ctx(live()), "grid.preview");
+  expect(preview?.title).toBe(t.previewChanges);
+  preview?.run(ctx(live()));
+  expect(useChrome.getState().previews.t1).toBe(1);
+  // A commit running or waiting: no Discard (the toolbar's button is off then).
+  usePendingChanges.setState({ committing: { t1: true } });
+  expect(titles(ctx(live()))).not.toContain(t.discardChanges);
+  usePendingChanges.setState({ committing: {} });
+  // Discard asks first, like its shortcut (nothing undoes it): the toolbar's dialog answers.
+  useChrome.setState({ discardRequest: null });
+  const discard = find(ctx(live()), "grid.discard");
+  expect(discard?.title).toBe(t.discardChanges);
+  discard?.run(ctx(live()));
+  expect(useChrome.getState().discardRequest).toEqual({ tabId: "t1", seq: 1 });
+  expect(usePendingChanges.getState().count("t1")).toBe(1);
+});
+
+test("Discard, Preview and Reload tab are table tab entries of a connected workspace", () => {
+  resetPending();
+  usePendingChanges.getState().addInsert("q1", orders);
+  const ids = (c: ActionCtx) => visibleActions(c).map((a) => a.id);
+  // A query tab.
+  for (const id of ["grid.discard", "grid.preview", "tab.reload"]) expect(ids(ctx(ws()))).not.toContain(id);
+  usePendingChanges.getState().addInsert("t1", orders);
+  // A disconnected workspace shows no tab content.
+  const off = ids(ctx(tableWs({ status: "disconnected" })));
+  for (const id of ["grid.discard", "grid.preview", "tab.reload"]) expect(off).not.toContain(id);
+  expect(ids(ctx(tableWs()))).toEqual(expect.arrayContaining(["grid.discard", "grid.preview", "tab.reload"]));
 });

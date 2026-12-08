@@ -52,6 +52,9 @@ const OVERSCAN = 12;
 /** Before the tree is measured (and in tests, where nothing is laid out). */
 const FALLBACK_VIEWPORT = 800;
 
+/** How long the tables wait for the functions shown above them (#154). */
+export const FUNCTIONS_GRACE_MS = 250;
+
 /** Spec §5.2: 24 px rows at the default 13 px; taller only for big data fonts. */
 export const treeRowHeight = (fontSize: number) => Math.max(24, Math.ceil(fontSize * 1.6));
 
@@ -68,7 +71,7 @@ const rowKey = (r: Row) =>
         : entryKey(r);
 
 /**
- * The sidebar's Items tab: the schema's tables, views and routines in a virtualized tree
+ * The sidebar's Items tab: the schema's functions, tables and views in a virtualized tree
  * (only the rows in view are in the DOM, so thousands of objects stay fast), with the
  * search box and its options. A click opens a preview tab, a double click a permanent one.
  */
@@ -116,42 +119,51 @@ export function ObjectSidebar({ workspace }: { workspace: Workspace }) {
     () => setReload((n) => n + 1),
   );
 
+  // The functions sit above the tables (#154). The tables wait for them at most
+  // FUNCTIONS_GRACE_MS after their own answer, so both usually land together and the tree
+  // does not shift under the pointer; a slow or stuck function list never holds the tables
+  // back (Functions then comes in above them when it lands). A failed one hides Functions.
   useEffect(() => {
     let stale = false;
+    let functionsDone = !caps.routines;
+    let listed: { list: DbObject[]; error: string | null } | null = null;
+    let grace: ReturnType<typeof setTimeout> | undefined;
+    const showObjects = () => {
+      if (stale || !listed) return;
+      clearTimeout(grace);
+      setObjects(listed.list);
+      setError(listed.error);
+      setLoading(false);
+      listed = null;
+    };
     setLoading(true);
     setError(null);
+    if (caps.routines) {
+      ipc
+        .routinesList(id, currentSchema)
+        .catch((): DbRoutine[] => [])
+        .then((fns) => {
+          if (stale) return;
+          functionsDone = true;
+          setRoutines(fns);
+          showObjects();
+        });
+    }
     ipc
       .objectsList(id, currentSchema)
-      .then((list) => {
-        if (!stale) setObjects(list);
-      })
-      .catch((e) => {
-        if (!stale) {
-          setObjects([]);
-          setError(toAppError(e).message);
-        }
-      })
-      .finally(() => {
-        if (!stale) setLoading(false);
+      .then(
+        (list) => ({ list, error: null }),
+        (e: unknown) => ({ list: [] as DbObject[], error: toAppError(e).message }),
+      )
+      .then((result) => {
+        if (stale) return;
+        listed = result;
+        if (functionsDone) showObjects();
+        else grace = setTimeout(showObjects, FUNCTIONS_GRACE_MS);
       });
     return () => {
       stale = true;
-    };
-  }, [id, currentSchema, database, reload]);
-
-  useEffect(() => {
-    if (!caps.routines) return;
-    let stale = false;
-    ipc
-      .routinesList(id, currentSchema)
-      .then((list) => {
-        if (!stale) setRoutines(list);
-      })
-      .catch(() => {
-        if (!stale) setRoutines([]);
-      });
-    return () => {
-      stale = true;
+      clearTimeout(grace);
     };
   }, [id, caps.routines, currentSchema, database, reload]);
 
@@ -206,15 +218,15 @@ export function ObjectSidebar({ workspace }: { workspace: Workspace }) {
 
   const toggleObject = (object: DbObject) => {
     const key = entryKey({ type: "object", object });
-    const closing = opened[key] !== undefined;
     setOpened((o) => {
       const next = { ...o };
       if (next[key]) delete next[key];
       else next[key] = object;
       return next;
     });
-    // A failed load is tried again at the next open.
-    if (closing && columns[key]?.state === "error")
+    // A failed load is tried again at the next open, also one that failed after its row
+    // was closed (#154).
+    if (columns[key]?.state === "error")
       setColumns((c) => {
         const next = { ...c };
         delete next[key];
@@ -258,15 +270,16 @@ export function ObjectSidebar({ workspace }: { workspace: Workspace }) {
         object,
         expanded: opened[entryKey({ type: "object", object })] !== undefined,
       }));
-    section("tables", S.tables, objectRows(tables), showTables);
-    section("views", S.views, objectRows(views), showViews);
-    // Functions: only when the engine has some in this schema.
+    // Functions, Tables, Views, as TablePlus (#154); Functions only when the engine has
+    // some in this schema.
     section(
       "routines",
       S.routines,
       shownRoutines.map((routine) => ({ type: "routine", routine })),
       caps.routines && routines.length > 0,
     );
+    section("tables", S.tables, objectRows(tables), showTables);
+    section("views", S.views, objectRows(views), showViews);
     return out;
   }, [tables, views, shownRoutines, routines.length, collapsed, opened, columns, showTables, showViews, caps.routines]);
 

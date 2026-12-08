@@ -1,5 +1,6 @@
 import { expect, test } from "vitest";
 import { parseConnectionUrl, toConnectionUrl } from "./connectionUrl";
+import { strings } from "./strings";
 import type { ConnectionConfig } from "./types";
 
 const noSsl = { mode: "prefer" as const, caFile: null, certFile: null, keyFile: null };
@@ -147,8 +148,8 @@ test("sslExplicit is true only for a valid sslmode", () => {
 });
 
 test("an unrecognized sslmode warns as invalid, not unknown", () => {
-  const r = parseConnectionUrl("postgresql://u@db.example.com/x?sslmode=allow");
-  expect(r.warnings).toEqual(['invalid sslmode "allow"']);
+  const r = parseConnectionUrl("postgresql://u@db.example.com/x?sslmode=bogus");
+  expect(r.warnings).toEqual(['invalid sslmode "bogus"']);
   expect(r.config.ssl?.mode).toBe("verifyFull");
 });
 
@@ -165,4 +166,32 @@ test("a missing username is left unset and round-trips", () => {
   expect(toConnectionUrl({ ...pgCfg, user: "", database: "x" })).toBe(
     "postgresql://db.example.com:5432/x?sslmode=prefer",
   );
+});
+
+test("libpq's sslmode=allow warns as unsupported, not invalid (#27)", () => {
+  const r = parseConnectionUrl("postgresql://u@db.example.com/x?sslmode=allow");
+  expect(r.warnings).toEqual([strings.url.sslAllowUnsupported]);
+  expect(r.sslExplicit).toBe(false);
+  expect(r.config.ssl?.mode).toBe("verifyFull");
+});
+
+test("ssh-auth without ssh warns (#27)", () => {
+  const r = parseConnectionUrl("postgresql://u@db.example.com/x?ssh-auth=agent");
+  expect(r.warnings).toEqual([strings.url.sshAuthWithoutSsh]);
+  expect(r.config.ssh).toBeNull();
+});
+
+test("an ssh user name with ':' round-trips (#27)", () => {
+  const ssh = { host: "bastion", port: 22, user: "dom:ain@odd%", auth: "agent" as const, keyFile: null, secretMode: "none" as const };
+  const r = parseConnectionUrl(toConnectionUrl({ ...pgCfg, ssh }));
+  expect(r.config.ssh).toMatchObject({ host: "bastion", port: 22, user: "dom:ain@odd%" });
+  expect(r.warnings).toEqual([]);
+});
+
+test("a legacy MySQL verifyCa connection exports verify-full (#27)", () => {
+  const url = toConnectionUrl({ ...pgCfg, kind: "mySql", port: 3306, ssl: { ...pgCfg.ssl, mode: "verifyCa" } });
+  expect(url).toContain("sslmode=verify-full");
+  expect(url).not.toContain("verify-ca");
+  const pg = toConnectionUrl({ ...pgCfg, ssl: { ...pgCfg.ssl, mode: "verifyCa" } });
+  expect(pg).toContain("sslmode=verify-ca");
 });
