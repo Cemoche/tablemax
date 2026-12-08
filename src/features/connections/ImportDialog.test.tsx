@@ -280,3 +280,30 @@ test("focus: Tab and Shift+Tab stay inside, even from the body, and closing give
     <ImportDialog onClose={vi.fn()} />,
   );
 });
+
+test("while the commit runs, Tab and Shift+Tab from the body stay in the dialog and Escape is still refused (#42, #308)", async () => {
+  const user = userEvent.setup();
+  const onClose = vi.fn();
+  vi.mocked(ipc.importTablePlusPreview).mockResolvedValue(preview);
+  render(
+    <>
+      <button type="button">behind</button>
+      <ImportDialog onClose={onClose} />
+      <button type="button">after</button>
+    </>,
+  );
+  await choose(user, "fixture-pass");
+  await screen.findByRole("button", { name: "Import 2 connections" });
+  vi.mocked(ipc.importTablePlusCommit).mockReturnValue(new Promise(() => {}));
+  fireEvent.click(screen.getByRole("button", { name: "Import 2 connections" }));
+  const dialog = screen.getByRole("dialog");
+  for (const shift of [false, true, false]) {
+    act(() => (document.activeElement as HTMLElement).blur());
+    await user.tab({ shift });
+    expect(dialog).toContainElement(document.activeElement as HTMLElement);
+    expect(screen.getByRole("button", { name: "behind" })).not.toHaveFocus();
+  }
+  escape();
+  expect(onClose).not.toHaveBeenCalled();
+  expect(screen.getByRole("button", { name: "Cancel" })).toBeDisabled();
+});
