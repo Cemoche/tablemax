@@ -10,6 +10,10 @@
 #   TABLEMAX_TEST_MARIADB_PORT  MariaDB 11.4 host port   (default 33062)
 #   TABLEMAX_TEST_SSH_PORT      test sshd host port      (default 2222)
 #   TABLEMAX_TEST_MONGO_PORT    MongoDB 7.0 host port    (default 27117)
+#   TABLEMAX_TEST_MSSQL_PORT    SQL Server 2022 host port (default 14331)
+#
+# SQL Server is on demand (about 2 GB of RAM, an amd64-only image): `up` starts it, and `env`
+# prints its URLs, only with TABLEMAX_TEST_SQLSERVER=1. Without it the SQL Server tests skip.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -18,6 +22,7 @@ export TABLEMAX_TEST_MYSQL_PORT="${TABLEMAX_TEST_MYSQL_PORT:-33061}"
 export TABLEMAX_TEST_MARIADB_PORT="${TABLEMAX_TEST_MARIADB_PORT:-33062}"
 export TABLEMAX_TEST_SSH_PORT="${TABLEMAX_TEST_SSH_PORT:-2222}"
 export TABLEMAX_TEST_MONGO_PORT="${TABLEMAX_TEST_MONGO_PORT:-27117}"
+export TABLEMAX_TEST_MSSQL_PORT="${TABLEMAX_TEST_MSSQL_PORT:-14331}"
 
 # Where `env` points the TLS and SSH test material. It must match the running stack (every
 # checkout generates its own CA and keys), so: the checkout that owns the running stack of
@@ -45,11 +50,25 @@ MYSQL_URLS="mysql://root:tablemax@127.0.0.1:${TABLEMAX_TEST_MYSQL_PORT}/tablemax
 # root (every right) and reader (`read` on tablemax_test only), both defined in admin.
 MONGO_URLS="mongodb://root:tablemax@127.0.0.1:${TABLEMAX_TEST_MONGO_PORT}/tablemax_test?authSource=admin"
 MONGO_READER_URL="mongodb://reader:tablemax@127.0.0.1:${TABLEMAX_TEST_MONGO_PORT}/tablemax_test?authSource=admin"
+# SQL Server (compose profile `sqlserver`): sa, and reader (db_datareader on tablemax_test
+# only); both created with the fake, documented test password.
+SQLSERVER="${TABLEMAX_TEST_SQLSERVER:-}"
+MSSQL_PROFILE=(--profile sqlserver)
+MSSQL_URLS="sqlserver://sa:Tablemax-test-1@127.0.0.1:${TABLEMAX_TEST_MSSQL_PORT}/tablemax_test"
+MSSQL_READER_URL="sqlserver://reader:Tablemax-test-1@127.0.0.1:${TABLEMAX_TEST_MSSQL_PORT}/tablemax_test"
 
 case "${1:-}" in
   up)
     bash scripts/test-secrets.sh
-    "${COMPOSE[@]}" up -d --wait --build
+    if [[ "$SQLSERVER" == 1 ]]; then
+      "${COMPOSE[@]}" "${MSSQL_PROFILE[@]}" up -d --wait --build
+      # Databases, fixture schema and the reader login (tests/docker/mssql-init.sql);
+      # idempotent. Errors go to stderr (-r0), the "Changed database context" notes nowhere.
+      "${COMPOSE[@]}" exec -T mssql /opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa \
+        -P Tablemax-test-1 -b -r0 -i /mssql-init.sql >/dev/null
+    else
+      "${COMPOSE[@]}" up -d --wait --build
+    fi
     # Client-certificate login role (see tests/docker/pg-ssl.sh); idempotent.
     "${COMPOSE[@]}" exec -T pg16 psql -q -U postgres -d postgres -c \
       "DO \$\$ BEGIN CREATE ROLE certuser LOGIN; EXCEPTION WHEN duplicate_object THEN NULL; END \$\$"
@@ -58,7 +77,8 @@ case "${1:-}" in
       install -o tunnel -g tunnel -m 0600 /keys/authorized_keys /home/tunnel/.ssh/authorized_keys
     ;;
   down)
-    "${COMPOSE[@]}" down -v
+    # With the profile, so a SQL Server started by an earlier `up` goes too.
+    "${COMPOSE[@]}" "${MSSQL_PROFILE[@]}" down -v
     ;;
   env)
     echo "export TABLEMAX_TEST_PG_URLS=${PG_URLS}"
@@ -68,8 +88,13 @@ case "${1:-}" in
     echo "export TABLEMAX_TEST_TLS_DIR=${SECRETS_ROOT}/.test-secrets/tls"
     echo "export TABLEMAX_TEST_SSH=127.0.0.1:${TABLEMAX_TEST_SSH_PORT}"
     echo "export TABLEMAX_TEST_SSH_DIR=${SECRETS_ROOT}/.test-secrets/ssh"
-    # MongoDB is experimental until it ships (flags.rs); removed with the flag.
-    echo "export TABLEMAX_EXPERIMENTAL=mongodb"
+    if [[ "$SQLSERVER" == 1 ]]; then
+      echo "export TABLEMAX_TEST_MSSQL_URLS=${MSSQL_URLS}"
+      echo "export TABLEMAX_TEST_MSSQL_READER_URL=${MSSQL_READER_URL}"
+    fi
+    # MongoDB and SQL Server are experimental until they ship (flags.rs); each name is
+    # removed with its flag.
+    echo "export TABLEMAX_EXPERIMENTAL=mongodb,sqlserver"
     ;;
   *)
     echo "usage: $0 up|down|env" >&2
