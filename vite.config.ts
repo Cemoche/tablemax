@@ -39,6 +39,8 @@ export default defineConfig(() => ({
     strictPort: true,
     host: host || false,
     hmr: host ? { protocol: "ws", host, port: 1421 } : undefined,
-    watch: { ignored: ["**/src-tauri/**"] },
+    // Other checkouts live inside the repository (CLAUDE.md, one worktree per issue): their
+    // builds write dist/ and must not reload this dev server (#95). Vite keeps its defaults.
+    watch: { ignored: ["**/src-tauri/**", "**/.worktrees/**", "**/.claude/worktrees/**"] },
   },
 }));
