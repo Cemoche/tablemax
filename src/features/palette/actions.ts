@@ -39,8 +39,8 @@ const queryTab = (c: ActionCtx) => (c.tab?.kind === "query" ? c.tab : null);
 const tableTab = (c: ActionCtx) => (connected(c) && c.tab?.kind === "table" ? c.tab : null);
 /** That tab, when it has pending changes (the toolbar's Discard / Preview are on then). */
 const pendingTab = (c: ActionCtx) => {
-  const t = tableTab(c);
-  return t && usePendingChanges.getState().count(t.id) > 0 ? t : null;
+  const table = tableTab(c);
+  return table && usePendingChanges.getState().count(table.id) > 0 ? table : null;
 };
 /** A commit runs, waits for its confirmation or for the reload after it: Discard is off. */
 const committing = (tabId: string) => {
