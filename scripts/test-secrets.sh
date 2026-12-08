@@ -8,11 +8,12 @@
 #
 # .test-secrets/tls/
 #   ca.pem / ca.key                 test CA
-#   server.pem / server.key         server cert signed by the CA; SAN = localhost, pg16,
-#                                   mysql8, mariadb11, mongo7, clickhouse25 (deliberately
-#                                   NO IP:127.0.0.1, so connecting to 127.0.0.1 with
-#                                   verify-full must fail); re-issued by the same CA when
-#                                   its SAN lacks mongo7 or clickhouse25 (older material)
+#   server.pem / server.key         server cert signed by the CA; SAN = SERVER_NAMES below
+#                                   (localhost, pg16, mysql8, mariadb11, mongo7,
+#                                   clickhouse25; deliberately NO IP:127.0.0.1, so
+#                                   connecting to 127.0.0.1 with verify-full must fail);
+#                                   re-issued by the same CA when its SAN lacks one of
+#                                   them (material from before a service was added)
 #   mongo.pem                       server.pem + server.key in one file (mongod),
 #                                   rewritten on every run
 #   foreign-ca.pem / foreign-ca.key an unrelated CA (verify-ca must reject the server)
@@ -37,6 +38,9 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 TLS_DIR=.test-secrets/tls
 TLS_FILES=(ca.pem ca.key server.pem server.key foreign-ca.pem foreign-ca.key client.pem client.key)
+# DNS names of the server certificate: localhost (the host ports) and every compose service
+# that offers TLS (the test sshd reaches them by these names). A new service = one name here.
+SERVER_NAMES=(localhost pg16 mysql8 mariadb11 mongo7 clickhouse25)
 SSH_DIR=.test-secrets/ssh
 HOST_DIR=$SSH_DIR/host
 CLIENT_KEYS=(id_ed25519 id_ed25519_enc id_rsa_pem id_rsa_pem_enc id_ecdsa)
@@ -70,11 +74,13 @@ leaf() { # name subject extfile
 }
 
 server_leaf() { # needs $TMP/ca.pem and $TMP/ca.key
-  cat > "$TMP/server.ext" <<'EOF'
+  local san
+  san=$(printf 'DNS:%s,' "${SERVER_NAMES[@]}")
+  cat > "$TMP/server.ext" <<EOF
 basicConstraints=CA:FALSE
 keyUsage=critical,digitalSignature,keyEncipherment
 extendedKeyUsage=serverAuth
-subjectAltName=DNS:localhost,DNS:pg16,DNS:mysql8,DNS:mariadb11,DNS:mongo7,DNS:clickhouse25
+subjectAltName=${san%,}
 EOF
   leaf server "/CN=localhost" "$TMP/server.ext"
 }
@@ -123,17 +129,22 @@ ssh_material() {
   install -m 0644 "$TMP/authorized_keys" "$SSH_DIR/authorized_keys"
 }
 
-# Material generated before mongo7 or clickhouse25 existed: a new server certificate from
-# the same CA (the other files, and everything that trusts the CA, stay valid).
-renew_server_for_mongo() {
-  local san
+# The server certificate must carry every name of SERVER_NAMES. Material generated before a
+# name was added gets a new server certificate from the same CA (the other files, and
+# everything that trusts the CA, stay valid).
+reissue_server_without_all_names() {
+  local san name missing=()
   san=$(openssl x509 -noout -ext subjectAltName -in "$TLS_DIR/server.pem" 2>/dev/null || true)
-  [[ $san == *DNS:mongo7* && $san == *DNS:clickhouse25* ]] && return 0
+  san=",${san//[[:space:]]/},"
+  for name in "${SERVER_NAMES[@]}"; do
+    [[ $san == *"DNS:$name,"* ]] || missing+=("$name")
+  done
+  ((${#missing[@]})) || return 0
   cp "$TLS_DIR/ca.pem" "$TLS_DIR/ca.key" "$TMP/"
   server_leaf
   install -m 0644 "$TMP/server.pem" "$TLS_DIR/server.pem"
   install -m 0644 "$TMP/server.key" "$TLS_DIR/server.key"
-  echo "test server certificate re-issued with mongo7 and clickhouse25 in $TLS_DIR"
+  echo "test server certificate re-issued with ${missing[*]} in $TLS_DIR"
 }
 
 mongo_pem() {
@@ -142,6 +153,6 @@ mongo_pem() {
 }
 
 complete "$TLS_DIR" "${TLS_FILES[@]}" || tls_material
-renew_server_for_mongo
+reissue_server_without_all_names
 mongo_pem
 ssh_material
