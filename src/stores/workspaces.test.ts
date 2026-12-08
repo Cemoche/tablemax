@@ -926,3 +926,9 @@ test("capability mirrors: throughput for PostgreSQL and MySQL, not SQLite or doc
   // A restored workspace (no capabilities yet) follows its dialect.
   expect(capabilitiesOf({ dialect: "sqlite", capabilities: undefined }).throughput).toBe(false);
 });
+
+test("openQueryTab asks for the focus of the new tab (#39)", async () => {
+  const id = await open();
+  useWorkspaces.getState().openQueryTab(id);
+  expect(useWorkspaces.getState().focusTabId).toBe(ws().activeTabId);
+});

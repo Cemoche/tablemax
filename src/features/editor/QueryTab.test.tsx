@@ -1042,3 +1042,25 @@ describe("row details of the results (#115)", () => {
     expect(useChrome.getState().rowDetailsOpen).toBe(true);
   });
 });
+
+test("a tab the user just opened takes the focus even when another element holds it (#39)", async () => {
+  editorMode.real = true;
+  const opener = document.createElement("button");
+  document.body.append(opener);
+  opener.focus();
+  useWorkspaces.setState({ focusTabId: "t1" });
+  await setup("");
+  expect(editorView().hasFocus).toBe(true);
+  expect(useWorkspaces.getState().focusTabId).toBeNull();
+  opener.remove();
+});
+
+test("a restored tab does not steal the focus from another element (#39)", async () => {
+  editorMode.real = true;
+  const other = document.createElement("button");
+  document.body.append(other);
+  other.focus();
+  await setup("");
+  expect(document.activeElement).toBe(other);
+  other.remove();
+});

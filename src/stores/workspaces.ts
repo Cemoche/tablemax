@@ -136,6 +136,9 @@ interface WorkspacesState {
   ) => void;
   /** `sql` is the initial content of the new tab (default empty). */
   openQueryTab: (wsId: string, sql?: string) => void;
+  /** The query tab opened by the user that must take the focus once its editor mounts (#39). */
+  focusTabId: string | null;
+  clearFocusTab: () => void;
   /**
    * PostgreSQL only: switches the workspace's database, closes its table tabs (they
    * would otherwise query the new database under the old title; query tabs stay, they
@@ -716,19 +719,25 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
       }
     },
 
-    openQueryTab: (wsId, sql = "") =>
+    openQueryTab: (wsId, sql = "") => {
+      const tabId = crypto.randomUUID();
       update(wsId, (w) => {
         const n = (queryCounters.get(wsId) ?? 0) + 1;
         queryCounters.set(wsId, n);
         const tab: Tab = {
-          id: crypto.randomUUID(),
+          id: tabId,
           kind: "query",
           title: strings.workspace.queryTitle(n),
           sql,
           sqlSessionId: null,
         };
         return visit({ ...w, tabs: [...w.tabs, tab] }, tab.id);
-      }),
+      });
+      if (get().workspaces.some((w) => w.tabs.some((t) => t.id === tabId))) set({ focusTabId: tabId });
+    },
+
+    focusTabId: null,
+    clearFocusTab: () => set({ focusTabId: null }),
 
     closeTab: (wsId, tabId) => {
       const tab = get().workspaces.find((w) => w.id === wsId)?.tabs.find((t) => t.id === tabId);

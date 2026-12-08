@@ -2,6 +2,7 @@ import { type Completion, CompletionContext, type CompletionResult, type Complet
 import { EditorState } from "@codemirror/state";
 import { describe, expect, test, vi } from "vitest";
 import type { Catalog, CatalogTable } from "../../lib/types";
+import { strings } from "../../lib/strings";
 import { buildCompletionSource } from "./completion";
 
 const table = (name: string, columns: string[], kind: CatalogTable["kind"] = "table"): CatalogTable => ({
@@ -205,4 +206,14 @@ test("dollar quotes and semicolons inside them do not cut the statement", async 
   const pg = buildCompletionSource(pgCatalog, "postgres");
   const r = await complete(pg, "select $$ a; b $$, o.| from customers o");
   expect(labels(r)).toEqual(["id", "name"]);
+});
+
+test("the completion detail of a table or view is the localized kind label (#39)", async () => {
+  const src = buildCompletionSource(
+    { schema: "public", tables: [table("t1", ["id"]), table("v1", ["id"], "view")] },
+    "postgres",
+  );
+  const r = await complete(src, "select * from |", true);
+  expect(option(r, "t1").detail).toBe(strings.sidebar.kinds.table);
+  expect(option(r, "v1").detail).toBe(strings.sidebar.kinds.view);
 });

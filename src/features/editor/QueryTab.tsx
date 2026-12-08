@@ -476,7 +476,12 @@ export function QueryTab({ workspace, tab }: Props) {
                 viewRef.current = v;
                 // The tab became active from the keyboard (its opener went with the old
                 // tab): typing and Ctrl+Space go to the editor at once.
-                if (v && focusIsIdle()) v.focus();
+                if (!v) return;
+                // Opened by the user (Ctrl+T, palette): the editor takes the focus even
+                // when the palette or the tab bar still holds it (#39).
+                const wanted = useWorkspaces.getState().focusTabId === tab.id;
+                if (wanted) useWorkspaces.getState().clearFocusTab();
+                if (wanted || focusIsIdle()) v.focus();
               }}
               tabId={tab.id}
               value={text}
