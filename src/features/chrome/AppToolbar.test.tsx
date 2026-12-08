@@ -2,6 +2,7 @@ import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import * as ipc from "../../lib/ipc";
+import { CAPTURE_PHASE_ACTIONS, KEYMAP_ACTIONS } from "../../lib/keymap";
 import { strings } from "../../lib/strings";
 import type { ConnectionConfig } from "../../lib/types";
 import { useChrome } from "../../stores/chrome";
@@ -12,6 +13,8 @@ import { DEFAULT_SETTINGS, useSettings } from "../../stores/settings";
 import { type Workspace, useWorkspaces } from "../../stores/workspaces";
 import { onWindowResized } from "../../lib/windowResize";
 import { expectSoftDisabled } from "../../test/softDisabled";
+import { useCatalog } from "../../stores/catalog";
+import { CommandPalette } from "../palette/CommandPalette";
 import { AppToolbar } from "./AppToolbar";
 import { ResizeHandles } from "./ResizeHandles";
 import { TooltipLayer } from "./TooltipLayer";
@@ -21,6 +24,8 @@ vi.mock("../../lib/windowResize", () => ({ onWindowResized: vi.fn(async () => ()
 
 const t = strings.toolbar;
 const obj = { schema: "public", name: "orders" };
+/** The store's own discard (some tests replace it with a spy). */
+const realDiscard = usePendingChanges.getState().discard;
 
 const cfg = (over: Partial<ConnectionConfig> = {}): ConnectionConfig => ({
   id: "c1",
@@ -84,7 +89,14 @@ beforeEach(() => {
   vi.spyOn(navigator, "platform", "get").mockReturnValue("Linux x86_64");
   useConnections.setState({ items: [cfg()] });
   useSettings.setState({ settings: DEFAULT_SETTINGS, systemTitleBar: false });
-  useChrome.setState({ rowDetailsOpen: false, reloads: {}, previews: {}, paletteRequest: null, maximized: false });
+  useChrome.setState({
+    rowDetailsOpen: false,
+    reloads: {},
+    previews: {},
+    discardRequest: null,
+    paletteRequest: null,
+    maximized: false,
+  });
   vi.mocked(onWindowResized).mockImplementation(async () => () => {});
   usePendingChanges.getState().drop("t1");
   usePendingChanges.setState({ committing: {}, committingIn: {}, confirming: {}, awaitingReload: {} });
@@ -519,6 +531,44 @@ test("discard_preview_shortcuts: Ctrl+Shift+Backspace / Ctrl+Shift+P act like th
   opener.remove();
 });
 
+test("palette_discard_asks: Discard changes from the palette asks like its shortcut (#154)", async () => {
+  const user = userEvent.setup();
+  useCatalog.setState({ catalogs: {}, errors: {}, loading: {} });
+  vi.mocked(ipc.catalogGet).mockResolvedValue({ schema: "public", tables: [] } as never);
+  usePendingChanges.setState({ discard: realDiscard });
+  setup();
+  render(
+    <CommandPalette
+      onOpenConnection={vi.fn()}
+      onNewConnection={vi.fn()}
+      onShowConnections={vi.fn()}
+      onOpenSqliteFile={vi.fn()}
+      onShowWorkspace={vi.fn()}
+    />,
+  );
+  act(() => {
+    usePendingChanges.getState().addInsert("t1", obj);
+  });
+  const pick = async () => {
+    await user.keyboard("{Control>}p{/Control}");
+    await user.type(await screen.findByRole("combobox"), ">discard");
+    await user.click(await screen.findByText(strings.palette.action.discardChanges));
+  };
+  await pick();
+  const ask = await screen.findByRole("dialog", { name: strings.grid.discardTitle });
+  expect(ask).toHaveTextContent(strings.grid.discardConfirm(1));
+  expect(usePendingChanges.getState().count("t1")).toBe(1);
+  // Escape keeps the changes; Enter (Discard has the focus) discards them.
+  await user.keyboard("{Escape}");
+  await waitFor(() => expect(screen.queryByRole("dialog", { name: strings.grid.discardTitle })).toBeNull());
+  expect(usePendingChanges.getState().count("t1")).toBe(1);
+  await pick();
+  await waitFor(() => expect(screen.getByRole("button", { name: strings.grid.discardOk })).toHaveFocus());
+  await user.keyboard("{Enter}");
+  expect(screen.queryByRole("dialog", { name: strings.grid.discardTitle })).toBeNull();
+  expect(usePendingChanges.getState().count("t1")).toBe(0);
+});
+
 test("discard_preview_off_in_query_tabs: their keys are not taken where no table tab is active (#90)", async () => {
   setup(ws({ activeTabId: "q1" }));
   const backspace = new KeyboardEvent("keydown", {
@@ -546,6 +596,37 @@ test("reload_tab_and_reconnect: Alt+R reloads the table tab only; Ctrl+Shift+R r
   useWorkspaces.setState({ requestConnect });
   await user.keyboard("{Control>}{Shift>}r{/Shift}{/Control}");
   expect(requestConnect).not.toHaveBeenCalled();
+});
+
+test("capture_phase_actions (#149): the toolbar's Reload takes a grid key before the focused grid, its other keys do not", async () => {
+  const user = userEvent.setup();
+  // A stand-in for the focused grid: it records the key and stops it, as Glide does.
+  const grid = document.createElement("div");
+  grid.tabIndex = 0;
+  document.body.append(grid);
+  let reached = false;
+  grid.addEventListener("keydown", (e) => {
+    if (e.code === "KeyA") reached = true;
+    e.stopPropagation();
+  });
+  // Each action in turn on Ctrl+A (Glide's select all): only a capture-phase action sees it.
+  const covered: string[] = [];
+  try {
+    for (const a of KEYMAP_ACTIONS) {
+      useSettings.setState({ settings: { ...DEFAULT_SETTINGS, keymap: { [a.id]: "Mod+A" } } });
+      const { view } = setup();
+      grid.focus();
+      reached = false;
+      await user.keyboard("{Control>}a{/Control}");
+      if (!reached) covered.push(a.id);
+      view.unmount();
+    }
+  } finally {
+    grid.remove();
+  }
+  expect(covered).toEqual(["tab.reload"]);
+  expect(CAPTURE_PHASE_ACTIONS).toContain("tab.reload");
+  expect(useChrome.getState().reloads).toEqual({ t1: 1 });
 });
 
 test("Ctrl+Shift+R reconnects the disconnected workspace on screen (#90)", async () => {

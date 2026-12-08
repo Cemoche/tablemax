@@ -1,6 +1,6 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { beforeEach, expect, test, vi } from "vitest";
+import { beforeEach, expect, onTestFinished, test, vi } from "vitest";
 import * as ipc from "../../lib/ipc";
 import { strings } from "../../lib/strings";
 import type { Capabilities } from "../../lib/types";
@@ -8,7 +8,7 @@ import { useChrome } from "../../stores/chrome";
 import { useSettings } from "../../stores/settings";
 import { useSidebar } from "../../stores/sidebar";
 import { type Workspace, useWorkspaces } from "../../stores/workspaces";
-import { ObjectSidebar } from "./ObjectSidebar";
+import { FUNCTIONS_GRACE_MS, ObjectSidebar } from "./ObjectSidebar";
 
 vi.mock("../../lib/ipc");
 
@@ -415,8 +415,10 @@ test("the tree has tree semantics: levels, expanded sections, set sizes and posi
   expect(tables).toHaveAttribute("aria-level", "1");
   expect(tables).toHaveAttribute("aria-expanded", "true");
   expect(tables).toHaveAttribute("aria-setsize", "3");
-  expect(tables).toHaveAttribute("aria-posinset", "1");
-  expect(item(S.routines)).toHaveAttribute("aria-posinset", "3");
+  // Functions, Tables, Views (#154).
+  expect(item(S.routines)).toHaveAttribute("aria-posinset", "1");
+  expect(tables).toHaveAttribute("aria-posinset", "2");
+  expect(item(S.views)).toHaveAttribute("aria-posinset", "3");
   const orders = item("orders");
   expect(orders).toHaveAttribute("aria-level", "2");
   // Tables and views expand to their columns (#104), closed at first.
@@ -437,11 +439,13 @@ test("the tree is a single Tab stop (roving tabindex)", async () => {
   screen.getByRole("searchbox").focus();
   await userEvent.tab(); // search options
   await userEvent.tab();
-  expect(item(S.tables)).toHaveFocus();
-  await userEvent.keyboard("{ArrowDown}{ArrowDown}");
+  // The first row: the Functions header (#154).
+  expect(item(S.routines)).toHaveFocus();
+  // Functions, do_thing, purge, Tables, Accounts, users.
+  await userEvent.keyboard("{ArrowDown}{ArrowDown}{ArrowDown}{ArrowDown}{ArrowDown}");
   expect(item("users")).toHaveFocus();
   expect(item("users").tabIndex).toBe(0);
-  expect(item(S.tables).tabIndex).toBe(-1);
+  expect(item(S.routines).tabIndex).toBe(-1);
   // Tab leaves the tree; Shift+Tab comes back to the row that had the focus.
   await userEvent.tab();
   expect(T()).not.toContainElement(document.activeElement as HTMLElement);
@@ -478,10 +482,11 @@ test("arrow keys, Home and End move between the rows", async () => {
   await userEvent.keyboard("{ArrowUp}");
   expect(accounts).toHaveFocus();
   await screen.findByRole("treeitem", { name: "purge" });
+  // Functions, Tables, Views (#154): the last row is the last view, the first the Functions header.
   await userEvent.keyboard("{End}");
-  expect(item("purge")).toHaveFocus();
+  expect(item("active_users")).toHaveFocus();
   await userEvent.keyboard("{Home}");
-  expect(item(S.tables)).toHaveFocus();
+  expect(item(S.routines)).toHaveFocus();
 });
 
 test("Left / Right collapse and expand a section, and move between a row and its section", async () => {
@@ -688,4 +693,112 @@ test("tree_icons_colors: tables blue, views purple (#104)", async () => {
   expect(within(orders).getByRole("img", { name: S.kinds.table })).toHaveClass("text-icon-table");
   const view = item("active_users");
   expect(within(view).getByRole("img", { name: S.kinds.view })).toHaveClass("text-icon-view");
+});
+
+// ---- #154: section order like TablePlus, column list retry ----
+
+/** The section headers, top to bottom. */
+const sections = () =>
+  within(T())
+    .getAllByRole("treeitem")
+    .filter((r) => r.getAttribute("aria-level") === "1")
+    .map((r) => r.getAttribute("aria-label"));
+
+test("section_order: Functions, then Tables, then Views, as TablePlus (#154)", async () => {
+  render(<ObjectSidebar workspace={workspace} />);
+  await screen.findByRole("treeitem", { name: "purge" });
+  expect(sections()).toEqual([S.routines, S.tables, S.views]);
+  const rows = within(T())
+    .getAllByRole("treeitem")
+    .map((r) => r.getAttribute("aria-label"));
+  expect(rows).toEqual([S.routines, "do_thing", "purge", S.tables, "Accounts", "users", "orders", S.views, "active_users"]);
+});
+
+/** Fake timers for one test: the grace the tables give the functions (#154). */
+function fakeTimers() {
+  vi.useFakeTimers();
+  onTestFinished(() => {
+    vi.useRealTimers();
+  });
+}
+const advance = (ms: number) =>
+  act(async () => {
+    await vi.advanceTimersByTimeAsync(ms);
+  });
+type Routines = Awaited<ReturnType<typeof ipc.routinesList>>;
+
+test("functions that answer within the grace land with the tables: nothing moves (#154)", async () => {
+  fakeTimers();
+  vi.mocked(ipc.routinesList).mockReturnValue(
+    new Promise<Routines>((r) => setTimeout(() => r([{ schema: "public", name: "do_thing", kind: "function" }]), 100)),
+  );
+  render(<ObjectSidebar workspace={workspace} />);
+  await advance(50);
+  // The tables are back, the functions not yet: the tree waits for them a moment.
+  expect(screen.queryByRole("treeitem", { name: "orders" })).toBeNull();
+  await advance(60);
+  expect(screen.getByRole("treeitem", { name: "orders" })).toBeInTheDocument();
+  expect(sections()).toEqual([S.routines, S.tables, S.views]);
+});
+
+test("a function list that never answers does not hold the tables back (#154)", async () => {
+  fakeTimers();
+  vi.mocked(ipc.routinesList).mockReturnValue(new Promise<Routines>(() => {}));
+  render(<ObjectSidebar workspace={workspace} />);
+  await advance(FUNCTIONS_GRACE_MS + 10);
+  expect(screen.getByRole("treeitem", { name: "orders" })).toBeInTheDocument();
+  expect(screen.queryByText(S.loading)).toBeNull();
+  expect(sections()).toEqual([S.tables, S.views]);
+});
+
+test("functions that answer after the grace go above the tables when they land (#154)", async () => {
+  fakeTimers();
+  let give: (v: Routines) => void = () => {};
+  vi.mocked(ipc.routinesList).mockReturnValue(new Promise<Routines>((r) => (give = r)));
+  render(<ObjectSidebar workspace={workspace} />);
+  await advance(FUNCTIONS_GRACE_MS + 10);
+  expect(screen.getByRole("treeitem", { name: "orders" })).toBeInTheDocument();
+  expect(sections()).toEqual([S.tables, S.views]);
+  await act(async () => give([{ schema: "public", name: "do_thing", kind: "function" }]));
+  expect(sections()).toEqual([S.routines, S.tables, S.views]);
+  expect(screen.getByRole("treeitem", { name: "do_thing" })).toBeInTheDocument();
+});
+
+test("a Refresh with a stuck function list shows the new tables, the old functions kept (#154)", async () => {
+  fakeTimers();
+  render(<ObjectSidebar workspace={workspace} />);
+  await advance(0);
+  expect(sections()).toEqual([S.routines, S.tables, S.views]);
+  vi.mocked(ipc.routinesList).mockReturnValue(new Promise<Routines>(() => {}));
+  vi.mocked(ipc.objectsList).mockResolvedValue([{ schema: "public", name: "invoices", kind: "table" }]);
+  act(() => useChrome.getState().requestReload("w1"));
+  await advance(FUNCTIONS_GRACE_MS + 10);
+  expect(screen.getByRole("treeitem", { name: "invoices" })).toBeInTheDocument();
+  expect(screen.queryByRole("treeitem", { name: "orders" })).toBeNull();
+  expect(screen.queryByText(S.loading)).toBeNull();
+  expect(sections()).toEqual([S.routines, S.tables, S.views]);
+  expect(screen.getByRole("treeitem", { name: "purge" })).toBeInTheDocument();
+});
+
+test("a failed function list still shows the tables, without Functions (#154)", async () => {
+  vi.mocked(ipc.routinesList).mockRejectedValue({ kind: "query", message: "nope" });
+  render(<ObjectSidebar workspace={workspace} />);
+  expect(await screen.findByRole("treeitem", { name: "orders" })).toBeInTheDocument();
+  expect(sections()).toEqual([S.tables, S.views]);
+});
+
+test("column_list_retry: a column list closed while loading, then failed, loads again on the next open (#154)", async () => {
+  let fail: (e: unknown) => void = () => {};
+  vi.mocked(ipc.tableInfo).mockReturnValueOnce(new Promise((_, reject) => (fail = reject)));
+  render(<ObjectSidebar workspace={workspace} />);
+  await userEvent.click(chevronOf(await screen.findByRole("treeitem", { name: "orders" })));
+  expect(await screen.findByRole("treeitem", { name: S.columnsLoading })).toBeInTheDocument();
+  // Closed while its columns load; the load then fails.
+  await userEvent.click(chevronOf(item("orders")));
+  await act(async () => fail({ kind: "query", message: "boom" }));
+  vi.mocked(ipc.tableInfo).mockResolvedValue(info("orders", [col("id", "integer")]));
+  await userEvent.click(chevronOf(item("orders")));
+  expect(await screen.findByRole("treeitem", { name: "id" })).toBeInTheDocument();
+  expect(screen.queryByRole("treeitem", { name: S.columnsFailed("boom") })).toBeNull();
+  expect(ipc.tableInfo).toHaveBeenCalledTimes(2);
 });

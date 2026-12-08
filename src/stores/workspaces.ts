@@ -9,7 +9,19 @@ import { usePendingChanges } from "./pendingChanges";
 import { useQueryRuns } from "./queryRuns";
 
 export type Tab =
-  | { id: string; kind: "table"; object: ObjectRef; title: string; preview: boolean }
+  | {
+      id: string;
+      kind: "table";
+      object: ObjectRef;
+      title: string;
+      preview: boolean;
+      /**
+       * The user named the tab (renameTab), even with its table's name: a foreign key step
+       * keeps that name (#154). Not saved: a restored tab is renamed when its title is not
+       * its table's.
+       */
+      renamed?: boolean;
+    }
   | {
       id: string;
       kind: "query";
@@ -123,9 +135,10 @@ interface WorkspacesState {
   /** Turns a preview tab into a regular one (no-op otherwise). */
   pinTab: (wsId: string, tabId: string) => void;
   /**
-   * Shows another table in a table tab (foreign key navigation): its object and title,
-   * and its view and trail (gridViews), in one action. Callers check pending changes
-   * first (features/grid/tableNavigation). No-op for a query tab.
+   * Shows another table in a table tab (foreign key navigation): its object and title (a
+   * renamed tab keeps its name), and its view, trail and steps ahead (gridViews), in one
+   * action. Callers check pending changes first (features/grid/tableNavigation). No-op for
+   * a query tab.
    */
   navigateTableTab: (
     wsId: string,
@@ -133,9 +146,13 @@ interface WorkspacesState {
     object: ObjectRef,
     view: GridView,
     trail: TrailEntry[],
+    ahead?: TrailEntry[],
   ) => void;
   /** `sql` is the initial content of the new tab (default empty). */
   openQueryTab: (wsId: string, sql?: string) => void;
+  /** The query tab opened by the user that must take the focus once its editor mounts (#39). */
+  focusTabId: string | null;
+  clearFocusTab: () => void;
   /**
    * PostgreSQL only: switches the workspace's database, closes its table tabs (they
    * would otherwise query the new database under the old title; query tabs stay, they
@@ -478,6 +495,8 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
     // Backend workspaceClose also closes the workspace's SQL sessions.
     queryCounters.delete(id);
     const closing = get().workspaces.find((w) => w.id === id);
+    const pendingFocus = get().focusTabId;
+    if (pendingFocus && closing?.tabs.some((t) => t.id === pendingFocus)) set({ focusTabId: null });
     for (const t of closing?.tabs ?? []) {
       useGridViews.getState().dropView(t.id);
       useChrome.getState().dropTableView(t.id);
@@ -503,6 +522,7 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
     const ws = get().workspaces.find((w) => w.id === wsId);
     const tab = ws?.tabs.find((t) => t.id === tabId);
     if (!ws || !tab) return;
+    if (get().focusTabId === tabId) set({ focusTabId: null });
     if (tab.kind === "query" && tab.sqlSessionId) {
       void ipc.sqlSessionClose(tab.sqlSessionId)?.catch(() => {});
     }
@@ -684,14 +704,16 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
         return { ...w, tabs: w.tabs.map((x) => (x.id === tabId ? { ...t, preview: false } : x)) };
       }),
 
-    navigateTableTab: (wsId, tabId, object, view, trail) => {
+    navigateTableTab: (wsId, tabId, object, view, trail, ahead) => {
       const tab = get().workspaces.find((w) => w.id === wsId)?.tabs.find((t) => t.id === tabId);
       if (tab?.kind !== "table") return;
       // Both stores change before React renders again (one batch).
-      useGridViews.getState().setNavigation(tabId, view, trail);
+      useGridViews.getState().setNavigation(tabId, view, trail, ahead);
+      // A tab titled after its table follows it; a renamed one keeps its name (#154).
+      const title = tab.renamed || tab.title !== tab.object.name ? tab.title : object.name;
       update(wsId, (w) => ({
         ...w,
-        tabs: w.tabs.map((t) => (t.id === tabId && t.kind === "table" ? { ...t, object, title: object.name } : t)),
+        tabs: w.tabs.map((t) => (t.id === tabId && t.kind === "table" ? { ...t, object, title } : t)),
       }));
     },
 
@@ -733,19 +755,25 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
       }
     },
 
-    openQueryTab: (wsId, sql = "") =>
+    openQueryTab: (wsId, sql = "") => {
+      const tabId = crypto.randomUUID();
       update(wsId, (w) => {
         const n = (queryCounters.get(wsId) ?? 0) + 1;
         queryCounters.set(wsId, n);
         const tab: Tab = {
-          id: crypto.randomUUID(),
+          id: tabId,
           kind: "query",
           title: strings.workspace.queryTitle(n),
           sql,
           sqlSessionId: null,
         };
         return visit({ ...w, tabs: [...w.tabs, tab] }, tab.id);
-      }),
+      });
+      if (get().workspaces.some((w) => w.tabs.some((t) => t.id === tabId))) set({ focusTabId: tabId });
+    },
+
+    focusTabId: null,
+    clearFocusTab: () => set({ focusTabId: null }),
 
     closeTab: (wsId, tabId) => {
       const tab = get().workspaces.find((w) => w.id === wsId)?.tabs.find((t) => t.id === tabId);
@@ -791,7 +819,12 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
       const name = title.trim();
       const ws = get().workspaces.find((w) => w.id === wsId);
       if (!name || !ws?.tabs.some((t) => t.id === tabId)) return false;
-      update(wsId, (w) => ({ ...w, tabs: w.tabs.map((t) => (t.id === tabId ? { ...t, title: name } : t)) }));
+      update(wsId, (w) => ({
+        ...w,
+        tabs: w.tabs.map((t) =>
+          t.id !== tabId ? t : t.kind === "table" ? { ...t, title: name, renamed: true } : { ...t, title: name },
+        ),
+      }));
       return true;
     },
 

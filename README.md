@@ -69,7 +69,7 @@ pnpm install
 pnpm dev          # tauri dev
 pnpm test         # frontend tests (vitest)
 pnpm test:rust    # starts test databases, runs cargo tests
-pnpm lint         # tsc + clippy
+pnpm lint         # tsc (src + configs) + clippy --all-targets
 ```
 
 ## Contributing
@@ -217,6 +217,26 @@ middle (`1–300 of 1,250 rows`, `415 rows`, or `1 of 415 rows selected`), **Fil
   unique, type and condition of a partial index; MySQL gives no type or condition).
   **Refresh** reloads them from the database.
 
+### Known limit: MySQL `TIMESTAMP` keys when daylight saving time ends
+
+When daylight saving time ends, one local hour happens twice. A MySQL / MariaDB session
+shows the two instants of that hour as the same local time, so a `TIMESTAMP` value loaded
+as a key cannot tell the two rows apart. Editing or deleting a row **by a `TIMESTAMP`
+key** (a primary key, or the unique key the grid uses) whose value falls in that repeated
+hour can therefore:
+
+- write to the other row of that hour: the exactly-one-row check sees one row either way,
+  so it does not stop it; or
+- match no row: the commit fails with "the row was deleted or its key changed since it was
+  loaded", everything is rolled back and the changes stay pending.
+
+Other hours, other column types and `TIMESTAMP` columns that are not the key are not
+affected. TableMax does not set the session time zone, so a session follows the server's
+`time_zone`. To avoid the problem, use a `DATETIME` key (it has no time zone), or have the
+server use a time zone without daylight saving time (`UTC`). Background:
+[`docs/notes/plan-03-followups.md`](docs/notes/plan-03-followups.md) (Behaviour changes,
+last bullet).
+
 ## SQL editor
 
 - **Toolbar** above the editor: **No limit ⌄** (add a `LIMIT` to `SELECT` queries, the
@@ -266,7 +286,12 @@ threshold), **Editor** (Auto LIMIT), **Fonts & Themes** (System / Light / Dark, 
 size** 90 % to 130 %, data and editor font sizes, editor font) and **Keymap**, where the
 shortcuts below can be changed (**Change**, then press the new combination; one already in
 use is refused) or reset. The grid's plain keys are fixed: `Enter` (Quick Look), `Space`
-(row details), `Delete` (delete rows), `Esc` and `Ctrl+click`.
+(row details), `Delete` (delete rows), `Esc` and `Ctrl+click`. While it has the focus the
+grid also keeps `Ctrl+A`, `Ctrl+Enter`, `Ctrl` / `Ctrl+Shift` / `Alt` with an arrow and `Esc`
+with any modifier: Settings refuses them only to the actions that would see them after the
+grid. Back / Forward, the page keys, the views, Columns, Reload and the row actions (row
+details, copy, duplicate, delete) read them first and may use them, as Back (`Alt+←`) and
+Previous page (`Ctrl+←`) do by default.
 
 The defaults, on Linux and Windows. On macOS `Ctrl` is `⌘` and `Alt` is `⌥`, except
 `Ctrl+Tab`, `Ctrl+Shift+Tab` and `Ctrl+Space`, which stay `Ctrl`; the other macOS
