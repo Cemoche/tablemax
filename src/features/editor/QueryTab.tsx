@@ -500,6 +500,7 @@ export function QueryTab({ workspace, tab }: Props) {
           <div className="min-h-0 flex-1 basis-1/2 border-t border-border">
             <ResultsPanel
               run={run}
+              dialect={dialect}
               onShownRow={setShownRow}
               onToggleDetails={toggleDetails}
               focusRequest={gridFocus}
