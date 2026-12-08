@@ -222,7 +222,8 @@ test("checkbox_accent: native checkboxes and radios take --accent-control, never
 type Scope = Record<string, string[]>;
 
 function constants(text: string): Scope {
-  const out: Scope = {};
+  // No prototype: an imported name like `valueOf` or `toString` is not a constant of every file.
+  const out: Scope = Object.create(null);
   const add = (name: string, value: string) => (out[name] ??= []).push(value);
   // A constant, or a function of a few arguments returning one (`const tab = (on) => \`…\``).
   const value = /(?:^|\n)\s*(?:export )?const (\w+)\s*=\s*(?:\([^()]*\)\s*=>\s*)?("(?:[^"\\\n]|\\.)*"|`(?:[^`\\]|\\.)*`)/g;
