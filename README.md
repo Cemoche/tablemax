@@ -401,6 +401,8 @@ Fedora/RHEL hosts work as is.
 
 `scripts/test-dbs.sh up|down|env` manages PostgreSQL 16 (port 54321), MySQL 8.4 (33061),
 MariaDB 11.4 (33062), MongoDB 7.0 (27117; users `root` and `reader`, read only on
+`tablemax_test`), ClickHouse 25.8 (HTTP on 18123, HTTPS on 18443 with the test
+certificate; users `tablemax` and `reader`, `readonly = 1` with `SELECT` on
 `tablemax_test`) and a test sshd (2222, user `tunnel`) via `docker-compose.test.yml`
 (project `tablemax-test`). `up` first runs `scripts/test-secrets.sh`, which generates the
 throwaway TLS certificates and SSH keys into `.test-secrets/` (gitignored; existing keys
@@ -414,13 +416,14 @@ registers demo connections.
 
 Each checkout has its own `.test-secrets/`. To run the tests of two worktrees at the same
 time, give the second one its own compose project and host ports (the defaults are
-`tablemax-test`, 54321, 33061, 33062, 2222 and 27117), and keep them set for every
-command:
+`tablemax-test`, 54321, 33061, 33062, 2222 and 27117, then 18123 and 18443 for
+ClickHouse), and keep them set for every command:
 
 ```bash
 export TABLEMAX_TEST_PROJECT=tablemax-test-b TABLEMAX_TEST_PG_PORT=55321 \
   TABLEMAX_TEST_MYSQL_PORT=34061 TABLEMAX_TEST_MARIADB_PORT=34062 TABLEMAX_TEST_SSH_PORT=3222 \
-  TABLEMAX_TEST_MONGO_PORT=27217
+  TABLEMAX_TEST_MONGO_PORT=27217 \
+  TABLEMAX_TEST_CLICKHOUSE_PORT=19123 TABLEMAX_TEST_CLICKHOUSE_TLS_PORT=19443
 pnpm test:rust               # `env` then exports URLs with these ports
 scripts/test-dbs.sh down     # stops this project only
 ```

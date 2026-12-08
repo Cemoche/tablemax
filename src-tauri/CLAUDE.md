@@ -92,7 +92,10 @@ A new command = function in `commands.rs` + entry in `tauri::generate_handler!` 
 - Integration tests run against real servers and read `TABLEMAX_TEST_*`
   (`TABLEMAX_TEST_PG_URLS`, `TABLEMAX_TEST_MYSQL_URLS`, `TABLEMAX_TEST_MONGO_URLS`,
   `TABLEMAX_TEST_MONGO_READER_URL`, `TABLEMAX_TEST_TLS_DIR`, `TABLEMAX_TEST_SSH`,
-  `TABLEMAX_TEST_SSH_DIR`), printed by `scripts/test-dbs.sh env`.
+  `TABLEMAX_TEST_SSH_DIR`; ClickHouse: `TABLEMAX_TEST_CLICKHOUSE_URLS` (HTTP),
+  `TABLEMAX_TEST_CLICKHOUSE_READER_URL` (user with `readonly = 1`),
+  `TABLEMAX_TEST_CLICKHOUSE_TLS_PORT` (HTTPS port of the same host)), printed by
+  `scripts/test-dbs.sh env`.
   They panic with a hint when the variables are missing. Each test loops over every URL
   (the version matrix).
 - Run everything: `pnpm test:rust`. One file, containers already up:
