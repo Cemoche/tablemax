@@ -1281,3 +1281,100 @@ test("a dialog that holds the focus keeps it; the focus request is still cleared
   expect(useWorkspaces.getState().focusTabId).toBeNull();
   dialog.remove();
 });
+
+describe("SQL Server: GO batches, T-SQL statements and the automatic TOP", () => {
+  const sent = (call = 0) => vi.mocked(ipc.sqlExecute).mock.calls[call][1];
+  const ctrlEnter = { key: "Enter", code: "Enter", keyCode: 13, ctrlKey: true };
+
+  test("run_all_sends_batches_on_sql_server", async () => {
+    await setup("DECLARE @x int = 1; SELECT @x;\nGO\nselect 1 drop table t\ngo 2 -- twice\n-- nothing here\nGO", "sqlServer");
+    await runAll();
+    await waitFor(() => expect(ipc.sqlExecute).toHaveBeenCalledTimes(1));
+    // One element per batch, whole: the variable and its SELECT travel together, and the
+    // backend classifies `select 1 drop table t` as the one text it is.
+    expect(sent()).toEqual(["DECLARE @x int = 1; SELECT @x;", "select 1 drop table t", "select 1 drop table t"]);
+  });
+
+  test("run_current_statement_sends_one_statement", async () => {
+    editorMode.real = true;
+    const sql = "DECLARE @x int = 1; SELECT @x;\nGO\nBEGIN TRY\n  SELECT 1;\n  SELECT 2;\nEND TRY\nBEGIN CATCH\n  THROW;\nEND CATCH;\nselect [a;b] from t";
+    await setup(sql, "sqlServer");
+    const view = editorView();
+    // The cursor in `SELECT @x`: that statement alone, cut at its `;`.
+    act(() => view.dispatch({ selection: { anchor: sql.indexOf("SELECT @x") + 3 } }));
+    press(view, ctrlEnter);
+    await waitFor(() => expect(ipc.sqlExecute).toHaveBeenCalledTimes(1));
+    expect(sent(0)).toEqual(["SELECT @x"]);
+    act(() => emit({ event: "batchFinished", data: { cancelled: false } }));
+    // The cursor inside the TRY block: the whole TRY / CATCH statement, `;` included.
+    act(() => view.dispatch({ selection: { anchor: sql.indexOf("SELECT 2") } }));
+    press(view, ctrlEnter);
+    await waitFor(() => expect(ipc.sqlExecute).toHaveBeenCalledTimes(2));
+    expect(sent(1)).toEqual(["BEGIN TRY\n  SELECT 1;\n  SELECT 2;\nEND TRY\nBEGIN CATCH\n  THROW;\nEND CATCH"]);
+    act(() => emit({ event: "batchFinished", data: { cancelled: false } }));
+    // A `;` in a bracketed name ends nothing.
+    act(() => view.dispatch({ selection: { anchor: sql.length } }));
+    press(view, ctrlEnter);
+    await waitFor(() => expect(ipc.sqlExecute).toHaveBeenCalledTimes(3));
+    expect(sent(2)).toEqual(["select [a;b] from t"]);
+  });
+
+  test("Run Selection sends the batches of the selection", async () => {
+    editorMode.real = true;
+    const sql = "select 0;\nDECLARE @x int = 1; SELECT @x;\nGO\nselect 2;\nselect 3";
+    await setup(sql, "sqlServer");
+    const view = editorView();
+    act(() => view.dispatch({ selection: { anchor: sql.indexOf("DECLARE"), head: sql.indexOf("select 3") } }));
+    press(view, ctrlEnter);
+    await waitFor(() => expect(ipc.sqlExecute).toHaveBeenCalledTimes(1));
+    expect(sent()).toEqual(["DECLARE @x int = 1; SELECT @x;", "select 2;"]);
+  });
+
+  test("a GO count over 1000 runs nothing and says why", async () => {
+    await setup("select 1\nGO 1001\nselect 2", "sqlServer");
+    await runAll();
+    expect(screen.getByRole("status")).toHaveTextContent(strings.sqlServer.editor.goCountTooLarge);
+    expect(ipc.sqlExecute).not.toHaveBeenCalled();
+    expect(ipc.sqlSessionOpen).not.toHaveBeenCalled();
+    await userEvent.clear(screen.getByLabelText("SQL editor"));
+    await userEvent.type(screen.getByLabelText("SQL editor"), "select 1");
+    await runAll();
+    await waitFor(() => expect(ipc.sqlExecute).toHaveBeenCalledTimes(1));
+    expect(sent()).toEqual(["select 1"]);
+    expect(screen.getByRole("status")).toBeEmptyDOMElement();
+  });
+
+  test("the automatic TOP goes on a batch that is one SELECT, and the confirmation shows the text that runs", async () => {
+    autoLimitSettings(true, 300);
+    await setup("select a from [dbo].[t]\nGO\nselect a from t delete from t\nGO\nselect distinct a from t;", "sqlServer");
+    expect(limitButton()).toHaveAttribute("data-tooltip", strings.sqlServer.editor.autoTopHint(300));
+    vi.mocked(ipc.sqlExecute).mockRejectedValueOnce({ kind: "confirmationRequired", message: "1" });
+    await runAll();
+    const texts = ["select TOP (300) a from [dbo].[t]", "select a from t delete from t", "select distinct TOP (300) a from t;"];
+    const dialog = await screen.findByRole("dialog");
+    const items = within(dialog).getAllByRole("listitem");
+    expect(items.map((li) => li.textContent)).toEqual(texts.map((t) => expect.stringContaining(t)));
+    expect(items[1]).toHaveAttribute("data-flagged", "true");
+    await userEvent.click(within(dialog).getByRole("button", { name: "Run" }));
+    await waitFor(() => expect(ipc.sqlExecute).toHaveBeenCalledTimes(2));
+    expect(sent(0)).toEqual(texts);
+    expect(sent(1)).toEqual(texts);
+    expect(vi.mocked(ipc.sqlExecute).mock.calls[1][3]).toBe(true);
+    act(() => resolveExec());
+  });
+
+  test("No limit: the batches go as they are written", async () => {
+    autoLimitSettings(false, 300);
+    await setup("select a from t", "sqlServer");
+    await runAll();
+    await waitFor(() => expect(ipc.sqlExecute).toHaveBeenCalledTimes(1));
+    expect(sent()).toEqual(["select a from t"]);
+  });
+
+  test("the other dialects still send statements, and know no GO line", async () => {
+    await setup("DECLARE @x int = 1; SELECT @x;\nGO\nselect 2", "mySql");
+    await runAll();
+    await waitFor(() => expect(ipc.sqlExecute).toHaveBeenCalledTimes(1));
+    expect(sent()).toEqual(["DECLARE @x int = 1", "SELECT @x", "GO\nselect 2"]);
+  });
+});
