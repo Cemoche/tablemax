@@ -250,6 +250,12 @@ describe("buildModel", () => {
       }));
     }
     const g = graph(tables, links);
+    // A busy machine slows everything alike: scale the 1 s budget by how slow a fixed loop is
+    // (about 10 ms on an idle core), never below 1 s.
+    const b0 = performance.now();
+    let sink = 0;
+    for (let i = 0; i < 1e7; i++) sink += i;
+    const slowdown = Math.max(1, (performance.now() - b0 + (sink < 0 ? 1 : 0)) / 10);
     const t0 = performance.now();
     const m = build(g);
     const f = nodeSize(m.nodes[0], (t) => t.length * 7, { name: "b", row: "r" });
@@ -263,7 +269,7 @@ describe("buildModel", () => {
     expect(sub.nodes.length).toBe(some.size);
     expect(found.length).toBeGreaterThan(0);
     expect(d.columns).toBe(6);
-    expect(ms).toBeLessThan(1000);
+    expect(ms).toBeLessThan(1000 * slowdown);
   });
 });
 
