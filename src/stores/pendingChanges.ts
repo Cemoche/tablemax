@@ -368,8 +368,14 @@ export const usePendingChanges = create<PendingState>((set, get) => {
     applied: {},
     editorOpen: {},
 
+    // Closed: no entry (an editor unmounting after its tab was dropped leaves nothing behind).
     setEditorOpen: (tabId, open) =>
-      set((s) => ({ editorOpen: { ...s.editorOpen, [tabId]: open } })),
+      set((s) => {
+        const editorOpen = { ...s.editorOpen };
+        if (open) editorOpen[tabId] = true;
+        else delete editorOpen[tabId];
+        return { editorOpen };
+      }),
 
     setCell: (tabId, object, key, column, value, original, columns) => {
       const id = rowKeyId(key);

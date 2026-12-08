@@ -441,7 +441,7 @@ test("the grid reports when its cell editor is open", async () => {
   act(() => grid!.editing!.onEditorOpen(true));
   expect(pending().editorOpen.t1).toBe(true);
   act(() => grid!.editing!.onEditorOpen(false));
-  expect(pending().editorOpen.t1).toBe(false);
+  expect(pending().editorOpen.t1).toBeUndefined();
 });
 
 test("the pending changes panel opens with the first change", async () => {
