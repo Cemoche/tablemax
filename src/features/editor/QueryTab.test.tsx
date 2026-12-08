@@ -523,6 +523,27 @@ test("the configured value is the one sent and the one the button, menu and hint
   expect(vi.mocked(ipc.sqlExecute).mock.calls[0][1]).toEqual(["select * from t LIMIT 50"]);
 });
 
+test("limit_presets: the menu offers No limit, 100, 500, 1000 and the settings' value, per tab (#156)", async () => {
+  autoLimitSettings(true, 250);
+  await setup("select * from t");
+  await userEvent.click(limitButton());
+  const items = screen.getAllByRole("menuitemradio");
+  expect(items.map((i) => i.textContent)).toEqual([
+    strings.query.noLimit,
+    ...[100, 250, 500, 1000].map((n) => strings.query.limitRows(n)),
+  ]);
+  expect(screen.getByRole("menuitemradio", { name: strings.query.limitRows(250) })).toHaveAttribute("aria-checked", "true");
+  await userEvent.click(screen.getByRole("menuitemradio", { name: strings.query.limitRows(500) }));
+  expectLimit(500);
+  expect(limitButton()).toHaveAttribute("data-tooltip", strings.query.autoLimitHint(500));
+  // The pick holds for this tab, whatever the settings do next.
+  act(() => autoLimitSettings(false));
+  expectLimit(500);
+  await runAll();
+  await waitFor(() => expect(ipc.sqlExecute).toHaveBeenCalled());
+  expect(vi.mocked(ipc.sqlExecute).mock.calls[0][1]).toEqual(["select * from t LIMIT 500"]);
+});
+
 test("default off: no LIMIT", async () => {
   autoLimitSettings(false, 50);
   await setup("select * from t");
