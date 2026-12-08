@@ -210,6 +210,7 @@ test("no New SQL query button for a connection without SQL", async () => {
           documents: true,
           databaseSwitch: false,
           throughput: false,
+          boards: false,
         },
       }),
     ],
