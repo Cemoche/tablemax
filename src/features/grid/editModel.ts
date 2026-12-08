@@ -54,6 +54,46 @@ export interface GridModel {
   rowKeyAt: (row: number) => RowKey | null;
   /** The table and the row accept edits (inserts always do when the table does). */
   rowEditable: (row: number) => boolean;
+  /**
+   * Per column: it holds numbers (its loaded values say so, else its type), so a pending
+   * value there is drawn like one (right-aligned), not as text.
+   */
+  numeric: boolean[];
+  /** The row's number on the page (1 for its first loaded row); null for a new row. */
+  rowNumber: (row: number) => number | null;
+}
+
+const NUMBER_KINDS: ReadonlySet<CellValue["t"]> = new Set(["int", "float", "bigInt", "decimal"]);
+/** Number types (base types, lower case) of PostgreSQL, MySQL / MariaDB and SQLite. */
+const NUMBER_TYPES: ReadonlySet<string> = new Set([
+  "smallint", "integer", "int", "bigint", "tinyint", "mediumint", "int2", "int4", "int8",
+  "smallserial", "serial", "bigserial", "serial2", "serial4", "serial8",
+  "numeric", "decimal", "dec", "real", "double", "double precision", "float", "float4", "float8",
+]);
+
+/** A base type names a number type (`int unsigned`, `DECIMAL(10,2)` and the like included). */
+function isNumberType(baseType: string): boolean {
+  const t = baseType.split("(")[0].trim().toLowerCase().replace(/(\s+(unsigned|signed|zerofill))+$/, "");
+  return NUMBER_TYPES.has(t);
+}
+
+/**
+ * Which columns hold numbers: the loaded values decide (every one that is not NULL is a
+ * number, as the backend read the column), else the column's type (an empty page, NULLs only).
+ */
+function numericColumns(data: ResultSet, info: TableInfo | null): boolean[] {
+  return data.columns.map((c, col) => {
+    let seen = false;
+    for (const r of data.rows) {
+      const v = r[col];
+      if (!v || v.t === "null") continue;
+      if (!NUMBER_KINDS.has(v.t)) return false;
+      seen = true;
+    }
+    if (seen) return true;
+    const column = info?.columns.find((x) => x.name === c.name);
+    return column !== undefined && isNumberType(column.baseType);
+  });
 }
 
 const toCell = (v: EditValue): CellValue | "default" =>
@@ -166,6 +206,11 @@ export function buildGridModel(
       return r?.kind === "row" ? r.key : null;
     },
     rowEditable,
+    numeric: numericColumns(data, info),
+    rowNumber: (row) => {
+      const r = rows[row];
+      return r?.kind === "row" ? r.index + 1 : null;
+    },
   };
 }
 
