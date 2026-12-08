@@ -295,7 +295,7 @@ differences are in the last column.
 | | `Ctrl+Shift+F` | Search the sidebar (in the editor: format) | |
 | | `Ctrl+Shift+H` | Show the query history | |
 | | `Ctrl+R` | Reload the sidebar and the table data | |
-| | `Ctrl+Shift+R` | Connect the disconnected connection shown | |
+| | `Ctrl+Shift+R` | Reconnect the connection shown (connects a disconnected one) | |
 | | `Ctrl+=` (`Ctrl+Shift+=`, `Ctrl+Num +`) / `Ctrl+-` (`Ctrl+Num −`) | Larger / smaller data and editor fonts | |
 | Table tabs | `Ctrl+S` | Commit the pending changes | |
 | | `Ctrl+Shift+Backspace` | Discard the pending changes (asks first) | |
