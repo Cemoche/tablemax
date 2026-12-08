@@ -23,6 +23,8 @@ const FOR_LOCKS = [["UPDATE"], ["SHARE"], ["NO", "KEY", "UPDATE"], ["KEY", "SHAR
  * `LIMIT n` is valid in PostgreSQL, MySQL/MariaDB and SQLite alike.
  */
 export function applyAutoLimit(sql: string, dialect: Dialect, limit: number): string {
+  // T-SQL has no LIMIT: nothing is added on SQL Server.
+  if (dialect === "sqlServer") return sql;
   const tokens = tokenize(sql, dialect);
   if (tokens.some((t) => !t.closed || t.executable)) return sql;
   const code = tokens.filter((t) => !isComment(t));
