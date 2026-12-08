@@ -43,6 +43,17 @@ interface Props {
 const btn =
   "rounded-sm border border-border px-2 py-0.5 text-sm hover:bg-surface-2 outline-none focus-visible:focus-ring disabled:opacity-40 disabled:hover:bg-transparent";
 
+/**
+ * Types without an `=` operator, by base type name: the "= value" quick filter would fail on
+ * them. PostgreSQL `json` (jsonb has one); SQL Server `text`, `ntext`, `image` and `xml`.
+ */
+const NO_EQUALS: Record<Dialect, readonly string[]> = {
+  postgres: ["json"],
+  mySql: [],
+  sqlite: [],
+  sqlServer: ["text", "ntext", "image", "xml"],
+};
+
 /** Only while the workspace is gone (a table tab always lives in one): the strictest look. */
 const NO_WORKSPACE: LiveEnvSource = { connectionId: "", envTag: "prod", safeMode: null };
 
@@ -322,9 +333,8 @@ function TableDataView({
       },
     ];
     const v = cell.value;
-    // PostgreSQL `json` has no = operator (jsonb has): the filter would fail.
     const baseType = e.info?.columns.find((c) => c.name === name)?.baseType.trim().toLowerCase();
-    const noEquals = dialect === "postgres" && baseType === "json";
+    const noEquals = baseType !== undefined && NO_EQUALS[dialect].includes(baseType);
     // "= value" for a whole, loaded value (not NULL, DEFAULT, binary or a truncated preview).
     if (v !== "default" && v.t !== "null" && v.t !== "bytes" && !isTruncated(v) && !cell.edited && !noEquals) {
       const text = cellContent(v).copyText;
