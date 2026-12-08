@@ -572,6 +572,7 @@ impl Builder {
             .column(col)
             .ok_or_else(|| invalid(format!("unknown column {col}")))?;
         check_values(col, f)?;
+        let ty = column.base_type.as_str();
         let q = quote_ident(self.d, col);
         let v = &f.values;
         use FilterOp::*;
@@ -596,8 +597,7 @@ impl Builder {
                 format!("{q} {op} {}", self.compared(&v[0], column))
             }
             In | NotIn => {
-                let list: Vec<String> =
-                    v.iter().map(|x| self.typed(x, &column.base_type)).collect();
+                let list: Vec<String> = v.iter().map(|x| self.typed(x, ty)).collect();
                 let not = if f.op == NotIn { "NOT " } else { "" };
                 format!("{q} {not}IN ({})", list.join(", "))
             }
