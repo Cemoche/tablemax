@@ -172,6 +172,18 @@ test("the status pill text is readable on every connection tint and in every sta
   }
 });
 
+test("env_tag_dots: the environment dot of a confirmation reads 3:1 on the dialog; the --env-* tokens are gone (#156)", () => {
+  for (const selector of [LIGHT, DARK_MEDIA, DARK_FORCED]) {
+    const v = { ...values(LIGHT), ...values(selector) };
+    for (const tag of ["local", "dev", "staging", "prod"]) {
+      // The dot is the tag's text shade (tagDotClass) on the dialog's --content.
+      expect(contrastRatio(v[`--tag-${tag}-text`], v["--content"]), `${selector} ${tag} dot`).toBeGreaterThanOrEqual(3);
+    }
+  }
+  expect(css).not.toMatch(/--env-/);
+  expect(readFileSync("src/index.css", "utf8")).not.toMatch(/--color-env-|--env-/);
+});
+
 test("connection tile icons and object icons stand out (3:1, non-text) in both themes (#104)", () => {
   for (const selector of [LIGHT, DARK_MEDIA, DARK_FORCED]) {
     const v = values(selector);
