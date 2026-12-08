@@ -172,6 +172,11 @@ const SPECS = {
   "pane.split": { scope: "global", defaultShortcut: "Mod+Shift+D" },
   "pane.focusNext": { scope: "global", defaultShortcut: "F6" },
   "pane.focusPrevious": { scope: "global", defaultShortcut: "Shift+F6" },
+  // The Process List (server admin spec §A.2): ⌘. as TablePlus, Ctrl+. elsewhere. No action,
+  // grid, editor or clipboard key uses it (keymap.test.ts). WorkspaceView binds it only on a
+  // connected workspace whose connection lists its processes; under a modal it does nothing,
+  // so ⌘. never opens it from a dialog a macOS user means to cancel.
+  "processes.open": { scope: "global", defaultShortcut: "Mod+." },
 } as const satisfies Record<keyof typeof strings.keymap, Spec>;
 
 export type KeymapActionId = keyof typeof SPECS;

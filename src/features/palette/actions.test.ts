@@ -49,6 +49,7 @@ const titles = (c: ActionCtx) => visibleActions(c).map((a) => a.title);
 beforeEach(() => {
   vi.resetAllMocks();
   useWorkspaces.setState({ workspaces: [], activeWorkspaceId: null, sidebarVisible: true });
+  useChrome.setState({ processListHost: null });
 });
 
 test("an action whose when() is false is hidden", () => {
@@ -148,6 +149,7 @@ test("the palette actions with a shortcut are the keymap registry's actions of t
     "grid.discard",
     "grid.preview",
     "tab.reload",
+    "processes.open",
     // #267: Split Pane Right and Close Split Pane are the two sides of the one toggle
     // (never listed together), Focus Other Pane is Next pane.
     "pane.split",
@@ -304,6 +306,50 @@ test("Discard, Preview and Reload tab are table tab entries of a connected works
   const off = ids(ctx(tableWs({ status: "disconnected" })));
   for (const id of ["grid.discard", "grid.preview", "tab.reload"]) expect(off).not.toContain(id);
   expect(ids(ctx(tableWs()))).toEqual(expect.arrayContaining(["grid.discard", "grid.preview", "tab.reload"]));
+});
+
+// ---- Process list entry point (process list plan, Task 5) ----
+
+/** A connection that lists its server's processes, and the same one without it. */
+const WITH_PROCESSES: Capabilities = { ...sqlCapabilities("postgres"), processes: true };
+const WITHOUT_PROCESSES: Capabilities = { ...sqlCapabilities("postgres"), processes: false };
+
+test("palette_shows_process_list_only_with_the_capability", () => {
+  const t = strings.palette.action;
+  const ids = (c: ActionCtx) => visibleActions(c).map((a) => a.id);
+  // The workspace's view is on screen and offers its Process List (WorkspaceView sets it).
+  useChrome.setState({ processListHost: "w1", processListRequest: 0 });
+  const on = ctx(ws({ capabilities: WITH_PROCESSES }));
+  expect(titles(on)).toContain(t.processList);
+  const action = visibleActions(on).find((a) => a.title === t.processList);
+  // The keymap action's id: the palette shows its shortcut.
+  expect(action?.id).toBe("processes.open");
+  expect(isKeymapActionId("processes.open")).toBe(true);
+  // It asks the workspace view for its dialog.
+  action?.run(on);
+  expect(useChrome.getState().processListRequest).toBe(1);
+
+  // Without the capability the action is not listed.
+  expect(ids(ctx(ws({ capabilities: WITHOUT_PROCESSES })))).not.toContain("processes.open");
+  expect(ids(ctx(ws({ dialect: "sqlite", capabilities: sqlCapabilities("sqlite") })))).not.toContain("processes.open");
+  expect(ids(ctx(ws({ dialect: null, capabilities: documentCapabilities })))).not.toContain("processes.open");
+  // Nor without a workspace (the connections screen).
+  expect(ids(ctx(null))).not.toContain("processes.open");
+});
+
+test("palette_hides_process_list_while_not_connected, and while the workspace's view is not on screen", () => {
+  const ids = (c: ActionCtx) => visibleActions(c).map((a) => a.id);
+  useChrome.setState({ processListHost: "w1" });
+  expect(ids(ctx(ws({ capabilities: WITH_PROCESSES })))).toContain("processes.open");
+  for (const status of ["disconnected", "connecting"] as const) {
+    expect(ids(ctx(ws({ capabilities: WITH_PROCESSES, status }))), status).not.toContain("processes.open");
+  }
+  // The connection list is shown over the active workspace: no view would answer the request.
+  useChrome.setState({ processListHost: null });
+  expect(ids(ctx(ws({ capabilities: WITH_PROCESSES })))).not.toContain("processes.open");
+  // Another workspace's view is the one on screen.
+  useChrome.setState({ processListHost: "w2" });
+  expect(ids(ctx(ws({ capabilities: WITH_PROCESSES })))).not.toContain("processes.open");
 });
 
 // ---- Split view (#267): the palette's pane entries. ----
