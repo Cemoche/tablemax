@@ -4,6 +4,7 @@ pub fn quote_ident(d: Dialect, ident: &str) -> String {
     match d {
         Dialect::MySql => format!("`{}`", ident.replace('`', "``")),
         Dialect::Postgres | Dialect::Sqlite => format!("\"{}\"", ident.replace('"', "\"\"")),
+        Dialect::SqlServer => format!("[{}]", ident.replace(']', "]]")),
     }
 }
 
@@ -15,6 +16,8 @@ pub fn quote_ident(d: Dialect, ident: &str) -> String {
 /// session's sql_mode (with `NO_BACKSLASH_ESCAPES`) was read on the very connection that runs
 /// the statement: on a stock server, a text quoted with `false` can close the literal early
 /// (`x\'` becomes `'x\''`, then the rest of the text is SQL). When unsure, pass `true`.
+/// SQL Server: `N'…'` with `'` doubled; `\` is an ordinary character in T-SQL, so the flag is
+/// ignored.
 pub fn quote_literal(d: Dialect, text: &str, backslash_escapes: bool) -> String {
     match d {
         Dialect::MySql if backslash_escapes => {
@@ -26,6 +29,7 @@ pub fn quote_literal(d: Dialect, text: &str, backslash_escapes: bool) -> String 
         Dialect::MySql | Dialect::Postgres | Dialect::Sqlite => {
             format!("'{}'", text.replace('\'', "''"))
         }
+        Dialect::SqlServer => format!("N'{}'", text.replace('\'', "''")),
     }
 }
 
@@ -47,6 +51,26 @@ mod tests {
         );
         assert_eq!(quote_ident(Dialect::Sqlite, "order"), r#""order""#);
         assert_eq!(quote_ident(Dialect::MySql, "we`ird"), "`we``ird`");
+    }
+
+    #[test]
+    fn quote_ident_brackets_for_sql_server() {
+        assert_eq!(quote_ident(Dialect::SqlServer, "we]ird"), "[we]]ird]");
+        assert_eq!(quote_ident(Dialect::SqlServer, "a[b\"c`"), "[a[b\"c`]");
+        let obj = ObjectRef {
+            schema: Some("s".into()),
+            name: "t".into(),
+        };
+        assert_eq!(qualified(Dialect::SqlServer, &obj), "[s].[t]");
+        let bare = ObjectRef {
+            schema: None,
+            name: "t]".into(),
+        };
+        assert_eq!(qualified(Dialect::SqlServer, &bare), "[t]]]");
+        assert_eq!(
+            serde_json::to_value(Dialect::SqlServer).unwrap(),
+            serde_json::json!("sqlServer")
+        );
     }
 
     #[test]
@@ -78,6 +102,19 @@ mod tests {
             assert_eq!(quote_literal(Dialect::Sqlite, "it's", escapes), "'it''s'");
             assert_eq!(quote_literal(Dialect::Sqlite, r"a\b", escapes), r"'a\b'");
             assert_eq!(quote_literal(Dialect::Sqlite, "", escapes), "''");
+        }
+        // SQL Server: N'' with `'` doubled; `\` is an ordinary character; the flag is ignored.
+        for escapes in [true, false] {
+            assert_eq!(
+                quote_literal(Dialect::SqlServer, "it's", escapes),
+                "N'it''s'"
+            );
+            assert_eq!(
+                quote_literal(Dialect::SqlServer, r"a\b", escapes),
+                r"N'a\b'"
+            );
+            assert_eq!(quote_literal(Dialect::SqlServer, r"\'", escapes), r"N'\'''");
+            assert_eq!(quote_literal(Dialect::SqlServer, "", escapes), "N''");
         }
     }
 }

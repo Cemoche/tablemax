@@ -293,6 +293,9 @@ export const strings = {
     forward: "Forward",
     split: "Split view",
     splitSoon: "Split view is not available yet",
+    // Split view (#17, #266): the two panes' names (first, second) by direction, and their separator.
+    paneNames: { right: ["Left pane", "Right pane"], down: ["Top pane", "Bottom pane"] },
+    resizePanes: "Resize panes",
     tabMenu: {
       label: "Tab actions",
       newTab: "New tab",
@@ -590,8 +593,9 @@ export const strings = {
       back: "Back",
     },
     discardTitle: "Discard pending changes?",
-    discardConfirm: (n: number) =>
-      `Discard ${n.toLocaleString("en-US")} pending ${n === 1 ? "change" : "changes"}?`,
+    /** `table` names the tab's table (split view: two tables may have pending changes). */
+    discardConfirm: (n: number, table?: string | null) =>
+      `Discard ${n.toLocaleString("en-US")} pending ${n === 1 ? "change" : "changes"}${table ? ` to ${table}` : ""}?`,
     discardConfirmWorkspace: (n: number, tabs: number) =>
       `Discard ${n.toLocaleString("en-US")} pending ${n === 1 ? "change" : "changes"} in ${tabs} ${tabs === 1 ? "tab" : "tabs"}?`,
     discardOk: "Discard",
@@ -1071,6 +1075,17 @@ export const strings = {
     rename: "Rename…",
     delete: "Delete",
   },
+  /** A metrics board's layout grid (features/boards/BoardGrid): keyboard moves and their announcements. */
+  boardLayout: {
+    move: (title: string) => `Move ${title}`,
+    resize: (title: string) => `Resize ${title}`,
+    /** Read after the Move and Resize buttons' names. */
+    moveHint: "Arrow keys move the widget by one cell",
+    resizeHint: "Arrow keys change the widget's size by one cell",
+    /** Announced after each step; columns and rows count from 1. */
+    position: (title: string, column: number, row: number) => `${title}: column ${column}, row ${row}`,
+    size: (title: string, columns: number, rows: number) => `${title}: ${columns} columns by ${rows} rows`,
+  },
   /** The unified toolbar at the top of the window (features/chrome). */
   toolbar: {
     groups: {
@@ -1141,6 +1156,27 @@ export const strings = {
     edit: "Edit",
     reconnect: "Reconnect",
     disconnect: "Disconnect",
+  },
+  /** The SVG charts of metrics board widgets (features/boards/charts). */
+  charts: {
+    /** A bar chart's summary, its accessible name after the widget title. */
+    barSummary: (categories: number, series: number) =>
+      `Bar chart, ${categories.toLocaleString("en-US")} ${categories === 1 ? "category" : "categories"}, ${series} series`,
+    lineSummary: (points: number, series: number) =>
+      `Line chart, ${points.toLocaleString("en-US")} ${points === 1 ? "point" : "points"}, ${series} series`,
+    /** The chart's accessible name: the widget title (when there is one), then the summary. */
+    label: (title: string, summary: string) => (title ? `${title}: ${summary}` : summary),
+    legend: "Legend",
+    /** A missing value (NULL) in the data table. */
+    noValue: "—",
+    /** The end of a category label cut to fit under its bar. */
+    ellipsis: "…",
+    /** Thousands, millions, billions, trillions on a value axis (25K, 1.5M). */
+    compactUnits: ["K", "M", "B", "T"],
+    months: ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"],
+    /** Time axis labels: a day ("Dec 9"), a month ("Jan 2027"). */
+    dayLabel: (month: string, day: number) => `${month} ${day}`,
+    monthLabel: (month: string, year: number) => `${month} ${year}`,
   },
   selectPrompt: "Select a connection or create a new one",
   unknownError: "Something went wrong",
