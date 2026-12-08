@@ -25,7 +25,8 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
 - `settings.rs` — user settings in `<app_data_dir>/settings.json` (versioned, written
   atomically and owner-only, read field by field, values clamped, unsafe editor font
   family reset to "", keymap entries with an unknown action id or an invalid shortcut
-  dropped; ids checked against `src/lib/keymap-actions.json`).
+  dropped; ids checked against `src/lib/keymap-actions.json`; a save keeps unknown keys
+  and keeps an unreadable file aside as `settings.json.invalid`).
 - `private_fs.rs` — owner-only files (0600) and folders (0700) of the data directory on
   Unix, mode given at creation (`O_EXCL`), never written or chmodded through a symlink;
   `secure_data_dir` tightens the data directory and `PRIVATE_FILES` at startup. No-ops

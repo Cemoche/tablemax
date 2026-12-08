@@ -2,7 +2,9 @@
 //! and owner-only (`private_fs`). Out-of-range values are clamped to their bounds; a
 //! field that does not read gives that field's default (a number that does not fit its
 //! type is clamped too), the others are kept; an unreadable file gives defaults and is
-//! never rewritten by `load`. An editor font family outside the safe grammar
+//! never rewritten by `load`. A save keeps the keys this version does not know, and keeps
+//! a file `load` cannot read aside (`settings.json.invalid`) rather than losing it. An
+//! editor font family outside the safe grammar
 //! (`is_valid_font_family`) is reset to "" (the default font) by `clamped`, on load and on
 //! save alike, without touching the other fields. Keymap entries with an unknown action id
 //! or a spec outside the shortcut grammar (`is_valid_shortcut`) are dropped one by one; a
@@ -15,6 +17,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::error::{AppError, AppResult, ErrorKind};
 use crate::private_fs;
@@ -313,10 +316,10 @@ pub fn load(path: &Path) -> Settings {
 /// one bad value never resets the others. A number that does not fit its field's type
 /// (negative, fractional, too large) is read as the nearest `u32` (every numeric bound
 /// fits in one), then clamped like any value; any other field that does not read gives
-/// its default. Not a JSON object: `None`.
+/// its default. Not a JSON object: `None`. A leading byte order mark is skipped.
 fn parse(bytes: &[u8]) -> Option<Settings> {
-    use serde_json::{Map, Value};
-    let value: Value = serde_json::from_slice(bytes).ok()?;
+    use serde_json::Map;
+    let value: Value = serde_json::from_slice(without_bom(bytes)).ok()?;
     if let Ok(settings) = Settings::deserialize(&value) {
         return Some(settings);
     }
@@ -338,6 +341,11 @@ fn parse(bytes: &[u8]) -> Option<Settings> {
         })
         .collect();
     Settings::deserialize(&Value::Object(kept)).ok()
+}
+
+/// `bytes` without the UTF-8 byte order mark some editors put at the start of a file.
+fn without_bom(bytes: &[u8]) -> &[u8] {
+    bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes)
 }
 
 /// Numbers the temp files of `save`, so concurrent saves never share one.
@@ -375,18 +383,48 @@ pub fn remove_stale_temp_files(dir: &Path) -> usize {
         .count()
 }
 
-/// Writes the clamped settings atomically: an owner-only temp file in the same directory
-/// (created new, so never through a link), synced, renamed over the target (which
-/// replaces a link there rather than writing through it), then the directory synced so
-/// the rename survives a crash. A missing directory is created owner-only.
+/// Writes the clamped settings atomically and owner-only (`write_atomically`). The file
+/// there now, when it is a regular file (never read through a link), is not lost (#53):
+/// its keys this version does not know (a newer version's settings) are kept, and a file
+/// `load` cannot read is first kept aside as `settings.json.invalid` (the save fails if it
+/// cannot be). A missing directory is created owner-only.
 pub fn save(path: &Path, settings: &Settings) -> AppResult<()> {
     let io = |e: std::io::Error| AppError::new(ErrorKind::Io, e.to_string());
-    let json = serde_json::to_vec_pretty(&settings.clone().clamped())
-        .map_err(|e| AppError::new(ErrorKind::Io, e.to_string()))?;
+    let json_error = |e: serde_json::Error| AppError::new(ErrorKind::Io, e.to_string());
+    let value = serde_json::to_value(settings.clone().clamped()).map_err(json_error)?;
+    let Value::Object(mut fields) = value else {
+        return Err(AppError::new(ErrorKind::Io, "settings are not a JSON object"));
+    };
     let dir = path
         .parent()
         .ok_or_else(|| AppError::new(ErrorKind::Io, "settings path has no parent directory"))?;
     private_fs::create_private_dir_all(dir).map_err(io)?;
+    // Never read through a link: what it points at stays out of our files.
+    let current = match std::fs::symlink_metadata(path) {
+        Ok(m) if m.is_file() => std::fs::read(path).ok(),
+        _ => None,
+    };
+    if let Some(current) = current {
+        match serde_json::from_slice::<Value>(without_bom(&current)) {
+            Ok(Value::Object(saved)) => {
+                for (key, value) in saved {
+                    fields.entry(key).or_insert(value);
+                }
+            }
+            // An empty file (a crash before any write) holds nothing to keep.
+            _ if current.trim_ascii().is_empty() => {}
+            _ => write_atomically(dir, &path.with_extension("json.invalid"), &current).map_err(io)?,
+        }
+    }
+    let json = serde_json::to_vec_pretty(&fields).map_err(json_error)?;
+    write_atomically(dir, path, &json).map_err(io)
+}
+
+/// Writes `bytes` to `target` atomically: an owner-only temp file in `dir`, the target's
+/// directory (created new, so never through a link), synced, renamed over the target
+/// (which replaces a link there rather than writing through it), then the directory synced
+/// so the rename survives a crash.
+fn write_atomically(dir: &Path, target: &Path, bytes: &[u8]) -> std::io::Result<()> {
     // Same directory as the target so the rename stays on one filesystem.
     let tmp = dir.join(format!(
         "{TMP_PREFIX}{}-{}{TMP_SUFFIX}",
@@ -395,16 +433,16 @@ pub fn save(path: &Path, settings: &Settings) -> AppResult<()> {
     ));
     // Created here, so a failure below removes only this save's own file: whatever was
     // already at that name (`create_new` failing) is left alone.
-    let mut file = private_fs::create_new_private_file(&tmp).map_err(io)?;
+    let mut file = private_fs::create_new_private_file(&tmp)?;
     let result = (|| {
-        file.write_all(&json)?;
+        file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
-        std::fs::rename(&tmp, path)
+        std::fs::rename(&tmp, target)
     })();
     if let Err(e) = result {
         let _ = std::fs::remove_file(&tmp);
-        return Err(io(e));
+        return Err(e);
     }
     private_fs::sync_dir(dir);
     Ok(())
@@ -616,6 +654,92 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "{}");
         assert!(std::fs::symlink_metadata(path(&dir)).unwrap().is_file());
         assert_eq!(mode(&path(&dir)), 0o600);
+    }
+
+    #[test]
+    fn a_byte_order_mark_is_tolerated() {
+        // Left by some editors at the start of a hand-edited file (#53).
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(path(&dir), "\u{feff}{\"theme\":\"dark\",\"pageSize\":100}").unwrap();
+        let s = load(&path(&dir));
+        assert_eq!((s.theme, s.page_size), (Theme::Dark, 100));
+        std::fs::write(path(&dir), "\u{feff}{\"theme\":\"dark\",\"pageSize\":-5}").unwrap();
+        let s = load(&path(&dir));
+        assert_eq!((s.theme, s.page_size), (Theme::Dark, 50));
+    }
+
+    #[test]
+    fn save_keeps_the_keys_this_version_does_not_know() {
+        // A newer version's settings survive a change made in this one (#53).
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            path(&dir),
+            r#"{"theme":"dark","pageSize":"many","futureThing":{"a":[1,2]},"futureFlag":true}"#,
+        )
+        .unwrap();
+        let s = Settings {
+            page_size: 100,
+            ..load(&path(&dir))
+        };
+        save(&path(&dir), &s).unwrap();
+        let raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path(&dir)).unwrap()).unwrap();
+        assert_eq!(raw["futureThing"], serde_json::json!({"a": [1, 2]}));
+        assert_eq!(raw["futureFlag"], true);
+        // Known keys hold the saved values, the bad one included.
+        assert_eq!(raw["pageSize"], 100);
+        assert_eq!(raw["theme"], "dark");
+        assert_eq!(load(&path(&dir)), s);
+    }
+
+    #[test]
+    fn save_keeps_an_unreadable_file_aside_instead_of_losing_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let aside = dir.path().join("settings.json.invalid");
+        // A hand edit that broke the JSON (trailing comma): the app runs on the defaults,
+        // and its first save keeps the broken text next to the new file (#53).
+        let broken = r#"{"theme":"dark","keymap":{"editor.run":"Mod+R"},}"#;
+        std::fs::write(path(&dir), broken).unwrap();
+        assert_eq!(load(&path(&dir)), Settings::default());
+        let s = Settings {
+            page_size: 100,
+            ..Settings::default()
+        };
+        save(&path(&dir), &s).unwrap();
+        assert_eq!(load(&path(&dir)), s);
+        assert_eq!(std::fs::read_to_string(&aside).unwrap(), broken);
+        #[cfg(unix)]
+        assert_eq!(mode(&aside), 0o600);
+        // A later save over the now valid file leaves the kept copy alone.
+        save(&path(&dir), &Settings::default()).unwrap();
+        assert_eq!(std::fs::read_to_string(&aside).unwrap(), broken);
+        // A valid file is never set aside, nor an empty one (nothing to keep).
+        let fresh = tempfile::tempdir().unwrap();
+        save(&path(&fresh), &s).unwrap();
+        save(&path(&fresh), &Settings::default()).unwrap();
+        std::fs::write(path(&fresh), " \n").unwrap();
+        save(&path(&fresh), &s).unwrap();
+        assert_eq!(std::fs::read_dir(fresh.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_reads_nothing_through_a_symlink() {
+        // Whatever a link in its place points at is neither merged nor copied aside.
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("elsewhere");
+        std::fs::write(&target, "not settings, maybe private").unwrap();
+        std::os::unix::fs::symlink(&target, path(&dir)).unwrap();
+        save(&path(&dir), &Settings::default()).unwrap();
+        assert!(!dir.path().join("settings.json.invalid").exists());
+        let json = dir.path().join("elsewhere.json");
+        std::fs::write(&json, r#"{"futureThing":1}"#).unwrap();
+        std::fs::remove_file(path(&dir)).unwrap();
+        std::os::unix::fs::symlink(&json, path(&dir)).unwrap();
+        save(&path(&dir), &Settings::default()).unwrap();
+        let raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path(&dir)).unwrap()).unwrap();
+        assert!(raw.get("futureThing").is_none(), "{raw}");
     }
 
     #[test]
