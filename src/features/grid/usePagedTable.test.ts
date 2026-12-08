@@ -213,6 +213,21 @@ test("errors surface and reload retries", async () => {
   expect(ipc.tableCount).toHaveBeenCalledTimes(2);
 });
 
+test("Retry after a failed load asks for the same page again, even with changes pending", async () => {
+  vi.mocked(ipc.tablePage).mockRejectedValueOnce({ kind: "connectionLost", message: "gone" });
+  act(() => usePendingChanges.getState().addInsert("t1", obj));
+  const { result } = renderHook(() => usePagedTable("w1", obj, "t1", 300));
+  await waitFor(() => expect(result.current.error?.kind).toBe("connectionLost"));
+  // Reload stays refused like paging; Retry replaces no page shown.
+  act(() => result.current.reload());
+  expect(ipc.tablePage).toHaveBeenCalledTimes(1);
+  act(() => result.current.retry());
+  await waitFor(() => expect(result.current.error).toBeNull());
+  expect(result.current.result?.rows).toHaveLength(3);
+  expect(ipc.tablePage).toHaveBeenLastCalledWith("w1", expect.objectContaining({ offset: 0 }));
+  expect(usePendingChanges.getState().count("t1")).toBe(1);
+});
+
 test("estimate count renders with ≈", () => {
   expect(formatRowCount({ t: "estimate", v: 1234567 })).toBe("≈ 1,234,567");
   expect(formatRowCount({ t: "exact", v: 1234567 })).toBe("1,234,567");
