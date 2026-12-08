@@ -39,6 +39,7 @@ use serde::Serialize;
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
+use crate::boards::{self, Board, BoardSaveOutcome, BoardSummary};
 use crate::driver::catalog::{CATALOG_TTL, Catalog, CatalogCache, DbRoutine};
 use crate::driver::dml::{
     ApplyOutcome, RowChange, RowKey, STALE_ROW, build_cell_size, build_cell_value, build_change,
@@ -2441,10 +2442,10 @@ fn history_entry(
     let (elapsed_ms, rows, error) = match result {
         Ok(o) => (
             Some(o.elapsed_ms),
-            o.result
-                .as_ref()
-                .map(|r| r.rows.len() as u64)
-                .or(o.rows_affected),
+            // A command's own count first: rows a PostgreSQL rule returned with it are not
+            // the rows it wrote.
+            o.rows_affected
+                .or_else(|| o.result.as_ref().map(|r| r.rows.len() as u64)),
             None,
         ),
         Err(e) => (None, None, Some(e.message.clone())),
@@ -2574,6 +2575,40 @@ impl SessionManager {
     }
 }
 
+// ---- Metrics boards (storage in boards.rs) ----
+
+impl SessionManager {
+    pub async fn boards_list(&self, connection_id: &str) -> AppResult<Vec<BoardSummary>> {
+        let (st, id) = (self.store.clone(), connection_id.to_string());
+        blocking(move || boards::list(&st, &id)).await
+    }
+
+    pub async fn board_get(&self, board_id: &str) -> AppResult<Board> {
+        let (st, id) = (self.store.clone(), board_id.to_string());
+        blocking(move || boards::get(&st, &id)).await
+    }
+
+    /// Validates `board` in the dialect of its saved connection (unknown → `NotFound`,
+    /// MongoDB → `Invalid`), then saves it (see [`boards::save`]).
+    pub async fn board_save(&self, board: Board) -> AppResult<BoardSaveOutcome> {
+        let st = self.store.clone();
+        blocking(move || {
+            let dialect = st
+                .get(&board.connection_id)?
+                .kind
+                .dialect()
+                .ok_or_else(|| AppError::new(ErrorKind::Invalid, boards::NO_SQL_BOARDS))?;
+            boards::save(&st, board, dialect)
+        })
+        .await
+    }
+
+    pub async fn board_delete(&self, board_id: &str) -> AppResult<()> {
+        let (st, id) = (self.store.clone(), board_id.to_string());
+        blocking(move || boards::delete(&st, &id)).await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -2597,6 +2632,35 @@ mod tests {
     const WAIT: Duration = Duration::from_secs(10);
     const INFINITE_CTE: &str = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c) \
                                 SELECT count(*) FROM c";
+
+    #[test]
+    fn history_counts_a_command_by_its_row_count_even_with_rows() {
+        let set = |n: usize| ResultSet {
+            columns: vec![crate::driver::ColumnMeta {
+                name: "answer".into(),
+                type_name: String::new(),
+            }],
+            rows: vec![vec![CellValue::Int(42)]; n],
+            truncated: false,
+        };
+        let rows = |result: Option<ResultSet>, rows_affected: Option<u64>| {
+            history_entry(
+                "c",
+                "q",
+                &Ok(StatementOutcome {
+                    result,
+                    rows_affected,
+                    elapsed_ms: 1,
+                }),
+            )
+            .rows
+        };
+        // A PostgreSQL INSERT whose DO ALSO SELECT rule sent one row: 3 rows inserted.
+        assert_eq!(rows(Some(set(1)), Some(3)), Some(3));
+        assert_eq!(rows(Some(set(2)), None), Some(2));
+        assert_eq!(rows(None, Some(5)), Some(5));
+        assert_eq!(rows(None, None), None);
+    }
 
     struct Fx {
         _dir: tempfile::TempDir,
@@ -3163,7 +3227,7 @@ mod tests {
                     "foreignKeys": true, "documents": false, "databaseSwitch": false,
                     "throughput": false, "boards": false, "diagrams": true,
                     "structureEditing": driver::structure_editing_ready(DriverKind::Sqlite),
-                    "processes": false}})
+                    "users": false, "processes": false}})
         );
         let rate = Throughput {
             read_per_sec: 1200,
@@ -5677,6 +5741,41 @@ mod tests {
         let mut tunneled = socket.clone();
         tunneled.ssh = Some(ssh(SshAuth::Password));
         assert!(workspace_capabilities(&tunneled).throughput);
+    }
+
+    /// A board needs a saved connection; it is stored, read and deleted by id.
+    #[tokio::test]
+    async fn board_crud_needs_a_saved_connection() {
+        let fx = fixture();
+        let board = |connection_id: &str| boards::Board {
+            id: String::new(),
+            connection_id: connection_id.into(),
+            name: "Board 1".into(),
+            version: boards::BOARD_VERSION,
+            locked: false,
+            widgets: vec![],
+            updated_at: 0,
+        };
+        let e = fx.mgr.board_save(board("nope")).await.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::NotFound, "{}", e.message);
+        assert!(fx.mgr.boards_list("nope").await.unwrap().is_empty());
+
+        let conn = fx
+            .mgr
+            .save_connection(sqlite_cfg(&fx), None, None)
+            .await
+            .unwrap();
+        let BoardSaveOutcome::Saved(saved) = fx.mgr.board_save(board(&conn.id)).await.unwrap()
+        else {
+            panic!("not saved");
+        };
+        assert_eq!(fx.mgr.board_get(&saved.id).await.unwrap(), saved);
+        assert_eq!(fx.mgr.boards_list(&conn.id).await.unwrap().len(), 1);
+        fx.mgr.board_delete(&saved.id).await.unwrap();
+        let e = fx.mgr.board_get(&saved.id).await.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::NotFound, "{}", e.message);
+        // Deleting again is fine.
+        fx.mgr.board_delete(&saved.id).await.unwrap();
     }
 
     // ---- ER diagrams: the schema graph read on a dedicated session ----

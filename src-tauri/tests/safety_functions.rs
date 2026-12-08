@@ -528,6 +528,11 @@ async fn mysql_named_lock_calls_need_confirmation_on_prod() {
             format!("select /*!50000 get_lock('{lock}', 0) */"),
             format!("show databases where get_lock('{lock}', 0) = 1"),
             format!("explain select get_lock('{lock}', 0)"),
+            // A server runs some executable comments and skips others (#51).
+            format!("select get_lock /*!999999 x */ /*! ( */ '{lock}', 0)"),
+            format!("select get_lock /*M! x */ /*! ( */ '{lock}', 0)"),
+            format!("select get_lock /*!999999 x */ /*M! ( */ '{lock}', 0)"),
+            format!("select /*! get_lock */ /*!999999 x */ ('{lock}', 0)"),
             "select release_all_locks()".to_string(),
         ] {
             assert_needs_confirmation(&fx, &sid, &sql).await;
@@ -574,9 +579,19 @@ async fn mysql_words_cut_by_a_single_byte_charset_need_confirmation_on_prod() {
             1,
             "{url}"
         );
-        // Confirmed, the server does read it as `… AS aÃ INTO @issue374v`.
-        confirmed(&fx, &sid, write).await;
-        assert_eq!(int(&read(&fx, &sid, "select @issue374v").await), 1, "{url}");
+        // Confirmed, it still does not run: under a client character set other than UTF-8
+        // the driver refuses a statement that is not ASCII (#51). The server would read
+        // this one as `… AS aÃ INTO @issue374v`.
+        let ran = run(&fx, &sid, &[write], true).await.unwrap();
+        assert!(
+            matches!(&ran[..], [Err(m)] if m.contains("only ASCII statements")),
+            "{url}: {ran:?}"
+        );
+        assert_eq!(
+            int(&read(&fx, &sid, "select @issue374v is null").await),
+            1,
+            "{url}"
+        );
     }
 }
 

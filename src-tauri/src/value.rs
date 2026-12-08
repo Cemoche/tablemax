@@ -92,6 +92,15 @@ pub fn json_cell(s: String, full: bool) -> CellValue {
     }
 }
 
+/// Decimal cell (exact digits): whole when `full`, else capped like text (PostgreSQL's
+/// `numeric` holds up to 131,072 digits before the point).
+pub fn decimal_cell(s: String, full: bool) -> CellValue {
+    match text_cell(s, full) {
+        CellValue::Text(s) => CellValue::Decimal(s),
+        long => long,
+    }
+}
+
 /// Bytes from lowercase or uppercase hex digits (`None` for an odd length or a non-hex
 /// digit).
 pub fn decode_hex(h: &str) -> Option<Vec<u8>> {
@@ -109,6 +118,21 @@ pub fn bytes_value(b: &[u8]) -> CellValue {
     let mut hex_preview = String::with_capacity(BYTES_PREVIEW * 2);
     for byte in b.iter().take(BYTES_PREVIEW) {
         let _ = write!(hex_preview, "{byte:02x}");
+    }
+    CellValue::Bytes {
+        len: b.len() as u64,
+        hex_preview,
+    }
+}
+
+/// Bytes cell with every byte: `hex_preview` holds all `len * 2` digits, the whole value a
+/// file export needs ([`bytes_value`] keeps `BYTES_PREVIEW` bytes).
+pub fn bytes_whole(b: &[u8]) -> CellValue {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut hex_preview = String::with_capacity(b.len() * 2);
+    for &byte in b {
+        hex_preview.push(char::from(DIGITS[usize::from(byte >> 4)]));
+        hex_preview.push(char::from(DIGITS[usize::from(byte & 0x0f)]));
     }
     CellValue::Bytes {
         len: b.len() as u64,
@@ -148,6 +172,40 @@ mod tests {
             }
         );
         assert_eq!(float_value(f64::NAN), CellValue::Text("NaN".into()));
+    }
+    #[test]
+    fn bytes_whole_keeps_every_byte() {
+        let b: Vec<u8> = (0..1000).map(|i| (i % 256) as u8).collect();
+        let CellValue::Bytes { len, hex_preview } = bytes_whole(&b) else {
+            panic!("not bytes");
+        };
+        assert_eq!(len, 1000);
+        assert_eq!(hex_preview.len(), 2000);
+        assert_eq!(decode_hex(&hex_preview), Some(b.clone()));
+        // The preview is the start of the whole value: same digits, same case.
+        let CellValue::Bytes {
+            hex_preview: preview,
+            ..
+        } = bytes_value(&b)
+        else {
+            panic!("not bytes");
+        };
+        assert_eq!(preview.len(), BYTES_PREVIEW * 2);
+        assert!(hex_preview.starts_with(&preview));
+        assert_eq!(
+            bytes_whole(&[0xde, 0xad, 0xbe, 0xef, 0x00, 0x0a]),
+            CellValue::Bytes {
+                len: 6,
+                hex_preview: "deadbeef000a".into()
+            }
+        );
+        assert_eq!(
+            bytes_whole(&[]),
+            CellValue::Bytes {
+                len: 0,
+                hex_preview: String::new()
+            }
+        );
     }
     #[test]
     fn int_value_keeps_js_safe_range_as_int() {
