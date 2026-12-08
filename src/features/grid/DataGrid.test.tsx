@@ -9,9 +9,11 @@ import type {
 import { CompactSelection, InnerGridCellKind, type MarkerCell, markerCellRenderer } from "@glideapps/glide-data-grid";
 import { act, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { type ReactNode, useState } from "react";
 import { afterAll, beforeAll, beforeEach, expect, test, vi } from "vitest";
-import { KEYMAP_ACTIONS, actionsAlsoIn } from "../../lib/keymap";
+import { GRID_KEYS, KEYMAP_ACTIONS, actionsAlsoIn, gridKeyFor, isValidShortcut } from "../../lib/keymap";
 import { strings } from "../../lib/strings";
 import type { ResultSet } from "../../lib/types";
 import { useGridViews } from "../../stores/gridViews";
@@ -507,6 +509,69 @@ test("results_grid_actions_parity (#141): the actions the SQL results grid takes
     return vi.mocked(press9.stopPropagation).mock.calls.length > 0 || JSON.stringify(editor!.keybindings) !== glideKeys;
   }).map((a) => a.id);
   expect(taken).toEqual(actionsAlsoIn("queryTab"));
+});
+
+/** A Glide hotkey ("primary+shift+ArrowUp", "primary+a", "alt+_13") in the shortcut grammar. */
+const fromGlide = (hotkey: string) => {
+  const parts = hotkey.split("+");
+  const key = parts.pop() as string;
+  const name = key.startsWith("_") ? String.fromCharCode(Number(key.slice(1))) : key === " " ? "Space" : key;
+  const mods = parts.map((m) => (m === "primary" ? "Mod" : m.charAt(0).toUpperCase() + m.slice(1)));
+  return [...mods, name.length === 1 ? name.toUpperCase() : name].join("+");
+};
+
+test("grid_keys_parity (#149): GRID_KEYS are the combinations of Glide's own keybindings the grammar can name", async () => {
+  render(<Selecting ed={editing()} />);
+  // Glide 6.0.3's defaults with DataGrid's keybindings, as Glide realizes them (not exported
+  // by the package: its module is loaded by path).
+  const path = resolve("node_modules/@glideapps/glide-data-grid/dist/esm/data-editor/data-editor-keybindings.js");
+  const glide = await import(/* @vite-ignore */ pathToFileURL(path).href);
+  const realized: Record<string, unknown> = glide.realizeKeybinds({ ...glide.keybindingDefaults, ...editor!.keybindings });
+  // activateCell is grid.setValue's own binding (an action, checked by conflictFor); copy,
+  // cut and paste are clipboard events, not keys.
+  const hotkeys = Object.entries(realized)
+    .filter(([name, v]) => name !== "activateCell" && typeof v === "string")
+    .flatMap(([, v]) => (v as string).split("|"))
+    .filter((h) => h !== "");
+  expect(hotkeys.length).toBeGreaterThan(30);
+  const anyModifier = hotkeys.filter((h) => h.startsWith("any+")).map((h) => h.slice(4));
+  const named = hotkeys
+    .filter((h) => !h.startsWith("any+"))
+    .map(fromGlide)
+    .filter(isValidShortcut);
+  expect([...new Set(named)].sort()).toEqual([...GRID_KEYS].sort());
+  // Escape with any modifier (Glide's any+Escape clears the selection).
+  expect([...new Set(anyModifier)]).toEqual(["Escape"]);
+  for (const spec of ["Ctrl+Escape", "Alt+Shift+Escape", "Meta+Escape"]) expect(gridKeyFor("query.save", spec, false)).toBe(true);
+});
+
+test("grid_keys_before_glide (#149): the grid actions DataGrid's keydown takes ahead of Glide may use its keys", () => {
+  const onRowsAction = vi.fn();
+  render(
+    <Selecting
+      ed={editing()}
+      onRowsAction={onRowsAction}
+      onCopyCells={vi.fn()}
+      onPageKey={vi.fn()}
+      onToggleDetails={vi.fn()}
+    />,
+  );
+  act(() => editor!.onCellClicked!([-1, 0], click()));
+  // Each action in turn on Ctrl+A (Glide's select all): taken (cancelled for Glide) or not.
+  const taken = KEYMAP_ACTIONS.filter((a) => {
+    act(() => useSettings.setState({ settings: { ...DEFAULT_SETTINGS, keymap: { [a.id]: "Mod+A" } } }));
+    return vi.mocked(press("a", "KeyA", { ctrlKey: true }).cancel).mock.calls.length > 0;
+  }).map((a) => a.id);
+  expect(taken).toEqual([
+    "grid.rowDetails",
+    "grid.copyCells",
+    "grid.duplicateRows",
+    "grid.deleteRows",
+    "grid.previousPage",
+    "grid.nextPage",
+  ]);
+  for (const id of taken) expect(gridKeyFor(id, "Mod+A", false), id).toBe(false);
+  expect(onRowsAction).toHaveBeenCalledTimes(2);
 });
 
 test("grid keys act on the selected rows: Delete / Ctrl+Backspace delete, Ctrl+D duplicates, Ctrl+Shift+C copies", () => {
