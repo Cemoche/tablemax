@@ -2,6 +2,7 @@
 //! names are the frontend contract (Tauri exposes snake_case params as camelCase).
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use serde::Deserialize;
 use tauri::ipc::Channel;
@@ -479,12 +480,33 @@ pub fn window_set_zoom(window: tauri::WebviewWindow, scale: f64) -> AppResult<()
         .map_err(|e| AppError::new(ErrorKind::Io, e.to_string()))
 }
 
-/// The frontend flushed its session: really close the window (see `close_gate`).
+/// The frontend flushed its session: really close the window (see `close_gate`). Does
+/// nothing when no close is pending (a stray call never lets later closes through unasked).
 #[tauri::command]
-pub fn window_close_confirmed(window: tauri::Window, gate: State<'_, crate::close_gate::CloseGate>) {
-    if gate.confirm() {
-        let _ = window.close();
+pub fn window_close_confirmed(window: tauri::Window) {
+    crate::close_gate::confirm_close(&window);
+}
+
+/// The frontend asks the user before the pending close (pending grid changes): the 2 s
+/// fallback no longer closes the window, which is brought back and focused (closed from the
+/// taskbar while minimized, the question would otherwise show where nobody sees it). False
+/// when no close is pending (or it already went through).
+#[tauri::command]
+pub fn window_close_hold(window: tauri::Window, gate: State<'_, crate::close_gate::CloseGate>) -> bool {
+    let held = gate.hold();
+    if held {
+        // Best effort: the question shows either way.
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
     }
+    held
+}
+
+/// The user kept the window open: the pending close is dropped, the next one asks again.
+#[tauri::command]
+pub fn window_close_cancelled(gate: State<'_, crate::close_gate::CloseGate>) {
+    gate.cancel();
 }
 
 // ---- Frameless window (toolbar title bar) ----
@@ -870,7 +892,7 @@ pub async fn catalog_get(
     workspace_id: String,
     schema: Option<String>,
     refresh: bool,
-) -> AppResult<Catalog> {
+) -> AppResult<Arc<Catalog>> {
     state
         .catalog(&workspace_id, schema.as_deref(), refresh)
         .await

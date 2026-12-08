@@ -887,6 +887,22 @@ conflit avec un raccourci courant du bureau GNOME (Ctrl+Alt+flèches) est évit�
 > Reload) ; `grid.setValue` passe par l'`activateCell` de Glide et reste soumis à la règle.
 > `DataGrid.test.tsx` compare `GRID_KEYS` aux raccourcis de Glide 6.0.3 et la liste du keydown.
 
+> Amendement 2026-12-08 (#41) : les touches propres à CodeMirror dans l'éditeur SQL
+> (`EDITOR_KEYS`, par plateforme : Ctrl+F chercher, Ctrl+Z / Ctrl+Y annuler / rétablir,
+> Ctrl+D occurrence suivante, Alt / Ctrl + flèches, F3, F8…) sont refusées par Settings
+> (enregistreur) et signalées (raccourci enregistré, jamais réécrit, « the SQL editor ») pour
+> les actions qui agissent dans l'éditeur : celles de l'éditeur (son keymap passe avant celui
+> de CodeMirror) et les actions `global` / `queryTab` (leur écouteur de fenêtre agit aussi),
+> sauf Back / Forward qui ignorent les touches tapées dans un champ (`SKIP_IN_EDITOR_ACTIONS`).
+> Les touches que l'éditeur cède déjà à l'application (Ctrl+Enter, Ctrl+I, Ctrl+/, Ctrl+[ / ],
+> Ctrl+Shift+K, Ctrl+Espace) restent libres ; l'éditeur abandonne aussi les touches de
+> repli de CodeMirror (pas de gouttière de repli, et Ctrl+Shift+[ / ] sont les touches des
+> workspaces hors macOS). Ctrl+C / Ctrl+X / Ctrl+V (copier, couper, coller : la grille, l'éditeur
+> et tous les champs) sont refusées à toutes les actions (« copy, cut and paste »).
+> `SqlEditor.keys.test.tsx` compare `EDITOR_KEYS` au keymap réel de l'éditeur. Les actions de
+> l'onglet de table sans `skipInEditable` (détail de ligne, Preview, Commit) peuvent encore
+> prendre une touche d'édition à un champ de cet onglet : hors de cette règle.
+
 ## 6. Laissé au constructeur
 - Le jeu d'icônes libre (style traits fins, licence compatible GPL, livré dans le bundle) et le
   dessin de nos icônes d'objets.

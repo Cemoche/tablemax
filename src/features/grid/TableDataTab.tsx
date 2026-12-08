@@ -8,10 +8,12 @@ import { useChrome, useOnRequest } from "../../stores/chrome";
 import { useGridViews } from "../../stores/gridViews";
 import { usePendingChanges } from "../../stores/pendingChanges";
 import { useSettings } from "../../stores/settings";
-import { useWorkspaces } from "../../stores/workspaces";
+import { capabilitiesOf, useWorkspaces } from "../../stores/workspaces";
 import { ConfirmRunDialog } from "../safety/ConfirmRunDialog";
+import { addColumn, addIndex, columnNamesAfter } from "../structure/draft";
 import { IndexView } from "../structure/IndexView";
 import { StructureTab } from "../structure/StructureTab";
+import { usePaneFocused } from "../workspace/paneContext";
 import { type LiveEnvSource, useLiveEnv } from "../workspace/useLiveEnv";
 import { Breadcrumb } from "./Breadcrumb";
 import { cellContent } from "./cellContent";
@@ -185,6 +187,8 @@ function TableDataView({
   toggleRef: RefObject<HTMLDivElement | null>;
 }) {
   const active = view === "data";
+  // Split view: the window's one row details panel shows in the focused pane only.
+  const paneFocused = usePaneFocused();
   const pageSizeSetting = useSettings((s) => s.settings.pageSize);
   const t = usePagedTable(workspaceId, object, tabId, pageSizeSetting);
   // The toolbar's Reload (and Mod+R) reload this tab's page like its own Reload button.
@@ -213,6 +217,16 @@ function TableDataView({
   const [quickLook, setQuickLook] = useState<{ row: number; col: number } | null>(null);
   /** Bumped to put the focus back in the grid (Escape in the row details). */
   const [gridFocus, setGridFocus] = useState(0);
+  // Back to the rows from another view (Alt+1): a focus left in the view just hidden, or
+  // lost to the page, goes to the grid. A click on the Data tab keeps it on the tab.
+  const wasActive = useRef(active);
+  useEffect(() => {
+    const back = active && !wasActive.current;
+    wasActive.current = active;
+    if (!back) return;
+    const at = document.activeElement;
+    if (!at || at === document.body || at.closest("[hidden]")) setGridFocus((n) => n + 1);
+  }, [active]);
   /** Rows selected in the grid: the bottom bar's centre says "1 of 415 rows selected". */
   const [selectedRows, setSelectedRows] = useState(0);
   const [filterStart, setFilterStart] = useState<{ column: string; seq: number } | null>(null);
@@ -391,6 +405,40 @@ function TableDataView({
     },
     { enabled: active && e.editable, skipInEditable: true },
   );
+  // + Column (Structure view) and + Index (Index view): a table of a connection that can
+  // alter tables (spec §3). Both go through the store's structure draft; Ctrl+I is theirs
+  // while their view is shown.
+  const structureEditing = useWorkspaces((st) => {
+    const w = st.workspaces.find((x) => x.id === workspaceId);
+    return w ? capabilitiesOf(w).structureEditing : false;
+  });
+  const addStructureRef = useRef<HTMLButtonElement>(null);
+  const tableInfo = e.info?.kind === "table" ? e.info : null;
+  const addText = view === "structure" ? strings.structureEdit.columns : strings.structureEdit.indexes;
+  const addStructure = () =>
+    usePendingChanges
+      .getState()
+      .editStructure(tabId, object, [], (d) =>
+        view === "structure" && tableInfo ? addColumn(d, dialect, columnNamesAfter(tableInfo, d)).draft : addIndex(d).draft,
+      );
+  const structureAdd =
+    structureEditing && tableInfo && !active
+      ? {
+          label: addText.add,
+          // Off while row changes are pending: the tooltip says why.
+          hint: e.rowCount > 0 ? strings.structureEdit.store.rowChangesFirst : addText.addHint,
+          onClick: addStructure,
+          disabled: e.locked || e.rowCount > 0,
+          ref: addStructureRef,
+        }
+      : undefined;
+  useAction(
+    "grid.addRow",
+    () => {
+      if (!e.locked) addStructure();
+    },
+    { enabled: structureAdd !== undefined, skipInEditable: true },
+  );
   const menuItems = target
     ? joinMenuGroups(
         target.col === null
@@ -435,6 +483,7 @@ function TableDataView({
                 }
                 focusSeq={filterFocus}
                 start={filterStart}
+                blocked={e.rowCount > 0 ? strings.grid.commitOrDiscardFirst : null}
               />
             </div>
           )}
@@ -447,7 +496,7 @@ function TableDataView({
                   <p className="text-muted">{strings.grid.reopenHint}</p>
                 )}
               </div>
-              <button type="button" className={btn} onClick={t.reload}>
+              <button type="button" className={btn} onClick={t.retry}>
                 {strings.grid.retry}
               </button>
             </div>
@@ -508,7 +557,7 @@ function TableDataView({
               {e.editable && <PendingChangesPanel workspaceId={workspaceId} tabId={tabId} object={object} />}
             </div>
             {/* Shown as soon as the switch is on: empty while the page loads or failed to. */}
-            {detail.open && (
+            {detail.open && paneFocused && (
               <RowDetailPanel
                 workspaceId={workspaceId}
                 object={object}
@@ -554,6 +603,7 @@ function TableDataView({
         onView={onView}
         tabsRef={toggleRef}
         panelIds={panelIds}
+        add={structureAdd}
         data={
           active
             ? {

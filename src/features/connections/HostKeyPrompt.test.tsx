@@ -3,6 +3,7 @@ import { fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { strings } from "../../lib/strings";
 import { HostKeyPrompt } from "./HostKeyPrompt";
+import { expectModalFocus } from "../../test/modalFocus";
 
 const FP = "SHA256:abcDEF0123456789abcDEF0123456789abcDEF01234";
 
@@ -29,4 +30,27 @@ test("Escape and Cancel call onCancel", async () => {
   expect(onCancel).toHaveBeenCalledTimes(1);
   await userEvent.setup().click(screen.getByRole("button", { name: "Cancel" }));
   expect(onCancel).toHaveBeenCalledTimes(2);
+});
+
+test("focus: Tab and Shift+Tab stay inside, even from the body, and closing gives the focus back to the opener (#42)", async () => {
+  await expectModalFocus(
+    <HostKeyPrompt host="h" fingerprint={FP} onTrust={vi.fn()} onCancel={vi.fn()} />,
+  );
+});
+
+test("Enter never trusts the key: Cancel has the focus, also when Tab or Shift+Tab comes back from the body (#42)", async () => {
+  const user = userEvent.setup();
+  const onTrust = vi.fn();
+  const onCancel = vi.fn();
+  render(<HostKeyPrompt host="h" fingerprint={FP} onTrust={onTrust} onCancel={onCancel} />);
+  const cancel = screen.getByRole("button", { name: strings.ssh.cancel });
+  expect(cancel).toHaveFocus();
+  for (const back of [false, true]) {
+    (document.activeElement as HTMLElement).blur();
+    await user.tab({ shift: back });
+    expect(cancel).toHaveFocus();
+  }
+  await user.keyboard("{Enter}");
+  expect(onCancel).toHaveBeenCalledOnce();
+  expect(onTrust).not.toHaveBeenCalled();
 });

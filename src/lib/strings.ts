@@ -143,6 +143,7 @@ export const strings = {
     mariaDb: "MariaDB",
     sqlite: "SQLite",
     mongoDb: "MongoDB",
+    redis: "Redis",
   },
   passwordMode: {
     keyring: "Keyring",
@@ -293,6 +294,9 @@ export const strings = {
     forward: "Forward",
     split: "Split view",
     splitSoon: "Split view is not available yet",
+    // Split view (#17, #266): the two panes' names (first, second) by direction, and their separator.
+    paneNames: { right: ["Left pane", "Right pane"], down: ["Top pane", "Bottom pane"] },
+    resizePanes: "Resize panes",
     tabMenu: {
       label: "Tab actions",
       newTab: "New tab",
@@ -492,6 +496,8 @@ export const strings = {
     editorLabel: "Cell value",
     editorLoading: "loading…",
     editorLoadFailed: (message: string) => `Could not load the full value: ${message}`,
+    /** A Duplicate whose long values were still loading when a commit started. */
+    duplicateNotAdded: "The duplicate was not added: a commit started while its values were loading.",
     menuLabel: "Row actions",
     /** The cell menu of a query result (read-only). */
     resultMenuLabel: "Result actions",
@@ -588,8 +594,9 @@ export const strings = {
       back: "Back",
     },
     discardTitle: "Discard pending changes?",
-    discardConfirm: (n: number) =>
-      `Discard ${n.toLocaleString("en-US")} pending ${n === 1 ? "change" : "changes"}?`,
+    /** `table` names the tab's table (split view: two tables may have pending changes). */
+    discardConfirm: (n: number, table?: string | null) =>
+      `Discard ${n.toLocaleString("en-US")} pending ${n === 1 ? "change" : "changes"}${table ? ` to ${table}` : ""}?`,
     discardConfirmWorkspace: (n: number, tabs: number) =>
       `Discard ${n.toLocaleString("en-US")} pending ${n === 1 ? "change" : "changes"} in ${tabs} ${tabs === 1 ? "tab" : "tabs"}?`,
     discardOk: "Discard",
@@ -778,6 +785,32 @@ export const strings = {
     primary: "primary",
     openReferenced: (table: string) => `Open table ${table} in a new tab`,
   },
+  /** Structure editing (plan 2026-12-08): one sub-object per task, each adds keys only to its own. */
+  structureEdit: {
+    // Task 12
+    store: {
+      rowChangesFirst: "Commit or discard the row changes first",
+      structureChangesFirst: "Commit or discard the structure changes first",
+      /** `n`: the failing statement of the commit, 1-based. */
+      statementFailed: (n: number, message: string) => `Statement ${n} failed: ${message}`,
+      partiallyApplied: (n: number) =>
+        `Only part of the commit was applied (${n.toLocaleString("en-US")} ${n === 1 ? "statement" : "statements"}): the other structure changes were discarded`,
+    },
+    // Task 13
+    changes: {
+      label: "Structure changes",
+    },
+    // Task 14
+    columns: {
+      add: "+ Column",
+      addHint: "Add a column",
+    },
+    // Task 15
+    indexes: {
+      add: "+ Index",
+      addHint: "Add an index",
+    },
+  },
   settings: {
     open: "Settings",
     title: "Settings",
@@ -860,6 +893,10 @@ export const strings = {
     shortcutCollision: (label: string) => `Also used by ${label}. Change this shortcut or reset it.`,
     /** Who keeps a grid key (#149), in `shortcutConflict` / `shortcutCollision`. */
     gridKeysOwner: "the data grid",
+    /** Who keeps a key of CodeMirror's own (#41), in `shortcutConflict` / `shortcutCollision`. */
+    editorKeysOwner: "the SQL editor",
+    /** Who keeps Ctrl+C / X / V (#41), in `shortcutConflict` / `shortcutCollision`. */
+    clipboardKeysOwner: "copy, cut and paste",
     about: "About",
     version: "Version",
     versionUnknown: "…",
@@ -943,6 +980,19 @@ export const strings = {
     disconnectedHint: "Select a tab or reconnect to load its data.",
     reconnect: "Reconnect",
     connecting: "Connecting…",
+    // #37: the restored workspace's connection was deleted since.
+    connectionDeleted: "Its connection was deleted: this workspace cannot reconnect.",
+    closeWorkspace: "Close workspace",
+    // #37: quitting with pending grid changes (they are not kept in the session).
+    quitTitle: "Quit with pending changes?",
+    quitMessage: (n: number, tabs: number) =>
+      `${n.toLocaleString("en-US")} pending ${n === 1 ? "change" : "changes"} in ${tabs} ${tabs === 1 ? "tab" : "tabs"} ${n === 1 ? "is" : "are"} not committed. Quitting discards ${n === 1 ? "it" : "them"}.`,
+    quitOk: "Discard and quit",
+    quitCancel: "Cancel",
+    // A commit of some of them is running, or lost its connection: they may be written.
+    quitMessageUnsure: (n: number, tabs: number) =>
+      `${n.toLocaleString("en-US")} pending ${n === 1 ? "change" : "changes"} in ${tabs} ${tabs === 1 ? "tab" : "tabs"}: a commit is still running or its outcome is unknown, so quitting now may leave it applied or rolled back.`,
+    quitOkUnsure: "Quit anyway",
     // Plan 4 review fixes: the restored database could not be selected again.
     databaseFallback: (wanted: string, actual: string | null) =>
       `Database ${wanted} is unavailable: connected to ${actual ?? "the default database"} instead, and its table tabs were closed.`,
@@ -1052,6 +1102,17 @@ export const strings = {
     rename: "Rename…",
     delete: "Delete",
   },
+  /** A metrics board's layout grid (features/boards/BoardGrid): keyboard moves and their announcements. */
+  boardLayout: {
+    move: (title: string) => `Move ${title}`,
+    resize: (title: string) => `Resize ${title}`,
+    /** Read after the Move and Resize buttons' names. */
+    moveHint: "Arrow keys move the widget by one cell",
+    resizeHint: "Arrow keys change the widget's size by one cell",
+    /** Announced after each step; columns and rows count from 1. */
+    position: (title: string, column: number, row: number) => `${title}: column ${column}, row ${row}`,
+    size: (title: string, columns: number, rows: number) => `${title}: ${columns} columns by ${rows} rows`,
+  },
   /** The unified toolbar at the top of the window (features/chrome). */
   toolbar: {
     groups: {
@@ -1122,6 +1183,81 @@ export const strings = {
     edit: "Edit",
     reconnect: "Reconnect",
     disconnect: "Disconnect",
+  },
+  /** The SVG charts of metrics board widgets (features/boards/charts). */
+  charts: {
+    /** A bar chart's summary, its accessible name after the widget title. */
+    barSummary: (categories: number, series: number) =>
+      `Bar chart, ${categories.toLocaleString("en-US")} ${categories === 1 ? "category" : "categories"}, ${series} series`,
+    lineSummary: (points: number, series: number) =>
+      `Line chart, ${points.toLocaleString("en-US")} ${points === 1 ? "point" : "points"}, ${series} series`,
+    /** The chart's accessible name: the widget title (when there is one), then the summary. */
+    label: (title: string, summary: string) => (title ? `${title}: ${summary}` : summary),
+    legend: "Legend",
+    /** A missing value (NULL) in the data table. */
+    noValue: "—",
+    /** The end of a category label cut to fit under its bar. */
+    ellipsis: "…",
+    /** Thousands, millions, billions, trillions on a value axis (25K, 1.5M). */
+    compactUnits: ["K", "M", "B", "T"],
+    months: ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"],
+    /** Time axis labels: a day ("Dec 9"), a month ("Jan 2027"). */
+    dayLabel: (month: string, day: number) => `${month} ${day}`,
+    monthLabel: (month: string, year: number) => `${month} ${year}`,
+  },
+  /** The Process List dialog (server sessions; plan process-list-01). */
+  processes: {
+    title: "Process List",
+    close: "Close",
+    filter: "Filter processes",
+    database: "Database",
+    allDatabases: "All databases",
+    hideIdle: "Hide idle",
+    hideBackground: "Hide background",
+    autoRefresh: "Auto refresh",
+    autoRefreshOff: "Off",
+    autoRefreshEvery: (seconds: number) => `${seconds} s`,
+    refresh: "Refresh",
+    loading: "Reading the process list…",
+    count: (shown: number, total: number) =>
+      `${shown.toLocaleString("en-US")} of ${total.toLocaleString("en-US")} ${total === 1 ? "process" : "processes"}`,
+    updatedAt: (time: string) => `Updated at ${time}`,
+    gridLabel: "Processes",
+    columns: {
+      id: "ID",
+      user: "User",
+      host: "Host",
+      database: "Database",
+      application: "Application",
+      state: "State",
+      wait: "Waiting",
+      seconds: "Time",
+      transactionSeconds: "Transaction",
+      query: "Query",
+    },
+    sortAsc: "▲",
+    sortDesc: "▼",
+    empty: "No process matches the filters.",
+    loadFailed: (message: string) => `Could not read the process list: ${message}`,
+    /** The reason given to `loadFailed` when the workspace is not connected. */
+    disconnected: "the connection is closed",
+    truncated: (read: number) =>
+      `The server has more processes: only the first ${read.toLocaleString("en-US")} were read.`,
+    capped: (shown: number, matching: number) =>
+      `Showing the first ${shown.toLocaleString("en-US")} of ${matching.toLocaleString("en-US")} matching processes. Filter the list to see the others.`,
+    rightsNote:
+      "Only the sessions your account may see are listed: MySQL and MariaDB show other accounts' sessions only with the PROCESS privilege, and PostgreSQL hides other roles' statements without pg_read_all_stats.",
+    statement: "Statement",
+    statementOf: (id: number) => `Statement of process ${id}`,
+    statementHint: "Select a process to read its whole statement.",
+    noStatement: "This process shows no statement.",
+    ellipsis: "…",
+    duration: {
+      seconds: (s: number) => `${s} s`,
+      minutes: (m: number, s: number) => `${m} min ${String(s).padStart(2, "0")} s`,
+      hours: (h: number, m: number) => `${h} h ${String(m).padStart(2, "0")} min`,
+      days: (d: number, h: number) => `${d} d ${h} h`,
+    },
   },
   selectPrompt: "Select a connection or create a new one",
   unknownError: "Something went wrong",
