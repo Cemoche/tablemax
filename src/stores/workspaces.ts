@@ -333,6 +333,8 @@ const switching = new Set<string>();
  * the comment lines, so those tasks merge without conflicts.
  */
 export const STRUCTURE_EDITING: Record<Dialect, boolean> = {
+  // SQL Server (plan 2026-12-08 SQL Server step 1): its structure is read-only.
+  sqlServer: false,
   // Task 8
   postgres: false,
   // Task 9
@@ -340,6 +342,9 @@ export const STRUCTURE_EDITING: Record<Dialect, boolean> = {
   // Task 10
   sqlite: false,
 };
+
+/** Dialects whose connection moves to another database of the server (the others use the schema). */
+const SWITCHES_DATABASE: Record<Dialect, boolean> = { postgres: true, mySql: false, sqlite: false, sqlServer: true };
 
 /** The capabilities of a SQL connection of `dialect` (mirror of `driver::capabilities`). */
 export function sqlCapabilities(dialect: Dialect): Capabilities {
@@ -351,11 +356,13 @@ export function sqlCapabilities(dialect: Dialect): Capabilities {
     ddl: true,
     foreignKeys: true,
     documents: false,
-    databaseSwitch: dialect === "postgres",
+    databaseSwitch: SWITCHES_DATABASE[dialect],
     // A SQLite file has no network traffic.
     throughput: dialect !== "sqlite",
     structureEditing: STRUCTURE_EDITING[dialect],
     boards: false,
+    // Only the backend knows the experimental flag: off until the connection reports it.
+    diagrams: false,
     processes: false,
   };
 }
@@ -373,6 +380,7 @@ export const documentCapabilities: Capabilities = {
   throughput: false,
   structureEditing: false,
   boards: false,
+  diagrams: false,
   processes: false,
 };
 
@@ -389,6 +397,7 @@ export const keyValueCapabilities: Capabilities = {
   throughput: true,
   structureEditing: false,
   boards: false,
+  diagrams: false,
   processes: false,
 };
 
@@ -431,6 +440,8 @@ export function defaultSchema(
       return pick(database) ?? schemas[0] ?? null;
     case "sqlite":
       return pick("main") ?? schemas[0] ?? null;
+    case "sqlServer":
+      return pick("dbo") ?? schemas[0] ?? null;
     default:
       return schemas[0] ?? null;
   }

@@ -13,6 +13,7 @@ import {
   canNavigate,
   canOpenQueryTab,
   capabilitiesOf,
+  defaultSchema,
   documentCapabilities,
   keyValueCapabilities,
   sqlCapabilities,
@@ -827,6 +828,7 @@ test("before its first connect a document workspace has the document capabilitie
     throughput: false,
     structureEditing: false,
     boards: false,
+    diagrams: false,
     processes: false,
   });
 });
@@ -1061,13 +1063,60 @@ test("capability mirrors: throughput for PostgreSQL and MySQL, not SQLite or doc
   expect(capabilitiesOf({ dialect: "sqlite", capabilities: undefined }).throughput).toBe(false);
 });
 
+test("capability mirrors: no diagrams before the connection says so (experimental flag)", () => {
+  // Rust turns `diagrams` on only with TABLEMAX_EXPERIMENTAL=diagrams (`diagrams_on`).
+  expect(sqlCapabilities("postgres").diagrams).toBe(false);
+  expect(sqlCapabilities("sqlite").diagrams).toBe(false);
+  expect(documentCapabilities.diagrams).toBe(false);
+  expect(keyValueCapabilities.diagrams).toBe(false);
+  expect(capabilitiesOf({ dialect: "mySql", capabilities: undefined }).diagrams).toBe(false);
+  expect(capabilitiesOf({ dialect: "mySql", capabilities: { ...PG_CAPS, diagrams: true } }).diagrams).toBe(true);
+});
+
+test("sql_server_capabilities_and_dbo_default", async () => {
+  // Mirror of `driver::capabilities(SqlServer)` (`capabilities_per_kind` in Rust): PostgreSQL's,
+  // with every capability another plan added switched off.
+  expect(sqlCapabilities("sqlServer")).toEqual({
+    ...sqlCapabilities("postgres"),
+    structureEditing: false,
+    boards: false,
+    processes: false,
+  });
+  expect(sqlCapabilities("sqlServer")).toMatchObject({ sqlEditor: true, gridEditing: true, documents: false });
+  expect(sqlCapabilities("sqlServer").databaseSwitch).toBe(true);
+  expect(sqlCapabilities("sqlServer").throughput).toBe(true);
+  expect(STRUCTURE_EDITING.sqlServer).toBe(false);
+  // A restored workspace (no capabilities yet) follows its dialect.
+  expect(capabilitiesOf({ dialect: "sqlServer", capabilities: undefined }).databaseSwitch).toBe(true);
+  // The other dialects did not move.
+  expect(sqlCapabilities("postgres").databaseSwitch).toBe(true);
+  expect(sqlCapabilities("mySql").databaseSwitch).toBe(false);
+  expect(sqlCapabilities("sqlite").databaseSwitch).toBe(false);
+
+  // dbo when the database has it, else the first schema.
+  expect(defaultSchema("sqlServer", ["audit", "dbo", "sales"], "shop")).toBe("dbo");
+  expect(defaultSchema("sqlServer", ["audit", "sales"], "shop")).toBe("audit");
+  expect(defaultSchema("sqlServer", [], null)).toBeNull();
+  // The names of the other engines mean nothing here.
+  expect(defaultSchema("sqlServer", ["main", "public", "shop"], "shop")).toBe("main");
+
+  // Through the store: a workspace opened on SQL Server lands on dbo.
+  useConnections.setState({ items: [cfg({ kind: "sqlServer", port: 1433, database: "shop" })] });
+  vi.mocked(ipc.workspaceOpen).mockResolvedValue(
+    info({ dialect: "sqlServer", database: "shop", capabilities: sqlCapabilities("sqlServer") }),
+  );
+  vi.mocked(ipc.schemasList).mockResolvedValue(["audit", "dbo", "guest"]);
+  await open();
+  expect(ws()).toMatchObject({ dialect: "sqlServer", currentSchema: "dbo", database: "shop" });
+});
+
 test("capability mirrors: structure editing follows STRUCTURE_EDITING, never on documents", () => {
   // Mirror of `driver::structure_editing_ready` (`capabilities_per_kind` in Rust).
   for (const d of ["postgres", "mySql", "sqlite"] as const) {
     expect(sqlCapabilities(d).structureEditing).toBe(STRUCTURE_EDITING[d]);
     expect(capabilitiesOf({ dialect: d, capabilities: undefined }).structureEditing).toBe(STRUCTURE_EDITING[d]);
   }
-  expect(Object.keys(STRUCTURE_EDITING).sort()).toEqual(["mySql", "postgres", "sqlite"]);
+  expect(Object.keys(STRUCTURE_EDITING).sort()).toEqual(["mySql", "postgres", "sqlServer", "sqlite"]);
   expect(documentCapabilities.structureEditing).toBe(false);
 });
 
