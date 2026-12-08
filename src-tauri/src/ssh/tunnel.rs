@@ -297,6 +297,12 @@ impl Forward {
     }
 
     /// A new channel to the target, within [`CONNECT_TIMEOUT`].
+    ///
+    /// The channel is opened by a task of its own, which outlives a caller that stops
+    /// waiting (its future is dropped, or the delay is over): russh only closes a
+    /// channel that became a stream, so an open abandoned half-way would leave the
+    /// channel, and the SSH server's connection to the target, open for the life of the
+    /// tunnel. The task closes what nobody is waiting for any more.
     pub(super) async fn open_stream(&self) -> AppResult<TunnelStream> {
         if self.is_closed() {
             return Err(closed_tunnel());
@@ -310,16 +316,25 @@ impl Forward {
                 ),
             )
         };
-        // The originator is informative only (RFC 4254 §7.2): there is no local socket.
-        let open = self.session.channel_open_direct_tcpip(
+        let (opened, open) = tokio::sync::oneshot::channel();
+        let (session, host, port) = (
+            self.session.clone(),
             self.remote_host.to_string(),
             u32::from(self.remote_port),
-            "127.0.0.1",
-            0,
         );
+        tokio::spawn(async move {
+            // The originator is informative only (RFC 4254 §7.2): there is no local
+            // socket. Not bounded here: the answer ends the wait, or the session's end.
+            let channel = session
+                .channel_open_direct_tcpip(host, port, "127.0.0.1", 0)
+                .await;
+            // A stream closes its channel when dropped, here if the caller is gone.
+            let _ = opened.send(channel.map(russh::Channel::into_stream));
+        });
         match tokio::time::timeout(CONNECT_TIMEOUT, open).await {
-            Ok(Ok(channel)) => Ok(Counted::new(channel.into_stream(), self.traffic.clone())),
-            Ok(Err(e)) => Err(unreachable(&e)),
+            Ok(Ok(Ok(stream))) => Ok(Counted::new(stream, self.traffic.clone())),
+            Ok(Ok(Err(e))) => Err(unreachable(&e)),
+            Ok(Err(_)) => Err(unreachable(&"the SSH session ended")),
             Err(_) => Err(unreachable(&"connection timed out")),
         }
     }
