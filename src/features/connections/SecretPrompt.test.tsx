@@ -2,6 +2,7 @@ import { expect, test, vi } from "vitest";
 import { fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { SecretPrompt } from "./SecretPrompt";
+import { expectModalFocus } from "../../test/modalFocus";
 
 test("each variant has its own title and label, and focuses the field", () => {
   const { rerender } = render(
@@ -30,10 +31,31 @@ test("submits the typed secret and shows the error", async () => {
   expect(onSubmit).toHaveBeenCalledWith("pp");
 });
 
+test("the typed secret is in no attribute of the markup (#372)", async () => {
+  const user = userEvent.setup();
+  const onSubmit = vi.fn();
+  const { container } = render(
+    <SecretPrompt kind="password" connectionName="Prod" onSubmit={onSubmit} onCancel={vi.fn()} />,
+  );
+  const field = screen.getByLabelText("Password");
+  await user.type(field, "hunter2");
+  expect(field).toHaveAttribute("type", "password");
+  expect(field).toHaveAttribute("autocomplete", "off");
+  expect(container.innerHTML).not.toContain("hunter2");
+  await user.keyboard("{Enter}");
+  expect(onSubmit).toHaveBeenCalledWith("hunter2");
+});
+
 test("Escape cancels", () => {
   const onCancel = vi.fn();
   render(<SecretPrompt kind="password" connectionName="Prod" onSubmit={vi.fn()} onCancel={onCancel} />);
   // Taken (default prevented): the connection form behind ignores this press (#118).
   expect(fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" })).toBe(false);
   expect(onCancel).toHaveBeenCalledTimes(1);
+});
+
+test("focus: Tab and Shift+Tab stay inside, even from the body, and closing gives the focus back to the opener (#42)", async () => {
+  await expectModalFocus(
+    <SecretPrompt kind="password" connectionName="Prod" onSubmit={vi.fn()} onCancel={vi.fn()} />,
+  );
 });

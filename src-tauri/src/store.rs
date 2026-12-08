@@ -371,6 +371,9 @@ impl ConnectionStore {
 
     pub fn delete(&self, id: &str) -> AppResult<()> {
         let conn = self.lock()?;
+        // Its workspaces leave the stored session first (their tabs may hold SQL text the
+        // user typed); on failure the connection stays, so the delete can be retried.
+        crate::session_state::forget_connection(&conn, id)?;
         conn.execute("DELETE FROM connections WHERE id = ?1", params![id])
             .map_err(io_err)?;
         // The history of a connection goes with it (it may hold sensitive values).

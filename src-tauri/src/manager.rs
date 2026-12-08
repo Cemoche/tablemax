@@ -2619,7 +2619,8 @@ mod tests {
                 "capabilities": {"keyValue": false, "sqlEditor": true, "gridEditing": true, "routines": true, "ddl": true,
                     "foreignKeys": true, "documents": false, "databaseSwitch": false,
                     "throughput": false, "boards": false,
-                    "structureEditing": driver::structure_editing_ready(DriverKind::Sqlite)}})
+                    "structureEditing": driver::structure_editing_ready(DriverKind::Sqlite),
+                    "processes": false}})
         );
         let rate = Throughput {
             read_per_sec: 1200,

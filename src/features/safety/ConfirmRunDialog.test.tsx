@@ -93,6 +93,26 @@ test("Tab keeps toggling between the two buttons", async () => {
   expect(run).toHaveFocus();
 });
 
+test("after a click on the background (focus on body), Tab and Shift+Tab come back to Cancel, never Run first", async () => {
+  render(
+    <>
+      <button type="button">behind</button>
+      <ConfirmRunDialog connectionName="Shop DB" envTag="prod" statements={stmts} flagged={[1]} onRun={vi.fn()} onCancel={vi.fn()} />
+    </>,
+  );
+  const cancel = screen.getByRole("button", { name: strings.safety.confirmCancel });
+  const run = screen.getByRole("button", { name: strings.safety.confirmRun });
+  await userEvent.click(screen.getByRole("dialog"));
+  (document.activeElement as HTMLElement).blur();
+  await userEvent.tab();
+  expect(cancel).toHaveFocus();
+  (document.activeElement as HTMLElement).blur();
+  await userEvent.tab({ shift: true });
+  expect(cancel).toHaveFocus();
+  await userEvent.tab({ shift: true });
+  expect(run).toHaveFocus();
+});
+
 test("Escape stops cancelling once the dialog is gone", async () => {
   const onCancel = vi.fn();
   const { unmount } = render(

@@ -177,6 +177,22 @@ test("closing active tab activates its right neighbour, else left", async () => 
   expect(ws().activeTabId).toBeNull();
 });
 
+test("with no mru (a restored workspace), closing the active tab falls back to its right neighbour, else its left", async () => {
+  const id = await open();
+  const s = useWorkspaces.getState();
+  for (let i = 0; i < 3; i++) s.openQueryTab(id);
+  const [a, b, c] = ws().tabs.map((t) => t.id);
+  const noMru = (activeTabId: string) =>
+    useWorkspaces.setState((st) => ({ workspaces: st.workspaces.map((w) => ({ ...w, activeTabId, mru: [] })) }));
+  noMru(b);
+  s.closeTab(id, b);
+  expect(ws().activeTabId).toBe(c);
+  noMru(c);
+  s.closeTab(id, c);
+  expect(ws().activeTabId).toBe(a);
+  expect(ws().mru).toEqual([]);
+});
+
 test("closing an inactive tab keeps the active one", async () => {
   const id = await open();
   const s = useWorkspaces.getState();
@@ -811,6 +827,7 @@ test("before its first connect a document workspace has the document capabilitie
     throughput: false,
     structureEditing: false,
     boards: false,
+    processes: false,
   });
 });
 
@@ -824,6 +841,7 @@ test("capabilities_of_uses_kind_before_connect: Redis is key-value, MongoDB stay
   expect([kv.keyValue, kv.throughput]).toEqual([true, true]);
   expect([kv.sqlEditor, kv.gridEditing, kv.routines, kv.ddl, kv.foreignKeys]).toEqual([false, false, false, false, false]);
   expect([kv.documents, kv.databaseSwitch, kv.structureEditing, kv.boards]).toEqual([false, false, false, false]);
+  expect(kv.processes).toBe(false);
   expect(sqlCapabilities("postgres").keyValue).toBe(false);
   expect(documentCapabilities.keyValue).toBe(false);
   // MongoDB, and a workspace without a dialect saved before `kind` existed: documents.
@@ -1059,6 +1077,14 @@ test("capability mirrors: metrics boards stay off on every engine until they shi
     expect(sqlCapabilities(dialect).boards, dialect).toBe(false);
   }
   expect(documentCapabilities.boards).toBe(false);
+});
+
+test("capability mirrors: processes off for every kind until the Process List ships", () => {
+  // Mirror of `driver::capabilities` (`capabilities_per_kind` in Rust).
+  for (const dialect of ["postgres", "mySql", "sqlite"] as const) {
+    expect(sqlCapabilities(dialect).processes).toBe(false);
+  }
+  expect(documentCapabilities.processes).toBe(false);
 });
 
 test("openQueryTab asks for the focus of the new tab (#39)", async () => {
