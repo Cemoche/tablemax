@@ -2,6 +2,7 @@ import type { Completion, CompletionContext, CompletionResult, CompletionSource 
 import { MySQL, PostgreSQL, SQLite, keywordCompletionSource } from "@codemirror/lang-sql";
 import type { Text } from "@codemirror/state";
 import { isReservedWord, quoteIdentIfNeeded } from "../../lib/sqlIdent";
+import { strings } from "../../lib/strings";
 import type { Catalog, CatalogTable, Dialect } from "../../lib/types";
 import { type Token, identName, isComment, isPunct, tokenize, wordOf } from "./sqlLexer";
 
@@ -160,7 +161,7 @@ export function buildCompletionSource(
     return list;
   };
   const tableOption = (t: CatalogTable, label: string, apply: string): Completion =>
-    withApply({ label, type: t.kind === "table" ? "class" : "interface", detail: t.kind, boost: 1 }, apply);
+    withApply({ label, type: t.kind === "table" ? "class" : "interface", detail: strings.sidebar.kinds[t.kind], boost: 1 }, apply);
   let tableList: Completion[] | null = null;
   const tableOptions = (): Completion[] =>
     (tableList ??= [
