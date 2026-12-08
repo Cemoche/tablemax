@@ -3,6 +3,7 @@ import { beforeEach, expect, test, vi } from "vitest";
 import * as ipc from "../../lib/ipc";
 import { strings } from "../../lib/strings";
 import type { GraphTable, SchemaGraph } from "../../lib/types";
+import { useDiagramGraphs } from "../../stores/diagramGraphs";
 import {
   MAX_GRAPH_LINKS,
   MAX_GRAPH_NAMES,
@@ -51,13 +52,17 @@ function sessions() {
   vi.mocked(ipc.sqlSessionOpen).mockImplementation(async () => `s${++n}`);
 }
 
-const mount = (props = { ws: "w1", schema: "public", reload: 0 }) =>
-  renderHook((p: { ws: string; schema: string; reload: number }) => useSchemaGraph(p.ws, p.schema, p.reload), {
+/** The hook as the diagram tab `tabId` mounts it. */
+const mount = (props = { ws: "w1", schema: "public", reload: 0 }, tabId = "d1") =>
+  renderHook((p: { ws: string; schema: string; reload: number }) => useSchemaGraph(p.ws, p.schema, p.reload, tabId), {
     initialProps: props,
   });
+/** What the store keeps for a tab. */
+const kept = (tabId = "d1") => useDiagramGraphs.getState().tabs[tabId];
 
 beforeEach(() => {
   vi.resetAllMocks();
+  useDiagramGraphs.setState({ tabs: {} });
   sessions();
   vi.mocked(ipc.schemaGraph).mockResolvedValue(graph());
   vi.mocked(ipc.sqlSessionClose).mockResolvedValue(undefined);
@@ -269,6 +274,115 @@ test("another workspace or schema gives the read up and never shows the old grap
   expect(vi.mocked(ipc.sqlSessionClose).mock.calls.map((c) => c[0]).sort()).toEqual(["s1", "s2", "s3"]);
 });
 
+// ---- The read is kept per tab (a tab switch unmounts the tab) ----
+
+test("a tab shown again shows the graph it read, and asks the backend nothing", async () => {
+  const first = mount();
+  await waitFor(() => expect(first.result.current.loading).toBe(false));
+  expect(kept()).toEqual({ key: "w1\0public", graph: graph(), error: null, cancelled: false });
+  first.unmount();
+  // Nothing was in flight: leaving cancels nothing.
+  expect(ipc.sqlCancel).not.toHaveBeenCalled();
+  const again = mount();
+  // From its first render: the graph, no read.
+  expect(again.result.current).toMatchObject({ graph: graph(), loading: false, error: null, cancelled: false });
+  await act(async () => {});
+  expect(ipc.sqlSessionOpen).toHaveBeenCalledTimes(1);
+  expect(ipc.schemaGraph).toHaveBeenCalledTimes(1);
+  // Reload and Retry still read again.
+  const next = graph({ tables: [table("only")] });
+  vi.mocked(ipc.schemaGraph).mockResolvedValue(next);
+  again.rerender({ ws: "w1", schema: "public", reload: 1 });
+  await waitFor(() => expect(again.result.current.graph).toEqual(next));
+  act(() => again.result.current.retry());
+  await waitFor(() => expect(ipc.schemaGraph).toHaveBeenCalledTimes(3));
+  await waitFor(() => expect(again.result.current.loading).toBe(false));
+  // Another tab has its own entry: it reads.
+  const other = mount({ ws: "w1", schema: "public", reload: 0 }, "d2");
+  expect(other.result.current).toMatchObject({ graph: null, loading: true });
+  await waitFor(() => expect(other.result.current.loading).toBe(false));
+  expect(ipc.schemaGraph).toHaveBeenCalledTimes(4);
+});
+
+test("an error or a cancel is kept too: shown again without a read (no loop), until Retry", async () => {
+  vi.mocked(ipc.schemaGraph).mockRejectedValue({ kind: "query", message: "permission denied" });
+  const first = mount();
+  await waitFor(() => expect(first.result.current.loading).toBe(false));
+  first.unmount();
+  const again = mount();
+  expect(again.result.current).toMatchObject({ loading: false, graph: null, error: { message: "permission denied" } });
+  await act(async () => {});
+  expect(ipc.sqlSessionOpen).toHaveBeenCalledTimes(1);
+  // Cancelled by the user: kept as cancelled.
+  const read = deferred<SchemaGraph>();
+  vi.mocked(ipc.schemaGraph).mockReturnValue(read.promise);
+  act(() => again.result.current.retry());
+  await waitFor(() => expect(ipc.schemaGraph).toHaveBeenCalledTimes(2));
+  act(() => again.result.current.cancel());
+  expect(kept()).toEqual({ key: "w1\0public", graph: null, error: null, cancelled: true });
+  again.unmount();
+  const third = mount();
+  expect(third.result.current).toMatchObject({ loading: false, cancelled: true, error: null });
+  await act(async () => {});
+  expect(ipc.sqlSessionOpen).toHaveBeenCalledTimes(2);
+});
+
+test("a first read given up by the unmount keeps nothing: the tab reads when it is shown again", async () => {
+  vi.mocked(ipc.schemaGraph).mockReturnValueOnce(new Promise<SchemaGraph>(() => {}));
+  const first = mount();
+  await waitFor(() => expect(ipc.schemaGraph).toHaveBeenCalledTimes(1));
+  first.unmount();
+  expect(ipc.sqlCancel).toHaveBeenCalledWith("s1");
+  expect(kept()).toBeUndefined();
+  const again = mount();
+  expect(again.result.current.loading).toBe(true);
+  await waitFor(() => expect(again.result.current.loading).toBe(false));
+  expect(again.result.current.graph).toEqual(graph());
+  // A reread given up by the unmount leaves the graph it had.
+  vi.mocked(ipc.schemaGraph).mockReturnValueOnce(new Promise<SchemaGraph>(() => {}));
+  again.rerender({ ws: "w1", schema: "public", reload: 1 });
+  await waitFor(() => expect(ipc.schemaGraph).toHaveBeenCalledTimes(3));
+  again.unmount();
+  expect(kept()).toMatchObject({ graph: graph(), error: null, cancelled: false });
+  const third = mount();
+  expect(third.result.current).toMatchObject({ graph: graph(), loading: false });
+});
+
+test("a graph kept for another workspace id (a reconnect) or a dropped one is read again", async () => {
+  const first = mount();
+  await waitFor(() => expect(first.result.current.loading).toBe(false));
+  first.unmount();
+  const reconnected = mount({ ws: "w2", schema: "public", reload: 0 });
+  expect(reconnected.result.current).toMatchObject({ graph: null, loading: true });
+  await waitFor(() => expect(reconnected.result.current.loading).toBe(false));
+  expect(ipc.sqlSessionOpen).toHaveBeenLastCalledWith("w2");
+  expect(kept()?.key).toBe("w2\0public");
+  reconnected.unmount();
+  // The tab closed (the workspaces store drops its entry): a tab of that id starts afresh.
+  act(() => useDiagramGraphs.getState().drop("d1"));
+  expect(kept()).toBeUndefined();
+  const fresh = mount({ ws: "w2", schema: "public", reload: 0 });
+  await waitFor(() => expect(fresh.result.current.loading).toBe(false));
+  expect(ipc.schemaGraph).toHaveBeenCalledTimes(3);
+});
+
+test("an answer that cannot be walked ends the read as an error: Retry and Reload still work", async () => {
+  // Not a graph (a backend bug): bounding it throws.
+  vi.mocked(ipc.schemaGraph).mockResolvedValueOnce({ schema: "public" } as unknown as SchemaGraph);
+  const { result, rerender } = mount();
+  await waitFor(() => expect(result.current.loading).toBe(false));
+  expect(result.current.error?.kind).toBe("io");
+  expect(result.current.graph).toBeNull();
+  // Its session closed, and the read is over: the next ones start.
+  expect(ipc.sqlSessionClose).toHaveBeenCalledWith("s1");
+  act(() => result.current.retry());
+  await waitFor(() => expect(result.current.graph).toEqual(graph()));
+  rerender({ ws: "w1", schema: "public", reload: 1 });
+  await waitFor(() => expect(ipc.schemaGraph).toHaveBeenCalledTimes(3));
+  await waitFor(() => expect(result.current.loading).toBe(false));
+  expect(vi.mocked(ipc.sqlSessionClose).mock.calls.map((c) => c[0])).toEqual(["s1", "s2", "s3"]);
+});
+
 // ---- What is kept of an answer (the names come from the database) ----
 
 test("a graph within the limits is kept as it is", () => {
@@ -325,11 +439,11 @@ test("notes and messages are cut to what the tab keeps", async () => {
       message: long,
     })),
   });
-  const kept = boundedGraph(noted);
-  if (!("graph" in kept)) throw new Error("the graph is kept");
-  expect(kept.graph.notes).toHaveLength(MAX_GRAPH_NOTES);
-  expect(kept.graph.notes[0].message).toBe(boundedMessage(long));
-  expect(kept.graph.tables).toBe(noted.tables);
+  const bounded = boundedGraph(noted);
+  if (!("graph" in bounded)) throw new Error("the graph is kept");
+  expect(bounded.graph.notes).toHaveLength(MAX_GRAPH_NOTES);
+  expect(bounded.graph.notes[0].message).toBe(boundedMessage(long));
+  expect(bounded.graph.tables).toBe(noted.tables);
   // An error message quoting a huge name is cut in the state.
   vi.mocked(ipc.schemaGraph).mockRejectedValue({ kind: "notFound", message: `schema ${long} not found` });
   const { result } = mount();

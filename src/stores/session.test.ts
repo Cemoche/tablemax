@@ -1,8 +1,9 @@
-import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { afterEach, beforeEach, expect, onTestFinished, test, vi } from "vitest";
 import * as ipc from "../lib/ipc";
 import type { ConnectionConfig } from "../lib/types";
 import { useAutoLimit } from "./autoLimit";
 import { useConnections } from "./connections";
+import { useDiagramGraphs } from "./diagramGraphs";
 import { type GridView, useGridViews } from "./gridViews";
 import {
   type SessionSnapshot,
@@ -984,7 +985,20 @@ const diagramWorkspace = () =>
   });
 
 test("diagram_tab_round_trips", async () => {
+  // What the tab read stays in memory: no part of it is written.
+  useDiagramGraphs.setState({
+    tabs: {
+      d1: {
+        key: "w1\0audit",
+        graph: { schema: "audit", tables: [{ name: "secret_table", columns: [], primaryKey: [], uniqueKeys: [] }], links: [], notes: [] },
+        error: { kind: "query", message: "secret_error" },
+        cancelled: false,
+      },
+    },
+  });
+  onTestFinished(() => useDiagramGraphs.setState({ tabs: {} }));
   const s = snapshot({ workspaces: [diagramWorkspace()], activeWorkspaceId: "w1" });
+  expect(JSON.stringify(s)).not.toMatch(/secret_table|secret_error|graph/);
   // The schema, and the title only when the user renamed the tab; nothing of the graph.
   expect(s.workspaces[0].tabs).toEqual([
     { kind: "table", object: { schema: "audit", name: "log" }, preview: false },
@@ -1045,4 +1059,30 @@ test("unknown_kinds_still_skipped", () => {
   future.workspaces[0].tabs.push({ kind: "notebook", cells: [] });
   future.workspaces[0].activeTabIndex = 3;
   expect(parseSnapshot(JSON.stringify(future))).toEqual(s);
+});
+
+test("two stored diagram tabs of one schema restore as one, which stands for the other where it was active", async () => {
+  const doc = JSON.parse(JSON.stringify(snapshot({ workspaces: [diagramWorkspace()], activeWorkspaceId: "w1" })));
+  // A hand-edited document: `public` twice (the second renamed otherwise), the copy active.
+  doc.workspaces[0].tabs.push({ kind: "diagram", schema: "public", title: "Copy", pane: 1 });
+  doc.workspaces[0].tabs.push({ kind: "query", title: "Query 1", sql: "", pane: 1 });
+  doc.workspaces[0].activeTabIndex = 3;
+  const parsed = parseSnapshot(JSON.stringify(doc));
+  expect(parsed?.workspaces[0].tabs).toEqual([
+    { kind: "table", object: { schema: "audit", name: "log" }, preview: false },
+    { kind: "diagram", schema: "audit", pane: 1 },
+    { kind: "diagram", schema: "public", title: "Sales model", pane: 1 },
+    { kind: "query", title: "Query 1", sql: "", pane: 1 },
+  ]);
+  // The copy was the active tab: the tab kept for its schema is.
+  expect(parsed?.workspaces[0].activeTabIndex).toBe(2);
+  expect(parsed?.workspaces[0].split?.otherActiveTabIndex).toBe(0);
+  vi.mocked(ipc.sessionLoad).mockResolvedValue(JSON.stringify(doc));
+  await restoreSession();
+  const w = state().workspaces[0];
+  expect(w.tabs.filter((t) => t.kind === "diagram").map((t) => t.title)).toEqual(["Diagram: audit", "Sales model"]);
+  expect(w.tabs.find((t) => t.id === w.activeTabId)).toMatchObject({ kind: "diagram", schema: "public" });
+  // Reopening the schema's diagram shows that one tab.
+  expect(state().openDiagramTab(w.id, "public")).toBe(w.activeTabId);
+  expect(state().workspaces[0].tabs).toHaveLength(4);
 });

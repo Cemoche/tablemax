@@ -6,6 +6,7 @@ import { strings } from "../../lib/strings";
 import { TIP_ATTR, TIP_KEY_ATTR, TIP_OVERFLOW_ATTR } from "../../lib/tooltip";
 import type { Capabilities, SchemaGraph } from "../../lib/types";
 import { useChrome } from "../../stores/chrome";
+import { useDiagramGraphs } from "../../stores/diagramGraphs";
 import { DEFAULT_SETTINGS, useSettings } from "../../stores/settings";
 import {
   type Workspace,
@@ -84,6 +85,7 @@ beforeEach(() => {
   onTestFinished(() => spy.mockRestore());
   useSettings.setState({ settings: DEFAULT_SETTINGS, confirmed: DEFAULT_SETTINGS });
   useChrome.setState(useChrome.getInitialState());
+  useDiagramGraphs.setState({ tabs: {} });
   let n = 0;
   vi.mocked(ipc.sqlSessionOpen).mockImplementation(async () => `s${++n}`);
   vi.mocked(ipc.schemaGraph).mockResolvedValue(graph(12, 5));

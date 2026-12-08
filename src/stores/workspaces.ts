@@ -14,6 +14,7 @@ import type {
 } from "../lib/types";
 import { useChrome } from "./chrome";
 import { useConnections } from "./connections";
+import { useDiagramGraphs } from "./diagramGraphs";
 import { type GridView, type TrailEntry, useGridViews } from "./gridViews";
 import { usePendingChanges } from "./pendingChanges";
 import { useQueryRuns } from "./queryRuns";
@@ -855,6 +856,8 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
       useChrome.getState().forget(t.id);
       useQueryRuns.getState().drop(t.id);
       usePendingChanges.getState().drop(t.id);
+      // ER diagrams: the graph a diagram tab read goes with it.
+      useDiagramGraphs.getState().drop(t.id);
     }
     set((s) => {
       const idx = s.workspaces.findIndex((w) => w.id === id);
@@ -883,6 +886,9 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
     useQueryRuns.getState().drop(tabId);
     usePendingChanges.getState().drop(tabId);
     useChrome.getState().forget(tabId);
+    // ER diagrams: the graph a diagram tab read goes with it (a database switch and a
+    // reconnect on another database close diagram tabs through here too).
+    useDiagramGraphs.getState().drop(tabId);
     update(wsId, (w) => withoutTab(w, tabId));
   };
 

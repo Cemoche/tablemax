@@ -37,7 +37,8 @@ export function DiagramTab({ workspace, tab }: { workspace: Workspace; tab: Diag
 }
 
 /**
- * The read of the tab's schema: "Reading schema…" with Cancel, the backend's error as it is
+ * The read of the tab's schema (kept per tab in `useDiagramGraphs`: coming back to the tab
+ * reads nothing again): "Reading schema…" with Cancel, the backend's error as it is
  * (the table cap included) or "Cancelled" with Retry, then the counts with Reload. One
  * button for the three, so the focus stays on it from one state to the next. The toolbar's
  * Reload (`workspace.reload`) reads again through `reloads[tabId]`; it acts on the focused
@@ -45,7 +46,7 @@ export function DiagramTab({ workspace, tab }: { workspace: Workspace; tab: Diag
  */
 function SchemaRead({ workspaceId, tabId, schema }: { workspaceId: string; tabId: string; schema: string }) {
   const reloadKey = useChrome((s) => s.reloads[tabId] ?? 0);
-  const { graph, loading, error, cancelled, cancel, retry } = useSchemaGraph(workspaceId, schema, reloadKey);
+  const { graph, loading, error, cancelled, cancel, retry } = useSchemaGraph(workspaceId, schema, reloadKey, tabId);
   const paneFocused = usePaneFocused();
   const reloadShortcut = formatShortcut(useEffectiveShortcut("workspace.reload"));
   const counts = !loading && !error && !cancelled && graph ? S.counts(graph.tables.length, graph.links.length) : null;

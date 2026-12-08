@@ -8,12 +8,14 @@ import type { Capabilities, ConnectionConfig, SchemaGraph } from "../../lib/type
 import { useCatalog } from "../../stores/catalog";
 import { useChrome } from "../../stores/chrome";
 import { useConnections } from "../../stores/connections";
+import { useDiagramGraphs } from "../../stores/diagramGraphs";
 import { usePendingChanges } from "../../stores/pendingChanges";
 import { DEFAULT_SETTINGS, useSettings } from "../../stores/settings";
 import { type Tab, type Workspace, sqlCapabilities, useWorkspaces } from "../../stores/workspaces";
 import { AppToolbar } from "../chrome/AppToolbar";
+import { statusText } from "../chrome/StatusPill";
 import { CommandPalette } from "../palette/CommandPalette";
-import { tabKindLabel } from "../workspace/tabInfo";
+import { tabKindLabel, tabSchema } from "../workspace/tabInfo";
 import { WorkspaceView } from "../workspace/WorkspaceView";
 
 // The diagram tab in the real workspace view (tab bar, panes, the one Reconnect), with the real
@@ -110,6 +112,7 @@ beforeEach(() => {
   onTestFinished(() => spy.mockRestore());
   useSettings.setState({ settings: DEFAULT_SETTINGS, confirmed: DEFAULT_SETTINGS });
   useChrome.setState(useChrome.getInitialState());
+  useDiagramGraphs.setState({ tabs: {} });
   useCatalog.setState({ catalogs: {}, errors: {}, loading: {} });
   // The workspace's saved connection (one deleted since would offer Close, not Reconnect).
   useConnections.setState({ items: [{ id: "c1", name: "PG" } as ConnectionConfig] });
@@ -258,12 +261,15 @@ test("closing the tab cancels its read, without asking (a diagram has no pending
   expect(screen.queryByText(S.reading)).toBeNull();
 });
 
-test("switching another tab in cancels the read; coming back reads again", async () => {
-  vi.mocked(ipc.schemaGraph).mockReturnValueOnce(new Promise<SchemaGraph>(() => {}));
+test("a tab switch keeps what the tab read: coming back shows the counts and reads nothing", async () => {
   setup(ws());
-  await waitFor(() => expect(ipc.schemaGraph).toHaveBeenCalledTimes(1));
+  await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent(S.counts(7, 0)));
+  expect(reads("public")).toBe(1);
   act(() => store().activateTab("w1", "q1"));
-  expect(ipc.sqlCancel).toHaveBeenCalledWith("s1");
+  // Only the active tab is mounted: the diagram's content is gone, its graph is kept.
+  expect(screen.queryByText(S.counts(7, 0))).toBeNull();
+  expect(ipc.sqlCancel).not.toHaveBeenCalled();
+  expect(useDiagramGraphs.getState().tabs.d1?.graph?.tables).toHaveLength(7);
   // Back through the history, like any tab.
   let went = false;
   act(() => {
@@ -271,8 +277,42 @@ test("switching another tab in cancels the read; coming back reads again", async
   });
   expect(went).toBe(true);
   expect(current().activeTabId).toBe("d1");
+  // Shown at once, from the store: no session, no read.
+  expect(screen.getByRole("status")).toHaveTextContent(S.counts(7, 0));
+  await act(async () => {});
+  expect(ipc.sqlSessionOpen).toHaveBeenCalledTimes(1);
+  expect(reads("public")).toBe(1);
+  // Reload still reads again.
+  ctrlR();
+  await waitFor(() => expect(reads("public")).toBe(2));
+  await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent(S.counts(7, 0)));
+  // The tab closed: nothing of it is kept.
+  act(() => store().closeTab("w1", "d1"));
+  expect(useDiagramGraphs.getState().tabs).toEqual({});
+});
+
+test("a tab switch during the first read cancels it; coming back reads again", async () => {
+  vi.mocked(ipc.schemaGraph).mockReturnValueOnce(new Promise<SchemaGraph>(() => {}));
+  setup(ws());
+  await waitFor(() => expect(ipc.schemaGraph).toHaveBeenCalledTimes(1));
+  act(() => store().activateTab("w1", "q1"));
+  expect(ipc.sqlCancel).toHaveBeenCalledWith("s1");
+  expect(useDiagramGraphs.getState().tabs).toEqual({});
+  act(() => store().activateTab("w1", "d1"));
   await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent(S.counts(7, 0)));
   expect(ipc.schemaGraph).toHaveBeenLastCalledWith("s2", "public");
+});
+
+test("the tab lists and the status pill name the diagram's schema, not the one the sidebar browses", () => {
+  // The diagram of `audit` while the workspace browses `public`.
+  const w = ws({ tabs: [Q1, D2], activeTabId: "d2", mru: ["d2", "q1"] });
+  expect(tabSchema(D2)).toBe("audit");
+  expect(tabSchema(Q1)).toBe("");
+  expect(statusText(w, undefined)).toMatch(/ : audit$/);
+  expect(statusText({ ...w, activeTabId: "q1" }, undefined)).toMatch(/ : public$/);
+  // MySQL: the database is the schema, said once.
+  const my = ws({ dialect: "mySql", database: "shop", tabs: [{ ...D1, schema: "shop" }], activeTabId: "d1" });
+  expect(statusText(my, undefined).split(" : ").filter((x) => x === "shop")).toHaveLength(1);
 });
 
 test("a database switch closes the diagram tab and cancels its read", async () => {

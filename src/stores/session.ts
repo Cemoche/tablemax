@@ -416,10 +416,21 @@ function parseWorkspace(v: unknown): SessionWorkspace | null {
   const tabs: SessionTab[] = [];
   let activeTabIndex: number | null = null;
   let otherActiveTabIndex: number | null = null;
+  /** ER diagrams: the place in `tabs` of each schema's diagram tab (one per schema). */
+  const diagrams = new Map<string, number>();
   for (const [i, t] of v.tabs.entries()) {
     if (isObj(t) && typeof t.kind === "string" && !KNOWN_TAB_KINDS.includes(t.kind)) continue;
     const tab = parseTab(t);
     if (!tab) return null;
+    // ER diagrams: a second tab of a schema (a hand-edited document) is skipped, and stands
+    // for the first where it was the active one.
+    const first = tab.kind === "diagram" ? diagrams.get(tab.schema) : undefined;
+    if (first !== undefined) {
+      if (i === active) activeTabIndex = first;
+      if (i === split?.otherActiveTabIndex) otherActiveTabIndex = first;
+      continue;
+    }
+    if (tab.kind === "diagram") diagrams.set(tab.schema, tabs.length);
     if (i === active) activeTabIndex = tabs.length;
     if (i === split?.otherActiveTabIndex) otherActiveTabIndex = tabs.length;
     // Any other `pane`, or one without a split, is dropped: the tab is in the first pane.

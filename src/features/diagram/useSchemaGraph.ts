@@ -3,6 +3,7 @@ import { toAppError } from "../../lib/errors";
 import * as ipc from "../../lib/ipc";
 import { strings } from "../../lib/strings";
 import type { AppError, SchemaGraph } from "../../lib/types";
+import { type DiagramGraph, useDiagramGraphs } from "../../stores/diagramGraphs";
 
 const S = strings.diagram.tab;
 
@@ -71,15 +72,6 @@ export interface SchemaGraphRead {
   retry: () => void;
 }
 
-interface State {
-  /** The workspace and schema the rest belongs to. */
-  key: string;
-  graph: SchemaGraph | null;
-  loading: boolean;
-  error: AppError | null;
-  cancelled: boolean;
-}
-
 /** One read: its request id, and its session while this read is the one that must close it. */
 interface Read {
   id: number;
@@ -105,18 +97,36 @@ function abandon(read: Read): void {
   else close();
 }
 
+/** What the store holds for `tabId` under `key` (another workspace's or schema's entry is not it). */
+function stored(tabId: string, key: string): DiagramGraph | undefined {
+  const entry = useDiagramGraphs.getState().tabs[tabId];
+  return entry?.key === key ? entry : undefined;
+}
+
 /**
- * The ER graph of `schema`, read on a dedicated SQL session opened for the read and closed
- * after it, whatever happened (never the browse connection). One read at a time: `retry` and
- * a new `reloadKey` do nothing while one is in flight. `cancel`, another workspace or schema
- * and the unmount give the read up (`sql_cancel`, then the session closes; a session that
- * opens after that is closed at once), and its late answer is dropped by its request id.
+ * The ER graph of `schema` for the diagram tab `tabId`, read on a dedicated SQL session
+ * opened for the read and closed after it, whatever happened (never the browse connection).
+ *
+ * How a read ended (its bounded graph, its error, cancelled) is kept per tab in
+ * `useDiagramGraphs`, so a tab that is shown again (a tab switch unmounts it) shows what it
+ * had and asks the backend nothing; only a tab that has read nothing yet reads when it
+ * mounts. `retry` and a new `reloadKey` read again. One read at a time: both do nothing
+ * while one is in flight. `cancel`, another workspace or schema and the unmount give the
+ * read up (`sql_cancel`, then the session closes; a session that opens after that is closed
+ * at once), and its late answer is dropped by its request id.
  * The caller mounts it only for a connected workspace that draws diagrams.
  */
-export function useSchemaGraph(workspaceId: string, schema: string, reloadKey: number): SchemaGraphRead {
+export function useSchemaGraph(
+  workspaceId: string,
+  schema: string,
+  reloadKey: number,
+  tabId: string,
+): SchemaGraphRead {
   const key = `${workspaceId}\0${schema}`;
-  const [state, setState] = useState<State>({ key, graph: null, loading: true, error: null, cancelled: false });
-  /** The read in flight (null: none). */
+  const entry = useDiagramGraphs((s) => s.tabs[tabId]);
+  const mine = entry?.key === key ? entry : undefined;
+  /** The key whose read is in flight (null: none), for the render; `running` is the read itself. */
+  const [reading, setReading] = useState<string | null>(null);
   const running = useRef<Read | null>(null);
   const lastId = useRef(0);
 
@@ -124,18 +134,14 @@ export function useSchemaGraph(workspaceId: string, schema: string, reloadKey: n
     if (running.current) return;
     const read: Read = { id: ++lastId.current, sessionId: null };
     running.current = read;
-    setState((s) => ({ key, graph: s.key === key ? s.graph : null, loading: true, error: null, cancelled: false }));
+    setReading(key);
     /** Ends the read with its outcome, unless it was given up meanwhile. */
-    const settle = (patch: Pick<State, "error" | "cancelled"> & { graph?: SchemaGraph }) => {
+    const settle = (outcome: Pick<DiagramGraph, "error" | "cancelled"> & { graph?: SchemaGraph }) => {
       if (running.current?.id !== read.id) return;
       running.current = null;
-      setState((s) => ({
-        key,
-        graph: patch.graph ?? (s.key === key ? s.graph : null),
-        loading: false,
-        error: patch.error,
-        cancelled: patch.cancelled,
-      }));
+      const graph = outcome.graph ?? stored(tabId, key)?.graph ?? null;
+      useDiagramGraphs.getState().put(tabId, { key, graph, error: outcome.error, cancelled: outcome.cancelled });
+      setReading(null);
     };
     const fail = (e: unknown) => {
       const error = toAppError(e);
@@ -157,9 +163,10 @@ export function useSchemaGraph(workspaceId: string, schema: string, reloadKey: n
         return;
       }
       read.sessionId = sessionId;
-      let answer: { graph: SchemaGraph } | { thrown: unknown };
+      let answer: { kept: ReturnType<typeof boundedGraph> } | { thrown: unknown };
       try {
-        answer = { graph: await ipc.schemaGraph(sessionId, schema) };
+        // Bounding is part of the read: an answer it cannot walk ends the read as an error too.
+        answer = { kept: boundedGraph(await ipc.schemaGraph(sessionId, schema)) };
       } catch (e) {
         answer = { thrown: e };
       }
@@ -168,33 +175,31 @@ export function useSchemaGraph(workspaceId: string, schema: string, reloadKey: n
         read.sessionId = null;
         closeSession(sessionId);
       }
-      if ("thrown" in answer) {
-        fail(answer.thrown);
-        return;
-      }
-      const kept = boundedGraph(answer.graph);
-      if ("error" in kept) settle({ error: kept.error, cancelled: false });
-      else settle({ graph: kept.graph, error: null, cancelled: false });
+      if ("thrown" in answer) fail(answer.thrown);
+      else if ("error" in answer.kept) settle({ error: answer.kept.error, cancelled: false });
+      else settle({ graph: answer.kept.graph, error: null, cancelled: false });
     })();
-  }, [workspaceId, schema, key]);
+  }, [workspaceId, schema, key, tabId]);
 
   const cancel = useCallback(() => {
     const read = running.current;
     if (!read) return;
     running.current = null;
     abandon(read);
-    setState((s) => ({ ...s, loading: false, cancelled: true }));
-  }, []);
+    useDiagramGraphs.getState().put(tabId, { key, graph: stored(tabId, key)?.graph ?? null, error: null, cancelled: true });
+    setReading(null);
+  }, [key, tabId]);
 
-  // The first read, and a new one for another workspace or schema; leaving gives the read up.
+  // A tab that has nothing yet for this workspace and schema reads when it is shown; one
+  // that has (a graph, an error, a cancel) shows it. Leaving gives the read in flight up.
   useEffect(() => {
-    start();
+    if (!stored(tabId, key)) start();
     return () => {
       const read = running.current;
       running.current = null;
       if (read) abandon(read);
     };
-  }, [start]);
+  }, [start, tabId, key]);
 
   // A reload request (the counter changed since the mount) reads again.
   const seenReload = useRef(reloadKey);
@@ -204,14 +209,15 @@ export function useSchemaGraph(workspaceId: string, schema: string, reloadKey: n
     start();
   }, [reloadKey, start]);
 
-  // What is shown belongs to this workspace and schema: until the effect above starts their
-  // read, another key's graph is not theirs.
-  const shown: State = state.key === key ? state : { key, graph: null, loading: true, error: null, cancelled: false };
+  // Nothing kept yet: its first read is in flight, or starts with the effect above.
+  const loading = reading === key || mine === undefined;
   return {
-    graph: shown.graph,
-    loading: shown.loading,
-    error: shown.error,
-    cancelled: shown.cancelled,
+    graph: mine?.graph ?? null,
+    loading,
+    // How the last read ended is not said of the one in flight (the store keeps it until
+    // this one ends: a reread given up by the unmount leaves it as it was).
+    error: loading ? null : (mine?.error ?? null),
+    cancelled: loading ? false : (mine?.cancelled ?? false),
     cancel,
     retry: start,
   };

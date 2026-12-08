@@ -3,6 +3,7 @@ import * as ipc from "../lib/ipc";
 import { strings } from "../lib/strings";
 import type { Capabilities, ConnectionConfig, WorkspaceInfo } from "../lib/types";
 import { useConnections } from "./connections";
+import { type DiagramGraph, useDiagramGraphs } from "./diagramGraphs";
 import { useGridViews } from "./gridViews";
 import { usePendingChanges } from "./pendingChanges";
 import { useQueryRuns } from "./queryRuns";
@@ -1264,4 +1265,52 @@ test("a diagram tab of the second pane keeps the split invariants (normalizeSpli
   expect(ws().split ?? null).toBeNull();
   expect(ws().tabs).toEqual([{ id: "d", kind: "diagram", title: "Diagram: audit", schema: "audit" }]);
   expect(ws().activeTabId).toBe("d");
+});
+
+test("the graph a diagram tab read is dropped with the tab, on every way it closes", async () => {
+  const read = (key: string): DiagramGraph => ({
+    key,
+    graph: { schema: "public", tables: [], links: [], notes: [] },
+    error: null,
+    cancelled: false,
+  });
+  const keptIds = () => Object.keys(useDiagramGraphs.getState().tabs).sort();
+  useDiagramGraphs.setState({ tabs: {} });
+  onTestFinished(() => useDiagramGraphs.setState({ tabs: {} }));
+  const id = await open();
+  const s = useWorkspaces.getState();
+  s.openQueryTab(id);
+  const a = s.openDiagramTab(id, "public");
+  const b = s.openDiagramTab(id, "audit");
+  for (const t of [a, b]) useDiagramGraphs.getState().put(t, read(`${id}\0x`));
+  // Shown, moved to the other pane, renamed: kept.
+  s.activateTab(id, a);
+  s.moveTabToOtherPane(id, a);
+  s.renameTab(id, a, "Sales");
+  expect(keptIds()).toEqual([a, b].sort());
+  // Closed by the user.
+  s.closeTab(id, a);
+  expect(keptIds()).toEqual([b]);
+  // Closed by a database switch.
+  vi.mocked(ipc.workspaceSwitchDatabase).mockResolvedValue(info({ database: "other" }));
+  await useWorkspaces.getState().switchDatabase(id, "other");
+  expect(keptIds()).toEqual([]);
+  // Closed with its workspace.
+  const c = useWorkspaces.getState().openDiagramTab(id, "public");
+  useDiagramGraphs.getState().put(c, read(`${id}\0public`));
+  await useWorkspaces.getState().closeWorkspace(id);
+  expect(keptIds()).toEqual([]);
+  // Closed by a reconnect that fell back on another database.
+  restore({
+    database: "dropped",
+    tabs: [{ id: "d1", kind: "diagram", title: "Diagram: audit", schema: "audit" }],
+    activeTabId: "d1",
+    mru: ["d1"],
+  });
+  useDiagramGraphs.getState().put("d1", read("restored:1\0audit"));
+  vi.mocked(ipc.workspaceOpen).mockResolvedValue(info({ database: "app" }));
+  vi.mocked(ipc.workspaceSwitchDatabase).mockRejectedValue({ kind: "notFound", message: "no db" });
+  await useWorkspaces.getState().openWorkspace("c1");
+  expect(ws().tabs).toEqual([]);
+  expect(keptIds()).toEqual([]);
 });

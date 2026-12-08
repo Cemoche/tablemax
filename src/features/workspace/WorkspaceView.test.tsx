@@ -1,16 +1,13 @@
 import { act, cleanup, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { afterEach, beforeEach, expect, onTestFinished, test, vi } from "vitest";
 import * as ipc from "../../lib/ipc";
 import { KEYMAP_ACTIONS, SKIP_IN_EDITOR_ACTIONS, effectiveShortcuts } from "../../lib/keymap";
 import { strings } from "../../lib/strings";
-import type { Capabilities } from "../../lib/types";
-import { DEFAULT_SETTINGS, useSettings } from "../../stores/settings";
-import { type Workspace, documentCapabilities, useWorkspaces } from "../../stores/workspaces";
-import { sqlCapabilities } from "../../stores/workspaces";
-import type { ConnectionConfig } from "../../lib/types";
+import type { Capabilities, ConnectionConfig } from "../../lib/types";
 import { useConnections } from "../../stores/connections";
-import { onTestFinished } from "vitest";
+import { DEFAULT_SETTINGS, useSettings } from "../../stores/settings";
+import { type Workspace, documentCapabilities, sqlCapabilities, useWorkspaces } from "../../stores/workspaces";
 import { SettingsDialog } from "../settings/SettingsDialog";
 import { WorkspaceView } from "./WorkspaceView";
 
