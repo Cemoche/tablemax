@@ -9,6 +9,7 @@ const SCHEME: Record<DriverKind, string> = {
   mySql: "mysql",
   mariaDb: "mariadb",
   sqlite: "sqlite",
+  sqlServer: "sqlserver",
   mongoDb: "mongodb",
   redis: "redis",
 };
@@ -19,6 +20,8 @@ const KIND: Record<string, DriverKind> = {
   mysql: "mySql",
   mariadb: "mariaDb",
   sqlite: "sqlite",
+  sqlserver: "sqlServer",
+  mssql: "sqlServer",
 };
 
 const DEFAULT_PORT: Record<DriverKind, number> = {
@@ -26,9 +29,29 @@ const DEFAULT_PORT: Record<DriverKind, number> = {
   mySql: 3306,
   mariaDb: 3306,
   sqlite: 0,
+  sqlServer: 1433,
   mongoDb: 27017,
   redis: 6379,
 };
+
+/**
+ * The warning of a verify-ca that became verify-full, for the drivers without verify-ca
+ * (`sslModesFor`); null for the others.
+ */
+function verifyCaWarning(kind: DriverKind): string | null {
+  switch (kind) {
+    case "mySql":
+    case "mariaDb":
+      return strings.url.verifyCaMysql;
+    case "sqlServer":
+      return strings.sqlServer.url.verifyCa;
+    case "postgres":
+    case "sqlite":
+    case "mongoDb":
+    case "redis":
+      return null;
+  }
+}
 
 const LIBPQ: Record<SslMode, string> = {
   disable: "disable",
@@ -71,9 +94,10 @@ export function toConnectionUrl(cfg: ConnectionConfig): string {
   const user = cfg.user ? `${encodeURIComponent(cfg.user)}@` : "";
   const db = cfg.database ? `/${encodeURIComponent(cfg.database)}` : "";
   const params: string[] = [];
-  // verify-ca is not offered for MySQL/MariaDB (the backend refuses it): a legacy config
-  // exports verify-full, the mode its form shows and saves (connectionDraft `normalize`).
-  const mode = cfg.ssl.mode === "verifyCa" && (cfg.kind === "mySql" || cfg.kind === "mariaDb") ? "verifyFull" : cfg.ssl.mode;
+  // verify-ca is not offered for MySQL/MariaDB nor SQL Server (the backend refuses it): a
+  // legacy config exports verify-full, the mode its form shows and saves (connectionDraft
+  // `normalize`).
+  const mode = cfg.ssl.mode === "verifyCa" && verifyCaWarning(cfg.kind) !== null ? "verifyFull" : cfg.ssl.mode;
   // Omitted only for prefer on a local host or tunnel, where parsing restores it.
   if (!(mode === "prefer" && defaultSslMode(cfg.host, cfg.ssh !== null) === "prefer")) {
     params.push(`sslmode=${LIBPQ[mode]}`);
@@ -155,7 +179,7 @@ export function parseConnectionUrl(input: string): {
   const host = url.hostname.replace(/^\[|\]$/g, "");
   if (!host) throw invalid();
   const port = url.port ? Number(url.port) : DEFAULT_PORT[kind];
-  const isMysql = kind === "mySql" || kind === "mariaDb";
+  const noVerifyCa = verifyCaWarning(kind);
   const warnings: string[] = [];
   let mode: SslMode | null = null;
   let ssh: SshSettings | null = null;
@@ -179,9 +203,9 @@ export function parseConnectionUrl(input: string): {
     ssh = { ...ssh, auth: sshAuth, secretMode: sshAuth === "agent" ? "none" : "keyring" };
   }
   const sslExplicit = mode !== null;
-  if (mode === "verifyCa" && isMysql) {
+  if (mode === "verifyCa" && noVerifyCa !== null) {
     mode = "verifyFull";
-    warnings.push(strings.url.verifyCaMysql);
+    warnings.push(noVerifyCa);
   }
   const password = url.password ? decode(url.password) : null;
   const database = decode(url.pathname.replace(/^\//, ""));

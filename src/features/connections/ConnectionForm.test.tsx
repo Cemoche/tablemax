@@ -528,6 +528,21 @@ test("a URL import pre-fills the password and keeps the group suggestions, witho
   expect(ipc.connectionSave).not.toHaveBeenCalled();
 });
 
+test("SQL Server is not offered yet: not in the driver list, and its URL is refused (plan SQL Server, Task 7 adds it)", async () => {
+  const user = userEvent.setup();
+  // Even with the other experimental engine on.
+  render(<ConnectionForm connection={null} mongodb onConnect={vi.fn()} />);
+  const drivers = [...(screen.getByLabelText(strings.form.driver) as HTMLSelectElement).options];
+  expect(drivers.map((o) => o.value)).not.toContain("sqlServer");
+  expect(drivers.map((o) => o.textContent)).not.toContain(strings.driver.sqlServer);
+  await user.click(screen.getByRole("button", { name: strings.form.importUrl }));
+  const dialog = screen.getByRole("dialog", { name: strings.url.dialogTitle });
+  await user.type(within(dialog).getByLabelText(strings.url.label), "sqlserver://sa@db.example.com/shop");
+  expect(within(dialog).getByRole("alert")).toHaveTextContent(strings.url.invalid);
+  expect(within(dialog).getByRole("button", { name: strings.url.open })).toBeDisabled();
+  expect(screen.getByLabelText(strings.form.driver)).toHaveValue("postgres");
+});
+
 test("the URL dialog opens masked again after Show URL and Cancel (#28)", async () => {
   const user = userEvent.setup();
   render(<ConnectionForm connection={null} onConnect={vi.fn()} />);

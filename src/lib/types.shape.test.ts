@@ -14,6 +14,7 @@ import type {
   ConsoleEvent,
   DbKeyspace,
   DbRoutine,
+  Dialect,
   DriverKind,
   ErrorKind,
   ExecEvent,
@@ -41,6 +42,7 @@ import type {
   Settings,
   RowCount,
   SafeMode,
+  SchemaGraph,
   SshAuth,
   SslMode,
   StringValue,
@@ -94,7 +96,7 @@ test("WorkspaceInfo, RowCount and ConnectionConfig fixtures", () => {
   const info: WorkspaceInfo = JSON.parse(
     '{"workspaceId":"w","connectionId":"c","dialect":"sqlite","serverVersion":"3","database":null,' +
       '"capabilities":{"keyValue":false,"sqlEditor":true,"gridEditing":true,"routines":true,"ddl":true,"foreignKeys":true,' +
-      '"documents":false,"databaseSwitch":false,"throughput":false,"structureEditing":false,"boards":false,' +
+      '"documents":false,"databaseSwitch":false,"throughput":false,"structureEditing":false,"boards":false,"diagrams":false,' +
       '"processes":false}}',
   );
   expect(info.dialect).toBe("sqlite");
@@ -111,6 +113,8 @@ test("WorkspaceInfo, RowCount and ConnectionConfig fixtures", () => {
     throughput: false,
     structureEditing: false,
     boards: false,
+    // What a workspace reports without TABLEMAX_EXPERIMENTAL=diagrams.
+    diagrams: false,
     processes: false,
   });
   const docs: WorkspaceInfo = { ...info, dialect: null, capabilities: { ...caps, documents: true } };
@@ -317,6 +321,73 @@ test("Catalog and DbRoutine", () => {
   expect(c.tables[0].kind).toBe("view");
   const r: DbRoutine = JSON.parse('{"schema":"s","name":"f","kind":"procedure"}');
   expect(r.kind).toBe("procedure");
+});
+
+// driver/graph.rs graph_serde_shape (literal JSON as serialised).
+test("SchemaGraph (schema_graph)", () => {
+  const g: SchemaGraph = JSON.parse(`{
+    "schema":"public",
+    "tables":[
+      {"name":"t","columns":[{"name":"id","typeName":"int","nullable":false}],"primaryKey":["id"],"uniqueKeys":[]},
+      {"name":"vt","columns":[],"primaryKey":[],"uniqueKeys":[]}
+    ],
+    "links":[
+      {"name":"t_out","table":"t","columns":["id"],"refSchema":"other","refTable":"p","refColumns":["id"],
+       "onUpdate":"NO ACTION","onDelete":"CASCADE"},
+      {"name":"t_self","table":"t","columns":["id"],"refSchema":null,"refTable":"t","refColumns":["id"],
+       "onUpdate":"NO ACTION","onDelete":"CASCADE"}
+    ],
+    "notes":[{"kind":"columnsUnreadable","table":"vt","message":"no such module: m"}]
+  }`);
+  expect(Object.keys(g)).toEqual(["schema", "tables", "links", "notes"]);
+  expect(Object.keys(g.tables[0])).toEqual(["name", "columns", "primaryKey", "uniqueKeys"]);
+  expect(g.tables[0].columns[0]).toEqual({ name: "id", typeName: "int", nullable: false });
+  expect(Object.keys(g.links[0])).toEqual([
+    "name",
+    "table",
+    "columns",
+    "refSchema",
+    "refTable",
+    "refColumns",
+    "onUpdate",
+    "onDelete",
+  ]);
+  expect(g.links[1].refSchema).toBeNull();
+  const note = g.notes[0];
+  expect(note.kind).toBe("columnsUnreadable");
+  expect(note).toEqual({ kind: "columnsUnreadable", table: "vt", message: "no such module: m" });
+});
+
+// driver/mod.rs DriverKind::SqlServer and Dialect::SqlServer (both "sqlServer" on the wire),
+// flags.rs AppFlags.sqlserver.
+test("sql_server_shapes", () => {
+  const c: ConnectionConfig = JSON.parse(`{
+    "id":"s","name":"n","color":"swatch-1","envTag":"dev","kind":"sqlServer",
+    "host":"h","port":1433,"user":"sa","database":null,"sqlitePath":null,
+    "passwordMode":"keyring","group":null,
+    "ssl":{"mode":"verifyFull","caFile":"/ca.pem","certFile":null,"keyFile":null},"ssh":null,
+    "safeMode":null
+  }`);
+  const kind: DriverKind = c.kind;
+  expect(kind).toBe("sqlServer");
+  const info: Pick<WorkspaceInfo, "dialect"> = JSON.parse('{"dialect":"sqlServer"}');
+  const dialect: Dialect | null = info.dialect;
+  expect(dialect).toBe("sqlServer");
+  // Every member of the two unions (a missing or extra key fails tsc).
+  const kinds: Record<DriverKind, true> = {
+    postgres: true,
+    mySql: true,
+    mariaDb: true,
+    sqlite: true,
+    sqlServer: true,
+    mongoDb: true,
+    redis: true,
+  };
+  const dialects: Record<Dialect, true> = { postgres: true, mySql: true, sqlite: true, sqlServer: true };
+  expect(Object.keys(kinds)).toContain("sqlServer");
+  expect(Object.keys(dialects)).toContain("sqlServer");
+  const flags: AppFlags = JSON.parse('{"mongodb":false,"sqlserver":true}');
+  expect(flags).toEqual({ mongodb: false, sqlserver: true });
 });
 
 // Literal JSON as store.rs (MongoSettings) and flags.rs (AppFlags) serialise it.
