@@ -1356,15 +1356,16 @@ mod tests {
             ok(Postgres, &t, &[op]);
         }
         for (what, op) in ops(&pg_long) {
+            let op = std::slice::from_ref(&op);
             refused(
                 Postgres,
                 &t,
-                &[op.clone()],
+                op,
                 &format!("change 0: {what} name is longer than 63 bytes"),
             );
             // 63 characters: fine on MySQL and SQLite.
-            ok(MySql, &t, &[op.clone()]);
-            ok(Sqlite, &t, &[op]);
+            ok(MySql, &t, op);
+            ok(Sqlite, &t, op);
         }
         // MySQL / MariaDB count characters, up to 64.
         for (_, op) in ops(&"é".repeat(64)) {
