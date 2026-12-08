@@ -1,5 +1,13 @@
 import { strings } from "../../lib/strings";
-import { type Tab, type Workspace, capabilitiesOf, focusedPane, paneTabs, useWorkspaces } from "../../stores/workspaces";
+import {
+  type Tab,
+  type Workspace,
+  canOpenBoards,
+  capabilitiesOf,
+  focusedPane,
+  paneTabs,
+  useWorkspaces,
+} from "../../stores/workspaces";
 import { useCatalog } from "../../stores/catalog";
 import { useChrome } from "../../stores/chrome";
 import { usePendingChanges } from "../../stores/pendingChanges";
@@ -257,6 +265,14 @@ export const ACTIONS: Action[] = [
     title: t.splitDown,
     when: (c) => c.workspace !== null && splitOf(c)?.direction !== "down",
     run: (c) => c.workspace && useWorkspaces.getState().splitPane(c.workspace.id, "down"),
+  },
+  // Metrics boards: the workspace's board tab, shown or opened in the focused pane. No
+  // shortcut (spec M16), so not a keymap action.
+  {
+    id: "boards.open",
+    title: t.metricsBoard,
+    when: (c) => connected(c) && c.workspace !== null && canOpenBoards(capabilitiesOf(c.workspace)),
+    run: (c) => c.workspace && useWorkspaces.getState().openBoardTab(c.workspace.id),
   },
   // ER diagrams (plan 2026-12-08, Task 8): the diagram of the workspace's current schema, in
   // the focused pane (an open one is shown where it is). Only where the connection draws them.
