@@ -69,6 +69,10 @@ export interface BottomBarData {
     limit: number;
     /** False when refused (changes pending). */
     onGo: (offset: number, limit: number) => boolean;
+    /** The page size setting. */
+    setting: number;
+    /** Only while the tab has a limit of its own: back to `setting` from `offset`; false when refused. */
+    onReset?: (offset: number) => boolean;
   };
 }
 
@@ -288,7 +292,9 @@ function DataControls({
           <PagePopover
             offset={paging.offset}
             limit={paging.limit}
+            setting={paging.setting}
             onGo={paging.onGo}
+            onReset={paging.onReset}
             onClose={(refocus) => {
               setPageOpen(false);
               if (refocus) pageRef.current?.focus();

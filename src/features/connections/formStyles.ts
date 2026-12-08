@@ -12,7 +12,7 @@ export const labelClass = "truncate text-right text-text-2";
 /** A label inside the field column (Port next to Host, Tag next to the colours). */
 export const inlineLabelClass = "shrink-0 text-text-2";
 export const fieldClass =
-  "h-7 w-full min-w-0 rounded-md border border-pill-border bg-search px-2 text-text outline-none placeholder:text-text-2 focus-visible:focus-ring read-only:text-text-2";
+  "h-7 w-full min-w-0 rounded-md border border-pill-border bg-search px-2 text-text outline-none placeholder:text-text-2 focus-visible:focus-ring read-only:text-text-2 disabled:opacity-50";
 /**
  * A button without its text colour, for a coloured variant (`text-danger-text`): Tailwind
  * orders `.text-text` / `.text-icon` after `.text-danger-text`, so one colour per button (#129).

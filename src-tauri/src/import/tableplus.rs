@@ -151,7 +151,7 @@ impl Parsed {
         };
         config.host = text(obj, "DatabaseHost");
         config.user = text(obj, "DatabaseUser");
-        config.database = secret(obj, "DatabaseName");
+        config.database = non_empty(obj, "DatabaseName");
         let password = secret(obj, "DatabasePassword");
         config.password_mode = if password.is_some() {
             PasswordMode::Keyring
@@ -241,7 +241,12 @@ fn text(obj: &Map<String, Value>, key: &str) -> String {
     }
 }
 
-/// A non-empty text value (empty = absent).
+/// A non-empty text value that is not a secret (empty = absent).
+fn non_empty(obj: &Map<String, Value>, key: &str) -> Option<String> {
+    Some(text(obj, key)).filter(|s| !s.is_empty())
+}
+
+/// A non-empty secret value (empty = absent). Only for passwords and passphrases.
 fn secret(obj: &Map<String, Value>, key: &str) -> Option<String> {
     Some(text(obj, key)).filter(|s| !s.is_empty())
 }
@@ -410,6 +415,16 @@ mod tests {
             got,
             [("deep", Some("A / B")), ("top", Some("A")), ("root", None)]
         );
+    }
+
+    #[test]
+    fn database_name_is_plain_text_and_empty_means_none() {
+        let c = one(r#"[{"Driver":"MySQL","DatabaseName":"shop"}]"#);
+        assert_eq!(c.config.database.as_deref(), Some("shop"));
+        let c = one(r#"[{"Driver":"MySQL","DatabaseName":""}]"#);
+        assert_eq!(c.config.database, None);
+        let c = one(r#"[{"Driver":"MySQL"}]"#);
+        assert_eq!(c.config.database, None);
     }
 
     #[test]
