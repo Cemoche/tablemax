@@ -588,6 +588,11 @@ test("a saved binding on a grid key is flagged, not rewritten (#149)", async () 
   expect(row).toHaveTextContent(strings.settings.shortcutCollision(strings.settings.gridKeysOwner));
   expect(shortcutOf(strings.keymap["query.save"])).toBe("Ctrl+A");
   expect(ipc.settingsSet).not.toHaveBeenCalled();
+  // Reset brings the default back, and the warning goes.
+  await userEvent.click(queryReset(strings.keymap["query.save"])!);
+  expect(ipc.settingsSet).toHaveBeenCalledWith({ ...DEFAULT_SETTINGS, keymap: {} });
+  expect(shortcutOf(strings.keymap["query.save"])).toBe("Ctrl+S");
+  expect(row).not.toHaveTextContent(strings.settings.shortcutCollision(strings.settings.gridKeysOwner));
 });
 
 test("a combination the grammar rejects shows an inline error and saves nothing", async () => {
