@@ -4220,6 +4220,7 @@ mod tests {
             DriverKind::MariaDb,
             DriverKind::Sqlite,
             DriverKind::MongoDb,
+            DriverKind::Redis,
         ] {
             assert_eq!(current_database_sql(kind), None, "{kind:?}");
         }

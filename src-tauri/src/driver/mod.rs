@@ -497,6 +497,7 @@ mod tests {
             (DriverKind::MariaDb, "mariaDb"),
             (DriverKind::Sqlite, "sqlite"),
             (DriverKind::MongoDb, "mongoDb"),
+            (DriverKind::Redis, "redis"),
         ] {
             assert_eq!(json(kind), serde_json::json!(name));
         }

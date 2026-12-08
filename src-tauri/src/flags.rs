@@ -157,10 +157,14 @@ mod tests {
             err.message
         );
         let wire = serde_json::to_value(AppFlags {
+            sqlserver: false,
             mongodb: false,
             redis: true,
         })
         .unwrap();
-        assert_eq!(wire, serde_json::json!({"mongodb": false, "redis": true}));
+        assert_eq!(
+            wire,
+            serde_json::json!({"sqlserver": false, "mongodb": false, "redis": true})
+        );
     }
 }

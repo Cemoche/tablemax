@@ -559,13 +559,14 @@ mod sqlserver_tests {
                 SslMode::VerifyFull
             ]
         );
-        // The defaults of a new connection are modes SQL Server offers.
+        // A new connection starts with the shared default, which SQL Server offers.
         for (host, over_ssh) in [
             ("localhost", false),
             ("db.example.com", false),
             ("db.example.com", true),
         ] {
-            let mode = default_ssl_mode(host, over_ssh);
+            let mode = default_ssl_mode_for(DriverKind::SqlServer, host, over_ssh);
+            assert_eq!(mode, default_ssl_mode(host, over_ssh), "{host}");
             assert!(
                 ssl_modes_for(DriverKind::SqlServer).contains(&mode),
                 "{host}"
