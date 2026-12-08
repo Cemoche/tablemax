@@ -170,8 +170,8 @@ pub async fn account_detail(s: &dyn Session, a: &AccountRef) -> AppResult<Accoun
 pub(crate) const PG_SECRET_WORDS: &[&str] =
     &["pg_authid", "rolpassword", "pg_shadow", "pg_user", "passwd"];
 
-/// The same for `mysql::ALL_SQL`. `priv` is the whole `mysql.global_priv` JSON (MariaDB),
-/// readable only one key at a time, written `JSON_VALUE(Priv, '$.<key>')`.
+/// The same for `mysql::ALL_SQL`. `priv` is the whole `mysql.global_priv` JSON (MariaDB):
+/// only one named key of it may be read, written `JSON_VALUE(Priv, '$.<key>')`.
 #[cfg(test)]
 pub(crate) const MYSQL_SECRET_WORDS: &[&str] = &[
     "authentication_string",
@@ -179,24 +179,59 @@ pub(crate) const MYSQL_SECRET_WORDS: &[&str] = &[
     "priv",
     "show grants",
     "show create user",
-    "select *",
 ];
 
-/// The `words` that `sql` contains: whole words, any case, a run of whitespace read as one
-/// space. `JSON_VALUE(Priv,` is the one use of `priv` allowed.
+/// What in `sql` could read or print a password or its hash: the secret words of its
+/// dialect (whole words, any case, a run of whitespace read as one space, wherever they
+/// are: code, strings, comments), then `"*"` for any `*` but `count(*)`
+/// (`safety::star_outside_count`): account statements name every column they read.
 #[cfg(test)]
-pub(crate) fn secret_words_in(sql: &str, words: &[&'static str]) -> Vec<&'static str> {
+pub(crate) fn secrets_in(dialect: Dialect, sql: &str) -> Vec<&'static str> {
+    let words = match dialect {
+        Dialect::Postgres => PG_SECRET_WORDS,
+        Dialect::MySql => MYSQL_SECRET_WORDS,
+        Dialect::Sqlite => &[],
+    };
     let text = sql
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
-        .to_lowercase()
-        .replace("json_value(priv,", "json_value(");
-    words
+        .to_lowercase();
+    let text = without_one_key_reads(&text);
+    let mut found: Vec<&'static str> = words
         .iter()
         .copied()
         .filter(|w| contains_word(&text, w))
-        .collect()
+        .collect();
+    if crate::safety::star_outside_count(dialect, sql) {
+        found.push("*");
+    }
+    found
+}
+
+/// `text` (lowercase) without the `priv` of each `json_value(priv, '$.<key>')` whose key
+/// is one plain name: one value of `mysql.global_priv`, not the whole document (`'$'`) or a
+/// wildcard path. The key stays, so a secret key is still found.
+#[cfg(test)]
+fn without_one_key_reads(text: &str) -> String {
+    const HEAD: &str = "json_value(priv,";
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(i) = rest.find(HEAD) {
+        let after = &rest[i + HEAD.len()..];
+        let path = after.strip_prefix(' ').unwrap_or(after);
+        let one_key = path
+            .strip_prefix("'$.")
+            .and_then(|p| p.split_once("')"))
+            .is_some_and(|(key, _)| {
+                !key.is_empty() && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            });
+        out.push_str(&rest[..i]);
+        out.push_str(if one_key { "json_value(," } else { HEAD });
+        rest = after;
+    }
+    out.push_str(rest);
+    out
 }
 
 #[cfg(test)]
@@ -369,7 +404,7 @@ mod tests {
 
     #[test]
     fn secret_words_are_caught() {
-        let pg = |sql| secret_words_in(sql, PG_SECRET_WORDS);
+        let pg = |sql| secrets_in(Dialect::Postgres, sql);
         assert_eq!(
             pg("SELECT rolname, rolpassword FROM pg_catalog.pg_authid"),
             ["pg_authid", "rolpassword"]
@@ -378,8 +413,20 @@ mod tests {
         assert_eq!(pg(r#"SELECT "passwd" FROM pg_shadow"#), ["pg_shadow", "passwd"]);
         // Whole words only: other catalogs that merely start the same way are fine.
         assert!(pg("SELECT rolname FROM pg_roles, pg_user_mappings").is_empty());
+        // Every column of a row, however it is spelt.
+        assert_eq!(pg("SELECT * FROM pg_shadow"), ["pg_shadow", "*"]);
+        assert_eq!(pg("SELECT pg_authid.* FROM pg_authid"), ["pg_authid", "*"]);
+        assert_eq!(pg("SELECT a.* FROM pg_roles a"), ["*"]);
+        assert_eq!(pg("SELECT r.rolname FROM (SELECT * FROM pg_roles) r"), ["*"]);
+        assert_eq!(pg("SELECT/**/*FROM pg_roles"), ["*"]);
+        assert_eq!(pg("SELECT (aclexplode(datacl)).* FROM pg_database"), ["*"]);
+        // A count, and a `*` in a string, a dollar-quoted string, a quoted name or a
+        // comment, are fine.
+        assert!(
+            pg(r#"SELECT count(*), '*', $$*$$, "a*" /* * */ FROM pg_roles -- *"#).is_empty()
+        );
 
-        let my = |sql| secret_words_in(sql, MYSQL_SECRET_WORDS);
+        let my = |sql| secrets_in(Dialect::MySql, sql);
         assert_eq!(
             my("SELECT User, authentication_string FROM mysql.user"),
             ["authentication_string"]
@@ -387,8 +434,31 @@ mod tests {
         assert_eq!(my("SELECT User, `Password` FROM mysql.user"), ["password"]);
         assert_eq!(my("show\n  GRANTS for current_user"), ["show grants"]);
         assert_eq!(my("SHOW CREATE USER ?"), ["show create user"]);
-        assert_eq!(my("select  * from mysql.user"), ["select *"]);
         assert_eq!(my("SELECT Priv FROM mysql.global_priv"), ["priv"]);
+        // Every column of a row, however it is spelt.
+        assert_eq!(my("select  * from mysql.user"), ["*"]);
+        assert_eq!(my("SELECT u.* FROM mysql.user u"), ["*"]);
+        assert_eq!(my("SELECT*FROM mysql.user"), ["*"]);
+        assert_eq!(my("SELECT DISTINCT * FROM mysql.user"), ["*"]);
+        assert_eq!(my("SELECT ALL * FROM mysql.user"), ["*"]);
+        assert_eq!(my("SELECT User FROM (SELECT * FROM mysql.user) t"), ["*"]);
+        // An executable comment is code; a backslash cannot hide a `*` (strings are read
+        // with and without backslash escapes).
+        assert_eq!(my("SELECT User /*!50700 , u.* */ FROM mysql.user u"), ["*"]);
+        assert_eq!(my(r"SELECT 'a\' , * FROM mysql.user -- '"), ["*"]);
+        assert!(my("SELECT COUNT(*), '*.*', \"*\", `a*` /* * */ FROM mysql.user # *").is_empty());
+        assert!(my("SELECT User -- *\nFROM mysql.user").is_empty());
+        // `Priv`: one named key, never the whole document or a wildcard path.
+        assert_eq!(my("SELECT JSON_VALUE(Priv, '$') FROM mysql.global_priv"), ["priv"]);
+        assert_eq!(my("SELECT JSON_VALUE(Priv, '$.*') FROM mysql.global_priv"), ["priv"]);
+        assert_eq!(
+            my("SELECT JSON_EXTRACT(Priv, '$.plugin') FROM mysql.global_priv"),
+            ["priv"]
+        );
+        assert_eq!(
+            my("SELECT JSON_VALUE(Priv, '$.authentication_string') FROM mysql.global_priv"),
+            ["authentication_string"]
+        );
         // Columns about the password (not the password), one key of `Priv`, privilege
         // tables and a count are fine.
         assert!(
@@ -404,13 +474,13 @@ mod tests {
     #[test]
     fn every_statement_is_a_secret_free_read() {
         let engines = [
-            (Dialect::Postgres, postgres::ALL_SQL, PG_SECRET_WORDS),
-            (Dialect::MySql, mysql::ALL_SQL, MYSQL_SECRET_WORDS),
+            (Dialect::Postgres, postgres::ALL_SQL),
+            (Dialect::MySql, mysql::ALL_SQL),
         ];
-        for (dialect, all_sql, words) in engines {
+        for (dialect, all_sql) in engines {
             for sql in all_sql {
                 assert_eq!(classify(dialect, sql), StatementClass::Read, "{sql}");
-                let found = secret_words_in(sql, words);
+                let found = secrets_in(dialect, sql);
                 assert!(found.is_empty(), "{found:?} in {sql}");
             }
         }

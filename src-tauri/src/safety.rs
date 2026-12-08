@@ -82,6 +82,28 @@ pub fn classify(dialect: Dialect, sql: &str) -> StatementClass {
     StatementClass::Read
 }
 
+/// True when `sql` has a `*` other than the one of `count(*)` (`t.*`, `DISTINCT *`,
+/// `SELECT*FROM`, in a subquery…) under any reading [`classify`] knows, or cannot be read
+/// to its end. A `*` in a string literal, a quoted identifier or a comment does not count
+/// and none of them can hide one; a MySQL executable comment is code. For statements that
+/// must name every column they read (`driver::accounts`).
+#[cfg(test)]
+pub(crate) fn star_outside_count(dialect: Dialect, sql: &str) -> bool {
+    let chars: Vec<char> = sql.chars().collect();
+    lexings(dialect)
+        .iter()
+        .any(|&lexing| match tokens(&chars, lexing) {
+            None => true,
+            Some(toks) => toks.iter().enumerate().any(|(k, t)| {
+                let count = k >= 2
+                    && toks[k - 1] == Tok::Open
+                    && toks[k - 2] == Tok::Word("COUNT".into())
+                    && toks.get(k + 1) == Some(&Tok::Close);
+                *t == Tok::Punct('*') && !count
+            }),
+        })
+}
+
 #[derive(Debug, Clone, PartialEq)]
 enum Tok {
     /// An unquoted word (keyword or identifier), uppercased.
