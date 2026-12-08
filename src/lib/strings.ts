@@ -252,6 +252,9 @@ export const strings = {
     forward: "Forward",
     split: "Split view",
     splitSoon: "Split view is not available yet",
+    // Split view (#17, #266): the two panes' names (first, second) by direction, and their separator.
+    paneNames: { right: ["Left pane", "Right pane"], down: ["Top pane", "Bottom pane"] },
+    resizePanes: "Resize panes",
     tabMenu: {
       label: "Tab actions",
       newTab: "New tab",
