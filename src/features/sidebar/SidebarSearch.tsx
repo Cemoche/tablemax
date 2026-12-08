@@ -4,7 +4,7 @@ import { strings } from "../../lib/strings";
 import { tip } from "../../lib/tooltip";
 import { useShallow } from "zustand/react/shallow";
 import { type MatchMode, useSidebar } from "../../stores/sidebar";
-import { moveMenuFocus } from "./ContextMenu";
+import { menuItems, moveMenuFocus } from "../../lib/menuFocus";
 
 const S = strings.sidebar;
 const MODES: MatchMode[] = ["contains", "startsWith", "endsWith"];
@@ -100,14 +100,13 @@ function SearchOptions() {
     close(true);
   };
   const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
-    const els = [...(menu.current?.querySelectorAll<HTMLElement>("[role^='menuitem']") ?? [])];
-    if (moveMenuFocus(e.key, els)) {
+    if (moveMenuFocus(e, menuItems(menu.current))) {
       e.preventDefault();
       e.stopPropagation();
       return;
     }
-    if (e.key === "Escape") close(true);
-    else if (e.key === "Tab") close(false);
+    // Tab too: the focus goes back to the button instead of falling to the body.
+    if (e.key === "Escape" || e.key === "Tab") close(true);
     else return;
     e.preventDefault();
     e.stopPropagation();
