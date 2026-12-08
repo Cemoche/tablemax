@@ -289,7 +289,7 @@ export const strings = {
     tabListLabel: "All tabs",
     tabListEmpty: "No matching tab",
     tabSwitcherLabel: "Recent tabs",
-    tabKind: { table: "Table", query: "Query" },
+    tabKind: { table: "Table", query: "Query", board: "Board" },
     switchDatabasePending: (n: number) =>
       `Commit or discard the ${n} pending change${n === 1 ? "" : "s"} first: switching the database closes the table tabs`,
     // #40: a second switch while one runs; the schemas of the new database failed.
@@ -1046,6 +1046,8 @@ export const strings = {
       discardChanges: "Discard changes",
       previewChanges: "Preview SQL",
       reloadTab: "Reload tab",
+      // Metrics boards (no shortcut, spec M16).
+      metricsBoard: "Metrics Board",
     },
   },
   // Plan 4 Task 8: query history panel (right side of the SQL tab).
@@ -1221,6 +1223,59 @@ export const strings = {
     noAnswer: (seconds: number) => `The database did not answer within ${seconds} s`,
     /** A preview given up because its board tab was left or closed (error kind `cancelled`). */
     cancelled: "query cancelled",
+  },
+  /** The Metrics Board tab and its list of boards (features/boards/BoardTab, BoardList). */
+  boards: {
+    /** The tab's title until a board is shown. */
+    tabTitle: "Metrics Board",
+    listLabel: "Boards",
+    newBoard: "New Board",
+    rename: "Rename",
+    duplicate: "Duplicate",
+    delete: "Delete",
+    /** Rename, Duplicate and Delete without a board selected. */
+    selectFirst: "Select a board first",
+    /** The name of a new board: "Board 1", "Board 2"… */
+    defaultName: (n: number) => `Board ${n}`,
+    /** The name of a duplicate: "Sales copy", then "Sales copy 2"… */
+    copyName: (name: string, n: number) => (n <= 1 ? `${name} copy` : `${name} copy ${n}`),
+    /** A stored board whose name is empty. */
+    unnamed: "Untitled board",
+    widgetCount: (n: number) => (n === 1 ? "1 widget" : `${n.toLocaleString("en-US")} widgets`),
+    renameLabel: "Board name",
+    nameEmpty: "Name the board.",
+    nameTaken: (name: string) => `A board named "${name}" already exists.`,
+    deleteTitle: "Delete board",
+    deleteBody: (name: string, widgets: number) =>
+      widgets === 0
+        ? `Delete "${name}"? This cannot be undone.`
+        : `Delete "${name}" and its ${widgets === 1 ? "widget" : `${widgets.toLocaleString("en-US")} widgets`}? This cannot be undone.`,
+    deleteConfirm: "Delete",
+    cancel: "Cancel",
+    loading: "Loading…",
+    retry: "Try again",
+    listFailed: (message: string) => `Could not load the boards: ${message}`,
+    listCut: (shown: number) => `Showing the first ${shown.toLocaleString("en-US")} boards.`,
+    empty: "No boards yet",
+    emptyHint: "Create one with New Board.",
+    /** Announced after each change of the list. */
+    created: (name: string) => `${name} created`,
+    renamed: (name: string) => `Renamed to ${name}`,
+    duplicated: (name: string) => `${name} created`,
+    deleted: (name: string) => `${name} deleted`,
+    actionFailed: (message: string) => `Boards: ${message}`,
+    changedElsewhere: "This board was changed in another tab; it was reloaded.",
+    /** The board a restored tab showed is not in the list any more; another one is shown. */
+    missing: "The board this tab showed no longer exists.",
+    foreign: "This board belongs to another connection.",
+    unreadable: "This board could not be read.",
+    loadFailed: (message: string) => `Could not load the board: ${message}`,
+    saveFailed: (message: string) => `Could not save the board: ${message}`,
+    noWidgets: "This board has no widgets yet.",
+    choose: "Select a board in the list.",
+    /** A board tab on a connection without metrics boards (restored from another version or connection kind). */
+    unavailable: "Metrics boards are not available on this connection.",
+    closeTab: "Close tab",
   },
   /** The Process List dialog (server sessions; plan process-list-01). */
   processes: {
