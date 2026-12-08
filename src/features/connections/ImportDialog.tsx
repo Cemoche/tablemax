@@ -2,8 +2,10 @@ import { useEffect, useRef, useState, type FormEvent } from "react";
 import { isImportExpired, isWrongExportPassword, toAppError } from "../../lib/errors";
 import * as ipc from "../../lib/ipc";
 import { strings } from "../../lib/strings";
+import { useModalFocus } from "../../lib/useModalFocus";
 import type { AppError, ImportItem, ImportPreview, ImportWarning } from "../../lib/types";
 import { useConnections } from "../../stores/connections";
+import { SecretInput } from "./SecretInput";
 
 interface Props {
   onClose: () => void;
@@ -58,6 +60,8 @@ export function ImportDialog({ onClose }: Props) {
   const closeButton = useRef<HTMLButtonElement>(null);
   /** The previewed import not committed yet (discarded on close). */
   const pending = useRef<string | null>(null);
+  const ref = useRef<HTMLFormElement>(null);
+  useModalFocus(ref);
   const mounted = useRef(true);
 
   const discard = (importId: string | null) => void ipc.importTablePlusDiscard(importId).catch(() => {});
@@ -210,6 +214,7 @@ export function ImportDialog({ onClose }: Props) {
   return (
     <div className="fixed inset-0 z-10 flex items-center justify-center bg-bg/70">
       <form
+        ref={ref}
         role="dialog"
         aria-modal="true"
         aria-label={strings.import.title}
@@ -221,13 +226,11 @@ export function ImportDialog({ onClose }: Props) {
         {state.step === "password" && (
           <label className="flex flex-col gap-1">
             <span className="text-muted">{strings.import.password}</span>
-            <input
+            <SecretInput
               autoFocus
-              type="password"
-              autoComplete="off"
               aria-label={strings.import.password}
               value={password}
-              onChange={(e) => setPassword(e.target.value)}
+              onValueChange={setPassword}
               className="w-full rounded-sm border border-border bg-bg px-2 py-1 outline-none focus-visible:focus-ring"
             />
             <span className="text-xs text-muted">{strings.import.passwordHint}</span>

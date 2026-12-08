@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use super::meta::{ColumnInfo, TableInfo};
 use super::query::{Builder, SqlParam, Statement};
-use super::sql::{qualified, quote_ident};
+use super::sql::{qualified, quote_ident, quote_literal};
 use super::{Dialect, ObjectKind};
 use crate::error::{AppError, AppResult, ErrorKind};
 use crate::value::{BYTES_PREVIEW, CellValue, decode_hex};
@@ -267,25 +267,19 @@ fn cell_select(d: Dialect, info: &TableInfo, key: &RowKey, expr: &str) -> AppRes
     Ok(b.finish())
 }
 
-/// The statement with each parameter replaced by an escaped literal (`'…'`, `'` doubled;
-/// MySQL also doubles `\`). PostgreSQL writes a text with a backslash as `E'…'` with `\`
-/// doubled and bytes as `E'\\x…'`, so the preview reads the same whatever
-/// `standard_conforming_strings` is; bytes are `X'…'` on MySQL and SQLite. Same literals as
-/// the frontend's `quoteString`/`bytesLiteral` (src/lib/sqlIdent.ts). Quoted identifiers,
-/// literals and comments (`--` to the end of the line, `/* … */`) are copied as they are.
-/// For display only: never executed.
+/// The statement with each parameter replaced by an escaped literal (texts through
+/// `sql::quote_literal`: `'…'`, `'` doubled; MySQL also doubles `\`). PostgreSQL writes a
+/// text with a backslash as `E'…'` with `\` doubled and bytes as `E'\\x…'`, so the preview
+/// reads the same whatever `standard_conforming_strings` is; bytes are `X'…'` on MySQL and
+/// SQLite. Same literals as the frontend's `quoteString`/`bytesLiteral` (src/lib/sqlIdent.ts).
+/// Quoted identifiers, literals and comments (`--` to the end of the line, `/* … */`) are
+/// copied as they are. For display only: never executed.
 pub fn render_preview(d: Dialect, stmt: &Statement) -> String {
     let literal = |p: &SqlParam| match p {
         // MySQL treats `\` as an escape under its default sql_mode: doubled, so the preview
         // never shows another value (or a quote that closes the literal). Under
         // NO_BACKSLASH_ESCAPES the preview shows the backslashes doubled.
-        SqlParam::Text(t) if d == Dialect::MySql => {
-            format!("'{}'", t.replace('\\', "\\\\").replace('\'', "''"))
-        }
-        SqlParam::Text(t) if d == Dialect::Postgres && t.contains('\\') => {
-            format!("E'{}'", t.replace('\\', "\\\\").replace('\'', "''"))
-        }
-        SqlParam::Text(t) => format!("'{}'", t.replace('\'', "''")),
+        SqlParam::Text(t) => quote_literal(d, t, true),
         SqlParam::Bytes(b) => {
             let hex: String = b.iter().map(|x| format!("{x:02x}")).collect();
             match d {

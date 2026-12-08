@@ -5,6 +5,7 @@ import * as ipc from "../../lib/ipc";
 import type { ConnectionConfig, ImportPreview } from "../../lib/types";
 import { useConnections } from "../../stores/connections";
 import { ImportDialog } from "./ImportDialog";
+import { expectModalFocus } from "../../test/modalFocus";
 
 vi.mock("../../lib/ipc");
 
@@ -77,6 +78,17 @@ test("a wrong password shows the error on the first step and retries the same fi
   await user.click(screen.getByRole("button", { name: "Try again" }));
   expect(ipc.importTablePlusPreview).toHaveBeenLastCalledWith("fixture-pass", true);
   expect(await screen.findByRole("list", { name: "Connections to import" })).toBeInTheDocument();
+});
+
+test("the export password is in no attribute of the markup (#372)", async () => {
+  const user = userEvent.setup();
+  vi.mocked(ipc.importTablePlusPreview).mockResolvedValueOnce(preview);
+  const { container } = render(<ImportDialog onClose={vi.fn()} />);
+  await user.type(screen.getByLabelText("Export password"), "fixture-pass");
+  expect(screen.getByLabelText("Export password")).toHaveAttribute("type", "password");
+  expect(container.innerHTML).not.toContain("fixture-pass");
+  await user.click(screen.getByRole("button", { name: "Choose file…" }));
+  expect(ipc.importTablePlusPreview).toHaveBeenCalledWith("fixture-pass", false);
 });
 
 test("Choose another file opens the picker again and a cancelled picker changes nothing", async () => {
@@ -190,7 +202,6 @@ test("unmounting with a pending import discards it", async () => {
   expect(ipc.importTablePlusDiscard).toHaveBeenCalledTimes(1);
 });
 
-
 const startCommit = async (onClose = vi.fn()) => {
   const user = userEvent.setup();
   vi.mocked(ipc.importTablePlusPreview).mockResolvedValue(preview);
@@ -273,4 +284,37 @@ test("closing after a wrong password forgets the remembered file", async () => {
   await user.click(screen.getByRole("button", { name: "Cancel" }));
   expect(ipc.importTablePlusDiscard).toHaveBeenCalledWith(null);
   expect(onClose).toHaveBeenCalledTimes(1);
+});
+
+test("focus: Tab and Shift+Tab stay inside, even from the body, and closing gives the focus back to the opener (#42)", async () => {
+  await expectModalFocus(
+    <ImportDialog onClose={vi.fn()} />,
+  );
+});
+
+test("while the commit runs, Tab and Shift+Tab from the body stay in the dialog and Escape is still refused (#42, #308)", async () => {
+  const user = userEvent.setup();
+  const onClose = vi.fn();
+  vi.mocked(ipc.importTablePlusPreview).mockResolvedValue(preview);
+  render(
+    <>
+      <button type="button">behind</button>
+      <ImportDialog onClose={onClose} />
+      <button type="button">after</button>
+    </>,
+  );
+  await choose(user, "fixture-pass");
+  await screen.findByRole("button", { name: "Import 2 connections" });
+  vi.mocked(ipc.importTablePlusCommit).mockReturnValue(new Promise(() => {}));
+  fireEvent.click(screen.getByRole("button", { name: "Import 2 connections" }));
+  const dialog = screen.getByRole("dialog");
+  for (const shift of [false, true, false]) {
+    act(() => (document.activeElement as HTMLElement).blur());
+    await user.tab({ shift });
+    expect(dialog).toContainElement(document.activeElement as HTMLElement);
+    expect(screen.getByRole("button", { name: "behind" })).not.toHaveFocus();
+  }
+  escape();
+  expect(onClose).not.toHaveBeenCalled();
+  expect(screen.getByRole("button", { name: "Cancel" })).toBeDisabled();
 });
