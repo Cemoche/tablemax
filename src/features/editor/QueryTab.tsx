@@ -163,6 +163,15 @@ export function QueryTab({ workspace, tab }: Props) {
     useWorkspaces.getState().updateTab(wsId, tabId, { sql: textRef.current });
   }, [wsId, tabId]);
 
+  // A remount (the tab changed pane) starts from the text the old editor flushed into the
+  // store on its way out (its cleanup runs before this effect), not from the older prop.
+  useEffect(() => {
+    const sql = currentTab(wsId, tabId)?.sql;
+    if (sql === undefined || sql === textRef.current) return;
+    textRef.current = sql;
+    setText(sql);
+  }, [wsId, tabId]);
+
   // Persist pending text when the tab unmounts (tab switch / close).
   useEffect(
     () => () => {

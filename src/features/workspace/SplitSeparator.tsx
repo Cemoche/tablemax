@@ -12,6 +12,8 @@ interface Props {
   direction: SplitDirection;
   /** The first pane's share of the split box (0 to 1). */
   ratio: number;
+  /** The DOM id of the first pane, whose size the separator sets (`aria-controls`). */
+  controls?: string;
   /** A new share for the first pane: the store clamps and rounds it. */
   onRatio: (ratio: number) => void;
 }
@@ -27,7 +29,7 @@ const bounded = (r: number) => Math.round(Math.min(SPLIT_RATIO_MAX, Math.max(SPL
  * `aria-valuenow` is the first pane's share in percent. Its box is the parent element: a drag
  * moves the share by the pointer's travel over the parent's width (or height).
  */
-export function SplitSeparator({ direction, ratio, onRatio }: Props) {
+export function SplitSeparator({ direction, ratio, controls, onRatio }: Props) {
   const drag = useRef<{ from: number; ratio: number; size: number } | null>(null);
   const across = direction === "right";
   const [less, more] = across ? ["ArrowLeft", "ArrowRight"] : ["ArrowUp", "ArrowDown"];
@@ -72,6 +74,7 @@ export function SplitSeparator({ direction, ratio, onRatio }: Props) {
       role="separator"
       aria-label={strings.workspace.resizePanes}
       aria-orientation={across ? "vertical" : "horizontal"}
+      aria-controls={controls}
       aria-valuenow={percent(ratio)}
       aria-valuemin={percent(SPLIT_RATIO_MIN)}
       aria-valuemax={percent(SPLIT_RATIO_MAX)}
@@ -79,8 +82,9 @@ export function SplitSeparator({ direction, ratio, onRatio }: Props) {
       onPointerDown={onPointerDown}
       onKeyDown={onKeyDown}
       onDoubleClick={() => onRatio(SPLIT_RATIO_DEFAULT)}
-      // A 1 px line with a wider grip on both sides; above the panes so its ring shows.
-      className={`relative z-10 shrink-0 bg-sep outline-none focus-visible:focus-ring before:absolute hover:before:bg-accent/30 ${
+      // A 1 px line with a wider grip on both sides; above the panes so its ring shows; placed
+      // between them by CSS order (WorkspaceView orders the panes 0 and 2).
+      className={`relative z-10 order-1 shrink-0 bg-sep outline-none focus-visible:focus-ring before:absolute hover:before:bg-accent/30 ${
         across
           ? "w-px cursor-col-resize before:inset-y-0 before:-left-1 before:-right-1"
           : "h-px cursor-row-resize before:inset-x-0 before:-top-1 before:-bottom-1"

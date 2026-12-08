@@ -1,6 +1,7 @@
 import { EditorView } from "@codemirror/view";
-import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { useState } from "react";
 import { beforeEach, expect, onTestFinished, test, vi } from "vitest";
 import * as ipc from "../../lib/ipc";
 import { strings } from "../../lib/strings";
@@ -12,9 +13,14 @@ import { useQueryRuns } from "../../stores/queryRuns";
 import { DEFAULT_SETTINGS, useSettings } from "../../stores/settings";
 import { type Tab, type Workspace, useWorkspaces } from "../../stores/workspaces";
 import { tableInfo } from "../../test/tableInfo";
+import type { Catalog } from "../../lib/types";
+import { useConnections } from "../../stores/connections";
+import { AppToolbar } from "../chrome/AppToolbar";
 import type { DataGridProps } from "../grid/DataGrid";
+import { CommandPalette } from "../palette/CommandPalette";
+import { restoreFocus } from "./focusActiveTab";
 import { tabPanelDomId } from "./tabDom";
-import { WorkspaceView } from "./WorkspaceView";
+import { TabContent, WorkspaceView } from "./WorkspaceView";
 
 // Split view (#266): the real table tabs and SQL tabs (CodeMirror) in two panes, the canvas
 // grid stubbed. Two tabs are mounted at once, so every tab shortcut must act once.
@@ -23,6 +29,7 @@ vi.mock("../grid/DataGrid", () => ({
   DataGrid: (p: DataGridProps) => <div data-testid="grid" data-ready={p.editing ? "yes" : "no"} />,
 }));
 vi.mock("../sidebar/Sidebar", () => ({ Sidebar: () => null, useSidebarShortcuts: () => {} }));
+vi.mock("../../lib/windowResize", () => ({ onWindowResized: vi.fn(async () => () => {}) }));
 // CodeMirror measures text ranges, which jsdom does not lay out.
 if (!Range.prototype.getClientRects) {
   Range.prototype.getClientRects = () => [] as unknown as DOMRectList;
@@ -127,7 +134,19 @@ beforeEach(() => {
   vi.mocked(ipc.changesPreview).mockResolvedValue([]);
   vi.mocked(ipc.tableDdl).mockResolvedValue("");
   vi.mocked(ipc.changesApply).mockResolvedValue({ applied: true, affected: [1], failedIndex: null, error: null });
+  useConnections.setState({ items: [] });
 });
+
+/** The SQL editors on screen (their views), in DOM order. */
+const editors = () =>
+  [...document.querySelectorAll<HTMLElement>(".cm-content")].map((el) => EditorView.findFromDOM(el) as EditorView);
+/** Types `text` at the end of an editor's document, as the keyboard would (its change listener sees it). */
+const typeIn = (view: EditorView, text: string) =>
+  act(() => view.dispatch({ changes: { from: view.state.doc.length, insert: text }, userEvent: "input.type" }));
+const sqlOf = (tabId: string) => {
+  const t = current().tabs.find((x) => x.id === tabId);
+  return t?.kind === "query" ? t.sql : undefined;
+};
 
 test("one_pane_renders_as_today: no pane group, no separator, one tab bar and its panel", async () => {
   setup(single());
@@ -160,11 +179,13 @@ test("split_renders_two_panes_with_their_active_tabs", async () => {
 });
 
 test("pointer_or_focus_in_a_pane_focuses_it", async () => {
+  const user = userEvent.setup();
   setup();
   await gridsReady();
-  fireEvent.pointerDown(panelOf(right()));
+  await user.click(panelOf(right()));
   expect(current().split?.focused).toBe(1);
   expect(current().activeTabId).toBe("t2");
+  expect(panelOf(right())).toHaveFocus();
   act(() => within(left()).getByRole("tab", { name: "users" }).focus());
   expect(current().split?.focused).toBe(0);
   expect(current().activeTabId).toBe("t1");
@@ -333,18 +354,20 @@ test("focused_pane_cue_is_not_colour_only: the active capsule is filled in the f
   const user = userEvent.setup();
   setup();
   await gridsReady();
+  // The outline is an inset ring, not a border: the label does not move when the focus swaps.
   const filled = (el: HTMLElement) => {
     expect(el).toHaveClass("bg-tab-sel");
-    expect(el).not.toHaveClass("border");
+    expect(el).not.toHaveClass("ring-1");
   };
   const outlined = (el: HTMLElement) => {
-    expect(el).toHaveClass("border");
+    expect(el).toHaveClass("ring-1", "ring-inset");
     expect(el).not.toHaveClass("bg-tab-sel");
+    expect(el.className).not.toMatch(/\bborder\b/);
   };
   filled(capsule(left(), "users"));
   outlined(capsule(right(), "orders"));
   // An inactive capsule is neither.
-  expect(capsule(left(), "Query 1")).not.toHaveClass("border");
+  expect(capsule(left(), "Query 1")).not.toHaveClass("ring-1");
   await user.keyboard("[F6]");
   outlined(capsule(left(), "users"));
   filled(capsule(right(), "orders"));
@@ -362,7 +385,9 @@ test("stacked_direction_uses_horizontal_separator, the panes named top and botto
   expect(top.parentElement).toHaveClass("flex-col");
   expect(top.style.flexGrow).toBe("0.3");
   expect(bottom.style.flexGrow).toBe("0.7");
-  expect(top.style.minHeight).toBe("160px");
+  // At most half the box each, so a short window never pushes a pane out of view.
+  expect(top.style.minHeight).toBe("min(160px, 50% - 1px)");
+  expect(sep).toHaveAttribute("aria-controls", top.id);
 });
 
 test("the separator moves the split from the keyboard (store ratio, pane sizes)", async () => {
@@ -375,7 +400,9 @@ test("the separator moves the split from the keyboard (store ratio, pane sizes)"
   expect(current().split?.ratio).toBe(0.55);
   expect(left().style.flexGrow).toBe("0.55");
   expect(right().style.flexGrow).toBe("0.45");
-  expect(left().style.minWidth).toBe("280px");
+  expect(left().style.minWidth).toBe("min(280px, 50% - 1px)");
+  expect(right().style.minWidth).toBe("min(280px, 50% - 1px)");
+  expect(sep).toHaveAttribute("aria-controls", left().id);
   await user.keyboard("{End}");
   expect(current().split?.ratio).toBe(0.8);
   // Focusing the separator focuses neither pane's content: the focused pane stays.
@@ -395,4 +422,208 @@ test("Ctrl+Tab cycles the focused pane's tabs only (most recently used first)", 
   expect(current().activeTabId).toBe("q1");
   expect(current().split?.focused).toBe(0);
   expect(current().split?.otherActiveTabId).toBe("t2");
+});
+
+// ---- Review of #407: the store's focused pane and the DOM focus always agree. ----
+
+/** Left: users (a pending row) and items; right: a SQL tab, focused, its editor holding the caret. */
+const Q2: Tab = { id: "q2", kind: "query", title: "Query 2", sql: "select 2", sqlSessionId: null, pane: 1 };
+const items = { schema: "public", name: "items" };
+const T3: Tab = { id: "t3", kind: "table", object: items, title: "items", preview: false };
+const caretRight = () =>
+  ws({
+    tabs: [T1, T3, Q2],
+    activeTabId: "q2",
+    mru: ["q2", "t1", "t3"],
+    split: { direction: "right", ratio: 0.5, focused: 1, otherActiveTabId: "t1" },
+  });
+
+test("safety: a middle click closing a tab of the other pane leaves the keys with the caret (no commit of that pane's table)", async () => {
+  const user = userEvent.setup();
+  useWorkspaces.setState({ workspaces: [caretRight()], activeWorkspaceId: "w1", closeRequest: null });
+  render(
+    <>
+      <AppToolbar workspace={current()} onEditConnection={vi.fn()} />
+      <Live />
+    </>,
+  );
+  await gridsReady(1);
+  act(() => usePendingChanges.getState().addInsert("t1", users));
+  const view = (await editor()) as EditorView;
+  act(() => view.focus());
+  // Middle click on the left pane's "items": it closes, the caret stays in the right editor.
+  await user.pointer({ keys: "[MouseMiddle]", target: within(left()).getByRole("tab", { name: "items" }) });
+  expect(current().tabs.map((t) => t.id)).toEqual(["t1", "q2"]);
+  expect(current().split?.focused).toBe(1);
+  expect(view.hasFocus).toBe(true);
+  // Ctrl+S (save the query, not the left table's commit), Discard, Delete row, Run: none
+  // touches the left table's pending row.
+  await user.keyboard("{Control>}s{/Control}");
+  await user.keyboard("{Escape}"); // the query's Save as… dialog
+  act(() => view.focus());
+  await user.keyboard("{Control>}{Shift>}{Backspace}{/Shift}{/Control}");
+  expect(screen.queryByRole("dialog", { name: strings.grid.discardTitle })).toBeNull();
+  await user.keyboard("{Control>}{Backspace}{/Control}");
+  await user.keyboard("{Control>}{Enter}{/Control}");
+  expect(ipc.changesApply).not.toHaveBeenCalled();
+  expect(usePendingChanges.getState().count("t1")).toBe(1);
+  expect(current().split?.focused).toBe(1);
+  expect(right()).toContainElement(document.activeElement as HTMLElement);
+});
+
+test("a pane focused by the store takes a focus left in the other pane or nowhere, not one outside the panes", async () => {
+  setup();
+  await gridsReady();
+  act(() => panelOf(left()).focus());
+  // orders is open in the right pane: opening it (sidebar, palette) focuses that pane.
+  act(() => useWorkspaces.getState().openTableTab("w1", orders, { preview: true }));
+  expect(current().split?.focused).toBe(1);
+  await waitFor(() => expect(panelOf(right())).toHaveFocus());
+  // Back to the left pane with the focus nowhere: it follows.
+  act(() => (document.activeElement as HTMLElement).blur());
+  act(() => useWorkspaces.getState().openTableTab("w1", users, { preview: true }));
+  await waitFor(() => expect(panelOf(left())).toHaveFocus());
+  // A focus outside the panes (the sidebar, the toolbar) stays there.
+  const outside = document.createElement("button");
+  document.body.append(outside);
+  act(() => outside.focus());
+  act(() => useWorkspaces.getState().openTableTab("w1", orders, { preview: true }));
+  expect(current().split?.focused).toBe(1);
+  expect(outside).toHaveFocus();
+  outside.remove();
+});
+
+test("a press on a spot of the other pane that takes no focus (its tab bar's gap) focuses that pane's content", async () => {
+  const user = userEvent.setup();
+  setup();
+  await gridsReady();
+  act(() => panelOf(left()).focus());
+  await user.pointer({ keys: "[MouseLeft]", target: within(right()).getByRole("tablist", { name: strings.workspace.tabsLabel }) });
+  expect(current().split?.focused).toBe(1);
+  expect(panelOf(right())).toHaveFocus();
+});
+
+test("focus given back by a closing dialog or menu never lands in the pane that is not the focused one", async () => {
+  setup();
+  await gridsReady();
+  const opener = within(left()).getByRole("tab", { name: "users" });
+  act(() => opener.focus());
+  act(() => useWorkspaces.getState().focusPane("w1", 1));
+  await waitFor(() => expect(panelOf(right())).toHaveFocus());
+  act(() => restoreFocus(opener));
+  expect(current().split?.focused).toBe(1);
+  expect(panelOf(right())).toHaveFocus();
+  // In the focused pane it goes back as usual.
+  const there = within(right()).getByRole("tab", { name: "orders" });
+  act(() => restoreFocus(there));
+  expect(there).toHaveFocus();
+});
+
+test("the palette opening a table already open in the other pane leaves that pane focused, the focus in it", async () => {
+  const user = userEvent.setup();
+  vi.mocked(ipc.catalogGet).mockResolvedValue({
+    schema: "public",
+    tables: ["users", "orders"].map((name) => ({ name, kind: "table", columns: [] })),
+  } as Catalog);
+  useWorkspaces.setState({ workspaces: [ws()], activeWorkspaceId: "w1", closeRequest: null });
+  render(
+    <>
+      <Live />
+      <CommandPalette onOpenConnection={vi.fn()} onNewConnection={vi.fn()} onShowConnections={vi.fn()} onOpenSqliteFile={vi.fn()} onShowWorkspace={vi.fn()} />
+    </>,
+  );
+  await gridsReady();
+  act(() => within(left()).getByRole("tab", { name: "users" }).focus());
+  await user.keyboard("{Control>}p{/Control}");
+  await user.type(await screen.findByRole("combobox"), "orders");
+  const option = await waitFor(() => {
+    const o = screen.getAllByRole("option").find((x) => x.getAttribute("data-value")?.startsWith("object:") && /orders/.test(x.textContent ?? ""));
+    expect(o).toBeDefined();
+    return o as HTMLElement;
+  });
+  await user.click(option);
+  await waitFor(() => expect(screen.queryByRole("combobox")).toBeNull());
+  // The palette's give-back runs after a tick: the right pane keeps the focus.
+  await act(() => new Promise((r) => setTimeout(r, 10)));
+  expect(current().split?.focused).toBe(1);
+  expect(current().activeTabId).toBe("t2");
+  expect(right()).toContainElement(document.activeElement as HTMLElement);
+});
+
+// ---- Review of #407: a tab that changes pane stays mounted. ----
+
+test("ending the split keeps the moved SQL tab mounted: same editor, its unsaved text kept", async () => {
+  const user = userEvent.setup();
+  setup(single());
+  await gridsReady(1);
+  await user.keyboard("{Control>}{Shift>}d{/Shift}{/Control}");
+  const added = current().activeTabId as string;
+  const view = (await editor()) as EditorView;
+  typeIn(view, "select 42");
+  // Within the save debounce: the store still has "" for the new tab.
+  expect(sqlOf(added)).toBe("");
+  await user.keyboard("{Control>}{Shift>}d{/Shift}{/Control}");
+  expect(current().split ?? null).toBeNull();
+  expect(view.dom.isConnected).toBe(true);
+  expect(editors()).toEqual([view]);
+  expect(view.state.doc.toString()).toBe("select 42");
+  await waitFor(() => expect(sqlOf(added)).toBe("select 42"));
+});
+
+test("closing the first pane's last tab keeps the second pane's tab mounted", async () => {
+  setup(ws({ tabs: [T1, { ...Q1, pane: 1 }], activeTabId: "q1", mru: ["q1", "t1"], split: { direction: "right", ratio: 0.5, focused: 1, otherActiveTabId: "t1" } }));
+  await gridsReady(1);
+  const view = (await editor()) as EditorView;
+  typeIn(view, " -- kept");
+  act(() => useWorkspaces.getState().closeTab("w1", "t1"));
+  expect(current().split ?? null).toBeNull();
+  expect(view.dom.isConnected).toBe(true);
+  expect(view.state.doc.toString()).toBe("select 1 -- kept");
+  expect(paneGroups()).toEqual([]);
+});
+
+test("ending the split from the second pane keeps its table tab's grid (no reload)", async () => {
+  const user = userEvent.setup();
+  setup();
+  await gridsReady();
+  await user.keyboard("[F6]");
+  const grid = within(right()).getByTestId("grid");
+  const pages = vi.mocked(ipc.tablePage).mock.calls.length;
+  await user.keyboard("{Control>}{Shift>}d{/Shift}{/Control}");
+  expect(current().activeTabId).toBe("t2");
+  expect(screen.getByTestId("grid")).toBe(grid);
+  expect(vi.mocked(ipc.tablePage).mock.calls.length).toBe(pages);
+});
+
+test("a SQL tab remounted elsewhere starts from the text its old editor flushed, not from the older prop", async () => {
+  useWorkspaces.setState({ workspaces: [single({ activeTabId: "q1", mru: ["q1", "t1", "t2"] })], activeWorkspaceId: "w1" });
+  let move = () => {};
+  /** The tab's content, moved to another parent (a remount) on `move`, as a change of pane may do. */
+  function Host() {
+    const [moved, setMoved] = useState(false);
+    move = () => setMoved(true);
+    const w = useWorkspaces((s) => s.workspaces[0]);
+    const tab = w.tabs.find((t) => t.id === "q1") as Tab;
+    const content = <TabContent workspace={w} tab={tab} />;
+    return moved ? <section>{content}</section> : <div>{content}</div>;
+  }
+  render(<Host />);
+  const view = (await editor()) as EditorView;
+  typeIn(view, " + 41");
+  // Within the save debounce: the new editor mounts with the store's older text as its prop.
+  expect(sqlOf("q1")).toBe("select 1");
+  act(() => move());
+  const fresh = editors()[0];
+  expect(fresh).not.toBe(view);
+  await waitFor(() => expect(fresh.state.doc.toString()).toBe("select 1 + 41"));
+  expect(sqlOf("q1")).toBe("select 1 + 41");
+});
+
+// ---- Review of #407: nits. ----
+
+test("a disconnected split workspace shows one Reconnect, in the first pane", async () => {
+  setup(ws({ status: "disconnected" }));
+  const reconnect = screen.getAllByRole("button", { name: strings.session.reconnect });
+  expect(reconnect).toHaveLength(1);
+  expect(left()).toContainElement(reconnect[0]);
 });

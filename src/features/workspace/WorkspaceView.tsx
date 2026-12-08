@@ -1,3 +1,4 @@
+import { type CSSProperties, useEffect } from "react";
 import { type KeymapActionId, alternateShortcuts, useAction, useEffectiveShortcut } from "../../lib/keymap";
 import { formatShortcut } from "../../lib/platform";
 import { useShortcut } from "../../lib/shortcuts";
@@ -16,9 +17,11 @@ import {
 import { QueryTab } from "../editor/QueryTab";
 import { TableDataTab } from "../grid/TableDataTab";
 import { Sidebar, useSidebarShortcuts } from "../sidebar/Sidebar";
-import { focusActiveTab } from "./focusActiveTab";
+import { focusActiveTab, inUnfocusedPane } from "./focusActiveTab";
+import { usePaneSlots } from "./paneSlots";
 import { PaneView } from "./PaneView";
 import { SplitSeparator } from "./SplitSeparator";
+import { paneDomId } from "./tabDom";
 import { TabSwitcher } from "./TabSwitcher";
 import { useNavigationShortcuts } from "./navigation";
 
@@ -93,9 +96,14 @@ interface Props {
   connectError?: string | null;
 }
 
-/** The minimum size of a pane of a split workspace, beside the other (width) or stacked (height). */
-const PANE_MIN_WIDTH = 280;
-const PANE_MIN_HEIGHT = 160;
+/**
+ * The minimum size of a pane of a split workspace, beside the other (width) or stacked
+ * (height); never more than half the split box, so that on a narrow window (a wide sidebar
+ * at the 960 px minimum) both panes stay on screen, their contents clipped or scrolled
+ * inside them, rather than the second pane pushed out of view.
+ */
+const PANE_MIN_WIDTH = "min(280px, calc(50% - 1px))";
+const PANE_MIN_HEIGHT = "min(160px, calc(50% - 1px))";
 
 export function WorkspaceView({ workspace, connectError = null }: Props) {
   const openQueryTab = useWorkspaces((s) => s.openQueryTab);
@@ -145,11 +153,23 @@ export function WorkspaceView({ workspace, connectError = null }: Props) {
   };
   useAction("pane.focusNext", otherPane, { enabled: !!split });
   useAction("pane.focusPrevious", otherPane, { enabled: !!split });
+  // The store's focused pane and the DOM focus always agree (PaneView makes the focus in a
+  // pane focus it). When the store focuses the other pane itself (a tab shown there from the
+  // sidebar, the palette, back / forward), a focus left in the pane it leaves, or nowhere,
+  // follows into it: no key may act in one pane while the caret is in the other. A focus
+  // outside the panes (sidebar, toolbar, a dialog) stays where it is.
+  const focused = split ? split.focused : null;
+  useEffect(() => {
+    if (focused === null) return;
+    const el = document.activeElement;
+    if (!el || el === document.body || inUnfocusedPane(el)) focusActiveTab();
+  }, [focused]);
+  const { slots, dom } = usePaneSlots(workspace);
 
-  /** What a pane shows: its active tab's content, or what stands in for it. */
+  /** What a pane shows: its active tab's content, or what stands in for it (one Reconnect, in the first pane). */
   const body = (pane: PaneIndex) => {
     const tab = workspace.tabs.find((t) => t.id === paneActiveTabId(workspace, pane)) ?? null;
-    if (!connected) return <Disconnected workspace={workspace} error={connectError} />;
+    if (!connected) return pane === 0 ? <Disconnected workspace={workspace} error={connectError} /> : null;
     if (tab) return <TabContent key={tab.id} workspace={workspace} tab={tab} />;
     return (
       <div className="p-5">
@@ -172,29 +192,39 @@ export function WorkspaceView({ workspace, connectError = null }: Props) {
       </button>
     </div>
   );
-  /** A pane's share of the split box, never under its minimum size. */
-  const paneStyle = (share: number) =>
-    split?.direction === "down"
-      ? { flexGrow: share, flexBasis: 0, minHeight: PANE_MIN_HEIGHT }
-      : { flexGrow: share, flexBasis: 0, minWidth: PANE_MIN_WIDTH };
+  /** A pane's place (CSS order, see usePaneSlots) and share of the split box, never under its minimum size. */
+  const paneStyle = (pane: PaneIndex): CSSProperties | undefined => {
+    if (!split) return undefined;
+    const share = pane === 0 ? split.ratio : Math.round((1 - split.ratio) * 100) / 100;
+    const min = split.direction === "down" ? { minHeight: PANE_MIN_HEIGHT } : { minWidth: PANE_MIN_WIDTH };
+    return { order: pane * 2, flexGrow: share, flexBasis: 0, ...min };
+  };
+  // Each pane renders in a slot that keeps its tab mounted when the tab changes pane (one
+  // keyed list, so a slot never remounts for its place).
+  const panes = dom.map((slot) => {
+    const pane = slots.indexOf(slot) as PaneIndex;
+    return (
+      <PaneView key={slot} workspace={workspace} pane={pane} banner={pane === 0 ? notice : null} style={paneStyle(pane)}>
+        {body(pane)}
+      </PaneView>
+    );
+  });
+  const separator = split && (
+    <SplitSeparator
+      key="separator"
+      direction={split.direction}
+      ratio={split.ratio}
+      controls={paneDomId(id, 0)}
+      onRatio={(r) => setSplitRatio(id, r)}
+    />
+  );
 
   return (
     <div className="flex h-full min-h-0 flex-col">
       <div className="flex min-h-0 flex-1">
         {connected && sidebarVisible && <Sidebar workspace={workspace} />}
-        {/* The first pane keeps its place (its tab stays mounted) when the split starts or ends. */}
         <div className={`flex min-h-0 min-w-0 flex-1 ${split?.direction === "down" ? "flex-col" : "flex-row"}`}>
-          <PaneView workspace={workspace} pane={0} banner={notice} style={split ? paneStyle(split.ratio) : undefined}>
-            {body(0)}
-          </PaneView>
-          {split && (
-            <>
-              <SplitSeparator direction={split.direction} ratio={split.ratio} onRatio={(r) => setSplitRatio(id, r)} />
-              <PaneView workspace={workspace} pane={1} style={paneStyle(Math.round((1 - split.ratio) * 100) / 100)}>
-                {body(1)}
-              </PaneView>
-            </>
-          )}
+          {[panes[0], separator, panes[1]].filter(Boolean)}
         </div>
         <TabSwitcher workspace={workspace} />
       </div>

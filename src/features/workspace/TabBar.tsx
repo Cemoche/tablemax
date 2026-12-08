@@ -46,7 +46,7 @@ const iconButton = `flex size-7 shrink-0 items-center justify-center rounded-md 
  * tab menu (New tab / Close / Close others / Rename…).
  *
  * Split view: one bar per pane, with that pane's tabs and active tab. The active capsule is
- * filled in the focused pane and outlined in the other (a shape, not only a colour).
+ * filled in the focused pane and outlined (an inset ring) in the other: a shape, not only a colour.
  */
 export function TabBar({ workspace, pane = 0 }: { workspace: Workspace; pane?: PaneIndex }) {
   const activateTab = useWorkspaces((s) => s.activateTab);
@@ -200,7 +200,8 @@ export function TabBar({ workspace, pane = 0 }: { workspace: Workspace; pane?: P
                 active
                   ? paneFocused
                     ? "bg-tab-sel text-text"
-                    : "border border-text-2 text-text"
+                    : // An inset ring, not a border: the label stays put when the focus swaps panes.
+                      "ring-1 ring-inset ring-text-2 text-text"
                   : "bg-tab text-tab-text hover:text-text"
               }`}
               onMouseDown={(e) => {
