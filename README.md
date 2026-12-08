@@ -266,7 +266,9 @@ threshold), **Editor** (Auto LIMIT), **Fonts & Themes** (System / Light / Dark, 
 size** 90 % to 130 %, data and editor font sizes, editor font) and **Keymap**, where the
 shortcuts below can be changed (**Change**, then press the new combination; one already in
 use is refused) or reset. The grid's plain keys are fixed: `Enter` (Quick Look), `Space`
-(row details), `Delete` (delete rows), `Esc` and `Ctrl+click`.
+(row details), `Delete` (delete rows), `Esc` and `Ctrl+click`. So are the keys it keeps
+while it has the focus (`Ctrl+A`, `Ctrl+Enter`, `Ctrl` / `Ctrl+Shift` / `Alt` with an arrow,
+`Esc` with any modifier): Settings refuses them for the other actions.
 
 The defaults, on Linux and Windows. On macOS `Ctrl` is `⌘` and `Alt` is `⌥`, except
 `Ctrl+Tab`, `Ctrl+Shift+Tab` and `Ctrl+Space`, which stay `Ctrl`; the other macOS
