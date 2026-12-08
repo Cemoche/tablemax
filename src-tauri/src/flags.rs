@@ -1,5 +1,5 @@
 //! Experimental features, switched on by the `TABLEMAX_EXPERIMENTAL` environment variable
-//! (a comma-separated list such as `mongodb,clickhouse`). Until MongoDB or ClickHouse
+//! (a comma-separated list such as `mongodb,redis`). Until MongoDB, Redis or ClickHouse
 //! leaves this state it exists for the user only when the variable names it.
 
 use serde::Serialize;
@@ -31,6 +31,21 @@ pub fn ensure_mongodb_enabled(enabled: bool) -> AppResult<()> {
     }
 }
 
+/// Refuses a Redis connection while the feature is off (`enabled` is
+/// `experimental("redis")`).
+pub fn ensure_redis_enabled(enabled: bool) -> AppResult<()> {
+    if enabled {
+        Ok(())
+    } else {
+        Err(AppError::new(
+            ErrorKind::Invalid,
+            format!(
+                "Redis support is experimental and switched off; set {ENV_VAR}=redis to use it"
+            ),
+        ))
+    }
+}
+
 /// Refuses a ClickHouse connection while the feature is off (`enabled` is
 /// `experimental("clickhouse")`).
 pub fn ensure_clickhouse_enabled(enabled: bool) -> AppResult<()> {
@@ -51,12 +66,14 @@ pub fn ensure_clickhouse_enabled(enabled: bool) -> AppResult<()> {
 #[serde(rename_all = "camelCase")]
 pub struct AppFlags {
     pub mongodb: bool,
+    pub redis: bool,
     pub clickhouse: bool,
 }
 
 pub fn app_flags() -> AppFlags {
     AppFlags {
         mongodb: experimental("mongodb"),
+        redis: experimental("redis"),
         clickhouse: experimental("clickhouse"),
     }
 }
@@ -81,6 +98,37 @@ mod tests {
         let err = ensure_mongodb_enabled(false).unwrap_err();
         assert_eq!(err.kind, ErrorKind::Invalid);
         assert!(err.message.contains("MongoDB support is experimental"));
+    }
+
+    #[test]
+    fn redis_flag_parsing_and_refusal() {
+        assert!(experimental_in(Some("mongodb,redis"), "redis"));
+        assert!(experimental_in(Some(" redis "), "redis"));
+        assert!(!experimental_in(Some("mongodb"), "redis"));
+        assert!(!experimental_in(Some("redis7,valkey"), "redis"));
+        assert!(ensure_redis_enabled(true).is_ok());
+        let err = ensure_redis_enabled(false).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Invalid);
+        assert!(
+            err.message.contains("Redis support is experimental"),
+            "{}",
+            err.message
+        );
+        assert!(
+            err.message.contains("TABLEMAX_EXPERIMENTAL=redis"),
+            "{}",
+            err.message
+        );
+        let wire = serde_json::to_value(AppFlags {
+            mongodb: false,
+            redis: true,
+            clickhouse: false,
+        })
+        .unwrap();
+        assert_eq!(
+            wire,
+            serde_json::json!({"mongodb": false, "redis": true, "clickhouse": false})
+        );
     }
 
     #[test]

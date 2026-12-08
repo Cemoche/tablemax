@@ -1,5 +1,5 @@
 import { expect, test } from "vitest";
-import { defaultSslMode, isLocalHost, tlsRisk } from "./ssl";
+import { defaultSslMode, isLocalHost, sslModesFor, tlsRisk } from "./ssl";
 
 // Same cases as default_ssl_mode_verifies_remote_direct_hosts_only (driver/tls.rs).
 test("remote hosts reached directly default to verifyFull, over SSH to prefer", () => {
@@ -30,6 +30,17 @@ test("look-alikes of local hosts are not local", () => {
   for (const h of ["localhost.example.com", "127.0.0.256", "128.0.0.1", "::2", "127.0.0", "my-localhost"]) {
     expect(isLocalHost(h), h).toBe(false);
   }
+});
+
+// Mirror of ssl_modes_for (driver/tls.rs).
+test("sql_server_ssl_modes", () => {
+  expect(sslModesFor("sqlServer")).toEqual(["disable", "prefer", "require", "verifyFull"]);
+  // The other drivers keep theirs.
+  expect(sslModesFor("postgres")).toEqual(["disable", "prefer", "require", "verifyCa", "verifyFull"]);
+  expect(sslModesFor("sqlite")).toEqual(["disable", "prefer", "require", "verifyCa", "verifyFull"]);
+  expect(sslModesFor("mySql")).toEqual(["disable", "prefer", "require", "verifyFull"]);
+  expect(sslModesFor("mariaDb")).toEqual(["disable", "prefer", "require", "verifyFull"]);
+  expect(sslModesFor("mongoDb")).toEqual(["disable", "require", "verifyFull"]);
 });
 
 test("TLS risk of a mode for a remote host reached directly", () => {

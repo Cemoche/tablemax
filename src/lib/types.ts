@@ -1,10 +1,10 @@
 // TypeScript mirrors of the Rust serde types (all camelCase on the wire).
 // Sources: src-tauri/src/{value,error,store,manager,commands}.rs,
-// driver/{mod,tls,meta,query,dml}.rs and import/{mod,tableplus}.rs.
+// driver/{mod,tls,meta,query,dml,keyvalue}.rs and import/{mod,tableplus}.rs.
 // Pinned by types.shape.test.ts.
 
-export type DriverKind = "postgres" | "mySql" | "mariaDb" | "sqlite" | "mongoDb";
-export type Dialect = "postgres" | "mySql" | "sqlite";
+export type DriverKind = "postgres" | "mySql" | "mariaDb" | "sqlite" | "sqlServer" | "mongoDb" | "redis";
+export type Dialect = "postgres" | "mySql" | "sqlite" | "sqlServer";
 export type EnvTag = "local" | "dev" | "staging" | "prod";
 export type PasswordMode = "keyring" | "ask" | "none";
 /**
@@ -59,7 +59,7 @@ export type CellValue =
 
 /**
  * libpq-style TLS modes (driver/tls.rs). MySQL/MariaDB do not support verifyCa yet;
- * MongoDB offers disable, require and verifyFull only.
+ * MongoDB offers disable, require and verifyFull only; Redis everything but prefer.
  */
 export type SslMode = "disable" | "prefer" | "require" | "verifyCa" | "verifyFull";
 
@@ -106,9 +106,17 @@ export interface MongoSettings {
   options: [string, string][];
 }
 
+/** Redis-only connection settings (store.rs RedisSettings); no secret fields. */
+export interface RedisSettings {
+  /** Splits key names into the sidebar's namespace tree; "" = a flat list. Default ":". */
+  separator: string;
+}
+
 /** Feature flags of the running app (flags.rs AppFlags). */
 export interface AppFlags {
   mongodb: boolean;
+  sqlserver: boolean;
+  redis: boolean;
   clickhouse: boolean;
 }
 
@@ -137,6 +145,8 @@ export interface ConnectionConfig {
   safeMode?: SafeMode | null;
   /** MongoDB settings; null or absent for the other drivers. */
   mongo?: MongoSettings | null;
+  /** Redis settings; null or absent for the other drivers (defaults apply). */
+  redis?: RedisSettings | null;
 }
 
 /** Something an import could not carry over as is (import/tableplus.rs ImportWarning). */
@@ -422,6 +432,8 @@ export type RowCount = { t: "exact"; v: number } | { t: "estimate"; v: number };
 
 /** What the interface may offer on a connection (driver::Capabilities). */
 export interface Capabilities {
+  /** Keys and a command console instead of tables and SQL (Redis). */
+  keyValue: boolean;
   sqlEditor: boolean;
   gridEditing: boolean;
   routines: boolean;
@@ -430,7 +442,7 @@ export interface Capabilities {
   documents: boolean;
   /** The workspace can move to another database (PostgreSQL). */
   databaseSwitch: boolean;
-  /** Its network bytes are counted (`workspace_throughput`): PostgreSQL, MySQL, MariaDB. */
+  /** Its network bytes are counted (`workspace_throughput`): PostgreSQL, MySQL, MariaDB, Redis. */
   throughput: boolean;
   /** Tables can be altered, truncated and dropped (`driver::structure_editing_ready`). */
   structureEditing: boolean;
@@ -451,7 +463,7 @@ export interface Throughput {
 export interface WorkspaceInfo {
   workspaceId: string;
   connectionId: string;
-  /** Null for a connection without SQL (documents). */
+  /** Null for a connection without SQL (documents, keys). */
   dialect: Dialect | null;
   capabilities: Capabilities;
   serverVersion: string;
@@ -463,6 +475,111 @@ export type ExecEvent =
   | { event: "statementStarted"; data: { index: number } }
   | { event: "statementFinished"; data: { index: number; outcome: StatementOutcome } }
   | { event: "statementFailed"; data: { index: number; error: AppError } }
+  | { event: "batchFinished"; data: { cancelled: boolean } };
+
+// ---- Key-value family (driver/keyvalue.rs): Redis keys, values and console ----
+// A key travels in an escaped form (driver/redis/key.rs): UTF-8 text as is, "\\" for a
+// backslash, "\xHH" for a control byte or a byte that is not UTF-8. A logical database is
+// the schema "db<n>"; an open key is ObjectRef { schema: "db3", name: <escaped key> }.
+
+/** The keys of one logical database. */
+export interface DbKeyspace {
+  /** "db<n>". */
+  schema: string;
+  keys: number;
+  /** Keys with a TTL. */
+  expires: number;
+}
+
+/** One step of a key scan (SCAN, never KEYS). */
+export interface KeyScan {
+  /** "0" to start; the previous page's `cursor` to go on. */
+  cursor: string;
+  /** What the user typed; "" = every key. */
+  search: string;
+  /** A Redis type ("string", "hash"…) to keep only; null = every type. */
+  kind: string | null;
+}
+
+export interface KeyEntry {
+  /** Escaped form. */
+  key: string;
+  /** Redis type (TYPE). */
+  kind: string;
+  /** Time to live in milliseconds; null = no expiry. */
+  ttlMs: number | null;
+}
+
+export interface KeyScanPage {
+  keys: KeyEntry[];
+  /** Where the next page starts; "0" = the scan is over. A string: it may exceed 2^53. */
+  cursor: string;
+}
+
+/** The header of a key tab; a field the server refuses (ACL) or does not know is null. */
+export interface KeyInfo {
+  key: string;
+  kind: string;
+  ttlMs: number | null;
+  /** Bytes of a string, elements of a collection. */
+  length: number | null;
+  encoding: string | null;
+  memoryBytes: number | null;
+}
+
+/** One page of a collection value (hash, list, set, zset, stream). */
+export interface ValueRequest {
+  /** "" = the start; else the previous page's `next`. */
+  from: string;
+  count: number;
+  /** Hash fields and set members only. */
+  search: string;
+}
+
+export interface ValuePage {
+  result: ResultSet;
+  /** Where the next page starts; null = no more. */
+  next: string | null;
+  /** Elements of the whole value, when known. */
+  total: number | null;
+}
+
+/** A string value: exact bytes in base64, cut at the asked maximum. */
+export interface StringValue {
+  /** Bytes of the whole value. */
+  len: number;
+  base64: string;
+  truncated: boolean;
+}
+
+/** A console reply (RESP2), capped for the interface. */
+export type RespReply =
+  | { t: "nil" }
+  | { t: "int"; v: number }
+  /** An integer beyond ±(2^53 − 1), in decimal. */
+  | { t: "bigInt"; v: string }
+  | { t: "simple"; v: string }
+  /** `text`: UTF-8, else the escaped form (`binary`); `len` = bytes of the whole value. */
+  | { t: "bulk"; v: { text: string; len: number; binary: boolean; truncated: boolean } }
+  | { t: "error"; v: string }
+  /** `len` = elements of the whole reply. */
+  | { t: "array"; v: { items: RespReply[]; len: number; truncated: boolean } };
+
+/** What a console command may do (spec R11): its safe-mode guard. */
+export type CommandClass = "read" | "write" | "admin" | "refused";
+
+export interface CommandCheck {
+  class: CommandClass;
+  /** Why a refused command is never sent. */
+  reason: string | null;
+}
+
+/** Streamed by consoleRun; `index` is the position in the list of lines sent. */
+export type ConsoleEvent =
+  | { event: "commandStarted"; data: { index: number } }
+  /** `db`: the console's database after the command (SELECT moves it). */
+  | { event: "commandFinished"; data: { index: number; reply: RespReply; elapsedMs: number; db: number } }
+  | { event: "commandFailed"; data: { index: number; error: AppError } }
   | { event: "batchFinished"; data: { cancelled: boolean } };
 
 // settings.rs (camelCase on the wire).

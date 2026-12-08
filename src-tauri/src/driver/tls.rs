@@ -68,10 +68,21 @@ pub fn default_ssl_mode(host: &str, over_ssh: bool) -> SslMode {
     }
 }
 
+/// [`default_ssl_mode`] for a driver. Redis has no `Prefer` (its TLS is not negotiated
+/// in the protocol): `Disable` for a local host or through an SSH tunnel.
+pub fn default_ssl_mode_for(kind: DriverKind, host: &str, over_ssh: bool) -> SslMode {
+    match kind {
+        DriverKind::Redis if over_ssh || is_local_host(host) => SslMode::Disable,
+        DriverKind::Redis => SslMode::VerifyFull,
+        _ => default_ssl_mode(host, over_ssh),
+    }
+}
+
 /// The SSL modes a driver offers: MySQL/MariaDB have no `VerifyCa` (mysql_async), MongoDB
 /// only `Disable`, `Require` and `VerifyFull` (the `mongodb` crate cannot verify a
 /// certificate without verifying the host name), ClickHouse no `Prefer` (HTTP and HTTPS
-/// are two ports: there is nothing to fall back to).
+/// are two ports: there is nothing to fall back to), Redis no `Prefer` (TLS or not is
+/// decided before the first byte: there is nothing to fall back from).
 pub fn ssl_modes_for(kind: DriverKind) -> &'static [SslMode] {
     use SslMode::*;
     match kind {
@@ -79,6 +90,7 @@ pub fn ssl_modes_for(kind: DriverKind) -> &'static [SslMode] {
         DriverKind::MySql | DriverKind::MariaDb => &[Disable, Prefer, Require, VerifyFull],
         DriverKind::ClickHouse => &[Disable, Require, VerifyCa, VerifyFull],
         DriverKind::MongoDb => &[Disable, Require, VerifyFull],
+        DriverKind::Redis => &[Disable, Require, VerifyCa, VerifyFull],
     }
 }
 
@@ -563,6 +575,51 @@ mod clickhouse_tests {
                 SslMode::VerifyFull
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod redis_tests {
+    use super::*;
+
+    #[test]
+    fn ssl_modes_and_defaults_for_redis() {
+        assert_eq!(
+            ssl_modes_for(DriverKind::Redis),
+            [
+                SslMode::Disable,
+                SslMode::Require,
+                SslMode::VerifyCa,
+                SslMode::VerifyFull
+            ]
+        );
+        let k = DriverKind::Redis;
+        for h in ["cache.example.com", "10.0.0.5", "redis7"] {
+            let direct = default_ssl_mode_for(k, h, false);
+            assert_eq!(direct, SslMode::VerifyFull, "{h}");
+            assert_eq!(default_ssl_mode_for(k, h, true), SslMode::Disable, "{h}");
+        }
+        for h in ["localhost", "127.0.0.1", "::1", "[::1]"] {
+            assert_eq!(default_ssl_mode_for(k, h, false), SslMode::Disable, "{h}");
+            assert_eq!(default_ssl_mode_for(k, h, true), SslMode::Disable, "{h}");
+        }
+        let hosts = [
+            ("localhost", false),
+            ("db.example.com", false),
+            ("db.example.com", true),
+        ];
+        // Every Redis default is a mode Redis offers.
+        for (h, ssh) in hosts {
+            let mode = default_ssl_mode_for(k, h, ssh);
+            assert!(ssl_modes_for(k).contains(&mode), "{h} {ssh}");
+        }
+        // The other drivers keep `default_ssl_mode`.
+        for kind in [DriverKind::Postgres, DriverKind::MySql, DriverKind::MongoDb] {
+            for (h, ssh) in hosts {
+                let mode = default_ssl_mode_for(kind, h, ssh);
+                assert_eq!(mode, default_ssl_mode(h, ssh), "{kind:?} {h}");
+            }
+        }
     }
 }
 

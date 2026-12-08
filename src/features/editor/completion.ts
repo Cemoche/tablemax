@@ -1,5 +1,5 @@
 import type { Completion, CompletionContext, CompletionResult, CompletionSource } from "@codemirror/autocomplete";
-import { MySQL, PostgreSQL, SQLite, keywordCompletionSource } from "@codemirror/lang-sql";
+import { MSSQL, MySQL, PostgreSQL, type SQLDialect, SQLite, keywordCompletionSource } from "@codemirror/lang-sql";
 import type { Text } from "@codemirror/state";
 import { isReservedWord, quoteIdentIfNeeded } from "../../lib/sqlIdent";
 import { strings } from "../../lib/strings";
@@ -18,7 +18,7 @@ export interface CompletionOptions {
   loadSchema?: (schema: string) => Promise<Catalog | null>;
 }
 
-const LANG = { postgres: PostgreSQL, mySql: MySQL, sqlite: SQLite } as const;
+const LANG: Record<Dialect, SQLDialect> = { postgres: PostgreSQL, mySql: MySQL, sqlite: SQLite, sqlServer: MSSQL };
 
 const keywordCache = new Map<Dialect, Completion[]>();
 /** The dialect's keywords, types and builtins as lang-sql knows them, upper-cased. */
