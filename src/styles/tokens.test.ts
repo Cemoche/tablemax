@@ -268,7 +268,7 @@ test("connection list rows: the subtitle reads 4.5:1 at rest, hovered and select
   }
 });
 
-test("sql_editor_contrast: the SQL text colours read 4.5:1 on the editor and on the current-statement band, in both themes (#89)", () => {
+test("sql_editor_contrast: the SQL text colours read 4.5:1 on the editor, the current-statement band and the selection, in both themes (#89, #156)", () => {
   const SQL_TEXT = ["--sql-keyword", "--sql-function", "--sql-number", "--sql-string", "--sql-comment"];
   for (const selector of [LIGHT, DARK_MEDIA, DARK_FORCED]) {
     const v = { ...values(LIGHT), ...values(selector) };
@@ -276,7 +276,8 @@ test("sql_editor_contrast: the SQL text colours read 4.5:1 on the editor and on 
       expect(values(selector)[t], `${selector} ${t}`).toMatch(/^#[0-9A-F]{6}$/i);
     }
     for (const fg of SQL_TEXT) {
-      for (const bg of ["--content", "--sql-current"]) {
+      // Selected text keeps its colour (the selection is drawn under it): it reads there too (#156).
+      for (const bg of ["--content", "--sql-current", "--sql-selection"]) {
         expect(contrastRatio(v[fg], v[bg]), `${selector} ${fg} on ${bg}`).toBeGreaterThanOrEqual(4.5);
       }
     }

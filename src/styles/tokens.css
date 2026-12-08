@@ -118,12 +118,13 @@
   --status-error: #C62828;
   /* SQL editor colours (spec §5.1, #89): keywords, functions (builtins), numbers, strings,
      comments; the statement under the cursor ("current query") and the selection. The text
-     colours are §5.1's hues retuned to 4.5:1 on --content and on --sql-current. */
-  --sql-keyword: #266EAA;
-  --sql-function: #2D7931;
+     colours are §5.1's hues retuned to 4.5:1 on --content, on --sql-current and on
+     --sql-selection (#156: selected text keeps its colour). */
+  --sql-keyword: #256CA7;
+  --sql-function: #2C7730;
   --sql-number: #1D00FF;
-  --sql-string: #CB2357;
-  --sql-comment: #007C27;
+  --sql-string: #C72255;
+  --sql-comment: #007A26;
   --sql-current: #F3EEDE;
   --sql-selection: #FFEA84;
   /* Not in §5.1: status colors, kept until the components using them are redone. */
@@ -249,11 +250,11 @@
     --icon-view: #B58CFF;
     --status-connecting: #F0B429;
     --status-error: #FF8A8A;
-    --sql-keyword: #63A5DC;
-    --sql-function: #7CB342;
-    --sql-number: #BC87FF;
-    --sql-string: #D58C8C;
-    --sql-comment: #00BA3B;
+    --sql-keyword: #7BB3E1;
+    --sql-function: #85BD4B;
+    --sql-number: #C698FF;
+    --sql-string: #DB9D9D;
+    --sql-comment: #00C840;
     --sql-current: #30363F;
     --sql-selection: #003F84;
     --danger: #ff6b6b;
@@ -338,11 +339,11 @@
   --icon-view: #B58CFF;
   --status-connecting: #F0B429;
   --status-error: #FF8A8A;
-  --sql-keyword: #63A5DC;
-  --sql-function: #7CB342;
-  --sql-number: #BC87FF;
-  --sql-string: #D58C8C;
-  --sql-comment: #00BA3B;
+  --sql-keyword: #7BB3E1;
+  --sql-function: #85BD4B;
+  --sql-number: #C698FF;
+  --sql-string: #DB9D9D;
+  --sql-comment: #00C840;
   --sql-current: #30363F;
   --sql-selection: #003F84;
   --danger: #ff6b6b;
