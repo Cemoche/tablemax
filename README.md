@@ -299,6 +299,37 @@ last bullet).
   session's client character set is `big5`, `cp932`, `gb18030`, `gbk` or `sjis` (run
   `SET NAMES utf8mb4` to go back).
 
+## Safe mode
+
+Each connection has a safe mode, set in its form or from the toolbar: **Off**, **Confirm
+writes** or **Confirm all queries**. A connection tagged `prod` uses **Confirm writes**
+unless you choose another one. The statements that need a confirmation are shown in a
+dialog and nothing of the batch is sent until you confirm; grid commits go through the same
+dialog.
+
+With **Confirm writes**, a statement runs without asking only when TableMax is sure that it
+reads: `SELECT`, `WITH`, `VALUES`, `SHOW`, and `EXPLAIN` without `ANALYZE`. Everything else
+asks, and so does a query that:
+
+- writes or locks anyway (`SELECT … INTO`, `SELECT … FOR UPDATE`, a `WITH` holding an
+  `UPDATE`);
+- calls a built-in function known to act on the server or on other sessions:
+  `pg_terminate_backend`, `pg_cancel_backend`, `nextval`, `setval`, `set_config`, advisory
+  locks, large object writers, `dblink`…; MySQL / MariaDB `GET_LOCK` and MariaDB sequences;
+  SQLite `load_extension`;
+- TableMax cannot read with certainty.
+
+**Known limit: your own functions are not recognised.** TableMax knows built-in functions
+by name; it cannot know what other code does. A `SELECT` that calls a user-defined
+function, reads a view built on one, or calls a function of an extension that is not in its
+list (pg_cron `cron.schedule`, PostGIS `DropGeometryTable`, TimescaleDB, pg_net…) is taken
+for a read and runs without a confirmation. Only **Confirm all queries** covers these.
+Functions that only read a server file (`pg_read_file`, `LOAD_FILE`) or wait (`pg_sleep`,
+`SLEEP`) are reads too.
+
+The other way round, a name can ask for a confirmation it does not need: in PostgreSQL
+`x.f` calls `f(x)`, so a column named like one of these functions (`t.setval`) asks.
+
 ## Settings and keyboard shortcuts
 
 **Settings** (`Ctrl+,`, or the button at the bottom of the open connections column) has
