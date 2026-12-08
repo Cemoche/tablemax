@@ -170,13 +170,56 @@ pub fn build_change(d: Dialect, info: &TableInfo, c: &RowChange) -> AppResult<St
 /// the schema holds it (`ColumnInfo::default`, the text SQLite stores for it), in
 /// parentheses so it stays one expression, else NULL, which is what an INSERT leaving the
 /// column out writes. The text is the database's own, never the user's; one that holds a
-/// line comment gets its own lines, so the comment cannot reach the WHERE clause.
+/// line comment gets its own lines, so the comment cannot reach the WHERE clause. A default
+/// written as one identifier token is a string to SQLite ([`sqlite_word_default`]): it is
+/// written as a string literal, never read as a column.
 fn default_value(d: Dialect, column: &ColumnInfo) -> String {
     match (d, &column.default) {
         (Dialect::Postgres | Dialect::MySql, _) => "DEFAULT".to_string(),
         (Dialect::Sqlite, None) => "NULL".to_string(),
-        (Dialect::Sqlite, Some(expr)) if expr.contains("--") => format!("(\n{expr}\n)"),
-        (Dialect::Sqlite, Some(expr)) => format!("({expr})"),
+        (Dialect::Sqlite, Some(expr)) => match sqlite_word_default(expr) {
+            Some(word) => format!("('{}')", word.replace('\'', "''")),
+            None if expr.contains("--") => format!("(\n{expr}\n)"),
+            None => format!("({expr})"),
+        },
+    }
+}
+
+/// The string a SQLite default written as a single identifier token stands for:
+/// `DEFAULT "abc"`, `` DEFAULT `abc` ``, `DEFAULT [abc]` and `DEFAULT abc` store `abc` on an
+/// INSERT (SQLite's grammar turns a lone identifier after DEFAULT into a string), except
+/// TRUE / FALSE. The keywords NULL and CURRENT_TIME / _DATE / _TIMESTAMP and anything else
+/// (a literal, an expression) give None: their text is an expression already.
+fn sqlite_word_default(expr: &str) -> Option<String> {
+    let t = expr.trim();
+    // `open … close`, a doubled `close` inside standing for one (none inside `[…]`).
+    let quoted = |open: char, close: char| -> Option<String> {
+        let inner = t.strip_prefix(open)?.strip_suffix(close)?;
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(c) = chars.next() {
+            if c == close && (open == '[' || chars.next() != Some(close)) {
+                return None;
+            }
+            out.push(c);
+        }
+        Some(out)
+    };
+    match t.chars().next()? {
+        '"' => quoted('"', '"'),
+        '`' => quoted('`', '`'),
+        '[' => quoted('[', ']'),
+        c if c.is_alphabetic() || c == '_' || !c.is_ascii() => {
+            let word = t
+                .chars()
+                .all(|c| c.is_alphanumeric() || c == '_' || c == '$' || !c.is_ascii());
+            let keyword = matches!(
+                t.to_ascii_lowercase().as_str(),
+                "true" | "false" | "null" | "current_time" | "current_date" | "current_timestamp"
+            );
+            (word && !keyword).then(|| t.to_string())
+        }
+        _ => None,
     }
 }
 
@@ -682,6 +725,42 @@ mod tests {
             s.sql,
             "UPDATE \"main\".\"order\" SET \"note\" = (\n1 + 2 -- three\n), \"data\" = NULL WHERE \"id\" = ? AND \"code\" = ?"
         );
+
+        // A default written as one identifier token (quoted or bare) is a string to SQLite
+        // (an INSERT stores its text), never a column: it is written as a string literal.
+        let note = |default: &str| {
+            let mut t = info("main");
+            t.columns[3].default = Some(default.into());
+            let c = RowChange::Update {
+                key: std_key(),
+                set: set(&[("note", EditValue::Default)]),
+            };
+            let sql = build_change(Dialect::Sqlite, &t, &c).unwrap().sql;
+            let rhs = sql.split(" WHERE ").next().unwrap();
+            rhs.strip_prefix(r#"UPDATE "main"."order" SET "note" = "#)
+                .unwrap()
+                .to_string()
+        };
+        assert_eq!(note(r#""abc""#), "('abc')");
+        assert_eq!(note(r#""it's ""x""""#), r#"('it''s "x"')"#);
+        assert_eq!(note("hello"), "('hello')");
+        assert_eq!(note("`a``b`"), "('a`b')");
+        assert_eq!(note("[x y]"), "('x y')");
+        // Literals and keywords keep their meaning.
+        for kept in [
+            "'abc'",
+            "7",
+            "-1.5",
+            "TRUE",
+            "false",
+            "NULL",
+            "CURRENT_TIMESTAMP",
+            "current_date",
+            "X'00'",
+            "\"a\" || 'b'",
+        ] {
+            assert_eq!(note(kept), format!("({kept})"), "{kept}");
+        }
     }
 
     #[test]

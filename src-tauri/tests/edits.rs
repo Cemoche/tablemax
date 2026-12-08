@@ -549,31 +549,36 @@ async fn default_in_an_update() {
     for fx in all_fixtures().await {
         let t = fx.q("ud");
         // SQLite keeps a default's text as written, a comment included: it must not reach
-        // the rest of the UPDATE.
+        // the rest of the UPDATE. A default written as one identifier (quoted or bare) is a
+        // string to SQLite, never a column: "s" is not the column s, "a" not the column a.
         let ddl = fx.pick(
             "id int PRIMARY KEY, a text, b varchar(20) NOT NULL DEFAULT 'dflt', c int DEFAULT 7, \
              e int DEFAULT (2 * 3)",
             "id int PRIMARY KEY, a text, b varchar(20) NOT NULL DEFAULT 'dflt', c int DEFAULT 7, \
              e int DEFAULT (2 * 3)",
             "id INTEGER PRIMARY KEY, a TEXT, b TEXT NOT NULL DEFAULT 'dflt', c INTEGER DEFAULT 7, \
-             e INTEGER DEFAULT (2 * 3 -- six\n)",
+             e INTEGER DEFAULT (2 * 3 -- six\n), s TEXT DEFAULT \"s\", g TEXT DEFAULT hello, \
+             h TEXT DEFAULT \"a\"",
         );
+        let sqlite = fx.d() == Dialect::Sqlite;
         fx.run(&format!("CREATE TABLE {t} ({ddl})")).await;
         fx.run(&format!(
             "INSERT INTO {t} (id, a, b, c, e) VALUES (1, 'x', 'y', 1, 1), (2, 'x', 'y', 1, 1)"
         ))
         .await;
+        if sqlite {
+            fx.run(&format!("UPDATE {t} SET s = 'old s', g = 'old g', h = 'old h'"))
+                .await;
+        }
         let k = fx.kind;
         let all_default = || {
-            update(
-                int_key(1),
-                &[
-                    ("a", EditValue::Default),
-                    ("b", EditValue::Default),
-                    ("c", EditValue::Default),
-                    ("e", EditValue::Default),
-                ],
-            )
+            let mut cols = vec!["a", "b", "c", "e"];
+            if sqlite {
+                cols.extend(["s", "g", "h"]);
+            }
+            let pairs: Vec<(&str, EditValue)> =
+                cols.into_iter().map(|c| (c, EditValue::Default)).collect();
+            update(int_key(1), &pairs)
         };
         let preview = fx
             .mgr
@@ -593,6 +598,12 @@ async fn default_in_an_update() {
         assert_eq!(cell(&rs, 1, "a"), CellValue::Text("x".into()), "{k:?}");
         assert_eq!(cell(&rs, 1, "b"), CellValue::Text("y".into()), "{k:?}");
         assert_eq!(int(&cell(&rs, 1, "e")), 1, "{k:?}");
+        if sqlite {
+            assert_eq!(cell(&rs, 0, "s"), CellValue::Text("s".into()));
+            assert_eq!(cell(&rs, 0, "g"), CellValue::Text("hello".into()));
+            assert_eq!(cell(&rs, 0, "h"), CellValue::Text("a".into()));
+            assert_eq!(cell(&rs, 1, "s"), CellValue::Text("old s".into()));
+        }
     }
 }
 
