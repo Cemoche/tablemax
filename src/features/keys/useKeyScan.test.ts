@@ -1,10 +1,10 @@
 import { act, renderHook, waitFor } from "@testing-library/react";
-import { beforeEach, expect, test, vi } from "vitest";
+import { beforeEach, expect, onTestFinished, test, vi } from "vitest";
 import * as ipc from "../../lib/ipc";
 import type { KeyScan, KeyScanPage } from "../../lib/types";
 import { KEY_CAP, useKeyBrowser } from "../../stores/keyBrowser";
 import { type Workspace, useWorkspaces } from "../../stores/workspaces";
-import { useKeyScan } from "./useKeyScan";
+import { TREE_REFRESH_MS, useKeyScan } from "./useKeyScan";
 
 vi.mock("../../lib/ipc");
 
@@ -113,6 +113,75 @@ test("load_all_stops_at_cap: page after page, then no more than KEY_CAP keys and
   act(() => result.current.loadMore());
   act(() => result.current.loadAll());
   expect(ipc.keysScan).toHaveBeenCalledTimes(4);
+});
+
+test("load_all_batches_the_shown_keys: every page is counted, the keys to show change every TREE_REFRESH_MS at most", async () => {
+  let clock = 1_000_000;
+  const now = vi.spyOn(Date, "now").mockImplementation(() => clock);
+  onTestFinished(() => now.mockRestore());
+  const pages = Array.from({ length: 8 }, () => deferred());
+  vi.mocked(ipc.keysScan).mockResolvedValueOnce(page(["k0"], "1"));
+  for (const p of pages) vi.mocked(ipc.keysScan).mockReturnValueOnce(p.promise);
+  const { result } = mount();
+  await waitFor(() => expect(result.current.loaded).toBe(1));
+  const shown: number[] = [];
+  let last = result.current.keys;
+  const next = async (n: number, cursor = String(n + 1)) => {
+    await act(async () => pages[n - 1].resolve(page([`k${n}`], cursor)));
+    if (result.current.keys !== last) shown.push(result.current.keys.length);
+    last = result.current.keys;
+  };
+  act(() => result.current.loadAll());
+  // Three pages in the same half second: counted, not shown.
+  await next(1);
+  await next(2);
+  clock += TREE_REFRESH_MS - 1;
+  await next(3);
+  expect(result.current).toMatchObject({ loaded: 4, loadingAll: true });
+  expect(names(result.current.keys)).toEqual(["k0"]);
+  expect(shown).toEqual([]);
+  // Half a second after the start: the page that arrives brings them all.
+  clock += 1;
+  await next(4);
+  expect(shown).toEqual([5]);
+  await next(5);
+  clock += TREE_REFRESH_MS;
+  await next(6);
+  expect(shown).toEqual([5, 7]);
+  // The end of the scan shows the rest at once.
+  await next(7);
+  await next(8, "0");
+  expect(shown).toEqual([5, 7, 9]);
+  expect(result.current).toMatchObject({ loaded: 9, done: true, loading: false });
+  expect(names(result.current.keys)).toEqual(["k0", "k1", "k2", "k3", "k4", "k5", "k6", "k7", "k8"]);
+});
+
+test("Stop, and hiding the sidebar, show what Load all had loaded", async () => {
+  // The clock stands still: no refresh by time in this test.
+  const now = vi.spyOn(Date, "now").mockReturnValue(1_000_000);
+  onTestFinished(() => now.mockRestore());
+  const third = deferred();
+  vi.mocked(ipc.keysScan)
+    .mockResolvedValueOnce(page(["a"], "1"))
+    .mockResolvedValueOnce(page(["b"], "2"))
+    .mockResolvedValueOnce(page(["c"], "3"))
+    .mockReturnValueOnce(third.promise);
+  const first = mount();
+  await waitFor(() => expect(first.result.current.loaded).toBe(1));
+  act(() => first.result.current.loadAll());
+  await waitFor(() => expect(ipc.keysScan).toHaveBeenCalledTimes(4));
+  expect(first.result.current.loaded).toBe(3);
+  expect(names(first.result.current.keys)).toEqual(["a"]);
+  act(() => first.result.current.stop());
+  expect(names(first.result.current.keys)).toEqual(["a", "b", "c"]);
+
+  // The same, by unmounting.
+  vi.mocked(ipc.keysScan).mockResolvedValueOnce(page(["d"], "4")).mockReturnValueOnce(deferred().promise);
+  act(() => first.result.current.loadAll());
+  await waitFor(() => expect(first.result.current.loaded).toBe(4));
+  expect(names(first.result.current.keys)).toEqual(["a", "b", "c"]);
+  first.unmount();
+  expect(names(useKeyBrowser.getState().scans.w1.keys)).toEqual(["a", "b", "c", "d"]);
 });
 
 test("load_all runs to the end of the scan", async () => {

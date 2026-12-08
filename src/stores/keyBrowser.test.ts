@@ -52,6 +52,51 @@ test("pages add up without the duplicates SCAN returns; cursor 0 ends the scan",
   expect(scan().keys).toEqual([entry("B"), entry("k", "hash")]);
 });
 
+test("pages_wait_for_a_flush: during Load all a page is appended, the shown keys are merged once", () => {
+  const id = store().begin("w1", "db0");
+  store().addPage("w1", id, page(["m", "b"], "1"));
+  const shown = scan().keys;
+  expect(names()).toEqual(["b", "m"]);
+  // Not flushed: counted, deduplicated, and the array the tree was built from is untouched.
+  store().addPage("w1", id, page(["z", "a"], "2"), false);
+  store().addPage("w1", id, page(["a", "c", "m"], "3"), false);
+  expect(scan().keys).toBe(shown);
+  expect(scan()).toMatchObject({ loaded: 5, cursor: "3", done: false });
+  expect(scan().pending.map((k) => k.key)).toEqual(["z", "a", "c"]);
+  store().flush("w1");
+  expect(names()).toEqual(["a", "b", "c", "m", "z"]);
+  expect(scan()).toMatchObject({ loaded: 5, pending: [] });
+  expect(shown.map((k) => k.key)).toEqual(["b", "m"]);
+  // Nothing pending: a flush changes nothing (no new state, no new array).
+  const same = scan();
+  store().flush("w1");
+  store().flush("w9");
+  expect(scan()).toBe(same);
+  // The end of the scan shows everything, asked or not.
+  store().addPage("w1", id, page(["d"], "4"), false);
+  expect(names()).toEqual(["a", "b", "c", "m", "z"]);
+  store().addPage("w1", id, page(["e"], "0"), false);
+  expect(names()).toEqual(["a", "b", "c", "d", "e", "m", "z"]);
+  expect(scan()).toMatchObject({ loaded: 7, done: true, pending: [] });
+});
+
+test("the cap shows everything too, and a removed key leaves the pending ones in place", () => {
+  const batch = (from: number, n: number) => Array.from({ length: n }, (_, i) => `k${from + i}`);
+  const id = store().begin("w1", "db0");
+  store().addPage("w1", id, page(batch(0, 10), "1"));
+  store().addPage("w1", id, page(["p2", "p1"], "2"), false);
+  store().removeKey("w1", "db0", "p2");
+  expect(scan()).toMatchObject({ loaded: 11, pending: [] });
+  expect(indexOfKey(scan().keys, "p1")).toBeGreaterThanOrEqual(0);
+  expect(indexOfKey(scan().keys, "p2")).toBe(-1);
+  // A removed name can be loaded again.
+  store().addPage("w1", id, page(["p2"], "3"));
+  expect(scan().loaded).toBe(12);
+  store().addPage("w1", id, page(batch(10, KEY_CAP), "4"), false);
+  expect(scan()).toMatchObject({ loaded: KEY_CAP, capped: true, pending: [] });
+  expect(scan().keys).toHaveLength(KEY_CAP);
+});
+
 test("a page of another scan is dropped: after a new search, another database, a closed workspace", () => {
   const old = store().begin("w1", "db0");
   const next = store().begin("w1", "db0", { search: "user", kind: "hash" });

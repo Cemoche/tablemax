@@ -5,6 +5,11 @@ import type { KeyEntry } from "../../lib/types";
 import { useKeyBrowser } from "../../stores/keyBrowser";
 
 const NO_KEYS: KeyEntry[] = [];
+/**
+ * While Load all runs, the keys the tree shows are brought up to date this often at most:
+ * a page then costs its own keys, and the tree is rebuilt a few times, not once per page.
+ */
+export const TREE_REFRESH_MS = 500;
 
 /**
  * The keys of database `schema` of a key-value workspace, loaded page by page with SCAN
@@ -12,7 +17,9 @@ const NO_KEYS: KeyEntry[] = [];
  * (they survive the sidebar being hidden); this hook drives the loading while it is mounted:
  *
  * - the first page when the database is first shown, then `loadMore` (one page) or `loadAll`
- *   (page after page to the end of the scan, `KEY_CAP` keys, `stop` or an error);
+ *   (page after page to the end of the scan, `KEY_CAP` keys, `stop` or an error). During
+ *   `loadAll`, `loaded` follows every page; `keys` (what the tree shows) every
+ *   `TREE_REFRESH_MS` at most, and at the end;
  * - another search, type or database, and `refresh`, start from zero;
  * - a page in flight is not waited for when the scan changes, `stop` is called, the hook
  *   unmounts (sidebar hidden, workspace closed or disconnected) or the database changes: its
@@ -36,7 +43,9 @@ export function useKeyScan(workspaceId: string, schema: string | null) {
     request.current++;
     setLoading(false);
     setLoadingAll(false);
-  }, []);
+    // What Load all had loaded and not yet shown.
+    useKeyBrowser.getState().flush(workspaceId);
+  }, [workspaceId]);
 
   const run = useCallback(
     async (all: boolean) => {
@@ -45,6 +54,7 @@ export function useKeyScan(workspaceId: string, schema: string | null) {
       setLoading(true);
       setLoadingAll(all);
       setError(null);
+      let shown = Date.now();
       try {
         for (;;) {
           const now = useKeyBrowser.getState().scans[workspaceId];
@@ -56,14 +66,17 @@ export function useKeyScan(workspaceId: string, schema: string | null) {
           });
           // Stopped, replaced, unmounted: a late page is dropped, and so is one of another scan.
           if (request.current !== mine) return;
-          if (!useKeyBrowser.getState().addPage(workspaceId, now.scanId, page)) break;
+          const show = !all || Date.now() - shown >= TREE_REFRESH_MS;
+          if (!useKeyBrowser.getState().addPage(workspaceId, now.scanId, page, show)) break;
           if (!all) break;
+          if (show) shown = Date.now();
         }
       } catch (e) {
         if (request.current !== mine) return;
         setError(toAppError(e).message);
       }
       if (request.current !== mine) return;
+      useKeyBrowser.getState().flush(workspaceId);
       setLoading(false);
       setLoadingAll(false);
     },
@@ -119,9 +132,10 @@ export function useKeyScan(workspaceId: string, schema: string | null) {
   const total = schema === null ? null : (keyspace?.find((db) => db.schema === schema)?.keys ?? null);
 
   return {
-    /** The loaded keys, sorted by name; a new array whenever they change. */
+    /** The keys to show, sorted by name; a new array whenever they change (see `TREE_REFRESH_MS`). */
     keys,
-    loaded: keys.length,
+    /** Keys loaded so far (during `loadAll`, some are not in `keys` yet). */
+    loaded: scan?.loaded ?? 0,
     /** Keys of the database (DBSIZE), whatever the filter; null while unknown. */
     total,
     /** The databases with their key counts; null until loaded. */
