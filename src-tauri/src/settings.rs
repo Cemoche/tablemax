@@ -28,21 +28,23 @@ pub const EDITOR_FONT_FAMILY_MAX: usize = 200;
 
 /// The font families the editor accepts (mirrored by `isValidFontFamily` in
 /// src/features/settings/bounds.ts): "" (default font), or comma-separated names, each
-/// unquoted (ASCII letters, digits, spaces, `-`, `_`) or wholly quoted with `'` or `"`
-/// around the same characters; at most 200 characters. ASCII only on purpose: it keeps
-/// the grammar trivially free of anything CSS could read as syntax (`; { } ( ) : / \ < >`,
-/// stray quotes, escapes); a font whose name has other characters is not settable yet.
+/// unquoted (letters and digits of any script, spaces, `-`, `_`) or wholly quoted with `'`
+/// or `"` around the same characters; at most 200 characters (not bytes). CSS syntax is
+/// ASCII and the only ASCII allowed is letters, digits, space, `-` and `_`, so nothing CSS
+/// could read as syntax (`; { } ( ) : / \ < >`, stray quotes, escapes) passes; outside
+/// ASCII only letters and digits do (`char::is_alphanumeric`: no punctuation, symbol,
+/// space or format character), so CJK font names can be set (#53).
 pub fn is_valid_font_family(s: &str) -> bool {
     if s.is_empty() {
         return true;
     }
-    if s.len() > EDITOR_FONT_FAMILY_MAX {
+    if s.chars().count() > EDITOR_FONT_FAMILY_MAX {
         return false;
     }
     let name_ok = |n: &str| {
         !n.trim().is_empty()
             && n.chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == ' ' || c == '-' || c == '_')
+                .all(|c| c.is_alphanumeric() || c == ' ' || c == '-' || c == '_')
     };
     s.split(',').all(|part| {
         let p = part.trim_matches(' ');
@@ -526,9 +528,20 @@ mod tests {
             "JetBrains Mono, monospace",
             "'Source Code Pro',monospace",
             "my_font-2",
+            // Names in any script (#53): letters and digits of every language.
+            "Fíra Côde",
+            "微软雅黑",
+            "\"ヒラギノ角ゴ ProN W3\", monospace",
+            "'Noto Sans CJK KR', 나눔고딕코딩",
+            "ＭＳ ゴシック",
+            "Шрифт-2",
         ] {
             assert!(is_valid_font_family(ok), "should accept {ok:?}");
         }
+        // 200 characters, not bytes.
+        assert!(is_valid_font_family(&"黑".repeat(200)));
+        assert!(is_valid_font_family(&"\u{20000}".repeat(200)));
+        assert!(!is_valid_font_family(&"黑".repeat(201)));
         let too_long = "a".repeat(201);
         for bad in [
             "x; } .a { color: red",
@@ -548,6 +561,15 @@ mod tests {
             "\"a\"b",
             "Fira\nCode",
             too_long.as_str(),
+            // Non-ASCII that is not a letter or digit: punctuation, symbols, format characters.
+            "a；b",
+            "a｛b｝",
+            "a\u{202e}b",
+            "a\u{200b}b",
+            "a\u{3000}b",
+            "a\u{a0}b",
+            "a•b",
+            "a☃",
         ] {
             assert!(!is_valid_font_family(bad), "should reject {bad:?}");
         }
