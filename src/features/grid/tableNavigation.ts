@@ -2,13 +2,14 @@
 // its trail (gridViews) change together. Refused, like a page change, while changes are
 // pending (guardPending flags the tab with the reason).
 import type { Filter, ObjectRef } from "../../lib/types";
-import { useGridViews } from "../../stores/gridViews";
+import { type TrailEntry, useGridViews } from "../../stores/gridViews";
 import { guardPending } from "../../stores/pendingChanges";
 import { useWorkspaces } from "../../stores/workspaces";
 
 /**
  * Shows `to` filtered by `filters` (page 0, no sort) in the tab, after pushing what the tab
- * shows now (`from` and its view) on the trail. False when refused.
+ * shows now (`from` and its view) on the trail; the steps ahead are dropped, as a browser
+ * does. False when refused.
  */
 export function openReferenced(
   workspaceId: string,
@@ -24,19 +25,48 @@ export function openReferenced(
   return true;
 }
 
+/** What the table tab shows now, as a trail entry (null for no such table tab). */
+function shown(workspaceId: string, tabId: string): TrailEntry | null {
+  const tab = useWorkspaces
+    .getState()
+    .workspaces.find((w) => w.id === workspaceId)
+    ?.tabs.find((t) => t.id === tabId);
+  return tab?.kind === "table" ? { object: tab.object, view: useGridViews.getState().getView(tabId) } : null;
+}
+
 /**
- * Goes back to trail entry `index`: its object and its exact view (filters, sort, page);
- * the entries after it are dropped. False when there is no such entry or when refused.
+ * Goes back to trail entry `index`: its object and its exact view (filters, sort, page).
+ * The entries after it and what the tab shows now become steps ahead, for Forward (#154).
+ * False when there is no such entry or when refused.
  */
 export function backTo(workspaceId: string, tabId: string, index: number): boolean {
-  const trail = useGridViews.getState().getTrail(tabId);
+  const views = useGridViews.getState();
+  const trail = views.getTrail(tabId);
   const entry = trail[index];
-  if (!entry || !guardPending(tabId)) return false;
-  useWorkspaces.getState().navigateTableTab(workspaceId, tabId, entry.object, entry.view, trail.slice(0, index));
+  const now = shown(workspaceId, tabId);
+  if (!entry || !now || !guardPending(tabId)) return false;
+  const ahead = [...views.getAhead(tabId), now, ...trail.slice(index + 1).reverse()];
+  useWorkspaces.getState().navigateTableTab(workspaceId, tabId, entry.object, entry.view, trail.slice(0, index), ahead);
   return true;
 }
 
 /** One step back (Alt+←); false with an empty trail or when refused. */
 export function back(workspaceId: string, tabId: string): boolean {
   return backTo(workspaceId, tabId, useGridViews.getState().getTrail(tabId).length - 1);
+}
+
+/**
+ * One step forward (Alt+→): the table Back left last, with its view, what the tab shows now
+ * going back on the trail. False with no step ahead or when refused.
+ */
+export function forward(workspaceId: string, tabId: string): boolean {
+  const views = useGridViews.getState();
+  const ahead = views.getAhead(tabId);
+  const entry = ahead[ahead.length - 1];
+  const now = shown(workspaceId, tabId);
+  if (!entry || !now || !guardPending(tabId)) return false;
+  useWorkspaces
+    .getState()
+    .navigateTableTab(workspaceId, tabId, entry.object, entry.view, [...views.getTrail(tabId), now], ahead.slice(0, -1));
+  return true;
 }

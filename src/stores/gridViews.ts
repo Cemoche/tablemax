@@ -31,12 +31,18 @@ interface GridViewsState {
   views: Record<string, GridView>;
   /** Per tab, the tables left by following foreign keys (oldest first). */
   trails: Record<string, TrailEntry[]>;
+  /** Per tab, the tables Back left along the trail, for Forward (the next one last, #154). */
+  ahead: Record<string, TrailEntry[]>;
   getView: (tabId: string) => GridView;
   setView: (tabId: string, patch: Partial<GridView>) => void;
   getTrail: (tabId: string) => TrailEntry[];
-  /** Replaces the tab's view and trail at once (foreign key navigation, see workspaces). */
-  setNavigation: (tabId: string, view: GridView, trail: TrailEntry[]) => void;
-  /** Forgets the tab's view and trail. */
+  getAhead: (tabId: string) => TrailEntry[];
+  /**
+   * Replaces the tab's view, trail and steps ahead at once (foreign key navigation, see
+   * workspaces); a new step drops the steps ahead (`ahead` absent).
+   */
+  setNavigation: (tabId: string, view: GridView, trail: TrailEntry[], ahead?: TrailEntry[]) => void;
+  /** Forgets the tab's view, trail and steps ahead. */
   dropView: (tabId: string) => void;
   /**
    * Column widths, order and hidden columns per table (key: connection, database, schema,
@@ -129,18 +135,24 @@ const omit = <T,>(r: Record<string, T>, key: string) => {
 export const useGridViews = create<GridViewsState>((set, get) => ({
   views: {},
   trails: {},
+  ahead: {},
   getView: (tabId) => get().views[tabId] ?? DEFAULT_VIEW,
   setView: (tabId, patch) =>
     set((s) => ({
       views: { ...s.views, [tabId]: { ...(s.views[tabId] ?? DEFAULT_VIEW), ...patch } },
     })),
   getTrail: (tabId) => get().trails[tabId] ?? NO_TRAIL,
-  setNavigation: (tabId, view, trail) =>
-    set((s) => ({ views: { ...s.views, [tabId]: view }, trails: { ...s.trails, [tabId]: trail } })),
+  getAhead: (tabId) => get().ahead[tabId] ?? NO_TRAIL,
+  setNavigation: (tabId, view, trail, ahead = NO_TRAIL) =>
+    set((s) => ({
+      views: { ...s.views, [tabId]: view },
+      trails: { ...s.trails, [tabId]: trail },
+      ahead: { ...s.ahead, [tabId]: ahead },
+    })),
   dropView: (tabId) =>
     set((s) => {
-      if (!(tabId in s.views) && !(tabId in s.trails)) return s;
-      return { views: omit(s.views, tabId), trails: omit(s.trails, tabId) };
+      if (!(tabId in s.views) && !(tabId in s.trails) && !(tabId in s.ahead)) return s;
+      return { views: omit(s.views, tabId), trails: omit(s.trails, tabId), ahead: omit(s.ahead, tabId) };
     }),
   layouts: loadLayouts(),
   setLayout: (key, patch) =>

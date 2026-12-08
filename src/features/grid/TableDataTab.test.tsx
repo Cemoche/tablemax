@@ -2,6 +2,7 @@ import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, expect, onTestFinished, test, vi } from "vitest";
 import * as ipc from "../../lib/ipc";
+import { CAPTURE_PHASE_ACTIONS, KEYMAP_ACTIONS } from "../../lib/keymap";
 import { softDisabled } from "../../lib/softDisabled";
 import { strings } from "../../lib/strings";
 import type { CellValue, ForeignKeyInfo, ResultSet, RowKey } from "../../lib/types";
@@ -1025,6 +1026,36 @@ test("Alt+1 / Alt+2 never reach the focused grid (it would start a cell edit)", 
   // Only the Alt presses themselves reached the grid, never the digits.
   expect(gridKey.mock.calls.map(([e]) => (e as KeyboardEvent).code)).not.toContain("Digit1");
   expect(gridKey.mock.calls.map(([e]) => (e as KeyboardEvent).code)).not.toContain("Digit2");
+});
+
+test("capture_phase_actions (#149): the table tab's capture-phase actions take a grid key before the focused grid", async () => {
+  const user = userEvent.setup();
+  setTab();
+  vi.mocked(ipc.tablePage).mockResolvedValue(lines(2));
+  vi.mocked(ipc.tableCount).mockResolvedValue({ t: "exact", v: 2 });
+  // Each action in turn on Ctrl+A (Glide's select all), the grid focused. The stand-in for
+  // Glide records the key and stops it, as Glide does: only a capture-phase action sees it.
+  render(<StoreTab />);
+  const el = await screen.findByTestId("grid");
+  el.tabIndex = 0;
+  let reached = false;
+  el.addEventListener("keydown", (e) => {
+    if (e.code === "KeyA") reached = true;
+    e.stopPropagation();
+  });
+  const covered: string[] = [];
+  for (const a of KEYMAP_ACTIONS) {
+    act(() => {
+      useChrome.getState().setTableView("t1", "data");
+      useSettings.setState({ settings: { ...DEFAULT_SETTINGS, keymap: { [a.id]: "Mod+A" } } });
+    });
+    el.focus();
+    reached = false;
+    await user.keyboard("{Control>}a{/Control}");
+    if (!reached) covered.push(a.id);
+  }
+  // The toolbar's Reload is bound by AppToolbar (AppToolbar.test.tsx).
+  expect(covered).toEqual(CAPTURE_PHASE_ACTIONS.filter((id) => id !== "tab.reload"));
 });
 
 test("a held Alt+1 / Alt+2: the repeats never reach the grid (no type-to-edit) and are prevented", async () => {

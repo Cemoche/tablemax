@@ -14,6 +14,8 @@ import {
   effectiveShortcut,
   effectiveShortcuts,
   focusScopeOf,
+  gridKeyAnywhere,
+  gridKeyFor,
   isKeymapActionId,
   shadowingAction,
   isValidShortcut,
@@ -403,6 +405,56 @@ test("results_grid_actions_conflict_with_query_tab (#141): grid keys the SQL res
   expect(conflictFor("editor.complete", "Ctrl+Space", {}, false)).toBeNull();
   expect(conflictFor("editor.run", "Mod+Shift+C", {}, false)).toBeNull();
   expect(conflictFor("grid.setValue", "Mod+Enter", {}, false)).toBeNull();
+});
+
+test("grid_keys (#149): Glide's own keys are refused to the actions a focused grid would hide them from", () => {
+  for (const mac of [false, true]) {
+    // Global, table tab and SQL tab actions listening after the grid: select all, scroll to
+    // the cell, the Ctrl / Alt / Ctrl+Shift arrows, and Escape with any modifier.
+    for (const id of ["query.save", "grid.commit", "query.new", "palette.all", "grid.setValue"] as const) {
+      for (const spec of ["Mod+A", "Mod+Enter", "Mod+ArrowUp", "Mod+Shift+ArrowLeft", "Alt+ArrowDown", "Ctrl+Alt+Escape"]) {
+        expect(gridKeyFor(id, spec, mac), `${id} ${spec} mac=${mac}`).toBe(true);
+      }
+      expect(gridKeyFor(id, "Mod+Shift+A", mac), id).toBe(false);
+      expect(gridKeyFor(id, "Alt+Enter", mac), id).toBe(false);
+    }
+    // Scopes the focus is never in while a grid has it.
+    for (const id of ["editor.run", "filters.add", "connections.search"] as const) {
+      expect(gridKeyFor(id, "Mod+A", mac), id).toBe(false);
+    }
+  }
+  // Mod is Cmd on macOS: Ctrl+A is free there, Meta+A on Linux.
+  expect(gridKeyFor("query.save", "Ctrl+A", true)).toBe(false);
+  expect(gridKeyFor("query.save", "Meta+A", false)).toBe(false);
+  expect(gridKeyAnywhere("query.save", "Ctrl+A")).toBe(true);
+  expect(gridKeyAnywhere("query.save", "Meta+A")).toBe(true);
+  expect(gridKeyAnywhere("query.save", "Mod+Shift+A")).toBe(false);
+  expect(gridKeyFor("query.save", "Mod-A", false)).toBe(false);
+  // The actions that read their keys before Glide's: DataGrid's keydown, or capture phase.
+  const free = KEYMAP_ACTIONS.filter(
+    (a) => ["global", "tableTab", "queryTab"].includes(a.scope) && !gridKeyFor(a.id, "Mod+A", false),
+  ).map((a) => a.id);
+  expect(free).toEqual([
+    "grid.rowDetails",
+    "grid.viewData",
+    "grid.viewStructure",
+    "grid.viewIndex",
+    "nav.back",
+    "nav.forward",
+    "grid.copyCells",
+    "grid.duplicateRows",
+    "grid.deleteRows",
+    "grid.columns",
+    "grid.previousPage",
+    "grid.nextPage",
+    "tab.reload",
+  ]);
+  // No default is a grid key for its action (Back is Alt+←, Previous page Ctrl+←).
+  for (const mac of [false, true]) {
+    for (const a of KEYMAP_ACTIONS) {
+      for (const spec of effectiveShortcuts(a.id, {}, mac)) expect(gridKeyFor(a.id, spec, mac), `${a.id} ${spec}`).toBe(false);
+    }
+  }
 });
 
 test("Mod is resolved per platform: Mod+K is Ctrl+K on Linux, not on macOS", () => {

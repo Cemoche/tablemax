@@ -490,6 +490,22 @@ Coloration SQL : celle de TablePlus (mots-clés #529BD8, fonctions #7CB342 / #2E
 > `change_fill_text_contrast` (`gridTheme.test.ts`), placeholders (`DataGrid.test.tsx`),
 > champ modifié verrouillé (`RowDetailPanel.test.tsx`).
 
+> Amendement 2026-12-08 (#144, #145) : NULL / EMPTY / DEFAULT ont un repère hors couleur.
+> Grille : en italique, en plus de la taille réduite (`baseFontStyle` `italic 11.5px` à 13 px),
+> sur toutes les lignes (simple, zébrée, sélectionnée, insérée, modifiée, supprimée) ; un
+> texte littéral « NULL » reste droit — sur les remplissages et les lignes sélectionnées, où
+> le placeholder prend le texte de la ligne (#136), seule la taille l'en distinguait. Seules
+> les graisses droites de JetBrains Mono sont embarquées : l'italique est un oblique
+> synthétisé par le moteur. Panneau détail de ligne : le placeholder du champ (NULL, DEFAULT)
+> est en italique, avec une couleur explicite au lieu des 50 % de currentColor de preflight
+> (2,56:1 sur le champ modifié en sombre, 2,05 / 2,90 clair / sombre en lecture seule) :
+> `--text-2` sur le champ simple (`--content`, 5,33 / 7,60, atténué comme dans la grille),
+> `--text` sur le champ modifié (`--modified`, 13,03 / 5,34), où `--text-2` tombe à
+> 4,17 / 2,73 et où le gris le plus pâle à 4,5:1 en sombre (#E0E0E0) ne se distingue plus
+> de `--text` : l'italique y est le seul repère, comme dans la grille sur les remplissages.
+> Tests : `placeholders_italic` (`DataGrid.test.tsx`), placeholders (`RowDetailPanel.test.tsx`),
+> row detail placeholder (`tokens.test.ts`).
+
 > Amendement 2026-10-21 (#135) : un seul anneau de focus, à deux tons (décision de Cem) : un
 > contour `--accent` de 2 px et une bande de 1 px en nouveau `--focus-ring-inner`, #000000
 > (clair) / #FFFFFF (sombre), entre le contour et le contrôle. Utilitaires de
@@ -706,6 +722,22 @@ conflit avec un raccourci courant du bureau GNOME (Ctrl+Alt+flèches) est évit�
 > all des colonnes, Edit / Reconnect du popover de connexion, Clear de l'historique, Undo
 > des changements en attente, Refresh de la structure, boutons des dialogues).
 
+> Amendement 2026-12-08 (#154) : barre latérale dans l'ordre de TablePlus, **Functions, Tables,
+> Views** (Functions toujours masqué sans fonction) ; les tables attendent les fonctions au plus
+> 250 ms après leur propre réponse (en général les deux arrivent ensemble et rien ne bouge), une
+> liste de fonctions lente ou bloquée ne retient jamais les tables : Functions s'insère alors
+> au-dessus quand elle arrive ; une liste de colonnes en échec
+> est rechargée à la réouverture, même si l'échec est arrivé ligne fermée. Forward refait les
+> pas de clé étrangère que Back a défaits dans l'onglet de table affiché (vue Data), chacun
+> avec sa vue, avant l'historique des onglets ; un saut par le fil d'Ariane met les tables
+> sautées en avant ; un nouveau pas de clé étrangère efface les pas en avant (comme un
+> navigateur). Un onglet de table renommé garde son nom le long du fil. Palette (`>`) : Go back
+> / Go forward (présents seulement quand un pas existe), Discard changes / Preview SQL (onglet
+> de table avec des changements en attente ; Discard absent pendant un commit), Reload tab
+> (onglet de table connecté), avec leurs raccourcis effectifs. Discard choisi dans la liste
+> demande d'abord, comme son raccourci (même dialogue « Discard pending changes? », rien ne
+> l'annule) ; seul le bouton de la barre agit tout de suite.
+
 > Amendement 2026-12-08 (#155, finitions de la grille) :
 > - **Tri au clavier** : les en-têtes de Glide ne prennent pas le focus ; le menu de cellule
 >   (clic droit, touche Menu ou Shift+F10) a un groupe « Sort » sur la colonne de la cellule :
@@ -797,6 +829,18 @@ conflit avec un raccourci courant du bureau GNOME (Ctrl+Alt+flèches) est évit�
 > ligne). Les autres actions de grille (onglet de table seul) partagent toujours leurs
 > touches avec l'onglet SQL. `DataGrid.test.tsx` compare la liste aux touches que la grille
 > de résultats prend.
+
+> Amendement 2026-12-08 (#149) : Glide garde aussi ses propres touches quand une grille a le
+> focus et les arrête là (`GRID_KEYS` : Ctrl+A, Ctrl+Enter, Ctrl / Ctrl+Shift / Alt + flèche,
+> Échap avec n'importe quel modificateur ; les touches sans modificateur, Shift seul et
+> Home / End sont hors de la grammaire). Settings refuse (enregistreur) et signale (raccourci
+> enregistré, jamais réécrit) ces touches pour une action `global`, `tableTab` ou `queryTab`
+> qui les lit après la grille (« Already used by the data grid ») ; les autres portées ne
+> voient jamais une touche de la grille. Exceptions, les actions qui lisent leurs touches avant
+> Glide : celles que le keydown de DataGrid prend (détail de ligne, copie, dupliquer, supprimer,
+> page précédente / suivante) et celles en phase de capture (Back / Forward, vues, Columns,
+> Reload) ; `grid.setValue` passe par l'`activateCell` de Glide et reste soumis à la règle.
+> `DataGrid.test.tsx` compare `GRID_KEYS` aux raccourcis de Glide 6.0.3 et la liste du keydown.
 
 ## 6. Laissé au constructeur
 - Le jeu d'icônes libre (style traits fins, licence compatible GPL, livré dans le bundle) et le

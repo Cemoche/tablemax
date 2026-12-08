@@ -313,7 +313,7 @@ export function useGridTheme(readVar: ReadVar = readCssVar, fontSize?: number) {
     const theme = buildGridTheme(readVar, size, monoReady ? mono : fallbackFamilies(mono));
     const muted: Partial<Theme> = {
       textDark: readVar("--placeholder") || theme.textLight,
-      baseFontStyle: `${size - PLACEHOLDER_SHRINK}px`,
+      baseFontStyle: `italic ${size - PLACEHOLDER_SHRINK}px`,
     };
     return {
       theme,

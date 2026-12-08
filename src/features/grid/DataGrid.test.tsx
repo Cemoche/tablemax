@@ -9,9 +9,20 @@ import type {
 import { CompactSelection, InnerGridCellKind, type MarkerCell, markerCellRenderer } from "@glideapps/glide-data-grid";
 import { act, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { existsSync } from "node:fs";
+import { createRequire } from "node:module";
+import { dirname, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { type ReactNode, useState } from "react";
 import { afterAll, beforeAll, beforeEach, expect, test, vi } from "vitest";
-import { KEYMAP_ACTIONS, actionsAlsoIn } from "../../lib/keymap";
+import {
+  GRID_KEYDOWN_ACTIONS,
+  GRID_KEYS,
+  KEYMAP_ACTIONS,
+  actionsAlsoIn,
+  gridKeyFor,
+  isValidShortcut,
+} from "../../lib/keymap";
 import { strings } from "../../lib/strings";
 import type { ResultSet } from "../../lib/types";
 import { useGridViews } from "../../stores/gridViews";
@@ -272,7 +283,7 @@ test("zebra_rows: every other row uses --row-b; NULL is a dim placeholder", () =
   expect(editor!.getRowThemeOverride!(3)).toMatchObject({ bgCell: "#202020" });
   expect(editor!.getCellContent([1, 0])).toMatchObject({
     displayData: "NULL",
-    themeOverride: { textDark: "#737373", baseFontStyle: "11.5px" },
+    themeOverride: { textDark: "#737373", baseFontStyle: "italic 11.5px" },
   });
   expect(editor!.getCellContent([2, 0])).toMatchObject({ displayData: "EMPTY" });
   expect(editor!.getCellContent([0, 0]).themeOverride).toBeUndefined();
@@ -507,6 +518,71 @@ test("results_grid_actions_parity (#141): the actions the SQL results grid takes
     return vi.mocked(press9.stopPropagation).mock.calls.length > 0 || JSON.stringify(editor!.keybindings) !== glideKeys;
   }).map((a) => a.id);
   expect(taken).toEqual(actionsAlsoIn("queryTab"));
+});
+
+/** A Glide hotkey ("primary+shift+ArrowUp", "primary+a", "alt+_13") in the shortcut grammar. */
+const fromGlide = (hotkey: string) => {
+  const parts = hotkey.split("+");
+  const key = parts.pop() as string;
+  const name = key.startsWith("_") ? String.fromCharCode(Number(key.slice(1))) : key === " " ? "Space" : key;
+  const mods = parts.map((m) => (m === "primary" ? "Mod" : m.charAt(0).toUpperCase() + m.slice(1)));
+  return [...mods, name.length === 1 ? name.toUpperCase() : name].join("+");
+};
+
+test("grid_keys_parity (#149): GRID_KEYS are the combinations of Glide's own keybindings the grammar can name", async () => {
+  render(<Selecting ed={editing()} />);
+  // Glide 6.0.3's defaults with DataGrid's keybindings, as Glide realizes them (not exported
+  // by the package: its module is loaded by path, next to the package's entry point).
+  const entry = createRequire(import.meta.url).resolve("@glideapps/glide-data-grid");
+  const file = resolve(dirname(entry), "../esm/data-editor/data-editor-keybindings.js");
+  expect(existsSync(file), "Glide moved realizeKeybinds: find it again and re-check GRID_KEYS").toBe(true);
+  const glide = await import(/* @vite-ignore */ pathToFileURL(file).href);
+  expect(typeof glide.realizeKeybinds, "Glide renamed realizeKeybinds: find it again and re-check GRID_KEYS").toBe(
+    "function",
+  );
+  const realized: Record<string, unknown> = glide.realizeKeybinds({ ...glide.keybindingDefaults, ...editor!.keybindings });
+  // activateCell is grid.setValue's own binding (an action, checked by conflictFor); copy,
+  // cut and paste are clipboard events, not keys.
+  const hotkeys = Object.entries(realized)
+    .filter(([name, v]) => name !== "activateCell" && typeof v === "string")
+    .flatMap(([, v]) => (v as string).split("|"))
+    .filter((h) => h !== "");
+  expect(hotkeys.length).toBeGreaterThan(30);
+  const anyModifier = hotkeys.filter((h) => h.startsWith("any+")).map((h) => h.slice(4));
+  const specs = hotkeys.filter((h) => !h.startsWith("any+")).map(fromGlide);
+  const named = specs.filter(isValidShortcut);
+  expect([...new Set(named)].sort()).toEqual([...GRID_KEYS].sort());
+  // What the grammar cannot name: a plain or Shift-only key, or Home / End.
+  for (const spec of specs.filter((s) => !isValidShortcut(s))) {
+    const mods = spec.split("+");
+    const key = mods.pop();
+    expect(mods.every((m) => m === "Shift") || key === "Home" || key === "End", spec).toBe(true);
+  }
+  // Escape with any modifier (Glide's any+Escape clears the selection).
+  expect([...new Set(anyModifier)]).toEqual(["Escape"]);
+  for (const spec of ["Ctrl+Escape", "Alt+Shift+Escape", "Meta+Escape"]) expect(gridKeyFor("query.save", spec, false)).toBe(true);
+});
+
+test("grid_keys_before_glide (#149): the grid actions DataGrid's keydown takes ahead of Glide may use its keys", () => {
+  const onRowsAction = vi.fn();
+  render(
+    <Selecting
+      ed={editing()}
+      onRowsAction={onRowsAction}
+      onCopyCells={vi.fn()}
+      onPageKey={vi.fn()}
+      onToggleDetails={vi.fn()}
+    />,
+  );
+  act(() => editor!.onCellClicked!([-1, 0], click()));
+  // Each action in turn on Ctrl+A (Glide's select all): taken (cancelled for Glide) or not.
+  const taken = KEYMAP_ACTIONS.filter((a) => {
+    act(() => useSettings.setState({ settings: { ...DEFAULT_SETTINGS, keymap: { [a.id]: "Mod+A" } } }));
+    return vi.mocked(press("a", "KeyA", { ctrlKey: true }).cancel).mock.calls.length > 0;
+  }).map((a) => a.id);
+  expect(taken).toEqual(GRID_KEYDOWN_ACTIONS);
+  for (const id of taken) expect(gridKeyFor(id, "Mod+A", false), id).toBe(false);
+  expect(onRowsAction).toHaveBeenCalledTimes(2);
 });
 
 test("grid keys act on the selected rows: Delete / Ctrl+Backspace delete, Ctrl+D duplicates, Ctrl+Shift+C copies", () => {
@@ -749,15 +825,51 @@ test("a placeholder on a change fill (inserted, deleted, edited) takes the fill'
   // DEFAULT on an inserted row and NULL on a deleted row: smaller, in the row's text.
   for (const row of [0, 1]) {
     const cell = editor!.getCellContent([2, row]);
-    expect(cell.themeOverride, `row ${row}`).toEqual({ baseFontStyle: "11.5px" });
+    expect(cell.themeOverride, `row ${row}`).toEqual({ baseFontStyle: "italic 11.5px" });
   }
   expect(editor!.getCellContent([2, 0])).toMatchObject({ displayData: strings.grid.defaultText });
   // NULL in an edited cell: the text that reads on --modified.
   expect(editor!.getCellContent([2, 2]).themeOverride).toMatchObject({
     bgCell: "#ffe18e",
     textDark: "#262626",
-    baseFontStyle: "11.5px",
+    baseFontStyle: "italic 11.5px",
   });
+});
+
+test("placeholders_italic (#144): a placeholder is italic on zebra and selected rows and on an edited cell of a selected row; a literal \"NULL\" string stays upright", () => {
+  const ed = editing();
+  const model = ed.model;
+  // Column "note": row 0 set to NULL (edited), row 1 NULL (a zebra row), row 2 the text "NULL".
+  const cells = {
+    ...model,
+    cell: (r: number, c: number) =>
+      c !== 2
+        ? model.cell(r, c)
+        : r === 2
+          ? { ...model.cell(r, c), value: { t: "text" as const, v: "NULL" } }
+          : { ...model.cell(r, c), value: { t: "null" as const }, edited: r === 0 },
+  };
+  render(<Selecting ed={{ ...ed, model: cells }} />);
+  const italic = "italic 11.5px";
+  expect(editor!.getRowThemeOverride!(1)).toMatchObject({ bgCell: "#202020" });
+  expect(editor!.getCellContent([2, 1])).toMatchObject({
+    displayData: strings.grid.nullText,
+    themeOverride: { textDark: "#737373", baseFontStyle: italic },
+  });
+  expect(editor!.getCellContent([2, 2])).toMatchObject({ displayData: "NULL", themeOverride: undefined });
+  // Every row selected (white on the accent): placeholders keep the row's text, still italic;
+  // the edited one keeps --modified; the literal string stays upright.
+  act(() => editor!.onCellClicked!([-1, 0], click()));
+  act(() => editor!.onCellClicked!([-1, 2], click({ shiftKey: true })));
+  expect(rowsOf()).toEqual([0, 1, 2]);
+  expect(editor!.getCellContent([2, 1]).themeOverride).toEqual({ baseFontStyle: italic });
+  expect(editor!.getCellContent([2, 0]).themeOverride).toMatchObject({
+    bgCell: "#ffe18e",
+    accentLight: "#ffe18e",
+    textDark: "#262626",
+    baseFontStyle: italic,
+  });
+  expect(editor!.getCellContent([2, 2]).themeOverride).toBeUndefined();
 });
 
 test("a whole-row selection marks its block, so a hidden column does not shrink it to one row (fix 2)", () => {

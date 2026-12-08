@@ -29,3 +29,33 @@ test("Escape cancels and takes the press (the connection form behind ignores it,
   expect(fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" })).toBe(false);
   expect(onCancel).toHaveBeenCalledTimes(1);
 });
+
+test("the URL field masks the password until Show is pressed (#28)", async () => {
+  const user = userEvent.setup();
+  const { container } = render(<UrlImportDialog onResult={vi.fn()} onCancel={vi.fn()} />);
+  const field = screen.getByLabelText(strings.url.label) as HTMLInputElement;
+  await user.type(field, "postgresql://me:s3cret@localhost/app");
+  // The control is masked (the webview draws bullets), and the URL is in no text or attribute.
+  expect(field.type).toBe("password");
+  expect(container.innerHTML).not.toContain("s3cret");
+  const toggle = screen.getByRole("button", { name: strings.url.show });
+  expect(toggle).toHaveAttribute("aria-pressed", "false");
+  expect(toggle).toHaveAttribute("data-tooltip", strings.url.show);
+  await user.click(toggle);
+  expect(field.type).toBe("text");
+  expect(field.value).toBe("postgresql://me:s3cret@localhost/app");
+  // A toggle keeps its name; only aria-pressed changes.
+  expect(screen.getByRole("button", { name: strings.url.show })).toHaveAttribute("aria-pressed", "true");
+  await user.click(toggle);
+  expect(field.type).toBe("password");
+  expect(toggle).toHaveAttribute("aria-pressed", "false");
+});
+
+test("the password never appears in the warnings or the note (#28)", async () => {
+  const user = userEvent.setup();
+  const { container } = render(<UrlImportDialog onResult={vi.fn()} onCancel={vi.fn()} />);
+  await user.type(screen.getByLabelText(strings.url.label), "mysql://root:s3cret@127.0.0.1/app?foo=1&sslmode=allow");
+  expect(screen.getByText(strings.url.passwordNote)).toBeInTheDocument();
+  expect(screen.getByText('unknown parameter "foo"')).toBeInTheDocument();
+  expect(container.innerHTML).not.toContain("s3cret");
+});
