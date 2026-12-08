@@ -44,7 +44,7 @@ const workspace = (): Workspace => ({
   mru: ["t1"],
 });
 
-let requestFlush: () => void;
+let requestFlush: (request: { quitting: boolean }) => void;
 let calls: string[];
 
 beforeEach(() => {
@@ -79,7 +79,7 @@ afterEach(() => {
 });
 
 const flushRequested = async () => {
-  requestFlush();
+  requestFlush({ quitting: false });
   await vi.advanceTimersByTimeAsync(0);
 };
 const savedJson = () => JSON.parse(vi.mocked(ipc.sessionSave).mock.calls[0][0]);
