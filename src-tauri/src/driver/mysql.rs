@@ -2537,6 +2537,306 @@ impl Session for MySession {
             })
             .collect())
     }
+
+    async fn stream_rows(&self, stmt: &Statement, out: super::RowSender) -> AppResult<u64> {
+        self.stream_with(stmt, &out).await
+    }
+}
+
+/// `Session::stream_rows`: the path of `run_bound` (same one-statement guard, cancel
+/// bookkeeping and session-state re-read; parameters through session variables and
+/// `EXECUTE`), with `query_iter` read row by row instead of collected, without the row cap,
+/// every value whole, each batch sent as soon as it is full. The connection lock is held
+/// for the whole stream. mysql_async reads the socket only as rows are taken, so a reader
+/// that stops makes the server wait. A reader that goes away mid-stream: `KILL QUERY`, then
+/// the rest of the result is read and dropped.
+///
+/// MariaDB JSON columns are found in the catalog like in `run_on`, but before the
+/// statement runs (nothing else can be queried while its rows are read): the statement is
+/// prepared (never executed) for its column metadata, then closed.
+mod stream {
+    use std::collections::{HashMap, HashSet};
+    use std::sync::atomic::Ordering;
+
+    use mysql_async::consts::ColumnType;
+    use mysql_async::prelude::Queryable;
+    use mysql_async::{Column, Conn, Error as MyError, Row, Value};
+
+    use super::{
+        BINARY_CHARSET, MySession, SQL_VAR, STMT_NAME, absorb_reread, cell_from_value, from_rows,
+        is_ddl, json_columns_in, map_err, read_session_modes, refusal, type_name,
+    };
+    use crate::driver::query::{SqlParam, Statement};
+    use crate::driver::{Canceller, ColumnMeta, RowBatch, RowBuffer, RowSender, stream_cancelled};
+    use crate::error::{AppResult, ErrorKind};
+    use crate::value::{CellValue, bytes_whole};
+
+    type JsonCache = HashMap<(String, String), HashSet<String>>;
+
+    /// A value for a file: as [`cell_from_value`] with text and JSON whole. Every bytes
+    /// cell of that decoder is the raw value: here it keeps all of it.
+    fn whole_cell(col: &Column, v: &Value, force_json: bool) -> CellValue {
+        match (cell_from_value(col, v, force_json, true), v) {
+            (CellValue::Bytes { .. }, Value::Bytes(b)) => bytes_whole(b),
+            (cell, _) => cell,
+        }
+    }
+
+    /// MariaDB: which of `cols` are JSON (LONGTEXT + CHECK json_valid), the catalog read
+    /// through `json_cache` as `run_on` does.
+    async fn json_flags(
+        conn: &mut Conn,
+        json_cache: &mut JsonCache,
+        cols: &[Column],
+    ) -> AppResult<Vec<bool>> {
+        let mut is_json = vec![false; cols.len()];
+        for (i, c) in cols.iter().enumerate() {
+            if !matches!(
+                c.column_type(),
+                ColumnType::MYSQL_TYPE_BLOB
+                    | ColumnType::MYSQL_TYPE_LONG_BLOB
+                    | ColumnType::MYSQL_TYPE_MEDIUM_BLOB
+                    | ColumnType::MYSQL_TYPE_TINY_BLOB
+                    | ColumnType::MYSQL_TYPE_VAR_STRING
+                    | ColumnType::MYSQL_TYPE_VARCHAR
+            ) || c.character_set() == BINARY_CHARSET
+                || c.org_table_str().is_empty()
+            {
+                continue;
+            }
+            let key = (c.schema_str().to_string(), c.org_table_str().to_string());
+            if !json_cache.contains_key(&key) {
+                // Best-effort: a failed lookup must not turn a good SELECT into an error.
+                let lookup: Result<Vec<Row>, MyError> = conn
+                    .exec(
+                        "SELECT CAST(CHECK_CLAUSE AS CHAR) FROM information_schema.CHECK_CONSTRAINTS \
+                         WHERE CONSTRAINT_SCHEMA = ? AND TABLE_NAME = ?",
+                        (key.0.clone(), key.1.clone()),
+                    )
+                    .await;
+                match lookup {
+                    Ok(rows) => {
+                        let mut set = HashSet::new();
+                        for (clause,) in from_rows::<(Option<String>,)>(rows).unwrap_or_default() {
+                            if let Some(clause) = clause {
+                                json_columns_in(&clause, &mut set);
+                            }
+                        }
+                        json_cache.insert(key.clone(), set);
+                    }
+                    Err(e) => {
+                        let err = map_err(&e, true);
+                        if matches!(err.kind, ErrorKind::ConnectionLost | ErrorKind::Cancelled) {
+                            return Err(err);
+                        }
+                    }
+                }
+            }
+            is_json[i] = json_cache
+                .get(&key)
+                .is_some_and(|set| set.contains(c.org_name_str().as_ref()));
+        }
+        Ok(is_json)
+    }
+
+    /// MariaDB: the JSON flags of `sql`'s result columns, from its prepared metadata
+    /// (`None` when it cannot be prepared: values then stay text).
+    async fn mariadb_json(
+        conn: &mut Conn,
+        json_cache: &mut JsonCache,
+        sql: &str,
+    ) -> AppResult<Option<Vec<bool>>> {
+        let prepared = match conn.prep(sql).await {
+            Ok(p) => p,
+            Err(e) => {
+                let err = map_err(&e, true);
+                return if matches!(err.kind, ErrorKind::ConnectionLost | ErrorKind::Cancelled) {
+                    Err(err)
+                } else {
+                    Ok(None)
+                };
+            }
+        };
+        let cols = prepared.columns();
+        conn.close(prepared).await.map_err(|e| map_err(&e, true))?;
+        json_flags(conn, json_cache, &cols).await.map(Some)
+    }
+
+    impl MySession {
+        pub(super) async fn stream_with(
+            &self,
+            stmt: &Statement,
+            out: &RowSender,
+        ) -> AppResult<u64> {
+            if self.lost.load(Ordering::SeqCst) {
+                return Err(Self::gone());
+            }
+            let mut guard = self.inner.lock().await;
+            let inner = &mut *guard;
+            self.recheck_session_state(inner).await?;
+            if let Some(e) = refusal(
+                &stmt.sql,
+                inner.modes,
+                inner.unsafe_charset.as_deref(),
+                inner.modes_unknown,
+            ) {
+                return Err(e);
+            }
+            let Some(conn) = inner.conn.as_mut() else {
+                return Err(Self::gone());
+            };
+            if is_ddl(&stmt.sql) {
+                inner.json_cache.clear();
+            }
+            let my_seq = self.canceller.seq.fetch_add(1, Ordering::SeqCst) + 1;
+            self.canceller.running.store(true, Ordering::SeqCst);
+            let res = self
+                .stream_statement(conn, &mut inner.json_cache, stmt, out)
+                .await;
+            self.canceller.running.store(false, Ordering::SeqCst);
+            // Settled before the re-read below: a KILL still in flight would otherwise hit it.
+            let was_cancelled = self.canceller.delivered(my_seq).await;
+            let link_lost = matches!(&res, Err(e) if e.kind == ErrorKind::ConnectionLost);
+            if !link_lost {
+                let reread = read_session_modes(conn).await;
+                if let Err(err) = absorb_reread(inner, reread) {
+                    self.note_loss(&err);
+                    return Err(err);
+                }
+            }
+            match res {
+                Err(e) => {
+                    self.note_loss(&e);
+                    Err(e)
+                }
+                // An interrupted `SLEEP()` returns normally (see the module docs).
+                Ok(_) if was_cancelled => Err(stream_cancelled()),
+                Ok(n) => Ok(n),
+            }
+        }
+
+        /// The statement, with its parameters bound as `run_prepared` binds them.
+        async fn stream_statement(
+            &self,
+            conn: &mut Conn,
+            json_cache: &mut JsonCache,
+            stmt: &Statement,
+            out: &RowSender,
+        ) -> AppResult<u64> {
+            let json = if self.mariadb {
+                mariadb_json(conn, json_cache, &stmt.sql).await?
+            } else {
+                None
+            };
+            if stmt.params.is_empty() {
+                return self.stream_on(conn, &stmt.sql, json, out).await;
+            }
+            let vars: Vec<String> = (1..=stmt.params.len())
+                .map(|i| format!("@__tablemax_p{i}"))
+                .collect();
+            let mut set = format!("SET {SQL_VAR} = ?");
+            let mut values = vec![Value::Bytes(stmt.sql.as_bytes().to_vec())];
+            for (var, p) in vars.iter().zip(&stmt.params) {
+                match p {
+                    SqlParam::Text(t) => {
+                        set.push_str(&format!(", {var} = ?"));
+                        values.push(Value::Bytes(t.as_bytes().to_vec()));
+                    }
+                    SqlParam::Bytes(b) => {
+                        set.push_str(&format!(", {var} = CAST(? AS BINARY)"));
+                        values.push(Value::Bytes(b.clone()));
+                    }
+                }
+            }
+            let live = |e: MyError| map_err(&e, true);
+            let mut ready = conn.exec_drop(set, values).await.map_err(live);
+            if ready.is_ok() {
+                ready = conn
+                    .query_drop(format!("PREPARE {STMT_NAME} FROM {SQL_VAR}"))
+                    .await
+                    .map_err(live);
+            }
+            let result = match ready {
+                Ok(()) => {
+                    let exec = format!("EXECUTE {STMT_NAME} USING {}", vars.join(", "));
+                    self.stream_on(conn, &exec, json, out).await
+                }
+                Err(e) => Err(e),
+            };
+            // Best effort: neither the statement nor the values (user data) outlive the call.
+            let _ = conn
+                .query_drop(format!("DEALLOCATE PREPARE {STMT_NAME}"))
+                .await;
+            let clear: Vec<String> = std::iter::once(SQL_VAR.to_string())
+                .chain(vars)
+                .map(|v| format!("{v} = NULL"))
+                .collect();
+            let _ = conn.query_drop(format!("SET {}", clear.join(", "))).await;
+            result
+        }
+
+        async fn stream_on(
+            &self,
+            conn: &mut Conn,
+            sql: &str,
+            json: Option<Vec<bool>>,
+            out: &RowSender,
+        ) -> AppResult<u64> {
+            let live = |e: MyError| map_err(&e, true);
+            let mut qr = conn.query_iter(sql).await.map_err(live)?;
+            let cols: Vec<Column> = qr.columns_ref().to_vec();
+            let is_json = match json {
+                Some(flags) if flags.len() == cols.len() => flags,
+                _ => vec![false; cols.len()],
+            };
+            let metas = cols
+                .iter()
+                .zip(&is_json)
+                .map(|(c, json)| ColumnMeta {
+                    name: c.name_str().to_string(),
+                    type_name: if *json {
+                        "json".to_string()
+                    } else {
+                        type_name(c)
+                    },
+                })
+                .collect();
+            let mut buf = RowBuffer::default();
+            let mut reader_gone = out.send(RowBatch::Columns(metas)).await.is_err();
+            if !reader_gone {
+                while let Some(row) = qr.next().await.map_err(live)? {
+                    let cells = cols
+                        .iter()
+                        .enumerate()
+                        .map(|(i, col)| match row.as_ref(i) {
+                            Some(v) => whole_cell(col, v, is_json[i]),
+                            None => CellValue::Null,
+                        })
+                        .collect();
+                    if let Some(batch) = buf.push(cells)
+                        && out.send(batch).await.is_err()
+                    {
+                        reader_gone = true;
+                        break;
+                    }
+                }
+            }
+            if reader_gone {
+                // Stop the statement on the server, then read what it already sent.
+                let _ = self.canceller.cancel().await;
+                if let Err(e) = qr.drop_result().await {
+                    let err = live(e);
+                    if err.kind == ErrorKind::ConnectionLost {
+                        return Err(err);
+                    }
+                }
+                return Err(stream_cancelled());
+            }
+            // Trailing result sets (e.g. the OK packet after CALL).
+            qr.drop_result().await.map_err(live)?;
+            buf.finish(out).await
+        }
+    }
 }
 
 #[cfg(test)]
