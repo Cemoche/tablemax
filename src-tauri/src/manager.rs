@@ -1562,9 +1562,20 @@ impl SessionManager {
     /// A dedicated connection for a transfer job (export or import of a table), opened
     /// like [`Self::open_sql_session`] (workspace parameters and current database, same
     /// tunnel, same keyring rule) but not registered as a query tab: the job closes it
-    /// when it ends. `Invalid` for a connection without SQL, before connecting.
+    /// when it ends. `Invalid` for a connection without SQL, before connecting; `NotFound`
+    /// (connection closed) when the workspace was closed while connecting. Call it after
+    /// `Transfers::begin`, and check `Job::is_cancelled` after `Job::set_canceller`: a
+    /// close after this check cancels the job.
     pub async fn open_job_session(&self, workspace_id: &str) -> AppResult<Arc<dyn Session>> {
-        self.connect_sql(workspace_id, None).await
+        let session = self.connect_sql(workspace_id, None).await?;
+        let open = self.state().workspaces.contains_key(workspace_id);
+        if open {
+            Ok(session)
+        } else {
+            // Closed while we were connecting: the job must not get a live connection.
+            let _ = session.close().await;
+            Err(workspace_not_found(workspace_id))
+        }
     }
 
     /// A new SQL connection of the workspace (see [`Self::open_sql_session_on`]).
@@ -3004,6 +3015,31 @@ mod tests {
             (err.kind, err.message.as_str()),
             (ErrorKind::Invalid, "not supported by this connection")
         );
+    }
+
+    #[tokio::test]
+    async fn job_session_racing_a_close_is_closed() {
+        let fx = fixture();
+        let ws = sqlite_ws(&fx).await;
+        // Another program holds the database: opening the job's connection waits for it
+        // (busy timeout) while the workspace is closed.
+        let locker = rusqlite::Connection::open(&fx.db_path).unwrap();
+        locker.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        let opening = {
+            let (mgr, wid) = (fx.mgr.clone(), ws.workspace_id.clone());
+            tokio::spawn(async move { mgr.open_job_session(&wid).await })
+        };
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!opening.is_finished(), "the connection waits for the lock");
+        fx.mgr.close_workspace(&ws.workspace_id).await.unwrap();
+        locker.execute_batch("ROLLBACK").unwrap();
+        let err = tokio::time::timeout(WAIT, opening)
+            .await
+            .expect("the open ends once the lock is released")
+            .unwrap()
+            .err()
+            .expect("no connection for a job of a closed workspace");
+        assert_eq!(err.kind, ErrorKind::NotFound, "{}", err.message);
     }
 
     #[tokio::test]
