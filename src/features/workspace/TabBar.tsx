@@ -1,10 +1,12 @@
-import { ChevronLeft, ChevronRight, Columns2, X } from "lucide-react";
+import { ChevronLeft, ChevronRight, Columns2, Funnel, Rows2, X } from "lucide-react";
 import { type KeyboardEvent, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { useEffectiveShortcut } from "../../lib/keymap";
 import { formatShortcut } from "../../lib/platform";
 import { softDisabled } from "../../lib/softDisabled";
 import { strings } from "../../lib/strings";
+import { formatQuickFilter } from "../../lib/quickFilter";
 import { tip, tipIfCut } from "../../lib/tooltip";
+import { useGridViews } from "../../stores/gridViews";
 import { usePendingChanges } from "../../stores/pendingChanges";
 import {
   type PaneIndex,
@@ -33,20 +35,30 @@ const focusRing = "outline-none focus-visible:focus-ring";
 /** Tab capsules and the rename field fill the bar's height: the ring goes inside them. */
 const focusRingInset = "outline-none focus-visible:focus-ring-inset";
 const iconButton = `flex size-7 shrink-0 items-center justify-center rounded-md text-icon hover:bg-tab aria-disabled:text-icon-dim aria-disabled:hover:bg-transparent ${focusRing}`;
+/**
+ * The split button while the workspace is split (`aria-pressed`): filled and outlined, so the
+ * pressed state is a shape and not only a colour. A border, always there (transparent when
+ * off, so nothing moves): a ring is a box-shadow, and would replace the focus ring's inner band.
+ */
+const pressedButton = "border border-transparent aria-pressed:border-text-2 aria-pressed:bg-tab-sel";
 
 /**
  * The tab bar (spec §2.3, 38 px): back / forward through the workspace's history, the tabs as
  * capsules sharing the width (at least 120 px each, then the bar scrolls sideways; a lone tab
- * spans it, its label centred), the split button (epic #17, not yet) and the list of all
- * tabs. No + here (#104): new SQL tabs come from the toolbar's SQL button, the sidebar's +
- * and Mod+T.
+ * spans it, its label centred), the split button and the list of all tabs. No + here (#104):
+ * new SQL tabs come from the toolbar's SQL button, the sidebar's + and Mod+T.
  *
  * Keyboard (tablist pattern): one Tab stop on the active tab; ←/→, Home/End move the focus;
  * Enter or Space activates; Delete closes; F2 renames; Shift+F10 or the menu key opens the
- * tab menu (New tab / Close / Close others / Rename…).
+ * tab menu (New tab / Close / Close others / Split Right or Move to Other Pane / Rename…).
  *
  * Split view: one bar per pane, with that pane's tabs and active tab. The active capsule is
  * filled in the focused pane and outlined (an inset ring) in the other: a shape, not only a colour.
+ * The split button (#267) is a toggle (`aria-pressed`): it opens a pane on the right with a new
+ * SQL tab, or ends the split, closing no tab (Mod+Shift+D does the same). It works in a
+ * workspace that is not connected too: the split is layout, nothing is asked of the backend.
+ * The tab menu sends a tab to the other pane (a new one on the right without a split), except
+ * the only tab of its pane; a tab with pending changes or a running commit moves with them.
  */
 export function TabBar({ workspace, pane = 0 }: { workspace: Workspace; pane?: PaneIndex }) {
   const focusPane = useWorkspaces((s) => s.focusPane);
@@ -55,11 +67,14 @@ export function TabBar({ workspace, pane = 0 }: { workspace: Workspace; pane?: P
   const closeOtherTabs = useWorkspaces((s) => s.closeOtherTabs);
   const pinTab = useWorkspaces((s) => s.pinTab);
   const openQueryTab = useWorkspaces((s) => s.openQueryTab);
+  const toggleSplit = useWorkspaces((s) => s.toggleSplit);
+  const moveTabToOtherPane = useWorkspaces((s) => s.moveTabToOtherPane);
   const committing = usePendingChanges((s) => s.committing);
   const backShortcut = formatShortcut(useEffectiveShortcut("nav.back"));
   const forwardShortcut = formatShortcut(useEffectiveShortcut("nav.forward"));
+  const splitShortcut = formatShortcut(useEffectiveShortcut("pane.split"));
   const can = useCanNavigate(workspace);
-  const { id } = workspace;
+  const { id, split } = workspace;
   const tabs = paneTabs(workspace, pane);
   const activeTabId = paneActiveTabId(workspace, pane);
   const paneFocused = !workspace.split || focusedPane(workspace) === pane;
@@ -73,9 +88,9 @@ export function TabBar({ workspace, pane = 0 }: { workspace: Workspace; pane?: P
    */
   const refocus = useRef<string | null>(null);
   /**
-   * The bar's own actions (back, forward, the tab menu's New tab) act from this bar's pane,
-   * never from whichever pane was focused: it takes the focus first (a click that moved no
-   * focus, as on macOS, included).
+   * The bar's own actions (back, forward, the split button, the tab menu's New tab and its
+   * move to the other pane) act from this bar's pane, never from whichever pane was focused:
+   * it takes the focus first (a click that moved no focus, as on macOS, included).
    */
   const own = (act: () => void) => {
     focusPane(id, pane);
@@ -161,6 +176,20 @@ export function TabBar({ workspace, pane = 0 }: { workspace: Workspace; pane?: P
               const before = tabIds().length;
               closeOtherTabs(id, tabId);
               focusActiveIfClosed(() => tabIds().length < before);
+            },
+          },
+        ]
+      : []),
+    // Not for the only tab of its pane: the pane would empty (the store refuses it too). The
+    // tab keeps its pending changes, its running query or commit: nothing is asked.
+    ...(tabs.length > 1
+      ? [
+          {
+            label: split ? S.tabMenu.moveToOtherPane : S.tabMenu.splitRight,
+            run: () => {
+              own(() => moveTabToOtherPane(id, tabId));
+              // The focus follows the tab into its new bar (the old capsule is gone).
+              refocus.current = tabId;
             },
           },
         ]
@@ -280,6 +309,7 @@ export function TabBar({ workspace, pane = 0 }: { workspace: Workspace; pane?: P
                     >
                       {t.title}
                     </span>
+                    {t.kind === "table" && <TabFilterMark tabId={t.id} />}
                     {t.kind === "query" && t.database && workspace.database && t.database !== workspace.database && (
                       <span
                         {...tip(S.tabDatabase(t.database))}
@@ -300,8 +330,20 @@ export function TabBar({ workspace, pane = 0 }: { workspace: Workspace; pane?: P
           );
         })}
       </div>
-      <button type="button" aria-label={S.split} {...softDisabled(true)} {...tip(S.splitSoon)} className={iconButton}>
-        <Columns2 aria-hidden="true" size={16} />
+      {/* A toggle: the name stays, aria-pressed tells the state, the tooltip the next press. */}
+      <button
+        type="button"
+        aria-label={S.split}
+        aria-pressed={!!split}
+        {...tip(split ? S.closeSplit : S.splitRight, splitShortcut)}
+        onClick={() => own(() => toggleSplit(id))}
+        className={`${iconButton} ${pressedButton}`}
+      >
+        {split?.direction === "down" ? (
+          <Rows2 aria-hidden="true" size={16} data-split-icon="down" />
+        ) : (
+          <Columns2 aria-hidden="true" size={16} data-split-icon="right" />
+        )}
       </button>
       <TabList workspace={workspace} pane={pane} />
       {menu && (
@@ -367,5 +409,26 @@ function RenameField({ tab, onDone }: { tab: Tab; onDone: (name: string | null, 
         </span>
       )}
     </>
+  );
+}
+
+/** The longest filter summary a tab's filter mark shows (tooltip and name). */
+export const FILTER_HINT_MAX = 200;
+
+/**
+ * A table tab whose rows are filtered (a foreign key jump, the filter bar): a funnel beside
+ * its title, the filters in its tooltip and in the tab's name (#44).
+ */
+function TabFilterMark({ tabId }: { tabId: string }) {
+  const view = useGridViews((s) => s.views[tabId]);
+  if (!view || view.filters.length === 0) return null;
+  const summary = formatQuickFilter(view.filters, view.combine);
+  // Long filter lists (an IN of many values, raw SQL) are cut: the filter bar shows them whole.
+  const short = summary.length > FILTER_HINT_MAX ? `${summary.slice(0, FILTER_HINT_MAX - 1)}…` : summary;
+  const label = strings.workspace.tabFiltered(short);
+  return (
+    <span role="img" aria-label={label} {...tip(label)} className="flex shrink-0 items-center text-icon">
+      <Funnel aria-hidden="true" size={11} strokeWidth={1.8} />
+    </span>
   );
 }
