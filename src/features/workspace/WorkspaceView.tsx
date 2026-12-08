@@ -15,6 +15,7 @@ import {
   sqlDialect,
   useWorkspaces,
 } from "../../stores/workspaces";
+import { DiagramTab } from "../diagram/DiagramTab";
 import { QueryTab } from "../editor/QueryTab";
 import { TableDataTab } from "../grid/TableDataTab";
 import { Sidebar, useSidebarShortcuts } from "../sidebar/Sidebar";
@@ -66,6 +67,7 @@ export function TabContent({ workspace, tab }: { workspace: Workspace; tab: Tab 
       />
     );
   }
+  if (tab.kind === "diagram") return <DiagramTab workspace={workspace} tab={tab} />;
   return <QueryTab workspace={workspace} tab={tab} />;
 }
 

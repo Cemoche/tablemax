@@ -289,7 +289,12 @@ export const strings = {
     tabListLabel: "All tabs",
     tabListEmpty: "No matching tab",
     tabSwitcherLabel: "Recent tabs",
-    tabKind: { table: "Table", query: "Query" },
+    tabKind: {
+      table: "Table",
+      query: "Query",
+      // ER diagrams, Task 8
+      diagram: "Diagram",
+    },
     switchDatabasePending: (n: number) =>
       `Commit or discard the ${n} pending change${n === 1 ? "" : "s"} first: switching the database closes the table tabs`,
     // #40: a second switch while one runs; the schemas of the new database failed.
@@ -1046,6 +1051,8 @@ export const strings = {
       discardChanges: "Discard changes",
       previewChanges: "Preview SQL",
       reloadTab: "Reload tab",
+      // ER diagrams, Task 8
+      openDiagram: "Open ER Diagram",
     },
   },
   // Plan 4 Task 8: query history panel (right side of the SQL tab).
@@ -1199,7 +1206,29 @@ export const strings = {
     // Task 7
     scene: {},
     // Task 8
-    tab: {},
+    tab: {
+      /** The tab's title until the user renames it. */
+      title: (schema: string) => `Diagram: ${schema}`,
+      reading: "Reading schema…",
+      cancel: "Cancel",
+      cancelled: "Cancelled",
+      retry: "Retry",
+      reload: "Reload",
+      counts: (tables: number, links: number) =>
+        `${tables.toLocaleString("en-US")} ${tables === 1 ? "table" : "tables"} · ${links.toLocaleString("en-US")} ${
+          links === 1 ? "relationship" : "relationships"
+        }`,
+      /** A restored tab on a connection that does not draw diagrams (another driver, the flag removed). */
+      unavailable: "ER diagrams are not available on this connection.",
+      unavailableHint: "Close this tab, or open it again on a connection that supports them.",
+      /** A graph over the table cap that the backend let through: nothing of it is kept. */
+      tooManyTables: (tables: number, max: number) =>
+        `This schema has ${tables.toLocaleString("en-US")} tables; diagrams show up to ${max.toLocaleString("en-US")}.`,
+      /** A graph within the table cap whose columns or relationships are past what the tab keeps. */
+      tooLarge: "This schema is too large to draw.",
+      /** The end of a backend message cut to what the tab keeps. */
+      ellipsis: "…",
+    },
     // Task 9
     canvas: {},
     // Task 10

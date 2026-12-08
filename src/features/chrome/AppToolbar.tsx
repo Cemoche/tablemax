@@ -43,7 +43,10 @@ function useHint(label: string, id: KeymapActionId): TipProps {
   return tip(label, formatShortcut(useEffectiveShortcut(id)));
 }
 
-/** Reloads what the workspace shows: its sidebar, its catalog and the active table tab's page. */
+/**
+ * Reloads what the workspace shows: its sidebar, its catalog and the active tab's content (a
+ * table tab's page, a diagram tab's schema).
+ */
 function reloadWorkspace(ws: Workspace | null) {
   if (!ws || ws.status !== "connected") return;
   const chrome = useChrome.getState();
@@ -51,6 +54,8 @@ function reloadWorkspace(ws: Workspace | null) {
   if (ws.currentSchema !== null) void useCatalog.getState().refreshCatalog(ws.id, ws.currentSchema);
   const tab = ws.tabs.find((x) => x.id === ws.activeTabId);
   if (tab?.kind === "table") chrome.requestReload(tab.id);
+  // ER diagrams: the active diagram tab reads its schema again.
+  if (tab?.kind === "diagram") chrome.requestReload(tab.id);
 }
 
 interface Props {

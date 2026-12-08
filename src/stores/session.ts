@@ -17,6 +17,7 @@ import { SETTINGS_BOUNDS } from "../features/settings/bounds";
 import { toAppError } from "../lib/errors";
 import * as ipc from "../lib/ipc";
 import { flushPending } from "../lib/pendingFlush";
+import { strings } from "../lib/strings";
 import { onFlushRequested } from "../lib/windowClose";
 import type { Dialect, DriverKind, Filter, FilterOp, ObjectRef, SortDir } from "../lib/types";
 import { useAutoLimit } from "./autoLimit";
@@ -89,6 +90,12 @@ export type SessionTab = (
       database?: string;
       autoLimit?: number | null;
     }
+  /**
+   * An ER diagram tab: the schema it draws, and `title` (optional) when the user renamed it.
+   * Nothing of the graph is stored: the tab reads the schema again once its workspace is
+   * connected.
+   */
+  | { kind: "diagram"; schema: string; title?: string }
 ) & { pane?: 1 };
 
 /**
@@ -216,6 +223,11 @@ export function snapshot(
       ...(ahead.length > 0 ? { ahead } : {}),
     };
   };
+  const diagramTab = (t: Extract<Tab, { kind: "diagram" }>): SessionTab => ({
+    kind: "diagram",
+    schema: t.schema,
+    ...(t.title !== strings.diagram.tab.title(t.schema) ? { title: t.title } : {}),
+  });
   return {
     version: 1,
     activeWorkspaceIndex: index(workspaces.findIndex((w) => w.id === state.activeWorkspaceId)),
@@ -227,6 +239,7 @@ export function snapshot(
       activeTabIndex: index(w.tabs.findIndex((t) => t.id === w.activeTabId)),
       tabs: w.tabs.map((t): SessionTab => {
         if (t.kind === "table") return tableTab(t);
+        if (t.kind === "diagram") return diagramTab(t);
         const autoLimit = sources.autoLimit?.[t.id];
         return {
           kind: "query",
@@ -264,7 +277,12 @@ const isRowLimit = (v: unknown): v is number | null =>
   v === null || isInt(v, SETTINGS_BOUNDS.autoLimitValue.min, SETTINGS_BOUNDS.autoLimitValue.max);
 
 /** Tab kinds this version restores; another string kind is skipped. */
-const KNOWN_TAB_KINDS = ["table", "query"];
+const KNOWN_TAB_KINDS = [
+  "table",
+  "query",
+  // ER diagrams, Task 8
+  "diagram",
+];
 
 /** Every filter operator this version can send (the type makes the list complete). */
 const FILTER_OPS = new Set<string>(
@@ -361,6 +379,13 @@ function parseTab(v: unknown): SessionTab | null {
       ...(typeof v.database === "string" ? { database: v.database } : {}),
       ...(isRowLimit(v.autoLimit) ? { autoLimit: v.autoLimit } : {}),
     };
+  }
+  if (v.kind === "diagram") {
+    if (typeof v.schema !== "string" || v.schema === "") return null;
+    if (v.title !== undefined && typeof v.title !== "string") return null;
+    // A blank title is no title: the tab is named after its schema again.
+    const title = typeof v.title === "string" && v.title.trim() !== "" ? v.title : null;
+    return { kind: "diagram", schema: v.schema, ...(title !== null ? { title } : {}) };
   }
   return null;
 }
@@ -482,6 +507,9 @@ function restoredWorkspaces(
           title: t.title?.trim() ? t.title : t.object.name,
           preview: t.preview,
         };
+      }
+      if (t.kind === "diagram") {
+        return { id, kind: "diagram", title: t.title ?? strings.diagram.tab.title(t.schema), schema: t.schema };
       }
       if (t.autoLimit !== undefined) autoLimit.set(id, t.autoLimit);
       return {

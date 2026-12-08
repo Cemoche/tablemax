@@ -7,6 +7,10 @@ import { strings } from "../../lib/strings";
 import type { Capabilities } from "../../lib/types";
 import { DEFAULT_SETTINGS, useSettings } from "../../stores/settings";
 import { type Workspace, documentCapabilities, useWorkspaces } from "../../stores/workspaces";
+import { sqlCapabilities } from "../../stores/workspaces";
+import type { ConnectionConfig } from "../../lib/types";
+import { useConnections } from "../../stores/connections";
+import { onTestFinished } from "vitest";
 import { SettingsDialog } from "../settings/SettingsDialog";
 import { WorkspaceView } from "./WorkspaceView";
 
@@ -322,4 +326,47 @@ test("with no tab the content is no tabpanel", () => {
   expect(content).toHaveAttribute("data-tab-content");
   expect(content).not.toHaveAttribute("role");
   expect(content).not.toHaveAttribute("aria-labelledby");
+});
+
+// ---- ER diagram tabs (plan 2026-12-08 ER diagrams, Task 8) ----
+
+test("diagram_tab_renders_its_content", async () => {
+  const d = strings.diagram.tab;
+  const diagrams: Capabilities = { ...sqlCapabilities("postgres"), diagrams: true };
+  vi.mocked(ipc.sqlSessionOpen).mockResolvedValue("s1");
+  vi.mocked(ipc.sqlSessionClose).mockResolvedValue(undefined);
+  vi.mocked(ipc.schemaGraph).mockResolvedValue({
+    schema: "public",
+    tables: [
+      { name: "orders", columns: [], primaryKey: [], uniqueKeys: [] },
+      { name: "users", columns: [], primaryKey: [], uniqueKeys: [] },
+    ],
+    links: [],
+    notes: [],
+  });
+  renderLive({
+    capabilities: diagrams,
+    tabs: [...workspace.tabs, { id: "d", kind: "diagram", title: d.title("public"), schema: "public" }],
+    activeTabId: "d",
+    mru: ["d", "a"],
+  });
+  // The diagram tab's own content, in the panel its tab names: the read, then its counts.
+  const panel = screen.getByRole("tabpanel", { name: "Diagram: public" });
+  expect(panel).toHaveTextContent(d.reading);
+  expect(await screen.findByText(d.counts(2, 0))).toBeInTheDocument();
+  expect(ipc.schemaGraph).toHaveBeenCalledWith("s1", "public");
+  // Not connected: the workspace's Reconnect stands in for it, as for every tab.
+  cleanup();
+  vi.mocked(ipc.sqlSessionOpen).mockClear();
+  useConnections.setState({ items: [{ id: "c1", name: "PG" } as ConnectionConfig] });
+  onTestFinished(() => useConnections.setState({ items: [] }));
+  renderLive({
+    status: "disconnected",
+    tabs: [{ id: "d", kind: "diagram", title: d.title("public"), schema: "public" }],
+    activeTabId: "d",
+    mru: ["d"],
+  });
+  expect(screen.getByRole("button", { name: strings.session.reconnect })).toBeInTheDocument();
+  expect(screen.queryByText(d.reading)).toBeNull();
+  expect(ipc.sqlSessionOpen).not.toHaveBeenCalled();
 });
