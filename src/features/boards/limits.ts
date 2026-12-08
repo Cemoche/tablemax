@@ -24,5 +24,7 @@ export const MAX_WIDGET_ROWS: number = limits.maxWidgetRows;
 export const MAX_BARS: number = limits.maxBars;
 /** "Time of refresh" samples kept per widget (interface only). */
 export const MAX_SAMPLES: number = limits.maxSamples;
+/** Columns a "Time of refresh" sample keeps (interface only). */
+export const MAX_SAMPLE_COLUMNS: number = limits.maxSampleColumns;
 /** Server-side time limit of a widget query. */
 export const WIDGET_TIMEOUT_SECS: number = limits.widgetTimeoutSecs;
