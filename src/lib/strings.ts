@@ -51,6 +51,7 @@ export const strings = {
     sshPasswordIgnored: "ssh password in the URL was ignored",
     mongoTlsConflict: (option: string) => `tls=false conflicts with ${option}`,
     mongoRefused: (names: string[]) => `MongoDB options not supported: ${names.join(", ")}`,
+    mongoOff: "MongoDB support is experimental and switched off: start TableMax with TABLEMAX_EXPERIMENTAL=mongodb",
     dialogTitle: "Import from URL",
     label: "Connection URL",
     placeholder: "postgresql://user@host:5432/database",
@@ -197,6 +198,42 @@ export const strings = {
     unverifiedWarning:
       "The certificate of this host is not verified: traffic is encrypted, but anyone on the network path could pose as the server. Use a verify mode or an SSH tunnel.",
   },
+  /** The MongoDB lines of the connection form (#70). */
+  mongo: {
+    uri: "URI",
+    uriPlaceholder: "mongodb://host:27017/database",
+    ignored: (names: string[]) => `Not kept (unsupported here): ${names.join(", ")}`,
+    otherHosts: "Other hosts",
+    otherHostsPlaceholder: "host:27017, host:27017",
+    srv: "SRV record",
+    /** Tooltip of the SRV box. */
+    srvHint: "mongodb+srv://: the host is a DNS name that lists the servers (TLS on by default)",
+    authSource: "Auth database",
+    /** Placeholders of Auth database: what is used when it is empty. */
+    defaultAuthSource: "admin",
+    externalAuthSource: "$external",
+    passwordToKeyring: "The password from the URI is in the Password field: storage set to the keyring.",
+    mechanism: "Mechanism",
+    mechanisms: {
+      default: "Default",
+      scramSha1: "SCRAM-SHA-1",
+      scramSha256: "SCRAM-SHA-256",
+      plain: "LDAP (PLAIN)",
+    },
+    replicaSet: "Replica set",
+    replicaSetPlaceholder: "None: one server, or discovered",
+    options: "Options",
+    addOption: "Add option",
+    optionName: (n: number) => `Option ${n}`,
+    optionValue: (n: number) => `Value of option ${n}`,
+    removeOption: (name: string) => `Remove ${name}`,
+    ldapCleartext:
+      "LDAP sends the password in clear text without TLS: use Require or Verify unless the network is trusted.",
+    sshLimits:
+      "Through an SSH tunnel: one host only (no SRV record, other hosts or replica set) and TLS Disable or Require; the tunnel already encrypts the way to the SSH server.",
+    sshUnavailable:
+      "An SSH tunnel leads to one host: it cannot be used with an SRV record, other hosts or a replica set.",
+  },
   ssh: {
     enable: "Over SSH",
     /** The Over SSH box. */
@@ -285,6 +322,8 @@ export const strings = {
     resultsLabel: "Results",
     dataTab: "Data",
     messageTab: "Message",
+    /** The Message tab's name while Data is shown and the run failed (#156). */
+    messageTabError: "Message (error)",
     resultSetsLabel: "Result sets",
     resultTab: (n: number) => `Result ${n}`,
     resultHeader: (rows: number, ms: number, truncated = false) =>
@@ -297,6 +336,8 @@ export const strings = {
     done: (stmt: number, ms: number) => `Statement ${stmt}: done (${ms} ms)`,
     failed: (stmt: number, message: string) => `Statement ${stmt}: ${message}`,
     failedNoIndex: (message: string) => message,
+    /** A statement's SQL in Message, cut after its first characters (#156). */
+    sqlCut: (head: string) => `${head}…`,
     connectionLostHint: "Connection lost — run again to reconnect",
     empty: (shortcut: string) => `Write a query and press ${shortcut} to run it`,
     autoLimitHint: (rows: number) => `Run adds LIMIT ${rows} to SELECT statements that have none`,
@@ -803,9 +844,10 @@ export const strings = {
       NumpadSubtract: "Num −",
     } as Record<string, string>,
     keySeparator: "+",
-    changeShortcut: "Change",
     resetShortcut: "Reset",
-    changeShortcutFor: (label: string) => `Change shortcut: ${label}`,
+    /** The button of one combination of an action (#156): `keys` is the combination it shows. */
+    changeShortcutFor: (label: string, keys: string) => `Change shortcut: ${label} (${keys})`,
+    changeShortcutHint: "Change this combination",
     resetShortcutFor: (label: string) => `Reset shortcut: ${label}`,
     recording: "Press a combination…",
     shortcutInvalid: "That combination cannot be used as a shortcut",
@@ -814,8 +856,6 @@ export const strings = {
     shortcutCollision: (label: string) => `Also used by ${label}. Change this shortcut or reset it.`,
     /** Who keeps a grid key (#149), in `shortcutConflict` / `shortcutCollision`. */
     gridKeysOwner: "the data grid",
-    /** Between the combinations of one action (its default and alternates). */
-    shortcutListSeparator: ", ",
     about: "About",
     version: "Version",
     versionUnknown: "…",
