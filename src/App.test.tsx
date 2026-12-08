@@ -6,6 +6,7 @@ import * as ipc from "./lib/ipc";
 import { strings } from "./lib/strings";
 import type { ConnectionConfig } from "./lib/types";
 import { useConnections } from "./stores/connections";
+import { useFlags } from "./stores/flags";
 import type { SessionSnapshot } from "./stores/session";
 import { sqlCapabilities, useWorkspaces } from "./stores/workspaces";
 
@@ -75,6 +76,7 @@ beforeEach(() => {
   unhandled.length = 0;
   proc.on("unhandledRejection", onUnhandled);
   vi.spyOn(navigator, "platform", "get").mockReturnValue("Linux x86_64");
+  useFlags.setState({ mongodb: false, sqlserver: false, redis: false });
   useWorkspaces.setState({ workspaces: [], activeWorkspaceId: null, connectRequest: null });
   useConnections.setState({ items: [] });
   vi.mocked(ipc.connectionsList).mockResolvedValue([cfg()]);

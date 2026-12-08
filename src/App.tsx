@@ -23,7 +23,7 @@ import { ConfirmDialog } from "./features/workspace/ConfirmDialog";
 import { QuitConfirm } from "./features/workspace/QuitConfirm";
 import { WorkspaceView } from "./features/workspace/WorkspaceView";
 import { strings } from "./lib/strings";
-import type { AppFlags, ConnectionConfig } from "./lib/types";
+import type { ConnectionConfig } from "./lib/types";
 import { tabStops } from "./lib/useModalFocus";
 import { useConnections } from "./stores/connections";
 import { useFlags } from "./stores/flags";
@@ -58,16 +58,13 @@ function App() {
   );
   const [importDialog, setImportDialog] = useState(false);
   /** Experimental features (`TABLEMAX_EXPERIMENTAL`), all off until the backend says otherwise. */
-  const [flags, setFlags] = useState<AppFlags>({ mongodb: false, sqlserver: false, redis: false });
+  const flags = useFlags();
   useEffect(() => {
     let live = true;
     void (async () => {
       try {
         const f = await ipc.appFlags();
-        if (live && f) {
-          setFlags(f);
-          useFlags.setState(f);
-        }
+        if (live && f) useFlags.setState(f);
       } catch {
         // Left off: an experimental feature never shows by mistake.
       }

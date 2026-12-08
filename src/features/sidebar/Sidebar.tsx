@@ -111,7 +111,7 @@ export function Sidebar({ workspace }: { workspace: Workspace }) {
         {segment === "queries" && <SavedQueries workspace={workspace} />}
         {segment === "history" && <HistoryPanel workspace={workspace} />}
       </div>
-      <SidebarFooter workspace={workspace} />
+      <SidebarFooter workspace={workspace} schemaPicker={!keyValue} />
     </SidebarFrame>
   );
 }

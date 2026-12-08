@@ -270,6 +270,10 @@ test("key_value_items_and_no_queries_segment: Items shows the keys, Queries is g
   expect(await screen.findByRole("tree", { name: strings.keySidebar.treeLabel })).toBeInTheDocument();
   expect(await screen.findByRole("treeitem", { name: "solo, string" })).toBeInTheDocument();
   expect(screen.getByRole("tabpanel")).toContainElement(screen.getByRole("region", { name: strings.keySidebar.label }));
+  // One database picker: the key sidebar's. The footer keeps its buttons, not its schema list.
+  expect(screen.getByRole("combobox", { name: strings.keySidebar.database })).toBeInTheDocument();
+  expect(screen.queryByRole("combobox", { name: S.schema })).toBeNull();
+  expect(screen.getByRole("button", { name: S.more })).toBeInTheDocument();
   // Nothing of the object tree was asked.
   expect(ipc.objectsList).not.toHaveBeenCalled();
   expect(ipc.routinesList).not.toHaveBeenCalled();
@@ -305,6 +309,7 @@ test("the key sidebar needs the redis flag: without it a key-value workspace sho
   expect(screen.getByRole("tree", { name: S.treeLabel })).toBeInTheDocument();
   expect(screen.queryByRole("region", { name: strings.keySidebar.label })).toBeNull();
   expect(screen.queryByRole("combobox", { name: strings.keySidebar.database })).toBeNull();
+  expect(screen.getByRole("combobox", { name: S.schema })).toBeInTheDocument();
   expect(ipc.keysScan).not.toHaveBeenCalled();
   expect(ipc.keyspaceList).not.toHaveBeenCalled();
 });
@@ -322,6 +327,7 @@ test("SQL and document workspaces keep their sidebar with the redis flag on", as
     expect(await screen.findByRole("treeitem", { name: /orders/ })).toBeInTheDocument();
     expect(screen.getByRole("tree", { name: S.treeLabel })).toBeInTheDocument();
     expect(screen.queryByRole("region", { name: strings.keySidebar.label })).toBeNull();
+    expect(screen.getByRole("combobox", { name: S.schema })).toBeInTheDocument();
     unmount();
   }
   expect(ipc.keysScan).not.toHaveBeenCalled();
