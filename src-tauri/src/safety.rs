@@ -80,6 +80,11 @@ pub fn classify(dialect: Dialect, sql: &str) -> StatementClass {
     if sql.contains('\0') {
         return StatementClass::Write;
     }
+    let readings = lexings(dialect);
+    // Fail closed: a dialect with no reading has no reads.
+    if readings.is_empty() {
+        return StatementClass::Write;
+    }
     let chars: Vec<char> = sql.chars().collect();
     // Each executable comment a reading can meet doubles the readings (none: one).
     let exec_comments = if dialect == Dialect::MySql {
@@ -88,7 +93,7 @@ pub fn classify(dialect: Dialect, sql: &str) -> StatementClass {
         0
     };
     let exec_readings = 1 << exec_comments.min(MAX_EXEC_COMMENTS as usize);
-    for &lexing in lexings(dialect) {
+    for &lexing in readings {
         for exec_code in 0..exec_readings {
             match tokens(
                 &chars,
@@ -166,6 +171,8 @@ fn lexings(dialect: Dialect) -> &'static [Lexing] {
         Dialect::Postgres => PG,
         Dialect::MySql => MYSQL,
         Dialect::Sqlite => SQLITE,
+        // Provisional: no T-SQL reading yet, so every statement is a write (`classify`).
+        Dialect::SqlServer => &[],
     }
 }
 
@@ -1047,6 +1054,7 @@ mod tests {
             ssh: None,
             safe_mode,
             mongo: None,
+            redis: None,
         }
     }
 
@@ -1117,6 +1125,30 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&e).unwrap(),
             r#"{"kind":"confirmationRequired","message":"0,2"}"#
+        );
+    }
+
+    #[test]
+    fn sql_server_is_write_until_classified() {
+        // No T-SQL reading yet: every statement, even a plain SELECT, is a write.
+        check(
+            &[Dialect::SqlServer],
+            &[
+                "select 1",
+                "SELECT * FROM [t]",
+                "show tables",
+                "explain select 1",
+                "",
+                "select 1 drop table t",
+            ],
+            Write,
+        );
+        assert_eq!(
+            needs_confirmation(
+                SafeMode::ConfirmWrites,
+                &[classify(Dialect::SqlServer, "select 1")]
+            ),
+            vec![0]
         );
     }
 }

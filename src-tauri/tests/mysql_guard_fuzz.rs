@@ -1101,6 +1101,20 @@ impl Server {
         }
     }
 
+    /// Sends `sql` with the session's client character set switched to `charset` for that
+    /// text only, and measures. The counters are read back under UTF-8: MySQL cannot even
+    /// run SHOW STATUS under some character sets.
+    async fn run_under(&mut self, charset: &str, sql: &str) -> Truth {
+        let set = format!("SET SESSION character_set_client = {charset}");
+        let back = format!("SET SESSION character_set_client = {UTF8}");
+        // The harness's own statements count in `Questions` too.
+        self.own += 2;
+        self.conn.query_drop(&set).await.expect("client charset");
+        let error = self.send(sql).await;
+        self.conn.query_drop(&back).await.expect("back to UTF-8");
+        self.measure(error, false).await
+    }
+
     /// Sends `sql` and measures.
     async fn run(&mut self, sql: &str, routine: bool) -> Truth {
         let error = self.send(sql).await;
@@ -1418,6 +1432,22 @@ const CORPUS: [&str; 31] = [
     "CREATE DEFINER=`root`@`%` SQL SECURITY INVOKER VIEW event AS SELECT do begin FROM fz_t; INSERT INTO fz_m VALUES (1); end",
 ];
 
+/// The same for a client character set other than UTF-8 (#51, found in review): the
+/// server reads the bytes above 0x7F by that set's table. A lead byte that is a control
+/// character there makes `--` a comment (0xF2 in hp8, 0xCB in macroman); 0xA0 is a space
+/// in latin1, and the word after it a keyword.
+const CHARSET_CORPUS: [(&str, &str); 3] = [
+    (
+        "hp8",
+        "SELECT 1 --\u{80000} '\n; INSERT INTO fz_m VALUES (1) -- '",
+    ),
+    (
+        "macroman",
+        "SELECT 1 --\u{2c0} '\n; INSERT INTO fz_m VALUES (1) -- '",
+    ),
+    ("latin1", "SELECT 1 \u{e0}INTO @fz_c"),
+];
+
 /// The corpus on every server and mode. The texts are sent even when the guard refuses
 /// them, and at least one server must still do what made each a divergence (a second
 /// statement, or a write): a corpus line that no server misreads any more proves nothing.
@@ -1440,11 +1470,34 @@ async fn the_corpus_holds_on_every_server() {
             server.close().await;
         }
     }
+    let mut dangerous_under = vec![false; CHARSET_CORPUS.len()];
+    for url in mysql_urls() {
+        let mut server = Server::open(&url, "", UTF8).await;
+        for (i, (charset, sql)) in CHARSET_CORPUS.into_iter().enumerate() {
+            let v = verdict(sql, &server.sql_mode, charset);
+            let truth = server.run_under(charset, sql).await;
+            println!("{} {charset}: {sql:?}: {v:?} {truth:?}", server.name);
+            if let Some(why) = divergence(v, truth) {
+                failures.push(format!(
+                    "{} {charset}: {why}: {sql:?} ({truth:?})",
+                    server.name
+                ));
+            }
+            dangerous_under[i] |= truth.statements > 1 || truth.wrote;
+        }
+        server.close().await;
+    }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
     for (sql, dangerous) in CORPUS.iter().zip(dangerous) {
         assert!(
             dangerous,
             "{sql:?}: no server runs a second statement or writes"
+        );
+    }
+    for ((charset, sql), dangerous) in CHARSET_CORPUS.iter().zip(dangerous_under) {
+        assert!(
+            dangerous,
+            "{charset}: {sql:?}: no server runs a second statement or writes"
         );
     }
 }
@@ -1501,13 +1554,7 @@ async fn other_client_charsets_only_run_ascii() {
                     ),
                     format!("SELECT 1 {}INTO @fz_c", utf8_char(lead, 0xA0)),
                 ] {
-                    // Only the text is read under `charset`: the counters are read back
-                    // under UTF-8 (MySQL cannot even run SHOW STATUS under some of them).
-                    server.own += 2;
-                    server.conn.query_drop(&set).await.expect("client charset");
-                    let error = server.send(&sql).await;
-                    server.conn.query_drop(&back).await.expect("back to UTF-8");
-                    let truth = server.measure(error, false).await;
+                    let truth = server.run_under(&charset, &sql).await;
                     let v = verdict(&sql, &server.sql_mode, &charset);
                     if let Some(why) = divergence(v, truth) {
                         failures.push(format!("{name} {charset}: {why}: {sql:?} ({truth:?})"));

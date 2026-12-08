@@ -2,6 +2,7 @@ import { act, cleanup, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import * as ipc from "../../lib/ipc";
+import { KEYMAP_ACTIONS, SKIP_IN_EDITOR_ACTIONS, effectiveShortcuts } from "../../lib/keymap";
 import { strings } from "../../lib/strings";
 import type { Capabilities } from "../../lib/types";
 import { DEFAULT_SETTINGS, useSettings } from "../../stores/settings";
@@ -59,10 +60,17 @@ test("the empty-workspace hint names the effective new-tab shortcut", () => {
 });
 
 test("Mod+T opens a query tab and Mod+W closes the active tab", () => {
+  renderLive({}); // the view follows the store, as in the app
+  const ws = () => useWorkspaces.getState().workspaces[0];
   press({ code: "KeyT" });
   expect(tabs()).toHaveLength(2);
+  const added = tabs()[1];
+  expect(added).toMatchObject({ kind: "query" });
+  expect(ws().activeTabId).toBe(added.id);
   press({ code: "KeyW" });
-  expect(tabs()).toHaveLength(1);
+  // The new (active) tab went, not the first one, which is active again.
+  expect(tabs().map((t) => t.id)).toEqual(["a"]);
+  expect(ws().activeTabId).toBe("a");
 });
 
 test("neither fires on repeat", () => {
@@ -111,6 +119,49 @@ test("a held Mod+T opens exactly one tab", () => {
   press({ code: "KeyT" });
   for (let i = 0; i < 5; i++) press({ code: "KeyT", repeat: true });
   expect(tabs()).toHaveLength(2);
+});
+
+test("skip_in_editor (#41): of the global actions bound here, only SKIP_IN_EDITOR_ACTIONS ignore a key typed in a field", () => {
+  const field = document.body.appendChild(document.createElement("textarea"));
+  const prevented = (target: EventTarget) => {
+    const e = new KeyboardEvent("keydown", { bubbles: true, cancelable: true, ctrlKey: true, code: "F12", key: "F12" });
+    act(() => {
+      target.dispatchEvent(e);
+    });
+    return e.defaultPrevented;
+  };
+  const bound: string[] = [];
+  const skipping: string[] = [];
+  // Each global and SQL tab action in turn on Ctrl+F12: taken outside a field, then in one.
+  for (const a of KEYMAP_ACTIONS.filter((x) => x.scope === "global" || x.scope === "queryTab")) {
+    act(() => useSettings.setState({ settings: { ...DEFAULT_SETTINGS, keymap: { [a.id]: "Mod+F12" } } }));
+    if (!prevented(document.body)) continue; // bound elsewhere (App, the toolbar, the SQL tab…)
+    bound.push(a.id);
+    if (!prevented(field)) skipping.push(a.id);
+  }
+  expect(bound).toEqual(expect.arrayContaining(["query.new", "tab.close", "tab.next", "sidebar.search", "tab.goto1"]));
+  expect(skipping).toEqual(SKIP_IN_EDITOR_ACTIONS);
+});
+
+test("a hand-edited keymap entry with an unknown modifier falls back to the defaults; the view mounts (#41)", () => {
+  // parseSpec throws on "Cmd": the entry must never reach useShortcut (no error boundary).
+  act(() => useSettings.setState({ settings: { ...DEFAULT_SETTINGS, keymap: { "tab.next": "Ctrl+Tab Cmd+K" } } }));
+  expect(() =>
+    renderLive({
+      tabs: [
+        { id: "a", kind: "query", title: "Query 1", sql: "", sqlSessionId: null },
+        { id: "b", kind: "query", title: "Query 2", sql: "", sqlSessionId: null },
+      ],
+      activeTabId: "a",
+      mru: ["a", "b"],
+    }),
+  ).not.toThrow();
+  expect(effectiveShortcuts("tab.next", useSettings.getState().settings.keymap)).toEqual(effectiveShortcuts("tab.next", {}));
+  // The default alternate Ctrl+] still moves on; a plain K does nothing.
+  press({ code: "KeyK", key: "k", ctrlKey: false });
+  expect(useWorkspaces.getState().workspaces[0].activeTabId).toBe("a");
+  press({ code: "BracketRight", key: "]" });
+  expect(useWorkspaces.getState().workspaces[0].activeTabId).toBe("b");
 });
 
 /** Renders the store's workspace and keeps it in sync with the store. */
