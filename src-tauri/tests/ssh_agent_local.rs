@@ -18,7 +18,7 @@ fn expected_comment() -> String {
     )
 }
 
-fn fail(e: AppError) -> ! {
+fn fail<T>(e: AppError) -> T {
     panic!("{:?}: {}", e.kind, e.message)
 }
 
@@ -26,7 +26,7 @@ fn fail(e: AppError) -> ! {
 #[ignore = "needs a running SSH agent holding the TABLEMAX_TEST_AGENT_KEY_COMMENT key (Portability, job ssh-agent)"]
 async fn local_agent_lists_identities() {
     let expected = expected_comment();
-    let comments = agent_identity_comments().await.unwrap_or_else(|e| fail(e));
+    let comments = agent_identity_comments().await.unwrap_or_else(fail);
     assert!(
         comments.contains(&expected),
         "{expected:?} not among the agent's keys {comments:?}"
@@ -39,7 +39,7 @@ async fn local_agent_lists_identities() {
 #[ignore = "needs a running SSH agent holding the TABLEMAX_TEST_AGENT_KEY_COMMENT key (Portability, job ssh-agent)"]
 async fn local_agent_signs_with_its_key() {
     let expected = expected_comment();
-    let mut agent = connect_agent().await.unwrap_or_else(|e| fail(e));
+    let mut agent = connect_agent().await.unwrap_or_else(fail);
     let identities = agent.request_identities().await.expect("identities");
     let key = identities
         .into_iter()
@@ -53,6 +53,6 @@ async fn local_agent_signs_with_its_key() {
         .sign_request_signature(&key, None, data)
         .await
         .expect("the agent signs with its key");
-    key.verify(data, &signature)
+    Verifier::verify(&key, data, &signature)
         .expect("the agent's signature checks out with its public key");
 }
