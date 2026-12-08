@@ -1,0 +1,170 @@
+import { act, fireEvent, render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { beforeEach, expect, test, vi } from "vitest";
+import { strings } from "../../lib/strings";
+import { type WindowCloseRequest, useWindowClose } from "../../stores/windowClose";
+import { useWorkspaces } from "../../stores/workspaces";
+import { CloseConfirm } from "./CloseConfirm";
+import * as focus from "./focusActiveTab";
+
+vi.mock("../../lib/ipc");
+vi.mock("./focusActiveTab", async (importOriginal) => {
+  const real = await importOriginal<typeof import("./focusActiveTab")>();
+  return { ...real, guardFocusRestore: vi.fn(real.guardFocusRestore) };
+});
+
+const w = strings.session.windowClose;
+const req = (over: Partial<WindowCloseRequest> = {}): WindowCloseRequest => ({
+  quitting: false,
+  count: 3,
+  tabs: 2,
+  unsure: false,
+  tables: ["public.orders", "public.items"],
+  queries: 0,
+  transfers: 0,
+  saveFailed: false,
+  ...over,
+});
+
+/** Opens the question like the close flow does and returns what it resolved with. */
+const ask = (r: WindowCloseRequest) => {
+  const answered = vi.fn();
+  void useWindowClose.getState().ask(r).then(answered);
+  return answered;
+};
+
+beforeEach(() => {
+  vi.mocked(focus.guardFocusRestore).mockClear();
+  useWindowClose.setState({ request: null });
+  useWorkspaces.setState({ closeRequest: null });
+});
+
+test("nothing shows without a question", () => {
+  render(<CloseConfirm />);
+  expect(screen.queryByRole("dialog")).toBeNull();
+});
+
+test("close_wording_otherwise: names what is lost, Cancel has the focus, the other button discards", async () => {
+  const answered = ask(req());
+  render(<CloseConfirm />);
+  const dialog = await screen.findByRole("dialog", { name: w.closeTitle });
+  expect(w.closeTitle).toBe("Close this window?");
+  expect(dialog).toHaveTextContent(
+    "3 pending changes in 2 tabs (public.orders, public.items) are not committed and will be discarded.",
+  );
+  // The message is the dialog's description.
+  const described = dialog.getAttribute("aria-describedby");
+  expect(described && document.getElementById(described)).toHaveTextContent(/3 pending changes/);
+  expect(screen.getByRole("button", { name: w.cancel })).toHaveFocus();
+  await userEvent.click(screen.getByRole("button", { name: "Discard and Close" }));
+  await vi.waitFor(() => expect(answered).toHaveBeenCalledWith(true));
+  expect(screen.queryByRole("dialog")).toBeNull();
+});
+
+test("quit_wording_when_quitting", async () => {
+  ask(req({ quitting: true }));
+  render(<CloseConfirm />);
+  expect(await screen.findByRole("dialog", { name: "Quit TableMax?" })).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Discard and Quit" })).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: w.cancel })).toBeInTheDocument();
+});
+
+test("escape_cancels: once, and the question closes", async () => {
+  const answered = ask(req());
+  render(<CloseConfirm />);
+  await screen.findByRole("dialog");
+  await userEvent.keyboard("{Escape}");
+  await vi.waitFor(() => expect(answered).toHaveBeenCalledTimes(1));
+  expect(answered).toHaveBeenCalledWith(false);
+  expect(screen.queryByRole("dialog")).toBeNull();
+});
+
+test("Cancel answers false", async () => {
+  const answered = ask(req());
+  render(<CloseConfirm />);
+  await userEvent.click(await screen.findByRole("button", { name: w.cancel }));
+  await vi.waitFor(() => expect(answered).toHaveBeenCalledWith(false));
+});
+
+test("a held Enter never presses a button, even Discard", async () => {
+  const answered = ask(req());
+  render(<CloseConfirm />);
+  const discard = await screen.findByRole("button", { name: "Discard and Close" });
+  discard.focus();
+  // The repeat of a held Enter is cancelled before the button can turn it into a click.
+  expect(fireEvent.keyDown(discard, { key: "Enter", repeat: true })).toBe(false);
+  expect(fireEvent.keyDown(discard, { key: "Enter" })).toBe(true);
+  await act(async () => {});
+  expect(answered).not.toHaveBeenCalled();
+  expect(screen.getByRole("dialog")).toBeInTheDocument();
+});
+
+test("a running commit is not worded as a discard, and the button says so", async () => {
+  ask(req({ unsure: true }));
+  render(<CloseConfirm />);
+  const dialog = await screen.findByRole("dialog");
+  expect(dialog).toHaveTextContent(/a commit is still running/);
+  expect(dialog).not.toHaveTextContent(/will be discarded/);
+  expect(screen.getByRole("button", { name: w.closeOkUnsure })).toBeInTheDocument();
+});
+
+test("lists running queries, transfers in flight, and a failed session write", async () => {
+  ask(req({ count: 0, tabs: 0, tables: [], queries: 2, transfers: 1, saveFailed: true }));
+  render(<CloseConfirm />);
+  const dialog = await screen.findByRole("dialog");
+  expect(dialog).toHaveTextContent("2 queries are still running and will be cancelled.");
+  expect(dialog).toHaveTextContent("1 import or export is still in progress and will be cancelled.");
+  expect(dialog).toHaveTextContent(w.saveFailed);
+  expect(dialog).not.toHaveTextContent(/pending change/);
+  expect(screen.getByRole("button", { name: w.closeOkUnsure })).toBeInTheDocument();
+});
+
+test("more than three tables: the first ones, then how many more", async () => {
+  ask(req({ tables: ["a", "b", "c", "d", "e"], count: 5, tabs: 5 }));
+  render(<CloseConfirm />);
+  expect(await screen.findByRole("dialog")).toHaveTextContent("(a, b, c and 2 more)");
+});
+
+test("sits above Settings and the other modal dialogs, and after the tab question in the document", async () => {
+  useWorkspaces.setState({ closeRequest: { wsId: "w1", tabId: null, count: 1, tabs: 1 } });
+  ask(req());
+  render(
+    <div>
+      <div className="fixed inset-0 z-50" data-testid="settings" />
+      <CloseConfirm />
+    </div>,
+  );
+  const dialogs = await screen.findAllByRole("dialog");
+  expect(dialogs).toHaveLength(2);
+  const overlay = (el: HTMLElement) => el.parentElement as HTMLElement;
+  const window_ = dialogs.find((d) => d.getAttribute("aria-label") === w.closeTitle) as HTMLElement;
+  const tab = dialogs.find((d) => d !== window_) as HTMLElement;
+  // The level of Settings (z-50), not the confirmation level, and later in the document.
+  expect(overlay(window_)).toHaveClass("z-50");
+  expect(overlay(tab)).toHaveClass("z-30");
+  expect(overlay(tab).compareDocumentPosition(overlay(window_)) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+});
+
+test("Escape cancels only the topmost question: the tab question under it stays", async () => {
+  useWorkspaces.setState({ closeRequest: { wsId: "w1", tabId: null, count: 1, tabs: 1 } });
+  const answered = ask(req());
+  render(<CloseConfirm />);
+  await screen.findAllByRole("dialog");
+  await userEvent.keyboard("{Escape}");
+  await vi.waitFor(() => expect(answered).toHaveBeenCalledWith(false));
+  expect(useWorkspaces.getState().closeRequest).not.toBeNull();
+  expect(screen.getAllByRole("dialog")).toHaveLength(1);
+});
+
+test("cancel gives the focus back through guardFocusRestore (the focused pane in a split view)", async () => {
+  const opener = document.createElement("button");
+  document.body.append(opener);
+  opener.focus();
+  ask(req());
+  render(<CloseConfirm />);
+  await userEvent.click(await screen.findByRole("button", { name: w.cancel }));
+  await vi.waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(focus.guardFocusRestore).toHaveBeenCalled();
+  expect(opener).toHaveFocus();
+  opener.remove();
+});

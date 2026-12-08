@@ -2,6 +2,13 @@
 const truncatedNote = (rows: number, truncated: boolean) =>
   truncated ? ` (truncated to first ${rows.toLocaleString("en-US")})` : "";
 
+/** The first tables of a close question, then how many more (names are data: no markup). */
+function windowCloseTables(tables: readonly string[]): string {
+  const shown = [...new Set(tables)];
+  const head = shown.slice(0, 3).join(", ");
+  return shown.length > 3 ? `${head} and ${shown.length - 3} more` : head;
+}
+
 export const strings = {
   appName: "TableMax",
   tagline: "A free, fast database client",
@@ -1013,16 +1020,32 @@ export const strings = {
     // #37: the restored workspace's connection was deleted since.
     connectionDeleted: "Its connection was deleted: this workspace cannot reconnect.",
     closeWorkspace: "Close workspace",
-    // #37: quitting with pending grid changes (they are not kept in the session).
-    quitTitle: "Quit with pending changes?",
-    quitMessage: (n: number, tabs: number) =>
-      `${n.toLocaleString("en-US")} pending ${n === 1 ? "change" : "changes"} in ${tabs} ${tabs === 1 ? "tab" : "tabs"} ${n === 1 ? "is" : "are"} not committed. Quitting discards ${n === 1 ? "it" : "them"}.`,
-    quitOk: "Discard and quit",
-    quitCancel: "Cancel",
-    // A commit of some of them is running, or lost its connection: they may be written.
-    quitMessageUnsure: (n: number, tabs: number) =>
-      `${n.toLocaleString("en-US")} pending ${n === 1 ? "change" : "changes"} in ${tabs} ${tabs === 1 ? "tab" : "tabs"}: a commit is still running or its outcome is unknown, so quitting now may leave it applied or rolled back.`,
-    quitOkUnsure: "Quit anyway",
+    // Closing a window (or quitting) with pending changes, a running query or a transfer in flight.
+    windowClose: {
+      closeTitle: "Close this window?",
+      quitTitle: "Quit TableMax?",
+      closeOk: "Discard and Close",
+      quitOk: "Discard and Quit",
+      /** A commit of some of the changes runs or lost its connection: they may be written. */
+      closeOkUnsure: "Close anyway",
+      quitOkUnsure: "Quit anyway",
+      cancel: "Cancel",
+      /** What would be lost, one sentence each; the dialog joins those that apply. */
+      changes: (n: number, tabs: number, tables: readonly string[]) => {
+        const where = tables.length > 0 ? ` (${windowCloseTables(tables)})` : "";
+        return `${n.toLocaleString("en-US")} pending ${n === 1 ? "change" : "changes"} in ${tabs} ${tabs === 1 ? "tab" : "tabs"}${where} ${n === 1 ? "is" : "are"} not committed and will be discarded.`;
+      },
+      changesUnsure: (n: number, tabs: number, tables: readonly string[]) => {
+        const where = tables.length > 0 ? ` (${windowCloseTables(tables)})` : "";
+        return n > 0
+          ? `${n.toLocaleString("en-US")} pending ${n === 1 ? "change" : "changes"} in ${tabs} ${tabs === 1 ? "tab" : "tabs"}${where}: a commit is still running or its outcome is unknown, so closing now may leave it applied or rolled back.`
+          : `A commit is still running or its outcome is unknown${where}, so closing now may leave it applied or rolled back.`;
+      },
+      queries: (n: number) => `${n.toLocaleString("en-US")} ${n === 1 ? "query is" : "queries are"} still running and will be cancelled.`,
+      transfers: (n: number) =>
+        `${n.toLocaleString("en-US")} ${n === 1 ? "import or export is" : "imports or exports are"} still in progress and will be cancelled.`,
+      saveFailed: "The session could not be saved: this window's tabs may not come back at the next start.",
+    },
     // Plan 4 review fixes: the restored database could not be selected again.
     databaseFallback: (wanted: string, actual: string | null) =>
       `Database ${wanted} is unavailable: connected to ${actual ?? "the default database"} instead, and its table tabs were closed.`,

@@ -4,8 +4,12 @@ import { registerPendingFlush } from "../lib/pendingFlush";
 import type { ConnectionConfig } from "../lib/types";
 import { onFlushRequested } from "../lib/windowClose";
 import { useConnections } from "./connections";
+import { toggleDropColumn } from "../features/structure/draft";
 import { usePendingChanges } from "./pendingChanges";
-import { answerQuit, restoreSession, startSessionAutosave, useQuitRequest } from "./session";
+import { useQueryRuns } from "./queryRuns";
+import { useTransfers } from "./transfers";
+import { restoreSession, startSessionAutosave } from "./session";
+import { useWindowClose } from "./windowClose";
 import { type Workspace, useWorkspaces } from "./workspaces";
 
 vi.mock("../lib/ipc");
@@ -68,7 +72,7 @@ beforeEach(() => {
     calls.push("cancel");
   });
   usePendingChanges.setState({ tabs: {}, committing: {} });
-  useQuitRequest.setState({ request: null });
+  useWindowClose.setState({ request: null });
   vi.mocked(onFlushRequested).mockImplementation(async (h) => {
     requestFlush = h;
     return () => {};
@@ -77,6 +81,18 @@ beforeEach(() => {
 afterEach(() => {
   vi.useRealTimers();
 });
+
+/** The question of `pendingEdits()` (3 changes in 2 tabs), as the window question carries it. */
+const ASKED = {
+  quitting: false,
+  count: 3,
+  tabs: 2,
+  unsure: false,
+  tables: ["public.orders", "public.items"],
+  queries: 0,
+  transfers: 0,
+  saveFailed: false,
+};
 
 const flushRequested = async () => {
   requestFlush({ quitting: false });
@@ -195,14 +211,14 @@ test("with pending grid changes the close is held and the user asked; Cancel kee
   pendingEdits();
   await flushRequested();
   expect(calls).toEqual(["hold"]);
-  expect(useQuitRequest.getState().request).toEqual({ count: 3, tabs: 2, unsure: false });
+  expect(useWindowClose.getState().request).toMatchObject(ASKED);
   // The backend's fallback is held: nothing closes while the question shows.
   await vi.advanceTimersByTimeAsync(500);
   expect(ipc.windowCloseConfirmed).not.toHaveBeenCalled();
-  answerQuit(false);
+  useWindowClose.getState().cancel();
   await vi.advanceTimersByTimeAsync(0);
   expect(calls).toEqual(["hold", "cancel"]);
-  expect(useQuitRequest.getState().request).toBeNull();
+  expect(useWindowClose.getState().request).toBeNull();
   expect(usePendingChanges.getState().count("t2")).toBe(2);
   expect(ipc.windowCloseConfirmed).not.toHaveBeenCalled();
   stop();
@@ -214,7 +230,7 @@ test("Discard and quit saves the session (without the pending changes) and close
   useWorkspaces.setState({ workspaces: [withTables()], activeWorkspaceId: "w1" });
   pendingEdits();
   await flushRequested();
-  answerQuit(true);
+  useWindowClose.getState().discard();
   await vi.advanceTimersByTimeAsync(0);
   expect(calls).toEqual(["hold", "save", "close"]);
   expect(JSON.stringify(savedJson())).not.toMatch(/insert|new-|pending/i);
@@ -227,11 +243,11 @@ test("a second close request while asking holds again without a second question"
   useWorkspaces.setState({ workspaces: [withTables()], activeWorkspaceId: "w1" });
   pendingEdits();
   await flushRequested();
-  const first = useQuitRequest.getState().request;
+  const first = useWindowClose.getState().request;
   await flushRequested();
   expect(calls).toEqual(["hold", "hold"]);
-  expect(useQuitRequest.getState().request).toBe(first);
-  answerQuit(true);
+  expect(useWindowClose.getState().request).toBe(first);
+  useWindowClose.getState().discard();
   await vi.advanceTimersByTimeAsync(0);
   expect(ipc.windowCloseConfirmed).toHaveBeenCalledTimes(1);
   stop();
@@ -244,7 +260,7 @@ test("without pending grid changes nothing is asked", async () => {
   await flushRequested();
   expect(calls).toEqual(["save", "close"]);
   expect(ipc.windowCloseHold).not.toHaveBeenCalled();
-  expect(useQuitRequest.getState().request).toBeNull();
+  expect(useWindowClose.getState().request).toBeNull();
   stop();
 });
 
@@ -255,7 +271,7 @@ test("a close the backend no longer holds (its fallback fired) is not asked abou
   useWorkspaces.setState({ workspaces: [withTables()], activeWorkspaceId: "w1" });
   pendingEdits();
   await flushRequested();
-  expect(useQuitRequest.getState().request).toBeNull();
+  expect(useWindowClose.getState().request).toBeNull();
   // The session is still written; the close is the backend's own (or there is none).
   expect(calls).toEqual(["save"]);
   expect(ipc.windowCloseConfirmed).not.toHaveBeenCalled();
@@ -269,16 +285,16 @@ test("a running commit or a lost one is reported, so the question does not claim
   pendingEdits();
   usePendingChanges.setState((s) => ({ committing: { ...s.committing, t2: true } }));
   await flushRequested();
-  expect(useQuitRequest.getState().request).toEqual({ count: 3, tabs: 2, unsure: true });
-  answerQuit(false);
+  expect(useWindowClose.getState().request).toMatchObject({ ...ASKED, unsure: true });
+  useWindowClose.getState().cancel();
   await vi.advanceTimersByTimeAsync(0);
   usePendingChanges.setState((s) => ({
     committing: {},
     tabs: { ...s.tabs, t3: { ...s.tabs.t3, outcomeUnknown: true } },
   }));
   await flushRequested();
-  expect(useQuitRequest.getState().request).toEqual({ count: 3, tabs: 2, unsure: true });
-  answerQuit(false);
+  expect(useWindowClose.getState().request).toMatchObject({ ...ASKED, unsure: true });
+  useWindowClose.getState().cancel();
   await vi.advanceTimersByTimeAsync(0);
   stop();
 });
@@ -290,7 +306,7 @@ test("after Discard and quit a hanging write does not keep the window open", asy
   pendingEdits();
   vi.mocked(ipc.sessionSave).mockReturnValue(new Promise(() => {}));
   await flushRequested();
-  answerQuit(true);
+  useWindowClose.getState().discard();
   await vi.advanceTimersByTimeAsync(1999);
   expect(ipc.windowCloseConfirmed).not.toHaveBeenCalled();
   await vi.advanceTimersByTimeAsync(1);
@@ -306,14 +322,208 @@ test("a close request after Discard and quit does not ask again", async () => {
   let finishSave!: () => void;
   vi.mocked(ipc.sessionSave).mockReturnValue(new Promise((r) => (finishSave = () => r(undefined))));
   await flushRequested();
-  answerQuit(true);
+  useWindowClose.getState().discard();
   await vi.advanceTimersByTimeAsync(0);
   // The user closes again while the write runs: no second question.
   await flushRequested();
-  expect(useQuitRequest.getState().request).toBeNull();
+  expect(useWindowClose.getState().request).toBeNull();
   expect(ipc.windowCloseHold).toHaveBeenCalledTimes(1);
   finishSave();
   await vi.advanceTimersByTimeAsync(0);
   expect(ipc.windowCloseConfirmed).toHaveBeenCalledTimes(2);
+  stop();
+});
+
+// ---- Task 6 of the windowing plan: the window's own question ----
+
+const idle = () => vi.advanceTimersByTimeAsync(0);
+const asked = () => useWindowClose.getState().request;
+const hasLifecycle = (calls: string[]) => calls.filter((c) => c === "cancel" || c === "close");
+
+/** One open workspace (the window's own); the rest of the setup is the test's. */
+const open = async (w: Workspace = withTables()) => {
+  const stop = startSessionAutosave();
+  await restoreSession();
+  useWorkspaces.setState({ workspaces: [w], activeWorkspaceId: "w1" });
+  return stop;
+};
+
+test("hold_comes_first: the close is held before any save or other asynchronous work", async () => {
+  const stop = await open();
+  pendingEdits();
+  requestFlush({ quitting: false });
+  // Same tick as the event: the hold is already on its way, nothing was written yet.
+  expect(ipc.windowCloseHold).toHaveBeenCalledTimes(1);
+  expect(ipc.sessionSave).not.toHaveBeenCalled();
+  await idle();
+  expect(calls).toEqual(["hold"]);
+  stop();
+});
+
+test("answers_exactly_once: Cancel sends one cancel and never a confirm; Discard one confirm and never a cancel", async () => {
+  const stop = await open();
+  pendingEdits();
+  await flushRequested();
+  useWindowClose.getState().cancel();
+  await idle();
+  // A late second answer finds no question and does nothing.
+  useWindowClose.getState().cancel();
+  useWindowClose.getState().discard();
+  await idle();
+  expect(hasLifecycle(calls)).toEqual(["cancel"]);
+  await flushRequested();
+  useWindowClose.getState().discard();
+  await idle();
+  expect(hasLifecycle(calls)).toEqual(["cancel", "close"]);
+  stop();
+});
+
+test("a second close request while the question is open neither opens a second one nor confirms", async () => {
+  const stop = await open();
+  pendingEdits();
+  await flushRequested();
+  const first = asked();
+  await flushRequested();
+  await flushRequested();
+  expect(asked()).toBe(first);
+  expect(ipc.windowCloseConfirmed).not.toHaveBeenCalled();
+  expect(ipc.windowCloseCancelled).not.toHaveBeenCalled();
+  useWindowClose.getState().cancel();
+  await idle();
+  expect(hasLifecycle(calls)).toEqual(["cancel"]);
+  stop();
+});
+
+test("quitting: the question carries it, and the answers go the same way", async () => {
+  const stop = await open();
+  pendingEdits();
+  requestFlush({ quitting: true });
+  await idle();
+  expect(asked()).toMatchObject({ ...ASKED, quitting: true });
+  useWindowClose.getState().discard();
+  await idle();
+  expect(hasLifecycle(calls)).toEqual(["close"]);
+  stop();
+});
+
+test("names the tables with pending changes, in both panes of a split", async () => {
+  const w: Workspace = {
+    ...withTables(),
+    tabs: [
+      ...withTables().tabs.slice(0, 2),
+      { id: "t3", kind: "table", object: { schema: "public", name: "items" }, title: "items", preview: false, pane: 1 },
+    ],
+    split: { direction: "right", ratio: 0.5, focused: 0, otherActiveTabId: "t3" },
+  };
+  const stop = await open(w);
+  pendingEdits();
+  await flushRequested();
+  expect(asked()).toMatchObject({ count: 3, tabs: 2, tables: ["public.orders", "public.items"] });
+  useWindowClose.getState().cancel();
+  await idle();
+  stop();
+});
+
+test("a structure draft alone asks (it counts like row changes)", async () => {
+  const stop = await open();
+  expect(usePendingChanges.getState().editStructure("t2", orders, [], (d) => toggleDropColumn(d, "id"))).toBe(true);
+  await flushRequested();
+  expect(asked()).toMatchObject({ count: 1, tabs: 1, tables: ["public.orders"] });
+  useWindowClose.getState().cancel();
+  await idle();
+  stop();
+});
+
+test("a commit running with nothing left to count still asks, as unsure (never cancelled silently)", async () => {
+  const stop = await open();
+  usePendingChanges.setState((s) => ({ committing: { ...s.committing, t2: true } }));
+  await flushRequested();
+  expect(asked()).toMatchObject({ count: 0, tabs: 0, unsure: true });
+  expect(calls).toEqual(["hold"]);
+  useWindowClose.getState().cancel();
+  await idle();
+  stop();
+});
+
+test("a running query asks and is counted; a finished one does not", async () => {
+  const w = workspace();
+  const stop = await open({ ...w, tabs: [...w.tabs, { id: "q2", kind: "query", title: "Query 2", sql: "", sqlSessionId: null }] });
+  useQueryRuns.getState().start("t1", ["select pg_sleep(60)"]);
+  useQueryRuns.getState().start("q2", ["select 2"]);
+  useQueryRuns.setState((s) => ({ runs: { ...s.runs, q2: { ...s.runs.q2, running: false } } }));
+  await flushRequested();
+  expect(asked()).toMatchObject({ queries: 1, count: 0 });
+  useWindowClose.getState().cancel();
+  await idle();
+  useQueryRuns.setState({ runs: {} });
+  calls.length = 0;
+  await flushRequested();
+  expect(calls).toEqual(["save", "close"]);
+  stop();
+});
+
+test("an import or export in flight of this window's workspaces asks; another workspace's does not", async () => {
+  const stop = await open();
+  const base = {
+    kind: "export" as const,
+    title: "Export",
+    fileName: "a.csv",
+    path: "/tmp/a.csv",
+    rows: 0,
+    bytes: 0,
+    totalBytes: null,
+    line: null,
+    error: null,
+    notes: [],
+    startedAt: 0,
+    endedAt: null,
+    cancelling: false,
+    cancelError: null,
+  };
+  useTransfers.setState({
+    transfers: [
+      { ...base, jobId: "j1", workspaceId: "w1", status: "running" },
+      { ...base, jobId: "j2", workspaceId: "w1", status: "finished" },
+      { ...base, jobId: "j3", workspaceId: "elsewhere", status: "running" },
+    ],
+  });
+  await flushRequested();
+  expect(asked()).toMatchObject({ transfers: 1, count: 0 });
+  useWindowClose.getState().cancel();
+  await idle();
+  stop();
+});
+
+test("a failed session write is told, and the user can still choose: Cancel keeps the window", async () => {
+  const stop = await open();
+  pendingEdits();
+  vi.mocked(ipc.sessionSave).mockRejectedValue(new Error("disk full"));
+  await flushRequested();
+  useWindowClose.getState().discard();
+  await idle();
+  // The write failed: a second question says so, and nothing was confirmed yet.
+  expect(asked()).toMatchObject({ saveFailed: true, count: 3 });
+  expect(ipc.windowCloseConfirmed).not.toHaveBeenCalled();
+  useWindowClose.getState().cancel();
+  await idle();
+  expect(hasLifecycle(calls)).toEqual(["cancel"]);
+  // The window stayed: the next close asks again.
+  await flushRequested();
+  expect(asked()).toMatchObject({ saveFailed: false });
+  useWindowClose.getState().cancel();
+  await idle();
+  stop();
+});
+
+test("a failed session write is told, and closing anyway confirms once", async () => {
+  const stop = await open();
+  pendingEdits();
+  vi.mocked(ipc.sessionSave).mockRejectedValue(new Error("disk full"));
+  await flushRequested();
+  useWindowClose.getState().discard();
+  await idle();
+  useWindowClose.getState().discard();
+  await idle();
+  expect(hasLifecycle(calls)).toEqual(["close"]);
   stop();
 });
