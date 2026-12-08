@@ -46,12 +46,16 @@ export const strings = {
     unknownParam: (name: string) => `unknown parameter "${name}"`,
     invalidSslMode: (value: string) => `invalid sslmode "${value}"`,
     invalidSshAuth: (value: string) => `invalid ssh-auth "${value}"`,
+    sslAllowUnsupported: 'sslmode "allow" is not supported; the default mode is used',
+    sshAuthWithoutSsh: "ssh-auth was ignored: the URL has no ssh parameter",
     sshPasswordIgnored: "ssh password in the URL was ignored",
     mongoTlsConflict: (option: string) => `tls=false conflicts with ${option}`,
     mongoRefused: (names: string[]) => `MongoDB options not supported: ${names.join(", ")}`,
+    mongoOff: "MongoDB support is experimental and switched off: start TableMax with TABLEMAX_EXPERIMENTAL=mongodb",
     dialogTitle: "Import from URL",
     label: "Connection URL",
     placeholder: "postgresql://user@host:5432/database",
+    show: "Show URL",
     passwordNote: "The password in this URL will be pre-filled and is only saved when you save the connection.",
     warningsTitle: "Warnings",
     open: "Import",
@@ -74,6 +78,7 @@ export const strings = {
     warning: (entry: string, message: string) => `${entry}: ${message}`,
     submit: (n: number) => `Import ${n} ${n === 1 ? "connection" : "connections"}`,
     importing: "Importing…",
+    stillSaving: "Still saving… waiting for the system keyring? You can close this window; the import keeps going.",
     done: (n: number) => `Imported ${n} ${n === 1 ? "connection" : "connections"}`,
     cancel: "Cancel",
     close: "Close",
@@ -192,6 +197,42 @@ export const strings = {
       "Traffic to this host may be unencrypted and its certificate is not checked: use a verify mode or an SSH tunnel.",
     unverifiedWarning:
       "The certificate of this host is not verified: traffic is encrypted, but anyone on the network path could pose as the server. Use a verify mode or an SSH tunnel.",
+  },
+  /** The MongoDB lines of the connection form (#70). */
+  mongo: {
+    uri: "URI",
+    uriPlaceholder: "mongodb://host:27017/database",
+    ignored: (names: string[]) => `Not kept (unsupported here): ${names.join(", ")}`,
+    otherHosts: "Other hosts",
+    otherHostsPlaceholder: "host:27017, host:27017",
+    srv: "SRV record",
+    /** Tooltip of the SRV box. */
+    srvHint: "mongodb+srv://: the host is a DNS name that lists the servers (TLS on by default)",
+    authSource: "Auth database",
+    /** Placeholders of Auth database: what is used when it is empty. */
+    defaultAuthSource: "admin",
+    externalAuthSource: "$external",
+    passwordToKeyring: "The password from the URI is in the Password field: storage set to the keyring.",
+    mechanism: "Mechanism",
+    mechanisms: {
+      default: "Default",
+      scramSha1: "SCRAM-SHA-1",
+      scramSha256: "SCRAM-SHA-256",
+      plain: "LDAP (PLAIN)",
+    },
+    replicaSet: "Replica set",
+    replicaSetPlaceholder: "None: one server, or discovered",
+    options: "Options",
+    addOption: "Add option",
+    optionName: (n: number) => `Option ${n}`,
+    optionValue: (n: number) => `Value of option ${n}`,
+    removeOption: (name: string) => `Remove ${name}`,
+    ldapCleartext:
+      "LDAP sends the password in clear text without TLS: use Require or Verify unless the network is trusted.",
+    sshLimits:
+      "Through an SSH tunnel: one host only (no SRV record, other hosts or replica set) and TLS Disable or Require; the tunnel already encrypts the way to the SSH server.",
+    sshUnavailable:
+      "An SSH tunnel leads to one host: it cannot be used with an SRV record, other hosts or a replica set.",
   },
   ssh: {
     enable: "Over SSH",
@@ -391,6 +432,8 @@ export const strings = {
     columnsPopover: {
       label: "Columns shown",
       showAll: "Show all",
+      /** Forgets the table's widths, order and hidden columns (kept across sessions). */
+      reset: "Reset layout",
       /** The last shown column cannot be hidden. */
       lastShown: "At least one column stays shown",
     },
@@ -400,6 +443,8 @@ export const strings = {
       offset: "Offset",
       limit: "Limit",
       go: "Go",
+      /** Back to the page size setting (a limit typed here lasts for the tab). */
+      resetLimit: (setting: number) => `Reset limit to ${setting.toLocaleString("en-US")}`,
       offsetInvalid: "Offset: a whole number, 0 or more",
       limitInvalid: (min: number, max: number) =>
         `Limit: a whole number from ${min} to ${max.toLocaleString("en-US")}`,
@@ -440,6 +485,10 @@ export const strings = {
     editorLoading: "loading…",
     editorLoadFailed: (message: string) => `Could not load the full value: ${message}`,
     menuLabel: "Row actions",
+    /** The cell menu of a query result (read-only). */
+    resultMenuLabel: "Result actions",
+    /** The table a query result's SQL INSERT copy names: the result has none, the user replaces it. */
+    resultInsertTable: "table_name",
     menu: {
       quickLook: "Quick Look",
       /** Heading of the NULL / EMPTY / DEFAULT entries (their text is the placeholder). */
@@ -456,6 +505,13 @@ export const strings = {
       filterIsNull: (column: string) => `Quick filter ${column} IS NULL`,
       filterEqualsText: (value: string) => `= ${value}`,
       filterEquals: (column: string, value: string) => `Quick filter ${column} = ${value}`,
+      /** Heading of the sort entries: the keyboard's way to sort (the headers take no focus). */
+      sort: "Sort",
+      sortAscText: "Ascending",
+      sortAsc: (column: string) => `Sort by ${column} ascending`,
+      sortDescText: "Descending",
+      sortDesc: (column: string) => `Sort by ${column} descending`,
+      sortNone: "Remove sort",
       addRow: "Add row",
       duplicateRow: "Duplicate row",
       duplicateRows: (n: number) => `Duplicate ${n.toLocaleString("en-US")} rows`,
@@ -835,7 +891,7 @@ export const strings = {
     "sidebar.toggle": "Show or hide the sidebar",
     "sidebar.search": "Search in the sidebar",
     "nav.back": "Go back (the foreign key trail of a table first, then the tabs visited)",
-    "nav.forward": "Go forward in the tabs visited",
+    "nav.forward": "Go forward (the foreign key trail of a table first, then the tabs visited)",
     "tab.goto1": "Go to tab 1",
     "tab.goto2": "Go to tab 2",
     "tab.goto3": "Go to tab 3",
@@ -871,6 +927,9 @@ export const strings = {
     "tab.reload": "Reload the data of the table tab",
     "workspace.reconnect": "Reconnect a disconnected connection",
     "editor.complete": "Show completions (SQL editor)",
+    "pane.split": "Split pane",
+    "pane.focusNext": "Next pane",
+    "pane.focusPrevious": "Previous pane",
   },
   session: {
     disconnected: "Disconnected",
@@ -914,6 +973,12 @@ export const strings = {
       reloadCatalog: "Reload catalog",
       // Plan 4 Task 8
       openHistory: "Open history",
+      // #154
+      goBack: "Go back",
+      goForward: "Go forward",
+      discardChanges: "Discard changes",
+      previewChanges: "Preview SQL",
+      reloadTab: "Reload tab",
     },
   },
   // Plan 4 Task 8: query history panel (right side of the SQL tab).

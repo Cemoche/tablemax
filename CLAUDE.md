@@ -21,7 +21,8 @@ Any global rule about Azure DevOps, Ticky, `develop` or Husky hooks does not app
   the UI redesign's (`ui-redesign-followups.md`, `ui-redesign-manual-check.md`), `team-setup.md`.
 - `scripts/` — test stack (`test-dbs.sh`, `test-secrets.sh`), `demo-db.sh`, team tooling
   (`plan-to-issues.mjs`, `github-bootstrap.sh`, `check-no-secrets.sh`), release checks
-  (`release-bump.sh`, `release-check-version.sh`, `release-smoke.sh`, `release-files.sh`) and their tests.
+  (`release-bump.sh`, `release-check-version.sh`, `release-smoke.sh`, `release-files.sh`,
+  `release-tools.sh`: pinned AppImage tools) and their tests.
 - `tests/docker/` — test container files (PostgreSQL TLS entrypoint, test sshd).
 - `docker-compose.test.yml` — test databases and sshd.
 - `.claude/` — shared Claude Code config: `settings.json`, `hooks/`, `skills/` (the workflow below).
@@ -33,7 +34,7 @@ Any global rule about Azure DevOps, Ticky, `develop` or Husky hooks does not app
 pnpm install                   # dependencies
 pnpm dev                       # run the app (tauri dev)
 pnpm test                      # frontend tests (vitest)
-pnpm lint                      # tsc --noEmit + cargo clippy -D warnings
+pnpm lint                      # tsc (src + vite/vitest configs) + cargo clippy --all-targets -D warnings
 pnpm test:rust                 # starts the test databases, then cargo test
 pnpm demo:db                   # seeds a demo database and registers demo connections
 scripts/test-dbs.sh up|down|env  # test containers; `env` prints the TABLEMAX_TEST_* exports

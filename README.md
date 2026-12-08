@@ -18,8 +18,9 @@ and newer** (glibc 2.35), and each release is smoke-tested on Ubuntu 24.04.
 - **Other distributions — AppImage** (`TableMax_<version>_amd64.AppImage`), bundles
   WebKitGTK, GTK and their libraries (X11/Wayland, fonts and Mesa EGL/GL come from the
   system, as for any AppImage): `chmod +x TableMax_*.AppImage && ./TableMax_*.AppImage`.
-  It needs FUSE 2 (`libfuse2t64` on Ubuntu 24.04, `libfuse2` on 22.04, `fuse-libs` on
-  Fedora); without it, run it with `APPIMAGE_EXTRACT_AND_RUN=1`. Its GTK hook picks a light
+  It mounts itself with FUSE: its runtime is static, so `libfuse2` is not needed, only a
+  setuid `fusermount3` or `fusermount` (packages `fuse3` or `fuse`); without one, run it with
+  `APPIMAGE_EXTRACT_AND_RUN=1`. Its GTK hook picks a light
   or dark Adwaita theme from the desktop's `color-scheme` setting, and the app's "System"
   theme follows that; `APPIMAGE_GTK_THEME=Adwaita:dark` forces dark.
 - Check a download: `sha256sum -c SHA256SUMS --ignore-missing`.
@@ -32,6 +33,22 @@ new as the build machine's (an AppImage built on Ubuntu 26.04 needs glibc 2.43 a
 24.04 with ``version `GLIBC_2.43' not found``). Build on the oldest distribution you want to
 support. Check a build with `bash scripts/release-smoke.sh glibc 2.35 <package>…`,
 `… deb <file.deb>` (clean `ubuntu:24.04` container) and `… appimage <file.AppImage>` (Xvfb).
+
+On its own, the AppImage step downloads its tools (linuxdeploy, its AppImage plugin, AppRun,
+the AppImage runtime) from moving GitHub releases, unchecked. The release build pins them
+by version and SHA-256 (`scripts/release-tools.sh`; `… list` shows them); to do the same:
+
+```bash
+bash scripts/release-tools.sh install              # into Tauri's cache, ~/.cache/tauri
+eval "$(bash scripts/release-tools.sh env)"        # appimagetool takes the pinned runtime
+pnpm build:app 2>&1 | tee build.log
+bash scripts/release-tools.sh check-log build.log  # no "Downloading https://…"
+bash scripts/release-tools.sh check src-tauri/target/release/bundle/appimage/*.AppImage
+```
+
+The pins are made for one Tauri CLI (`PINNED_FOR_CLI` in the script): a `@tauri-apps/cli`
+update in `pnpm-lock.yaml` fails the release script tests until the pins are checked
+against the new CLI and that line is updated.
 
 ### Cutting a release (maintainers)
 
@@ -69,7 +86,7 @@ pnpm install
 pnpm dev          # tauri dev
 pnpm test         # frontend tests (vitest)
 pnpm test:rust    # starts test databases, runs cargo tests
-pnpm lint         # tsc + clippy
+pnpm lint         # tsc (src + configs) + clippy --all-targets
 ```
 
 ## Contributing
@@ -217,6 +234,26 @@ middle (`1–300 of 1,250 rows`, `415 rows`, or `1 of 415 rows selected`), **Fil
   unique, type and condition of a partial index; MySQL gives no type or condition).
   **Refresh** reloads them from the database.
 
+### Known limit: MySQL `TIMESTAMP` keys when daylight saving time ends
+
+When daylight saving time ends, one local hour happens twice. A MySQL / MariaDB session
+shows the two instants of that hour as the same local time, so a `TIMESTAMP` value loaded
+as a key cannot tell the two rows apart. Editing or deleting a row **by a `TIMESTAMP`
+key** (a primary key, or the unique key the grid uses) whose value falls in that repeated
+hour can therefore:
+
+- write to the other row of that hour: the exactly-one-row check sees one row either way,
+  so it does not stop it; or
+- match no row: the commit fails with "the row was deleted or its key changed since it was
+  loaded", everything is rolled back and the changes stay pending.
+
+Other hours, other column types and `TIMESTAMP` columns that are not the key are not
+affected. TableMax does not set the session time zone, so a session follows the server's
+`time_zone`. To avoid the problem, use a `DATETIME` key (it has no time zone), or have the
+server use a time zone without daylight saving time (`UTC`). Background:
+[`docs/notes/plan-03-followups.md`](docs/notes/plan-03-followups.md) (Behaviour changes,
+last bullet).
+
 ## SQL editor
 
 - **Toolbar** above the editor: **No limit ⌄** (add a `LIMIT` to `SELECT` queries, the
@@ -297,6 +334,9 @@ differences are in the last column.
 | | `Ctrl+R` | Reload the sidebar and the table data | |
 | | `Ctrl+Shift+R` | Connect the disconnected connection shown | |
 | | `Ctrl+=` (`Ctrl+Shift+=`, `Ctrl+Num +`) / `Ctrl+-` (`Ctrl+Num −`) | Larger / smaller data and editor fonts | |
+| Workspace | `Ctrl+Shift+D` | Split the workspace into two panes, or close the split | |
+| | `F6` | Next pane | |
+| | `Shift+F6` | Previous pane | |
 | Table tabs | `Ctrl+S` | Commit the pending changes | |
 | | `Ctrl+Shift+Backspace` | Discard the pending changes (asks first) | |
 | | `Ctrl+Shift+P` | Preview the SQL of the pending changes | |
