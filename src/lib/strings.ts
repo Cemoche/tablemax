@@ -57,6 +57,8 @@ export const strings = {
     placeholder: "postgresql://user@host:5432/database",
     show: "Show URL",
     passwordNote: "The password in this URL will be pre-filled and is only saved when you save the connection.",
+    /** After an import whose URL had a password while the storage was not the keyring. */
+    passwordToKeyring: "The password from the URL is in the Password field: storage set to the keyring.",
     warningsTitle: "Warnings",
     open: "Import",
     cancel: "Cancel",
@@ -116,6 +118,9 @@ export const strings = {
     urlCopyFailed: "Could not copy the URL",
     colorLabel: (n: number) => `Color ${n}`,
     importUrl: "Import from URL…",
+    /** Under Host when it holds more than a server (a URL, user@host, a path, a space). Fixed text. */
+    hostOnly:
+      "Host takes a server name or IP address only: no user, password, path or space. To use a connection URL, choose Import from URL…",
   },
   env: { local: "local", dev: "dev", staging: "staging", prod: "prod" },
   safety: {
@@ -207,7 +212,19 @@ export const strings = {
     // Task 6
     editor: {},
     // Task 7
-    form: {},
+    form: {
+      /** Placeholder of Database: what an empty one means. */
+      databasePlaceholder: "The login's default database",
+      /** Under Host when it names an instance (`server\INSTANCE`). Fixed text: nothing of what was typed. */
+      namedInstance:
+        "Named instances (server\\INSTANCE) are not supported yet: enter the server alone as Host and the instance's port as Port.",
+      /** Under Host for `tcp:server`, `np:…`, `lpc:…`, `admin:…`. */
+      protocolPrefix: "Protocol prefixes (tcp:, np:, lpc:, admin:) are not supported: enter the server name alone.",
+      /** Under Host for `(local)`, `(localdb)…` and `.`. */
+      localAlias: "(local), (localdb) and . are not supported: enter localhost or the server's name.",
+      /** Under Host for a comma that is not followed by a port (`server,1433` becomes Host and Port). */
+      commaPort: "After a comma, Host takes a port from 1 to 65535 (server,1433): or enter the port in Port.",
+    },
   },
   /** The MongoDB lines of the connection form (#70). */
   mongo: {
