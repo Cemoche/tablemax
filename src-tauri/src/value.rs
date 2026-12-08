@@ -90,6 +90,15 @@ pub fn json_cell(s: String, full: bool) -> CellValue {
     }
 }
 
+/// Decimal cell (exact digits): whole when `full`, else capped like text (PostgreSQL's
+/// `numeric` holds up to 131,072 digits before the point).
+pub fn decimal_cell(s: String, full: bool) -> CellValue {
+    match text_cell(s, full) {
+        CellValue::Text(s) => CellValue::Decimal(s),
+        long => long,
+    }
+}
+
 /// Bytes from lowercase or uppercase hex digits (`None` for an odd length or a non-hex
 /// digit).
 pub fn decode_hex(h: &str) -> Option<Vec<u8>> {

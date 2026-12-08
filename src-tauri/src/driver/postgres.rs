@@ -71,8 +71,8 @@ use crate::error::{AppError, AppResult, ErrorKind};
 use crate::relay::{self, Route};
 use crate::traffic::Counted;
 use crate::value::{
-    CellValue, MAX_RESULT_ROWS, bytes_value, decode_hex, float_value, int_value, json_cell,
-    text_cell,
+    CellValue, MAX_RESULT_ROWS, bytes_value, decimal_cell, decode_hex, float_value, int_value,
+    json_cell, text_cell,
 };
 
 struct PgSession {
@@ -594,12 +594,14 @@ fn cell_from_text(ty: Option<&Type>, s: &str, full: bool) -> CellValue {
             s.parse::<i64>().map(int_value).unwrap_or_else(|_| text())
         }
         Type::FLOAT4 | Type::FLOAT8 => s.parse::<f64>().map(float_value).unwrap_or_else(|_| text()),
-        Type::NUMERIC => CellValue::Decimal(s.to_string()),
-        // hex output (`bytea_output = 'hex'`): `\x` then the digits.
-        Type::BYTEA => match s.strip_prefix("\\x").and_then(decode_hex) {
-            Some(b) => bytes_value(&b),
-            None => bytes_value(s.as_bytes()),
-        },
+        Type::NUMERIC => decimal_cell(s.to_string(), full),
+        // Hex output (set at connect) is `\x` then the digits; escape output never starts
+        // with `\x` (it doubles backslashes). Malformed: the raw text bytes.
+        Type::BYTEA => match s.strip_prefix("\\x") {
+            Some(hex) => decode_hex(hex),
+            None => decode_bytea_escape(s),
+        }
+        .map_or_else(|| bytes_value(s.as_bytes()), |b| bytes_value(&b)),
         Type::JSON | Type::JSONB => json_cell(s.to_string(), full),
         Type::DATE
         | Type::TIME
@@ -609,6 +611,34 @@ fn cell_from_text(ty: Option<&Type>, s: &str, full: bool) -> CellValue {
         | Type::INTERVAL => CellValue::Temporal(s.to_string()),
         _ => text(),
     }
+}
+
+/// Bytes from PostgreSQL's `escape` bytea output: `\\` is one backslash, `\` and three
+/// octal digits one byte, any other byte itself. `None` when malformed.
+fn decode_bytea_escape(s: &str) -> Option<Vec<u8>> {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] != b'\\' {
+            out.push(b[i]);
+            i += 1;
+        } else if b.get(i + 1) == Some(&b'\\') {
+            out.push(b'\\');
+            i += 2;
+        } else {
+            let mut v: u16 = 0;
+            for &d in b.get(i + 1..i + 4)? {
+                if !(b'0'..=b'7').contains(&d) {
+                    return None;
+                }
+                v = v * 8 + u16::from(d - b'0');
+            }
+            out.push(u8::try_from(v).ok()?);
+            i += 4;
+        }
+    }
+    Some(out)
 }
 
 /// A table or view found in the catalog.
@@ -1288,6 +1318,40 @@ mod tests {
         // Not hex output: the raw text bytes.
         assert_eq!(bytea("00ff"), bytes_value(b"00ff"));
         assert_eq!(bytea("\\x0"), bytes_value(b"\\x0"));
+    }
+
+    #[test]
+    fn escape_bytea_decodes() {
+        // `bytea_output = 'escape'` (a user's SET, or RESET ALL / DISCARD ALL back to a
+        // database or role default): octal escapes, doubled backslashes, other bytes as is.
+        let bytea = |s| cell_from_text(Some(&Type::BYTEA), s, false);
+        assert_eq!(
+            bytea("\\000\\377a\\\\"),
+            bytes_value(&[0, 255, b'a', b'\\'])
+        );
+        // A value starting with `\x` prints as `\\x`, never as hex output.
+        assert_eq!(bytea("\\\\x00"), bytes_value(b"\\x00"));
+        // Malformed: the raw text bytes.
+        assert_eq!(bytea("\\400"), bytes_value(b"\\400"));
+        assert_eq!(bytea("\\08"), bytes_value(b"\\08"));
+        assert_eq!(bytea("a\\"), bytes_value(b"a\\"));
+    }
+
+    #[test]
+    fn huge_numeric_is_capped_like_text() {
+        // numeric holds up to 131072 digits before the point: capped like text unless
+        // loaded whole for editing.
+        let big = "9".repeat(crate::value::TEXT_PREVIEW_CHARS + 1);
+        let n = big.len() as u64;
+        assert!(matches!(
+            cell_from_text(Some(&Type::NUMERIC), &big, false),
+            CellValue::LongText { ref preview, len }
+                if preview.len() == crate::value::TEXT_PREVIEW_CHARS && len == n
+        ));
+        assert_eq!(
+            cell_from_text(Some(&Type::NUMERIC), &big, true),
+            CellValue::Decimal(big)
+        );
     }
 
     #[test]
