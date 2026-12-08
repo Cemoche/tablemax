@@ -21,6 +21,28 @@ export const clampRowDetailsWidth = rowDetailsWidth.clamp;
 /** The width saved by the last session, or the default. */
 export const loadRowDetailsWidth = rowDetailsWidth.load;
 
+/** Whether the panel is open is kept per machine too, as TablePlus keeps its right panel (#156). */
+export const ROW_DETAILS_OPEN_KEY = "tablemax.rowDetailsOpen";
+
+/** The open state the last session left ("1" / "0"); closed when unknown or unreadable. */
+function loadRowDetailsOpen(): boolean {
+  try {
+    return localStorage.getItem(ROW_DETAILS_OPEN_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+/** Saves the open state and returns it; a storage failure only loses it for the next start. */
+function savedRowDetailsOpen(open: boolean): boolean {
+  try {
+    localStorage.setItem(ROW_DETAILS_OPEN_KEY, open ? "1" : "0");
+  } catch {
+    // Storage unavailable: the state only lasts for this session.
+  }
+  return open;
+}
+
 /**
  * Requests from the window's toolbar (features/chrome) to the parts that own the state:
  * the table tab (row details, page reload), its pending changes panel (Preview), the
@@ -31,7 +53,7 @@ interface ChromeState {
   /**
    * The row details panel is shown (one switch for the window, like the toolbar button that
    * reads it): every table tab showing its rows shows it, so it stays open across tab and
-   * workspace switches (#79). For the session only.
+   * workspace switches (#79), and is saved for the next start (#156).
    */
   rowDetailsOpen: boolean;
   toggleRowDetails: () => void;
@@ -89,9 +111,9 @@ const omit = <T,>(m: Record<string, T>, id: string): Record<string, T> => {
 };
 
 export const useChrome = create<ChromeState>((set, get) => ({
-  rowDetailsOpen: false,
-  toggleRowDetails: () => set((s) => ({ rowDetailsOpen: !s.rowDetailsOpen })),
-  setRowDetails: (open) => set({ rowDetailsOpen: open }),
+  rowDetailsOpen: loadRowDetailsOpen(),
+  toggleRowDetails: () => set((s) => ({ rowDetailsOpen: savedRowDetailsOpen(!s.rowDetailsOpen) })),
+  setRowDetails: (open) => set({ rowDetailsOpen: savedRowDetailsOpen(open) }),
   rowDetailsWidth: loadRowDetailsWidth(),
   setRowDetailsWidth: (px) => set({ rowDetailsWidth: clampRowDetailsWidth(px) }),
   saveRowDetailsWidth: () => rowDetailsWidth.save(get().rowDetailsWidth),
