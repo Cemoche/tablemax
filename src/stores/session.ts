@@ -277,8 +277,8 @@ function restoredWorkspaces(snap: SessionSnapshot): { workspaces: Workspace[]; a
     const tabs = split ? built.map((t, i): Tab => (sw.tabs[i].pane === 1 ? { ...t, pane: 1 } : t)) : built;
     const active = sw.activeTabIndex === null ? null : tabs[sw.activeTabIndex];
     const other = split && split.otherActiveTabIndex !== null ? tabs[split.otherActiveTabIndex] : null;
-    /** Each pane's active tab leads its mru. */
-    const first = [active, other].filter((t): t is Tab => !!t);
+    /** Each pane's active tab leads its mru (once, even when a corrupt document names it twice). */
+    const first = [...new Set([active, other])].filter((t): t is Tab => !!t);
     const ws: Workspace = {
       id: `${RESTORED_ID_PREFIX}${crypto.randomUUID()}`,
       connectionId: cfg.id,

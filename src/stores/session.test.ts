@@ -642,3 +642,17 @@ test("skipped_tab_kinds_keep_split_indices_right", async () => {
   expect(titleOf(v, v.split?.otherActiveTabId ?? null)).toBe("log");
   expect(titleOf(v, v.activeTabId)).toBe("items");
 });
+
+test("both panes naming the same active tab leave a clean mru", async () => {
+  const s = JSON.parse(JSON.stringify(splitSnap()));
+  // A hand-edited or corrupt document: the other pane's active tab is the focused one's.
+  s.workspaces[0].split.otherActiveTabIndex = s.workspaces[0].activeTabIndex;
+  vi.mocked(ipc.sessionLoad).mockResolvedValue(JSON.stringify(s));
+  await restoreSession();
+  const w = state().workspaces[0];
+  expect(new Set(w.mru).size).toBe(w.mru.length);
+  expect([...w.mru].sort()).toEqual(w.tabs.map((t) => t.id).sort());
+  expect(titleOf(w, w.activeTabId)).toBe("items");
+  // The other pane takes its most recently used tab instead.
+  expect(paneTitles(w, 0)).toContain(titleOf(w, w.split?.otherActiveTabId ?? null));
+});
