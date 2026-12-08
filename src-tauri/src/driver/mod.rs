@@ -194,6 +194,70 @@ pub trait Canceller: Send + Sync {
     async fn cancel(&self) -> AppResult<()>;
 }
 
+/// One message of [`Session::stream_rows`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum RowBatch {
+    /// The statement's columns: the first message, sent once.
+    Columns(Vec<ColumnMeta>),
+    /// The next rows (1 to `STREAM_BATCH_ROWS`), every value whole.
+    Rows(Vec<Vec<CellValue>>),
+}
+
+/// Where [`Session::stream_rows`] sends its batches. A bounded channel: when it is full the
+/// driver waits (and the server with it), so a slow reader slows the read down instead of
+/// filling memory.
+pub type RowSender = tokio::sync::mpsc::Sender<RowBatch>;
+
+/// Rows per `RowBatch::Rows`.
+pub const STREAM_BATCH_ROWS: usize = 256;
+/// Batches a stream's channel holds: with `STREAM_BATCH_ROWS`, what may wait in memory
+/// between the driver and its reader.
+pub const STREAM_QUEUE: usize = 4;
+
+/// Groups the rows of a stream into `RowBatch::Rows` of `STREAM_BATCH_ROWS` and counts them.
+#[derive(Default)]
+pub(crate) struct RowBuffer {
+    rows: Vec<Vec<CellValue>>,
+    count: u64,
+}
+
+impl RowBuffer {
+    /// Adds a row; returns the batch to send once it is full.
+    pub(crate) fn push(&mut self, row: Vec<CellValue>) -> Option<RowBatch> {
+        self.rows.push(row);
+        self.count += 1;
+        (self.rows.len() == STREAM_BATCH_ROWS).then(|| {
+            RowBatch::Rows(std::mem::replace(
+                &mut self.rows,
+                Vec::with_capacity(STREAM_BATCH_ROWS),
+            ))
+        })
+    }
+
+    /// The last, partial batch (`None` when nothing is left).
+    pub(crate) fn rest(&mut self) -> Option<RowBatch> {
+        (!self.rows.is_empty()).then(|| RowBatch::Rows(std::mem::take(&mut self.rows)))
+    }
+
+    /// Rows pushed so far.
+    pub(crate) fn count(&self) -> u64 {
+        self.count
+    }
+
+    /// Sends the last batch: the row count, or `Cancelled` when the reader is gone.
+    pub(crate) async fn finish(mut self, out: &RowSender) -> AppResult<u64> {
+        if let Some(batch) = self.rest() {
+            out.send(batch).await.map_err(|_| stream_cancelled())?;
+        }
+        Ok(self.count)
+    }
+}
+
+/// A stream ended by a cancel or by its reader going away.
+pub(crate) fn stream_cancelled() -> AppError {
+    AppError::new(ErrorKind::Cancelled, "query cancelled")
+}
+
 /// What every live session does, whatever its data model: list, count, cancel, close.
 /// All methods take `&self`: each driver guards its connection with an internal mutex
 /// so `canceller()` stays usable during a running call. A cancelled call returns
@@ -246,6 +310,16 @@ pub trait Session: SessionBase {
     /// Functions and procedures of `schema` (PostgreSQL: every non-system schema when
     /// `None`). SQLite has none.
     async fn list_routines(&self, schema: Option<&str>) -> AppResult<Vec<DbRoutine>>;
+    /// Runs one statement and sends its rows to `out` as they are read, for a file export:
+    /// `RowBatch::Columns` once, then `RowBatch::Rows` of at most `STREAM_BATCH_ROWS` rows.
+    /// No row limit, every value whole (text, JSON and bytes: `CellValue::Bytes.hex_preview`
+    /// holds all `len * 2` digits). Returns the number of rows. A cancel through
+    /// `canceller()` ends it as `Cancelled`; so does a receiver that goes away (the read
+    /// stops on the server and the session stays usable). More than one statement is
+    /// `Invalid`, refused before anything runs. Nothing else runs on the session meanwhile.
+    async fn stream_rows(&self, _stmt: &Statement, _out: RowSender) -> AppResult<u64> {
+        Err(not_supported())
+    }
 }
 
 /// A live document session (collections of documents instead of SQL tables).
@@ -478,6 +552,98 @@ mod tests {
     }
 
     impl DocumentSession for StubDocuments {}
+
+    /// A SQL session that keeps every default method (`stream_rows`).
+    #[async_trait]
+    impl Session for StubDocuments {
+        fn dialect(&self) -> Dialect {
+            Dialect::Sqlite
+        }
+        async fn query(&self, _stmt: &Statement) -> AppResult<ResultSet> {
+            Err(not_supported())
+        }
+        async fn query_full(&self, _stmt: &Statement) -> AppResult<ResultSet> {
+            Err(not_supported())
+        }
+        async fn apply(&self, _stmts: &[Statement], _one: &[bool]) -> AppResult<ApplyOutcome> {
+            Err(not_supported())
+        }
+        async fn table_info(&self, _obj: &ObjectRef) -> AppResult<TableInfo> {
+            Err(not_supported())
+        }
+        async fn table_ddl(&self, _obj: &ObjectRef) -> AppResult<String> {
+            Err(not_supported())
+        }
+        async fn execute(&self, _sql: &str) -> AppResult<StatementOutcome> {
+            Err(not_supported())
+        }
+        async fn list_routines(&self, _schema: Option<&str>) -> AppResult<Vec<DbRoutine>> {
+            Err(not_supported())
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_rows_is_not_supported_by_default() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(STREAM_QUEUE);
+        let stmt = Statement {
+            sql: "SELECT 1".into(),
+            params: vec![],
+        };
+        let err = StubDocuments.stream_rows(&stmt, tx).await.unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Invalid);
+        assert!(
+            err.message.contains("not supported by this connection"),
+            "{}",
+            err.message
+        );
+        assert!(rx.recv().await.is_none(), "nothing sent");
+    }
+
+    #[tokio::test]
+    async fn row_buffer_sends_full_batches_then_the_rest() {
+        let row = |i: i64| vec![CellValue::Int(i)];
+        let mut buf = RowBuffer::default();
+        let mut sent = Vec::new();
+        for i in 0..(2 * STREAM_BATCH_ROWS as i64 + 3) {
+            if let Some(batch) = buf.push(row(i)) {
+                sent.push(batch);
+            }
+        }
+        assert_eq!(sent.len(), 2, "two full batches");
+        for (b, batch) in sent.iter().enumerate() {
+            let RowBatch::Rows(rows) = batch else {
+                panic!("rows expected");
+            };
+            assert_eq!(rows.len(), STREAM_BATCH_ROWS);
+            assert_eq!(rows[0], row((b * STREAM_BATCH_ROWS) as i64));
+        }
+        assert_eq!(buf.count(), 2 * STREAM_BATCH_ROWS as u64 + 3);
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(STREAM_QUEUE);
+        assert_eq!(
+            buf.finish(&tx).await.unwrap(),
+            2 * STREAM_BATCH_ROWS as u64 + 3
+        );
+        let last = rx.recv().await.unwrap();
+        assert_eq!(
+            last,
+            RowBatch::Rows((2 * STREAM_BATCH_ROWS as i64..).take(3).map(row).collect())
+        );
+        // Nothing left: no empty batch.
+        assert_eq!(RowBuffer::default().finish(&tx).await.unwrap(), 0);
+        drop(tx);
+        assert!(rx.recv().await.is_none());
+
+        // A reader that is gone ends the stream as Cancelled.
+        let mut buf = RowBuffer::default();
+        buf.push(row(1));
+        let (tx, rx) = tokio::sync::mpsc::channel(STREAM_QUEUE);
+        drop(rx);
+        assert_eq!(
+            buf.finish(&tx).await.unwrap_err().kind,
+            ErrorKind::Cancelled
+        );
+    }
 
     #[tokio::test]
     async fn any_session_family_errors() {
