@@ -731,6 +731,10 @@ mod tests {
         assert_eq!(s.page_size, 100);
     }
 
+    // The `#[cfg(unix)]` tests of this module check file modes (0600, 0700, an unreadable
+    // 000) and symbolic links made with `std::os::unix::fs::symlink`: they run on Linux and
+    // on macOS. Windows has no file modes (the profile's ACLs keep the files private, spec
+    // distribution §5, decision 5); a link at the settings path is not tested there.
     #[cfg(unix)]
     fn mode(p: &Path) -> u32 {
         use std::os::unix::fs::PermissionsExt;
