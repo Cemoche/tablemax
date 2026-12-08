@@ -66,8 +66,12 @@ pub async fn connection_test(
         .await
 }
 
+/// Opens a workspace for the calling window, which then owns it: the window is the one
+/// Tauri resolved the call from, never a label sent by a page. `OpenInOtherWindow` when
+/// another window holds the connection (nothing is read or connected then).
 #[tauri::command]
 pub async fn workspace_open(
+    window: tauri::Window,
     state: State<'_, SessionManager>,
     connection_id: String,
     password: Option<String>,
@@ -75,7 +79,13 @@ pub async fn workspace_open(
     accept_fingerprint: Option<String>,
 ) -> AppResult<WorkspaceInfo> {
     state
-        .open_workspace(&connection_id, password, ssh_secret, accept_fingerprint)
+        .open_workspace_for(
+            window.label(),
+            &connection_id,
+            password,
+            ssh_secret,
+            accept_fingerprint,
+        )
         .await
 }
 
@@ -551,6 +561,105 @@ pub fn window_close_cancelled(window: tauri::Window) {
     crate::close_gate::cancel_close(&window);
 }
 
+// ---- Windows and the connections they hold ----
+
+/// What a page learns when it loads (`window_ready`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowReady {
+    /// The label of the page's window.
+    pub label: String,
+    /// The connection the window was opened for: always `None` until windows are opened
+    /// on a connection (multi-window plan, Task 3).
+    pub open_connection: Option<String>,
+}
+
+/// The page of the calling window loaded: it holds nothing yet, so whatever the backend
+/// still holds for that window was opened by a page that is gone (a reload, a crashed
+/// webview) and is closed first: workspaces, SQL sessions, transfers, tunnels. Call it
+/// once per page load, before anything opens a workspace.
+#[tauri::command]
+pub async fn window_ready(
+    window: tauri::Window,
+    state: State<'_, SessionManager>,
+) -> AppResult<WindowReady> {
+    // Every close is attempted and bounded; a failed one has nobody left to be shown to,
+    // and its workspace is out of the manager either way.
+    let _ = state.close_owned_by(window.label()).await;
+    Ok(WindowReady {
+        label: window.label().to_string(),
+        open_connection: None,
+    })
+}
+
+/// Sent to the window that holds a connection another window asked for; payload
+/// [`WorkspaceShow`].
+pub const WORKSPACE_SHOW_EVENT: &str = "workspace-show";
+
+/// Payload of [`WORKSPACE_SHOW_EVENT`]: the connection whose workspace to show. An id the
+/// page already lists, nothing else.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceShow {
+    pub connection_id: String,
+}
+
+/// Who holds a connection, for `window_show_connection`.
+#[derive(Debug, PartialEq, Eq)]
+enum Holder {
+    /// No window holds it.
+    Nobody,
+    /// This open window does.
+    Window(String),
+    /// It is held for a label that has no window any more.
+    Gone(String),
+}
+
+/// `owner`: the label the manager holds the connection for; `is_open`: whether a window
+/// has that label. A label is only ever compared: an unknown one is a window that is gone.
+fn holder(owner: Option<String>, is_open: impl Fn(&str) -> bool) -> Holder {
+    match owner {
+        None => Holder::Nobody,
+        Some(label) if is_open(&label) => Holder::Window(label),
+        Some(label) => Holder::Gone(label),
+    }
+}
+
+/// Brings forward the window that holds the connection (un-minimized, focused) and tells
+/// its page which one (`workspace-show`, to that window only). False when no window holds
+/// it. A connection still held for a window that no longer exists is released first (its
+/// workspaces are closed), and the answer is false: opening it again then works.
+#[tauri::command]
+pub async fn window_show_connection(
+    app: AppHandle,
+    state: State<'_, SessionManager>,
+    connection_id: String,
+) -> AppResult<bool> {
+    use tauri::{Emitter, EventTarget};
+    let owner = state.owner_of_connection(&connection_id);
+    match holder(owner, |label| app.get_webview_window(label).is_some()) {
+        Holder::Nobody => Ok(false),
+        Holder::Gone(label) => {
+            let _ = state.close_owned_by(&label).await;
+            Ok(false)
+        }
+        Holder::Window(label) => {
+            // Best effort: the event goes out either way.
+            if let Some(window) = app.get_webview_window(&label) {
+                let _ = window.unminimize();
+                let _ = window.show();
+                let _ = window.set_focus();
+            }
+            let _ = app.emit_to(
+                EventTarget::webview_window(label),
+                WORKSPACE_SHOW_EVENT,
+                WorkspaceShow { connection_id },
+            );
+            Ok(true)
+        }
+    }
+}
+
 // ---- Frameless window (toolbar title bar) ----
 //
 // The main window has no system decorations (tauri.conf.json; unless the settings ask for
@@ -746,6 +855,103 @@ mod tests {
             assert_eq!(params.trim().trim_end_matches(','), "window: tauri::Window", "{name}");
             assert!(command.contains(call), "{name} must call {call}:\n{command}");
         }
+    }
+
+    /// The source of the command function `name`, signature and body.
+    fn command_source(name: &str) -> &'static str {
+        let source = include_str!("commands.rs");
+        let from = source
+            .find(&format!("pub async fn {name}("))
+            .unwrap_or_else(|| panic!("{name} not found"));
+        &source[from..from + source[from..].find("\n}\n").unwrap()]
+    }
+
+    #[test]
+    fn a_workspace_is_opened_for_the_calling_window() {
+        // The owner of a workspace is the window Tauri says called `workspace_open`
+        // (`tauri::Window`, resolved from the invoking webview): the command has no
+        // parameter a page could name a window with, and nothing else opens a workspace.
+        let open = command_source("workspace_open");
+        let params = &open[open.find('(').unwrap() + 1..open.find(") ->").unwrap()];
+        let names: Vec<&str> = params
+            .split(",\n")
+            .filter_map(|p| p.split(':').next())
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .collect();
+        assert_eq!(
+            names,
+            ["window", "state", "connection_id", "password", "ssh_secret", "accept_fingerprint"]
+        );
+        assert!(params.contains("window: tauri::Window,"), "{params}");
+        assert!(open.contains(".open_workspace_for(\n            window.label(),"), "{open}");
+        let source = include_str!("commands.rs");
+        let commands = &source[..source.find("#[cfg(test)]").unwrap()];
+        assert_eq!(commands.matches("open_workspace").count(), 1, "one way to open a workspace");
+    }
+
+    #[test]
+    fn window_commands_take_no_label_from_the_page() {
+        let ready = command_source("window_ready");
+        let params = &ready[ready.find('(').unwrap() + 1..ready.find(") ->").unwrap()];
+        let params: String = params.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert_eq!(params, "window: tauri::Window, state: State<'_, SessionManager>,");
+        assert!(ready.contains("state.close_owned_by(window.label())"), "{ready}");
+        assert!(ready.contains("label: window.label().to_string()"), "{ready}");
+        // The window to show is the one the manager holds the connection for.
+        let show = command_source("window_show_connection");
+        let params = &show[show.find('(').unwrap() + 1..show.find(") ->").unwrap()];
+        let params: String = params.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert_eq!(
+            params,
+            "app: AppHandle, state: State<'_, SessionManager>, connection_id: String,"
+        );
+        assert!(show.contains("state.owner_of_connection(&connection_id)"), "{show}");
+        assert!(show.contains("EventTarget::webview_window(label)"), "{show}");
+        assert!(!show.contains("app.emit("), "to the holder only, never to every window");
+    }
+
+    #[test]
+    fn show_connection_finds_the_holder() {
+        let open = |label: &str| label == "main" || label == "window-2";
+        assert_eq!(holder(None, open), Holder::Nobody);
+        assert_eq!(holder(Some("main".into()), open), Holder::Window("main".into()));
+        assert_eq!(holder(Some("window-2".into()), open), Holder::Window("window-2".into()));
+        // Held for a window that is gone: to release, never to show.
+        assert_eq!(holder(Some("window-1".into()), open), Holder::Gone("window-1".into()));
+        // A label is compared whole, whatever it looks like; none panics.
+        let long = "w".repeat(10_000);
+        for odd in ["", " main", "Main", "main\0", "window-*", "*", long.as_str()] {
+            assert_eq!(holder(Some(odd.into()), open), Holder::Gone(odd.into()), "{odd:?}");
+        }
+    }
+
+    #[test]
+    fn window_wire_shapes() {
+        assert_eq!(
+            serde_json::to_value(WindowReady {
+                label: "window-1".into(),
+                open_connection: None,
+            })
+            .unwrap(),
+            serde_json::json!({"label": "window-1", "openConnection": null})
+        );
+        assert_eq!(
+            serde_json::to_value(WindowReady {
+                label: "main".into(),
+                open_connection: Some("c1".into()),
+            })
+            .unwrap(),
+            serde_json::json!({"label": "main", "openConnection": "c1"})
+        );
+        assert_eq!(WORKSPACE_SHOW_EVENT, "workspace-show");
+        assert_eq!(
+            serde_json::to_value(WorkspaceShow {
+                connection_id: "c1".into(),
+            })
+            .unwrap(),
+            serde_json::json!({"connectionId": "c1"})
+        );
     }
 
     /// Stands for `tauri_runtime::ResizeDirection` (not re-exported by tauri): any type
