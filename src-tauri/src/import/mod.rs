@@ -291,6 +291,11 @@ impl LastPick {
         Ok(picked)
     }
 
+    /// Forgets the remembered file (the import it served is over).
+    pub fn clear(&self) {
+        *self.lock() = None;
+    }
+
     fn get(&self) -> Option<PathBuf> {
         self.lock().clone()
     }
@@ -371,6 +376,17 @@ mod tests {
         );
         let got = last.resolve(true, picker(&calls, None)).await.unwrap();
         assert_eq!(got, Some(PathBuf::from("/a")));
+    }
+
+    #[tokio::test]
+    async fn last_pick_clear_forgets_the_file() {
+        let last = LastPick::default();
+        let calls = Cell::new(0);
+        last.resolve(false, picker(&calls, Some("/a"))).await.unwrap();
+        last.clear();
+        // Nothing remembered any more: the picker opens even when reuse is asked.
+        let got = last.resolve(true, picker(&calls, Some("/b"))).await.unwrap();
+        assert_eq!((got, calls.get()), (Some(PathBuf::from("/b")), 2));
     }
 
     fn entry(name: &str) -> ImportedConnection {
