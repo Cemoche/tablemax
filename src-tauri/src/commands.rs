@@ -488,10 +488,11 @@ pub fn window_close_confirmed(window: tauri::Window, gate: State<'_, crate::clos
 
 // ---- Frameless window (toolbar title bar) ----
 //
-// The main window has no system decorations (tauri.conf.json); the toolbar moves,
-// maximizes, minimizes, closes and resizes it through these commands rather than the JS
-// window API, so the capabilities stay at `core:default` (that API needs
-// `core:window:allow-start-dragging` and friends).
+// The main window has no system decorations (tauri.conf.json; unless the settings ask for
+// the system title bar, see `main_window_config`); the toolbar moves, maximizes, minimizes,
+// closes and resizes it through these commands rather than the JS window API, so the
+// capabilities stay at `core:default` (that API needs `core:window:allow-start-dragging`
+// and friends).
 
 /// The edge or corner a resize starts from (`window_start_resize`), as the frontend names it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, serde::Serialize)]
@@ -563,17 +564,26 @@ pub fn window_close(window: tauri::Window) -> AppResult<()> {
     window.close().map_err(window_error)
 }
 
+/// The config `setup` builds the main window from (#153): the shipped one (`"create": false`
+/// in tauri.conf.json, so Tauri does not build it first), with the system title bar when the
+/// settings ask for it. Built that way the window has its title bar from its first frame,
+/// instead of `set_decorations(true)` after it shows. On Wayland that is more than a flash:
+/// tao gives a window built undecorated an empty client-side titlebar widget
+/// (`platform_impl/linux/window.rs`), which a later `set_decorated(true)` keeps.
+pub fn main_window_config(
+    windows: &[tauri::utils::config::WindowConfig],
+    settings: &Settings,
+) -> Option<tauri::utils::config::WindowConfig> {
+    let mut config = windows.iter().find(|w| w.label == "main")?.clone();
+    config.decorations = settings.use_system_title_bar;
+    Some(config)
+}
+
 /// At startup, before the page shows: the saved interface size (no visible zoom jump; the
-/// frontend still applies later changes with `window_set_zoom`) and, when asked for, the
-/// system title bar instead of the frameless window.
-pub fn apply_window_settings(window: &tauri::WebviewWindow, settings: &Settings) {
+/// frontend still applies later changes with `window_set_zoom`).
+pub fn apply_window_zoom(window: &tauri::WebviewWindow, settings: &Settings) {
     if let Err(e) = window.set_zoom(f64::from(settings::clamp_interface_scale(settings.interface_scale))) {
         eprintln!("tablemax: could not apply the interface size: {e}");
-    }
-    if settings.use_system_title_bar
-        && let Err(e) = window.set_decorations(true)
-    {
-        eprintln!("tablemax: could not restore the system title bar: {e}");
     }
 }
 
@@ -622,6 +632,47 @@ mod tests {
     /// deserialized from the variant name.
     #[derive(Debug, PartialEq, serde::Deserialize)]
     struct Mirror(String);
+
+    /// The windows of the shipped `tauri.conf.json`.
+    fn shipped_windows() -> Vec<tauri::utils::config::WindowConfig> {
+        let conf: serde_json::Value = serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        serde_json::from_value(conf["app"]["windows"].clone()).unwrap()
+    }
+
+    #[test]
+    fn main_window_is_built_by_setup() {
+        // Tauri must not create it: `setup` builds it with the saved title bar (#153), and a
+        // second window labelled "main" would fail to build.
+        let windows = shipped_windows();
+        let main: Vec<_> = windows.iter().filter(|w| w.label == "main").collect();
+        assert_eq!(main.len(), 1, "{windows:?}");
+        assert!(!main[0].create, "the main window needs \"create\": false");
+        // Frameless unless the settings ask for the system title bar.
+        assert!(!main[0].decorations);
+    }
+
+    #[test]
+    fn main_window_config_takes_the_saved_title_bar() {
+        let windows = shipped_windows();
+        let frameless = main_window_config(&windows, &Settings::default()).unwrap();
+        assert!(!frameless.decorations);
+        let system = Settings {
+            use_system_title_bar: true,
+            ..Settings::default()
+        };
+        let decorated = main_window_config(&windows, &system).unwrap();
+        assert!(decorated.decorations);
+        // Nothing else of the shipped config changes (size limits, title…).
+        assert_eq!(
+            tauri::utils::config::WindowConfig {
+                decorations: false,
+                ..decorated
+            },
+            frameless
+        );
+        assert_eq!((frameless.min_width, frameless.min_height), (Some(960.0), Some(600.0)));
+        assert!(main_window_config(&[], &system).is_none());
+    }
 
     #[test]
     fn picker_filters_per_purpose() {

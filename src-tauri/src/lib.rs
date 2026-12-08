@@ -73,11 +73,14 @@ pub fn run() {
                     .with_queries_dir(dir.join("queries")),
             );
             app.manage(close_gate::CloseGate::default());
-            // The frameless window's saved interface size and title bar choice, applied
-            // before the page shows.
-            if let Some(main) = app.get_webview_window("main") {
-                commands::apply_window_settings(&main, &settings::load(&dir.join("settings.json")));
-            }
+            // The main window, built here rather than by Tauri (`"create": false`), last so
+            // its page finds the state managed: with the saved title bar from its first frame
+            // and the saved interface size before the page shows.
+            let saved = settings::load(&dir.join("settings.json"));
+            let config = commands::main_window_config(&app.config().app.windows, &saved)
+                .ok_or("tauri.conf.json has no window labelled \"main\"")?;
+            let main = tauri::WebviewWindowBuilder::from_config(app.handle(), &config)?.build()?;
+            commands::apply_window_zoom(&main, &saved);
             Ok(())
         })
         // Closing the main window waits for the frontend to flush its session (see
