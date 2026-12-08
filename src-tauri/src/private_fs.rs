@@ -112,6 +112,8 @@ pub fn secure_data_dir(dir: &Path) -> Vec<String> {
         .collect()
 }
 
+// Unix only (Linux and macOS): file modes and symbolic links. Elsewhere these helpers set
+// no mode, as the module comment says.
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;

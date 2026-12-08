@@ -422,9 +422,11 @@ mod tests {
             (e.kind, e.message.as_str()),
             (ErrorKind::Invalid, "invalid query name")
         );
-        #[cfg(target_os = "linux")]
+        // The errno itself (36 on Linux, 63 on macOS), as the file system gives it. Unix
+        // only: Windows reports a name too long with a code of its own.
+        #[cfg(unix)]
         assert_eq!(
-            fs_err(std::io::Error::from_raw_os_error(36)).kind,
+            fs_err(std::io::Error::from_raw_os_error(libc::ENAMETOOLONG)).kind,
             ErrorKind::Invalid
         );
         let e = fs_err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
