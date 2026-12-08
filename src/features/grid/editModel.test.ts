@@ -104,10 +104,28 @@ test("menu actions depend on the row and the cell", () => {
     "duplicateRow",
     "deleteRow",
   ]);
-  // Edited cell of a loaded row: no DEFAULT outside an insert.
-  expect(menuActions(m, 1, 3)).toEqual(["setNull", "setEmpty", "revertCell", "duplicateRow", "deleteRow"]);
-  // NOT NULL, unedited integer cell: no empty string either (not a text column).
+  // Edited cell of a loaded row: DEFAULT too (an UPDATE writes the column's default, here NULL).
+  expect(menuActions(m, 1, 3)).toEqual([
+    "setNull",
+    "setEmpty",
+    "setDefault",
+    "revertCell",
+    "duplicateRow",
+    "deleteRow",
+  ]);
+  // NOT NULL integer cell without a default: no NULL, no DEFAULT (it would write NULL), and no
+  // empty string either (not a text column).
   expect(menuActions(m, 1, 1)).toEqual(["duplicateRow", "deleteRow"]);
+  // With a default it takes DEFAULT, except on a key column (a new key would be another row).
+  const withDefault = tableInfo({
+    columns: tableInfo().columns.map((c) => (c.name === "order_id" || c.name === "id" ? { ...c, default: "42" } : c)),
+  });
+  expect(menuActions(model(data, withDefault), 1, 0)).toEqual(["setDefault", "duplicateRow", "deleteRow"]);
+  expect(menuActions(model(data, withDefault), 1, 1)).toEqual(["duplicateRow", "deleteRow"]);
+  const pkOnly = tableInfo({ ...withDefault, primaryKey: ["id"] });
+  expect(menuActions(model(data, pkOnly), 1, 0)).toEqual(["duplicateRow", "deleteRow"]);
+  // A new row still offers it on its key columns (the INSERT leaves them out).
+  expect(menuActions(model(data, withDefault), 0, 1)).toContain("setDefault");
   const varchar = tableInfo({
     columns: tableInfo().columns.map((c) =>
       c.name === "order_id" ? { ...c, typeName: "varchar(10)", baseType: "character varying" } : c,

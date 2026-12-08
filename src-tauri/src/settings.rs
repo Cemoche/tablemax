@@ -1,6 +1,8 @@
-//! Persisted user settings: `<app_data_dir>/settings.json`, versioned, written atomically.
-//! Out-of-range values are clamped to their bounds; an unreadable file gives defaults and
-//! is never rewritten by `load`. An editor font family outside the safe grammar
+//! Persisted user settings: `<app_data_dir>/settings.json`, versioned, written atomically
+//! and owner-only (`private_fs`). Out-of-range values are clamped to their bounds; a
+//! field that does not read gives that field's default (a number that does not fit its
+//! type is clamped too), the others are kept; an unreadable file gives defaults and is
+//! never rewritten by `load`. An editor font family outside the safe grammar
 //! (`is_valid_font_family`) is reset to "" (the default font) by `clamped`, on load and on
 //! save alike, without touching the other fields. Keymap entries with an unknown action id
 //! or a spec outside the shortcut grammar (`is_valid_shortcut`) are dropped one by one; a
@@ -9,11 +11,13 @@
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::{AppError, AppResult, ErrorKind};
+use crate::private_fs;
 
 pub const SETTINGS_VERSION: u32 = 1;
 pub const EDITOR_FONT_SIZE: (u32, u32) = (10, 24);
@@ -121,6 +125,9 @@ pub const KEYMAP_ACTION_IDS: &[&str] = &[
     "tab.reload",
     "workspace.reconnect",
     "editor.complete",
+    "pane.split",
+    "pane.focusNext",
+    "pane.focusPrevious",
 ];
 /// At most this many keymap entries are kept (defensive: one per known id fits well below).
 pub const KEYMAP_MAX_ENTRIES: usize = 96;
@@ -293,19 +300,85 @@ pub fn clamp_interface_scale(scale: f32) -> f32 {
 }
 
 /// Reads the settings file. A missing, unreadable or invalid file gives the defaults and
-/// is left untouched.
+/// is left untouched; a field that does not read falls back alone (`parse`).
 pub fn load(path: &Path) -> Settings {
     std::fs::read(path)
         .ok()
-        .and_then(|bytes| serde_json::from_slice::<Settings>(&bytes).ok())
+        .and_then(|bytes| parse(&bytes))
         .map(Settings::clamped)
         .unwrap_or_default()
 }
 
-/// Serialises saves: they share one temp file name.
-static SAVE_LOCK: Mutex<()> = Mutex::new(());
+/// The settings in `bytes`, field by field when the whole object does not read, so that
+/// one bad value never resets the others. A number that does not fit its field's type
+/// (negative, fractional, too large) is read as the nearest `u32` (every numeric bound
+/// fits in one), then clamped like any value; any other field that does not read gives
+/// its default. Not a JSON object: `None`.
+fn parse(bytes: &[u8]) -> Option<Settings> {
+    use serde_json::{Map, Value};
+    let value: Value = serde_json::from_slice(bytes).ok()?;
+    if let Ok(settings) = Settings::deserialize(&value) {
+        return Some(settings);
+    }
+    let Value::Object(fields) = value else {
+        return None;
+    };
+    let reads = |k: &str, v: &Value| {
+        Settings::deserialize(&Value::Object(Map::from_iter([(k.to_owned(), v.clone())]))).is_ok()
+    };
+    let kept: Map<String, Value> = fields
+        .into_iter()
+        .filter_map(|(k, v)| {
+            if reads(&k, &v) {
+                return Some((k, v));
+            }
+            // `as` saturates: negative gives 0, too large gives u32::MAX, a fraction is cut.
+            let nearest = Value::from(v.as_f64()? as u32);
+            reads(&k, &nearest).then_some((k, nearest))
+        })
+        .collect();
+    Settings::deserialize(&Value::Object(kept)).ok()
+}
 
-/// Writes the clamped settings atomically (temp file in the same directory, then rename).
+/// Numbers the temp files of `save`, so concurrent saves never share one.
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+/// Name of `save`'s temp files: prefix, pid-counter, suffix.
+const TMP_PREFIX: &str = ".settings-";
+const TMP_SUFFIX: &str = ".tmp";
+/// A temp file older than this is a leftover of a save that crashed (a save takes
+/// milliseconds); a younger one may be another running instance's save in progress.
+const STALE_TMP_AGE: Duration = Duration::from_secs(60);
+
+/// At startup: removes the temp files a crashed `save` left in `dir` (regular files with
+/// `save`'s temp name, older than `STALE_TMP_AGE`). Best effort; returns how many went.
+pub fn remove_stale_temp_files(dir: &Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let now = SystemTime::now();
+    let stale = |m: &std::fs::Metadata| {
+        m.is_file()
+            && m.modified()
+                .is_ok_and(|t| now.duration_since(t).is_ok_and(|age| age >= STALE_TMP_AGE))
+    };
+    entries
+        .flatten()
+        .filter(|e| {
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            // `DirEntry::metadata` does not follow a symbolic link.
+            name.starts_with(TMP_PREFIX)
+                && name.ends_with(TMP_SUFFIX)
+                && e.metadata().is_ok_and(|m| stale(&m))
+                && std::fs::remove_file(e.path()).is_ok()
+        })
+        .count()
+}
+
+/// Writes the clamped settings atomically: an owner-only temp file in the same directory
+/// (created new, so never through a link), synced, renamed over the target (which
+/// replaces a link there rather than writing through it), then the directory synced so
+/// the rename survives a crash. A missing directory is created owner-only.
 pub fn save(path: &Path, settings: &Settings) -> AppResult<()> {
     let io = |e: std::io::Error| AppError::new(ErrorKind::Io, e.to_string());
     let json = serde_json::to_vec_pretty(&settings.clone().clamped())
@@ -313,12 +386,17 @@ pub fn save(path: &Path, settings: &Settings) -> AppResult<()> {
     let dir = path
         .parent()
         .ok_or_else(|| AppError::new(ErrorKind::Io, "settings path has no parent directory"))?;
-    std::fs::create_dir_all(dir).map_err(io)?;
+    private_fs::create_private_dir_all(dir).map_err(io)?;
     // Same directory as the target so the rename stays on one filesystem.
-    let tmp = path.with_extension("json.tmp");
-    let _guard = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = dir.join(format!(
+        "{TMP_PREFIX}{}-{}{TMP_SUFFIX}",
+        std::process::id(),
+        TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    // Created here, so a failure below removes only this save's own file: whatever was
+    // already at that name (`create_new` failing) is left alone.
+    let mut file = private_fs::create_new_private_file(&tmp).map_err(io)?;
     let result = (|| {
-        let mut file = std::fs::File::create(&tmp)?;
         file.write_all(&json)?;
         file.sync_all()?;
         drop(file);
@@ -328,6 +406,7 @@ pub fn save(path: &Path, settings: &Settings) -> AppResult<()> {
         let _ = std::fs::remove_file(&tmp);
         return Err(io(e));
     }
+    private_fs::sync_dir(dir);
     Ok(())
 }
 
@@ -475,6 +554,88 @@ mod tests {
             assert_eq!(load(&path(&dir)), Settings::default());
             assert_eq!(std::fs::read_to_string(path(&dir)).unwrap(), bad);
         }
+    }
+
+    #[test]
+    fn one_bad_value_keeps_the_other_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        // A number that does not fit its field (negative, too large, fractional) is
+        // clamped; any other unreadable value gives that field's default.
+        std::fs::write(
+            path(&dir),
+            r#"{"theme":"dark","autoLimitDefault":true,"pageSize":-5,"editorFontSize":1e40,
+                "exactCountThreshold":123456789012345678901234567890,"autoLimitValue":12.7,
+                "dataFontSize":"big","useSystemTitleBar":"yes"}"#,
+        )
+        .unwrap();
+        let s = load(&path(&dir));
+        assert_eq!(s.theme, Theme::Dark);
+        assert!(s.auto_limit_default);
+        assert_eq!(s.page_size, 50);
+        assert_eq!(s.editor_font_size, 24);
+        assert_eq!(s.exact_count_threshold, 100_000_000);
+        assert_eq!(s.auto_limit_value, 12);
+        assert_eq!(s.data_font_size, 13);
+        assert!(!s.use_system_title_bar);
+        // An unknown theme no longer resets the rest either.
+        std::fs::write(path(&dir), r#"{"theme":"purple","pageSize":100}"#).unwrap();
+        let s = load(&path(&dir));
+        assert_eq!(s.theme, Theme::System);
+        assert_eq!(s.page_size, 100);
+    }
+
+    #[cfg(unix)]
+    fn mode(p: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(p).unwrap().permissions().mode() & 0o777
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saved_file_and_new_folder_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("data").join("settings.json");
+        save(&p, &Settings::default()).unwrap();
+        assert_eq!(mode(&p), 0o600);
+        assert_eq!(mode(p.parent().unwrap()), 0o700);
+        // A file an earlier version wrote readable by all is replaced by an owner-only one.
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o664)).unwrap();
+        save(&p, &Settings::default()).unwrap();
+        assert_eq!(mode(&p), 0o600);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_replaces_a_symlink_without_writing_through_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("elsewhere.json");
+        std::fs::write(&target, "{}").unwrap();
+        std::os::unix::fs::symlink(&target, path(&dir)).unwrap();
+        save(&path(&dir), &Settings::default()).unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "{}");
+        assert!(std::fs::symlink_metadata(path(&dir)).unwrap().is_file());
+        assert_eq!(mode(&path(&dir)), 0o600);
+    }
+
+    #[test]
+    fn stale_temp_files_are_removed_at_startup() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join(".settings-1-0.tmp");
+        let fresh = dir.path().join(".settings-2-0.tmp");
+        let other = dir.path().join("other.tmp");
+        let hour_ago = SystemTime::now() - Duration::from_secs(3600);
+        for (p, at) in [(&old, Some(hour_ago)), (&fresh, None), (&other, Some(hour_ago))] {
+            std::fs::write(p, "{").unwrap();
+            if let Some(at) = at {
+                std::fs::File::options().write(true).open(p).unwrap().set_modified(at).unwrap();
+            }
+        }
+        assert_eq!(remove_stale_temp_files(dir.path()), 1);
+        assert!(!old.exists());
+        assert!(fresh.exists(), "may be another instance's save in progress");
+        assert!(other.exists(), "not a settings temp file");
+        assert_eq!(remove_stale_temp_files(&dir.path().join("missing")), 0);
     }
 
     #[test]

@@ -46,12 +46,15 @@ export const strings = {
     unknownParam: (name: string) => `unknown parameter "${name}"`,
     invalidSslMode: (value: string) => `invalid sslmode "${value}"`,
     invalidSshAuth: (value: string) => `invalid ssh-auth "${value}"`,
+    sslAllowUnsupported: 'sslmode "allow" is not supported; the default mode is used',
+    sshAuthWithoutSsh: "ssh-auth was ignored: the URL has no ssh parameter",
     sshPasswordIgnored: "ssh password in the URL was ignored",
     mongoTlsConflict: (option: string) => `tls=false conflicts with ${option}`,
     mongoRefused: (names: string[]) => `MongoDB options not supported: ${names.join(", ")}`,
     dialogTitle: "Import from URL",
     label: "Connection URL",
     placeholder: "postgresql://user@host:5432/database",
+    show: "Show URL",
     passwordNote: "The password in this URL will be pre-filled and is only saved when you save the connection.",
     warningsTitle: "Warnings",
     open: "Import",
@@ -74,6 +77,7 @@ export const strings = {
     warning: (entry: string, message: string) => `${entry}: ${message}`,
     submit: (n: number) => `Import ${n} ${n === 1 ? "connection" : "connections"}`,
     importing: "Importing…",
+    stillSaving: "Still saving… waiting for the system keyring? You can close this window; the import keeps going.",
     done: (n: number) => `Imported ${n} ${n === 1 ? "connection" : "connections"}`,
     cancel: "Cancel",
     close: "Close",
@@ -391,6 +395,8 @@ export const strings = {
     columnsPopover: {
       label: "Columns shown",
       showAll: "Show all",
+      /** Forgets the table's widths, order and hidden columns (kept across sessions). */
+      reset: "Reset layout",
       /** The last shown column cannot be hidden. */
       lastShown: "At least one column stays shown",
     },
@@ -400,6 +406,8 @@ export const strings = {
       offset: "Offset",
       limit: "Limit",
       go: "Go",
+      /** Back to the page size setting (a limit typed here lasts for the tab). */
+      resetLimit: (setting: number) => `Reset limit to ${setting.toLocaleString("en-US")}`,
       offsetInvalid: "Offset: a whole number, 0 or more",
       limitInvalid: (min: number, max: number) =>
         `Limit: a whole number from ${min} to ${max.toLocaleString("en-US")}`,
@@ -440,6 +448,10 @@ export const strings = {
     editorLoading: "loading…",
     editorLoadFailed: (message: string) => `Could not load the full value: ${message}`,
     menuLabel: "Row actions",
+    /** The cell menu of a query result (read-only). */
+    resultMenuLabel: "Result actions",
+    /** The table a query result's SQL INSERT copy names: the result has none, the user replaces it. */
+    resultInsertTable: "table_name",
     menu: {
       quickLook: "Quick Look",
       /** Heading of the NULL / EMPTY / DEFAULT entries (their text is the placeholder). */
@@ -456,6 +468,13 @@ export const strings = {
       filterIsNull: (column: string) => `Quick filter ${column} IS NULL`,
       filterEqualsText: (value: string) => `= ${value}`,
       filterEquals: (column: string, value: string) => `Quick filter ${column} = ${value}`,
+      /** Heading of the sort entries: the keyboard's way to sort (the headers take no focus). */
+      sort: "Sort",
+      sortAscText: "Ascending",
+      sortAsc: (column: string) => `Sort by ${column} ascending`,
+      sortDescText: "Descending",
+      sortDesc: (column: string) => `Sort by ${column} descending`,
+      sortNone: "Remove sort",
       addRow: "Add row",
       duplicateRow: "Duplicate row",
       duplicateRows: (n: number) => `Duplicate ${n.toLocaleString("en-US")} rows`,
@@ -835,7 +854,7 @@ export const strings = {
     "sidebar.toggle": "Show or hide the sidebar",
     "sidebar.search": "Search in the sidebar",
     "nav.back": "Go back (the foreign key trail of a table first, then the tabs visited)",
-    "nav.forward": "Go forward in the tabs visited",
+    "nav.forward": "Go forward (the foreign key trail of a table first, then the tabs visited)",
     "tab.goto1": "Go to tab 1",
     "tab.goto2": "Go to tab 2",
     "tab.goto3": "Go to tab 3",
@@ -871,6 +890,9 @@ export const strings = {
     "tab.reload": "Reload the data of the table tab",
     "workspace.reconnect": "Reconnect a disconnected connection",
     "editor.complete": "Show completions (SQL editor)",
+    "pane.split": "Split pane",
+    "pane.focusNext": "Next pane",
+    "pane.focusPrevious": "Previous pane",
   },
   session: {
     disconnected: "Disconnected",
@@ -914,6 +936,12 @@ export const strings = {
       reloadCatalog: "Reload catalog",
       // Plan 4 Task 8
       openHistory: "Open history",
+      // #154
+      goBack: "Go back",
+      goForward: "Go forward",
+      discardChanges: "Discard changes",
+      previewChanges: "Preview SQL",
+      reloadTab: "Reload tab",
     },
   },
   // Plan 4 Task 8: query history panel (right side of the SQL tab).
