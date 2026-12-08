@@ -1,6 +1,6 @@
 //! The ClickHouse test stack itself (`docker-compose.test.yml`, service `clickhouse25`): the
-//! HTTP port answers, the user `reader` is read-only, and the HTTPS port presents the test
-//! certificate. HTTP/1.1 is written by hand on a `TcpStream`: the driver's own transport
+//! HTTP port answers, the user `reader` is read-only and sees `tablemax_test` only, and the
+//! HTTPS port presents the test certificate. HTTP/1.1 is written by hand on a `TcpStream`: the driver's own transport
 //! has its own tests.
 mod common;
 
@@ -147,29 +147,130 @@ fn stack_answers_ping() {
     }
 }
 
+/// The body of a statement that must succeed.
+fn ok(url: &str, sql: &str) -> String {
+    let response = query(url, sql);
+    assert_eq!(response.status, 200, "{sql}: {}", response.body);
+    response.body
+}
+
+/// ClickHouse error codes, as the body of a refused statement names them.
+const READONLY: (u16, &str) = (164, "READONLY");
+const ACCESS_DENIED: (u16, &str) = (497, "ACCESS_DENIED");
+
+/// `sql` must be refused with this error and no other.
+fn refused(url: &str, sql: &str, (code, name): (u16, &str)) {
+    let response = query(url, sql);
+    assert_ne!(response.status, 200, "{sql}: {}", response.body);
+    assert!(
+        response.body.starts_with(&format!("Code: {code}. "))
+            && response.body.contains(&format!("({name})")),
+        "{sql}: expected {name} ({code}), got {}",
+        response.body
+    );
+}
+
+/// Statements the owner runs when the test ends, passed or not.
+struct Cleanup {
+    owner: String,
+    statements: Vec<String>,
+}
+
+impl Drop for Cleanup {
+    fn drop(&mut self) {
+        for sql in &self.statements {
+            let response = query(&self.owner, sql);
+            if response.status != 200 && !std::thread::panicking() {
+                panic!("{sql}: {}", response.body);
+            }
+        }
+    }
+}
+
 #[test]
 fn reader_is_readonly_one() {
     let reader = clickhouse_reader_url();
-    let level = query(&reader, "SELECT getSetting('readonly')");
-    assert_eq!((level.status, level.body.as_str()), (200, "1\n"));
-    // What `readonly = 1` means for the driver: this user cannot even change a setting.
-    let setting = query(&reader, "SELECT 1 SETTINGS max_threads = 1");
-    assert_ne!(setting.status, 200, "{}", setting.body);
-    assert!(setting.body.contains("READONLY"), "{}", setting.body);
-    // It reads tablemax_test and writes nothing there.
-    let tables = query(
-        &reader,
-        "SELECT count() >= 0 FROM system.tables WHERE database = 'tablemax_test'",
-    );
-    assert_eq!((tables.status, tables.body.as_str()), (200, "1\n"));
-    let write = query(
-        &reader,
-        "CREATE TABLE tablemax_test.reader_must_not_write (id UInt8) ENGINE = Memory",
-    );
-    assert_ne!(write.status, 200, "{}", write.body);
+    assert_eq!(ok(&reader, "SELECT getSetting('readonly')"), "1\n");
+    // What `readonly = 1` means for the driver: this user cannot change any setting, in a
+    // statement or for the session.
+    refused(&reader, "SELECT 1 SETTINGS max_threads = 1", READONLY);
+    refused(&reader, "SET max_threads = 1", READONLY);
     // The user of the main URL is not restricted.
-    let owner = query(&clickhouse_urls()[0], "SELECT getSetting('readonly')");
-    assert_eq!((owner.status, owner.body.as_str()), (200, "0\n"));
+    let owner = &clickhouse_urls()[0];
+    assert_eq!(ok(owner, "SELECT getSetting('readonly')"), "0\n");
+}
+
+#[test]
+fn reader_reads_tablemax_test_and_nothing_else() {
+    let owner = clickhouse_urls().remove(0);
+    let reader = clickhouse_reader_url();
+    let name = common::unique_schema();
+    let table = format!("tablemax_test.{name}");
+    let other_db = format!("other_{name}");
+    let _cleanup = Cleanup {
+        owner: owner.clone(),
+        statements: vec![
+            format!("DROP TABLE IF EXISTS {table}"),
+            format!("DROP DATABASE IF EXISTS {other_db}"),
+        ],
+    };
+    ok(
+        &owner,
+        &format!("CREATE TABLE {table} (id UInt64) ENGINE = MergeTree ORDER BY id"),
+    );
+    ok(
+        &owner,
+        &format!("INSERT INTO {table} VALUES (1), (2), (39)"),
+    );
+    ok(&owner, &format!("CREATE DATABASE {other_db}"));
+    ok(
+        &owner,
+        &format!("CREATE TABLE {other_db}.secret (id UInt64) ENGINE = MergeTree ORDER BY id"),
+    );
+    let rows = format!("SELECT count(), sum(id) FROM {table}");
+
+    // It reads the rows and the catalog of tablemax_test.
+    assert_eq!(ok(&reader, &rows), "3\t42\n");
+    let listed = format!(
+        "SELECT name FROM system.tables WHERE database = 'tablemax_test' AND name = '{name}'"
+    );
+    assert_eq!(ok(&reader, &listed), format!("{name}\n"));
+
+    // Another database: not readable, and absent from its catalog.
+    refused(
+        &reader,
+        &format!("SELECT count() FROM {other_db}.secret"),
+        ACCESS_DENIED,
+    );
+    assert_eq!(
+        ok(&reader, "SELECT name FROM system.databases ORDER BY name"),
+        "tablemax_test\n"
+    );
+    let hidden = format!("SELECT count() FROM system.tables WHERE database = '{other_db}'");
+    assert_eq!(ok(&reader, &hidden), "0\n");
+    assert_eq!(ok(&owner, &hidden), "1\n");
+
+    // System tables about the server and the other users: not readable.
+    for system_table in ["processes", "query_log", "users"] {
+        refused(
+            &reader,
+            &format!("SELECT count() FROM system.{system_table}"),
+            ACCESS_DENIED,
+        );
+    }
+
+    // No write: the missing grant is reported (ACCESS_DENIED) before the read-only profile
+    // is (READONLY).
+    for write in [
+        format!("INSERT INTO {table} VALUES (4)"),
+        format!("ALTER TABLE {table} DELETE WHERE 1"),
+        format!("TRUNCATE TABLE {table}"),
+        format!("DROP TABLE {table}"),
+        format!("CREATE TABLE tablemax_test.{name}_by_reader (id UInt8) ENGINE = Memory"),
+    ] {
+        refused(&reader, &write, ACCESS_DENIED);
+    }
+    assert_eq!(ok(&owner, &rows), "3\t42\n");
 }
 
 /// A blocking TLS handshake with the HTTPS port, then `GET /ping` inside it. `ca` is a file
