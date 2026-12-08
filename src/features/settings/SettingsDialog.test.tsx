@@ -300,6 +300,38 @@ test("the system title bar checkbox is saved and says when it applies", async ()
   expect(ipc.settingsSet).toHaveBeenLastCalledWith({ ...DEFAULT_SETTINGS, useSystemTitleBar: true });
 });
 
+test("settings_set_failure_reverts (#53): a failed save puts the fields back and says why", async () => {
+  vi.mocked(ipc.settingsSet).mockRejectedValue({ kind: "io", message: "disk full" });
+  setup();
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  // A checkbox, a radio and a number field: each shows the stored value again.
+  const box = screen.getByRole("checkbox", { name: strings.settings.systemTitleBar });
+  await userEvent.click(box);
+  await vi.waitFor(() => expect(box).not.toBeChecked());
+  expect(screen.getByRole("alert")).toHaveTextContent(strings.settings.saveFailed("disk full"));
+
+  await openSection(SEC.fonts);
+  const dark = screen.getByRole("radio", { name: strings.settings.themeDark });
+  await userEvent.click(dark);
+  await vi.waitFor(() => expect(dark).not.toBeChecked());
+  expect(screen.getByRole("radio", { name: strings.settings.themeSystem })).toBeChecked();
+  expect(document.documentElement.hasAttribute("data-theme")).toBe(false);
+
+  await openSection(SEC.table);
+  const page = screen.getByLabelText(strings.settings.pageSize);
+  await userEvent.clear(page);
+  await userEvent.type(page, "600{Enter}");
+  await vi.waitFor(() => expect(page).toHaveValue(String(DEFAULT_SETTINGS.pageSize)));
+  expect(screen.getByRole("alert")).toHaveTextContent(strings.settings.saveFailed("disk full"));
+
+  // The next save that works clears the message.
+  vi.mocked(ipc.settingsSet).mockImplementation(async (s) => s);
+  await userEvent.clear(page);
+  await userEvent.type(page, "600{Enter}");
+  await vi.waitFor(() => expect(screen.queryByRole("alert")).not.toBeInTheDocument());
+  expect(page).toHaveValue("600");
+});
+
 test("the font family is saved on Enter or blur, not on each keystroke", async () => {
   setup();
   await openSection(SEC.fonts);

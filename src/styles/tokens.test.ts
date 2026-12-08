@@ -637,3 +637,33 @@ test("checkbox_contrast: a checked box (accent-color --accent-control) reads 3:1
   expect(contrastRatio(dark["--accent"], dark["--pill"])).toBeLessThan(3);
   expect(contrastRatio(light["--accent"], light["--seg-sel"])).toBeLessThan(3);
 });
+
+/** The six series colours of the boards' charts (spec 2026-12-08-tablemax-metrics-boards-design.md §4 "Couleurs"). */
+const CHART_SERIES = [1, 2, 3, 4, 5, 6].map((n) => `--chart-${n}`);
+
+test("chart_series_contrast: each chart series and the axis read 3:1 on --content, the grid stays fainter, in both themes (boards, WCAG 1.4.11)", () => {
+  for (const selector of [LIGHT, DARK_MEDIA, DARK_FORCED]) {
+    const own = values(selector);
+    const v = { ...values(LIGHT), ...own };
+    for (const t of [...CHART_SERIES, "--chart-grid", "--chart-axis"]) {
+      expect(own[t], `${selector} ${t}`).toMatch(/^#[0-9A-F]{6}$/i);
+    }
+    // Bars, lines and markers are graphical objects: 3:1 against the widget (--content).
+    for (const t of CHART_SERIES) {
+      expect(contrastRatio(v[t], v["--content"]), `${selector} ${t} on content`).toBeGreaterThanOrEqual(3);
+    }
+    expect(contrastRatio(v["--chart-axis"], v["--content"]), `${selector} axis`).toBeGreaterThanOrEqual(3);
+    // The grid is a guide, quieter than the axis and the series.
+    expect(contrastRatio(v["--chart-grid"], v["--content"]), `${selector} grid`).toBeLessThan(
+      contrastRatio(v["--chart-axis"], v["--content"]),
+    );
+    expect(contrastRatio(v["--chart-grid"], v["--content"]), `${selector} grid visible`).toBeGreaterThan(1.1);
+    // Six different colours; tick labels and legends use --text-2 (4.5:1 on --content, above).
+    expect(new Set(CHART_SERIES.map((t) => v[t].toUpperCase())).size, selector).toBe(6);
+  }
+  // Exposed to Tailwind as fill-chart-<n>, stroke-chart-<n>, stroke-chart-grid, stroke-chart-axis.
+  const index = readFileSync("src/index.css", "utf8");
+  for (const t of [...CHART_SERIES, "--chart-grid", "--chart-axis"]) {
+    expect(index, t).toContain(`--color-${t.slice(2)}: var(${t});`);
+  }
+});
