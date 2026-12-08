@@ -203,7 +203,7 @@ function TableDataView({
     },
   };
   const target = e.menuTarget;
-  // Column layout of this table, kept for the session (see DataGrid); the menu's whole-row
+  // Column layout of this table, kept across sessions (gridViews, see DataGrid); the menu's whole-row
   // copies follow the columns as shown.
   const connectionId = useWorkspaces((st) => st.workspaces.find((w) => w.id === workspaceId)?.connectionId);
   const database = useWorkspaces((st) => st.workspaces.find((w) => w.id === workspaceId)?.database ?? null);

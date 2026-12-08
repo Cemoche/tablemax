@@ -40,16 +40,84 @@ interface GridViewsState {
   dropView: (tabId: string) => void;
   /**
    * Column widths, order and hidden columns per table (key: connection, database, schema,
-   * table), kept for the session across tabs. Read them through `reconcileLayout`: the
-   * table's columns may have changed since.
+   * table), kept across tabs and sessions (localStorage, COLUMN_LAYOUTS_KEY), least
+   * recently changed first. Read them through `reconcileLayout`: the table's columns may
+   * have changed since.
    */
   layouts: Record<string, ColumnLayout>;
   setLayout: (key: string, patch: Partial<ColumnLayout>) => void;
   /** Forgets one part of a table's layout (Reset positions: the order). */
   resetLayout: (key: string, part: keyof ColumnLayout) => void;
+  /** Forgets a table's whole layout (Reset layout): its columns are sized and shown afresh. */
+  dropLayout: (key: string) => void;
 }
 
 const EMPTY_LAYOUT: ColumnLayout = { widths: {}, order: [], hidden: [] };
+
+/**
+ * Where the column layouts are kept between sessions (per machine, like the panel widths):
+ * `{ v: 1, layouts: [[key, layout], …] }`, least recently changed first.
+ */
+export const COLUMN_LAYOUTS_KEY = "tablemax.columnLayouts";
+/** At most this many tables keep a layout; past it the least recently changed are forgotten. */
+export const MAX_LAYOUTS = 300;
+/** A change is written this long after the last one (a drag reports a width per move). */
+export const LAYOUT_SAVE_MS = 400;
+
+const textItems = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x) => typeof x === "string") : []);
+
+/** A stored layout's parts of the right shape (`reconcileLayout` checks them against the table). */
+function layoutOf(v: unknown): ColumnLayout | null {
+  if (typeof v !== "object" || v === null || Array.isArray(v)) return null;
+  const o = v as Record<string, unknown>;
+  const widths: Record<string, number> = {};
+  if (typeof o.widths === "object" && o.widths !== null && !Array.isArray(o.widths)) {
+    for (const [name, w] of Object.entries(o.widths)) {
+      if (typeof w === "number" && Number.isFinite(w)) widths[name] = w;
+    }
+  }
+  return { widths, order: textItems(o.order), hidden: textItems(o.hidden) };
+}
+
+/** The last `MAX_LAYOUTS` layouts of `layouts` (insertion order: least recently changed first). */
+export function trimLayouts(layouts: Record<string, ColumnLayout>): Record<string, ColumnLayout> {
+  const entries = Object.entries(layouts);
+  return entries.length <= MAX_LAYOUTS ? layouts : Object.fromEntries(entries.slice(-MAX_LAYOUTS));
+}
+
+/** The layouts saved by the last sessions; nothing when the value is missing, foreign or broken. */
+export function loadLayouts(): Record<string, ColumnLayout> {
+  try {
+    const raw = JSON.parse(localStorage.getItem(COLUMN_LAYOUTS_KEY) ?? "null") as unknown;
+    if (typeof raw !== "object" || raw === null || (raw as { v?: unknown }).v !== 1) return {};
+    const list = (raw as { layouts?: unknown }).layouts;
+    if (!Array.isArray(list)) return {};
+    const out: Record<string, ColumnLayout> = {};
+    for (const entry of list) {
+      if (!Array.isArray(entry) || typeof entry[0] !== "string") continue;
+      const layout = layoutOf(entry[1]);
+      if (layout) out[entry[0]] = layout;
+    }
+    return trimLayouts(out);
+  } catch {
+    return {};
+  }
+}
+
+function saveLayouts(layouts: Record<string, ColumnLayout>) {
+  try {
+    localStorage.setItem(COLUMN_LAYOUTS_KEY, JSON.stringify({ v: 1, layouts: Object.entries(layouts) }));
+  } catch {
+    // Storage unavailable or full: the layouts only last for this session.
+  }
+}
+
+/** `layouts` with `key` set to `layout` as the most recently changed one, within the cap. */
+const touched = (layouts: Record<string, ColumnLayout>, key: string, layout: ColumnLayout) => {
+  const rest = { ...layouts };
+  delete rest[key];
+  return trimLayouts({ ...rest, [key]: layout });
+};
 
 const omit = <T,>(r: Record<string, T>, key: string) => {
   const c = { ...r };
@@ -74,13 +142,36 @@ export const useGridViews = create<GridViewsState>((set, get) => ({
       if (!(tabId in s.views) && !(tabId in s.trails)) return s;
       return { views: omit(s.views, tabId), trails: omit(s.trails, tabId) };
     }),
-  layouts: {},
+  layouts: loadLayouts(),
   setLayout: (key, patch) =>
-    set((s) => ({
-      layouts: { ...s.layouts, [key]: { ...(s.layouts[key] ?? EMPTY_LAYOUT), ...patch } },
-    })),
+    set((s) => ({ layouts: touched(s.layouts, key, { ...(s.layouts[key] ?? EMPTY_LAYOUT), ...patch }) })),
   resetLayout: (key, part) =>
     set((s) => ({
-      layouts: { ...s.layouts, [key]: { ...(s.layouts[key] ?? EMPTY_LAYOUT), [part]: EMPTY_LAYOUT[part] } },
+      layouts: touched(s.layouts, key, { ...(s.layouts[key] ?? EMPTY_LAYOUT), [part]: EMPTY_LAYOUT[part] }),
     })),
+  dropLayout: (key) =>
+    set((s) => {
+      if (!(key in s.layouts)) return s;
+      return { layouts: omit(s.layouts, key) };
+    }),
 }));
+
+// The layouts outlive the session: written a moment after they change, and right away
+// when the page goes away (the window closes) with a write still waiting.
+let saveTimer: ReturnType<typeof setTimeout> | null = null;
+/** Writes a waiting change now (the page goes away; tests). */
+export const flushLayouts = () => {
+  if (saveTimer === null) return;
+  clearTimeout(saveTimer);
+  saveTimer = null;
+  saveLayouts(useGridViews.getState().layouts);
+};
+useGridViews.subscribe((s, prev) => {
+  if (s.layouts === prev.layouts) return;
+  if (saveTimer !== null) clearTimeout(saveTimer);
+  saveTimer = setTimeout(() => {
+    saveTimer = null;
+    saveLayouts(useGridViews.getState().layouts);
+  }, LAYOUT_SAVE_MS);
+});
+if (typeof window !== "undefined") window.addEventListener("pagehide", flushLayouts);

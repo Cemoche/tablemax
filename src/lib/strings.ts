@@ -391,6 +391,8 @@ export const strings = {
     columnsPopover: {
       label: "Columns shown",
       showAll: "Show all",
+      /** Forgets the table's widths, order and hidden columns (kept across sessions). */
+      reset: "Reset layout",
       /** The last shown column cannot be hidden. */
       lastShown: "At least one column stays shown",
     },
