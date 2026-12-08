@@ -281,6 +281,8 @@ export const strings = {
     resultsLabel: "Results",
     dataTab: "Data",
     messageTab: "Message",
+    /** The Message tab's name while Data is shown and the run failed (#156). */
+    messageTabError: "Message (error)",
     resultSetsLabel: "Result sets",
     resultTab: (n: number) => `Result ${n}`,
     resultHeader: (rows: number, ms: number, truncated = false) =>
@@ -293,6 +295,8 @@ export const strings = {
     done: (stmt: number, ms: number) => `Statement ${stmt}: done (${ms} ms)`,
     failed: (stmt: number, message: string) => `Statement ${stmt}: ${message}`,
     failedNoIndex: (message: string) => message,
+    /** A statement's SQL in Message, cut after its first characters (#156). */
+    sqlCut: (head: string) => `${head}…`,
     connectionLostHint: "Connection lost — run again to reconnect",
     empty: (shortcut: string) => `Write a query and press ${shortcut} to run it`,
     autoLimitHint: (rows: number) => `Run adds LIMIT ${rows} to SELECT statements that have none`,

@@ -212,7 +212,7 @@ test("closing a query tab drops its run state", async () => {
   const id = await open();
   useWorkspaces.getState().openQueryTab(id);
   const tab = ws().tabs[0];
-  useQueryRuns.getState().start(tab.id, 1);
+  useQueryRuns.getState().start(tab.id, ["select 1"]);
   useWorkspaces.getState().closeTab(id, tab.id);
   expect(useQueryRuns.getState().runs[tab.id]).toBeUndefined();
 });

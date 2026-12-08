@@ -201,7 +201,7 @@ export function QueryTab({ workspace, tab }: Props) {
     if (stmts.length === 0 || runs.runs[tabId]?.running) return;
     flush();
     const previous = runs.runs[tabId];
-    runs.start(tabId, stmts.length);
+    runs.start(tabId, stmts);
     let sessionId = currentSessionId(wsId, tabId);
     try {
       if (!sessionId) {

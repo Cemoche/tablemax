@@ -924,6 +924,62 @@ test("a tab chosen by hand stays chosen while the run goes on", async () => {
   expect(screen.getByRole("tab", { name: strings.query.messageTab })).toHaveAttribute("aria-selected", "true");
 });
 
+test("message_sql: Message shows each statement's SQL text above what it did, the failed one above its error (#156)", async () => {
+  await setup("select 1;\n  update t\n  set a = 1;\nselect boom");
+  await runAll();
+  await waitFor(() => expect(ipc.sqlExecute).toHaveBeenCalled());
+  act(() => {
+    emit({ event: "statementFinished", data: { index: 0, outcome: { result: rs(1), rowsAffected: null, elapsedMs: 1 } } });
+    emit({ event: "statementFinished", data: { index: 1, outcome: { result: null, rowsAffected: 2, elapsedMs: 1 } } });
+    emit({ event: "statementFailed", data: { index: 2, error: { kind: "query", message: "no column boom" } } });
+    emit({ event: "batchFinished", data: { cancelled: false } });
+  });
+  const items = within(screen.getByRole("tabpanel")).getAllByRole("listitem");
+  expect(items.map((li) => li.querySelector("pre")?.textContent)).toEqual(["select 1", "update t\n  set a = 1", "select boom"]);
+  expect(items[0]).toHaveTextContent(strings.query.statementRows(1, 1, 1));
+  expect(items[1]).toHaveTextContent(strings.query.rowsAffected(2, 2, 1));
+  expect(within(items[2]).getByRole("alert")).toHaveTextContent(strings.query.failed(3, "no column boom"));
+});
+
+test("message_sql: a very long statement is shown cut, never the whole text (#156)", async () => {
+  const long = `select '${"x".repeat(5000)}'`;
+  await setup(long);
+  await runAll();
+  await waitFor(() => expect(ipc.sqlExecute).toHaveBeenCalled());
+  act(() => {
+    emit({ event: "statementFinished", data: { index: 0, outcome: { result: null, rowsAffected: null, elapsedMs: 1 } } });
+    emit({ event: "batchFinished", data: { cancelled: false } });
+  });
+  const shown = within(screen.getByRole("tabpanel")).getByRole("listitem").querySelector("pre")?.textContent ?? "";
+  expect(shown.length).toBeLessThan(long.length);
+  expect(shown).toBe(strings.query.sqlCut(long.slice(0, shown.length - 1)));
+});
+
+test("message_error_mark: an error while Data is shown marks the Message tab, until Message is shown (#156)", async () => {
+  await setup("select 1; select boom");
+  await runAll();
+  await waitFor(() => expect(ipc.sqlExecute).toHaveBeenCalled());
+  act(() => emit({ event: "statementFinished", data: { index: 0, outcome: { result: rs(1), rowsAffected: null, elapsedMs: 1 } } }));
+  // Data chosen by hand while the run goes on: it stays when the error comes.
+  await userEvent.click(screen.getByRole("tab", { name: strings.query.dataTab }));
+  const message = () => screen.getByRole("tab", { name: new RegExp(`^${strings.query.messageTab}`) });
+  expect(message()).toHaveAccessibleName(strings.query.messageTab);
+  act(() => {
+    emit({ event: "statementFailed", data: { index: 1, error: { kind: "query", message: "boom" } } });
+    emit({ event: "batchFinished", data: { cancelled: false } });
+  });
+  expect(screen.getByRole("tab", { name: strings.query.dataTab })).toHaveAttribute("aria-selected", "true");
+  expect(message()).toHaveAccessibleName(strings.query.messageTabError);
+  expect(message().querySelector("svg")).toHaveClass("text-danger-text");
+  // Shown: the error is in view, no mark.
+  await userEvent.click(message());
+  expect(message()).toHaveAccessibleName(strings.query.messageTab);
+  expect(message().querySelector("svg")).toBeNull();
+  // Back on Data: the mark again (the error is still there).
+  await userEvent.click(screen.getByRole("tab", { name: strings.query.dataTab }));
+  expect(message()).toHaveAccessibleName(strings.query.messageTabError);
+});
+
 describe("row details of the results (#115)", () => {
   const two: ExecEvent[] = [
     {

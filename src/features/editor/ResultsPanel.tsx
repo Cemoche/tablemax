@@ -1,3 +1,4 @@
+import { CircleAlert } from "lucide-react";
 import { type KeyboardEvent, useEffect, useId, useRef, useState } from "react";
 import { useEffectiveShortcut } from "../../lib/keymap";
 import { formatShortcut } from "../../lib/platform";
@@ -29,6 +30,20 @@ function onTabListKey(e: KeyboardEvent<HTMLElement>) {
   const tab = tabs[(next + tabs.length) % tabs.length];
   tab.focus();
   tab.click();
+}
+
+/** Message shows at most this many characters of a statement: a huge INSERT stays cheap to draw. */
+const MESSAGE_SQL_MAX = 2000;
+
+/** A statement's SQL as Message shows it above its outcome (#156): trimmed, cut when very long. */
+function StatementSql({ text }: { text: string | undefined }) {
+  const sql = text?.trim();
+  if (!sql) return null;
+  return (
+    <pre className="whitespace-pre-wrap break-words text-text-2">
+      {sql.length > MESSAGE_SQL_MAX ? strings.query.sqlCut(sql.slice(0, MESSAGE_SQL_MAX)) : sql}
+    </pre>
+  );
 }
 
 /** What the row details panel of a SQL tab shows: the result set on screen and its selected row. */
@@ -91,6 +106,9 @@ export function ResultsPanel({ run, onShownRow, onToggleDetails, focusRequest }:
     { view: "message", label: strings.query.messageTab },
   ];
   const ordered = [...run.results].sort((a, b) => a.index - b.index);
+  // An error the Data view hides: the Message tab carries a mark until it is shown (#156).
+  const errorHidden = view === "data" && run.error !== null;
+  const failedAt = run.error?.index ?? null;
 
   return (
     <div className="flex h-full min-h-0 flex-col bg-content">
@@ -100,21 +118,26 @@ export function ResultsPanel({ run, onShownRow, onToggleDetails, focusRequest }:
         onKeyDown={onTabListKey}
         className="flex h-8 shrink-0 items-center gap-1 border-b border-grid-sep bg-bottom px-2"
       >
-        {views.map((v) => (
-          <button
-            key={v.view}
-            type="button"
-            role="tab"
-            id={`${uid}-${v.view}`}
-            aria-selected={v.view === view}
-            aria-controls={`${uid}-panel`}
-            tabIndex={v.view === view ? 0 : -1}
-            onClick={() => setChosen({ run: run.id, view: v.view })}
-            className={tabClass(v.view === view)}
-          >
-            {v.label}
-          </button>
-        ))}
+        {views.map((v) => {
+          const marked = v.view === "message" && errorHidden;
+          return (
+            <button
+              key={v.view}
+              type="button"
+              role="tab"
+              id={`${uid}-${v.view}`}
+              aria-selected={v.view === view}
+              aria-controls={`${uid}-panel`}
+              aria-label={marked ? strings.query.messageTabError : undefined}
+              tabIndex={v.view === view ? 0 : -1}
+              onClick={() => setChosen({ run: run.id, view: v.view })}
+              className={`${tabClass(v.view === view)} gap-1`}
+            >
+              {v.label}
+              {marked && <CircleAlert aria-hidden size={12} strokeWidth={2} className="text-danger-text" />}
+            </button>
+          );
+        })}
         {view === "data" && active && result && (
           <span className="ml-auto truncate text-sm text-text-2">
             {strings.query.resultHeader(result.rows.length, active.outcome.elapsedMs, result.truncated)}
@@ -177,27 +200,39 @@ export function ResultsPanel({ run, onShownRow, onToggleDetails, focusRequest }:
           </>
         ) : (
           <div className="min-h-0 flex-1 overflow-auto px-3 py-2 font-mono text-sm">
-            {ordered.map((r) => (
-              <p key={r.index}>
-                {r.outcome.result
-                  ? strings.query.statementRows(
-                      r.index + 1,
-                      r.outcome.result.rows.length,
-                      r.outcome.elapsedMs,
-                      r.outcome.result.truncated,
-                    )
-                  : r.outcome.rowsAffected === null
-                    ? strings.query.done(r.index + 1, r.outcome.elapsedMs)
-                    : strings.query.rowsAffected(r.index + 1, r.outcome.rowsAffected, r.outcome.elapsedMs)}
-              </p>
-            ))}
+            {/* Each statement that ran or failed: its SQL, then what it did (#156). */}
+            <ol className="flex flex-col gap-2">
+              {ordered.map((r) => (
+                <li key={r.index}>
+                  <StatementSql text={run.statements[r.index]} />
+                  <p>
+                    {r.outcome.result
+                      ? strings.query.statementRows(
+                          r.index + 1,
+                          r.outcome.result.rows.length,
+                          r.outcome.elapsedMs,
+                          r.outcome.result.truncated,
+                        )
+                      : r.outcome.rowsAffected === null
+                        ? strings.query.done(r.index + 1, r.outcome.elapsedMs)
+                        : strings.query.rowsAffected(r.index + 1, r.outcome.rowsAffected, r.outcome.elapsedMs)}
+                  </p>
+                </li>
+              ))}
+              {run.error && failedAt !== null && (
+                <li>
+                  <StatementSql text={run.statements[failedAt]} />
+                  <p role="alert" className="break-words text-danger-text">
+                    {strings.query.failed(failedAt + 1, run.error.message)}
+                  </p>
+                </li>
+              )}
+            </ol>
             {run.running && <p className="text-text-2">{strings.query.running}</p>}
             {run.cancelled && <p className="text-text-2">{strings.query.cancelled}</p>}
-            {run.error && (
+            {run.error && failedAt === null && (
               <p role="alert" className="break-words text-danger-text">
-                {run.error.index === null
-                  ? strings.query.failedNoIndex(run.error.message)
-                  : strings.query.failed(run.error.index + 1, run.error.message)}
+                {strings.query.failedNoIndex(run.error.message)}
               </p>
             )}
             {run.error?.kind === "connectionLost" && <p className="text-text-2">{strings.query.connectionLostHint}</p>}
