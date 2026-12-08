@@ -912,6 +912,12 @@ export const strings = {
       reloadCatalog: "Reload catalog",
       // Plan 4 Task 8
       openHistory: "Open history",
+      // #154
+      goBack: "Go back",
+      goForward: "Go forward",
+      discardChanges: "Discard changes",
+      previewChanges: "Preview SQL",
+      reloadTab: "Reload tab",
     },
   },
   // Plan 4 Task 8: query history panel (right side of the SQL tab).
