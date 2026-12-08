@@ -81,7 +81,8 @@ pub fn run() {
             Ok(())
         })
         // Closing the main window waits for the frontend to flush its session (see
-        // `close_gate`); a 2 s fallback closes anyway.
+        // `close_gate`); a 2 s fallback closes anyway, unless the frontend holds the close
+        // while it asks about pending grid changes.
         .on_window_event(|window, event| {
             use close_gate::{CLOSE_FALLBACK, CloseDecision, CloseGate, FLUSH_EVENT};
             if window.label() != "main" {
@@ -93,14 +94,14 @@ pub fn run() {
             let gate = window.state::<CloseGate>();
             match gate.on_close_requested() {
                 CloseDecision::Allow => {}
-                CloseDecision::Defer { first } => {
+                CloseDecision::Defer { arm } => {
                     api.prevent_close();
-                    if first {
+                    if let Some(round) = arm {
                         let _ = window.emit(FLUSH_EVENT, ());
                         let w = window.clone();
                         tauri::async_runtime::spawn(async move {
                             tokio::time::sleep(CLOSE_FALLBACK).await;
-                            if w.state::<CloseGate>().confirm() {
+                            if w.state::<CloseGate>().fallback(round) {
                                 let _ = w.close();
                             }
                         });
@@ -157,6 +158,8 @@ pub fn run() {
             commands::databases_list,
             commands::workspace_switch_database,
             commands::window_close_confirmed,
+            commands::window_close_hold,
+            commands::window_close_cancelled,
             commands::window_minimize,
             commands::window_toggle_maximize,
             commands::window_is_maximized,
