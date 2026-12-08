@@ -1,5 +1,5 @@
 import { existsSync, readFileSync, readdirSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, join, normalize } from "node:path";
 import { expect, test } from "vitest";
 
 // Focus rings (#135): one two-tone ring for the whole app, the `focus-ring` (outside the
@@ -111,7 +111,9 @@ const ALLOWED: { file: string; has: string; reason: string }[] = [
   },
 ];
 
-const allowed = (file: string, literal: string) => ALLOWED.some((a) => a.file === file && literal.includes(a.has));
+// The exception lists spell paths with "/"; the scan gives the OS separator ("\\" on Windows).
+const sameFile = (a: string, b: string) => normalize(a) === normalize(b);
+const allowed = (file: string, literal: string) => ALLOWED.some((a) => sameFile(a.file, file) && literal.includes(a.has));
 
 test("split separates variants from the utility, brackets included", () => {
   expect(split("focus-visible:-outline-offset-2")).toEqual({ variants: "focus-visible:", utility: "-outline-offset-2" });
@@ -411,7 +413,7 @@ test("focus_ring_everywhere: every focusable element draws the shared ring, or U
   for (const b of buttons) expect(ringed(resolve(b, scopeOf(readFileSync(controls, "utf8"), controls))), b).toBe(true);
   const bad = files.flatMap((f) =>
     unringedFocusables(readFileSync(f, "utf8"), f)
-      .filter((m) => !UNRINGED_ALLOWED.some((a) => a.file === f && m.includes(a.has)))
+      .filter((m) => !UNRINGED_ALLOWED.some((a) => sameFile(a.file, f) && m.includes(a.has)))
       .map((m) => `${f}: ${m}`),
   );
   expect(bad).toEqual([]);
