@@ -143,6 +143,7 @@ export const strings = {
     mariaDb: "MariaDB",
     sqlite: "SQLite",
     mongoDb: "MongoDB",
+    redis: "Redis",
   },
   passwordMode: {
     keyring: "Keyring",
@@ -293,6 +294,9 @@ export const strings = {
     forward: "Forward",
     split: "Split view",
     splitSoon: "Split view is not available yet",
+    // Split view (#17, #266): the two panes' names (first, second) by direction, and their separator.
+    paneNames: { right: ["Left pane", "Right pane"], down: ["Top pane", "Bottom pane"] },
+    resizePanes: "Resize panes",
     tabMenu: {
       label: "Tab actions",
       newTab: "New tab",
@@ -590,8 +594,9 @@ export const strings = {
       back: "Back",
     },
     discardTitle: "Discard pending changes?",
-    discardConfirm: (n: number) =>
-      `Discard ${n.toLocaleString("en-US")} pending ${n === 1 ? "change" : "changes"}?`,
+    /** `table` names the tab's table (split view: two tables may have pending changes). */
+    discardConfirm: (n: number, table?: string | null) =>
+      `Discard ${n.toLocaleString("en-US")} pending ${n === 1 ? "change" : "changes"}${table ? ` to ${table}` : ""}?`,
     discardConfirmWorkspace: (n: number, tabs: number) =>
       `Discard ${n.toLocaleString("en-US")} pending ${n === 1 ? "change" : "changes"} in ${tabs} ${tabs === 1 ? "tab" : "tabs"}?`,
     discardOk: "Discard",
@@ -779,6 +784,32 @@ export const strings = {
     generated: "generated",
     primary: "primary",
     openReferenced: (table: string) => `Open table ${table} in a new tab`,
+  },
+  /** Structure editing (plan 2026-12-08): one sub-object per task, each adds keys only to its own. */
+  structureEdit: {
+    // Task 12
+    store: {
+      rowChangesFirst: "Commit or discard the row changes first",
+      structureChangesFirst: "Commit or discard the structure changes first",
+      /** `n`: the failing statement of the commit, 1-based. */
+      statementFailed: (n: number, message: string) => `Statement ${n} failed: ${message}`,
+      partiallyApplied: (n: number) =>
+        `Only part of the commit was applied (${n.toLocaleString("en-US")} ${n === 1 ? "statement" : "statements"}): the other structure changes were discarded`,
+    },
+    // Task 13
+    changes: {
+      label: "Structure changes",
+    },
+    // Task 14
+    columns: {
+      add: "+ Column",
+      addHint: "Add a column",
+    },
+    // Task 15
+    indexes: {
+      add: "+ Index",
+      addHint: "Add an index",
+    },
   },
   settings: {
     open: "Settings",
@@ -1071,6 +1102,17 @@ export const strings = {
     rename: "Rename…",
     delete: "Delete",
   },
+  /** A metrics board's layout grid (features/boards/BoardGrid): keyboard moves and their announcements. */
+  boardLayout: {
+    move: (title: string) => `Move ${title}`,
+    resize: (title: string) => `Resize ${title}`,
+    /** Read after the Move and Resize buttons' names. */
+    moveHint: "Arrow keys move the widget by one cell",
+    resizeHint: "Arrow keys change the widget's size by one cell",
+    /** Announced after each step; columns and rows count from 1. */
+    position: (title: string, column: number, row: number) => `${title}: column ${column}, row ${row}`,
+    size: (title: string, columns: number, rows: number) => `${title}: ${columns} columns by ${rows} rows`,
+  },
   /** The unified toolbar at the top of the window (features/chrome). */
   toolbar: {
     groups: {
@@ -1169,6 +1211,60 @@ export const strings = {
     noAnswer: (seconds: number) => `The database did not answer within ${seconds} s`,
     /** A preview given up because its board tab was left or closed (error kind `cancelled`). */
     cancelled: "query cancelled",
+  },
+  /** The Process List dialog (server sessions; plan process-list-01). */
+  processes: {
+    title: "Process List",
+    close: "Close",
+    filter: "Filter processes",
+    database: "Database",
+    allDatabases: "All databases",
+    hideIdle: "Hide idle",
+    hideBackground: "Hide background",
+    autoRefresh: "Auto refresh",
+    autoRefreshOff: "Off",
+    autoRefreshEvery: (seconds: number) => `${seconds} s`,
+    refresh: "Refresh",
+    loading: "Reading the process list…",
+    count: (shown: number, total: number) =>
+      `${shown.toLocaleString("en-US")} of ${total.toLocaleString("en-US")} ${total === 1 ? "process" : "processes"}`,
+    updatedAt: (time: string) => `Updated at ${time}`,
+    gridLabel: "Processes",
+    columns: {
+      id: "ID",
+      user: "User",
+      host: "Host",
+      database: "Database",
+      application: "Application",
+      state: "State",
+      wait: "Waiting",
+      seconds: "Time",
+      transactionSeconds: "Transaction",
+      query: "Query",
+    },
+    sortAsc: "▲",
+    sortDesc: "▼",
+    empty: "No process matches the filters.",
+    loadFailed: (message: string) => `Could not read the process list: ${message}`,
+    /** The reason given to `loadFailed` when the workspace is not connected. */
+    disconnected: "the connection is closed",
+    truncated: (read: number) =>
+      `The server has more processes: only the first ${read.toLocaleString("en-US")} were read.`,
+    capped: (shown: number, matching: number) =>
+      `Showing the first ${shown.toLocaleString("en-US")} of ${matching.toLocaleString("en-US")} matching processes. Filter the list to see the others.`,
+    rightsNote:
+      "Only the sessions your account may see are listed: MySQL and MariaDB show other accounts' sessions only with the PROCESS privilege, and PostgreSQL hides other roles' statements without pg_read_all_stats.",
+    statement: "Statement",
+    statementOf: (id: number) => `Statement of process ${id}`,
+    statementHint: "Select a process to read its whole statement.",
+    noStatement: "This process shows no statement.",
+    ellipsis: "…",
+    duration: {
+      seconds: (s: number) => `${s} s`,
+      minutes: (m: number, s: number) => `${m} min ${String(s).padStart(2, "0")} s`,
+      hours: (h: number, m: number) => `${h} h ${String(m).padStart(2, "0")} min`,
+      days: (d: number, h: number) => `${d} d ${h} h`,
+    },
   },
   selectPrompt: "Select a connection or create a new one",
   unknownError: "Something went wrong",
