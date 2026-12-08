@@ -19,7 +19,7 @@ pub enum ErrorKind {
     ConfirmationRequired,
 }
 
-#[derive(Debug, thiserror::Error, Serialize)]
+#[derive(Debug, Clone, thiserror::Error, Serialize)]
 #[error("{message}")]
 pub struct AppError {
     pub kind: ErrorKind,
