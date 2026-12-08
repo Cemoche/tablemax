@@ -567,6 +567,60 @@ test("a saved grid key on the SQL tab's keys is flagged, not rewritten (#141)", 
   expect(ipc.settingsSet).not.toHaveBeenCalled();
 });
 
+test("grid_keys_refused (#149): a key the focused grid keeps for itself is refused, unless the action reads it first", async () => {
+  await setupKeymap();
+  const save = strings.keymap["query.save"];
+  const refused = strings.settings.shortcutConflict(strings.settings.gridKeysOwner);
+  // Ctrl+A selects all in the grid, Ctrl+↑ goes to the first row, Ctrl+Escape clears.
+  await userEvent.click(changeButton(save));
+  await userEvent.keyboard("{Control>}a{/Control}");
+  expect(screen.getByText(refused)).toBeInTheDocument();
+  await userEvent.keyboard("{Control>}{ArrowUp}{/Control}");
+  expect(screen.getByText(refused)).toBeInTheDocument();
+  await userEvent.keyboard("{Control>}{Escape}{/Control}");
+  expect(screen.getByText(refused)).toBeInTheDocument();
+  expect(ipc.settingsSet).not.toHaveBeenCalled();
+  await userEvent.keyboard("{Escape}");
+  expect(shortcutOf(save)).toBe("Ctrl+S");
+  // Back listens before the grid (capture phase): Alt+↑ is free for it.
+  const back = strings.keymap["nav.back"];
+  await userEvent.click(changeButton(back));
+  await userEvent.keyboard("{Alt>}{ArrowUp}{/Alt}");
+  expect(ipc.settingsSet).toHaveBeenCalledWith({ ...DEFAULT_SETTINGS, keymap: { "nav.back": "Alt+ArrowUp" } });
+});
+
+test("grid keys and alternates (#149, #156): a grid key saved as an alternate is flagged, and refused when recorded", async () => {
+  useSettings.setState({
+    settings: { ...DEFAULT_SETTINGS, keymap: { "tab.next": "Ctrl+Tab Mod+A Mod+PageDown" } },
+    confirmed: DEFAULT_SETTINGS,
+  });
+  await setupKeymap();
+  const label = strings.keymap["tab.next"];
+  const row = screen.getByText(label).closest("li") as HTMLElement;
+  expect(row).toHaveTextContent(strings.settings.shortcutCollision(strings.settings.gridKeysOwner));
+  await userEvent.click(queryReset(label) as HTMLElement);
+  expect(row).not.toHaveTextContent(strings.settings.shortcutCollision(strings.settings.gridKeysOwner));
+  // Recording Ctrl+A in the second combination's place is refused with the same owner.
+  await userEvent.click(changeButton(label, 1));
+  await userEvent.keyboard("{Control>}a{/Control}");
+  expect(screen.getByRole("alert")).toHaveTextContent(strings.settings.shortcutConflict(strings.settings.gridKeysOwner));
+  expect(ipc.settingsSet).toHaveBeenCalledTimes(1); // the Reset only
+});
+
+test("a saved binding on a grid key is flagged, not rewritten (#149)", async () => {
+  useSettings.setState({ settings: { ...DEFAULT_SETTINGS, keymap: { "query.save": "Mod+A" } }, confirmed: DEFAULT_SETTINGS });
+  await setupKeymap();
+  const row = screen.getByText(strings.keymap["query.save"]).closest("li") as HTMLElement;
+  expect(row).toHaveTextContent(strings.settings.shortcutCollision(strings.settings.gridKeysOwner));
+  expect(shortcutOf(strings.keymap["query.save"])).toBe("Ctrl+A");
+  expect(ipc.settingsSet).not.toHaveBeenCalled();
+  // Reset brings the default back, and the warning goes.
+  await userEvent.click(queryReset(strings.keymap["query.save"])!);
+  expect(ipc.settingsSet).toHaveBeenCalledWith({ ...DEFAULT_SETTINGS, keymap: {} });
+  expect(shortcutOf(strings.keymap["query.save"])).toBe("Ctrl+S");
+  expect(row).not.toHaveTextContent(strings.settings.shortcutCollision(strings.settings.gridKeysOwner));
+});
+
 test("a combination the grammar rejects shows an inline error and saves nothing", async () => {
   await setupKeymap();
   await userEvent.click(changeButton(paletteLabel));

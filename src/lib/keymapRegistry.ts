@@ -421,3 +421,72 @@ export function conflictAnywhere(
   const mac = isMac();
   return conflictFor(id, spec, keymap, mac) ?? conflictFor(id, spec, keymap, !mac);
 }
+
+/**
+ * The keys Glide's data grid handles itself while it has the focus (#149): Glide 6.0.3's
+ * defaults with DataGrid's `keybindings`, as far as the grammar names them (DataGrid.test.tsx
+ * checks the list against Glide). Glide stops them there, so a window listener of the bubble
+ * phase never sees them. Escape counts with any modifier too (Glide's `any+Escape` clears the
+ * selection). Plain keys, Shift-only ones and Home / End are outside the grammar.
+ */
+export const GRID_KEYS: readonly string[] = [
+  "Mod+A", // select all
+  "Mod+Enter", // scroll to the active cell
+  // First / last row and column; select to them; move keeping the selection.
+  ...["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].flatMap((k) => [`Mod+${k}`, `Mod+Shift+${k}`, `Alt+${k}`]),
+];
+
+/** The scopes whose actions can be active while a data grid has the focus. */
+const GRID_SCOPES: readonly ShortcutScope[] = ["global", "tableTab", "queryTab"];
+
+/**
+ * The grid actions DataGrid matches in its keydown, ahead of Glide's keybindings, in registry
+ * order (DataGrid.test.tsx checks the list): `GRID_KEYS` stay free for them.
+ */
+export const GRID_KEYDOWN_ACTIONS: readonly KeymapActionId[] = [
+  "grid.rowDetails",
+  "grid.copyCells",
+  "grid.duplicateRows",
+  "grid.deleteRows",
+  "grid.previousPage",
+  "grid.nextPage",
+];
+
+/**
+ * The actions whose window listener runs in the capture phase, before the focused grid sees
+ * the key (navigation.ts, TableBottomBar, TableDataTab's Columns, AppToolbar's Reload), in
+ * registry order (TableDataTab.test.tsx and AppToolbar.test.tsx check the list): `GRID_KEYS`
+ * stay free for them.
+ */
+export const CAPTURE_PHASE_ACTIONS: readonly KeymapActionId[] = [
+  "grid.viewData",
+  "grid.viewStructure",
+  "grid.viewIndex",
+  "nav.back",
+  "nav.forward",
+  "grid.columns",
+  "tab.reload",
+];
+
+/** The actions that read their keys before Glide does. */
+const BEFORE_GRID: ReadonlySet<KeymapActionId> = new Set([...GRID_KEYDOWN_ACTIONS, ...CAPTURE_PHASE_ACTIONS]);
+
+/**
+ * Would a focused data grid keep `spec` for itself, so that action `id` never fires there?
+ * One of `GRID_KEYS` (Mod = Cmd on macOS, Ctrl elsewhere) or Escape with any modifier, for an
+ * action that can be active around a grid (global, table tab, SQL tab) and reads its keys
+ * after Glide (not `BEFORE_GRID`). Grid actions on Glide's activateCell (`grid.setValue`)
+ * count as after it. False for an invalid spec.
+ */
+export function gridKeyFor(id: KeymapActionId, spec: string, mac: boolean = isMac()): boolean {
+  const scope = SPECS[id].scope;
+  if (!isValidShortcut(spec) || BEFORE_GRID.has(id) || !GRID_SCOPES.includes(scope)) return false;
+  const wanted = combination(spec, mac);
+  return wanted.endsWith("+Escape") || GRID_KEYS.some((k) => combination(k, mac) === wanted);
+}
+
+/** `gridKeyFor` on this platform or the other one, like `conflictAnywhere`. The Settings dialog checks with it. */
+export function gridKeyAnywhere(id: KeymapActionId, spec: string): boolean {
+  const mac = isMac();
+  return gridKeyFor(id, spec, mac) || gridKeyFor(id, spec, !mac);
+}

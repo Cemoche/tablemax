@@ -70,6 +70,12 @@ interface ChromeState {
   /** Requests to show a table tab's pending changes and their SQL. */
   previews: Record<string, number>;
   requestPreview: (tabId: string) => void;
+  /**
+   * The palette's Discard changes (#154): the toolbar asks first, as for the shortcut.
+   * One counter for the window, so a tab switch never reads as a request.
+   */
+  discardRequest: { tabId: string; seq: number } | null;
+  requestDiscard: (tabId: string) => void;
   paletteRequest: PaletteRequest | null;
   requestPalette: (kind: PaletteRequest["kind"]) => void;
   /** The frameless window is maximized (Restore label, no resize grips). */
@@ -121,6 +127,8 @@ export const useChrome = create<ChromeState>((set, get) => ({
   requestReload: (id) => set((s) => ({ reloads: bump(s.reloads, id) })),
   previews: {},
   requestPreview: (tabId) => set((s) => ({ previews: bump(s.previews, tabId) })),
+  discardRequest: null,
+  requestDiscard: (tabId) => set((s) => ({ discardRequest: { tabId, seq: (s.discardRequest?.seq ?? 0) + 1 } })),
   paletteRequest: null,
   requestPalette: (kind) => set((s) => ({ paletteRequest: { kind, seq: (s.paletteRequest?.seq ?? 0) + 1 } })),
   maximized: false,

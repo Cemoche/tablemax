@@ -10,6 +10,7 @@ import { DEFAULT_SETTINGS, useSettings } from "../../stores/settings";
 import { useWorkspaces } from "../../stores/workspaces";
 import { useNavigationShortcuts } from "../workspace/navigation";
 import { Breadcrumb } from "./Breadcrumb";
+import { openReferenced } from "./tableNavigation";
 
 vi.mock("../../lib/ipc");
 
@@ -55,6 +56,7 @@ beforeEach(() => {
     activeWorkspaceId: "w1",
   });
   useGridViews.setState({
+    ahead: {},
     views: { t1: { page: 0, sort: null, filters: [eq("id", "42")] } },
     trails: {
       t1: [
@@ -191,4 +193,78 @@ test("without a trail nothing is shown", () => {
   useGridViews.setState({ trails: {} });
   render(<Harness />);
   expect(screen.queryByRole("navigation")).toBeNull();
+});
+
+// ---- #154: Forward redoes the foreign key steps Back undid ----
+
+const customersView: GridView = { page: 0, sort: null, filters: [eq("id", "42")] };
+const altKey = (key: "ArrowLeft" | "ArrowRight") => userEvent.keyboard(`{Alt>}{${key}}{/Alt}`);
+
+test("Alt+→ redoes the foreign key steps Alt+← undid, each with its view", async () => {
+  render(<Harness />);
+  await altKey("ArrowLeft");
+  await altKey("ArrowLeft");
+  expect(tab()).toMatchObject({ object: orders });
+  await altKey("ArrowRight");
+  expect(tab()).toMatchObject({ object: lines, title: "order_lines" });
+  expect(useGridViews.getState().getView("t1")).toEqual(linesView);
+  expect(useGridViews.getState().getTrail("t1")).toEqual([{ object: orders, view: ordersView }]);
+  await altKey("ArrowRight");
+  expect(tab()).toMatchObject({ object: customers, title: "customers" });
+  expect(useGridViews.getState().getView("t1")).toEqual(customersView);
+  expect(useGridViews.getState().getTrail("t1")).toEqual([
+    { object: orders, view: ordersView },
+    { object: lines, view: linesView },
+  ]);
+  // Nothing left ahead: the next Alt+→ is the tabs' history (nothing later here).
+  await altKey("ArrowRight");
+  expect(tab()).toMatchObject({ object: customers });
+});
+
+test("after a jump back by a crumb, Alt+→ walks forward through the tables it skipped", async () => {
+  render(<Harness />);
+  await userEvent.click(screen.getByRole("button", { name: strings.grid.trail.crumb("orders", "status = paid") }));
+  expect(tab()).toMatchObject({ object: orders });
+  await altKey("ArrowRight");
+  expect(tab()).toMatchObject({ object: lines });
+  expect(useGridViews.getState().getView("t1")).toEqual(linesView);
+  await altKey("ArrowRight");
+  expect(tab()).toMatchObject({ object: customers });
+  expect(useGridViews.getState().getView("t1")).toEqual(customersView);
+});
+
+test("a new foreign key step drops the steps ahead", async () => {
+  const products: ObjectRef = { schema: "public", name: "products" };
+  render(<Harness />);
+  await altKey("ArrowLeft");
+  act(() => {
+    openReferenced("w1", "t1", lines, products, [eq("id", "3")]);
+  });
+  expect(tab()).toMatchObject({ object: products });
+  await altKey("ArrowRight");
+  expect(tab()).toMatchObject({ object: products });
+  expect(useGridViews.getState().getTrail("t1")).toEqual([
+    { object: orders, view: ordersView },
+    { object: lines, view: linesView },
+  ]);
+});
+
+test("going forward is blocked while changes are pending", async () => {
+  render(<Harness />);
+  await altKey("ArrowLeft");
+  usePendingChanges.getState().toggleDelete("t1", lines, [["id", { t: "int", v: 7 }]]);
+  await altKey("ArrowRight");
+  expect(tab()).toMatchObject({ object: lines });
+  expect(usePendingChanges.getState().blocked.t1).toBe(true);
+});
+
+test("a renamed tab keeps its name along the foreign key trail", async () => {
+  act(() => {
+    useWorkspaces.getState().renameTab("w1", "t1", "Big spenders");
+  });
+  render(<Harness />);
+  await altKey("ArrowLeft");
+  expect(tab()).toMatchObject({ object: lines, title: "Big spenders" });
+  await altKey("ArrowRight");
+  expect(tab()).toMatchObject({ object: customers, title: "Big spenders" });
 });

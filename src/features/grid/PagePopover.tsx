@@ -54,13 +54,23 @@ function wholeNumber(text: string): number | null {
 interface Props {
   offset: number;
   limit: number;
+  /** The page size setting (Reset limit's). */
+  setting?: number;
   /** False when refused (changes pending): the popover stays. */
   onGo: (offset: number, limit: number) => boolean;
+  /**
+   * Only while the tab has a limit of its own: the page size setting again, from `offset`.
+   * False when refused (changes pending): the popover stays.
+   */
+  onReset?: (offset: number) => boolean;
   onClose: (refocus: boolean) => void;
 }
 
-/** Offset and limit of the page, with Go (Enter). Not modal. */
-export function PagePopover({ offset, limit, onGo, onClose }: Props) {
+/**
+ * Offset and limit of the page, with Go (Enter). A limit chosen here lasts for the tab:
+ * Reset limit goes back to the page size setting. Not modal.
+ */
+export function PagePopover({ offset, limit, setting, onGo, onReset, onClose }: Props) {
   const ref = useRef<HTMLFormElement>(null);
   const offsetRef = useRef<HTMLInputElement>(null);
   const [offsetText, setOffsetText] = useState(String(offset));
@@ -73,10 +83,16 @@ export function PagePopover({ offset, limit, onGo, onClose }: Props) {
     offsetRef.current?.select();
   }, []);
 
+  /** The typed offset, else null (its error shown). */
+  const typedOffset = () => {
+    const o = wholeNumber(offsetText);
+    if (o === null) setError({ field: "offset", text: p.offsetInvalid });
+    return o;
+  };
   const go = (e: FormEvent) => {
     e.preventDefault();
-    const o = wholeNumber(offsetText);
-    if (o === null) return setError({ field: "offset", text: p.offsetInvalid });
+    const o = typedOffset();
+    if (o === null) return;
     const l = wholeNumber(limitText);
     if (l === null || l < LIMIT_MIN || l > LIMIT_MAX) {
       return setError({ field: "limit", text: p.limitInvalid(LIMIT_MIN, LIMIT_MAX) });
@@ -132,9 +148,25 @@ export function PagePopover({ offset, limit, onGo, onClose }: Props) {
           {error.text}
         </p>
       )}
-      <button type="submit" className={`${popoverButton} self-end`}>
-        {p.go}
-      </button>
+      <div className="flex justify-end gap-2">
+        {onReset && setting !== undefined && (
+          <button
+            type="button"
+            className={popoverButton}
+            onClick={() => {
+              const o = typedOffset();
+              if (o === null) return;
+              setError(null);
+              if (onReset(o)) onClose(true);
+            }}
+          >
+            {p.resetLimit(setting)}
+          </button>
+        )}
+        <button type="submit" className={popoverButton}>
+          {p.go}
+        </button>
+      </div>
     </form>
   );
 }
