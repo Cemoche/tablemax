@@ -1606,6 +1606,8 @@ test("cell_menu_items: Quick Look, Set value, copies, quick filters and the row 
     strings.grid.menu.copyCells,
     strings.grid.menu.filterIsNull("note"),
     strings.grid.menu.filterEquals("note", "note 1"),
+    strings.grid.menu.sortAsc("note"),
+    strings.grid.menu.sortDesc("note"),
     strings.grid.menu.addRow,
     strings.grid.menu.duplicateRow,
     strings.grid.menu.deleteRow,
@@ -1613,12 +1615,40 @@ test("cell_menu_items: Quick Look, Set value, copies, quick filters and the row 
   expect(screen.getByText(strings.grid.menu.setValue)).toBeInTheDocument();
   expect(screen.getByText(strings.grid.menu.copyRowsAs)).toBeInTheDocument();
   expect(screen.getByText(strings.grid.menu.quickFilter)).toBeInTheDocument();
+  expect(screen.getByText(strings.grid.menu.sort)).toBeInTheDocument();
   // The row number's menu: no cell entries.
   await userEvent.keyboard("{Escape}");
   act(() => grid!.editing!.onContextMenu(1, null, 5, 5));
   expect(names()).not.toContain(strings.grid.menu.quickLook);
   expect(names()).not.toContain(strings.grid.menu.setNull);
+  expect(names()).not.toContain(strings.grid.menu.sortAsc("note"));
   expect(names()).toContain(strings.grid.menu.deleteRow);
+});
+
+test("keyboard_sort: the cell menu (its key opens it from the grid) sorts by the cell's column, then removes the sort", async () => {
+  vi.mocked(ipc.tablePage).mockResolvedValue(lines(2));
+  vi.mocked(ipc.tableCount).mockResolvedValue({ t: "exact", v: 2 });
+  render(<TableDataTab workspaceId="w1" tabId="t1" object={obj} dialect="postgres" />);
+  await waitFor(() => expect(grid?.editing?.model.cell(1, 3).editable).toBe(true));
+  act(() => grid!.editing!.onContextMenu(1, 3, 5, 5));
+  // Not sorted by this column: nothing to remove.
+  expect(screen.queryByRole("menuitem", { name: strings.grid.menu.sortNone })).toBeNull();
+  await userEvent.click(screen.getByRole("menuitem", { name: strings.grid.menu.sortDesc("note") }));
+  expect(useGridViews.getState().getView("t1").sort).toEqual(["note", "desc"]);
+  await waitFor(() =>
+    expect(ipc.tablePage).toHaveBeenLastCalledWith("w1", expect.objectContaining({ sort: ["note", "desc"] })),
+  );
+  await waitFor(() => expect(grid?.sort).toEqual(["note", "desc"]));
+  // From another column: that column's entries, no Remove sort.
+  act(() => grid!.editing!.onContextMenu(0, 2, 5, 5));
+  expect(screen.queryByRole("menuitem", { name: strings.grid.menu.sortNone })).toBeNull();
+  await userEvent.keyboard("{Escape}");
+  act(() => grid!.editing!.onContextMenu(0, 3, 5, 5));
+  await userEvent.click(screen.getByRole("menuitem", { name: strings.grid.menu.sortNone }));
+  expect(useGridViews.getState().getView("t1").sort).toBeNull();
+  act(() => grid!.editing!.onContextMenu(0, 3, 5, 5));
+  await userEvent.click(screen.getByRole("menuitem", { name: strings.grid.menu.sortAsc("note") }));
+  expect(useGridViews.getState().getView("t1").sort).toEqual(["note", "asc"]);
 });
 
 test("Set value and Delete act on every selected row, through the pending changes", async () => {

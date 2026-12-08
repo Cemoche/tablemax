@@ -323,6 +323,20 @@ function TableDataView({
     }
     return items;
   };
+  /** Sorts by the cell's column (the header's sort, which the keyboard cannot reach). */
+  const sortItems = (col: number): MenuItem[] => {
+    const name = e.model?.columns[col];
+    if (name === undefined) return [];
+    const m = strings.grid.menu;
+    return [
+      { heading: m.sort },
+      { label: m.sortAscText, ariaLabel: m.sortAsc(name), indent: true, onSelect: () => t.setSortTo(name, "asc") },
+      { label: m.sortDescText, ariaLabel: m.sortDesc(name), indent: true, onSelect: () => t.setSortTo(name, "desc") },
+      ...(t.sort?.[0] === name
+        ? [{ label: m.sortNone, indent: true, onSelect: () => t.setSortTo(name, null) }]
+        : []),
+    ];
+  };
   const quickLookItems = (row: number, col: number): MenuItem[] => [
     { label: strings.grid.menu.quickLook, shortcut: "Enter", onSelect: () => setQuickLook({ row, col }) },
   ];
@@ -372,6 +386,7 @@ function TableDataView({
               e.setValueItems,
               copy.menuItems(target.block, shownCols),
               quickFilterItems(target.row, target.col),
+              sortItems(target.col),
               e.rowItems,
             ],
       )

@@ -456,6 +456,13 @@ export const strings = {
       filterIsNull: (column: string) => `Quick filter ${column} IS NULL`,
       filterEqualsText: (value: string) => `= ${value}`,
       filterEquals: (column: string, value: string) => `Quick filter ${column} = ${value}`,
+      /** Heading of the sort entries: the keyboard's way to sort (the headers take no focus). */
+      sort: "Sort",
+      sortAscText: "Ascending",
+      sortAsc: (column: string) => `Sort by ${column} ascending`,
+      sortDescText: "Descending",
+      sortDesc: (column: string) => `Sort by ${column} descending`,
+      sortNone: "Remove sort",
       addRow: "Add row",
       duplicateRow: "Duplicate row",
       duplicateRows: (n: number) => `Duplicate ${n.toLocaleString("en-US")} rows`,
