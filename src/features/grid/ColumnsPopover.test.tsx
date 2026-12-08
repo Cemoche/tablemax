@@ -68,3 +68,18 @@ test("Alt+F (Columns) closes it from a focused checkbox (the key that opened it)
   expect(onClose).toHaveBeenCalledWith(true);
   expect(outer.mock.calls.some(([e]) => (e as KeyboardEvent).code === "KeyF")).toBe(false);
 });
+
+test("saved_layouts: Reset layout forgets the table's widths, order and hidden columns", async () => {
+  render(<ColumnsPopover columns={cols} layoutKey={KEY} onClose={onClose} />);
+  // Nothing kept yet: nothing to reset.
+  expect(screen.getByRole("button", { name: c.reset })).toBeDisabled();
+  useGridViews.getState().setLayout(KEY, { widths: { id: 120 }, order: ["status", "id"], hidden: ["notes"] });
+  await userEvent.click(await screen.findByRole("button", { name: c.reset }));
+  expect(useGridViews.getState().layouts).not.toHaveProperty(KEY);
+  expect(screen.getAllByRole("checkbox").map((b) => b.getAttribute("aria-label"))).toEqual(cols);
+  expect(box("notes")).toBeChecked();
+  expect(screen.getByRole("button", { name: c.reset })).toBeDisabled();
+  // Widths alone count as a layout too.
+  useGridViews.getState().setLayout(KEY, { widths: { id: 120 } });
+  expect(await screen.findByRole("button", { name: c.reset })).toBeEnabled();
+});

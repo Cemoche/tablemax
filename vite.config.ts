@@ -25,11 +25,29 @@ function fontLicense(): Plugin {
   };
 }
 
+/**
+ * Drops the `.woff` fallback of the fontsource stylesheets: the webviews TableMax runs in
+ * (WebKitGTK, WebView2, WKWebView) all read woff2, so the woff files only add ~75 kB (#157).
+ */
+function woff2Only(): Plugin {
+  return {
+    name: "tablemax-woff2-only",
+    enforce: "pre",
+    transform(code, id) {
+      if (!/[\\/]@fontsource[\\/].*\.css(\?|$)/.test(id)) return null;
+      return {
+        code: code.replace(/,\s*url\([^)]*\.woff\)\s*format\((['"])woff\1\)/g, ""),
+        map: null,
+      };
+    },
+  };
+}
+
 const host = process.env.TAURI_DEV_HOST;
 
 // https://vite.dev/config/
 export default defineConfig(() => ({
-  plugins: [react(), tailwindcss(), fontLicense()],
+  plugins: [react(), tailwindcss(), fontLicense(), woff2Only()],
 
   // Do not obscure Rust errors
   clearScreen: false,

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Tests for scripts/release-check-version.sh, the glibc check of scripts/release-smoke.sh,
-# scripts/release-files.sh and scripts/release-bump.sh.
-# Usage: bash scripts/test-release-scripts.sh   (needs jq, dpkg-deb, objdump; no network)
+# scripts/release-files.sh, scripts/release-bump.sh and scripts/release-tools.sh.
+# Usage: bash scripts/test-release-scripts.sh
+#   (needs jq, dpkg-deb, objdump, objcopy, readelf, curl; no network: file:// URLs only)
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -123,6 +124,17 @@ mk "$TMP/rel-hidden" "$TMP/rel-hidden/T.deb" "$TMP/rel-hidden/T.AppImage" "$TMP/
 expect "a hidden file is refused" 1 ".env" bash "$FILES" "$TMP/rel-hidden"
 expect "a missing directory is refused" 1 "no such directory" bash "$FILES" "$TMP/nope"
 
+# The font licence (OFL) must ship in the frontend build embedded in the app (#157).
+mkdir -p "$TMP/dist-ok/licenses" "$TMP/dist-none" "$TMP/dist-empty/licenses"
+echo "SIL OPEN FONT LICENSE" >"$TMP/dist-ok/licenses/JetBrainsMono-OFL.txt"
+: >"$TMP/dist-empty/licenses/JetBrainsMono-OFL.txt"
+expect "the packages pass when the frontend build holds the font licence" 0 "T_1_amd64.deb" \
+  bash "$FILES" "$TMP/rel-ok" "$TMP/dist-ok"
+expect "a missing font licence is refused" 1 "licenses/JetBrainsMono-OFL.txt" \
+  bash "$FILES" "$TMP/rel-ok" "$TMP/dist-none"
+expect "an empty font licence is refused" 1 "licenses/JetBrainsMono-OFL.txt" \
+  bash "$FILES" "$TMP/rel-ok" "$TMP/dist-empty"
+
 # --- version bump --------------------------------------------------------------------
 
 BUMP="$ROOT/scripts/release-bump.sh"
@@ -214,6 +226,161 @@ bump_fixture "$TMP/bump-drift" 0.1.0
 sed -i 's/^version = "0.1.0"$/version = "0.0.9"/' "$TMP/bump-drift/src-tauri/Cargo.toml"
 expect "files that disagree before the bump are refused" 1 "disagree" \
   env RELEASE_ROOT="$TMP/bump-drift" bash "$BUMP" 0.2.0
+
+# --- pinned AppImage tools -----------------------------------------------------------
+
+TOOLS="$ROOT/scripts/release-tools.sh"
+sha() { sha256sum "$1" | cut -d' ' -f1; }
+src="$TMP/tools-src"
+mkdir -p "$src"
+printf 'apprun\n' >"$src/AppRun"
+# linuxdeploy is an AppImage: its type 2 magic "AI\2" is at offset 8.
+printf '\177ELF\002\001\001\000AI\002linuxdeploy\n' >"$src/linuxdeploy.AppImage"
+# The runtime: a copy of `true` plus the section appimagetool fills in (.digest_md5).
+printf '0123456789abcdef' >"$TMP/digest"
+objcopy --add-section .digest_md5="$TMP/digest" "$(type -P true)" "$src/runtime"
+cat >"$TMP/pins" <<EOF
+# name the bundler looks for, SHA-256, URL
+AppRun-x86_64 $(sha "$src/AppRun") file://$src/AppRun
+
+linuxdeploy-0000000-x86_64.AppImage $(sha "$src/linuxdeploy.AppImage") file://$src/linuxdeploy.AppImage
+type2-runtime-x86_64 $(sha "$src/runtime") file://$src/runtime
+EOF
+tools() { env RELEASE_TOOLS_PINS="$TMP/pins" bash "$TOOLS" "$@"; }
+# What the bundler does to linuxdeploy on every AppImage build: it zeroes the magic. Dated a
+# minute ahead, like every file "the bundler" writes below, so that any filesystem sees it
+# as newer than the install.
+later="@$(($(date +%s) + 60))"
+patch_linuxdeploy() {
+  printf '\0\0\0' | dd of="$1/linuxdeploy-0000000-x86_64.AppImage" bs=1 seek=8 conv=notrunc 2>/dev/null
+  touch -d "$later" "$1/linuxdeploy-0000000-x86_64.AppImage"
+}
+
+expect "install downloads each pinned tool and checks its SHA-256" 0 \
+  "ok   type2-runtime-x86_64" tools install "$TMP/tools"
+if cmp -s "$src/AppRun" "$TMP/tools/AppRun-x86_64" \
+   && cmp -s "$src/linuxdeploy.AppImage" "$TMP/tools/linuxdeploy-0000000-x86_64.AppImage" \
+   && [[ -x "$TMP/tools/AppRun-x86_64" && -x "$TMP/tools/type2-runtime-x86_64" ]]; then
+  ok "install writes each tool, executable, under the name the bundler looks for"
+else
+  fail "install writes each tool, executable, under the name the bundler looks for"; ls -la "$TMP/tools"
+fi
+patch_linuxdeploy "$TMP/tools"
+expect "install runs again over an existing directory" 0 "ok   AppRun-x86_64" tools install "$TMP/tools"
+if cmp -s "$src/linuxdeploy.AppImage" "$TMP/tools/linuxdeploy-0000000-x86_64.AppImage"; then
+  ok "a new install replaces a tool changed since"
+else
+  fail "a new install replaces a tool changed since"
+fi
+expect "env points appimagetool at the pinned runtime" 0 \
+  "export LDAI_RUNTIME_FILE=$TMP/tools/type2-runtime-x86_64" tools env "$TMP/tools"
+expect "env refuses a directory without the pinned runtime" 1 "run install first" \
+  tools env "$TMP/no-tools"
+
+# The last pin is wrong: the tools before it, though fine, must not be installed either.
+sed "s/^type2-runtime-x86_64 [0-9a-f]*/type2-runtime-x86_64 $(printf '0%.0s' {1..64})/" "$TMP/pins" >"$TMP/pins-bad"
+expect "a SHA-256 mismatch fails and names the tool" 1 "type2-runtime-x86_64: SHA-256 mismatch" \
+  env RELEASE_TOOLS_PINS="$TMP/pins-bad" bash "$TOOLS" install "$TMP/tools-bad"
+if [[ -z "$(ls -A "$TMP/tools-bad" 2>/dev/null)" ]]; then ok "a SHA-256 mismatch installs nothing"; else
+  fail "a SHA-256 mismatch installs nothing"; ls -la "$TMP/tools-bad"
+fi
+sed "s#file://$src/runtime#file://$src/missing#" "$TMP/pins" >"$TMP/pins-404"
+expect "a failed download fails and names the tool" 1 "type2-runtime-x86_64: download failed" \
+  env RELEASE_TOOLS_PINS="$TMP/pins-404" bash "$TOOLS" install "$TMP/tools-404"
+sed "s#file://$src/runtime#http://127.0.0.1:9/runtime#" "$TMP/pins" >"$TMP/pins-http"
+expect "a plain http URL is refused by protocol, before any connection" 1 'Protocol "http"' \
+  env RELEASE_TOOLS_PINS="$TMP/pins-http" bash "$TOOLS" install "$TMP/tools-http"
+
+# An AppImage made by appimagetool: the runtime with its digest section filled in, then the
+# squashfs payload.
+appimage_from() { # $1 = runtime, $2 = output
+  local off
+  cp "$1" "$2"
+  off="$(grep -obUa 0123456789abcdef "$2" | head -1 | cut -d: -f1)"
+  printf 'fedcba9876543210' | dd of="$2" bs=1 seek="$off" conv=notrunc 2>/dev/null
+  printf 'hsqs payload\n' >>"$2"
+}
+appimage_from "$src/runtime" "$TMP/T.AppImage"
+
+# Right after an install, as if the bundler had taken its tools from another directory.
+expect "a build that never patched the pinned linuxdeploy fails the check" 1 \
+  "the bundler did not patch linuxdeploy-0000000-x86_64.AppImage" \
+  tools check "$TMP/T.AppImage" "$TMP/tools"
+
+# A build: linuxdeploy patched, the plugin scripts embedded in the CLI rewritten.
+patch_linuxdeploy "$TMP/tools"
+for f in linuxdeploy-plugin-gtk.sh linuxdeploy-plugin-gstreamer.sh; do
+  printf '#!/bin/sh\n' >"$TMP/tools/$f"; touch -d "$later" "$TMP/tools/$f"
+done
+expect "check passes when the build used the pinned tools and the AppImage holds the pinned runtime" 0 \
+  "T.AppImage starts with the pinned AppImage runtime" tools check "$TMP/T.AppImage" "$TMP/tools"
+expect "the patched linuxdeploy still matches its pin, the embedded scripts are not downloads" 0 \
+  "the bundler downloaded no tool" tools check "$TMP/T.AppImage" "$TMP/tools"
+
+printf 'other\n' >"$TMP/tools/linuxdeploy-1234567-x86_64.AppImage"
+touch -d "$later" "$TMP/tools/linuxdeploy-1234567-x86_64.AppImage"
+expect "a tool the bundler downloaded during the build fails the check and is named" 1 \
+  "linuxdeploy-1234567-x86_64.AppImage" tools check "$TMP/T.AppImage" "$TMP/tools"
+rm "$TMP/tools/linuxdeploy-1234567-x86_64.AppImage"
+
+cp "$TMP/tools/AppRun-x86_64" "$TMP/AppRun-kept"
+printf 'replaced\n' >"$TMP/tools/AppRun-x86_64"
+expect "a pinned tool replaced after install fails the check" 1 "AppRun-x86_64: SHA-256" \
+  tools check "$TMP/T.AppImage" "$TMP/tools"
+cp -a "$TMP/tools" "$TMP/tools-missing"
+rm "$TMP/tools-missing/AppRun-x86_64"
+expect "a pinned tool missing after the build fails the check" 1 "AppRun-x86_64: missing" \
+  tools check "$TMP/T.AppImage" "$TMP/tools-missing"
+cp "$TMP/AppRun-kept" "$TMP/tools/AppRun-x86_64"
+
+objcopy --add-section .digest_md5="$TMP/digest" "$(type -P false)" "$TMP/other-runtime"
+appimage_from "$TMP/other-runtime" "$TMP/other.AppImage"
+expect "an AppImage made with another runtime fails the check" 1 \
+  "other.AppImage does not start with the pinned AppImage runtime" \
+  tools check "$TMP/other.AppImage" "$TMP/tools"
+expect "check needs an install first" 1 "run install first" \
+  tools check "$TMP/T.AppImage" "$TMP/no-tools"
+expect "check needs an existing AppImage" 1 "no such file" \
+  tools check "$TMP/nope.AppImage" "$TMP/tools"
+
+# The build log: the Tauri CLI prints "Downloading <url>" for each tool it fetches.
+printf '    Bundling T_1_amd64.deb (x)\n    Bundling T_1_amd64.AppImage (x)\n    Finished 2 bundles at:\n' \
+  >"$TMP/build-clean.log"
+expect "a build log without downloads passes" 0 "the build downloaded nothing" \
+  bash "$TOOLS" check-log "$TMP/build-clean.log"
+{ cat "$TMP/build-clean.log"
+  printf '\033[1m\033[32m Downloading\033[0m https://github.com/x/y/releases/download/continuous/z.AppImage\n'
+} >"$TMP/build-dl.log"
+expect "a build log with a download (colours included) fails and shows it" 1 \
+  "https://github.com/x/y/releases/download/continuous/z.AppImage" \
+  bash "$TOOLS" check-log "$TMP/build-dl.log"
+expect "check-log needs an existing log" 1 "no such file" bash "$TOOLS" check-log "$TMP/nope.log"
+
+# The pins follow the Tauri CLI of pnpm-lock.yaml.
+expect "the pins were made for the Tauri CLI of pnpm-lock.yaml" 0 "@tauri-apps/cli" \
+  bash "$TOOLS" cli
+printf "packages:\n\n  '@tauri-apps/cli@9.9.9':\n    resolution: {}\n\nsnapshots:\n\n  '@tauri-apps/cli@9.9.9':\n    optionalDependencies: {}\n" \
+  >"$TMP/pnpm-lock-other.yaml"
+expect "another Tauri CLI in the lockfile fails and says which" 1 "pnpm-lock-other.yaml has @tauri-apps/cli 9.9.9" \
+  bash "$TOOLS" cli "$TMP/pnpm-lock-other.yaml"
+printf 'packages:\n' >"$TMP/pnpm-lock-none.yaml"
+expect "a lockfile without the Tauri CLI fails" 1 "no @tauri-apps/cli" \
+  bash "$TOOLS" cli "$TMP/pnpm-lock-none.yaml"
+
+# The real pin table: a SHA-256 and a release that does not move for every tool.
+list="$(bash "$TOOLS" list 2>&1)"; rc=$?
+bad=""
+release_url='^https://github\.com/[^/]+/[^/]+/releases/download/[^/]+/[^/]+$'
+while read -r name sum url extra; do
+  [[ -n "$name" && -z "$extra" && "$sum" =~ ^[0-9a-f]{64}$ && "$url" =~ $release_url \
+     && "$url" != */continuous/* ]] || bad+="${name:-<empty line>} "
+done <<<"$list"
+if [[ $rc -eq 0 && -n "$list" && -z "$bad" && "$list" == *"type2-runtime-x86_64 "* ]]; then
+  ok "every real pin has a SHA-256 and a fixed GitHub release (no continuous build)"
+else
+  fail "every real pin has a SHA-256 and a fixed GitHub release (exit $rc, bad lines: ${bad:-none}; list: $list)"
+fi
+expect "release-tools.sh without a subcommand prints usage" 2 "Usage:" bash "$TOOLS"
 
 echo
 if [[ $failures -eq 0 ]]; then echo "all release script tests passed"; else

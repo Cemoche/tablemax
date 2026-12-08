@@ -310,14 +310,16 @@ function WorkspaceTools({
           {...softDisabled(commitOff, () => {
             if (table) void usePendingChanges.getState().commit(table.id, workspace.id, table.object);
           })}
-          className={`${iconButton} relative`}
+          // With changes, the button widens for their count: a capsule beside the icon, inside
+          // the pill (#155), not a dot over its corner.
+          className={count > 0 ? `${iconButton} w-auto gap-1 pr-1.5 pl-2` : iconButton}
         >
           <ListChecks aria-hidden {...ICON} />
           {count > 0 && (
             <span
               data-testid="pending-count"
               aria-hidden="true"
-              className="absolute -top-0.5 -right-0.5 min-w-3.5 rounded-full bg-accent-strong px-0.75 text-center text-[10px] leading-3.5 font-semibold text-accent-contrast tabular-nums"
+              className="min-w-4.5 rounded-full bg-accent-strong px-1 text-center text-[11px] leading-4.5 font-semibold text-accent-contrast tabular-nums"
             >
               {count > 99 ? t.pendingCountMax : count}
             </span>

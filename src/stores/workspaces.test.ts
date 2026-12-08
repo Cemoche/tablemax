@@ -1091,3 +1091,16 @@ test("a workspace closed while reconnecting closes the backend one when it arriv
   expect(ipc.workspaceClose).toHaveBeenCalledWith(id);
   expect(useWorkspaces.getState().workspaces).toHaveLength(0);
 });
+
+test("openQueryTab asks for the focus of the new tab (#39)", async () => {
+  const id = await open();
+  useWorkspaces.getState().openQueryTab(id);
+  expect(useWorkspaces.getState().focusTabId).toBe(ws().activeTabId);
+});
+
+test("closing the new tab before its editor mounts clears the focus request (#39)", async () => {
+  const id = await open();
+  useWorkspaces.getState().openQueryTab(id);
+  useWorkspaces.getState().closeTab(id, ws().activeTabId as string);
+  expect(useWorkspaces.getState().focusTabId).toBeNull();
+});
