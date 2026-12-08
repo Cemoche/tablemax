@@ -828,6 +828,7 @@ test("before its first connect a document workspace has the document capabilitie
     throughput: false,
     structureEditing: false,
     boards: false,
+    diagrams: false,
     processes: false,
   });
 });
@@ -1060,6 +1061,16 @@ test("capability mirrors: throughput for PostgreSQL and MySQL, not SQLite or doc
   expect(keyValueCapabilities.throughput).toBe(true);
   // A restored workspace (no capabilities yet) follows its dialect.
   expect(capabilitiesOf({ dialect: "sqlite", capabilities: undefined }).throughput).toBe(false);
+});
+
+test("capability mirrors: no diagrams before the connection says so (experimental flag)", () => {
+  // Rust turns `diagrams` on only with TABLEMAX_EXPERIMENTAL=diagrams (`diagrams_on`).
+  expect(sqlCapabilities("postgres").diagrams).toBe(false);
+  expect(sqlCapabilities("sqlite").diagrams).toBe(false);
+  expect(documentCapabilities.diagrams).toBe(false);
+  expect(keyValueCapabilities.diagrams).toBe(false);
+  expect(capabilitiesOf({ dialect: "mySql", capabilities: undefined }).diagrams).toBe(false);
+  expect(capabilitiesOf({ dialect: "mySql", capabilities: { ...PG_CAPS, diagrams: true } }).diagrams).toBe(true);
 });
 
 test("sql_server_capabilities_and_dbo_default", async () => {
