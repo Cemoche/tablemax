@@ -1,5 +1,6 @@
 import { type KeyboardEvent, type RefObject, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { menuItems, moveMenuFocus } from "../../lib/menuFocus";
+import { guardFocusRestore } from "../workspace/focusActiveTab";
 
 export interface MenuEntry {
   label: string;
@@ -21,16 +22,17 @@ export type MenuCloseReason = "escape" | "item" | "tab" | "outside";
  * not fall to the body) or an item; after a press outside only if nothing took the focus
  * (the SQL editor and the grid focus themselves on mousedown, before the menu's document
  * listener runs; a plain field takes it after the event), checked once the press is over.
+ * Split view: never into the pane that is not the focused one (`guardFocusRestore`).
  */
 export function restoreFocusOnClose(reason: MenuCloseReason, restore: () => void): void {
   if (reason === "escape" || reason === "tab" || reason === "item") {
-    restore();
+    guardFocusRestore(restore);
     return;
   }
   if (reason !== "outside") return;
   setTimeout(() => {
     const active = document.activeElement;
-    if (!active || active === document.body) restore();
+    if (!active || active === document.body) guardFocusRestore(restore);
   }, 0);
 }
 

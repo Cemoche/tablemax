@@ -1,3 +1,4 @@
+import { type CSSProperties, useEffect } from "react";
 import { type KeymapActionId, alternateShortcuts, useAction, useEffectiveShortcut } from "../../lib/keymap";
 import { formatShortcut } from "../../lib/platform";
 import { useShortcut } from "../../lib/shortcuts";
@@ -5,13 +6,24 @@ import { strings } from "../../lib/strings";
 import { useConnections } from "../../stores/connections";
 import { usePendingChanges } from "../../stores/pendingChanges";
 import { useSettings } from "../../stores/settings";
-import { type Tab, type Workspace, capabilitiesOf, sqlDialect, useWorkspaces } from "../../stores/workspaces";
+import {
+  type PaneIndex,
+  type Tab,
+  type Workspace,
+  capabilitiesOf,
+  paneActiveTabId,
+  sqlDialect,
+  useWorkspaces,
+} from "../../stores/workspaces";
 import { QueryTab } from "../editor/QueryTab";
 import { TableDataTab } from "../grid/TableDataTab";
 import { Sidebar, useSidebarShortcuts } from "../sidebar/Sidebar";
-import { TabBar } from "./TabBar";
+import { focusActiveTab, inUnfocusedPane } from "./focusActiveTab";
+import { usePaneSlots } from "./paneSlots";
+import { PaneView } from "./PaneView";
+import { SplitSeparator } from "./SplitSeparator";
+import { paneDomId } from "./tabDom";
 import { TabSwitcher } from "./TabSwitcher";
-import { tabDomId, tabPanelDomId } from "./tabDom";
 import { useNavigationShortcuts } from "./navigation";
 
 /**
@@ -91,12 +103,24 @@ interface Props {
   connectError?: string | null;
 }
 
+/**
+ * The minimum size of a pane of a split workspace, beside the other (width) or stacked
+ * (height); never more than half the split box, so that on a narrow window (a wide sidebar
+ * at the 960 px minimum) both panes stay on screen, their contents clipped or scrolled
+ * inside them, rather than the second pane pushed out of view.
+ */
+const PANE_MIN_WIDTH = "min(280px, calc(50% - 1px))";
+const PANE_MIN_HEIGHT = "min(160px, calc(50% - 1px))";
+
 export function WorkspaceView({ workspace, connectError = null }: Props) {
   const openQueryTab = useWorkspaces((s) => s.openQueryTab);
   const closeTab = useWorkspaces((s) => s.closeTab);
   const sidebarVisible = useWorkspaces((s) => s.sidebarVisible);
   const dismissNotice = useWorkspaces((s) => s.dismissNotice);
-  const { id, activeTabId } = workspace;
+  const toggleSplit = useWorkspaces((s) => s.toggleSplit);
+  const focusOtherPane = useWorkspaces((s) => s.focusOtherPane);
+  const setSplitRatio = useWorkspaces((s) => s.setSplitRatio);
+  const { id, activeTabId, split } = workspace;
   const active = workspace.tabs.find((t) => t.id === activeTabId) ?? null;
   const newTabShortcut = useEffectiveShortcut("query.new");
   const { sqlEditor } = capabilitiesOf(workspace);
@@ -126,52 +150,90 @@ export function WorkspaceView({ workspace, connectError = null }: Props) {
     if (usePendingChanges.getState().editorOpen[active.id]) return;
     void usePendingChanges.getState().commit(active.id, id, active.object);
   });
+  // Split view: Mod+Shift+D splits (a new SQL tab on the right) or ends the split; F6 /
+  // Shift+F6 go to the other pane (two panes: both are "the other one") and into its content.
+  // Without a split F6 is left alone.
+  useAction("pane.split", () => toggleSplit(id));
+  const otherPane = () => {
+    focusOtherPane(id);
+    focusActiveTab();
+  };
+  useAction("pane.focusNext", otherPane, { enabled: !!split });
+  useAction("pane.focusPrevious", otherPane, { enabled: !!split });
+  // The store's focused pane and the DOM focus always agree (PaneView makes the focus in a
+  // pane focus it). When the store focuses the other pane itself (a tab shown there from the
+  // sidebar, the palette, back / forward), a focus left in the pane it leaves, or nowhere,
+  // follows into it: no key may act in one pane while the caret is in the other. A focus
+  // outside the panes (sidebar, toolbar, a dialog) stays where it is.
+  const focused = split ? split.focused : null;
+  useEffect(() => {
+    if (focused === null) return;
+    const el = document.activeElement;
+    if (!el || el === document.body || inUnfocusedPane(el)) focusActiveTab();
+  }, [focused]);
+  const { slots, dom } = usePaneSlots(workspace);
+
+  /** What a pane shows: its active tab's content, or what stands in for it (one Reconnect, in the first pane). */
+  const body = (pane: PaneIndex) => {
+    const tab = workspace.tabs.find((t) => t.id === paneActiveTabId(workspace, pane)) ?? null;
+    if (!connected) return pane === 0 ? <Disconnected workspace={workspace} error={connectError} /> : null;
+    if (tab) return <TabContent key={tab.id} workspace={workspace} tab={tab} />;
+    return (
+      <div className="p-5">
+        <p>{strings.workspace.noTabs}</p>
+        {sqlEditor && <p className="text-muted">{strings.workspace.noTabsHint(formatShortcut(newTabShortcut))}</p>}
+      </div>
+    );
+  };
+  const notice = workspace.notice && (
+    <div className="flex items-center gap-2 border-b border-border bg-surface px-3 py-1 text-sm">
+      <span role="status" className="min-w-0 flex-1 text-warning">
+        {workspace.notice}
+      </span>
+      <button
+        type="button"
+        onClick={() => dismissNotice(id)}
+        className="shrink-0 rounded-sm border border-border px-2 py-0.5 hover:bg-surface-2 outline-none focus-visible:focus-ring"
+      >
+        {strings.workspace.dismissNotice}
+      </button>
+    </div>
+  );
+  /** A pane's place (CSS order, see usePaneSlots) and share of the split box, never under its minimum size. */
+  const paneStyle = (pane: PaneIndex): CSSProperties | undefined => {
+    if (!split) return undefined;
+    const share = pane === 0 ? split.ratio : Math.round((1 - split.ratio) * 100) / 100;
+    const min = split.direction === "down" ? { minHeight: PANE_MIN_HEIGHT } : { minWidth: PANE_MIN_WIDTH };
+    return { order: pane * 2, flexGrow: share, flexBasis: 0, ...min };
+  };
+  // Each pane renders in a slot that keeps its tab mounted when the tab changes pane (one
+  // keyed list, so a slot never remounts for its place).
+  const panes = dom.map((slot) => {
+    const pane = slots.indexOf(slot) as PaneIndex;
+    return (
+      <PaneView key={slot} workspace={workspace} pane={pane} banner={pane === 0 ? notice : null} style={paneStyle(pane)}>
+        {body(pane)}
+      </PaneView>
+    );
+  });
+  const separator = split && (
+    <SplitSeparator
+      key="separator"
+      direction={split.direction}
+      ratio={split.ratio}
+      controls={paneDomId(id, 0)}
+      onRatio={(r) => setSplitRatio(id, r)}
+    />
+  );
 
   return (
     <div className="flex h-full min-h-0 flex-col">
       <div className="flex min-h-0 flex-1">
         {connected && sidebarVisible && <Sidebar workspace={workspace} />}
-        <div className="flex min-w-0 flex-1 flex-col">
-          <TabBar workspace={workspace} />
-          {workspace.notice && (
-            <div className="flex items-center gap-2 border-b border-border bg-surface px-3 py-1 text-sm">
-              <span role="status" className="min-w-0 flex-1 text-warning">
-                {workspace.notice}
-              </span>
-              <button
-                type="button"
-                onClick={() => dismissNotice(id)}
-                className="shrink-0 rounded-sm border border-border px-2 py-0.5 hover:bg-surface-2 outline-none focus-visible:focus-ring"
-              >
-                {strings.workspace.dismissNotice}
-              </button>
-            </div>
-          )}
-          <TabSwitcher workspace={workspace} />
-          {/* The active tab's panel, named by the tab (aria-labelledby wins over aria-label). */}
-          <div
-            data-tab-content=""
-            tabIndex={-1}
-            id={tabPanelDomId(id)}
-            role={active ? "tabpanel" : undefined}
-            aria-labelledby={active ? tabDomId(id, active.id) : undefined}
-            aria-label={strings.workspace.tabContentLabel}
-            className="min-h-0 flex-1 overflow-auto outline-none"
-          >
-            {!connected ? (
-              <Disconnected workspace={workspace} error={connectError} />
-            ) : active ? (
-              <TabContent key={active.id} workspace={workspace} tab={active} />
-            ) : (
-              <div className="p-5">
-                <p>{strings.workspace.noTabs}</p>
-                {sqlEditor && (
-                  <p className="text-muted">{strings.workspace.noTabsHint(formatShortcut(newTabShortcut))}</p>
-                )}
-              </div>
-            )}
-          </div>
+        <div className={`flex min-h-0 min-w-0 flex-1 ${split?.direction === "down" ? "flex-col" : "flex-row"}`}>
+          {[panes[0], separator, panes[1]].filter(Boolean)}
         </div>
+        <TabSwitcher workspace={workspace} />
       </div>
     </div>
   );

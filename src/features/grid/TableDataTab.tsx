@@ -12,6 +12,7 @@ import { useWorkspaces } from "../../stores/workspaces";
 import { ConfirmRunDialog } from "../safety/ConfirmRunDialog";
 import { IndexView } from "../structure/IndexView";
 import { StructureTab } from "../structure/StructureTab";
+import { usePaneFocused } from "../workspace/paneContext";
 import { type LiveEnvSource, useLiveEnv } from "../workspace/useLiveEnv";
 import { Breadcrumb } from "./Breadcrumb";
 import { cellContent } from "./cellContent";
@@ -196,6 +197,8 @@ function TableDataView({
   toggleRef: RefObject<HTMLDivElement | null>;
 }) {
   const active = view === "data";
+  // Split view: the window's one row details panel shows in the focused pane only.
+  const paneFocused = usePaneFocused();
   const pageSizeSetting = useSettings((s) => s.settings.pageSize);
   const t = usePagedTable(workspaceId, object, tabId, pageSizeSetting);
   // The toolbar's Reload (and Mod+R) reload this tab's page like its own Reload button.
@@ -529,7 +532,7 @@ function TableDataView({
               {e.editable && <PendingChangesPanel workspaceId={workspaceId} tabId={tabId} object={object} />}
             </div>
             {/* Shown as soon as the switch is on: empty while the page loads or failed to. */}
-            {detail.open && (
+            {detail.open && paneFocused && (
               <RowDetailPanel
                 workspaceId={workspaceId}
                 object={object}

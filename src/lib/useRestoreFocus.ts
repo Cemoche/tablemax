@@ -1,4 +1,5 @@
 import { useEffect, useRef } from "react";
+import { guardFocusRestore } from "../features/workspace/focusActiveTab";
 
 /**
  * Can the focus go back to `el`: an element still connected, not `<body>`, not natively
@@ -20,7 +21,8 @@ export function canRestoreTo(el: Element | null | undefined): el is HTMLElement 
  * (before its own autofocus moves it) and, when the dialog unmounts, focuses what `target`
  * picks from it (by default that opener, if `canRestoreTo` it). A dialog whose closing already
  * decides where the focus goes (the grid commit confirmation) runs its own effect after this
- * cleanup in the same commit, so its choice wins.
+ * cleanup in the same commit, so its choice wins. Split view: never into the pane that is not
+ * the focused one (`guardFocusRestore`: the focused pane's content takes it instead).
  */
 export function useRestoreFocus(
   target: (opener: Element | null) => HTMLElement | null = (o) => (canRestoreTo(o) ? o : null),
@@ -37,7 +39,7 @@ export function useRestoreFocus(
       // moved elsewhere is not ours to take.
       const now = document.activeElement;
       if (now && now !== document.body) return;
-      targetRef.current(el)?.focus();
+      guardFocusRestore(() => targetRef.current(el)?.focus());
     };
   }, []);
 }

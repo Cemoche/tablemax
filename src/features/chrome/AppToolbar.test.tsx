@@ -578,7 +578,7 @@ test("discard_preview_shortcuts: Ctrl+Shift+Backspace / Ctrl+Shift+P act like th
   opener.focus();
   await user.keyboard("{Control>}{Shift>}{Backspace}{/Shift}{/Control}");
   const ask = screen.getByRole("dialog", { name: strings.grid.discardTitle });
-  expect(ask).toHaveTextContent(strings.grid.discardConfirm(1));
+  expect(ask).toHaveTextContent(strings.grid.discardConfirm(1, "public.orders"));
   expect(discard).not.toHaveBeenCalled();
   await user.click(within(ask).getByRole("button", { name: strings.grid.discardCancel }));
   expect(screen.queryByRole("dialog")).toBeNull();
@@ -623,7 +623,7 @@ test("palette_discard_asks: Discard changes from the palette asks like its short
   };
   await pick();
   const ask = await screen.findByRole("dialog", { name: strings.grid.discardTitle });
-  expect(ask).toHaveTextContent(strings.grid.discardConfirm(1));
+  expect(ask).toHaveTextContent(strings.grid.discardConfirm(1, "public.orders"));
   expect(usePendingChanges.getState().count("t1")).toBe(1);
   // Escape keeps the changes; Enter (Discard has the focus) discards them.
   await user.keyboard("{Escape}");
