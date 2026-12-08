@@ -38,6 +38,29 @@ export function inUnfocusedPane(el: Element | null): boolean {
   return !!root && !!w?.split && Number(root.getAttribute(PANE_ATTR)) !== w.split.focused;
 }
 
+/** Nonzero while a closing dialog or menu gives the focus back (`guardFocusRestore`). */
+let restoring = 0;
+
+/** Is a closing dialog or menu giving the focus back now? Its focus does not switch panes (PaneView). */
+export function restoringFocus(): boolean {
+  return restoring > 0;
+}
+
+/**
+ * Runs `restore`, a closing dialog's or menu's give-back of the focus (`useRestoreFocus`,
+ * `restoreFocusOnClose`), under the split view's rule: a focus it puts in the pane that is not
+ * the focused one switches no pane and moves on to the focused pane's content.
+ */
+export function guardFocusRestore(restore: () => void): void {
+  restoring++;
+  try {
+    restore();
+  } finally {
+    restoring--;
+  }
+  if (inUnfocusedPane(document.activeElement)) focusActiveTab();
+}
+
 /**
  * Gives the focus back to `el` (the opener of a palette, dialog or menu that closed), unless
  * it is gone or in the pane that is no longer the focused one: then the focused pane's

@@ -1,7 +1,7 @@
 import { EditorView } from "@codemirror/view";
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { beforeEach, expect, onTestFinished, test, vi } from "vitest";
 import * as ipc from "../../lib/ipc";
 import { strings } from "../../lib/strings";
@@ -13,11 +13,13 @@ import { useQueryRuns } from "../../stores/queryRuns";
 import { DEFAULT_SETTINGS, useSettings } from "../../stores/settings";
 import { type Tab, type Workspace, useWorkspaces } from "../../stores/workspaces";
 import { tableInfo } from "../../test/tableInfo";
-import type { Catalog } from "../../lib/types";
+import type { Catalog, ConnectionConfig } from "../../lib/types";
+import { useModalFocus } from "../../lib/useModalFocus";
 import { useConnections } from "../../stores/connections";
 import { AppToolbar } from "../chrome/AppToolbar";
 import type { DataGridProps } from "../grid/DataGrid";
 import { CommandPalette } from "../palette/CommandPalette";
+import { restoreFocusOnClose } from "../sidebar/ContextMenu";
 import { restoreFocus } from "./focusActiveTab";
 import { tabPanelDomId } from "./tabDom";
 import { TabContent, WorkspaceView } from "./WorkspaceView";
@@ -519,6 +521,43 @@ test("focus given back by a closing dialog or menu never lands in the pane that 
   expect(there).toHaveFocus();
 });
 
+test("a closing dialog (useModalFocus) or menu (restoreFocusOnClose) never puts the focus in the pane that is not the focused one", async () => {
+  setup();
+  await gridsReady();
+  const opener = within(left()).getByRole("tab", { name: "users" });
+  act(() => opener.focus());
+  function Dialog() {
+    const ref = useRef<HTMLDivElement>(null);
+    useModalFocus(ref);
+    return (
+      <div ref={ref} role="dialog" aria-modal="true" aria-label="dialog">
+        <button type="button" autoFocus>
+          ok
+        </button>
+      </div>
+    );
+  }
+  const dialog = render(<Dialog />);
+  expect(screen.getByRole("button", { name: "ok" })).toHaveFocus();
+  // While it is open, the store focuses the other pane (an action of the dialog, say).
+  act(() => useWorkspaces.getState().focusPane("w1", 1));
+  dialog.unmount();
+  expect(current().split?.focused).toBe(1);
+  expect(panelOf(right())).toHaveFocus();
+  // A menu's give-back follows the same rule, at once (Escape) or after a press outside.
+  act(() => restoreFocusOnClose("escape", () => opener.focus()));
+  expect(current().split?.focused).toBe(1);
+  expect(panelOf(right())).toHaveFocus();
+  act(() => (document.activeElement as HTMLElement).blur());
+  act(() => restoreFocusOnClose("outside", () => opener.focus()));
+  await waitFor(() => expect(panelOf(right())).toHaveFocus());
+  expect(current().split?.focused).toBe(1);
+  // In the focused pane a menu gives the focus back as before.
+  const there = within(right()).getByRole("tab", { name: "orders" });
+  act(() => restoreFocusOnClose("escape", () => there.focus()));
+  expect(there).toHaveFocus();
+});
+
 test("the palette opening a table already open in the other pane leaves that pane focused, the focus in it", async () => {
   const user = userEvent.setup();
   vi.mocked(ipc.catalogGet).mockResolvedValue({
@@ -622,6 +661,7 @@ test("a SQL tab remounted elsewhere starts from the text its old editor flushed,
 // ---- Review of #407: nits. ----
 
 test("a disconnected split workspace shows one Reconnect, in the first pane", async () => {
+  useConnections.setState({ items: [{ id: "c1", name: "PG" } as ConnectionConfig] });
   setup(ws({ status: "disconnected" }));
   const reconnect = screen.getAllByRole("button", { name: strings.session.reconnect });
   expect(reconnect).toHaveLength(1);

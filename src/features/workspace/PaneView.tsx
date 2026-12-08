@@ -1,7 +1,7 @@
 import { type CSSProperties, type MouseEvent, type ReactNode, useMemo } from "react";
 import { strings } from "../../lib/strings";
 import { type PaneIndex, type Workspace, focusedPane, paneActiveTabId, useWorkspaces } from "../../stores/workspaces";
-import { focusPaneContent } from "./focusActiveTab";
+import { focusPaneContent, restoringFocus } from "./focusActiveTab";
 import { PaneContext } from "./paneContext";
 import { TabBar } from "./TabBar";
 import { paneDomId, tabDomId, tabPanelDomId } from "./tabDom";
@@ -28,7 +28,8 @@ const FOCUSABLE = 'button, input, select, textarea, a[href], [tabindex], [conten
  *
  * The store's focused pane and the DOM focus always agree: the focus arriving in a pane
  * (a click, Tab, a dialog of its tab) makes it the focused pane, and nothing else does from
- * here; a press that leaves the focus where it was (a middle click closing a tab) leaves the
+ * here (a closing dialog or menu giving it back excepted: `guardFocusRestore` sends that to
+ * the focused pane); a press that leaves the focus where it was (a middle click closing a tab) leaves the
  * focused pane too, so the keys keep going where the caret is. A primary press on a spot that
  * takes no focus (the tab bar's gaps) focuses the pane's content instead of leaving the focus
  * nowhere. The other way round (the store focusing a pane) is WorkspaceView's.
@@ -54,8 +55,11 @@ export function PaneView({ workspace, pane, children, banner, style }: Props) {
         data-pane={pane}
         role={split ? "group" : undefined}
         aria-label={split ? strings.workspace.paneNames[split.direction][pane] : undefined}
-        // The store ignores a pane that is already focused, or a workspace without a split.
-        onFocusCapture={() => focusPane(id, pane)}
+        // The store ignores a pane that is already focused, or a workspace without a split. A
+        // closing dialog or menu giving the focus back here switches nothing (guardFocusRestore).
+        onFocusCapture={() => {
+          if (!restoringFocus()) focusPane(id, pane);
+        }}
         onMouseDown={onMouseDown}
         style={style}
         className="flex min-w-0 flex-1 flex-col"
