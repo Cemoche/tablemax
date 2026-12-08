@@ -925,3 +925,8 @@ conflit avec un raccourci courant du bureau GNOME (Ctrl+Alt+flèches) est évit�
   respectées.
 - La vérification visuelle : captures avant / après de chaque écran dans la PR, en sombre et en
   clair, sur un bureau Linux.
+
+> Amendement 2026-12-08 (#17, étape 1, #268) : le bouton de séparation de §2.3 est actif. Il
+> sépare le workspace en deux volets (`Ctrl+Shift+D`, « Split Pane Right » / « Close Split
+> Pane » dans l'info-bulle), chacun avec sa barre d'onglets ; spec et décisions :
+> `2026-12-08-tablemax-windowing-design.md`, partie A.
