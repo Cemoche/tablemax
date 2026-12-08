@@ -55,6 +55,8 @@ export function usePagedTable(
   const [tick, setTick] = useState(0);
   const seq = useRef(0);
   const countSeq = useRef(0);
+  /** The last count shown, for a page that loads past the end. */
+  const lastCount = useRef<RowCount | null>(null);
 
   const sortCol = sort?.[0] ?? null;
   const sortDir = sort?.[1] ?? null;
@@ -80,6 +82,16 @@ export function usePagedTable(
       .then((r) => {
         if (mine !== seq.current) return;
         pending.pageSettled(tabId, epoch, true);
+        // A page past the end (its rows deleted, here or elsewhere) loads the last page with
+        // rows instead: the one an exact count gives, else one page back. Not while changes
+        // are pending (they belong to this page).
+        const v = useGridViews.getState().getView(tabId);
+        if (r.rows.length === 0 && v.page > 0 && usePendingChanges.getState().count(tabId) === 0) {
+          const c = lastCount.current;
+          const last = c?.t === "exact" ? Math.ceil((c.v - (v.startOffset ?? 0)) / pageSize) - 1 : v.page - 1;
+          useGridViews.getState().setView(tabId, { page: Math.max(0, Math.min(v.page - 1, last)) });
+          return;
+        }
         setResult(r);
         setError(null);
         setElapsedMs(Math.round(performance.now() - started));
@@ -125,6 +137,9 @@ export function usePagedTable(
   // An estimate (or a capped filtered count) may be off either way: only a full page
   // offers the next one.
   const hasNext = !rowCount || rowCount.t === "estimate" ? fullPage : offset + pageSize < rowCount.v;
+  useEffect(() => {
+    lastCount.current = rowCount;
+  }, [rowCount]);
 
   // Page, sort and filter changes are refused while changes are pending (they would apply to
   // rows the user no longer sees); guardPending flags the tab with the reason.
