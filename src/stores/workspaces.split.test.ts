@@ -665,6 +665,34 @@ test("normalize_split_drops_pane_values_other_than_1", () => {
   expect(normalizeSplit(plain)).toBe(plain);
 });
 
+test("restore_and_connect_pick_an_active_tab_when_none_is_valid", async () => {
+  // Behaviour change of Task 1: restoreWorkspaces and connectInPlace run normalizeSplit, so a
+  // workspace with tabs but no valid active tab gets its most recently used one (before the
+  // split view it stayed without an active tab).
+  const unsplit = (over: Partial<Workspace>) =>
+    restored({
+      split: undefined,
+      tabs: restored().tabs.map((t): Tab => {
+        const copy = { ...t };
+        delete copy.pane;
+        return copy;
+      }),
+      mru: ["t3", "t1", "t2"],
+      ...over,
+    });
+  s().restoreWorkspaces([unsplit({ activeTabId: null })], "restored:1");
+  expect(active()).toBe("t3");
+  useWorkspaces.setState({ workspaces: [], activeWorkspaceId: null });
+  s().restoreWorkspaces([unsplit({ activeTabId: "gone", mru: ["t2", "t3"] })], "restored:1");
+  expect(active()).toBe("t2");
+
+  // A disconnected workspace that did not come through restoreWorkspaces: its connect repairs it.
+  useWorkspaces.setState({ workspaces: [unsplit({ activeTabId: null })], activeWorkspaceId: "restored:1" });
+  await s().openWorkspace("c1");
+  expect(ws()).toMatchObject({ id: "w1", status: "connected", activeTabId: "t3" });
+  expect(ws().tabs.map((t) => t.id)).toEqual(["t1", "t2", "t3"]);
+});
+
 // ---- Random walk: the invariants of the plan (I1 to I4) after every action ----
 
 /** mulberry32: a small seeded generator, so a failure replays. */
