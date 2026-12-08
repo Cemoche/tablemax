@@ -1,6 +1,6 @@
 import { Eye } from "lucide-react";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
-import { parseConnectionUrl } from "../../lib/connectionUrl";
+import { importConnectionUrl } from "../../lib/connectionUrl";
 import { strings } from "../../lib/strings";
 import { tip } from "../../lib/tooltip";
 import { useModalFocus } from "../../lib/useModalFocus";
@@ -40,13 +40,8 @@ export function UrlImportDialog({ onResult, onCancel, mongodb = false, sqlserver
 
   const parsed = useMemo(() => {
     if (!text.trim()) return null;
-    if (!mongodb && /^\s*mongodb(\+srv)?:/i.test(text)) return { error: strings.url.mongoOff };
-    if (!sqlserver && /^\s*(sqlserver|mssql):/i.test(text)) return { error: strings.url.invalid };
-    try {
-      return { ok: parseConnectionUrl(text) };
-    } catch (e) {
-      return { error: e instanceof Error ? e.message : strings.url.invalid };
-    }
+    // The same answer as a URL pasted in the form's Host field (ConnectionForm).
+    return importConnectionUrl(text, { mongodb, sqlserver });
   }, [text, mongodb, sqlserver]);
   const ok = parsed && "ok" in parsed ? parsed.ok : null;
 

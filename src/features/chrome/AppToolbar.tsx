@@ -22,6 +22,7 @@ import { ConnectionPopover } from "./ConnectionPopover";
 import { SafeModeMenu } from "./SafeModeMenu";
 import { StatusPill } from "./StatusPill";
 import { ICON, TRAFFIC_LIGHTS_INSET, iconButton, pillGroup } from "./toolbarStyles";
+import { TransferCenter } from "../transfer/TransferCenter";
 import { WindowControls } from "./WindowControls";
 import { toggleMaximize, useTrackMaximized } from "./windowState";
 
@@ -123,6 +124,8 @@ export function AppToolbar({ workspace, connectError = null, onEditConnection }:
           <span className="flex-1 text-center font-semibold text-text-2">{strings.appName}</span>
         </>
       )}
+      {/* Per application: also on the connections screen, while a transfer exists. */}
+      <TransferCenter />
       {ownBar && <WindowControls />}
     </header>
   );

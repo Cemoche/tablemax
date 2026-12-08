@@ -46,6 +46,8 @@ export interface AppError {
 
 export type CellValue =
   | { t: "null" }
+  /** A document field that does not exist (MongoDB): blank, not NULL. */
+  | { t: "absent" }
   | { t: "bool"; v: boolean }
   | { t: "int"; v: number }
   | { t: "bigInt"; v: string }
@@ -105,6 +107,9 @@ export interface MongoSettings {
   /** Allowed advanced URI options, in the order they were given. */
   options: [string, string][];
 }
+
+/** How a whole MongoDB document is written out (driver/mongo/bson_value.rs DocFormat). */
+export type DocFormat = "relaxedJson" | "canonicalJson" | "shell";
 
 /** Redis-only connection settings (store.rs RedisSettings); no secret fields. */
 export interface RedisSettings {
@@ -218,6 +223,7 @@ export interface ResultSet {
 
 export interface StatementOutcome {
   result: ResultSet | null;
+  /** A command's row count: set when `result` is null, and also next to rows a command returned (a PostgreSQL rule's SELECT). */
   rowsAffected: number | null;
   elapsedMs: number;
 }

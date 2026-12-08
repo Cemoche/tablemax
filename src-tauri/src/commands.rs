@@ -296,6 +296,22 @@ pub async fn filters_preview_sql(
         .await
 }
 
+/// The query bar's filter with "the field at `path` equals `value`" added (`value` in
+/// Extended JSON): "Filter by this value" of a document collection. Nothing is run.
+/// Parsed off the async runtime: a value can be a large part of a document.
+#[tauri::command]
+pub async fn documents_filter_with(
+    filter: String,
+    path: Vec<String>,
+    value: String,
+) -> AppResult<String> {
+    tokio::task::spawn_blocking(move || {
+        crate::driver::mongo::input::filter_with(&filter, &path, &value)
+    })
+    .await
+    .map_err(|e| AppError::new(ErrorKind::Io, e.to_string()))?
+}
+
 /// Cached per workspace; `refresh` re-reads it from the database.
 #[tauri::command]
 pub async fn table_info(
@@ -518,20 +534,23 @@ pub fn window_set_zoom(window: tauri::WebviewWindow, scale: f64) -> AppResult<()
         .map_err(|e| AppError::new(ErrorKind::Io, e.to_string()))
 }
 
-/// The frontend flushed its session: really close the window (see `close_gate`). Does
-/// nothing when no close is pending (a stray call never lets later closes through unasked).
+/// The page of the calling window flushed its session: really close that window (see
+/// `close_gate`). Does nothing when no close of it is pending (a stray call never lets later
+/// closes through unasked). Like the two commands below it acts on the window Tauri resolved
+/// the call from, never on a label sent by a page: a window cannot confirm, hold or cancel
+/// the close of another one.
 #[tauri::command]
 pub fn window_close_confirmed(window: tauri::Window) {
     crate::close_gate::confirm_close(&window);
 }
 
-/// The frontend asks the user before the pending close (pending grid changes): the 2 s
-/// fallback no longer closes the window, which is brought back and focused (closed from the
-/// taskbar while minimized, the question would otherwise show where nobody sees it). False
-/// when no close is pending (or it already went through).
+/// The page of the calling window asks its user before the pending close (pending grid
+/// changes): the 2 s fallback no longer closes that window, which is brought back and focused
+/// (closed from the taskbar while minimized, the question would otherwise show where nobody
+/// sees it). False when no close of it is pending (or it already went through).
 #[tauri::command]
-pub fn window_close_hold(window: tauri::Window, gate: State<'_, crate::close_gate::CloseGate>) -> bool {
-    let held = gate.hold();
+pub fn window_close_hold(window: tauri::Window) -> bool {
+    let held = crate::close_gate::hold_close(&window);
     if held {
         // Best effort: the question shows either way.
         let _ = window.unminimize();
@@ -541,10 +560,11 @@ pub fn window_close_hold(window: tauri::Window, gate: State<'_, crate::close_gat
     held
 }
 
-/// The user kept the window open: the pending close is dropped, the next one asks again.
+/// The user kept the calling window open: its pending close is dropped, the next one asks
+/// again.
 #[tauri::command]
-pub fn window_close_cancelled(gate: State<'_, crate::close_gate::CloseGate>) {
-    gate.cancel();
+pub fn window_close_cancelled(window: tauri::Window) {
+    crate::close_gate::cancel_close(&window);
 }
 
 // ---- Frameless window (toolbar title bar) ----
@@ -841,6 +861,28 @@ mod tests {
         }
         for bad in ["north", "Up", "", "NORTH"] {
             assert!(serde_json::from_value::<ResizeDirection>(serde_json::json!(bad)).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn close_commands_act_on_the_calling_window_only() {
+        // The window a close command acts on is the one Tauri says called it
+        // (`tauri::Window`, resolved from the invoking webview), never a label sent by a
+        // page. So each of these commands takes that window and nothing a page can choose,
+        // and hands it to the gate, which keys on its label (`close_gate::CloseTarget`).
+        let source = include_str!("commands.rs");
+        for (name, call) in [
+            ("window_close_confirmed", "crate::close_gate::confirm_close(&window)"),
+            ("window_close_hold", "crate::close_gate::hold_close(&window)"),
+            ("window_close_cancelled", "crate::close_gate::cancel_close(&window)"),
+        ] {
+            let from = source
+                .find(&format!("pub fn {name}("))
+                .unwrap_or_else(|| panic!("{name} not found"));
+            let command = &source[from..from + source[from..].find("\n}\n").unwrap()];
+            let params = &command[command.find('(').unwrap() + 1..command.find(')').unwrap()];
+            assert_eq!(params.trim().trim_end_matches(','), "window: tauri::Window", "{name}");
+            assert!(command.contains(call), "{name} must call {call}:\n{command}");
         }
     }
 
