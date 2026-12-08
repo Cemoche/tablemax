@@ -14,6 +14,8 @@ interface Props {
   /** Typed SSH password or key passphrase. */
   secret: string;
   onSecretChange: (secret: string) => void;
+  /** The tunnel cannot be turned on (a MongoDB SRV record or replica set; the form says why). */
+  unavailable?: boolean;
 }
 
 const NEW_SSH: SshSettings = {
@@ -40,7 +42,7 @@ function withAuth(ssh: SshSettings, auth: SshAuth): SshSettings {
  * The "Over SSH" box of a network connection (not shown for SQLite): its checkbox opens
  * the tunnel's lines (host and port, user, authentication, key file, secret and its storage).
  */
-export function SshSection({ ssh, stored, onChange, secret, onSecretChange }: Props) {
+export function SshSection({ ssh, stored, onChange, secret, onSecretChange, unavailable = false }: Props) {
   const [aliases, setAliases] = useState<string[]>([]);
   const enabled = ssh !== null;
   useEffect(() => {
@@ -73,6 +75,7 @@ export function SshSection({ ssh, stored, onChange, secret, onSecretChange }: Pr
           type="checkbox"
           className="accent-accent-control outline-none focus-visible:focus-ring"
           checked={enabled}
+          disabled={!enabled && unavailable}
           onChange={(e) => {
             onSecretChange("");
             onChange(e.target.checked ? NEW_SSH : null);
