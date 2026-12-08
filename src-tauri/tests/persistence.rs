@@ -324,6 +324,32 @@ fn saved_query_names_are_confined() {
     assert_eq!(saved_queries::list(&base, "c1").unwrap().len(), 2);
 }
 
+/// The file name (`<name>.sql`) must fit the 255-byte name limit of ext4 / APFS: a
+/// name of 120 multi-byte characters is refused as Invalid, never an Io error.
+#[test]
+fn saved_query_names_fit_the_file_name_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("queries");
+    for name in [
+        "日".repeat(120),
+        "😀".repeat(120),
+        "日".repeat(84), // 252 bytes + ".sql" = 256
+        "😀".repeat(63), // 252 bytes
+    ] {
+        let err = saved_queries::write(&base, "c1", &name, "select 1")
+            .expect_err(&format!("{} bytes must be refused", name.len()));
+        assert_eq!(err.kind, ErrorKind::Invalid, "{} bytes", name.len());
+        assert_eq!(err.message, "invalid query name");
+    }
+    // The longest names that fit: 251 bytes + ".sql" = 255.
+    for name in ["日".repeat(83) + "ab", "😀".repeat(62) + "abc"] {
+        assert_eq!(name.len(), 251);
+        saved_queries::write(&base, "c1", &name, "select 1").unwrap();
+        assert_eq!(saved_queries::read(&base, "c1", &name).unwrap(), "select 1");
+    }
+    assert_eq!(saved_queries::list(&base, "c1").unwrap().len(), 2);
+}
+
 #[test]
 fn saved_query_write_is_atomic_and_round_trips() {
     let dir = tempfile::tempdir().unwrap();

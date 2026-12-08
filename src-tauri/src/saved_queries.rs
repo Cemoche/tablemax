@@ -15,6 +15,12 @@ use crate::store::create_private_dir_all;
 
 const EXT: &str = "sql";
 const MAX_NAME_CHARS: usize = 120;
+/// ext4, APFS and most other file systems cap a file name at 255 bytes: `<name>.sql`
+/// must fit, whatever the characters (120 CJK or emoji characters do not).
+const MAX_FILE_NAME_BYTES: usize = 255;
+/// Prefix of a connection's folder moved aside while the connection is deleted (never a
+/// connection id: those hold no `.`).
+const PARKED_PREFIX: &str = ".deleting-";
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -62,6 +68,7 @@ pub fn validate_name(name: &str) -> AppResult<()> {
     };
     if n == 0
         || n > MAX_NAME_CHARS
+        || name.len() + 1 + EXT.len() > MAX_FILE_NAME_BYTES
         || name.contains("..")
         || name.chars().any(bad_char)
         || name.ends_with(' ')
@@ -237,12 +244,50 @@ pub fn delete(base: &Path, connection_id: &str, name: &str) -> AppResult<()> {
     fs::remove_file(&path).map_err(io_err)
 }
 
-/// Removes a connection's whole folder (when the connection is deleted).
-pub fn remove_connection_dir(base: &Path, connection_id: &str) -> AppResult<()> {
-    let dir = conn_dir(base, connection_id)?;
-    match fs::remove_dir_all(&dir) {
+fn remove_dir_if_any(dir: &Path) -> AppResult<()> {
+    match fs::remove_dir_all(dir) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(io_err(e)),
+    }
+}
+
+/// A connection's folder moved aside while its connection is being deleted: put back
+/// ([`Parked::restore`]) when the delete fails, removed ([`Parked::remove`]) when it
+/// succeeds.
+#[derive(Debug)]
+pub struct Parked {
+    home: PathBuf,
+    aside: PathBuf,
+}
+
+/// Moves a connection's folder aside (one rename in the same folder, so the queries are
+/// never half gone), before its connection is deleted. `None` when it has no folder. A
+/// folder left aside by an earlier, interrupted delete of the same connection is taken
+/// over when the folder itself is gone, dropped otherwise.
+pub fn park_connection_dir(base: &Path, connection_id: &str) -> AppResult<Option<Parked>> {
+    let home = conn_dir(base, connection_id)?;
+    let aside = base.join(format!("{PARKED_PREFIX}{connection_id}"));
+    let parked = Parked {
+        home: home.clone(),
+        aside: aside.clone(),
+    };
+    if fs::symlink_metadata(&home).is_err() {
+        return Ok(fs::symlink_metadata(&aside).is_ok().then_some(parked));
+    }
+    remove_dir_if_any(&aside)?;
+    fs::rename(&home, &aside).map_err(io_err)?;
+    Ok(Some(parked))
+}
+
+impl Parked {
+    /// The connection is still there: its folder goes back in place.
+    pub fn restore(self) -> AppResult<()> {
+        fs::rename(&self.aside, &self.home).map_err(io_err)
+    }
+
+    /// The connection is gone: so are its queries.
+    pub fn remove(self) -> AppResult<()> {
+        remove_dir_if_any(&self.aside)
     }
 }

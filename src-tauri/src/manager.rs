@@ -719,13 +719,22 @@ impl SessionManager {
         let (st, sec, id) = (self.store.clone(), self.secrets.clone(), id.to_string());
         let queries = self.queries_dir.clone();
         blocking(move || {
-            // Saved queries may hold sensitive values like the history: remove them
-            // first and keep the connection when that fails, so the user can retry
-            // (a missing folder is fine).
-            if let Some(dir) = queries {
-                saved_queries::remove_connection_dir(&dir, &id)?;
+            // Saved queries may hold sensitive values like the history: they go with
+            // the connection. Their folder is moved aside first (a failure there keeps
+            // everything, so the user can retry), put back if deleting the connection
+            // fails (keyring, app.db), and removed once it is gone.
+            let parked = match &queries {
+                Some(dir) => saved_queries::park_connection_dir(dir, &id)?,
+                None => None,
+            };
+            if let Err(e) = store::delete_connection(&st, sec.as_ref(), &id) {
+                if let Some(p) = parked {
+                    // Best effort: the delete's own error is the one to report.
+                    let _ = p.restore();
+                }
+                return Err(e);
             }
-            store::delete_connection(&st, sec.as_ref(), &id)
+            parked.map_or(Ok(()), saved_queries::Parked::remove)
         })
         .await
     }
@@ -3728,6 +3737,36 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.kind, ErrorKind::Connection, "{}", err.message);
         assert_eq!(secrets.gets.load(Ordering::SeqCst), 1);
+    }
+
+    /// A delete that fails at the keyring keeps the connection AND its saved queries
+    /// (the user retries); one that succeeds leaves no folder behind.
+    #[tokio::test]
+    async fn failed_delete_keeps_the_saved_queries() {
+        let dir = tempfile::tempdir().unwrap();
+        let queries = dir.path().join("queries");
+        let mgr = manager(&dir, Arc::new(BrokenSecrets)).with_queries_dir(queries.clone());
+        let mut c = cfg(DriverKind::Postgres, PasswordMode::None);
+        c.id = "c1".into();
+        mgr.store.upsert(&c).unwrap();
+        mgr.saved_query_write("c1", "q", "select 1").await.unwrap();
+
+        let err = mgr.delete_connection("c1").await.unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Secret);
+        assert_eq!(mgr.list_connections().await.unwrap().len(), 1);
+        assert_eq!(mgr.saved_query_read("c1", "q").await.unwrap(), "select 1");
+        let names: Vec<String> = std::fs::read_dir(&queries)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["c1"], "nothing parked is left behind");
+
+        // The same delete with a working keyring removes the row and the folder.
+        let mgr =
+            manager(&dir, Arc::new(MemorySecretStore::new())).with_queries_dir(queries.clone());
+        mgr.delete_connection("c1").await.unwrap();
+        assert!(mgr.list_connections().await.unwrap().is_empty());
+        assert_eq!(std::fs::read_dir(&queries).unwrap().count(), 0);
     }
 
     #[tokio::test]
