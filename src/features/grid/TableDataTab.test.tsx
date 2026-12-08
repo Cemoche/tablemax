@@ -860,6 +860,36 @@ test("after a jump the single referenced row is selected: the open row details s
   expect(grid!.editing!.selectedRow).toBeNull();
 });
 
+test.each([
+  ["at once", false],
+  ["after the old page stayed on screen", true],
+])("a key referencing its own table selects the referenced row, page loaded %s (#44)", async (_, deferred) => {
+  setTab();
+  // order_lines.order_id references order_lines.id: the view stays mounted, the old page
+  // stays in it until the new one loads.
+  vi.mocked(ipc.tableInfo).mockResolvedValue(fkInfo({ refTable: "order_lines" }));
+  let release: () => void = () => {};
+  const target = linesWith([7], () => "the parent");
+  vi.mocked(ipc.tablePage).mockResolvedValueOnce(lines(2));
+  if (deferred) vi.mocked(ipc.tablePage).mockReturnValueOnce(new Promise((r) => (release = () => r(target))));
+  else vi.mocked(ipc.tablePage).mockResolvedValueOnce(target);
+  vi.mocked(ipc.tableCount).mockResolvedValue({ t: "exact", v: 1 });
+  render(<StoreTab />);
+  await waitFor(() => expect(grid?.editing?.linkAt(0, 1)).toBe(true));
+  act(() => grid!.editing!.onOpenLink(0, 1));
+  await waitFor(() => expect(ipc.tablePage).toHaveBeenCalledTimes(2));
+  expect(theTab()).toMatchObject({ object: obj });
+  if (deferred) {
+    // The old page is still shown: nothing is picked in it.
+    await act(async () => {});
+    expect(grid!.editing!.model.rows).toHaveLength(2);
+    expect(grid!.editing!.selectedRow).toBeNull();
+    await act(async () => release());
+  }
+  await waitFor(() => expect(grid?.editing?.model.rows).toHaveLength(1));
+  await waitFor(() => expect(grid?.editing?.selectedRow).toBe(0));
+});
+
 test("a jump to several rows selects none of them (#44)", async () => {
   setTab();
   vi.mocked(ipc.tableInfo).mockResolvedValue(fkInfo());

@@ -192,14 +192,13 @@ function TableDataView({
   useOnRequest(useChrome((s) => s.reloads[tabId] ?? 0), t.reload);
   const e = useTableEditing({ workspaceId, tabId, object, result: t.result, reload: t.reload });
   const links = useFkLinks({ workspaceId, tabId, object, dialect, info: e.info, data: t.result, model: e.model });
-  // A foreign key jump selects the referenced row once its page is in, when it is the only
-  // one (#44): an open row details panel shows it. A failed load drops the request.
+  // A foreign key jump selects the referenced row once the page it asked for is in, when
+  // it is the only one (#44): an open row details panel shows it.
   const onSelectRow = e.editing?.onSelect;
   useEffect(() => {
-    if (t.error) takeJumpSelection(tabId);
-    if (!onSelectRow || !t.result || !takeJumpSelection(tabId)) return;
+    if (!onSelectRow || !t.result || !takeJumpSelection(tabId, t.resultKey)) return;
     if (t.result.rows.length === 1) onSelectRow(0);
-  }, [onSelectRow, t.result, t.error, tabId]);
+  }, [onSelectRow, t.result, t.resultKey, tabId]);
   const copy = useSelectionCopy(e.model, dialect, object);
   const rows = t.result?.rows.length ?? 0;
   const from = t.offset + 1;
