@@ -1279,9 +1279,11 @@ impl SessionManager {
     }
 
     /// Reconnect (#123): drops every connection of the workspace and opens new ones with
-    /// the parameters it was opened with, under the same workspace id. Its SQL sessions are
-    /// closed, running batches cancelled first (a query tab opens a new session at its next
-    /// run); the browse query in flight is cancelled and the SSH tunnel closed. The browse
+    /// the parameters it was opened with, under the same workspace id. Its transfer jobs are
+    /// cancelled first (as on a close); then its SQL sessions are closed, running batches
+    /// cancelled first (a query tab opens a new session at its next run), and the browse
+    /// query in flight is cancelled, all at once within their bounds as in
+    /// [`Self::close_workspace`]; then the SSH tunnel is closed. The browse
     /// connection is then rebuilt as after a lost connection ([`Self::browse_any`]): a new
     /// tunnel (the host key confirmed at opening must still match), the held secrets or the
     /// keyring (only while the saved connection keeps the workspace's identity), the
@@ -1323,13 +1325,21 @@ impl SessionManager {
             workspace_id,
         };
         self.catalogs.invalidate(workspace_id);
+        // Their connections go through the tunnel closed below.
+        self.transfers.cancel_workspace(workspace_id).await;
+        // Concurrently, as in `close_workspace`: N stuck sessions cost one cancel bound and
+        // one close bound. The old browse connection is only cancelled here: `browse_any`
+        // closes it once the new one is in place.
+        let mut closing = JoinSet::new();
         for s in sessions {
-            let _ = shutdown_sql(&s).await;
+            closing.spawn(async move {
+                let _ = shutdown_sql(&s).await;
+            });
         }
-        // Bounded, as in `close_workspace`; `browse_any` closes the old connection once
-        // the new one is in place.
-        let _ = tokio::time::timeout(CANCEL_TIMEOUT, browse.base().canceller().cancel()).await;
-        drop(browse);
+        closing.spawn(async move {
+            let _ = tokio::time::timeout(CANCEL_TIMEOUT, browse.base().canceller().cancel()).await;
+        });
+        while closing.join_next().await.is_some() {}
         {
             // Left in its slot, dead: `browse_any` replaces it (`revive_tunnel`).
             let current = slot.lock().await;
@@ -1883,13 +1893,21 @@ impl SessionManager {
     /// close after this check cancels the job.
     pub async fn open_job_session(&self, workspace_id: &str) -> AppResult<Arc<dyn Session>> {
         let session = self.connect_sql(workspace_id, None).await?;
-        let open = self.state().workspaces.contains_key(workspace_id);
-        if open {
-            Ok(session)
-        } else {
+        let refused = match self.state().workspaces.get(workspace_id) {
             // Closed while we were connecting: the job must not get a live connection.
-            let _ = session.close().await;
-            Err(workspace_not_found(workspace_id))
+            None => Some(workspace_not_found(workspace_id)),
+            // It may have gone through the tunnel the reconnect is closing.
+            Some(ws) if ws.reconnecting => {
+                Some(AppError::new(ErrorKind::Invalid, RECONNECT_RUNNING))
+            }
+            Some(_) => None,
+        };
+        match refused {
+            None => Ok(session),
+            Some(e) => {
+                let _ = close_bounded(AnySession::Sql(session)).await;
+                Err(e)
+            }
         }
     }
 
@@ -2973,6 +2991,12 @@ mod tests {
             (ErrorKind::Invalid, RECONNECT_RUNNING)
         );
         assert!(fx.mgr.state().workspaces[&ws].sql_sessions.is_empty());
+        // Nor a transfer job's connection.
+        let e = fx.mgr.open_job_session(&ws).await.err().unwrap();
+        assert_eq!(
+            (e.kind, e.message.as_str()),
+            (ErrorKind::Invalid, RECONNECT_RUNNING)
+        );
 
         tokio::time::timeout(WAIT, reconnect)
             .await
@@ -3000,6 +3024,94 @@ mod tests {
             .await
             .unwrap();
         assert!(o.applied, "{o:?}");
+    }
+
+    /// A reconnect closes the workspace's SQL sessions all at once, as a close does: two
+    /// stuck ones cost one cancel bound and one close bound, not one each. (The stub's
+    /// rebuild is refused at once, a Redis connection without its driver, so the time
+    /// measured is the close phase.)
+    #[tokio::test(start_paused = true)]
+    async fn reconnect_closes_its_sessions_concurrently() {
+        let fx = fixture();
+        let stuck = || Arc::new(StubbornSession::new(HOUR, Duration::ZERO, Arc::default()));
+        insert_stub_workspace(&fx.mgr, "w-stub", stuck());
+        fx.mgr.state().workspaces.get_mut("w-stub").unwrap().config = redis_cfg();
+        let mut sids = Vec::new();
+        for _ in 0..2 {
+            let sid = fx
+                .mgr
+                .register_sql_session("w-stub", stuck())
+                .await
+                .unwrap();
+            let mut c = Collector::new();
+            let sink = c.sink();
+            let (mgr, s) = (fx.mgr.clone(), sid.clone());
+            tokio::spawn(async move { mgr.execute_batch(&s, sql(&["a"]), false, sink).await });
+            c.wait_for("started0").await;
+            sids.push(sid);
+        }
+        let start = Instant::now();
+        let e = fx.mgr.reconnect_workspace("w-stub").await.unwrap_err();
+        let took = start.elapsed();
+        assert!(took <= CANCEL_TIMEOUT + CLOSE_TIMEOUT + SLACK, "{took:?}");
+        assert_eq!(e.kind, ErrorKind::Invalid, "{}", e.message);
+        for sid in sids {
+            assert_eq!(
+                fx.mgr.cancel(&sid).await.unwrap_err().kind,
+                ErrorKind::NotFound
+            );
+        }
+    }
+
+    /// A key-value (Redis) workspace takes the same path: while its driver cannot connect
+    /// the reconnect is refused cleanly, the workspace left open as after a lost connection
+    /// (flag cleared, the next attempt gets the same answer) and closable.
+    #[tokio::test]
+    async fn a_redis_workspace_reconnect_is_refused_cleanly() {
+        let fx = fixture();
+        meta_workspace(&fx, "r1");
+        fx.mgr.state().workspaces.get_mut("r1").unwrap().config = redis_cfg();
+        let e = fx.mgr.reconnect_workspace("r1").await.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Invalid, "{}", e.message);
+        {
+            let st = fx.mgr.state();
+            assert!(!st.workspaces["r1"].reconnecting);
+            assert!(st.workspaces["r1"].browse_lost);
+        }
+        let again = fx.mgr.reconnect_workspace("r1").await.unwrap_err();
+        assert_eq!(again.message, e.message);
+        fx.mgr.close_workspace("r1").await.unwrap();
+    }
+
+    /// The workspace's transfer jobs go through the connections a reconnect closes: they
+    /// are cancelled first, as on a close; another workspace's job keeps running.
+    #[tokio::test]
+    async fn reconnect_workspace_cancels_its_transfers() {
+        use crate::transfer::jobs::JobKind;
+        let fx = fixture();
+        let ws = sqlite_ws(&fx).await;
+        let other = sqlite_ws(&fx).await;
+        let transfers = fx.mgr.transfers();
+        let mine = transfers.begin(&ws.workspace_id, JobKind::Import).unwrap();
+        let theirs = transfers
+            .begin(&other.workspace_id, JobKind::Export)
+            .unwrap();
+        let mine_job = Arc::clone(&mine);
+        // The job ends once it sees its cancel, as a running import would.
+        let runner = tokio::spawn(async move {
+            while !mine.is_cancelled() {
+                tokio::time::sleep(POLL).await;
+            }
+            drop(mine);
+        });
+        fx.mgr.reconnect_workspace(&ws.workspace_id).await.unwrap();
+        assert!(mine_job.is_cancelled());
+        assert!(mine_job.is_finished(), "the reconnect waited for the job");
+        assert!(
+            !theirs.is_cancelled(),
+            "another workspace's job keeps running"
+        );
+        runner.await.unwrap();
     }
 
     /// A failed reconnect clears its flag too: the next one is not refused as running.

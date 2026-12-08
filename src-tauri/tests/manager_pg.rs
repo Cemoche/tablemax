@@ -254,6 +254,53 @@ async fn reconnect_never_reads_the_keyring_after_the_connection_was_retargeted()
     mgr.close_workspace(&ws.workspace_id).await.unwrap();
 }
 
+/// The user's Reconnect (#123) goes through the same identity check: once the saved
+/// connection was moved to another server with its own password, or deleted, reconnecting
+/// the old workspace gets "password required" and never reads (so never sends to the old
+/// server) the new target's password.
+#[tokio::test]
+async fn reconnect_workspace_never_sends_the_new_password_to_the_old_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let (secrets, mgr) = counting_manager(&dir);
+    let (cfg, pw) = pg_cfg("127.0.0.1", PasswordMode::Keyring);
+    let saved = mgr.save_connection(cfg, pw.clone(), None).await.unwrap();
+    let ws = mgr
+        .open_workspace(&saved.id, None, None, None)
+        .await
+        .unwrap();
+    // Same identity: the stored password reconnects it.
+    let info = mgr.reconnect_workspace(&ws.workspace_id).await.unwrap();
+    assert_eq!(info.workspace_id, ws.workspace_id);
+
+    let moved = ConnectionConfig {
+        host: "localhost".into(),
+        ..saved.clone()
+    };
+    mgr.save_connection(moved, Some("new-target-secret".into()), None)
+        .await
+        .unwrap();
+    secrets.reset();
+    let e = mgr.reconnect_workspace(&ws.workspace_id).await.unwrap_err();
+    assert_eq!(
+        (e.kind, e.message.as_str()),
+        (ErrorKind::Auth, "password required")
+    );
+    assert_eq!(
+        secrets.gets(),
+        0,
+        "the keyring must not be read for the old target"
+    );
+
+    mgr.delete_connection(&saved.id).await.unwrap();
+    let e = mgr.reconnect_workspace(&ws.workspace_id).await.unwrap_err();
+    assert_eq!(
+        (e.kind, e.message.as_str()),
+        (ErrorKind::Auth, "password required")
+    );
+    assert_eq!(secrets.gets(), 0);
+    mgr.close_workspace(&ws.workspace_id).await.unwrap();
+}
+
 #[tokio::test]
 async fn reconnect_after_retarget_uses_the_held_password() {
     let dir = tempfile::tempdir().unwrap();
