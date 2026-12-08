@@ -12,7 +12,7 @@ import { useConnections } from "../../stores/connections";
 import { formatShortcut } from "../../lib/platform";
 import { usePendingChanges } from "../../stores/pendingChanges";
 import { DEFAULT_SETTINGS, useSettings } from "../../stores/settings";
-import { type Workspace, useWorkspaces } from "../../stores/workspaces";
+import { type Workspace, keyValueCapabilities, useWorkspaces } from "../../stores/workspaces";
 import { registerEditorCommands } from "../editor/editorCommands";
 import { CommandPalette } from "./CommandPalette";
 
@@ -274,6 +274,24 @@ test("Mod+K picks a schema where the database cannot be switched; nothing when d
   useWorkspaces.setState({ workspaces: [workspace({ status: "disconnected" })] });
   await user.keyboard(MOD_K);
   expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+});
+
+test("ctrl_k_lists_redis_databases: Mod+K on a key-value workspace picks one of db0…dbN", async () => {
+  const dbs = ["db0", "db1", "db2", "db15"];
+  useWorkspaces.setState({
+    workspaces: [
+      workspace({ dialect: null, kind: "redis", capabilities: keyValueCapabilities, database: "db0", schemas: dbs, currentSchema: "db0" }),
+    ],
+  });
+  const user = await open(MOD_K);
+  const dialog = await screen.findByRole("dialog");
+  expect(within(dialog).getByRole("combobox")).toHaveAttribute("placeholder", strings.palette.schemaPlaceholder);
+  const listed = within(dialog).getAllByRole("option").map((o) => o.firstElementChild?.textContent);
+  expect(listed).toEqual(dbs);
+  // Logical databases are not switched like PostgreSQL's: no database list is asked.
+  expect(ipc.databasesList).not.toHaveBeenCalled();
+  await user.click(within(dialog).getByText("db15"));
+  expect(useWorkspaces.getState().workspaces[0].currentSchema).toBe("db15");
 });
 
 test("the toolbar's Open Anything and database buttons open the palette", async () => {

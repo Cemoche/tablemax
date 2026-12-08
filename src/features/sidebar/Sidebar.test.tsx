@@ -4,8 +4,10 @@ import { beforeEach, expect, onTestFinished, test, vi } from "vitest";
 import * as ipc from "../../lib/ipc";
 import { strings } from "../../lib/strings";
 import { SIDEBAR_DEFAULT, SIDEBAR_MIN, SIDEBAR_WIDTH_KEY, loadSidebarWidth, useSidebar } from "../../stores/sidebar";
+import { useFlags } from "../../stores/flags";
+import { useKeyBrowser } from "../../stores/keyBrowser";
 import { useSavedQueries } from "../../stores/savedQueries";
-import { type Workspace, documentCapabilities, useWorkspaces } from "../../stores/workspaces";
+import { type Workspace, documentCapabilities, keyValueCapabilities, useWorkspaces } from "../../stores/workspaces";
 import { Sidebar, useSidebarShortcuts } from "./Sidebar";
 
 vi.mock("../../lib/ipc");
@@ -41,6 +43,8 @@ beforeEach(() => {
     focusSearch: false,
   });
   useSavedQueries.setState({ lists: {} });
+  useFlags.setState({ mongodb: false, redis: false });
+  useKeyBrowser.setState({ scans: {}, keyspaces: {} });
   useWorkspaces.setState({ workspaces: [ws("w1"), ws("w2")], activeWorkspaceId: "w1", sidebarVisible: true });
   vi.mocked(ipc.objectsList).mockResolvedValue([{ schema: "public", name: "orders", kind: "table" }]);
   vi.mocked(ipc.routinesList).mockResolvedValue([]);
@@ -235,4 +239,91 @@ test("a resize drag saves the width once, when it ends", async () => {
   fireEvent.pointerUp(window, { clientX: 380, pointerId: 1 });
   expect(widthWrites()).toBe(1);
   expect(localStorage.getItem(SIDEBAR_WIDTH_KEY)).toBe(String(SIDEBAR_DEFAULT + 80));
+});
+
+// ---- Redis plan, Task 8: the key sidebar of a key-value workspace ----
+
+const redisWorkspace = (over: Partial<Workspace> = {}) =>
+  ws("w1", {
+    dialect: null,
+    kind: "redis",
+    capabilities: keyValueCapabilities,
+    database: "db0",
+    schemas: ["db0", "db1"],
+    currentSchema: "db0",
+    ...over,
+  });
+
+test("key_value_items_and_no_queries_segment: Items shows the keys, Queries is gone, History stays", async () => {
+  useFlags.setState({ redis: true });
+  useWorkspaces.setState({ workspaces: [redisWorkspace()] });
+  vi.mocked(ipc.keyspaceList).mockResolvedValue([{ schema: "db0", keys: 2, expires: 0 }]);
+  vi.mocked(ipc.keysScan).mockResolvedValue({
+    keys: [
+      { key: "user:1", kind: "hash", ttlMs: null },
+      { key: "solo", kind: "string", ttlMs: null },
+    ],
+    cursor: "0",
+  });
+  render(<Harness id="w1" />);
+  expect(screen.getAllByRole("tab").map((t) => t.textContent)).toEqual([S.segments.items, S.segments.history]);
+  expect(await screen.findByRole("tree", { name: strings.keySidebar.treeLabel })).toBeInTheDocument();
+  expect(await screen.findByRole("treeitem", { name: "solo, string" })).toBeInTheDocument();
+  expect(screen.getByRole("tabpanel")).toContainElement(screen.getByRole("region", { name: strings.keySidebar.label }));
+  // Nothing of the object tree was asked.
+  expect(ipc.objectsList).not.toHaveBeenCalled();
+  expect(ipc.routinesList).not.toHaveBeenCalled();
+  expect(ipc.keysScan).toHaveBeenCalledWith("w1", "db0", { cursor: "0", search: "", kind: null });
+
+  // The tablist has two tabs: the arrows wrap over them, Home / End reach them.
+  segment(S.segments.items).focus();
+  await userEvent.keyboard("{ArrowRight}");
+  expect(segment(S.segments.history)).toHaveAttribute("aria-selected", "true");
+  expect(segment(S.segments.history)).toHaveFocus();
+  await userEvent.keyboard("{ArrowRight}");
+  expect(segment(S.segments.items)).toHaveAttribute("aria-selected", "true");
+  await userEvent.keyboard("{End}");
+  expect(segment(S.segments.history)).toHaveAttribute("aria-selected", "true");
+  // A Queries choice left from before (the same id on another connection) falls back on Items.
+  useSidebar.getState().setSegment("w1", "queries");
+  expect(await screen.findByRole("tree", { name: strings.keySidebar.treeLabel })).toBeInTheDocument();
+  expect(segment(S.segments.items)).toHaveAttribute("aria-selected", "true");
+  expect(ipc.savedQueriesList).not.toHaveBeenCalled();
+});
+
+test("the key sidebar needs the redis flag: without it a key-value workspace shows nothing of it", async () => {
+  useWorkspaces.setState({ workspaces: [redisWorkspace()] });
+  vi.mocked(ipc.objectsList).mockResolvedValue([]);
+  render(<Harness id="w1" />);
+  // What main shows today for a connection without objects: the three tabs, the object tree.
+  expect(screen.getAllByRole("tab").map((t) => t.textContent)).toEqual([
+    S.segments.items,
+    S.segments.queries,
+    S.segments.history,
+  ]);
+  expect(await screen.findByText(S.empty)).toBeInTheDocument();
+  expect(screen.getByRole("tree", { name: S.treeLabel })).toBeInTheDocument();
+  expect(screen.queryByRole("region", { name: strings.keySidebar.label })).toBeNull();
+  expect(screen.queryByRole("combobox", { name: strings.keySidebar.database })).toBeNull();
+  expect(ipc.keysScan).not.toHaveBeenCalled();
+  expect(ipc.keyspaceList).not.toHaveBeenCalled();
+});
+
+test("SQL and document workspaces keep their sidebar with the redis flag on", async () => {
+  useFlags.setState({ redis: true });
+  for (const workspace of [ws("w1"), ws("w1", { dialect: null, kind: "mongoDb", capabilities: documentCapabilities })]) {
+    useWorkspaces.setState({ workspaces: [workspace] });
+    const { unmount } = render(<Harness id="w1" />);
+    expect(screen.getAllByRole("tab").map((t) => t.textContent)).toEqual([
+      S.segments.items,
+      S.segments.queries,
+      S.segments.history,
+    ]);
+    expect(await screen.findByRole("treeitem", { name: /orders/ })).toBeInTheDocument();
+    expect(screen.getByRole("tree", { name: S.treeLabel })).toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: strings.keySidebar.label })).toBeNull();
+    unmount();
+  }
+  expect(ipc.keysScan).not.toHaveBeenCalled();
+  expect(ipc.keyspaceList).not.toHaveBeenCalled();
 });

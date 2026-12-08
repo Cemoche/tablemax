@@ -26,6 +26,7 @@ import { strings } from "./lib/strings";
 import type { AppFlags, ConnectionConfig } from "./lib/types";
 import { tabStops } from "./lib/useModalFocus";
 import { useConnections } from "./stores/connections";
+import { useFlags } from "./stores/flags";
 import { restoreSession, startSessionAutosave } from "./stores/session";
 import { useWorkspaces } from "./stores/workspaces";
 
@@ -63,7 +64,10 @@ function App() {
     void (async () => {
       try {
         const f = await ipc.appFlags();
-        if (live && f) setFlags(f);
+        if (live && f) {
+          setFlags(f);
+          useFlags.setState(f);
+        }
       } catch {
         // Left off: an experimental feature never shows by mistake.
       }
