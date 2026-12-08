@@ -1244,6 +1244,37 @@ export const strings = {
     dayLabel: (month: string, day: number) => `${month} ${day}`,
     monthLabel: (month: string, year: number) => `${month} ${year}`,
   },
+  widgets: {
+    /** A widget whose query has not answered yet. */
+    noData: "No data yet",
+    noRows: "No rows",
+    /** The statement ran but gave no result set (nothing a widget can show). */
+    noResultSet: "The query returned no result set.",
+    /** A value widget whose value column is not in the result. */
+    noValue: "No value to show",
+    /** A chart without a single number to draw. */
+    noNumbers: "No numeric values to draw",
+    /** A widget body that failed to draw (the board keeps running). */
+    renderFailed: "This widget could not be drawn.",
+    /** The backend kept only the first rows of the result. */
+    truncated: (rows: number) => `Showing the first ${rows.toLocaleString("en-US")} rows`,
+    missingColumns: (names: readonly string[]) =>
+      `${names.length === 1 ? "Column" : "Columns"} not found: ${names.join(", ")}`,
+    ignoredValues: (n: number) =>
+      `${n.toLocaleString("en-US")} ${n === 1 ? "value is not a number and was" : "values are not numbers and were"} left out`,
+    barsCapped: (shown: number, total: number) =>
+      `Showing the first ${shown.toLocaleString("en-US")} of ${total.toLocaleString("en-US")} categories`,
+    rowsWithoutX: (n: number) =>
+      `${n.toLocaleString("en-US")} ${n === 1 ? "row has" : "rows have"} no X value and ${n === 1 ? "was" : "were"} left out`,
+    /** The X column of a "Time of refresh" line chart, in its data table. */
+    refreshTime: "Time",
+    showData: "Show data",
+    showChart: "Show chart",
+    /** The data table of a chart (its caption and its scrolling region), after the widget title. */
+    chartData: (title: string) => (title ? `${title}: data` : "Chart data"),
+    /** The list of notes under a widget (rows cut, columns not found…). */
+    notes: "Notes",
+  },
   /** Errors the metrics board runner makes itself (features/boards/useBoardRunner). */
   boardRunner: {
     /** A query, or the opening of the session, that got no answer before the runner's deadline. */
