@@ -352,6 +352,10 @@ describe("readRawCondition: how a row is read", () => {
 });
 
 test("ILIKE in a Raw SQL row is PostgreSQL only: MySQL and SQLite get a hint to write LIKE", () => {
+  // Each engine's own words: _bin collations are MySQL's; SQLite folds ASCII letters.
+  expect(strings.filters.ilikePostgresOnly("mySql")).toMatch(/MySQL.*_bin/);
+  expect(strings.filters.ilikePostgresOnly("sqlite")).toMatch(/SQLite.*ASCII/);
+  expect(strings.filters.ilikePostgresOnly("sqlite")).not.toMatch(/collation/);
   const columns = ["id", "notes"];
   const ilike = [{ column: "notes", op: "ilike", values: ["a%"] }];
   expect(rawConditionFilters("notes ILIKE 'a%'", columns, "and", "postgres")).toEqual(ilike);
@@ -359,7 +363,7 @@ test("ILIKE in a Raw SQL row is PostgreSQL only: MySQL and SQLite get a hint to 
     for (const text of ["notes ILIKE 'a%'", "id = 1 AND notes ilike 'a%'"]) {
       expect(readRawCondition(text, columns, "and", dialect), `${dialect}: ${text}`).toEqual({
         kind: "error",
-        message: strings.filters.ilikePostgresOnly,
+        message: strings.filters.ilikePostgresOnly(dialect),
         label: strings.filters.rawRead.useLike,
       });
     }

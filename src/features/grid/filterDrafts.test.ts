@@ -102,7 +102,7 @@ test("a Raw SQL row with ILIKE is an error on MySQL and SQLite (write LIKE), fin
   for (const dialect of ["mySql", "sqlite"] as const) {
     const r = filtersFromDrafts([row], { columns, dialect });
     expect(r.filters).toEqual([]);
-    expect(r.errors[row.id]).toBe(strings.filters.ilikePostgresOnly);
+    expect(r.errors[row.id]).toBe(strings.filters.ilikePostgresOnly(dialect));
   }
 });
 

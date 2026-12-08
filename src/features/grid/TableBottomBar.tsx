@@ -204,7 +204,8 @@ export function TableBottomBar({ view, onView, tabsRef, panelIds, data }: Props)
         )}
       </div>
       {data ? (
-        <div className="flex min-w-0 items-center justify-center gap-1.5">
+        // The Stop sits outside the counter's box (absolute): the counter does not move.
+        <div className="relative flex min-w-0 items-center justify-center">
           <span
             data-testid="footer-range"
             aria-live="polite"
@@ -218,7 +219,7 @@ export function TableBottomBar({ view, onView, tabsRef, panelIds, data }: Props)
               type="button"
               aria-label={g.countStop}
               {...tip(g.countStopHint)}
-              className={`${control} w-7 px-0`}
+              className={`${control} absolute top-1/2 left-full ml-1.5 w-7 -translate-y-1/2 px-0`}
               onClick={data.stopCount}
               onFocus={() => (stopFocused.current = true)}
               onBlur={() => (stopFocused.current = false)}

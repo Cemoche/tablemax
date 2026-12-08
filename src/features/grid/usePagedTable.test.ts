@@ -57,7 +57,8 @@ test("sort cycles asc, desc, none and resets page", async () => {
     filters: [],
     combine: "and",
   });
-  expect(ipc.tableCount).toHaveBeenCalledWith("w1", obj, [], "and", expect.any(String));
+  // Unfiltered: the engine's estimate or a capped exact count, nothing to stop (no id).
+  expect(ipc.tableCount).toHaveBeenCalledWith("w1", obj, [], "and", undefined);
 });
 
 test("paging bounds and page count", async () => {
@@ -135,9 +136,12 @@ function countUntilCancelled() {
 /** The id the last count was started with. */
 const lastCountId = () => vi.mocked(ipc.tableCount).mock.lastCall?.[4];
 
-test("count_cancel: a count still running after a moment can be stopped; the page then gives an at-least count", async () => {
+const idPositive = [{ column: "id", op: "gt" as const, values: ["0"] }];
+
+test("count_cancel: a filtered count still running after a moment can be stopped; the page then gives an at-least count", async () => {
   vi.mocked(ipc.tablePage).mockResolvedValue(rs(300));
   countUntilCancelled();
+  useGridViews.getState().setView("t1", { filters: idPositive });
   const { result } = renderHook(() => usePagedTable("w1", obj, "t1", 300));
   expect(result.current.countState).toBe("counting");
   await waitFor(() => expect(result.current.loading).toBe(false));
@@ -162,10 +166,36 @@ test("count_cancel: a count still running after a moment can be stopped; the pag
   expect(lastCountId()).not.toBe(id);
 });
 
+test("count_cancel: a stopped count on a page that is not full is exact (that page is the last one)", async () => {
+  vi.mocked(ipc.tablePage).mockResolvedValue(rs(42));
+  countUntilCancelled();
+  useGridViews.getState().setView("t1", { filters: idPositive });
+  const { result } = renderHook(() => usePagedTable("w1", obj, "t1", 300));
+  await waitFor(() => expect(result.current.loading).toBe(false));
+  act(() => result.current.cancelCount());
+  await waitFor(() => expect(result.current.countState).toBe("cancelled"));
+  expect(result.current.rowCount).toEqual({ t: "exact", v: 42 });
+  expect(result.current.hasNext).toBe(false);
+});
+
+test("count_cancel: an unfiltered count has no id and never offers a Stop", async () => {
+  let resolve!: (c: { t: "exact"; v: number }) => void;
+  vi.mocked(ipc.tableCount).mockImplementation(() => new Promise((r) => (resolve = r)));
+  const { result, unmount } = renderHook(() => usePagedTable("w1", obj, "t1", 300));
+  await new Promise((r) => setTimeout(r, COUNT_STOP_DELAY_MS + 100));
+  expect(result.current.countState).toBe("counting");
+  expect(lastCountId()).toBeUndefined();
+  unmount();
+  expect(ipc.tableCountCancel).not.toHaveBeenCalled();
+  resolve({ t: "exact", v: 1 });
+});
+
 test("count_cancel: a count left running by a filter change or an unmount is stopped; a finished one is not", async () => {
   countUntilCancelled();
+  useGridViews.getState().setView("t1", { filters: idPositive });
   const { result, unmount } = renderHook(() => usePagedTable("w1", obj, "t1", 300));
   const first = lastCountId();
+  expect(first).toEqual(expect.any(String));
   act(() => {
     result.current.setFilters([{ column: "id", op: "eq", values: ["1"] }]);
   });
@@ -180,6 +210,7 @@ test("count_cancel: a count left running by a filter change or an unmount is sto
 
   vi.mocked(ipc.tableCountCancel).mockClear();
   vi.mocked(ipc.tableCount).mockResolvedValue({ t: "exact", v: 3 });
+  useGridViews.getState().setView("t2", { filters: idPositive });
   const done = renderHook(() => usePagedTable("w1", obj, "t2", 300));
   await waitFor(() => expect(done.result.current.countState).toBe("done"));
   done.unmount();
@@ -188,6 +219,7 @@ test("count_cancel: a count left running by a filter change or an unmount is sto
 
 test("count_cancel: a count that fails is not shown as cancelled", async () => {
   vi.mocked(ipc.tableCount).mockRejectedValue({ kind: "query", message: "boom" });
+  useGridViews.getState().setView("t1", { filters: idPositive });
   const { result } = renderHook(() => usePagedTable("w1", obj, "t1", 300));
   await waitFor(() => expect(result.current.countState).toBe("failed"));
   expect(result.current.rowCount).toBeNull();

@@ -168,8 +168,10 @@ test("count_cancel: a slow count offers Stop next to the counter; it calls back 
   const stop = screen.getByRole("button", { name: g.countStop });
   expect(stop).toHaveAttribute("data-tooltip", g.countStopHint);
   expect(stop).not.toHaveAttribute("title");
-  // Right after the counter, inside the centre.
+  // Right after the counter, outside its box: the counter stays where it was.
   expect(screen.getByTestId("footer-range").nextElementSibling).toBe(stop);
+  expect(stop.className).toMatch(/(^|\s)absolute(\s|$)/);
+  expect(stop.className).toMatch(/(^|\s)left-full(\s|$)/);
   await userEvent.click(stop);
   expect(stopCount).toHaveBeenCalledTimes(1);
   // The count ended: no button, and its focus moves on to Filters.

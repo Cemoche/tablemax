@@ -416,9 +416,9 @@ test("a Raw SQL row with ILIKE on MySQL says to write LIKE and is not applied", 
   const raw = screen.getByRole("textbox", { name: f.rawLabel(1) });
   await userEvent.type(raw, "notes ILIKE 'a%'");
   expect(within(rowGroup(1)).getByTestId("raw-reading")).toHaveTextContent(f.rawRead.useLike);
-  expect(raw).toHaveAccessibleDescription(`${f.ilikePostgresOnly} ${f.rawRead.applyNote}`);
+  expect(raw).toHaveAccessibleDescription(`${f.ilikePostgresOnly("mySql")} ${f.rawRead.applyNote}`);
   await userEvent.click(screen.getByRole("button", { name: f.applyRow(1) }));
-  expect(screen.getByRole("alert")).toHaveTextContent(f.ilikePostgresOnly);
+  expect(screen.getByRole("alert")).toHaveTextContent(f.ilikePostgresOnly("mySql"));
   expect(onApply).not.toHaveBeenCalled();
   // LIKE is applied.
   await userEvent.clear(raw);

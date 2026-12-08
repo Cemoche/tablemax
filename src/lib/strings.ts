@@ -725,7 +725,10 @@ export const strings = {
     rawOrNeedsSql:
       "Under OR, write this row as plain SQL with the database's own quoting (or one condition per row)",
     /** A Raw SQL row with ILIKE on MySQL / SQLite, which have no ILIKE. */
-    ilikePostgresOnly: "ILIKE is PostgreSQL only: write LIKE, which ignores case here (except under a binary collation)",
+    ilikePostgresOnly: (dialect: "mySql" | "sqlite") =>
+      dialect === "mySql"
+        ? "ILIKE is PostgreSQL only: write LIKE, which ignores case on MySQL (except under a _bin collation)"
+        : "ILIKE is PostgreSQL only: write LIKE, which ignores case on SQLite (ASCII letters)",
     /** How a Raw SQL row is read, shown next to it. */
     rawRead: {
       bound: "filter",

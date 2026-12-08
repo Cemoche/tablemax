@@ -123,8 +123,9 @@ test("footer shows range with ≈ for estimates and pages forward", async () => 
   expect(screen.getByRole("button", { name: "Previous page" })).not.toHaveAttribute("aria-disabled");
 });
 
-test("count_cancel: a slow count is stopped from the footer; the grid stays usable and shows an at-least count", async () => {
+test("count_cancel: a slow filtered count is stopped from the footer; the grid stays usable and shows an at-least count", async () => {
   vi.mocked(ipc.tablePage).mockResolvedValue(page(300));
+  useGridViews.getState().setView("t1", { filters: [{ column: "id", op: "gt", values: ["0"] }] });
   let fail!: (e: unknown) => void;
   vi.mocked(ipc.tableCount).mockImplementation(() => new Promise((_, r) => (fail = r)));
   vi.mocked(ipc.tableCountCancel).mockImplementation(async () => fail({ kind: "cancelled", message: "count cancelled" }));
