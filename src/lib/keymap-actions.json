@@ -61,5 +61,8 @@
   "grid.preview",
   "tab.reload",
   "workspace.reconnect",
-  "editor.complete"
+  "editor.complete",
+  "pane.split",
+  "pane.focusNext",
+  "pane.focusPrevious"
 ]

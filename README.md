@@ -317,6 +317,9 @@ differences are in the last column.
 | | `Ctrl+R` | Reload the sidebar and the table data | |
 | | `Ctrl+Shift+R` | Connect the disconnected connection shown | |
 | | `Ctrl+=` (`Ctrl+Shift+=`, `Ctrl+Num +`) / `Ctrl+-` (`Ctrl+Num −`) | Larger / smaller data and editor fonts | |
+| Workspace | `Ctrl+Shift+D` | Split the workspace into two panes, or close the split | |
+| | `F6` | Next pane | |
+| | `Shift+F6` | Previous pane | |
 | Table tabs | `Ctrl+S` | Commit the pending changes | |
 | | `Ctrl+Shift+Backspace` | Discard the pending changes (asks first) | |
 | | `Ctrl+Shift+P` | Preview the SQL of the pending changes | |

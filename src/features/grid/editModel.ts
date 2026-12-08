@@ -27,7 +27,7 @@ export type DisplayRow =
     };
 
 export interface EditCell {
-  /** The pending value, else the loaded one; "default" = DEFAULT (insert). */
+  /** The pending value, else the loaded one; "default" = DEFAULT (the column's default). */
   value: CellValue | "default";
   editable: boolean;
   /** Why the cell is not editable (null when editable or locked by a commit). */
@@ -181,7 +181,7 @@ export type MenuAction =
 /**
  * The context menu of a cell (`col` null: the row marker). Cell actions only on editable
  * cells (Set NULL on nullable columns, Set empty string on character columns, Set DEFAULT
- * in inserts), then the row actions.
+ * in inserts and on non-key columns with a default or taking NULL), then the row actions.
  */
 export function menuActions(model: GridModel, row: number, col: number | null): MenuAction[] {
   const { info } = model;
@@ -194,7 +194,12 @@ export function menuActions(model: GridModel, row: number, col: number | null): 
       const column = info.columns.find((x) => x.name === model.columns[col]);
       if (column?.nullable) out.push("setNull");
       if (column && acceptsEmptyString(column)) out.push("setEmpty");
-      if (r.kind === "insert") out.push("setDefault");
+      // An insert leaves the column out; a loaded row is updated to DEFAULT, offered where that
+      // writes something (the column has a default, or takes NULL: its default without one)
+      // and not on a key column (a fresh key, a serial's next value, would make it another row).
+      const name = model.columns[col];
+      const key = info.primaryKey.includes(name) || (info.rowKey ?? []).includes(name);
+      if (r.kind === "insert" || (!key && (column?.default != null || column?.nullable))) out.push("setDefault");
       if (c.edited) out.push("revertCell");
     }
   }
