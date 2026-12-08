@@ -55,16 +55,29 @@ const clampTo = (key: "dataFontSize" | "editorFontSize", n: number) =>
 // overwrites the optimistic state of a newer one; `pending` holds the changes not stored
 // yet, which the load puts back on top of what it read; `confirmed` is the last value the
 // backend stored (a store field, so tests can reset it), which a failed latest update
-// reverts to.
+// reverts to. After a failed load the settings shown are the defaults, not the user's:
+// `loadFailed` makes the next update read the file again before it saves anything.
 let latest = 0;
 let pending: { seq: number; patch: Partial<Settings> }[] = [];
 let queue: Promise<void> = Promise.resolve();
+let loadFailed = false;
 
 const enqueue = (run: () => Promise<void>): Promise<void> => {
   const done = queue.then(run);
-  queue = done;
+  // A job that throws fails its own caller, never the jobs after it.
+  queue = done.catch(() => {});
   return done;
 };
+
+/**
+ * Tests only: forgets the queue, the pending changes and a failed load, so a test that
+ * leaves a load hanging or failed does not change the next one.
+ */
+export function __resetSettingsQueueForTests(): void {
+  queue = Promise.resolve();
+  pending = [];
+  loadFailed = false;
+}
 
 /** `stored` with the changes not stored yet on top: what to show once it is read. */
 const withPending = (stored: Settings): Settings =>
@@ -79,12 +92,14 @@ export const useSettings = create<SettingsState>((set, get) => ({
     enqueue(async () => {
       try {
         const stored = cleaned(await ipc.settingsGet());
+        loadFailed = false;
         // Changes asked meanwhile stay on screen, on top of what was read; their updates send them next.
         const settings = withPending(stored);
         applyTheme(settings.theme);
         applyInterfaceScale(settings.interfaceScale);
         set({ settings, confirmed: stored, loaded: true, error: null });
       } catch (e) {
+        loadFailed = true;
         set({ loaded: true, error: toAppError(e).message });
       }
     }),
@@ -101,6 +116,15 @@ export const useSettings = create<SettingsState>((set, get) => ({
     set({ settings: next });
     return enqueue(async () => {
       try {
+        if (loadFailed) {
+          // The file was never read: read it now, or fail, rather than save over it what
+          // is shown (the defaults with this change).
+          const read = cleaned(await ipc.settingsGet());
+          loadFailed = false;
+          const shown = withPending(read);
+          show(shown);
+          set({ settings: shown, confirmed: read });
+        }
         // What is shown when this update's turn comes: the loaded settings with every change
         // asked so far, an older failed one included (sent again).
         const stored = cleaned(await ipc.settingsSet(get().settings));
@@ -124,8 +148,10 @@ export const useSettings = create<SettingsState>((set, get) => ({
     });
   },
   stepFontSizes: async (delta) => {
-    // Before the load, the sizes shown are the defaults: step from the saved ones.
+    // Before the load, or after a failed one, the sizes shown are the defaults: step from
+    // the saved ones.
     if (!get().loaded) await queue;
+    if (loadFailed) await get().load();
     const { dataFontSize, editorFontSize } = get().settings;
     const patch = {
       dataFontSize: clampTo("dataFontSize", dataFontSize + delta),

@@ -2,12 +2,13 @@ import { beforeEach, expect, test, vi } from "vitest";
 import * as ipc from "../lib/ipc";
 import type { Settings } from "../lib/types";
 import { THEME_KEY } from "../lib/theme";
-import { DEFAULT_SETTINGS, useSettings } from "./settings";
+import { DEFAULT_SETTINGS, __resetSettingsQueueForTests, useSettings } from "./settings";
 
 vi.mock("../lib/ipc");
 
 beforeEach(() => {
   vi.resetAllMocks();
+  __resetSettingsQueueForTests();
   delete document.documentElement.dataset.theme;
   localStorage.clear();
   useSettings.setState({ settings: DEFAULT_SETTINGS, confirmed: DEFAULT_SETTINGS, loaded: false, error: null });
@@ -246,4 +247,60 @@ test("a font step asked before the load steps from the saved sizes, not the defa
     editorFontSize: 21,
     dataFontSize: 17,
   });
+});
+
+test("after a failed load, an update reads the file again before it saves anything", async () => {
+  vi.mocked(ipc.settingsGet).mockRejectedValueOnce({ kind: "io", message: "busy" });
+  await useSettings.getState().load();
+  expect(useSettings.getState().settings).toEqual(DEFAULT_SETTINGS);
+  const saved: Settings = { ...DEFAULT_SETTINGS, theme: "dark", keymap: { "editor.run": "Mod+R" } };
+  vi.mocked(ipc.settingsGet).mockResolvedValueOnce(saved);
+  vi.mocked(ipc.settingsSet).mockImplementation(async (s) => s);
+  await useSettings.getState().update({ pageSize: 100 });
+  // Saved on the settings read now, never the defaults shown after the failed load.
+  expect(ipc.settingsSet).toHaveBeenCalledTimes(1);
+  expect(ipc.settingsSet).toHaveBeenCalledWith({ ...saved, pageSize: 100 });
+  expect(useSettings.getState().settings).toEqual({ ...saved, pageSize: 100 });
+  expect(useSettings.getState().error).toBeNull();
+  expect(document.documentElement.dataset.theme).toBe("dark");
+});
+
+test("after a failed load, an update whose read fails again saves nothing", async () => {
+  vi.mocked(ipc.settingsGet).mockRejectedValue({ kind: "io", message: "busy" });
+  await useSettings.getState().load();
+  vi.mocked(ipc.settingsSet).mockImplementation(async (s) => s);
+  await useSettings.getState().update({ pageSize: 100 });
+  expect(ipc.settingsSet).not.toHaveBeenCalled();
+  expect(useSettings.getState().error).toBe("busy");
+  expect(useSettings.getState().settings).toEqual(DEFAULT_SETTINGS);
+  // Once the file reads, updates save again.
+  vi.mocked(ipc.settingsGet).mockResolvedValue(DEFAULT_SETTINGS);
+  await useSettings.getState().update({ pageSize: 200 });
+  expect(ipc.settingsSet).toHaveBeenCalledWith({ ...DEFAULT_SETTINGS, pageSize: 200 });
+});
+
+test("after a failed load, a font step reads the saved sizes first", async () => {
+  vi.mocked(ipc.settingsGet).mockRejectedValueOnce({ kind: "io", message: "busy" });
+  await useSettings.getState().load();
+  vi.mocked(ipc.settingsGet).mockResolvedValue({ ...DEFAULT_SETTINGS, editorFontSize: 20, dataFontSize: 16 });
+  vi.mocked(ipc.settingsSet).mockImplementation(async (s) => s);
+  await useSettings.getState().stepFontSizes(1);
+  expect(ipc.settingsSet).toHaveBeenCalledWith({ ...DEFAULT_SETTINGS, editorFontSize: 21, dataFontSize: 17 });
+});
+
+test("a job that throws never blocks the ones after it", async () => {
+  vi.mocked(ipc.windowSetZoom).mockResolvedValue(undefined);
+  const a = deferred();
+  vi.mocked(ipc.settingsSet).mockReturnValueOnce(a.promise).mockImplementation(async (s) => s);
+  const pa = useSettings.getState().update({ interfaceScale: 1.2 });
+  await flush();
+  // The revert after this failure throws (the zoom call, here).
+  vi.mocked(ipc.windowSetZoom).mockImplementation(() => {
+    throw new Error("no window");
+  });
+  a.reject({ kind: "io", message: "disk full" });
+  await expect(pa).rejects.toThrow("no window");
+  vi.mocked(ipc.windowSetZoom).mockResolvedValue(undefined);
+  await useSettings.getState().update({ pageSize: 100 });
+  expect(ipc.settingsSet).toHaveBeenCalledTimes(2);
 });
