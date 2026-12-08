@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use tablemax_lib::driver::DriverKind;
 use tablemax_lib::driver::tls::SslConfig;
-use tablemax_lib::error::ErrorKind;
+use tablemax_lib::error::{AppError, ErrorKind};
 use tablemax_lib::history::{self, HISTORY_CAP, NewHistoryEntry};
 use tablemax_lib::manager::SessionManager;
 use tablemax_lib::saved_queries;
@@ -124,6 +124,69 @@ fn history_search_and_order() {
 }
 
 #[test]
+fn history_limit_zero_lists_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open_store(&dir);
+    history::record(&store, entry("c1", "select * from orders", 10)).unwrap();
+    history::record(&store, entry("c1", "select * from orders o", 20)).unwrap();
+    assert!(history::list(&store, "c1", None, 0).unwrap().is_empty());
+    assert!(
+        history::list(&store, "c1", Some("orders"), 0)
+            .unwrap()
+            .is_empty(),
+        "a search must not return one entry past a zero limit"
+    );
+}
+
+#[test]
+fn history_record_many_only_existing_skips_a_deleted_connection() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open_store(&dir);
+    let mut kept = ConnectionConfig {
+        id: "kept".into(),
+        name: "kept".into(),
+        color: "#888".into(),
+        env_tag: EnvTag::Local,
+        kind: DriverKind::Sqlite,
+        host: "localhost".into(),
+        port: 0,
+        user: String::new(),
+        database: None,
+        sqlite_path: Some("/tmp/kept.db".into()),
+        password_mode: PasswordMode::None,
+        group: None,
+        ssl: SslConfig::default(),
+        ssh: None,
+        safe_mode: None,
+        mongo: None,
+    };
+    store.upsert(&kept).unwrap();
+    kept.id = "gone".into();
+    store.upsert(&kept).unwrap();
+    store.delete("gone").unwrap();
+
+    // A batch that finishes after its connection was deleted: the deleted one's
+    // entries are skipped, the others are written, in the same call.
+    history::record_many(
+        &store,
+        vec![
+            entry("gone", "select 1", 10),
+            entry("kept", "select 2", 20),
+            entry("gone", "select 3", 30),
+        ],
+        true,
+    )
+    .unwrap();
+    assert!(history::list(&store, "gone", None, 10).unwrap().is_empty());
+    let kept = history::list(&store, "kept", None, 10).unwrap();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].sql, "select 2");
+    // Without the flag (single `record`), nothing is checked.
+    history::record_many(&store, vec![entry("gone", "select 4", 40)], false).unwrap();
+    assert_eq!(history::list(&store, "gone", None, 10).unwrap().len(), 1);
+}
+
+#[test]
 fn history_delete_removes_one_entry_of_its_connection() {
     let dir = tempfile::tempdir().unwrap();
     let store = open_store(&dir);
@@ -214,6 +277,18 @@ fn saved_query_names_are_confined() {
         "q*",
         "a\nb",
         &long,
+        // Windows device names: any extension, trailing spaces, digit 0 and the
+        // superscript digits, the console names.
+        "nul .x",
+        "con ",
+        "com0",
+        "LPT0",
+        "com¹",
+        "lpt²",
+        "COM³.txt",
+        "conin$",
+        "CONOUT$",
+        "conout$.sql",
     ];
     for name in hostile {
         let err = saved_queries::write(&base, "c1", name, "select 1")
@@ -259,6 +334,91 @@ fn saved_query_names_are_confined() {
         "{files:?}"
     );
     assert_eq!(saved_queries::list(&base, "c1").unwrap().len(), 2);
+}
+
+/// The file name (`<name>.sql`) must fit the 255-byte name limit of ext4 / APFS: a
+/// name of 120 multi-byte characters is refused as Invalid, never an Io error.
+#[test]
+fn saved_query_names_fit_the_file_name_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("queries");
+    for name in [
+        "日".repeat(120),
+        "😀".repeat(120),
+        "日".repeat(84), // 252 bytes + ".sql" = 256
+        "😀".repeat(63), // 252 bytes
+    ] {
+        let err = saved_queries::write(&base, "c1", &name, "select 1")
+            .expect_err(&format!("{} bytes must be refused", name.len()));
+        assert_eq!(err.kind, ErrorKind::Invalid, "{} bytes", name.len());
+        assert_eq!(err.message, "invalid query name");
+    }
+    // The longest names that fit: 251 bytes + ".sql" = 255.
+    for name in ["日".repeat(83) + "ab", "😀".repeat(62) + "abc"] {
+        assert_eq!(name.len(), 251);
+        saved_queries::write(&base, "c1", &name, "select 1").unwrap();
+        assert_eq!(saved_queries::read(&base, "c1", &name).unwrap(), "select 1");
+    }
+    assert_eq!(saved_queries::list(&base, "c1").unwrap().len(), 2);
+}
+
+/// A connection delete the app did not live to finish leaves the folder moved aside: the
+/// startup pass puts it back when the connection is still saved (nothing overwritten),
+/// and removes it when the connection is gone.
+#[test]
+fn parked_queries_are_recovered_at_startup() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("queries");
+    for id in ["kept", "gone", "busy"] {
+        saved_queries::write(&base, id, "q", &format!("select '{id}'")).unwrap();
+        // The crash: the folder was moved aside, nothing else happened.
+        drop(saved_queries::park_connection_dir(&base, id).unwrap());
+        assert!(saved_queries::list(&base, id).unwrap().is_empty());
+    }
+    // Meanwhile a query of the same name was saved again for "busy".
+    saved_queries::write(&base, "busy", "q", "select 'new'").unwrap();
+
+    let problems = saved_queries::recover_parked(&base, |id| Ok(id != "gone"));
+    assert!(problems.is_empty(), "{problems:?}");
+    assert_eq!(
+        saved_queries::read(&base, "kept", "q").unwrap(),
+        "select 'kept'"
+    );
+    let busy: Vec<String> = saved_queries::list(&base, "busy")
+        .unwrap()
+        .into_iter()
+        .map(|q| q.name)
+        .collect();
+    assert_eq!(busy, ["q", "q (recovered)"]);
+    assert_eq!(
+        saved_queries::read(&base, "busy", "q").unwrap(),
+        "select 'new'"
+    );
+    assert_eq!(
+        saved_queries::read(&base, "busy", "q (recovered)").unwrap(),
+        "select 'busy'"
+    );
+    let mut left: Vec<String> = std::fs::read_dir(&base)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    left.sort();
+    assert_eq!(
+        left,
+        ["busy", "kept"],
+        "the deleted connection's folder is gone"
+    );
+
+    // When the store cannot tell, the folder stays where it is, for the next start.
+    saved_queries::write(&base, "unsure", "q", "select 1").unwrap();
+    drop(saved_queries::park_connection_dir(&base, "unsure").unwrap());
+    let problems = saved_queries::recover_parked(&base, |_| {
+        Err(AppError::new(ErrorKind::Io, "store unavailable"))
+    });
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(base.join(".deleting-unsure").exists());
+    // No queries folder at all: nothing to do.
+    assert!(saved_queries::recover_parked(&dir.path().join("none"), |_| Ok(true)).is_empty());
 }
 
 #[test]
@@ -610,8 +770,7 @@ fn wire_shapes_are_camel_case() {
 }
 
 // Unix only: the folder is made undeletable with a read-only mode, which Windows does not
-// have. The Windows variant (a file of the folder held open) comes with plan
-// distribution-01, Task 2.
+// have. The Windows variant below holds a file of the folder open instead.
 #[cfg(unix)]
 #[tokio::test]
 async fn failed_queries_cleanup_keeps_the_connection() {
@@ -646,6 +805,45 @@ async fn failed_queries_cleanup_keeps_the_connection() {
         );
         fx.mgr.delete_connection(&a.id).await.unwrap();
     }
+    assert!(!queries.join(&a.id).exists());
+}
+
+// Windows variant of the test above: a saved query file held open without any sharing
+// (as another program can) cannot be deleted, so the folder cannot be removed.
+#[cfg(windows)]
+#[tokio::test]
+async fn failed_queries_cleanup_keeps_the_connection() {
+    let fx = fixture();
+    let a = fx
+        .mgr
+        .save_connection(sqlite_cfg(&fx), None, None)
+        .await
+        .unwrap();
+    fx.mgr
+        .saved_query_write(&a.id, "q", "select 1")
+        .await
+        .unwrap();
+    use std::os::windows::fs::OpenOptionsExt;
+    let queries = fx.dir.path().join("queries");
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(queries.join(&a.id).join("q.sql"))
+        .unwrap();
+    let res = fx.mgr.delete_connection(&a.id).await;
+    drop(held);
+    assert!(res.is_err());
+    assert_eq!(
+        fx.mgr
+            .list_connections()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|c| c.id)
+            .collect::<Vec<_>>(),
+        std::slice::from_ref(&a.id)
+    );
+    fx.mgr.delete_connection(&a.id).await.unwrap();
     assert!(!queries.join(&a.id).exists());
 }
 
@@ -702,6 +900,8 @@ fn app_db_uses_secure_delete() {
 }
 
 /// app.db, its folder and the saved queries are readable by their owner only.
+// Unix only: file modes. On Windows the files live in the user's profile, whose ACLs keep
+// them private; the app sets no ACL (spec distribution §5, decision 5).
 #[cfg(unix)]
 #[test]
 fn app_files_are_owner_only() {
