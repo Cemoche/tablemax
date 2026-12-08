@@ -12,6 +12,11 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   grid statements (`Statement`/`SqlParam`, filters, page and capped filtered count).
   `dml.rs`: row changes from the grid (`RowChange` → UPDATE/INSERT/DELETE, display-only
   preview, full cell value statements); `Session::apply` runs them in one transaction.
+  `processes.rs`: server processes (Process List) through the `Session` trait: `list`
+  (PostgreSQL `pg_stat_activity`, MySQL / MariaDB `SHOW FULL PROCESSLIST`, never the
+  listing session itself), `kill_sql` / `kill` (the id stays a `u64` up to the statement
+  text, one outcome per id, the own session refused). Other sessions' statement text is
+  cut like a cell, never logged, never in an error. Callers add the safe mode guard.
 - `ssh/` — tunnels with russh (`tunnel.rs`), `~/.ssh/config` aliases (`config.rs`),
   host key checks (`known_hosts.rs`).
 - `import/` — connection import from other tools' exports (`tableplus.rs`, `rncryptor.rs`);
