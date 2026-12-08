@@ -21,7 +21,7 @@ pub mod value;
 
 use std::sync::Arc;
 
-use tauri::{Emitter, Manager};
+use tauri::Manager;
 
 use crate::manager::SessionManager;
 use crate::secrets::KeyringSecretStore;
@@ -90,29 +90,13 @@ pub fn run() {
         // Closing the main window waits for the frontend to flush its session (see
         // `close_gate`); a 2 s fallback closes anyway.
         .on_window_event(|window, event| {
-            use close_gate::{CLOSE_FALLBACK, CloseDecision, CloseGate, FLUSH_EVENT};
             if window.label() != "main" {
                 return;
             }
-            let tauri::WindowEvent::CloseRequested { api, .. } = event else {
-                return;
-            };
-            let gate = window.state::<CloseGate>();
-            match gate.on_close_requested() {
-                CloseDecision::Allow => {}
-                CloseDecision::Defer { first } => {
-                    api.prevent_close();
-                    if first {
-                        let _ = window.emit(FLUSH_EVENT, ());
-                        let w = window.clone();
-                        tauri::async_runtime::spawn(async move {
-                            tokio::time::sleep(CLOSE_FALLBACK).await;
-                            if w.state::<CloseGate>().confirm() {
-                                let _ = w.close();
-                            }
-                        });
-                    }
-                }
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event
+                && close_gate::on_close_requested(window)
+            {
+                api.prevent_close();
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -171,6 +155,25 @@ pub fn run() {
             commands::window_start_resize,
             commands::window_close,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|app, event| {
+            // A programmatic exit (`AppHandle::exit`) flushes like a window close: it
+            // is held, the main window is closed once the frontend confirmed (or after
+            // the fallback), and the app then exits as its last window closed. Exits
+            // that are not requests are out of reach: the window already gone
+            // (`code: None`), a restart (cannot be prevented), and macOS Cmd+Q, which
+            // terminates without an `ExitRequested`.
+            if let tauri::RunEvent::ExitRequested {
+                api,
+                code: Some(code),
+                ..
+            } = &event
+                && *code != tauri::RESTART_EXIT_CODE
+                && let Some(main) = app.get_webview_window("main")
+                && close_gate::on_close_requested(&main.as_ref().window())
+            {
+                api.prevent_exit();
+            }
+        });
 }

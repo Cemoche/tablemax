@@ -482,10 +482,8 @@ pub fn window_set_zoom(window: tauri::WebviewWindow, scale: f64) -> AppResult<()
 
 /// The frontend flushed its session: really close the window (see `close_gate`).
 #[tauri::command]
-pub fn window_close_confirmed(window: tauri::Window, gate: State<'_, crate::close_gate::CloseGate>) {
-    if gate.confirm() {
-        let _ = window.close();
-    }
+pub fn window_close_confirmed(window: tauri::Window) {
+    crate::close_gate::confirm_close(&window);
 }
 
 // ---- Frameless window (toolbar title bar) ----
