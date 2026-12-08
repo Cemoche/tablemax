@@ -58,6 +58,7 @@ export const strings = {
     redisNoPrefer:
       "Redis has no opportunistic TLS (it would fall back to clear text): sslmode is disable, require, verify-ca or verify-full",
     redisInsecureIgnored: "#insecure was ignored: it only applies to rediss://",
+    redisInsecureOverruled: "#insecure was ignored: sslmode says how the certificate is checked",
     redisFragmentIgnored: "the part after # was ignored",
     unixRefused: "Unix sockets are not supported yet: give a host and a port",
     dialogTitle: "Import from URL",
@@ -258,6 +259,8 @@ export const strings = {
     /** Placeholders: what is used when the field is empty. */
     userPlaceholder: "default",
     databasePlaceholder: "0",
+    /** Fixed text: it never repeats the field (a URL typed there carries a password). */
+    hostInvalid: "The host is a name or an address alone, without user, password or path: a URL goes in Import from URL…",
     databaseInvalid: "The database is its index: a whole number from 0 (0, 1, 2…)",
     separator: "Key separator",
     separatorPlaceholder: "None",
@@ -266,6 +269,8 @@ export const strings = {
     separatorBackslash: "The key separator cannot contain a backslash",
     separatorTooLong: "The key separator is 8 characters at most",
     passwordToKeyring: "The password from the URL is in the Password field: storage set to the keyring.",
+    /** After a URL pasted in Host: what its parser warned about. */
+    urlWarnings: (warnings: string[]) => `Imported with warnings: ${warnings.join("; ")}`,
   },
   ssh: {
     enable: "Over SSH",

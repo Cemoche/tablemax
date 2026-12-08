@@ -13,6 +13,7 @@ import {
   parseMongoHosts,
   rebaseDraft,
   redisDatabaseError,
+  redisHostError,
   redisProblem,
   redisSeparatorError,
   sameDraft,
@@ -377,6 +378,42 @@ describe("Redis drafts (#297)", () => {
     expect(redisSeparatorError("\\")).toBe(strings.redisForm.separatorBackslash);
     expect(redisSeparatorError("a\\b")).toBe(strings.redisForm.separatorBackslash);
     expect(redisSeparatorError("123456789")).toBe(strings.redisForm.separatorTooLong);
+  });
+
+  test("a Redis host with @, / or a space is not a host: a URL typed there carries its password (review of #479)", () => {
+    for (const ok of ["localhost", "cache.example.com", "10.0.0.5", "::1", "[::1]", "2001:db8::7", ""]) {
+      expect(redisHostError(ok), ok).toBeNull();
+      expect(redisProblem(redis({ host: ok })), ok).toBeNull();
+    }
+    for (const bad of [
+      "redis://u:s3cretPW@cache.example.com",
+      "rediss://cache.example.com",
+      ":s3cretPW@h",
+      "u@h",
+      "h/2",
+      "h :6379",
+      " h",
+      "h\t",
+    ]) {
+      expect(redisHostError(bad), bad).toBe(strings.redisForm.hostInvalid);
+      expect(redisProblem(redis({ host: bad })), bad).toBe(strings.redisForm.hostInvalid);
+    }
+    // A fixed message: it repeats nothing of the field.
+    expect(strings.redisForm.hostInvalid).not.toMatch(/s3cretPW|cache\.example/);
+    // The other drivers are not held (their forms have no such check yet).
+    expect(redisProblem({ ...blankConnection(), host: "u:pw@h" })).toBeNull();
+  });
+
+  test("forBackend writes a Redis database index in its plain form: 007 is 7 (review of #479)", () => {
+    expect(forBackend(redis({ database: "007" }), null, null).database).toBe("7");
+    expect(forBackend(redis({ database: "00" }), null, null).database).toBe("0");
+    expect(forBackend(redis({ database: "0" }), null, null).database).toBe("0");
+    expect(forBackend(redis({ database: null }), null, null).database).toBeNull();
+    // Through SSH too, and nothing else changes.
+    const tunnelled = redis({ database: "012", ssh: ssh({ auth: "password" }) });
+    expect(forBackend(tunnelled, null, null)).toEqual({ ...tunnelled, database: "12" });
+    // Another driver's database is a name: left as written.
+    expect(forBackend({ ...blankConnection(), database: "007" }, null, null).database).toBe("007");
   });
 
   test("redisProblem: what holds Save, Test and Connect; nothing for another driver", () => {

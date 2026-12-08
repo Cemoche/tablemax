@@ -1790,6 +1790,128 @@ describe("Redis (experimental, #297)", () => {
     }
   });
 
+  test("a URL typed in Host is not a host: Save, Test, Connect and Copy URL are held, and the password is in no markup nor message (review of #479)", async () => {
+    const user = userEvent.setup();
+    const onConnect = vi.fn();
+    await withClipboard(async (writeText) => {
+      const { container } = render(<ConnectionForm connection={savedRedis} redis onConnect={onConnect} />);
+      const held = async (typed: string) => {
+        await user.clear(field("Host"));
+        // Typed, a character at a time: no paste to intercept.
+        await user.type(field("Host"), typed);
+        expect(field("Host").value, typed).toBe(typed);
+        const alert = screen.getByRole("alert");
+        expect(alert, typed).toHaveTextContent(strings.redisForm.hostInvalid);
+        expect(field("Host"), typed).toHaveAttribute("aria-invalid", "true");
+        expect(field("Host").getAttribute("aria-describedby"), typed).toBe(alert.id);
+        for (const name of ["Save", "Test", "Connect", "Copy URL"]) {
+          await user.click(screen.getByRole("button", { name }));
+          expect(screen.getByRole("status"), `${typed} ${name}`).toHaveTextContent(strings.redisForm.hostInvalid);
+          expect(screen.getByRole("status").textContent, `${typed} ${name}`).not.toContain("s3cretPW");
+        }
+        // The field holds what was typed in its DOM property only: nothing of it is in the markup.
+        expect(container.innerHTML, typed).not.toContain("s3cretPW");
+        expect(container.textContent, typed).not.toContain("s3cretPW");
+      };
+      await held("redis://u:s3cretPW@cache.example.com");
+      await held(":s3cretPW@h");
+      await held("h/s3cretPW");
+      await held("h s3cretPW");
+      expect(ipc.connectionSave).not.toHaveBeenCalled();
+      expect(ipc.connectionTest).not.toHaveBeenCalled();
+      expect(onConnect).not.toHaveBeenCalled();
+      expect(writeText).not.toHaveBeenCalled();
+      // A host again: the message goes and Save works.
+      vi.mocked(ipc.connectionSave).mockImplementation(async (c) => c);
+      await user.clear(field("Host"));
+      await user.type(field("Host"), "cache-2.example.com");
+      expect(screen.queryByRole("alert")).toBeNull();
+      expect(field("Host")).not.toHaveAttribute("aria-invalid");
+      await user.click(screen.getByRole("button", { name: "Save" }));
+      await waitFor(() => expect(ipc.connectionSave).toHaveBeenCalledTimes(1));
+      expect(lastSaved()[0].host).toBe("cache-2.example.com");
+    });
+  });
+
+  test("the Host field never mirrors its text into the markup, for any driver; a programmatic change still shows", async () => {
+    const { container } = render(<ConnectionForm connection={saved} redis onConnect={vi.fn()} />);
+    expect(field("Host")).toHaveValue("localhost");
+    expect(field("Host")).not.toHaveAttribute("value");
+    fireEvent.change(field("Host"), { target: { value: "typed.example.com" } });
+    expect(field("Host")).toHaveValue("typed.example.com");
+    expect(field("Host")).not.toHaveAttribute("value");
+    expect(container.innerHTML).not.toContain("typed.example.com");
+    // The draft has it: it follows into what the form computes from the host.
+    expect(sslMode()).toBe("verifyFull");
+    await importUrl("postgresql://me@imported.example.com/app");
+    expect(field("Host")).toHaveValue("imported.example.com");
+    expect(field("Host")).not.toHaveAttribute("value");
+  });
+
+  test("with the flag on, a Redis URL pasted or dropped in Host is an import on any draft, before the driver is chosen (review of #479)", () => {
+    const { container } = render(<ConnectionForm connection={null} redis onConnect={vi.fn()} />);
+    expect(screen.getByLabelText("Driver")).toHaveValue("postgres");
+    expect(paste(field("Host"), `redis://:${SECRET}@cache.example.com:6380/3`)).toBe(false);
+    expect(screen.getByLabelText("Driver")).toHaveValue("redis");
+    expect(field("Host")).toHaveValue("cache.example.com");
+    expect(field("Port")).toHaveValue(6380);
+    expect(field("Database")).toHaveValue("3");
+    expect(storage()).toBe("keyring");
+    expect(field("Password").value).toBe(SECRET);
+    expect(container.innerHTML).not.toContain(SECRET);
+    for (const el of container.querySelectorAll("input:not([data-secret]), select")) {
+      expect((el as HTMLInputElement).value).not.toContain(SECRET);
+    }
+    // From MySQL, dropped.
+    cleanup();
+    render(<ConnectionForm connection={null} redis onConnect={vi.fn()} />);
+    fireEvent.change(screen.getByLabelText("Driver"), { target: { value: "mySql" } });
+    const dropped = fireEvent.drop(field("Host"), {
+      dataTransfer: { getData: (type: string) => (type === "text" ? `rediss://alice:${SECRET}@h.example` : "") },
+    });
+    expect(dropped).toBe(false);
+    expect(screen.getByLabelText("Driver")).toHaveValue("redis");
+    expect(field("Host")).toHaveValue("h.example");
+    expect(field("User")).toHaveValue("alice");
+    expect(field("Password").value).toBe(SECRET);
+    expect(document.body.innerHTML).not.toContain(SECRET);
+  });
+
+  test("the warnings of a URL pasted in Host are shown, as the import dialog shows them (review of #479)", () => {
+    redisForm();
+    expect(paste(field("Host"), "redis://localhost:6380/1?timeout=5&password=s3cretPW#frag")).toBe(false);
+    expect(field("Port")).toHaveValue(6380);
+    const status = screen.getByRole("status");
+    expect(status).toHaveTextContent(strings.url.unknownParam("timeout"));
+    expect(status).toHaveTextContent(strings.url.unknownParam("password"));
+    expect(status).toHaveTextContent(strings.url.redisFragmentIgnored);
+    expect(status.textContent).not.toContain("s3cretPW");
+    // With a password: both are said.
+    expect(paste(field("Host"), `rediss://:${SECRET}@h.example?foo=1`)).toBe(false);
+    expect(screen.getByRole("status")).toHaveTextContent(strings.redisForm.passwordToKeyring);
+    expect(screen.getByRole("status")).toHaveTextContent(strings.url.unknownParam("foo"));
+    // What the SSL mode line says itself is not said twice.
+    expect(paste(field("Host"), "redis://cache.example.com")).toBe(false);
+    expect(screen.queryByRole("status")).toBeNull();
+    expect(screen.getByRole("note")).toHaveTextContent(strings.ssl.cleartextWarning);
+    // A URL without warnings clears an earlier line.
+    expect(paste(field("Host"), "redis://localhost?foo=1")).toBe(false);
+    expect(screen.getByRole("status")).toBeInTheDocument();
+    expect(paste(field("Host"), "redis://localhost")).toBe(false);
+    expect(screen.queryByRole("status")).toBeNull();
+  });
+
+  test("a database index typed with leading zeros is saved in its plain form (review of #479)", async () => {
+    vi.mocked(ipc.connectionSave).mockImplementation(async (c) => c);
+    render(<ConnectionForm connection={savedRedis} redis onConnect={vi.fn()} />);
+    fireEvent.change(field("Database"), { target: { value: "007" } });
+    expect(screen.queryByRole("alert")).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(ipc.connectionSave).toHaveBeenCalledTimes(1));
+    expect(lastSaved()[0].database).toBe("7");
+    await waitFor(() => expect(field("Database")).toHaveValue("7"));
+  });
+
   test("copy_url_has_no_password: Copy URL writes the Redis URL without the typed password", async () => {
     // Before the clipboard stub: userEvent.setup() installs its own.
     const user = userEvent.setup();

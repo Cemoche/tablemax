@@ -104,11 +104,19 @@ test("a Redis URL is not a valid URL while Redis is experimental and off (nothin
   const user = userEvent.setup();
   const onResult = vi.fn();
   const { unmount, container } = render(<UrlImportDialog onResult={onResult} onCancel={vi.fn()} />);
-  for (const url of ["redis://cache.example.com/2", "rediss://alice:s3cret@cache.example.com:6380/2", " REDIS://h"]) {
+  // unix: too: without the flag every message is the one from before Redis existed (review of #479).
+  for (const url of [
+    "redis://cache.example.com/2",
+    "rediss://alice:s3cret@cache.example.com:6380/2",
+    " REDIS://h",
+    "unix:///run/redis.sock",
+    "redis+unix://:s3cret@/run/redis.sock",
+    "rediss+unix:///run/redis.sock",
+  ]) {
     await user.clear(screen.getByLabelText("Connection URL"));
     await user.type(screen.getByLabelText("Connection URL"), url);
     expect(screen.getByRole("alert"), url).toHaveTextContent(strings.url.invalid);
-    expect(document.body.textContent, url).not.toMatch(/redis/i);
+    expect(document.body.textContent, url).not.toMatch(/redis|unix/i);
     expect(screen.getByRole("button", { name: strings.url.open }), url).toBeDisabled();
     // Nothing of a refused URL is offered: no password note.
     expect(screen.queryByText(strings.url.passwordNote), url).toBeNull();

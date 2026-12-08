@@ -6,7 +6,7 @@ import {
   isSshPasswordRequired,
 } from "../../lib/errors";
 import { MONGO_REPEATABLE_OPTION, mongoUriPassword } from "../../lib/mongoUri";
-import { redisDbIndex } from "../../lib/redisUrl";
+import { isRedisHost, redisDbIndex } from "../../lib/redisUrl";
 import { defaultSslMode, defaultSslModeFor, isLocalHost, sslModesFor } from "../../lib/ssl";
 import { strings } from "../../lib/strings";
 import {
@@ -80,6 +80,15 @@ export const blankRedis = (): RedisSettings => ({ separator: ":" });
 const REDIS_SEPARATOR_MAX_CHARS = 8;
 
 /**
+ * What is wrong with a Redis host: it holds an "@", a "/" or white space, so it is a URL
+ * (or a piece of one) written in the host field, maybe with its password. The message is
+ * fixed: it repeats nothing of the field. Null when it is fine.
+ */
+export function redisHostError(host: string): string | null {
+  return isRedisHost(host) ? null : strings.redisForm.hostInvalid;
+}
+
+/**
  * What is wrong with a Redis database field: it is an index (digits, 0 to 2^31 - 1), or
  * empty for database 0. Null when it is fine.
  */
@@ -95,13 +104,18 @@ export function redisSeparatorError(separator: string): string | null {
 }
 
 /**
- * Why a Redis draft cannot be saved, tested or opened as it is (what the backend's
- * `check_redis_config` would refuse, said next to the field instead); null for a draft
- * that can, and for the other drivers.
+ * Why a Redis draft cannot be saved, tested, opened or copied as a URL as it is: a host
+ * that is not one (it would be saved with the password a typed URL carries), and what the
+ * backend's `check_redis_config` would refuse, said next to the field instead. Null for a
+ * draft that can, and for the other drivers.
  */
 export function redisProblem(c: ConnectionConfig): string | null {
   if (c.kind !== "redis") return null;
-  return redisDatabaseError(c.database) ?? redisSeparatorError((c.redis ?? blankRedis()).separator);
+  return (
+    redisHostError(c.host) ??
+    redisDatabaseError(c.database) ??
+    redisSeparatorError((c.redis ?? blankRedis()).separator)
+  );
 }
 
 /**
@@ -229,7 +243,8 @@ export const sslChoiceOf = (c: ConnectionConfig | null, sslExplicit: boolean): S
  * The config sent to the backend. The agent has no secret; key auth with no
  * passphrase typed nor stored (`stored` = the saved SSH settings) is an unencrypted
  * key ("none"), so Save does not ask for a passphrase the key does not have. A MongoDB
- * advanced option left without a value is not sent.
+ * advanced option left without a value is not sent. A Redis database index goes in its
+ * plain form ("007" is "7").
  */
 export function forBackend(
   c: ConnectionConfig,
@@ -237,6 +252,10 @@ export function forBackend(
   typedSshSecret: string | null,
 ): ConnectionConfig {
   if (c.kind === "sqlite") return c.ssh ? { ...c, ssh: null } : c;
+  const index = c.kind === "redis" && c.database ? redisDbIndex(c.database) : null;
+  if (index !== null && String(index) !== c.database) {
+    return forBackend({ ...c, database: String(index) }, stored, typedSshSecret);
+  }
   const sent = ([k, v]: [string, string]) => v.trim() !== "" || k === MONGO_REPEATABLE_OPTION;
   if (c.kind === "mongoDb" && c.mongo && !c.mongo.options.every(sent)) {
     const options = c.mongo.options.filter(sent);

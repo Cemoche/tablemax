@@ -1,5 +1,5 @@
 import { expect, test } from "vitest";
-import { REDIS_MAX_DB, parseRedisUrl, redisDbIndex, toRedisUrl } from "./redisUrl";
+import { REDIS_MAX_DB, isRedisHost, parseRedisUrl, redisDbIndex, toRedisUrl } from "./redisUrl";
 import { strings } from "./strings";
 import type { ConnectionConfig, SslMode } from "./types";
 
@@ -97,6 +97,31 @@ test("user and password are percent-decoded; a raw @ / ? # in the password stays
   expect(parseRedisUrl("redis://u:100%zz@h").password).toBe("100%zz");
 });
 
+test("host:port without user info is the host, whatever comes after: an @ in a parameter is not a password's end (review of #479)", () => {
+  // The fallback for a raw / ? # in a password must not fire here: it read `cache` as the
+  // user, `6379?ssh=deploy` as the password and the bastion as the host, with no tunnel.
+  for (const url of [
+    "redis://cache:6379?ssh=deploy@bastion",
+    "redis://cache:6379/0?ssh=deploy@bastion",
+    "redis://cache?ssh=deploy@bastion",
+    "redis://[2001:db8::7]:6379/0?ssh=deploy@bastion",
+  ]) {
+    const r = parseRedisUrl(url);
+    expect(r.password, url).toBeNull();
+    expect(r.patch.user, url).toBe("");
+    expect(r.patch.host, url).toBe(url.includes("2001") ? "2001:db8::7" : "cache");
+    expect(r.patch.port, url).toBe(6379);
+    expect(r.patch.ssh, url).toMatchObject({ host: "bastion", user: "deploy", port: null });
+    // Through the tunnel: no clear-text warning, nothing else to say.
+    expect(r.warnings, url).toEqual([]);
+  }
+  // The fallback still serves what it is for: an authority that is not a host[:port].
+  expect(parseRedisUrl("redis://:pa/ss@localhost")).toMatchObject({ password: "pa/ss", patch: { host: "localhost" } });
+  expect(parseRedisUrl("redis://u:pa?x@localhost")).toMatchObject({ password: "pa?x", patch: { user: "u" } });
+  // A host:port followed by a path that is not an index is a database error, never a password.
+  expect(refusal("redis://cache:6379/x@bastion")).toBe(strings.url.redisDatabase);
+});
+
 test("hosts: names, IPv4, bracketed IPv6 literals, ports", () => {
   expect(parseRedisUrl("redis://[::1]:6379").patch).toMatchObject({ host: "::1", port: 6379 });
   expect(parseRedisUrl("redis://[2001:db8::7]").patch).toMatchObject({ host: "2001:db8::7", port: 6379 });
@@ -175,6 +200,15 @@ test("tls_from_scheme_fragment_and_sslmode", () => {
   expect(mode("rediss://h.example?sslmode=verify-ca")).toBe("verifyCa");
   expect(mode("rediss://h.example?sslmode=require")).toBe("require");
   expect(mode("rediss://h.example?sslmode=VERIFY-FULL#insecure")).toBe("verifyFull");
+  // …and the fragment it overrules is said, not dropped in silence (review of #479).
+  expect(parseRedisUrl("rediss://h.example?sslmode=verify-full#insecure").warnings).toEqual([
+    strings.url.redisInsecureOverruled,
+  ]);
+  expect(parseRedisUrl("rediss://h.example?sslmode=verify-ca#insecure").warnings).toEqual([
+    strings.url.redisInsecureOverruled,
+  ]);
+  // Both say "require": nothing is overruled (the unverified warning is the mode's own).
+  expect(parseRedisUrl("rediss://h.example?sslmode=require#insecure").warnings).toEqual([strings.ssl.unverifiedWarning]);
   expect(mode("redis://h.example?sslmode=verify-full")).toBe("verifyFull");
   expect(mode("redis://h.example?sslmode=disable")).toBe("disable");
   // Files are local choices: a URL never sets them.
@@ -333,6 +367,18 @@ test("round_trip", () => {
     expect(back.ssl?.mode, url).toBe(config.ssl.mode);
     expect(back.ssh?.host ?? null, url).toBe(config.ssh?.host ?? null);
     expect(toRedisUrl(cfg(back)), url).toBe(url);
+  }
+});
+
+test("toRedisUrl never writes a host that is not one: a URL typed in Host would carry its password (review of #479)", () => {
+  for (const host of ["redis://u:s3cretPW@cache.example.com", ":s3cretPW@h", "u:s3cretPW@h", "h/s3cretPW", "h s3cretPW"]) {
+    const out = toRedisUrl(cfg({ host }));
+    expect(out, host).not.toContain("s3cretPW");
+    expect(out, host).toBe("rediss://:6379");
+    expect(isRedisHost(host), host).toBe(false);
+  }
+  for (const host of ["cache.example.com", "10.0.0.5", "::1", "[::1]", "2001:db8::7", "redis7", ""]) {
+    expect(isRedisHost(host), host).toBe(true);
   }
 });
 

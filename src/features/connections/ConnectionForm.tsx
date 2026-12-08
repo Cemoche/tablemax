@@ -1,5 +1,14 @@
 import { ArrowLeft, Link, Trash2 } from "lucide-react";
-import { useEffect, useId, useRef, useState, type ClipboardEvent, type DragEvent } from "react";
+import {
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type ClipboardEvent,
+  type DragEvent,
+  type InputHTMLAttributes,
+} from "react";
 import { parseConnectionUrl, toConnectionUrl } from "../../lib/connectionUrl";
 import { toAppError } from "../../lib/errors";
 import * as ipc from "../../lib/ipc";
@@ -26,6 +35,7 @@ import {
   normalize,
   errorText,
   rebaseDraft,
+  redisHostError,
   redisProblem,
   sameDraft,
   sslChoiceOf,
@@ -45,7 +55,7 @@ import {
   primaryButtonClass,
   rowClass,
 } from "./formStyles";
-import { RedisSection } from "./RedisSection";
+import { REDIS_HOST_ERROR_ID, RedisHostError, RedisSection } from "./RedisSection";
 import { SafetySection } from "./SafetySection";
 import { SecretInput } from "./SecretInput";
 import { SshSection } from "./SshSection";
@@ -84,7 +94,9 @@ interface Props {
   redis?: boolean;
 }
 
-type Notice = { tone: "ok" | "error"; text: string } | null;
+type Notice = { tone: "ok" | "warn" | "error"; text: string } | null;
+/** One text colour per tone (a literal each: Tailwind reads the class names). */
+const NOTICE_TONE = { ok: "text-success", warn: "text-warning", error: "text-danger-text" } as const;
 
 /**
  * The engines the form offers; MongoDB (#70) and Redis (#297) too, each while its
@@ -97,6 +109,30 @@ const PASSWORD_MODES: PasswordMode[] = ["keyring", "ask"];
 const REDIS_PASSWORD_MODES: PasswordMode[] = ["keyring", "ask", "none"];
 /** A pasted text that is a Redis URL (it may carry a password). */
 const REDIS_URL = /^\s*rediss?:\/\//i;
+/** What the SSL mode line says itself, under its field: not repeated after a pasted URL. */
+const SSL_LINE_WARNINGS: string[] = [strings.ssl.cleartextWarning, strings.ssl.unverifiedWarning];
+
+/**
+ * The Host field. Uncontrolled, as `SecretInput` (#372): React copies a controlled input's
+ * value into its `value` attribute, and a URL typed here by mistake carries
+ * `user:password@`. The draft's host reaches only the DOM property, set when it differs
+ * (a URL import, a stored connection changed behind the form).
+ */
+function HostInput({
+  value,
+  onValueChange,
+  ...rest
+}: Omit<InputHTMLAttributes<HTMLInputElement>, "value" | "defaultValue" | "onChange" | "className" | "id"> & {
+  value: string;
+  onValueChange: (value: string) => void;
+}) {
+  const ref = useRef<HTMLInputElement>(null);
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (el && el.value !== value) el.value = value;
+  }, [value]);
+  return <input {...rest} ref={ref} id="cf-host" className={fieldClass} onChange={(e) => onValueChange(e.target.value)} />;
+}
 
 /** A text field with a suggestion list (`list` naming a datalist with options): Group, SSH host. */
 function suggests(el: EventTarget | null): el is HTMLInputElement {
@@ -259,6 +295,8 @@ export function ConnectionForm({
    * options, not valid), a Redis database or key separator the backend would refuse.
    */
   const blocked = isMongo ? mongoUri.error : redisProblem(cfg);
+  /** A Redis host that is not one (a URL typed there): said under Host, with a fixed text. */
+  const hostError = isRedis ? redisHostError(cfg.host) : null;
   const typed = !isSqlite && cfg.passwordMode === "keyring" && password !== "" ? password : null;
   const ssh = isSqlite ? null : cfg.ssh;
   const typedSsh =
@@ -274,6 +312,9 @@ export function ConnectionForm({
   );
 
   const onCopyUrl = async () => {
+    // A Redis host that holds a typed URL would put its password on the clipboard.
+    const problem = redisProblem(cfg);
+    if (problem) return setNotice({ tone: "error", text: problem });
     try {
       await navigator.clipboard.writeText(toConnectionUrl(cfg));
       setNotice({ tone: "ok", text: strings.form.urlCopied });
@@ -356,7 +397,13 @@ export function ConnectionForm({
 
   // Import from URL…: the URL's fields over the draft (the connection keeps its name,
   // colour, tag, group and safe mode); its password is typed in, saved with the connection.
-  const applyUrl = (imported: Partial<ConnectionConfig>, urlPassword: string | null, explicit: boolean) => {
+  // `warnings`: what the URL's parser warned about, when no dialog has shown it.
+  const applyUrl = (
+    imported: Partial<ConnectionConfig>,
+    urlPassword: string | null,
+    explicit: boolean,
+    warnings: string[] = [],
+  ) => {
     const next = normalize(withUrlImport(cfg, imported, urlPassword));
     setCfg(next);
     setPassword(urlPassword ?? "");
@@ -364,22 +411,29 @@ export function ConnectionForm({
     setSslChoice(sslChoiceOf(next, explicit));
     // A Redis URL's password moves the storage to the keyring, where its field is: said.
     const toKeyring = next.kind === "redis" && urlPassword !== null && cfg.passwordMode !== "keyring";
-    setNotice(toKeyring ? { tone: "ok", text: strings.redisForm.passwordToKeyring } : null);
+    const said = warnings.filter((w) => !SSL_LINE_WARNINGS.includes(w));
+    const lines = [
+      ...(toKeyring ? [strings.redisForm.passwordToKeyring] : []),
+      ...(said.length > 0 ? [strings.redisForm.urlWarnings(said)] : []),
+    ];
+    setNotice(lines.length > 0 ? { tone: said.length > 0 ? "warn" : "ok", text: lines.join(" ") } : null);
   };
   const onUrlResult = (imported: Partial<ConnectionConfig>, urlPassword: string | null, explicit: boolean) => {
     applyUrl(imported, urlPassword, explicit);
     closeUrlDialog();
   };
 
-  // A Redis URL pasted or dropped in Host (#297) is taken as an import: the text never
-  // enters the field, where a `user:password@` would be on screen, in the markup and then
+  // A Redis URL pasted or dropped in Host (#297) is taken as an import, on any draft while
+  // Redis is offered (a new connection starts on PostgreSQL) and on a Redis draft always:
+  // the text never enters the field, where a `user:password@` would be on screen and then
   // saved as the host. A URL that is refused changes nothing; its message holds no part of
   // it. Returns whether `text` was such a URL (the event's own insertion is then prevented).
+  const takesRedisUrl = redis || isRedis;
   const takeRedisUrl = (text: string): boolean => {
     if (!REDIS_URL.test(text)) return false;
     try {
       const parsed = parseConnectionUrl(text);
-      applyUrl(parsed.config, parsed.password, parsed.sslExplicit);
+      applyUrl(parsed.config, parsed.password, parsed.sslExplicit, parsed.warnings);
     } catch (err) {
       setNotice({ tone: "error", text: err instanceof Error ? err.message : strings.url.invalid });
     }
@@ -579,13 +633,13 @@ export function ConnectionForm({
                 {strings.form.host}
               </label>
               <div className="flex min-w-0 items-center gap-2">
-                <input
-                  id="cf-host"
-                  className={fieldClass}
+                <HostInput
                   value={cfg.host}
-                  onChange={(e) => patch({ host: e.target.value })}
-                  onPaste={isRedis ? onHostPaste : undefined}
-                  onDrop={isRedis ? onHostDrop : undefined}
+                  onValueChange={(host) => patch({ host })}
+                  aria-invalid={hostError ? true : undefined}
+                  aria-describedby={hostError ? REDIS_HOST_ERROR_ID : undefined}
+                  onPaste={takesRedisUrl ? onHostPaste : undefined}
+                  onDrop={takesRedisUrl ? onHostDrop : undefined}
                 />
                 <label htmlFor="cf-port" className={inlineLabelClass}>
                   {strings.form.port}
@@ -600,6 +654,7 @@ export function ConnectionForm({
                 />
               </div>
             </div>
+            {isRedis && <RedisHostError host={cfg.host} />}
             {isMongo && <MongoHostsRow cfg={cfg} onPatch={patch} />}
             <div data-form-row="" className={rowClass}>
               <label htmlFor="cf-user" className={labelClass}>
@@ -675,7 +730,7 @@ export function ConnectionForm({
         {notice && (
           <p
             role="status"
-            className={`flex min-h-7 items-center text-sm ${notice.tone === "ok" ? "text-success" : "text-danger-text"}`}
+            className={`flex min-h-7 items-center text-sm ${NOTICE_TONE[notice.tone]}`}
           >
             {notice.text}
           </p>

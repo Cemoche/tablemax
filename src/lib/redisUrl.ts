@@ -44,6 +44,13 @@ export function redisDbIndex(text: string): number | null {
   return n <= REDIS_MAX_DB ? n : null;
 }
 
+/**
+ * Whether `host` can be a Redis host at all: no "@", "/" nor white space. A URL written
+ * in a host field (`redis://user:password@host`, `:password@host`) fails it, so that it is
+ * never saved, shown or copied as a host.
+ */
+export const isRedisHost = (host: string): boolean => !/[@/\s]/.test(host);
+
 /** `host`, `host:port`, `[v6]` or `[v6]:port` as [host, port]; null when malformed. */
 function splitHost(entry: string): [string, number] | null {
   const m = /^(\[[0-9a-f:.]+\]|[^:[\]/@?#%\s]+)(?::([0-9]{1,5}))?$/i.exec(entry);
@@ -51,6 +58,20 @@ function splitHost(entry: string): [string, number] | null {
   const port = m[2] === undefined ? REDIS_DEFAULT_PORT : Number(m[2]);
   if (port < 1 || port > 65535) return null;
   return [m[1].replace(/^\[|\]$/g, ""), port];
+}
+
+/**
+ * Where the user info of a Redis URL's text after the scheme ends (the index of its "@"),
+ * or -1. The last "@" of the authority; when the authority has none and reads as a
+ * `host[:port]`, there is no user info, whatever follows (`redis://cache:6379?ssh=me@bastion`:
+ * that "@" belongs to the parameter). Only an authority that is not a host may be a
+ * password cut short by a raw "/", "?" or "#" (`userInfoEnd`).
+ */
+function redisUserInfoEnd(rest: string): number {
+  const authority = /^[^/?#]*/.exec(rest)?.[0] ?? "";
+  const at = authority.lastIndexOf("@");
+  if (at >= 0) return at;
+  return splitHost(authority) ? -1 : userInfoEnd(rest);
 }
 
 /**
@@ -75,7 +96,7 @@ export function parseRedisUrl(url: string): {
   if (!scheme) throw invalid();
   const tlsScheme = scheme[1].toLowerCase() === "rediss";
   const afterScheme = text.slice(scheme[0].length);
-  const at = userInfoEnd(afterScheme);
+  const at = redisUserInfoEnd(afterScheme);
   const userinfo = at >= 0 ? afterScheme.slice(0, at) : "";
   const m = /^([^/?#]*)(?:\/([^?#]*))?(?:\?([^#]*))?(?:#(.*))?$/.exec(afterScheme.slice(at + 1));
   const hostPort = m ? splitHost(m[1]) : null;
@@ -115,6 +136,8 @@ export function parseRedisUrl(url: string): {
   const insecure = m[4]?.toLowerCase() === "insecure";
   if (m[4] !== undefined && !insecure) warnings.push(strings.url.redisFragmentIgnored);
   if (insecure && !tlsScheme) warnings.push(strings.url.redisInsecureIgnored);
+  // sslmode wins: a fragment it overrules is said (both saying "require" overrules nothing).
+  else if (insecure && sslmode !== null && sslmode !== "require") warnings.push(strings.url.redisInsecureOverruled);
   const mode: SslMode = sslmode ?? (!tlsScheme ? "disable" : insecure ? "require" : "verifyFull");
   // What the form says under its SSL mode line, said here too: redis:// does not look unsafe.
   const risk = tlsRisk(host, ssh !== null, mode);
@@ -139,7 +162,8 @@ export function parseRedisUrl(url: string): {
 /**
  * The URL of a Redis connection; it never contains a password. `rediss://` when TLS is on,
  * with `sslmode` only for a mode other than verify-full; no user for the default one, no
- * path for database 0.
+ * path for database 0. A host that is not one (`isRedisHost`: a URL typed in the host
+ * field, with its password) is left out, never written.
  */
 export function toRedisUrl(cfg: ConnectionConfig): string {
   // "prefer" is not a Redis mode: the form shows verify-full for it.
@@ -152,5 +176,6 @@ export function toRedisUrl(cfg: ConnectionConfig): string {
   if (tls && mode !== "verifyFull") params.push(`sslmode=${TO_SSLMODE[mode]}`);
   params.push(...sshQuery(cfg.ssh));
   const query = params.length ? `?${params.join("&")}` : "";
-  return `${tls ? "rediss" : "redis"}://${user}${bracket(cfg.host)}:${cfg.port}${db}${query}`;
+  const host = isRedisHost(cfg.host) ? bracket(cfg.host) : "";
+  return `${tls ? "rediss" : "redis"}://${user}${host}:${cfg.port}${db}${query}`;
 }

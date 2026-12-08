@@ -17,7 +17,8 @@ interface Props {
   sqlserver?: boolean;
   /**
    * `redis://` and `rediss://` URLs are taken (experimental flag on, #297). Off, they are
-   * not a valid URL, as before the driver existed: nothing names Redis without its flag.
+   * not a valid URL, as before the driver existed: nothing names Redis without its flag,
+   * and a `unix:` URL keeps that answer too (its own message comes with Redis).
    */
   redis?: boolean;
   onResult: (config: Partial<ConnectionConfig>, password: string | null, sslExplicit: boolean) => void;
@@ -47,7 +48,7 @@ export function UrlImportDialog({ onResult, onCancel, mongodb = false, sqlserver
     if (!text.trim()) return null;
     if (!mongodb && /^\s*mongodb(\+srv)?:/i.test(text)) return { error: strings.url.mongoOff };
     if (!sqlserver && /^\s*(sqlserver|mssql):/i.test(text)) return { error: strings.url.invalid };
-    if (!redis && /^\s*rediss?:/i.test(text)) return { error: strings.url.invalid };
+    if (!redis && /^\s*(?:rediss?(?:\+unix)?|unix):/i.test(text)) return { error: strings.url.invalid };
     try {
       return { ok: parseConnectionUrl(text) };
     } catch (e) {
