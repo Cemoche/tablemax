@@ -57,24 +57,26 @@ function renderPanel(
   const onEscape = vi.fn();
   const onClose = vi.fn();
   const i = opts.info ?? info;
-  const model = buildGridModel(d, i, opts.pending, opts.locked ?? false);
-  const view = render(
+  const panel = (o: typeof opts) => (
     <RowDetailPanel
       workspaceId="w1"
       object={obj}
       data={d}
       info={i}
-      model={model}
-      row={opts.row === undefined ? 0 : opts.row}
+      model={buildGridModel(d, i, o.pending, o.locked ?? false)}
+      row={o.row === undefined ? 0 : o.row}
       onChange={onChange}
       onAction={onAction}
       linksAt={() => []}
       onOpenLink={() => {}}
       onClose={onClose}
       onEscape={onEscape}
-    />,
+    />
   );
-  return { onChange, onAction, onEscape, onClose, view };
+  const view = render(panel(opts));
+  /** The same row with other pending changes or lock (the store changed). */
+  const update = (o: typeof opts) => view.rerender(panel({ ...opts, ...o }));
+  return { onChange, onAction, onEscape, onClose, view, update };
 }
 
 const field = (name: string) => screen.getByLabelText(name) as HTMLTextAreaElement;
@@ -228,6 +230,50 @@ test("typing sends the text as typed; untouched JSON is never rewritten", async 
   // Back to what was shown: the cell is reverted, not rewritten.
   await userEvent.type(field("doc"), "{Backspace}");
   expect(onAction).toHaveBeenLastCalledWith("revertCell", 0, 6);
+});
+
+test("a keystroke the store refused as a commit started is not left in the field", async () => {
+  // onChange is a stand-in: the store refused the "x" (a commit had just started).
+  const { onChange, update } = renderPanel(data());
+  await userEvent.type(field("note"), "x");
+  expect(onChange).toHaveBeenLastCalledWith(0, 3, { t: "text", v: "hellox" });
+  // The lock reaches the panel: it shows what is pending (nothing here), read-only.
+  update({ locked: true });
+  expect(field("note").value).toBe("hello");
+  expect(field("note")).toHaveAttribute("readonly");
+  // Unlocked again (the commit failed): typing starts over from what is shown.
+  update({ locked: false });
+  await userEvent.type(field("note"), "!");
+  expect(onChange).toHaveBeenLastCalledWith(0, 3, { t: "text", v: "hello!" });
+});
+
+test("JSON and long text typed back to their loaded text after a blur are reverted, not rewritten", async () => {
+  vi.mocked(ipc.cellValue).mockResolvedValue({ t: "text", v: "the whole long text" });
+  const d = data({ note: { t: "longText", v: { preview: "the wh", len: 20000 } } });
+  const pending: PendingTab = {
+    edits: {
+      [JSON.stringify(key)]: {
+        key,
+        // Typed in an earlier round (the fields lost the focus since).
+        set: { doc: { t: "text", v: `${PRETTY_JSON} ` }, note: { t: "text", v: "the whole long text!" } },
+        original: d.rows[0],
+      },
+    },
+    inserts: [],
+    deletes: {},
+    errors: {},
+    error: null,
+    refusal: null,
+    outcomeUnknown: false,
+    object: obj,
+  };
+  const { onChange, onAction } = renderPanel(d, { pending });
+  await userEvent.type(field("doc"), "{Backspace}");
+  expect(onAction).toHaveBeenLastCalledWith("revertCell", 0, 6);
+  await waitFor(() => expect(screen.queryByText(strings.grid.editorLoading)).toBeNull());
+  await userEvent.type(field("note"), "{Backspace}");
+  expect(onAction).toHaveBeenLastCalledWith("revertCell", 0, 3);
+  expect(onChange).not.toHaveBeenCalled();
 });
 
 test("a pending value is shown instead of the loaded one", () => {

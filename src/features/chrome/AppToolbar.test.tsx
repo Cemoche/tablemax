@@ -9,7 +9,7 @@ import { useChrome } from "../../stores/chrome";
 import { useConnections } from "../../stores/connections";
 import { usePendingChanges } from "../../stores/pendingChanges";
 import { useQueryRuns } from "../../stores/queryRuns";
-import { DEFAULT_SETTINGS, useSettings } from "../../stores/settings";
+import { DEFAULT_SETTINGS, __resetSettingsQueueForTests, useSettings } from "../../stores/settings";
 import { type Workspace, useWorkspaces } from "../../stores/workspaces";
 import { onWindowResized } from "../../lib/windowResize";
 import { SYSTEM_TITLE_BAR_GLOBAL } from "../../lib/windowFrame";
@@ -87,6 +87,8 @@ const buttonNames = (header: HTMLElement) =>
 
 beforeEach(() => {
   vi.resetAllMocks();
+  // Some tests leave the settings load failed or hanging: later updates must not wait on it.
+  __resetSettingsQueueForTests();
   vi.spyOn(navigator, "platform", "get").mockReturnValue("Linux x86_64");
   useConnections.setState({ items: [cfg()] });
   useSettings.setState({ settings: DEFAULT_SETTINGS });
@@ -744,7 +746,16 @@ test("a looser saved mode stays enforced until the next open, and the menu says 
   expect(within(menu).getByText(t.safeModeLater)).toBeInTheDocument();
   await user.keyboard("{Escape}");
   expect(screen.queryByRole("menu")).toBeNull();
-  expect(screen.getByRole("button", { name: t.safeMode(strings.safety.bannerModeConfirmWrites) })).toHaveFocus();
+  const button = screen.getByRole("button", { name: t.safeMode(strings.safety.bannerModeConfirmWrites) });
+  expect(button).toHaveFocus();
+  // Tab closes it too, and the focus does not fall to the body (#42).
+  await user.keyboard("{Enter}");
+  await user.keyboard("{ArrowDown}{End}");
+  const radios = within(screen.getByRole("menu")).getAllByRole("menuitemradio");
+  expect(radios[radios.length - 1]).toHaveFocus();
+  await user.keyboard("{Tab}");
+  expect(screen.queryByRole("menu")).toBeNull();
+  expect(button).toHaveFocus();
 });
 
 test("the connections screen shows only the settings, the title and the window buttons", () => {

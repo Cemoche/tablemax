@@ -1,7 +1,7 @@
 import { useEffect, useRef } from "react";
 import { safeModeBannerText } from "../../lib/safeMode";
 import { strings } from "../../lib/strings";
-import { useRestoreFocus } from "../../lib/useRestoreFocus";
+import { useModalFocus } from "../../lib/useModalFocus";
 import type { EnvTag, SafeMode } from "../../lib/types";
 import { tagDotClass } from "../chrome/swatch";
 
@@ -22,9 +22,9 @@ const btn = "rounded-sm border border-border px-3 py-1 hover:bg-surface-2 outlin
 
 /** Modal shown when a protected connection refused an unconfirmed batch (nothing ran yet). */
 export function ConfirmRunDialog({ connectionName, envTag, safeMode, statements, flagged, onRun, onCancel }: Props) {
-  useRestoreFocus();
+  const dialogRef = useRef<HTMLDivElement>(null);
+  useModalFocus(dialogRef);
   const cancelRef = useRef<HTMLButtonElement>(null);
-  const runRef = useRef<HTMLButtonElement>(null);
   const onCancelRef = useRef(onCancel);
   onCancelRef.current = onCancel;
 
@@ -42,18 +42,11 @@ export function ConfirmRunDialog({ connectionName, envTag, safeMode, statements,
     return () => document.removeEventListener("keydown", onKey);
   }, []);
 
-  const onKeyDown = (e: React.KeyboardEvent) => {
-    if (e.key === "Tab") {
-      // Keep focus inside the dialog: two buttons, so Tab just toggles between them.
-      e.preventDefault();
-      (document.activeElement === cancelRef.current ? runRef : cancelRef).current?.focus();
-    }
-  };
-
   const tag = envTag.toUpperCase();
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-bg/70" onKeyDown={onKeyDown}>
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-bg/70">
       <div
+        ref={dialogRef}
         role="dialog"
         aria-modal="true"
         aria-labelledby="confirm-run-title"
@@ -87,7 +80,7 @@ export function ConfirmRunDialog({ connectionName, envTag, safeMode, statements,
           <button ref={cancelRef} type="button" className={btn} onClick={onCancel}>
             {strings.safety.confirmCancel}
           </button>
-          <button ref={runRef} type="button" className={`${btn} text-danger-text`} onClick={onRun}>
+          <button type="button" className={`${btn} text-danger-text`} onClick={onRun}>
             {strings.safety.confirmRun}
           </button>
         </div>

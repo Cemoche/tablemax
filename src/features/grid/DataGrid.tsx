@@ -399,6 +399,8 @@ export function DataGrid({
     selected: (row) => highlighted.has(row),
     // A failed row's number is red (#129): its one cue on an inserted or deleted row.
     failed: (row) => (editing?.model.rowError(row) ?? null) !== null,
+    // New rows are not counted: the loaded rows keep their numbers on the page.
+    number: editing?.model.rowNumber,
     ...rowNumbers,
   };
   const renderers = useMemo(() => gridRenderers(() => rowNumberStyle.current), []);
@@ -441,9 +443,13 @@ export function DataGrid({
           copyData: c.copyText,
           allowOverlay: cell.editable,
           readonly: !cell.editable,
-          // A link keeps its value on the left: the indicator is drawn on the right.
+          // A link keeps its value on the left: the indicator is drawn on the right. A value
+          // typed in a column of numbers is drawn as one before it is committed.
           contentAlign:
-            c.kind === "number" && !editingRef.current?.linkAt(row, col) ? "right" : undefined,
+            (c.kind === "number" || (cell.edited && !c.placeholder && model.numeric[col])) &&
+            !editingRef.current?.linkAt(row, col)
+              ? "right"
+              : undefined,
           themeOverride: theme,
         };
       }

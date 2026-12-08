@@ -1,6 +1,8 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { strings } from "../../lib/strings";
+import { useModalFocus } from "../../lib/useModalFocus";
 import type { SecretPromptKind } from "./useConnectFlow";
+import { SecretInput } from "./SecretInput";
 
 interface Props {
   kind: SecretPromptKind;
@@ -14,6 +16,8 @@ interface Props {
 export function SecretPrompt({ kind, connectionName, error, onSubmit, onCancel }: Props) {
   const text = strings.secretPrompt[kind];
   const [secret, setSecret] = useState("");
+  const ref = useRef<HTMLFormElement>(null);
+  useModalFocus(ref);
   useEffect(() => {
     // Taken (preventDefault): the connection form behind does not close on the same press.
     const onKey = (e: KeyboardEvent) => {
@@ -31,6 +35,7 @@ export function SecretPrompt({ kind, connectionName, error, onSubmit, onCancel }
   return (
     <div className="fixed inset-0 z-10 flex items-center justify-center bg-bg/70">
       <form
+        ref={ref}
         role="dialog"
         aria-modal="true"
         aria-label={text.title}
@@ -39,13 +44,11 @@ export function SecretPrompt({ kind, connectionName, error, onSubmit, onCancel }
       >
         <h2 className="mb-1 text-lg font-semibold">{text.title}</h2>
         <p className="mb-3 text-muted">{text.body(connectionName)}</p>
-        <input
+        <SecretInput
           autoFocus
-          type="password"
-          autoComplete="off"
           aria-label={text.label}
           value={secret}
-          onChange={(e) => setSecret(e.target.value)}
+          onValueChange={setSecret}
           className="w-full rounded-sm border border-border bg-bg px-2 py-1 outline-none focus-visible:focus-ring"
         />
         {error && <p className="mt-2 text-danger-text">{error}</p>}
