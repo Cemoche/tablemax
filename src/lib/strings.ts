@@ -334,7 +334,7 @@ export const strings = {
     tabListLabel: "All tabs",
     tabListEmpty: "No matching tab",
     tabSwitcherLabel: "Recent tabs",
-    tabKind: { table: "Table", query: "Query" },
+    tabKind: { table: "Table", query: "Query", board: "Board" },
     switchDatabasePending: (n: number) =>
       `Commit or discard the ${n} pending change${n === 1 ? "" : "s"} first: switching the database closes the table tabs`,
     // #40: a second switch while one runs; the schemas of the new database failed.
@@ -476,6 +476,59 @@ export const strings = {
     treeLabel: "Database objects",
     copyFailed: (message: string) => `Could not copy: ${message}`,
     clipboardUnavailable: "the clipboard is not available",
+  },
+  /** The Items tab of a key-value workspace (Redis plan, Task 8): databases and the key tree. */
+  keySidebar: {
+    label: "Keys",
+    treeLabel: "Keys of the database",
+    database: "Database",
+    /** A database in the picker: "db3 · 1,234 keys"; just its name while the count is unknown. */
+    databaseOption: (schema: string, keys: number | null) =>
+      keys === null ? schema : `${schema} · ${keys.toLocaleString("en-US")} ${keys === 1 ? "key" : "keys"}`,
+    search: "Search for key…",
+    searchLabel: "Search keys",
+    type: "Key type",
+    allTypes: "All types",
+    /** A segment between two separators with nothing in it ("a::b"), and the key named "". */
+    emptySegment: "(empty)",
+    /** A name too long to show: its start, its length and a fingerprint of the whole name. */
+    longName: (head: string, chars: number, fingerprint: string) =>
+      `${head}… (${chars.toLocaleString("en-US")} characters, #${fingerprint})`,
+    /** Accessible name of a key row: name, type, and "expires" when it has a TTL. */
+    keyRow: (name: string, kind: string, expires: boolean) => `${name}, ${kind}${expires ? ", expires" : ""}`,
+    /** Accessible name of a namespace row: name and loaded keys under it. */
+    folderRow: (name: string, count: number) =>
+      `${name}, ${count.toLocaleString("en-US")} ${count === 1 ? "key" : "keys"}`,
+    loading: "Loading keys…",
+    loaded: (loaded: number, total: number | null) =>
+      total === null
+        ? `${loaded.toLocaleString("en-US")} ${loaded === 1 ? "key" : "keys"} loaded`
+        : `${loaded.toLocaleString("en-US")} of ${total.toLocaleString("en-US")} keys loaded`,
+    scanning: "Scanning…",
+    scanDone: "End of the scan",
+    noKeys: "No keys in this database",
+    noMatch: "No matching key",
+    noMatchYet: "No matching key so far: load more to keep scanning",
+    capped: (cap: number) =>
+      `Only the first ${cap.toLocaleString("en-US")} keys are kept: narrow the search to see others`,
+    loadMore: "Load more",
+    loadAll: "Load all",
+    stop: "Stop",
+    refresh: "Refresh",
+    loadMoreHint: "Scan the next batch of keys",
+    loadAllHint: (cap: number) => `Scan to the end, up to ${cap.toLocaleString("en-US")} keys`,
+    stopHint: "Stop loading keys",
+    nothingMore: "Every key of the scan is loaded",
+    notLoading: "No scan is running",
+    scanFailed: (message: string) => `Could not load keys: ${message}`,
+    databasesFailed: (message: string) => `Could not count the keys: ${message}`,
+    menuLabel: "Key actions",
+    menu: {
+      copyName: "Copy Key Name",
+      openNewTab: "Open in New Tab",
+    },
+    /** After Copy Key Name on a name that is not text (bytes that are not UTF-8, a NUL). */
+    copiedEscaped: "Copied in its escaped form (\\xHH): this name is not plain text",
   },
   /** The column of open connections (workspaces) on the far left. */
   connectionsColumn: {
@@ -1137,6 +1190,8 @@ export const strings = {
       closeSplit: "Close Split Pane",
       focusOtherPane: "Focus Other Pane",
       moveTabToOtherPane: "Move Tab to Other Pane",
+      // Metrics boards (no shortcut, spec M16).
+      metricsBoard: "Metrics Board",
     },
   },
   // Plan 4 Task 8: query history panel (right side of the SQL tab).
@@ -1371,6 +1426,63 @@ export const strings = {
     noAnswer: (seconds: number) => `The database did not answer within ${seconds} s`,
     /** A preview given up because its board tab was left or closed (error kind `cancelled`). */
     cancelled: "query cancelled",
+  },
+  /** The Metrics Board tab and its list of boards (features/boards/BoardTab, BoardList). */
+  boards: {
+    /** The tab's title until a board is shown. */
+    tabTitle: "Metrics Board",
+    listLabel: "Boards",
+    /** The listbox inside that section. */
+    listboxLabel: "Board list",
+    newBoard: "New Board",
+    rename: "Rename",
+    duplicate: "Duplicate",
+    delete: "Delete",
+    /** Rename, Duplicate and Delete without a board selected. */
+    selectFirst: "Select a board first",
+    /** The name of a new board: "Board 1", "Board 2"… */
+    defaultName: (n: number) => `Board ${n}`,
+    /** The name of a duplicate: "Sales copy", then "Sales copy 2"… */
+    copyName: (name: string, n: number) => (n <= 1 ? `${name} copy` : `${name} copy ${n}`),
+    /** A stored board whose name is empty. */
+    unnamed: "Untitled board",
+    widgetCount: (n: number) => (n === 1 ? "1 widget" : `${n.toLocaleString("en-US")} widgets`),
+    /** A row of the list as it is read: its name, then its count ("Board 52, 0 widgets", never "Board 520 widgets"). */
+    rowLabel: (name: string, count: string) => `${name}, ${count}`,
+    renameLabel: "Board name",
+    nameEmpty: "Name the board.",
+    nameTaken: (name: string) => `A board named "${name}" already exists.`,
+    deleteTitle: "Delete board",
+    deleteBody: (name: string, widgets: number) =>
+      widgets === 0
+        ? `Delete "${name}"? This cannot be undone.`
+        : `Delete "${name}" and its ${widgets === 1 ? "widget" : `${widgets.toLocaleString("en-US")} widgets`}? This cannot be undone.`,
+    deleteConfirm: "Delete",
+    cancel: "Cancel",
+    loading: "Loading…",
+    retry: "Try again",
+    listFailed: (message: string) => `Could not load the boards: ${message}`,
+    listCut: (shown: number) => `Showing the first ${shown.toLocaleString("en-US")} boards.`,
+    empty: "No boards yet",
+    emptyHint: "Create one with New Board.",
+    /** Announced after each change of the list. */
+    created: (name: string) => `${name} created`,
+    renamed: (name: string) => `Renamed to ${name}`,
+    duplicated: (name: string) => `${name} created`,
+    deleted: (name: string) => `${name} deleted`,
+    actionFailed: (message: string) => `Boards: ${message}`,
+    changedElsewhere: "This board was changed in another tab; it was reloaded.",
+    /** The board a restored tab showed is not in the list any more; another one is shown. */
+    missing: "The board this tab showed no longer exists.",
+    foreign: "This board belongs to another connection.",
+    unreadable: "This board could not be read.",
+    loadFailed: (message: string) => `Could not load the board: ${message}`,
+    saveFailed: (message: string) => `Could not save the board: ${message}`,
+    noWidgets: "This board has no widgets yet.",
+    choose: "Select a board in the list.",
+    /** A board tab on a connection without metrics boards (restored from another version or connection kind). */
+    unavailable: "Metrics boards are not available on this connection.",
+    closeTab: "Close tab",
   },
   /** The Process List dialog (server sessions; plan process-list-01). */
   processes: {
