@@ -271,8 +271,9 @@ fn cell_select(d: Dialect, info: &TableInfo, key: &RowKey, expr: &str) -> AppRes
 /// MySQL also doubles `\`). PostgreSQL writes a text with a backslash as `E'…'` with `\`
 /// doubled and bytes as `E'\\x…'`, so the preview reads the same whatever
 /// `standard_conforming_strings` is; bytes are `X'…'` on MySQL and SQLite. Same literals as
-/// the frontend's `quoteString`/`bytesLiteral` (src/lib/sqlIdent.ts). For display only:
-/// never executed.
+/// the frontend's `quoteString`/`bytesLiteral` (src/lib/sqlIdent.ts). Quoted identifiers,
+/// literals and comments (`--` to the end of the line, `/* … */`) are copied as they are.
+/// For display only: never executed.
 pub fn render_preview(d: Dialect, stmt: &Statement) -> String {
     let literal = |p: &SqlParam| match p {
         // MySQL treats `\` as an escape under its default sql_mode: doubled, so the preview
@@ -311,6 +312,31 @@ pub fn render_preview(d: Dialect, stmt: &Statement) -> String {
                             break;
                         }
                     }
+                }
+            }
+            // Comments are copied as is too (a SQLite default's text may hold one, with a
+            // quote or a `?` that is neither a literal nor a parameter).
+            '-' if chars.peek() == Some(&'-') => {
+                out.push(c);
+                for x in chars.by_ref() {
+                    out.push(x);
+                    if x == '\n' {
+                        break;
+                    }
+                }
+            }
+            '/' if chars.peek() == Some(&'*') => {
+                out.push(c);
+                let mut prev = '\0';
+                if let Some(star) = chars.next() {
+                    out.push(star);
+                }
+                for x in chars.by_ref() {
+                    out.push(x);
+                    if prev == '*' && x == '/' {
+                        break;
+                    }
+                    prev = x;
                 }
             }
             '$' if d == Dialect::Postgres && chars.peek().is_some_and(char::is_ascii_digit) => {
@@ -947,6 +973,36 @@ mod tests {
         assert_eq!(
             render_preview(Dialect::Sqlite, &s),
             r#"UPDATE "public"."we""ird`$1?" SET "a$1" = 'x', "q?" = 'y' WHERE "id" = '7' AND "code" = 'a''b'"#
+        );
+    }
+
+    #[test]
+    fn preview_skips_comments_of_a_sqlite_default() {
+        // A comment in the schema's default text holds a quote and a `?`: neither is a
+        // literal nor a parameter, so the WHERE values land where they run.
+        for default in ["1 -- it's one? ok", "1 /* it's one? */"] {
+            let mut t = info("main");
+            t.columns[3].default = Some(default.into());
+            let c = RowChange::Update {
+                key: std_key(),
+                set: set(&[("note", EditValue::Default)]),
+            };
+            let s = build_change(Dialect::Sqlite, &t, &c).unwrap();
+            let shown = render_preview(Dialect::Sqlite, &s);
+            assert!(shown.contains(default), "{shown}");
+            assert!(
+                shown.ends_with(r#"WHERE "id" = '7' AND "code" = 'a''b'"#),
+                "{shown}"
+            );
+        }
+        // Outside SQLite's defaults nothing changes: `--` in a quoted identifier stays text.
+        let s = Statement {
+            sql: r#"SELECT "a--b" FROM t WHERE x = ? AND y = ?"#.into(),
+            params: texts(&["1", "2"]),
+        };
+        assert_eq!(
+            render_preview(Dialect::Sqlite, &s),
+            r#"SELECT "a--b" FROM t WHERE x = '1' AND y = '2'"#
         );
     }
 
