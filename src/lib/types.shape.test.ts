@@ -62,7 +62,7 @@ test("WorkspaceInfo, RowCount and ConnectionConfig fixtures", () => {
   const info: WorkspaceInfo = JSON.parse(
     '{"workspaceId":"w","connectionId":"c","dialect":"sqlite","serverVersion":"3","database":null,' +
       '"capabilities":{"sqlEditor":true,"gridEditing":true,"routines":true,"ddl":true,"foreignKeys":true,' +
-      '"documents":false,"databaseSwitch":false,"throughput":false,"diagrams":true}}',
+      '"documents":false,"databaseSwitch":false,"throughput":false,"diagrams":false}}',
   );
   expect(info.dialect).toBe("sqlite");
   const caps: Capabilities = info.capabilities;
@@ -75,7 +75,8 @@ test("WorkspaceInfo, RowCount and ConnectionConfig fixtures", () => {
     documents: false,
     databaseSwitch: false,
     throughput: false,
-    diagrams: true,
+    // What a workspace reports without TABLEMAX_EXPERIMENTAL=diagrams.
+    diagrams: false,
   });
   const docs: WorkspaceInfo = { ...info, dialect: null, capabilities: { ...caps, documents: true } };
   expect(docs.dialect).toBeNull();
