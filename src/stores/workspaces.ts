@@ -312,6 +312,21 @@ const opening = new Map<string, Promise<void>>();
 /** Workspaces with a database switch in flight. */
 const switching = new Set<string>();
 
+/**
+ * Structure editing per dialect (mirror of `driver::structure_editing_ready`): each entry
+ * turns on with the task that ships its driver (plan 2026-12-08 structure editing: Task 8
+ * PostgreSQL, Task 9 MySQL and MariaDB, Task 10 SQLite). One entry per line, kept apart by
+ * the comment lines, so those tasks merge without conflicts.
+ */
+export const STRUCTURE_EDITING: Record<Dialect, boolean> = {
+  // Task 8
+  postgres: false,
+  // Task 9
+  mySql: false,
+  // Task 10
+  sqlite: false,
+};
+
 /** The capabilities of a SQL connection of `dialect` (mirror of `driver::capabilities`). */
 export function sqlCapabilities(dialect: Dialect): Capabilities {
   return {
@@ -324,6 +339,7 @@ export function sqlCapabilities(dialect: Dialect): Capabilities {
     databaseSwitch: dialect === "postgres",
     // A SQLite file has no network traffic.
     throughput: dialect !== "sqlite",
+    structureEditing: STRUCTURE_EDITING[dialect],
     boards: false,
   };
 }
@@ -338,6 +354,7 @@ export const documentCapabilities: Capabilities = {
   documents: true,
   databaseSwitch: false,
   throughput: false,
+  structureEditing: false,
   boards: false,
 };
 
