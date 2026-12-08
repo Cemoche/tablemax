@@ -77,6 +77,7 @@ export const strings = {
     warning: (entry: string, message: string) => `${entry}: ${message}`,
     submit: (n: number) => `Import ${n} ${n === 1 ? "connection" : "connections"}`,
     importing: "Importing…",
+    stillSaving: "Still saving… waiting for the system keyring? You can close this window; the import keeps going.",
     done: (n: number) => `Imported ${n} ${n === 1 ? "connection" : "connections"}`,
     cancel: "Cancel",
     close: "Close",

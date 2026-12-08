@@ -1,5 +1,5 @@
 import { beforeEach, expect, test, vi } from "vitest";
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import * as ipc from "../../lib/ipc";
 import type { ConnectionConfig, ImportPreview } from "../../lib/types";
@@ -143,7 +143,9 @@ test("Import commits the checked entries, reloads the list and reports the resul
   expect(screen.getByText("Shop: keyring unavailable: secrets not saved")).toBeInTheDocument();
   await user.click(screen.getByRole("button", { name: "Close" }));
   expect(onClose).toHaveBeenCalled();
-  expect(ipc.importTablePlusDiscard).not.toHaveBeenCalled();
+  // Nothing pending any more: only the remembered file is forgotten.
+  expect(ipc.importTablePlusDiscard).toHaveBeenCalledWith(null);
+  expect(ipc.importTablePlusDiscard).not.toHaveBeenCalledWith("imp-1");
 });
 
 test("an expired import goes back to the first step", async () => {
@@ -167,7 +169,8 @@ test("closing after a preview discards the pending import", async () => {
   render(<ImportDialog onClose={onClose} />);
   await user.click(screen.getByRole("button", { name: "Cancel" }));
   expect(onClose).toHaveBeenCalledTimes(1);
-  expect(ipc.importTablePlusDiscard).not.toHaveBeenCalled();
+  // No import yet: the remembered export file is forgotten all the same.
+  expect(ipc.importTablePlusDiscard).toHaveBeenCalledWith(null);
 
   await choose(user, "fixture-pass");
   await screen.findByRole("list", { name: "Connections to import" });
@@ -187,38 +190,87 @@ test("unmounting with a pending import discards it", async () => {
   expect(ipc.importTablePlusDiscard).toHaveBeenCalledTimes(1);
 });
 
-test("Escape and Cancel do nothing while the commit runs", async () => {
+
+const startCommit = async (onClose = vi.fn()) => {
   const user = userEvent.setup();
-  const onClose = vi.fn();
   vi.mocked(ipc.importTablePlusPreview).mockResolvedValue(preview);
+  render(<ImportDialog onClose={onClose} />);
+  await choose(user, "fixture-pass");
+  await screen.findByRole("button", { name: "Import 2 connections" });
+  return onClose;
+};
+
+const escape = () => fireEvent.keyDown(window, { key: "Escape" });
+
+test("Escape in the same tick as the Import click, and Cancel, do nothing while the commit runs", async () => {
+  const onClose = await startCommit();
   let finish!: (r: { saved: ConnectionConfig[]; warnings: [] }) => void;
   vi.mocked(ipc.importTablePlusCommit).mockReturnValue(new Promise((resolve) => (finish = resolve)));
-  render(<ImportDialog onClose={onClose} />);
-  await choose(user, "fixture-pass");
-  await user.click(await screen.findByRole("button", { name: "Import 2 connections" }));
-
-  expect(screen.getByRole("button", { name: "Cancel" })).toBeDisabled();
-  await user.keyboard("{Escape}");
+  fireEvent.click(screen.getByRole("button", { name: "Import 2 connections" }));
+  escape();
   expect(onClose).not.toHaveBeenCalled();
+  expect(screen.getByRole("button", { name: "Cancel" })).toBeDisabled();
   expect(ipc.importTablePlusDiscard).not.toHaveBeenCalled();
 
-  finish({ saved: [{ ...preview.items[0].config, id: "n1" }], warnings: [] });
+  await act(async () => finish({ saved: [{ ...preview.items[0].config, id: "n1" }], warnings: [] }));
   expect(await screen.findByText("Imported 1 connection")).toBeInTheDocument();
-  await user.keyboard("{Escape}");
+  expect(screen.getByRole("button", { name: "Close" })).toHaveFocus();
+  escape();
   expect(onClose).toHaveBeenCalledTimes(1);
-  expect(ipc.importTablePlusDiscard).not.toHaveBeenCalled();
 });
 
-test("a failed commit lets the dialog close again", async () => {
+test("a double submit commits once", async () => {
+  await startCommit();
+  vi.mocked(ipc.importTablePlusCommit).mockReturnValue(new Promise(() => {}));
+  const form = screen.getByRole("dialog");
+  fireEvent.submit(form);
+  fireEvent.submit(form);
+  expect(ipc.importTablePlusCommit).toHaveBeenCalledTimes(1);
+});
+
+test("a commit that never answers can be closed after 10 s without discarding it", async () => {
+  const onClose = await startCommit();
+  vi.mocked(ipc.importTablePlusCommit).mockReturnValue(new Promise(() => {}));
+  vi.useFakeTimers();
+  try {
+    fireEvent.click(screen.getByRole("button", { name: "Import 2 connections" }));
+    act(() => void vi.advanceTimersByTime(9_999));
+    escape();
+    expect(onClose).not.toHaveBeenCalled();
+    expect(screen.queryByText(/Still saving/)).not.toBeInTheDocument();
+
+    act(() => void vi.advanceTimersByTime(1));
+    expect(screen.getByText(/Still saving… waiting for the system keyring\?/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Cancel" })).toBeEnabled();
+    escape();
+    expect(onClose).toHaveBeenCalledTimes(1);
+    // The commit keeps running in the backend: its import is not discarded under it.
+    expect(ipc.importTablePlusDiscard).toHaveBeenCalledWith(null);
+    expect(ipc.importTablePlusDiscard).not.toHaveBeenCalledWith("imp-1");
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("a failed or expired commit lets the dialog close again", async () => {
+  const onClose = await startCommit();
+  vi.mocked(ipc.importTablePlusCommit).mockRejectedValue({ kind: "notFound", message: "import expired" });
+  fireEvent.click(screen.getByRole("button", { name: "Import 2 connections" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent("import expired");
+  expect(screen.getByLabelText("Export password")).toBeInTheDocument();
+  escape();
+  expect(onClose).toHaveBeenCalledTimes(1);
+  expect(ipc.importTablePlusDiscard).toHaveBeenCalledWith(null);
+});
+
+test("closing after a wrong password forgets the remembered file", async () => {
   const user = userEvent.setup();
   const onClose = vi.fn();
-  vi.mocked(ipc.importTablePlusPreview).mockResolvedValue(preview);
-  vi.mocked(ipc.importTablePlusCommit).mockRejectedValue({ kind: "io", message: "disk full" });
+  vi.mocked(ipc.importTablePlusPreview).mockRejectedValue({ kind: "invalid", message: "wrong password or corrupted file" });
   render(<ImportDialog onClose={onClose} />);
-  await choose(user, "fixture-pass");
-  await user.click(await screen.findByRole("button", { name: "Import 2 connections" }));
-  expect(await screen.findByRole("alert")).toHaveTextContent("disk full");
-  await user.keyboard("{Escape}");
+  await choose(user, "nope");
+  await screen.findByRole("alert");
+  await user.click(screen.getByRole("button", { name: "Cancel" }));
+  expect(ipc.importTablePlusDiscard).toHaveBeenCalledWith(null);
   expect(onClose).toHaveBeenCalledTimes(1);
-  expect(ipc.importTablePlusDiscard).toHaveBeenCalledWith("imp-1");
 });

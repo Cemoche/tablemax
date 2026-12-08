@@ -686,10 +686,12 @@ impl SessionManager {
             .map(Some)
     }
 
-    /// Drops a pending import and its secrets (unknown or expired id: nothing to do) and
-    /// forgets the remembered export file.
-    pub fn import_tableplus_discard(&self, import_id: &str) {
-        self.imports.discard(import_id);
+    /// Drops a pending import and its secrets (none, unknown or expired id: nothing to do)
+    /// and forgets the remembered export file: the import dialog is closing.
+    pub fn import_tableplus_discard(&self, import_id: Option<&str>) {
+        if let Some(id) = import_id {
+            self.imports.discard(id);
+        }
         self.import_pick.clear();
     }
 

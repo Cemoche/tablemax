@@ -644,8 +644,8 @@ async fn discard_drops_the_pending_import() {
         .import_tableplus_preview(fixture("group"), PASSWORD.into())
         .await
         .unwrap();
-    fx.mgr.import_tableplus_discard(&preview.import_id);
-    fx.mgr.import_tableplus_discard("not-an-import");
+    fx.mgr.import_tableplus_discard(Some(&preview.import_id));
+    fx.mgr.import_tableplus_discard(Some("not-an-import"));
     let err = fx
         .mgr
         .import_tableplus_commit(&preview.import_id, &[0])
@@ -672,7 +672,7 @@ async fn discard_and_commit_forget_the_remembered_file() {
         .await
         .unwrap()
         .unwrap();
-    fx.mgr.import_tableplus_discard(&preview.import_id);
+    fx.mgr.import_tableplus_discard(Some(&preview.import_id));
     // Reuse is asked, but nothing is remembered: the picker opens again.
     let preview = fx
         .mgr
@@ -691,6 +691,47 @@ async fn discard_and_commit_forget_the_remembered_file() {
         .unwrap()
         .unwrap();
     assert_eq!(*picks.lock().unwrap(), 3);
+}
+
+#[tokio::test]
+async fn an_expired_commit_keeps_the_remembered_file_and_close_forgets_it() {
+    let fx = memory_manager();
+    let picks = Mutex::new(0);
+    let pick = || async {
+        *picks.lock().unwrap() += 1;
+        Ok(Some(fixture("group")))
+    };
+    fx.mgr
+        .import_tableplus_preview_picked(PASSWORD.into(), false, pick)
+        .await
+        .unwrap()
+        .unwrap();
+    // A commit on an unknown / expired id fails and leaves the pick alone: "Try again".
+    let err = fx
+        .mgr
+        .import_tableplus_commit("expired-id", &[0])
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (err.kind, err.message.as_str()),
+        (ErrorKind::NotFound, "import expired")
+    );
+    fx.mgr
+        .import_tableplus_preview_picked(PASSWORD.into(), true, || async {
+            panic!("the picker must not reopen: the file is still remembered")
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(*picks.lock().unwrap(), 1);
+    // Closing the dialog without any import (wrong password, expired error) forgets it.
+    fx.mgr.import_tableplus_discard(None);
+    fx.mgr
+        .import_tableplus_preview_picked(PASSWORD.into(), true, pick)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(*picks.lock().unwrap(), 2);
 }
 
 /// A keyring that is unavailable: every call fails.
