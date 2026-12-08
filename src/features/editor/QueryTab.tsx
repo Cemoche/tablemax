@@ -488,7 +488,14 @@ export function QueryTab({ workspace, tab }: Props) {
                 viewRef.current = v;
                 // The tab became active from the keyboard (its opener went with the old
                 // tab): typing and Ctrl+Space go to the editor at once.
-                if (v && focusIsIdle()) v.focus();
+                if (!v) return;
+                // Opened by the user (Ctrl+T, palette): the editor takes the focus even
+                // when the palette or the tab bar still holds it (#39).
+                const wanted = useWorkspaces.getState().focusTabId === tab.id;
+                if (wanted) useWorkspaces.getState().clearFocusTab();
+                // A modal that holds the focus keeps it.
+                const inModal = document.activeElement?.closest('[role="dialog"], [aria-modal="true"]');
+                if ((wanted && !inModal) || focusIsIdle()) v.focus();
               }}
               tabId={tab.id}
               value={text}
