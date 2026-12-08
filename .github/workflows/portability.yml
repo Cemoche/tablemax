@@ -1,0 +1,72 @@
+name: Portability
+
+# The code on Windows and macOS (spec distribution §3 A): clippy on both, vitest and tsc on
+# Windows. The Linux checks stay in ci.yml. Only pull requests that touch what these jobs
+# build, and runs by hand: free macOS runners are limited to 5 at a time and the jsdom tests
+# depend on the OS only through paths and line endings, where macOS behaves like Linux
+# (spec distribution §5, decision 2). Rust tests on Windows and macOS: jobs
+# rust-tests-windows and rust-tests-macos (plan distribution-01, Tasks 2 and 3).
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "src/**"
+      - "src-tauri/**"
+      - "scripts/**"
+      - "package.json"
+      - "pnpm-lock.yaml"
+      - "vite.config.ts"
+      - "vitest.config.ts"
+      - "tsconfig*.json"
+      - ".gitattributes"
+      - ".github/workflows/portability.yml"
+  workflow_dispatch:
+
+# One run per event and ref: a new push cancels the previous run of the same pull request.
+concurrency:
+  group: portability-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  frontend-windows:
+    name: Frontend on Windows (vitest, tsc)
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 10
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          check-latest: true # jsdom needs Node >= 22.22; a cached older 22.x would fail
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm test
+      - name: Type check (the TypeScript half of pnpm lint)
+        run: pnpm exec tsc --noEmit
+
+  clippy:
+    name: Clippy (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.96.0
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+          # The runner label: windows-latest and a pinned windows-20xx share an OS type.
+          key: ${{ matrix.os }}
+      - name: Clippy, tests included (same command as the Linux backend job)
+        run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
