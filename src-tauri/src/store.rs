@@ -149,6 +149,9 @@ pub struct ConnectionStore {
     conn: Mutex<Connection>,
 }
 
+/// The `user_version` the migrations bring `app.db` to (a new migration bumps it).
+pub const SCHEMA_VERSION: i64 = 3;
+
 fn io_err(e: impl std::fmt::Display) -> AppError {
     AppError::new(ErrorKind::Io, format!("connection store: {e}"))
 }
@@ -275,6 +278,24 @@ impl ConnectionStore {
             )
             .map_err(io_err)?;
         }
+        if v < 3 {
+            // Metrics boards (`boards.rs`): one validated JSON document per board, names
+            // unique per connection. The UNIQUE index also serves lookups by connection.
+            conn.execute_batch(
+                "BEGIN;
+                 CREATE TABLE IF NOT EXISTS boards(
+                     id TEXT PRIMARY KEY,
+                     connection_id TEXT NOT NULL,
+                     name TEXT NOT NULL,
+                     json TEXT NOT NULL,
+                     updated_at INTEGER NOT NULL,
+                     UNIQUE(connection_id, name)
+                 );
+                 PRAGMA user_version = 3;
+                 COMMIT;",
+            )
+            .map_err(io_err)?;
+        }
         Ok(())
     }
 
@@ -350,6 +371,10 @@ impl ConnectionStore {
 
     pub fn delete(&self, id: &str) -> AppResult<()> {
         let conn = self.lock()?;
+        // Its boards go first (their queries may hold values, like the history): on
+        // failure the connection stays, so the delete can be retried.
+        conn.execute("DELETE FROM boards WHERE connection_id = ?1", params![id])
+            .map_err(io_err)?;
         conn.execute("DELETE FROM connections WHERE id = ?1", params![id])
             .map_err(io_err)?;
         // The history of a connection goes with it (it may hold sensitive values).

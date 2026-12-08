@@ -15,7 +15,9 @@ use tablemax_lib::secrets::MemorySecretStore;
 use tablemax_lib::session_state;
 use tablemax_lib::ssh::config::SshConfigFile;
 use tablemax_lib::ssh::known_hosts::KnownHosts;
-use tablemax_lib::store::{ConnectionConfig, ConnectionStore, EnvTag, PasswordMode};
+use tablemax_lib::store::{
+    ConnectionConfig, ConnectionStore, EnvTag, PasswordMode, SCHEMA_VERSION,
+};
 
 fn entry(conn: &str, sql: &str, at: i64) -> NewHistoryEntry {
     NewHistoryEntry {
@@ -63,7 +65,7 @@ fn migration_v1_to_v2_keeps_connections() {
     }
     assert_eq!(user_version(&path), 1);
     let store = ConnectionStore::open(&path).unwrap();
-    assert_eq!(user_version(&path), 2);
+    assert_eq!(user_version(&path), SCHEMA_VERSION);
     assert_eq!(store.list().unwrap().len(), 1);
     assert_eq!(store.get("c1").unwrap().name, "old");
     // The new tables work, and reopening is a no-op.
