@@ -26,7 +26,8 @@
 //! Lost browse connection (any workspace): once the session reports it lost, a call on it
 //! saw `ConnectionLost`, or its tunnel died, the next `browse()` rebuilds it (once per
 //! loss, under the workspace's reconnect lock); reads (`on_browse`) retry once on the new
-//! connection, writes never do.
+//! connection, writes never do. [`SessionManager::reconnect_workspace`] (the user's
+//! Reconnect) closes everything of a live workspace and goes through the same rebuild.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -71,6 +72,8 @@ use crate::value::{CellValue, MAX_EDIT_BYTES, filtered_count_cap};
 
 /// `changes_apply` while another commit of the same workspace is running.
 pub const COMMIT_ALREADY_RUNNING: &str = "a commit is already running in this workspace";
+/// `reconnect_workspace` while a grid commit of the workspace is running.
+pub const RECONNECT_DURING_COMMIT: &str = "a commit is running in this workspace";
 
 /// How often a pending cancel is re-sent while the statement is still running.
 pub const CANCEL_RESEND_INTERVAL: Duration = Duration::from_millis(100);
@@ -1024,6 +1027,77 @@ impl SessionManager {
             t.close().await;
         }
         first_err.map_or(Ok(()), Err)
+    }
+
+    /// Reconnect (#123): drops every connection of the workspace and opens new ones with
+    /// the parameters it was opened with, under the same workspace id. Its SQL sessions are
+    /// closed, running batches cancelled first (a query tab opens a new session at its next
+    /// run); the browse query in flight is cancelled and the SSH tunnel closed. The browse
+    /// connection is then rebuilt as after a lost connection ([`Self::browse_any`]): a new
+    /// tunnel (the host key confirmed at opening must still match), the held secrets or the
+    /// keyring (only while the saved connection keeps the workspace's identity), the
+    /// switched-to database. The opened config stays, and with it the workspace's safe mode
+    /// (a loosening saved since still waits for the next open). Table metadata and
+    /// completion catalogs are dropped.
+    ///
+    /// Refused with `Invalid` ([`RECONNECT_DURING_COMMIT`]) while a grid commit runs, before
+    /// anything is closed: its outcome would become unknown. On failure the workspace stays
+    /// open with a lost browse connection (the next call retries), as after a lost connection.
+    pub async fn reconnect_workspace(&self, workspace_id: &str) -> AppResult<WorkspaceInfo> {
+        let (sessions, browse, slot) = {
+            let mut guard = self.state();
+            let st = &mut *guard;
+            let ws = st
+                .workspaces
+                .get_mut(workspace_id)
+                .ok_or_else(|| workspace_not_found(workspace_id))?;
+            if ws.applying.is_some() {
+                return Err(AppError::new(ErrorKind::Invalid, RECONNECT_DURING_COMMIT));
+            }
+            ws.browse_lost = true;
+            ws.table_info.clear();
+            ws.table_info_gen += 1;
+            let ids = std::mem::take(&mut ws.sql_sessions);
+            let (browse, slot) = (ws.browse.clone(), ws.tunnel.clone());
+            let sessions: Vec<_> = ids.iter().filter_map(|id| st.sessions.remove(id)).collect();
+            (sessions, browse, slot)
+        };
+        self.catalogs.invalidate(workspace_id);
+        for s in sessions {
+            let _ = shutdown_sql(&s).await;
+        }
+        // Bounded, as in `close_workspace`; `browse_any` closes the old connection once
+        // the new one is in place.
+        let _ = tokio::time::timeout(CANCEL_TIMEOUT, browse.base().canceller().cancel()).await;
+        drop(browse);
+        {
+            // Left in its slot, dead: `browse_any` replaces it (`revive_tunnel`).
+            let current = slot.lock().await;
+            if let Some(t) = current.as_ref() {
+                t.close().await;
+            }
+        }
+        let browse = self.browse_any(workspace_id).await?;
+        let (config, switched) = {
+            let st = self.state();
+            let ws = st
+                .workspaces
+                .get(workspace_id)
+                .ok_or_else(|| workspace_not_found(workspace_id))?;
+            (ws.config.clone(), ws.database.clone())
+        };
+        let database = match switched {
+            Some(db) => Some(db),
+            None => opened_database(&config, &browse).await,
+        };
+        Ok(WorkspaceInfo {
+            workspace_id: workspace_id.to_string(),
+            connection_id: config.id.clone(),
+            dialect: browse.sql().ok().map(|s| s.dialect()),
+            capabilities: workspace_capabilities(&config),
+            server_version: browse.base().server_version(),
+            database,
+        })
     }
 
     /// The workspace's current SSH tunnel (tests: simulate a dropped SSH connection).
@@ -2412,6 +2486,140 @@ mod tests {
                 .kind,
             ErrorKind::NotFound
         );
+    }
+
+    /// Reconnect (#123): same workspace id, new browse connection, SQL sessions closed (a
+    /// query tab opens a new one at its next run), table metadata dropped.
+    #[tokio::test]
+    async fn reconnect_workspace_reopens_its_connections_in_place() {
+        let fx = fixture();
+        let ws = sqlite_ws(&fx).await;
+        let id = ws.workspace_id.as_str();
+        let before = fx.mgr.browse(id).await.unwrap();
+        let sid = fx.mgr.open_sql_session(id).await.unwrap();
+        fx.mgr
+            .table_info(id, &obj(Some("main"), "items"))
+            .await
+            .unwrap();
+
+        let info = fx.mgr.reconnect_workspace(id).await.unwrap();
+        assert_eq!(info.workspace_id, ws.workspace_id);
+        assert_eq!(info.connection_id, ws.connection_id);
+        assert_eq!(info.dialect, Some(Dialect::Sqlite));
+        assert_eq!(info.capabilities, ws.capabilities);
+        assert!(!info.server_version.is_empty());
+
+        assert!(before.is_lost(), "the old browse connection is closed");
+        let after = fx.mgr.browse(id).await.unwrap();
+        assert!(!Arc::ptr_eq(&before, &after));
+        let objs = after.list_objects(None).await.unwrap();
+        assert!(objs.iter().any(|o| o.name == "items"), "{objs:?}");
+        let err = fx
+            .mgr
+            .execute_batch(&sid, sql(&["select 1"]), false, |_| {})
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::NotFound);
+        {
+            let st = fx.mgr.state();
+            assert!(st.workspaces[id].sql_sessions.is_empty());
+            assert!(st.workspaces[id].table_info.is_empty());
+            assert!(!st.sessions.contains_key(&sid));
+        }
+        let fresh = fx.mgr.open_sql_session(id).await.unwrap();
+        let c = Collector::new();
+        fx.mgr
+            .execute_batch(&fresh, sql(&["select 1"]), false, c.sink())
+            .await
+            .unwrap();
+        assert_eq!(c.all(), ["started0", "finished0", "batch:false"]);
+        assert_eq!(
+            fx.mgr.reconnect_workspace("nope").await.unwrap_err().kind,
+            ErrorKind::NotFound
+        );
+    }
+
+    /// A batch running when the workspace reconnects is cancelled first, not left behind.
+    #[tokio::test]
+    async fn reconnect_workspace_cancels_a_running_batch_first() {
+        let fx = fixture();
+        let ws = sqlite_ws(&fx).await;
+        let sid = fx.mgr.open_sql_session(&ws.workspace_id).await.unwrap();
+        let mut c = Collector::new();
+        let sink = c.sink();
+        let (mgr, s) = (fx.mgr.clone(), sid.clone());
+        let batch = tokio::spawn(async move {
+            mgr.execute_batch(&s, sql(&[INFINITE_CTE, "select 2"]), false, sink)
+                .await
+        });
+        c.wait_for("started0").await;
+        tokio::time::timeout(WAIT, fx.mgr.reconnect_workspace(&ws.workspace_id))
+            .await
+            .expect("reconnect timed out")
+            .unwrap();
+        tokio::time::timeout(WAIT, batch)
+            .await
+            .expect("batch did not stop")
+            .unwrap()
+            .unwrap();
+        assert_eq!(c.all(), ["started0", "failed0:Cancelled", "batch:true"]);
+    }
+
+    /// A grid commit's outcome must never become unknown because of a reconnect: refused,
+    /// and nothing is closed.
+    #[tokio::test]
+    async fn reconnect_workspace_is_refused_while_a_commit_runs() {
+        let fx = fixture();
+        let ws = sqlite_ws(&fx).await.workspace_id;
+        let before = fx.mgr.browse(&ws).await.unwrap();
+        let sid = fx.mgr.open_sql_session(&ws).await.unwrap();
+        let running = Arc::new(ApplyCtl::default());
+        fx.mgr.state().workspaces.get_mut(&ws).unwrap().applying = Some(running.clone());
+        let e = fx.mgr.reconnect_workspace(&ws).await.unwrap_err();
+        assert_eq!(
+            (e.kind, e.message.as_str()),
+            (ErrorKind::Invalid, RECONNECT_DURING_COMMIT)
+        );
+        assert!(!before.is_lost());
+        assert!(Arc::ptr_eq(&before, &fx.mgr.browse(&ws).await.unwrap()));
+        let c = Collector::new();
+        fx.mgr
+            .execute_batch(&sid, sql(&["select 1"]), false, c.sink())
+            .await
+            .unwrap();
+        assert_eq!(c.all(), ["started0", "finished0", "batch:false"]);
+    }
+
+    /// The workspace keeps the config it was opened with, so its safe mode: a loosening
+    /// saved since waits for the next open (Ruling R16), a reconnect is not one.
+    #[tokio::test]
+    async fn reconnect_workspace_keeps_the_opened_safe_mode() {
+        let fx = fixture();
+        let mut prod = sqlite_cfg(&fx);
+        prod.env_tag = EnvTag::Prod;
+        let saved = fx.mgr.save_connection(prod, None, None).await.unwrap();
+        let ws = fx
+            .mgr
+            .open_workspace(&saved.id, None, None, None)
+            .await
+            .unwrap();
+        let mut loosened = saved.clone();
+        loosened.env_tag = EnvTag::Local;
+        fx.mgr.save_connection(loosened, None, None).await.unwrap();
+
+        fx.mgr.reconnect_workspace(&ws.workspace_id).await.unwrap();
+        let sid = fx.mgr.open_sql_session(&ws.workspace_id).await.unwrap();
+        let e = fx
+            .mgr
+            .execute_batch(
+                &sid,
+                sql(&["UPDATE items SET name = 'z'"]),
+                false,
+                |_| {},
+            )
+            .await
+            .unwrap_err();
+        assert_eq!((e.kind, e.message.as_str()), (ErrorKind::ConfirmationRequired, "0"));
     }
 
     #[tokio::test]

@@ -200,6 +200,16 @@ pub async fn workspace_close(
     state.close_workspace(&workspace_id).await
 }
 
+/// Reconnect (#123): closes the workspace's connections (SQL sessions, browse connection,
+/// SSH tunnel) and opens new ones with the same parameters, under the same workspace id.
+#[tauri::command]
+pub async fn workspace_reconnect(
+    state: State<'_, SessionManager>,
+    workspace_id: String,
+) -> AppResult<WorkspaceInfo> {
+    state.reconnect_workspace(&workspace_id).await
+}
+
 /// Bytes per second moved by the workspace's network connections (#112), polled by the
 /// status pill; `null` when not counted (SQLite, MongoDB) or not known yet. Counts only.
 #[tauri::command]
