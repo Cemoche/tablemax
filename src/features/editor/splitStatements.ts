@@ -1,4 +1,6 @@
+import { strings } from "../../lib/strings";
 import type { Dialect } from "../../lib/types";
+import { type Token, isComment, isTsqlWs, tokenize } from "./sqlLexer";
 
 export type Statement = { text: string; from: number; to: number };
 
@@ -625,14 +627,254 @@ function scan(sql: string, dialect: Dialect, initialDelimiter: string): ScanResu
   return { statements: out, delimiter };
 }
 
+/*
+ * SQL Server (SQL Server step 1, Task 6). Everything below reads the tokens of `tokenize(sql,
+ * "sqlServer")`, so a `GO`, a `;` or a keyword inside a string, a bracketed or quoted name or
+ * a (nested) comment is never seen.
+ *
+ * - A batch is the text between two `GO` lines (`splitBatches`). Run All and Run Selection
+ *   send each batch as ONE text: T-SQL statements need no `;` between them, and variables and
+ *   `#temp` names live for a batch. The backend classifies and runs that whole text.
+ * - Run Current sends one statement (`splitStatements`): a batch is cut at the `;` outside
+ *   parentheses and outside `BEGIN … END` / `BEGIN TRY … END TRY` / `BEGIN CATCH … END CATCH`.
+ *   Nothing else cuts: `select 1 drop table t` is one text here, and the backend must read it
+ *   as the two statements it is.
+ */
+
+/** A batch may be repeated at most this many times (`GO 1000`). */
+const GO_MAX_COUNT = 1000;
+/** Upper bound of the batches one run sends (many `GO 1000` lines in a long script). */
+const MAX_BATCH_RUNS = 100_000;
+
+const isEol = (c: string | undefined) => c === undefined || c === "\n" || c === "\r";
+/** White space inside a line, as the lexer reads it (what it skips is never left on a GO line). */
+const isBlank = (c: string) => isTsqlWs(c) && !isEol(c);
+const upper = (sql: string, t: Token | undefined) => (t?.kind === "word" ? sql.slice(t.from, t.to).toUpperCase() : "");
+
+/**
+ * Is token `k` the `GO` of a batch separator line? The line holds only blanks, `GO` (any
+ * case), an optional count and an optional `--` comment (sqlcmd and SSMS: "a Transact-SQL
+ * statement cannot occupy the same line as a GO command; the line can contain comments").
+ * Returns the count as typed (null: none) and the index of the first token after the line.
+ */
+function goLine(sql: string, tokens: Token[], k: number): { count: string | null; next: number } | null {
+  const t = tokens[k];
+  if (t.kind !== "word" || t.to - t.from !== 2 || upper(sql, t) !== "GO") return null;
+  // Tokens never end with a line break, so a line break before the blanks is outside them all.
+  let j = t.from - 1;
+  while (j >= 0 && isBlank(sql[j])) j--;
+  if (j >= 0 && !isEol(sql[j])) return null;
+  const n = sql.length;
+  let p = t.to;
+  const blanks = () => {
+    while (p < n && isBlank(sql[p])) p++;
+  };
+  blanks();
+  let count: string | null = null;
+  if (p > t.to && sql[p] >= "0" && sql[p] <= "9") {
+    const start = p;
+    while (p < n && sql[p] >= "0" && sql[p] <= "9") p++;
+    count = sql.slice(start, p);
+    blanks();
+  }
+  if (sql.startsWith("--", p)) {
+    while (!isEol(sql[p])) p++;
+  }
+  if (!isEol(sql[p])) return null;
+  let next = k + 1;
+  while (next < tokens.length && tokens[next].from < p) next++;
+  return { count, next };
+}
+
+/** How many times a `GO <count>` line runs its batch; null when the count is out of range. */
+function goCount(count: string | null): number | null {
+  if (count === null) return 1;
+  const digits = count.replace(/^0+/, "");
+  const value = digits.length > 4 ? Number.POSITIVE_INFINITY : Number(digits || "0");
+  return value >= 1 && value <= GO_MAX_COUNT ? value : null;
+}
+
+/** Token ranges `[from, to)` of the batches of `sql`, with the count typed on their `GO` line. */
+function tsqlBatchRanges(sql: string, tokens: Token[]): { from: number; to: number; count: string | null }[] {
+  const out: { from: number; to: number; count: string | null }[] = [];
+  let from = 0;
+  let k = 0;
+  while (k < tokens.length) {
+    const go = goLine(sql, tokens, k);
+    if (!go) {
+      k++;
+      continue;
+    }
+    out.push({ from, to: k, count: go.count });
+    from = k = go.next;
+  }
+  out.push({ from, to: tokens.length, count: null });
+  return out;
+}
+
+type Span = { from: number; to: number };
+const statementOf = (sql: string, s: Span): Statement => ({ text: sql.slice(s.from, s.to), from: s.from, to: s.to });
+
+/**
+ * The text offsets of the tokens `[from, to)`, comments included; null when they hold no
+ * code (nothing, comments, or only `;`).
+ */
+function tokenSpan(sql: string, tokens: Token[], from: number, to: number): Span | null {
+  let code = false;
+  for (let k = from; k < to && !code; k++) code = !isComment(tokens[k]) && sql[tokens[k].from] !== ";";
+  return code ? { from: tokens[from].from, to: tokens[to - 1].to } : null;
+}
+
+/**
+ * The batches of a T-SQL script, in the order they run: a batch is the text between two `GO`
+ * lines, trimmed (`from` / `to` are offsets into `sql`). `GO n` repeats the batch before it
+ * `n` times; batches without code (empty, or comments only) are dropped. A `GO` line is not
+ * part of any batch and is never sent. A count outside 1…1000, or more than 100 000 batch
+ * runs in all, gives `error` (a string of `strings.sqlServer.editor`) and no batch at all.
+ */
+export function splitBatches(sql: string): { batches: Statement[]; error: string | null } {
+  const tokens = tokenize(sql, "sqlServer");
+  const batches: Statement[] = [];
+  for (const range of tsqlBatchRanges(sql, tokens)) {
+    const times = goCount(range.count);
+    if (times === null) return { batches: [], error: strings.sqlServer.editor.goCountTooLarge };
+    const span = tokenSpan(sql, tokens, range.from, range.to);
+    if (!span) continue;
+    if (batches.length + times > MAX_BATCH_RUNS) return { batches: [], error: strings.sqlServer.editor.tooManyBatches };
+    const batch = statementOf(sql, span);
+    for (let i = 0; i < times; i++) batches.push(batch);
+  }
+  return { batches, error: null };
+}
+
+/** Second word of a `BEGIN …` that is a statement, not the start of a block. */
+const BEGIN_STATEMENT = new Set(["TRAN", "TRANSACTION", "DISTRIBUTED", "DIALOG", "CONVERSATION"]);
+/** Modules: their definition is the rest of the batch (it must be alone in its batch). */
+const MODULE_KIND = new Set(["PROC", "PROCEDURE", "FUNCTION", "TRIGGER", "VIEW"]);
+type TsqlFrame = "block" | "try" | "catch" | "case";
+
+/** Adds the statements of the batch `tokens[from, to)` to `out`. */
+function tsqlStatements(sql: string, tokens: Token[], from: number, to: number, out: Span[]) {
+  const firstOfBatch = out.length;
+  /** Open `BEGIN` blocks and `CASE` expressions, innermost last. */
+  const frames: TsqlFrame[] = [];
+  /** Frames that are not `case`: a `;` inside one does not end the statement. */
+  let blocks = 0;
+  let paren = 0;
+  let module = false;
+  let start = from;
+  let firstWord: string | null = null;
+
+  /** Open TRY and CATCH blocks, so that an `END TRY` without its BEGIN searches nothing. */
+  const open = { try: 0, catch: 0 };
+  const push = (f: TsqlFrame) => {
+    frames.push(f);
+    if (f !== "case") blocks++;
+    if (f === "try" || f === "catch") open[f]++;
+  };
+  const pop = () => {
+    const f = frames.pop();
+    if (f !== "case") blocks--;
+    if (f === "try" || f === "catch") open[f]--;
+  };
+  /** The next token of code after `k` in the batch. */
+  const codeAfter = (k: number): number => {
+    let j = k + 1;
+    while (j < to && isComment(tokens[j])) j++;
+    return j;
+  };
+  const wordAfter = (k: number): string => {
+    const j = codeAfter(k);
+    return j < to ? upper(sql, tokens[j]) : "";
+  };
+  const flush = (end: number) => {
+    const stmt = start < end ? tokenSpan(sql, tokens, start, end) : null;
+    if (stmt) {
+      // `IF … <statement>; ELSE <statement>`: the ELSE cannot run without its IF.
+      if (firstWord === "ELSE" && out.length > firstOfBatch) out[out.length - 1].to = stmt.to;
+      else out.push(stmt);
+    }
+    firstWord = null;
+  };
+
+  for (let k = from; k < to; k++) {
+    const t = tokens[k];
+    if (isComment(t)) continue;
+    const word = upper(sql, t);
+    if (t.kind === "punct") {
+      const ch = sql[t.from];
+      if (ch === "(") paren++;
+      else if (ch === ")") paren = Math.max(0, paren - 1);
+      else if (ch === ";") {
+        if (!module && paren === 0 && blocks === 0) {
+          flush(k);
+          start = k + 1;
+          frames.length = 0; // only CASE frames here: the counters are at zero
+          continue;
+        }
+        // The end of a statement inside a block: a CASE left open cannot go on past it.
+        while (frames[frames.length - 1] === "case") pop();
+      }
+    }
+    if (firstWord === null) {
+      firstWord = word;
+      if (word === "CREATE" || word === "ALTER") {
+        let j = codeAfter(k);
+        if (word === "CREATE" && j < to && upper(sql, tokens[j]) === "OR" && wordAfter(j) === "ALTER") {
+          j = codeAfter(codeAfter(j));
+        }
+        module = j < to && MODULE_KIND.has(upper(sql, tokens[j]));
+      }
+    }
+    if (word === "BEGIN") {
+      const then = wordAfter(k);
+      if (then === "TRY") push("try");
+      else if (then === "CATCH") push("catch");
+      else if (!BEGIN_STATEMENT.has(then)) push("block");
+    } else if (word === "CASE") {
+      push("case");
+    } else if (word === "END") {
+      const then = wordAfter(k);
+      if (frames[frames.length - 1] === "case") {
+        // The END of the innermost CASE, whatever follows it (`CASE … END catch` is an alias).
+        pop();
+      } else if (then === "TRY" || then === "CATCH") {
+        // Closes that block and whatever was left open inside it.
+        const kind = then === "TRY" ? "try" : "catch";
+        const at = open[kind] > 0 ? frames.lastIndexOf(kind) : -1;
+        while (at >= 0 && frames.length > at) pop();
+      } else if (then !== "CONVERSATION" && frames[frames.length - 1] === "block") {
+        // `END CONVERSATION` is a statement; a plain END closes a plain BEGIN only.
+        pop();
+      }
+    }
+  }
+  flush(to);
+}
+
+function splitTsql(sql: string): Statement[] {
+  const tokens = tokenize(sql, "sqlServer");
+  const out: Span[] = [];
+  for (const range of tsqlBatchRanges(sql, tokens)) tsqlStatements(sql, tokens, range.from, range.to, out);
+  return out.map((span) => statementOf(sql, span));
+}
+
 /**
  * Splits a script into single statements on top-level delimiters (`;`, or the one set
  * by a MySQL `DELIMITER` line), skipping quoted strings/identifiers, comments,
  * (PostgreSQL) dollar-quoted bodies and the body of compound statements. Statements are
  * trimmed, lack their final delimiter, and empty or comment-only ones are dropped.
  * `from`/`to` are offsets into `sql` (to exclusive).
+ *
+ * SQL Server: the script is first cut into batches at its `GO` lines, then each batch at the
+ * `;` outside parentheses and outside `BEGIN … END` blocks (TRY / CATCH included; `BEGIN
+ * TRAN[SACTION]`, `BEGIN DISTRIBUTED`, `BEGIN DIALOG` and `BEGIN CONVERSATION` open nothing).
+ * A statement that starts with `CREATE [OR ALTER]` / `ALTER` + `PROC[EDURE]`, `FUNCTION`,
+ * `TRIGGER` or `VIEW` runs to the end of its batch, and one that starts with `ELSE` is joined
+ * to the statement before it. Statements written without `;` stay together.
  */
 export function splitStatements(sql: string, dialect: Dialect, opts: SplitOptions = {}): Statement[] {
+  if (dialect === "sqlServer") return splitTsql(sql);
   return scan(sql, dialect, opts.delimiter ?? ";").statements;
 }
 
