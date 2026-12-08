@@ -127,11 +127,11 @@ impl SqliteSession {
     }
 }
 
-/// Columns of one catalog object, in definition order. An error of the object's own
-/// definition (SQLITE_ERROR: a view whose base table was dropped, a virtual table whose
-/// module is not loaded) lists it without columns instead of failing the whole catalog;
-/// any other error (cancelled, busy, I/O, corrupt…) fails the catalog, so a partial one
-/// is never cached as complete.
+/// Columns of one catalog object, in definition order. A problem of the object itself (a
+/// view whose base table was dropped, a virtual table whose module is not loaded, a
+/// column name that is not UTF-8) lists it without columns instead of failing the whole
+/// catalog; a database error other than SQLITE_ERROR (cancelled, busy, I/O, corrupt, out
+/// of memory) fails the catalog, so a partial one is never cached as complete.
 fn object_columns(c: &Connection, schema: &str, name: &str) -> AppResult<Vec<CatalogColumn>> {
     let read = || -> rusqlite::Result<Vec<CatalogColumn>> {
         let mut st = c.prepare("SELECT name, type FROM pragma_table_info(?1, ?2) ORDER BY cid")?;
@@ -144,12 +144,13 @@ fn object_columns(c: &Connection, schema: &str, name: &str) -> AppResult<Vec<Cat
         .collect()
     };
     match read() {
-        Err(rusqlite::Error::SqliteFailure(f, _))
-            if f.extended_code & 0xff == rusqlite::ffi::SQLITE_ERROR =>
+        Ok(cols) => Ok(cols),
+        Err(rusqlite::Error::SqliteFailure(f, msg))
+            if f.extended_code & 0xff != rusqlite::ffi::SQLITE_ERROR =>
         {
-            Ok(Vec::new())
+            Err(map_err(rusqlite::Error::SqliteFailure(f, msg)))
         }
-        other => other.map_err(map_err),
+        Err(_) => Ok(Vec::new()),
     }
 }
 
@@ -724,7 +725,7 @@ mod tests {
     }
 
     #[test]
-    fn object_columns_tolerates_only_a_broken_definition() {
+    fn object_columns_fails_only_on_a_database_error() {
         let c = Connection::open_in_memory().unwrap();
         c.execute_batch(
             "CREATE TABLE a (id INTEGER, v TEXT);
@@ -744,5 +745,35 @@ mod tests {
         c.get_interrupt_handle().interrupt();
         let e = object_columns(&c, "main", "b").unwrap_err();
         assert_eq!(e.kind, ErrorKind::Cancelled, "{}", e.message);
+    }
+
+    /// A column name that is not valid UTF-8 (a file written by another tool) lists its
+    /// table without columns: the other objects keep theirs.
+    #[tokio::test]
+    async fn a_column_name_that_is_not_utf8_lists_its_table_without_columns() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.db");
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(
+                "CREATE TABLE bad (x INTEGER);
+                 CREATE TABLE good (k INTEGER);
+                 PRAGMA writable_schema = ON;
+                 UPDATE sqlite_schema
+                    SET sql = 'CREATE TABLE bad (\"' || CAST(X'FF' AS TEXT) || '\" INTEGER)'
+                  WHERE name = 'bad';",
+            )
+            .unwrap();
+        }
+        let c = Connection::open(&path).unwrap();
+        assert!(object_columns(&c, "main", "bad").unwrap().is_empty());
+        let s = connect_sqlite(&path).await.unwrap();
+        let cat = s.catalog(None).await.unwrap();
+        let got: Vec<(&str, usize)> = cat
+            .tables
+            .iter()
+            .map(|t| (t.name.as_str(), t.columns.len()))
+            .collect();
+        assert_eq!(got, [("bad", 0), ("good", 1)]);
     }
 }
