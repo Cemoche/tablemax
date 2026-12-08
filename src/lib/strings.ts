@@ -495,6 +495,8 @@ export const strings = {
     editorLabel: "Cell value",
     editorLoading: "loading…",
     editorLoadFailed: (message: string) => `Could not load the full value: ${message}`,
+    /** A Duplicate whose long values were still loading when a commit started. */
+    duplicateNotAdded: "The duplicate was not added: a commit started while its values were loading.",
     menuLabel: "Row actions",
     /** The cell menu of a query result (read-only). */
     resultMenuLabel: "Result actions",
@@ -863,6 +865,10 @@ export const strings = {
     shortcutCollision: (label: string) => `Also used by ${label}. Change this shortcut or reset it.`,
     /** Who keeps a grid key (#149), in `shortcutConflict` / `shortcutCollision`. */
     gridKeysOwner: "the data grid",
+    /** Who keeps a key of CodeMirror's own (#41), in `shortcutConflict` / `shortcutCollision`. */
+    editorKeysOwner: "the SQL editor",
+    /** Who keeps Ctrl+C / X / V (#41), in `shortcutConflict` / `shortcutCollision`. */
+    clipboardKeysOwner: "copy, cut and paste",
     about: "About",
     version: "Version",
     versionUnknown: "…",

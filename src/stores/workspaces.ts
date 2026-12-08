@@ -341,6 +341,7 @@ export function sqlCapabilities(dialect: Dialect): Capabilities {
     throughput: dialect !== "sqlite",
     structureEditing: STRUCTURE_EDITING[dialect],
     boards: false,
+    processes: false,
   };
 }
 
@@ -356,6 +357,7 @@ export const documentCapabilities: Capabilities = {
   throughput: false,
   structureEditing: false,
   boards: false,
+  processes: false,
 };
 
 /**
@@ -513,13 +515,17 @@ function mergePanes(w: Workspace): Workspace {
 
 /**
  * Restores the split invariants (see `SplitLayout`) on a workspace from elsewhere (the
- * session, tests): a split that makes no sense is dropped, its ratio clamped; a pane
- * without tabs ends it; `pane: 1` without a split is dropped; active tabs outside their
- * pane are taken from the pane's mru; extra preview tabs of a pane are pinned. A
- * consistent workspace comes back unchanged (the same object).
+ * session, tests): a `pane` other than exactly 1 is dropped (the tab is in pane 0); a split
+ * that makes no sense is dropped, its ratio clamped; a pane without tabs ends it; `pane: 1`
+ * without a split is dropped; active tabs outside their pane are taken from the pane's mru;
+ * extra preview tabs of a pane are pinned. A consistent workspace comes back unchanged (the
+ * same object), so normalizing twice changes nothing more.
  */
 export function normalizeSplit(w0: Workspace): Workspace {
   let w = w0;
+  if (w.tabs.some((t) => t.pane !== undefined && t.pane !== 1)) {
+    w = { ...w, tabs: w.tabs.map((t) => (t.pane === 1 ? t : unpane(t))) };
+  }
   const s = w.split;
   if (s) {
     const valid = (s.direction === "right" || s.direction === "down") && (s.focused === 0 || s.focused === 1);

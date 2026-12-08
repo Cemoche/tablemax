@@ -1,5 +1,5 @@
 import { act, render, screen } from "@testing-library/react";
-import { beforeEach, expect, test } from "vitest";
+import { beforeEach, expect, onTestFinished, test } from "vitest";
 import { DEFAULT_SETTINGS, useSettings } from "../../stores/settings";
 import { type Workspace, useWorkspaces } from "../../stores/workspaces";
 import { TabSwitcher } from "./TabSwitcher";
@@ -150,4 +150,41 @@ test("held Ctrl+Tab repeats are prevented (the Tab never moves focus) without ad
   // A repeat arriving with the list closed (e.g. after Escape) is prevented too, opening nothing.
   expect(fire({ repeat: true }).defaultPrevented).toBe(true);
   expect(screen.queryByRole("listbox")).toBeNull();
+});
+
+test("the window losing the focus cancels the switch: the Ctrl release never comes", () => {
+  render(<TabSwitcher workspace={workspace} />);
+  ctrlTab();
+  expect(screen.getByRole("listbox")).toBeInTheDocument();
+  act(() => {
+    window.dispatchEvent(new Event("blur"));
+  });
+  expect(screen.queryByRole("listbox")).toBeNull();
+  releaseCtrl();
+  expect(active()).toBe("c");
+});
+
+test("a modal opening mid-hold cancels the switch: no tab changes behind it (#41)", () => {
+  const modal = document.createElement("div");
+  modal.setAttribute("aria-modal", "true");
+  onTestFinished(() => modal.remove());
+  render(<TabSwitcher workspace={workspace} />);
+  ctrlTab();
+  document.body.appendChild(modal);
+  releaseCtrl();
+  expect(screen.queryByRole("listbox")).toBeNull();
+  expect(active()).toBe("c");
+  // Another Tab while the modal is up closes the list too, and is left to the modal.
+  modal.remove();
+  ctrlTab();
+  expect(selected()).toHaveTextContent("Alpha");
+  document.body.appendChild(modal);
+  const e = new KeyboardEvent("keydown", { code: "Tab", key: "Tab", ctrlKey: true, cancelable: true });
+  act(() => {
+    window.dispatchEvent(e);
+  });
+  expect(e.defaultPrevented).toBe(false);
+  expect(screen.queryByRole("listbox")).toBeNull();
+  releaseCtrl();
+  expect(active()).toBe("c");
 });

@@ -403,6 +403,8 @@ export function SqlEditor({
         autocompletion: false,
         defaultKeymap: false,
         completionKeymap: false,
+        // No fold gutter, and Ctrl+Shift+[ / ] are the workspace keys off macOS (#41).
+        foldKeymap: false,
       }}
       onChange={onChange}
       onCreateEditor={(view) => {
