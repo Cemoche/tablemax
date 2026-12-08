@@ -344,6 +344,7 @@ async fn connect(
     traffic: Option<&Arc<Traffic>>,
 ) -> AppResult<AnySession> {
     check_mongo_config(cfg)?;
+    check_redis_config(cfg)?;
     let mut params = connect_params(cfg, password, tunnel);
     if tunnel.is_none() && counted(cfg) {
         params.traffic = traffic.cloned();
@@ -413,6 +414,45 @@ fn check_mongo_config_with(cfg: &ConnectionConfig, enabled: bool) -> AppResult<(
             ErrorKind::Invalid,
             "the MongoDB settings of this connection are missing",
         ));
+    }
+    Ok(())
+}
+
+/// [`check_redis_config_with`] with the `redis` experimental flag.
+fn check_redis_config(cfg: &ConnectionConfig) -> AppResult<()> {
+    check_redis_config_with(cfg, crate::flags::experimental("redis"))
+}
+
+/// Longest Redis key separator, in characters (spec R7).
+const REDIS_SEPARATOR_MAX_CHARS: usize = 8;
+
+/// Refuses a Redis connection (to save, test or open) while the feature is off
+/// (`enabled`), with a TLS mode the driver does not offer, a database that is not an
+/// index (`""` or absent = 0), or a key separator with a `\` or longer than
+/// [`REDIS_SEPARATOR_MAX_CHARS`]. Other drivers pass.
+fn check_redis_config_with(cfg: &ConnectionConfig, enabled: bool) -> AppResult<()> {
+    if cfg.kind != DriverKind::Redis {
+        return Ok(());
+    }
+    crate::flags::ensure_redis_enabled(enabled)?;
+    let invalid = |m: &str| Err(AppError::new(ErrorKind::Invalid, m));
+    if !driver::tls::ssl_modes_for(cfg.kind).contains(&cfg.ssl.mode) {
+        return invalid(
+            "Redis connections support the TLS modes disable, require, verify-ca and verify-full only",
+        );
+    }
+    let db = cfg.database.as_deref().unwrap_or_default();
+    let index = db.bytes().all(|b| b.is_ascii_digit()) && db.parse::<u32>().is_ok();
+    if !db.is_empty() && !index {
+        return invalid("the Redis database must be a number (0, 1, 2…)");
+    }
+    if let Some(redis) = &cfg.redis {
+        if redis.separator.contains('\\') {
+            return invalid("the key separator cannot contain a backslash");
+        }
+        if redis.separator.chars().count() > REDIS_SEPARATOR_MAX_CHARS {
+            return invalid("the key separator is 8 characters at most");
+        }
     }
     Ok(())
 }
@@ -646,6 +686,7 @@ impl SessionManager {
         ssh_secret: Option<String>,
     ) -> AppResult<ConnectionConfig> {
         check_mongo_config(&cfg)?;
+        check_redis_config(&cfg)?;
         let (st, sec) = (self.store.clone(), self.secrets.clone());
         blocking(move || store::save_connection(&st, sec.as_ref(), cfg, password, ssh_secret)).await
     }
@@ -818,8 +859,10 @@ impl SessionManager {
         let Some(ssh) = ssh_of(cfg) else {
             return Ok(None);
         };
-        // Nothing reaches the SSH server for a MongoDB connection that would be refused.
+        // Nothing reaches the SSH server for a MongoDB or Redis connection that would be
+        // refused.
         check_mongo_tunnel_with(cfg, crate::flags::experimental("mongodb"))?;
+        check_redis_config(cfg)?;
         with_ssh_timeout(async {
             let secret = self.resolve_ssh_secret(cfg, ssh, ssh_secret).await?;
             let (config, ssh) = (self.ssh_config.clone(), ssh.clone());
@@ -2085,7 +2128,9 @@ mod tests {
     use crate::driver::tls::{SslConfig, SslMode};
     use crate::driver::{Canceller, DbObject, ObjectKind, ObjectRef, SortDir};
     use crate::secrets::{MemorySecretStore, SecretKey, SecretKind};
-    use crate::store::{EnvTag, MongoAuth, MongoSettings, PasswordMode, SshAuth, SshSettings};
+    use crate::store::{
+        EnvTag, MongoAuth, MongoSettings, PasswordMode, RedisSettings, SshAuth, SshSettings,
+    };
     use crate::value::{CellValue, EXACT_COUNT_THRESHOLD};
 
     const WAIT: Duration = Duration::from_secs(10);
@@ -2148,6 +2193,7 @@ mod tests {
             ssh: None,
             safe_mode: None,
             mongo: None,
+            redis: None,
         }
     }
 
@@ -2635,7 +2681,7 @@ mod tests {
         assert_eq!(
             info,
             serde_json::json!({"workspaceId": "w", "connectionId": "c", "dialect": "sqlite", "serverVersion": "3", "database": null,
-                "capabilities": {"sqlEditor": true, "gridEditing": true, "routines": true, "ddl": true,
+                "capabilities": {"keyValue": false, "sqlEditor": true, "gridEditing": true, "routines": true, "ddl": true,
                     "foreignKeys": true, "documents": false, "databaseSwitch": false,
                     "throughput": false, "boards": false,
                     "structureEditing": driver::structure_editing_ready(DriverKind::Sqlite),
@@ -4160,6 +4206,90 @@ mod tests {
         assert!(err.message.contains("MongoDB settings"), "{}", err.message);
         // Other drivers are not concerned, flag or not.
         check_mongo_config_with(&cfg(DriverKind::Postgres, PasswordMode::Ask), false).unwrap();
+    }
+
+    fn redis_cfg() -> ConnectionConfig {
+        let mut c = cfg(DriverKind::Redis, PasswordMode::None);
+        c.port = 6379;
+        c.database = Some("3".into());
+        c.ssl = SslConfig {
+            mode: SslMode::Disable,
+            ..Default::default()
+        };
+        c.redis = Some(RedisSettings::default());
+        c
+    }
+
+    #[test]
+    fn redis_config_checks() {
+        let ok = redis_cfg();
+        check_redis_config_with(&ok, true).unwrap();
+        let err = check_redis_config_with(&ok, false).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Invalid);
+        assert!(err.message.contains("experimental"), "{}", err.message);
+
+        let with = |f: &dyn Fn(&mut ConnectionConfig)| {
+            let mut c = redis_cfg();
+            f(&mut c);
+            check_redis_config_with(&c, true)
+        };
+        for mode in [
+            SslMode::Disable,
+            SslMode::Require,
+            SslMode::VerifyCa,
+            SslMode::VerifyFull,
+        ] {
+            with(&|c| c.ssl.mode = mode).unwrap();
+        }
+        let err = with(&|c| c.ssl.mode = SslMode::Prefer).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Invalid);
+        assert!(err.message.contains("TLS modes"), "{}", err.message);
+
+        for db in [None, Some(""), Some("0"), Some("15"), Some("4294967295")] {
+            with(&|c| c.database = db.map(Into::into)).unwrap();
+        }
+        for db in ["x", "-1", "+1", " 1", "1.5", "4294967296", "db3"] {
+            let err = with(&|c| c.database = Some(db.into())).unwrap_err();
+            assert_eq!(err.kind, ErrorKind::Invalid, "{db:?}");
+            assert!(err.message.contains("database"), "{}", err.message);
+        }
+
+        let separator = |sep: &str| {
+            Some(RedisSettings {
+                separator: sep.into(),
+            })
+        };
+        for sep in ["", ":", "::", "/", "12345678", "éééééééé"] {
+            with(&|c| c.redis = separator(sep)).unwrap();
+        }
+        for sep in ["\\", "a\\b", "123456789"] {
+            let err = with(&|c| c.redis = separator(sep)).unwrap_err();
+            assert_eq!(err.kind, ErrorKind::Invalid, "{sep:?}");
+            assert!(err.message.contains("separator"), "{}", err.message);
+        }
+        // Without settings: the defaults (":").
+        with(&|c| c.redis = None).unwrap();
+        // Other drivers are not concerned, flag or not.
+        check_redis_config_with(&cfg(DriverKind::Postgres, PasswordMode::Ask), false).unwrap();
+        check_redis_config_with(&mongo_cfg(SslMode::Prefer), false).unwrap();
+    }
+
+    /// With the flag off (it is unless `TABLEMAX_EXPERIMENTAL` names `redis`), saving a
+    /// Redis connection is refused before anything is stored.
+    #[tokio::test]
+    async fn redis_save_is_refused_without_the_flag() {
+        if crate::flags::experimental("redis") {
+            return;
+        }
+        let fx = fixture();
+        let err = fx
+            .mgr
+            .save_connection(redis_cfg(), None, None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Invalid);
+        assert!(err.message.contains("experimental"), "{}", err.message);
+        assert!(fx.mgr.list_connections().await.unwrap().is_empty());
     }
 
     fn unreachable_ssh() -> SshSettings {

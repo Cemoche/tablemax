@@ -159,6 +159,7 @@ fn history_record_many_only_existing_skips_a_deleted_connection() {
         ssh: None,
         safe_mode: None,
         mongo: None,
+        redis: None,
     };
     store.upsert(&kept).unwrap();
     kept.id = "gone".into();
@@ -539,6 +540,7 @@ fn sqlite_cfg(fx: &Fx) -> ConnectionConfig {
         ssh: None,
         safe_mode: None,
         mongo: None,
+        redis: None,
     }
 }
 
