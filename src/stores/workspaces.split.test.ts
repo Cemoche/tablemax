@@ -696,9 +696,13 @@ function broken(w: Workspace): string[] {
   return out;
 }
 
+/** The walk's seed (a failure prints it, with the last actions taken). */
+const WALK_SEED = 17;
+
 test("split_invariants_hold_after_every_action", async () => {
+  vi.mocked(ipc.workspaceSwitchDatabase).mockImplementation(async (_ws, database) => info({ database }));
   const id = await open();
-  const random = seededRandom(17);
+  const random = seededRandom(WALK_SEED);
   const pick = <T>(xs: readonly T[]): T => xs[Math.floor(random() * xs.length)];
   // A pane first, then one of its tabs: a pane's last tab comes up often.
   const anyTab = () => {
@@ -706,36 +710,121 @@ test("split_invariants_hold_after_every_action", async () => {
     const tabs = paneTabs(w, w.split ? pick([0, 1] as const) : 0);
     return tabs.length ? pick(tabs).id : (w.tabs[0]?.id ?? "none");
   };
+  const pending = (tabId: string) => usePendingChanges.getState().count(tabId);
+  /** A tab as the failure message names it: its title (tables and query tabs have unique ones). */
+  const label = (tabId: string) => ws().tabs.find((t) => t.id === tabId)?.title ?? tabId;
+  /** Every action taken, with its arguments, for the failure message. */
+  const log: string[] = [];
+  const note = (what: string) => log.push(what);
+  const onTab = (name: string, act: (tabId: string) => unknown) => () => {
+    const t = anyTab();
+    note(`${name}(${label(t)})`);
+    return act(t);
+  };
   const names = ["a", "b", "c", "d", "e", "f", "g"];
-  const actions: Record<string, () => void> = {
-    openTable: () => s().openTableTab(id, table(pick(names))),
-    preview: () => s().openTableTab(id, table(pick(names)), { preview: true }),
-    query: () => s().openQueryTab(id),
-    close: () => s().closeTab(id, anyTab()),
-    move: () => s().moveTabToOtherPane(id, anyTab()),
-    split: () => s().splitPane(id, pick(["right", "down"] as const)),
-    closeSplit: () => s().closeSplit(id),
-    focus: () => (random() < 0.5 ? s().focusOtherPane(id) : s().focusPane(id, pick([0, 1] as const))),
-    navigate: () => s().navigate(id, pick([-1, 1] as const)),
-    cycle: () => s().cycleTab(id, pick([-1, 1] as const)),
-    activate: () => s().activateTab(id, anyTab()),
-    goto: () => s().activateTabAt(id, Math.floor(random() * 4)),
+  const actions: Record<string, () => unknown> = {
+    openTable: () => {
+      const n = pick(names);
+      note(`openTableTab(${n})`);
+      s().openTableTab(id, table(n));
+    },
+    preview: () => {
+      const n = pick(names);
+      note(`openTableTab(${n}, preview)`);
+      s().openTableTab(id, table(n), { preview: true });
+    },
+    query: () => {
+      note("openQueryTab()");
+      s().openQueryTab(id);
+    },
+    close: onTab("closeTab", (t) => s().closeTab(id, t)),
+    closeOthers: onTab("closeOtherTabs", (t) => s().closeOtherTabs(id, t)),
+    // A pending edit (it pins a preview tab), then the close gate's two answers.
+    pending: onTab("addInsert", (t) => {
+      const tab = ws().tabs.find((x) => x.id === t);
+      if (tab?.kind === "table") usePendingChanges.getState().addInsert(t, tab.object);
+    }),
+    confirm: () => {
+      const req = s().closeRequest;
+      note(`confirmClose(${req ? (req.tabIds ?? [req.tabId ?? "workspace"]).map(label).join(", ") : "nothing asked"})`);
+      return s().confirmClose();
+    },
+    cancel: () => {
+      note("cancelClose()");
+      s().cancelClose();
+    },
+    switchDatabase: () => {
+      const db = pick(["app", "other"]);
+      note(`switchDatabase(${db})`);
+      // Refused while a table tab has pending changes.
+      return s().switchDatabase(id, db).catch(() => {});
+    },
+    move: onTab("moveTabToOtherPane", (t) => s().moveTabToOtherPane(id, t)),
+    split: () => {
+      const dir = pick(["right", "down"] as const);
+      note(`splitPane(${dir})`);
+      s().splitPane(id, dir);
+    },
+    closeSplit: () => {
+      note("closeSplit()");
+      s().closeSplit(id);
+    },
+    focus: () => {
+      if (random() < 0.5) {
+        note("focusOtherPane()");
+        s().focusOtherPane(id);
+      } else {
+        const p = pick([0, 1] as const);
+        note(`focusPane(${p})`);
+        s().focusPane(id, p);
+      }
+    },
+    navigate: () => {
+      const dir = pick([-1, 1] as const);
+      note(`navigate(${dir})`);
+      s().navigate(id, dir);
+    },
+    cycle: () => {
+      const dir = pick([-1, 1] as const);
+      note(`cycleTab(${dir})`);
+      s().cycleTab(id, dir);
+    },
+    activate: onTab("activateTab", (t) => s().activateTab(id, t)),
+    goto: () => {
+      const i = Math.floor(random() * 4);
+      note(`activateTabAt(${i})`);
+      s().activateTabAt(id, i);
+    },
   };
   // Closing twice as often as the rest keeps the panes small.
   const kinds = [...Object.keys(actions), "close"];
   const seen = new Set<string>();
+  /** What the walk went through, besides each kind of action. */
+  const reached = new Set<string>();
   let splitSteps = 0;
-  for (let step = 0; step < 500; step++) {
+  for (let step = 0; step < 800; step++) {
     const kind = pick(kinds);
     const before = ws();
-    actions[kind]();
+    const request = s().closeRequest;
+    const counts = new Map(before.tabs.map((t) => [t.id, pending(t.id)]));
+    const target = log.length;
+    await actions[kind]();
     const after = ws();
-    const where = `step ${step} (${kind})`;
+    const where = `seed ${WALK_SEED}, step ${step} (${kind}); last actions:\n  ${log.slice(-10).join("\n  ")}`;
+    expect(log.length, where).toBe(target + 1);
     expect(broken(after), where).toEqual([]);
-    // No tab lost but by closeTab, or by a single click replacing the focused pane's preview.
     const lost = before.tabs.filter((t) => !after.tabs.some((x) => x.id === t.id));
+    // No tab lost but by a close, a database switch (its table tabs), or a single click
+    // replacing the focused pane's preview tab.
     if (kind === "close") {
       expect(lost.length, where).toBeLessThanOrEqual(1);
+    } else if (kind === "confirm") {
+      const asked = request ? (request.tabIds ?? [request.tabId]) : [];
+      for (const t of lost) expect(asked, where).toContain(t.id);
+    } else if (kind === "closeOthers") {
+      expect(new Set(lost.map((t) => paneOf(t))).size, where).toBeLessThanOrEqual(1);
+    } else if (kind === "switchDatabase") {
+      for (const t of lost) expect(t.kind, where).toBe("table");
     } else if (kind === "preview" || kind === "navigate") {
       expect(lost.length, where).toBeLessThanOrEqual(1);
       for (const t of lost) {
@@ -745,8 +834,18 @@ test("split_invariants_hold_after_every_action", async () => {
     } else {
       expect(lost, where).toEqual([]);
     }
+    // Pending changes go only with their tab, and only after the user agreed to discard them.
+    for (const t of lost) if ((counts.get(t.id) ?? 0) > 0) expect(kind, where).toBe("confirm");
+    if (kind === "confirm" && lost.some((t) => (counts.get(t.id) ?? 0) > 0)) reached.add("discarded");
+    if (kind === "cancel" && request) reached.add("cancelled");
+    if (kind === "closeOthers" && s().closeRequest?.tabIds) reached.add("asked for others");
+    if (kind === "switchDatabase") reached.add(lost.length > 0 ? "switched" : [...counts.values()].some((n) => n > 0) ? "switch refused" : "switch");
+    for (const t of after.tabs) {
+      const was = counts.get(t.id);
+      if (was !== undefined && kind !== "pending") expect(pending(t.id), `${where}: ${label(t.id)}`).toBe(was);
+    }
     // I4: a pane emptied by a close or a move ends the split.
-    if ((kind === "close" || kind === "move") && before.split && after.split) {
+    if (["close", "closeOthers", "confirm", "move"].includes(kind) && before.split && after.split) {
       for (const p of [0, 1] as const) {
         if (paneTabs(before, p).length > 0) expect(paneTabs(after, p).length, `${where}: pane ${p} emptied`).toBeGreaterThan(0);
       }
@@ -754,7 +853,10 @@ test("split_invariants_hold_after_every_action", async () => {
     if (after.split) splitSteps++;
     seen.add(kind);
   }
-  // The walk did exercise the split.
+  // The walk did exercise the split, and the close gate both ways.
   expect(seen.size).toBe(Object.keys(actions).length);
-  expect(splitSteps).toBeGreaterThan(100);
+  expect([...reached].sort()).toEqual(
+    expect.arrayContaining(["asked for others", "cancelled", "discarded", "switch refused", "switched"]),
+  );
+  expect(splitSteps).toBeGreaterThan(150);
 });
