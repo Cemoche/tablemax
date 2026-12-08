@@ -225,7 +225,8 @@ struct Reconnect {
 
 impl Reconnect {
     /// Points `config` at the switched-to database. Call after `unbind_stale_keyring`,
-    /// which compares `config` with the saved connection.
+    /// and read the secrets with the config from before: both compare it with the saved
+    /// connection.
     fn apply_database(&mut self) {
         if let Some(db) = self.database.take() {
             self.config.database = Some(db);
@@ -749,10 +750,11 @@ impl SessionManager {
     /// Password for connecting with `cfg`: SQLite → always none (the keyring is never
     /// touched); `None` mode → none; `Ask` → the argument or an Auth error (before any
     /// network I/O); `Keyring` → the argument if given, else the stored secret (only for
-    /// saved configs, i.e. non-empty id).
+    /// saved configs, i.e. non-empty id, still having `cfg`'s identity: see
+    /// [`Self::bound_secret`]; otherwise Auth "password required").
     ///
-    /// `cfg` must be the stored config for `cfg.id` (or have an empty id): callers
-    /// holding a frontend-supplied config check `same_identity` first.
+    /// Callers holding a frontend-supplied config check `same_identity` first, to fail
+    /// before any I/O; the keyring read checks it again.
     async fn resolve_password(
         &self,
         cfg: &ConnectionConfig,
@@ -770,18 +772,17 @@ impl SessionManager {
                 if password.is_some() || cfg.id.is_empty() {
                     return Ok(password);
                 }
-                let secrets = self.secrets.clone();
-                let key = SecretKey::new(cfg.id.clone(), SecretKind::DbPassword);
-                blocking(move || secrets.get(&key)).await
+                self.bound_secret(cfg, SecretKind::DbPassword)
+                    .await?
+                    .ok_or_else(|| AppError::new(ErrorKind::Auth, "password required"))
             }
         }
     }
 
     /// SSH secret for `ssh` (password or passphrase; none for the agent): the argument
     /// if given (whatever the mode), else the stored secret in `Keyring` mode for saved
-    /// configs (non-empty id), else none.
-    ///
-    /// Same contract as [`Self::resolve_password`] for `cfg`.
+    /// configs (non-empty id) still having `cfg`'s identity ([`Self::bound_secret`]),
+    /// else none.
     async fn resolve_ssh_secret(
         &self,
         cfg: &ConnectionConfig,
@@ -794,9 +795,32 @@ impl SessionManager {
         if secret.is_some() || ssh.secret_mode != PasswordMode::Keyring || cfg.id.is_empty() {
             return Ok(secret);
         }
-        let secrets = self.secrets.clone();
-        let key = SecretKey::new(cfg.id.clone(), kind);
-        blocking(move || secrets.get(&key)).await
+        Ok(self.bound_secret(cfg, kind).await?.flatten())
+    }
+
+    /// The keyring secret `kind` of the saved connection `cfg.id`, read only while that
+    /// connection still has `cfg`'s identity (`same_identity`); `None` when it does not
+    /// (edited to another target, or deleted), and then nothing is read. The check and
+    /// the read run in one blocking call right before connecting: a reconnect checks the
+    /// identity earlier ([`Self::unbind_stale_keyring`]), then may wait for the reconnect
+    /// lock and a tunnel reopen, and an edit made meanwhile must not send the new target's
+    /// secret to the old one.
+    async fn bound_secret(
+        &self,
+        cfg: &ConnectionConfig,
+        kind: SecretKind,
+    ) -> AppResult<Option<Option<String>>> {
+        let (store, secrets, cfg) = (self.store.clone(), self.secrets.clone(), cfg.clone());
+        blocking(move || {
+            match store.get(&cfg.id) {
+                Ok(saved) if same_identity(&saved, &cfg) => {}
+                Ok(_) => return Ok(None),
+                Err(e) if e.kind == ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(e),
+            }
+            secrets.get(&SecretKey::new(cfg.id, kind)).map(Some)
+        })
+        .await
     }
 
     /// Opens the SSH tunnel of `cfg` to its DB `host:port`, or `None` without SSH.
@@ -1112,7 +1136,8 @@ impl SessionManager {
     /// another target and must never be read for this one. Then only the secrets held
     /// by the workspace are used: no DB password held in Keyring mode is Auth "password
     /// required", and the SSH secret is treated as not stored (Auth "ssh password
-    /// required" / "ssh passphrase required" when the tunnel needs it).
+    /// required" / "ssh passphrase required" when the tunnel needs it). This early check
+    /// fails before any I/O; each keyring read checks again ([`Self::bound_secret`]).
     async fn unbind_stale_keyring(&self, r: &mut Reconnect) -> AppResult<()> {
         let cfg = &r.config;
         if cfg.kind == DriverKind::Sqlite || cfg.id.is_empty() {
@@ -1579,13 +1604,15 @@ impl SessionManager {
             }
         }
         self.unbind_stale_keyring(&mut r).await?;
+        // The workspace's own config: the keyring reads check it against the saved one.
+        let opened = r.config.clone();
         r.apply_database();
         if let Some(db) = database {
             r.config.database = Some(db.to_string());
         }
-        let password = self.resolve_password(&r.config, r.password).await?;
+        let password = self.resolve_password(&opened, r.password).await?;
         let tunnel = self
-            .live_tunnel(workspace_id, &r.config, &r.slot, r.ssh_secret, &r.traffic)
+            .live_tunnel(workspace_id, &opened, &r.slot, r.ssh_secret, &r.traffic)
             .await?;
         let session =
             sql_only(connect(&r.config, password, tunnel.as_deref(), Some(&r.traffic)).await?)
@@ -2523,13 +2550,14 @@ mod tests {
     #[tokio::test]
     async fn password_resolution_rules() {
         let fx = fixture();
-        let mut k = cfg(DriverKind::Postgres, PasswordMode::Keyring);
-        k.id = "c1".into();
-        fx.secrets
-            .set(
-                &SecretKey::new("c1", SecretKind::DbPassword),
-                "from-keyring",
+        let k = fx
+            .mgr
+            .save_connection(
+                cfg(DriverKind::Postgres, PasswordMode::Keyring),
+                Some("from-keyring".into()),
+                None,
             )
+            .await
             .unwrap();
         let r = |c: ConnectionConfig, p: Option<&str>| {
             let mgr = fx.mgr.clone();
@@ -2547,6 +2575,20 @@ mod tests {
         let mut unsaved = k.clone();
         unsaved.id = String::new();
         assert_eq!(r(unsaved, None).await.unwrap(), None);
+        // An id the store does not know (deleted connection) owns no stored password.
+        let mut gone = k.clone();
+        gone.id = "c-deleted".into();
+        fx.secrets
+            .set(
+                &SecretKey::new("c-deleted", SecretKind::DbPassword),
+                "stale",
+            )
+            .unwrap();
+        let err = r(gone, None).await.unwrap_err();
+        assert_eq!(
+            (err.kind, err.message.as_str()),
+            (ErrorKind::Auth, "password required")
+        );
         let none = cfg(DriverKind::Postgres, PasswordMode::None);
         assert_eq!(r(none, Some("arg")).await.unwrap(), None);
         let ask = cfg(DriverKind::Postgres, PasswordMode::Ask);
@@ -3903,6 +3945,105 @@ mod tests {
             (ErrorKind::Auth, "password required")
         );
         assert_eq!(secrets.gets.load(Ordering::SeqCst), 0, "keyring never read");
+    }
+
+    fn counting_secrets() -> Arc<CountingSecrets> {
+        Arc::new(CountingSecrets {
+            inner: MemorySecretStore::new(),
+            gets: AtomicUsize::new(0),
+        })
+    }
+
+    /// A reconnect checks the saved connection's identity before it waits for the
+    /// workspace's reconnect lock (and, through SSH, a tunnel reopen of up to 30 s). The
+    /// connection edited to another server meanwhile must not have its new password read
+    /// and sent to the server the workspace is on: the check runs again right before the
+    /// keyring read.
+    #[tokio::test(start_paused = true)]
+    async fn reconnect_rechecks_the_identity_right_before_reading_the_keyring() {
+        let secrets = counting_secrets();
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = Arc::new(manager(&dir, secrets.clone()));
+        // Nothing listens on port 1: reaching the driver gives a Connection error.
+        let mut c = cfg(DriverKind::Postgres, PasswordMode::Keyring);
+        c.host = "127.0.0.1".into();
+        c.port = 1;
+        let saved = mgr
+            .save_connection(c, Some("old-pw".into()), None)
+            .await
+            .unwrap();
+        insert_stub_workspace(&mgr, "w", Arc::new(CatalogSession(Arc::default())));
+        let slot = {
+            let mut st = mgr.state();
+            let ws = st.workspaces.get_mut("w").unwrap();
+            ws.config = saved.clone();
+            ws.browse_lost = true;
+            ws.tunnel.clone()
+        };
+        let reconnect_lock = slot.lock().await;
+        let (m, id) = (mgr.clone(), "w");
+        let reconnect = tokio::spawn(async move { m.browse_any(id).await.map(|_| ()) });
+        // Virtual time: the reconnect has passed its first check and waits for the lock.
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(!reconnect.is_finished());
+        let mut moved = saved.clone();
+        moved.host = "127.0.0.2".into();
+        mgr.save_connection(moved, Some("new-pw".into()), None)
+            .await
+            .unwrap();
+        drop(reconnect_lock);
+        let err = reconnect.await.unwrap().unwrap_err();
+        assert_eq!(
+            (err.kind, err.message.as_str()),
+            (ErrorKind::Auth, "password required")
+        );
+        assert_eq!(secrets.gets.load(Ordering::SeqCst), 0, "keyring never read");
+    }
+
+    /// Same for the SSH secret: once the saved connection points at another SSH server,
+    /// the secret stored for it is treated as not stored (never read).
+    #[tokio::test]
+    async fn ssh_secret_is_read_only_while_the_identity_is_unchanged() {
+        let secrets = counting_secrets();
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = manager(&dir, secrets.clone());
+        let mut c = cfg(DriverKind::Postgres, PasswordMode::Ask);
+        c.ssh = Some(ssh(SshAuth::Password));
+        let opened = mgr
+            .save_connection(c, None, Some("ssh-pw".into()))
+            .await
+            .unwrap();
+        let tunnel = opened.ssh.clone().unwrap();
+        assert_eq!(
+            mgr.resolve_ssh_secret(&opened, &tunnel, None)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("ssh-pw")
+        );
+        assert_eq!(secrets.gets.load(Ordering::SeqCst), 1);
+
+        let mut moved = opened.clone();
+        moved.ssh.as_mut().unwrap().host = "other-bastion".into();
+        mgr.save_connection(moved, None, Some("other-pw".into()))
+            .await
+            .unwrap();
+        assert_eq!(
+            mgr.resolve_ssh_secret(&opened, &tunnel, None)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(secrets.gets.load(Ordering::SeqCst), 1, "keyring not read");
+        // A deleted connection owns no secret either.
+        mgr.delete_connection(&opened.id).await.unwrap();
+        assert_eq!(
+            mgr.resolve_ssh_secret(&opened, &tunnel, None)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(secrets.gets.load(Ordering::SeqCst), 1, "keyring not read");
     }
 
     #[tokio::test(start_paused = true)]
