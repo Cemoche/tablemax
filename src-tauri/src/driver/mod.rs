@@ -255,6 +255,12 @@ pub trait Session: SessionBase {
     /// Functions and procedures of `schema` (PostgreSQL: every non-system schema when
     /// `None`). SQLite has none.
     async fn list_routines(&self, schema: Option<&str>) -> AppResult<Vec<DbRoutine>>;
+    /// Whether `\` escapes inside this session's string literals: MySQL / MariaDB unless
+    /// their sql_mode has `NO_BACKSLASH_ESCAPES`. The SQL preview writes its literals to
+    /// match (#44). PostgreSQL (its preview writes `E''`) and SQLite: false.
+    async fn backslash_escapes(&self) -> bool {
+        false
+    }
     /// The tables of `schema` with their keys and foreign keys, for a diagram, in a fixed
     /// number of catalog reads (`graph`); `None` = the default schema of the engine.
     /// Cancellable through `canceller()`. `Invalid` where the driver has none.
