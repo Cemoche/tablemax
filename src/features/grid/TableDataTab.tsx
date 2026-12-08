@@ -329,11 +329,25 @@ function TableDataView({
     const name = e.model?.columns[col];
     if (name === undefined) return [];
     const m = strings.grid.menu;
+    // Radio items: the direction the rows are sorted by this column now is checked.
+    const dir = t.sort?.[0] === name ? t.sort[1] : null;
     return [
       { heading: m.sort },
-      { label: m.sortAscText, ariaLabel: m.sortAsc(name), indent: true, onSelect: () => t.setSortTo(name, "asc") },
-      { label: m.sortDescText, ariaLabel: m.sortDesc(name), indent: true, onSelect: () => t.setSortTo(name, "desc") },
-      ...(t.sort?.[0] === name
+      {
+        label: m.sortAscText,
+        ariaLabel: m.sortAsc(name),
+        indent: true,
+        checked: dir === "asc",
+        onSelect: () => t.setSortTo(name, "asc"),
+      },
+      {
+        label: m.sortDescText,
+        ariaLabel: m.sortDesc(name),
+        indent: true,
+        checked: dir === "desc",
+        onSelect: () => t.setSortTo(name, "desc"),
+      },
+      ...(dir !== null
         ? [{ label: m.sortNone, indent: true, onSelect: () => t.setSortTo(name, null) }]
         : []),
     ];

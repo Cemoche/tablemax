@@ -1606,8 +1606,6 @@ test("cell_menu_items: Quick Look, Set value, copies, quick filters and the row 
     strings.grid.menu.copyCells,
     strings.grid.menu.filterIsNull("note"),
     strings.grid.menu.filterEquals("note", "note 1"),
-    strings.grid.menu.sortAsc("note"),
-    strings.grid.menu.sortDesc("note"),
     strings.grid.menu.addRow,
     strings.grid.menu.duplicateRow,
     strings.grid.menu.deleteRow,
@@ -1616,38 +1614,49 @@ test("cell_menu_items: Quick Look, Set value, copies, quick filters and the row 
   expect(screen.getByText(strings.grid.menu.copyRowsAs)).toBeInTheDocument();
   expect(screen.getByText(strings.grid.menu.quickFilter)).toBeInTheDocument();
   expect(screen.getByText(strings.grid.menu.sort)).toBeInTheDocument();
+  // The sort directions are radio items (between the quick filters and the row actions).
+  expect(screen.getAllByRole("menuitemradio").map((i) => i.getAttribute("aria-label"))).toEqual([
+    strings.grid.menu.sortAsc("note"),
+    strings.grid.menu.sortDesc("note"),
+  ]);
   // The row number's menu: no cell entries.
   await userEvent.keyboard("{Escape}");
   act(() => grid!.editing!.onContextMenu(1, null, 5, 5));
   expect(names()).not.toContain(strings.grid.menu.quickLook);
   expect(names()).not.toContain(strings.grid.menu.setNull);
-  expect(names()).not.toContain(strings.grid.menu.sortAsc("note"));
+  expect(screen.queryAllByRole("menuitemradio")).toEqual([]);
   expect(names()).toContain(strings.grid.menu.deleteRow);
 });
 
-test("keyboard_sort: the cell menu (its key opens it from the grid) sorts by the cell's column, then removes the sort", async () => {
+test("keyboard_sort: the cell menu (its key opens it from the grid) sorts by the cell's column, marks the direction, then removes the sort", async () => {
   vi.mocked(ipc.tablePage).mockResolvedValue(lines(2));
   vi.mocked(ipc.tableCount).mockResolvedValue({ t: "exact", v: 2 });
   render(<TableDataTab workspaceId="w1" tabId="t1" object={obj} dialect="postgres" />);
   await waitFor(() => expect(grid?.editing?.model.cell(1, 3).editable).toBe(true));
+  const dir = (name: string) => screen.getByRole("menuitemradio", { name });
   act(() => grid!.editing!.onContextMenu(1, 3, 5, 5));
-  // Not sorted by this column: nothing to remove.
+  // Not sorted by this column: no direction checked, nothing to remove.
+  expect(dir(strings.grid.menu.sortAsc("note"))).toHaveAttribute("aria-checked", "false");
+  expect(dir(strings.grid.menu.sortDesc("note"))).toHaveAttribute("aria-checked", "false");
   expect(screen.queryByRole("menuitem", { name: strings.grid.menu.sortNone })).toBeNull();
-  await userEvent.click(screen.getByRole("menuitem", { name: strings.grid.menu.sortDesc("note") }));
+  await userEvent.click(dir(strings.grid.menu.sortDesc("note")));
   expect(useGridViews.getState().getView("t1").sort).toEqual(["note", "desc"]);
   await waitFor(() =>
     expect(ipc.tablePage).toHaveBeenLastCalledWith("w1", expect.objectContaining({ sort: ["note", "desc"] })),
   );
   await waitFor(() => expect(grid?.sort).toEqual(["note", "desc"]));
-  // From another column: that column's entries, no Remove sort.
+  // From another column: that column's entries, none checked, no Remove sort.
   act(() => grid!.editing!.onContextMenu(0, 2, 5, 5));
+  expect(dir(strings.grid.menu.sortDesc("line"))).toHaveAttribute("aria-checked", "false");
   expect(screen.queryByRole("menuitem", { name: strings.grid.menu.sortNone })).toBeNull();
   await userEvent.keyboard("{Escape}");
   act(() => grid!.editing!.onContextMenu(0, 3, 5, 5));
+  expect(dir(strings.grid.menu.sortDesc("note"))).toHaveAttribute("aria-checked", "true");
+  expect(dir(strings.grid.menu.sortAsc("note"))).toHaveAttribute("aria-checked", "false");
   await userEvent.click(screen.getByRole("menuitem", { name: strings.grid.menu.sortNone }));
   expect(useGridViews.getState().getView("t1").sort).toBeNull();
   act(() => grid!.editing!.onContextMenu(0, 3, 5, 5));
-  await userEvent.click(screen.getByRole("menuitem", { name: strings.grid.menu.sortAsc("note") }));
+  await userEvent.click(dir(strings.grid.menu.sortAsc("note")));
   expect(useGridViews.getState().getView("t1").sort).toEqual(["note", "asc"]);
 });
 
