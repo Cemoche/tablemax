@@ -12,11 +12,13 @@
  * Quitting with pending grid changes asks first (they would be lost).
  */
 import { create } from "zustand";
+import { isBoardId } from "../features/boards/useBoardDocument";
 import { LIMIT_MAX, LIMIT_MIN } from "../features/grid/usePagedTable";
 import { SETTINGS_BOUNDS } from "../features/settings/bounds";
 import { toAppError } from "../lib/errors";
 import * as ipc from "../lib/ipc";
 import { flushPending } from "../lib/pendingFlush";
+import { strings } from "../lib/strings";
 import { onFlushRequested } from "../lib/windowClose";
 import type { Dialect, DriverKind, Filter, FilterOp, ObjectRef, SortDir } from "../lib/types";
 import { useAutoLimit } from "./autoLimit";
@@ -90,6 +92,13 @@ export type SessionTab = (
       database?: string;
       autoLimit?: number | null;
     }
+  /**
+   * The workspace's Metrics Board tab (metrics boards, spec M2): the board it shows, by id
+   * (null: none). Nothing of the board itself: it lives in `app.db`, and may be gone, or
+   * another connection's, when the tab comes back (the tab then shows another one). No run
+   * state either: a restored board never runs its queries by itself.
+   */
+  | { kind: "board"; boardId: string | null }
 ) & { pane?: 1 };
 
 /**
@@ -246,6 +255,7 @@ export function snapshot(
       activeTabIndex: index(w.tabs.findIndex((t) => t.id === w.activeTabId)),
       tabs: w.tabs.map((t): SessionTab => {
         if (t.kind === "table") return tableTab(t);
+        if (t.kind === "board") return { kind: "board", boardId: t.boardId };
         const autoLimit = sources.autoLimit?.[t.id];
         return {
           kind: "query",
@@ -283,7 +293,7 @@ const isRowLimit = (v: unknown): v is number | null =>
   v === null || isInt(v, SETTINGS_BOUNDS.autoLimitValue.min, SETTINGS_BOUNDS.autoLimitValue.max);
 
 /** Tab kinds this version restores; another string kind is skipped. */
-const KNOWN_TAB_KINDS = ["table", "query"];
+const KNOWN_TAB_KINDS = ["table", "query", "board"];
 
 /** Every filter operator this version can send (the type makes the list complete). */
 const FILTER_OPS = new Set<string>(
@@ -381,6 +391,12 @@ function parseTab(v: unknown): SessionTab | null {
       ...(isRowLimit(v.autoLimit) ? { autoLimit: v.autoLimit } : {}),
     };
   }
+  if (v.kind === "board") {
+    // Required, a string or null. A string that cannot be an id (empty, too long) names no
+    // board: the tab comes back and shows another one.
+    if (!isStrOrNull(v.boardId)) return null;
+    return { kind: "board", boardId: isBoardId(v.boardId) ? v.boardId : null };
+  }
   return null;
 }
 
@@ -410,10 +426,16 @@ function parseWorkspace(v: unknown): SessionWorkspace | null {
   const tabs: SessionTab[] = [];
   let activeTabIndex: number | null = null;
   let otherActiveTabIndex: number | null = null;
+  let board = false;
   for (const [i, t] of v.tabs.entries()) {
     if (isObj(t) && typeof t.kind === "string" && !KNOWN_TAB_KINDS.includes(t.kind)) continue;
     const tab = parseTab(t);
     if (!tab) return null;
+    // One Metrics Board tab per workspace (one board session): a second one is skipped.
+    if (tab.kind === "board") {
+      if (board) continue;
+      board = true;
+    }
     if (i === active) activeTabIndex = tabs.length;
     if (i === split?.otherActiveTabIndex) otherActiveTabIndex = tabs.length;
     // Any other `pane`, or one without a split, is dropped: the tab is in the first pane.
@@ -502,6 +524,8 @@ function restoredWorkspaces(
           preview: t.preview,
         };
       }
+      // A new id, like every restored tab: no run state of an earlier tab is ever its own.
+      if (t.kind === "board") return { id, kind: "board", title: strings.boards.tabTitle, boardId: t.boardId };
       if (t.autoLimit !== undefined) autoLimit.set(id, t.autoLimit);
       return {
         id,
