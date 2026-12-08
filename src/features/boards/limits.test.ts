@@ -25,6 +25,7 @@ test("limits_mirror_the_fixture", () => {
     maxWidgetRows: 1000,
     maxBars: 100,
     maxSamples: 500,
+    maxSampleColumns: 32,
     widgetTimeoutSecs: 30,
   });
 });

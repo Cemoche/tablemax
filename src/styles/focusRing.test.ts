@@ -90,7 +90,7 @@ const ALLOWED: { file: string; has: string; reason: string }[] = [
     reason: "the cell editor, focused on open over the grid's focused cell; the caret shows the focus",
   },
   {
-    file: "src/features/workspace/WorkspaceView.tsx",
+    file: "src/features/workspace/PaneView.tsx",
     has: "min-h-0 flex-1 overflow-auto",
     reason: "a scroll region focused by code to keep the shortcuts' scope, not a control",
   },
@@ -222,7 +222,8 @@ test("checkbox_accent: native checkboxes and radios take --accent-control, never
 type Scope = Record<string, string[]>;
 
 function constants(text: string): Scope {
-  const out: Scope = {};
+  // No prototype: an imported name like `valueOf` or `toString` is not a constant of every file.
+  const out: Scope = Object.create(null);
   const add = (name: string, value: string) => (out[name] ??= []).push(value);
   // A constant, or a function of a few arguments returning one (`const tab = (on) => \`…\``).
   const value = /(?:^|\n)\s*(?:export )?const (\w+)\s*=\s*(?:\([^()]*\)\s*=>\s*)?("(?:[^"\\\n]|\\.)*"|`(?:[^`\\]|\\.)*`)/g;

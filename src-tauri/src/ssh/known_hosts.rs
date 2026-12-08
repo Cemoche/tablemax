@@ -437,6 +437,7 @@ mod tests {
         assert_eq!(prefs[3], Algorithm::Ed25519);
     }
 
+    // Unix only: the file is made unreadable with mode 000, which Windows does not have.
     #[cfg(unix)]
     #[test]
     fn unreadable_file_is_unverifiable() {
@@ -451,6 +452,30 @@ mod tests {
         }
         let verdict = kh.verify("db.example", 22, &k);
         std::fs::set_permissions(&kh.app, std::fs::Permissions::from_mode(0o600)).unwrap();
+        match verdict {
+            HostKeyVerdict::Unverifiable { reason } => {
+                assert!(reason.contains("known_hosts"), "{reason}")
+            }
+            other => panic!("expected Unverifiable, got {other:?}"),
+        }
+    }
+
+    // Windows variant of the test above (no chmod there): another program holds the file
+    // open without sharing, so it cannot be opened for reading.
+    #[cfg(windows)]
+    #[test]
+    fn unreadable_file_is_unverifiable() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (kh, k) = (kh(dir.path()), key());
+        kh.trust("db.example", 22, &k).unwrap();
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&kh.app)
+            .unwrap();
+        let verdict = kh.verify("db.example", 22, &k);
+        drop(held);
         match verdict {
             HostKeyVerdict::Unverifiable { reason } => {
                 assert!(reason.contains("known_hosts"), "{reason}")
