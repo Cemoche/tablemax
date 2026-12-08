@@ -170,16 +170,18 @@ pub fn ssh_file(name: &str) -> std::path::PathBuf {
     std::path::Path::new(&dir).join(name)
 }
 
-fn percent_decode(s: &str) -> String {
+/// Decodes `%XX` escapes (two hex digits); anything else, a lone `%` included, stays.
+pub fn percent_decode(s: &str) -> String {
     let b = s.as_bytes();
+    let hex = |c: u8| (c as char).to_digit(16);
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
         if b[i] == b'%'
-            && i + 2 < b.len()
-            && let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16)
+            && let Some(&[hi, lo]) = b.get(i + 1..i + 3)
+            && let (Some(hi), Some(lo)) = (hex(hi), hex(lo))
         {
-            out.push(v);
+            out.push((hi * 16 + lo) as u8);
             i += 3;
         } else {
             out.push(b[i]);
