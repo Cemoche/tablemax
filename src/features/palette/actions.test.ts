@@ -68,6 +68,7 @@ const NO_SQL: Capabilities = {
   documents: true,
   databaseSwitch: false,
   throughput: false,
+  structureEditing: false,
 };
 
 test("capabilities decide: no SQL editor, no New SQL tab; no database switch, no Change database", () => {

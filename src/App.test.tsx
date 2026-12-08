@@ -75,6 +75,7 @@ const info = {
     documents: false,
     databaseSwitch: true,
     throughput: true,
+    structureEditing: false,
   },
 };
 const passwordRequired = { kind: "auth", message: "password required" };

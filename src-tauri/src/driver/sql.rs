@@ -7,6 +7,25 @@ pub fn quote_ident(d: Dialect, ident: &str) -> String {
     }
 }
 
+/// `text` as a SQL string literal. PostgreSQL: `'…'` with `'` doubled, or `E'…'` with `\`
+/// doubled too when the text has a backslash, so it reads the same whatever
+/// `standard_conforming_strings` is. MySQL / MariaDB: `'` doubled, and `\` doubled when
+/// `backslash_escapes` (the session's sql_mode lacks `NO_BACKSLASH_ESCAPES`). SQLite: `'`
+/// doubled. `backslash_escapes` only matters on MySQL.
+pub fn quote_literal(d: Dialect, text: &str, backslash_escapes: bool) -> String {
+    match d {
+        Dialect::MySql if backslash_escapes => {
+            format!("'{}'", text.replace('\\', "\\\\").replace('\'', "''"))
+        }
+        Dialect::Postgres if text.contains('\\') => {
+            format!("E'{}'", text.replace('\\', "\\\\").replace('\'', "''"))
+        }
+        Dialect::MySql | Dialect::Postgres | Dialect::Sqlite => {
+            format!("'{}'", text.replace('\'', "''"))
+        }
+    }
+}
+
 pub fn qualified(d: Dialect, obj: &ObjectRef) -> String {
     match &obj.schema {
         Some(s) => format!("{}.{}", quote_ident(d, s), quote_ident(d, &obj.name)),
@@ -25,5 +44,37 @@ mod tests {
         );
         assert_eq!(quote_ident(Dialect::Sqlite, "order"), r#""order""#);
         assert_eq!(quote_ident(Dialect::MySql, "we`ird"), "`we``ird`");
+    }
+
+    #[test]
+    fn quote_literal_per_dialect_and_mode() {
+        // PostgreSQL: E'' with `\` doubled only when the text has one; the flag is ignored.
+        for escapes in [true, false] {
+            assert_eq!(quote_literal(Dialect::Postgres, "it's", escapes), "'it''s'");
+            assert_eq!(
+                quote_literal(Dialect::Postgres, r"a\b", escapes),
+                r"E'a\\b'"
+            );
+            assert_eq!(quote_literal(Dialect::Postgres, "", escapes), "''");
+            assert_eq!(
+                quote_literal(Dialect::Postgres, r"it's \ ok", escapes),
+                r"E'it''s \\ ok'"
+            );
+        }
+        // MySQL / MariaDB: `\` is an escape unless the session has NO_BACKSLASH_ESCAPES.
+        assert_eq!(quote_literal(Dialect::MySql, "it's", true), "'it''s'");
+        assert_eq!(quote_literal(Dialect::MySql, r"a\b", true), r"'a\\b'");
+        assert_eq!(quote_literal(Dialect::MySql, "", true), "''");
+        assert_eq!(quote_literal(Dialect::MySql, r"\'", true), r"'\\'''");
+        assert_eq!(quote_literal(Dialect::MySql, "it's", false), "'it''s'");
+        assert_eq!(quote_literal(Dialect::MySql, r"a\b", false), r"'a\b'");
+        assert_eq!(quote_literal(Dialect::MySql, "", false), "''");
+        assert_eq!(quote_literal(Dialect::MySql, r"\'", false), r"'\'''");
+        // SQLite: `\` is an ordinary character; the flag is ignored.
+        for escapes in [true, false] {
+            assert_eq!(quote_literal(Dialect::Sqlite, "it's", escapes), "'it''s'");
+            assert_eq!(quote_literal(Dialect::Sqlite, r"a\b", escapes), r"'a\b'");
+            assert_eq!(quote_literal(Dialect::Sqlite, "", escapes), "''");
+        }
     }
 }

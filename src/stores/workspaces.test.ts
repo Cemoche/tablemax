@@ -7,7 +7,15 @@ import { useGridViews } from "./gridViews";
 import { usePendingChanges } from "./pendingChanges";
 import { useQueryRuns } from "./queryRuns";
 import { useChrome } from "./chrome";
-import { type Workspace, canNavigate, capabilitiesOf, documentCapabilities, sqlCapabilities, useWorkspaces } from "./workspaces";
+import {
+  STRUCTURE_EDITING,
+  type Workspace,
+  canNavigate,
+  capabilitiesOf,
+  documentCapabilities,
+  sqlCapabilities,
+  useWorkspaces,
+} from "./workspaces";
 
 vi.mock("../lib/ipc");
 
@@ -38,6 +46,7 @@ const PG_CAPS: Capabilities = {
   documents: false,
   databaseSwitch: true,
   throughput: true,
+  structureEditing: STRUCTURE_EDITING.postgres,
 };
 
 /** The backend's WorkspaceInfo; capabilities follow the dialect unless given. */
@@ -527,6 +536,7 @@ test("before its first connect a workspace has the SQL capabilities of its diale
     ...PG_CAPS,
     databaseSwitch: false,
     throughput: false,
+    structureEditing: STRUCTURE_EDITING.sqlite,
   });
 });
 
@@ -768,6 +778,7 @@ test("before its first connect a document workspace has the document capabilitie
     documents: true,
     databaseSwitch: false,
     throughput: false,
+    structureEditing: false,
   });
 });
 
@@ -925,4 +936,14 @@ test("capability mirrors: throughput for PostgreSQL and MySQL, not SQLite or doc
   expect(documentCapabilities.throughput).toBe(false);
   // A restored workspace (no capabilities yet) follows its dialect.
   expect(capabilitiesOf({ dialect: "sqlite", capabilities: undefined }).throughput).toBe(false);
+});
+
+test("capability mirrors: structure editing follows STRUCTURE_EDITING, never on documents", () => {
+  // Mirror of `driver::structure_editing_ready` (`capabilities_per_kind` in Rust).
+  for (const d of ["postgres", "mySql", "sqlite"] as const) {
+    expect(sqlCapabilities(d).structureEditing).toBe(STRUCTURE_EDITING[d]);
+    expect(capabilitiesOf({ dialect: d, capabilities: undefined }).structureEditing).toBe(STRUCTURE_EDITING[d]);
+  }
+  expect(Object.keys(STRUCTURE_EDITING).sort()).toEqual(["mySql", "postgres", "sqlite"]);
+  expect(documentCapabilities.structureEditing).toBe(false);
 });
