@@ -7,7 +7,7 @@ import { strings } from "./lib/strings";
 import type { ConnectionConfig } from "./lib/types";
 import { useConnections } from "./stores/connections";
 import type { SessionSnapshot } from "./stores/session";
-import { useWorkspaces } from "./stores/workspaces";
+import { sqlCapabilities, useWorkspaces } from "./stores/workspaces";
 
 vi.mock("./lib/ipc");
 vi.mock("./features/grid/TableDataTab", () => ({
@@ -66,17 +66,7 @@ const info = {
   dialect: "postgres" as const,
   serverVersion: "16",
   database: "app",
-  capabilities: {
-    sqlEditor: true,
-    gridEditing: true,
-    routines: true,
-    ddl: true,
-    foreignKeys: true,
-    documents: false,
-    databaseSwitch: true,
-    throughput: true,
-    structureEditing: false,
-  },
+  capabilities: sqlCapabilities("postgres"),
 };
 const passwordRequired = { kind: "auth", message: "password required" };
 

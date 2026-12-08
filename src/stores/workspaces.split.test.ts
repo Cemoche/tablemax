@@ -20,6 +20,7 @@ import {
   paneMru,
   paneOf,
   paneTabs,
+  sqlCapabilities,
   useWorkspaces,
 } from "./workspaces";
 
@@ -42,17 +43,7 @@ const cfg: ConnectionConfig = {
   ssh: null,
 };
 
-const PG_CAPS: Capabilities = {
-  sqlEditor: true,
-  gridEditing: true,
-  routines: true,
-  ddl: true,
-  foreignKeys: true,
-  documents: false,
-  databaseSwitch: true,
-  throughput: true,
-  structureEditing: false,
-};
+const PG_CAPS: Capabilities = { ...sqlCapabilities("postgres") };
 
 const DOC_CAPS: Capabilities = {
   ...PG_CAPS,
