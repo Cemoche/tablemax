@@ -32,6 +32,10 @@ export function formatRowCount(c: RowCount | null, filtered = false): string {
   return filtered ? strings.grid.countAtLeast(c.v) : strings.grid.estimatePrefix + nf.format(c.v);
 }
 
+/** Which rows a page of `object` holds, all but their place: the table, filters and how they join. */
+export const pageFiltersKey = (object: ObjectRef, filters: Filter[], combine: FilterCombine = "and") =>
+  JSON.stringify([object.schema, object.name, filters, combine]);
+
 export function usePagedTable(
   workspaceId: string,
   object: ObjectRef,
@@ -59,6 +63,8 @@ export function usePagedTable(
   const startOffset = view.startOffset ?? 0;
   const offset = startOffset + page * pageSize;
   const [result, setResult] = useState<ResultSet | null>(null);
+  /** `pageFiltersKey` of the request `result` answers (the view may already ask for another). */
+  const [resultKey, setResultKey] = useState<string | null>(null);
   const [rowCount, setRowCount] = useState<RowCount | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<AppError | null>(null);
@@ -89,6 +95,7 @@ export function usePagedTable(
   useEffect(() => {
     const mine = ++seq.current;
     const started = performance.now();
+    const requestKey = pageFiltersKey(object, filters, combine);
     // A page requested after a commit ended unlocks the tab once it settles.
     const pending = usePendingChanges.getState();
     const epoch = pending.epochOf(tabId);
@@ -135,6 +142,7 @@ export function usePagedTable(
         if (at !== null && r.rows.length > 0) lastShown.current = { key: viewKey, page: at };
         pending.pageSettled(tabId, epoch, true);
         setResult(r);
+        setResultKey(requestKey);
         setError(null);
         setElapsedMs(Math.round(performance.now() - started));
         setLoading(false);
@@ -271,6 +279,8 @@ export function usePagedTable(
 
   return {
     result,
+    /** Which request `result` answers (`pageFiltersKey`). */
+    resultKey,
     page,
     pageCount,
     hasNext,

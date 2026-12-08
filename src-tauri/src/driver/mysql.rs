@@ -1718,6 +1718,14 @@ fn first_word(sql: &str) -> String {
         .to_ascii_lowercase()
 }
 
+/// Whether `\` escapes in this session's string literals, for the SQL preview (#44). Fails
+/// closed: only modes known on a live session can say no (NO_BACKSLASH_ESCAPES). The
+/// preview is also the SQL a safe-mode confirmation shows; a single `\` before a quote
+/// would reopen the literal on a server that escapes, so when unsure it is doubled.
+fn literal_backslash_escapes(inner: &Inner, lost: bool) -> bool {
+    lost || inner.modes_unknown || inner.modes.backslash_escapes
+}
+
 /// Applies the result of a re-read of the session modes to the session state. A failed
 /// re-read leaves the state unknown (fail closed); only a lost link is returned, and the
 /// caller marks the session lost (after a statement, `run_bound` still returns that
@@ -2612,6 +2620,11 @@ impl Session for MySession {
         Dialect::MySql
     }
 
+    async fn backslash_escapes(&self) -> bool {
+        let lost = self.lost.load(Ordering::SeqCst);
+        literal_backslash_escapes(&*self.inner.lock().await, lost)
+    }
+
     async fn query(&self, stmt: &Statement) -> AppResult<ResultSet> {
         self.query_with(stmt, false).await
     }
@@ -2781,6 +2794,27 @@ mod tests {
         ansi_quotes: true,
         ..DEFAULT
     };
+
+    #[test]
+    fn preview_backslash_escapes_fail_closed() {
+        let inner = |backslash_escapes: bool, modes_unknown: bool| Inner {
+            conn: None,
+            modes: Modes {
+                backslash_escapes,
+                ansi_quotes: false,
+                bracket_quotes: false,
+            },
+            unsafe_charset: None,
+            modes_unknown,
+            json_cache: HashMap::new(),
+        };
+        // Only NO_BACKSLASH_ESCAPES read on a live session lets the preview show `\` single.
+        assert!(!literal_backslash_escapes(&inner(false, false), false));
+        assert!(literal_backslash_escapes(&inner(true, false), false));
+        // Stale modes or a lost session: doubled (#44).
+        assert!(literal_backslash_escapes(&inner(false, true), false));
+        assert!(literal_backslash_escapes(&inner(false, false), true));
+    }
 
     #[test]
     fn lexer_honours_no_backslash_escapes() {
