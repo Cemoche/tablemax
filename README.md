@@ -410,12 +410,23 @@ The test sshd host keys (Ed25519 and ECDSA) are generated once in `.test-secrets
 so their fingerprints survive image rebuilds. `pnpm demo:db` seeds a demo database and
 registers demo connections.
 
+SQL Server 2022 is part of the stack on demand only: it needs about 2 GB of RAM and its
+image (2 GB on disk) exists for amd64 only. `TABLEMAX_TEST_SQLSERVER=1 pnpm test:rust` (or
+`TABLEMAX_TEST_SQLSERVER=1 scripts/test-dbs.sh up`, then the same variable for `env`) starts
+the `mssql` service on port 14331 and seeds it from `tests/docker/mssql-init.sql`: databases
+`tablemax_test` and `tablemax_other`, logins `sa` and `reader` (read only on
+`tablemax_test`), both with the fake test password `Tablemax-test-1`. Without the variable
+the container is not started and the SQL Server tests skip (`cargo test -- --nocapture`
+shows the message). The image is Microsoft's Developer edition, free for development and
+tests only; starting it accepts its licence terms (`ACCEPT_EULA=Y` in
+`docker-compose.test.yml`). `scripts/test-dbs.sh down` stops it with the rest.
+
 ### Two worktrees side by side
 
 Each checkout has its own `.test-secrets/`. To run the tests of two worktrees at the same
 time, give the second one its own compose project and host ports (the defaults are
-`tablemax-test`, 54321, 33061, 33062, 2222 and 27117), and keep them set for every
-command:
+`tablemax-test`, 54321, 33061, 33062, 2222 and 27117; plus `TABLEMAX_TEST_MSSQL_PORT`,
+default 14331, when both run SQL Server), and keep them set for every command:
 
 ```bash
 export TABLEMAX_TEST_PROJECT=tablemax-test-b TABLEMAX_TEST_PG_PORT=55321 \
