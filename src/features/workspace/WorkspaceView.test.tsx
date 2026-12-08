@@ -5,7 +5,7 @@ import * as ipc from "../../lib/ipc";
 import { strings } from "../../lib/strings";
 import type { Capabilities } from "../../lib/types";
 import { DEFAULT_SETTINGS, useSettings } from "../../stores/settings";
-import { type Workspace, useWorkspaces } from "../../stores/workspaces";
+import { type Workspace, documentCapabilities, useWorkspaces } from "../../stores/workspaces";
 import { SettingsDialog } from "../settings/SettingsDialog";
 import { WorkspaceView } from "./WorkspaceView";
 
@@ -151,17 +151,7 @@ test("a workspace notice is shown until dismissed", async () => {
 });
 
 /** A connection without SQL (e.g. a document database). */
-const NO_SQL: Capabilities = {
-  sqlEditor: false,
-  gridEditing: false,
-  routines: false,
-  ddl: false,
-  foreignKeys: false,
-  documents: true,
-  databaseSwitch: false,
-  throughput: false,
-  processes: false,
-};
+const NO_SQL: Capabilities = { ...documentCapabilities };
 
 test("without the SQL editor capability there is no new SQL tab: no button, no Mod+T", () => {
   renderLive({ capabilities: NO_SQL, tabs: [], activeTabId: null, mru: [] });

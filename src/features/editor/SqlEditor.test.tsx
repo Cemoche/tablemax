@@ -353,3 +353,21 @@ test("the band starts at the statement's first code line: a comment after the pr
   act(() => view.dispatch({ selection: { anchor: 3 } }));
   expect(current()).toEqual(["select 1; -- note"]);
 });
+
+test("MySQL: an executable comment is code, the band starts at it (#156)", () => {
+  const { container } = render(
+    <SqlEditor
+      value={"select 1; -- dump header\n/* plain */\n/*!40101 SET NAMES utf8 */;\n-- note\n/*!50003 SET @a = 1 */\nselect 2"}
+      onChange={() => {}}
+      dialect="mySql"
+      onRun={() => {}}
+    />,
+  );
+  const view = EditorView.findFromDOM(container.querySelector(".cm-content") as HTMLElement);
+  if (!view) throw new Error("no editor");
+  const current = () => [...container.querySelectorAll(".cm-line.cm-currentStatement")].map((l) => l.textContent);
+  act(() => view.dispatch({ selection: { anchor: view.state.doc.toString().indexOf("SET NAMES") } }));
+  expect(current()).toEqual(["/*!40101 SET NAMES utf8 */;"]);
+  act(() => view.dispatch({ selection: { anchor: view.state.doc.length } }));
+  expect(current()).toEqual(["/*!50003 SET @a = 1 */", "select 2"]);
+});
