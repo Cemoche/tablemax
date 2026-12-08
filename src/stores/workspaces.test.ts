@@ -311,6 +311,16 @@ test("navigateTableTab changes the object and title of a table tab, in place", a
   expect(useGridViews.getState().getTrail(query.id)).toEqual([]);
 });
 
+test("navigateTableTab keeps the title of a renamed tab (#154)", async () => {
+  const id = await open();
+  useWorkspaces.getState().openTableTab(id, { schema: "public", name: "orders" });
+  const [table] = ws().tabs;
+  useWorkspaces.getState().renameTab(id, table.id, "Open orders");
+  const view = { page: 0, sort: null, filters: [] };
+  useWorkspaces.getState().navigateTableTab(id, table.id, { schema: "sales", name: "customers" }, view, []);
+  expect(ws().tabs[0]).toMatchObject({ object: { schema: "sales", name: "customers" }, title: "Open orders" });
+});
+
 const users = { schema: "public", name: "users" };
 const orders = { schema: "public", name: "orders" };
 const previews = () => ws().tabs.filter((t) => t.kind === "table" && t.preview);

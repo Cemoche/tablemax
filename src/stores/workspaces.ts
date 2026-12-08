@@ -123,9 +123,10 @@ interface WorkspacesState {
   /** Turns a preview tab into a regular one (no-op otherwise). */
   pinTab: (wsId: string, tabId: string) => void;
   /**
-   * Shows another table in a table tab (foreign key navigation): its object and title,
-   * and its view and trail (gridViews), in one action. Callers check pending changes
-   * first (features/grid/tableNavigation). No-op for a query tab.
+   * Shows another table in a table tab (foreign key navigation): its object and title (a
+   * renamed tab keeps its name), and its view, trail and steps ahead (gridViews), in one
+   * action. Callers check pending changes first (features/grid/tableNavigation). No-op for
+   * a query tab.
    */
   navigateTableTab: (
     wsId: string,
@@ -133,6 +134,7 @@ interface WorkspacesState {
     object: ObjectRef,
     view: GridView,
     trail: TrailEntry[],
+    ahead?: TrailEntry[],
   ) => void;
   /** `sql` is the initial content of the new tab (default empty). */
   openQueryTab: (wsId: string, sql?: string) => void;
@@ -667,14 +669,16 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
         return { ...w, tabs: w.tabs.map((x) => (x.id === tabId ? { ...t, preview: false } : x)) };
       }),
 
-    navigateTableTab: (wsId, tabId, object, view, trail) => {
+    navigateTableTab: (wsId, tabId, object, view, trail, ahead) => {
       const tab = get().workspaces.find((w) => w.id === wsId)?.tabs.find((t) => t.id === tabId);
       if (tab?.kind !== "table") return;
       // Both stores change before React renders again (one batch).
-      useGridViews.getState().setNavigation(tabId, view, trail);
+      useGridViews.getState().setNavigation(tabId, view, trail, ahead);
+      // A tab titled after its table follows it; a renamed one keeps its name (#154).
+      const title = tab.title === tab.object.name ? object.name : tab.title;
       update(wsId, (w) => ({
         ...w,
-        tabs: w.tabs.map((t) => (t.id === tabId && t.kind === "table" ? { ...t, object, title: object.name } : t)),
+        tabs: w.tabs.map((t) => (t.id === tabId && t.kind === "table" ? { ...t, object, title } : t)),
       }));
     },
 

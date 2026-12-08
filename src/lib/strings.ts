@@ -833,7 +833,7 @@ export const strings = {
     "sidebar.toggle": "Show or hide the sidebar",
     "sidebar.search": "Search in the sidebar",
     "nav.back": "Go back (the foreign key trail of a table first, then the tabs visited)",
-    "nav.forward": "Go forward in the tabs visited",
+    "nav.forward": "Go forward (the foreign key trail of a table first, then the tabs visited)",
     "tab.goto1": "Go to tab 1",
     "tab.goto2": "Go to tab 2",
     "tab.goto3": "Go to tab 3",
