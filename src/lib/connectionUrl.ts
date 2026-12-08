@@ -10,6 +10,7 @@ const SCHEME: Record<DriverKind, string> = {
   mariaDb: "mariadb",
   sqlite: "sqlite",
   mongoDb: "mongodb",
+  redis: "redis",
 };
 
 const KIND: Record<string, DriverKind> = {
@@ -20,7 +21,14 @@ const KIND: Record<string, DriverKind> = {
   sqlite: "sqlite",
 };
 
-const DEFAULT_PORT: Record<DriverKind, number> = { postgres: 5432, mySql: 3306, mariaDb: 3306, sqlite: 0, mongoDb: 27017 };
+const DEFAULT_PORT: Record<DriverKind, number> = {
+  postgres: 5432,
+  mySql: 3306,
+  mariaDb: 3306,
+  sqlite: 0,
+  mongoDb: 27017,
+  redis: 6379,
+};
 
 const LIBPQ: Record<SslMode, string> = {
   disable: "disable",

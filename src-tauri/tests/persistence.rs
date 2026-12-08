@@ -539,6 +539,7 @@ fn sqlite_cfg(fx: &Fx) -> ConnectionConfig {
         ssh: None,
         safe_mode: None,
         mongo: None,
+        redis: None,
     }
 }
 
@@ -770,8 +771,7 @@ fn wire_shapes_are_camel_case() {
 }
 
 // Unix only: the folder is made undeletable with a read-only mode, which Windows does not
-// have. The Windows variant (a file of the folder held open) comes with plan
-// distribution-01, Task 2.
+// have. The Windows variant below holds a file of the folder open instead.
 #[cfg(unix)]
 #[tokio::test]
 async fn failed_queries_cleanup_keeps_the_connection() {
@@ -806,6 +806,45 @@ async fn failed_queries_cleanup_keeps_the_connection() {
         );
         fx.mgr.delete_connection(&a.id).await.unwrap();
     }
+    assert!(!queries.join(&a.id).exists());
+}
+
+// Windows variant of the test above: a saved query file held open without any sharing
+// (as another program can) cannot be deleted, so the folder cannot be removed.
+#[cfg(windows)]
+#[tokio::test]
+async fn failed_queries_cleanup_keeps_the_connection() {
+    let fx = fixture();
+    let a = fx
+        .mgr
+        .save_connection(sqlite_cfg(&fx), None, None)
+        .await
+        .unwrap();
+    fx.mgr
+        .saved_query_write(&a.id, "q", "select 1")
+        .await
+        .unwrap();
+    use std::os::windows::fs::OpenOptionsExt;
+    let queries = fx.dir.path().join("queries");
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(queries.join(&a.id).join("q.sql"))
+        .unwrap();
+    let res = fx.mgr.delete_connection(&a.id).await;
+    drop(held);
+    assert!(res.is_err());
+    assert_eq!(
+        fx.mgr
+            .list_connections()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|c| c.id)
+            .collect::<Vec<_>>(),
+        std::slice::from_ref(&a.id)
+    );
+    fx.mgr.delete_connection(&a.id).await.unwrap();
     assert!(!queries.join(&a.id).exists());
 }
 
@@ -862,6 +901,8 @@ fn app_db_uses_secure_delete() {
 }
 
 /// app.db, its folder and the saved queries are readable by their owner only.
+// Unix only: file modes. On Windows the files live in the user's profile, whose ACLs keep
+// them private; the app sets no ACL (spec distribution §5, decision 5).
 #[cfg(unix)]
 #[test]
 fn app_files_are_owner_only() {

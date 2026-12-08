@@ -2,12 +2,14 @@ pub mod catalog;
 pub mod ddl;
 pub mod dml;
 pub mod graph;
+pub mod keyvalue;
 pub mod meta;
 pub mod mongo;
 pub mod mysql;
 pub mod postgres;
 pub mod processes;
 pub mod query;
+pub mod redis;
 pub mod sql;
 pub mod sqlite;
 pub mod tls;
@@ -27,6 +29,7 @@ use crate::value::CellValue;
 use catalog::{Catalog, DbRoutine};
 use dml::ApplyOutcome;
 use graph::SchemaGraph;
+use keyvalue::KeyValueSession;
 use meta::TableInfo;
 use query::{Filter, FilterCombine, Statement};
 use tls::SslConfig;
@@ -39,6 +42,7 @@ pub enum DriverKind {
     MariaDb,
     Sqlite,
     MongoDb,
+    Redis,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -47,16 +51,17 @@ pub enum Dialect {
     Postgres,
     MySql,
     Sqlite,
+    SqlServer,
 }
 
 impl DriverKind {
-    /// The SQL dialect of the driver; `None` for a document database.
+    /// The SQL dialect of the driver; `None` for a document or key-value database.
     pub fn dialect(self) -> Option<Dialect> {
         match self {
             DriverKind::Postgres => Some(Dialect::Postgres),
             DriverKind::MySql | DriverKind::MariaDb => Some(Dialect::MySql),
             DriverKind::Sqlite => Some(Dialect::Sqlite),
-            DriverKind::MongoDb => None,
+            DriverKind::MongoDb | DriverKind::Redis => None,
         }
     }
 }
@@ -261,11 +266,12 @@ pub trait Session: SessionBase {
 /// A live document session (collections of documents instead of SQL tables).
 pub trait DocumentSession: SessionBase {}
 
-/// A session of either family, as `connect` opens it.
+/// A session of any family, as `connect` opens it.
 #[derive(Clone)]
 pub enum AnySession {
     Sql(Arc<dyn Session>),
     Documents(Arc<dyn DocumentSession>),
+    KeyValue(Arc<dyn KeyValueSession>),
 }
 
 fn not_supported() -> AppError {
@@ -278,6 +284,7 @@ impl AnySession {
         match self {
             AnySession::Sql(s) => s.as_ref(),
             AnySession::Documents(s) => s.as_ref(),
+            AnySession::KeyValue(s) => s.as_ref(),
         }
     }
 
@@ -285,7 +292,7 @@ impl AnySession {
     pub fn sql(&self) -> AppResult<&Arc<dyn Session>> {
         match self {
             AnySession::Sql(s) => Ok(s),
-            AnySession::Documents(_) => Err(not_supported()),
+            _ => Err(not_supported()),
         }
     }
 
@@ -293,7 +300,15 @@ impl AnySession {
     pub fn documents(&self) -> AppResult<&Arc<dyn DocumentSession>> {
         match self {
             AnySession::Documents(s) => Ok(s),
-            AnySession::Sql(_) => Err(not_supported()),
+            _ => Err(not_supported()),
+        }
+    }
+
+    /// The key-value session; `Invalid` for any other family.
+    pub fn key_value(&self) -> AppResult<&Arc<dyn KeyValueSession>> {
+        match self {
+            AnySession::KeyValue(s) => Ok(s),
+            _ => Err(not_supported()),
         }
     }
 }
@@ -302,6 +317,8 @@ impl AnySession {
 #[derive(Serialize, Clone, Copy, PartialEq, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct Capabilities {
+    /// Keys and a command console instead of tables and SQL (Redis).
+    pub key_value: bool,
     pub sql_editor: bool,
     pub grid_editing: bool,
     pub routines: bool,
@@ -311,7 +328,7 @@ pub struct Capabilities {
     /// The workspace can move its connection to another database (PostgreSQL).
     pub database_switch: bool,
     /// The bytes the workspace moves over the network are counted (`workspace_throughput`):
-    /// PostgreSQL, MySQL and MariaDB, direct or through SSH.
+    /// PostgreSQL, MySQL, MariaDB and Redis, direct or through SSH.
     pub throughput: bool,
     /// Tables can be altered from the Structure and Index views, truncated and dropped
     /// (`driver::ddl`): `structure_editing_ready` of the driver.
@@ -347,6 +364,7 @@ pub fn structure_editing_ready(kind: DriverKind) -> bool {
 
 pub fn capabilities(kind: DriverKind) -> Capabilities {
     let sql = Capabilities {
+        key_value: false,
         sql_editor: true,
         grid_editing: true,
         routines: true,
@@ -372,6 +390,7 @@ pub fn capabilities(kind: DriverKind) -> Capabilities {
             ..sql
         },
         DriverKind::MongoDb => Capabilities {
+            key_value: false,
             sql_editor: false,
             grid_editing: false,
             routines: false,
@@ -386,6 +405,21 @@ pub fn capabilities(kind: DriverKind) -> Capabilities {
             diagrams: false,
             processes: false,
         },
+        DriverKind::Redis => Capabilities {
+            key_value: true,
+            sql_editor: false,
+            grid_editing: false,
+            routines: false,
+            ddl: false,
+            foreign_keys: false,
+            documents: false,
+            database_switch: false,
+            throughput: true,
+            structure_editing: false,
+            boards: false,
+            diagrams: false,
+            processes: false,
+        },
     }
 }
 
@@ -394,6 +428,13 @@ pub async fn connect(params: &ConnectParams) -> AppResult<AnySession> {
         DriverKind::MongoDb => {
             crate::flags::ensure_mongodb_enabled(crate::flags::experimental("mongodb"))?;
             return mongo::connect_mongo(params).await;
+        }
+        DriverKind::Redis => {
+            crate::flags::ensure_redis_enabled(crate::flags::experimental("redis"))?;
+            return Err(AppError::new(
+                ErrorKind::Invalid,
+                "the Redis driver is not built yet",
+            ));
         }
         DriverKind::Sqlite => match &params.sqlite_path {
             Some(path) => sqlite::connect_sqlite(path).await,
@@ -432,6 +473,7 @@ mod tests {
     #[test]
     fn capabilities_per_kind() {
         let sql_but_switch = Capabilities {
+            key_value: false,
             sql_editor: true,
             grid_editing: true,
             routines: true,
@@ -473,6 +515,7 @@ mod tests {
             }
         );
         let only_documents = Capabilities {
+            key_value: false,
             sql_editor: false,
             grid_editing: false,
             routines: false,
@@ -488,10 +531,34 @@ mod tests {
         };
         assert_eq!(capabilities(DriverKind::MongoDb), only_documents);
         assert!(!structure_editing_ready(DriverKind::MongoDb));
+        // Redis: keys and a console; its own stream is counted (#112).
+        let only_keys = Capabilities {
+            key_value: true,
+            sql_editor: false,
+            grid_editing: false,
+            routines: false,
+            ddl: false,
+            foreign_keys: false,
+            documents: false,
+            database_switch: false,
+            throughput: true,
+            structure_editing: false,
+            boards: false,
+            diagrams: false,
+            processes: false,
+        };
+        assert_eq!(capabilities(DriverKind::Redis), only_keys);
+        assert!(!structure_editing_ready(DriverKind::Redis));
+        assert_eq!(DriverKind::Redis.dialect(), None);
+        assert_eq!(
+            serde_json::to_value(DriverKind::Redis).unwrap(),
+            serde_json::json!("redis")
+        );
         let wire = serde_json::to_value(capabilities(DriverKind::Postgres)).unwrap();
         assert_eq!(
             wire,
             serde_json::json!({
+                "keyValue": false,
                 "sqlEditor": true, "gridEditing": true, "routines": true, "ddl": true,
                 "foreignKeys": true, "documents": false, "databaseSwitch": true,
                 "throughput": true, "boards": false, "diagrams": true,
@@ -499,6 +566,9 @@ mod tests {
                 "processes": false
             })
         );
+        let wire = serde_json::to_value(capabilities(DriverKind::Redis)).unwrap();
+        assert_eq!(wire["keyValue"], true);
+        assert_eq!(wire["sqlEditor"], false);
     }
 
     /// Structure editing stays off until the task that ships a driver turns it on.
@@ -562,6 +632,42 @@ mod tests {
 
     impl DocumentSession for StubDocuments {}
 
+    /// A key-value session that implements nothing: the trait's default bodies.
+    struct StubKeys;
+
+    #[async_trait]
+    impl SessionBase for StubKeys {
+        fn server_version(&self) -> String {
+            "keys 1".into()
+        }
+        async fn list_schemas(&self) -> AppResult<Vec<String>> {
+            Ok(vec!["db0".into()])
+        }
+        async fn list_objects(&self, _schema: Option<&str>) -> AppResult<Vec<DbObject>> {
+            Ok(vec![])
+        }
+        async fn count_rows(&self, _obj: &ObjectRef, _exact: u64) -> AppResult<RowCount> {
+            Ok(RowCount::Exact(0))
+        }
+        fn canceller(&self) -> Arc<dyn Canceller> {
+            Arc::new(NoCancel)
+        }
+        async fn close(&self) -> AppResult<()> {
+            Ok(())
+        }
+        async fn catalog(&self, _schema: Option<&str>) -> AppResult<Catalog> {
+            Ok(Catalog {
+                schema: None,
+                tables: vec![],
+            })
+        }
+        async fn list_databases(&self) -> AppResult<Vec<String>> {
+            Ok(vec![])
+        }
+    }
+
+    impl KeyValueSession for StubKeys {}
+
     #[tokio::test]
     async fn any_session_family_errors() {
         let docs = AnySession::Documents(Arc::new(StubDocuments));
@@ -591,6 +697,59 @@ mod tests {
         assert_eq!(sql.sql().unwrap().dialect(), Dialect::Sqlite);
         let schemas = sql.base().list_schemas().await.unwrap();
         assert!(schemas.contains(&"main".to_string()), "{schemas:?}");
+        let err = sql.key_value().err().expect("SQL has no keys");
+        assert_eq!(err.kind, ErrorKind::Invalid);
+        assert!(docs.key_value().is_err());
         sql.base().close().await.unwrap();
+
+        let keys = AnySession::KeyValue(Arc::new(StubKeys));
+        for err in [
+            keys.sql().err().expect("keys are not SQL"),
+            keys.documents().err().expect("keys are not documents"),
+        ] {
+            assert_eq!(err.kind, ErrorKind::Invalid);
+            assert!(
+                err.message.contains("not supported by this connection"),
+                "{}",
+                err.message
+            );
+        }
+        assert_eq!(keys.base().server_version(), "keys 1");
+        assert_eq!(keys.base().list_schemas().await.unwrap(), ["db0"]);
+        // Until the driver implements them, the methods refuse (Invalid), never panic.
+        let kv = keys.key_value().unwrap();
+        let err = kv.keyspace().await.unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Invalid);
+        assert!(err.message.contains("not available yet"), "{}", err.message);
+        assert_eq!(
+            kv.delete_key(0, b"k").await.unwrap_err().kind,
+            ErrorKind::Invalid
+        );
+        assert_eq!(kv.current_db(), 0);
+    }
+
+    #[tokio::test]
+    async fn redis_connect_is_refused_until_the_driver_exists() {
+        let params = ConnectParams {
+            kind: DriverKind::Redis,
+            host: "127.0.0.1".into(),
+            port: 1,
+            user: "".into(),
+            password: None,
+            database: None,
+            sqlite_path: None,
+            ssl: SslConfig::default(),
+            dial: None,
+            mongo: None,
+            traffic: None,
+        };
+        // Flag on or off, nothing is dialed: always Invalid (no Connection error).
+        let err = connect(&params).await.err().expect("no Redis driver yet");
+        assert_eq!(err.kind, ErrorKind::Invalid);
+        assert!(
+            err.message.contains("experimental") || err.message.contains("not built yet"),
+            "{}",
+            err.message
+        );
     }
 }
