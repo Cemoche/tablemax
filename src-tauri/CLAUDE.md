@@ -15,6 +15,9 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   grid statements (`Statement`/`SqlParam`, filters, page and capped filtered count).
   `dml.rs`: row changes from the grid (`RowChange` → UPDATE/INSERT/DELETE, display-only
   preview, full cell value statements); `Session::apply` runs them in one transaction.
+  `Session::stream_rows` (file exports): every row of one statement, values whole (bytes
+  too), sent in `RowBatch`es of `STREAM_BATCH_ROWS` through a bounded channel; reads only,
+  cancellable, and a reader that goes away stops the read on the server.
   `accounts/`: users, roles and privileges, read only (`list_accounts`, `account_detail`
   dispatch by dialect to `postgres.rs` / `mysql.rs`; every statement in the file's
   `ALL_SQL`, tested to be a read that never names a password or hash column nor reads
@@ -145,6 +148,12 @@ add in the command; `window_guard::tests::every_registered_command_is_guarded` c
 - Run everything: `pnpm test:rust`. One file, containers already up:
   `eval "$(scripts/test-dbs.sh env)" && cargo test --manifest-path src-tauri/Cargo.toml --test postgres_driver`.
   Unit tests only (no Docker): `cargo test --manifest-path src-tauri/Cargo.toml --lib`.
+- `tests/mysql_guard_fuzz.rs` checks the MySQL single-statement guard (`driver/mysql.rs`:
+  `lex`, `Compound`) and `safety::classify` against what MySQL and MariaDB really run
+  (differential fuzzing: fixed-seed sample and regression corpus in every `cargo test`,
+  long run ignored, command in the file's header). Both only err on the closed side: a
+  shape they newly accept goes into the file's generators first, a divergence it reports
+  goes into its `CORPUS` with the fix, and what is refused on purpose into `KNOWN_REFUSALS`.
 - Adding a server version = one service in `docker-compose.test.yml` + one URL in the
   `PG_URLS` / `MYSQL_URLS` list of `scripts/test-dbs.sh`.
 - `pnpm lint` runs clippy on all targets (tests included) with `-D warnings`, as CI does: fix
