@@ -15,6 +15,7 @@ import { buildGridModel } from "../grid/editModel";
 import { MenuButton } from "../grid/MenuButton";
 import { RowDetailPanel } from "../grid/RowDetailPanel";
 import { ConfirmRunDialog } from "../safety/ConfirmRunDialog";
+import { refreshSidebar } from "../sidebar/SidebarFooter";
 import { useLiveEnv } from "../workspace/useLiveEnv";
 import { runHasResults, useQueryRuns } from "../../stores/queryRuns";
 import { useSavedQueries } from "../../stores/savedQueries";
@@ -23,6 +24,7 @@ import { type Tab, type Workspace, sqlDialect, useWorkspaces } from "../../store
 import { buildCompletionSource } from "./completion";
 import { ConfirmDialog, NameDialog } from "./Dialogs";
 import { runEditorCommand } from "./editorCommands";
+import { changesSchema } from "./schemaChange";
 import { ResultsPanel, type ShownRow } from "./ResultsPanel";
 import { type EditorSelection, type RunMode, SqlEditor, insertAtCursor } from "./SqlEditor";
 import { type Statement, delimiterAt, splitStatements, statementAt } from "./splitStatements";
@@ -223,6 +225,9 @@ export function QueryTab({ workspace, tab }: Props) {
         });
       }
       const sid = sessionId;
+      // A CREATE / ALTER / DROP / RENAME that went through: the sidebar and the completion
+      // catalog reload once the batch ends (#40), also when the tab is no longer shown.
+      let schemaChanged = false;
       await ipc.sqlExecute(
         sid,
         stmts,
@@ -230,6 +235,13 @@ export function QueryTab({ workspace, tab }: Props) {
           useQueryRuns.getState().applyEvent(tabId, e);
           if (e.event === "statementFailed" && e.data.error.kind === "connectionLost") {
             dropLostSession(sid);
+          }
+          if (e.event === "statementFinished" && changesSchema(stmts[e.data.index] ?? "", dialect)) {
+            schemaChanged = true;
+          }
+          if (e.event === "batchFinished" && schemaChanged) {
+            const ws = useWorkspaces.getState().workspaces.find((w) => w.id === wsId);
+            if (ws?.status === "connected") refreshSidebar(ws);
           }
         },
         confirmed,
