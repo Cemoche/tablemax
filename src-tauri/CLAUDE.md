@@ -25,9 +25,13 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   query a write (`pg_terminate_backend`, `nextval`, `GET_LOCK`…), per dialect, with the
   rule for listing one; user-defined functions are not known and stay reads.
 - `settings.rs` — user settings in `<app_data_dir>/settings.json` (versioned, written
-  atomically, values clamped, unsafe editor font family reset to "", keymap entries with
-  an unknown action id or an invalid shortcut dropped; ids checked against
-  `src/lib/keymap-actions.json`).
+  atomically and owner-only, read field by field, values clamped, unsafe editor font
+  family reset to "", keymap entries with an unknown action id or an invalid shortcut
+  dropped; ids checked against `src/lib/keymap-actions.json`).
+- `private_fs.rs` — owner-only files (0600) and folders (0700) of the data directory on
+  Unix, mode given at creation (`O_EXCL`), never written or chmodded through a symlink;
+  `secure_data_dir` tightens the data directory and `PRIVATE_FILES` at startup. No-ops
+  for modes elsewhere (Windows ACLs).
 - `secrets.rs` — `SecretStore` trait, `KeyringSecretStore` (OS keyring),
   `MemorySecretStore` (tests).
 - `migrate.rs` — moves the data directory of an earlier app identifier
@@ -96,6 +100,7 @@ A new command = function in `commands.rs` + entry in `tauri::generate_handler!` 
   Unit tests only (no Docker): `cargo test --manifest-path src-tauri/Cargo.toml --lib`.
 - Adding a server version = one service in `docker-compose.test.yml` + one URL in the
   `PG_URLS` / `MYSQL_URLS` list of `scripts/test-dbs.sh`.
-- `pnpm lint` runs clippy with `-D warnings`: fix warnings instead of silencing them.
+- `pnpm lint` runs clippy on all targets (tests included) with `-D warnings`, as CI does: fix
+  warnings instead of silencing them.
 - Tauri permissions (`capabilities/default.json`) stay at `core:default`: file pickers are
   opened from Rust (`commands::file_pick`), so the webview gets no dialog permission.

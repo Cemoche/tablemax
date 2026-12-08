@@ -33,7 +33,7 @@ rulings are below.
 - Ruling R14 (orchestrator, binding): the editor font family → CSS injection is MUST-FIX: one safe grammar on both sides (comma-separated names of ASCII letters, digits, spaces, `-`, `_`, optionally quoted; 200 chars max; `; { } ( ) : / \ < >` and stray quotes rejected), applied through a CSS custom property instead of built CSS. Showing "Mod" as Ctrl/⌘ per platform is MUST-FIX too. License stays "not chosen yet" — cost if wrong: none (orchestrator decision). Done in this wave: `Settings::clamped` resets only the font field to "" (on load and on `settings_set`, which returns the clamped value rather than an error), the dialog edits it as a draft saved on Enter/blur, the editor reads `--editor-font-family` / `--editor-font-size` set through the CSSOM.
 
 ### Task 5 — packaging
-- Ruling R15: the AppImage built on this Ubuntu 26.04 host needs glibc 2.43 (bundled WebKitGTK, GLib, GnuTLS…) and does not run on Ubuntu 24.04; the .deb (glibc 2.39) does. Accepted for Plan 5 with both floors in the README and the release check; a portable AppImage needs an older build host or container (CI), out of Task 5's scope — cost if wrong: the v1 AppImage is unusable on 24.04 LTS until such a build exists.
+- Ruling R15: the AppImage built on this Ubuntu 26.04 host needs glibc 2.43 (bundled WebKitGTK, GLib, GnuTLS…) and does not run on Ubuntu 24.04; the .deb (glibc 2.39) does. Accepted for Plan 5 with both floors in the README and the release check; a portable AppImage needs an older build host or container (CI), out of Task 5's scope — cost if wrong: the v1 AppImage is unusable on 24.04 LTS until such a build exists. DONE: `release.yml` builds on Ubuntu 22.04 (glibc 2.35 floor checked) and smoke-tests the AppImage on 24.04 (#55, v0.1.0).
 
 ### Final review
 - Ruling R16: for an open workspace the backend applies `stricter(effective(saved), effective(opened))`: tightening applies at once, loosening (a looser mode, or a retag away from prod) only at the next workspace open, fail-safe and in line with R6. The banner, the window title and ConfirmRunDialog read the live saved connection (tag + safe mode, falling back to the opened config) and show the same stricter-of mode (`enforcedSafeMode` in `src/lib/safeMode.ts`) — cost if wrong: a user who relaxes a prod connection must reopen its workspace for it to apply.
@@ -76,8 +76,8 @@ rulings are below.
 - Task 5: the .deb package is named `table-max` while the command is `tablemax` (documented in the README).
 - Task 5: the .deb copyright line names an individual (Cem Yildirim); owner to confirm.
 - Task 5: identifier `dev.tablemax.app` ends in `.app` (Tauri warning); changing it moves the data directory, so it needs a migration plan.
-- Task 5: the AppImage build downloads linuxdeploy unpinned from GitHub; the `gen-icons.sh` header does not mention the pnpm / dev dependencies it needs.
-- Final review: tauri bundle targets are Linux-only; the macOS / Windows port needs its own targets.
+- Task 5: the AppImage build downloads linuxdeploy unpinned from GitHub; the `gen-icons.sh` header does not mention the pnpm / dev dependencies it needs. DONE in #48: `scripts/release-tools.sh` pins linuxdeploy, its AppImage plugin, AppRun and the AppImage runtime by version and SHA-256; the header lists what the script needs.
+- Final review: tauri bundle targets are Linux-only; the macOS / Windows port needs its own targets. Planned: `tauri.windows.conf.json` / `tauri.macos.conf.json` in the distribution plan (`2026-12-08-tablemax-distribution-01.md`, Tasks 5 and 9).
 
 ## Task 6 checklist (after the rebase on Plans 3 and 4)
 - Done in Task 6 (Phase A): grid Commit (`changes_apply`) goes through the same `confirmed` guard as `execute_batch`: `safety::{effective_safe_mode, needs_confirmation}` with the R16 stricter-of-saved-and-opened resolution (`workspace_safe_mode`), refusing with `ConfirmationRequired` before any statement runs, and the dialog shows the SQL that will run.
@@ -87,6 +87,6 @@ rulings are below.
 - Done in Task 6 (Phase B): the local shortcut list (`src/features/settings/shortcuts.ts`) is replaced by Plan 4's `DEFAULT_KEYMAP`, with one `formatShortcut` and its platform modifier names (a5f56d9, 06c4db2); the Keyboard section edits it (e1198b2, 748e82b; final review fixes 8b08976: Reset refuses a conflicting default, conflicts checked on both platforms, Shift alone is not a modifier, Meta reads Super outside macOS).
 
 ## Open questions for Cem
-- AppImage glibc 2.43 floor: it does not run on Ubuntu 24.04 LTS; a portable build needs an older build host or a CI container. Worth setting up before v1?
+- AppImage glibc 2.43 floor: it does not run on Ubuntu 24.04 LTS; a portable build needs an older build host or a CI container. Worth setting up before v1? ANSWERED: yes, the release workflow builds on Ubuntu 22.04 (#55).
 - Identifier `dev.tablemax.app` ends in `.app` (Tauri warns): change it now (moves the data directory) or keep it?
 - Package name `table-max` (deb) vs command `tablemax`: align them?
