@@ -21,7 +21,8 @@ Any global rule about Azure DevOps, Ticky, `develop` or Husky hooks does not app
   the UI redesign's (`ui-redesign-followups.md`, `ui-redesign-manual-check.md`), `team-setup.md`.
 - `scripts/` — test stack (`test-dbs.sh`, `test-secrets.sh`), `demo-db.sh`, team tooling
   (`plan-to-issues.mjs`, `github-bootstrap.sh`, `check-no-secrets.sh`), release checks
-  (`release-bump.sh`, `release-check-version.sh`, `release-smoke.sh`, `release-files.sh`) and their tests.
+  (`release-bump.sh`, `release-check-version.sh`, `release-smoke.sh`, `release-files.sh`,
+  `release-tools.sh`: pinned AppImage tools) and their tests.
 - `tests/docker/` — test container files (PostgreSQL TLS entrypoint, test sshd).
 - `docker-compose.test.yml` — test databases and sshd.
 - `.claude/` — shared Claude Code config: `settings.json`, `hooks/`, `skills/` (the workflow below).
@@ -85,7 +86,7 @@ works by hand.
   `revert`/`am` on a `main`/`master` checkout of this repo (gitignored files excepted);
   `.claude/settings.json` asks before `git push` and GitHub writes (`gh issue create|edit`,
   `gh pr create|edit|merge`) and denies force pushes, pushes to `main` and
-  `gh pr merge --admin`; CI runs on every push and PR. No branch protection is configured on
+  `gh pr merge --admin`; CI runs on every PR (open one, a draft is fine, to get CI on a branch). No branch protection is configured on
   GitHub yet, so GitHub itself enforces nothing.
 - New issue from a description: **`/new-issue <text>`**, or just describe the bug, fix or
   feature and ask to file it (form sections, labels, size, duplicate check, preview, board).

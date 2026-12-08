@@ -89,7 +89,7 @@ use super::meta::{
 };
 use super::query::{SqlParam, Statement, is_binary};
 use super::sql::qualified;
-use super::tls::{SslConfig, SslMode, load_files, native_roots};
+use super::tls::{SslConfig, SslMode, load_files, native_roots, off_runtime};
 use super::{
     Canceller, ColumnMeta, ConnectParams, DbObject, Dialect, ObjectKind, ObjectRef, ResultSet,
     RowCount, Session, SessionBase, StatementOutcome,
@@ -373,10 +373,14 @@ fn ssl_opts(ssl: &SslConfig, tls_name: Option<&str>) -> AppResult<Option<SslOpts
     )))
 }
 
-fn build_opts(p: &ConnectParams) -> AppResult<Opts> {
+/// The name checked against the server certificate when it differs from the dialed host.
+fn tls_name(p: &ConnectParams) -> Option<&str> {
     // Routed: each connection dials its own relay (`try_conn`), the name stays.
-    let tls_name = p.route().is_some().then_some(p.host.as_str());
-    Ok(OptsBuilder::default()
+    p.route().is_some().then_some(p.host.as_str())
+}
+
+fn build_opts(p: &ConnectParams, ssl: Option<SslOpts>) -> Opts {
+    OptsBuilder::default()
         .ip_or_hostname(p.host.clone())
         .tcp_port(p.port)
         .user(Some(p.user.clone()))
@@ -386,8 +390,8 @@ fn build_opts(p: &ConnectParams) -> AppResult<Opts> {
         .prefer_socket(false)
         // Rows affected = rows matched (see the module docs).
         .client_found_rows(true)
-        .ssl_opts(ssl_opts(&p.ssl, tls_name)?)
-        .into())
+        .ssl_opts(ssl)
+        .into()
 }
 
 /// Connects; the outer error is the timeout (or, routed, why the relay dropped the
@@ -451,7 +455,13 @@ async fn open_session_conn(
 
 pub async fn connect_mysql(p: &ConnectParams) -> AppResult<Arc<dyn Session>> {
     let route = p.route();
-    let (mut conn, opts) = open_session_conn(build_opts(p)?, p.ssl.mode, route.as_ref()).await?;
+    // Only the SSL settings go to the blocking thread (file reads), not the password.
+    let ssl = {
+        let (cfg, name) = (p.ssl.clone(), tls_name(p).map(str::to_string));
+        off_runtime(move || ssl_opts(&cfg, name.as_deref())).await?
+    };
+    let built = build_opts(p, ssl);
+    let (mut conn, opts) = open_session_conn(built, p.ssl.mode, route.as_ref()).await?;
     let version = match query_first_string(&mut conn, "SELECT VERSION()").await {
         Ok(v) => v,
         Err(e) => {

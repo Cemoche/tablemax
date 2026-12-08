@@ -9,12 +9,17 @@ const ev = (e: Parameters<ReturnType<typeof useQueryRuns.getState>["applyEvent"]
 beforeEach(() => useQueryRuns.setState({ runs: {} }));
 
 test("start marks the tab running and clears old results", () => {
-  useQueryRuns.getState().start("t1", 2);
-  expect(run()).toMatchObject({ running: true, total: 2, results: [], error: null });
+  useQueryRuns.getState().start("t1", ["select 1", "select 2"]);
+  expect(run()).toMatchObject({ running: true, results: [], error: null });
+});
+
+test("a run keeps the texts of its statements, in order, for the Message view (#156)", () => {
+  useQueryRuns.getState().start("t1", ["select 1", "update t set a = 1"]);
+  expect(run().statements).toEqual(["select 1", "update t set a = 1"]);
 });
 
 test("events accumulate results, then error with index, then finish", () => {
-  useQueryRuns.getState().start("t1", 3);
+  useQueryRuns.getState().start("t1", ["a", "b", "c"]);
   ev({ event: "statementStarted", data: { index: 0 } });
   ev({
     event: "statementFinished",
@@ -40,13 +45,13 @@ test("events accumulate results, then error with index, then finish", () => {
 });
 
 test("cancelled flag is recorded", () => {
-  useQueryRuns.getState().start("t1", 1);
+  useQueryRuns.getState().start("t1", ["a"]);
   ev({ event: "batchFinished", data: { cancelled: true } });
   expect(run()).toMatchObject({ running: false, cancelled: true });
 });
 
 test("preflight failure stops running with an index-less error", () => {
-  useQueryRuns.getState().start("t1", 1);
+  useQueryRuns.getState().start("t1", ["a"]);
   useQueryRuns.getState().preflightFailed("t1", { kind: "invalid", message: "a query is already running" });
   expect(run()).toMatchObject({
     running: false,
@@ -55,14 +60,14 @@ test("preflight failure stops running with an index-less error", () => {
 });
 
 test("preflight failure does not clobber a batch that already finished", () => {
-  useQueryRuns.getState().start("t1", 1);
+  useQueryRuns.getState().start("t1", ["a"]);
   ev({ event: "batchFinished", data: { cancelled: false } });
   useQueryRuns.getState().preflightFailed("t1", { kind: "io", message: "late" });
   expect(run().error).toBeNull();
 });
 
 test("drop removes the run", () => {
-  useQueryRuns.getState().start("t1", 1);
+  useQueryRuns.getState().start("t1", ["a"]);
   useQueryRuns.getState().drop("t1");
   expect(run()).toBeUndefined();
 });

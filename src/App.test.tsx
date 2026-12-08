@@ -7,7 +7,7 @@ import { strings } from "./lib/strings";
 import type { ConnectionConfig } from "./lib/types";
 import { useConnections } from "./stores/connections";
 import type { SessionSnapshot } from "./stores/session";
-import { useWorkspaces } from "./stores/workspaces";
+import { sqlCapabilities, useWorkspaces } from "./stores/workspaces";
 
 vi.mock("./lib/ipc");
 vi.mock("./features/grid/TableDataTab", () => ({
@@ -66,16 +66,7 @@ const info = {
   dialect: "postgres" as const,
   serverVersion: "16",
   database: "app",
-  capabilities: {
-    sqlEditor: true,
-    gridEditing: true,
-    routines: true,
-    ddl: true,
-    foreignKeys: true,
-    documents: false,
-    databaseSwitch: true,
-    throughput: true,
-  },
+  capabilities: sqlCapabilities("postgres"),
 };
 const passwordRequired = { kind: "auth", message: "password required" };
 
@@ -295,6 +286,24 @@ test("Ctrl+N opens a new connection's form; its back button returns to the list"
   expect(screen.queryByRole("option", { name: "Prod PG" })).toBeNull();
   await user.click(screen.getByRole("button", { name: strings.connections.back }));
   expect(screen.getByRole("option", { name: "Prod PG" })).toBeInTheDocument();
+});
+
+test("the experimental flags come from the backend: MongoDB is offered only when it is on (#70)", async () => {
+  const user = userEvent.setup();
+  vi.mocked(ipc.sessionLoad).mockResolvedValue(null);
+  const drivers = () =>
+    [...(screen.getByLabelText(strings.form.driver) as HTMLSelectElement).options].map((o) => o.value);
+  const { unmount } = render(<App />);
+  await screen.findByRole("option", { name: "Prod PG" });
+  await user.keyboard("{Control>}n{/Control}");
+  expect(drivers()).not.toContain("mongoDb");
+  unmount();
+  vi.mocked(ipc.appFlags).mockResolvedValue({ mongodb: true });
+  render(<App />);
+  await screen.findByRole("option", { name: "Prod PG" });
+  await waitFor(() => expect(ipc.appFlags).toHaveBeenCalled());
+  await user.keyboard("{Control>}n{/Control}");
+  await waitFor(() => expect(drivers()).toContain("mongoDb"));
 });
 
 test("the row menu's Edit… opens the connection's form; Create connection… a new one", async () => {

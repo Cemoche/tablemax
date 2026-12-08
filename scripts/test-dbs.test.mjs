@@ -42,7 +42,11 @@ const dirs = (out) => ({
 });
 const secretsOf = (root) => ({ tls: join(root, ".test-secrets/tls"), ssh: join(root, ".test-secrets/ssh") });
 
-describe("scripts/test-dbs.sh env", () => {
+// test-dbs.sh is a bash script for Docker on Linux/macOS dev machines; not meant to run on Windows.
+// (vitest still runs the factory of a skipped suite, so the setup below is guarded too.)
+const onWindows = process.platform === "win32";
+describe.skipIf(onWindows)("scripts/test-dbs.sh env", () => {
+  if (onWindows) return;
   const main = join(tmp, "main");
   const worktree = join(tmp, "wt");
   const other = join(tmp, "other");

@@ -11,8 +11,8 @@ export interface QueryRun {
   /** Unique per run started (the results panel keeps a tab chosen by hand for one run only). */
   id: number;
   running: boolean;
-  /** Number of statements in the batch. */
-  total: number;
+  /** The texts of the batch's statements as sent, in order (the Message view shows them, #156). */
+  statements: string[];
   results: StatementResult[];
   /** `index` is null for errors not tied to a statement (e.g. a rejected batch). */
   error: { index: number | null; kind: ErrorKind; message: string } | null;
@@ -21,7 +21,7 @@ export interface QueryRun {
 
 interface QueryRunsState {
   runs: Record<string, QueryRun>;
-  start: (tabId: string, total: number) => void;
+  start: (tabId: string, statements: string[]) => void;
   applyEvent: (tabId: string, e: ExecEvent) => void;
   /** The execute call itself rejected (unknown session, query already running...). */
   preflightFailed: (tabId: string, error: AppError) => void;
@@ -56,11 +56,11 @@ export const useQueryRuns = create<QueryRunsState>((set) => {
 
   return {
     runs: {},
-    start: (tabId, total) =>
+    start: (tabId, statements) =>
       set((s) => ({
         runs: {
           ...s.runs,
-          [tabId]: { id: ++lastRunId, running: true, total, results: [], error: null, cancelled: false },
+          [tabId]: { id: ++lastRunId, running: true, statements, results: [], error: null, cancelled: false },
         },
       })),
     applyEvent: (tabId, e) =>
