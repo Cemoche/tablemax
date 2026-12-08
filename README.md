@@ -146,6 +146,12 @@ asked at each connect), never in `app.db`.
   database, `schema.object`; click it for the connection details, **Edit**, **Reconnect**,
   **Disconnect**); reload (`Ctrl+R`), **Open anything** (`Ctrl+P`) and the row details
   panel. A `production` connection also shows `[PROD]` in the window title.
+- **Reconnect** (`Ctrl+Shift+R`, or the pill's popover) closes every connection of the
+  connection shown and opens them again with the same settings and safe mode; tabs and
+  pending grid changes stay. It asks first when a SQL tab holds a session: that session's
+  uncommitted transaction is rolled back, its running query cancelled, and its temporary
+  tables and session settings (search path, variables, `USE`) are lost. It waits while a
+  grid commit runs.
 - **Open connections**, the narrow column on the left: one tile per open connection, in
   its colour (`Ctrl+Shift+[` / `Ctrl+Shift+]` switch); the settings button sits at its
   bottom.
