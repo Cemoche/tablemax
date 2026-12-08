@@ -52,6 +52,9 @@ const OVERSCAN = 12;
 /** Before the tree is measured (and in tests, where nothing is laid out). */
 const FALLBACK_VIEWPORT = 800;
 
+/** How long the tables wait for the functions shown above them (#154). */
+export const FUNCTIONS_GRACE_MS = 250;
+
 /** Spec §5.2: 24 px rows at the default 13 px; taller only for big data fonts. */
 export const treeRowHeight = (fontSize: number) => Math.max(24, Math.ceil(fontSize * 1.6));
 
@@ -116,29 +119,51 @@ export function ObjectSidebar({ workspace }: { workspace: Workspace }) {
     () => setReload((n) => n + 1),
   );
 
-  // The functions sit above the tables (#154): both lists land together, so the tree never
-  // shifts under the pointer when the functions answer last. A failed function list only
-  // hides Functions.
+  // The functions sit above the tables (#154). The tables wait for them at most
+  // FUNCTIONS_GRACE_MS after their own answer, so both usually land together and the tree
+  // does not shift under the pointer; a slow or stuck function list never holds the tables
+  // back (Functions then comes in above them when it lands). A failed one hides Functions.
   useEffect(() => {
     let stale = false;
+    let functionsDone = !caps.routines;
+    let listed: { list: DbObject[]; error: string | null } | null = null;
+    let grace: ReturnType<typeof setTimeout> | undefined;
+    const showObjects = () => {
+      if (stale || !listed) return;
+      clearTimeout(grace);
+      setObjects(listed.list);
+      setError(listed.error);
+      setLoading(false);
+      listed = null;
+    };
     setLoading(true);
     setError(null);
-    const listed = ipc.objectsList(id, currentSchema).then(
-      (list) => ({ list, error: null }),
-      (e: unknown) => ({ list: [] as DbObject[], error: toAppError(e).message }),
-    );
-    const functions = caps.routines
-      ? ipc.routinesList(id, currentSchema).catch((): DbRoutine[] => [])
-      : Promise.resolve([]);
-    void Promise.all([listed, functions]).then(([{ list, error }, fns]) => {
-      if (stale) return;
-      setObjects(list);
-      setRoutines(fns);
-      setError(error);
-      setLoading(false);
-    });
+    if (caps.routines) {
+      ipc
+        .routinesList(id, currentSchema)
+        .catch((): DbRoutine[] => [])
+        .then((fns) => {
+          if (stale) return;
+          functionsDone = true;
+          setRoutines(fns);
+          showObjects();
+        });
+    }
+    ipc
+      .objectsList(id, currentSchema)
+      .then(
+        (list) => ({ list, error: null }),
+        (e: unknown) => ({ list: [] as DbObject[], error: toAppError(e).message }),
+      )
+      .then((result) => {
+        if (stale) return;
+        listed = result;
+        if (functionsDone) showObjects();
+        else grace = setTimeout(showObjects, FUNCTIONS_GRACE_MS);
+      });
     return () => {
       stale = true;
+      clearTimeout(grace);
     };
   }, [id, caps.routines, currentSchema, database, reload]);
 

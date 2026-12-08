@@ -1,6 +1,6 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { beforeEach, expect, test, vi } from "vitest";
+import { beforeEach, expect, onTestFinished, test, vi } from "vitest";
 import * as ipc from "../../lib/ipc";
 import { strings } from "../../lib/strings";
 import type { Capabilities } from "../../lib/types";
@@ -8,7 +8,7 @@ import { useChrome } from "../../stores/chrome";
 import { useSettings } from "../../stores/settings";
 import { useSidebar } from "../../stores/sidebar";
 import { type Workspace, useWorkspaces } from "../../stores/workspaces";
-import { ObjectSidebar } from "./ObjectSidebar";
+import { FUNCTIONS_GRACE_MS, ObjectSidebar } from "./ObjectSidebar";
 
 vi.mock("../../lib/ipc");
 
@@ -713,18 +713,68 @@ test("section_order: Functions, then Tables, then Views, as TablePlus (#154)", a
   expect(rows).toEqual([S.routines, "do_thing", "purge", S.tables, "Accounts", "users", "orders", S.views, "active_users"]);
 });
 
-test("the functions and the tables show together: nothing moves when the functions arrive last (#154)", async () => {
-  let give: (v: Awaited<ReturnType<typeof ipc.routinesList>>) => void = () => {};
-  vi.mocked(ipc.routinesList).mockReturnValue(new Promise((r) => (give = r)));
+/** Fake timers for one test: the grace the tables give the functions (#154). */
+function fakeTimers() {
+  vi.useFakeTimers();
+  onTestFinished(() => vi.useRealTimers());
+}
+const advance = (ms: number) =>
+  act(async () => {
+    await vi.advanceTimersByTimeAsync(ms);
+  });
+type Routines = Awaited<ReturnType<typeof ipc.routinesList>>;
+
+test("functions that answer within the grace land with the tables: nothing moves (#154)", async () => {
+  fakeTimers();
+  vi.mocked(ipc.routinesList).mockReturnValue(
+    new Promise<Routines>((r) => setTimeout(() => r([{ schema: "public", name: "do_thing", kind: "function" }]), 100)),
+  );
   render(<ObjectSidebar workspace={workspace} />);
-  await waitFor(() => expect(ipc.objectsList).toHaveBeenCalled());
-  await act(async () => {});
+  await advance(50);
+  // The tables are back, the functions not yet: the tree waits for them a moment.
   expect(screen.queryByRole("treeitem", { name: "orders" })).toBeNull();
-  expect(screen.getByText(S.loading)).toBeInTheDocument();
-  await act(async () => give([{ schema: "public", name: "do_thing", kind: "function" }]));
-  expect(await screen.findByRole("treeitem", { name: "orders" })).toBeInTheDocument();
+  await advance(60);
+  expect(screen.getByRole("treeitem", { name: "orders" })).toBeInTheDocument();
   expect(sections()).toEqual([S.routines, S.tables, S.views]);
+});
+
+test("a function list that never answers does not hold the tables back (#154)", async () => {
+  fakeTimers();
+  vi.mocked(ipc.routinesList).mockReturnValue(new Promise<Routines>(() => {}));
+  render(<ObjectSidebar workspace={workspace} />);
+  await advance(FUNCTIONS_GRACE_MS + 10);
+  expect(screen.getByRole("treeitem", { name: "orders" })).toBeInTheDocument();
   expect(screen.queryByText(S.loading)).toBeNull();
+  expect(sections()).toEqual([S.tables, S.views]);
+});
+
+test("functions that answer after the grace go above the tables when they land (#154)", async () => {
+  fakeTimers();
+  let give: (v: Routines) => void = () => {};
+  vi.mocked(ipc.routinesList).mockReturnValue(new Promise<Routines>((r) => (give = r)));
+  render(<ObjectSidebar workspace={workspace} />);
+  await advance(FUNCTIONS_GRACE_MS + 10);
+  expect(screen.getByRole("treeitem", { name: "orders" })).toBeInTheDocument();
+  expect(sections()).toEqual([S.tables, S.views]);
+  await act(async () => give([{ schema: "public", name: "do_thing", kind: "function" }]));
+  expect(sections()).toEqual([S.routines, S.tables, S.views]);
+  expect(screen.getByRole("treeitem", { name: "do_thing" })).toBeInTheDocument();
+});
+
+test("a Refresh with a stuck function list shows the new tables, the old functions kept (#154)", async () => {
+  fakeTimers();
+  render(<ObjectSidebar workspace={workspace} />);
+  await advance(0);
+  expect(sections()).toEqual([S.routines, S.tables, S.views]);
+  vi.mocked(ipc.routinesList).mockReturnValue(new Promise<Routines>(() => {}));
+  vi.mocked(ipc.objectsList).mockResolvedValue([{ schema: "public", name: "invoices", kind: "table" }]);
+  act(() => useChrome.getState().requestReload("w1"));
+  await advance(FUNCTIONS_GRACE_MS + 10);
+  expect(screen.getByRole("treeitem", { name: "invoices" })).toBeInTheDocument();
+  expect(screen.queryByRole("treeitem", { name: "orders" })).toBeNull();
+  expect(screen.queryByText(S.loading)).toBeNull();
+  expect(sections()).toEqual([S.routines, S.tables, S.views]);
+  expect(screen.getByRole("treeitem", { name: "purge" })).toBeInTheDocument();
 });
 
 test("a failed function list still shows the tables, without Functions (#154)", async () => {
