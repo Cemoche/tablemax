@@ -17,7 +17,8 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   A tunnel is never a forwarder on a local port (#151, see "Loopback listeners").
 - `relay.rs` — the connections to a server that the app opens itself (`Route`: over TCP
   to count the bytes, or on an SSH channel) and the one-connection relay MySQL needs
-  (`OneShot`); `traffic.rs` — byte counters of a workspace.
+  (`OneShot`); `peer.rs` — whether a loopback connection comes from this process;
+  `traffic.rs` — byte counters of a workspace.
 - `import/` — connection import from other tools' exports (`tableplus.rs`, `rncryptor.rs`);
   parsed secrets stay in memory in the backend only.
 - `manager.rs` — `SessionManager`: open workspaces, dedicated SQL sessions, batches,
@@ -88,11 +89,25 @@ that forwards what connects to it is a way into the server's network (through SS
 network behind the SSH server). So:
 
 - Prefer no listener: give the driver a stream (`relay::Route::connect`, as PostgreSQL does).
-- A driver that only dials TCP gets a `relay::OneShot` per connection, and calls
-  `confirm()` once connected; never a listener that outlives the connection attempt.
-- A driver that dials whenever it wants (MongoDB) goes through `ssh::socks`, which asks
-  every connection for a secret of this process.
+- A driver that only dials TCP gets a `relay::OneShot` per connection; never a listener
+  that outlives the connection attempt.
+- A driver that dials whenever it wants (MongoDB) goes through `ssh::socks`, which also
+  asks every connection for a secret of this process.
+- Every such listener serves a connection only after `peer::is_this_process` said its
+  other end is a socket of this process, drops the others unread and fails closed when
+  the check cannot be made.
 - Bind such a listener with `TcpSocket` (no `SO_REUSEADDR`), never `TcpListener::bind`.
+
+What these rules do not cover (say it again in a PR that touches them):
+
+- MongoDB through SSH keeps a loopback port open for the life of the tunnel; its secret
+  crosses loopback in clear text (readable with packet capture rights, e.g. `CAP_NET_RAW`).
+- The origin check names the process, not the code in it: a socket that another process
+  shares with this one (passed over a Unix socket, inherited) passes it. An external
+  program (`pg_dump`, a helper process) can therefore not use these listeners as they are.
+- Windows: the check is written from the documentation and compiled, never run; the
+  listeners are not bound with `SO_EXCLUSIVEADDRUSE`. macOS: compiled, never run.
+- A program that keeps connecting to such a port slows the driver's connection down.
 
 ## TLS
 
