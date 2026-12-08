@@ -15,6 +15,7 @@ import {
   REPLACEMENT,
   safeLabel,
 } from "./draw";
+import { layoutGraph, placeBeside } from "./layout";
 import { HEADER_H, ROW_H } from "./metrics";
 import { type RecordedCall, recordingContext } from "./recordingContext";
 import { buildScene, type Scene } from "./scene";
@@ -568,13 +569,66 @@ test("text_is_clipped_to_its_box_and_the_state_is_restored", () => {
   expect(ctx.getTransform().a).toBe(1);
 });
 
-test("a_view_that_is_not_usable_draws_the_background_only", () => {
+test("a_view_that_is_not_usable_is_drawn_as_the_nearest_usable_one", () => {
   const scene = shop();
-  for (const v of [{ x: 0, y: 0, zoom: 0 }, { x: Number.NaN, y: 0, zoom: 1 }, { x: 0, y: 0, zoom: Number.NaN }]) {
+  // The same rule as the view's maths (saneViewport), so a click hits what is drawn.
+  const cases: [Viewport, Viewport][] = [
+    [{ x: 0, y: 0, zoom: 0 }, { x: 0, y: 0, zoom: 0.1 }],
+    [{ x: Number.NaN, y: 0, zoom: 1 }, { x: 0, y: 0, zoom: 1 }],
+    [{ x: 0, y: Number.NEGATIVE_INFINITY, zoom: Number.NaN }, { x: 0, y: 0, zoom: 1 }],
+    [{ x: 0, y: 0, zoom: 50 }, { x: 0, y: 0, zoom: 2 }],
+  ];
+  for (const [bad, usable] of cases) {
     const ctx = recordingContext();
-    expect(drawScene(ctx, scene, v, VIEW, THEME, IDLE_STATE, { cull: true })).toEqual({ nodes: 0, edges: 0 });
-    expect(ctx.recording.ops("fillRect").map((c) => [c.fillStyle, c.args])).toEqual([["bg", [0, 0, 800, 600]]]);
+    const expected = recordingContext();
+    const drawn = drawScene(ctx, scene, bad, VIEW, THEME, state({ focused: "orders", focusVisible: true }), { cull: true });
+    drawScene(expected, scene, usable, VIEW, THEME, state({ focused: "orders", focusVisible: true }), { cull: true });
+    expect(drawn.nodes).toBeGreaterThan(0);
+    expect(ctx.recording.calls).toEqual(expected.recording.calls);
+    // Nothing that is not a number reaches the canvas.
+    for (const c of ctx.recording.calls) {
+      for (const arg of c.args) if (typeof arg === "number") expect(Number.isFinite(arg), c.op).toBe(true);
+      expect(c.transform.every(Number.isFinite), c.op).toBe(true);
+      expect(Number.isFinite(c.lineWidth), c.op).toBe(true);
+    }
   }
+});
+
+test("tables_named_like_object_members_are_laid_out_and_drawn", () => {
+  // `__proto__` and `constructor` are legal table names; they must be placed and drawn like any other.
+  const names = ["__proto__", "constructor", "toString", "hasOwnProperty", "orders"];
+  const nodes = names.map((n) => table(n, ["id", "ref_id"]));
+  const edges = [link("orders", "__proto__", { fromRow: "ref_id" }), link("constructor", "__proto__", { fromRow: "ref_id" })];
+  const model: DiagramModel = { schema: "public", nodes, edges };
+  const sizes = new Map<string, Size>();
+  for (const n of nodes) sizes.set(n.id, { w: 200, h: HEADER_H + 2 * ROW_H });
+  const { positions } = layoutGraph({
+    nodes: nodes.map((n) => ({ id: n.id, w: 200, h: HEADER_H + 2 * ROW_H })),
+    edges: edges.map((e) => ({ from: e.from, to: e.to })),
+  });
+  expect(Object.keys(positions).sort()).toEqual([...names].sort());
+  const scene = buildScene(model, sizes, positions);
+  expect(scene.nodes.map((n) => n.node.id).sort()).toEqual([...names].sort());
+  // No two of them at the same place (a lost position would stack tables at the origin).
+  expect(new Set(scene.nodes.map((n) => `${n.rect.x},${n.rect.y}`)).size).toBe(names.length);
+  const ctx = recordingContext();
+  const drawn = drawScene(ctx, scene, { x: scene.bounds.x, y: scene.bounds.y, zoom: 0.5 }, { w: 2000, h: 2000 }, THEME, IDLE_STATE, {
+    cull: true,
+  });
+  expect(drawn).toEqual({ nodes: names.length, edges: 2 });
+  for (const n of names) expect(ctx.recording.texts()).toContain(n);
+  // The same after the positions crossed the worker boundary (a structured clone) or were saved as JSON.
+  const cloned = structuredClone(positions);
+  const parsed = JSON.parse(JSON.stringify(positions)) as typeof positions;
+  for (const copy of [cloned, parsed]) {
+    expect(buildScene(model, sizes, copy).nodes.map((n) => n.rect)).toEqual(scene.nodes.map((n) => n.rect));
+  }
+  // New tables placed beside a saved layout keep their names too.
+  const beside = placeBeside({ orders: { x: 0, y: 0, w: 200, h: 68 } }, [
+    { id: "__proto__", w: 200, h: 68 },
+    { id: "constructor", w: 200, h: 68 },
+  ]);
+  expect(Object.keys(beside).sort()).toEqual(["__proto__", "constructor"]);
 });
 
 test("background_first_then_links_then_tables", () => {

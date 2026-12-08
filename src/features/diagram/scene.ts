@@ -10,7 +10,9 @@ export type Lod = "detail" | "names" | "boxes";
 
 /** Column text from 50 %, table names from 20 %, plain boxes under that. */
 export function lodFor(zoom: number): Lod {
-  return zoom >= 0.5 ? "detail" : zoom >= 0.2 ? "names" : "boxes";
+  // A zoom that is not a number is read as 100 %, like the view does (`clampZoom`).
+  const z = Number.isFinite(zoom) ? zoom : 1;
+  return z >= 0.5 ? "detail" : z >= 0.2 ? "names" : "boxes";
 }
 
 export interface SceneNode {
@@ -105,6 +107,8 @@ export interface Hit {
 
 /** The table under a world point: the last one drawn wins. */
 export function hitTest(scene: Scene, world: Point): Hit | null {
+  // A point that is not one (NaN compares false with everything) is on no table.
+  if (!usable(world.x) || !usable(world.y)) return null;
   for (let i = scene.nodes.length - 1; i >= 0; i--) {
     const sn = scene.nodes[i];
     const { rect } = sn;
@@ -257,8 +261,9 @@ export function visibleEdges(
   return out;
 }
 
-/** The point of a curve at `t` in [0, 1]. */
-export function edgePoint(g: EdgeGeometry, t: number): Point {
+/** The point of a curve at `t`, kept in [0, 1] (the start for a `t` that is not a number). */
+export function edgePoint(g: EdgeGeometry, at: number): Point {
+  const t = Number.isFinite(at) ? Math.min(1, Math.max(0, at)) : 0;
   const u = 1 - t;
   const a = u * u * u;
   const b = 3 * u * u * t;
@@ -283,6 +288,7 @@ function distanceToSegment(p: Point, a: Point, b: Point): number {
 
 /** Distance from a world point to a link's curve (to its 24-piece outline). */
 export function distanceToEdge(g: EdgeGeometry, world: Point): number {
+  if (!usable(world.x) || !usable(world.y)) return Infinity;
   let best = Infinity;
   let previous = g.start;
   for (let i = 1; i <= HIT_STEPS; i++) {
@@ -299,6 +305,7 @@ export function distanceToEdge(g: EdgeGeometry, world: Point): number {
  * the model on a tie (it is drawn last). Tables hide links: ask `hitTest` first.
  */
 export function hitTestEdge(scene: Scene, world: Point, lod: Lod, tolerance = 4): DiagramEdge | null {
+  if (!usable(world.x) || !usable(world.y) || !usable(tolerance) || tolerance < 0) return null;
   let best: DiagramEdge | null = null;
   let bestDistance = tolerance;
   const around: Rect = { x: world.x - tolerance, y: world.y - tolerance, w: 2 * tolerance, h: 2 * tolerance };

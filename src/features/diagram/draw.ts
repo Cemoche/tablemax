@@ -22,7 +22,7 @@ import {
   visibleNodes,
 } from "./scene";
 import type { DiagramEdge, DiagramNode, Rect, Size, Viewport } from "./types";
-import { deviceLineWidth, type PixelGrid, pixelGrid, snapEdge, toScreen, visibleRect } from "./viewport";
+import { deviceLineWidth, type PixelGrid, pixelGrid, saneViewport, snapEdge, toScreen, visibleRect } from "./viewport";
 
 export type Ctx2D = CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;
 
@@ -408,25 +408,26 @@ export interface DrawOptions {
 /**
  * Draws the scene as the view shows it, on a context whose unit is the CSS pixel (the caller
  * has applied the device pixel ratio). Returns how many tables and links were drawn.
+ * The zoom is kept inside its bounds (`saneViewport`); the export draws at another scale
+ * through the context's transform and `drawNodes` / `drawEdges`.
  */
 export function drawScene(
   ctx: Ctx2D,
   scene: Scene,
-  v: Viewport,
+  viewport: Viewport,
   size: Size,
   theme: DiagramTheme,
   state: DrawState,
   opts: DrawOptions,
 ): { nodes: number; edges: number } {
   const ratio = ratioOf(opts.pixelRatio);
+  // The same rule as the view's maths: a viewport that is not usable (NaN, a zoom of zero) is
+  // read as the nearest usable one, so what is drawn and what a click hits always agree.
+  const v = saneViewport(viewport);
   ctx.save();
   prepare(ctx);
   ctx.fillStyle = theme.bg;
   ctx.fillRect(0, 0, size.w, size.h);
-  if (!(v.zoom > 0) || !Number.isFinite(v.zoom) || !Number.isFinite(v.x) || !Number.isFinite(v.y)) {
-    ctx.restore();
-    return { nodes: 0, edges: 0 };
-  }
   const lod = opts.lod ?? lodFor(v.zoom);
   const view = visibleRect(v, size);
   const pen: Pen = { ctx, theme, grid: pixelGrid(v, ratio), ratio, state };

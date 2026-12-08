@@ -703,12 +703,14 @@ test("diagram_contrast: the diagram's texts read 4.5:1, its lines, marks and foc
     // Lines (graphical objects, 3:1). Borders and links (--diagram-line) on the canvas
     // (--content) and against a table's fills; the crow's foot marks and the "zero or one"
     // circle (emptied with --content) are drawn with the same line.
-    for (const bg of ["--content", "--grid-head", "--row-a"]) {
+    // A found table's border and the line under its header lie against the match fill too.
+    for (const bg of ["--content", "--grid-head", "--row-a", "--diagram-match"]) {
       expect(ratio("--diagram-line", bg), `${selector} line on ${bg}`).toBeGreaterThanOrEqual(3);
     }
-    // The links of the selected or hovered table and its border (--accent-control); they are
-    // wider too, so the colour is not the only cue.
-    for (const bg of ["--content", "--grid-head", "--row-a"]) {
+    // The links of the selected or hovered table and its border (--accent-control), also when
+    // the search found that table (--diagram-match); they are wider too, so the colour is not
+    // the only cue.
+    for (const bg of ["--content", "--grid-head", "--row-a", "--diagram-match"]) {
       expect(ratio("--accent-control", bg), `${selector} active line on ${bg}`).toBeGreaterThanOrEqual(3);
     }
     // The other links while a table is selected: faded (FADED_ALPHA over the canvas), still 3:1,

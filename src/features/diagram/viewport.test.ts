@@ -10,6 +10,7 @@ import {
   inflate,
   intersects,
   pixelGrid,
+  saneViewport,
   snapEdge,
   snapLine,
   toScreen,
@@ -56,7 +57,9 @@ test("zoom_is_clamped", () => {
   // A factor that is not a number leaves the view alone.
   expect(zoomAt(v, { x: 10, y: 10 }, Number.NaN)).toBe(v);
   expect(clampZoom(Number.NaN)).toBe(1);
-  expect(clampZoom(Number.POSITIVE_INFINITY)).toBe(1);
+  expect(clampZoom(Number.POSITIVE_INFINITY)).toBe(MAX_ZOOM);
+  expect(clampZoom(Number.NEGATIVE_INFINITY)).toBe(MIN_ZOOM);
+  expect(clampZoom(0)).toBe(MIN_ZOOM);
   // The pointer still holds its world point when the zoom was clamped.
   const before = toWorld(v, { x: 40, y: 70 });
   const after = toWorld(zoomAt(v, { x: 40, y: 70 }, 1000), { x: 40, y: 70 });
@@ -165,4 +168,83 @@ test("line_widths_are_whole_device_pixels", () => {
   expect(deviceLineWidth(1, 1.5)).toBe(2);
   expect(deviceLineWidth(2, 1.25)).toBe(3);
   expect(deviceLineWidth(1, 0.3)).toBe(1);
+});
+
+/** Every number a caller can get wrong: not a number, the infinities, zero, a negative, a huge one. */
+const BAD = [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, 0, -0, -5, 1e308, -1e308];
+const GOOD = 7;
+
+/** Every number found in a result (an object of numbers, or a number). */
+function numbers(value: unknown): number[] {
+  if (typeof value === "number") return [value];
+  if (value && typeof value === "object") return Object.values(value).flatMap(numbers);
+  return [];
+}
+
+/**
+ * Calls `fn` with each argument slot holding each bad value in turn (the others good), then
+ * with every slot bad at once, and checks that only finite numbers come out.
+ */
+function expectTotal(name: string, slots: number, fn: (n: number[]) => unknown): void {
+  const runs: number[][] = [];
+  for (let slot = 0; slot < slots; slot++) {
+    for (const bad of BAD) runs.push(Array.from({ length: slots }, (_, i) => (i === slot ? bad : GOOD)));
+  }
+  for (const bad of BAD) runs.push(Array.from({ length: slots }, () => bad));
+  for (const args of runs) {
+    const out = numbers(fn(args));
+    expect(out.length, `${name}(${args.join(", ")})`).toBeGreaterThan(0);
+    for (const n of out) expect(Number.isFinite(n), `${name}(${args.join(", ")}) gave ${n}`).toBe(true);
+  }
+}
+
+test("every_function_is_total_on_nan_infinity_and_zero", () => {
+  const v = (n: number[], i = 0): Viewport => ({ x: n[i], y: n[i + 1], zoom: n[i + 2] });
+  expectTotal("clampZoom", 1, ([z]) => clampZoom(z));
+  expectTotal("saneViewport", 3, (n) => saneViewport(v(n)));
+  expectTotal("toScreen", 5, (n) => toScreen(v(n), { x: n[3], y: n[4] }));
+  expectTotal("toWorld", 5, (n) => toWorld(v(n), { x: n[3], y: n[4] }));
+  expectTotal("zoomAt", 6, (n) => zoomAt(v(n), { x: n[3], y: n[4] }, n[5]));
+  expectTotal("fit", 7, (n) => fit({ x: n[0], y: n[1], w: n[2], h: n[3] }, { w: n[4], h: n[5] }, n[6]));
+  expectTotal("centerOn", 10, (n) => centerOn(v(n), { x: n[3], y: n[4], w: n[5], h: n[6] }, { w: n[7], h: n[8] }, n[9]));
+  expectTotal("visibleRect", 5, (n) => visibleRect(v(n), { w: n[3], h: n[4] }));
+  expectTotal("clampPan", 10, (n) => clampPan(v(n), { x: n[3], y: n[4], w: n[5], h: n[6] }, { w: n[7], h: n[8] }, n[9]));
+  expectTotal("inflate", 5, (n) => inflate({ x: n[0], y: n[1], w: n[2], h: n[3] }, n[4]));
+  expectTotal("pixelGrid", 4, (n) => pixelGrid(v(n), n[3]));
+  expectTotal("snapEdge", 3, (n) => snapEdge(n[0], n[1], n[2]));
+  expectTotal("snapLine", 4, (n) => snapLine(n[0], n[1], n[2], n[3]));
+  expectTotal("deviceLineWidth", 2, (n) => deviceLineWidth(n[0], n[1]));
+  // A rectangle that is not one touches nothing (a boolean, never a NaN that reads as "yes").
+  for (const bad of BAD.filter((b) => !Number.isFinite(b))) {
+    expect(intersects({ x: bad, y: 0, w: 10, h: 10 }, { x: 0, y: 0, w: 10, h: 10 })).toBe(false);
+    expect(intersects({ x: 0, y: 0, w: 10, h: 10 }, { x: 0, y: bad, w: 10, h: 10 })).toBe(false);
+  }
+});
+
+test("unusable_viewports_are_read_as_the_nearest_usable_one", () => {
+  // The reviewer's probes: a zoom of zero, a NaN coordinate.
+  const zoomed = zoomAt({ x: 0, y: 0, zoom: 0 }, { x: 100, y: 100 }, 2);
+  expect(zoomed.zoom).toBe(2 * MIN_ZOOM);
+  close(zoomed.x, 500);
+  close(zoomed.y, 500);
+  expect(toWorld({ x: 0, y: 0, zoom: 0 }, { x: 10, y: 20 })).toEqual({ x: 10 / MIN_ZOOM, y: 20 / MIN_ZOOM });
+  expect(toWorld({ x: Number.NaN, y: 5, zoom: 1 }, { x: 10, y: 20 })).toEqual({ x: 10, y: 25 });
+  expect(visibleRect({ x: Number.NaN, y: 0, zoom: 0 }, { w: 800, h: 600 })).toEqual({
+    x: 0,
+    y: 0,
+    w: 800 / MIN_ZOOM,
+    h: 600 / MIN_ZOOM,
+  });
+  expect(visibleRect({ x: 0, y: 0, zoom: 1 }, { w: Number.NaN, h: -3 })).toEqual({ x: 0, y: 0, w: 0, h: 0 });
+  const lost = fit({ x: 0, y: 0, w: Number.POSITIVE_INFINITY, h: Number.NaN }, { w: 800, h: 600 });
+  expect(lost).toEqual({ x: -400, y: -300, zoom: 1 });
+  expect(centerOn({ x: 0, y: 0, zoom: 1 }, { x: 100, y: 100, w: 50, h: 50 }, { w: Number.NaN, h: Number.NaN })).toEqual({
+    x: 125,
+    y: 125,
+    zoom: 1,
+  });
+  // A usable viewport is the same object: nothing is copied, nothing redraws.
+  const ok: Viewport = { x: 12, y: -4, zoom: 0.5 };
+  expect(saneViewport(ok)).toBe(ok);
+  expect(saneViewport({ x: 12, y: -4, zoom: 9 })).toEqual({ x: 12, y: -4, zoom: MAX_ZOOM });
 });

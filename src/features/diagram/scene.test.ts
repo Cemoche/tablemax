@@ -302,3 +302,35 @@ test("marks_are_shapes_per_cardinality", () => {
   expect(optional.circle).toEqual({ centre: { x: 200 + MARK.circleAt, y: g.end.y }, r: MARK.circleR });
   expect(optional.circle!.centre.x - optional.circle!.r).toBeGreaterThan(200 + MARK.bar);
 });
+
+test("points_that_are_not_points_hit_nothing", () => {
+  const scene = sceneOf([table("a", ["id", "b_id"]), table("b")], [link("a", "b")], {
+    b: { x: 0, y: 0 },
+    a: { x: 500, y: 0 },
+  });
+  const g = edgeGeometry(scene, scene.model.edges[0], "detail")!;
+  const bad = [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY];
+  for (const x of [...bad, 10]) {
+    for (const y of [...bad, 10]) {
+      if (x === 10 && y === 10) continue;
+      const what = `(${x}, ${y})`;
+      // NaN compares false with everything: without a guard the topmost table would be "hit".
+      expect(hitTest(scene, { x, y }), what).toBeNull();
+      expect(hitTestEdge(scene, { x, y }, "detail"), what).toBeNull();
+      expect(distanceToEdge(g, { x, y }), what).toBe(Infinity);
+    }
+  }
+  // A tolerance that is not one reaches nothing either.
+  const on = edgePoint(g, 0.5);
+  for (const tolerance of [...bad, -1]) expect(hitTestEdge(scene, on, "detail", tolerance), String(tolerance)).toBeNull();
+  expect(hitTestEdge(scene, on, "detail", 0)?.id).toBe("a.b");
+  // The origin is a point like any other.
+  expect(hitTest(scene, { x: 0, y: 0 })).toEqual({ id: "b", part: "header" });
+  // A place on the curve that is not a number is its start; past the ends, the ends.
+  for (const t of bad) expect(Object.values(edgePoint(g, t)).every(Number.isFinite), String(t)).toBe(true);
+  expect(edgePoint(g, Number.NaN)).toEqual(g.start);
+  expect(edgePoint(g, 7)).toEqual(g.end);
+  // A zoom that is not a number is 100 %, as for the view.
+  expect(lodFor(Number.NaN)).toBe("detail");
+  expect(lodFor(0)).toBe("boxes");
+});
