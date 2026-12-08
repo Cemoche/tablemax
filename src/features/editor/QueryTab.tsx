@@ -8,7 +8,7 @@ import { registerPendingFlush } from "../../lib/pendingFlush";
 import { ariaShortcut, formatShortcut } from "../../lib/platform";
 import { strings } from "../../lib/strings";
 import { tip } from "../../lib/tooltip";
-import { autoLimitTexts, useAutoLimit, useAutoLimitOn } from "../../stores/autoLimit";
+import { autoLimitTexts, limitMenuValues, useAutoLimit, useAutoLimitOf } from "../../stores/autoLimit";
 import { useCatalog } from "../../stores/catalog";
 import { useChrome } from "../../stores/chrome";
 import { buildGridModel } from "../grid/editModel";
@@ -108,7 +108,7 @@ export function QueryTab({ workspace, tab }: Props) {
   const [pending, setPending] = useState<{ stmts: string[]; flagged: number[] } | null>(null);
   const run = useQueryRuns((s) => s.runs[tabId]);
   const running = run?.running ?? false;
-  const autoLimit = useAutoLimitOn(tabId);
+  const limit = useAutoLimitOf(tabId);
   const autoLimitRows = useSettings((s) => s.settings.autoLimitValue);
   const [notice, setNotice] = useState<string | null>(null);
   const viewRef = useRef<EditorView | null>(null);
@@ -201,7 +201,7 @@ export function QueryTab({ workspace, tab }: Props) {
     if (stmts.length === 0 || runs.runs[tabId]?.running) return;
     flush();
     const previous = runs.runs[tabId];
-    runs.start(tabId, stmts.length);
+    runs.start(tabId, stmts);
     let sessionId = currentSessionId(wsId, tabId);
     try {
       if (!sessionId) {
@@ -343,8 +343,8 @@ export function QueryTab({ workspace, tab }: Props) {
   const runShortcut = useEffectiveShortcut("editor.run");
   const runAllShortcut = useEffectiveShortcut("editor.runAll");
   const formatKeys = useEffectiveShortcut("editor.format");
-  const limitText = autoLimit ? strings.query.limitRows(autoLimitRows) : strings.query.noLimit;
-  const setAutoLimit = (on: boolean) => useAutoLimit.getState().setAutoLimit(tabId, on);
+  const limitText = limit === null ? strings.query.noLimit : strings.query.limitRows(limit);
+  const setLimit = (rows: number | null) => useAutoLimit.getState().setAutoLimit(tabId, rows);
   // Running disables the button that was pressed: the focus goes to the editor, not <body>.
   const runFromToolbar = (mode: RunMode) => {
     runMode(mode);
@@ -381,12 +381,17 @@ export function QueryTab({ workspace, tab }: Props) {
       >
         <MenuButton
           label={strings.query.limitButton(limitText)}
-          title={strings.query.autoLimitHint(autoLimitRows)}
+          title={strings.query.autoLimitHint(limit ?? autoLimitRows)}
           menuLabel={strings.query.limitMenu}
           className={btn}
           items={[
-            { label: strings.query.noLimit, checked: !autoLimit, onSelect: () => setAutoLimit(false) },
-            { label: strings.query.limitRows(autoLimitRows), checked: autoLimit, onSelect: () => setAutoLimit(true) },
+            { label: strings.query.noLimit, checked: limit === null, onSelect: () => setLimit(null) },
+            // Presets 100 / 500 / 1000 and the settings' value, for this tab (#156).
+            ...limitMenuValues(autoLimitRows, limit).map((rows) => ({
+              label: strings.query.limitRows(rows),
+              checked: limit === rows,
+              onSelect: () => setLimit(rows),
+            })),
           ]}
         >
           {limitText}
