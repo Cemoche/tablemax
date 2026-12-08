@@ -1417,3 +1417,398 @@ describe("MongoDB (experimental, #70)", () => {
     expect(uri().value).not.toContain("pw@");
   });
 });
+
+describe("Redis (experimental, #297)", () => {
+  const savedRedis: ConnectionConfig = {
+    ...saved,
+    id: "r1",
+    name: "Cache",
+    kind: "redis",
+    host: "cache.example.com",
+    port: 6380,
+    user: "alice",
+    database: "2",
+    passwordMode: "keyring",
+    ssl: { mode: "verifyFull", caFile: null, certFile: null, keyFile: null },
+    redis: { separator: ":" },
+  };
+  const SECRET = "s3cret-Pa55";
+  const driverOptions = () =>
+    [...(screen.getByLabelText("Driver") as HTMLSelectElement).options].map((o) => o.value);
+  const redisForm = () => {
+    const view = render(<ConnectionForm connection={null} redis onConnect={vi.fn()} />);
+    fireEvent.change(screen.getByLabelText("Driver"), { target: { value: "redis" } });
+    return view;
+  };
+  const field = (label: string) => screen.getByLabelText(label) as HTMLInputElement;
+  const storage = () => (screen.getByLabelText("Password storage") as HTMLSelectElement).value;
+  /** Pastes `text` into `el`; false when the form took the paste (nothing is inserted). */
+  const paste = (el: HTMLElement, text: string) =>
+    fireEvent.paste(el, { clipboardData: { getData: (type: string) => (type === "text" ? text : "") } });
+  const withClipboard = async (run: (writeText: ReturnType<typeof vi.fn>) => Promise<void>) => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    const original = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+    try {
+      await run(writeText);
+    } finally {
+      if (original) Object.defineProperty(navigator, "clipboard", original);
+      else delete (navigator as unknown as Record<string, unknown>).clipboard;
+    }
+  };
+
+  test("redis_hidden_without_flag: nothing of Redis shows without the experimental flag", async () => {
+    const { unmount } = render(<ConnectionForm connection={null} onConnect={vi.fn()} />);
+    expect(driverOptions()).toEqual(["postgres", "mySql", "mariaDb", "sqlite"]);
+    expect(screen.queryByLabelText(strings.redisForm.separator)).toBeNull();
+    expect(document.body.textContent).not.toMatch(/redis/i);
+    // Its URLs are refused too, and a URL pasted in Host is left to the field as any text.
+    await importUrl("redis://localhost:6379/2");
+    const dialog = screen.getByRole("dialog", { name: strings.url.dialogTitle });
+    expect(within(dialog).getByRole("alert")).toHaveTextContent(strings.url.redisOff);
+    expect(screen.getByLabelText("Driver")).toHaveValue("postgres");
+    expect(paste(screen.getByLabelText("Host"), "redis://localhost:6379/2")).toBe(true);
+    expect(screen.getByLabelText("Driver")).toHaveValue("postgres");
+    unmount();
+    // MongoDB's flag does not bring Redis.
+    render(<ConnectionForm connection={null} mongodb onConnect={vi.fn()} />);
+    expect(driverOptions()).not.toContain("redis");
+    cleanup();
+    render(<ConnectionForm connection={null} redis onConnect={vi.fn()} />);
+    expect(driverOptions()).toEqual(["postgres", "mySql", "mariaDb", "sqlite", "redis"]);
+    // Offered, not chosen: a new connection still starts on PostgreSQL.
+    expect(screen.getByLabelText("Driver")).toHaveValue("postgres");
+    expect(screen.queryByLabelText(strings.redisForm.separator)).toBeNull();
+  });
+
+  test("a saved Redis connection keeps its driver without the flag, so that it can be read and deleted", () => {
+    render(<ConnectionForm connection={savedRedis} onConnect={vi.fn()} />);
+    expect(screen.getByLabelText("Driver")).toHaveValue("redis");
+    expect(driverOptions()).toContain("redis");
+    expect(field("Host")).toHaveValue("cache.example.com");
+    expect(field(strings.form.database)).toHaveValue("2");
+  });
+
+  test("redis_defaults: port 6379, database 0, separator ':', no password, TLS by host", () => {
+    redisForm();
+    expect(field("Port")).toHaveValue(6379);
+    expect(field("Database")).toHaveValue("");
+    expect(field("Database")).toHaveAttribute("placeholder", "0");
+    expect(field(strings.redisForm.separator)).toHaveValue(":");
+    expect(field("User")).toHaveValue("");
+    expect(field("User")).toHaveAttribute("placeholder", "default");
+    // No password by default: no password field, and the three storages to choose from.
+    expect(storage()).toBe("none");
+    expect(screen.queryByLabelText("Password")).toBe(screen.getByLabelText("Password storage"));
+    expect(document.querySelector("#cf-password")).toBeNull();
+    expect([...(screen.getByLabelText("Password storage") as HTMLSelectElement).options].map((o) => o.value)).toEqual([
+      "keyring",
+      "ask",
+      "none",
+    ]);
+    // TLS: the four Redis modes, never prefer; disable on a local host, verify-full on a
+    // remote one, disable again through SSH, as long as the user picked none.
+    expect(sslModes()).toEqual(["disable", "require", "verifyCa", "verifyFull"]);
+    expect(sslMode()).toBe("disable");
+    fireEvent.change(field("Host"), { target: { value: "cache.example.com" } });
+    expect(sslMode()).toBe("verifyFull");
+    fireEvent.click(screen.getByLabelText(strings.ssh.enable));
+    expect(sslMode()).toBe("disable");
+    fireEvent.click(screen.getByLabelText(strings.ssh.enable));
+    expect(sslMode()).toBe("verifyFull");
+    // A picked mode stays.
+    fireEvent.change(screen.getByLabelText("SSL mode"), { target: { value: "require" } });
+    fireEvent.change(field("Host"), { target: { value: "localhost" } });
+    expect(sslMode()).toBe("require");
+    // CA, client certificate and client key can be given.
+    for (const what of ["CA certificate", "Client certificate", "Client key"]) {
+      expect(screen.getByRole("button", { name: `Browse for ${what}` })).toBeInTheDocument();
+    }
+    // The other drivers keep two storages; leaving Redis restores the keyring.
+    fireEvent.change(screen.getByLabelText("Driver"), { target: { value: "postgres" } });
+    expect(storage()).toBe("keyring");
+    expect([...(screen.getByLabelText("Password storage") as HTMLSelectElement).options].map((o) => o.value)).toEqual([
+      "keyring",
+      "ask",
+    ]);
+    expect(field("User")).not.toHaveAttribute("placeholder");
+  });
+
+  test("a new Redis connection is saved with its settings and no password", async () => {
+    const user = userEvent.setup();
+    vi.mocked(ipc.connectionSave).mockImplementation(async (c) => ({ ...c, id: "new" }));
+    redisForm();
+    await user.type(field("Name"), "Redis local");
+    await user.clear(field("Host"));
+    await user.type(field("Host"), "127.0.0.1");
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(ipc.connectionSave).toHaveBeenCalledTimes(1));
+    const [config, password, sshSecret] = lastSaved();
+    expect(config).toMatchObject({
+      kind: "redis",
+      name: "Redis local",
+      host: "127.0.0.1",
+      port: 6379,
+      user: "",
+      database: null,
+      passwordMode: "none",
+      ssl: { mode: "disable" },
+      ssh: null,
+      redis: { separator: ":" },
+    });
+    expect(config.mongo ?? null).toBeNull();
+    expect(password).toBeNull();
+    expect(sshSecret).toBeNull();
+  });
+
+  test("a password typed with the keyring storage is sent once, apart from the config", async () => {
+    const user = userEvent.setup();
+    vi.mocked(ipc.connectionSave).mockImplementation(async (c) => ({ ...c, id: "new" }));
+    const { container } = redisForm();
+    await user.type(field("Name"), "Cache");
+    await user.selectOptions(screen.getByLabelText("Password storage"), "keyring");
+    await user.type(field("Password"), SECRET);
+    expect(container.innerHTML).not.toContain(SECRET);
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(ipc.connectionSave).toHaveBeenCalledTimes(1));
+    expect(lastSaved()[1]).toBe(SECRET);
+    expect(JSON.stringify(lastSaved()[0])).not.toContain(SECRET);
+    await waitFor(() => expect(field("Password").value).toBe(""));
+  });
+
+  test("database_index_validated: a database that is not an index holds Save, Test and Connect", async () => {
+    const user = userEvent.setup();
+    vi.mocked(ipc.connectionSave).mockImplementation(async (c) => ({ ...c, id: "new" }));
+    const onConnect = vi.fn();
+    render(<ConnectionForm connection={null} redis onConnect={onConnect} />);
+    fireEvent.change(screen.getByLabelText("Driver"), { target: { value: "redis" } });
+    await user.type(field("Name"), "Cache");
+    for (const bad of ["abc", "-1", "1.5", "2147483648"]) {
+      fireEvent.change(field("Database"), { target: { value: bad } });
+      expect(screen.getByRole("alert"), bad).toHaveTextContent(strings.redisForm.databaseInvalid);
+      expect(field("Database"), bad).toHaveAttribute("aria-invalid", "true");
+      for (const name of ["Save", "Test", "Connect"]) {
+        await user.click(screen.getByRole("button", { name }));
+        expect(screen.getByRole("status"), `${bad} ${name}`).toHaveTextContent(strings.redisForm.databaseInvalid);
+      }
+    }
+    expect(ipc.connectionSave).not.toHaveBeenCalled();
+    expect(ipc.connectionTest).not.toHaveBeenCalled();
+    expect(onConnect).not.toHaveBeenCalled();
+    fireEvent.change(field("Database"), { target: { value: "3" } });
+    expect(screen.queryByRole("alert")).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(ipc.connectionSave).toHaveBeenCalledTimes(1));
+    expect(lastSaved()[0].database).toBe("3");
+  });
+
+  test("separator_rejects_backslash: a backslash or more than 8 characters hold Save; empty is a flat list", async () => {
+    const user = userEvent.setup();
+    vi.mocked(ipc.connectionSave).mockImplementation(async (c) => ({ ...c, id: "new" }));
+    redisForm();
+    await user.type(field("Name"), "Cache");
+    const separator = () => field(strings.redisForm.separator);
+    fireEvent.change(separator(), { target: { value: "\\" } });
+    expect(screen.getByRole("alert")).toHaveTextContent(strings.redisForm.separatorBackslash);
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    expect(screen.getByRole("status")).toHaveTextContent(strings.redisForm.separatorBackslash);
+    fireEvent.change(separator(), { target: { value: "123456789" } });
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    expect(screen.getByRole("status")).toHaveTextContent(strings.redisForm.separatorTooLong);
+    expect(ipc.connectionSave).not.toHaveBeenCalled();
+    fireEvent.change(separator(), { target: { value: "" } });
+    expect(screen.queryByRole("alert")).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(ipc.connectionSave).toHaveBeenCalledTimes(1));
+    expect(lastSaved()[0].redis).toEqual({ separator: "" });
+    fireEvent.change(separator(), { target: { value: "/" } });
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(ipc.connectionSave).toHaveBeenCalledTimes(2));
+    expect(lastSaved()[0].redis).toEqual({ separator: "/" });
+  });
+
+  test("pasted_url_fills_fields_and_password: Import from URL… fills the fields and proposes the password", async () => {
+    vi.mocked(ipc.connectionSave).mockImplementation(async (c) => ({ ...c, id: "new" }));
+    const { container } = render(<ConnectionForm connection={null} redis onConnect={vi.fn()} />);
+    await importUrl(`rediss://default:${SECRET}@h.example:6380/2`);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.getByLabelText("Driver")).toHaveValue("redis");
+    expect(field("Host")).toHaveValue("h.example");
+    expect(field("Port")).toHaveValue(6380);
+    // The user "default" is the empty user.
+    expect(field("User")).toHaveValue("");
+    expect(field("Database")).toHaveValue("2");
+    expect(field(strings.redisForm.separator)).toHaveValue(":");
+    expect(field("Name")).toHaveValue("h.example");
+    // rediss:// is TLS with the certificate and the host name verified, and stays so.
+    expect(sslMode()).toBe("verifyFull");
+    fireEvent.change(field("Host"), { target: { value: "localhost" } });
+    expect(sslMode()).toBe("verifyFull");
+    // The password is in the password field (a SecretInput), stored in the keyring on Save.
+    expect(storage()).toBe("keyring");
+    expect(field("Password").value).toBe(SECRET);
+    expect(field("Password")).toHaveAttribute("type", "password");
+    expect(field("Password")).toHaveAttribute("data-secret");
+    // Nowhere else: no visible field, no text, no attribute.
+    for (const el of container.querySelectorAll("input:not([data-secret]), select, textarea")) {
+      expect((el as HTMLInputElement).value).not.toContain(SECRET);
+    }
+    expect(container.textContent).not.toContain(SECRET);
+    expect(container.innerHTML).not.toContain(SECRET);
+    // Saved apart from the config, once.
+    expect(ipc.connectionSave).not.toHaveBeenCalled();
+    await userEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(ipc.connectionSave).toHaveBeenCalledTimes(1));
+    expect(lastSaved()[1]).toBe(SECRET);
+    expect(JSON.stringify(lastSaved()[0])).not.toContain(SECRET);
+    expect(lastSaved()[0]).toMatchObject({ kind: "redis", host: "localhost", port: 6380, database: "2", passwordMode: "keyring" });
+  });
+
+  test("a URL without a password leaves a new Redis connection without one; redis:// to a remote host shows the clear-text warning and is not blocked", async () => {
+    vi.mocked(ipc.connectionSave).mockImplementation(async (c) => ({ ...c, id: "new" }));
+    render(<ConnectionForm connection={null} redis onConnect={vi.fn()} />);
+    await importUrl("redis://cache.example.com");
+    expect(screen.getByLabelText("Driver")).toHaveValue("redis");
+    expect(storage()).toBe("none");
+    expect(document.querySelector("#cf-password")).toBeNull();
+    expect(screen.queryByRole("status")).toBeNull();
+    // The TLS state is on screen: the mode, and what it means for this host (the SQL forms' text).
+    expect(sslMode()).toBe("disable");
+    expect(screen.getByRole("note")).toHaveTextContent(strings.ssl.cleartextWarning);
+    // redis:// said "no TLS": it does not turn into verify-full behind the user's back, nor the reverse.
+    fireEvent.change(field("Host"), { target: { value: "other.example.com" } });
+    expect(sslMode()).toBe("disable");
+    // A warning, not a refusal (as PostgreSQL and MySQL with "disable").
+    await userEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(ipc.connectionSave).toHaveBeenCalledTimes(1));
+    expect(lastSaved()[0]).toMatchObject({ kind: "redis", ssl: { mode: "disable" }, passwordMode: "none" });
+    // Gone on a local host, with a verify mode or through SSH.
+    fireEvent.change(field("Host"), { target: { value: "127.0.0.1" } });
+    expect(screen.queryByRole("note")).toBeNull();
+    fireEvent.change(field("Host"), { target: { value: "cache.example.com" } });
+    expect(screen.getByRole("note")).toHaveTextContent(strings.ssl.cleartextWarning);
+    fireEvent.change(screen.getByLabelText("SSL mode"), { target: { value: "require" } });
+    expect(screen.getByRole("note")).toHaveTextContent(strings.ssl.unverifiedWarning);
+    fireEvent.change(screen.getByLabelText("SSL mode"), { target: { value: "verifyCa" } });
+    expect(screen.queryByRole("note")).toBeNull();
+  });
+
+  test("a URL's password moves a Redis connection's storage to the keyring, and says so", async () => {
+    render(<ConnectionForm connection={{ ...savedRedis, passwordMode: "ask" }} redis onConnect={vi.fn()} />);
+    expect(storage()).toBe("ask");
+    await importUrl(`redis://:${SECRET}@localhost`);
+    expect(storage()).toBe("keyring");
+    expect(field("Password").value).toBe(SECRET);
+    expect(screen.getByRole("status")).toHaveTextContent(strings.redisForm.passwordToKeyring);
+    // The connection keeps who it is, and its separator.
+    expect(field("Name")).toHaveValue("Cache");
+    expect(field("User")).toHaveValue("");
+    // A URL without a password leaves the storage as chosen.
+    cleanup();
+    render(<ConnectionForm connection={{ ...savedRedis, passwordMode: "ask" }} redis onConnect={vi.fn()} />);
+    await importUrl("redis://localhost");
+    expect(storage()).toBe("ask");
+    expect(screen.queryByRole("status")).toBeNull();
+  });
+
+  test("a redis:// URL pasted in Host never enters the field: the form takes it as an import", () => {
+    const { container } = redisForm();
+    const host = field("Host");
+    // Taken: the default (inserting the text) is prevented.
+    expect(paste(host, `  rediss://alice:${SECRET}@cache.example.com:6380/4?sslmode=verify-ca  `)).toBe(false);
+    expect(field("Host")).toHaveValue("cache.example.com");
+    expect(field("Port")).toHaveValue(6380);
+    expect(field("User")).toHaveValue("alice");
+    expect(field("Database")).toHaveValue("4");
+    expect(sslMode()).toBe("verifyCa");
+    expect(storage()).toBe("keyring");
+    expect(field("Password").value).toBe(SECRET);
+    expect(screen.getByRole("status")).toHaveTextContent(strings.redisForm.passwordToKeyring);
+    for (const el of container.querySelectorAll("input:not([data-secret]), select")) {
+      expect((el as HTMLInputElement).value).not.toContain(SECRET);
+    }
+    expect(container.innerHTML).not.toContain(SECRET);
+    // Anything else is pasted as usual.
+    expect(paste(host, "cache-2.example.com")).toBe(true);
+    expect(paste(host, "postgresql://u:pw@h/db")).toBe(true);
+    // Dropped (dragged text): the same.
+    const dropped = fireEvent.drop(host, {
+      dataTransfer: { getData: (type: string) => (type === "text" ? `redis://:${SECRET}-2@127.0.0.1/7` : "") },
+    });
+    expect(dropped).toBe(false);
+    expect(field("Host")).toHaveValue("127.0.0.1");
+    expect(field("Database")).toHaveValue("7");
+    expect(sslMode()).toBe("disable");
+    expect(field("Password").value).toBe(`${SECRET}-2`);
+    expect(container.innerHTML).not.toContain(SECRET);
+    expect(fireEvent.drop(host, { dataTransfer: { getData: () => "cache-3" } })).toBe(true);
+  });
+
+  test("a pasted or imported URL that is refused says why without its password, and changes nothing", async () => {
+    const logs = (["log", "info", "warn", "error", "debug"] as const).map((m) => vi.spyOn(console, m).mockImplementation(() => {}));
+    try {
+      const { container } = redisForm();
+      fireEvent.change(field("Host"), { target: { value: "kept.example.com" } });
+      for (const [url, message] of [
+        [`redis://alice:${SECRET}@cache.example.com/abc`, strings.url.redisDatabase],
+        [`rediss://alice:${SECRET}@cache.example.com?sslmode=disable`, strings.url.redisTlsConflict],
+        [`rediss://alice:${SECRET}@cache.example.com?sslmode=prefer`, strings.url.redisNoPrefer],
+        [`redis://alice:${SECRET}@cache.example.com:0`, strings.url.invalid],
+      ] as const) {
+        expect(paste(field("Host"), url), url).toBe(false);
+        expect(screen.getByRole("status"), url).toHaveTextContent(message);
+        expect(field("Host"), url).toHaveValue("kept.example.com");
+        expect(storage(), url).toBe("none");
+        expect(document.body.textContent, url).not.toContain(SECRET);
+        expect(container.innerHTML, url).not.toContain(SECRET);
+      }
+      await importUrl(`redis://alice:${SECRET}@cache.example.com/-1`);
+      const dialog = screen.getByRole("dialog", { name: strings.url.dialogTitle });
+      expect(within(dialog).getByRole("alert")).toHaveTextContent(strings.url.redisDatabase);
+      expect(document.body.textContent).not.toContain(SECRET);
+      expect(document.body.innerHTML).not.toContain(SECRET);
+      for (const spy of logs) expect(JSON.stringify(spy.mock.calls)).not.toContain(SECRET);
+    } finally {
+      for (const spy of logs) spy.mockRestore();
+    }
+  });
+
+  test("copy_url_has_no_password: Copy URL writes the Redis URL without the typed password", async () => {
+    // Before the clipboard stub: userEvent.setup() installs its own.
+    const user = userEvent.setup();
+    await withClipboard(async (writeText) => {
+      render(<ConnectionForm connection={savedRedis} onConnect={vi.fn()} />);
+      await user.type(field("Password"), SECRET);
+      await user.click(screen.getByRole("button", { name: "Copy URL" }));
+      expect(writeText).toHaveBeenCalledWith("rediss://alice@cache.example.com:6380/2");
+      expect(writeText.mock.calls[0][0]).not.toContain(SECRET);
+      expect(writeText.mock.calls[0][0]).not.toContain(":@");
+      // Without TLS: redis://, and database 0 has no path.
+      fireEvent.change(screen.getByLabelText("SSL mode"), { target: { value: "disable" } });
+      fireEvent.change(field("Database"), { target: { value: "" } });
+      await user.click(screen.getByRole("button", { name: "Copy URL" }));
+      expect(writeText).toHaveBeenLastCalledWith("redis://alice@cache.example.com:6380");
+    });
+  });
+
+  test("a backend error on Save or Test is shown as it comes; the typed password is not added to it", async () => {
+    const user = userEvent.setup();
+    vi.mocked(ipc.connectionTest).mockRejectedValue({ kind: "auth", message: "WRONGPASS invalid username-password pair" });
+    const { container } = render(<ConnectionForm connection={savedRedis} onConnect={vi.fn()} />);
+    await user.type(field("Password"), SECRET);
+    await user.click(screen.getByRole("button", { name: "Test" }));
+    expect(await screen.findByText("WRONGPASS invalid username-password pair")).toBeInTheDocument();
+    expect(vi.mocked(ipc.connectionTest).mock.calls[0][1]).toBe(SECRET);
+    expect(JSON.stringify(vi.mocked(ipc.connectionTest).mock.calls[0][0])).not.toContain(SECRET);
+    expect(container.textContent).not.toContain(SECRET);
+    expect(container.innerHTML).not.toContain(SECRET);
+  });
+
+  test("the Redis form without SSH is as tall as the PostgreSQL one: it fits a 900 px window", () => {
+    render(<ConnectionForm connection={null} redis onConnect={vi.fn()} />);
+    const sql = formHeight(formOf());
+    fireEvent.change(screen.getByLabelText("Driver"), { target: { value: "redis" } });
+    expect(formHeight(formOf())).toBe(sql);
+    expect(formHeight(formOf())).toBeLessThanOrEqual(900 - 52);
+  });
+});

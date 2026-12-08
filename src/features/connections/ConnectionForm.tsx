@@ -1,6 +1,6 @@
 import { ArrowLeft, Link, Trash2 } from "lucide-react";
-import { useEffect, useId, useRef, useState } from "react";
-import { toConnectionUrl } from "../../lib/connectionUrl";
+import { useEffect, useId, useRef, useState, type ClipboardEvent, type DragEvent } from "react";
+import { parseConnectionUrl, toConnectionUrl } from "../../lib/connectionUrl";
 import { toAppError } from "../../lib/errors";
 import * as ipc from "../../lib/ipc";
 import { isModalOpen } from "../../lib/shortcuts";
@@ -26,6 +26,7 @@ import {
   normalize,
   errorText,
   rebaseDraft,
+  redisProblem,
   sameDraft,
   sslChoiceOf,
   withSslChoice,
@@ -44,6 +45,7 @@ import {
   primaryButtonClass,
   rowClass,
 } from "./formStyles";
+import { RedisSection } from "./RedisSection";
 import { SafetySection } from "./SafetySection";
 import { SecretInput } from "./SecretInput";
 import { SshSection } from "./SshSection";
@@ -78,13 +80,23 @@ interface Props {
   active?: boolean;
   /** MongoDB is offered for a new connection (experimental: `TABLEMAX_EXPERIMENTAL=mongodb`). */
   mongodb?: boolean;
+  /** Redis is offered for a new connection (experimental: `TABLEMAX_EXPERIMENTAL=redis`, #297). */
+  redis?: boolean;
 }
 
 type Notice = { tone: "ok" | "error"; text: string } | null;
 
-/** The engines the form offers; MongoDB too while its experimental flag is on (#70). */
+/**
+ * The engines the form offers; MongoDB (#70) and Redis (#297) too, each while its
+ * experimental flag is on.
+ */
 const DRIVERS: DriverKind[] = ["postgres", "mySql", "mariaDb", "sqlite"];
 const TAGS = ["local", "dev", "staging", "prod"] as const;
+/** Password storages: a Redis server often has no password, so "none" is one of its. */
+const PASSWORD_MODES: PasswordMode[] = ["keyring", "ask"];
+const REDIS_PASSWORD_MODES: PasswordMode[] = ["keyring", "ask", "none"];
+/** A pasted text that is a Redis URL (it may carry a password). */
+const REDIS_URL = /^\s*rediss?:\/\//i;
 
 /** A text field with a suggestion list (`list` naming a datalist with options): Group, SSH host. */
 function suggests(el: EventTarget | null): el is HTMLInputElement {
@@ -112,6 +124,7 @@ export function ConnectionForm({
   onDirtyChange,
   active = true,
   mongodb = false,
+  redis = false,
 }: Props) {
   /** What the form starts from: the connection, else the draft, else a blank one. */
   const initial = () => normalize(connection ?? draft ?? blankConnection());
@@ -219,8 +232,13 @@ export function ConnectionForm({
   };
   const isSqlite = cfg.kind === "sqlite";
   const isMongo = cfg.kind === "mongoDb";
-  // A saved MongoDB connection keeps its driver in the list without the flag.
-  const drivers: DriverKind[] = mongodb || isMongo ? [...DRIVERS, "mongoDb"] : DRIVERS;
+  const isRedis = cfg.kind === "redis";
+  // A saved MongoDB or Redis connection keeps its driver in the list without the flag.
+  const drivers: DriverKind[] = [
+    ...DRIVERS,
+    ...(mongodb || isMongo ? (["mongoDb"] as const) : []),
+    ...(redis || isRedis ? (["redis"] as const) : []),
+  ];
   // The URI field states the TLS mode, as a URL import does; a password typed in it is
   // offered for the keyring (spec mongodb §3), so "Ask each time" switches to the keyring.
   const mongoUri = useMongoUri(
@@ -236,8 +254,11 @@ export function ConnectionForm({
       setNotice({ tone: "ok", text: strings.mongo.passwordToKeyring });
     },
   );
-  /** A typed URI that cannot be used (refused options, not valid) holds Save, Test and Connect. */
-  const blocked = isMongo ? mongoUri.error : null;
+  /**
+   * What holds Save, Test and Connect: a typed MongoDB URI that cannot be used (refused
+   * options, not valid), a Redis database or key separator the backend would refuse.
+   */
+  const blocked = isMongo ? mongoUri.error : redisProblem(cfg);
   const typed = !isSqlite && cfg.passwordMode === "keyring" && password !== "" ? password : null;
   const ssh = isSqlite ? null : cfg.ssh;
   const typedSsh =
@@ -335,14 +356,40 @@ export function ConnectionForm({
 
   // Import from URL…: the URL's fields over the draft (the connection keeps its name,
   // colour, tag, group and safe mode); its password is typed in, saved with the connection.
-  const onUrlResult = (imported: Partial<ConnectionConfig>, urlPassword: string | null, explicit: boolean) => {
-    const next = normalize(withUrlImport(cfg, imported));
+  const applyUrl = (imported: Partial<ConnectionConfig>, urlPassword: string | null, explicit: boolean) => {
+    const next = normalize(withUrlImport(cfg, imported, urlPassword));
     setCfg(next);
     setPassword(urlPassword ?? "");
     setSshSecret("");
     setSslChoice(sslChoiceOf(next, explicit));
-    setNotice(null);
+    // A Redis URL's password moves the storage to the keyring, where its field is: said.
+    const toKeyring = next.kind === "redis" && urlPassword !== null && cfg.passwordMode !== "keyring";
+    setNotice(toKeyring ? { tone: "ok", text: strings.redisForm.passwordToKeyring } : null);
+  };
+  const onUrlResult = (imported: Partial<ConnectionConfig>, urlPassword: string | null, explicit: boolean) => {
+    applyUrl(imported, urlPassword, explicit);
     closeUrlDialog();
+  };
+
+  // A Redis URL pasted or dropped in Host (#297) is taken as an import: the text never
+  // enters the field, where a `user:password@` would be on screen, in the markup and then
+  // saved as the host. A URL that is refused changes nothing; its message holds no part of
+  // it. Returns whether `text` was such a URL (the event's own insertion is then prevented).
+  const takeRedisUrl = (text: string): boolean => {
+    if (!REDIS_URL.test(text)) return false;
+    try {
+      const parsed = parseConnectionUrl(text);
+      applyUrl(parsed.config, parsed.password, parsed.sslExplicit);
+    } catch (err) {
+      setNotice({ tone: "error", text: err instanceof Error ? err.message : strings.url.invalid });
+    }
+    return true;
+  };
+  const onHostPaste = (e: ClipboardEvent<HTMLInputElement>) => {
+    if (takeRedisUrl(e.clipboardData.getData("text"))) e.preventDefault();
+  };
+  const onHostDrop = (e: DragEvent<HTMLInputElement>) => {
+    if (takeRedisUrl(e.dataTransfer.getData("text"))) e.preventDefault();
   };
 
   return (
@@ -532,7 +579,14 @@ export function ConnectionForm({
                 {strings.form.host}
               </label>
               <div className="flex min-w-0 items-center gap-2">
-                <input id="cf-host" className={fieldClass} value={cfg.host} onChange={(e) => patch({ host: e.target.value })} />
+                <input
+                  id="cf-host"
+                  className={fieldClass}
+                  value={cfg.host}
+                  onChange={(e) => patch({ host: e.target.value })}
+                  onPaste={isRedis ? onHostPaste : undefined}
+                  onDrop={isRedis ? onHostDrop : undefined}
+                />
                 <label htmlFor="cf-port" className={inlineLabelClass}>
                   {strings.form.port}
                 </label>
@@ -551,7 +605,14 @@ export function ConnectionForm({
               <label htmlFor="cf-user" className={labelClass}>
                 {strings.form.user}
               </label>
-              <input id="cf-user" className={fieldClass} value={cfg.user} onChange={(e) => patch({ user: e.target.value })} />
+              <input
+                id="cf-user"
+                className={fieldClass}
+                value={cfg.user}
+                // Redis: no user is the ACL user "default".
+                placeholder={isRedis ? strings.redisForm.userPlaceholder : undefined}
+                onChange={(e) => patch({ user: e.target.value })}
+              />
             </div>
             <div data-form-row="" className={rowClass}>
               <label htmlFor={cfg.passwordMode === "keyring" ? "cf-password" : "cf-password-mode"} className={labelClass}>
@@ -574,7 +635,7 @@ export function ConnectionForm({
                   value={cfg.passwordMode}
                   onChange={(e) => patch({ passwordMode: e.target.value as PasswordMode })}
                 >
-                  {(["keyring", "ask"] as const).map((m) => (
+                  {(isRedis ? REDIS_PASSWORD_MODES : PASSWORD_MODES).map((m) => (
                     <option key={m} value={m}>
                       {strings.passwordMode[m]}
                     </option>
@@ -582,17 +643,21 @@ export function ConnectionForm({
                 </select>
               </div>
             </div>
-            <div data-form-row="" className={rowClass}>
-              <label htmlFor="cf-database" className={labelClass}>
-                {strings.form.database}
-              </label>
-              <input
-                id="cf-database"
-                className={fieldClass}
-                value={cfg.database ?? ""}
-                onChange={(e) => patch({ database: e.target.value || null })}
-              />
-            </div>
+            {isRedis ? (
+              <RedisSection cfg={cfg} onPatch={patch} />
+            ) : (
+              <div data-form-row="" className={rowClass}>
+                <label htmlFor="cf-database" className={labelClass}>
+                  {strings.form.database}
+                </label>
+                <input
+                  id="cf-database"
+                  className={fieldClass}
+                  value={cfg.database ?? ""}
+                  onChange={(e) => patch({ database: e.target.value || null })}
+                />
+              </div>
+            )}
             {isMongo && <MongoSection cfg={cfg} onPatch={patch} />}
             <SslSection kind={cfg.kind} host={cfg.host} overSsh={ssh !== null} ssl={cfg.ssl} onChange={setSsl} />
             <SshSection
@@ -632,7 +697,7 @@ export function ConnectionForm({
           </button>
         </div>
       </form>
-      {active && urlDialog && <UrlImportDialog mongodb={mongodb} onCancel={closeUrlDialog} onResult={onUrlResult} />}
+      {active && urlDialog && <UrlImportDialog mongodb={mongodb} redis={redis} onCancel={closeUrlDialog} onResult={onUrlResult} />}
       {active && confirmDelete && (
         <ConfirmDialog
           title={strings.connections.deleteTitle(cfg.name)}

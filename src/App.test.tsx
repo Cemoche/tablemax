@@ -321,6 +321,44 @@ test("the experimental flags come from the backend: MongoDB is offered only when
   await waitFor(() => expect(drivers()).toContain("mongoDb"));
 });
 
+test("Redis is offered only when the backend says its experimental flag is on; off by default, off on a failed read (#297)", async () => {
+  const user = userEvent.setup();
+  vi.mocked(ipc.sessionLoad).mockResolvedValue(null);
+  const drivers = () =>
+    [...(screen.getByLabelText(strings.form.driver) as HTMLSelectElement).options].map((o) => o.value);
+  const openForm = async () => {
+    const view = render(<App />);
+    await screen.findByRole("option", { name: "Prod PG" });
+    await waitFor(() => expect(ipc.appFlags).toHaveBeenCalled());
+    await user.keyboard("{Control>}n{/Control}");
+    return view;
+  };
+  // No answer, an answer without the flag, the other flag alone, a failed read: no Redis anywhere.
+  const off: (() => void)[] = [
+    () => {},
+    () => vi.mocked(ipc.appFlags).mockResolvedValue({ mongodb: false, redis: false }),
+    () => vi.mocked(ipc.appFlags).mockResolvedValue({ mongodb: true, redis: false }),
+    () => vi.mocked(ipc.appFlags).mockRejectedValue({ kind: "io", message: "no flags" }),
+  ];
+  for (const [i, arrange] of off.entries()) {
+    arrange();
+    const { unmount } = await openForm();
+    expect(drivers(), `${i}`).not.toContain("redis");
+    expect(document.body.textContent, `${i}`).not.toMatch(/redis/i);
+    await user.click(screen.getByRole("button", { name: strings.form.importUrl }));
+    const dialog = screen.getByRole("dialog", { name: strings.url.dialogTitle });
+    await user.type(within(dialog).getByLabelText(strings.url.label), "redis://localhost");
+    expect(within(dialog).getByRole("alert"), `${i}`).toHaveTextContent(strings.url.redisOff);
+    expect(within(dialog).getByRole("button", { name: strings.url.open }), `${i}`).toBeDisabled();
+    unmount();
+    vi.mocked(ipc.appFlags).mockClear();
+  }
+  vi.mocked(ipc.appFlags).mockResolvedValue({ mongodb: false, redis: true });
+  await openForm();
+  await waitFor(() => expect(drivers()).toContain("redis"));
+  expect(drivers()).not.toContain("mongoDb");
+});
+
 test("the row menu's Edit… opens the connection's form; Create connection… a new one", async () => {
   const user = userEvent.setup();
   vi.mocked(ipc.sessionLoad).mockResolvedValue(null);

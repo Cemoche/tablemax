@@ -19,7 +19,7 @@ test("shows warnings and returns the config and password", async () => {
 test("an invalid URL shows an error and cannot be opened", async () => {
   const user = userEvent.setup();
   render(<UrlImportDialog onResult={vi.fn()} onCancel={vi.fn()} />);
-  await user.type(screen.getByLabelText("Connection URL"), "redis://x");
+  await user.type(screen.getByLabelText("Connection URL"), "ftp://x");
   expect(screen.getByRole("alert")).toHaveTextContent("Not a valid connection URL");
   expect(screen.getByRole("button", { name: strings.url.open })).toBeDisabled();
 });
@@ -73,6 +73,80 @@ test("a MongoDB URI is refused while MongoDB is experimental and off, taken when
   await user.type(screen.getByLabelText("Connection URL"), "mongodb://db.example.com/shop");
   await user.click(screen.getByRole("button", { name: strings.url.open }));
   expect(onResult).toHaveBeenCalledWith(expect.objectContaining({ kind: "mongoDb", host: "db.example.com" }), null, true);
+});
+
+test("a Redis URL is refused while Redis is experimental and off, taken when on (#297)", async () => {
+  const user = userEvent.setup();
+  const onResult = vi.fn();
+  const { unmount, container } = render(<UrlImportDialog onResult={onResult} onCancel={vi.fn()} />);
+  for (const url of ["redis://cache.example.com/2", "rediss://alice:s3cret@cache.example.com:6380/2", " REDIS://h"]) {
+    await user.clear(screen.getByLabelText("Connection URL"));
+    await user.type(screen.getByLabelText("Connection URL"), url);
+    expect(screen.getByRole("alert"), url).toHaveTextContent(strings.url.redisOff);
+    expect(screen.getByRole("button", { name: strings.url.open }), url).toBeDisabled();
+    // Nothing of a refused URL is offered: no password note.
+    expect(screen.queryByText(strings.url.passwordNote), url).toBeNull();
+    expect(container.innerHTML, url).not.toContain("s3cret");
+  }
+  await user.type(screen.getByLabelText("Connection URL"), "{Enter}");
+  expect(onResult).not.toHaveBeenCalled();
+  unmount();
+
+  render(<UrlImportDialog redis onResult={onResult} onCancel={vi.fn()} />);
+  await user.type(screen.getByLabelText("Connection URL"), "rediss://alice:s3cret@cache.example.com:6380/2");
+  expect(screen.getByText(strings.url.passwordNote)).toBeInTheDocument();
+  await user.click(screen.getByRole("button", { name: strings.url.open }));
+  expect(onResult).toHaveBeenCalledTimes(1);
+  const [config, password, sslExplicit] = onResult.mock.calls[0];
+  expect(config).toMatchObject({ kind: "redis", host: "cache.example.com", port: 6380, user: "alice", database: "2" });
+  expect(config.ssl.mode).toBe("verifyFull");
+  expect(password).toBe("s3cret");
+  expect(sslExplicit).toBe(true);
+  // The password travels apart: it is not in the fields that get saved.
+  expect(JSON.stringify(config)).not.toContain("s3cret");
+});
+
+test("a Redis URL that is refused shows why, never its password: not on screen, not in the markup, not in a log (#297)", async () => {
+  const user = userEvent.setup();
+  const secret = "s3cret-Pa55";
+  const logs = (["log", "info", "warn", "error", "debug"] as const).map((m) => vi.spyOn(console, m).mockImplementation(() => {}));
+  try {
+    const { container } = render(<UrlImportDialog redis onResult={vi.fn()} onCancel={vi.fn()} />);
+    const field = screen.getByLabelText("Connection URL");
+    for (const [url, message] of [
+      [`redis://alice:${secret}@cache.example.com/abc`, strings.url.redisDatabase],
+      [`redis://alice:${secret}@cache.example.com/-1`, strings.url.redisDatabase],
+      [`redis://alice:${secret}@cache.example.com/2147483648`, strings.url.redisDatabase],
+      [`rediss://alice:${secret}@cache.example.com?sslmode=disable`, strings.url.redisTlsConflict],
+      [`rediss://alice:${secret}@cache.example.com?sslmode=prefer`, strings.url.redisNoPrefer],
+      [`redis://alice:${secret}@cache.example.com:99999`, strings.url.invalid],
+      [`redis://alice:${secret}@`, strings.url.invalid],
+      [`unix://alice:${secret}@/run/redis.sock`, strings.url.unixRefused],
+    ] as const) {
+      await user.clear(field);
+      // Pasted in one go, as a URL is.
+      await user.click(field);
+      await user.paste(url);
+      expect(screen.getByRole("alert"), url).toHaveTextContent(message);
+      expect(screen.getByRole("button", { name: strings.url.open }), url).toBeDisabled();
+      expect(document.body.textContent, url).not.toContain(secret);
+      expect(container.innerHTML, url).not.toContain(secret);
+    }
+    // A URL to a remote host without TLS is taken, and the warning says what it means.
+    await user.clear(field);
+    await user.click(field);
+    await user.paste(`redis://alice:${secret}@cache.example.com?password=${secret}`);
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.getByText(strings.ssl.cleartextWarning)).toBeInTheDocument();
+    expect(screen.getByText(strings.url.unknownParam("password"))).toBeInTheDocument();
+    expect(document.body.textContent).not.toContain(secret);
+    expect(container.innerHTML).not.toContain(secret);
+    for (const spy of logs) {
+      expect(JSON.stringify(spy.mock.calls)).not.toContain(secret);
+    }
+  } finally {
+    for (const spy of logs) spy.mockRestore();
+  }
 });
 
 test("focus: Tab and Shift+Tab stay inside, even from the body, and closing gives the focus back to the opener (#42)", async () => {

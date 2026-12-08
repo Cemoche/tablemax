@@ -1,8 +1,10 @@
 import { describe, expect, test } from "vitest";
 import type { ConnectionConfig, SshSettings } from "../../lib/types";
+import { strings } from "../../lib/strings";
 import {
   blankConnection,
   blankMongo,
+  blankRedis,
   connectionSubtitle,
   driverPatch,
   forBackend,
@@ -10,6 +12,9 @@ import {
   normalize,
   parseMongoHosts,
   rebaseDraft,
+  redisDatabaseError,
+  redisProblem,
+  redisSeparatorError,
   sameDraft,
   sqliteFileDraft,
   sslModePicked,
@@ -271,5 +276,114 @@ describe("MongoDB drafts (#70)", () => {
   test("forBackend drops advanced options without a value", () => {
     const m = mongo({ mongo: { ...blankMongo(), options: [["appName", "tm"], ["maxPoolSize", " "]] } });
     expect(forBackend(m, null, null).mongo?.options).toEqual([["appName", "tm"]]);
+  });
+});
+
+describe("Redis drafts (#297)", () => {
+  const redis = (over: Partial<ConnectionConfig> = {}): ConnectionConfig =>
+    normalize({ ...blankConnection(), ...driverPatch(blankConnection(), "redis"), ...over });
+  const ssl = (mode: ConnectionConfig["ssl"]["mode"]) => ({ ...blankConnection().ssl, mode });
+
+  test("switching to Redis: port 6379, no password, database 0, separator ':'; leaving it undoes that", () => {
+    const r = redis();
+    expect(r).toMatchObject({ kind: "redis", port: 6379, passwordMode: "none", database: null });
+    expect(r.redis).toEqual({ separator: ":" });
+    expect(blankRedis()).toEqual({ separator: ":" });
+    const back = { ...r, ...driverPatch(r, "postgres") };
+    expect(back).toMatchObject({ kind: "postgres", port: 5432, passwordMode: "keyring" });
+    expect(back.redis ?? null).toBeNull();
+    // A database name is not an index, and an index is not a name: neither is carried over.
+    const pg = { ...blankConnection(), database: "shop" };
+    expect(driverPatch(pg, "redis").database).toBeNull();
+    expect(driverPatch({ ...r, database: "3" }, "mySql").database).toBeNull();
+    expect("database" in driverPatch(pg, "mySql")).toBe(false);
+    // A chosen storage is kept on Redis; "ask" is kept when leaving it.
+    expect(driverPatch({ ...r, passwordMode: "keyring" }, "redis").passwordMode).toBe("keyring");
+    expect(driverPatch({ ...r, passwordMode: "ask" }, "postgres").passwordMode).toBe("ask");
+    // A client certificate and key are kept (Redis takes them).
+    const withCert = { ...blankConnection(), ssl: { mode: "verifyFull" as const, caFile: "/ca", certFile: "/c", keyFile: "/k" } };
+    expect(driverPatch(withCert, "redis").ssl).toBeUndefined();
+    // A stored Redis connection without its settings gets the defaults.
+    expect(normalize({ ...blankConnection(), kind: "redis", ssl: ssl("disable") }).redis).toEqual({ separator: ":" });
+    expect(normalize({ ...r, redis: { separator: "/" } }).redis).toEqual({ separator: "/" });
+  });
+
+  test("default TLS: disable on a local host or through SSH, verify-full for a remote host; never prefer", () => {
+    expect(redis({ host: "localhost" }).ssl.mode).toBe("disable");
+    expect(redis({ host: "127.0.0.1" }).ssl.mode).toBe("disable");
+    expect(redis({ host: "cache.example.com" }).ssl.mode).toBe("verifyFull");
+    expect(redis({ host: "cache.example.com", ssh: ssh() }).ssl.mode).toBe("disable");
+    // A default mode is not a picked one: it follows the host.
+    expect(sslModePicked(redis({ host: "localhost" }), false)).toBe(false);
+    expect(sslModePicked(redis({ host: "cache.example.com" }), false)).toBe(false);
+    expect(sslModePicked({ ...redis({ host: "cache.example.com" }), ssl: ssl("disable") }, false)).toBe(true);
+    // "prefer" (picked on another driver, or in a config written by hand) is not a Redis
+    // mode: the default for the host, never a mode that could fall back to clear text.
+    const remote = redis({ host: "cache.example.com" });
+    expect(withSslChoice(remote, "prefer").ssl.mode).toBe("verifyFull");
+    expect(withSslChoice(redis({ host: "localhost" }), "prefer").ssl.mode).toBe("disable");
+    expect(normalize({ ...remote, ssl: ssl("prefer") }).ssl.mode).toBe("verifyFull");
+    // The four Redis modes are kept as picked.
+    for (const mode of ["disable", "require", "verifyCa", "verifyFull"] as const) {
+      expect(withSslChoice(remote, mode).ssl.mode, mode).toBe(mode);
+    }
+  });
+
+  test("the database is an index from 0 to 2^31 - 1, or empty for 0", () => {
+    for (const ok of [null, "", "0", "3", "15", "2147483647"]) expect(redisDatabaseError(ok), `${ok}`).toBeNull();
+    for (const bad of ["abc", "-1", "+1", "1.5", " 3", "3 ", "db3", "2147483648", "99999999999999999999"]) {
+      expect(redisDatabaseError(bad), bad).toBe(strings.redisForm.databaseInvalid);
+    }
+  });
+
+  test("the key separator: empty or up to 8 characters, never a backslash", () => {
+    for (const ok of [":", "", "/", "::", "|", ".", "12345678", "→→→→→→→→", "😀😀😀😀😀😀😀😀"]) {
+      expect(redisSeparatorError(ok), ok).toBeNull();
+    }
+    expect(redisSeparatorError("\\")).toBe(strings.redisForm.separatorBackslash);
+    expect(redisSeparatorError("a\\b")).toBe(strings.redisForm.separatorBackslash);
+    expect(redisSeparatorError("123456789")).toBe(strings.redisForm.separatorTooLong);
+  });
+
+  test("redisProblem: what holds Save, Test and Connect; nothing for another driver", () => {
+    expect(redisProblem(redis())).toBeNull();
+    expect(redisProblem(redis({ database: "x" }))).toBe(strings.redisForm.databaseInvalid);
+    expect(redisProblem(redis({ redis: { separator: "\\" } }))).toBe(strings.redisForm.separatorBackslash);
+    expect(redisProblem({ ...blankConnection(), database: "x", redis: { separator: "\\" } })).toBeNull();
+  });
+
+  test("withUrlImport: a Redis URL names a new connection after its host and proposes its password", () => {
+    const blank = blankConnection();
+    const patch = { kind: "redis" as const, host: "cache.example.com", port: 6380, user: "", database: "2", ssh: null };
+    // A password in the URL: storage goes to the keyring, where the form shows its field.
+    const withPassword = withUrlImport(blank, patch, "pw");
+    expect(withPassword).toMatchObject({ kind: "redis", name: "cache.example.com", database: "2", passwordMode: "keyring" });
+    expect(withPassword.redis).toEqual({ separator: ":" });
+    expect(JSON.stringify(withPassword)).not.toContain("pw");
+    expect(withUrlImport({ ...redis(), passwordMode: "ask" }, patch, "pw").passwordMode).toBe("keyring");
+    // No password in the URL: a connection that becomes a Redis one has none; a Redis one keeps its storage.
+    expect(withUrlImport(blank, patch, null).passwordMode).toBe("none");
+    expect(withUrlImport(blank, patch).passwordMode).toBe("none");
+    expect(withUrlImport({ ...redis(), passwordMode: "ask" }, patch, null).passwordMode).toBe("ask");
+    // The separator is a local choice: the URL does not reset it.
+    expect(withUrlImport(redis({ redis: { separator: "/" } }), patch, null).redis).toEqual({ separator: "/" });
+    // A Redis draft that takes another engine's URL loses what is Redis only.
+    const pg = withUrlImport(redis({ redis: { separator: "/" } }), { kind: "postgres", host: "db", port: 5432, database: "shop" }, null);
+    expect(pg).toMatchObject({ kind: "postgres", passwordMode: "keyring", database: "shop" });
+    expect(pg.redis ?? null).toBeNull();
+    // The other engines: unchanged (the draft keeps its storage).
+    expect(withUrlImport({ ...blank, passwordMode: "ask" }, { kind: "mySql", host: "h" }, "pw").passwordMode).toBe("ask");
+  });
+
+  test("connectionSubtitle names a Redis database db<N>", () => {
+    expect(connectionSubtitle(redis({ host: "cache", database: "3" }))).toBe("local : cache:6379 : db3");
+    expect(connectionSubtitle(redis({ host: "cache" }))).toBe("local : cache:6379");
+    // Not an index (a config written by hand): shown as it is.
+    expect(connectionSubtitle(redis({ host: "cache", database: "x" }))).toBe("local : cache:6379 : x");
+  });
+
+  test("forBackend sends a Redis connection as the form holds it", () => {
+    const r = redis({ database: "3", redis: { separator: "" } });
+    expect(forBackend(r, null, null)).toBe(r);
   });
 });

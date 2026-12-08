@@ -297,6 +297,7 @@ function App() {
               draft={form.draft}
               active={!showWorkspace}
               mongodb={flags.mongodb}
+              redis={flags.redis}
               onDirtyChange={(dirty) => {
                 formDirty.current = dirty;
               }}
