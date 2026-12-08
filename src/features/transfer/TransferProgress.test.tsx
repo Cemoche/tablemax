@@ -99,13 +99,21 @@ test("finished_shows_path_and_copy", async () => {
   Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
   const { onClose } = show({ status: "finished", endedAt: Date.now(), notes: ["2 columns skipped"] });
   expect(screen.queryByRole("progressbar")).toBeNull();
-  expect(screen.getByText("/home/u/out/orders.csv")).toBeInTheDocument();
+  const shown = screen.getByText(`${t.pathLead}out/orders.csv`);
+  expect(shown).toHaveAttribute("data-tooltip", "/home/u/out/orders.csv");
+  expect(document.body.textContent).not.toContain("/home/u");
   expect(screen.getByText("2 columns skipped")).toBeInTheDocument();
   await userEvent.click(screen.getByRole("button", { name: t.copyPath }));
   expect(writeText).toHaveBeenCalledWith("/home/u/out/orders.csv");
   expect(await screen.findByRole("status")).toHaveTextContent(t.copied);
   await userEvent.click(screen.getByRole("button", { name: t.close }));
   expect(onClose).toHaveBeenCalled();
+});
+
+test("a failed cancel call is cleared when the transfer ends", () => {
+  show({ cancelError: { kind: "io", message: "gone" } });
+  act(() => useTransfers.getState().applyEvent("j1", { event: "finished", data: { rows: 1, bytes: 1, notes: [] } }));
+  expect(screen.queryByText(t.cancelFailed("gone"))).toBeNull();
 });
 
 test("failed_shows_line", () => {

@@ -61,7 +61,12 @@ test("cancel_and_dismiss", async () => {
 
 test("keyboard_and_focus", async () => {
   const user = userEvent.setup();
-  render(<TransferCenter />);
+  render(
+    <>
+      <TransferCenter />
+      <button type="button">after</button>
+    </>,
+  );
   begin("a");
   const button = screen.getByRole("button", { name: t.centerLabel(1) });
   await user.tab();
@@ -70,11 +75,18 @@ test("keyboard_and_focus", async () => {
   const dialog = screen.getByRole("dialog", { name: t.list });
   expect(button).toHaveAttribute("aria-expanded", "true");
   expect(dialog.contains(document.activeElement)).toBe(true);
-  // Tab stays inside the popover
+  // Tab leaves the popover (it is not modal): from its last control to the page after it
+  const buttons = within(dialog).getAllByRole("button");
+  const last = buttons[buttons.length - 1];
+  last.focus();
   await user.tab();
-  await user.tab();
-  await user.tab();
-  expect(dialog.contains(document.activeElement)).toBe(true);
+  expect(dialog.contains(document.activeElement)).toBe(false);
+  expect(document.activeElement).not.toBe(document.body);
+  button.focus();
+  await user.keyboard("{Enter}");
+  expect(screen.queryByRole("dialog")).toBeNull();
+  await user.keyboard("{Enter}");
+  expect(screen.getByRole("dialog")).toBeInTheDocument();
   await user.keyboard("{Escape}");
   expect(screen.queryByRole("dialog")).toBeNull();
   expect(button).toHaveFocus();

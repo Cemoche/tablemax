@@ -3,7 +3,7 @@ import { strings } from "../../lib/strings";
 import { softDisabled } from "../../lib/softDisabled";
 import { tip, tipIfCut } from "../../lib/tooltip";
 import { type Transfer, useTransfers } from "../../stores/transfers";
-import { formatElapsed, formatSize, percentOf } from "./format";
+import { formatElapsed, formatSize, percentOf, shortPath } from "./format";
 
 const t = strings.transfer;
 
@@ -110,8 +110,8 @@ export function TransferProgress({ transfer, onBackground, onClose, compact = fa
       </p>
 
       {transfer.status === "finished" && (
-        <p className="line-clamp-2 font-mono text-xs break-all" {...tipIfCut(transfer.path)}>
-          {transfer.path}
+        <p className="line-clamp-2 font-mono text-xs break-all" {...tip(transfer.path)}>
+          {shortPath(transfer.path)}
         </p>
       )}
       {transfer.status === "finished" && transfer.notes.length > 0 && (

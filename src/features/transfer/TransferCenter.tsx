@@ -1,10 +1,8 @@
 import { ArrowDownUp } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
-import { useModalFocus } from "../../lib/useModalFocus";
 import { strings } from "../../lib/strings";
 import { tip } from "../../lib/tooltip";
 import { type Transfer, useTransfers } from "../../stores/transfers";
-import { focusActiveTab } from "../workspace/focusActiveTab";
 import { ICON, iconButton, pillGroup } from "../chrome/toolbarStyles";
 import { TransferProgress } from "./TransferProgress";
 
@@ -50,10 +48,6 @@ function Popover({ transfers, onClose }: { transfers: Transfer[]; onClose: (refo
   const ref = useRef<HTMLDivElement>(null);
   const close = useRef(onClose);
   close.current = onClose;
-  useModalFocus(ref, () => {
-    focusActiveTab();
-    return document.activeElement;
-  });
 
   useEffect(() => {
     ref.current?.focus();

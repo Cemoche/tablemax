@@ -1358,6 +1358,8 @@ export const strings = {
     list: "Transfers",
     /** The badge of running transfers, above 9. */
     badgeMax: "9+",
+    /** Before the last two parts of a long path. */
+    pathLead: "…/",
     /** Names the progress bar (a transfer's title is its aria-labelledby). */
     progressValue: (pct: number, rows: string) => `${pct}%, ${rows}`,
     kind: { export: "Export", import: "Import" },

@@ -28,3 +28,13 @@ export function percentOf(t: Pick<Transfer, "bytes" | "totalBytes">): number | n
   if (t.totalBytes === null || !(t.totalBytes > 0)) return null;
   return Math.max(0, Math.min(100, Math.floor((t.bytes / t.totalBytes) * 100)));
 }
+
+/**
+ * A path for display: the file and its folder (`…/folder/file.csv`), not the whole path
+ * (home directory and user name stay out of the screen); the full path is the tooltip and Copy path.
+ */
+export function shortPath(path: string): string {
+  const parts = path.split(/[\\/]+/).filter(Boolean);
+  if (parts.length <= 2) return path;
+  return `${strings.transfer.pathLead}${parts.slice(-2).join("/")}`;
+}

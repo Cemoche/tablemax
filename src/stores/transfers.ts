@@ -133,7 +133,7 @@ export const useTransfers = create<TransfersState>((set, get) => ({
           : { status: "cancelled", rows: e.data.rows };
     set((s) => ({
       transfers: prune(
-        s.transfers.map((t) => (t.jobId === jobId ? { ...t, ...done, endedAt, cancelling: false } : t)),
+        s.transfers.map((t) => (t.jobId === jobId ? { ...t, ...done, endedAt, cancelling: false, cancelError: null } : t)),
       ),
     }));
   },
