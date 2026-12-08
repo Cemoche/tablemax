@@ -281,6 +281,31 @@ impl Drop for EndBatch<'_> {
     }
 }
 
+/// Claims the session for one batch: refused (`Invalid`) while another runs there. The
+/// returned guard uninstalls the batch's ctl when dropped. A cancel loop left over from a
+/// previous batch may still have a re-sent cancel in flight; this waits for it to land
+/// (at most [`CANCEL_TIMEOUT`]) so it cannot hit the new batch. A cancel requested for the
+/// new batch meanwhile is recorded on its ctl, for the caller to honour.
+async fn begin_batch(entry: &SqlSession) -> AppResult<(Arc<BatchCtl>, EndBatch<'_>)> {
+    let ctl = Arc::new(BatchCtl::default());
+    {
+        let mut cur = entry.current();
+        if cur.is_some() {
+            return Err(AppError::new(
+                ErrorKind::Invalid,
+                "a query is already running",
+            ));
+        }
+        *cur = Some(ctl.clone());
+    }
+    let end = EndBatch(entry, ctl.clone());
+    let deadline = Instant::now() + CANCEL_TIMEOUT;
+    while entry.resend_loops.load(SeqCst) > 0 && Instant::now() < deadline {
+        tokio::time::sleep(POLL).await;
+    }
+    Ok((ctl, end))
+}
+
 /// Decrements the session's live cancel-loop count and frees the batch's loop slot.
 struct EndResendLoop<'a>(&'a SqlSession, &'a BatchCtl);
 
@@ -1683,25 +1708,8 @@ impl SessionManager {
                 ));
             }
         }
-        let ctl = Arc::new(BatchCtl::default());
-        {
-            let mut cur = entry.current();
-            if cur.is_some() {
-                return Err(AppError::new(
-                    ErrorKind::Invalid,
-                    "a query is already running",
-                ));
-            }
-            *cur = Some(ctl.clone());
-        }
-        let _end = EndBatch(&entry, ctl.clone());
-        // A cancel loop left over from a previous batch may still have a re-sent cancel
-        // in flight; let it land before our first statement. A cancel requested for
-        // this batch meanwhile is recorded on `ctl` and honoured below.
-        let deadline = Instant::now() + CANCEL_TIMEOUT;
-        while entry.resend_loops.load(SeqCst) > 0 && Instant::now() < deadline {
-            tokio::time::sleep(POLL).await;
-        }
+        // A cancel requested for this batch while it starts is honoured below.
+        let (ctl, _end) = begin_batch(&entry).await?;
 
         let history_conn = self
             .state()
@@ -1762,23 +1770,7 @@ impl SessionManager {
         Fut: Future<Output = AppResult<T>>,
     {
         let entry = self.sql_entry(session_id)?;
-        let ctl = Arc::new(BatchCtl::default());
-        {
-            let mut cur = entry.current();
-            if cur.is_some() {
-                return Err(AppError::new(
-                    ErrorKind::Invalid,
-                    "a query is already running",
-                ));
-            }
-            *cur = Some(ctl.clone());
-        }
-        let _end = EndBatch(&entry, ctl.clone());
-        // Same wait as `execute_batch`: a cancel re-sent for an earlier batch lands first.
-        let deadline = Instant::now() + CANCEL_TIMEOUT;
-        while entry.resend_loops.load(SeqCst) > 0 && Instant::now() < deadline {
-            tokio::time::sleep(POLL).await;
-        }
+        let (ctl, _end) = begin_batch(&entry).await?;
         let cancelled = || AppError::new(ErrorKind::Cancelled, "query cancelled");
         // In flight before the flag is read, as in `execute_batch`.
         ctl.in_statement.store(true, SeqCst);
@@ -2623,6 +2615,8 @@ mod tests {
             workspace_id: "w".into(),
             connection_id: "c".into(),
             dialect: Some(Dialect::Sqlite),
+            // The driver's capabilities: `diagrams` true here, while a real workspace
+            // says false without the experimental flag (`workspace_capabilities`).
             capabilities: driver::capabilities(DriverKind::Sqlite),
             server_version: "3".into(),
             database: None,
