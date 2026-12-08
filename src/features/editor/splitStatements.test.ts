@@ -258,3 +258,17 @@ test("round 2: each single statement stays whole, and a following DROP is never 
     expect(st, single).toEqual([single, "drop table x", "create procedure q() begin select 1; end"]);
   }
 });
+
+// #51: the Rust driver refuses a second CREATE that follows a body without any separator
+// (`round2_second_statements_are_refused`). The splitter must hand it over whole, never as
+// two statements that would each run.
+test("a second CREATE without a separator is not presented as a statement of its own", () => {
+  const glued = "create procedure p() begin end create procedure q() begin end";
+  expect(texts(glued, "mySql")).toEqual([glued]);
+  expect(texts(`${glued};`, "mySql")).toEqual([glued]);
+  // With a `;` in the second body the splitter gives up (plain statements): no piece is a
+  // well-formed CREATE of `q`, and the driver refuses the first one.
+  const st = texts("create procedure p() begin end create procedure q() begin select 1; end; select 2", "mySql");
+  expect(st[0]).toBe("create procedure p() begin end create procedure q() begin select 1");
+  expect(st.some((s) => /^create procedure q/i.test(s))).toBe(false);
+});

@@ -64,7 +64,7 @@ the integration branch (integration/v1), not here.
 - M3: `session_state` keeps a deleted connection's tab text until the next session save (delete_connection purges history and saved queries only).
 - M5: driver/mysql.rs (~2 100 lines, ~900 of lexer + Compound tracker) and manager.rs (~2 600 lines) should be split; extract the lexer into `driver/mysql_lexer.rs`.
 - M6: `window_close_confirmed` while the close gate is Idle flips it to Allowed for good (guard: confirm only from Pending); the Rust window handler is untested (the manual re-check covers it).
-- The MySQL single-statement guard still deserves an adversarial pass (differential fuzzing of `has_multiple_statements` against the real server parser), owned by Cem (R27).
+- Done (#51): the adversarial pass of the MySQL single-statement guard. `src-tauri/tests/mysql_guard_fuzz.rs` compares the guard and `safety::classify` with what MySQL 8.4 and MariaDB 11.4 run (fixed-seed sample and regression corpus in every `cargo test`, long run ignored, command in the file's header). The divergences it found are fixed and listed in its `CORPUS`; what the guard refuses although a server would run it as one statement is listed in its `KNOWN_REFUSALS`.
 - macOS Cmd+Q and the other quit paths of R30: Plan 5 packaging prerequisite (`RunEvent::ExitRequested` → same flush).
 
 ### From the task ledger
@@ -120,10 +120,10 @@ the integration branch (integration/v1), not here.
 - Task 7: minor (deferred): OFFSET followed by `(`/number in expression position still treated as clause (`select offset(1) from t` MySQL function named offset); `offset -1` leaves statement unchanged
 - Task 8: minor (deferred, pre-existing): flaky mysql_driver cancel tests (mysql_dial_targets_…, mysql_cancel_over_tls) ~1/5–10 full-file runs, reproduced at 1df23c2 (a real driver race, fixed on integration/v1 in 91b2bfc; seen once more in this fix wave); palette_caps_results hit 5 s timeout once under load avg ~27
 - Task 8: minor (deferred): Dialogs.tsx focus never restored (opener captured after autoFocus) — report claimed otherwise
-- Task 8: minor (deferred): MariaDB FOR…DO…END FOR loops refused by driver / mis-split by frontend (safe, functional gap)
+- Task 8: minor (documented as refused, #51: `KNOWN_REFUSALS` in `src-tauri/tests/mysql_guard_fuzz.rs`): MariaDB FOR…DO…END FOR loops refused by driver / mis-split by frontend (safe, functional gap; accepting them means teaching the driver tracker, the frontend splitter and the fuzzer's generator together)
 - Task 8: minor (deferred): Clear history disabled when filtered list empty; NameDialog never receives busy (double submit); other tabs linked to same saved name keep stale savedSql
 - Task 8: minor (deferred): history refresh relies on fixed 500 ms delay; Run on a `DELIMITER ;` line runs previous stmt; (MySQL 9 JS routines are now refused, see the fix-wave rulings)
-- Task 8: minor (deferred, fail-closed limits): unquoted `end` in IF/WHILE condition refused; `(SELECT …)` statement in a body refused; label named `begin` refused
+- Task 8: minor (documented as refused, #51: `KNOWN_REFUSALS` in `src-tauri/tests/mysql_guard_fuzz.rs`, each checked to be one statement for a server): unquoted `end` in IF/WHILE condition refused; `(SELECT …)` statement in a body refused; label named `begin` refused
 - Task 8: minor (deferred): separator-less second CREATE tested only in Rust, not in the splitter; integration refusals assert error kind only (guard_x survival covers harm)
 - Task 8: minor (deferred, manual #3): completion popup stays visible over the Save-query modal until editor click
 - Task 8: minor (deferred, manual #5): sidebar highlight not synced with active tab after Ctrl+Tab
