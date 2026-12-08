@@ -139,6 +139,11 @@ impl serde_json::ser::Formatter for OneLine {
 }
 
 // ---- Shell syntax ----
+//
+// Meant to be pasted into mongosh, which runs JavaScript: nothing from the data may become
+// code. Strings, keys, code, symbols, binary data and regexes that a literal cannot hold
+// safely are JSON strings (with U+2028 / U+2029 escaped); numbers, dates, ids and
+// timestamps are digits or hex written by this module; `__proto__` is a computed key.
 
 const INDENT: usize = 2;
 
@@ -184,23 +189,32 @@ fn push_indent(out: &mut String, n: usize) {
     out.extend(std::iter::repeat_n(' ', n));
 }
 
-/// A key bare when it is a JavaScript identifier, else quoted.
+/// A key bare when it is a JavaScript identifier, else quoted. `__proto__` is a computed
+/// key: bare or quoted, it would set the object's prototype instead of a field.
 fn shell_key(k: &str, out: &mut String) {
     let mut chars = k.chars();
     let ident = chars
         .next()
         .is_some_and(|c| c.is_ascii_alphabetic() || c == '_' || c == '$')
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$');
-    if ident {
+    if k == "__proto__" {
+        out.push('[');
+        out.push_str(&json_string(k));
+        out.push(']');
+    } else if ident {
         out.push_str(k);
     } else {
         out.push_str(&json_string(k));
     }
 }
 
-/// A JSON string literal (also a JavaScript one).
+/// A JSON string literal, which is also a JavaScript one; U+2028 and U+2029 escaped too
+/// (raw, older JavaScript parsers read them as line breaks).
 fn json_string(s: &str) -> String {
-    serde_json::Value::from(s).to_string()
+    serde_json::Value::from(s)
+        .to_string()
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029")
 }
 
 fn shell_value(v: &Bson, indent: usize, out: &mut String) {
@@ -246,7 +260,7 @@ fn shell_value(v: &Bson, indent: usize, out: &mut String) {
         Bson::Timestamp(t) => {
             let _ = write!(out, "Timestamp({}, {})", t.time, t.increment);
         }
-        Bson::RegularExpression(r) => regex_literal(&r.pattern, &r.options, out),
+        Bson::RegularExpression(r) => regex_shell(&r.pattern, &r.options, out),
         Bson::JavaScriptCode(code) => {
             let _ = write!(out, "Code({})", json_string(code));
         }
@@ -290,36 +304,58 @@ fn js_number(f: f64) -> String {
     }
 }
 
-/// `/pattern/flags`: an unescaped `/` and line breaks escaped so the literal stays one
-/// token; an empty pattern is `(?:)` (`//` would start a comment).
-fn regex_literal(pattern: &str, options: &str, out: &mut String) {
-    out.push('/');
-    if pattern.is_empty() {
-        out.push_str("(?:)");
+/// `/pattern/flags` when that literal holds the regex exactly and nothing in it can end it
+/// early: flags among `i`, `m`, `s`, `u` (BSON options that are also JavaScript flags), each
+/// once, and a pattern [`literal_safe`]. Anything else is
+/// `BSONRegExp(<JSON pattern>, <JSON options>)`, so data never leaves its string.
+fn regex_shell(pattern: &str, options: &str, out: &mut String) {
+    let mut seen = Vec::new();
+    let flags_ok = options.chars().all(|c| {
+        let fresh = !seen.contains(&c);
+        seen.push(c);
+        fresh && matches!(c, 'i' | 'm' | 's' | 'u')
+    });
+    if flags_ok && literal_safe(pattern) {
+        out.push('/');
+        // `//` would start a comment: an empty pattern is the empty group.
+        out.push_str(if pattern.is_empty() { "(?:)" } else { pattern });
+        out.push('/');
+        out.push_str(options);
+    } else {
+        out.push_str("BSONRegExp(");
+        out.push_str(&json_string(pattern));
+        out.push_str(", ");
+        out.push_str(&json_string(options));
+        out.push(')');
     }
-    let mut escaped = false;
+}
+
+/// Whether `pattern` can sit between `/…/` as is: the literal's only unescaped `/` outside
+/// a class is then the closing one. No line break, no lone `\` at the end (it would escape
+/// the closing `/`), no class left open (it would swallow it), no leading `*` (`/*` opens a
+/// comment).
+fn literal_safe(pattern: &str) -> bool {
+    if pattern.starts_with('*') {
+        return false;
+    }
+    let (mut escaped, mut class) = (false, false);
     for c in pattern.chars() {
-        let line_break = match c {
-            '\n' => Some("n"),
-            '\r' => Some("r"),
-            '\u{2028}' => Some("u2028"),
-            '\u{2029}' => Some("u2029"),
-            _ => None,
-        };
-        match line_break {
-            Some(name) => {
-                if !escaped {
-                    out.push('\\');
-                }
-                out.push_str(name);
-            }
-            None if c == '/' && !escaped => out.push_str("\\/"),
-            None => out.push(c),
+        if matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}') {
+            return false;
         }
-        escaped = c == '\\' && !escaped;
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match c {
+            '\\' => escaped = true,
+            '[' => class = true,
+            ']' => class = false,
+            '/' if !class => return false,
+            _ => {}
+        }
     }
-    out.push('/');
-    out.push_str(options);
+    !escaped && !class
 }
 
 #[cfg(test)]
@@ -526,7 +562,7 @@ mod tests {
             "u": ejson(json!({"$uuid": UUID})),
             "bin": Binary { subtype: BinarySubtype::Generic, bytes: vec![1, 2, 3] },
             "ts": Timestamp { time: 1_700_000_000, increment: 3 },
-            "re": regex("^a/b", "i"),
+            "re": regex(r"^a\/b", "i"),
             "i": 7,
             "f": 1.5,
             "s": "say \"hi\"",
@@ -587,8 +623,36 @@ mod tests {
             r#"BinData(128, "/w==")"#
         );
         assert_eq!(one(regex("", "")), "/(?:)/");
-        assert_eq!(one(regex(r"a\/b/c", "ms")), r"/a\/b\/c/ms");
-        assert_eq!(one(regex("a\nb", "")), r"/a\nb/");
+        assert_eq!(one(regex(r"[/]\]x", "imsu")), r"/[/]\]x/imsu");
+        // Anything a `/…/flags` literal could not hold exactly, or that would let the data
+        // end it early, goes through BSONRegExp with JSON strings: options that are not JS
+        // flags (`x`, `l`, or code), a trailing lone `\` (it would escape the closing `/`),
+        // a bare `/`, a line break, an open class, a leading `*` (`/*` opens a comment).
+        let unsafe_cases = [
+            (
+                "a",
+                "i, x: require('child_process').execSync('id')",
+                r#"BSONRegExp("a", "i, x: require('child_process').execSync('id')")"#,
+            ),
+            ("a", "x", r#"BSONRegExp("a", "x")"#),
+            ("a", "ii", r#"BSONRegExp("a", "ii")"#),
+            (r"a\", "", r#"BSONRegExp("a\\", "")"#),
+            (r"a\\\", "i", r#"BSONRegExp("a\\\\\\", "i")"#),
+            ("a/b", "", r#"BSONRegExp("a/b", "")"#),
+            ("a\nb", "", r#"BSONRegExp("a\nb", "")"#),
+            ("a\u{2028}", "", r#"BSONRegExp("a\u2028", "")"#),
+            ("[a", "", r#"BSONRegExp("[a", "")"#),
+            ("*/ x", "", r#"BSONRegExp("*/ x", "")"#),
+            ("*", "", r#"BSONRegExp("*", "")"#),
+        ];
+        for (pattern, options, want) in unsafe_cases {
+            assert_eq!(
+                one(regex(pattern, options)),
+                want,
+                "{pattern:?} {options:?}"
+            );
+        }
+        assert_eq!(one(regex(r"a\\", "")), r"/a\\/");
         assert_eq!(one(Bson::JavaScriptCode("f()".into())), r#"Code("f()")"#);
         assert_eq!(
             one(Bson::JavaScriptCodeWithScope(JavaScriptCodeWithScope {
@@ -607,14 +671,27 @@ mod tests {
         assert_eq!(one(Bson::Undefined), "undefined");
         assert_eq!(one(Bson::MinKey), "MinKey()");
         assert_eq!(one(Bson::MaxKey), "MaxKey()");
-        // Keys that are not identifiers are quoted.
+        // Keys that are not identifiers are quoted; `__proto__` is a computed key (quoted
+        // or bare, it would set the object's prototype instead of a field).
         let keys = format_document(
-            &doc! {"$x": 1, "": 2, "a-b": 3, "_9": 4, "9a": 5},
+            &doc! {"$x": 1, "": 2, "a-b": 3, "_9": 4, "9a": 5, "__proto__": 6, "x\u{2028}": 7},
             DocFormat::Shell,
         );
         assert_eq!(
             keys,
-            "{\n  $x: 1,\n  \"\": 2,\n  \"a-b\": 3,\n  _9: 4,\n  \"9a\": 5\n}"
+            concat!(
+                "{\n  $x: 1,\n  \"\": 2,\n  \"a-b\": 3,\n  _9: 4,\n  \"9a\": 5,\n",
+                "  [\"__proto__\"]: 6,\n  \"x\\u2028\": 7\n}"
+            )
+        );
+        // Strings and code are JSON strings, line and paragraph separators escaped too.
+        assert_eq!(
+            one(Bson::String("a\u{2028}b\u{2029}\"".into())),
+            r#""a\u2028b\u2029\"""#
+        );
+        assert_eq!(
+            one(Bson::JavaScriptCode("x\u{2028}\")); y(".into())),
+            r#"Code("x\u2028\")); y(")"#
         );
     }
 
