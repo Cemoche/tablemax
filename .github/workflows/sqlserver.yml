@@ -57,6 +57,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
+          # A cache saved by a pull request run serves that pull request only and counts
+          # against the repository's 10 GB: restore everywhere, save on main only.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Start the test stack with SQL Server
         run: bash scripts/test-dbs.sh up
       - name: The seed is in place and the reader login works
