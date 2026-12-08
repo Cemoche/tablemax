@@ -74,7 +74,9 @@ pub fn default_ssl_mode(host: &str, over_ssh: bool) -> SslMode {
 pub fn ssl_modes_for(kind: DriverKind) -> &'static [SslMode] {
     use SslMode::*;
     match kind {
-        DriverKind::Postgres | DriverKind::Sqlite => &[Disable, Prefer, Require, VerifyCa, VerifyFull],
+        DriverKind::Postgres | DriverKind::Sqlite => {
+            &[Disable, Prefer, Require, VerifyCa, VerifyFull]
+        }
         DriverKind::MySql | DriverKind::MariaDb => &[Disable, Prefer, Require, VerifyFull],
         DriverKind::MongoDb => &[Disable, Require, VerifyFull],
     }
@@ -175,15 +177,16 @@ pub(crate) fn native_roots() -> Vec<CertificateDer<'static>> {
         .collect()
 }
 
-fn root_store(ca: Option<&[u8]>) -> AppResult<RootCertStore> {
+fn root_store(ca: Option<&[u8]>, ca_path: Option<&str>) -> AppResult<RootCertStore> {
     let mut roots = RootCertStore::empty();
     match ca {
         Some(pem) => {
+            let path = ca_path.unwrap_or("(unknown)");
             for cert in CertificateDer::pem_slice_iter(pem).flatten() {
                 roots.add(cert).map_err(|e| {
                     AppError::new(
                         ErrorKind::Invalid,
-                        format!("CA file holds an unusable certificate: {e}"),
+                        format!("CA file \"{path}\" holds an unusable certificate: {e}"),
                     )
                 })?;
             }
@@ -288,6 +291,21 @@ impl ServerCertVerifier for VerifyCaOnly {
     }
 }
 
+/// Runs blocking work (file reads, OS root store) off the async runtime.
+pub async fn off_runtime<T: Send + 'static>(
+    f: impl FnOnce() -> AppResult<T> + Send + 'static,
+) -> AppResult<T> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| AppError::new(ErrorKind::Connection, format!("TLS setup failed: {e}")))?
+}
+
+/// `rustls_client_config` for async callers: the file reads happen on a blocking thread.
+pub async fn rustls_client_config_async(ssl: &SslConfig) -> AppResult<Option<Arc<ClientConfig>>> {
+    let ssl = ssl.clone();
+    off_runtime(move || rustls_client_config(&ssl)).await
+}
+
 /// The rustls client configuration for `ssl`, or `None` for `Disable`.
 pub fn rustls_client_config(ssl: &SslConfig) -> AppResult<Option<Arc<ClientConfig>>> {
     if ssl.mode == SslMode::Disable {
@@ -303,7 +321,7 @@ pub fn rustls_client_config(ssl: &SslConfig) -> AppResult<Option<Arc<ClientConfi
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(NoVerify(provider.clone()))),
         SslMode::VerifyCa => {
-            let roots = Arc::new(root_store(files.ca.as_deref())?);
+            let roots = Arc::new(root_store(files.ca.as_deref(), ssl.ca_file.as_deref())?);
             let inner = WebPkiServerVerifier::builder_with_provider(roots, provider.clone())
                 .build()
                 .map_err(|e| {
@@ -313,7 +331,9 @@ pub fn rustls_client_config(ssl: &SslConfig) -> AppResult<Option<Arc<ClientConfi
                 .dangerous()
                 .with_custom_certificate_verifier(Arc::new(VerifyCaOnly(inner)))
         }
-        SslMode::VerifyFull => builder.with_root_certificates(root_store(files.ca.as_deref())?),
+        SslMode::VerifyFull => {
+            builder.with_root_certificates(root_store(files.ca.as_deref(), ssl.ca_file.as_deref())?)
+        }
     };
     let config = match &files.identity {
         Some((cert, key)) => {
@@ -321,10 +341,11 @@ pub fn rustls_client_config(ssl: &SslConfig) -> AppResult<Option<Arc<ClientConfi
             let chain = CertificateDer::pem_slice_iter(cert)
                 .flatten()
                 .collect::<Vec<_>>();
+            let key_path = ssl.key_file.as_deref().unwrap_or("(unknown)");
             let key = PrivateKeyDer::from_pem_slice(key).map_err(|_| {
                 AppError::new(
                     ErrorKind::Invalid,
-                    "client key is not a valid PEM private key",
+                    format!("client key \"{key_path}\" is not a valid PEM private key"),
                 )
             })?;
             builder.with_client_auth_cert(chain, key).map_err(|e| {
@@ -375,6 +396,43 @@ mod tests {
         .unwrap_err();
         assert_eq!(e.kind, ErrorKind::Invalid);
         assert!(e.message.contains("CA file"), "{}", e.message);
+        assert!(e.message.contains("/nope/ca.pem"), "{}", e.message);
+    }
+
+    #[test]
+    fn unusable_ca_certificate_names_the_file() {
+        let dir = std::env::temp_dir().join(format!("tmx-ca-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("bad-ca.pem");
+        // Valid PEM framing, but the DER inside is not a certificate.
+        std::fs::write(
+            &path,
+            "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
+        )
+        .unwrap();
+        let p = path.to_str().unwrap().to_string();
+        let e = rustls_client_config(&SslConfig {
+            mode: SslMode::VerifyFull,
+            ca_file: Some(p.clone()),
+            ..Default::default()
+        })
+        .unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Invalid);
+        assert!(e.message.contains("unusable certificate"), "{}", e.message);
+        assert!(e.message.contains(&p), "{}", e.message);
+        assert!(!e.message.contains("AAAA"), "{}", e.message);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn async_config_reads_files_off_the_runtime() {
+        let e = rustls_client_config_async(&SslConfig {
+            mode: SslMode::VerifyFull,
+            ca_file: Some("/nope/ca.pem".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
         assert!(e.message.contains("/nope/ca.pem"), "{}", e.message);
     }
 

@@ -88,7 +88,7 @@ use super::meta::{
 };
 use super::query::{SqlParam, Statement, is_binary};
 use super::sql::qualified;
-use super::tls::{SslConfig, SslMode, load_files, native_roots};
+use super::tls::{SslConfig, SslMode, load_files, native_roots, off_runtime};
 use super::{
     Canceller, ColumnMeta, ConnectParams, DbObject, Dialect, ObjectKind, ObjectRef, ResultSet,
     RowCount, Session, SessionBase, StatementOutcome,
@@ -448,7 +448,11 @@ async fn open_session_conn(
 
 pub async fn connect_mysql(p: &ConnectParams) -> AppResult<Arc<dyn Session>> {
     let route = p.counted_route();
-    let (mut conn, opts) = open_session_conn(build_opts(p)?, p.ssl.mode, route.as_ref()).await?;
+    let built = {
+        let p = p.clone();
+        off_runtime(move || build_opts(&p)).await?
+    };
+    let (mut conn, opts) = open_session_conn(built, p.ssl.mode, route.as_ref()).await?;
     let version = match query_first_string(&mut conn, "SELECT VERSION()").await {
         Ok(v) => v,
         Err(e) => {
