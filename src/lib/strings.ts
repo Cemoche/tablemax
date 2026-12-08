@@ -565,6 +565,11 @@ export const strings = {
       indexHint: "Show the indexes",
     },
     countAtLeast: (n: number) => `${n.toLocaleString("en-US")}+`,
+    /** The button next to the counter while a count runs long (it holds the connection). */
+    countStop: "Stop counting",
+    countStopHint: "Stop counting the rows",
+    /** The counter after a stopped count: the range, of at least the rows seen so far. */
+    countCancelled: (range: string) => `${range}, count cancelled`,
   },
   filters: {
     /** The bottom bar's button (the count of applied filters). */

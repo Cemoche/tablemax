@@ -553,8 +553,13 @@ function TableDataView({
                       ? strings.grid.rowsSelected(selectedRows, e.model?.rows.length ?? rows)
                       : t.offset === 0 && !t.hasNext && t.rowCount?.t === "exact"
                         ? strings.grid.rowCount(rows)
-                        : strings.grid.footerRange(from, from + rows - 1, formatRowCount(t.rowCount, t.filters.length > 0)),
+                        : t.countState === "cancelled"
+                          ? strings.grid.countCancelled(
+                              strings.grid.footerRange(from, from + rows - 1, formatRowCount(t.rowCount, true)),
+                            )
+                          : strings.grid.footerRange(from, from + rows - 1, formatRowCount(t.rowCount, t.filters.length > 0)),
                 busy: t.loading || e.committing,
+                stopCount: t.countState === "slow" ? t.cancelCount : undefined,
                 filters: {
                   open: filtersOpen,
                   count: t.filters.length,

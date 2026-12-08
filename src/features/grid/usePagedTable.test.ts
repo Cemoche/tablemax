@@ -4,7 +4,7 @@ import * as ipc from "../../lib/ipc";
 import type { ResultSet } from "../../lib/types";
 import { useGridViews } from "../../stores/gridViews";
 import { usePendingChanges } from "../../stores/pendingChanges";
-import { formatRowCount, usePagedTable } from "./usePagedTable";
+import { COUNT_STOP_DELAY_MS, formatRowCount, usePagedTable } from "./usePagedTable";
 
 vi.mock("../../lib/ipc");
 
@@ -57,7 +57,7 @@ test("sort cycles asc, desc, none and resets page", async () => {
     filters: [],
     combine: "and",
   });
-  expect(ipc.tableCount).toHaveBeenCalledWith("w1", obj, [], "and");
+  expect(ipc.tableCount).toHaveBeenCalledWith("w1", obj, [], "and", expect.any(String));
 });
 
 test("paging bounds and page count", async () => {
@@ -126,6 +126,73 @@ test("unmounting before the response resolves updates no state", async () => {
   expect(spy).not.toHaveBeenCalled();
 });
 
+/** A count that runs until `tableCountCancel` stops it (then `cancelled`, like the backend). */
+function countUntilCancelled() {
+  let fail!: (e: unknown) => void;
+  vi.mocked(ipc.tableCount).mockImplementation(() => new Promise((_, r) => (fail = r)));
+  vi.mocked(ipc.tableCountCancel).mockImplementation(async () => fail({ kind: "cancelled", message: "count cancelled" }));
+}
+/** The id the last count was started with. */
+const lastCountId = () => vi.mocked(ipc.tableCount).mock.lastCall?.[4];
+
+test("count_cancel: a count still running after a moment can be stopped; the page then gives an at-least count", async () => {
+  vi.mocked(ipc.tablePage).mockResolvedValue(rs(300));
+  countUntilCancelled();
+  const { result } = renderHook(() => usePagedTable("w1", obj, "t1", 300));
+  expect(result.current.countState).toBe("counting");
+  await waitFor(() => expect(result.current.loading).toBe(false));
+  // A quick count never shows a Stop: only one still running after COUNT_STOP_DELAY_MS.
+  expect(result.current.countState).toBe("counting");
+  await waitFor(() => expect(result.current.countState).toBe("slow"), { timeout: COUNT_STOP_DELAY_MS + 1000 });
+  const id = lastCountId();
+  expect(id).toEqual(expect.any(String));
+  act(() => result.current.cancelCount());
+  expect(ipc.tableCountCancel).toHaveBeenCalledWith("w1", id);
+  await waitFor(() => expect(result.current.countState).toBe("cancelled"));
+  // At least the rows up to the last one shown; a full page still offers the next one.
+  expect(result.current.rowCount).toEqual({ t: "estimate", v: 300 });
+  expect(result.current.hasNext).toBe(true);
+  act(() => result.current.nextPage());
+  await waitFor(() => expect(result.current.rowCount).toEqual({ t: "estimate", v: 600 }));
+  // Reload counts again, with a new id.
+  vi.mocked(ipc.tableCount).mockResolvedValue({ t: "exact", v: 650 });
+  act(() => result.current.reload());
+  await waitFor(() => expect(result.current.countState).toBe("done"));
+  expect(result.current.rowCount).toEqual({ t: "exact", v: 650 });
+  expect(lastCountId()).not.toBe(id);
+});
+
+test("count_cancel: a count left running by a filter change or an unmount is stopped; a finished one is not", async () => {
+  countUntilCancelled();
+  const { result, unmount } = renderHook(() => usePagedTable("w1", obj, "t1", 300));
+  const first = lastCountId();
+  act(() => {
+    result.current.setFilters([{ column: "id", op: "eq", values: ["1"] }]);
+  });
+  expect(ipc.tableCountCancel).toHaveBeenCalledWith("w1", first);
+  const second = lastCountId();
+  expect(second).not.toBe(first);
+  // The stale count's Cancelled does not reach the new one.
+  expect(result.current.countState).toBe("counting");
+  unmount();
+  expect(ipc.tableCountCancel).toHaveBeenLastCalledWith("w1", second);
+  expect(ipc.tableCountCancel).toHaveBeenCalledTimes(2);
+
+  vi.mocked(ipc.tableCountCancel).mockClear();
+  vi.mocked(ipc.tableCount).mockResolvedValue({ t: "exact", v: 3 });
+  const done = renderHook(() => usePagedTable("w1", obj, "t2", 300));
+  await waitFor(() => expect(done.result.current.countState).toBe("done"));
+  done.unmount();
+  expect(ipc.tableCountCancel).not.toHaveBeenCalled();
+});
+
+test("count_cancel: a count that fails is not shown as cancelled", async () => {
+  vi.mocked(ipc.tableCount).mockRejectedValue({ kind: "query", message: "boom" });
+  const { result } = renderHook(() => usePagedTable("w1", obj, "t1", 300));
+  await waitFor(() => expect(result.current.countState).toBe("failed"));
+  expect(result.current.rowCount).toBeNull();
+});
+
 test("pending changes block paging and sorting", async () => {
   const { result } = renderHook(() => usePagedTable("w1", obj, "t1", 300));
   await waitFor(() => expect(result.current.pageCount).toBe(3));
@@ -167,7 +234,7 @@ test("changed filters restart at page 0 and go to tablePage and tableCount", asy
     filters,
     combine: "and",
   });
-  expect(ipc.tableCount).toHaveBeenLastCalledWith("w1", obj, filters, "and");
+  expect(ipc.tableCount).toHaveBeenLastCalledWith("w1", obj, filters, "and", expect.any(String));
   expect(useGridViews.getState().getView("t1").filters).toEqual(filters);
 });
 
@@ -255,7 +322,7 @@ test("apply_all_and_or: filters joined by OR go to tablePage and tableCount, kep
   await waitFor(() =>
     expect(ipc.tablePage).toHaveBeenLastCalledWith("w1", expect.objectContaining({ filters, combine: "or" })),
   );
-  expect(ipc.tableCount).toHaveBeenLastCalledWith("w1", obj, filters, "or");
+  expect(ipc.tableCount).toHaveBeenLastCalledWith("w1", obj, filters, "or", expect.any(String));
   expect(useGridViews.getState().getView("t1").combine).toBe("or");
   // The same filters joined by AND again are another request (and another count).
   vi.mocked(ipc.tableCount).mockClear();
@@ -263,7 +330,7 @@ test("apply_all_and_or: filters joined by OR go to tablePage and tableCount, kep
     result.current.setFilters(filters);
   });
   expect(result.current.combine).toBe("and");
-  await waitFor(() => expect(ipc.tableCount).toHaveBeenLastCalledWith("w1", obj, filters, "and"));
+  await waitFor(() => expect(ipc.tableCount).toHaveBeenLastCalledWith("w1", obj, filters, "and", expect.any(String)));
 });
 
 test("page_popover_offset_limit: goTo sets the offset and the limit; paging steps from there", async () => {

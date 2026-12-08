@@ -1450,6 +1450,76 @@ async fn count_follows_the_exact_count_threshold() {
     }
 }
 
+/// A count stopped by its id (`table_count_cancel`) fails with `Cancelled` and leaves the
+/// browse connection usable: pages and counts go on, and on MySQL / MariaDB no bound value
+/// is left in the session.
+#[tokio::test]
+async fn a_running_count_is_cancelled_by_its_id() {
+    for fx in all_fixtures().await {
+        let t = fx.q("cnt");
+        fx.run(&format!("CREATE TABLE {t} (id int PRIMARY KEY)"))
+            .await;
+        fx.run(&format!("INSERT INTO {t} VALUES (1), (2), (3)"))
+            .await;
+        let k = fx.kind;
+        let obj = fx.obj("cnt");
+        let slow = fx.pick(
+            "pg_sleep(30) IS NOT NULL",
+            "SLEEP(30) = 0",
+            "(WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c \
+             WHERE x < 1000000000) SELECT count(*) FROM c) > 0",
+        );
+        // A bound value too: on MySQL it travels through session variables.
+        let id_pos = Filter {
+            column: Some("id".into()),
+            op: FilterOp::Gt,
+            values: vec!["0".into()],
+        };
+        let filters = vec![
+            id_pos.clone(),
+            Filter {
+                column: None,
+                op: FilterOp::Raw,
+                values: vec![slow.into()],
+            },
+        ];
+        let count = {
+            let (mgr, ws, obj) = (fx.mgr.clone(), fx.ws.clone(), obj.clone());
+            tokio::spawn(async move {
+                mgr.table_count_with_id(&ws, &obj, &filters, FilterCombine::And, 1000, Some("slow"))
+                    .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let started = std::time::Instant::now();
+        tokio::time::timeout(WAIT, fx.mgr.table_count_cancel(&fx.ws, "slow"))
+            .await
+            .expect("cancel timed out")
+            .unwrap_or_else(|e| panic!("{k:?}: {e:?}"));
+        let res = tokio::time::timeout(WAIT, count).await.unwrap().unwrap();
+        assert_eq!(res.unwrap_err().kind, ErrorKind::Cancelled, "{k:?}");
+        assert!(started.elapsed() < Duration::from_secs(8), "{k:?}");
+        // A cancel re-sent just before the count failed may still be on its way.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(fx.page("cnt").await.rows.len(), 3, "{k:?}");
+        let n = fx
+            .mgr
+            .table_count_with_id(&fx.ws, &obj, &[id_pos], FilterCombine::And, 1000, Some("next"))
+            .await;
+        assert_eq!(n.unwrap(), RowCount::Exact(3), "{k:?}");
+        if fx.d() == Dialect::MySql {
+            let browse = fx.mgr.browse(&fx.ws).await.unwrap();
+            let left = browse
+                .execute("SELECT @__tablemax_sql, @__tablemax_p1")
+                .await
+                .unwrap()
+                .result
+                .unwrap();
+            assert_eq!(left.rows[0], [CellValue::Null, CellValue::Null], "{k:?}");
+        }
+    }
+}
+
 /// `CREATE TABLE <name> (k <ty> PRIMARY KEY, v varchar(10))` with one row per literal
 /// (`v` = `r<i>`); updates then deletes the row `r<target>` by the key loaded from the
 /// page, checking no neighbour is touched.

@@ -123,6 +123,31 @@ test("footer shows range with ≈ for estimates and pages forward", async () => 
   expect(screen.getByRole("button", { name: "Previous page" })).not.toHaveAttribute("aria-disabled");
 });
 
+test("count_cancel: a slow count is stopped from the footer; the grid stays usable and shows an at-least count", async () => {
+  vi.mocked(ipc.tablePage).mockResolvedValue(page(300));
+  let fail!: (e: unknown) => void;
+  vi.mocked(ipc.tableCount).mockImplementation(() => new Promise((_, r) => (fail = r)));
+  vi.mocked(ipc.tableCountCancel).mockImplementation(async () => fail({ kind: "cancelled", message: "count cancelled" }));
+  render(<TableDataTab workspaceId="w1" tabId="t1" object={obj} dialect="postgres" />);
+  await waitFor(() => expect(screen.getByTestId("footer-range")).toHaveTextContent("1–300 of … rows"));
+  const stop = await screen.findByRole("button", { name: strings.grid.countStop }, { timeout: 2000 });
+  await userEvent.click(stop);
+  expect(ipc.tableCountCancel).toHaveBeenCalledWith("w1", vi.mocked(ipc.tableCount).mock.lastCall?.[4]);
+  await waitFor(() =>
+    expect(screen.getByTestId("footer-range")).toHaveTextContent(
+      strings.grid.countCancelled(strings.grid.footerRange(1, 300, strings.grid.countAtLeast(300))),
+    ),
+  );
+  expect(screen.queryByRole("button", { name: strings.grid.countStop })).toBeNull();
+  // Paging goes on.
+  await userEvent.click(screen.getByRole("button", { name: "Next page" }));
+  await waitFor(() =>
+    expect(screen.getByTestId("footer-range")).toHaveTextContent(
+      strings.grid.countCancelled(strings.grid.footerRange(301, 600, strings.grid.countAtLeast(600))),
+    ),
+  );
+});
+
 test("centre_text: the selected rows' count, else the row count (the range while the table spans pages)", async () => {
   vi.mocked(ipc.tablePage).mockResolvedValue(lines(415));
   vi.mocked(ipc.tableCount).mockResolvedValue({ t: "exact", v: 415 });
@@ -571,7 +596,7 @@ test("the filter bar reloads page 0 filtered and a capped count shows 500,000+",
   await waitFor(() =>
     expect(ipc.tablePage).toHaveBeenLastCalledWith("w1", expect.objectContaining({ offset: 0, filters })),
   );
-  expect(ipc.tableCount).toHaveBeenLastCalledWith("w1", obj, filters, "and");
+  expect(ipc.tableCount).toHaveBeenLastCalledWith("w1", obj, filters, "and", expect.any(String));
   await waitFor(() => expect(screen.getByTestId("footer-range")).toHaveTextContent("1–3 of 500,000+ rows"));
   expect(screen.getByRole("button", { name: strings.filters.button(1) })).toBeInTheDocument();
 });
@@ -623,7 +648,7 @@ test("apply_all_and_or: Apply All with OR reaches the page and the count", async
   await waitFor(() =>
     expect(ipc.tablePage).toHaveBeenLastCalledWith("w1", expect.objectContaining({ filters: two, combine: "or" })),
   );
-  expect(ipc.tableCount).toHaveBeenLastCalledWith("w1", obj, two, "or");
+  expect(ipc.tableCount).toHaveBeenLastCalledWith("w1", obj, two, "or", expect.any(String));
   // A quick filter from the cell menu would widen an OR: it replaces the filters.
   await waitFor(() => expect(grid?.editing?.model.cell(1, 3).editable).toBe(true));
   act(() => grid!.editing!.onContextMenu(1, 3, 5, 5));
@@ -718,7 +743,7 @@ test("Ctrl+click on a foreign key opens the referenced row in the same tab", asy
       combine: "and",
     }),
   );
-  expect(ipc.tableCount).toHaveBeenLastCalledWith("w1", ordersRef, filters, "and");
+  expect(ipc.tableCount).toHaveBeenLastCalledWith("w1", ordersRef, filters, "and", expect.any(String));
   expect(ipc.tableInfo).toHaveBeenLastCalledWith("w1", ordersRef, false);
   expect(theTab()).toMatchObject({ id: "t1", object: ordersRef, title: "orders" });
   expect(screen.getByRole("navigation", { name: strings.grid.trail.label })).toHaveTextContent(

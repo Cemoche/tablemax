@@ -101,14 +101,23 @@ export const tablePage = (workspaceId: string, request: PageRequest) =>
 
 /**
  * Above the exact count threshold (a setting) the count is an estimate; with filters it
- * is capped (estimate = the threshold beyond).
+ * is capped (estimate = the threshold beyond). With a `countId` (unique in the app),
+ * `tableCountCancel` can stop it: it then rejects with `cancelled`.
  */
 export const tableCount = (
   workspaceId: string,
   object: ObjectRef,
   filters: Filter[] = [],
   combine: FilterCombine = "and",
-) => invoke<RowCount>("table_count", { workspaceId, object, filters, combine });
+  countId?: string,
+) => invoke<RowCount>("table_count", { workspaceId, object, filters, combine, countId });
+
+/**
+ * Stops the count started with `countId` (no-op once it ended): its statement is
+ * interrupted on the browse connection, which stays usable.
+ */
+export const tableCountCancel = (workspaceId: string, countId: string) =>
+  invoke<void>("table_count_cancel", { workspaceId, countId });
 
 /**
  * The WHERE clause the grid's page uses for these filters (`WHERE …`, or "" without
