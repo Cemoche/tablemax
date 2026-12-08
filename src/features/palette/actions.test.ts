@@ -7,7 +7,7 @@ import { useChrome } from "../../stores/chrome";
 import { useGridViews } from "../../stores/gridViews";
 import { usePendingChanges } from "../../stores/pendingChanges";
 import type { Workspace } from "../../stores/workspaces";
-import { documentCapabilities, useWorkspaces } from "../../stores/workspaces";
+import { documentCapabilities, keyValueCapabilities, sqlCapabilities, useWorkspaces } from "../../stores/workspaces";
 import { registerEditorCommands } from "../editor/editorCommands";
 import { ACTIONS, type ActionCtx, visibleActions } from "./actions";
 
@@ -49,6 +49,7 @@ const titles = (c: ActionCtx) => visibleActions(c).map((a) => a.title);
 beforeEach(() => {
   vi.resetAllMocks();
   useWorkspaces.setState({ workspaces: [], activeWorkspaceId: null, sidebarVisible: true });
+  useChrome.setState({ processListHost: null });
 });
 
 test("an action whose when() is false is hidden", () => {
@@ -148,6 +149,7 @@ test("the palette actions with a shortcut are the keymap registry's actions of t
     "grid.discard",
     "grid.preview",
     "tab.reload",
+    "processes.open",
     // #267: Split Pane Right and Close Split Pane are the two sides of the one toggle
     // (never listed together), Focus Other Pane is Next pane.
     "pane.split",
@@ -306,6 +308,50 @@ test("Discard, Preview and Reload tab are table tab entries of a connected works
   expect(ids(ctx(tableWs()))).toEqual(expect.arrayContaining(["grid.discard", "grid.preview", "tab.reload"]));
 });
 
+// ---- Process list entry point (process list plan, Task 5) ----
+
+/** A connection that lists its server's processes, and the same one without it. */
+const WITH_PROCESSES: Capabilities = { ...sqlCapabilities("postgres"), processes: true };
+const WITHOUT_PROCESSES: Capabilities = { ...sqlCapabilities("postgres"), processes: false };
+
+test("palette_shows_process_list_only_with_the_capability", () => {
+  const t = strings.palette.action;
+  const ids = (c: ActionCtx) => visibleActions(c).map((a) => a.id);
+  // The workspace's view is on screen and offers its Process List (WorkspaceView sets it).
+  useChrome.setState({ processListHost: "w1", processListRequest: 0 });
+  const on = ctx(ws({ capabilities: WITH_PROCESSES }));
+  expect(titles(on)).toContain(t.processList);
+  const action = visibleActions(on).find((a) => a.title === t.processList);
+  // The keymap action's id: the palette shows its shortcut.
+  expect(action?.id).toBe("processes.open");
+  expect(isKeymapActionId("processes.open")).toBe(true);
+  // It asks the workspace view for its dialog.
+  action?.run(on);
+  expect(useChrome.getState().processListRequest).toBe(1);
+
+  // Without the capability the action is not listed.
+  expect(ids(ctx(ws({ capabilities: WITHOUT_PROCESSES })))).not.toContain("processes.open");
+  expect(ids(ctx(ws({ dialect: "sqlite", capabilities: sqlCapabilities("sqlite") })))).not.toContain("processes.open");
+  expect(ids(ctx(ws({ dialect: null, capabilities: documentCapabilities })))).not.toContain("processes.open");
+  // Nor without a workspace (the connections screen).
+  expect(ids(ctx(null))).not.toContain("processes.open");
+});
+
+test("palette_hides_process_list_while_not_connected, and while the workspace's view is not on screen", () => {
+  const ids = (c: ActionCtx) => visibleActions(c).map((a) => a.id);
+  useChrome.setState({ processListHost: "w1" });
+  expect(ids(ctx(ws({ capabilities: WITH_PROCESSES })))).toContain("processes.open");
+  for (const status of ["disconnected", "connecting"] as const) {
+    expect(ids(ctx(ws({ capabilities: WITH_PROCESSES, status }))), status).not.toContain("processes.open");
+  }
+  // The connection list is shown over the active workspace: no view would answer the request.
+  useChrome.setState({ processListHost: null });
+  expect(ids(ctx(ws({ capabilities: WITH_PROCESSES })))).not.toContain("processes.open");
+  // Another workspace's view is the one on screen.
+  useChrome.setState({ processListHost: "w2" });
+  expect(ids(ctx(ws({ capabilities: WITH_PROCESSES })))).not.toContain("processes.open");
+});
+
 // ---- Split view (#267): the palette's pane entries. ----
 
 const P = strings.palette.action;
@@ -434,4 +480,37 @@ test("palette_split_actions_need_a_workspace: none without one; a disconnected o
   expect(paneTitles(ctx(ws({ dialect: null, capabilities: NO_SQL })))).toEqual([P.splitRight, P.splitDown]);
   // No tab at all: nothing to move, the rest stays.
   expect(paneTitles(ctx(ws({ tabs: [], activeTabId: null, mru: [] })))).toEqual([P.splitRight, P.splitDown]);
+});
+
+// ---- Metrics boards étape 1, Task 8 ----
+
+test("metrics_board_action_needs_the_capability", () => {
+  const title = strings.palette.action.metricsBoard;
+  const boards: Capabilities = { ...sqlCapabilities("postgres"), boards: true };
+  // Off on every driver until the feature ships: the palette does not offer it.
+  expect(titles(ctx(ws()))).not.toContain(title);
+  for (const dialect of ["postgres", "mySql", "sqlite", "sqlServer"] as const) {
+    expect(titles(ctx(ws({ dialect, capabilities: sqlCapabilities(dialect) }))), dialect).not.toContain(title);
+  }
+  expect(titles(ctx(ws({ capabilities: boards })))).toContain(title);
+  // Never on documents or keys, whatever the connection reports; never while disconnected.
+  expect(titles(ctx(ws({ dialect: null, kind: "mongoDb", capabilities: { ...documentCapabilities, boards: true } })))).not.toContain(title);
+  expect(titles(ctx(ws({ dialect: null, kind: "redis", capabilities: { ...keyValueCapabilities, boards: true } })))).not.toContain(title);
+  expect(titles(ctx(ws({ dialect: null, kind: "mongoDb" })))).not.toContain(title);
+  expect(titles(ctx(ws({ capabilities: boards, status: "disconnected" })))).not.toContain(title);
+  expect(titles(ctx(null))).not.toContain(title);
+  // No shortcut (spec M16): not an action of the keymap registry.
+  expect(isKeymapActionId("boards.open")).toBe(false);
+});
+
+test("Metrics Board opens the workspace's board tab, once", () => {
+  const w = ws({ capabilities: { ...sqlCapabilities("postgres"), boards: true } });
+  useWorkspaces.setState({ workspaces: [w], activeWorkspaceId: w.id });
+  const action = ACTIONS.find((a) => a.id === "boards.open");
+  const current = () => useWorkspaces.getState().workspaces[0];
+  action?.run(ctx(current()));
+  action?.run(ctx(current()));
+  const board = current().tabs.filter((t) => t.kind === "board");
+  expect(board).toHaveLength(1);
+  expect(current().activeTabId).toBe(board[0].id);
 });
