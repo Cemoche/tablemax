@@ -858,8 +858,8 @@ test("results_tabs_data_message: Data for rows, Message for statements without r
   expect(screen.getByTestId("grid")).toHaveAttribute("data-rows", "2");
   await userEvent.click(tab(strings.query.resultTab(2)));
   expect(screen.getByTestId("grid")).toHaveAttribute("data-rows", "5");
-  // The grid is the panel of the selected Result N tab.
-  const setPanel = screen.getByTestId("grid").parentElement as HTMLElement;
+  // The grid is the panel of the selected Result N tab (with its copy notice and menu).
+  const setPanel = screen.getByTestId("grid").closest('[role="tabpanel"]') as HTMLElement;
   expect(setPanel).toHaveAttribute("role", "tabpanel");
   expect(setPanel).toHaveAccessibleName(strings.query.resultTab(2));
   expect(tab(strings.query.resultTab(2))).toHaveAttribute("aria-controls", setPanel.id);

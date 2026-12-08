@@ -442,6 +442,10 @@ export const strings = {
     editorLoading: "loading…",
     editorLoadFailed: (message: string) => `Could not load the full value: ${message}`,
     menuLabel: "Row actions",
+    /** The cell menu of a query result (read-only). */
+    resultMenuLabel: "Result actions",
+    /** The table a query result's SQL INSERT copy names: the result has none, the user replaces it. */
+    resultInsertTable: "table_name",
     menu: {
       quickLook: "Quick Look",
       /** Heading of the NULL / EMPTY / DEFAULT entries (their text is the placeholder). */

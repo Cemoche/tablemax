@@ -15,6 +15,7 @@ import { StructureTab } from "../structure/StructureTab";
 import { type LiveEnvSource, useLiveEnv } from "../workspace/useLiveEnv";
 import { Breadcrumb } from "./Breadcrumb";
 import { cellContent } from "./cellContent";
+import { CopyNotice } from "./CopyNotice";
 import { reconcileLayout } from "./columnLayout";
 import { DataGrid, type GridEditing } from "./DataGrid";
 import { isTruncated } from "./editing";
@@ -455,22 +456,7 @@ function TableDataView({
               {!e.outcomeUnknown && <p className="text-muted">{strings.grid.nothingWritten}</p>}
             </div>
           )}
-          {copy.notice && (
-            <div
-              role={copy.notice.error ? "alert" : "status"}
-              className={`flex items-center gap-2 border-b border-border px-3 py-1 text-sm ${copy.notice.error ? "text-danger-text" : "text-muted"}`}
-            >
-              <span className="min-w-0 flex-1 break-words">{copy.notice.text}</span>
-              <button
-                type="button"
-                aria-label={strings.grid.dismiss}
-                onClick={copy.dismiss}
-                className="shrink-0 rounded-sm px-1.5 text-fg hover:bg-surface-2 outline-none focus-visible:focus-ring"
-              >
-                {strings.grid.dismissText}
-              </button>
-            </div>
-          )}
+          {copy.notice && <CopyNotice notice={copy.notice} onDismiss={copy.dismiss} />}
           {e.blocked && e.count > 0 && (
             <div role="status" className="border-b border-border px-3 py-1 text-sm text-warning">
               {strings.grid.commitOrDiscardFirst}
