@@ -59,8 +59,8 @@ const MONGO_MODES: SslMode[] = ["disable", "require", "verifyFull"];
 
 /**
  * Modes offered for a driver: MySQL/MariaDB do not support verifyCa yet (mysql_async);
- * SQL Server has no verifyCa either (TDS checks the host name or nothing); MongoDB only
- * disable, require and verifyFull (mirror of `tls::ssl_modes_for`).
+ * SQL Server has no verifyCa either (its driver checks the whole certificate or nothing);
+ * MongoDB only disable, require and verifyFull (mirror of `tls::ssl_modes_for`).
  */
 export function sslModesFor(kind: DriverKind): SslMode[] {
   switch (kind) {

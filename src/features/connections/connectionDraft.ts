@@ -27,7 +27,7 @@ const DEFAULT_PORT: Record<DriverKind, number> = {
   mongoDb: 27017,
 };
 
-/** Drivers that take a CA file only: a client certificate and key are dropped on the way in. */
+/** Does the driver take a client certificate and key? MongoDB and SQL Server take a CA file only. */
 const takesClientCert = (kind: DriverKind): boolean => {
   switch (kind) {
     case "postgres":

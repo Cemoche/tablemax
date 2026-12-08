@@ -151,9 +151,8 @@ export function toJson(columns: string[], rows: CellValue[][]): string {
 }
 
 /**
- * SQL literal of a complete cell. Booleans: TRUE/FALSE, but 1/0 on SQLite (portable to old
- * versions) and on SQL Server (`bit`; T-SQL has no boolean literal). Strings: see quoteString
- * (MySQL NO_BACKSLASH_ESCAPES caveat applies to the script).
+ * A boolean literal: TRUE/FALSE, but 1/0 on SQLite (portable to old versions) and on SQL
+ * Server (`bit`; T-SQL has no boolean literal).
  */
 function boolLiteral(d: Dialect, v: boolean): string {
   switch (d) {
@@ -166,6 +165,10 @@ function boolLiteral(d: Dialect, v: boolean): string {
   }
 }
 
+/**
+ * SQL literal of a complete cell. Booleans: see boolLiteral. Strings: see quoteString (MySQL
+ * NO_BACKSLASH_ESCAPES caveat applies to the script).
+ */
 function sqlLiteral(d: Dialect, c: CellValue): string {
   switch (c.t) {
     case "null":
