@@ -16,6 +16,18 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   host key checks (`known_hosts.rs`).
 - `import/` — connection import from other tools' exports (`tableplus.rs`, `rncryptor.rs`);
   parsed secrets stay in memory in the backend only.
+- `transfer/` — file export and import (plan `2026-12-08-tablemax-import-export-01.md`):
+  `mod.rs` (`TransferEvent`, `TransferStart`, `EventSink`), `jobs.rs` (`Transfers`: jobs per
+  workspace, at most `MAX_JOBS_PER_WORKSPACE`, cancel re-sent like `changes_cancel`,
+  `shutdown` at app exit, picked files behind an opaque id for `PICK_TTL`; `Throttle` for
+  progress; `PartPaths`: a job's part files, removed at exit), `file.rs` (`FileSink`:
+  hidden owner-only `.tablemax-part` file next to the chosen one, blocking writer thread,
+  moved only at `commit`: renamed over a file the dialog confirmed replacing, hard-linked
+  otherwise so a file created meanwhile is kept), `dialog.rs` (native save / open dialogs
+  from Rust, safe suggested names), `formats.rs` (CSV / JSON / INSERT writers), `csv_in.rs`
+  (CSV reading). No command takes a path: files are chosen in dialogs opened by Rust, and
+  requests use `deny_unknown_fields`. A table export or import runs on its own connection
+  (`SessionManager::open_job_session`); closing a workspace cancels its jobs first.
 - `manager.rs` — `SessionManager`: open workspaces, dedicated SQL sessions, batches,
   cancellation, secret resolution.
 - `store.rs` — `ConnectionStore`: local SQLite `app.db` (connections without secrets).
@@ -105,4 +117,5 @@ A new command = function in `commands.rs` + entry in `tauri::generate_handler!` 
 - `pnpm lint` runs clippy on all targets (tests included) with `-D warnings`, as CI does: fix
   warnings instead of silencing them.
 - Tauri permissions (`capabilities/default.json`) stay at `core:default`: file pickers are
-  opened from Rust (`commands::file_pick`), so the webview gets no dialog permission.
+  opened from Rust (`commands::file_pick`, `transfer::dialog`), so the webview gets no
+  dialog permission (`transfer::tests::capabilities_stay_core_default` checks it).
