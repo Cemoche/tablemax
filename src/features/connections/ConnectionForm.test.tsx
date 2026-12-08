@@ -1374,6 +1374,30 @@ describe("MongoDB (experimental, #70)", () => {
     expect(uri().selectionStart).toBe(at + 1);
   });
 
+  test("a password pasted with the URI reaches the Password field, not the markup (#372)", async () => {
+    const user = userEvent.setup();
+    mongoForm();
+    await user.clear(uri());
+    await user.paste("mongodb://alice:paste-s3cret@db.example.com/shop");
+    const password = field("Password");
+    expect(password.value).toBe("paste-s3cret");
+    expect(password.hasAttribute("value")).toBe(false);
+    expect(document.body.innerHTML).not.toContain("paste-s3cret");
+  });
+
+  test("a password typed into the URI's user:@ slot, a character at a time, stays out of the markup (#372)", async () => {
+    const user = userEvent.setup();
+    mongoForm();
+    typeUri("mongodb://alice@db.example.com/shop");
+    const at = "mongodb://alice".length;
+    await user.type(uri(), ":", { initialSelectionStart: at, initialSelectionEnd: at });
+    await user.keyboard("slot-s3cret");
+    const password = field("Password");
+    expect(password.value).toBe("slot-s3cret");
+    expect(password.hasAttribute("value")).toBe(false);
+    expect(document.body.innerHTML).not.toContain("slot-s3cret");
+  });
+
   test("off fields look off; the auth database defaults come from the strings", () => {
     mongoForm();
     fireEvent.click(field(strings.mongo.srv));
