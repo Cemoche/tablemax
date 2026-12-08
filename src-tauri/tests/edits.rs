@@ -261,6 +261,7 @@ impl Fx {
             Dialect::Postgres => pg,
             Dialect::MySql => my,
             Dialect::Sqlite => lite,
+            Dialect::SqlServer => unreachable!("no SQL Server edits fixture"),
         }
     }
 
@@ -411,6 +412,7 @@ async fn edits_round_trip_types() {
             Dialect::Postgres => ("u", "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"),
             Dialect::MySql => ("e", "large"),
             Dialect::Sqlite => ("x", "plain"),
+            Dialect::SqlServer => unreachable!("no SQL Server edits fixture"),
         };
         let rs = fx.page("typed").await;
         fx.apply_ok(
@@ -802,6 +804,7 @@ async fn editing_long_text_keeps_full_value() {
             Dialect::Postgres => "repeat('a', 17 * 1024 * 1024)",
             Dialect::Sqlite => "replace(hex(zeroblob(17 * 1024 * 1024 / 2)), '0', 'a')",
             Dialect::MySql => continue,
+            Dialect::SqlServer => unreachable!("no SQL Server edits fixture"),
         };
         fx.run(&format!("INSERT INTO {t} VALUES (2, {huge}, 0)"))
             .await;
@@ -902,6 +905,7 @@ fn endless(fx: &Fx, table: &str) -> Statement {
              (SELECT 1 UNION ALL SELECT x + 1 FROM c) SELECT count(*) FROM c)",
             fx.q(table)
         ),
+        Dialect::SqlServer => unreachable!("no SQL Server edits fixture"),
     };
     Statement {
         sql,

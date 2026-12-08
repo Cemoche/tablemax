@@ -43,6 +43,7 @@ pub enum Dialect {
     Postgres,
     MySql,
     Sqlite,
+    SqlServer,
 }
 
 impl DriverKind {

@@ -5,13 +5,16 @@
 //! PostgreSQL binds each value as text and casts it to the column's type without its
 //! modifier (`CAST($n::text AS numeric)` for `numeric(12,2)`: a typmod cast would round or
 //! truncate the value before comparing), so the server parses it like a literal. MySQL and
-//! SQLite bind the text as is (`?`) and convert it with their own comparison rules.
+//! SQLite bind the text as is (`?`) and convert it with their own comparison rules; SQL
+//! Server too (`@P1`, `@P2`… in textual order), the text bound as `nvarchar` and bytes as
+//! `varbinary`.
 //!
 //! Filters are joined by AND (default) or OR ([`FilterCombine`]); with OR each filter is
 //! written between its own parentheses, so no condition can bind to its neighbour.
 //!
 //! LIKE patterns escape with `!` (`ESCAPE '!'`): a backslash literal would depend on
-//! MySQL's NO_BACKSLASH_ESCAPES and PostgreSQL's standard_conforming_strings.
+//! MySQL's NO_BACKSLASH_ESCAPES and PostgreSQL's standard_conforming_strings. SQL Server
+//! also escapes `[`, which opens a character class in its patterns.
 
 use serde::{Deserialize, Serialize};
 
@@ -28,7 +31,8 @@ pub enum SqlParam {
     Bytes(Vec<u8>),
 }
 
-/// SQL with its bound parameters (`$n` on PostgreSQL, `?` elsewhere, in order).
+/// SQL with its bound parameters (`$n` on PostgreSQL, `@Pn` on SQL Server, `?` elsewhere,
+/// in order).
 #[derive(Clone, PartialEq)]
 pub struct Statement {
     pub sql: String,
@@ -91,7 +95,9 @@ pub enum FilterCombine {
 
 /// `SELECT * FROM t [WHERE …] [ORDER BY …] LIMIT n OFFSET m`. The order is the explicit
 /// sort, then the default order (row key, else SQLite's rowid) as a tiebreaker so OFFSET
-/// paging stays stable; without a key or rowid, the sort alone (or no ORDER BY).
+/// paging stays stable; without a key or rowid, the sort alone (or no ORDER BY). SQL
+/// Server: `ORDER BY … OFFSET m ROWS FETCH NEXT n ROWS ONLY`, which needs an ORDER BY
+/// (`ORDER BY (SELECT NULL)` without a sort or a key).
 pub fn build_page(d: Dialect, info: &TableInfo, req: &PageRequest) -> AppResult<Statement> {
     let mut b = Builder::new(d);
     b.sql = format!("SELECT * FROM {}", qualified(d, &info.object));
@@ -112,12 +118,22 @@ pub fn build_page(d: Dialect, info: &TableInfo, req: &PageRequest) -> AppResult<
             .filter(|(name, _)| Some(name.as_str()) != sorted)
             .map(|(_, sql)| sql),
     );
+    if order.is_empty() && d == Dialect::SqlServer {
+        order.push("(SELECT NULL)".into());
+    }
     if !order.is_empty() {
         b.sql.push_str(" ORDER BY ");
         b.sql.push_str(&order.join(", "));
     }
-    b.sql
-        .push_str(&format!(" LIMIT {} OFFSET {}", req.limit, req.offset));
+    b.sql.push_str(&match d {
+        Dialect::SqlServer => format!(
+            " OFFSET {} ROWS FETCH NEXT {} ROWS ONLY",
+            req.offset, req.limit
+        ),
+        Dialect::Postgres | Dialect::MySql | Dialect::Sqlite => {
+            format!(" LIMIT {} OFFSET {}", req.limit, req.offset)
+        }
+    });
     Ok(b.finish())
 }
 
@@ -172,7 +188,8 @@ pub fn where_preview(
 /// assumes its default sql_mode (under `NO_BACKSLASH_ESCAPES` a backslash is a plain
 /// character and the copied text would hold two); on PostgreSQL an `E''` literal when the
 /// text has a backslash (so the reading does not depend on standard_conforming_strings);
-/// bytes as `X'…'` (PostgreSQL: the `\x…` bytea text).
+/// on SQL Server `N'…'` (a backslash is a plain character); bytes as `X'…'` (PostgreSQL:
+/// the `\x…` bytea text, SQL Server: `0x…`).
 pub(super) fn display_literal(d: Dialect, p: &SqlParam) -> String {
     match p {
         SqlParam::Text(s) => {
@@ -184,6 +201,7 @@ pub(super) fn display_literal(d: Dialect, p: &SqlParam) -> String {
                     format!("E'{}'", quoted.replace('\\', "\\\\"))
                 }
                 Dialect::Postgres => format!("'{quoted}'"),
+                Dialect::SqlServer => format!("N'{quoted}'"),
             }
         }
         SqlParam::Bytes(b) => {
@@ -191,13 +209,15 @@ pub(super) fn display_literal(d: Dialect, p: &SqlParam) -> String {
             match d {
                 Dialect::Postgres => format!("E'\\\\x{hex}'"),
                 Dialect::MySql | Dialect::Sqlite => format!("X'{hex}'"),
+                Dialect::SqlServer => format!("0x{hex}"),
             }
         }
     }
 }
 
 /// `SELECT COUNT(*) FROM (SELECT 1 FROM t WHERE … LIMIT cap) AS t`: counts at most `cap`
-/// rows (see [`read_count`]), the filters joined like the page's.
+/// rows (see [`read_count`]), the filters joined like the page's. SQL Server:
+/// `SELECT COUNT_BIG(*) FROM (SELECT TOP (cap) 1 AS x FROM t WHERE …) AS t`.
 pub fn build_filtered_count(
     d: Dialect,
     info: &TableInfo,
@@ -206,12 +226,20 @@ pub fn build_filtered_count(
     cap: u64,
 ) -> AppResult<Statement> {
     let mut b = Builder::new(d);
-    b.sql = format!(
-        "SELECT COUNT(*) FROM (SELECT 1 FROM {}",
-        qualified(d, &info.object)
-    );
+    let table = qualified(d, &info.object);
+    b.sql = match d {
+        Dialect::SqlServer => {
+            format!("SELECT COUNT_BIG(*) FROM (SELECT TOP ({cap}) 1 AS x FROM {table}")
+        }
+        Dialect::Postgres | Dialect::MySql | Dialect::Sqlite => {
+            format!("SELECT COUNT(*) FROM (SELECT 1 FROM {table}")
+        }
+    };
     b.push_where(info, filters, combine)?;
-    b.sql.push_str(&format!(" LIMIT {cap}) AS t"));
+    b.sql.push_str(&match d {
+        Dialect::SqlServer => ") AS t".to_string(),
+        Dialect::Postgres | Dialect::MySql | Dialect::Sqlite => format!(" LIMIT {cap}) AS t"),
+    });
     Ok(b.finish())
 }
 
@@ -262,16 +290,16 @@ fn default_order(d: Dialect, info: &TableInfo) -> Vec<(String, String)> {
     Vec::new()
 }
 
-/// Binary column types by name (MySQL/MariaDB, SQLite, plain PostgreSQL `bytea`): what
-/// the drivers use to set `ColumnInfo::binary` (PostgreSQL also resolves domains).
+/// Binary column types by name (MySQL/MariaDB, SQLite, plain PostgreSQL `bytea`, SQL
+/// Server binary, `rowversion` and CLR types): what the drivers use to set
+/// `ColumnInfo::binary` (PostgreSQL also resolves domains).
 pub(super) fn is_binary(d: Dialect, type_name: &str) -> bool {
     let t = type_name.trim().to_ascii_lowercase();
     match d {
         Dialect::Postgres => t == "bytea",
         Dialect::MySql => {
-            let base = t.split(['(', ' ']).next().unwrap_or("");
             matches!(
-                base,
+                base_name(&t),
                 "binary"
                     | "varbinary"
                     | "tinyblob"
@@ -292,7 +320,34 @@ pub(super) fn is_binary(d: Dialect, type_name: &str) -> bool {
         }
         // SQLite: a declared type containing BLOB has BLOB affinity.
         Dialect::Sqlite => t.contains("blob"),
+        Dialect::SqlServer => matches!(
+            base_name(&t),
+            "binary"
+                | "varbinary"
+                | "image"
+                | "timestamp"
+                | "rowversion"
+                | "geography"
+                | "geometry"
+                | "hierarchyid"
+        ),
     }
+}
+
+/// A lowercased type name without its modifier (`varbinary(max)` → `varbinary`).
+fn base_name(lower: &str) -> &str {
+    lower.split(['(', ' ']).next().unwrap_or("")
+}
+
+/// SQL Server date and time types, read as text in the form the grid shows
+/// (`CONVERT(…, 121)`, ISO with fractions) rather than the server's default
+/// `mon dd yyyy hh:miAM`.
+fn sql_server_temporal(base_type: &str) -> bool {
+    let t = base_type.trim().to_ascii_lowercase();
+    matches!(
+        base_name(&t),
+        "date" | "time" | "datetime" | "datetime2" | "smalldatetime" | "datetimeoffset"
+    )
 }
 
 /// Accumulates SQL and its parameters, binding values in textual order (also used by
@@ -323,7 +378,8 @@ impl Builder {
         }
     }
 
-    /// Binds `p` and returns its placeholder (`$n` / `?`), or its literal in display mode.
+    /// Binds `p` and returns its placeholder (`$n` / `@Pn` / `?`), or its literal in display
+    /// mode.
     fn push(&mut self, p: SqlParam) -> String {
         if self.display {
             let lit = display_literal(self.d, &p);
@@ -333,6 +389,7 @@ impl Builder {
         self.params.push(p);
         match self.d {
             Dialect::Postgres => format!("${}", self.params.len()),
+            Dialect::SqlServer => format!("@P{}", self.params.len()),
             Dialect::MySql | Dialect::Sqlite => "?".into(),
         }
     }
@@ -356,7 +413,7 @@ impl Builder {
         let p = self.bind(v);
         match self.d {
             Dialect::Postgres => format!("CAST({p}::text AS {base_type})"),
-            Dialect::MySql | Dialect::Sqlite => p,
+            Dialect::MySql | Dialect::Sqlite | Dialect::SqlServer => p,
         }
     }
 
@@ -365,13 +422,17 @@ impl Builder {
         let p = self.bind(v);
         match self.d {
             Dialect::Postgres => format!("{p}::text"),
-            Dialect::MySql | Dialect::Sqlite => p,
+            Dialect::MySql | Dialect::Sqlite | Dialect::SqlServer => p,
         }
     }
 
-    /// `%value%` with the value's own `!`, `%` and `_` escaped (`ESCAPE '!'`).
+    /// `%value%` with the value's own `!`, `%` and `_` escaped (`ESCAPE '!'`), and `[` on
+    /// SQL Server (a character class there).
     fn contains_pattern(&mut self, v: &str) -> String {
-        let escaped = v.replace('!', "!!").replace('%', "!%").replace('_', "!_");
+        let mut escaped = v.replace('!', "!!").replace('%', "!%").replace('_', "!_");
+        if self.d == Dialect::SqlServer {
+            escaped = escaped.replace('[', "![");
+        }
         if self.display {
             // Read as the one pattern the concatenation gives.
             return self.push(SqlParam::Text(format!("%{escaped}%")));
@@ -380,6 +441,7 @@ impl Builder {
         match self.d {
             Dialect::MySql => format!("CONCAT('%', {p}, '%')"),
             Dialect::Postgres | Dialect::Sqlite => format!("'%' || {p} || '%'"),
+            Dialect::SqlServer => format!("N'%' + {p} + N'%'"),
         }
     }
 
@@ -387,10 +449,15 @@ impl Builder {
         " ESCAPE '!'"
     }
 
-    /// A column as text (any-column search, and LIKE on PostgreSQL where non-text types
-    /// have no LIKE operator).
-    fn as_text(&self, quoted: &str) -> String {
+    /// A column of type `base_type` as text (any-column search, and LIKE on PostgreSQL
+    /// where non-text types have no LIKE operator). Only SQL Server looks at the type:
+    /// dates and times in the grid's form (`CONVERT(nvarchar(max), c, 121)`).
+    fn as_text(&self, quoted: &str, base_type: &str) -> String {
         let ty = match self.d {
+            Dialect::SqlServer if sql_server_temporal(base_type) => {
+                return format!("CONVERT(nvarchar(max), {quoted}, 121)");
+            }
+            Dialect::SqlServer => "nvarchar(max)",
             Dialect::Postgres => "text",
             Dialect::MySql => "CHAR",
             Dialect::Sqlite => "TEXT",
@@ -475,7 +542,7 @@ impl Builder {
                     (Ilike, Dialect::Postgres) => "ILIKE",
                     _ => "LIKE",
                 };
-                let lhs = self.pattern_lhs(&q);
+                let lhs = self.pattern_lhs(&q, ty);
                 format!("{lhs} {op} {}", self.text(&v[0]))
             }
             Contains | NotContains => {
@@ -484,7 +551,7 @@ impl Builder {
                 } else {
                     "LIKE"
                 };
-                let lhs = self.pattern_lhs(&q);
+                let lhs = self.pattern_lhs(&q, ty);
                 let pat = self.contains_pattern(&v[0]);
                 format!("{lhs} {op} {pat}{}", self.escape_clause())
             }
@@ -494,11 +561,13 @@ impl Builder {
         })
     }
 
-    /// LIKE's left-hand side: PostgreSQL has no LIKE on non-text types.
-    fn pattern_lhs(&self, quoted: &str) -> String {
+    /// LIKE's left-hand side: PostgreSQL has no LIKE on non-text types; SQL Server would
+    /// match dates against its default `mon dd yyyy` text, not the one the grid shows.
+    fn pattern_lhs(&self, quoted: &str, base_type: &str) -> String {
         match self.d {
-            Dialect::Postgres => self.as_text(quoted),
-            Dialect::MySql | Dialect::Sqlite => quoted.to_string(),
+            Dialect::Postgres => self.as_text(quoted, base_type),
+            Dialect::SqlServer if sql_server_temporal(base_type) => self.as_text(quoted, base_type),
+            Dialect::MySql | Dialect::Sqlite | Dialect::SqlServer => quoted.to_string(),
         }
     }
 
@@ -519,7 +588,7 @@ impl Builder {
         let mut parts = Vec::new();
         for c in info.columns.iter().filter(|c| !c.binary) {
             let q = quote_ident(self.d, &c.name);
-            let lhs = self.as_text(&q);
+            let lhs = self.as_text(&q, &c.base_type);
             parts.push(match f.op {
                 Eq => format!("{lhs} = {}", self.text(v)),
                 Like => format!("{lhs} LIKE {}", self.text(v)),
@@ -1620,5 +1689,312 @@ mod tests {
             serde_json::json!("and")
         );
         assert!(serde_json::from_value::<FilterCombine>(serde_json::json!("xor")).is_err());
+    }
+
+    /// A SQL Server column: `base_type` = `type_name` without its modifier.
+    fn ms_column(name: &str, type_name: &str) -> ColumnInfo {
+        ColumnInfo {
+            binary: is_binary(Dialect::SqlServer, type_name),
+            ..column(name, type_name)
+        }
+    }
+
+    /// `dbo.order (id int, note nvarchar(50), created datetime2(3), data varbinary(16))`.
+    fn ms_info() -> TableInfo {
+        info_with(
+            "dbo",
+            vec![
+                ms_column("id", "int"),
+                ms_column("note", "nvarchar(50)"),
+                ms_column("created", "datetime2(3)"),
+                ms_column("data", "varbinary(16)"),
+            ],
+        )
+    }
+
+    fn ms_req(filters: Vec<Filter>) -> PageRequest {
+        PageRequest {
+            limit: 300,
+            offset: 600,
+            ..req_with(filters)
+        }
+    }
+
+    #[test]
+    fn sql_server_page_uses_offset_fetch() {
+        let s = build_page(Dialect::SqlServer, &ms_info(), &ms_req(vec![])).unwrap();
+        assert_eq!(
+            s.sql,
+            "SELECT * FROM [dbo].[order] ORDER BY [id] OFFSET 600 ROWS FETCH NEXT 300 ROWS ONLY"
+        );
+        assert!(s.params.is_empty());
+
+        // The sort first, the row key as the tiebreaker.
+        let mut req = ms_req(vec![f("note", FilterOp::Eq, &["x"])]);
+        req.sort = Some(("note".into(), SortDir::Desc));
+        let s = build_page(Dialect::SqlServer, &ms_info(), &req).unwrap();
+        assert_eq!(
+            s.sql,
+            "SELECT * FROM [dbo].[order] WHERE [note] = @P1 ORDER BY [note] DESC, [id] OFFSET 600 ROWS FETCH NEXT 300 ROWS ONLY"
+        );
+        assert_eq!(s.params, texts(&["x"]));
+
+        // OFFSET needs an ORDER BY: without a sort or a key, `(SELECT NULL)`.
+        let mut heap = ms_info();
+        heap.row_key = None;
+        heap.primary_key = vec![];
+        let s = build_page(Dialect::SqlServer, &heap, &ms_req(vec![])).unwrap();
+        assert_eq!(
+            s.sql,
+            "SELECT * FROM [dbo].[order] ORDER BY (SELECT NULL) OFFSET 600 ROWS FETCH NEXT 300 ROWS ONLY"
+        );
+        // A sort alone is the whole order.
+        let mut req = ms_req(vec![]);
+        req.sort = Some(("created".into(), SortDir::Asc));
+        let s = build_page(Dialect::SqlServer, &heap, &req).unwrap();
+        assert!(
+            s.sql
+                .ends_with(" ORDER BY [created] ASC OFFSET 600 ROWS FETCH NEXT 300 ROWS ONLY"),
+            "{}",
+            s.sql
+        );
+    }
+
+    #[test]
+    fn sql_server_filtered_count_uses_top() {
+        let s = build_filtered_count(
+            Dialect::SqlServer,
+            &ms_info(),
+            &[f("id", FilterOp::Gt, &["5"])],
+            FilterCombine::And,
+            500_001,
+        )
+        .unwrap();
+        assert_eq!(
+            s.sql,
+            "SELECT COUNT_BIG(*) FROM (SELECT TOP (500001) 1 AS x FROM [dbo].[order] WHERE [id] > @P1) AS t"
+        );
+        assert_eq!(s.params, texts(&["5"]));
+        let s = build_filtered_count(Dialect::SqlServer, &ms_info(), &[], FilterCombine::Or, 11)
+            .unwrap();
+        assert_eq!(
+            s.sql,
+            "SELECT COUNT_BIG(*) FROM (SELECT TOP (11) 1 AS x FROM [dbo].[order]) AS t"
+        );
+    }
+
+    #[test]
+    fn sql_server_placeholders_are_numbered() {
+        let filters = vec![
+            f("id", FilterOp::Eq, &["1"]),
+            f("id", FilterOp::Neq, &["2"]),
+            f("id", FilterOp::In, &["3", "4", "5"]),
+            f("id", FilterOp::Between, &["6", "7"]),
+            f("note", FilterOp::Like, &["8%"]),
+            f("note", FilterOp::Contains, &["9"]),
+            f("note", FilterOp::IsNull, &[]),
+            f("created", FilterOp::Gte, &["10"]),
+            f("id", FilterOp::NotIn, &["11", "12"]),
+        ];
+        let s = build_page(Dialect::SqlServer, &ms_info(), &ms_req(filters)).unwrap();
+        assert_eq!(
+            s.sql,
+            "SELECT * FROM [dbo].[order] WHERE [id] = @P1 AND [id] <> @P2 \
+             AND [id] IN (@P3, @P4, @P5) AND [id] BETWEEN @P6 AND @P7 AND [note] LIKE @P8 \
+             AND [note] LIKE N'%' + @P9 + N'%' ESCAPE '!' AND [note] IS NULL \
+             AND [created] >= @P10 AND [id] NOT IN (@P11, @P12) \
+             ORDER BY [id] OFFSET 600 ROWS FETCH NEXT 300 ROWS ONLY"
+        );
+        assert_eq!(
+            s.params,
+            texts(&[
+                "1", "2", "3", "4", "5", "6", "7", "8%", "9", "10", "11", "12"
+            ])
+        );
+    }
+
+    #[test]
+    fn sql_server_contains_escapes_brackets() {
+        let s = build_page(
+            Dialect::SqlServer,
+            &ms_info(),
+            &ms_req(vec![f("note", FilterOp::NotContains, &["a[b%_!"])]),
+        )
+        .unwrap();
+        assert!(
+            s.sql
+                .contains("WHERE [note] NOT LIKE N'%' + @P1 + N'%' ESCAPE '!' ORDER"),
+            "{}",
+            s.sql
+        );
+        // `[` opens a character class in T-SQL patterns: escaped like `%` and `_`.
+        assert_eq!(s.params, texts(&["a![b!%!_!!"]));
+        // The other dialects keep their own escaping (no `[`).
+        let s = build_page(
+            Dialect::MySql,
+            &my_info(),
+            &req_with(vec![f("note", FilterOp::Contains, &["a[b"])]),
+        )
+        .unwrap();
+        assert_eq!(s.params, texts(&["a[b"]));
+        // The preview shows the one pattern the concatenation gives.
+        assert_eq!(
+            shown(
+                Dialect::SqlServer,
+                &ms_info(),
+                vec![f("note", FilterOp::Contains, &["a[b"])]
+            ),
+            "WHERE [note] LIKE N'%a![b%' ESCAPE '!'"
+        );
+    }
+
+    #[test]
+    fn sql_server_any_column_casts_and_formats_dates() {
+        let info = info_with(
+            "dbo",
+            vec![
+                ms_column("id", "int"),
+                ms_column("note", "nvarchar(max)"),
+                ms_column("d", "date"),
+                ms_column("t", "time(7)"),
+                ms_column("dt", "datetime"),
+                ms_column("dt2", "datetime2(3)"),
+                ms_column("sdt", "smalldatetime"),
+                ms_column("dto", "datetimeoffset(7)"),
+                ms_column("data", "varbinary(max)"),
+                ms_column("shape", "geography"),
+            ],
+        );
+        let s = build_page(
+            Dialect::SqlServer,
+            &info,
+            &ms_req(vec![any(FilterOp::Contains, "2024")]),
+        )
+        .unwrap();
+        let date = |c: &str, n: usize| {
+            format!("CONVERT(nvarchar(max), [{c}], 121) LIKE N'%' + @P{n} + N'%' ESCAPE '!'")
+        };
+        let want = [
+            "CAST([id] AS nvarchar(max)) LIKE N'%' + @P1 + N'%' ESCAPE '!'".to_string(),
+            "CAST([note] AS nvarchar(max)) LIKE N'%' + @P2 + N'%' ESCAPE '!'".to_string(),
+            date("d", 3),
+            date("t", 4),
+            date("dt", 5),
+            date("dt2", 6),
+            date("sdt", 7),
+            date("dto", 8),
+        ]
+        .join(" OR ");
+        assert!(
+            s.sql.contains(&format!("WHERE ({want}) ORDER")),
+            "{}",
+            s.sql
+        );
+        // Binary and CLR columns are skipped.
+        assert_eq!(s.params.len(), 8);
+
+        let s = build_page(
+            Dialect::SqlServer,
+            &info,
+            &ms_req(vec![any(FilterOp::Eq, "1")]),
+        )
+        .unwrap();
+        assert!(
+            s.sql
+                .contains("WHERE (CAST([id] AS nvarchar(max)) = @P1 OR "),
+            "{}",
+            s.sql
+        );
+        assert!(
+            s.sql.contains("CONVERT(nvarchar(max), [d], 121) = @P3"),
+            "{}",
+            s.sql
+        );
+
+        // A pattern on one date column reads the text the grid shows, not the server's
+        // default `mon dd yyyy` conversion; other columns stay bare.
+        let s = build_page(
+            Dialect::SqlServer,
+            &info,
+            &ms_req(vec![
+                f("dt2", FilterOp::Like, &["2024-01%"]),
+                f("note", FilterOp::Like, &["a%"]),
+            ]),
+        )
+        .unwrap();
+        assert!(
+            s.sql.contains(
+                "WHERE CONVERT(nvarchar(max), [dt2], 121) LIKE @P1 AND [note] LIKE @P2 ORDER"
+            ),
+            "{}",
+            s.sql
+        );
+    }
+
+    #[test]
+    fn sql_server_where_preview_writes_n_literals() {
+        let w = where_preview(
+            Dialect::SqlServer,
+            &ms_info(),
+            &[
+                f("note", FilterOp::Eq, &["it's"]),
+                f("note", FilterOp::Neq, &[r"C:\new"]),
+                f("id", FilterOp::In, &["1", "2"]),
+            ],
+            FilterCombine::And,
+        )
+        .unwrap();
+        assert_eq!(
+            w.sql,
+            "WHERE [note] = @P1 AND [note] <> @P2 AND [id] IN (@P3, @P4)"
+        );
+        assert_eq!(
+            w.display,
+            r"WHERE [note] = N'it''s' AND [note] <> N'C:\new' AND [id] IN (N'1', N'2')"
+        );
+        let t = |s: &str| SqlParam::Text(s.into());
+        assert_eq!(display_literal(Dialect::SqlServer, &t("it's")), "N'it''s'");
+        assert_eq!(
+            display_literal(Dialect::SqlServer, &t(r"a\'b")),
+            r"N'a\''b'"
+        );
+        assert_eq!(
+            display_literal(Dialect::SqlServer, &SqlParam::Bytes(vec![0x0a, 0xff])),
+            "0x0aff"
+        );
+        assert_eq!(
+            display_literal(Dialect::SqlServer, &SqlParam::Bytes(vec![])),
+            "0x"
+        );
+    }
+
+    #[test]
+    fn sql_server_binary_types() {
+        for t in [
+            "binary(16)",
+            "varbinary(max)",
+            "VARBINARY(8)",
+            "image",
+            "timestamp",
+            "rowversion",
+            "geography",
+            "geometry",
+            "hierarchyid",
+        ] {
+            assert!(is_binary(Dialect::SqlServer, t), "{t}");
+        }
+        for t in [
+            "nvarchar(max)",
+            "varchar(10)",
+            "int",
+            "bit",
+            "uniqueidentifier",
+            "xml",
+            "datetime2(7)",
+            "blob",
+            "bytea",
+        ] {
+            assert!(!is_binary(Dialect::SqlServer, t), "{t}");
+        }
     }
 }
