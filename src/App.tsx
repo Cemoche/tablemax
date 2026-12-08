@@ -20,6 +20,7 @@ import { OpenConnectionsColumn } from "./features/chrome/OpenConnectionsColumn";
 import { useChrome, useOnRequest } from "./stores/chrome";
 import { CloseConfirm } from "./features/workspace/CloseConfirm";
 import { ConfirmDialog } from "./features/workspace/ConfirmDialog";
+import { QuitConfirm } from "./features/workspace/QuitConfirm";
 import { WorkspaceView } from "./features/workspace/WorkspaceView";
 import { strings } from "./lib/strings";
 import type { AppFlags, ConnectionConfig } from "./lib/types";
@@ -318,6 +319,7 @@ function App() {
       {settingsOpen && <SettingsDialog onClose={() => setSettingsOpen(false)} />}
       {importDialog && <ImportDialog onClose={() => setImportDialog(false)} />}
       <CloseConfirm />
+      <QuitConfirm />
       {discardAsk && (
         <ConfirmDialog
           title={strings.connections.discardTitle}

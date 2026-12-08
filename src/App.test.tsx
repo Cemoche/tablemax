@@ -7,7 +7,7 @@ import { strings } from "./lib/strings";
 import type { ConnectionConfig } from "./lib/types";
 import { useConnections } from "./stores/connections";
 import type { SessionSnapshot } from "./stores/session";
-import { useWorkspaces } from "./stores/workspaces";
+import { sqlCapabilities, useWorkspaces } from "./stores/workspaces";
 
 vi.mock("./lib/ipc");
 vi.mock("./features/grid/TableDataTab", () => ({
@@ -66,17 +66,7 @@ const info = {
   dialect: "postgres" as const,
   serverVersion: "16",
   database: "app",
-  capabilities: {
-    sqlEditor: true,
-    gridEditing: true,
-    routines: true,
-    ddl: true,
-    foreignKeys: true,
-    documents: false,
-    databaseSwitch: true,
-    throughput: true,
-    boards: false,
-  },
+  capabilities: sqlCapabilities("postgres"),
 };
 const passwordRequired = { kind: "auth", message: "password required" };
 
@@ -184,6 +174,21 @@ test("a connect error is shown in the disconnected workspace", async () => {
   await user.click(reconnect()!);
   expect(await screen.findByText("connection refused")).toBeInTheDocument();
   expect(reconnect()).toBeInTheDocument();
+});
+
+test("a restored workspace whose connection was deleted says so and offers Close, not a dead Reconnect", async () => {
+  const user = userEvent.setup();
+  render(<App />);
+  await screen.findByRole("tab", { name: "users" });
+  expect(screen.queryByText(strings.session.connectionDeleted)).toBeNull();
+  // Deleted from the connections screen while the workspace stays open.
+  act(() => useConnections.setState({ items: [] }));
+  expect(await screen.findByText(strings.session.connectionDeleted)).toBeInTheDocument();
+  expect(reconnect()).toBeNull();
+  await user.click(screen.getByRole("button", { name: strings.session.closeWorkspace }));
+  expect(useWorkspaces.getState().workspaces).toEqual([]);
+  expect(ipc.workspaceOpen).not.toHaveBeenCalled();
+  expect(ipc.workspaceClose).not.toHaveBeenCalled();
 });
 
 test("selecting a disconnected workspace in the connections column connects it", async () => {
