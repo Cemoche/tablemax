@@ -28,9 +28,14 @@
 //! input with more than one statement as `Invalid` BEFORE anything reaches the server.
 //! Executable comments (`/*! ... */`, `/*M! ... */`) are scanned as code since the server
 //! runs their content, and also as plain comments (a server below their version skips
-//! them): either reading finding a second statement rejects the input. The lexer follows
-//! the session's `sql_mode` (NO_BACKSLASH_ESCAPES, ANSI_QUOTES): it is read at connect and
-//! re-read after EVERY statement (success or
+//! them): either reading finding a second statement rejects the input. A server runs
+//! some and skips others, and one it skips may hold a nested comment: an executable
+//! comment that would not end at the same place however it is read (a quote left open in
+//! it, a `/*` inside…) rejects the input too (see `lex`), and so does a comment that
+//! never ends. A NUL byte is refused as well: the servers end a line comment there. The
+//! guard is checked against real servers by `tests/mysql_guard_fuzz.rs` (differential
+//! fuzzing). The lexer follows the session's `sql_mode` (NO_BACKSLASH_ESCAPES,
+//! ANSI_QUOTES): it is read at connect and re-read after EVERY statement (success or
 //! error), since a prepared or comment-wrapped statement can change it without any
 //! visible keyword. The re-read never assumes defaults (no row or NULL is an error; its
 //! `LIMIT 1` defeats `sql_select_limit`); if it fails while the link is up, the session
@@ -510,19 +515,57 @@ impl Tok<'_> {
     }
 }
 
+/// What [`lex`] read.
+struct Lexed<'a> {
+    toks: Vec<Tok<'a>>,
+    /// An executable comment was seen (in either reading).
+    exec_comment: bool,
+    /// A comment without an end, or an executable comment that servers would not all
+    /// end at the same place, see [`lex`]: nothing read after it can be trusted.
+    untrusted: bool,
+}
+
+/// Index of the first `needle` in `b` at or after `from`.
+fn find_bytes(b: &[u8], from: usize, needle: &[u8]) -> Option<usize> {
+    b.get(from..)?
+        .windows(needle.len())
+        .position(|w| w == needle)
+        .map(|at| from + at)
+}
+
 /// Splits `sql` into tokens, seeing through '...', "...", `...`, `-- `, `#` and `/* */`
 /// (honouring NO_BACKSLASH_ESCAPES / ANSI_QUOTES). The content of executable comments
-/// (`/*! ... */`, `/*M! ... */`) is code, or a plain comment when `exec_as_comment`; the
-/// flag tells whether one was seen (in either reading).
-fn lex(sql: &str, modes: Modes, exec_as_comment: bool) -> (Vec<Tok<'_>>, bool) {
+/// (`/*! ... */`, `/*M! ... */`) is code, or a plain comment when `exec_as_comment`.
+///
+/// A server runs some executable comments and skips others (by version, and `/*M!` is
+/// MariaDB's), and one it skips may hold a nested comment (it then ends at the second
+/// `*/`). So each one must end at the same place however it is read, or the text is
+/// `untrusted`: its content, read as code, must stop at the first `*/` after its opener
+/// (no quote left open, no line comment running over it) and hold no `/*`. The readings
+/// of the servers then differ only by which contents are code, never by where the rest
+/// of the text starts. (A statement cannot end inside one: the servers refuse a `;` or
+/// the end of the text there.) A comment that never ends is `untrusted` too.
+fn lex(sql: &str, modes: Modes, exec_as_comment: bool) -> Lexed<'_> {
     let b = sql.as_bytes();
     let n = b.len();
     let mut out = Vec::new();
     let mut i = 0;
     let mut in_exec_comment = false;
+    // Where the current executable comment ends when read as a plain comment.
+    let mut exec_end = 0;
     let mut saw_exec_comment = false;
+    let mut untrusted = false;
     let is_word = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'$' || c >= 0x80;
     while i < n {
+        // A quote, a comment or the end of another executable comment took the lexer
+        // past the `*/` that ends this one for a server skipping it.
+        if in_exec_comment && i > exec_end {
+            untrusted = true;
+        }
+        if untrusted {
+            // The text is refused whatever follows.
+            break;
+        }
         let c = b[i];
         if c.is_ascii_whitespace() {
             i += 1;
@@ -551,16 +594,28 @@ fn lex(sql: &str, modes: Modes, exec_as_comment: bool) -> (Vec<Tok<'_>>, bool) {
             } else {
                 0
             };
-            saw_exec_comment |= exec > 0;
+            // The `*/` that ends it when it is a comment (plain, or skipped).
+            let end = find_bytes(b, i + 2, b"*/");
+            if end.is_none() {
+                // A syntax error for the server, wherever it stands: after a `;` it
+                // would run what comes before and then fail.
+                untrusted = true;
+            }
+            if exec > 0 {
+                saw_exec_comment = true;
+                // One inside another, or a `/*` that a server skipping it would take
+                // for a nested comment.
+                let nested = end.is_some_and(|e| find_bytes(&b[..e + 2], i + 2, b"/*").is_some());
+                if nested || in_exec_comment {
+                    untrusted = true;
+                }
+            }
             if exec > 0 && !exec_as_comment {
                 in_exec_comment = true;
+                exec_end = end.unwrap_or(n);
                 i += exec;
             } else {
-                i += 2;
-                while i < n && !b[i..].starts_with(b"*/") {
-                    i += 1;
-                }
-                i += 2;
+                i = end.map_or(n, |e| e + 2);
             }
             continue;
         }
@@ -600,7 +655,12 @@ fn lex(sql: &str, modes: Modes, exec_as_comment: bool) -> (Vec<Tok<'_>>, bool) {
             }
         }
     }
-    (out, saw_exec_comment)
+    Lexed {
+        toks: out,
+        exec_comment: saw_exec_comment,
+        // Still inside one at the end: its `*/` was never read as its end.
+        untrusted: untrusted || in_exec_comment,
+    }
 }
 
 /// Open compound constructs of a stored-program body.
@@ -691,6 +751,9 @@ enum TrigHdr {
 enum Phase {
     Start,
     AfterCreate,
+    /// After the `=` of `CREATE … DEFINER = `: the next token is the user, never a kind
+    /// of object.
+    DefinerValue,
     Routine(Hdr),
     Trigger(TrigHdr),
     /// Event header; true once DO was seen (the next token starts the body).
@@ -701,22 +764,10 @@ enum Phase {
     Plain,
 }
 
-/// Objects that never take a `BEGIN … END` body: a `CREATE` naming one is plain.
-const PLAIN_CREATE: [&str; 13] = [
-    "TABLE",
-    "VIEW",
-    "INDEX",
-    "DATABASE",
-    "SCHEMA",
-    "USER",
-    "ROLE",
-    "SERVER",
-    "TABLESPACE",
-    "LOGFILE",
-    "SEQUENCE",
-    "PACKAGE",
-    "RESOURCE",
-];
+/// What may stand between `CREATE` and `PROCEDURE` / `FUNCTION` / `TRIGGER` / `EVENT`
+/// (with `DEFINER = user[@host]`): any other word makes the statement plain, as for the
+/// objects that never take a body.
+const CREATE_PREFIX: [&str; 4] = ["OR", "REPLACE", "DEFINER", "AGGREGATE"];
 
 /// Type attributes allowed after `RETURNS <type> [(…)]`.
 const TYPE_MODS: [&str; 7] = [
@@ -741,8 +792,10 @@ const CONTROL: [&str; 8] = [
 /// that position opens a construct (BEGIN and END are not reserved words: `select begin`
 /// is a column), only an END there closes one, and it must close the innermost
 /// construct (END IF, END CASE…). A body that does not start with a compound statement
-/// is a plain statement. Words after `.`, `@` or `@@` are identifiers. Anything else
-/// unexpected sets `refuse` (fail closed).
+/// is a plain statement. Words after `.`, `@` or `@@` are identifiers, and so is the
+/// user of `CREATE DEFINER = user[@host]`; any word between `CREATE` and the kind of
+/// object other than [`CREATE_PREFIX`] makes the statement plain (`CREATE VIEW`, `CREATE
+/// TABLE`…: no body). Anything else unexpected sets `refuse` (fail closed).
 struct Compound {
     phase: Phase,
     mode: Mode,
@@ -800,16 +853,22 @@ impl Compound {
                 }
             }
             Phase::AfterCreate => {
-                if tok.is_any(&["PROCEDURE", "FUNCTION"]) {
+                if tok == Tok::Punct(b'=') {
+                    self.phase = Phase::DefinerValue;
+                } else if ident || !matches!(tok, Tok::Word(_)) {
+                    // The rest of a definer: `@host`, `()`, a quoted name.
+                } else if tok.is_any(&["PROCEDURE", "FUNCTION"]) {
                     self.phase = Phase::Routine(Hdr::Name);
                 } else if tok.is("TRIGGER") {
                     self.phase = Phase::Trigger(TrigHdr::Scan(0));
                 } else if tok.is("EVENT") {
                     self.phase = Phase::Event(false);
-                } else if tok.is_any(&PLAIN_CREATE) {
+                } else if !tok.is_any(&CREATE_PREFIX) {
                     self.phase = Phase::Plain;
                 }
             }
+            // `DEFINER = event` names a user: a word here is never the kind of object.
+            Phase::DefinerValue => self.phase = Phase::AfterCreate,
             Phase::Routine(h) => self.routine(h, tok),
             Phase::Trigger(h) => self.trigger(h, tok),
             Phase::Event(false) => {
@@ -1286,6 +1345,9 @@ const fn expr_then() -> Mode {
 /// as a plain comment ending at the first `*/` (what a server below a `/*!50000`
 /// version, or MySQL for MariaDB's `/*M!`, reads). Either reading finding a second
 /// statement is enough. Both readings disable the compound tracker when one is present.
+/// A server reads some as code and others as comments: [`lex`] refuses (`untrusted`)
+/// the ones that would not end at the same place either way, so that what any server
+/// reads is a part of the all-code reading, and a `;` followed by code in it is one here.
 fn has_multiple_statements(sql: &str, modes: Modes) -> bool {
     scan_multiple_statements(sql, modes, false) || scan_multiple_statements(sql, modes, true)
 }
@@ -1293,10 +1355,13 @@ fn has_multiple_statements(sql: &str, modes: Modes) -> bool {
 /// One reading of [`has_multiple_statements`]; `exec_as_comment` reads executable
 /// comments as plain comments.
 fn scan_multiple_statements(sql: &str, modes: Modes, exec_as_comment: bool) -> bool {
-    let (toks, exec_comment) = lex(sql, modes, exec_as_comment);
-    let mut compound = Compound::new(!exec_comment);
+    let lexed = lex(sql, modes, exec_as_comment);
+    if lexed.untrusted {
+        return true;
+    }
+    let mut compound = Compound::new(!lexed.exec_comment);
     let mut seen_semi = false;
-    for tok in toks {
+    for tok in lexed.toks {
         // A real token: anything after a top-level ';' makes this a multi-statement input.
         if seen_semi {
             return true;
@@ -1318,18 +1383,24 @@ fn scan_multiple_statements(sql: &str, modes: Modes, exec_as_comment: bool) -> b
 /// True when `sql` holds a dollar-quote word (`$$`, `$tag$…`): MySQL 9 reads a body
 /// between such quotes (JavaScript routines) that the lexer cannot see through. Both
 /// readings of executable comments are checked (see [`has_multiple_statements`]): text
-/// inside a string in one reading can be live code in the other.
+/// inside a string in one reading can be live code in the other. Any word with two `$`
+/// counts: the server starts a token in the middle of what is one word here after a
+/// number (`1e1$$`) and after the version of an executable comment (`/*!50000$$`).
 fn has_dollar_quote(sql: &str, modes: Modes) -> bool {
     [false, true].into_iter().any(|exec_as_comment| {
-        lex(sql, modes, exec_as_comment).0.into_iter().any(|t| match t {
-            Tok::Word(w) => w.strip_prefix('$').is_some_and(|rest| rest.contains('$')),
-            _ => false,
-        })
+        lex(sql, modes, exec_as_comment)
+            .toks
+            .into_iter()
+            .any(|t| match t {
+                Tok::Word(w) => w.bytes().filter(|&c| c == b'$').count() > 1,
+                _ => false,
+            })
     })
 }
 
 /// Why `sql` must not be sent, checked before anything reaches the server: an unsafe
-/// client character set (only an ASCII-only `SET …` passes, to switch back), a
+/// client character set (only an ASCII-only `SET …` passes, to switch back), a NUL
+/// byte (the servers end a line comment there, the lexer at the end of the line), a
 /// dollar-quoted body, or more than one statement.
 fn refusal(
     sql: &str,
@@ -1349,6 +1420,12 @@ fn refusal(
         return Some(AppError::new(
             ErrorKind::Invalid,
             format!("client character set {cs} is not supported: use SET NAMES utf8mb4"),
+        ));
+    }
+    if sql.contains('\0') {
+        return Some(AppError::new(
+            ErrorKind::Invalid,
+            "a NUL character is not supported in a statement",
         ));
     }
     if has_dollar_quote(sql, modes) {
@@ -2811,6 +2888,142 @@ mod tests {
             "select 1 /*!50000 , 2 */",
             "select /*!50000 STRAIGHT_JOIN */ 1",
             "select 1 /*M!100100 , 2 */ ;",
+        ] {
+            assert!(!has_multiple_statements(single, DEFAULT), "{single}");
+        }
+    }
+
+    /// #51, differential fuzzing: MySQL 8.4 and MariaDB 11.4 ran the statement after the
+    /// `;` of texts like these (`CORPUS` in `tests/mysql_guard_fuzz.rs`), which the two
+    /// readings (all executable comments as code, all as comments) both took for one
+    /// statement. A server runs some executable comments and skips others, and a skipped
+    /// one may hold one nested comment.
+    #[test]
+    fn executable_comments_must_read_the_same_on_every_server() {
+        for multi in [
+            // Skipped, with a nested comment: the server ends it at the second `*/`.
+            "select 1 /*!99999 /* */ # */; delete from t",
+            "select 1 /*!99999 /* */ ' */; delete from t -- '",
+            "select 1 /*M!999999 /* */ # */; delete from t",
+            "select 1 /*!50700 /* */ # */; delete from t",
+            "select 1 /*!99999 '/*' */ ' */; delete from t -- '",
+            "select 1 /*!99999 /*/ # */; delete from t",
+            // The first skipped, the second run: its quote opens a string that ends
+            // outside, and the `*/` after that closes it.
+            "select 1 /*!99999 ' */ /*! ' */ ' */ ; delete from t -- '",
+            "select 1 /*!50700 ' */ /*! ' */ ' */ ; delete from t -- '",
+            "select 1 /*M! ' */ /*! ' */ ' */ ; delete from t -- '",
+            "select 1 /*!99999 ' */ /*! ' */ ' ; delete from t -- '",
+            "select 1 /*!50700 ' */ /*! ' */ ' ; delete from t -- '",
+            "select 1 /*M! ' */ /*! ' */ ' ; delete from t -- '",
+            "select 1 /*M!100100 \" */ /*!50000 \" */ \" ; delete from t -- \"",
+            "select 1 /*!99999 ` */ /*! ` */ ` ; delete from t -- `",
+            // Content that does not end where the comment does: a quote left open, a
+            // line comment over the end, no end at all, another one inside.
+            "select 1 /*! ' */",
+            "select 1 /*!50000 -- */\n",
+            "select 1 /*!50000 # */\n",
+            "select 1 /*!50000 , 2",
+            "select 1 /*! /*! 2 */ */",
+            "select 1 /*!50000 /* c */ , 2 */",
+        ] {
+            for modes in [DEFAULT, NBE, ANSI] {
+                assert!(has_multiple_statements(multi, modes), "{multi}");
+            }
+        }
+        // What mysqldump and mariadb-dump write stays one statement.
+        for single in [
+            "/*!40101 SET @OLD_SQL_MODE=@@SQL_MODE, SQL_MODE='NO_AUTO_VALUE_ON_ZERO' */",
+            "/*!40103 SET TIME_ZONE='+00:00' */;",
+            "/*!40000 ALTER TABLE `t` DISABLE KEYS */;",
+            "/*M!999999\\- enable the sandbox mode */",
+            "/*!50001 CREATE ALGORITHM=UNDEFINED */\n/*!50013 DEFINER=`root`@`localhost` SQL SECURITY DEFINER */\n\
+             /*!50001 VIEW `v` AS select 'a;b' AS `c`,\"d\" AS `e` */;",
+            "CREATE TABLE t (a int) /*!50100 PARTITION BY HASH (a) PARTITIONS 2 */",
+            "select /*!50000 STRAIGHT_JOIN */ 1 /*!99999 , 'x' */ /*M! , 2 */ ;",
+            "select 1 /*!*/",
+        ] {
+            assert!(!has_multiple_statements(single, DEFAULT), "{single}");
+        }
+    }
+
+    /// #51: after a `;`, a comment that never ends is a second statement for the
+    /// server (a syntax error, once the first has run).
+    #[test]
+    fn a_comment_without_an_end_is_refused() {
+        for sql in [
+            "select 1;/*",
+            "select 1 ; /* never closed",
+            "select 1;/*+ ",
+            "select 1;/*!",
+            "select 1;/*M!100000 ",
+            "insert into t values (1);/*/",
+            "select 1 /* never closed",
+        ] {
+            assert!(has_multiple_statements(sql, DEFAULT), "{sql}");
+        }
+        assert!(!has_multiple_statements("select 1;/**/", DEFAULT));
+        assert!(!has_multiple_statements(
+            "select 1; /* closed */ -- c",
+            DEFAULT
+        ));
+    }
+
+    /// #51: the servers end a line comment at a NUL byte (what follows it after a `;`
+    /// is a second statement), and older ones a quoted identifier too.
+    #[test]
+    fn a_nul_byte_is_refused() {
+        for sql in [
+            "select 1 as `a\0; delete from t -- `",
+            "select 1 as \"a\0; delete from t -- \"",
+            "select 1; #\0 delete from t",
+            "select 1; --\0 delete from t",
+            "select 'a\0b'",
+            "\0",
+        ] {
+            for modes in [DEFAULT, NBE, ANSI] {
+                let e = refusal(sql, modes, None, false).expect(sql);
+                assert_eq!(e.kind, ErrorKind::Invalid, "{sql:?}");
+                assert_eq!(
+                    e.message, "a NUL character is not supported in a statement",
+                    "{sql:?}"
+                );
+            }
+        }
+        assert!(refusal(r"select 'a\0b'", DEFAULT, None, false).is_none());
+        assert!(guard_refusal("select 1; #\0 delete from t", "").is_some());
+        assert!(guard_refusal("select 1; # delete from t", "ANSI_QUOTES").is_none());
+    }
+
+    /// #51: a keyword standing for a name before the kind of object (`DEFINER = event`)
+    /// started a body that the server does not have; with `do` and `begin` as column
+    /// names (neither is a reserved word) its `;` was swallowed with what follows it.
+    #[test]
+    fn a_name_before_the_object_kind_starts_no_body() {
+        for multi in [
+            "create definer=event view v as select do begin from t; drop table x; end",
+            "create definer = event view v as select do begin from t; drop table x; end",
+            "create definer=event procedure p() select do begin from t; drop table x; end",
+            "create definer=root@event view v as select do begin from t; drop table x; end",
+            "create definer=`root`@event view v as select do begin from t; drop table x; end",
+            "create or replace definer=event sql security invoker view v as select do begin from t; \
+             drop table x; end",
+            "create algorithm=merge definer=event view v as select do begin from t; drop table x; end",
+            "create temporary table event as select do begin from t; drop table x; end",
+            "create unique index event on t (a); drop table x",
+            "create foo event e on schedule every 1 day do begin select 1; end; drop table x",
+        ] {
+            assert!(has_multiple_statements(multi, DEFAULT), "{multi}");
+        }
+        for single in [
+            "create definer=event procedure p() begin select 1; select 2; end",
+            "create definer = event@procedure function f() returns int begin return 1; end;",
+            "create definer=`trigger`@`%` trigger t before insert on x for each row begin set new.a = 1; end",
+            "create or replace definer=current_user() aggregate function f(x int) returns int \
+             begin return 1; end",
+            "create or replace definer = 'function'@'event' event e on schedule every 1 day do \
+             begin select 1; select 2; end",
+            "create definer=event view v as select do begin from t",
         ] {
             assert!(!has_multiple_statements(single, DEFAULT), "{single}");
         }

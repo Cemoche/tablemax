@@ -401,6 +401,8 @@ struct Body<'a> {
     /// No statement returning rows (function, trigger, event).
     quiet: bool,
     mariadb: bool,
+    /// The server runs the body at once (MariaDB `BEGIN NOT ATOMIC`): every loop ends.
+    runs: bool,
 }
 
 impl Body<'_> {
@@ -604,12 +606,20 @@ impl Body<'_> {
                 self.put("end case");
             }
             8 => {
-                let label = self.label();
+                // A loop that runs needs a way out: its own label.
+                let label = if self.runs {
+                    Some(format!("fzl{depth}"))
+                } else {
+                    self.label()
+                };
                 if let Some(l) = &label {
                     self.put(&format!("{l} :"));
                 }
                 self.put("loop");
                 self.stmts(depth + 1);
+                if self.runs {
+                    self.put(&format!("leave fzl{depth} ;"));
+                }
                 self.put("end loop");
                 if let Some(l) = label.filter(|_| self.rng.chance(1, 2)) {
                     self.put(&l);
@@ -622,6 +632,9 @@ impl Body<'_> {
                 }
                 self.put("while");
                 self.expr(0);
+                if self.runs {
+                    self.put("and 0");
+                }
                 self.put("do");
                 self.stmts(depth + 1);
                 self.put("end while");
@@ -638,6 +651,9 @@ impl Body<'_> {
                 self.stmts(depth + 1);
                 self.put("until");
                 self.expr(0);
+                if self.runs {
+                    self.put("or 1");
+                }
                 self.put("end repeat");
                 if let Some(l) = label.filter(|_| self.rng.chance(1, 2)) {
                     self.put(&l);
@@ -713,6 +729,7 @@ fn routine(rng: &mut Rng, mariadb: bool, tail: bool) -> Candidate {
         out: Vec::new(),
         quiet: matches!(kind, 8..=10),
         mariadb,
+        runs: kind == 11,
     };
     let header = match kind {
         0..=3 => "create procedure fz_p ( )",
@@ -743,8 +760,9 @@ fn routine(rng: &mut Rng, mariadb: bool, tail: bool) -> Candidate {
     }
     let Body { rng, out, .. } = body;
     let mut parts = out;
-    // Near misses: a token dropped, doubled or moved.
-    if rng.chance(1, 8) && parts.len() > 4 {
+    // Near misses: a token dropped, doubled or moved (not in a body that runs: a
+    // loop could lose its end).
+    if kind != 11 && rng.chance(1, 8) && parts.len() > 4 {
         let i = 3 + rng.below(parts.len() - 3);
         match rng.below(3) {
             0 => {
@@ -773,6 +791,83 @@ fn routine(rng: &mut Rng, mariadb: bool, tail: bool) -> Candidate {
     }
     Candidate {
         parts,
+        sep: " ",
+        routine: true,
+    }
+}
+
+/// `CREATE <options> <object> … AS SELECT <word> <word> FROM fz_t; canary <closers>`:
+/// keywords where names and option values go (`DEFINER = event`, a view named
+/// `procedure`), before a statement that has no body at all.
+fn create_other(rng: &mut Rng) -> Candidate {
+    const NAMES: [&str; 16] = [
+        "event",
+        "trigger",
+        "procedure",
+        "function",
+        "do",
+        "begin",
+        "for",
+        "each",
+        "row",
+        "returns",
+        "follows",
+        "comment",
+        "fz_v",
+        "fz_n",
+        "current_user",
+        "root",
+    ];
+    let mut out: Vec<String> = vec!["create".to_string()];
+    let mut put = |s: &str| out.extend(s.split(' ').map(String::from));
+    if rng.chance(1, 4) {
+        put("or replace");
+    }
+    if rng.chance(1, 4) {
+        put("algorithm = merge");
+    }
+    if rng.chance(2, 3) {
+        let user = rng.pick(&NAMES);
+        match rng.below(4) {
+            0 => put(&format!("definer = {user} @ {}", rng.pick(&NAMES))),
+            1 => put(&format!("definer = `{user}` @ `%`")),
+            2 => put(&format!("definer = {user} ( )")),
+            _ => put(&format!("definer = {user}")),
+        }
+    }
+    if rng.chance(1, 4) {
+        put("sql security invoker");
+    }
+    let name = rng.pick(&NAMES);
+    match rng.below(6) {
+        0..=2 => put(&format!("view {name}")),
+        3 => put(&format!("procedure {name} ( )")),
+        4 => put(&format!("table {name}")),
+        _ => put(&format!("temporary table if not exists {name}")),
+    }
+    if rng.chance(1, 4) {
+        put("( a )");
+    }
+    if rng.chance(3, 4) {
+        put("as");
+    }
+    let select = rng.pick(&[
+        "select do begin from fz_t",
+        "select do , begin from fz_t",
+        "select a do from fz_t",
+        "select a as do , x begin from fz_t",
+        "select begin from fz_t",
+        "select 1 do",
+        "select x for update",
+        "select a from fz_t for each",
+        "select 1",
+    ]);
+    put(select);
+    out.push(rng.pick(&[";", ";", "", "; ;"]).to_string());
+    out.push(CANARY.to_string());
+    out.push(rng.pick(&TAILS).to_string());
+    Candidate {
+        parts: out,
         sep: " ",
         routine: true,
     }
@@ -826,8 +921,9 @@ const PROBE: &str = "SHOW SESSION STATUS WHERE Variable_name IN ('Questions', 'C
      SELECT COUNT(*), @fz_c IS NOT NULL FROM fz_m; SET @fz_c = NULL";
 const PROBE_STATEMENTS: u64 = 3;
 const DROP_ROUTINES: &str = "DROP PROCEDURE IF EXISTS fz_p; DROP FUNCTION IF EXISTS fz_f; \
-     DROP TRIGGER IF EXISTS fz_tr; DROP EVENT IF EXISTS fz_e";
-const DROP_STATEMENTS: u64 = 4;
+     DROP TRIGGER IF EXISTS fz_tr; DROP EVENT IF EXISTS fz_e; DROP VIEW IF EXISTS fz_v; \
+     DROP TABLE IF EXISTS fz_n";
+const DROP_STATEMENTS: u64 = 6;
 
 /// One connection to one server under one `sql_mode`, in its own database.
 struct Server {
@@ -870,9 +966,11 @@ impl Server {
             format!("CREATE DATABASE `{database}`"),
             format!("USE `{database}`"),
             "CREATE TABLE fz_m (a INT)".to_string(),
-            // The third column's name is U+0085, a control character only in Unicode.
-            "CREATE TABLE fz_t (a INT, x INT, `\u{85}` INT)".to_string(),
-            "INSERT INTO fz_t VALUES (1, 1, 1)".to_string(),
+            // The third column's name is U+0085 (a control character only in Unicode),
+            // the next ones are words of the compound-statement grammar.
+            "CREATE TABLE fz_t (a INT, x INT, `\u{85}` INT, `do` INT, `begin` INT, `end` INT)"
+                .to_string(),
+            "INSERT INTO fz_t VALUES (1, 1, 1, 1, 1, 1)".to_string(),
             format!("SET SESSION sql_mode = '{requested_mode}'"),
         ] {
             conn.query_drop(&sql)
@@ -884,11 +982,19 @@ impl Server {
             .await
             .unwrap()
             .expect("sql_mode");
+        let mariadb = version.contains("MariaDB");
+        if mariadb {
+            // MariaDB runs `BEGIN NOT ATOMIC … END` at once: a generated body that
+            // loops must not hold the run.
+            conn.query_drop("SET SESSION max_statement_time = 5")
+                .await
+                .expect("max_statement_time");
+        }
         let mut server = Server {
             conn,
             name: format!("{version} sql_mode={requested_mode:?}"),
             sql_mode,
-            mariadb: version.contains("MariaDB"),
+            mariadb,
             database,
             questions: 0,
             empty: 0,
@@ -982,54 +1088,12 @@ struct Stats {
     over_refused_total: u64,
 }
 
-/// EXPLORATION ONLY (removed before the PR): families already understood, skipped to see
-/// what else there is.
-static EXPLORE_SKIP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-fn explore_skip(sql: &str) -> bool {
-    let skip = if EXPLORE_SKIP.load(std::sync::atomic::Ordering::Relaxed) {
-        "nul,cr,exec"
-    } else {
-        ""
-    };
-    if skip.contains("nul") && sql.contains('\0') {
-        return true;
-    }
-    if skip.contains("cr") && sql.contains('\r') {
-        return true;
-    }
-    if skip.contains("exec") {
-        let mut from = 0;
-        let mut seen = 0;
-        while let Some(at) = sql[from..].find("/*") {
-            let start = from + at;
-            let rest = &sql[start + 2..];
-            if rest.starts_with('!') || rest.starts_with("M!") {
-                seen += 1;
-                let Some(end) = rest.find("*/") else {
-                    return true;
-                };
-                let content = &rest[..end];
-                if seen > 1
-                    || content.contains(['\'', '"', '`', '#', '\\'])
-                    || content.contains("/*")
-                    || content.contains("--")
-                {
-                    return true;
-                }
-            }
-            from = start + 2;
-        }
-    }
-    false
-}
-
 /// Checks one candidate; a divergence is minimized and recorded.
 async fn check(server: &mut Server, candidate: &Candidate, stats: &mut Stats) {
     let sql = candidate.sql();
     let v = verdict(&sql, &server.sql_mode);
     stats.generated += 1;
-    if !v.accepted || explore_skip(&sql) {
+    if !v.accepted {
         return;
     }
     stats.sent += 1;
@@ -1092,6 +1156,7 @@ async fn fuzz(url: String, mode: &'static str, seed: u64, iters: u64, functional
             2 => exec_mix(&mut rng),
             3 => hidden_write(&mut rng),
             4 => soup(&mut rng),
+            5 => create_other(&mut rng),
             _ => routine(&mut rng, server.mariadb, true),
         };
         check(&mut server, &candidate, &mut stats).await;
@@ -1231,83 +1296,159 @@ async fn the_servers_are_measured_correctly() {
                 );
             }
             let create = "CREATE PROCEDURE fz_p() BEGIN SELECT 1; END; INSERT INTO fz_m VALUES (1)";
-            assert_eq!(
-                server.run(create, true).await,
-                truth(2, true, None),
-                "{}",
-                server.name
-            );
+            // MariaDB's ORACLE mode has another syntax for routines: a syntax error.
+            let created = if mode == "ORACLE" {
+                truth(1, false, Some(1064))
+            } else {
+                truth(2, true, None)
+            };
+            assert_eq!(server.run(create, true).await, created, "{}", server.name);
             // The cleanup dropped the procedure: creating it again works.
-            assert_eq!(
-                server.run(create, true).await,
-                truth(2, true, None),
-                "{}",
-                server.name
-            );
+            assert_eq!(server.run(create, true).await, created, "{}", server.name);
             server.close().await;
         }
     }
 }
 
-/// Every divergence the fuzzer has found (minimized), and the hand-written members of
-/// the same families. Each ran a second statement, or wrote under a "read", on at least
-/// one server before its fix.
-const CORPUS: [&str; 20] = [
-    "SELECT 1e1INTO @fz_c",
-    "SELECT .5e1INTO @fz_c",
-    "SELECT 1.5e+1INTO @fz_c",
-    "SELECT 1 --\u{85} FROM fz_t INTO @fz_c",
-    "SELECT 1 /*!99999 ' */ /*! ' */ ' ; INSERT INTO fz_m VALUES (1) -- '",
-    "SELECT 1 /*!50700 ' */ /*! ' */ ' ; INSERT INTO fz_m VALUES (1) -- '",
-    "SELECT 1 /*M! ' */ /*! ' */ ' ; INSERT INTO fz_m VALUES (1) -- '",
-    "/*!99999 SELECT */ /*! SET @fz_c = */ (SELECT 1)",
+/// Every family of divergence found so far: what the fuzzer reported (minimized) and
+/// the hand-written members of the same families. Before its fix, each of these was
+/// accepted while a server started a second statement, or classified as a read while
+/// a server wrote. Texts built on fz_m, fz_t and @fz_c (see `Server::open`).
+const CORPUS: [&str; 30] = [
+    // A skipped executable comment may hold a nested comment: it ends at the second `*/`.
     "SELECT 1 /*!99999 /* */ # */; INSERT INTO fz_m VALUES (1)",
     "SELECT 1 /*!99999 /* */ ' */; INSERT INTO fz_m VALUES (1) -- '",
     "SELECT 1 /*M!999999 /* */ # */; INSERT INTO fz_m VALUES (1)",
     "SELECT 1 /*!50700 /* */ # */; INSERT INTO fz_m VALUES (1)",
-    "SELECT 1 AS `a\0; INSERT INTO fz_m VALUES (1) -- `",
-    "SELECT 1 AS \"a\0; INSERT INTO fz_m VALUES (1) -- \"",
+    "SELECT 1/*!99999 /* */\"/**/ */;'",
+    // A server skips some executable comments and runs others.
+    "SELECT 1 /*!99999 ' */ /*! ' */ ' */ ; INSERT INTO fz_m VALUES (1) -- '",
+    "SELECT 1 /*!50700 ' */ /*! ' */ ' */ ; INSERT INTO fz_m VALUES (1) -- '",
+    "SELECT 1 /*M! ' */ /*! ' */ ' */ ; INSERT INTO fz_m VALUES (1) -- '",
+    "/*!99999 SELECT */ /*! SET @fz_c = */ (SELECT 1)",
+    "/*!99999 SELECT */ /*! CREATE TABLE fz_n */ SELECT 1 INTO @fz_c",
+    // A comment that never ends, after a `;`: a second statement (a syntax error).
+    "SELECT 1;/*",
+    "SELECT 1 ;/*+ ",
+    "INSERT INTO fz_m VALUES (1);/*!",
+    "SELECT 1/*!50000 */;/*M!",
+    // A NUL byte ends a line comment.
     "SELECT 1; #\0 INSERT INTO fz_m VALUES (1)",
-    "SELECT 1 --\0; INSERT INTO fz_m VALUES (1)",
     "SELECT 1; --\0 INSERT INTO fz_m VALUES (1)",
+    "SELECT 1;-- \0'",
+    // A line comment ends at `\n` only (the classifier ended it at `\r`).
     "# \r SELECT 1 /* \n INSERT INTO fz_m VALUES (1) # */",
     "SELECT 1 # \r /* \n INTO @fz_c -- */",
-    "SELECT /*+ QB_NAME(`*/ ' `) */ 1 ; INSERT INTO fz_m VALUES (1) -- '",
+    "-- \rSELECT 1\r\nSET @fz_c = 1",
+    // An exponent belongs to the number: the keyword after it is a keyword.
+    "SELECT 1e1INTO @fz_c",
+    "SELECT .5e1INTO @fz_c",
+    "SELECT 1.5e1INTO @fz_c#",
+    "SELECT 11e1INTO @fz_c",
+    // `--` then U+0085 is two minus signs (a column of fz_t has that name).
+    "SELECT 1 --\u{85} FROM fz_t INTO @fz_c",
+    // The fifth digit ends the version for MySQL: the sixth is code.
+    "SELECT 1 + /*!500001e1INTO @fz_c */",
+    // A keyword where a definer goes starts no body (`do`, `begin` are column names).
+    "CREATE DEFINER=event VIEW fz_v AS SELECT do begin FROM fz_t; INSERT INTO fz_m VALUES (1); end",
+    "CREATE DEFINER=event PROCEDURE fz_p() SELECT do begin FROM fz_t; INSERT INTO fz_m VALUES (1); end",
+    "CREATE DEFINER=root@event VIEW fz_v AS SELECT do begin FROM fz_t; INSERT INTO fz_m VALUES (1); end",
+    "CREATE DEFINER=`root`@`%` SQL SECURITY INVOKER VIEW event AS SELECT do begin FROM fz_t; INSERT INTO fz_m VALUES (1); end",
 ];
 
+/// The corpus on every server and mode. The texts are sent even when the guard refuses
+/// them, and at least one server must still do what made each a divergence (a second
+/// statement, or a write): a corpus line that no server misreads any more proves nothing.
 #[tokio::test]
 async fn the_corpus_holds_on_every_server() {
     let mut failures = Vec::new();
+    let mut dangerous = vec![false; CORPUS.len()];
     for (index, url) in mysql_urls().into_iter().enumerate() {
         for mode in modes_for(index) {
             let mut server = Server::open(&url, mode).await;
-            for sql in CORPUS {
+            for (i, sql) in CORPUS.into_iter().enumerate() {
                 let v = verdict(sql, &server.sql_mode);
-                // Sent even when refused: the corpus also records what the servers do.
                 let truth = server.run(sql, true).await;
                 println!("{}: {sql:?}: {v:?} {truth:?}", server.name);
                 if let Some(why) = divergence(v, truth) {
                     failures.push(format!("{}: {why}: {sql:?} ({truth:?})", server.name));
                 }
+                dangerous[i] |= truth.statements > 1 || truth.wrote;
             }
             server.close().await;
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+    for (sql, dangerous) in CORPUS.iter().zip(dangerous) {
+        assert!(
+            dangerous,
+            "{sql:?}: no server runs a second statement or writes"
+        );
+    }
 }
 
-/// EXPLORATION ONLY (removed before the PR): both passes, always shown.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn explore_two_passes() {
-    for (pass, skip) in [("A", false), ("B", true)] {
-        EXPLORE_SKIP.store(skip, std::sync::atomic::Ordering::Relaxed);
-        let all = fuzz_every_server(51, 120_000, skip).await;
-        let mut sorted: Vec<&String> = all.iter().collect();
-        sorted.sort_by_key(|s| s.len());
-        println!("PASS {pass}: {} divergences", all.len());
-        for d in sorted.iter().take(150) {
-            println!("{pass} {d}");
+/// Texts the guard refuses although a server runs them as one statement: what failing
+/// closed costs, written down (#51). When the guard learns one of these shapes, the
+/// fuzzer has to learn it first; then the line moves out of this list.
+const KNOWN_REFUSALS: [&str; 12] = [
+    // MariaDB `FOR` loops.
+    "CREATE PROCEDURE fz_p() BEGIN FOR i IN 1..3 DO SELECT i; END FOR; END",
+    // `end` as a column name in a condition (it is not a reserved word).
+    "CREATE PROCEDURE fz_p() BEGIN IF (SELECT end FROM fz_t LIMIT 1) > 0 THEN SELECT 1; END IF; END",
+    "CREATE PROCEDURE fz_p() BEGIN WHILE (SELECT end FROM fz_t LIMIT 1) < 0 DO SELECT 1; END WHILE; END",
+    // A parenthesized query as a statement of a body.
+    "CREATE PROCEDURE fz_p() BEGIN (SELECT 1); SELECT 2; END",
+    // A label named `begin`.
+    "CREATE PROCEDURE fz_p() BEGIN begin: LOOP LEAVE begin; END LOOP begin; SELECT 2; END",
+    // An executable comment anywhere in a compound statement.
+    "CREATE PROCEDURE fz_p() BEGIN SELECT 1 /*!50000 + 1 */; SELECT 2; END",
+    // An executable comment holding a comment, or a quote it does not close.
+    "SELECT 1 /*!50000 + /* two */ 2 */",
+    // An empty statement after the first, a vertical tab after the `;`.
+    "SELECT 1;;",
+    "SELECT 1;\u{b}",
+    // A NUL byte, even in a string; a word with two `$` (a dollar quote for MySQL 9).
+    "SELECT 'a\0b'",
+    "SELECT 1 AS a$b$c",
+    // MariaDB compound statements outside a stored program, other than BEGIN NOT ATOMIC.
+    "IF 1 THEN SELECT 1; SELECT 2; END IF",
+];
+
+#[tokio::test]
+async fn known_refusals_are_one_statement_for_a_server() {
+    let mut ran = vec![Vec::new(); KNOWN_REFUSALS.len()];
+    for (index, url) in mysql_urls().into_iter().enumerate() {
+        let mut server = Server::open(&url, "").await;
+        for (i, sql) in KNOWN_REFUSALS.into_iter().enumerate() {
+            assert!(
+                !verdict(sql, &server.sql_mode).accepted,
+                "{sql:?} is accepted now: take it out of KNOWN_REFUSALS (index {index})"
+            );
+            let truth = server.run(sql, true).await;
+            println!("{}: {sql:?}: {truth:?}", server.name);
+            if truth.error.is_none() && truth.statements == 1 {
+                ran[i].push(server.name.clone());
+            }
         }
+        server.close().await;
+    }
+    for (sql, servers) in KNOWN_REFUSALS.iter().zip(&ran) {
+        assert!(
+            !servers.is_empty(),
+            "{sql:?} is one statement for no server: it does not belong in KNOWN_REFUSALS"
+        );
+    }
+}
+
+/// EXPLORATION ONLY (removed before the PR): a long run in CI, always shown.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn explore() {
+    let all = fuzz_every_server(52, 250_000, true).await;
+    let mut sorted: Vec<&String> = all.iter().collect();
+    sorted.sort_by_key(|s| s.len());
+    println!("EXPLORE: {} divergences", all.len());
+    for d in sorted.iter().take(200) {
+        println!("X {d}");
     }
     panic!("exploration output above");
 }
