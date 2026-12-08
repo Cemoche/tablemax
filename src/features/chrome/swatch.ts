@@ -53,3 +53,16 @@ const TAG: Record<EnvTag, string> = {
 
 /** A tag badge (status pill, connection list): the tag's own badge colours (≥ 4.5:1, tokens.test.ts). */
 export const tagClass = (tag: EnvTag): string => TAG[tag] ?? TAG.local;
+
+const TAG_DOT: Record<EnvTag, string> = {
+  local: "bg-tag-local-text",
+  dev: "bg-tag-dev-text",
+  staging: "bg-tag-staging-text",
+  prod: "bg-tag-prod-text",
+};
+
+/**
+ * A tag's dot (the safe mode confirmation, #156): the badge's text shade, the saturated one
+ * of the pair, ≥ 3:1 on the dialog in both themes (tokens.test.ts).
+ */
+export const tagDotClass = (tag: EnvTag): string => TAG_DOT[tag] ?? TAG_DOT.local;

@@ -191,7 +191,7 @@ test("row_details_shared_across_tab_kinds (#115): one switch for table and SQL t
       q1: {
         id: 1,
         running: false,
-        total: 1,
+        statements: ["select 1"],
         results: [{ index: 0, outcome: { result: page, rowsAffected: null, elapsedMs: 1 } }],
         error: null,
         cancelled: false,
