@@ -201,6 +201,33 @@ test("Escape closes and Mod+P toggles", async () => {
   expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
 });
 
+test("Tab and Shift+Tab keep the focus in the palette, even from the body (#42)", async () => {
+  const user = userEvent.setup();
+  render(
+    <>
+      <button type="button">behind</button>
+      <CommandPalette onOpenConnection={vi.fn()} onNewConnection={vi.fn()} onShowConnections={vi.fn()} onOpenSqliteFile={vi.fn()} onShowWorkspace={vi.fn()} />
+      <button type="button">after</button>
+    </>,
+  );
+  await user.keyboard(MOD_P);
+  const input = await screen.findByRole("combobox");
+  expect(input).toHaveFocus();
+  await user.tab();
+  expect(input).toHaveFocus();
+  await user.tab({ shift: true });
+  expect(input).toHaveFocus();
+  act(() => input.blur());
+  await user.tab();
+  expect(input).toHaveFocus();
+  await user.keyboard("{Escape}");
+  expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  // Closed: Tab moves through the page again.
+  screen.getByRole("button", { name: "behind" }).focus();
+  await user.tab();
+  expect(screen.getByRole("button", { name: "after" })).toHaveFocus();
+});
+
 test("a custom palette combination opens and closes it; Mod+P no longer does", async () => {
   useSettings.setState({ settings: { ...DEFAULT_SETTINGS, keymap: { "palette.all": "Alt+K" } } });
   const user = await open(MOD_P);

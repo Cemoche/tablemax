@@ -18,7 +18,7 @@ import {
 } from "../../lib/keymap";
 import { strings } from "../../lib/strings";
 import { tip } from "../../lib/tooltip";
-import { useRestoreFocus } from "../../lib/useRestoreFocus";
+import { useModalFocus } from "../../lib/useModalFocus";
 import type { Settings, ThemeSetting } from "../../lib/types";
 import { useSettings } from "../../stores/settings";
 import {
@@ -40,7 +40,6 @@ const input = `h-7 rounded-md border border-pill-border bg-search px-2 text-text
 const button = `h-7 shrink-0 rounded-md border border-pill-border bg-btn px-3 text-text hover:bg-seg-sel ${focusRing}`;
 const smallButton = `h-6 shrink-0 rounded-md border border-pill-border bg-btn px-2 text-sm text-text hover:bg-seg-sel ${focusRing}`;
 const hint = "text-sm text-text-2";
-const FOCUSABLE = 'button, input, select, textarea, [href], [tabindex]:not([tabindex="-1"])';
 
 const THEMES: { value: ThemeSetting; label: string }[] = [
   { value: "system", label: S.themeSystem },
@@ -536,11 +535,13 @@ function SectionContent({ section, version }: { section: SectionId; version: str
  * and numbers on Enter or blur; the interface size zooms the window at once).
  */
 export function SettingsDialog({ onClose }: { onClose: () => void }) {
-  useRestoreFocus();
+  const dialogRef = useRef<HTMLDivElement>(null);
+  // Tab stays inside, even after a press on the background; the hidden sections stay
+  // mounted (their drafts survive a switch) and are skipped.
+  useModalFocus(dialogRef);
   const error = useSettings((s) => s.error);
   const [version, setVersion] = useState<string | null>(null);
   const [section, setSection] = useState<SectionId>("general");
-  const dialogRef = useRef<HTMLDivElement>(null);
   const closeRef = useRef<HTMLButtonElement>(null);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
@@ -569,28 +570,6 @@ export function SettingsDialog({ onClose }: { onClose: () => void }) {
     };
   }, []);
 
-  const onKeyDown = (e: ReactKeyboardEvent) => {
-    if (e.key !== "Tab") return;
-    // The hidden sections stay mounted (their drafts survive a switch): skip them.
-    const items = Array.from(dialogRef.current?.querySelectorAll<HTMLElement>(FOCUSABLE) ?? []).filter(
-      (el) => !el.closest("[hidden]"),
-    );
-    if (items.length === 0) return;
-    const first = items[0];
-    const last = items[items.length - 1];
-    const active = document.activeElement;
-    if (!dialogRef.current?.contains(active)) {
-      e.preventDefault();
-      first.focus();
-    } else if (e.shiftKey && active === first) {
-      e.preventDefault();
-      last.focus();
-    } else if (!e.shiftKey && active === last) {
-      e.preventDefault();
-      first.focus();
-    }
-  };
-
   const onTabKeyDown = (e: ReactKeyboardEvent) => {
     const i = SECTIONS.indexOf(section);
     const next =
@@ -610,7 +589,7 @@ export function SettingsDialog({ onClose }: { onClose: () => void }) {
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-bg/70" onKeyDown={onKeyDown}>
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-bg/70">
       <div
         ref={dialogRef}
         role="dialog"

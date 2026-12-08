@@ -76,7 +76,8 @@ still open in code):
   recorder.
 
 Follow-ups: pending changes are not in plan 4's session snapshot and nothing asks before
-quitting with some; a SQL session opened while a switch runs may land on the old database
+quitting with some (DONE in #37: quitting with pending grid changes asks first; they stay
+out of the snapshot); a SQL session opened while a switch runs may land on the old database
 (`open_sql_session` reads it without the slot lock).
 
 Final polish: CI should run `cargo clippy --all-targets -- -D warnings` (the review wave
