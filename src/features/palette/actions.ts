@@ -29,11 +29,19 @@ export interface Action {
   title: string;
   /** Hidden when it returns false (default: always available). */
   when?: (ctx: ActionCtx) => boolean;
+  /**
+   * Why a listed action cannot run now (read it with `offReason`): its row shows the reason
+   * and is off, instead of the action vanishing with no word. Null or absent: it can run.
+   */
+  off?: (ctx: ActionCtx) => string | null;
   run: (ctx: ActionCtx) => void;
 }
 
 const t = strings.palette.action;
 const connected = (c: ActionCtx) => c.workspace?.status === "connected";
+/** Why an action that needs the backend is off: the workspace is not connected (yet). */
+const notConnected = (c: ActionCtx) =>
+  connected(c) ? null : c.workspace?.status === "connecting" ? strings.session.connecting : strings.session.disconnected;
 const queryTab = (c: ActionCtx) => (c.tab?.kind === "query" ? c.tab : null);
 /** The active table tab of a connected workspace (a disconnected one shows no tab content). */
 const tableTab = (c: ActionCtx) => (connected(c) && c.tab?.kind === "table" ? c.tab : null);
@@ -195,7 +203,20 @@ export const ACTIONS: Action[] = [
       if (table) useChrome.getState().requestReload(table.id);
     },
   },
+  // The Process List (server admin spec §A.2), on the connections that list their server's
+  // processes: not listed at all for the others; listed but off, with the reason, while the
+  // workspace is not connected. WorkspaceView owns the dialog (and the shortcut).
+  {
+    id: "processes.open",
+    title: t.processList,
+    when: (c) => c.workspace !== null && capabilitiesOf(c.workspace).processes,
+    off: notConnected,
+    run: () => useChrome.getState().requestProcessList(),
+  },
 ];
 
 export const visibleActions = (ctx: ActionCtx): Action[] =>
   ACTIONS.filter((a) => a.when?.(ctx) ?? true);
+
+/** Why the listed action `a` cannot run now (its row says it and is off), or null when it can. */
+export const offReason = (a: Action, ctx: ActionCtx): string | null => a.off?.(ctx) ?? null;

@@ -84,6 +84,12 @@ interface ChromeState {
   /** Requests to open the settings dialog (the sidebar's gear; App owns the dialog). */
   settingsRequest: number;
   requestSettings: () => void;
+  /**
+   * Requests to open the Process List of the workspace on screen (the palette's action;
+   * WorkspaceView owns the dialog and decides whether its connection has one).
+   */
+  processListRequest: number;
+  requestProcessList: () => void;
   /** Bumped when a run of a connection ended: its sidebar History reloads. */
   historyBumps: Record<string, number>;
   bumpHistory: (connectionId: string) => void;
@@ -143,6 +149,8 @@ export const useChrome = create<ChromeState>((set, get) => ({
   setMaximized: (maximized) => set({ maximized }),
   settingsRequest: 0,
   requestSettings: () => set((s) => ({ settingsRequest: s.settingsRequest + 1 })),
+  processListRequest: 0,
+  requestProcessList: () => set((s) => ({ processListRequest: s.processListRequest + 1 })),
   historyBumps: {},
   bumpHistory: (connectionId) => set((s) => ({ historyBumps: bump(s.historyBumps, connectionId) })),
   runRequests: {},

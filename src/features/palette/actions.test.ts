@@ -7,9 +7,9 @@ import { useChrome } from "../../stores/chrome";
 import { useGridViews } from "../../stores/gridViews";
 import { usePendingChanges } from "../../stores/pendingChanges";
 import type { Workspace } from "../../stores/workspaces";
-import { documentCapabilities, useWorkspaces } from "../../stores/workspaces";
+import { documentCapabilities, sqlCapabilities, useWorkspaces } from "../../stores/workspaces";
 import { registerEditorCommands } from "../editor/editorCommands";
-import { ACTIONS, type ActionCtx, visibleActions } from "./actions";
+import { ACTIONS, type ActionCtx, offReason, visibleActions } from "./actions";
 
 vi.mock("../../lib/ipc");
 
@@ -148,6 +148,7 @@ test("the palette actions with a shortcut are the keymap registry's actions of t
     "grid.discard",
     "grid.preview",
     "tab.reload",
+    "processes.open",
   ]);
   expect(ACTIONS.some((a) => "shortcut" in a)).toBe(false);
 });
@@ -299,4 +300,49 @@ test("Discard, Preview and Reload tab are table tab entries of a connected works
   const off = ids(ctx(tableWs({ status: "disconnected" })));
   for (const id of ["grid.discard", "grid.preview", "tab.reload"]) expect(off).not.toContain(id);
   expect(ids(ctx(tableWs()))).toEqual(expect.arrayContaining(["grid.discard", "grid.preview", "tab.reload"]));
+});
+
+// ---- Process list entry point (process list plan, Task 5) ----
+
+/** A connection that lists its server's processes, and the same one without it. */
+const WITH_PROCESSES: Capabilities = { ...sqlCapabilities("postgres"), processes: true };
+const WITHOUT_PROCESSES: Capabilities = { ...sqlCapabilities("postgres"), processes: false };
+
+test("palette_shows_process_list_only_with_the_capability", () => {
+  const t = strings.palette.action;
+  const ids = (c: ActionCtx) => visibleActions(c).map((a) => a.id);
+  const on = ctx(ws({ capabilities: WITH_PROCESSES }));
+  expect(titles(on)).toContain(t.processList);
+  const action = visibleActions(on).find((a) => a.title === t.processList);
+  // The keymap action's id: the palette shows its shortcut.
+  expect(action?.id).toBe("processes.open");
+  expect(isKeymapActionId("processes.open")).toBe(true);
+  expect(offReason(action!, on)).toBeNull();
+  // It asks the workspace view for its dialog.
+  useChrome.setState({ processListRequest: 0 });
+  action?.run(on);
+  expect(useChrome.getState().processListRequest).toBe(1);
+
+  // Without the capability the action is not listed at all, connected or not.
+  expect(ids(ctx(ws({ capabilities: WITHOUT_PROCESSES })))).not.toContain("processes.open");
+  expect(ids(ctx(ws({ capabilities: WITHOUT_PROCESSES, status: "disconnected" })))).not.toContain("processes.open");
+  expect(ids(ctx(ws({ dialect: "sqlite", capabilities: sqlCapabilities("sqlite") })))).not.toContain("processes.open");
+  expect(ids(ctx(ws({ dialect: null, capabilities: documentCapabilities })))).not.toContain("processes.open");
+  // Nor without a workspace (the connections screen).
+  expect(ids(ctx(null))).not.toContain("processes.open");
+});
+
+test("palette_process_list_is_off_with_a_reason_while_not_connected: listed, not hidden", () => {
+  for (const [status, reason] of [
+    ["disconnected", strings.session.disconnected],
+    ["connecting", strings.session.connecting],
+  ] as const) {
+    const c = ctx(ws({ capabilities: WITH_PROCESSES, status }));
+    const action = visibleActions(c).find((a) => a.id === "processes.open");
+    expect(action, status).toBeDefined();
+    expect(offReason(action!, c), status).toBe(reason);
+  }
+  // No other action is listed off today: they are hidden when they cannot run.
+  const c = ctx(ws({ capabilities: WITH_PROCESSES, status: "disconnected" }));
+  expect(visibleActions(c).filter((a) => offReason(a, c) !== null).map((a) => a.id)).toEqual(["processes.open"]);
 });

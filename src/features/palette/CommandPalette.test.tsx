@@ -12,7 +12,7 @@ import { useConnections } from "../../stores/connections";
 import { formatShortcut } from "../../lib/platform";
 import { usePendingChanges } from "../../stores/pendingChanges";
 import { DEFAULT_SETTINGS, useSettings } from "../../stores/settings";
-import { type Workspace, useWorkspaces } from "../../stores/workspaces";
+import { type Workspace, sqlCapabilities, useWorkspaces } from "../../stores/workspaces";
 import { registerEditorCommands } from "../editor/editorCommands";
 import { CommandPalette } from "./CommandPalette";
 
@@ -520,4 +520,50 @@ test("palette_closed_no_rerender: a closed palette does not re-render on workspa
   const open = renders;
   act(() => useWorkspaces.getState().openQueryTab("w1"));
   expect(renders).toBeGreaterThan(open);
+});
+
+// ---- Process list entry point (process list plan, Task 5) ----
+
+const WITH_PROCESSES = { ...sqlCapabilities("postgres"), processes: true };
+const processListOption = () =>
+  screen.queryAllByRole("option").find((o) => o.getAttribute("data-value") === "action:processes.open");
+
+test("palette_process_list_row: listed with its shortcut on a connection that has the capability, and it asks for the dialog", async () => {
+  useWorkspaces.setState({ workspaces: [workspace({ capabilities: WITH_PROCESSES })], activeWorkspaceId: "w1" });
+  useChrome.setState({ processListRequest: 0 });
+  const user = await openActions();
+  const row = processListOption() as HTMLElement;
+  expect(row).toHaveTextContent(strings.palette.action.processList);
+  expect(within(row).getByText("Ctrl+.")).toBeInTheDocument();
+  expect(row).toHaveAttribute("aria-disabled", "false");
+  await user.click(row);
+  expect(useChrome.getState().processListRequest).toBe(1);
+  expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+});
+
+test("palette_process_list_row: not listed without the capability", async () => {
+  await openActions();
+  expect(screen.getByText(strings.palette.action.newQuery)).toBeInTheDocument();
+  expect(processListOption()).toBeUndefined();
+  expect(screen.queryByText(strings.palette.action.processList)).not.toBeInTheDocument();
+});
+
+test("palette_process_list_row: off with its reason on a disconnected workspace; a press or Enter does nothing", async () => {
+  useWorkspaces.setState({
+    workspaces: [workspace({ capabilities: WITH_PROCESSES, status: "disconnected" })],
+    activeWorkspaceId: "w1",
+  });
+  useChrome.setState({ processListRequest: 0 });
+  const user = await openActions();
+  await user.type(screen.getByRole("combobox"), "process");
+  const row = processListOption() as HTMLElement;
+  expect(row).toHaveAttribute("aria-disabled", "true");
+  // The reason stands in the row, in place of the shortcut.
+  expect(within(row).getByText(strings.session.disconnected)).toBeInTheDocument();
+  expect(within(row).queryByText("Ctrl+.")).toBeNull();
+  await user.click(row);
+  await user.keyboard("{Enter}");
+  expect(useChrome.getState().processListRequest).toBe(0);
+  // The palette stays open: nothing ran.
+  expect(screen.getByRole("dialog", { name: strings.palette.label })).toBeInTheDocument();
 });
