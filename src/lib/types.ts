@@ -447,6 +447,8 @@ export interface Capabilities {
   structureEditing: boolean;
   /** Metrics boards (off everywhere until the feature ships). */
   boards: boolean;
+  /** ER diagrams (`schema_graph`): SQL drivers, while `TABLEMAX_EXPERIMENTAL=diagrams` is set. */
+  diagrams: boolean;
   /** The Process List; off everywhere until its dialog ships. */
   processes: boolean;
 }
@@ -475,6 +477,27 @@ export type ExecEvent =
   | { event: "statementFinished"; data: { index: number; outcome: StatementOutcome } }
   | { event: "statementFailed"; data: { index: number; error: AppError } }
   | { event: "batchFinished"; data: { cancelled: boolean } };
+
+// ---- File transfers: export and import (transfer/mod.rs) ----
+
+/**
+ * What a running transfer reports on its channel: `progress` at most every 200 ms, then
+ * exactly one final event (`finished`, `failed` or `cancelled`). `bytes`: written (export)
+ * or read (import); `totalBytes`: the file size when known (import); `line`: the file line
+ * a failure is about (1 = the first line).
+ */
+export type TransferEvent =
+  | { event: "progress"; data: { rows: number; bytes: number; totalBytes: number | null } }
+  | { event: "finished"; data: { rows: number; bytes: number; notes: string[] } }
+  | { event: "failed"; data: { rows: number; line: number | null; error: AppError } }
+  | { event: "cancelled"; data: { rows: number } };
+
+/** A started transfer: its job id (for `transferCancel`) and the file, for display only. */
+export interface TransferStart {
+  jobId: string;
+  fileName: string;
+  path: string;
+}
 
 // ---- Key-value family (driver/keyvalue.rs): Redis keys, values and console ----
 // A key travels in an escaped form (driver/redis/key.rs): UTF-8 text as is, "\\" for a
@@ -653,6 +676,52 @@ export interface DbRoutine {
   schema: string | null;
   name: string;
   kind: RoutineKind;
+}
+
+// ---- Schema graph for ER diagrams (driver/graph.rs) ----
+
+export interface GraphColumn {
+  name: string;
+  typeName: string;
+  nullable: boolean;
+}
+
+export interface GraphTable {
+  name: string;
+  /** In definition order. */
+  columns: GraphColumn[];
+  /** Empty when the table has none. */
+  primaryKey: string[];
+  /** Other unique keys: never the primary key again, never twice the same columns. */
+  uniqueKeys: string[][];
+}
+
+/** A foreign key of `table` (a table of the graph). */
+export interface GraphLink {
+  name: string;
+  table: string;
+  columns: string[];
+  /** null when the referenced table is in the graph's schema; else that other schema. */
+  refSchema: string | null;
+  /** May name a table absent from the graph (a dangling SQLite reference). */
+  refTable: string;
+  refColumns: string[];
+  /** `NO ACTION`, `RESTRICT`, `CASCADE`, `SET NULL` or `SET DEFAULT`, as the server reports. */
+  onUpdate: string;
+  onDelete: string;
+}
+
+/** Something the read could not fully read (a table listed without its columns). */
+export type GraphNote = { kind: "columnsUnreadable"; table: string; message: string };
+
+export interface SchemaGraph {
+  /** The schema read, resolved (`public`, the current database, `main`). */
+  schema: string;
+  /** Sorted by name. */
+  tables: GraphTable[];
+  /** Sorted by table, then name. */
+  links: GraphLink[];
+  notes: GraphNote[];
 }
 
 // ---- Metrics boards (boards.rs) ----
