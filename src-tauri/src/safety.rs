@@ -7,6 +7,8 @@ use crate::driver::Dialect;
 pub use crate::store::SafeMode;
 use crate::store::{ConnectionConfig, EnvTag};
 
+mod side_effects;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum StatementClass {
@@ -56,9 +58,12 @@ pub fn needs_confirmation(mode: SafeMode, classes: &[StatementClass]) -> Vec<usi
 ///
 /// and nothing in it (outside strings, quoted identifiers and comments) writes or locks:
 /// `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `INTO`, `LOCK`, a `REPLACE` that is not a
-/// function call, `FOR UPDATE | SHARE | NO KEY UPDATE | KEY SHARE`. Everything else is a
-/// `Write`: other statements, more code after a `;`, empty input, and anything the lexer
-/// cannot read (unterminated string, quoted identifier or comment).
+/// function call, `FOR UPDATE | SHARE | NO KEY UPDATE | KEY SHARE`, or a call of a
+/// built-in function with side effects (`pg_terminate_backend`, `nextval`, `GET_LOCK`,
+/// `load_extension`…: the per-dialect list and its rule are in [`side_effects`], the
+/// matching in [`calls_side_effect_function`]). Everything else is a `Write`: other
+/// statements, more code after a `;`, empty input, and anything the lexer cannot read
+/// (unterminated string, quoted identifier or comment).
 ///
 /// The keyword checks look at every depth, not only the top level (PostgreSQL also
 /// locks rows for a `FOR UPDATE` in a subquery). What is unknown here is lexed every
@@ -69,8 +74,8 @@ pub fn needs_confirmation(mode: SafeMode, classes: &[StatementClass]) -> Vec<usi
 ///   content as code, and as a plain comment ending at the first `*/` (a server below
 ///   the version, or MySQL for `/*M!`, skips it).
 ///
-/// A `SELECT` calling a function that writes (a user function, `nextval`, …) is still a
-/// `Read`: functions are not inspected.
+/// Limit: functions are known by name only. A `SELECT` calling a user-defined function
+/// that writes, or a function of an extension that is not in the list, is still a `Read`.
 pub fn classify(dialect: Dialect, sql: &str) -> StatementClass {
     let chars: Vec<char> = sql.chars().collect();
     for &lexing in lexings(dialect) {
@@ -89,8 +94,10 @@ enum Tok {
     Open,
     Close,
     Semi,
-    /// A string literal or a quoted identifier (never a keyword).
-    Quoted,
+    /// A string literal or a quoted identifier (never a keyword). Carries its text,
+    /// uppercased like a word, when it is short enough to be a name (see [`quoted`]):
+    /// `"pg_terminate_backend"(1)` calls the function.
+    Quoted(Option<String>),
     /// A number or a parameter (`$1`).
     Literal,
     /// Any other character (operators, `,`, `.`, `=`…).
@@ -185,6 +192,22 @@ fn skip_quoted(chars: &[char], mut i: usize, quote: char, backslash: bool) -> Op
     None
 }
 
+/// Longest quoted text kept as a possible function name: identifiers have at most 64
+/// characters in MySQL and 63 bytes in PostgreSQL, and no listed name comes close.
+const MAX_NAME_CHARS: usize = 64;
+
+/// The token of a string literal or quoted identifier with this `content` (the text
+/// between its quotes, escapes left as written: a listed name has nothing to escape).
+fn quoted(content: &[char]) -> Tok {
+    Tok::Quoted((content.len() <= MAX_NAME_CHARS).then(|| {
+        content
+            .iter()
+            .collect::<String>()
+            .trim()
+            .to_ascii_uppercase()
+    }))
+}
+
 fn starts_with(chars: &[char], i: usize, s: &str) -> bool {
     (i..).zip(s.chars()).all(|(j, c)| chars.get(j) == Some(&c))
 }
@@ -252,18 +275,19 @@ fn tokens(chars: &[char], lx: Lexing) -> Option<Vec<Tok>> {
         } else if c == '*' && next == Some('/') && in_exec {
             in_exec = false;
             i += 2;
-        } else if c == '\'' {
-            i = skip_quoted(chars, i + 1, '\'', lx.single_backslash)?;
-            out.push(Tok::Quoted);
-        } else if c == '"' {
-            i = skip_quoted(chars, i + 1, '"', mysql && lx.double_backslash)?;
-            out.push(Tok::Quoted);
-        } else if c == '`' && !pg {
-            i = skip_quoted(chars, i + 1, '`', false)?;
-            out.push(Tok::Quoted);
+        } else if c == '\'' || c == '"' || (c == '`' && !pg) {
+            let backslash = match c {
+                '\'' => lx.single_backslash,
+                '"' => mysql && lx.double_backslash,
+                _ => false,
+            };
+            let end = skip_quoted(chars, i + 1, c, backslash)?;
+            out.push(quoted(&chars[i + 1..end - 1]));
+            i = end;
         } else if c == '[' && lx.dialect == Dialect::Sqlite {
-            i += 1 + chars[i + 1..].iter().position(|&c| c == ']')? + 1;
-            out.push(Tok::Quoted);
+            let end = i + 1 + chars[i + 1..].iter().position(|&c| c == ']')?;
+            out.push(quoted(&chars[i + 1..end]));
+            i = end + 1;
         } else if c == '$' && pg {
             i += 1;
             if next.is_some_and(|c| c.is_ascii_digit()) {
@@ -282,7 +306,7 @@ fn tokens(chars: &[char], lx: Lexing) -> Option<Vec<Tok>> {
                     let delim = &chars[i - 1..=j];
                     let end = find(chars, j + 1, delim)?;
                     i = end + delim.len();
-                    out.push(Tok::Quoted);
+                    out.push(Tok::Quoted(None));
                 } else {
                     out.push(Tok::Punct('$'));
                 }
@@ -299,7 +323,7 @@ fn tokens(chars: &[char], lx: Lexing) -> Option<Vec<Tok>> {
             if pg && word == "E" && chars.get(i) == Some(&'\'') {
                 // PostgreSQL escape string: E'…' always takes backslash escapes.
                 i = skip_quoted(chars, i + 1, '\'', true)?;
-                out.push(Tok::Quoted);
+                out.push(Tok::Quoted(None));
             } else {
                 out.push(Tok::Word(word));
             }
@@ -325,15 +349,79 @@ fn is_word(t: &Tok, words: &[&str]) -> bool {
     matches!(t, Tok::Word(w) if words.contains(&w.as_str()))
 }
 
-/// True when a token writes or locks anywhere in the statement.
-fn writes_or_locks(toks: &[Tok]) -> bool {
+/// True when a token writes or locks anywhere in the statement, or the statement calls
+/// a function with side effects ([`calls_side_effect_function`]).
+fn writes_or_locks(dialect: Dialect, toks: &[Tok]) -> bool {
     toks.iter().enumerate().any(|(i, t)| {
         let next = toks.get(i + 1);
         is_word(t, &["INSERT", "UPDATE", "DELETE", "MERGE", "INTO", "LOCK"])
             || (is_word(t, &["REPLACE"]) && next != Some(&Tok::Open))
             || (is_word(t, &["FOR"])
                 && next.is_some_and(|n| is_word(n, &["UPDATE", "SHARE", "NO", "KEY"])))
+    }) || calls_side_effect_function(dialect, toks)
+}
+
+/// True when the statement uses a built-in function with side effects: one of the
+/// dialect's list in [`side_effects`], which states the rule and its limits.
+///
+/// A call is a name directly before a `(` (comments and whitespace are not tokens),
+/// at any depth (CTE, subquery, `WHERE`, `FROM f(…)`), compared without case. Only the
+/// last part of a qualified name counts (`pg_catalog.pg_terminate_backend`, but also a
+/// user function of that name in another schema), and a quoted name is a name
+/// (`"pg_terminate_backend"(1)`, MySQL `` `get_lock`(…) ``, SQLite `[load_extension](…)`;
+/// string quotes too: no query has a string right before a `(`).
+///
+/// Fails closed where the name cannot be compared:
+/// - PostgreSQL `U&"…"(…)`: its Unicode escapes are not decoded;
+/// - MySQL / MariaDB names with a non-ASCII character: their name lookup follows a
+///   collation, which can take an accented letter for the plain one.
+///
+/// Forms without a `(`: MariaDB `NEXT VALUE FOR seq` and `seq.nextval`, and the names
+/// in [`side_effects::bare`] (SQLite table-valued functions are tables too).
+fn calls_side_effect_function(dialect: Dialect, toks: &[Tok]) -> bool {
+    let name_at = |i: usize| match toks.get(i)? {
+        Tok::Word(w) => Some(w.as_str()),
+        Tok::Quoted(q) => q.as_deref(),
+        _ => None,
+    };
+    let listed = |name: &str| {
+        side_effects::is_listed(dialect, name) || (dialect == Dialect::MySql && !name.is_ascii())
+    };
+    toks.iter().enumerate().any(|(i, t)| match t {
+        Tok::Open => {
+            i > 0
+                && (name_at(i - 1).is_some_and(listed)
+                    || (dialect == Dialect::Postgres && is_unicode_quoted(&toks[..i])))
+        }
+        Tok::Word(w) if w == "NEXT" => {
+            is_word_at(toks, i + 1, "VALUE") && is_word_at(toks, i + 2, "FOR")
+        }
+        Tok::Word(_) | Tok::Quoted(Some(_)) => {
+            let name = name_at(i).unwrap_or_default();
+            side_effects::bare(dialect)
+                .iter()
+                .any(|b| name.eq_ignore_ascii_case(b))
+                || (dialect == Dialect::MySql
+                    && name == "NEXTVAL"
+                    && i > 0
+                    && toks[i - 1] == Tok::Punct('.'))
+        }
+        _ => false,
     })
+}
+
+fn is_word_at(toks: &[Tok], i: usize, word: &str) -> bool {
+    matches!(toks.get(i), Some(Tok::Word(w)) if w == word)
+}
+
+/// True when `toks` ends with a PostgreSQL Unicode-escaped identifier: `U&"…"`, with
+/// an optional `UESCAPE '…'`.
+fn is_unicode_quoted(toks: &[Tok]) -> bool {
+    let toks = match toks {
+        [head @ .., Tok::Word(w), Tok::Quoted(_)] if w == "UESCAPE" => head,
+        _ => toks,
+    };
+    matches!(toks, [.., Tok::Word(u), Tok::Punct('&'), Tok::Quoted(_)] if u == "U")
 }
 
 fn classify_tokens(dialect: Dialect, toks: &[Tok]) -> StatementClass {
@@ -354,7 +442,7 @@ fn classify_tokens(dialect: Dialect, toks: &[Tok]) -> StatementClass {
 
 fn is_read(dialect: Dialect, toks: &[Tok]) -> bool {
     match toks.first() {
-        Some(Tok::Word(w)) if w == "SHOW" => !writes_or_locks(toks),
+        Some(Tok::Word(w)) if w == "SHOW" => !writes_or_locks(dialect, toks),
         Some(Tok::Word(w)) if matches!(w.as_str(), "EXPLAIN" | "DESCRIBE" | "DESC") => {
             explain_is_read(dialect, &toks[1..])
         }
@@ -373,7 +461,7 @@ fn query_is_read(dialect: Dialect, toks: &[Tok]) -> bool {
         "TABLE" => dialect == Dialect::Postgres,
         _ => false,
     };
-    read && !writes_or_locks(toks)
+    read && !writes_or_locks(dialect, toks)
 }
 
 /// What follows `EXPLAIN` / `DESCRIBE` / `DESC`. A read only without `ANALYZE` (it runs
@@ -412,7 +500,7 @@ fn explain_is_read(dialect: Dialect, rest: &[Tok]) -> bool {
             };
         }
     }
-    query_is_read(dialect, rest) || (dialect == Dialect::MySql && is_bare_name(rest))
+    query_is_read(dialect, rest) || (dialect == Dialect::MySql && is_bare_name(dialect, rest))
 }
 
 /// Index of the `)` closing the `(` at `toks[0]`.
@@ -474,13 +562,13 @@ const STATEMENT_WORDS: &[&str] = &[
 
 /// `name`, `schema.name` (each part an unquoted non-keyword word or a quoted name), then
 /// at most one more such part (a column) or a pattern string, and nothing else.
-fn is_bare_name(toks: &[Tok]) -> bool {
+fn is_bare_name(dialect: Dialect, toks: &[Tok]) -> bool {
     let part = |t: Option<&Tok>| match t {
         Some(Tok::Word(w)) => !STATEMENT_WORDS.contains(&w.as_str()),
-        Some(Tok::Quoted) => true,
+        Some(Tok::Quoted(_)) => true,
         _ => false,
     };
-    if !part(toks.first()) || writes_or_locks(toks) {
+    if !part(toks.first()) || writes_or_locks(dialect, toks) {
         return false;
     }
     let mut i = 1;
@@ -829,6 +917,294 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// #374: a query calling a built-in function with side effects is a write.
+    #[test]
+    fn side_effect_functions_are_writes() {
+        check(
+            &[Dialect::Postgres],
+            &[
+                "SELECT pg_terminate_backend(1234)",
+                "SELECT pg_cancel_backend(1234)",
+                "select pg_reload_conf()",
+                "select pg_rotate_logfile()",
+                "select pg_switch_wal()",
+                "select pg_create_restore_point('before')",
+                "select pg_promote()",
+                "select pg_advisory_lock(1)",
+                "select pg_try_advisory_xact_lock_shared(1, 2)",
+                "select pg_advisory_unlock_all()",
+                "select set_config('search_path', 'x', false)",
+                "select nextval('s')",
+                "select setval('s', 1)",
+                "select lo_unlink(1234)",
+                "select lo_import('/etc/passwd')",
+                "select lo_export(1234, '/tmp/x')",
+                "select lowrite(0, 'x')",
+                "select pg_notify('jobs', 'go')",
+                "select pg_drop_replication_slot('s')",
+                "select * from pg_create_logical_replication_slot('s', 'pgoutput')",
+                "select * from pg_logical_slot_get_changes('s', null, null)",
+                "select pg_replication_origin_drop('o')",
+                "select pg_stat_reset()",
+                "select pg_stat_reset_shared('bgwriter')",
+                "select pg_stat_statements_reset()",
+                "select brin_summarize_new_values('i')",
+                "select query_to_xml('select pg_reload_conf()', true, true, '')",
+                "select * from ts_stat('select pg_reload_conf()::text::tsvector')",
+                "select * from dblink('dbname=x', 'delete from t') as t(a int)",
+                "select dblink_exec('delete from t')",
+                "select * from crosstab('select 1, 2, 3') as c(a int, b int)",
+                "select pg_start_backup('x')",
+            ],
+            Write,
+        );
+        check(
+            &[Dialect::MySql],
+            &[
+                "SELECT GET_LOCK('migrations', 10)",
+                "select release_lock('migrations')",
+                "select release_all_locks()",
+                "select nextval(s)",
+                "select setval(s, 100)",
+                "select next value for s",
+                "select NEXT /* c */ VALUE\nFOR s",
+                "select s.nextval",
+                "select db.s.nextval from dual",
+                "select group_replication_set_as_primary('uuid')",
+                "select asynchronous_connection_failover_reset()",
+                "select keyring_key_remove('k')",
+                "select service_get_write_locks('ns', 'l', 10)",
+                "select version_tokens_set('a=b')",
+                "select audit_log_rotate()",
+                "select spider_direct_sql('delete from t', '', 'srv \"s\"')",
+            ],
+            Write,
+        );
+        check(
+            &[Dialect::Sqlite],
+            &[
+                "SELECT load_extension('/tmp/evil.so')",
+                "select load_extension('/tmp/evil.so', 'init')",
+                "select writefile('/tmp/x', 'y')",
+                "select fts3_tokenizer('t', x'00')",
+                "select optimize(docs) from docs limit 1",
+                "select * from pragma_optimize",
+                "select * from pragma_optimize(0x10002)",
+                "select * from main.pragma_optimize",
+                "select * from \"pragma_optimize\"",
+            ],
+            Write,
+        );
+    }
+
+    /// #374: every way to write the call, and where it can hide.
+    #[test]
+    fn side_effect_function_calls_are_found_however_written() {
+        check(
+            &[Dialect::Postgres],
+            &[
+                "select PG_TERMINATE_BACKEND(1)",
+                "select Pg_Terminate_Backend(1)",
+                "select pg_catalog.pg_terminate_backend(1)",
+                "select PG_CATALOG . PG_TERMINATE_BACKEND (1)",
+                "select \"pg_terminate_backend\"(1)",
+                "select pg_catalog.\"pg_terminate_backend\"(1)",
+                "select \"pg_catalog\".\"pg_terminate_backend\" (1)",
+                "select pg_terminate_backend (1)",
+                "select pg_terminate_backend\n\t(1)",
+                "select pg_terminate_backend/**/(1)",
+                "select pg_terminate_backend /* a /* nested */ comment */ (1)",
+                "select pg_terminate_backend -- comment\n(1)",
+                "select \"pg_terminate_backend\" /* c */ (1)",
+                // Unicode-escaped identifiers are not decoded: any call through one.
+                "select U&\"pg\\005fterminate_backend\"(1)",
+                "select u&\"pg_terminate_backend\"(1)",
+                "select U&\"pg!005fterminate_backend\" UESCAPE '!' (1)",
+                "select pg_catalog.U&\"\\0070g_terminate_backend\"(1)",
+                // Anywhere in the query.
+                "select * from pg_terminate_backend(1)",
+                "select 1 where pg_terminate_backend(1)",
+                "select 1 from t order by pg_terminate_backend(1)",
+                "select (select pg_terminate_backend(1))",
+                "select * from (select pg_terminate_backend(pid) from pg_stat_activity) s",
+                "with k as (select pg_terminate_backend(1)) select * from k",
+                "with k as materialized (select 1) select pg_terminate_backend(1) from k",
+                "select 1 union all select pg_terminate_backend(1)",
+                "(select pg_terminate_backend(1))",
+                "values (pg_terminate_backend(1))",
+                "select coalesce(null, pg_terminate_backend(1))",
+                "select case when true then pg_terminate_backend(1) end",
+                "select pg_terminate_backend(pid) from pg_stat_activity where pid <> pg_backend_pid()",
+                "select 'x', pg_terminate_backend(1), 'y'",
+                "select $$x$$, pg_terminate_backend(1)",
+                "select 1 /* c */, pg_terminate_backend(1) -- c",
+                "explain select pg_terminate_backend(1)",
+                "explain (verbose) select pg_terminate_backend(1)",
+                "table t; select pg_terminate_backend(1)",
+            ],
+            Write,
+        );
+        check(
+            &[Dialect::MySql],
+            &[
+                "select get_lock ('a', 1)",
+                "select GET_LOCK/* c */('a', 1)",
+                "select get_lock # c\n('a', 1)",
+                "select `get_lock`('a', 1)",
+                "select `GET_LOCK` ('a', 1)",
+                // ANSI_QUOTES makes it an identifier.
+                "select \"get_lock\"('a', 1)",
+                "select 'get_lock'('a', 1)",
+                // Executable comments, read as code.
+                "select /*!50000 get_lock('a', 1) */",
+                "select get_lock /*!50000 ( */ 'a', 1)",
+                "select /*M!100100 get_lock*/('a', 1)",
+                // The name lookup follows a collation: not comparable here.
+                "select g\u{e9}t_lock('a', 1)",
+                "select `g\u{e9}t_lock`('a', 1)",
+                "select \u{17f}leep(1)",
+                "select * from t where id = (select get_lock('a', 1))",
+                "with k as (select get_lock('a', 1)) select * from k",
+                "select 1 from dual where get_lock('a', 1)",
+                "show databases where get_lock('a', 1)",
+                "show tables where release_all_locks() = 0",
+                "explain select get_lock('a', 1)",
+                "explain format=json select get_lock('a', 1)",
+                "describe select get_lock('a', 1)",
+                "select `s`.`nextval`",
+                "select s . nextval",
+            ],
+            Write,
+        );
+        check(
+            &[Dialect::Sqlite],
+            &[
+                "select LOAD_EXTENSION('x')",
+                "select load_extension /* c */ ('x')",
+                "select \"load_extension\"('x')",
+                "select [load_extension]('x')",
+                "select `load_extension`('x')",
+                "select 'load_extension'('x')",
+                "with k as (select load_extension('x')) select * from k",
+                "select * from t where a = (select load_extension('x'))",
+                "explain query plan select load_extension('x')",
+                "select * from PRAGMA_OPTIMIZE",
+                "select * from [pragma_optimize]",
+                "select * from t, pragma_optimize(-1)",
+            ],
+            Write,
+        );
+        // Each one asks for a confirmation in confirmWrites, the mode of a prod connection.
+        for (d, sql) in [
+            (Dialect::Postgres, "SELECT pg_terminate_backend(1234)"),
+            (Dialect::Postgres, "SELECT pg_cancel_backend(1234)"),
+            (Dialect::MySql, "SELECT GET_LOCK('a', 1)"),
+            (Dialect::Sqlite, "SELECT load_extension('x')"),
+        ] {
+            assert_eq!(
+                needs_confirmation(SafeMode::ConfirmWrites, &[classify(d, sql)]),
+                [0],
+                "{d:?}: {sql:?}"
+            );
+        }
+    }
+
+    /// #374: the list is by dialect and by name; what is not a call of a listed
+    /// function stays a read, user-defined functions included (they are not known).
+    #[test]
+    fn other_function_calls_stay_reads() {
+        check(
+            &ALL,
+            &[
+                "select my_function(1)",
+                "select app.my_function(1) from t",
+                "select count(*), max(a), coalesce(b, 0) from t group by c",
+                "select lower(name) from t where length(name) > 3",
+                "with \"x\"(a) as (select 1) select a from \"x\"",
+                "select * from (values (1)) \"v\"(a)",
+                // Names in strings, comments and without a call.
+                "select 'pg_terminate_backend(1)'",
+                "select 'select get_lock(''a'', 1)'",
+                "select 'load_extension(' || name || ')' from t",
+                "select 1 -- pg_terminate_backend(1)",
+                "select 1 /* get_lock('a', 1) load_extension('x') */",
+                "select nextval, setval, get_lock, load_extension from t",
+                "select t.setval from t",
+                "select \"pg_terminate_backend\" from t",
+                "select pg_terminate_backend from t where get_lock in (1, 2)",
+                "select a as pg_terminate_backend from t",
+                // Longer and shorter names.
+                "select pg_terminate_backend_log(1)",
+                "select my_pg_terminate_backend(1)",
+                "select xnextval('s')",
+                "select get_lock_count(1)",
+                "select load_extension_list()",
+                "select next_value from t",
+                "select next, value from t",
+            ],
+            Read,
+        );
+        check(
+            &[Dialect::Postgres],
+            &[
+                // Readers, waits and session-private effects are not listed.
+                "select currval('s'), lastval()",
+                "select current_setting('search_path')",
+                "select pg_sleep(1)",
+                "select pg_backend_pid(), txid_current(), now(), random()",
+                "select pg_read_file('postgresql.conf')",
+                "select * from pg_ls_dir('.')",
+                "select lo_get(1234)",
+                "select pg_is_in_recovery(), pg_current_wal_lsn()",
+                "select pg_size_pretty(pg_database_size(current_database()))",
+                "select * from pg_stat_get_activity(null)",
+                "select pg_stat_clear_snapshot()",
+                "select pg_try_advisory(1)",
+                // Other dialects' functions are unknown names here.
+                "select get_lock('a', 1)",
+                "select load_extension('x')",
+                "select U&\"d\\0061t\\+000061\" from t",
+                "select u & \"mask\" from t",
+                // Not PostgreSQL syntax, and no call either.
+                "select s.nextval from s",
+                "select pragma_optimize from t",
+            ],
+            Read,
+        );
+        check(
+            &[Dialect::MySql],
+            &[
+                "select sleep(1)",
+                "select benchmark(10, md5('a'))",
+                "select is_free_lock('a'), is_used_lock('a')",
+                "select load_file('/etc/hostname')",
+                "select last_insert_id(), uuid(), uuid_short(), connection_id()",
+                "select lastval(s), previous value for s",
+                "select group_replication_get_write_concurrency()",
+                "select pg_terminate_backend(1)",
+                "select load_extension('x')",
+                "select `nextval` from t",
+                "select nextval from t",
+            ],
+            Read,
+        );
+        check(
+            &[Dialect::Sqlite],
+            &[
+                "select * from pragma_table_info('t')",
+                "select name from pragma_index_list('t')",
+                "select * from pragma_function_list",
+                "select readfile('x')",
+                "select fts3_tokenizer from t",
+                "select random(), changes(), last_insert_rowid(), sqlite_version()",
+                "select pg_terminate_backend(1)",
+                "select get_lock('a', 1)",
+                "select s.nextval from s",
+            ],
+            Read,
+        );
     }
 
     #[test]
