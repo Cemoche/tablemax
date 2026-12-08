@@ -333,6 +333,19 @@ rattachées à l'epic #6.
     `needs_confirmation(mode, …)` demande (`Admin` compté comme `Write`). Pour lancer `FLUSHDB`
     sur une base `prod`, il faut donc passer explicitement le safe mode de la connexion à `Off`,
     puis confirmer.
+  - **Amendement 2026-12-08 (revue de sécurité de la PR #475, issue #301) — scripts.** `EVAL`,
+    `EVALSHA`, `FCALL` et `FUNCTION LOAD` (avec ou sans `REPLACE`) sont `Admin` ; `EVAL_RO`,
+    `EVALSHA_RO`, `FCALL_RO` sont `Write` ; `SCRIPT KILL` et `FUNCTION KILL` sont `Write`. Raison :
+    un script peut appeler toute commande sans le drapeau `noscript` (`FLUSHALL`, `FLUSHDB`,
+    `SWAPDB`, `KEYS`, `MIGRATE`, `RESTORE`, `SLOWLOG RESET`, `MEMORY PURGE`, l'administration de
+    `CLUSTER`) : classé `Write`, il contournait le refus des `Admin` sur `prod` derrière une simple
+    confirmation d'écriture, et pour `EVALSHA` / `FCALL` la confirmation ne peut même pas montrer
+    le code. Les variantes `_RO` n'écrivent pas mais lancent `KEYS` ou une boucle sans fin (`BUSY`
+    pour tous les clients) : jamais des lectures. `SCRIPT KILL` / `FUNCTION KILL` n'arrêtent qu'un
+    script qui n'a pas encore écrit et sont le remède à un script emballé : ils ne doivent pas
+    être refusés sur `prod`. Cet amendement remplace les mentions contraires ci-dessus (`EVAL_RO`,
+    `FCALL_RO` en `Read` ; `EVAL`, `EVALSHA`, `FCALL` en `Write` ; `SCRIPT KILL`, `FUNCTION KILL`
+    en `Admin`).
 - **R12 — Historique sans secret.** Les commandes de la console et les suppressions de clé
   (`UNLINK "…"`) vont dans `query_history` ; jamais `AUTH`, `HELLO … AUTH`, `ACL SETUSER`,
   `CONFIG SET` de `requirepass` / `masterauth` / `masteruser` / `tls-key-file-pass` /

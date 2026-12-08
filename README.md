@@ -156,6 +156,24 @@ asked at each connect), never in `app.db`.
   bottom: **+** (new SQL tab), **⌄** (New SQL query, Refresh) and the schema picker.
 - **Tabs**: capsules sharing the bar, back / forward arrows (`Alt+←` / `Alt+→`), the list of
   all tabs (**⌄**). Right-click a tab for New tab / Close / Close others / Rename… (`F2`).
+- **Split view**: a workspace can show two panes, side by side or stacked, each with its own tab
+  bar (two panes at most, both on the same connection). Split with the button at the right end
+  of the tab bar, `Ctrl+Shift+D`, a tab's right-click menu (**Split Right**), or the palette
+  (**Split Pane Right** / **Split Pane Down**); the same button, shortcut or **Close Split Pane**
+  ends it, and no tab is closed when it ends. A new split opens a new SQL tab in the new pane
+  (an empty pane when the connection has no SQL editor). **Move to Other Pane** (tab menu) or
+  **Move Tab to Other Pane** (palette) sends a tab across; **Focus Other Pane** (`F6` /
+  `Shift+F6`, also in the palette) moves the focus. The focused pane has a filled tab capsule,
+  the other an outlined one; clicking in a pane focuses it. Shortcuts and the toolbar
+  (Discard, Preview, Commit, `Ctrl+S`, `Ctrl+I`…) act on the focused pane's tab only. Opening a
+  table from the sidebar or the palette uses the focused pane (or focuses the pane that has it
+  open already); each pane has its own preview tab. Drag the separator (or focus it and use the
+  arrow keys, `Home` / `End`; double-click for 50 / 50): each pane keeps a minimum size. Pending
+  changes, running queries and unsaved text survive splitting, moving and closing the split.
+  The layout (direction, share, focused pane, the tab shown in each pane, the pane of each tab)
+  is saved in the session and comes back at the next start; a version without split view opens
+  the same session with all tabs in one pane. Not supported yet: dragging tabs between panes,
+  more than two panes, panes of different connections (see the windowing spec).
 - **Open anything** (`Ctrl+P`): tables, views, tabs and connections; type `>` first for
   the actions (each with its shortcut).
 
@@ -432,6 +450,8 @@ Fedora/RHEL hosts work as is.
 
 `scripts/test-dbs.sh up|down|env` manages PostgreSQL 16 (port 54321), MySQL 8.4 (33061),
 MariaDB 11.4 (33062), MongoDB 7.0 (27117; users `root` and `reader`, read only on
+`tablemax_test`), ClickHouse 25.8 (HTTP on 18123, HTTPS on 18443 with the test
+certificate; users `tablemax` and `reader`, `readonly = 1` with `SELECT` on
 `tablemax_test`) and a test sshd (2222, user `tunnel`) via `docker-compose.test.yml`
 (project `tablemax-test`). `up` first runs `scripts/test-secrets.sh`, which generates the
 throwaway TLS certificates and SSH keys into `.test-secrets/` (gitignored; existing keys
@@ -441,17 +461,30 @@ The test sshd host keys (Ed25519 and ECDSA) are generated once in `.test-secrets
 so their fingerprints survive image rebuilds. `pnpm demo:db` seeds a demo database and
 registers demo connections.
 
+SQL Server 2022 is part of the stack on demand only: it needs about 2 GB of RAM and its
+image (2 GB on disk) exists for amd64 only. `TABLEMAX_TEST_SQLSERVER=1 pnpm test:rust` (or
+`TABLEMAX_TEST_SQLSERVER=1 scripts/test-dbs.sh up`, then the same variable for `env`) starts
+the `mssql` service on port 14331 and seeds it from `tests/docker/mssql-init.sql`: databases
+`tablemax_test` and `tablemax_other`, logins `sa` and `reader` (read only on
+`tablemax_test`), both with the fake test password `Tablemax-test-1`. Without the variable
+the container is not started and the SQL Server tests skip (`cargo test -- --nocapture`
+shows the message). The image is Microsoft's Developer edition, free for development and
+tests only; starting it accepts its licence terms (`ACCEPT_EULA=Y` in
+`docker-compose.test.yml`). `scripts/test-dbs.sh down` stops it with the rest.
+
 ### Two worktrees side by side
 
 Each checkout has its own `.test-secrets/`. To run the tests of two worktrees at the same
 time, give the second one its own compose project and host ports (the defaults are
-`tablemax-test`, 54321, 33061, 33062, 2222 and 27117), and keep them set for every
-command:
+`tablemax-test`, 54321, 33061, 33062, 2222 and 27117, then 18123 and 18443 for
+ClickHouse; plus `TABLEMAX_TEST_MSSQL_PORT`, default 14331, when both run SQL Server), and
+keep them set for every command:
 
 ```bash
 export TABLEMAX_TEST_PROJECT=tablemax-test-b TABLEMAX_TEST_PG_PORT=55321 \
   TABLEMAX_TEST_MYSQL_PORT=34061 TABLEMAX_TEST_MARIADB_PORT=34062 TABLEMAX_TEST_SSH_PORT=3222 \
-  TABLEMAX_TEST_MONGO_PORT=27217
+  TABLEMAX_TEST_MONGO_PORT=27217 \
+  TABLEMAX_TEST_CLICKHOUSE_PORT=19123 TABLEMAX_TEST_CLICKHOUSE_TLS_PORT=19443
 pnpm test:rust               # `env` then exports URLs with these ports
 scripts/test-dbs.sh down     # stops this project only
 ```
