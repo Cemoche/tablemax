@@ -9,6 +9,7 @@ pub mod processes;
 pub mod query;
 pub mod sql;
 pub mod sqlite;
+pub mod sqlserver;
 pub mod tls;
 
 use std::net::SocketAddr;
@@ -36,6 +37,7 @@ pub enum DriverKind {
     MySql,
     MariaDb,
     Sqlite,
+    SqlServer,
     MongoDb,
 }
 
@@ -54,6 +56,7 @@ impl DriverKind {
         match self {
             DriverKind::Postgres => Some(Dialect::Postgres),
             DriverKind::MySql | DriverKind::MariaDb => Some(Dialect::MySql),
+            DriverKind::SqlServer => Some(Dialect::SqlServer),
             DriverKind::Sqlite => Some(Dialect::Sqlite),
             DriverKind::MongoDb => None,
         }
@@ -291,8 +294,8 @@ impl AnySession {
     }
 }
 
-/// What the interface may offer on a connection, by driver kind.
-#[derive(Serialize, Clone, Copy, PartialEq, Debug)]
+/// What the interface may offer on a connection, by driver kind. `Default`: nothing.
+#[derive(Serialize, Clone, Copy, PartialEq, Debug, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct Capabilities {
     pub sql_editor: bool,
@@ -361,6 +364,18 @@ pub fn capabilities(kind: DriverKind) -> Capabilities {
             throughput: false,
             ..sql
         },
+        // What PostgreSQL offers, named one by one: a capability another plan adds stays
+        // off on SQL Server until that plan's own SQL Server task turns it on here.
+        DriverKind::SqlServer => Capabilities {
+            sql_editor: true,
+            grid_editing: true,
+            routines: true,
+            ddl: true,
+            foreign_keys: true,
+            database_switch: true,
+            throughput: true,
+            ..Capabilities::default()
+        },
         DriverKind::MongoDb => Capabilities {
             sql_editor: false,
             grid_editing: false,
@@ -390,6 +405,10 @@ pub async fn connect(params: &ConnectParams) -> AppResult<AnySession> {
         },
         DriverKind::Postgres => postgres::connect_postgres(params).await,
         DriverKind::MySql | DriverKind::MariaDb => mysql::connect_mysql(params).await,
+        DriverKind::SqlServer => {
+            crate::flags::ensure_sqlserver_enabled(crate::flags::experimental("sqlserver"))?;
+            sqlserver::connect_sqlserver(params).await
+        }
     }?;
     Ok(AnySession::Sql(session))
 }
@@ -416,6 +435,71 @@ mod tests {
         let out = format!("{:?}", params);
         assert!(!out.contains("s3cret-value"));
         assert!(out.contains("<redacted>"));
+    }
+
+    #[test]
+    fn driver_kind_wire_name() {
+        let json = |kind: DriverKind| serde_json::to_value(kind).unwrap();
+        assert_eq!(json(DriverKind::SqlServer), serde_json::json!("sqlServer"));
+        let kind: DriverKind = serde_json::from_value(serde_json::json!("sqlServer")).unwrap();
+        assert_eq!(kind, DriverKind::SqlServer);
+        assert_eq!(kind.dialect(), Some(Dialect::SqlServer));
+        assert_eq!(
+            serde_json::to_value(Dialect::SqlServer).unwrap(),
+            serde_json::json!("sqlServer")
+        );
+        // Not another spelling, and the names stored in `app.db` did not move.
+        for other in ["sqlserver", "SqlServer", "mssql"] {
+            assert!(serde_json::from_value::<DriverKind>(serde_json::json!(other)).is_err());
+        }
+        for (kind, name) in [
+            (DriverKind::Postgres, "postgres"),
+            (DriverKind::MySql, "mySql"),
+            (DriverKind::MariaDb, "mariaDb"),
+            (DriverKind::Sqlite, "sqlite"),
+            (DriverKind::MongoDb, "mongoDb"),
+        ] {
+            assert_eq!(json(kind), serde_json::json!(name));
+        }
+    }
+
+    /// Until the driver exists (Task 8), connecting is refused with an explanation: no
+    /// panic, and nothing is dialed (nothing listens on port 1: trying would be a
+    /// Connection error).
+    #[tokio::test]
+    async fn sqlserver_connect_is_explained_until_built() {
+        let params = ConnectParams {
+            kind: DriverKind::SqlServer,
+            host: "127.0.0.1".into(),
+            port: 1,
+            user: "sa".into(),
+            password: Some("s3cret-value".into()),
+            database: None,
+            sqlite_path: None,
+            ssl: SslConfig::default(),
+            dial: None,
+            mongo: None,
+            traffic: None,
+        };
+        let err = sqlserver::connect_sqlserver(&params)
+            .await
+            .err()
+            .expect("no SQL Server driver yet");
+        assert_eq!(err.kind, ErrorKind::Invalid);
+        assert_eq!(err.message, "the SQL Server driver is not built yet");
+        // Through `connect`: the experimental flag first, then the same refusal.
+        let err = connect(&params)
+            .await
+            .err()
+            .expect("no SQL Server driver yet");
+        assert_eq!(err.kind, ErrorKind::Invalid);
+        let expected = if crate::flags::experimental("sqlserver") {
+            "not built yet"
+        } else {
+            "SQL Server support is experimental"
+        };
+        assert!(err.message.contains(expected), "{}", err.message);
+        assert!(!err.message.contains("s3cret-value"));
     }
 
     #[test]
@@ -451,6 +535,34 @@ mod tests {
                 "{kind:?}"
             );
         }
+        // SQL Server offers what PostgreSQL does and nothing else: the flags that are on
+        // are named here, so a capability another plan adds stays off without a line here.
+        let sql_server = serde_json::to_value(capabilities(DriverKind::SqlServer)).unwrap();
+        let sql_server = sql_server.as_object().unwrap();
+        assert!(sql_server.values().all(serde_json::Value::is_boolean));
+        let mut on: Vec<&str> = sql_server
+            .iter()
+            .filter(|(_, v)| **v == serde_json::Value::Bool(true))
+            .map(|(k, _)| k.as_str())
+            .collect();
+        on.sort_unstable();
+        assert_eq!(
+            on,
+            [
+                "databaseSwitch",
+                "ddl",
+                "foreignKeys",
+                "gridEditing",
+                "routines",
+                "sqlEditor",
+                "throughput"
+            ]
+        );
+        assert!(!structure_editing_ready(DriverKind::SqlServer));
+        // `Default` offers nothing.
+        let nothing = serde_json::to_value(Capabilities::default()).unwrap();
+        let nothing = nothing.as_object().unwrap();
+        assert!(nothing.values().all(|v| *v == serde_json::Value::Bool(false)));
         // A file has no network traffic to count (#112).
         assert_eq!(
             capabilities(DriverKind::Sqlite),

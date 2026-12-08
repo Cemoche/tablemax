@@ -340,6 +340,7 @@ async fn connect(
     tunnel: Option<&SshTunnel>,
     traffic: Option<&Arc<Traffic>>,
 ) -> AppResult<AnySession> {
+    check_sqlserver_config(cfg)?;
     check_mongo_config(cfg)?;
     let mut params = connect_params(cfg, password, tunnel);
     if tunnel.is_none() && counted(cfg) {
@@ -384,6 +385,57 @@ fn connect_params(
         mongo: cfg.mongo.clone(),
         traffic: None,
     }
+}
+
+/// [`check_sqlserver_config_with`] with the `sqlserver` experimental flag.
+fn check_sqlserver_config(cfg: &ConnectionConfig) -> AppResult<()> {
+    check_sqlserver_config_with(cfg, crate::flags::experimental("sqlserver"))
+}
+
+/// The CA file extensions the SQL Server driver reads.
+const SQLSERVER_CA_EXTENSIONS: [&str; 3] = ["pem", "crt", "der"];
+
+/// Refuses a SQL Server connection (to save, to test or to open) while the feature is off
+/// (`enabled`), with a TLS mode the driver does not offer, a client certificate or key, a
+/// CA file that is not a `.pem`, `.crt` or `.der`, a named instance (`host\INSTANCE`) or
+/// port 0. Each message says what to change. Other drivers pass.
+fn check_sqlserver_config_with(cfg: &ConnectionConfig, enabled: bool) -> AppResult<()> {
+    if cfg.kind != DriverKind::SqlServer {
+        return Ok(());
+    }
+    crate::flags::ensure_sqlserver_enabled(enabled)?;
+    let invalid = |message: &str| Err(AppError::new(ErrorKind::Invalid, message));
+    if !driver::tls::ssl_modes_for(cfg.kind).contains(&cfg.ssl.mode) {
+        return invalid(
+            "SQL Server connections support the TLS modes disable, prefer, require and verify-full only",
+        );
+    }
+    if cfg.ssl.cert_file.is_some() || cfg.ssl.key_file.is_some() {
+        return invalid(
+            "SQL Server connections do not use a client certificate or key: remove them from the TLS settings",
+        );
+    }
+    if let Some(ca) = &cfg.ssl.ca_file {
+        let extension = Path::new(ca).extension().and_then(|e| e.to_str());
+        let known = extension
+            .is_some_and(|e| SQLSERVER_CA_EXTENSIONS.iter().any(|k| e.eq_ignore_ascii_case(k)));
+        if !known {
+            return invalid(
+                "the CA file of a SQL Server connection must be one certificate in a .pem, .crt or .der file",
+            );
+        }
+    }
+    if cfg.host.contains('\\') {
+        return invalid(
+            "named instances are not supported yet: give the instance's port instead",
+        );
+    }
+    if cfg.port == 0 {
+        return invalid(
+            "the port of a SQL Server connection cannot be 0: give the server's port (1433 by default)",
+        );
+    }
+    Ok(())
 }
 
 /// [`check_mongo_config_with`] with the `mongodb` experimental flag.
@@ -435,21 +487,29 @@ async fn sql_only(session: AnySession) -> AppResult<Arc<dyn Session>> {
     }
 }
 
+/// The statement that reads the database a connection is on, for the engines whose
+/// connection lands on a database nobody named (PostgreSQL: the one named like the user;
+/// SQL Server: the login's default database). `None` for the others.
+fn current_database_sql(kind: DriverKind) -> Option<&'static str> {
+    match kind {
+        DriverKind::Postgres => Some("SELECT current_database()::text"),
+        DriverKind::SqlServer => Some("SELECT DB_NAME()"),
+        _ => None,
+    }
+}
+
 /// The database a freshly opened browse connection is on: the configured one, else (for
-/// PostgreSQL, which then connects to the database named like the user) asked from the
-/// server. Best effort: `None` when unknown.
+/// PostgreSQL and SQL Server, see [`current_database_sql`]) asked from the server. Best
+/// effort: `None` when unknown.
 async fn opened_database(cfg: &ConnectionConfig, browse: &AnySession) -> Option<String> {
     use crate::value::CellValue;
     if let Some(db) = non_empty(cfg.database.as_deref()) {
         return Some(db.to_string());
     }
-    if cfg.kind != DriverKind::Postgres {
-        return None;
-    }
     let out = browse
         .sql()
         .ok()?
-        .execute("SELECT current_database()::text")
+        .execute(current_database_sql(cfg.kind)?)
         .await
         .ok()?;
     match out.result?.rows.into_iter().next()?.into_iter().next()? {
@@ -636,6 +696,7 @@ impl SessionManager {
         password: Option<String>,
         ssh_secret: Option<String>,
     ) -> AppResult<ConnectionConfig> {
+        check_sqlserver_config(&cfg)?;
         check_mongo_config(&cfg)?;
         let (st, sec) = (self.store.clone(), self.secrets.clone());
         blocking(move || store::save_connection(&st, sec.as_ref(), cfg, password, ssh_secret)).await
@@ -806,6 +867,8 @@ impl SessionManager {
         accept_fingerprint: Option<String>,
         traffic: Arc<Traffic>,
     ) -> AppResult<Option<Arc<SshTunnel>>> {
+        // A SQL Server connection that would be refused never reaches the SSH server.
+        check_sqlserver_config(cfg)?;
         let Some(ssh) = ssh_of(cfg) else {
             return Ok(None);
         };
@@ -1549,9 +1612,9 @@ impl SessionManager {
     }
 
     /// [`Self::open_sql_session`] on `database` instead of the workspace's current one
-    /// (PostgreSQL only; Invalid elsewhere): a query tab reopens a lost session on the
-    /// database its session was opened on, even after the workspace switched. A
-    /// database that does not exist is NotFound.
+    /// (where the connection switches database; Invalid elsewhere): a query tab reopens a
+    /// lost session on the database its session was opened on, even after the workspace
+    /// switched. A database that does not exist is NotFound.
     pub async fn open_sql_session_on(
         &self,
         workspace_id: &str,
@@ -1562,7 +1625,7 @@ impl SessionManager {
             if !driver::capabilities(r.config.kind).database_switch {
                 return Err(AppError::new(
                     ErrorKind::Invalid,
-                    "only PostgreSQL connections switch database; use the schema instead",
+                    "this connection does not switch database; use the schema instead",
                 ));
             }
             if db.trim().is_empty() {
@@ -1806,8 +1869,9 @@ impl SessionManager {
             .await
     }
 
-    /// PostgreSQL only: moves the workspace's browse connection to `database` (same
-    /// host, user, TLS, secrets already held by the workspace, same SSH tunnel). SQL
+    /// Where `Capabilities::database_switch` is on (PostgreSQL, SQL Server): moves the
+    /// workspace's browse connection to `database` (same host, user, TLS, secrets
+    /// already held by the workspace, same SSH tunnel). SQL
     /// sessions opened from now on use it too; the ones already open keep their
     /// connection and database. The workspace's cached catalogs are dropped.
     ///
@@ -1822,7 +1886,7 @@ impl SessionManager {
         if !driver::capabilities(r.config.kind).database_switch {
             return Err(AppError::new(
                 ErrorKind::Invalid,
-                "only PostgreSQL connections switch database; use the schema instead",
+                "this connection does not switch database; use the schema instead",
             ));
         }
         if database.trim().is_empty() {
@@ -2948,6 +3012,7 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(e.kind, ErrorKind::Invalid);
+        assert_eq!(e.message, "this connection does not switch database; use the schema instead");
         assert_eq!(
             fx.mgr.databases_list(&ws.workspace_id).await.unwrap(),
             ["main"]
@@ -2961,13 +3026,14 @@ mod tests {
         );
         let cat = fx.mgr.catalog(&ws.workspace_id, None, false).await.unwrap();
         assert_eq!(cat.schema.as_deref(), Some("main"));
-        // A SQL session on an explicit database is PostgreSQL only.
+        // A SQL session on an explicit database: only where the connection switches.
         let e = fx
             .mgr
             .open_sql_session_on(&ws.workspace_id, Some("other"))
             .await
             .unwrap_err();
         assert_eq!(e.kind, ErrorKind::Invalid);
+        assert_eq!(e.message, "this connection does not switch database; use the schema instead");
         assert!(
             fx.mgr
                 .open_sql_session_on(&ws.workspace_id, None)
@@ -3956,6 +4022,196 @@ mod tests {
         // A result within the bound passes through untouched.
         let ok = with_ssh_timeout(async { Ok::<_, AppError>(7) }).await;
         assert_eq!(ok.unwrap(), 7);
+    }
+
+    fn sqlserver_cfg() -> ConnectionConfig {
+        let mut c = cfg(DriverKind::SqlServer, PasswordMode::Ask);
+        c.host = "db.example.com".into();
+        c.port = 1433;
+        c
+    }
+
+    #[test]
+    fn check_sqlserver_config_refuses() {
+        let ok = sqlserver_cfg();
+        check_sqlserver_config_with(&ok, true).unwrap();
+        // The flag first: nothing else is looked at while it is off.
+        let err = check_sqlserver_config_with(&ok, false).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Invalid);
+        assert!(
+            err.message.contains("TABLEMAX_EXPERIMENTAL=sqlserver"),
+            "{}",
+            err.message
+        );
+
+        // Each refusal is Invalid and says what to change.
+        let refused = |change: &dyn Fn(&mut ConnectionConfig), says: &str| {
+            let mut c = sqlserver_cfg();
+            change(&mut c);
+            let err = check_sqlserver_config_with(&c, true).unwrap_err();
+            assert_eq!(err.kind, ErrorKind::Invalid, "{says}");
+            assert!(err.message.contains(says), "{}", err.message);
+        };
+        refused(
+            &|c| c.ssl.mode = SslMode::VerifyCa,
+            "disable, prefer, require and verify-full only",
+        );
+        refused(
+            &|c| c.ssl.cert_file = Some("/certs/client.pem".into()),
+            "remove them from the TLS settings",
+        );
+        refused(
+            &|c| c.ssl.key_file = Some("/certs/client.key".into()),
+            "remove them from the TLS settings",
+        );
+        for ca in ["/certs/ca.p12", "/certs/ca.pfx", "/certs/ca", "/certs/ca.pem.bak", ""] {
+            refused(
+                &|c| c.ssl.ca_file = Some(ca.into()),
+                "in a .pem, .crt or .der file",
+            );
+        }
+        for host in ["srv\\SQLEXPRESS", "10.0.0.5\\INST", "\\\\srv\\pipe\\sql"] {
+            refused(
+                &|c| c.host = host.into(),
+                "give the instance's port instead",
+            );
+        }
+        refused(&|c| c.port = 0, "give the server's port (1433 by default)");
+
+        // What the driver offers passes.
+        let accepted = |change: &dyn Fn(&mut ConnectionConfig)| {
+            let mut c = sqlserver_cfg();
+            change(&mut c);
+            check_sqlserver_config_with(&c, true).unwrap();
+        };
+        for mode in [
+            SslMode::Disable,
+            SslMode::Prefer,
+            SslMode::Require,
+            SslMode::VerifyFull,
+        ] {
+            accepted(&|c| c.ssl.mode = mode);
+        }
+        for ca in ["/certs/ca.pem", "/certs/ca.crt", "/certs/ca.der", "ca.PEM", "my.ca.Crt"] {
+            accepted(&|c| {
+                c.ssl.mode = SslMode::VerifyFull;
+                c.ssl.ca_file = Some(ca.into());
+            });
+        }
+        // Other drivers are not concerned, flag or not, whatever their settings.
+        let mut pg = cfg(DriverKind::Postgres, PasswordMode::Ask);
+        pg.host = "srv\\x".into();
+        pg.port = 0;
+        pg.ssl.mode = SslMode::VerifyCa;
+        pg.ssl.cert_file = Some("/certs/client.p12".into());
+        check_sqlserver_config_with(&pg, false).unwrap();
+        check_sqlserver_config_with(&mongo_cfg(SslMode::Require), false).unwrap();
+    }
+
+    /// With the flag off (it is unless `TABLEMAX_EXPERIMENTAL` names `sqlserver`), a SQL
+    /// Server connection is not saved, not tested and not opened, and nothing reaches
+    /// an SSH server for it (nothing listens on port 1: trying would be a Connection
+    /// error, not Invalid).
+    #[tokio::test]
+    async fn sqlserver_is_refused_without_the_flag() {
+        if crate::flags::experimental("sqlserver") {
+            return;
+        }
+        let experimental = |err: AppError| {
+            assert_eq!(err.kind, ErrorKind::Invalid, "{}", err.message);
+            assert!(
+                err.message.contains("SQL Server support is experimental"),
+                "{}",
+                err.message
+            );
+        };
+        let fx = fixture();
+        let saved = fx
+            .mgr
+            .save_connection(sqlserver_cfg(), Some("pw".into()), None)
+            .await;
+        experimental(saved.unwrap_err());
+        assert!(fx.mgr.list_connections().await.unwrap().is_empty());
+
+        let tested = fx
+            .mgr
+            .test_connection(&sqlserver_cfg(), Some("pw".into()), None, None)
+            .await;
+        experimental(tested.unwrap_err());
+        let mut over_ssh = sqlserver_cfg();
+        over_ssh.ssh = Some(unreachable_ssh());
+        let tested = fx
+            .mgr
+            .test_connection(&over_ssh, Some("pw".into()), Some("ssh-pw".into()), None)
+            .await;
+        experimental(tested.unwrap_err());
+
+        // One already in `app.db` (saved while the flag was on) does not open either.
+        for cfg in [sqlserver_cfg(), over_ssh] {
+            let stored =
+                store::save_connection(&fx.mgr.store, fx.secrets.as_ref(), cfg, None, None)
+                    .unwrap();
+            let opened = fx
+                .mgr
+                .open_workspace(&stored.id, Some("pw".into()), Some("ssh-pw".into()), None)
+                .await;
+            experimental(opened.unwrap_err());
+        }
+    }
+
+    #[test]
+    fn current_database_is_asked_where_a_login_lands_on_one() {
+        assert_eq!(
+            current_database_sql(DriverKind::Postgres),
+            Some("SELECT current_database()::text")
+        );
+        assert_eq!(
+            current_database_sql(DriverKind::SqlServer),
+            Some("SELECT DB_NAME()")
+        );
+        for kind in [
+            DriverKind::MySql,
+            DriverKind::MariaDb,
+            DriverKind::Sqlite,
+            DriverKind::MongoDb,
+        ] {
+            assert_eq!(current_database_sql(kind), None, "{kind:?}");
+        }
+    }
+
+    /// Safe mode on SQL Server: `execute_batch` classifies with the session's dialect, and
+    /// T-SQL that writes, locks, runs code or does not read to its end is never a read.
+    /// (Until the T-SQL classifier exists nothing is a read at all: `safety.rs`,
+    /// `sql_server_is_write_until_classified`.)
+    #[test]
+    fn sqlserver_writes_need_confirmation() {
+        let dialect = DriverKind::SqlServer.dialect().expect("a SQL dialect");
+        assert_eq!(dialect, Dialect::SqlServer);
+        let statements = [
+            "UPDATE t SET a = 1 WHERE id = 2",
+            "DELETE FROM [t]",
+            "DROP TABLE t",
+            "select 1 drop table t",
+            "DECLARE @x int",
+            "EXEC sp_who",
+            "SELECT * INTO #t FROM t",
+            "SELECT * FROM t WITH (UPDLOCK)",
+            "USE other",
+            "GO",
+            "select [x",
+            "select N'x",
+        ];
+        let classes: Vec<_> = statements
+            .iter()
+            .map(|sql| safety::classify(dialect, sql))
+            .collect();
+        for (sql, class) in statements.iter().zip(&classes) {
+            assert_eq!(*class, safety::StatementClass::Write, "{sql}");
+        }
+        let every: Vec<usize> = (0..statements.len()).collect();
+        for mode in [SafeMode::ConfirmWrites, SafeMode::ConfirmAll] {
+            assert_eq!(safety::needs_confirmation(mode, &classes), every, "{mode:?}");
+        }
     }
 
     fn mongo_cfg(mode: SslMode) -> ConnectionConfig {
