@@ -1,0 +1,12 @@
+# LF everywhere, also in a Windows checkout (core.autocrlf=true there): tests read sources
+# (focusRing.test.ts, readmeShortcuts.test.ts…) and Rust includes keymap-actions.json; CRLF
+# would break them for nothing (spec distribution §5, decision 3).
+* text=auto eol=lf
+
+# Binary files: no line-ending conversion, no textual diff.
+*.png binary
+*.ico binary
+*.icns binary
+*.woff binary
+*.woff2 binary
+*.tableplusconnection binary

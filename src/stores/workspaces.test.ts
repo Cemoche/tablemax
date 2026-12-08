@@ -38,6 +38,7 @@ const PG_CAPS: Capabilities = {
   documents: false,
   databaseSwitch: true,
   throughput: true,
+  boards: false,
 };
 
 /** The backend's WorkspaceInfo; capabilities follow the dialect unless given. */
@@ -212,7 +213,7 @@ test("closing a query tab drops its run state", async () => {
   const id = await open();
   useWorkspaces.getState().openQueryTab(id);
   const tab = ws().tabs[0];
-  useQueryRuns.getState().start(tab.id, 1);
+  useQueryRuns.getState().start(tab.id, ["select 1"]);
   useWorkspaces.getState().closeTab(id, tab.id);
   expect(useQueryRuns.getState().runs[tab.id]).toBeUndefined();
 });
@@ -782,6 +783,7 @@ test("before its first connect a document workspace has the document capabilitie
     documents: true,
     databaseSwitch: false,
     throughput: false,
+    boards: false,
   });
 });
 
@@ -939,4 +941,25 @@ test("capability mirrors: throughput for PostgreSQL and MySQL, not SQLite or doc
   expect(documentCapabilities.throughput).toBe(false);
   // A restored workspace (no capabilities yet) follows its dialect.
   expect(capabilitiesOf({ dialect: "sqlite", capabilities: undefined }).throughput).toBe(false);
+});
+
+test("capability mirrors: metrics boards stay off on every engine until they ship", () => {
+  // Mirror of `driver::capabilities` (`capabilities_per_kind` in Rust).
+  for (const dialect of ["postgres", "mySql", "sqlite"] as const) {
+    expect(sqlCapabilities(dialect).boards, dialect).toBe(false);
+  }
+  expect(documentCapabilities.boards).toBe(false);
+});
+
+test("openQueryTab asks for the focus of the new tab (#39)", async () => {
+  const id = await open();
+  useWorkspaces.getState().openQueryTab(id);
+  expect(useWorkspaces.getState().focusTabId).toBe(ws().activeTabId);
+});
+
+test("closing the new tab before its editor mounts clears the focus request (#39)", async () => {
+  const id = await open();
+  useWorkspaces.getState().openQueryTab(id);
+  useWorkspaces.getState().closeTab(id, ws().activeTabId as string);
+  expect(useWorkspaces.getState().focusTabId).toBeNull();
 });
