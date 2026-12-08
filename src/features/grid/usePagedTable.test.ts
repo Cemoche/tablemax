@@ -155,20 +155,22 @@ test("estimate count renders with ≈", () => {
   expect(formatRowCount(null)).toBe("…");
 });
 
-test("unmounting before the response resolves updates no state", async () => {
+test("a page arriving after unmount is dropped: it does not unlock a tab waiting for its reload", async () => {
+  // React drops state updates after an unmount silently: the store is what the guard keeps
+  // untouched (a commit locked the tab until a page loads; the next mount loads its own).
+  usePendingChanges.setState({ awaitingReload: { t1: true } });
   let resolvePage!: (r: ResultSet) => void;
   vi.mocked(ipc.tablePage).mockImplementation(() => new Promise((r) => (resolvePage = r)));
   let resolveCount!: (c: { t: "exact"; v: number }) => void;
   vi.mocked(ipc.tableCount).mockImplementation(() => new Promise((r) => (resolveCount = r)));
   const spy = vi.spyOn(console, "error").mockImplementation(() => {});
-  const { result, unmount } = renderHook(() => usePagedTable("w1", obj, "t1", 300));
+  const { unmount } = renderHook(() => usePagedTable("w1", obj, "t1", 300));
   unmount();
   await act(async () => {
     resolvePage(rs(3));
     resolveCount({ t: "exact", v: 3 });
   });
-  expect(result.current.result).toBeNull();
-  expect(result.current.rowCount).toBeNull();
+  expect(usePendingChanges.getState().awaitingReload.t1).toBe(true);
   expect(spy).not.toHaveBeenCalled();
 });
 
