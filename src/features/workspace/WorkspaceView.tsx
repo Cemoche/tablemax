@@ -180,6 +180,12 @@ export function WorkspaceView({ workspace, connectError = null }: Props) {
   // (useAction), its own dialog included.
   const canListProcesses = connected && processes;
   const [processListOpen, setProcessListOpen] = useState(false);
+  // The palette lists its action only while this view would answer it.
+  useEffect(() => {
+    if (!canListProcesses) return;
+    useChrome.getState().setProcessListHost(id, true);
+    return () => useChrome.getState().setProcessListHost(id, false);
+  }, [canListProcesses, id]);
   // Closing gives the focus back to what had it at the press (the dialog's useModalFocus):
   // the pane the keys were going to.
   useAction("processes.open", () => setProcessListOpen(true), { enabled: canListProcesses });

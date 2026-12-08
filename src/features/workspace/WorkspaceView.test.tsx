@@ -123,12 +123,21 @@ test("a held Mod+T opens exactly one tab", () => {
 });
 
 test("skip_in_editor (#41): of the global actions bound here, only SKIP_IN_EDITOR_ACTIONS ignore a key typed in a field", () => {
+  // Every global action bound, the Process List's included (its connection lists its processes).
+  renderForProcesses();
   const field = document.body.appendChild(document.createElement("textarea"));
   const prevented = (target: EventTarget) => {
     const e = new KeyboardEvent("keydown", { bubbles: true, cancelable: true, ctrlKey: true, code: "F12", key: "F12" });
     act(() => {
       target.dispatchEvent(e);
     });
+    // A dialog the press opened (the Process List) is closed at once: under a modal no key acts.
+    if (processList()) {
+      act(() => {
+        document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+      });
+    }
+    expect(processList()).toBeNull();
     return e.defaultPrevented;
   };
   const bound: string[] = [];
@@ -140,7 +149,9 @@ test("skip_in_editor (#41): of the global actions bound here, only SKIP_IN_EDITO
     bound.push(a.id);
     if (!prevented(field)) skipping.push(a.id);
   }
-  expect(bound).toEqual(expect.arrayContaining(["query.new", "tab.close", "tab.next", "sidebar.search", "tab.goto1"]));
+  expect(bound).toEqual(
+    expect.arrayContaining(["query.new", "tab.close", "tab.next", "sidebar.search", "tab.goto1", "processes.open"]),
+  );
   expect(skipping).toEqual(SKIP_IN_EDITOR_ACTIONS);
 });
 
@@ -402,6 +413,22 @@ test("palette_request_opens_the_dialog: the palette's Process List asks through 
   // A request made before the view mounted opens nothing (a workspace shown later).
   renderForProcesses();
   expect(processList()).toBeNull();
+});
+
+test("the view offers its Process List to the palette only while it can show it (processListHost)", () => {
+  const host = () => useChrome.getState().processListHost;
+  renderForProcesses();
+  expect(host()).toBe("w1");
+  // The workspace disconnects, or its connection has no process list: the offer goes.
+  act(() => useWorkspaces.setState({ workspaces: [{ ...useWorkspaces.getState().workspaces[0], status: "disconnected" }] }));
+  expect(host()).toBeNull();
+  renderForProcesses({ capabilities: WITHOUT_PROCESSES });
+  expect(host()).toBeNull();
+  // The connection list replaces the view (it unmounts): nobody would answer a request.
+  renderForProcesses();
+  expect(host()).toBe("w1");
+  cleanup();
+  expect(host()).toBeNull();
 });
 
 test("a Process List request is ignored without the capability or while not connected", () => {

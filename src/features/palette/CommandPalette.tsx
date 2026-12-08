@@ -15,7 +15,7 @@ import { useSettings } from "../../stores/settings";
 import { type Workspace, capabilitiesOf, useWorkspaces } from "../../stores/workspaces";
 import { focusActiveTab, inUnfocusedPane, restoreFocus } from "../workspace/focusActiveTab";
 import { tabKindLabel } from "../workspace/tabInfo";
-import { type ActionCtx, offReason, visibleActions } from "./actions";
+import { type ActionCtx, visibleActions } from "./actions";
 import { rank } from "./fuzzy";
 
 /** At most this many items are rendered per group (a 5 000-table schema stays fluid). */
@@ -42,7 +42,7 @@ interface Props {
 
 // Rows of 40 px (spec §2.3, Open Anything).
 const itemClass =
-  "group flex h-10 cursor-pointer items-center justify-between gap-3 rounded-sm px-2 aria-disabled:cursor-default data-[selected=true]:bg-accent-strong data-[selected=true]:text-accent-contrast";
+  "group flex h-10 cursor-pointer items-center justify-between gap-3 rounded-sm px-2 data-[selected=true]:bg-accent-strong data-[selected=true]:text-accent-contrast";
 // A row's secondary label (kind, environment, shortcut) at 70 %, opaque on the selected row:
 // white at 70 % over --accent-strong reads only ≈3.5:1 (#107).
 const hintClass = "text-sm opacity-70 group-data-[selected=true]:opacity-100";
@@ -417,46 +417,37 @@ function PaletteBody({
         )}
         {showActions && (
           <Command.Group heading={strings.palette.actions} className={headingClass}>
-            {actions.map((a) => {
-              // An action that cannot run now stays listed, off, its reason in the shortcut's place.
-              const off = offReason(a, ctx);
-              return (
-                <Command.Item
-                  key={a.id}
-                  value={`action:${a.id}`}
-                  disabled={off !== null}
-                  className={itemClass}
-                  onSelect={() => {
-                    const c: ActionCtx = {
-                      ...ctx,
-                      pickSchema: () => {
-                        enterSub("schema", ACTION_PREFIX);
-                      },
-                      pickDatabase: () => {
-                        enterSub("database", ACTION_PREFIX);
-                      },
-                    };
-                    if (a.id === "schema.change" || a.id === "database.change") {
-                      // Opens a sub-list: the palette stays.
-                      a.run(c);
-                    } else {
-                      closeAfter(() => a.run(c));
-                    }
-                  }}
-                >
-                  <span className={off !== null ? "text-muted" : undefined}>{a.title}</span>
-                  {off !== null ? (
-                    <span className="text-sm text-muted">{off}</span>
-                  ) : (
-                    isKeymapActionId(a.id) && (
-                      <kbd className={`font-mono ${hintClass}`}>
-                        {formatShortcut(effectiveShortcut(a.id, keymap))}
-                      </kbd>
-                    )
-                  )}
-                </Command.Item>
-              );
-            })}
+            {actions.map((a) => (
+              <Command.Item
+                key={a.id}
+                value={`action:${a.id}`}
+                className={itemClass}
+                onSelect={() => {
+                  const c: ActionCtx = {
+                    ...ctx,
+                    pickSchema: () => {
+                      enterSub("schema", ACTION_PREFIX);
+                    },
+                    pickDatabase: () => {
+                      enterSub("database", ACTION_PREFIX);
+                    },
+                  };
+                  if (a.id === "schema.change" || a.id === "database.change") {
+                    // Opens a sub-list: the palette stays.
+                    a.run(c);
+                  } else {
+                    closeAfter(() => a.run(c));
+                  }
+                }}
+              >
+                <span>{a.title}</span>
+                {isKeymapActionId(a.id) && (
+                  <kbd className={`font-mono ${hintClass}`}>
+                    {formatShortcut(effectiveShortcut(a.id, keymap))}
+                  </kbd>
+                )}
+              </Command.Item>
+            ))}
           </Command.Group>
         )}
       </>
