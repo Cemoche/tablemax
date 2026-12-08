@@ -1,7 +1,22 @@
 //! Minimal `~/.ssh/config` resolver: Host/Match blocks, Include, first value wins.
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use crate::error::{AppError, AppResult, ErrorKind};
 
 const MAX_INCLUDE_DEPTH: usize = 8;
+/// Upper bound on the files read through `Include` in one parse (files that glob-include
+/// each other would otherwise expand factorially).
+const MAX_INCLUDED_FILES: usize = 4096;
+
+/// Where a directive comes from: a label (file path or "ssh config") and a 1-based line.
+#[derive(Debug, Clone)]
+struct Origin {
+    label: Arc<str>,
+    line: usize,
+}
+
+type Directive = (String, Vec<String>, Origin);
 
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ResolvedHost {
@@ -15,7 +30,7 @@ pub struct ResolvedHost {
 struct Block {
     /// `None` for the global section before the first `Host`.
     patterns: Option<Vec<String>>,
-    options: Vec<(String, String)>,
+    options: Vec<(String, String, Origin)>,
 }
 
 #[derive(Debug, Default)]
@@ -82,6 +97,14 @@ fn glob_match(pattern: &str, text: &str) -> bool {
     p[pi..].iter().all(|&c| c == '*')
 }
 
+/// `~/…` for paths under `home`, so messages do not spell out the user's home directory.
+fn display_path(path: &Path, home: &Path) -> String {
+    match path.strip_prefix(home) {
+        Ok(rest) => format!("~/{}", rest.display()),
+        Err(_) => path.display().to_string(),
+    }
+}
+
 fn expand_tilde(path: &str, home: &Path) -> PathBuf {
     match path.strip_prefix('~') {
         Some("") => home.to_path_buf(),
@@ -120,13 +143,16 @@ fn include_paths(arg: &str, home: &Path) -> Vec<PathBuf> {
 /// Flattens the text and its includes into `(key, args)` directives.
 fn directives(
     text: &str,
+    label: &Arc<str>,
     home: &Path,
     depth: usize,
     seen: &mut Vec<PathBuf>,
-    out: &mut Vec<(String, Vec<String>)>,
+    budget: &mut usize,
+    out: &mut Vec<Directive>,
 ) {
-    for line in text.lines() {
+    for (idx, line) in text.lines().enumerate() {
         let Some((key, args)) = split_line(line) else { continue };
+        let origin = Origin { label: label.clone(), line: idx + 1 };
         if key == "include" {
             if depth >= MAX_INCLUDE_DEPTH {
                 continue;
@@ -139,34 +165,41 @@ fn directives(
                     if seen.contains(&canon) {
                         continue;
                     }
+                    if *budget == 0 {
+                        return;
+                    }
                     if let Ok(inner) = std::fs::read_to_string(&file) {
+                        *budget -= 1;
                         seen.push(canon);
-                        directives(&inner, home, depth + 1, seen, out);
+                        let inner_label: Arc<str> = display_path(&file, home).into();
+                        directives(&inner, &inner_label, home, depth + 1, seen, budget, out);
                         seen.pop();
                     }
                 }
             }
         } else {
-            out.push((key, args));
+            out.push((key, args, origin));
         }
     }
 }
 
 impl SshConfigFile {
     pub fn parse(text: &str, home: &Path) -> Self {
-        Self::parse_root(text, home, None)
+        Self::parse_root(text, home, None, "ssh config")
     }
 
     /// `root` is the file `text` was read from: it seeds the include chain so that a file
     /// including itself (directly or through a glob) is not parsed a second time.
-    fn parse_root(text: &str, home: &Path, root: Option<&Path>) -> Self {
+    fn parse_root(text: &str, home: &Path, root: Option<&Path>, label: &str) -> Self {
         let mut flat = Vec::new();
         let mut seen: Vec<PathBuf> =
             root.map(|r| std::fs::canonicalize(r).unwrap_or_else(|_| r.to_path_buf())).into_iter().collect();
-        directives(text, home, 0, &mut seen, &mut flat);
+        let label: Arc<str> = label.into();
+        let mut budget = MAX_INCLUDED_FILES;
+        directives(text, &label, home, 0, &mut seen, &mut budget, &mut flat);
         let mut blocks = vec![Block::default()];
         let mut skipping = false;
-        for (key, args) in flat {
+        for (key, args, origin) in flat {
             match key.as_str() {
                 "host" => {
                     skipping = false;
@@ -175,8 +208,10 @@ impl SshConfigFile {
                 "match" => skipping = true,
                 _ if skipping => {}
                 _ => {
-                    if let Some(value) = args.into_iter().next() {
-                        blocks.last_mut().unwrap().options.push((key, value));
+                    // A `Port` without a value is kept (empty) so `resolve` reports it.
+                    let value = args.into_iter().next();
+                    if let Some(value) = value.or_else(|| (key == "port").then(String::new)) {
+                        blocks.last_mut().unwrap().options.push((key, value, origin));
                     }
                 }
             }
@@ -185,7 +220,8 @@ impl SshConfigFile {
     }
 
     pub fn load(path: &Path, home: &Path) -> Self {
-        Self::parse_root(&std::fs::read_to_string(path).unwrap_or_default(), home, Some(path))
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        Self::parse_root(&text, home, Some(path), &display_path(path, home))
     }
 
     fn block_applies(block: &Block, alias: &str) -> bool {
@@ -203,17 +239,26 @@ impl SshConfigFile {
         matched
     }
 
-    pub fn resolve(&self, alias: &str) -> ResolvedHost {
+    /// Fails with `ErrorKind::Invalid` when a `Port` of an applying block is not 1..=65535
+    /// (OpenSSH refuses to connect then).
+    pub fn resolve(&self, alias: &str) -> AppResult<ResolvedHost> {
         let (mut host_name, mut port, mut user) = (None, None, None);
         let mut identities: Vec<String> = Vec::new();
         for block in self.blocks.iter().filter(|b| Self::block_applies(b, alias)) {
-            for (key, value) in &block.options {
+            for (key, value, origin) in &block.options {
                 match key.as_str() {
                     "hostname" if host_name.is_none() => {
                         host_name = Some(value.replace("%h", alias))
                     }
-                    // First value wins even when invalid: a later block must not override it.
-                    "port" if port.is_none() => port = Some(value.parse::<u16>().ok()),
+                    "port" => {
+                        let parsed = value.parse::<u16>().ok().filter(|p| *p != 0).ok_or_else(|| {
+                            AppError::new(
+                                ErrorKind::Invalid,
+                                format!("{} line {}: bad Port \"{}\"", origin.label, origin.line, value),
+                            )
+                        })?;
+                        port.get_or_insert(parsed);
+                    }
                     "user" if user.is_none() => user = Some(value.clone()),
                     "identityfile" => identities.push(value.clone()),
                     _ => {}
@@ -221,7 +266,7 @@ impl SshConfigFile {
             }
         }
         let host_name = host_name.unwrap_or_else(|| alias.to_string());
-        let port = port.flatten().unwrap_or(22);
+        let port = port.unwrap_or(22);
         let identity_files = identities
             .iter()
             .map(|raw| {
@@ -229,7 +274,7 @@ impl SshConfigFile {
                 expand_tilde(&expand_tokens(raw, &host_name, port, &remote), &self.home)
             })
             .collect();
-        ResolvedHost { host_name, port, user, identity_files }
+        Ok(ResolvedHost { host_name, port, user, identity_files })
     }
 
     /// Concrete `Host` aliases (no wildcard, no negation), deduplicated, in file order.
@@ -288,13 +333,13 @@ mod tests {
     #[test]
     fn resolves_alias_with_globals_and_first_wins() {
         let c = SshConfigFile::parse("User global\nHost prod\n  HostName 10.0.0.5\n  Port 2200\n  User deploy\nHost *\n  User fallback\n  IdentityFile ~/.ssh/id_ed25519\n", home());
-        assert_eq!(c.resolve("prod"), ResolvedHost { host_name: "10.0.0.5".into(), port: 2200, user: Some("global".into()), identity_files: vec!["/home/u/.ssh/id_ed25519".into()] });
+        assert_eq!(c.resolve("prod").unwrap(), ResolvedHost { host_name: "10.0.0.5".into(), port: 2200, user: Some("global".into()), identity_files: vec!["/home/u/.ssh/id_ed25519".into()] });
     }
 
     #[test]
     fn identity_files_accumulate_and_expand() {
         let c = SshConfigFile::parse("Host web\n  HostName real.example\n  User bob\n  IdentityFile ~/.ssh/%h_%r\n  IdentityFile /keys/%u-%p-100%%\nHost *\n  IdentityFile ~/.ssh/default\n", home());
-        let r = c.resolve("web");
+        let r = c.resolve("web").unwrap();
         let me = local_user();
         assert_eq!(
             r.identity_files,
@@ -309,29 +354,29 @@ mod tests {
     #[test]
     fn wildcard_and_negation() {
         let c = SshConfigFile::parse("Host *.prod !db.prod\n  User ops\n", home());
-        assert_eq!(c.resolve("api.prod").user.as_deref(), Some("ops"));
-        assert_eq!(c.resolve("db.prod").user, None);
-        assert_eq!(c.resolve("api.dev").user, None);
+        assert_eq!(c.resolve("api.prod").unwrap().user.as_deref(), Some("ops"));
+        assert_eq!(c.resolve("db.prod").unwrap().user, None);
+        assert_eq!(c.resolve("api.dev").unwrap().user, None);
     }
 
     #[test]
     fn match_blocks_are_ignored() {
         let c = SshConfigFile::parse("Match user x\n User matched\nHost db-1\n User fallback\n", home());
-        assert_eq!(c.resolve("db-1").user.as_deref(), Some("fallback"));
-        assert_eq!(c.resolve("other").user, None);
+        assert_eq!(c.resolve("db-1").unwrap().user.as_deref(), Some("fallback"));
+        assert_eq!(c.resolve("other").unwrap().user, None);
     }
 
     #[test]
     fn equals_syntax_and_quotes() {
         let c = SshConfigFile::parse("Host h\n  Port=2222\n  IdentityFile \"~/k ey\"\n", home());
-        let r = c.resolve("h");
+        let r = c.resolve("h").unwrap();
         assert_eq!(r.port, 2222);
         assert_eq!(r.identity_files, vec![PathBuf::from("/home/u/k ey")]);
     }
 
     #[test]
     fn unknown_alias_defaults() {
-        let r = SshConfigFile::parse("", Path::new("/h")).resolve("x.example");
+        let r = SshConfigFile::parse("", Path::new("/h")).resolve("x.example").unwrap();
         assert_eq!(r.port, 22);
         assert_eq!(r.host_name, "x.example");
     }
@@ -339,7 +384,7 @@ mod tests {
     #[test]
     fn hostname_expands_alias_token() {
         let c = SshConfigFile::parse("Host web\n  HostName %h.internal\n", home());
-        assert_eq!(c.resolve("web").host_name, "web.internal");
+        assert_eq!(c.resolve("web").unwrap().host_name, "web.internal");
     }
 
     #[test]
@@ -356,7 +401,7 @@ mod tests {
         std::fs::write(ssh.join("config.d").join("work"), "Host w\n  HostName work.example\n  Port 2022\n").unwrap();
         std::fs::write(ssh.join("config"), "Include config.d/*\nHost *\n  User me\n").unwrap();
         let c = SshConfigFile::load(&ssh.join("config"), dir.path());
-        let r = c.resolve("w");
+        let r = c.resolve("w").unwrap();
         assert_eq!((r.host_name.as_str(), r.port, r.user.as_deref()), ("work.example", 2022, Some("me")));
         assert_eq!(c.aliases(), vec!["w"]);
     }
@@ -368,15 +413,61 @@ mod tests {
         std::fs::create_dir_all(&ssh).unwrap();
         std::fs::write(ssh.join("config"), "Include *\nHost h\n  Port 2200\n").unwrap();
         let c = SshConfigFile::load(&ssh.join("config"), dir.path());
-        assert_eq!(c.resolve("h").port, 2200);
+        assert_eq!(c.resolve("h").unwrap().port, 2200);
     }
 
     #[test]
-    fn invalid_port_is_not_overridden_by_a_later_block() {
-        let c = SshConfigFile::parse("Host h\n  Port notaport\nHost *\n  Port 2200\n", home());
-        assert_eq!(c.resolve("h").port, 22);
-        let c = SshConfigFile::parse("Host h\n  Port 70000\nHost *\n  Port 2200\n", home());
-        assert_eq!(c.resolve("h").port, 22);
+    fn invalid_port_is_reported_with_its_line() {
+        for bad in ["notaport", "22x", "70000", "0", "-1"] {
+            let c = SshConfigFile::parse(&format!("Host h\n  User u\n  Port {bad}\nHost *\n  Port 2200\n"), home());
+            let e = c.resolve("h").unwrap_err();
+            assert_eq!(e.kind, ErrorKind::Invalid);
+            assert_eq!(e.message, format!("ssh config line 3: bad Port \"{bad}\""));
+        }
+        // A Port without a value is invalid too.
+        let e = SshConfigFile::parse("Host h\n  Port\n", home()).resolve("h").unwrap_err();
+        assert_eq!(e.message, "ssh config line 2: bad Port \"\"");
+        // The later valid Port does not hide an earlier invalid one, and vice versa.
+        let c = SshConfigFile::parse("Host *\n  Port 2200\nHost h\n  Port nope\n", home());
+        assert!(c.resolve("h").is_err());
+    }
+
+    #[test]
+    fn port_of_a_non_applying_block_is_not_checked() {
+        let c = SshConfigFile::parse("Host other\n  Port nope\nMatch user x\n  Port 0\nHost h\n  Port 2200\n", home());
+        assert_eq!(c.resolve("h").unwrap().port, 2200);
+        assert!(c.resolve("other").is_err());
+    }
+
+    #[test]
+    fn invalid_port_in_an_included_file_names_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let ssh = dir.path().join(".ssh");
+        std::fs::create_dir_all(ssh.join("config.d")).unwrap();
+        std::fs::write(ssh.join("config.d").join("work"), "Host w\n  HostName x\n  Port 22x\n").unwrap();
+        std::fs::write(ssh.join("config"), "Include config.d/*\n").unwrap();
+        let c = SshConfigFile::load(&ssh.join("config"), dir.path());
+        let e = c.resolve("w").unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Invalid);
+        assert_eq!(e.message, "~/.ssh/config.d/work line 3: bad Port \"22x\"");
+    }
+
+    #[test]
+    fn include_fan_out_is_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let ssh = dir.path().join(".ssh");
+        std::fs::create_dir_all(ssh.join("d")).unwrap();
+        for i in 0..7 {
+            std::fs::write(ssh.join("d").join(format!("f{i}")), format!("Include d/*\nHost a{i}\n  Port 2{i}00\n")).unwrap();
+        }
+        std::fs::write(ssh.join("config"), "Include d/*\n").unwrap();
+        let start = std::time::Instant::now();
+        let c = SshConfigFile::load(&ssh.join("config"), dir.path());
+        assert!(c.blocks.len() <= MAX_INCLUDED_FILES + 1);
+        for i in 0..7 {
+            assert_eq!(c.resolve(&format!("a{i}")).unwrap().port, 2000 + i * 100);
+        }
+        assert!(start.elapsed() < std::time::Duration::from_secs(10));
     }
 
     #[test]
@@ -402,8 +493,8 @@ mod tests {
         std::fs::write(ssh.join("c"), "Host y\n  Include shared\n").unwrap();
         std::fs::write(ssh.join("config"), "Include b\nInclude c\n").unwrap();
         let c = SshConfigFile::load(&ssh.join("config"), dir.path());
-        assert_eq!(c.resolve("x").identity_files.len(), 1);
-        assert_eq!(c.resolve("y").identity_files.len(), 1);
+        assert_eq!(c.resolve("x").unwrap().identity_files.len(), 1);
+        assert_eq!(c.resolve("y").unwrap().identity_files.len(), 1);
     }
 
     #[test]
@@ -413,7 +504,7 @@ mod tests {
         std::fs::create_dir_all(&ssh).unwrap();
         std::fs::write(ssh.join("config"), "Include config\nHost h\n  IdentityFile ~/k\n").unwrap();
         let c = SshConfigFile::load(&ssh.join("config"), dir.path());
-        assert_eq!(c.resolve("h").identity_files.len(), 1);
+        assert_eq!(c.resolve("h").unwrap().identity_files.len(), 1);
         assert_eq!(c.aliases(), vec!["h"]);
     }
 }
