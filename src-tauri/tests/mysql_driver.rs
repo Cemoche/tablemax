@@ -576,6 +576,7 @@ async fn mysql_client_cert_is_presented() {
         let _ = root
             .execute(&format!("DROP USER IF EXISTS '{user}'@'%'"))
             .await;
+        root.close().await.unwrap();
         assert!(
             without.is_err(),
             "REQUIRE X509 user logged in without a cert"

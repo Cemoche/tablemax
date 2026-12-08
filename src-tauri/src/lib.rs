@@ -18,6 +18,7 @@ pub mod settings;
 pub mod ssh;
 pub mod store;
 pub mod traffic;
+pub mod transfer;
 pub mod value;
 
 use std::sync::Arc;
@@ -168,6 +169,7 @@ pub fn run() {
             commands::window_start_drag,
             commands::window_start_resize,
             commands::window_close,
+            commands::transfer_cancel,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
@@ -188,6 +190,13 @@ pub fn run() {
                 && close_gate::on_close_requested(&main.as_ref().window())
             {
                 api.prevent_exit();
+            }
+            // No partial export file outlives the app: running transfers are flagged
+            // cancelled and their part files removed.
+            if let tauri::RunEvent::Exit = event
+                && let Some(manager) = app.try_state::<SessionManager>()
+            {
+                manager.transfers().shutdown();
             }
         });
 }
