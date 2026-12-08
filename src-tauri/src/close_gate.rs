@@ -1,31 +1,53 @@
-//! Window close handshake. The main window's close is held until the frontend has
-//! flushed its session (event `session-flush-requested`, answered by the command
-//! `window_close_confirmed`), or until [`CLOSE_FALLBACK`] elapsed: a stuck or crashed
-//! frontend never blocks quitting.
+//! Window close handshake, one gate per window (keyed by the window's label). A window's
+//! close is held until its page has flushed its session (event `session-flush-requested`,
+//! sent to that window only and answered by the command `window_close_confirmed`), or until
+//! [`CLOSE_FALLBACK`] elapsed: a stuck or crashed page never blocks closing.
 //!
-//! With pending grid changes the frontend first asks the user (`window_close_hold`: the
+//! With pending grid changes the page first asks the user (`window_close_hold`: the
 //! fallback no longer closes), then confirms the close or cancels it
 //! (`window_close_cancelled`: the window stays, a later close asks again). A new close
 //! request while the question is shown sends the event again and re-arms the fallback, so
-//! a frontend that died while asking still lets the window close.
+//! a page that died while asking still lets the window close.
+//!
+//! No window acts on another: every call names its window, and the callers take that label
+//! from Tauri (the window of the event, the window that invoked the command), never from a
+//! page. A label without a close under way matches nothing and leaves no state behind;
+//! rounds are numbered across all windows, so a fallback timer only ever closes the very
+//! close request that armed it.
 //!
 //! An exit requested through `AppHandle::exit` goes through the same handshake (see
 //! `lib.rs`). The window side ([`CloseTarget`]) is a trait so the handshake is tested
-//! with a fake window.
+//! with fake windows.
 
+use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::Duration;
 
-/// Event sent to the window when its close is requested.
+/// Event sent to a window when its close is requested (payload: [`FlushPayload`]).
 pub const FLUSH_EVENT: &str = "session-flush-requested";
 
 /// How long the frontend has to confirm (or hold) before the window closes anyway.
 pub const CLOSE_FALLBACK: Duration = Duration::from_secs(2);
 
+/// Payload of [`FLUSH_EVENT`]. `quitting`: the whole app is quitting, not only this window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FlushPayload {
+    pub quitting: bool,
+}
+
+/// The stderr line written when the fallback, not the page, closed the window `label`.
+pub fn fallback_notice(label: &str) -> String {
+    format!(
+        "tablemax: window {label:?} did not answer its close request within {}s, closed by the fallback",
+        CLOSE_FALLBACK.as_secs()
+    )
+}
+
+/// Where a window's close stands. A window without an entry is idle: no close requested,
+/// or the last one was cancelled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
-    /// No close requested, or the last one was cancelled.
-    Idle,
     /// Close held back, waiting for the frontend (or the fallback timer).
     Pending,
     /// Close held back while the frontend asks the user: the fallback does not close.
@@ -45,90 +67,114 @@ pub enum CloseDecision {
 }
 
 #[derive(Debug)]
-struct State {
+struct Gate {
     phase: Phase,
-    /// Bumped per round (a close request that sends the event): a fallback timer only acts
-    /// on its own round.
+    /// The round (a close request that sends the event) this window is in: a fallback
+    /// timer only acts on its own round.
     round: u64,
 }
 
-#[derive(Debug)]
-pub struct CloseGate(Mutex<State>);
-
-impl Default for CloseGate {
-    fn default() -> Self {
-        Self(Mutex::new(State {
-            phase: Phase::Idle,
-            round: 0,
-        }))
-    }
+#[derive(Debug, Default)]
+struct State {
+    /// The windows with a close under way or let through; idle windows have no entry.
+    gates: HashMap<String, Gate>,
+    /// The last round handed out, over all windows: no two close requests share one, not
+    /// even those of two windows that carried the same label one after the other.
+    last_round: u64,
 }
+
+#[derive(Debug, Default)]
+pub struct CloseGate(Mutex<State>);
 
 impl CloseGate {
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    pub fn on_close_requested(&self) -> CloseDecision {
+    /// The window `label` was asked to close. The only call that starts tracking a window:
+    /// `label` is the label of the window Tauri reports the event for.
+    pub fn on_close_requested(&self, label: &str) -> CloseDecision {
         let mut s = self.state();
-        match s.phase {
-            Phase::Allowed => CloseDecision::Allow,
-            Phase::Pending => CloseDecision::Defer { arm: None },
-            Phase::Idle | Phase::Held => {
-                s.phase = Phase::Pending;
-                s.round += 1;
-                CloseDecision::Defer {
-                    arm: Some(s.round),
-                }
+        match s.gates.get(label).map(|g| g.phase) {
+            Some(Phase::Allowed) => CloseDecision::Allow,
+            Some(Phase::Pending) => CloseDecision::Defer { arm: None },
+            None | Some(Phase::Held) => {
+                s.last_round += 1;
+                let round = s.last_round;
+                s.gates.insert(
+                    label.to_owned(),
+                    Gate {
+                        phase: Phase::Pending,
+                        round,
+                    },
+                );
+                CloseDecision::Defer { arm: Some(round) }
             }
         }
     }
 
-    /// The frontend asks the user before closing. True when a close was pending and is now
-    /// held (the fallback will not close it); false otherwise (nothing pending, or already
-    /// allowed).
-    pub fn hold(&self) -> bool {
-        let mut s = self.state();
-        match s.phase {
-            Phase::Pending | Phase::Held => {
-                s.phase = Phase::Held;
+    /// The page of `label` asks its user before closing. True when a close of that window
+    /// was pending and is now held (the fallback will not close it); false otherwise
+    /// (nothing pending, or already allowed).
+    pub fn hold(&self, label: &str) -> bool {
+        match self.state().gates.get_mut(label) {
+            Some(gate) if matches!(gate.phase, Phase::Pending | Phase::Held) => {
+                gate.phase = Phase::Held;
                 true
             }
-            Phase::Idle | Phase::Allowed => false,
+            _ => false,
         }
     }
 
-    /// The user chose to keep the window: back to idle, a later close asks again. Only a
-    /// held close can be cancelled (one the user was asked about); a pending one still
-    /// closes, through the frontend or the fallback.
-    pub fn cancel(&self) {
+    /// The user chose to keep the window `label`: back to idle, a later close asks again.
+    /// Only a held close can be cancelled (one the user was asked about); a pending one
+    /// still closes, through the frontend or the fallback. True when a close was cancelled.
+    pub fn cancel(&self, label: &str) -> bool {
         let mut s = self.state();
-        if s.phase == Phase::Held {
-            s.phase = Phase::Idle;
+        if s.gates.get(label).is_some_and(|g| g.phase == Phase::Held) {
+            s.gates.remove(label);
+            true
+        } else {
+            false
         }
     }
 
-    /// The frontend confirmed. True when the caller must now close the window: only while a
-    /// close is pending or held (no double close, and a stray confirmation without a close
-    /// request does not let every later close through unasked).
-    pub fn confirm(&self) -> bool {
-        let mut s = self.state();
-        if !matches!(s.phase, Phase::Pending | Phase::Held) {
-            return false;
+    /// The page of `label` confirmed. True when the caller must now close that window: only
+    /// while its close is pending or held (no double close, and a stray confirmation without
+    /// a close request does not let every later close through unasked).
+    pub fn confirm(&self, label: &str) -> bool {
+        match self.state().gates.get_mut(label) {
+            Some(gate) if matches!(gate.phase, Phase::Pending | Phase::Held) => {
+                gate.phase = Phase::Allowed;
+                true
+            }
+            _ => false,
         }
-        s.phase = Phase::Allowed;
-        true
     }
 
-    /// The fallback timer of `round` fired. True when the caller must now close the window:
-    /// only while that round is still pending (not held, cancelled, confirmed or superseded).
-    pub fn fallback(&self, round: u64) -> bool {
-        let mut s = self.state();
-        if s.phase != Phase::Pending || s.round != round {
-            return false;
+    /// The fallback timer of `round` fired for the window `label`. True when the caller must
+    /// now close that window: only while that round is still pending there (not held,
+    /// cancelled, confirmed, superseded, or the round of another window).
+    pub fn fallback(&self, label: &str, round: u64) -> bool {
+        match self.state().gates.get_mut(label) {
+            Some(gate) if gate.phase == Phase::Pending && gate.round == round => {
+                gate.phase = Phase::Allowed;
+                true
+            }
+            _ => false,
         }
-        s.phase = Phase::Allowed;
-        true
+    }
+
+    /// The window `label` is gone: its gate is dropped. Its late timers and confirmations
+    /// find nothing, and a window that carries the label later starts idle.
+    pub fn forget(&self, label: &str) {
+        self.state().gates.remove(label);
+    }
+
+    /// How many windows have a close under way or let through.
+    #[cfg(test)]
+    fn tracked(&self) -> usize {
+        self.state().gates.len()
     }
 }
 
@@ -138,7 +184,10 @@ pub type Fallback = Box<dyn FnOnce() + Send>;
 /// The window side of the handshake.
 pub trait CloseTarget: Clone + Send + 'static {
     fn gate(&self) -> &CloseGate;
-    /// Sends [`FLUSH_EVENT`] to the frontend.
+    /// The window's label, as Tauri knows it: the key of its gate. Everything below acts on
+    /// the gate of the target it is given, so no window acts on another.
+    fn label(&self) -> &str;
+    /// Sends [`FLUSH_EVENT`] to this window's page, and to no other window.
     fn request_flush(&self);
     /// Closes the window for real (its close request comes back, now allowed).
     fn close(&self);
@@ -146,10 +195,11 @@ pub trait CloseTarget: Clone + Send + 'static {
     fn after_fallback(&self, fire: Fallback);
 }
 
-/// A close request of the main window, or an exit request of the app. True when it must
-/// be prevented; a new round asks the frontend to flush and arms that round's fallback.
+/// A close request of a window, or an exit request of the app (given the main window).
+/// True when it must be prevented; a new round asks that window's page to flush and arms
+/// that round's fallback.
 pub fn on_close_requested<T: CloseTarget>(target: &T) -> bool {
-    match target.gate().on_close_requested() {
+    match target.gate().on_close_requested(target.label()) {
         CloseDecision::Allow => false,
         CloseDecision::Defer { arm } => {
             if let Some(round) = arm {
@@ -162,18 +212,32 @@ pub fn on_close_requested<T: CloseTarget>(target: &T) -> bool {
     }
 }
 
-/// The frontend flushed (`window_close_confirmed`): closes the window, once, and only
-/// while a close is pending or held.
+/// The page of `target` flushed (`window_close_confirmed`): closes that window, once, and
+/// only while its close is pending or held.
 pub fn confirm_close<T: CloseTarget>(target: &T) {
-    if target.gate().confirm() {
+    if target.gate().confirm(target.label()) {
         target.close();
     }
 }
 
-/// The fallback timer of `round` fired: closes the window only while that round is still
-/// pending (never while the user is asked, nor for an older round).
+/// The page of `target` asks its user (`window_close_hold`): true when a close of that
+/// window was pending and is now held.
+pub fn hold_close<T: CloseTarget>(target: &T) -> bool {
+    target.gate().hold(target.label())
+}
+
+/// The user kept `target` open (`window_close_cancelled`): true when a held close of that
+/// window was dropped.
+pub fn cancel_close<T: CloseTarget>(target: &T) -> bool {
+    target.gate().cancel(target.label())
+}
+
+/// The fallback timer of `round` fired: closes the window that armed it, only while that
+/// round is still pending there (never while the user is asked, nor for an older round),
+/// and says so on stderr: a close that waited for the fallback is a page that did not answer.
 pub fn fallback_close<T: CloseTarget>(target: &T, round: u64) {
-    if target.gate().fallback(round) {
+    if target.gate().fallback(target.label(), round) {
+        eprintln!("{}", fallback_notice(target.label()));
         target.close();
     }
 }
@@ -183,9 +247,17 @@ impl<R: tauri::Runtime> CloseTarget for tauri::Window<R> {
         use tauri::Manager;
         self.state::<CloseGate>().inner()
     }
+    fn label(&self) -> &str {
+        tauri::Window::label(self)
+    }
     fn request_flush(&self) {
-        use tauri::Emitter;
-        let _ = self.emit(FLUSH_EVENT, ());
+        use tauri::{Emitter, EventTarget};
+        // To the page of this window only (`emit` reaches the listeners of every window).
+        let _ = self.emit_to(
+            EventTarget::webview_window(tauri::Window::label(self)),
+            FLUSH_EVENT,
+            FlushPayload { quitting: false },
+        );
     }
     fn close(&self) {
         let _ = tauri::Window::close(self);
@@ -204,6 +276,9 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use super::*;
+    use crate::windows::MAIN;
+
+    const OTHER: &str = "window-1";
 
     fn arm(d: CloseDecision) -> u64 {
         match d {
@@ -216,7 +291,7 @@ mod tests {
     fn first_request_defers_and_arms_the_timer() {
         let g = CloseGate::default();
         assert!(matches!(
-            g.on_close_requested(),
+            g.on_close_requested(MAIN),
             CloseDecision::Defer { arm: Some(_) }
         ));
     }
@@ -224,33 +299,33 @@ mod tests {
     #[test]
     fn repeated_requests_while_pending_do_not_rearm() {
         let g = CloseGate::default();
-        g.on_close_requested();
-        assert_eq!(g.on_close_requested(), CloseDecision::Defer { arm: None });
+        g.on_close_requested(MAIN);
+        assert_eq!(g.on_close_requested(MAIN), CloseDecision::Defer { arm: None });
     }
 
     #[test]
     fn confirmed_close_is_not_intercepted_again() {
         let g = CloseGate::default();
-        g.on_close_requested();
-        assert!(g.confirm());
-        assert_eq!(g.on_close_requested(), CloseDecision::Allow);
+        g.on_close_requested(MAIN);
+        assert!(g.confirm(MAIN));
+        assert_eq!(g.on_close_requested(MAIN), CloseDecision::Allow);
     }
 
     #[test]
     fn confirm_after_fallback_does_not_close_twice() {
         let g = CloseGate::default();
-        let r = arm(g.on_close_requested());
-        assert!(g.fallback(r), "the fallback closes");
-        assert!(!g.confirm(), "a late confirmation does nothing");
-        assert!(!g.fallback(r));
+        let r = arm(g.on_close_requested(MAIN));
+        assert!(g.fallback(MAIN, r), "the fallback closes");
+        assert!(!g.confirm(MAIN), "a late confirmation does nothing");
+        assert!(!g.fallback(MAIN, r));
     }
 
     #[test]
     fn confirm_without_a_close_request_allows_nothing() {
         let g = CloseGate::default();
-        assert!(!g.confirm());
+        assert!(!g.confirm(MAIN));
         assert!(
-            matches!(g.on_close_requested(), CloseDecision::Defer { arm: Some(_) }),
+            matches!(g.on_close_requested(MAIN), CloseDecision::Defer { arm: Some(_) }),
             "the next close still waits for the frontend"
         );
     }
@@ -258,58 +333,58 @@ mod tests {
     #[test]
     fn a_held_close_survives_the_fallback_until_confirmed() {
         let g = CloseGate::default();
-        let r = arm(g.on_close_requested());
-        assert!(g.hold());
-        assert!(!g.fallback(r), "the user is being asked");
-        assert!(g.confirm());
-        assert_eq!(g.on_close_requested(), CloseDecision::Allow);
+        let r = arm(g.on_close_requested(MAIN));
+        assert!(g.hold(MAIN));
+        assert!(!g.fallback(MAIN, r), "the user is being asked");
+        assert!(g.confirm(MAIN));
+        assert_eq!(g.on_close_requested(MAIN), CloseDecision::Allow);
     }
 
     #[test]
     fn a_cancelled_close_asks_again_next_time() {
         let g = CloseGate::default();
-        let r = arm(g.on_close_requested());
-        assert!(g.hold());
-        g.cancel();
-        assert!(!g.fallback(r));
-        assert!(!g.confirm(), "a late confirmation of the cancelled close does nothing");
-        let r2 = arm(g.on_close_requested());
+        let r = arm(g.on_close_requested(MAIN));
+        assert!(g.hold(MAIN));
+        g.cancel(MAIN);
+        assert!(!g.fallback(MAIN, r));
+        assert!(!g.confirm(MAIN), "a late confirmation of the cancelled close does nothing");
+        let r2 = arm(g.on_close_requested(MAIN));
         assert!(r2 > r);
         // The old round's timer firing during the new round does not close it early.
-        assert!(!g.fallback(r));
-        assert!(g.fallback(r2));
+        assert!(!g.fallback(MAIN, r));
+        assert!(g.fallback(MAIN, r2));
     }
 
     #[test]
     fn only_a_held_close_can_be_cancelled() {
         let g = CloseGate::default();
-        let r = arm(g.on_close_requested());
-        g.cancel();
-        assert!(g.fallback(r), "nobody was asked: the close goes on");
+        let r = arm(g.on_close_requested(MAIN));
+        g.cancel(MAIN);
+        assert!(g.fallback(MAIN, r), "nobody was asked: the close goes on");
         let g = CloseGate::default();
-        g.cancel();
-        assert!(!g.confirm(), "nothing to cancel, nothing to confirm");
+        g.cancel(MAIN);
+        assert!(!g.confirm(MAIN), "nothing to cancel, nothing to confirm");
     }
 
     #[test]
     fn a_new_request_while_held_rearms_the_fallback() {
         let g = CloseGate::default();
-        let r = arm(g.on_close_requested());
-        assert!(g.hold());
+        let r = arm(g.on_close_requested(MAIN));
+        assert!(g.hold(MAIN));
         // The user closes again while the question shows: the event is sent again, and a
         // frontend that no longer answers lets the window close.
-        let r2 = arm(g.on_close_requested());
+        let r2 = arm(g.on_close_requested(MAIN));
         assert_ne!(r, r2);
-        assert!(g.fallback(r2));
+        assert!(g.fallback(MAIN, r2));
     }
 
     #[test]
     fn hold_needs_a_pending_close() {
         let g = CloseGate::default();
-        assert!(!g.hold());
-        let r = arm(g.on_close_requested());
-        assert!(g.fallback(r));
-        assert!(!g.hold(), "already closing");
+        assert!(!g.hold(MAIN));
+        let r = arm(g.on_close_requested(MAIN));
+        assert!(g.fallback(MAIN, r));
+        assert!(!g.hold(MAIN), "already closing");
     }
 
     #[test]
@@ -319,17 +394,27 @@ mod tests {
 
     /// A fake window: counts flushes and closes, keeps every armed fallback (a new round
     /// arms a new one).
-    #[derive(Clone, Default)]
+    #[derive(Clone)]
     struct FakeWindow {
+        label: &'static str,
         gate: Arc<CloseGate>,
         flushes: Arc<AtomicUsize>,
         closes: Arc<AtomicUsize>,
         fallbacks: Arc<Mutex<Vec<Option<Fallback>>>>,
     }
 
+    impl Default for FakeWindow {
+        fn default() -> Self {
+            Self::labelled(MAIN, Arc::default())
+        }
+    }
+
     impl CloseTarget for FakeWindow {
         fn gate(&self) -> &CloseGate {
             &self.gate
+        }
+        fn label(&self) -> &str {
+            self.label
         }
         fn request_flush(&self) {
             self.flushes.fetch_add(1, Ordering::SeqCst);
@@ -345,7 +430,20 @@ mod tests {
     }
 
     impl FakeWindow {
-        /// The fallback armed by the `n`-th round (0-based) fires.
+        fn labelled(label: &'static str, gate: Arc<CloseGate>) -> Self {
+            Self {
+                label,
+                gate,
+                flushes: Arc::default(),
+                closes: Arc::default(),
+                fallbacks: Arc::default(),
+            }
+        }
+        /// Another window of the same app: its own label, the app's one gate.
+        fn sibling(&self, label: &'static str) -> Self {
+            Self::labelled(label, self.gate.clone())
+        }
+        /// The fallback armed by the `n`-th round of this window (0-based) fires.
         fn fire_fallback(&self, n: usize) {
             let fire = self.fallbacks.lock().unwrap()[n]
                 .take()
@@ -391,7 +489,7 @@ mod tests {
     fn handler_never_closes_a_held_close_on_the_fallback() {
         let w = FakeWindow::default();
         assert!(on_close_requested(&w));
-        assert!(w.gate().hold(), "the frontend asks the user");
+        assert!(w.gate().hold(MAIN), "the frontend asks the user");
         w.fire_fallback(0);
         assert_eq!(w.counts(), (1, 0), "the question stays on screen");
         confirm_close(&w);
@@ -402,8 +500,8 @@ mod tests {
     fn handler_cancelled_close_asks_again_and_old_rounds_never_close() {
         let w = FakeWindow::default();
         assert!(on_close_requested(&w));
-        assert!(w.gate().hold());
-        w.gate().cancel();
+        assert!(w.gate().hold(MAIN));
+        w.gate().cancel(MAIN);
         assert!(on_close_requested(&w), "a later close is held again");
         assert_eq!(w.counts(), (2, 0), "and asks the frontend again");
         w.fire_fallback(0);
@@ -416,7 +514,7 @@ mod tests {
     fn handler_rearms_while_the_user_is_asked() {
         let w = FakeWindow::default();
         assert!(on_close_requested(&w));
-        assert!(w.gate().hold());
+        assert!(w.gate().hold(MAIN));
         // Closed again while the question shows: a new round, a new timer; a frontend
         // that died while asking still lets the window close.
         assert!(on_close_requested(&w));
@@ -425,5 +523,205 @@ mod tests {
         assert_eq!(w.counts(), (2, 0));
         w.fire_fallback(1);
         assert_eq!(w.counts(), (2, 1));
+    }
+
+    // ---- Several windows: no window ever acts on another ----
+
+    #[test]
+    fn gates_are_per_window() {
+        let g = CloseGate::default();
+        let r = arm(g.on_close_requested(MAIN));
+        // The other window is idle: nothing of it can be held, cancelled or confirmed, and
+        // its confirmation does not release the main window.
+        assert!(!g.hold(OTHER));
+        assert!(!g.cancel(OTHER));
+        assert!(!g.confirm(OTHER));
+        assert_eq!(
+            g.on_close_requested(MAIN),
+            CloseDecision::Defer { arm: None },
+            "main is still waiting for its own page"
+        );
+        // Its own close starts its own round, and its confirmation closes only itself.
+        let r_other = arm(g.on_close_requested(OTHER));
+        assert_ne!(r, r_other);
+        assert!(g.confirm(OTHER));
+        assert_eq!(g.on_close_requested(OTHER), CloseDecision::Allow);
+        assert_eq!(g.on_close_requested(MAIN), CloseDecision::Defer { arm: None });
+        assert!(g.confirm(MAIN));
+        assert_eq!(g.on_close_requested(MAIN), CloseDecision::Allow);
+    }
+
+    #[test]
+    fn hold_suspends_the_fallback() {
+        let g = CloseGate::default();
+        let r = arm(g.on_close_requested(MAIN));
+        let r_other = arm(g.on_close_requested(OTHER));
+        assert!(g.hold(MAIN));
+        assert!(!g.fallback(MAIN, r), "main asks its user: its fallback no longer closes");
+        assert!(g.fallback(OTHER, r_other), "the other window was not held by main's question");
+    }
+
+    #[test]
+    fn cancel_returns_to_idle_and_rearms() {
+        let g = CloseGate::default();
+        let r = arm(g.on_close_requested(MAIN));
+        let r_other = arm(g.on_close_requested(OTHER));
+        assert!(g.hold(MAIN));
+        assert!(g.hold(OTHER));
+        assert!(g.cancel(MAIN));
+        assert!(!g.cancel(MAIN), "already idle");
+        assert!(!g.confirm(MAIN), "idle again");
+        // The other window's question is still open, and still its own to answer.
+        assert!(!g.fallback(OTHER, r_other));
+        assert!(g.confirm(OTHER));
+        // A later close of main starts over: event sent, fallback armed.
+        let r2 = arm(g.on_close_requested(MAIN));
+        assert!(r2 > r);
+        assert!(g.fallback(MAIN, r2));
+    }
+
+    #[test]
+    fn confirm_from_idle_does_nothing() {
+        // M6 of plan-04-followups: a confirmation without a close under way opened the gate
+        // for good. Per window: a stray confirmation opens neither that window nor another.
+        let g = CloseGate::default();
+        assert!(!g.confirm(MAIN));
+        assert!(!g.confirm(OTHER));
+        assert!(matches!(g.on_close_requested(MAIN), CloseDecision::Defer { arm: Some(_) }));
+        assert!(matches!(g.on_close_requested(OTHER), CloseDecision::Defer { arm: Some(_) }));
+        assert_eq!(g.tracked(), 2);
+    }
+
+    #[test]
+    fn a_fallback_timer_never_closes_another_window() {
+        let g = CloseGate::default();
+        let r = arm(g.on_close_requested(MAIN));
+        let r_other = arm(g.on_close_requested(OTHER));
+        // Each timer carries its window and its round: neither the round of another window
+        // nor another window's label closes anything.
+        assert!(!g.fallback(OTHER, r));
+        assert!(!g.fallback(MAIN, r_other));
+        assert!(g.confirm(OTHER));
+        assert!(!g.fallback(OTHER, r_other), "confirmed meanwhile: its timer does nothing");
+        assert!(g.fallback(MAIN, r), "main's own timer still closes main");
+    }
+
+    #[test]
+    fn forget_drops_the_gate_and_stale_timers() {
+        let g = CloseGate::default();
+        let r = arm(g.on_close_requested(OTHER));
+        g.forget(OTHER);
+        assert_eq!(g.tracked(), 0);
+        assert!(!g.fallback(OTHER, r), "the window is gone: its timer closes nothing");
+        assert!(!g.confirm(OTHER));
+        assert!(!g.hold(OTHER));
+        // Forgetting an allowed window (the usual case: destroyed after its close went
+        // through) and a window that was never asked to close.
+        let r_main = arm(g.on_close_requested(MAIN));
+        assert!(g.confirm(MAIN));
+        g.forget(MAIN);
+        g.forget("window-9");
+        assert_eq!(g.tracked(), 0);
+        // A window that later carries the same label starts from idle with a round of its
+        // own: a timer left over from the window before it cannot close it.
+        let r2 = arm(g.on_close_requested(MAIN));
+        assert!(r2 > r_main && r2 > r);
+        assert!(!g.fallback(MAIN, r_main));
+        assert!(!g.fallback(MAIN, r));
+        assert!(g.fallback(MAIN, r2));
+    }
+
+    #[test]
+    fn unknown_labels_are_refused_and_keep_no_state() {
+        let g = CloseGate::default();
+        let r = arm(g.on_close_requested(MAIN));
+        // Whatever a label says, only the exact label of a window with a close under way
+        // matches; nothing is created for the others.
+        let long = "w".repeat(10_000);
+        for label in ["", "MAIN", " main", "main ", "main\0", "window-*", "*", "../main", long.as_str()] {
+            assert!(!g.hold(label), "{label:?}");
+            assert!(!g.cancel(label), "{label:?}");
+            assert!(!g.confirm(label), "{label:?}");
+            assert!(!g.fallback(label, r), "{label:?}");
+            g.forget(label);
+        }
+        assert_eq!(g.tracked(), 1, "only main, the one window asked to close");
+        assert!(g.fallback(MAIN, r), "main's close was left alone");
+    }
+
+    #[test]
+    fn flush_payload_is_camel_case_json() {
+        assert_eq!(
+            serde_json::to_value(FlushPayload { quitting: false }).unwrap(),
+            serde_json::json!({ "quitting": false })
+        );
+        assert_eq!(
+            serde_json::to_value(FlushPayload { quitting: true }).unwrap(),
+            serde_json::json!({ "quitting": true })
+        );
+    }
+
+    #[test]
+    fn fallback_notice_names_the_window_and_the_delay() {
+        assert_eq!(
+            fallback_notice(MAIN),
+            "tablemax: window \"main\" did not answer its close request within 2s, closed by the fallback"
+        );
+        // A label is printed escaped, on one line.
+        assert!(!fallback_notice("a\nb").contains('\n'));
+    }
+
+    #[test]
+    fn handler_windows_never_close_each_other() {
+        let main = FakeWindow::default();
+        let other = main.sibling(OTHER);
+        assert!(on_close_requested(&main));
+        assert_eq!((main.counts(), other.counts()), ((1, 0), (0, 0)), "only main's page is asked");
+        // The other window's page confirms, holds and cancels: its own close is not
+        // pending, so nothing happens, to it or to main.
+        confirm_close(&other);
+        assert!(!hold_close(&other));
+        assert!(!cancel_close(&other));
+        assert_eq!((main.counts(), other.counts()), ((1, 0), (0, 0)));
+        // Its own close request asks its own page, and main's confirmation closes main only.
+        assert!(on_close_requested(&other));
+        assert_eq!((main.counts(), other.counts()), ((1, 0), (1, 0)));
+        confirm_close(&main);
+        assert_eq!((main.counts(), other.counts()), ((1, 1), (1, 0)));
+        confirm_close(&other);
+        assert_eq!((main.counts(), other.counts()), ((1, 1), (1, 1)));
+    }
+
+    #[test]
+    fn handler_fallback_closes_its_own_window_only() {
+        let main = FakeWindow::default();
+        let other = main.sibling(OTHER);
+        assert!(on_close_requested(&main));
+        assert!(on_close_requested(&other));
+        // Main asks its user: the other window's silent page still lets that window close,
+        // and that window's timer does not close main.
+        assert!(hold_close(&main));
+        other.fire_fallback(0);
+        assert_eq!((main.counts(), other.counts()), ((1, 0), (1, 1)));
+        main.fire_fallback(0);
+        assert_eq!(main.counts(), (1, 0), "the question stays on screen");
+        // Cancelled in main: the other window, already closing, is not brought back.
+        assert!(cancel_close(&main));
+        assert_eq!((main.counts(), other.counts()), ((1, 0), (1, 1)));
+    }
+
+    #[test]
+    fn handler_destroyed_window_leaves_nothing_to_act_on() {
+        let main = FakeWindow::default();
+        let other = main.sibling(OTHER);
+        assert!(on_close_requested(&other));
+        // Destroyed before its page answered (`lib.rs` forgets its gate): its timer and a
+        // late confirmation close nothing, and main never heard of any of it.
+        main.gate().forget(OTHER);
+        other.fire_fallback(0);
+        confirm_close(&other);
+        assert!(!hold_close(&other));
+        assert_eq!((main.counts(), other.counts()), ((0, 0), (1, 0)));
+        assert!(on_close_requested(&main), "main's close still waits for its own page");
     }
 }

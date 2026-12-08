@@ -19,6 +19,7 @@ pub mod ssh;
 pub mod store;
 pub mod traffic;
 pub mod value;
+pub mod windows;
 
 use std::sync::Arc;
 
@@ -86,6 +87,7 @@ pub fn run() {
                     .with_queries_dir(dir.join("queries")),
             );
             app.manage(close_gate::CloseGate::default());
+            app.manage(windows::WindowRegistry::default());
             // The main window, built here rather than by Tauri (`"create": false`), last so
             // its page finds the state managed: with the saved title bar from its first frame
             // (its page told which, `build_window`) and the saved interface size before the
@@ -94,21 +96,28 @@ pub fn run() {
             let config = commands::main_window_config(&app.config().app.windows, &saved)
                 .ok_or("tauri.conf.json has no window labelled \"main\"")?;
             let main = commands::build_window(app.handle(), &config)?;
+            app.state::<windows::WindowRegistry>().opened(main.label());
             commands::apply_window_zoom(&main, &saved);
             Ok(())
         })
-        // Closing the main window waits for the frontend to flush its session (see
-        // `close_gate`); a 2 s fallback closes anyway, unless the frontend holds the close
-        // while it asks about pending grid changes.
-        .on_window_event(|window, event| {
-            if window.label() != "main" {
-                return;
+        // Closing a window waits for its page to flush its session (see `close_gate`, one
+        // gate per window); a 2 s fallback closes anyway, unless the page holds the close
+        // while it asks about pending grid changes. The registry follows the open windows
+        // and their focus; a destroyed window leaves neither an entry nor a gate behind.
+        .on_window_event(|window, event| match event {
+            tauri::WindowEvent::CloseRequested { api, .. } => {
+                if close_gate::on_close_requested(window) {
+                    api.prevent_close();
+                }
             }
-            if let tauri::WindowEvent::CloseRequested { api, .. } = event
-                && close_gate::on_close_requested(window)
-            {
-                api.prevent_close();
+            tauri::WindowEvent::Focused(true) => {
+                window.state::<windows::WindowRegistry>().focused(window.label());
             }
+            tauri::WindowEvent::Destroyed => {
+                window.state::<windows::WindowRegistry>().destroyed(window.label());
+                window.state::<close_gate::CloseGate>().forget(window.label());
+            }
+            _ => {}
         })
         .invoke_handler(tauri::generate_handler![
             commands::app_flags,
