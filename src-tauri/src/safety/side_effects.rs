@@ -34,10 +34,14 @@
 //! - **User-defined functions are reads.** `SELECT my_function()` may write anything;
 //!   only the engines know. The same goes for extensions and plugins beyond the ones
 //!   listed here, and for user-defined operators and casts.
-//! - The list follows the documentation of PostgreSQL 9.6 to 19, MySQL 5.7 to 8.4,
-//!   MariaDB 10.6 to 11.8 and SQLite 3: a function added by a later version is a read
-//!   until it is added here. `tests/safety_functions.rs` fails when a volatile function
-//!   of a tested PostgreSQL server is neither listed nor reviewed as harmless.
+//! - The lists were written from the engines' own catalogs where they have one, and
+//!   from their documentation otherwise: every volatile function of PostgreSQL 12 to
+//!   19 (`pg_proc.dat`) was reviewed, with the names older versions gave some of them;
+//!   MySQL 8.4 (built-in and loadable function references) and MariaDB 11; SQLite 3.46
+//!   and later. A function added by a later version is a read until it is added here.
+//!   Tests fail when a volatile `pg_catalog` function of a tested PostgreSQL server, or
+//!   a `SQLITE_DIRECTONLY` function of the bundled SQLite, is neither listed nor
+//!   reviewed as harmless (`tests/safety_functions.rs`, `tests/safety.rs`).
 //! - Matching is by name only (see `calls_side_effect_function` in `safety.rs`): a user
 //!   function named like a listed one asks for a confirmation too.
 
@@ -74,10 +78,12 @@ pub(super) fn bare(dialect: Dialect) -> &'static [&'static str] {
     }
 }
 
-/// PostgreSQL (the number is the rule above). Sources: "System Administration
-/// Functions", "Sequence Manipulation Functions", "Server-Side Functions" of large
-/// objects, "Statistics Functions", `NOTIFY`, "XML Functions", "Text Search Functions"
-/// and the contrib modules' pages.
+/// PostgreSQL (the number is the rule above). Sources: the volatile functions of
+/// `pg_proc.dat` (the engine's own "may have side effects" mark; no function with such
+/// a name is marked otherwise), read with "System Administration Functions", "Sequence
+/// Manipulation Functions", "Server-Side Functions" of large objects, "Statistics
+/// Functions", `NOTIFY`, "XML Functions", "Text Search Functions" and the contrib
+/// modules' pages.
 const POSTGRES: Names = Names {
     exact: &[
         // 1. Sequences: both change the sequence for everyone, outside any transaction.
@@ -129,6 +135,7 @@ const POSTGRES: Names = Names {
         "pg_promote",
         "pg_reload_conf",
         "pg_rotate_logfile",
+        "pg_rotate_logfile_old",
         "pg_start_backup",
         "pg_stop_backup",
         "pg_switch_wal",
@@ -137,6 +144,11 @@ const POSTGRES: Names = Names {
         "pg_wal_replay_resume",
         "pg_xlog_replay_pause",
         "pg_xlog_replay_resume",
+        // 2. Cluster-wide: data checksums switched while the server runs (PostgreSQL
+        //    development branch), and the pinned OID limit of initdb.
+        "pg_disable_data_checksums",
+        "pg_enable_data_checksums",
+        "pg_stop_making_pinned_objects",
         // 2. contrib: pg_stat_statements counters are shared by every session.
         "pg_stat_statements_reset",
         // 4. Session settings, like `SET` (`current_setting` only reads).
