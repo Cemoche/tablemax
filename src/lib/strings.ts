@@ -412,6 +412,58 @@ export const strings = {
     copyFailed: (message: string) => `Could not copy: ${message}`,
     clipboardUnavailable: "the clipboard is not available",
   },
+  /** The Items tab of a key-value workspace (Redis plan, Task 8): databases and the key tree. */
+  keySidebar: {
+    label: "Keys",
+    treeLabel: "Keys of the database",
+    database: "Database",
+    /** A database in the picker: "db3 · 1,234 keys"; just its name while the count is unknown. */
+    databaseOption: (schema: string, keys: number | null) =>
+      keys === null ? schema : `${schema} · ${keys.toLocaleString("en-US")} ${keys === 1 ? "key" : "keys"}`,
+    search: "Search for key…",
+    searchLabel: "Search keys",
+    type: "Key type",
+    allTypes: "All types",
+    /** A segment between two separators with nothing in it ("a::b"), and the key named "". */
+    emptySegment: "(empty)",
+    /** A name too long to show: its start, its length and a fingerprint of the whole name. */
+    longName: (head: string, chars: number, fingerprint: string) =>
+      `${head}… (${chars.toLocaleString("en-US")} characters, #${fingerprint})`,
+    expires: "expires",
+    /** Accessible name of a key row: name, type, and "expires" when it has a TTL. */
+    keyRow: (name: string, kind: string, expires: boolean) => `${name}, ${kind}${expires ? ", expires" : ""}`,
+    /** Accessible name of a namespace row: name and loaded keys under it. */
+    folderRow: (name: string, count: number) =>
+      `${name}, ${count.toLocaleString("en-US")} ${count === 1 ? "key" : "keys"}`,
+    loading: "Loading keys…",
+    loaded: (loaded: number, total: number | null) =>
+      total === null
+        ? `${loaded.toLocaleString("en-US")} ${loaded === 1 ? "key" : "keys"} loaded`
+        : `${loaded.toLocaleString("en-US")} of ${total.toLocaleString("en-US")} keys loaded`,
+    scanning: "Scanning…",
+    scanDone: "End of the scan",
+    noKeys: "No keys in this database",
+    noMatch: "No matching key",
+    noMatchYet: "No matching key so far: load more to keep scanning",
+    capped: (cap: number) =>
+      `Only the first ${cap.toLocaleString("en-US")} keys are kept: narrow the search to see others`,
+    loadMore: "Load more",
+    loadAll: "Load all",
+    stop: "Stop",
+    refresh: "Refresh",
+    loadMoreHint: "Scan the next batch of keys",
+    loadAllHint: (cap: number) => `Scan to the end, up to ${cap.toLocaleString("en-US")} keys`,
+    stopHint: "Stop loading keys",
+    nothingMore: "Every key of the scan is loaded",
+    notLoading: "No scan is running",
+    scanFailed: (message: string) => `Could not load keys: ${message}`,
+    databasesFailed: (message: string) => `Could not count the keys: ${message}`,
+    menuLabel: "Key actions",
+    menu: {
+      copyName: "Copy Key Name",
+      openNewTab: "Open in New Tab",
+    },
+  },
   /** The column of open connections (workspaces) on the far left. */
   connectionsColumn: {
     label: "Open connections",
