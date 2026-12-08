@@ -490,11 +490,21 @@ Coloration SQL : celle de TablePlus (mots-clés #529BD8, fonctions #7CB342 / #2E
 > `change_fill_text_contrast` (`gridTheme.test.ts`), placeholders (`DataGrid.test.tsx`),
 > champ modifié verrouillé (`RowDetailPanel.test.tsx`).
 
-> Amendement 2026-12 (#144, #145) : NULL / EMPTY / DEFAULT ne se distinguent plus d'un texte
-> littéral « NULL » par la seule couleur : en italique (`baseFontStyle: "italic 11.5px"`) sur
-> toutes les lignes, en plus de la taille réduite. Panneau détail de ligne : le placeholder du
-> champ prend `--text` en italique (au lieu des 50 % de currentColor de preflight, 2,56:1 en
-> sombre), au moins 4,5:1 sur `--modified` et `--content` (`tokens.test.ts`).
+> Amendement 2026-12-08 (#144, #145) : NULL / EMPTY / DEFAULT ont un repère hors couleur.
+> Grille : en italique, en plus de la taille réduite (`baseFontStyle` `italic 11.5px` à 13 px),
+> sur toutes les lignes (simple, zébrée, sélectionnée, insérée, modifiée, supprimée) ; un
+> texte littéral « NULL » reste droit — sur les remplissages et les lignes sélectionnées, où
+> le placeholder prend le texte de la ligne (#136), seule la taille l'en distinguait. Seules
+> les graisses droites de JetBrains Mono sont embarquées : l'italique est un oblique
+> synthétisé par le moteur. Panneau détail de ligne : le placeholder du champ (NULL, DEFAULT)
+> est en italique, avec une couleur explicite au lieu des 50 % de currentColor de preflight
+> (2,56:1 sur le champ modifié en sombre, 2,05 / 2,90 clair / sombre en lecture seule) :
+> `--text-2` sur le champ simple (`--content`, 5,33 / 7,60, atténué comme dans la grille),
+> `--text` sur le champ modifié (`--modified`, 13,03 / 5,34), où `--text-2` tombe à
+> 4,17 / 2,73 et où le gris le plus pâle à 4,5:1 en sombre (#E0E0E0) ne se distingue plus
+> de `--text` : l'italique y est le seul repère, comme dans la grille sur les remplissages.
+> Tests : `placeholders_italic` (`DataGrid.test.tsx`), placeholders (`RowDetailPanel.test.tsx`),
+> row detail placeholder (`tokens.test.ts`).
 
 > Amendement 2026-10-21 (#135) : un seul anneau de focus, à deux tons (décision de Cem) : un
 > contour `--accent` de 2 px et une bande de 1 px en nouveau `--focus-ring-inner`, #000000
