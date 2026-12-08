@@ -12,13 +12,14 @@ import { useQueryRuns } from "../../stores/queryRuns";
 import { DEFAULT_SETTINGS, __resetSettingsQueueForTests, useSettings } from "../../stores/settings";
 import { type Workspace, useWorkspaces } from "../../stores/workspaces";
 import { onWindowResized } from "../../lib/windowResize";
-import { SYSTEM_TITLE_BAR_GLOBAL } from "../../lib/windowFrame";
+import { SYSTEM_TITLE_BAR_GLOBAL, TRAFFIC_LIGHTS_GLOBAL } from "../../lib/windowFrame";
 import { expectSoftDisabled } from "../../test/softDisabled";
 import { useCatalog } from "../../stores/catalog";
 import { CommandPalette } from "../palette/CommandPalette";
 import { AppToolbar } from "./AppToolbar";
 import { ResizeHandles } from "./ResizeHandles";
 import { TooltipLayer } from "./TooltipLayer";
+import { TRAFFIC_LIGHTS_INSET } from "./toolbarStyles";
 
 vi.mock("../../lib/ipc");
 vi.mock("../../lib/windowResize", () => ({ onWindowResized: vi.fn(async () => () => {}) }));
@@ -511,6 +512,111 @@ test("system_title_bar_setting_hides_window_controls", async () => {
   await user.dblClick(header);
   expect(ipc.windowStartDrag).not.toHaveBeenCalled();
   expect(ipc.windowToggleMaximize).not.toHaveBeenCalled();
+});
+
+/**
+ * What Rust tells the page of a window built with the native traffic lights (macOS without
+ * the system title bar): our toolbar is still the title bar. Undone by the returned function.
+ */
+const withTrafficLights = () => {
+  const page = window as unknown as Record<string, unknown>;
+  page[TRAFFIC_LIGHTS_GLOBAL] = true;
+  setBuiltTitleBar(false);
+  return () => {
+    delete page[TRAFFIC_LIGHTS_GLOBAL];
+    useChrome.setState({ fullscreen: false });
+  };
+};
+
+/** The classes of the room kept for the traffic lights, and those of the usual sides. */
+const INSET = TRAFFIC_LIGHTS_INSET.split(" ");
+const hasInset = (header: HTMLElement) => INSET.every((c) => header.classList.contains(c));
+
+test("toolbar_reserves_traffic_light_space_on_macos", async () => {
+  const undo = withTrafficLights();
+  try {
+    vi.mocked(ipc.windowIsFullscreen).mockResolvedValue(false);
+    const user = userEvent.setup();
+    const { header } = setup();
+    // Room on the left for the lights, the usual side on the right, and none of our buttons
+    // or resize grips: the window keeps the system's.
+    expect(hasInset(header)).toBe(true);
+    expect(header.classList.contains("px-2.5")).toBe(false);
+    expect(within(header).queryByRole("group", { name: strings.window.controls })).toBeNull();
+    expect(screen.queryByRole("button", { name: strings.window.close })).toBeNull();
+    expect(document.querySelectorAll("[data-resize]")).toHaveLength(0);
+    // The toolbar's own buttons are all there, the sidebar button first.
+    expect(buttonNames(header)[0]).toBe(t.sidebar);
+    // The toolbar is still the title bar: its empty space moves the window (Rust's
+    // window_start_drag) and a double press zooms it; a button does neither.
+    const area = screen.getByRole("button", { name: /PostgreSQL 16\.4/ }).parentElement as HTMLElement;
+    await user.dblClick(area);
+    expect(ipc.windowStartDrag).toHaveBeenCalledTimes(1);
+    expect(ipc.windowToggleMaximize).toHaveBeenCalledTimes(1);
+    await user.click(screen.getByRole("button", { name: t.sidebar }));
+    expect(ipc.windowStartDrag).toHaveBeenCalledTimes(1);
+    expect(useWorkspaces.getState().sidebarVisible).toBe(false);
+  } finally {
+    undo();
+  }
+});
+
+test("no traffic light space in full screen: macOS hides the lights there", async () => {
+  const undo = withTrafficLights();
+  try {
+    let resized: () => void = () => {};
+    vi.mocked(onWindowResized).mockImplementation(async (h) => {
+      resized = h;
+      return () => {};
+    });
+    vi.mocked(ipc.windowIsFullscreen).mockResolvedValue(false);
+    const user = userEvent.setup();
+    const { header } = setup();
+    await waitFor(() => expect(ipc.windowIsFullscreen).toHaveBeenCalledTimes(1));
+    expect(hasInset(header)).toBe(true);
+
+    // Entering full screen resizes the window: the toolbar asks again and takes the room back.
+    vi.mocked(ipc.windowIsFullscreen).mockResolvedValue(true);
+    act(() => resized());
+    await waitFor(() => expect(hasInset(header)).toBe(false));
+    expect(header.classList.contains("px-2.5")).toBe(true);
+    expect(screen.queryByRole("button", { name: strings.window.close })).toBeNull();
+    // No title bar in full screen: nothing to move or zoom.
+    const area = screen.getByRole("button", { name: /PostgreSQL 16\.4/ }).parentElement as HTMLElement;
+    await user.dblClick(area);
+    expect(ipc.windowStartDrag).not.toHaveBeenCalled();
+    expect(ipc.windowToggleMaximize).not.toHaveBeenCalled();
+
+    // Back to a window: the room is kept again, and the bar moves the window again.
+    vi.mocked(ipc.windowIsFullscreen).mockResolvedValue(false);
+    act(() => resized());
+    await waitFor(() => expect(hasInset(header)).toBe(true));
+    await user.pointer({ keys: "[MouseLeft]", target: area });
+    expect(ipc.windowStartDrag).toHaveBeenCalledTimes(1);
+  } finally {
+    undo();
+  }
+});
+
+test("no traffic light space off macOS, nor under the macOS system title bar", async () => {
+  // Linux and Windows, frameless or with the system title bar: Rust sets no traffic lights
+  // global, whatever platform the browser names (macOS with the system title bar too).
+  for (const [platform, system] of [
+    ["Linux x86_64", false],
+    ["Win32", false],
+    ["Linux x86_64", true],
+    ["MacIntel", true],
+    ["MacIntel", undefined],
+  ] as const) {
+    vi.spyOn(navigator, "platform", "get").mockReturnValue(platform);
+    setBuiltTitleBar(system);
+    const { header, view } = setup();
+    expect(hasInset(header)).toBe(false);
+    expect(header.classList.contains("px-2.5")).toBe(true);
+    // Full screen is not even asked about: nothing new crosses the IPC there.
+    expect(ipc.windowIsFullscreen).not.toHaveBeenCalled();
+    view.unmount();
+  }
 });
 
 test("toolbar buttons run their actions", async () => {

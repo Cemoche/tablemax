@@ -4,7 +4,7 @@ import { createPortal } from "react-dom";
 import * as ipc from "../../lib/ipc";
 import { type KeymapActionId, useAction, useEffectiveShortcut } from "../../lib/keymap";
 import { formatShortcut } from "../../lib/platform";
-import { hasSystemTitleBar } from "../../lib/windowFrame";
+import { hasSystemTitleBar, hasTrafficLights } from "../../lib/windowFrame";
 import { softDisabled } from "../../lib/softDisabled";
 import { strings } from "../../lib/strings";
 import { type TipProps, tip } from "../../lib/tooltip";
@@ -21,7 +21,7 @@ import { tableLabel } from "../workspace/tabInfo";
 import { ConnectionPopover } from "./ConnectionPopover";
 import { SafeModeMenu } from "./SafeModeMenu";
 import { StatusPill } from "./StatusPill";
-import { ICON, iconButton, pillGroup } from "./toolbarStyles";
+import { ICON, TRAFFIC_LIGHTS_INSET, iconButton, pillGroup } from "./toolbarStyles";
 import { WindowControls } from "./WindowControls";
 import { toggleMaximize, useTrackMaximized } from "./windowState";
 
@@ -68,11 +68,16 @@ interface Props {
  * status pill [reload · command palette (Open anything)] [row details] and the window
  * buttons. TableMax has no metrics view and no console panel yet, so their buttons are not
  * shown (#104). A press on its empty space moves the window; a double press maximizes or
- * restores it.
+ * restores it. On macOS the window buttons are the native traffic lights, over the left of
+ * the toolbar, which keeps that side free for them (#158); in full screen macOS hides them
+ * and the toolbar takes the room back.
  */
 export function AppToolbar({ workspace, connectError = null, onEditConnection }: Props) {
   // Our title bar (window buttons, drag, double-press maximize) only on a frameless window.
   const ownBar = !hasSystemTitleBar();
+  // The native traffic lights sit over our bar's left side, except in full screen.
+  const fullscreen = useChrome((s) => s.fullscreen) && hasTrafficLights();
+  const lights = ownBar && hasTrafficLights() && !fullscreen;
   useTrackMaximized();
   useAction("workspace.reload", () => reloadWorkspace(workspace));
   const settingsHint = useHint(strings.settings.open, "settings.open");
@@ -83,6 +88,8 @@ export function AppToolbar({ workspace, connectError = null, onEditConnection }:
     // Only presses 1 and 2 count, as in Tauri's own drag regions: a third one (detail 3+)
     // would move the window the second press just maximized, a drag to restore it (#153).
     if (!ownBar || e.button !== 0 || e.detail > 2) return;
+    // A full screen window has no title bar: nothing to move or zoom.
+    if (fullscreen) return;
     // React events bubble along the React tree, portals included: a press in a portalled
     // dialog or popover (its overlay too) is not on the toolbar.
     if (!e.currentTarget.contains(e.target as Node)) return;
@@ -96,7 +103,7 @@ export function AppToolbar({ workspace, connectError = null, onEditConnection }:
   return (
     <header
       onMouseDown={onMouseDown}
-      className="flex h-13 shrink-0 items-center gap-2 border-b border-sep bg-win px-2.5 select-none"
+      className={`flex h-13 shrink-0 items-center gap-2 border-b border-sep bg-win ${lights ? TRAFFIC_LIGHTS_INSET : "px-2.5"} select-none`}
     >
       {workspace ? (
         <WorkspaceTools workspace={workspace} connectError={connectError} onEditConnection={onEditConnection} />
