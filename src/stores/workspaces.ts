@@ -185,6 +185,9 @@ interface WorkspacesState {
   ) => void;
   /** In the focused pane; `sql` is the initial content of the new tab (default empty). */
   openQueryTab: (wsId: string, sql?: string) => void;
+  /** The query tab opened by the user that must take the focus once its editor mounts (#39). */
+  focusTabId: string | null;
+  clearFocusTab: () => void;
   /**
    * PostgreSQL only: switches the workspace's database, closes its table tabs (they
    * would otherwise query the new database under the old title; query tabs stay, they
@@ -737,6 +740,8 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
     // Backend workspaceClose also closes the workspace's SQL sessions.
     queryCounters.delete(id);
     const closing = get().workspaces.find((w) => w.id === id);
+    const pendingFocus = get().focusTabId;
+    if (pendingFocus && closing?.tabs.some((t) => t.id === pendingFocus)) set({ focusTabId: null });
     for (const t of closing?.tabs ?? []) {
       useGridViews.getState().dropView(t.id);
       useChrome.getState().dropTableView(t.id);
@@ -762,6 +767,7 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
     const ws = get().workspaces.find((w) => w.id === wsId);
     const tab = ws?.tabs.find((t) => t.id === tabId);
     if (!ws || !tab) return;
+    if (get().focusTabId === tabId) set({ focusTabId: null });
     if (tab.kind === "query" && tab.sqlSessionId) {
       void ipc.sqlSessionClose(tab.sqlSessionId)?.catch(() => {});
     }
@@ -985,12 +991,13 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
       }
     },
 
-    openQueryTab: (wsId, sql = "") =>
+    openQueryTab: (wsId, sql = "") => {
+      const tabId = crypto.randomUUID();
       update(wsId, (w) => {
         const n = (queryCounters.get(wsId) ?? 0) + 1;
         queryCounters.set(wsId, n);
         const tab: Tab = {
-          id: crypto.randomUUID(),
+          id: tabId,
           kind: "query",
           title: strings.workspace.queryTitle(n),
           sql,
@@ -998,7 +1005,12 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
           ...inPane(focusedPane(w)),
         };
         return visit({ ...w, tabs: [...w.tabs, tab] }, tab.id);
-      }),
+      });
+      if (get().workspaces.some((w) => w.tabs.some((t) => t.id === tabId))) set({ focusTabId: tabId });
+    },
+
+    focusTabId: null,
+    clearFocusTab: () => set({ focusTabId: null }),
 
     closeTab: (wsId, tabId) => {
       const tab = get().workspaces.find((w) => w.id === wsId)?.tabs.find((t) => t.id === tabId);
