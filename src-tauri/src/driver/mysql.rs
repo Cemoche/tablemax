@@ -133,7 +133,7 @@ const LOCK_WAIT_VAR: &str = "@__tablemax_lock_wait";
 
 /// SQL-mode flags that change how the server tokenizes string literals.
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct Modes {
+pub(crate) struct Modes {
     /// Backslash escapes inside '...' and "..." (off under NO_BACKSLASH_ESCAPES).
     backslash_escapes: bool,
     /// "..." is an identifier (never has backslash escapes).
@@ -141,7 +141,7 @@ struct Modes {
 }
 
 impl Modes {
-    fn from_sql_mode(mode: &str) -> Self {
+    pub(crate) fn from_sql_mode(mode: &str) -> Self {
         let has = |f: &str| mode.split(',').any(|m| m.trim().eq_ignore_ascii_case(f));
         Modes {
             backslash_escapes: !has("NO_BACKSLASH_ESCAPES"),
@@ -1335,7 +1335,7 @@ const fn expr_then() -> Mode {
 /// as a plain comment ending at the first `*/` (what a server below a `/*!50000`
 /// version, or MySQL for MariaDB's `/*M!`, reads). Either reading finding a second
 /// statement is enough. Both readings disable the compound tracker when one is present.
-fn has_multiple_statements(sql: &str, modes: Modes) -> bool {
+pub(crate) fn has_multiple_statements(sql: &str, modes: Modes) -> bool {
     scan_multiple_statements(sql, modes, false) || scan_multiple_statements(sql, modes, true)
 }
 

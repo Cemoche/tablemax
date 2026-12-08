@@ -1,3 +1,4 @@
+pub mod accounts;
 pub mod cancel;
 pub mod catalog;
 pub mod ddl;
@@ -361,6 +362,9 @@ pub struct Capabilities {
     pub boards: bool,
     /// ER diagrams of a schema (`Session::schema_graph`): the SQL drivers.
     pub diagrams: bool,
+    /// Users and privileges can be read (`driver::accounts`). Off everywhere until the
+    /// Users and Privileges dialog is complete (user management étape 1, last task).
+    pub users: bool,
     /// The Process List (`processes::*`). Off everywhere until the dialog ships; the
     /// backend does not read it (it refuses by dialect).
     pub processes: bool,
@@ -399,6 +403,7 @@ pub fn capabilities(kind: DriverKind) -> Capabilities {
         structure_editing: structure_editing_ready(kind),
         boards: false,
         diagrams: true,
+        users: false,
         processes: false,
     };
     match kind {
@@ -426,6 +431,7 @@ pub fn capabilities(kind: DriverKind) -> Capabilities {
             structure_editing: false,
             boards: false,
             diagrams: false,
+            users: false,
             processes: false,
         },
         DriverKind::Redis => Capabilities {
@@ -441,6 +447,7 @@ pub fn capabilities(kind: DriverKind) -> Capabilities {
             structure_editing: false,
             boards: false,
             diagrams: false,
+            users: false,
             processes: false,
         },
     }
@@ -508,6 +515,7 @@ mod tests {
             structure_editing: false,
             boards: false,
             diagrams: true,
+            users: false,
             processes: false,
         };
         assert_eq!(
@@ -550,6 +558,7 @@ mod tests {
             structure_editing: false,
             boards: false,
             diagrams: false,
+            users: false,
             processes: false,
         };
         assert_eq!(capabilities(DriverKind::MongoDb), only_documents);
@@ -568,6 +577,7 @@ mod tests {
             structure_editing: false,
             boards: false,
             diagrams: false,
+            users: false,
             processes: false,
         };
         assert_eq!(capabilities(DriverKind::Redis), only_keys);
@@ -586,7 +596,7 @@ mod tests {
                 "foreignKeys": true, "documents": false, "databaseSwitch": true,
                 "throughput": true, "boards": false, "diagrams": true,
                 "structureEditing": structure_editing_ready(DriverKind::Postgres),
-                "processes": false
+                "users": false, "processes": false
             })
         );
         let wire = serde_json::to_value(capabilities(DriverKind::Redis)).unwrap();

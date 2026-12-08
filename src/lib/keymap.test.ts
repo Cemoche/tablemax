@@ -108,6 +108,7 @@ test("the defaults are the combinations the code binds today", () => {
     "pane.split": "Mod+Shift+D",
     "pane.focusNext": "F6",
     "pane.focusPrevious": "Shift+F6",
+    "processes.open": "Mod+.",
   });
   const scope = (id: KeymapActionId) => KEYMAP_ACTIONS.find((a) => a.id === id)?.scope;
   expect(scope("query.new")).toBe("global");
@@ -189,6 +190,26 @@ test("pane_actions_have_no_conflict (#264): the split view keys are free in ever
   // Mod+D (duplicate rows) stays apart from Mod+Shift+D.
   expect(conflictFor("grid.duplicateRows", "Mod+Shift+D", {}, false)).toBe("pane.split");
   expect(conflictFor("grid.duplicateRows", "Mod+D", {}, false)).toBeNull();
+});
+
+test("processes_open_key_is_free: Mod+. is no other action's key in any scope, nor a grid, editor or clipboard key, on either platform", () => {
+  expect(KEYMAP_ACTIONS.find((a) => a.id === "processes.open")?.scope).toBe("global");
+  for (const mac of [false, true]) {
+    // ⌘. on macOS as TablePlus, Ctrl+. elsewhere: one default, no alternate.
+    expect(effectiveShortcuts("processes.open", {}, mac), `mac=${mac}`).toEqual(["Mod+."]);
+    // Global overlaps every scope (the SQL editor, a table or SQL tab, the filter bar, the connection list).
+    expect(conflictFor("processes.open", "Mod+.", {}, mac), `mac=${mac}`).toBeNull();
+    // Neither Glide (a focused grid), CodeMirror (the SQL editor) nor the clipboard uses it.
+    expect(gridKeyFor("processes.open", "Mod+.", mac), `mac=${mac}`).toBe(false);
+    expect(editorKeyFor("processes.open", "Mod+.", mac), `mac=${mac}`).toBe(false);
+    expect(builtinKeyFor("processes.open", "Mod+.", mac), `mac=${mac}`).toBeNull();
+    // Shift+. is another key: Mod+Shift+. stays free for the user.
+    expect(conflictFor("query.new", "Mod+Shift+.", {}, mac), `mac=${mac}`).toBeNull();
+    expect(conflictFor("query.new", "Mod+.", {}, mac), `mac=${mac}`).toBe("processes.open");
+  }
+  const period = new KeyboardEvent("keydown", { key: ".", code: "Period", ctrlKey: true });
+  vi.spyOn(navigator, "platform", "get").mockReturnValue("Linux x86_64");
+  expect(matchShortcut(period, "Mod+.")).toBe(true);
 });
 
 test("shift_f6_is_valid (#264): Shift with a function key is a shortcut, and F6 / Shift+F6 match", () => {

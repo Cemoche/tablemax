@@ -28,7 +28,7 @@ import { runEditorCommand } from "./editorCommands";
 import { changesSchema } from "./schemaChange";
 import { ResultsPanel, type ShownRow } from "./ResultsPanel";
 import { type EditorSelection, type RunMode, SqlEditor, insertAtCursor } from "./SqlEditor";
-import { type Statement, delimiterAt, splitStatements, statementAt } from "./splitStatements";
+import { type Statement, delimiterAt, splitBatches, splitStatements, statementAt } from "./splitStatements";
 
 const SAVE_DEBOUNCE_MS = 300;
 
@@ -285,6 +285,22 @@ export function QueryTab({ workspace, tab }: Props) {
   const runMode = (mode: RunMode) => {
     // Auto LIMIT is applied once, here: the texts sent are the ones a confirmation shows and resends.
     const send = (stmts: Statement[]) => void execute(autoLimitTexts(tabId, stmts, dialect));
+    if (dialect === "sqlServer") {
+      // The unit sent is the batch, whole (the text between two GO lines, as SSMS does):
+      // T-SQL needs no `;` between statements, and variables live for a batch. Each text is
+      // classified by safe mode and run by the server as it is shown in a confirmation.
+      const { from, to, head } = selRef.current;
+      if (mode === "all" || from !== to) {
+        const { batches, error } = splitBatches(mode === "all" ? textRef.current : textRef.current.slice(from, to));
+        setNotice(error);
+        if (!error) send(batches);
+        return;
+      }
+      // Run Current: the statement under the cursor (cut at `;`, never inside a block).
+      setNotice(null);
+      const one = statementAt(splitStatements(textRef.current, dialect), head);
+      return send(one ? [one] : []);
+    }
     const all = splitStatements(textRef.current, dialect);
     if (mode === "all") return send(all);
     const { from, to, head } = selRef.current;
@@ -427,7 +443,11 @@ export function QueryTab({ workspace, tab }: Props) {
       >
         <MenuButton
           label={strings.query.limitButton(limitText)}
-          title={strings.query.autoLimitHint(limit ?? autoLimitRows)}
+          title={
+            dialect === "sqlServer"
+              ? strings.sqlServer.editor.autoTopHint(limit ?? autoLimitRows)
+              : strings.query.autoLimitHint(limit ?? autoLimitRows)
+          }
           menuLabel={strings.query.limitMenu}
           className={btn}
           items={[
