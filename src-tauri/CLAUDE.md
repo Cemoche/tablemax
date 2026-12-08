@@ -121,8 +121,9 @@ What these rules do not cover (say it again in a PR that touches them):
 - The origin check names the process, not the code in it: a socket that another process
   shares with this one (passed over a Unix socket, inherited) passes it. An external
   program (`pg_dump`, a helper process) can therefore not use these listeners as they are.
-- Windows: the check is written from the documentation and compiled, never run; the
-  listeners are not bound with `SO_EXCLUSIVEADDRUSE`. macOS: compiled, never run.
+- Windows and macOS: the check and the relay run in CI's unit tests there
+  (`peer::tests`, `relay::tests`), never with a real driver through an SSH server. On
+  Windows the listeners are not bound with `SO_EXCLUSIVEADDRUSE`.
 - A program that keeps connecting to such a port slows the driver's connection down.
 
 ## TLS

@@ -13,9 +13,11 @@
 //!   address pairs: holding that socket is holding the other end.
 //! - Windows: the system's table of TCP connections with their owning process
 //!   (`GetExtendedTcpTable`) is searched for the same pair of addresses, and the owner
-//!   compared with this process. Written from the documentation and compiled by CI; it
-//!   has not been run.
+//!   compared with this process.
 //! - Elsewhere: an error, and the callers fail closed.
+//!
+//! Run on the three systems by the unit tests here and in `relay` (another process is
+//! the test binary started again); with real drivers and an SSH server, on Linux only.
 //!
 //! What it does not tell: which part of this process holds the socket (nothing else in
 //! it dials these ports), and whether another process shares the socket, having passed

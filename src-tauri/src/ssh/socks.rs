@@ -30,7 +30,7 @@
 //!   but the secret alone opens nothing, since the connection must also come from a
 //!   socket this process holds.
 //! - The check of the connection's origin is the one of [`crate::peer`], with its limits
-//!   (a socket shared with this process; Windows written but never run).
+//!   (a socket shared with this process; with a real driver, only run on Linux).
 //! - Another program can keep connecting: each connection costs one look at this
 //!   process's sockets before it is dropped, which delays the driver's own connections.
 use std::net::{Ipv4Addr, SocketAddr};
