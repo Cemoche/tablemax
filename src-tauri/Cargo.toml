@@ -43,6 +43,10 @@ pbkdf2 = { version = "0.13.0", default-features = false, features = ["hmac"] }
 # rustls with ring only (no aws-lc, no OpenSSL): re-check `cargo tree` when adding a feature.
 mongodb = { version = "3.9", default-features = false, features = ["compat-3-0-0", "rustls-tls", "dns-resolver"] }
 
+[target.'cfg(unix)'.dependencies]
+# O_NOFOLLOW / O_NONBLOCK for reading settings.json through one handle (#53); already in the tree.
+libc = "0.2"
+
 [dev-dependencies]
 tempfile = "3"
 url = "2"
