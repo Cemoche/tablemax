@@ -36,6 +36,8 @@ export interface EditCell {
   edited: boolean;
   /** The loaded value is a preview: the editor loads the whole value first. */
   truncated: boolean;
+  /** The value as loaded (under any pending one); null in a new row. */
+  loaded: CellValue | null;
 }
 
 export type RowState = "insert" | "delete" | "failed" | null;
@@ -99,7 +101,7 @@ function numericColumns(data: ResultSet, info: TableInfo | null): boolean[] {
 const toCell = (v: EditValue): CellValue | "default" =>
   v.t === "default" ? "default" : v.t === "null" ? { t: "null" } : { t: "text", v: v.v };
 
-const NONE: EditCell = { value: { t: "null" }, editable: false, reason: null, edited: false, truncated: false };
+const NONE: EditCell = { value: { t: "null" }, editable: false, reason: null, edited: false, truncated: false, loaded: null };
 
 /** The change ids a display row can carry. */
 function changeIdOf(r: DisplayRow): string[] {
@@ -163,6 +165,7 @@ export function buildGridModel(
         reason: e.reason ?? null,
         edited: v !== undefined,
         truncated: false,
+        loaded: null,
       };
     }
     const loaded = data.rows[r.index][col] ?? { t: "null" };
@@ -184,6 +187,7 @@ export function buildGridModel(
       reason,
       edited: pendingValue !== undefined,
       truncated: pendingValue === undefined && isTruncated(loaded),
+      loaded,
     };
   };
 
