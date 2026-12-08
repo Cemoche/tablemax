@@ -252,6 +252,16 @@ test("ctrl_k_opens_database_picker", async () => {
   await waitFor(() => expect(ipc.workspaceSwitchDatabase).toHaveBeenCalledWith("w1", "other"));
 });
 
+test("the database list always shows the current database, also when the server does not list it (#40)", async () => {
+  useWorkspaces.setState({ workspaces: [workspace({ database: "template_app" })] });
+  vi.mocked(ipc.databasesList).mockResolvedValue(["app", "other"]);
+  await open(MOD_K);
+  const dialog = await screen.findByRole("dialog");
+  await within(dialog).findByText("other");
+  const options = within(dialog).getAllByRole("option");
+  expect(options.map((o) => o.textContent)).toEqual(["template_app✓", "app", "other"]);
+});
+
 test("Mod+K picks a schema where the database cannot be switched; nothing when disconnected", async () => {
   useWorkspaces.setState({ workspaces: [workspace({ dialect: "mySql", capabilities: undefined })] });
   const user = await open(MOD_K);

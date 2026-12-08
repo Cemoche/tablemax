@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import * as ipc from "../lib/ipc";
+import { toAppError } from "../lib/errors";
 import { strings } from "../lib/strings";
 import type { Capabilities, ConnectionConfig, Dialect, EnvTag, ObjectRef, SafeMode, WorkspaceInfo } from "../lib/types";
 import { useChrome } from "./chrome";
@@ -194,8 +195,8 @@ interface WorkspacesState {
    * keep their own SQL sessions), then reloads its schemas and resets the current
    * schema. Rejects with the workspace unchanged when the switch itself fails. Once the
    * switch succeeded the store follows the backend: a schemas failure leaves no schemas
-   * and rejects. A second call while one runs for the same workspace is ignored. Rejects
-   * with `invalid` and calls nothing while a table tab has pending changes.
+   * and sets the workspace's notice (it resolves). Rejects with `invalid` and calls nothing
+   * while a table tab has pending changes or another switch runs for the same workspace.
    */
   switchDatabase: (wsId: string, database: string) => Promise<void>;
   /**
@@ -323,6 +324,7 @@ export function sqlCapabilities(dialect: Dialect): Capabilities {
     databaseSwitch: dialect === "postgres",
     // A SQLite file has no network traffic.
     throughput: dialect !== "sqlite",
+    boards: false,
   };
 }
 
@@ -336,6 +338,7 @@ export const documentCapabilities: Capabilities = {
   documents: true,
   databaseSwitch: false,
   throughput: false,
+  boards: false,
 };
 
 /**
@@ -954,7 +957,8 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
     },
 
     switchDatabase: async (wsId, database) => {
-      if (switching.has(wsId)) return;
+      // A second pick while one switch runs would be dropped: say so (#40).
+      if (switching.has(wsId)) throw { kind: "invalid", message: strings.workspace.switchDatabaseRunning };
       // The switch closes the table tabs; one with pending changes would only ask to
       // discard them after the backend switched (and its commit would then write to the
       // same-named table of the new database). Refuse first, as the error the sidebar
@@ -973,19 +977,26 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
         for (const t of stale) {
           if (t.kind === "table") get().closeTab(wsId, t.id);
         }
-        update(wsId, (w) => normalizeSplit({ ...w, database: db }));
+        // Database, schemas and schema change together (#40): the sidebar never lists the
+        // old schema on the new database. The switch itself went through even when the
+        // schemas fail: a notice says so, not "Could not switch database". Both updates
+        // normalize the split: a pane left without tabs closes (#390).
         let schemas: string[];
         try {
           schemas = await ipc.schemasList(wsId);
         } catch (e) {
-          update(wsId, (w) => ({ ...w, schemas: [], currentSchema: null }));
-          throw e;
+          const notice = strings.workspace.schemasFailedAfterSwitch(db, toAppError(e).message);
+          update(wsId, (w) => normalizeSplit({ ...w, database: db, schemas: [], currentSchema: null, notice }));
+          return;
         }
-        update(wsId, (w) => ({
-          ...w,
-          schemas,
-          currentSchema: defaultSchema(w.dialect, schemas, db),
-        }));
+        update(wsId, (w) =>
+          normalizeSplit({
+            ...w,
+            database: db,
+            schemas,
+            currentSchema: defaultSchema(w.dialect, schemas, db),
+          }),
+        );
       } finally {
         switching.delete(wsId);
       }

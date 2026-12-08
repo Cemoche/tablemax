@@ -788,7 +788,7 @@ test("row_details_button_sql_tab (#115): on with result sets (or a run going), s
   const run = (over: object) =>
     act(() =>
       useQueryRuns.setState({
-        runs: { q1: { id: 1, running: false, total: 1, results: [], error: null, cancelled: false, ...over } },
+        runs: { q1: { id: 1, running: false, statements: ["select 1"], results: [], error: null, cancelled: false, ...over } },
       }),
     );
   // Statements without rows: still off.
