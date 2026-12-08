@@ -142,6 +142,7 @@ export const strings = {
     mySql: "MySQL",
     mariaDb: "MariaDB",
     sqlite: "SQLite",
+    sqlServer: "SQL Server",
     mongoDb: "MongoDB",
     redis: "Redis",
   },
@@ -198,6 +199,15 @@ export const strings = {
       "Traffic to this host may be unencrypted and its certificate is not checked: use a verify mode or an SSH tunnel.",
     unverifiedWarning:
       "The certificate of this host is not verified: traffic is encrypted, but anyone on the network path could pose as the server. Use a verify mode or an SSH tunnel.",
+  },
+  /** SQL Server (plan 2026-12-08 SQL Server step 1): each task adds keys to its own part only. */
+  sqlServer: {
+    // Task 3
+    url: { verifyCa: "verify-ca is not supported for SQL Server; using verify-full" },
+    // Task 6
+    editor: {},
+    // Task 7
+    form: {},
   },
   /** The MongoDB lines of the connection form (#70). */
   mongo: {
