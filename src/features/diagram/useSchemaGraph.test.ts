@@ -12,6 +12,7 @@ import {
   MAX_MESSAGE_CHARS,
   boundedGraph,
   boundedMessage,
+  keepSameGraph,
   useSchemaGraph,
 } from "./useSchemaGraph";
 
@@ -450,4 +451,50 @@ test("notes and messages are cut to what the tab keeps", async () => {
   await waitFor(() => expect(result.current.loading).toBe(false));
   expect(result.current.error?.kind).toBe("notFound");
   expect(Array.from(result.current.error?.message ?? "")).toHaveLength(MAX_MESSAGE_CHARS + 1);
+});
+
+// ---- keepSameGraph (Task 10): no string of the whole graph is built ----
+
+function atTheCaps(variant = ""): SchemaGraph {
+  const tables = Array.from({ length: 2000 }, (_, i) => ({
+    name: `table_${i}`,
+    columns: Array.from({ length: 70 }, (_, c) => ({ name: `column_${c}${variant}`, typeName: "text", nullable: c % 2 === 0 })),
+    primaryKey: ["column_0"],
+    uniqueKeys: [["column_1"]],
+  }));
+  const links = Array.from({ length: 25_000 }, (_, i) => ({
+    name: `fk_${i}`,
+    table: `table_${i % 2000}`,
+    columns: ["column_2"],
+    refSchema: null,
+    refTable: `table_${(i * 7) % 2000}`,
+    refColumns: ["column_0"],
+    onUpdate: "NO ACTION",
+    onDelete: "CASCADE",
+  }));
+  return { schema: "public", tables, links, notes: [] };
+}
+
+test("keep_same_graph_walks_to_the_first_difference_without_building_strings", () => {
+  const a = atTheCaps();
+  const same = atTheCaps();
+  const stringify = vi.spyOn(JSON, "stringify");
+  const all = { count: 0 };
+  expect(keepSameGraph(a, same, all)).toBe(a);
+  // Every value once (about 2,000 × 70 × 4 + 25,000 × 8), nothing serialised.
+  expect(all.count).toBeGreaterThan(500_000);
+  expect(all.count).toBeLessThan(2_000_000);
+  // A difference in the first table ends the walk there.
+  const early = atTheCaps();
+  early.tables[0].columns[0] = { ...early.tables[0].columns[0], typeName: "int" };
+  const first = { count: 0 };
+  expect(keepSameGraph(a, early, first)).toBe(early);
+  expect(first.count).toBeLessThan(50);
+  // A difference in the last link is found, and a shape that differs is not equal.
+  const late = atTheCaps();
+  late.links[24_999] = { ...late.links[24_999], onDelete: "RESTRICT" };
+  expect(keepSameGraph(a, late)).toBe(late);
+  expect(keepSameGraph(a, { ...atTheCaps(), notes: [{ kind: "columnsUnreadable", table: "t", message: "m" }] }).notes).toHaveLength(1);
+  expect(stringify).not.toHaveBeenCalled();
+  stringify.mockRestore();
 });

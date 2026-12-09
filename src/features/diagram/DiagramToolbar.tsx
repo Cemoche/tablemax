@@ -37,8 +37,6 @@ export interface DiagramToolbarProps {
   onRefresh: () => void;
   /** Forgets the saved positions, lays the diagram out again and fits it. */
   onResetLayout: () => void;
-  /** A layout is running: Reset layout is off, with its reason. */
-  laying?: boolean;
   onOpen: () => void;
   /** Task 11's find field and neighbours controls, before the view group. */
   find?: ReactNode;
@@ -123,8 +121,8 @@ export function DiagramToolbar(props: DiagramToolbarProps) {
           type="button"
           data-focus-key="resetLayout"
           className={btn}
-          {...tip(props.laying ? L.resetBusy : L.resetHint)}
-          {...softDisabled(props.laying === true, props.onResetLayout)}
+          onClick={props.onResetLayout}
+          {...tip(L.resetHint)}
         >
           <LayoutGrid {...ICON} />
           {L.reset}

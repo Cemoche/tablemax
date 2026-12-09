@@ -157,16 +157,3 @@ test("reset_layout_is_a_button_of_the_view_group_reachable_by_arrow_keys", async
   await user.keyboard("{Enter}");
   expect(props.onResetLayout).toHaveBeenCalledTimes(1);
 });
-
-test("reset_layout_is_off_with_a_reason_while_a_layout_runs", async () => {
-  const user = userEvent.setup();
-  const { props } = setup({ laying: true });
-  const reset = button(L.reset);
-  expect(reset).toHaveAttribute("aria-disabled", "true");
-  // Still focusable, and its tooltip says why.
-  reset.focus();
-  expect(reset).toHaveFocus();
-  expect(reset.getAttribute(TIP_ATTR)).toBe(L.resetBusy);
-  await user.click(reset);
-  expect(props.onResetLayout).not.toHaveBeenCalled();
-});

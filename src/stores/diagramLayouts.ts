@@ -1,6 +1,6 @@
 import { create } from "zustand";
 import { MAX_ZOOM, MIN_ZOOM } from "../features/diagram/metrics";
-import type { Point, Viewport } from "../features/diagram/types";
+import type { Point, Size, Viewport } from "../features/diagram/types";
 
 /**
  * Where the ER diagrams' table positions are kept between sessions (per machine, like the
@@ -19,24 +19,30 @@ export const MAX_DIAGRAM_LAYOUTS = 50;
 export const DIAGRAM_LAYOUT_SAVE_MS = 400;
 /** Positions kept for one diagram: a schema holds 2,000 tables at most, plus the ghosts of other schemas. */
 export const MAX_SAVED_POSITIONS = 4000;
-/** A table name longer than this (UTF-16 units) is not kept: it is placed afresh at the next load. */
-export const MAX_SAVED_NAME = 256;
+/**
+ * A table id longer than this (UTF-16 units) is not kept: it is placed afresh at the next
+ * load. It covers the longest id the model makes: a ghost `ext:["schema","name"]` of two
+ * identifiers of 128 characters (SQL Server's limit, the widest of the engines) with their
+ * JSON escapes. A longer name (SQLite has no limit) is the rare case.
+ */
+export const MAX_SAVED_NAME = 512;
 /** A coordinate is within this of the origin (a 2,000-table layout is a few hundred thousand wide). */
 export const MAX_COORD = 1e7;
 /** A key (connection id, database, schema) longer than this is not a key of ours. */
 export const MAX_KEY_CHARS = 2048;
 /**
- * One layout written is at most this many characters: 4,000 positions of 256-character names
- * come to about 1.1 million (measured in the tests), a real schema (2,000 names of 30
- * characters) to about 80 thousand. A bigger one stays in memory for the session, unsaved.
+ * One layout written (or read) is at most this many characters: 4,000 positions of
+ * 512-character ids with their sizes come to over two million (measured in the tests), a real
+ * schema (2,000 names of 30 characters) to about 100 thousand. A bigger one stays in memory
+ * for the session, unsaved.
  */
-export const MAX_ENTRY_CHARS = 512 * 1024;
+export const MAX_ENTRY_CHARS = 1_000_000;
 /**
  * All the layouts written are at most this many characters (a quota is counted in UTF-16
  * units, 5 million characters at the least in the webviews): the least recently changed go
  * first. The column layouts and the other settings share the quota.
  */
-export const MAX_TOTAL_CHARS = 1_000_000;
+export const MAX_TOTAL_CHARS = 1_500_000;
 
 /** The positions of one diagram: `[x, y]` by table id, on an object without a prototype. */
 export type SavedPositions = Record<string, [number, number]>;
@@ -44,12 +50,15 @@ export type SavedPositions = Record<string, [number, number]>;
 export interface DiagramLayout {
   /** Written only once the user moved a table (`nothing_saved_before_a_move`). */
   positions?: SavedPositions;
+  /**
+   * The size of each box when its position was saved: a box that has another size now (a
+   * column added, a font change, "Keys only") is checked for overlaps, one that has not is
+   * where the user left it.
+   */
+  sizes?: Record<string, [number, number]>;
   /** Where the view was, when the positions were last changed or the view settled. */
   viewport: Viewport | null;
-  /**
-   * The "Keys only" choice the positions were made for: the boxes differ in the other mode,
-   * so positions read in the other mode are checked for overlaps (`mergePositions`).
-   */
+  /** The "Keys only" choice the positions were made for (informative: the sizes decide). */
   keysOnly?: boolean;
 }
 
@@ -101,14 +110,43 @@ function layoutOf(v: unknown): DiagramLayout | null {
       positions[name] = [p[0], p[1]];
     }
   }
+  let sizes: Record<string, [number, number]> | undefined;
+  if (v.sizes !== undefined) {
+    if (!isRecord(v.sizes)) return null;
+    const entries = Object.entries(v.sizes);
+    if (entries.length > MAX_SAVED_POSITIONS) return null;
+    sizes = Object.create(null) as Record<string, [number, number]>;
+    for (const [name, z] of entries) {
+      if (name.length > MAX_SAVED_NAME) return null;
+      if (!Array.isArray(z) || z.length !== 2 || !coordinate(z[0]) || !coordinate(z[1]) || z[0] < 0 || z[1] < 0) return null;
+      sizes[name] = [z[0], z[1]];
+    }
+  }
   if (!positions && !viewport) return null;
-  return { ...(positions ? { positions } : {}), viewport, ...(v.keysOnly !== undefined ? { keysOnly: v.keysOnly } : {}) };
+  return { ...(positions ? { positions } : {}), ...(sizes ? { sizes } : {}), viewport, ...(v.keysOnly !== undefined ? { keysOnly: v.keysOnly } : {}) };
 }
 
 /** The last `MAX_DIAGRAM_LAYOUTS` layouts (insertion order: least recently changed first). */
 function trimmed(layouts: Map<string, DiagramLayout>): Map<string, DiagramLayout> {
   if (layouts.size <= MAX_DIAGRAM_LAYOUTS) return layouts;
   return new Map([...layouts].slice(-MAX_DIAGRAM_LAYOUTS));
+}
+
+/**
+ * The entries of `layouts` that fit (as texts, least recently changed first): each within
+ * `MAX_ENTRY_CHARS`, all within `MAX_TOTAL_CHARS`, the oldest giving way.
+ */
+function fitting(layouts: Map<string, DiagramLayout>): { key: string; text: string }[] {
+  const kept: { key: string; text: string }[] = [];
+  let total = 0;
+  for (const entry of [...layouts].reverse()) {
+    const text = JSON.stringify(entry);
+    if (text.length > MAX_ENTRY_CHARS) continue;
+    if (total + text.length > MAX_TOTAL_CHARS) break;
+    total += text.length;
+    kept.push({ key: entry[0], text });
+  }
+  return kept.reverse();
 }
 
 /** The layouts saved by the last sessions; nothing when the value is missing, foreign or broken. */
@@ -125,7 +163,9 @@ export function loadDiagramLayouts(): Map<string, DiagramLayout> {
       out.delete(entry[0]);
       out.set(entry[0], layout);
     }
-    return trimmed(out);
+    // The same bounds as a write: a value written by another build or by hand is not applied past them.
+    const within = new Set(fitting(trimmed(out)).map((e) => e.key));
+    return new Map([...trimmed(out)].filter(([k]) => within.has(k)));
   } catch {
     return new Map();
   }
@@ -133,17 +173,7 @@ export function loadDiagramLayouts(): Map<string, DiagramLayout> {
 
 /** What is written for `layouts`: each layout within `MAX_ENTRY_CHARS`, all within `MAX_TOTAL_CHARS`. */
 export function serializeDiagramLayouts(layouts: Map<string, DiagramLayout>): string {
-  const parts: string[] = [];
-  let total = 0;
-  // Most recent first: it is the older ones that do not fit.
-  for (const entry of [...layouts].reverse()) {
-    const text = JSON.stringify(entry);
-    if (text.length > MAX_ENTRY_CHARS) continue;
-    if (total + text.length > MAX_TOTAL_CHARS) break;
-    total += text.length;
-    parts.push(text);
-  }
-  return `{"v":1,"layouts":[${parts.reverse().join(",")}]}`;
+  return `{"v":1,"layouts":[${fitting(layouts).map((e) => e.text).join(",")}]}`;
 }
 
 let writeFailed = false;
@@ -165,6 +195,14 @@ export function pointsOf(layout: DiagramLayout | undefined): Record<string, Poin
   if (!layout?.positions) return null;
   const out = Object.create(null) as Record<string, Point>;
   for (const [name, [x, y]] of Object.entries(layout.positions)) out[name] = { x, y };
+  return out;
+}
+
+/** The box sizes of a saved layout, on an object without a prototype, or null (none were saved). */
+export function sizesOfLayout(layout: DiagramLayout | undefined): Record<string, Size> | null {
+  if (!layout?.sizes) return null;
+  const out = Object.create(null) as Record<string, Size>;
+  for (const [name, [w, h]] of Object.entries(layout.sizes)) out[name] = { w, h };
   return out;
 }
 
@@ -191,7 +229,7 @@ interface DiagramLayoutsState {
   setPositions: (
     key: string,
     positions: Readonly<Record<string, Point>>,
-    opts?: { viewport?: Viewport | null; keysOnly?: boolean },
+    opts?: { viewport?: Viewport | null; keysOnly?: boolean; sizes?: ReadonlyMap<string, Size> },
   ) => void;
   /** The view settled. Nothing is kept for a diagram whose tables were never moved. */
   setViewport: (key: string, viewport: Viewport) => void;
@@ -217,10 +255,15 @@ export const useDiagramLayouts = create<DiagramLayoutsState>((set, get) => ({
   setPositions: (key, positions, opts = {}) =>
     set((s) => {
       const saved: SavedPositions = Object.create(null);
+      const savedSizes = Object.create(null) as Record<string, [number, number]>;
       let count = 0;
       for (const [name, p] of Object.entries(positions)) {
         if (name.length > MAX_SAVED_NAME || !coordinate(p.x) || !coordinate(p.y)) continue;
         saved[name] = [Math.round(p.x), Math.round(p.y)];
+        const size = opts.sizes?.get(name);
+        if (size && coordinate(size.w) && coordinate(size.h) && size.w >= 0 && size.h >= 0) {
+          savedSizes[name] = [Math.round(size.w), Math.round(size.h)];
+        }
         count++;
       }
       if (count === 0 || count > MAX_SAVED_POSITIONS) {
@@ -235,6 +278,7 @@ export const useDiagramLayouts = create<DiagramLayoutsState>((set, get) => ({
       const keysOnly = opts.keysOnly ?? before?.keysOnly;
       const layout: DiagramLayout = {
         positions: saved,
+        ...(opts.sizes ? { sizes: savedSizes } : {}),
         viewport: viewport && viewportOf(viewport),
         ...(keysOnly !== undefined ? { keysOnly } : {}),
       };

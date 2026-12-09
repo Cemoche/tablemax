@@ -279,7 +279,7 @@ const points = (o: Record<string, [number, number]>): Record<string, { x: number
 const savedOf = (o: Record<string, [number, number]>, over: Partial<SavedPlaces> = {}): SavedPlaces => ({
   positions: points(o),
   viewport: { x: 5, y: 6, zoom: 0.5 },
-  recheck: false,
+  sizes: null,
   ...over,
 });
 const hookWith = (model: DiagramModel, saved: () => SavedPlaces | null) =>
@@ -335,24 +335,33 @@ test("a_saved_layout_of_other_tables_is_laid_out_in_full", async () => {
   expect(runs).toHaveLength(1);
 });
 
-test("saved_places_of_the_other_keys_only_mode_are_re_placed_where_boxes_collide", async () => {
+test("saved_boxes_that_changed_size_and_now_collide_are_re_placed", async () => {
   const g = graph(["orders", "users"]);
   const full = buildModel(g, { keysOnly: false });
   const sizes = sizesOf(full, FONTS, measure);
   const h = sizes.get("orders")!.h;
-  // Placed one under the other, tightly, for the small boxes of "Keys only": now they collide.
+  // Saved one under the other, tightly, with small boxes (Keys only, fewer columns, another font).
   const saved = points({ orders: [0, 0], users: [0, 40] });
+  const small = { orders: { w: 160, h: 28 }, users: { w: 160, h: 28 } };
   expect(h).toBeGreaterThan(40);
-  const merged = mergePositions(saved, sizes, ["orders", "users"], true);
+  const merged = mergePositions(saved, sizes, ["orders", "users"], small);
   expect(merged.separated).toEqual(["users"]);
   expect(merged.positions.orders).toEqual({ x: 0, y: 0 });
   const a = { ...merged.positions.orders, ...sizes.get("orders")! };
   const b = { ...merged.positions.users, ...sizes.get("users")! };
   expect(overlaps(a, b)).toBe(false);
-  // Same mode: the user's choice stands, even a deliberate overlap.
-  expect(mergePositions(saved, sizes, ["orders", "users"], false).positions.users).toEqual({ x: 0, y: 40 });
+  // Sizes unknown: every box is checked too.
+  expect(mergePositions(saved, sizes, ["orders", "users"], null).separated).toEqual(["users"]);
+  // Boxes of the size they were saved with stay where the user left them, even a deliberate overlap.
+  const same = { orders: sizes.get("orders")!, users: sizes.get("users")! };
+  expect(mergePositions(saved, sizes, ["orders", "users"], same).positions.users).toEqual({ x: 0, y: 40 });
+  expect(mergePositions(saved, sizes, ["orders", "users"]).positions.users).toEqual({ x: 0, y: 40 });
+  // A box that did not change keeps its place over one that grew: the grown one moves.
+  const mixed = mergePositions(saved, sizes, ["orders", "users"], { orders: sizes.get("orders")!, users: small.users });
+  expect(mixed.positions.orders).toEqual({ x: 0, y: 0 });
+  expect(mixed.separated).toEqual(["users"]);
   // Through the hook, said once.
-  hookWith(full, () => savedOf({ orders: [0, 0], users: [0, 40] }, { recheck: true }));
+  hookWith(full, () => savedOf({ orders: [0, 0], users: [0, 40] }, { sizes: small }));
   await act(async () => {});
   expect(useDiagramViews.getState().getView("d1").layout?.notice).toEqual({ placed: 0, separated: 1 });
 });

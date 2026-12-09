@@ -31,8 +31,11 @@ export interface SavedPlaces {
   positions: Record<string, Point>;
   /** Null: fit the diagram. */
   viewport: Viewport | null;
-  /** The positions were made for other boxes ("Keys only" the other way): check them for overlaps. */
-  recheck: boolean;
+  /**
+   * The boxes' sizes when the positions were saved: a box whose size changed since is checked
+   * for overlaps. Null: unknown (every box is checked).
+   */
+  sizes: Record<string, Size> | null;
 }
 
 export interface MergedPositions {
@@ -48,44 +51,57 @@ export interface MergedPositions {
 
 type Rect = { x: number; y: number; w: number; h: number };
 
+/** Sizes this close are the same box (saved sizes are rounded). */
+const SAME_SIZE = 1;
+
 /**
- * The saved places for `ids`: saved tables keep theirs, new ones (and, with `recheck`, the
- * ones that now overlap another) are placed in columns right of the rest by `placeBeside`
- * (the decision for "Keys only": one saved set, collisions re-placed; moves made in the
- * other mode are not lost except where the boxes now collide), tables gone are dropped.
+ * The saved places for `ids`: saved tables keep theirs, new ones (and the ones whose box
+ * changed size since it was saved and now collides) are placed in columns right of the rest
+ * by `placeBeside`, tables gone are dropped. A box of the same size is where the user left it,
+ * even over another (a deliberate overlap); a box that grew (columns added, another font, the
+ * other "Keys only" mode) is trusted only where it collides with nothing. `savedSizes`:
+ * undefined trusts every box, null (unknown) checks every box.
  */
 export function mergePositions(
   saved: Readonly<Record<string, Point>>,
   sizes: ReadonlyMap<string, Size>,
   ids: readonly string[],
-  recheck = false,
+  savedSizes?: Readonly<Record<string, Size>> | null,
 ): MergedPositions {
   const known = new Set(Object.keys(saved));
   const wanted = new Set(ids);
   const sizeOf = (id: string): Size => sizes.get(id) ?? { w: MIN_W, h: HEADER_H };
   const dropped = [...known].filter((id) => !wanted.has(id));
   const placed = ids.filter((id) => !known.has(id));
-  let fixedIds = ids.filter((id) => known.has(id));
+  const fixedIds = ids.filter((id) => known.has(id));
+  const changed = (id: string) => {
+    if (savedSizes === undefined) return false;
+    const was = savedSizes?.[id];
+    const now = sizeOf(id);
+    return !was || Math.abs(was.w - now.w) > SAME_SIZE || Math.abs(was.h - now.h) > SAME_SIZE;
+  };
+  const rect = (id: string): Rect => ({ ...saved[id], ...sizeOf(id) });
+  const byPlace = (a: string, b: string) => saved[a].y - saved[b].y || saved[a].x - saved[b].x || (a < b ? -1 : 1);
+  const accepted: Rect[] = [];
+  const keptIds: string[] = [];
   const separated: string[] = [];
-  if (recheck) {
-    const rect = (id: string): Rect => ({ ...saved[id], ...sizeOf(id) });
-    const order = [...fixedIds].sort((a, b) => saved[a].y - saved[b].y || saved[a].x - saved[b].x || (a < b ? -1 : 1));
-    const kept: Rect[] = [];
-    const keptIds: string[] = [];
-    for (const id of order) {
-      const r = rect(id);
-      const hit = kept.some((k) => r.x < k.x + k.w && k.x < r.x + r.w && r.y < k.y + k.h && k.y < r.y + r.h);
-      if (hit) separated.push(id);
-      else {
-        kept.push(r);
-        keptIds.push(id);
-      }
+  // Boxes that did not change are where the user left them; the changed ones come after.
+  for (const id of fixedIds.filter((i) => !changed(i))) {
+    accepted.push(rect(id));
+    keptIds.push(id);
+  }
+  for (const id of fixedIds.filter(changed).sort(byPlace)) {
+    const r = rect(id);
+    const hit = accepted.some((k) => r.x < k.x + k.w && k.x < r.x + r.w && r.y < k.y + k.h && k.y < r.y + r.h);
+    if (hit) separated.push(id);
+    else {
+      accepted.push(r);
+      keptIds.push(id);
     }
-    fixedIds = keptIds;
   }
   const out = Object.create(null) as Record<string, Point>;
   const fixed = Object.create(null) as Record<string, Rect>;
-  for (const id of fixedIds) {
+  for (const id of keptIds) {
     out[id] = { x: saved[id].x, y: saved[id].y };
     fixed[id] = { ...out[id], ...sizeOf(id) };
   }
@@ -219,7 +235,7 @@ export function useDiagramLayout(
       const saved = savedRef.current?.() ?? null;
       if (!saved) return false;
       const ids = model.nodes.map((n) => n.id);
-      const merged = mergePositions(saved.positions, sizes, ids, saved.recheck);
+      const merged = mergePositions(saved.positions, sizes, ids, saved.sizes);
       // Nothing of it is in this diagram (another schema's tables under the same name): lay it out.
       if (merged.placed.length === ids.length && ids.length > 0) return false;
       const count = merged.placed.length + merged.separated.length;

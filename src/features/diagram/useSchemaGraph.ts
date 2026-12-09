@@ -73,13 +73,41 @@ export interface SchemaGraphRead {
 }
 
 /**
+ * Whether two values read from JSON are equal, walked field by field and stopping at the
+ * first difference (no string is built: a graph at the caps is 16 million characters
+ * of JSON). `steps.count` is the number of values compared, for the tests.
+ */
+export function sameJson(a: unknown, b: unknown, steps?: { count: number }): boolean {
+  if (steps) steps.count++;
+  if (a === b) return true;
+  if (typeof a !== "object" || typeof b !== "object" || a === null || b === null) return false;
+  if (Array.isArray(a)) {
+    if (!Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) if (!sameJson(a[i], b[i], steps)) return false;
+    return true;
+  }
+  if (Array.isArray(b)) return false;
+  const x = a as Record<string, unknown>;
+  const y = b as Record<string, unknown>;
+  const keys = Object.keys(x);
+  if (keys.length !== Object.keys(y).length) return false;
+  for (const k of keys) {
+    if (!Object.prototype.hasOwnProperty.call(y, k) || !sameJson(x[k], y[k], steps)) return false;
+  }
+  return true;
+}
+
+/**
  * `next` as the tab keeps it: the graph it already had when the new read says the same (a
  * Refresh of a schema that did not change), so its model, layout and view are found again.
  */
-export function keepSameGraph(previous: SchemaGraph | null | undefined, next: SchemaGraph): SchemaGraph {
+export function keepSameGraph(
+  previous: SchemaGraph | null | undefined,
+  next: SchemaGraph,
+  steps?: { count: number },
+): SchemaGraph {
   if (!previous || previous === next) return next;
-  if (previous.tables.length !== next.tables.length || previous.links.length !== next.links.length) return next;
-  return JSON.stringify(previous) === JSON.stringify(next) ? previous : next;
+  return sameJson(previous, next, steps) ? previous : next;
 }
 
 /** One read: its request id, and its session while this read is the one that must close it. */

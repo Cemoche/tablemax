@@ -5,7 +5,7 @@ import { strings } from "../../lib/strings";
 import { tip, tipIfCut } from "../../lib/tooltip";
 import type { SchemaGraph } from "../../lib/types";
 import { useChrome } from "../../stores/chrome";
-import { diagramLayoutKey, pointsOf, useDiagramLayouts } from "../../stores/diagramLayouts";
+import { diagramLayoutKey, pointsOf, sizesOfLayout, useDiagramLayouts } from "../../stores/diagramLayouts";
 import { DEFAULT_DIAGRAM_VIEW, useDiagramViews } from "../../stores/diagramViews";
 import { type Tab, type Workspace, capabilitiesOf, useWorkspaces } from "../../stores/workspaces";
 import { focusActiveTab } from "../workspace/focusActiveTab";
@@ -133,8 +133,8 @@ function SchemaDiagram({
   const savedAt = useCallback((): SavedPlaces | null => {
     const saved = useDiagramLayouts.getState().get(layoutKey);
     const positions = pointsOf(saved);
-    return saved && positions ? { positions, viewport: saved.viewport, recheck: saved.keysOnly !== keysOnly } : null;
-  }, [layoutKey, keysOnly]);
+    return saved && positions ? { positions, viewport: saved.viewport, sizes: sizesOfLayout(saved) } : null;
+  }, [layoutKey]);
   const layout = useDiagramLayout(model, tabId, fonts, undefined, savedAt);
   const { sizes, positions } = layout;
   const scene = useMemo(
@@ -198,7 +198,11 @@ function SchemaDiagram({
       // The first move saves the layout (all the positions as they are now); later ones update it.
       useDiagramLayouts
         .getState()
-        .setPositions(layoutKey, next, { viewport: useDiagramViews.getState().getView(tabId).viewport ?? undefined, keysOnly });
+        .setPositions(layoutKey, next, {
+          viewport: useDiagramViews.getState().getView(tabId).viewport ?? undefined,
+          keysOnly,
+          sizes: entry.sizes,
+        });
     },
     [model, patchView, tabId, layoutKey, keysOnly],
   );
@@ -332,7 +336,6 @@ function SchemaDiagram({
               read.retry();
             }}
             onResetLayout={onResetLayout}
-            laying={layout.laying}
             onOpen={() => {
               if (selected !== null) onOpen(selected);
             }}

@@ -13,6 +13,7 @@ import {
   flushDiagramLayouts,
   loadDiagramLayouts,
   pointsOf,
+  sizesOfLayout,
   serializeDiagramLayouts,
   useDiagramLayouts,
 } from "./diagramLayouts";
@@ -218,6 +219,7 @@ test("the_worst_case_is_bounded_in_bytes", () => {
   store().setPositions(KEY, positions);
   expect(store().get(KEY)).toBeDefined();
   const one = JSON.stringify([KEY, store().get(KEY)]).length;
+  console.info(`worst case entry: ${one} characters`);
   // Over the entry cap: kept for the session, never written.
   expect(one).toBeGreaterThan(MAX_ENTRY_CHARS);
   expect(JSON.parse(serializeDiagramLayouts(store().layouts)).layouts).toEqual([]);
@@ -236,7 +238,7 @@ test("the_worst_case_is_bounded_in_bytes", () => {
 });
 
 test("the_total_written_stays_under_its_cap_dropping_the_oldest", () => {
-  // Layouts of about 200,000 characters each: five do not fit.
+  // Layouts of about 300,000 characters each: not all of them fit.
   const big: Record<string, { x: number; y: number }> = {};
   for (let i = 0; i < 4000; i++) big[`${i}`.padStart(8, "t") + "n".repeat(30)] = { x: i, y: i };
   for (let i = 0; i < 8; i++) store().setPositions(`k${i}`, big);
@@ -245,6 +247,33 @@ test("the_total_written_stays_under_its_cap_dropping_the_oldest", () => {
   const keys = JSON.parse(text).layouts.map((e: [string]) => e[0]);
   expect(keys.length).toBeGreaterThan(0);
   expect(keys.length).toBeLessThan(8);
+  // Read back with the same bounds: what is stored beyond them is not applied.
+  localStorage.setItem(
+    DIAGRAM_LAYOUTS_KEY,
+    JSON.stringify({ v: 1, layouts: [...store().layouts].map((e) => e) }),
+  );
+  expect(loadDiagramLayouts().size).toBe(keys.length);
+  expect([...loadDiagramLayouts().keys()].at(-1)).toBe("k7");
   // The newest are the ones kept.
   expect(keys.at(-1)).toBe("k7");
+});
+
+test("sizes_are_saved_with_the_positions_and_checked_on_load", () => {
+  store().setPositions(KEY, { a: { x: 1, y: 2 } }, { sizes: new Map([["a", { w: 200.4, h: 99.6 }]]) });
+  flushDiagramLayouts();
+  const loaded = loadDiagramLayouts().get(KEY)!;
+  expect(sizesOfLayout(loaded)).toEqual({ a: { w: 200, h: 100 } });
+  localStorage.setItem(
+    DIAGRAM_LAYOUTS_KEY,
+    JSON.stringify({ v: 1, layouts: [["bad", { positions: { a: [1, 2] }, sizes: { a: [-1, 5] }, viewport: null }]] }),
+  );
+  expect(loadDiagramLayouts().size).toBe(0);
+});
+
+test("a_ghost_id_at_the_longest_the_model_makes_is_saved", () => {
+  const name = 'q"'.repeat(64);
+  const id = `ext:${JSON.stringify([name, name])}`;
+  expect(id.length).toBeLessThanOrEqual(MAX_SAVED_NAME);
+  store().setPositions(KEY, { [id]: { x: 1, y: 1 } });
+  expect(Object.keys(store().get(KEY)!.positions!)).toEqual([id]);
 });

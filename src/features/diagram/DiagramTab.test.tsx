@@ -766,3 +766,44 @@ test("two_tabs_on_one_schema_share_the_saved_layout_and_keep_their_own_view", as
   await user.click(button(C.zoomIn));
   expect(useDiagramViews.getState().getView("d1").viewport).not.toBe(useDiagramViews.getState().getView("d2").viewport);
 });
+
+const withColumns = (g: SchemaGraph, n: number): SchemaGraph => ({
+  ...g,
+  tables: g.tables.map((t) => ({
+    ...t,
+    columns: Array.from({ length: n }, (_, i) => ({ name: `c${i}`, typeName: "integer", nullable: true })),
+  })),
+});
+
+function overlapping(): string[] {
+  const { layout } = viewOf();
+  const ids = Object.keys(layout!.positions);
+  const r = (id: string) => ({ ...layout!.positions[id], ...layout!.sizes.get(id)! });
+  const out: string[] = [];
+  for (const a of ids)
+    for (const b of ids) {
+      if (a >= b) continue;
+      const p = r(a);
+      const q = r(b);
+      if (p.x < q.x + q.w && q.x < p.x + p.w && p.y < q.y + q.h && q.y < p.y + p.h) out.push(`${a}/${b}`);
+    }
+  return out;
+}
+
+test("boxes_that_grew_after_a_refresh_never_overlap_saved_positions", async () => {
+  const user = userEvent.setup();
+  render(<DiagramTab workspace={ws()} tab={TAB} />);
+  await shown();
+  drag("t2", 5, 5, 5);
+  expect(overlapping()).toEqual([]);
+  // A table gone and every box taller (thirty columns each).
+  vi.mocked(ipc.schemaGraph).mockResolvedValue(withColumns(graph(11, 0), 30));
+  vi.mocked(runLayout).mockClear();
+  await user.click(button(C.refresh));
+  await waitFor(() => expect(viewOf().layout!.sizes.get("t0")?.h).toBeGreaterThan(200));
+  await waitFor(() => expect(area()).toBeInTheDocument());
+  expect(runLayout).not.toHaveBeenCalled();
+  expect(overlapping()).toEqual([]);
+  // What had to move is said once.
+  expect(status()).toHaveTextContent(/moved to the right to avoid overlap/);
+});
