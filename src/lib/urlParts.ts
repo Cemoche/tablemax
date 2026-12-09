@@ -23,6 +23,12 @@ export const decode = (s: string) => {
  * fallback only serves an authority that is not a host (`isHost`, #483): `h:27017/?appName=a@b`
  * is host `h`, not user `h` at host `b`; a raw "@" left after a host is `rawAtAfterHost`'s.
  */
+/**
+ * `host`, `host:port`, `[v6]` or `[v6]:port` (SQL Server's `host,port` too): an authority
+ * without user info. Rust's `store::is_host_port` is the same rule (`user-info-cases.json`).
+ */
+export const isHostPort = (authority: string): boolean => /^(?:\[[^\]]*\]|[^:[\]@]*)(?::[0-9]*)?$/.test(authority);
+
 export function userInfoEnd(rest: string, isHost: (authority: string) => boolean = () => false): number {
   const authority = /^[^/?#]*/.exec(rest)?.[0] ?? "";
   const standard = authority.lastIndexOf("@");
@@ -40,20 +46,57 @@ export function userInfoEnd(rest: string, isHost: (authority: string) => boolean
  */
 export const NOT_A_HOST = /[@/\s\\;?#=&\p{Cc}]/u;
 
-/**
- * Whether a parameter's name says it carries a secret (#483): a password, a passphrase, a
- * token, a key; not a file or a path (`sslkey`, `tlsCAFile` name files). Such a parameter is
- * never kept, and the import says so without its value.
- */
-export function isSecretParam(name: string): boolean {
-  const n = name.toLowerCase().replace(/[^a-z0-9]/g, "");
-  if (n.endsWith("file") || n.endsWith("path")) return false;
-  return n === "key" || /pass|pwd|secret|token|credential|apikey|accesskey|privatekey/.test(n);
+/** The words of a parameter name: split at `_ - .` and where a lower-case letter or a digit meets an upper-case one. */
+function nameWords(name: string): string[] {
+  return name
+    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+    .split(/[^A-Za-z0-9]+/)
+    .filter((w) => w !== "")
+    .map((w) => w.toLowerCase());
 }
 
+const SECRET_WORDS = new Set([
+  "password",
+  "passwd",
+  "pass",
+  "pwd",
+  "passphrase",
+  "secret",
+  "token",
+  "key",
+  "apikey",
+  "accesskey",
+  "privatekey",
+  "credential",
+  "credentials",
+  "sslpassword",
+]);
+
+/**
+ * Whether a parameter's name says it carries a secret (#483): one of its whole words is a
+ * password, a passphrase, a token, a key (`sslPassword`, `api_key`, libpq's `sslpassword`);
+ * never a name whose last word is `file` or `path` (`keyFile`), nor a word that merely holds
+ * one (`Passport`, `Bypass`). Such a parameter is never kept, and the import says so without
+ * its value. Rust's `store::is_secret_name` reads the same cases (`user-info-cases.json`).
+ */
+export function isSecretParam(name: string): boolean {
+  const words = nameWords(name);
+  const last = words[words.length - 1];
+  if (last === "file" || last === "path") return false;
+  return words.some((w) => SECRET_WORDS.has(w));
+}
+
+/**
+ * A parameter's name as a message shows it: up to its first character outside
+ * `[A-Za-z0-9_.-]` (so no `=value`, no control or bidi character), 40 characters at most.
+ */
+export const paramName = (name: string): string => /^[A-Za-z0-9_.-]{0,40}/.exec(name)?.[0] ?? "";
+
 /** The warning of a parameter a URL's parser does not read: a secret's says so (#483), never its value. */
-export const droppedParam = (name: string): string =>
-  isSecretParam(name) ? strings.url.secretParamDropped(name) : strings.url.unknownParam(name);
+export function droppedParam(name: string): string {
+  const shown = paramName(name);
+  return isSecretParam(shown) ? strings.url.secretParamDropped(shown) : strings.url.unknownParam(shown);
+}
 
 /**
  * Whether `text` (a user name, a database) holds a `name=value` whose name is a secret's, as a
@@ -127,7 +170,7 @@ export function parseSsh(value: string, warnings: string[]): SshSettings | null 
 /** The value of an `ssh-auth=` parameter, or null with a warning. */
 export function parseSshAuth(value: string, warnings: string[]): SshAuth | null {
   if (value === "password" || value === "key" || value === "agent") return value;
-  warnings.push(strings.url.invalidSshAuth(value));
+  warnings.push(strings.url.invalidSshAuth);
   return null;
 }
 

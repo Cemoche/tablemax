@@ -3,7 +3,7 @@
 // "Global Constraints" of docs/superpowers/plans/2026-10-19-tablemax-mongodb-01-read.md.
 import { strings } from "./strings";
 import type { ConnectionConfig, MongoAuth, MongoSettings, SslMode } from "./types";
-import { bracket, decode, holdsSecretParam, NOT_A_HOST, rawAtAfterHost, userInfoEnd } from "./urlParts";
+import { bracket, decode, holdsSecretParam, NOT_A_HOST, paramName, rawAtAfterHost, userInfoEnd } from "./urlParts";
 
 /** Advanced options that are kept (and the only ones saved) in `MongoSettings.options`. */
 export const MONGO_ALLOWED_OPTIONS = [
@@ -138,7 +138,9 @@ export function parseMongoUri(uri: string): {
   const afterScheme = text.slice(scheme[0].length);
   const at = mongoUserInfoEnd(afterScheme);
   const userinfo = at >= 0 ? afterScheme.slice(0, at) : "";
-  const m = /^([^/?#]*)(?:\/([^?#]*))?(?:\?([^#]*))?$/.exec(afterScheme.slice(at + 1));
+  // MongoDB's connection string needs the "/" before "?" (`mongodb://h/?appName=x`): without it,
+  // `app:12?appName=x@host` would read as host `app`, port 12 (a password cut short, #483).
+  const m = /^([^/?#]*)(?:\/([^?#]*)(?:\?([^#]*))?)?$/.exec(afterScheme.slice(at + 1));
   if (!m) throw invalid();
   // A raw "@" in the path, a parameter's name or the value of an option that is not kept is a
   // password cut short (`alice:12/cret@host`), never a database or an option (#483); %40 is one.
@@ -175,10 +177,10 @@ export function parseMongoUri(uri: string): {
     if (lower === "tls" || lower === "ssl") tls = isTrue(value);
     else if (lower === "tlsinsecure" || lower === "tlsallowinvalidcertificates") {
       insecure ||= isTrue(value);
-      if (isTrue(value)) tlsOptions.push(key);
+      if (isTrue(value)) tlsOptions.push(paramName(key));
     } else if (lower === "tlscafile") {
       caFile = value || null;
-      if (caFile) tlsOptions.push(key);
+      if (caFile) tlsOptions.push(paramName(key));
     }
     else if (lower === "authsource") authSource = value || null;
     else if (lower === "replicaset") replicaSet = value || null;
@@ -186,10 +188,10 @@ export function parseMongoUri(uri: string): {
       const found = MECHANISM[value.toUpperCase()];
       if (found) mechanism = found;
       else refused.push("authMechanism");
-    } else if (lower.startsWith("autoencryption")) refused.push(key);
+    } else if (lower.startsWith("autoencryption")) refused.push(paramName(key));
     else {
       const canonical = CANONICAL.get(lower);
-      if (canonical === undefined) ignored.push(key);
+      if (canonical === undefined) ignored.push(paramName(key));
       else if ((MONGO_REFUSED_OPTIONS as readonly string[]).includes(canonical)) refused.push(canonical);
       else {
         // A repeated option keeps its last value, as the drivers do (tag sets are a list).

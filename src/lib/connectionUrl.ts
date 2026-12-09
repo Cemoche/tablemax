@@ -9,6 +9,7 @@ import {
   decode,
   droppedParam,
   holdsSecretParam,
+  isHostPort,
   NOT_A_HOST,
   parseSsh,
   parseSshAuth,
@@ -174,8 +175,6 @@ export function importConnectionUrl(
   }
 }
 
-/** `host`, `host:port`, `[v6]` or `[v6]:port` (SQL Server's `host,port` too): an authority without user info. */
-const isHostPort = (authority: string): boolean => /^(?:\[[^\]]*\]|[^:[\]@]*)(?::[0-9]*)?$/.test(authority);
 
 /**
  * `text` (a URL of the engines `URL` reads) with a user info that holds a raw "/", "?" or "#"
@@ -227,8 +226,13 @@ export function parseConnectionUrl(input: string): ParsedConnectionUrl {
   const noSsl = { caFile: null, certFile: null, keyFile: null };
   if (kind === "sqlite") {
     const path = decode(url.pathname);
-    // A file has no port: `sqlite://app:1234/…@…` is a password cut short, not a path (#483).
+    // A file has no port: `sqlite://app:1234/…@…` is a password cut short, not a path (#483);
+    // so is `sqlite://app:/…@…`: with an authority and no user info, a raw "@" in the path.
     if (!path || url.port) throw invalid();
+    const authority = /^[^/?#]*/.exec(text.slice(text.indexOf("://") + 3))?.[0] ?? "";
+    if (authority !== "" && !authority.includes("@") && rawAtAfterHost(rawPath, rawQuery, rawFragment)) {
+      throw new Error(strings.url.rawAt);
+    }
     const warnings = [...url.searchParams.keys()].map(droppedParam);
     return {
       config: { kind, sqlitePath: path, passwordMode: "none", ssl: { mode: "prefer", ...noSsl }, ssh: null },
@@ -267,7 +271,7 @@ export function parseConnectionUrl(input: string): ParsedConnectionUrl {
       const found = key === "sslmode" ? FROM_LIBPQ[value.toLowerCase()] : FROM_MYSQL[value.toUpperCase()];
       if (found) mode = found;
       else if (key === "sslmode" && value.toLowerCase() === "allow") warnings.push(strings.url.sslAllowUnsupported);
-      else warnings.push(strings.url.invalidSslMode(value));
+      else warnings.push(strings.url.invalidSslMode);
     } else if (key === "ssh") {
       ssh = parseSsh(value, warnings);
       if (!ssh) throw invalid();
@@ -427,7 +431,7 @@ function parseClickHouseUrl(input: string): ParsedConnectionUrl {
         warnings.push(t.urlPrefer);
       } else if (CLICKHOUSE_SSLMODE[lower]) mode = CLICKHOUSE_SSLMODE[lower];
       else if (lower === "allow") warnings.push(strings.url.sslAllowUnsupported);
-      else warnings.push(strings.url.invalidSslMode(value));
+      else warnings.push(strings.url.invalidSslMode);
     } else if (key === "ssh") {
       ssh = parseSsh(value, warnings);
       if (!ssh) throw invalid();

@@ -251,7 +251,7 @@ test("sslExplicit is true only for a valid sslmode", () => {
 
 test("an unrecognized sslmode warns as invalid, not unknown", () => {
   const r = parseConnectionUrl("postgresql://u@db.example.com/x?sslmode=bogus");
-  expect(r.warnings).toEqual(['invalid sslmode "bogus"']);
+  expect(r.warnings).toEqual([strings.url.invalidSslMode]);
   expect(r.config.ssl?.mode).toBe("verifyFull");
 });
 
@@ -468,7 +468,7 @@ test("a ClickHouse URL's port defaults to its TLS mode's: 8123 for HTTP, 8443 fo
   // An invalid or unsupported sslmode: warned, then the default for the host.
   const bad = parseConnectionUrl("clickhouse://ch.example.com?sslmode=maybe");
   expect([bad.config.ssl?.mode, bad.config.port, bad.sslExplicit]).toEqual(["verifyFull", 8443, false]);
-  expect(bad.warnings).toEqual([strings.url.invalidSslMode("maybe")]);
+  expect(bad.warnings).toEqual([strings.url.invalidSslMode]);
   expect(parseConnectionUrl("clickhouse://ch.example.com?sslmode=allow").warnings).toEqual([strings.url.sslAllowUnsupported]);
   expect(parseConnectionUrl("clickhouse://ch.example.com?sslmode=allow").config.ssl?.mode).toBe("verifyFull");
 });

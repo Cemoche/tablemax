@@ -156,6 +156,19 @@ describe("a password elsewhere than the user info is never kept", () => {
   });
 });
 
+describe("what a warning repeats is never a value (review of #586)", () => {
+  test.each(SCHEMES)("an sslmode, an ssh-auth or a parameter name that holds a password: %s", (scheme) => {
+    for (const query of [
+      "sslmode=require;password=fixture-pass",
+      "ssh-auth=fixture-pass",
+      "password%3Dfixture-pass",
+      "password:fixture-pass",
+    ]) {
+      expectNoTrace(`${scheme}://app@db.example.com/${db(scheme)}?${query}`, "fixture-pass");
+    }
+  });
+});
+
 describe("SQLite: a file has no password", () => {
   test("user info and secret parameters never reach the path", () => {
     for (const url of ["sqlite://app:fixture-pass@localhost/tmp/x.db", "sqlite:///tmp/x.db?password=fixture-pass"]) {
@@ -165,8 +178,8 @@ describe("SQLite: a file has no password", () => {
         expect(answer.ok.config.sqlitePath).toBe("/tmp/x.db");
       }
     }
-    // A password cut short after digits would be the path.
-    for (const url of ["sqlite://app:1234/fixture-pass@x/tmp/x.db"]) {
+    // A password cut short after digits (or none) would be the path.
+    for (const url of ["sqlite://app:1234/fixture-pass@x/tmp/x.db", "sqlite://app:/fixture-pass@x/tmp/x.db"]) {
       const answer = importConnectionUrl(url, FLAGS);
       expect(answer, url).toHaveProperty("error");
     }
@@ -174,6 +187,12 @@ describe("SQLite: a file has no password", () => {
 });
 
 describe("MongoDB: an @ after a host:port belongs to what follows it (#483, review of #479)", () => {
+  test("without the / before ?, a MongoDB URI is refused: app:12?appName=x@host is no host app", () => {
+    for (const url of ["mongodb://app:12?appName=fixture@db.example.com/shop", "mongodb://h:27017?appName=a"]) {
+      expect(expectNoTrace(url, "fixture"), url).toHaveProperty("error");
+    }
+  });
+
   test("mongodb://h:27017/?appName=a@b is host h, not user h at host b", () => {
     const answer = importConnectionUrl("mongodb://h:27017/?appName=a@b", FLAGS);
     expect(answer).toMatchObject({ ok: { config: { host: "h", port: 27017, user: "" }, password: null } });

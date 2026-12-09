@@ -77,8 +77,9 @@ export const strings = {
     invalid: "Not a valid connection URL",
     verifyCaMysql: "verify-ca is not supported for MySQL; using verify-full",
     unknownParam: (name: string) => `unknown parameter "${name}"`,
-    invalidSslMode: (value: string) => `invalid sslmode "${value}"`,
-    invalidSshAuth: (value: string) => `invalid ssh-auth "${value}"`,
+    /** Without the value: a password pasted there would be repeated (review of #586). */
+    invalidSslMode: "sslmode was ignored: it is disable, prefer, require, verify-ca or verify-full",
+    invalidSshAuth: "ssh-auth was ignored: it is password, key or agent",
     sslAllowUnsupported: 'sslmode "allow" is not supported; the default mode is used',
     sshAuthWithoutSsh: "ssh-auth was ignored: the URL has no ssh parameter",
     sshPasswordIgnored: "ssh password in the URL was ignored",
@@ -112,6 +113,17 @@ export const strings = {
     warningsTitle: "Warnings",
     open: "Import",
     cancel: "Cancel",
+  },
+  /**
+   * The one-time notice of the start-up repair of saved connections that held a password in
+   * their settings (#483). Names only, never a value; kept in its own block.
+   */
+  secretRepair: {
+    repaired: (names: string[]) =>
+      `A password stored in clear text in the settings of ${names.join(", ")} was moved to the system keyring or removed. Change it on the server: copies of the settings file made before may still hold it.`,
+    check: (names: string[]) =>
+      `Check ${names.join(", ")}: the settings may hold part of a password, left in a field by a connection URL imported with an earlier version.`,
+    dismiss: "Dismiss",
   },
   import: {
     title: "Import TablePlus export",

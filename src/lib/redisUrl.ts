@@ -136,7 +136,7 @@ export function parseRedisUrl(url: string): {
       if (lower === "prefer" || lower === "allow") throw new Error(strings.url.redisNoPrefer);
       const found = FROM_SSLMODE[lower];
       if (found) sslmode = found;
-      else warnings.push(strings.url.invalidSslMode(value));
+      else warnings.push(strings.url.invalidSslMode);
     } else if (key === "ssh") {
       ssh = parseSsh(value, warnings);
       if (!ssh) throw invalid();
