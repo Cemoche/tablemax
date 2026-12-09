@@ -2831,6 +2831,18 @@ impl Session for MySession {
     async fn stream_rows(&self, stmt: &Statement, out: super::RowSender) -> AppResult<u64> {
         self.stream_with(stmt, &out).await
     }
+
+    async fn insert_batches(
+        &self,
+        prelude: &[String],
+        target: &super::bulk::BulkTarget,
+        rx: super::bulk::BulkReceiver,
+        cancelled: &(dyn Fn() -> bool + Send + Sync),
+        progress: &(dyn Fn(u64) + Send + Sync),
+    ) -> AppResult<super::bulk::BulkOutcome> {
+        self.bulk_with(prelude, target, rx, cancelled, progress)
+            .await
+    }
 }
 
 /// `Session::stream_rows`: the path of `run_bound` (same one-statement guard, cancel
@@ -3146,6 +3158,409 @@ mod stream {
             // Trailing result sets (e.g. the OK packet after CALL).
             qr.drop_result().await.map_err(live)?;
             buf.finish(out).await
+        }
+    }
+}
+
+/// `Session::insert_batches` (see `driver::bulk`), under the connection lock from the first
+/// statement to the last, like `apply`.
+///
+/// - Values travel in the binary protocol (`exec_drop`: a prepared `INSERT`, parameters
+///   apart from the text, no row to decode). mysql_async keeps the prepared statements by
+///   their text, so each shape is prepared once. Text is sent as UTF-8: the import is
+///   refused when the session's client character set is not UTF-8 (the server would read
+///   the bytes as something else).
+/// - The text of every `INSERT` and of every prelude statement passes the session's
+///   one-statement guard ([`refusal`]) under the `sql_mode` read on this connection: at the
+///   start, after each prelude statement, and again before the first row. The script
+///   (`SET SESSION …`, `START TRANSACTION`, `COMMIT`, `ROLLBACK`) is the driver's own.
+/// - Limits come from the server: `max_allowed_packet` bounds a statement's text (so the
+///   parameters of one `INSERT`), its values, and one row (a larger one is refused with its
+///   line before it is sent: the server would close the connection).
+/// - All or nothing needs a transactional table: one whose engine has no transactions
+///   (MyISAM, Aria, MEMORY…) is refused before the first row.
+/// - The script sets `innodb_lock_wait_timeout` and a strict `sql_mode` for the import;
+///   both are saved first and restored at the end, whatever the outcome.
+/// - The warnings of each `INSERT` (the OK packet's count) are added up and the first
+///   messages kept (`SHOW WARNINGS`): a value the server adjusted instead of refusing.
+/// - `running` is set for the whole call, so a cancel sends `KILL QUERY` at any time; a
+///   cancel requested for this call also ends it between two statements. A transaction
+///   that cannot be rolled back, or a call dropped mid-way, ends the connection.
+mod bulk {
+    use std::sync::atomic::Ordering;
+
+    use async_trait::async_trait;
+    use mysql_async::prelude::Queryable;
+    use mysql_async::{Error as MyError, Row, Value};
+
+    use super::{
+        CONNECT_TIMEOUT, Inner, Modes, MySession, absorb_reread, from_rows, map_err,
+        read_session_modes, refusal, unsafe_client_charset,
+    };
+    use crate::driver::Dialect;
+    use crate::driver::bulk::{
+        BulkLimits, BulkOutcome, BulkReceiver, BulkTarget, BulkWarnings, MAX_BATCH_BYTES,
+        MAX_BATCH_PARAMS, MAX_BATCH_ROWS, MAX_WARNING_SAMPLES, RowLimit, TxExec, run_bulk,
+    };
+    use crate::driver::query::{SqlParam, Statement};
+    use crate::error::{AppError, AppResult, ErrorKind};
+
+    /// Session variables keeping the session's own settings during the import.
+    const SAVED_LOCK_WAIT: &str = "@__tablemax_bulk_lock_wait";
+    const SAVED_SQL_MODE: &str = "@__tablemax_bulk_sql_mode";
+    /// Placeholders one prepared statement can hold (counted on 16 bits).
+    const MAX_PLACEHOLDERS: usize = 65_535;
+    /// Bytes of an `INSERT`'s text per placeholder at most (`(?), `).
+    const TEXT_PER_PLACEHOLDER: usize = 5;
+    /// Kept free in a packet for the command's own header.
+    const PACKET_MARGIN: usize = 1024;
+
+    const STATE_SQL: &str = "SELECT @@SESSION.sql_mode, @@SESSION.character_set_client, \
+         @@max_allowed_packet LIMIT 1";
+    /// The engine of the target table and whether it has transactions.
+    const ENGINE_SQL: &str = "SELECT CAST(t.ENGINE AS CHAR), CAST(e.TRANSACTIONS AS CHAR) \
+         FROM information_schema.TABLES t \
+         LEFT JOIN information_schema.ENGINES e ON e.ENGINE = t.ENGINE \
+         WHERE t.TABLE_SCHEMA = COALESCE(?, DATABASE()) AND t.TABLE_NAME = ?";
+
+    fn invalid(msg: impl Into<String>) -> AppError {
+        AppError::new(ErrorKind::Invalid, msg)
+    }
+
+    struct MyExec<'a> {
+        session: &'a MySession,
+        inner: &'a mut Inner,
+        /// The canceller sequence of this call.
+        my_seq: u64,
+        /// A transaction may be open on the connection.
+        open: bool,
+        /// The last `INSERT` text that passed the guard (the same text passes again).
+        verified: Option<String>,
+        warnings: BulkWarnings,
+    }
+
+    /// Dropped mid-transaction (the caller's task was aborted): the connection goes, and
+    /// the server ends the transaction with it.
+    impl Drop for MyExec<'_> {
+        fn drop(&mut self) {
+            if self.open {
+                self.session.lost.store(true, Ordering::SeqCst);
+                self.session.canceller.running.store(false, Ordering::SeqCst);
+                drop(self.inner.conn.take());
+            }
+        }
+    }
+
+    impl MyExec<'_> {
+        /// Why `sql` must not be sent, under the session's state as last read.
+        fn refused(&self, sql: &str) -> Option<AppError> {
+            refusal(
+                sql,
+                self.inner.modes,
+                self.inner.unsafe_charset.as_deref(),
+                self.inner.modes_unknown,
+            )
+        }
+
+        /// Notes a lost link on the session.
+        fn seen<T>(&self, res: AppResult<T>) -> AppResult<T> {
+            if let Err(e) = &res {
+                self.session.note_loss(e);
+            }
+            res
+        }
+
+        async fn query_drop(&mut self, sql: &str) -> AppResult<()> {
+            let Some(conn) = self.inner.conn.as_mut() else {
+                return Err(MySession::gone());
+            };
+            let res = conn.query_drop(sql).await.map_err(|e| map_err(&e, true));
+            self.seen(res)
+        }
+
+        /// The session's own lock wait and `sql_mode`, kept for [`Self::restore_session`].
+        async fn save_session(&mut self) -> AppResult<()> {
+            self.query_drop(&format!(
+                "SET {SAVED_LOCK_WAIT} = @@SESSION.innodb_lock_wait_timeout, \
+                 {SAVED_SQL_MODE} = @@SESSION.sql_mode"
+            ))
+            .await
+        }
+
+        /// Adds the warnings of the `INSERT` that just ran, with the first messages.
+        async fn note_warnings(&mut self, count: u16) {
+            self.warnings.count += u64::from(count);
+            let room = MAX_WARNING_SAMPLES.saturating_sub(self.warnings.samples.len());
+            let Some(conn) = self.inner.conn.as_mut().filter(|_| room > 0) else {
+                return;
+            };
+            // Best effort: the count is what matters.
+            let shown: Result<Vec<Row>, MyError> =
+                conn.query(format!("SHOW WARNINGS LIMIT {room}")).await;
+            if let Ok(rows) = shown {
+                for (level, code, message) in
+                    from_rows::<(String, u64, String)>(rows).unwrap_or_default()
+                {
+                    self.warnings.samples.push(format!("{level} {code}: {message}"));
+                }
+            }
+        }
+    }
+
+    #[async_trait]
+    impl TxExec for MyExec<'_> {
+        async fn batch(&mut self, sql: &str) -> AppResult<()> {
+            self.query_drop(sql).await
+        }
+
+        async fn prelude(&mut self, sql: &str) -> AppResult<()> {
+            if let Some(e) = self.refused(sql) {
+                return Err(e);
+            }
+            let out = self.query_drop(sql).await;
+            // As after every statement the caller wrote: it can change sql_mode or the
+            // client character set, which the guard of the next statement goes by.
+            let lost = matches!(&out, Err(e) if e.kind == ErrorKind::ConnectionLost);
+            if !lost && let Some(conn) = self.inner.conn.as_mut() {
+                let reread = read_session_modes(conn).await;
+                if let Err(e) = absorb_reread(self.inner, reread) {
+                    self.session.note_loss(&e);
+                }
+            }
+            out
+        }
+
+        async fn run(&mut self, stmt: &Statement) -> AppResult<u64> {
+            if self.verified.as_deref() != Some(stmt.sql.as_str()) {
+                if let Some(e) = self.refused(&stmt.sql) {
+                    return Err(e);
+                }
+                self.verified = Some(stmt.sql.clone());
+            }
+            let values: Vec<Value> = stmt
+                .params
+                .iter()
+                .map(|p| match p {
+                    SqlParam::Text(t) => Value::Bytes(t.as_bytes().to_vec()),
+                    SqlParam::Bytes(b) => Value::Bytes(b.clone()),
+                })
+                .collect();
+            let Some(conn) = self.inner.conn.as_mut() else {
+                return Err(MySession::gone());
+            };
+            let res = conn
+                .exec_drop(stmt.sql.as_str(), values)
+                .await
+                .map_err(|e| map_err(&e, true));
+            let (affected, warned) = (conn.affected_rows(), conn.get_warnings());
+            self.seen(res)?;
+            // An interrupted statement can return normally: the request itself counts.
+            if self.session.canceller.requested_seq.load(Ordering::SeqCst) == self.my_seq {
+                return Err(AppError::new(ErrorKind::Cancelled, "query cancelled"));
+            }
+            if warned > 0 {
+                self.note_warnings(warned).await;
+            }
+            Ok(affected)
+        }
+
+        async fn limits(&mut self, target: &BulkTarget) -> AppResult<BulkLimits> {
+            let Some(conn) = self.inner.conn.as_mut() else {
+                return Err(MySession::gone());
+            };
+            let state: Result<Vec<Row>, MyError> = conn.query(STATE_SQL).await;
+            let state = state.map_err(|e| map_err(&e, true));
+            let state = self.seen(state)?;
+            let Some((Some(mode), Some(charset), Some(packet))) =
+                from_rows::<(Option<String>, Option<String>, Option<u64>)>(state)?
+                    .into_iter()
+                    .next()
+            else {
+                return Err(AppError::new(
+                    ErrorKind::Query,
+                    "session state could not be read",
+                ));
+            };
+            // What the guard of every `INSERT` goes by from here on.
+            self.inner.modes = Modes::from_sql_mode(&mode);
+            self.inner.unsafe_charset = unsafe_client_charset(Some(&charset));
+            self.inner.modes_unknown = false;
+            if let Some(cs) = &self.inner.unsafe_charset {
+                return Err(invalid(format!(
+                    "client character set {cs}: an import needs UTF-8, use SET NAMES utf8mb4"
+                )));
+            }
+            let Some(conn) = self.inner.conn.as_mut() else {
+                return Err(MySession::gone());
+            };
+            let engine: Result<Vec<Row>, MyError> = conn
+                .exec(
+                    ENGINE_SQL,
+                    (target.object.schema.clone(), target.object.name.clone()),
+                )
+                .await;
+            let engine = engine.map_err(|e| map_err(&e, true));
+            let engine = self.seen(engine)?;
+            if let Some((name, transactions)) =
+                from_rows::<(Option<String>, Option<String>)>(engine)?
+                    .into_iter()
+                    .next()
+                && transactions.is_some_and(|t| t.eq_ignore_ascii_case("NO"))
+            {
+                return Err(invalid(format!(
+                    "the table uses the {} engine, which has no transactions: a failed \
+                     import could not be rolled back",
+                    name.unwrap_or_default()
+                )));
+            }
+            let packet = usize::try_from(packet).unwrap_or(usize::MAX);
+            let room = packet.saturating_sub(PACKET_MARGIN);
+            // The statement's text is sent whole when it is prepared: names, then the
+            // placeholders.
+            let head: usize = 64
+                + target.object.schema.as_ref().map_or(0, |s| 2 * s.len() + 3)
+                + 2 * target.object.name.len()
+                + target.columns.iter().map(|c| 2 * c.name.len() + 4).sum::<usize>();
+            let max_params = MAX_BATCH_PARAMS
+                .min(MAX_PLACEHOLDERS)
+                .min(room.saturating_sub(head) / TEXT_PER_PLACEHOLDER);
+            if max_params < target.columns.len() {
+                return Err(invalid(format!(
+                    "the server's max_allowed_packet ({packet} bytes) is too small for one \
+                     row of this table"
+                )));
+            }
+            Ok(BulkLimits {
+                max_rows: MAX_BATCH_ROWS,
+                max_params,
+                max_bytes: MAX_BATCH_BYTES.min(room),
+                row_limit: Some(RowLimit {
+                    bytes: room,
+                    setting: "max_allowed_packet",
+                }),
+            })
+        }
+
+        fn take_warnings(&mut self) -> BulkWarnings {
+            std::mem::take(&mut self.warnings)
+        }
+
+        async fn abandon(&mut self) {
+            self.session.lost.store(true, Ordering::SeqCst);
+        }
+    }
+
+    impl MySession {
+        pub(super) async fn bulk_with(
+            &self,
+            prelude: &[String],
+            target: &BulkTarget,
+            mut rx: BulkReceiver,
+            cancelled: &(dyn Fn() -> bool + Send + Sync),
+            progress: &(dyn Fn(u64) + Send + Sync),
+        ) -> AppResult<BulkOutcome> {
+            if self.lost.load(Ordering::SeqCst) {
+                return Err(Self::gone());
+            }
+            let mut guard = self.inner.lock().await;
+            let inner = &mut *guard;
+            // The same session guard as `run_bound` (unknown state, client charset).
+            self.recheck_session_state(inner).await?;
+            if let Some(e) = prelude.iter().find_map(|sql| {
+                refusal(
+                    sql,
+                    inner.modes,
+                    inner.unsafe_charset.as_deref(),
+                    inner.modes_unknown,
+                )
+            }) {
+                return Err(e);
+            }
+            if inner.conn.is_none() {
+                return Err(Self::gone());
+            }
+            // The prelude may change a table's definition.
+            inner.json_cache.clear();
+            let my_seq = self.canceller.seq.fetch_add(1, Ordering::SeqCst) + 1;
+            self.canceller.running.store(true, Ordering::SeqCst);
+            let mut exec = MyExec {
+                session: self,
+                inner: &mut *inner,
+                my_seq,
+                open: true,
+                verified: None,
+                warnings: BulkWarnings::default(),
+            };
+            // A cancel requested for this call ends it at the next statement boundary,
+            // even when its `KILL QUERY` met nothing to interrupt.
+            let stop = || {
+                cancelled() || self.canceller.requested_seq.load(Ordering::SeqCst) == my_seq
+            };
+            let saved = exec.save_session().await;
+            let out = match &saved {
+                Ok(()) => {
+                    run_bulk(
+                        &mut exec,
+                        Dialect::MySql,
+                        prelude,
+                        target,
+                        &mut rx,
+                        &stop,
+                        &|rows| progress(rows),
+                    )
+                    .await
+                }
+                Err(e) => Err(e.clone()),
+            };
+            // `run_bulk` returns with the transaction ended, or the session flagged lost.
+            exec.open = false;
+            drop(exec);
+            self.canceller.running.store(false, Ordering::SeqCst);
+            // Still under the lock: a KILL in flight would hit what follows.
+            self.canceller.delivered(my_seq).await;
+            if let Err(e) = &out {
+                self.note_loss(e);
+            }
+            if saved.is_ok() {
+                self.restore_session(inner).await;
+            }
+            if self.lost.load(Ordering::SeqCst)
+                && let Some(c) = inner.conn.take()
+            {
+                let _ = tokio::time::timeout(CONNECT_TIMEOUT, c.disconnect()).await;
+            }
+            out
+        }
+
+        /// Puts back the session's own lock wait and `sql_mode`, then re-reads its state.
+        /// Retried once: a late `KILL QUERY` may interrupt the first attempt.
+        async fn restore_session(&self, inner: &mut Inner) {
+            let restore = format!(
+                "SET SESSION innodb_lock_wait_timeout = {SAVED_LOCK_WAIT}, \
+                 SESSION sql_mode = {SAVED_SQL_MODE}, \
+                 {SAVED_LOCK_WAIT} = NULL, {SAVED_SQL_MODE} = NULL"
+            );
+            for _ in 0..2 {
+                if self.lost.load(Ordering::SeqCst) {
+                    return;
+                }
+                let Some(conn) = inner.conn.as_mut() else {
+                    return;
+                };
+                match conn.query_drop(restore.as_str()).await {
+                    Ok(()) => break,
+                    Err(e) => self.note_loss(&map_err(&e, true)),
+                }
+            }
+            if self.lost.load(Ordering::SeqCst) {
+                return;
+            }
+            if let Some(conn) = inner.conn.as_mut() {
+                let reread = read_session_modes(conn).await;
+                if let Err(e) = absorb_reread(inner, reread) {
+                    self.note_loss(&e);
+                }
+            }
         }
     }
 }
@@ -3883,5 +4298,70 @@ mod tests {
             state: "HY000".into(),
         });
         assert_eq!(map_err(&e, true).kind, ErrorKind::ConnectionLost);
+    }
+
+    /// The `INSERT` of a bulk insert is one statement for the session's guard whatever
+    /// its names hold and whatever the `sql_mode`; what the guard cannot read is refused.
+    #[test]
+    fn bulk_insert_text_passes_the_guard_under_every_mode() {
+        use crate::driver::bulk::{BulkColumn, BulkRow, BulkTarget, build_insert};
+        let names = [
+            "c\"1", "c`2", "c]3", "c\n4", "c;5 -- x /* y", "c\\6", "c'7 ?", "ünï $1", "a; DROP",
+        ];
+        let target = BulkTarget {
+            object: ObjectRef {
+                schema: Some("s`; DROP DATABASE x; -- ".into()),
+                name: "we\"ird`t]a;b -- 'x'".into(),
+            },
+            columns: names
+                .iter()
+                .map(|n| BulkColumn {
+                    name: (*n).into(),
+                    base_type: "text".into(),
+                    binary: false,
+                })
+                .collect(),
+        };
+        let hostile = "'); DROP TABLE t; -- \\";
+        let rows: Vec<BulkRow> = (1..=3)
+            .map(|line| BulkRow {
+                line,
+                values: names.iter().map(|_| Some(hostile.to_string())).collect(),
+            })
+            .collect();
+        let stmt = build_insert(Dialect::MySql, &target, &rows).unwrap();
+        assert!(!stmt.sql.contains("DROP TABLE"), "a value reached the text");
+        for mode in [
+            "",
+            "ANSI_QUOTES",
+            "NO_BACKSLASH_ESCAPES",
+            "ANSI_QUOTES,NO_BACKSLASH_ESCAPES",
+        ] {
+            assert_eq!(guard_refusal(&stmt.sql, mode), None, "{mode}");
+            assert!(!has_multiple_statements(&stmt.sql, Modes::from_sql_mode(mode)));
+        }
+        // MariaDB's MSSQL mode reads `[…]` as a name: a text holding `[` is not sent.
+        let bracket = BulkTarget {
+            object: target.object.clone(),
+            columns: vec![BulkColumn {
+                name: "a[b".into(),
+                base_type: "text".into(),
+                binary: false,
+            }],
+        };
+        let rows = [BulkRow {
+            line: 1,
+            values: vec![None],
+        }];
+        let stmt = build_insert(Dialect::MySql, &bracket, &rows).unwrap();
+        assert_eq!(guard_refusal(&stmt.sql, ""), None);
+        assert!(guard_refusal(&stmt.sql, "MSSQL").is_some());
+        // A client character set that is not UTF-8 only passes ASCII text.
+        let one = [BulkRow {
+            line: 1,
+            values: names.iter().map(|_| None).collect(),
+        }];
+        let stmt = build_insert(Dialect::MySql, &target, &one).unwrap();
+        assert!(guard_refusal_under(&stmt.sql, "", "latin1").is_some());
     }
 }

@@ -1485,6 +1485,18 @@ impl Session for PgSession {
     async fn stream_rows(&self, stmt: &Statement, out: super::RowSender) -> AppResult<u64> {
         self.stream_with(stmt, &out).await
     }
+
+    async fn insert_batches(
+        &self,
+        prelude: &[String],
+        target: &super::bulk::BulkTarget,
+        rx: super::bulk::BulkReceiver,
+        cancelled: &(dyn Fn() -> bool + Send + Sync),
+        progress: &(dyn Fn(u64) + Send + Sync),
+    ) -> AppResult<super::bulk::BulkOutcome> {
+        self.bulk_with(prelude, target, rx, cancelled, progress)
+            .await
+    }
 }
 
 /// `Session::stream_rows`. Before anything runs: the statement must be a plain read for the
@@ -1685,6 +1697,176 @@ mod stream {
                 }
             }
             err
+        }
+    }
+}
+
+/// `Session::insert_batches` (see `driver::bulk`). `gate` is held exclusive for the whole
+/// transaction, like `apply`: nothing else is pipelined on the connection, so a cancel
+/// request only ever meets a statement of the import. The prelude statements and the
+/// `INSERT`s go through the extended protocol, which takes exactly one command; the
+/// values are parameters (text sent as `text` and cast by the server, bytes as `bytea`).
+/// The script (`BEGIN`, `SET LOCAL lock_timeout`, `COMMIT`, `ROLLBACK`) is the driver's own.
+/// An `INSERT` is prepared once per shape (a full statement, the last one, a single row of
+/// the diagnosis). Names longer than the server's `max_identifier_length` are refused:
+/// PostgreSQL would cut them and write to whatever column the first bytes name.
+///
+/// A transaction that cannot be rolled back, or a call dropped while its transaction is
+/// open, drops the connection: the server ends the transaction and the session is lost.
+mod bulk {
+    use std::sync::Arc;
+
+    use async_trait::async_trait;
+    use tokio_postgres::Client;
+    use tokio_postgres::types::ToSql;
+
+    use super::{PgSession, bound};
+    use crate::driver::Dialect;
+    use crate::driver::bulk::{
+        BulkLimits, BulkOutcome, BulkReceiver, BulkTarget, MAX_BATCH_PARAMS, TxExec, run_bulk,
+    };
+    use crate::driver::query::Statement;
+    use crate::error::{AppError, AppResult, ErrorKind};
+
+    /// Parameters one statement can bind: the protocol counts them on 16 bits.
+    const MAX_PARAMS: usize = 65_535;
+    /// Prepared `INSERT` shapes kept at once.
+    const SHAPES: usize = 4;
+
+    struct PgExec<'a> {
+        session: &'a PgSession,
+        /// Held until the insert ends: a `close` meanwhile cancels the statement first.
+        client: Arc<Client>,
+        /// The last `INSERT` shapes, most recent first.
+        prepared: Vec<(String, tokio_postgres::Statement)>,
+        /// A transaction may be open on the connection.
+        open: bool,
+    }
+
+    /// Dropped mid-transaction (the caller's task was aborted): the connection goes.
+    impl Drop for PgExec<'_> {
+        fn drop(&mut self) {
+            if self.open {
+                self.session.drop_connection();
+            }
+        }
+    }
+
+    impl PgExec<'_> {
+        async fn shape(&mut self, sql: &str) -> AppResult<tokio_postgres::Statement> {
+            if let Some(i) = self.prepared.iter().position(|(known, _)| known == sql) {
+                let hit = self.prepared.remove(i);
+                let statement = hit.1.clone();
+                self.prepared.insert(0, hit);
+                return Ok(statement);
+            }
+            let statement = self
+                .client
+                .prepare(sql)
+                .await
+                .map_err(|e| self.session.map_live_err(e))?;
+            self.prepared.truncate(SHAPES - 1);
+            self.prepared.insert(0, (sql.to_string(), statement.clone()));
+            Ok(statement)
+        }
+    }
+
+    #[async_trait]
+    impl TxExec for PgExec<'_> {
+        /// The script's own statements (one command each by construction): the simple
+        /// protocol, which also ends a transaction a failed statement aborted.
+        async fn batch(&mut self, sql: &str) -> AppResult<()> {
+            self.client
+                .batch_execute(sql)
+                .await
+                .map_err(|e| self.session.map_live_err(e))
+        }
+
+        /// The caller's statement: the extended protocol refuses more than one command.
+        async fn prelude(&mut self, sql: &str) -> AppResult<()> {
+            let none: Vec<&(dyn ToSql + Sync)> = Vec::new();
+            self.client
+                .execute_raw(sql, none)
+                .await
+                .map(|_| ())
+                .map_err(|e| self.session.map_live_err(e))
+        }
+
+        async fn run(&mut self, stmt: &Statement) -> AppResult<u64> {
+            let prepared = self.shape(&stmt.sql).await?;
+            self.client
+                .execute_raw(&prepared, bound(stmt))
+                .await
+                .map_err(|e| self.session.map_live_err(e))
+        }
+
+        async fn limits(&mut self, target: &BulkTarget) -> AppResult<BulkLimits> {
+            let row = self
+                .client
+                .query_one("SELECT current_setting('max_identifier_length')::int4", &[])
+                .await
+                .map_err(|e| self.session.map_live_err(e))?;
+            let max: i32 = row.try_get(0).map_err(|e| self.session.map_live_err(e))?;
+            let max = usize::try_from(max).unwrap_or(0);
+            let names = target
+                .object
+                .schema
+                .iter()
+                .chain(std::iter::once(&target.object.name))
+                .chain(target.columns.iter().map(|c| &c.name));
+            for name in names {
+                if name.len() > max {
+                    return Err(AppError::new(
+                        ErrorKind::Invalid,
+                        format!(
+                            "a table or column name is longer than this server allows \
+                             ({max} bytes)"
+                        ),
+                    ));
+                }
+            }
+            Ok(BulkLimits {
+                max_params: MAX_BATCH_PARAMS.min(MAX_PARAMS),
+                ..BulkLimits::default()
+            })
+        }
+
+        async fn abandon(&mut self) {
+            self.session.drop_connection();
+            self.open = false;
+        }
+    }
+
+    impl PgSession {
+        pub(super) async fn bulk_with(
+            &self,
+            prelude: &[String],
+            target: &BulkTarget,
+            mut rx: BulkReceiver,
+            cancelled: &(dyn Fn() -> bool + Send + Sync),
+            progress: &(dyn Fn(u64) + Send + Sync),
+        ) -> AppResult<BulkOutcome> {
+            let _gate = self.gate.write().await;
+            let client = self.client()?;
+            let mut exec = PgExec {
+                session: self,
+                client,
+                prepared: Vec::new(),
+                open: true,
+            };
+            let out = run_bulk(
+                &mut exec,
+                Dialect::Postgres,
+                prelude,
+                target,
+                &mut rx,
+                &|| cancelled(),
+                &|rows| progress(rows),
+            )
+            .await;
+            // `run_bulk` returns with the transaction ended, or the connection abandoned.
+            exec.open = false;
+            out
         }
     }
 }

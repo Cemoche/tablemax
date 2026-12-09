@@ -763,6 +763,18 @@ impl Session for SqliteSession {
     async fn stream_rows(&self, stmt: &Statement, out: super::RowSender) -> AppResult<u64> {
         self.stream_with(stmt, out).await
     }
+
+    async fn insert_batches(
+        &self,
+        prelude: &[String],
+        target: &super::bulk::BulkTarget,
+        rx: super::bulk::BulkReceiver,
+        cancelled: &(dyn Fn() -> bool + Send + Sync),
+        progress: &(dyn Fn(u64) + Send + Sync),
+    ) -> AppResult<super::bulk::BulkOutcome> {
+        self.bulk_with(prelude, target, rx, cancelled, progress)
+            .await
+    }
 }
 
 /// `Session::stream_rows`: reads only (the safe-mode classifier, then SQLite's own
@@ -839,6 +851,195 @@ mod stream {
             refuse_unless_read(Dialect::Sqlite, &stmt.sql)?;
             let stmt = stmt.clone();
             self.with_conn(move |c| stream_on(c, &stmt, &out)).await
+        }
+    }
+}
+
+/// `Session::insert_batches` (see `driver::bulk`). One blocking thread keeps the connection
+/// locked from `BEGIN IMMEDIATE` to the end, as `apply` does, and runs the statements the
+/// async side sends it one at a time (the rows arrive on the async side, and no SQLite call
+/// may run there). Every statement is prepared by rusqlite, which refuses anything after
+/// the first one; the `INSERT`s are kept prepared (`prepare_cached`) and their values
+/// bound. The parameter limit is the library's own (`MAX_VARIABLE_NUMBER` in its compile
+/// options). The interrupt handle stops a running statement.
+///
+/// When the async side is done, or gone (its task was aborted), the thread rolls back a
+/// transaction still open; one that cannot be rolled back closes the connection.
+mod bulk {
+    use async_trait::async_trait;
+    use rusqlite::Connection;
+    use tokio::sync::{mpsc, oneshot};
+
+    use super::{SqliteSession, map_err};
+    use crate::driver::Dialect;
+    use crate::driver::bulk::{
+        BulkLimits, BulkOutcome, BulkReceiver, BulkTarget, MAX_BATCH_PARAMS, TxExec, run_bulk,
+    };
+    use crate::driver::query::Statement;
+    use crate::error::{AppError, AppResult, ErrorKind};
+
+    /// SQLite's parameter limit when its compile options do not say (the historical one).
+    const DEFAULT_MAX_VARIABLES: usize = 999;
+
+    /// What the blocking thread is asked to run, with where the answer goes.
+    enum Cmd {
+        Batch(String, oneshot::Sender<AppResult<()>>),
+        Run(Statement, oneshot::Sender<AppResult<u64>>),
+        Limits(oneshot::Sender<AppResult<BulkLimits>>),
+    }
+
+    fn closed() -> AppError {
+        AppError::new(ErrorKind::ConnectionLost, "session closed")
+    }
+
+    /// The async side: each call is a command for the thread that holds the connection.
+    struct SqliteExec {
+        cmds: mpsc::Sender<Cmd>,
+    }
+
+    impl SqliteExec {
+        async fn ask<T: Send>(
+            &self,
+            cmd: impl FnOnce(oneshot::Sender<AppResult<T>>) -> Cmd + Send,
+        ) -> AppResult<T> {
+            let (reply, answer) = oneshot::channel();
+            self.cmds.send(cmd(reply)).await.map_err(|_| closed())?;
+            answer.await.map_err(|_| closed())?
+        }
+    }
+
+    #[async_trait]
+    impl TxExec for SqliteExec {
+        async fn batch(&mut self, sql: &str) -> AppResult<()> {
+            let sql = sql.to_string();
+            self.ask(|reply| Cmd::Batch(sql, reply)).await
+        }
+
+        async fn run(&mut self, stmt: &Statement) -> AppResult<u64> {
+            let stmt = stmt.clone();
+            self.ask(|reply| Cmd::Run(stmt, reply)).await
+        }
+
+        async fn limits(&mut self, _target: &BulkTarget) -> AppResult<BulkLimits> {
+            self.ask(Cmd::Limits).await
+        }
+    }
+
+    /// Exactly one statement, its rows (if any) read and dropped.
+    fn one_statement(c: &Connection, sql: &str) -> AppResult<()> {
+        let mut stmt = c.prepare(sql).map_err(|e| match e {
+            rusqlite::Error::MultipleStatement => {
+                AppError::new(ErrorKind::Invalid, "execute accepts exactly one statement")
+            }
+            e => map_err(e),
+        })?;
+        let mut rows = stmt.query([]).map_err(map_err)?;
+        while rows.next().map_err(map_err)?.is_some() {}
+        Ok(())
+    }
+
+    fn insert(c: &Connection, stmt: &Statement) -> AppResult<u64> {
+        let mut prepared = c.prepare_cached(&stmt.sql).map_err(map_err)?;
+        prepared
+            .execute(rusqlite::params_from_iter(stmt.params.iter()))
+            .map(|n| n as u64)
+            .map_err(map_err)
+    }
+
+    /// The parameters one statement can bind, from the library's compile options.
+    fn limits(c: &Connection) -> AppResult<BulkLimits> {
+        let mut stmt = c
+            .prepare("SELECT compile_options FROM pragma_compile_options")
+            .map_err(map_err)?;
+        let options: Vec<String> = stmt
+            .query_map([], |r| r.get(0))
+            .map_err(map_err)?
+            .collect::<Result<_, _>>()
+            .map_err(map_err)?;
+        let max_variables = options
+            .iter()
+            .find_map(|o| o.strip_prefix("MAX_VARIABLE_NUMBER="))
+            .and_then(|n| n.parse::<usize>().ok())
+            .unwrap_or(DEFAULT_MAX_VARIABLES);
+        Ok(BulkLimits {
+            max_params: MAX_BATCH_PARAMS.min(max_variables),
+            ..BulkLimits::default()
+        })
+    }
+
+    /// Runs the commands until the async side is done or gone, then leaves no transaction.
+    fn serve(c: &Connection, mut cmds: mpsc::Receiver<Cmd>) {
+        while let Some(cmd) = cmds.blocking_recv() {
+            match cmd {
+                Cmd::Batch(sql, reply) => {
+                    let mut out = one_statement(c, &sql);
+                    // An interrupt can make SQLite roll back by itself: nothing is left
+                    // for the ROLLBACK to end.
+                    if out.is_err() && sql == "ROLLBACK" && c.is_autocommit() {
+                        out = Ok(());
+                    }
+                    let _ = reply.send(out);
+                }
+                Cmd::Run(stmt, reply) => {
+                    let _ = reply.send(insert(c, &stmt));
+                }
+                Cmd::Limits(reply) => {
+                    let _ = reply.send(limits(c));
+                }
+            }
+        }
+        if !c.is_autocommit() {
+            let _ = c.execute_batch("ROLLBACK");
+        }
+    }
+
+    impl SqliteSession {
+        pub(super) async fn bulk_with(
+            &self,
+            prelude: &[String],
+            target: &BulkTarget,
+            mut rx: BulkReceiver,
+            cancelled: &(dyn Fn() -> bool + Send + Sync),
+            progress: &(dyn Fn(u64) + Send + Sync),
+        ) -> AppResult<BulkOutcome> {
+            let (cmds, served) = mpsc::channel(1);
+            let conn = self.conn.clone();
+            let worker = tokio::task::spawn_blocking(move || {
+                let mut guard = conn
+                    .lock()
+                    .map_err(|_| AppError::new(ErrorKind::ConnectionLost, "connection poisoned"))?;
+                let Some(c) = guard.as_ref() else {
+                    return Err(closed());
+                };
+                serve(c, served);
+                // Still inside the transaction (the ROLLBACK failed): close the connection,
+                // which rolls it back, rather than leave it open on the session.
+                if !c.is_autocommit() {
+                    drop(guard.take());
+                }
+                Ok(())
+            });
+            let mut exec = SqliteExec { cmds };
+            let out = run_bulk(
+                &mut exec,
+                Dialect::Sqlite,
+                prelude,
+                target,
+                &mut rx,
+                &|| cancelled(),
+                &|rows| progress(rows),
+            )
+            .await;
+            // The thread ends once the commands are closed, with no transaction left.
+            drop(exec);
+            let served = worker
+                .await
+                .map_err(|e| AppError::new(ErrorKind::Io, e.to_string()))?;
+            match (out, served) {
+                // The connection was closed or poisoned: nothing ran.
+                (Err(_), Err(e)) => Err(e),
+                (out, _) => out,
+            }
         }
     }
 }

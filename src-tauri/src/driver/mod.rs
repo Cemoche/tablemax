@@ -1,4 +1,5 @@
 pub mod accounts;
+pub mod bulk;
 pub mod cancel;
 pub mod catalog;
 pub mod ddl;
@@ -30,6 +31,7 @@ use crate::relay::Route;
 use crate::store::MongoSettings;
 use crate::traffic::Traffic;
 use crate::value::CellValue;
+use bulk::{BulkOutcome, BulkReceiver, BulkTarget};
 use cancel::StatementCancel;
 use catalog::{Catalog, DbRoutine};
 use dml::ApplyOutcome;
@@ -378,6 +380,29 @@ pub trait Session: SessionBase {
     /// (`safety::classify`), one that returns no columns, or more than one statement is
     /// `Invalid`, refused before anything runs. Nothing else runs on the session meanwhile.
     async fn stream_rows(&self, _stmt: &Statement, _out: RowSender) -> AppResult<u64> {
+        Err(not_supported())
+    }
+    /// Writes every row of `rx` to `target` in one transaction, for a file import (see
+    /// `bulk`): `prelude` (the caller's statements, one each, e.g. a `CREATE TABLE`) then
+    /// multi-row `INSERT`s, every value a bound parameter, and one `COMMIT`. All or
+    /// nothing. `Ok` without `failure`: committed. `Ok` with a `failure`: rolled back, with
+    /// the line (or line range) the database refused. `Err`: rolled back too (`Cancelled`
+    /// when `cancelled` says so or `canceller()` interrupts a statement, a lost
+    /// connection, a refused target), except the error `bulk::outcome_unknown` recognises:
+    /// the commit was interrupted and nobody knows whether the rows were written.
+    /// `progress` gets the rows written so far after each statement. The next batch is
+    /// taken from `rx` only once the server took the previous one. Nothing else runs on
+    /// the session meanwhile, and no transaction or lock outlives the call (a transaction
+    /// that cannot be rolled back closes the connection: the session is then lost).
+    /// A write: the caller applies safe mode before calling (`safety::needs_confirmation`).
+    async fn insert_batches(
+        &self,
+        _prelude: &[String],
+        _target: &BulkTarget,
+        _rx: BulkReceiver,
+        _cancelled: &(dyn Fn() -> bool + Send + Sync),
+        _progress: &(dyn Fn(u64) + Send + Sync),
+    ) -> AppResult<BulkOutcome> {
         Err(not_supported())
     }
 }
@@ -949,6 +974,33 @@ mod tests {
             err.message
         );
         assert!(rx.recv().await.is_none(), "nothing sent");
+    }
+
+    #[tokio::test]
+    async fn insert_batches_is_not_supported_by_default() {
+        let (tx, rx) = tokio::sync::mpsc::channel(bulk::BULK_QUEUE);
+        let target = BulkTarget {
+            object: ObjectRef {
+                schema: None,
+                name: "t".into(),
+            },
+            columns: vec![bulk::BulkColumn {
+                name: "id".into(),
+                base_type: "integer".into(),
+                binary: false,
+            }],
+        };
+        let err = StubDocuments
+            .insert_batches(&[], &target, rx, &|| false, &|_| {})
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Invalid);
+        assert!(
+            err.message.contains("not supported by this connection"),
+            "{}",
+            err.message
+        );
+        assert!(tx.is_closed(), "the rows are not read");
     }
 
     #[tokio::test]

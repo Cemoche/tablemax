@@ -26,6 +26,14 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   `Session::stream_rows` (file exports): every row of one statement, values whole (bytes
   too), sent in `RowBatch`es of `STREAM_BATCH_ROWS` through a bounded channel; reads only,
   cancellable, and a reader that goes away stops the read on the server.
+  `bulk.rs` + `Session::insert_batches` (file imports; no command reaches it yet): rows from
+  a bounded channel written by multi-row `INSERT`s in one transaction, all or nothing.
+  Values are always bound parameters, names quoted (`sql.rs`), a NUL byte in a name
+  refused; batches bounded in rows and bytes (`BulkBatcher`, enforced), statements by the
+  server's own limits (parameters, `max_allowed_packet`); a failed statement is rolled
+  back, then replayed row by row in a transaction that is never kept, to name the line;
+  cancel by flag or `canceller()`; an interrupted `COMMIT` is the one error with an
+  unknown outcome (`bulk::outcome_unknown`). The caller applies safe mode first.
   `accounts/`: users, roles and privileges, read only (`list_accounts`, `account_detail`
   dispatch by dialect to `postgres.rs` / `mysql.rs`; every statement in the file's
   `ALL_SQL`, tested to be a read that never names a password or hash column nor reads
