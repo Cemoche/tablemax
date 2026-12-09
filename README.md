@@ -214,6 +214,12 @@ asked at each connect), never in `app.db`.
   database, `schema.object`; click it for the connection details, **Edit**, **Reconnect**,
   **Disconnect**); reload (`Ctrl+R`), **Open anything** (`Ctrl+P`) and the row details
   panel. A `production` connection also shows `[PROD]` in the window title.
+- **Reconnect** (`Ctrl+Shift+R`, or the pill's popover) closes every connection of the
+  connection shown and opens them again with the same settings and safe mode; tabs and
+  pending grid changes stay. It asks first when a SQL tab holds a session: that session's
+  uncommitted transaction is rolled back, its running query cancelled, and its temporary
+  tables and session settings (search path, variables, `USE`) are lost. It waits while a
+  grid commit runs.
 - **Open connections**, the narrow column on the left: one tile per open connection, in
   its colour (`Ctrl+Shift+[` / `Ctrl+Shift+]` switch); the settings button sits at its
   bottom.
@@ -462,7 +468,8 @@ differences are in the last column.
 | | `Ctrl+Shift+F` | Search the sidebar (in the editor: format) | |
 | | `Ctrl+Shift+H` | Show the query history | |
 | | `Ctrl+R` | Reload the sidebar and the table data | |
-| | `Ctrl+Shift+R` | Connect the disconnected connection shown | |
+| | `Ctrl+Shift+R` | Reconnect the connection shown (connects a disconnected one) | |
+| | `Ctrl+.` | Process list of the connection's server (where available) | |
 | | `Ctrl+=` (`Ctrl+Shift+=`, `Ctrl+Num +`) / `Ctrl+-` (`Ctrl+Num −`) | Larger / smaller data and editor fonts | |
 | Workspace | `Ctrl+Shift+D` | Split the workspace into two panes, or close the split | |
 | | `F6` | Next pane | |
