@@ -15,6 +15,7 @@ import {
 
 const proc = (id: number, over: Partial<ProcessInfo> = {}): ProcessInfo => ({
   id,
+  started: 1_765_200_000_000_000 + id,
   user: "app",
   host: "10.0.0.5:51000",
   database: "shop",
@@ -25,6 +26,7 @@ const proc = (id: number, over: Partial<ProcessInfo> = {}): ProcessInfo => ({
   transactionSeconds: null,
   query: "SELECT 1",
   idle: false,
+  running: true,
   background: false,
   ...over,
 });
@@ -34,7 +36,7 @@ const ids = (list: ProcessInfo[]) => list.map((p) => p.id);
 
 const list = [
   proc(1, { query: "UPDATE orders SET paid = true", seconds: 40 }),
-  proc(2, { idle: true, state: "idle", query: null, seconds: 900 }),
+  proc(2, { idle: true, running: false, state: "idle", query: null, seconds: 900 }),
   proc(3, { background: true, user: null, host: null, database: null, state: null, query: null, seconds: null }),
   proc(4, { database: "audit", user: "Reporting", wait: "Lock: transactionid", seconds: 5 }),
   proc(5, { application: "TableMax", host: "db-client.internal:4000", seconds: 12 }),

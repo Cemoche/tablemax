@@ -137,7 +137,7 @@ const FORMAT_CHARS: &[(char, char)] = &[
 
 /// A control character (Cc: NUL, tab, line feed, VT, CR, NEL…), a line or paragraph
 /// separator (U+2028, U+2029) or a format character ([`FORMAT_CHARS`]).
-pub(super) fn is_control_or_format(c: char) -> bool {
+pub(crate) fn is_control_or_format(c: char) -> bool {
     c.is_control()
         || matches!(c, '\u{2028}' | '\u{2029}')
         || FORMAT_CHARS

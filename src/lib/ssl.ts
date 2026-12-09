@@ -36,6 +36,9 @@ function ipv6(s: string): number[] | null {
   return gap >= 1 ? [...head, ...Array<number>(gap).fill(0), ...tail] : null;
 }
 
+/** Is `s` an IPv6 address (without brackets)? */
+export const isIpv6 = (s: string): boolean => ipv6(s) !== null;
+
 /** `localhost`, a loopback IP (127.0.0.0/8 or ::1, bracketed or not) or a socket path. */
 export function isLocalHost(host: string): boolean {
   if (host.startsWith("/") || host.toLowerCase() === "localhost") return true;
