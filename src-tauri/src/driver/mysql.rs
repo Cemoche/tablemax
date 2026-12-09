@@ -314,7 +314,7 @@ fn map_err(e: &MyError, live: bool) -> AppError {
                 2002 | 2003 | 2013 | 2006 | 1053 | 1927 | 4031 => ErrorKind::ConnectionLost,
                 _ => ErrorKind::Query,
             };
-            AppError::new(kind, se.message.clone())
+            AppError::new(kind, se.message.clone()).with_code(se.state.clone())
         }
         MyError::Io(_) | MyError::Driver(mysql_async::DriverError::ConnectionClosed) => {
             AppError::new(
@@ -2129,13 +2129,20 @@ impl MySession {
     ) -> AppResult<ApplyOutcome> {
         let live = |e: MyError| map_err(&e, true);
         // Bounded lock waits for this transaction only: the session's value is restored.
-        conn.query_drop(format!(
-            "SET {LOCK_WAIT_VAR} = @@SESSION.innodb_lock_wait_timeout, \
-             SESSION innodb_lock_wait_timeout = {}",
-            dml::apply_lock_timeout_secs()
-        ))
-        .await
-        .map_err(live)?;
+        let bound = conn
+            .query_drop(format!(
+                "SET {LOCK_WAIT_VAR} = @@SESSION.innodb_lock_wait_timeout, \
+                 SESSION innodb_lock_wait_timeout = {}",
+                dml::apply_lock_timeout_secs()
+            ))
+            .await;
+        if let Err(e) = bound {
+            // No change was sent yet: a connection the server closed while it was idle is
+            // only found out by this first statement.
+            let e = live(e);
+            self.note_loss(&e);
+            return dml::lost_before_sending(e);
+        }
         let out = self
             .apply_tx(conn, json_cache, stmts, expect_one, my_seq)
             .await;
@@ -2165,7 +2172,12 @@ impl MySession {
         my_seq: u64,
     ) -> AppResult<ApplyOutcome> {
         let live = |e: MyError| map_err(&e, true);
-        conn.query_drop("START TRANSACTION").await.map_err(live)?;
+        if let Err(e) = conn.query_drop("START TRANSACTION").await {
+            // No change was sent yet.
+            let e = live(e);
+            self.note_loss(&e);
+            return dml::lost_before_sending(e);
+        }
         let mut affected = Vec::with_capacity(stmts.len());
         for (i, stmt) in stmts.iter().enumerate() {
             let mut result = if stmt.params.is_empty() {
@@ -2688,7 +2700,7 @@ impl Session for MySession {
     async fn apply(&self, stmts: &[Statement], expect_one: &[bool]) -> AppResult<ApplyOutcome> {
         dml::check_apply_args(stmts, expect_one)?;
         if self.lost.load(Ordering::SeqCst) {
-            return Err(Self::gone());
+            return dml::lost_before_sending(Self::gone());
         }
         let mut guard = self.inner.lock().await;
         let inner = &mut *guard;

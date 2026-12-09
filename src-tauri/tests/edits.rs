@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use common::{mysql_urls, params_from_url, pg_urls, unique_schema};
 use tablemax_lib::driver::dml::{
-    ApplyOutcome, EditValue, RowChange, RowKey, STALE_ROW, build_change,
+    ApplyOutcome, EditValue, RowChange, RowKey, SKIPPED_ROW, STALE_ROW, build_change,
 };
 use tablemax_lib::driver::mysql::connect_mysql;
 use tablemax_lib::driver::postgres::connect_postgres;
@@ -812,7 +812,7 @@ async fn preview_renders_literals_and_names_the_bad_change() {
 async fn editing_long_text_keeps_full_value() {
     for fx in all_fixtures().await {
         let t = fx.q("lt");
-        let body_type = fx.pick("text", "mediumtext", "TEXT");
+        let body_type = fx.pick("text", "longtext", "TEXT");
         fx.run(&format!(
             "CREATE TABLE {t} (id int PRIMARY KEY, body {body_type}, v int)"
         ))
@@ -863,15 +863,49 @@ async fn editing_long_text_keeps_full_value() {
             .unwrap_err();
         assert_eq!(e.kind, ErrorKind::NotFound, "{k:?}");
 
-        // Above 16 MiB the value is refused (MySQL/MariaDB skipped: max_allowed_packet).
+        // Above 16 MiB the value is refused (its size is read first: nothing that large is
+        // loaded).
         let huge = match fx.d() {
             Dialect::Postgres => "repeat('a', 17 * 1024 * 1024)",
             Dialect::Sqlite => "replace(hex(zeroblob(17 * 1024 * 1024 / 2)), '0', 'a')",
-            Dialect::MySql => continue,
+            Dialect::MySql => "REPEAT('a', 17 * 1024 * 1024)",
             Dialect::SqlServer => unreachable!("no SQL Server edits fixture"),
         };
-        fx.run(&format!("INSERT INTO {t} VALUES (2, {huge}, 0)"))
-            .await;
+        if fx.d() == Dialect::MySql {
+            // REPEAT gives NULL past max_allowed_packet: MariaDB 11.4 ships 16 MiB (MySQL
+            // 8.4: 64 MiB). A session reads the global value when it connects.
+            let params = &fx._cleanup.as_ref().expect("server fixture").params;
+            let packet = |s: Arc<dyn Session>| async move {
+                let rs = s
+                    .query(&Statement {
+                        sql: "SELECT @@GLOBAL.max_allowed_packet".into(),
+                        params: vec![],
+                    })
+                    .await
+                    .unwrap();
+                match &rs.rows[0][0] {
+                    CellValue::Int(n) => *n,
+                    other => as_str(other).parse::<i64>().unwrap(),
+                }
+            };
+            let before = packet(fx.raw.clone()).await;
+            if before < 64 * 1024 * 1024 {
+                fx.run("SET GLOBAL max_allowed_packet = 67108864").await;
+            }
+            let big = connect_mysql(params).await.unwrap();
+            let inserted = big
+                .execute(&format!("INSERT INTO {t} VALUES (2, {huge}, 0)"))
+                .await;
+            let _ = big.close().await;
+            if before < 64 * 1024 * 1024 {
+                fx.run(&format!("SET GLOBAL max_allowed_packet = {before}"))
+                    .await;
+            }
+            inserted.unwrap_or_else(|e| panic!("{k:?}: {e:?}"));
+        } else {
+            fx.run(&format!("INSERT INTO {t} VALUES (2, {huge}, 0)"))
+                .await;
+        }
         let e = fx
             .mgr
             .cell_value(&fx.ws, &obj, &int_key(2), "body")
@@ -1841,5 +1875,663 @@ async fn binary_columns_are_flagged_and_refuse_text() {
         // NULL is still allowed.
         fx.apply_ok("bin", vec![update(int_key(1), &[("b", EditValue::Null)])])
             .await;
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Driver edge cases of the editing path (#46)
+// ---------------------------------------------------------------------------------------
+
+/// Arrays of a domain with a modifier (`d5[]` over `varchar(5)`) are cast to the element's
+/// base type (`character varying[]`), like a plain domain: the column enforces the
+/// modifier on assignment (an error, never a cut), and comparisons cast the column too (no
+/// `=` exists between `d5[]` and `character varying[]`), so keys and filters keep working
+/// and a too-long filter value matches nothing instead of failing. A domain over a type
+/// whose name holds quotes, dots, spaces and 60 characters is named as the catalog quotes it.
+#[tokio::test]
+async fn pg_arrays_of_typmod_domains_cast_to_the_element_base_type() {
+    for url in pg_urls() {
+        let fx = pg_fixture(&url).await;
+        let s = quote_ident(Dialect::Postgres, &fx.schema);
+        let weird_enum = format!("my.\"enum\" type {}", "e".repeat(45));
+        let weird_dom = format!("dom.\"over\" it {}", "d".repeat(47));
+        assert!(weird_enum.len() >= 60 && weird_dom.len() >= 60);
+        let (qe, qd) = (
+            quote_ident(Dialect::Postgres, &weird_enum),
+            quote_ident(Dialect::Postgres, &weird_dom),
+        );
+        fx.run(&format!("CREATE DOMAIN {s}.d5 AS varchar(5)")).await;
+        fx.run(&format!("CREATE DOMAIN {s}.dn AS numeric(5,2)"))
+            .await;
+        fx.run(&format!("CREATE TYPE {s}.{qe} AS ENUM ('happy', 'sad')"))
+            .await;
+        fx.run(&format!("CREATE DOMAIN {s}.{qd} AS {s}.{qe}")).await;
+        // A domain over an array: its arrays are left as they are (the element's base is
+        // itself an array, and no cast reaches it from `character varying[]`).
+        fx.run(&format!("CREATE DOMAIN {s}.darr AS varchar(5)[]"))
+            .await;
+        let t = fx.q("arr");
+        fx.run(&format!(
+            "CREATE TABLE {t} (k {s}.d5[] PRIMARY KEY, n {s}.dn[], m {s}.{qd}[], \
+             dd {s}.darr[], v int)"
+        ))
+        .await;
+        fx.run(&format!(
+            "INSERT INTO {t} VALUES ('{{ab}}', '{{1.5}}', '{{happy}}', NULL, 1), \
+             ('{{abc}}', '{{2.5}}', '{{sad}}', NULL, 2)"
+        ))
+        .await;
+        let info = fx.mgr.table_info(&fx.ws, &fx.obj("arr")).await.unwrap();
+        let base = |c: &str| info.column(c).unwrap().base_type.clone();
+        assert_eq!(base("k"), "character varying[]");
+        assert_eq!(base("n"), "numeric[]");
+        let m = base("m");
+        assert!(m.ends_with("[]") && !m.contains("over"), "{m}");
+        assert!(m.contains(&weird_enum.replace('"', "\"\"")), "{m}");
+        assert!(base("dd").contains("darr"), "{}", base("dd"));
+
+        // Writes: the column applies the domain's modifier and checks.
+        let o = fx
+            .apply(
+                "arr",
+                vec![update(
+                    RowKey(vec![("k".into(), CellValue::Text("{abc}".into()))]),
+                    &[("k", text("{abcdefgh}"))],
+                )],
+            )
+            .await;
+        assert!(!o.applied, "{o:?}");
+        assert_eq!(o.error.expect("error").kind, ErrorKind::Query);
+        let o = fx
+            .apply(
+                "arr",
+                vec![update(
+                    RowKey(vec![("k".into(), CellValue::Text("{abc}".into()))]),
+                    &[("m", text("{nope}"))],
+                )],
+            )
+            .await;
+        assert!(!o.applied, "{o:?}");
+        let rs = fx.page("arr").await;
+        let at = (0..rs.rows.len())
+            .find(|&i| cell(&rs, i, "v") == CellValue::Int(2))
+            .unwrap();
+        let loaded = key(&rs, at, &["k"]);
+        let o = fx
+            .apply(
+                "arr",
+                vec![update(
+                    loaded.clone(),
+                    &[("n", text("{1.005}")), ("m", text("{happy,sad}"))],
+                )],
+            )
+            .await;
+        assert!(o.applied, "{o:?}");
+        assert_eq!(o.affected, vec![1]);
+        let rs = fx.page("arr").await;
+        let at = (0..rs.rows.len())
+            .find(|&i| cell(&rs, i, "v") == CellValue::Int(2))
+            .unwrap();
+        assert_eq!(as_str(&cell(&rs, at, "n")), "{1.01}");
+        assert_eq!(as_str(&cell(&rs, at, "m")), "{happy,sad}");
+        let other = 1 - at;
+        assert_eq!(as_str(&cell(&rs, other, "m")), "{happy}");
+
+        // The preview shows the casts that run.
+        let preview = fx
+            .mgr
+            .changes_preview(
+                &fx.ws,
+                &fx.obj("arr"),
+                &[update(loaded.clone(), &[("k", text("{xyz}"))])],
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            preview,
+            [format!(
+                "UPDATE {t} SET \"k\" = CAST('{{xyz}}'::text AS character varying[]) WHERE \
+                 CAST(\"k\" AS character varying[]) = CAST('{{abc}}'::text AS character varying[])"
+            )]
+        );
+
+        // Filters compare whole values: a value longer than the domain matches nothing.
+        let filtered = |column: &str, value: &str| {
+            let req = PageRequest {
+                object: fx.obj("arr"),
+                limit: 300,
+                offset: 0,
+                sort: None,
+                filters: vec![Filter {
+                    column: Some(column.into()),
+                    op: FilterOp::Eq,
+                    values: vec![value.into()],
+                }],
+                combine: FilterCombine::And,
+            };
+            let (mgr, ws) = (fx.mgr.clone(), fx.ws.clone());
+            async move { mgr.table_page(&ws, &req).await.map(|rs| rs.rows.len()) }
+        };
+        assert_eq!(filtered("k", "{abcdefgh}").await.unwrap(), 0);
+        assert_eq!(filtered("k", "{abc}").await.unwrap(), 1);
+        assert_eq!(filtered("m", "{happy}").await.unwrap(), 1);
+
+        // Deleting by the array key hits exactly its row.
+        let o = fx
+            .apply("arr", vec![RowChange::Delete { key: loaded }])
+            .await;
+        assert!(o.applied, "{o:?}");
+        assert_eq!(fx.page("arr").await.rows.len(), 1);
+    }
+}
+
+/// MySQL / MariaDB show a FLOAT rounded to 6 significant digits: 123456.789, 123456.8 and
+/// 123457 all read `123457`, so no comparison with the loaded value finds exactly one of
+/// them (comparing with it as a FLOAT would even hit the 123457 row for the others). An
+/// edit by such a key is refused before anything runs; DOUBLE keys stay editable.
+#[tokio::test]
+async fn mysql_float_keys_are_refused() {
+    for (url, kind) in mysql_targets() {
+        let fx = mysql_fixture(&url, kind).await;
+        let t = fx.q("fk");
+        fx.run(&format!("CREATE TABLE {t} (k FLOAT PRIMARY KEY, v int)"))
+            .await;
+        fx.run(&format!(
+            "INSERT INTO {t} VALUES (123456.789, 1), (123456.8, 2), (123457, 3)"
+        ))
+        .await;
+        let rs = fx.page("fk").await;
+        let first = (0..rs.rows.len())
+            .find(|&i| cell(&rs, i, "v") == CellValue::Int(1))
+            .unwrap();
+        let loaded = key(&rs, first, &["k"]);
+        let e = fx
+            .mgr
+            .changes_apply(
+                &fx.ws,
+                &fx.obj("fk"),
+                &[update(loaded.clone(), &[("v", text("9"))])],
+                false,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Invalid, "{kind:?}");
+        assert_eq!(
+            e.message,
+            "change 0: row key column k is FLOAT: its values are shown rounded, so its row \
+             cannot be found exactly",
+            "{kind:?}"
+        );
+        let e = fx
+            .mgr
+            .cell_value(&fx.ws, &fx.obj("fk"), &loaded, "v")
+            .await
+            .unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Invalid, "{kind:?}");
+        // Nothing was written.
+        let rs = fx.page("fk").await;
+        let mut vs: Vec<i64> = (0..rs.rows.len())
+            .map(|i| int(&cell(&rs, i, "v")))
+            .collect();
+        vs.sort();
+        assert_eq!(vs, [1, 2, 3], "{kind:?}");
+    }
+}
+
+/// A SQLite column without type affinity compares what it stores as is: an integer key is
+/// found as an integer (not as the text `'42'`, another key of the same table), a real as
+/// a real, a text as a text.
+#[tokio::test]
+async fn sqlite_untyped_keys_hit_exactly_their_row() {
+    let fx = sqlite_fixture().await;
+    let literals = ["42", "'42'", "1.5", "'1.5'", "-7"];
+    for (i, ty) in ["", "BLOB"].into_iter().enumerate() {
+        for target in 0..literals.len() {
+            let name = format!("u{i}_{target}");
+            key_hits_one_row(&fx, &name, ty, &literals, target).await;
+        }
+    }
+}
+
+/// An UPDATE / DELETE that touched no row although its row is still there was skipped by
+/// the database (a PostgreSQL BEFORE trigger returning NULL, a rule, SQLite's
+/// `RAISE(IGNORE)`): reported as such, not as a row deleted or re-keyed meanwhile.
+#[tokio::test]
+async fn rows_skipped_by_the_database_are_not_reported_as_stale() {
+    let mut fixtures = Vec::new();
+    for url in pg_urls() {
+        fixtures.push(pg_fixture(&url).await);
+    }
+    fixtures.push(sqlite_fixture().await);
+    for fx in fixtures {
+        let k = fx.kind;
+        let t = fx.q("sk");
+        fx.run(&format!("CREATE TABLE {t} (id int PRIMARY KEY, v int)"))
+            .await;
+        fx.run(&format!("INSERT INTO {t} VALUES (1, 1), (2, 2)"))
+            .await;
+        match fx.d() {
+            Dialect::Postgres => {
+                let s = quote_ident(Dialect::Postgres, &fx.schema);
+                fx.run(&format!(
+                    "CREATE FUNCTION {s}.skip() RETURNS trigger LANGUAGE plpgsql \
+                     AS $$BEGIN RETURN NULL; END$$"
+                ))
+                .await;
+                fx.run(&format!(
+                    "CREATE TRIGGER skip_u BEFORE UPDATE ON {t} FOR EACH ROW \
+                     WHEN (NEW.v = 99) EXECUTE FUNCTION {s}.skip()"
+                ))
+                .await;
+                fx.run(&format!(
+                    "CREATE TRIGGER skip_d BEFORE DELETE ON {t} FOR EACH ROW \
+                     WHEN (OLD.v = 2) EXECUTE FUNCTION {s}.skip()"
+                ))
+                .await;
+            }
+            _ => {
+                fx.run(&format!(
+                    "CREATE TRIGGER skip_u BEFORE UPDATE ON {t} WHEN NEW.v = 99 \
+                     BEGIN SELECT RAISE(IGNORE); END"
+                ))
+                .await;
+                fx.run(&format!(
+                    "CREATE TRIGGER skip_d BEFORE DELETE ON {t} WHEN OLD.v = 2 \
+                     BEGIN SELECT RAISE(IGNORE); END"
+                ))
+                .await;
+            }
+        }
+        let skipped = |o: &ApplyOutcome, index: usize, affected: &[u64]| {
+            assert!(!o.applied, "{k:?}: {o:?}");
+            assert_eq!(o.failed_index, Some(index), "{k:?}");
+            assert_eq!(o.affected, affected, "{k:?}");
+            let e = o.error.as_ref().expect("error");
+            assert_eq!(
+                (e.kind, e.message.as_str()),
+                (ErrorKind::Query, SKIPPED_ROW),
+                "{k:?}"
+            );
+        };
+        // The second change is skipped: the first is rolled back with it.
+        let o = fx
+            .apply(
+                "sk",
+                vec![
+                    update(int_key(2), &[("v", text("20"))]),
+                    update(int_key(1), &[("v", text("99"))]),
+                ],
+            )
+            .await;
+        skipped(&o, 1, &[1, 0]);
+        let o = fx
+            .apply("sk", vec![RowChange::Delete { key: int_key(2) }])
+            .await;
+        skipped(&o, 0, &[0]);
+        let rs = fx.page("sk").await;
+        assert_eq!(cell(&rs, 0, "v"), CellValue::Int(1), "{k:?}");
+        assert_eq!(cell(&rs, 1, "v"), CellValue::Int(2), "{k:?}");
+        // A row that is gone is still a stale row.
+        let o = fx
+            .apply("sk", vec![update(int_key(7), &[("v", text("99"))])])
+            .await;
+        assert!(!o.applied, "{k:?}");
+        assert_eq!(o.error.expect("error").message, STALE_ROW, "{k:?}");
+        // Changes the triggers let through still apply.
+        fx.apply_ok("sk", vec![update(int_key(1), &[("v", text("5"))])])
+            .await;
+    }
+}
+
+/// A failed change whose server error says a column or table is gone drops the cached
+/// metadata by its SQLSTATE, so a server answering in another language does too.
+#[tokio::test]
+async fn localized_schema_change_errors_invalidate_cached_table_info() {
+    for fx in all_fixtures().await {
+        let k = fx.kind;
+        if fx.d() == Dialect::MySql {
+            // MySQL 8.4 and MariaDB 11.4 ship French messages: "Champ 'w' inconnu…".
+            let browse = fx.mgr.browse(&fx.ws).await.unwrap();
+            browse
+                .execute("SET SESSION lc_messages = 'fr_FR'")
+                .await
+                .unwrap();
+        }
+        let t = fx.q("lsc");
+        fx.run(&format!(
+            "CREATE TABLE {t} (id int PRIMARY KEY, v int, w int)"
+        ))
+        .await;
+        fx.run(&format!("INSERT INTO {t} VALUES (1, 1, 1)")).await;
+        let obj = fx.obj("lsc");
+        let before = fx.mgr.table_info(&fx.ws, &obj).await.unwrap();
+        assert!(before.column("w").is_some(), "{k:?}");
+        fx.run(&format!("ALTER TABLE {t} DROP COLUMN w")).await;
+        let o = fx
+            .apply("lsc", vec![update(int_key(1), &[("w", text("2"))])])
+            .await;
+        assert!(!o.applied, "{k:?}");
+        let e = o.error.expect("error");
+        assert_eq!(e.kind, ErrorKind::Query, "{k:?}");
+        let want = match fx.d() {
+            Dialect::Postgres => Some("42703"),
+            Dialect::MySql => Some("42S22"),
+            _ => None,
+        };
+        assert_eq!(e.code.as_deref(), want, "{k:?}: {}", e.message);
+        if fx.d() == Dialect::MySql {
+            assert!(
+                !e.message.to_ascii_lowercase().contains("unknown"),
+                "{k:?}: {}",
+                e.message
+            );
+        }
+        let after = fx.mgr.table_info(&fx.ws, &obj).await.unwrap();
+        assert!(after.column("w").is_none(), "{k:?}: cache not invalidated");
+    }
+}
+
+/// The server closed the idle browse connection (MySQL / MariaDB only find out on the next
+/// statement): the first commit learns it before sending any change, and is sent once more
+/// on a fresh connection, under the confirmation already given, instead of ending with an
+/// unknown outcome.
+#[tokio::test]
+async fn first_commit_after_an_idle_kill_runs_on_a_fresh_connection() {
+    for fx in all_fixtures().await {
+        if fx.d() == Dialect::Sqlite {
+            continue;
+        }
+        let k = fx.kind;
+        let t = fx.q("idle");
+        fx.run(&format!("CREATE TABLE {t} (id int PRIMARY KEY, v int)"))
+            .await;
+        fx.run(&format!("INSERT INTO {t} VALUES (1, 1)")).await;
+        // Metadata cached: the commit's first contact with the server is its own.
+        assert_eq!(fx.page("idle").await.rows.len(), 1, "{k:?}");
+        let old = kill_browse(&fx).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let o = fx
+            .mgr
+            .changes_apply(
+                &fx.ws,
+                &fx.obj("idle"),
+                &[update(int_key(1), &[("v", text("2"))])],
+                true,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{k:?}: {e:?}"));
+        assert!(o.applied, "{k:?}: {o:?}");
+        assert_eq!(o.affected, vec![1], "{k:?}");
+        assert_ne!(browse_backend_id(&fx).await, old, "{k:?}");
+        assert_eq!(
+            cell(&fx.page("idle").await, 0, "v"),
+            CellValue::Int(2),
+            "{k:?}"
+        );
+    }
+}
+
+/// A connection lost once a change may have reached the server is never retried: the
+/// outcome stays unknown (`ConnectionLost`), and nothing else was written.
+#[tokio::test]
+async fn commit_lost_after_sending_is_not_retried() {
+    for fx in all_fixtures().await {
+        if fx.d() == Dialect::Sqlite {
+            continue;
+        }
+        let k = fx.kind;
+        let t = fx.q("mid");
+        fx.run(&format!("CREATE TABLE {t} (id int PRIMARY KEY, v int)"))
+            .await;
+        fx.run(&format!("INSERT INTO {t} VALUES (1, 1), (2, 2)"))
+            .await;
+        assert_eq!(fx.page("mid").await.rows.len(), 2, "{k:?}");
+        let id = browse_backend_id(&fx).await;
+        // Someone else holds row 1: the commit sends row 2's change, then waits.
+        fx.run(fx.pick("BEGIN", "START TRANSACTION", "")).await;
+        fx.run(&format!("UPDATE {t} SET v = 10 WHERE id = 1")).await;
+        let (mgr, ws, obj) = (fx.mgr.clone(), fx.ws.clone(), fx.obj("mid"));
+        let changes = vec![
+            update(int_key(2), &[("v", text("20"))]),
+            update(int_key(1), &[("v", text("11"))]),
+        ];
+        let running =
+            tokio::spawn(async move { mgr.changes_apply(&ws, &obj, &changes, false).await });
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(
+            !running.is_finished(),
+            "{k:?}: the commit must wait for the lock"
+        );
+        let kill = match fx.d() {
+            Dialect::Postgres => format!("SELECT pg_terminate_backend({id})"),
+            _ => format!("KILL {id}"),
+        };
+        // From another connection: the setup one is inside its transaction.
+        let killer = match fx.d() {
+            Dialect::Postgres => connect_postgres(&fx._cleanup.as_ref().unwrap().params).await,
+            _ => connect_mysql(&fx._cleanup.as_ref().unwrap().params).await,
+        }
+        .unwrap();
+        killer.execute(&kill).await.unwrap();
+        let _ = killer.close().await;
+        let res = tokio::time::timeout(WAIT, running)
+            .await
+            .expect("the commit must end")
+            .unwrap();
+        fx.run("ROLLBACK").await;
+        let e = res.expect_err("a commit lost after sending is not retried");
+        assert_eq!(e.kind, ErrorKind::ConnectionLost, "{k:?}: {e:?}");
+        let rs = fx.page("mid").await;
+        assert_eq!(cell(&rs, 0, "v"), CellValue::Int(1), "{k:?}");
+        assert_eq!(cell(&rs, 1, "v"), CellValue::Int(2), "{k:?}");
+    }
+}
+
+/// SQLite lets a primary key that is not an INTEGER PRIMARY KEY hold NULL (in a rowid
+/// table): such a row is edited by its rowid, which the page hands over apart from the
+/// columns. `k IS NULL AND rowid = …` matches one row at most (the rowid is unique), and
+/// never another row whose key is not NULL. WITHOUT ROWID tables refuse a rowid (their key
+/// is NOT NULL); the page of a table whose key cannot hold NULL carries no rowids.
+#[tokio::test]
+async fn sqlite_rows_with_a_null_key_are_edited_by_rowid() {
+    let fx = sqlite_fixture().await;
+    let t = fx.q("nk");
+    fx.run(&format!("CREATE TABLE {t} (code text PRIMARY KEY, v int)"))
+        .await;
+    fx.run(&format!(
+        "INSERT INTO {t} VALUES (NULL, 1), (NULL, 2), ('x', 3)"
+    ))
+    .await;
+    let req = |name: &str| PageRequest {
+        object: fx.obj(name),
+        limit: 300,
+        offset: 0,
+        sort: None,
+        filters: vec![],
+        combine: FilterCombine::And,
+    };
+    let page = fx.mgr.table_page_keyed(&fx.ws, &req("nk")).await.unwrap();
+    let names: Vec<&str> = page
+        .result
+        .columns
+        .iter()
+        .map(|c| c.name.as_str())
+        .collect();
+    assert_eq!(names, ["code", "v"]);
+    assert!(page.result.rows.iter().all(|r| r.len() == 2));
+    let ids = page.row_ids.clone().expect("rowids");
+    assert_eq!(ids.column, "rowid");
+    assert_eq!(ids.values.len(), 3);
+    // The plain page is the same without them.
+    assert_eq!(fx.page("nk").await, page.result);
+    let rs = &page.result;
+    let at = |v: i64| {
+        (0..rs.rows.len())
+            .find(|&i| cell(rs, i, "v") == CellValue::Int(v))
+            .unwrap()
+    };
+    let with_rowid = |row: usize| {
+        let mut k = key(rs, row, &["code"]);
+        k.0.push((ids.column.clone(), ids.values[row].clone()));
+        k
+    };
+
+    // A NULL key without its rowid cannot be found.
+    let e = fx
+        .mgr
+        .changes_apply(
+            &fx.ws,
+            &fx.obj("nk"),
+            &[update(key(rs, at(2), &["code"]), &[("v", text("9"))])],
+            false,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (e.kind, e.message.as_str()),
+        (
+            ErrorKind::Invalid,
+            "change 0: row has a NULL key: it cannot be edited"
+        )
+    );
+    let two = with_rowid(at(2));
+    let o = fx
+        .apply("nk", vec![update(two.clone(), &[("v", text("20"))])])
+        .await;
+    assert!(o.applied, "{o:?}");
+    assert_eq!(o.affected, vec![1]);
+    // The full value of a cell is found the same way.
+    assert_eq!(
+        fx.mgr
+            .cell_value(&fx.ws, &fx.obj("nk"), &two, "v")
+            .await
+            .unwrap(),
+        CellValue::Int(20)
+    );
+    // The key column itself can be given a value.
+    let one = with_rowid(at(1));
+    let o = fx
+        .apply("nk", vec![update(one, &[("code", text("a"))])])
+        .await;
+    assert!(o.applied, "{o:?}");
+    let rs2 = fx.page("nk").await;
+    let mut seen: Vec<(String, i64)> = (0..rs2.rows.len())
+        .map(|i| {
+            let code = match cell(&rs2, i, "code") {
+                CellValue::Null => "NULL".to_string(),
+                c => as_str(&c).to_string(),
+            };
+            (code, int(&cell(&rs2, i, "v")))
+        })
+        .collect();
+    seen.sort();
+    assert_eq!(
+        seen,
+        [
+            ("NULL".to_string(), 20),
+            ("a".to_string(), 1),
+            ("x".to_string(), 3)
+        ]
+    );
+    // The rowid of a row whose key is not NULL: `code IS NULL` keeps it out.
+    let mut wrong = key(rs, at(2), &["code"]);
+    wrong
+        .0
+        .push((ids.column.clone(), ids.values[at(3)].clone()));
+    let o = fx.apply("nk", vec![RowChange::Delete { key: wrong }]).await;
+    assert!(!o.applied, "{o:?}");
+    assert_eq!(o.error.expect("error").message, STALE_ROW);
+    // The preview shows how the row is found.
+    let preview = fx
+        .mgr
+        .changes_preview(
+            &fx.ws,
+            &fx.obj("nk"),
+            &[RowChange::Delete { key: two.clone() }],
+        )
+        .await
+        .unwrap();
+    let id = match &two.0[1].1 {
+        CellValue::Int(n) => *n,
+        other => panic!("rowid {other:?}"),
+    };
+    assert_eq!(
+        preview,
+        [format!(
+            "DELETE FROM {t} WHERE \"code\" IS NULL AND rowid = CAST('{id}' AS INTEGER) + 0"
+        )]
+    );
+    fx.apply_ok("nk", vec![RowChange::Delete { key: two }])
+        .await;
+    assert_eq!(fx.page("nk").await.rows.len(), 2);
+
+    // WITHOUT ROWID: no rowid to give, and none taken.
+    let w = fx.q("wr");
+    fx.run(&format!(
+        "CREATE TABLE {w} (code text PRIMARY KEY, v int) WITHOUT ROWID"
+    ))
+    .await;
+    fx.run(&format!("INSERT INTO {w} VALUES ('a', 1)")).await;
+    let page = fx.mgr.table_page_keyed(&fx.ws, &req("wr")).await.unwrap();
+    assert!(page.row_ids.is_none());
+    let k = RowKey(vec![
+        ("code".into(), CellValue::Text("a".into())),
+        ("rowid".into(), CellValue::Int(1)),
+    ]);
+    let e = fx
+        .mgr
+        .changes_apply(
+            &fx.ws,
+            &fx.obj("wr"),
+            &[update(k, &[("v", text("2"))])],
+            false,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (e.kind, e.message.as_str()),
+        (
+            ErrorKind::Invalid,
+            "change 0: the table has no rowid (WITHOUT ROWID): its rows are found by their key only"
+        )
+    );
+    // A key that cannot hold NULL needs no rowid.
+    let ip = fx.q("ip");
+    fx.run(&format!(
+        "CREATE TABLE {ip} (id INTEGER PRIMARY KEY, v int)"
+    ))
+    .await;
+    fx.run(&format!("INSERT INTO {ip} VALUES (1, 1)")).await;
+    let page = fx.mgr.table_page_keyed(&fx.ws, &req("ip")).await.unwrap();
+    assert!(page.row_ids.is_none());
+    assert_eq!(page.result.columns.len(), 2);
+}
+
+/// Pages of the other engines carry no rowids.
+#[tokio::test]
+async fn server_pages_carry_no_rowids() {
+    for fx in all_fixtures().await {
+        if fx.d() == Dialect::Sqlite {
+            continue;
+        }
+        let t = fx.q("pr");
+        fx.run(&format!("CREATE TABLE {t} (id int PRIMARY KEY, v int)"))
+            .await;
+        let page = fx
+            .mgr
+            .table_page_keyed(
+                &fx.ws,
+                &PageRequest {
+                    object: fx.obj("pr"),
+                    limit: 300,
+                    offset: 0,
+                    sort: None,
+                    filters: vec![],
+                    combine: FilterCombine::And,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(page.row_ids.is_none(), "{:?}", fx.kind);
     }
 }

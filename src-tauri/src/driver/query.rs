@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 
 use super::meta::{ColumnInfo, TableInfo};
 use super::sql::{qualified, quote_ident, quote_literal};
-use super::{Dialect, PageRequest, ResultSet, RowCount, SortDir};
+use super::{Dialect, ObjectKind, PageRequest, ResultSet, RowCount, SortDir};
 use crate::error::{AppError, AppResult, ErrorKind};
 use crate::value::CellValue;
 
@@ -105,7 +105,12 @@ pub fn build_page(d: Dialect, info: &TableInfo, req: &PageRequest) -> AppResult<
     let mut b = Builder::new(d);
     let zero_top = d == Dialect::SqlServer && req.limit == 0;
     let top = if zero_top { "TOP (0) " } else { "" };
-    b.sql = format!("SELECT {top}* FROM {}", qualified(d, &info.object));
+    // A row whose key holds NULL is found by its rowid: selected after the columns
+    // ([`split_row_ids`] takes it out again).
+    let rowid = rowid_fallback(d, info)
+        .map(|r| format!(", {r}"))
+        .unwrap_or_default();
+    b.sql = format!("SELECT {top}*{rowid} FROM {}", qualified(d, &info.object));
     b.push_where(info, &req.filters, req.combine)?;
     let mut order = Vec::new();
     if let Some((col, dir)) = &req.sort {
@@ -270,19 +275,95 @@ fn default_order(d: Dialect, info: &TableInfo) -> Vec<(String, String)> {
         return key.iter().map(|c| (c.clone(), quote_ident(d, c))).collect();
     }
     if d == Dialect::Sqlite && info.has_rowid {
-        // A real column may shadow one of the rowid's names.
-        return ["rowid", "_rowid_", "oid"]
-            .into_iter()
-            .find(|alias| {
-                !info
-                    .columns
-                    .iter()
-                    .any(|c| c.name.eq_ignore_ascii_case(alias))
-            })
+        return rowid_name(info)
             .map(|a| vec![(a.to_string(), a.to_string())])
             .unwrap_or_default();
     }
     Vec::new()
+}
+
+/// The first of the names SQLite reads as a table's rowid that no column of `info` takes
+/// (a real column shadows the name).
+fn rowid_name(info: &TableInfo) -> Option<&'static str> {
+    ["rowid", "_rowid_", "oid"].into_iter().find(|alias| {
+        !info
+            .columns
+            .iter()
+            .any(|c| c.name.eq_ignore_ascii_case(alias))
+    })
+}
+
+/// SQLite: the rowid name that finds a row whose row key holds NULL, which a primary key
+/// that is not an `INTEGER PRIMARY KEY` may in a rowid table: such a row has no other way
+/// to be found. [`build_page`] selects it after the columns, [`split_row_ids`] hands it
+/// over apart from them, and `dml` takes it in a `RowKey` (`k IS NULL AND rowid = …`:
+/// the rowid is unique, so one row at most). None on other engines, for WITHOUT ROWID
+/// tables (their key is NOT NULL), views, keys without a nullable column, and when every
+/// rowid name is a column's.
+pub fn rowid_fallback(d: Dialect, info: &TableInfo) -> Option<&'static str> {
+    if d != Dialect::Sqlite || !info.has_rowid || info.kind != ObjectKind::Table {
+        return None;
+    }
+    let key = info.row_key.as_ref()?;
+    key.iter()
+        .any(|k| info.column(k).is_some_and(|c| c.nullable))
+        .then(|| rowid_name(info))
+        .flatten()
+}
+
+/// The rowid of each row of a table page, taken out of its columns ([`rowid_fallback`]).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RowIds {
+    /// The rowid's name, as a `RowKey` gives it back.
+    pub column: String,
+    /// One per row, in order.
+    pub values: Vec<CellValue>,
+}
+
+/// A page of a table as the grid gets it: the table's columns, and the rows' rowids apart
+/// when the table has a [`rowid_fallback`].
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TablePage {
+    #[serde(flatten)]
+    pub result: ResultSet,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub row_ids: Option<RowIds>,
+}
+
+/// Takes the rowid [`build_page`] selected after the columns out of `rs` (no-op when it
+/// selected none).
+pub fn split_row_ids(d: Dialect, info: &TableInfo, mut rs: ResultSet) -> TablePage {
+    let Some(name) = rowid_fallback(d, info) else {
+        return TablePage {
+            result: rs,
+            row_ids: None,
+        };
+    };
+    if rs
+        .columns
+        .last()
+        .is_none_or(|c| !c.name.eq_ignore_ascii_case(name))
+    {
+        return TablePage {
+            result: rs,
+            row_ids: None,
+        };
+    }
+    rs.columns.pop();
+    let values = rs
+        .rows
+        .iter_mut()
+        .map(|r| r.pop().unwrap_or(CellValue::Null))
+        .collect();
+    TablePage {
+        result: rs,
+        row_ids: Some(RowIds {
+            column: name.to_string(),
+            values,
+        }),
+    }
 }
 
 /// Binary column types by name (MySQL/MariaDB, SQLite, plain PostgreSQL `bytea`, SQL
@@ -410,6 +491,15 @@ impl Builder {
             Dialect::Postgres => format!("CAST({p}::text AS {base_type})"),
             Dialect::MySql | Dialect::Sqlite | Dialect::SqlServer => p,
         }
+    }
+
+    /// SQLite: `v` as a value of storage class `class` (`INTEGER` / `REAL`) without type
+    /// affinity, `CAST(? AS INTEGER) + 0`: compared with a column without affinity, it
+    /// matches what the column stores as is (the integer 42, never the text '42', which a
+    /// bare CAST would convert), and the column's index is still used.
+    pub(super) fn stored_as(&mut self, v: &str, class: &str) -> String {
+        let p = self.bind(v);
+        format!("CAST({p} AS {class}) + 0")
     }
 
     /// A value a range filter (`<`, `>`, `<=`, `>=`, BETWEEN) compares `column` with:
@@ -574,6 +664,7 @@ impl Builder {
         check_values(col, f)?;
         let ty = column.base_type.as_str();
         let q = quote_ident(self.d, col);
+        let cmp = compared_column(self.d, column);
         let v = &f.values;
         use FilterOp::*;
         Ok(match f.op {
@@ -594,17 +685,17 @@ impl Builder {
                     Lte => "<=",
                     _ => ">=",
                 };
-                format!("{q} {op} {}", self.compared(&v[0], column))
+                format!("{cmp} {op} {}", self.compared(&v[0], column))
             }
             In | NotIn => {
                 let list: Vec<String> = v.iter().map(|x| self.typed(x, ty)).collect();
                 let not = if f.op == NotIn { "NOT " } else { "" };
-                format!("{q} {not}IN ({})", list.join(", "))
+                format!("{cmp} {not}IN ({})", list.join(", "))
             }
             Between | NotBetween => {
                 let (lo, hi) = (self.compared(&v[0], column), self.compared(&v[1], column));
                 let not = if f.op == NotBetween { "NOT " } else { "" };
-                format!("{q} {not}BETWEEN {lo} AND {hi}")
+                format!("{cmp} {not}BETWEEN {lo} AND {hi}")
             }
             Like | NotLike | Ilike => {
                 let lhs = self.pattern_lhs(&q, ty);
@@ -693,8 +784,8 @@ impl Builder {
 }
 
 /// A binary column, or a PostgreSQL array of `bytea` (its text form is escaped hex, not
-/// text to search). An array of a domain over `bytea` keeps the domain's name in
-/// `base_type` and is not recognised.
+/// text to search), an array of a domain over `bytea` included (its `base_type` is
+/// `bytea[]`).
 fn holds_bytes(d: Dialect, c: &ColumnInfo) -> bool {
     c.binary
         || (d == Dialect::Postgres
@@ -726,9 +817,23 @@ fn pg_display_typed(v: &str, base_type: &str, lit: String) -> String {
     }
 }
 
+/// `column` on the left of a comparison with a value cast to its base type: the column
+/// itself, except a PostgreSQL array, cast to that base type too. An array of a domain
+/// (`d5[]`) is cast to the array of the domain's base type (`character varying[]`), and no
+/// `=` compares those two; for any other array the cast changes nothing (same type, its
+/// index still used).
+pub(super) fn compared_column(d: Dialect, column: &ColumnInfo) -> String {
+    let q = quote_ident(d, &column.name);
+    if d == Dialect::Postgres && column.base_type.ends_with("[]") {
+        format!("CAST({q} AS {})", column.base_type)
+    } else {
+        q
+    }
+}
+
 /// A SQLite declared type that gives its column no type affinity (BLOB affinity): none at
 /// all, or one holding `BLOB` and none of the words that come first in SQLite's rules.
-fn sqlite_without_affinity(type_name: &str) -> bool {
+pub(super) fn sqlite_without_affinity(type_name: &str) -> bool {
     let t = type_name.to_ascii_uppercase();
     let other = ["INT", "CHAR", "CLOB", "TEXT"]
         .iter()
@@ -738,7 +843,7 @@ fn sqlite_without_affinity(type_name: &str) -> bool {
 
 /// A MySQL / MariaDB `FLOAT` column (single precision; `FLOAT(p)` above 24 is a DOUBLE and
 /// is shown so), signed or not.
-fn mysql_single_float(base_type: &str) -> bool {
+pub(super) fn mysql_single_float(base_type: &str) -> bool {
     let t = base_type.trim_start().to_ascii_lowercase();
     t == "float" || t.starts_with("float(") || t.starts_with("float ")
 }
@@ -1425,6 +1530,141 @@ mod tests {
         info.has_rowid = true;
         let s = build_page(Dialect::MySql, &info, &req).unwrap();
         assert_eq!(s.sql, "SELECT * FROM `main`.`order` LIMIT 300 OFFSET 600");
+    }
+
+    /// `main.order (code text PRIMARY KEY, v int)` in a rowid table: the key may hold NULL.
+    fn sqlite_nullable_key() -> TableInfo {
+        let mut info = info_with("main", vec![column("code", "TEXT"), column("v", "INT")]);
+        info.primary_key = vec!["code".into()];
+        info.row_key = Some(vec!["code".into()]);
+        info.has_rowid = true;
+        info
+    }
+
+    #[test]
+    fn a_nullable_sqlite_key_selects_the_rowid_after_the_columns() {
+        let info = sqlite_nullable_key();
+        assert_eq!(rowid_fallback(Dialect::Sqlite, &info), Some("rowid"));
+        let s = build_page(Dialect::Sqlite, &info, &req_with(vec![])).unwrap();
+        assert_eq!(
+            s.sql,
+            r#"SELECT *, rowid FROM "main"."order" ORDER BY "code" LIMIT 300 OFFSET 0"#
+        );
+        let mut shadowed = sqlite_nullable_key();
+        shadowed.columns.push(column("rowid", "INT"));
+        shadowed.columns.push(column("_ROWID_", "INT"));
+        assert_eq!(rowid_fallback(Dialect::Sqlite, &shadowed), Some("oid"));
+        shadowed.columns.push(column("oid", "INT"));
+        assert_eq!(rowid_fallback(Dialect::Sqlite, &shadowed), None);
+        let s = build_page(Dialect::Sqlite, &shadowed, &req_with(vec![])).unwrap();
+        assert!(s.sql.starts_with("SELECT * FROM"), "{}", s.sql);
+        // None: a NOT NULL key, WITHOUT ROWID, a view, no key, another engine.
+        let mut not_null = sqlite_nullable_key();
+        not_null.columns[0].nullable = false;
+        let mut without = sqlite_nullable_key();
+        without.has_rowid = false;
+        let mut view = sqlite_nullable_key();
+        view.kind = ObjectKind::View;
+        let mut keyless = sqlite_nullable_key();
+        keyless.row_key = None;
+        for i in [&not_null, &without, &view, &keyless] {
+            assert_eq!(rowid_fallback(Dialect::Sqlite, i), None);
+        }
+        assert_eq!(rowid_fallback(Dialect::MySql, &info), None);
+        assert_eq!(rowid_fallback(Dialect::Postgres, &info), None);
+    }
+
+    #[test]
+    fn split_row_ids_takes_the_rowid_out_of_the_page() {
+        let info = sqlite_nullable_key();
+        let meta = |n: &str| crate::driver::ColumnMeta {
+            name: n.into(),
+            type_name: String::new(),
+        };
+        let rs = ResultSet {
+            columns: vec![meta("code"), meta("v"), meta("rowid")],
+            rows: vec![
+                vec![CellValue::Null, CellValue::Int(1), CellValue::Int(4)],
+                vec![
+                    CellValue::Text("a".into()),
+                    CellValue::Int(2),
+                    CellValue::Int(9),
+                ],
+            ],
+            truncated: false,
+        };
+        let page = split_row_ids(Dialect::Sqlite, &info, rs.clone());
+        assert_eq!(page.result.columns, vec![meta("code"), meta("v")]);
+        assert_eq!(
+            page.result.rows[0],
+            vec![CellValue::Null, CellValue::Int(1)]
+        );
+        let ids = page.row_ids.clone().unwrap();
+        assert_eq!(ids.column, "rowid");
+        assert_eq!(ids.values, vec![CellValue::Int(4), CellValue::Int(9)]);
+        let v = serde_json::to_value(&page).unwrap();
+        assert_eq!(v["columns"].as_array().unwrap().len(), 2);
+        assert_eq!(v["truncated"], false);
+        assert_eq!(v["rowIds"]["column"], "rowid");
+        assert_eq!(
+            v["rowIds"]["values"][1],
+            serde_json::json!({"t": "int", "v": 9})
+        );
+        // Nothing to take: the page as it is, without rowIds.
+        let mut without = info.clone();
+        without.has_rowid = false;
+        let page = split_row_ids(Dialect::Sqlite, &without, rs.clone());
+        assert_eq!(page.result, rs);
+        assert!(page.row_ids.is_none());
+        let v = serde_json::to_value(&page).unwrap();
+        assert!(v.get("rowIds").is_none());
+        let mut short = rs.clone();
+        short.columns.pop();
+        let page = split_row_ids(Dialect::Sqlite, &info, short.clone());
+        assert_eq!(page.result, short);
+        assert!(page.row_ids.is_none());
+    }
+
+    #[test]
+    fn pg_array_comparisons_cast_the_column_to_its_base_type() {
+        let mut info = pg_info();
+        let mut tags = column("tags", "d5[]");
+        tags.base_type = "character varying[]".into();
+        info.columns.push(tags);
+        let s = build_page(
+            Dialect::Postgres,
+            &info,
+            &req_with(vec![
+                f("tags", FilterOp::Eq, &["{a}"]),
+                f("tags", FilterOp::In, &["{a}", "{b}"]),
+                f("tags", FilterOp::Lt, &["{c}"]),
+                f("tags", FilterOp::Between, &["{a}", "{c}"]),
+                f("tags", FilterOp::IsNull, &[]),
+                f("id", FilterOp::Eq, &["1"]),
+            ]),
+        )
+        .unwrap();
+        let c = r#"CAST("tags" AS character varying[])"#;
+        let t = "AS character varying[])";
+        assert!(
+            s.sql.contains(&format!(
+                r#"WHERE {c} = CAST($1::text {t} AND {c} IN (CAST($2::text {t}, CAST($3::text {t}) AND {c} < CAST($4::text {t} AND {c} BETWEEN CAST($5::text {t} AND CAST($6::text {t} AND "tags" IS NULL AND "id" = CAST($7::text AS integer)"#
+            )),
+            "{}",
+            s.sql
+        );
+        // Other engines: as is.
+        let mut my = my_info();
+        let mut tags = column("tags", "json");
+        tags.base_type = "json[]".into();
+        my.columns.push(tags);
+        let s = build_page(
+            Dialect::MySql,
+            &my,
+            &req_with(vec![f("tags", FilterOp::Eq, &["x"])]),
+        )
+        .unwrap();
+        assert!(s.sql.contains("WHERE `tags` = ?"), "{}", s.sql);
     }
 
     #[test]

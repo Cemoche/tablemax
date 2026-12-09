@@ -222,8 +222,13 @@ fn read_rows(
     })
 }
 
-/// The transaction of `apply` (see the module docs).
-fn apply_tx(c: &Connection, stmts: &[Statement], expect_one: &[bool]) -> AppResult<ApplyOutcome> {
+/// The transaction of `apply` (see the module docs); `probes` as in `apply_probed`.
+fn apply_tx(
+    c: &Connection,
+    stmts: &[Statement],
+    expect_one: &[bool],
+    probes: &[Option<Statement>],
+) -> AppResult<ApplyOutcome> {
     let rollback = || {
         let _ = c.execute_batch("ROLLBACK");
     };
@@ -235,7 +240,18 @@ fn apply_tx(c: &Connection, stmts: &[Statement], expect_one: &[bool]) -> AppResu
             .and_then(|mut p| p.execute(rusqlite::params_from_iter(stmt.params.iter())))
             .map(|n| n as u64)
             .map_err(map_err);
-        if let Err(halt) = dml::record(i, expect_one[i], result, &mut affected) {
+        let probe = probes.get(i).and_then(Option::as_ref);
+        let recorded = match probe.filter(|_| dml::untouched(expect_one[i], &result)) {
+            Some(p) => {
+                let found = c
+                    .prepare(&p.sql)
+                    .and_then(|mut q| q.exists(rusqlite::params_from_iter(p.params.iter())))
+                    .map_err(map_err);
+                dml::record_probed(i, expect_one[i], result, found, &mut affected)
+            }
+            None => dml::record(i, expect_one[i], result, &mut affected),
+        };
+        if let Err(halt) = recorded {
             rollback();
             return halt.into_result();
         }
@@ -687,8 +703,17 @@ impl Session for SqliteSession {
     }
 
     async fn apply(&self, stmts: &[Statement], expect_one: &[bool]) -> AppResult<ApplyOutcome> {
+        self.apply_probed(stmts, expect_one, &[]).await
+    }
+
+    async fn apply_probed(
+        &self,
+        stmts: &[Statement],
+        expect_one: &[bool],
+        probes: &[Option<Statement>],
+    ) -> AppResult<ApplyOutcome> {
         dml::check_apply_args(stmts, expect_one)?;
-        let (stmts, expect_one) = (stmts.to_vec(), expect_one.to_vec());
+        let (stmts, expect_one, probes) = (stmts.to_vec(), expect_one.to_vec(), probes.to_vec());
         let conn = self.conn.clone();
         tokio::task::spawn_blocking(move || {
             let mut guard = conn
@@ -697,7 +722,7 @@ impl Session for SqliteSession {
             let Some(c) = guard.as_ref() else {
                 return Err(AppError::new(ErrorKind::ConnectionLost, "session closed"));
             };
-            let out = apply_tx(c, &stmts, &expect_one);
+            let out = apply_tx(c, &stmts, &expect_one, &probes);
             // Still inside the transaction (the ROLLBACK failed): close the connection,
             // which rolls it back, rather than leave it open on the session.
             if !c.is_autocommit() {

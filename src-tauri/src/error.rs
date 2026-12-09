@@ -29,6 +29,11 @@ pub struct AppError {
     /// Serialized only when set, so every other error keeps the `{kind, message}` shape.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
+    /// The server's code for the error, when it gave one: PostgreSQL and MySQL / MariaDB
+    /// SQLSTATE (`42703`, `42S22`). Read by the backend only (messages may be localized);
+    /// never serialized.
+    #[serde(skip)]
+    pub code: Option<String>,
 }
 
 impl AppError {
@@ -37,7 +42,13 @@ impl AppError {
             kind,
             message: message.into(),
             host: None,
+            code: None,
         }
+    }
+
+    pub fn with_code(mut self, code: impl Into<String>) -> Self {
+        self.code = Some(code.into());
+        self
     }
 
     pub fn with_host(mut self, host: impl Into<String>) -> Self {
@@ -63,6 +74,16 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&hk).unwrap(),
             r#"{"kind":"hostKeyUnknown","message":"SHA256:x","host":"db.example:2222"}"#
+        );
+    }
+
+    #[test]
+    fn code_is_never_serialized() {
+        let e = AppError::new(ErrorKind::Query, "x").with_code("42703");
+        assert_eq!(e.code.as_deref(), Some("42703"));
+        assert_eq!(
+            serde_json::to_string(&e).unwrap(),
+            r#"{"kind":"query","message":"x"}"#
         );
     }
 }

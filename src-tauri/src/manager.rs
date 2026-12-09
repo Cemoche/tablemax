@@ -44,14 +44,14 @@ use crate::boards::{self, Board, BoardSaveOutcome, BoardSummary};
 use crate::driver::catalog::{CATALOG_TTL, Catalog, CatalogCache, DbRoutine};
 use crate::driver::dml::{
     ApplyOutcome, RowChange, RowKey, STALE_ROW, build_cell_size, build_cell_value, build_change,
-    render_preview, suggests_schema_change,
+    build_probe, nothing_sent, render_preview, suggests_schema_change,
 };
 use crate::driver::cancel::StatementCancel;
 use crate::driver::graph::SchemaGraph;
 use crate::driver::meta::TableInfo;
 use crate::driver::query::{
-    Filter, FilterCombine, Statement, WherePreview, build_filtered_count, build_page, read_count,
-    where_preview,
+    Filter, FilterCombine, Statement, TablePage, WherePreview, build_filtered_count, build_page,
+    read_count, split_row_ids, where_preview,
 };
 use crate::driver::{
     self, AnySession, Canceller, Capabilities, ConnectParams, Dialect, DriverKind, ObjectRef,
@@ -1814,7 +1814,7 @@ impl SessionManager {
         workspace_id: &str,
         obj: &ObjectRef,
         changes: &[RowChange],
-    ) -> AppResult<(Arc<dyn Session>, Vec<Statement>)> {
+    ) -> AppResult<(Arc<dyn Session>, Arc<TableInfo>, Vec<Statement>)> {
         let info = self.table_info(workspace_id, obj).await?;
         let browse = self.browse(workspace_id).await?;
         let d = browse.dialect();
@@ -1826,7 +1826,7 @@ impl SessionManager {
                     .map_err(|e| AppError::new(e.kind, format!("change {i}: {}", e.message)))
             })
             .collect::<AppResult<Vec<_>>>()?;
-        Ok((browse, stmts))
+        Ok((browse, info, stmts))
     }
 
     /// The SQL of each change with its values as literals, for display only.
@@ -1836,7 +1836,7 @@ impl SessionManager {
         obj: &ObjectRef,
         changes: &[RowChange],
     ) -> AppResult<Vec<String>> {
-        let (browse, stmts) = self.build_changes(workspace_id, obj, changes).await?;
+        let (browse, _, stmts) = self.build_changes(workspace_id, obj, changes).await?;
         let d = browse.dialect();
         // MySQL / MariaDB under a known NO_BACKSLASH_ESCAPES: `\` is shown single (#44).
         let escapes = d != Dialect::MySql || browse.backslash_escapes().await;
@@ -1852,8 +1852,14 @@ impl SessionManager {
     /// change drops the table's cached metadata. [`Self::changes_cancel`] interrupts it:
     /// everything is rolled back and the result is `Cancelled`. A lost connection is
     /// returned as `ConnectionLost`, an interrupted COMMIT as `Connection` (outcome
-    /// unknown either way) and the browse connection is rebuilt by the next call; a write
-    /// is never retried.
+    /// unknown either way) and the browse connection is rebuilt by the next call. A write
+    /// is never retried once a change may have reached the server; a connection found lost
+    /// before any change was sent (a server that closed it while it was idle: MySQL /
+    /// MariaDB only learn it then) is rebuilt and the same statements run once more on the
+    /// new one, under the confirmation already given, the commit slot still held, unless
+    /// the commit was cancelled meanwhile. If that is not possible either, the outcome says
+    /// nothing was written (`dml::NOTHING_SENT`). An UPDATE / DELETE that touched no row
+    /// although its row is there was skipped by the database (`dml::SKIPPED_ROW`).
     ///
     /// Safe mode: every change is a write. Unless `confirmed`, a non-empty commit the
     /// workspace's effective mode wants confirmed is refused with `ConfirmationRequired`
@@ -1901,25 +1907,64 @@ impl SessionManager {
             workspace_id,
             ctl: ctl.clone(),
         };
-        let (browse, stmts) = self.build_changes(workspace_id, obj, changes).await?;
-        *ctl.canceller.lock().unwrap_or_else(|e| e.into_inner()) = Some(browse.canceller());
-        if ctl.cancel_requested.load(SeqCst) {
-            return Err(AppError::new(ErrorKind::Cancelled, "commit cancelled"));
-        }
+        let (browse, info, stmts) = self.build_changes(workspace_id, obj, changes).await?;
+        let d = browse.dialect();
+        let probes = changes
+            .iter()
+            .map(|c| build_probe(d, &info, c))
+            .collect::<AppResult<Vec<_>>>()?;
         let expect_one: Vec<bool> = changes.iter().map(RowChange::expects_one_row).collect();
-        let outcome = match browse.apply(&stmts, &expect_one).await {
-            Ok(outcome) => outcome,
-            Err(e) => {
-                if e.kind == ErrorKind::ConnectionLost {
-                    self.mark_browse_lost(workspace_id, browse.as_ref());
-                }
-                return Err(e);
+        let mut outcome = self
+            .apply_on(workspace_id, &ctl, &browse, &stmts, &expect_one, &probes)
+            .await?;
+        if nothing_sent(&outcome) && !self.is_reconnecting(workspace_id) {
+            // Nothing reached the server: the same statements, once, on a fresh connection.
+            if let Ok(fresh) = self.browse(workspace_id).await
+                && fresh.dialect() == d
+            {
+                outcome = self
+                    .apply_on(workspace_id, &ctl, &fresh, &stmts, &expect_one, &probes)
+                    .await?;
             }
-        };
+        }
         if outcome.error.as_ref().is_some_and(suggests_schema_change) {
             self.invalidate_table_info(workspace_id, obj);
         }
         Ok(outcome)
+    }
+
+    /// One attempt of [`Self::changes_apply`] on `browse`: the commit's cancel goes to it
+    /// from now on, and a lost connection marks it for the next call to rebuild.
+    async fn apply_on(
+        &self,
+        workspace_id: &str,
+        ctl: &ApplyCtl,
+        browse: &Arc<dyn Session>,
+        stmts: &[Statement],
+        expect_one: &[bool],
+        probes: &[Option<Statement>],
+    ) -> AppResult<ApplyOutcome> {
+        *ctl.canceller.lock().unwrap_or_else(|e| e.into_inner()) = Some(browse.canceller());
+        if ctl.cancel_requested.load(SeqCst) {
+            return Err(AppError::new(ErrorKind::Cancelled, "commit cancelled"));
+        }
+        let out = browse.apply_probed(stmts, expect_one, probes).await;
+        let lost = match &out {
+            Ok(o) => nothing_sent(o),
+            Err(e) => e.kind == ErrorKind::ConnectionLost,
+        };
+        if lost {
+            self.mark_browse_lost(workspace_id, browse.as_ref());
+        }
+        out
+    }
+
+    /// A user reconnect of the workspace is in flight (false once it is closed).
+    fn is_reconnecting(&self, workspace_id: &str) -> bool {
+        self.state()
+            .workspaces
+            .get(workspace_id)
+            .is_some_and(|ws| ws.reconnecting)
     }
 
     /// Cancels the workspace's commit in flight (no-op when none): it stops before its
@@ -1973,12 +2018,24 @@ impl SessionManager {
     /// One page of a table or view (filters, order, limit) through the browse connection,
     /// built from the cached metadata.
     pub async fn table_page(&self, workspace_id: &str, req: &PageRequest) -> AppResult<ResultSet> {
+        Ok(self.table_page_keyed(workspace_id, req).await?.result)
+    }
+
+    /// [`Self::table_page`] with the rows' rowids apart from the columns, for a SQLite
+    /// table whose row key may hold NULL (`query::rowid_fallback`): what the grid edits
+    /// such a row by.
+    pub async fn table_page_keyed(
+        &self,
+        workspace_id: &str,
+        req: &PageRequest,
+    ) -> AppResult<TablePage> {
         let info = self.table_info(workspace_id, &req.object).await?;
         self.on_browse(workspace_id, |browse| {
             let info = info.clone();
             async move {
-                let stmt = build_page(browse.dialect(), &info, req)?;
-                browse.query(&stmt).await
+                let d = browse.dialect();
+                let stmt = build_page(d, &info, req)?;
+                Ok(split_row_ids(d, &info, browse.query(&stmt).await?))
             }
         })
         .await
