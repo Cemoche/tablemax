@@ -1,10 +1,12 @@
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { useRef } from "react";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import * as ipc from "../../lib/ipc";
 import { strings } from "../../lib/strings";
 import { TIP_ATTR, TIP_OVERFLOW_ATTR } from "../../lib/tooltip";
 import type { AccountDetail, AccountList, AccountRef, AccountSummary } from "../../lib/types";
+import { useModalFocus } from "../../lib/useModalFocus";
 import { expectModalFocus } from "../../test/modalFocus";
 import { LABEL_MAX, fingerprint } from "../keys/keyLabel";
 import { MAX_ACCOUNTS, MAX_PRIVILEGE_ROWS, MAX_SHOWN_ACCOUNTS } from "./accountRows";
@@ -79,8 +81,11 @@ afterEach(() => {
 });
 
 const dialog = () => screen.getByRole("dialog", { name: S.title });
-const listbox = () => screen.getByRole("listbox", { name: S.accounts });
-const options = () => within(listbox()).queryAllByRole("option");
+// By selector, not by role: a role query walks every element, and some lists here draw 500 rows.
+// (`loads_and_shows_general` checks that these are the listbox and the options by role.)
+const listbox = () => document.querySelector<HTMLElement>('[role="listbox"]') as HTMLElement;
+const options = () => [...listbox().querySelectorAll<HTMLElement>('[role="option"]')];
+const filterField = () => document.querySelector<HTMLInputElement>('input[type="text"]') as HTMLInputElement;
 const optionNames = () => options().map((o) => o.getAttribute("aria-label"));
 const detailPane = () => screen.getByRole("region", { name: S.detail });
 const selectedOption = () => options().find((o) => o.getAttribute("aria-selected") === "true");
@@ -114,6 +119,9 @@ test("loads_and_shows_general: the accounts on the left, the first one selected,
 
   await act(async () => answer.resolve(pgList));
   await waitFor(() => expect(options()).toHaveLength(4));
+  expect(screen.getByRole("listbox", { name: S.accounts })).toBe(listbox());
+  expect(within(listbox()).getAllByRole("option")).toEqual(options());
+  expect(screen.getByRole("textbox", { name: S.filter })).toBe(filterField());
   expect(ipc.usersList).toHaveBeenCalledWith("w1");
   // The system role is hidden; each row says its type, and "Locked" in words.
   expect(optionNames()).toEqual([
@@ -276,7 +284,7 @@ test("own_account_only_note: an account that may not read the others sees its ow
   await open();
   await waitFor(() => expect(attributePairs()).toHaveLength(1));
   // A partial result, not a blank dialog and not an error.
-  expect(optionNames()).toEqual([rowName("reporting@10.0.0.%", S.kind.user)]);
+  expect(optionNames()).toEqual([rowName("reporting", S.hostPart("10.0.0.%"), S.kind.user)]);
   expect(screen.queryByRole("alert")).toBeNull();
   // The list's note once, not again under the account; the account's own notes there.
   expect(screen.getAllByText(S.limitation.ownAccountOnly)).toHaveLength(1);
@@ -379,16 +387,30 @@ test("escape_closes, and so does Close; closing abandons the reads in flight", a
   expect(ipc.userDetail).not.toHaveBeenCalled();
 });
 
-test("Escape closes the topmost dialog only", async () => {
-  const { onClose } = await open();
+test("Escape closes the topmost dialog only (the shared isTopModal rule): a dialog opened over it takes the key first", async () => {
+  /** A modal over the dialog, as a confirmation would be: it traps the focus, so it is the top one. */
+  function Over() {
+    const ref = useRef<HTMLDivElement>(null);
+    useModalFocus(ref);
+    return <div ref={ref} role="dialog" aria-modal="true" aria-label="over" tabIndex={-1} className="outline-none focus-visible:focus-ring" />;
+  }
+  const onClose = vi.fn();
+  const { rerender } = render(
+    <>
+      <UsersDialog workspace={workspace} onClose={onClose} />
+      <Over />
+    </>,
+  );
   await waitFor(() => expect(options()).toHaveLength(4));
-  const over = document.createElement("div");
-  over.setAttribute("aria-modal", "true");
-  document.body.appendChild(over);
   await userEvent.keyboard("{Escape}");
   expect(onClose).not.toHaveBeenCalled();
-  over.remove();
+  rerender(<UsersDialog workspace={workspace} onClose={onClose} />);
   await userEvent.keyboard("{Escape}");
+  expect(onClose).toHaveBeenCalledTimes(1);
+  // A held key closes nothing more.
+  act(() => {
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", repeat: true, bubbles: true, cancelable: true }));
+  });
   expect(onClose).toHaveBeenCalledTimes(1);
 });
 
@@ -459,27 +481,71 @@ test("untrusted_names_are_inert_text: markup is text, hidden and reordering char
   const box = dialog();
   // No element was made from the server's text.
   expect(box.querySelector("img, b, i, u, script, a")).toBeNull();
-  expect(options()[0]).toHaveTextContent(`${markup}@<i>%</i>`);
+  expect(options()[0]).toHaveTextContent(`${markup} @<i>%</i>`);
   await waitFor(() => expect(attributePairs()).toEqual([["<u>key</u>", "<script>alert(2)</script>\\xe2\\x80\\xae"]]));
   // No raw override, zero-width or control character reaches the page.
   expect(box.textContent).not.toMatch(/[\u202A-\u202E\u2066-\u2069\u200B-\u200F\u0000-\u0008]/);
   expect(box.outerHTML).not.toMatch(/[\u202A-\u202E\u2066-\u2069\u200B-\u200F]/);
-  expect(options()[1]).toHaveTextContent("\\xe2\\x80\\xaenimda@\\xe2\\x80\\x8blocalhost");
-  // `a@b`@`c` and `a`@`b@c` are two rows whose parts are separate elements, as given.
+  expect(options()[1]).toHaveTextContent("\\xe2\\x80\\xaenimda @\\xe2\\x80\\x8blocalhost");
+  // `a@b`@`c` and `a`@`b@c` are two rows whose parts are separate elements, as given, with a
+  // rule drawn between them: their text, their accessible name and their tooltip all differ.
   const parts = (o: HTMLElement) => [...(o.firstElementChild?.children ?? [])].map((el) => el.textContent);
-  expect(parts(options()[2])).toEqual(["a@b", S.atHost("c")]);
-  expect(parts(options()[3])).toEqual(["a", S.atHost("b@c")]);
+  expect(parts(options()[2])).toEqual(["a@b", "", S.atHost("c")]);
+  expect(parts(options()[3])).toEqual(["a", "", S.atHost("b@c")]);
+  for (const o of [options()[2], options()[3]]) expect(o.querySelector("[data-host-rule]")).toHaveClass("border-l");
+  expect(options()[2]).toHaveTextContent(/^a@b @c/);
+  expect(options()[3]).toHaveTextContent(/^a @b@c/);
+  expect(options()[2].textContent).not.toBe(options()[3].textContent);
+  expect(options()[2]).toHaveAccessibleName("a@b, host c, User");
+  expect(options()[3]).toHaveAccessibleName("a, host b@c, User");
+  expect(options()[2].firstElementChild?.getAttribute(TIP_ATTR)).toBe("a@b, host c");
+  expect(options()[3].firstElementChild?.getAttribute(TIP_ATTR)).toBe("a, host b@c");
   // The one selected is the one asked for, by its parts.
   await user.click(options()[3]);
   await waitFor(() => expect(ipc.userDetail).toHaveBeenLastCalledWith("w1", { name: "a", host: "b@c" }));
   expect(within(detailPane()).getByText(S.name).nextElementSibling).toHaveTextContent(/^a$/);
   expect(within(detailPane()).getByText(S.host).nextElementSibling).toHaveTextContent(/^b@c$/);
+  await user.click(options()[2]);
+  await waitFor(() => expect(within(detailPane()).getByText(S.name).nextElementSibling).toHaveTextContent(/^a@b$/));
+  expect(within(detailPane()).getByText(S.host).nextElementSibling).toHaveTextContent(/^c$/);
   // The anonymous account is named as such, and has no name to copy.
-  expect(options()[4]).toHaveAccessibleName(rowName(`${S.anonymous}@localhost`, S.kind.user));
+  expect(options()[4]).toHaveAccessibleName(rowName(S.anonymous, S.hostPart("localhost"), S.kind.user));
   await user.click(options()[4]);
   await waitFor(() => expect(within(detailPane()).getByText(S.name).nextElementSibling).toHaveTextContent(S.anonymous));
   expect(screen.queryByRole("button", { name: S.copyName })).toBeNull();
   expect(screen.getByRole("button", { name: S.copyHost })).toBeVisible();
+});
+
+test("two_different_accounts_never_look_the_same: a trailing space and a literal backslash escape differ in the row, its name and the detail", async () => {
+  const spaced = "a ";
+  const literal = "a\\x20";
+  const override = "\u202Eroot";
+  const spelled = "\\xe2\\x80\\xaeroot";
+  vi.mocked(ipc.usersList).mockResolvedValue({ accounts: [spaced, literal, override, spelled].map((n) => summary(n)), limitations: [] });
+  const { user } = await open();
+  await waitFor(() => expect(options()).toHaveLength(4));
+  const shown = async (index: number) => {
+    await user.click(options()[index]);
+    await waitFor(() => expect(selectedOption()).toBe(options()[index]));
+    return {
+      text: options()[index].firstElementChild?.textContent,
+      name: options()[index].getAttribute("aria-label"),
+      detail: within(detailPane()).getByText(S.name).nextElementSibling?.textContent,
+    };
+  };
+  const rows = [await shown(0), await shown(1), await shown(2), await shown(3)];
+  expect(rows[0]).toEqual({ text: "a\\x20", name: rowName("a\\x20", S.kind.user), detail: "a\\x20" });
+  expect(rows[1]).toEqual({ text: "a\\\\x20", name: rowName("a\\\\x20", S.kind.user), detail: "a\\\\x20" });
+  expect(rows[2].text).toBe("\\xe2\\x80\\xaeroot");
+  expect(rows[3].text).toBe("\\\\xe2\\\\x80\\\\xaeroot");
+  for (const key of ["text", "name", "detail"] as const) {
+    expect(new Set(rows.map((r) => r[key])).size, key).toBe(4);
+  }
+  // The one selected is asked for, and copied, by its own exact name.
+  await waitFor(() => expect(ipc.userDetail).toHaveBeenLastCalledWith("w1", { name: spelled, host: null }));
+  expect(vi.mocked(ipc.userDetail).mock.calls[0][1]).toEqual({ name: spaced, host: null });
+  await user.click(screen.getByRole("button", { name: S.copyName }));
+  expect(writeText).toHaveBeenLastCalledWith(spelled);
 });
 
 test("long_names_are_cut_for_display: a bounded label with a tooltip when cut, the exact value by Copy", async () => {
@@ -495,7 +561,7 @@ test("long_names_are_cut_for_display: a bounded label with a tooltip when cut, t
   expect(dialog().outerHTML.length).toBeLessThan(40_000);
   const label = options()[0].firstElementChild as HTMLElement;
   expect(label).toHaveClass("truncate");
-  expect(label.getAttribute(TIP_ATTR)).toBe(`${cut(long)}@${cut(longHost)}`);
+  expect(label.getAttribute(TIP_ATTR)).toBe(S.said(cut(long), cut(longHost)));
   expect(label).toHaveAttribute(TIP_OVERFLOW_ATTR);
   expect(within(detailPane()).getByText(S.name).nextElementSibling).toHaveTextContent(cut(long));
   expect(within(detailPane()).getByText(S.host).nextElementSibling).toHaveTextContent(cut(longHost));
@@ -528,6 +594,14 @@ test("unknown_attribute_keys_are_shown_as_text: __proto__ and constructor are ro
   expect(dialog().textContent).not.toMatch(/function|\[object|native code/);
 });
 
+test("an account whose kind is not a text is of unknown type, not a user", async () => {
+  vi.mocked(ipc.usersList).mockResolvedValue({ accounts: [summary("svc", null, { kind: 5 as never })], limitations: [] });
+  await open();
+  await waitFor(() => expect(optionNames()).toEqual([rowName("svc", S.unknownKind)]));
+  expect(within(detailPane()).getByText(S.kindLabel).nextElementSibling).toHaveTextContent(S.unknownKind);
+  expect(screen.queryByText(S.kind.user)).toBeNull();
+});
+
 test("a kind this version does not know is shown as it came, not as a user", async () => {
   vi.mocked(ipc.usersList).mockResolvedValue({ accounts: [summary("svc", null, { kind: "constructor" as never })], limitations: [] });
   await open();
@@ -536,26 +610,113 @@ test("a kind this version does not know is shown as it came, not as a user", asy
 
 // ---- Size ----
 
+const numbered = (count: number) => Array.from({ length: count }, (_, i) => summary(`user${String(i).padStart(6, "0")}`));
+
 test("a long list draws a bounded number of rows and says so; the filter reaches the others", async () => {
-  const accounts = Array.from({ length: MAX_SHOWN_ACCOUNTS + 120 }, (_, i) => summary(`user${String(i).padStart(5, "0")}`));
+  const accounts = numbered(MAX_SHOWN_ACCOUNTS + 120);
   vi.mocked(ipc.usersList).mockResolvedValue({ accounts, limitations: [] });
   const { user } = await open();
   await waitFor(() => expect(options()).toHaveLength(MAX_SHOWN_ACCOUNTS));
-  expect(screen.getByText(S.capped(MAX_SHOWN_ACCOUNTS, accounts.length))).toBeVisible();
+  expect(screen.getByText(S.capped(1, MAX_SHOWN_ACCOUNTS, accounts.length))).toBeVisible();
   expect(screen.getByText(S.count(accounts.length, accounts.length))).toBeInTheDocument();
-  // An account past the rows drawn is one filter away.
-  await user.type(screen.getByRole("textbox", { name: S.filter }), "user00619");
-  expect(optionNames()).toEqual([rowName("user00619", S.kind.user)]);
-  expect(screen.queryByText(S.capped(MAX_SHOWN_ACCOUNTS, accounts.length))).toBeNull();
+  // An account past the rows drawn is one filter away (pasted: one redraw, not one per letter).
+  expect(filterField()).toHaveFocus();
+  await user.paste("user000619");
+  expect(optionNames()).toEqual([rowName("user000619", S.kind.user)]);
+  expect(screen.queryByText(S.capped(1, MAX_SHOWN_ACCOUNTS, accounts.length))).toBeNull();
 });
 
-test("a list longer than the dialog keeps says that the server has more", async () => {
+test("the_filter_runs_over_every_account_the_server_listed: one far down a large PostgreSQL list is found, not said to be missing", async () => {
+  // Past 10,000 (the cut this dialog had first): the backend returns up to 100,000 roles.
+  const accounts = [...numbered(12_000), summary("zz_last_role", null, { kind: "role" })];
+  vi.mocked(ipc.usersList).mockResolvedValue({ accounts, limitations: [] });
+  const { user } = await open();
+  await waitFor(() => expect(options()).toHaveLength(MAX_SHOWN_ACCOUNTS));
+  expect(filterField()).toHaveFocus();
+  expect(screen.getByText(S.count(12_001, 12_001))).toBeInTheDocument();
+  expect(screen.queryByText(S.listCut(MAX_ACCOUNTS))).toBeNull();
+  await user.paste("zz_last");
+  expect(optionNames()).toEqual([rowName("zz_last_role", S.kind.role)]);
+  expect(screen.getByText(S.count(1, 12_001))).toBeInTheDocument();
+  expect(screen.queryByText(S.empty)).toBeNull();
+  await user.clear(filterField());
+  await user.paste("user011999");
+  expect(optionNames()).toEqual([rowName("user011999", S.kind.user)]);
+  await user.click(options()[0]);
+  await waitFor(() => expect(ipc.userDetail).toHaveBeenLastCalledWith("w1", { name: "user011999", host: null }));
+});
+
+test("a list longer than the dialog keeps says that the server has more (a defence: the backends refuse before that)", async () => {
+  expect(MAX_ACCOUNTS).toBe(100_000);
   const accounts = Array.from({ length: MAX_ACCOUNTS + 1 }, (_, i) => summary(`u${i}`));
   vi.mocked(ipc.usersList).mockResolvedValue({ accounts, limitations: [] });
   await open();
   expect(await screen.findByText(S.listCut(MAX_ACCOUNTS))).toBeVisible();
   expect(screen.getByText(S.count(MAX_ACCOUNTS, MAX_ACCOUNTS))).toBeInTheDocument();
   expect(options()).toHaveLength(MAX_SHOWN_ACCOUNTS);
+});
+
+test("type_ahead_and_keys_reach_past_the_rows_drawn: the match is brought into the rows drawn, focused and selected", async () => {
+  const accounts = [...numbered(MAX_SHOWN_ACCOUNTS + 120), summary("zed")];
+  const last = accounts.length - 1;
+  vi.mocked(ipc.usersList).mockResolvedValue({ accounts, limitations: [] });
+  const { user } = await open();
+  await waitFor(() => expect(options()).toHaveLength(MAX_SHOWN_ACCOUNTS));
+  const focused = () => document.activeElement as HTMLElement;
+  act(() => options()[0].focus());
+  // "zed" is row 621 of 621: not drawn until asked for.
+  expect(optionNames()).not.toContain(rowName("zed", S.kind.user));
+  await user.keyboard("z");
+  await waitFor(() => expect(focused()).toHaveAccessibleName(rowName("zed", S.kind.user)));
+  expect(focused()).toHaveAttribute("aria-selected", "true");
+  expect(focused().dataset.index).toBe(String(last));
+  expect(options()).toHaveLength(MAX_SHOWN_ACCOUNTS);
+  // The note says which rows are drawn now.
+  expect(screen.getByText(S.capped(accounts.length - MAX_SHOWN_ACCOUNTS + 1, accounts.length, accounts.length))).toBeVisible();
+  await waitFor(() => expect(ipc.userDetail).toHaveBeenLastCalledWith("w1", { name: "zed", host: null }));
+  // The keys work on the whole list too: down from the last row wraps to the first, End reaches the last.
+  await user.keyboard("{ArrowDown}");
+  await waitFor(() => expect(focused().dataset.index).toBe("0"));
+  expect(focused()).toHaveAccessibleName(rowName("user000000", S.kind.user));
+  expect(screen.getByText(S.capped(1, MAX_SHOWN_ACCOUNTS, accounts.length))).toBeVisible();
+  await user.keyboard("{End}");
+  await waitFor(() => expect(focused()).toHaveAccessibleName(rowName("zed", S.kind.user)));
+  // Inside the rows drawn nothing is redrawn elsewhere: up one row.
+  await user.keyboard("{ArrowUp}");
+  expect(focused().dataset.index).toBe(String(last - 1));
+  expect(focused()).toHaveAttribute("aria-selected", "true");
+  // A new filter starts at the top again.
+  await user.click(filterField());
+  await user.paste("user");
+  expect(options()[0]).toHaveAccessibleName(rowName("user000000", S.kind.user));
+  expect(screen.getByText(S.capped(1, MAX_SHOWN_ACCOUNTS, accounts.length - 1))).toBeVisible();
+}, 60_000);
+
+test("a_held_arrow_key_asks_for_few_details: the dialog stays on the row reached and reads that account only", async () => {
+  vi.mocked(ipc.usersList).mockResolvedValue({ accounts: numbered(8), limitations: [] });
+  const answers: { account: AccountRef; answer: ReturnType<typeof deferred<AccountDetail>> }[] = [];
+  vi.mocked(ipc.userDetail).mockImplementation((_ws, account) => {
+    const answer = deferred<AccountDetail>();
+    answers.push({ account, answer });
+    return answer.promise;
+  });
+  const { user } = await open();
+  await waitFor(() => expect(answers).toHaveLength(1));
+  act(() => options()[0].focus());
+  await user.keyboard("{ArrowDown>5/}");
+  // Five rows down, selected, and nothing asked while the first read is out.
+  expect(options()[5]).toHaveFocus();
+  expect(selectedOption()).toBe(options()[5]);
+  expect(answers).toHaveLength(1);
+  await act(async () => answers[0].answer.resolve(detailOf(answers[0].account, { attributes: [{ key: "superuser", value: "true" }] })));
+  // The first account's answer is not shown; only the row reached is asked for.
+  expect(attributePairs()).toEqual([]);
+  await waitFor(() => expect(answers).toHaveLength(2));
+  expect(answers.map((a) => a.account.name)).toEqual(["user000000", "user000005"]);
+  await act(async () => answers[1].answer.resolve(detailOf(answers[1].account, { attributes: [{ key: "canLogin", value: "true" }] })));
+  expect(attributePairs()).toEqual([[S.attribute.canLogin, S.yes]]);
+  expect(within(detailPane()).getByText(S.name).nextElementSibling).toHaveTextContent("user000005");
+  expect(answers).toHaveLength(2);
 });
 
 test("truncated_is_said: privileges the backend cut are announced with the account", async () => {

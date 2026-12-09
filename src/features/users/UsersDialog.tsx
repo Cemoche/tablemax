@@ -1,16 +1,15 @@
 import { type KeyboardEvent, useEffect, useId, useMemo, useRef, useState } from "react";
-import { moveMenuFocus } from "../../lib/menuFocus";
 import { strings } from "../../lib/strings";
 import { tipIfCut } from "../../lib/tooltip";
 import type { AccountRef, AccountSummary } from "../../lib/types";
-import { useModalFocus } from "../../lib/useModalFocus";
+import { isTopModal, useModalFocus } from "../../lib/useModalFocus";
 import type { Workspace } from "../../stores/workspaces";
 import {
   MAX_ACCOUNTS,
   MAX_ATTRIBUTES,
   MAX_PRIVILEGE_ROWS,
   MAX_SHOWN_ACCOUNTS,
-  accountLabel,
+  accountSaid,
   attributeRows,
   filterAccounts,
   kindLabel,
@@ -20,6 +19,7 @@ import {
   shownMessage,
   shownName,
   typeAheadIndex,
+  typeAheadText,
 } from "./accountRows";
 import { useAccounts } from "./useAccounts";
 
@@ -56,8 +56,9 @@ interface Props {
  *
  * The list: ↑ / ↓ / Home / End move and select (the detail follows, the last selection
  * wins), typing goes to the next account that starts with the text, Enter or Space selects
- * the focused row. At most
- * `MAX_SHOWN_ACCOUNTS` rows are drawn, with a note; the filter reaches the others.
+ * the focused row. `MAX_SHOWN_ACCOUNTS` rows are drawn at a time, with a note; the filter,
+ * the keys and type-ahead work on every filtered account and bring the row they reach into
+ * the rows drawn.
  *
  * Modal: Tab stays inside, Escape and Close close it, the focus goes back to what had it.
  * Closing abandons the reads in flight (`useAccounts`).
@@ -82,11 +83,10 @@ export function UsersDialog({ workspace, onClose }: Props) {
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
   useEffect(() => {
-    // On the document so Escape works wherever the focus is; only for the topmost dialog.
+    // On the document so Escape works wherever the focus is; only for the topmost dialog
+    // (the shared rule of `useModalFocus`: the last one that trapped the focus).
     const onKey = (e: globalThis.KeyboardEvent) => {
-      if (e.key !== "Escape" || e.defaultPrevented || e.repeat) return;
-      const modals = [...document.querySelectorAll('[aria-modal="true"]')].filter((el) => !el.closest("[hidden]"));
-      if (modals[modals.length - 1] !== ref.current) return;
+      if (e.key !== "Escape" || e.defaultPrevented || e.repeat || !isTopModal(ref.current)) return;
       e.preventDefault();
       onCloseRef.current();
     };
@@ -96,10 +96,15 @@ export function UsersDialog({ workspace, onClose }: Props) {
 
   const accounts = list?.accounts;
   const matching = useMemo(() => filterAccounts(accounts ?? [], text, showSystem), [accounts, text, showSystem]);
-  const rows = useMemo(() => matching.slice(0, MAX_SHOWN_ACCOUNTS), [matching]);
-  const labels = useMemo(() => rows.map((a) => accountLabel(a.account)), [rows]);
-  const selectedRow = rows.findIndex((a) => sameAccount(a.account, selected));
-  const tabStop = selectedRow >= 0 ? selectedRow : 0;
+  // The rows drawn: a window of `MAX_SHOWN_ACCOUNTS` over the filtered accounts. It starts at
+  // the top of each new filtered list and moves when the keys or type-ahead go past it.
+  const [drawn, setDrawn] = useState<{ start: number; of: AccountSummary[] }>({ start: 0, of: matching });
+  const start = drawn.of === matching ? drawn.start : 0;
+  const rows = useMemo(() => matching.slice(start, start + MAX_SHOWN_ACCOUNTS), [matching, start]);
+  const selectedInRows = rows.findIndex((a) => sameAccount(a.account, selected));
+  /** Indices are positions in `matching` (a row's `data-index`), whatever the window. */
+  const selectedIndex = selectedInRows < 0 ? -1 : start + selectedInRows;
+  const tabStop = selectedIndex >= 0 ? selectedIndex : start;
   const summary: AccountSummary | null =
     (selected && accounts?.find((a) => sameAccount(a.account, selected))) || null;
 
@@ -108,41 +113,81 @@ export function UsersDialog({ workspace, onClose }: Props) {
   const selectedHost = selected?.host;
   useEffect(() => setCopied(null), [selectedName, selectedHost]);
 
-  const options = () => [...(listRef.current?.querySelectorAll<HTMLElement>('[role="option"]') ?? [])];
+  const optionAt = (index: number) => listRef.current?.querySelector<HTMLElement>(`[data-index="${index}"]`) ?? null;
+  /** The row that takes the focus once the window that holds it is drawn. */
+  const focusNext = useRef<number | null>(null);
+  useEffect(() => {
+    const index = focusNext.current;
+    if (index === null) return;
+    focusNext.current = null;
+    optionAt(index)?.focus();
+  });
 
-  /** The row that has the focus becomes the selection (the selection follows the keys). */
-  const selectFocused = () => {
-    const index = Number((document.activeElement as HTMLElement | null)?.dataset.index);
-    const row = Number.isInteger(index) ? rows[index] : undefined;
-    if (row) select(row.account);
+  /** The focus and the selection go to the account at `index` of the filtered list, drawn first if it is not. */
+  const moveTo = (index: number) => {
+    const account = matching[index];
+    if (!account) return;
+    select(account.account);
+    const option = optionAt(index);
+    if (option) {
+      option.focus();
+      return;
+    }
+    const last = Math.max(0, matching.length - MAX_SHOWN_ACCOUNTS);
+    focusNext.current = index;
+    setDrawn({ start: Math.min(last, Math.max(0, index - Math.floor(MAX_SHOWN_ACCOUNTS / 2))), of: matching });
+  };
+
+  /** The position of the row that has the focus, or -1. */
+  const focusedIndex = () => {
+    const el = document.activeElement as HTMLElement | null;
+    const index = el && listRef.current?.contains(el) ? Number(el.dataset.index) : Number.NaN;
+    return Number.isInteger(index) ? index : -1;
   };
 
   const onListKey = (e: KeyboardEvent<HTMLDivElement>) => {
-    const items = options();
-    if (moveMenuFocus(e, items)) {
+    if (e.ctrlKey || e.altKey || e.metaKey || matching.length === 0) return;
+    const current = focusedIndex();
+    const count = matching.length;
+    // The keys and the wrapping of the app's menus and lists (`moveMenuFocus`), by position:
+    // the list may be longer than the rows drawn.
+    const to =
+      e.key === "ArrowDown"
+        ? (current + 1) % count
+        : e.key === "ArrowUp"
+          ? current < 0
+            ? count - 1
+            : (current - 1 + count) % count
+          : e.key === "Home"
+            ? 0
+            : e.key === "End"
+              ? count - 1
+              : null;
+    if (to !== null) {
       e.preventDefault();
       typed.current.text = "";
-      selectFocused();
+      moveTo(to);
       return;
     }
-    if (e.ctrlKey || e.altKey || e.metaKey) return;
     const now = Date.now();
     const before = now - typed.current.at <= TYPE_AHEAD_MS ? typed.current.text : "";
     // Enter or Space on a row that is not the selection (the list was entered with Tab while
     // the selected account is filtered out) selects it. A space inside a typed text is text.
     if (e.key === "Enter" || (e.key === " " && before === "")) {
       e.preventDefault();
-      selectFocused();
+      if (current >= 0) moveTo(current);
       return;
     }
-    // Type-ahead: one printable character.
+    // Type-ahead: one printable character, looked for in every filtered account.
     if ([...e.key].length !== 1) return;
     e.preventDefault();
     typed.current = { text: before + e.key, at: now };
-    const to = typeAheadIndex(labels, items.indexOf(document.activeElement as HTMLElement), typed.current.text);
-    if (to < 0 || !items[to]) return;
-    items[to].focus();
-    selectFocused();
+    const found = typeAheadIndex(
+      matching.map((a) => typeAheadText(a.account)),
+      current,
+      typed.current.text,
+    );
+    if (found >= 0) moveTo(found);
   };
 
   /** Copies one part of the selected identity, exactly as the backend gave it: a string, nothing else. */
@@ -161,11 +206,18 @@ export function UsersDialog({ workspace, onClose }: Props) {
   const status = loading ? S.loading : list ? S.count(matching.length, total) : "";
   const emptyText = !list || matching.length > 0 ? null : total === 0 ? S.noAccounts : text.trim() === "" ? S.emptyHidden(total) : S.empty;
 
-  const row = (a: AccountSummary, index: number) => {
-    const isSelected = index === selectedRow;
+  const row = (a: AccountSummary, at: number) => {
+    const index = start + at;
+    const isSelected = index === selectedIndex;
     const host = shownHost(a.account);
     const kind = kindLabel(a.kind);
-    const said = [labels[index], kind, a.locked ? S.locked : "", a.system ? S.system : ""].filter(Boolean);
+    const said = [
+      shownName(a.account),
+      host === null ? "" : S.hostPart(host),
+      kind,
+      a.locked ? S.locked : "",
+      a.system ? S.system : "",
+    ].filter(Boolean);
     return (
       <div
         key={index}
@@ -179,9 +231,16 @@ export function UsersDialog({ workspace, onClose }: Props) {
           isSelected ? "bg-sel" : "hover:bg-row-b"
         }`}
       >
-        <span className="min-w-0 flex-1 truncate" {...tipIfCut(labels[index])}>
+        <span className="min-w-0 flex-1 truncate" {...tipIfCut(accountSaid(a.account))}>
           <span className={a.account.name === "" ? "italic" : undefined}>{shownName(a.account)}</span>
-          {host !== null && <span className="ml-1">{S.atHost(host)}</span>}
+          {host !== null && (
+            <>
+              {/* The two parts of the identity are two elements with a rule between them: where
+                  the name ends is drawn, not left to an "@" that either part may contain. */}{" "}
+              <span data-host-rule="" className="mx-1 inline-block h-3.5 border-l border-current align-middle" />{" "}
+              <span>{S.atHost(host)}</span>
+            </>
+          )}
         </span>
         {a.locked && <span className={badge}>{S.locked}</span>}
         {a.system && <span className={badge}>{S.system}</span>}
@@ -321,7 +380,9 @@ export function UsersDialog({ workspace, onClose }: Props) {
                 {status}
               </p>
               {list?.cut && <p className={note}>{S.listCut(MAX_ACCOUNTS)}</p>}
-              {matching.length > rows.length && <p className={note}>{S.capped(rows.length, matching.length)}</p>}
+              {matching.length > rows.length && (
+                <p className={note}>{S.capped(start + 1, start + rows.length, matching.length)}</p>
+              )}
             </div>
           </section>
 
