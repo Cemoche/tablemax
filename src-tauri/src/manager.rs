@@ -537,16 +537,11 @@ fn check_config(cfg: &ConnectionConfig, flags: flags::AppFlags) -> AppResult<()>
 }
 
 /// [`check_config`] before anything is read or contacted to connect with `cfg` (the
-/// keyring, an SSH server, the database). Provisional: a SQL Server connection is
-/// refused here too while its driver is not built (`sqlserver::not_built`), so a tunnel
-/// never opens for it; the task that builds the driver removes that. The same for a
-/// ClickHouse connection while its driver has no session (`clickhouse::not_complete`,
-/// removed by Task 7 of the ClickHouse plan).
+/// keyring, an SSH server, the database). Provisional: a ClickHouse connection is refused
+/// here too while its driver has no session (`clickhouse::not_complete`, removed by Task 7
+/// of the ClickHouse plan), so a tunnel never opens for it.
 fn check_connectable(cfg: &ConnectionConfig, flags: flags::AppFlags) -> AppResult<()> {
     check_config(cfg, flags)?;
-    if cfg.kind == DriverKind::SqlServer {
-        return Err(driver::sqlserver::not_built());
-    }
     if cfg.kind == DriverKind::ClickHouse {
         return Err(driver::clickhouse::not_complete());
     }
@@ -7845,18 +7840,17 @@ mod tests {
         experimental(saved.unwrap_err());
     }
 
-    /// With the flag on and no driver yet: a SQL Server connection is saved and listed,
-    /// but testing or opening it answers "not built yet" before the keyring is read and
-    /// before an SSH server is contacted (that would be a Connection error here).
+    /// With the flag on, a SQL Server connection is saved and listed, and testing or
+    /// opening it reaches the driver: nothing listens on port 1 of 127.0.0.1, a
+    /// Connection error (no longer the provisional "not built yet").
     #[tokio::test]
-    async fn sqlserver_with_the_flag_is_saved_but_does_not_connect_yet() {
-        let (_dir, secrets, mgr) = flagged(flags_with(|f| f.sqlserver = true));
-        let not_built = |err: AppError| {
-            assert_eq!(err.kind, ErrorKind::Invalid, "{}", err.message);
-            assert_eq!(err.message, "the SQL Server driver is not built yet");
-        };
+    async fn sqlserver_with_the_flag_is_saved_and_reaches_the_driver() {
+        let (_dir, _secrets, mgr) = flagged(flags_with(|f| f.sqlserver = true));
+        let mut local = sqlserver_cfg();
+        local.host = "127.0.0.1".into();
+        local.port = 1;
         let saved = mgr
-            .save_connection(sqlserver_cfg(), Some("pw".into()), None)
+            .save_connection(local.clone(), Some("pw".into()), None)
             .await
             .unwrap();
         let listed = mgr.list_connections().await.unwrap();
@@ -7871,38 +7865,17 @@ mod tests {
         assert!(err.message.contains("named instances"), "{}", err.message);
         assert_eq!(mgr.list_connections().await.unwrap().len(), 1);
 
+        let dialed = |err: AppError| {
+            assert_eq!(err.kind, ErrorKind::Connection, "{}", err.message);
+        };
         let tested = mgr
-            .test_connection(&sqlserver_cfg(), Some("pw".into()), None, None)
+            .test_connection(&local, Some("pw".into()), None, None)
             .await;
-        not_built(tested.unwrap_err());
-        let mut over_ssh = sqlserver_cfg();
-        over_ssh.ssh = Some(unreachable_ssh());
-        let tested = mgr
-            .test_connection(&over_ssh, Some("pw".into()), Some("ssh-pw".into()), None)
-            .await;
-        not_built(tested.unwrap_err());
+        dialed(tested.unwrap_err());
         let opened = mgr
             .open_workspace(&saved.id, Some("pw".into()), None, None)
             .await;
-        not_built(opened.unwrap_err());
-
-        let reads = secrets.gets.load(Ordering::SeqCst);
-        for (id, ssh) in [("direct", false), ("tunnelled", true)] {
-            let stored = stored_sqlserver(&mgr, &secrets, id, ssh);
-            let opened = mgr
-                .open_workspace(id, None, Some("ssh-pw".into()), None)
-                .await;
-            not_built(opened.unwrap_err());
-            let tested = mgr
-                .test_connection(&stored, None, Some("ssh-pw".into()), None)
-                .await;
-            not_built(tested.unwrap_err());
-        }
-        assert_eq!(
-            secrets.gets.load(Ordering::SeqCst),
-            reads,
-            "keyring never read"
-        );
+        dialed(opened.unwrap_err());
     }
 
     fn clickhouse_cfg(mode: SslMode) -> ConnectionConfig {

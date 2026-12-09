@@ -137,6 +137,14 @@ pub fn mssql_reader_url() -> Option<String> {
     urls_or_skip(var, std::env::var(var).ok().as_deref(), mssql_required()).map(|mut u| u.remove(0))
 }
 
+/// SQL Server params from `sqlserver://user:pass@host:port/db` (a `TABLEMAX_TEST_MSSQL_*`
+/// URL) with the TLS settings `ssl`.
+pub fn mssql_params(url: &str, ssl: SslConfig) -> ConnectParams {
+    let mut p = params_from_url(url, DriverKind::SqlServer);
+    p.ssl = ssl;
+    p
+}
+
 /// ClickHouse servers over HTTP (`http://user:pass@host:port/db`), user `tablemax` (every
 /// right).
 pub fn clickhouse_urls() -> Vec<String> {

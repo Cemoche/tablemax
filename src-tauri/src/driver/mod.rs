@@ -842,11 +842,10 @@ mod tests {
         }
     }
 
-    /// Until the driver exists (Task 8), connecting is refused with an explanation: no
-    /// panic, and nothing is dialed (nothing listens on port 1: trying would be a
-    /// Connection error).
+    /// SQL Server connects only with its experimental flag; with it, the driver dials
+    /// (nothing listens on port 1: a Connection error, never a panic, never the password).
     #[tokio::test]
-    async fn sqlserver_connect_is_explained_until_built() {
+    async fn sqlserver_connect_needs_the_flag_then_dials() {
         let params = ConnectParams {
             kind: DriverKind::SqlServer,
             host: "127.0.0.1".into(),
@@ -860,13 +859,6 @@ mod tests {
             mongo: None,
             traffic: None,
         };
-        let err = sqlserver::connect_sqlserver(&params)
-            .await
-            .err()
-            .expect("no SQL Server driver yet");
-        assert_eq!(err.kind, ErrorKind::Invalid);
-        assert_eq!(err.message, "the SQL Server driver is not built yet");
-        // Through `connect_with`: the experimental flag first.
         let off = crate::flags::AppFlags::default();
         let err = connect_with(&params, off)
             .await
@@ -879,17 +871,7 @@ mod tests {
             err.message
         );
         assert!(!err.message.contains("s3cret-value"));
-        // Flag on: the same refusal as the entry point. The other flags do not open it.
-        let on = crate::flags::AppFlags {
-            sqlserver: true,
-            ..off
-        };
-        let err = connect_with(&params, on)
-            .await
-            .err()
-            .expect("no SQL Server driver yet");
-        assert_eq!(err.kind, ErrorKind::Invalid);
-        assert_eq!(err.message, "the SQL Server driver is not built yet");
+        // The other flags do not open it.
         let others = crate::flags::AppFlags {
             mongodb: true,
             redis: true,
@@ -904,6 +886,17 @@ mod tests {
             "{}",
             err.message
         );
+        // Flag on: the driver dials.
+        let on = crate::flags::AppFlags {
+            sqlserver: true,
+            ..off
+        };
+        let err = connect_with(&params, on)
+            .await
+            .err()
+            .expect("nothing listens on port 1");
+        assert_eq!(err.kind, ErrorKind::Connection, "{}", err.message);
+        assert!(!err.message.contains("s3cret-value"));
     }
 
     #[test]
