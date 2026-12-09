@@ -513,6 +513,7 @@ test("Metrics Board opens the workspace's board tab, once", () => {
   const board = current().tabs.filter((t) => t.kind === "board");
   expect(board).toHaveLength(1);
   expect(current().activeTabId).toBe(board[0].id);
+});
 
 // ---- Users and Privileges (user management plan, Task 5) ----
 
