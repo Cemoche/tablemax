@@ -550,6 +550,9 @@ export const windowToggleMaximize = () => invoke<boolean>("window_toggle_maximiz
 
 export const windowIsMaximized = () => invoke<boolean>("window_is_maximized");
 
+/** Whether the window is in full screen (macOS hides the traffic lights there). */
+export const windowIsFullscreen = () => invoke<boolean>("window_is_fullscreen");
+
 /** Starts moving the window with the pressed mouse button (toolbar drag area). */
 export const windowStartDrag = () => invoke<void>("window_start_drag");
 
