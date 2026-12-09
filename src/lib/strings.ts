@@ -1,3 +1,5 @@
+import macosMenu from "./macos-menu.json";
+
 /** A capped result set's note, after its row count (" (truncated to first 10,000)"). */
 const truncatedNote = (rows: number, truncated: boolean) =>
   truncated ? ` (truncated to first ${rows.toLocaleString("en-US")})` : "";
@@ -190,6 +192,7 @@ export const strings = {
     mariaDb: "MariaDB",
     sqlite: "SQLite",
     sqlServer: "SQL Server",
+    clickHouse: "ClickHouse",
     mongoDb: "MongoDB",
     redis: "Redis",
   },
@@ -498,6 +501,8 @@ export const strings = {
     formatFailed: "Could not format: the SQL could not be parsed",
     // Plan 4 review fixes.
     formatDelimiter: "Formatting is not available for scripts with DELIMITER lines",
+    formatClickHouse:
+      "Formatting is not available for INSERT statements with inline data or for nested block comments",
   },
   sidebar: {
     label: "Sidebar",
@@ -1553,6 +1558,11 @@ export const strings = {
     openAnything: "Open anything",
     rowDetails: "Row details",
   },
+  /**
+   * Labels of the macOS application menu, built by Rust (src-tauri/src/menu.rs), which
+   * reads the same file.
+   */
+  menu: macosMenu.labels,
   /** Buttons of the frameless window (features/chrome/WindowControls). */
   window: {
     controls: "Window",
@@ -1636,7 +1646,38 @@ export const strings = {
       ellipsis: "…",
     },
     // Task 9
-    canvas: {},
+    canvas: {
+      /** The tab's toolbar and its group of view controls. */
+      toolbar: "Diagram",
+      viewGroup: "View",
+      zoomOut: "Zoom Out",
+      zoomIn: "Zoom In",
+      /** The zoom level, the text of the button that resets it. */
+      zoomPercent: (zoom: number) => `${Math.round(zoom * 100)}%`,
+      /** That button's name: its text, then what it does. */
+      zoomReset: (percent: string) => `Zoom ${percent}, reset to 100%`,
+      zoomResetHint: "Actual Size (100%)",
+      /** Said politely once a change of zoom settles. */
+      zoomAnnounce: (percent: string) => `Zoom ${percent}`,
+      fit: "Fit",
+      fitHint: "Show the whole diagram",
+      keysOnly: "Keys Only",
+      keysOnlyHint: "Show only primary and foreign key columns",
+      refresh: "Refresh",
+      refreshHint: "Read the schema again",
+      openData: "Open Data",
+      openDataHint: "Open the selected table's data (or double-click it)",
+      /** After "Open Data" in its name, for a screen reader: the table it opens. */
+      openDataOf: (table: string) => `: ${table}`,
+      /** The canvas area (it takes the focus): Enter opens the selected table. */
+      area: "Diagram canvas",
+      /** The tables are being placed (in a worker). */
+      layingOut: "Laying out…",
+      layoutCancelled: "Layout cancelled",
+      layoutFailed: "The diagram could not be laid out.",
+      /** A schema read without a single table. */
+      empty: "This schema has no tables.",
+    },
     // Task 10
     layout: {},
     // Task 11
@@ -2169,6 +2210,110 @@ export const strings = {
       maxStatementTime: "Max statement time",
     },
     readOnly: "Read-only: editing users and privileges comes later.",
+    // ---- Tabs of the account (General, Privileges, Roles) ----
+    tabs: { general: "General", privileges: "Privileges", roles: "Roles" },
+    tabsLabel: "Account information",
+    /** `AccountDetail` answered `notFound`: gone, or hidden from this connection's account. */
+    detailNotFound: "This account could not be read: it no longer exists, or this connection's account may not see it.",
+    /** `ownAccountOnly` in an account's detail, said in the tab it empties. */
+    attributesHidden: "The attributes cannot be read: this connection's account may not read the account catalog.",
+    noAttributesRead: "No attribute could be read.",
+    privilegesMayBeMissing:
+      "This list may be incomplete: this connection's account may not read the account catalog, so privileges it cannot see are not listed.",
+    /** `AccountDetail.database` (PostgreSQL): what the rows of the current database cover. */
+    databaseHeader: (database: string) =>
+      `Objects of database ${database}. Database privileges cover every database of the server.`,
+    scope: {
+      global: "Global",
+      database: "Database",
+      schema: "Schema",
+      table: "Table",
+      column: "Column",
+      routine: "Routine",
+      sequence: "Sequence",
+    },
+    /** A row whose scope is not a text. */
+    unknownScope: "Unknown scope",
+    scopeFilter: "Scope",
+    allScopes: (count: number) => `All scopes (${count.toLocaleString("en-US")})`,
+    scopeOption: (scope: string, count: number) => `${scope} (${count.toLocaleString("en-US")})`,
+    /** The head of a scope's group of rows. */
+    scopeSection: (scope: string, count: number) =>
+      `${scope}: ${count.toLocaleString("en-US")} ${count === 1 ? "privilege" : "privileges"}`,
+    privilegeFilter: "Filter privileges",
+    privilegesLabel: "Privileges of the account",
+    column: {
+      scope: "Scope",
+      object: "Object",
+      column: "Column",
+      privilege: "Privilege",
+      grantable: "Grantable",
+      via: "Via",
+    },
+    /** `PrivilegeRow.via`: why the account has it. Said in words, never by a colour. */
+    via: { owner: "Owner", public: "PUBLIC" },
+    directGrant: "Direct grant",
+    privilegeCount: (shown: number, total: number) =>
+      shown === total
+        ? `${total.toLocaleString("en-US")} ${total === 1 ? "privilege" : "privileges"}`
+        : `${shown.toLocaleString("en-US")} of ${total.toLocaleString("en-US")} privileges`,
+    noPrivileges: "No privilege is listed for this account.",
+    /** No direct row, and the account is a member of roles: what they grant is elsewhere. */
+    noDirectPrivileges:
+      "No privilege is granted to this account itself. It may hold privileges through the roles it is a member of: see the Roles tab.",
+    /** No direct row, and `rolesHidden`: its roles are unknown, so never "none". */
+    noDirectPrivilegesRolesUnknown:
+      "No privilege is granted to this account itself. Its role memberships could not be read, so it may hold privileges through roles.",
+    /** No row, and a superuser (PostgreSQL): the bypass note above says what it can do. */
+    noDirectPrivilegesSuperuser: "No privilege is granted to this account itself: as a superuser it needs none.",
+    /** Attributes under which the list does not say what the account can do (PostgreSQL), one note each. */
+    bypass: {
+      superuser:
+        "This account is a superuser: privilege checks do not apply to it. It can read, change and drop anything on this server, whatever this list shows.",
+      bypassRls: "This account bypasses row-level security: row security policies never limit what it reads or changes.",
+      replication:
+        "This account can connect for replication: a physical replication connection copies the data of every database, whatever this list shows.",
+    },
+    /** What the server's reader does not read (checked against driver/accounts/postgres.rs and mysql.rs), by server family. */
+    notIncluded: {
+      postgres:
+        "Not included here: privileges held through roles (see the Roles tab); what PUBLIC is granted on tables, views, sequences, columns and routines; default privileges; and privileges on tablespaces, types, languages, foreign-data wrappers and servers, large objects and configuration parameters.",
+      mysql:
+        "Not included here: privileges held through roles (see the Roles tab), mandatory roles included; PROXY privileges; partial revokes.",
+      mariadb:
+        "Not included here: privileges held through roles (see the Roles tab); PROXY privileges; what is granted to the PUBLIC role, which every account holds.",
+      unknown: "Not included here: privileges held through roles (see the Roles tab).",
+    },
+    /** Privilege rows or memberships the server sent in a form this version cannot read. */
+    rowsUnreadable: (count: number) =>
+      `${count.toLocaleString("en-US")} ${count === 1 ? "row" : "rows"} of the server's answer could not be read and ${count === 1 ? "is" : "are"} not shown.`,
+    /** A `via`, `grantable` or admin option the server sent in a form this version cannot read. */
+    unknownValue: "Unknown",
+    /** No row, and a limitation says that some could not be read: never "no privileges". */
+    noPrivilegesRead: "No privilege could be read for this account.",
+    noPrivilegesMatch: "No privilege matches the filter.",
+    /** The rows drawn of a longer list (1-based, inclusive). */
+    rowsShown: (from: number, to: number, total: number) =>
+      `Showing ${from.toLocaleString("en-US")} to ${to.toLocaleString("en-US")} of ${total.toLocaleString("en-US")}. Filter, or use Previous and Next, to reach the others.`,
+    previousRows: "Previous",
+    nextRows: "Next",
+    memberOf: "Member of",
+    members: "Members",
+    roleColumn: "Role",
+    memberColumn: "Account",
+    typeColumn: "Type",
+    adminColumn: "Admin option",
+    /** A role or member the account list does not hold (hidden from this connection, or not listed): not selectable. */
+    notListed: "Not in the account list",
+    noMemberOf: "This account is not a member of any role.",
+    noMembers: "No account is a member of this one.",
+    /** Empty, and `rolesHidden`: never "none". */
+    rolesNotRead: "None could be read.",
+    /** `memberOfCut` / `membersCut`: the dialog keeps this many. */
+    grantsCut: (kept: number) => `The server sent more: only the first ${kept.toLocaleString("en-US")} are kept.`,
+    /** Spec U4: inherited privileges are not expanded (étape 4), and PostgreSQL 16's per-membership options are not read. */
+    inheritedNote:
+      "Privileges held through these roles are not listed in the Privileges tab, and whether a membership passes them on is not shown here.",
   },
   /** Progress and the transfer center (features/transfer, stores/transfers). Names and paths are data: never put them in a string here. */
   transfer: {

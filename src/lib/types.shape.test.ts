@@ -81,6 +81,7 @@ import type {
   StructurePreview,
   TableAction,
 } from "./types";
+import type { WindowReady } from "./types";
 
 // Literal fixtures copied from the Rust serde tests (value.rs, manager.rs).
 test("CellValue fixtures", () => {
@@ -399,6 +400,20 @@ test("Safe mode", () => {
   expect(e.kind).toBe(kind);
 });
 
+// error.rs open_in_other_window_kind_serde, commands.rs window_wire_shapes.
+test("openInOtherWindow and WindowReady", () => {
+  const kind: ErrorKind = "openInOtherWindow";
+  const e = JSON.parse('{"kind":"openInOtherWindow","message":"This connection is open in another window."}');
+  expect(e.kind).toBe(kind);
+  expect(Object.keys(e)).toEqual(["kind", "message"]);
+  const ready: WindowReady = JSON.parse('{"label":"window-1","openConnection":null}');
+  const keys: (keyof WindowReady)[] = ["label", "openConnection"];
+  expect(Object.keys(ready)).toEqual(keys);
+  expect(ready.openConnection).toBeNull();
+  const asked: WindowReady = { label: "main", openConnection: "c1" };
+  expect(asked.openConnection).toBe("c1");
+});
+
 // history.rs HistoryEntry / saved_queries.rs SavedQuery (tests/persistence.rs checks the
 // camelCase keys on the Rust side).
 test("HistoryEntry and SavedQuery", () => {
@@ -479,10 +494,11 @@ test("sql_server_shapes", () => {
     mariaDb: true,
     sqlite: true,
     sqlServer: true,
+    clickHouse: true,
     mongoDb: true,
     redis: true,
   };
-  const dialects: Record<Dialect, true> = { postgres: true, mySql: true, sqlite: true, sqlServer: true };
+  const dialects: Record<Dialect, true> = { postgres: true, mySql: true, sqlite: true, sqlServer: true, clickHouse: true };
   expect(Object.keys(kinds)).toContain("sqlServer");
   expect(Object.keys(dialects)).toContain("sqlServer");
   const flags: AppFlags = JSON.parse('{"mongodb":false,"sqlserver":true}');

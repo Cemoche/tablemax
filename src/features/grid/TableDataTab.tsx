@@ -55,6 +55,7 @@ const NO_EQUALS: Record<Dialect, readonly string[]> = {
   mySql: [],
   sqlite: [],
   sqlServer: ["text", "ntext", "image", "xml"],
+  clickHouse: [],
 };
 
 /** Only while the workspace is gone (a table tab always lives in one): the strictest look. */
