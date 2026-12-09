@@ -2,7 +2,6 @@
 // backend WorkspaceInfo stays editable end to end, across reconnect, switch_database and a
 // reconnect after a lost connection.
 import { act, render, screen, waitFor, within } from "@testing-library/react";
-import userEvent from "@testing-library/user-event";
 import { beforeEach, expect, test, vi } from "vitest";
 import * as ipc from "../../lib/ipc";
 import { strings } from "../../lib/strings";
