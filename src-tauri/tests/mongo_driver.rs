@@ -1367,9 +1367,181 @@ async fn errors_never_carry_credentials() {
         }
         assert!(!shown.contains("mongodb://"), "{shown}");
         assert!(!shown.contains("mongodb+srv://"), "{shown}");
+        // A refusal does not echo the command either (filter, session id).
+        assert!(
+            !shown.contains("lsid") && !shown.contains("execute command"),
+            "{shown}"
+        );
     }
     root.database("admin")
         .run_command(doc! {"dropUser": user.as_str()})
+        .await
+        .unwrap();
+    root.shutdown().immediate(true).await;
+}
+
+/// A time series has no count read from metadata: the server's "estimate" unpacks every
+/// bucket. Its counts (the sidebar's, a tab's without a filter) are counted up to the
+/// threshold and end at their time limit, like a view's.
+#[tokio::test]
+async fn time_series_counts_are_bounded() {
+    use mongodb::bson::DateTime;
+    use mongodb::options::TimeseriesOptions;
+    const SERIES: i32 = 5_000;
+    const TOTAL: i32 = 120_000;
+    let scratch = Scratch::new("series").await;
+    scratch
+        .client
+        .database(DB)
+        .create_collection(&scratch.name)
+        .timeseries(
+            TimeseriesOptions::builder()
+                .time_field("ts".to_string())
+                .meta_field(Some("m".to_string()))
+                .build(),
+        )
+        .await
+        .unwrap();
+    // 24 measurements in each of 5,000 series: 5,000 buckets to unpack.
+    for chunk in (0..TOTAL).collect::<Vec<_>>().chunks(20_000) {
+        let docs: Vec<Document> = chunk
+            .iter()
+            .map(|i| {
+                let at = 1_704_067_200_000 + i64::from(*i / SERIES) * 1000;
+                doc! {"ts": DateTime::from_millis(at), "m": *i % SERIES, "v": *i}
+            })
+            .collect();
+        scratch.coll().insert_many(docs).await.unwrap();
+    }
+    let s = reader().await;
+    let o = scratch.obj();
+    let total = TOTAL as u64;
+    // Counted, never the unbounded "estimate": exact under the threshold, "at least" beyond.
+    assert_eq!(
+        s.count(&o, &q(""), 1_000_000).await.unwrap(),
+        RowCount::Exact(total)
+    );
+    assert_eq!(
+        s.count(&o, &q(""), 100).await.unwrap(),
+        RowCount::Estimate(100)
+    );
+    assert_eq!(
+        s.count_rows(&o, 1_000_000).await.unwrap(),
+        RowCount::Exact(total)
+    );
+    assert_eq!(
+        s.count_rows(&o, 100).await.unwrap(),
+        RowCount::Estimate(100)
+    );
+    // The count without a filter carries the query's time limit.
+    let hurried = DocumentQuery {
+        max_time_ms: Some(1),
+        ..Default::default()
+    };
+    let e = s.count(&o, &hurried, 10_000_000).await.unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Query, "{}", e.message);
+    assert!(e.message.contains("maxTimeMS: 1 ms"), "{}", e.message);
+    // Pages keep the natural order (no `_id` index to sort by), and the fields are sampled.
+    let p = page(&s, &o, &q(""), 0, 5).await;
+    assert_eq!(p.rows.len(), 5);
+    let fields = s.sample_fields(&o).await.unwrap();
+    for field in ["_id", "ts", "m", "v"] {
+        assert!(fields.contains(&field.to_string()), "{fields:?}");
+    }
+    assert_eq!(
+        s.count(&o, &q("{m: 7}"), 1000).await.unwrap(),
+        RowCount::Exact(24)
+    );
+    s.close().await.unwrap();
+    scratch.remove().await;
+}
+
+/// A user whose only right is `find` on one collection (no `listCollections`): its pages
+/// and its counts work, and what it may not read is refused in one short sentence.
+#[tokio::test]
+async fn a_user_who_may_only_find_reads_and_counts() {
+    let root = mongodb::Client::with_uri_str(&mongo_urls()[0])
+        .await
+        .unwrap();
+    let admin = root.database("admin");
+    let role = format!("r_{}", random_hex());
+    let user = format!("u_{}", random_hex());
+    let password = format!("Pw-{}-9x", random_hex());
+    admin
+        .run_command(doc! {
+            "createRole": role.as_str(),
+            "privileges": [
+                {"resource": {"db": DB, "collection": "orders"}, "actions": ["find"]},
+            ],
+            "roles": [],
+        })
+        .await
+        .unwrap();
+    admin
+        .run_command(doc! {
+            "createUser": user.as_str(),
+            "pwd": password.as_str(),
+            "roles": [{"role": role.as_str(), "db": "admin"}],
+        })
+        .await
+        .unwrap();
+    let mut p = mongo_params(&mongo_reader_url());
+    p.user = user.clone();
+    p.password = Some(password);
+    let s = connect(&p).await.unwrap();
+    let orders = seed("orders");
+
+    assert_eq!(
+        int_ids(&page(&s, &orders, &q(""), 0, 10).await),
+        [1, 2, 3, 4]
+    );
+    assert_eq!(
+        s.count(&orders, &q(""), 1000).await.unwrap(),
+        RowCount::Estimate(4)
+    );
+    assert_eq!(
+        s.count_rows(&orders, 1000).await.unwrap(),
+        RowCount::Estimate(4)
+    );
+    assert_eq!(
+        s.count(&orders, &q("{status: 'paid'}"), 1000)
+            .await
+            .unwrap(),
+        RowCount::Exact(2)
+    );
+    assert_eq!(
+        s.sample_fields(&orders).await.unwrap(),
+        ["_id", "customer", "status", "total"]
+    );
+    assert!(
+        s.get_document(&orders, r#"{"$numberInt": "1"}"#, DocFormat::Shell)
+            .await
+            .is_ok()
+    );
+    // Another collection: refused, without the command the server echoes.
+    let customers = seed("customers");
+    for e in [
+        s.find_page(&customers, &q("{name: 'Ada'}"), 0, 10, &[])
+            .await
+            .unwrap_err(),
+        s.count(&customers, &q("{name: 'Ada'}"), 10)
+            .await
+            .unwrap_err(),
+        s.count(&customers, &q(""), 10).await.unwrap_err(),
+    ] {
+        assert_eq!(e.kind, ErrorKind::Query, "{}", e.message);
+        assert_eq!(
+            e.message,
+            format!("not authorized on {DB} to run this command (Unauthorized)")
+        );
+    }
+    s.close().await.unwrap();
+    admin
+        .run_command(doc! {"dropUser": user.as_str()})
+        .await
+        .unwrap();
+    admin
+        .run_command(doc! {"dropRole": role.as_str()})
         .await
         .unwrap();
     root.shutdown().immediate(true).await;
