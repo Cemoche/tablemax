@@ -1435,9 +1435,8 @@ mod tests {
         async fn execute(&self, sql: &str) -> AppResult<StatementOutcome> {
             self.logged(sql.into());
             Ok(StatementOutcome {
-                result: None,
                 rows_affected: Some(0),
-                elapsed_ms: 0,
+                ..Default::default()
             })
         }
         async fn list_routines(&self, _: Option<&str>) -> AppResult<Vec<DbRoutine>> {
