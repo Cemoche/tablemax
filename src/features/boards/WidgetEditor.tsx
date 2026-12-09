@@ -4,6 +4,7 @@ import { type FormEvent, type KeyboardEvent, useEffect, useId, useLayoutEffect, 
 import { isConfirmationRequired, toAppError } from "../../lib/errors";
 import { useEffectiveShortcut } from "../../lib/keymap";
 import { ariaShortcut, formatShortcut } from "../../lib/platform";
+import { isModalOpenOver } from "../../lib/shortcuts";
 import { softDisabled } from "../../lib/softDisabled";
 import { strings } from "../../lib/strings";
 import { tip } from "../../lib/tooltip";
@@ -205,8 +206,6 @@ export function WidgetEditor({
   const [savedDraft, setSavedDraft] = useState<Widget | null>(null);
   const savedRef = useRef<Widget | null>(null);
   const [asking, setAsking] = useState(false);
-  const nestedRef = useRef(false);
-  nestedRef.current = asking || confirmSql !== null;
 
   const finished = useMemo(() => finishWidget(draft), [draft]);
   const problems = widgetProblems(finished, otherWidgets);
@@ -315,8 +314,9 @@ export function WidgetEditor({
     const onKey = (e: globalThis.KeyboardEvent) => {
       // Already taken: the editor closed its completion or dropped a selection, a tooltip closed.
       if (e.key !== "Escape" || e.defaultPrevented) return;
-      // The question or the confirmation over this dialog answers its own Escape.
-      if (nestedRef.current) return;
+      // A dialog over this one (its question, its confirmation, the window's close question)
+      // answers its own Escape: only the topmost dialog does.
+      if (!dialogRef.current || isModalOpenOver(dialogRef.current)) return;
       // Taken: nothing behind the dialog closes on the same press.
       e.preventDefault();
       if (!e.repeat) closeRef.current();
@@ -483,7 +483,7 @@ export function WidgetEditor({
                 </button>
               </div>
               <div
-                className={`min-h-0 flex-1 overflow-hidden rounded-md border border-pill-border has-[:focus-visible]:focus-ring-inset`}
+                className="min-h-0 flex-1 overflow-hidden rounded-md border border-pill-border has-[:focus-visible]:focus-ring-inset"
               >
                 {editable ? (
                   <SqlEditor
@@ -693,7 +693,7 @@ export function WidgetEditor({
               </p>
             )}
           </div>
-          <button type="button" className={button} {...softDisabled(saving, requestClose)}>
+          <button type="button" className={button} {...tip(saving ? S.saving : null)} {...softDisabled(saving, requestClose)}>
             {S.cancel}
           </button>
           <button

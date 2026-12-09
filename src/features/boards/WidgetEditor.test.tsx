@@ -580,6 +580,32 @@ test("escape_on_the_discard_question_keeps_editing", async () => {
   expect(titleField()).toHaveValue("Orders v2");
 });
 
+test("escape_is_the_topmost_dialogs: a question that arrives over the editor from elsewhere keeps it open", async () => {
+  const { onCancel, rerender } = open();
+  const editor = (
+    <WidgetEditor
+      workspace={workspace()}
+      initial={testWidget("w1", { title: "Orders", kind: "bar" })}
+      title="Edit Widget"
+      confirmEach={false}
+      run={() => Promise.resolve(outcome([]))}
+      onSave={() => {}}
+      onCancel={onCancel}
+    />
+  );
+  rerender(
+    <>
+      {editor}
+      <div role="dialog" aria-modal="true" aria-label="Close the window?" />
+    </>,
+  );
+  await userEvent.keyboard("{Escape}");
+  expect(onCancel).not.toHaveBeenCalled();
+  rerender(<>{editor}</>);
+  await userEvent.keyboard("{Escape}");
+  expect(onCancel).toHaveBeenCalledTimes(1);
+});
+
 // ---- Limits (board-limits.json) ----
 
 test("title_limit_is_said_with_its_number", async () => {
