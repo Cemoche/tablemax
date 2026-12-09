@@ -15,7 +15,7 @@ import { useSettings } from "../../stores/settings";
 import { useWindowClose } from "../../stores/windowClose";
 import { type Workspace, capabilitiesOf, useWorkspaces } from "../../stores/workspaces";
 import { focusActiveTab, inUnfocusedPane, restoreFocus } from "../workspace/focusActiveTab";
-import { tabKindLabel } from "../workspace/tabInfo";
+import { tabKindLabel, tabTitle } from "../workspace/tabInfo";
 import { type ActionCtx, visibleActions } from "./actions";
 import { rank } from "./fuzzy";
 
@@ -275,8 +275,9 @@ function PaletteBody({
     [tables, query, actionMode],
   );
   const tabs = useMemo(
-    () => rank(workspace?.tabs ?? [], query, (t) => t.title, MAX_PER_GROUP),
-    [workspace?.tabs, query],
+    // By the title as shown: a key tab's label, not megabytes of key name.
+    () => rank(workspace?.tabs ?? [], query, (t) => (workspace ? tabTitle(t, workspace) : t.title), MAX_PER_GROUP),
+    [workspace, query],
   );
   const conns = useMemo(
     () => rank(connections, query, (c) => c.name, MAX_PER_GROUP),
@@ -404,7 +405,7 @@ function PaletteBody({
                   onShowWorkspace();
                 })}
               >
-                <span>{t.title}</span>
+                <span>{workspace ? tabTitle(t, workspace) : t.title}</span>
                 <span className={hintClass}>{tabKindLabel(t)}</span>
               </Command.Item>
             ))}

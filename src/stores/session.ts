@@ -33,6 +33,7 @@ import {
   type SplitDirection,
   type Tab,
   type Workspace,
+  capabilitiesOf,
   normalizeSplit,
   paneOf,
   useWorkspaces,
@@ -167,8 +168,26 @@ function withSplit(w: Workspace, sw: SessionWorkspace): SessionWorkspace {
   };
 }
 
+/**
+ * A key tab (key-value workspace) whose key name is longer than this many UTF-16 units is
+ * not written to the session: a Redis key may be megabytes long, and the file is rewritten
+ * at every save. It is simply not reopened at the next start.
+ */
+export const SESSION_KEY_NAME_MAX = 4096;
+
+/** `w` without the key tabs too long to store (the panes and active tabs made consistent). */
+function storable(w: Workspace): Workspace {
+  const tooLong = (t: Tab) => t.kind === "table" && t.object.name.length > SESSION_KEY_NAME_MAX;
+  if (!capabilitiesOf(w).keyValue || !w.tabs.some(tooLong)) return w;
+  const tabs = w.tabs.filter((t) => !tooLong(t));
+  return normalizeSplit({ ...w, tabs, mru: w.mru.filter((id) => tabs.some((t) => t.id === id)) });
+}
+
 /** A split workspace as it would come back from the session (an empty pane ends it). */
-const saved = (w: Workspace) => (w.split ? normalizeSplit(w) : w);
+const saved = (w0: Workspace) => {
+  const w = storable(w0);
+  return w.split ? normalizeSplit(w) : w;
+};
 
 /** What the snapshot reads besides the workspaces store (absent: nothing of it). */
 export interface SnapshotSources {
