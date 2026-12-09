@@ -41,6 +41,7 @@ import { DriverTile } from "./DriverTile";
 import { MongoHostsRow, MongoSection, MongoSshNote, MongoUriRow, mongoSshBlocked, useMongoUri } from "./MongoSection";
 import {
   buttonClass,
+  fieldBaseClass,
   fieldClass,
   formClass,
   iconButtonBaseClass,
@@ -566,7 +567,7 @@ export function ConnectionForm({
             </label>
             <input
               id="cf-group"
-              className={`${fieldClass} w-40 shrink-0`}
+              className={`${fieldBaseClass} w-40 shrink-0`}
               list="cf-groups"
               value={cfg.group ?? ""}
               placeholder={strings.form.groupPlaceholder}
@@ -617,7 +618,7 @@ export function ConnectionForm({
             </label>
             <select
               id="cf-tag"
-              className={`${fieldClass} w-40 shrink-0`}
+              className={`${fieldBaseClass} w-40 shrink-0`}
               value={cfg.envTag}
               onChange={(e) => patch({ envTag: e.target.value as EnvTag })}
             >
@@ -674,7 +675,7 @@ export function ConnectionForm({
                 <input
                   id="cf-port"
                   type="number"
-                  className={`${fieldClass} w-24 shrink-0`}
+                  className={`${fieldBaseClass} w-24 shrink-0`}
                   disabled={isMongo && cfg.mongo?.srv === true}
                   aria-describedby={nativePort ? "cf-port-note" : undefined}
                   value={cfg.port}
@@ -735,7 +736,7 @@ export function ConnectionForm({
                 <select
                   id="cf-password-mode"
                   aria-label={strings.form.passwordMode}
-                  className={`${fieldClass} ${cfg.passwordMode === "keyring" ? "w-44 shrink-0" : ""}`}
+                  className={`${fieldBaseClass} ${cfg.passwordMode === "keyring" ? "w-44 shrink-0" : "w-full"}`}
                   value={cfg.passwordMode}
                   onChange={(e) => patch({ passwordMode: e.target.value as PasswordMode })}
                 >
