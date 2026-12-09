@@ -918,7 +918,7 @@ fn rfind(hay: &[u8], needle: &[u8]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::value::BYTES_PREVIEW;
+    use crate::value::{BYTES_PREVIEW, TEXT_PREVIEW_CHARS, bytes_value};
 
     type Outcome = Result<(Vec<ColumnMeta>, Vec<Vec<CellValue>>), (ErrorKind, String)>;
 
@@ -1078,7 +1078,7 @@ mod tests {
     /// cell.
     fn every_type_cases() -> Vec<(&'static str, Vec<u8>, CellValue)> {
         let big = |s: &str| CellValue::BigInt(s.into());
-        let binary16: Vec<u8> = vec![
+        let binary16: [u8; 16] = [
             0xff, 0x00, 0x01, b'\t', b'\n', b'\\', 0x80, 0x7f, 0, 0, 0xfe, 3, 4, 5, 6, 0,
         ];
         vec![
@@ -1337,14 +1337,7 @@ mod tests {
     fn string_cell(v: &[u8]) -> CellValue {
         match std::str::from_utf8(v) {
             Ok(s) => text(s),
-            Err(_) => CellValue::Bytes {
-                len: v.len() as u64,
-                hex_preview: v
-                    .iter()
-                    .take(BYTES_PREVIEW)
-                    .map(|b| format!("{b:02x}"))
-                    .collect(),
-            },
+            Err(_) => bytes_value(v),
         }
     }
 
@@ -1578,12 +1571,12 @@ mod tests {
         }
         d.push(b"\t7\n").unwrap();
         let rows = d.take_rows();
-        let CellValue::LongText { preview, len } = &rows[0][0] else {
+        let CellValue::LongText { preview: shown, len } = &rows[0][0] else {
             panic!("not long text: {:?}", rows[0][0]);
         };
         assert_eq!(*len, 32 * 1024 * 1024);
-        assert_eq!(preview.chars().count(), TEXT_PREVIEW_CHARS);
-        assert!(preview.chars().all(|c| c == 'é'));
+        assert_eq!(shown.chars().count(), TEXT_PREVIEW_CHARS);
+        assert!(shown.chars().all(|c| c == 'é'));
         assert_eq!(rows[0][1], CellValue::Int(7));
         assert!(d.finish(BodyEnd::Complete, None).unwrap().1.is_empty());
 
@@ -1632,9 +1625,9 @@ mod tests {
         assert!(
             matches!(&full[0][2], CellValue::Bytes { len: 200, hex_preview } if hex_preview.len() == 2 * BYTES_PREVIEW)
         );
-        let preview = rows_of(&body);
+        let cut = rows_of(&body);
         assert!(
-            matches!(&preview[0][0], CellValue::LongText { len, .. } if *len == long.len() as u64)
+            matches!(&cut[0][0], CellValue::LongText { len, .. } if *len == long.len() as u64)
         );
 
         // Above the cap of a whole value: refused, not buffered.
