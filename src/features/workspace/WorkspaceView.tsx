@@ -19,6 +19,7 @@ import {
 import { BoardTab } from "../boards/BoardTab";
 import { QueryTab } from "../editor/QueryTab";
 import { TableDataTab } from "../grid/TableDataTab";
+import { KeyTab } from "../keys/KeyTab";
 import { ProcessListDialog } from "../processes/ProcessListDialog";
 import { Sidebar, useSidebarShortcuts } from "../sidebar/Sidebar";
 import { focusActiveTab, inUnfocusedPane } from "./focusActiveTab";
@@ -59,6 +60,10 @@ function useGotoTab(wsId: string, n: number) {
 }
 
 export function TabContent({ workspace, tab }: { workspace: Workspace; tab: Tab }) {
+  // A key-value workspace (Redis): a table tab is a key's tab (spec R3), whatever the dialect.
+  if (tab.kind === "table" && capabilitiesOf(workspace).keyValue) {
+    return <KeyTab workspaceId={workspace.id} tabId={tab.id} object={tab.object} />;
+  }
   if (tab.kind === "table") {
     return (
       <TableDataTab

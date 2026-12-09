@@ -930,6 +930,86 @@ export const strings = {
       applyNote: "This is how Apply All reads it; the row's own Apply always joins with AND.",
     },
   },
+  /** A Redis key's tab (plan redis-01, Task 9): its header, the string viewer, the key delete. */
+  keyTab: {
+    loading: "Loading key…",
+    notFound: "Key not found",
+    notFoundHint: "It may have expired or been deleted. Refresh to look again.",
+    loadFailed: (message: string) => `Could not load the key: ${message}`,
+    refresh: "Refresh",
+    refreshing: "Refreshing…",
+    noViewer: "No viewer for this type yet",
+    header: {
+      label: "Key details",
+      copyName: "Copy key name",
+      copied: "Copied",
+      copyFailed: "Could not copy to the clipboard",
+      type: "Type",
+      ttl: "TTL",
+      noExpiry: "No expiry",
+      expired: "Expired",
+      /** A time to live, largest unit first: "2d 03h 04m 05s", "4m 05s", "5s". */
+      duration: (days: number, hours: number, minutes: number, seconds: number) => {
+        const two = (n: number) => String(n).padStart(2, "0");
+        if (days > 0) return `${days.toLocaleString("en-US")}d ${two(hours)}h ${two(minutes)}m ${two(seconds)}s`;
+        if (hours > 0) return `${hours}h ${two(minutes)}m ${two(seconds)}s`;
+        if (minutes > 0) return `${minutes}m ${two(seconds)}s`;
+        return `${seconds}s`;
+      },
+      size: "Size",
+      elements: (n: number) => `${n.toLocaleString("en-US")} ${n === 1 ? "element" : "elements"}`,
+      encoding: "Encoding",
+      memory: "Memory",
+      delete: "Delete…",
+      deleteHint: "Delete this key",
+    },
+    /** Sizes in bytes: "512 B", "1.5 KiB", "16 MiB". */
+    bytes: (n: number) => {
+      const units = ["KiB", "MiB", "GiB", "TiB"];
+      if (n < 1024) return `${n.toLocaleString("en-US")} B`;
+      let v = n / 1024;
+      let u = 0;
+      while (v >= 1024 && u < units.length - 1) {
+        v /= 1024;
+        u++;
+      }
+      return `${v.toLocaleString("en-US", { maximumFractionDigits: 1 })} ${units[u]}`;
+    },
+    viewer: {
+      formats: "Value format",
+      format: { text: "Text", json: "JSON", hex: "Hex" },
+      value: "Value",
+      loading: "Loading value…",
+      loadFailed: (message: string) => `Could not load the value: ${message}`,
+      undecodable: "The value could not be decoded",
+      retry: "Retry",
+      empty: "Empty string",
+      partial: (shown: string, total: string) => `First ${shown} of ${total}`,
+      loadWhole: "Load whole value",
+      loadingWhole: "Loading the whole value…",
+      tooLarge: (max: string) => `Values over ${max} are not loaded whole.`,
+      hexPartial: (shown: string) => `The hex view shows the first ${shown}.`,
+      notUtf8: "Not valid UTF-8: the bytes that are not text are written \\xHH.",
+      notJson: "Not a JSON object or array: shown as text.",
+      jsonTooLarge: (max: string) => `JSON is read and indented up to ${max} only: shown as text.`,
+    },
+    delete: {
+      title: "Delete this key?",
+      /** `tag`: the environment tag in capitals; `db`: the logical database ("db3"). */
+      target: (connection: string, tag: string, db: string) => `Connection ${connection} · ${tag} · database ${db}`,
+      key: "Key",
+      command: "Command that will run",
+      /** The Redis command, as typed in redis-cli (not translated). */
+      unlink: (key: string) => `UNLINK ${key}`,
+      nameCut: (chars: number) =>
+        `The key name is ${chars.toLocaleString("en-US")} characters long: only its start is shown. The whole key is deleted.`,
+      irreversible: "The key and its value are removed. This cannot be undone.",
+      confirm: "Delete Key",
+      cancel: "Cancel",
+      running: "Deleting the key…",
+      failed: (message: string) => `Could not delete the key: ${message}`,
+    },
+  },
   structure: {
     tabsLabel: "Structure sections",
     tabs: { columns: "Columns", foreignKeys: "Foreign keys", ddl: "DDL" },

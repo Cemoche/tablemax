@@ -4,7 +4,7 @@ import { isMac } from "../../lib/platform";
 import { isModalOpen, matchCombination } from "../../lib/shortcuts";
 import { strings } from "../../lib/strings";
 import { type Workspace, useWorkspaces } from "../../stores/workspaces";
-import { tabKindLabel, tabsByMru } from "./tabInfo";
+import { tabKindLabel, tabTitle, tabsByMru } from "./tabInfo";
 
 /**
  * The keys (`KeyboardEvent.key`) of the modifiers a spec holds down while its key is
@@ -118,7 +118,7 @@ export function TabSwitcher({ workspace }: { workspace: Workspace }) {
             }`}
           >
             <span className={`truncate ${t.kind === "table" && t.preview ? "italic" : ""}`}>
-              {t.title}
+              {tabTitle(t, workspace)}
             </span>
             <span className="shrink-0 text-xs">{tabKindLabel(t)}</span>
           </li>
