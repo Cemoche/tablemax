@@ -49,6 +49,34 @@ test("a SQL Server URL is refused while the experimental flag is off, and taken 
   );
 });
 
+test("a ClickHouse URL is not a valid URL while ClickHouse is experimental and off (nothing names it), taken when on", async () => {
+  const user = userEvent.setup();
+  const onResult = vi.fn();
+  // Off: also with every other experimental engine on.
+  const off = render(<UrlImportDialog mongodb sqlserver redis onResult={onResult} onCancel={vi.fn()} />);
+  for (const url of ["clickhouse://analyst:ch-s3cret@ch.example.com/events", "  CLICKHOUSE://ch.example.com"]) {
+    await user.clear(screen.getByLabelText(strings.url.label));
+    await user.type(screen.getByLabelText(strings.url.label), url);
+    expect(screen.getByRole("alert")).toHaveTextContent(strings.url.invalid);
+    expect(document.body.textContent).not.toMatch(/clickhouse|ch-s3cret/i);
+    expect(screen.getByRole("button", { name: strings.url.open })).toBeDisabled();
+  }
+  expect(onResult).not.toHaveBeenCalled();
+  off.unmount();
+  render(<UrlImportDialog clickhouse onResult={onResult} onCancel={vi.fn()} />);
+  await user.type(screen.getByLabelText(strings.url.label), "clickhouse://analyst:ch-s3cret@ch.example.com/events?sslmode=require");
+  expect(screen.queryByRole("alert")).toBeNull();
+  // What the URL risks is said before it is opened; the password, never.
+  expect(screen.getByText(strings.ssl.unverifiedWarning)).toBeInTheDocument();
+  expect(document.body.innerHTML).not.toContain("ch-s3cret");
+  await user.click(screen.getByRole("button", { name: strings.url.open }));
+  expect(onResult).toHaveBeenCalledWith(
+    expect.objectContaining({ kind: "clickHouse", host: "ch.example.com", port: 8443, database: "events", ssl: expect.objectContaining({ mode: "require" }) }),
+    "ch-s3cret",
+    true,
+  );
+});
+
 test("Escape cancels and takes the press (the connection form behind ignores it, #118)", () => {
   const onCancel = vi.fn();
   render(<UrlImportDialog onResult={vi.fn()} onCancel={onCancel} />);
