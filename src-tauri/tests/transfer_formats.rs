@@ -137,14 +137,8 @@ fn ten_million_rows_stream_in_constant_memory() {
 
     let csv = CsvEncoder::new(CsvOptions::default());
     let mut json = JsonArrayWriter::new();
-    let mut insert = InsertWriter::new(
-        Dialect::Postgres,
-        &table,
-        &names,
-        PER_STATEMENT as u32,
-        true,
-    )
-    .unwrap();
+    let mut insert =
+        InsertWriter::new(Dialect::Postgres, &table, &names, PER_STATEMENT as u32).unwrap();
     let (mut csv_out, mut json_out, mut sql_out) = (Output::new(), Output::new(), Output::new());
     // What each file must hold, counted from the shape of a row (`d`: digits of `i`,
     // `b`: 4 for true / TRUE, 5 for false / FALSE).
@@ -291,7 +285,7 @@ fn a_large_value_is_copied_once() {
         });
 
         for d in [Dialect::Postgres, Dialect::MySql, Dialect::SqlServer] {
-            let mut insert = InsertWriter::new(d, &table, &names, 2, true).unwrap();
+            let mut insert = InsertWriter::new(d, &table, &names, 2).unwrap();
             check("sql", &mut |out| {
                 insert.write_row(out, row).unwrap();
                 insert

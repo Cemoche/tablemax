@@ -9,10 +9,15 @@
 //! driver (`LongText`, partial bytes), a row with the wrong number of cells or a binary
 //! value that is not hex digits fails the export (`Invalid`) instead of being written.
 //!
+//! A SQL file is replayed elsewhere, by tools that read it as text, so three more things
+//! differ from the copy there (see [`sql_literal`]): MySQL / MariaDB literals always
+//! double `\` and the file starts with [`MYSQL_HEADER`]; a NUL character is never written
+//! raw; SQLite integers above 2^53 are written bare.
+//!
 //! CSV is a raw data export: a field starting with `=`, `+`, `-`, `@`, tab or CR is
 //! written as stored, never prefixed (spec §3, "Export : formats"). A spreadsheet reads
-//! such a field as a formula; neutralising it would change the data and break the round
-//! trip through the CSV import.
+//! such a field as a formula; neutralising it would change the data, and what the CSV
+//! import reads back would not be what was exported.
 //!
 //! Two ways to call each writer. The `write_*` methods append to a buffer the caller
 //! owns and flushes (an export: chunks of `file::CHUNK_BYTES`): nothing is kept from one
@@ -22,9 +27,11 @@
 //! found it.
 //!
 //! Nothing here touches a file: a cancelled or failed export is ended by
-//! `FileSink::abort` (or by dropping the sink), which removes the part file. The JSON
-//! array is only complete after [`JsonArrayWriter::end`], and only a complete export is
-//! committed.
+//! `FileSink::abort` (or by dropping the sink), which removes the part file. That holds
+//! for any `Err` of a writer: the buffer loses the failed row only, and what was flushed
+//! before it is not a complete file. The JSON array is only complete after
+//! [`JsonArrayWriter::end`], an `INSERT` of several rows after its last one, and only a
+//! complete export is committed.
 
 use std::borrow::Cow;
 
@@ -109,7 +116,9 @@ fn or_rewind<T>(out: &mut String, write: impl FnOnce(&mut String) -> AppResult<T
 /// A float as JavaScript writes it (`Number::toString` of ECMAScript), so a file and a
 /// copy hold the same text: the shortest digits that read back as the same number,
 /// exponent notation from 1e21 and below 1e-6, `-0` as `0`, `NaN`, `Infinity`,
-/// `-Infinity`.
+/// `-Infinity`. Known limit: when two shortest texts are equally close to the number,
+/// Rust and JavaScript engines may pick a different last digit (about 7 floats in
+/// 100,000 in a random sample); both texts read back as the same number.
 pub fn js_number_text(f: f64) -> String {
     if f.is_nan() {
         return "NaN".into();
@@ -206,19 +215,30 @@ impl Default for CsvOptions {
     }
 }
 
-/// A CSV delimiter is any single character but `"`, CR and LF (`Invalid` for those).
+/// A CSV delimiter the import can read back (`csv_in`): a tab, or one ASCII character
+/// that is not a control character, a letter, a digit or a quote (`"`, `'`). `Invalid`
+/// for anything else. [`CsvEncoder::new`] does not call it: whoever takes the delimiter
+/// from a request must.
 pub fn check_delimiter(c: char) -> AppResult<()> {
-    match c {
-        '"' | '\r' | '\n' => Err(invalid(
-            "the delimiter cannot be a double quote or a line break",
-        )),
-        _ => Ok(()),
+    let readable = c == '\t'
+        || (c.is_ascii()
+            && !c.is_ascii_control()
+            && !c.is_ascii_alphanumeric()
+            && c != '"'
+            && c != '\'');
+    if readable {
+        Ok(())
+    } else {
+        Err(invalid(
+            "the delimiter must be a tab or one ASCII character other than a letter, a digit, a quote or a control character",
+        ))
     }
 }
 
 /// The text of a value as a CSV field, before quoting: NULL as `null_text`, an absent
-/// document field empty, booleans `true` / `false`, numbers as their digits (floats: [`js_number_text`]), bytes as
-/// `0x<hex>`, everything else as it is. `Invalid` for a cut value.
+/// document field empty, booleans `true` / `false`, numbers as their digits (floats:
+/// [`js_number_text`]), bytes as `0x<hex>`, everything else as it is. `Invalid` for a
+/// cut value.
 pub fn csv_text<'a>(v: &'a CellValue, null_text: &'a str) -> AppResult<Cow<'a, str>> {
     Ok(match plain(v)? {
         Plain::Null => Cow::Borrowed(null_text),
@@ -237,6 +257,7 @@ pub struct CsvEncoder {
 }
 
 impl CsvEncoder {
+    /// The delimiter is taken as given: see [`check_delimiter`].
     pub fn new(options: CsvOptions) -> Self {
         Self { options }
     }
@@ -614,13 +635,54 @@ impl JsonArrayWriter {
 // SQL
 // ---------------------------------------------------------------------------------------
 
+/// What a MySQL / MariaDB file starts with, so that it reads the same wherever it is
+/// replayed. The literals of such a file always double `\` ([`sql_literal`]), which is
+/// exact when `\` escapes: the second statement takes `NO_BACKSLASH_ESCAPES` out of the
+/// replaying session's sql_mode, whatever its place in the list (no other mode changes).
+/// The first one says the file is UTF-8. Both are plain statements MySQL 8 and MariaDB
+/// 10 / 11 accept, and hold no backslash themselves.
+pub const MYSQL_HEADER: &str = "SET NAMES utf8mb4;\n\
+SET SESSION sql_mode = TRIM(BOTH ',' FROM REPLACE(CONCAT(',', @@SESSION.sql_mode, ','), ',NO_BACKSLASH_ESCAPES,', ','));\n\n";
+
+/// Whether `digits` is an integer SQLite stores as INTEGER (64 bits), written canonically.
+fn is_i64_digits(digits: &str) -> bool {
+    digits.parse::<i64>().is_ok_and(|n| n.to_string() == digits)
+}
+
+/// Appends a text as a literal of an exported file: `sql::push_literal`, with MySQL's `\`
+/// always doubled (see [`sql_literal`]), and never a raw NUL character. A NUL inside a
+/// literal ends the statement for the tools that replay a file line by line or as a C
+/// string (the sqlite3 shell then runs what follows, the next row's data included, as
+/// SQL; the mysql client stops), so it is written by the engine's own means, between the
+/// pieces of the text: `'a' || char(0) || 'b'` on SQLite, `'a' '\0' 'b'` on MySQL /
+/// MariaDB (adjacent literals are one string), `N'a' + NCHAR(0) + N'b'` on SQL Server.
+/// PostgreSQL text cannot hold one: `Invalid`.
+fn push_text_literal(out: &mut String, d: Dialect, text: &str) -> AppResult<()> {
+    if !text.contains('\0') {
+        push_literal(out, d, text, true);
+        return Ok(());
+    }
+    let nul = match d {
+        Dialect::Postgres => {
+            return Err(invalid(
+                "a text holds a NUL character, which PostgreSQL cannot store",
+            ));
+        }
+        Dialect::Sqlite => " || char(0) || ",
+        Dialect::MySql => " '\\0' ",
+        Dialect::SqlServer => " + NCHAR(0) + ",
+    };
+    for (i, piece) in text.split('\0').enumerate() {
+        if i > 0 {
+            out.push_str(nul);
+        }
+        push_literal(out, d, piece, true);
+    }
+    Ok(())
+}
+
 /// Appends the SQL literal of a value to `out` ([`sql_literal`]), the value copied once.
-pub fn write_sql_literal(
-    out: &mut String,
-    d: Dialect,
-    v: &CellValue,
-    backslash_escapes: bool,
-) -> AppResult<()> {
+pub fn write_sql_literal(out: &mut String, d: Dialect, v: &CellValue) -> AppResult<()> {
     match v {
         // A table has no absent field: a document field that does not exist is NULL.
         CellValue::Null | CellValue::Absent => out.push_str("NULL"),
@@ -635,11 +697,16 @@ pub fn write_sql_literal(
         // NaN and the infinities have no numeric literal: their names as text, which
         // the engines that have such values convert.
         CellValue::Float(f) if !f.is_finite() => {
-            push_literal(out, d, &js_number_text(*f), backslash_escapes);
+            push_text_literal(out, d, &js_number_text(*f))?;
         }
         CellValue::Float(f) => out.push_str(&js_number_text(*f)),
         CellValue::Bytes { len, hex_preview } => {
             push_hex_literal(out, d, whole_hex(*len, hex_preview)?)?;
+        }
+        // SQLite keeps the type of each value: a quoted integer would come back as TEXT
+        // in a column without a type. Its integers are exact as bare digits.
+        CellValue::BigInt(digits) if d == Dialect::Sqlite && is_i64_digits(digits) => {
+            out.push_str(digits);
         }
         // Exact digits and dates go as text literals: the column converts them, and no
         // digit is lost to a numeric literal read as a float on the way.
@@ -647,26 +714,31 @@ pub fn write_sql_literal(
         | CellValue::Decimal(s)
         | CellValue::Text(s)
         | CellValue::Json(s)
-        | CellValue::Temporal(s) => push_literal(out, d, s, backslash_escapes),
+        | CellValue::Temporal(s) => push_text_literal(out, d, s)?,
         CellValue::LongText { .. } => return Err(cut()),
     }
     Ok(())
 }
 
-/// The literal of a value in the dialect, the one of the SQL preview and of "Copy rows
-/// as SQL INSERT": `NULL` (an absent document field too); booleans `TRUE` / `FALSE`, `1` / `0` on SQLite and SQL
-/// Server; numbers as their digits; texts, big integers, decimals, JSON and dates through
-/// `sql::quote_literal`; bytes through `dml::push_hex_literal`. `Invalid` for a cut value.
+/// The literal of a value in an exported file: the one of "Copy rows as SQL INSERT" but
+/// for what a file must not do (below). `NULL` (an absent document field too); booleans
+/// `TRUE` / `FALSE`, `1` / `0` on SQLite and SQL Server; numbers as their digits; texts,
+/// big integers, decimals, JSON and dates through `sql::push_literal`; bytes through
+/// `dml::push_hex_literal`. `Invalid` for a cut value.
 ///
-/// `backslash_escapes` is for MySQL / MariaDB only: whether `\` escapes in the literals
-/// of the session the rows were read from (`Session::backslash_escapes`, which answers
-/// `true` whenever the mode is not known). `true` writes `\` doubled, which a stock
-/// server reads back exactly; pass `true` when unsure. `false` writes `\` single: exact
-/// under `NO_BACKSLASH_ESCAPES` only, and on a stock server a text such as `x\'` then
-/// ends its literal early.
-pub fn sql_literal(d: Dialect, v: &CellValue, backslash_escapes: bool) -> AppResult<String> {
+/// Unlike the copy and the SQL preview, which are read on the session they come from:
+/// - MySQL / MariaDB: `\` is always doubled, whatever the sql_mode of the session the
+///   rows were read from. A file is replayed elsewhere: a `\` written single (right under
+///   `NO_BACKSLASH_ESCAPES` only) lets a text such as `x\'` end its literal on a stock
+///   server, and the rest of the value run as SQL. Doubled, it never leaves its literal in
+///   either mode, and [`MYSQL_HEADER`] makes the replay exact.
+/// - a NUL character in a text is never written raw (`push_text_literal`); on PostgreSQL
+///   such a text is `Invalid`.
+/// - SQLite: an integer above 2^53 is written bare, so it stays an INTEGER in a column
+///   without a type.
+pub fn sql_literal(d: Dialect, v: &CellValue) -> AppResult<String> {
     let mut out = String::new();
-    write_sql_literal(&mut out, d, v, backslash_escapes)?;
+    write_sql_literal(&mut out, d, v)?;
     Ok(out)
 }
 
@@ -680,17 +752,25 @@ pub fn sql_literal(d: Dialect, v: &CellValue, backslash_escapes: bool) -> AppRes
 /// (2, 'y');
 /// ```
 ///
-/// Every statement ends with `;` and a line break. Call either [`Self::row`] /
-/// [`Self::finish`] or [`Self::write_row`] / [`Self::write_end`], not both.
+/// Every statement ends with `;` and a line break. A MySQL / MariaDB file starts with
+/// [`MYSQL_HEADER`], written before anything else the writer gives (the prelude, or the
+/// first row when no prelude was asked for). Call either [`Self::row`] / [`Self::finish`]
+/// or [`Self::write_row`] / [`Self::write_end`], not both.
+///
+/// After any `Err`, the export must be abandoned (`FileSink::abort`), never ended with
+/// [`Self::write_end`] and committed: only the failed row is taken back, earlier rows of
+/// its statement may already be in the file, and a file must not end on a statement that
+/// misses rows.
 #[derive(Debug)]
 pub struct InsertWriter {
     d: Dialect,
-    backslash_escapes: bool,
     /// `INSERT INTO <table> (<columns>) VALUES`.
     head: String,
     table: String,
     columns: usize,
     rows_per_statement: u32,
+    /// [`MYSQL_HEADER`] is still to be written.
+    header_pending: bool,
     /// Rows written in the statement that is still open.
     open_rows: u32,
     /// The statement [`Self::row`] is collecting.
@@ -700,13 +780,11 @@ pub struct InsertWriter {
 impl InsertWriter {
     /// `names`: the columns, in the order of the cells of each row. `Invalid` without a
     /// column or with `rows_per_statement` outside 1..=[`MAX_ROWS_PER_STATEMENT`].
-    /// `backslash_escapes`: see [`sql_literal`].
     pub fn new(
         d: Dialect,
         table: &ObjectRef,
         names: &[String],
         rows_per_statement: u32,
-        backslash_escapes: bool,
     ) -> AppResult<Self> {
         if names.is_empty() {
             return Err(invalid("an INSERT needs at least one column"));
@@ -720,21 +798,26 @@ impl InsertWriter {
         let columns: Vec<String> = names.iter().map(|n| quote_ident(d, n)).collect();
         Ok(Self {
             d,
-            backslash_escapes,
             head: format!("INSERT INTO {table} ({}) VALUES", columns.join(", ")),
             table,
             columns: names.len(),
             rows_per_statement,
+            header_pending: d == Dialect::MySql,
             open_rows: 0,
             pending: String::new(),
         })
     }
 
-    /// What comes before the rows: `DROP TABLE IF EXISTS <table>;` when `drop_table`,
-    /// then `ddl` (the table's `CREATE` statements) ended by `;`, then an empty line.
-    /// Empty when neither is asked.
-    pub fn prelude(&self, drop_table: bool, ddl: Option<&str>) -> String {
+    /// What comes before the rows: [`MYSQL_HEADER`] on MySQL / MariaDB (unless a row was
+    /// written first), `DROP TABLE IF EXISTS <table>;` when `drop_table`, then `ddl` (the
+    /// table's `CREATE` statements) ended by `;`, then an empty line. Empty when nothing
+    /// of it applies.
+    pub fn prelude(&mut self, drop_table: bool, ddl: Option<&str>) -> String {
         let mut out = String::new();
+        if std::mem::take(&mut self.header_pending) {
+            out.push_str(MYSQL_HEADER);
+        }
+        let header = out.len();
         if drop_table {
             out.push_str("DROP TABLE IF EXISTS ");
             out.push_str(&self.table);
@@ -747,13 +830,14 @@ impl InsertWriter {
             }
             out.push('\n');
         }
-        if !out.is_empty() {
+        if out.len() > header {
             out.push('\n');
         }
         out
     }
 
-    /// Adds a row; returns a complete statement once `rows_per_statement` rows are in.
+    /// Adds a row; returns a complete statement once `rows_per_statement` rows are in
+    /// (the first one after [`MYSQL_HEADER`] when no prelude was asked for).
     pub fn row(&mut self, row: &[CellValue]) -> AppResult<Option<String>> {
         let mut pending = std::mem::take(&mut self.pending);
         let written = self.write_row(&mut pending, row);
@@ -771,8 +855,9 @@ impl InsertWriter {
 
     /// Appends a row to `out`, opening and closing statements as they fill: the text is
     /// produced as the rows come, a statement is never held back. `Invalid` for a cut
-    /// value or a row that has not one cell per column; `out` is then left as it was and
-    /// the row does not count.
+    /// value, a text PostgreSQL cannot store or a row that has not one cell per column;
+    /// `out` is then left as it was and the row does not count (see the type's doc for
+    /// what the caller must do then).
     pub fn write_row(&mut self, out: &mut String, row: &[CellValue]) -> AppResult<()> {
         if row.len() != self.columns {
             return Err(wrong_cell_count(row.len(), self.columns));
@@ -780,6 +865,9 @@ impl InsertWriter {
         let one_line = self.rows_per_statement == 1;
         let closes = self.open_rows + 1 == self.rows_per_statement;
         or_rewind(out, |out| {
+            if self.header_pending {
+                out.push_str(MYSQL_HEADER);
+            }
             if self.open_rows > 0 {
                 out.push_str(",\n(");
             } else {
@@ -790,11 +878,12 @@ impl InsertWriter {
                 if i > 0 {
                     out.push_str(", ");
                 }
-                write_sql_literal(out, self.d, v, self.backslash_escapes)?;
+                write_sql_literal(out, self.d, v)?;
             }
             out.push_str(if closes { ");\n" } else { ")" });
             Ok(())
         })?;
+        self.header_pending = false;
         self.open_rows = if closes { 0 } else { self.open_rows + 1 };
         Ok(())
     }
@@ -909,6 +998,22 @@ mod tests {
         out
     }
 
+    fn try_insert_file(
+        d: Dialect,
+        table: &ObjectRef,
+        names: &[String],
+        rows: &[Vec<CellValue>],
+        rows_per_statement: u32,
+    ) -> AppResult<String> {
+        let mut writer = InsertWriter::new(d, table, names, rows_per_statement)?;
+        let mut out = String::new();
+        for row in rows {
+            writer.write_row(&mut out, row)?;
+        }
+        writer.write_end(&mut out);
+        Ok(out)
+    }
+
     fn insert_file(
         d: Dialect,
         table: &ObjectRef,
@@ -916,13 +1021,7 @@ mod tests {
         rows: &[Vec<CellValue>],
         rows_per_statement: u32,
     ) -> String {
-        let mut writer = InsertWriter::new(d, table, names, rows_per_statement, true).unwrap();
-        let mut out = String::new();
-        for row in rows {
-            writer.write_row(&mut out, row).unwrap();
-        }
-        writer.write_end(&mut out);
-        out
+        try_insert_file(d, table, names, rows, rows_per_statement).unwrap()
     }
 
     fn insert_file_by_strings(
@@ -932,7 +1031,7 @@ mod tests {
         rows: &[Vec<CellValue>],
         rows_per_statement: u32,
     ) -> String {
-        let mut writer = InsertWriter::new(d, table, names, rows_per_statement, true).unwrap();
+        let mut writer = InsertWriter::new(d, table, names, rows_per_statement).unwrap();
         let mut out = String::new();
         for row in rows {
             if let Some(statement) = writer.row(row).unwrap() {
@@ -1065,11 +1164,28 @@ mod tests {
             "\"10\"0\"0x00\"0x\r\n"
         );
 
-        for ok in [',', ';', '\t', '|', ' ', '§'] {
+        // The encoder writes with whatever it is given (above); a request's delimiter
+        // must pass `check_delimiter`, which accepts what the CSV import can read back.
+        for ok in [',', ';', '\t', '|', ' ', ':', '~', '#'] {
             check_delimiter(ok).unwrap();
         }
-        for bad in ['"', '\r', '\n'] {
-            assert_eq!(check_delimiter(bad).unwrap_err().kind, ErrorKind::Invalid);
+        let refused = [
+            '"', '\'', '\r', '\n', '\0', '\u{1}', '\u{1f}', '\u{7f}', 'a', 'Z', '0', '9', '§', 'é',
+            '\u{a0}', '\u{feff}',
+        ];
+        for bad in refused {
+            assert_eq!(
+                check_delimiter(bad).unwrap_err().kind,
+                ErrorKind::Invalid,
+                "{bad:?}"
+            );
+        }
+        // Every character: accepted exactly when it is a tab, a space or ASCII
+        // punctuation other than the quotes.
+        for c in (0..=0x2ffu32).filter_map(char::from_u32) {
+            let readable =
+                c == '\t' || ((c == ' ' || c.is_ascii_punctuation()) && c != '"' && c != '\'');
+            assert_eq!(check_delimiter(c).is_ok(), readable, "{c:?}");
         }
         assert_eq!(
             serde_json::to_value(LineBreak::Crlf).unwrap(),
@@ -1233,7 +1349,7 @@ mod tests {
         assert_eq!(out, "NULL,,x\r\n\"\"\r\n");
         // SQL: a table has no absent field.
         for d in DIALECTS {
-            assert_eq!(sql_literal(d, &absent, true).unwrap(), "NULL");
+            assert_eq!(sql_literal(d, &absent).unwrap(), "NULL");
         }
         // JSON: no member. Among columns of one name, the first with a value gives the
         // place and the last with a value gives the value.
@@ -1334,7 +1450,7 @@ mod tests {
             "-9223372036854775808"
         );
         assert_eq!(
-            sql_literal(Dialect::Postgres, &CellValue::Int(i64::MAX), true).unwrap(),
+            sql_literal(Dialect::Postgres, &CellValue::Int(i64::MAX)).unwrap(),
             "9223372036854775807"
         );
         assert_eq!(csv_text(&CellValue::Float(f64::NAN), "").unwrap(), "NaN");
@@ -1394,8 +1510,17 @@ mod tests {
                 [
                     "'9007199254740993'",
                     "'9007199254740993'",
-                    "'9007199254740993'",
+                    "9007199254740993",
                     "N'9007199254740993'",
+                ],
+            ),
+            (
+                CellValue::BigInt("18446744073709551615".into()),
+                [
+                    "'18446744073709551615'",
+                    "'18446744073709551615'",
+                    "'18446744073709551615'",
+                    "N'18446744073709551615'",
                 ],
             ),
             (
@@ -1428,13 +1553,9 @@ mod tests {
         ];
         for (value, want) in cases {
             for (d, want) in DIALECTS.into_iter().zip(want) {
-                assert_eq!(
-                    &sql_literal(d, value, true).unwrap(),
-                    want,
-                    "{d:?} {value:?}"
-                );
+                assert_eq!(&sql_literal(d, value).unwrap(), want, "{d:?} {value:?}");
                 let mut out = String::from("(");
-                write_sql_literal(&mut out, d, value, true).unwrap();
+                write_sql_literal(&mut out, d, value).unwrap();
                 assert_eq!(out, format!("({want}"), "{d:?} {value:?}");
             }
         }
@@ -1446,7 +1567,7 @@ mod tests {
             };
             for d in DIALECTS {
                 let mut out = String::from("(");
-                let e = write_sql_literal(&mut out, d, &value, true).unwrap_err();
+                let e = write_sql_literal(&mut out, d, &value).unwrap_err();
                 assert_eq!(e.kind, ErrorKind::Invalid, "{bad}");
                 assert_eq!(out, "(", "{bad}");
             }
@@ -1456,41 +1577,224 @@ mod tests {
     }
 
     #[test]
-    fn mysql_literals_follow_the_backslash_flag() {
-        let value = text(r"\'");
-        // Backslash escapes on (the default, and whenever the mode is not known): `\`
-        // doubled, so the quote after it cannot end the literal.
+    fn mysql_files_always_double_backslashes_and_start_with_the_header() {
+        // Whatever the sql_mode of the session the rows came from: a file is replayed
+        // elsewhere. Doubled, `\` cannot make the quote after it end the literal.
+        let value = text(r"\'); DROP TABLE canary; -- ");
         assert_eq!(
-            sql_literal(Dialect::MySql, &value, true).unwrap(),
-            r"'\\'''"
+            sql_literal(Dialect::MySql, &value).unwrap(),
+            r"'\\''); DROP TABLE canary; -- '"
         );
-        // A session known to run NO_BACKSLASH_ESCAPES: `\` is a plain character.
-        assert_eq!(
-            sql_literal(Dialect::MySql, &value, false).unwrap(),
-            r"'\'''"
-        );
-        for d in [Dialect::Postgres, Dialect::Sqlite, Dialect::SqlServer] {
-            assert_eq!(
-                sql_literal(d, &value, true).unwrap(),
-                sql_literal(d, &value, false).unwrap(),
-                "{d:?}: the flag is MySQL's"
-            );
-        }
         let columns = names(&["s"]);
-        let statement = |escapes: bool| {
-            InsertWriter::new(Dialect::MySql, &table(), &columns, 1, escapes)
-                .unwrap()
-                .row(std::slice::from_ref(&value))
-                .unwrap()
-                .unwrap()
-        };
+        let row = std::slice::from_ref(&value);
+        let head = "INSERT INTO `s`.`t` (`s`) VALUES";
+        let statement = format!("{head} ({});\n", r"'\\''); DROP TABLE canary; -- '");
+        let new = |per: u32| InsertWriter::new(Dialect::MySql, &table(), &columns, per).unwrap();
+
+        // The header comes first, once: before the first row…
+        let mut writer = new(1);
         assert_eq!(
-            statement(true),
-            "INSERT INTO `s`.`t` (`s`) VALUES ('\\\\''');\n"
+            writer.row(row).unwrap().unwrap(),
+            format!("{MYSQL_HEADER}{statement}")
         );
+        assert_eq!(writer.row(row).unwrap().unwrap(), statement);
+        // … or before the prelude, when one is asked for, even an empty one.
+        let mut writer = new(1);
         assert_eq!(
-            statement(false),
-            "INSERT INTO `s`.`t` (`s`) VALUES ('\\''');\n"
+            writer.prelude(true, None),
+            format!("{MYSQL_HEADER}DROP TABLE IF EXISTS `s`.`t`;\n\n")
+        );
+        assert_eq!(writer.prelude(false, None), "");
+        let mut out = String::new();
+        writer.write_row(&mut out, row).unwrap();
+        assert_eq!(out, statement);
+        assert_eq!(new(1).prelude(false, None), MYSQL_HEADER);
+
+        // A refused first row takes the header back with it: the next row brings it.
+        let mut writer = new(2);
+        let mut out = String::from("kept");
+        assert_cut(writer.write_row(&mut out, &[long_text()]).unwrap_err());
+        assert_eq!(out, "kept");
+        for _ in 0..3 {
+            writer.write_row(&mut out, row).unwrap();
+        }
+        assert!(
+            out.starts_with(&format!("kept{MYSQL_HEADER}{head}\n(")),
+            "{out}"
+        );
+        assert_eq!(out.matches("SET ").count(), 2, "the header once: {out}");
+
+        // Two plain statements and an empty line; no backslash, so the header itself
+        // reads the same in both modes.
+        assert_eq!(
+            MYSQL_HEADER,
+            "SET NAMES utf8mb4;\nSET SESSION sql_mode = TRIM(BOTH ',' FROM REPLACE(CONCAT(',', @@SESSION.sql_mode, ','), ',NO_BACKSLASH_ESCAPES,', ','));\n\n"
+        );
+        assert!(!MYSQL_HEADER.contains('\\'));
+        // The other dialects have none.
+        for d in [Dialect::Postgres, Dialect::Sqlite, Dialect::SqlServer] {
+            let mut writer = InsertWriter::new(d, &table(), &columns, 1).unwrap();
+            assert_eq!(writer.prelude(false, None), "", "{d:?}");
+            let first = writer.row(&[text("x")]).unwrap().unwrap();
+            assert!(first.starts_with("INSERT INTO "), "{d:?}: {first}");
+        }
+    }
+
+    #[test]
+    fn nul_is_never_written_raw_in_sql() {
+        // (text, SQLite, MySQL / MariaDB, SQL Server): the NUL between the pieces of the
+        // text, each piece quoted as usual.
+        let cases = [
+            (
+                "a\0b",
+                "'a' || char(0) || 'b'",
+                r"'a' '\0' 'b'",
+                "N'a' + NCHAR(0) + N'b'",
+            ),
+            (
+                "\0",
+                "'' || char(0) || ''",
+                r"'' '\0' ''",
+                "N'' + NCHAR(0) + N''",
+            ),
+            (
+                "it's\0\0\\",
+                r"'it''s' || char(0) || '' || char(0) || '\'",
+                r"'it''s' '\0' '' '\0' '\\'",
+                r"N'it''s' + NCHAR(0) + N'' + NCHAR(0) + N'\'",
+            ),
+        ];
+        let kinds: [fn(String) -> CellValue; 4] = [
+            CellValue::Text,
+            CellValue::Json,
+            CellValue::Temporal,
+            CellValue::Decimal,
+        ];
+        for (value, sqlite, mysql, sql_server) in cases {
+            for kind in kinds {
+                let cell = kind(value.to_string());
+                assert_eq!(sql_literal(Dialect::Sqlite, &cell).unwrap(), sqlite);
+                assert_eq!(sql_literal(Dialect::MySql, &cell).unwrap(), mysql);
+                assert_eq!(sql_literal(Dialect::SqlServer, &cell).unwrap(), sql_server);
+                // PostgreSQL cannot store one: refused, nothing written.
+                let mut out = String::from("(");
+                let e = write_sql_literal(&mut out, Dialect::Postgres, &cell).unwrap_err();
+                assert_eq!(e.kind, ErrorKind::Invalid);
+                assert!(e.message.contains("NUL"), "{}", e.message);
+                assert_eq!(out, "(");
+            }
+        }
+        // Whole files: no NUL byte in any of them, whatever the grouping.
+        let columns = names(&["id", "v"]);
+        let rows = [
+            vec![CellValue::Int(1), text("a\0b")],
+            vec![CellValue::Int(2), text("); DROP TABLE canary; --")],
+        ];
+        for d in [Dialect::Sqlite, Dialect::MySql, Dialect::SqlServer] {
+            for per in [1, 2] {
+                let file = insert_file(d, &table(), &columns, &rows, per);
+                assert!(!file.contains('\0'), "{d:?}: {file:?}");
+            }
+        }
+        let refused = try_insert_file(Dialect::Postgres, &table(), &columns, &rows, 1);
+        assert_eq!(refused.unwrap_err().kind, ErrorKind::Invalid);
+        // CSV and JSON are data, not statements: the character itself, or its escape.
+        assert_eq!(csv_text(&text("a\0b"), "").unwrap(), "a\0b");
+        assert_eq!(json_text(&text("a\0b")).unwrap(), r#""a\u0000b""#);
+    }
+
+    /// Replays `file` in a fresh SQLite database holding `t (id, v)`, `v` without a type,
+    /// and a `canary` table: the rows as (id, type of `v`, hex of `v`), and whether the
+    /// canary is still there.
+    fn sqlite_replay(file: &str) -> (Vec<(i64, String, String)>, bool) {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY, v); CREATE TABLE canary (x);")
+            .unwrap();
+        db.execute_batch(file).unwrap();
+        let rows = db
+            .prepare("SELECT id, typeof(v), hex(v) FROM t ORDER BY id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        let canary: i64 = db
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE name = 'canary'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        (rows, canary == 1)
+    }
+
+    fn upper_hex(s: &str) -> String {
+        s.bytes().map(|b| format!("{b:02X}")).collect()
+    }
+
+    #[test]
+    fn sqlite_replays_a_nul_row_and_the_row_after_it() {
+        // Written raw, the NUL of row 1 ended its statement for the sqlite3 shell, which
+        // then ran row 2's data as SQL and dropped the canary without an error.
+        let texts = [
+            "a\0b",
+            "); DROP TABLE canary; --",
+            "\0'); DROP TABLE canary; --\0",
+            "plain",
+        ];
+        let mut rows: Vec<Vec<CellValue>> = texts
+            .iter()
+            .zip(1..)
+            .map(|(t, id)| vec![CellValue::Int(id), text(t)])
+            .collect();
+        // An integer above 2^53 keeps its type in a column that has none.
+        rows.push(vec![
+            CellValue::Int(5),
+            CellValue::BigInt("9007199254740993".into()),
+        ]);
+        let object = ObjectRef {
+            schema: None,
+            name: "t".into(),
+        };
+        let mut want: Vec<(i64, String, String)> = texts
+            .iter()
+            .zip(1..)
+            .map(|(t, id)| (id, "text".to_string(), upper_hex(t)))
+            .collect();
+        want.push((5, "integer".into(), upper_hex("9007199254740993")));
+        for per in [1, 2, 5] {
+            let file = insert_file(Dialect::Sqlite, &object, &names(&["id", "v"]), &rows, per);
+            assert!(!file.contains('\0'), "{file:?}");
+            let (got, canary) = sqlite_replay(&file);
+            assert_eq!(got, want, "{per} rows per statement");
+            assert!(canary, "{per} rows per statement: the canary table is gone");
+        }
+        // What the raw form did, in the library: the statement of row 1 is cut at the
+        // NUL and does not replay at all.
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY, v);")
+            .unwrap();
+        let raw = "INSERT INTO t (id, v) VALUES (1, 'a\0b');\n";
+        assert!(db.execute_batch(raw).is_err(), "a raw NUL does not replay");
+    }
+
+    #[test]
+    fn sqlite_integers_are_bare_only_when_sqlite_holds_them_exactly() {
+        let literal =
+            |digits: &str| sql_literal(Dialect::Sqlite, &CellValue::BigInt(digits.into())).unwrap();
+        assert_eq!(literal("9007199254740993"), "9007199254740993");
+        assert_eq!(literal("-9223372036854775808"), "-9223372036854775808");
+        assert_eq!(literal("9223372036854775807"), "9223372036854775807");
+        // Outside 64 bits, or not the digits of an integer: a text literal, as before.
+        assert_eq!(literal("9223372036854775808"), "'9223372036854775808'");
+        assert_eq!(literal("18446744073709551615"), "'18446744073709551615'");
+        for odd in ["007", "-0", "+5", "1e3", "1.0", " 5", "5; DROP TABLE t", ""] {
+            assert_eq!(literal(odd), format!("'{odd}'"), "{odd:?}");
+        }
+        // A decimal stays a text literal everywhere: its digits are exact only as text.
+        assert_eq!(
+            sql_literal(Dialect::Sqlite, &CellValue::Decimal("1.50".into())).unwrap(),
+            "'1.50'"
         );
     }
 
@@ -1523,7 +1827,7 @@ mod tests {
             grouped
         );
         // A statement comes back exactly when its last row is in.
-        let mut writer = InsertWriter::new(Dialect::Postgres, &table(), &columns, 2, true).unwrap();
+        let mut writer = InsertWriter::new(Dialect::Postgres, &table(), &columns, 2).unwrap();
         assert_eq!(writer.row(&rows[0]).unwrap(), None);
         assert_eq!(
             writer.row(&rows[1]).unwrap().unwrap(),
@@ -1550,7 +1854,7 @@ mod tests {
         let one = [vec![CellValue::Int(1), CellValue::Null]];
         assert_eq!(
             insert_file(Dialect::MySql, &table(), &names(&["a", "b`c"]), &one, 1),
-            "INSERT INTO `s`.`t` (`a`, `b``c`) VALUES (1, NULL);\n"
+            format!("{MYSQL_HEADER}INSERT INTO `s`.`t` (`a`, `b``c`) VALUES (1, NULL);\n")
         );
         assert_eq!(
             insert_file(Dialect::SqlServer, &table(), &names(&["a", "b]c"]), &one, 1),
@@ -1560,8 +1864,7 @@ mod tests {
 
     #[test]
     fn insert_prelude_drops_and_creates() {
-        let writer =
-            InsertWriter::new(Dialect::Postgres, &table(), &names(&["a"]), 1, true).unwrap();
+        let mut writer = InsertWriter::new(Dialect::Postgres, &table(), &names(&["a"]), 1).unwrap();
         assert_eq!(writer.prelude(false, None), "");
         assert_eq!(writer.prelude(false, Some("  \n")), "");
         assert_eq!(
@@ -1585,7 +1888,7 @@ mod tests {
     #[test]
     fn insert_refuses_no_column_and_bad_group_size() {
         let new = |columns: &[&str], per: u32| {
-            InsertWriter::new(Dialect::Sqlite, &table(), &names(columns), per, true)
+            InsertWriter::new(Dialect::Sqlite, &table(), &names(columns), per)
         };
         assert_eq!(new(&[], 1).unwrap_err().kind, ErrorKind::Invalid);
         assert_eq!(new(&["a"], 0).unwrap_err().kind, ErrorKind::Invalid);
@@ -1608,7 +1911,7 @@ mod tests {
             assert_cut(csv_text(&value, "").unwrap_err());
             assert_cut(json_text(&value).unwrap_err());
             for d in DIALECTS {
-                assert_cut(sql_literal(d, &value, true).unwrap_err());
+                assert_cut(sql_literal(d, &value).unwrap_err());
             }
             let row = [CellValue::Int(1), value.clone()];
             let columns = names(&["id", "v"]);
@@ -1628,8 +1931,7 @@ mod tests {
             let good = [CellValue::Int(1), text("x")];
             assert!(json.object(&columns, &good).unwrap().starts_with("\n  {"));
 
-            let mut insert =
-                InsertWriter::new(Dialect::Postgres, &table(), &columns, 3, true).unwrap();
+            let mut insert = InsertWriter::new(Dialect::Postgres, &table(), &columns, 3).unwrap();
             insert.write_row(&mut out, &good).unwrap();
             let before = out.clone();
             assert_cut(insert.write_row(&mut out, &row).unwrap_err());
@@ -1640,8 +1942,7 @@ mod tests {
                 out,
                 "keptINSERT INTO \"s\".\"t\" (\"id\", \"v\") VALUES\n(1, 'x'),\n(1, 'x');\n"
             );
-            let mut insert =
-                InsertWriter::new(Dialect::Postgres, &table(), &columns, 2, true).unwrap();
+            let mut insert = InsertWriter::new(Dialect::Postgres, &table(), &columns, 2).unwrap();
             assert_eq!(insert.row(&good).unwrap(), None);
             assert_cut(insert.row(&row).unwrap_err());
             assert_eq!(
@@ -1669,8 +1970,7 @@ mod tests {
                 e.message,
                 format!("a row has {} values for 2 columns", row.len())
             );
-            let mut insert =
-                InsertWriter::new(Dialect::Sqlite, &table(), &columns, 1, true).unwrap();
+            let mut insert = InsertWriter::new(Dialect::Sqlite, &table(), &columns, 1).unwrap();
             let e = insert.write_row(&mut out, &row).unwrap_err();
             assert_eq!(e.kind, ErrorKind::Invalid);
             assert_eq!(insert.row(&row).unwrap_err().kind, ErrorKind::Invalid);
@@ -1747,15 +2047,16 @@ mod tests {
     }
 
     /// What an export writes: `csv` with the default options, `tsv` with a tab and LF,
-    /// `insert` one row per statement, `insert3` three.
+    /// `insert` one row per statement, `insert3` three (`null`: the SQL export refuses
+    /// the rows).
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase", deny_unknown_fields)]
     struct FileTexts {
         csv: String,
         tsv: String,
         json: String,
-        insert: String,
-        insert3: String,
+        insert: Option<String>,
+        insert3: Option<String>,
     }
 
     #[test]
@@ -1803,11 +2104,13 @@ mod tests {
                 "{name}: json by strings"
             );
             for (per, want) in [(1, &c.file.insert), (3, &c.file.insert3)] {
-                assert_eq!(
-                    &insert_file(dialect(c), &c.object, &c.columns, &c.rows, per),
-                    want,
-                    "{name}: insert by {per}"
-                );
+                let written = try_insert_file(dialect(c), &c.object, &c.columns, &c.rows, per);
+                let Some(want) = want else {
+                    let e = written.expect_err(name);
+                    assert_eq!(e.kind, ErrorKind::Invalid, "{name}: insert by {per}");
+                    continue;
+                };
+                assert_eq!(&written.unwrap(), want, "{name}: insert by {per}");
                 assert_eq!(
                     &insert_file_by_strings(dialect(c), &c.object, &c.columns, &c.rows, per),
                     want,
@@ -1817,10 +2120,29 @@ mod tests {
 
             // A file is the copy plus the wanted differences. The last line break:
             assert_eq!(c.file.json, format!("{}\n", c.copy.json), "{name}");
+            // … for SQL too, after the header on MySQL / MariaDB. (The other SQL
+            // differences are rebuilt from the copy by the frontend's test: a NUL
+            // character, and SQLite's integers above 2^53.)
+            let special = |v: &CellValue| match v {
+                CellValue::BigInt(_) => dialect(c) == Dialect::Sqlite,
+                CellValue::Text(t)
+                | CellValue::Json(t)
+                | CellValue::Temporal(t)
+                | CellValue::Decimal(t) => t.contains('\0'),
+                _ => false,
+            };
             if c.copy.insert.is_empty() {
-                assert_eq!(c.file.insert, "", "{name}");
-            } else {
-                assert_eq!(c.file.insert, format!("{}\n", c.copy.insert), "{name}");
+                assert_eq!(c.file.insert.as_deref(), Some(""), "{name}");
+            } else if !c.rows.iter().flatten().any(special) {
+                let header = match dialect(c) {
+                    Dialect::MySql => MYSQL_HEADER,
+                    _ => "",
+                };
+                assert_eq!(
+                    c.file.insert,
+                    Some(format!("{header}{}\n", c.copy.insert)),
+                    "{name}"
+                );
             }
             // … and `""` for a record of one empty field, which only one-column cases
             // can hold: every other file is the copy and a line break.
@@ -1838,6 +2160,17 @@ mod tests {
         }
         // The one-column cases do hold the difference.
         assert!(cases.iter().any(|c| c.file.csv.contains("\r\n\"\"\r\n")));
+        // And the SQL differences are all there: a refused export, a NUL written by the
+        // engine's means, the MySQL header; never a raw NUL.
+        assert!(cases.iter().any(|c| c.file.insert.is_none()));
+        let inserts = || cases.iter().filter_map(|c| c.file.insert.as_deref());
+        assert!(inserts().any(|f| f.contains("char(0)")));
+        assert!(inserts().any(|f| f.contains("NCHAR(0)")));
+        assert!(inserts().any(|f| f.starts_with(MYSQL_HEADER)));
+        assert!(
+            inserts().all(|f| !f.contains('\0')),
+            "a raw NUL in a SQL file"
+        );
     }
 
     /// The file names in `dir`.
