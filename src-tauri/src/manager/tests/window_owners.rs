@@ -468,6 +468,46 @@ async fn a_window_destroyed_mid_reconnect_leaks_no_connection() {
     assert!(st.workspaces.is_empty() && st.owners.is_empty() && st.sessions.is_empty());
 }
 
+/// The same while the user's Reconnect of one of its workspaces runs
+/// (`reconnect_workspace`): the SQL sessions the reconnect took are closed by it, the
+/// workspace goes at once with its `reconnecting` flag, and the reconnect ends `NotFound`
+/// without opening anything.
+#[tokio::test(start_paused = true)]
+async fn a_window_destroyed_mid_user_reconnect_leaks_no_connection() {
+    let fx = fixture();
+    insert_stub_workspace(&fx.mgr, "w", Arc::new(CatalogSession(Arc::default())));
+    let sid = fx
+        .mgr
+        .register_sql_session("w", Arc::new(CatalogSession(Arc::default())))
+        .await
+        .unwrap();
+    let slot = {
+        let mut st = fx.mgr.state();
+        st.owners.insert("w".into(), OTHER.into());
+        st.workspaces["w"].tunnel.clone()
+    };
+    // The reconnect stops at the tunnel slot, after it closed the SQL sessions.
+    let tunnel = slot.lock().await;
+    let m = fx.mgr.clone();
+    let reconnect = tokio::spawn(async move { m.reconnect_workspace("w").await.map(|_| ()) });
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    assert!(!reconnect.is_finished());
+    assert!(fx.mgr.state().workspaces["w"].reconnecting);
+    assert_eq!(kind_of(fx.mgr.cancel(&sid).await), ErrorKind::NotFound);
+
+    let m = fx.mgr.clone();
+    let close = tokio::spawn(async move { m.close_owned_by(OTHER).await });
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    assert!(fx.mgr.state().workspaces.is_empty(), "out of the map at once");
+
+    drop(tunnel);
+    close.await.unwrap().unwrap();
+    assert_eq!(kind_of(reconnect.await.unwrap()), ErrorKind::NotFound);
+    let st = fx.mgr.state();
+    assert!(st.workspaces.is_empty() && st.owners.is_empty() && st.sessions.is_empty());
+    assert!(st.opening.is_empty());
+}
+
 /// The workspaces of a destroyed window are closed at the same time, each within the
 /// bounds of a workspace close: two of them with stuck connections (a statement that
 /// ignores its cancel on the browse connection and on a SQL session) take one cancel

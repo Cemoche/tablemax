@@ -12,6 +12,23 @@ export const DEFAULT_PAGE_SIZE = 300;
 export const LIMIT_MIN = 1;
 export const LIMIT_MAX = SETTINGS_BOUNDS.pageSize.max;
 
+/** A count still running after this long offers a Stop (a quick one never flashes it). */
+export const COUNT_STOP_DELAY_MS = 500;
+
+/**
+ * The row count's progress: `slow` = still running after COUNT_STOP_DELAY_MS (it can be
+ * stopped), `cancelled` = stopped (the page then gives an at-least count).
+ */
+export type CountState = "counting" | "slow" | "done" | "cancelled" | "failed";
+
+/** Count ids are unique in the app: the backend finds a count to stop by its id. */
+let countIds = 0;
+
+/** Stops a count nobody waits for any more (fire and forget: it may have ended meanwhile). */
+function stopCount(workspaceId: string, countId: string) {
+  Promise.resolve(ipc.tableCountCancel(workspaceId, countId)).catch(() => {});
+}
+
 const nf = new Intl.NumberFormat("en-US");
 
 /**
@@ -65,7 +82,10 @@ export function usePagedTable(
   const [result, setResult] = useState<ResultSet | null>(null);
   /** `pageFiltersKey` of the request `result` answers (the view may already ask for another). */
   const [resultKey, setResultKey] = useState<string | null>(null);
-  const [rowCount, setRowCount] = useState<RowCount | null>(null);
+  const [counted, setCounted] = useState<RowCount | null>(null);
+  const [countState, setCountState] = useState<CountState>("counting");
+  /** The id of the count running now, if any. */
+  const countId = useRef<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<AppError | null>(null);
   const [elapsedMs, setElapsedMs] = useState<number | null>(null);
@@ -161,29 +181,61 @@ export function usePagedTable(
   }, [workspaceId, object.schema, object.name, offset, sortCol, sortDir, filterKey, pageSize, tick, tabId]);
 
   // Count is independent of paging/sorting: once per mount, on reload and per filters.
+  // A filtered count (the one that can scan a lot) gets an id and can be stopped; one left
+  // running by a newer count or an unmount is stopped: it would hold the browse connection
+  // for a result nobody shows. An unfiltered count is the engine's estimate or a capped
+  // exact count: no id, no Stop.
   const countedFilters = useRef(filterKey);
   useEffect(() => {
     const mine = ++countSeq.current;
+    const id = filters.length > 0 ? `count-${++countIds}` : undefined;
+    countId.current = id ?? null;
+    let running = true;
     // A reload keeps the count on screen until the new one arrives; other filters do not.
     if (countedFilters.current !== filterKey) {
       countedFilters.current = filterKey;
-      setRowCount(null);
+      setCounted(null);
     }
+    setCountState("counting");
+    const slow =
+      id === undefined
+        ? undefined
+        : setTimeout(() => {
+            if (mine === countSeq.current) setCountState("slow");
+          }, COUNT_STOP_DELAY_MS);
+    const settle = (count: RowCount | null, state: CountState) => {
+      running = false;
+      clearTimeout(slow);
+      if (countId.current === id) countId.current = null;
+      if (mine !== countSeq.current) return;
+      setCounted(count);
+      setCountState(state);
+    };
     ipc
-      .tableCount(workspaceId, object, filters, combine)
-      .then((c) => {
-        if (mine === countSeq.current) setRowCount(c);
-      })
-      .catch(() => {
-        if (mine === countSeq.current) setRowCount(null);
-      });
+      .tableCount(workspaceId, object, filters, combine, id)
+      .then((c) => settle(c, "done"))
+      .catch((e) => settle(null, toAppError(e).kind === "cancelled" ? "cancelled" : "failed"));
     return () => {
       countSeq.current++;
+      clearTimeout(slow);
+      if (countId.current === id) countId.current = null;
+      if (running && id !== undefined) stopCount(workspaceId, id);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [workspaceId, object.schema, object.name, filterKey, tick]);
+  /** The Stop of a slow count: it ends as `cancelled`. */
+  const cancelCount = useCallback(() => {
+    if (countId.current !== null) stopCount(workspaceId, countId.current);
+  }, [workspaceId]);
 
   const fullPage = (result?.rows.length ?? 0) === pageSize;
+  // After a stopped count, the page proves at least the rows up to its last one, and a
+  // page that is not full is the last one: then the count is exact.
+  const rowCount: RowCount | null =
+    counted ??
+    (countState === "cancelled" && result
+      ? { t: fullPage ? "estimate" : "exact", v: offset + result.rows.length }
+      : null);
   const pageCount = rowCount ? Math.max(1, Math.ceil((rowCount.v - startOffset) / pageSize)) : page + 1;
   // An estimate (or a capped filtered count) may be off either way: only a full page
   // offers the next one.
@@ -292,6 +344,8 @@ export function usePagedTable(
     ownLimit,
     resetLimit,
     rowCount,
+    countState,
+    cancelCount,
     sort,
     setSort,
     setSortTo,

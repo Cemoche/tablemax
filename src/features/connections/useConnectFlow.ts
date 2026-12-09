@@ -65,6 +65,14 @@ function promptFor(err: AppError, secrets: FlowSecrets, target: FlowTarget): Flo
   return null;
 }
 
+/**
+ * Whether a connect without any secret given that failed with `err` would show a prompt
+ * (a secret to type, a host key to trust): a reconnect then runs the flow (#123).
+ */
+export function flowPrompts(err: AppError, target: FlowTarget): boolean {
+  return promptFor(err, { password: null, sshSecret: null, acceptFingerprint: null }, target) !== null;
+}
+
 /** `secrets` with the prompt's answer applied. */
 function answered(secrets: FlowSecrets, prompt: FlowPrompt, value: string): FlowSecrets {
   switch (prompt.kind) {

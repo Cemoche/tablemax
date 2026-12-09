@@ -604,6 +604,31 @@ async fn pg_switch_database() {
             .await
             .unwrap_err();
         assert_eq!(e.kind, ErrorKind::Invalid, "{}", e.message);
+
+        // Reconnect (#123) stays on the switched-to database; its SQL sessions are closed.
+        let info = m.mgr.reconnect_workspace(&ws.workspace_id).await.unwrap();
+        assert_eq!(info.workspace_id, ws.workspace_id);
+        assert_eq!(info.database.as_deref(), Some(other));
+        let schemas = m
+            .mgr
+            .browse(&ws.workspace_id)
+            .await
+            .unwrap()
+            .list_schemas()
+            .await
+            .unwrap();
+        assert!(schemas.contains(&"p4_marker".to_string()), "{schemas:?}");
+        let e = m
+            .mgr
+            .execute_batch(&new_sql, vec!["select 1".into()], false, |_| {})
+            .await
+            .unwrap_err();
+        assert_eq!(e.kind, ErrorKind::NotFound, "{}", e.message);
+        let after = m.mgr.open_sql_session(&ws.workspace_id).await.unwrap();
+        assert_eq!(
+            scalar(&m.mgr, &after, "select current_database()::text").await,
+            other
+        );
         m.mgr.close_workspace(&ws.workspace_id).await.unwrap();
         admin.close().await.unwrap();
     }
