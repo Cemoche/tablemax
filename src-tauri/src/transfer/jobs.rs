@@ -251,6 +251,15 @@ impl Transfers {
         }
     }
 
+    /// Every running job with its workspace, as `(job id, workspace id)`. A job follows its
+    /// workspace: only the window that owns the workspace may act on it.
+    pub fn job_workspaces(&self) -> Vec<(String, String)> {
+        lock(&self.jobs)
+            .values()
+            .map(|j| (j.id.clone(), j.workspace_id.clone()))
+            .collect()
+    }
+
     /// Cancels every job of the workspace and waits for them to end, for at most
     /// [`CANCEL_TIMEOUT`].
     pub async fn cancel_workspace(&self, workspace_id: &str) {
