@@ -58,8 +58,6 @@ libc = "0.2"
 socket2 = "0.6"
 
 [dev-dependencies]
-# `test`: the mock runtime, for `window_guard::tests::guard_in_a_tauri_app`. Tests only.
-tauri = { version = "=2.12.4", features = ["test"] }
 tempfile = "3"
 url = "2"
 rand = "0.10"
@@ -68,6 +66,11 @@ tokio = { version = "1", features = ["time", "test-util"] }
 socket2 = "0.6"
 # The parser of the `csv` crate: the CSV reader is compared with it in a test.
 csv-core = "0.1"
+
+# `test`: the mock runtime, for `window_guard::tests::mock_app`. Tests only, and not on
+# Windows, where a test binary that builds a Tauri app does not start (see that module).
+[target.'cfg(not(windows))'.dev-dependencies]
+tauri = { version = "=2.12.4", features = ["test"] }
 
 # Small, fast release binary (https://tauri.app/concept/size/#cargo-configuration).
 [profile.release]

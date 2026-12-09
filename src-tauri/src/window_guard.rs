@@ -34,8 +34,8 @@
 //! Tauri: `tauri::ipc::Invoke` is documented as not stable, and `InvokeBody` is matched
 //! here without a catch-all arm, so `Cargo.toml` pins tauri to the exact version this was
 //! written and tested against. Moving it is a deliberate change: a new body kind then fails
-//! to compile here until it is given a rule, and `tests::guard_in_a_tauri_app` runs the
-//! guard through Tauri's own IPC entry point with two windows.
+//! to compile here until it is given a rule, and `tests::mock_app::guard_in_a_tauri_app`
+//! runs the guard through Tauri's own IPC entry point with two windows.
 
 use serde_json::Value;
 use tauri::ipc::{Invoke, InvokeBody};
@@ -616,109 +616,119 @@ pub async fn table_page(state: State<'_, SessionManager>, workspace_id: String, 
     }
 
     // ---- The guard in a Tauri app (mock runtime): invoke → window label → refusal ----
+    //
+    // Not on Windows: a test binary that builds a Tauri app imports entry points of the
+    // Common Controls library version 6, which only the manifest tauri-build embeds in the
+    // app binary selects; without it the test binary does not start at all
+    // (STATUS_ENTRYPOINT_NOT_FOUND). The guard and Tauri's IPC entry are the same code on
+    // every platform, and Linux and macOS run this.
+    #[cfg(not(windows))]
+    mod mock_app {
+        use super::*;
 
-    /// Stands for any command: it answers with the id it was handed.
-    #[tauri::command]
-    fn probe(workspace_id: String) -> String {
-        workspace_id
-    }
-
-    /// Stands for a command with a request struct.
-    #[derive(Debug, Deserialize)]
-    #[serde(rename_all = "camelCase", deny_unknown_fields)]
-    struct ProbeRequest {
-        workspace_id: String,
-        limit: u32,
-    }
-
-    #[tauri::command]
-    fn probe_request(request: ProbeRequest) -> String {
-        format!("{}:{}", request.workspace_id, request.limit)
-    }
-
-    fn invoke(
-        window: &tauri::WebviewWindow<tauri::test::MockRuntime>,
-        cmd: &str,
-        body: InvokeBody,
-    ) -> Result<String, Value> {
-        let request = tauri::webview::InvokeRequest {
-            cmd: cmd.into(),
-            callback: tauri::ipc::CallbackFn(0),
-            error: tauri::ipc::CallbackFn(1),
-            url: if cfg!(any(windows, target_os = "android")) {
-                "http://tauri.localhost"
-            } else {
-                "tauri://localhost"
-            }
-            .parse()
-            .unwrap(),
-            body,
-            headers: Default::default(),
-            invoke_key: tauri::test::INVOKE_KEY.to_string(),
-        };
-        tauri::test::get_ipc_response(window, request).map(|body| body.deserialize().unwrap())
-    }
-
-    /// Two windows of a real Tauri app (mock runtime), commands registered behind the
-    /// guard as in `lib.rs`: the caller is the window the call came from, a foreign id is
-    /// refused before the command runs, and a bytes body is refused.
-    #[test]
-    fn guard_in_a_tauri_app() {
-        // The fixture needs a runtime; the IPC calls below are synchronous.
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let Fx {
-            _dir,
-            mgr,
-            main,
-            other,
-        } = runtime.block_on(fixture());
-        let app = tauri::test::mock_builder()
-            .guarded_invoke_handler(tauri::generate_handler![probe, probe_request])
-            .build(tauri::test::mock_context(tauri::test::noop_assets()))
-            .unwrap();
-        app.manage(mgr);
-        let window = |label: &str| {
-            tauri::WebviewWindowBuilder::new(&app, label, Default::default())
-                .build()
-                .unwrap()
-        };
-        let (main_window, other_window) = (window(MAIN), window(OTHER));
-        let refused = json!({ "kind": "openInOtherWindow", "message": NOT_THIS_WINDOW });
-
-        for (caller, own, foreign) in [(&main_window, &main, &other), (&other_window, &other, &main)] {
-            let ws = |held: &Held| json!({ "workspaceId": held.workspace });
-            assert_eq!(
-                invoke(caller, "probe", InvokeBody::Json(ws(own))).as_ref(),
-                Ok(&own.workspace)
-            );
-            assert_eq!(invoke(caller, "probe", InvokeBody::Json(ws(foreign))), Err(refused.clone()));
-            // A request struct, as an object and as an array of its fields.
-            for (form, held, expected) in [
-                (json!({ "workspaceId": own.workspace, "limit": 3 }), own, None),
-                (json!([own.workspace, 3]), own, None),
-                (json!({ "workspaceId": foreign.workspace, "limit": 3 }), foreign, Some(&refused)),
-                (json!([foreign.workspace, 3]), foreign, Some(&refused)),
-            ] {
-                let answer = invoke(caller, "probe_request", InvokeBody::Json(json!({ "request": form })));
-                match expected {
-                    None => assert_eq!(answer, Ok(format!("{}:3", held.workspace))),
-                    Some(refusal) => assert_eq!(answer.as_ref(), Err(refusal)),
-                }
-            }
-            // A bytes body: refused by the guard, with its own error.
-            assert_eq!(
-                invoke(caller, "probe", InvokeBody::Raw(foreign.workspace.clone().into_bytes())),
-                Err(json!({ "kind": "invalid", "message": RAW_BODY_REFUSED }))
-            );
+        /// Stands for any command: it answers with the id it was handed.
+        #[tauri::command]
+        fn probe(workspace_id: String) -> String {
+            workspace_id
         }
-        // An id that names nothing open reaches the command, which answers it.
-        assert_eq!(
-            invoke(&main_window, "probe", InvokeBody::Json(json!({ "workspaceId": "nope" }))),
-            Ok("nope".to_string())
-        );
-        drop((main, other));
+
+        /// Stands for a command with a request struct.
+        #[derive(Debug, Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct ProbeRequest {
+            workspace_id: String,
+            limit: u32,
+        }
+
+        #[tauri::command]
+        fn probe_request(request: ProbeRequest) -> String {
+            format!("{}:{}", request.workspace_id, request.limit)
+        }
+
+        fn invoke(
+            window: &tauri::WebviewWindow<tauri::test::MockRuntime>,
+            cmd: &str,
+            body: InvokeBody,
+        ) -> Result<String, Value> {
+            let request = tauri::webview::InvokeRequest {
+                cmd: cmd.into(),
+                callback: tauri::ipc::CallbackFn(0),
+                error: tauri::ipc::CallbackFn(1),
+                url: if cfg!(any(windows, target_os = "android")) {
+                    "http://tauri.localhost"
+                } else {
+                    "tauri://localhost"
+                }
+                .parse()
+                .unwrap(),
+                body,
+                headers: Default::default(),
+                invoke_key: tauri::test::INVOKE_KEY.to_string(),
+            };
+            tauri::test::get_ipc_response(window, request).map(|body| body.deserialize().unwrap())
+        }
+
+        /// Two windows of a real Tauri app (mock runtime), commands registered behind the
+        /// guard as in `lib.rs`: the caller is the window the call came from, a foreign id is
+        /// refused before the command runs, and a bytes body is refused.
+        #[test]
+        fn guard_in_a_tauri_app() {
+            // The fixture needs a runtime; the IPC calls below are synchronous.
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let Fx {
+                _dir,
+                mgr,
+                main,
+                other,
+            } = runtime.block_on(fixture());
+            let app = tauri::test::mock_builder()
+                .guarded_invoke_handler(tauri::generate_handler![probe, probe_request])
+                .build(tauri::test::mock_context(tauri::test::noop_assets()))
+                .unwrap();
+            app.manage(mgr);
+            let window = |label: &str| {
+                tauri::WebviewWindowBuilder::new(&app, label, Default::default())
+                    .build()
+                    .unwrap()
+            };
+            let (main_window, other_window) = (window(MAIN), window(OTHER));
+            let refused = json!({ "kind": "openInOtherWindow", "message": NOT_THIS_WINDOW });
+
+            for (caller, own, foreign) in [(&main_window, &main, &other), (&other_window, &other, &main)] {
+                let ws = |held: &Held| json!({ "workspaceId": held.workspace });
+                assert_eq!(
+                    invoke(caller, "probe", InvokeBody::Json(ws(own))).as_ref(),
+                    Ok(&own.workspace)
+                );
+                assert_eq!(invoke(caller, "probe", InvokeBody::Json(ws(foreign))), Err(refused.clone()));
+                // A request struct, as an object and as an array of its fields.
+                for (form, held, expected) in [
+                    (json!({ "workspaceId": own.workspace, "limit": 3 }), own, None),
+                    (json!([own.workspace, 3]), own, None),
+                    (json!({ "workspaceId": foreign.workspace, "limit": 3 }), foreign, Some(&refused)),
+                    (json!([foreign.workspace, 3]), foreign, Some(&refused)),
+                ] {
+                    let answer = invoke(caller, "probe_request", InvokeBody::Json(json!({ "request": form })));
+                    match expected {
+                        None => assert_eq!(answer, Ok(format!("{}:3", held.workspace))),
+                        Some(refusal) => assert_eq!(answer.as_ref(), Err(refusal)),
+                    }
+                }
+                // A bytes body: refused by the guard, with its own error.
+                assert_eq!(
+                    invoke(caller, "probe", InvokeBody::Raw(foreign.workspace.clone().into_bytes())),
+                    Err(json!({ "kind": "invalid", "message": RAW_BODY_REFUSED }))
+                );
+            }
+            // An id that names nothing open reaches the command, which answers it.
+            assert_eq!(
+                invoke(&main_window, "probe", InvokeBody::Json(json!({ "workspaceId": "nope" }))),
+                Ok("nope".to_string())
+            );
+            drop((main, other));
+        }
     }
 }
