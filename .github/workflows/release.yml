@@ -435,7 +435,7 @@ jobs:
           mkdir -p "$work/mnt" "$work/root"
           hdiutil attach -nobrowse -readonly -noautoopen -mountpoint "$work/mnt" "packages/TableMax_${version}_universal.dmg"
           ditto "$work/mnt/TableMax.app" "$work/root/TableMax.app"
-          hdiutil detach "$work/mnt"
+          hdiutil detach "$work/mnt" || { sleep 2; hdiutil detach -force "$work/mnt"; }
           ln -s /Applications "$work/root/Applications"
           echo 'added after signing' > "$work/root/TableMax.app/Contents/Resources/added-after-signing.txt"
           hdiutil create -quiet -volname TableMax -srcfolder "$work/root" -format UDZO "$work/TableMax_${version}_universal.dmg"
