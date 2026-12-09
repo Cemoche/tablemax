@@ -17,6 +17,7 @@ import {
   matchesOriginal,
   parseEditorInput,
   readOnlyReason,
+  rowIdAt,
   rowKeyIssue,
   rowKeyOf,
 } from "./editing";
@@ -54,6 +55,40 @@ test("rowKeyOf is null when a key value is truncated, NULL or missing", () => {
   expect(rowKeyOf(bytesKey, columns, [int(1), int(1), int(1), nul, nul, whole], sql)).toEqual([["data", whole]]);
   expect(rowKeyOf(tableInfo(), ["id"], [int(1)], sql)).toBeNull();
   expect(rowKeyOf(tableInfo({ rowKey: null }), columns, [], sql)).toBeNull();
+});
+
+test("a NULL key value is found by the row's rowid (SQLite keys that may hold NULL)", () => {
+  const info = tableInfo({ rowKey: ["note", "line"], primaryKey: ["note", "line"], hasRowid: true });
+  const nul: CellValue = { t: "null" };
+  const row = [int(1), int(1), int(3), nul, int(0), int(0)];
+  const rowId = { column: "rowid", value: int(17) };
+  expect(rowKeyIssue(info, columns, row, sql, rowId)).toBeNull();
+  expect(rowKeyOf(info, columns, row, sql, rowId)).toEqual([
+    ["note", nul],
+    ["line", int(3)],
+    ["rowid", int(17)],
+  ]);
+  // Without a rowid the row cannot be found; a key without NULL keeps its own values.
+  expect(rowKeyIssue(info, columns, row, sql)).toBe(strings.grid.nullKey);
+  expect(rowKeyOf(info, columns, row, sql, null)).toBeNull();
+  const keyed = [int(1), int(1), int(3), text("a"), int(0), int(0)];
+  expect(rowKeyOf(info, columns, keyed, sql, rowId)).toEqual([
+    ["note", text("a")],
+    ["line", int(3)],
+  ]);
+  // A truncated key value stays unusable.
+  const long: CellValue = { t: "longText", v: { preview: "abc", len: 20000 } };
+  expect(rowKeyIssue(info, columns, [int(1), int(1), long, nul, int(0), int(0)], sql, rowId)).toBe(
+    strings.grid.truncatedKey,
+  );
+});
+
+test("rowIdAt reads a page's rowids", () => {
+  const ids = { column: "_rowid_", values: [int(4), { t: "null" } as CellValue] };
+  expect(rowIdAt(ids, 0)).toEqual({ column: "_rowid_", value: int(4) });
+  expect(rowIdAt(ids, 1)).toBeNull();
+  expect(rowIdAt(ids, 2)).toBeNull();
+  expect(rowIdAt(undefined, 0)).toBeNull();
 });
 
 test("cellEditability: generated, binary and read-only tables are not editable", () => {

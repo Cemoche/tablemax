@@ -37,6 +37,11 @@ on:
       - "src-tauri/tests/fixtures/tableplus/**"
       # The real agent test rust-tests-macos runs (it came from the SSH agent workflow).
       - "src-tauri/tests/ssh_agent_local.rs"
+      # The termination hook of macOS (#526): its Objective-C code, and the test
+      # rust-tests-macos runs on a real AppKit application.
+      - "src-tauri/src/terminate.rs"
+      - "src-tauri/src/terminate/**"
+      - "src-tauri/tests/macos_terminate.rs"
       - "package.json"
       - "pnpm-lock.yaml"
   push:
@@ -71,7 +76,7 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
-      - uses: pnpm/action-setup@v6
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           version: 10
       - uses: actions/setup-node@v7
@@ -94,10 +99,10 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.96.0
+      - uses: dtolnay/rust-toolchain@3cfd829add0beb9cf7406e52147d74ad3db19d01 # 1.96.0 (branch)
         with:
           components: clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: src-tauri
           # The runner label: windows-latest and a pinned windows-20xx share an OS type.
@@ -115,8 +120,8 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.96.0
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@3cfd829add0beb9cf7406e52147d74ad3db19d01 # 1.96.0 (branch)
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: src-tauri
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -140,15 +145,15 @@ jobs:
       TABLEMAX_TEST_AGENT_KEY_COMMENT: tablemax-ci
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.96.0
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@3cfd829add0beb9cf7406e52147d74ad3db19d01 # 1.96.0 (branch)
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: src-tauri
           # Saved from main only: a pull request's cache is scoped to it (10 GB limit).
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build the tests
         id: build
-        run: cargo test --manifest-path src-tauri/Cargo.toml --no-run --lib --test sqlite_driver --test persistence --test tableplus_import --test safety --test ssh_agent_local
+        run: cargo test --manifest-path src-tauri/Cargo.toml --no-run --lib --test sqlite_driver --test persistence --test tableplus_import --test safety --test ssh_agent_local --test macos_terminate
       # macOS runners are the scarce ones (5 at a time for the whole account): once the
       # tests are built, every test step runs even when an earlier one failed, and cargo
       # goes on after a failing test binary, so that one run shows every failure.
@@ -157,6 +162,13 @@ jobs:
       - name: Integration tests without a server
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: cargo test --manifest-path src-tauri/Cargo.toml --no-fail-fast --test sqlite_driver --test persistence --test tableplus_import --test safety
+      # Dock ▸ Quit, Apple events and log out (#526): `applicationShouldTerminate:` added to
+      # tao's delegate, asked by `terminate:` on a real AppKit app that Tauri builds. No
+      # libtest harness (AppKit needs the main thread); it ends itself, or its watchdog does.
+      - name: Termination hook on a real AppKit app
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        timeout-minutes: 5
+        run: cargo test --manifest-path src-tauri/Cargo.toml --test macos_terminate
       # The keyring crate (4.2: apple-native-keyring-store, feature "keychain") passes the
       # default keychain of the user domain to every call it makes. The tests get a keychain
       # of their own: created for this job under RUNNER_TEMP (create-keychain also adds it

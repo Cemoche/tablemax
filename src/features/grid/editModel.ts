@@ -9,6 +9,7 @@ import {
   isTruncated,
   type GridCaps,
   readOnlyReason,
+  rowIdAt,
   rowKeyIssue,
   rowKeyOf,
 } from "./editing";
@@ -137,14 +138,15 @@ export function buildGridModel(
       (i): DisplayRow => ({ kind: "insert", tempId: i.tempId, values: i.values }),
     ),
     ...data.rows.map((r, index): DisplayRow => {
-      const key = info ? rowKeyOf(info, columns, r, caps) : null;
+      const rowId = rowIdAt(data.rowIds, index);
+      const key = info ? rowKeyOf(info, columns, r, caps, rowId) : null;
       const keyId = key ? rowKeyId(key) : null;
       return {
         kind: "row",
         index,
         key,
         keyId,
-        keyIssue: info && tableEditable ? rowKeyIssue(info, columns, r, caps) : null,
+        keyIssue: info && tableEditable ? rowKeyIssue(info, columns, r, caps, rowId) : null,
         deleted: keyId !== null && pending?.deletes[keyId] !== undefined,
         edit: keyId !== null ? (pending?.edits[keyId] ?? null) : null,
       };

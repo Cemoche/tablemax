@@ -1417,9 +1417,8 @@ async fn export_rows_by_a_two_column_key() {
     }
 }
 
-/// A key whose loaded value can find another row (MySQL / MariaDB FLOAT shown rounded,
-/// SQLite without type affinity) is refused before anything is written, instead of
-/// exporting the wrong row.
+/// A key whose loaded value can find another row (MySQL / MariaDB FLOAT shown rounded) is
+/// refused before anything is written, instead of exporting the wrong row.
 #[tokio::test]
 async fn selected_rows_by_a_loose_key_are_refused() {
     for fx in all_fixtures().await {
@@ -1431,7 +1430,6 @@ async fn selected_rows_by_a_loose_key_are_refused() {
                 // What the grid shows (and loads) for row 'a'.
                 CellValue::Float(123457.0),
             ),
-            DriverKind::Sqlite => ("(k PRIMARY KEY, v TEXT)", "(42, 'a'), ('42', 'b')", CellValue::Int(42)),
             _ => continue,
         };
         let t = fx.q("loose");
@@ -1462,6 +1460,67 @@ async fn selected_rows_by_a_loose_key_are_refused() {
             )
             .await;
         assert_eq!(text, "v\na\nb\n", "{k:?}");
+    }
+}
+
+/// SQLite keys compared by storage class (#529): a STRICT table's `ANY` key and a key
+/// without type affinity can hold both the integer 42 and the text '42'; exporting the
+/// selected integer row exports that row, never the text one (one-column `IN` list and
+/// two-column key alike).
+#[tokio::test]
+async fn selected_rows_by_an_untyped_or_any_key_export_exactly_their_row() {
+    let fx = sqlite_fixture().await;
+    for (name, create) in [
+        ("strict_any", "(k ANY PRIMARY KEY, v TEXT) STRICT"),
+        ("untyped", "(k PRIMARY KEY, v TEXT)"),
+        (
+            "pair_any",
+            "(k ANY, j INTEGER, v TEXT, PRIMARY KEY (k, j)) STRICT",
+        ),
+    ] {
+        let t = fx.q(name);
+        fx.run(&format!("CREATE TABLE {t} {create}")).await;
+        let pair = name == "pair_any";
+        let rows = if pair {
+            "(42, 1, 'int'), ('42', 1, 'text'), (1.5, 1, 'real'), ('1.5', 1, 'text real')"
+        } else {
+            "(42, 'int'), ('42', 'text'), (1.5, 'real'), ('1.5', 'text real')"
+        };
+        fx.run(&format!("INSERT INTO {t} VALUES {rows}")).await;
+        let key = |v: CellValue| {
+            let mut k = vec![("k".to_string(), v)];
+            if pair {
+                k.push(("j".into(), CellValue::Int(1)));
+            }
+            RowKey(k)
+        };
+        for (loaded, want) in [
+            (CellValue::Int(42), "int"),
+            (CellValue::Text("42".into()), "text"),
+            (CellValue::Float(1.5), "real"),
+            (CellValue::Text("1.5".into()), "text real"),
+        ] {
+            let target = fx.target(&format!("{name}-{want}.csv"));
+            let (last, _) = fx
+                .export(
+                    ExportRequest {
+                        source: ExportSource::Rows {
+                            object: fx.obj(name),
+                            columns: s(&["v"]),
+                            keys: vec![key(loaded.clone())],
+                        },
+                        format: csv_lf(""),
+                    },
+                    &target,
+                )
+                .await;
+            assert_eq!(finished_rows(&last), 1, "{name} {loaded:?}: {last:?}");
+            assert_eq!(
+                std::fs::read_to_string(&target).unwrap(),
+                format!("v\n{want}\n"),
+                "{name} {loaded:?}"
+            );
+        }
     }
 }
 

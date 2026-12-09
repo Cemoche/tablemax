@@ -111,33 +111,48 @@ out; lines it resolved in part keep only what is still open.
 
 ## Deferred (Task 3)
 
-- SQLite rows whose primary key (not `INTEGER PRIMARY KEY`) is NULL cannot be edited
-  ("row has a NULL key"); a rowid fallback needs `rowid` in `RowKey`.
-- MySQL `FLOAT` (single precision) key columns: the loaded value never compares equal, so
-  edits by such a key end as "the row was deleted or its key changed since it was loaded"
-  (nothing written). `DOUBLE` is fine.
-- SQLite column without type affinity holding an integer key: compared with bound text,
-  it reports a false stale row. A PG `BEFORE` trigger returning NULL is reported as a stale
-  row too.
+- Resolved by #46: a SQLite row whose primary key (not `INTEGER PRIMARY KEY`) holds NULL
+  is edited by its rowid (the page selects it under a fixed alias and hands it over apart
+  from the columns, taken out by position: SQLite names every rowid alias `rowid` in a
+  result; `RowKey` ends with it, `k IS NULL AND rowid = …`; WITHOUT ROWID tables refuse a
+  rowid: their key is NOT NULL; with columns named `rowid`, `_rowid_` and `oid` no rowid
+  is reachable and such a row is refused). A key column without type affinity, or
+  declared `ANY` (STRICT tables keep the storage class there), is compared by the storage
+  class it was loaded with (`CAST(? AS INTEGER) + 0`: the integer 42, never the text
+  '42'). An UPDATE /
+  DELETE a trigger or rule skipped (PG `BEFORE` trigger returning NULL, SQLite
+  `RAISE(IGNORE)`) says so instead of "stale row" (probed in the transaction).
+- MySQL `FLOAT` (single precision) key columns: refused since #46 ("row key column k is
+  FLOAT: …"). MySQL 8.4 and MariaDB 11.4 show a FLOAT rounded to 6 significant digits
+  (123456.789, 123456.8 and 123457 all read `123457`), so no comparison with the loaded
+  value is exact: compared as a FLOAT it even hit the `123457` row when another was
+  edited. Editing them would need the exact value loaded with the page. `DOUBLE` is fine.
 - PostgreSQL's asynchronous cancel could hit the next statement on the same connection:
   since #45 a cancel waits for the server to close the request's connection (TCP routes;
   not over a Unix socket). The failed-ROLLBACK paths are untested (the reconnect after
   them is). (A cancel that lands on
   the COMMIT itself is now reported as an unknown outcome.)
-- `suggests_schema_change` matches English error messages: a localized PostgreSQL server
-  does not invalidate the cached metadata after a schema change (the user can refresh).
-- The 16 MiB cap of `cell_value` is not tested on MySQL / MariaDB (inserting 17 MiB
-  depends on `max_allowed_packet`).
+- Resolved by #46: `suggests_schema_change` reads the SQLSTATE of PostgreSQL and MySQL /
+  MariaDB errors (`AppError::code`, never serialized), so a localized server invalidates
+  the cached metadata too (SQLite and SQL Server keep the English messages); the 16 MiB
+  cap of `cell_value` is tested on MySQL / MariaDB (MariaDB's 16 MiB
+  `max_allowed_packet` raised by the test for its insert).
 - The MySQL SQL preview always doubles backslashes (right under the default sql_mode;
   shows them doubled under `NO_BACKSLASH_ESCAPES`). The PostgreSQL preview should emit
   `E'…'` for backslashes and bytes, like the frontend copy, whatever
   `standard_conforming_strings` says.
 - `dml.rs` mixes statement building and apply bookkeeping.
-- PG arrays of a domain with a modifier (`d5[]` over `varchar(5)`) are still cast to the
-  domain's array type (the element modifier applies on the cast).
-- The first commit after a MySQL server killed an idle browse connection fails with
-  `ConnectionLost` (the client only learns it then) and is shown as an unknown outcome,
-  though nothing was sent; the reload rebuilds the connection.
+- Resolved by #46: PG arrays of a domain (`d5[]` over `varchar(5)`) are written cast to
+  the element's base type (`character varying[]`), the column applying the modifier. No
+  `=` compares `d5[]` with `character varying[]`: a row key is compared with the loaded
+  value cast to the column's own type (`type_name`; the bare column keeps its index), a
+  filter casts the column to the base type (exact: a too-long value matches nothing; the
+  index of an array of a domain is not used by such a filter). Arrays of a domain over an
+  array keep the domain's type. The first commit after a server closed the idle browse
+  connection finds it before sending any change (`dml::NOTHING_SENT`) and runs once more
+  on a fresh connection to the same database (only while the lost connection is still
+  the workspace's; `switch_database` is refused while a commit runs); a connection lost
+  after a change may have been sent stays an unknown outcome and is never retried.
 
 ## Deferred (Task 4)
 
