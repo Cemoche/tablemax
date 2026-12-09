@@ -107,8 +107,7 @@ use super::cancel::StatementCancel;
 use super::catalog::{Catalog, CatalogColumn, DbRoutine, RoutineKind, group_rows};
 use super::dml::{self, ApplyOutcome};
 use super::meta::{
-    ColumnInfo, ForeignKeyInfo, IndexInfo, TableInfo, derive_row_key, index_order,
-    object_not_found,
+    ColumnInfo, ForeignKeyInfo, IndexInfo, TableInfo, derive_row_key, index_order, object_not_found,
 };
 use super::query::{SqlParam, Statement, is_binary};
 use super::sql::{qualified, quote_ident};
@@ -2344,9 +2343,10 @@ fn normalize_default(
 /// `COLUMN_TYPE` in MySQL 8.0.19+'s form, the same for MySQL and MariaDB: the display width
 /// MariaDB and older MySQL write on integer types (`int(11)`, `bigint(20) unsigned`,
 /// `year(4)`) is dropped, as MySQL 8 does, since it changes nothing stored or compared.
-/// Kept where it means something: `tinyint(1)`, the boolean convention clients and
-/// connectors rely on (MySQL 8 keeps it too), any width of a ZEROFILL column (it pads the
-/// value shown), and MariaDB's `year(2)`.
+/// Kept where it means something, as MySQL 8 keeps it: a signed `tinyint(1)`, the boolean
+/// convention clients and connectors rely on (`tinyint(1) unsigned` reads `tinyint
+/// unsigned`), and any width of a ZEROFILL column (it pads the value shown); and MariaDB's
+/// `year(2)`, a type of its own.
 pub(crate) fn integer_type(column_type: &str) -> String {
     let Some((base, rest)) = column_type.split_once('(') else {
         return column_type.to_string();
@@ -2359,11 +2359,13 @@ pub(crate) fn integer_type(column_type: &str) -> String {
         kind.as_str(),
         "tinyint" | "smallint" | "mediumint" | "int" | "integer" | "bigint"
     );
-    let zerofill = after
-        .split_whitespace()
-        .any(|w| w.eq_ignore_ascii_case("zerofill"));
-    let keep = zerofill
-        || (kind == "tinyint" && width.trim() == "1")
+    let has = |word: &str| {
+        after
+            .split_whitespace()
+            .any(|w| w.eq_ignore_ascii_case(word))
+    };
+    let keep = has("zerofill")
+        || (kind == "tinyint" && width.trim() == "1" && !has("unsigned"))
         || (kind == "year" && width.trim() != "4");
     if keep || !(integer || kind == "year") {
         return column_type.to_string();
@@ -2451,7 +2453,9 @@ fn my_index_definition(
         _ => String::new(),
     };
     if primary {
-        return Some(format!("ALTER TABLE {table} ADD PRIMARY KEY ({parts}){using}"));
+        return Some(format!(
+            "ALTER TABLE {table} ADD PRIMARY KEY ({parts}){using}"
+        ));
     }
     let kind = match method.as_str() {
         "FULLTEXT" => "FULLTEXT ",
@@ -3373,9 +3377,13 @@ mod tests {
             ("year(4)", "year"),
             // The width means something there: kept.
             ("tinyint(1)", "tinyint(1)"),
-            ("tinyint(1) unsigned", "tinyint(1) unsigned"),
+            // MySQL 8 keeps the boolean width only when signed.
+            ("tinyint(1) unsigned", "tinyint unsigned"),
             ("int(5) unsigned zerofill", "int(5) unsigned zerofill"),
-            ("tinyint(3) unsigned zerofill", "tinyint(3) unsigned zerofill"),
+            (
+                "tinyint(3) unsigned zerofill",
+                "tinyint(3) unsigned zerofill",
+            ),
             ("year(2)", "year(2)"),
             // Not integer types.
             ("decimal(10,2)", "decimal(10,2)"),
@@ -3420,7 +3428,9 @@ mod tests {
         ];
         assert_eq!(
             my_index_definition(t, "i`1", false, true, "BTREE", &parts).as_deref(),
-            Some("CREATE UNIQUE INDEX `i``1` ON `d`.`t``x` (`a``b`(10), `c` DESC, (lower(`c`))) USING BTREE")
+            Some(
+                "CREATE UNIQUE INDEX `i``1` ON `d`.`t``x` (`a``b`(10), `c` DESC, (lower(`c`))) USING BTREE"
+            )
         );
         assert_eq!(
             my_index_definition(t, "PRIMARY", true, true, "BTREE", &parts[1..2]).as_deref(),
@@ -3440,7 +3450,10 @@ mod tests {
         );
         // A part neither column nor expression: no definition rather than a wrong one.
         let unknown = [part(None, None, None, false)];
-        assert_eq!(my_index_definition(t, "u", false, false, "BTREE", &unknown), None);
+        assert_eq!(
+            my_index_definition(t, "u", false, false, "BTREE", &unknown),
+            None
+        );
         assert_eq!(unknown[0].shown(), "(expression)");
         assert_eq!(parts[2].shown(), "(lower(`c`))");
     }

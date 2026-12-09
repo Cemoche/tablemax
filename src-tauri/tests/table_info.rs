@@ -994,8 +994,10 @@ async fn mysql_index_definitions() {
         assert_eq!(
             lower.definition.as_deref(),
             Some(
-                format!("CREATE UNIQUE INDEX `fx_lower` ON `{s}`.`fx` ((lower(`code`))) USING BTREE")
-                    .as_str()
+                format!(
+                    "CREATE UNIQUE INDEX `fx_lower` ON `{s}`.`fx` ((lower(`code`))) USING BTREE"
+                )
+                .as_str()
             )
         );
         // The expression is no column, even one named like it.
@@ -1004,8 +1006,8 @@ async fn mysql_index_definitions() {
 }
 
 /// The same DDL reads the same on MySQL and MariaDB (#52). Integer display widths are
-/// dropped as MySQL 8.0.19+ does (`int(11)` → `int`), except `tinyint(1)` (the boolean
-/// convention) and ZEROFILL columns (the width pads the value); RESTRICT reads NO ACTION
+/// dropped as MySQL 8.0.19+ does (`int(11)` → `int`), except a signed `tinyint(1)` (the
+/// boolean convention) and ZEROFILL columns (the width pads the value); RESTRICT reads NO ACTION
 /// (one immediate check in InnoDB, synonyms in MariaDB).
 #[tokio::test]
 async fn mysql_and_mariadb_report_the_same_actions_and_integer_types() {
@@ -1039,7 +1041,8 @@ async fn mysql_and_mariadb_report_the_same_actions_and_integer_types() {
                 ("t", "tinyint"),
                 ("t4", "tinyint"),
                 ("flag", "tinyint(1)"),
-                ("flag_u", "tinyint(1) unsigned"),
+                // MySQL 8 keeps the boolean width only when signed.
+                ("flag_u", "tinyint unsigned"),
                 ("yes", "tinyint(1)"),
                 ("z", "int(5) unsigned zerofill"),
                 ("y", "year"),

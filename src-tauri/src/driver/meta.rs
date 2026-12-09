@@ -15,8 +15,8 @@ pub struct ColumnInfo {
     /// PostgreSQL: `format_type` (`character varying(20)[]`, `timestamp with time zone`,
     /// an enum or domain off the search path schema-qualified); MySQL/MariaDB:
     /// `COLUMN_TYPE` in MySQL 8.0.19+'s form on both (`int(11)` → `int`, `year(4)` →
-    /// `year`; `tinyint(1)` and ZEROFILL widths kept, see `mysql::integer_type`); SQLite: the
-    /// declared type.
+    /// `year`; a signed `tinyint(1)` and ZEROFILL widths kept, see `mysql::integer_type`);
+    /// SQLite: the declared type.
     pub type_name: String,
     /// The type without its modifier, for casting a value compared with or written to the
     /// column (a cast to `varchar(5)` / `numeric(12,2)` would truncate or round it first;
