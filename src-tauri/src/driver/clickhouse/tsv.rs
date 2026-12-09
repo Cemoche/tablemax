@@ -2379,11 +2379,12 @@ mod tests {
         body.extend(b"0\n".repeat(100_000));
         body.extend_from_slice(real!("exc1-tail"));
         let want = "Code: 395. DB::Exception: Value passed to 'throwIf' function is non-zero: while executing 'FUNCTION throwIf(equals(__table1.number, 100000_UInt32) :: 0) -> throwIf(equals(__table1.number, 100000_UInt32)) UInt8 : 1'. (FUNCTION_THROW_IF_VALUE_IS_NON_ZERO)";
-        for max in [99_999, 100_000, 100_001, 100_002] {
+        // The caller reads chunk by chunk and stops when the decoder is full.
+        let read = |max: usize, chunk: usize| {
             let mut d = TsvDecoder::new(Fidelity::Preview, Some(max));
             let mut kept = 0;
             let mut end = BodyEnd::Broken;
-            for c in body.chunks(4096) {
+            for c in body.chunks(chunk) {
                 d.push(c).unwrap();
                 kept += d.take_rows().len();
                 if d.is_full() {
@@ -2391,16 +2392,18 @@ mod tests {
                     break;
                 }
             }
-            let got = d.finish(end, None);
-            if max < 100_000 {
-                // Full before the exception: the rows shown are all real rows.
-                assert_eq!(kept, max);
-                assert!(got.is_ok());
-            } else {
-                let e = got.unwrap_err();
-                assert_eq!((e.kind, e.message.as_str()), (ErrorKind::Query, want), "{max}");
+            d.finish(end, None).map(|(_, rest)| kept + rest.len()).map_err(err)
+        };
+        let failed = Err((ErrorKind::Query, want.to_string()));
+        for max in [100_000, 100_001, 100_002] {
+            for chunk in [2, 4096, 1 << 20] {
+                assert_eq!(read(max, chunk), failed, "max {max}, chunk {chunk}");
             }
         }
+        // Full one row before the exception: the rows shown are all real rows when the caller
+        // stopped before the exception came; when it came in the same chunk, the error.
+        assert_eq!(read(99_999, 2), Ok(99_999));
+        assert_eq!(read(99_999, 4096), failed);
         let rows3 = "Code: 395. DB::Exception: Value passed to 'throwIf' function is non-zero: while executing 'FUNCTION throwIf(equals(__table1.number, 3_UInt8) :: 0) -> throwIf(equals(__table1.number, 3_UInt8)) UInt8 : 2'. (FUNCTION_THROW_IF_VALUE_IS_NON_ZERO)";
         let tab = "Code: 395. DB::Exception: boom here\nline2: while executing 'FUNCTION throwIf(equals(__table1.number, 3_UInt8) :: 0, 'boom\\there\\nline2'_String :: 2) -> throwIf(equals(__table1.number, 3_UInt8), 'boom\\there\\nline2'_String) UInt8 : 3'. (FUNCTION_THROW_IF_VALUE_IS_NON_ZERO)";
         for (body, want) in [(real!("exc_s"), rows3), (real!("exc_tab"), tab)] {
