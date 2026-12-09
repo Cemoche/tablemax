@@ -102,6 +102,12 @@ export type SessionTab = (
    * state either: a restored board never runs its queries by itself.
    */
   | { kind: "board"; boardId: string | null }
+  /**
+   * An ER diagram tab: the schema it draws, and `title` (optional) when the user renamed it.
+   * Nothing of the graph is stored: the tab reads the schema again once its workspace is
+   * connected.
+   */
+  | { kind: "diagram"; schema: string; title?: string }
 ) & { pane?: 1 };
 
 /**
@@ -247,6 +253,11 @@ export function snapshot(
       ...(ahead.length > 0 ? { ahead } : {}),
     };
   };
+  const diagramTab = (t: Extract<Tab, { kind: "diagram" }>): SessionTab => ({
+    kind: "diagram",
+    schema: t.schema,
+    ...(t.title !== strings.diagram.tab.title(t.schema) ? { title: t.title } : {}),
+  });
   return {
     version: 1,
     activeWorkspaceIndex: index(workspaces.findIndex((w) => w.id === state.activeWorkspaceId)),
@@ -259,6 +270,7 @@ export function snapshot(
       tabs: w.tabs.map((t): SessionTab => {
         if (t.kind === "table") return tableTab(t);
         if (t.kind === "board") return { kind: "board", boardId: t.boardId };
+        if (t.kind === "diagram") return diagramTab(t);
         const autoLimit = sources.autoLimit?.[t.id];
         return {
           kind: "query",
@@ -296,7 +308,13 @@ const isRowLimit = (v: unknown): v is number | null =>
   v === null || isInt(v, SETTINGS_BOUNDS.autoLimitValue.min, SETTINGS_BOUNDS.autoLimitValue.max);
 
 /** Tab kinds this version restores; another string kind is skipped. */
-const KNOWN_TAB_KINDS = ["table", "query", "board"];
+const KNOWN_TAB_KINDS = [
+  "table",
+  "query",
+  "board",
+  // ER diagrams, Task 8
+  "diagram",
+];
 
 /** Every filter operator this version can send (the type makes the list complete). */
 const FILTER_OPS = new Set<string>(
@@ -400,6 +418,13 @@ function parseTab(v: unknown): SessionTab | null {
     if (!isStrOrNull(v.boardId)) return null;
     return { kind: "board", boardId: isBoardId(v.boardId) ? v.boardId : null };
   }
+  if (v.kind === "diagram") {
+    if (typeof v.schema !== "string" || v.schema === "") return null;
+    if (v.title !== undefined && typeof v.title !== "string") return null;
+    // A blank title is no title: the tab is named after its schema again.
+    const title = typeof v.title === "string" && v.title.trim() !== "" ? v.title : null;
+    return { kind: "diagram", schema: v.schema, ...(title !== null ? { title } : {}) };
+  }
   return null;
 }
 
@@ -430,6 +455,8 @@ function parseWorkspace(v: unknown): SessionWorkspace | null {
   let activeTabIndex: number | null = null;
   let otherActiveTabIndex: number | null = null;
   let board = false;
+  /** ER diagrams: the place in `tabs` of each schema's diagram tab (one per schema). */
+  const diagrams = new Map<string, number>();
   for (const [i, t] of v.tabs.entries()) {
     if (isObj(t) && typeof t.kind === "string" && !KNOWN_TAB_KINDS.includes(t.kind)) continue;
     const tab = parseTab(t);
@@ -439,6 +466,15 @@ function parseWorkspace(v: unknown): SessionWorkspace | null {
       if (board) continue;
       board = true;
     }
+    // ER diagrams: a second tab of a schema (a hand-edited document) is skipped, and stands
+    // for the first where it was the active one.
+    const first = tab.kind === "diagram" ? diagrams.get(tab.schema) : undefined;
+    if (first !== undefined) {
+      if (i === active) activeTabIndex = first;
+      if (i === split?.otherActiveTabIndex) otherActiveTabIndex = first;
+      continue;
+    }
+    if (tab.kind === "diagram") diagrams.set(tab.schema, tabs.length);
     if (i === active) activeTabIndex = tabs.length;
     if (i === split?.otherActiveTabIndex) otherActiveTabIndex = tabs.length;
     // Any other `pane`, or one without a split, is dropped: the tab is in the first pane.
@@ -529,6 +565,9 @@ function restoredWorkspaces(
       }
       // A new id, like every restored tab: no run state of an earlier tab is ever its own.
       if (t.kind === "board") return { id, kind: "board", title: strings.boards.tabTitle, boardId: t.boardId };
+      if (t.kind === "diagram") {
+        return { id, kind: "diagram", title: t.title ?? strings.diagram.tab.title(t.schema), schema: t.schema };
+      }
       if (t.autoLimit !== undefined) autoLimit.set(id, t.autoLimit);
       return {
         id,
