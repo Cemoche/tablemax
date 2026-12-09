@@ -15,6 +15,8 @@
 //!   list and the kill matches no row ("no such process"), whatever happened in between.
 //!   MySQL and MariaDB give no start time (`Time` is the time in the current state): a
 //!   target there is its id alone, which the servers do not reuse before 2^32 connections.
+//!   Behind a proxy (ProxySQL, MaxScale) a MySQL connection id may not name a backend
+//!   thread at all: the list and `KILL` then speak of the proxy's sessions, or fail.
 //! - The session that lists is not in its own list and cannot be a kill target (checked
 //!   before sending, and on PostgreSQL again inside the statement).
 //! - The statement text of a process is other users' data: it is cut like a cell
@@ -232,7 +234,9 @@ pub async fn list(s: &dyn Session) -> AppResult<ProcessList> {
                 truncated: rs.truncated,
             })
         }
-        Dialect::Sqlite | Dialect::SqlServer => Err(unsupported(s.dialect())),
+        Dialect::Sqlite | Dialect::SqlServer | Dialect::ClickHouse => {
+            Err(unsupported(s.dialect()))
+        }
     }
 }
 
@@ -242,8 +246,8 @@ pub async fn list(s: &dyn Session) -> AppResult<ProcessList> {
 /// MariaDB a start, which they cannot check) and for a dialect without a process list
 /// here (SQLite, SQL Server).
 ///
-/// PostgreSQL: one statement checks and kills, `SELECT pg_terminate_backend(pid) FROM
-/// pg_stat_activity WHERE pid = N AND <PG_STARTED> = S AND pid <> pg_backend_pid()`
+/// PostgreSQL: one statement checks and kills, `SELECT pg_catalog.pg_terminate_backend(pid) FROM
+/// pg_catalog.pg_stat_activity WHERE pid = N AND <PG_STARTED> = S AND pid <> pg_catalog.pg_backend_pid()`
 /// (`pg_cancel_backend` for Kill Query): no row when the pid is gone, belongs to another
 /// session now, or is the session running the kill (also behind a pooler that hands the
 /// statement to another server connection).
@@ -271,12 +275,12 @@ pub fn kill_sql(dialect: Dialect, target: &KillTarget, action: KillAction) -> Ap
                 }
             };
             let function = match action {
-                KillAction::Query => "pg_cancel_backend",
-                KillAction::Connection => "pg_terminate_backend",
+                KillAction::Query => "pg_catalog.pg_cancel_backend",
+                KillAction::Connection => "pg_catalog.pg_terminate_backend",
             };
             Ok(format!(
-                "SELECT {function}(pid) FROM pg_stat_activity WHERE pid = {id} \
-                 AND {PG_STARTED} = {started} AND pid <> pg_backend_pid()"
+                "SELECT {function}(pid) FROM pg_catalog.pg_stat_activity WHERE pid = {id} \
+                 AND {PG_STARTED} = {started} AND pid <> pg_catalog.pg_backend_pid()"
             ))
         }
         Dialect::MySql => {
@@ -293,7 +297,7 @@ pub fn kill_sql(dialect: Dialect, target: &KillTarget, action: KillAction) -> Ap
                 KillAction::Connection => format!("KILL CONNECTION {id}"),
             })
         }
-        Dialect::Sqlite | Dialect::SqlServer => Err(unsupported(dialect)),
+        Dialect::Sqlite | Dialect::SqlServer | Dialect::ClickHouse => Err(unsupported(dialect)),
     }
 }
 
@@ -498,7 +502,7 @@ async fn not_signalled(
         return (gone.0, gone.1, None);
     };
     let sql = format!(
-        "SELECT count(*) FROM pg_stat_activity WHERE pid = {} AND {PG_STARTED} = {started}",
+        "SELECT pg_catalog.count(*) FROM pg_catalog.pg_stat_activity WHERE pid = {} AND {PG_STARTED} = {started}",
         target.id
     );
     match s.execute(&sql).await {
@@ -550,9 +554,11 @@ fn kill_error(dialect: Dialect, e: AppError) -> (KillOutcomeKind, String) {
 /// The process id of `s` itself.
 async fn own_id(s: &dyn Session) -> AppResult<u64> {
     let sql = match s.dialect() {
-        Dialect::Postgres => "SELECT pg_backend_pid()",
+        Dialect::Postgres => "SELECT pg_catalog.pg_backend_pid()",
         Dialect::MySql => "SELECT CONNECTION_ID()",
-        Dialect::Sqlite | Dialect::SqlServer => return Err(unsupported(s.dialect())),
+        Dialect::Sqlite | Dialect::SqlServer | Dialect::ClickHouse => {
+            return Err(unsupported(s.dialect()));
+        }
     };
     let rs = rows(s.execute(sql).await?)?;
     rs.rows
@@ -572,13 +578,13 @@ fn rows(outcome: StatementOutcome) -> AppResult<ResultSet> {
 /// statement text is cut by the server too; the start is [`PG_STARTED`].
 fn pg_list_sql() -> String {
     format!(
-        "SELECT pid, {PG_STARTED} AS started, usename, host(client_addr) AS client_addr, \
+        "SELECT pid, {PG_STARTED} AS started, usename, pg_catalog.host(client_addr) AS client_addr, \
          client_port, datname, application_name, state, wait_event_type, wait_event, \
-         floor(extract(epoch FROM clock_timestamp() - \
+         pg_catalog.floor(extract(epoch FROM pg_catalog.clock_timestamp() - \
          CASE WHEN state = 'active' THEN query_start ELSE state_change END))::bigint AS seconds, \
-         floor(extract(epoch FROM clock_timestamp() - xact_start))::bigint AS transaction_seconds, \
-         left(query, {TEXT_PREVIEW_CHARS}) AS query, backend_type \
-         FROM pg_stat_activity WHERE pid <> pg_backend_pid() ORDER BY pid"
+         pg_catalog.floor(extract(epoch FROM pg_catalog.clock_timestamp() - xact_start))::bigint AS transaction_seconds, \
+         pg_catalog.left(query, {TEXT_PREVIEW_CHARS}) AS query, backend_type \
+         FROM pg_catalog.pg_stat_activity WHERE pid <> pg_catalog.pg_backend_pid() ORDER BY pid"
     )
 }
 
@@ -875,9 +881,9 @@ mod tests {
     /// `kill_sql` of a PostgreSQL target with start 99.
     fn pg_sql(function: &str, id: u64) -> String {
         format!(
-            "SELECT {function}(pid) FROM pg_stat_activity WHERE pid = {id} \
+            "SELECT {function}(pid) FROM pg_catalog.pg_stat_activity WHERE pid = {id} \
              AND (extract(epoch FROM backend_start)*1000000)::bigint = 99 \
-             AND pid <> pg_backend_pid()"
+             AND pid <> pg_catalog.pg_backend_pid()"
         )
     }
 
@@ -888,15 +894,15 @@ mod tests {
         // session itself, and kills; the start expression is the list's.
         assert_eq!(
             kill_sql(Dialect::Postgres, &target, KillAction::Query).unwrap(),
-            "SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE pid = 1234 \
+            "SELECT pg_catalog.pg_cancel_backend(pid) FROM pg_catalog.pg_stat_activity WHERE pid = 1234 \
              AND (extract(epoch FROM backend_start)*1000000)::bigint = 1765200000123456 \
-             AND pid <> pg_backend_pid()"
+             AND pid <> pg_catalog.pg_backend_pid()"
         );
         assert_eq!(
             kill_sql(Dialect::Postgres, &target, KillAction::Connection).unwrap(),
-            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE pid = 1234 \
+            "SELECT pg_catalog.pg_terminate_backend(pid) FROM pg_catalog.pg_stat_activity WHERE pid = 1234 \
              AND (extract(epoch FROM backend_start)*1000000)::bigint = 1765200000123456 \
-             AND pid <> pg_backend_pid()"
+             AND pid <> pg_catalog.pg_backend_pid()"
         );
         assert!(pg_list_sql().contains(&format!("{PG_STARTED} AS started")));
         assert_eq!(
@@ -915,9 +921,9 @@ mod tests {
                 KillAction::Query
             )
             .unwrap(),
-            "SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE pid = 2147483647 \
+            "SELECT pg_catalog.pg_cancel_backend(pid) FROM pg_catalog.pg_stat_activity WHERE pid = 2147483647 \
              AND (extract(epoch FROM backend_start)*1000000)::bigint = 9007199254740991 \
-             AND pid <> pg_backend_pid()"
+             AND pid <> pg_catalog.pg_backend_pid()"
         );
         assert_eq!(
             kill_sql(Dialect::MySql, &my(u32::MAX as u64), KillAction::Connection).unwrap(),
@@ -930,9 +936,12 @@ mod tests {
                     (e.kind, e.message.as_str()),
                     (ErrorKind::Invalid, NO_PROCESSES)
                 );
-                // Not a `KILL` by default: SQL Server is not part of the Process List.
-                let e = kill_sql(Dialect::SqlServer, &target, action).unwrap_err();
-                assert_eq!(e.kind, ErrorKind::Invalid);
+                // Not a `KILL` by default: SQL Server and ClickHouse are not part of the
+                // Process List.
+                for d in [Dialect::SqlServer, Dialect::ClickHouse] {
+                    let e = kill_sql(d, &target, action).unwrap_err();
+                    assert_eq!(e.kind, ErrorKind::Invalid, "{d:?}");
+                }
             }
         }
     }
@@ -1043,15 +1052,17 @@ mod tests {
 
     #[tokio::test]
     async fn an_unsupported_dialect_is_sent_nothing() {
-        let s = Scripted::new(Dialect::SqlServer, vec![]);
-        assert_eq!(list(&s).await.unwrap_err().kind, ErrorKind::Invalid);
-        for action in [KillAction::Query, KillAction::Connection] {
-            for targets in [vec![my(1234)], vec![]] {
-                let e = kill(&s, &targets, action, &go()).await.unwrap_err();
-                assert_eq!(e.kind, ErrorKind::Invalid);
+        for d in [Dialect::SqlServer, Dialect::ClickHouse] {
+            let s = Scripted::new(d, vec![]);
+            assert_eq!(list(&s).await.unwrap_err().kind, ErrorKind::Invalid);
+            for action in [KillAction::Query, KillAction::Connection] {
+                for targets in [vec![my(1234)], vec![]] {
+                    let e = kill(&s, &targets, action, &go()).await.unwrap_err();
+                    assert_eq!(e.kind, ErrorKind::Invalid, "{d:?}");
+                }
             }
+            assert!(s.sent().is_empty(), "{d:?}: {:?}", s.sent());
         }
-        assert!(s.sent().is_empty(), "{:?}", s.sent());
     }
 
     #[test]
@@ -1493,14 +1504,44 @@ mod tests {
         assert_eq!((got[1].idle, got[1].running), (false, true));
     }
 
+    /// Every function and relation the PostgreSQL statements name is `pg_catalog.`'s: a
+    /// role whose `search_path` puts a writable schema first cannot have a planted
+    /// `pg_terminate_backend` (or `left`) run instead. `extract(… FROM …)` is syntax.
+    #[test]
+    fn postgres_statements_name_the_catalog_explicitly() {
+        let target = pg(1234, 99);
+        let mut statements = vec![pg_list_sql()];
+        for action in [KillAction::Query, KillAction::Connection] {
+            statements.push(kill_sql(Dialect::Postgres, &target, action).unwrap());
+        }
+        for sql in &statements {
+            for (i, _) in sql.match_indices('(') {
+                let name: String = sql[..i]
+                    .chars()
+                    .rev()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '.')
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect();
+                assert!(
+                    name.is_empty() || name == "extract" || name.starts_with("pg_catalog."),
+                    "{name} in {sql}"
+                );
+            }
+            assert!(sql.contains("FROM pg_catalog.pg_stat_activity "), "{sql}");
+            assert!(!sql.contains(" pg_stat_activity"), "{sql}");
+        }
+    }
+
     #[test]
     fn list_statements_are_fixed_text() {
         let sql = pg_list_sql();
-        assert!(sql.contains("FROM pg_stat_activity"), "{sql}");
-        assert!(sql.contains("pid <> pg_backend_pid()"), "{sql}");
+        assert!(sql.contains("FROM pg_catalog.pg_stat_activity"), "{sql}");
+        assert!(sql.contains("pid <> pg_catalog.pg_backend_pid()"), "{sql}");
         // The statement text is cut by the server too.
         assert!(
-            sql.contains(&format!("left(query, {TEXT_PREVIEW_CHARS})")),
+            sql.contains(&format!("pg_catalog.left(query, {TEXT_PREVIEW_CHARS})")),
             "{sql}"
         );
     }
@@ -1683,13 +1724,13 @@ mod tests {
 
     #[tokio::test]
     async fn own_connection_is_refused_and_nothing_is_sent_for_it() {
-        let terminate = pg_sql("pg_terminate_backend", 78);
+        let terminate = pg_sql("pg_catalog.pg_terminate_backend", 78);
         let pg_s = Scripted::new(
             Dialect::Postgres,
             vec![
-                ("SELECT pg_backend_pid()", one(CellValue::Int(77))),
+                ("SELECT pg_catalog.pg_backend_pid()", one(CellValue::Int(77))),
                 (
-                    "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE pid = 78 ",
+                    "SELECT pg_catalog.pg_terminate_backend(pid) FROM pg_catalog.pg_stat_activity WHERE pid = 78 ",
                     one(CellValue::Bool(true)),
                 ),
             ],
@@ -1702,7 +1743,7 @@ mod tests {
             vec![
                 outcome(
                     77,
-                    &pg_sql("pg_terminate_backend", 77),
+                    &pg_sql("pg_catalog.pg_terminate_backend", 77),
                     NotSent,
                     Some(OWN_CONNECTION)
                 ),
@@ -1710,7 +1751,7 @@ mod tests {
             ]
         );
         // The session's id is read once; no statement names it.
-        assert_eq!(pg_s.sent(), vec!["SELECT pg_backend_pid()".to_string(), terminate]);
+        assert_eq!(pg_s.sent(), vec!["SELECT pg_catalog.pg_backend_pid()".to_string(), terminate]);
 
         let my_s = Scripted::new(
             Dialect::MySql,
@@ -1735,7 +1776,7 @@ mod tests {
         let cases: [Case; 2] = [
             (
                 Dialect::Postgres,
-                "SELECT pg_backend_pid()",
+                "SELECT pg_catalog.pg_backend_pid()",
                 i32::MAX as u64,
                 pg_target,
             ),
@@ -1830,27 +1871,27 @@ mod tests {
 
     #[tokio::test]
     async fn each_kill_is_reported_on_its_own() {
-        let cancel = |id| pg_sql("pg_cancel_backend", id);
+        let cancel = |id| pg_sql("pg_catalog.pg_cancel_backend", id);
         // Scripted by prefix: "… WHERE pid = 10 " never matches pid 100.
         let pid = |id: u64| -> &'static str {
             Box::leak(
-                format!("SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE pid = {id} ")
+                format!("SELECT pg_catalog.pg_cancel_backend(pid) FROM pg_catalog.pg_stat_activity WHERE pid = {id} ")
                     .into_boxed_str(),
             )
         };
         let pg_s = Scripted::new(
             Dialect::Postgres,
             vec![
-                ("SELECT pg_backend_pid()", one(CellValue::Int(1))),
+                ("SELECT pg_catalog.pg_backend_pid()", one(CellValue::Int(1))),
                 (pid(10), one(CellValue::Bool(false))),
                 // After a `false`, one read tells a gone process (10) from one that is
                 // still listed and never signalled (15, the checkpointer for instance).
                 (
-                    "SELECT count(*) FROM pg_stat_activity WHERE pid = 10 AND",
+                    "SELECT pg_catalog.count(*) FROM pg_catalog.pg_stat_activity WHERE pid = 10 AND",
                     one(CellValue::Int(0)),
                 ),
                 (
-                    "SELECT count(*) FROM pg_stat_activity WHERE pid = 15 AND",
+                    "SELECT pg_catalog.count(*) FROM pg_catalog.pg_stat_activity WHERE pid = 15 AND",
                     one(CellValue::Int(1)),
                 ),
                 (
@@ -1914,7 +1955,7 @@ mod tests {
         );
         // The read after a `false` checks the same identity.
         assert!(pg_s.sent().contains(&format!(
-            "SELECT count(*) FROM pg_stat_activity WHERE pid = 10 AND {PG_STARTED} = 99"
+            "SELECT pg_catalog.count(*) FROM pg_catalog.pg_stat_activity WHERE pid = 10 AND {PG_STARTED} = 99"
         )));
 
         let long: &'static str = Box::leak("y".repeat(MAX_ERROR_CHARS * 2).into_boxed_str());
@@ -2073,17 +2114,17 @@ mod tests {
     /// when the list session dies after it.
     #[tokio::test]
     async fn a_lost_list_session_keeps_every_outcome() {
-        let cancel = |id| pg_sql("pg_cancel_backend", id);
+        let cancel = |id| pg_sql("pg_catalog.pg_cancel_backend", id);
         let pg_s = Scripted::new(
             Dialect::Postgres,
             vec![
-                ("SELECT pg_backend_pid()", one(CellValue::Int(1))),
+                ("SELECT pg_catalog.pg_backend_pid()", one(CellValue::Int(1))),
                 (
-                    "SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE pid = 10 ",
+                    "SELECT pg_catalog.pg_cancel_backend(pid) FROM pg_catalog.pg_stat_activity WHERE pid = 10 ",
                     one(CellValue::Bool(true)),
                 ),
                 (
-                    "SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE pid = 11 ",
+                    "SELECT pg_catalog.pg_cancel_backend(pid) FROM pg_catalog.pg_stat_activity WHERE pid = 11 ",
                     Answer::Fail(ErrorKind::ConnectionLost, "connection lost"),
                 ),
             ],
@@ -2105,7 +2146,7 @@ mod tests {
         // Three statements: nothing is sent after the loss.
         assert_eq!(
             pg_s.sent(),
-            vec!["SELECT pg_backend_pid()".to_string(), cancel(10), cancel(11)]
+            vec!["SELECT pg_catalog.pg_backend_pid()".to_string(), cancel(10), cancel(11)]
         );
 
         // Lost before the first kill: nothing was sent, the call itself fails.
@@ -2148,7 +2189,7 @@ mod tests {
     /// connection: the target keeps its answer and the run ends there.
     #[tokio::test]
     async fn the_read_after_an_unsignalled_pid_can_end_the_run() {
-        let terminate = |id| pg_sql("pg_terminate_backend", id);
+        let terminate = |id| pg_sql("pg_catalog.pg_terminate_backend", id);
         for (kind, rest) in [
             (ErrorKind::ConnectionLost, Some(NOT_SENT_LOST)),
             (ErrorKind::Cancelled, Some(NOT_SENT)),
@@ -2157,14 +2198,14 @@ mod tests {
             let pg_s = Scripted::new(
                 Dialect::Postgres,
                 vec![
-                    ("SELECT pg_backend_pid()", one(CellValue::Int(1))),
+                    ("SELECT pg_catalog.pg_backend_pid()", one(CellValue::Int(1))),
                     (
-                        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE pid = 10 ",
+                        "SELECT pg_catalog.pg_terminate_backend(pid) FROM pg_catalog.pg_stat_activity WHERE pid = 10 ",
                         one(CellValue::Bool(false)),
                     ),
-                    ("SELECT count(*)", Answer::Fail(kind, "boom")),
+                    ("SELECT pg_catalog.count(*)", Answer::Fail(kind, "boom")),
                     (
-                        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE pid = 11 ",
+                        "SELECT pg_catalog.pg_terminate_backend(pid) FROM pg_catalog.pg_stat_activity WHERE pid = 11 ",
                         one(CellValue::Bool(true)),
                     ),
                 ],

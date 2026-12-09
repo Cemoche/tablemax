@@ -8,6 +8,11 @@
 //! truncation); MySQL, SQLite and SQL Server bind the text as is. Rows are found by their
 //! row key (`TableInfo::row_key`) with the values the grid loaded; `Session::apply` then
 //! checks that each UPDATE / DELETE touched exactly one row.
+//!
+//! ClickHouse rows are never edited from the grid ([`ROWS_NOT_EDITABLE`]): nothing identifies
+//! one row, there is no transaction, and UPDATE / DELETE there are heavy asynchronous
+//! mutations (`ALTER TABLE … UPDATE`). Every builder here refuses it before reading anything
+//! else; the SQL editor stays the way to change data, under safe mode.
 
 use std::iter::Peekable;
 use std::str::Chars;
@@ -16,7 +21,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde::{Deserialize, Serialize};
 
 use super::meta::{ColumnInfo, TableInfo};
-use super::query::{Builder, SqlParam, Statement};
+use super::query::{Builder, SqlParam, Statement, clickhouse_display_typed};
 use super::sql::{qualified, quote_ident, quote_literal, reserve_value};
 use super::{Dialect, ObjectKind};
 use crate::error::{AppError, AppResult, ErrorKind};
@@ -97,11 +102,25 @@ fn invalid(msg: impl Into<String>) -> AppError {
     AppError::new(ErrorKind::Invalid, msg)
 }
 
-/// The UPDATE / INSERT / DELETE for one change, refused (`Invalid`) when the table is
-/// read-only, a column is unknown or generated (`Default` included, except in an insert,
-/// which leaves the column out) or, on SQL Server, an identity column (likewise), or the
-/// row key is incomplete or unusable (NULL or truncated value).
+/// Why a dialect whose rows the grid never edits refuses a change or a full cell value.
+pub const ROWS_NOT_EDITABLE: &str = "editing rows is not supported on this connection";
+
+/// `Invalid` ([`ROWS_NOT_EDITABLE`]) for a dialect whose rows the grid never edits
+/// (ClickHouse), checked first by every builder of this module.
+fn edits_rows(d: Dialect) -> AppResult<()> {
+    match d {
+        Dialect::Postgres | Dialect::MySql | Dialect::Sqlite | Dialect::SqlServer => Ok(()),
+        Dialect::ClickHouse => Err(invalid(ROWS_NOT_EDITABLE)),
+    }
+}
+
+/// The UPDATE / INSERT / DELETE for one change, refused (`Invalid`) on a dialect whose rows
+/// are not edited ([`ROWS_NOT_EDITABLE`]), when the table is read-only, a column is unknown
+/// or generated (`Default` included, except in an insert, which leaves the column out) or,
+/// on SQL Server, an identity column (likewise), or the row key is incomplete or unusable
+/// (NULL or truncated value).
 pub fn build_change(d: Dialect, info: &TableInfo, c: &RowChange) -> AppResult<Statement> {
+    edits_rows(d)?;
     editable(info)?;
     let table = qualified(d, &info.object);
     let mut b = Builder::new(d);
@@ -115,7 +134,7 @@ pub fn build_change(d: Dialect, info: &TableInfo, c: &RowChange) -> AppResult<St
                 let column = writable(d, info, col)?;
                 let rhs = match v {
                     EditValue::Null => "NULL".to_string(),
-                    EditValue::Default => default_value(d, column),
+                    EditValue::Default => default_value(d, column)?,
                     EditValue::Text(t) => b.typed(t, &text_column(column)?.base_type),
                 };
                 parts.push(format!("{} = {rhs}", quote_ident(d, col)));
@@ -150,6 +169,7 @@ pub fn build_change(d: Dialect, info: &TableInfo, c: &RowChange) -> AppResult<St
                     Dialect::Postgres | Dialect::Sqlite | Dialect::SqlServer => {
                         format!("INSERT INTO {table} DEFAULT VALUES")
                     }
+                    Dialect::ClickHouse => return Err(invalid(ROWS_NOT_EDITABLE)),
                 }
             } else {
                 format!(
@@ -174,9 +194,10 @@ pub fn build_change(d: Dialect, info: &TableInfo, c: &RowChange) -> AppResult<St
 /// column out writes. The text is the database's own, never the user's; one that holds a
 /// line comment gets its own lines, so the comment cannot reach the WHERE clause. A default
 /// written as one identifier token is a string to SQLite ([`sqlite_word_default`]): it is
-/// written as a string literal, never read as a column.
-fn default_value(d: Dialect, column: &ColumnInfo) -> String {
-    match (d, &column.default) {
+/// written as a string literal, never read as a column. ClickHouse: refused
+/// ([`ROWS_NOT_EDITABLE`]).
+fn default_value(d: Dialect, column: &ColumnInfo) -> AppResult<String> {
+    Ok(match (d, &column.default) {
         (Dialect::Postgres | Dialect::MySql | Dialect::SqlServer, _) => "DEFAULT".to_string(),
         (Dialect::Sqlite, None) => "NULL".to_string(),
         (Dialect::Sqlite, Some(expr)) => match sqlite_word_default(expr) {
@@ -184,7 +205,8 @@ fn default_value(d: Dialect, column: &ColumnInfo) -> String {
             None if expr.contains("--") => format!("(\n{expr}\n)"),
             None => format!("({expr})"),
         },
-    }
+        (Dialect::ClickHouse, _) => return Err(invalid(ROWS_NOT_EDITABLE)),
+    })
 }
 
 /// The string a SQLite default written as a single identifier token stands for:
@@ -227,13 +249,15 @@ fn sqlite_word_default(expr: &str) -> Option<String> {
 
 /// `SELECT <size in bytes of column> FROM t WHERE <row key>`: checked before loading a
 /// full value (`value::MAX_EDIT_BYTES`). `None` for a binary column: bytes always come back
-/// as a preview, so there is nothing to cap.
+/// as a preview, so there is nothing to cap. Refused like [`build_change`] on a dialect
+/// whose rows are not edited.
 pub fn build_cell_size(
     d: Dialect,
     info: &TableInfo,
     key: &RowKey,
     column: &str,
 ) -> AppResult<Option<Statement>> {
+    edits_rows(d)?;
     let c = known(info, column)?;
     if c.binary {
         return Ok(None);
@@ -244,17 +268,20 @@ pub fn build_cell_size(
         Dialect::MySql => format!("OCTET_LENGTH({q})"),
         Dialect::Sqlite => format!("length(CAST({q} AS BLOB))"),
         Dialect::SqlServer => format!("DATALENGTH({q})"),
+        Dialect::ClickHouse => return Err(invalid(ROWS_NOT_EDITABLE)),
     };
     cell_select(d, info, key, &size).map(Some)
 }
 
-/// `SELECT <column> FROM t WHERE <row key>` (run with `Session::query_full`).
+/// `SELECT <column> FROM t WHERE <row key>` (run with `Session::query_full`). Refused like
+/// [`build_change`] on a dialect whose rows are not edited.
 pub fn build_cell_value(
     d: Dialect,
     info: &TableInfo,
     key: &RowKey,
     column: &str,
 ) -> AppResult<Statement> {
+    edits_rows(d)?;
     known(info, column)?;
     cell_select(d, info, key, &quote_ident(d, column))
 }
@@ -282,7 +309,8 @@ pub fn text_literal(d: Dialect, s: &str, backslash_escapes: bool) -> String {
 
 /// `b` as a binary literal of the dialect: `E'\\x…'` on PostgreSQL (reads the same
 /// whatever `standard_conforming_strings` is), `X'…'` on MySQL and SQLite, `0x…` on SQL
-/// Server. Same text as the frontend's `bytesLiteral` (src/lib/sqlIdent.ts).
+/// Server, `unhex('…')` on ClickHouse (read by every version). Same text as the frontend's
+/// `bytesLiteral` (src/lib/sqlIdent.ts).
 pub fn bytes_literal(d: Dialect, b: &[u8]) -> String {
     use std::fmt::Write;
     let mut hex = String::with_capacity(b.len() * 2);
@@ -311,6 +339,7 @@ fn push_hex(out: &mut String, d: Dialect, hex: &str) {
         Dialect::Postgres => ("E'\\\\x", "'"),
         Dialect::MySql | Dialect::Sqlite => ("X'", "'"),
         Dialect::SqlServer => ("0x", ""),
+        Dialect::ClickHouse => ("unhex('", "')"),
     };
     reserve_value(out, open.len() + hex.len() + close.len());
     out.push_str(open);
@@ -323,7 +352,10 @@ fn push_hex(out: &mut String, d: Dialect, hex: &str) {
 /// text with a backslash as `E'…'` with `\` doubled and bytes as `E'\\x…'`, so the preview
 /// reads the same whatever `standard_conforming_strings` is; bytes are `X'…'` on MySQL and
 /// SQLite. SQL Server writes `N'…'` and `0x…`, reads `@P<n>` (every digit: `@P10` is the
-/// tenth) and copies `[…]` names as is. Same literals as the frontend's
+/// tenth) and copies `[…]` names as is. ClickHouse writes `'…'` with `\` and `'` escaped by
+/// a backslash and bytes as `unhex('…')`, reads `{p<n>:<type>}` marks (a number of a
+/// numeric type bare, see `query::clickhouse_display_typed`) and copies quoted names and
+/// literals with their backslash escapes. Same literals as the frontend's
 /// `quoteString`/`bytesLiteral` (src/lib/sqlIdent.ts). Quoted identifiers, literals and
 /// comments (`--` to the end of the line, `/* … */`) are copied as they are.
 /// `backslash_escapes`: the session's own reading of `\` (MySQL / MariaDB,
@@ -334,14 +366,16 @@ pub fn render_preview(d: Dialect, stmt: &Statement, backslash_escapes: bool) -> 
         SqlParam::Text(t) => text_literal(d, t, backslash_escapes),
         SqlParam::Bytes(b) => bytes_literal(d, b),
     };
+    // ClickHouse reads backslash escapes in quoted names and literals (`sql::quote_ident`).
+    let backslash = d == Dialect::ClickHouse;
     let mut out = String::with_capacity(stmt.sql.len());
     let mut chars = stmt.sql.chars().peekable();
     let mut next = 0;
     while let Some(c) = chars.next() {
         match c {
             // Quoted identifiers and literals are copied as is (a doubled quote stays inside).
-            '\'' | '"' | '`' => copy_quoted(&mut out, &mut chars, c, c),
-            '[' if d == Dialect::SqlServer => copy_quoted(&mut out, &mut chars, '[', ']'),
+            '\'' | '"' | '`' => copy_quoted(&mut out, &mut chars, c, c, backslash),
+            '[' if d == Dialect::SqlServer => copy_quoted(&mut out, &mut chars, '[', ']', false),
             // Comments are copied as is too (a SQLite default's text may hold one, with a
             // quote or a `?` that is neither a literal nor a parameter).
             '-' if chars.peek() == Some(&'-') => {
@@ -376,6 +410,24 @@ pub fn render_preview(d: Dialect, stmt: &Statement, backslash_escapes: bool) -> 
                 let n = take_digits(&mut chars);
                 push_numbered(&mut out, "@P", &n, stmt, &literal);
             }
+            '{' if d == Dialect::ClickHouse => match clickhouse_mark(&chars) {
+                Some(mark) => {
+                    for _ in 0..mark.len {
+                        chars.next();
+                    }
+                    match mark.n.checked_sub(1).and_then(|i| stmt.params.get(i)) {
+                        Some(SqlParam::Text(t)) => {
+                            out.push_str(&clickhouse_display_typed(t, &mark.ty));
+                        }
+                        Some(p) => out.push_str(&literal(p)),
+                        None => {
+                            out.push('{');
+                            out.push_str(&mark.text);
+                        }
+                    }
+                }
+                None => out.push('{'),
+            },
             '?' if matches!(d, Dialect::MySql | Dialect::Sqlite) => {
                 match stmt.params.get(next) {
                     Some(p) => out.push_str(&literal(p)),
@@ -390,11 +442,23 @@ pub fn render_preview(d: Dialect, stmt: &Statement, backslash_escapes: bool) -> 
 }
 
 /// Copies a quoted name or literal opened by `open` up to its `close` (a doubled `close`
-/// stays inside).
-fn copy_quoted(out: &mut String, chars: &mut Peekable<Chars<'_>>, open: char, close: char) {
+/// stays inside; with `backslash`, so does any character after a `\`).
+fn copy_quoted(
+    out: &mut String,
+    chars: &mut Peekable<Chars<'_>>,
+    open: char,
+    close: char,
+    backslash: bool,
+) {
     out.push(open);
     while let Some(x) = chars.next() {
         out.push(x);
+        if backslash && x == '\\' {
+            if let Some(escaped) = chars.next() {
+                out.push(escaped);
+            }
+            continue;
+        }
         if x == close {
             if chars.peek() == Some(&close) {
                 out.push(close);
@@ -404,6 +468,64 @@ fn copy_quoted(out: &mut String, chars: &mut Peekable<Chars<'_>>, open: char, cl
             }
         }
     }
+}
+
+/// A ClickHouse parameter mark `{p<n>:<type>}` whose `{` was just read.
+struct ClickHouseMark {
+    /// The parameter's 1-based rank.
+    n: usize,
+    /// The type, as written.
+    ty: String,
+    /// What follows the `{`, up to and with the closing `}`.
+    text: String,
+    /// `text` in characters.
+    len: usize,
+}
+
+/// The mark that `chars` (just after a `{`) continues, if any: `p`, digits, `:`, then a type
+/// up to the first `}` outside its quoted parts (`'…'`, `` `…` ``, `"…"`, backslash escapes
+/// inside them), as `query::Builder` writes it.
+fn clickhouse_mark(chars: &Peekable<Chars<'_>>) -> Option<ClickHouseMark> {
+    let mut ahead = chars.clone();
+    let mut text = String::new();
+    if ahead.next()? != 'p' {
+        return None;
+    }
+    text.push('p');
+    let mut digits = String::new();
+    while let Some(x) = ahead.peek().copied().filter(char::is_ascii_digit) {
+        digits.push(x);
+        ahead.next();
+    }
+    let n = digits.parse().ok()?;
+    text.push_str(&digits);
+    if ahead.next()? != ':' {
+        return None;
+    }
+    text.push(':');
+    let mut ty = String::new();
+    let mut quote: Option<char> = None;
+    loop {
+        let x = ahead.next()?;
+        text.push(x);
+        match quote {
+            Some(_) if x == '\\' => {
+                ty.push(x);
+                let escaped = ahead.next()?;
+                text.push(escaped);
+                ty.push(escaped);
+                continue;
+            }
+            Some(q) if x == q => quote = None,
+            Some(_) => {}
+            None if x == '}' => break,
+            None if matches!(x, '\'' | '`' | '"') => quote = Some(x),
+            None => {}
+        }
+        ty.push(x);
+    }
+    let len = text.chars().count();
+    Some(ClickHouseMark { n, ty, text, len })
 }
 
 /// Whether `P` and a digit come next (after `@`: a SQL Server placeholder).
@@ -733,6 +855,7 @@ mod tests {
             foreign_keys: vec![],
             row_key: Some(vec!["id".into(), "code".into()]),
             has_rowid: false,
+            order_key: Vec::new(),
         }
     }
 
@@ -1594,6 +1717,7 @@ mod tests {
             Dialect::MySql,
             Dialect::Sqlite,
             Dialect::SqlServer,
+            Dialect::ClickHouse,
         ];
         let text = r"it's C:\new";
         let bytes = [0x00, 0x5c, 0x27, 0xff];
@@ -1602,6 +1726,7 @@ mod tests {
             (r"'it''s C:\\new'", "X'005c27ff'"),
             (r"'it''s C:\new'", "X'005c27ff'"),
             (r"N'it''s C:\new'", "0x005c27ff"),
+            (r"'it\'s C:\\new'", "unhex('005c27ff')"),
         ];
         for (d, (want_text, want_bytes)) in dialects.into_iter().zip(want) {
             assert_eq!(text_literal(d, text, true), want_text, "{d:?}");
@@ -1610,6 +1735,7 @@ mod tests {
                 Dialect::Postgres => ("$1", "$2"),
                 Dialect::SqlServer => ("@P1", "@P2"),
                 Dialect::MySql | Dialect::Sqlite => ("?", "?"),
+                Dialect::ClickHouse => ("{p1:String}", "{p2:String}"),
             };
             let s = Statement {
                 sql: format!("UPDATE t SET a = {a} WHERE b = {b}"),
@@ -1842,5 +1968,122 @@ mod tests {
         assert!(!suggests_schema_change(&q(
             "Violation of PRIMARY KEY constraint 'pk_t'."
         )));
+    }
+
+    #[test]
+    fn clickhouse_build_change_is_refused() {
+        // Refused before anything else is looked at, even on a table that has a row key
+        // and with every value valid elsewhere.
+        let ch = Dialect::ClickHouse;
+        let t = info("analytics");
+        let insert = RowChange::Insert {
+            values: set(&[("code", text("x")), ("note", EditValue::Default)]),
+        };
+        let empty_insert = RowChange::Insert { values: vec![] };
+        let delete = RowChange::Delete { key: std_key() };
+        for c in [update(), insert, empty_insert, delete] {
+            build_change(Dialect::Postgres, &t, &c).unwrap();
+            assert_eq!(err(ch, &t, &c), ROWS_NOT_EDITABLE, "{c:?}");
+        }
+        let unknown = RowChange::Update {
+            key: std_key(),
+            set: set(&[("nope", text("1"))]),
+        };
+        assert_eq!(err(ch, &t, &unknown), ROWS_NOT_EDITABLE);
+        for column in ["note", "data", "nope"] {
+            let e = build_cell_value(ch, &t, &std_key(), column).unwrap_err();
+            assert_eq!(
+                (e.kind, e.message.as_str()),
+                (ErrorKind::Invalid, ROWS_NOT_EDITABLE)
+            );
+            let e = build_cell_size(ch, &t, &std_key(), column).unwrap_err();
+            assert_eq!(
+                (e.kind, e.message.as_str()),
+                (ErrorKind::Invalid, ROWS_NOT_EDITABLE)
+            );
+        }
+        assert_eq!(
+            default_value(ch, &t.columns[1]).unwrap_err().message,
+            ROWS_NOT_EDITABLE
+        );
+    }
+
+    #[test]
+    fn render_preview_clickhouse_placeholders() {
+        let s = Statement {
+            sql: "SELECT * FROM `we\\`ird{p1:String}` WHERE `id` = {p1:UInt64} \
+                  AND `name` = {p2:String} AND `b` = {p3:String} AND `x` = {p9:UInt8} \
+                  AND `ts` = {p4:DateTime64(3, 'UTC')} AND `e` = {p5:Enum8('}' = 1)} \
+                  AND `f` = {p6:Float64} AND c = '{p1:String}' AND d = '\\'{p2:String}' \
+                  AND {not a mark} AND {p10:String}"
+                .into(),
+            params: vec![
+                SqlParam::Text("42".into()),
+                SqlParam::Text("it's \\ \0".into()),
+                SqlParam::Bytes(vec![0x0a, 0xff]),
+                SqlParam::Text("2026-01-01 00:00:00.000".into()),
+                SqlParam::Text("}".into()),
+                SqlParam::Text("1e3".into()),
+            ],
+        };
+        assert_eq!(
+            render_preview(Dialect::ClickHouse, &s, true),
+            "SELECT * FROM `we\\`ird{p1:String}` WHERE `id` = 42 \
+             AND `name` = 'it\\'s \\\\ \\0' AND `b` = unhex('0aff') AND `x` = {p9:UInt8} \
+             AND `ts` = '2026-01-01 00:00:00.000' AND `e` = '}' \
+             AND `f` = '1e3' AND c = '{p1:String}' AND d = '\\'{p2:String}' \
+             AND {not a mark} AND {p10:String}"
+        );
+        // The flag is ignored: ClickHouse always reads backslash escapes.
+        assert_eq!(
+            render_preview(Dialect::ClickHouse, &s, false),
+            render_preview(Dialect::ClickHouse, &s, true)
+        );
+        // Another dialect leaves the marks alone.
+        assert_eq!(render_preview(Dialect::Postgres, &s, true), s.sql);
+    }
+
+    #[test]
+    fn render_preview_clickhouse_reads_a_built_page() {
+        // A real page statement: every mark replaced, numbers of a numeric type bare,
+        // anything else a literal; names copied with their escapes.
+        use crate::driver::PageRequest;
+        use crate::driver::query::{Filter, FilterCombine, FilterOp, build_page};
+        let mut t = info("we`ird");
+        t.columns = vec![
+            column("id", "UInt32", "UInt32"),
+            column("code", "String", "String"),
+            column("note", "Nullable(String)", "String"),
+            column("ts", "DateTime64(3, 'UTC')", "DateTime64(3, 'UTC')"),
+            column("n", "UInt64", "UInt64"),
+        ];
+        let filters = [
+            ("n", FilterOp::Eq, "18446744073709551615"),
+            ("note", FilterOp::Eq, "it's \\ ok"),
+            ("ts", FilterOp::Gt, "2026-12-08 10:30:00.000"),
+            ("note", FilterOp::Contains, "50%_"),
+        ]
+        .map(|(c, op, v)| Filter {
+            column: Some(c.into()),
+            op,
+            values: vec![v.into()],
+        })
+        .to_vec();
+        let req = PageRequest {
+            object: t.object.clone(),
+            limit: 10,
+            offset: 0,
+            sort: None,
+            filters,
+            combine: FilterCombine::And,
+        };
+        let page = build_page(Dialect::ClickHouse, &t, &req).unwrap();
+        assert_eq!(
+            render_preview(Dialect::ClickHouse, &page, true),
+            "SELECT * FROM `we\\`ird`.`order` WHERE `n` = 18446744073709551615 \
+             AND `note` = 'it\\'s \\\\ ok' AND `ts` > '2026-12-08 10:30:00.000' \
+             AND `note` LIKE concat('%', '50\\\\%\\\\_', '%') ORDER BY `id`, `code` \
+             LIMIT 10 OFFSET 0"
+        );
     }
 }
