@@ -1,7 +1,8 @@
-//! PostgreSQL ALTER generation (spec §4). The plan holds only DDL: `apply_ddl` runs it in
-//! one transaction (`BEGIN; SET LOCAL lock_timeout`, bounded by
-//! [`super::ddl_lock_timeout_secs`]) and nothing in it refuses a transaction block (no
-//! `CONCURRENTLY`). Statements come in a fixed order, whatever the order of the changes:
+//! PostgreSQL ALTER generation (spec §4). The plan holds only DDL: `apply_ddl`
+//! (`driver/postgres.rs`) runs it in one transaction, after `LOCK TABLE … IN ACCESS
+//! EXCLUSIVE MODE` under `lock_timeout` ([`super::ddl_lock_timeout_secs`]), and nothing in
+//! it refuses a transaction block (no `CONCURRENTLY`). Statements come in a fixed order,
+//! whatever the order of the changes:
 //!
 //! 1. dropped indexes: `DROP INDEX "s"."i"`, or `ALTER TABLE … DROP CONSTRAINT "i"` for the
 //!    index of a constraint (`PgContext::constraint_indexes`);
@@ -44,14 +45,37 @@ pub struct PgContext {
     /// (`pg_constraint.conindid` with `contype` `p`, `u` or `x`): `DROP INDEX` refuses them,
     /// so dropping one is `ALTER TABLE … DROP CONSTRAINT`.
     pub constraint_indexes: Vec<String>,
+    /// CHECK constraints of the table (`contype = 'c'`) with the columns each one uses
+    /// (`conkey`): `DROP COLUMN` drops every one that uses the column, without `CASCADE`.
+    pub checks: Vec<PgCheck>,
+    /// Sequences owned by a column of the table through a serial default (`pg_depend`
+    /// `deptype = 'a'`; an identity's sequence, `'i'`, follows its column's type).
+    pub owned_sequences: Vec<PgOwnedSequence>,
+}
+
+/// A CHECK constraint of the table.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct PgCheck {
+    pub name: String,
+    /// The columns its expression uses, in `conkey` order.
+    pub columns: Vec<String>,
+}
+
+/// A sequence a column owns (`serial`, `OWNED BY`).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct PgOwnedSequence {
+    pub column: String,
+    /// The sequence's name (in its own schema, which is the table's for a serial).
+    pub sequence: String,
+    /// Its data type (`pg_sequence.seqtypid`): `integer` for `serial`.
+    pub type_name: String,
 }
 
 /// The statements that apply `ops` (validated) to `info`, in the order of the module
-/// documentation; one transaction, no rebuild. Notes the indexes PostgreSQL drops along
-/// with a dropped column. Known limit: `DROP COLUMN` (without `CASCADE`) also drops this
-/// table's foreign keys and CHECK constraints that use the column, and nothing notes them
-/// yet: `DdlNote` has no variant for constraints (the foreign keys are in `info`, the
-/// CHECK constraints in no context).
+/// documentation; one transaction, no rebuild. Notes what PostgreSQL changes without a
+/// word: the indexes (`IndexesAffected`), foreign keys and CHECK constraints
+/// (`ConstraintsAffected`) it drops along with a dropped column, and the sequence a serial
+/// column keeps at its old type when the column's type changes (`SequenceTypeKept`).
 pub fn plan(info: &TableInfo, ctx: &PgContext, ops: &[AlterOp]) -> AppResult<DdlPlan> {
     let mut dropped_indexes: Vec<&str> = Vec::new();
     let mut dropped_columns: Vec<&str> = Vec::new();
@@ -183,6 +207,38 @@ pub fn plan(info: &TableInfo, ctx: &PgContext, ops: &[AlterOp]) -> AppResult<Ddl
     if !affected.is_empty() {
         notes.push(DdlNote::IndexesAffected { names: affected });
     }
+    let drops_one_of = |columns: &[String]| {
+        dropped_columns
+            .iter()
+            .any(|dropped| columns.iter().any(|c| c == dropped))
+    };
+    let constraints: Vec<String> = info
+        .foreign_keys
+        .iter()
+        .filter(|fk| drops_one_of(&fk.columns))
+        .map(|fk| fk.name.clone())
+        .chain(
+            ctx.checks
+                .iter()
+                .filter(|check| drops_one_of(&check.columns))
+                .map(|check| check.name.clone()),
+        )
+        .collect();
+    if !constraints.is_empty() {
+        notes.push(DdlNote::ConstraintsAffected { names: constraints });
+    }
+    for (name, patch) in &altered {
+        if patch.type_name.is_none() {
+            continue;
+        }
+        for owned in ctx.owned_sequences.iter().filter(|s| s.column == *name) {
+            notes.push(DdlNote::SequenceTypeKept {
+                column: final_name(name, patch).to_string(),
+                sequence: owned.sequence.clone(),
+                type_name: owned.type_name.clone(),
+            });
+        }
+    }
 
     Ok(DdlPlan {
         statements,
@@ -190,6 +246,430 @@ pub fn plan(info: &TableInfo, ctx: &PgContext, ops: &[AlterOp]) -> AppResult<Ddl
         notes,
         rebuild: false,
     })
+}
+
+/// Why `sql` is not a statement [`plan`] writes for the table of `info` (`ctx` its context),
+/// or `None` when it is one. `apply_ddl` checks every statement of a plan here before it
+/// sends anything: the last guard between a plan and the server, so it accepts the
+/// generator's shapes only, each naming the table `info.object` exactly (schema and name):
+///
+/// - `DROP INDEX "<schema>"."<an index of the table>"`;
+/// - `ALTER TABLE <table> DROP CONSTRAINT "<a constraint index of the table>"`,
+///   `… RENAME COLUMN "<a column of the table>" TO "…"`, `… RENAME TO "…"`, or a list of
+///   `DROP COLUMN "<a column of the table>"`, `ALTER COLUMN "…" DROP DEFAULT | SET NOT NULL
+///   | DROP NOT NULL | SET DEFAULT <fragment> | TYPE <fragment>` and `ADD COLUMN "…"
+///   <fragment>`, separated by commas;
+/// - `COMMENT ON COLUMN <table>."…" IS <string> | NULL`;
+/// - `CREATE [UNIQUE] INDEX "…" ON <table> ("…", …)`.
+///
+/// Keywords upper case, names quoted, as written here. A fragment (the typed type and
+/// default, checked by `ddl::fragment`) is what is left of its clause, up to a comma outside
+/// parentheses: never empty, parentheses balanced, and never the word `CASCADE` or
+/// `RESTRICT` (nor `USING` in a type: spec D7). Anywhere outside a quoted name or a string:
+/// no comment, no `;` and no NUL. Strings are read under both values of
+/// `standard_conforming_strings` (the session's is not known here), and both readings must
+/// accept the statement. Every other statement is refused: another table, another kind of
+/// `ALTER TABLE` action (`OWNER TO`, `ENABLE …`), a `CASCADE`, `CONCURRENTLY`, transaction
+/// control.
+pub fn statement_refusal(info: &TableInfo, ctx: &PgContext, sql: &str) -> Option<&'static str> {
+    for backslash_quotes in [false, true] {
+        let tokens = match lex(sql, backslash_quotes) {
+            Ok(tokens) => tokens,
+            Err(reason) => return Some(reason),
+        };
+        let mut shape = Shape {
+            info,
+            ctx,
+            tokens: &tokens,
+            at: 0,
+        };
+        if let Err(reason) = shape.statement() {
+            return Some(reason);
+        }
+    }
+    None
+}
+
+/// A token of a statement as [`statement_refusal`] reads it.
+#[derive(Debug, PartialEq)]
+enum Lexed {
+    /// A bare word (keyword or identifier), as written.
+    Word(String),
+    /// A quoted identifier, its `""` undone.
+    Quoted(String),
+    /// A string constant of any kind (`'…'`, `E'…'`, `B'…'`, `U&'…'`, `$tag$…$tag$`).
+    Text,
+    /// A number or a parameter.
+    Number,
+    Punct(char),
+}
+
+const NOT_GENERATED: &str = "not a statement the structure editor writes";
+
+/// `sql` in tokens, or why it cannot be read: a comment, a `;`, an unterminated quote, a `$`
+/// that starts nothing. `backslash_quotes`: a `\` escapes the next character of a plain
+/// string (`standard_conforming_strings = off`).
+fn lex(sql: &str, backslash_quotes: bool) -> Result<Vec<Lexed>, &'static str> {
+    let chars: Vec<char> = sql.chars().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    // The end of a quoted run starting after its opening quote at `from`: the index after
+    // the closing quote. `escapes`: a backslash escapes the next character.
+    let close = |from: usize, quote: char, escapes: bool| -> Result<usize, &'static str> {
+        let mut j = from;
+        while j < chars.len() {
+            let c = chars[j];
+            if escapes && c == '\\' {
+                j += 2;
+                continue;
+            }
+            if c == quote {
+                if chars.get(j + 1) == Some(&quote) {
+                    j += 2;
+                    continue;
+                }
+                return Ok(j + 1);
+            }
+            j += 1;
+        }
+        Err("a quote is not closed")
+    };
+    let word_start = |c: char| c.is_ascii_alphabetic() || c == '_' || !c.is_ascii();
+    let word_part = |c: char| word_start(c) || c.is_ascii_digit() || c == '$';
+    while i < chars.len() {
+        let c = chars[i];
+        let next = chars.get(i + 1).copied();
+        match c {
+            ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c' => i += 1,
+            '-' if next == Some('-') => return Err("a comment"),
+            '/' if next == Some('*') => return Err("a comment"),
+            ';' => return Err("more than one statement"),
+            '\0' => return Err("a NUL character"),
+            '"' => {
+                let end = close(i + 1, '"', false)?;
+                let name: String = chars[i + 1..end - 1].iter().collect();
+                out.push(Lexed::Quoted(name.replace("\"\"", "\"")));
+                i = end;
+            }
+            '\'' => {
+                i = close(i + 1, '\'', backslash_quotes)?;
+                out.push(Lexed::Text);
+            }
+            '$' if next.is_some_and(|d| d.is_ascii_digit()) => {
+                i += 1;
+                while chars.get(i).is_some_and(|d| d.is_ascii_digit()) {
+                    i += 1;
+                }
+                out.push(Lexed::Number);
+            }
+            '$' => {
+                // `$tag$…$tag$`, the tag empty or a word without `$`.
+                let mut j = i + 1;
+                if chars.get(j).is_some_and(|&d| word_start(d)) {
+                    j += 1;
+                    while chars.get(j).is_some_and(|&d| word_part(d) && d != '$') {
+                        j += 1;
+                    }
+                }
+                if chars.get(j) != Some(&'$') {
+                    return Err("a $ outside a quoted text");
+                }
+                let tag = &chars[i..=j];
+                let body = j + 1;
+                let end = (body..=chars.len().saturating_sub(tag.len()))
+                    .find(|&k| chars[k..k + tag.len()] == *tag)
+                    .ok_or("a quote is not closed")?;
+                out.push(Lexed::Text);
+                i = end + tag.len();
+            }
+            c if c.is_ascii_digit() || (c == '.' && next.is_some_and(|d| d.is_ascii_digit())) => {
+                i += 1;
+                while chars
+                    .get(i)
+                    .is_some_and(|&d| d.is_ascii_alphanumeric() || d == '_' || d == '.')
+                {
+                    i += 1;
+                }
+                out.push(Lexed::Number);
+            }
+            c if word_start(c) => {
+                let start = i;
+                while chars.get(i).is_some_and(|&d| word_part(d)) {
+                    i += 1;
+                }
+                let word: String = chars[start..i].iter().collect();
+                let upper = word.to_ascii_uppercase();
+                match (upper.as_str(), chars.get(i), chars.get(i + 1)) {
+                    // `E'…'`: backslashes always escape.
+                    ("E", Some('\''), _) => {
+                        i = close(i + 1, '\'', true)?;
+                        out.push(Lexed::Text);
+                    }
+                    // Bit, hexadecimal and national strings: read like a plain one.
+                    ("B" | "X" | "N", Some('\''), _) => {
+                        i = close(i + 1, '\'', backslash_quotes)?;
+                        out.push(Lexed::Text);
+                    }
+                    // `U&'…'` (a backslash starts a code, never escapes the quote), `U&"…"`.
+                    ("U", Some('&'), Some('\'')) => {
+                        i = close(i + 2, '\'', false)?;
+                        out.push(Lexed::Text);
+                    }
+                    ("U", Some('&'), Some('"')) => {
+                        let end = close(i + 2, '"', false)?;
+                        let name: String = chars[i + 2..end - 1].iter().collect();
+                        out.push(Lexed::Quoted(name));
+                        i = end;
+                    }
+                    _ => out.push(Lexed::Word(word)),
+                }
+            }
+            c => {
+                out.push(Lexed::Punct(c));
+                i += 1;
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Reads tokens against the generator's shapes (see [`statement_refusal`]).
+struct Shape<'a> {
+    info: &'a TableInfo,
+    ctx: &'a PgContext,
+    tokens: &'a [Lexed],
+    at: usize,
+}
+
+impl Shape<'_> {
+    fn peek(&self) -> Option<&Lexed> {
+        self.tokens.get(self.at)
+    }
+
+    fn is_word(&self, word: &str) -> bool {
+        matches!(self.peek(), Some(Lexed::Word(w)) if w == word)
+    }
+
+    /// The keyword `word`, written in upper case.
+    fn word(&mut self, word: &str) -> Result<(), &'static str> {
+        if !self.is_word(word) {
+            return Err(NOT_GENERATED);
+        }
+        self.at += 1;
+        Ok(())
+    }
+
+    fn punct(&mut self, c: char) -> Result<(), &'static str> {
+        if self.peek() != Some(&Lexed::Punct(c)) {
+            return Err(NOT_GENERATED);
+        }
+        self.at += 1;
+        Ok(())
+    }
+
+    /// A quoted name.
+    fn quoted(&mut self) -> Result<String, &'static str> {
+        match self.peek() {
+            Some(Lexed::Quoted(name)) => {
+                let name = name.clone();
+                self.at += 1;
+                Ok(name)
+            }
+            _ => Err(NOT_GENERATED),
+        }
+    }
+
+    /// A quoted name among `names`.
+    fn one_of<'n>(
+        &mut self,
+        mut names: impl Iterator<Item = &'n String>,
+        reason: &'static str,
+    ) -> Result<(), &'static str> {
+        let name = self.quoted()?;
+        if names.any(|n| *n == name) {
+            Ok(())
+        } else {
+            Err(reason)
+        }
+    }
+
+    /// `"<schema>"."<name>"` of the table, exactly.
+    fn table(&mut self) -> Result<(), &'static str> {
+        self.schema()?;
+        self.punct('.')?;
+        if self.quoted()? != self.info.object.name {
+            return Err("names another table");
+        }
+        Ok(())
+    }
+
+    /// The table's schema, quoted.
+    fn schema(&mut self) -> Result<(), &'static str> {
+        let schema = self.quoted()?;
+        if Some(&schema) != self.info.object.schema.as_ref() {
+            return Err("names another schema");
+        }
+        Ok(())
+    }
+
+    fn end(&self) -> Result<(), &'static str> {
+        if self.at == self.tokens.len() {
+            Ok(())
+        } else {
+            Err(NOT_GENERATED)
+        }
+    }
+
+    fn statement(&mut self) -> Result<(), &'static str> {
+        let (info, ctx) = (self.info, self.ctx);
+        if self.is_word("DROP") {
+            self.word("DROP")?;
+            self.word("INDEX")?;
+            self.schema()?;
+            self.punct('.')?;
+            self.one_of(
+                info.indexes.iter().map(|i| &i.name),
+                "drops an index of another table",
+            )?;
+            return self.end();
+        }
+        if self.is_word("COMMENT") {
+            self.word("COMMENT")?;
+            self.word("ON")?;
+            self.word("COLUMN")?;
+            self.table()?;
+            self.punct('.')?;
+            self.quoted()?;
+            self.word("IS")?;
+            match self.peek() {
+                Some(Lexed::Text) => self.at += 1,
+                _ => self.word("NULL")?,
+            }
+            return self.end();
+        }
+        if self.is_word("CREATE") {
+            self.word("CREATE")?;
+            if self.is_word("UNIQUE") {
+                self.word("UNIQUE")?;
+            }
+            self.word("INDEX")?;
+            self.quoted()?;
+            self.word("ON")?;
+            self.table()?;
+            self.punct('(')?;
+            self.quoted()?;
+            while self.peek() == Some(&Lexed::Punct(',')) {
+                self.punct(',')?;
+                self.quoted()?;
+            }
+            self.punct(')')?;
+            return self.end();
+        }
+        self.word("ALTER")?;
+        self.word("TABLE")?;
+        self.table()?;
+        if self.is_word("RENAME") {
+            self.word("RENAME")?;
+            if self.is_word("COLUMN") {
+                self.word("COLUMN")?;
+                self.one_of(
+                    info.columns.iter().map(|c| &c.name),
+                    "renames a column the table does not have",
+                )?;
+            }
+            self.word("TO")?;
+            self.quoted()?;
+            return self.end();
+        }
+        if self.is_word("DROP")
+            && matches!(self.tokens.get(self.at + 1), Some(Lexed::Word(w)) if w == "CONSTRAINT")
+        {
+            self.word("DROP")?;
+            self.word("CONSTRAINT")?;
+            self.one_of(
+                ctx.constraint_indexes.iter(),
+                "drops a constraint that is not one of the table's indexes",
+            )?;
+            return self.end();
+        }
+        loop {
+            self.clause()?;
+            if self.at == self.tokens.len() {
+                return Ok(());
+            }
+            self.punct(',')?;
+        }
+    }
+
+    /// One action of an `ALTER TABLE` list.
+    fn clause(&mut self) -> Result<(), &'static str> {
+        let info = self.info;
+        if self.is_word("DROP") {
+            self.word("DROP")?;
+            self.word("COLUMN")?;
+            return self.one_of(
+                info.columns.iter().map(|c| &c.name),
+                "drops a column the table does not have",
+            );
+        }
+        if self.is_word("ADD") {
+            self.word("ADD")?;
+            self.word("COLUMN")?;
+            self.quoted()?;
+            return self.fragment(false);
+        }
+        self.word("ALTER")?;
+        self.word("COLUMN")?;
+        self.quoted()?;
+        if self.is_word("TYPE") {
+            self.word("TYPE")?;
+            return self.fragment(true);
+        }
+        if self.is_word("DROP") {
+            self.word("DROP")?;
+            if self.is_word("DEFAULT") {
+                return self.word("DEFAULT");
+            }
+            self.word("NOT")?;
+            return self.word("NULL");
+        }
+        self.word("SET")?;
+        if self.is_word("DEFAULT") {
+            self.word("DEFAULT")?;
+            return self.fragment(false);
+        }
+        self.word("NOT")?;
+        self.word("NULL")
+    }
+
+    /// A typed fragment: the tokens up to a comma outside parentheses, at least one.
+    fn fragment(&mut self, is_type: bool) -> Result<(), &'static str> {
+        let start = self.at;
+        let mut depth = 0usize;
+        while let Some(token) = self.peek() {
+            match token {
+                Lexed::Punct(',') if depth == 0 => break,
+                Lexed::Punct('(' | '[') => depth += 1,
+                Lexed::Punct(')' | ']') => {
+                    depth = depth.checked_sub(1).ok_or(NOT_GENERATED)?;
+                }
+                Lexed::Word(w)
+                    if w.eq_ignore_ascii_case("CASCADE") || w.eq_ignore_ascii_case("RESTRICT") =>
+                {
+                    return Err("CASCADE or RESTRICT");
+                }
+                Lexed::Word(w) if is_type && w.eq_ignore_ascii_case("USING") => {
+                    return Err("a type change with USING");
+                }
+                _ => {}
+            }
+            self.at += 1;
+        }
+        if self.at == start || depth != 0 {
+            return Err(NOT_GENERATED);
+        }
+        Ok(())
+    }
 }
 
 /// The column's name once the renames have run.
@@ -475,6 +955,7 @@ mod tests {
     fn ctx() -> PgContext {
         PgContext {
             constraint_indexes: vec!["t_pkey".into(), "t_email_key".into()],
+            ..PgContext::default()
         }
     }
 
@@ -1189,5 +1670,327 @@ mod tests {
             )])
             .is_empty()
         );
+    }
+
+    /// `DROP COLUMN` (without `CASCADE`) drops the table's foreign keys and CHECK
+    /// constraints that use the column: noted, after the indexes, foreign keys first.
+    #[test]
+    fn dropped_column_constraints_are_noted() {
+        use crate::driver::meta::ForeignKeyInfo;
+        let mut info = table();
+        info.columns.push(column("owner_id", "integer", true, None));
+        info.foreign_keys = vec![
+            ForeignKeyInfo {
+                name: "t_owner_fkey".into(),
+                columns: vec!["owner_id".into()],
+                ref_schema: Some("public".into()),
+                ref_table: "owners".into(),
+                ref_columns: vec!["id".into()],
+                on_update: "NO ACTION".into(),
+                on_delete: "NO ACTION".into(),
+            },
+            ForeignKeyInfo {
+                name: "t_pair_fkey".into(),
+                columns: vec!["name".into(), "email".into()],
+                ref_schema: Some("public".into()),
+                ref_table: "pairs".into(),
+                ref_columns: vec!["a".into(), "b".into()],
+                on_update: "NO ACTION".into(),
+                on_delete: "CASCADE".into(),
+            },
+        ];
+        let ctx = PgContext {
+            checks: vec![
+                PgCheck {
+                    name: "t_price_check".into(),
+                    columns: vec!["price".into()],
+                },
+                PgCheck {
+                    name: "t_price_owner_check".into(),
+                    columns: vec!["price".into(), "owner_id".into()],
+                },
+            ],
+            ..ctx()
+        };
+        let notes = |ops: &[AlterOp]| plan(&info, &ctx, ops).expect("plan").notes;
+        let drop = |name: &str| AlterOp::DropColumn { name: name.into() };
+        assert_eq!(
+            notes(&[drop("owner_id")]),
+            [DdlNote::ConstraintsAffected {
+                names: vec!["t_owner_fkey".into(), "t_price_owner_check".into()],
+            }]
+        );
+        // One column of a two-column key drops the whole key.
+        assert_eq!(
+            notes(&[drop("email")]),
+            [
+                DdlNote::IndexesAffected {
+                    names: vec!["t_email_key".into()],
+                },
+                DdlNote::ConstraintsAffected {
+                    names: vec!["t_pair_fkey".into()],
+                },
+            ]
+        );
+        // Two dropped columns: each constraint once.
+        assert_eq!(
+            notes(&[drop("price"), drop("owner_id")]),
+            [DdlNote::ConstraintsAffected {
+                names: vec![
+                    "t_owner_fkey".into(),
+                    "t_price_check".into(),
+                    "t_price_owner_check".into(),
+                ],
+            }]
+        );
+        // Renamed or retyped, a column keeps its constraints.
+        let retype = alter(
+            "owner_id",
+            ColumnPatch {
+                name: Some("holder_id".into()),
+                type_name: Some("bigint".into()),
+                ..ColumnPatch::default()
+            },
+        );
+        assert!(notes(&[retype]).is_empty());
+    }
+
+    /// A serial column's sequence keeps its type when the column's changes (an identity's
+    /// follows it, and owns no `deptype = 'a'` sequence): noted under the final name.
+    #[test]
+    fn serial_type_change_notes_the_sequence_type() {
+        let ctx = PgContext {
+            owned_sequences: vec![PgOwnedSequence {
+                column: "id".into(),
+                sequence: "t_id_seq".into(),
+                type_name: "integer".into(),
+            }],
+            ..ctx()
+        };
+        let notes = |ops: &[AlterOp]| plan(&table(), &ctx, ops).expect("plan").notes;
+        let retype = |name: Option<&str>| {
+            alter(
+                "id",
+                ColumnPatch {
+                    name: name.map(Into::into),
+                    type_name: Some("bigint".into()),
+                    ..ColumnPatch::default()
+                },
+            )
+        };
+        let kept = |column: &str| DdlNote::SequenceTypeKept {
+            column: column.into(),
+            sequence: "t_id_seq".into(),
+            type_name: "integer".into(),
+        };
+        assert_eq!(notes(&[retype(None)]), [kept("id")]);
+        assert_eq!(notes(&[retype(Some("key"))]), [kept("key")]);
+        // No type change, or another column: nothing to say.
+        let comment = alter(
+            "id",
+            ColumnPatch {
+                comment: Some("key".into()),
+                ..ColumnPatch::default()
+            },
+        );
+        assert!(notes(&[comment]).is_empty());
+        let other = alter(
+            "price",
+            ColumnPatch {
+                type_name: Some("numeric(14,2)".into()),
+                ..ColumnPatch::default()
+            },
+        );
+        assert!(notes(&[other]).is_empty());
+    }
+
+    // ---- statement_refusal: the guard of apply_ddl ----
+
+    /// Every statement the generator writes, whatever the changes, names, comments and
+    /// typed fragments, passes the guard (under both readings of a plain string).
+    #[test]
+    fn every_generated_statement_passes_the_guard() {
+        let mut info = table();
+        info.columns.push(column("we\"ird", "text", true, None));
+        info.object.schema = Some("my \"schema\"".into());
+        let commits: Vec<Vec<AlterOp>> = vec![
+            vec![
+                AlterOp::DropIndex {
+                    name: "t_name_idx".into(),
+                },
+                AlterOp::DropIndex {
+                    name: "t_email_key".into(),
+                },
+                AlterOp::DropColumn {
+                    name: "note".into(),
+                },
+                AlterOp::DropColumn {
+                    name: "we\"ird".into(),
+                },
+                alter(
+                    "name",
+                    ColumnPatch {
+                        name: Some("na\"me".into()),
+                        type_name: Some("numeric(14, 2)".into()),
+                        nullable: Some(false),
+                        default: expr("'a, b'"),
+                        comment: Some("it's \\ ok".into()),
+                    },
+                ),
+                alter(
+                    "price",
+                    ColumnPatch {
+                        default: Some(ColumnDefault::Null),
+                        nullable: Some(true),
+                        comment: Some(String::new()),
+                        ..ColumnPatch::default()
+                    },
+                ),
+                alter(
+                    "email",
+                    ColumnPatch {
+                        type_name: Some("character varying(40)".into()),
+                        default: Some(ColumnDefault::None),
+                        ..ColumnPatch::default()
+                    },
+                ),
+                AlterOp::AddColumn {
+                    column: NewColumn {
+                        name: "qty".into(),
+                        type_name: "integer[]".into(),
+                        nullable: false,
+                        default: ColumnDefault::Expression("ARRAY[1, 2]".into()),
+                        comment: Some("units".into()),
+                    },
+                },
+                add(
+                    "at",
+                    "timestamp with time zone",
+                    true,
+                    ColumnDefault::Expression("now()".into()),
+                ),
+                add(
+                    "v",
+                    "text",
+                    true,
+                    ColumnDefault::Expression("pg_catalog.version()".into()),
+                ),
+                add(
+                    "d",
+                    "text",
+                    true,
+                    ColumnDefault::Expression("$$x, y$$".into()),
+                ),
+                add(
+                    "e",
+                    "text",
+                    true,
+                    ColumnDefault::Expression("$a$it's$a$ || 'b'".into()),
+                ),
+                add("f", "text", true, ColumnDefault::Null),
+                add_index("t_qty_at_key", &["qty", "at"], true),
+                add_index("t_v_idx", &["v"], false),
+                AlterOp::RenameTable {
+                    name: "t\"2".into(),
+                },
+            ],
+            vec![alter(
+                "id",
+                ColumnPatch {
+                    type_name: Some("bigint".into()),
+                    ..ColumnPatch::default()
+                },
+            )],
+        ];
+        for ops in commits {
+            let plan = plan(&info, &ctx(), &ops).expect("plan");
+            assert!(!plan.statements.is_empty());
+            for sql in &plan.statements {
+                assert_eq!(statement_refusal(&info, &ctx(), sql), None, "{sql}");
+            }
+        }
+    }
+
+    /// What the generator never writes is refused, the table named exactly or not.
+    #[test]
+    fn foreign_statements_fail_the_guard() {
+        let refused = [
+            // Another table, another schema, another table's index.
+            "CREATE INDEX \"x_idx\" ON \"public\".\"victim\" (\"id\")",
+            "COMMENT ON COLUMN \"public\".\"victim\".\"id\" IS 'pwned'",
+            "DROP INDEX \"public\".\"victim_v_idx\"",
+            "DROP INDEX \"other\".\"t_name_idx\"",
+            "ALTER TABLE \"public\".\"victim\" DROP COLUMN \"name\"",
+            "ALTER TABLE \"other\".\"t\" DROP COLUMN \"name\"",
+            "ALTER TABLE public.t DROP COLUMN \"name\"",
+            "ALTER TABLE \"public\".\"t\" DROP COLUMN \"ghost\"",
+            "ALTER TABLE \"public\".\"t\" RENAME COLUMN \"ghost\" TO \"g\"",
+            "ALTER TABLE \"public\".\"t\" DROP CONSTRAINT \"t_name_idx\"",
+            // Other actions on the table.
+            "ALTER TABLE \"public\".\"t\" OWNER TO CURRENT_USER",
+            "ALTER TABLE \"public\".\"t\" ENABLE ROW LEVEL SECURITY",
+            "ALTER TABLE \"public\".\"t\" DISABLE TRIGGER ALL",
+            "ALTER TABLE \"public\".\"t\" SET SCHEMA \"other\"",
+            "ALTER TABLE \"public\".\"t\" ADD CONSTRAINT \"c\" CHECK (false)",
+            "ALTER TABLE \"public\".\"t\" DROP COLUMN \"name\", OWNER TO CURRENT_USER",
+            "ALTER TABLE \"public\".\"t\" RENAME TO \"t2\" CASCADE",
+            // CASCADE, USING, comments, a second statement.
+            "ALTER TABLE \"public\".\"t\" DROP COLUMN \"name\" CASCADE",
+            "ALTER TABLE \"public\".\"t\" ALTER COLUMN \"name\" TYPE int cascade",
+            "ALTER TABLE \"public\".\"t\" ALTER COLUMN \"name\" TYPE int USING 0",
+            "ALTER TABLE \"public\".\"t\" DROP CONSTRAINT \"t_email_key\" CASCADE",
+            "ALTER TABLE \"public\".\"t\" /* c */ ADD COLUMN \"x\" int DEFAULT pg_catalog.version()",
+            "ALTER TABLE \"public\".\"t\" ADD COLUMN \"x\" int -- c\n",
+            "ALTER TABLE \"public\".\"t\" ADD COLUMN \"x\" int; DROP TABLE \"public\".\"victim\"",
+            "ALTER TABLE \"public\".\"t\" ADD COLUMN \"x\" int DEFAULT 'a\\'; DROP TABLE x; --'",
+            "ALTER TABLE \"public\".\"t\" ADD COLUMN \"x\" int DEFAULT (1",
+            "ALTER TABLE \"public\".\"t\" ADD COLUMN \"x\"",
+            "ALTER TABLE \"public\".\"t\" ADD COLUMN \"x\" int,",
+            "ALTER TABLE \"public\".\"t\" ADD COLUMN \"x\" int DEFAULT $$a",
+            "ALTER TABLE \"public\".\"t\" ADD COLUMN \"x\" int DEFAULT $ 1",
+            // Another statement, written with the table's name.
+            "CREATE INDEX CONCURRENTLY \"i\" ON \"public\".\"t\" (\"name\")",
+            "CREATE INDEX \"i\" ON \"public\".\"t\" USING gin (\"name\")",
+            "CREATE INDEX \"i\" ON \"public\".\"t\" (\"name\") WHERE true",
+            "DROP INDEX CONCURRENTLY \"public\".\"t_name_idx\"",
+            "DROP INDEX \"public\".\"t_name_idx\" CASCADE",
+            "DROP TABLE \"public\".\"t\"",
+            "COMMENT ON TABLE \"public\".\"t\" IS 'x'",
+            "COMMENT ON COLUMN \"public\".\"t\".\"name\" IS 'a' 'b'",
+            "alter table \"public\".\"t\" drop column \"name\"",
+            "COMMIT",
+            "",
+        ];
+        for sql in refused {
+            assert!(
+                statement_refusal(&table(), &ctx(), sql).is_some(),
+                "accepted: {sql}"
+            );
+        }
+        // The same table, as the generator writes it: accepted.
+        for sql in [
+            "ALTER TABLE \"public\".\"t\" DROP COLUMN \"name\"",
+            "ALTER TABLE \"public\".\"t\" DROP CONSTRAINT \"t_email_key\"",
+            "DROP INDEX \"public\".\"t_name_idx\"",
+            "COMMENT ON COLUMN \"public\".\"t\".\"name\" IS E'a\\\\b'",
+            "ALTER TABLE \"public\".\"t\" ADD COLUMN \"x\" int DEFAULT pg_catalog.version()",
+        ] {
+            assert_eq!(statement_refusal(&table(), &ctx(), sql), None, "{sql}");
+        }
+    }
+
+    /// A plain string with a backslash reads differently under the two values of
+    /// `standard_conforming_strings`: a statement is accepted only when both readings are.
+    #[test]
+    fn both_string_readings_must_accept() {
+        let one = "ALTER TABLE \"public\".\"t\" ALTER COLUMN \"name\" SET DEFAULT 'C:\\temp'";
+        assert_eq!(statement_refusal(&table(), &ctx(), one), None);
+        // `'a\'` closes under one reading only.
+        let open = "ALTER TABLE \"public\".\"t\" ALTER COLUMN \"name\" SET DEFAULT 'a\\'";
+        assert!(statement_refusal(&table(), &ctx(), open).is_some());
+        // Under the other reading the comma ends the clause and `OWNER TO` follows.
+        let hidden = "ALTER TABLE \"public\".\"t\" ALTER COLUMN \"name\" SET DEFAULT \
+                      'a\\', OWNER TO CURRENT_USER, ALTER COLUMN \"name\" SET DEFAULT 'b'";
+        assert!(statement_refusal(&table(), &ctx(), hidden).is_some());
     }
 }

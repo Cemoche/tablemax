@@ -352,6 +352,38 @@ test("notes_are_explained", async () => {
   expect(screen.queryByText(c.allOrNothing)).toBeNull();
 });
 
+test("dropped_constraints_are_named", async () => {
+  const many = Array.from({ length: MAX_NOTE_NAMES + 2 }, (_, i) => `chk_${i}`);
+  vi.mocked(ipc.structurePreview).mockResolvedValue(
+    plan(SQL, [
+      { kind: "constraintsAffected", names: ["order_lines_order_fkey", "order_lines_qty_check"] },
+      { kind: "constraintsAffected", names: many },
+    ]),
+  );
+  twoChanges();
+  render(<Panel />);
+  const notes = within(await screen.findByRole("list", { name: c.notesLabel })).getAllByRole("listitem");
+  expect(notes).toHaveLength(2);
+  expect(notes[0]).toHaveTextContent(
+    c.notes.constraintsAffected(`order_lines_order_fkey${c.notes.nameSeparator}order_lines_qty_check`),
+  );
+  expect(notes[1]).toHaveTextContent(`chk_${MAX_NOTE_NAMES - 1}`);
+  expect(notes[1]).not.toHaveTextContent(`chk_${MAX_NOTE_NAMES},`);
+  expect(notes[1]).toHaveTextContent(c.notes.moreNames(2));
+  expect(screen.queryByText(c.notes.unknown("constraintsAffected"))).toBeNull();
+});
+
+test("kept_sequence_type_is_said", async () => {
+  vi.mocked(ipc.structurePreview).mockResolvedValue(
+    plan(SQL, [{ kind: "sequenceTypeKept", column: "id", sequence: "order_lines_id_seq", typeName: "integer" }]),
+  );
+  twoChanges();
+  render(<Panel />);
+  const notes = within(await screen.findByRole("list", { name: c.notesLabel })).getAllByRole("listitem");
+  expect(notes).toHaveLength(1);
+  expect(notes[0]).toHaveTextContent(c.notes.sequenceTypeKept("id", "order_lines_id_seq", "integer"));
+});
+
 test("copy_sql", async () => {
   const user = userEvent.setup();
   const writeText = vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue();

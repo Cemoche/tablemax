@@ -1,0 +1,1681 @@
+//! PostgreSQL structure editing end to end (plan 2026-12-08-tablemax-structure-editing-01,
+//! Task 8): `Session::ddl_context`, `ddl::plan` and `Session::apply_ddl`, the path
+//! `SessionManager::structure_apply` takes, against the real server.
+//!
+//! PostgreSQL structure editing is not switched on yet (`structure_editing_ready` stays
+//! false until its own pull request, with the interface): these tests open their editing
+//! sessions with `connect_postgres_editing_structure`, the test-only constructor, and
+//! `structure_editing_stays_off_until_activated` checks that every other session refuses.
+//!
+//! Each test creates its own schema `t_<random>` and drops it at the end, even when an
+//! assertion fails. Own binary: it shortens the process-wide lock wait bound to
+//! [`LOCK_SECS`].
+
+mod common;
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use common::{params_from_url, pg_urls, unique_schema};
+use tablemax_lib::driver::ddl::{
+    self, AlterOp, ColumnDefault, ColumnPatch, DdlContext, DdlNote, DdlPlan, NewColumn, NewIndex,
+    STRUCTURE_CHANGED, StructureOutcome, set_ddl_lock_timeout_secs,
+};
+use tablemax_lib::driver::postgres::{connect_postgres, connect_postgres_editing_structure};
+use tablemax_lib::driver::sql::qualified;
+use tablemax_lib::driver::{
+    ConnectParams, Dialect, DriverKind, ObjectRef, Session, capabilities, structure_editing_ready,
+};
+use tablemax_lib::error::{AppResult, ErrorKind};
+use tablemax_lib::value::CellValue;
+
+/// The lock wait bound of every structure commit of this binary.
+const LOCK_SECS: u64 = 3;
+/// Upper bound of any wait in these tests.
+const WAIT: Duration = Duration::from_secs(20);
+
+// ---------------------------------------------------------------------------------------
+// Fixtures
+// ---------------------------------------------------------------------------------------
+
+/// Runs `sqls` on a fresh connection when dropped (its own runtime): the test's schema and
+/// roles go away even after a failed assertion.
+struct Cleanup {
+    params: ConnectParams,
+    sqls: Vec<String>,
+}
+
+impl Drop for Cleanup {
+    fn drop(&mut self) {
+        let (params, sqls) = (self.params.clone(), self.sqls.clone());
+        let _ = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                if let Ok(s) = connect_postgres(&params).await {
+                    for sql in &sqls {
+                        let _ = s.execute(sql).await;
+                    }
+                    let _ = s.close().await;
+                }
+            });
+        })
+        .join();
+    }
+}
+
+struct Db {
+    params: ConnectParams,
+    /// Setup and "another session": plain DDL, concurrent writers.
+    raw: Arc<dyn Session>,
+    /// The editing session (`ddl_context` and `apply_ddl`).
+    s: Arc<dyn Session>,
+    schema: String,
+    cleanup: Cleanup,
+}
+
+async fn db(url: &str) -> Db {
+    set_ddl_lock_timeout_secs(LOCK_SECS);
+    let params = params_from_url(url, DriverKind::Postgres);
+    let raw = connect_postgres(&params).await.unwrap();
+    let s = connect_postgres_editing_structure(&params).await.unwrap();
+    let schema = unique_schema();
+    raw.execute(&format!("CREATE SCHEMA \"{schema}\""))
+        .await
+        .unwrap();
+    Db {
+        cleanup: Cleanup {
+            params: params.clone(),
+            sqls: vec![format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE")],
+        },
+        params,
+        raw,
+        s,
+        schema,
+    }
+}
+
+impl Db {
+    fn obj(&self, name: &str) -> ObjectRef {
+        ObjectRef {
+            schema: Some(self.schema.clone()),
+            name: name.into(),
+        }
+    }
+
+    fn q(&self, name: &str) -> String {
+        qualified(Dialect::Postgres, &self.obj(name))
+    }
+
+    async fn exec(&self, sql: &str) {
+        self.raw
+            .execute(sql)
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    }
+
+    /// A new editing session (for tests that lose or share one).
+    async fn editing_session(&self) -> Arc<dyn Session> {
+        connect_postgres_editing_structure(&self.params)
+            .await
+            .unwrap()
+    }
+
+    /// The context and plan of `ops` on `table`, read on `s`: what the manager does for a
+    /// preview and again for a commit.
+    async fn plan_on(
+        &self,
+        s: &dyn Session,
+        table: &str,
+        ops: &[AlterOp],
+    ) -> AppResult<(DdlContext, DdlPlan)> {
+        let ctx = s.ddl_context(&self.obj(table)).await?;
+        let plan = ddl::plan(&ctx, ops)?;
+        Ok((ctx, plan))
+    }
+
+    async fn plan(&self, table: &str, ops: &[AlterOp]) -> (DdlContext, DdlPlan) {
+        self.plan_on(&*self.s, table, ops)
+            .await
+            .unwrap_or_else(|e| panic!("plan: {e:?}"))
+    }
+
+    /// Plan and commit on the editing session.
+    async fn commit(&self, table: &str, ops: &[AlterOp]) -> AppResult<StructureOutcome> {
+        let (ctx, plan) = self.plan(table, ops).await;
+        self.s.apply_ddl(&ctx, &plan).await
+    }
+
+    /// The table as the catalog holds it, and its rows: equal before and after a commit
+    /// that changed nothing (the storage file too, so a rewrite rolled back shows).
+    async fn snapshot(&self, table: &str) -> String {
+        let reg = format!("'{}'::regclass", self.q(table).replace('\'', "''"));
+        let catalog = format!(
+            "SELECT c.relname::text, c.relfilenode::text, c.relkind::text, \
+             coalesce(obj_description(c.oid, 'pg_class'), '-'), \
+             coalesce((SELECT string_agg(format('%s %s %s %s %s %s %s', a.attnum, a.attname, \
+               format_type(a.atttypid, a.atttypmod), a.attnotnull, a.attisdropped, \
+               pg_get_expr(d.adbin, d.adrelid), col_description(a.attrelid, a.attnum)), \
+               chr(10) ORDER BY a.attnum) \
+               FROM pg_attribute a LEFT JOIN pg_attrdef d \
+                 ON d.adrelid = a.attrelid AND d.adnum = a.attnum \
+               WHERE a.attrelid = c.oid AND a.attnum > 0), '-'), \
+             coalesce((SELECT string_agg(pg_get_indexdef(i.indexrelid) || ' ' || i.indisvalid, \
+               chr(10) ORDER BY pg_get_indexdef(i.indexrelid)) \
+               FROM pg_index i WHERE i.indrelid = c.oid), '-'), \
+             coalesce((SELECT string_agg(o.conname || ' ' || pg_get_constraintdef(o.oid), \
+               chr(10) ORDER BY o.conname) \
+               FROM pg_constraint o WHERE o.conrelid = c.oid), '-') \
+             FROM pg_class c WHERE c.oid = {reg}"
+        );
+        let rows = format!(
+            "SELECT md5(coalesce(string_agg(x::text, ',' ORDER BY x::text), '')) FROM {} x",
+            self.q(table)
+        );
+        format!(
+            "{}\n{}",
+            rows_of(&*self.raw, &catalog).await,
+            rows_of(&*self.raw, &rows).await
+        )
+    }
+
+    /// Whether `table` exists in the test schema.
+    async fn exists(&self, table: &str) -> bool {
+        let sql = format!(
+            "SELECT (to_regclass('{}') IS NOT NULL)::text",
+            self.q(table).replace('\'', "''")
+        );
+        text(&*self.raw, &sql).await == "true"
+    }
+
+    /// The backend of `s`.
+    async fn pid(s: &dyn Session) -> String {
+        text(s, "SELECT pg_backend_pid()::text").await
+    }
+
+    /// Waits until the backend `pid` waits for a lock.
+    async fn until_waiting(&self, pid: &str) {
+        let sql =
+            format!("SELECT (count(*) > 0)::text FROM pg_locks WHERE pid = {pid} AND NOT granted");
+        let started = Instant::now();
+        while text(&*self.raw, &sql).await != "true" {
+            assert!(
+                started.elapsed() < WAIT,
+                "backend {pid} never waited for a lock"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+}
+
+async fn rows_of(s: &dyn Session, sql: &str) -> String {
+    let out = s
+        .execute(sql)
+        .await
+        .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    format!("{:?}", out.result.map(|r| r.rows))
+}
+
+/// The first cell of `sql` (written `::text`), `NULL` for a SQL null.
+async fn text(s: &dyn Session, sql: &str) -> String {
+    let out = s
+        .execute(sql)
+        .await
+        .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    match out.result.expect("rows").rows[0][0].clone() {
+        CellValue::Text(t) => t,
+        CellValue::Null => "NULL".into(),
+        other => panic!("{sql}: {other:?}"),
+    }
+}
+
+/// The session is outside any transaction, with none of a commit's settings left.
+async fn assert_clean(s: &dyn Session, what: &str) {
+    assert_eq!(
+        text(s, "SELECT (now() = statement_timestamp())::text").await,
+        "true",
+        "{what}: a transaction is still open"
+    );
+    assert_eq!(text(s, "SHOW lock_timeout").await, "0", "{what}");
+    assert_eq!(
+        text(s, "SHOW idle_in_transaction_session_timeout").await,
+        "0",
+        "{what}"
+    );
+}
+
+fn add(name: &str, type_name: &str, nullable: bool, default: ColumnDefault) -> AlterOp {
+    AlterOp::AddColumn {
+        column: NewColumn {
+            name: name.into(),
+            type_name: type_name.into(),
+            nullable,
+            default,
+            comment: None,
+        },
+    }
+}
+
+fn alter(name: &str, patch: ColumnPatch) -> AlterOp {
+    AlterOp::AlterColumn {
+        name: name.into(),
+        patch,
+    }
+}
+
+fn retype(name: &str, type_name: &str) -> AlterOp {
+    alter(
+        name,
+        ColumnPatch {
+            type_name: Some(type_name.into()),
+            ..ColumnPatch::default()
+        },
+    )
+}
+
+/// A type change and a comment on one column: one change (a column takes one at most).
+fn retype_with_comment(name: &str, type_name: &str, text: &str) -> AlterOp {
+    alter(
+        name,
+        ColumnPatch {
+            type_name: Some(type_name.into()),
+            comment: Some(text.into()),
+            ..ColumnPatch::default()
+        },
+    )
+}
+
+fn comment(name: &str, text: &str) -> AlterOp {
+    alter(
+        name,
+        ColumnPatch {
+            comment: Some(text.into()),
+            ..ColumnPatch::default()
+        },
+    )
+}
+
+fn add_index(name: &str, columns: &[&str], unique: bool) -> AlterOp {
+    AlterOp::AddIndex {
+        index: NewIndex {
+            name: name.into(),
+            columns: columns.iter().map(|c| c.to_string()).collect(),
+            unique,
+        },
+    }
+}
+
+fn drop_column(name: &str) -> AlterOp {
+    AlterOp::DropColumn { name: name.into() }
+}
+
+fn rename_table(name: &str) -> AlterOp {
+    AlterOp::RenameTable { name: name.into() }
+}
+
+fn expr(e: &str) -> ColumnDefault {
+    ColumnDefault::Expression(e.into())
+}
+
+/// The statements that take weaker locks before the strongest one (spec order: comment,
+/// index, then rename): what could deadlock with a writer without the lock taken first.
+fn upgrading_ops() -> Vec<AlterOp> {
+    vec![
+        comment("v", "value"),
+        add_index("t_v_idx", &["v"], false),
+        rename_table("t2"),
+    ]
+}
+
+fn applied(o: &StructureOutcome) -> bool {
+    o.applied && o.failed_index.is_none() && o.error.is_none() && o.committed == 0
+}
+
+// ---------------------------------------------------------------------------------------
+// The commit applies what the plan says
+// ---------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn add_rename_retype_and_drop_columns() {
+    for url in pg_urls() {
+        let db = db(&url).await;
+        db.exec(&format!(
+            "CREATE TABLE {} (id serial PRIMARY KEY, name varchar(10) NOT NULL DEFAULT 'x', \
+             price numeric(12,2) DEFAULT 0, note text)",
+            db.q("t")
+        ))
+        .await;
+        db.exec(&format!(
+            "INSERT INTO {} (name, price, note) VALUES ('a', 1.5, 'n')",
+            db.q("t")
+        ))
+        .await;
+        let ops = [
+            AlterOp::AddColumn {
+                column: NewColumn {
+                    name: "qty".into(),
+                    type_name: "integer".into(),
+                    nullable: false,
+                    default: expr("0"),
+                    comment: Some("units".into()),
+                },
+            },
+            alter(
+                "name",
+                ColumnPatch {
+                    name: Some("title".into()),
+                    nullable: Some(true),
+                    default: Some(ColumnDefault::None),
+                    ..ColumnPatch::default()
+                },
+            ),
+            retype("price", "numeric(14,2)"),
+            drop_column("note"),
+            add_index("t_title_idx", &["title"], false),
+        ];
+        let o = db.commit("t", &ops).await.unwrap();
+        assert!(applied(&o), "{o:?}");
+        assert_clean(&*db.s, "after the commit").await;
+        let info = db.raw.table_info(&db.obj("t")).await.unwrap();
+        let names: Vec<&str> = info.columns.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["id", "title", "price", "qty"]);
+        let (title, price, qty) = (&info.columns[1], &info.columns[2], &info.columns[3]);
+        assert_eq!(
+            (title.type_name.as_str(), title.nullable, &title.default),
+            ("character varying(10)", true, &None)
+        );
+        assert_eq!(price.type_name, "numeric(14,2)");
+        assert!(price.default.is_some(), "the default follows the new type");
+        assert_eq!(
+            (qty.type_name.as_str(), qty.nullable, qty.default.as_deref()),
+            ("integer", false, Some("0"))
+        );
+        assert_eq!(qty.comment.as_deref(), Some("units"));
+        assert!(info.indexes.iter().any(|i| i.name == "t_title_idx"));
+        assert_eq!(
+            text(
+                &*db.raw,
+                &format!(
+                    "SELECT format('%s %s %s', title, price, qty) FROM {}",
+                    db.q("t")
+                )
+            )
+            .await,
+            "a 1.50 0"
+        );
+    }
+}
+
+/// A type and a default reach the server as typed: a `;` or `--` inside a literal stays
+/// text, spacing stays as typed.
+#[tokio::test]
+async fn typed_fragments_reach_the_server_as_written() {
+    for url in pg_urls() {
+        let db = db(&url).await;
+        db.exec(&format!("CREATE TABLE {} (id int PRIMARY KEY)", db.q("t")))
+            .await;
+        let ops = [add(
+            "memo",
+            "character   varying(40)",
+            true,
+            expr("'it''s ; -- not a comment /* nor this */'"),
+        )];
+        let (_, plan) = db.plan("t", &ops).await;
+        assert_eq!(plan.statements.len(), 1);
+        assert!(
+            plan.statements[0].ends_with("DEFAULT 'it''s ; -- not a comment /* nor this */'"),
+            "{:?}",
+            plan.statements
+        );
+        let o = db.commit("t", &ops).await.unwrap();
+        assert!(applied(&o), "{o:?}");
+        db.exec(&format!("INSERT INTO {} (id) VALUES (1)", db.q("t")))
+            .await;
+        assert_eq!(
+            text(&*db.raw, &format!("SELECT memo FROM {}", db.q("t"))).await,
+            "it's ; -- not a comment /* nor this */"
+        );
+        assert_eq!(
+            text(
+                &*db.raw,
+                &format!(
+                    "SELECT format_type(atttypid, atttypmod) FROM pg_attribute \
+                     WHERE attrelid = '{}'::regclass AND attname = 'memo'",
+                    db.q("t")
+                )
+            )
+            .await,
+            "character varying(40)"
+        );
+    }
+}
+
+#[tokio::test]
+async fn indexes_add_drop_and_unique_constraint() {
+    for url in pg_urls() {
+        let db = db(&url).await;
+        db.exec(&format!(
+            "CREATE TABLE {} (id int PRIMARY KEY, a text, b text, CONSTRAINT t_a_key UNIQUE (a))",
+            db.q("t")
+        ))
+        .await;
+        db.exec(&format!("CREATE INDEX t_b_idx ON {} (b)", db.q("t")))
+            .await;
+        let ops = [
+            AlterOp::DropIndex {
+                name: "t_a_key".into(),
+            },
+            AlterOp::DropIndex {
+                name: "t_b_idx".into(),
+            },
+            add_index("t_a_b_key", &["a", "b"], true),
+        ];
+        let o = db.commit("t", &ops).await.unwrap();
+        assert!(applied(&o), "{o:?}");
+        let info = db.raw.table_info(&db.obj("t")).await.unwrap();
+        let names: Vec<&str> = info.indexes.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names, ["t_pkey", "t_a_b_key"]);
+        assert!(info.indexes[1].unique);
+    }
+}
+
+#[tokio::test]
+async fn rename_table_comes_last_and_reads_under_the_new_name() {
+    for url in pg_urls() {
+        let db = db(&url).await;
+        db.exec(&format!(
+            "CREATE TABLE {} (id int PRIMARY KEY, v int)",
+            db.q("t")
+        ))
+        .await;
+        let o = db.commit("t", &upgrading_ops()).await.unwrap();
+        assert!(applied(&o), "{o:?}");
+        assert!(!db.exists("t").await);
+        let info = db.raw.table_info(&db.obj("t2")).await.unwrap();
+        assert_eq!(info.columns[1].comment.as_deref(), Some("value"));
+        assert!(info.indexes.iter().any(|i| i.name == "t_v_idx"));
+        let e = db.s.ddl_context(&db.obj("t")).await.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::NotFound);
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// All or nothing
+// ---------------------------------------------------------------------------------------
+
+/// `varchar(10)` → `varchar(5)` without `USING`: the server's assignment cast refuses a
+/// value that does not fit (a `USING` cast would cut it).
+#[tokio::test]
+async fn shrinking_varchar_fails_instead_of_truncating() {
+    for url in pg_urls() {
+        let db = db(&url).await;
+        db.exec(&format!(
+            "CREATE TABLE {} (id int PRIMARY KEY, s varchar(10))",
+            db.q("t")
+        ))
+        .await;
+        db.exec(&format!(
+            "INSERT INTO {} VALUES (1, 'abcdefghij')",
+            db.q("t")
+        ))
+        .await;
+        let before = db.snapshot("t").await;
+        let o = db.commit("t", &[retype("s", "varchar(5)")]).await.unwrap();
+        assert!(!o.applied, "{o:?}");
+        assert_eq!(o.failed_index, Some(0));
+        let e = o.error.unwrap();
+        assert_eq!(e.kind, ErrorKind::Query);
+        assert!(e.message.contains("too long"), "{}", e.message);
+        assert_eq!(db.snapshot("t").await, before);
+        assert_clean(&*db.s, "after a refused statement").await;
+    }
+}
+
+/// The last statement fails: everything before it (a rewrite, a comment, an index) is
+/// rolled back, the table byte for byte as before.
+#[tokio::test]
+async fn failure_rolls_back_every_statement() {
+    for url in pg_urls() {
+        let db = db(&url).await;
+        db.exec(&format!(
+            "CREATE TABLE {} (id int PRIMARY KEY, v int, dup int)",
+            db.q("t")
+        ))
+        .await;
+        db.exec(&format!(
+            "INSERT INTO {} SELECT g, g, 7 FROM generate_series(1, 100) g",
+            db.q("t")
+        ))
+        .await;
+        let before = db.snapshot("t").await;
+        let ops = [
+            retype_with_comment("v", "bigint", "about to vanish"),
+            add("extra", "text", true, expr("'x'")),
+            add_index("t_v_idx", &["v"], false),
+            add_index("t_dup_key", &["dup"], true),
+        ];
+        let (ctx, plan) = db.plan("t", &ops).await;
+        let last = plan.statements.len() - 1;
+        assert!(
+            plan.statements[last].starts_with("CREATE UNIQUE INDEX"),
+            "{:?}",
+            plan.statements
+        );
+        let o = db.s.apply_ddl(&ctx, &plan).await.unwrap();
+        assert!(!o.applied, "{o:?}");
+        assert_eq!(o.failed_index, Some(last));
+        let e = o.error.unwrap();
+        assert!(
+            e.message.contains("DETAIL: Key (dup)=(7) is duplicated"),
+            "{}",
+            e.message
+        );
+        assert_eq!(db.snapshot("t").await, before);
+        assert_clean(&*db.s, "after the rollback").await;
+    }
+}
+
+/// A server error can quote a value of any size (here the key of a unique index, in its
+/// detail): the outcome carries a bounded text.
+#[tokio::test]
+async fn server_errors_are_bounded() {
+    for url in pg_urls() {
+        let db = db(&url).await;
+        db.exec(&format!(
+            "CREATE TABLE {} (id int PRIMARY KEY, a text)",
+            db.q("t")
+        ))
+        .await;
+        db.exec(&format!(
+            "INSERT INTO {} SELECT g, repeat('ab', 1000) FROM generate_series(1, 2) g",
+            db.q("t")
+        ))
+        .await;
+        let o = db
+            .commit("t", &[add_index("t_a_key", &["a"], true)])
+            .await
+            .unwrap();
+        assert!(!o.applied);
+        let e = o.error.unwrap();
+        assert!(e.message.contains("DETAIL: Key (a)=(abab"), "{}", e.message);
+        assert!(e.message.contains('…'), "{}", e.message);
+        assert!(e.message.chars().count() < 1_200, "{}", e.message.len());
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// The table and the session the plan was written for
+// ---------------------------------------------------------------------------------------
+
+/// A column dropped by another session between the preview and the commit: the commit's
+/// own read refuses the change, with its index.
+#[tokio::test]
+async fn stale_change_is_refused_with_its_index() {
+    for url in pg_urls() {
+        let db = db(&url).await;
+        db.exec(&format!(
+            "CREATE TABLE {} (id int PRIMARY KEY, a int, b int)",
+            db.q("t")
+        ))
+        .await;
+        let ops = [comment("b", "kept"), retype("a", "bigint")];
+        db.plan("t", &ops).await;
+        db.exec(&format!("ALTER TABLE {} DROP COLUMN a", db.q("t")))
+            .await;
+        let e = db.plan_on(&*db.s, "t", &ops).await.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Invalid);
+        assert!(e.message.starts_with("change 1: "), "{}", e.message);
+    }
+}
+
+/// Between `ddl_context` and `apply_ddl` another session changes the table: the commit
+/// reads it again under its lock and refuses, nothing of its plan applied.
+#[tokio::test]
+async fn table_changed_between_read_and_commit_is_refused() {
+    for url in pg_urls() {
+        let db = db(&url).await;
+        let changes = [
+            "CREATE INDEX t_other_idx ON {t} (v)",
+            "ALTER TABLE {t} ADD COLUMN w int",
+            "COMMENT ON COLUMN {t}.v IS 'theirs'",
+            "ALTER TABLE {t} ALTER COLUMN v SET DEFAULT 3",
+            "ALTER TABLE {t} ADD CONSTRAINT t_v_check CHECK (v > 0)",
+        ];
+        for (n, change) in changes.iter().enumerate() {
+            let table = format!("t{n}");
+            db.exec(&format!(
+                "CREATE TABLE {} (id int PRIMARY KEY, v int)",
+                db.q(&table)
+            ))
+            .await;
+            let (ctx, plan) = db
+                .plan(&table, &[add("mine", "int", true, ColumnDefault::None)])
+                .await;
+            db.exec(&change.replace("{t}", &db.q(&table))).await;
+            let after_theirs = db.snapshot(&table).await;
+            let e = db.s.apply_ddl(&ctx, &plan).await.unwrap_err();
+            assert_eq!(
+                (e.kind, e.message.as_str()),
+                (ErrorKind::Invalid, STRUCTURE_CHANGED),
+                "{change}"
+            );
+            assert_eq!(db.snapshot(&table).await, after_theirs, "{change}");
+            assert_clean(&*db.s, change).await;
+        }
+        // Dropped, or renamed away, meanwhile.
+        for (n, change) in ["DROP TABLE {t}", "ALTER TABLE {t} RENAME TO gone"]
+            .iter()
+            .enumerate()
+        {
+            let table = format!("d{n}");
+            db.exec(&format!(
+                "CREATE TABLE {} (id int PRIMARY KEY, v int)",
+                db.q(&table)
+            ))
+            .await;
+            let (ctx, plan) = db
+                .plan(&table, &[add("mine", "int", true, ColumnDefault::None)])
+                .await;
+            db.exec(&change.replace("{t}", &db.q(&table))).await;
+            let e = db.s.apply_ddl(&ctx, &plan).await.unwrap_err();
+            assert_eq!(
+                (e.kind, e.message.as_str()),
+                (ErrorKind::Invalid, STRUCTURE_CHANGED),
+                "{change}"
+            );
+            assert_clean(&*db.s, change).await;
+        }
+    }
+}
+
+/// The context holds texts the server deparsed under the session's settings: a context
+/// read on one session never runs on a session that reads the table differently.
+#[tokio::test]
+async fn context_and_commit_must_share_the_session() {
+    for url in pg_urls() {
+        let db = db(&url).await;
+        db.exec(&format!(
+            "CREATE TABLE {} (id serial PRIMARY KEY, path text DEFAULT 'C:\\temp')",
+            db.q("t")
+        ))
+        .await;
+        let ops = [comment("path", "where")];
+        let (ctx, plan) = db.plan("t", &ops).await;
+        let before = db.snapshot("t").await;
+        for setting in [
+            "SET standard_conforming_strings = off".to_string(),
+            format!("SET search_path = \"{}\", public", db.schema),
+        ] {
+            let other = db.editing_session().await;
+            other.execute(&setting).await.unwrap();
+            let e = other.apply_ddl(&ctx, &plan).await.unwrap_err();
+            assert_eq!(
+                (e.kind, e.message.as_str()),
+                (ErrorKind::Invalid, STRUCTURE_CHANGED),
+                "{setting}"
+            );
+            assert_eq!(db.snapshot("t").await, before, "{setting}");
+            // Read and run on that session, the same changes apply.
+            let (mine, plan_there) = db.plan_on(&*other, "t", &ops).await.unwrap();
+            assert_ne!(mine, ctx, "{setting}: the deparsed texts differ");
+            assert_eq!(plan_there, plan, "{setting}");
+            let o = other.apply_ddl(&mine, &plan_there).await.unwrap();
+            assert!(applied(&o), "{setting}: {o:?}");
+            db.exec(&format!("COMMENT ON COLUMN {}.path IS NULL", db.q("t")))
+                .await;
+            other.close().await.unwrap();
+        }
+    }
+}
+
+/// A transaction the user left open on the session is never joined: refused untouched,
+/// still open, nothing changed.
+#[tokio::test]
+async fn open_user_transaction_is_never_joined() {
+    for url in pg_urls() {
+        let db = db(&url).await;
+        db.exec(&format!(
+            "CREATE TABLE {} (id int PRIMARY KEY, v int)",
+            db.q("t")
+        ))
+        .await;
+        let (ctx, plan) = db.plan("t", &[comment("v", "x")]).await;
+        let before = db.snapshot("t").await;
+        for (what, opened) in [
+            ("open", vec!["BEGIN", "SELECT 1"]),
+            ("failed", vec!["BEGIN", "SELECT 1 / 0"]),
+        ] {
+            for sql in opened {
+                let _ = db.s.execute(sql).await;
+            }
+            let e = db.s.apply_ddl(&ctx, &plan).await.unwrap_err();
+            assert_eq!(e.kind, ErrorKind::Invalid, "{what}");
+            assert!(
+                e.message.contains("a transaction is open"),
+                "{what}: {}",
+                e.message
+            );
+            // Still the user's, still open (or still failed).
+            if what == "open" {
+                let probe = "SELECT (now() = statement_timestamp())::text";
+                assert_eq!(text(&*db.s, probe).await, "false");
+            } else {
+                assert!(db.s.execute("SELECT 1").await.is_err());
+            }
+            db.s.execute("ROLLBACK").await.unwrap();
+            assert_eq!(db.snapshot("t").await, before, "{what}");
+            assert_clean(&*db.s, what).await;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Locks
+// ---------------------------------------------------------------------------------------
+
+/// A writer holds the table: the commit takes `ACCESS EXCLUSIVE` first, waits at most the
+/// lock bound and ends with nothing done (the comment, which needs a weaker lock, did not
+/// run either); the writer goes on.
+#[tokio::test]
+async fn writer_holding_the_table_ends_the_commit_at_the_lock_timeout() {
+    for url in pg_urls() {
+        let db = db(&url).await;
+        db.exec(&format!(
+            "CREATE TABLE {} (id int PRIMARY KEY, v int)",
+            db.q("t")
+        ))
+        .await;
+        db.exec(&format!("INSERT INTO {} VALUES (1, 1)", db.q("t")))
+            .await;
+        let before = db.snapshot("t").await;
+        let writer = connect_postgres(&db.params).await.unwrap();
+        writer.execute("BEGIN").await.unwrap();
+        writer
+            .execute(&format!("UPDATE {} SET v = 2 WHERE id = 1", db.q("t")))
+            .await
+            .unwrap();
+        let started = Instant::now();
+        let o = tokio::time::timeout(WAIT, db.commit("t", &upgrading_ops()))
+            .await
+            .expect("the lock wait is bounded")
+            .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(LOCK_SECS + 5));
+        assert!(!o.applied, "{o:?}");
+        assert_eq!(
+            o.failed_index, None,
+            "the lock comes before every statement"
+        );
+        let e = o.error.unwrap();
+        assert_eq!(e.kind, ErrorKind::Query);
+        assert!(e.message.contains("lock timeout"), "{}", e.message);
+        assert!(
+            e.message.contains("Another session is using the table"),
+            "{}",
+            e.message
+        );
+        assert_clean(&*db.s, "after the lock timeout").await;
+        writer
+            .execute(&format!("INSERT INTO {} VALUES (2, 2)", db.q("t")))
+            .await
+            .unwrap();
+        writer.execute("COMMIT").await.unwrap();
+        // The writer's rows; the structure as before.
+        let after = db.snapshot("t").await;
+        assert_eq!(after.lines().next(), before.lines().next());
+        assert!(db.exists("t").await);
+    }
+}
+
+/// A writer holding a row lock (`FOR UPDATE`) writes again while the commit waits for the
+/// table: the writer is never part of a deadlock (with weaker locks taken first, the
+/// commit would hold `SHARE` from its `CREATE INDEX` while the writer's `UPDATE` waits on
+/// it, and the commit's `RENAME` waits on the writer).
+#[tokio::test]
+async fn writer_is_never_deadlocked_by_a_commit() {
+    for url in pg_urls() {
+        let db = db(&url).await;
+        db.exec(&format!(
+            "CREATE TABLE {} (id int PRIMARY KEY, v int)",
+            db.q("t")
+        ))
+        .await;
+        db.exec(&format!("INSERT INTO {} VALUES (1, 1)", db.q("t")))
+            .await;
+        let writer = connect_postgres(&db.params).await.unwrap();
+        writer.execute("BEGIN").await.unwrap();
+        writer
+            .execute(&format!(
+                "SELECT v FROM {} WHERE id = 1 FOR UPDATE",
+                db.q("t")
+            ))
+            .await
+            .unwrap();
+        let pid = Db::pid(&*db.s).await;
+        let (ctx, plan) = db.plan("t", &upgrading_ops()).await;
+        let s = db.s.clone();
+        let commit = tokio::spawn(async move { s.apply_ddl(&ctx, &plan).await });
+        db.until_waiting(&pid).await;
+        tokio::time::timeout(
+            WAIT,
+            writer.execute(&format!("UPDATE {} SET v = 2 WHERE id = 1", db.q("t"))),
+        )
+        .await
+        .expect("the writer is not blocked by the waiting commit")
+        .expect("no deadlock for the writer");
+        writer.execute("COMMIT").await.unwrap();
+        let o = commit.await.unwrap().unwrap();
+        if o.applied {
+            assert!(db.exists("t2").await);
+        } else {
+            // The machine was slow: the lock bound ran out first. Never a deadlock.
+            let e = o.error.unwrap();
+            assert!(e.message.contains("lock timeout"), "{}", e.message);
+            assert!(db.exists("t").await);
+        }
+        assert_clean(&*db.s, "after the commit").await;
+    }
+}
+
+#[tokio::test]
+async fn cancel_while_waiting_for_the_lock_changes_nothing() {
+    for url in pg_urls() {
+        let db = db(&url).await;
+        db.exec(&format!(
+            "CREATE TABLE {} (id int PRIMARY KEY, v int)",
+            db.q("t")
+        ))
+        .await;
+        db.exec(&format!("INSERT INTO {} VALUES (1, 1)", db.q("t")))
+            .await;
+        let before = db.snapshot("t").await;
+        let writer = connect_postgres(&db.params).await.unwrap();
+        writer.execute("BEGIN").await.unwrap();
+        writer
+            .execute(&format!(
+                "SELECT v FROM {} WHERE id = 1 FOR UPDATE",
+                db.q("t")
+            ))
+            .await
+            .unwrap();
+        let pid = Db::pid(&*db.s).await;
+        let (ctx, plan) = db.plan("t", &upgrading_ops()).await;
+        let s = db.s.clone();
+        let commit = tokio::spawn(async move { s.apply_ddl(&ctx, &plan).await });
+        db.until_waiting(&pid).await;
+        db.s.canceller().cancel().await.unwrap();
+        let e = commit.await.unwrap().unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Cancelled, "{e:?}");
+        writer.execute("ROLLBACK").await.unwrap();
+        assert_eq!(db.snapshot("t").await, before);
+        assert_clean(&*db.s, "after the cancel").await;
+    }
+}
+
+/// A cancel at any moment of a commit: rolled back and `Cancelled`, or the `COMMIT` went
+/// through and the commit is applied. Never `Cancelled` with the change made, never
+/// applied with nothing changed, and the session clean either way.
+#[tokio::test]
+async fn cancel_at_any_moment_never_hides_a_change() {
+    for url in pg_urls() {
+        let db = db(&url).await;
+        let (mut cancelled, mut done) = (0, 0);
+        for (round, delay_ms) in [0u64, 2, 5, 10, 20, 40, 80, 160, 320]
+            .into_iter()
+            .enumerate()
+        {
+            let table = format!("c{round}");
+            db.exec(&format!(
+                "CREATE TABLE {} (id int PRIMARY KEY, v int)",
+                db.q(&table)
+            ))
+            .await;
+            db.exec(&format!(
+                "INSERT INTO {} SELECT g, g FROM generate_series(1, 50000) g",
+                db.q(&table)
+            ))
+            .await;
+            let before = db.snapshot(&table).await;
+            let index = format!("{table}_v_idx");
+            let ops = [
+                retype_with_comment("v", "bigint", "c"),
+                add_index(&index, &["v"], false),
+            ];
+            let (ctx, plan) = db.plan(&table, &ops).await;
+            let s = db.s.clone();
+            let commit = tokio::spawn(async move { s.apply_ddl(&ctx, &plan).await });
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            db.s.canceller().cancel().await.unwrap();
+            let type_now = format!(
+                "SELECT format_type(atttypid, atttypmod) FROM pg_attribute \
+                 WHERE attrelid = '{}'::regclass AND attname = 'v'",
+                db.q(&table)
+            );
+            match commit.await.unwrap() {
+                Ok(o) if o.applied => {
+                    done += 1;
+                    assert_eq!(text(&*db.raw, &type_now).await, "bigint", "round {round}");
+                }
+                Err(e) if e.kind == ErrorKind::Cancelled => {
+                    cancelled += 1;
+                    assert_eq!(db.snapshot(&table).await, before, "round {round}");
+                }
+                other => panic!("round {round}: {other:?}"),
+            }
+            assert_clean(&*db.s, &format!("round {round}")).await;
+        }
+        eprintln!(
+            "cancel_at_any_moment_never_hides_a_change: {cancelled} cancelled, {done} applied"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// A lost connection
+// ---------------------------------------------------------------------------------------
+
+/// The connection ends while the commit waits for its lock, before `COMMIT` was sent: the
+/// server rolls back, and the outcome says nothing was applied (never "unknown").
+#[tokio::test]
+async fn lost_before_commit_is_not_applied() {
+    for url in pg_urls() {
+        let db = db(&url).await;
+        db.exec(&format!(
+            "CREATE TABLE {} (id int PRIMARY KEY, v int)",
+            db.q("t")
+        ))
+        .await;
+        db.exec(&format!("INSERT INTO {} VALUES (1, 1)", db.q("t")))
+            .await;
+        let before = db.snapshot("t").await;
+        let writer = connect_postgres(&db.params).await.unwrap();
+        writer.execute("BEGIN").await.unwrap();
+        writer
+            .execute(&format!("UPDATE {} SET v = 2 WHERE id = 1", db.q("t")))
+            .await
+            .unwrap();
+        let s = db.editing_session().await;
+        let pid = Db::pid(&*s).await;
+        let (ctx, plan) = db.plan_on(&*s, "t", &upgrading_ops()).await.unwrap();
+        let running = s.clone();
+        let commit = tokio::spawn(async move { running.apply_ddl(&ctx, &plan).await });
+        db.until_waiting(&pid).await;
+        db.exec(&format!("SELECT pg_terminate_backend({pid})"))
+            .await;
+        let o = commit.await.unwrap().unwrap();
+        assert!(!o.applied, "{o:?}");
+        assert_eq!(o.failed_index, None);
+        let e = o.error.unwrap();
+        assert_eq!(e.kind, ErrorKind::ConnectionLost);
+        assert!(e.message.contains("nothing was applied"), "{}", e.message);
+        assert!(s.is_lost());
+        writer.execute("ROLLBACK").await.unwrap();
+        assert_eq!(db.snapshot("t").await, before);
+    }
+}
+
+/// The connection ends at any moment of a commit: applied means changed, not applied
+/// means unchanged, and only a link lost around `COMMIT` is an error (outcome unknown);
+/// never a refusal or a cancel.
+#[tokio::test]
+async fn lost_at_any_moment_never_misreports_the_outcome() {
+    for url in pg_urls() {
+        let db = db(&url).await;
+        let mut seen = std::collections::BTreeMap::<&str, usize>::new();
+        for (round, delay_ms) in [0u64, 3, 10, 30, 60, 120, 240].into_iter().enumerate() {
+            let table = format!("l{round}");
+            db.exec(&format!(
+                "CREATE TABLE {} (id int PRIMARY KEY, v int)",
+                db.q(&table)
+            ))
+            .await;
+            db.exec(&format!(
+                "INSERT INTO {} SELECT g, g FROM generate_series(1, 50000) g",
+                db.q(&table)
+            ))
+            .await;
+            let before = db.snapshot(&table).await;
+            let s = db.editing_session().await;
+            let pid = Db::pid(&*s).await;
+            let (ctx, plan) = db
+                .plan_on(
+                    &*s,
+                    &table,
+                    &[
+                        retype("v", "bigint"),
+                        add_index(&format!("{table}_v_idx"), &["v"], false),
+                    ],
+                )
+                .await
+                .unwrap();
+            let running = s.clone();
+            let commit = tokio::spawn(async move { running.apply_ddl(&ctx, &plan).await });
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            db.exec(&format!("SELECT pg_terminate_backend({pid})"))
+                .await;
+            match commit.await.unwrap() {
+                Ok(o) if o.applied => {
+                    *seen.entry("applied").or_default() += 1;
+                    assert_ne!(db.snapshot(&table).await, before, "round {round}");
+                }
+                Ok(o) => {
+                    *seen.entry("not applied").or_default() += 1;
+                    assert_eq!(
+                        o.error.unwrap().kind,
+                        ErrorKind::ConnectionLost,
+                        "round {round}"
+                    );
+                    assert_eq!(db.snapshot(&table).await, before, "round {round}");
+                }
+                Err(e) => {
+                    *seen.entry("unknown").or_default() += 1;
+                    assert_eq!(e.kind, ErrorKind::ConnectionLost, "round {round}: {e:?}");
+                }
+            }
+        }
+        eprintln!("lost_at_any_moment_never_misreports_the_outcome: {seen:?}");
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// What runs is what the generator writes
+// ---------------------------------------------------------------------------------------
+
+/// Each statement goes through the extended protocol, where the server refuses a text
+/// with two commands: even a plan statement carrying a second one runs nothing of it.
+#[tokio::test]
+async fn a_statement_never_carries_a_second_one() {
+    for url in pg_urls() {
+        let db = db(&url).await;
+        db.exec(&format!("CREATE TABLE {} (id int PRIMARY KEY)", db.q("t")))
+            .await;
+        db.exec(&format!("CREATE TABLE {} (id int)", db.q("victim")))
+            .await;
+        let before = db.snapshot("t").await;
+        let ctx = db.s.ddl_context(&db.obj("t")).await.unwrap();
+        let plan = DdlPlan {
+            statements: vec![format!(
+                "ALTER TABLE {} ADD COLUMN \"x\" int; DROP TABLE {}",
+                db.q("t"),
+                db.q("victim")
+            )],
+            transactional: true,
+            notes: vec![],
+            rebuild: false,
+        };
+        let o = db.s.apply_ddl(&ctx, &plan).await.unwrap();
+        assert!(!o.applied, "{o:?}");
+        assert_eq!(o.failed_index, Some(0));
+        assert!(db.exists("victim").await);
+        assert_eq!(db.snapshot("t").await, before);
+        assert_clean(&*db.s, "after the refusal").await;
+    }
+}
+
+/// What cannot run inside a transaction, or is not a statement the generator writes, is
+/// refused before anything is sent; so is a plan that is not all or nothing.
+#[tokio::test]
+async fn statements_outside_a_transaction_are_refused_before_anything_runs() {
+    for url in pg_urls() {
+        let db = db(&url).await;
+        db.exec(&format!(
+            "CREATE TABLE {} (id int PRIMARY KEY, v int)",
+            db.q("t")
+        ))
+        .await;
+        db.exec(&format!(
+            "CREATE TYPE \"{}\".mood AS ENUM ('sad', 'ok')",
+            db.schema
+        ))
+        .await;
+        let before = db.snapshot("t").await;
+        let ctx = db.s.ddl_context(&db.obj("t")).await.unwrap();
+        let plan_of = |statements: Vec<String>, transactional: bool| DdlPlan {
+            statements,
+            transactional,
+            notes: vec![],
+            rebuild: false,
+        };
+        let refused = [
+            plan_of(
+                vec![format!(
+                    "CREATE INDEX CONCURRENTLY \"i\" ON {} (\"v\")",
+                    db.q("t")
+                )],
+                true,
+            ),
+            plan_of(
+                vec![format!(
+                    "ALTER TYPE \"{}\".mood ADD VALUE 'happy'",
+                    db.schema
+                )],
+                true,
+            ),
+            plan_of(vec!["COMMIT".into()], true),
+            plan_of(
+                vec![format!("ALTER TABLE {} ADD COLUMN \"x\" int", db.q("t"))],
+                false,
+            ),
+        ];
+        for plan in refused {
+            let e = db.s.apply_ddl(&ctx, &plan).await.unwrap_err();
+            assert_eq!(e.kind, ErrorKind::Invalid, "{plan:?}");
+        }
+        assert_eq!(db.snapshot("t").await, before);
+        assert_eq!(
+            text(
+                &*db.raw,
+                &format!("SELECT enum_range(NULL::\"{}\".mood)::text", db.schema)
+            )
+            .await,
+            "{sad,ok}"
+        );
+        assert_clean(&*db.s, "after the refusals").await;
+    }
+}
+
+/// A plan statement that is not one the generator writes for the locked table (another
+/// table, another action, a `CASCADE`, a comment) is refused before anything is sent: the
+/// session's last statement is still the test's own, and neither table changed.
+#[tokio::test]
+async fn statements_on_another_table_are_refused_before_anything_runs() {
+    for url in pg_urls() {
+        let db = db(&url).await;
+        for table in ["t", "victim"] {
+            db.exec(&format!(
+                "CREATE TABLE {} (id int PRIMARY KEY, v int)",
+                db.q(table)
+            ))
+            .await;
+        }
+        db.exec(&format!(
+            "CREATE INDEX victim_v_idx ON {} (v)",
+            db.q("victim")
+        ))
+        .await;
+        let (t, victim) = (db.q("t"), db.q("victim"));
+        let schema = format!("\"{}\"", db.schema);
+        let refused = [
+            format!("CREATE INDEX \"x_idx\" ON {victim} (\"id\")"),
+            format!("COMMENT ON COLUMN {victim}.\"id\" IS 'pwned'"),
+            format!("DROP INDEX {schema}.\"victim_v_idx\""),
+            format!("ALTER TABLE {victim} DROP COLUMN \"v\""),
+            format!("ALTER TABLE {t} OWNER TO CURRENT_USER"),
+            format!("ALTER TABLE {t} ENABLE ROW LEVEL SECURITY"),
+            format!("ALTER TABLE {t} /* c */ ADD COLUMN \"x\" int DEFAULT pg_catalog.version()"),
+            format!("ALTER TABLE {t} DROP COLUMN \"v\" CASCADE"),
+            format!("ALTER TABLE {t} ADD COLUMN \"x\" int, DROP COLUMN \"v\" CASCADE"),
+        ];
+        let ctx = db.s.ddl_context(&db.obj("t")).await.unwrap();
+        let pid = Db::pid(&*db.s).await;
+        let (before_t, before_victim) = (db.snapshot("t").await, db.snapshot("victim").await);
+        for sql in refused {
+            let marker = "SELECT 'structure_pg marker'";
+            db.s.execute(marker).await.unwrap();
+            let plan = DdlPlan {
+                statements: vec![sql.clone()],
+                transactional: true,
+                notes: vec![],
+                rebuild: false,
+            };
+            let e = db.s.apply_ddl(&ctx, &plan).await.unwrap_err();
+            assert_eq!(e.kind, ErrorKind::Invalid, "{sql}");
+            assert!(
+                e.message.starts_with("statement 0: "),
+                "{sql}: {}",
+                e.message
+            );
+            let last = text(
+                &*db.raw,
+                &format!("SELECT query FROM pg_stat_activity WHERE pid = {pid}"),
+            )
+            .await;
+            assert_eq!(last, marker, "{sql}: something was sent");
+            assert_eq!(db.snapshot("t").await, before_t, "{sql}");
+            assert_eq!(db.snapshot("victim").await, before_victim, "{sql}");
+        }
+    }
+}
+
+/// System tables and other sessions' temporary tables are refused; a temporary table of
+/// the session itself is a table like another.
+#[tokio::test]
+async fn system_and_foreign_temporary_tables_are_refused() {
+    for url in pg_urls() {
+        let db = db(&url).await;
+        let refused = |schema: &str, name: &str| ObjectRef {
+            schema: Some(schema.into()),
+            name: name.into(),
+        };
+        for obj in [
+            refused("pg_catalog", "pg_class"),
+            refused("information_schema", "tables"),
+        ] {
+            let e = db.s.ddl_context(&obj).await.unwrap_err();
+            assert_eq!(e.kind, ErrorKind::Invalid, "{obj:?}");
+            assert!(e.message.contains("system table"), "{obj:?}: {}", e.message);
+        }
+        // Another session's temporary table.
+        db.raw
+            .execute("CREATE TEMP TABLE theirs (id int)")
+            .await
+            .unwrap();
+        let theirs = text(&*db.raw, "SELECT pg_my_temp_schema()::regnamespace::text").await;
+        let e =
+            db.s.ddl_context(&refused(&theirs, "theirs"))
+                .await
+                .unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Invalid);
+        assert!(e.message.contains("temporary table"), "{}", e.message);
+        // The session's own temporary table.
+        db.s.execute("CREATE TEMP TABLE mine (id int, v int)")
+            .await
+            .unwrap();
+        let own = text(&*db.s, "SELECT pg_my_temp_schema()::regnamespace::text").await;
+        let mine = refused(&own, "mine");
+        let ctx = db.s.ddl_context(&mine).await.unwrap();
+        let plan = ddl::plan(&ctx, &[comment("v", "mine")]).unwrap();
+        // The same plan made to name a catalog table, or the other session's temporary
+        // table: refused, the catalog never locked.
+        for (schema, name) in [("pg_catalog", "pg_class"), (theirs.as_str(), "theirs")] {
+            let mut forged = ctx.clone();
+            forged.info.object = refused(schema, name);
+            let sql = format!("COMMENT ON COLUMN \"{schema}\".\"{name}\".\"v\" IS 'x'");
+            let forged_plan = DdlPlan {
+                statements: vec![sql],
+                ..plan.clone()
+            };
+            let e = db.s.apply_ddl(&forged, &forged_plan).await.unwrap_err();
+            assert_eq!(e.kind, ErrorKind::Invalid, "{schema}");
+            assert!(
+                e.message.contains("system table"),
+                "{schema}: {}",
+                e.message
+            );
+            assert_clean(&*db.s, schema).await;
+        }
+        let o = db.s.apply_ddl(&ctx, &plan).await.unwrap();
+        assert!(applied(&o), "{o:?}");
+        assert_clean(&*db.s, "own temporary table").await;
+    }
+}
+
+/// The context's catalog reads are qualified: a relation of the session's `search_path`
+/// named like a catalog (`pg_constraint`) does not hide the CHECK a `DROP COLUMN` takes.
+#[tokio::test]
+async fn search_path_cannot_hide_a_dropped_check() {
+    for url in pg_urls() {
+        let db = db(&url).await;
+        db.exec(&format!(
+            "CREATE TABLE {} (id int PRIMARY KEY, q int CONSTRAINT t_q_check CHECK (q > 0))",
+            db.q("t")
+        ))
+        .await;
+        db.exec(&format!(
+            "CREATE VIEW \"{}\".pg_constraint AS SELECT * FROM pg_catalog.pg_constraint WHERE false",
+            db.schema
+        ))
+        .await;
+        let s = db.editing_session().await;
+        s.execute(&format!("SET search_path = \"{}\", pg_catalog", db.schema))
+            .await
+            .unwrap();
+        let (_, plan) = db.plan_on(&*s, "t", &[drop_column("q")]).await.unwrap();
+        assert_eq!(
+            plan.notes,
+            [DdlNote::ConstraintsAffected {
+                names: vec!["t_q_check".into()],
+            }]
+        );
+        s.close().await.unwrap();
+    }
+}
+
+/// The table's schema dropped between the read and the commit: the lock finds no schema,
+/// and the commit is refused as a changed table.
+#[tokio::test]
+async fn dropped_schema_is_a_changed_table() {
+    for url in pg_urls() {
+        let mut db = db(&url).await;
+        let other = format!("{}_b", db.schema);
+        db.cleanup
+            .sqls
+            .push(format!("DROP SCHEMA IF EXISTS \"{other}\" CASCADE"));
+        db.exec(&format!("CREATE SCHEMA \"{other}\"")).await;
+        db.exec(&format!(
+            "CREATE TABLE \"{other}\".t (id int PRIMARY KEY, v int)"
+        ))
+        .await;
+        let obj = ObjectRef {
+            schema: Some(other.clone()),
+            name: "t".into(),
+        };
+        let ctx = db.s.ddl_context(&obj).await.unwrap();
+        let plan = ddl::plan(&ctx, &[comment("v", "x")]).unwrap();
+        db.exec(&format!("DROP SCHEMA \"{other}\" CASCADE")).await;
+        let e = db.s.apply_ddl(&ctx, &plan).await.unwrap_err();
+        assert_eq!(
+            (e.kind, e.message.as_str()),
+            (ErrorKind::Invalid, STRUCTURE_CHANGED)
+        );
+        assert_clean(&*db.s, "after the refusal").await;
+    }
+}
+
+/// Today's behaviour on an inheritance parent, pinned: a `DROP COLUMN` and a type change
+/// reach its children, and no note says so (a `childrenAffected` note is a follow-up).
+#[tokio::test]
+async fn inheritance_parent_changes_reach_its_children_without_a_note() {
+    for url in pg_urls() {
+        let db = db(&url).await;
+        db.exec(&format!(
+            "CREATE TABLE {} (id int, v int, w int)",
+            db.q("parent")
+        ))
+        .await;
+        db.exec(&format!(
+            "CREATE TABLE {} () INHERITS ({})",
+            db.q("child"),
+            db.q("parent")
+        ))
+        .await;
+        let (ctx, plan) = db
+            .plan("parent", &[drop_column("v"), retype("w", "bigint")])
+            .await;
+        assert!(plan.notes.is_empty(), "{:?}", plan.notes);
+        let o = db.s.apply_ddl(&ctx, &plan).await.unwrap();
+        assert!(applied(&o), "{o:?}");
+        let child = db.raw.table_info(&db.obj("child")).await.unwrap();
+        let columns: Vec<String> = child
+            .columns
+            .iter()
+            .map(|c| format!("{} {}", c.name, c.type_name))
+            .collect();
+        assert_eq!(columns, ["id integer", "w bigint"]);
+    }
+}
+
+/// The server refuses the `COMMIT` itself (here a deferred constraint trigger fired by an
+/// event trigger on the commit's `ALTER TABLE`): not applied, `failedIndex` null, the
+/// server's text, the table as before, the session clean.
+#[tokio::test]
+async fn commit_refused_by_the_server_is_not_applied() {
+    for url in pg_urls() {
+        let mut db = db(&url).await;
+        let s = db.schema.clone();
+        let trigger = format!("{s}_et");
+        db.cleanup
+            .sqls
+            .insert(0, format!("DROP EVENT TRIGGER IF EXISTS \"{trigger}\""));
+        db.exec(&format!(
+            "CREATE TABLE {} (id int PRIMARY KEY, v int)",
+            db.q("t")
+        ))
+        .await;
+        db.exec(&format!("CREATE TABLE {} (id int)", db.q("audit")))
+            .await;
+        db.exec(&format!(
+            "CREATE FUNCTION \"{s}\".fail() RETURNS trigger LANGUAGE plpgsql AS \
+             $$BEGIN RAISE EXCEPTION 'refused at commit'; END$$"
+        ))
+        .await;
+        db.exec(&format!(
+            "CREATE CONSTRAINT TRIGGER audit_fail AFTER INSERT ON {} \
+             DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION \"{s}\".fail()",
+            db.q("audit")
+        ))
+        .await;
+        db.exec(&format!(
+            "CREATE FUNCTION \"{s}\".note_ddl() RETURNS event_trigger LANGUAGE plpgsql AS \
+             $$BEGIN IF EXISTS (SELECT 1 FROM pg_event_trigger_ddl_commands() c \
+             WHERE c.schema_name = '{s}') THEN INSERT INTO {} VALUES (1); END IF; END$$",
+            db.q("audit")
+        ))
+        .await;
+        let before = db.snapshot("t").await;
+        db.exec(&format!(
+            "CREATE EVENT TRIGGER \"{trigger}\" ON ddl_command_end WHEN TAG IN ('ALTER TABLE') \
+             EXECUTE FUNCTION \"{s}\".note_ddl()"
+        ))
+        .await;
+        let o = db
+            .commit("t", &[add("x", "int", true, ColumnDefault::None)])
+            .await
+            .unwrap();
+        db.exec(&format!("DROP EVENT TRIGGER \"{trigger}\"")).await;
+        assert!(!o.applied, "{o:?}");
+        assert_eq!(o.failed_index, None, "the COMMIT, not a statement");
+        let e = o.error.unwrap();
+        assert_eq!(e.kind, ErrorKind::Query);
+        assert!(e.message.contains("refused at commit"), "{}", e.message);
+        assert_eq!(db.snapshot("t").await, before);
+        assert_eq!(
+            text(
+                &*db.raw,
+                &format!("SELECT count(*)::text FROM {}", db.q("audit"))
+            )
+            .await,
+            "0"
+        );
+        assert_clean(&*db.s, "after the refused COMMIT").await;
+    }
+}
+
+#[tokio::test]
+async fn views_are_refused() {
+    for url in pg_urls() {
+        let db = db(&url).await;
+        db.exec(&format!("CREATE TABLE {} (id int PRIMARY KEY)", db.q("t")))
+            .await;
+        db.exec(&format!(
+            "CREATE VIEW {} AS SELECT id FROM {}",
+            db.q("v"),
+            db.q("t")
+        ))
+        .await;
+        let e = db
+            .plan_on(&*db.s, "v", &[comment("id", "x")])
+            .await
+            .unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Invalid);
+        assert!(e.message.contains("is a view"), "{}", e.message);
+        // A view's context with a table's plan: refused before anything runs.
+        let view = db.s.ddl_context(&db.obj("v")).await.unwrap();
+        let (_, plan) = db.plan("t", &[comment("id", "x")]).await;
+        assert_eq!(
+            db.s.apply_ddl(&view, &plan).await.unwrap_err().kind,
+            ErrorKind::Invalid
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// What PostgreSQL does without a word is noted
+// ---------------------------------------------------------------------------------------
+
+/// A serial column changed to `bigint` keeps an `integer` sequence: noted, and true. An
+/// identity's sequence follows its column: no note.
+#[tokio::test]
+async fn serial_type_change_notes_the_sequence_it_keeps() {
+    for url in pg_urls() {
+        let db = db(&url).await;
+        db.exec(&format!(
+            "CREATE TABLE {} (id serial PRIMARY KEY, n int GENERATED BY DEFAULT AS IDENTITY)",
+            db.q("t")
+        ))
+        .await;
+        let ops = [retype("id", "bigint"), retype("n", "bigint")];
+        let (ctx, plan) = db.plan("t", &ops).await;
+        assert_eq!(
+            plan.notes,
+            [DdlNote::SequenceTypeKept {
+                column: "id".into(),
+                sequence: "t_id_seq".into(),
+                type_name: "integer".into(),
+            }]
+        );
+        let o = db.s.apply_ddl(&ctx, &plan).await.unwrap();
+        assert!(applied(&o), "{o:?}");
+        let seq_type = |name: String| {
+            let sql = format!(
+                "SELECT format_type(seqtypid, NULL) FROM pg_sequence \
+                 WHERE seqrelid = '{}'::regclass",
+                name.replace('\'', "''")
+            );
+            let raw = db.raw.clone();
+            async move { text(&*raw, &sql).await }
+        };
+        assert_eq!(
+            seq_type(format!("\"{}\".t_id_seq", db.schema)).await,
+            "integer"
+        );
+        assert_eq!(
+            seq_type(format!("\"{}\".t_n_seq", db.schema)).await,
+            "bigint"
+        );
+    }
+}
+
+/// `DROP COLUMN` drops the column's foreign keys and CHECK constraints with it: listed
+/// before the commit, and gone after.
+#[tokio::test]
+async fn dropped_column_constraints_are_noted() {
+    for url in pg_urls() {
+        let db = db(&url).await;
+        db.exec(&format!(
+            "CREATE TABLE {} (id int PRIMARY KEY)",
+            db.q("owners")
+        ))
+        .await;
+        db.exec(&format!(
+            "CREATE TABLE {} (id int PRIMARY KEY, owner_id int CONSTRAINT t_owner_fkey \
+             REFERENCES {}, qty int CONSTRAINT t_qty_check CHECK (qty > 0), \
+             CONSTRAINT t_pair_check CHECK (qty < owner_id), keep int CHECK (keep > 0))",
+            db.q("t"),
+            db.q("owners")
+        ))
+        .await;
+        db.exec(&format!(
+            "CREATE INDEX t_owner_idx ON {} (owner_id)",
+            db.q("t")
+        ))
+        .await;
+        let (ctx, plan) = db.plan("t", &[drop_column("owner_id")]).await;
+        assert_eq!(
+            plan.notes,
+            [
+                DdlNote::IndexesAffected {
+                    names: vec!["t_owner_idx".into()],
+                },
+                DdlNote::ConstraintsAffected {
+                    names: vec!["t_owner_fkey".into(), "t_pair_check".into()],
+                },
+            ]
+        );
+        let o = db.s.apply_ddl(&ctx, &plan).await.unwrap();
+        assert!(applied(&o), "{o:?}");
+        assert_eq!(
+            text(
+                &*db.raw,
+                &format!(
+                    "SELECT string_agg(conname, ',' ORDER BY conname) FROM pg_constraint \
+                     WHERE conrelid = '{}'::regclass AND contype <> 'n'",
+                    db.q("t")
+                )
+            )
+            .await,
+            "t_keep_check,t_pkey,t_qty_check"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Privileges
+// ---------------------------------------------------------------------------------------
+
+/// A role that does not own the table: the server's permission error is the commit's
+/// outcome, with what it means, and nothing changed. With `UPDATE` the lock is granted and
+/// the first statement is refused; with `SELECT` only, the lock itself.
+#[tokio::test]
+async fn role_without_ownership_is_refused_cleanly() {
+    for url in pg_urls() {
+        let mut db = db(&url).await;
+        let role = format!("{}_r", db.schema);
+        db.cleanup.sqls.push(format!("DROP OWNED BY \"{role}\""));
+        db.cleanup
+            .sqls
+            .push(format!("DROP ROLE IF EXISTS \"{role}\""));
+        db.exec(&format!("CREATE ROLE \"{role}\" NOLOGIN")).await;
+        db.exec(&format!(
+            "CREATE TABLE {} (id int PRIMARY KEY, v int)",
+            db.q("t")
+        ))
+        .await;
+        db.exec(&format!(
+            "GRANT USAGE ON SCHEMA \"{}\" TO \"{role}\"",
+            db.schema
+        ))
+        .await;
+        let before = db.snapshot("t").await;
+        let s = db.editing_session().await;
+        s.execute(&format!("SET ROLE \"{role}\"")).await.unwrap();
+        for (grant, failed_index, server) in [
+            ("SELECT", None, "permission denied"),
+            ("UPDATE", Some(0), "must be owner"),
+        ] {
+            db.exec(&format!("GRANT {grant} ON {} TO \"{role}\"", db.q("t")))
+                .await;
+            let (ctx, plan) = db.plan_on(&*s, "t", &[comment("v", "x")]).await.unwrap();
+            let o = s.apply_ddl(&ctx, &plan).await.unwrap();
+            assert!(!o.applied, "{grant}: {o:?}");
+            assert_eq!(o.failed_index, failed_index, "{grant}");
+            let e = o.error.unwrap();
+            assert_eq!(e.kind, ErrorKind::Query, "{grant}");
+            assert!(e.message.contains(server), "{grant}: {}", e.message);
+            assert!(
+                e.message.contains("the role that owns it"),
+                "{grant}: {}",
+                e.message
+            );
+            assert_eq!(db.snapshot("t").await, before, "{grant}");
+            assert_clean(&*s, grant).await;
+        }
+        s.execute("RESET ROLE").await.unwrap();
+        s.close().await.unwrap();
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Not switched on yet
+// ---------------------------------------------------------------------------------------
+
+/// Until its own pull request turns the PostgreSQL arm of `structure_editing_ready` on,
+/// the capability is off and every session the app opens (`driver::connect`, what the
+/// manager calls) refuses to read a structure context or run a plan. That pull request
+/// turns this test into `structure_editing_is_offered`.
+#[tokio::test]
+async fn structure_editing_stays_off_until_activated() {
+    assert!(!structure_editing_ready(DriverKind::Postgres));
+    assert!(!capabilities(DriverKind::Postgres).structure_editing);
+    for url in pg_urls() {
+        let db = db(&url).await;
+        db.exec(&format!(
+            "CREATE TABLE {} (id int PRIMARY KEY, v int)",
+            db.q("t")
+        ))
+        .await;
+        let (ctx, plan) = db.plan("t", &[comment("v", "x")]).await;
+        let before = db.snapshot("t").await;
+        let any = tablemax_lib::driver::connect(&db.params).await.unwrap();
+        let app = any.sql().unwrap();
+        let off = ddl::not_available().message;
+        assert_eq!(
+            app.ddl_context(&db.obj("t")).await.unwrap_err().message,
+            off
+        );
+        assert_eq!(app.apply_ddl(&ctx, &plan).await.unwrap_err().message, off);
+        assert_eq!(db.snapshot("t").await, before);
+        app.close().await.unwrap();
+    }
+}

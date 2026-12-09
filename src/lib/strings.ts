@@ -1192,6 +1192,11 @@ export const strings = {
         notStrictSqlMode:
           "The server's SQL mode is not strict: a type change may cut or change stored values without an error.",
         indexesAffected: (names: string) => `Dropping a column also drops these indexes: ${names}`,
+        constraintsAffected: (names: string) =>
+          `Dropping a column also drops these foreign keys and CHECK constraints: ${names}`,
+        /** A serial column whose type changes keeps its sequence's type (PostgreSQL). */
+        sequenceTypeKept: (column: string, sequence: string, typeName: string) =>
+          `The type of ${column} changes but its sequence ${sequence} stays ${typeName}: new values still stop at the largest ${typeName}.`,
         /** A note of a kind this version cannot explain: said, with its kind, never hidden. */
         unknown: (kind: string) => `The database reports something this version cannot explain (${kind}).`,
         /** The names past the ones listed. */
