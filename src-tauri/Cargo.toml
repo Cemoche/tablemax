@@ -45,6 +45,11 @@ pbkdf2 = { version = "0.13.0", default-features = false, features = ["hmac"] }
 # rustls with ring only (no aws-lc, no OpenSSL): re-check `cargo tree` when adding a feature.
 # socks5-proxy: how the driver reaches an SSH tunnel's authenticated loopback end (ssh/socks.rs).
 mongodb = { version = "3.9", default-features = false, features = ["compat-3-0-0", "rustls-tls", "dns-resolver", "socks5-proxy"] }
+# SQL Server (TDS): the tiberius-ng fork, imported as `tiberius`. `rustls-no-provider`: rustls
+# without a crypto provider of its own (the process's ring one, `tls::install_crypto_provider`);
+# no native-tls, no OpenSSL, no aws-lc. tokio-util's `compat` adapts the route's tokio stream.
+tiberius = { package = "tiberius-ng", version = "0.13.2", default-features = false, features = ["tds73", "rustls-no-provider"] }
+tokio-util = { version = "0.7", features = ["compat"] }
 # Byte search for the CSV reader (`transfer/csv_in.rs`); already in the tree.
 memchr = "2"
 
