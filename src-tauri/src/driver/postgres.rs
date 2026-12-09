@@ -90,7 +90,7 @@ use super::meta::{
 use super::cancel::StatementCancel;
 use super::query::{SqlParam, Statement};
 use super::sql::qualified;
-use super::tls::{SslMode, rustls_client_config_async};
+use super::tls::{SslMode, certificate_error, rustls_client_config_async, tls_unavailable};
 use super::{
     Canceller, ColumnMeta, ConnectParams, DbObject, Dialect, ObjectKind, ObjectRef, ResultSet,
     RowCount, Session, SessionBase, StatementOutcome,
@@ -288,8 +288,23 @@ fn with_causes(e: &tokio_postgres::Error) -> String {
     msg
 }
 
+/// tokio-postgres' text when the server answers "N" to the SSL request while the mode
+/// requires TLS: it has no typed value for it (a private error kind holding this text), so
+/// the text is matched, whole, on the error's direct cause (tested against a server that
+/// answers "N", `tests/tls_errors.rs`).
+const PG_NO_TLS: &str = "server does not support TLS";
+
+/// The server answered "N" to the SSL request (see [`PG_NO_TLS`]).
+fn refused_tls(e: &tokio_postgres::Error) -> bool {
+    e.as_db_error().is_none()
+        && std::error::Error::source(e).is_some_and(|cause| cause.to_string() == PG_NO_TLS)
+}
+
 fn map_connect_err(e: tokio_postgres::Error) -> AppError {
-    map_db_error(&e).unwrap_or_else(|| AppError::new(ErrorKind::Connection, with_causes(&e)))
+    map_db_error(&e)
+        .or_else(|| certificate_error(&e))
+        .or_else(|| refused_tls(&e).then(tls_unavailable))
+        .unwrap_or_else(|| AppError::new(ErrorKind::Connection, with_causes(&e)))
 }
 
 /// Error during a call on a live session: a non-server error means the link is gone.

@@ -9,7 +9,7 @@ use tablemax_lib::driver::query::{
     Filter, FilterCombine, FilterOp, SqlParam, Statement, build_filtered_count, build_page,
     read_count,
 };
-use tablemax_lib::driver::tls::{SslConfig, SslMode};
+use tablemax_lib::driver::tls::{CERT_UNTRUSTED, CERT_WRONG_HOST, SslConfig, SslMode};
 use tablemax_lib::driver::{
     ConnectParams, DbObject, DriverKind, ObjectKind, ObjectRef, PageRequest, ResultSet, RowCount,
     Session, SortDir,
@@ -399,8 +399,20 @@ async fn pg_verify_full_rejects_wrong_name() {
         // The test certificate has no IP:127.0.0.1 SAN.
         let p = pg_params(&url, "127.0.0.1", ssl(SslMode::VerifyFull, Some("ca.pem")));
         let e = connect_postgres(&p).await.err().expect("must fail");
-        assert_eq!(e.kind, ErrorKind::Connection, "{}", e.message);
-        assert!(e.message.contains("not valid for name"), "{}", e.message);
+        assert_eq!(e.kind, ErrorKind::CertificateUntrusted, "{}", e.message);
+        assert_eq!(e.message, CERT_WRONG_HOST);
+    }
+}
+
+/// The test certificate is issued by the stack's private CA: without the CA file, neither
+/// the system store nor the bundled roots know it (#588).
+#[tokio::test]
+async fn pg_verify_full_without_the_ca_file_is_untrusted() {
+    for url in pg_urls() {
+        let p = pg_params(&url, "localhost", ssl(SslMode::VerifyFull, None));
+        let e = connect_postgres(&p).await.err().expect("must fail");
+        assert_eq!(e.kind, ErrorKind::CertificateUntrusted, "{}", e.message);
+        assert_eq!(e.message, CERT_UNTRUSTED);
     }
 }
 
@@ -423,7 +435,8 @@ async fn pg_verify_ca_rejects_foreign_ca() {
             ssl(SslMode::VerifyCa, Some("foreign-ca.pem")),
         );
         let e = connect_postgres(&p).await.err().expect("must fail");
-        assert_eq!(e.kind, ErrorKind::Connection, "{}", e.message);
+        assert_eq!(e.kind, ErrorKind::CertificateUntrusted, "{}", e.message);
+        assert_eq!(e.message, CERT_UNTRUSTED);
     }
 }
 

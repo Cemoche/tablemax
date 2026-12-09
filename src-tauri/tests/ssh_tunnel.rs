@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use common::{mysql_urls, params_from_url, pg_urls, ssh_addr, ssh_file, ssl};
 use russh::keys::{Algorithm, PrivateKey};
-use tablemax_lib::driver::tls::{SslConfig, SslMode};
+use tablemax_lib::driver::tls::{CERT_WRONG_HOST, SslConfig, SslMode};
 use tablemax_lib::driver::{self, ConnectParams, DriverKind, Session};
 use tablemax_lib::error::{AppResult, ErrorKind};
 use tablemax_lib::relay::{OneShot, Route};
@@ -459,8 +459,8 @@ async fn verify_full_through_tunnel_uses_real_host_name() {
         ssl(SslMode::VerifyFull, Some("ca.pem")),
     );
     let e = connect_sql(&p).await.err().expect("wrong name must fail");
-    assert_eq!(e.kind, ErrorKind::Connection, "{}", e.message);
-    assert!(e.message.contains("not valid for name"), "{}", e.message);
+    assert_eq!(e.kind, ErrorKind::CertificateUntrusted, "{}", e.message);
+    assert_eq!(e.message, CERT_WRONG_HOST);
     tunnel.close().await;
 }
 
@@ -485,7 +485,8 @@ async fn mysql_verify_full_through_tunnel_uses_real_host_name() {
             .await
             .err()
             .unwrap_or_else(|| panic!("{host}: wrong name must fail"));
-        assert_eq!(e.kind, ErrorKind::Connection, "{host}: {}", e.message);
+        assert_eq!(e.kind, ErrorKind::CertificateUntrusted, "{host}: {}", e.message);
+        assert_eq!(e.message, CERT_WRONG_HOST, "{host}");
         tunnel.close().await;
     }
 }
