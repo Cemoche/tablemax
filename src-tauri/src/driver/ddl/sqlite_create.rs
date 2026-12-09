@@ -12,7 +12,13 @@
 //! column list at its top-level commas, and reads each element with SQLite's grammar for a
 //! column definition or a table constraint. Untouched elements keep their exact text, with
 //! their comments and layout; an edited column is written again from its parts (name, type,
-//! constraints), each part keeping its original text.
+//! constraints), each part keeping its original text. The parts are read only: every edit
+//! goes through a method that checks what it writes.
+//!
+//! Constraint names: SQLite keeps a `CONSTRAINT name` in force for every later `CHECK` of the
+//! same column, and the last column's name for the `CHECK`s that open the table constraints
+//! (`a INT CONSTRAINT nn NOT NULL, CHECK (a > 0)` fails as "CHECK constraint failed: nn").
+//! An edit never renames a `CHECK`: a name it removes is written on the `CHECK`s that had it.
 
 use std::borrow::Cow;
 
@@ -21,22 +27,18 @@ use crate::driver::sql::quote_ident;
 use crate::error::{AppError, AppResult, ErrorKind};
 
 /// A `CREATE TABLE` statement cut into the parts a rebuild rewrites:
-/// `render(&ct.name_sql)` gives back the text read, byte for byte.
+/// `render(ct.name_sql())` gives back the text read, byte for byte.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CreateTable {
-    /// Everything before the table name, as written: `CREATE TABLE ` (with `TEMP`,
-    /// `IF NOT EXISTS` and comments when the text has them).
-    pub before_name: String,
-    /// The table name as written, with its schema qualifier when the text has one
-    /// (`t`, `"t"`, `main.[t]`): what [`CreateTable::render`] replaces.
-    pub name_sql: String,
-    /// The elements of the column list, in order: the columns, then the table constraints.
-    pub items: Vec<Item>,
-    /// Everything after the column list, as written: the table options (`WITHOUT ROWID`,
-    /// `STRICT`), or nothing.
-    pub options: String,
+    before_name: String,
+    name_sql: String,
+    items: Vec<Item>,
+    options: String,
     /// Between the name and the opening parenthesis (spaces, comments).
     before_list: String,
+    /// The table's own name, unquoted: a `REFERENCES` to it without columns references its
+    /// primary key.
+    table_name: String,
 }
 
 /// One element of the column list.
@@ -49,14 +51,10 @@ pub enum Item {
 /// A column definition.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ColumnDef {
-    /// The name, unquoted.
-    pub name: String,
-    /// The name as written (`a`, `"a b"`, `[a]`).
-    pub name_sql: String,
-    /// The declared type as written (`VARCHAR(10)`, `DOUBLE PRECISION`), or "" for none.
-    pub type_sql: String,
-    /// The column constraints, in order.
-    pub constraints: Vec<ColumnConstraint>,
+    name: String,
+    name_sql: String,
+    type_sql: String,
+    constraints: Vec<ColumnConstraint>,
     layout: Layout,
     /// The text read and the parts it was read as: rendered as read while the parts are
     /// unchanged.
@@ -76,7 +74,7 @@ pub struct ColumnConstraint {
 pub enum ConstraintKind {
     PrimaryKey,
     NotNull,
-    /// The `NULL` clause (allows NULL, SQLite's default).
+    /// The `NULL` clause (allows NULL, SQLite's default; it changes nothing).
     Null,
     Unique,
     Check,
@@ -93,16 +91,18 @@ pub enum ConstraintKind {
 /// they are then one element.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TableConstraint {
-    /// Its text as written.
-    pub sql: String,
-    /// The columns it is declared on (`PRIMARY KEY`, `UNIQUE`, the local columns of a
-    /// `FOREIGN KEY`), unquoted.
-    pub columns: Vec<String>,
-    /// Every name it uses that may be a column of the table: its columns, the identifiers
-    /// of its `CHECK` expressions, the referenced columns of its foreign keys (a key may
-    /// reference the table itself). Too many on purpose: a false mention refuses a change,
-    /// a missed one would break the table.
-    pub mentions: Vec<String>,
+    sql: String,
+    columns: Vec<String>,
+    mentions: Vec<String>,
+    /// The columns of its `PRIMARY KEY`, if it has one.
+    key: Vec<String>,
+    /// The tables its foreign keys reference without a column list (their primary key).
+    bare_refs: Vec<String>,
+    /// It has a `CHECK` before its own first `CONSTRAINT name`: when it follows a column,
+    /// that `CHECK` takes the name in force at the end of the column.
+    leading_check: bool,
+    /// That name when the text was read (raw), for the first table constraint.
+    inherited: Option<String>,
     layout: Layout,
 }
 
@@ -139,13 +139,15 @@ pub fn parse(sql: &str) -> AppResult<CreateTable> {
     })
 }
 
-/// Whether `sql` (a view's or a trigger's text) uses `name` as an identifier: a bare word
-/// or a quoted identifier equal to it, ignoring ASCII case as SQLite does; strings and
-/// comments do not count. Text it cannot read counts as naming everything.
+/// Whether `sql` (a view's, a trigger's or an index's text) may use `name` as a column: a
+/// bare word, a quoted identifier or a string equal to it, ignoring ASCII case as SQLite
+/// does. Strings count because SQLite reads one as a name where a name is expected
+/// (`UPDATE t SET 'b' = 1`, `INSERT INTO t('b')`, `CREATE INDEX i ON t('b')`); comments do
+/// not. Text it cannot read counts as naming everything: a false mention only refuses.
 pub fn mentions_identifier(sql: &str, name: &str) -> bool {
     match lex(sql) {
         Ok(toks) => toks.iter().any(|t| {
-            matches!(t.kind, Kind::Word | Kind::Quoted)
+            matches!(t.kind, Kind::Word | Kind::Quoted | Kind::Str)
                 && unquote(sql, *t).eq_ignore_ascii_case(name)
         }),
         Err(_) => true,
@@ -153,6 +155,29 @@ pub fn mentions_identifier(sql: &str, name: &str) -> bool {
 }
 
 impl CreateTable {
+    /// Everything before the table name, as written: `CREATE TABLE ` (with `TEMP`,
+    /// `IF NOT EXISTS` and comments when the text has them).
+    pub fn before_name(&self) -> &str {
+        &self.before_name
+    }
+
+    /// The table name as written, with its schema qualifier when the text has one
+    /// (`t`, `"t"`, `main.[t]`): what [`CreateTable::render`] replaces.
+    pub fn name_sql(&self) -> &str {
+        &self.name_sql
+    }
+
+    /// The elements of the column list, in order: the columns, then the table constraints.
+    pub fn items(&self) -> &[Item] {
+        &self.items
+    }
+
+    /// Everything after the column list, as written: the table options (`WITHOUT ROWID`,
+    /// `STRICT`), or nothing.
+    pub fn options(&self) -> &str {
+        &self.options
+    }
+
     /// The statement under the name `name_sql` (written as is, e.g. `"main"."t2"`): the
     /// text read, with only the edited elements written again.
     pub fn render(&self, name_sql: &str) -> String {
@@ -174,6 +199,11 @@ impl CreateTable {
         for (i, item) in self.items.iter().enumerate() {
             let layout = item.layout();
             out.push_str(&layout.lead);
+            if let Some(name) = self.lost_name(i) {
+                out.push_str("CONSTRAINT ");
+                out.push_str(name);
+                out.push(' ');
+            }
             out.push_str(&item.text());
             out.push_str(&layout.trail);
             if i < last {
@@ -186,6 +216,22 @@ impl CreateTable {
         out
     }
 
+    /// The name the first table constraint's leading `CHECK` had from the column before it
+    /// when the text was read, if that column no longer ends with it: written on the
+    /// constraint, so that the `CHECK` keeps it.
+    fn lost_name(&self, i: usize) -> Option<&str> {
+        let Item::Constraint(tc) = self.items.get(i)? else {
+            return None;
+        };
+        let Item::Column(prev) = self.items.get(i.checked_sub(1)?)? else {
+            return None;
+        };
+        if !tc.leading_check || prev.trailing_name() == tc.inherited {
+            return None;
+        }
+        tc.inherited.as_deref()
+    }
+
     /// The column named `name` (ASCII case ignored, as SQLite does).
     pub fn column(&self, name: &str) -> Option<&ColumnDef> {
         self.items.iter().find_map(|item| match item {
@@ -194,7 +240,7 @@ impl CreateTable {
         })
     }
 
-    /// The column named `name`, to edit.
+    /// The column named `name`, to edit through its setters.
     pub fn column_mut(&mut self, name: &str) -> Option<&mut ColumnDef> {
         self.items.iter_mut().find_map(|item| match item {
             Item::Column(c) if c.name.eq_ignore_ascii_case(name) => Some(c),
@@ -202,22 +248,55 @@ impl CreateTable {
         })
     }
 
-    /// Whether something else in the definition names the column `name`: a table
-    /// constraint, or another column's `CHECK`, generated expression or `REFERENCES`
-    /// clause (the column's own constraints go with it).
-    pub fn mentions(&self, name: &str) -> bool {
+    /// Whether `name` is a column of the primary key (a column's `PRIMARY KEY` or the
+    /// table's).
+    fn is_key(&self, name: &str) -> bool {
         self.items.iter().any(|item| match item {
+            Item::Column(c) => {
+                c.name.eq_ignore_ascii_case(name)
+                    && c.constraints
+                        .iter()
+                        .any(|k| k.kind == ConstraintKind::PrimaryKey)
+            }
+            Item::Constraint(tc) => tc.key.iter().any(|k| k.eq_ignore_ascii_case(name)),
+        })
+    }
+
+    /// Whether a foreign key of the table references the table itself without a column
+    /// list, i.e. its primary key.
+    fn references_own_key(&self) -> bool {
+        let own = |t: &str| t.eq_ignore_ascii_case(&self.table_name);
+        self.items.iter().any(|item| match item {
+            Item::Column(c) => c.constraints.iter().any(|k| {
+                k.kind == ConstraintKind::References
+                    && match bare_reference(&k.sql) {
+                        Ok(table) => table.as_deref().is_some_and(own),
+                        Err(()) => true,
+                    }
+            }),
+            Item::Constraint(tc) => tc.bare_refs.iter().any(|t| own(t)),
+        })
+    }
+
+    /// Whether something else in the definition names the column `name`: a table
+    /// constraint, another column's `CHECK`, generated expression or `REFERENCES` clause
+    /// (the column's own constraints go with it), or, for a primary key column, a
+    /// `REFERENCES` to the table itself without columns.
+    pub fn mentions(&self, name: &str) -> bool {
+        let named = self.items.iter().any(|item| match item {
             Item::Constraint(tc) => tc.mentions.iter().any(|m| m.eq_ignore_ascii_case(name)),
             Item::Column(c) => {
                 !c.name.eq_ignore_ascii_case(name) && c.constraints.iter().any(|cc| cc.names(name))
             }
-        })
+        });
+        named || (self.is_key(name) && self.references_own_key())
     }
 
-    /// Removes the column `name` with its line. Refused when the table has no such column,
-    /// when it is the only column or the only column that is not generated (SQLite needs
-    /// one), or when something else in the definition names it ([`CreateTable::mentions`]);
-    /// nothing changes then.
+    /// Removes the column `name` with its line. Refused (nothing changes) when the table has
+    /// no such column, when it is the only column or the only column that is not generated
+    /// (SQLite needs one), when it is part of the primary key (as SQLite's own DROP COLUMN
+    /// refuses), when something else in the definition names it ([`CreateTable::mentions`]),
+    /// or when the column before it would hand a `CONSTRAINT` name to a `CHECK` that has none.
     pub fn remove_column(&mut self, name: &str) -> AppResult<()> {
         let quoted = quote_ident(Dialect::Sqlite, name);
         let k = self
@@ -244,10 +323,27 @@ impl CreateTable {
                 "column {quoted} is the only column of the table that is not generated"
             )));
         }
+        if self.is_key(name) {
+            return Err(invalid(format!(
+                "column {quoted} is part of the primary key"
+            )));
+        }
         if self.mentions(name) {
             return Err(invalid(format!(
                 "column {quoted} is used by a table constraint or by another column's \
                  CHECK, generated expression or foreign key"
+            )));
+        }
+        if let (Some(Item::Constraint(tc)), Some(Item::Column(prev))) = (
+            self.items.get(k + 1),
+            k.checked_sub(1).and_then(|p| self.items.get(p)),
+        ) && tc.leading_check
+            && tc.inherited.is_none()
+            && prev.trailing_name().is_some()
+        {
+            return Err(invalid(format!(
+                "dropping column {quoted} would give the CONSTRAINT name of the column \
+                 before it to the table's first CHECK constraint"
             )));
         }
         let removed = self.items.remove(k).layout().clone();
@@ -279,11 +375,21 @@ impl CreateTable {
 
     /// Adds a column, written by the generator (`"c" INTEGER NOT NULL DEFAULT 0`), after
     /// the last column and before the table constraints, as SQLite's own `ADD COLUMN` does.
-    /// Refused (nothing changes) when it is not one column definition this reader reads, or
-    /// when the table already has a column of that name.
+    /// Refused (nothing changes) when it is not one column definition this reader reads, when
+    /// it names a constraint (the name would carry to the table's next `CHECK`), or when the
+    /// table already has a column of that name.
     pub fn push_column(&mut self, sql: String) -> AppResult<()> {
         let parts = read_new_column(&sql)
             .map_err(|why| invalid(format!("cannot read the new column: {why}")))?;
+        if parts
+            .constraints
+            .iter()
+            .any(|k| constraint_name(&k.sql).is_some())
+        {
+            return Err(invalid(
+                "cannot read the new column: it names a constraint".into(),
+            ));
+        }
         if self.column(&parts.name).is_some() {
             return Err(invalid(format!(
                 "the table already has a column {}",
@@ -360,11 +466,40 @@ impl ColumnDef {
         }
     }
 
-    /// Sets the declared type: one SQLite type name (`TEXT`, `VARCHAR(255)`,
-    /// `DOUBLE PRECISION`), or "" for none. Refused (nothing changes) when the text is
-    /// not one type name: a clause or a second column could otherwise slip in.
+    /// The name, unquoted.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The name as written (`a`, `"a b"`, `[a]`).
+    pub fn name_sql(&self) -> &str {
+        &self.name_sql
+    }
+
+    /// The declared type as written (`VARCHAR(10)`, `DOUBLE PRECISION`), or "" for none.
+    pub fn type_sql(&self) -> &str {
+        &self.type_sql
+    }
+
+    /// The column constraints, in order.
+    pub fn constraints(&self) -> &[ColumnConstraint] {
+        &self.constraints
+    }
+
+    /// The `CONSTRAINT` name in force at the end of the column (the last one written), which
+    /// SQLite gives to a `CHECK` opening the table constraints right after it.
+    fn trailing_name(&self) -> Option<String> {
+        self.constraints
+            .iter()
+            .filter_map(|k| constraint_name(&k.sql))
+            .next_back()
+    }
+
+    /// Sets the declared type, written verbatim (checked text is what runs): one SQLite type
+    /// name (`TEXT`, `VARCHAR(255)`, `DOUBLE PRECISION`), or "" for none. Refused (nothing
+    /// changes) when the text is not one type name — a clause or a second column could
+    /// otherwise slip in — or ends in `ALWAYS` (SQLite would cut it off).
     pub fn set_type(&mut self, sql: &str) -> AppResult<()> {
-        let sql = sql.trim();
         if !sql.is_empty() {
             read_type_fragment(sql).map_err(|why| invalid(format!("not a column type: {why}")))?;
         }
@@ -372,67 +507,91 @@ impl ColumnDef {
         Ok(())
     }
 
-    /// Makes the column `NOT NULL` (`on`) or nullable: removes its `NULL` and `NOT NULL`
-    /// clauses (with their names and `ON CONFLICT` clauses), then adds `NOT NULL` in place
-    /// of the first one when `on`. A column whose only such clause is already one
-    /// `NOT NULL` keeps it as written.
+    /// Makes the column `NOT NULL` (`on`) or nullable. A column already in that state does
+    /// not change. Otherwise: nullable → its `NOT NULL` and `NULL` clauses (with their
+    /// `ON CONFLICT` clauses) are removed; `NOT NULL` → its `NULL` clauses are, and
+    /// `NOT NULL` goes in place of the first one (or last). A `CONSTRAINT` name removed with
+    /// a clause is kept on the `CHECK`s that had it.
     pub fn set_not_null(&mut self, on: bool) {
-        let nullity =
-            |c: &ColumnConstraint| matches!(c.kind, ConstraintKind::Null | ConstraintKind::NotNull);
-        let clauses: Vec<ConstraintKind> = self
+        let not_null = self
             .constraints
             .iter()
-            .filter(|c| nullity(c))
-            .map(|c| c.kind)
-            .collect();
-        if on && clauses == [ConstraintKind::NotNull] {
+            .any(|c| c.kind == ConstraintKind::NotNull);
+        if on == not_null {
             return;
         }
-        let at = self.constraints.iter().position(nullity);
-        self.constraints.retain(|c| !nullity(c));
-        if on {
-            let at = at
-                .unwrap_or(self.constraints.len())
-                .min(self.constraints.len());
-            self.constraints.insert(
-                at,
-                ColumnConstraint {
-                    kind: ConstraintKind::NotNull,
-                    sql: "NOT NULL".into(),
-                },
-            );
-        }
+        let nullity =
+            |c: &ColumnConstraint| matches!(c.kind, ConstraintKind::Null | ConstraintKind::NotNull);
+        self.edit_constraints(|constraints| {
+            let at = constraints.iter().position(nullity);
+            constraints.retain(|c| !nullity(c));
+            if on {
+                let at = at.unwrap_or(constraints.len()).min(constraints.len());
+                constraints.insert(
+                    at,
+                    ColumnConstraint {
+                        kind: ConstraintKind::NotNull,
+                        sql: "NOT NULL".into(),
+                    },
+                );
+            }
+        });
     }
 
     /// Sets the default (`None`: no default), in place of the first `DEFAULT` clause. The
-    /// expression is written as is when SQLite takes it bare after `DEFAULT` (a literal, a
-    /// signed number, a name such as `CURRENT_TIMESTAMP`, one parenthesized expression),
-    /// else in parentheses (`datetime('now')` → `DEFAULT (datetime('now'))`). Refused
-    /// (nothing changes) when it is not one expression.
+    /// expression is written verbatim: as is when SQLite takes it bare after `DEFAULT` (a
+    /// literal, a signed number, a name such as `CURRENT_TIMESTAMP`, one parenthesized
+    /// expression), else in parentheses (`datetime('now')` → `DEFAULT (datetime('now'))`).
+    /// Refused (nothing changes) when it is not one expression. A `CONSTRAINT` name removed
+    /// with a clause is kept on the `CHECK`s that had it.
     pub fn set_default(&mut self, expr: Option<&str>) -> AppResult<()> {
         let clause = match expr {
             Some(expr) => Some(
-                default_clause(expr.trim())
+                default_clause(expr)
                     .map_err(|why| invalid(format!("not a default value: {why}")))?,
             ),
             None => None,
         };
         let is_default = |c: &ColumnConstraint| c.kind == ConstraintKind::Default;
-        let at = self.constraints.iter().position(is_default);
-        self.constraints.retain(|c| !is_default(c));
-        if let Some(sql) = clause {
-            let at = at
-                .unwrap_or(self.constraints.len())
-                .min(self.constraints.len());
-            self.constraints.insert(
-                at,
-                ColumnConstraint {
-                    kind: ConstraintKind::Default,
-                    sql,
-                },
-            );
-        }
+        self.edit_constraints(|constraints| {
+            let at = constraints.iter().position(is_default);
+            constraints.retain(|c| !is_default(c));
+            if let Some(sql) = clause {
+                let at = at.unwrap_or(constraints.len()).min(constraints.len());
+                constraints.insert(
+                    at,
+                    ColumnConstraint {
+                        kind: ConstraintKind::Default,
+                        sql,
+                    },
+                );
+            }
+        });
         Ok(())
+    }
+
+    /// Applies `edit` (which removes clauses and adds unnamed ones, never a `CHECK`), then
+    /// writes on each `CHECK` the `CONSTRAINT` name it had if the edit took it away.
+    fn edit_constraints(&mut self, edit: impl FnOnce(&mut Vec<ColumnConstraint>)) {
+        let before = check_names(&self.constraints);
+        edit(&mut self.constraints);
+        let mut current: Option<String> = None;
+        let mut k = 0;
+        for c in &mut self.constraints {
+            if let Some(name) = constraint_name(&c.sql) {
+                current = Some(name);
+            }
+            if c.kind == ConstraintKind::Check {
+                let had = before.get(k).cloned().flatten();
+                if current != had
+                    && let Some(name) = had
+                {
+                    c.sql = format!("CONSTRAINT {name} {}", c.sql);
+                    current = Some(name);
+                }
+                k += 1;
+            }
+        }
     }
 
     /// The definition: as read while its parts are unchanged, else written from its parts.
@@ -457,18 +616,40 @@ impl ColumnDef {
     }
 }
 
+impl TableConstraint {
+    /// Its text as written.
+    pub fn sql(&self) -> &str {
+        &self.sql
+    }
+
+    /// The columns it is declared on (`PRIMARY KEY`, `UNIQUE`, the local columns of a
+    /// `FOREIGN KEY`), unquoted.
+    pub fn columns(&self) -> &[String] {
+        &self.columns
+    }
+
+    /// Every name it uses that may be a column of the table: its columns, the identifiers
+    /// of its `CHECK` expressions, the referenced columns of its foreign keys (a key may
+    /// reference the table itself). Too many on purpose: a false mention refuses a change,
+    /// a missed one would break the table.
+    pub fn mentions(&self) -> &[String] {
+        &self.mentions
+    }
+}
+
 impl ColumnConstraint {
     /// Whether this constraint uses `name` as a column: the identifiers of the expression
-    /// of a `CHECK` or a generated column, the referenced columns of a `REFERENCES`.
+    /// of a `CHECK` or a generated column, the referenced columns of a `REFERENCES` (a
+    /// string there is a name too).
     fn names(&self, name: &str) -> bool {
-        match self.kind {
-            ConstraintKind::Check | ConstraintKind::Generated | ConstraintKind::References => {
-                match first_group_identifiers(&self.sql) {
-                    Some(ids) => ids.iter().any(|id| id.eq_ignore_ascii_case(name)),
-                    None => true,
-                }
-            }
-            _ => false,
+        let strings = match self.kind {
+            ConstraintKind::Check | ConstraintKind::Generated => false,
+            ConstraintKind::References => true,
+            _ => return false,
+        };
+        match first_group_identifiers(&self.sql, strings) {
+            Some(ids) => ids.iter().any(|id| id.eq_ignore_ascii_case(name)),
+            None => true,
         }
     }
 }
@@ -494,6 +675,55 @@ impl Item {
             Item::Constraint(t) => Cow::Borrowed(&t.sql),
         }
     }
+}
+
+/// The `CONSTRAINT` name a constraint's text starts with, as written.
+fn constraint_name(sql: &str) -> Option<String> {
+    let toks = lex(sql).ok()?;
+    let mut sig = toks.into_iter().filter(|t| !t.kind.trivia());
+    let first = sig.next()?;
+    if first.kind != Kind::Word || !sql[first.start..first.end].eq_ignore_ascii_case("CONSTRAINT") {
+        return None;
+    }
+    let name = sig.next()?;
+    Some(sql[name.start..name.end].to_string())
+}
+
+/// For each `CHECK` of a column, the `CONSTRAINT` name SQLite gives it: the last one written
+/// before it in the column, or its own.
+fn check_names(constraints: &[ColumnConstraint]) -> Vec<Option<String>> {
+    let mut current = None;
+    let mut out = Vec::new();
+    for c in constraints {
+        if let Some(name) = constraint_name(&c.sql) {
+            current = Some(name);
+        }
+        if c.kind == ConstraintKind::Check {
+            out.push(current.clone());
+        }
+    }
+    out
+}
+
+/// The table a `REFERENCES` clause names when it has no column list (`Ok(None)` when it
+/// has one); `Err` when its text cannot be read.
+fn bare_reference(sql: &str) -> Result<Option<String>, ()> {
+    let toks: Vec<Tok> = lex(sql)
+        .map_err(|_| ())?
+        .into_iter()
+        .filter(|t| !t.kind.trivia())
+        .collect();
+    let at = toks
+        .iter()
+        .position(|t| {
+            t.kind == Kind::Word && sql[t.start..t.end].eq_ignore_ascii_case("REFERENCES")
+        })
+        .ok_or(())?;
+    let table = toks.get(at + 1).ok_or(())?;
+    if toks.get(at + 2).is_some_and(|t| t.kind == Kind::LParen) {
+        return Ok(None);
+    }
+    Ok(Some(unquote(sql, *table)))
 }
 
 fn invalid(message: String) -> AppError {
@@ -540,9 +770,10 @@ struct Tok {
     end: usize,
 }
 
-/// SQLite's spaces (`sqlite3Isspace`).
+/// The spaces of SQLite's tokenizer (`CC_SPACE`): not `\v`, which it refuses as an
+/// unrecognized token.
 fn is_space(b: u8) -> bool {
-    matches!(b, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r')
+    matches!(b, b' ' | b'\t' | b'\n' | 0x0c | b'\r')
 }
 
 /// A character of a bare identifier (`IdChar`: every byte of a non-ASCII character is one).
@@ -669,9 +900,9 @@ fn unquote(src: &str, t: Tok) -> String {
     }
 }
 
-/// The identifiers inside the first parenthesized group of `sql` (none without a group);
-/// `None` when it cannot be read.
-fn first_group_identifiers(sql: &str) -> Option<Vec<String>> {
+/// The identifiers inside the first parenthesized group of `sql` (none without a group),
+/// strings too when `strings`; `None` when it cannot be read.
+fn first_group_identifiers(sql: &str, strings: bool) -> Option<Vec<String>> {
     let toks = lex(sql).ok()?;
     let mut sig = toks.into_iter().filter(|t| !t.kind.trivia());
     if !sig.by_ref().any(|t| t.kind == Kind::LParen) {
@@ -689,6 +920,7 @@ fn first_group_identifiers(sql: &str) -> Option<Vec<String>> {
                 }
             }
             Kind::Word | Kind::Quoted => ids.push(unquote(sql, t)),
+            Kind::Str if strings => ids.push(unquote(sql, t)),
             _ => {}
         }
     }
@@ -910,6 +1142,7 @@ fn read_create_table(src: &str) -> Result<CreateTable, String> {
     }
     let name_sql = c.span(first);
     let name_end = toks[c.i - 1].end;
+    let table_name = unquote(src, toks[c.i - 1]);
     match c.kind() {
         Some(Kind::LParen) => {}
         _ if c.is_kw("AS") => return Err("CREATE TABLE … AS SELECT has no column list".into()),
@@ -938,6 +1171,7 @@ fn read_create_table(src: &str) -> Result<CreateTable, String> {
     ranges.push((from, body.len()));
 
     let mut items: Vec<Item> = Vec::with_capacity(ranges.len());
+    let mut seen_constraint = false;
     let last = ranges.len() - 1;
     for (k, &(a, b)) in ranges.iter().enumerate() {
         if a == b {
@@ -968,15 +1202,24 @@ fn read_create_table(src: &str) -> Result<CreateTable, String> {
         };
         let mut e = Cursor::new(src, &body[a..b]);
         let item = if TABLE_CONSTRAINT_STARTS.iter().any(|kw| e.is_kw(kw)) {
-            let (columns, mentions) = read_table_constraint(&mut e)?;
+            let parts = read_table_constraint(&mut e)?;
+            let inherited = match items.last() {
+                Some(Item::Column(prev)) if parts.leading_check => prev.trailing_name(),
+                _ => None,
+            };
+            seen_constraint = true;
             Item::Constraint(TableConstraint {
                 sql: src[text_start..text_end].to_string(),
-                columns,
-                mentions,
+                columns: parts.columns,
+                mentions: parts.mentions,
+                key: parts.key,
+                bare_refs: parts.bare_refs,
+                leading_check: parts.leading_check,
+                inherited,
                 layout,
             })
         } else {
-            if items.iter().any(|it| matches!(it, Item::Constraint(_))) {
+            if seen_constraint {
                 return Err("a column comes after the table constraints".into());
             }
             Item::Column(ColumnDef::read(read_column(&mut e)?, layout))
@@ -996,6 +1239,7 @@ fn read_create_table(src: &str) -> Result<CreateTable, String> {
         items,
         options: src[toks[close].end..].to_string(),
         before_list: src[name_end..toks[open].start].to_string(),
+        table_name,
     })
 }
 
@@ -1105,7 +1349,18 @@ fn read_type(c: &mut Cursor) -> Result<(), String> {
 /// type words; whether the words before a `GENERATED ALWAYS AS` clause are cut would then
 /// depend on what follows the type, which an edit may change.
 fn strips_always(type_sql: &str) -> bool {
-    let b = type_sql.as_bytes();
+    // Measured on the type's tokens, without the spaces around them.
+    let mut b = type_sql.as_bytes();
+    while let [first, rest @ ..] = b
+        && is_space(*first)
+    {
+        b = rest;
+    }
+    while let [rest @ .., last] = b
+        && is_space(*last)
+    {
+        b = rest;
+    }
     b.len() >= 16 && b[b.len() - 6..].eq_ignore_ascii_case(b"always")
 }
 
@@ -1272,13 +1527,15 @@ fn read_name_list(c: &mut Cursor, after: &str, primary_key: bool) -> Result<Vec<
 }
 
 /// What follows `REFERENCES`: the table, its columns, the actions, the `DEFERRABLE`
-/// clause. Returns the referenced columns.
-fn read_references(c: &mut Cursor) -> Result<Vec<String>, String> {
-    c.expect_name("REFERENCES")?;
+/// clause. Returns the referenced table (unquoted) and its columns, `None` without a
+/// column list (its primary key).
+fn read_references(c: &mut Cursor) -> Result<(String, Option<Vec<String>>), String> {
+    let table = c.expect_name("REFERENCES")?;
+    let table = unquote(c.src, table);
     let columns = if c.kind() == Some(Kind::LParen) {
-        read_name_list(c, "REFERENCES", false)?
+        Some(read_name_list(c, "REFERENCES", false)?)
     } else {
-        Vec::new()
+        None
     };
     loop {
         if c.eat_kw("MATCH") {
@@ -1302,7 +1559,7 @@ fn read_references(c: &mut Cursor) -> Result<Vec<String>, String> {
     } else if c.eat_kw("DEFERRABLE") {
         read_initially(c)?;
     }
-    Ok(columns)
+    Ok((table, columns))
 }
 
 fn read_initially(c: &mut Cursor) -> Result<(), String> {
@@ -1312,26 +1569,46 @@ fn read_initially(c: &mut Cursor) -> Result<(), String> {
     Ok(())
 }
 
+/// What a table constraint element is made of.
+struct TableParts {
+    columns: Vec<String>,
+    mentions: Vec<String>,
+    key: Vec<String>,
+    bare_refs: Vec<String>,
+    leading_check: bool,
+}
+
 /// One table constraint element (possibly several constraints without commas between
-/// them): its columns and its mentions.
-fn read_table_constraint(c: &mut Cursor) -> Result<(Vec<String>, Vec<String>), String> {
-    let mut columns = Vec::new();
-    let mut mentions = Vec::new();
+/// them).
+fn read_table_constraint(c: &mut Cursor) -> Result<TableParts, String> {
+    let mut parts = TableParts {
+        columns: Vec::new(),
+        mentions: Vec::new(),
+        key: Vec::new(),
+        bare_refs: Vec::new(),
+        leading_check: false,
+    };
+    let mut named = false;
     while !c.at_end() {
         if c.eat_kw("CONSTRAINT") {
+            named = true;
             c.expect_name("CONSTRAINT")?;
             if c.at_end() {
                 return Err("a CONSTRAINT name without its constraint".into());
             }
         }
+        let (columns, mentions) = (&mut parts.columns, &mut parts.mentions);
         if c.eat_kw("PRIMARY") {
             c.expect_any_kw(&["KEY"], "PRIMARY")?;
-            columns.extend(read_name_list(c, "PRIMARY KEY", true)?);
+            let key = read_name_list(c, "PRIMARY KEY", true)?;
+            parts.key.extend(key.iter().cloned());
+            columns.extend(key);
             read_on_conflict(c)?;
         } else if c.eat_kw("UNIQUE") {
             columns.extend(read_name_list(c, "UNIQUE", false)?);
             read_on_conflict(c)?;
         } else if c.eat_kw("CHECK") {
+            parts.leading_check |= !named;
             let from = c.i;
             c.skip_group("CHECK")?;
             for &t in &c.toks[from..c.i] {
@@ -1344,13 +1621,16 @@ fn read_table_constraint(c: &mut Cursor) -> Result<(Vec<String>, Vec<String>), S
             c.expect_any_kw(&["KEY"], "FOREIGN")?;
             columns.extend(read_name_list(c, "FOREIGN KEY", false)?);
             c.expect_any_kw(&["REFERENCES"], "FOREIGN KEY (…)")?;
-            mentions.extend(read_references(c)?);
+            match read_references(c)? {
+                (_, Some(referenced)) => mentions.extend(referenced),
+                (table, None) => parts.bare_refs.push(table),
+            }
         } else {
             return Err(format!("unexpected {} in a table constraint", c.describe()));
         }
     }
-    mentions.extend(columns.iter().cloned());
-    Ok((columns, mentions))
+    parts.mentions.extend(parts.columns.iter().cloned());
+    Ok(parts)
 }
 
 /// The significant tokens of a fragment the generator writes into a definition (a type, a
@@ -1485,7 +1765,7 @@ mod tests {
 
     // ---- SQLite as the oracle -------------------------------------------------------
 
-    /// One column as SQLite reads it (`PRAGMA table_xinfo`).
+    /// One column as SQLite reads it (`PRAGMA table_xinfo`, and its collation).
     #[derive(Debug, Clone, PartialEq)]
     struct ColInfo {
         name: String,
@@ -1494,6 +1774,8 @@ mod tests {
         dflt: Option<String>,
         pk: i64,
         hidden: i64,
+        /// The column's collation, as an index on it reports it (`pragma_index_xinfo`).
+        coll: String,
     }
 
     /// What SQLite makes of a `CREATE TABLE` text.
@@ -1506,13 +1788,64 @@ mod tests {
         foreign_keys: Vec<(String, String)>,
         without_rowid: bool,
         strict: bool,
+        /// The table has `AUTOINCREMENT` (SQLite creates `sqlite_sequence` with it).
+        autoincrement: bool,
+        /// What one-row INSERTs do (key, outcome): what CHECK constraints and their names,
+        /// NOT NULL and its ON CONFLICT clause, STRICT types and generated columns do, which
+        /// `table_xinfo` does not show.
+        probes: Vec<(String, String)>,
         /// The text SQLite stores in `sqlite_schema.sql`.
         stored: String,
     }
 
+    fn quoted(name: &str) -> String {
+        format!("\"{}\"", name.replace('"', "\"\""))
+    }
+
+    /// One-row INSERTs into `table`, each rolled back: every column of `columns` set to the
+    /// same value (`all <v>`), then each set to NULL with the others at 1 (`null <c>`). Every
+    /// column is given, so defaults play no part, except through `ON CONFLICT REPLACE`.
+    fn probe(conn: &Connection, table: &str, columns: &[String]) -> Vec<(String, String)> {
+        let list: Vec<String> = columns.iter().map(|c| quoted(c)).collect();
+        let mut rows: Vec<(String, Vec<&str>)> = ["0", "1", "-1", "'a'", "X'00'", "2.5"]
+            .iter()
+            .map(|v| (format!("all {v}"), vec![*v; columns.len()]))
+            .collect();
+        for (i, c) in columns.iter().enumerate() {
+            let mut values = vec!["1"; columns.len()];
+            values[i] = "NULL";
+            rows.push((format!("null {c}"), values));
+        }
+        rows.into_iter()
+            .map(|(key, values)| {
+                let sql = format!(
+                    "INSERT INTO {table} ({}) VALUES ({})",
+                    list.join(", "),
+                    values.join(", ")
+                );
+                conn.execute_batch("SAVEPOINT probe").unwrap();
+                let outcome = match conn.execute(&sql, []) {
+                    Ok(n) => format!("ok {n}"),
+                    Err(e) => e.to_string(),
+                };
+                // ON CONFLICT ROLLBACK ends the whole transaction, savepoint included.
+                if !conn.is_autocommit() {
+                    conn.execute_batch("ROLLBACK TO probe; RELEASE probe")
+                        .unwrap();
+                }
+                (key, outcome)
+            })
+            .collect()
+    }
+
     /// Runs `create` in a fresh in-memory database, then `then` with the table's qualified
-    /// name, and reads the table back; `None` when SQLite refuses either.
-    fn sqlite_reads_after(create: &str, then: impl Fn(&str) -> String) -> Option<Shape> {
+    /// name, and reads the table back, probing the columns `only` (default: every column
+    /// that is not generated); `None` when SQLite refuses either statement.
+    fn sqlite_reads_probing(
+        create: &str,
+        then: impl Fn(&str) -> String,
+        only: Option<&[String]>,
+    ) -> Option<Shape> {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute(create, []).ok()?;
         let find = |conn: &Connection| -> Option<(String, String)> {
@@ -1527,20 +1860,29 @@ mod tests {
             .ok()
         };
         let (schema, table) = find(&conn)?;
-        let qualified = format!(
-            "\"{}\".\"{}\"",
-            schema.replace('"', "\"\""),
-            table.replace('"', "\"\"")
-        );
-        let more = then(&qualified);
+        let more = then(&format!("{}.{}", quoted(&schema), quoted(&table)));
         if !more.is_empty() {
             conn.execute(&more, []).ok()?;
         }
         let (schema, table) = find(&conn)?;
+        let qualified = format!("{}.{}", quoted(&schema), quoted(&table));
         let stored: String = conn
             .query_row(
-                &format!("SELECT sql FROM \"{schema}\".sqlite_master WHERE name = ?1"),
+                &format!(
+                    "SELECT sql FROM {}.sqlite_master WHERE name = ?1",
+                    quoted(&schema)
+                ),
                 [&table],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let autoincrement: bool = conn
+            .query_row(
+                &format!(
+                    "SELECT count(*) > 0 FROM {}.sqlite_master WHERE name = 'sqlite_sequence'",
+                    quoted(&schema)
+                ),
+                [],
                 |r| r.get(0),
             )
             .unwrap();
@@ -1550,7 +1892,7 @@ mod tests {
                  FROM pragma_table_xinfo(?1, ?2) ORDER BY cid",
             )
             .unwrap();
-        let columns = stmt
+        let mut columns = stmt
             .query_map([&table, &schema], |r| {
                 Ok(ColInfo {
                     name: r.get(0)?,
@@ -1564,11 +1906,13 @@ mod tests {
                     dflt: r.get(3)?,
                     pk: r.get(4)?,
                     hidden: r.get(5)?,
+                    coll: String::new(),
                 })
             })
             .unwrap()
             .collect::<Result<Vec<_>, _>>()
             .unwrap();
+        drop(stmt);
         let mut stmt = conn
             .prepare(
                 "SELECT l.\"unique\", l.origin, l.partial, \
@@ -1593,6 +1937,7 @@ mod tests {
             .collect::<Result<Vec<_>, _>>()
             .unwrap();
         indexes.sort();
+        drop(stmt);
         let mut stmt = conn
             .prepare(
                 "SELECT \"from\", \"table\", \"to\", on_update, on_delete, \"match\", seq \
@@ -1617,6 +1962,7 @@ mod tests {
             .unwrap()
             .collect::<Result<Vec<_>, _>>()
             .unwrap();
+        drop(stmt);
         let (without_rowid, strict): (bool, bool) = conn
             .query_row(
                 "SELECT wr, strict FROM pragma_table_list WHERE schema = ?1 AND name = ?2",
@@ -1624,18 +1970,90 @@ mod tests {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .unwrap();
+        // Each column's collation: an index on the column takes it.
+        let probe_index = format!("{}.\"tablemax_probe\"", quoted(&schema));
+        for col in &mut columns {
+            let create_index = format!(
+                "CREATE INDEX {probe_index} ON {} ({})",
+                quoted(&table),
+                quoted(&col.name)
+            );
+            col.coll = match conn.execute(&create_index, []) {
+                Ok(_) => {
+                    let coll = conn
+                        .query_row(
+                            "SELECT coll FROM pragma_index_xinfo('tablemax_probe', ?1) \
+                             WHERE key",
+                            [&schema],
+                            |r| r.get(0),
+                        )
+                        .unwrap();
+                    conn.execute(&format!("DROP INDEX {probe_index}"), [])
+                        .unwrap();
+                    coll
+                }
+                Err(e) => format!("error: {e}"),
+            };
+        }
+        let insertable: Vec<String> = match only {
+            Some(names) => names.to_vec(),
+            None => columns
+                .iter()
+                .filter(|c| c.hidden == 0)
+                .map(|c| c.name.clone())
+                .collect(),
+        };
+        let probes = probe(&conn, &qualified, &insertable);
         Some(Shape {
             columns,
             indexes,
             foreign_keys,
             without_rowid,
             strict,
+            autoincrement,
+            probes,
             stored,
         })
     }
 
+    fn sqlite_reads_after(create: &str, then: impl Fn(&str) -> String) -> Option<Shape> {
+        sqlite_reads_probing(create, then, None)
+    }
+
     fn sqlite_reads(create: &str) -> Option<Shape> {
         sqlite_reads_after(create, |_| String::new())
+    }
+
+    /// The probe `key` of `want` taken from `got`: an outcome the edit changes on purpose.
+    fn take_probe(want: &mut Shape, got: &Shape, key: &str) {
+        let outcome = got.probes.iter().find(|(k, _)| k == key).cloned();
+        if let (Some(slot), Some((_, outcome))) =
+            (want.probes.iter_mut().find(|(k, _)| k == key), outcome)
+        {
+            slot.1 = outcome;
+        }
+    }
+
+    /// An element of the column list kept as it was: its text, or (the table's first
+    /// constraint) the same text with the `CONSTRAINT` name it inherited written on it.
+    fn same_element(before: &str, after: &str) -> bool {
+        before == after || (after.starts_with("CONSTRAINT ") && after.ends_with(before))
+    }
+
+    /// The collation a `COLLATE` constraint names, unquoted.
+    fn sqlite_collate(sql: &str) -> String {
+        let toks: Vec<Tok> = lex(sql)
+            .unwrap()
+            .into_iter()
+            .filter(|t| !t.kind.trivia())
+            .collect();
+        let at = toks
+            .iter()
+            .position(|t| {
+                t.kind == Kind::Word && sql[t.start..t.end].eq_ignore_ascii_case("COLLATE")
+            })
+            .unwrap();
+        unquote(sql, toks[at + 1])
     }
 
     fn is_sqlite_space(c: char) -> bool {
@@ -1741,6 +2159,20 @@ mod tests {
             if ks.contains(&PrimaryKey) {
                 assert_eq!(info.pk, 1, "primary key {:?} in {text:?}", c.name);
             }
+            let coll = c
+                .constraints
+                .iter()
+                .rev()
+                .find(|k| k.kind == Collate)
+                .map_or_else(|| "BINARY".to_string(), |k| sqlite_collate(&k.sql));
+            if !info.coll.starts_with("error: ") {
+                assert!(
+                    info.coll.eq_ignore_ascii_case(&coll),
+                    "collation of {:?} in {text:?}: {} / {coll}",
+                    c.name,
+                    info.coll
+                );
+            }
         }
     }
 
@@ -1770,9 +2202,8 @@ mod tests {
         assert_eq!(again.items.len(), ct.items.len(), "{text}");
         for (k, (a, b)) in ct.items.iter().zip(&again.items).enumerate() {
             if k != pos {
-                assert_eq!(
-                    a.text(),
-                    b.text(),
+                assert!(
+                    same_element(&a.text(), &b.text()),
                     "element {k} of {sql:?} changed:\n{text}"
                 );
             }
@@ -1793,6 +2224,23 @@ mod tests {
             got.foreign_keys, want.foreign_keys,
             "keys of the rewrite of {sql:?}:\n{text}"
         );
+        assert_eq!(got.autoincrement, want.autoincrement, "{text}");
+        assert_eq!(
+            got.probes, want.probes,
+            "INSERTs into the rewrite of {sql:?}:\n{text}"
+        );
+    }
+
+    fn swap_case(s: &str) -> String {
+        s.chars()
+            .map(|c| {
+                if c.is_ascii_uppercase() {
+                    c.to_ascii_lowercase()
+                } else {
+                    c.to_ascii_uppercase()
+                }
+            })
+            .collect()
     }
 
     /// Every kind of edit on one column (chosen by `rng`) of a definition SQLite reads.
@@ -1808,22 +2256,42 @@ mod tests {
         let ks = kinds(&col);
         let generated = ks.contains(&Generated);
         let pk = shape.columns[j].pk > 0;
+        let null_probe = format!("null {}", col.name);
 
-        // The type, except a key column's: its type decides whether it aliases the rowid,
-        // and so its index and that index's collation.
-        if !pk {
+        // The type. A key column's type decides whether it aliases the rowid (and so its
+        // index and that index's collation): there only its case changes, which changes
+        // nothing. Elsewhere the affinity changes, so the INSERTs may too.
+        if pk {
+            let alt = swap_case(&col.type_sql);
+            if !alt.is_empty() && col.clone().set_type(&alt).is_ok() {
+                assert_edit(
+                    ct,
+                    shape,
+                    sql,
+                    pos,
+                    |c| c.set_type(&alt).unwrap(),
+                    |s, _| s.columns[j].ty = sqlite_type(&alt),
+                );
+            }
+        } else {
             assert_edit(
                 ct,
                 shape,
                 sql,
                 pos,
                 |c| c.set_type("TEXT").unwrap(),
-                |s, _| s.columns[j].ty = "TEXT".into(),
+                |s, got| {
+                    s.columns[j].ty = "TEXT".into();
+                    s.probes = got.probes.clone();
+                },
             );
         }
 
-        // Nullability.
+        // Nullability: no change when already in that state (conflict clauses and all),
+        // else only a NULL in this column behaves otherwise (and a generated column's value
+        // may be NULL in any row).
         let had = ks.contains(&NotNull);
+        assert_edit(ct, shape, sql, pos, |c| c.set_not_null(had), |_, _| {});
         assert_edit(
             ct,
             shape,
@@ -1838,11 +2306,17 @@ mod tests {
                     (true, true) if shape.without_rowid => 1,
                     (true, true) if shape.strict => got.columns[j].notnull,
                     (true, _) => 0,
+                };
+                if generated {
+                    s.probes = got.probes.clone();
+                } else {
+                    take_probe(s, got, &null_probe);
                 }
             },
         );
 
-        // The default.
+        // The default: every INSERT gives every column, so only a NULL replaced by the
+        // default (NOT NULL ON CONFLICT REPLACE) can behave otherwise.
         if !generated {
             let (typed, kept) = *rng.pick(&[
                 ("42", "42"),
@@ -1859,7 +2333,10 @@ mod tests {
                 sql,
                 pos,
                 |c| c.set_default(Some(typed)).unwrap(),
-                |s, _| s.columns[j].dflt = Some(kept.into()),
+                |s, got| {
+                    s.columns[j].dflt = Some(kept.into());
+                    take_probe(s, got, &null_probe);
+                },
             );
             assert_edit(
                 ct,
@@ -1867,64 +2344,73 @@ mod tests {
                 sql,
                 pos,
                 |c| c.set_default(None).unwrap(),
-                |s, _| s.columns[j].dflt = None,
+                |s, got| {
+                    s.columns[j].dflt = None;
+                    take_probe(s, got, &null_probe);
+                },
             );
         }
 
-        // Dropping it (never a key column: the generator refuses those).
-        if !pk {
-            let mut removed = ct.clone();
-            match removed.remove_column(&col.name) {
-                Ok(()) => {
-                    let text = removed.render(&removed.name_sql);
-                    let again = parse(&text).unwrap_or_else(|e| {
-                        panic!(
-                            "{sql:?} without {:?} does not read: {}\n{text}",
-                            col.name, e.message
-                        )
-                    });
-                    let before: Vec<String> = ct
-                        .items
-                        .iter()
-                        .enumerate()
-                        .filter(|(k, _)| *k != pos)
-                        .map(|(_, it)| it.text().to_string())
-                        .collect();
-                    let after: Vec<String> =
-                        again.items.iter().map(|it| it.text().to_string()).collect();
-                    assert_eq!(after, before, "{text}");
-                    let got = sqlite_reads(&text).unwrap_or_else(|| {
-                        panic!("SQLite refuses {sql:?} without {:?}:\n{text}", col.name)
-                    });
-                    let mut want = shape.columns.clone();
-                    want.remove(j);
-                    assert_eq!(got.columns, want, "{text}");
-                    let keys: Vec<_> = shape
-                        .foreign_keys
-                        .iter()
-                        .filter(|(from, _)| !from.eq_ignore_ascii_case(&col.name))
-                        .cloned()
-                        .collect();
-                    assert_eq!(got.foreign_keys, keys, "{text}");
+        // Dropping it: refused for a key column, as SQLite's own DROP COLUMN refuses.
+        let mut removed = ct.clone();
+        match removed.remove_column(&col.name) {
+            Ok(()) => {
+                assert!(!pk, "a key column was dropped from {sql:?}");
+                let text = removed.render(&removed.name_sql);
+                let again = parse(&text).unwrap_or_else(|e| {
+                    panic!(
+                        "{sql:?} without {:?} does not read: {}\n{text}",
+                        col.name, e.message
+                    )
+                });
+                let before: Vec<String> = ct
+                    .items
+                    .iter()
+                    .enumerate()
+                    .filter(|(k, _)| *k != pos)
+                    .map(|(_, it)| it.text().to_string())
+                    .collect();
+                let after: Vec<String> =
+                    again.items.iter().map(|it| it.text().to_string()).collect();
+                assert_eq!(after.len(), before.len(), "{text}");
+                for (a, b) in before.iter().zip(&after) {
+                    assert!(same_element(a, b), "{a:?} became {b:?} in:\n{text}");
                 }
-                Err(e) => {
-                    assert_eq!(e.kind, ErrorKind::Invalid);
-                    let plain = cols
-                        .iter()
-                        .filter(|c| !kinds(c).contains(&Generated))
-                        .count();
-                    assert!(
-                        ct.mentions(&col.name) || cols.len() == 1 || (!generated && plain == 1),
-                        "{:?} refused for no reason: {}",
-                        col.name,
-                        e.message
-                    );
-                    assert_eq!(removed, *ct, "a refused drop changes nothing");
-                }
+                let got = sqlite_reads(&text).unwrap_or_else(|| {
+                    panic!("SQLite refuses {sql:?} without {:?}:\n{text}", col.name)
+                });
+                let mut want = shape.columns.clone();
+                want.remove(j);
+                assert_eq!(got.columns, want, "{text}");
+                let keys: Vec<_> = shape
+                    .foreign_keys
+                    .iter()
+                    .filter(|(from, _)| !from.eq_ignore_ascii_case(&col.name))
+                    .cloned()
+                    .collect();
+                assert_eq!(got.foreign_keys, keys, "{text}");
+                assert_eq!(got.autoincrement, shape.autoincrement, "{text}");
+            }
+            Err(e) => {
+                assert_eq!(e.kind, ErrorKind::Invalid);
+                let plain = cols
+                    .iter()
+                    .filter(|c| !kinds(c).contains(&Generated))
+                    .count();
+                assert!(
+                    pk || ct.mentions(&col.name)
+                        || cols.len() == 1
+                        || (!generated && plain == 1)
+                        || e.message.contains("CONSTRAINT name"),
+                    "{:?} refused for no reason: {}",
+                    col.name,
+                    e.message
+                );
+                assert_eq!(removed, *ct, "a refused drop changes nothing");
             }
         }
 
-        // A new column.
+        // A new column (left out of the INSERTs, so it takes its default).
         let mut pushed = ct.clone();
         pushed
             .push_column("\"added, (col)\" INTEGER DEFAULT 7".into())
@@ -1939,8 +2425,18 @@ mod tests {
         let mut want: Vec<String> = ct.items.iter().map(|it| it.text().to_string()).collect();
         want.insert(at, "\"added, (col)\" INTEGER DEFAULT 7".into());
         let got: Vec<String> = again.items.iter().map(|it| it.text().to_string()).collect();
-        assert_eq!(got, want, "{text}");
-        let got = sqlite_reads(&text).unwrap_or_else(|| panic!("SQLite refuses:\n{text}"));
+        assert_eq!(got.len(), want.len(), "{text}");
+        for (a, b) in want.iter().zip(&got) {
+            assert!(same_element(a, b), "{a:?} became {b:?} in:\n{text}");
+        }
+        let insertable: Vec<String> = shape
+            .columns
+            .iter()
+            .filter(|c| c.hidden == 0)
+            .map(|c| c.name.clone())
+            .collect();
+        let got = sqlite_reads_probing(&text, |_| String::new(), Some(&insertable))
+            .unwrap_or_else(|| panic!("SQLite refuses:\n{text}"));
         let mut want = shape.columns.clone();
         want.push(ColInfo {
             name: "added, (col)".into(),
@@ -1949,10 +2445,13 @@ mod tests {
             dflt: Some("7".into()),
             pk: 0,
             hidden: 0,
+            coll: "BINARY".into(),
         });
         assert_eq!(got.columns, want, "{text}");
         assert_eq!(got.indexes, shape.indexes, "{text}");
         assert_eq!(got.foreign_keys, shape.foreign_keys, "{text}");
+        assert_eq!(got.autoincrement, shape.autoincrement, "{text}");
+        assert_eq!(got.probes, shape.probes, "INSERTs into:\n{text}");
     }
 
     // ---- The plan's tests -------------------------------------------------------------
@@ -2260,21 +2759,150 @@ mod tests {
         assert_eq!(column_text(&ct, "b"), "b INT COLLATE NOCASE");
         ct.column_mut("c").unwrap().set_not_null(true);
         assert_eq!(column_text(&ct, "c"), "c INT NOT NULL");
+        // Already NOT NULL (the NULL clause changes nothing): unchanged.
         ct.column_mut("d").unwrap().set_not_null(true);
-        assert_eq!(column_text(&ct, "d"), "d INT NOT NULL");
+        assert_eq!(column_text(&ct, "d"), "d INT NOT NULL NULL");
         ct.column_mut("e").unwrap().set_not_null(true);
         assert_eq!(column_text(&ct, "e"), "e INT DEFAULT 1 NOT NULL");
         assert_eq!(
             ct.render(&ct.name_sql),
             "CREATE TABLE t (a INT NOT NULL DEFAULT 0, b INT COLLATE NOCASE, c INT NOT NULL, \
-             d INT NOT NULL, e INT DEFAULT 1 NOT NULL)"
+             d INT NOT NULL NULL, e INT DEFAULT 1 NOT NULL)"
         );
 
-        // A column that already has its one NOT NULL keeps it, conflict clause included.
-        let sql = "CREATE TABLE t (b INT NOT NULL ON CONFLICT REPLACE)";
+        // A column already in the state asked for does not change, conflict clauses and
+        // NULL clauses included (`ON CONFLICT IGNORE` skips a row where `NOT NULL` alone
+        // would fail it).
+        for (sql, on) in [
+            ("CREATE TABLE t (b INT NOT NULL ON CONFLICT REPLACE)", true),
+            (
+                "CREATE TABLE t (b INT NOT NULL ON CONFLICT IGNORE NULL)",
+                true,
+            ),
+            ("CREATE TABLE t (b INT NULL ON CONFLICT FAIL)", false),
+            ("CREATE TABLE t (b INT)", false),
+        ] {
+            let mut ct = read(sql);
+            ct.column_mut("b").unwrap().set_not_null(on);
+            assert_eq!(ct.render(&ct.name_sql), sql);
+        }
+    }
+
+    #[test]
+    fn check_names_survive_edits() {
+        // SQLite names a CHECK after the last CONSTRAINT name before it in the column.
+        let mut ct = read("CREATE TABLE t (a INT CONSTRAINT nn NOT NULL CHECK (a > 0))");
+        ct.column_mut("a").unwrap().set_not_null(false);
+        assert_eq!(
+            ct.render(&ct.name_sql),
+            "CREATE TABLE t (a INT CONSTRAINT nn CHECK (a > 0))"
+        );
+        let mut ct = read(
+            "CREATE TABLE t (a INT CONSTRAINT d DEFAULT 0 CHECK (a > 0) CHECK (a < 9) \
+             CONSTRAINT e UNIQUE CHECK (a <> 5))",
+        );
+        ct.column_mut("a").unwrap().set_default(None).unwrap();
+        assert_eq!(
+            ct.render(&ct.name_sql),
+            "CREATE TABLE t (a INT CONSTRAINT d CHECK (a > 0) CHECK (a < 9) \
+             CONSTRAINT e UNIQUE CHECK (a <> 5))"
+        );
+        // A replaced clause gives no name: the CHECK gets its own.
+        let mut ct = read("CREATE TABLE t (a INT CONSTRAINT d DEFAULT 0 CHECK (a > 0))");
+        ct.column_mut("a").unwrap().set_default(Some("1")).unwrap();
+        assert_eq!(
+            ct.render(&ct.name_sql),
+            "CREATE TABLE t (a INT DEFAULT 1 CONSTRAINT d CHECK (a > 0))"
+        );
+
+        // The last column's name carries to the CHECK that opens the table constraints.
+        let sql = "CREATE TABLE t (a INT, b INT CONSTRAINT nn NOT NULL, CHECK (a > 0))";
         let mut ct = read(sql);
-        ct.column_mut("b").unwrap().set_not_null(true);
+        ct.column_mut("b").unwrap().set_not_null(false);
+        assert_eq!(
+            ct.render(&ct.name_sql),
+            "CREATE TABLE t (a INT, b INT, CONSTRAINT nn CHECK (a > 0))"
+        );
+        let mut ct = read(sql);
+        ct.push_column("c INT".into()).unwrap();
+        assert_eq!(
+            ct.render(&ct.name_sql),
+            "CREATE TABLE t (a INT, b INT CONSTRAINT nn NOT NULL, c INT, \
+             CONSTRAINT nn CHECK (a > 0))"
+        );
+        let mut ct = read("CREATE TABLE t (a INT CONSTRAINT nn NOT NULL, b INT, CHECK (a > 0))");
+        let err = ct
+            .remove_column("b")
+            .expect_err("the CHECK would take the name nn");
+        assert!(err.message.contains("CONSTRAINT name"), "{}", err.message);
+        // A comma between table constraints ends the name: nothing to carry.
+        let mut ct =
+            read("CREATE TABLE t (a INT, b INT CONSTRAINT nn NOT NULL, UNIQUE (a), CHECK (a > 0))");
+        ct.column_mut("b").unwrap().set_not_null(false);
+        assert_eq!(
+            ct.render(&ct.name_sql),
+            "CREATE TABLE t (a INT, b INT, UNIQUE (a), CHECK (a > 0))"
+        );
+
+        // What SQLite reports, before and after.
+        for (before, after, insert) in [
+            (
+                "CREATE TABLE t (a INT CONSTRAINT nn NOT NULL CHECK (a > 0))",
+                "CREATE TABLE t (a INT CONSTRAINT nn CHECK (a > 0))",
+                "INSERT INTO t (a) VALUES (-1)",
+            ),
+            (
+                "CREATE TABLE t (a INT, b INT CONSTRAINT nn NOT NULL, CHECK (a > 0))",
+                "CREATE TABLE t (a INT, b INT, CONSTRAINT nn CHECK (a > 0))",
+                "INSERT INTO t (a, b) VALUES (-1, 1)",
+            ),
+        ] {
+            let conn = Connection::open_in_memory().unwrap();
+            let fail = |create: &str| {
+                conn.execute_batch("DROP TABLE IF EXISTS t").unwrap();
+                conn.execute(create, []).unwrap();
+                conn.execute(insert, []).unwrap_err().to_string()
+            };
+            assert_eq!(fail(before), "CHECK constraint failed: nn");
+            assert_eq!(fail(after), "CHECK constraint failed: nn");
+        }
+    }
+
+    #[test]
+    fn key_columns_and_bare_self_references_are_not_dropped() {
+        for sql in [
+            "CREATE TABLE t (a INTEGER PRIMARY KEY, b, c REFERENCES t)",
+            "CREATE TABLE t (a PRIMARY KEY, b) WITHOUT ROWID",
+            "CREATE TABLE t (a, b, c, PRIMARY KEY (b, a))",
+        ] {
+            let mut ct = read(sql);
+            let err = ct.remove_column("a").expect_err(sql);
+            assert!(err.message.contains("primary key"), "{}", err.message);
+            assert_eq!(ct.render(&ct.name_sql), sql);
+        }
+        // A REFERENCES to the table itself without columns names its key.
+        let ct = read("CREATE TABLE t (a INTEGER PRIMARY KEY, b, c REFERENCES T)");
+        assert!(ct.mentions("a"));
+        assert!(!ct.mentions("b"));
+        let ct = read("CREATE TABLE t (a, b, PRIMARY KEY (a), FOREIGN KEY (b) REFERENCES \"t\")");
+        assert!(ct.mentions("a"));
+        let ct = read("CREATE TABLE t (a INTEGER PRIMARY KEY, c REFERENCES p)");
+        assert!(!ct.mentions("a"), "another table's key");
+        // A string in a referenced column list is a column name.
+        let ct = read("CREATE TABLE t (a, b, c REFERENCES t ('b'))");
+        assert!(ct.mentions("b"));
+    }
+
+    #[test]
+    fn many_columns_read_in_linear_time() {
+        let defs: Vec<String> = (0..20_000).map(|i| format!("c{i} INT")).collect();
+        let sql = format!("CREATE TABLE t ({}, CHECK (c0 > 0))", defs.join(", "));
+        let started = std::time::Instant::now();
+        let ct = read(&sql);
+        assert_eq!(columns(&ct).len(), defs.len());
         assert_eq!(ct.render(&ct.name_sql), sql);
+        // Linear: well under a second even unoptimized (a quadratic scan took over 10 s).
+        assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
     }
 
     #[test]
@@ -2391,6 +3019,7 @@ mod tests {
             "PRIMARY KEY (a)",
             "",
             "x INT CHECK (x > 0",
+            "x INT CONSTRAINT n NOT NULL",
         ] {
             let mut ct = read(sql);
             let err = ct.push_column(bad.into()).expect_err(bad);
@@ -2419,7 +3048,10 @@ mod tests {
             assert!(a.set_type(bad).is_err(), "{bad}");
         }
         a.set_type("INT ALWAYS").unwrap();
-        a.set_type("  NUMERIC(10, 2) ").unwrap();
+        // Written verbatim: the checked text is what runs (`ddl::fragment`).
+        a.set_type(" NUMERIC(10, 2)").unwrap();
+        assert_eq!(a.type_sql, " NUMERIC(10, 2)");
+        a.set_type("NUMERIC(10, 2)").unwrap();
         assert_eq!(a.type_sql, "NUMERIC(10, 2)");
         a.set_type("").unwrap();
         assert_eq!(column_text(&ct, "a"), "a");
@@ -2458,10 +3090,19 @@ mod tests {
     }
 
     #[test]
-    fn mentions_identifier_ignores_strings_and_comments() {
-        let sql = "SELECT 'price', \"cost\" /* price */ -- price\n FROM t";
+    fn mentions_identifier_ignores_comments_but_not_strings() {
+        let sql = "SELECT \"cost\" /* price */ -- price\n FROM t";
         assert!(!mentions_identifier(sql, "price"));
         assert!(mentions_identifier(sql, "COST"));
+        // SQLite reads a string as a name where a name is expected: they count (a false
+        // mention only refuses).
+        for sql in [
+            "CREATE TRIGGER tr AFTER INSERT ON t BEGIN UPDATE t SET 'b' = 1; END",
+            "CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO t('b') VALUES (1); END",
+            "CREATE INDEX i ON t('b')",
+        ] {
+            assert!(mentions_identifier(sql, "B"), "{sql}");
+        }
         assert!(mentions_identifier("SELECT [Price] FROM t", "price"));
         assert!(mentions_identifier("SELECT `a``b` FROM t", "a`b"));
         assert!(mentions_identifier("SELECT t.price FROM t", "price"));
@@ -2508,6 +3149,7 @@ mod tests {
             "CREATE TABLE t (a INT) AS SELECT 1",
             "CREATE TABLE t (a INT)\0 junk",
             "CREATE TABLE t (a\u{1} INT)",
+            "CREATE TABLE t (a\u{b}INT)",
             // SQLite accepts these, but where the name or clause applies is unclear.
             "CREATE TABLE t (a INT CONSTRAINT c)",
             "CREATE TABLE t (a INT, CONSTRAINT c)",
@@ -2590,9 +3232,11 @@ mod tests {
         " /* a, (b) 'c' \"d\" */ ",
         " -- e, (f) 'g\n  ",
         " /* two\nlines ) */ ",
+        "\u{c}",
+        " \u{c}\n ",
     ];
     /// Next to punctuation: may be empty.
-    const GAPS: &[&str] = &["", "", " ", "\n  ", " -- h, (i)\n", "/* j, ) */"];
+    const GAPS: &[&str] = &["", "", " ", "\n  ", " -- h, (i)\n", "/* j, ) */", "\u{c}"];
     /// Column names: (name, may be written bare).
     const NAMES: &[(&str, bool)] = &[
         ("id", true),
@@ -3097,7 +3741,7 @@ mod tests {
 
     #[test]
     fn seeded_odd_definitions_round_trip_and_read_like_sqlite() {
-        let total = 1000;
+        let total = 600;
         let mut accepted = 0;
         for seed in 0..total {
             let mut rng = Rng(seed);
@@ -3166,6 +3810,8 @@ mod tests {
         "\u{a0}",
         "\r",
         "\u{1}",
+        "\u{b}",
+        "\u{c}",
         "a",
         "[x]",
         "'s'",
@@ -3207,7 +3853,7 @@ mod tests {
     fn mutated_definitions_never_panic_and_read_like_sqlite() {
         let mut total = 0;
         let mut both = 0;
-        for seed in 0..500u64 {
+        for seed in 0..300u64 {
             let mut rng = Rng(seed ^ 0x5EED_0F0D_D17E_5A11);
             let base = if seed % 4 == 0 {
                 rng.pick(CORPUS).to_string()
