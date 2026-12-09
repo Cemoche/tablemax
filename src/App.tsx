@@ -326,6 +326,7 @@ function App() {
               active={!showWorkspace}
               sqlserver={flags.sqlserver}
               mongodb={flags.mongodb}
+              redis={flags.redis}
               onDirtyChange={(dirty) => {
                 formDirty.current = dirty;
               }}

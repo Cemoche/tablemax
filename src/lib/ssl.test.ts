@@ -1,5 +1,5 @@
 import { expect, test } from "vitest";
-import { defaultSslMode, isLocalHost, sslModesFor, tlsRisk } from "./ssl";
+import { defaultSslMode, defaultSslModeFor, isLocalHost, sslModesFor, tlsRisk } from "./ssl";
 
 // Same cases as default_ssl_mode_verifies_remote_direct_hosts_only (driver/tls.rs).
 test("remote hosts reached directly default to verifyFull, over SSH to prefer", () => {
@@ -54,4 +54,38 @@ test("TLS risk of a mode for a remote host reached directly", () => {
   expect(tlsRisk("localhost", false, "require")).toBeNull();
   expect(tlsRisk("127.0.0.1", false, "disable")).toBeNull();
   expect(tlsRisk(remote, true, "require")).toBeNull();
+});
+
+// Same cases as ssl_modes_and_defaults_for_redis (driver/tls.rs).
+test("redis_modes_have_no_prefer", () => {
+  // Redis has no opportunistic TLS: a "prefer" that falls back would send the password in clear.
+  expect(sslModesFor("redis")).toEqual(["disable", "require", "verifyCa", "verifyFull"]);
+  expect(sslModesFor("redis")).not.toContain("prefer");
+  // The other drivers keep theirs.
+  expect(sslModesFor("postgres")).toEqual(["disable", "prefer", "require", "verifyCa", "verifyFull"]);
+  expect(sslModesFor("mySql")).toEqual(["disable", "prefer", "require", "verifyFull"]);
+  expect(sslModesFor("mongoDb")).toEqual(["disable", "require", "verifyFull"]);
+});
+
+test("redis_default_by_host_and_ssh", () => {
+  for (const h of ["cache.example.com", "10.0.0.5", "redis7", ""]) {
+    expect(defaultSslModeFor("redis", h, false), h).toBe("verifyFull");
+    expect(defaultSslModeFor("redis", h, true), h).toBe("disable");
+  }
+  for (const h of ["localhost", "127.0.0.1", "::1", "[::1]"]) {
+    expect(defaultSslModeFor("redis", h, false), h).toBe("disable");
+    expect(defaultSslModeFor("redis", h, true), h).toBe("disable");
+  }
+  // Every Redis default is a mode Redis offers.
+  for (const [h, ssh] of [["cache.example.com", false], ["localhost", false], ["cache.example.com", true]] as const) {
+    expect(sslModesFor("redis")).toContain(defaultSslModeFor("redis", h, ssh));
+  }
+  // The other drivers: defaultSslMode.
+  for (const kind of ["postgres", "mySql", "mariaDb", "sqlite", "mongoDb"] as const) {
+    expect(defaultSslModeFor(kind, "db.example.com", false), kind).toBe("verifyFull");
+    expect(defaultSslModeFor(kind, "localhost", false), kind).toBe("prefer");
+    expect(defaultSslModeFor(kind, "db.example.com", true), kind).toBe("prefer");
+  }
+  // A disabled TLS to a remote host reached directly is the clear-text risk the form warns about.
+  expect(tlsRisk("cache.example.com", false, "disable")).toBe("cleartext");
 });
