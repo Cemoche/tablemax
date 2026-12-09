@@ -164,6 +164,40 @@ mod tests {
         }
     }
 
+    /// Every string of up to 4 characters over a quote, a backslash, a letter, NUL and a
+    /// two-byte character: the literal is the one the replace form wrote, in every
+    /// dialect and mode.
+    #[test]
+    fn push_literal_matches_the_replace_form_on_every_short_string() {
+        let alphabet = ['\'', '\\', 'a', '\0', 'é'];
+        let mut texts = vec![String::new()];
+        let mut longest = vec![String::new()];
+        for _ in 0..4 {
+            longest = longest
+                .iter()
+                .flat_map(|t| alphabet.iter().map(move |c| format!("{t}{c}")))
+                .collect();
+            texts.extend(longest.iter().cloned());
+        }
+        assert_eq!(texts.len(), 1 + 5 + 25 + 125 + 625);
+        for d in [
+            Dialect::Postgres,
+            Dialect::MySql,
+            Dialect::Sqlite,
+            Dialect::SqlServer,
+        ] {
+            for escapes in [true, false] {
+                for text in &texts {
+                    assert_eq!(
+                        quote_literal(d, text, escapes),
+                        quote_literal_by_replace(d, text, escapes),
+                        "{d:?} {escapes} {text:?}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn quote_literal_per_dialect_and_mode() {
         // PostgreSQL: E'' with `\` doubled only when the text has one; the flag is ignored.
