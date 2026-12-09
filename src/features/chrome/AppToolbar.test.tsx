@@ -1,25 +1,27 @@
 import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { afterEach, beforeEach, expect, onTestFinished, test, vi } from "vitest";
 import * as ipc from "../../lib/ipc";
 import { CAPTURE_PHASE_ACTIONS, KEYMAP_ACTIONS } from "../../lib/keymap";
 import { strings } from "../../lib/strings";
 import type { ConnectionConfig } from "../../lib/types";
 import { useChrome } from "../../stores/chrome";
 import { useConnections } from "../../stores/connections";
+import { useFlags } from "../../stores/flags";
 import { usePendingChanges } from "../../stores/pendingChanges";
 import { useQueryRuns } from "../../stores/queryRuns";
 import { useTransfers } from "../../stores/transfers";
 import { DEFAULT_SETTINGS, __resetSettingsQueueForTests, useSettings } from "../../stores/settings";
-import { type Workspace, useWorkspaces } from "../../stores/workspaces";
+import { type Workspace, documentCapabilities, keyValueCapabilities, useWorkspaces } from "../../stores/workspaces";
 import { onWindowResized } from "../../lib/windowResize";
-import { SYSTEM_TITLE_BAR_GLOBAL } from "../../lib/windowFrame";
+import { SYSTEM_TITLE_BAR_GLOBAL, TRAFFIC_LIGHTS_GLOBAL } from "../../lib/windowFrame";
 import { expectSoftDisabled } from "../../test/softDisabled";
 import { useCatalog } from "../../stores/catalog";
 import { CommandPalette } from "../palette/CommandPalette";
 import { AppToolbar } from "./AppToolbar";
 import { ResizeHandles } from "./ResizeHandles";
 import { TooltipLayer } from "./TooltipLayer";
+import { TRAFFIC_LIGHTS_INSET } from "./toolbarStyles";
 
 vi.mock("../../lib/ipc");
 vi.mock("../../lib/windowResize", () => ({ onWindowResized: vi.fn(async () => () => {}) }));
@@ -173,6 +175,45 @@ test("commit_group_follows_pending_changes", async () => {
   act(() => usePendingChanges.setState({ committing: { t1: true } }));
   expect(button(t.commit)).toHaveAttribute("aria-disabled", "true");
   expect(screen.queryByRole("button", { name: t.discard })).toBeNull();
+});
+
+test("structure changes commit only once their SQL is shown: Commit is off until then, and says why", async () => {
+  const user = userEvent.setup();
+  const commit = vi.fn();
+  usePendingChanges.setState({ commit });
+  setup();
+  const button = () => screen.getByRole("button", { name: t.commit });
+  const p = () => usePendingChanges.getState();
+  act(() => {
+    p().editStructure("t1", obj, [], (d) => ({ ...d, rename: "sales" }));
+  });
+  // Pending, but its SQL is not on screen yet.
+  expect(button()).toHaveAttribute("aria-disabled", "true");
+  expect(button()).toHaveAttribute("data-tooltip", strings.structureEdit.changes.previewFirst);
+  await user.click(button());
+  expect(commit).not.toHaveBeenCalled();
+  // Discard and Preview stay available.
+  expect(screen.getByRole("button", { name: t.discard })).not.toHaveAttribute("aria-disabled");
+  expect(screen.getByRole("button", { name: t.preview })).not.toHaveAttribute("aria-disabled");
+  const shown = { statements: ['ALTER TABLE "orders" RENAME TO "sales"'], transactional: true, notes: [] };
+  act(() => {
+    p().reviewStructure("t1", "w1", obj, p().structureList("t1"), shown);
+  });
+  expect(button()).not.toHaveAttribute("aria-disabled");
+  expect(button()).not.toHaveAttribute("data-tooltip", strings.structureEdit.changes.previewFirst);
+  // The draft changes: off again until the SQL of the new draft is shown.
+  act(() => {
+    p().editStructure("t1", obj, [], (d) => ({ ...d, rename: "sold" }));
+  });
+  expect(button()).toHaveAttribute("aria-disabled", "true");
+  await user.click(button());
+  expect(commit).not.toHaveBeenCalled();
+  act(() => {
+    p().reviewStructure("t1", "w1", obj, p().structureList("t1"), shown);
+  });
+  await user.click(button());
+  expect(commit).toHaveBeenCalledTimes(1);
+  expect(commit).toHaveBeenCalledWith("t1", "w1", obj);
 });
 
 test("commit_group_soft_disabled: with nothing pending Discard, Preview and Commit keep their tooltip and do nothing (#110)", async () => {
@@ -512,6 +553,111 @@ test("system_title_bar_setting_hides_window_controls", async () => {
   await user.dblClick(header);
   expect(ipc.windowStartDrag).not.toHaveBeenCalled();
   expect(ipc.windowToggleMaximize).not.toHaveBeenCalled();
+});
+
+/**
+ * What Rust tells the page of a window built with the native traffic lights (macOS without
+ * the system title bar): our toolbar is still the title bar. Undone by the returned function.
+ */
+const withTrafficLights = () => {
+  const page = window as unknown as Record<string, unknown>;
+  page[TRAFFIC_LIGHTS_GLOBAL] = true;
+  setBuiltTitleBar(false);
+  return () => {
+    delete page[TRAFFIC_LIGHTS_GLOBAL];
+    useChrome.setState({ fullscreen: false });
+  };
+};
+
+/** The classes of the room kept for the traffic lights, and those of the usual sides. */
+const INSET = TRAFFIC_LIGHTS_INSET.split(" ");
+const hasInset = (header: HTMLElement) => INSET.every((c) => header.classList.contains(c));
+
+test("toolbar_reserves_traffic_light_space_on_macos", async () => {
+  const undo = withTrafficLights();
+  try {
+    vi.mocked(ipc.windowIsFullscreen).mockResolvedValue(false);
+    const user = userEvent.setup();
+    const { header } = setup();
+    // Room on the left for the lights, the usual side on the right, and none of our buttons
+    // or resize grips: the window keeps the system's.
+    expect(hasInset(header)).toBe(true);
+    expect(header.classList.contains("px-2.5")).toBe(false);
+    expect(within(header).queryByRole("group", { name: strings.window.controls })).toBeNull();
+    expect(screen.queryByRole("button", { name: strings.window.close })).toBeNull();
+    expect(document.querySelectorAll("[data-resize]")).toHaveLength(0);
+    // The toolbar's own buttons are all there, the sidebar button first.
+    expect(buttonNames(header)[0]).toBe(t.sidebar);
+    // The toolbar is still the title bar: its empty space moves the window (Rust's
+    // window_start_drag) and a double press zooms it; a button does neither.
+    const area = screen.getByRole("button", { name: /PostgreSQL 16\.4/ }).parentElement as HTMLElement;
+    await user.dblClick(area);
+    expect(ipc.windowStartDrag).toHaveBeenCalledTimes(1);
+    expect(ipc.windowToggleMaximize).toHaveBeenCalledTimes(1);
+    await user.click(screen.getByRole("button", { name: t.sidebar }));
+    expect(ipc.windowStartDrag).toHaveBeenCalledTimes(1);
+    expect(useWorkspaces.getState().sidebarVisible).toBe(false);
+  } finally {
+    undo();
+  }
+});
+
+test("no traffic light space in full screen: macOS hides the lights there", async () => {
+  const undo = withTrafficLights();
+  try {
+    let resized: () => void = () => {};
+    vi.mocked(onWindowResized).mockImplementation(async (h) => {
+      resized = h;
+      return () => {};
+    });
+    vi.mocked(ipc.windowIsFullscreen).mockResolvedValue(false);
+    const user = userEvent.setup();
+    const { header } = setup();
+    await waitFor(() => expect(ipc.windowIsFullscreen).toHaveBeenCalledTimes(1));
+    expect(hasInset(header)).toBe(true);
+
+    // Entering full screen resizes the window: the toolbar asks again and takes the room back.
+    vi.mocked(ipc.windowIsFullscreen).mockResolvedValue(true);
+    act(() => resized());
+    await waitFor(() => expect(hasInset(header)).toBe(false));
+    expect(header.classList.contains("px-2.5")).toBe(true);
+    expect(screen.queryByRole("button", { name: strings.window.close })).toBeNull();
+    // No title bar in full screen: nothing to move or zoom.
+    const area = screen.getByRole("button", { name: /PostgreSQL 16\.4/ }).parentElement as HTMLElement;
+    await user.dblClick(area);
+    expect(ipc.windowStartDrag).not.toHaveBeenCalled();
+    expect(ipc.windowToggleMaximize).not.toHaveBeenCalled();
+
+    // Back to a window: the room is kept again, and the bar moves the window again.
+    vi.mocked(ipc.windowIsFullscreen).mockResolvedValue(false);
+    act(() => resized());
+    await waitFor(() => expect(hasInset(header)).toBe(true));
+    await user.pointer({ keys: "[MouseLeft]", target: area });
+    expect(ipc.windowStartDrag).toHaveBeenCalledTimes(1);
+  } finally {
+    undo();
+  }
+});
+
+test("no traffic light space off macOS, nor under the macOS system title bar", async () => {
+  // Linux and Windows, frameless or with the system title bar: Rust sets no traffic lights
+  // global, whatever platform the browser names (macOS with the system title bar too).
+  for (const [platform, system] of [
+    ["Linux x86_64", false],
+    ["Win32", false],
+    ["Linux x86_64", true],
+    ["MacIntel", true],
+    ["MacIntel", undefined],
+  ] as const) {
+    vi.spyOn(navigator, "platform", "get").mockReturnValue(platform);
+    setBuiltTitleBar(system);
+    const { header, view } = setup();
+    expect(hasInset(header)).toBe(false);
+    expect(header.classList.contains("px-2.5")).toBe(true);
+    // Full screen is not even asked about: nothing new crosses the IPC there.
+    expect(ipc.windowIsFullscreen).not.toHaveBeenCalled();
+    view.unmount();
+  }
 });
 
 test("toolbar buttons run their actions", async () => {
@@ -893,6 +1039,32 @@ test("row_details_button_sql_tab (#115): on with result sets (or a run going), s
   expect(details()).toHaveAttribute("aria-pressed", "true");
   await user.click(details());
   expect(useChrome.getState().rowDetailsOpen).toBe(false);
+});
+
+test("a key-value workspace: the SQL button's place opens a console; a document workspace has neither", async () => {
+  const user = userEvent.setup();
+  const redis = ws({ dialect: null, kind: "redis", capabilities: keyValueCapabilities, tabs: [], activeTabId: null, mru: [] });
+  // Not without the experimental flag (nor on a restored workspace, key-value by its driver alone).
+  onTestFinished(() => useFlags.setState({ redis: false }));
+  for (const w of [redis, ws({ dialect: null, kind: "redis", capabilities: undefined, status: "disconnected", tabs: [], activeTabId: null, mru: [] })]) {
+    const off = setup(w);
+    expect(screen.queryByRole("button", { name: strings.console.openConsole })).toBeNull();
+    expect(screen.queryByRole("button", { name: t.sql })).toBeNull();
+    off.view.unmount();
+  }
+  useFlags.setState({ redis: true });
+  const first = setup(redis);
+  expect(screen.queryByRole("button", { name: t.sql })).toBeNull();
+  const button = screen.getByRole("button", { name: strings.console.openConsole });
+  // Its hint names the same action as the SQL button (Mod+E).
+  expect(button).toHaveAttribute("data-tooltip", strings.console.openConsole);
+  await user.click(button);
+  expect(useWorkspaces.getState().workspaces[0].tabs).toMatchObject([{ kind: "query" }]);
+  first.view.unmount();
+
+  setup(ws({ dialect: null, capabilities: documentCapabilities }));
+  expect(screen.queryByRole("button", { name: t.sql })).toBeNull();
+  expect(screen.queryByRole("button", { name: strings.console.openConsole })).toBeNull();
 });
 
 test("the transfer center shows only once a transfer exists, on every screen, beside the existing groups", () => {

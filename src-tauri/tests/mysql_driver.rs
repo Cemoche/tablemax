@@ -14,7 +14,7 @@ use tablemax_lib::driver::{
     Session, SortDir, StatementOutcome,
 };
 use tablemax_lib::error::{AppResult, ErrorKind};
-use tablemax_lib::value::{CellValue, MAX_RESULT_ROWS, TEXT_PREVIEW_CHARS};
+use tablemax_lib::value::{CellValue, MAX_RESULT_ROWS, MAX_RESULT_SETS, TEXT_PREVIEW_CHARS};
 
 /// One page the way the manager builds it: metadata, `build_page`, `query`.
 async fn page(s: &dyn Session, req: PageRequest) -> ResultSet {
@@ -595,26 +595,6 @@ async fn mysql_client_cert_is_presented() {
 async fn mysql_cancel_over_tls() {
     for (url, kind) in targets() {
         let p = my_params(&url, kind, "127.0.0.1", ssl(SslMode::Require, None));
-        let s = connect_mysql(&p).await.unwrap();
-        assert_encrypted(&ssl_cipher(&s).await);
-        assert_sleep_is_cancelled(&s).await;
-        s.close().await.unwrap();
-    }
-}
-
-#[tokio::test]
-async fn mysql_dial_targets_address_and_keeps_tls_name() {
-    for (url, kind) in targets() {
-        let base = params_from_url(&url, kind);
-        // `mysql8` / `mariadb11` do not resolve on the host but are in the certificate:
-        // TCP goes to `dial`, TLS verifies the name (and the canceller follows the same route).
-        let name = if kind == DriverKind::MySql {
-            "mysql8"
-        } else {
-            "mariadb11"
-        };
-        let mut p = my_params(&url, kind, name, ssl(SslMode::VerifyFull, Some("ca.pem")));
-        p.dial = Some(format!("127.0.0.1:{}", base.port).parse().unwrap());
         let s = connect_mysql(&p).await.unwrap();
         assert_encrypted(&ssl_cipher(&s).await);
         assert_sleep_is_cancelled(&s).await;
@@ -1810,4 +1790,257 @@ async fn mysql_json_columns_follow_a_structure_refresh() {
         assert_eq!(j.type_name, "json", "{kind:?}");
         assert_eq!(j_type(&s, &format!("`{n}`.t")).await, "json", "{kind:?}");
     }
+}
+
+fn column_names(rs: &ResultSet) -> Vec<&str> {
+    rs.columns.iter().map(|c| c.name.as_str()).collect()
+}
+
+/// The single cell of a one-row, one-column set.
+fn cell(rs: &ResultSet) -> CellValue {
+    let row = only(rs);
+    assert_eq!(row.len(), 1, "{:?}", rs.columns);
+    row[0].clone()
+}
+
+/// Every SELECT a procedure runs sends its own result set, then the CALL's final status
+/// (#36): all of them come back, the first where a one-set statement has its set, the
+/// others in `more`, in order. One statement in, several sets out: the single-statement
+/// guard is unchanged.
+#[tokio::test]
+async fn mysql_call_returns_every_result_set() {
+    for (url, kind) in targets() {
+        let (s, g) = open(&url, kind).await;
+        let n = &g.name;
+        s.execute(&format!("create table `{n}`.t (a int)"))
+            .await
+            .unwrap();
+        s.execute(&format!(
+            "create procedure `{n}`.two_sets() begin select 1 as a; select 2 as b, 'x' as c; end"
+        ))
+        .await
+        .unwrap();
+        let out = s.execute(&format!("call `{n}`.two_sets()")).await.unwrap();
+        let first = out.result.as_ref().expect("the first set");
+        assert_eq!(column_names(first), ["a"], "{kind:?}");
+        assert_eq!(cell(first), CellValue::Int(1), "{kind:?}");
+        assert_eq!(out.more.len(), 1, "{kind:?}: {:?}", out.more);
+        assert_eq!(column_names(&out.more[0]), ["b", "c"], "{kind:?}");
+        assert_eq!(
+            only(&out.more[0]),
+            [CellValue::Int(2), CellValue::Text("x".into())],
+            "{kind:?}"
+        );
+        assert!(!first.truncated && !out.more[0].truncated, "{kind:?}");
+        assert_eq!(out.sets_dropped, 0, "{kind:?}");
+        assert_eq!(out.rows_affected, None, "{kind:?}");
+
+        // A statement with one set: nothing more, as before.
+        let one = s.execute("select 1").await.unwrap();
+        assert!(one.more.is_empty() && one.sets_dropped == 0, "{kind:?}");
+
+        // A procedure that writes after its SELECT: the final status keeps the count.
+        s.execute(&format!(
+            "create procedure `{n}`.select_then_write() \
+             begin select 1 as a; insert into `{n}`.t values (1), (2); end"
+        ))
+        .await
+        .unwrap();
+        let out = s
+            .execute(&format!("call `{n}`.select_then_write()"))
+            .await
+            .unwrap();
+        assert_eq!(cell(out.result.as_ref().unwrap()), CellValue::Int(1));
+        assert!(out.more.is_empty(), "{kind:?}");
+        assert_eq!(out.rows_affected, Some(2), "{kind:?}");
+
+        // A procedure without SELECT: no set, its count, as before.
+        s.execute(&format!(
+            "create procedure `{n}`.write_only() begin insert into `{n}`.t values (3); end"
+        ))
+        .await
+        .unwrap();
+        let out = s
+            .execute(&format!("call `{n}`.write_only()"))
+            .await
+            .unwrap();
+        assert!(out.result.is_none() && out.more.is_empty(), "{kind:?}");
+        assert_eq!(out.rows_affected, Some(1), "{kind:?}");
+
+        // The guard still refuses a second statement after a CALL: nothing reaches the server.
+        let e = s
+            .execute(&format!("call `{n}`.two_sets(); drop table `{n}`.t"))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(e.kind, ErrorKind::Invalid, "{kind:?}");
+        let count = s
+            .execute(&format!("select count(*) from `{n}`.t"))
+            .await
+            .unwrap();
+        assert_eq!(cell(count.result.as_ref().unwrap()), CellValue::Int(3));
+    }
+}
+
+/// Bounds (#36): `MAX_RESULT_ROWS` holds for the whole statement, not per set, and at most
+/// `MAX_RESULT_SETS` sets are kept. What is cut says so (each cut set is `truncated`, the
+/// sets past the limit are counted), and the rest is read to the end: the session stays
+/// in sync.
+#[tokio::test]
+async fn mysql_call_result_sets_are_bounded() {
+    for (url, kind) in targets() {
+        let (s, g) = open(&url, kind).await;
+        let n = &g.name;
+        s.execute(&format!(
+            "create procedure `{n}`.big() begin {}; {}; {}; select 1 as e from dual where false; end",
+            numbers(MAX_RESULT_ROWS as u32 - 5),
+            numbers(10),
+            numbers(3),
+        ))
+        .await
+        .unwrap();
+        let out = s.execute(&format!("call `{n}`.big()")).await.unwrap();
+        let first = out.result.as_ref().unwrap();
+        assert_eq!(first.rows.len(), MAX_RESULT_ROWS - 5, "{kind:?}");
+        assert!(!first.truncated, "{kind:?}");
+        assert_eq!(out.more.len(), 3, "{kind:?}");
+        // The second set reaches the limit: its first 5 rows, cut.
+        assert_eq!(out.more[0].rows.len(), 5, "{kind:?}");
+        assert_eq!(out.more[0].rows[4][0], CellValue::Int(5));
+        assert!(out.more[0].truncated, "{kind:?}");
+        // The third had rows, none kept: cut too, its columns still there.
+        assert!(out.more[1].rows.is_empty() && out.more[1].truncated, "{kind:?}");
+        assert_eq!(column_names(&out.more[1]), ["g"], "{kind:?}");
+        // The last one had no row: nothing was cut.
+        assert!(out.more[2].rows.is_empty() && !out.more[2].truncated, "{kind:?}");
+        assert_eq!(out.sets_dropped, 0, "{kind:?}");
+
+        s.execute(&format!(
+            "create procedure `{n}`.many(k int) begin declare i int default 0; \
+             while i < k do select i as i; set i = i + 1; end while; end"
+        ))
+        .await
+        .unwrap();
+        let out = s
+            .execute(&format!("call `{n}`.many({})", MAX_RESULT_SETS + 20))
+            .await
+            .unwrap();
+        assert_eq!(1 + out.more.len(), MAX_RESULT_SETS, "{kind:?}");
+        assert_eq!(out.sets_dropped, 20, "{kind:?}");
+        assert_eq!(cell(out.result.as_ref().unwrap()), CellValue::Int(0));
+        let last = out.more.last().unwrap();
+        assert_eq!(cell(last), CellValue::Int(MAX_RESULT_SETS as i64 - 1));
+        // In sync after the sets that were read and dropped.
+        let seven = s.execute("select 7").await.unwrap();
+        assert_eq!(cell(seven.result.as_ref().unwrap()), CellValue::Int(7));
+        assert!(seven.more.is_empty());
+    }
+}
+
+/// A procedure that raises an error after sending sets (#36): the statement fails with
+/// the server's error, and the SQL tab's call (`execute_with_received`) also returns the
+/// sets received before it, as the mysql client prints them before the error. An error
+/// before any set has nothing received.
+#[tokio::test]
+async fn mysql_call_error_after_a_set_keeps_what_was_received() {
+    for (url, kind) in targets() {
+        let (s, g) = open(&url, kind).await;
+        let n = &g.name;
+        s.execute(&format!(
+            "create procedure `{n}`.sets_then_fail() begin select 1 as a; select 2 as b; \
+             signal sqlstate '45000' set message_text = 'boom after two sets'; end"
+        ))
+        .await
+        .unwrap();
+        s.execute(&format!(
+            "create procedure `{n}`.fail_first() begin \
+             signal sqlstate '45000' set message_text = 'boom first'; select 1 as a; end"
+        ))
+        .await
+        .unwrap();
+        let call = format!("call `{n}`.sets_then_fail()");
+        let e = s.execute(&call).await.err().unwrap();
+        assert_eq!(e.kind, ErrorKind::Query, "{kind:?}");
+        assert!(e.message.contains("boom after two sets"), "{e:?}");
+
+        let f = s.execute_with_received(&call).await.err().unwrap();
+        assert_eq!(f.error.kind, ErrorKind::Query, "{kind:?}");
+        assert!(f.error.message.contains("boom after two sets"), "{f:?}");
+        let got = f.received.expect("the sets sent before the error");
+        assert_eq!(cell(got.result.as_ref().unwrap()), CellValue::Int(1));
+        assert_eq!(got.more.len(), 1, "{kind:?}");
+        assert_eq!(cell(&got.more[0]), CellValue::Int(2));
+
+        let f = s
+            .execute_with_received(&format!("call `{n}`.fail_first()"))
+            .await
+            .err()
+            .unwrap();
+        assert!(f.error.message.contains("boom first"), "{f:?}");
+        assert!(f.received.is_none(), "{kind:?}");
+        let seven = s.execute("select 7").await.unwrap();
+        assert_eq!(cell(seven.result.as_ref().unwrap()), CellValue::Int(7));
+    }
+}
+
+/// Waits until connection `id` is in processlist state `state`, as `admin` sees it.
+async fn wait_state(admin: &Arc<dyn Session>, id: i64, state: &str) {
+    let sql = format!(
+        "select count(*) from information_schema.PROCESSLIST where ID = {id} and STATE = '{state}'"
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let rs = admin.execute(&sql).await.unwrap().result.unwrap();
+        if only(&rs)[0] == CellValue::Int(1) {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "connection {id} never reached state `{state}`"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// `KILL QUERY` while a procedure runs its second SELECT, its first set already sent
+/// (#36): `Cancelled` (nothing received is kept with a cancel), and the session runs the
+/// next statement. No timing: the second SELECT waits on a user lock the test holds.
+#[tokio::test]
+async fn mysql_cancel_during_the_second_result_set() {
+    on_all_targets(|url, kind| async move {
+        let (s, g) = open(&url, kind).await;
+        let n = g.name.clone();
+        let admin = connect_mysql(&params_from_url(&url, kind)).await.unwrap();
+        s.execute(&format!(
+            "create procedure `{n}`.wait_second(l varchar(64)) \
+             begin select 1 as a; select get_lock(l, 60) as b; select 3 as c; end"
+        ))
+        .await
+        .unwrap();
+        let lock = format!("{}_second", unique_schema());
+        hold_lock(&admin, &lock).await;
+        let id = connection_id(&s).await;
+        let s2 = s.clone();
+        let sql = format!("call `{n}`.wait_second('{lock}')");
+        let task = tokio::spawn(async move { s2.execute_with_received(&sql).await });
+        wait_state(&admin, id, "User lock").await;
+        s.canceller().cancel().await.unwrap();
+        let res = tokio::time::timeout(Duration::from_secs(10), task)
+            .await
+            .expect("the cancelled CALL returns")
+            .unwrap();
+        match res {
+            Err(f) => {
+                assert_eq!(f.error.kind, ErrorKind::Cancelled, "{kind:?}: {f:?}");
+                assert!(f.received.is_none(), "{kind:?}");
+            }
+            Ok(out) => panic!("{kind:?}: the cancelled CALL returned {out:?}"),
+        }
+        release_lock(&admin, &lock).await;
+        let seven = s.execute("select 7").await.unwrap();
+        assert_eq!(cell(seven.result.as_ref().unwrap()), CellValue::Int(7));
+        s.close().await.unwrap();
+        admin.close().await.unwrap();
+    })
+    .await;
 }

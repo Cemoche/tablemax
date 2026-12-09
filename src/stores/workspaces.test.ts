@@ -1,9 +1,14 @@
 import { beforeEach, expect, onTestFinished, test, vi } from "vitest";
 import * as ipc from "../lib/ipc";
 import { strings } from "../lib/strings";
-import type { Capabilities, ConnectionConfig, WorkspaceInfo } from "../lib/types";
+import type { Capabilities, ConnectionConfig, StructureOutcome, WorkspaceInfo } from "../lib/types";
+import { renameTable, toggleDropColumn } from "../features/structure/draft";
+import { tableInfo } from "../test/tableInfo";
 import { useConnections } from "./connections";
+import { EMPTY_CONSOLE_RUN, useConsoleRuns } from "./consoleRuns";
 import { type DiagramGraph, useDiagramGraphs } from "./diagramGraphs";
+import { useDiagramViews } from "./diagramViews";
+import { useFlags } from "./flags";
 import { useGridViews } from "./gridViews";
 import { usePendingChanges } from "./pendingChanges";
 import { useQueryRuns } from "./queryRuns";
@@ -13,6 +18,7 @@ import {
   type Workspace,
   canNavigate,
   canOpenQueryTab,
+  queryTabKind,
   capabilitiesOf,
   defaultKeyValueSchema,
   defaultSchema,
@@ -865,6 +871,26 @@ test("capabilities_of_uses_kind_before_connect: Redis is key-value, MongoDB stay
   expect(capabilitiesOf({ ...ws(), capabilities: PG_CAPS })).toBe(PG_CAPS);
 });
 
+test("query_tab_kind: the one gate of query tabs, the console only with the redis flag", () => {
+  const redis = { ...ws(), dialect: null, kind: "redis" as const };
+  const on = { redis: true };
+  const off = { redis: false };
+  // A SQL workspace: its editor, whatever the flag.
+  for (const flags of [on, off]) expect(queryTabKind({ ...ws(), dialect: "postgres", capabilities: PG_CAPS }, flags)).toBe("sql");
+  // Redis, connected or restored (key-value by its driver alone): a console, with the flag only.
+  for (const capabilities of [keyValueCapabilities, undefined]) {
+    expect(queryTabKind({ ...redis, capabilities }, on)).toBe("console");
+    expect(queryTabKind({ ...redis, capabilities }, off)).toBeNull();
+  }
+  // Documents: nothing, flag or not.
+  expect(queryTabKind({ ...ws(), dialect: null, capabilities: documentCapabilities }, on)).toBeNull();
+  // Without flags given it reads the app's (all off until the backend told them).
+  onTestFinished(() => useFlags.setState({ redis: false }));
+  expect(queryTabKind({ ...redis, capabilities: keyValueCapabilities })).toBeNull();
+  useFlags.setState({ redis: true });
+  expect(queryTabKind({ ...redis, capabilities: keyValueCapabilities })).toBe("console");
+});
+
 test("can_open_query_tab: a SQL editor or a key-value console", () => {
   expect(canOpenQueryTab(PG_CAPS)).toBe(true);
   expect(canOpenQueryTab(sqlCapabilities("sqlite"))).toBe(true);
@@ -1218,6 +1244,22 @@ test("reconnect asks first while a query runs; Cancel keeps it, Reconnect goes o
   expect(useWorkspaces.getState().connectRequest).toEqual({ workspaceId: id, live: true });
 });
 
+test("reconnect asks first while a console batch runs: it is running work like a query", async () => {
+  const { id, q } = await connectedWithTabs(false);
+  onTestFinished(() => useConsoleRuns.setState({ tabs: {} }));
+  // The tab's console is running (its session still opening: none on the tab yet).
+  useConsoleRuns.setState({ tabs: { [q]: { ...EMPTY_CONSOLE_RUN, running: true } } });
+  useWorkspaces.getState().reconnect(id);
+  expect(useWorkspaces.getState().reconnectAsk).toEqual({ wsId: id, running: 1, sessions: 1 });
+  expect(useWorkspaces.getState().connectRequest).toBeNull();
+  useWorkspaces.getState().cancelReconnect();
+  // Once the batch ended (and no session is held) nothing is asked.
+  useConsoleRuns.setState({ tabs: { [q]: { ...EMPTY_CONSOLE_RUN, running: false } } });
+  useWorkspaces.getState().reconnect(id);
+  expect(useWorkspaces.getState().reconnectAsk).toBeNull();
+  expect(useWorkspaces.getState().connectRequest).toEqual({ workspaceId: id, live: true });
+});
+
 test("an idle SQL tab holding a session asks first too: its transaction and settings go with it", async () => {
   const { id, q } = await connectedWithTabs();
   useWorkspaces.getState().openQueryTab(id);
@@ -1349,7 +1391,7 @@ test("capability mirrors: structure editing follows STRUCTURE_EDITING, never on 
     expect(sqlCapabilities(d).structureEditing).toBe(STRUCTURE_EDITING[d]);
     expect(capabilitiesOf({ dialect: d, capabilities: undefined }).structureEditing).toBe(STRUCTURE_EDITING[d]);
   }
-  expect(Object.keys(STRUCTURE_EDITING).sort()).toEqual(["mySql", "postgres", "sqlServer", "sqlite"]);
+  expect(Object.keys(STRUCTURE_EDITING).sort()).toEqual(["clickHouse", "mySql", "postgres", "sqlServer", "sqlite"]);
   expect(documentCapabilities.structureEditing).toBe(false);
 });
 
@@ -1380,6 +1422,98 @@ test("closing the new tab before its editor mounts clears the focus request (#39
   useWorkspaces.getState().openQueryTab(id);
   useWorkspaces.getState().closeTab(id, ws().activeTabId as string);
   expect(useWorkspaces.getState().focusTabId).toBeNull();
+});
+
+// ---- What follows a structure commit (plan 2026-12-08, Task 13).
+
+/** Commits `ops`-making `edit` as tab `tabId`'s structure draft of `object`, its SQL shown. */
+async function commitStructure(
+  wsId: string,
+  tabId: string,
+  object: { schema: string | null; name: string },
+  edit: Parameters<ReturnType<typeof usePendingChanges.getState>["editStructure"]>[3],
+  outcome: Partial<StructureOutcome> = {},
+) {
+  const p = usePendingChanges.getState();
+  expect(p.editStructure(tabId, object, [], edit)).toBe(true);
+  p.reviewStructure(tabId, wsId, object, p.structureList(tabId), { statements: ["x"], transactional: true, notes: [] });
+  vi.mocked(ipc.structureApply).mockResolvedValueOnce({ applied: true, failedIndex: null, error: null, committed: 0, ...outcome });
+  return p.commit(tabId, wsId, object);
+}
+
+test("rename_retargets_tabs_and_reloads_the_sidebar", async () => {
+  const id = await open();
+  const s = useWorkspaces.getState();
+  const people = { schema: "public", name: "people" };
+  s.openTableTab(id, users);
+  s.openTableTab(id, orders);
+  s.openQueryTab(id);
+  const [t, o, q] = ids();
+  // A second tab reached `users` through a foreign key, and a third left it that way.
+  s.openTableTab(id, { schema: "public", name: "invoices" });
+  const fk = ids()[3];
+  const view = { page: 0, sort: null, filters: [] };
+  s.navigateTableTab(id, fk, users, view, [{ object: orders, view }]);
+  s.navigateTableTab(id, o, { schema: "public", name: "items" }, view, [{ object: users, view }]);
+  expect(s.renameTab(id, fk, "Mine")).toBe(true);
+  s.activateTab(id, t);
+  const reloads = () => useChrome.getState().reloads[id] ?? 0;
+  const before = reloads();
+  await expect(commitStructure(id, t, users, (d) => renameTable(d, tableInfo({ object: users }), "people"))).resolves.toBe(true);
+  const tabs = ws().tabs;
+  // Every tab showing the table shows it under its new name; a tab titled after it follows.
+  expect(tabs.find((x) => x.id === t)).toMatchObject({ object: people, title: "people" });
+  // A tab the user named keeps its name.
+  expect(tabs.find((x) => x.id === fk)).toMatchObject({ object: people, title: "Mine" });
+  // Other tabs are left alone, but a trail that goes back to the table names it right.
+  expect(tabs.find((x) => x.id === o)).toMatchObject({ object: { schema: "public", name: "items" } });
+  expect(useGridViews.getState().getTrail(o).map((e) => e.object.name)).toEqual(["people"]);
+  expect(tabs.find((x) => x.id === q)).toMatchObject({ kind: "query" });
+  // Back / forward steps of the table follow too.
+  expect(ws().nav?.entries.filter((e) => e.object?.name === "users")).toEqual([]);
+  expect(ws().nav?.entries.some((e) => e.object?.name === "people")).toBe(true);
+  // The sidebar reloads once.
+  expect(reloads()).toBe(before + 1);
+  // The same table name in another schema is another table.
+  const other = { schema: "audit", name: "people" };
+  s.navigateTableTab(id, fk, other, view, []);
+  const p = usePendingChanges.getState();
+  p.pageSettled(t, p.epochOf(t), true);
+  await expect(commitStructure(id, t, people, (d) => renameTable(d, tableInfo({ object: people }), "persons"))).resolves.toBe(
+    true,
+  );
+  expect(ws().tabs.find((x) => x.id === t)).toMatchObject({ object: { schema: "public", name: "persons" } });
+  expect(ws().tabs.find((x) => x.id === fk)).toMatchObject({ object: other });
+  expect(reloads()).toBe(before + 2);
+});
+
+test("a structure commit that did not apply retargets and reloads nothing", async () => {
+  const id = await open();
+  useWorkspaces.getState().openTableTab(id, users);
+  const [t] = ids();
+  const before = useChrome.getState().reloads[id] ?? 0;
+  await commitStructure(id, t, users, (d) => renameTable(d, tableInfo({ object: users }), "people"), {
+    applied: false,
+    failedIndex: 0,
+    error: { kind: "query", message: "relation exists" },
+  });
+  expect(ws().tabs[0]).toMatchObject({ object: users, title: "users" });
+  expect(useChrome.getState().reloads[id] ?? 0).toBe(before);
+  // The draft is still pending, for the table as it is.
+  expect(usePendingChanges.getState().tabs[t].object).toEqual(users);
+});
+
+test("the pending changes store learns which workspace a tab belongs to", async () => {
+  const id = await open();
+  const s = useWorkspaces.getState();
+  s.openTableTab(id, users);
+  const [t] = ids();
+  const p = usePendingChanges.getState();
+  const key = [["id", { t: "int" as const, v: 1 }]] as [string, { t: "int"; v: number }][];
+  // Leftovers of a tab that is in no workspace hold nothing back.
+  p.toggleDelete("closed tab", users, key);
+  await expect(commitStructure(id, t, users, (d) => toggleDropColumn(d, "note"))).resolves.toBe(true);
+  p.drop("closed tab");
 });
 
 test("capability mirrors: users stays off everywhere until its dialog is complete", () => {
@@ -1515,15 +1649,28 @@ test("the graph a diagram tab read is dropped with the tab, on every way it clos
     error: null,
     cancelled: false,
   });
-  const keptIds = () => Object.keys(useDiagramGraphs.getState().tabs).sort();
+  // The tab's layout and view (Task 9) go the same ways.
+  const keptIds = () => {
+    const graphs = Object.keys(useDiagramGraphs.getState().tabs).sort();
+    expect([...useDiagramViews.getState().views.keys()].sort()).toEqual(graphs);
+    return graphs;
+  };
+  const put = (tabId: string, entry: DiagramGraph) => {
+    useDiagramGraphs.getState().put(tabId, entry);
+    useDiagramViews.getState().setView(tabId, { selected: "t" });
+  };
   useDiagramGraphs.setState({ tabs: {} });
-  onTestFinished(() => useDiagramGraphs.setState({ tabs: {} }));
+  useDiagramViews.setState({ views: new Map() });
+  onTestFinished(() => {
+    useDiagramGraphs.setState({ tabs: {} });
+    useDiagramViews.setState({ views: new Map() });
+  });
   const id = await open();
   const s = useWorkspaces.getState();
   s.openQueryTab(id);
   const a = s.openDiagramTab(id, "public");
   const b = s.openDiagramTab(id, "audit");
-  for (const t of [a, b]) useDiagramGraphs.getState().put(t, read(`${id}\0x`));
+  for (const t of [a, b]) put(t, read(`${id}\0x`));
   // Shown, moved to the other pane, renamed: kept.
   s.activateTab(id, a);
   s.moveTabToOtherPane(id, a);
@@ -1538,7 +1685,7 @@ test("the graph a diagram tab read is dropped with the tab, on every way it clos
   expect(keptIds()).toEqual([]);
   // Closed with its workspace.
   const c = useWorkspaces.getState().openDiagramTab(id, "public");
-  useDiagramGraphs.getState().put(c, read(`${id}\0public`));
+  put(c, read(`${id}\0public`));
   await useWorkspaces.getState().closeWorkspace(id);
   expect(keptIds()).toEqual([]);
   // Closed by a reconnect that fell back on another database.
@@ -1548,10 +1695,70 @@ test("the graph a diagram tab read is dropped with the tab, on every way it clos
     activeTabId: "d1",
     mru: ["d1"],
   });
-  useDiagramGraphs.getState().put("d1", read("restored:1\0audit"));
+  put("d1", read("restored:1\0audit"));
   vi.mocked(ipc.workspaceOpen).mockResolvedValue(info({ database: "app" }));
   vi.mocked(ipc.workspaceSwitchDatabase).mockRejectedValue({ kind: "notFound", message: "no db" });
   await useWorkspaces.getState().openWorkspace("c1");
   expect(ws().tabs).toEqual([]);
   expect(keptIds()).toEqual([]);
+});
+
+// ---- ClickHouse (plan 2026-12-08 ClickHouse, Task 10) ----
+
+test("clickhouse_capabilities_mirror_rust", () => {
+  // `driver::capabilities(ClickHouse)`: an allowlist of `sqlEditor`, `ddl` and `throughput`.
+  const expected: Capabilities = {
+    keyValue: false,
+    sqlEditor: true,
+    gridEditing: false,
+    routines: false,
+    ddl: true,
+    foreignKeys: false,
+    documents: false,
+    databaseSwitch: false,
+    throughput: true,
+    structureEditing: false,
+    boards: false,
+    diagrams: false,
+    users: false,
+    processes: false,
+  };
+  expect(sqlCapabilities("clickHouse")).toEqual(expected);
+  expect(STRUCTURE_EDITING.clickHouse).toBe(false);
+  expect(Object.keys(sqlCapabilities("clickHouse")).sort()).toEqual(Object.keys(sqlCapabilities("postgres")).sort());
+});
+
+test("default_schema_clickhouse", () => {
+  expect(defaultSchema("clickHouse", ["default", "shop", "system"], "shop")).toBe("shop");
+  expect(defaultSchema("clickHouse", ["default", "system"], "shop")).toBe("default");
+  expect(defaultSchema("clickHouse", ["system", "zz"], null)).toBe("system");
+  expect(defaultSchema("clickHouse", [], null)).toBeNull();
+});
+
+test("a ClickHouse workspace offers nothing without the clickhouse flag (restored or not)", async () => {
+  useConnections.setState({ items: [cfg({ kind: "clickHouse", port: 8123 })] });
+  vi.mocked(ipc.workspaceOpen).mockResolvedValue(
+    info({ dialect: "clickHouse", capabilities: sqlCapabilities("clickHouse") }),
+  );
+  await useWorkspaces.getState().openWorkspace("c1");
+  const w = useWorkspaces.getState().workspaces[0];
+  const none = Object.values(capabilitiesOf(w)).every((v) => v === false);
+  // Flag off (the store default): every capability off, no query tab opened.
+  useFlags.setState({ clickhouse: false });
+  expect(none).toBe(true);
+  expect(capabilitiesOf(w).sqlEditor).toBe(false);
+  expect(capabilitiesOf({ dialect: "clickHouse", kind: "clickHouse", capabilities: undefined }).sqlEditor).toBe(false);
+  // Identified by its dialect alone (no kind): covered too.
+  expect(capabilitiesOf({ dialect: "clickHouse", capabilities: sqlCapabilities("clickHouse") }).sqlEditor).toBe(false);
+  useWorkspaces.getState().openQueryTab(w.id);
+  expect(useWorkspaces.getState().workspaces[0].tabs).toHaveLength(0);
+  // Flag on: the reported capabilities, and a restored workspace falls back to the allowlist.
+  useFlags.setState({ clickhouse: true });
+  onTestFinished(() => useFlags.setState({ clickhouse: false }));
+  expect(capabilitiesOf(w)).toEqual(sqlCapabilities("clickHouse"));
+  expect(capabilitiesOf({ dialect: "clickHouse", kind: "clickHouse", capabilities: undefined })).toEqual(
+    sqlCapabilities("clickHouse"),
+  );
+  useWorkspaces.getState().openQueryTab(w.id);
+  expect(useWorkspaces.getState().workspaces[0].tabs).toHaveLength(1);
 });

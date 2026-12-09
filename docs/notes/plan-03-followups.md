@@ -82,6 +82,12 @@ out; lines it resolved in part keep only what is still open.
   ROLLBACK, dead SSH tunnel) is rebuilt by the next call, once per loss; reads (pages,
   counts, metadata, cell values, schema and object lists, DDL) retry once on the new
   connection. Writes never retry.
+- MySQL and MariaDB describe the same table the same way (#52): integer types in MySQL
+  8.0.19+'s form (`int(11)` → `int`, `year(4)` → `year`; `tinyint(1)` and ZEROFILL widths
+  kept, in the structure view and the sidebar), and a foreign key's `RESTRICT` reads
+  `NO ACTION` (one immediate check in InnoDB, synonyms in MariaDB, whose default reads
+  `RESTRICT`), except on an NDB table, where `NO ACTION` is deferred. A PostgreSQL table
+  asked for without a schema is the one the session's search path finds, not `public`'s.
 - MySQL `TIMESTAMP` keys in the hour repeated when daylight saving time ends: the session
   shows two instants as the same local time, so the key the grid loaded can match the other
   row of that hour (the exactly-one-row guard sees one row either way) or none. Use a
@@ -89,13 +95,10 @@ out; lines it resolved in part keep only what is still open.
 
 ## Deferred (Task 1)
 
-- Tests missing for PostgreSQL partial / expression unique indexes, PG `type_name` of
-  arrays / enums / `varchar` / `timestamptz`, MySQL `STORED` generated columns.
-- PG `relation()` defaults to `public` instead of `current_schema()`; PG index sort
-  duplicated; PostgreSQL 18 virtual generated columns; materialized view DDL omits its
-  indexes; MariaDB `SEQUENCE` classed as a table.
-- MySQL `IndexInfo.definition` is `None`; MySQL and MariaDB report foreign key actions and
-  integer types differently (`NO ACTION` / `RESTRICT`, `int` / `int(11)`).
+- (#52 resolved the metadata lines: partial / expression unique indexes, PG type names,
+  MySQL generated columns, search path resolution, index order, PostgreSQL 18 virtual
+  columns, materialized view indexes, MariaDB sequences, MySQL index definitions, MySQL /
+  MariaDB actions and integer types.)
 - `manager.rs` (~2,700 lines) and `mysql.rs` are large: split tests and `*_meta`
   submodules out.
 
@@ -178,11 +181,10 @@ out; lines it resolved in part keep only what is still open.
 
 ## Deferred (Task 8)
 
-- The Data / Structure choice of a table tab is not kept when switching tabs (only the
-  active tab is mounted; same as the row details panel). Keep it per tab in a store if
-  users miss it.
-- Focus is not restored to the grid after Alt+1; the `contentEditable` guard of the
-  shortcuts is untested in jsdom.
+- (Resolved: the Data / Structure / Index view is kept per tab in the chrome store, #99,
+  across tab switches and pane moves; Alt+1 gives the focus back to the grid of the focused
+  pane, #405; both pinned in `WorkspaceView.split.test.tsx` by #52. The `contentEditable`
+  guard is tested in `shortcuts.test.ts`.)
 - Known behaviour: a high `exact_count_threshold` setting makes filtered counts scan up to
   that many rows on the browse connection. Since #45 a filtered count still running after
   0.5 s shows a Stop button in the footer (`table_count_cancel`), and a tab stops its count

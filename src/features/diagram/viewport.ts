@@ -58,6 +58,53 @@ export function zoomAt(view: Viewport, screen: Point, factor: number): Viewport 
   return { x: world.x - at.x / zoom, y: world.y - at.y / zoom, zoom };
 }
 
+/** Sets the zoom (kept inside its bounds) around a screen point, like `zoomAt`. */
+export function zoomTo(view: Viewport, screen: Point, zoom: number): Viewport {
+  const v = saneViewport(view);
+  return zoomAt(v, screen, clampZoom(Number.isFinite(zoom) ? zoom : v.zoom) / v.zoom);
+}
+
+/**
+ * The view moved by `delta` screen pixels: `panBy(v, { x: 10, y: 0 })` shows what was 10 px to
+ * the right (a scroll); a drag that follows the pointer pans by the opposite of its movement.
+ */
+export function panBy(view: Viewport, delta: Point): Viewport {
+  const v = saneViewport(view);
+  const d = sanePoint(delta);
+  if (d.x === 0 && d.y === 0) return v;
+  return saneViewport({ x: v.x + d.x / v.zoom, y: v.y + d.y / v.zoom, zoom: v.zoom });
+}
+
+/** CSS pixels of one wheel "line" (`deltaMode` 1, Firefox and some mice). */
+const WHEEL_LINE = 16;
+/** How fast a wheel or pinch zooms: the factor is `exp(-pixels × WHEEL_ZOOM)`. */
+const WHEEL_ZOOM = 0.002;
+/** One wheel event zooms by this factor at most (or its inverse): a fast flick stays usable. */
+const WHEEL_MAX_FACTOR = 2;
+
+/**
+ * A wheel delta in CSS pixels, whatever its `deltaMode` (0: pixels, 1: lines, 2: pages of
+ * `page` pixels). Not a number: 0.
+ */
+export function wheelPixels(delta: number, mode: number, page: number): number {
+  const d = finite(delta, 0);
+  if (mode === 1) return d * WHEEL_LINE;
+  if (mode === 2) return d * length(page);
+  return d;
+}
+
+/**
+ * The zoom factor of a vertical wheel delta of `pixels` (Ctrl / ⌘ + wheel, or a pinch, which
+ * the browser reports as a wheel with `ctrlKey`): up zooms in, down zooms out, within
+ * `[1 / WHEEL_MAX_FACTOR, WHEEL_MAX_FACTOR]` per event; 1 for a value that is not a number.
+ */
+export function wheelZoomFactor(pixels: number): number {
+  // The exponent is bounded first (exp of a huge delta is Infinity), the factor then exactly.
+  const limit = Math.log(WHEEL_MAX_FACTOR);
+  const f = Math.exp(Math.min(limit, Math.max(-limit, -finite(pixels, 0) * WHEEL_ZOOM)));
+  return Math.min(WHEEL_MAX_FACTOR, Math.max(1 / WHEEL_MAX_FACTOR, f));
+}
+
 /** The viewport whose centre shows the centre of `r` at `zoom` (all three already sane). */
 function centred(r: Rect, view: Size, zoom: number): Viewport {
   return { x: r.x + r.w / 2 - view.w / zoom / 2, y: r.y + r.h / 2 - view.h / zoom / 2, zoom };

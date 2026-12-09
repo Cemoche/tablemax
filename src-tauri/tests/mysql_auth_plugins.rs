@@ -39,7 +39,7 @@ fn params(server: &FakeServer) -> ConnectParams {
         database: None,
         sqlite_path: None,
         ssl: no_tls(),
-        dial: None,
+        tunnel: None,
         mongo: None,
         traffic: None,
     }

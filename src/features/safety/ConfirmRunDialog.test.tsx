@@ -171,3 +171,137 @@ test("the title's dot takes the environment tag's colour from the --tag-* tokens
   expect(dot).toHaveClass("bg-tag-prod-text");
   expect(dot?.className).not.toMatch(/env-/);
 });
+
+test("a key held down answers nothing: the repeats of Enter or Space neither run nor cancel", async () => {
+  const { fireEvent } = await import("@testing-library/react");
+  const { onRun, onCancel } = setup();
+  const cancel = screen.getByRole("button", { name: strings.safety.confirmCancel });
+  const run = screen.getByRole("button", { name: strings.safety.confirmRun });
+  for (const button of [cancel, run]) {
+    for (const key of ["Enter", " "]) {
+      // Prevented: the button is not activated by this key down.
+      expect(fireEvent.keyDown(button, { key, repeat: true })).toBe(false);
+    }
+  }
+  expect(onRun).not.toHaveBeenCalled();
+  expect(onCancel).not.toHaveBeenCalled();
+  // A new press is an answer; other held keys are not the dialog's business.
+  expect(fireEvent.keyDown(run, { key: "Enter" })).toBe(true);
+  expect(fireEvent.keyDown(cancel, { key: "ArrowDown", repeat: true })).toBe(true);
+  run.focus();
+  await userEvent.keyboard("{Enter}");
+  expect(onRun).toHaveBeenCalledTimes(1);
+});
+
+test("notes about the statements are listed under them; none, no list", () => {
+  setup();
+  expect(screen.getAllByRole("list")).toHaveLength(1);
+  render(
+    <ConfirmRunDialog
+      connectionName="Shop DB"
+      envTag="prod"
+      statements={["ALTER TABLE t DROP COLUMN c"]}
+      flagged={[0]}
+      notes={{ label: "Notes from the database", items: ["This also drops index t_c_idx", "<b>not markup</b>"] }}
+      onRun={vi.fn()}
+      onCancel={vi.fn()}
+    />,
+  );
+  const notes = screen.getByRole("list", { name: "Notes from the database" });
+  expect(Array.from(notes.querySelectorAll("li")).map((li) => li.textContent)).toEqual([
+    "This also drops index t_c_idx",
+    "<b>not markup</b>",
+  ]);
+  expect(notes.querySelector("b")).toBeNull();
+});
+
+test("Escape answers the topmost question only, and not by its repeats", async () => {
+  const { fireEvent } = await import("@testing-library/react");
+  const { ConfirmDialog } = await import("../workspace/ConfirmDialog");
+  const { onCancel } = setup();
+  // A held Escape cancels nothing.
+  fireEvent.keyDown(document.body, { key: "Escape", repeat: true });
+  expect(onCancel).not.toHaveBeenCalled();
+  // Another question opens above (the window's close question): Escape is its own.
+  const above = vi.fn();
+  const top = render(
+    <ConfirmDialog title="Close?" message="m" confirmLabel="Close" cancelLabel="Keep" onConfirm={vi.fn()} onCancel={above} aboveDialogs />,
+  );
+  await userEvent.keyboard("{Escape}");
+  expect(above).toHaveBeenCalledTimes(1);
+  expect(onCancel).not.toHaveBeenCalled();
+  top.unmount();
+  await userEvent.keyboard("{Escape}");
+  expect(onCancel).toHaveBeenCalledTimes(1);
+});
+
+test("dangerous_lines_are_marked", () => {
+  render(
+    <ConfirmRunDialog
+      connectionName="Cache"
+      envTag="local"
+      statements={["GET a", "SET a 1", "FLUSHDB"]}
+      flagged={[1, 2]}
+      dangerous={[2]}
+      labels={["Line 4", "Line 5", "Line 9"]}
+      note="Only some lines are listed."
+      onRun={() => {}}
+      onCancel={() => {}}
+    />,
+  );
+  const items = screen.getAllByRole("listitem");
+  // The dangerous line says so in words (not by colour alone), the others do not.
+  expect(items[2]).toHaveAttribute("data-dangerous", "true");
+  expect(items[2]).toHaveTextContent(strings.console.confirm.dangerous);
+  expect(items[2]).toHaveTextContent(strings.safety.needsConfirmation);
+  expect(items[2].className).toContain("border-danger");
+  for (const other of [items[0], items[1]]) {
+    expect(other).not.toHaveAttribute("data-dangerous");
+    expect(other).not.toHaveTextContent(strings.console.confirm.dangerous);
+  }
+  expect(items[1]).toHaveAttribute("data-flagged", "true");
+  // The console's labels (editor lines) replace "Statement n"; the note is shown.
+  expect(items.map((i) => i.querySelector("span")?.textContent)).toEqual(["Line 4", "Line 5", "Line 9"]);
+  expect(screen.getByRole("dialog")).toHaveTextContent("Only some lines are listed.");
+});
+
+test("without the console's props the dialog is as before", () => {
+  setup();
+  const items = screen.getAllByRole("listitem");
+  expect(items.map((i) => i.querySelector("span")?.textContent)).toEqual([1, 2, 3].map((n) => strings.safety.statementLabel(n)));
+  for (const item of items) expect(item).not.toHaveAttribute("data-dangerous");
+});
+
+test("a statement with hidden or reordering characters shows them as marked escapes, never raw", () => {
+  const rlo = String.fromCharCode(0x202e);
+  const zwsp = String.fromCharCode(0x200b);
+  const { container } = render(
+    <ConfirmRunDialog
+      connectionName="Shop DB"
+      envTag="prod"
+      statements={[`DROP TABLE "${rlo}sresu"`, `select 1 -- pa${zwsp}id`, "select 2"]}
+      flagged={[0]}
+      onRun={vi.fn()}
+      onCancel={vi.fn()}
+    />,
+  );
+  const dialog = screen.getByRole("dialog");
+  // Neither character is in the dialog: the decisive question shows nothing reordered or unseen.
+  expect(dialog.textContent).not.toContain(rlo);
+  expect(dialog.textContent).not.toContain(zwsp);
+  const items = Array.from(container.querySelectorAll("li pre")).map((pre) => pre.textContent);
+  expect(items).toEqual(['DROP TABLE "\\xe2\\x80\\xaesresu"', "select 1 -- pa\\xe2\\x80\\x8bid", "select 2"]);
+  const marks = container.querySelectorAll("[data-hidden-char]");
+  expect(marks).toHaveLength(2);
+  expect(marks[0]).toHaveAccessibleName(strings.safety.hiddenChar("U+202E"));
+  expect(marks[1]).toHaveAccessibleName(strings.safety.hiddenChar("U+200B"));
+  // And says so, once.
+  expect(screen.getByText(strings.safety.hiddenCharsShown)).toBeInTheDocument();
+});
+
+test("plain statements are shown as they are, without the sentence about hidden characters", () => {
+  setup();
+  expect(screen.queryByText(strings.safety.hiddenCharsShown)).toBeNull();
+  expect(document.querySelector("[data-hidden-char]")).toBeNull();
+  expect(screen.getByText("delete from t").childNodes).toHaveLength(1);
+});
