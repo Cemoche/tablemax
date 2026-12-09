@@ -3,7 +3,7 @@ import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { strings } from "../../lib/strings";
 import { tip } from "../../lib/tooltip";
 import { type PaneIndex, type Workspace, paneTabs, useWorkspaces } from "../../stores/workspaces";
-import { restoreFocusOnClose } from "../sidebar/ContextMenu";
+import { pressTarget, restoreFocusOnClose } from "../sidebar/ContextMenu";
 import { tabKindLabel, tabSchema, tabTitle } from "./tabInfo";
 
 /**
@@ -47,7 +47,7 @@ export function TabList({ workspace, pane = 0 }: { workspace: Workspace; pane?: 
     const onDown = (e: MouseEvent) => {
       if (root.current?.contains(e.target as Node)) return;
       closeRef.current(false);
-      restoreFocusOnClose("outside", () => button.current?.focus());
+      restoreFocusOnClose("outside", () => button.current?.focus(), pressTarget(e));
     };
     document.addEventListener("mousedown", onDown);
     return () => document.removeEventListener("mousedown", onDown);
