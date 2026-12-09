@@ -14,6 +14,9 @@ pub enum ErrorKind {
     Invalid,
     HostKeyUnknown,
     HostKeyChanged,
+    /// The connection, or the workspace, SQL session or transfer a command names, is open
+    /// in another window. The message is a fixed text: it tells nothing about that window.
+    OpenInOtherWindow,
     /// Safe mode: the batch needs a confirmation and nothing of it was run; the message
     /// lists the indices of the statements to confirm, comma-separated (`"0,2"`).
     ConfirmationRequired,
@@ -134,6 +137,34 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&hk).unwrap(),
             r#"{"kind":"hostKeyUnknown","message":"SHA256:x","host":"db.example:2222"}"#
+        );
+    }
+
+    #[test]
+    fn open_in_other_window_kind_serde() {
+        assert_eq!(
+            serde_json::to_value(ErrorKind::OpenInOtherWindow).unwrap(),
+            serde_json::json!("openInOtherWindow")
+        );
+        // Both refusals of the kind are fixed texts with nothing after them: no window
+        // label, no connection name, no id (not even the one the caller sent).
+        for message in [
+            crate::manager::OPEN_IN_OTHER_WINDOW,
+            crate::manager::NOT_THIS_WINDOW,
+        ] {
+            let refusal = AppError::new(ErrorKind::OpenInOtherWindow, message);
+            assert_eq!(
+                serde_json::to_value(&refusal).unwrap(),
+                serde_json::json!({"kind": "openInOtherWindow", "message": message})
+            );
+        }
+        assert_eq!(
+            crate::manager::OPEN_IN_OTHER_WINDOW,
+            "This connection is open in another window."
+        );
+        assert_eq!(
+            crate::manager::NOT_THIS_WINDOW,
+            "This workspace is open in another window."
         );
     }
 }

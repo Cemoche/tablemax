@@ -504,6 +504,7 @@ fn table_info_of(c: &Connection, schema: &str, name: &str) -> AppResult<TableInf
         foreign_keys,
         row_key,
         has_rowid,
+        order_key: Vec::new(),
     })
 }
 
