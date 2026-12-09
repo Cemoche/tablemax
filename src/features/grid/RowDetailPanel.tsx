@@ -8,7 +8,7 @@ import type { CellValue, EditValue, ObjectRef, ResultSet, TableInfo } from "../.
 import { ROW_DETAILS_MAX, ROW_DETAILS_MIN, useChrome } from "../../stores/chrome";
 import { ResizeEdge } from "../chrome/ResizeEdge";
 import { type EditCell, type GridModel, type MenuAction, menuActions } from "./editModel";
-import { cellText, readOnlyReason } from "./editing";
+import { cellText } from "./editing";
 import type { FkLink } from "./fkLinks";
 import { prettyJson } from "./prettyJson";
 
@@ -226,7 +226,7 @@ function RowFields(
   const [page, setPage] = useState({ data: p.data, n: 0 });
   if (page.data !== p.data) setPage({ data: p.data, n: page.n + 1 });
   const r = p.model.rows[p.row];
-  const tableEditable = p.info !== null && readOnlyReason(p.info) === null;
+  const tableEditable = p.model.editable;
   const keyIssue = r.kind === "row" ? r.keyIssue : null;
   const q = p.query.trim().toLowerCase();
   const cols = p.model.columns

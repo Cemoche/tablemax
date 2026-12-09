@@ -636,13 +636,42 @@ impl JsonArrayWriter {
 // ---------------------------------------------------------------------------------------
 
 /// What a MySQL / MariaDB file starts with, so that it reads the same wherever it is
-/// replayed. The literals of such a file always double `\` ([`sql_literal`]), which is
-/// exact when `\` escapes: the second statement takes `NO_BACKSLASH_ESCAPES` out of the
-/// replaying session's sql_mode, whatever its place in the list (no other mode changes).
-/// The first one says the file is UTF-8. Both are plain statements MySQL 8 and MariaDB
-/// 10 / 11 accept, and hold no backslash themselves.
-pub const MYSQL_HEADER: &str = "SET NAMES utf8mb4;\n\
+/// replayed, as mysqldump's does. The first statement keeps what the others change in user
+/// variables, which [`MYSQL_FOOTER`] puts back: the session's sql_mode, time zone and
+/// client character sets. Then the file says it is UTF-8 (`SET NAMES utf8mb4`), that its
+/// `TIMESTAMP` values are UTC (`time_zone = '+00:00'`: the export writes them so, see
+/// `transfer::export`), and takes `NO_BACKSLASH_ESCAPES` out of the sql_mode, whatever its
+/// place in the list (no other mode changes): the literals of such a file always double
+/// `\` ([`sql_literal`]), which is exact when `\` escapes. All are plain statements MySQL 8
+/// and MariaDB 10 / 11 accept, in ASCII (any client character set reads them), with no
+/// backslash and no double quote (`ANSI_QUOTES` reads them the same).
+pub const MYSQL_HEADER: &str = "SET @__tablemax_sql_mode = @@SESSION.sql_mode, \
+@__tablemax_time_zone = @@SESSION.time_zone, \
+@__tablemax_character_set_client = @@SESSION.character_set_client, \
+@__tablemax_character_set_results = @@SESSION.character_set_results, \
+@__tablemax_collation_connection = @@SESSION.collation_connection;\n\
+SET NAMES utf8mb4;\n\
+SET SESSION time_zone = '+00:00';\n\
 SET SESSION sql_mode = TRIM(BOTH ',' FROM REPLACE(CONCAT(',', @@SESSION.sql_mode, ','), ',NO_BACKSLASH_ESCAPES,', ','));\n\n";
+
+/// What a complete MySQL / MariaDB file ends with ([`InsertWriter::footer`]): the session's
+/// sql_mode, time zone and client character sets as [`MYSQL_HEADER`] found them, then the
+/// variables cleared (mysqldump's `@OLD_…` pattern). A replay that stops before it (an
+/// error, a cancel) leaves the session as the header made it (UTF-8, UTC, without
+/// `NO_BACKSLASH_ESCAPES`), as a partial mysqldump file does; every literal of the file is
+/// exact in that state. The footer alone (no header ran: the variables are NULL) leaves the
+/// session as it is. Every statement of the file stays inside its literals in either
+/// backslash mode, so whether or where the footer runs changes no statement of the file. A
+/// `character_set_results` of NULL (no conversion) comes back as the header's `utf8mb4`.
+pub const MYSQL_FOOTER: &str = "\n\
+SET SESSION sql_mode = COALESCE(@__tablemax_sql_mode, @@SESSION.sql_mode);\n\
+SET SESSION time_zone = COALESCE(@__tablemax_time_zone, @@SESSION.time_zone);\n\
+SET SESSION character_set_client = COALESCE(@__tablemax_character_set_client, @@SESSION.character_set_client);\n\
+SET SESSION character_set_results = COALESCE(@__tablemax_character_set_results, @@SESSION.character_set_results);\n\
+SET SESSION collation_connection = COALESCE(@__tablemax_collation_connection, @@SESSION.collation_connection);\n\
+SET @__tablemax_sql_mode = NULL, @__tablemax_time_zone = NULL, \
+@__tablemax_character_set_client = NULL, @__tablemax_character_set_results = NULL, \
+@__tablemax_collation_connection = NULL;\n";
 
 /// `^-?[0-9]+$`: an integer written as plain digits.
 fn is_integer_digits(s: &str) -> bool {
@@ -837,6 +866,18 @@ impl InsertWriter {
         })
     }
 
+    /// PostgreSQL: every `INSERT` says `OVERRIDING SYSTEM VALUE`, so the values of a
+    /// `GENERATED ALWAYS AS IDENTITY` column are kept (without it the server refuses them).
+    /// Nothing changes on the other engines.
+    pub fn overriding_system_value(mut self) -> Self {
+        const CLAUSE: &str = " OVERRIDING SYSTEM VALUE";
+        if self.d == Dialect::Postgres && !self.head.contains(CLAUSE) {
+            let at = self.head.len() - " VALUES".len();
+            self.head.insert_str(at, CLAUSE);
+        }
+        self
+    }
+
     /// What comes before the rows: [`MYSQL_HEADER`] on MySQL / MariaDB (unless a row was
     /// written first), `DROP TABLE IF EXISTS <table>;` when `drop_table`, then `ddl` (the
     /// table's `CREATE` statements) ended by `;`, then an empty line. Empty when nothing
@@ -922,6 +963,17 @@ impl InsertWriter {
         if self.open_rows > 0 {
             out.push_str(";\n");
             self.open_rows = 0;
+        }
+    }
+
+    /// What a complete file ends with, after [`Self::write_end`] (or [`Self::finish`]):
+    /// [`MYSQL_FOOTER`] when the file started with [`MYSQL_HEADER`], else nothing. Never
+    /// written after an `Err` (the export is abandoned then, see the type's doc).
+    pub fn footer(&self) -> &'static str {
+        if self.d == Dialect::MySql && !self.header_pending {
+            MYSQL_FOOTER
+        } else {
+            ""
         }
     }
 }
@@ -1700,21 +1752,69 @@ mod tests {
             out.starts_with(&format!("kept{MYSQL_HEADER}{head}\n(")),
             "{out}"
         );
-        assert_eq!(out.matches("SET ").count(), 2, "the header once: {out}");
+        assert_eq!(out.matches("SET ").count(), 4, "the header once: {out}");
+        // The footer follows a file that has the header, once complete.
+        writer.write_end(&mut out);
+        assert_eq!(writer.footer(), MYSQL_FOOTER);
+        let mut nothing = new(1);
+        assert_eq!(nothing.footer(), "", "no header written, no footer");
+        nothing.write_end(&mut out);
+        assert_eq!(nothing.footer(), "");
 
-        // Two plain statements and an empty line; no backslash, so the header itself
-        // reads the same in both modes.
+        // Plain statements and an empty line; no backslash, so the header and the footer
+        // read the same in both modes.
         assert_eq!(
             MYSQL_HEADER,
-            "SET NAMES utf8mb4;\nSET SESSION sql_mode = TRIM(BOTH ',' FROM REPLACE(CONCAT(',', @@SESSION.sql_mode, ','), ',NO_BACKSLASH_ESCAPES,', ','));\n\n"
+            "SET @__tablemax_sql_mode = @@SESSION.sql_mode, @__tablemax_time_zone = @@SESSION.time_zone, @__tablemax_character_set_client = @@SESSION.character_set_client, @__tablemax_character_set_results = @@SESSION.character_set_results, @__tablemax_collation_connection = @@SESSION.collation_connection;\nSET NAMES utf8mb4;\nSET SESSION time_zone = '+00:00';\nSET SESSION sql_mode = TRIM(BOTH ',' FROM REPLACE(CONCAT(',', @@SESSION.sql_mode, ','), ',NO_BACKSLASH_ESCAPES,', ','));\n\n"
         );
+        // Every variable the header keeps, the footer gives back and clears.
+        for var in [
+            "sql_mode",
+            "time_zone",
+            "character_set_client",
+            "character_set_results",
+            "collation_connection",
+        ] {
+            assert!(MYSQL_HEADER.contains(&format!("@__tablemax_{var} = @@SESSION.{var}")), "{var}");
+            assert!(
+                MYSQL_FOOTER.contains(&format!(
+                    "SET SESSION {var} = COALESCE(@__tablemax_{var}, @@SESSION.{var});"
+                )),
+                "{var}"
+            );
+            assert!(MYSQL_FOOTER.contains(&format!("@__tablemax_{var} = NULL")), "{var}");
+        }
+        for text in [MYSQL_HEADER, MYSQL_FOOTER] {
+            assert!(text.is_ascii() && !text.contains('"'), "{text}");
+        }
         assert!(!MYSQL_HEADER.contains('\\'));
+        assert!(!MYSQL_FOOTER.contains('\\'));
+        // OVERRIDING SYSTEM VALUE: PostgreSQL only, once, in every statement.
+        let mut pg = InsertWriter::new(Dialect::Postgres, &table(), &columns, 2)
+            .unwrap()
+            .overriding_system_value()
+            .overriding_system_value();
+        let mut out = String::new();
+        for _ in 0..3 {
+            pg.write_row(&mut out, &[text("x")]).unwrap();
+        }
+        pg.write_end(&mut out);
+        assert_eq!(
+            out,
+            "INSERT INTO \"s\".\"t\" (\"s\") OVERRIDING SYSTEM VALUE VALUES\n('x'),\n('x');\n\
+             INSERT INTO \"s\".\"t\" (\"s\") OVERRIDING SYSTEM VALUE VALUES\n('x');\n"
+        );
+        let mut lite = InsertWriter::new(Dialect::Sqlite, &table(), &columns, 1)
+            .unwrap()
+            .overriding_system_value();
+        assert!(!lite.row(&[text("x")]).unwrap().unwrap().contains("OVERRIDING"));
         // The other dialects have none.
         for d in [Dialect::Postgres, Dialect::Sqlite, Dialect::SqlServer] {
             let mut writer = InsertWriter::new(d, &table(), &columns, 1).unwrap();
             assert_eq!(writer.prelude(false, None), "", "{d:?}");
             let first = writer.row(&[text("x")]).unwrap().unwrap();
             assert!(first.starts_with("INSERT INTO "), "{d:?}: {first}");
+            assert_eq!(writer.footer(), "", "{d:?}");
         }
     }
 

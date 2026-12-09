@@ -2,18 +2,25 @@ import { EditorState } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 import { sql } from "@codemirror/lang-sql";
 import CodeMirror from "@uiw/react-codemirror";
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import { type KeyboardEvent, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { toAppError } from "../../lib/errors";
 import * as ipc from "../../lib/ipc";
 import { strings } from "../../lib/strings";
+import { tip } from "../../lib/tooltip";
 import type { AppError, Dialect, ForeignKeyInfo, ObjectRef, TableInfo } from "../../lib/types";
 import { useResolvedDark } from "../../lib/theme";
+import { usePendingChanges, useTableRevision } from "../../stores/pendingChanges";
 import { useSettings } from "../../stores/settings";
-import { useWorkspaces } from "../../stores/workspaces";
+import { capabilitiesOf, useWorkspaces } from "../../stores/workspaces";
 import { DIALECTS, buildEditorTheme, editorFontStyle, highlight } from "../editor/SqlEditor";
+import { ColumnsEditor, type OpenRequest, useStructureLock } from "./ColumnsEditor";
+import { nameProblem, readOnlyReason } from "./columnChecks";
+import { renameTable } from "./draft";
+import { shownName } from "./shownText";
 import { Empty, badge, td, th } from "./tableStyles";
 
 const s = strings.structure;
+const c = strings.structureEdit.columns;
 
 // The indexes have their own view in the table tab (IndexView, #103), as in the reference.
 type Section = "columns" | "foreignKeys" | "ddl";
@@ -165,13 +172,112 @@ function DdlView({ ddl, dialect }: { ddl: string; dialect: Dialect }) {
   );
 }
 
+/** The field's look; its fill is `bg-search`, or the edited fill while a rename is pending. */
+const nameField =
+  "w-64 min-w-0 rounded-sm border border-border px-1.5 py-0.5 text-fg outline-none focus-visible:focus-ring-inset aria-[disabled=true]:opacity-60";
+
+/**
+ * The table's name, editable (spec §3): Enter or leaving the field records the rename in the
+ * tab's structure draft (nothing is renamed before the commit: the tabs and the sidebar
+ * follow the applied commit, Task 13), Escape puts the table's own name back. What is
+ * being typed is shown here only; the draft holds what was recorded.
+ */
+function TableNameField({
+  tabId,
+  object,
+  info,
+  dialect,
+  lockReason,
+}: {
+  tabId: string;
+  object: ObjectRef;
+  info: TableInfo;
+  dialect: Dialect;
+  lockReason: string | null;
+}) {
+  const rename = usePendingChanges((st) => st.structureDraft(tabId).rename);
+  const recorded = rename ?? info.object.name;
+  const [typed, setTyped] = useState<string | null>(null);
+  // Fresh metadata or a recorded change from elsewhere (the panel's Undo): the field follows.
+  const [seen, setSeen] = useState({ info, recorded });
+  if (seen.info !== info || seen.recorded !== recorded) {
+    setSeen({ info, recorded });
+    setTyped(null);
+  }
+  const value = typed ?? recorded;
+  const id = useId();
+  const problemId = `${id}-problem`;
+  // The table's own name is never flagged (it exists, whatever it holds).
+  const problem = value === info.object.name ? null : nameProblem(dialect, value);
+  const dirty = typed !== null && typed !== recorded;
+  useEffect(() => {
+    if (!dirty) return;
+    usePendingChanges.getState().setEditorOpen(tabId, true);
+    return () => usePendingChanges.getState().setEditorOpen(tabId, false);
+  }, [dirty, tabId]);
+  const record = (name: string) => {
+    setTyped(null);
+    if (lockReason !== null) return;
+    usePendingChanges.getState().editStructure(tabId, object, ["renameTable"], (d) => renameTable(d, info, name));
+  };
+  const onKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === "Enter" && !e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
+      e.preventDefault();
+      if (typed !== null && typed !== recorded) record(typed);
+      else setTyped(null);
+    } else if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      if (rename !== null) record(info.object.name);
+      else setTyped(null);
+    }
+  };
+  return (
+    <div className="flex flex-wrap items-center gap-2 border-b border-border px-2 py-1">
+      <label htmlFor={id} className="text-muted">
+        {c.tableName}
+      </label>
+      <input
+        id={id}
+        type="text"
+        value={value}
+        readOnly={lockReason !== null}
+        aria-disabled={lockReason !== null ? true : undefined}
+        aria-invalid={problem ? true : undefined}
+        aria-describedby={problem ? problemId : undefined}
+        {...tip(lockReason)}
+        spellCheck={false}
+        autoComplete="off"
+        onChange={(e) => {
+          if (lockReason === null) setTyped(e.target.value);
+        }}
+        onKeyDown={onKeyDown}
+        onBlur={() => {
+          if (typed !== null && typed !== recorded) record(typed);
+          else setTyped(null);
+        }}
+        className={`${nameField} ${rename !== null ? "bg-pending-edit" : "bg-search"}`}
+      />
+      {rename !== null && <span className="text-muted">{c.tableRenamed(shownName(info.object.name))}</span>}
+      {problem && (
+        <span id={problemId} className="text-danger-text">
+          {problem}
+        </span>
+      )}
+    </div>
+  );
+}
+
 /** Read-only structure of a table: columns, foreign keys and DDL (indexes: IndexView). */
 export function StructureTab({
   workspaceId,
+  tabId,
   object,
   dialect,
 }: {
   workspaceId: string;
+  /** The table tab showing it: its structure draft is edited here (absent: read-only). */
+  tabId?: string;
   object: ObjectRef;
   dialect: Dialect;
 }) {
@@ -179,20 +285,25 @@ export function StructureTab({
   const [info, setInfo] = useState<Loaded<TableInfo>>({ data: null, error: null });
   const [ddl, setDdl] = useState<Loaded<string>>({ data: null, error: null });
   const [pending, setPending] = useState(true);
+  /** The table's metadata is being read (the DDL may come later: it does not hold edits up). */
+  const [infoPending, setInfoPending] = useState(true);
   const run = useRef(0);
   const uid = useId();
-  const tabId = (k: Section) => `${uid}-tab-${k}`;
+  const sectionTabId = (k: Section) => `${uid}-tab-${k}`;
   const panelId = `${uid}-panel`;
 
   const load = useCallback(
     (refresh: boolean) => {
       const id = ++run.current;
       setPending(true);
+      setInfoPending(true);
       const live = () => id === run.current;
-      const infoP = ipc.tableInfo(workspaceId, object, refresh).then(
-        (data) => live() && setInfo({ data, error: null }),
-        (e) => live() && setInfo({ data: null, error: toAppError(e) }),
-      );
+      const infoP = ipc.tableInfo(workspaceId, object, refresh)
+        .then(
+          (data) => live() && setInfo({ data, error: null }),
+          (e) => live() && setInfo({ data: null, error: toAppError(e) }),
+        )
+        .then(() => live() && setInfoPending(false));
       const ddlP = ipc.tableDdl(workspaceId, object).then(
         (data) => live() && setDdl({ data, error: null }),
         (e) => live() && setDdl({ data: null, error: toAppError(e) }),
@@ -203,14 +314,51 @@ export function StructureTab({
     [workspaceId, object.schema, object.name],
   );
 
+  // The table's structure changed (a structure commit of any tab or pane, an unknown
+  // outcome): read again, never from a cache, keeping what is shown until it arrives (the
+  // focus stays where it is). Another table starts afresh.
+  const revision = useTableRevision(workspaceId, object);
+  const seenRevision = useRef(revision);
   useEffect(() => {
     setInfo({ data: null, error: null });
     setDdl({ data: null, error: null });
-    load(false);
+    seenRevision.current = revision;
+    load(revision > 0);
     return () => {
       run.current++;
     };
+    // The revision of the table shown when it starts; later ones below.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [load]);
+  useEffect(() => {
+    if (revision === seenRevision.current) return;
+    seenRevision.current = revision;
+    load(true);
+  }, [revision, load]);
+
+  // Structure editing: a table of a connection that can alter it (spec §3), shown in a tab.
+  const structureEditing = useWorkspaces((st) => {
+    const w = st.workspaces.find((x) => x.id === workspaceId);
+    return w ? capabilitiesOf(w).structureEditing : false;
+  });
+  const readOnly = info.data ? readOnlyReason(info.data, dialect) : null;
+  const editing = tabId !== undefined && structureEditing && info.data !== null && readOnly === null;
+  const lockReason = useStructureLock(tabId ?? "", !infoPending);
+  // A column added while this view is open (+ Column, Ctrl+I, the grid's New column): the
+  // Columns section shows it with its name open for editing.
+  const added = usePendingChanges((st) => (tabId === undefined ? undefined : st.tabs[tabId]?.structure?.addedColumns));
+  const knownAdded = useRef<Set<string> | null>(null);
+  const [openRequest, setOpenRequest] = useState<OpenRequest | null>(null);
+  useEffect(() => {
+    const ids = (added ?? []).map((a) => a.tempId);
+    const known = knownAdded.current;
+    knownAdded.current = new Set(ids);
+    if (known === null) return;
+    const fresh = ids.filter((x) => !known.has(x));
+    if (fresh.length === 0) return;
+    setSection("columns");
+    setOpenRequest((req) => ({ tempId: fresh[fresh.length - 1], seq: (req?.seq ?? 0) + 1 }));
+  }, [added]);
 
   const onTabKey = (e: React.KeyboardEvent, i: number) => {
     const d = e.key === "ArrowRight" ? 1 : e.key === "ArrowLeft" ? -1 : 0;
@@ -218,7 +366,7 @@ export function StructureTab({
     e.preventDefault();
     const next = SECTIONS[(i + d + SECTIONS.length) % SECTIONS.length];
     setSection(next);
-    document.getElementById(tabId(next))?.focus();
+    document.getElementById(sectionTabId(next))?.focus();
   };
 
   const infoLoading = !info.data && !info.error;
@@ -230,18 +378,46 @@ export function StructureTab({
     }
     if (info.error) return <p role="alert" className="p-3 text-danger-text">{s.loadFailed(info.error.message)}</p>;
     if (!info.data) return null;
-    if (section === "columns") return <ColumnsTable info={info.data} />;
+    if (section === "columns") {
+      if (editing && tabId !== undefined) {
+        return (
+          <ColumnsEditor
+            workspaceId={workspaceId}
+            tabId={tabId}
+            object={object}
+            info={info.data}
+            dialect={dialect}
+            editable={!infoPending}
+            openRequest={openRequest}
+          />
+        );
+      }
+      return (
+        <>
+          {/* The connection can alter tables, not this one: said, not left to guess. */}
+          {structureEditing && tabId !== undefined && readOnly !== null && (
+            <p role="note" className="border-b border-border px-3 py-1 text-sm text-muted">
+              {c.readOnly[readOnly]}
+            </p>
+          )}
+          <ColumnsTable info={info.data} />
+        </>
+      );
+    }
     return <ForeignKeysTable info={info.data} workspaceId={workspaceId} />;
   };
 
   return (
     <div className="flex h-full flex-col bg-bg text-fg">
+      {editing && tabId !== undefined && info.data && (
+        <TableNameField tabId={tabId} object={object} info={info.data} dialect={dialect} lockReason={lockReason} />
+      )}
       <div className="flex items-center justify-between border-b border-border px-2">
         <div role="tablist" aria-label={s.tabsLabel} className="flex">
           {SECTIONS.map((k, i) => (
             <button
               key={k}
-              id={tabId(k)}
+              id={sectionTabId(k)}
               type="button"
               role="tab"
               aria-selected={section === k}
@@ -270,7 +446,7 @@ export function StructureTab({
       <div
         id={panelId}
         role="tabpanel"
-        aria-labelledby={tabId(section)}
+        aria-labelledby={sectionTabId(section)}
         className="min-h-0 flex-1 overflow-auto"
       >
         {infoLoading && section !== "ddl" ? <Empty text={s.loading} /> : panel()}

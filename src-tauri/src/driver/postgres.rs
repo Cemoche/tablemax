@@ -272,7 +272,7 @@ fn map_db_error(e: &tokio_postgres::Error) -> Option<AppError> {
     } else {
         ErrorKind::Query
     };
-    Some(AppError::new(kind, db.message()))
+    Some(AppError::new(kind, db.message()).with_sqlstate(code.code()))
 }
 
 /// `e` followed by its sources: tokio-postgres' own message omits the cause (e.g. which
