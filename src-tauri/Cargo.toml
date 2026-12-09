@@ -44,6 +44,8 @@ sha2 = "0.11.1"
 pbkdf2 = { version = "0.13.0", default-features = false, features = ["hmac"] }
 # rustls with ring only (no aws-lc, no OpenSSL): re-check `cargo tree` when adding a feature.
 mongodb = { version = "3.9", default-features = false, features = ["compat-3-0-0", "rustls-tls", "dns-resolver"] }
+# Byte search for the CSV reader (`transfer/csv_in.rs`); already in the tree.
+memchr = "2"
 
 [target.'cfg(unix)'.dependencies]
 # O_NOFOLLOW / O_NONBLOCK for reading settings.json through one handle (#53); already in the tree.
@@ -54,6 +56,8 @@ tempfile = "3"
 url = "2"
 rand = "0.10"
 tokio = { version = "1", features = ["time", "test-util"] }
+# The parser of the `csv` crate: the CSV reader is compared with it in a test.
+csv-core = "0.1"
 
 # Small, fast release binary (https://tauri.app/concept/size/#cargo-configuration).
 [profile.release]
