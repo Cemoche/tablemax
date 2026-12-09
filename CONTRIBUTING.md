@@ -95,10 +95,20 @@ ne merge qu'une PR verte.
 
 Ce qui est vérifié, avec les mêmes règles à chaque étape (`scripts/check-no-secrets.sh`) :
 clés privées (PEM, OpenSSH, PGP, PuTTY), jetons GitHub, Anthropic, OpenAI, AWS, Google,
-Slack, Stripe, npm, JWT, URL avec un mot de passe qui n'est pas une valeur de test
-documentée, chemins de dossier personnel (`/home/<nom>`, `/Users/<nom>`, `C:\Users\<nom>`,
+Slack, Stripe, npm, JWT, URL ou `NOM=valeur` (`DB_PASSWORD=…`) avec un mot de passe qui n'est
+pas une valeur de test documentée, chemins de dossier personnel (`/home/<nom>`, `/Users/<nom>`, `C:\Users\<nom>`,
 sauf `/home/demo/` et autres noms génériques) et adresses e-mail (sauf `example.com`, `.test`,
-no-reply). Les fichiers binaires aussi ; seuls les deux fichiers de lock sont ignorés.
+no-reply). Dans le contenu des fichiers (binaires compris ; seuls les deux fichiers de lock
+sont ignorés), les noms de fichiers, les cibles de liens symboliques et les messages de
+commit ; l'adresse de l'auteur d'un commit doit être une adresse no-reply (bloquant dans le
+hook, simple avertissement en CI).
+
+Ce que la garde ne voit PAS : le texte des issues, PR et commentaires (seul le secret
+scanning de GitHub y cherche les jetons des fournisseurs) ; le contenu d'un fichier listé
+ou d'une ligne autorisée ; les fichiers UTF-16 ; une valeur encodée en base64 ou découpée ;
+un secret d'une forme qu'aucune règle ne connaît. Les exceptions sont bornées : fichiers
+listés seulement sous `src-tauri/tests/fixtures/` ou `tests/`, textes autorisés d'au moins
+20 caractères ; une PR qui modifie la garde demande l'accord explicite du propriétaire.
 
 - **Avant un commit ou un push** (agents Claude) : le hook `.claude/hooks/check-secrets.sh`
   vérifie ce qui va être commité (indexé, modifié, non suivi) ou poussé (chaque commit pas
@@ -228,10 +238,19 @@ pushes to `main`. CI reports (its checks are not required): the owner merges gre
 
 What is checked, with the same rules at every step (`scripts/check-no-secrets.sh`): private
 keys (PEM, OpenSSH, PGP, PuTTY), GitHub, Anthropic, OpenAI, AWS, Google, Slack, Stripe and npm
-tokens, JWTs, URLs with a password that is not a documented test value, home directory paths
+tokens, JWTs, URLs or `NAME=value` (`DB_PASSWORD=…`) with a password that is not a documented
+test value, home directory paths
 (`/home/<name>`, `/Users/<name>`, `C:\Users\<name>`, except `/home/demo/` and other generic
-names) and mail addresses (except `example.com`, `.test`, no-reply). Binary files too; only the
-two lock files are skipped.
+names) and mail addresses (except `example.com`, `.test`, no-reply). In file contents (binary
+files too; only the two lock files are skipped), file names, symbolic link targets and commit
+messages; a commit's author mail must be a no-reply address (blocking in the hook, a warning
+in CI).
+
+What the guard does NOT see: issue, PR and comment text (only GitHub's secret scanning looks
+there, for provider tokens); the content of a listed file or of an allowed line; UTF-16
+files; a base64-encoded or split value; a secret in a shape no rule knows. Exceptions are
+bounded: listed files only under `src-tauri/tests/fixtures/` or `tests/`, allowed texts of at
+least 20 characters; a PR that changes the guard needs the owner's explicit OK.
 
 - **Before a commit or push** (Claude agents): the `.claude/hooks/check-secrets.sh` hook checks
   what is about to be committed (staged, modified, untracked) or pushed (every commit not on

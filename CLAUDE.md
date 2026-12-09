@@ -97,6 +97,9 @@ works by hand.
   no required approval and no required status check), secret scanning with push protection,
   Dependabot alerts, private vulnerability reporting (`SECURITY.md`), and a maintainer's
   approval before any workflow run of an outside contributor. Never change these settings.
+  A PR that changes the secret guard (`scripts/check-no-secrets.{sh,allow,files}`,
+  `.gitleaks.toml`, `.claude/hooks/check-secrets.sh`, `.gitignore`; CI flags it with a
+  "Secret guard changed" warning) needs the owner's explicit OK before it is merged.
 - New issue from a description: **`/new-issue <text>`**, or just describe the bug, fix or
   feature and ask to file it (form sections, labels, size, duplicate check, preview, board).
 - Plans to issues: **`/plan-to-issues <plan-file> [--dry-run] [--assign-me]`** (one issue per
@@ -135,11 +138,16 @@ Small commits, local until you push the branch. Stage files by name (no `git add
 - Nothing personal in a commit, PR, issue or comment: no home directory path (write
   `/home/demo/`), no personal or work mail address (`example.com`, `.test`), no machine name.
 - The secret guard, three layers on the same rules (`scripts/check-no-secrets.sh`: private
-  keys, provider tokens, JWTs, URLs with a non-test password, home paths, mail addresses;
-  `.gitleaks.toml`: gitleaks' default rules): the `check-secrets.sh` hook before a commit or
-  push, the Hygiene job on the tree AND on every commit of the PR (a value added then removed
-  still fails: it stays in the public history), and GitHub's push protection for provider
-  tokens. Test material that is fake by construction: build it at run time, or list the file
+  keys, provider tokens, JWTs, URLs and `NAME=value` with a non-test password, home paths,
+  mail addresses, in file contents, file names, link targets and commit messages; commit
+  identities must be no-reply; `.gitleaks.toml`: gitleaks' default rules): the
+  `check-secrets.sh` hook before a commit or push, the Hygiene job on the tree AND on every
+  commit of the PR (a value added then removed still fails: it stays in the public history),
+  and GitHub's push protection for provider tokens. It does NOT see: issue, PR and comment
+  text; anything inside a listed file or on an allowed line; UTF-16 files; base64-encoded or
+  split values; a secret in a shape no rule knows. Exceptions are bounded (listed files only
+  under `src-tauri/tests/fixtures/` or `tests/`, allowed texts of 20+ characters).
+  Test material that is fake by construction: build it at run time, or list the file
   with its SHA-256 and the reason in `scripts/check-no-secrets.files` (a single fake line:
   `scripts/check-no-secrets.allow`; gitleaks: one rule + exact path + exact value in
   `.gitleaks.toml`). Every exception is reviewed in the PR.
