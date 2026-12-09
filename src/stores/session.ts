@@ -11,20 +11,23 @@
  * bad shape) is ignored, and is not overwritten before the user changes something.
  * Quitting with pending grid changes asks first (they would be lost).
  */
-import { create } from "zustand";
 import { isBoardId } from "../features/boards/useBoardDocument";
 import { LIMIT_MAX, LIMIT_MIN } from "../features/grid/usePagedTable";
 import { SETTINGS_BOUNDS } from "../features/settings/bounds";
+import { tableLabel } from "../features/workspace/tabInfo";
 import { toAppError } from "../lib/errors";
 import * as ipc from "../lib/ipc";
 import { flushPending } from "../lib/pendingFlush";
 import { strings } from "../lib/strings";
-import { onFlushRequested } from "../lib/windowClose";
+import { type FlushRequest, onFlushRequested } from "../lib/windowClose";
 import type { Dialect, DriverKind, Filter, FilterOp, ObjectRef, SortDir } from "../lib/types";
 import { useAutoLimit } from "./autoLimit";
 import { useConnections } from "./connections";
 import { type GridView, type TrailEntry, useGridViews } from "./gridViews";
 import { usePendingChanges } from "./pendingChanges";
+import { useQueryRuns } from "./queryRuns";
+import { useTransfers } from "./transfers";
+import { type WindowCloseRequest, useWindowClose } from "./windowClose";
 import {
   type PaneIndex,
   type SplitDirection,
@@ -708,49 +711,43 @@ export async function restoreSession(): Promise<void> {
 }
 
 /**
- * Pending grid changes of the open table tabs: how many, in how many tabs, and whether a
- * commit of some of them is still running or lost its connection (`unsure`: those changes
- * may be written or not, so quitting does not simply discard them).
+ * What closing this window would lose or interrupt (`WindowCloseRequest` without the flags the
+ * close flow adds): every tab of every workspace of this page (both panes of a split: the tabs
+ * are one list), whose pending row and structure changes are counted, a running or lost commit
+ * even when nothing else is pending (a commit is never cancelled silently), the SQL tabs whose
+ * query is still running, and the imports and exports in flight of those workspaces.
  */
-export interface PendingTotals {
-  count: number;
-  tabs: number;
-  unsure: boolean;
-}
-
-export function pendingChangeTotals(): PendingTotals {
+export function windowCloseTotals(): Omit<WindowCloseRequest, "quitting" | "saveFailed"> {
   const pending = usePendingChanges.getState();
+  const runs = useQueryRuns.getState().runs;
+  const workspaces = useWorkspaces.getState().workspaces;
   let count = 0;
   let tabs = 0;
   let unsure = false;
-  for (const w of useWorkspaces.getState().workspaces) {
+  let queries = 0;
+  const tables: string[] = [];
+  for (const w of workspaces) {
     for (const t of w.tabs) {
-      const n = t.kind === "table" ? pending.count(t.id) : 0;
-      if (n === 0) continue;
+      if (t.kind === "query") {
+        if (runs[t.id]?.running === true) queries += 1;
+        continue;
+      }
+      // Only table tabs hold changes; a tab of another kind (board, diagram, keys...) has no `object`.
+      if (t.kind !== "table") continue;
+      const n = pending.count(t.id);
+      const uncertain = pending.committing[t.id] === true || pending.tabs[t.id]?.outcomeUnknown === true;
+      if (n === 0 && !uncertain) continue;
       count += n;
-      tabs += 1;
-      if (pending.committing[t.id] === true || pending.tabs[t.id]?.outcomeUnknown) unsure = true;
+      if (n > 0) {
+        tabs += 1;
+        tables.push(tableLabel(t.object));
+      }
+      if (uncertain) unsure = true;
     }
   }
-  return { count, tabs, unsure };
-}
-
-/**
- * The question asked before the window closes with pending grid changes (they are not
- * part of the session: quitting loses them, or leaves a running commit to its fate).
- * `QuitConfirm` shows it.
- */
-export const useQuitRequest = create<{ request: PendingTotals | null }>(() => ({
-  request: null,
-}));
-let quitAnswer: ((quit: boolean) => void) | null = null;
-
-/** The user's answer to the quit question: true discards the pending changes and quits. */
-export function answerQuit(quit: boolean): void {
-  const answer = quitAnswer;
-  quitAnswer = null;
-  useQuitRequest.setState({ request: null });
-  answer?.(quit);
+  // Transfers live in this page's store: they are this window's.
+  const transfers = useTransfers.getState().transfers.filter((t) => t.status === "running").length;
+  return { count, tabs, unsure, tables, queries, transfers };
 }
 
 /**
@@ -758,8 +755,8 @@ export function answerQuit(quit: boolean): void {
  * views and trails, Auto LIMIT overrides, the saved connections), and at once when the
  * window is about to close: the backend holds the close back and sends an event
  * (`beforeunload` does not reliably run in the webview). With pending grid changes the
- * user is asked first (`useQuitRequest`; the backend holds the close meanwhile): Cancel
- * keeps the window, Discard goes on. Then the pending editor text is pushed into the
+ * user is asked first (`useWindowClose`, shown by `CloseConfirm`; the backend holds the close
+ * meanwhile): Cancel keeps the window, Discard goes on. Then the pending editor text is pushed into the
  * store, the session is written and awaited, and the close is confirmed, whatever the
  * outcome of the write. `beforeunload` stays as a harmless extra (browser mode), and also
  * retries a failed write. Nothing is saved before `restoreSession` finished, nor when the
@@ -770,6 +767,8 @@ export function startSessionAutosave(): () => void {
   let timer: ReturnType<typeof setTimeout> | null = null;
   /** The write in flight, so a close waits for it too. */
   let inflight: Promise<void> | null = null;
+  /** The last write failed (cleared by the next one that works). */
+  let writeFailed = false;
 
   const save = (): Promise<void> => {
     if (timer) clearTimeout(timer);
@@ -780,8 +779,12 @@ export function startSessionAutosave(): () => void {
     lastJson = json;
     const write = ipc
       .sessionSave(json)
+      .then(() => {
+        writeFailed = false;
+      })
       .catch(() => {
         // Too large or not writable: try again on the next change (or beforeunload).
+        writeFailed = true;
         if (lastJson === json) lastJson = null;
       })
       .finally(() => {
@@ -821,18 +824,37 @@ export function startSessionAutosave(): () => void {
   };
   window.addEventListener("beforeunload", onUnload);
 
-  /** The user chose "Discard and quit": a later close request does not ask again. */
-  let quitting = false;
+  /** The user chose "Discard": a later close request does not ask again. */
+  let discarded = false;
   /**
-   * Pending grid changes: holds the close and asks. `close` goes on as usual, `quit` goes
-   * on after the user agreed (the backend's fallback no longer runs), `unheld` saves what
-   * it can without confirming (no close is pending, or the backend is closing on its own),
-   * `stay` keeps the window. A close request while the question shows only holds the close
-   * again.
+   * Holds the close and asks when the window has something at stake (`windowCloseTotals`).
+   * The hold is the first asynchronous thing done, so the backend's fallback never closes
+   * under the question. `close` goes on as usual, `quit` goes on after the user agreed (the
+   * backend's fallback no longer runs), `unheld` saves what it can without confirming (no
+   * close is pending, or the backend is closing on its own), `stay` keeps the window. A close
+   * request while the question shows only holds the close again.
    */
-  const mayQuit = async (): Promise<"close" | "quit" | "unheld" | "stay"> => {
-    const totals = pendingChangeTotals();
-    if (quitting || totals.count === 0) return "close";
+  const mayClose = async (request: FlushRequest): Promise<"close" | "quit" | "unheld" | "stay"> => {
+    const store = useWindowClose.getState();
+    if (store.request) {
+      // A question is open: hold again, open nothing and confirm nothing. A quit that arrives
+      // meanwhile turns the question into the quit one.
+      if (request.quitting && !store.request.quitting) useWindowClose.setState({ request: { ...store.request, quitting: true } });
+      try {
+        await ipc.windowCloseHold();
+      } catch {
+        // Nothing to do: the answer decides.
+      }
+      return "stay";
+    }
+    let totals: ReturnType<typeof windowCloseTotals> | null = null;
+    try {
+      totals = windowCloseTotals();
+    } catch {
+      // What is pending cannot be read: ask anyway, saying so (never close without a word).
+    }
+    const atStake = totals === null || totals.count > 0 || totals.unsure || totals.queries > 0 || totals.transfers > 0;
+    if (discarded || !atStake) return "close";
     let held = false;
     try {
       held = await ipc.windowCloseHold();
@@ -840,13 +862,10 @@ export function startSessionAutosave(): () => void {
       // Not held: the backend closes after its fallback delay, save what can be saved.
     }
     if (!held) return "unheld";
-    if (useQuitRequest.getState().request) return "stay";
-    const quit = await new Promise<boolean>((resolve) => {
-      quitAnswer = resolve;
-      useQuitRequest.setState({ request: totals });
-    });
-    if (quit) {
-      quitting = true;
+    const asked = totals ?? { count: 0, tabs: 0, unsure: true, tables: [], queries: 0, transfers: 0, unchecked: true };
+    const discard = await useWindowClose.getState().ask({ ...asked, quitting: request.quitting, saveFailed: false });
+    if (discard) {
+      discarded = true;
       return "quit";
     }
     try {
@@ -858,28 +877,63 @@ export function startSessionAutosave(): () => void {
   };
 
   let stopped = false;
-  const onFlush = async () => {
-    const decision = await mayQuit();
+  const onFlush = async (request: FlushRequest) => {
+    let decision: Awaited<ReturnType<typeof mayClose>>;
+    try {
+      decision = await mayClose(request);
+    } catch {
+      // Never close by accident of an error: the close stays as the backend has it.
+      return;
+    }
     if (decision === "stay") return;
+    let failed = false;
     const flush = (async () => {
       flushPending();
       await save();
       if (inflight) await inflight;
+      failed = writeFailed;
     })().catch(() => {
       // Closing matters more than the save.
+      failed = true;
     });
     // The close is held: no fallback closes the window if the write hangs, so stop waiting.
     if (decision === "quit") await Promise.race([flush, new Promise((r) => setTimeout(r, QUIT_SAVE_TIMEOUT_MS))]);
     else await flush;
     if (decision === "unheld") return;
+    if (decision === "quit" && failed) {
+      // The user chose with a question open, so tell them the session did not get written and
+      // let them still choose: Cancel keeps the window (the next change saves it again).
+      let totals: ReturnType<typeof windowCloseTotals> | null = null;
+      try {
+        totals = windowCloseTotals();
+      } catch {
+        // Told as unchecked below.
+      }
+      const again = await useWindowClose.getState().ask({
+        ...(totals ?? { count: 0, tabs: 0, unsure: true, tables: [], queries: 0, transfers: 0, unchecked: true }),
+        quitting: request.quitting,
+        saveFailed: true,
+      });
+      if (!again) {
+        discarded = false;
+        try {
+          await ipc.windowCloseCancelled();
+        } catch {
+          // The window stays either way.
+        }
+        return;
+      }
+    }
     try {
       await ipc.windowCloseConfirmed();
     } catch {
-      // The backend closes on its own after its fallback delay.
+      // The backend closes on its own after its fallback delay; if the window is still here,
+      // its next close asks again.
+      discarded = false;
     }
   };
   let unlisten: (() => void) | null = null;
-  void onFlushRequested(() => void onFlush()).then((fn) => {
+  void onFlushRequested((request) => void onFlush(request)).then((fn) => {
     if (stopped) fn();
     else unlisten = fn;
   });
