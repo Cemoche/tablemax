@@ -467,6 +467,13 @@ export const usersList = (workspaceId: string) => invoke<AccountList>("users_lis
 export const userDetail = (workspaceId: string, account: AccountRef) =>
   invoke<AccountDetail>("user_detail", { workspaceId, account });
 
+/**
+ * Stops the workspace's `usersList` / `userDetail` in flight: they reject with `cancelled`.
+ * Only their own statement is interrupted, never a page, count or commit of the connection.
+ * Resolves when none runs; rejects with `notFound` once the workspace is closed.
+ */
+export const usersCancel = (workspaceId: string) => invoke<void>("users_cancel", { workspaceId });
+
 // ---- Key-value connections (Redis): keys, values, console ----
 // A key is an ObjectRef { schema: "db<n>", name: <escaped key> } (see types.ts). The
 // commands come with the Redis driver (plan redis-01, Tasks 4, 5 and 7).

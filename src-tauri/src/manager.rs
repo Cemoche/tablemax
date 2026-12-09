@@ -599,6 +599,8 @@ pub struct SessionManager {
     transfers: Arc<Transfers>,
     /// Document reads in flight, for [`Self::documents_cancel`].
     doc_reads: DocReads,
+    /// Users reads in flight, for [`Self::users_cancel`].
+    users_reads: UsersReads,
     /// Held (inside the blocking work, never across an `.await`) by a save or a delete of
     /// a connection, which writes the keyring then the row, and by each keyring read with
     /// its identity check ([`Self::bound_secret`]): a read never sees a connection half
@@ -1075,6 +1077,7 @@ impl SessionManager {
             catalogs: CatalogCache::new(CATALOG_TTL),
             transfers: Arc::new(Transfers::new()),
             doc_reads: DocReads::default(),
+            users_reads: UsersReads::default(),
             identity: Arc::default(),
         }
     }
@@ -3060,6 +3063,426 @@ impl SessionManager {
     }
 }
 
+// ---- Users and privileges (plan 2026-12-08-tablemax-user-management-01, Task 4): the reads
+// of `driver::accounts` on the browse connection, beside the catalog reads above.
+
+use crate::driver::accounts::{self, AccountDetail, AccountList, AccountRef};
+
+/// `users_list` / `user_detail` on an engine whose accounts are not read: every one but
+/// PostgreSQL, MySQL and MariaDB (SQLite has its own text, [`accounts::NO_USERS`]).
+pub const USERS_NOT_SUPPORTED: &str = "users and privileges are not available on this connection";
+/// `user_detail` for an account name or host with a NUL character, which no engine allows.
+pub const ACCOUNT_NUL: &str = "an account name or host cannot contain a NUL character";
+/// `user_detail` for an account name or host longer than [`MAX_ACCOUNT_CHARS`].
+pub const ACCOUNT_TOO_LONG: &str = "an account name or host is too long";
+/// The longest account name or host `user_detail` passes on, in characters: above every
+/// engine's own limit (PostgreSQL 63 bytes; MySQL 32 and 255; MariaDB 128 and 255).
+pub const MAX_ACCOUNT_CHARS: usize = 1024;
+/// `ConnectionLost`: the browse connection a users read ran on stopped being the
+/// workspace's while it ran (the workspace was closed, reconnected in place or switched to
+/// another database, or another call rebuilt its lost connection). The answer read on it
+/// is dropped, and the read is not run again on the connection that took its place.
+pub const USERS_CONNECTION_CHANGED: &str =
+    "the connection changed while the accounts were read: read them again";
+
+/// The engines whose accounts the backend reads (spec C1: decided by the workspace's
+/// engine, not by `Capabilities::users`, which stays off until the dialog ships). An
+/// allowlist: any other engine, and any engine added later, is refused until listed here.
+fn users_readable(kind: DriverKind) -> AppResult<()> {
+    match kind {
+        DriverKind::Postgres | DriverKind::MySql | DriverKind::MariaDb => Ok(()),
+        DriverKind::Sqlite => Err(AppError::new(ErrorKind::Invalid, accounts::NO_USERS)),
+        _ => Err(AppError::new(ErrorKind::Invalid, USERS_NOT_SUPPORTED)),
+    }
+}
+
+/// What `user_detail` sends on must be a name some engine could hold: no NUL, at most
+/// [`MAX_ACCOUNT_CHARS`] characters for the name and for the host. The refusals never
+/// repeat the name. Anything else (quotes, `%`, spaces, newlines, any script) is passed to
+/// the driver, which only ever binds it as a parameter.
+fn check_account(a: &AccountRef) -> AppResult<()> {
+    let parts = || std::iter::once(a.name.as_str()).chain(a.host.as_deref());
+    if parts().any(|p| p.contains('\0')) {
+        return Err(AppError::new(ErrorKind::Invalid, ACCOUNT_NUL));
+    }
+    if parts().any(|p| p.chars().nth(MAX_ACCOUNT_CHARS).is_some()) {
+        return Err(AppError::new(ErrorKind::Invalid, ACCOUNT_TOO_LONG));
+    }
+    Ok(())
+}
+
+/// One `users_list` or `user_detail` in flight, for [`SessionManager::users_cancel`].
+#[derive(Default)]
+struct UsersRead {
+    slot: Mutex<UsersReadSlot>,
+    /// The read returned.
+    finished: AtomicBool,
+}
+
+#[derive(Default)]
+struct UsersReadSlot {
+    cancel_requested: bool,
+    /// The cancel of the statement the read runs or waits to run: the driver's own
+    /// (`Session::query_cancellable`), armed only while that statement holds the connection
+    /// alone. The statements of a read run one after the other.
+    statement: Option<StatementCancel>,
+}
+
+impl UsersRead {
+    fn slot(&self) -> MutexGuard<'_, UsersReadSlot> {
+        self.slot.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Before a statement: it becomes the one a cancel reaches, and it does not start when
+    /// the read was cancelled already (the driver refuses to arm a requested cancel).
+    fn enter(&self, cancel: &StatementCancel) {
+        let mut slot = self.slot();
+        if slot.cancel_requested {
+            cancel.request();
+        }
+        slot.statement = Some(cancel.clone());
+    }
+
+    /// From now on no statement of the read starts, and the one waiting for the connection
+    /// will not.
+    fn request_cancel(&self) {
+        let mut slot = self.slot();
+        slot.cancel_requested = true;
+        if let Some(statement) = &slot.statement {
+            statement.request();
+        }
+    }
+
+    /// Interrupts the statement of the read while it holds the connection; nothing is sent
+    /// otherwise, so nothing else on the connection is ever hit.
+    async fn send_cancel(&self) -> AppResult<()> {
+        let statement = self.slot().statement.clone();
+        match statement {
+            Some(statement) => statement.send().await.map(|_| ()),
+            None => Ok(()),
+        }
+    }
+}
+
+/// The read's own statements only: what [`AccountReads::canceller`] hands out.
+#[async_trait::async_trait]
+impl Canceller for UsersRead {
+    async fn cancel(&self) -> AppResult<()> {
+        self.request_cancel();
+        self.send_cancel().await
+    }
+}
+
+/// Forgets the statement of a read once it returned (or was dropped).
+struct LeaveStatement<'a>(&'a UsersRead);
+
+impl Drop for LeaveStatement<'_> {
+    fn drop(&mut self) {
+        self.0.slot().statement = None;
+    }
+}
+
+/// The users reads in flight, by workspace.
+#[derive(Default)]
+struct UsersReads(Mutex<HashMap<String, Vec<Arc<UsersRead>>>>);
+
+impl UsersReads {
+    fn lock(&self) -> MutexGuard<'_, HashMap<String, Vec<Arc<UsersRead>>>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn of(&self, workspace_id: &str) -> Vec<Arc<UsersRead>> {
+        self.lock().get(workspace_id).cloned().unwrap_or_default()
+    }
+}
+
+/// Installs a users read in its workspace while it runs; marks it finished and removes it
+/// when it ends (returned, failed, panicked or dropped).
+struct EndUsersRead<'a> {
+    reads: &'a UsersReads,
+    workspace_id: &'a str,
+    read: Arc<UsersRead>,
+}
+
+impl<'a> EndUsersRead<'a> {
+    fn begin(reads: &'a UsersReads, workspace_id: &'a str) -> Self {
+        let read = Arc::new(UsersRead::default());
+        reads
+            .lock()
+            .entry(workspace_id.to_string())
+            .or_default()
+            .push(read.clone());
+        EndUsersRead {
+            reads,
+            workspace_id,
+            read,
+        }
+    }
+}
+
+impl Drop for EndUsersRead<'_> {
+    fn drop(&mut self) {
+        self.read.finished.store(true, SeqCst);
+        let mut map = self.reads.lock();
+        if let Some(list) = map.get_mut(self.workspace_id) {
+            list.retain(|r| !Arc::ptr_eq(r, &self.read));
+            if list.is_empty() {
+                map.remove(self.workspace_id);
+            }
+        }
+    }
+}
+
+fn not_an_account_read() -> AppError {
+    AppError::new(ErrorKind::Invalid, "not a read of the account catalogs")
+}
+
+/// The browse connection as `driver::accounts` sees it during one users read. It passes on
+/// only the statements of the engine's `ALL_SQL` (each one a read that names no password
+/// or hash, tested in `accounts`), always through `query_cancellable` with the cancel the
+/// read's [`UsersRead`] reaches, plus the dialect and the server version. Everything else
+/// (writes, other reads, the session's canceller, closing) is refused or kept to the read,
+/// before it reaches the connection: whatever a driver of `accounts` does, these commands
+/// can send nothing else.
+struct AccountReads {
+    browse: Arc<dyn Session>,
+    read: Arc<UsersRead>,
+}
+
+impl AccountReads {
+    fn listed(&self, sql: &str) -> bool {
+        let all: &[&str] = match self.browse.dialect() {
+            Dialect::Postgres => accounts::postgres::ALL_SQL,
+            Dialect::MySql => accounts::mysql::ALL_SQL,
+            _ => &[],
+        };
+        all.contains(&sql)
+    }
+}
+
+#[async_trait::async_trait]
+impl SessionBase for AccountReads {
+    fn server_version(&self) -> String {
+        self.browse.server_version()
+    }
+    async fn list_schemas(&self) -> AppResult<Vec<String>> {
+        Err(not_an_account_read())
+    }
+    async fn list_objects(&self, _schema: Option<&str>) -> AppResult<Vec<driver::DbObject>> {
+        Err(not_an_account_read())
+    }
+    async fn count_rows(&self, _obj: &ObjectRef, _exact_threshold: u64) -> AppResult<RowCount> {
+        Err(not_an_account_read())
+    }
+    /// This read's statements, never the connection's other work.
+    fn canceller(&self) -> Arc<dyn Canceller> {
+        self.read.clone()
+    }
+    async fn close(&self) -> AppResult<()> {
+        Err(not_an_account_read())
+    }
+    fn is_lost(&self) -> bool {
+        self.browse.is_lost()
+    }
+    async fn catalog(&self, _schema: Option<&str>) -> AppResult<Catalog> {
+        Err(not_an_account_read())
+    }
+    async fn list_databases(&self) -> AppResult<Vec<String>> {
+        Err(not_an_account_read())
+    }
+}
+
+#[async_trait::async_trait]
+impl Session for AccountReads {
+    fn dialect(&self) -> Dialect {
+        self.browse.dialect()
+    }
+    /// Cancellable as well.
+    async fn query(&self, stmt: &Statement) -> AppResult<ResultSet> {
+        self.query_cancellable(stmt, &StatementCancel::default())
+            .await
+    }
+    async fn query_full(&self, _stmt: &Statement) -> AppResult<ResultSet> {
+        Err(not_an_account_read())
+    }
+    async fn query_cancellable(
+        &self,
+        stmt: &Statement,
+        cancel: &StatementCancel,
+    ) -> AppResult<ResultSet> {
+        if !self.listed(&stmt.sql) {
+            return Err(not_an_account_read());
+        }
+        self.read.enter(cancel);
+        let _leave = LeaveStatement(&self.read);
+        self.browse.query_cancellable(stmt, cancel).await
+    }
+    async fn apply(&self, _stmts: &[Statement], _expect_one: &[bool]) -> AppResult<ApplyOutcome> {
+        Err(not_an_account_read())
+    }
+    async fn table_info(&self, _obj: &ObjectRef) -> AppResult<TableInfo> {
+        Err(not_an_account_read())
+    }
+    async fn table_ddl(&self, _obj: &ObjectRef) -> AppResult<String> {
+        Err(not_an_account_read())
+    }
+    async fn execute(&self, _sql: &str) -> AppResult<StatementOutcome> {
+        Err(not_an_account_read())
+    }
+    async fn list_routines(&self, _schema: Option<&str>) -> AppResult<Vec<DbRoutine>> {
+        Err(not_an_account_read())
+    }
+    async fn backslash_escapes(&self) -> bool {
+        self.browse.backslash_escapes().await
+    }
+}
+
+/// Users and privileges (spec part B, U5): reads of the server's accounts on the workspace's
+/// browse connection, like the metadata, without a connection of their own.
+///
+/// - Refused with `Invalid` by the workspace's engine before the connection is used at all
+///   ([`users_readable`]): SQLite ([`accounts::NO_USERS`]), and every engine but PostgreSQL,
+///   MySQL and MariaDB ([`USERS_NOT_SUPPORTED`]), documents and keys included.
+/// - Read only: the driver sees the connection through [`AccountReads`], which sends the
+///   statements of its engine's `ALL_SQL` and nothing else. An account reaches SQL only as
+///   bound parameters (inside the driver); an impossible one is refused first
+///   ([`check_account`]).
+/// - Bounded: each call of the driver has its time limit (30 s for all its statements, then
+///   the statement running is interrupted). Each statement takes the connection alone while
+///   it runs (a commit, a page or a count in progress ends first), and is interrupted only
+///   by its own cancel ([`Self::users_cancel`], the driver's limit): never by the session's
+///   canceller, which would hit whatever else runs on the connection.
+/// - Like [`Self::on_browse`], a read that fails because its connection is lost marks it
+///   lost and runs once more on the rebuilt connection; after a real loss nothing of a
+///   commit on that connection is left to break. A read whose connection stopped being the
+///   workspace's while it ran (closed with the workspace, reconnected in place, switched to
+///   another database, rebuilt by another call) ends with `ConnectionLost`
+///   ([`USERS_CONNECTION_CHANGED`]), or `Cancelled` when that is how it ended: its answer
+///   belongs to a connection that is gone, and the read is not moved to the new one.
+impl SessionManager {
+    /// The accounts and roles of the server (`accounts::list_accounts`).
+    pub async fn users_list(&self, workspace_id: &str) -> AppResult<AccountList> {
+        self.users_engine(workspace_id)?;
+        self.on_browse_accounts(workspace_id, |s| async move {
+            accounts::list_accounts(&s).await
+        })
+        .await
+    }
+
+    /// Attributes, role memberships and privileges of `account`
+    /// (`accounts::account_detail`); `NotFound` when the server does not show it.
+    pub async fn user_detail(
+        &self,
+        workspace_id: &str,
+        account: &AccountRef,
+    ) -> AppResult<AccountDetail> {
+        self.users_engine(workspace_id)?;
+        check_account(account)?;
+        self.on_browse_accounts(workspace_id, |s| async move {
+            accounts::account_detail(&s, account).await
+        })
+        .await
+    }
+
+    /// Stops the users reads of the workspace in flight: they end with `Cancelled`. The
+    /// statement a read runs is interrupted by its own cancel, armed by the driver only
+    /// while it holds the browse connection alone, so a page, count or commit of the same
+    /// connection is never hit; one still waiting behind them does not start. Re-sent every
+    /// [`CANCEL_RESEND_INTERVAL`] until the reads return, for at most [`CANCEL_TIMEOUT`]: an
+    /// error when one still runs then (e.g. still queued behind a commit; it stops once it
+    /// gets the connection). `Ok` when none runs: a read that starts afterwards is not
+    /// stopped. `NotFound` for a workspace that is not open.
+    pub async fn users_cancel(&self, workspace_id: &str) -> AppResult<()> {
+        if !self.state().workspaces.contains_key(workspace_id) {
+            return Err(workspace_not_found(workspace_id));
+        }
+        let reads = self.users_reads.of(workspace_id);
+        for read in &reads {
+            read.request_cancel();
+        }
+        let loops = reads.iter().map(|read| {
+            resend_cancel(
+                &read.finished,
+                move || async move { read.send_cancel().await },
+            )
+        });
+        futures_util::future::join_all(loops)
+            .await
+            .into_iter()
+            .collect::<AppResult<Vec<()>>>()
+            .map(|_| ())
+    }
+
+    /// Users reads of the workspace in flight (tests).
+    #[doc(hidden)]
+    pub fn users_reads_running(&self, workspace_id: &str) -> usize {
+        self.users_reads.of(workspace_id).len()
+    }
+
+    /// `Invalid` unless the workspace's engine is one whose accounts are read; from the
+    /// workspace's config, without touching its connection.
+    fn users_engine(&self, workspace_id: &str) -> AppResult<()> {
+        let kind = self
+            .state()
+            .workspaces
+            .get(workspace_id)
+            .ok_or_else(|| workspace_not_found(workspace_id))?
+            .config
+            .kind;
+        users_readable(kind)
+    }
+
+    /// Whether `browse` is still the workspace's browse connection, with no reconnect in
+    /// progress.
+    fn still_browse(&self, workspace_id: &str, browse: &dyn Session) -> bool {
+        let browse: &dyn SessionBase = browse;
+        self.state()
+            .workspaces
+            .get(workspace_id)
+            .is_some_and(|ws| !ws.reconnecting && std::ptr::addr_eq(ws.browse.base(), browse))
+    }
+
+    /// Runs `read` (a function of `driver::accounts`) on the browse connection seen through
+    /// [`AccountReads`], with the rules of the block's docs.
+    async fn on_browse_accounts<T, F, Fut>(&self, workspace_id: &str, read: F) -> AppResult<T>
+    where
+        F: Fn(AccountReads) -> Fut,
+        Fut: Future<Output = AppResult<T>>,
+    {
+        let end = EndUsersRead::begin(&self.users_reads, workspace_id);
+        let mut again = false;
+        loop {
+            let browse = self.browse(workspace_id).await?;
+            let out = read(AccountReads {
+                browse: browse.clone(),
+                read: end.read.clone(),
+            })
+            .await;
+            if !self.still_browse(workspace_id, browse.as_ref()) {
+                return match out {
+                    Err(e) if e.kind == ErrorKind::Cancelled => Err(e),
+                    _ => Err(AppError::new(
+                        ErrorKind::ConnectionLost,
+                        USERS_CONNECTION_CHANGED,
+                    )),
+                };
+            }
+            match out {
+                Err(e) if e.kind == ErrorKind::ConnectionLost => {
+                    self.mark_browse_lost(workspace_id, browse.as_ref());
+                    if again {
+                        return Err(e);
+                    }
+                    again = true;
+                }
+                other => return other,
+            }
+        }
+    }
+}
+
+// ---- end of users and privileges ----
+
 /// Windows own their workspaces (see the module note).
 impl SessionManager {
     /// Holds the connection for a workspace `owner` is about to open, unless another
@@ -3596,6 +4019,8 @@ impl SessionManager {
 mod tests {
     /// Windows own their workspaces: `manager/tests/window_owners.rs`.
     mod window_owners;
+    /// Users and privileges: `manager/tests/users.rs`.
+    mod users;
 
     use std::path::PathBuf;
     use std::sync::Mutex;
