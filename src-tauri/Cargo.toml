@@ -47,6 +47,15 @@ pbkdf2 = { version = "0.13.0", default-features = false, features = ["hmac"] }
 mongodb = { version = "3.9", default-features = false, features = ["compat-3-0-0", "rustls-tls", "dns-resolver", "socks5-proxy"] }
 # Byte search for the CSV reader (`transfer/csv_in.rs`); already in the tree.
 memchr = "2"
+# ClickHouse HTTP transport (`driver/clickhouse/http.rs`): hyper's low-level HTTP/1.1 client
+# over the app's own streams (`relay::Route`), TLS by tokio-rustls with ring only (no aws-lc,
+# no OpenSSL, no hyper-tls / hyper-rustls / reqwest). All already in the tree.
+hyper = { version = "1", default-features = false, features = ["client", "http1"] }
+hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
+http-body-util = "0.1"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+percent-encoding = "2"
+bytes = "1"
 
 [target.'cfg(unix)'.dependencies]
 # O_NOFOLLOW / O_NONBLOCK for reading settings.json through one handle (#53); already in the tree.
