@@ -801,6 +801,7 @@ mod tests {
             foreign_keys: vec![],
             row_key: None,
             has_rowid: false,
+            order_key: Vec::new(),
         }
     }
 

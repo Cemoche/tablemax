@@ -64,20 +64,18 @@ pub enum Dialect {
     MySql,
     Sqlite,
     SqlServer,
+    ClickHouse,
 }
 
 impl DriverKind {
-    /// The SQL dialect of the driver; `None` for a document or key-value database, and
-    /// for ClickHouse until its dialect exists.
+    /// The SQL dialect of the driver; `None` for a document or key-value database.
     pub fn dialect(self) -> Option<Dialect> {
         match self {
             DriverKind::Postgres => Some(Dialect::Postgres),
             DriverKind::MySql | DriverKind::MariaDb => Some(Dialect::MySql),
             DriverKind::SqlServer => Some(Dialect::SqlServer),
             DriverKind::Sqlite => Some(Dialect::Sqlite),
-            // Until Task 3 of the ClickHouse plan adds `Dialect::ClickHouse`: no dialect,
-            // so no session and nothing for safe mode to read as another engine's SQL.
-            DriverKind::ClickHouse => None,
+            DriverKind::ClickHouse => Some(Dialect::ClickHouse),
             DriverKind::MongoDb | DriverKind::Redis => None,
         }
     }
@@ -922,9 +920,13 @@ mod tests {
         ] {
             assert_eq!(json(kind), serde_json::json!(name));
         }
-        // No SQL dialect yet (Task 3 of the ClickHouse plan): until then nothing can read
-        // a ClickHouse statement with another engine's rules, safe mode included.
-        assert_eq!(kind.dialect(), None);
+        // Its own SQL dialect: nothing reads a ClickHouse statement with another engine's
+        // rules (safe mode classifies every one as a write until its lexer exists).
+        assert_eq!(kind.dialect(), Some(Dialect::ClickHouse));
+        assert_eq!(
+            serde_json::to_value(Dialect::ClickHouse).unwrap(),
+            serde_json::json!("clickHouse")
+        );
     }
 
     fn clickhouse_params() -> ConnectParams {

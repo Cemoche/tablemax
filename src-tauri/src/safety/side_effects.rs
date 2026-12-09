@@ -71,6 +71,9 @@ pub(super) fn is_listed(dialect: Dialect, name: &str) -> bool {
         Dialect::MySql => &MYSQL,
         Dialect::Sqlite => &SQLITE,
         Dialect::SqlServer => &SQLSERVER,
+        // No ClickHouse list yet (ClickHouse plan, Task 4; `classify` has no ClickHouse
+        // reading either): every call is a write.
+        Dialect::ClickHouse => return true,
     };
     names.exact.iter().any(|n| name.eq_ignore_ascii_case(n))
         || names.prefixes.iter().any(|p| {
@@ -85,7 +88,7 @@ pub(super) fn is_listed(dialect: Dialect, name: &str) -> bool {
 pub(super) fn bare(dialect: Dialect) -> &'static [&'static str] {
     match dialect {
         Dialect::Sqlite => SQLITE_TABLE_VALUED,
-        Dialect::Postgres | Dialect::MySql | Dialect::SqlServer => &[],
+        Dialect::Postgres | Dialect::MySql | Dialect::SqlServer | Dialect::ClickHouse => &[],
     }
 }
 
