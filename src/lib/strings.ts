@@ -2,6 +2,10 @@
 const truncatedNote = (rows: number, truncated: boolean) =>
   truncated ? ` (truncated to first ${rows.toLocaleString("en-US")})` : "";
 
+/** A set of a several-set statement cut by the statement's row limit (#36). */
+const cutNote = (cutAt: number | null) =>
+  cutAt === null ? "" : ` (cut: ${cutAt.toLocaleString("en-US")} rows at most per statement)`;
+
 export const strings = {
   appName: "TableMax",
   tagline: "A free, fast database client",
@@ -421,9 +425,33 @@ export const strings = {
     resultTab: (n: number) => `Result ${n}`,
     resultHeader: (rows: number, ms: number, truncated = false) =>
       `${rows.toLocaleString("en-US")} ${rows === 1 ? "row" : "rows"}${truncatedNote(rows, truncated)} · ${ms} ms`,
+    /**
+     * The header of one result set of a statement that sent several (a MySQL CALL, #36), or of
+     * a set it sent before it failed. `dropped`: the statement's sets past the limit, not kept;
+     * `cutAt`: the statement's row limit when this set was cut by it. The time is the statement's.
+     */
+    setHeader: (
+      set: number,
+      sets: number,
+      dropped: number,
+      rows: number,
+      ms: number,
+      cutAt: number | null,
+      beforeError: boolean,
+    ) =>
+      `Set ${set} of ${sets}${dropped > 0 ? ` (${dropped.toLocaleString("en-US")} more not kept)` : ""}${beforeError ? ", sent before the error" : ""} · ${rows.toLocaleString("en-US")} ${rows === 1 ? "row" : "rows"}${cutNote(cutAt)} · ${ms} ms`,
     noData: "No rows: this run returned no result set (see Message)",
     statementRows: (stmt: number, rows: number, ms: number, truncated = false) =>
       `Statement ${stmt}: ${rows.toLocaleString("en-US")} ${rows === 1 ? "row" : "rows"} returned${truncatedNote(rows, truncated)} (${ms} ms)`,
+    /** Message: a statement that sent several result sets (#36); `cutAt` as in `setHeader`, when any set was cut. */
+    statementSets: (stmt: number, sets: number, rows: number, ms: number, cutAt: number | null) =>
+      `Statement ${stmt}: ${sets.toLocaleString("en-US")} result sets, ${rows.toLocaleString("en-US")} ${rows === 1 ? "row" : "rows"} returned${cutNote(cutAt)} (${ms} ms)`,
+    /** Message: the result sets read past the limit of sets per statement and not kept (#36). */
+    setsDropped: (stmt: number, dropped: number, kept: number) =>
+      `Statement ${stmt}: ${dropped.toLocaleString("en-US")} more result ${dropped === 1 ? "set was" : "sets were"} read and not kept (${kept.toLocaleString("en-US")} at most per statement)`,
+    /** Message: what a statement sent before it failed, shown in Data (#36); its error follows. */
+    receivedBeforeError: (stmt: number, sets: number, rows: number) =>
+      `Statement ${stmt}: ${sets.toLocaleString("en-US")} result ${sets === 1 ? "set" : "sets"} (${rows.toLocaleString("en-US")} ${rows === 1 ? "row" : "rows"}) received before the error, shown in Data`,
     rowsAffected: (stmt: number, rows: number, ms: number) =>
       `Statement ${stmt}: ${rows.toLocaleString("en-US")} ${rows === 1 ? "row" : "rows"} affected (${ms} ms)`,
     done: (stmt: number, ms: number) => `Statement ${stmt}: done (${ms} ms)`,
