@@ -379,6 +379,84 @@ test("a changed SSH host key on a restored connection opened from the list is sh
   ).toBeInTheDocument();
 });
 
+describe("a connection refused for its TLS, opened from the list (#588)", () => {
+  const UNTRUSTED =
+    "The server's certificate is not issued by an authority this computer trusts (it may be self-signed).";
+  const NO_TLS = "This server does not offer an encrypted connection (TLS).";
+  const remote = cfg({ host: "db.example.test", passwordMode: "keyring", ssl: { ...cfg().ssl, mode: "verifyFull" } });
+
+  /** The connection list on screen (the restored workspace stays behind it). */
+  const showList = async () => {
+    vi.mocked(ipc.connectionsList).mockResolvedValue([remote]);
+    const user = userEvent.setup();
+    render(<App />);
+    await screen.findByRole("tab", { name: "users" });
+    await user.click(screen.getByRole("button", { name: strings.connectionsColumn.connections }));
+    return user;
+  };
+
+  test("Connect without verifying saves Require (with the password the save asks for) and opens once more", async () => {
+    const user = await showList();
+    vi.mocked(ipc.workspaceOpen)
+      .mockRejectedValueOnce({ kind: "certificateUntrusted", message: UNTRUSTED })
+      .mockResolvedValueOnce(info);
+    // A TLS change is part of the connection's identity: the save wants the password again.
+    vi.mocked(ipc.connectionSave).mockRejectedValueOnce(passwordRequired).mockImplementationOnce(async (c) => c);
+    await user.dblClick(listRow("Prod PG"));
+    const dialog = await screen.findByRole("dialog", { name: strings.tls.certificateTitle });
+    expect(within(dialog).getByText(UNTRUSTED)).toBeInTheDocument();
+    expect(ipc.connectionSave).not.toHaveBeenCalled();
+    await user.click(within(dialog).getByRole("button", { name: strings.tls.connectUnverified }));
+    const prompt = await screen.findByRole("dialog", { name: strings.secretPrompt.password.title });
+    await user.type(within(prompt).getByLabelText(strings.secretPrompt.password.label), "pw");
+    await user.click(within(prompt).getByRole("button", { name: strings.secretPrompt.ok }));
+    expect(await screen.findByText("table data in w1")).toBeInTheDocument();
+    const saves = vi.mocked(ipc.connectionSave).mock.calls;
+    expect(saves).toHaveLength(2);
+    expect(saves[1][0]).toEqual({ ...remote, ssl: { ...remote.ssl, mode: "require" } });
+    expect(saves[1].slice(1)).toEqual(["pw", null]);
+    expect(useConnections.getState().items[0].ssl.mode).toBe("require");
+    expect(ipc.workspaceOpen).toHaveBeenCalledTimes(2);
+    expect(ipc.workspaceOpen).toHaveBeenLastCalledWith("c1", "pw", null, null);
+  });
+
+  test("a server without TLS: Cancel changes nothing; Connect without encryption saves Disable", async () => {
+    const user = await showList();
+    vi.mocked(ipc.workspaceOpen).mockRejectedValueOnce({ kind: "tlsUnavailable", message: NO_TLS });
+    await user.dblClick(listRow("Prod PG"));
+    let dialog = await screen.findByRole("dialog", { name: strings.tls.unavailableTitle });
+    await user.keyboard("{Enter}"); // Cancel has the focus
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(ipc.connectionSave).not.toHaveBeenCalled();
+    expect(ipc.workspaceOpen).toHaveBeenCalledTimes(1);
+
+    vi.mocked(ipc.workspaceOpen)
+      .mockRejectedValueOnce({ kind: "tlsUnavailable", message: NO_TLS })
+      .mockResolvedValueOnce(info);
+    vi.mocked(ipc.connectionSave).mockImplementationOnce(async (c) => c);
+    await user.dblClick(listRow("Prod PG"));
+    dialog = await screen.findByRole("dialog", { name: strings.tls.unavailableTitle });
+    await user.click(within(dialog).getByRole("button", { name: strings.tls.connectUnencrypted }));
+    expect(await screen.findByText("table data in w1")).toBeInTheDocument();
+    expect(vi.mocked(ipc.connectionSave).mock.calls[0][0].ssl.mode).toBe("disable");
+    expect(ipc.workspaceOpen).toHaveBeenCalledTimes(3);
+  });
+
+  test("Provide the CA certificate opens the connection's form with its CA… button focused", async () => {
+    const user = await showList();
+    vi.mocked(ipc.workspaceOpen).mockRejectedValueOnce({ kind: "certificateUntrusted", message: UNTRUSTED });
+    await user.dblClick(listRow("Prod PG"));
+    const dialog = await screen.findByRole("dialog", { name: strings.tls.certificateTitle });
+    await user.click(within(dialog).getByRole("button", { name: strings.tls.provideCa }));
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: strings.ssl.browseFor(strings.ssl.caFile) })).toHaveFocus(),
+    );
+    expect((screen.getByLabelText("SSL mode") as HTMLSelectElement).value).toBe("verifyFull");
+    expect(ipc.connectionSave).not.toHaveBeenCalled();
+    expect(ipc.workspaceOpen).toHaveBeenCalledTimes(1);
+  });
+});
+
 test("prod_title_kept: no environment banner, the pill badge and the window title say PROD", async () => {
   vi.mocked(ipc.windowSetTitle).mockResolvedValue(undefined);
   render(<App />);

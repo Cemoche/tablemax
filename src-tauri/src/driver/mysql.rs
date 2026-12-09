@@ -123,7 +123,9 @@ use super::meta::{
 };
 use super::query::{SqlParam, Statement, is_binary};
 use super::sql::{qualified, quote_ident};
-use super::tls::{SslConfig, SslMode, load_files, native_roots, off_runtime};
+use super::tls::{
+    SslConfig, SslMode, certificate_error, load_files, native_roots, off_runtime, tls_unavailable,
+};
 use super::{
     Canceller, ColumnMeta, ConnectParams, DbObject, Dialect, ExecFailure, ObjectKind, ObjectRef,
     ResultSet, RowCount, Session, SessionBase, StatementOutcome,
@@ -315,6 +317,13 @@ impl Canceller for MyCanceller {
 /// Maps an error. `live` = the error happened on an established session, so a transport
 /// failure means the link is gone (ConnectionLost) rather than a failed connect attempt.
 fn map_err(e: &MyError, live: bool) -> AppError {
+    // A certificate the TLS handshake refused: typed, under the I/O error mysql_async keeps
+    // (`IoError::Io` over tokio-rustls' `io::Error`, `IoError::Tls` over rustls' own).
+    if let MyError::Io(_) = e
+        && let Some(refused) = certificate_error(e)
+    {
+        return refused;
+    }
     match e {
         MyError::Server(se) => {
             let kind = match se.code {
@@ -331,6 +340,8 @@ fn map_err(e: &MyError, live: bool) -> AppError {
                 .with_code(se.code)
                 .with_sqlstate(se.state.clone())
         }
+        // The SSL mode asks for TLS, the server's greeting does not offer it.
+        MyError::Driver(DriverError::NoClientSslFlagFromServer) => tls_unavailable(),
         MyError::Io(_) | MyError::Driver(mysql_async::DriverError::ConnectionClosed) => {
             AppError::new(
                 if live {
@@ -5817,6 +5828,29 @@ mod tests {
         );
         let closed = map_err(&MyError::Driver(mysql_async::DriverError::ConnectionClosed), true);
         assert_eq!((closed.code, closed.sqlstate), (None, None));
+    }
+
+    /// TLS refusals (#588): typed, in fixed texts, never mysql_async's or rustls' own.
+    #[test]
+    fn tls_refusals_have_their_kinds() {
+        use crate::driver::tls::{CERT_UNTRUSTED, TLS_UNAVAILABLE};
+        let no_tls = map_err(&MyError::Driver(DriverError::NoClientSslFlagFromServer), false);
+        assert_eq!(no_tls.kind, ErrorKind::TlsUnavailable);
+        assert_eq!(no_tls.message, TLS_UNAVAILABLE);
+        // As the handshake hands it over: rustls' error in tokio-rustls' `io::Error`.
+        let refused = rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer);
+        let io = std::io::Error::new(std::io::ErrorKind::InvalidData, refused);
+        let e = MyError::Io(mysql_async::IoError::Io(io));
+        for live in [false, true] {
+            let mapped = map_err(&e, live);
+            assert_eq!(mapped.kind, ErrorKind::CertificateUntrusted);
+            assert_eq!(mapped.message, CERT_UNTRUSTED);
+        }
+        // Any other I/O error keeps its kind.
+        let reset = MyError::Io(mysql_async::IoError::Io(std::io::Error::from(
+            std::io::ErrorKind::ConnectionReset,
+        )));
+        assert_eq!(map_err(&reset, false).kind, ErrorKind::Connection);
     }
 
     /// The target of a bulk insert is refused unless a ROLLBACK takes its rows back for

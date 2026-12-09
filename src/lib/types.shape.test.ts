@@ -430,6 +430,16 @@ test("Safe mode", () => {
 });
 
 // error.rs open_in_other_window_kind_serde, commands.rs window_wire_shapes.
+// driver/tls.rs certificate_tests (#588): fixed messages, no other field.
+test("certificateUntrusted and tlsUnavailable", () => {
+  const kinds: ErrorKind[] = ["certificateUntrusted", "tlsUnavailable"];
+  for (const kind of kinds) {
+    const e = JSON.parse(`{"kind":"${kind}","message":"x"}`);
+    expect(e.kind).toBe(kind);
+    expect(Object.keys(e)).toEqual(["kind", "message"]);
+  }
+});
+
 test("openInOtherWindow and WindowReady", () => {
   const kind: ErrorKind = "openInOtherWindow";
   const e = JSON.parse('{"kind":"openInOtherWindow","message":"This connection is open in another window."}');

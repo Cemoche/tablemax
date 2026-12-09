@@ -141,6 +141,15 @@ export interface UrlImportFlags {
 export const looksLikeUrl = (text: string): boolean => /^\s*[a-z][a-z0-9+.-]*:\/\//i.test(text);
 
 /**
+ * `r` with a note of the mode a remote URL without sslmode gets (verify-full, #567): a later
+ * certificate refusal is then no surprise (#588).
+ */
+function withSslDefaultNote(r: ParsedConnectionUrl): ParsedConnectionUrl {
+  if (r.sslExplicit || r.config.ssl?.mode !== "verifyFull") return r;
+  return { ...r, warnings: [...r.warnings, strings.url.sslModeDefault(strings.ssl.modes.verifyFull)] };
+}
+
+/**
  * `text` as a connection to import, or why not: the one answer of Import from URL… and of a
  * URL pasted or dropped in the form's Host field. The URL of an experimental engine that is
  * off is refused before it is parsed, as any unknown scheme: nothing names the engine or its
@@ -156,7 +165,7 @@ export function importConnectionUrl(
   if (!flags.redis && /^\s*(?:rediss?(?:\+unix)?|unix):/i.test(text)) return { error: strings.url.invalid };
   if (!flags.clickhouse && /^\s*clickhouse:/i.test(text)) return { error: strings.url.invalid };
   try {
-    return { ok: parseConnectionUrl(text) };
+    return { ok: withSslDefaultNote(parseConnectionUrl(text)) };
   } catch (e) {
     return { error: e instanceof Error ? e.message : strings.url.invalid };
   }

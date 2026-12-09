@@ -45,12 +45,14 @@ function App() {
    * The form shown on the connections screen in place of the list: a saved connection,
    * or null for a new one (`draft`: its starting values, Open SQLite file…); no form shows
    * the list. `seq` remounts the form for each new opening (fresh state, focus on its
-   * first field), not after a save.
+   * first field), not after a save. `caFocus` counts the requests to focus its CA… button
+   * ("Provide the CA certificate" after a refused certificate, #588).
    */
   const [form, setForm] = useState<{
     connection: ConnectionConfig | null;
     draft?: ConnectionConfig;
     seq: number;
+    caFocus?: number;
   } | null>(null);
   const formSeq = useRef(0);
   /** The open form holds unsaved edits (ConnectionForm's onDirtyChange). */
@@ -101,17 +103,21 @@ function App() {
     formDirty.current = false;
     setForm(null);
   };
-  /** A fresh form on the connections screen (null: a new connection); the same connection's form stays. */
-  const showForm = (cfg: ConnectionConfig | null) => {
+  /**
+   * A fresh form on the connections screen (null: a new connection); the same connection's
+   * form stays. `focusCa`: its CA… button takes the focus (#588).
+   */
+  const showForm = (cfg: ConnectionConfig | null, focusCa = false) => {
     if (cfg && form?.connection?.id === cfg.id) {
       setView("connections");
+      if (focusCa) setForm((f) => f && { ...f, caFocus: (f.caFocus ?? 0) + 1 });
       return;
     }
     unlessDirty(() => {
       if (cfg) setSelectedId(cfg.id);
       formDirty.current = false;
       formSeq.current += 1;
-      setForm({ connection: cfg, seq: formSeq.current });
+      setForm({ connection: cfg, seq: formSeq.current, ...(focusCa ? { caFocus: 1 } : {}) });
       setView("connections");
     });
   };
@@ -160,10 +166,23 @@ function App() {
   const shownConnection = useRef<string | null>(null);
   shownConnection.current = showWorkspace ? activeWorkspace.connectionId : null;
   // Each open is bound to its connection; a newer open supersedes a pending one.
-  const openFlow = useConnectFlow(async (s, cfg: ConnectionConfig) => {
-    await openWorkspace(cfg.id, s.password, s.sshSecret, s.acceptFingerprint);
-    return true;
-  });
+  const openFlow = useConnectFlow(
+    async (s, cfg: ConnectionConfig) => {
+      await openWorkspace(cfg.id, s.password, s.sshSecret, s.acceptFingerprint);
+      return true;
+    },
+    {
+      // A refused TLS (#588), on the user's click only: the saved connection takes the lower
+      // mode through the ordinary save (which asks for its secrets again: a TLS change is part
+      // of its identity), then it connects again. Its clean form shows the saved mode.
+      lowerSsl: async (mode, s, cfg) => {
+        const saved = await useConnections.getState().save({ ...cfg, ssl: { ...cfg.ssl, mode } }, s.password, s.sshSecret);
+        if (!formDirty.current) setForm((f) => (f && f.connection?.id === saved.id ? { ...f, connection: saved } : f));
+        return saved;
+      },
+      provideCa: (cfg) => showForm(cfg, true),
+    },
+  );
 
   // Mod+, opens the settings (a modifier combo, so it is fine while typing; not over a modal).
   useAction("settings.open", () => setSettingsOpen(true));
@@ -339,6 +358,7 @@ function App() {
               key={form.seq}
               connection={form.connection}
               draft={form.draft}
+              caFocusRequest={form.caFocus}
               active={!showWorkspace}
               sqlserver={flags.sqlserver}
               mongodb={flags.mongodb}

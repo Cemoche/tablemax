@@ -20,6 +20,13 @@ pub enum ErrorKind {
     /// Safe mode: the batch needs a confirmation and nothing of it was run; the message
     /// lists the indices of the statements to confirm, comma-separated (`"0,2"`).
     ConfirmationRequired,
+    /// The server's TLS certificate failed verification (`driver::tls::certificate_error`).
+    /// The message is one fixed text per cause: never the certificate, a host name or the
+    /// TLS library's own text.
+    CertificateUntrusted,
+    /// The SSL mode asks for TLS and the server offers none (fixed text,
+    /// `driver::tls::TLS_UNAVAILABLE`).
+    TlsUnavailable,
 }
 
 #[derive(Debug, Clone, thiserror::Error, Serialize)]

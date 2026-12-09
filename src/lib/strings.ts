@@ -76,6 +76,8 @@ export const strings = {
     invalidSslMode: (value: string) => `invalid sslmode "${value}"`,
     invalidSshAuth: (value: string) => `invalid ssh-auth "${value}"`,
     sslAllowUnsupported: 'sslmode "allow" is not supported; the default mode is used',
+    /** A URL without sslmode whose host is remote: the mode it gets (verify-full, #567, #588). */
+    sslModeDefault: (mode: string) => `SSL mode: ${mode}; the URL names none`,
     sshAuthWithoutSsh: "ssh-auth was ignored: the URL has no ssh parameter",
     sshPasswordIgnored: "ssh password in the URL was ignored",
     mongoTlsConflict: (option: string) => `tls=false conflicts with ${option}`,
@@ -248,6 +250,26 @@ export const strings = {
       "Traffic to this host may be unencrypted and its certificate is not checked: use a verify mode or an SSH tunnel.",
     unverifiedWarning:
       "The certificate of this host is not verified: traffic is encrypted, but anyone on the network path could pose as the server. Use a verify mode or an SSH tunnel.",
+  },
+  /**
+   * The question after a connection refused for its TLS (#588): a certificate that failed
+   * verification (`certificateUntrusted`), or a server without TLS (`tlsUnavailable`). The
+   * backend's message says why; nothing here repeats a host name.
+   */
+  tls: {
+    certificateTitle: "Cannot verify the server's certificate",
+    certificateExplain:
+      "The SSL mode of this connection checks the server's certificate. Provide the certificate of the authority (CA) that issued it, or connect without verifying it.",
+    provideCa: "Provide the CA certificate",
+    /** Sets the connection's SSL mode to Require, saves it and connects again. */
+    connectUnverified: "Connect without verifying (Require)",
+    unavailableTitle: "The server does not offer encryption",
+    unavailableExplain: "The SSL mode of this connection asks for an encrypted connection (TLS).",
+    /** The other way to protect the connection, said under the explanation. */
+    sshHint: "An SSH tunnel (Over SSH) can encrypt the connection up to the SSH server instead.",
+    /** Sets the connection's SSL mode to Disable, saves it and connects again. */
+    connectUnencrypted: "Connect without encryption (Disable)",
+    cancel: "Cancel",
   },
   /** SQL Server (plan 2026-12-08 SQL Server step 1): each task adds keys to its own part only. */
   sqlServer: {

@@ -480,6 +480,75 @@ test("Test shows the changed host key explanation", async () => {
   expect(screen.queryByRole("dialog")).toBeNull();
 });
 
+describe("a TLS refusal on Test (#588)", () => {
+  const UNTRUSTED =
+    "The server's certificate is not issued by an authority this computer trusts (it may be self-signed).";
+  const NO_TLS = "This server does not offer an encrypted connection (TLS).";
+  const remote: ConnectionConfig = {
+    ...saved,
+    host: "db.example.test",
+    ssl: { ...saved.ssl, mode: "verifyFull" },
+  };
+
+  test("Connect without verifying sets Require in the draft, shows its warning and tests once more", async () => {
+    const user = userEvent.setup();
+    vi.mocked(ipc.connectionTest)
+      .mockRejectedValueOnce({ kind: "certificateUntrusted", message: UNTRUSTED })
+      .mockResolvedValueOnce("16.4");
+    render(<ConnectionForm connection={remote} onConnect={vi.fn()} />);
+    await user.click(screen.getByRole("button", { name: "Test" }));
+    const dialog = await screen.findByRole("dialog", { name: strings.tls.certificateTitle });
+    expect(within(dialog).getByText(UNTRUSTED)).toBeInTheDocument();
+    // Nothing changes before the click.
+    expect(sslMode()).toBe("verifyFull");
+    await user.click(within(dialog).getByRole("button", { name: strings.tls.connectUnverified }));
+    expect(await screen.findByText(/16\.4/)).toBeInTheDocument();
+    expect(sslMode()).toBe("require");
+    expect(screen.getByText(strings.ssl.unverifiedWarning)).toBeInTheDocument();
+    const calls = vi.mocked(ipc.connectionTest).mock.calls;
+    expect(calls).toHaveLength(2);
+    expect(calls[0][0].ssl.mode).toBe("verifyFull");
+    expect(calls[1][0].ssl.mode).toBe("require");
+    // Test never saves: Save does.
+    expect(ipc.connectionSave).not.toHaveBeenCalled();
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  test("Connect without encryption sets Disable and tests once more", async () => {
+    const user = userEvent.setup();
+    vi.mocked(ipc.connectionTest)
+      .mockRejectedValueOnce({ kind: "tlsUnavailable", message: NO_TLS })
+      .mockResolvedValueOnce("8.0.40");
+    render(<ConnectionForm connection={remote} onConnect={vi.fn()} />);
+    await user.click(screen.getByRole("button", { name: "Test" }));
+    const dialog = await screen.findByRole("dialog", { name: strings.tls.unavailableTitle });
+    await user.click(within(dialog).getByRole("button", { name: strings.tls.connectUnencrypted }));
+    expect(await screen.findByText(/8\.0\.40/)).toBeInTheDocument();
+    expect(sslMode()).toBe("disable");
+    expect(screen.getByText(strings.ssl.cleartextWarning)).toBeInTheDocument();
+    expect(vi.mocked(ipc.connectionTest).mock.calls[1][0].ssl.mode).toBe("disable");
+  });
+
+  test("Provide the CA certificate focuses CA…; Cancel and Enter change nothing", async () => {
+    const user = userEvent.setup();
+    vi.mocked(ipc.connectionTest).mockRejectedValue({ kind: "certificateUntrusted", message: UNTRUSTED });
+    render(<ConnectionForm connection={remote} onConnect={vi.fn()} />);
+    await user.click(screen.getByRole("button", { name: "Test" }));
+    let dialog = await screen.findByRole("dialog", { name: strings.tls.certificateTitle });
+    await user.click(within(dialog).getByRole("button", { name: strings.tls.provideCa }));
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: strings.ssl.browseFor(strings.ssl.caFile) })).toHaveFocus(),
+    );
+    expect(screen.queryByRole("dialog")).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Test" }));
+    dialog = await screen.findByRole("dialog", { name: strings.tls.certificateTitle });
+    await user.keyboard("{Enter}");
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(sslMode()).toBe("verifyFull");
+    expect(ipc.connectionTest).toHaveBeenCalledTimes(2);
+  });
+});
+
 test("a stored MySQL connection in verify-ca mode shows verify-full", () => {
   const my: ConnectionConfig = {
     ...saved,
