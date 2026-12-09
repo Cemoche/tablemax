@@ -100,11 +100,86 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v7
+        with:
+          # Every commit: the secret scans below read each commit of the pull request (or of
+          # the push), not only the final tree. No token is left behind in .git/config.
+          fetch-depth: 0
+          persist-credentials: false
       - name: Claude Code hook tests
         run: bash scripts/test-claude-hooks.sh
       - name: GitHub bootstrap script (fake gh, no network)
         run: bash scripts/test-github-bootstrap.sh
       - name: Release scripts (version check, glibc floor)
         run: bash scripts/test-release-scripts.sh
+      - name: Secret check tests
+        run: bash scripts/test-check-no-secrets.sh
       - name: No secrets in tracked files
         run: bash scripts/check-no-secrets.sh
+      # The commits this run brings: the pull request's own commits (not those of main merged
+      # into it), or the commits of a push to main.
+      - name: Commit range
+        id: range
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BEFORE: ${{ github.event.before }}
+          SHA: ${{ github.sha }}
+        run: |
+          case "$EVENT" in
+            pull_request)
+              base="$(git merge-base refs/remotes/origin/main "$HEAD_SHA" 2>/dev/null \
+                || git merge-base "$BASE_SHA" "$HEAD_SHA")"
+              range="$BASE_SHA..$HEAD_SHA"
+              if git rev-parse -q --verify refs/remotes/origin/main >/dev/null; then
+                range="$range --not refs/remotes/origin/main"
+              fi ;;
+            push)
+              if [[ -n "$BEFORE" ]] && git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+                range="$BEFORE..$SHA"; base="$BEFORE"
+              else
+                range="-1 $SHA"; base="$SHA^"
+              fi ;;
+            *) range="refs/remotes/origin/main..HEAD"; base="$(git merge-base refs/remotes/origin/main HEAD)" ;;
+          esac
+          # The guard's own files changed: say so on the run, the owner must OK it explicitly.
+          guard=(scripts/check-no-secrets.sh scripts/check-no-secrets.allow scripts/check-no-secrets.files
+                 .gitleaks.toml .claude/hooks/check-secrets.sh .gitignore)
+          changed="$(git diff --numstat "$base" "${HEAD_SHA:-$SHA}" -- "${guard[@]}" 2>/dev/null \
+            | awk '{ printf "%s%s (+%s -%s)", sep, $3, $1, $2; sep = ", " }')" || changed=""
+          if [[ -n "$changed" ]]; then
+            echo "::warning title=Secret guard changed::$changed (needs the owner's explicit OK before merge)"
+          fi
+          # shellcheck disable=SC2086 # the range is several git arguments
+          count="$(git rev-list --count $range)"
+          echo "$count commit(s): $range"
+          if [[ "$count" -gt 0 ]]; then echo "range=$range" >>"$GITHUB_OUTPUT"; fi
+      # Commit messages and file names too; an author or committer mail that is not a no-reply
+      # address is only a warning here (outside contributors use their own mail legitimately).
+      - name: No secrets in the commits of the range (rules above, pinned fixtures)
+        if: steps.range.outputs.range != ''
+        env:
+          RANGE: ${{ steps.range.outputs.range }}
+        run: |
+          read -r -a revs <<<"$RANGE"
+          bash scripts/check-no-secrets.sh --commits "${revs[@]}"
+      # gitleaks' default rules (provider tokens, generic keys) on the same commits, with the
+      # narrow exceptions of .gitleaks.toml. The release tarball is pinned by version and
+      # SHA-256 (taken from the release's checksums file), like scripts/release-tools.sh pins
+      # the AppImage tools: a moved or replaced download fails here. Needs no token.
+      - name: Gitleaks on the commits of the range
+        if: steps.range.outputs.range != ''
+        env:
+          RANGE: ${{ steps.range.outputs.range }}
+          GITLEAKS_VERSION: 8.30.1
+          GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+        run: |
+          dir="$(mktemp -d)"
+          tarball="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          curl -fsSL --retry 3 --connect-timeout 10 --max-time 60 --proto '=https' --proto-redir '=https' \
+            -o "$dir/$tarball" "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/$tarball" \
+            || { echo "::error::gitleaks download failed (network?): rerun the job"; exit 1; }
+          echo "$GITLEAKS_SHA256  $dir/$tarball" | sha256sum --check --strict -
+          tar -xzf "$dir/$tarball" -C "$dir" gitleaks
+          "$dir/gitleaks" git --config .gitleaks.toml --log-opts="$RANGE" \
+            --redact --no-banner --verbose .
