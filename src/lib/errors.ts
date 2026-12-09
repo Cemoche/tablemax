@@ -65,6 +65,18 @@ export function isConfirmationRequired(e: AppError): boolean {
 }
 
 /**
+ * A structure commit refused because the preview the backend plans now (statements, notes,
+ * all or nothing) is not the one that was approved: the table changed since and nothing
+ * ran. Preview again.
+ * (Message: `STRUCTURE_CHANGED` in src-tauri/src/manager.rs.)
+ */
+export function isStructureChanged(e: AppError): boolean {
+  return (
+    e.kind === "invalid" && e.message === "the table changed since this commit was reviewed: review the changes again"
+  );
+}
+
+/**
  * The statement indices a `confirmationRequired` message names. Tolerant: an
  * unparsable message (or an out-of-range index) means every statement needs it.
  */
