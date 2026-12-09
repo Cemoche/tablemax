@@ -77,16 +77,16 @@ pub(super) fn backstop_after(timeout: Duration) -> Duration {
     timeout + BACKSTOP_GRACE.min(timeout)
 }
 
-/// The engines a board runs on: those `readonly::run` has read-only rules for.
+/// The engines a board runs on: those `readonly::run` has read-only rules for. The
+/// refusals are `boards::validate`'s, so a board that cannot be saved cannot run either.
 fn board_dialect(kind: DriverKind) -> AppResult<Dialect> {
-    match (kind, kind.dialect()) {
-        (_, Some(d @ (Dialect::Postgres | Dialect::MySql | Dialect::Sqlite))) => Ok(d),
-        // SQL now, but no read-only path yet.
-        (DriverKind::ClickHouse, _) | (_, Some(Dialect::SqlServer)) => Err(AppError::new(
-            ErrorKind::Invalid,
-            readonly::ENGINE_NOT_SUPPORTED,
-        )),
-        (_, None) => Err(AppError::new(ErrorKind::Invalid, boards::NO_SQL_BOARDS)),
+    let refused = |message: &str| Err(AppError::new(ErrorKind::Invalid, message));
+    match kind.dialect() {
+        Some(d @ (Dialect::Postgres | Dialect::MySql | Dialect::Sqlite)) => Ok(d),
+        // SQL, but no read-only path yet.
+        Some(Dialect::SqlServer) => refused(boards::NO_SQL_SERVER_BOARDS),
+        Some(Dialect::ClickHouse) => refused(boards::NO_BOARDS_ON_ENGINE),
+        None => refused(boards::NO_SQL_BOARDS),
     }
 }
 
@@ -147,10 +147,10 @@ fn is_server_timeout(dialect: Dialect, e: &AppError) -> bool {
 /// may fix the schema or the grants, and the board retries slowly.
 fn is_read_only_refusal(dialect: Dialect, e: &AppError) -> bool {
     match dialect {
-        Dialect::Postgres => e.sqlstate() == Some("25006"),
+        Dialect::Postgres => e.sqlstate.as_deref() == Some("25006"),
         Dialect::MySql => matches!(e.code, Some(1792 | 1290)),
         Dialect::Sqlite => e.code.is_some_and(|c| c & 0xff == 8),
-        Dialect::SqlServer => false,
+        Dialect::SqlServer | Dialect::ClickHouse => false,
     }
 }
 
@@ -204,8 +204,8 @@ impl SessionManager {
     /// connection (through the workspace's tunnel, keyring rules of a SQL session; SQLite:
     /// the file opened read-only), checked by `readonly::prepare` (refused settings: closed,
     /// error returned), registered as a board session. `Invalid` before connecting for an
-    /// engine without a read-only path (SQL Server, ClickHouse: `ENGINE_NOT_SUPPORTED`)
-    /// or without SQL (MongoDB, Redis: `NO_SQL_BOARDS`), with
+    /// engine without a read-only path (SQL Server, ClickHouse: the refusals of
+    /// `boards::validate`) or without SQL (MongoDB, Redis: `NO_SQL_BOARDS`), with
     /// [`MAX_BOARD_SESSIONS`] already open, or while the workspace reconnects.
     pub async fn open_board_session(&self, workspace_id: &str) -> AppResult<String> {
         self.open_board(workspace_id).await.map_err(bounded)
@@ -492,10 +492,13 @@ mod tests {
         ] {
             assert!(board_dialect(kind).is_ok(), "{kind:?}");
         }
-        for kind in [DriverKind::SqlServer, DriverKind::ClickHouse] {
+        for (kind, message) in [
+            (DriverKind::SqlServer, boards::NO_SQL_SERVER_BOARDS),
+            (DriverKind::ClickHouse, boards::NO_BOARDS_ON_ENGINE),
+        ] {
             let e = board_dialect(kind).unwrap_err();
             assert_eq!(e.kind, ErrorKind::Invalid);
-            assert_eq!(e.message, readonly::ENGINE_NOT_SUPPORTED, "{kind:?}");
+            assert_eq!(e.message, message, "{kind:?}");
         }
         for kind in [DriverKind::MongoDb, DriverKind::Redis] {
             let e = board_dialect(kind).unwrap_err();

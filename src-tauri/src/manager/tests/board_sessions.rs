@@ -870,14 +870,8 @@ async fn board_session_needs_a_supported_engine() {
     ));
     insert_stub_workspace(&fx.mgr, "w-kind", browse);
     for (kind, message) in [
-        (
-            DriverKind::SqlServer,
-            crate::driver::readonly::ENGINE_NOT_SUPPORTED,
-        ),
-        (
-            DriverKind::ClickHouse,
-            crate::driver::readonly::ENGINE_NOT_SUPPORTED,
-        ),
+        (DriverKind::SqlServer, crate::boards::NO_SQL_SERVER_BOARDS),
+        (DriverKind::ClickHouse, crate::boards::NO_BOARDS_ON_ENGINE),
         (DriverKind::MongoDb, crate::boards::NO_SQL_BOARDS),
         (DriverKind::Redis, crate::boards::NO_SQL_BOARDS),
     ] {
