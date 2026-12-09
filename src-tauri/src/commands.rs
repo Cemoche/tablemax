@@ -18,8 +18,8 @@ use crate::driver::meta::TableInfo;
 use crate::driver::mongo::bson_value::DocFormat;
 use crate::driver::mongo::query::{DocumentPage, DocumentQuery};
 use crate::driver::processes::{KillAction, KillOutcome, KillStatement, KillTarget, ProcessList};
-use crate::driver::query::{Filter, FilterCombine, WherePreview};
-use crate::driver::{DbObject, ObjectRef, PageRequest, ResultSet, RowCount};
+use crate::driver::query::{Filter, FilterCombine, TablePage, WherePreview};
+use crate::driver::{DbObject, ObjectRef, PageRequest, RowCount};
 use crate::error::{AppError, AppResult, ErrorKind};
 use crate::history::HistoryEntry;
 use crate::import::{ImportPreview, ImportResult};
@@ -272,8 +272,8 @@ pub async fn table_page(
     state: State<'_, SessionManager>,
     workspace_id: String,
     request: PageRequest,
-) -> AppResult<ResultSet> {
-    state.table_page(&workspace_id, &request).await
+) -> AppResult<TablePage> {
+    state.table_page_keyed(&workspace_id, &request).await
 }
 
 /// `filters` may be omitted (no filter), `combine` too (AND). The exact count threshold
@@ -1748,6 +1748,30 @@ pub async fn board_save(
 #[tauri::command]
 pub async fn board_delete(state: State<'_, SessionManager>, board_id: String) -> AppResult<()> {
     state.board_delete(&board_id).await
+}
+
+/// Opens the dedicated read-only session of a board tab, on the workspace's current
+/// database. Closed by `sql_session_close`, stopped by `sql_cancel`; nothing else runs on it.
+#[tauri::command]
+pub async fn board_session_open(
+    state: State<'_, SessionManager>,
+    workspace_id: String,
+) -> AppResult<String> {
+    state.open_board_session(&workspace_id).await
+}
+
+/// Runs one widget query on a board session: the text is checked like a saved widget's
+/// (one read, no side-effect function) and run in a read-only transaction with the
+/// widget time limit. `invalid`: it will not run as it is; `confirmationRequired`: the
+/// connection confirms every query and `confirmed` is false.
+#[tauri::command]
+pub async fn board_query(
+    state: State<'_, SessionManager>,
+    session_id: String,
+    sql: String,
+    confirmed: bool,
+) -> AppResult<crate::driver::StatementOutcome> {
+    state.board_query(&session_id, &sql, confirmed).await
 }
 
 // ---- Completion catalog, routines and database switching ----

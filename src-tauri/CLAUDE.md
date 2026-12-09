@@ -16,7 +16,11 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   table metadata (`TableInfo`: columns, keys, indexes, foreign keys, row key). `query.rs`: parameterized
   grid statements (`Statement`/`SqlParam`, filters, page and capped filtered count).
   `dml.rs`: row changes from the grid (`RowChange` → UPDATE/INSERT/DELETE, display-only
-  preview, full cell value statements); `Session::apply` runs them in one transaction.
+  preview, full cell value statements); `Session::apply` runs them in one transaction
+  (`apply_probed`: an UPDATE / DELETE that touched no row is probed there, a row still
+  present was skipped by a trigger or rule). SQLite rows whose key holds NULL are found
+  by their rowid (`query::rowid_fallback`: pages select it, `TablePage.row_ids` hands it
+  over apart from the columns).
   `processes.rs`: server processes (Process List) through the `Session` trait: `list`
   (PostgreSQL `pg_stat_activity`, MySQL / MariaDB `SHOW FULL PROCESSLIST`, never the
   listing session itself), `kill_sql` / `kill` on typed `KillTarget { id, started }` (no
@@ -81,13 +85,23 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   (`SessionManager::open_job_session`); closing a workspace cancels its jobs first.
 - `manager.rs` — `SessionManager`: open workspaces, dedicated SQL sessions, batches,
   cancellation, secret resolution; document reads (`documents_*`) on the browse
-  connection, cancelled per collection by `documents_cancel` (same contract as `cancel`).
+  connection, cancelled per collection by `documents_cancel` (same contract as `cancel`). `manager/board_sessions.rs`:
+  metrics board sessions (registered with the SQL sessions, marked: `sql_entry` refuses
+  them, so only `board_query`, `cancel` and `close_sql_session` reach one; SQLite opened
+  read-only; at most `MAX_BOARD_SESSIONS` per workspace; closed with the workspace, by a
+  reconnect and by a database switch) and `board_query` (the text checked like a saved
+  widget, `boards::check_widget_sql`; safe mode per call; one query at a time;
+  `readonly::run` with a backstop that cancels and never drops it; answers at once when
+  the session is taken away; time limits → `Query` `WIDGET_TIMED_OUT`, read-only refusals
+  of the database → `Invalid`; bounded messages, capped cells; no history).
 - `store.rs` — `ConnectionStore`: local SQLite `app.db` (connections without secrets).
   Migrations are appended to `MIGRATIONS` (never edited or reordered) and stay additive;
   a `user_version` higher than the build knows is left alone.
 - `boards.rs` — metrics boards: wire types, shared limits (`src/lib/board-limits.json`),
-  validation of a whole board (every widget query one read in the connection's dialect,
-  bounds, overlaps; SQL Server refused until `readonly` has a T-SQL path) and storage in `app.db` (`boards`, names unique per connection,
+  validation of a whole board (every widget query one read in the connection's dialect
+  with the check `board_query` repeats, `check_widget_sql`; bounds, overlaps; SQL Server
+  refused until `readonly` has a T-SQL path; a refusal names the widget and carries its
+  id, `widgetId`) and storage in `app.db` (`boards`, names unique per connection,
   optimistic saves on `updatedAt`, deleted with the connection).
 - `safety.rs` — safe mode: statement classification (read / write, strict and fail-safe),
   effective mode per connection (prod defaults to confirm writes), which statements of a
@@ -152,10 +166,13 @@ pinned to an exact version in `Cargo.toml` because of that guard.
 ## Errors
 
 - Every fallible path returns `AppResult<T>` = `Result<T, AppError>`.
-- `AppError { kind, message }` (plus optional `host` for host key errors), serialized as
-  `{"kind": "...", "message": "..."}`. Kinds (`ErrorKind`): `Connection`, `Auth`, `Query`,
-  `Cancelled`, `ConnectionLost`, `NotFound`, `Secret`, `Io`, `Invalid`, `HostKeyUnknown`,
-  `HostKeyChanged`, `OpenInOtherWindow`, `ConfirmationRequired`. Pick the kind the frontend should branch on; a
+- `AppError { kind, message }` (plus optional `host` for host key errors and `widgetId`
+  for a board save refusal), serialized as `{"kind": "...", "message": "..."}`. `code`
+  (MySQL / MariaDB error number, SQLite extended result code) and `sqlstate` are kept by
+  the drivers for backend decisions and never serialized. Kinds (`ErrorKind`):
+  `Connection`, `Auth`, `Query`, `Cancelled`, `ConnectionLost`, `NotFound`, `Secret`,
+  `Io`, `Invalid`, `HostKeyUnknown`, `HostKeyChanged`, `OpenInOtherWindow`,
+  `ConfirmationRequired`. Pick the kind the frontend should branch on; a
   new kind also goes into `ErrorKind` in `src/lib/types.ts`.
 - `ConfirmationRequired`: `execute_batch` refuses an unconfirmed batch on a protected
   connection before anything of it runs (message: the indices to confirm). Grid commits

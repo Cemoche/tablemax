@@ -47,6 +47,11 @@ export interface AppError {
    * ~/.ssh/config) whose key was checked. Absent on every other error.
    */
   host?: string;
+  /**
+   * An `invalid` board save (`boardSave`) only: the id of the widget the message is
+   * about (for two widgets that overlap, the later one). Absent on every other error.
+   */
+  widgetId?: string;
 }
 
 export type CellValue =
@@ -274,6 +279,18 @@ export interface ResultSet {
   rows: CellValue[][];
   /** The statement produced more than MAX_RESULT_ROWS rows; only the first ones are here. */
   truncated: boolean;
+  /** Table pages only (`table_page`), when some rows may need it: see RowIds. */
+  rowIds?: RowIds;
+}
+
+/**
+ * The rowid of each row of a table page, apart from its columns: a SQLite table whose row
+ * key may hold NULL (a primary key that is not an INTEGER PRIMARY KEY can). A row with a
+ * NULL key value is found by it: its RowKey ends with `[column, value]`.
+ */
+export interface RowIds {
+  column: string;
+  values: CellValue[];
 }
 
 export interface StatementOutcome {

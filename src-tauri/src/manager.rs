@@ -53,7 +53,7 @@ use crate::driver::catalog::{CATALOG_TTL, Catalog, CatalogCache, DbRoutine};
 use crate::driver::ddl::{self, AlterOp, DdlContext, DdlPlan, StructureOutcome, StructurePreview};
 use crate::driver::dml::{
     ApplyOutcome, RowChange, RowKey, STALE_ROW, build_cell_size, build_cell_value, build_change,
-    render_preview, suggests_schema_change,
+    build_probe, nothing_sent, render_preview, suggests_schema_change,
 };
 use crate::driver::cancel::StatementCancel;
 use crate::driver::graph::SchemaGraph;
@@ -64,8 +64,8 @@ use crate::driver::meta::TableInfo;
 use crate::driver::mongo::bson_value::DocFormat;
 use crate::driver::mongo::query::{DocumentPage, DocumentQuery};
 use crate::driver::query::{
-    Filter, FilterCombine, Statement, WherePreview, build_filtered_count, build_page, read_count,
-    where_preview,
+    Filter, FilterCombine, Statement, TablePage, WherePreview, build_filtered_count, build_page,
+    read_count, split_row_ids, where_preview,
 };
 use crate::driver::{
     self, AnySession, Canceller, Capabilities, ConnectParams, Dialect, DocumentSession, DriverKind,
@@ -91,6 +91,9 @@ use crate::traffic::{RateWindow, Throughput, Traffic};
 use crate::transfer::jobs::Transfers;
 use crate::value::{CellValue, MAX_EDIT_BYTES, filtered_count_cap};
 
+mod board_sessions;
+pub use board_sessions::{BOARD_QUERY_RUNNING, BOARD_SESSION_CLOSED, MAX_BOARD_SESSIONS};
+
 /// `changes_apply` while another commit of the same workspace is running.
 pub const COMMIT_ALREADY_RUNNING: &str = "a commit is already running in this workspace";
 /// `reconnect_workspace` while a grid commit of the workspace is running.
@@ -106,6 +109,9 @@ pub const DATABASE_SWITCHED: &str =
 pub const CANCEL_RESEND_INTERVAL: Duration = Duration::from_millis(100);
 /// Upper bound on how long `cancel` keeps re-sending.
 pub const CANCEL_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a commit that sent nothing waits for a fresh browse connection to send its
+/// statements once more (`changes_apply`); past it, the outcome says nothing was written.
+pub const RETRY_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 /// Upper bound on waiting for a connection to close: a driver's close may wait for the
 /// statement in flight (MySQL takes the connection lock), which may ignore its cancel.
 /// Closing a busy session first cancels (up to [`CANCEL_TIMEOUT`]), so it takes up to
@@ -404,6 +410,9 @@ struct SqlSession {
     /// Cancel loops still alive on this session (they may outlive their batch while a
     /// re-sent cancel is in flight); a new batch waits for them before its first statement.
     resend_loops: AtomicUsize,
+    /// A metrics board session (`board_sessions.rs`): it only runs `board_query`, and
+    /// nothing but `board_query`, `cancel` and `close_sql_session` reaches it.
+    board: Option<board_sessions::BoardSession>,
     /// Process List: what the last `processes_list` on this session read, the only
     /// processes a kill through it may target. Short lock, never held across `.await`.
     listed: Mutex<processes::Listed>,
@@ -417,6 +426,7 @@ impl SqlSession {
             session,
             current: Mutex::new(None),
             resend_loops: AtomicUsize::new(0),
+            board: None,
             listed: Mutex::new(processes::Listed::default()),
         }
     }
@@ -482,6 +492,9 @@ impl Drop for EndResendLoop<'_> {
 struct State {
     workspaces: HashMap<String, Workspace>,
     sessions: HashMap<String, Arc<SqlSession>>,
+    /// Board sessions being opened, by workspace id: each holds a slot of
+    /// `MAX_BOARD_SESSIONS` from before it connects (`board_sessions.rs`).
+    board_reservations: HashMap<String, usize>,
     /// The window (label) each open workspace belongs to, by workspace id: written with
     /// the workspace ([`Opening::settle`], the only place a workspace is inserted) and
     /// removed with it ([`State::take_workspace`]). A workspace without an entry cannot
@@ -619,6 +632,9 @@ pub struct SessionManager {
     /// its identity check ([`Self::bound_secret`]): a read never sees a connection half
     /// saved, its old identity with its new secret.
     identity: Arc<Mutex<()>>,
+    /// Server-side time limit of a board query (`readonly::WIDGET_TIMEOUT`; tests shorten
+    /// it, see `board_sessions.rs`).
+    widget_timeout: Duration,
 }
 
 /// Takes the connection identity lock ([`SessionManager::identity`]).
@@ -1091,6 +1107,7 @@ impl SessionManager {
             transfers: Arc::new(Transfers::new()),
             doc_reads: DocReads::default(),
             identity: Arc::default(),
+            widget_timeout: driver::readonly::WIDGET_TIMEOUT,
         }
     }
 
@@ -1136,7 +1153,23 @@ impl SessionManager {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// A SQL session for statements of any kind: a board session is refused
+    /// (`boards::BOARD_SESSION_ONLY`) before anything is sent, so a command added later
+    /// cannot reuse one by mistake (its session default is read-only; see
+    /// `board_sessions.rs`).
     fn sql_entry(&self, session_id: &str) -> AppResult<Arc<SqlSession>> {
+        let entry = self.any_entry(session_id)?;
+        if entry.board.is_some() {
+            return Err(AppError::new(
+                ErrorKind::Invalid,
+                boards::BOARD_SESSION_ONLY,
+            ));
+        }
+        Ok(entry)
+    }
+
+    /// A SQL session of either kind (query or board): for cancel and close only.
+    fn any_entry(&self, session_id: &str) -> AppResult<Arc<SqlSession>> {
         self.state()
             .sessions
             .get(session_id)
@@ -2041,7 +2074,7 @@ impl SessionManager {
         workspace_id: &str,
         obj: &ObjectRef,
         changes: &[RowChange],
-    ) -> AppResult<(Arc<dyn Session>, Vec<Statement>)> {
+    ) -> AppResult<(Arc<dyn Session>, Arc<TableInfo>, Vec<Statement>)> {
         let info = self.table_info(workspace_id, obj).await?;
         let browse = self.browse(workspace_id).await?;
         let d = browse.dialect();
@@ -2053,7 +2086,7 @@ impl SessionManager {
                     .map_err(|e| AppError::new(e.kind, format!("change {i}: {}", e.message)))
             })
             .collect::<AppResult<Vec<_>>>()?;
-        Ok((browse, stmts))
+        Ok((browse, info, stmts))
     }
 
     /// The SQL of each change with its values as literals, for display only.
@@ -2063,7 +2096,7 @@ impl SessionManager {
         obj: &ObjectRef,
         changes: &[RowChange],
     ) -> AppResult<Vec<String>> {
-        let (browse, stmts) = self.build_changes(workspace_id, obj, changes).await?;
+        let (browse, _, stmts) = self.build_changes(workspace_id, obj, changes).await?;
         let d = browse.dialect();
         // MySQL / MariaDB under a known NO_BACKSLASH_ESCAPES: `\` is shown single (#44).
         let escapes = d != Dialect::MySql || browse.backslash_escapes().await;
@@ -2079,8 +2112,14 @@ impl SessionManager {
     /// change drops the table's cached metadata. [`Self::changes_cancel`] interrupts it:
     /// everything is rolled back and the result is `Cancelled`. A lost connection is
     /// returned as `ConnectionLost`, an interrupted COMMIT as `Connection` (outcome
-    /// unknown either way) and the browse connection is rebuilt by the next call; a write
-    /// is never retried.
+    /// unknown either way) and the browse connection is rebuilt by the next call. A write
+    /// is never retried once a change may have reached the server; a connection found lost
+    /// before any change was sent (a server that closed it while it was idle: MySQL /
+    /// MariaDB only learn it then) is rebuilt and the same statements run once more on the
+    /// new one, under the confirmation already given, the commit slot still held, unless
+    /// the commit was cancelled meanwhile. If that is not possible either, the outcome says
+    /// nothing was written (`dml::NOTHING_SENT`). An UPDATE / DELETE that touched no row
+    /// although its row is there was skipped by the database (`dml::SKIPPED_ROW`).
     ///
     /// Safe mode: every change is a write. Unless `confirmed`, a non-empty commit the
     /// workspace's effective mode wants confirmed is refused with `ConfirmationRequired`
@@ -2114,25 +2153,96 @@ impl SessionManager {
             workspace_id,
             ctl: ctl.clone(),
         };
-        let (browse, stmts) = self.build_changes(workspace_id, obj, changes).await?;
-        *ctl.canceller.lock().unwrap_or_else(|e| e.into_inner()) = Some(browse.canceller());
-        if ctl.cancel_requested.load(SeqCst) {
-            return Err(AppError::new(ErrorKind::Cancelled, "commit cancelled"));
-        }
+        let (browse, info, stmts) = self.build_changes(workspace_id, obj, changes).await?;
+        let d = browse.dialect();
+        let probes = changes
+            .iter()
+            .map(|c| build_probe(d, &info, c))
+            .collect::<AppResult<Vec<_>>>()?;
         let expect_one: Vec<bool> = changes.iter().map(RowChange::expects_one_row).collect();
-        let outcome = match browse.apply(&stmts, &expect_one).await {
-            Ok(outcome) => outcome,
-            Err(e) => {
-                if e.kind == ErrorKind::ConnectionLost {
-                    self.mark_browse_lost(workspace_id, browse.as_ref());
-                }
-                return Err(e);
-            }
-        };
+        // The database the statements were built for, while `browse` is the workspace's.
+        let built_for = self.browse_database(workspace_id, browse.as_ref());
+        let mut outcome = self
+            .apply_on(workspace_id, &ctl, &browse, &stmts, &expect_one, &probes)
+            .await?;
+        // Nothing reached the server: the same statements, once, on a fresh connection to
+        // the same database, and only while the lost connection is still the workspace's
+        // (a connection replaced meanwhile may point elsewhere: no retry then).
+        if nothing_sent(&outcome)
+            && let Some(database) = built_for
+            && self.browse_database(workspace_id, browse.as_ref()).as_ref() == Some(&database)
+            && let Some(fresh) = self.retry_browse(workspace_id, &ctl).await?
+            && fresh.dialect() == d
+            && self.browse_database(workspace_id, fresh.as_ref()) == Some(database)
+        {
+            outcome = self
+                .apply_on(workspace_id, &ctl, &fresh, &stmts, &expect_one, &probes)
+                .await?;
+        }
         if outcome.error.as_ref().is_some_and(suggests_schema_change) {
             self.invalidate_table_info(workspace_id, obj);
         }
         Ok(outcome)
+    }
+
+    /// One attempt of [`Self::changes_apply`] on `browse`: the commit's cancel goes to it
+    /// from now on, and a lost connection marks it for the next call to rebuild.
+    async fn apply_on(
+        &self,
+        workspace_id: &str,
+        ctl: &ApplyCtl,
+        browse: &Arc<dyn Session>,
+        stmts: &[Statement],
+        expect_one: &[bool],
+        probes: &[Option<Statement>],
+    ) -> AppResult<ApplyOutcome> {
+        *ctl.canceller.lock().unwrap_or_else(|e| e.into_inner()) = Some(browse.canceller());
+        if ctl.cancel_requested.load(SeqCst) {
+            return Err(AppError::new(ErrorKind::Cancelled, "commit cancelled"));
+        }
+        let out = browse.apply_probed(stmts, expect_one, probes).await;
+        let lost = match &out {
+            Ok(o) => nothing_sent(o),
+            Err(e) => e.kind == ErrorKind::ConnectionLost,
+        };
+        if lost {
+            self.mark_browse_lost(workspace_id, browse.as_ref());
+        }
+        out
+    }
+
+    /// The workspace's database (`switch_database`; `None` inside: the configured one)
+    /// while `session` is still its browse connection; `None` once it was replaced or the
+    /// workspace closed.
+    fn browse_database(
+        &self,
+        workspace_id: &str,
+        session: &dyn SessionBase,
+    ) -> Option<Option<String>> {
+        let st = self.state();
+        let ws = st.workspaces.get(workspace_id)?;
+        std::ptr::addr_eq(ws.browse.base(), session).then(|| ws.database.clone())
+    }
+
+    /// The browse connection rebuilt for a commit's retry ([`Self::browse`]), or `None`
+    /// when it cannot be had within [`RETRY_CONNECT_TIMEOUT`]. A cancel of the commit
+    /// drops the connect at once (`Cancelled`: nothing was sent).
+    async fn retry_browse(
+        &self,
+        workspace_id: &str,
+        ctl: &ApplyCtl,
+    ) -> AppResult<Option<Arc<dyn Session>>> {
+        let cancelled = async {
+            while !ctl.cancel_requested.load(SeqCst) {
+                tokio::time::sleep(CANCEL_RESEND_INTERVAL).await;
+            }
+        };
+        tokio::select! {
+            fresh = tokio::time::timeout(RETRY_CONNECT_TIMEOUT, self.browse(workspace_id)) => {
+                Ok(fresh.ok().and_then(Result::ok))
+            }
+            () = cancelled => Err(AppError::new(ErrorKind::Cancelled, "commit cancelled")),
+        }
     }
 
     /// Cancels the workspace's commit in flight, of rows or of structure
@@ -2187,12 +2297,24 @@ impl SessionManager {
     /// One page of a table or view (filters, order, limit) through the browse connection,
     /// built from the cached metadata.
     pub async fn table_page(&self, workspace_id: &str, req: &PageRequest) -> AppResult<ResultSet> {
+        Ok(self.table_page_keyed(workspace_id, req).await?.result)
+    }
+
+    /// [`Self::table_page`] with the rows' rowids apart from the columns, for a SQLite
+    /// table whose row key may hold NULL (`query::rowid_fallback`): what the grid edits
+    /// such a row by.
+    pub async fn table_page_keyed(
+        &self,
+        workspace_id: &str,
+        req: &PageRequest,
+    ) -> AppResult<TablePage> {
         let info = self.table_info(workspace_id, &req.object).await?;
         self.on_browse(workspace_id, |browse| {
             let info = info.clone();
             async move {
-                let stmt = build_page(browse.dialect(), &info, req)?;
-                browse.query(&stmt).await
+                let d = browse.dialect();
+                let stmt = build_page(d, &info, req)?;
+                Ok(split_row_ids(d, &info, browse.query(&stmt).await?))
             }
         })
         .await
@@ -2659,7 +2781,7 @@ impl SessionManager {
     /// statement returned, an error when it still runs at [`CANCEL_TIMEOUT`] (the batch
     /// still stops after it).
     pub async fn cancel(&self, session_id: &str) -> AppResult<()> {
-        let entry = self.sql_entry(session_id)?;
+        let entry = self.any_entry(session_id)?;
         request_cancel(&entry).await
     }
 
@@ -3254,6 +3376,20 @@ impl SessionManager {
         Ok(fresh)
     }
 
+    /// `Invalid` ([`RECONNECT_DURING_COMMIT`]) while a commit (rows or structure) runs in
+    /// the workspace: its browse connection must not be replaced under it.
+    fn refuse_during_commit(&self, workspace_id: &str) -> AppResult<()> {
+        let st = self.state();
+        let ws = st
+            .workspaces
+            .get(workspace_id)
+            .ok_or_else(|| workspace_not_found(workspace_id))?;
+        if ws.applying.is_some() {
+            return Err(AppError::new(ErrorKind::Invalid, RECONNECT_DURING_COMMIT));
+        }
+        Ok(())
+    }
+
     /// Functions and procedures of `schema` (every user schema when `None` on PostgreSQL).
     pub async fn routines_list(
         &self,
@@ -3276,10 +3412,14 @@ impl SessionManager {
     /// workspace's browse connection to `database` (same host, user, TLS, secrets
     /// already held by the workspace, same SSH tunnel). SQL
     /// sessions opened from now on use it too; the ones already open keep their
-    /// connection and database. The workspace's cached catalogs are dropped.
+    /// connection and database, except board sessions, which are closed (a board follows
+    /// the workspace's database). The workspace's cached catalogs are dropped.
     ///
     /// MySQL / MariaDB / SQLite have no such switch (they change schema, as before):
-    /// Invalid. A database that does not exist is NotFound and nothing changes.
+    /// Invalid. A database that does not exist is NotFound and nothing changes. Refused
+    /// with `Invalid` ([`RECONNECT_DURING_COMMIT`]) while a commit runs in the workspace,
+    /// before connecting and again when swapping: the commit's statements stay on the
+    /// database they were built for.
     pub async fn switch_database(
         &self,
         workspace_id: &str,
@@ -3295,6 +3435,7 @@ impl SessionManager {
         if database.trim().is_empty() {
             return Err(AppError::new(ErrorKind::Invalid, "database name is empty"));
         }
+        self.refuse_during_commit(workspace_id)?;
         self.unbind_stale_keyring(&mut r).await?;
         // The slot lock also serializes concurrent switches and browse reconnects.
         let mut current = r.slot.lock().await;
@@ -3323,9 +3464,17 @@ impl SessionManager {
             Some(&r.traffic),
         )
         .await?;
+        // A commit that started while this one connected keeps its connection: checked
+        // under the state lock the commit takes its slot under, in the same step as the
+        // swap, so none can start in between.
+        let mut during_commit = false;
         let swapped = {
             let mut st = self.state();
-            st.workspaces.get_mut(workspace_id).map(|ws| {
+            st.workspaces.get_mut(workspace_id).and_then(|ws| {
+                if ws.applying.is_some() {
+                    during_commit = true;
+                    return None;
+                }
                 ws.browse_tunnel = tunnel;
                 ws.browse_lost = false;
                 ws.database = Some(database.to_string());
@@ -3333,20 +3482,28 @@ impl SessionManager {
                 // `public.users` must not reuse this one's columns and row key.
                 ws.table_info.clear();
                 ws.table_info_gen += 1;
-                (
+                Some((
                     std::mem::replace(&mut ws.browse, fresh.clone()),
                     ws.config.id.clone(),
-                )
+                ))
             })
         };
         drop(current);
+        if during_commit {
+            let _ = close_bounded(fresh).await;
+            return Err(AppError::new(ErrorKind::Invalid, RECONNECT_DURING_COMMIT));
+        }
         let Some((old, connection_id)) = swapped else {
             // The workspace was closed while we were connecting.
             let _ = close_bounded(fresh).await;
             return Err(workspace_not_found(workspace_id));
         };
+        // Board sessions follow the workspace's database (spec M3): closed, reopened by
+        // the board on the new one.
+        let boards = board_sessions::take(&mut self.state(), workspace_id);
         self.catalogs.invalidate(workspace_id);
         let _ = close_bounded(old).await;
+        board_sessions::shut_down(boards).await;
         Ok(WorkspaceInfo {
             workspace_id: workspace_id.to_string(),
             connection_id,
@@ -3913,6 +4070,7 @@ mod tests {
     };
     use crate::value::{CellValue, EXACT_COUNT_THRESHOLD};
 
+    mod board_sessions;
     /// Process List commands, on fake sessions.
     mod process_list;
 
