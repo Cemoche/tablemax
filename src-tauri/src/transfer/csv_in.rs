@@ -13,8 +13,10 @@
 //!   line the record starts on (1 = the first line of the file). Nothing is padded, cut
 //!   or replaced. After an error the reader keeps returning that error.
 //! - **Bounded.** The file is read through one 64 KiB buffer; a record holds at most
-//!   [`MAX_RECORD_BYTES`] of field text and [`MAX_FIELDS`] fields, so a quote left open or
-//!   a file without line breaks stops there instead of filling the memory.
+//!   [`MAX_RECORD_BYTES`] of field text and [`MAX_FIELDS`] fields, and at most
+//!   [`MAX_RECORD_BYTES`] of empty lines are skipped in front of it, so a quote left open,
+//!   a file without line breaks or a file of nothing but line breaks stops there: one
+//!   call never reads the whole file. A preview reads at most [`PREVIEW_INPUT_BYTES`].
 //! - **Two encodings**, UTF-8 and Windows-1252 ([`decode_windows_1252`], no encoding
 //!   crate). A UTF-8 byte order mark is skipped; a UTF-16 or UTF-32 one is refused.
 //!   [`detect`] picks UTF-8 when the sample is valid UTF-8 and falls back to Windows-1252
@@ -22,7 +24,8 @@
 //!
 //! Line breaks: LF, CRLF and a lone CR each end a record outside quotes and count as one
 //! physical line; inside quotes they are kept as written. Lines that are entirely empty
-//! are skipped.
+//! are skipped. A quote opens a quoted field only as the first character of the field:
+//! anywhere else (`5" disk`, ` "x"`) it is an ordinary character, kept as written.
 //!
 //! The parser is written here rather than taken from the `csv` crate the plan named: that
 //! crate grows a record without limit, ends an unclosed quoted field silently at the end
@@ -31,7 +34,9 @@
 //! whatever this parser accepts is read exactly as `csv-core` (the parser of that crate)
 //! reads it.
 //!
-//! Everything here blocks (file reads): call it from `spawn_blocking`.
+//! Everything here blocks (file reads): call it from `spawn_blocking`. There is no cancel
+//! hook: a caller checks its own flag between two records, and the limits above bound the
+//! time one call can take.
 
 use std::collections::HashSet;
 use std::fmt;
@@ -59,7 +64,11 @@ pub const MAX_FIELDS: usize = 16_384;
 /// A previewed field or header name is cut to this many characters (display only).
 pub const PREVIEW_FIELD_CHARS: usize = 1_000;
 
-/// A preview stops adding rows once the text it keeps is above this.
+/// Most bytes of the file a preview reads, whatever the number of rows asked for.
+pub const PREVIEW_INPUT_BYTES: u64 = 16 * 1024 * 1024;
+
+/// A preview stops adding rows once what it keeps (text and one `String` per field) is
+/// above this.
 const PREVIEW_MAX_BYTES: usize = 8 * 1024 * 1024;
 /// Size of the one buffer the file is read through.
 const READ_BUF: usize = 64 * 1024;
@@ -71,6 +80,7 @@ const NOT_UTF8: &str = "not valid UTF-8 (try Windows-1252)";
 const NUL_BYTE: &str =
     "a NUL byte: the file is not UTF-8 or Windows-1252 text (UTF-16 is not supported)";
 const UNCLOSED_QUOTE: &str = "a quoted field is never closed";
+const NOT_A_FILE: &str = "this is not a regular file";
 const TEXT_AFTER_QUOTE: &str = "text after a closing quote";
 const UTF16_FILE: &str = "this file is UTF-16 or UTF-32 text: only UTF-8 and Windows-1252 files can be read, save it as UTF-8";
 
@@ -94,19 +104,21 @@ pub struct CsvReadOptions {
 }
 
 impl CsvReadOptions {
-    /// The delimiter is one ASCII character other than the quote, CR and LF; the quote is
-    /// `"` or `'`.
+    /// The quote is `"` or `'`. The delimiter is one ASCII character that is not the
+    /// quote, a letter, a digit or a control character other than tab (so never CR, LF or
+    /// NUL: with NUL as the delimiter a UTF-16 file would pass for text).
     pub fn check(&self) -> AppResult<()> {
         if self.quote != '"' && self.quote != '\'' {
             return Err(invalid("the quote character must be \" or '"));
         }
-        if !self.delimiter.is_ascii()
-            || self.delimiter == self.quote
-            || self.delimiter == '\r'
-            || self.delimiter == '\n'
+        let d = self.delimiter;
+        if !d.is_ascii()
+            || d == self.quote
+            || d.is_ascii_alphanumeric()
+            || (d.is_ascii_control() && d != '\t')
         {
             return Err(invalid(
-                "the delimiter must be one ASCII character other than the quote and a line break",
+                "the delimiter must be one ASCII character other than the quote, a letter, a digit and a control character (tab is accepted)",
             ));
         }
         Ok(())
@@ -192,6 +204,10 @@ pub struct CsvPreview {
     /// The first thing among the previewed records that an import would fail on. A wrong
     /// field count keeps the preview going; anything else ends it at that record.
     pub problem: Option<CsvProblem>,
+    /// The preview stopped before the rows asked for because it reached a budget
+    /// ([`PREVIEW_INPUT_BYTES`] of the file read, or the size of what it keeps): the file
+    /// may hold more, and what was not read was not checked.
+    pub truncated: bool,
 }
 
 fn invalid(message: impl Into<String>) -> AppError {
@@ -241,13 +257,17 @@ impl Fail {
 
 #[derive(Debug, Clone, Copy)]
 struct Limits {
+    /// Field text of one record, and line-break bytes of the empty lines in front of it.
     record_bytes: usize,
     fields: usize,
+    /// Bytes of the input a preview reads.
+    preview_bytes: u64,
 }
 
 const LIMITS: Limits = Limits {
     record_bytes: MAX_RECORD_BYTES,
     fields: MAX_FIELDS,
+    preview_bytes: PREVIEW_INPUT_BYTES,
 };
 
 fn size_text(bytes: usize) -> String {
@@ -314,7 +334,8 @@ struct Parser<R> {
     limits: Limits,
     out: Vec<u8>,
     ends: Vec<usize>,
-    /// The last record was ended by the end of the input, not by a line break.
+    /// The last `read_record` ran into the end of the input: what it returned (nothing,
+    /// a record without line break, an unclosed quote) was decided by that end.
     ended_at_eof: bool,
 }
 
@@ -428,14 +449,15 @@ impl<R: Read> Parser<R> {
         self.ended_at_eof = false;
         let mut state = State::RecordStart;
         let mut start = self.line;
+        let mut skipped = 0;
         loop {
             if !self.fill()? {
+                self.ended_at_eof = true;
                 return match state {
                     State::RecordStart => Ok(None),
                     State::Quoted => Err(Fail::at(start, UNCLOSED_QUOTE)),
                     State::FieldStart | State::Unquoted | State::QuoteSeen => {
                         self.end_field(start)?;
-                        self.ended_at_eof = true;
                         Ok(Some(start))
                     }
                 };
@@ -445,6 +467,18 @@ impl<R: Read> Parser<R> {
             match state {
                 State::RecordStart => {
                     if first == b'\r' || first == b'\n' {
+                        // Bounded like a record: a file of line breaks only must not
+                        // keep one call busy for its whole length.
+                        if skipped >= self.limits.record_bytes {
+                            return Err(Fail::at(
+                                start,
+                                format!(
+                                    "more than {} of empty lines",
+                                    size_text(self.limits.record_bytes)
+                                ),
+                            ));
+                        }
+                        skipped += 1;
                         self.take_line_break(first);
                     } else {
                         start = self.line;
@@ -574,13 +608,39 @@ pub fn decode_windows_1252(b: &[u8]) -> String {
     text
 }
 
+/// Opens a file to read and checks ON THE HANDLE that it is a regular file, so that
+/// nothing put at that path in between (a FIFO, a device) is ever read. Returns its size.
 fn open_file(path: &Path) -> AppResult<(File, u64)> {
-    let meta = std::fs::metadata(path).map_err(|e| io_err("could not open the file", e))?;
+    let file = match open_for_reading(path) {
+        Ok(file) => file,
+        // Windows refuses to open a directory at all.
+        Err(_) if path.is_dir() => return Err(invalid(NOT_A_FILE)),
+        Err(e) => return Err(io_err("could not open the file", e)),
+    };
+    let meta = file
+        .metadata()
+        .map_err(|e| io_err("could not open the file", e))?;
     if !meta.is_file() {
-        return Err(invalid("this is not a regular file"));
+        return Err(invalid(NOT_A_FILE));
     }
-    let file = File::open(path).map_err(|e| io_err("could not open the file", e))?;
     Ok((file, meta.len()))
+}
+
+/// Non-blocking, so that a FIFO opens at once (and is then refused as not a regular
+/// file) instead of blocking the thread until somebody writes to it. The flag changes
+/// nothing for a regular file.
+#[cfg(unix)]
+fn open_for_reading(path: &Path) -> std::io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+}
+
+#[cfg(not(unix))]
+fn open_for_reading(path: &Path) -> std::io::Result<File> {
+    File::open(path)
 }
 
 /// The first [`SNIFF_BYTES`] bytes of a file (all of it when it is shorter): what
@@ -661,7 +721,7 @@ fn score_delimiter(head: &[u8], whole: bool, delimiter: char) -> DelimiterCandid
     };
     let limits = Limits {
         record_bytes: SNIFF_BYTES,
-        fields: MAX_FIELDS,
+        ..LIMITS
     };
     let Ok(mut parser) = Parser::new(head, delimiter, '"', limits) else {
         return best;
@@ -751,6 +811,9 @@ fn display_headers(names: Vec<String>) -> (Vec<String>, Vec<HeaderIssue>) {
 /// decode, an unclosed quote, a record above the limits) is reported in
 /// [`CsvPreview::problem`] with what was read before it, so the user can change the
 /// options and look again.
+///
+/// Reads at most [`PREVIEW_INPUT_BYTES`] of the file, however long its records are: the
+/// rows complete by then are returned with [`CsvPreview::truncated`] set.
 pub fn preview(path: &Path, opts: &CsvReadOptions, max_rows: usize) -> AppResult<CsvPreview> {
     opts.check()?;
     let (file, size_bytes) = open_file(path)?;
@@ -773,14 +836,42 @@ fn preview_reader<R: Read>(
         size_bytes,
         header_issues: Vec::new(),
         problem: None,
+        truncated: false,
+    };
+    let source = Budget {
+        inner: reader,
+        left: limits.preview_bytes,
+        cut: false,
     };
     let mut parser =
-        Parser::new(reader, opts.delimiter, opts.quote, limits).map_err(Fail::into_app)?;
+        Parser::new(source, opts.delimiter, opts.quote, limits).map_err(Fail::into_app)?;
+    let cost = |fields: &[String]| -> usize {
+        fields
+            .iter()
+            .map(|field| field.len() + size_of::<String>())
+            .sum()
+    };
     let mut header_pending = opts.header;
     let mut expected = None;
     let mut kept = 0;
-    while header_pending || (preview.rows.len() < max_rows && kept <= PREVIEW_MAX_BYTES) {
-        let read = match parser.read_record() {
+    loop {
+        if !header_pending {
+            if preview.rows.len() >= max_rows {
+                break;
+            }
+            if kept > PREVIEW_MAX_BYTES {
+                preview.truncated = true;
+                break;
+            }
+        }
+        let read = parser.read_record();
+        if parser.ended_at_eof && parser.src.cut {
+            // The end the parser saw is the end of the budget, not of the file: a last
+            // record or an unclosed quote there says nothing about the file.
+            preview.truncated = true;
+            break;
+        }
+        let read = match read {
             Ok(Some(line)) => parser
                 .decode(line, opts.encoding)
                 .map(|fields| Some((line, fields))),
@@ -807,6 +898,7 @@ fn preview_reader<R: Read>(
             header_pending = false;
             expected = Some(fields.len());
             (preview.headers, preview.header_issues) = display_headers(fields);
+            kept += cost(&preview.headers);
             continue;
         }
         let expected = *expected.get_or_insert(fields.len());
@@ -816,7 +908,7 @@ fn preview_reader<R: Read>(
                 message: Fail::at(line, count_text(fields.len(), expected)).text(),
             });
         }
-        kept += fields.iter().map(String::len).sum::<usize>();
+        kept += cost(&fields);
         preview.rows.push(fields);
         preview.lines.push(line);
     }
@@ -824,6 +916,31 @@ fn preview_reader<R: Read>(
         preview.headers = (1..=expected.unwrap_or(0)).map(column_name).collect();
     }
     Ok(preview)
+}
+
+/// Hands out at most `left` bytes of `inner`, then says whether more were there (`cut`).
+struct Budget<R> {
+    inner: R,
+    left: u64,
+    cut: bool,
+}
+
+impl<R: Read> Read for Budget<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if self.left == 0 {
+            // One more byte tells a file cut by the budget from a file that ends there.
+            let mut probe = [0];
+            self.cut = self.cut || self.inner.read(&mut probe)? > 0;
+            return Ok(0);
+        }
+        let most = (buf.len() as u64).min(self.left) as usize;
+        let n = self.inner.read(&mut buf[..most])?.min(most);
+        self.left -= n as u64;
+        Ok(n)
+    }
 }
 
 /// The records of a CSV file, read one at a time in bounded memory. Blocking.
@@ -1083,7 +1200,7 @@ mod tests {
 
     #[test]
     fn check_accepts_ascii_delimiters_and_two_quotes() {
-        for delimiter in [',', ';', '\t', '|', ' ', ':', '\0'] {
+        for delimiter in [',', ';', '\t', '|', ' ', ':', '#', '~', '\''] {
             opts(delimiter).check().unwrap();
         }
         let mut single = opts(',');
@@ -1093,7 +1210,11 @@ mod tests {
         single.delimiter = '"';
         single.check().unwrap();
 
-        for delimiter in ['"', '\r', '\n', 'é', '\u{2028}'] {
+        // The quote, line breaks, NUL and the other control characters, letters, digits
+        // and anything that is not ASCII.
+        for delimiter in [
+            '"', '\r', '\n', '\0', '\u{1}', '\u{1F}', '\u{7F}', 'a', 'Z', '7', 'é', '\u{2028}',
+        ] {
             let err = opts(delimiter).check().unwrap_err();
             assert_eq!(err.kind, ErrorKind::Invalid, "{delimiter:?}");
             assert!(err.message.contains("delimiter"), "{}", err.message);
@@ -1160,6 +1281,7 @@ mod tests {
                     {"field": 2, "kind": "duplicate", "name": "ID"},
                 ],
                 "problem": {"line": 2, "message": "line 2: 2 fields, expected 3"},
+                "truncated": false,
             })
         );
         assert_eq!(
@@ -1831,6 +1953,36 @@ mod tests {
         );
     }
 
+    /// Nobody ever writes to this FIFO: an open that waited for a writer would hang the
+    /// test. It opens at once and is refused on the handle.
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_is_refused_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("pipe.csv");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let err = CsvRecords::open(&fifo, &opts(',')).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Invalid);
+        assert_eq!(err.message, "this is not a regular file");
+        assert_eq!(
+            preview(&fifo, &opts(','), 10).unwrap_err().kind,
+            ErrorKind::Invalid
+        );
+        assert_eq!(read_head(&fifo).unwrap_err().kind, ErrorKind::Invalid);
+
+        // A link to a regular file is the file: the user may well pick one.
+        let target = dir.path().join("data.csv");
+        std::fs::write(&target, "a,b\n1,2\n").unwrap();
+        let link = dir.path().join("link.csv");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let mut records = CsvRecords::open(&link, &opts(',')).unwrap();
+        assert_eq!(drain(&mut records).unwrap(), vec![rec(2, &["1", "2"])]);
+    }
+
     #[test]
     fn one_byte_reads_give_the_same_records() {
         let data = "\u{FEFF}id;note\r\n1;\"a;\"\"b\"\"\r\nc\"\r\n\r\n2;é€\r3;\n4;x".as_bytes();
@@ -1889,6 +2041,7 @@ mod tests {
         let limits = Limits {
             record_bytes: 10,
             fields: 4,
+            ..LIMITS
         };
         let read = |data: &[u8]| {
             CsvRecords::with_limits(Box::new(Cursor::new(data.to_vec())), &opts(','), limits)
@@ -1986,16 +2139,15 @@ mod tests {
         assert_eq!(records.bytes_read(), size);
     }
 
-    #[test]
-    fn ten_gigabytes_stream_in_constant_memory() {
-        // 10 GiB that exist nowhere: 256 KiB records generated while they are read.
+    /// Reads `total` bytes that exist nowhere (256 KiB records generated while they are
+    /// read) and checks that the buffers never grow.
+    fn stream_in_constant_memory(total: u64) {
         let mut unit = Vec::new();
         for field in 0..4 {
             unit.extend_from_slice(&b"abcdefgh".repeat(8 * 1024 - 1));
             unit.extend_from_slice(if field < 3 { b"1234567," } else { b"1234567\n" });
         }
         assert_eq!(unit.len(), 256 * 1024);
-        let total = 10 * GIB;
         let (source, served) = Repeat::new(&unit, total);
         let mut o = opts(',');
         o.header = false;
@@ -2015,6 +2167,66 @@ mod tests {
             most <= KEEP_BYTES + READ_BUF,
             "buffers grew to {most} bytes"
         );
+    }
+
+    #[test]
+    fn one_gigabyte_stream_in_constant_memory() {
+        stream_in_constant_memory(GIB);
+    }
+
+    /// The same over 10 GiB (past every 32-bit counter): about a minute in a debug build,
+    /// so on demand only:
+    /// `cargo test --manifest-path src-tauri/Cargo.toml --lib ten_gigabytes -- --ignored`
+    #[test]
+    #[ignore = "about a minute in a debug build; one_gigabyte_stream_in_constant_memory runs by default"]
+    fn ten_gigabytes_stream_in_constant_memory() {
+        stream_in_constant_memory(10 * GIB);
+    }
+
+    #[test]
+    fn empty_lines_are_bounded() {
+        let slack = 2 * READ_BUF as u64;
+        // 1 GiB of line breaks after the last record: the call that skips them stops at
+        // the limit instead of reading to the end of the file.
+        let (breaks, served) = Repeat::new(&b"\n".repeat(4096), GIB);
+        let source = Cursor::new(b"a,b\n1,2\n".to_vec()).chain(breaks);
+        let mut records = CsvRecords::from_reader(Box::new(source), &opts(',')).unwrap();
+        assert_eq!(records.next_record().unwrap(), Some(rec(2, &["1", "2"])));
+        let err = records.next_record().unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Invalid);
+        assert_eq!(err.message, "line 3: more than 64 MiB of empty lines");
+        assert_eq!(records.failed_line(), Some(3));
+        assert!(served.load(Ordering::Relaxed) <= MAX_RECORD_BYTES as u64 + slack);
+
+        // A file of nothing but CR: opening it stops at the limit too.
+        let (breaks, served) = Repeat::new(&b"\r".repeat(4096), GIB);
+        let err = CsvRecords::from_reader(Box::new(breaks), &opts(',')).unwrap_err();
+        assert_eq!(err.message, "line 1: more than 64 MiB of empty lines");
+        assert!(served.load(Ordering::Relaxed) <= MAX_RECORD_BYTES as u64 + slack);
+
+        // The limit is exact, and CRLF counts for its two bytes.
+        let limits = Limits {
+            record_bytes: 6,
+            ..LIMITS
+        };
+        let read = |data: &[u8]| {
+            CsvRecords::with_limits(Box::new(Cursor::new(data.to_vec())), &opts(','), limits)
+                .and_then(|mut records| drain(&mut records))
+        };
+        assert_eq!(
+            read(b"\n\n\n\n\n\na\n\r\n\r\n\r\nb\n").unwrap(),
+            vec![rec(11, &["b"])]
+        );
+        let err = read(b"a\nb\n\n\n\n\n\n\n\nc\n").unwrap_err();
+        assert_eq!(err.message, "line 3: more than 6 bytes of empty lines");
+
+        // The preview has its own, smaller budget: it stops there and says so.
+        let (breaks, served) = Repeat::new(&b"\r".repeat(4096), GIB);
+        let shown = preview_reader(breaks, GIB, &opts(','), 100, LIMITS).unwrap();
+        assert!(shown.truncated);
+        assert!(shown.headers.is_empty() && shown.rows.is_empty());
+        assert_eq!(shown.problem, None);
+        assert!(served.load(Ordering::Relaxed) <= PREVIEW_INPUT_BYTES + 1);
     }
 
     // ----- preview -----
@@ -2037,22 +2249,107 @@ mod tests {
         assert_eq!(shown.rows[99], ["100", "short"]);
         assert_eq!(shown.size_bytes, data.len() as u64);
         assert_eq!(shown.problem, None);
+        assert!(!shown.truncated);
         assert_eq!(preview(file.path(), &opts(','), 0).unwrap().rows.len(), 0);
 
         // Cut for display only: the import reads the whole value.
         let mut records = CsvRecords::open(file.path(), &opts(',')).unwrap();
         assert_eq!(records.next_record().unwrap().unwrap().fields[1], long);
 
-        // Rows stop once the kept text is above the budget, whatever `max_rows` says.
+        // Rows stop once what is kept (text and one `String` per field, header included)
+        // is above the budget, whatever `max_rows` says.
         let wide = "x".repeat(PREVIEW_FIELD_CHARS);
         let mut row = vec![wide.as_str(); 1_000].join(",");
         row.push('\n');
         let mut big = row.clone().into_bytes();
-        for _ in 0..40 {
+        for _ in 0..12 {
             big.extend_from_slice(row.as_bytes());
         }
         let shown = preview_of(&big, &opts(','), 1_000).unwrap();
-        assert_eq!(shown.rows.len(), PREVIEW_MAX_BYTES / 1_000_000 + 1);
+        let cost = |fields: &[String]| -> usize {
+            fields.iter().map(|f| f.len() + size_of::<String>()).sum()
+        };
+        let expected = (PREVIEW_MAX_BYTES - cost(&shown.headers)) / cost(&shown.rows[0]) + 1;
+        assert_eq!(shown.rows.len(), expected);
+        assert!(expected < 12 && shown.truncated);
+        // Empty fields are not free: 100 rows of 16 384 of them are not all kept.
+        let mut empty = b"c,".repeat(MAX_FIELDS - 1);
+        empty.extend_from_slice(b"c\n");
+        let mut line = b",".repeat(MAX_FIELDS - 1);
+        line.push(b'\n');
+        empty.extend_from_slice(&line.repeat(100));
+        let shown = preview_of(&empty, &opts(','), 100).unwrap();
+        assert!(
+            shown.rows.len() < 30 && shown.truncated,
+            "{}",
+            shown.rows.len()
+        );
+        assert_eq!(shown.problem, None);
+    }
+
+    #[test]
+    fn preview_reads_a_bounded_part_of_the_file() {
+        // One field without end after the header: the preview reads its budget, not the
+        // file, and does not call the cut field a row or an unclosed quote.
+        for start in [&b"a\n"[..], b"a\n\""] {
+            let (endless, served) = Repeat::new(&b"x".repeat(4096), GIB);
+            let source = Cursor::new(start.to_vec()).chain(endless);
+            let shown = preview_reader(source, GIB, &opts(','), 100, LIMITS).unwrap();
+            assert_eq!(shown.headers, ["a"]);
+            assert!(shown.rows.is_empty() && shown.truncated);
+            assert_eq!(shown.problem, None);
+            assert!(served.load(Ordering::Relaxed) <= PREVIEW_INPUT_BYTES + 1);
+        }
+
+        // Rows of 1 MiB: cut to 1 000 characters each, they would never fill what the
+        // preview keeps. The bytes read are what stops it.
+        let mut unit = b"x".repeat(1024 * 1024 - 1);
+        unit.push(b'\n');
+        let (lines, served) = Repeat::new(&unit, GIB);
+        let source = Cursor::new(b"a\n".to_vec()).chain(lines);
+        let shown = preview_reader(source, GIB, &opts(','), 1_000, LIMITS).unwrap();
+        assert_eq!(shown.rows.len(), 15, "the 16th row is cut by the budget");
+        assert!(
+            shown
+                .rows
+                .iter()
+                .all(|row| row[0].len() == PREVIEW_FIELD_CHARS)
+        );
+        assert_eq!(shown.lines, (2..=16).collect::<Vec<u64>>());
+        assert!(shown.truncated);
+        assert_eq!(shown.problem, None);
+        assert!(served.load(Ordering::Relaxed) <= PREVIEW_INPUT_BYTES + 1);
+
+        // What the cut means, with a budget of 10 bytes.
+        let limits = Limits {
+            preview_bytes: 10,
+            ..LIMITS
+        };
+        let look = |data: &[u8]| preview_reader(data, data.len() as u64, &opts(','), 100, limits);
+        // A record cut by the budget is not shown.
+        let shown = look(b"a,b\n1,2\n3,4\n5,6\n").unwrap();
+        assert_eq!(shown.rows, vec![strings(&["1", "2"])]);
+        assert!(shown.truncated);
+        assert_eq!(shown.problem, None);
+        // A quote that the budget leaves open is not reported as unclosed.
+        let shown = look(b"a,b\n1,\"xxxxxxxxxx\"\n").unwrap();
+        assert!(shown.rows.is_empty() && shown.truncated);
+        assert_eq!(shown.problem, None);
+        // A file that ends exactly at the budget is whole: its last record counts, and
+        // so does its unclosed quote.
+        let shown = look(b"a,b\n1,2\n3,").unwrap();
+        assert_eq!(shown.rows, vec![strings(&["1", "2"]), strings(&["3", ""])]);
+        assert!(!shown.truncated);
+        let shown = look(b"a,b\n1,2\n\"3").unwrap();
+        assert!(!shown.truncated);
+        assert_eq!(shown.problem.unwrap().line, Some(3));
+        // A problem in a complete record is still a problem under a cut.
+        let shown = look(b"a,b\n1\n3,4\n5,6\n").unwrap();
+        assert!(shown.truncated);
+        assert_eq!(
+            shown.problem.unwrap().message,
+            "line 2: 1 field, expected 2"
+        );
     }
 
     #[test]
@@ -2403,12 +2700,13 @@ mod tests {
         let limits = Limits {
             record_bytes: 64,
             fields: 8,
+            preview_bytes: 120,
         };
         let mut seed = Seeded(0x0229_F022);
         for _ in 0..4_000 {
             let data: Vec<u8> = (0..seed.below(160)).map(|_| *seed.pick(BYTES)).collect();
             let o = CsvReadOptions {
-                delimiter: *seed.pick(&[',', ';', '\t', '|', ' ', '\0']),
+                delimiter: *seed.pick(&[',', ';', '\t', '|', ' ', ':']),
                 quote: *seed.pick(&['"', '\'']),
                 encoding: *seed.pick(&[CsvEncoding::Utf8, CsvEncoding::Windows1252]),
                 header: seed.below(2) == 0,
