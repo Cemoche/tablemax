@@ -63,6 +63,7 @@ fn no_rows() -> StatementOutcome {
         result: None,
         rows_affected: Some(0),
         elapsed_ms: 1,
+        ..Default::default()
     }
 }
 
@@ -78,6 +79,7 @@ fn one_cell(cell: CellValue) -> StatementOutcome {
         }),
         rows_affected: None,
         elapsed_ms: 1,
+        ..Default::default()
     }
 }
 
