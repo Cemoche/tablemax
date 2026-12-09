@@ -190,6 +190,7 @@ export const strings = {
     mariaDb: "MariaDB",
     sqlite: "SQLite",
     sqlServer: "SQL Server",
+    clickHouse: "ClickHouse",
     mongoDb: "MongoDB",
     redis: "Redis",
   },
@@ -498,6 +499,8 @@ export const strings = {
     formatFailed: "Could not format: the SQL could not be parsed",
     // Plan 4 review fixes.
     formatDelimiter: "Formatting is not available for scripts with DELIMITER lines",
+    formatClickHouse:
+      "Formatting is not available for INSERT statements with inline data or for nested block comments",
   },
   sidebar: {
     label: "Sidebar",
