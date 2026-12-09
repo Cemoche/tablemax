@@ -1948,6 +1948,8 @@ export const strings = {
       editedElsewhere: "This widget was changed in another tab. Save again to replace that version with yours.",
       /** The board changed elsewhere twice while the widget was being saved: the dialog stays open. */
       changedTwice: "The board was changed in another tab while your widget was being saved. Save to try again.",
+      /** An edit that would change nothing on the board as it is now (never reported as saved). */
+      notApplied: "This change could not be made on the board as it is now.",
       /** The board filled up (another tab) before a new widget or a duplicate could be added. */
       boardFull: (max: number) => `The board already holds ${max} widgets.`,
     },

@@ -496,13 +496,78 @@ test("editing a widget deleted in another tab keeps the editor open with the use
 
   await pressSave();
   expect(editor()).toBeNull();
-  expect(saved().widgets.map((w) => [w.id, w.title, w.sql])).toEqual([
-    ["b", "Widget b", "select b"],
-    ["c", "Widget c", "select c"],
-    ["a", "Orders", "select a2"],
+  expect(saved().widgets.map((w) => [w.title, w.sql])).toEqual([
+    ["Widget b", "select b"],
+    ["Widget c", "select c"],
+    ["Orders", "select a2"],
   ]);
+  // Put back as a new widget: a new id, never the deleted one's.
+  const back = saved().widgets[2];
+  expect(back.id).not.toBe("a");
+  expect(back.id).toMatch(UUID);
   // Its old menu button went with it: the focus is on the widget put back.
   expect(menuButton("Orders")).toHaveFocus();
+});
+
+test("an add whose first save timed out but landed late, saved again with another text, keeps the new text", async () => {
+  await show(THREE(null));
+  const real = vi.mocked(ipc.boardSave).getMockImplementation() as typeof ipc.boardSave;
+  let land!: () => void;
+  vi.mocked(ipc.boardSave).mockImplementationOnce((b) => new Promise((resolve) => (land = () => resolve(real(b)))));
+  fireEvent.click(button(E.addWidget));
+  setSql("select d");
+  await pressSave();
+  // No answer within the store's deadline: given up, the editor stays open.
+  await advance(31 * SEC);
+  expect(editor()).not.toBeNull();
+  // The save lands after all: the widget is on the board.
+  await act(async () => land());
+  await settle();
+  expect(saved().widgets.map((w) => w.sql)).toEqual(["select a", "select b", "select c", "select d"]);
+  // Saved again with another text: the add replaces the widget already there, it is not
+  // "saved" as a board that did not change.
+  setSql("select d2");
+  await pressSave();
+  expect(editor()).toBeNull();
+  expect(saved().widgets.map((w) => w.sql)).toEqual(["select a", "select b", "select c", "select d2"]);
+  expect(frames()).toHaveLength(4);
+});
+
+test("a layout locked in another tab meanwhile: Save does not add the widget, says why, and the editor stays open", async () => {
+  await show(THREE(null));
+  fireEvent.click(button(E.addWidget));
+  setSql("select d");
+  elsewhere((b) => ({ ...b, locked: true }));
+  await pressSave();
+  // Answered "changed"; on the stored (locked) board the add is refused before anything is sent.
+  expect(ipc.boardSave).toHaveBeenCalledTimes(1);
+  expect(inEditor().getByText(W.saveFailed(E.locked))).toBeInTheDocument();
+  expect(sqlText()).toBe("select d");
+  expect(saved().widgets).toHaveLength(3);
+  expect(saved().locked).toBe(true);
+});
+
+test("a deletion that meets a layout locked in another tab is refused with the lock's reason; nothing moves", async () => {
+  await show(THREE(null));
+  menu("Widget a", E.delete);
+  elsewhere((b) => ({ ...b, locked: true }));
+  fireEvent.click(within(confirmation()).getByRole("button", { name: E.deleteConfirm }));
+  await settle();
+  expect(ipc.boardSave).toHaveBeenCalledTimes(1);
+  expect(saved().widgets.map((w) => w.id)).toEqual(["a", "b", "c"]);
+  expect(screen.getByRole("alert")).toHaveTextContent(E.locked);
+  expect(frame("Widget a")).toBeInTheDocument();
+});
+
+test("a duplicate that meets a layout locked in another tab is refused with the lock's reason", async () => {
+  await show(THREE(null));
+  elsewhere((b) => ({ ...b, locked: true }));
+  menu("Widget a", E.duplicate);
+  await settle();
+  expect(ipc.boardSave).toHaveBeenCalledTimes(1);
+  expect(saved().widgets.map((w) => w.id)).toEqual(["a", "b", "c"]);
+  expect(screen.getByRole("alert")).toHaveTextContent(E.locked);
+  expect(frames()).toHaveLength(3);
 });
 
 test("while the layout is locked, Add, Duplicate and Delete are off with the reason; Edit is on and the widgets keep refreshing", async () => {

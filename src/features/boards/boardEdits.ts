@@ -1,11 +1,13 @@
 // The edits of a board's widgets (spec §4 "Widgets" and "Disposition", plan Task 12): a new
 // widget, add, replace, duplicate, remove. Pure and total: whatever the board holds (a
 // hand-edited store, titles of 1,000 characters, a board at the cap), each edit gives back
-// a board whose layout and titles the backend accepts (`boards.rs`, `validate`: inside the
-// grid, no two widgets on one cell, `MAX_WIDGETS` at most, titles of `MAX_NAME_CHARS` at
-// most), or the board itself, untouched, when the edit cannot be made (the board is full,
-// the widget is not there). A widget an edit does not move keeps its object identity (the
-// frames are memoized on it). Nothing here decides what a query may do: the backend does.
+// a board whose layout the backend accepts (`boards.rs`, `validate`: inside the grid, no two
+// widgets on one cell, `MAX_WIDGETS` at most) and whose ids are unique, or the board itself,
+// untouched, when the edit cannot be made (the board is full, the widget is not there). The
+// titles it makes ("Widget n", "<title> copy") are within `MAX_NAME_CHARS` and free of
+// control characters; a title it is given (the editor's) is kept as it is. A widget an edit
+// does not move keeps its object identity (the frames are memoized on it). Nothing here
+// decides what a query may do: the backend does.
 //
 // The layout is the one the board shows (`compact`, as `BoardTab` draws it): a new widget
 // takes the first room the user sees, and the board is saved as it is shown.
@@ -97,11 +99,13 @@ export function newWidget(board: Board, kind: WidgetKind, makeId: () => string =
 
 /**
  * `board` with `widget` added at the end: at its own place when that is free on the board
- * as shown, else at the first free place of its size. The board itself when it is full
- * (`MAX_WIDGETS`) or already has a widget with that id.
+ * as shown, else at the first free place of its size. A widget with that id already there
+ * (an earlier save of this add landed late) is replaced instead (`replaceWidget`): the
+ * newest text wins, never dropped. The board itself when it is full (`MAX_WIDGETS`).
  */
 export function addWidget(board: Board, widget: Widget): Board {
-  if (!canAddWidget(board) || hasWidget(board, widget.id)) return board;
+  if (hasWidget(board, widget.id)) return replaceWidget(board, widget);
+  if (!canAddWidget(board)) return board;
   const rects = shownRects(board.widgets);
   let spot = clamp(rectOf(widget));
   if (rects.some((r) => collides(r, spot))) spot = { ...spot, ...firstFree(rects, spot.w, spot.h) };
@@ -122,16 +126,23 @@ export function replaceWidget(board: Board, widget: Widget): Board {
   return { ...board, widgets };
 }
 
+/** Ids asked of `makeId` for a copy before giving up on one the board does not have. */
+const ID_TRIES = 8;
+
 /**
  * `board` with a copy of the widget `id` (a new id from `makeId`, "<title> copy", the same
  * query, rate and options) right below it, the widgets in the way pushed down (`place`).
- * The board itself when the widget is not there, the board is full, or the new id is taken.
+ * An id the board already has is never reused: `makeId` is asked again (`ID_TRIES` times).
+ * The board itself when the widget is not there, the board is full, or no free id came.
  */
 export function duplicateWidget(board: Board, id: string, makeId: () => string = randomId): Board {
   const at = board.widgets.findIndex((w) => w.id === id);
   if (at < 0 || !canAddWidget(board)) return board;
-  const copyId = makeId();
-  if (hasWidget(board, copyId)) return board;
+  let copyId = makeId();
+  for (let tries = 1; hasWidget(board, copyId); tries++) {
+    if (tries >= ID_TRIES) return board;
+    copyId = makeId();
+  }
   const source = board.widgets[at];
   const rects = shownRects(board.widgets);
   const from = rects[at];

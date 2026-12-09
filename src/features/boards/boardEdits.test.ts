@@ -138,12 +138,25 @@ test("add puts the widget where it asked when free, elsewhere when taken, and re
   expect(free.widgets[1]).toBe(b.widgets[1]);
   expect(b.widgets).toHaveLength(2);
 
-  // At the cap, or with an id the board already has: the board itself, unchanged.
+  // At the cap: the board itself, unchanged.
   const full = board(...Array.from({ length: shared.maxWidgets }, (_, i) => at(`w${i}`, (i % 6) * 2, Math.floor(i / 6) * 2, 2, 2)));
   expect(canAddWidget(full)).toBe(false);
   expect(addWidget(full, at("n", 0, 0))).toBe(full);
-  expect(addWidget(b, at("a", 6, 0))).toBe(b);
   expect(canAddWidget(b)).toBe(true);
+});
+
+test("an add whose widget is already on the board (an earlier save landed late) replaces it: the newest text wins", () => {
+  const b = board(at("a", 0, 0), at("n", 3, 0, 3, 2, { sql: "select d" }));
+  const again = addWidget(b, at("n", 9, 9, 6, 4, { sql: "select d2" }));
+  expect(again.widgets).toHaveLength(2);
+  // Its text is the new one, its place the board's.
+  expect(again.widgets[1]).toEqual(at("n", 3, 0, 3, 2, { sql: "select d2" }));
+  expect(again.widgets[0]).toBe(b.widgets[0]);
+  // At the cap too: nothing is added, the widget there is replaced.
+  const full = board(...Array.from({ length: shared.maxWidgets }, (_, i) => at(`w${i}`, (i % 6) * 2, Math.floor(i / 6) * 2, 2, 2)));
+  const replaced = addWidget(full, { ...full.widgets[7], title: "Orders" });
+  expect(replaced.widgets).toHaveLength(shared.maxWidgets);
+  expect(replaced.widgets[7].title).toBe("Orders");
 });
 
 test("replace keeps the widget's place and size, and changes nothing else", () => {
@@ -174,9 +187,11 @@ test("duplicate_goes_below_without_overlap", () => {
   // A copy of a copy, and another copy: unique titles.
   const again = duplicateWidget(copy, "a", ids("a3"));
   expect(again.widgets.map((w) => w.title)).toContain("Sales copy 2");
-  // Missing source, full board, an id already taken: the board itself.
+  // An id the board has is never reused: another one is asked for.
+  expect(duplicateWidget(b, "a", ids("b", "c", "a9")).widgets.map((w) => w.id)).toEqual(["a", "b", "c", "a9"]);
+  // Missing source, full board, no free id given: the board itself.
   expect(duplicateWidget(b, "gone", ids("x"))).toBe(b);
-  expect(duplicateWidget(b, "a", ids("b"))).toBe(b);
+  expect(duplicateWidget(b, "a", () => "b")).toBe(b);
   const full = board(...Array.from({ length: shared.maxWidgets }, (_, i) => at(`w${i}`, (i % 6) * 2, Math.floor(i / 6) * 2, 2, 2)));
   expect(duplicateWidget(full, "w0", ids("x"))).toBe(full);
 });

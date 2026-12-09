@@ -349,6 +349,19 @@ const GONE: AppError = { kind: "notFound", message: E.gone };
 const FULL: AppError = { kind: "invalid", message: E.boardFull(MAX_WIDGETS) };
 /** The widget being edited was edited in another tab since this edit began. */
 const EDITED: AppError = { kind: "invalid", message: E.editedElsewhere };
+/** The layout was locked (in another tab) before a widget could be added, copied or deleted. */
+const LOCKED: AppError = { kind: "invalid", message: E.locked };
+/** The edit would leave the board as it is: never saved, never reported as saved. */
+const NOT_APPLIED: AppError = { kind: "invalid", message: E.notApplied };
+
+/** `edit`, refused when it changes nothing (a change that did not happen is never "saved"). */
+const applied =
+  (edit: (b: Board) => Board) =>
+  (b: Board): Board => {
+    const next = edit(b);
+    if (next === b) throw NOT_APPLIED;
+    return next;
+  };
 const isEditError = (e: AppError, which: AppError) => e.kind === which.kind && e.message === which.message;
 
 /** The widget editor open on the board: a new widget, or one of the board's. */
@@ -361,6 +374,8 @@ interface Editing {
   fresh: boolean;
   /** The version of the widget this edit replaces (another tab may have edited it since). */
   base: Widget;
+  /** The id the widget gets when Save adds it (a widget put back after a deletion elsewhere gets a new one). */
+  addId: string;
 }
 
 /** A new widget at its kind's default size (the draft was made as a Value; the user may have picked another kind). */
@@ -487,29 +502,38 @@ function LiveBoard({ workspace, tabId, board, update, save, saveError }: LiveBoa
   const openAdd = () => {
     setEditProblem(null);
     const draft = newWidget(boardRef.current, "value");
-    setEditing({ mode: "add", widget: draft, fresh: true, base: draft });
+    setEditing({ mode: "add", widget: draft, fresh: true, base: draft, addId: draft.id });
   };
   const onEdit = useCallback((id: string) => {
     const widget = boardRef.current.widgets.find((w) => w.id === id);
     if (!widget) return;
     setEditProblem(null);
-    setEditing({ mode: "edit", widget, fresh: false, base: widget });
+    setEditing({ mode: "edit", widget, fresh: false, base: widget, addId: widget.id });
+  }, []);
+  /**
+   * Why a duplicate or a deletion was not made, when it is news: the board filled up or its
+   * layout was locked in another tab. Gone meanwhile: nothing to do, nothing to say. Other
+   * failures are the board's own (`saveError`).
+   */
+  const sayWhyNot = useCallback((result: BoardSaveResult) => {
+    if (result.t !== "failed") return;
+    if (isEditError(result.error, FULL) || isEditError(result.error, LOCKED)) setEditProblem(result.error.message);
   }, []);
   const onDuplicate = useCallback(
     (id: string) => {
       setEditProblem(null);
       // Made here, not in the change: the change stays pure (it may run twice).
       const copyId = crypto.randomUUID();
-      void saveEdit((b) => {
-        if (!hasWidget(b, id)) throw GONE;
-        if (!canAddWidget(b)) throw FULL;
-        return duplicateWidget(b, id, () => copyId);
-      }).then((result) => {
-        // Gone meanwhile: nothing to copy, nothing to say. Other failures are the board's (`saveError`).
-        if (result.t === "failed" && isEditError(result.error, FULL)) setEditProblem(FULL.message);
-      });
+      void saveEdit(
+        applied((b) => {
+          if (!hasWidget(b, id)) throw GONE;
+          if (b.locked) throw LOCKED;
+          if (!canAddWidget(b)) throw FULL;
+          return duplicateWidget(b, id, () => copyId);
+        }),
+      ).then(sayWhyNot);
     },
-    [saveEdit],
+    [saveEdit, sayWhyNot],
   );
   const onDelete = useCallback((id: string) => {
     const widget = boardRef.current.widgets.find((w) => w.id === id);
@@ -519,10 +543,13 @@ function LiveBoard({ workspace, tabId, board, update, save, saveError }: LiveBoa
     setDeleting(null);
     setEditProblem(null);
     // Already gone (deleted elsewhere, the board reloaded): nothing is sent, nothing is said.
-    void saveEdit((b) => {
-      if (!hasWidget(b, id)) throw GONE;
-      return removeWidget(b, id);
-    });
+    void saveEdit(
+      applied((b) => {
+        if (!hasWidget(b, id)) throw GONE;
+        if (b.locked) throw LOCKED;
+        return removeWidget(b, id);
+      }),
+    ).then(sayWhyNot);
   };
 
   /**
@@ -537,11 +564,17 @@ function LiveBoard({ workspace, tabId, board, update, save, saveError }: LiveBoa
       const session = editingRef.current;
       if (!session) return;
       const { base } = session;
-      const apply =
+      const added: Widget = { ...(session.fresh ? sized(w) : w), id: session.addId };
+      const apply = applied(
         session.mode === "add"
           ? (b: Board) => {
-              if (!canAddWidget(b)) throw FULL;
-              return addWidget(b, session.fresh ? sized(w) : w);
+              // Already there: an earlier Save of this add landed late. `addWidget` replaces
+              // it, so the newest text wins and nothing moves.
+              if (!hasWidget(b, added.id)) {
+                if (b.locked) throw LOCKED;
+                if (!canAddWidget(b)) throw FULL;
+              }
+              return addWidget(b, added);
             }
           : (b: Board) => {
               const now = b.widgets.find((x) => x.id === w.id);
@@ -549,7 +582,8 @@ function LiveBoard({ workspace, tabId, board, update, save, saveError }: LiveBoa
               // Another tab edited this very widget since: never replaced without the user knowing.
               if (!sameWidget(now, base)) throw EDITED;
               return replaceWidget(b, w);
-            };
+            },
+      );
       const result = await saveEdit(apply);
       // Saved; or nobody waits any more (the tab was left or closed, the save goes on).
       if (result.t === "saved" || (result.t === "failed" && result.error.kind === "cancelled")) {
@@ -557,8 +591,9 @@ function LiveBoard({ workspace, tabId, board, update, save, saveError }: LiveBoa
         return;
       }
       if (result.t === "failed" && isEditError(result.error, GONE)) {
-        // The next Save puts it back, at a free place: the user's text is not lost.
-        setEditing((now) => (now === session ? { ...session, mode: "add" } : now));
+        // The next Save puts it back, under a new id, at a free place: the user's text is not lost.
+        const addId = crypto.randomUUID();
+        setEditing((now) => (now === session ? { ...session, mode: "add", addId } : now));
       } else if (result.t === "failed" && isEditError(result.error, EDITED)) {
         // The next Save replaces the version now on the board (the one the user was told of).
         const theirs = useBoardDocs.getState().tabs[tabId]?.doc.board?.widgets.find((x) => x.id === w.id);
@@ -574,7 +609,7 @@ function LiveBoard({ workspace, tabId, board, update, save, saveError }: LiveBoa
   const edited = useRef<string | null>(null);
   useEffect(() => {
     if (editing) {
-      edited.current = editing.widget.id;
+      edited.current = editing.mode === "edit" ? editing.widget.id : editing.addId;
       return;
     }
     const id = edited.current;
@@ -612,7 +647,8 @@ function LiveBoard({ workspace, tabId, board, update, save, saveError }: LiveBoa
     },
     [byId, rects, tabId, boardId, refresh, off, first, last, onEdit, onDuplicate, onDelete, addOff, deleteOff],
   );
-  const editingThere = editing?.mode === "edit" && hasWidget(board, editing.widget.id);
+  // The widget the editor saves is already on the board (an edit, or an add whose save landed late): not one more.
+  const editingThere = editing !== null && hasWidget(board, editing.mode === "edit" ? editing.widget.id : editing.addId);
 
   return (
     <>
