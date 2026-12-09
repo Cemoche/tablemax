@@ -348,7 +348,8 @@ export const boardGet = (boardId: string) => invoke<Board>("board_get", { boardI
 
 /**
  * Validates and saves the whole board (an empty `id` creates it). `changed`: it was saved
- * elsewhere since it was read; nothing was written and `v` is the saved version.
+ * elsewhere since it was read; nothing was written and `v` is the saved version. A
+ * refusal (`invalid`) about one widget carries its id in `widgetId`.
  */
 export const boardSave = (board: Board) => invoke<BoardSaveOutcome>("board_save", { board });
 
@@ -356,15 +357,21 @@ export const boardDelete = (boardId: string) => invoke<void>("board_delete", { b
 
 /**
  * Opens a dedicated read-only session for a board tab (on the workspace's current
- * database); close it with `sqlSessionClose`, cancel a query with `sqlCancel`.
+ * database); close it with `sqlSessionClose`, cancel a query with `sqlCancel`. Nothing but
+ * `boardQuery` runs on it. The backend closes it with the workspace, on a reconnect and on
+ * a database switch.
  */
 export const boardSessionOpen = (workspaceId: string) =>
   invoke<string>("board_session_open", { workspaceId });
 
 /**
  * Runs one widget query on a board session (one read statement, read-only transaction,
- * capped rows, server time limit). Safe mode `confirmAll`: rejects with
- * `confirmationRequired` unless `confirmed`.
+ * capped rows and cells, server time limit). Rejects with: `invalid` when it will not run
+ * as it is (checked like a saved widget, or refused by the database as a write);
+ * `confirmationRequired` under safe mode `confirmAll` unless `confirmed` (which covers
+ * this text only); `query` for a time limit (`WIDGET_TIMED_OUT`), a query already running
+ * on the session, or any other database error; `connectionLost` / `notFound` when the
+ * session is gone; `cancelled` after `sqlCancel`.
  */
 export const boardQuery = (sessionId: string, sql: string, confirmed = false) =>
   invoke<StatementOutcome>("board_query", { sessionId, sql, confirmed });
