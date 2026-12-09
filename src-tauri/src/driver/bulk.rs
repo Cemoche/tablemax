@@ -248,6 +248,18 @@ fn invalid(msg: impl Into<String>) -> AppError {
     AppError::new(ErrorKind::Invalid, msg)
 }
 
+/// Why a bulk insert is refused on a dialect that has none (ClickHouse: no transaction to
+/// roll a failed import back), before anything is sent.
+pub const BULK_NOT_SUPPORTED: &str = "importing rows is not supported on this connection";
+
+/// `Invalid` ([`BULK_NOT_SUPPORTED`]) for a dialect without bulk inserts.
+fn bulk_dialect(d: Dialect) -> AppResult<()> {
+    match d {
+        Dialect::Postgres | Dialect::MySql | Dialect::Sqlite | Dialect::SqlServer => Ok(()),
+        Dialect::ClickHouse => Err(invalid(BULK_NOT_SUPPORTED)),
+    }
+}
+
 fn cancelled_error() -> AppError {
     AppError::new(ErrorKind::Cancelled, "import cancelled")
 }
@@ -397,10 +409,12 @@ const ONE_CHARACTER_TYPES: [&str; 6] = [
     "national char",
 ];
 
-/// Refuses a target no statement may be built for: no column, an empty name or one with a
-/// NUL byte (no engine has such a name, and a driver could cut the text there), a column
-/// listed twice and, on PostgreSQL, a base type that is not a plain type name.
+/// Refuses a target no statement may be built for: a dialect without bulk inserts
+/// ([`BULK_NOT_SUPPORTED`]), no column, an empty name or one with a NUL byte (no engine has
+/// such a name, and a driver could cut the text there), a column listed twice and, on
+/// PostgreSQL, a base type that is not a plain type name.
 pub fn check_target(d: Dialect, t: &BulkTarget) -> AppResult<()> {
+    bulk_dialect(d)?;
     if t.columns.is_empty() {
         return Err(invalid("no column to insert into"));
     }
@@ -523,7 +537,7 @@ pub struct TxScript {
 /// The transaction script of a dialect. Lock waits are bounded like a grid commit
 /// (`dml::apply_lock_timeout_secs`); MySQL / MariaDB get `STRICT_ALL_TABLES` on top of the
 /// session's `sql_mode` (no silent conversion), SQLite takes its write lock at once.
-pub fn tx_script(d: Dialect) -> TxScript {
+pub fn tx_script(d: Dialect) -> AppResult<TxScript> {
     let secs = dml::apply_lock_timeout_secs();
     let (begin, after_prelude) = match d {
         Dialect::Postgres => (
@@ -546,13 +560,14 @@ pub fn tx_script(d: Dialect) -> TxScript {
         ),
         Dialect::Sqlite => (vec!["BEGIN IMMEDIATE".to_string()], vec![]),
         Dialect::SqlServer => (vec!["BEGIN TRANSACTION".to_string()], vec![]),
+        Dialect::ClickHouse => return Err(invalid(BULK_NOT_SUPPORTED)),
     };
-    TxScript {
+    Ok(TxScript {
         begin,
         after_prelude,
         commit: "COMMIT".to_string(),
         rollback: "ROLLBACK".to_string(),
-    }
+    })
 }
 
 /// A connection held for the whole bulk insert: what [`run_bulk`] runs its statements on.
@@ -829,7 +844,7 @@ async fn transact<E: TxExec>(
     progress: &(dyn Fn(u64) + Sync),
 ) -> AppResult<BulkOutcome> {
     check_target(d, target)?;
-    let script = tx_script(d);
+    let script = tx_script(d)?;
     let job = Job {
         d,
         script: &script,
@@ -1646,7 +1661,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(out.failure.expect("a failure").line, Some(2));
-        let script = tx_script(Dialect::MySql);
+        let script = tx_script(Dialect::MySql).unwrap();
         let mut opening: Vec<String> = script.begin.iter().map(|s| format!("batch {s}")).collect();
         opening.push("prelude CREATE TABLE t (id INTEGER)".into());
         // MySQL: the prelude's DDL committed, the transaction is opened again.
@@ -1676,13 +1691,13 @@ mod tests {
     #[test]
     fn tx_script_per_dialect() {
         let secs = dml::apply_lock_timeout_secs();
-        let pg = tx_script(Dialect::Postgres);
+        let pg = tx_script(Dialect::Postgres).unwrap();
         assert_eq!(
             pg.begin,
             ["BEGIN".to_string(), format!("SET LOCAL lock_timeout = '{secs}s'")]
         );
         assert!(pg.after_prelude.is_empty());
-        let my = tx_script(Dialect::MySql);
+        let my = tx_script(Dialect::MySql).unwrap();
         assert_eq!(my.begin.len(), 3);
         assert_eq!(
             my.begin[0],
@@ -1691,11 +1706,36 @@ mod tests {
         assert!(my.begin[1].contains("STRICT_ALL_TABLES"), "{}", my.begin[1]);
         assert_eq!(my.begin[2], "START TRANSACTION");
         assert_eq!(my.after_prelude, ["START TRANSACTION"]);
-        assert_eq!(tx_script(Dialect::Sqlite).begin, ["BEGIN IMMEDIATE"]);
+        assert_eq!(
+            tx_script(Dialect::Sqlite).unwrap().begin,
+            ["BEGIN IMMEDIATE"]
+        );
         for d in [Dialect::Postgres, Dialect::MySql, Dialect::Sqlite] {
-            let s = tx_script(d);
+            let s = tx_script(d).unwrap();
             assert_eq!((s.commit.as_str(), s.rollback.as_str()), ("COMMIT", "ROLLBACK"));
         }
+    }
+
+    #[tokio::test]
+    async fn clickhouse_bulk_insert_is_refused() {
+        // Refused before anything is built or sent: no statement, no transaction.
+        let ch = Dialect::ClickHouse;
+        let refused = |e: AppError| {
+            assert_eq!(
+                (e.kind, e.message.as_str()),
+                (ErrorKind::Invalid, BULK_NOT_SUPPORTED)
+            );
+        };
+        refused(check_target(ch, &one_column()).unwrap_err());
+        refused(build_insert(ch, &one_column(), &rows(1, 1)).unwrap_err());
+        refused(tx_script(ch).unwrap_err());
+        let mut mock = Mock::default();
+        let mut rx = feed(vec![Ok(rows(1, 1))]);
+        let e = run_bulk(&mut mock, ch, &[], &one_column(), &mut rx, &|| false, &|_| {})
+            .await
+            .unwrap_err();
+        refused(e);
+        assert!(mock.log.is_empty(), "{:?}", mock.log);
     }
 
     /// A commit that is interrupted is neither a failure nor a success.
