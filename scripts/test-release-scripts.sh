@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Tests for scripts/release-check-version.sh, the glibc check of scripts/release-smoke.sh,
-# scripts/release-files.sh, scripts/release-bump.sh and scripts/release-tools.sh.
+# scripts/release-files.sh, scripts/release-bump.sh, scripts/release-notes.sh and
+# scripts/release-tools.sh.
 # Usage: bash scripts/test-release-scripts.sh
 #   (needs jq, dpkg-deb, objdump, objcopy, readelf, curl; no network: file:// URLs only)
 set -uo pipefail
@@ -266,8 +267,9 @@ expect "an empty font licence is refused" 1 "licenses/JetBrainsMono-OFL.txt" \
 # --- version bump --------------------------------------------------------------------
 
 BUMP="$ROOT/scripts/release-bump.sh"
-bump_fixture() { # $1 = dir, $2 = current version
+bump_fixture() { # $1 = dir, $2 = current version; a git repository (the bump reads its tags)
   mkdir -p "$1/src-tauri"
+  git init -q "$1"
   cat >"$1/package.json" <<EOF
 {
   "name": "tablemax",
@@ -354,6 +356,82 @@ bump_fixture "$TMP/bump-drift" 0.1.0
 sed -i 's/^version = "0.1.0"$/version = "0.0.9"/' "$TMP/bump-drift/src-tauri/Cargo.toml"
 expect "files that disagree before the bump are refused" 1 "disagree" \
   env RELEASE_ROOT="$TMP/bump-drift" bash "$BUMP" 0.2.0
+
+# Debian ordering: dpkg puts 0.2.0-beta.1 after 0.2.0, so no stable 0.2.0 once a 0.2.0
+# pre-release was tagged; the next patch, or another pre-release, is fine.
+bump_fixture "$TMP/bump-pre" 0.2.0-beta.1
+git -C "$TMP/bump-pre" -c user.name=t -c user.email=t@example.com commit -q --allow-empty -m base
+git -C "$TMP/bump-pre" tag v0.2.0-beta.1
+cp -r "$TMP/bump-pre" "$TMP/bump-pre-before"
+if dpkg --compare-versions 0.2.0-beta.1 gt 0.2.0 && dpkg --compare-versions 0.2.1 gt 0.2.0-beta.1; then
+  ok "dpkg orders 0.2.0-beta.1 after 0.2.0 and before 0.2.1 (what the guard below is for)"
+else
+  fail "dpkg orders 0.2.0-beta.1 after 0.2.0 and before 0.2.1"
+fi
+expect "a stable X.Y.Z after a tagged X.Y.Z pre-release is refused, with the next patch" 1 \
+  "v0.2.0-beta.1 was tagged, and dpkg orders 0.2.0-beta.1 after 0.2.0" \
+  env RELEASE_ROOT="$TMP/bump-pre" bash "$BUMP" 0.2.0
+expect "the refusal names the version to use instead" 1 "Use 0.2.0's next patch, 0.2.1." \
+  env RELEASE_ROOT="$TMP/bump-pre" bash "$BUMP" 0.2.0
+if diff -r "$TMP/bump-pre-before" "$TMP/bump-pre" >/dev/null; then ok "a refused stable bump changes nothing"; else
+  fail "a refused stable bump changes nothing"
+fi
+expect "another pre-release of the same X.Y.Z is accepted" 0 "0.2.0-beta.1 -> 0.2.0-beta.2" \
+  env RELEASE_ROOT="$TMP/bump-pre" bash "$BUMP" 0.2.0-beta.2
+expect "the next patch after a tagged pre-release is accepted" 0 "0.2.0-beta.2 -> 0.2.1" \
+  env RELEASE_ROOT="$TMP/bump-pre" bash "$BUMP" 0.2.1
+mkdir -p "$TMP/bump-nogit"; cp -r "$TMP/bump-before/." "$TMP/bump-nogit/"; rm -rf "$TMP/bump-nogit/.git"
+expect "a stable bump outside a git repository is refused (its tags cannot be checked)" 1 \
+  "cannot list the tags" env GIT_CEILING_DIRECTORIES="$TMP" RELEASE_ROOT="$TMP/bump-nogit" bash "$BUMP" 0.2.0
+
+# --- curated release notes -----------------------------------------------------------
+
+NOTES="$ROOT/scripts/release-notes.sh"
+mkdir -p "$TMP/notes/docs/release-notes"
+expect "release-notes: no notes file for the version is refused" 1 \
+  "no release notes for 0.3.0: write docs/release-notes/0.3.0.md" \
+  env RELEASE_ROOT="$TMP/notes" bash "$NOTES" check 0.3.0
+printf ' \n\t\n' >"$TMP/notes/docs/release-notes/0.3.0.md"
+expect "release-notes: a blank notes file is refused" 1 "docs/release-notes/0.3.0.md is empty" \
+  env RELEASE_ROOT="$TMP/notes" bash "$NOTES" check 0.3.0
+expect "release-notes: body refuses a blank notes file too" 1 "is empty" \
+  env RELEASE_ROOT="$TMP/notes" bash "$NOTES" body 0.3.0
+body_out="$(RELEASE_ROOT="$TMP/notes" bash "$NOTES" body 0.3.0 2>/dev/null)"
+if [[ -z "$body_out" ]]; then ok "release-notes: a refused body prints nothing"; else
+  fail "release-notes: a refused body prints nothing (got: $body_out)"
+fi
+expect "release-notes: a version with a path in it is refused" 1 "is not a version" \
+  env RELEASE_ROOT="$TMP/notes" bash "$NOTES" check ../../etc/passwd
+expect "release-notes: a v prefix is refused" 1 "is not a version" \
+  env RELEASE_ROOT="$TMP/notes" bash "$NOTES" check v0.3.0
+expect "release-notes: unknown subcommand prints usage" 2 "Usage:" bash "$NOTES" show 0.3.0
+# Shell syntax in the notes is text: copied as it is, never run nor expanded.
+cat >"$TMP/notes/docs/release-notes/0.3.0-beta.2.md" <<'NOTES_EOF'
+## What's new
+
+- `$(touch PWNED)` and ${version} and $HOME stay text; so does `backtick`.
+NOTES_EOF
+expect "release-notes: check prints the notes file" 0 "docs/release-notes/0.3.0-beta.2.md" \
+  env RELEASE_ROOT="$TMP/notes" bash "$NOTES" check 0.3.0-beta.2
+body_out="$(cd "$TMP/notes" && RELEASE_ROOT="$TMP/notes" bash "$NOTES" body 0.3.0-beta.2)"; rc=$?
+want_tail="$(cat "$TMP/notes/docs/release-notes/0.3.0-beta.2.md")"
+if [[ $rc -eq 0 && "$body_out" == "## Install"* && "$body_out" == *"$want_tail" \
+      && "$body_out" == *"TableMax_0.3.0-beta.2_x64-setup.exe"* && "$body_out" == *"TableMax_0.3.0-beta.2_amd64.deb"* ]]; then
+  ok "release-notes: the body is the install text for the version, then the notes file as written"
+else
+  fail "release-notes: the body is the install text for the version, then the notes file as written (exit $rc: $body_out)"
+fi
+if [[ ! -e "$TMP/notes/PWNED" && "$body_out" == *'`$(touch PWNED)` and ${version} and $HOME'* ]]; then
+  ok "release-notes: shell syntax in the notes file is neither run nor expanded"
+else
+  fail "release-notes: shell syntax in the notes file is neither run nor expanded"
+fi
+for needle in "not signed" "Run anyway" "Get-FileHash" "SHA256SUMS" "macOS: not available yet"; do
+  if [[ "$body_out" != *"$needle"* ]]; then fail "release-notes: the install text says '$needle'"; continue; fi
+  ok "release-notes: the install text says '$needle'"
+done
+expect "the repository has notes for its next release, 0.2.0-beta.1" 0 "docs/release-notes/0.2.0-beta.1.md" \
+  bash "$NOTES" check 0.2.0-beta.1
 
 # --- pinned AppImage tools -----------------------------------------------------------
 
