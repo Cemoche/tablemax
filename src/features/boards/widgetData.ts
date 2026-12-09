@@ -7,6 +7,7 @@ import { cellContent } from "../grid/cellContent";
 import { wallClock } from "./charts/scale";
 import type { ChartData, ChartPoint, ChartSeries, XKind } from "./charts/types";
 import { MAX_BARS, MAX_SAMPLES, MAX_VALUE_COLUMNS, MAX_WIDGET_ROWS } from "./limits";
+import { refreshIntervalMs } from "./scheduler";
 import type { Sample } from "./types";
 
 /** A finite number written in full: digits, a decimal point, an exponent. Not hex, not "1,024". */
@@ -328,7 +329,11 @@ function fromSamples(widget: Widget, samples: Sample[]): WidgetChart {
   if (cols.missing.length > 0) notes.push(strings.widgets.missingColumns(cols.missing));
   if (cols.values.length === 0) return { data: null, notes };
 
-  const maxGap = widget.refreshSecs && widget.refreshSecs > 0 ? widget.refreshSecs * 1000 * GAP_RATES : null;
+  // The rate the widget is really refreshed at (`refreshIntervalMs`: an offered rate, never
+  // under the fastest), not the stored number: a rate the scheduler never runs at would
+  // break the line at every sample.
+  const rate = refreshIntervalMs(widget.refreshSecs);
+  const maxGap = rate === null ? null : rate * GAP_RATES;
   const count = { ignored: 0 };
   const points: ChartPoint[][] = cols.values.map(() => []);
   let previous: { at: number; x: number } | null = null;
