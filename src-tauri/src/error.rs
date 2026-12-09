@@ -109,6 +109,18 @@ mod tests {
     }
 
     #[test]
+    fn sqlstate_is_never_serialized() {
+        let e = AppError::new(ErrorKind::Query, "x")
+            .with_code(1054)
+            .with_sqlstate("42S22");
+        assert_eq!((e.code, e.sqlstate.as_deref()), (Some(1054), Some("42S22")));
+        assert_eq!(
+            serde_json::to_string(&e).unwrap(),
+            r#"{"kind":"query","message":"x"}"#
+        );
+    }
+
+    #[test]
     fn open_in_other_window_kind_serde() {
         assert_eq!(
             serde_json::to_value(ErrorKind::OpenInOtherWindow).unwrap(),

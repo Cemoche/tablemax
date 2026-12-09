@@ -16,7 +16,11 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   table metadata (`TableInfo`: columns, keys, indexes, foreign keys, row key). `query.rs`: parameterized
   grid statements (`Statement`/`SqlParam`, filters, page and capped filtered count).
   `dml.rs`: row changes from the grid (`RowChange` → UPDATE/INSERT/DELETE, display-only
-  preview, full cell value statements); `Session::apply` runs them in one transaction.
+  preview, full cell value statements); `Session::apply` runs them in one transaction
+  (`apply_probed`: an UPDATE / DELETE that touched no row is probed there, a row still
+  present was skipped by a trigger or rule). SQLite rows whose key holds NULL are found
+  by their rowid (`query::rowid_fallback`: pages select it, `TablePage.row_ids` hands it
+  over apart from the columns).
   `processes.rs`: server processes (Process List) through the `Session` trait: `list`
   (PostgreSQL `pg_stat_activity`, MySQL / MariaDB `SHOW FULL PROCESSLIST`, never the
   listing session itself), `kill_sql` / `kill` on typed `KillTarget { id, started }` (no
@@ -134,6 +138,14 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   the focused window; Quit is an item of ours that calls `AppHandle::exit`, which `lib.rs`
   takes through `close_gate::exit_requested` (the native Quit would end the process without
   the close handshake). Never add the predefined Quit or Close Window.
+- `terminate.rs` — the system's request to terminate the app (macOS
+  `applicationShouldTerminate:`: Dock ▸ Quit, Apple event `quit`, log out, restart, shut down)
+  through the same gates as ⌘Q (`close_gate::terminate_requested`: `NSTerminateLater` while
+  the pages flush; answered "terminate" when the last window is gone, "cancel" at the first
+  question or after `TERMINATE_DEADLINE`). `terminate/macos.rs` is the only Objective-C code:
+  it adds that one method to tao's delegate class (`class_addMethod`, never a replacement)
+  and replies through a block of the main run loop; `tests/macos_terminate.rs` (no harness) runs it
+  on a real AppKit app in the macOS CI job. Other systems: nothing to hook (module docs).
 - `commands.rs` — Tauri commands, thin async wrappers over `SessionManager`. Their names
   and parameters are the frontend contract.
 - `error.rs` — `AppError`; `value.rs` — typed cell values.
