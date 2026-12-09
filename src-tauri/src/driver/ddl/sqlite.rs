@@ -3168,7 +3168,7 @@ mod tests {
     #[test]
     fn type_null_and_default_changes_rebuild() {
         for (table, op) in [
-            ("items", retype("note", "INTEGER")),
+            ("items", retype("name", "VARCHAR(30)")),
             ("items", retype("price", "TEXT")),
             ("items", retype("raw", "TEXT")),
             (
