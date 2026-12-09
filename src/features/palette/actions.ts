@@ -117,6 +117,20 @@ export const ACTIONS: Action[] = [
     when: (c) => connected(c) && c.workspace !== null && capabilitiesOf(c.workspace).databaseSwitch,
     run: (c) => c.pickDatabase(),
   },
+  // Users and Privileges (user management plan, Task 5; no shortcut, as TablePlus): on a
+  // connected workspace whose connection reads users, while its view is on screen (`usersHost`:
+  // WorkspaceView owns the dialog; behind the connection list nobody would answer the request).
+  // Not listed otherwise: never a row that cannot run.
+  {
+    id: "users.open",
+    title: t.users,
+    when: (c) =>
+      connected(c) &&
+      c.workspace !== null &&
+      capabilitiesOf(c.workspace).users === true &&
+      useChrome.getState().usersHost === c.workspace.id,
+    run: (c) => c.workspace && useChrome.getState().requestUsers(c.workspace.id),
+  },
   {
     id: "editor.format",
     title: t.format,
