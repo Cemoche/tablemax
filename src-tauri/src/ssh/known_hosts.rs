@@ -1,13 +1,19 @@
 //! Host key verification against the system and app `known_hosts` files.
 //!
+//! Lines are read as OpenSSH reads them (`sshd(8)`, "SSH_KNOWN_HOSTS FILE FORMAT"), by
+//! this module, not by russh (whose reader compares names exactly and knows no pattern,
+//! #548): host names without ASCII case, `*` / `?` wildcards, `!` negation, `[host]:port`
+//! off port 22, hashed names, the `@revoked` and `@cert-authority` markers. The verdict is
+//! then stricter than OpenSSH's where it can be (see [`KnownHosts::verify`]).
+//!
 //! The files are read with blocking I/O: the tunnel calls this module through
 //! `spawn_blocking`. Each file is read once per check, through one handle and at most
-//! [`KNOWN_HOSTS_MAX`] bytes (`ssh::read_text_file`), then parsed in memory the way russh
-//! parses it.
-use std::borrow::Cow;
+//! [`KNOWN_HOSTS_MAX`] bytes (`ssh::read_bounded`), as bytes: a line that is not UTF-8 is
+//! read like any other.
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
-use data_encoding::BASE64_MIME;
+use data_encoding::BASE64;
 use hmac::{Hmac, KeyInit, Mac};
 use russh::keys::{Algorithm, HashAlg, PublicKey};
 use sha1::Sha1;
@@ -17,6 +23,13 @@ use crate::error::{AppError, AppResult, ErrorKind};
 /// A `known_hosts` file larger than this is not read, and the host key is then
 /// unverifiable (never trusted): about 30,000 entries of RSA keys, 100,000 of Ed25519 ones.
 pub const KNOWN_HOSTS_MAX: u64 = 16 * 1024 * 1024;
+
+/// OpenSSH copies each host pattern into a 1024-byte buffer: a line with a pattern of this
+/// many bytes or more (its `!` not counted) names no host at all.
+const PATTERN_MAX: usize = 1023;
+
+/// The salt of a hashed name is a SHA-1 digest long; OpenSSH reads no other length.
+const HASH_SALT_LEN: usize = 20;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum HostKeyVerdict {
@@ -30,9 +43,15 @@ pub enum HostKeyVerdict {
     Changed {
         fingerprint: String,
     },
-    /// A known_hosts file could not be read or parsed, so the key cannot be
-    /// checked. Fail closed: never offer to trust. Task 3 maps this to
-    /// `ErrorKind::Connection` with the message
+    /// A file marks the presented key `@revoked` (the reason names the line): refused,
+    /// never offered for trust.
+    Revoked {
+        reason: String,
+    },
+    /// The key cannot be checked: a known_hosts file could not be read, a line that
+    /// applies to the host does not parse, or only a certificate authority is recorded
+    /// for the host (host certificates are not checked). Fail closed: never offer to
+    /// trust. The tunnel maps this to `ErrorKind::Connection` with the message
     /// "cannot verify the SSH host key: <reason>".
     Unverifiable {
         reason: String,
@@ -68,6 +87,234 @@ pub fn preferred_host_key_algorithms(recorded: &[Algorithm]) -> Vec<Algorithm> {
     first.into_iter().chain(rest).collect()
 }
 
+/// The name OpenSSH looks `host` up under, before the port: an IP address in its
+/// canonical form (OpenSSH canonicalises an address given as the host), anything else
+/// with its ASCII letters in lower case. Also the name [`KnownHosts::trust`] writes.
+fn openssh_name(host: &str) -> String {
+    match host.parse::<IpAddr>() {
+        Ok(ip) => ip.to_string(),
+        Err(_) => host.to_ascii_lowercase(),
+    }
+}
+
+/// `name` on `port` as known_hosts records it: bare on port 22, `[name]:port` otherwise.
+fn with_port(name: &str, port: u16) -> String {
+    if port == 22 {
+        name.to_string()
+    } else {
+        format!("[{name}]:{port}")
+    }
+}
+
+/// The names `host:port` is looked up under: OpenSSH's, and, for an address written in
+/// another form (`0:0::1`), also that form in lower case, which this app recorded before
+/// #548 (a record under either name is the same server's). Stricter than OpenSSH, which
+/// looks up the canonical form only.
+fn lookup_names(host: &str, port: u16) -> Vec<Vec<u8>> {
+    let (canonical, written) = (openssh_name(host), host.to_ascii_lowercase());
+    let mut names = vec![with_port(&canonical, port).into_bytes()];
+    if written != canonical {
+        names.push(with_port(&written, port).into_bytes());
+    }
+    names
+}
+
+/// Whether known_hosts reads `name` back as exactly this one name: no blank or control
+/// character (other fields, other lines), no `,` (a list), no `*` / `?` (wildcards), no
+/// leading `!`, `#`, `@` or `|` (a negation, a comment, a marker, a hashed name).
+fn is_plain_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with(['!', '#', '@', '|'])
+        && !name.contains(|c: char| c.is_whitespace() || c.is_control() || matches!(c, ',' | '*' | '?'))
+}
+
+/// OpenSSH's glob: `*` matches any run of bytes, `?` exactly one byte. Iterative: only the
+/// last `*` is retried (linear in `text` for each position of it).
+fn wildcard_match(pattern: &[u8], text: &[u8]) -> bool {
+    let (mut p, mut t) = (0, 0);
+    let mut star: Option<(usize, usize)> = None;
+    while t < text.len() {
+        match pattern.get(p) {
+            Some(b'*') => {
+                star = Some((p, t));
+                p += 1;
+            }
+            Some(&c) if c == b'?' || c == text[t] => {
+                p += 1;
+                t += 1;
+            }
+            _ => match star {
+                Some((sp, st)) => {
+                    p = sp + 1;
+                    t = st + 1;
+                    star = Some((sp, st + 1));
+                }
+                None => return false,
+            },
+        }
+    }
+    pattern[p..].iter().all(|&c| c == b'*')
+}
+
+/// OpenSSH's `match_hostname` for a hosts field that is not hashed: comma-separated
+/// patterns, ASCII letters lower-cased, `*` / `?` wildcards; a matching `!pattern`, or a
+/// pattern of [`PATTERN_MAX`] bytes or more, means the line names no host. `name` is in
+/// lower case already.
+fn pattern_list_matches(list: &[u8], name: &[u8]) -> bool {
+    let mut positive = false;
+    for item in list.split(|&b| b == b',') {
+        let (negated, pattern) = match item.strip_prefix(b"!") {
+            Some(pattern) => (true, pattern),
+            None => (false, item),
+        };
+        if pattern.len() >= PATTERN_MAX {
+            return false;
+        }
+        if wildcard_match(&pattern.to_ascii_lowercase(), name) {
+            if negated {
+                return false;
+            }
+            positive = true;
+        }
+    }
+    positive
+}
+
+/// A hashed hosts field, `|1|salt|hash` (`ssh-keygen -H`): HMAC-SHA1 of `name` keyed
+/// with the 20-byte salt, compared in the base64 form OpenSSH writes. The whole field is
+/// one name: no list, no negation; anything else in it names no host.
+fn hashed_name_is(field: &[u8], name: &[u8]) -> bool {
+    let Some(rest) = field.strip_prefix(b"|1|") else {
+        return false;
+    };
+    let Some(end) = rest.iter().position(|&b| b == b'|') else {
+        return false;
+    };
+    let Ok(salt) = BASE64.decode(&rest[..end]) else {
+        return false;
+    };
+    if salt.len() != HASH_SALT_LEN {
+        return false;
+    }
+    let Ok(mac) = <Hmac<Sha1> as KeyInit>::new_from_slice(&salt) else {
+        return false;
+    };
+    let hash = mac.chain_update(name).finalize().into_bytes();
+    field == format!("|1|{}|{}", BASE64.encode(&salt), BASE64.encode(&hash)).as_bytes()
+}
+
+/// Whether a line's hosts field names one of `names` (OpenSSH's `match_maybe_hashed`): a
+/// field that starts with `|` is one hashed name, any other a pattern list.
+fn names_host(hosts: &[u8], names: &[Vec<u8>]) -> bool {
+    names.iter().any(|name| {
+        if hosts.starts_with(b"|") {
+            hashed_name_is(hosts, name)
+        } else {
+            pattern_list_matches(hosts, name)
+        }
+    })
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Marker {
+    None,
+    CertAuthority,
+    Revoked,
+}
+
+/// A known_hosts line that is not blank, a comment or void.
+struct Entry<'a> {
+    /// 1-based.
+    line: usize,
+    marker: Marker,
+    hosts: &'a [u8],
+    /// The base64 field, after the key type, when the line has one.
+    key: Option<&'a [u8]>,
+}
+
+/// The entries of `text`, read as OpenSSH reads them: fields separated by runs of spaces
+/// or tabs (leading ones skipped, a CR before the line end dropped), a first field
+/// starting with `#` makes a comment, an optional marker (`@cert-authority` or
+/// `@revoked`, only one; any other `@word` voids the line), then the hosts field, the key
+/// type and the base64 key (the type field is not compared: the key carries its own).
+fn entries(text: &[u8]) -> impl Iterator<Item = Entry<'_>> {
+    text.split(|&b| b == b'\n').enumerate().filter_map(|(i, line)| {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        let mut fields = line
+            .split(|&b| b == b' ' || b == b'\t')
+            .filter(|f| !f.is_empty());
+        let first = fields.next()?;
+        let marker = match first {
+            b"@cert-authority" => Marker::CertAuthority,
+            b"@revoked" => Marker::Revoked,
+            _ if first.starts_with(b"@") || first.starts_with(b"#") => return None,
+            _ => Marker::None,
+        };
+        let hosts = if marker == Marker::None {
+            first
+        } else {
+            fields.next().filter(|f| !f.starts_with(b"@"))?
+        };
+        Some(Entry {
+            line: i + 1,
+            marker,
+            hosts,
+            key: fields.nth(1),
+        })
+    })
+}
+
+fn parse_key(b64: &[u8]) -> Result<PublicKey, String> {
+    let b64 = std::str::from_utf8(b64).map_err(|_| "the key is not base64".to_string())?;
+    russh::keys::parse_public_key_base64(b64).map_err(|e| e.to_string())
+}
+
+/// What one file records for the looked-up names.
+#[derive(Default)]
+struct Records {
+    /// The keys of the lines without marker that apply.
+    keys: Vec<PublicKey>,
+    /// The first `@cert-authority` line that applies.
+    cert_authority: Option<usize>,
+}
+
+/// The lines of `text` that apply to one of `names`. A key that does not parse on such a
+/// line fails the file (it may be the server's record; OpenSSH skips it): the error names
+/// the line. A line without a key field is skipped, as OpenSSH does; lines that do not
+/// apply are not read further.
+fn records(text: &[u8], names: &[Vec<u8>]) -> Result<Records, (usize, String)> {
+    let mut out = Records::default();
+    for entry in entries(text).filter(|e| names_host(e.hosts, names)) {
+        match entry.marker {
+            Marker::None => {
+                if let Some(b64) = entry.key {
+                    out.keys.push(parse_key(b64).map_err(|e| (entry.line, e))?);
+                }
+            }
+            Marker::CertAuthority => {
+                out.cert_authority.get_or_insert(entry.line);
+            }
+            Marker::Revoked => {}
+        }
+    }
+    Ok(out)
+}
+
+/// The line of `text` that marks `key` `@revoked`, whatever its host pattern and with
+/// tabs after the marker too (stricter than OpenSSH, which applies it to the hosts it
+/// names, with a space after the marker). A line whose key does not parse cannot hold the
+/// presented key, which did.
+fn revoked_line(text: &[u8], key: &PublicKey) -> Option<usize> {
+    entries(text)
+        .find(|e| {
+            e.marker == Marker::Revoked
+                && e.key
+                    .and_then(|b64| parse_key(b64).ok())
+                    .is_some_and(|k| k.key_data() == key.key_data())
+        })
+        .map(|e| e.line)
+}
+
 /// What one file says about the presented key.
 enum FileVerdict {
     /// The file marks the presented key `@revoked` (the reason names the line).
@@ -81,117 +328,45 @@ enum FileVerdict {
     Changed,
     /// Keys recorded for the host, all of other types than the presented one.
     OtherTypes,
+    /// No key recorded for the host, but a certificate authority (the reason names the
+    /// line): host certificates are not checked.
+    CertAuthority(String),
     Unverifiable(String),
 }
 
 impl FileVerdict {
-    fn revoked(&self) -> Option<&str> {
+    fn reason(&self, of_revoked: bool) -> Option<&str> {
         match self {
-            FileVerdict::Revoked(reason) => Some(reason.as_str()),
-            _ => None,
-        }
-    }
-
-    fn unverifiable(&self) -> Option<&str> {
-        match self {
-            FileVerdict::Unverifiable(reason) => Some(reason.as_str()),
+            FileVerdict::Revoked(reason) if of_revoked => Some(reason.as_str()),
+            FileVerdict::Unverifiable(reason) if !of_revoked => Some(reason.as_str()),
             _ => None,
         }
     }
 }
 
-/// The text of `path`, `None` when it does not exist. Any other failure (no permission,
-/// not a regular file, larger than [`KNOWN_HOSTS_MAX`], not UTF-8) is the reason the host
-/// key cannot be checked, naming the file.
-fn read_file(path: &Path) -> Result<Option<String>, String> {
-    match super::read_text_file(path, KNOWN_HOSTS_MAX) {
-        Ok(text) => Ok(Some(text)),
+/// The bytes of `path`, `None` when it does not exist. Any other failure (no permission,
+/// not a regular file, larger than [`KNOWN_HOSTS_MAX`]) is the reason the host key cannot
+/// be checked, naming the file.
+fn read_file(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    match super::read_bounded(path, KNOWN_HOSTS_MAX) {
+        Ok(bytes) => Ok(Some(bytes)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(format!("{}: {e}", path.display())),
     }
 }
 
-/// The line number of `text` that marks `key` `@revoked`, whatever the line's host
-/// pattern (stricter than OpenSSH, which applies it). Fields may be separated by spaces
-/// or tabs. A line whose key does not parse is skipped: it cannot hold the presented
-/// key, which did parse.
-fn revoked_line(text: &str, key: &PublicKey) -> Option<usize> {
-    let revokes = |line: &str| {
-        let mut fields = line.split([' ', '\t']).filter(|f| !f.is_empty());
-        fields.next() == Some("@revoked")
-            && fields
-                .nth(2)
-                .and_then(|b64| russh::keys::parse_public_key_base64(b64).ok())
-                .is_some_and(|k| k.key_data() == key.key_data())
-    };
-    text.lines().position(revokes).map(|i| i + 1)
-}
-
-/// Whether `pattern` (a known_hosts line's first field: names separated by commas, each
-/// plain or hashed `|1|salt|hash`) names `host`, exactly as russh's private
-/// `match_hostname` decides.
-fn matches_host(host: &str, pattern: &str) -> bool {
-    pattern.split(',').any(|entry| {
-        if !entry.starts_with("|1|") {
-            return host == entry;
-        }
-        let mut parts = entry.split('|').skip(2);
-        let mut decoded = || parts.next().map(|p| BASE64_MIME.decode(p.as_bytes()));
-        let (Some(Ok(salt)), Some(Ok(hash))) = (decoded(), decoded()) else {
-            return false;
-        };
-        <Hmac<Sha1> as KeyInit>::new_from_slice(&salt)
-            .is_ok_and(|mac| mac.chain_update(host).verify_slice(&hash).is_ok())
-    })
-}
-
-/// The keys `text` records for `host:port`, read line by line as russh's
-/// `known_host_keys_path` reads a file: a line starting with `#` is skipped, fields are
-/// separated by single spaces (first the host names, third the key), and a key that does
-/// not parse on a line naming the host fails the whole file. The same reading, from text
-/// read once and bounded (`known_host_keys_path` reads a file whole, whatever its size or
-/// type, and takes a file it cannot open for an empty one).
-///
-/// Marker lines never count as keys of the host: russh takes `@revoked` /
-/// `@cert-authority` for the host pattern, which never matches. `revoked_line` reads
-/// the `@revoked` lines; a `@cert-authority` key is not a host key (host certificates
-/// are not trusted through a CA: only their underlying key is pinned).
-fn host_keys_in(text: &str, host: &str, port: u16) -> Result<Vec<PublicKey>, russh::keys::Error> {
-    let host_port: Cow<str> = if port == 22 {
-        Cow::Borrowed(host)
-    } else {
-        Cow::Owned(format!("[{host}]:{port}"))
-    };
-    let mut keys = Vec::new();
-    // `split_inclusive` gives the lines `read_line` gives, line ends included.
-    for line in text.split_inclusive('\n') {
-        if line.starts_with('#') {
-            continue;
-        }
-        let mut fields = line.split(' ');
-        let (hosts, key) = (fields.next(), fields.nth(1));
-        if let (Some(hosts), Some(key)) = (hosts, key)
-            && matches_host(&host_port, hosts)
-        {
-            keys.push(russh::keys::parse_public_key_base64(key)?);
-        }
-    }
-    Ok(keys)
-}
-
-/// The keys `path` records for `host:port` (none when the file does not exist).
-fn recorded_keys(path: &Path, host: &str, port: u16) -> Result<Vec<PublicKey>, String> {
-    match read_file(path)? {
-        Some(text) => {
-            host_keys_in(&text, host, port).map_err(|e| format!("{}: {e}", path.display()))
-        }
-        None => Ok(Vec::new()),
+/// The keys `path` records for `names` (none when the file does not exist).
+fn recorded_keys(path: &Path, names: &[Vec<u8>]) -> Vec<PublicKey> {
+    match read_file(path) {
+        Ok(Some(text)) => records(&text, names).map(|r| r.keys).unwrap_or_default(),
+        _ => Vec::new(),
     }
 }
 
-/// russh's `check_known_hosts_path` reads a recorded key of another algorithm as
-/// unknown: compare with every recorded key of the host instead.
-fn check_file(path: &Path, host: &str, port: u16, key: &PublicKey) -> FileVerdict {
+/// Compares the presented key with every key the file records for the host, whatever
+/// its algorithm (russh's `check_known_hosts_path` reads a key of another algorithm as
+/// unknown).
+fn check_file(path: &Path, names: &[Vec<u8>], key: &PublicKey) -> FileVerdict {
     let text = match read_file(path) {
         Ok(Some(text)) => text,
         Ok(None) => return FileVerdict::Unknown,
@@ -204,15 +379,25 @@ fn check_file(path: &Path, host: &str, port: u16, key: &PublicKey) -> FileVerdic
             fingerprint(key)
         ));
     }
-    let keys = match host_keys_in(&text, host, port) {
-        Ok(keys) => keys,
-        Err(e) => return FileVerdict::Unverifiable(format!("{}: {e}", path.display())),
+    let recorded = match records(&text, names) {
+        Ok(recorded) => recorded,
+        Err((line, e)) => {
+            return FileVerdict::Unverifiable(format!("{}:{line}: {e}", path.display()));
+        }
     };
     // Parsed RSA keys are all `Rsa { hash: None }`; ECDSA curves are distinct
     // algorithms, as in OpenSSH.
-    let presented = key.algorithm();
+    let (keys, presented) = (recorded.keys, key.algorithm());
     if keys.is_empty() {
-        FileVerdict::Unknown
+        match recorded.cert_authority {
+            Some(line) => FileVerdict::CertAuthority(format!(
+                "{}:{line} names a certificate authority for this host (@cert-authority), \
+                 and host certificates are not checked: record the server's own key in \
+                 known_hosts to connect",
+                path.display()
+            )),
+            None => FileVerdict::Unknown,
+        }
     } else if keys.iter().any(|k| k.key_data() == key.key_data()) {
         FileVerdict::Known
     } else if keys.iter().any(|k| k.algorithm() == presented) {
@@ -223,63 +408,71 @@ fn check_file(path: &Path, host: &str, port: u16, key: &PublicKey) -> FileVerdic
 }
 
 impl KnownHosts {
+    fn files(&self) -> impl Iterator<Item = &PathBuf> {
+        self.system.iter().chain(std::iter::once(&self.app))
+    }
+
     /// Checks the presented key against both files taken together, so that how the
-    /// keys are split between them does not raise a false alarm. Refused (Unverifiable,
-    /// never a trust prompt) when any file marks it `@revoked`, whatever the host
-    /// pattern. Known when some file records the key and no file records another key of
-    /// its type without it. Keys of other types alone do not contradict a file that
-    /// records the presented key; when no file does, they make it Changed (the client
-    /// asks for the recorded types first).
+    /// keys are split between them does not raise a false alarm. Refused (Revoked, never
+    /// a trust prompt) when any file marks it `@revoked`, whatever the host pattern.
+    /// Known when some file records the key and no file records another key of its type
+    /// without it. Keys of other types alone do not contradict a file that records the
+    /// presented key; when no file does, they make it Changed (the client asks for the
+    /// recorded types first, and OpenSSH also says changed). A host with no key recorded
+    /// but a `@cert-authority` line is refused (Unverifiable), never offered for trust.
     ///
-    /// On the entries it reads, this never accepts a key OpenSSH would refuse: OpenSSH
-    /// accepts any recorded key of the host that is not revoked. russh does not match
-    /// every entry OpenSSH does (wildcard or negated host patterns, another letter case,
-    /// fields separated by tabs): such entries are not read.
+    /// Lines are matched as OpenSSH matches them (module docs). On those lines this never
+    /// accepts a key OpenSSH would refuse (OpenSSH accepts any recorded key of the host
+    /// that is not revoked), and it reports a change wherever OpenSSH does.
     pub fn verify(&self, host: &str, port: u16, key: &PublicKey) -> HostKeyVerdict {
+        let names = lookup_names(host, port);
         let verdicts: Vec<FileVerdict> = self
-            .system
-            .iter()
-            .chain(std::iter::once(&self.app))
-            .map(|p| check_file(p, host, port, key))
+            .files()
+            .map(|p| check_file(p, &names, key))
             .collect();
         let fingerprint = fingerprint(key);
         let any = |want: fn(&FileVerdict) -> bool| verdicts.iter().any(want);
-        // Revoked > Changed > Unverifiable > Known > OtherTypes (Changed) > Unknown. An
-        // unreadable file may record the presented key, so it outranks OtherTypes but
-        // not a same-type conflict.
-        let revoked: Vec<&str> = verdicts.iter().filter_map(FileVerdict::revoked).collect();
-        if !revoked.is_empty() {
-            return HostKeyVerdict::Unverifiable {
-                reason: revoked.join("; "),
+        let reasons = |of_revoked: bool| -> String {
+            let found: Vec<&str> = verdicts.iter().filter_map(|v| v.reason(of_revoked)).collect();
+            found.join("; ")
+        };
+        // Revoked > Changed > Unverifiable > Known > OtherTypes (Changed) > CertAuthority
+        // (refused) > Unknown. An unreadable file may record the presented key, so it
+        // outranks OtherTypes but not a same-type conflict.
+        if any(|v| matches!(v, FileVerdict::Revoked(_))) {
+            return HostKeyVerdict::Revoked {
+                reason: reasons(true),
             };
         }
         if any(|v| matches!(v, FileVerdict::Changed)) {
             return HostKeyVerdict::Changed { fingerprint };
         }
-        let reasons: Vec<&str> = verdicts
-            .iter()
-            .filter_map(FileVerdict::unverifiable)
-            .collect();
-        if !reasons.is_empty() {
+        if any(|v| matches!(v, FileVerdict::Unverifiable(_))) {
             return HostKeyVerdict::Unverifiable {
-                reason: reasons.join("; "),
+                reason: reasons(false),
             };
         }
         if any(|v| matches!(v, FileVerdict::Known)) {
-            HostKeyVerdict::Known
-        } else if any(|v| matches!(v, FileVerdict::OtherTypes)) {
-            HostKeyVerdict::Changed { fingerprint }
-        } else {
-            HostKeyVerdict::Unknown { fingerprint }
+            return HostKeyVerdict::Known;
+        }
+        if any(|v| matches!(v, FileVerdict::OtherTypes)) {
+            return HostKeyVerdict::Changed { fingerprint };
+        }
+        match verdicts.iter().find_map(|v| match v {
+            FileVerdict::CertAuthority(reason) => Some(reason.clone()),
+            _ => None,
+        }) {
+            Some(reason) => HostKeyVerdict::Unverifiable { reason },
+            None => HostKeyVerdict::Unknown { fingerprint },
         }
     }
 
     /// Algorithms of the keys recorded for `host:port` in both files, in file order,
     /// without duplicates. Unreadable files are skipped (`verify` reports them).
     pub fn host_key_algorithms(&self, host: &str, port: u16) -> Vec<Algorithm> {
+        let names = lookup_names(host, port);
         let mut out: Vec<Algorithm> = Vec::new();
-        let files = self.system.iter().chain(std::iter::once(&self.app));
-        for key in files.flat_map(|p| recorded_keys(p, host, port).unwrap_or_default()) {
+        for key in self.files().flat_map(|p| recorded_keys(p, &names)) {
             let alg = key.algorithm();
             if !out.contains(&alg) {
                 out.push(alg);
@@ -288,17 +481,26 @@ impl KnownHosts {
         out
     }
 
-    /// Appends the key to the app file. Never touches the system file. The file (and a
-    /// missing folder) is created owner-only before russh opens it, which would create it
-    /// readable by all; a symbolic link in its place is refused rather than written
-    /// through.
+    /// Appends the key to the app file, in the form OpenSSH writes (its name for the host,
+    /// `[name]:port` off port 22, not hashed). Never touches the system file nor rewrites a
+    /// line. A name known_hosts would not read back as itself is refused (Invalid). The
+    /// file (and a missing folder) is created owner-only before russh opens it, which
+    /// would create it readable by all; a symbolic link in its place is refused rather
+    /// than written through.
     pub fn trust(&self, host: &str, port: u16, key: &PublicKey) -> AppResult<()> {
+        let name = openssh_name(host);
+        if !is_plain_name(&name) {
+            return Err(AppError::new(
+                ErrorKind::Invalid,
+                format!("cannot record a host key for {host:?}: not a plain host name"),
+            ));
+        }
         let io = |e: std::io::Error| AppError::new(ErrorKind::Io, e.to_string());
         if let Some(parent) = self.app.parent() {
             crate::private_fs::create_private_dir_all(parent).map_err(io)?;
         }
         crate::private_fs::ensure_regular_file(&self.app).map_err(io)?;
-        russh::keys::known_hosts::learn_known_hosts_path(host, port, key, &self.app)
+        russh::keys::known_hosts::learn_known_hosts_path(&name, port, key, &self.app)
             .map_err(|e| AppError::new(ErrorKind::Io, e.to_string()))
     }
 }
@@ -756,7 +958,7 @@ mod tests {
     /// The verdict is a refusal naming the `@revoked` line (never a trust prompt).
     fn assert_revoked(verdict: &HostKeyVerdict, key: &PublicKey, line: &str) {
         match verdict {
-            HostKeyVerdict::Unverifiable { reason } => {
+            HostKeyVerdict::Revoked { reason } => {
                 assert!(reason.contains(line), "{reason}");
                 assert!(reason.contains("@revoked"), "{reason}");
                 assert!(reason.contains(&fingerprint(key)), "{reason}");
@@ -842,10 +1044,11 @@ mod tests {
         let kh = two_files(dir.path(), &[], &[]);
         let sys = kh.system.clone().unwrap();
         std::fs::write(&sys, marker_line("@cert-authority", "db.example", &ca)).unwrap();
-        // The CA key presented as a host key is not known by its CA line...
+        // The CA key presented as a host key is not known by its CA line, nor offered for
+        // trust: the host is vouched for by a CA we cannot check (#548)...
         assert!(matches!(
             kh.verify("db.example", 22, &ca),
-            HostKeyVerdict::Unknown { .. }
+            HostKeyVerdict::Unverifiable { .. }
         ));
         // ...and a CA line does not contradict the host key trusted in the app file.
         kh.trust("db.example", 22, &k).unwrap();
@@ -863,84 +1066,329 @@ mod tests {
         format!("|1|{}|{}", b64.encode(salt), b64.encode(&mac))
     }
 
-    /// What russh's `known_host_keys_path` and `host_keys_in` read from `text`, as
-    /// comparable values (keys in OpenSSH form, or the error).
-    fn both_readings(
-        dir: &Path,
-        text: &str,
-        host: &str,
-        port: u16,
-    ) -> (Result<Vec<String>, String>, Result<Vec<String>, String>) {
-        let path = dir.join("differential");
-        std::fs::write(&path, text).unwrap();
-        let openssh = |k: &PublicKey| k.to_openssh().unwrap();
-        let russh = russh::keys::known_hosts::known_host_keys_path(host, port, &path)
-            .map(|keys| keys.iter().map(|(_, k)| openssh(k)).collect())
-            .map_err(|e| e.to_string());
-        let ours = host_keys_in(text, host, port)
-            .map(|keys| keys.iter().map(openssh).collect())
-            .map_err(|e| e.to_string());
-        (russh, ours)
+    // ---- OpenSSH's matching rules (`sshd(8)`, "SSH_KNOWN_HOSTS FILE FORMAT"; OpenSSH's
+    // hostfile.c and match.c). Unless a comment says we are stricter on purpose, each
+    // expected outcome is what a real OpenSSH 10.0p2 client said for the same line
+    // (`StrictHostKeyChecking=yes` against a test sshd, #548).
+
+    /// The verdict for `host:port` presenting `presented` when the system known_hosts
+    /// holds `text` (the app file is empty).
+    fn verdict_with(text: impl AsRef<[u8]>, host: &str, port: u16, presented: &PublicKey) -> HostKeyVerdict {
+        let dir = tempfile::tempdir().unwrap();
+        let sys = dir.path().join("sys");
+        std::fs::write(&sys, text.as_ref()).unwrap();
+        let kh = KnownHosts {
+            system: Some(sys),
+            app: dir.path().join("app"),
+        };
+        kh.verify(host, port, presented)
     }
 
-    /// The in-memory reading gives what russh gives for the same file, line for line:
-    /// plain, bracketed and hashed names, lists, comments, markers, separators russh does
-    /// not split on, line ends, and keys that do not parse (on a line of the host or not).
+    /// What the user gets: `Known`, `Unknown` (a trust prompt), `Changed` (refused as a
+    /// changed key) or `Refused` (refused for another reason, never a trust prompt).
+    fn outcome(verdict: &HostKeyVerdict) -> &'static str {
+        match verdict {
+            HostKeyVerdict::Known => "Known",
+            HostKeyVerdict::Unknown { .. } => "Unknown",
+            HostKeyVerdict::Changed { .. } => "Changed",
+            HostKeyVerdict::Revoked { .. } | HostKeyVerdict::Unverifiable { .. } => "Refused",
+        }
+    }
+
+    /// Checks each `(known_hosts lines, host, port, outcome)`, the presented key being a
+    /// random Ed25519 key `{K}` and `{O}` another Ed25519 key.
+    fn check_rules<S: AsRef<str>>(rules: &[(S, &str, u16, &str)]) {
+        let (k, o) = (key(), key());
+        let (kt, ot) = (k.to_openssh().unwrap(), o.to_openssh().unwrap());
+        for (lines, host, port, want) in rules {
+            let lines = lines.as_ref();
+            let text = format!("{}\n", lines.replace("{K}", &kt).replace("{O}", &ot));
+            let got = verdict_with(&text, host, *port, &k);
+            assert_eq!(outcome(&got), *want, "{lines:?} for {host}:{port}: {got:?}");
+        }
+    }
+
+    /// Host names are compared without ASCII case: OpenSSH lower-cases the name it looks up
+    /// and every pattern (bytes A-Z only: `Ü` is not `ü`, `BüCHER` is `bücher`).
     #[test]
-    fn host_keys_are_read_as_russh_reads_them() {
-        let dir = tempfile::tempdir().unwrap();
-        let (k1, k2, ec) = (key(), key(), ecdsa_key());
-        let (k1, k2, ec) = (
-            k1.to_openssh().unwrap(),
-            k2.to_openssh().unwrap(),
-            ec.to_openssh().unwrap(),
-        );
+    fn rule_host_names_ignore_ascii_case() {
+        check_rules(&[
+            ("DB.Example {O}", "db.example", 22, "Changed"),
+            ("db.example {O}", "DB.EXAMPLE", 22, "Changed"),
+            ("DB.Example {K}", "db.example", 22, "Known"),
+            ("[DB.example]:2222 {O}", "db.example", 2222, "Changed"),
+            ("BüCHER.example {O}", "bücher.example", 22, "Changed"),
+            ("bÜcher.example {O}", "bücher.example", 22, "Unknown"),
+        ]);
+    }
+
+    /// Wildcards: in each comma-separated pattern `*` matches any run of bytes and `?`
+    /// exactly one byte, against the looked-up name, which is `[host]:port` off port 22:
+    /// so a bare pattern names port 22 only unless a `*` covers the rest.
+    #[test]
+    fn rule_wildcards() {
+        check_rules(&[
+            ("*.example {O}", "db.example", 22, "Changed"),
+            ("*.example {K}", "db.example", 22, "Known"),
+            ("d?.example {O}", "db.example", 22, "Changed"),
+            ("D?.EXAMPLE {O}", "db.example", 22, "Changed"),
+            ("*.example {O}", "db.example", 2222, "Unknown"),
+            ("* {O}", "db.example", 2222, "Changed"),
+            ("[db.example]:* {O}", "db.example", 2222, "Changed"),
+            ("[*.example]:2222 {O}", "db.example", 2222, "Changed"),
+            ("b?cher.example {O}", "bücher.example", 22, "Unknown"),
+            ("b??cher.example {O}", "bücher.example", 22, "Changed"),
+        ]);
+    }
+
+    /// Negation: a line with a `!pattern` that matches does not apply to the host, even
+    /// when another of its patterns matches (so it cannot make the host Known either).
+    /// `!!x` is the negation of the literal `!x`; a bare `!` matches nothing.
+    #[test]
+    fn rule_negation() {
+        check_rules(&[
+            ("*.example,!db.example {O}", "db.example", 22, "Unknown"),
+            ("!db.example,*.example {K}", "db.example", 22, "Unknown"),
+            ("!*.example,db.example {O}", "db.example", 22, "Unknown"),
+            ("*,!DB.EXAMPLE {O}", "db.example", 22, "Unknown"),
+            ("!other.example {O}", "db.example", 22, "Unknown"),
+            ("!!db.example {O}", "db.example", 22, "Unknown"),
+            ("!,db.example {O}", "db.example", 22, "Changed"),
+            ("*.example,!other.example {O}", "db.example", 22, "Changed"),
+        ]);
+    }
+
+    /// Ports: the server is looked up as `host` on port 22 and as `[host]:port` on any
+    /// other port; a bare name does not cover another port, `[host]:22` is not port 22.
+    #[test]
+    fn rule_ports() {
+        check_rules(&[
+            ("[db.example]:2222 {O}", "db.example", 2222, "Changed"),
+            ("db.example {O}", "db.example", 2222, "Unknown"),
+            ("[db.example]:22 {O}", "db.example", 22, "Unknown"),
+        ]);
+    }
+
+    /// Line syntax: fields separated by runs of spaces or tabs, leading blanks skipped, a
+    /// line whose first non-blank is `#` ignored, the hosts field ending at the first
+    /// blank (so `a, b` is the list `a,` then a field `b`), empty list items matching
+    /// nothing, CR LF line ends.
+    #[test]
+    fn rule_line_syntax() {
+        check_rules(&[
+            ("a.example,db.example {O}", "db.example", 22, "Changed"),
+            (",,db.example, {O}", "db.example", 22, "Changed"),
+            ("a.example, db.example {O}", "db.example", 22, "Unknown"),
+            ("db.example\t{O}", "db.example", 22, "Changed"),
+            ("   db.example {O}", "db.example", 22, "Changed"),
+            ("db.example {O}\r", "db.example", 22, "Changed"),
+            ("#db.example {O}", "db.example", 22, "Unknown"),
+            ("  # db.example {O}", "db.example", 22, "Unknown"),
+        ]);
+    }
+
+    /// Names are compared as bytes once ASCII letters are lower-cased: no trailing-dot
+    /// folding and no IDN (punycode) conversion.
+    #[test]
+    fn rule_names_are_bytes() {
+        check_rules(&[
+            ("db.example. {O}", "db.example", 22, "Unknown"),
+            ("db.example {O}", "db.example.", 22, "Unknown"),
+            ("xn--bcher-kva.example {O}", "bücher.example", 22, "Unknown"),
+        ]);
+    }
+
+    /// IP addresses: OpenSSH looks an address given as the host up in its canonical form
+    /// (`0:0::1` is `::1`, `FE80::1` is `fe80::1`). Stricter on purpose: the address as
+    /// written is looked up too (what this app recorded before), so `0:0::1 {O}` is still
+    /// a change where OpenSSH would ask.
+    #[test]
+    fn rule_ip_addresses() {
+        check_rules(&[
+            ("::1 {O}", "::1", 22, "Changed"),
+            ("[::1]:2222 {O}", "::1", 2222, "Changed"),
+            ("::1 {O}", "0:0::1", 22, "Changed"),
+            ("FE80::1 {O}", "fe80::1", 22, "Changed"),
+            ("fe80::1 {O}", "FE80::1", 22, "Changed"),
+            ("[fe80::1]:2222 {O}", "FE80:0::1", 2222, "Changed"),
+            ("0:0::1 {O}", "0:0::1", 22, "Changed"),
+            ("10.0.0.1 {O}", "10.0.0.1", 22, "Changed"),
+        ]);
+    }
+
+    /// Hashed names (`|1|salt|hash`, `ssh-keygen -H`): the whole field is one hashed name
+    /// (no list, no negation), HMAC-SHA1 keyed with the 20-byte salt over the looked-up
+    /// name (lower case, `[host]:port` off port 22), compared in its base64 form.
+    #[test]
+    fn rule_hashed_names() {
         let salt = [7u8; 20];
-        let lines = [
-            format!("db.example {k1}\n"),
-            format!("[db.example]:2222 {k2}\n"),
-            format!("other.example,db.example {ec}\n"),
-            format!("{} {k2}\n", hashed("db.example", &salt)),
-            format!("{} {k1}\n", hashed("[db.example]:2222", &[1, 2, 3])),
-            format!("{},db.example {ec}\n", hashed("elsewhere", &salt)),
-            "|1|!!!|!!! ssh-ed25519 AAAA\n".to_string(),
-            format!("# db.example {k1}\n"),
-            format!(" # db.example {k1}\n"),
-            format!("db.example\t{}\n", k1.replace(' ', "\t")),
-            format!("db.example {k1}\r\n"),
-            format!("db.example {k1} a comment with spaces\n"),
-            format!("@revoked db.example {k1}\n"),
-            format!("@cert-authority db.example {k2}\n"),
-            format!("db.example  {k1}\n"),
-            "nowhere.example ssh-ed25519 !!!notbase64!!!\n".to_string(),
-            "db.example ssh-ed25519 !!!notbase64!!!\n".to_string(),
-            "db.example\n".to_string(),
-            "db.example ssh-ed25519\n".to_string(),
-            "\n".to_string(),
-            String::new(),
-            format!("db.example {k2}"),
-        ];
-        let queries = [
-            ("db.example", 22),
-            ("db.example", 2222),
-            ("other.example", 22),
-            ("elsewhere", 22),
-            ("nowhere.example", 22),
-            ("absent.example", 22),
-        ];
-        // Each line alone, then every pair in both orders (a file of two lines).
-        let mut files: Vec<String> = lines.to_vec();
-        for a in &lines {
-            for b in &lines {
-                files.push(format!("{a}{b}"));
+        let h = |name: &str| hashed(name, &salt);
+        check_rules(&[
+            (format!("{} {{O}}", h("db.example")), "db.example", 22, "Changed"),
+            (format!("{} {{K}}", h("db.example")), "db.example", 22, "Known"),
+            (format!("{} {{O}}", h("db.example")), "DB.Example", 22, "Changed"),
+            (format!("{} {{O}}", h("[db.example]:2222")), "db.example", 2222, "Changed"),
+            (format!("{} {{O}}", h("db.example")), "db.example", 2222, "Unknown"),
+            (format!("{} {{O}}", h("DB.example")), "db.example", 22, "Unknown"),
+            (format!("{},db.example {{O}}", h("db.example")), "db.example", 22, "Unknown"),
+            (format!("other.example,{} {{O}}", h("db.example")), "db.example", 22, "Unknown"),
+            (format!("!{} {{O}}", h("db.example")), "db.example", 22, "Unknown"),
+            (format!("{}|x {{O}}", h("db.example")), "db.example", 22, "Unknown"),
+            (format!("{} {{O}}", hashed("db.example", &[7u8; 16])), "db.example", 22, "Unknown"),
+            ("|1|!!!|!!! {O}".to_string(), "db.example", 22, "Unknown"),
+        ]);
+    }
+
+    /// A pattern of 1023 bytes or more (not counting its `!`) voids the whole line, as
+    /// OpenSSH's 1024-byte pattern buffer does, whatever its other patterns say.
+    #[test]
+    fn rule_overlong_pattern_voids_the_line() {
+        let (fits, long) = ("x".repeat(1022), "x".repeat(1023));
+        check_rules(&[
+            (format!("db.example,{fits} {{O}}"), "db.example", 22, "Changed"),
+            (format!("db.example,{long} {{O}}"), "db.example", 22, "Unknown"),
+            (format!("db.example,!{fits} {{O}}"), "db.example", 22, "Changed"),
+            (format!("db.example,!{long} {{O}}"), "db.example", 22, "Unknown"),
+        ]);
+    }
+
+    /// Markers: only `@cert-authority` and `@revoked`, one per line; any other `@word`
+    /// voids the line. `@revoked` is stricter than OpenSSH on purpose: it applies whatever
+    /// the line's host pattern and with tabs after it (OpenSSH: matching hosts only, and
+    /// only with a space after the marker).
+    #[test]
+    fn rule_markers() {
+        check_rules(&[
+            ("@bogus db.example {O}", "db.example", 22, "Unknown"),
+            ("@revoked @revoked db.example {O}", "db.example", 22, "Unknown"),
+            ("@REVOKED * {K}\ndb.example {K}", "db.example", 22, "Known"),
+            ("@revoked other.example {K}\ndb.example {K}", "db.example", 22, "Refused"),
+            ("@revoked\t*\t{K}\ndb.example {K}", "db.example", 22, "Refused"),
+            ("@revoked db.example {O}\ndb.example {K}", "db.example", 22, "Known"),
+        ]);
+    }
+
+    /// `@cert-authority` (host certificates are not supported): a CA line that applies to
+    /// the host never makes it Known and turns what would be a trust prompt into a refusal
+    /// naming the line. OpenSSH would ask there; but the real server would show a
+    /// certificate we cannot check, so the prompt could only be clicked through blind.
+    /// Plain lines keep their meaning beside it.
+    #[test]
+    fn rule_cert_authority_lines() {
+        check_rules(&[
+            ("@cert-authority db.example {O}", "db.example", 22, "Refused"),
+            ("@cert-authority *.example {O}", "db.example", 22, "Refused"),
+            ("@cert-authority *.example {K}", "db.example", 22, "Refused"),
+            ("@cert-authority *.example,!db.example {O}", "db.example", 22, "Unknown"),
+            ("@cert-authority other.example {O}", "db.example", 22, "Unknown"),
+            ("@cert-authority * {O}\ndb.example {K}", "db.example", 22, "Known"),
+            ("@cert-authority * {K}\ndb.example {O}", "db.example", 22, "Changed"),
+        ]);
+        let ca = key().to_openssh().unwrap();
+        let text = format!("# CA\n@cert-authority *.example {ca}\n");
+        match verdict_with(text, "db.example", 22, &key()) {
+            HostKeyVerdict::Unverifiable { reason } => {
+                assert!(reason.contains("sys:2"), "{reason}");
+                assert!(reason.contains("@cert-authority"), "{reason}");
             }
+            other => panic!("expected a refusal, got {other:?}"),
         }
-        for text in &files {
-            for (host, port) in queries {
-                let (russh, ours) = both_readings(dir.path(), text, host, port);
-                assert_eq!(ours, russh, "{host}:{port} in {text:?}");
-            }
+    }
+
+    /// A key of another type than the recorded one is a change (OpenSSH 10.0 says so too),
+    /// also when the record is a pattern; and the recorded type is the one asked for.
+    #[test]
+    fn rule_other_key_type_through_a_pattern_is_changed() {
+        let rsa = rsa_key();
+        let text = format!("*.EXAMPLE {}\n", key().to_openssh().unwrap());
+        assert_eq!(outcome(&verdict_with(&text, "db.example", 22, &rsa)), "Changed");
+        let dir = tempfile::tempdir().unwrap();
+        let sys = dir.path().join("sys");
+        std::fs::write(&sys, format!("[*.example]:2222 ssh-rsa {RSA_PUB}\n")).unwrap();
+        let kh = KnownHosts {
+            system: Some(sys),
+            ..kh(dir.path())
+        };
+        assert_eq!(
+            kh.host_key_algorithms("DB.example", 2222),
+            vec![Algorithm::Rsa { hash: None }]
+        );
+    }
+
+    /// A key that does not parse on a line that applies (through a pattern too) cannot be
+    /// ruled out: the check fails closed and names the line.
+    #[test]
+    fn unparsable_key_on_a_pattern_line_is_unverifiable_naming_the_line() {
+        let text = "# keys\n*.example ssh-ed25519 !!!notbase64!!!\n";
+        match verdict_with(text, "db.example", 22, &key()) {
+            HostKeyVerdict::Unverifiable { reason } => assert!(reason.contains("sys:2"), "{reason}"),
+            other => panic!("expected Unverifiable, got {other:?}"),
         }
+        // A line that does not apply is not read further.
+        assert_eq!(outcome(&verdict_with(text, "db.other", 22, &key())), "Unknown");
+    }
+
+    /// The file is read as bytes: a line that is not UTF-8 (a Latin-1 comment or name) is
+    /// read like any other and no longer makes the whole file unverifiable.
+    #[test]
+    fn lines_that_are_not_utf8_are_read_as_bytes() {
+        let (k, o) = (key(), key());
+        let mut text = b"# caf\xe9\nb\xfccher.example ".to_vec();
+        text.extend_from_slice(o.to_openssh().unwrap().as_bytes());
+        text.extend_from_slice(b"\ndb.example ");
+        text.extend_from_slice(k.to_openssh().unwrap().as_bytes());
+        text.extend_from_slice(b" caf\xe9\n");
+        assert_eq!(verdict_with(&text, "db.example", 22, &k), HostKeyVerdict::Known);
+        assert_eq!(outcome(&verdict_with(&text, "db.example", 22, &o)), "Changed");
+    }
+
+    /// "Trust" appends one line in the form OpenSSH writes: the looked-up name (lower case,
+    /// canonical address), `[host]:port` off port 22, never hashed; earlier lines kept.
+    #[test]
+    fn trust_appends_the_openssh_form_of_the_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let kh = kh(dir.path());
+        let (a, b, c) = (key(), key(), key());
+        kh.trust("DB.Example", 22, &a).unwrap();
+        kh.trust("0:0::1", 2222, &b).unwrap();
+        kh.trust("FE80::1", 22, &c).unwrap();
+        let line = |name: &str, k: &PublicKey| format!("{name} {}", k.to_openssh().unwrap());
+        let text = std::fs::read_to_string(&kh.app).unwrap();
+        // (russh's writer starts an empty file with a blank line.)
+        assert_eq!(
+            text.lines().filter(|l| !l.is_empty()).collect::<Vec<_>>(),
+            [line("db.example", &a), line("[::1]:2222", &b), line("fe80::1", &c)]
+        );
+        assert_eq!(kh.verify("DB.EXAMPLE", 22, &a), HostKeyVerdict::Known);
+        assert_eq!(kh.verify("::1", 2222, &b), HostKeyVerdict::Known);
+        assert_eq!(kh.verify("fe80:0::1", 22, &c), HostKeyVerdict::Known);
+    }
+
+    /// A name that known_hosts would read back as something else (a pattern, a list, a
+    /// negation, a marker, a comment, a hashed name, several fields or lines) is never
+    /// written.
+    #[test]
+    fn trust_refuses_a_name_that_would_not_read_back_as_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let (kh, k) = (kh(dir.path()), key());
+        for bad in [
+            "",
+            "a b",
+            "a\tb",
+            "db.example\n* ssh-ed25519 AAAA",
+            "db\r",
+            "a,b",
+            "*.example",
+            "d?.example",
+            "!db.example",
+            "#db",
+            "@revoked",
+            "|1|x|y",
+        ] {
+            let e = kh.trust(bad, 22, &k).unwrap_err();
+            assert_eq!(e.kind, ErrorKind::Invalid, "{bad:?}");
+        }
+        assert!(!kh.app.exists());
     }
 
     /// A file that cannot be read safely is never taken for an empty one: the key cannot
