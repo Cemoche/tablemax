@@ -1235,7 +1235,11 @@ impl PgSession {
 // 2026-12-08-tablemax-structure-editing-01, Task 8) ----
 //
 // The context is `table_info` (the same code) plus what `ddl::postgres::plan` needs beyond
-// it: the constraint indexes, the CHECK constraints and the serial sequences. It is read on
+// it: the constraint indexes, the CHECK constraints and the serial sequences (catalog
+// relations, functions, types and operators all qualified with `pg_catalog`, so no schema
+// of the session's `search_path` can stand in for them). A system table (`pg_catalog`,
+// `information_schema`, `pg_toast*`) or another session's temporary table is refused
+// ([`DDL_SYSTEM_TABLE`]). It is read on
 // this session, and read again by the commit inside its own transaction: the texts the
 // server deparses into it (defaults, index definitions) depend on the session's settings
 // (`search_path`, `standard_conforming_strings`, `DateStyle`…), so a context is only ever
@@ -1245,12 +1249,14 @@ impl PgSession {
 // to the end, like `apply`: no other call is pipelined into the transaction, and a cancel
 // request (which reaches the backend, not a statement) only meets the commit.
 //
-// 1. Checks before anything is sent (`Invalid`): a context of this dialect, a plan that is
-//    all or nothing without rebuild, and statements the generator writes, each starting
-//    with one of its own beginnings ([`ddl_statement_refusal`]: no `CONCURRENTLY`, no
-//    `ALTER TYPE … ADD VALUE`, nothing that ends or opens a transaction).
+// 1. Checks before anything is sent (`Invalid`): a context of this dialect, a table outside
+//    the system schemas, a plan that is all or nothing without rebuild, and statements of
+//    the generator's shapes naming that table exactly (`ddl::postgres::statement_refusal`:
+//    no other table, no other `ALTER TABLE` action, no `CASCADE`, no comment, no
+//    `CONCURRENTLY`, nothing that ends or opens a transaction).
 // 2. `DDL_TX_PROBE`: a transaction the user left open on the session is never joined (the
-//    commit's `COMMIT` would be theirs): refused untouched.
+//    commit's `COMMIT` would be theirs): refused untouched. A temporary table must be this
+//    session's (`DDL_OWN_TEMP_SQL`).
 // 3. `BEGIN ISOLATION LEVEL READ COMMITTED` (the read of step 5 sees what committed before
 //    the lock, whatever the session's default isolation), `SET LOCAL lock_timeout`
 //    (`ddl::ddl_lock_timeout_secs`) and `SET LOCAL idle_in_transaction_session_timeout`
@@ -1308,28 +1314,68 @@ const DDL_IDLE_LIMIT_SECS: u64 = 30;
 const MAX_SERVER_TEXT_CHARS: usize = 512;
 
 /// The indexes of a primary key, unique or exclusion constraint of the table.
-const DDL_CONSTRAINT_INDEXES_SQL: &str = "SELECT i.relname::text \
-     FROM pg_constraint c JOIN pg_class i ON i.oid = c.conindid \
-     WHERE c.conrelid = $1 AND c.contype IN ('p', 'u', 'x') ORDER BY 1";
+const DDL_CONSTRAINT_INDEXES_SQL: &str = "SELECT i.relname::pg_catalog.text \
+     FROM pg_catalog.pg_constraint c \
+     JOIN pg_catalog.pg_class i ON i.oid OPERATOR(pg_catalog.=) c.conindid \
+     WHERE c.conrelid OPERATOR(pg_catalog.=) $1 \
+     AND c.contype OPERATOR(pg_catalog.=) ANY (ARRAY['p', 'u', 'x']::pg_catalog.\"char\"[]) \
+     ORDER BY 1";
 
 /// The table's CHECK constraints and the columns each one uses (`conkey` order).
-const DDL_CHECKS_SQL: &str = "SELECT con.conname::text, \
-     ARRAY(SELECT a.attname::text FROM unnest(con.conkey) WITH ORDINALITY AS u(n, o) \
-       JOIN pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = u.n ORDER BY u.o) \
-     FROM pg_constraint con WHERE con.conrelid = $1 AND con.contype = 'c' \
+const DDL_CHECKS_SQL: &str = "SELECT con.conname::pg_catalog.text, \
+     ARRAY(SELECT a.attname::pg_catalog.text \
+       FROM pg_catalog.unnest(con.conkey) WITH ORDINALITY AS u(n, o) \
+       JOIN pg_catalog.pg_attribute a ON a.attrelid OPERATOR(pg_catalog.=) con.conrelid \
+         AND a.attnum OPERATOR(pg_catalog.=) u.n \
+       ORDER BY u.o) \
+     FROM pg_catalog.pg_constraint con \
+     WHERE con.conrelid OPERATOR(pg_catalog.=) $1 \
+     AND con.contype OPERATOR(pg_catalog.=) 'c'::pg_catalog.\"char\" \
      ORDER BY con.conname";
 
 /// The sequences columns of the table own through a serial default (`deptype = 'a'`;
 /// an identity's is `'i'`), with their data type.
-const DDL_OWNED_SEQUENCES_SQL: &str = "SELECT a.attname::text, s.relname::text, \
-     format_type(q.seqtypid, NULL) \
-     FROM pg_depend d \
-     JOIN pg_class s ON s.oid = d.objid AND s.relkind = 'S' \
-     JOIN pg_sequence q ON q.seqrelid = s.oid \
-     JOIN pg_attribute a ON a.attrelid = d.refobjid AND a.attnum = d.refobjsubid \
-     WHERE d.classid = 'pg_class'::regclass AND d.refclassid = 'pg_class'::regclass \
-     AND d.refobjid = $1 AND d.deptype = 'a' \
+const DDL_OWNED_SEQUENCES_SQL: &str = "SELECT a.attname::pg_catalog.text, \
+     s.relname::pg_catalog.text, pg_catalog.format_type(q.seqtypid, NULL) \
+     FROM pg_catalog.pg_depend d \
+     JOIN pg_catalog.pg_class s ON s.oid OPERATOR(pg_catalog.=) d.objid \
+       AND s.relkind OPERATOR(pg_catalog.=) 'S'::pg_catalog.\"char\" \
+     JOIN pg_catalog.pg_sequence q ON q.seqrelid OPERATOR(pg_catalog.=) s.oid \
+     JOIN pg_catalog.pg_attribute a ON a.attrelid OPERATOR(pg_catalog.=) d.refobjid \
+       AND a.attnum OPERATOR(pg_catalog.=) d.refobjsubid \
+     WHERE d.classid OPERATOR(pg_catalog.=) 'pg_catalog.pg_class'::pg_catalog.regclass \
+     AND d.refclassid OPERATOR(pg_catalog.=) 'pg_catalog.pg_class'::pg_catalog.regclass \
+     AND d.refobjid OPERATOR(pg_catalog.=) $1 \
+     AND d.deptype OPERATOR(pg_catalog.=) 'a'::pg_catalog.\"char\" \
      ORDER BY a.attnum, s.relname";
+
+/// One row, `t` when the schema `$1` is this session's temporary schema.
+const DDL_OWN_TEMP_SQL: &str = "SELECT (n.oid OPERATOR(pg_catalog.=) \
+     pg_catalog.pg_my_temp_schema())::pg_catalog.text \
+     FROM pg_catalog.pg_namespace n WHERE n.nspname OPERATOR(pg_catalog.=) $1::pg_catalog.name";
+
+/// The refusal of a system table or of another session's temporary table.
+const DDL_SYSTEM_TABLE: &str =
+    "the structure of a system table, or of another session's temporary table, cannot be changed";
+
+/// Where the table of `schema` lives: a system schema (refused), a temporary schema (this
+/// session's only: to be checked with [`DDL_OWN_TEMP_SQL`]), or any other.
+#[derive(Debug, PartialEq)]
+enum SchemaKind {
+    System,
+    Temporary,
+    User,
+}
+
+fn schema_kind(schema: &str) -> SchemaKind {
+    if schema == "pg_catalog" || schema == "information_schema" || schema.starts_with("pg_toast") {
+        SchemaKind::System
+    } else if schema.starts_with("pg_temp_") {
+        SchemaKind::Temporary
+    } else {
+        SchemaKind::User
+    }
+}
 
 /// What opens a structure commit's transaction (step 3).
 fn ddl_begin_sql(lock_timeout_secs: u64) -> String {
@@ -1340,36 +1386,19 @@ fn ddl_begin_sql(lock_timeout_secs: u64) -> String {
     )
 }
 
-/// Why `sql` is not a statement `ddl::postgres::plan` writes (`None` when it is one): it
-/// starts with one of the generator's own beginnings, a quoted name right after the
-/// keywords (so no `CONCURRENTLY`, `IF EXISTS` or other statement), and holds no NUL.
-fn ddl_statement_refusal(sql: &str) -> Option<&'static str> {
-    const STARTS: [&str; 5] = [
-        "ALTER TABLE \"",
-        "DROP INDEX \"",
-        "COMMENT ON COLUMN \"",
-        "CREATE INDEX \"",
-        "CREATE UNIQUE INDEX \"",
-    ];
-    if !STARTS.iter().any(|start| sql.starts_with(start)) {
-        return Some("not a statement the structure editor writes");
-    }
-    if sql.contains('\0') {
-        return Some("contains a NUL character");
-    }
-    None
-}
-
 /// The checks of step 1: nothing is sent when one fails.
 fn check_ddl_commit(ctx: &DdlContext, plan: &DdlPlan) -> AppResult<()> {
     fn refuse(message: impl Into<String>) -> AppResult<()> {
         Err(AppError::new(ErrorKind::Invalid, message))
     }
-    if !matches!(ctx.dialect, DialectContext::Postgres(_)) {
+    let DialectContext::Postgres(pg) = &ctx.dialect else {
         return Err(ddl::not_available());
-    }
-    if ctx.info.kind != ObjectKind::Table {
+    };
+    if ctx.info.kind != ObjectKind::Table || ctx.info.object.schema.is_none() {
         return refuse("only the structure of a table can be changed");
+    }
+    if ctx.info.object.schema.as_deref().map(schema_kind) == Some(SchemaKind::System) {
+        return refuse(DDL_SYSTEM_TABLE);
     }
     if !plan.transactional || plan.rebuild {
         return refuse("a PostgreSQL structure commit is one transaction, without rebuild");
@@ -1378,7 +1407,7 @@ fn check_ddl_commit(ctx: &DdlContext, plan: &DdlPlan) -> AppResult<()> {
         return refuse("nothing to change");
     }
     for (i, sql) in plan.statements.iter().enumerate() {
-        if let Some(reason) = ddl_statement_refusal(sql) {
+        if let Some(reason) = ddl::postgres::statement_refusal(&ctx.info, pg, sql) {
             return refuse(format!("statement {i}: {reason}"));
         }
     }
@@ -1541,8 +1570,9 @@ impl PgSession {
     /// The structure editing context of `obj`, under a gate the caller holds.
     async fn ddl_context_held(&self, obj: &ObjectRef) -> AppResult<DdlContext> {
         let rel = self.relation(obj).await?;
-        let info = self.table_info_of(&rel, obj).await?;
         let client = self.client()?;
+        self.refuse_system_table(&client, &rel.schema).await?;
+        let info = self.table_info_of(&rel, obj).await?;
         let constraint_indexes = client
             .query(DDL_CONSTRAINT_INDEXES_SQL, &[&rel.oid])
             .await
@@ -1581,6 +1611,27 @@ impl PgSession {
         })
     }
 
+    /// `Invalid` ([`DDL_SYSTEM_TABLE`]) for a table of a system schema or of another
+    /// session's temporary schema (a read for the latter).
+    async fn refuse_system_table(&self, client: &Client, schema: &str) -> AppResult<()> {
+        let own = match schema_kind(schema) {
+            SchemaKind::User => return Ok(()),
+            SchemaKind::System => false,
+            SchemaKind::Temporary => {
+                let row = client
+                    .query_opt(DDL_OWN_TEMP_SQL, &[&schema])
+                    .await
+                    .map_err(map_err)?;
+                row.and_then(|r| r.get::<_, Option<String>>(0)).as_deref() == Some("true")
+            }
+        };
+        if own {
+            Ok(())
+        } else {
+            Err(AppError::new(ErrorKind::Invalid, DDL_SYSTEM_TABLE))
+        }
+    }
+
     /// `Session::apply_ddl` (see the notes above).
     async fn run_ddl(&self, ctx: &DdlContext, plan: &DdlPlan) -> AppResult<StructureOutcome> {
         check_ddl_commit(ctx, plan)?;
@@ -1611,6 +1662,18 @@ impl PgSession {
                 return failed_before_commit(None, failure);
             }
         }
+        // A temporary table must be this session's (a system schema was refused in step 1).
+        let schema = ctx.info.object.schema.as_deref().unwrap_or_default();
+        if let Err(e) = self.refuse_system_table(&client, schema).await {
+            if e.kind == ErrorKind::Invalid {
+                return Err(e);
+            }
+            let failure = DdlFailure::of_read(e);
+            if matches!(failure, DdlFailure::Lost) {
+                self.drop_connection();
+            }
+            return failed_before_commit(None, failure);
+        }
         let mut tx = DdlTx {
             session: self,
             open: true,
@@ -1634,8 +1697,9 @@ impl PgSession {
         let table = qualified(Dialect::Postgres, &ctx.info.object);
         let lock = format!("LOCK TABLE {table} IN ACCESS EXCLUSIVE MODE");
         if let Err(e) = client.batch_execute(&lock).await {
-            if e.code() == Some(&SqlState::UNDEFINED_TABLE) {
-                // Dropped or renamed since the context was read.
+            let gone = [SqlState::UNDEFINED_TABLE, SqlState::INVALID_SCHEMA_NAME];
+            if e.code().is_some_and(|code| gone.contains(code)) {
+                // The table (or its schema) dropped or renamed since the context was read.
                 self.rollback(client).await;
                 return Err(structure_changed());
             }
@@ -1820,43 +1884,96 @@ mod ddl_tests {
         ];
         let plan = ddl::plan(&ctx(), &ops).expect("plan");
         assert!(plan.statements.len() >= 8, "{:?}", plan.statements);
-        for sql in &plan.statements {
-            assert_eq!(ddl_statement_refusal(sql), None, "{sql}");
-        }
         check_ddl_commit(&ctx(), &plan).expect("accepted");
     }
 
+    /// The table of the context, quoted: `"we""ird"."t"`.
+    const T: &str = "\"we\"\"ird\".\"t\"";
+
+    /// What the generator does not write for the context's table is refused before anything
+    /// is sent, at its index in the plan (`ddl::postgres::statement_refusal` has the whole
+    /// list).
     #[test]
     fn foreign_statements_are_refused_before_anything_runs() {
+        let comment = format!("COMMENT ON COLUMN {T}.\"a\" IS NULL");
         for sql in [
-            "CREATE INDEX CONCURRENTLY \"i\" ON \"s\".\"t\" (\"a\")",
-            "CREATE INDEX IF NOT EXISTS \"i\" ON \"s\".\"t\" (\"a\")",
-            "DROP INDEX CONCURRENTLY \"s\".\"i\"",
-            "ALTER TYPE \"s\".\"e\" ADD VALUE 'x'",
-            "COMMIT",
-            "ROLLBACK",
-            "BEGIN",
-            "SELECT 1",
-            "alter table \"s\".\"t\" add column \"x\" int",
-            " ALTER TABLE \"s\".\"t\" ADD COLUMN \"x\" int",
-            "ALTER TABLE s.t ADD COLUMN x int",
-            "ALTER TABLE \"s\".\"t\" ADD COLUMN \"x\" int\0",
-            "",
+            format!("CREATE INDEX CONCURRENTLY \"i\" ON {T} (\"a\")"),
+            format!("CREATE INDEX \"i\" ON \"we\"\"ird\".\"victim\" (\"a\")"),
+            "ALTER TABLE \"s\".\"t\" DROP COLUMN \"a\"".to_string(),
+            format!("ALTER TABLE {T} OWNER TO CURRENT_USER"),
+            format!("ALTER TABLE {T} DROP COLUMN \"a\" CASCADE"),
+            "ALTER TYPE \"s\".\"e\" ADD VALUE 'x'".to_string(),
+            "COMMIT".to_string(),
+            "BEGIN".to_string(),
+            format!("ALTER TABLE {T} ADD COLUMN \"x\" int\0"),
+            String::new(),
         ] {
-            assert!(ddl_statement_refusal(sql).is_some(), "{sql:?}");
-            let e = check_ddl_commit(
-                &ctx(),
-                &plan_of(&["COMMENT ON COLUMN \"s\".\"t\".\"a\" IS NULL", sql]),
-            )
-            .unwrap_err();
+            let e =
+                check_ddl_commit(&ctx(), &plan_of(&[comment.as_str(), sql.as_str()])).unwrap_err();
             assert_eq!(e.kind, ErrorKind::Invalid);
             assert!(e.message.starts_with("statement 1: "), "{}", e.message);
         }
     }
 
     #[test]
+    fn system_tables_are_refused_before_anything_runs() {
+        for schema in [
+            "pg_catalog",
+            "information_schema",
+            "pg_toast",
+            "pg_toast_temp_3",
+        ] {
+            assert_eq!(schema_kind(schema), SchemaKind::System, "{schema}");
+            let mut ctx = ctx();
+            ctx.info.object.schema = Some(schema.into());
+            let sql = format!("COMMENT ON COLUMN \"{schema}\".\"t\".\"a\" IS NULL");
+            let e = check_ddl_commit(&ctx, &plan_of(&[sql.as_str()])).unwrap_err();
+            assert_eq!(
+                (e.kind, e.message.as_str()),
+                (ErrorKind::Invalid, DDL_SYSTEM_TABLE)
+            );
+        }
+        assert_eq!(schema_kind("pg_temp_3"), SchemaKind::Temporary);
+        for schema in ["public", "pg_temporary", "my_pg_catalog", "Pg_catalog"] {
+            assert_eq!(schema_kind(schema), SchemaKind::User, "{schema}");
+        }
+    }
+
+    /// Every catalog name of the context's queries is qualified: a schema of the session's
+    /// `search_path` cannot stand in for a relation, function, type or operator.
+    #[test]
+    fn context_queries_name_the_catalog() {
+        for sql in [
+            DDL_CONSTRAINT_INDEXES_SQL,
+            DDL_CHECKS_SQL,
+            DDL_OWNED_SEQUENCES_SQL,
+            DDL_OWN_TEMP_SQL,
+        ] {
+            for name in [
+                " pg_constraint",
+                " pg_class",
+                " pg_attribute",
+                " pg_depend",
+                " pg_sequence",
+                " pg_namespace",
+                " unnest(",
+                " format_type(",
+                " pg_my_temp_schema(",
+                "::text",
+                "::regclass",
+                "::name",
+                " = ",
+                " IN (",
+            ] {
+                assert!(!sql.contains(name), "{name} in {sql}");
+            }
+        }
+    }
+
+    #[test]
     fn only_a_transactional_plan_of_a_postgres_table_runs() {
-        let ok = plan_of(&["ALTER TABLE \"s\".\"t\" DROP COLUMN \"b\""]);
+        let drop = format!("ALTER TABLE {T} DROP COLUMN \"b\"");
+        let ok = plan_of(&[drop.as_str()]);
         check_ddl_commit(&ctx(), &ok).expect("accepted");
         let refused = |ctx: &DdlContext, plan: &DdlPlan| check_ddl_commit(ctx, plan).unwrap_err();
         let not_tx = DdlPlan {

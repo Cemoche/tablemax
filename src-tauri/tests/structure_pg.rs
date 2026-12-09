@@ -1175,6 +1175,293 @@ async fn statements_outside_a_transaction_are_refused_before_anything_runs() {
     }
 }
 
+/// A plan statement that is not one the generator writes for the locked table (another
+/// table, another action, a `CASCADE`, a comment) is refused before anything is sent: the
+/// session's last statement is still the test's own, and neither table changed.
+#[tokio::test]
+async fn statements_on_another_table_are_refused_before_anything_runs() {
+    for url in pg_urls() {
+        let db = db(&url).await;
+        for table in ["t", "victim"] {
+            db.exec(&format!(
+                "CREATE TABLE {} (id int PRIMARY KEY, v int)",
+                db.q(table)
+            ))
+            .await;
+        }
+        db.exec(&format!(
+            "CREATE INDEX victim_v_idx ON {} (v)",
+            db.q("victim")
+        ))
+        .await;
+        let (t, victim) = (db.q("t"), db.q("victim"));
+        let schema = format!("\"{}\"", db.schema);
+        let refused = [
+            format!("CREATE INDEX \"x_idx\" ON {victim} (\"id\")"),
+            format!("COMMENT ON COLUMN {victim}.\"id\" IS 'pwned'"),
+            format!("DROP INDEX {schema}.\"victim_v_idx\""),
+            format!("ALTER TABLE {victim} DROP COLUMN \"v\""),
+            format!("ALTER TABLE {t} OWNER TO CURRENT_USER"),
+            format!("ALTER TABLE {t} ENABLE ROW LEVEL SECURITY"),
+            format!("ALTER TABLE {t} /* c */ ADD COLUMN \"x\" int DEFAULT pg_catalog.version()"),
+            format!("ALTER TABLE {t} DROP COLUMN \"v\" CASCADE"),
+            format!("ALTER TABLE {t} ADD COLUMN \"x\" int, DROP COLUMN \"v\" CASCADE"),
+        ];
+        let ctx = db.s.ddl_context(&db.obj("t")).await.unwrap();
+        let pid = Db::pid(&*db.s).await;
+        let (before_t, before_victim) = (db.snapshot("t").await, db.snapshot("victim").await);
+        for sql in refused {
+            let marker = "SELECT 'structure_pg marker'";
+            db.s.execute(marker).await.unwrap();
+            let plan = DdlPlan {
+                statements: vec![sql.clone()],
+                transactional: true,
+                notes: vec![],
+                rebuild: false,
+            };
+            let e = db.s.apply_ddl(&ctx, &plan).await.unwrap_err();
+            assert_eq!(e.kind, ErrorKind::Invalid, "{sql}");
+            assert!(
+                e.message.starts_with("statement 0: "),
+                "{sql}: {}",
+                e.message
+            );
+            let last = text(
+                &*db.raw,
+                &format!("SELECT query FROM pg_stat_activity WHERE pid = {pid}"),
+            )
+            .await;
+            assert_eq!(last, marker, "{sql}: something was sent");
+            assert_eq!(db.snapshot("t").await, before_t, "{sql}");
+            assert_eq!(db.snapshot("victim").await, before_victim, "{sql}");
+        }
+    }
+}
+
+/// System tables and other sessions' temporary tables are refused; a temporary table of
+/// the session itself is a table like another.
+#[tokio::test]
+async fn system_and_foreign_temporary_tables_are_refused() {
+    for url in pg_urls() {
+        let db = db(&url).await;
+        let refused = |schema: &str, name: &str| ObjectRef {
+            schema: Some(schema.into()),
+            name: name.into(),
+        };
+        for obj in [
+            refused("pg_catalog", "pg_class"),
+            refused("information_schema", "tables"),
+        ] {
+            let e = db.s.ddl_context(&obj).await.unwrap_err();
+            assert_eq!(e.kind, ErrorKind::Invalid, "{obj:?}");
+            assert!(e.message.contains("system table"), "{obj:?}: {}", e.message);
+        }
+        // Another session's temporary table.
+        db.raw
+            .execute("CREATE TEMP TABLE theirs (id int)")
+            .await
+            .unwrap();
+        let theirs = text(&*db.raw, "SELECT pg_my_temp_schema()::regnamespace::text").await;
+        let e =
+            db.s.ddl_context(&refused(&theirs, "theirs"))
+                .await
+                .unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Invalid);
+        assert!(e.message.contains("temporary table"), "{}", e.message);
+        // The session's own temporary table.
+        db.s.execute("CREATE TEMP TABLE mine (id int, v int)")
+            .await
+            .unwrap();
+        let own = text(&*db.s, "SELECT pg_my_temp_schema()::regnamespace::text").await;
+        let mine = refused(&own, "mine");
+        let ctx = db.s.ddl_context(&mine).await.unwrap();
+        let plan = ddl::plan(&ctx, &[comment("v", "mine")]).unwrap();
+        // The same plan made to name a catalog table, or the other session's temporary
+        // table: refused, the catalog never locked.
+        for (schema, name) in [("pg_catalog", "pg_class"), (theirs.as_str(), "theirs")] {
+            let mut forged = ctx.clone();
+            forged.info.object = refused(schema, name);
+            let sql = format!("COMMENT ON COLUMN \"{schema}\".\"{name}\".\"v\" IS 'x'");
+            let forged_plan = DdlPlan {
+                statements: vec![sql],
+                ..plan.clone()
+            };
+            let e = db.s.apply_ddl(&forged, &forged_plan).await.unwrap_err();
+            assert_eq!(e.kind, ErrorKind::Invalid, "{schema}");
+            assert!(
+                e.message.contains("system table"),
+                "{schema}: {}",
+                e.message
+            );
+            assert_clean(&*db.s, schema).await;
+        }
+        let o = db.s.apply_ddl(&ctx, &plan).await.unwrap();
+        assert!(applied(&o), "{o:?}");
+        assert_clean(&*db.s, "own temporary table").await;
+    }
+}
+
+/// The context's catalog reads are qualified: a relation of the session's `search_path`
+/// named like a catalog (`pg_constraint`) does not hide the CHECK a `DROP COLUMN` takes.
+#[tokio::test]
+async fn search_path_cannot_hide_a_dropped_check() {
+    for url in pg_urls() {
+        let db = db(&url).await;
+        db.exec(&format!(
+            "CREATE TABLE {} (id int PRIMARY KEY, q int CONSTRAINT t_q_check CHECK (q > 0))",
+            db.q("t")
+        ))
+        .await;
+        db.exec(&format!(
+            "CREATE VIEW \"{}\".pg_constraint AS SELECT * FROM pg_catalog.pg_constraint WHERE false",
+            db.schema
+        ))
+        .await;
+        let s = db.editing_session().await;
+        s.execute(&format!("SET search_path = \"{}\", pg_catalog", db.schema))
+            .await
+            .unwrap();
+        let (_, plan) = db.plan_on(&*s, "t", &[drop_column("q")]).await.unwrap();
+        assert_eq!(
+            plan.notes,
+            [DdlNote::ConstraintsAffected {
+                names: vec!["t_q_check".into()],
+            }]
+        );
+        s.close().await.unwrap();
+    }
+}
+
+/// The table's schema dropped between the read and the commit: the lock finds no schema,
+/// and the commit is refused as a changed table.
+#[tokio::test]
+async fn dropped_schema_is_a_changed_table() {
+    for url in pg_urls() {
+        let mut db = db(&url).await;
+        let other = format!("{}_b", db.schema);
+        db.cleanup
+            .sqls
+            .push(format!("DROP SCHEMA IF EXISTS \"{other}\" CASCADE"));
+        db.exec(&format!("CREATE SCHEMA \"{other}\"")).await;
+        db.exec(&format!(
+            "CREATE TABLE \"{other}\".t (id int PRIMARY KEY, v int)"
+        ))
+        .await;
+        let obj = ObjectRef {
+            schema: Some(other.clone()),
+            name: "t".into(),
+        };
+        let ctx = db.s.ddl_context(&obj).await.unwrap();
+        let plan = ddl::plan(&ctx, &[comment("v", "x")]).unwrap();
+        db.exec(&format!("DROP SCHEMA \"{other}\" CASCADE")).await;
+        let e = db.s.apply_ddl(&ctx, &plan).await.unwrap_err();
+        assert_eq!(
+            (e.kind, e.message.as_str()),
+            (ErrorKind::Invalid, STRUCTURE_CHANGED)
+        );
+        assert_clean(&*db.s, "after the refusal").await;
+    }
+}
+
+/// Today's behaviour on an inheritance parent, pinned: a `DROP COLUMN` and a type change
+/// reach its children, and no note says so (a `childrenAffected` note is a follow-up).
+#[tokio::test]
+async fn inheritance_parent_changes_reach_its_children_without_a_note() {
+    for url in pg_urls() {
+        let db = db(&url).await;
+        db.exec(&format!(
+            "CREATE TABLE {} (id int, v int, w int)",
+            db.q("parent")
+        ))
+        .await;
+        db.exec(&format!(
+            "CREATE TABLE {} () INHERITS ({})",
+            db.q("child"),
+            db.q("parent")
+        ))
+        .await;
+        let (ctx, plan) = db
+            .plan("parent", &[drop_column("v"), retype("w", "bigint")])
+            .await;
+        assert!(plan.notes.is_empty(), "{:?}", plan.notes);
+        let o = db.s.apply_ddl(&ctx, &plan).await.unwrap();
+        assert!(applied(&o), "{o:?}");
+        let child = db.raw.table_info(&db.obj("child")).await.unwrap();
+        let columns: Vec<String> = child
+            .columns
+            .iter()
+            .map(|c| format!("{} {}", c.name, c.type_name))
+            .collect();
+        assert_eq!(columns, ["id integer", "w bigint"]);
+    }
+}
+
+/// The server refuses the `COMMIT` itself (here a deferred constraint trigger fired by an
+/// event trigger on the commit's `ALTER TABLE`): not applied, `failedIndex` null, the
+/// server's text, the table as before, the session clean.
+#[tokio::test]
+async fn commit_refused_by_the_server_is_not_applied() {
+    for url in pg_urls() {
+        let mut db = db(&url).await;
+        let s = db.schema.clone();
+        let trigger = format!("{s}_et");
+        db.cleanup
+            .sqls
+            .insert(0, format!("DROP EVENT TRIGGER IF EXISTS \"{trigger}\""));
+        db.exec(&format!(
+            "CREATE TABLE {} (id int PRIMARY KEY, v int)",
+            db.q("t")
+        ))
+        .await;
+        db.exec(&format!("CREATE TABLE {} (id int)", db.q("audit")))
+            .await;
+        db.exec(&format!(
+            "CREATE FUNCTION \"{s}\".fail() RETURNS trigger LANGUAGE plpgsql AS \
+             $$BEGIN RAISE EXCEPTION 'refused at commit'; END$$"
+        ))
+        .await;
+        db.exec(&format!(
+            "CREATE CONSTRAINT TRIGGER audit_fail AFTER INSERT ON {} \
+             DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION \"{s}\".fail()",
+            db.q("audit")
+        ))
+        .await;
+        db.exec(&format!(
+            "CREATE FUNCTION \"{s}\".note_ddl() RETURNS event_trigger LANGUAGE plpgsql AS \
+             $$BEGIN IF EXISTS (SELECT 1 FROM pg_event_trigger_ddl_commands() c \
+             WHERE c.schema_name = '{s}') THEN INSERT INTO {} VALUES (1); END IF; END$$",
+            db.q("audit")
+        ))
+        .await;
+        let before = db.snapshot("t").await;
+        db.exec(&format!(
+            "CREATE EVENT TRIGGER \"{trigger}\" ON ddl_command_end WHEN TAG IN ('ALTER TABLE') \
+             EXECUTE FUNCTION \"{s}\".note_ddl()"
+        ))
+        .await;
+        let o = db
+            .commit("t", &[add("x", "int", true, ColumnDefault::None)])
+            .await
+            .unwrap();
+        db.exec(&format!("DROP EVENT TRIGGER \"{trigger}\"")).await;
+        assert!(!o.applied, "{o:?}");
+        assert_eq!(o.failed_index, None, "the COMMIT, not a statement");
+        let e = o.error.unwrap();
+        assert_eq!(e.kind, ErrorKind::Query);
+        assert!(e.message.contains("refused at commit"), "{}", e.message);
+        assert_eq!(db.snapshot("t").await, before);
+        assert_eq!(
+            text(
+                &*db.raw,
+                &format!("SELECT count(*)::text FROM {}", db.q("audit"))
+            )
+            .await,
+            "0"
+        );
+        assert_clean(&*db.s, "after the refused COMMIT").await;
+    }
+}
+
 #[tokio::test]
 async fn views_are_refused() {
     for url in pg_urls() {
