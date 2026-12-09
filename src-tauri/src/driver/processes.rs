@@ -138,7 +138,9 @@ pub async fn list(s: &dyn Session) -> AppResult<ProcessList> {
                 truncated: rs.truncated,
             })
         }
-        Dialect::Sqlite | Dialect::SqlServer => Err(unsupported(s.dialect())),
+        Dialect::Sqlite | Dialect::SqlServer | Dialect::ClickHouse => {
+            Err(unsupported(s.dialect()))
+        }
     }
 }
 
@@ -164,7 +166,9 @@ pub fn kill_sql(dialect: Dialect, id: u64, action: KillAction) -> AppResult<Stri
         (Dialect::MySql, KillAction::Connection) => {
             (u32::MAX as u64, format!("KILL CONNECTION {id}"))
         }
-        (Dialect::Sqlite | Dialect::SqlServer, _) => return Err(unsupported(dialect)),
+        (Dialect::Sqlite | Dialect::SqlServer | Dialect::ClickHouse, _) => {
+            return Err(unsupported(dialect));
+        }
     };
     if id == 0 || id > max {
         return Err(AppError::new(ErrorKind::Invalid, "process id out of range"));
@@ -310,7 +314,9 @@ async fn own_id(s: &dyn Session) -> AppResult<u64> {
     let sql = match s.dialect() {
         Dialect::Postgres => "SELECT pg_backend_pid()",
         Dialect::MySql => "SELECT CONNECTION_ID()",
-        Dialect::Sqlite | Dialect::SqlServer => return Err(unsupported(s.dialect())),
+        Dialect::Sqlite | Dialect::SqlServer | Dialect::ClickHouse => {
+            return Err(unsupported(s.dialect()));
+        }
     };
     let rs = rows(s.execute(sql).await?)?;
     rs.rows
@@ -589,23 +595,28 @@ mod tests {
                 (e.kind, e.message.as_str()),
                 (ErrorKind::Invalid, NO_PROCESSES)
             );
-            // Not a `KILL` by default: SQL Server is not part of the Process List.
-            let e = kill_sql(Dialect::SqlServer, 1234, action).unwrap_err();
-            assert_eq!(e.kind, ErrorKind::Invalid);
+            // Not a `KILL` by default: SQL Server and ClickHouse are not part of the
+            // Process List.
+            for d in [Dialect::SqlServer, Dialect::ClickHouse] {
+                let e = kill_sql(d, 1234, action).unwrap_err();
+                assert_eq!(e.kind, ErrorKind::Invalid, "{d:?}");
+            }
         }
     }
 
     #[tokio::test]
     async fn an_unsupported_dialect_is_sent_nothing() {
-        let s = Scripted::new(Dialect::SqlServer, vec![]);
-        assert_eq!(list(&s).await.unwrap_err().kind, ErrorKind::Invalid);
-        for action in [KillAction::Query, KillAction::Connection] {
-            for ids in [vec![1234], vec![]] {
-                let e = kill(&s, &ids, action).await.unwrap_err();
-                assert_eq!(e.kind, ErrorKind::Invalid);
+        for d in [Dialect::SqlServer, Dialect::ClickHouse] {
+            let s = Scripted::new(d, vec![]);
+            assert_eq!(list(&s).await.unwrap_err().kind, ErrorKind::Invalid);
+            for action in [KillAction::Query, KillAction::Connection] {
+                for ids in [vec![1234], vec![]] {
+                    let e = kill(&s, &ids, action).await.unwrap_err();
+                    assert_eq!(e.kind, ErrorKind::Invalid, "{d:?}");
+                }
             }
+            assert!(s.sent().is_empty(), "{d:?}: {:?}", s.sent());
         }
-        assert!(s.sent().is_empty(), "{:?}", s.sent());
     }
 
     #[test]
