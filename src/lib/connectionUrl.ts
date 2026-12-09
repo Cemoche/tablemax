@@ -143,15 +143,15 @@ export const looksLikeUrl = (text: string): boolean => /^\s*[a-z][a-z0-9+.-]*:\/
 /**
  * `text` as a connection to import, or why not: the one answer of Import from URL… and of a
  * URL pasted or dropped in the form's Host field. The URL of an experimental engine that is
- * off is refused before it is parsed (SQL Server, Redis and ClickHouse: as any unknown scheme,
- * nothing names the engine; a `unix:` URL too, whose own message comes with Redis). No error text
+ * off is refused before it is parsed, as any unknown scheme: nothing names the engine or its
+ * flag (a `unix:` URL too, whose own message comes with Redis). No error text
  * holds any part of the URL's user, password or host.
  */
 export function importConnectionUrl(
   text: string,
   flags: UrlImportFlags,
 ): { ok: ParsedConnectionUrl } | { error: string } {
-  if (!flags.mongodb && /^\s*mongodb(\+srv)?:/i.test(text)) return { error: strings.url.mongoOff };
+  if (!flags.mongodb && /^\s*mongodb(\+srv)?:/i.test(text)) return { error: strings.url.invalid };
   if (!flags.sqlserver && /^\s*(sqlserver|mssql):/i.test(text)) return { error: strings.url.invalid };
   if (!flags.redis && /^\s*(?:rediss?(?:\+unix)?|unix):/i.test(text)) return { error: strings.url.invalid };
   if (!flags.clickhouse && /^\s*clickhouse:/i.test(text)) return { error: strings.url.invalid };
