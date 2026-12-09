@@ -1783,6 +1783,12 @@ export const strings = {
     anonymous: "(anonymous)",
     /** The host part of an identity, after the name: `name@host`. */
     atHost: (host: string) => `@${host}`,
+    /** The host named as its own part of a row's accessible name: "app, host localhost, User". */
+    hostPart: (host: string) => `host ${host}`,
+    /** An identity in words (tooltips): the name, then the host as its own part. */
+    said: (name: string, host: string) => `${name}, host ${host}`,
+    /** An account whose answer gave no type. */
+    unknownKind: "Unknown type",
     /** The name of a list row, said whole: the identity, then what the row shows beside it. */
     rowLabel: (parts: string[]) => parts.join(", "),
     loading: "Reading the accounts…",
@@ -1799,8 +1805,9 @@ export const strings = {
     /** The dialog keeps this many accounts of a longer list. */
     listCut: (kept: number) =>
       `The server has more accounts: only the first ${kept.toLocaleString("en-US")} are listed.`,
-    capped: (shown: number, matching: number) =>
-      `Showing the first ${shown.toLocaleString("en-US")} of ${matching.toLocaleString("en-US")} matching accounts. Filter the list to see the others.`,
+    /** The rows drawn of a longer list (1-based, inclusive). */
+    capped: (from: number, to: number, matching: number) =>
+      `Showing accounts ${from.toLocaleString("en-US")} to ${to.toLocaleString("en-US")} of ${matching.toLocaleString("en-US")} matching accounts. Filter the list, or move with the keys, to reach the others.`,
     /** What the connection's account may not read (`Limitation`), one note each. */
     limitation: {
       ownAccountOnly:

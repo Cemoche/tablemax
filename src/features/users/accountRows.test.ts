@@ -7,10 +7,13 @@ import {
   MAX_ATTRIBUTES,
   MAX_PRIVILEGE_ROWS,
   MESSAGE_MAX,
+  MAX_ROLE_GRANTS,
   accountLabel,
+  accountSaid,
   attributeRows,
   filterAccounts,
   kindLabel,
+  label,
   limitationNote,
   readAccountDetail,
   readAccountList,
@@ -20,6 +23,7 @@ import {
   shownMessage,
   shownName,
   typeAheadIndex,
+  typeAheadText,
 } from "./accountRows";
 
 const S = strings.users;
@@ -135,13 +139,47 @@ test("hidden_characters_are_written_out: names, hosts, keys and values go throug
   expect(name("a\u00A0b")).toBe("a\\xc2\\xa0b");
   expect(name(" admin  ")).toBe("\\x20admin\\x20\\x20");
   // Ordinary text is untouched: accents, other scripts, emoji, inner spaces, punctuation.
-  for (const plain of ["app", "Zo\u00EB M\u00FCller", "почта", "用户", "علي", "a b", "o'brien", `x"y<z>&`, "DOMAIN\\user", "🙂"]) {
+  for (const plain of ["app", "Zo\u00EB M\u00FCller", "почта", "用户", "علي", "a b", "o'brien", `x"y<z>&`, "🙂"]) {
     expect(name(plain), plain).toBe(plain);
   }
   // The host, an unknown kind and an unknown limitation alike: nothing hidden is left in a label.
   expect(accountLabel({ name: "\u202Eevil", host: "\u200F%" })).toBe("\\xe2\\x80\\xaeevil@\\xe2\\x80\\x8f%");
   expect(kindLabel("ro\u200Ble")).toBe("ro\\xe2\\x80\\x8ble");
   expect(limitationNote("x\u202Ey")).toBe(S.limitationOther("x\\xe2\\x80\\xaey"));
+});
+
+test("different_texts_never_share_a_label: backslashes are doubled before the shared helper escapes anything", () => {
+  const name = (text: string) => shownName({ name: text, host: null });
+  // A name that ends with a space, and the name that literally ends with backslash, x, 2, 0.
+  expect(name("a ")).toBe("a\\x20");
+  expect(name("a\\x20")).toBe("a\\\\x20");
+  expect(name("a ")).not.toBe(name("a\\x20"));
+  // A name that starts with a right-to-left override, and the name that spells its escape.
+  expect(name("\u202Eroot")).toBe("\\xe2\\x80\\xaeroot");
+  expect(name("\\xe2\\x80\\xaeroot")).toBe("\\\\xe2\\\\x80\\\\xaeroot");
+  // A backslash of the name is shown doubled, everywhere a text of the server is shown.
+  expect(name("DOMAIN\\user")).toBe("DOMAIN\\\\user");
+  expect(shownHost({ name: "x", host: "h\\x20" })).toBe("h\\\\x20");
+  expect(shownHost({ name: "x", host: "h " })).toBe("h\\x20");
+  expect(attributeRows([{ key: "k\\", value: "v\\x00" }])).toEqual([{ label: "k\\\\", value: "v\\\\x00" }]);
+  expect(kindLabel("ro\\le")).toBe("ro\\\\le");
+  // The cut comes after the doubling: the label stays bounded, and still tells two long names apart.
+  const slashes = "\\".repeat(LABEL_MAX);
+  expect(label(slashes).length).toBeLessThan(LABEL_MAX + 80);
+  expect(label(slashes)).toContain(strings.keySidebar.longName("", 2 * LABEL_MAX, fingerprint(slashes + slashes)));
+  expect(label(`${slashes}a`)).not.toBe(label(`${slashes}b`));
+});
+
+test("account_said: the host is named as its own part, so where the name ends is said", () => {
+  expect(accountSaid({ name: "postgres", host: null })).toBe("postgres");
+  expect(accountSaid({ name: "app", host: "%" })).toBe(S.said("app", "%"));
+  // The short form reads alike for these two; the said form does not.
+  const one = { name: "a@b", host: "c" };
+  const other = { name: "a", host: "b@c" };
+  expect(accountLabel(one)).toBe(accountLabel(other));
+  expect(accountSaid(one)).toBe("a@b, host c");
+  expect(accountSaid(other)).toBe("a, host b@c");
+  expect(accountSaid({ name: "", host: "localhost" })).toBe(S.said(S.anonymous, "localhost"));
 });
 
 test("long_text_is_cut: the start, the length and a fingerprint of the whole, in a bounded label", () => {
@@ -180,6 +218,9 @@ test("type_ahead: a character goes to the next row that starts with it, a longer
   expect(typeAheadIndex(labels, 0, "q")).toBe(-1);
   expect(typeAheadIndex(labels, 0, "")).toBe(-1);
   expect(typeAheadIndex([], 0, "a")).toBe(-1);
+  // What a row is matched by: its two parts as given, in lower case.
+  expect(typeAheadText({ name: "App", host: "LocalHost" })).toBe("app@localhost");
+  expect(typeAheadText({ name: "Readers", host: null })).toBe("readers");
 });
 
 // ---- Reading the answers ----
@@ -214,14 +255,23 @@ test("read_account_list refuses what is not a list, skips what is not an account
   const odd = readAccountList({
     accounts: [null, 4, "x", {}, { account: null }, { account: { name: 5 } }, { account: { name: "a", host: 5 } }, { account: { name: "ok" } }],
   });
-  // A missing host is no host; flags default to off; no limitation list is none.
-  expect(odd).toEqual({ accounts: [{ account: { name: "ok", host: null }, kind: "user", system: false, locked: false }], limitations: [], cut: false });
+  // A missing host is no host; a missing kind is unknown, not a user; flags default to off; no limitation list is none.
+  expect(odd).toEqual({ accounts: [{ account: { name: "ok", host: null }, kind: "", system: false, locked: false }], limitations: [], cut: false });
 
   const many = Array.from({ length: MAX_ACCOUNTS + 5 }, (_, i) => ({ account: { name: `u${i}`, host: null }, kind: "user" }));
   const kept = readAccountList({ accounts: many, limitations: [] });
   expect(kept?.accounts).toHaveLength(MAX_ACCOUNTS);
   expect(kept?.cut).toBe(true);
   expect(readAccountList({ accounts: many.slice(0, MAX_ACCOUNTS) })?.cut).toBe(false);
+});
+
+test("a kind that is not a text is unknown, never taken for a user", () => {
+  for (const kind of [5, null, true, {}, ["role"], undefined]) {
+    const list = readAccountList({ accounts: [{ account: { name: "a", host: null }, kind }] });
+    expect(list?.accounts[0].kind, JSON.stringify(kind)).toBe("");
+    expect(readAccountDetail({ account: { name: "a", host: null }, kind }, { name: "a", host: null })?.kind).toBe("");
+  }
+  expect(kindLabel("")).toBe(S.unknownKind);
 });
 
 test("read_account_ref gives the two parts as they came", () => {
@@ -268,7 +318,9 @@ test("read_account_detail keeps the known fields of the account asked for, and n
     ],
     attributesCut: false,
     memberOf: [{ role: { name: "readers", host: null }, admin: true }],
+    memberOfCut: false,
     members: [],
+    membersCut: false,
     privileges: [
       { scope: "table", object: "shop.orders", column: null, privilege: "SELECT", grantable: false, via: null },
       // A scope this version does not know is kept as it came, for the Privileges tab to show.
@@ -295,12 +347,18 @@ test("read_account_detail bounds what it keeps and says so", () => {
   expect(detail?.attributes).toHaveLength(MAX_ATTRIBUTES);
   expect(detail?.attributesCut).toBe(true);
   expect(detail?.privileges).toHaveLength(MAX_PRIVILEGE_ROWS);
+  // More role memberships than are kept: flagged, each direction on its own.
+  const grants = Array.from({ length: MAX_ROLE_GRANTS + 1 }, (_, i) => ({ role: { name: `r${i}`, host: null }, admin: false }));
+  const big = readAccountDetail({ account: asked, memberOf: grants, members: grants.slice(0, MAX_ROLE_GRANTS) }, asked);
+  expect(big?.memberOf).toHaveLength(MAX_ROLE_GRANTS);
+  expect(big).toMatchObject({ memberOfCut: true, membersCut: false });
+  expect(big?.members).toHaveLength(MAX_ROLE_GRANTS);
   // Cut here or by the backend: truncated either way.
   expect(detail?.truncated).toBe(true);
   expect(readAccountDetail({ account: asked, truncated: true }, asked)?.truncated).toBe(true);
   // Absent parts are empty, not an error: a partial answer is still shown.
   expect(readAccountDetail({ account: asked }, asked)).toMatchObject({
-    kind: "user",
+    kind: "",
     attributes: [],
     memberOf: [],
     members: [],

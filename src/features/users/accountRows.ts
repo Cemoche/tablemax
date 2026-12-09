@@ -20,14 +20,22 @@ import { keyLabel, visibleText } from "../keys/keyLabel";
 // it can be neither drawn nor copied), bounded, and shown as inert text through the shared
 // label helper for untrusted names (`keyLabel` / `visibleText` of features/keys: characters
 // nobody can see or that reorder the text are written `\xHH`, a text over 256 units is its
-// start, its length and a fingerprint). An identity is its two parts as the wire gives them
-// (`name`, `host`); a label is display only and is never parsed back.
+// start, its length and a fingerprint). `keyLabel` expects a text whose own backslashes are
+// already written `\\` (Redis keys come so); the server's texts here do not, so `label`
+// doubles them first: a name that literally contains `\x20` never reads like a name that
+// ends with a space. An identity is its two parts as the wire gives them (`name`, `host`),
+// shown and said as two parts; a label is display only and is never parsed back.
 
 const S = strings.users;
 
-/** Accounts kept of one answer (the backend does not cap the list); a note says when there were more. */
-export const MAX_ACCOUNTS = 10_000;
-/** Rows drawn at most; the filter reaches the others, and a note says how many are left out. */
+/**
+ * Accounts kept of one answer: what the backends return at most (PostgreSQL up to 100,000
+ * roles, MySQL and MariaDB up to 10,000; past that they answer with an error, not a cut
+ * list), so the filter runs over every account the server listed. A longer answer is cut
+ * here as a defence, and a note says so.
+ */
+export const MAX_ACCOUNTS = 100_000;
+/** Rows drawn at a time; the filter, the keys and type-ahead reach the others, and a note says which are drawn. */
 export const MAX_SHOWN_ACCOUNTS = 500;
 /** Attributes kept of one account (a backend sends about ten). */
 export const MAX_ATTRIBUTES = 100;
@@ -57,20 +65,41 @@ export function shownMessage(message: string): string {
   return S.cut(visibleText(head(line, MESSAGE_MAX)), message.length);
 }
 
+/**
+ * A text of the server (a name, a host, an attribute key or value) as a label: its
+ * backslashes doubled, then `keyLabel` (hidden characters written `\xHH`, cut at its
+ * `LABEL_MAX` after the doubling). Two different texts never get the same label; the length
+ * a cut label gives is the label's own.
+ */
+export function label(text: string): string {
+  return keyLabel(text.replace(/\\/g, "\\\\"));
+}
+
 /** The name part of an identity as shown; an empty name (MySQL's anonymous account) says so. */
 export function shownName(a: AccountRef): string {
-  return a.name === "" ? S.anonymous : keyLabel(a.name);
+  return a.name === "" ? S.anonymous : label(a.name);
 }
 
 /** The host part as shown; null when the identity has none. */
 export function shownHost(a: AccountRef): string | null {
-  return a.host === null ? null : keyLabel(a.host);
+  return a.host === null ? null : label(a.host);
 }
 
-/** `name@host`, or `name` for an identity without a host. A label: never parsed back. */
+/**
+ * `name@host`, or `name` for an identity without a host: the short form, for what is matched
+ * against typed text. It does not say where the name ends (`a@b` on `c` and `a` on `b@c`
+ * read alike): what is shown or said uses the two parts (`shownName`, `shownHost`,
+ * `accountSaid`).
+ */
 export function accountLabel(a: AccountRef): string {
   const host = shownHost(a);
   return host === null ? shownName(a) : shownName(a) + S.atHost(host);
+}
+
+/** The identity in words, the host named as its own part: "a@b, host c". For accessible names and tooltips. */
+export function accountSaid(a: AccountRef): string {
+  const host = shownHost(a);
+  return host === null ? shownName(a) : S.said(shownName(a), host);
 }
 
 /** The same identity: both parts equal, exactly (case, spaces and all). */
@@ -83,14 +112,14 @@ function own<T extends object>(table: T, key: string): T[keyof T] | undefined {
   return Object.prototype.hasOwnProperty.call(table, key) ? table[key as keyof T] : undefined;
 }
 
-/** "User" / "Role"; a kind this version does not know is shown as it came. */
+/** "User" / "Role"; a kind this version does not know is shown as it came, a missing one as unknown. */
 export function kindLabel(kind: string): string {
-  return own(S.kind, kind) ?? keyLabel(kind);
+  return kind === "" ? S.unknownKind : (own(S.kind, kind) ?? label(kind));
 }
 
 /** The note of a limitation; one this version does not know is named by its key. */
 export function limitationNote(limitation: string): string {
-  return own(S.limitation, limitation) ?? S.limitationOther(keyLabel(limitation));
+  return own(S.limitation, limitation) ?? S.limitationOther(label(limitation));
 }
 
 /**
@@ -127,17 +156,22 @@ const BOOLEAN_ATTRIBUTES: ReadonlySet<string> = new Set([
  * The General tab's rows. The label of a known key comes from `strings.users.attribute`; an
  * unknown key is shown as it came (never dropped, never looked up in inherited properties).
  * A known boolean reads "Yes" / "No"; a value left out reads "—"; anything else is the
- * server's text, as a label (`keyLabel`).
+ * server's text, as a label (`label`).
  */
 export function attributeRows(attrs: readonly AccountAttribute[]): { label: string; value: string }[] {
   return attrs.map(({ key, value }) => {
-    const label = own(S.attribute, key) ?? (key === "" ? S.none : keyLabel(key));
-    if (value === null || value === "") return { label, value: S.none };
+    const name = own(S.attribute, key) ?? (key === "" ? S.none : label(key));
+    if (value === null || value === "") return { label: name, value: S.none };
     if (BOOLEAN_ATTRIBUTES.has(key) && (value === "true" || value === "false")) {
-      return { label, value: value === "true" ? S.yes : S.no };
+      return { label: name, value: value === "true" ? S.yes : S.no };
     }
-    return { label, value: keyLabel(value) };
+    return { label: name, value: label(value) };
   });
+}
+
+/** What type-ahead matches a row by: `name@host` as the server gave them, in lower case. */
+export function typeAheadText(a: AccountRef): string {
+  return (a.host === null ? a.name : `${a.name}@${a.host}`).toLowerCase();
 }
 
 /**
@@ -170,6 +204,9 @@ export function readAccountRef(v: unknown): AccountRef | null {
   if (v.host !== null && v.host !== undefined && typeof v.host !== "string") return null;
   return { name: v.name, host: textOrNull(v.host) };
 }
+
+/** The kind as it came; one that is not a text is unknown (""), never taken for a user. */
+const readKind = (v: unknown): AccountKind => (typeof v === "string" ? v : "") as AccountKind;
 
 function readLimitations(v: unknown): Limitation[] {
   if (!Array.isArray(v)) return [];
@@ -204,7 +241,7 @@ export function readAccountList(raw: unknown): AccountListRead | null {
     }
     accounts.push({
       account,
-      kind: (typeof entry.kind === "string" ? entry.kind : "user") as AccountKind,
+      kind: readKind(entry.kind),
       system: entry.system === true,
       locked: entry.locked === true,
     });
@@ -212,22 +249,26 @@ export function readAccountList(raw: unknown): AccountListRead | null {
   return { accounts, limitations: readLimitations(raw.limitations), cut };
 }
 
-function readGrants(v: unknown): RoleGrant[] {
-  const out: RoleGrant[] = [];
-  if (!Array.isArray(v)) return out;
+/** At most `MAX_ROLE_GRANTS` memberships; `cut` when there were more. */
+function readGrants(v: unknown): { grants: RoleGrant[]; cut: boolean } {
+  const grants: RoleGrant[] = [];
+  if (!Array.isArray(v)) return { grants, cut: false };
   for (const entry of v as unknown[]) {
     const role = isObject(entry) ? readAccountRef(entry.role) : null;
     if (!isObject(entry) || !role) continue;
-    if (out.length >= MAX_ROLE_GRANTS) break;
-    out.push({ role, admin: entry.admin === true });
+    if (grants.length >= MAX_ROLE_GRANTS) return { grants, cut: true };
+    grants.push({ role, admin: entry.admin === true });
   }
-  return out;
+  return { grants, cut: false };
 }
 
 /** An account's detail as the dialog holds it. */
 export interface AccountDetailRead extends AccountDetail {
   /** The answer held more than `MAX_ATTRIBUTES` attributes: only the first ones are kept. */
   attributesCut: boolean;
+  /** `memberOf` / `members` held more than `MAX_ROLE_GRANTS` entries: only the first ones are kept. */
+  memberOfCut: boolean;
+  membersCut: boolean;
 }
 
 /**
@@ -272,13 +313,17 @@ export function readAccountDetail(raw: unknown, asked: AccountRef): AccountDetai
     });
   }
 
+  const memberOf = readGrants(raw.memberOf);
+  const members = readGrants(raw.members);
   return {
     account,
-    kind: (typeof raw.kind === "string" ? raw.kind : "user") as AccountKind,
+    kind: readKind(raw.kind),
     attributes,
     attributesCut,
-    memberOf: readGrants(raw.memberOf),
-    members: readGrants(raw.members),
+    memberOf: memberOf.grants,
+    memberOfCut: memberOf.cut,
+    members: members.grants,
+    membersCut: members.cut,
     privileges,
     truncated: raw.truncated === true || privilegesCut,
     database: textOrNull(raw.database),
