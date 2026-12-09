@@ -726,7 +726,7 @@ mod blocking_tests {
                     database: None,
                     sqlite_path: None,
                     ssl: ssl.clone(),
-                    dial: None,
+                    tunnel: None,
                     mongo: None,
                     traffic: None,
                 };

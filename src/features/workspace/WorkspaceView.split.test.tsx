@@ -30,7 +30,9 @@ import { TabContent, WorkspaceView } from "./WorkspaceView";
 // grid stubbed. Two tabs are mounted at once, so every tab shortcut must act once.
 vi.mock("../../lib/ipc");
 vi.mock("../grid/DataGrid", () => ({
-  DataGrid: (p: DataGridProps) => <div data-testid="grid" data-ready={p.editing ? "yes" : "no"} />,
+  DataGrid: (p: DataGridProps) => (
+    <div data-testid="grid" data-ready={p.editing ? "yes" : "no"} data-focus-request={p.focusRequest ?? 0} />
+  ),
 }));
 vi.mock("../sidebar/Sidebar", () => ({ Sidebar: () => null, useSidebarShortcuts: () => {} }));
 vi.mock("../../lib/windowResize", () => ({ onWindowResized: vi.fn(async () => () => {}) }));
@@ -301,6 +303,61 @@ test("a capture-phase action (Alt+2, Alt+3: the table views) acts only in the fo
   await user.keyboard("[F6]");
   await user.keyboard("{Alt>}3{/Alt}");
   expect(useChrome.getState().tableViews).toEqual({ t1: "structure", t2: "index" });
+});
+
+test("view_kept_per_tab (#52): each table tab keeps its Data / Structure / Index view across tab switches and a pane move", async () => {
+  const user = userEvent.setup();
+  setup(single());
+  await gridsReady(1);
+  const v = strings.grid.view;
+  const selected = (pane: HTMLElement, name: string) => within(pane).getByRole("tab", { name }).getAttribute("aria-selected");
+  // One pane: no pane group yet.
+  const only = () => document.body;
+  await user.keyboard("{Alt>}2{/Alt}");
+  expect(selected(only(), v.structure)).toBe("true");
+  // Another table tab: its own view (the rows), then the indexes.
+  act(() => useWorkspaces.getState().activateTab("w1", "t2"));
+  await waitFor(() => expect(selected(only(), v.data)).toBe("true"));
+  await user.keyboard("{Alt>}3{/Alt}");
+  expect(selected(only(), v.index)).toBe("true");
+  // A SQL tab in between, then back: the structure is still shown.
+  act(() => useWorkspaces.getState().activateTab("w1", "q1"));
+  act(() => useWorkspaces.getState().activateTab("w1", "t1"));
+  await waitFor(() => expect(selected(only(), v.structure)).toBe("true"));
+  expect(within(only()).getByRole("tabpanel", { name: v.structure })).toBeVisible();
+  // Moved to a pane of its own: the same view there, and the other tab keeps its own.
+  act(() => useWorkspaces.getState().moveTabToOtherPane("w1", "t1"));
+  await waitFor(() => expect(paneGroups()).toHaveLength(2));
+  await waitFor(() => expect(selected(right(), v.structure)).toBe("true"));
+  act(() => useWorkspaces.getState().activateTab("w1", "t2"));
+  await waitFor(() => expect(selected(left(), v.index)).toBe("true"));
+  expect(useChrome.getState().tableViews).toEqual({ t1: "structure", t2: "index" });
+});
+
+test("alt1_focus_in_focused_pane (#52): Alt+1 from the structure puts the focus back in the focused pane's grid only", async () => {
+  const user = userEvent.setup();
+  setup();
+  await gridsReady();
+  const asked = (pane: HTMLElement) => Number(within(pane).getByTestId("grid").dataset.focusRequest);
+  const columnsTab = (pane: HTMLElement) => within(pane).getByRole("tab", { name: strings.structure.tabs.columns });
+  // The right pane: its structure, the focus inside it, then back to the rows.
+  await user.keyboard("[F6]");
+  await user.keyboard("{Alt>}2{/Alt}");
+  const before = { left: asked(left()), right: asked(right()) };
+  act(() => columnsTab(right()).focus());
+  await user.keyboard("{Alt>}1{/Alt}");
+  expect(useChrome.getState().tableViews).toEqual({ t2: "data" });
+  expect(asked(right())).toBe(before.right + 1);
+  expect(asked(left())).toBe(before.left);
+  expect(current().split?.focused).toBe(1);
+  // The same from the left pane: only its own grid is asked.
+  await user.keyboard("[F6]");
+  await user.keyboard("{Alt>}2{/Alt}");
+  act(() => columnsTab(left()).focus());
+  await user.keyboard("{Alt>}1{/Alt}");
+  expect(asked(left())).toBe(before.left + 1);
+  expect(asked(right())).toBe(before.right + 1);
+  expect(current().split?.focused).toBe(0);
 });
 
 test("commit_shortcut_targets_the_focused_pane: Mod+S commits the focused pane's table tab only", async () => {
@@ -842,6 +899,58 @@ test("macOS: a press on a grid button of the other pane that moves no focus acts
   expect(ipc.changesApply).toHaveBeenCalledTimes(1);
   expect(ipc.changesApply).toHaveBeenCalledWith("w1", users, expect.anything(), false);
   expect(usePendingChanges.getState().count("t2")).toBe(1);
+});
+
+/** A press as WebKit on macOS delivers it on a button: the events, and no focus change. */
+const pressLikeWebKit = (el: Element) => {
+  fireEvent.mouseDown(el);
+  fireEvent.mouseUp(el);
+  fireEvent.click(el);
+};
+/** Lets a closed menu's give-back run (it waits for the press to be over). */
+const menuSettled = () => act(() => new Promise((r) => setTimeout(r, 20)));
+
+test("macOS: a press on a grid button of the OTHER pane while a tab menu is open focuses that pane, never the menu's tab (#158)", async () => {
+  setup();
+  await gridsReady();
+  const trigger = within(left()).getByRole("tab", { name: "users" });
+  fireEvent.contextMenu(trigger);
+  expect(screen.getByRole("menu")).toBeInTheDocument();
+  expect(current().split?.focused).toBe(0);
+  const focused: string[] = [];
+  trigger.addEventListener("focus", () => focused.push("trigger"));
+  // The pressed control is not held to the give-back rule (restoreFocusOnClose): PaneView
+  // focuses its pane first, in the capture phase, so the menu finds the focus taken.
+  const add = within(right()).getByRole("button", { name: strings.grid.addRow });
+  pressLikeWebKit(add);
+  await menuSettled();
+  expect(screen.queryByRole("menu")).toBeNull();
+  expect(current().split?.focused).toBe(1);
+  focusInside(right());
+  expect(trigger).not.toHaveFocus();
+  expect(focused).toEqual([]);
+  // The button acted in its own pane.
+  expect(usePendingChanges.getState().count("t2")).toBe(1);
+  expect(usePendingChanges.getState().count("t1")).toBe(0);
+});
+
+test("macOS: a press on a grid button of the focused pane while a tab menu is open leaves the focus on that button, the pane unchanged (#158)", async () => {
+  setup();
+  await gridsReady();
+  const trigger = within(left()).getByRole("tab", { name: "users" });
+  fireEvent.contextMenu(trigger);
+  expect(screen.getByRole("menu")).toBeInTheDocument();
+  const focused: string[] = [];
+  trigger.addEventListener("focus", () => focused.push("trigger"));
+  const add = within(left()).getByRole("button", { name: strings.grid.addRow });
+  pressLikeWebKit(add);
+  await menuSettled();
+  expect(screen.queryByRole("menu")).toBeNull();
+  expect(add).toHaveFocus();
+  expect(focused).toEqual([]);
+  expect(current().split?.focused).toBe(0);
+  expect(usePendingChanges.getState().count("t1")).toBe(1);
+  expect(usePendingChanges.getState().count("t2")).toBe(0);
 });
 
 test("the Discard and close questions name the table (two panes, two tables with pending changes)", async () => {
