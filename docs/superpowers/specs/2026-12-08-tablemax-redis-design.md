@@ -306,6 +306,14 @@ rattachées à l'epic #6.
   `SELECT n` réussi (hors `MULTI`) met à jour la base affichée. Le texte de la console est
   restauré avec la session comme celui d'un onglet SQL ; pas de requêtes enregistrées (segment
   Queries masqué) à cette étape.
+  - **Amendement 2026-12-08 (Task 11, issue #306) — texte et sortie de la console.** Le texte
+    de la console n'est **pas** enregistré avec la session (l'onglet revient vide) et la sortie
+    nomme chaque commande par son numéro de ligne dans l'éditeur, sans reprendre son texte. Une
+    ligne peut porter un mot de passe (`ACL SETUSER`, `CONFIG SET requirepass`, `MIGRATE … AUTH`),
+    seul le backend sait laquelle (R12, `command::has_credentials`) et le fil ne donne par ligne
+    ni ce drapeau ni la forme masquée (`command::redacted`) : l'interface, qui ne classe jamais
+    une commande, ne garde donc aucun texte tapé hors de l'éditeur. À revoir quand
+    `console_check` rendra les deux. Cet amendement remplace la phrase ci-dessus.
 - **R11 — Classes de commandes, table statique, et règles du safe mode.**
   - Classes : `Read`, `Write`, `Admin` (dangereuse), `Refused`. Table statique par commande et
     sous-commande dans le driver (déterministe, testable sans serveur) ; **commande inconnue →

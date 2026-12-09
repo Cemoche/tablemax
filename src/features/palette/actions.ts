@@ -6,6 +6,7 @@ import {
   capabilitiesOf,
   focusedPane,
   paneTabs,
+  queryTabKind,
   useWorkspaces,
 } from "../../stores/workspaces";
 import { useCatalog } from "../../stores/catalog";
@@ -35,6 +36,8 @@ export interface Action {
   /** An action with a shortcut uses its keymap id (src/lib/keymap.ts); the palette shows its effective combination. */
   id: string;
   title: string;
+  /** The title when it depends on the workspace (`visibleActions` applies it). */
+  titleFor?: (ctx: ActionCtx) => string;
   /** Hidden when it returns false (default: always available). */
   when?: (ctx: ActionCtx) => boolean;
   run: (ctx: ActionCtx) => void;
@@ -71,7 +74,9 @@ export const ACTIONS: Action[] = [
   {
     id: "query.new",
     title: t.newQuery,
-    when: (c) => c.workspace !== null && capabilitiesOf(c.workspace).sqlEditor,
+    // On a key-value workspace (Redis) a query tab is the command console.
+    titleFor: (c) => (c.workspace && queryTabKind(c.workspace) === "console" ? strings.console.newConsole : t.newQuery),
+    when: (c) => c.workspace !== null && queryTabKind(c.workspace) !== null,
     run: (c) => c.workspace && useWorkspaces.getState().openQueryTab(c.workspace.id),
   },
   {
@@ -116,6 +121,20 @@ export const ACTIONS: Action[] = [
     title: t.changeDatabase,
     when: (c) => connected(c) && c.workspace !== null && capabilitiesOf(c.workspace).databaseSwitch,
     run: (c) => c.pickDatabase(),
+  },
+  // Users and Privileges (user management plan, Task 5; no shortcut, as TablePlus): on a
+  // connected workspace whose connection reads users, while its view is on screen (`usersHost`:
+  // WorkspaceView owns the dialog; behind the connection list nobody would answer the request).
+  // Not listed otherwise: never a row that cannot run.
+  {
+    id: "users.open",
+    title: t.users,
+    when: (c) =>
+      connected(c) &&
+      c.workspace !== null &&
+      capabilitiesOf(c.workspace).users === true &&
+      useChrome.getState().usersHost === c.workspace.id,
+    run: (c) => c.workspace && useChrome.getState().requestUsers(c.workspace.id),
   },
   {
     id: "editor.format",
@@ -289,4 +308,4 @@ export const ACTIONS: Action[] = [
 ];
 
 export const visibleActions = (ctx: ActionCtx): Action[] =>
-  ACTIONS.filter((a) => a.when?.(ctx) ?? true);
+  ACTIONS.filter((a) => a.when?.(ctx) ?? true).map((a) => (a.titleFor ? { ...a, title: a.titleFor(ctx) } : a));
