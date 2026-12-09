@@ -6,12 +6,14 @@ import { strings } from "../../lib/strings";
 import type { Dialect, Filter, FilterCombine, ObjectRef, SortDir } from "../../lib/types";
 import { useChrome, useOnRequest } from "../../stores/chrome";
 import { useGridViews } from "../../stores/gridViews";
-import { usePendingChanges } from "../../stores/pendingChanges";
+import { usePendingChanges, useTableRevision } from "../../stores/pendingChanges";
 import { useSettings } from "../../stores/settings";
 import { capabilitiesOf, useWorkspaces } from "../../stores/workspaces";
 import { ConfirmRunDialog } from "../safety/ConfirmRunDialog";
 import { addColumn, addIndex, columnNamesAfter } from "../structure/draft";
 import { IndexView } from "../structure/IndexView";
+import { planRemarks } from "../structure/notes";
+import { StructureChangesPanel } from "../structure/StructureChangesPanel";
 import { StructureTab } from "../structure/StructureTab";
 import { usePaneFocused } from "../workspace/paneContext";
 import { type LiveEnvSource, useLiveEnv } from "../workspace/useLiveEnv";
@@ -53,6 +55,7 @@ const NO_EQUALS: Record<Dialect, readonly string[]> = {
   mySql: [],
   sqlite: [],
   sqlServer: ["text", "ntext", "image", "xml"],
+  clickHouse: [],
 };
 
 /** Only while the workspace is gone (a table tab always lives in one): the strictest look. */
@@ -91,6 +94,12 @@ function CommitConfirmDialog({
       safeMode={env.mode}
       statements={confirm.statements}
       flagged={confirm.flagged}
+      // A structure commit: its plan's notes are part of what Run approves.
+      notes={
+        confirm.kind === "structure"
+          ? { label: strings.structureEdit.changes.notesLabel, items: planRemarks(confirm.preview) }
+          : undefined
+      }
       onRun={() => {
         onClose(opener.current);
         void store().confirmCommit(tabId);
@@ -206,6 +215,19 @@ function TableDataView({
   // The toolbar's Reload (and Mod+R) reload this tab's page like its own Reload button.
   useOnRequest(useChrome((s) => s.reloads[tabId] ?? 0), t.reload);
   const e = useTableEditing({ workspaceId, tabId, object, result: t.result, reload: t.reload });
+  // The table's structure changed (a structure commit in this tab, or in another tab or pane
+  // showing the table): the page shown has the old columns, so it is loaded again. Not over
+  // pending row changes (they belong to the rows shown), nor after a commit whose outcome is
+  // unknown: there the user reloads to check, which is what clears that state.
+  const revision = useTableRevision(workspaceId, object);
+  const seenRevision = useRef(revision);
+  const reloadPage = t.reload;
+  useEffect(() => {
+    if (revision === seenRevision.current) return;
+    seenRevision.current = revision;
+    const pending = usePendingChanges.getState();
+    if (pending.rowCount(tabId) === 0 && !pending.tabs[tabId]?.outcomeUnknown) reloadPage();
+  }, [revision, reloadPage, tabId]);
   const links = useFkLinks({ workspaceId, tabId, object, dialect, info: e.info, data: t.result, model: e.model });
   // A foreign key jump selects the referenced row once the page it asked for is in, when
   // it is the only one (#44): an open row details panel shows it.
@@ -430,6 +452,8 @@ function TableDataView({
     const w = st.workspaces.find((x) => x.id === workspaceId);
     return w ? capabilitiesOf(w).structureEditing : false;
   });
+  /** Structure changes are pending: their panel (below, in every view) shows the tab's errors. */
+  const structurePending = structureEditing && e.count > e.rowCount;
   const addStructureRef = useRef<HTMLButtonElement>(null);
   const tableInfo = e.info?.kind === "table" ? e.info : null;
   const addText = view === "structure" ? strings.structureEdit.columns : strings.structureEdit.indexes;
@@ -530,7 +554,8 @@ function TableDataView({
               {e.hint}
             </div>
           )}
-          {e.failure && (
+          {/* With structure changes pending their panel says it, in every view (once). */}
+          {e.failure && !structurePending && !e.partlyApplied && (
             <div role="alert" className="border-b border-border px-3 py-1 text-sm text-danger-text">
               <p className="break-words">{e.failure}</p>
               {/* Only a rolled-back commit wrote nothing; an unknown outcome says so itself. */}
@@ -616,6 +641,15 @@ function TableDataView({
         </div>
       </div>
       {otherViews}
+      {/* The structure changes and the SQL of their commit, whatever the view shown. */}
+      {structureEditing && <StructureChangesPanel workspaceId={workspaceId} tabId={tabId} object={object} />}
+      {/* A commit applied in part discarded its draft, so its panel is gone: said here, in
+          every view, and never as "nothing was written". */}
+      {e.partlyApplied && e.failure && (
+        <div role="alert" className="shrink-0 break-words border-t border-border px-3 py-1 text-sm text-danger-text">
+          {e.failure}
+        </div>
+      )}
       <TableBottomBar
         view={view}
         onView={onView}

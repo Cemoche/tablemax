@@ -28,6 +28,7 @@ const DEFAULT_PORT: Record<DriverKind, number> = {
   mariaDb: 3306,
   sqlite: 0,
   sqlServer: 1433,
+  clickHouse: 8123,
   mongoDb: 27017,
   redis: 6379,
 };
@@ -42,6 +43,7 @@ export const takesClientCert = (kind: DriverKind): boolean => {
     case "redis":
       return true;
     case "sqlServer":
+    case "clickHouse": // the connection form (Task 12) decides; a CA file only until then
     case "mongoDb":
       return false;
   }
@@ -240,6 +242,7 @@ const hostIsCheckedAsText = (kind: DriverKind): boolean => {
     case "mySql":
     case "mariaDb":
     case "sqlite":
+    case "clickHouse":
     case "mongoDb":
       return false;
   }
