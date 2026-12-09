@@ -22,8 +22,10 @@ import { ConnectPrompt } from "./ConnectPrompt";
 import {
   blankConnection,
   driverPatch,
+  editDraft,
   forBackend,
   hostProblem as hostProblemOf,
+  isNativeClickHousePort,
   normalize,
   errorText,
   rebaseDraft,
@@ -32,7 +34,7 @@ import {
   sslChoiceOf,
   tidyHost,
   urlPasswordMovesStorage,
-  withSslChoice,
+  withClickHousePort,
   withUrlImport,
 } from "./connectionDraft";
 import { DriverTile } from "./DriverTile";
@@ -87,6 +89,12 @@ interface Props {
   mongodb?: boolean;
   /** Redis is offered for a new connection (experimental: `TABLEMAX_EXPERIMENTAL=redis`, #297). */
   redis?: boolean;
+  /**
+   * ClickHouse is offered for a new connection (experimental: `TABLEMAX_EXPERIMENTAL=clickhouse`,
+   * plan ClickHouse step 1 Task 12). Off (also while the app has not read its flags yet), a
+   * saved ClickHouse connection shows why it cannot be tested, saved or opened.
+   */
+  clickhouse?: boolean;
 }
 
 type Notice = { tone: "ok" | "warn" | "error"; text: string } | null;
@@ -94,14 +102,17 @@ type Notice = { tone: "ok" | "warn" | "error"; text: string } | null;
 const NOTICE_TONE = { ok: "text-success", warn: "text-warning", error: "text-danger-text" } as const;
 
 /**
- * The engines the form offers; MongoDB (#70) and Redis (#297) too, each while its
- * experimental flag is on.
+ * The engines the form offers; SQL Server (#327), ClickHouse, MongoDB (#70) and Redis (#297)
+ * too, each while its experimental flag is on.
  */
 const DRIVERS: DriverKind[] = ["postgres", "mySql", "mariaDb", "sqlite"];
 const TAGS = ["local", "dev", "staging", "prod"] as const;
-/** Password storages: a Redis server often has no password, so "none" is one of its. */
+/**
+ * Password storages: a Redis server often has no password, and so does ClickHouse's
+ * `default` user, so "none" is one of theirs.
+ */
 const PASSWORD_MODES: PasswordMode[] = ["keyring", "ask"];
-const REDIS_PASSWORD_MODES: PasswordMode[] = ["keyring", "ask", "none"];
+const NO_PASSWORD_MODES: PasswordMode[] = ["keyring", "ask", "none"];
 /** What the SSL mode line says itself, under its field: not repeated after a pasted URL. */
 const SSL_LINE_WARNINGS: string[] = [strings.ssl.cleartextWarning, strings.ssl.unverifiedWarning];
 
@@ -133,6 +144,7 @@ export function ConnectionForm({
   sqlserver = false,
   mongodb = false,
   redis = false,
+  clickhouse = false,
 }: Props) {
   /** What the form starts from: the connection, else the draft, else a blank one. */
   const initial = () => normalize(connection ?? draft ?? blankConnection());
@@ -234,21 +246,23 @@ export function ConnectionForm({
   dirtyChange.current = onDirtyChange;
   useEffect(() => dirtyChange.current?.(dirty), [dirty]);
 
-  const patch = (p: Partial<ConnectionConfig>) => setCfg((c) => withSslChoice({ ...c, ...p }, sslChoice));
+  // A ClickHouse port follows the TLS mode while it is that mode's default (editDraft).
+  const patch = (p: Partial<ConnectionConfig>) => setCfg((c) => editDraft(c, p, sslChoice));
   const setSsl = (ssl: SslConfig) => {
     if (ssl.mode !== cfg.ssl.mode) setSslChoice(ssl.mode);
-    setCfg((c) => ({ ...c, ssl }));
+    setCfg((c) => withClickHousePort(c, { ...c, ssl }));
   };
   const isSqlServer = cfg.kind === "sqlServer";
   const isSqlite = cfg.kind === "sqlite";
   const isMongo = cfg.kind === "mongoDb";
   const isRedis = cfg.kind === "redis";
-  // A saved MongoDB or Redis connection keeps its driver in the list without the flag.
-  const drivers: DriverKind[] = [
-    ...DRIVERS,
-    ...(mongodb || isMongo ? (["mongoDb"] as const) : []),
-    ...(redis || isRedis ? (["redis"] as const) : []),
-  ];
+  const isClickHouse = cfg.kind === "clickHouse";
+  /**
+   * A ClickHouse connection while its experimental flag is off (or not read yet): said under
+   * the driver, and it holds Test, Save and Connect (the backend would refuse them), so the
+   * connection is never saved as another engine behind the user's back.
+   */
+  const clickHouseOff = isClickHouse && !clickhouse;
   // The URI field states the TLS mode, as a URL import does; a password typed in it is
   // offered for the keyring (spec mongodb §3), so "Ask each time" switches to the keyring.
   const mongoUri = useMongoUri(
@@ -265,27 +279,35 @@ export function ConnectionForm({
     },
   );
   /**
-   * What holds Save, Test and Connect: a typed MongoDB URI that cannot be used (refused
-   * options, not valid), a Redis database or key separator the backend would refuse.
+   * What holds Save, Test and Connect: a ClickHouse connection with its flag off, a typed
+   * MongoDB URI that cannot be used (refused options, not valid), a Redis database or key
+   * separator the backend would refuse.
    */
-  const blocked = isMongo ? mongoUri.error : redisProblem(cfg);
+  const blocked = clickHouseOff ? strings.clickHouseForm.flagOff : isMongo ? mongoUri.error : redisProblem(cfg);
   const typed = !isSqlite && cfg.passwordMode === "keyring" && password !== "" ? password : null;
   const ssh = isSqlite ? null : cfg.ssh;
   const typedSsh =
     ssh && ssh.auth !== "agent" && ssh.secretMode === "keyring" && sshSecret !== "" ? sshSecret : null;
   const isExisting = cfg.id !== "";
-  // SQL Server (experimental, #327) comes after the other SQL engines while its flag is on;
-  // a saved SQL Server connection keeps its driver in the list without the flag.
-  const offered: DriverKind[] =
-    sqlserver || isSqlServer
-      ? [...drivers.slice(0, DRIVERS.length), "sqlServer", ...drivers.slice(DRIVERS.length)]
-      : drivers;
+  // The experimental engines, each while its flag is on: SQL Server (#327) and ClickHouse after
+  // the other SQL engines, then MongoDB and Redis. A saved connection of one of them keeps its
+  // driver in the list without the flag; a saved ClickHouse one keeps it even once switched to
+  // another driver, so that the switch can be undone.
+  const offered: DriverKind[] = [
+    ...DRIVERS,
+    ...(sqlserver || isSqlServer ? (["sqlServer"] as const) : []),
+    ...(clickhouse || isClickHouse || baseline.kind === "clickHouse" ? (["clickHouse"] as const) : []),
+    ...(mongodb || isMongo ? (["mongoDb"] as const) : []),
+    ...(redis || isRedis ? (["redis"] as const) : []),
+  ];
   /**
    * A Host that cannot be used (a URL or `user:password@host` typed in it, a SQL Server
    * syntax the driver does not take): said under Host, and it holds Save, Test and Connect,
    * which send the focus back to the field (its error is read with it).
    */
   const hostProblem = hostProblemOf(cfg);
+  /** A ClickHouse port of the native protocol (9000, 9440): said under Port, not refused. */
+  const nativePort = isClickHouse && isNativeClickHousePort(cfg.port);
 
   /** The saved SSH settings (to tell a stored secret), as saved now. */
   const stored = storedCfg ? storedCfg.ssh : connection?.id ? connection.ssh : null;
@@ -417,7 +439,7 @@ export function ConnectionForm({
   // `text` was a URL (the event's own insertion is then prevented).
   const takeUrl = (text: string): boolean => {
     if (!looksLikeUrl(text)) return false;
-    const parsed = importConnectionUrl(text, { mongodb, sqlserver, redis });
+    const parsed = importConnectionUrl(text, { mongodb, sqlserver, redis, clickhouse });
     if ("ok" in parsed) applyUrl(parsed.ok.config, parsed.ok.password, parsed.ok.sslExplicit, parsed.ok.warnings);
     else setNotice({ tone: "error", text: parsed.error });
     return true;
@@ -508,6 +530,7 @@ export function ConnectionForm({
             ref={isExisting ? undefined : (el) => void (firstField.current = el)}
             className={fieldClass}
             value={cfg.kind}
+            aria-describedby={clickHouseOff ? "cf-driver-off" : undefined}
             onChange={(e) => setKind(e.target.value as DriverKind)}
           >
             {offered.map((k) => (
@@ -517,6 +540,14 @@ export function ConnectionForm({
             ))}
           </select>
         </div>
+        {clickHouseOff && (
+          <div data-form-row="" className="grid min-h-7 grid-cols-[104px_minmax(0,1fr)] items-center gap-x-3">
+            <span />
+            <p id="cf-driver-off" role="note" className="text-sm text-warning">
+              {strings.clickHouseForm.flagOff}
+            </p>
+          </div>
+        )}
 
         <div data-form-row="" className={rowClass}>
           <label htmlFor="cf-name" className={labelClass}>
@@ -645,6 +676,7 @@ export function ConnectionForm({
                   type="number"
                   className={`${fieldClass} w-24 shrink-0`}
                   disabled={isMongo && cfg.mongo?.srv === true}
+                  aria-describedby={nativePort ? "cf-port-note" : undefined}
                   value={cfg.port}
                   onChange={(e) => patch({ port: Number(e.target.value) })}
                 />
@@ -658,6 +690,14 @@ export function ConnectionForm({
                 </p>
               </div>
             )}
+            {nativePort && (
+              <div data-form-row="" className="grid min-h-7 grid-cols-[104px_minmax(0,1fr)] items-center gap-x-3">
+                <span />
+                <p id="cf-port-note" role="note" className="text-sm text-warning">
+                  {strings.clickHouseForm.nativePort}
+                </p>
+              </div>
+            )}
             {isMongo && <MongoHostsRow cfg={cfg} onPatch={patch} />}
             <div data-form-row="" className={rowClass}>
               <label htmlFor="cf-user" className={labelClass}>
@@ -667,8 +707,14 @@ export function ConnectionForm({
                 id="cf-user"
                 className={fieldClass}
                 value={cfg.user}
-                // Redis: no user is the ACL user "default".
-                placeholder={isRedis ? strings.redisForm.userPlaceholder : undefined}
+                // Redis: no user is the ACL user "default"; ClickHouse: the server's `default` user.
+                placeholder={
+                  isRedis
+                    ? strings.redisForm.userPlaceholder
+                    : isClickHouse
+                      ? strings.clickHouseForm.userPlaceholder
+                      : undefined
+                }
                 onChange={(e) => patch({ user: e.target.value })}
               />
             </div>
@@ -693,7 +739,7 @@ export function ConnectionForm({
                   value={cfg.passwordMode}
                   onChange={(e) => patch({ passwordMode: e.target.value as PasswordMode })}
                 >
-                  {(isRedis ? REDIS_PASSWORD_MODES : PASSWORD_MODES).map((m) => (
+                  {(isRedis || isClickHouse ? NO_PASSWORD_MODES : PASSWORD_MODES).map((m) => (
                     <option key={m} value={m}>
                       {strings.passwordMode[m]}
                     </option>
@@ -711,8 +757,14 @@ export function ConnectionForm({
                 <input
                   id="cf-database"
                   className={fieldClass}
-                  // SQL Server: no database is the login's default one.
-                  placeholder={isSqlServer ? strings.sqlServer.form.databasePlaceholder : undefined}
+                  // SQL Server: no database is the login's default one; ClickHouse: the user's.
+                  placeholder={
+                    isSqlServer
+                      ? strings.sqlServer.form.databasePlaceholder
+                      : isClickHouse
+                        ? strings.clickHouseForm.databasePlaceholder
+                        : undefined
+                  }
                   value={cfg.database ?? ""}
                   onChange={(e) => patch({ database: e.target.value || null })}
                 />
@@ -757,7 +809,16 @@ export function ConnectionForm({
           </button>
         </div>
       </form>
-      {active && urlDialog && <UrlImportDialog mongodb={mongodb} sqlserver={sqlserver} redis={redis} onCancel={closeUrlDialog} onResult={onUrlResult} />}
+      {active && urlDialog && (
+        <UrlImportDialog
+          mongodb={mongodb}
+          sqlserver={sqlserver}
+          redis={redis}
+          clickhouse={clickhouse}
+          onCancel={closeUrlDialog}
+          onResult={onUrlResult}
+        />
+      )}
       {active && confirmDelete && (
         <ConfirmDialog
           title={strings.connections.deleteTitle(cfg.name)}

@@ -181,6 +181,9 @@ pub fn run() {
             commands::sql_execute,
             commands::sql_cancel,
             commands::schema_graph,
+            commands::processes_list,
+            commands::processes_kill_sql,
+            commands::processes_kill,
             commands::settings_get,
             commands::settings_set,
             commands::window_set_title,
@@ -217,6 +220,7 @@ pub fn run() {
             commands::window_start_resize,
             commands::window_close,
             commands::transfer_cancel,
+            commands::export_start,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")

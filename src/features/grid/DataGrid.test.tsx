@@ -32,6 +32,7 @@ import { tableInfo } from "../../test/tableInfo";
 import { ResultsPanel } from "../editor/ResultsPanel";
 import { COL_MAX, COL_MIN } from "./columnLayout";
 import { DataGrid, type DataGridProps, type GridEditing } from "./DataGrid";
+import { sqlCapabilities } from "../../stores/workspaces";
 import { buildGridModel } from "./editModel";
 import { drawCenteredHeader } from "./headerLabels";
 
@@ -56,7 +57,7 @@ const data: ResultSet = {
 };
 
 const editing = (): GridEditing => ({
-  model: buildGridModel(data, tableInfo(), undefined, false),
+  model: buildGridModel(data, tableInfo(), undefined, false, sqlCapabilities("postgres")),
   onEdit: vi.fn(),
   loadFull: vi.fn(),
   onContextMenu: vi.fn(),
