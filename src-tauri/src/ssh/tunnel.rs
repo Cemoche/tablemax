@@ -854,15 +854,19 @@ mod tests {
         async fn auth_publickey_offered(
             &mut self,
             _: &str,
-            key: &PublicKey,
+            offer: russh::server::PublicKeyOffer<'_>,
         ) -> Result<Auth, Self::Error> {
             self.seen.lock().unwrap().offered += 1;
-            let accepted = self.keys.contains(key);
+            let accepted = self.keys.contains(offer.public_key);
             Ok(self.answer("publickey", accepted).await)
         }
 
-        async fn auth_publickey(&mut self, _: &str, key: &PublicKey) -> Result<Auth, Self::Error> {
-            let accepted = self.keys.contains(key);
+        async fn auth_publickey(
+            &mut self,
+            _: &str,
+            key: russh::server::VerifiedPublicKey<'_>,
+        ) -> Result<Auth, Self::Error> {
+            let accepted = self.keys.contains(key.public_key);
             Ok(self.answer("publickey", accepted).await)
         }
     }
