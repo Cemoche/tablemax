@@ -39,6 +39,16 @@ interface Trap {
 const traps: Trap[] = [];
 const openListeners = new Set<() => void>();
 
+/**
+ * Is `root` the topmost open modal (the last one that trapped the focus)? A dialog whose Escape
+ * must close only itself asks it, so one key press never cancels two stacked questions. True
+ * when no trap is open (a dialog that does not use `useFocusTrap`).
+ */
+export function isTopModal(root: Element | null): boolean {
+  const top = traps[traps.length - 1];
+  return !top || top.ref.current === root;
+}
+
 /** Focuses the first of `order` that takes the focus (one laid out invisible does not). */
 function focusFirst(order: HTMLElement[]): boolean {
   for (const el of order) {
