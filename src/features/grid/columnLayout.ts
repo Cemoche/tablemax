@@ -47,14 +47,18 @@ export function fitColumn(
   return clamp(Math.ceil(content + 2 * PAD), COL_MIN, COL_MAX);
 }
 
-/** `fitColumn` for every column (`text(row, col)` is the displayed text). */
+/**
+ * `fitColumn` for every column (`text(row, col)` is the displayed text). Keyed by column
+ * names, which come from the server (a document field may be named `__proto__` or
+ * `constructor`): a map without a prototype, so a name never reads an inherited member.
+ */
 export function autoSizeColumns(
   names: string[],
   rowCount: number,
   text: (row: number, col: number) => string,
   measure: ColumnMeasure,
 ): Record<string, number> {
-  const out: Record<string, number> = {};
+  const out: Record<string, number> = Object.create(null);
   names.forEach((name, c) => {
     out[name] = fitColumn(name, rowCount, (r) => text(r, c), measure);
   });
@@ -86,7 +90,8 @@ export function reconcileLayout(stored: unknown, columns: string[]): ColumnLayou
   if (hidden.length > 0 && hidden.length >= columns.length) {
     hidden = hidden.filter((h) => h !== order[0]);
   }
-  const widths: Record<string, number> = {};
+  // Keyed by column names (server data): no prototype, see `autoSizeColumns`.
+  const widths: Record<string, number> = Object.create(null);
   if (isRecord(s.widths)) {
     for (const [name, w] of Object.entries(s.widths)) {
       if (names.has(name) && typeof w === "number" && Number.isFinite(w) && w >= RESIZE_MIN && w <= RESIZE_MAX) {
