@@ -8,6 +8,7 @@ pub mod history;
 pub mod import;
 pub mod manager;
 pub mod migrate;
+pub mod peer;
 pub mod private_fs;
 pub mod relay;
 pub mod safety;
@@ -204,6 +205,7 @@ pub fn run() {
             commands::window_minimize,
             commands::window_toggle_maximize,
             commands::window_is_maximized,
+            commands::window_is_fullscreen,
             commands::window_start_drag,
             commands::window_start_resize,
             commands::window_close,

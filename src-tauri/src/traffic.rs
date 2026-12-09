@@ -3,8 +3,9 @@
 //! requests), shown as a rate in the status pill.
 //!
 //! Bytes are counted where the app owns the byte stream, by wrapping the server side in
-//! [`Counted`]: the SSH tunnel's forwarding loop (`ssh::tunnel`, through [`pump`]), the
-//! PostgreSQL driver's own stream and the MySQL one-shot relays (`relay`). Counting costs one
+//! [`Counted`]: every channel of an SSH tunnel (`ssh::tunnel`) and, for a direct
+//! connection, the TCP stream the app opens (`relay`: handed to the PostgreSQL driver,
+//! or forwarded by a one-shot relay for MySQL). Counting costs one
 //! relaxed atomic add per read or write call (never per byte), with no lock and no
 //! allocation; the rate is only computed when asked ([`RateWindow::sample`], polled by
 //! the pill while it shows the workspace). Only byte counts are kept, never content.
@@ -128,14 +129,13 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Counted<S> {
 const PUMP_BUFFER: usize = 64 * 1024;
 
 /// Forwards bytes between the driver's `local` end and `server` until either side
-/// closes, counting what crosses into `traffic` (read = from the server).
-pub async fn pump<L, S>(local: &mut L, server: S, traffic: Arc<Traffic>) -> io::Result<()>
+/// closes. `server` counts its own bytes (a [`Counted`] stream: `relay::ServerStream`).
+pub async fn forward<L, S>(local: &mut L, server: &mut S) -> io::Result<()>
 where
     L: AsyncRead + AsyncWrite + Unpin + ?Sized,
-    S: AsyncRead + AsyncWrite + Unpin,
+    S: AsyncRead + AsyncWrite + Unpin + ?Sized,
 {
-    let mut server = Counted::new(server, traffic);
-    tokio::io::copy_bidirectional_with_sizes(local, &mut server, PUMP_BUFFER, PUMP_BUFFER)
+    tokio::io::copy_bidirectional_with_sizes(local, server, PUMP_BUFFER, PUMP_BUFFER)
         .await
         .map(|_| ())
 }
@@ -269,14 +269,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pump_forwards_and_counts_both_directions() {
+    async fn forward_moves_and_counts_both_directions() {
         let (mut driver, local) = tokio::io::duplex(1024);
         let (server_side, mut server) = tokio::io::duplex(1024);
         let traffic = Arc::new(Traffic::default());
-        let t = traffic.clone();
+        let mut counted = Counted::new(server_side, traffic.clone());
         let relay = tokio::spawn(async move {
             let mut local = local;
-            pump(&mut local, server_side, t).await
+            forward(&mut local, &mut counted).await
         });
 
         let query = vec![1u8; 300];

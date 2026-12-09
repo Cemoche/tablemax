@@ -32,6 +32,11 @@ pub struct AppError {
     /// Serialized only when set, so every other error keeps the `{kind, message}` shape.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
+    /// The server's own error number, where a driver keeps it (MySQL / MariaDB: 1142
+    /// "command denied"…). For the backend only: the message is in the server's language
+    /// (`lc_messages`), the number is not. Never serialized.
+    #[serde(skip)]
+    pub code: Option<u16>,
 }
 
 impl AppError {
@@ -40,7 +45,13 @@ impl AppError {
             kind,
             message: message.into(),
             host: None,
+            code: None,
         }
+    }
+
+    pub fn with_code(mut self, code: u16) -> Self {
+        self.code = Some(code);
+        self
     }
 
     pub fn with_host(mut self, host: impl Into<String>) -> Self {
@@ -60,6 +71,13 @@ mod tests {
         let plain = AppError::new(ErrorKind::Auth, "password required");
         assert_eq!(
             serde_json::to_string(&plain).unwrap(),
+            r#"{"kind":"auth","message":"password required"}"#
+        );
+        // A server's error number stays in the backend.
+        let numbered = AppError::new(ErrorKind::Auth, "password required").with_code(1045);
+        assert_eq!(numbered.code, Some(1045));
+        assert_eq!(
+            serde_json::to_string(&numbered).unwrap(),
             r#"{"kind":"auth","message":"password required"}"#
         );
         let hk = AppError::new(ErrorKind::HostKeyUnknown, "SHA256:x").with_host("db.example:2222");

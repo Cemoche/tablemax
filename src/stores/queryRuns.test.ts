@@ -44,6 +44,15 @@ test("events accumulate results, then error with index, then finish", () => {
   ]);
 });
 
+test("the sets a statement sent before its error are kept with the error (#36)", () => {
+  useQueryRuns.getState().start("t1", ["call p()"]);
+  const received = { result: rs, rowsAffected: null, elapsedMs: 3, more: [rs] };
+  ev({ event: "statementFailed", data: { index: 0, error: { kind: "query", message: "boom" }, received } });
+  ev({ event: "batchFinished", data: { cancelled: false } });
+  expect(run().results).toEqual([{ index: 0, outcome: received }]);
+  expect(run().error).toEqual({ index: 0, kind: "query", message: "boom" });
+});
+
 test("cancelled flag is recorded", () => {
   useQueryRuns.getState().start("t1", ["a"]);
   ev({ event: "batchFinished", data: { cancelled: true } });
