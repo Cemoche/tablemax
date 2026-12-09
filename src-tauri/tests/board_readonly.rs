@@ -314,7 +314,7 @@ async fn targets(timeout: Duration) -> Vec<Target> {
         database: None,
         sqlite_path: Some(path),
         ssl: SslConfig::default(),
-        dial: None,
+        tunnel: None,
         mongo: None,
         traffic: None,
     };

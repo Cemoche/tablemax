@@ -14,12 +14,13 @@
 //! (no `Debug` output, not serializable) until the workspace is closed.
 //!
 //! SSH: a workspace whose connection has `ssh` settings opens one tunnel; the browse
-//! connection, every SQL session and every cancel request dial its local end
-//! (`ConnectParams.dial`) while `host` stays the DB host as seen from the SSH server
-//! (also the TLS name). A SQL session opened after the tunnel died reopens it.
+//! connection, every SQL session and every cancel request go through it on a channel of
+//! their own (`ConnectParams.tunnel`; nothing forwards a local port, see `ssh::tunnel`)
+//! while `host` stays the DB host as seen from the SSH server (also the TLS name). A SQL
+//! session opened after the tunnel died reopens it.
 //!
 //! Traffic (#112): the bytes of every network connection of a PostgreSQL / MySQL / MariaDB
-//! workspace are counted into its [`Traffic`]: by the SSH tunnel that forwards them, or for
+//! workspace are counted into its [`Traffic`]: by the SSH tunnel they go through, or for
 //! a direct connection by the driver (`ConnectParams.traffic`, see `relay`).
 //! [`SessionManager::workspace_throughput`] turns the counts into a rate.
 //!
@@ -502,14 +503,14 @@ where
         .map_err(|e| AppError::new(ErrorKind::Io, e.to_string()))?
 }
 
-/// Connects with `cfg`, dialing `tunnel`'s local end when there is one (`host` stays
-/// the DB host as seen from the SSH server, which is also the TLS name). A direct
-/// connection counts its bytes into `traffic` when given (through SSH the tunnel does).
+/// Connects with `cfg`, through `tunnel` when there is one (`host` stays the DB host as
+/// seen from the SSH server, which is also the TLS name). A direct connection counts its
+/// bytes into `traffic` when given (through SSH the tunnel does).
 async fn connect(
     flags: flags::AppFlags,
     cfg: &ConnectionConfig,
     password: Option<String>,
-    tunnel: Option<&SshTunnel>,
+    tunnel: Option<&Arc<SshTunnel>>,
     traffic: Option<&Arc<Traffic>>,
 ) -> AppResult<AnySession> {
     check_config(cfg, flags)?;
@@ -575,7 +576,7 @@ fn diagrams_on(kind: DriverKind, experimental: Option<&str>) -> bool {
 fn connect_params(
     cfg: &ConnectionConfig,
     password: Option<String>,
-    tunnel: Option<&SshTunnel>,
+    tunnel: Option<&Arc<SshTunnel>>,
 ) -> ConnectParams {
     ConnectParams {
         kind: cfg.kind,
@@ -586,7 +587,7 @@ fn connect_params(
         database: cfg.database.clone(),
         sqlite_path: cfg.sqlite_path.as_ref().map(Into::into),
         ssl: cfg.ssl.clone(),
-        dial: tunnel.map(SshTunnel::local_addr),
+        tunnel: tunnel.cloned(),
         mongo: cfg.mongo.clone(),
         traffic: None,
     }
@@ -1342,7 +1343,7 @@ impl SessionManager {
         let tunnel = self
             .open_tunnel(cfg, ssh_secret, accept_fingerprint, Arc::default())
             .await?;
-        let result = match connect(self.flags, cfg, password, tunnel.as_deref(), None).await {
+        let result = match connect(self.flags, cfg, password, tunnel.as_ref(), None).await {
             Ok(session) => {
                 let version = session.base().server_version();
                 let _ = session.base().close().await;
@@ -1390,7 +1391,7 @@ impl SessionManager {
             self.flags,
             &config,
             resolved,
-            tunnel.as_deref(),
+            tunnel.as_ref(),
             Some(&traffic),
         );
         let browse = match connecting.await {
@@ -1739,7 +1740,7 @@ impl SessionManager {
             self.flags,
             &cfg,
             password,
-            tunnel.as_deref(),
+            tunnel.as_ref(),
             Some(&r.traffic),
         )
         .await?;
@@ -2238,7 +2239,7 @@ impl SessionManager {
             self.flags,
             &r.config,
             password,
-            tunnel.as_deref(),
+            tunnel.as_ref(),
             Some(&r.traffic),
         )
         .await?;
@@ -2833,7 +2834,7 @@ impl SessionManager {
             self.flags,
             &cfg,
             password,
-            tunnel.as_deref(),
+            tunnel.as_ref(),
             Some(&r.traffic),
         )
         .await?;

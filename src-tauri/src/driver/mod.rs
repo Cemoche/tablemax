@@ -19,7 +19,6 @@ pub mod sqlite;
 pub mod sqlserver;
 pub mod tls;
 
-use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -28,6 +27,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{AppError, AppResult, ErrorKind};
 use crate::relay::Route;
+use crate::ssh::tunnel::SshTunnel;
 use crate::store::MongoSettings;
 use crate::traffic::Traffic;
 use crate::value::CellValue;
@@ -82,7 +82,7 @@ impl DriverKind {
 }
 
 /// Built by the session manager from a stored `ConnectionConfig`; never deserialized
-/// from the frontend (`dial` must only ever point at a tunnel the app opened).
+/// from the frontend (`tunnel` is one the app opened).
 #[derive(Clone)]
 pub struct ConnectParams {
     pub kind: DriverKind,
@@ -93,26 +93,31 @@ pub struct ConnectParams {
     pub database: Option<String>,
     pub sqlite_path: Option<PathBuf>,
     pub ssl: SslConfig,
-    /// When set, the TCP connection goes to this address (e.g. an SSH tunnel's local
-    /// end) while `host` stays the name used for TLS verification and display.
-    pub dial: Option<SocketAddr>,
+    /// The SSH tunnel the connection goes through, when there is one; `host` and `port`
+    /// stay the server's as the SSH server sees it (`host` is also the TLS name). The
+    /// tunnel leads to the `host:port` it was opened for.
+    pub tunnel: Option<Arc<SshTunnel>>,
     /// MongoDB-only settings (`None` for the other drivers).
     pub mongo: Option<MongoSettings>,
-    /// Counts the bytes of a direct connection (no `dial`) into the workspace's traffic
+    /// Counts the bytes of a direct connection (no `tunnel`) into the workspace's traffic
     /// (#112; PostgreSQL, MySQL, MariaDB). Through a tunnel, the tunnel counts.
     pub traffic: Option<Arc<Traffic>>,
 }
 
 impl ConnectParams {
-    /// The route to count, for a direct connection with a counter (see `relay`).
-    pub fn counted_route(&self) -> Option<Route> {
-        if self.dial.is_some() {
-            return None;
-        }
-        self.traffic.as_ref().map(|traffic| Route {
+    /// How the app itself reaches the server (see `relay`): through the tunnel, or for
+    /// a direct connection with a counter, over TCP. `None`: the driver dials.
+    pub fn route(&self) -> Option<Route> {
+        let (traffic, tunnel) = match (&self.tunnel, &self.traffic) {
+            (Some(tunnel), _) => (tunnel.traffic().clone(), Some(tunnel.clone())),
+            (None, Some(traffic)) => (traffic.clone(), None),
+            (None, None) => return None,
+        };
+        Some(Route {
             host: self.host.clone(),
             port: self.port,
-            traffic: traffic.clone(),
+            traffic,
+            tunnel,
         })
     }
 }
@@ -129,7 +134,7 @@ impl std::fmt::Debug for ConnectParams {
             .field("database", &self.database)
             .field("sqlite_path", &self.sqlite_path)
             .field("ssl", &self.ssl)
-            .field("dial", &self.dial)
+            .field("tunnel", &self.tunnel.is_some())
             .field("mongo", &self.mongo)
             .field("counted", &self.traffic.is_some())
             .finish()
@@ -737,7 +742,7 @@ mod tests {
             database: None,
             sqlite_path: None,
             ssl: SslConfig::default(),
-            dial: None,
+            tunnel: None,
             mongo: None,
             traffic: None,
         };
@@ -787,7 +792,7 @@ mod tests {
             database: None,
             sqlite_path: None,
             ssl: SslConfig::default(),
-            dial: None,
+            tunnel: None,
             mongo: None,
             traffic: None,
         };
@@ -873,7 +878,7 @@ mod tests {
             database: None,
             sqlite_path: None,
             ssl: SslConfig::default(),
-            dial: None,
+            tunnel: None,
             mongo: None,
             traffic: None,
         }
@@ -1341,7 +1346,7 @@ mod tests {
             database: None,
             sqlite_path: None,
             ssl: SslConfig::default(),
-            dial: None,
+            tunnel: None,
             mongo: None,
             traffic: None,
         };

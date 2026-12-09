@@ -2,9 +2,8 @@
 //!
 //! TLS: `SslOpts` are derived from the connection's `SslConfig` (see `ssl_opts`). `Prefer`
 //! retries in cleartext only when the server does not offer TLS at all; `VerifyCa` is
-//! refused before any I/O (mysql_async 0.37.1 cannot skip only the name check). With
-//! `dial`, TCP goes to that address and `host` becomes the TLS name. The canceller keeps
-//! the options the session actually connected with (same address, same TLS).
+//! refused before any I/O (mysql_async 0.37.1 cannot skip only the name check). The
+//! canceller keeps the options the session actually connected with (same server, same TLS).
 //!
 //! The `Conn` lives behind an async mutex, so `canceller()` (which never touches it) works
 //! while `execute` is in flight. Cancellation opens a NEW connection with the same
@@ -79,9 +78,11 @@
 //! cleared afterwards in one round trip, once a cancel of the statement has settled (a late
 //! `KILL QUERY` would otherwise interrupt the cleanup and leave the values set).
 //!
-//! Counted direct connection (`ConnectParams::counted_route`, #112): mysql_async cannot be
-//! given a stream, so each connection (session, `KILL QUERY`, `Prefer` retry) dials a
-//! one-shot relay opened for it alone (see `try_conn` and `relay`).
+//! Routed connection (`ConnectParams::route`): through an SSH tunnel (#151), or direct with
+//! its bytes counted (#112). mysql_async cannot be given a stream, so each connection
+//! (session, `KILL QUERY`, `Prefer` retry) dials a one-shot relay opened for it alone,
+//! which leads to the server over an SSH channel or over TCP; `host` stays the TLS name.
+//! See `try_conn`, and `relay` for what keeps other local programs out of that relay.
 //!
 //! Sessions connect with CLIENT_FOUND_ROWS: an UPDATE reports the rows it matched, even
 //! those already holding the new value (same meaning as PostgreSQL and SQLite), which the
@@ -204,7 +205,7 @@ struct MySession {
 
 struct MyCanceller {
     opts: Opts,
-    /// Set when the connection's bytes are counted: the KILL connection is counted too.
+    /// Set when the session went through a relay: the KILL connection does too.
     route: Option<Route>,
     conn_id: u32,
     /// A statement is in flight on the session.
@@ -393,7 +394,7 @@ async fn query_first_string(conn: &mut Conn, sql: &str) -> Result<Option<String>
 }
 
 /// `SslOpts` for `ssl` (`None` = cleartext). `tls_name` overrides the name checked
-/// against the certificate (the real host when TCP goes to a `dial` address).
+/// against the certificate (the real host when TCP goes to a relay).
 fn ssl_opts(ssl: &SslConfig, tls_name: Option<&str>) -> AppResult<Option<SslOpts>> {
     match ssl.mode {
         SslMode::Disable => return Ok(None),
@@ -434,18 +435,14 @@ fn ssl_opts(ssl: &SslConfig, tls_name: Option<&str>) -> AppResult<Option<SslOpts
 
 /// The name checked against the server certificate when it differs from the dialed host.
 fn tls_name(p: &ConnectParams) -> Option<&str> {
-    // Counted: each connection dials its own relay (`try_conn`), the name stays.
-    (p.dial.is_some() || p.traffic.is_some()).then_some(p.host.as_str())
+    // Routed: each connection dials its own relay (`try_conn`), the name stays.
+    p.route().is_some().then_some(p.host.as_str())
 }
 
 fn build_opts(p: &ConnectParams, ssl: Option<SslOpts>) -> Opts {
-    let (addr, port) = match p.dial {
-        Some(dial) => (dial.ip().to_string(), dial.port()),
-        None => (p.host.clone(), p.port),
-    };
     OptsBuilder::default()
-        .ip_or_hostname(addr)
-        .tcp_port(port)
+        .ip_or_hostname(p.host.clone())
+        .tcp_port(p.port)
         .user(Some(p.user.clone()))
         .pass(p.password.clone())
         .db_name(p.database.clone())
@@ -457,12 +454,12 @@ fn build_opts(p: &ConnectParams, ssl: Option<SslOpts>) -> Opts {
         .into()
 }
 
-/// Connects; the outer error is the timeout (or, counted, why the relay could not reach
-/// the server), the inner one the driver's.
+/// Connects; the outer error is the timeout (or, routed, why the relay dropped the
+/// connection), the inner one the driver's.
 ///
-/// Counted (`route`, #112): mysql_async dials TCP itself, so the connection goes through
-/// a one-shot relay opened for it alone (`relay::OneShot`: one connection accepted, then
-/// the listener closes).
+/// Routed (`route`): mysql_async dials TCP itself, so the connection goes through a
+/// one-shot relay opened for it alone (`relay::OneShot`), which forwards one connection,
+/// and only one that comes from this process.
 async fn try_conn(opts: &Opts, route: Option<&Route>) -> AppResult<Result<Conn, MyError>> {
     let timed = |opts: Opts| async move {
         tokio::time::timeout(CONNECT_TIMEOUT, Conn::new(opts))
@@ -480,9 +477,9 @@ async fn try_conn(opts: &Opts, route: Option<&Route>) -> AppResult<Result<Conn, 
         .into();
     let res = timed(via).await?;
     if res.is_err()
-        && let Some(unreachable) = hop.take_failure()
+        && let Some(dropped) = hop.take_failure()
     {
-        return Err(unreachable);
+        return Err(dropped);
     }
     Ok(res)
 }
@@ -511,7 +508,7 @@ async fn open_session_conn(
 }
 
 pub async fn connect_mysql(p: &ConnectParams) -> AppResult<Arc<dyn Session>> {
-    let route = p.counted_route();
+    let route = p.route();
     // Only the SSL settings go to the blocking thread (file reads), not the password.
     let ssl = {
         let (cfg, name) = (p.ssl.clone(), tls_name(p).map(str::to_string));

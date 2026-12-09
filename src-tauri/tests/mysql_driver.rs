@@ -603,26 +603,6 @@ async fn mysql_cancel_over_tls() {
 }
 
 #[tokio::test]
-async fn mysql_dial_targets_address_and_keeps_tls_name() {
-    for (url, kind) in targets() {
-        let base = params_from_url(&url, kind);
-        // `mysql8` / `mariadb11` do not resolve on the host but are in the certificate:
-        // TCP goes to `dial`, TLS verifies the name (and the canceller follows the same route).
-        let name = if kind == DriverKind::MySql {
-            "mysql8"
-        } else {
-            "mariadb11"
-        };
-        let mut p = my_params(&url, kind, name, ssl(SslMode::VerifyFull, Some("ca.pem")));
-        p.dial = Some(format!("127.0.0.1:{}", base.port).parse().unwrap());
-        let s = connect_mysql(&p).await.unwrap();
-        assert_encrypted(&ssl_cipher(&s).await);
-        assert_sleep_is_cancelled(&s).await;
-        s.close().await.unwrap();
-    }
-}
-
-#[tokio::test]
 async fn mysql_killed_connection_reports_connection_lost() {
     for (url, kind) in targets() {
         let (s, _g) = open(&url, kind).await;
