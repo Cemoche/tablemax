@@ -143,10 +143,18 @@ What these rules do not cover (say it again in a PR that touches them):
 - MongoDB through SSH keeps a loopback port open for the life of the tunnel; its secret
   crosses loopback in clear text (readable with packet capture rights, e.g. `CAP_NET_RAW`).
 - The origin check names the process, not the code in it: a socket that another process
-  shares with this one (passed over a Unix socket, inherited) passes it. An external
+  shares with this one passes it. On Linux the app sits on the session bus (tao creates a
+  `gtk::Application`), and D-Bus messages can carry descriptors, so a SAME-USER process
+  could keep its socket inside the app's descriptor table and pass the check on a MySQL
+  relay if it also wins the race for the port (not demonstrated; it cannot be done from
+  another user; the robust fix is a MySQL driver that accepts a stream). An external
   program (`pg_dump`, a helper process) can therefore not use these listeners as they are.
+- A PostgreSQL consumer that stops reading stalls every channel of its tunnel, cancel
+  requests included (they share one SSH session).
+- `SshTunnel::close()` aborts no forwarding task: it relies on the SSH session ending,
+  which ends every channel.
 - Windows and macOS: the check and the relay run in CI's unit tests there
-  (`peer::tests`, `relay::tests`), never with a real driver through an SSH server. On
+  (`peer::tests`, `relay::tests`); a real driver never went through sshd there. On
   Windows the listeners are not bound with `SO_EXCLUSIVEADDRUSE`.
 - A program that keeps connecting to such a port slows the driver's connection down.
 
