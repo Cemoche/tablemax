@@ -10,7 +10,7 @@
 #   ca.pem / ca.key                 test CA
 #   server.pem / server.key         server cert signed by the CA; SAN = SERVER_NAMES below
 #                                   (localhost, pg16, mysql8, mariadb11, mongo7, mssql,
-#                                   clickhouse25; deliberately NO IP:127.0.0.1, so
+#                                   clickhouse25, redis7; deliberately NO IP:127.0.0.1, so
 #                                   connecting to 127.0.0.1 with verify-full must fail);
 #                                   re-issued by the same CA when its SAN lacks one of
 #                                   them (material from before a service was added)
@@ -40,7 +40,7 @@ TLS_DIR=.test-secrets/tls
 TLS_FILES=(ca.pem ca.key server.pem server.key foreign-ca.pem foreign-ca.key client.pem client.key)
 # DNS names of the server certificate: localhost (the host ports) and every compose service
 # that offers TLS (the test sshd reaches them by these names). A new service = one name here.
-SERVER_NAMES=(localhost pg16 mysql8 mariadb11 mongo7 mssql clickhouse25)
+SERVER_NAMES=(localhost pg16 mysql8 mariadb11 mongo7 mssql clickhouse25 redis7)
 SSH_DIR=.test-secrets/ssh
 HOST_DIR=$SSH_DIR/host
 CLIENT_KEYS=(id_ed25519 id_ed25519_enc id_rsa_pem id_rsa_pem_enc id_ecdsa)

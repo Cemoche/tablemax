@@ -539,7 +539,9 @@ Fedora/RHEL hosts work as is.
 MariaDB 11.4 (33062), MongoDB 7.0 (27117; users `root` and `reader`, read only on
 `tablemax_test`), ClickHouse 25.8 (HTTP on 18123, HTTPS on 18443 with the test
 certificate; users `tablemax` and `reader`, `readonly = 1` with `SELECT` on
-`tablemax_test`) and a test sshd (2222, user `tunnel`) via `docker-compose.test.yml`
+`tablemax_test`), Redis 7 (63791, TLS on 63792 with the test certificate; users `default`
+and `reader`, read only without the dangerous commands; `tests/docker/redis.conf`) and a
+test sshd (2222, user `tunnel`) via `docker-compose.test.yml`
 (project `tablemax-test`). `up` first runs `scripts/test-secrets.sh`, which generates the
 throwaway TLS certificates and SSH keys into `.test-secrets/` (gitignored; existing keys
 are kept, missing ones are added). `scripts/test-dbs.sh env` prints the `TABLEMAX_TEST_*`
@@ -564,14 +566,15 @@ tests only; starting it accepts its licence terms (`ACCEPT_EULA=Y` in
 Each checkout has its own `.test-secrets/`. To run the tests of two worktrees at the same
 time, give the second one its own compose project and host ports (the defaults are
 `tablemax-test`, 54321, 33061, 33062, 2222 and 27117, then 18123 and 18443 for
-ClickHouse; plus `TABLEMAX_TEST_MSSQL_PORT`, default 14331, when both run SQL Server), and
-keep them set for every command:
+ClickHouse, 63791 and 63792 for Redis; plus `TABLEMAX_TEST_MSSQL_PORT`, default 14331, when
+both run SQL Server), and keep them set for every command:
 
 ```bash
 export TABLEMAX_TEST_PROJECT=tablemax-test-b TABLEMAX_TEST_PG_PORT=55321 \
   TABLEMAX_TEST_MYSQL_PORT=34061 TABLEMAX_TEST_MARIADB_PORT=34062 TABLEMAX_TEST_SSH_PORT=3222 \
   TABLEMAX_TEST_MONGO_PORT=27217 \
-  TABLEMAX_TEST_CLICKHOUSE_PORT=19123 TABLEMAX_TEST_CLICKHOUSE_TLS_PORT=19443
+  TABLEMAX_TEST_CLICKHOUSE_PORT=19123 TABLEMAX_TEST_CLICKHOUSE_TLS_PORT=19443 \
+  TABLEMAX_TEST_REDIS_PORT=64791 TABLEMAX_TEST_REDIS_TLS_PORT=64792
 pnpm test:rust               # `env` then exports URLs with these ports
 scripts/test-dbs.sh down     # stops this project only
 ```

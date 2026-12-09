@@ -62,9 +62,62 @@ impl AppError {
 
 pub type AppResult<T> = Result<T, AppError>;
 
+/// Defence in depth for a driver that shows a server's or a library's message: they never
+/// put the password in it, so a message that contains it does so by coincidence (password
+/// `admin`, "not authorized on admin"). Substituting it would point at the password; the
+/// whole message is replaced instead, by a generic one of the same kind that names the
+/// `server` ("MongoDB", "Redis").
+pub fn withhold_if_password(err: AppError, password: Option<&str>, server: &str) -> AppError {
+    match password {
+        Some(p) if !p.is_empty() && err.message.contains(p) => {
+            let message = match err.kind {
+                ErrorKind::Auth => "authentication failed".to_string(),
+                _ => format!("cannot connect to the {server} server"),
+            };
+            AppError::new(err.kind, message)
+        }
+        _ => err,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_message_containing_the_password_is_withheld_whole() {
+        let err = AppError::new(
+            ErrorKind::Query,
+            "not authorized on admin to execute command { hello: 1 }",
+        );
+        let out = withhold_if_password(err, Some("admin"), "MongoDB");
+        assert_eq!(out.kind, ErrorKind::Query);
+        assert_eq!(out.message, "cannot connect to the MongoDB server");
+        assert!(!out.message.contains("<redacted>"));
+        assert!(!out.message.contains("admin"));
+
+        let auth = AppError::new(
+            ErrorKind::Auth,
+            "SCRAM failure for user a: Authentication failed.",
+        );
+        let out = withhold_if_password(auth, Some("a"), "MongoDB");
+        assert_eq!(out.kind, ErrorKind::Auth);
+        assert_eq!(out.message, "authentication failed");
+
+        let redis = AppError::new(ErrorKind::Connection, "LOADING s3cret is loading");
+        let out = withhold_if_password(redis, Some("s3cret"), "Redis");
+        assert_eq!(
+            (out.kind, out.message.as_str()),
+            (ErrorKind::Connection, "cannot connect to the Redis server")
+        );
+
+        // No password, an empty one, or no match: the message is kept as is.
+        for pw in [None, Some(""), Some("s3cret-pw")] {
+            let err = AppError::new(ErrorKind::Connection, "cannot reach the server: refused");
+            let out = withhold_if_password(err, pw, "Redis");
+            assert_eq!(out.message, "cannot reach the server: refused", "{pw:?}");
+        }
+    }
 
     #[test]
     fn host_is_serialized_only_when_set() {

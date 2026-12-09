@@ -12,7 +12,16 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   JSON5 read as Extended JSON, `$where` / `$function` / `$accumulator` refused, "filter by
   this value"; `query.rs`: the document reads of `DocumentSession` — a page of a `find`
   capped in documents and bytes, bounded count, sampled field names, one document by its
-  typed `_id` — each with a `maxTimeMS` and cancellable per collection). `meta.rs`:
+  typed `_id` — each with a `maxTimeMS` and cancellable per collection). `keyvalue.rs`:
+  the key-value family (`KeyValueSession`, its wire types); `redis/` (redis-rs without
+  any TLS feature, experimental): `stream.rs` opens the stream itself (`Route`: TCP or an
+  SSH channel, no listener; TLS by tokio-rustls, no `Prefer`) and checks every reply
+  against RESP2 framing and bounds (`RespGuard`, `RESP_LIMITS`); `server.rs`: `HELLO` /
+  `INFO` (version, cluster and sentinel refused), number of databases; `mod.rs`:
+  `connect_redis`, `RedisSession` (one multiplexed connection, each browser call a
+  pipeline that starts with `SELECT n`, bounded at 60 s; cancel and close abort the task
+  that drives it); `key.rs`: escaped key form, `db<n>` schemas; `command.rs`: console
+  lines and command classes. `meta.rs`:
   table metadata (`TableInfo`: columns, keys, indexes, foreign keys, row key). `query.rs`: parameterized
   grid statements (`Statement`/`SqlParam`, filters, page and capped filtered count).
   `dml.rs`: row changes from the grid (`RowChange` → UPDATE/INSERT/DELETE, display-only
@@ -179,7 +188,8 @@ A port on `127.0.0.1` can be dialed by any local process and by other local user
 that forwards what connects to it is a way into the server's network (through SSH, the
 network behind the SSH server). So:
 
-- Prefer no listener: give the driver a stream (`relay::Route::connect`, as PostgreSQL does).
+- Prefer no listener: give the driver a stream (`relay::Route::connect`, as PostgreSQL and
+  Redis do).
 - A driver that only dials TCP gets a `relay::OneShot` per connection; never a listener
   that outlives the connection attempt.
 - A driver that dials whenever it wants (MongoDB) goes through `ssh::socks`, which also
@@ -224,8 +234,12 @@ What these rules do not cover (say it again in a PR that touches them):
   `TABLEMAX_TEST_MONGO_READER_URL`, `TABLEMAX_TEST_TLS_DIR`, `TABLEMAX_TEST_SSH`,
   `TABLEMAX_TEST_SSH_DIR`; ClickHouse: `TABLEMAX_TEST_CLICKHOUSE_URLS` (HTTP),
   `TABLEMAX_TEST_CLICKHOUSE_READER_URL` (user with `readonly = 1`),
-  `TABLEMAX_TEST_CLICKHOUSE_TLS_PORT` (HTTPS port of the same host)), printed by
-  `scripts/test-dbs.sh env`.
+  `TABLEMAX_TEST_CLICKHOUSE_TLS_PORT` (HTTPS port of the same host); Redis:
+  `TABLEMAX_TEST_REDIS_URLS` (user `default`), `TABLEMAX_TEST_REDIS_READER_URL` (ACL user
+  `reader`: `+@read +@connection -@dangerous`), `TABLEMAX_TEST_REDIS_TLS_URL` (`rediss://`,
+  TLS port of the same server)), printed by `scripts/test-dbs.sh env`. A Redis test
+  creates its keys under `tmx:<uuid>:` and deletes them; big volumes go to databases 9
+  and above, emptied by the test.
   They panic with a hint when the variables are missing. Each test loops over every URL
   (the version matrix).
 - SQL Server is on demand: `TABLEMAX_TEST_MSSQL_URLS` and `TABLEMAX_TEST_MSSQL_READER_URL`

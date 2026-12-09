@@ -25,7 +25,7 @@ Any global rule about Azure DevOps, Ticky, `develop` or Husky hooks does not app
   `release-tools.sh`: pinned AppImage tools) and their tests, CI package install
   (`ci-apt-install.sh`: time-limited downloads, falls back to the main Ubuntu archive).
 - `tests/docker/` — test container files (PostgreSQL TLS entrypoint, test sshd, ClickHouse
-  server and user settings).
+  server and user settings, Redis configuration).
 - `docker-compose.test.yml` — test databases and sshd.
 - `.claude/` — shared Claude Code config: `settings.json`, `hooks/`, `skills/` (the workflow below).
 - `.github/` — issue forms, PR template, CI (`workflows/ci.yml`), Linux and Windows release (`workflows/release.yml`).
@@ -121,9 +121,10 @@ Small commits, local until you push the branch. Stage files by name (no `git add
   — add a permission only when a feature needs it, and say why in the PR.
 - The UI never freezes: database I/O is async and cancellable, grids are virtualized.
 - No write to a `prod`-tagged database without confirmation when safe mode is on.
-- Committed files hold no real token or password. The test passwords `tablemax`,
-  `tunnel-pass`, `fixture-pass` and `Tablemax-test-1` (SQL Server, which refuses a simpler
-  one) are fake and documented; generated keys and certs go to `.test-secrets/` (gitignored).
+- Committed files hold no real token or password. The test passwords `tablemax` (also the
+  Redis users `default` and `reader` of `tests/docker/redis.conf`), `tunnel-pass`,
+  `fixture-pass` and `Tablemax-test-1` (SQL Server, which refuses a simpler one) are fake
+  and documented; generated keys and certs go to `.test-secrets/` (gitignored).
 
 ## Superpowers plugin
 

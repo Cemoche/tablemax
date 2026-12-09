@@ -768,10 +768,7 @@ pub async fn connect_with(
         }
         DriverKind::Redis => {
             crate::flags::ensure_redis_enabled(flags.redis)?;
-            return Err(AppError::new(
-                ErrorKind::Invalid,
-                "the Redis driver is not built yet",
-            ));
+            return self::redis::connect_redis(params).await;
         }
         DriverKind::Sqlite => match &params.sqlite_path {
             Some(path) => sqlite::connect_sqlite(path).await,
@@ -1470,7 +1467,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn redis_connect_is_refused_until_the_driver_exists() {
+    async fn redis_connect_needs_the_flag() {
         let params = ConnectParams {
             kind: DriverKind::Redis,
             host: "127.0.0.1".into(),
@@ -1479,12 +1476,15 @@ mod tests {
             password: None,
             database: None,
             sqlite_path: None,
-            ssl: SslConfig::default(),
+            ssl: SslConfig {
+                mode: tls::SslMode::Disable,
+                ..Default::default()
+            },
             tunnel: None,
             mongo: None,
             traffic: None,
         };
-        // Flag on or off, nothing is dialed: always Invalid (no Connection error).
+        // Flag off: refused before anything is dialed.
         let off = crate::flags::AppFlags::default();
         let err = connect_with(&params, off)
             .await
@@ -1496,12 +1496,13 @@ mod tests {
             "{}",
             err.message
         );
+        // Flag on: the driver dials (nothing listens on port 1).
         let on = crate::flags::AppFlags { redis: true, ..off };
         let err = connect_with(&params, on)
             .await
             .err()
-            .expect("no Redis driver yet");
-        assert_eq!(err.kind, ErrorKind::Invalid);
-        assert!(err.message.contains("not built yet"), "{}", err.message);
+            .expect("nothing listens there");
+        assert_eq!(err.kind, ErrorKind::Connection, "{}", err.message);
+        assert!(err.message.contains("127.0.0.1:1"), "{}", err.message);
     }
 }
