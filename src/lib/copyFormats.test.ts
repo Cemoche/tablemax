@@ -1,6 +1,9 @@
+import { readFileSync, writeFileSync } from "node:fs";
 import { describe, expect, test } from "vitest";
-import type { CellValue } from "./types";
+import fixture from "../../src-tauri/tests/fixtures/transfer/formats.json";
+import type { CellValue, Dialect, ObjectRef } from "./types";
 import { toCsv, toInsert, toJson, toMarkdown, toTsv } from "./copyFormats";
+import { qualifiedObject, quoteIdent } from "./sqlIdent";
 
 const T = (v: string): CellValue => ({ t: "text", v });
 const N: CellValue = { t: "null" };
@@ -320,5 +323,196 @@ describe("clickhouse", () => {
     expect(
       toInsert("clickHouse", { schema: null, name: "t" }, ["a"], [[{ t: "longText", v: { preview: "x", len: 9 } }]]),
     ).toContain("row 1 skipped");
+
+/**
+ * One case of `src-tauri/tests/fixtures/transfer/formats.json`, the file the export
+ * writers of the backend are tested against too (`formats_match_the_shared_fixture` in
+ * `src-tauri/src/transfer/formats.rs`): `copy` is what the copies of this file give,
+ * `file` what an export writes.
+ */
+interface FormatCase {
+  name: string;
+  dialect: Dialect;
+  object: ObjectRef;
+  columns: string[];
+  rows: CellValue[][];
+  copy: { csv: string; csvHeader: string; tsv: string; json: string; insert: string };
+  /**
+   * `csv`: default options; `tsv`: tab and LF; `insert`: one row per statement, `insert3`:
+   * three; `null` when the SQL export refuses the rows.
+   */
+  file: { csv: string; tsv: string; json: string; insert: string | null; insert3: string | null };
+}
+
+const FIXTURE = "src-tauri/tests/fixtures/transfer/formats.json";
+
+describe("copy formats and export files (shared fixture)", () => {
+  const cases = fixture as unknown as FormatCase[];
+
+  // An exported file is the copy plus the differences a file needs, and nothing else. Each
+  // is rebuilt here from the copy functions, so the fixture cannot hold anything else.
+  // 1. Every record ends with a line break, the last one too. 2. A record made of one
+  // empty field is written `""` (CSV readers skip an empty line).
+  const fileDelimited = (c: FormatCase, to: typeof toCsv, eol: string) =>
+    [to(c.columns, []), ...c.rows.map((row) => to(c.columns, [row], { header: false }))]
+      .map((record) => (record === "" ? '""' : record) + eol)
+      .join("");
+
+  // SQL files are replayed elsewhere, by tools that read them as text:
+  // 3. MySQL / MariaDB: the file starts with a header that says it is UTF-8 and takes
+  // NO_BACKSLASH_ESCAPES out of the replaying session (the literals double `\`, as the copy).
+  const MYSQL_HEADER =
+    "SET NAMES utf8mb4;\nSET SESSION sql_mode = TRIM(BOTH ',' FROM REPLACE(CONCAT(',', @@SESSION.sql_mode, ','), ',NO_BACKSLASH_ESCAPES,', ','));\n\n";
+  // 4. A NUL character is never written raw (it ends the statement for the sqlite3 shell
+  // and the mysql client): it goes between the pieces of the literal, by the engine's own
+  // means. PostgreSQL cannot store one: the export refuses the rows.
+  const NUL_IN_SQL: Record<Exclude<Dialect, "postgres">, string> = {
+    sqlite: "' || char(0) || '",
+    mySql: "' '\\0' '",
+    sqlServer: "' + NCHAR(0) + N'",
+  };
+  // 5. SQLite: an integer above 2^53 that fits 64 bits is written bare, so it stays an
+  // INTEGER in a column without a type (the copy quotes it).
+  const fitsI64 = (digits: string) =>
+    /^(0|-?[1-9]\d*)$/.test(digits) && BigInt(digits) >= -(2n ** 63n) && BigInt(digits) < 2n ** 63n;
+  // 6. Several rows per INSERT: the tuples of the copy's statements, one per line.
+  const fileInsertBy = (c: FormatCase, n: number): string | null => {
+    const head = `INSERT INTO ${qualifiedObject(c.dialect, c.object)} (${c.columns
+      .map((name) => quoteIdent(c.dialect, name))
+      .join(", ")}) VALUES`;
+    const tuples: string[] = [];
+    for (const row of c.rows) {
+      const bare: string[] = [];
+      const cells =
+        c.dialect !== "sqlite"
+          ? row
+          : row.map((v): CellValue =>
+              v.t === "bigInt" && fitsI64(v.v) ? { t: "text", v: `\u0001${bare.push(v.v) - 1}\u0001` } : v,
+            );
+      let statement = toInsert(c.dialect, c.object, c.columns, [cells]);
+      bare.forEach((digits, i) => {
+        statement = statement.replace(`'\u0001${i}\u0001'`, digits);
+      });
+      if (statement.includes("\0")) {
+        if (c.dialect === "postgres") return null;
+        statement = statement.split("\0").join(NUL_IN_SQL[c.dialect]);
+      }
+      expect(statement.startsWith(`${head} (`) && statement.endsWith(");"), c.name).toBe(true);
+      tuples.push(statement.slice(head.length + 1, -1));
+    }
+    let out = c.dialect === "mySql" && tuples.length > 0 ? MYSQL_HEADER : "";
+    for (let i = 0; i < tuples.length; i += n) {
+      out += n === 1 ? `${head} ${tuples[i]};\n` : `${head}\n${tuples.slice(i, i + n).join(",\n")};\n`;
+    }
+    return out;
+  };
+
+  /** What the fixture must hold for a case: the copies, and the files rebuilt from them. */
+  const expected = (c: FormatCase): Pick<FormatCase, "copy" | "file"> => {
+    const copy = {
+      csv: toCsv(c.columns, c.rows, { header: false }),
+      csvHeader: toCsv(c.columns, c.rows),
+      tsv: toTsv(c.columns, c.rows),
+      json: toJson(c.columns, c.rows),
+      insert: toInsert(c.dialect, c.object, c.columns, c.rows),
+    };
+    const file = {
+      csv: fileDelimited(c, toCsv, "\r\n"),
+      tsv: fileDelimited(c, toTsv, "\n"),
+      json: `${copy.json}\n`,
+      insert: fileInsertBy(c, 1),
+      insert3: fileInsertBy(c, 3),
+    };
+    return { copy, file };
+  };
+
+  /**
+   * The fixture's text, one row per line. A float is written so that every JSON parser
+   * reads it exactly (serde_json's default float parsing is not exact beyond 15 digits):
+   * keep new float cases short.
+   */
+  const fixtureText = (all: FormatCase[]): string => {
+    const cell = (v: CellValue): string => {
+      if (v.t !== "float") return JSON.stringify(v);
+      let text = String(v.v);
+      if (Object.is(v.v, -0)) text = "-0.0";
+      else if (Number.isInteger(v.v)) text = Math.abs(v.v) < 1e15 ? `${v.v}.0` : v.v.toExponential().replace("e+", "e");
+      return `{"t":"float","v":${text}}`;
+    };
+    const texts = (o: Record<string, string | null>) =>
+      `{\n${Object.entries(o)
+        .map(([k, v]) => `      ${JSON.stringify(k)}: ${JSON.stringify(v)}`)
+        .join(",\n")}\n    }`;
+    const blocks = all.map((c) => {
+      const rows = c.rows.length
+        ? `[\n${c.rows.map((row) => `      [${row.map(cell).join(", ")}]`).join(",\n")}\n    ]`
+        : "[]";
+      return [
+        "  {",
+        `    "name": ${JSON.stringify(c.name)},`,
+        `    "dialect": ${JSON.stringify(c.dialect)},`,
+        `    "object": ${JSON.stringify(c.object)},`,
+        `    "columns": ${JSON.stringify(c.columns)},`,
+        `    "rows": ${rows},`,
+        `    "copy": ${texts(c.copy)},`,
+        `    "file": ${texts(c.file)}`,
+        "  }",
+      ].join("\n");
+    });
+    // Characters an editor does not show are written as escapes.
+    return `[\n${blocks.join(",\n")}\n]\n`.replace(
+      /[\u007f-\u009f\u2028\u2029\ufeff]/g,
+      (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`,
+    );
+  };
+
+  // To add or change a case: edit its name, dialect, object, columns and rows in the
+  // fixture (leave `copy` and `file` as they are, `{}` for a new case), then run
+  // `TABLEMAX_UPDATE_FIXTURE=1 pnpm exec vitest run src/lib/copyFormats.test.ts` and read
+  // the diff: the Rust test must agree with every line of it.
+  const update = process.env.TABLEMAX_UPDATE_FIXTURE === "1";
+  test.runIf(update)("rewrites the fixture's texts", () => {
+    writeFileSync(FIXTURE, fixtureText(cases.map((c) => ({ ...c, ...expected(c) }))));
+  });
+
+  test.skipIf(update)("copy_formats_match_the_shared_fixture", () => {
+    expect(cases.length).toBeGreaterThanOrEqual(40);
+    expect(new Set(cases.map((c) => c.name)).size).toBe(cases.length);
+    let sameAsCopy = 0;
+    for (const c of cases) {
+      const want = expected(c);
+      // The copies give the fixture's text…
+      expect(c.copy, c.name).toEqual(want.copy);
+      // … and the files are those copies with the differences above, nothing else.
+      expect(c.file, c.name).toEqual(want.file);
+      if (c.copy.insert !== "" && c.file.insert === `${c.copy.insert}\n`) sameAsCopy += 1;
+    }
+    // Most SQL files are the copy and a line break: the rules above are the exceptions.
+    expect(sameAsCopy).toBeGreaterThanOrEqual(25);
+    // Every SQL difference has a case, and no SQL file holds a raw NUL.
+    const inserts = cases.flatMap((c) => (c.file.insert === null ? [] : [c.file.insert]));
+    expect(cases.some((c) => c.file.insert === null && c.dialect === "postgres")).toBe(true);
+    expect(inserts.some((f) => f.includes("|| char(0) ||"))).toBe(true);
+    expect(inserts.some((f) => f.includes("' '\\0' '"))).toBe(true);
+    expect(inserts.some((f) => f.includes("+ NCHAR(0) +"))).toBe(true);
+    expect(inserts.some((f) => f.startsWith(MYSQL_HEADER))).toBe(true);
+    expect(inserts.some((f) => /VALUES \(9007199254740993, /.test(f))).toBe(true);
+    expect(inserts.filter((f) => f.includes("\0"))).toEqual([]);
+  });
+
+  test.skipIf(update)("the fixture's layout is the one the update writes", () => {
+    expect(readFileSync(FIXTURE, "utf8")).toBe(fixtureText(cases));
+  });
+
+  test("the fixture covers every dialect and holds no truncated value", () => {
+    for (const dialect of ["postgres", "mySql", "sqlite", "sqlServer"] as const) {
+      expect(cases.some((c) => c.dialect === dialect), dialect).toBe(true);
+    }
+    // A truncated value is copied as its preview but refused by an export: no case has one.
+    const truncated = (v: CellValue) =>
+      v.t === "longText" || (v.t === "bytes" && v.v.hexPreview.length !== v.v.len * 2);
+    expect(cases.flatMap((c) => c.rows.flat()).filter(truncated)).toEqual([]);
+    // Every row has one cell per column (a copy pads a short row, an export refuses it).
+    expect(cases.filter((c) => c.rows.some((row) => row.length !== c.columns.length))).toEqual([]);
   });
 });

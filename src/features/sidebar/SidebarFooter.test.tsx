@@ -1,10 +1,11 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { beforeEach, expect, test, vi } from "vitest";
+import { beforeEach, expect, onTestFinished, test, vi } from "vitest";
 import * as ipc from "../../lib/ipc";
 import { strings } from "../../lib/strings";
 import { useChrome } from "../../stores/chrome";
-import { type Workspace, useWorkspaces } from "../../stores/workspaces";
+import { useFlags } from "../../stores/flags";
+import { type Workspace, documentCapabilities, keyValueCapabilities, useWorkspaces } from "../../stores/workspaces";
 import { SidebarFooter } from "./SidebarFooter";
 
 vi.mock("../../lib/ipc");
@@ -93,4 +94,30 @@ test("a press outside the ⌄ menu gives the focus back only when nothing else t
   expect(screen.queryByRole("menu")).toBeNull();
   await act(() => new Promise((r) => setTimeout(r, 20)));
   expect(editor).toHaveFocus();
+});
+
+test("a key-value workspace: + and the menu open a console (canOpenQueryTab); a document one has neither", async () => {
+  const redis: Workspace = { ...ws, dialect: null, kind: "redis", capabilities: keyValueCapabilities, schemas: ["db0"], currentSchema: "db0" };
+  useWorkspaces.setState({ workspaces: [redis], activeWorkspaceId: "w1" });
+  // Not without the experimental flag: no +, and the menu has Refresh only.
+  onTestFinished(() => useFlags.setState({ redis: false }));
+  const off = render(<SidebarFooter workspace={redis} />);
+  expect(screen.queryByRole("button", { name: strings.console.newConsole })).toBeNull();
+  expect(screen.queryByRole("button", { name: S.newQuery })).toBeNull();
+  await userEvent.click(screen.getByRole("button", { name: S.more }));
+  expect(screen.getAllByRole("menuitem").map((i) => i.textContent)).toEqual([S.refresh]);
+  off.unmount();
+  useFlags.setState({ redis: true });
+  const r = render(<SidebarFooter workspace={redis} />);
+  // Named for what it opens: never "New SQL query" on Redis.
+  expect(screen.queryByRole("button", { name: S.newQuery })).toBeNull();
+  await userEvent.click(screen.getByRole("button", { name: strings.console.newConsole }));
+  expect(useWorkspaces.getState().workspaces[0].tabs).toMatchObject([{ kind: "query" }]);
+  await userEvent.click(screen.getByRole("button", { name: S.more }));
+  expect(screen.getAllByRole("menuitem").map((i) => i.textContent)).toEqual([strings.console.newConsole, S.refresh]);
+  r.unmount();
+
+  render(<SidebarFooter workspace={{ ...ws, dialect: null, capabilities: documentCapabilities }} />);
+  expect(screen.queryByRole("button", { name: S.newQuery })).toBeNull();
+  expect(screen.queryByRole("button", { name: strings.console.newConsole })).toBeNull();
 });
