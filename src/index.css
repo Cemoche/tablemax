@@ -98,6 +98,8 @@
   --color-driver-ms-text: var(--driver-ms-text);
   --color-driver-sl: var(--driver-sl);
   --color-driver-sl-text: var(--driver-sl-text);
+  --color-driver-rd: var(--driver-rd);
+  --color-driver-rd-text: var(--driver-rd-text);
   --color-driver-other: var(--driver-other);
   --color-driver-other-text: var(--driver-other-text);
   --color-window-close: var(--window-close);
@@ -119,6 +121,8 @@
   --color-chart-6: var(--chart-6);
   --color-chart-grid: var(--chart-grid);
   --color-chart-axis: var(--chart-axis);
+  --color-diagram-line: var(--diagram-line);
+  --color-diagram-match: var(--diagram-match);
   --font-sans: var(--font-ui);
   --font-mono: var(--font-mono);
   --text-xs: var(--text-xs);

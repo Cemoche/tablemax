@@ -99,12 +99,13 @@ export const useCatalog = create<CatalogState>((set, get) => {
 });
 
 // A catalog belongs to one database of one open workspace: forget it when the workspace
-// closes or switches database.
+// closes, switches database or stops being connected (a reconnect, #123, reads it again).
 useWorkspaces.subscribe((state, prev) => {
   const now = new Map(state.workspaces.map((w) => [w.id, w]));
   for (const old of prev.workspaces) {
     const cur = now.get(old.id);
-    if (!cur || cur.database !== old.database) useCatalog.getState().dropWorkspace(old.id);
+    const left = old.status === "connected" && cur?.status !== "connected";
+    if (!cur || cur.database !== old.database || left) useCatalog.getState().dropWorkspace(old.id);
   }
 });
 

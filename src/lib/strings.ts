@@ -52,6 +52,17 @@ export const strings = {
     mongoTlsConflict: (option: string) => `tls=false conflicts with ${option}`,
     mongoRefused: (names: string[]) => `MongoDB options not supported: ${names.join(", ")}`,
     mongoOff: "MongoDB support is experimental and switched off: start TableMax with TABLEMAX_EXPERIMENTAL=mongodb",
+    /** Redis URLs (redisUrl.ts, #297). None of these messages repeats a part of the URL. */
+    redisDatabase: "The database of a Redis URL is its index: a whole number from 0, as in redis://host:6379/2",
+    redisTlsConflict: "rediss:// means TLS: it cannot go with sslmode=disable (redis:// is the URL without TLS)",
+    redisNoPrefer:
+      "Redis has no opportunistic TLS (it would fall back to clear text): sslmode is disable, require, verify-ca or verify-full",
+    redisInsecureIgnored: "#insecure was ignored: it only applies to rediss://",
+    redisInsecureOverruled: "#insecure was ignored: sslmode says how the certificate is checked",
+    redisFragmentIgnored: "the part after # was ignored",
+    unixRefused: "Unix sockets are not supported yet: give a host and a port",
+    /** After a URL pasted or dropped in Host: what its parser warned about (the dialog lists them itself). */
+    pastedWarnings: (warnings: string[]) => `Imported with warnings: ${warnings.join("; ")}`,
     dialogTitle: "Import from URL",
     label: "Connection URL",
     placeholder: "postgresql://user@host:5432/database",
@@ -210,7 +221,12 @@ export const strings = {
     // Task 3
     url: { verifyCa: "verify-ca is not supported for SQL Server; using verify-full" },
     // Task 6
-    editor: {},
+    editor: {
+      goCountTooLarge: "A GO count must be between 1 and 1000. Nothing was run.",
+      tooManyBatches: "The GO counts add up to more than 100,000 batch runs. Nothing was run.",
+      batchesTooLarge: "The GO counts repeat more than 16 million characters of SQL. Nothing was run.",
+      autoTopHint: (rows: number) => `Run adds TOP (${rows}) to a batch that is one SELECT without TOP or OFFSET`,
+    },
     // Task 7
     form: {
       /** Placeholder of Database: what an empty one means. */
@@ -262,6 +278,19 @@ export const strings = {
     sshUnavailable:
       "An SSH tunnel leads to one host: it cannot be used with an SRV record, other hosts or a replica set.",
   },
+  /** The Redis lines of the connection form (#297). */
+  redisForm: {
+    /** Placeholders: what is used when the field is empty. */
+    userPlaceholder: "default",
+    databasePlaceholder: "0",
+    databaseInvalid: "The database is its index: a whole number from 0 (0, 1, 2…)",
+    separator: "Key separator",
+    separatorPlaceholder: "None",
+    /** Tooltip of the key separator. */
+    separatorHint: "Splits key names into the sidebar's folders (user:42 is 42 in user); empty: a flat list",
+    separatorBackslash: "The key separator cannot contain a backslash",
+    separatorTooLong: "The key separator is 8 characters at most",
+  },
   ssh: {
     enable: "Over SSH",
     /** The Over SSH box. */
@@ -306,7 +335,7 @@ export const strings = {
     tabListLabel: "All tabs",
     tabListEmpty: "No matching tab",
     tabSwitcherLabel: "Recent tabs",
-    tabKind: { table: "Table", query: "Query" },
+    tabKind: { table: "Table", query: "Query", board: "Board" },
     switchDatabasePending: (n: number) =>
       `Commit or discard the ${n} pending change${n === 1 ? "" : "s"} first: switching the database closes the table tabs`,
     // #40: a second switch while one runs; the schemas of the new database failed.
@@ -316,6 +345,25 @@ export const strings = {
     // Plan 4 review fixes: a query tab keeps the database of its session.
     tabDatabase: (database: string) => `Runs on database ${database}`,
     dismissNotice: "Dismiss",
+    // #123: Reconnect on a connected workspace.
+    reconnectBusy: "Finish the commit or the cell edit in progress, then reconnect",
+    reconnectTitle: "Reconnect?",
+    /**
+     * Before a live reconnect closes the SQL sessions of `sessions` SQL tabs, `running` of
+     * them running a query: what is lost with them.
+     */
+    reconnectMessage: (name: string, running: number, sessions: number) =>
+      `${
+        running === 0
+          ? ""
+          : running === 1
+            ? "A query is running: reconnecting cancels it. "
+            : `${running} queries are running: reconnecting cancels them. `
+      }Reconnecting ${name} closes the session${sessions === 1 ? "" : "s"} of ${
+        sessions === 1 ? "1 SQL tab" : `${sessions} SQL tabs`
+      }: an uncommitted transaction is rolled back, and temporary tables and session settings (search path, variables, USE) are lost.`,
+    reconnectOk: "Reconnect",
+    reconnectCancel: "Cancel",
     /** #44: the filter mark beside a filtered table tab's title (its tooltip and name). */
     tabFiltered: (summary: string) => `Filtered: ${summary}`,
     // Task 4: capsule tab bar.
@@ -448,6 +496,59 @@ export const strings = {
     treeLabel: "Database objects",
     copyFailed: (message: string) => `Could not copy: ${message}`,
     clipboardUnavailable: "the clipboard is not available",
+  },
+  /** The Items tab of a key-value workspace (Redis plan, Task 8): databases and the key tree. */
+  keySidebar: {
+    label: "Keys",
+    treeLabel: "Keys of the database",
+    database: "Database",
+    /** A database in the picker: "db3 · 1,234 keys"; just its name while the count is unknown. */
+    databaseOption: (schema: string, keys: number | null) =>
+      keys === null ? schema : `${schema} · ${keys.toLocaleString("en-US")} ${keys === 1 ? "key" : "keys"}`,
+    search: "Search for key…",
+    searchLabel: "Search keys",
+    type: "Key type",
+    allTypes: "All types",
+    /** A segment between two separators with nothing in it ("a::b"), and the key named "". */
+    emptySegment: "(empty)",
+    /** A name too long to show: its start, its length and a fingerprint of the whole name. */
+    longName: (head: string, chars: number, fingerprint: string) =>
+      `${head}… (${chars.toLocaleString("en-US")} characters, #${fingerprint})`,
+    /** Accessible name of a key row: name, type, and "expires" when it has a TTL. */
+    keyRow: (name: string, kind: string, expires: boolean) => `${name}, ${kind}${expires ? ", expires" : ""}`,
+    /** Accessible name of a namespace row: name and loaded keys under it. */
+    folderRow: (name: string, count: number) =>
+      `${name}, ${count.toLocaleString("en-US")} ${count === 1 ? "key" : "keys"}`,
+    loading: "Loading keys…",
+    loaded: (loaded: number, total: number | null) =>
+      total === null
+        ? `${loaded.toLocaleString("en-US")} ${loaded === 1 ? "key" : "keys"} loaded`
+        : `${loaded.toLocaleString("en-US")} of ${total.toLocaleString("en-US")} keys loaded`,
+    scanning: "Scanning…",
+    scanDone: "End of the scan",
+    noKeys: "No keys in this database",
+    noMatch: "No matching key",
+    noMatchYet: "No matching key so far: load more to keep scanning",
+    capped: (cap: number) =>
+      `Only the first ${cap.toLocaleString("en-US")} keys are kept: narrow the search to see others`,
+    loadMore: "Load more",
+    loadAll: "Load all",
+    stop: "Stop",
+    refresh: "Refresh",
+    loadMoreHint: "Scan the next batch of keys",
+    loadAllHint: (cap: number) => `Scan to the end, up to ${cap.toLocaleString("en-US")} keys`,
+    stopHint: "Stop loading keys",
+    nothingMore: "Every key of the scan is loaded",
+    notLoading: "No scan is running",
+    scanFailed: (message: string) => `Could not load keys: ${message}`,
+    databasesFailed: (message: string) => `Could not count the keys: ${message}`,
+    menuLabel: "Key actions",
+    menu: {
+      copyName: "Copy Key Name",
+      openNewTab: "Open in New Tab",
+    },
+    /** After Copy Key Name on a name that is not text (bytes that are not UTF-8, a NUL). */
+    copiedEscaped: "Copied in its escaped form (\\xHH): this name is not plain text",
   },
   /** The column of open connections (workspaces) on the far left. */
   connectionsColumn: {
@@ -683,6 +784,11 @@ export const strings = {
       indexHint: "Show the indexes",
     },
     countAtLeast: (n: number) => `${n.toLocaleString("en-US")}+`,
+    /** The button next to the counter while a count runs long (it holds the connection). */
+    countStop: "Stop counting",
+    countStopHint: "Stop counting the rows",
+    /** The counter after a stopped count: the range, of at least the rows seen so far. */
+    countCancelled: (range: string) => `${range}, count cancelled`,
   },
   filters: {
     /** The bottom bar's button (the count of applied filters). */
@@ -781,6 +887,13 @@ export const strings = {
     rawEmpty: "enter an SQL condition",
     rawOrNeedsSql:
       "Under OR, write this row as plain SQL with the database's own quoting (or one condition per row)",
+    /** A Raw SQL row with ILIKE on MySQL / SQLite, which have no ILIKE. */
+    ilikePostgresOnly: (dialect: "mySql" | "sqlite" | "sqlServer") =>
+      dialect === "mySql"
+        ? "ILIKE is PostgreSQL only: write LIKE, which ignores case on MySQL (except under a _bin collation)"
+        : dialect === "sqlite"
+          ? "ILIKE is PostgreSQL only: write LIKE, which ignores case on SQLite (ASCII letters)"
+          : "ILIKE is PostgreSQL only: write LIKE, which ignores case on SQL Server under a case-insensitive (CI) collation",
     /** How a Raw SQL row is read, shown next to it. */
     rawRead: {
       bound: "filter",
@@ -788,6 +901,8 @@ export const strings = {
       sql: "SQL",
       sqlHint: "Sent to the database as written",
       error: "needs SQL",
+      /** ILIKE on MySQL / SQLite / SQL Server (`ilikePostgresOnly`). */
+      useLike: "use LIKE",
       /** Added to each reading's long text. */
       applyNote: "This is how Apply All reads it; the row's own Apply always joins with AND.",
     },
@@ -1086,11 +1201,12 @@ export const strings = {
     "grid.discard": "Discard pending changes (table tabs)",
     "grid.preview": "Preview the SQL of pending changes (table tabs)",
     "tab.reload": "Reload the data of the table tab",
-    "workspace.reconnect": "Reconnect a disconnected connection",
+    "workspace.reconnect": "Reconnect the connection",
     "editor.complete": "Show completions (SQL editor)",
     "pane.split": "Split pane",
     "pane.focusNext": "Next pane",
     "pane.focusPrevious": "Previous pane",
+    "processes.open": "Show the process list",
   },
   session: {
     disconnected: "Disconnected",
@@ -1153,12 +1269,15 @@ export const strings = {
       discardChanges: "Discard changes",
       previewChanges: "Preview SQL",
       reloadTab: "Reload tab",
+      processList: "Process List",
       // Split view (#267).
       splitRight: "Split Pane Right",
       splitDown: "Split Pane Down",
       closeSplit: "Close Split Pane",
       focusOtherPane: "Focus Other Pane",
       moveTabToOtherPane: "Move Tab to Other Pane",
+      // Metrics boards (no shortcut, spec M16).
+      metricsBoard: "Metrics Board",
     },
   },
   // Plan 4 Task 8: query history panel (right side of the SQL tab).
@@ -1310,7 +1429,18 @@ export const strings = {
   /** ER diagrams (plan 2026-12-08-tablemax-er-diagrams-01): each task fills its own block. */
   diagram: {
     // Task 7
-    scene: {},
+    scene: {
+      /** The last row of a table box that does not show every column. */
+      moreColumns: (n: number) => `+ ${n.toLocaleString("en-US")} more ${n === 1 ? "column" : "columns"}`,
+      /** Under the name of a referenced table that the schema does not have. */
+      notFound: "not found",
+      /** The end of a name cut to fit its box. */
+      ellipsis: "…",
+      /** The canvas's accessible name and fallback text until the keyboard zone (Task 12) names the diagram. */
+      canvasLabel: (tables: number, relationships: number) =>
+        `Diagram: ${tables.toLocaleString("en-US")} ${tables === 1 ? "table" : "tables"}, ` +
+        `${relationships.toLocaleString("en-US")} ${relationships === 1 ? "relationship" : "relationships"}`,
+    },
     // Task 8
     tab: {},
     // Task 9
@@ -1382,6 +1512,63 @@ export const strings = {
     noAnswer: (seconds: number) => `The database did not answer within ${seconds} s`,
     /** A preview given up because its board tab was left or closed (error kind `cancelled`). */
     cancelled: "query cancelled",
+  },
+  /** The Metrics Board tab and its list of boards (features/boards/BoardTab, BoardList). */
+  boards: {
+    /** The tab's title until a board is shown. */
+    tabTitle: "Metrics Board",
+    listLabel: "Boards",
+    /** The listbox inside that section. */
+    listboxLabel: "Board list",
+    newBoard: "New Board",
+    rename: "Rename",
+    duplicate: "Duplicate",
+    delete: "Delete",
+    /** Rename, Duplicate and Delete without a board selected. */
+    selectFirst: "Select a board first",
+    /** The name of a new board: "Board 1", "Board 2"… */
+    defaultName: (n: number) => `Board ${n}`,
+    /** The name of a duplicate: "Sales copy", then "Sales copy 2"… */
+    copyName: (name: string, n: number) => (n <= 1 ? `${name} copy` : `${name} copy ${n}`),
+    /** A stored board whose name is empty. */
+    unnamed: "Untitled board",
+    widgetCount: (n: number) => (n === 1 ? "1 widget" : `${n.toLocaleString("en-US")} widgets`),
+    /** A row of the list as it is read: its name, then its count ("Board 52, 0 widgets", never "Board 520 widgets"). */
+    rowLabel: (name: string, count: string) => `${name}, ${count}`,
+    renameLabel: "Board name",
+    nameEmpty: "Name the board.",
+    nameTaken: (name: string) => `A board named "${name}" already exists.`,
+    deleteTitle: "Delete board",
+    deleteBody: (name: string, widgets: number) =>
+      widgets === 0
+        ? `Delete "${name}"? This cannot be undone.`
+        : `Delete "${name}" and its ${widgets === 1 ? "widget" : `${widgets.toLocaleString("en-US")} widgets`}? This cannot be undone.`,
+    deleteConfirm: "Delete",
+    cancel: "Cancel",
+    loading: "Loading…",
+    retry: "Try again",
+    listFailed: (message: string) => `Could not load the boards: ${message}`,
+    listCut: (shown: number) => `Showing the first ${shown.toLocaleString("en-US")} boards.`,
+    empty: "No boards yet",
+    emptyHint: "Create one with New Board.",
+    /** Announced after each change of the list. */
+    created: (name: string) => `${name} created`,
+    renamed: (name: string) => `Renamed to ${name}`,
+    duplicated: (name: string) => `${name} created`,
+    deleted: (name: string) => `${name} deleted`,
+    actionFailed: (message: string) => `Boards: ${message}`,
+    changedElsewhere: "This board was changed in another tab; it was reloaded.",
+    /** The board a restored tab showed is not in the list any more; another one is shown. */
+    missing: "The board this tab showed no longer exists.",
+    foreign: "This board belongs to another connection.",
+    unreadable: "This board could not be read.",
+    loadFailed: (message: string) => `Could not load the board: ${message}`,
+    saveFailed: (message: string) => `Could not save the board: ${message}`,
+    noWidgets: "This board has no widgets yet.",
+    choose: "Select a board in the list.",
+    /** A board tab on a connection without metrics boards (restored from another version or connection kind). */
+    unavailable: "Metrics boards are not available on this connection.",
+    closeTab: "Close tab",
   },
   /** The Process List dialog (server sessions; plan process-list-01). */
   processes: {
