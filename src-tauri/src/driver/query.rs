@@ -7,14 +7,23 @@
 //! truncate the value before comparing), so the server parses it like a literal. MySQL and
 //! SQLite bind the text as is (`?`) and convert it with their own comparison rules; SQL
 //! Server too (`@P1`, `@P2`… in textual order), the text bound as `nvarchar` and bytes as
-//! `varbinary`.
+//! `varbinary`. ClickHouse has typed server parameters (`{p1:UInt64}`, sent by the HTTP
+//! transport as `param_p1`): a value compared with a column is bound in the column's type
+//! without `Nullable` / `LowCardinality` (`ColumnInfo::base_type`), so the server parses it
+//! like a literal of that type and the key index still applies; text, patterns and bytes are
+//! `{pN:String}`, and so is a value whose type text is not safe to write into the statement
+//! ([`clickhouse_param_type`]). `N` is the 1-based rank of the value in `Statement::params`.
 //!
 //! Filters are joined by AND (default) or OR ([`FilterCombine`]); with OR each filter is
 //! written between its own parentheses, so no condition can bind to its neighbour.
 //!
 //! LIKE patterns escape with `!` (`ESCAPE '!'`): a backslash literal would depend on
 //! MySQL's NO_BACKSLASH_ESCAPES and PostgreSQL's standard_conforming_strings. SQL Server
-//! also escapes `[`, which opens a character class in its patterns.
+//! also escapes `[`, which opens a character class in its patterns. ClickHouse escapes `\`,
+//! `%` and `_` with a backslash and writes no ESCAPE clause: the backslash is the escape
+//! character of `LIKE` in every version, while the `ESCAPE` clause only exists in recent ones
+//! (ClickHouse reference, "like" in string-search functions). The pattern is a bound
+//! parameter, so no string-literal escaping applies on top.
 
 use serde::{Deserialize, Serialize};
 
@@ -31,8 +40,8 @@ pub enum SqlParam {
     Bytes(Vec<u8>),
 }
 
-/// SQL with its bound parameters (`$n` on PostgreSQL, `@Pn` on SQL Server, `?` elsewhere,
-/// in order).
+/// SQL with its bound parameters (`$n` on PostgreSQL, `@Pn` on SQL Server, `{pn:Type}` on
+/// ClickHouse, `?` elsewhere, in order).
 #[derive(Clone, PartialEq)]
 pub struct Statement {
     pub sql: String,
@@ -94,8 +103,10 @@ pub enum FilterCombine {
 }
 
 /// `SELECT * FROM t [WHERE …] [ORDER BY …] LIMIT n OFFSET m`. The order is the explicit
-/// sort, then the default order (row key, else SQLite's rowid) as a tiebreaker so OFFSET
-/// paging stays stable; without a key or rowid, the sort alone (or no ORDER BY). SQL
+/// sort, then the default order (row key, else the ClickHouse sorting key prefix
+/// `TableInfo::order_key`, else SQLite's rowid) as a tiebreaker so OFFSET paging stays
+/// stable; without a key or rowid, the sort alone (or no ORDER BY). ClickHouse reads the
+/// table as is: never `FINAL`, never a `SAMPLE`. SQL
 /// Server: `ORDER BY … OFFSET m ROWS FETCH NEXT n ROWS ONLY`, which needs an ORDER BY
 /// (`ORDER BY (SELECT NULL)` without a sort or a key: such a page has no stable order, so
 /// paging may repeat or skip rows). A zero limit (`limit` arrives over IPC unchecked) is
@@ -136,7 +147,7 @@ pub fn build_page(d: Dialect, info: &TableInfo, req: &PageRequest) -> AppResult<
             " OFFSET {} ROWS FETCH NEXT {} ROWS ONLY",
             req.offset, req.limit
         ),
-        Dialect::Postgres | Dialect::MySql | Dialect::Sqlite => {
+        Dialect::Postgres | Dialect::MySql | Dialect::Sqlite | Dialect::ClickHouse => {
             format!(" LIMIT {} OFFSET {}", req.limit, req.offset)
         }
     });
@@ -195,7 +206,9 @@ pub fn where_preview(
 /// (under `NO_BACKSLASH_ESCAPES` a backslash is a plain character and the copied text would
 /// hold two); on PostgreSQL an `E''` literal when the text has a backslash (so the reading
 /// does not depend on standard_conforming_strings); on SQL Server `N'…'` (a backslash is a
-/// plain character). Bytes as `X'…'` (PostgreSQL: the `\x…` bytea text, SQL Server: `0x…`).
+/// plain character); on ClickHouse `'…'` with `\` and `'` escaped by a backslash. Bytes as
+/// `X'…'` (PostgreSQL: the `\x…` bytea text, SQL Server: `0x…`, ClickHouse: `unhex('…')`,
+/// which every version reads).
 pub(super) fn display_literal(d: Dialect, p: &SqlParam) -> String {
     match p {
         SqlParam::Text(s) => quote_literal(d, s, true),
@@ -205,14 +218,74 @@ pub(super) fn display_literal(d: Dialect, p: &SqlParam) -> String {
                 Dialect::Postgres => format!("E'\\\\x{hex}'"),
                 Dialect::MySql | Dialect::Sqlite => format!("X'{hex}'"),
                 Dialect::SqlServer => format!("0x{hex}"),
+                Dialect::ClickHouse => format!("unhex('{hex}')"),
             }
         }
     }
 }
 
+/// How the preview shows a value `v` bound as `{pN:<ch_type>}` on ClickHouse: the bare
+/// number when the type is numeric (`Int*`, `UInt*`, `Float*`, `BFloat16`, `Decimal*`) and
+/// `v` is a number of that kind (an integer for the integer types), else its text literal.
+/// Display only: the page itself binds the value in the type.
+pub(super) fn clickhouse_display_typed(v: &str, ch_type: &str) -> String {
+    let t = ch_type.trim();
+    let integer = ["Int", "UInt"].iter().any(|p| {
+        t.strip_prefix(p)
+            .is_some_and(|bits| matches!(bits, "8" | "16" | "32" | "64" | "128" | "256"))
+    });
+    let fractional = matches!(t, "Float32" | "Float64" | "BFloat16") || t.starts_with("Decimal");
+    if (integer && is_plain_integer(v)) || (fractional && is_plain_number(v)) {
+        v.to_string()
+    } else {
+        quote_literal(Dialect::ClickHouse, v, true)
+    }
+}
+
+/// `base` when it is safe to write as the type of a ClickHouse parameter placeholder
+/// (`{pN:<base>}`), else `None` (the value is then bound as `{pN:String}`, which the server
+/// converts when it compares). The plan's rule — parentheses balanced, every quoted part
+/// closed, no `{`, `}` or `;` outside one — made stricter so nothing in it can end the
+/// placeholder or comment out what follows: outside quoted parts (`'…'`, `` `…` ``, `"…"`,
+/// a backslash escaping the next character inside them) only ASCII letters, digits and
+/// `_ ,().=+-` are allowed, and never `--`. Every type ClickHouse prints in
+/// `system.columns` passes (`DateTime64(3, 'UTC')`, `Enum8('a' = -1)`,
+/// `Tuple(a String, `b c` UInt8)`, `AggregateFunction(quantiles(0.5, 0.9), UInt64)`).
+pub(super) fn clickhouse_param_type(base: &str) -> Option<&str> {
+    let mut depth = 0usize;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut prev = '\0';
+    for c in base.chars() {
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == q {
+                quote = None;
+            }
+            prev = c;
+            continue;
+        }
+        match c {
+            '\'' | '`' | '"' => quote = Some(c),
+            '(' => depth += 1,
+            ')' => depth = depth.checked_sub(1)?,
+            '-' if prev == '-' => return None,
+            c if c.is_ascii_alphanumeric() || " _,.=+-".contains(c) => {}
+            _ => return None,
+        }
+        prev = c;
+    }
+    (quote.is_none() && depth == 0 && !base.trim().is_empty()).then_some(base)
+}
+
 /// `SELECT COUNT(*) FROM (SELECT 1 FROM t WHERE … LIMIT cap) AS t`: counts at most `cap`
 /// rows (see [`read_count`]), the filters joined like the page's. SQL Server:
-/// `SELECT COUNT_BIG(*) FROM (SELECT TOP (cap) 1 AS x FROM t WHERE …) AS t`.
+/// `SELECT COUNT_BIG(*) FROM (SELECT TOP (cap) 1 AS x FROM t WHERE …) AS t`. ClickHouse:
+/// `SELECT count() FROM (SELECT 1 FROM t WHERE … LIMIT cap) AS t` (a `UInt64`; never
+/// `FINAL`: rows not merged yet are counted as stored).
 pub fn build_filtered_count(
     d: Dialect,
     info: &TableInfo,
@@ -229,11 +302,14 @@ pub fn build_filtered_count(
         Dialect::Postgres | Dialect::MySql | Dialect::Sqlite => {
             format!("SELECT COUNT(*) FROM (SELECT 1 FROM {table}")
         }
+        Dialect::ClickHouse => format!("SELECT count() FROM (SELECT 1 FROM {table}"),
     };
     b.push_where(info, filters, combine)?;
     b.sql.push_str(&match d {
         Dialect::SqlServer => ") AS t".to_string(),
-        Dialect::Postgres | Dialect::MySql | Dialect::Sqlite => format!(" LIMIT {cap}) AS t"),
+        Dialect::Postgres | Dialect::MySql | Dialect::Sqlite | Dialect::ClickHouse => {
+            format!(" LIMIT {cap}) AS t")
+        }
     });
     Ok(b.finish())
 }
@@ -264,10 +340,25 @@ fn known_column(info: &TableInfo, name: &str) -> AppResult<()> {
     }
 }
 
-/// The default order as (column name, SQL) pairs: the row key, else SQLite's rowid.
+/// The default order as (column name, SQL) pairs: the row key, else the columns that
+/// order a page without one (`TableInfo::order_key`: the simple-column prefix of a
+/// ClickHouse sorting key, cheap to read in that order), else SQLite's rowid.
 fn default_order(d: Dialect, info: &TableInfo) -> Vec<(String, String)> {
     if let Some(key) = info.row_key.as_ref().filter(|k| !k.is_empty()) {
         return key.iter().map(|c| (c.clone(), quote_ident(d, c))).collect();
+    }
+    if !info.order_key.is_empty() {
+        let mut seen: Vec<&String> = Vec::with_capacity(info.order_key.len());
+        return info
+            .order_key
+            .iter()
+            .filter(|c| {
+                let new = !seen.contains(c);
+                seen.push(c);
+                new
+            })
+            .map(|c| (c.clone(), quote_ident(d, c)))
+            .collect();
     }
     if d == Dialect::Sqlite && info.has_rowid {
         // A real column may shadow one of the rowid's names.
@@ -286,8 +377,10 @@ fn default_order(d: Dialect, info: &TableInfo) -> Vec<(String, String)> {
 }
 
 /// Binary column types by name (MySQL/MariaDB, SQLite, plain PostgreSQL `bytea`, SQL
-/// Server binary, `rowversion` and CLR types): what the drivers use to set
-/// `ColumnInfo::binary` (PostgreSQL also resolves domains).
+/// Server binary, `rowversion` and CLR types, ClickHouse aggregate states
+/// `AggregateFunction(…)`): what the drivers use to set `ColumnInfo::binary` (PostgreSQL
+/// also resolves domains). A ClickHouse `String` holding bytes is not a binary type: its
+/// cells say so one by one.
 pub(super) fn is_binary(d: Dialect, type_name: &str) -> bool {
     let t = type_name.trim().to_ascii_lowercase();
     match d {
@@ -326,12 +419,21 @@ pub(super) fn is_binary(d: Dialect, type_name: &str) -> bool {
                 | "geometry"
                 | "hierarchyid"
         ),
+        // `SimpleAggregateFunction(f, T)` holds plain `T` values.
+        Dialect::ClickHouse => t.starts_with("aggregatefunction("),
     }
 }
 
 /// A lowercased type name without its modifier (`varbinary(max)` → `varbinary`).
 fn base_name(lower: &str) -> &str {
     lower.split(['(', ' ']).next().unwrap_or("")
+}
+
+/// A ClickHouse text type without `Nullable` / `LowCardinality` (`ColumnInfo::base_type`):
+/// `String` or `FixedString(N)`, the types its `LIKE` takes as they are.
+fn clickhouse_text(base_type: &str) -> bool {
+    let t = base_type.trim();
+    t == "String" || t.starts_with("FixedString(")
 }
 
 /// SQL Server date and time types, read as text in the form the grid shows
@@ -373,19 +475,27 @@ impl Builder {
         }
     }
 
-    /// Binds `p` and returns its placeholder (`$n` / `@Pn` / `?`), or its literal in display
-    /// mode.
+    /// Binds `p` and returns its placeholder (`$n` / `@Pn` / `{pn:String}` / `?`), or its
+    /// literal in display mode.
     fn push(&mut self, p: SqlParam) -> String {
+        self.push_as(p, "String")
+    }
+
+    /// [`Self::push`], the ClickHouse placeholder typed `ch_type` (already checked by
+    /// [`clickhouse_param_type`]); the other dialects ignore it.
+    fn push_as(&mut self, p: SqlParam, ch_type: &str) -> String {
         if self.display {
             let lit = display_literal(self.d, &p);
             self.params.push(p);
             return lit;
         }
         self.params.push(p);
+        let n = self.params.len();
         match self.d {
-            Dialect::Postgres => format!("${}", self.params.len()),
-            Dialect::SqlServer => format!("@P{}", self.params.len()),
+            Dialect::Postgres => format!("${n}"),
+            Dialect::SqlServer => format!("@P{n}"),
             Dialect::MySql | Dialect::Sqlite => "?".into(),
+            Dialect::ClickHouse => format!("{{p{n}:{ch_type}}}"),
         }
     }
 
@@ -399,16 +509,27 @@ impl Builder {
     }
 
     /// A value compared with (or written to) a column whose type without modifier is
-    /// `base_type`.
+    /// `base_type`. ClickHouse: a server parameter of that type (`{pN:UInt64}`), or
+    /// `{pN:String}` when the type text is not safe in a placeholder.
     pub(super) fn typed(&mut self, v: &str, base_type: &str) -> String {
-        if self.display && self.d == Dialect::Postgres {
-            let lit = self.bind(v);
-            return pg_display_typed(v, base_type, lit);
-        }
-        let p = self.bind(v);
         match self.d {
-            Dialect::Postgres => format!("CAST({p}::text AS {base_type})"),
-            Dialect::MySql | Dialect::Sqlite | Dialect::SqlServer => p,
+            Dialect::Postgres if self.display => {
+                let lit = self.bind(v);
+                pg_display_typed(v, base_type, lit)
+            }
+            Dialect::Postgres => {
+                let p = self.bind(v);
+                format!("CAST({p}::text AS {base_type})")
+            }
+            Dialect::ClickHouse => {
+                let ty = clickhouse_param_type(base_type).unwrap_or("String");
+                if self.display {
+                    self.params.push(SqlParam::Text(v.to_string()));
+                    return clickhouse_display_typed(v, ty);
+                }
+                self.push_as(SqlParam::Text(v.to_string()), ty)
+            }
+            Dialect::MySql | Dialect::Sqlite | Dialect::SqlServer => self.bind(v),
         }
     }
 
@@ -432,7 +553,9 @@ impl Builder {
         match self.d {
             Dialect::Sqlite => sqlite_without_affinity(&column.type_name),
             Dialect::MySql => mysql_single_float(&column.base_type),
-            Dialect::Postgres | Dialect::SqlServer => false,
+            // ClickHouse prints a float as the shortest text that reads back to it, and the
+            // parameter is parsed in the column's own float type: equality holds.
+            Dialect::Postgres | Dialect::SqlServer | Dialect::ClickHouse => false,
         }
     }
 
@@ -484,17 +607,27 @@ impl Builder {
         let p = self.bind(v);
         match self.d {
             Dialect::Postgres => format!("{p}::text"),
-            Dialect::MySql | Dialect::Sqlite | Dialect::SqlServer => p,
+            Dialect::MySql | Dialect::Sqlite | Dialect::SqlServer | Dialect::ClickHouse => p,
         }
     }
 
     /// `%value%` with the value's own `!`, `%` and `_` escaped (`ESCAPE '!'`), and `[` on
-    /// SQL Server (a character class there).
+    /// SQL Server (a character class there). ClickHouse: `\`, `%` and `_` escaped by a
+    /// backslash, its `LIKE`'s own escape character (no ESCAPE clause).
     fn contains_pattern(&mut self, v: &str) -> String {
-        let mut escaped = v.replace('!', "!!").replace('%', "!%").replace('_', "!_");
-        if self.d == Dialect::SqlServer {
-            escaped = escaped.replace('[', "![");
-        }
+        let escaped = match self.d {
+            Dialect::ClickHouse => v
+                .replace('\\', "\\\\")
+                .replace('%', "\\%")
+                .replace('_', "\\_"),
+            Dialect::SqlServer => {
+                let e = v.replace('!', "!!").replace('%', "!%").replace('_', "!_");
+                e.replace('[', "![")
+            }
+            Dialect::Postgres | Dialect::MySql | Dialect::Sqlite => {
+                v.replace('!', "!!").replace('%', "!%").replace('_', "!_")
+            }
+        };
         if self.display {
             // Read as the one pattern the concatenation gives.
             return self.push(SqlParam::Text(format!("%{escaped}%")));
@@ -504,16 +637,24 @@ impl Builder {
             Dialect::MySql => format!("CONCAT('%', {p}, '%')"),
             Dialect::Postgres | Dialect::Sqlite => format!("'%' || {p} || '%'"),
             Dialect::SqlServer => format!("N'%' + {p} + N'%'"),
+            Dialect::ClickHouse => format!("concat('%', {p}, '%')"),
         }
     }
 
     fn escape_clause(&self) -> &'static str {
-        " ESCAPE '!'"
+        match self.d {
+            Dialect::Postgres | Dialect::MySql | Dialect::Sqlite | Dialect::SqlServer => {
+                " ESCAPE '!'"
+            }
+            Dialect::ClickHouse => "",
+        }
     }
 
     /// A column of type `base_type` as text (any-column search, and LIKE on PostgreSQL
     /// where non-text types have no LIKE operator). Only SQL Server looks at the type:
-    /// dates and times in the grid's form (`CONVERT(nvarchar(max), c, 121)`).
+    /// dates and times in the grid's form (`CONVERT(nvarchar(max), c, 121)`). ClickHouse:
+    /// `toString(c)`, the text the grid shows (dates in the column's time zone, arrays and
+    /// tuples as ClickHouse literals).
     fn as_text(&self, quoted: &str, base_type: &str) -> String {
         let ty = match self.d {
             Dialect::SqlServer if sql_server_temporal(base_type) => {
@@ -523,6 +664,7 @@ impl Builder {
             Dialect::Postgres => "text",
             Dialect::MySql => "CHAR",
             Dialect::Sqlite => "TEXT",
+            Dialect::ClickHouse => return format!("toString({quoted})"),
         };
         format!("CAST({quoted} AS {ty})")
     }
@@ -611,7 +753,9 @@ impl Builder {
                 let pat = self.text(&v[0]);
                 match (f.op, self.d) {
                     (NotLike, _) => format!("{lhs} NOT LIKE {pat}"),
-                    (Ilike, Dialect::Postgres) => format!("{lhs} ILIKE {pat}"),
+                    (Ilike, Dialect::Postgres | Dialect::ClickHouse) => {
+                        format!("{lhs} ILIKE {pat}")
+                    }
                     // LIKE under a `_bin` (or binary) collation compares case-sensitively:
                     // both sides lowered. SQLite's LIKE already folds ASCII case.
                     (Ilike, Dialect::MySql) => format!("LOWER({lhs}) LIKE LOWER({pat})"),
@@ -636,11 +780,16 @@ impl Builder {
 
     /// LIKE's left-hand side: PostgreSQL has no LIKE on non-text types; SQL Server would
     /// match dates against its default `mon dd yyyy` text, not the one the grid shows.
+    /// ClickHouse's LIKE takes `String` and `FixedString` only: any other column through
+    /// `toString` (a text column stays bare, so a prefix pattern can still use the key).
     fn pattern_lhs(&self, quoted: &str, base_type: &str) -> String {
         match self.d {
             Dialect::Postgres => self.as_text(quoted, base_type),
             Dialect::SqlServer if sql_server_temporal(base_type) => self.as_text(quoted, base_type),
-            Dialect::MySql | Dialect::Sqlite | Dialect::SqlServer => quoted.to_string(),
+            Dialect::ClickHouse if !clickhouse_text(base_type) => self.as_text(quoted, base_type),
+            Dialect::MySql | Dialect::Sqlite | Dialect::SqlServer | Dialect::ClickHouse => {
+                quoted.to_string()
+            }
         }
     }
 
@@ -872,6 +1021,7 @@ mod tests {
             foreign_keys: vec![],
             row_key: Some(vec!["id".into()]),
             has_rowid: false,
+            order_key: Vec::new(),
         }
     }
 
@@ -2341,6 +2491,509 @@ mod tests {
             "bytea",
         ] {
             assert!(!is_binary(Dialect::SqlServer, t), "{t}");
+        }
+    }
+
+    /// A ClickHouse column: `base_type` without `Nullable` / `LowCardinality` (what
+    /// `clickhouse::types::base_type` gives), `binary` for an aggregate state.
+    fn ch_column(name: &str, type_name: &str, base_type: &str) -> ColumnInfo {
+        ColumnInfo {
+            name: name.into(),
+            type_name: type_name.into(),
+            base_type: base_type.into(),
+            nullable: type_name.contains("Nullable("),
+            default: None,
+            auto_increment: false,
+            generated: false,
+            binary: is_binary(Dialect::ClickHouse, type_name),
+            comment: None,
+        }
+    }
+
+    /// `analytics.events`, `ORDER BY (event_date, user_id, toStartOfHour(ts))`: no row
+    /// key, `order_key` = the simple-column prefix of the sorting key.
+    fn ch_info() -> TableInfo {
+        let same = |name: &str, ty: &str| ch_column(name, ty, ty);
+        TableInfo {
+            object: ObjectRef {
+                schema: Some("analytics".into()),
+                name: "events".into(),
+            },
+            primary_key: vec![],
+            row_key: None,
+            order_key: vec!["event_date".into(), "user_id".into()],
+            ..info_with(
+                "analytics",
+                vec![
+                    same("id", "UInt64"),
+                    same("event_date", "Date"),
+                    same("user_id", "UInt32"),
+                    same("ts", "DateTime64(3, 'UTC')"),
+                    ch_column("name", "LowCardinality(Nullable(String))", "String"),
+                    same("code", "FixedString(4)"),
+                    same("kind", r"Enum8('a' = 1, 'b\'' = 2)"),
+                    same("price", "Decimal(18, 4)"),
+                    same("tags", "Array(String)"),
+                    same("visitors", "AggregateFunction(uniq, UInt64)"),
+                ],
+            )
+        }
+    }
+
+    fn ch_req(filters: Vec<Filter>) -> PageRequest {
+        PageRequest {
+            object: ch_info().object,
+            limit: 100,
+            offset: 200,
+            ..req_with(filters)
+        }
+    }
+
+    fn ch_page(filters: Vec<Filter>) -> Statement {
+        let s = build_page(Dialect::ClickHouse, &ch_info(), &ch_req(filters)).unwrap();
+        assert!(!s.sql.contains("FINAL"), "{}", s.sql);
+        s
+    }
+
+    /// The WHERE clause of a ClickHouse page (after `WHERE `), and its parameters.
+    fn ch_where(filters: Vec<Filter>) -> (String, Vec<SqlParam>) {
+        let s = ch_page(filters);
+        let start = s.sql.find(" WHERE ").expect("a WHERE clause") + " WHERE ".len();
+        let end = s.sql.find(" ORDER BY ").unwrap_or(s.sql.len());
+        (s.sql[start..end].to_string(), s.params)
+    }
+
+    fn texts(values: &[&str]) -> Vec<SqlParam> {
+        values
+            .iter()
+            .map(|v| SqlParam::Text(v.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn clickhouse_page_uses_limit_offset_and_quotes_names() {
+        let s = ch_page(vec![]);
+        assert_eq!(
+            s.sql,
+            "SELECT * FROM `analytics`.`events` ORDER BY `event_date`, `user_id` \
+             LIMIT 100 OFFSET 200"
+        );
+        assert!(s.params.is_empty());
+        // Odd names round-trip through backslash escapes.
+        let mut info = ch_info();
+        info.object = ObjectRef {
+            schema: Some("we`ird".into()),
+            name: "t\\x'\"🦀".into(),
+        };
+        info.order_key = vec![];
+        let s = build_page(Dialect::ClickHouse, &info, &ch_req(vec![])).unwrap();
+        assert_eq!(
+            s.sql,
+            "SELECT * FROM `we\\`ird`.`t\\\\x'\"🦀` LIMIT 100 OFFSET 200"
+        );
+        // A zero limit is plain `LIMIT 0`: the columns come back without rows.
+        let mut req = ch_req(vec![]);
+        req.limit = 0;
+        let s = build_page(Dialect::ClickHouse, &info, &req).unwrap();
+        assert!(s.sql.ends_with(" LIMIT 0 OFFSET 200"), "{}", s.sql);
+    }
+
+    #[test]
+    fn clickhouse_default_order_uses_order_key() {
+        // The user's sort first, then the sorting key prefix without the sorted column.
+        let mut req = ch_req(vec![]);
+        req.sort = Some(("user_id".into(), SortDir::Desc));
+        let s = build_page(Dialect::ClickHouse, &ch_info(), &req).unwrap();
+        assert!(
+            s.sql
+                .contains(" ORDER BY `user_id` DESC, `event_date` LIMIT"),
+            "{}",
+            s.sql
+        );
+        req.sort = Some(("ts".into(), SortDir::Asc));
+        let s = build_page(Dialect::ClickHouse, &ch_info(), &req).unwrap();
+        assert!(
+            s.sql
+                .contains(" ORDER BY `ts` ASC, `event_date`, `user_id` LIMIT"),
+            "{}",
+            s.sql
+        );
+        // A column named twice in the key is ordered by once.
+        let mut info = ch_info();
+        info.order_key = vec!["event_date".into(), "event_date".into(), "id".into()];
+        let s = build_page(Dialect::ClickHouse, &info, &ch_req(vec![])).unwrap();
+        assert!(
+            s.sql.contains(" ORDER BY `event_date`, `id` LIMIT"),
+            "{}",
+            s.sql
+        );
+        // No sorting key: no ORDER BY (never every column).
+        info.order_key = vec![];
+        let s = build_page(Dialect::ClickHouse, &info, &ch_req(vec![])).unwrap();
+        assert!(!s.sql.contains("ORDER BY"), "{}", s.sql);
+        // A row key still comes first where there is one (every other engine).
+        let mut keyed = pg_info();
+        keyed.order_key = vec!["note".into()];
+        let s = build_page(Dialect::Postgres, &keyed, &req_with(vec![])).unwrap();
+        assert!(s.sql.contains(r#"ORDER BY "id" LIMIT"#), "{}", s.sql);
+    }
+
+    #[test]
+    fn clickhouse_typed_placeholders() {
+        let big = "18446744073709551615";
+        let (w, p) = ch_where(vec![f("id", FilterOp::Eq, &[big])]);
+        assert_eq!(w, "`id` = {p1:UInt64}");
+        assert_eq!(p, texts(&[big]));
+        let (w, p) = ch_where(vec![f("user_id", FilterOp::In, &["1", "2"])]);
+        assert_eq!(w, "`user_id` IN ({p1:UInt32}, {p2:UInt32})");
+        assert_eq!(p, texts(&["1", "2"]));
+        let (w, _) = ch_where(vec![f("user_id", FilterOp::NotIn, &["1"])]);
+        assert_eq!(w, "`user_id` NOT IN ({p1:UInt32})");
+        let (lo, hi) = ("2026-12-08 10:30:00.123", "2026-12-09 00:00:00.000");
+        let (w, p) = ch_where(vec![f("ts", FilterOp::Between, &[lo, hi])]);
+        assert_eq!(
+            w,
+            "`ts` BETWEEN {p1:DateTime64(3, 'UTC')} AND {p2:DateTime64(3, 'UTC')}"
+        );
+        assert_eq!(p, texts(&[lo, hi]));
+        let (w, _) = ch_where(vec![f("ts", FilterOp::NotBetween, &[lo, hi])]);
+        assert!(w.starts_with("`ts` NOT BETWEEN {p1:"), "{w}");
+        // Numbering follows the parameters across filters, AND or OR.
+        let (w, p) = ch_where(vec![
+            f("price", FilterOp::Gte, &["1.5"]),
+            f("name", FilterOp::Neq, &["x"]),
+            f("kind", FilterOp::Eq, &["b'"]),
+            f("code", FilterOp::Lt, &["ab"]),
+        ]);
+        assert_eq!(
+            w,
+            "`price` >= {p1:Decimal(18, 4)} AND `name` <> {p2:String} \
+             AND `kind` = {p3:Enum8('a' = 1, 'b\\'' = 2)} AND `code` < {p4:FixedString(4)}"
+        );
+        assert_eq!(p, texts(&["1.5", "x", "b'", "ab"]));
+        let mut req = ch_req(vec![
+            f("id", FilterOp::Eq, &["1"]),
+            f("id", FilterOp::Eq, &["2"]),
+        ]);
+        req.combine = FilterCombine::Or;
+        let s = build_page(Dialect::ClickHouse, &ch_info(), &req).unwrap();
+        assert!(
+            s.sql
+                .contains(" WHERE (`id` = {p1:UInt64}) OR (`id` = {p2:UInt64}) ORDER BY"),
+            "{}",
+            s.sql
+        );
+        // NULL tests bind nothing.
+        let (w, p) = ch_where(vec![
+            f("name", FilterOp::IsNull, &[]),
+            f("price", FilterOp::IsNotNull, &[]),
+        ]);
+        assert_eq!(w, "`name` IS NULL AND `price` IS NOT NULL");
+        assert!(p.is_empty());
+        // A raw SQL filter is written as typed, between its own lines.
+        let (w, p) = ch_where(vec![f("id", FilterOp::Raw, &["id % 2 = 0 -- even"])]);
+        assert_eq!(w, "(\nid % 2 = 0 -- even\n)");
+        assert!(p.is_empty());
+    }
+
+    #[test]
+    fn clickhouse_param_type_rule() {
+        for safe in [
+            "UInt64",
+            "String",
+            "Decimal(18, 4)",
+            "DateTime64(3, 'UTC')",
+            "DateTime('Europe/Paris')",
+            "Enum8('a' = 1, 'b' = -2)",
+            r"Enum8('it\'s' = 1, 'x''y' = 2, '}{;--' = 3)",
+            "Map(String, Array(Nullable(UInt8)))",
+            "Tuple(a String, `b } c` UInt8, \"d;e\" Int8)",
+            "AggregateFunction(quantiles(0.5, 0.9), UInt64)",
+            "JSON(max_dynamic_paths=1024, a.b UInt32)",
+        ] {
+            assert_eq!(clickhouse_param_type(safe), Some(safe), "{safe}");
+        }
+        for unsafe_type in [
+            "",
+            "   ",
+            "Weird}",
+            "{x}",
+            "UInt8; DROP TABLE t",
+            "UInt8 -- comment",
+            "UInt8 # comment",
+            "UInt8 /* comment */",
+            "Enum8('a' = 1",
+            "Tuple(a String))(",
+            "Tuple(a String",
+            "`open",
+            "\"open",
+            "Enum8('a\\' = 1)",
+            "$x$ UInt8 $x$",
+            "UInt8\\",
+            "UInt8\n",
+            "UInt8:String",
+        ] {
+            assert_eq!(clickhouse_param_type(unsafe_type), None, "{unsafe_type:?}");
+        }
+    }
+
+    #[test]
+    fn clickhouse_unsafe_type_binds_as_string() {
+        let mut info = ch_info();
+        info.columns
+            .push(ch_column("odd", "Weird}Type", "Weird}Type"));
+        info.columns
+            .push(ch_column("dash", "UInt8 -- x", "UInt8 -- x"));
+        let req = ch_req(vec![
+            f("odd", FilterOp::Eq, &["1"]),
+            f("dash", FilterOp::In, &["1", "2"]),
+        ]);
+        let s = build_page(Dialect::ClickHouse, &info, &req).unwrap();
+        assert!(
+            s.sql.contains(
+                " WHERE `odd` = {p1:String} AND `dash` IN ({p2:String}, {p3:String}) ORDER BY"
+            ),
+            "{}",
+            s.sql
+        );
+        assert!(
+            !s.sql.contains("Weird") && !s.sql.contains("--"),
+            "{}",
+            s.sql
+        );
+    }
+
+    #[test]
+    fn clickhouse_like_without_escape_clause() {
+        let (w, p) = ch_where(vec![f("name", FilterOp::Like, &["a%"])]);
+        assert_eq!(w, "`name` LIKE {p1:String}");
+        assert_eq!(p, texts(&["a%"]));
+        let (w, _) = ch_where(vec![f("code", FilterOp::NotLike, &["a_"])]);
+        assert_eq!(w, "`code` NOT LIKE {p1:String}");
+        // LIKE takes String and FixedString only: anything else through toString.
+        let (w, _) = ch_where(vec![f("user_id", FilterOp::Like, &["12%"])]);
+        assert_eq!(w, "toString(`user_id`) LIKE {p1:String}");
+        let (w, _) = ch_where(vec![f("ts", FilterOp::Like, &["2026-12%"])]);
+        assert_eq!(w, "toString(`ts`) LIKE {p1:String}");
+        let (w, _) = ch_where(vec![f("name", FilterOp::Contains, &["x"])]);
+        assert!(!w.contains("ESCAPE"), "{w}");
+    }
+
+    #[test]
+    fn clickhouse_ilike() {
+        let (w, p) = ch_where(vec![f("name", FilterOp::Ilike, &["%Paris%"])]);
+        assert_eq!(w, "`name` ILIKE {p1:String}");
+        assert_eq!(p, texts(&["%Paris%"]));
+        let (w, _) = ch_where(vec![f("kind", FilterOp::Ilike, &["B%"])]);
+        assert_eq!(w, "toString(`kind`) ILIKE {p1:String}");
+    }
+
+    #[test]
+    fn clickhouse_contains_escapes_backslash_percent_underscore() {
+        for (value, bound) in [
+            ("50%", r"50\%"),
+            ("a_b", r"a\_b"),
+            (r"c\d", r"c\\d"),
+            (r"\%_!", r"\\\%\_!"),
+            ("plain", "plain"),
+        ] {
+            let (w, p) = ch_where(vec![f("name", FilterOp::Contains, &[value])]);
+            assert_eq!(w, "`name` LIKE concat('%', {p1:String}, '%')", "{value}");
+            assert_eq!(p, texts(&[bound]), "{value}");
+        }
+        let (w, p) = ch_where(vec![f("price", FilterOp::NotContains, &["1_0"])]);
+        assert_eq!(
+            w,
+            "toString(`price`) NOT LIKE concat('%', {p1:String}, '%')"
+        );
+        assert_eq!(p, texts(&[r"1\_0"]));
+    }
+
+    #[test]
+    fn clickhouse_any_column_uses_tostring_and_skips_aggregate_states() {
+        let searched = [
+            "id",
+            "event_date",
+            "user_id",
+            "ts",
+            "name",
+            "code",
+            "kind",
+            "price",
+            "tags",
+        ];
+        let (w, p) = ch_where(vec![any(FilterOp::Contains, "5%")]);
+        let parts: Vec<String> = searched
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                format!(
+                    "toString(`{c}`) LIKE concat('%', {{p{}:String}}, '%')",
+                    i + 1
+                )
+            })
+            .collect();
+        assert_eq!(w, format!("({})", parts.join(" OR ")));
+        assert_eq!(p, texts(&[r"5\%"; 9]));
+        assert!(!w.contains("visitors"), "{w}");
+        let (w, p) = ch_where(vec![any(FilterOp::Eq, "x")]);
+        assert!(w.starts_with("(toString(`id`) = {p1:String} OR "), "{w}");
+        assert_eq!(p.len(), searched.len());
+        let (w, _) = ch_where(vec![any(FilterOp::NotContains, "x")]);
+        assert!(
+            w.starts_with(
+                "((`id` IS NULL OR toString(`id`) NOT LIKE concat('%', {p1:String}, '%')) AND "
+            ),
+            "{w}"
+        );
+        let (w, _) = ch_where(vec![any(FilterOp::Like, "x%")]);
+        assert!(w.starts_with("(toString(`id`) LIKE {p1:String} OR "), "{w}");
+        assert!(!w.contains("ESCAPE"), "{w}");
+    }
+
+    #[test]
+    fn clickhouse_filtered_count() {
+        let s = build_filtered_count(
+            Dialect::ClickHouse,
+            &ch_info(),
+            &[f("id", FilterOp::Gt, &["5"])],
+            FilterCombine::And,
+            1001,
+        )
+        .unwrap();
+        assert_eq!(
+            s.sql,
+            "SELECT count() FROM (SELECT 1 FROM `analytics`.`events` \
+             WHERE `id` > {p1:UInt64} LIMIT 1001) AS t"
+        );
+        assert_eq!(s.params, texts(&["5"]));
+        let s = build_filtered_count(Dialect::ClickHouse, &ch_info(), &[], FilterCombine::Or, 7)
+            .unwrap();
+        assert_eq!(
+            s.sql,
+            "SELECT count() FROM (SELECT 1 FROM `analytics`.`events` LIMIT 7) AS t"
+        );
+        assert!(!s.sql.contains("FINAL"));
+        // `count()` is a UInt64: an Int cell, or a BigInt past 2^53.
+        let rs = |cell: CellValue| ResultSet {
+            columns: vec![],
+            rows: vec![vec![cell]],
+            truncated: false,
+        };
+        assert_eq!(
+            read_count(&rs(CellValue::Int(7)), 7).unwrap(),
+            RowCount::Estimate(6)
+        );
+        assert_eq!(
+            read_count(&rs(CellValue::Int(3)), 7).unwrap(),
+            RowCount::Exact(3)
+        );
+    }
+
+    #[test]
+    fn clickhouse_where_preview_literals() {
+        let filters = vec![
+            f("id", FilterOp::Eq, &["42"]),
+            f("id", FilterOp::Neq, &["4.2"]),
+            f("price", FilterOp::Gt, &["-1.25"]),
+            f("name", FilterOp::Eq, &[r"it's \ ok"]),
+            f(
+                "ts",
+                FilterOp::Between,
+                &["2026-12-08 10:30:00.000", "2026-12-09"],
+            ),
+            f("name", FilterOp::Contains, &["50%"]),
+            f("kind", FilterOp::In, &["a", "b'"]),
+            f("name", FilterOp::IsNull, &[]),
+        ];
+        let w = where_preview(
+            Dialect::ClickHouse,
+            &ch_info(),
+            &filters,
+            FilterCombine::And,
+        )
+        .unwrap();
+        assert_eq!(
+            w.sql,
+            "WHERE `id` = {p1:UInt64} AND `id` <> {p2:UInt64} AND `price` > {p3:Decimal(18, 4)} \
+             AND `name` = {p4:String} AND `ts` BETWEEN {p5:DateTime64(3, 'UTC')} AND \
+             {p6:DateTime64(3, 'UTC')} AND `name` LIKE concat('%', {p7:String}, '%') AND \
+             `kind` IN ({p8:Enum8('a' = 1, 'b\\'' = 2)}, {p9:Enum8('a' = 1, 'b\\'' = 2)}) \
+             AND `name` IS NULL"
+        );
+        assert_eq!(
+            w.display,
+            r"WHERE `id` = 42 AND `id` <> '4.2' AND `price` > -1.25 AND `name` = 'it\'s \\ ok' AND `ts` BETWEEN '2026-12-08 10:30:00.000' AND '2026-12-09' AND `name` LIKE '%50\\%%' AND `kind` IN ('a', 'b\'') AND `name` IS NULL"
+        );
+        let unsafe_col = {
+            let mut info = ch_info();
+            info.columns.push(ch_column("odd", "Weird}", "Weird}"));
+            info
+        };
+        let w = where_preview(
+            Dialect::ClickHouse,
+            &unsafe_col,
+            &[f("odd", FilterOp::Eq, &["7"])],
+            FilterCombine::And,
+        )
+        .unwrap();
+        assert_eq!(w.sql, "WHERE `odd` = {p1:String}");
+        assert_eq!(w.display, "WHERE `odd` = '7'");
+    }
+
+    #[test]
+    fn clickhouse_display_literals() {
+        let t = |s: &str| SqlParam::Text(s.into());
+        let ch = Dialect::ClickHouse;
+        assert_eq!(display_literal(ch, &t("it's")), r"'it\'s'");
+        assert_eq!(display_literal(ch, &t(r"a\'b")), r"'a\\\'b'");
+        assert_eq!(display_literal(ch, &t("nul\0")), r"'nul\0'");
+        assert_eq!(
+            display_literal(ch, &SqlParam::Bytes(vec![0x0a, 0xff])),
+            "unhex('0aff')"
+        );
+        assert_eq!(display_literal(ch, &SqlParam::Bytes(vec![])), "unhex('')");
+        for (v, ty, shown) in [
+            ("42", "UInt64", "42"),
+            ("-1", "Int8", "-1"),
+            (
+                "170141183460469231731687303715884105727",
+                "Int128",
+                "170141183460469231731687303715884105727",
+            ),
+            ("1.5", "Int32", "'1.5'"),
+            ("1.5", "Float64", "1.5"),
+            ("-0.5", "BFloat16", "-0.5"),
+            ("1e3", "Float64", "'1e3'"),
+            ("3.14", "Decimal(18, 4)", "3.14"),
+            ("3", "Decimal64(2)", "3"),
+            ("1", "IntervalDay", "'1'"),
+            ("1", "String", "'1'"),
+            ("x'", "Enum8('x\\'' = 1)", r"'x\''"),
+            ("nan", "Float64", "'nan'"),
+        ] {
+            assert_eq!(clickhouse_display_typed(v, ty), shown, "{v} {ty}");
+        }
+    }
+
+    #[test]
+    fn clickhouse_binary_types() {
+        for t in [
+            "AggregateFunction(uniq, UInt64)",
+            "AggregateFunction(quantiles(0.5, 0.9), Float64)",
+        ] {
+            assert!(is_binary(Dialect::ClickHouse, t), "{t}");
+        }
+        for t in [
+            "SimpleAggregateFunction(sum, UInt64)",
+            "String",
+            "FixedString(16)",
+            "Nullable(String)",
+            "UInt8",
+            "bytea",
+            "blob",
+        ] {
+            assert!(!is_binary(Dialect::ClickHouse, t), "{t}");
         }
     }
 }

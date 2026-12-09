@@ -80,6 +80,12 @@ pub struct TableInfo {
     pub row_key: Option<Vec<String>>,
     /// SQLite: a table with a rowid (not `WITHOUT ROWID`, not a view). Always false elsewhere.
     pub has_rowid: bool,
+    /// Columns that order a page of a table without a row key (`query::build_page`): the
+    /// first plain columns of a ClickHouse sorting key (reading in that order is cheap and
+    /// keeps OFFSET paging stable up to ties). Empty on every other engine. Backend only:
+    /// not sent to the frontend, so the wire does not change.
+    #[serde(skip)]
+    pub order_key: Vec<String>,
 }
 
 impl TableInfo {
@@ -197,6 +203,7 @@ mod tests {
             foreign_keys: vec![],
             row_key: Some(strings(&["a"])),
             has_rowid: false,
+            order_key: Vec::new(),
         };
         assert!(info.editable());
         assert_eq!(info.column("a").map(|c| c.name.as_str()), Some("a"));

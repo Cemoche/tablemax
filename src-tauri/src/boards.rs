@@ -44,6 +44,8 @@ pub const MAX_WIDGET_ROWS: usize = 1000;
 pub const WIDGET_TIMEOUT_SECS: u64 = 30;
 
 pub const NO_SQL_BOARDS: &str = "boards need a SQL connection";
+/// A SQL engine whose widget queries cannot run yet (`readonly::guard`): ClickHouse.
+pub const NO_BOARDS_ON_ENGINE: &str = "boards are not supported on this connection yet";
 pub const NOT_A_READ: &str = "a widget runs one read statement (SELECT, WITH, SHOW, EXPLAIN…)";
 pub const BOARD_SESSION_ONLY: &str = "this session only runs widget queries";
 pub const NOT_A_BOARD_SESSION: &str = "not a board session";
@@ -243,6 +245,13 @@ fn overlap(a: WidgetLayout, b: WidgetLayout) -> bool {
 /// choice, cells inside the grid, options), then that no two widgets share an id or
 /// overlap. `Invalid` names the widget at fault (`widget "Sales": …`).
 pub fn validate(board: &Board, dialect: Dialect) -> AppResult<()> {
+    match dialect {
+        // SQL Server keeps what it had: every widget refused as a write (`safety::classify`).
+        Dialect::Postgres | Dialect::MySql | Dialect::Sqlite | Dialect::SqlServer => {}
+        // No board at all, empty or not, as before ClickHouse had a dialect: its widgets
+        // cannot run (`readonly::guard`).
+        Dialect::ClickHouse => return Err(invalid(NO_BOARDS_ON_ENGINE)),
+    }
     if board.version != BOARD_VERSION {
         return Err(invalid(format!(
             "board version {} is not supported",
@@ -705,6 +714,15 @@ mod tests {
         let e = validate(board, dialect).expect_err("must be refused");
         assert_eq!(e.kind, ErrorKind::Invalid, "{}", e.message);
         e.message
+    }
+
+    #[test]
+    fn clickhouse_boards_are_refused() {
+        // Empty or not, valid elsewhere or not: no board on ClickHouse yet.
+        for b in [board(vec![]), sample_board()] {
+            validate(&b, Dialect::MySql).unwrap();
+            assert_eq!(refusal(&b, Dialect::ClickHouse), NO_BOARDS_ON_ENGINE);
+        }
     }
 
     #[test]

@@ -319,6 +319,9 @@ fn lexings(dialect: Dialect) -> &'static [Lexing] {
         Dialect::Sqlite => SQLITE,
         // Provisional: no T-SQL reading yet, so every statement is a write (`classify`).
         Dialect::SqlServer => &[],
+        // Provisional too (ClickHouse plan, Task 4 writes its lexer): every statement is a
+        // write, every board query and DDL fragment is refused.
+        Dialect::ClickHouse => &[],
     }
 }
 
@@ -638,7 +641,7 @@ fn calls_side_effect_function(dialect: Dialect, toks: &[Tok]) -> bool {
                         Dialect::MySql => name == "NEXTVAL",
                         Dialect::Sqlite => false,
                         // No list yet: fails closed, like `side_effects::is_listed`.
-                        Dialect::SqlServer => true,
+                        Dialect::SqlServer | Dialect::ClickHouse => true,
                     })
         }
         _ => false,
@@ -1969,5 +1972,44 @@ mod tests {
             ),
             vec![0]
         );
+    }
+
+    #[test]
+    fn clickhouse_is_write_until_lexed() {
+        // No ClickHouse reading yet (Task 4 of the ClickHouse plan): every statement, even a
+        // plain SELECT, is a write; the other helpers refuse it as well. Kept once the lexer
+        // exists: the statements below that write must stay writes.
+        let ch = Dialect::ClickHouse;
+        check(
+            &[ch],
+            &[
+                "select 1",
+                "SELECT * FROM `db`.`t` LIMIT 10",
+                "SELECT count() FROM (SELECT 1 FROM t LIMIT 1001) AS t",
+                "show tables",
+                "",
+                "INSERT INTO t SELECT * FROM numbers(10)",
+                "ALTER TABLE t UPDATE x = 1 WHERE 1",
+                "ALTER TABLE t DELETE WHERE 1",
+                "OPTIMIZE TABLE t FINAL",
+                "SYSTEM DROP DNS CACHE",
+                "KILL QUERY WHERE 1",
+                "SELECT * FROM t INTO OUTFILE 'f'",
+                "select 1; drop table t",
+            ],
+            Write,
+        );
+        assert_eq!(
+            needs_confirmation(SafeMode::ConfirmWrites, &[classify(ch, "select 1")]),
+            vec![0]
+        );
+        assert!(!one_statement_starting_with(ch, "SELECT 1", &["SELECT"], &[]));
+        assert!(single_expression(ch, "1").is_err());
+        assert!(star_outside_count(ch, "SELECT a FROM t"));
+        assert!(side_effects::is_listed(ch, "count"));
+        assert!(calls_side_effect_function(
+            ch,
+            &[Tok::Word("A".into()), Tok::Punct('.'), Tok::Word("B".into())]
+        ));
     }
 }

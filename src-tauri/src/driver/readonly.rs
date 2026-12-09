@@ -127,7 +127,7 @@ fn guard(s: &dyn Session, timeout: Duration) -> AppResult<Guard> {
             begin: None,
             local: vec![],
         },
-        Dialect::SqlServer => {
+        Dialect::SqlServer | Dialect::ClickHouse => {
             return Err(AppError::new(ErrorKind::Invalid, ENGINE_NOT_SUPPORTED));
         }
     })
@@ -158,7 +158,7 @@ fn first_keywords(dialect: Dialect) -> &'static [&'static str] {
             "SELECT", "WITH", "VALUES", "TABLE", "SHOW", "EXPLAIN", "DESCRIBE", "DESC",
         ],
         Dialect::Sqlite => &["SELECT", "WITH", "VALUES"],
-        Dialect::SqlServer => &[],
+        Dialect::SqlServer | Dialect::ClickHouse => &[],
     }
 }
 
@@ -166,7 +166,10 @@ fn first_keywords(dialect: Dialect) -> &'static [&'static str] {
 fn banned_words(dialect: Dialect) -> &'static [&'static str] {
     match dialect {
         Dialect::MySql => &["OUTFILE", "DUMPFILE"],
-        _ => &[],
+        Dialect::Postgres | Dialect::Sqlite => &[],
+        // No widget statement runs there ([`first_keywords`] is empty): the task that adds
+        // one lists its file-writing words here (ClickHouse has `INTO OUTFILE`).
+        Dialect::SqlServer | Dialect::ClickHouse => &[],
     }
 }
 
@@ -913,12 +916,17 @@ mod tests {
 
     #[tokio::test]
     async fn unknown_engines_are_refused() {
-        let s = Recorder::new(Dialect::SqlServer, "Microsoft SQL Server 2022");
-        let e = run(&s, "SELECT 1", WIDGET_TIMEOUT).await.unwrap_err();
-        assert_eq!(e.kind, ErrorKind::Invalid);
-        assert_eq!(e.message, ENGINE_NOT_SUPPORTED);
-        assert!(prepare(&s, WIDGET_TIMEOUT).await.is_err());
-        assert!(s.log().is_empty());
+        for (dialect, version) in [
+            (Dialect::SqlServer, "Microsoft SQL Server 2022"),
+            (Dialect::ClickHouse, "ClickHouse 25.8.1.1"),
+        ] {
+            let s = Recorder::new(dialect, version);
+            let e = run(&s, "SELECT 1", WIDGET_TIMEOUT).await.unwrap_err();
+            assert_eq!(e.kind, ErrorKind::Invalid, "{version}");
+            assert_eq!(e.message, ENGINE_NOT_SUPPORTED, "{version}");
+            assert!(prepare(&s, WIDGET_TIMEOUT).await.is_err(), "{version}");
+            assert!(s.log().is_empty(), "{version}");
+        }
     }
 
     /// A transaction left open could not be trusted: the session is closed and reported

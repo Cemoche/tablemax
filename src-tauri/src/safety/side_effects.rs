@@ -70,6 +70,8 @@ pub(super) fn is_listed(dialect: Dialect, name: &str) -> bool {
         // No T-SQL list yet (`classify` has no T-SQL reading either: every statement
         // is a write). Should a reading come first, every call stays a write.
         Dialect::SqlServer => return true,
+        // No ClickHouse list yet either (ClickHouse plan, Task 4): same fail-closed rule.
+        Dialect::ClickHouse => return true,
     };
     names.exact.iter().any(|n| name.eq_ignore_ascii_case(n))
         || names.prefixes.iter().any(|p| {
@@ -84,7 +86,7 @@ pub(super) fn is_listed(dialect: Dialect, name: &str) -> bool {
 pub(super) fn bare(dialect: Dialect) -> &'static [&'static str] {
     match dialect {
         Dialect::Sqlite => SQLITE_TABLE_VALUED,
-        Dialect::Postgres | Dialect::MySql | Dialect::SqlServer => &[],
+        Dialect::Postgres | Dialect::MySql | Dialect::SqlServer | Dialect::ClickHouse => &[],
     }
 }
 

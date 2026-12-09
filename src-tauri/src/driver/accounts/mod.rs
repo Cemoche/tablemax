@@ -151,7 +151,7 @@ pub async fn list_accounts(s: &dyn Session) -> AppResult<AccountList> {
         Dialect::Postgres => postgres::list(s).await,
         Dialect::MySql => mysql::list(s).await,
         Dialect::Sqlite => Err(no_users()),
-        Dialect::SqlServer => Err(super::not_supported()),
+        Dialect::SqlServer | Dialect::ClickHouse => Err(super::not_supported()),
     }
 }
 
@@ -162,7 +162,7 @@ pub async fn account_detail(s: &dyn Session, a: &AccountRef) -> AppResult<Accoun
         Dialect::Postgres => postgres::detail(s, a).await,
         Dialect::MySql => mysql::detail(s, a).await,
         Dialect::Sqlite => Err(no_users()),
-        Dialect::SqlServer => Err(super::not_supported()),
+        Dialect::SqlServer | Dialect::ClickHouse => Err(super::not_supported()),
     }
 }
 
@@ -192,7 +192,7 @@ pub(crate) fn secrets_in(dialect: Dialect, sql: &str) -> Vec<&'static str> {
     let words = match dialect {
         Dialect::Postgres => PG_SECRET_WORDS,
         Dialect::MySql => MYSQL_SECRET_WORDS,
-        Dialect::Sqlite | Dialect::SqlServer => &[],
+        Dialect::Sqlite | Dialect::SqlServer | Dialect::ClickHouse => &[],
     };
     let text = sql
         .split_whitespace()
