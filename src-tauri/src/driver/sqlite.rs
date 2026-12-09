@@ -634,6 +634,7 @@ impl GraphLimits {
 const GRAPH_NOTE_CHARS: usize = 200;
 
 /// A column row as `pragma_table_xinfo` gives it.
+#[derive(Debug)]
 struct GraphRawColumn {
     cid: i64,
     name: String,
@@ -667,6 +668,10 @@ struct GraphReader<'a> {
     deadline: Instant,
     text_left: usize,
 }
+
+/// The parts of a unique index while its rows are read: (position, column; `None` = the
+/// rowid or an expression).
+type GraphRawKey = Vec<(i64, Option<String>)>;
 
 /// A foreign key while its rows are read.
 struct GraphRawLink {
@@ -875,8 +880,8 @@ impl<'a> GraphReader<'a> {
             }
         }
 
-        // (table, index) → (position, column; `None` = rowid or expression).
-        let mut keys: BTreeMap<(usize, i64), Vec<(i64, Option<String>)>> = BTreeMap::new();
+        // (table, index of the table's list).
+        let mut keys: BTreeMap<(usize, i64), GraphRawKey> = BTreeMap::new();
         self.rows(
             GRAPH_KEYS_SQL,
             rusqlite::params![schema, row_limit(limits.key_parts)],
