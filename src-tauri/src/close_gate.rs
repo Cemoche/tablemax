@@ -15,9 +15,10 @@
 //! rounds are numbered across all windows, so a fallback timer only ever closes the very
 //! close request that armed it.
 //!
-//! An exit requested through `AppHandle::exit` goes through the same handshake (see
-//! `lib.rs`). The window side ([`CloseTarget`]) is a trait so the handshake is tested
-//! with fake windows.
+//! An exit requested through `AppHandle::exit` (the macOS menu's Quit, `menu.rs`) goes
+//! through the same handshake: [`exit_requested`] holds it and hands every open window to
+//! its gate; the app exits as its last window closes. The window side ([`CloseTarget`]) is
+//! a trait so the handshake is tested with fake windows.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -187,10 +188,14 @@ pub trait CloseTarget: Clone + Send + 'static {
     /// The window's label, as Tauri knows it: the key of its gate. Everything below acts on
     /// the gate of the target it is given, so no window acts on another.
     fn label(&self) -> &str;
-    /// Sends [`FLUSH_EVENT`] to this window's page, and to no other window.
-    fn request_flush(&self);
+    /// Sends [`FLUSH_EVENT`] to this window's page, and to no other window. `quitting`: the
+    /// whole app is quitting, not only this window (the page words its question for it).
+    fn request_flush(&self, quitting: bool);
     /// Closes the window for real (its close request comes back, now allowed).
     fn close(&self);
+    /// Puts the window in front of its user: unminimised, shown, focused (and the app shown,
+    /// where an app can be hidden). Its page is about to ask a question in it.
+    fn bring_to_front(&self);
     /// Runs `fire` once [`CLOSE_FALLBACK`] elapsed, off the event loop.
     fn after_fallback(&self, fire: Fallback);
     /// Says on stderr that the fallback, not the page, closed this window. Best effort:
@@ -202,15 +207,28 @@ pub trait CloseTarget: Clone + Send + 'static {
     }
 }
 
-/// A close request of a window, or an exit request of the app (given the main window).
-/// True when it must be prevented; a new round asks that window's page to flush and arms
-/// that round's fallback.
+/// A close request of a window. True when it must be prevented; a new round asks that
+/// window's page to flush and arms that round's fallback.
 pub fn on_close_requested<T: CloseTarget>(target: &T) -> bool {
+    request_close(target, false)
+}
+
+/// The app is quitting ([`exit_requested`]) and `target` is one of its open windows: the
+/// same handshake as a close request of that window, with its page told that the app quits
+/// (`quitting: true` in the event). A quit asked while the page shows its question for a
+/// plain close is a new round, so the page hears of it. One asked while a plain close still
+/// waits for the page's first answer starts no round (the page was asked a moment ago): if
+/// the page then asks its user, it asks about a close, not a quit.
+pub fn on_quit_requested<T: CloseTarget>(target: &T) -> bool {
+    request_close(target, true)
+}
+
+fn request_close<T: CloseTarget>(target: &T, quitting: bool) -> bool {
     match target.gate().on_close_requested(target.label()) {
         CloseDecision::Allow => false,
         CloseDecision::Defer { arm } => {
             if let Some(round) = arm {
-                target.request_flush();
+                target.request_flush(quitting);
                 let t = target.clone();
                 target.after_fallback(Box::new(move || fallback_close(&t, round)));
             }
@@ -228,9 +246,15 @@ pub fn confirm_close<T: CloseTarget>(target: &T) {
 }
 
 /// The page of `target` asks its user (`window_close_hold`): true when a close of that
-/// window was pending and is now held.
+/// window was pending and is now held. The window then comes to the front: a question in a
+/// minimised or hidden window (Quit from the menu bar reaches those) is one nobody sees,
+/// and with the fallback suspended the app would look stuck.
 pub fn hold_close<T: CloseTarget>(target: &T) -> bool {
-    target.gate().hold(target.label())
+    let held = target.gate().hold(target.label());
+    if held {
+        target.bring_to_front();
+    }
+    held
 }
 
 /// The user kept `target` open (`window_close_cancelled`): true when a held close of that
@@ -251,6 +275,54 @@ pub fn fallback_close<T: CloseTarget>(target: &T, round: u64) {
     }
 }
 
+/// What to do with an exit request of the app (`RunEvent::ExitRequested`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExitDecision {
+    /// Let the app exit.
+    Allow,
+    /// Hold the exit: the open windows close first, each through its gate (session flushed,
+    /// pending changes asked about, fallback); the app exits as the last one closes.
+    CloseWindowFirst,
+}
+
+/// An exit was requested with `code`, while `windows_open` windows are open.
+///
+/// In Tauri 2.12 the code tells who asks:
+/// - `Some(code)`: `AppHandle::exit(code)`. That is how the user quits (the macOS menu's
+///   Quit and ⌘Q, `menu.rs`), so the windows close first.
+/// - `Some(RESTART_EXIT_CODE)`: `AppHandle::restart`, never held (an update that restarts
+///   the app saved the session itself; holding it would leave the old version running).
+/// - `None`: Tauri's own request once the last window is destroyed. Nothing is left to
+///   flush, and holding it would leave a process without a window.
+///
+/// With no window open nothing can answer a close request, so nothing is held either.
+pub fn on_exit_requested(code: Option<i32>, windows_open: usize) -> ExitDecision {
+    match code {
+        Some(code) if code != tauri::RESTART_EXIT_CODE && windows_open > 0 => {
+            ExitDecision::CloseWindowFirst
+        }
+        _ => ExitDecision::Allow,
+    }
+}
+
+/// An exit request of the app, with its open windows. True when it must be prevented:
+/// every window is handed to its gate as for a close request, its page told that the app
+/// quits ([`on_quit_requested`]), and the exit is held while at least one close is. A window whose close was
+/// already let through holds nothing: once all of them are, the exit goes on.
+pub fn exit_requested<T: CloseTarget>(code: Option<i32>, windows: &[T]) -> bool {
+    match on_exit_requested(code, windows.len()) {
+        ExitDecision::Allow => false,
+        ExitDecision::CloseWindowFirst => {
+            let mut held = false;
+            for window in windows {
+                // Every window is asked, also after one already holds the exit.
+                held |= on_quit_requested(window);
+            }
+            held
+        }
+    }
+}
+
 impl<R: tauri::Runtime> CloseTarget for tauri::Window<R> {
     fn gate(&self) -> &CloseGate {
         use tauri::Manager;
@@ -259,17 +331,28 @@ impl<R: tauri::Runtime> CloseTarget for tauri::Window<R> {
     fn label(&self) -> &str {
         tauri::Window::label(self)
     }
-    fn request_flush(&self) {
+    fn request_flush(&self, quitting: bool) {
         use tauri::{Emitter, EventTarget};
         // To the page of this window only (`emit` reaches the listeners of every window).
         let _ = self.emit_to(
             EventTarget::webview_window(tauri::Window::label(self)),
             FLUSH_EVENT,
-            FlushPayload { quitting: false },
+            FlushPayload { quitting },
         );
     }
     fn close(&self) {
         let _ = tauri::Window::close(self);
+    }
+    fn bring_to_front(&self) {
+        // A hidden app (⌘H) shows none of its windows, whatever their own state.
+        #[cfg(target_os = "macos")]
+        {
+            use tauri::Manager;
+            let _ = self.app_handle().show();
+        }
+        let _ = tauri::Window::unminimize(self);
+        let _ = tauri::Window::show(self);
+        let _ = tauri::Window::set_focus(self);
     }
     fn after_fallback(&self, fire: Fallback) {
         tauri::async_runtime::spawn(async move {
@@ -413,6 +496,10 @@ mod tests {
         notices: Arc<AtomicUsize>,
         /// The fallback notice panics, as `eprintln!` does on a closed stderr.
         notice_panics: bool,
+        /// What each flush request said: true when the app was quitting.
+        quitting: Arc<Mutex<Vec<bool>>>,
+        /// How many times the window was brought to the front.
+        fronts: Arc<AtomicUsize>,
     }
 
     impl Default for FakeWindow {
@@ -428,13 +515,17 @@ mod tests {
         fn label(&self) -> &str {
             self.label
         }
-        fn request_flush(&self) {
+        fn request_flush(&self, quitting: bool) {
             self.flushes.fetch_add(1, Ordering::SeqCst);
+            self.quitting.lock().unwrap().push(quitting);
         }
         fn close(&self) {
             self.closes.fetch_add(1, Ordering::SeqCst);
             // The real window's close comes back as a close request.
             assert!(!on_close_requested(self), "a confirmed close goes through");
+        }
+        fn bring_to_front(&self) {
+            self.fronts.fetch_add(1, Ordering::SeqCst);
         }
         fn after_fallback(&self, fire: Fallback) {
             self.fallbacks.lock().unwrap().push(Some(fire));
@@ -455,6 +546,8 @@ mod tests {
                 fallbacks: Arc::default(),
                 notices: Arc::default(),
                 notice_panics: false,
+                quitting: Arc::default(),
+                fronts: Arc::default(),
             }
         }
         /// Another window of the same app: its own label, the app's one gate.
@@ -467,6 +560,14 @@ mod tests {
                 .take()
                 .expect("armed, not fired yet");
             fire();
+        }
+        /// What each flush request of this window said, in order (true: the app quits).
+        fn said_quitting(&self) -> Vec<bool> {
+            self.quitting.lock().unwrap().clone()
+        }
+        /// How many times this window was brought to the front.
+        fn fronted(&self) -> usize {
+            self.fronts.load(Ordering::SeqCst)
         }
         fn counts(&self) -> (usize, usize) {
             (
@@ -769,6 +870,246 @@ mod tests {
         assert!(on_close_requested(&silent));
         silent.fire_fallback(0);
         assert_eq!((silent.counts(), silent.notices.load(Ordering::SeqCst)), ((1, 1), 1));
+    }
+
+    fn no_windows() -> [FakeWindow; 0] {
+        []
+    }
+
+    #[test]
+    fn exit_requested_while_idle_closes_window_first() {
+        // Quit (`AppHandle::exit(0)`, the macOS menu's item): the exit is held, the page
+        // is asked to flush, and the window closes only once it confirmed.
+        assert_eq!(on_exit_requested(Some(0), 1), ExitDecision::CloseWindowFirst);
+        let w = FakeWindow::default();
+        assert!(exit_requested(Some(0), std::slice::from_ref(&w)), "the exit is held");
+        assert_eq!(w.counts(), (1, 0), "flush requested, nothing closed");
+        // ⌘Q again while the page flushes: still held, the page is not asked twice.
+        assert!(exit_requested(Some(0), std::slice::from_ref(&w)));
+        assert_eq!(w.counts(), (1, 0));
+        confirm_close(&w);
+        assert_eq!(w.counts(), (1, 1), "closed after the confirmation, once");
+        // The window is destroyed (`lib.rs` forgets its gate) and Tauri asks to exit
+        // itself: that request goes through.
+        w.gate().forget(MAIN);
+        assert!(!exit_requested(None, &no_windows()));
+        assert_eq!(w.counts(), (1, 1));
+    }
+
+    #[test]
+    fn exit_closes_on_the_fallback_when_the_page_is_silent() {
+        // A frozen page never blocks quitting: the 2 s fallback closes the window.
+        let w = FakeWindow::default();
+        assert!(exit_requested(Some(0), std::slice::from_ref(&w)));
+        assert_eq!(w.counts(), (1, 0), "not closed before the fallback");
+        w.fire_fallback(0);
+        assert_eq!(w.counts(), (1, 1));
+        assert_eq!(w.notices.load(Ordering::SeqCst), 1);
+        confirm_close(&w);
+        assert_eq!(w.counts(), (1, 1), "a late confirmation closes nothing more");
+    }
+
+    #[test]
+    fn exit_with_a_question_on_screen_waits_for_the_answer() {
+        // Pending changes or a running commit: the page holds the close and asks
+        // (`CloseConfirm`, worded for a quit). Neither the fallback nor a second Quit closes
+        // the window.
+        let w = FakeWindow::default();
+        assert!(exit_requested(Some(0), std::slice::from_ref(&w)));
+        assert!(hold_close(&w));
+        w.fire_fallback(0);
+        assert_eq!(w.counts(), (1, 0), "the question stays on screen");
+        assert!(exit_requested(Some(0), std::slice::from_ref(&w)), "Quit again: still held");
+        assert_eq!(w.counts(), (2, 0), "the page is asked again, as for a second close");
+        assert!(hold_close(&w));
+        w.fire_fallback(1);
+        assert_eq!(w.counts(), (2, 0));
+        // Cancel: the window stays and the app does not exit; the next Quit asks again.
+        assert!(cancel_close(&w));
+        assert_eq!(w.counts(), (2, 0));
+        assert!(exit_requested(Some(0), std::slice::from_ref(&w)));
+        assert_eq!(w.counts(), (3, 0));
+        // "Discard and quit": the page confirms, the window closes.
+        assert!(hold_close(&w));
+        confirm_close(&w);
+        assert_eq!(w.counts(), (3, 1));
+    }
+
+    #[test]
+    fn programmatic_exit_is_never_deferred() {
+        // A restart, and Tauri's own request once the last window is gone, are never held
+        // and ask no page anything.
+        let w = FakeWindow::default();
+        for code in [Some(tauri::RESTART_EXIT_CODE), None] {
+            for open in [0, 1, 3] {
+                assert_eq!(on_exit_requested(code, open), ExitDecision::Allow, "{code:?} {open}");
+            }
+            assert!(!exit_requested(code, std::slice::from_ref(&w)), "{code:?}");
+        }
+        assert_eq!(w.counts(), (0, 0));
+        assert_eq!(w.gate().tracked(), 0, "no close was started");
+        // With no window open nothing is held, whatever the code: a held exit with nobody
+        // to answer would leave a process without a window.
+        for code in [Some(0), Some(1), Some(-1), Some(i32::MIN), Some(tauri::RESTART_EXIT_CODE), None] {
+            assert_eq!(on_exit_requested(code, 0), ExitDecision::Allow, "{code:?}");
+            assert!(!exit_requested(code, &no_windows()), "{code:?}");
+        }
+        // Any other code is a request to quit, held like exit(0).
+        for code in [0, 1, -1, 130, i32::MIN, tauri::RESTART_EXIT_CODE - 1] {
+            assert_eq!(on_exit_requested(Some(code), 1), ExitDecision::CloseWindowFirst, "{code}");
+        }
+    }
+
+    #[test]
+    fn exit_after_flush_is_allowed() {
+        // Once the page confirmed, the window is closing: an exit requested then (a second
+        // ⌘Q) is not held, and asks no page again.
+        let w = FakeWindow::default();
+        assert!(exit_requested(Some(0), std::slice::from_ref(&w)));
+        confirm_close(&w);
+        assert!(!exit_requested(Some(0), std::slice::from_ref(&w)));
+        assert_eq!(w.counts(), (1, 1));
+        // The same after the fallback closed a silent page.
+        let w = FakeWindow::default();
+        assert!(exit_requested(Some(0), std::slice::from_ref(&w)));
+        w.fire_fallback(0);
+        assert!(!exit_requested(Some(0), std::slice::from_ref(&w)));
+        assert_eq!(w.counts(), (1, 1));
+        // And the request that follows the last window's destruction.
+        w.gate().forget(MAIN);
+        assert!(!exit_requested(None, &no_windows()));
+    }
+
+    #[test]
+    fn exit_never_lets_a_window_through_unasked() {
+        // Whatever was confirmed, held or cancelled before, a Quit closes a window only
+        // after its page confirmed this close or its fallback fired: a stray or stale
+        // confirmation opens nothing.
+        let w = FakeWindow::default();
+        confirm_close(&w);
+        assert!(!hold_close(&w));
+        assert!(exit_requested(Some(0), std::slice::from_ref(&w)), "held all the same");
+        assert_eq!(w.counts(), (1, 0));
+        assert!(hold_close(&w));
+        assert!(cancel_close(&w));
+        confirm_close(&w);
+        assert_eq!(w.counts(), (1, 0), "a confirmation after Cancel closes nothing");
+        assert!(exit_requested(Some(0), std::slice::from_ref(&w)));
+        w.fire_fallback(0);
+        assert_eq!(w.counts(), (2, 0), "the cancelled round's timer closes nothing");
+        w.fire_fallback(1);
+        assert_eq!(w.counts(), (2, 1));
+    }
+
+    #[test]
+    fn exit_asks_every_open_window() {
+        // Several windows (multi-window, later): each one flushes and closes through its
+        // own gate, and the exit is held while one of them still is.
+        let main = FakeWindow::default();
+        let other = main.sibling(OTHER);
+        let windows = [main.clone(), other.clone()];
+        assert!(exit_requested(Some(0), &windows));
+        assert_eq!((main.counts(), other.counts()), ((1, 0), (1, 0)), "both pages are asked");
+        confirm_close(&main);
+        assert_eq!((main.counts(), other.counts()), ((1, 1), (1, 0)), "main closes alone");
+        assert!(exit_requested(Some(0), &windows), "the other window still flushes");
+        assert_eq!((main.counts(), other.counts()), ((1, 1), (1, 0)));
+        other.fire_fallback(0);
+        assert_eq!((main.counts(), other.counts()), ((1, 1), (1, 1)));
+        assert!(!exit_requested(Some(0), &windows), "every close went through");
+        // A window already closing does not keep the others from being asked.
+        let main = FakeWindow::default();
+        let other = main.sibling(OTHER);
+        assert!(on_close_requested(&main));
+        confirm_close(&main);
+        assert!(exit_requested(Some(0), &[main.clone(), other.clone()]));
+        assert_eq!((main.counts(), other.counts()), ((1, 1), (1, 0)));
+    }
+
+    #[test]
+    fn quit_tells_the_page_the_app_is_quitting() {
+        // The page words its question for a quit ("Quit TableMax?") only when told so: a
+        // Quit says `quitting: true`, a window close says false, each time it asks.
+        let w = FakeWindow::default();
+        assert!(exit_requested(Some(0), std::slice::from_ref(&w)));
+        assert_eq!(w.said_quitting(), [true]);
+        assert!(hold_close(&w));
+        assert!(cancel_close(&w));
+        // The window's own close button, after a cancelled Quit: a plain close again.
+        assert!(on_close_requested(&w));
+        assert_eq!(w.said_quitting(), [true, false]);
+        // Quit while the page shows its question for that close: a new round, so the page
+        // hears that the app now quits.
+        assert!(hold_close(&w));
+        assert!(exit_requested(Some(0), std::slice::from_ref(&w)));
+        assert_eq!(w.said_quitting(), [true, false, true]);
+        assert_eq!(w.counts(), (3, 0), "asked three times, never closed unasked");
+        // Every window of a Quit is told, and a restart or Tauri's own request tells none.
+        let main = FakeWindow::default();
+        let other = main.sibling(OTHER);
+        assert!(!exit_requested(Some(tauri::RESTART_EXIT_CODE), &[main.clone(), other.clone()]));
+        assert!(!exit_requested(None, &[main.clone(), other.clone()]));
+        assert!(main.said_quitting().is_empty() && other.said_quitting().is_empty());
+        assert!(exit_requested(Some(0), &[main.clone(), other.clone()]));
+        assert_eq!((main.said_quitting(), other.said_quitting()), (vec![true], vec![true]));
+        // The real window sends the flag it is given, in the event's payload.
+        let body = real_window_method("request_flush");
+        assert!(body.contains("fn request_flush(&self, quitting: bool)"), "{body}");
+        assert!(body.contains("FlushPayload { quitting },"), "{body}");
+    }
+
+    #[test]
+    fn a_held_close_brings_the_window_forward() {
+        // Quit with the only window minimised (⌘M) or the app hidden (⌘H), and something
+        // pending: the page holds the close and asks in that window. Unseen, the question
+        // would leave Quit looking dead, the fallback suspended.
+        let w = FakeWindow::default();
+        assert!(exit_requested(Some(0), std::slice::from_ref(&w)));
+        assert_eq!(w.fronted(), 0, "asked to flush: nothing to show yet");
+        assert!(hold_close(&w));
+        assert_eq!(w.fronted(), 1, "the question is put in front of the user, once");
+        // Quit again while it shows: the page holds again, the window comes forward again.
+        assert!(exit_requested(Some(0), std::slice::from_ref(&w)));
+        assert_eq!(w.fronted(), 1);
+        assert!(hold_close(&w));
+        assert_eq!(w.fronted(), 2);
+        confirm_close(&w);
+        assert_eq!((w.counts(), w.fronted()), ((2, 1), 2));
+        // The same for the window's own close request.
+        let w = FakeWindow::default();
+        assert!(on_close_requested(&w));
+        assert!(hold_close(&w));
+        assert_eq!(w.fronted(), 1);
+        // A close nobody is asked about moves no window: confirmed by the page, closed by
+        // the fallback, or a hold that holds nothing (no close pending, already closing).
+        let w = FakeWindow::default();
+        assert!(!hold_close(&w));
+        assert!(exit_requested(Some(0), std::slice::from_ref(&w)));
+        confirm_close(&w);
+        assert!(!hold_close(&w));
+        let silent = FakeWindow::default();
+        assert!(on_close_requested(&silent));
+        silent.fire_fallback(0);
+        assert!(!cancel_close(&silent));
+        assert_eq!((w.fronted(), silent.fronted()), (0, 0));
+        // Only the window whose page asks comes forward.
+        let main = FakeWindow::default();
+        let other = main.sibling(OTHER);
+        assert!(exit_requested(Some(0), &[main.clone(), other.clone()]));
+        assert!(hold_close(&other));
+        assert_eq!((main.fronted(), other.fronted()), (0, 1));
+        // The real window: shown, out of the Dock or the taskbar, focused; and on macOS
+        // the app itself is shown first (a hidden app shows no window).
+        let body = real_window_method("bring_to_front");
+        for call in [
+            "tauri::Window::unminimize(self)",
+            "tauri::Window::show(self)",
+            "tauri::Window::set_focus(self)",
+            "#[cfg(target_os = \"macos\")]",
+            "self.app_handle().show()",
+        ] {
+            assert!(body.contains(call), "{call}:\n{body}");
+        }
     }
 
     /// The body of `fn <name>(&self…)` in the `CloseTarget` of the real window.
