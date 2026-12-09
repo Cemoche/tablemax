@@ -10,11 +10,18 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   read only, experimental; `options.rs`: client options and SSH refusals; `bson_value.rs`:
   BSON → cells, relaxed / canonical / shell document formats; `input.rs`: query bar input,
   JSON5 read as Extended JSON, `$where` / `$function` / `$accumulator` refused, "filter by
-  this value"). `meta.rs`:
+  this value"; `query.rs`: the document reads of `DocumentSession` — a page of a `find`
+  capped in documents and bytes, bounded count, sampled field names, one document by its
+  typed `_id` — each with a `maxTimeMS` and cancellable per collection). `meta.rs`:
   table metadata (`TableInfo`: columns, keys, indexes, foreign keys, row key). `query.rs`: parameterized
   grid statements (`Statement`/`SqlParam`, filters, page and capped filtered count).
   `dml.rs`: row changes from the grid (`RowChange` → UPDATE/INSERT/DELETE, display-only
   preview, full cell value statements); `Session::apply` runs them in one transaction.
+  `processes.rs`: server processes (Process List) through the `Session` trait: `list`
+  (PostgreSQL `pg_stat_activity`, MySQL / MariaDB `SHOW FULL PROCESSLIST`, never the
+  listing session itself), `kill_sql` / `kill` (the id stays a `u64` up to the statement
+  text, one outcome per id, the own session refused). Other sessions' statement text is
+  cut like a cell, never logged, never in an error. Callers add the safe mode guard.
   `readonly.rs`: metrics board widget queries on any `&dyn Session`. `run` holds a lock per
   session for its whole sequence, sends only one read statement (allow-list of first
   keywords per engine; MySQL executable comments, hints and `INTO OUTFILE` refused), sends
@@ -59,7 +66,8 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   requests use `deny_unknown_fields`. A table export or import runs on its own connection
   (`SessionManager::open_job_session`); closing a workspace cancels its jobs first.
 - `manager.rs` — `SessionManager`: open workspaces, dedicated SQL sessions, batches,
-  cancellation, secret resolution.
+  cancellation, secret resolution; document reads (`documents_*`) on the browse
+  connection, cancelled per collection by `documents_cancel` (same contract as `cancel`).
 - `store.rs` — `ConnectionStore`: local SQLite `app.db` (connections without secrets).
   Migrations are appended to `MIGRATIONS` (never edited or reordered) and stay additive;
   a `user_version` higher than the build knows is left alone.
