@@ -1282,6 +1282,11 @@ export const strings = {
     editorKeysOwner: "the SQL editor",
     /** Who keeps Ctrl+C / X / V (#41), in `shortcutConflict` / `shortcutCollision`. */
     clipboardKeysOwner: "copy, cut and paste",
+    /**
+     * Who keeps the combination of an action Settings does not list (its feature is not in
+     * this build: `isActionListed`), in `shortcutConflict` / `shortcutCollision`.
+     */
+    reservedKeysOwner: "a feature of a later version",
     about: "About",
     version: "Version",
     versionUnknown: "…",
