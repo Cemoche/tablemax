@@ -327,7 +327,7 @@ run_check "$E" --commits "$base..HEAD"
 
 base="$(git -C "$E" rev-parse HEAD)"
 git -C "$E" -c user.email="$NAME@$CORP" commit -q --allow-empty -m "chore: personal identity"
-run_check "$E" --commits "$base..HEAD"
+GITHUB_ACTIONS=false run_check "$E" --commits "$base..HEAD"
 [[ $code -eq 0 && $err == *"author: the mail is not a no-reply"* && $err != *"$CORP"* ]] \
   && ok "commits: a personal identity is a warning by default (CI)" || fail "commits: identity warn (code=$code err=$err)"
 GITHUB_ACTIONS=true run_check "$E" --commits "$base..HEAD"
