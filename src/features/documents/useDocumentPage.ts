@@ -16,6 +16,7 @@ import {
   useDocumentTabs,
 } from "../../stores/documentTabs";
 import { useSettings } from "../../stores/settings";
+import { useWorkspaces } from "../../stores/workspaces";
 
 /** The most documents a page reads (the settings' largest page size, the backend's cap too). */
 export const DOCUMENTS_PAGE_MAX = 5000;
@@ -207,6 +208,8 @@ function resume(tabId: string, pageSize: number) {
   if (!s || s.requestId !== 0) return;
   if (s.interrupted && s.pending) {
     startPage(tabId, s.pending, pageSize);
+    // A page that counts again asks for its count itself once it is in.
+    if (s.countInterrupted && !s.pending.recount) startCount(tabId, s.applied);
     return;
   }
   const untouched =
@@ -289,10 +292,21 @@ export function useDocumentPage(workspaceId: string, tabId: string, object: Obje
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tabId, workspaceId]);
 
-  const run = useCallback((query: DocumentQuery) => find(tabId, query, pageSize), [tabId, pageSize]);
+  // A preview tab is pinned by the first change the user makes in it (Plan 4, ruling R1), as
+  // a table tab by its first sort, filter or page: a single click in the sidebar must not
+  // replace a query being read. Never by the run a restored or new tab makes by itself.
+  const pin = useCallback(() => useWorkspaces.getState().pinTab(workspaceId, tabId), [workspaceId, tabId]);
+  const run = useCallback(
+    (query: DocumentQuery) => {
+      pin();
+      find(tabId, query, pageSize);
+    },
+    [tabId, pageSize, pin],
+  );
   const next = useCallback(() => {
     const s = tabState(tabId);
     if (!s?.page || s.requestId !== 0 || s.page.rows.length === 0) return;
+    pin();
     startPage(
       tabId,
       {
@@ -304,16 +318,17 @@ export function useDocumentPage(workspaceId: string, tabId: string, object: Obje
       },
       pageSize,
     );
-  }, [tabId, pageSize]);
+  }, [tabId, pageSize, pin]);
   const prev = useCallback(() => {
     const s = tabState(tabId);
     if (!s || s.requestId !== 0 || s.back.length === 0) return;
+    pin();
     startPage(
       tabId,
       { query: s.applied, offset: s.back[s.back.length - 1], back: s.back.slice(0, -1), known: s.columns, recount: false },
       pageSize,
     );
-  }, [tabId, pageSize]);
+  }, [tabId, pageSize, pin]);
   /** The page shown, read again (and counted again), from the same place. */
   const reload = useCallback(() => {
     const s = tabState(tabId);

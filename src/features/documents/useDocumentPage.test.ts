@@ -4,6 +4,7 @@ import * as ipc from "../../lib/ipc";
 import type { DocumentPage, DocumentQuery, ObjectRef } from "../../lib/types";
 import { EMPTY_QUERY, useDocumentTabs } from "../../stores/documentTabs";
 import { DEFAULT_SETTINGS, useSettings } from "../../stores/settings";
+import { documentCapabilities, useWorkspaces } from "../../stores/workspaces";
 import { errorField, nextHeaderSort, shownHeaderSort, sortDocument, useDocumentPage } from "./useDocumentPage";
 
 vi.mock("../../lib/ipc");
@@ -234,4 +235,39 @@ test("header clicks cycle ascending, descending, none", () => {
   // The arrow shows only while the query is sorted by the text the header wrote.
   expect(shownHeaderSort(a.sort, a.text)).toEqual(["total", "asc"]);
   expect(shownHeaderSort(a.sort, "{total: 1}")).toBeNull();
+});
+
+test("a Find pins a preview tab; the tab's own first run does not", async () => {
+  useWorkspaces.setState({
+    workspaces: [
+      {
+        id: "w1",
+        connectionId: "c1",
+        name: "Mongo",
+        color: "swatch-1",
+        envTag: "local",
+        dialect: null,
+        kind: "mongoDb",
+        capabilities: documentCapabilities,
+        status: "connected",
+        database: null,
+        schemas: ["shop"],
+        currentSchema: "shop",
+        tabs: [{ id: "t1", kind: "table", object: orders, title: "orders", preview: true }],
+        activeTabId: "t1",
+        mru: ["t1"],
+      },
+    ],
+    activeWorkspaceId: "w1",
+  });
+  const preview = () => {
+    const t = useWorkspaces.getState().workspaces[0].tabs[0];
+    return t.kind === "table" && t.preview;
+  };
+  vi.mocked(ipc.documentsPage).mockResolvedValue(page(1));
+  const { result } = renderHook(() => useDocumentPage("w1", "t1", orders));
+  await waitFor(() => expect(result.current.ran).toBe(true));
+  expect(preview()).toBe(true);
+  act(() => result.current.run(q({ filter: "{a: 1}" })));
+  expect(preview()).toBe(false);
 });
