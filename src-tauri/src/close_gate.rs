@@ -188,8 +188,9 @@ pub trait CloseTarget: Clone + Send + 'static {
     /// The window's label, as Tauri knows it: the key of its gate. Everything below acts on
     /// the gate of the target it is given, so no window acts on another.
     fn label(&self) -> &str;
-    /// Sends [`FLUSH_EVENT`] to this window's page, and to no other window.
-    fn request_flush(&self);
+    /// Sends [`FLUSH_EVENT`] to this window's page, and to no other window. `quitting`: the
+    /// whole app is quitting, not only this window (the page words its question for it).
+    fn request_flush(&self, quitting: bool);
     /// Closes the window for real (its close request comes back, now allowed).
     fn close(&self);
     /// Runs `fire` once [`CLOSE_FALLBACK`] elapsed, off the event loop.
@@ -203,15 +204,26 @@ pub trait CloseTarget: Clone + Send + 'static {
     }
 }
 
-/// A close request of a window, or an exit request of the app (given the main window).
-/// True when it must be prevented; a new round asks that window's page to flush and arms
-/// that round's fallback.
+/// A close request of a window. True when it must be prevented; a new round asks that
+/// window's page to flush and arms that round's fallback.
 pub fn on_close_requested<T: CloseTarget>(target: &T) -> bool {
+    request_close(target, false)
+}
+
+/// The app is quitting ([`exit_requested`]) and `target` is one of its open windows: the
+/// same handshake as a close request of that window, with its page told that the app quits
+/// (`quitting: true` in the event). A quit asked while the page shows its question for a
+/// plain close is a new round, so the page hears of it.
+pub fn on_quit_requested<T: CloseTarget>(target: &T) -> bool {
+    request_close(target, true)
+}
+
+fn request_close<T: CloseTarget>(target: &T, quitting: bool) -> bool {
     match target.gate().on_close_requested(target.label()) {
         CloseDecision::Allow => false,
         CloseDecision::Defer { arm } => {
             if let Some(round) = arm {
-                target.request_flush();
+                target.request_flush(quitting);
                 let t = target.clone();
                 target.after_fallback(Box::new(move || fallback_close(&t, round)));
             }
@@ -283,8 +295,8 @@ pub fn on_exit_requested(code: Option<i32>, windows_open: usize) -> ExitDecision
 }
 
 /// An exit request of the app, with its open windows. True when it must be prevented:
-/// every window is handed to its gate (a new round asks its page to flush and arms its
-/// fallback), and the exit is held while at least one close is. A window whose close was
+/// every window is handed to its gate as for a close request, its page told that the app
+/// quits ([`on_quit_requested`]), and the exit is held while at least one close is. A window whose close was
 /// already let through holds nothing: once all of them are, the exit goes on.
 pub fn exit_requested<T: CloseTarget>(code: Option<i32>, windows: &[T]) -> bool {
     match on_exit_requested(code, windows.len()) {
@@ -293,7 +305,7 @@ pub fn exit_requested<T: CloseTarget>(code: Option<i32>, windows: &[T]) -> bool 
             let mut held = false;
             for window in windows {
                 // Every window is asked, also after one already holds the exit.
-                held |= on_close_requested(window);
+                held |= on_quit_requested(window);
             }
             held
         }
@@ -308,13 +320,13 @@ impl<R: tauri::Runtime> CloseTarget for tauri::Window<R> {
     fn label(&self) -> &str {
         tauri::Window::label(self)
     }
-    fn request_flush(&self) {
+    fn request_flush(&self, quitting: bool) {
         use tauri::{Emitter, EventTarget};
         // To the page of this window only (`emit` reaches the listeners of every window).
         let _ = self.emit_to(
             EventTarget::webview_window(tauri::Window::label(self)),
             FLUSH_EVENT,
-            FlushPayload { quitting: false },
+            FlushPayload { quitting },
         );
     }
     fn close(&self) {
@@ -462,6 +474,8 @@ mod tests {
         notices: Arc<AtomicUsize>,
         /// The fallback notice panics, as `eprintln!` does on a closed stderr.
         notice_panics: bool,
+        /// What each flush request said: true when the app was quitting.
+        quitting: Arc<Mutex<Vec<bool>>>,
     }
 
     impl Default for FakeWindow {
@@ -477,8 +491,9 @@ mod tests {
         fn label(&self) -> &str {
             self.label
         }
-        fn request_flush(&self) {
+        fn request_flush(&self, quitting: bool) {
             self.flushes.fetch_add(1, Ordering::SeqCst);
+            self.quitting.lock().unwrap().push(quitting);
         }
         fn close(&self) {
             self.closes.fetch_add(1, Ordering::SeqCst);
@@ -504,6 +519,7 @@ mod tests {
                 fallbacks: Arc::default(),
                 notices: Arc::default(),
                 notice_panics: false,
+                quitting: Arc::default(),
             }
         }
         /// Another window of the same app: its own label, the app's one gate.
@@ -516,6 +532,10 @@ mod tests {
                 .take()
                 .expect("armed, not fired yet");
             fire();
+        }
+        /// What each flush request of this window said, in order (true: the app quits).
+        fn said_quitting(&self) -> Vec<bool> {
+            self.quitting.lock().unwrap().clone()
         }
         fn counts(&self) -> (usize, usize) {
             (
@@ -860,7 +880,8 @@ mod tests {
     #[test]
     fn exit_with_a_question_on_screen_waits_for_the_answer() {
         // Pending changes or a running commit: the page holds the close and asks
-        // (`QuitConfirm`). Neither the fallback nor a second Quit closes the window.
+        // (`CloseConfirm`, worded for a quit). Neither the fallback nor a second Quit closes
+        // the window.
         let w = FakeWindow::default();
         assert!(exit_requested(Some(0), std::slice::from_ref(&w)));
         assert!(hold_close(&w));
@@ -971,6 +992,38 @@ mod tests {
         confirm_close(&main);
         assert!(exit_requested(Some(0), &[main.clone(), other.clone()]));
         assert_eq!((main.counts(), other.counts()), ((1, 1), (1, 0)));
+    }
+
+    #[test]
+    fn quit_tells_the_page_the_app_is_quitting() {
+        // The page words its question for a quit ("Quit TableMax?") only when told so: a
+        // Quit says `quitting: true`, a window close says false, each time it asks.
+        let w = FakeWindow::default();
+        assert!(exit_requested(Some(0), std::slice::from_ref(&w)));
+        assert_eq!(w.said_quitting(), [true]);
+        assert!(hold_close(&w));
+        assert!(cancel_close(&w));
+        // The window's own close button, after a cancelled Quit: a plain close again.
+        assert!(on_close_requested(&w));
+        assert_eq!(w.said_quitting(), [true, false]);
+        // Quit while the page shows its question for that close: a new round, so the page
+        // hears that the app now quits.
+        assert!(hold_close(&w));
+        assert!(exit_requested(Some(0), std::slice::from_ref(&w)));
+        assert_eq!(w.said_quitting(), [true, false, true]);
+        assert_eq!(w.counts(), (3, 0), "asked three times, never closed unasked");
+        // Every window of a Quit is told, and a restart or Tauri's own request tells none.
+        let main = FakeWindow::default();
+        let other = main.sibling(OTHER);
+        assert!(!exit_requested(Some(tauri::RESTART_EXIT_CODE), &[main.clone(), other.clone()]));
+        assert!(!exit_requested(None, &[main.clone(), other.clone()]));
+        assert!(main.said_quitting().is_empty() && other.said_quitting().is_empty());
+        assert!(exit_requested(Some(0), &[main.clone(), other.clone()]));
+        assert_eq!((main.said_quitting(), other.said_quitting()), (vec![true], vec![true]));
+        // The real window sends the flag it is given, in the event's payload.
+        let body = real_window_method("request_flush");
+        assert!(body.contains("fn request_flush(&self, quitting: bool)"), "{body}");
+        assert!(body.contains("FlushPayload { quitting },"), "{body}");
     }
 
     /// The body of `fn <name>(&self…)` in the `CloseTarget` of the real window.

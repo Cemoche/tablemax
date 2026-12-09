@@ -328,7 +328,7 @@ pub fn route(item_id: &str) -> MenuRoute {
         return MenuRoute::Quit;
     }
     match MENU_ACTION_IDS.iter().find(|known| **known == item_id) {
-        Some(id) => MenuRoute::Action(*id),
+        Some(id) => MenuRoute::Action(id),
         None => MenuRoute::Ignore,
     }
 }
@@ -336,8 +336,8 @@ pub fn route(item_id: &str) -> MenuRoute {
 /// Acts on the menu item `item_id`.
 ///
 /// Quit is `AppHandle::exit`: `lib.rs` holds that request back until every open window went
-/// through its close gate (session flushed, pending changes asked about, 2 s fallback). The
-/// process is never ended from here.
+/// through its close gate (its page told that the app quits; session flushed, pending
+/// changes asked about, 2 s fallback). The process is never ended from here.
 ///
 /// An action goes to the window that had the focus last, and to no other: with no window
 /// open it is dropped.
@@ -601,7 +601,7 @@ mod tests {
         assert_eq!(route(QUIT_ID), MenuRoute::Quit);
         assert_eq!(route("settings.open"), MenuRoute::Action("settings.open"));
         for id in MENU_ACTION_IDS {
-            assert_eq!(route(id), MenuRoute::Action(*id));
+            assert_eq!(route(id), MenuRoute::Action(id));
         }
         // System items carry ids of their own; a keymap action the menu does not have, a
         // near miss or junk leads nowhere.
