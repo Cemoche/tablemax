@@ -986,48 +986,6 @@ fn pg_identity_setval(table: &ObjectRef, column: &str) -> String {
     )
 }
 
-/// The writer of the chosen format.
-enum Writer {
-    Csv(CsvEncoder),
-    Json(JsonArrayWriter),
-    /// `setvals`: what follows the last row (PostgreSQL identity sequences).
-    Sql {
-        writer: InsertWriter,
-        setvals: String,
-    },
-}
-
-/// The exported PostgreSQL identity columns (`GENERATED … AS IDENTITY`: an increment
-/// without a `nextval` default), in file order. Empty elsewhere.
-fn pg_identity_columns(d: Dialect, info: &TableInfo, names: &[String]) -> Vec<String> {
-    if d != Dialect::Postgres {
-        return Vec::new();
-    }
-    names
-        .iter()
-        .filter(|n| {
-            info.column(n)
-                .is_some_and(|c| c.auto_increment && c.default.is_none() && !c.generated)
-        })
-        .cloned()
-        .collect()
-}
-
-/// Sets the identity sequence of `column` past the largest value the file inserted, so the
-/// next row the table generates does not collide; nothing when the table is empty.
-fn pg_identity_setval(table: &ObjectRef, column: &str) -> String {
-    let d = Dialect::Postgres;
-    let mut table_text = String::new();
-    crate::driver::sql::push_literal(&mut table_text, d, &qualified(d, table), true);
-    let mut column_text = String::new();
-    crate::driver::sql::push_literal(&mut column_text, d, column, true);
-    format!(
-        "SELECT setval(pg_get_serial_sequence({table_text}, {column_text}), m) FROM (SELECT max({}) AS m FROM {}) AS t WHERE m IS NOT NULL;\n",
-        quote_ident(d, column),
-        qualified(d, table)
-    )
-}
-
 impl Writer {
     /// The writer and what the file starts with (CSV: byte order mark and column names;
     /// JSON: `[`; SQL: MySQL header, `DROP TABLE`, DDL).
