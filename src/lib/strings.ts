@@ -2057,6 +2057,38 @@ export const strings = {
       /** The end of an error message cut to a bounded length. */
       ellipsis: "…",
     },
+    /** Adding, editing, duplicating and deleting widgets (features/boards/BoardTab, boardEdits). */
+    edit: {
+      addWidget: "Add Widget",
+      /** The widget editor's name. */
+      addTitle: "Add Widget",
+      editTitle: "Edit Widget",
+      /** A widget's menu. */
+      edit: "Edit",
+      duplicate: "Duplicate",
+      delete: "Delete",
+      /** A new widget's title: "Widget 1", "Widget 2"… (the first one no widget of the board has). */
+      defaultTitle: (n: number) => `Widget ${n}`,
+      /** A duplicate's title: "Sales copy", then "Sales copy 2"… */
+      copyTitle: (title: string, n: number) => (n <= 1 ? `${title} copy` : `${title} copy ${n}`),
+      /** Why Add Widget and Duplicate are off. */
+      full: (max: number) => `A board holds at most ${max} widgets`,
+      locked: "Unlock the layout to add, duplicate or delete widgets",
+      deleteTitle: "Delete widget",
+      deleteBody: (title: string) => `Delete widget "${title}"? This cannot be undone.`,
+      deleteConfirm: "Delete",
+      cancel: "Cancel",
+      /** The widget being edited was deleted in another tab: the dialog stays open. */
+      gone: "This widget was deleted in another tab. Save adds it back to the board.",
+      /** The widget being edited was edited in another tab meanwhile: the dialog stays open. */
+      editedElsewhere: "This widget was changed in another tab. Save again to replace that version with yours.",
+      /** The board changed elsewhere twice while the widget was being saved: the dialog stays open. */
+      changedTwice: "The board was changed in another tab while your widget was being saved. Save to try again.",
+      /** An edit that would change nothing on the board as it is now (never reported as saved). */
+      notApplied: "This change could not be made on the board as it is now.",
+      /** The board filled up (another tab) before a new widget or a duplicate could be added. */
+      boardFull: (max: number) => `The board already holds ${max} widgets.`,
+    },
   },
   /** The Process List dialog (server sessions; plan process-list-01). */
   processes: {
