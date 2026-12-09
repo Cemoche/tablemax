@@ -1120,8 +1120,13 @@ async fn unasked_compression_is_refused() {
         "Content-Encoding: identity, zstd",
         "Transfer-Encoding: gzip, chunked",
     ] {
-        let answer = format!("HTTP/1.1 200 OK\r\n{header}\r\nContent-Length: 4\r\n\r\n\x1f\x8b\x08\x00");
-        let (e, _) = fake_err(answer.as_bytes(), false).await;
+        // A gzip member's first bytes.
+        let answer = [
+            format!("HTTP/1.1 200 OK\r\n{header}\r\nContent-Length: 4\r\n\r\n").into_bytes(),
+            b"\x1f\x8b\x08\x00".to_vec(),
+        ]
+        .concat();
+        let (e, _) = fake_err(&answer, false).await;
         assert_eq!(e.kind, ErrorKind::Connection, "{header}");
         assert!(
             e.message.contains("compressed its answer") || e.message.contains("transfer coding"),

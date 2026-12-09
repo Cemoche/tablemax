@@ -363,7 +363,7 @@ fn host_label(host: &str, port: u16) -> String {
 
 /// `d` as a message shows it.
 fn span(d: Duration) -> String {
-    if d.as_millis() % 1000 == 0 {
+    if d.as_millis().is_multiple_of(1000) {
         format!("{} s", d.as_secs())
     } else {
         format!("{} ms", d.as_millis())
@@ -652,9 +652,9 @@ fn http_message(status: u16, body: &[u8]) -> String {
     }
 }
 
-/// The stream under hyper: plain, or TLS.
+/// The stream under hyper: plain, or TLS (both boxed: the two differ in size).
 enum Stream {
-    Plain(ServerStream),
+    Plain(Box<ServerStream>),
     Tls(Box<TlsStream<ServerStream>>),
 }
 
@@ -1154,7 +1154,7 @@ impl HttpClient {
             }
         };
         let stream = match &inner.tls {
-            None => Stream::Plain(stream),
+            None => Stream::Plain(Box::new(stream)),
             Some((connector, name)) => {
                 let handshake = connector.connect(name.clone(), stream);
                 match tokio::time::timeout(t.tls, handshake).await {
