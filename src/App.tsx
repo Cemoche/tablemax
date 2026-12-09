@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { SettingsDialog } from "./features/settings/SettingsDialog";
 import { useFontShortcuts } from "./features/settings/useFontShortcuts";
 import { useAction } from "./lib/keymap";
+import { useMenuActions } from "./lib/useMenuActions";
 import { ConnectPrompt } from "./features/connections/ConnectPrompt";
 import { ConnectionForm } from "./features/connections/ConnectionForm";
 import { ImportDialog } from "./features/connections/ImportDialog";
@@ -153,6 +154,8 @@ function App() {
 
   // Mod+, opens the settings (a modifier combo, so it is fine while typing; not over a modal).
   useAction("settings.open", () => setSettingsOpen(true));
+  // The macOS menu's "Settings…" (event `menu-action`): the same action, by its id.
+  useMenuActions({ "settings.open": () => setSettingsOpen(true) });
   // The gears of the toolbar (connections screen) and of the sidebar footer.
   useOnRequest(
     useChrome((s) => s.settingsRequest),

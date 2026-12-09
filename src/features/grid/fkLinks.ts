@@ -12,9 +12,9 @@ export interface FkLink {
 
 /**
  * Does the dialect have a boolean type that reads `true` / `false`? MySQL booleans are
- * TINYINT(1), SQLite stores them as integers and SQL Server's are `bit`: they match 1 / 0.
+ * TINYINT(1), SQLite stores them as integers and SQL Server's are `bit`: they match 1 / 0. ClickHouse has `Bool`, written true / false.
  */
-const BOOLEAN_TYPE: Record<Dialect, boolean> = { postgres: true, mySql: false, sqlite: false, sqlServer: false };
+const BOOLEAN_TYPE: Record<Dialect, boolean> = { postgres: true, mySql: false, sqlite: false, sqlServer: false, clickHouse: true };
 
 /**
  * The text an `eq` filter binds for a loaded value (the backend casts it to the column's
