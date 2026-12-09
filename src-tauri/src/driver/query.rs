@@ -333,6 +333,11 @@ fn invalid(msg: impl Into<String>) -> AppError {
     AppError::new(ErrorKind::Invalid, msg)
 }
 
+/// A range filter (`<`, `>`, `<=`, `>=`, BETWEEN) on a ClickHouse composite column (an
+/// array, a tuple, a map…): refused, its values are compared as text only.
+pub const UNORDERED_TYPE: &str =
+    "values of this type can only be compared for equality or matched as text";
+
 fn known_column(info: &TableInfo, name: &str) -> AppResult<()> {
     match info.column(name) {
         Some(_) => Ok(()),
@@ -428,11 +433,67 @@ fn base_name(lower: &str) -> &str {
     lower.split(['(', ' ']).next().unwrap_or("")
 }
 
-/// A ClickHouse text type without `Nullable` / `LowCardinality` (`ColumnInfo::base_type`):
-/// `String` or `FixedString(N)`, the types its `LIKE` takes as they are.
+/// A ClickHouse type without its `Nullable(…)` / `LowCardinality(…)` wrappers (Task 8 gives
+/// `ColumnInfo::base_type` without them already; unwrapped here again so a wrapped type is
+/// never taken for a plain one).
+fn clickhouse_unwrapped(type_name: &str) -> &str {
+    let mut t = type_name.trim();
+    loop {
+        let inner = ["Nullable(", "LowCardinality("]
+            .iter()
+            .find_map(|w| t.strip_prefix(w).and_then(|rest| rest.strip_suffix(')')));
+        match inner {
+            Some(inner) => t = inner.trim(),
+            None => return t,
+        }
+    }
+}
+
+/// `String`: the one ClickHouse type whose `LIKE` reads the column as the grid shows it.
+/// `FixedString(N)` keeps its zero padding (`abc` in a `FixedString(8)` does not match
+/// `'%abc'`), so it goes through `toString`, which drops the padding.
 fn clickhouse_text(base_type: &str) -> bool {
-    let t = base_type.trim();
-    t == "String" || t.starts_with("FixedString(")
+    clickhouse_unwrapped(base_type) == "String"
+}
+
+/// A ClickHouse composite type (`Array`, `Tuple`, `Map`, `Nested`, `JSON` / `Object`,
+/// `Variant`, `Dynamic`, the geo types, an aggregate state). A typed parameter of such a
+/// type is read as a literal without the escaped format's unescaping, so a value holding a
+/// backslash would be read wrongly: such a column is compared through its text.
+fn clickhouse_composite(base_type: &str) -> bool {
+    let t = clickhouse_unwrapped(base_type);
+    let head = t.split('(').next().unwrap_or("").trim();
+    matches!(
+        head,
+        "Array"
+            | "Tuple"
+            | "Map"
+            | "Nested"
+            | "JSON"
+            | "Object"
+            | "Variant"
+            | "Dynamic"
+            | "AggregateFunction"
+            | "Point"
+            | "Ring"
+            | "LineString"
+            | "MultiLineString"
+            | "Polygon"
+            | "MultiPolygon"
+    )
+}
+
+/// A ClickHouse column whose equality filters (`=`, `<>`, IN, NOT IN) compare its text
+/// (`toString(c)`) with `{pN:String}`, so that what is on screen is what matches: composite
+/// types (see [`clickhouse_composite`]); `Float32` / `Float64` / `BFloat16`, whose typed
+/// equality misses values the server displays (verified on 25.8: about a third of random
+/// doubles, `3.4028233e38` as a `Float32`), while their `toString` is the displayed text;
+/// `FixedString(N)`, whose text drops the zero padding the grid does not show.
+fn clickhouse_loose(base_type: &str) -> bool {
+    let t = clickhouse_unwrapped(base_type);
+    clickhouse_composite(t)
+        || matches!(t, "Float32" | "Float64" | "BFloat16")
+        || t.starts_with("FixedString(")
 }
 
 /// SQL Server date and time types, read as text in the form the grid shows
@@ -552,9 +613,8 @@ impl Builder {
         match self.d {
             Dialect::Sqlite => sqlite_without_affinity(&column.type_name),
             Dialect::MySql => mysql_single_float(&column.base_type),
-            // ClickHouse prints a float as the shortest text that reads back to it, and the
-            // parameter is parsed in the column's own float type: equality holds.
-            Dialect::Postgres | Dialect::SqlServer | Dialect::ClickHouse => false,
+            Dialect::ClickHouse => clickhouse_loose(&column.base_type),
+            Dialect::Postgres | Dialect::SqlServer => false,
         }
     }
 
@@ -574,6 +634,17 @@ impl Builder {
         not: bool,
     ) -> String {
         let not_kw = if not { "NOT " } else { "" };
+        if self.d == Dialect::ClickHouse {
+            // The column's text against bound text: `toString(c) IN ({p1:String}, …)`, exact
+            // for every composite, float and FixedString value the grid shows.
+            let lhs = self.as_text(q, &column.base_type);
+            let list: Vec<String> = values.iter().map(|v| self.bind(v)).collect();
+            return match list.as_slice() {
+                [one] if not => format!("{lhs} <> {one}"),
+                [one] => format!("{lhs} = {one}"),
+                _ => format!("{lhs} {not_kw}IN ({})", list.join(", ")),
+            };
+        }
         if self.d == Dialect::Sqlite {
             let mut list = Vec::with_capacity(values.len() * 2);
             for v in values {
@@ -717,6 +788,12 @@ impl Builder {
         let q = quote_ident(self.d, col);
         let v = &f.values;
         use FilterOp::*;
+        if self.d == Dialect::ClickHouse
+            && clickhouse_composite(ty)
+            && matches!(f.op, Lt | Gt | Lte | Gte | Between | NotBetween)
+        {
+            return Err(invalid(format!("filter on {col}: {UNORDERED_TYPE}")));
+        }
         Ok(match f.op {
             Eq | Neq | In | NotIn if self.loose_column(column) => {
                 let values = if matches!(f.op, Eq | Neq) {
@@ -2760,8 +2837,11 @@ mod tests {
         let (w, p) = ch_where(vec![f("name", FilterOp::Like, &["a%"])]);
         assert_eq!(w, "`name` LIKE {p1:String}");
         assert_eq!(p, texts(&["a%"]));
+        // FixedString keeps its zero padding: through toString, which drops it.
         let (w, _) = ch_where(vec![f("code", FilterOp::NotLike, &["a_"])]);
-        assert_eq!(w, "`code` NOT LIKE {p1:String}");
+        assert_eq!(w, "toString(`code`) NOT LIKE {p1:String}");
+        let (w, _) = ch_where(vec![f("code", FilterOp::Contains, &["bc"])]);
+        assert_eq!(w, "toString(`code`) LIKE concat('%', {p1:String}, '%')");
         // LIKE takes String and FixedString only: anything else through toString.
         let (w, _) = ch_where(vec![f("user_id", FilterOp::Like, &["12%"])]);
         assert_eq!(w, "toString(`user_id`) LIKE {p1:String}");
@@ -2987,5 +3067,164 @@ mod tests {
         ] {
             assert!(!is_binary(Dialect::ClickHouse, t), "{t}");
         }
+    }
+
+    /// `ch_info()` plus one column of type `ty` (its base type the same) named `c`.
+    fn ch_with(ty: &str) -> TableInfo {
+        let mut info = ch_info();
+        info.columns.push(ch_column("c", ty, ty));
+        info
+    }
+
+    fn ch_where_on(info: &TableInfo, filters: Vec<Filter>) -> AppResult<(String, Vec<SqlParam>)> {
+        let s = build_page(Dialect::ClickHouse, info, &ch_req(filters))?;
+        let start = s.sql.find(" WHERE ").expect("a WHERE clause") + " WHERE ".len();
+        let end = s.sql.find(" ORDER BY ").unwrap_or(s.sql.len());
+        Ok((s.sql[start..end].to_string(), s.params))
+    }
+
+    #[test]
+    fn clickhouse_unwraps_nullable_and_low_cardinality() {
+        for (t, want) in [
+            ("String", "String"),
+            ("LowCardinality(Nullable(String))", "String"),
+            ("Nullable(Array(String))", "Array(String)"),
+            (" Nullable( Float64 ) ", "Float64"),
+            ("Array(Nullable(String))", "Array(Nullable(String))"),
+        ] {
+            assert_eq!(clickhouse_unwrapped(t), want, "{t}");
+        }
+        assert!(clickhouse_text("LowCardinality(Nullable(String))"));
+        assert!(!clickhouse_text("FixedString(8)"));
+        assert!(clickhouse_composite("Nullable(Array(String))"));
+        assert!(!clickhouse_composite("Nullable(String)"));
+        assert!(clickhouse_loose("Nullable(Float32)"));
+        assert!(!clickhouse_loose("Decimal(38, 10)"));
+        assert!(!clickhouse_loose("DateTime64(9, 'Europe/Paris')"));
+    }
+
+    #[test]
+    fn clickhouse_composites_compare_as_text() {
+        // A typed composite parameter is read as a literal without unescaping: a backslash
+        // in the value would be doubled. The column's text against bound text instead.
+        for ty in [
+            "Array(String)",
+            "Nullable(Array(String))",
+            "Tuple(UInt8, String)",
+            "Map(String, UInt64)",
+            "Nested(a UInt8, b String)",
+            "JSON",
+            "Object('json')",
+            "Variant(String, UInt64)",
+            "Dynamic",
+            "Point",
+            "MultiPolygon",
+        ] {
+            let info = ch_with(ty);
+            let values = [r"(0,'\\')", r"['\\N']", "(3,'a\tb')", r"['a','b\'c','x,y]','\\']"];
+            let (w, p) = ch_where_on(&info, vec![f("c", FilterOp::Eq, &values[..1])]).unwrap();
+            assert_eq!(w, "toString(`c`) = {p1:String}", "{ty}");
+            assert_eq!(p, texts(&values[..1]), "{ty}");
+            let (w, _) = ch_where_on(&info, vec![f("c", FilterOp::Neq, &values[..1])]).unwrap();
+            assert_eq!(w, "toString(`c`) <> {p1:String}", "{ty}");
+            let (w, p) = ch_where_on(&info, vec![f("c", FilterOp::In, &values)]).unwrap();
+            assert_eq!(
+                w,
+                "toString(`c`) IN ({p1:String}, {p2:String}, {p3:String}, {p4:String})",
+                "{ty}"
+            );
+            // The values are bound as typed, never rewritten.
+            assert_eq!(p, texts(&values), "{ty}");
+            let (w, _) = ch_where_on(&info, vec![f("c", FilterOp::NotIn, &values[..2])]).unwrap();
+            assert_eq!(w, "toString(`c`) NOT IN ({p1:String}, {p2:String})", "{ty}");
+            let (w, _) = ch_where_on(&info, vec![f("c", FilterOp::Contains, &["x"])]).unwrap();
+            assert!(w.starts_with("toString(`c`) LIKE concat("), "{ty}: {w}");
+            let (w, _) = ch_where_on(&info, vec![f("c", FilterOp::IsNull, &[])]).unwrap();
+            assert_eq!(w, "`c` IS NULL", "{ty}");
+            // No order between such values: range filters are refused.
+            for (op, vals) in [
+                (FilterOp::Lt, &["1"][..]),
+                (FilterOp::Gt, &["1"][..]),
+                (FilterOp::Lte, &["1"][..]),
+                (FilterOp::Gte, &["1"][..]),
+                (FilterOp::Between, &["1", "2"][..]),
+                (FilterOp::NotBetween, &["1", "2"][..]),
+            ] {
+                let e = ch_where_on(&info, vec![f("c", op, vals)]).unwrap_err();
+                assert_eq!(e.kind, ErrorKind::Invalid, "{ty} {op:?}");
+                assert_eq!(e.message, format!("filter on c: {UNORDERED_TYPE}"), "{ty} {op:?}");
+            }
+        }
+        // The filter bar's preview shows the text compared.
+        let w = where_preview(
+            Dialect::ClickHouse,
+            &ch_with("Tuple(UInt8, String)"),
+            &[f("c", FilterOp::Eq, &[r"(0,'\\')"])],
+            FilterCombine::And,
+        )
+        .unwrap();
+        assert_eq!(w.sql, "WHERE toString(`c`) = {p1:String}");
+        assert_eq!(w.display, r"WHERE toString(`c`) = '(0,\'\\\\\')'");
+    }
+
+    #[test]
+    fn clickhouse_floats_compare_as_text_for_equality() {
+        // Typed equality misses values the server displays; their text does not. Range
+        // filters keep the typed parameter (an order between numbers is what they ask).
+        for ty in ["Float64", "Float32", "BFloat16", "Nullable(Float64)"] {
+            let info = ch_with(ty);
+            let (w, p) =
+                ch_where_on(&info, vec![f("c", FilterOp::Eq, &["3.4028233e38"])]).unwrap();
+            assert_eq!(w, "toString(`c`) = {p1:String}", "{ty}");
+            assert_eq!(p, texts(&["3.4028233e38"]), "{ty}");
+            let (w, _) = ch_where_on(&info, vec![f("c", FilterOp::In, &["0.1", "nan"])]).unwrap();
+            assert_eq!(w, "toString(`c`) IN ({p1:String}, {p2:String})", "{ty}");
+            let (w, _) = ch_where_on(&info, vec![f("c", FilterOp::Lt, &["0.5"])]).unwrap();
+            assert_eq!(w, format!("`c` < {{p1:{ty}}}"), "{ty}");
+            let (w, _) =
+                ch_where_on(&info, vec![f("c", FilterOp::Between, &["1e15", "1e22"])]).unwrap();
+            assert_eq!(w, format!("`c` BETWEEN {{p1:{ty}}} AND {{p2:{ty}}}"), "{ty}");
+        }
+        // Decimals are exact: typed.
+        let (w, _) = ch_where(vec![f("price", FilterOp::Eq, &["1.5"])]);
+        assert_eq!(w, "`price` = {p1:Decimal(18, 4)}");
+    }
+
+    #[test]
+    fn clickhouse_fixed_string_compares_as_text() {
+        // `abc` in a FixedString(4) is stored `abc\0`; the grid shows `abc`.
+        let (w, p) = ch_where(vec![f("code", FilterOp::Eq, &["abc"])]);
+        assert_eq!(w, "toString(`code`) = {p1:String}");
+        assert_eq!(p, texts(&["abc"]));
+        let (w, _) = ch_where(vec![f("code", FilterOp::Like, &["%bc"])]);
+        assert_eq!(w, "toString(`code`) LIKE {p1:String}");
+        let (w, _) = ch_where(vec![f("code", FilterOp::Ilike, &["AB%"])]);
+        assert_eq!(w, "toString(`code`) ILIKE {p1:String}");
+        // Ranges keep the typed form.
+        let (w, _) = ch_where(vec![f("code", FilterOp::Gte, &["ab"])]);
+        assert_eq!(w, "`code` >= {p1:FixedString(4)}");
+        // `String` stays bare (a prefix pattern can use the key).
+        let (w, _) = ch_where(vec![f("name", FilterOp::Eq, &["x"])]);
+        assert_eq!(w, "`name` = {p1:String}");
+    }
+
+    #[test]
+    fn clickhouse_datetime_equality_stays_typed() {
+        // Decision: equality on a DateTime / DateTime64 stays typed (the sorting key's index
+        // keeps working, and `2026-12-08 10:30:00` finds a `.000` value). Limit, said in the
+        // PR: in the hour a time zone's clocks go back, one local text names two instants,
+        // and the typed parameter reads it as one of them, so the filter matches that one.
+        let info = ch_with("DateTime64(9, 'Europe/Paris')");
+        let (w, p) = ch_where_on(
+            &info,
+            vec![f("c", FilterOp::Eq, &["2026-10-25 02:30:00.000000000"])],
+        )
+        .unwrap();
+        assert_eq!(w, "`c` = {p1:DateTime64(9, 'Europe/Paris')}");
+        assert_eq!(p, texts(&["2026-10-25 02:30:00.000000000"]));
+        let info = ch_with("DateTime('Europe/Paris')");
+        let (w, _) =
+            ch_where_on(&info, vec![f("c", FilterOp::In, &["2026-10-25 02:30:00"])]).unwrap();
+        assert_eq!(w, "`c` IN ({p1:DateTime('Europe/Paris')})");
     }
 }
