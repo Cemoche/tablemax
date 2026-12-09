@@ -2535,7 +2535,8 @@ fn normalize_default(
 ///
 /// Display only: never used to restate a column in DDL (`ddl/mysql.rs` builds
 /// `MyColumnDef` from the raw `COLUMN_TYPE`).
-pub(crate) fn integer_type(column_type: &str) -> String {
+#[doc(hidden)]
+pub fn integer_type(column_type: &str) -> String {
     let Some((base, rest)) = column_type.split_once('(') else {
         return column_type.to_string();
     };
@@ -2736,6 +2737,179 @@ struct MyIndex {
     expression: bool,
 }
 
+// ---- Reads of one database or one of its tables in `information_schema` ----
+//
+// MariaDB fills an `information_schema` table from the constants written against THAT
+// table (its WHERE clause, or the ON clause of an inner join); without one it reads every
+// database of the server, opening the definition of every table. A constant in the ON
+// clause of an outer join is not one, and neither is an equality with a column of the
+// other table (`r.CONSTRAINT_SCHEMA = k.CONSTRAINT_SCHEMA`), even when that column has a
+// constant of its own (#523). MySQL 8 reads its data dictionary through indexes either way.
+
+/// Tables and views of a database (`list_objects`).
+const LIST_OBJECTS_SQL: &str = "SELECT CAST(TABLE_NAME AS CHAR), CAST(TABLE_TYPE AS CHAR) \
+     FROM information_schema.TABLES WHERE TABLE_SCHEMA = ?";
+
+/// The server's row estimate of one table (`count_rows`); NULL for a view.
+const TABLE_ROWS_SQL: &str = "SELECT TABLE_ROWS FROM information_schema.TABLES \
+     WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?";
+
+/// The completion catalog of a database (`catalog`): one row for each table and view
+/// (its type, no column), then one for each of its columns, in definition order. A union,
+/// not `TABLES LEFT JOIN COLUMNS` (which kept objects without columns, such as a view whose
+/// base table was dropped): MariaDB read the columns of every database for the inner side
+/// of that join. `COLUMNS` also lists the columns of objects that are neither a table nor a
+/// view (sequences, system-versioned tables): the reader drops those.
+const CATALOG_SQL: &str = "SELECT CAST(TABLE_NAME AS CHAR) AS t, CAST(TABLE_TYPE AS CHAR) AS ty, \
+     NULL AS c, NULL AS ct, 0 AS pos \
+     FROM information_schema.TABLES \
+     WHERE TABLE_SCHEMA = ? AND BINARY TABLE_SCHEMA = BINARY ? \
+     AND TABLE_TYPE IN ('BASE TABLE', 'VIEW') \
+     UNION ALL \
+     SELECT CAST(TABLE_NAME AS CHAR), NULL, CAST(COLUMN_NAME AS CHAR), \
+     CAST(COLUMN_TYPE AS CHAR), ORDINAL_POSITION \
+     FROM information_schema.COLUMNS \
+     WHERE TABLE_SCHEMA = ? AND BINARY TABLE_SCHEMA = BINARY ? \
+     ORDER BY BINARY t, pos";
+
+/// The type and engine of one object (`table_info`).
+const TABLE_KIND_SQL: &str = "SELECT CAST(TABLE_TYPE AS CHAR), CAST(ENGINE AS CHAR) \
+     FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?";
+
+/// The columns of one table, in definition order (`table_info`).
+const COLUMNS_SQL: &str = "SELECT CAST(COLUMN_NAME AS CHAR), CAST(COLUMN_TYPE AS CHAR), \
+     CAST(DATA_TYPE AS CHAR), CAST(IS_NULLABLE AS CHAR), \
+     CAST(COLUMN_DEFAULT AS CHAR), CAST(EXTRA AS CHAR), CAST(COLUMN_COMMENT AS CHAR) \
+     FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? \
+     ORDER BY ORDINAL_POSITION";
+
+/// The key parts of one table's indexes, in key order (`table_info`), with what this
+/// server can tell of them ([`statistics_reads`]).
+fn indexes_sql(mariadb: bool, version: (u32, u32, u32)) -> String {
+    let (expression, hidden) = statistics_reads(mariadb, version);
+    format!(
+        "SELECT CAST(INDEX_NAME AS CHAR), CAST(NON_UNIQUE AS SIGNED), \
+         CAST(COLUMN_NAME AS CHAR), {expression}, CAST(SUB_PART AS SIGNED), \
+         CAST(COLLATION AS CHAR), CAST(INDEX_TYPE AS CHAR), {hidden} \
+         FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? \
+         ORDER BY INDEX_NAME, SEQ_IN_INDEX"
+    )
+}
+
+/// The foreign keys of one table, one row per column in key order (`table_info`). Both
+/// views get the database and the table as parameters of their own: joined on
+/// `r.CONSTRAINT_SCHEMA = k.CONSTRAINT_SCHEMA AND r.TABLE_NAME = k.TABLE_NAME`, MariaDB
+/// read the keys of every database for `r`. A key's schema is always its table's.
+const FOREIGN_KEYS_SQL: &str = "SELECT CAST(k.CONSTRAINT_NAME AS CHAR), \
+     CAST(k.COLUMN_NAME AS CHAR), \
+     CAST(k.REFERENCED_TABLE_SCHEMA AS CHAR), CAST(k.REFERENCED_TABLE_NAME AS CHAR), \
+     CAST(k.REFERENCED_COLUMN_NAME AS CHAR), CAST(r.UPDATE_RULE AS CHAR), \
+     CAST(r.DELETE_RULE AS CHAR) \
+     FROM information_schema.KEY_COLUMN_USAGE k \
+     JOIN information_schema.REFERENTIAL_CONSTRAINTS r \
+     ON r.CONSTRAINT_SCHEMA = ? AND r.TABLE_NAME = ? \
+     AND r.CONSTRAINT_NAME = k.CONSTRAINT_NAME \
+     WHERE k.TABLE_SCHEMA = ? AND k.TABLE_NAME = ? \
+     AND k.REFERENCED_TABLE_NAME IS NOT NULL \
+     ORDER BY k.CONSTRAINT_NAME, k.ORDINAL_POSITION";
+
+/// Functions and procedures of a database (`list_routines`).
+const ROUTINES_SQL: &str = "SELECT CAST(ROUTINE_NAME AS CHAR), CAST(ROUTINE_TYPE AS CHAR) \
+     FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA = ? \
+     ORDER BY ROUTINE_NAME";
+
+/// What a bound parameter of a [`one_database_reads`] statement is.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadParam {
+    /// The database read.
+    Database,
+    /// A table of that database.
+    Table,
+}
+
+/// Every `information_schema` read of this driver about one database or one of its
+/// tables, as sent to a server of this version: a name, the SQL, and its parameters in
+/// order. For the tests that check what the server reads for them (#523); the schema
+/// graph's are [`GRAPH_STATEMENTS`].
+#[doc(hidden)]
+pub fn one_database_reads(version: &str) -> Vec<(&'static str, String, Vec<ReadParam>)> {
+    use ReadParam::{Database as D, Table as T};
+    let mariadb = version.contains("MariaDB");
+    let mut out = vec![
+        ("list_objects", LIST_OBJECTS_SQL.to_string(), vec![D]),
+        ("count_rows", TABLE_ROWS_SQL.to_string(), vec![D, T]),
+        ("catalog", CATALOG_SQL.to_string(), vec![D, D, D, D]),
+        ("table kind", TABLE_KIND_SQL.to_string(), vec![D, T]),
+        ("columns", COLUMNS_SQL.to_string(), vec![D, T]),
+        (
+            "indexes",
+            indexes_sql(mariadb, version_triple(version)),
+            vec![D, T],
+        ),
+        ("foreign keys", FOREIGN_KEYS_SQL.to_string(), vec![D, T, D, T]),
+        ("routines", ROUTINES_SQL.to_string(), vec![D]),
+    ];
+    if mariadb {
+        out.push(("json checks", JSON_CHECKS_SQL.to_string(), vec![D, T]));
+    }
+    out
+}
+
+#[cfg(test)]
+mod one_database_reads_tests {
+    use super::*;
+    use crate::safety::{StatementClass, classify, star_outside_count};
+
+    const VERSIONS: [&str; 4] = ["8.4.13", "8.0.12", "11.4.14-MariaDB-ubu2404", "10.5.2-MariaDB"];
+
+    /// Each read is one read for the safe-mode classifier, names the columns it reads, and
+    /// binds exactly the parameters it lists, the database first.
+    #[test]
+    fn reads_are_fixed_and_bound() {
+        for version in VERSIONS {
+            for (name, sql, params) in one_database_reads(version) {
+                assert_eq!(classify(Dialect::MySql, &sql), StatementClass::Read, "{name}");
+                assert!(!star_outside_count(Dialect::MySql, &sql), "{name}");
+                assert_eq!(sql.matches('?').count(), params.len(), "{name}: {sql}");
+                assert_eq!(params.first(), Some(&ReadParam::Database), "{name}");
+            }
+        }
+    }
+
+    /// Every `information_schema` view a read names gets the database as a constant of its
+    /// own (#523): no outer join, and a schema column is only ever compared with a bound
+    /// parameter, never with a column of the other view.
+    #[test]
+    fn every_view_gets_the_database_as_a_constant() {
+        for version in VERSIONS {
+            for (name, sql, _) in one_database_reads(version) {
+                let views = sql.matches("information_schema.").count();
+                let plain = sql.matches("_SCHEMA = ?").count();
+                let exact = sql.matches("_SCHEMA = BINARY ?").count();
+                assert!(views >= 1, "{name}: {sql}");
+                assert!(plain >= views, "{name}: {sql}");
+                assert_eq!(sql.matches("_SCHEMA = ").count(), plain + exact, "{name}: {sql}");
+                for outer in ["LEFT JOIN", "RIGHT JOIN", "OUTER JOIN", "NATURAL"] {
+                    assert!(!sql.contains(outer), "{outer} in {name}: {sql}");
+                }
+            }
+        }
+        // The one join left is an inner one, each view with the database and the table.
+        let fk = FOREIGN_KEYS_SQL;
+        assert_eq!(fk.matches("JOIN").count(), 1);
+        for part in [
+            "r.CONSTRAINT_SCHEMA = ?",
+            "r.TABLE_NAME = ?",
+            "k.TABLE_SCHEMA = ?",
+            "k.TABLE_NAME = ?",
+        ] {
+            assert_eq!(fk.matches(part).count(), 1, "{part}");
+        }
+        assert_eq!(CATALOG_SQL.matches("JOIN").count(), 0);
+    }
+}
+
 impl MySession {
     /// The database of `obj`, else the session's current one.
     async fn database_of(&self, obj: &ObjectRef) -> AppResult<String> {
@@ -2754,11 +2928,7 @@ impl MySession {
     /// MariaDB SEQUENCE among them (the object list shows none either).
     async fn kind_of(&self, db: &str, name: &str) -> AppResult<(ObjectKind, Option<String>)> {
         let rows: Vec<(String, Option<String>)> = self
-            .exec_rows(
-                "SELECT CAST(TABLE_TYPE AS CHAR), CAST(ENGINE AS CHAR) \
-                 FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?",
-                (db, name),
-            )
+            .exec_rows(TABLE_KIND_SQL, (db, name))
             .await?;
         let Some((ty, engine)) = rows.into_iter().next() else {
             return Err(object_not_found(db, name));
@@ -2781,14 +2951,7 @@ impl MySession {
             Option<String>,
         );
         let rows: Vec<Row7> = self
-            .exec_rows(
-                "SELECT CAST(COLUMN_NAME AS CHAR), CAST(COLUMN_TYPE AS CHAR), \
-                 CAST(DATA_TYPE AS CHAR), CAST(IS_NULLABLE AS CHAR), \
-                 CAST(COLUMN_DEFAULT AS CHAR), CAST(EXTRA AS CHAR), CAST(COLUMN_COMMENT AS CHAR) \
-                 FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? \
-                 ORDER BY ORDINAL_POSITION",
-                (db, name),
-            )
+            .exec_rows(COLUMNS_SQL, (db, name))
             .await?;
         // MariaDB has no JSON type: JSON is LONGTEXT + CHECK (json_valid(`col`)). Read now,
         // it also replaces the table's entry in the result-decoding cache (under the same
@@ -2839,9 +3002,6 @@ impl MySession {
     }
 
     async fn indexes_of(&self, db: &str, name: &str) -> AppResult<Vec<MyIndex>> {
-        // A functional key part (MySQL 8) has no COLUMN_NAME but an EXPRESSION, a column
-        // MariaDB does not have.
-        let (expression, hidden) = statistics_reads(self.mariadb, version_triple(&self.version));
         let hidden_keyword = if self.mariadb { "IGNORED" } else { "INVISIBLE" };
         type IndexRow = (
             String,
@@ -2855,13 +3015,7 @@ impl MySession {
         );
         let rows: Vec<IndexRow> = self
             .exec_rows(
-                &format!(
-                    "SELECT CAST(INDEX_NAME AS CHAR), CAST(NON_UNIQUE AS SIGNED), \
-                     CAST(COLUMN_NAME AS CHAR), {expression}, CAST(SUB_PART AS SIGNED), \
-                     CAST(COLLATION AS CHAR), CAST(INDEX_TYPE AS CHAR), {hidden} \
-                     FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? \
-                     ORDER BY INDEX_NAME, SEQ_IN_INDEX"
-                ),
+                &indexes_sql(self.mariadb, version_triple(&self.version)),
                 (db, name),
             )
             .await?;
@@ -2925,20 +3079,7 @@ impl MySession {
     ) -> AppResult<Vec<ForeignKeyInfo>> {
         type FkRow = (String, String, String, String, String, String, String);
         let rows: Vec<FkRow> = self
-            .exec_rows(
-                "SELECT CAST(k.CONSTRAINT_NAME AS CHAR), CAST(k.COLUMN_NAME AS CHAR), \
-                 CAST(k.REFERENCED_TABLE_SCHEMA AS CHAR), CAST(k.REFERENCED_TABLE_NAME AS CHAR), \
-                 CAST(k.REFERENCED_COLUMN_NAME AS CHAR), CAST(r.UPDATE_RULE AS CHAR), \
-                 CAST(r.DELETE_RULE AS CHAR) \
-                 FROM information_schema.KEY_COLUMN_USAGE k \
-                 JOIN information_schema.REFERENTIAL_CONSTRAINTS r \
-                   ON r.CONSTRAINT_SCHEMA = k.CONSTRAINT_SCHEMA \
-                   AND r.CONSTRAINT_NAME = k.CONSTRAINT_NAME AND r.TABLE_NAME = k.TABLE_NAME \
-                 WHERE k.TABLE_SCHEMA = ? AND k.TABLE_NAME = ? \
-                   AND k.REFERENCED_TABLE_NAME IS NOT NULL \
-                 ORDER BY k.CONSTRAINT_NAME, k.ORDINAL_POSITION",
-                (db, name),
-            )
+            .exec_rows(FOREIGN_KEYS_SQL, (db, name, db, name))
             .await?;
         let mut out: Vec<ForeignKeyInfo> = Vec::new();
         for (fk, column, ref_schema, ref_table, ref_column, on_update, on_delete) in rows {
@@ -3537,11 +3678,7 @@ impl SessionBase for MySession {
             }
         };
         let rows: Vec<(String, String)> = self
-            .exec_rows(
-                "SELECT CAST(TABLE_NAME AS CHAR), CAST(TABLE_TYPE AS CHAR) \
-                 FROM information_schema.TABLES WHERE TABLE_SCHEMA = ?",
-                (db.clone(),),
-            )
+            .exec_rows(LIST_OBJECTS_SQL, (db.clone(),))
             .await?;
         let mut out: Vec<DbObject> = rows
             .into_iter()
@@ -3566,11 +3703,7 @@ impl SessionBase for MySession {
         if let Some(schema) = &obj.schema {
             // TABLE_ROWS is NULL for views: fall through to the exact count.
             let rows: Vec<(Option<u64>,)> = self
-                .exec_rows(
-                    "SELECT TABLE_ROWS FROM information_schema.TABLES \
-                     WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?",
-                    (schema.clone(), obj.name.clone()),
-                )
+                .exec_rows(TABLE_ROWS_SQL, (schema.clone(), obj.name.clone()))
                 .await?;
             if let Some((Some(est),)) = rows.into_iter().next()
                 && est > exact_threshold
@@ -3610,37 +3743,41 @@ impl SessionBase for MySession {
 
     async fn catalog(&self, schema: Option<&str>) -> AppResult<Catalog> {
         let db = self.schema_or_current(schema).await?;
-        // One query; LEFT JOIN keeps column-less objects.
-        let rows: Vec<(String, String, Option<String>, Option<String>)> = self
-            .exec_rows(
-                "SELECT CAST(t.TABLE_NAME AS CHAR), CAST(t.TABLE_TYPE AS CHAR), \
-                 CAST(c.COLUMN_NAME AS CHAR), CAST(c.COLUMN_TYPE AS CHAR) \
-                 FROM information_schema.TABLES t \
-                 LEFT JOIN information_schema.COLUMNS c \
-                 ON c.TABLE_SCHEMA = t.TABLE_SCHEMA AND c.TABLE_NAME = t.TABLE_NAME \
-                 AND BINARY c.TABLE_NAME = BINARY t.TABLE_NAME \
-                 AND BINARY c.TABLE_SCHEMA = BINARY t.TABLE_SCHEMA \
-                 WHERE t.TABLE_SCHEMA = ? AND BINARY t.TABLE_SCHEMA = BINARY ? \
-                 AND t.TABLE_TYPE IN ('BASE TABLE', 'VIEW') \
-                 ORDER BY BINARY t.TABLE_NAME, c.ORDINAL_POSITION",
-                (db.clone(), db.clone()),
-            )
+        // Table, type, column, column type; the last value only sorts the rows.
+        type CatalogRow = (String, Option<String>, Option<String>, Option<String>, Value);
+        let rows: Vec<CatalogRow> = self
+            .exec_rows(CATALOG_SQL, (db.clone(), db.clone(), db.clone(), db.clone()))
             .await?;
-        Ok(group_rows(
-            Some(db),
-            rows.into_iter().map(|(table, ty, name, col_type)| {
-                let kind = if ty == "VIEW" {
-                    ObjectKind::View
-                } else {
-                    ObjectKind::Table
-                };
-                let col = name.map(|name| CatalogColumn {
-                    name,
-                    type_name: integer_type(&col_type.unwrap_or_default()),
-                });
-                (table, kind, col)
-            }),
-        ))
+        // Each table or view comes right before its columns (same exact name, position 0
+        // first); a column whose object was not listed belongs to something else.
+        let mut listed: Option<(String, ObjectKind)> = None;
+        let mut grouped = Vec::with_capacity(rows.len());
+        for (table, ty, column, col_type, _position) in rows {
+            match (ty, column) {
+                (Some(ty), _) => {
+                    let kind = if ty == "VIEW" {
+                        ObjectKind::View
+                    } else {
+                        ObjectKind::Table
+                    };
+                    listed = Some((table.clone(), kind));
+                    grouped.push((table, kind, None));
+                }
+                (None, Some(name)) => {
+                    if let Some((owner, kind)) = &listed
+                        && *owner == table
+                    {
+                        let col = CatalogColumn {
+                            name,
+                            type_name: integer_type(&col_type.unwrap_or_default()),
+                        };
+                        grouped.push((table, *kind, Some(col)));
+                    }
+                }
+                (None, None) => {}
+            }
+        }
+        Ok(group_rows(Some(db), grouped))
     }
 
     async fn list_databases(&self) -> AppResult<Vec<String>> {
@@ -3810,12 +3947,7 @@ impl Session for MySession {
     async fn list_routines(&self, schema: Option<&str>) -> AppResult<Vec<DbRoutine>> {
         let db = self.schema_or_current(schema).await?;
         let rows: Vec<(String, String)> = self
-            .exec_rows(
-                "SELECT CAST(ROUTINE_NAME AS CHAR), CAST(ROUTINE_TYPE AS CHAR) \
-                 FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA = ? \
-                 ORDER BY ROUTINE_NAME",
-                (db.clone(),),
-            )
+            .exec_rows(ROUTINES_SQL, (db.clone(),))
             .await?;
         Ok(rows
             .into_iter()
