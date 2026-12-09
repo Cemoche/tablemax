@@ -157,12 +157,16 @@ export function HistoryPanel({ workspace }: { workspace: Workspace }) {
           label={H.menuLabel}
           anchor={menu.anchor}
           items={menuItems(menu.entry)}
-          onClose={(reason) => {
+          onClose={(reason, pressed) => {
             setMenu(null);
             const { trigger } = menu;
-            restoreFocusOnClose(reason, () => {
-              if (trigger.isConnected) trigger.focus();
-            });
+            restoreFocusOnClose(
+              reason,
+              () => {
+                if (trigger.isConnected) trigger.focus();
+              },
+              pressed,
+            );
           }}
         />
       )}

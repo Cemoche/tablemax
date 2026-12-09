@@ -773,6 +773,13 @@ pub fn window_is_maximized(window: tauri::Window) -> AppResult<bool> {
     window.is_maximized().map_err(window_error)
 }
 
+/// Whether the window is in full screen. macOS hides the traffic lights there, so the toolbar
+/// takes back the room it leaves for them (`WindowFrame::TrafficLights`).
+#[tauri::command]
+pub fn window_is_fullscreen(window: tauri::Window) -> AppResult<bool> {
+    window.is_fullscreen().map_err(window_error)
+}
+
 /// Starts moving the window with the mouse button held on the toolbar.
 #[tauri::command]
 pub fn window_start_drag(window: tauri::Window) -> AppResult<()> {
@@ -795,8 +802,8 @@ pub fn window_close(window: tauri::Window) -> AppResult<()> {
 }
 
 /// The config `setup` builds the main window from (#153): the shipped one (`"create": false`
-/// in tauri.conf.json, so Tauri does not build it first), with the system title bar when the
-/// settings ask for it. Built that way the window has its title bar from its first frame,
+/// in tauri.conf.json, so Tauri does not build it first), with the title bar the settings ask
+/// for (`apply_title_bar`). Built that way the window has its title bar from its first frame,
 /// instead of `set_decorations(true)` after it shows. On Wayland that is more than a flash:
 /// tao gives a window built undecorated an empty client-side titlebar widget
 /// (`platform_impl/linux/window.rs`), which a later `set_decorated(true)` keeps.
@@ -804,9 +811,100 @@ pub fn main_window_config(
     windows: &[tauri::utils::config::WindowConfig],
     settings: &Settings,
 ) -> Option<tauri::utils::config::WindowConfig> {
+    main_window_config_for(windows, settings, cfg!(target_os = "macos"))
+}
+
+/// `main_window_config` for a given system (`macos`: a parameter, so the tests cover both
+/// branches wherever they run).
+pub fn main_window_config_for(
+    windows: &[tauri::utils::config::WindowConfig],
+    settings: &Settings,
+    macos: bool,
+) -> Option<tauri::utils::config::WindowConfig> {
     let mut config = windows.iter().find(|w| w.label == "main")?.clone();
-    config.decorations = settings.use_system_title_bar;
+    apply_title_bar(&mut config, settings, macos);
     Some(config)
+}
+
+// ---- Title bar of a window, per system (#153, macOS: #158) ----
+
+/// Height of the toolbar at interface size 100 %, in points: `h-13` of
+/// `src/features/chrome/AppToolbar.tsx` (pinned by `toolbar_height_matches_the_frontend`).
+pub const TOOLBAR_HEIGHT: f64 = 52.0;
+
+/// macOS: left edge of the close button, in points from the window's left edge. With the
+/// three buttons 20 points apart they end 74 points in; the toolbar keeps that side free
+/// (`TRAFFIC_LIGHTS_INSET` in `src/features/chrome/toolbarStyles.ts`).
+pub const TRAFFIC_LIGHTS_X: f64 = 20.0;
+
+/// macOS: height of the frame AppKit gives a traffic light button, in points.
+const TRAFFIC_LIGHT_HEIGHT: f64 = 16.0;
+
+/// macOS: where the traffic lights go so that they sit in the middle of the toolbar drawn at
+/// interface size `scale` (the webview's zoom: the toolbar is `TOOLBAR_HEIGHT * scale` points
+/// high, the lights keep their size). tao makes the title bar `y` points higher than the
+/// buttons and AppKit centres them in it (`inset_traffic_lights` in tao's
+/// `platform_impl/macos/view.rs`), so `y` is the toolbar's height minus a button's, rounded
+/// to half a point: (20, 36) at 100 %, which `tauri.macos.conf.json` repeats.
+pub fn traffic_light_position(scale: f32) -> tauri::utils::config::LogicalPosition {
+    let toolbar = TOOLBAR_HEIGHT * f64::from(settings::clamp_interface_scale(scale));
+    tauri::utils::config::LogicalPosition {
+        x: TRAFFIC_LIGHTS_X,
+        y: ((toolbar - TRAFFIC_LIGHT_HEIGHT) * 2.0).round() / 2.0,
+    }
+}
+
+/// Gives `config` the title bar the settings ask for. Every window must be built from a
+/// config that went through here (`main_window_config` does it; a window opened later starts
+/// from that config, or calls this on its own), so that all of them get the same frame.
+/// Applying it twice changes nothing:
+/// - Linux and Windows: no decorations, the toolbar is the title bar and draws the window
+///   buttons; with "Use system title bar", the system decorations.
+/// - macOS: always decorated, because a window without decorations has no traffic lights.
+///   The title bar is an overlay on the toolbar, without its title, and the traffic lights
+///   sit in the toolbar (`traffic_light_position`, for the saved interface size: a size
+///   changed later moves the toolbar's middle, the lights follow at the next start); with
+///   "Use system title bar", the standard title bar.
+///
+/// `macos` is a parameter so the tests cover both branches on every system.
+pub fn apply_title_bar(config: &mut tauri::utils::config::WindowConfig, settings: &Settings, macos: bool) {
+    if !macos {
+        config.decorations = settings.use_system_title_bar;
+        return;
+    }
+    config.decorations = true;
+    if settings.use_system_title_bar {
+        config.title_bar_style = tauri::TitleBarStyle::Visible;
+        config.hidden_title = false;
+        config.traffic_light_position = None;
+    } else {
+        config.title_bar_style = tauri::TitleBarStyle::Overlay;
+        config.hidden_title = true;
+        config.traffic_light_position = Some(traffic_light_position(settings.interface_scale));
+    }
+}
+
+/// What frames a window built from a config, as its page must know it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowFrame {
+    /// No decorations: the toolbar is the title bar and draws the window buttons.
+    Frameless,
+    /// The system title bar: the toolbar is only a toolbar.
+    SystemTitleBar,
+    /// macOS: the toolbar is the title bar, under the native traffic lights it leaves room for.
+    TrafficLights,
+}
+
+/// The frame `config` gives its window. The title bar style only counts on macOS (`macos`):
+/// the other systems ignore it.
+pub fn window_frame(config: &tauri::utils::config::WindowConfig, macos: bool) -> WindowFrame {
+    if !config.decorations {
+        WindowFrame::Frameless
+    } else if macos && config.title_bar_style == tauri::TitleBarStyle::Overlay {
+        WindowFrame::TrafficLights
+    } else {
+        WindowFrame::SystemTitleBar
+    }
 }
 
 /// The page-side name of the title bar a window was built with (`title_bar_script`), read by
@@ -814,21 +912,46 @@ pub fn main_window_config(
 pub const TITLE_BAR_GLOBAL: &str = "__TABLEMAX_SYSTEM_TITLE_BAR__";
 
 /// The initialization script that tells a window's page, before any of its scripts runs,
-/// whether the window has the system title bar (`decorations`): the page draws its own title
-/// bar only on a frameless window, from its first frame, whatever its settings load does.
-pub fn title_bar_script(decorations: bool) -> String {
-    format!("Object.defineProperty(window, {TITLE_BAR_GLOBAL:?}, {{ value: {decorations} }});")
+/// whether the window has the system title bar: the page draws its own title bar only
+/// without one, from its first frame, whatever its settings load does.
+pub fn title_bar_script(system_title_bar: bool) -> String {
+    format!("Object.defineProperty(window, {TITLE_BAR_GLOBAL:?}, {{ value: {system_title_bar} }});")
 }
 
-/// Builds a window from `config`, its page told which title bar it has (`title_bar_script`).
-/// Every window goes through here, so none shows two title bars or none at all (#153).
+/// The page-side name set on a window built with the native traffic lights over its toolbar
+/// (`traffic_lights_script`), read by `src/lib/windowFrame.ts` (pinned by
+/// `traffic_lights_global_matches_the_frontend`).
+pub const TRAFFIC_LIGHTS_GLOBAL: &str = "__TABLEMAX_TRAFFIC_LIGHTS__";
+
+/// The initialization script of a window built with the native traffic lights
+/// (`WindowFrame::TrafficLights`): its page draws no window buttons and keeps the toolbar's
+/// left side free for them. The other windows get no such script, and their pages read "no".
+pub fn traffic_lights_script() -> String {
+    format!("Object.defineProperty(window, {TRAFFIC_LIGHTS_GLOBAL:?}, {{ value: true }});")
+}
+
+/// The initialization scripts of a window with `frame`: what its page reads to draw the
+/// right title bar from its first frame (`src/lib/windowFrame.ts`).
+pub fn window_frame_scripts(frame: WindowFrame) -> Vec<String> {
+    let mut scripts = vec![title_bar_script(frame == WindowFrame::SystemTitleBar)];
+    if frame == WindowFrame::TrafficLights {
+        scripts.push(traffic_lights_script());
+    }
+    scripts
+}
+
+/// Builds a window from `config`, its page told which frame it has (`window_frame_scripts`).
+/// Every window goes through here, so none shows two title bars or none at all (#153), nor
+/// our window buttons beside the traffic lights (#158).
 pub fn build_window<R: tauri::Runtime, M: Manager<R>>(
     manager: &M,
     config: &tauri::utils::config::WindowConfig,
 ) -> tauri::Result<tauri::WebviewWindow<R>> {
-    tauri::WebviewWindowBuilder::from_config(manager, config)?
-        .initialization_script(title_bar_script(config.decorations))
-        .build()
+    let mut builder = tauri::WebviewWindowBuilder::from_config(manager, config)?;
+    for script in window_frame_scripts(window_frame(config, cfg!(target_os = "macos"))) {
+        builder = builder.initialization_script(script);
+    }
+    builder.build()
 }
 
 /// At startup, before the page shows: the saved interface size (no visible zoom jump; the
@@ -918,10 +1041,20 @@ mod tests {
     #[derive(Debug, PartialEq, serde::Deserialize)]
     struct Mirror(String);
 
+    fn windows_of(conf: &str) -> Vec<tauri::utils::config::WindowConfig> {
+        let conf: serde_json::Value = serde_json::from_str(conf).unwrap();
+        serde_json::from_value(conf["app"]["windows"].clone()).unwrap()
+    }
+
     /// The windows of the shipped `tauri.conf.json`.
     fn shipped_windows() -> Vec<tauri::utils::config::WindowConfig> {
-        let conf: serde_json::Value = serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
-        serde_json::from_value(conf["app"]["windows"].clone()).unwrap()
+        windows_of(include_str!("../tauri.conf.json"))
+    }
+
+    /// The windows on macOS: `tauri.macos.conf.json` replaces the whole `app.windows` list
+    /// of the base file (JSON Merge Patch).
+    fn shipped_macos_windows() -> Vec<tauri::utils::config::WindowConfig> {
+        windows_of(include_str!("../tauri.macos.conf.json"))
     }
 
     #[test]
@@ -948,8 +1081,9 @@ mod tests {
             let main: Vec<_> = windows.iter().filter(|w| w.label == "main").collect();
             assert_eq!(main.len(), 1, "{name}: {windows:?}");
             assert!(!main[0].create, "{name}: the main window needs \"create\": false");
-            // Frameless unless the settings ask for the system title bar.
-            assert!(!main[0].decorations, "{name}");
+            // Frameless unless the settings ask for the system title bar; macOS keeps its
+            // decorations for the traffic lights (`apply_title_bar`).
+            assert_eq!(main[0].decorations, name == "tauri.macos.conf.json", "{name}");
         }
     }
 
@@ -976,15 +1110,23 @@ mod tests {
 
     #[test]
     fn main_window_config_takes_the_saved_title_bar() {
+        // Linux and Windows (`macos` false, whatever system runs the test).
         let windows = shipped_windows();
-        let frameless = main_window_config(&windows, &Settings::default()).unwrap();
+        let frameless = main_window_config_for(&windows, &Settings::default(), false).unwrap();
         assert!(!frameless.decorations);
         let system = Settings {
             use_system_title_bar: true,
             ..Settings::default()
         };
-        let decorated = main_window_config(&windows, &system).unwrap();
+        let decorated = main_window_config_for(&windows, &system, false).unwrap();
         assert!(decorated.decorations);
+        // The macOS title bar never reaches them: not its style, its hidden title or a
+        // traffic light position.
+        for config in [&frameless, &decorated] {
+            assert_eq!(config.title_bar_style, tauri::TitleBarStyle::Visible);
+            assert!(!config.hidden_title);
+            assert_eq!(config.traffic_light_position, None);
+        }
         // Nothing else of the shipped config changes (size limits, title…).
         assert_eq!(
             tauri::utils::config::WindowConfig {
@@ -994,7 +1136,176 @@ mod tests {
             frameless
         );
         assert_eq!((frameless.min_width, frameless.min_height), (Some(960.0), Some(600.0)));
-        assert!(main_window_config(&[], &system).is_none());
+        assert!(main_window_config_for(&[], &system, false).is_none());
+        // The app's own entry point is the branch of the system it was compiled for.
+        assert_eq!(
+            main_window_config(&windows, &system),
+            main_window_config_for(&windows, &system, cfg!(target_os = "macos"))
+        );
+    }
+
+    #[test]
+    fn macos_window_config_repeats_base_fields() {
+        // tauri.macos.conf.json replaces `app.windows` as a whole: what it does not repeat is
+        // lost on macOS (title, sizes, minimum sizes, `"create": false`). It differs from the
+        // base window by its title bar only.
+        let base = shipped_windows();
+        let mac = shipped_macos_windows();
+        assert_eq!((base.len(), mac.len()), (1, 1));
+        let (base, mac) = (&base[0], &mac[0]);
+        assert_eq!(mac.label, base.label);
+        assert_eq!(mac.title, base.title);
+        assert_eq!((mac.width, mac.height), (base.width, base.height));
+        assert_eq!((mac.min_width, mac.min_height), (base.min_width, base.min_height));
+        assert_eq!(mac.create, base.create);
+        assert_eq!(
+            *mac,
+            tauri::utils::config::WindowConfig {
+                decorations: true,
+                title_bar_style: tauri::TitleBarStyle::Overlay,
+                hidden_title: true,
+                traffic_light_position: Some(traffic_light_position(1.0)),
+                ..base.clone()
+            }
+        );
+    }
+
+    #[test]
+    fn macos_keeps_decorations_and_switches_the_title_bar_style() {
+        let system = Settings {
+            use_system_title_bar: true,
+            ..Settings::default()
+        };
+        // From the macOS file as from the base one: what a window gets on macOS does not
+        // depend on a file repeating it.
+        for windows in [shipped_macos_windows(), shipped_windows()] {
+            let overlay = main_window_config_for(&windows, &Settings::default(), true).unwrap();
+            // Without decorations a macOS window has no traffic lights at all.
+            assert!(overlay.decorations);
+            assert_eq!(overlay.title_bar_style, tauri::TitleBarStyle::Overlay);
+            assert!(overlay.hidden_title);
+            assert_eq!(overlay.traffic_light_position, Some(traffic_light_position(1.0)));
+            assert_eq!(window_frame(&overlay, true), WindowFrame::TrafficLights);
+
+            let standard = main_window_config_for(&windows, &system, true).unwrap();
+            assert!(standard.decorations);
+            assert_eq!(standard.title_bar_style, tauri::TitleBarStyle::Visible);
+            assert!(!standard.hidden_title, "the standard title bar shows the title");
+            assert_eq!(standard.traffic_light_position, None);
+            assert_eq!(window_frame(&standard, true), WindowFrame::SystemTitleBar);
+
+            // Nothing else changes, and a config that went through once is left as it is (a
+            // window opened later starts from the main window's config).
+            assert_eq!(
+                tauri::utils::config::WindowConfig {
+                    title_bar_style: tauri::TitleBarStyle::Overlay,
+                    hidden_title: true,
+                    traffic_light_position: Some(traffic_light_position(1.0)),
+                    ..standard.clone()
+                },
+                overlay
+            );
+            for (settings, built) in [(Settings::default(), &overlay), (system.clone(), &standard)] {
+                let mut again = built.clone();
+                apply_title_bar(&mut again, &settings, true);
+                assert_eq!(&again, built);
+            }
+            assert_eq!((overlay.min_width, overlay.min_height), (Some(960.0), Some(600.0)));
+            assert!(!overlay.create);
+        }
+    }
+
+    #[test]
+    fn traffic_lights_sit_in_the_middle_of_the_toolbar() {
+        // tao: the title bar is `y` higher than a 16 pt button, which AppKit centres in it.
+        let middle = |scale: f32| (traffic_light_position(scale).y + TRAFFIC_LIGHT_HEIGHT) / 2.0;
+        assert_eq!(
+            traffic_light_position(1.0),
+            tauri::utils::config::LogicalPosition { x: 20.0, y: 36.0 }
+        );
+        assert_eq!(middle(1.0), TOOLBAR_HEIGHT / 2.0);
+        // The interface size zooms the toolbar, not the lights: they follow its middle (to
+        // a quarter point), from the same left edge.
+        for scale in [0.9_f32, 1.0, 1.1, 1.25, 1.3] {
+            let position = traffic_light_position(scale);
+            assert_eq!(position.x, TRAFFIC_LIGHTS_X, "{scale}");
+            let wanted = TOOLBAR_HEIGHT * f64::from(scale) / 2.0;
+            assert!((middle(scale) - wanted).abs() <= 0.25, "{scale}: {position:?}");
+        }
+        // A size outside the range, or not a number, is read as the settings read it.
+        assert_eq!(traffic_light_position(5.0), traffic_light_position(settings::INTERFACE_SCALE.1));
+        assert_eq!(traffic_light_position(0.1), traffic_light_position(settings::INTERFACE_SCALE.0));
+        assert_eq!(traffic_light_position(f32::NAN), traffic_light_position(1.0));
+        // The window is built for the saved size.
+        let large = Settings {
+            interface_scale: 1.3,
+            ..Settings::default()
+        };
+        let config = main_window_config_for(&shipped_macos_windows(), &large, true).unwrap();
+        assert_eq!(config.traffic_light_position, Some(traffic_light_position(1.3)));
+    }
+
+    #[test]
+    fn window_frame_follows_the_config() {
+        use tauri::utils::config::WindowConfig;
+        let frameless = WindowConfig {
+            decorations: false,
+            ..WindowConfig::default()
+        };
+        let decorated = WindowConfig::default();
+        let overlay = WindowConfig {
+            title_bar_style: tauri::TitleBarStyle::Overlay,
+            ..WindowConfig::default()
+        };
+        for macos in [false, true] {
+            assert_eq!(window_frame(&frameless, macos), WindowFrame::Frameless);
+            assert_eq!(window_frame(&decorated, macos), WindowFrame::SystemTitleBar);
+        }
+        assert_eq!(window_frame(&overlay, true), WindowFrame::TrafficLights);
+        // The style means nothing off macOS: such a window has the system title bar.
+        assert_eq!(window_frame(&overlay, false), WindowFrame::SystemTitleBar);
+        // No decorations, no traffic lights, whatever the style says.
+        let bare = WindowConfig {
+            decorations: false,
+            ..overlay
+        };
+        assert_eq!(window_frame(&bare, true), WindowFrame::Frameless);
+    }
+
+    #[test]
+    fn window_frame_scripts_tell_the_page() {
+        // Linux and Windows pages get the one script they always got.
+        assert_eq!(window_frame_scripts(WindowFrame::Frameless), [title_bar_script(false)]);
+        assert_eq!(window_frame_scripts(WindowFrame::SystemTitleBar), [title_bar_script(true)]);
+        // Under the traffic lights the toolbar is still the title bar (no system one).
+        assert_eq!(
+            window_frame_scripts(WindowFrame::TrafficLights),
+            [title_bar_script(false), traffic_lights_script()]
+        );
+        assert_eq!(
+            traffic_lights_script(),
+            r#"Object.defineProperty(window, "__TABLEMAX_TRAFFIC_LIGHTS__", { value: true });"#
+        );
+    }
+
+    #[test]
+    fn traffic_lights_global_matches_the_frontend() {
+        let reader = include_str!("../../src/lib/windowFrame.ts");
+        assert!(
+            reader.contains(&format!("TRAFFIC_LIGHTS_GLOBAL = {TRAFFIC_LIGHTS_GLOBAL:?};")),
+            "src/lib/windowFrame.ts must read {TRAFFIC_LIGHTS_GLOBAL}"
+        );
+    }
+
+    #[test]
+    fn toolbar_height_matches_the_frontend() {
+        // `h-13`: 13 spacing units of 4 px. The traffic lights are centred for that height.
+        let toolbar = include_str!("../../src/features/chrome/AppToolbar.tsx");
+        let units = TOOLBAR_HEIGHT / 4.0;
+        assert!(
+            toolbar.contains(&format!("className={{`flex h-{units} shrink-0")),
+            "the toolbar of AppToolbar.tsx must be h-{units} ({TOOLBAR_HEIGHT} px)"
+        );
     }
 
     #[test]

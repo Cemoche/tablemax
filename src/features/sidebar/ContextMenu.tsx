@@ -1,6 +1,6 @@
 import { type KeyboardEvent, type RefObject, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { menuItems, moveMenuFocus } from "../../lib/menuFocus";
-import { guardFocusRestore } from "../workspace/focusActiveTab";
+import { FOCUSABLE, guardFocusRestore } from "../workspace/focusActiveTab";
 
 export interface MenuEntry {
   label: string;
@@ -23,8 +23,22 @@ export type MenuCloseReason = "escape" | "item" | "tab" | "outside";
  * (the SQL editor and the grid focus themselves on mousedown, before the menu's document
  * listener runs; a plain field takes it after the event), checked once the press is over.
  * Split view: never into the pane that is not the focused one (`guardFocusRestore`).
+ *
+ * `pressed` is what an outside press landed on (the mousedown's target). When nothing took
+ * the focus and the press was on a control that can take it, that control gets it, not the
+ * trigger (#158): WebKit on macOS focuses no button, checkbox or link on a press, so the
+ * focus stayed on the body and went back to the trigger (the tree row…) behind the user's
+ * press, before the control's click. Engines that focus the pressed control did so before
+ * this check, which then changes nothing for them. The control is the user's own press, not
+ * a give-back: it is not held to the split view's rule (PaneView focused its pane first).
+ * A press whose default was prevented names no control (`pressTarget`): its handler chose to
+ * keep the focus off what was pressed.
  */
-export function restoreFocusOnClose(reason: MenuCloseReason, restore: () => void): void {
+export function restoreFocusOnClose(
+  reason: MenuCloseReason,
+  restore: () => void,
+  pressed?: EventTarget | null,
+): void {
   if (reason === "escape" || reason === "tab" || reason === "item") {
     guardFocusRestore(restore);
     return;
@@ -32,8 +46,24 @@ export function restoreFocusOnClose(reason: MenuCloseReason, restore: () => void
   if (reason !== "outside") return;
   setTimeout(() => {
     const active = document.activeElement;
-    if (!active || active === document.body) guardFocusRestore(restore);
+    if (active && active !== document.body) return;
+    const control = pressed instanceof Element ? pressed.closest<HTMLElement>(FOCUSABLE) : null;
+    if (control?.isConnected) {
+      control.focus({ preventScroll: true });
+      // A disabled control takes no focus: the trigger gets it back, as after a press on nothing.
+      if (document.activeElement === control) return;
+    }
+    guardFocusRestore(restore);
   }, 0);
+}
+
+/**
+ * What a press that closes a menu hands to `restoreFocusOnClose`: its target, unless a
+ * handler prevented its default, which is how a control says "do not focus me" (a button that
+ * leaves the focus in the editor). No engine focuses such a control, so neither do we.
+ */
+export function pressTarget(e: MouseEvent): EventTarget | null {
+  return e.defaultPrevented ? null : e.target;
 }
 
 /** Where a menu opens: the pointer, or under the focused row for the keyboard. */
@@ -53,8 +83,9 @@ export function keyboardMenuAnchor(e: KeyboardEvent<HTMLElement>): MenuAnchor | 
 /**
  * A small context menu of the sidebar: focus on the first item, arrows (wrapping), Home /
  * End, Escape, Tab and any press outside close it; it stays inside the window (scrolling
- * when taller). The caller gives the focus back with `restoreFocusOnClose`. A press on
- * `trigger` (the button that opened it, which toggles it itself) does not count as outside.
+ * when taller). The caller gives the focus back with `restoreFocusOnClose`, to which it
+ * hands what an outside press landed on (`onClose`'s second argument). A press on `trigger`
+ * (the button that opened it, which toggles it itself) does not count as outside.
  */
 export function ContextMenu({
   label,
@@ -66,7 +97,8 @@ export function ContextMenu({
   label: string;
   anchor: MenuAnchor;
   items: MenuItem[];
-  onClose: (reason: MenuCloseReason) => void;
+  /** `pressed`: the target of the outside press that closed the menu (reason "outside"). */
+  onClose: (reason: MenuCloseReason, pressed?: EventTarget | null) => void;
   trigger?: RefObject<HTMLElement | null>;
 }) {
   const ref = useRef<HTMLDivElement>(null);
@@ -93,7 +125,7 @@ export function ContextMenu({
     const onDown = (e: MouseEvent) => {
       const target = e.target as Node;
       if (ref.current?.contains(target) || trigger?.current?.contains(target)) return;
-      closeRef.current("outside");
+      closeRef.current("outside", pressTarget(e));
     };
     document.addEventListener("keydown", onKey);
     document.addEventListener("mousedown", onDown);

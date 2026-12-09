@@ -81,6 +81,12 @@ interface ChromeState {
   /** The frameless window is maximized (Restore label, no resize grips). */
   maximized: boolean;
   setMaximized: (maximized: boolean) => void;
+  /**
+   * The window is in full screen. Followed only under the macOS traffic lights, which full
+   * screen hides: the toolbar takes back their room (`hasTrafficLights`).
+   */
+  fullscreen: boolean;
+  setFullscreen: (fullscreen: boolean) => void;
   /** Requests to open the settings dialog (the sidebar's gear; App owns the dialog). */
   settingsRequest: number;
   requestSettings: () => void;
@@ -169,6 +175,8 @@ export const useChrome = create<ChromeState>((set, get) => ({
   requestPalette: (kind) => set((s) => ({ paletteRequest: { kind, seq: (s.paletteRequest?.seq ?? 0) + 1 } })),
   maximized: false,
   setMaximized: (maximized) => set({ maximized }),
+  fullscreen: false,
+  setFullscreen: (fullscreen) => set({ fullscreen }),
   settingsRequest: 0,
   requestSettings: () => set((s) => ({ settingsRequest: s.settingsRequest + 1 })),
   processListRequest: 0,
