@@ -219,7 +219,6 @@ test("the_worst_case_is_bounded_in_bytes", () => {
   store().setPositions(KEY, positions);
   expect(store().get(KEY)).toBeDefined();
   const one = JSON.stringify([KEY, store().get(KEY)]).length;
-  console.info(`worst case entry: ${one} characters`);
   // Over the entry cap: kept for the session, never written.
   expect(one).toBeGreaterThan(MAX_ENTRY_CHARS);
   expect(JSON.parse(serializeDiagramLayouts(store().layouts)).layouts).toEqual([]);
@@ -253,7 +252,7 @@ test("the_total_written_stays_under_its_cap_dropping_the_oldest", () => {
     JSON.stringify({ v: 1, layouts: [...store().layouts].map((e) => e) }),
   );
   expect(loadDiagramLayouts().size).toBe(keys.length);
-  expect([...loadDiagramLayouts().keys()].at(-1)).toBe("k7");
+  expect([...loadDiagramLayouts().keys()].slice(-1)[0]).toBe("k7");
   // The newest are the ones kept.
   expect(keys.at(-1)).toBe("k7");
 });
