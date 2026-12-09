@@ -1,7 +1,7 @@
 import { type CSSProperties, type MouseEvent, type ReactNode, useMemo } from "react";
 import { strings } from "../../lib/strings";
 import { type PaneIndex, type Workspace, focusedPane, paneActiveTabId, useWorkspaces } from "../../stores/workspaces";
-import { focusPaneContent, restoringFocus } from "./focusActiveTab";
+import { FOCUSABLE, focusPaneContent, restoringFocus } from "./focusActiveTab";
 import { PaneContext } from "./paneContext";
 import { TabBar } from "./TabBar";
 import { paneDomId, tabDomId, tabPanelDomId } from "./tabDom";
@@ -16,9 +16,6 @@ interface Props {
   /** The pane's place and share in a split (order, flex sizes, minimums); none without a split. */
   style?: CSSProperties;
 }
-
-/** What takes the focus on a press: a press elsewhere in a pane focuses its content. */
-const FOCUSABLE = 'button, input, select, textarea, a[href], [tabindex], [contenteditable="true"]';
 
 /**
  * One pane of a workspace (split view, spec §A.2): its tab bar and its active tab's panel.
