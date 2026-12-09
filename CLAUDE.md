@@ -124,6 +124,8 @@ Small commits, local until you push the branch. Stage files by name (no `git add
 - Committed files hold no real token or password. The test passwords `tablemax`,
   `tunnel-pass`, `fixture-pass` and `Tablemax-test-1` (SQL Server, which refuses a simpler
   one) are fake and documented; generated keys and certs go to `.test-secrets/` (gitignored).
+  The few committed SSH keys of `src-tauri/tests/fixtures/ssh-keys/` are fake test keys too
+  (README there; `check-no-secrets.sh` skips `src-tauri/tests/fixtures/`).
 
 ## Superpowers plugin
 

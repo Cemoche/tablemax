@@ -17,8 +17,9 @@ use crate::driver::graph::SchemaGraph;
 use crate::driver::meta::TableInfo;
 use crate::driver::mongo::bson_value::DocFormat;
 use crate::driver::mongo::query::{DocumentPage, DocumentQuery};
-use crate::driver::query::{Filter, FilterCombine, WherePreview};
-use crate::driver::{DbObject, ObjectRef, PageRequest, ResultSet, RowCount};
+use crate::driver::processes::{KillAction, KillOutcome, KillStatement, KillTarget, ProcessList};
+use crate::driver::query::{Filter, FilterCombine, TablePage, WherePreview};
+use crate::driver::{DbObject, ObjectRef, PageRequest, RowCount};
 use crate::error::{AppError, AppResult, ErrorKind};
 use crate::history::HistoryEntry;
 use crate::import::{ImportPreview, ImportResult};
@@ -27,6 +28,8 @@ use crate::saved_queries::SavedQuery;
 use crate::settings::{self, Settings};
 use crate::store::ConnectionConfig;
 use crate::traffic::Throughput;
+use crate::transfer::export::{self, ExportRequest};
+use crate::transfer::{EventSink, TransferEvent, TransferStart, dialog};
 use crate::value::CellValue;
 
 #[tauri::command]
@@ -269,8 +272,8 @@ pub async fn table_page(
     state: State<'_, SessionManager>,
     workspace_id: String,
     request: PageRequest,
-) -> AppResult<ResultSet> {
-    state.table_page(&workspace_id, &request).await
+) -> AppResult<TablePage> {
+    state.table_page_keyed(&workspace_id, &request).await
 }
 
 /// `filters` may be omitted (no filter), `combine` too (AND). The exact count threshold
@@ -607,6 +610,38 @@ pub async fn transfer_cancel(state: State<'_, SessionManager>, job_id: String) -
     state.transfers().cancel(&job_id).await
 }
 
+/// Exports rows to a file chosen in the native save dialog, which this command opens (no
+/// path ever comes from the webview). The request is refused before the dialog when the
+/// export would refuse it (`transfer::export::check`); `None` when the dialog is
+/// cancelled. Otherwise the job has started: its events arrive on `on_event`, and
+/// `transfer_cancel(jobId)` stops it. `confirmed`: for the export of a SQL result (a table
+/// export is a read and never needs one).
+#[tauri::command]
+pub async fn export_start(
+    app: AppHandle,
+    state: State<'_, SessionManager>,
+    workspace_id: String,
+    request: ExportRequest,
+    confirmed: bool,
+    on_event: Channel<TransferEvent>,
+) -> AppResult<Option<TransferStart>> {
+    // The database the export is asked on: a switch while the dialog is open (#542) does
+    // not change what is exported.
+    let database = state.workspace_database(&workspace_id)?;
+    export::check(&state, &workspace_id, &request, confirmed).await?;
+    let (stem, kind) = export::suggested(&request);
+    let Some(target) = dialog::pick_save(&app, &stem, kind).await? else {
+        return Ok(None);
+    };
+    let sink: EventSink = Arc::new(move |event| {
+        // A closed webview just drops the event; the job still ends and cleans up.
+        let _ = on_event.send(event);
+    });
+    export::start_export(&state, &workspace_id, request, database, target, sink)
+        .await
+        .map(Some)
+}
+
 /// Refuses diagram commands while they are experimental (`enabled` is
 /// `experimental("diagrams")`); the plan's Task 15 removes this guard.
 fn ensure_diagrams_enabled(enabled: bool) -> AppResult<()> {
@@ -634,6 +669,47 @@ pub async fn schema_graph(
 ) -> AppResult<SchemaGraph> {
     ensure_diagrams_enabled(crate::flags::experimental("diagrams"))?;
     state.schema_graph(&session_id, schema.as_deref()).await
+}
+
+// ---- Process List: on a dedicated SQL session (`sql_session_open`), never the browse one.
+
+/// The server's processes, without the list's own session (`Invalid` on SQLite).
+#[tauri::command]
+pub async fn processes_list(
+    state: State<'_, SessionManager>,
+    session_id: String,
+) -> AppResult<ProcessList> {
+    state.processes_list(&session_id).await
+}
+
+/// The exact statements `processes_kill` would send for `targets`, for the confirmation
+/// (nothing is sent).
+#[tauri::command]
+pub async fn processes_kill_sql(
+    state: State<'_, SessionManager>,
+    session_id: String,
+    targets: Vec<KillTarget>,
+    action: KillAction,
+) -> AppResult<Vec<KillStatement>> {
+    state
+        .processes_kill_sql(&session_id, &targets, action)
+        .await
+}
+
+/// Kills `targets`, each independently, behind the safe mode guard; `approved` is the
+/// statements the confirmation showed (`processes_kill_sql`'s `sql`, in order).
+#[tauri::command]
+pub async fn processes_kill(
+    state: State<'_, SessionManager>,
+    session_id: String,
+    targets: Vec<KillTarget>,
+    action: KillAction,
+    confirmed: bool,
+    approved: Option<Vec<String>>,
+) -> AppResult<Vec<KillOutcome>> {
+    state
+        .processes_kill(&session_id, &targets, action, confirmed, approved.as_deref())
+        .await
 }
 
 fn settings_path(app: &AppHandle) -> AppResult<PathBuf> {
@@ -1672,6 +1748,30 @@ pub async fn board_save(
 #[tauri::command]
 pub async fn board_delete(state: State<'_, SessionManager>, board_id: String) -> AppResult<()> {
     state.board_delete(&board_id).await
+}
+
+/// Opens the dedicated read-only session of a board tab, on the workspace's current
+/// database. Closed by `sql_session_close`, stopped by `sql_cancel`; nothing else runs on it.
+#[tauri::command]
+pub async fn board_session_open(
+    state: State<'_, SessionManager>,
+    workspace_id: String,
+) -> AppResult<String> {
+    state.open_board_session(&workspace_id).await
+}
+
+/// Runs one widget query on a board session: the text is checked like a saved widget's
+/// (one read, no side-effect function) and run in a read-only transaction with the
+/// widget time limit. `invalid`: it will not run as it is; `confirmationRequired`: the
+/// connection confirms every query and `confirmed` is false.
+#[tauri::command]
+pub async fn board_query(
+    state: State<'_, SessionManager>,
+    session_id: String,
+    sql: String,
+    confirmed: bool,
+) -> AppResult<crate::driver::StatementOutcome> {
+    state.board_query(&session_id, &sql, confirmed).await
 }
 
 // ---- Completion catalog, routines and database switching ----

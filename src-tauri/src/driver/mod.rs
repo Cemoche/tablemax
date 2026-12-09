@@ -397,6 +397,21 @@ pub trait Session: SessionBase {
     /// error, or `dml::STALE_ROW`). A lost connection or a cancel (through `canceller()`)
     /// rolls back too and is returned as `Err`. Nothing else runs on the session meanwhile.
     async fn apply(&self, stmts: &[Statement], expect_one: &[bool]) -> AppResult<ApplyOutcome>;
+    /// [`Self::apply`], given for each statement the one that finds its row
+    /// (`dml::build_probe`; `None` for an INSERT, and past the end of `probes`): an
+    /// UPDATE / DELETE that touched no row is probed in the same transaction, and a row
+    /// still there was skipped by the database (a trigger or a rule: `dml::SKIPPED_ROW`),
+    /// not deleted or re-keyed meanwhile (`dml::STALE_ROW`). Engines that never skip a
+    /// matched row keep this default.
+    async fn apply_probed(
+        &self,
+        stmts: &[Statement],
+        expect_one: &[bool],
+        probes: &[Option<Statement>],
+    ) -> AppResult<ApplyOutcome> {
+        let _ = probes;
+        self.apply(stmts, expect_one).await
+    }
     /// Columns, keys, indexes and foreign keys of a table or view (`NotFound` if absent).
     async fn table_info(&self, obj: &ObjectRef) -> AppResult<TableInfo>;
     /// The `CREATE` statement(s) of a table or view (`NotFound` if absent).

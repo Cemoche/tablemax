@@ -5,7 +5,7 @@ import {
   isSshPassphraseRequired,
   isSshPasswordRequired,
 } from "../../lib/errors";
-import { splitCommaPort } from "../../lib/connectionUrl";
+import { HOST_REFUSED, splitCommaPort } from "../../lib/connectionUrl";
 import { MONGO_REPEATABLE_OPTION, mongoUriPassword } from "../../lib/mongoUri";
 import { redisDbIndex } from "../../lib/redisUrl";
 import { defaultSslMode, defaultSslModeFor, isLocalHost, sslModesFor } from "../../lib/ssl";
@@ -33,7 +33,10 @@ const DEFAULT_PORT: Record<DriverKind, number> = {
   redis: 6379,
 };
 
-/** Does the driver take a client certificate and key? MongoDB and SQL Server take a CA file only. */
+/**
+ * Does the driver take a client certificate and key? MongoDB and SQL Server take a CA file
+ * only. ClickHouse takes both (spec §4: its TLS is the shared `tls::rustls_client_config`).
+ */
 export const takesClientCert = (kind: DriverKind): boolean => {
   switch (kind) {
     case "postgres":
@@ -41,13 +44,41 @@ export const takesClientCert = (kind: DriverKind): boolean => {
     case "mariaDb":
     case "sqlite":
     case "redis":
+    case "clickHouse":
       return true;
     case "sqlServer":
-    case "clickHouse": // the connection form (Task 12) decides; a CA file only until then
     case "mongoDb":
       return false;
   }
 };
+
+/**
+ * The port of ClickHouse's HTTP interface for a TLS mode (spec §4): 8123 for HTTP, 8443
+ * for HTTPS. A new ClickHouse connection's port follows its mode while it is one of these
+ * (`withClickHousePort`).
+ */
+export const clickHousePortFor = (mode: SslMode): number => (mode === "disable" ? 8123 : 8443);
+
+/** 9000 and 9440: the ports of ClickHouse's native protocol, which TableMax does not speak (spec K1). */
+export const isNativeClickHousePort = (port: number): boolean => port === 9000 || port === 9440;
+
+/**
+ * `next`, the draft after an edit of `prev`, with a ClickHouse port that follows the TLS
+ * mode (spec §4): when the edit changed the mode (picked, or the default following host and
+ * SSH) and the port was the previous mode's default, it becomes the new mode's; switching
+ * to ClickHouse gives the port of the mode it lands on. A port the user typed (in this edit,
+ * or any port that is not the previous mode's default) is never changed, and the port
+ * never changes the mode. Other drivers are left alone.
+ */
+export function withClickHousePort(prev: ConnectionConfig, next: ConnectionConfig): ConnectionConfig {
+  if (next.kind !== "clickHouse") return next;
+  const port = clickHousePortFor(next.ssl.mode);
+  if (next.port === port) return next;
+  // Switching to ClickHouse: `driverPatch` gave the HTTP port.
+  if (prev.kind !== "clickHouse") return next.port === DEFAULT_PORT.clickHouse ? { ...next, port } : next;
+  if (next.port !== prev.port || next.ssl.mode === prev.ssl.mode) return next;
+  return next.port === clickHousePortFor(prev.ssl.mode) ? { ...next, port } : next;
+}
 
 export const blankConnection = (): ConnectionConfig => ({
   id: "",
@@ -112,12 +143,13 @@ export function redisProblem(c: ConnectionConfig): string | null {
  * backend forces "none" too). A stored verify-ca on MySQL/MariaDB (unsupported there)
  * shows as verify-full, the closest stricter mode, instead of a blank select. A MongoDB
  * connection always has its MongoDB settings (the backend refuses one without), a Redis
- * one its Redis settings (the defaults when it was stored without).
+ * one its Redis settings (the defaults when it was stored without). A stored ClickHouse
+ * prefer is disable (`storedClickHouse`).
  */
 export const normalize = (c: ConnectionConfig): ConnectionConfig => {
   const withMongo = c.kind === "mongoDb" && !c.mongo ? { ...c, mongo: blankMongo() } : c;
   const withRedis = withMongo.kind === "redis" && !withMongo.redis ? { ...withMongo, redis: blankRedis() } : withMongo;
-  const out = withSslMode(withRedis, true);
+  const out = withSslMode(storedClickHouse(withRedis), true);
   const noPassword = out.kind === "sqlite" && out.passwordMode !== "none";
   return noPassword ? { ...out, passwordMode: "none" } : out;
 };
@@ -146,9 +178,18 @@ export function sqliteFileDraft(path: string): ConnectionConfig {
 function passwordModeFor(c: ConnectionConfig, kind: DriverKind): PasswordMode {
   if (kind === "sqlite") return "none";
   if (kind === "redis") return c.kind === "redis" ? c.passwordMode : "none";
-  const hadNone = (c.kind === "sqlite" || c.kind === "redis") && c.passwordMode === "none";
+  // ClickHouse offers "none" too (its `default` user often has no password), and keeps it.
+  if (kind === "clickHouse" && c.kind === "clickHouse") return c.passwordMode;
+  const hadNone = (c.kind === "sqlite" || c.kind === "redis" || c.kind === "clickHouse") && c.passwordMode === "none";
   return hadNone ? "keyring" : c.passwordMode;
 }
+
+/**
+ * The engines whose form offers the "none" storage (no password): SQLite (always none),
+ * Redis and ClickHouse. The others' storage is the keyring or "ask".
+ */
+export const offersNoPassword = (kind: DriverKind): boolean =>
+  kind === "sqlite" || kind === "redis" || kind === "clickHouse";
 
 /** The changes of switching `c` to the `kind` driver. */
 export const driverPatch = (c: ConnectionConfig, kind: DriverKind): Partial<ConnectionConfig> => ({
@@ -169,7 +210,7 @@ export const driverPatch = (c: ConnectionConfig, kind: DriverKind): Partial<Conn
  * The SSL mode a connection starts with (and follows until the user picks one): SQL
  * drivers as `defaultSslMode`; MongoDB, which has no opportunistic TLS, disable on a local
  * host or through SSH and verify-full for a remote host or an SRV record (spec §5); Redis
- * the same without SRV (`defaultSslModeFor`).
+ * and ClickHouse the same without SRV (`defaultSslModeFor`, mirror of `tls::default_ssl_mode_for`).
  */
 export function defaultModeFor(c: ConnectionConfig): SslMode {
   if (c.kind !== "mongoDb") return defaultSslModeFor(c.kind, c.host, c.ssh !== null);
@@ -191,9 +232,10 @@ function mongoMode(c: ConnectionConfig, mode: SslMode): SslMode {
  * `c` with the SSL mode of the user's `choice` (null: none, the default for its host and
  * SSH tunnel), as its driver supports it: verify-full instead of verify-ca on MySQL/MariaDB
  * (the closest stricter mode); MongoDB as `mongoMode`; Redis, which has no prefer, the
- * default for its host instead. The choice outlives what the driver or the tunnel make of
- * it: a verify-full that is require through SSH is verify-full again once the tunnel is
- * removed.
+ * default for its host instead, and so does ClickHouse (a prefer carried over from another
+ * driver must not land on plain HTTP: review of #558; a stored one is `storedClickHouse`'s).
+ * The choice outlives what the driver or the tunnel make of it: a verify-full that is
+ * require through SSH is verify-full again once the tunnel is removed.
  */
 export function withSslChoice(c: ConnectionConfig, choice: SslMode | null): ConnectionConfig {
   const mode = choice ?? defaultModeFor(c);
@@ -202,11 +244,30 @@ export function withSslChoice(c: ConnectionConfig, choice: SslMode | null): Conn
       ? mongoMode(c, mode)
       : sslModesFor(c.kind).includes(mode)
         ? mode
-        : c.kind === "redis"
+        : c.kind === "redis" || c.kind === "clickHouse"
           ? defaultModeFor(c)
           : "verifyFull";
   return allowed === c.ssl.mode ? c : { ...c, ssl: { ...c.ssl, mode: allowed } };
 }
+
+/**
+ * A STORED ClickHouse config with prefer (written by hand: the backend refuses it) as the
+ * disable the plan says it is (HTTP or HTTPS is the port, there is nothing to fall back to;
+ * on a remote host the form then shows its clear-text warning, and its port is kept). Not
+ * for a prefer carried over from another driver by a switch, which `withSslChoice` makes
+ * the host's default.
+ */
+function storedClickHouse(c: ConnectionConfig): ConnectionConfig {
+  return c.kind === "clickHouse" && c.ssl.mode === "prefer" ? { ...c, ssl: { ...c.ssl, mode: "disable" } } : c;
+}
+
+/**
+ * The form's draft after an edit `p` of `prev`, under the user's SSL `choice`: the mode as
+ * the driver supports it (`withSslChoice`), then a ClickHouse port that follows it
+ * (`withClickHousePort`).
+ */
+export const editDraft = (prev: ConnectionConfig, p: Partial<ConnectionConfig>, choice: SslMode | null): ConnectionConfig =>
+  withClickHousePort(prev, withSslChoice({ ...prev, ...p }, choice));
 
 /** `withSslChoice` with the mode `c` holds as the choice (`picked`), or none. */
 export const withSslMode = (c: ConnectionConfig, picked: boolean): ConnectionConfig =>
@@ -221,28 +282,29 @@ export const withSslMode = (c: ConnectionConfig, picked: boolean): ConnectionCon
  */
 export function sslModePicked(c: ConnectionConfig | null, sslExplicit: boolean): boolean {
   if (!c) return false;
-  return sslExplicit || c.ssl.mode !== defaultModeFor(c);
+  const stored = storedClickHouse(c);
+  return sslExplicit || stored.ssl.mode !== defaultModeFor(stored);
 }
 
 /** The user's SSL choice for `withSslChoice` in a config loaded into the form (`sslModePicked`). */
 export const sslChoiceOf = (c: ConnectionConfig | null, sslExplicit: boolean): SslMode | null =>
-  c && sslModePicked(c, sslExplicit) ? c.ssl.mode : null;
+  c && sslModePicked(c, sslExplicit) ? storedClickHouse(c).ssl.mode : null;
 
 /**
  * The engines whose Host is checked as text: a server name or an IP address, nothing else.
- * SQL Server and Redis (#297: no Unix socket yet, so no "/" either); the other engines
+ * SQL Server, Redis (#297: no Unix socket yet, so no "/" either) and ClickHouse; the other engines
  * join here (#483: PostgreSQL's Host may be a socket path, which starts with "/").
  */
 const hostIsCheckedAsText = (kind: DriverKind): boolean => {
   switch (kind) {
     case "sqlServer":
     case "redis":
+    case "clickHouse": // HTTP to a host and a port: no socket path either
       return true;
     case "postgres":
     case "mySql":
     case "mariaDb":
     case "sqlite":
-    case "clickHouse":
     case "mongoDb":
       return false;
   }
@@ -279,6 +341,8 @@ export function hostProblem(c: ConnectionConfig): string | null {
   if (c.kind === "sqlite") return null;
   const host = c.host.trim();
   if (hostIsCheckedAsText(c.kind) && /[@/\s]/.test(host)) return strings.form.hostOnly;
+  // ClickHouse also: a backslash, ";", "?", "#" or a control character (the field is saved).
+  if (c.kind === "clickHouse" && HOST_REFUSED.test(host)) return strings.form.hostOnly;
   return c.kind === "sqlServer" ? sqlServerHostProblem(host) : null;
 }
 
@@ -336,16 +400,18 @@ export function errorText(err: AppError): string {
 
 /**
  * The subtitle of a connection row: `tag : host:port : database` (no database part when
- * there is none), `tag : path` for SQLite. A Redis database is named as in the sidebar: `db3`.
+ * there is none; no port for MongoDB +srv connections), `tag : path` for SQLite.
+ * A Redis database is named as in the sidebar: `db3`.
  */
 export function connectionSubtitle(c: ConnectionConfig): string {
   const tag = strings.env[c.envTag] ?? c.envTag;
   const sep = strings.connections.subtitleSeparator;
   const index = c.kind === "redis" && c.database ? redisDbIndex(c.database) : null;
+  const endpoint = c.kind === "mongoDb" && c.mongo?.srv ? c.host : `${c.host}:${c.port}`;
   const where =
     c.kind === "sqlite"
       ? [c.sqlitePath]
-      : [`${c.host}:${c.port}`, index === null ? c.database : `db${index}`];
+      : [endpoint, index === null ? c.database : `db${index}`];
   return [tag, ...where.filter((p): p is string => !!p)].join(sep);
 }
 
@@ -383,6 +449,9 @@ export function withUrlImport(
   } else if (c.kind === "redis") {
     next.redis = null;
     if (next.passwordMode === "none" && next.kind !== "sqlite") next.passwordMode = "keyring";
+  } else if (c.kind === "clickHouse" && next.passwordMode === "none" && !offersNoPassword(next.kind)) {
+    // A ClickHouse draft without a password becomes an engine whose form has no "none".
+    next.passwordMode = "keyring";
   }
   if (next.name.trim()) return next;
   const name =

@@ -1,11 +1,12 @@
 import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { beforeEach, expect, test, vi } from "vitest";
+import { beforeEach, expect, onTestFinished, test, vi } from "vitest";
 import * as ipc from "../../lib/ipc";
 import { strings } from "../../lib/strings";
 import { useConnections } from "../../stores/connections";
 import { usePendingChanges } from "../../stores/pendingChanges";
-import { type Workspace, useWorkspaces } from "../../stores/workspaces";
+import { useFlags } from "../../stores/flags";
+import { type Workspace, clickHouseCapabilities, sqlCapabilities, useWorkspaces } from "../../stores/workspaces";
 import { CloseConfirm } from "./CloseConfirm";
 import { WorkspaceView } from "./WorkspaceView";
 
@@ -29,6 +30,7 @@ const base: Workspace = {
   color: "swatch-1",
   envTag: "dev",
   dialect: "postgres",
+  capabilities: sqlCapabilities("postgres"),
   status: "connected",
   database: null,
   schemas: ["public"],
@@ -82,6 +84,22 @@ test("Ctrl+S commits the pending changes of the active table tab", async () => {
     expect(ipc.changesApply).toHaveBeenCalledWith("w1", object, [{ kind: "insert", values: [] }], false),
   );
   await waitFor(() => expect(usePendingChanges.getState().count("t1")).toBe(0));
+});
+
+test("Ctrl+S does nothing on a connection without grid editing (ClickHouse), whatever sits in the store", async () => {
+  useFlags.setState({ clickhouse: true });
+  onTestFinished(() => useFlags.setState({ clickhouse: false }));
+  useWorkspaces.setState({
+    workspaces: [{ ...base, dialect: "clickHouse", kind: "clickHouse", capabilities: { ...clickHouseCapabilities } }],
+    activeWorkspaceId: "w1",
+  });
+  const commit = vi.spyOn(usePendingChanges.getState(), "commit");
+  usePendingChanges.setState({ commit });
+  usePendingChanges.getState().addInsert("t1", object);
+  render(<View />);
+  await userEvent.keyboard("{Control>}s{/Control}");
+  expect(commit).not.toHaveBeenCalled();
+  expect(ipc.changesApply).not.toHaveBeenCalled();
 });
 
 test("Ctrl+S on a protected connection asks for confirmation instead of committing", async () => {
