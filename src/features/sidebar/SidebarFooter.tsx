@@ -6,7 +6,7 @@ import { strings } from "../../lib/strings";
 import { tip } from "../../lib/tooltip";
 import { useCatalog } from "../../stores/catalog";
 import { useChrome } from "../../stores/chrome";
-import { type Workspace, capabilitiesOf, useWorkspaces } from "../../stores/workspaces";
+import { type Workspace, useQueryTabKind, useWorkspaces } from "../../stores/workspaces";
 import { ContextMenu, type MenuAnchor, restoreFocusOnClose } from "./ContextMenu";
 
 const S = strings.sidebar;
@@ -27,7 +27,10 @@ export function refreshSidebar(ws: Workspace) {
  */
 export function SidebarFooter({ workspace, schemaPicker = true }: { workspace: Workspace; schemaPicker?: boolean }) {
   const setSchema = useWorkspaces((s) => s.setSchema);
-  const { sqlEditor } = capabilitiesOf(workspace);
+  // A new query tab: a SQL editor, or the command console of a key-value workspace.
+  const queryKind = useQueryTabKind(workspace);
+  const queryTabs = queryKind !== null;
+  const newQueryLabel = queryKind === "console" ? strings.console.newConsole : S.newQuery;
   const [menu, setMenu] = useState<MenuAnchor | null>(null);
   const more = useRef<HTMLButtonElement>(null);
   const newQuery = () => useWorkspaces.getState().openQueryTab(workspace.id);
@@ -36,8 +39,8 @@ export function SidebarFooter({ workspace, schemaPicker = true }: { workspace: W
   return (
     <div className="flex h-10 shrink-0 items-center gap-1.5 border-t border-sep px-2">
       <div className="flex shrink-0 items-center overflow-hidden rounded-md border border-pill-border bg-btn">
-        {sqlEditor && (
-          <button type="button" aria-label={S.newQuery} {...tip(S.newQuery, newQueryKey)} onClick={newQuery} className={iconButton}>
+        {queryTabs && (
+          <button type="button" aria-label={newQueryLabel} {...tip(newQueryLabel, newQueryKey)} onClick={newQuery} className={iconButton}>
             <Plus aria-hidden size={15} strokeWidth={1.6} />
           </button>
         )}
@@ -52,7 +55,7 @@ export function SidebarFooter({ workspace, schemaPicker = true }: { workspace: W
             const r = more.current?.getBoundingClientRect();
             setMenu(menu ? null : { x: r?.left ?? 0, y: r?.top ?? 0 });
           }}
-          className={`${iconButton} ${sqlEditor ? "border-l border-pill-border" : ""}`}
+          className={`${iconButton} ${queryTabs ? "border-l border-pill-border" : ""}`}
         >
           <ChevronDown aria-hidden size={14} strokeWidth={1.6} />
         </button>
@@ -79,12 +82,12 @@ export function SidebarFooter({ workspace, schemaPicker = true }: { workspace: W
           anchor={menu}
           trigger={more}
           items={[
-            ...(sqlEditor ? [{ label: S.newQuery, run: newQuery }] : []),
+            ...(queryTabs ? [{ label: newQueryLabel, run: newQuery }] : []),
             { label: S.refresh, run: () => refreshSidebar(workspace) },
           ]}
-          onClose={(reason) => {
+          onClose={(reason, pressed) => {
             setMenu(null);
-            restoreFocusOnClose(reason, () => more.current?.focus());
+            restoreFocusOnClose(reason, () => more.current?.focus(), pressed);
           }}
         />
       )}

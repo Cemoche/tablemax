@@ -6,7 +6,8 @@ import { beforeEach, expect, onTestFinished, test, vi } from "vitest";
 import * as ipc from "../../lib/ipc";
 import { strings } from "../../lib/strings";
 import { TIP_ATTR, TIP_OVERFLOW_ATTR } from "../../lib/tooltip";
-import type { Capabilities } from "../../lib/types";
+import type { Capabilities, StatementOutcome } from "../../lib/types";
+import { useBoardDocs } from "../../stores/boardDocs";
 import { useBoardRuns } from "../../stores/boardRuns";
 import { useCatalog } from "../../stores/catalog";
 import { useChrome } from "../../stores/chrome";
@@ -73,7 +74,17 @@ const right = () => screen.getByRole("group", { name: W.paneNames.right[1] });
 const boardList = () => screen.getByRole("region", { name: S.listLabel });
 const flush = () => act(() => new Promise<void>((resolve) => setTimeout(resolve, 10)));
 
-/** The board tab on screen, its runner holding a session (as the live board will leave it). */
+const ONE: StatementOutcome = {
+  result: { columns: [{ name: "n", typeName: "int" }], rows: [[{ t: "int", v: 1 }]], truncated: false },
+  rowsAffected: null,
+  elapsedMs: 1,
+};
+
+/**
+ * The board tab on screen, its runner holding a session (the tab was shown before). When it
+ * is shown now, the live board runs on that session: its one widget (refresh Off) has
+ * answered before the test goes on, so the run state no longer changes by itself.
+ */
 async function setup(w: Workspace = ws(), shown = "Sales") {
   useWorkspaces.setState({ workspaces: [w], activeWorkspaceId: "w1", closeRequest: null });
   useBoardRuns.getState().ensure("bt");
@@ -81,6 +92,7 @@ async function setup(w: Workspace = ws(), shown = "Sales") {
   const view = render(<App />);
   if (shown && w.tabs.some((t) => t.id === "bt" && (t.id === w.activeTabId || t.id === w.split?.otherActiveTabId))) {
     await screen.findByRole("heading", { level: 2, name: shown });
+    await waitFor(() => expect(runs().bt.widgets.w1?.status).toBe("ok"));
   }
   return view;
 }
@@ -107,6 +119,7 @@ beforeEach(() => {
   const spy = vi.spyOn(navigator, "platform", "get").mockReturnValue("Linux x86_64");
   onTestFinished(() => spy.mockRestore());
   useBoardRuns.setState({ tabs: {} });
+  useBoardDocs.setState({ tabs: {} });
   useWorkspaces.setState({ workspaces: [], activeWorkspaceId: null, closeRequest: null, sidebarVisible: true });
   useSettings.setState({ settings: DEFAULT_SETTINGS });
   useChrome.setState(useChrome.getInitialState());
@@ -125,10 +138,12 @@ beforeEach(() => {
   });
   vi.mocked(ipc.sqlCancel).mockResolvedValue(undefined);
   vi.mocked(ipc.sqlSessionClose).mockResolvedValue(undefined);
+  vi.mocked(ipc.boardSessionOpen).mockResolvedValue("s2");
+  vi.mocked(ipc.boardQuery).mockResolvedValue(ONE);
   vi.mocked(ipc.workspaceClose).mockResolvedValue(undefined);
   vi.mocked(ipc.catalogGet).mockResolvedValue({ schema: "public", tables: [] });
   fakeBoardStore([
-    testBoard("b1", "Sales", { widgets: [testWidget("w1", { refreshSecs: 1 })], updatedAt: 500 }),
+    testBoard("b1", "Sales", { widgets: [testWidget("w1")], updatedAt: 500 }),
     testBoard("b2", "Costs"),
   ]);
 });
@@ -140,9 +155,11 @@ test("the tab bar names the board tab after its board, cut with its tooltip; the
   expect(tab).toHaveAttribute("aria-selected", "true");
   expect(tab).toHaveAttribute(TIP_ATTR, "Sales");
   expect(tab).toHaveAttribute(TIP_OVERFLOW_ATTR);
-  // Shown, never run: opening or restoring a board sends no query (starting is the live board's).
+  // Shown live on the session the tab already had: no second session, and its widget ran
+  // as a board query, never the way a SQL tab runs.
   expect(ipc.boardSessionOpen).not.toHaveBeenCalled();
-  expect(ipc.boardQuery).not.toHaveBeenCalled();
+  expect(vi.mocked(ipc.boardQuery).mock.calls).toEqual([["s1", "select 1", false]]);
+  expect(ipc.sqlExecute).not.toHaveBeenCalled();
 
   tab.focus();
   await user.keyboard("{F2}");
@@ -295,6 +312,44 @@ test("closing the other pane keeps the board tab mounted and running", async () 
   expectRunning();
 });
 
+test("keys reach the board only from its own pane: pressed in the other pane they move no widget and refresh nothing", async () => {
+  const user = userEvent.setup();
+  fakeBoardStore([
+    testBoard("b1", "Sales", {
+      widgets: [testWidget("w1"), testWidget("w2", { layout: { x: 3, y: 0, w: 3, h: 2 } })],
+      updatedAt: 500,
+    }),
+  ]);
+  await setup(
+    ws({
+      tabs: [Q1, { ...BOARD, pane: 1 }],
+      activeTabId: "bt",
+      mru: ["bt", "q1"],
+      split: { direction: "right", ratio: 0.5, focused: 1, otherActiveTabId: "q1" },
+    }),
+  );
+  await waitFor(() => expect(runs().bt.widgets.w2?.status).toBe("ok"));
+  const state = runs().bt;
+  // The focus (so the focused pane) is in the SQL tab on the left.
+  act(() => within(left()).getByRole("button", { name: "editor of Query 1" }).focus());
+  expect(current().split?.focused).toBe(0);
+  await user.keyboard("{ArrowRight}{ArrowDown}{Enter}{Escape}{F5} ");
+  await flush();
+  expect(ipc.boardSave).not.toHaveBeenCalled();
+  expect(runs().bt).toBe(state);
+  expect(vi.mocked(ipc.boardQuery).mock.calls).toHaveLength(2);
+
+  // In the board's pane, on a widget's Move button, the arrows move that widget (and only then).
+  act(() => within(right()).getByRole("button", { name: strings.boardLayout.move("Widget w1") }).focus());
+  expect(current().split?.focused).toBe(1);
+  await user.keyboard("{ArrowRight}");
+  await waitFor(() => expect(ipc.boardSave).toHaveBeenCalledTimes(1));
+  expect(vi.mocked(ipc.boardSave).mock.calls[0][0].widgets[0].layout).toMatchObject({ x: 1, y: 0 });
+  // A layout change restarts nothing.
+  expect(vi.mocked(ipc.boardQuery).mock.calls).toHaveLength(2);
+  expectRunning();
+});
+
 const palette = () => screen.getByRole("dialog", { name: strings.palette.label });
 
 /** Opens the palette's actions from `opener` and picks Metrics Board. */
@@ -329,9 +384,10 @@ test("the palette opens the board tab in the pane the user is in, and the focus 
   expect(document.activeElement).not.toBe(document.body);
   expect(right()).toContainElement(document.activeElement as HTMLElement);
   expect(left()).not.toContainElement(document.activeElement as HTMLElement);
-  // A new board tab: no runs of its own yet, and none started.
-  expect(runs()[board.id]).toBeUndefined();
-  expect(ipc.boardSessionOpen).not.toHaveBeenCalled();
+  // A new board tab: its own runs, on a session of its own (never the closed tab's).
+  await waitFor(() => expect(runs()[board.id]?.widgets.w1?.status).toBe("ok"));
+  expect(runs()[board.id]).toMatchObject({ sessionId: "s2", started: true });
+  expect(ipc.boardSessionOpen).toHaveBeenCalledTimes(1);
 });
 
 test("the palette shows the existing board tab where it is: its pane takes the focus", async () => {

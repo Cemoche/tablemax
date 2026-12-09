@@ -4,6 +4,7 @@ import { toAppError } from "../lib/errors";
 import { MAX_NAME_CHARS } from "../features/boards/limits";
 import { strings } from "../lib/strings";
 import type {
+  AppFlags,
   Capabilities,
   ConnectionConfig,
   Dialect,
@@ -13,10 +14,13 @@ import type {
   SafeMode,
   WorkspaceInfo,
 } from "../lib/types";
+import { useBoardDocs } from "./boardDocs";
 import { useBoardRuns } from "./boardRuns";
 import { useChrome } from "./chrome";
 import { useConnections } from "./connections";
+import { useConsoleRuns } from "./consoleRuns";
 import { useDiagramGraphs } from "./diagramGraphs";
+import { useFlags } from "./flags";
 import { type GridView, type TrailEntry, useGridViews } from "./gridViews";
 import { usePendingChanges } from "./pendingChanges";
 import { useQueryRuns } from "./queryRuns";
@@ -96,7 +100,7 @@ export type SplitDirection = "right" | "down";
  * it; `otherActiveTabId` is the active tab of the other pane. Invariants: no tab has
  * `pane: 1` without a split; each pane's active tab is one of its tabs, and a pane with tabs
  * has one; at most one preview tab per pane; a pane emptied by closing or moving its last
- * tab ends the split (only `splitPane` without a SQL editor leaves an empty pane).
+ * tab ends the split (only `splitPane` without query tabs, `queryTabKind`, leaves an empty pane).
  */
 export interface SplitLayout {
   direction: SplitDirection;
@@ -495,9 +499,37 @@ export function capabilitiesOf(w: Pick<Workspace, "capabilities" | "dialect" | "
   return w.kind === "redis" ? keyValueCapabilities : documentCapabilities;
 }
 
-/** Whether the workspace opens query tabs: a SQL editor, or a command console (keys). */
+/**
+ * Whether a connection with capabilities `c` has query tabs at all: a SQL editor, or a
+ * command console (keys). Capabilities only: what the interface offers is `queryTabKind`,
+ * which also wants the experimental flag of the console.
+ */
 export function canOpenQueryTab(c: Capabilities): boolean {
   return c.sqlEditor || c.keyValue;
+}
+
+/**
+ * What a query tab of `w` is, and so whether the interface offers one: the SQL editor
+ * ("sql"), the command console of a key-value workspace ("console"), or nothing (null).
+ * THE gate of every entry point (Mod+T, Mod+E, the palette, the tab menu, the sidebar
+ * footer, the toolbar, a new split pane, the empty pane's hint) and of what a query tab
+ * renders. The console needs the experimental `redis` flag as well as the capability: a
+ * restored Redis workspace is key-value by its driver before it ever connects
+ * (`capabilitiesOf`), flag or not, and must show nothing of the console without it.
+ * Components use `useQueryTabKind`, which follows the flag once the backend told it.
+ */
+export function queryTabKind(
+  w: Pick<Workspace, "capabilities" | "dialect" | "kind">,
+  flags: Pick<AppFlags, "redis"> = useFlags.getState(),
+): "sql" | "console" | null {
+  const c = capabilitiesOf(w);
+  if (c.sqlEditor) return "sql";
+  return c.keyValue && flags.redis ? "console" : null;
+}
+
+/** `queryTabKind` for a component: re-renders when the flags arrive. */
+export function useQueryTabKind(w: Pick<Workspace, "capabilities" | "dialect" | "kind">): "sql" | "console" | null {
+  return useFlags((flags) => queryTabKind(w, flags));
 }
 
 /**
@@ -943,8 +975,10 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
       useChrome.getState().forget(t.id);
       useQueryRuns.getState().drop(t.id);
       usePendingChanges.getState().drop(t.id);
-      // A board tab: its query in flight is cancelled and its runner ends (boardRuns).
+      // A board tab: its query in flight is cancelled and its runner ends (boardRuns), and
+      // the board it showed is forgotten (boardDocs).
       useBoardRuns.getState().drop(t.id);
+      useBoardDocs.getState().drop(t.id);
       // ER diagrams: the graph a diagram tab read goes with it.
       useDiagramGraphs.getState().drop(t.id);
     }
@@ -975,8 +1009,10 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
     useQueryRuns.getState().drop(tabId);
     usePendingChanges.getState().drop(tabId);
     useChrome.getState().forget(tabId);
-    // A board tab: the only thing that ends its runner and closes its session (boardRuns).
+    // A board tab: the only thing that ends its runner and closes its session (boardRuns);
+    // the board it showed is forgotten with it (boardDocs).
     useBoardRuns.getState().drop(tabId);
+    useBoardDocs.getState().drop(tabId);
     // ER diagrams: the graph a diagram tab read goes with it (a database switch and a
     // reconnect on another database close diagram tabs through here too).
     useDiagramGraphs.getState().drop(tabId);
@@ -1433,7 +1469,7 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
         activeTabId: null,
         split: { direction, ratio: SPLIT_RATIO_DEFAULT, focused: 1, otherActiveTabId: x.activeTabId },
       }));
-      if (capabilitiesOf(w).sqlEditor) get().openQueryTab(wsId);
+      if (queryTabKind(w) !== null) get().openQueryTab(wsId);
     },
 
     closeSplit: (wsId) => {
@@ -1515,10 +1551,13 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
         return;
       }
       const runs = useQueryRuns.getState().runs;
+      // A console (key-value workspace) is a query tab too: its batch is running work.
+      const consoles = useConsoleRuns.getState().tabs;
+      const isRunning = (tabId: string) => runs[tabId]?.running === true || consoles[tabId]?.running === true;
       const queries = w.tabs.filter((t) => t.kind === "query");
-      const running = queries.filter((t) => runs[t.id]?.running).length;
+      const running = queries.filter((t) => isRunning(t.id)).length;
       // A run whose session is still opening has none yet, and loses it all the same.
-      const sessions = queries.filter((t) => (t.kind === "query" && t.sqlSessionId) || runs[t.id]?.running).length;
+      const sessions = queries.filter((t) => (t.kind === "query" && t.sqlSessionId) || isRunning(t.id)).length;
       if (sessions > 0) {
         set({ reconnectAsk: { wsId, running, sessions } });
         return;
@@ -1613,18 +1652,20 @@ usePendingChanges.subscribe((state, prev) => {
   }
 });
 
-// A board tab's runs end with the tab, on every path. The store's own closes drop them
-// themselves (`doCloseTab`, `doCloseWorkspace`); this is for any other way a tab that was in
-// the store leaves it: its session and its runner must never outlive it. A tab that only
-// changes pane, or whose workspace connects under a new id, keeps its id and so its runs.
+// A board tab's runs end with the tab, on every path, and the board it showed is forgotten
+// with them. The store's own closes drop them themselves (`doCloseTab`, `doCloseWorkspace`);
+// this is for any other way a tab that was in the store leaves it: its session, its runner
+// and its document must never outlive it. A tab that only changes pane, or whose workspace
+// connects under a new id, keeps its id and so its runs and its board.
 useWorkspaces.subscribe((state, prev) => {
   if (state.workspaces === prev.workspaces) return;
   const running = Object.keys(useBoardRuns.getState().tabs);
-  if (running.length === 0) return;
+  const shown = Object.keys(useBoardDocs.getState().tabs);
+  if (running.length === 0 && shown.length === 0) return;
   const ids = (list: Workspace[]) => new Set(list.flatMap((w) => w.tabs.map((t) => t.id)));
   const before = ids(prev.workspaces);
   const now = ids(state.workspaces);
-  for (const tabId of running) {
-    if (before.has(tabId) && !now.has(tabId)) useBoardRuns.getState().drop(tabId);
-  }
+  const gone = (tabId: string) => before.has(tabId) && !now.has(tabId);
+  for (const tabId of running) if (gone(tabId)) useBoardRuns.getState().drop(tabId);
+  for (const tabId of shown) if (gone(tabId)) useBoardDocs.getState().drop(tabId);
 });
