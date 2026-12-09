@@ -253,15 +253,21 @@ impl Fx {
             DriverKind::MySql | DriverKind::MariaDb => {
                 let id = id.expect("connection id");
                 let o = self.other().await;
-                let trx = read_on(
-                    &o,
-                    &format!(
-                        "SELECT COUNT(*) FROM information_schema.INNODB_TRX \
-                         WHERE trx_mysql_thread_id = {id}"
-                    ),
-                )
-                .await;
-                assert_eq!(trx, [texts(&[Some("0")])], "{k:?}: open transaction");
+                // INNODB_TRX is served from a cache the server refreshes at most every
+                // 100 ms: a transaction that just ended can still be listed for a moment.
+                let open = format!(
+                    "SELECT COUNT(*) FROM information_schema.INNODB_TRX \
+                     WHERE trx_mysql_thread_id = {id}"
+                );
+                let deadline = Instant::now() + Duration::from_secs(5);
+                loop {
+                    let trx = read_on(&o, &open).await;
+                    if trx == [texts(&[Some("0")])] {
+                        break;
+                    }
+                    assert!(Instant::now() < deadline, "{k:?}: open transaction: {trx:?}");
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                }
                 // A metadata lock left on the table would make this wait, then fail.
                 o.execute("SET SESSION lock_wait_timeout = 30").await.unwrap();
                 o.execute(&format!("LOCK TABLES {} WRITE", self.q(table)))
