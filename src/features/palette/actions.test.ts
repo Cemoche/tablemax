@@ -7,7 +7,7 @@ import { useChrome } from "../../stores/chrome";
 import { useGridViews } from "../../stores/gridViews";
 import { usePendingChanges } from "../../stores/pendingChanges";
 import type { Workspace } from "../../stores/workspaces";
-import { documentCapabilities, sqlCapabilities, useWorkspaces } from "../../stores/workspaces";
+import { documentCapabilities, keyValueCapabilities, sqlCapabilities, useWorkspaces } from "../../stores/workspaces";
 import { registerEditorCommands } from "../editor/editorCommands";
 import { ACTIONS, type ActionCtx, visibleActions } from "./actions";
 
@@ -480,4 +480,76 @@ test("palette_split_actions_need_a_workspace: none without one; a disconnected o
   expect(paneTitles(ctx(ws({ dialect: null, capabilities: NO_SQL })))).toEqual([P.splitRight, P.splitDown]);
   // No tab at all: nothing to move, the rest stays.
   expect(paneTitles(ctx(ws({ tabs: [], activeTabId: null, mru: [] })))).toEqual([P.splitRight, P.splitDown]);
+});
+
+// ---- Metrics boards étape 1, Task 8 ----
+
+test("metrics_board_action_needs_the_capability", () => {
+  const title = strings.palette.action.metricsBoard;
+  const boards: Capabilities = { ...sqlCapabilities("postgres"), boards: true };
+  // Off on every driver until the feature ships: the palette does not offer it.
+  expect(titles(ctx(ws()))).not.toContain(title);
+  for (const dialect of ["postgres", "mySql", "sqlite", "sqlServer"] as const) {
+    expect(titles(ctx(ws({ dialect, capabilities: sqlCapabilities(dialect) }))), dialect).not.toContain(title);
+  }
+  expect(titles(ctx(ws({ capabilities: boards })))).toContain(title);
+  // Never on documents or keys, whatever the connection reports; never while disconnected.
+  expect(titles(ctx(ws({ dialect: null, kind: "mongoDb", capabilities: { ...documentCapabilities, boards: true } })))).not.toContain(title);
+  expect(titles(ctx(ws({ dialect: null, kind: "redis", capabilities: { ...keyValueCapabilities, boards: true } })))).not.toContain(title);
+  expect(titles(ctx(ws({ dialect: null, kind: "mongoDb" })))).not.toContain(title);
+  expect(titles(ctx(ws({ capabilities: boards, status: "disconnected" })))).not.toContain(title);
+  expect(titles(ctx(null))).not.toContain(title);
+  // No shortcut (spec M16): not an action of the keymap registry.
+  expect(isKeymapActionId("boards.open")).toBe(false);
+});
+
+test("Metrics Board opens the workspace's board tab, once", () => {
+  const w = ws({ capabilities: { ...sqlCapabilities("postgres"), boards: true } });
+  useWorkspaces.setState({ workspaces: [w], activeWorkspaceId: w.id });
+  const action = ACTIONS.find((a) => a.id === "boards.open");
+  const current = () => useWorkspaces.getState().workspaces[0];
+  action?.run(ctx(current()));
+  action?.run(ctx(current()));
+  const board = current().tabs.filter((t) => t.kind === "board");
+  expect(board).toHaveLength(1);
+  expect(current().activeTabId).toBe(board[0].id);
+});
+
+// ---- ER diagrams (plan 2026-12-08 ER diagrams, Task 8) ----
+
+test("open_diagram_needs_the_capability_and_a_schema", () => {
+  const t = strings.palette.action;
+  const DIAGRAMS: Capabilities = { ...sqlCapabilities("postgres"), diagrams: true };
+  expect(t.openDiagram).toBe("Open ER Diagram");
+  const offered = (w: Workspace | null) => visibleActions(ctx(w)).some((a) => a.id === "diagram.open");
+  // Off until the connection says it draws diagrams (the experimental flag, a SQL driver).
+  expect(offered(ws())).toBe(false);
+  expect(offered(ws({ capabilities: sqlCapabilities("postgres") }))).toBe(false);
+  expect(offered(ws({ dialect: null, kind: "mongoDb", capabilities: documentCapabilities }))).toBe(false);
+  expect(offered(ws({ dialect: null, kind: "redis", capabilities: keyValueCapabilities }))).toBe(false);
+  expect(offered(null)).toBe(false);
+  expect(offered(ws({ capabilities: DIAGRAMS }))).toBe(true);
+  expect(titles(ctx(ws({ capabilities: DIAGRAMS })))).toContain(t.openDiagram);
+  // Not without a schema to draw, nor while the workspace is not connected.
+  expect(offered(ws({ capabilities: DIAGRAMS, currentSchema: null }))).toBe(false);
+  expect(offered(ws({ capabilities: DIAGRAMS, status: "disconnected" }))).toBe(false);
+  expect(offered(ws({ capabilities: DIAGRAMS, status: "connecting" }))).toBe(false);
+  // It has no shortcut: not an action of the keymap registry.
+  expect(isKeymapActionId("diagram.open")).toBe(false);
+
+  // It opens the diagram of the current schema, through the store; again, the same tab.
+  const live = ws({ capabilities: DIAGRAMS, currentSchema: "audit" });
+  useWorkspaces.setState({ workspaces: [live], activeWorkspaceId: "w1" });
+  const run = () => {
+    const w = useWorkspaces.getState().workspaces[0];
+    const c = ctx(w);
+    visibleActions(c).find((a) => a.id === "diagram.open")?.run(c);
+  };
+  run();
+  const now = () => useWorkspaces.getState().workspaces[0];
+  const tab = now().tabs[2];
+  expect(tab).toEqual({ id: tab.id, kind: "diagram", title: "Diagram: audit", schema: "audit" });
+  expect(now().activeTabId).toBe(tab.id);
+  run();
+  expect(now().tabs).toHaveLength(3);
 });

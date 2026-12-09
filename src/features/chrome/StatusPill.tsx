@@ -39,9 +39,12 @@ export function statusText(workspace: Workspace, cfg: ConnectionConfig | undefin
   const where =
     tab?.kind === "table"
       ? [tab.object.schema, tab.object.name].filter(Boolean).join(".")
-      : (workspace.currentSchema ?? "");
+      : tab?.kind === "diagram"
+        ? tab.schema // ER diagrams: the schema drawn, not the one the sidebar browses.
+        : (workspace.currentSchema ?? "");
   // MySQL: the database is the schema, said once.
-  const schema = tab?.kind === "table" ? tab.object.schema : workspace.currentSchema;
+  const schema =
+    tab?.kind === "table" ? tab.object.schema : tab?.kind === "diagram" ? tab.schema : workspace.currentSchema;
   const name = cfg?.name ?? workspace.name;
   const shownDatabase = database === schema ? null : database;
   const parts = [engine, cfg?.ssh ? s.ssh : null, name === shownDatabase ? null : name, shownDatabase, where];

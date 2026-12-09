@@ -9,15 +9,19 @@ import {
   showSidebarSegment,
   useSidebar,
 } from "../../stores/sidebar";
-import { type Workspace, useWorkspaces } from "../../stores/workspaces";
+import { useFlags } from "../../stores/flags";
+import { type Workspace, capabilitiesOf, useWorkspaces } from "../../stores/workspaces";
 import { HistoryPanel } from "../editor/HistoryPanel";
 import { SavedQueries } from "../editor/SavedQueries";
+import { KeySidebar } from "../keys/KeySidebar";
 import { ObjectSidebar } from "../workspace/ObjectSidebar";
 import { ResizeEdge } from "../chrome/ResizeEdge";
 import { SidebarFooter } from "./SidebarFooter";
 
 const S = strings.sidebar;
 const SEGMENTS: SidebarSegment[] = ["items", "queries", "history"];
+/** A key-value workspace (Redis) has no saved SQL queries. */
+const KEY_VALUE_SEGMENTS: SidebarSegment[] = ["items", "history"];
 
 /**
  * The sidebar's shortcuts, bound by the workspace view whether the sidebar is shown or not:
@@ -41,10 +45,14 @@ export function useSidebarShortcuts(wsId: string, connected: boolean) {
 /**
  * The workspace's sidebar (spec §2.3): the Items / Queries / History segmented control
  * (remembered per workspace), the tab's search and list, the footer; resizable from its
- * right edge (min 240 px, width remembered).
+ * right edge (min 240 px, width remembered). A key-value workspace (Redis, behind its
+ * experimental flag) shows its keys in Items and has no Queries tab.
  */
 export function Sidebar({ workspace }: { workspace: Workspace }) {
-  const segment = useSidebar((s) => segmentOf(s.segments, workspace.id));
+  const keyValue = useFlags((s) => s.redis) && capabilitiesOf(workspace).keyValue;
+  const segments = keyValue ? KEY_VALUE_SEGMENTS : SEGMENTS;
+  const stored = useSidebar((s) => segmentOf(s.segments, workspace.id));
+  const segment = segments.includes(stored) ? stored : "items";
   const setSegment = useSidebar((s) => s.setSegment);
   const domId = useId();
   const tabId = (s: SidebarSegment) => `${domId}-${s}`;
@@ -52,16 +60,16 @@ export function Sidebar({ workspace }: { workspace: Workspace }) {
 
   // Tablist keys (automatic activation): ← / → wrap, Home / End; the focus follows.
   const onKeyDown = (e: KeyboardEvent) => {
-    const i = SEGMENTS.indexOf(segment);
+    const i = segments.indexOf(segment);
     const next =
       e.key === "ArrowRight"
-        ? SEGMENTS[(i + 1) % SEGMENTS.length]
+        ? segments[(i + 1) % segments.length]
         : e.key === "ArrowLeft"
-          ? SEGMENTS[(i - 1 + SEGMENTS.length) % SEGMENTS.length]
+          ? segments[(i - 1 + segments.length) % segments.length]
           : e.key === "Home"
-            ? SEGMENTS[0]
+            ? segments[0]
             : e.key === "End"
-              ? SEGMENTS[SEGMENTS.length - 1]
+              ? segments[segments.length - 1]
               : null;
     if (!next) return;
     e.preventDefault();
@@ -79,7 +87,7 @@ export function Sidebar({ workspace }: { workspace: Workspace }) {
           aria-label={S.segments.label}
           className="flex h-7 w-full items-center rounded-md border border-pill-border bg-search p-0.5"
         >
-          {SEGMENTS.map((s) => (
+          {segments.map((s) => (
             <button
               key={s}
               id={tabId(s)}
@@ -98,11 +106,12 @@ export function Sidebar({ workspace }: { workspace: Workspace }) {
         </div>
       </div>
       <div id={panelId} role="tabpanel" aria-labelledby={tabId(segment)} className="flex min-h-0 flex-1 flex-col">
-        {segment === "items" && <ObjectSidebar workspace={workspace} />}
+        {segment === "items" &&
+          (keyValue ? <KeySidebar workspace={workspace} /> : <ObjectSidebar workspace={workspace} />)}
         {segment === "queries" && <SavedQueries workspace={workspace} />}
         {segment === "history" && <HistoryPanel workspace={workspace} />}
       </div>
-      <SidebarFooter workspace={workspace} />
+      <SidebarFooter workspace={workspace} schemaPicker={!keyValue} />
     </SidebarFrame>
   );
 }

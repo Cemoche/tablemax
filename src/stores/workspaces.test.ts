@@ -3,6 +3,7 @@ import * as ipc from "../lib/ipc";
 import { strings } from "../lib/strings";
 import type { Capabilities, ConnectionConfig, WorkspaceInfo } from "../lib/types";
 import { useConnections } from "./connections";
+import { type DiagramGraph, useDiagramGraphs } from "./diagramGraphs";
 import { useGridViews } from "./gridViews";
 import { usePendingChanges } from "./pendingChanges";
 import { useQueryRuns } from "./queryRuns";
@@ -13,6 +14,7 @@ import {
   canNavigate,
   canOpenQueryTab,
   capabilitiesOf,
+  defaultKeyValueSchema,
   defaultSchema,
   documentCapabilities,
   keyValueCapabilities,
@@ -55,7 +57,14 @@ const info = (over: Partial<WorkspaceInfo> = {}): WorkspaceInfo => ({
 
 beforeEach(() => {
   vi.resetAllMocks();
-  useWorkspaces.setState({ workspaces: [], activeWorkspaceId: null, closeRequest: null, connectRequest: null });
+  useWorkspaces.setState({
+    workspaces: [],
+    activeWorkspaceId: null,
+    closeRequest: null,
+    connectRequest: null,
+    reconnectAsk: null,
+  });
+  useQueryRuns.setState({ runs: {} });
   usePendingChanges.setState({
     tabs: {},
     blocked: {},
@@ -877,6 +886,38 @@ test("a workspace records the driver of its connection when it opens or reconnec
   expect(ws()).toMatchObject({ status: "connected", kind: "redis" });
 });
 
+test("default_schema_is_the_connection_db: a key-value workspace opens on its database, else on db0", async () => {
+  const dbs = ["db0", "db1", "db2", "db3"];
+  useConnections.setState({ items: [cfg({ kind: "redis", port: 6379, database: "3" })] });
+  vi.mocked(ipc.schemasList).mockResolvedValue(dbs);
+  // The backend names the database it opened ("db<n>", `WorkspaceInfo.database`).
+  vi.mocked(ipc.workspaceOpen).mockResolvedValue(
+    info({ dialect: null, capabilities: keyValueCapabilities, database: "db3" }),
+  );
+  await open();
+  expect(ws()).toMatchObject({ currentSchema: "db3", schemas: dbs, database: "db3" });
+  expect(defaultKeyValueSchema(dbs, "db3")).toBe("db3");
+  // Unknown or absent: db0, then whatever comes first.
+  expect(defaultKeyValueSchema(dbs, "db9")).toBe("db0");
+  expect(defaultKeyValueSchema(dbs, null)).toBe("db0");
+  expect(defaultKeyValueSchema(["db5", "db7"], "3")).toBe("db5");
+  expect(defaultKeyValueSchema([], "db3")).toBeNull();
+
+  // A restored workspace that connects: its saved database if it still exists, else the connection's.
+  for (const [saved, expected] of [["db1", "db1"], ["db42", "db3"], [null, "db3"]] as const) {
+    useWorkspaces.setState({ workspaces: [], activeWorkspaceId: null });
+    restore({ dialect: null, kind: "redis", currentSchema: saved, tabs: [], activeTabId: null, mru: [] });
+    await useWorkspaces.getState().openWorkspace("c1");
+    expect(ws(), String(saved)).toMatchObject({ status: "connected", currentSchema: expected });
+  }
+  // The other families keep their rule (the first schema for documents, public for PostgreSQL).
+  useWorkspaces.setState({ workspaces: [], activeWorkspaceId: null });
+  useConnections.setState({ items: [cfg({ kind: "mongoDb", database: "db3" })] });
+  vi.mocked(ipc.workspaceOpen).mockResolvedValue(info({ dialect: null, capabilities: documentCapabilities, database: "db3" }));
+  await open();
+  expect(ws().currentSchema).toBe("db0");
+});
+
 // ---- Task 4: capsule tab bar (navigation history, rename, close others, positional moves) ----
 
 const ids = () => ws().tabs.map((t) => t.id);
@@ -1064,6 +1105,196 @@ test("capability mirrors: throughput for PostgreSQL and MySQL, not SQLite or doc
   expect(capabilitiesOf({ dialect: "sqlite", capabilities: undefined }).throughput).toBe(false);
 });
 
+// ---- Reconnect a live workspace (#123) ----
+
+/** A connected workspace with a table tab (t) and a query tab (q), holding SQL session s1 unless `session` is false. */
+const connectedWithTabs = async (session = true) => {
+  const id = await open();
+  const s = useWorkspaces.getState();
+  s.openTableTab(id, obj);
+  s.openQueryTab(id, "select 1");
+  const [t, q] = ws().tabs.map((x) => x.id);
+  if (session) s.updateTab(id, q, { sqlSessionId: "s1", database: "app" });
+  return { id, t, q };
+};
+
+test("reconnect: a disconnected workspace requests its connect, a connected one its live reconnect", async () => {
+  restore();
+  useWorkspaces.getState().reconnect("restored:1");
+  expect(useWorkspaces.getState().connectRequest).toEqual({ workspaceId: "restored:1" });
+  useWorkspaces.getState().clearConnectRequest();
+  const { id } = await connectedWithTabs(false);
+  useWorkspaces.getState().reconnect(id);
+  expect(useWorkspaces.getState().connectRequest).toEqual({ workspaceId: id, live: true });
+  // Nothing while it is connecting.
+  useWorkspaces.getState().clearConnectRequest();
+  useWorkspaces.setState({ workspaces: [{ ...ws(), status: "connecting" }] });
+  useWorkspaces.getState().reconnect(id);
+  expect(useWorkspaces.getState().connectRequest).toBeNull();
+  expect(ipc.workspaceReconnect).not.toHaveBeenCalled();
+});
+
+test("reconnectWorkspace reconnects in place: connecting meanwhile, same id and tabs, sessions forgotten", async () => {
+  const { id, t, q } = await connectedWithTabs();
+  useWorkspaces.getState().setSchema(id, "audit");
+  const before = ws();
+  let done!: (v: WorkspaceInfo) => void;
+  vi.mocked(ipc.workspaceReconnect).mockReturnValue(new Promise((r) => (done = r)));
+  vi.mocked(ipc.schemasList).mockResolvedValue(["audit", "public", "sales"]);
+  const p = useWorkspaces.getState().reconnectWorkspace(id);
+  expect(ws().status).toBe("connecting");
+  expect(ipc.workspaceReconnect).toHaveBeenCalledWith(id);
+  // A second reconnect, or an open of the same connection, joins the one in flight.
+  const again = useWorkspaces.getState().reconnectWorkspace(id);
+  const joined = useWorkspaces.getState().openWorkspace("c1");
+  expect(ipc.workspaceReconnect).toHaveBeenCalledTimes(1);
+  expect(ipc.workspaceOpen).toHaveBeenCalledTimes(1);
+  done(info({ serverVersion: "17", database: "app" }));
+  await Promise.all([p, again, joined]);
+  expect(ipc.workspaceClose).not.toHaveBeenCalled();
+  expect(ws()).toMatchObject({
+    id,
+    status: "connected",
+    serverVersion: "17",
+    database: "app",
+    schemas: ["audit", "public", "sales"],
+    currentSchema: "audit",
+    activeTabId: before.activeTabId,
+    envTag: before.envTag,
+  });
+  expect(ws().tabs.map((x) => x.id)).toEqual([t, q]);
+  // The backend closed the tab's session: the next Run opens one, on the same database.
+  expect(ws().tabs[1]).toMatchObject({ sqlSessionId: null, database: "app", sql: "select 1" });
+});
+
+test("a failed reconnect closes the backend workspace and leaves it disconnected, tabs kept", async () => {
+  const { id, t, q } = await connectedWithTabs();
+  usePendingChanges.getState().addInsert(t, obj);
+  vi.mocked(ipc.workspaceReconnect).mockRejectedValue({ kind: "connection", message: "refused" });
+  await expect(useWorkspaces.getState().reconnectWorkspace(id)).rejects.toMatchObject({ message: "refused" });
+  expect(ipc.workspaceClose).toHaveBeenCalledWith(id);
+  expect(ws()).toMatchObject({ id, status: "disconnected" });
+  expect(ws().tabs.map((x) => x.id)).toEqual([t, q]);
+  expect(ws().tabs[1]).toMatchObject({ sqlSessionId: null });
+  expect(usePendingChanges.getState().count(t)).toBe(1);
+  // Reconnect then runs the connect flow (prompts included).
+  useWorkspaces.getState().reconnect(id);
+  expect(useWorkspaces.getState().connectRequest).toEqual({ workspaceId: id });
+});
+
+test("a failed schema list after a reconnect also leaves the workspace disconnected", async () => {
+  const { id } = await connectedWithTabs();
+  vi.mocked(ipc.workspaceReconnect).mockResolvedValue(info());
+  vi.mocked(ipc.schemasList).mockRejectedValue({ kind: "connection", message: "boom" });
+  await expect(useWorkspaces.getState().reconnectWorkspace(id)).rejects.toMatchObject({ message: "boom" });
+  expect(ipc.workspaceClose).toHaveBeenCalledWith(id);
+  expect(ws().status).toBe("disconnected");
+});
+
+test("pending grid changes are kept across a reconnect", async () => {
+  const { id, t } = await connectedWithTabs(false);
+  usePendingChanges.getState().addInsert(t, obj);
+  vi.mocked(ipc.workspaceReconnect).mockResolvedValue(info());
+  useWorkspaces.getState().reconnect(id);
+  // Nothing to ask: the changes stay in their tab.
+  expect(useWorkspaces.getState().reconnectAsk).toBeNull();
+  expect(useWorkspaces.getState().connectRequest).toEqual({ workspaceId: id, live: true });
+  await useWorkspaces.getState().reconnectWorkspace(id);
+  expect(usePendingChanges.getState().count(t)).toBe(1);
+});
+
+test("reconnect asks first while a query runs; Cancel keeps it, Reconnect goes on", async () => {
+  const { id, q } = await connectedWithTabs();
+  useQueryRuns.getState().start(q, ["select 1"]);
+  useWorkspaces.getState().reconnect(id);
+  expect(useWorkspaces.getState().reconnectAsk).toEqual({ wsId: id, running: 1, sessions: 1 });
+  expect(useWorkspaces.getState().connectRequest).toBeNull();
+  useWorkspaces.getState().cancelReconnect();
+  expect(useWorkspaces.getState().reconnectAsk).toBeNull();
+  expect(useWorkspaces.getState().connectRequest).toBeNull();
+  useWorkspaces.getState().reconnect(id);
+  useWorkspaces.getState().confirmReconnect();
+  expect(useWorkspaces.getState().reconnectAsk).toBeNull();
+  expect(useWorkspaces.getState().connectRequest).toEqual({ workspaceId: id, live: true });
+});
+
+test("an idle SQL tab holding a session asks first too: its transaction and settings go with it", async () => {
+  const { id, q } = await connectedWithTabs();
+  useWorkspaces.getState().openQueryTab(id);
+  useWorkspaces.getState().reconnect(id);
+  // The new tab has no session yet: one tab to warn about.
+  expect(useWorkspaces.getState().reconnectAsk).toEqual({ wsId: id, running: 0, sessions: 1 });
+  expect(useWorkspaces.getState().connectRequest).toBeNull();
+  useWorkspaces.getState().cancelReconnect();
+  // A run whose session is still opening counts too.
+  useWorkspaces.getState().updateTab(id, q, { sqlSessionId: null });
+  useQueryRuns.getState().start(q, ["select 1"]);
+  useWorkspaces.getState().reconnect(id);
+  expect(useWorkspaces.getState().reconnectAsk).toEqual({ wsId: id, running: 1, sessions: 1 });
+});
+
+test("the question names what the sessions lose", () => {
+  const one = strings.workspace.reconnectMessage("Shop", 0, 1);
+  expect(one).toBe(
+    "Reconnecting Shop closes the session of 1 SQL tab: an uncommitted transaction is rolled back, and temporary tables and session settings (search path, variables, USE) are lost.",
+  );
+  expect(strings.workspace.reconnectMessage("Shop", 2, 3)).toBe(
+    "2 queries are running: reconnecting cancels them. Reconnecting Shop closes the sessions of 3 SQL tabs: an uncommitted transaction is rolled back, and temporary tables and session settings (search path, variables, USE) are lost.",
+  );
+  expect(strings.workspace.reconnectMessage("Shop", 1, 1)).toMatch(/^A query is running: reconnecting cancels it\. /);
+});
+
+test("reconnect waits for a running commit or an open cell editor, and says why", async () => {
+  const { id, t } = await connectedWithTabs();
+  usePendingChanges.setState((p) => ({ committing: { ...p.committing, [t]: true } }));
+  useWorkspaces.getState().reconnect(id);
+  expect(useWorkspaces.getState().connectRequest).toBeNull();
+  expect(useWorkspaces.getState().reconnectAsk).toBeNull();
+  expect(ws().notice).toBe(strings.workspace.reconnectBusy);
+  useWorkspaces.getState().dismissNotice(id);
+  usePendingChanges.setState((p) => ({ committing: { ...p.committing, [t]: false }, editorOpen: { [t]: true } }));
+  useWorkspaces.getState().reconnect(id);
+  expect(useWorkspaces.getState().connectRequest).toBeNull();
+  expect(ws().notice).toBe(strings.workspace.reconnectBusy);
+  // reconnectWorkspace itself refuses too.
+  await useWorkspaces.getState().reconnectWorkspace(id);
+  expect(ipc.workspaceReconnect).not.toHaveBeenCalled();
+  expect(ws().status).toBe("connected");
+});
+
+test("closing a reconnecting workspace and opening its connection again opens a new one", async () => {
+  const { id } = await connectedWithTabs();
+  let done!: (v: WorkspaceInfo) => void;
+  vi.mocked(ipc.workspaceReconnect).mockReturnValue(new Promise((r) => (done = r)));
+  const p = useWorkspaces.getState().reconnectWorkspace(id);
+  await useWorkspaces.getState().closeWorkspace(id);
+  vi.mocked(ipc.workspaceOpen).mockResolvedValue(info({ workspaceId: "w2" }));
+  // Not joined to the dying reconnect: a new workspace opens at once.
+  await useWorkspaces.getState().openWorkspace("c1");
+  expect(ipc.workspaceOpen).toHaveBeenCalledTimes(2);
+  expect(useWorkspaces.getState().workspaces.map((w) => w.id)).toEqual(["w2"]);
+  done(info());
+  await p;
+  expect(ipc.workspaceClose).toHaveBeenCalledWith(id);
+  expect(ipc.workspaceClose).not.toHaveBeenCalledWith("w2");
+  expect(useWorkspaces.getState().workspaces.map((w) => w.id)).toEqual(["w2"]);
+  // The new workspace's own opens are not dropped by the old reconnect's end.
+  expect(ws().status).toBe("connected");
+});
+
+test("a workspace closed while reconnecting closes the backend one when it arrives", async () => {
+  const { id } = await connectedWithTabs();
+  let done!: (v: WorkspaceInfo) => void;
+  vi.mocked(ipc.workspaceReconnect).mockReturnValue(new Promise((r) => (done = r)));
+  const p = useWorkspaces.getState().reconnectWorkspace(id);
+  await useWorkspaces.getState().closeWorkspace(id);
+  expect(ipc.workspaceClose).not.toHaveBeenCalled();
+  done(info());
+  await p;
+  expect(ipc.workspaceClose).toHaveBeenCalledWith(id);
+  expect(useWorkspaces.getState().workspaces).toHaveLength(0);
+});
+
 test("capability mirrors: no diagrams before the connection says so (experimental flag)", () => {
   // Rust turns `diagrams` on only with TABLEMAX_EXPERIMENTAL=diagrams (`diagrams_on`).
   expect(sqlCapabilities("postgres").diagrams).toBe(false);
@@ -1158,4 +1389,169 @@ test("capability mirrors: users stays off everywhere until its dialog is complet
   expect(sqlCapabilities("mySql").users).toBe(false);
   expect(sqlCapabilities("sqlite").users).toBe(false);
   expect(documentCapabilities.users).toBe(false);
+});
+
+// ---- ER diagram tabs (plan 2026-12-08 ER diagrams, Task 8) ----
+
+const diagrams = () => ws().tabs.filter((t) => t.kind === "diagram");
+
+test("open_diagram_tab_reuses_the_schema_tab", async () => {
+  const id = await open();
+  const s = useWorkspaces.getState();
+  const first = s.openDiagramTab(id, "public");
+  expect(ws().tabs).toEqual([{ id: first, kind: "diagram", title: "Diagram: public", schema: "public" }]);
+  expect(ws()).toMatchObject({ activeTabId: first, mru: [first] });
+  s.openQueryTab(id);
+  const q = ws().activeTabId;
+  // The same schema again: its tab is shown, none is added.
+  expect(s.openDiagramTab(id, "public")).toBe(first);
+  expect(diagrams()).toHaveLength(1);
+  expect(ws()).toMatchObject({ activeTabId: first, mru: [first, q] });
+  // Another schema is another tab; a renamed tab is still its schema's.
+  const audit = s.openDiagramTab(id, "audit");
+  expect(audit).not.toBe(first);
+  expect(s.renameTab(id, first, "Sales")).toBe(true);
+  expect(s.openDiagramTab(id, "public")).toBe(first);
+  expect(diagrams().map((t) => t.title)).toEqual(["Sales", "Diagram: audit"]);
+  // Back and forward visit it like any tab.
+  expect(s.navigate(id, -1)).toBe(true);
+  expect(ws().activeTabId).toBe(audit);
+  expect(canNavigate(ws(), 1)).toBe(true);
+  // An unknown workspace opens nothing.
+  expect(s.openDiagramTab("nope", "public")).toBe("");
+});
+
+test("a diagram tab opens in the focused pane, moves to the other one and closes without a question", async () => {
+  const id = await open();
+  const s = useWorkspaces.getState();
+  s.openQueryTab(id);
+  s.splitPane(id, "right");
+  expect(ws().split?.focused).toBe(1);
+  const d = s.openDiagramTab(id, "public");
+  expect(ws().tabs.find((t) => t.id === d)).toMatchObject({ kind: "diagram", pane: 1 });
+  // Shown where it is when asked from the other pane, which loses the focus.
+  s.focusPane(id, 0);
+  expect(s.openDiagramTab(id, "public")).toBe(d);
+  expect(ws().split?.focused).toBe(1);
+  expect(ws().activeTabId).toBe(d);
+  // Moved: the same tab (its id, so its content stays mounted), in the first pane.
+  s.moveTabToOtherPane(id, d);
+  const moved = ws().tabs.find((t) => t.id === d);
+  expect(moved).toEqual({ id: d, kind: "diagram", title: "Diagram: public", schema: "public" });
+  expect(ws().split?.focused).toBe(0);
+  // It has no pending changes: closing it (alone, with the others, with its workspace) never asks.
+  s.closeTab(id, d);
+  expect(useWorkspaces.getState().closeRequest).toBeNull();
+  expect(diagrams()).toEqual([]);
+  expect(ipc.sqlSessionClose).not.toHaveBeenCalled();
+  const again = s.openDiagramTab(id, "public");
+  expect(again).not.toBe(d);
+  await s.closeWorkspace(id);
+  expect(useWorkspaces.getState().closeRequest).toBeNull();
+  expect(useWorkspaces.getState().workspaces).toEqual([]);
+});
+
+test("database_switch_closes_diagram_tabs", async () => {
+  const id = await open();
+  const s = useWorkspaces.getState();
+  s.openQueryTab(id);
+  const q = ws().activeTabId;
+  s.openDiagramTab(id, "public");
+  s.openDiagramTab(id, "audit");
+  const forget = vi.spyOn(useChrome.getState(), "forget");
+  onTestFinished(() => forget.mockRestore());
+  vi.mocked(ipc.workspaceSwitchDatabase).mockResolvedValue(info({ database: "other" }));
+  await useWorkspaces.getState().switchDatabase(id, "other");
+  // The schema of the same name in the other database is another schema; query tabs stay.
+  expect(ws().tabs.map((t) => t.id)).toEqual([q]);
+  expect(ws()).toMatchObject({ database: "other", activeTabId: q, mru: [q] });
+  // Their reload requests go with them.
+  expect(forget).toHaveBeenCalledTimes(2);
+});
+
+test("reconnect_on_another_database_closes_diagram_tabs", async () => {
+  restore({
+    database: "dropped",
+    tabs: [
+      { id: "d1", kind: "diagram", title: "Diagram: audit", schema: "audit" },
+      { id: "t2", kind: "query", title: "Query 2", sql: "select 1", sqlSessionId: null },
+    ],
+    activeTabId: "d1",
+    mru: ["d1", "t2"],
+  });
+  vi.mocked(ipc.workspaceOpen).mockResolvedValue(info({ database: "app" }));
+  vi.mocked(ipc.workspaceSwitchDatabase).mockRejectedValue({ kind: "notFound", message: "no db" });
+  await useWorkspaces.getState().openWorkspace("c1");
+  expect(ws()).toMatchObject({ status: "connected", database: "app" });
+  expect(ws().tabs.map((t) => t.id)).toEqual(["t2"]);
+  expect(ws()).toMatchObject({ activeTabId: "t2", mru: ["t2"] });
+  // On its own database the tab stays, whatever the connection now offers (the tab says so itself).
+  restore({ tabs: [{ id: "d1", kind: "diagram", title: "Diagram: audit", schema: "audit" }], activeTabId: "d1", mru: ["d1"] });
+  await useWorkspaces.getState().openWorkspace("c1");
+  expect(ws().tabs.map((t) => t.id)).toEqual(["d1"]);
+  expect(capabilitiesOf(ws()).diagrams).toBe(false);
+});
+
+test("a diagram tab of the second pane keeps the split invariants (normalizeSplit)", () => {
+  // From the session: a pane that is not 1 is the first pane, an active tab outside its pane is repaired.
+  const tabs = [
+    { id: "q", kind: "query", title: "Query 1", sql: "", sqlSessionId: null },
+    { id: "d", kind: "diagram", title: "Diagram: audit", schema: "audit", pane: 1 },
+  ] as Workspace["tabs"];
+  restore({ tabs, activeTabId: "d", mru: ["d", "q"], split: { direction: "down", ratio: 0.9, focused: 0, otherActiveTabId: "q" } });
+  expect(ws().split).toEqual({ direction: "down", ratio: 0.8, focused: 0, otherActiveTabId: "d" });
+  expect(ws().activeTabId).toBe("q");
+  // Alone in a split with an empty pane: one pane again, the tab kept without its pane.
+  restore({ tabs: [tabs[1]], activeTabId: "d", mru: ["d"], split: { direction: "right", ratio: 0.5, focused: 1, otherActiveTabId: null } });
+  expect(ws().split ?? null).toBeNull();
+  expect(ws().tabs).toEqual([{ id: "d", kind: "diagram", title: "Diagram: audit", schema: "audit" }]);
+  expect(ws().activeTabId).toBe("d");
+});
+
+test("the graph a diagram tab read is dropped with the tab, on every way it closes", async () => {
+  const read = (key: string): DiagramGraph => ({
+    key,
+    graph: { schema: "public", tables: [], links: [], notes: [] },
+    error: null,
+    cancelled: false,
+  });
+  const keptIds = () => Object.keys(useDiagramGraphs.getState().tabs).sort();
+  useDiagramGraphs.setState({ tabs: {} });
+  onTestFinished(() => useDiagramGraphs.setState({ tabs: {} }));
+  const id = await open();
+  const s = useWorkspaces.getState();
+  s.openQueryTab(id);
+  const a = s.openDiagramTab(id, "public");
+  const b = s.openDiagramTab(id, "audit");
+  for (const t of [a, b]) useDiagramGraphs.getState().put(t, read(`${id}\0x`));
+  // Shown, moved to the other pane, renamed: kept.
+  s.activateTab(id, a);
+  s.moveTabToOtherPane(id, a);
+  s.renameTab(id, a, "Sales");
+  expect(keptIds()).toEqual([a, b].sort());
+  // Closed by the user.
+  s.closeTab(id, a);
+  expect(keptIds()).toEqual([b]);
+  // Closed by a database switch.
+  vi.mocked(ipc.workspaceSwitchDatabase).mockResolvedValue(info({ database: "other" }));
+  await useWorkspaces.getState().switchDatabase(id, "other");
+  expect(keptIds()).toEqual([]);
+  // Closed with its workspace.
+  const c = useWorkspaces.getState().openDiagramTab(id, "public");
+  useDiagramGraphs.getState().put(c, read(`${id}\0public`));
+  await useWorkspaces.getState().closeWorkspace(id);
+  expect(keptIds()).toEqual([]);
+  // Closed by a reconnect that fell back on another database.
+  restore({
+    database: "dropped",
+    tabs: [{ id: "d1", kind: "diagram", title: "Diagram: audit", schema: "audit" }],
+    activeTabId: "d1",
+    mru: ["d1"],
+  });
+  useDiagramGraphs.getState().put("d1", read("restored:1\0audit"));
+  vi.mocked(ipc.workspaceOpen).mockResolvedValue(info({ database: "app" }));
+  vi.mocked(ipc.workspaceSwitchDatabase).mockRejectedValue({ kind: "notFound", message: "no db" });
+  await useWorkspaces.getState().openWorkspace("c1");
+  expect(ws().tabs).toEqual([]);
+  expect(keptIds()).toEqual([]);
 });
