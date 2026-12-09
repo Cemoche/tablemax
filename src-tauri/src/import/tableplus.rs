@@ -220,6 +220,7 @@ fn default_port(kind: DriverKind) -> u16 {
         DriverKind::MySql | DriverKind::MariaDb => 3306,
         DriverKind::Sqlite => 0,
         DriverKind::SqlServer => 1433,
+        DriverKind::ClickHouse => 8123,
         DriverKind::MongoDb => 27017,
         DriverKind::Redis => 6379,
     }

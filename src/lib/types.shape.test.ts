@@ -446,8 +446,13 @@ test("MongoDB connection settings and app flags", () => {
   expect(c.kind).toBe("mongoDb");
   expect(c.mongo?.authMechanism).toBe("scramSha256");
   expect(c.mongo?.options[0]).toEqual(["appName", "tm"]);
-  const flags: AppFlags = JSON.parse('{"mongodb":false}');
+  const flags: AppFlags = JSON.parse('{"mongodb":false,"clickhouse":true}');
   expect(flags.mongodb).toBe(false);
+  expect(flags.clickhouse).toBe(true);
+  // Every flag is required: a missing one is a type error, not `undefined` at run time.
+  // @ts-expect-error the other flags are missing
+  const partial: AppFlags = { mongodb: false };
+  expect(partial.mongodb).toBe(false);
 });
 
 // commands.rs ResizeDirection (window_start_resize; resize_direction_serde on the Rust side).
