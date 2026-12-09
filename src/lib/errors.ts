@@ -56,14 +56,14 @@ export function isConfirmationRequired(e: AppError): boolean {
 }
 
 /**
- * The message of the `invalid` refusal `structure_apply` answers when the statements it plans
- * now are not the `expected` ones (the plan the user was shown): nothing ran.
+ * A structure commit refused because the statements the backend plans now are not the ones
+ * that were approved: the table changed since the preview and nothing ran. Preview again.
+ * (Message: `STRUCTURE_CHANGED` in src-tauri/src/manager.rs.)
  */
-export const STRUCTURE_PLAN_CHANGED = "the table changed since the preview";
-
-/** A structure commit refused because its plan is no longer the one the user was shown. */
-export function isStructurePlanChanged(e: AppError): boolean {
-  return e.kind === "invalid" && e.message === STRUCTURE_PLAN_CHANGED;
+export function isStructureChanged(e: AppError): boolean {
+  return (
+    e.kind === "invalid" && e.message === "the table changed since this commit was reviewed: review the changes again"
+  );
 }
 
 /**

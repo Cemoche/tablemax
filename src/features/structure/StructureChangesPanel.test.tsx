@@ -1,7 +1,6 @@
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, expect, test, vi } from "vitest";
-import { STRUCTURE_PLAN_CHANGED } from "../../lib/errors";
 import * as ipc from "../../lib/ipc";
 import { strings } from "../../lib/strings";
 import type { AlterOp, DdlNote, StructureOutcome, StructurePreview } from "../../lib/types";
@@ -12,11 +11,13 @@ import { tableInfo } from "../../test/tableInfo";
 import { PaneContext } from "../workspace/paneContext";
 import { addColumn, addIndex, patchColumn, renameTable, toggleDropColumn, toggleDropIndex, updateAddedIndex } from "./draft";
 import { MAX_NOTE_NAMES, StructureChangesPanel } from "./StructureChangesPanel";
-import { MAX_SHOWN_NAME } from "./shownText";
+import { LABEL_MAX, fingerprint } from "../keys/keyLabel";
 
 vi.mock("../../lib/ipc");
 
 const c = strings.structureEdit.changes;
+/** `STRUCTURE_CHANGED` of src-tauri/src/manager.rs (`isStructureChanged`). */
+const STRUCTURE_CHANGED = "the table changed since this commit was reviewed: review the changes again";
 const obj = { schema: "public", name: "order_lines" };
 const info = tableInfo();
 const note = info.columns.find((x) => x.name === "note")!;
@@ -181,14 +182,14 @@ test("an answer for an older draft is ignored", async () => {
   await waitFor(() => expect(statements()).toEqual(["NEW"]));
   await act(async () => slow.resolve(plan(["OLD"])));
   expect(statements()).toEqual(["NEW"]);
-  expect(pending().structureReview("t1")?.statements).toEqual(["NEW"]);
+  expect(pending().structureReview("t1", "w1")?.statements).toEqual(["NEW"]);
 });
 
 test("a commit refused because the table changed says so, commits nothing and plans again", async () => {
   twoChanges();
   render(<Panel />);
   await waitFor(() => expect(statements()).toEqual(SQL));
-  vi.mocked(ipc.structureApply).mockRejectedValueOnce({ kind: "invalid", message: STRUCTURE_PLAN_CHANGED });
+  vi.mocked(ipc.structureApply).mockRejectedValueOnce({ kind: "invalid", message: STRUCTURE_CHANGED });
   vi.mocked(ipc.structurePreview).mockResolvedValue(plan(["ALTER TABLE as it is now"]));
   await act(() => pending().commit("t1", "w1", obj));
   expect(screen.getByText(c.tableChanged)).toHaveAttribute("role", "status");
@@ -321,7 +322,7 @@ test("notes_are_explained", async () => {
   expect(notes[2]).toHaveTextContent(c.notes.notStrictSqlMode);
   expect(notes[3]).toHaveTextContent("order_lines_data_idx");
   // A huge name is cut.
-  expect(notes[3].textContent!.length).toBeLessThan(400);
+  expect(notes[3].textContent!.length).toBeLessThan(LABEL_MAX + 400);
   expect(notes[4]).toHaveTextContent(`idx_${MAX_NOTE_NAMES - 1}`);
   expect(notes[4]).not.toHaveTextContent(`idx_${MAX_NOTE_NAMES},`);
   expect(notes[4]).toHaveTextContent(c.notes.moreNames(5));
@@ -364,21 +365,25 @@ test("names from the server are text, cut, with hidden and reordering characters
   const { container } = render(<Panel object={odd} />);
   const [drop, alter, rename] = changes();
   // Shown inert: the characters by their code points, the markup as text.
-  expect(drop).toHaveTextContent("evil\\u{202E}txt.exe\\u{0000}\\u{200B}<b>bold</b>");
+  expect(drop).toHaveTextContent("evil\\xe2\\x80\\xaetxt.exe\\x00\\xe2\\x80\\x8b<b>bold</b>");
   expect(container.textContent).not.toContain(rlo);
   expect(container.textContent).not.toContain(ch(0x200b));
   expect(container.querySelector("b")).toBeNull();
-  expect(rename).toHaveTextContent("evil\\u{202E}");
-  // A megabyte of name costs a line of text, in the list and in the labels.
-  expect(alter.textContent!.length).toBeLessThan(4 * MAX_SHOWN_NAME + 200);
-  expect(rename.textContent!.length).toBeLessThan(4 * MAX_SHOWN_NAME + 200);
-  expect(alter).toHaveTextContent(c.ellipsis);
+  expect(rename).toHaveTextContent("evil\\xe2\\x80\\xae");
+  // A megabyte of name costs a line of text, in the list and in the labels: its start, its
+  // length and a fingerprint (two long names that start alike still differ).
+  expect(alter.textContent!.length).toBeLessThan(4 * LABEL_MAX + 400);
+  expect(rename.textContent!.length).toBeLessThan(4 * LABEL_MAX + 400);
+  expect(alter).toHaveTextContent(strings.keySidebar.longName("n".repeat(LABEL_MAX), huge.length, fingerprint(huge)));
+  expect(alter).toHaveTextContent(
+    c.renamedTo(strings.keySidebar.longName("n".repeat(LABEL_MAX), huge.length + 1, fingerprint(`${huge}2`))),
+  );
   for (const b of screen.getAllByRole("button")) {
-    expect((b.getAttribute("aria-label") ?? "").length).toBeLessThan(4 * MAX_SHOWN_NAME + 200);
+    expect((b.getAttribute("aria-label") ?? "").length).toBeLessThan(4 * LABEL_MAX + 400);
   }
   expect(container.innerHTML.length).toBeLessThan(20_000);
   const writeText = vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue();
-  await waitFor(() => expect(statements()).toEqual(['ALTER TABLE "t" DROP COLUMN "evil\\u{202E}txt"']));
+  await waitFor(() => expect(statements()).toEqual(['ALTER TABLE "t" DROP COLUMN "evil\\xe2\\x80\\xaetxt"']));
   await userEvent.click(screen.getByRole("button", { name: c.copy }));
   expect(writeText).toHaveBeenCalledWith(`${sql};`);
 });
@@ -449,11 +454,12 @@ test("an unknown outcome is shown as unknown: neither failed nor done", async ()
   twoChanges();
   render(<Panel />);
   await waitFor(() => expect(statements()).toEqual(SQL));
-  vi.mocked(ipc.structureApply).mockRejectedValueOnce({ kind: "connectionLost", message: "server closed the connection" });
+  vi.mocked(ipc.structureApply).mockRejectedValueOnce({ kind: "connectionLost", message: "write failed: broken pipe" });
   await act(() => pending().commit("t1", "w1", obj));
   const alert = screen.getByRole("alert");
   expect(alert).toHaveTextContent(c.outcomeUnknown);
-  expect(alert).toHaveTextContent("server closed the connection");
+  // The driver's own words are not repeated: they may claim more than is known.
+  expect(alert).not.toHaveTextContent("write failed");
   expect(alert.textContent).not.toMatch(/failed|nothing was|committed\b|done/i);
   expect(screen.queryByText(c.nothingApplied)).toBeNull();
   // The changes stay, the structure is read again, and no commit goes out meanwhile.

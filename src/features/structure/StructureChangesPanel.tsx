@@ -137,7 +137,7 @@ export function StructureChangesPanel({ workspaceId, tabId, object }: Props) {
   );
   const locked = usePendingChanges((st) => st.awaitingReload[tabId] ?? false) || busy;
   // The plan of the draft as it is now, or null: never the SQL of an older draft.
-  const review = usePendingChanges((st) => st.structureReview(tabId));
+  const review = usePendingChanges((st) => st.structureReview(tabId, workspaceId));
   const reviewed = review !== null;
   const [failure, setFailure] = useState<PreviewFailure | null>(null);
   const [retry, setRetry] = useState(0);
@@ -289,11 +289,11 @@ export function StructureChangesPanel({ workspaceId, tabId, object }: Props) {
         {c.title(entries.length)}
       </h3>
       {tab?.outcomeUnknown ? (
-        // Unknown is neither failed nor done: say so, and what to do.
-        <div role="alert" className="border-t border-border px-3 py-1 text-warning">
-          <p className="break-words">{c.outcomeUnknown}</p>
-          {tab.error && <p className="break-words text-muted">{shownMessage(tab.error)}</p>}
-        </div>
+        // Unknown is neither failed nor done: say so, and what to do. The error's own text
+        // is left out: a driver's wording ("write failed") would say more than is known.
+        <p role="alert" className="break-words border-t border-border px-3 py-1 text-warning">
+          {c.outcomeUnknown}
+        </p>
       ) : tab?.refusal ? (
         <p role="status" className="break-words border-t border-border px-3 py-1 text-warning">
           {tab.refusal}

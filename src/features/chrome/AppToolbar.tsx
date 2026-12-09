@@ -241,7 +241,7 @@ function WorkspaceTools({
   // Structure changes commit only once their SQL, planned for the changes as they are now,
   // is on screen (the changes panel): until then Commit is off and says why.
   const awaitingSql = usePendingChanges(
-    (s) => table !== null && s.tabs[table.id]?.structure !== undefined && s.structureReview(table.id) === null,
+    (s) => table !== null && s.tabs[table.id]?.structure !== undefined && s.structureReview(table.id, workspace.id) === null,
   );
   const commitOff = otherCommitting || count === 0 || busy || outcomeUnknown || editorOpen || awaitingSql;
 
