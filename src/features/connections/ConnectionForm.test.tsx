@@ -2367,7 +2367,7 @@ describe("Redis (experimental, #297)", () => {
     expect(field("Port")).toHaveValue(6380);
     const status = screen.getByRole("status");
     expect(status).toHaveTextContent(strings.url.unknownParam("timeout"));
-    expect(status).toHaveTextContent(strings.url.unknownParam("password"));
+    expect(status).toHaveTextContent(strings.url.secretParamDropped("password"));
     expect(status).toHaveTextContent(strings.url.redisFragmentIgnored);
     expect(status.textContent).not.toContain("s3cretPW");
     // With a password: both are said.
@@ -2828,5 +2828,72 @@ describe("ClickHouse (experimental, plan ClickHouse step 1, Task 12)", () => {
       if (original) Object.defineProperty(navigator, "clipboard", original);
       else delete (navigator as unknown as Record<string, unknown>).clipboard;
     }
+  });
+});
+
+describe("a URL's password never reaches what is saved, whatever the engine (#483)", () => {
+  const PW = "fixture@pass/x";
+  const ENC = encodeURIComponent(PW);
+  const urls: [string, string][] = [
+    ["postgres", `postgresql://app:${ENC}@db.example.com:5433/shop`],
+    ["mySql", `mysql://app:${ENC}@db.example.com/shop`],
+    ["mariaDb", `mariadb://app:${ENC}@db.example.com/shop`],
+    ["sqlServer", `sqlserver://app:${ENC}@db.example.com,1444/shop`],
+    ["clickHouse", `clickhouse://app:${ENC}@db.example.com/shop`],
+    ["mongoDb", `mongodb+srv://app:${ENC}@db.example.com/shop`],
+    ["redis", `rediss://app:${ENC}@db.example.com/2`],
+  ];
+  const leaks = (text: string) => text.includes(PW) || text.includes(ENC) || text.includes("fixture");
+  const field = (label: string) => screen.getByLabelText(label) as HTMLInputElement;
+
+  test.each(urls)("%s: pasted in Host, then saved: the password goes apart, once", async (kind, url) => {
+    vi.mocked(ipc.connectionSave).mockImplementation(async (c) => ({ ...c, id: "new" }));
+    const { container } = render(<ConnectionForm connection={null} sqlserver mongodb redis clickhouse onConnect={vi.fn()} />);
+    fireEvent.paste(field("Host"), { clipboardData: { getData: (t: string) => (t === "text" ? url : "") } });
+    expect(screen.getByLabelText(strings.form.driver)).toHaveValue(kind);
+    expect(field("Host")).toHaveValue("db.example.com");
+    expect(field(strings.form.password).value).toBe(PW);
+    expect(screen.queryByRole("alert")).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: strings.form.save }));
+    await waitFor(() => expect(ipc.connectionSave).toHaveBeenCalledTimes(1));
+    const [config, password] = lastSaved();
+    expect(password).toBe(PW);
+    expect(leaks(JSON.stringify(config)), JSON.stringify(config)).toBe(false);
+    expect(leaks(JSON.stringify(useConnections.getState().items))).toBe(false);
+    expect(leaks(container.innerHTML)).toBe(false);
+    expect(leaks(JSON.stringify({ ...localStorage }))).toBe(false);
+  });
+
+  test.each(urls)("%s: Import from URL… keeps no copy of the pasted text", async (_kind, url) => {
+    render(<ConnectionForm connection={null} sqlserver mongodb redis clickhouse onConnect={vi.fn()} />);
+    await importUrl(url);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(field(strings.form.password).value).toBe(PW);
+    // Opened again, the dialog starts empty: the URL lived only in the closed one.
+    await userEvent.click(screen.getByRole("button", { name: strings.form.importUrl }));
+    const dialog = screen.getByRole("dialog", { name: strings.url.dialogTitle });
+    expect((within(dialog).getByLabelText(strings.url.label) as HTMLInputElement).value).toBe("");
+    expect(leaks(JSON.stringify({ ...localStorage }))).toBe(false);
+  });
+
+  test.each([
+    ["postgres", "postgres://app:fixture-pass@db.example.com/shop"],
+    ["mySql", "app:fixture-pass@db.example.com"],
+    ["mariaDb", "db.example.com;password=fixture-pass"],
+    ["mongoDb", "mongodb://app:fixture-pass@db.example.com"],
+  ] as const)("%s: a URL typed in Host is held, never saved nor tested", async (kind, typed) => {
+    const user = userEvent.setup();
+    render(<ConnectionForm connection={null} mongodb onConnect={vi.fn()} />);
+    fireEvent.change(screen.getByLabelText(strings.form.driver), { target: { value: kind } });
+    await user.type(field(strings.form.name), "typed");
+    await user.clear(field("Host"));
+    await user.type(field("Host"), typed);
+    expect(screen.getByRole("alert").textContent).toBe(strings.form.hostOnly);
+    for (const name of [strings.form.test, strings.form.save, strings.form.connect]) {
+      await user.click(screen.getByRole("button", { name }));
+    }
+    expect(ipc.connectionSave).not.toHaveBeenCalled();
+    expect(ipc.connectionTest).not.toHaveBeenCalled();
+    expect(document.body.innerHTML).not.toContain("fixture-pass");
   });
 });
