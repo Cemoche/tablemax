@@ -87,7 +87,7 @@ async fn assert_cancels(mgr: &Arc<SessionManager>, sid: &str, sleep_sql: &str) {
             let s = match &e {
                 ExecEvent::StatementStarted { index } => format!("started{index}"),
                 ExecEvent::StatementFinished { index, .. } => format!("finished{index}"),
-                ExecEvent::StatementFailed { index, error } => {
+                ExecEvent::StatementFailed { index, error, .. } => {
                     format!("failed{index}:{:?}", error.kind)
                 }
                 ExecEvent::BatchFinished { cancelled } => format!("batch:{cancelled}"),

@@ -13,8 +13,12 @@ pub fn filtered_count_cap(exact_threshold: u64) -> u64 {
 
 pub const TEXT_PREVIEW_CHARS: usize = 10_000;
 pub const BYTES_PREVIEW: usize = 64;
-/// Hard cap on the rows a SQL-tab statement returns (`ResultSet::truncated` when hit).
+/// Hard cap on the rows a SQL-tab statement returns (`ResultSet::truncated` when hit). A
+/// statement that sends several result sets (a MySQL / MariaDB `CALL`) shares it among them.
 pub const MAX_RESULT_ROWS: usize = 10_000;
+/// Hard cap on the result sets one statement returns (`StatementOutcome::result` plus
+/// `more`); the sets past it are read to the end and counted in `sets_dropped`.
+pub const MAX_RESULT_SETS: usize = 100;
 /// Largest value (in bytes) `cell_value` loads for editing.
 pub const MAX_EDIT_BYTES: u64 = 16 * 1024 * 1024;
 /// Largest integer magnitude a JavaScript number holds exactly (2^53 - 1).

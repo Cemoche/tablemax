@@ -1445,6 +1445,7 @@ impl Session for PgSession {
             rows_affected: (out.result.is_none() || out.command).then_some(out.affected),
             result: out.result,
             elapsed_ms: start.elapsed().as_millis() as u64,
+            ..Default::default()
         })
     }
 
