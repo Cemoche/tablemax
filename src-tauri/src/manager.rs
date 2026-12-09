@@ -8089,8 +8089,8 @@ mod tests {
     /// the driver kind, under which T-SQL that writes, locks, runs code or does not read
     /// to its end is never a read. Only `safety::` runs here: `execute_batch` itself is
     /// exercised on a SQL Server session once the driver opens one (Task 8 and later).
-    /// (Until the T-SQL classifier exists nothing is a read at all: `safety.rs`,
-    /// `sql_server_is_write_until_classified`.)
+    /// (The reader and its corpus are in `safety/tsql.rs`; what it is not certain to be
+    /// a read is a write: `safety.rs`, `sql_server_is_a_write_unless_read_for_certain`.)
     #[test]
     fn sqlserver_dialect_classifies_t_sql_writes_as_writes() {
         let dialect = DriverKind::SqlServer.dialect().expect("a SQL dialect");
