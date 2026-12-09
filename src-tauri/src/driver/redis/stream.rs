@@ -744,7 +744,7 @@ mod tests {
                 server.read_exact(&mut hello).await.unwrap();
                 let _ = first.send(hello[0]);
                 match answer {
-                    Some(b) if b.is_empty() => drop(server),
+                    Some([]) => drop(server),
                     Some(b) => {
                         server.write_all(b).await.unwrap();
                         std::future::pending::<()>().await;

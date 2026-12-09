@@ -675,12 +675,15 @@ mod tests {
         Some(args)
     }
 
+    /// The commands a fake server received, each as its arguments.
+    type Received = Arc<Mutex<Vec<Vec<Vec<u8>>>>>;
+
     /// A fake Redis on a duplex stream: `reply(command)` answers each command, `None`
     /// never answers again. Returns the stream to give the session, and every command
     /// received.
     fn fake(
         reply: impl Fn(&[Vec<u8>]) -> Option<Vec<u8>> + Send + 'static,
-    ) -> (Box<dyn RedisIo>, Arc<Mutex<Vec<Vec<Vec<u8>>>>>) {
+    ) -> (Box<dyn RedisIo>, Received) {
         let (client, mut server) = tokio::io::duplex(64 * 1024);
         let seen = Arc::new(Mutex::new(Vec::new()));
         let log = seen.clone();
