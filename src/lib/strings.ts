@@ -1662,12 +1662,29 @@ export const strings = {
     pause: "Pause",
     resume: "Resume",
     /** The layout lock: no handles, no gestures (the widgets keep refreshing). */
-    lock: "Lock",
-    unlock: "Unlock",
+    lock: "Lock layout",
+    unlock: "Unlock layout",
     lockHint: "Lock the layout: widgets can no longer be moved or resized",
     unlockHint: "Unlock the layout",
     /** The board's state, next to its name. */
     paused: "Paused",
+    /**
+     * How many widgets show a failure or a refusal, said once for the board (its frames
+     * carry their own message as plain text); "" when none.
+     */
+    problems: (failed: number, refused: number) => {
+      const widgets = (n: number) => (n === 1 ? "1 widget" : `${n.toLocaleString("en-US")} widgets`);
+      if (failed > 0 && refused > 0) return `${widgets(failed)} failed, ${refused.toLocaleString("en-US")} refused`;
+      if (failed > 0) return `${widgets(failed)} failed`;
+      return refused > 0 ? `${widgets(refused)} refused` : "";
+    },
+    /** A widget's refresh rate, in the confirmation of "confirm all queries". */
+    rateOff: "refresh off",
+    rateSeconds: (n: number) => `every ${n} s`,
+    rateMinutes: (n: number) => `every ${n} min`,
+    /** Which widget runs a query to confirm, and how often: "Orders today (every 5 s)". */
+    confirmWidget: (title: string, rate: string) => `${title} (${rate})`,
+    confirmWidgetSeparator: ", ",
     /** Why Refresh, Refresh All or Pause cannot act now (their tooltip). */
     off: {
       notStarted: "The board is not started",

@@ -467,6 +467,26 @@ test("an awaited save settles when its tab is closed or its caller unmounted, wh
   await expect(useBoardDocs.getState().save("t1", (b) => b)).resolves.toEqual(cancelled);
   await expect(useBoardDocs.getState().save("nowhere", (b) => b)).resolves.toEqual(cancelled);
   expect(vi.mocked(ipc.boardSave).mock.calls.length).toBe(calls);
+
+  // The closed tab's save still ends, and what waited behind it is still sent.
+  vi.mocked(ipc.boardSave).mockResolvedValue({ t: "saved", v: board({ name: "Behind", updatedAt: 500 }) });
+  await act(async () => closing.resolve({ t: "saved", v: board({ name: "Closing", updatedAt: 400 }) }));
+  expect(vi.mocked(ipc.boardSave).mock.lastCall?.[0]).toMatchObject({ name: "Behind", updatedAt: 400 });
+});
+
+test("a change that throws settles as failed: nothing is changed, nothing is sent, and update does not throw either", async () => {
+  const { result } = await loaded();
+  const boom = () => {
+    throw new Error("cannot place the widget");
+  };
+  let outcome!: BoardSaveResult;
+  await act(async () => {
+    outcome = await result.current.save(boom);
+  });
+  expect(outcome).toEqual({ t: "failed", error: { kind: "io", message: "cannot place the widget" } });
+  expect(() => act(() => result.current.update(boom))).not.toThrow();
+  expect(ipc.boardSave).not.toHaveBeenCalled();
+  expect(result.current).toMatchObject({ board: board(), saving: false, error: null });
 });
 
 test("readBoard takes nothing on trust from a stored board", () => {

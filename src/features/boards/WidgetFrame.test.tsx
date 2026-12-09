@@ -1,4 +1,4 @@
-import { act, render, screen, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { strings } from "../../lib/strings";
@@ -37,6 +37,13 @@ function show(r: WidgetRun, over: Partial<WidgetFrameProps> = {}) {
 }
 const frame = () => screen.getByRole("region", { name: "Orders today" });
 const age = () => frame().querySelector("[data-widget-age]");
+/** The frame's failure, as plain labelled text (no live region of its own). */
+const failure = () => frame().querySelector<HTMLElement>("[data-widget-error]");
+/** The frame's menu, opened: its Refresh item. */
+function refreshItem() {
+  fireEvent.click(within(frame()).getByRole("button", { name: F.actions }));
+  return screen.getByRole("menuitem", { name: F.refresh });
+}
 
 beforeEach(() => {
   vi.useFakeTimers();
@@ -60,7 +67,8 @@ test("shows_title_body_and_update_time", async () => {
   expect(age()).toHaveTextContent(F.updatedSeconds(12));
   expect(age()).toHaveAttribute(TIP_ATTR, F.took(34));
   expect(within(frame()).queryByText(F.stale, { exact: false })).toBeNull();
-  expect(within(frame()).queryByRole("alert")).toBeNull();
+  expect(failure()).toBeNull();
+  expect(frame()).not.toHaveAttribute("aria-describedby");
 
   // The age goes on by itself, from one clock.
   await act(() => vi.advanceTimersByTimeAsync(3000));
@@ -134,23 +142,28 @@ test("error_keeps_last_data_and_offers_retry", async () => {
   const error: AppError = { kind: "query", message: 'relation "orders" does not exist' };
   const failed: WidgetRun = { ...ok(42, 0), status: "error", error, failures: 1, updatedAt: Date.now() - 180_000 };
   const view = show(failed);
-  const alert = within(frame()).getByRole("alert");
+  const alert = failure() as HTMLElement;
   expect(alert).toHaveTextContent(`${F.failed} relation "orders" does not exist`);
+  // Plain text that describes the region: no alert, no live region (the board says once
+  // how many widgets failed).
+  expect(frame()).toHaveAccessibleDescription(`${F.failed} relation "orders" does not exist`);
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(alert.closest("[role='status'], [role='alert'], [aria-live]")).toBeNull();
   // The last result stays, said to be stale in words (not by a colour), with its age.
   expect(within(frame()).getByText("42")).toBeInTheDocument();
   expect(age()).toHaveTextContent(`${F.stale}${F.staleSeparator}${F.updatedMinutes(3)}`);
   await user.click(within(frame()).getByRole("button", { name: F.retryWidget("Orders today") }));
   expect(refresh).toHaveBeenCalledExactlyOnceWith("w1");
 
-  // While the retry runs the alert stays mounted: the same failure is not announced again.
+  // While the retry runs the message stays where it is.
   view.rerender(<WidgetFrame widget={widget()} run={{ ...failed, status: "running" }} onRefresh={refresh} />);
-  expect(within(frame()).getByRole("alert")).toBe(alert);
+  expect(failure()).toBe(alert);
   expect(within(frame()).getByText("42")).toBeInTheDocument();
   expect(within(frame()).getByText(F.refreshing)).toBeInTheDocument();
 
-  // A failure before any result: the alert alone, no "No data yet" beside it.
+  // A failure before any result: the message alone, no "No data yet" beside it.
   view.rerender(<WidgetFrame widget={widget()} run={run({ status: "error", error, failures: 1 })} onRefresh={refresh} />);
-  expect(within(frame()).getByRole("alert")).toHaveTextContent('relation "orders" does not exist');
+  expect(failure()).toHaveTextContent('relation "orders" does not exist');
   expect(within(frame()).queryByText(strings.widgets.noData)).toBeNull();
   expect(age()).toBeNull();
 });
@@ -160,7 +173,7 @@ test("an error is text, cut to a bounded length", () => {
   const long = markup + "x".repeat(5000);
   const { container } = show(run({ status: "error", error: { kind: "query", message: long }, failures: 1 }));
   expect(container.querySelector("img")).toBeNull();
-  const alert = within(frame()).getByRole("alert");
+  const alert = failure() as HTMLElement;
   expect(alert).toHaveTextContent(markup);
   expect(alert.textContent?.length).toBeLessThan(MAX_MESSAGE_CHARS + 60);
   expect(alert.textContent).toContain(F.ellipsis);
@@ -175,19 +188,25 @@ test("stopped_widget_explains_why", () => {
   // The backend refused the query: its reason, as it gave it.
   const reason = "a widget runs one read statement: pg_terminate_backend is not allowed";
   show(run({ status: "stopped", error: { kind: "invalid", message: reason }, failures: 1 }));
-  const alert = within(frame()).getByRole("alert");
+  const alert = failure() as HTMLElement;
   expect(alert).toHaveTextContent(`${F.refused} ${reason}`);
   expect(alert).toHaveTextContent(F.refusedHint);
-  // No way to send the same text again from here: no Retry, and the menu's Refresh is off.
+  expect(screen.queryByRole("alert")).toBeNull();
+  // No way to send the same text again from here: no Retry, and the menu's Refresh is off,
+  // with the reason (the menu itself opens: it keeps its tooltip, and Task 12's entries).
   expect(within(frame()).queryByRole("button", { name: F.retryWidget("Orders today") })).toBeNull();
-  expect(within(frame()).getByRole("button", { name: F.actions })).toBeDisabled();
+  const item = refreshItem();
+  expect(item).toHaveAttribute("aria-disabled", "true");
+  expect(item).toHaveAttribute(TIP_ATTR, strings.boards.off.refused);
+  fireEvent.click(item);
+  expect(refresh).not.toHaveBeenCalled();
 });
 
 test("needs_confirmation_state", () => {
   const view = show(run({ status: "needsConfirm" }), { refreshOff: strings.boards.off.confirm });
   expect(within(frame()).getByText(F.needsConfirm)).toBeInTheDocument();
   expect(within(frame()).queryByText(strings.widgets.noData)).toBeNull();
-  expect(within(frame()).getByRole("button", { name: F.actions })).toBeDisabled();
+  expect(refreshItem()).toHaveAttribute(TIP_ATTR, strings.boards.off.confirm);
 
   // A mode tightened while the board ran: the last value stays, stale, under the same words.
   view.rerender(

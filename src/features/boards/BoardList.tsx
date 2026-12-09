@@ -50,8 +50,8 @@ interface Props {
   /** The list is read again when this changes (the board shown was saved). */
   reloadKey?: unknown;
   /**
-   * The list as its tab last read it: shown at once, and not read again at mount (only when
-   * `reloadKey` changes, or by a change made here). None: the list is read at mount.
+   * The list as its tab last read it: shown at once, while it is read again behind (boards
+   * may have changed from another workspace of the connection). None: "Loading…" meanwhile.
    */
   initialBoards?: BoardSummary[] | null;
 }
@@ -64,8 +64,6 @@ interface Props {
  */
 export function BoardList({ connectionId, selectedId, onSelect, onBoards, reloadKey, initialBoards = null }: Props) {
   const [boards, setBoards] = useState<BoardSummary[] | null>(initialBoards);
-  /** The `reloadKey` the list shown was read for (none: it is to read). */
-  const readFor = useRef<{ key: unknown } | null>(initialBoards ? { key: reloadKey } : null);
   const [loadError, setLoadError] = useState<string | null>(null);
   /** The last change, announced (`role="status"`), and the last failure (`role="alert"`). */
   const [said, setSaid] = useState("");
@@ -125,9 +123,6 @@ export function BoardList({ connectionId, selectedId, onSelect, onBoards, reload
   }, [connectionId]);
 
   useEffect(() => {
-    // The list its tab handed over stands for the read of this key.
-    if (readFor.current && Object.is(readFor.current.key, reloadKey)) return;
-    readFor.current = null;
     void load();
     return () => {
       // Overtaken by the read of the next run of this effect, if any (none: unmounted).

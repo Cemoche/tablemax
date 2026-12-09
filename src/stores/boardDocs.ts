@@ -110,8 +110,9 @@ interface BoardDocsState {
   /**
    * `update`, with the outcome of that change: the promise settles when the save that
    * carried it was answered (a change made while a save is in flight goes with the next
-   * one). It always settles, and never rejects. A save that fails takes with it the changes
-   * that waited behind it: they get the same outcome.
+   * one). It always settles, and never rejects (a `fn` that throws is `failed`, and changes
+   * nothing). A save that fails takes with it the changes that waited behind it: they get
+   * the same outcome. `fn` must be pure: it is given the board as it is then.
    */
   save: (tabId: string, fn: (board: Board) => Board) => Promise<BoardSaveResult>;
   /**
@@ -307,7 +308,15 @@ export const useBoardDocs = create<BoardDocsState>((set, get) => {
       const session = get().tabs[tabId]?.session;
       // No board to change (closed tab, board not read): nothing is sent.
       if (!session || !session.live || session.local === null) return Promise.resolve(saveCancelled());
-      session.local = fn(session.local);
+      let next: Board;
+      try {
+        next = fn(session.local);
+      } catch (e) {
+        // A change that cannot even be made: nothing changes, nothing is sent, and whoever
+        // waits is told (never a rejection: the widget editor waits on this promise).
+        return Promise.resolve({ t: "failed", error: toAppError(e) });
+      }
+      session.local = next;
       show(tabId, session, { board: session.local, error: null, notice: null, saving: true });
       const outcome = new Promise<BoardSaveResult>((resolve) => session.waiting.push(resolve));
       if (session.saving) {

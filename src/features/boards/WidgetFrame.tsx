@@ -61,7 +61,7 @@ function UpdatedAgo({ at }: { at: number }) {
 }
 
 const menuButton =
-  "flex size-6 shrink-0 items-center justify-center rounded-md text-icon outline-none hover:bg-seg-sel focus-visible:focus-ring-inset disabled:text-icon-dim disabled:hover:bg-transparent";
+  "flex size-6 shrink-0 items-center justify-center rounded-md text-icon outline-none hover:bg-seg-sel focus-visible:focus-ring-inset";
 const retryButton =
   "shrink-0 rounded-sm border border-sep px-2 py-0.5 text-text outline-none hover:bg-seg-sel focus-visible:focus-ring-inset aria-disabled:text-text-2 aria-disabled:hover:bg-transparent";
 const centred = "flex min-h-0 flex-1 items-center justify-center px-3 text-center text-sm text-text-2";
@@ -87,13 +87,14 @@ export interface WidgetFrameProps {
  * - no result yet: "Loading…" while its first query runs, "No data yet" before;
  * - a result: shown, with "Updated … ago"; while it is refreshed the result stays and the
  *   header says "Refreshing…" (the frame is never emptied between two results);
- * - the query failed: the message (database text: a text node, cut to a bounded length) in
- *   an alert with Retry; the last result stays, marked "Stale";
- * - the query was refused (not a read): the backend's reason, and no Retry: it runs again
- *   once it is edited;
+ * - the query failed: "Query failed:" and the message (database text: a text node, cut to a
+ *   bounded length) with Retry; the last result stays, marked "Stale";
+ * - the query was refused (not a read): "Query refused:" and the backend's reason, and no
+ *   Retry: it runs again once it is edited;
  * - waiting for a confirmation (safe mode "confirm all queries").
- * The frame is a region named by its title. Nothing here is a live region that speaks at
- * each refresh: only the alert of a failure, once (it stays mounted while a retry runs).
+ * The frame is a region named by its title and described by its failure, if any. Nothing
+ * here is a live region: a board of fifty failing widgets is not fifty alerts. The board
+ * says once how many of its widgets failed (`strings.boards.problems`, BoardTab).
  */
 export const WidgetFrame = memo(function WidgetFrame({
   widget,
@@ -104,6 +105,7 @@ export const WidgetFrame = memo(function WidgetFrame({
   offscreen = false,
 }: WidgetFrameProps) {
   const titleId = useId();
+  const errorId = useId();
   const title = widget.title || F.untitled;
   const refused = run.status === "stopped";
   const waiting = run.status === "needsConfirm";
@@ -119,6 +121,7 @@ export const WidgetFrame = memo(function WidgetFrame({
   return (
     <section
       aria-labelledby={titleId}
+      aria-describedby={error !== null ? errorId : undefined}
       data-widget-frame={widget.id}
       // Not clipped: the menu opens over the body, and past the frame when it is narrow.
       className="flex h-full min-h-0 min-w-0 flex-col rounded-md border border-sep bg-content text-text"
@@ -134,15 +137,15 @@ export const WidgetFrame = memo(function WidgetFrame({
           menuLabel={F.actions}
           align="end"
           className={menuButton}
-          disabled={off !== null}
-          items={off === null ? [{ label: F.refresh, onSelect: refresh }] : []}
+          // Off, Refresh stays in the menu with the reason (it would wait and look dead).
+          items={[{ label: F.refresh, off, onSelect: refresh }]}
         >
           <MoreHorizontal size={14} aria-hidden="true" />
         </MenuButton>
       </header>
       {error !== null && (
         <div className="flex shrink-0 items-start gap-2 border-b border-sep px-2 py-1 text-xs">
-          <div role="alert" className="min-w-0 flex-1">
+          <div id={errorId} data-widget-error="" className="min-w-0 flex-1">
             <p className="line-clamp-3 text-danger-text [overflow-wrap:anywhere]" {...tipIfCut(message)}>
               <span className="font-semibold">{refused ? F.refused : F.failed}</span> {message}
             </p>
@@ -167,7 +170,7 @@ export const WidgetFrame = memo(function WidgetFrame({
       ) : waiting && !hasData ? (
         <p className={centred}>{F.needsConfirm}</p>
       ) : !hasData && error !== null ? (
-        // The alert above says why there is nothing.
+        // The message above says why there is nothing.
         <div className="min-h-0 flex-1" />
       ) : !hasData && running ? (
         <p className={centred}>{F.loading}</p>

@@ -9,7 +9,7 @@ import { TIP_ATTR } from "../../lib/tooltip";
 import type { AppError, Board, Capabilities, StatementOutcome, Widget } from "../../lib/types";
 import { useBoardDocs } from "../../stores/boardDocs";
 import { useBoardRuns } from "../../stores/boardRuns";
-import { type Workspace, sqlCapabilities, useWorkspaces } from "../../stores/workspaces";
+import { type Workspace, paneActiveTabId, sqlCapabilities, useWorkspaces } from "../../stores/workspaces";
 import { fakeBoardStore, testBoard, testWidget } from "../../test/boards";
 import { ROW_PX } from "./BoardGrid";
 import { BoardTab } from "./BoardTab";
@@ -46,13 +46,17 @@ const workspace = (over: Partial<Workspace> = {}): Workspace => ({
   ...over,
 });
 
-/** As the workspace view does: the board tab is mounted only while it is the active tab of a connected workspace. */
+/**
+ * As the workspace view does: the board tab is mounted only while it is the active tab of a
+ * pane of a connected workspace (it stays mounted when it changes pane).
+ */
 function Shell() {
   const w = useWorkspaces((s) => s.workspaces[0]);
   if (!w) return <p>closed</p>;
   if (w.status !== "connected") return <p>not connected</p>;
-  const tab = w.tabs.find((t) => t.id === w.activeTabId);
-  return tab?.kind === "board" ? <BoardTab workspace={w} tab={tab} /> : <p>another tab</p>;
+  const active = w.split ? [paneActiveTabId(w, 0), paneActiveTabId(w, 1)] : [paneActiveTabId(w, 0)];
+  const tab = w.tabs.find((t) => t.kind === "board" && active.includes(t.id));
+  return tab?.kind === "board" ? <BoardTab key={tab.id} workspace={w} tab={tab} /> : <p>another tab</p>;
 }
 
 const rows = (...values: number[]): StatementOutcome => ({
@@ -85,6 +89,10 @@ const count = (sql: string) => sent().filter((x) => x === sql).length;
 const frame = (id: string) => screen.getByRole("region", { name: `Widget ${id}` });
 const button = (name: string) => screen.getByRole("button", { name });
 const runState = () => useBoardRuns.getState().tabs.bt;
+/** A frame's failure: plain labelled text, not a live region. */
+const failure = (id: string) => frame(id).querySelector<HTMLElement>("[data-widget-error]");
+/** What the board says once, politely, about its failing widgets. */
+const problems = () => document.querySelector("[data-board-problems]") as HTMLElement;
 /** The names of the backend commands called so far. */
 const called = () =>
   Object.entries(ipc)
@@ -279,6 +287,9 @@ test("confirm_all_board_starts_after_confirmation", async () => {
   expect(within(ask).getByText("select a")).toBeInTheDocument();
   expect(within(ask).getByText("select b")).toBeInTheDocument();
   expect(ask.querySelectorAll("[data-flagged='true']")).toHaveLength(2);
+  // Each query with the widget that runs it and how often (spec M5).
+  expect(within(ask).getByText(S.confirmWidget("Widget a", S.rateSeconds(1)))).toBeInTheDocument();
+  expect(within(ask).getByText(S.confirmWidget("Widget b", S.rateOff))).toBeInTheDocument();
   expect(within(ask).getByText(/PG · PROD/)).toBeInTheDocument();
   fireEvent.click(within(ask).getByRole("button", { name: strings.safety.confirmCancel }));
   await advance(HOUR);
@@ -324,7 +335,7 @@ test("connection_lost_banner_retries", async () => {
   await settle();
   expect(screen.queryByText(S.connectionLost)).toBeNull();
   expect(ipc.boardSessionOpen).toHaveBeenCalledTimes(3);
-  expect(within(frame("a")).queryByRole("alert")).toBeNull();
+  expect(failure("a")).toBeNull();
   expect(within(frame("b")).getByText(/^\d+$/)).toBeInTheDocument();
 });
 
@@ -340,22 +351,31 @@ test("a refused query is shown as refused on its frame, with the backend's reaso
   await show(board);
   await advance(10 * SEC);
 
-  const alert = within(frame("bad")).getByRole("alert");
+  const alert = failure("bad") as HTMLElement;
   expect(alert).toHaveTextContent(`${F.refused} ${reason}`);
   expect(alert).toHaveTextContent(F.refusedHint);
-  expect(within(frame("lock")).getByRole("alert")).toHaveTextContent("GET_LOCK is not allowed in a widget");
+  expect(failure("lock")).toHaveTextContent("GET_LOCK is not allowed in a widget");
+  // Said once for the board, in a polite region; no frame is an alert of its own.
+  expect(problems()).toHaveAttribute("role", "status");
+  expect(problems()).toHaveTextContent(S.problems(0, 2));
+  expect(screen.queryByRole("alert")).toBeNull();
   // Sent once each, whatever their rate; the board is neither paused nor blocked.
   expect(count(kill)).toBe(1);
   expect(count("select get_lock('x', 1)")).toBe(1);
   expect(count("select good")).toBe(11);
   expect(within(frame("good")).getByText("11")).toBeInTheDocument();
-  expect(within(frame("good")).queryByRole("alert")).toBeNull();
+  expect(failure("good")).toBeNull();
   expect(screen.queryByText(S.paused)).toBeNull();
   expect(screen.queryByText(S.connectionLost)).toBeNull();
 
   // No way to send the same text again: no Retry, no Refresh, and Refresh All leaves it out.
   expect(within(frame("bad")).queryByRole("button", { name: F.retryWidget("Widget bad") })).toBeNull();
-  expect(within(frame("bad")).getByRole("button", { name: F.actions })).toBeDisabled();
+  fireEvent.click(within(frame("bad")).getByRole("button", { name: F.actions }));
+  const off = screen.getByRole("menuitem", { name: F.refresh });
+  expect(off).toHaveAttribute("aria-disabled", "true");
+  expect(off).toHaveAttribute(TIP_ATTR, S.off.refused);
+  fireEvent.click(off);
+  fireEvent.keyDown(off, { key: "Escape" });
   fireEvent.click(button(S.refreshAll));
   await advance(30 * SEC);
   expect(count(kill)).toBe(1);
@@ -370,8 +390,9 @@ test("a refused query is shown as refused on its frame, with the backend's reaso
   );
   await settle();
   expect(count("select count(*) from pg_stat_activity")).toBe(1);
-  expect(within(frame("bad")).queryByRole("alert")).toBeNull();
+  expect(failure("bad")).toBeNull();
   expect(within(frame("bad")).getByText("1")).toBeInTheDocument();
+  expect(problems()).toHaveTextContent(S.problems(0, 1));
   expect(count(kill)).toBe(1);
 });
 
@@ -383,7 +404,10 @@ test("a failed query shows its error and is retried after its backoff; its last 
   expect(within(frame("a")).getByText("3")).toBeInTheDocument();
   broken = true;
   await advance(SEC);
-  expect(within(frame("a")).getByRole("alert")).toHaveTextContent(`${F.failed} deadlock detected`);
+  expect(failure("a")).toHaveTextContent(`${F.failed} deadlock detected`);
+  expect(frame("a")).toHaveAccessibleDescription(`${F.failed} deadlock detected`);
+  expect(problems()).toHaveTextContent(S.problems(1, 0));
+  expect(screen.queryByRole("alert")).toBeNull();
   expect(within(frame("a")).getByText("3")).toBeInTheDocument();
   expect(within(frame("a")).getByText(new RegExp(`^${F.stale}`))).toBeInTheDocument();
   // Not every second any more: the backoff (5 s first).
@@ -393,20 +417,24 @@ test("a failed query shows its error and is retried after its backoff; its last 
   broken = false;
   fireEvent.click(within(frame("a")).getByRole("button", { name: F.retryWidget("Widget a") }));
   await settle();
-  expect(within(frame("a")).queryByRole("alert")).toBeNull();
+  expect(failure("a")).toBeNull();
   expect(within(frame("a")).queryByText(new RegExp(`^${F.stale}`))).toBeNull();
+  expect(problems()).toHaveTextContent("");
 });
 
 test("the widgets only ever use the board commands: an inventory of the backend calls over a whole board lifecycle", async () => {
-  vi.mocked(ipc.workspaceSwitchDatabase).mockResolvedValue({
+  const other = {
     workspaceId: "w1",
     connectionId: "c1",
-    dialect: "postgres",
+    dialect: "postgres" as const,
     serverVersion: "16",
     database: "other",
     capabilities: BOARDS,
-  });
+  };
+  vi.mocked(ipc.workspaceSwitchDatabase).mockResolvedValue(other);
+  vi.mocked(ipc.workspaceReconnect).mockResolvedValue(other);
   vi.mocked(ipc.schemasList).mockResolvedValue(["public"]);
+  vi.mocked(ipc.workspaceClose).mockResolvedValue(undefined);
   const refused = "select nextval('s')";
   answers[refused] = () => Promise.reject({ kind: "invalid", message: "nextval is not allowed in a widget" });
   const board = testBoard("b1", "Sales", {
@@ -435,37 +463,84 @@ test("the widgets only ever use the board commands: an inventory of the backend 
   await advance(10 * SEC);
   setVisibility("visible");
   await advance(2 * SEC);
-  // Another database, then the tab is closed while a query is in flight.
+  // Another database.
   await act(() => useWorkspaces.getState().switchDatabase("w1", "other"));
   await advance(2 * SEC);
+  // A reconnect in place while a query is in flight: the backend ends it with its session.
+  let ended!: (error: AppError) => void;
+  answers["select a"] = () => new Promise((_, reject) => (ended = reject));
+  await advance(SEC);
+  expect(runState().widgets.a.status).toBe("running");
+  let reconnected!: Promise<void>;
+  act(() => {
+    reconnected = useWorkspaces.getState().reconnectWorkspace("w1");
+  });
+  expect(screen.getByText("not connected")).toBeInTheDocument();
+  await act(async () => ended({ kind: "connectionLost", message: "connection closed" }));
+  await act(async () => {
+    await reconnected;
+  });
+  delete answers["select a"];
+  await advance(2 * SEC);
+  expect(runState().sessionId).toBe("s3");
+  // To the other pane and back to one pane: nothing restarts.
+  act(() => useWorkspaces.getState().moveTabToOtherPane("w1", "bt"));
+  await advance(SEC);
+  act(() => useWorkspaces.getState().closeSplit("w1"));
+  await advance(SEC);
+  expect(runState().sessionId).toBe("s3");
+  // The tab is closed while a query is in flight.
   answers["select a"] = () => new Promise(() => {});
   await advance(SEC);
   act(() => useWorkspaces.getState().closeTab("w1", "bt"));
+  await settle();
+  expect(useBoardRuns.getState().tabs.bt).toBeUndefined();
+  expect(useBoardDocs.getState().tabs.bt).toBeUndefined();
+  // Opened again (a new tab, its own session), then the workspace is closed, again while
+  // a query is in flight.
+  delete answers["select a"];
+  act(() => useWorkspaces.getState().openBoardTab("w1"));
+  await settle();
+  await advance(SEC);
+  answers["select a"] = () => new Promise(() => {});
+  await advance(SEC);
+  await act(() => useWorkspaces.getState().closeWorkspace("w1"));
+  expect(screen.getByText("closed")).toBeInTheDocument();
   await advance(HOUR);
 
   const widgetCommands = ["boardQuery", "boardSessionOpen", "sqlCancel", "sqlSessionClose"];
   const documentCommands = ["boardGet", "boardSave", "boardsList"];
-  const others = ["schemasList", "workspaceSwitchDatabase"]; // the database switch itself
+  // The workspace's own: the database switch, the reconnect, the close.
+  const others = ["schemasList", "workspaceClose", "workspaceReconnect", "workspaceSwitchDatabase"];
   expect(called()).toEqual([...widgetCommands, ...documentCommands, ...others].sort());
   // Named, because it is the promise: never the SQL tabs' run path, never a write path.
   expect(ipc.sqlExecute).not.toHaveBeenCalled();
   expect(ipc.sqlSessionOpen).not.toHaveBeenCalled();
   expect(ipc.changesApply).not.toHaveBeenCalled();
-  // Every widget query went through `boardQuery`, on a board session.
-  for (const [session] of vi.mocked(ipc.boardQuery).mock.calls) expect(["s1", "s2"]).toContain(session);
-  expect(count(refused)).toBe(2); // once per database: another database is another answer
-  // Closed: the query in flight cancelled, then the session closed, in that order.
+  // Every widget query went through `boardQuery`, on a board session: the first one, the
+  // new database's, the reconnected workspace's, the second tab's.
+  expect([...new Set(vi.mocked(ipc.boardQuery).mock.calls.map((c) => c[0]))]).toEqual(["s1", "s2", "s3", "s4"]);
+  expect(ipc.boardSessionOpen).toHaveBeenCalledTimes(4);
+  // The refused text: once per tab and database, never again by itself.
+  expect(count(refused)).toBe(3);
+  // Sessions the backend still had were cancelled, then closed, in that order; the one a
+  // reconnect closes itself was only cancelled.
   const cancels = vi.mocked(ipc.sqlCancel).mock;
   const closes = vi.mocked(ipc.sqlSessionClose).mock;
-  expect(closes.calls).toEqual([["s1"], ["s2"]]);
-  const lastCancel = cancels.invocationCallOrder[cancels.calls.length - 1];
-  expect(cancels.calls[cancels.calls.length - 1]).toEqual(["s2"]);
-  expect(lastCancel).toBeLessThan(closes.invocationCallOrder[1]);
-  expect(useBoardRuns.getState().tabs.bt).toBeUndefined();
-  expect(useBoardDocs.getState().tabs.bt).toBeUndefined();
-});
+  expect(closes.calls).toEqual([["s1"], ["s3"], ["s4"]]);
+  expect(cancels.calls).toContainEqual(["s2"]);
+  for (const [n, [session]] of closes.calls.entries()) {
+    const cancelled = cancels.calls.findIndex((c) => c[0] === session);
+    expect(cancelled, `${session} cancelled`).toBeGreaterThanOrEqual(0);
+    expect(cancels.invocationCallOrder[cancelled], `${session} cancelled first`).toBeLessThan(closes.invocationCallOrder[n]);
+  }
+  expect(useBoardRuns.getState().tabs).toEqual({});
+  expect(useBoardDocs.getState().tabs).toEqual({});
+  // Nothing is left armed: no board timer, no deadline, no clock.
+  expect(vi.getTimerCount()).toBe(0);
+}, 90_000);
 
-test("coming back to the tab shows the board and its values at once, reads nothing again, and keeps its session", async () => {
+test("coming back to the tab shows the board and its values at once, reads the board no second time, and keeps its session", async () => {
   await show(TWO());
   await advance(2 * SEC);
   expect(within(frame("a")).getByText("3")).toBeInTheDocument();
@@ -487,13 +562,98 @@ test("coming back to the tab shows the board and its values at once, reads nothi
   expect(within(frame("b")).getByText("1")).toBeInTheDocument();
   expect(screen.queryByText(S.loading)).toBeNull();
   await settle();
-  expect(reads()).toEqual(before);
+  // The board is not read again; its list is, behind what is shown (boards may have
+  // changed from another workspace of the connection).
+  expect(reads()).toEqual([2, 1]);
   expect(ipc.boardSessionOpen).toHaveBeenCalledTimes(1);
   // The late widget once (not 3,600 times), the Off one not again.
   expect(count("select a")).toBe(4);
   expect(count("select b")).toBe(1);
   expect(ipc.sqlCancel).not.toHaveBeenCalled();
   expect(ipc.sqlSessionClose).not.toHaveBeenCalled();
+});
+
+test("on return the list is read again behind the board: a board added elsewhere appears, a list that cannot be read leaves the board shown", async () => {
+  await show(TWO());
+  patch({ activeTabId: "q1" });
+  // Another workspace of the connection adds a board meanwhile.
+  stored.set("b2", testBoard("b2", "Costs"));
+  patch({ activeTabId: "bt" });
+  // At once: the list as it was, and the board.
+  expect(screen.getByRole("option", { name: /^Sales/ })).toBeInTheDocument();
+  expect(screen.queryByRole("option", { name: /^Costs/ })).toBeNull();
+  expect(within(frame("a")).getByText(/^\d+$/)).toBeInTheDocument();
+  await settle();
+  expect(screen.getByRole("option", { name: /^Costs/ })).toBeInTheDocument();
+  expect(screen.getByRole("option", { name: /^Sales/ })).toHaveAttribute("aria-selected", "true");
+
+  // The next time the store cannot be read: the list says so, the board stays and keeps running.
+  patch({ activeTabId: "q1" });
+  vi.mocked(ipc.boardsList).mockRejectedValueOnce({ kind: "io", message: "database is locked" });
+  patch({ activeTabId: "bt" });
+  await settle();
+  expect(screen.getByText(S.listFailed("database is locked"))).toBeInTheDocument();
+  expect(screen.getByRole("heading", { level: 2, name: "Sales" })).toBeInTheDocument();
+  const before = count("select a");
+  await advance(2 * SEC);
+  expect(count("select a")).toBe(before + 2);
+  expect(ipc.boardGet).toHaveBeenCalledTimes(1);
+});
+
+test("a board deleted elsewhere while the tab was in the background is noticed on return", async () => {
+  await show(TWO());
+  stored.set("b2", testBoard("b2", "Costs"));
+  patch({ activeTabId: "q1" });
+  stored.delete("b1");
+  patch({ activeTabId: "bt" });
+  await settle();
+  // The list read behind no longer has it: the tab shows another board and says why.
+  expect(screen.getByRole("heading", { level: 2, name: "Costs" })).toBeInTheDocument();
+  expect(screen.getByText(S.missing)).toBeInTheDocument();
+  expect(screen.queryByRole("region", { name: "Widget a" })).toBeNull();
+  // The gone board's widgets are not run any more.
+  const queries = sent().length;
+  await advance(10 * SEC);
+  expect(sent()).toHaveLength(queries);
+});
+
+test("a database switch asks for the confirmation again: a text confirmed on one database is not confirmed on another", async () => {
+  vi.mocked(ipc.workspaceSwitchDatabase).mockResolvedValue({
+    workspaceId: "w1",
+    connectionId: "c1",
+    dialect: "postgres",
+    serverVersion: "16",
+    database: "other",
+    capabilities: BOARDS,
+  });
+  vi.mocked(ipc.schemasList).mockResolvedValue(["public"]);
+  await show(TWO(), { safeMode: "confirmAll" });
+  fireEvent.click(button(S.start));
+  fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: strings.safety.confirmRun }));
+  await advance(2 * SEC);
+  expect(vi.mocked(ipc.boardQuery).mock.calls.every((c) => c[0] === "s1" && c[2] === true)).toBe(true);
+  const queries = sent().length;
+
+  await act(() => useWorkspaces.getState().switchDatabase("w1", "other"));
+  await settle();
+  // Nothing is sent to the new database on the strength of the old confirmation.
+  expect(runState().confirmedSql).toEqual([]);
+  expect(button(S.start)).toBeInTheDocument();
+  expect(within(frame("a")).getByText(F.needsConfirm)).toBeInTheDocument();
+  await advance(HOUR);
+  expect(sent()).toHaveLength(queries);
+  expect(ipc.boardSessionOpen).toHaveBeenCalledTimes(1);
+
+  fireEvent.click(button(S.start));
+  const ask = screen.getByRole("dialog");
+  expect(within(ask).getByText("select a")).toBeInTheDocument();
+  expect(within(ask).getByText("select b")).toBeInTheDocument();
+  fireEvent.click(within(ask).getByRole("button", { name: strings.safety.confirmRun }));
+  await settle();
+  expect(vi.mocked(ipc.boardQuery).mock.calls.slice(queries)).toEqual([
+    ["s2", "select a", true],
+    ["s2", "select b", true],
+  ]);
 });
 
 test("a save in flight survives leaving the tab and coming back: no read, and the next change is not answered 'changed'", async () => {
@@ -720,8 +880,7 @@ test("the frames are text on --content, and no state is said by a colour alone",
   expect(frame("a")).toHaveClass("bg-content");
   expect(frame("a").closest(".bg-content:not([data-widget-frame])")).not.toBeNull();
   // A failure: words (the label, the message, Retry), not only the danger colour.
-  const alert = within(frame("b")).getByRole("alert");
-  expect(alert).toHaveTextContent(F.failed);
+  expect(failure("b")).toHaveTextContent(F.failed);
   expect(within(frame("b")).getByRole("button", { name: F.retryWidget("Widget b") })).toHaveTextContent(F.retry);
   // --warning marks (an icon, an edge), never colours a text here.
   for (const el of document.querySelectorAll("[class*='text-warning']")) expect(el.tagName.toLowerCase()).toBe("svg");

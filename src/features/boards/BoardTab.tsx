@@ -12,6 +12,7 @@ import { useLiveEnv } from "../workspace/useLiveEnv";
 import { BoardGrid, DRAG_HANDLE_PROPS, ROW_PX } from "./BoardGrid";
 import { BoardList, shownName } from "./BoardList";
 import { type Rect, compact } from "./layout";
+import { refreshIntervalMs } from "./scheduler";
 import { isBoardProblem, useBoardDocument } from "./useBoardDocument";
 import { useBoardRunner, useWidgetRun } from "./useBoardRunner";
 import { WidgetFrame } from "./WidgetFrame";
@@ -67,8 +68,9 @@ function Boards({ workspace, tab }: { workspace: Workspace; tab: BoardTabData })
   const { id: wsId, connectionId } = workspace;
   const { id: tabId, boardId } = tab;
   /**
-   * The connection's boards as last read (null: not read, or the read failed). Kept with the
-   * tab (`boardDocs`), like the board shown: coming back to the tab reads nothing again.
+   * The connection's boards as last read (null: never read). Kept with the tab
+   * (`boardDocs`), like the board shown: coming back to the tab shows both at once, while
+   * the list is read again behind.
    */
   const cached = useBoardDocs((s) => s.tabs[tabId]?.list);
   const boards = cached && cached.connectionId === connectionId ? cached.boards : null;
@@ -76,7 +78,7 @@ function Boards({ workspace, tab }: { workspace: Workspace; tab: BoardTabData })
     (list: BoardSummary[] | null) => useBoardDocs.getState().setList(tabId, connectionId, list),
     [tabId, connectionId],
   );
-  /** The list as it was when this was mounted: the list starts from it instead of a read. */
+  /** The list as it was when this was mounted: the list shows it while it reads again. */
   const [initialBoards] = useState(boards);
   /** Boards the store said are not there although the list named them: not read again by themselves. */
   const [gone, setGone] = useState<ReadonlySet<string>>(() => new Set());
@@ -119,10 +121,13 @@ function Boards({ workspace, tab }: { workspace: Workspace; tab: BoardTabData })
       // A read that ends after the tab was closed tells nobody.
       const open = useWorkspaces.getState().workspaces.some((w) => w.id === wsId && w.tabs.some((t) => t.id === tabId));
       if (!open) return;
+      // A list that could not be read again (it says so itself) leaves the last one known,
+      // and so the board shown, where they are.
+      if (list === null && useBoardDocs.getState().tabs[tabId]?.list?.connectionId === connectionId) return;
       setBoards(list);
       if (list) follow(list, goneRef.current);
     },
-    [follow, setBoards, wsId, tabId],
+    [follow, setBoards, wsId, tabId, connectionId],
   );
 
   // Deleted between the list and its read: it is gone. Another board is shown, and the
@@ -283,6 +288,14 @@ const LiveFrame = memo(function LiveFrame({ tabId, boardId, widget, onRefresh, o
   );
 });
 
+/** A widget's refresh rate in words: "refresh off", "every 5 s", "every 15 min" (the rate it really runs at). */
+function rateLabel(widget: Widget): string {
+  const ms = refreshIntervalMs(widget.refreshSecs);
+  if (ms === null) return S.rateOff;
+  const seconds = ms / 1000;
+  return seconds < 60 ? S.rateSeconds(seconds) : S.rateMinutes(seconds / 60);
+}
+
 /** The widgets' places as the grid takes them. */
 const rectsOf = (widgets: readonly Widget[]): Rect[] => widgets.map((w) => ({ id: w.id, ...w.layout }));
 
@@ -310,8 +323,11 @@ function LiveBoard({ workspace, tabId, board, update, saveError }: LiveBoardProp
   const env = useLiveEnv(workspace);
   const runner = useBoardRunner(workspace, tabId, board, env.mode);
   const { start, refresh, runs, started, paused, blocked, pendingConfirm } = runner;
-  /** The texts shown in the confirmation dialog (as they were when Start was pressed). */
-  const [confirming, setConfirming] = useState<string[] | null>(null);
+  /**
+   * The texts shown in the confirmation dialog (as they were when Start was pressed), each
+   * with the widgets that run it and their rates (spec M5).
+   */
+  const [confirming, setConfirming] = useState<{ sqls: string[]; labels: string[] } | null>(null);
 
   // A board runs once it is shown. Not while a query waits for a confirmation: Start asks.
   const unconfirmed = pendingConfirm.length > 0;
@@ -362,6 +378,24 @@ function LiveBoard({ workspace, tabId, board, update, saveError }: LiveBoardProp
   /** Pause and Resume are the user's: not while the board waits for something else. */
   const pauseOff = blocked !== null || !started ? (off ?? S.off.notStarted) : null;
   const name = shownName(board);
+  const askToStart = () =>
+    setConfirming({
+      sqls: pendingConfirm,
+      labels: pendingConfirm.map((sql) =>
+        widgets
+          .filter((w) => w.sql === sql)
+          .map((w) => S.confirmWidget(w.title || S.frame.untitled, rateLabel(w)))
+          .join(S.confirmWidgetSeparator),
+      ),
+    });
+  // Said once for the board, politely: its frames carry their own message as plain text.
+  let failed = 0;
+  let refused = 0;
+  for (const w of widgets) {
+    const run = runs[w.id];
+    if (run?.status === "stopped") refused += 1;
+    else if (run?.error) failed += 1;
+  }
 
   const renderItem = useCallback(
     (id: string) => {
@@ -390,6 +424,10 @@ function LiveBoard({ workspace, tabId, board, update, saveError }: LiveBoardProp
         </h2>
         <p className="shrink-0 text-text-2">{widgets.length === 0 ? S.noWidgets : S.widgetCount(widgets.length)}</p>
         {started && paused && blocked === null && <p className="shrink-0 font-semibold">{S.paused}</p>}
+        {/* Always there, so a count that changes is announced (and one that does not is not). */}
+        <p role="status" data-board-problems="" className={failed + refused > 0 ? "shrink-0 font-semibold" : "sr-only"}>
+          {S.problems(failed, refused)}
+        </p>
         <span className="flex-1" />
         <div role="group" aria-label={S.toolbar} className="flex shrink-0 items-center gap-0.5">
           <button type="button" {...tip(refreshAllOff)} {...softDisabled(refreshAllOff !== null, refreshAll)} className={barButton}>
@@ -438,7 +476,7 @@ function LiveBoard({ workspace, tabId, board, update, saveError }: LiveBoardProp
           <p role="status" className="min-w-0 flex-1">
             {S.confirmAll} {S.confirmCount(pendingConfirm.length)}
           </p>
-          <button type="button" onClick={() => setConfirming(pendingConfirm)} className={button}>
+          <button type="button" onClick={askToStart} className={button}>
             {S.start}
           </button>
         </div>
@@ -459,11 +497,12 @@ function LiveBoard({ workspace, tabId, board, update, saveError }: LiveBoardProp
           connectionName={workspace.name}
           envTag={env.envTag}
           safeMode={env.mode}
-          statements={confirming}
-          flagged={confirming.map((_, i) => i)}
+          statements={confirming.sqls}
+          labels={confirming.labels}
+          flagged={confirming.sqls.map((_, i) => i)}
           onCancel={() => setConfirming(null)}
           onRun={() => {
-            const sqls = confirming;
+            const { sqls } = confirming;
             setConfirming(null);
             runner.confirm(sqls);
           }}

@@ -52,3 +52,32 @@ test("Escape, Tab and Shift+Tab close the menu and give the focus back to the bu
     expect(button).toHaveFocus();
   }
 });
+
+test("an off item stays in the menu with its reason, takes the focus, and cannot be chosen", async () => {
+  const refresh = vi.fn();
+  render(
+    <MenuButton
+      label="Actions"
+      menuLabel="Actions"
+      className="outline-none focus-visible:focus-ring"
+      items={[
+        { label: "Refresh", off: "The board is paused", onSelect: refresh },
+        { label: "Edit", onSelect: vi.fn() },
+      ]}
+    >
+      A
+    </MenuButton>,
+  );
+  await userEvent.click(screen.getByRole("button", { name: "Actions" }));
+  const item = screen.getByRole("menuitem", { name: "Refresh" });
+  expect(item).toHaveFocus();
+  expect(item).toHaveAttribute("aria-disabled", "true");
+  expect(item).toHaveAttribute("data-tooltip", "The board is paused");
+  expect(item).not.toBeDisabled();
+  await userEvent.click(item);
+  await userEvent.keyboard("{Enter}");
+  expect(refresh).not.toHaveBeenCalled();
+  // The menu did not close on it; the other item is as before.
+  expect(screen.getByRole("menu", { name: "Actions" })).toBeInTheDocument();
+  expect(screen.getByRole("menuitem", { name: "Edit" })).not.toHaveAttribute("aria-disabled");
+});

@@ -195,6 +195,10 @@ class BoardEngine {
   private reopened = false;
   /** `start` was asked while the board was still loading. */
   private startPending = false;
+  /** The pause the board is in was set by a block, not by the user: unblocking ends it. */
+  private pausedByBlock = false;
+  /** The database the confirmed texts were confirmed on (undefined: not known yet). */
+  private confirmedOn: string | null | undefined = undefined;
   private adHoc: AdHoc[] = [];
   /** The widgets of the board shown, by id. */
   private widgets = new Map<string, Widget>();
@@ -268,8 +272,26 @@ class BoardEngine {
   }
 
   setPaused(paused: boolean): void {
+    // The user's own pause: nothing but the user ends it.
+    this.pausedByBlock = false;
     useBoardRuns.getState().update(this.tabId, { paused });
     this.apply();
+  }
+
+  /** The board waits for the user (a confirmation, a lost connection): paused until then. */
+  private block(blocked: "confirm" | "connectionLost"): void {
+    if (this.state()?.paused === false) this.pausedByBlock = true;
+    useBoardRuns.getState().update(this.tabId, { blocked, paused: true });
+  }
+
+  /**
+   * What the board was waiting for came: the pause the block set ends with it. A board the
+   * user had paused before stays paused.
+   */
+  private unblock(patch: { started?: boolean } = {}): void {
+    const paused = this.pausedByBlock ? false : (this.state()?.paused ?? false);
+    this.pausedByBlock = false;
+    useBoardRuns.getState().update(this.tabId, { ...patch, blocked: null, paused });
   }
 
   refresh(widgetId?: string): void {
@@ -284,7 +306,7 @@ class BoardEngine {
     // The texts are the tab's; the start is the board's.
     store.confirmSql(this.tabId, sqls);
     if (!this.showsItsBoard()) this.startPending = true;
-    else if (tab.blocked === "confirm") store.update(this.tabId, { started: true, blocked: null, paused: false });
+    else if (tab.blocked === "confirm") this.unblock({ started: true });
     else store.update(this.tabId, { started: true });
     this.reconcile();
   }
@@ -293,7 +315,7 @@ class BoardEngine {
     if (this.state()?.blocked !== "connectionLost") return;
     this.reopened = false;
     this.forgetSession(true);
-    useBoardRuns.getState().update(this.tabId, { blocked: null, paused: false });
+    this.unblock();
     this.apply();
   }
 
@@ -323,6 +345,13 @@ class BoardEngine {
     if (this.disposed || !inputs || !this.state()) return;
     const store = useBoardRuns.getState();
     const now = tick();
+
+    // A confirmation is for a text on a database: on another one the same text is another
+    // query, to confirm again (whether or not a session was open when the workspace moved).
+    if (inputs.connected) {
+      if (this.confirmedOn !== undefined && this.confirmedOn !== inputs.database) store.forgetConfirmed(this.tabId);
+      this.confirmedOn = inputs.database;
+    }
 
     if (this.sessionFor !== null) {
       if (!inputs.connected || inputs.workspaceId !== this.sessionFor.workspaceId) {
@@ -504,7 +533,7 @@ class BoardEngine {
   /** No answer within the deadline: the session is given up, and the board waits for "Retry". */
   private sessionStuck(): void {
     this.forgetSession(true);
-    useBoardRuns.getState().update(this.tabId, { blocked: "connectionLost", paused: true });
+    this.block("connectionLost");
   }
 
   /**
@@ -631,12 +660,12 @@ class BoardEngine {
         if (run) store.setStatus(this.tabId, id, settledStatus(run));
       } else {
         store.failed(this.tabId, id, error, "error");
-        store.update(this.tabId, { blocked: "connectionLost", paused: true });
+        this.block("connectionLost");
       }
     } else if (error.kind === "confirmationRequired") {
       // The connection now confirms every query: the board waits for the user.
       this.scheduler.abandon(id);
-      store.update(this.tabId, { blocked: "confirm", paused: true });
+      this.block("confirm");
       this.reconcile();
     } else if (error.kind === "invalid") {
       // Not a read: it will never run as it is.
