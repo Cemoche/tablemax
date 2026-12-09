@@ -118,10 +118,27 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
 - `commands.rs` — Tauri commands, thin async wrappers over `SessionManager`. Their names
   and parameters are the frontend contract.
 - `error.rs` — `AppError`; `value.rs` — typed cell values.
+- `windows.rs` — `WindowRegistry` (open windows, last focused, labels `main`, `window-1`…).
+  `window_guard.rs` — the window guard in front of the whole command table: a workspace
+  belongs to the window that opened it (`SessionManager::open_workspace_for`, closed with
+  its window by `close_owned_by`), and a call whose JSON arguments contain, anywhere, the id
+  of a workspace, a SQL session or a transfer job of another window is refused
+  (`OpenInOtherWindow`). The caller is the window Tauri received the call from, never a
+  label sent by a page. What it knows: the workspaces, the sessions of
+  `SessionManager`'s session table (`open_sql_session`…) and the jobs of `Transfers`. A new
+  kind of session or job kept anywhere else must register there or extend
+  `SessionManager::ids_of_other_windows`. A workspace is inserted in one place only
+  (`Opening::settle`, with its owner).
 
 A new command = function in `commands.rs` + entry in `tauri::generate_handler!` in
 `lib.rs` + wrapper in `src/lib/ipc.ts` + types in `src/lib/types.ts` (and
 `src/lib/types.shape.test.ts`). Serde types use `#[serde(rename_all = "camelCase")]`.
+Nothing to add in a command for the window guard, with two limits: an id passed inside a
+string (JSON as text, SQL) is not seen, and a command that takes `tauri::ipc::Request` (a
+bytes body) is refused unless it is in `window_guard::RAW_BODY_COMMANDS`, where it may go
+only when neither its body nor its headers carry a workspace, session or job id
+(`window_guard::tests::every_registered_command_is_guarded` fails otherwise). tauri is
+pinned to an exact version in `Cargo.toml` because of that guard.
 
 ## Errors
 
@@ -129,7 +146,7 @@ A new command = function in `commands.rs` + entry in `tauri::generate_handler!` 
 - `AppError { kind, message }` (plus optional `host` for host key errors), serialized as
   `{"kind": "...", "message": "..."}`. Kinds (`ErrorKind`): `Connection`, `Auth`, `Query`,
   `Cancelled`, `ConnectionLost`, `NotFound`, `Secret`, `Io`, `Invalid`, `HostKeyUnknown`,
-  `HostKeyChanged`, `ConfirmationRequired`. Pick the kind the frontend should branch on; a
+  `HostKeyChanged`, `OpenInOtherWindow`, `ConfirmationRequired`. Pick the kind the frontend should branch on; a
   new kind also goes into `ErrorKind` in `src/lib/types.ts`.
 - `ConfirmationRequired`: `execute_batch` refuses an unconfirmed batch on a protected
   connection before anything of it runs (message: the indices to confirm). Grid commits
