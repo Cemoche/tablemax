@@ -50,6 +50,8 @@ import type {
   SavedQuery,
   KillAction,
   KillOutcome,
+  KillStatement,
+  KillTarget,
   ProcessList,
 } from "./types";
 import type { ResizeDirection } from "./types";
@@ -585,17 +587,23 @@ export const windowClose = () => invoke<void>("window_close");
 export const processesList = (sessionId: string) =>
   invoke<ProcessList>("processes_list", { sessionId });
 
-/** The exact statements `processesKill` would send, one per id (display only, nothing sent). */
-export const processesKillSql = (sessionId: string, ids: number[], action: KillAction) =>
-  invoke<string[]>("processes_kill_sql", { sessionId, ids, action });
+/**
+ * The exact statements `processesKill` would send, one per target with its id (display only,
+ * nothing sent). Rejects (invalid) for a target the last list of this session did not show.
+ */
+export const processesKillSql = (sessionId: string, targets: KillTarget[], action: KillAction) =>
+  invoke<KillStatement[]>("processes_kill_sql", { sessionId, targets, action });
 
 /**
- * Kills each id, independently (one outcome per id, with its error). Unconfirmed on a
+ * Kills each target, independently (one outcome per target). `approved`: the `sql` of the
+ * statements the confirmation showed for exactly these targets, in order (required with
+ * `confirmed`; other statements reject with invalid, nothing sent). Unconfirmed on a
  * connection whose safe mode asks for it: rejects with confirmationRequired, nothing sent.
  */
 export const processesKill = (
   sessionId: string,
-  ids: number[],
+  targets: KillTarget[],
   action: KillAction,
   confirmed: boolean,
-) => invoke<KillOutcome[]>("processes_kill", { sessionId, ids, action, confirmed });
+  approved: string[] | null,
+) => invoke<KillOutcome[]>("processes_kill", { sessionId, targets, action, confirmed, approved });
