@@ -12,9 +12,10 @@ import { catalogKey, useCatalog } from "../../stores/catalog";
 import { useChrome, useOnRequest } from "../../stores/chrome";
 import { useConnections } from "../../stores/connections";
 import { useSettings } from "../../stores/settings";
+import { useWindowClose } from "../../stores/windowClose";
 import { type Workspace, capabilitiesOf, useWorkspaces } from "../../stores/workspaces";
 import { focusActiveTab, inUnfocusedPane, restoreFocus } from "../workspace/focusActiveTab";
-import { tabKindLabel } from "../workspace/tabInfo";
+import { tabKindLabel, tabTitle } from "../workspace/tabInfo";
 import { type ActionCtx, visibleActions } from "./actions";
 import { rank } from "./fuzzy";
 
@@ -119,6 +120,15 @@ export function CommandPalette(props: Props) {
       setQuery("");
     }
   };
+  // The window's close question (it comes from outside the page) takes over: an open palette
+  // closes, so no backdrop of ours covers the question that holds the focus.
+  const windowQuestion = useWindowClose((s) => s.request !== null);
+  useEffect(() => {
+    if (!windowQuestion || mode === null) return;
+    // The question holds the focus: the palette must not give it back to its opener.
+    returnFocus.current = null;
+    close();
+  }, [windowQuestion]);
   // The palette is itself aria-modal, so its own chords must work while it is open.
   useAction("palette.all", () => toggle("all"), { allowInModal: true });
   // Mod+K: straight to the database list (PostgreSQL), else the schema list.
@@ -265,8 +275,9 @@ function PaletteBody({
     [tables, query, actionMode],
   );
   const tabs = useMemo(
-    () => rank(workspace?.tabs ?? [], query, (t) => t.title, MAX_PER_GROUP),
-    [workspace?.tabs, query],
+    // By the title as shown: a key tab's label, not megabytes of key name.
+    () => rank(workspace?.tabs ?? [], query, (t) => (workspace ? tabTitle(t, workspace) : t.title), MAX_PER_GROUP),
+    [workspace, query],
   );
   const conns = useMemo(
     () => rank(connections, query, (c) => c.name, MAX_PER_GROUP),
@@ -394,7 +405,7 @@ function PaletteBody({
                   onShowWorkspace();
                 })}
               >
-                <span>{t.title}</span>
+                <span>{workspace ? tabTitle(t, workspace) : t.title}</span>
                 <span className={hintClass}>{tabKindLabel(t)}</span>
               </Command.Item>
             ))}
