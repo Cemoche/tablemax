@@ -19,7 +19,6 @@ pub mod sqlite;
 pub mod sqlserver;
 pub mod tls;
 
-use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -28,6 +27,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{AppError, AppResult, ErrorKind};
 use crate::relay::Route;
+use crate::ssh::tunnel::SshTunnel;
 use crate::store::MongoSettings;
 use crate::traffic::Traffic;
 use crate::value::CellValue;
@@ -37,6 +37,8 @@ use dml::ApplyOutcome;
 use graph::SchemaGraph;
 use keyvalue::KeyValueSession;
 use meta::TableInfo;
+use mongo::bson_value::DocFormat;
+use mongo::query::{DocumentPage, DocumentQuery};
 use query::{Filter, FilterCombine, Statement};
 use tls::SslConfig;
 
@@ -80,7 +82,7 @@ impl DriverKind {
 }
 
 /// Built by the session manager from a stored `ConnectionConfig`; never deserialized
-/// from the frontend (`dial` must only ever point at a tunnel the app opened).
+/// from the frontend (`tunnel` is one the app opened).
 #[derive(Clone)]
 pub struct ConnectParams {
     pub kind: DriverKind,
@@ -91,26 +93,31 @@ pub struct ConnectParams {
     pub database: Option<String>,
     pub sqlite_path: Option<PathBuf>,
     pub ssl: SslConfig,
-    /// When set, the TCP connection goes to this address (e.g. an SSH tunnel's local
-    /// end) while `host` stays the name used for TLS verification and display.
-    pub dial: Option<SocketAddr>,
+    /// The SSH tunnel the connection goes through, when there is one; `host` and `port`
+    /// stay the server's as the SSH server sees it (`host` is also the TLS name). The
+    /// tunnel leads to the `host:port` it was opened for.
+    pub tunnel: Option<Arc<SshTunnel>>,
     /// MongoDB-only settings (`None` for the other drivers).
     pub mongo: Option<MongoSettings>,
-    /// Counts the bytes of a direct connection (no `dial`) into the workspace's traffic
+    /// Counts the bytes of a direct connection (no `tunnel`) into the workspace's traffic
     /// (#112; PostgreSQL, MySQL, MariaDB). Through a tunnel, the tunnel counts.
     pub traffic: Option<Arc<Traffic>>,
 }
 
 impl ConnectParams {
-    /// The route to count, for a direct connection with a counter (see `relay`).
-    pub fn counted_route(&self) -> Option<Route> {
-        if self.dial.is_some() {
-            return None;
-        }
-        self.traffic.as_ref().map(|traffic| Route {
+    /// How the app itself reaches the server (see `relay`): through the tunnel, or for
+    /// a direct connection with a counter, over TCP. `None`: the driver dials.
+    pub fn route(&self) -> Option<Route> {
+        let (traffic, tunnel) = match (&self.tunnel, &self.traffic) {
+            (Some(tunnel), _) => (tunnel.traffic().clone(), Some(tunnel.clone())),
+            (None, Some(traffic)) => (traffic.clone(), None),
+            (None, None) => return None,
+        };
+        Some(Route {
             host: self.host.clone(),
             port: self.port,
-            traffic: traffic.clone(),
+            traffic,
+            tunnel,
         })
     }
 }
@@ -127,7 +134,7 @@ impl std::fmt::Debug for ConnectParams {
             .field("database", &self.database)
             .field("sqlite_path", &self.sqlite_path)
             .field("ssl", &self.ssl)
-            .field("dial", &self.dial)
+            .field("tunnel", &self.tunnel.is_some())
             .field("mongo", &self.mongo)
             .field("counted", &self.traffic.is_some())
             .finish()
@@ -174,12 +181,46 @@ pub struct ResultSet {
     pub truncated: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct StatementOutcome {
+    /// The statement's (first) result set; `None` for a statement that returned no rows.
     pub result: Option<ResultSet>,
     pub rows_affected: Option<u64>,
     pub elapsed_ms: u64,
+    /// The result sets the same statement sent after `result`, in order: a MySQL / MariaDB
+    /// `CALL` sends one per SELECT its procedure runs (#36). Empty (and absent on the wire)
+    /// for every statement that returns one set or none, so a caller that reads `result`
+    /// alone (boards, exports, history, `query`) sees what it always saw. Rows are capped
+    /// for the whole statement (`MAX_RESULT_ROWS`), sets at `MAX_RESULT_SETS`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub more: Vec<ResultSet>,
+    /// Result sets read past `MAX_RESULT_SETS` and not kept (absent on the wire when 0).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub sets_dropped: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
+/// A statement that failed. `received`: the result sets it had sent before the error, for
+/// an engine that sends several for one statement (a MySQL / MariaDB procedure that
+/// raises an error after a SELECT), as the mysql client prints them before the error.
+/// `None` when nothing complete came first, and always for a cancel or a lost link.
+#[derive(Debug)]
+pub struct ExecFailure {
+    pub error: AppError,
+    pub received: Option<StatementOutcome>,
+}
+
+impl From<AppError> for ExecFailure {
+    fn from(error: AppError) -> Self {
+        ExecFailure {
+            error,
+            received: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
@@ -359,6 +400,11 @@ pub trait Session: SessionBase {
     /// The `CREATE` statement(s) of a table or view (`NotFound` if absent).
     async fn table_ddl(&self, obj: &ObjectRef) -> AppResult<String>;
     async fn execute(&self, sql: &str) -> AppResult<StatementOutcome>;
+    /// `execute` for the SQL tab: a failure also carries the result sets the statement
+    /// sent before its error (see [`ExecFailure`]). The default has none to report.
+    async fn execute_with_received(&self, sql: &str) -> Result<StatementOutcome, ExecFailure> {
+        self.execute(sql).await.map_err(ExecFailure::from)
+    }
     /// Functions and procedures of `schema` (PostgreSQL: every non-system schema when
     /// `None`). SQLite has none.
     async fn list_routines(&self, schema: Option<&str>) -> AppResult<Vec<DbRoutine>>;
@@ -444,8 +490,55 @@ pub trait Session: SessionBase {
     }
 }
 
-/// A live document session (collections of documents instead of SQL tables).
-pub trait DocumentSession: SessionBase {}
+/// A live document session (collections of documents instead of SQL tables). Reads only:
+/// the trait has no method that writes. Every read is cancellable (`canceller()`, or
+/// `reads_canceller` for one collection) and bounded by its driver in time and in size.
+/// `Invalid` where a driver has no such read.
+#[async_trait]
+pub trait DocumentSession: SessionBase {
+    /// One page of the documents `q` selects in `obj`: `limit` documents from `offset`,
+    /// inside the query's own skip and limit. `known_columns`: the columns the table view
+    /// already shows, kept first (see [`DocumentPage::columns`]).
+    async fn find_page(
+        &self,
+        _obj: &ObjectRef,
+        _q: &DocumentQuery,
+        _offset: u64,
+        _limit: u32,
+        _known_columns: &[String],
+    ) -> AppResult<DocumentPage> {
+        Err(not_supported())
+    }
+    /// How many documents `q` selects. Without a filter: the engine's estimate. With one:
+    /// counted up to `exact_threshold + 1`, beyond it `Estimate(exact_threshold)`.
+    async fn count(
+        &self,
+        _obj: &ObjectRef,
+        _q: &DocumentQuery,
+        _exact_threshold: u64,
+    ) -> AppResult<RowCount> {
+        Err(not_supported())
+    }
+    /// Top-level field names of a sample of `obj` (its first documents), `_id` first.
+    async fn sample_fields(&self, _obj: &ObjectRef) -> AppResult<Vec<String>> {
+        Err(not_supported())
+    }
+    /// The whole document of `obj` whose `_id` is `id_canonical` (canonical Extended
+    /// JSON, as [`DocumentPage::ids`] gives it), written in `f`. `NotFound` when gone.
+    async fn get_document(
+        &self,
+        _obj: &ObjectRef,
+        _id_canonical: &str,
+        _f: DocFormat,
+    ) -> AppResult<String> {
+        Err(not_supported())
+    }
+    /// Cancels the reads above in flight on `obj`, and nothing else where the driver can
+    /// tell them apart (by default: everything in flight on the session).
+    fn reads_canceller(&self, _obj: &ObjectRef) -> Arc<dyn Canceller> {
+        self.canceller()
+    }
+}
 
 /// A session of any family, as `connect` opens it.
 #[derive(Clone)]
@@ -688,7 +781,7 @@ mod tests {
             database: None,
             sqlite_path: None,
             ssl: SslConfig::default(),
-            dial: None,
+            tunnel: None,
             mongo: None,
             traffic: None,
         };
@@ -738,7 +831,7 @@ mod tests {
             database: None,
             sqlite_path: None,
             ssl: SslConfig::default(),
-            dial: None,
+            tunnel: None,
             mongo: None,
             traffic: None,
         };
@@ -824,7 +917,7 @@ mod tests {
             database: None,
             sqlite_path: None,
             ssl: SslConfig::default(),
-            dial: None,
+            tunnel: None,
             mongo: None,
             traffic: None,
         }
@@ -1122,6 +1215,45 @@ mod tests {
         }
     }
 
+    /// A statement with one set or none looks on the wire as it always did, and an outcome
+    /// without the fields (older frontends, saved snapshots) still reads (#36).
+    #[test]
+    fn extra_result_sets_are_additive_on_the_wire() {
+        let set = ResultSet {
+            columns: vec![ColumnMeta {
+                name: "a".into(),
+                type_name: "int".into(),
+            }],
+            rows: vec![vec![CellValue::Int(1)]],
+            truncated: false,
+        };
+        let one = StatementOutcome {
+            result: Some(set.clone()),
+            elapsed_ms: 3,
+            ..Default::default()
+        };
+        let json = serde_json::to_value(&one).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"result": {"columns": [{"name": "a", "typeName": "int"}],
+                "rows": [[{"t": "int", "v": 1}]], "truncated": false},
+                "rowsAffected": null, "elapsedMs": 3})
+        );
+        assert_eq!(serde_json::from_value::<StatementOutcome>(json).unwrap(), one);
+        let several = StatementOutcome {
+            more: vec![set],
+            sets_dropped: 4,
+            ..one
+        };
+        let json = serde_json::to_value(&several).unwrap();
+        assert_eq!(json["more"][0]["rows"][0][0]["v"], 1);
+        assert_eq!(json["setsDropped"], 4);
+        assert_eq!(
+            serde_json::from_value::<StatementOutcome>(json).unwrap(),
+            several
+        );
+    }
+
     #[tokio::test]
     async fn stream_rows_is_not_supported_by_default() {
         let (tx, mut rx) = tokio::sync::mpsc::channel(STREAM_QUEUE);
@@ -1292,7 +1424,7 @@ mod tests {
             database: None,
             sqlite_path: None,
             ssl: SslConfig::default(),
-            dial: None,
+            tunnel: None,
             mongo: None,
             traffic: None,
         };

@@ -278,10 +278,10 @@ export function KeySidebar({ workspace }: { workspace: Workspace }) {
           label={S.menuLabel}
           anchor={menu.anchor}
           items={menuItems(menu.entry)}
-          onClose={(reason) => {
+          onClose={(reason, pressed) => {
             setMenu(null);
             const { entry, row } = menu;
-            restoreFocusOnClose(reason, () => tree.current?.focusKey(`k:${entry.key}`, row));
+            restoreFocusOnClose(reason, () => tree.current?.focusKey(`k:${entry.key}`, row), pressed);
           }}
         />
       )}
