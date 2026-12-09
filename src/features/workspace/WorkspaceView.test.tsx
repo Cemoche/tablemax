@@ -413,10 +413,12 @@ test("without the redis flag a Redis workspace shows nothing of the console: no 
   expect(screen.getByTestId("console")).toBeInTheDocument();
 });
 
-test("tab_content_error_is_contained: a tab whose content throws (a MongoDB collection opened as a table tab) shows an error panel with Close tab, not a blank window", async () => {
+test("tab_content_error_is_contained: a tab whose content throws (a table tab on a SQL workspace that lost its dialect) shows an error panel with Close tab, not a blank window", async () => {
   vi.spyOn(console, "error").mockImplementation(() => {});
   const tab = { id: "t1", kind: "table" as const, object: { schema: "app", name: "users" }, title: "users", preview: false };
-  renderLive({ dialect: null, kind: "mongoDb", capabilities: documentCapabilities, tabs: [tab], activeTabId: "t1", mru: ["t1"] });
+  // SQL capabilities without a dialect: `sqlDialect` throws while the table tab renders. (A
+  // MongoDB collection no longer does: it has its own tab since Task 7.)
+  renderLive({ dialect: null, kind: "postgres", capabilities: sqlCapabilities("postgres"), tabs: [tab], activeTabId: "t1", mru: ["t1"] });
   const alert = screen.getByRole("alert");
   expect(alert).toHaveTextContent(strings.workspace.tabFailed);
   expect(alert).toHaveTextContent("SQL component on a connection without SQL");
