@@ -63,6 +63,12 @@ export interface PageRequest {
 
 export type DocumentCountState = "idle" | "counting" | "done" | "failed" | "cancelled";
 
+/** The detail panel's document (`documentGet`, relaxed JSON), by its `_id` as the page gave it. */
+export type DocumentDetail =
+  | { id: string; s: "loading" }
+  | { id: string; s: "ready"; text: string }
+  | { id: string; s: "failed"; message: string };
+
 /** A header click wrote this sort text: the grid shows its arrow while the query's sort is that text. */
 export interface HeaderSort {
   column: string;
@@ -101,10 +107,19 @@ export interface DocumentTabState {
   countId: number;
   /** The count the tab's unmount cut off: asked again when it is shown. */
   countInterrupted: boolean;
+  /** Why the last count failed (the backend's message). */
+  countError: string | null;
   /** The sampled field names (completion); null until fetched. */
   fields: string[] | null;
   fieldsId: number;
   headerSort: HeaderSort | null;
+  /**
+   * The detail panel's document: the last one asked for (`detailWanted`), the one loading
+   * (`detailId` its request, 0: none) and the last answer. One `documentGet` at a time.
+   */
+  detail: DocumentDetail | null;
+  detailWanted: string | null;
+  detailId: number;
 }
 
 export function initialTabState(workspaceId: string, object: ObjectRef, applied: DocumentQuery): DocumentTabState {
@@ -129,14 +144,19 @@ export function initialTabState(workspaceId: string, object: ObjectRef, applied:
     countState: "idle",
     countId: 0,
     countInterrupted: false,
+    countError: null,
     fields: null,
     fieldsId: 0,
     headerSort: null,
+    detail: null,
+    detailWanted: null,
+    detailId: 0,
   };
 }
 
-/** A read of the tab is in flight (page, count or sampled fields). */
-export const readsInFlight = (s: DocumentTabState) => s.requestId !== 0 || s.countId !== 0 || s.fieldsId !== 0;
+/** A read of the tab is in flight (page, count, sampled fields or the detail's document). */
+export const readsInFlight = (s: DocumentTabState) =>
+  s.requestId !== 0 || s.countId !== 0 || s.fieldsId !== 0 || s.detailId !== 0;
 
 interface DocumentTabsState {
   /** By tab id (ids the frontend makes, never a server name). */

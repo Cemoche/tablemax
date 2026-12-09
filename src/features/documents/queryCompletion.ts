@@ -1,5 +1,6 @@
 import type { Completion, CompletionContext, CompletionResult } from "@codemirror/autocomplete";
 import type { EditorView } from "@codemirror/view";
+import { cutText, isKeyName, visibleName } from "./fieldNames";
 
 /**
  * The query operators the filter completes (spec §3 of the MongoDB step 1 plan, Task 7).
@@ -42,14 +43,15 @@ const RESERVED = new Set(["true", "false", "null", "Infinity", "NaN", "undefined
 
 /**
  * The key text a suggestion inserts for field `name`: bare when it is a plain identifier,
- * else a JSON string (quotes, backslashes, dots, `$`, spaces, line breaks… escaped), which
- * the backend's JSON5 reader takes as that exact name.
+ * else a JSON string (quotes, backslashes, spaces, line breaks… escaped), which the
+ * backend's JSON5 reader takes as that exact name. Null for a name no key can stand for
+ * (`isKeyName`: empty, with a dot, starting with `$`): MongoDB would read a path or an
+ * operator, so such a field is never offered.
  */
-export function fieldKey(name: string): string {
+export function fieldKey(name: string): string | null {
+  if (!isKeyName(name)) return null;
   return /^[A-Za-z_][A-Za-z0-9_]*$/.test(name) && !RESERVED.has(name) ? name : JSON.stringify(name);
 }
-
-const cut = (label: string) => (label.length > LABEL_MAX ? `${label.slice(0, LABEL_MAX)}…` : label);
 
 /** Where a key may start: after `{`, `,`, or at the start (whitespace skipped). */
 function atKeyPosition(text: string): boolean {
@@ -119,12 +121,19 @@ export function queryCompletionSource(opts: QueryCompletionOptions) {
         userEvent: "input.complete",
       });
     };
-    const options: Completion[] = names.map((name) => ({
-      label: name,
-      ...(name.length > LABEL_MAX ? { displayLabel: cut(name) } : {}),
-      type: "property",
-      apply: insert(quote ? JSON.stringify(name) : fieldKey(name)),
-    }));
+    const options: Completion[] = [];
+    for (const name of names) {
+      const key = fieldKey(name);
+      if (key === null) continue;
+      // Hidden and reordering characters shown as escapes, a long name cut: display only.
+      const shown = cutText(visibleName(name), LABEL_MAX);
+      options.push({
+        label: name,
+        ...(shown !== name ? { displayLabel: shown } : {}),
+        type: "property",
+        apply: insert(quote ? JSON.stringify(name) : key),
+      });
+    }
     if (opts.operators && (quote ? word.startsWith("$") || word === "" : word === "" || word.startsWith("$"))) {
       for (const op of QUERY_OPERATORS) {
         options.push({ label: op, type: "keyword", apply: insert(quote ? JSON.stringify(op) : op) });

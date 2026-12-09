@@ -459,12 +459,14 @@ function Field({
 export const DOCUMENT_RENDER_MAX = 256 * 1024;
 
 interface DocumentDetailProps {
-  workspaceId: string;
-  object: ObjectRef;
   /** The page shown; null while the tab loads its first page. */
   page: DocumentPage | null;
   /** The selected document's index in `page`, null when none is selected. */
   row: number | null;
+  /** The document the tab loaded last (`documentGet`, relaxed JSON), whichever it is. */
+  detail: { id: string; s: "loading" } | { id: string; s: "ready"; text: string } | { id: string; s: "failed"; message: string } | null;
+  /** Asks the tab for document `id` (one read at a time, the last asked wins); `retry` after a failure. */
+  onWant: (id: string, retry?: boolean) => void;
   onClose: () => void;
   /** Hands the focus back to the grid (Escape, or the panel going away with the focus inside). */
   onEscape: () => void;
@@ -472,43 +474,36 @@ interface DocumentDetailProps {
 
 type DocText = { s: "loading" } | { s: "ready"; text: string } | { s: "failed"; message: string };
 
+/** `text` cut to `max` UTF-16 units, never inside a surrogate pair. */
+function headOf(text: string, max: number): string {
+  if (text.length <= max) return text;
+  const c = text.charCodeAt(max - 1);
+  return text.slice(0, c >= 0xd800 && c <= 0xdbff ? max - 1 : max);
+}
+
 /**
  * The detail of a collection tab's selected document: the whole document in relaxed
  * Extended JSON, read only. The page's own text when it carries one; a document the page
- * deferred (too large, `ejson: null`) is loaded with `documentGet` once the panel shows it,
- * never before. Text nodes only; past DOCUMENT_RENDER_MAX characters the rest is not drawn
- * (a 16 MiB document) and Copy document gives the whole text. An `_id` the backend cannot
- * load the document by shows the backend's message.
+ * deferred (too large, `ejson: null`) is asked of the tab (`onWant`, `documentGet`) once the
+ * panel shows it, never before; the tab runs one such read at a time and drops a late one.
+ * Text nodes only; past DOCUMENT_RENDER_MAX characters the rest is not drawn (a 16 MiB
+ * document) and Copy document gives the whole text. An `_id` the backend cannot load the
+ * document by shows the backend's message.
  */
 export function DocumentDetailPanel(p: DocumentDetailProps) {
   const d = strings.documents.detail;
   const doc = p.page && p.row !== null ? p.page.docs[p.row] : undefined;
   const id = p.page && p.row !== null ? (p.page.ids[p.row] ?? "") : "";
   const own = doc?.ejson ?? null;
-  const [loaded, setLoaded] = useState<{ key: unknown[]; text: DocText } | null>(null);
-  const [attempt, setAttempt] = useState(0);
-  const key = [p.page, p.row, attempt];
-  const sameKey = loaded !== null && loaded.key.every((k, i) => k === key[i]);
   const wantsLoad = doc !== undefined && own === null && id !== "";
+  const onWant = useRef(p.onWant);
+  onWant.current = p.onWant;
   useEffect(() => {
-    if (!wantsLoad) return;
-    let live = true;
-    const k = [p.page, p.row, attempt];
-    setLoaded({ key: k, text: { s: "loading" } });
-    Promise.resolve()
-      .then(() => ipc.documentGet(p.workspaceId, p.object, id, "relaxedJson"))
-      .then(
-        (text) => live && setLoaded({ key: k, text: { s: "ready", text: String(text) } }),
-        (e) => live && setLoaded({ key: k, text: { s: "failed", message: toAppError(e).message } }),
-      );
-    return () => {
-      live = false;
-    };
-    // The document is the page's row (`id` follows them).
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [wantsLoad, p.page, p.row, attempt, p.workspaceId]);
+    if (wantsLoad) onWant.current(id);
+  }, [wantsLoad, id, p.page]);
+  const loaded = p.detail && p.detail.id === id ? p.detail : null;
   const text: DocText | null =
-    doc === undefined ? null : own !== null ? { s: "ready", text: own } : sameKey ? loaded.text : wantsLoad ? { s: "loading" } : null;
+    doc === undefined ? null : own !== null ? { s: "ready", text: own } : wantsLoad ? (loaded ?? { s: "loading" }) : null;
   const [copy, setCopy] = useState<{ ok: boolean; message: string } | null>(null);
   const full = text?.s === "ready" ? text.text : null;
   useEffect(() => setCopy(null), [full]);
@@ -555,7 +550,7 @@ export function DocumentDetailPanel(p: DocumentDetailProps) {
           <p className="break-words">{d.failed(text.message)}</p>
           <button
             type="button"
-            onClick={() => setAttempt((n) => n + 1)}
+            onClick={() => p.onWant(id, true)}
             className="mt-1 rounded-sm border border-border px-1.5 text-xs text-fg hover:bg-surface-2 outline-none focus-visible:focus-ring"
           >
             {strings.grid.retry}
@@ -570,7 +565,7 @@ export function DocumentDetailPanel(p: DocumentDetailProps) {
             data-testid="document-text"
             className="font-mono text-xs break-all whitespace-pre-wrap text-text select-text"
           >
-            {full.length > DOCUMENT_RENDER_MAX ? full.slice(0, DOCUMENT_RENDER_MAX) : full}
+            {headOf(full, DOCUMENT_RENDER_MAX)}
           </pre>
         </>
       ) : null}

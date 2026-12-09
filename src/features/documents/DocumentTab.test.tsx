@@ -125,9 +125,10 @@ test("runs_query_on_enter_and_shows_page", async () => {
   );
   // The bar keeps the text as typed.
   expect(inputView(S.fields.filter).state.doc.toString()).toBe("{status: 'paid'}");
-  // A filtered count capped by the backend reads "more than N".
-  expect(documentTotal({ t: "estimate", v: 5000 }, true, false)).toBe(S.countMoreThan(5000));
-  expect(documentTotal({ t: "estimate", v: 1234 }, false, false)).toBe(`${strings.grid.estimatePrefix}1,234`);
+  // The backend's cap (the exact count threshold) reads "more than N"; another estimate "≈ N".
+  expect(documentTotal({ t: "estimate", v: 50_000 }, 50_000, false)).toBe(S.countMoreThan(50_000));
+  expect(documentTotal({ t: "estimate", v: 1234 }, 50_000, false)).toBe(`${strings.grid.estimatePrefix}1,234`);
+  expect(documentTotal({ t: "exact", v: 50_000 }, 50_000, false)).toBe("50,000");
 });
 
 test("header_click_cycles_sort_and_updates_sort_field", async () => {
@@ -144,13 +145,20 @@ test("header_click_cycles_sort_and_updates_sort_field", async () => {
   act(() => grid!.onSort!("total"));
   await waitFor(() => expect(vi.mocked(ipc.documentsPage).mock.lastCall?.[2].sort).toBe(""));
   expect(grid?.sort).toBeNull();
-  // A name full of syntax is quoted: valid text, the backend decides.
-  act(() => grid!.onSort!('a"b\n$where.x'));
-  await waitFor(() => expect(vi.mocked(ipc.documentsPage).mock.lastCall?.[2].sort).toBe('{ "a\\"b\\n$where.x": 1 }'));
-  // A name the header cannot stand for does not sort.
+  // A name full of syntax is quoted: valid text.
+  act(() => grid!.onSort!('a"b\n$where'));
+  await waitFor(() => expect(vi.mocked(ipc.documentsPage).mock.lastCall?.[2].sort).toBe('{ "a\\"b\\n$where": 1 }'));
+  // A name no key can stand for does not sort, and says why.
   const calls = vi.mocked(ipc.documentsPage).mock.calls.length;
-  act(() => grid!.onSort!("bad\ud800"));
+  for (const name of ["$x", "", "bad\ud800", "a.b"]) {
+    act(() => grid!.onSort!(name));
+    expect(grid!.sortBlocked!(name)).toBe(S.notSortableMenu);
+  }
   expect(vi.mocked(ipc.documentsPage).mock.calls.length).toBe(calls);
+  expect(screen.getByText(S.notSortable("a.b"))).toBeInTheDocument();
+  expect(grid!.sortBlocked!("total")).toBeNull();
+  // The arrow still shows the sort the header wrote last.
+  expect(grid?.sort).toEqual(['a"b\n$where', "asc"]);
 });
 
 test("no_edit_actions_on_documents", async () => {
@@ -308,4 +316,67 @@ test("the result survives a tab switch", async () => {
   render(<DocumentTab workspaceId="w1" tabId="t1" object={orders} />);
   expect(grid!.data.rows).toBe(two.rows);
   expect(ipc.documentsPage).toHaveBeenCalledTimes(1);
+});
+
+test("R3: the count follows the backend, not the filter's text", async () => {
+  vi.mocked(ipc.documentsCount).mockResolvedValue({ t: "estimate", v: 1234 });
+  useDocumentTabs.getState().restore("t1", { ...EMPTY_QUERY, filter: "{}" });
+  await setup();
+  // `{}` is no filter to the backend: its metadata estimate, not a capped count.
+  await waitFor(() => expect(screen.getByTestId("footer-range")).toHaveTextContent(S.footerRange(1, 2, "≈ 1,234")));
+  expect(screen.getByTestId("footer-range").textContent).not.toMatch(/more than/);
+});
+
+test("a count at the backend's cap reads more than N, even without a filter (a view)", async () => {
+  useSettings.setState({ settings: { ...DEFAULT_SETTINGS, pageSize: 300, exactCountThreshold: 50_000 } });
+  vi.mocked(ipc.documentsCount).mockResolvedValue({ t: "estimate", v: 50_000 });
+  await setup();
+  await waitFor(() =>
+    expect(screen.getByTestId("footer-range")).toHaveTextContent(S.footerRange(1, 2, S.countMoreThan(50_000))),
+  );
+});
+
+test("a failed count says so with its reason; a stopped one says it stopped", async () => {
+  vi.mocked(ipc.documentsCount).mockRejectedValueOnce({ kind: "query", message: "not authorized on shop to run this command (Unauthorized)" });
+  const r = await setup();
+  const footer = screen.getByTestId("footer-range");
+  await waitFor(() => expect(footer).toHaveTextContent(S.countFailedNote(S.footerRange(1, 2, S.countNone))));
+  expect(footer).toHaveAccessibleDescription(S.countFailedHint("not authorized on shop to run this command (Unauthorized)"));
+  r.unmount();
+  // A stopped count (Cancel while it ran) is said so, not "…" for ever.
+  act(() => useDocumentTabs.getState().update("t1", () => ({ count: null, countState: "cancelled", countError: null })));
+  render(<DocumentTab workspaceId="w1" tabId="t1" object={orders} />);
+  expect(screen.getByTestId("footer-range")).toHaveTextContent(S.countCancelledNote(S.footerRange(1, 2, S.countNone)));
+});
+
+test("Cancel and Retry hand the focus to the filter when they go away", async () => {
+  await setup();
+  const slow = deferred<DocumentPage>();
+  vi.mocked(ipc.documentsPage).mockReturnValueOnce(slow.promise);
+  const filter = inputView(S.fields.filter);
+  typeIn(filter, "{slow: true}");
+  await enter(filter);
+  const cancel = await screen.findByRole("button", { name: S.cancel });
+  cancel.focus();
+  // The page arrives while Cancel holds the focus: Cancel goes, the focus goes to the filter.
+  await act(async () => slow.resolve(two));
+  expect(screen.queryByRole("button", { name: S.cancel })).toBeNull();
+  expect(inputView(S.fields.filter).contentDOM).toHaveFocus();
+  vi.mocked(ipc.documentsPage).mockRejectedValueOnce({ kind: "query", message: "boom" });
+  await enter(inputView(S.fields.filter));
+  const retry = await screen.findByRole("button", { name: strings.grid.retry });
+  vi.mocked(ipc.documentsPage).mockResolvedValueOnce(two);
+  await userEvent.click(retry);
+  await waitFor(() => expect(screen.queryByRole("button", { name: strings.grid.retry })).toBeNull());
+  await waitFor(() => expect(inputView(S.fields.filter).contentDOM).toHaveFocus());
+});
+
+test("hidden and reordering characters of field names are shown as escapes", async () => {
+  const name = "price\u202Esu";
+  await setup(page(["_id", name], [[{ t: "int", v: 1 }, { t: "int", v: 2 }]]));
+  // The name stays the key of sort and layout; only its text is escaped.
+  expect(grid?.data.columns.map((c) => c.name)).toEqual(["_id", name]);
+  expect(grid!.headerText!(name)).toBe("price\\xe2\\x80\\xaesu");
+  await userEvent.click(screen.getByRole("button", { name: strings.grid.columns }));
+  expect(screen.getByRole("checkbox", { name: "price\\xe2\\x80\\xaesu" })).toBeInTheDocument();
 });

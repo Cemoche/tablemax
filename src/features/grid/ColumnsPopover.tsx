@@ -15,6 +15,8 @@ interface Props {
   /** The table's layout in gridViews (the grid reads the same one). */
   layoutKey: string;
   onClose: (refocus: boolean) => void;
+  /** A column's text (display only: a document's field names with hidden characters escaped). Absent: the name. */
+  label?: (name: string) => string;
 }
 
 /**
@@ -23,7 +25,7 @@ interface Props {
  * table's widths, order and hidden columns). At least one column stays shown. Not modal:
  * Escape or a press outside closes it.
  */
-export function ColumnsPopover({ columns, layoutKey, onClose }: Props) {
+export function ColumnsPopover({ columns, layoutKey, onClose, label = (name) => name }: Props) {
   const ref = useRef<HTMLDivElement>(null);
   const lastId = useId();
   const stored = useGridViews((s) => s.layouts[layoutKey]);
@@ -70,14 +72,14 @@ export function ColumnsPopover({ columns, layoutKey, onClose }: Props) {
               <label className="flex h-6 items-center gap-2 rounded-md px-1 hover:bg-seg-sel">
                 <input
                   type="checkbox"
-                  aria-label={name}
+                  aria-label={label(name)}
                   aria-describedby={last ? lastId : undefined}
                   checked={on}
                   disabled={last}
                   onChange={() => toggle(name)}
                   className="size-3.5 shrink-0 accent-accent-control outline-none focus-visible:focus-ring"
                 />
-                <span className="min-w-0 truncate font-mono">{name}</span>
+                <span className="min-w-0 truncate font-mono">{label(name)}</span>
               </label>
             </li>
           );

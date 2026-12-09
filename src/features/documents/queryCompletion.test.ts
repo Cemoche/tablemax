@@ -2,6 +2,7 @@ import { type Completion, CompletionContext, type CompletionResult } from "@code
 import { EditorState } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 import { expect, test, vi } from "vitest";
+import { strings } from "../../lib/strings";
 import { LABEL_MAX, QUERY_OPERATORS, REFUSED_OPERATORS, fieldKey, queryCompletionSource } from "./queryCompletion";
 
 /** The completion at the end of `doc` (or at `|`). */
@@ -49,7 +50,7 @@ test("completion_offers_fields_and_operators", () => {
 
 test("the operators that run code are never offered", () => {
   expect(QUERY_OPERATORS.filter((o) => REFUSED_OPERATORS.includes(o))).toEqual([]);
-  for (const typed of ["{ $", "{ $w", "{ $f", "{ $a", '{ "$'] ) {
+  for (const typed of ["{ $", "{ $w", "{ $f", "{ $a", '{ "$']) {
     const offered = labels(complete(typed, { explicit: true }));
     for (const refused of ["$where", "$function", "$accumulator"]) expect(offered).not.toContain(refused);
   }
@@ -69,25 +70,53 @@ test("names are offered where a key starts, not in a value", () => {
 test("a suggestion inserts a quoted key when the name needs one", () => {
   expect(fieldKey("status")).toBe("status");
   expect(fieldKey("_id")).toBe("_id");
-  expect(fieldKey("a.b")).toBe('"a.b"');
-  expect(fieldKey("$x")).toBe('"$x"');
   expect(fieldKey('a"b')).toBe('"a\\"b"');
   expect(fieldKey("line\nbreak")).toBe('"line\\nbreak"');
-  expect(fieldKey("")).toBe('""');
   expect(fieldKey("with space")).toBe('"with space"');
   expect(fieldKey("null")).toBe('"null"');
   expect(fieldKey("été")).toBe('"été"');
   // Every quoted key reads back as the very name.
-  for (const name of ["a.b", "$where", 'a"b', "x\\y", "tab\tname", " ", "🙂"]) {
-    expect(JSON.parse(fieldKey(name))).toBe(name);
+  for (const name of ['a"b', "x\\y", "tab\tname", "\u2028", "🙂", "a-b"]) {
+    expect(JSON.parse(fieldKey(name)!)).toBe(name);
   }
 });
 
+test("R2: names no key can stand for are never offered (a path, an operator, empty)", () => {
+  // Mirrors needs_get_field (driver/mongo/input.rs): MongoDB reads `a.b` as the path a → b
+  // and `$where` / `$expr` as operators, so inserting them would read something else.
+  for (const name of ["a.b", "$where", "$expr", "$x", "", "bad\ud800"]) expect(fieldKey(name)).toBeNull();
+  const r = complete("{ ", { fields: ["a.b", "$where", "$expr", "", "ok"], explicit: true });
+  const fieldsOffered = r?.options.filter((o) => o.type === "property").map((o) => o.label);
+  expect(fieldsOffered).toEqual(["ok"]);
+  // `$expr` is offered as the bar's own operator, `$where` never.
+  expect(labels(r)).not.toContain("$where");
+  // Inside a quote too.
+  expect(labels(complete('{ "', { fields: ["a.b", "ok"], explicit: true }))).toEqual(expect.not.arrayContaining(["a.b"]));
+  // The filter's operators are the bar's own list, never a server name.
+  expect(labels(complete("{ $", { fields: ["$where"] })).filter((l) => l === "$where")).toEqual([]);
+});
+
+test("a name made to break out of its key is inserted as one quoted key", () => {
+  const evil = 'x": 1, "y\\": "z';
+  const r = complete("{ ", { fields: [evil], explicit: true })!;
+  const option = r.options.find((o) => o.label === evil)!;
+  expect(applied("{ ", r, option)).toBe(`{ ${JSON.stringify(evil)}`);
+});
+
+test("hidden and reordering characters of a name are shown as escapes, the name inserted as it is", () => {
+  const rlo = "ab\u202Ecd";
+  const r = complete("{ ", { fields: [rlo, "z\u200Bw"], explicit: true })!;
+  const option = r.options.find((o) => o.label === rlo)!;
+  expect(option.displayLabel).toBe("ab\\xe2\\x80\\xaecd");
+  expect(r.options.find((o) => o.label === "z\u200Bw")?.displayLabel).toBe("z\\xe2\\x80\\x8bw");
+  expect(applied("{ ", r, option)).toBe(`{ ${JSON.stringify(rlo)}`);
+});
+
 test("applying a suggestion writes the key, quoted inside a key the user started with a quote", () => {
-  const fields = ["a.b", "plain", 'q"uote'];
+  const fields = ["a b", "plain", 'q"uote'];
   const bare = complete("{ a", { fields })!;
-  const dotted = bare.options.find((o) => o.label === "a.b")!;
-  expect(applied("{ a", bare, dotted)).toBe('{ "a.b"');
+  const spaced = bare.options.find((o) => o.label === "a b")!;
+  expect(applied("{ a", bare, spaced)).toBe('{ "a b"');
   const plain = bare.options.find((o) => o.label === "plain")!;
   expect(applied("{ a", bare, plain)).toBe("{ plain");
   const quoted = complete('{ "q|"', { fields })!;
@@ -108,7 +137,7 @@ test("a very long name is shown cut and inserted whole", () => {
   const long = "f".repeat(1024 * 1024);
   const r = complete("{ f", { fields: [long, "f"] })!;
   const option = r.options.find((o) => o.label === long)!;
-  expect(option.displayLabel?.length).toBe(LABEL_MAX + 1);
+  expect(option.displayLabel).toBe(`${"f".repeat(LABEL_MAX)}${strings.documents.cutMark}`);
   expect(applied("{ f", r, option)).toBe(`{ ${long}`);
   // Duplicates (a sampled field that is also a column) are offered once.
   expect(labels(complete("{ f", { fields: ["f", "f"] }))).toEqual(["f"]);

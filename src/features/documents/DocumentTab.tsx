@@ -7,6 +7,7 @@ import { strings } from "../../lib/strings";
 import { tip } from "../../lib/tooltip";
 import type { DocumentQuery, ObjectRef, ResultSet, RowCount, SortDir } from "../../lib/types";
 import { useChrome, useOnRequest } from "../../stores/chrome";
+import { useSettings } from "../../stores/settings";
 import { EMPTY_DRAFT, EMPTY_QUERY, type QueryDraft } from "../../stores/documentTabs";
 import { useWorkspaces } from "../../stores/workspaces";
 import { ColumnsPopover } from "../grid/ColumnsPopover";
@@ -14,7 +15,8 @@ import { DataGrid } from "../grid/DataGrid";
 import { DocumentDetailPanel } from "../grid/RowDetailPanel";
 import { useRowDetail } from "../grid/useRowDetail";
 import { usePaneFocused } from "../workspace/paneContext";
-import { QueryBar, toQuery } from "./QueryBar";
+import { cutText, isKeyName, visibleName } from "./fieldNames";
+import { QueryBar, toQuery, useHandOffFocus } from "./QueryBar";
 import { nextHeaderSort, shownHeaderSort, sortDocument, useDocumentPage } from "./useDocumentPage";
 
 const S = strings.documents;
@@ -27,14 +29,40 @@ interface Props {
 }
 
 /**
- * The bottom bar's total: exact, an estimate (`≈ N`, a collection's metadata count without
- * a filter), or "more than N" (with a filter, counted up to the exact count threshold), as
- * the backend says; "…" while it counts.
+ * The bottom bar's total, as the backend says it: exact, an estimate (`≈ N`: a collection's
+ * metadata count), or "more than N" when the estimate is the exact count threshold, the cap
+ * the backend counts up to (a filter, a view, a time series) — whatever the filter's text
+ * looks like (`{}` is no filter to the backend). "…" while it counts, "?" without a count.
  */
-export function documentTotal(count: RowCount | null, filtered: boolean, failed: boolean): string {
-  if (!count) return failed ? S.countFailed : strings.grid.countUnknown;
+export function documentTotal(count: RowCount | null, threshold: number, settled: boolean): string {
+  if (!count) return settled ? S.countNone : strings.grid.countUnknown;
   if (count.t === "exact") return nf.format(count.v);
-  return filtered ? S.countMoreThan(count.v) : strings.grid.estimatePrefix + nf.format(count.v);
+  return count.v === threshold ? S.countMoreThan(count.v) : strings.grid.estimatePrefix + nf.format(count.v);
+}
+
+/** A count error is shown at most this long (in its tooltip). */
+const COUNT_ERROR_MAX = 300;
+
+/** The error of the last request, at the top of the tab, with Retry. */
+function ErrorBox({ message, lost, onRetry, onFocusAway }: { message: string; lost: boolean; onRetry: () => void; onFocusAway: () => void }) {
+  const retryRef = useHandOffFocus<HTMLButtonElement>(onFocusAway);
+  return (
+    <div role="alert" className="flex items-center gap-3 border-b border-border p-3 text-danger-text">
+      <div className="min-w-0 flex-1">
+        <p className="font-semibold">{S.loadFailed}</p>
+        <p className="break-words whitespace-pre-wrap">{message}</p>
+        {lost && <p className="text-muted">{S.reopenHint}</p>}
+      </div>
+      <button
+        ref={retryRef}
+        type="button"
+        className="rounded-sm border border-border px-2 py-0.5 text-sm text-fg hover:bg-surface-2 outline-none focus-visible:focus-ring"
+        onClick={onRetry}
+      >
+        {strings.grid.retry}
+      </button>
+    </div>
+  );
 }
 
 /** A 26 px control of the bottom bar, the toolbar's look (spec §5.2). */
@@ -97,9 +125,15 @@ export function DocumentTab({ workspaceId, tabId, object }: Props) {
     if ("errors" in r) d.setFieldErrors(r.errors);
     else d.run(r.query);
   };
+  /** A header click on a field no key can name: said, nothing sorted. */
+  const [sortNotice, setSortNotice] = useState<string | null>(null);
   const onSort = (column: string) => {
     const next = nextHeaderSort(column, d.draft.sort);
-    if (!next) return;
+    if (!next) {
+      setSortNotice(S.notSortable(cutText(visibleName(column), 80)));
+      return;
+    }
+    setSortNotice(null);
     d.setDraft({ sort: next.text });
     d.setHeaderSort(next.sort);
     runDraft({ ...d.draft, sort: next.text });
@@ -107,6 +141,7 @@ export function DocumentTab({ workspaceId, tabId, object }: Props) {
   const onSortTo = (column: string, dir: SortDir | null) => {
     const text = dir === null ? "" : sortDocument(column, dir);
     if (text === null) return;
+    setSortNotice(null);
     d.setDraft({ sort: text });
     d.setHeaderSort(dir === null || text === "" ? null : { column, dir, text });
     runDraft({ ...d.draft, sort: text });
@@ -120,14 +155,25 @@ export function DocumentTab({ workspaceId, tabId, object }: Props) {
   fieldsRef.current = useMemo(() => [...(d.fields ?? []), ...d.columns], [d.fields, d.columns]);
 
   const rows = d.page?.rows.length ?? 0;
-  const filtered = d.applied.filter.trim() !== "";
-  const total = documentTotal(d.count, filtered, d.countState === "failed");
+  const threshold = useSettings((st) => st.settings.exactCountThreshold);
+  const settled = d.countState === "failed" || d.countState === "cancelled";
+  const total = documentTotal(d.count, threshold, settled);
+  const range = S.footerRange(d.offset + 1, d.offset + rows, total);
   const counter =
     rows === 0
       ? d.loading && !d.page
         ? S.loading
         : S.noDocuments
-      : S.footerRange(d.offset + 1, d.offset + rows, total);
+      : d.countState === "failed" && !d.count
+        ? S.countFailedNote(range)
+        : d.countState === "cancelled" && !d.count
+          ? S.countCancelledNote(range)
+          : range;
+  const countReason =
+    rows > 0 && d.countState === "failed" && !d.count && d.countError
+      ? S.countFailedHint(cutText(d.countError, COUNT_ERROR_MAX))
+      : null;
+  const countReasonId = `${tabId}-count-reason`;
   const shortcut = {
     prev: useEffectiveShortcut("grid.previousPage"),
     next: useEffectiveShortcut("grid.nextPage"),
@@ -152,7 +198,10 @@ export function DocumentTab({ workspaceId, tabId, object }: Props) {
       <QueryBar
         draft={d.draft}
         onDraft={d.setDraft}
-        onRun={(q: DocumentQuery) => d.run(q)}
+        onRun={(q: DocumentQuery) => {
+          setSortNotice(null);
+          d.run(q);
+        }}
         onInvalid={d.setFieldErrors}
         onReset={onReset}
         onCancel={d.cancel}
@@ -165,19 +214,16 @@ export function DocumentTab({ workspaceId, tabId, object }: Props) {
         focusFilter={focusFilter}
       />
       {d.error && (
-        <div role="alert" className="flex items-center gap-3 border-b border-border p-3 text-danger-text">
-          <div className="min-w-0 flex-1">
-            <p className="font-semibold">{S.loadFailed}</p>
-            <p className="break-words whitespace-pre-wrap">{d.error.message}</p>
-            {d.error.kind === "connectionLost" && <p className="text-muted">{S.reopenHint}</p>}
-          </div>
-          <button
-            type="button"
-            className="rounded-sm border border-border px-2 py-0.5 text-sm text-fg hover:bg-surface-2 outline-none focus-visible:focus-ring"
-            onClick={() => runDraft(d.draft)}
-          >
-            {strings.grid.retry}
-          </button>
+        <ErrorBox
+          message={d.error.message}
+          lost={d.error.kind === "connectionLost"}
+          onRetry={() => runDraft(d.draft)}
+          onFocusAway={() => setFocusFilter((n) => n + 1)}
+        />
+      )}
+      {sortNotice && (
+        <div role="status" className="border-b border-border bg-surface px-3 py-1 text-sm break-words text-muted">
+          {sortNotice}
         </div>
       )}
       {d.cancelled && !d.loading && (
@@ -203,6 +249,8 @@ export function DocumentTab({ workspaceId, tabId, object }: Props) {
               sort={shownHeaderSort(d.headerSort, d.applied.sort)}
               onSort={onSort}
               onSortTo={onSortTo}
+              sortBlocked={(name) => (isKeyName(name) ? null : S.notSortableMenu)}
+              headerText={visibleName}
               layoutKey={layoutKey}
               onToggleDetails={detail.toggle}
               onSelectRow={onSelectRow}
@@ -217,10 +265,10 @@ export function DocumentTab({ workspaceId, tabId, object }: Props) {
         </div>
         {detail.open && paneFocused && (
           <DocumentDetailPanel
-            workspaceId={workspaceId}
-            object={object}
             page={d.page}
             row={row}
+            detail={d.detail}
+            onWant={d.wantDocument}
             onClose={detail.close}
             onEscape={() => setGridFocus((n) => n + 1)}
           />
@@ -237,14 +285,23 @@ export function DocumentTab({ workspaceId, tabId, object }: Props) {
             <span>{S.readOnly}</span>
           </span>
         </div>
-        <span
-          data-testid="footer-range"
-          aria-live="polite"
-          aria-busy={d.loading}
-          className={`truncate text-center tabular-nums ${d.loading ? "text-text-2" : ""}`}
-        >
-          {counter}
-        </span>
+        <div className="flex min-w-0 justify-center">
+          <span
+            data-testid="footer-range"
+            aria-live="polite"
+            aria-busy={d.loading}
+            aria-describedby={countReason ? countReasonId : undefined}
+            {...(countReason ? tip(countReason) : {})}
+            className={`truncate text-center tabular-nums ${d.loading ? "text-text-2" : ""}`}
+          >
+            {counter}
+          </span>
+          {countReason && (
+            <span id={countReasonId} className="sr-only">
+              {countReason}
+            </span>
+          )}
+        </div>
         <div className="flex min-w-0 items-center justify-end gap-2">
           <div className="relative">
             <button
@@ -263,6 +320,7 @@ export function DocumentTab({ workspaceId, tabId, object }: Props) {
               <ColumnsPopover
                 columns={d.page?.columns ?? []}
                 layoutKey={layoutKey}
+                label={visibleName}
                 onClose={(refocus) => {
                   setColumnsOpen(false);
                   if (refocus) columnsRef.current?.focus();

@@ -4,7 +4,7 @@ import { Prec } from "@codemirror/state";
 import { EditorView, keymap, placeholder } from "@codemirror/view";
 import CodeMirror from "@uiw/react-codemirror";
 import { ChevronDown, ChevronRight, CircleStop, Play, RotateCcw } from "lucide-react";
-import { type FormEvent, useEffect, useId, useMemo, useRef } from "react";
+import { type FormEvent, useEffect, useId, useLayoutEffect, useMemo, useRef } from "react";
 import { useEffectiveShortcuts } from "../../lib/keymap";
 import { isModalOpen, matchCombination, matchShortcut } from "../../lib/shortcuts";
 import { strings } from "../../lib/strings";
@@ -96,6 +96,8 @@ interface JsonInputProps {
   completion?: { operators: boolean; fields: () => readonly string[]; onAsk: () => void };
   /** Each new value puts the focus here (the filter: Mod+F). */
   focusRequest?: number;
+  /** The editor once created (null on unmount). */
+  onView?: (view: EditorView | null) => void;
 }
 
 const pressed = (e: KeyboardEvent, specs: readonly string[]) => specs.some((s) => matchShortcut(e, s));
@@ -105,7 +107,10 @@ const pressed = (e: KeyboardEvent, specs: readonly string[]) => specs.some((s) =
  * means is the backend's to say). Enter or editor.run runs the query; editor.complete opens
  * the completion. A focus region of the editor scope, so those keys are its own here.
  */
-function JsonInput({ field, labelId, errorId, value, onChange, onRun, completion, focusRequest = 0 }: JsonInputProps) {
+function JsonInput({ field, labelId, errorId, value, onChange, onRun, completion, focusRequest = 0, onView }: JsonInputProps) {
+  const onViewRef = useRef(onView);
+  onViewRef.current = onView;
+  useEffect(() => () => onViewRef.current?.(null), []);
   const runRef = useRef(onRun);
   runRef.current = onRun;
   const completionRef = useRef(completion);
@@ -209,6 +214,7 @@ function JsonInput({ field, labelId, errorId, value, onChange, onRun, completion
       onChange={onChange}
       onCreateEditor={(view) => {
         viewRef.current = view;
+        onViewRef.current?.(view);
       }}
     />
   );
@@ -226,6 +232,35 @@ const fieldBox =
 const numberInput =
   "h-6.5 w-full min-w-0 rounded-md border border-pill-border bg-search px-2 font-mono text-sm text-text outline-none placeholder:text-text-2 focus-visible:focus-ring-inset aria-invalid:border-danger";
 const ICON = { size: 14, strokeWidth: 1.6, "aria-hidden": true } as const;
+
+/**
+ * A control that goes away while it holds the focus (Cancel once the page is in, Retry once
+ * the query runs again) hands the focus to `fallback` first: never to the page. Layout
+ * cleanup: the control is still there.
+ */
+export function useHandOffFocus<T extends HTMLElement>(fallback: () => void) {
+  const ref = useRef<T>(null);
+  const fb = useRef(fallback);
+  fb.current = fallback;
+  useLayoutEffect(() => {
+    const el = ref.current;
+    return () => {
+      if (el && el.contains(document.activeElement)) fb.current();
+    };
+  }, []);
+  return ref;
+}
+
+/** Cancel, shown while a page loads; going away with the focus, it hands it to `onFocusAway`. */
+function CancelButton({ onCancel, onFocusAway }: { onCancel: () => void; onFocusAway: () => void }) {
+  const ref = useHandOffFocus<HTMLButtonElement>(onFocusAway);
+  return (
+    <button ref={ref} type="button" className={btn} {...tip(S.cancelHint)} onClick={onCancel}>
+      <CircleStop {...ICON} />
+      <span>{S.cancel}</span>
+    </button>
+  );
+}
 
 interface Props {
   draft: QueryDraft;
@@ -278,6 +313,7 @@ export function QueryBar({
   const inputId = (f: QueryField) => `${id}-${f}`;
   const errorId = (f: QueryField) => (errors[f] ? `${id}-${f}-error` : undefined);
   const optionsId = `${id}-options`;
+  const filterView = useRef<EditorView | null>(null);
   const find = () => {
     const r = toQuery(draft);
     if ("errors" in r) onInvalid(r.errors);
@@ -297,7 +333,7 @@ export function QueryBar({
         {errors[f]}
       </p>
     ) : null;
-  const jsonField = (f: JsonField, extra?: { focusRequest?: number }) => (
+  const jsonField = (f: JsonField, extra?: { focusRequest?: number; onView?: (v: EditorView | null) => void }) => (
     <div className="min-w-0">
       <div className="flex items-start gap-2">
         <span id={labelId(f)} className="w-20 shrink-0 pt-1 text-right text-sm text-text-2">
@@ -313,6 +349,7 @@ export function QueryBar({
             onRun={find}
             completion={completion(f)}
             focusRequest={extra?.focusRequest}
+            onView={extra?.onView}
           />
         </div>
       </div>
@@ -328,7 +365,12 @@ export function QueryBar({
       className="flex shrink-0 flex-col gap-1.5 border-b border-sep bg-content px-3 py-2"
     >
       <div className="flex items-start gap-2">
-        <div className="min-w-0 flex-1">{jsonField("filter", { focusRequest: focusFilter })}</div>
+        <div className="min-w-0 flex-1">{jsonField("filter", {
+            focusRequest: focusFilter,
+            onView: (v) => {
+              filterView.current = v;
+            },
+          })}</div>
         <button
           type="button"
           className={btn}
@@ -344,12 +386,7 @@ export function QueryBar({
           <RotateCcw {...ICON} />
           <span>{S.reset}</span>
         </button>
-        {running && (
-          <button type="button" className={btn} {...tip(S.cancelHint)} onClick={onCancel}>
-            <CircleStop {...ICON} />
-            <span>{S.cancel}</span>
-          </button>
-        )}
+        {running && <CancelButton onCancel={onCancel} onFocusAway={() => filterView.current?.focus()} />}
         <button type="submit" className={findBtn} {...tip(S.findHint)}>
           <Play {...ICON} />
           <span>{S.find}</span>

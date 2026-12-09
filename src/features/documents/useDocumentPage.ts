@@ -4,6 +4,7 @@ import * as ipc from "../../lib/ipc";
 import { strings } from "../../lib/strings";
 import type { AppError, DocumentQuery, ObjectRef } from "../../lib/types";
 import {
+  type DocumentDetail,
   type DocumentTabState,
   type HeaderSort,
   type PageRequest,
@@ -17,6 +18,7 @@ import {
 } from "../../stores/documentTabs";
 import { useSettings } from "../../stores/settings";
 import { useWorkspaces } from "../../stores/workspaces";
+import { isKeyName } from "./fieldNames";
 
 /** The most documents a page reads (the settings' largest page size, the backend's cap too). */
 export const DOCUMENTS_PAGE_MAX = 5000;
@@ -103,7 +105,7 @@ function startCount(tabId: string, query: DocumentQuery) {
   const s = tabState(tabId);
   if (!s) return;
   const id = nextId();
-  store().update(tabId, () => ({ countId: id, countState: "counting", countInterrupted: false }));
+  store().update(tabId, () => ({ countId: id, countState: "counting", countInterrupted: false, countError: null }));
   Promise.resolve()
     .then(() => ipc.documentsCount(s.workspaceId, s.object, query))
     .then(
@@ -113,8 +115,13 @@ function startCount(tabId: string, query: DocumentQuery) {
       },
       (e) => {
         if (tabState(tabId)?.countId !== id) return;
-        const cancelled = toAppError(e).kind === "cancelled";
-        store().update(tabId, () => ({ countId: 0, countState: cancelled ? "cancelled" : "failed" }));
+        const err = toAppError(e);
+        const cancelled = err.kind === "cancelled";
+        store().update(tabId, () => ({
+          countId: 0,
+          countState: cancelled ? "cancelled" : "failed",
+          countError: cancelled ? null : err.message,
+        }));
       },
     );
 }
@@ -145,6 +152,61 @@ export function loadFields(tabId: string) {
     );
 }
 
+// ---- The detail panel's document: one `documentGet` at a time, the last one asked wins. ----
+
+function startDetail(tabId: string, id: string) {
+  const s = tabState(tabId);
+  if (!s) return;
+  const rid = nextId();
+  store().update(tabId, () => ({ detailId: rid, detailWanted: id, detail: { id, s: "loading" } }));
+  Promise.resolve()
+    .then(() => ipc.documentGet(s.workspaceId, s.object, id, "relaxedJson"))
+    .then(
+      (text) => settleDetail(tabId, rid, { id, s: "ready", text: String(text) }),
+      (e) => settleDetail(tabId, rid, { id, s: "failed", message: toAppError(e).message }),
+    );
+}
+
+function settleDetail(tabId: string, rid: number, detail: DocumentDetail) {
+  const cur = tabState(tabId);
+  // Dropped (tab closed), or no longer the read in flight (a Find, a cancel): not shown.
+  if (!cur || cur.detailId !== rid) return;
+  store().update(tabId, () => ({ detailId: 0, detail }));
+  // Another document was selected meanwhile: its turn.
+  if (cur.detailWanted !== null && cur.detailWanted !== detail.id) startDetail(tabId, cur.detailWanted);
+}
+
+/**
+ * The detail panel wants document `id` (a page's `ids[i]`). One `documentGet` per tab at a
+ * time: while one runs for another document, the stale one is cancelled when nothing else
+ * reads the collection (`documentsCancel` stops every read of it, the page's too), else the
+ * new one waits for it; either way only the last document asked for is loaded next, so
+ * moving through rows never leaves a read per row running. `retry`: ask again after a failure.
+ */
+export function wantDocument(tabId: string, id: string, retry = false) {
+  const s = tabState(tabId);
+  if (!s) return;
+  const d = s.detail;
+  const have =
+    d?.id === id && (d.s === "ready" || (d.s === "loading" && s.detailId !== 0) || (d.s === "failed" && !retry));
+  if (have) {
+    if (s.detailWanted !== id) store().update(tabId, () => ({ detailWanted: id }));
+    return;
+  }
+  if (s.detailId === 0) {
+    startDetail(tabId, id);
+    return;
+  }
+  store().update(tabId, () => ({ detailWanted: id }));
+  if (s.requestId === 0 && s.countId === 0 && s.fieldsId === 0) {
+    cancelQuietly(s);
+    startDetail(tabId, id);
+  }
+}
+
+/** The fields of the tab state that forget a detail read in flight (its answer is dropped). */
+const NO_DETAIL_READ = { detailId: 0, detail: null, detailWanted: null } as const;
+
 /** Runs `query` from its first document: what Find, Reset and a header click do. */
 function find(tabId: string, query: DocumentQuery, pageSize: number) {
   const s = tabState(tabId);
@@ -156,6 +218,7 @@ function find(tabId: string, query: DocumentQuery, pageSize: number) {
     countState: c.countId !== 0 ? "idle" : c.countState,
     countInterrupted: false,
     fieldsId: 0,
+    ...(c.detailId !== 0 ? NO_DETAIL_READ : {}),
     error: null,
     fieldErrors: {},
   }));
@@ -175,6 +238,10 @@ async function cancel(tabId: string) {
     countId: 0,
     countState: c.countId !== 0 ? "cancelled" : c.countState,
     fieldsId: 0,
+    // The document loading says it was stopped (Retry asks again), rather than loading forever.
+    ...(c.detailId !== 0 && c.detail
+      ? { detailId: 0, detailWanted: null, detail: { id: c.detail.id, s: "failed" as const, message: strings.documents.cancelled } }
+      : {}),
   }));
   try {
     await ipc.documentsCancel(s.workspaceId, s.object);
@@ -199,6 +266,8 @@ function interrupt(tabId: string) {
     countInterrupted: c.countId !== 0,
     countState: c.countId !== 0 ? "idle" : c.countState,
     fieldsId: 0,
+    // The panel asks for its document again when it is shown.
+    ...(c.detailId !== 0 ? NO_DETAIL_READ : {}),
   }));
 }
 
@@ -223,27 +292,15 @@ function resume(tabId: string, pageSize: number) {
 
 // ---- Header sort: the sort input rewritten with a document the user can read. ----
 
-/** A lone surrogate: no UTF-8 field name holds one, so such a name is not sent. */
-function hasLoneSurrogate(s: string): boolean {
-  for (let i = 0; i < s.length; i++) {
-    const c = s.charCodeAt(i);
-    if (c >= 0xd800 && c <= 0xdbff) {
-      const d = s.charCodeAt(i + 1);
-      if (d >= 0xdc00 && d <= 0xdfff) i++;
-      else return true;
-    } else if (c >= 0xdc00 && c <= 0xdfff) return true;
-  }
-  return false;
-}
-
 /**
  * The sort input a header click writes for `column`: `{ "<name>": 1 }` (or -1), the name
- * quoted as a JSON string whatever it holds (quotes, `$`, dots, line breaks, its length):
- * the text is valid and the backend decides what it accepts. Null for a name it cannot
- * stand for (a lone surrogate): that header does not sort.
+ * quoted as a JSON string whatever it holds (quotes, backslashes, line breaks, its length).
+ * Null for a name no key can stand for (`isKeyName`: empty, with a dot, starting with `$`):
+ * MongoDB would sort by a path or refuse an operator, so the arrow would lie; that header
+ * does not sort.
  */
 export function sortDocument(column: string, dir: "asc" | "desc"): string | null {
-  if (hasLoneSurrogate(column)) return null;
+  if (!isKeyName(column)) return null;
   return `{ ${JSON.stringify(column)}: ${dir === "asc" ? 1 : -1} }`;
 }
 
@@ -334,7 +391,13 @@ export function useDocumentPage(workspaceId: string, tabId: string, object: Obje
     const s = tabState(tabId);
     if (!s) return;
     if (readsInFlight(s)) cancelQuietly(s);
-    store().update(tabId, () => ({ countId: 0, fieldsId: 0, error: null, fieldErrors: {} }));
+    store().update(tabId, (c) => ({
+      countId: 0,
+      fieldsId: 0,
+      ...(c.detailId !== 0 ? NO_DETAIL_READ : {}),
+      error: null,
+      fieldErrors: {},
+    }));
     startPage(tabId, { query: s.applied, offset: s.offset, back: s.back, known: s.columns, recount: true }, pageSize);
   }, [tabId, pageSize]);
   const setDraft = useCallback(
@@ -377,6 +440,7 @@ export function useDocumentPage(workspaceId: string, tabId: string, object: Obje
     reload,
     cancel: useCallback(() => void cancel(tabId), [tabId]),
     loadFields: useCallback(() => loadFields(tabId), [tabId]),
+    wantDocument: useCallback((id: string, retry?: boolean) => wantDocument(tabId, id, retry), [tabId]),
     setDraft,
     setOptionsOpen,
     setFieldErrors,

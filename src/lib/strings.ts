@@ -2467,9 +2467,21 @@ export const strings = {
     noDocuments: "No documents",
     footerRange: (from: number, to: number, total: string) =>
       `${from.toLocaleString("en-US")}–${to.toLocaleString("en-US")} of ${total} documents`,
-    /** A count the backend capped (a filter, beyond the exact count threshold). */
+    /** A count the backend capped (counted up to the exact count threshold, no further). */
     countMoreThan: (n: number) => `more than ${n.toLocaleString("en-US")}`,
-    countFailed: "?",
+    /** The total of the bottom bar when there is no count. */
+    countNone: "?",
+    /** After the range: the count failed (its reason in the tooltip) or was stopped. */
+    countFailedNote: (text: string) => `${text} (count failed)`,
+    countFailedHint: (reason: string) => `The count failed: ${reason}`,
+    countCancelledNote: (text: string) => `${text} (count stopped)`,
+    /** A text cut for display (a long field name, a long count error). */
+    cutMark: "…",
+    /** A header click on a field no key can name: nothing is sorted, and this says why. */
+    notSortable: (name: string) =>
+      `"${name}" cannot be sorted from its header: MongoDB reads a field name that is empty, holds a dot or starts with $ as a path or an operator.`,
+    /** The header menu's entry for such a field, in place of the sort entries. */
+    notSortableMenu: "Not sortable (an empty name, a dot or a leading $)",
     /** The page stopped at its size cap before the page size: Next goes on after it. */
     truncated: (n: number) =>
       `This page holds ${n.toLocaleString("en-US")} ${n === 1 ? "document" : "documents"}: it reached its size limit. Next page goes on from there.`,

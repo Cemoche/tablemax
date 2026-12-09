@@ -212,8 +212,8 @@ test("the field sample is fetched once and bounded", async () => {
 test("a header click writes a sort document the user can read, quoting the name", () => {
   expect(sortDocument("total", "asc")).toBe('{ "total": 1 }');
   expect(sortDocument("total", "desc")).toBe('{ "total": -1 }');
-  // Names from the server: the text is valid JSON whatever they hold; the backend decides.
-  for (const name of ['a"b', "$where", "a.b", "line\nbreak", "back\\slash", "", "__proto__", "x".repeat(1024 * 1024)]) {
+  // Names from the server: the text is valid JSON whatever they hold.
+  for (const name of ['a"b', "line\nbreak", "back\\slash", "__proto__", "a$b", "x".repeat(1024 * 1024)]) {
     const text = sortDocument(name, "asc")!;
     const parsed = JSON.parse(text) as Record<string, number>;
     expect(Object.keys(parsed)).toEqual([name]);
@@ -222,6 +222,18 @@ test("a header click writes a sort document the user can read, quoting the name"
   // A name it cannot stand for (a lone surrogate): the header does not sort.
   expect(sortDocument("bad\ud800", "asc")).toBeNull();
   expect(nextHeaderSort("bad\udc00", "")).toBeNull();
+});
+
+test("R1: a field named a.b is not sortable from its header (the key would be the path a -> b)", () => {
+  expect(sortDocument("a.b", "asc")).toBeNull();
+  expect(nextHeaderSort("a.b", "")).toBeNull();
+});
+
+test("R1b: names starting with $ and the empty name are not sortable (the server refuses them)", () => {
+  for (const name of ["$x", "$where", ""]) {
+    expect(sortDocument(name, "asc")).toBeNull();
+    expect(nextHeaderSort(name, "")).toBeNull();
+  }
 });
 
 test("header clicks cycle ascending, descending, none", () => {
@@ -270,4 +282,86 @@ test("a Find pins a preview tab; the tab's own first run does not", async () => 
   expect(preview()).toBe(true);
   act(() => result.current.run(q({ filter: "{a: 1}" })));
   expect(preview()).toBe(false);
+});
+
+// ---- The detail panel's document ----
+
+test("one documentGet at a time: moving through deferred rows leaves one read running, the last row loads next", async () => {
+  vi.mocked(ipc.documentsPage).mockResolvedValue(page(1));
+  const reads = Array.from({ length: 5 }, () => deferred<string>());
+  for (const r of reads) vi.mocked(ipc.documentGet).mockReturnValueOnce(r.promise);
+  const { result } = renderHook(() => useDocumentPage("w1", "t1", orders));
+  await waitFor(() => expect(result.current.countState).toBe("done"));
+  // Nothing else reads the collection: each newer row cancels the stale read.
+  for (let i = 0; i < 5; i++) act(() => result.current.wantDocument(`id${i}`));
+  await waitFor(() => expect(ipc.documentGet).toHaveBeenCalledTimes(5));
+  expect(ipc.documentsCancel).toHaveBeenCalledTimes(4);
+  // The stale answers are dropped; the last row's is shown.
+  await act(async () => {
+    for (let i = 0; i < 4; i++) reads[i].resolve(`doc${i}`);
+  });
+  expect(result.current.detail).toEqual({ id: "id4", s: "loading" });
+  await act(async () => reads[4].resolve("doc4"));
+  expect(result.current.detail).toEqual({ id: "id4", s: "ready", text: "doc4" });
+  expect(result.current.detailId).toBe(0);
+});
+
+test("while the page loads, a newer row waits for the running read instead of cancelling the page", async () => {
+  vi.mocked(ipc.documentsPage).mockResolvedValueOnce(page(1));
+  const { result } = renderHook(() => useDocumentPage("w1", "t1", orders));
+  await waitFor(() => expect(result.current.countState).toBe("done"));
+  const first = deferred<string>();
+  vi.mocked(ipc.documentGet).mockReturnValueOnce(first.promise).mockResolvedValueOnce("doc3");
+  act(() => result.current.wantDocument("id1"));
+  const slowPage = deferred<DocumentPage>();
+  vi.mocked(ipc.documentsPage).mockReturnValueOnce(slowPage.promise);
+  act(() => result.current.next());
+  // Next does not cancel; wanting other rows while the page runs queues the last one only.
+  act(() => result.current.wantDocument("id2"));
+  act(() => result.current.wantDocument("id3"));
+  await waitFor(() => expect(ipc.documentGet).toHaveBeenCalledTimes(1));
+  expect(ipc.documentsCancel).not.toHaveBeenCalled();
+  await act(async () => first.resolve("doc1"));
+  await waitFor(() => expect(result.current.detail).toEqual({ id: "id3", s: "ready", text: "doc3" }));
+  expect(ipc.documentGet).toHaveBeenCalledTimes(2);
+  expect(vi.mocked(ipc.documentGet).mock.calls[1][2]).toBe("id3");
+});
+
+test("a Find and a closed tab drop the detail read in flight", async () => {
+  vi.mocked(ipc.documentsPage).mockResolvedValue(page(1));
+  const { result } = renderHook(() => useDocumentPage("w1", "t1", orders));
+  await waitFor(() => expect(result.current.countState).toBe("done"));
+  const read = deferred<string>();
+  vi.mocked(ipc.documentGet).mockReturnValueOnce(read.promise);
+  act(() => result.current.wantDocument("id1"));
+  act(() => result.current.run(q({ filter: "{a: 1}" })));
+  expect(ipc.documentsCancel).toHaveBeenCalledWith("w1", orders);
+  await act(async () => read.resolve("late"));
+  expect(result.current.detail).toBeNull();
+  vi.mocked(ipc.documentsCancel).mockClear();
+  vi.mocked(ipc.documentGet).mockReturnValueOnce(new Promise(() => {}));
+  await waitFor(() => expect(result.current.loading).toBe(false));
+  act(() => result.current.wantDocument("id2"));
+  act(() => useDocumentTabs.getState().drop("t1"));
+  expect(ipc.documentsCancel).toHaveBeenCalledWith("w1", orders);
+});
+
+test("Cancel while the count runs stops it: cancelled, not counting for ever", async () => {
+  vi.mocked(ipc.documentsPage).mockResolvedValueOnce(page(300));
+  vi.mocked(ipc.documentsCount).mockReturnValueOnce(new Promise(() => {}));
+  const { result } = renderHook(() => useDocumentPage("w1", "t1", orders));
+  await waitFor(() => expect(result.current.countState).toBe("counting"));
+  vi.mocked(ipc.documentsPage).mockReturnValueOnce(new Promise(() => {}));
+  act(() => result.current.next());
+  await act(async () => result.current.cancel());
+  expect(result.current.countState).toBe("cancelled");
+  expect(result.current.loading).toBe(false);
+});
+
+test("a failed count keeps its reason", async () => {
+  vi.mocked(ipc.documentsPage).mockResolvedValueOnce(page(1));
+  vi.mocked(ipc.documentsCount).mockRejectedValueOnce({ kind: "query", message: "not authorized" });
+  const { result } = renderHook(() => useDocumentPage("w1", "t1", orders));
+  await waitFor(() => expect(result.current.countState).toBe("failed"));
+  expect(result.current.countError).toBe("not authorized");
 });
