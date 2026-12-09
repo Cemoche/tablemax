@@ -15,6 +15,7 @@ use crate::driver::ddl::{AlterOp, StructureOutcome, StructurePreview};
 use crate::driver::dml::{ApplyOutcome, RowChange, RowKey};
 use crate::driver::graph::SchemaGraph;
 use crate::driver::meta::TableInfo;
+use crate::driver::processes::{KillAction, KillOutcome, KillStatement, KillTarget, ProcessList};
 use crate::driver::query::{Filter, FilterCombine, WherePreview};
 use crate::driver::{DbObject, ObjectRef, PageRequest, ResultSet, RowCount};
 use crate::error::{AppError, AppResult, ErrorKind};
@@ -537,6 +538,47 @@ pub async fn schema_graph(
 ) -> AppResult<SchemaGraph> {
     ensure_diagrams_enabled(crate::flags::experimental("diagrams"))?;
     state.schema_graph(&session_id, schema.as_deref()).await
+}
+
+// ---- Process List: on a dedicated SQL session (`sql_session_open`), never the browse one.
+
+/// The server's processes, without the list's own session (`Invalid` on SQLite).
+#[tauri::command]
+pub async fn processes_list(
+    state: State<'_, SessionManager>,
+    session_id: String,
+) -> AppResult<ProcessList> {
+    state.processes_list(&session_id).await
+}
+
+/// The exact statements `processes_kill` would send for `targets`, for the confirmation
+/// (nothing is sent).
+#[tauri::command]
+pub async fn processes_kill_sql(
+    state: State<'_, SessionManager>,
+    session_id: String,
+    targets: Vec<KillTarget>,
+    action: KillAction,
+) -> AppResult<Vec<KillStatement>> {
+    state
+        .processes_kill_sql(&session_id, &targets, action)
+        .await
+}
+
+/// Kills `targets`, each independently, behind the safe mode guard; `approved` is the
+/// statements the confirmation showed (`processes_kill_sql`'s `sql`, in order).
+#[tauri::command]
+pub async fn processes_kill(
+    state: State<'_, SessionManager>,
+    session_id: String,
+    targets: Vec<KillTarget>,
+    action: KillAction,
+    confirmed: bool,
+    approved: Option<Vec<String>>,
+) -> AppResult<Vec<KillOutcome>> {
+    state
+        .processes_kill(&session_id, &targets, action, confirmed, approved.as_deref())
+        .await
 }
 
 fn settings_path(app: &AppHandle) -> AppResult<PathBuf> {
