@@ -261,3 +261,27 @@ test("no_secret_in_role_grants: fields the wire types do not name are nowhere in
   // Only the two parts of the identity went back to the backend.
   for (const [, sent] of vi.mocked(ipc.userDetail).mock.calls) expect(Object.keys(sent).sort()).toEqual(["host", "name"]);
 });
+
+test("unreadable_memberships: an admin option that is not a boolean reads Unknown; malformed entries are counted, never 'none'", () => {
+  const detail = detailFrom(
+    { name: "app", host: null },
+    { memberOf: [{ role: { name: "readers", host: null }, admin: "yes" }, { role: 5 }], members: [null] },
+  );
+  render(<RolesPanel detail={detail} accounts={[summary("readers", null, { kind: "role" })]} onPick={() => {}} />);
+  expect(sectionRows(S.memberOf)).toEqual([["readers", S.kind.role, S.unknownValue]]);
+  expect(within(screen.getByRole("region", { name: S.memberOf })).getByText(S.rowsUnreadable(1))).toBeVisible();
+  // "Members" got one entry it could not read: not "No account is a member of this one".
+  const members = screen.getByRole("region", { name: S.members });
+  expect(within(members).getByText(S.rowsUnreadable(1))).toBeVisible();
+  expect(within(members).getByText(S.rolesNotRead)).toBeVisible();
+  expect(within(members).queryByText(S.noMembers)).toBeNull();
+});
+
+test("memberships past 5,000 are reachable: the window covers every one received", () => {
+  const grants = Array.from({ length: 6000 }, (_, i) => grant(`m${i}`, null));
+  const detail = detailFrom({ name: "big", host: null }, { kind: "role", members: grants });
+  render(<RolesPanel detail={detail} accounts={[]} onPick={() => {}} />);
+  const members = screen.getByRole("region", { name: S.members });
+  expect(within(members).getByText(S.rowsShown(1, MAX_SHOWN_ROLE_GRANTS, 6000))).toHaveAttribute("role", "status");
+  expect(within(members).queryByText(S.grantsCut(MAX_ROLE_GRANTS))).toBeNull();
+}, 60_000);

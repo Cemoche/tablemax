@@ -17,6 +17,7 @@ import {
   limitationNote,
   limitationsOf,
   sameAccount,
+  serverFlavor,
   shownHost,
   shownMessage,
   shownName,
@@ -48,8 +49,12 @@ const tabIdle = "border-transparent text-text-2 hover:bg-row-b";
 const badge = "shrink-0 rounded-sm border border-current px-1 text-xs";
 
 interface Props {
-  /** The workspace (a connection, whatever its panes show) whose server is read. */
-  workspace: Pick<Workspace, "id" | "name">;
+  /**
+   * The workspace (a connection, whatever its panes show) whose server is read. Its dialect
+   * and server version say which server family it is, for what the Privileges tab says its
+   * reader leaves out.
+   */
+  workspace: Pick<Workspace, "id" | "name"> & Partial<Pick<Workspace, "dialect" | "serverVersion">>;
   onClose: () => void;
 }
 
@@ -86,6 +91,9 @@ export function UsersDialog({ workspace, onClose }: Props) {
   const tabId = (t: DetailTab) => `${tabsId}-tab-${t}`;
   const panelId = `${tabsId}-panel`;
   const listRef = useRef<HTMLDivElement>(null);
+  const filterRef = useRef<HTMLInputElement>(null);
+  const panelRef = useRef<HTMLDivElement>(null);
+  const flavor = serverFlavor(workspace.dialect, workspace.serverVersion);
   /** The tab shown: kept while the dialog is open, whatever account is selected. */
   const [tab, setTab] = useState<DetailTab>("general");
   /** The Privileges tab's filters, kept the same way (one filter followed across accounts). */
@@ -387,7 +395,15 @@ export function UsersDialog({ workspace, onClose }: Props) {
           <p role="alert" className="break-words text-danger-text">
             {detailError.kind === "notFound" ? S.detailNotFound : S.detailFailed(shownMessage(detailError.message))}
           </p>
-          <button type="button" className={button} onClick={retryDetail}>
+          <button
+            type="button"
+            className={button}
+            onClick={() => {
+              // The button goes away with the error: the focus stays in the tab, not on <body>.
+              panelRef.current?.focus();
+              retryDetail();
+            }}
+          >
             {S.retry}
           </button>
         </div>
@@ -445,6 +461,7 @@ export function UsersDialog({ workspace, onClose }: Props) {
           <section aria-label={S.accounts} className="flex w-80 shrink-0 flex-col border-r border-sep">
             <div className="flex shrink-0 flex-col gap-2 border-b border-sep px-3 py-2">
               <input
+                ref={filterRef}
                 type="text"
                 autoFocus
                 spellCheck={false}
@@ -471,7 +488,15 @@ export function UsersDialog({ workspace, onClose }: Props) {
                 <p role="alert" className="break-words text-danger-text">
                   {S.loadFailed(shownMessage(error.message))}
                 </p>
-                <button type="button" className={button} onClick={reload}>
+                <button
+                  type="button"
+                  className={button}
+                  onClick={() => {
+                    // The button goes away with the error: the focus goes to the filter, not to <body>.
+                    filterRef.current?.focus();
+                    reload();
+                  }}
+                >
                   {S.retry}
                 </button>
               </div>
@@ -544,6 +569,7 @@ export function UsersDialog({ workspace, onClose }: Props) {
                   ))}
                 </div>
                 <div
+                  ref={panelRef}
                   role="tabpanel"
                   id={panelId}
                   aria-labelledby={tabId(tab)}
@@ -556,6 +582,7 @@ export function UsersDialog({ workspace, onClose }: Props) {
                   {tab === "privileges" && detail && (
                     <PrivilegesPanel
                       detail={detail}
+                      flavor={flavor}
                       scope={privilegeScope}
                       onScope={setPrivilegeScope}
                       text={privilegeText}

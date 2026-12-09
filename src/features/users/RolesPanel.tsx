@@ -1,13 +1,15 @@
 import { useId, useMemo } from "react";
 import { strings } from "../../lib/strings";
 import { tipIfCut } from "../../lib/tooltip";
-import type { AccountRef, AccountSummary, RoleGrant } from "../../lib/types";
+import type { AccountRef, AccountSummary } from "../../lib/types";
 import {
   type AccountDetailRead,
   MAX_ROLE_GRANTS,
   MAX_SHOWN_ROLE_GRANTS,
+  type RoleGrantRead,
   accountIndex,
   accountSaid,
+  flagLabel,
   kindLabel,
   limitationNote,
   limitationsOf,
@@ -54,8 +56,10 @@ function Identity({ account }: { account: AccountRef }) {
 interface GrantsProps {
   title: string;
   column: string;
-  grants: RoleGrant[];
+  grants: RoleGrantRead[];
   cut: boolean;
+  /** Entries the server sent in a form this version cannot read: counted and said. */
+  unreadable: number;
   /** `rolesHidden`: an empty list says "could not be read", never "none". */
   hidden: boolean;
   empty: string;
@@ -64,7 +68,7 @@ interface GrantsProps {
 }
 
 /** One direction of the memberships: a heading, a table (role or member, its type, the admin option in words). */
-function Grants({ title, column, grants, cut, hidden, empty, find, onPick }: GrantsProps) {
+function Grants({ title, column, grants, cut, unreadable, hidden, empty, find, onPick }: GrantsProps) {
   const headingId = useId();
   const w = useRowWindow(grants, MAX_SHOWN_ROLE_GRANTS);
   const rows = grants.slice(w.start, w.end);
@@ -74,8 +78,9 @@ function Grants({ title, column, grants, cut, hidden, empty, find, onPick }: Gra
         {title}
       </h4>
       {cut && <p className={note}>{S.grantsCut(MAX_ROLE_GRANTS)}</p>}
+      {unreadable > 0 && <p className={note}>{S.rowsUnreadable(unreadable)}</p>}
       {grants.length === 0 ? (
-        <p className={note}>{hidden ? S.rolesNotRead : empty}</p>
+        <p className={note}>{hidden || unreadable > 0 ? S.rolesNotRead : empty}</p>
       ) : (
         <table aria-labelledby={headingId} className="w-full table-fixed border-collapse text-sm">
           <colgroup>
@@ -120,7 +125,7 @@ function Grants({ title, column, grants, cut, hidden, empty, find, onPick }: Gra
                       {listed?.system && <span className={badge}>{S.system}</span>}
                     </span>
                   </td>
-                  <td className={cell}>{g.admin ? S.yes : S.no}</td>
+                  <td className={cell}>{flagLabel(g.admin)}</td>
                 </tr>
               );
             })}
@@ -163,6 +168,7 @@ export function RolesPanel({ detail, accounts, onPick }: Props) {
         column={S.roleColumn}
         grants={detail.memberOf}
         cut={detail.memberOfCut}
+        unreadable={detail.memberOfUnreadable}
         hidden={hidden}
         empty={S.noMemberOf}
         find={find}
@@ -173,6 +179,7 @@ export function RolesPanel({ detail, accounts, onPick }: Props) {
         column={S.memberColumn}
         grants={detail.members}
         cut={detail.membersCut}
+        unreadable={detail.membersUnreadable}
         hidden={hidden}
         empty={S.noMembers}
         find={find}

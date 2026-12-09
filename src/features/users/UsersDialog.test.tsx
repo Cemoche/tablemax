@@ -1,4 +1,4 @@
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useRef } from "react";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
@@ -938,4 +938,38 @@ test("a limitation of the account this version does not know is said above the t
   expect(within(detailPane()).getAllByText(S.rolesNotRead)).toHaveLength(2);
   await showTab(user, S.tabs.general);
   expect(within(detailPane()).getByText(S.noAttributesRead)).toBeVisible();
+});
+
+test("retry_keeps_the_focus_in_the_dialog: the Retry pressed goes away with its error, the focus goes to the tab or the filter", async () => {
+  vi.mocked(ipc.userDetail).mockRejectedValueOnce({ kind: "connection", message: "down" });
+  const { user } = await open();
+  await within(detailPane()).findByRole("alert");
+  const panel = await showTab(user, S.tabs.privileges);
+  const retry = within(panel).getByRole("button", { name: S.retry });
+  await user.click(retry);
+  await waitFor(() => expect(within(detailPane()).getByRole("tabpanel")).toHaveTextContent(S.noPrivileges));
+  expect(document.activeElement).not.toBe(document.body);
+  expect(within(detailPane()).getByRole("tabpanel", { name: S.tabs.privileges })).toHaveFocus();
+  // The list's Retry: the focus goes to the filter.
+  cleanup();
+  vi.mocked(ipc.usersList).mockRejectedValueOnce({ kind: "connection", message: "down" });
+  const second = await open();
+  await second.user.click(await screen.findByRole("button", { name: S.retry }));
+  await waitFor(() => expect(options()).toHaveLength(4));
+  expect(screen.getByRole("textbox", { name: S.filter })).toHaveFocus();
+});
+
+test("the server family comes from the workspace: a MariaDB server reads MariaDB's 'not included' line", async () => {
+  const user = userEvent.setup();
+  Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+  render(
+    <UsersDialog
+      workspace={{ ...workspace, dialect: "mySql", serverVersion: "11.4.4-MariaDB-ubu2404" }}
+      onClose={() => {}}
+    />,
+  );
+  await waitFor(() => expect(options()).toHaveLength(4));
+  await showTab(user, S.tabs.privileges);
+  expect(await within(detailPane()).findByText(S.notIncluded.mariadb)).toBeVisible();
+  expect(within(detailPane()).queryByText(S.notIncluded.mysql)).toBeNull();
 });

@@ -26,14 +26,18 @@ export function useRowWindow<T>(items: readonly T[], size: number) {
 }
 
 /**
- * "Showing X to Y of N", with Previous and Next, when not every item is drawn. The buttons
- * stay in place (off at either end, still focusable) so the keyboard is not thrown out.
+ * "Showing X to Y of N", with Previous and Next, when not every item is drawn. The text is a
+ * polite live region: Previous / Next change what is drawn, and a screen reader hears which
+ * rows it now shows. The buttons stay in place (off at either end, still focusable) so the
+ * keyboard is not thrown out.
  */
 export function RowWindowNav({ window: w }: { window: ReturnType<typeof useRowWindow> }) {
   if (w.total <= w.end - w.start) return null;
   return (
     <div className="flex shrink-0 flex-wrap items-center gap-2 py-1">
-      <p className={`min-w-0 flex-1 ${note}`}>{S.rowsShown(w.start + 1, w.end, w.total)}</p>
+      <p role="status" className={`min-w-0 flex-1 ${note}`}>
+        {S.rowsShown(w.start + 1, w.end, w.total)}
+      </p>
       <button type="button" className={smallButton} {...softDisabled(w.start === 0, w.previous)}>
         {S.previousRows}
       </button>
