@@ -180,6 +180,10 @@ export const strings = {
     statementLabel: (n: number) => `Statement ${n}`,
     confirmRun: "Run",
     confirmCancel: "Cancel",
+    /** A hidden or text-reordering character of a statement, drawn as a marked escape. */
+    hiddenChar: (codePoint: string) => `hidden character ${codePoint}`,
+    hiddenCharsShown:
+      "These statements hold hidden or text-reordering characters: each is shown as a marked escape, in a dashed box. What runs holds the characters themselves.",
   },
   windowTitle: { separator: " — " },
   driver: {
@@ -188,6 +192,7 @@ export const strings = {
     mariaDb: "MariaDB",
     sqlite: "SQLite",
     sqlServer: "SQL Server",
+    clickHouse: "ClickHouse",
     mongoDb: "MongoDB",
     redis: "Redis",
   },
@@ -496,6 +501,8 @@ export const strings = {
     formatFailed: "Could not format: the SQL could not be parsed",
     // Plan 4 review fixes.
     formatDelimiter: "Formatting is not available for scripts with DELIMITER lines",
+    formatClickHouse:
+      "Formatting is not available for INSERT statements with inline data or for nested block comments",
   },
   sidebar: {
     label: "Sidebar",
@@ -1100,6 +1107,83 @@ export const strings = {
     // Task 13
     changes: {
       label: "Structure changes",
+      title: (n: number) => `Structure changes (${n.toLocaleString("en-US")})`,
+      listLabel: "Changes to commit",
+      badge: {
+        addColumn: "Add column",
+        alterColumn: "Change column",
+        dropColumn: "Drop column",
+        addIndex: "Add index",
+        dropIndex: "Drop index",
+        renameTable: "Rename table",
+      },
+      /** What a change does, in words (names and typed fragments are shown as text, cut). */
+      renamedTo: (name: string) => `rename to ${name}`,
+      typeTo: (type: string) => `type ${type}`,
+      nullable: "NULL allowed",
+      notNull: "NOT NULL",
+      defaultTo: (expression: string) => `default ${expression}`,
+      defaultNull: "default NULL",
+      noDefault: "no default",
+      commentSet: "comment changed",
+      commentCleared: "comment removed",
+      indexOn: (columns: string) => `on ${columns}`,
+      unique: "unique",
+      tableTo: (from: string, to: string) => `${from} to ${to}`,
+      detailSeparator: ", ",
+      /** A name or typed fragment cut for display. */
+      ellipsis: "…",
+      undo: "Undo",
+      undoLabel: (badge: string, name: string) => `Undo: ${badge} ${name}`,
+      /** A destructive change says so in words next to its icon, never by colour alone. */
+      dropsData: "Destructive: deletes the column and its data",
+      mayLoseData: "May lose data: the server's SQL mode is not strict, so values that do not fit the new type are cut silently",
+      refused: (reason: string) => `Refused: ${reason}`,
+      sqlTitle: "SQL of the commit",
+      sqlLabel: "Statements the commit will run",
+      statementLabel: (n: number) => `Statement ${n.toLocaleString("en-US")}`,
+      sqlPending: "Reading the table and planning the SQL…",
+      /** Announced once per preview (a polite live region). */
+      sqlReady: (n: number) =>
+        `SQL ready: ${n.toLocaleString("en-US")} ${n === 1 ? "statement" : "statements"}. Nothing has run yet.`,
+      allOrNothing: "All statements run in one transaction: all or nothing.",
+      /** Said next to `safety.hiddenCharsShown` when the SQL holds hidden characters. */
+      copyKeepsHidden: "Copy SQL copies them as they are.",
+      /** The columns of an added index past the ones listed. */
+      moreColumns: (n: number) => `and ${n.toLocaleString("en-US")} more`,
+      copy: "Copy SQL",
+      copied: "Copied",
+      copyFailed: "Could not copy to the clipboard",
+      previewFailed: (message: string) => `Could not plan the SQL: ${message}`,
+      retry: "Retry",
+      notesLabel: "Notes from the database",
+      notes: {
+        tableRebuild:
+          "SQLite cannot make these changes in place: the table is rebuilt (a new table is created, the rows are copied, then it replaces the old one). This can take a while on a large table.",
+        nonTransactional:
+          "These statements do not run in one transaction: if one fails, the ones before it stay applied.",
+        notStrictSqlMode:
+          "The server's SQL mode is not strict: a type change may cut or change stored values without an error.",
+        indexesAffected: (names: string) => `Dropping a column also drops these indexes: ${names}`,
+        /** A note of a kind this version cannot explain: said, with its kind, never hidden. */
+        unknown: (kind: string) => `The database reports something this version cannot explain (${kind}).`,
+        /** The names past the ones listed. */
+        moreNames: (n: number) => `and ${n.toLocaleString("en-US")} more`,
+        nameSeparator: ", ",
+      },
+      /** Commit is off until the SQL of the changes as they are now is on screen. */
+      previewFirst: "Commit is available once the SQL of these changes is shown below.",
+      /** The backend planned different statements than the ones shown: nothing ran. */
+      tableChanged:
+        "The table changed since this SQL was planned, so nothing was committed. Review the new SQL below, then commit again.",
+      /** `tab`: the title of the tab holding them (null: not known); it may be in the other pane. */
+      rowChangesElsewhere: (tab: string | null, otherPane: boolean) =>
+        `${tab === null ? "Another tab" : `The tab "${tab}"`}${otherPane ? " in the other pane" : ""} has pending row changes for this table: commit or discard them there first.`,
+      structureCommitRunning: "The structure of this table is being changed: wait for that commit to end.",
+      /** Never "failed" nor "done": the connection was lost while the commit ran. */
+      outcomeUnknown:
+        "The connection was lost during the commit: the structure changes may or may not have been applied. The structure is read again; check it, then reload the table before committing again.",
+      nothingApplied: "Nothing was applied; the changes are still pending.",
     },
     // Task 14
     columns: {
