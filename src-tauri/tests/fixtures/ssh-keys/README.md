@@ -2,8 +2,9 @@
 
 Every key here was generated with `ssh-keygen` for TableMax's tests only and is used nowhere
 else: it is test material, not a secret (like the fake passwords listed in `CLAUDE.md`). The
-private-key check `scripts/check-no-secrets.sh` skips `src-tauri/tests/fixtures/`. Each file
-starts with a comment saying the same; the key loader ignores text before the `BEGIN` line.
+private-key check `scripts/check-no-secrets.sh` skips `src-tauri/tests/fixtures/`. Each private
+key file starts with a comment saying the same (the key loader ignores text before the `BEGIN`
+line); the keys' comment is `tablemax-test-516-fake`.
 
 | File | Key | Why |
 |---|---|---|

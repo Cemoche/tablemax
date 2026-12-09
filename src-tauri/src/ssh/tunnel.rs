@@ -655,7 +655,7 @@ mod tests {
                                     .entry(format!("{:?}: {what}", e.kind))
                                     .or_default() += 1;
                                 if let Some(keep) = &keep {
-                                    std::fs::copy(&path, keep.join(&name)).unwrap();
+                                    std::fs::copy(&path, keep.join(name)).unwrap();
                                 }
                             }
                             let _ = std::fs::remove_file(&path);
