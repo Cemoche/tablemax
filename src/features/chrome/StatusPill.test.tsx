@@ -332,8 +332,8 @@ test("a click opens the connection popover: details, Edit, Reconnect, Disconnect
   expect(value(p.user)).toBe("postgres");
   expect(value(p.database)).toBe("tablemax_demo");
   expect(value(p.tls)).toBe(strings.ssl.modes.prefer);
-  // Connected: nothing to reconnect.
-  expect(within(dialog).getByRole("button", { name: p.reconnect })).toBeDisabled();
+  // Connected: Reconnect reconnects it in place (#123).
+  expect(within(dialog).getByRole("button", { name: p.reconnect })).toBeEnabled();
 
   await user.click(within(dialog).getByRole("button", { name: p.edit }));
   expect(onEdit).toHaveBeenCalledWith(cfg());
@@ -352,6 +352,21 @@ test("Escape closes the popover and gives the focus back to the pill", async () 
   await user.keyboard("{Escape}");
   expect(screen.queryByRole("dialog")).toBeNull();
   expect(pill()).toHaveFocus();
+});
+
+test("a connected workspace is reconnected in place from the popover (#123); not while connecting", async () => {
+  const user = userEvent.setup();
+  const w = ws();
+  useWorkspaces.setState({ workspaces: [w], connectRequest: null });
+  const { rerender } = render(<StatusPill workspace={w} />);
+  await user.click(pill());
+  await user.click(screen.getByRole("button", { name: p.reconnect }));
+  expect(useWorkspaces.getState().connectRequest).toEqual({ workspaceId: "w1", live: true });
+  expect(screen.queryByRole("dialog")).toBeNull();
+  rerender(<StatusPill workspace={ws({ status: "connecting" })} />);
+  await user.click(pill());
+  expect(screen.getByRole("button", { name: p.reconnect })).toBeDisabled();
+  useWorkspaces.setState({ connectRequest: null });
 });
 
 test("a disconnected workspace can be reconnected from the popover", async () => {
