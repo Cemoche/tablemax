@@ -50,7 +50,10 @@
 //!   was run on each.
 //!
 //! When the relay cannot reach the server, the driver only sees its local connection
-//! close, so the relay keeps the reason ([`OneShot::take_failure`]).
+//! close, so the relay keeps the reason ([`OneShot::take_failure`]); so it does when it
+//! cannot accept connections (out of file descriptors…), which it retries a few times,
+//! waiting longer each time ([`AcceptRetry`]), before it gives up, and when the
+//! forwarding fails.
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::pin::Pin;
@@ -74,6 +77,54 @@ pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Connections a relay's listener may hold before they are accepted: the driver's must
 /// find room behind those of other programs, which are accepted only to be dropped.
 const BACKLOG: u32 = 128;
+
+/// Failures of `accept` in a row after which a listener stops accepting (see
+/// [`AcceptRetry`]).
+pub const MAX_ACCEPT_FAILURES: u32 = 6;
+/// The wait after the first failure of `accept`; it doubles after each failure in a row
+/// (at most 800 ms, about 1.5 s in all before giving up).
+const ACCEPT_RETRY_FIRST: Duration = Duration::from_millis(50);
+
+/// The failures of a listener's `accept` in a row. A failure that only concerns one
+/// connection (reset or aborted before it was accepted) is not counted: the next accept
+/// is another connection. Any other one (out of file descriptors, of memory) comes back at
+/// once on the next try, with the same connection still queued: waiting longer each time,
+/// and giving up after [`MAX_ACCEPT_FAILURES`], keeps such a loop from spinning the CPU
+/// or going on unseen.
+#[derive(Debug, Default)]
+pub struct AcceptRetry {
+    failures: u32,
+}
+
+/// What to do after a failed `accept`.
+#[derive(Debug, PartialEq, Eq)]
+pub enum AcceptNext {
+    /// Accept again right away (the failure concerned one connection).
+    Now,
+    /// Accept again after this wait.
+    After(Duration),
+    /// Stop accepting: the failure lasts.
+    GiveUp,
+}
+
+impl AcceptRetry {
+    /// After a connection was accepted.
+    pub fn accepted(&mut self) {
+        self.failures = 0;
+    }
+
+    /// After `accept` failed with `e`.
+    pub fn failed(&mut self, e: &io::Error) -> AcceptNext {
+        if gone(e) {
+            return AcceptNext::Now;
+        }
+        self.failures += 1;
+        if self.failures >= MAX_ACCEPT_FAILURES {
+            return AcceptNext::GiveUp;
+        }
+        AcceptNext::After(ACCEPT_RETRY_FIRST.saturating_mul(1 << (self.failures - 1)))
+    }
+}
 
 /// A connection to the server that counts its bytes.
 pub enum ServerStream {
@@ -254,6 +305,14 @@ fn record(failure: &Failure, e: AppError) {
         .get_or_insert(e);
 }
 
+/// What the driver is told when the relay could not accept connections.
+fn cannot_accept(why: &io::Error) -> AppError {
+    AppError::new(
+        ErrorKind::Connection,
+        format!("this app's local relay could not accept the connection: {why}"),
+    )
+}
+
 /// What the driver is told when the relay could not find out whose connection it got.
 fn unverified(why: io::Error) -> AppError {
     AppError::new(
@@ -333,6 +392,9 @@ async fn relay_one(
             return hold(listener, cancelled).await;
         }
     };
+    let mut retry = AcceptRetry::default();
+    // Why the last accept failed: the driver's connection may be the one left queued.
+    let mut last_failure = None;
     // The driver's connection: the first one whose other end this process holds.
     let mut sock = loop {
         let accepted = tokio::select! {
@@ -343,16 +405,37 @@ async fn relay_one(
             _ = &mut cancelled => return,
             // Nobody of this process came in time (the drivers give up after the same
             // delay): nothing will be forwarded any more.
-            _ = &mut waited => return hold(listener, cancelled).await,
+            _ = &mut waited => {
+                if let Some(e) = last_failure {
+                    record(&failure, cannot_accept(&e));
+                }
+                return hold(listener, cancelled).await;
+            }
         };
         let (sock, from) = match accepted {
-            Ok(accepted) => accepted,
-            // A connection that was gone before it was accepted: the next one.
-            Err(e) if gone(&e) => continue,
-            Err(_) => {
-                // Other failures (e.g. too many open files): back off a little.
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                continue;
+            Ok(accepted) => {
+                retry.accepted();
+                accepted
+            }
+            Err(e) => {
+                let next = retry.failed(&e);
+                last_failure = Some(e);
+                let wait = match next {
+                    // A connection that was gone before it was accepted: the next one.
+                    AcceptNext::Now => continue,
+                    AcceptNext::After(wait) => wait,
+                    AcceptNext::GiveUp => {
+                        if let Some(e) = last_failure {
+                            record(&failure, cannot_accept(&e));
+                        }
+                        return hold(listener, cancelled).await;
+                    }
+                };
+                tokio::select! {
+                    biased;
+                    _ = &mut cancelled => return,
+                    () = tokio::time::sleep(wait) => continue,
+                }
             }
         };
         // `from` and `local` as the listener knows them: a connection already reset can
@@ -377,7 +460,16 @@ async fn relay_one(
     let _ = sock.set_nodelay(true);
     match route.connect().await {
         Ok((mut server, _)) => {
-            let _ = forward(&mut sock, &mut server).await;
+            if let Err(e) = forward(&mut sock, &mut server).await {
+                // Read by the driver's connect if it was still in progress.
+                record(
+                    &failure,
+                    AppError::new(
+                        ErrorKind::Connection,
+                        format!("the connection through this app's local relay failed: {e}"),
+                    ),
+                );
+            }
         }
         // Recorded before `sock` drops, so the driver's error comes after it.
         Err(e) => record(&failure, e),
@@ -395,18 +487,34 @@ fn gone(e: &io::Error) -> bool {
 /// Keeps the port of a relay that forwards nothing any more until the driver is done
 /// with it (the `OneShot` is dropped): no other program can listen there meanwhile, and
 /// whatever still connects is closed at once (the driver, if it comes now, fails instead
-/// of waiting).
+/// of waiting). Accept failures are retried as in [`relay_one`]; once it gives up, the
+/// port is only held.
 async fn hold(listener: TcpListener, mut cancelled: oneshot::Receiver<()>) {
+    let mut retry = AcceptRetry::default();
     loop {
+        let late = tokio::select! {
+            biased;
+            _ = &mut cancelled => return,
+            late = listener.accept() => late,
+        };
+        let wait = match late {
+            Ok(_) => {
+                retry.accepted();
+                continue;
+            }
+            Err(e) => match retry.failed(&e) {
+                AcceptNext::Now => continue,
+                AcceptNext::After(wait) => wait,
+                AcceptNext::GiveUp => {
+                    let _ = cancelled.await;
+                    return;
+                }
+            },
+        };
         tokio::select! {
             biased;
             _ = &mut cancelled => return,
-            late = listener.accept() => {
-                // Per-connection failures (e.g. too many open files): back off a little.
-                if late.is_err() {
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                }
-            }
+            () = tokio::time::sleep(wait) => {}
         }
     }
 }
@@ -800,6 +908,83 @@ mod tests {
         assert!(
             e.message
                 .starts_with(&format!("cannot connect to 127.0.0.1:{port}: ")),
+            "{}",
+            e.message
+        );
+    }
+
+    /// Lasting accept failures are retried less and less often, then given up; failures
+    /// of one connection are not counted; a success starts over.
+    #[test]
+    fn accept_failures_back_off_then_give_up() {
+        let lasting = io::Error::from_raw_os_error(24); // EMFILE / too many open files
+        let mut retry = AcceptRetry::default();
+        let waits: Vec<AcceptNext> = (0..MAX_ACCEPT_FAILURES)
+            .map(|_| retry.failed(&lasting))
+            .collect();
+        let ms = |n| AcceptNext::After(Duration::from_millis(n));
+        assert_eq!(
+            waits,
+            [
+                ms(50),
+                ms(100),
+                ms(200),
+                ms(400),
+                ms(800),
+                AcceptNext::GiveUp
+            ]
+        );
+        let mut retry = AcceptRetry::default();
+        for _ in 0..100 {
+            let reset = io::Error::from(io::ErrorKind::ConnectionAborted);
+            assert_eq!(retry.failed(&reset), AcceptNext::Now);
+        }
+        for _ in 0..MAX_ACCEPT_FAILURES - 1 {
+            assert!(matches!(retry.failed(&lasting), AcceptNext::After(_)));
+        }
+        retry.accepted();
+        assert_eq!(retry.failed(&lasting), ms(50));
+    }
+
+    /// The relay's forwarding fails while the driver connects: the reason is kept for
+    /// the driver's error.
+    #[tokio::test]
+    async fn one_shot_keeps_why_the_forwarding_failed() {
+        // A server that resets the connection once the first bytes came through.
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let mut first = [0u8; 1];
+                let _ = s.read_exact(&mut first).await;
+                let _ = s.set_zero_linger();
+                drop(s);
+            }
+        });
+        let traffic = Arc::new(Traffic::default());
+        let hop = OneShot::open(&route(port, &traffic)).await.unwrap();
+        let mut c = TcpStream::connect(hop.local_addr()).await.unwrap();
+        // Keep writing until the relay gives up on the reset server.
+        let _ = tokio::time::timeout(Duration::from_secs(5), async {
+            while c.write_all(&[0u8; 1024]).await.is_ok() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        let e = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(e) = hop.take_failure() {
+                    return e;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the forwarding failure is kept");
+        assert_eq!(e.kind, ErrorKind::Connection);
+        assert!(
+            e.message
+                .starts_with("the connection through this app's local relay failed: "),
             "{}",
             e.message
         );
