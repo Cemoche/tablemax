@@ -1,5 +1,7 @@
 -- How a real SQL Server reads the texts that safe mode has to classify
--- (src-tauri/src/safety/tsql.rs). Run as sa by .github/workflows/sqlserver.yml (sqlcmd -b;
+-- (src-tauri/src/safety/tsql.rs). Run as sa by .github/workflows/sqlserver.yml, once with
+-- QUOTED_IDENTIFIER OFF (sqlcmd's default: "..." is a string) and once with it ON
+-- (sqlcmd -I: "..." is a name); every expected outcome holds under both (sqlcmd -b;
 -- by hand: the command of that step, once `TABLEMAX_TEST_SQLSERVER=1 scripts/test-dbs.sh up`
 -- has started the server). It changes nothing on the server: it only writes to its own
 -- temporary tables.
@@ -82,6 +84,14 @@ SET @s = N'declare @v int select @v = 1 from (select 1 as x) as [t' + NCHAR(6534
 EXEC #probe 'U+FF3D ends no bracketed name', 'nothing', @s;
 SET @s = N'/* ' + NCHAR(65290) + NCHAR(65295) + N' ' + @m + N' */ declare @v int';
 EXEC #probe 'U+FF0A U+FF0F ends no comment', 'nothing', @s;
+SET @s = N'declare @v int /* --*/ ' + @m;
+EXEC #probe 'a -- in a block comment hides no */', 'ran', @s;
+SET @s = N'declare @v int /* -- /*' + NCHAR(10) + N' */ ' + @m + N' --*/';
+EXEC #probe 'a -- in a block comment hides no /*', 'nothing', @s;
+SET @s = N'declare @v$insert int select @v$insert = 1 ' + @m;
+EXEC #probe '$ continues a variable name', 'ran', @s;
+SET @s = N'declare @v int select @v = @@spidinsert #marks values (1)';
+EXEC #probe 'letters continue a @@ name', 'error', @s;
 SET @s = @m + N' select 1 from';
 EXEC #probe 'a syntax error anywhere runs nothing', 'error', @s;
 SET @s = @m + NCHAR(10) + N'sp_who';
@@ -158,6 +168,22 @@ EXEC #probe 'full-width letters spell a keyword', NULL, @s;
 SET @s = N'declare @pr' + NCHAR(233) + N'nom int select @pr' + NCHAR(233) + N'nom = 1 ' + @m;
 EXEC #probe 'a letter that is not ASCII is part of a name', NULL, @s;
 
+-- Words that are not reserved, written as delimited names (the classifier calls a
+-- delimited lock hint a write; `ran` means the server took the name for the hint).
+SET @s = N'declare @v int select @v = count(*) from #marks with ([xlock]) ' + @m;
+EXEC #probe 'a bracketed table hint is a hint', NULL, @s;
+SET @s = N'declare @v int select @v = count(*) from #marks ([tablockx]) ' + @m;
+EXEC #probe 'a bracketed hint without WITH is a hint', NULL, @s;
+SET @s = N'declare @v int select @v = count(*) from #marks with ("xlock") ' + @m;
+EXEC #probe 'a double-quoted table hint is a hint', NULL, @s;
+SET @s = N'declare @v int select @v = count(*) from #marks with (xlock) ' + @m;
+EXEC #probe 'a bare table hint is a hint (compare the three above)', 'ran', @s;
+SET @s = N'declare @v int; ' + @m + N'; [throw] 50000, ''probe'', 1';
+EXEC #probe 'a bracketed THROW is THROW (ran, error 50000, if so)', NULL, @s;
+SET @s = N'declare @v int; ' + @m + N'; throw 50000, ''probe'', 1';
+EXEC #probe 'a bare THROW is THROW (the one above compares to this)', 'ran', @s;
+
+SELECT @@OPTIONS & 256 AS quoted_identifier_on;
 SELECT n, name, ISNULL(expected, '?') AS expected, outcome, error FROM #results ORDER BY n;
 
 IF EXISTS (SELECT 1 FROM #results WHERE expected IS NOT NULL AND expected <> outcome)
