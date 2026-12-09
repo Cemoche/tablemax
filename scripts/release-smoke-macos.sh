@@ -22,7 +22,7 @@
 #    runners give osascript); its stdout and stderr in the files read below (lsof); still
 #    running <seconds> (default 20) later; screenshot
 #    (screencapture); AppleScript `quit` -> the process ends within 10 s. That quit is a
-#    native terminate:, which does NOT go through close_gate (#526): it shows that the app
+#    native terminate:, which reaches close_gate only with #526's fix: it shows that the app
 #    ends, not that its session is saved. app.db exists. Second launch: the menu item
 #    "Quit TableMax" (ours, which menu.rs sends through close_gate) -> the process ends
 #    before close_gate's 2 s fallback (the page answered; whether it wrote anything is not
@@ -506,7 +506,7 @@ launch_checks() {
       out="$(bounded 20 osascript -e "tell application id \"$IDENTIFIER\" to quit" 2>&1)"
       rc=$?
       if elapsed="$(wait_gone "$PID" "$start" "$EXIT_TIMEOUT")"; then
-        ok "the app ended ${elapsed}s after AppleScript quit (osascript exit $rc): a native terminate:, which skips close_gate until #526, so this shows the app ends, not that it saved its session"
+        ok "the app ended ${elapsed}s after AppleScript quit (osascript exit $rc): a native terminate:, which reaches close_gate only with #526's fix; this bounds the exit, it does not show that the session was saved"
       else
         fail "the app was still running ${EXIT_TIMEOUT}s after AppleScript quit (osascript exit $rc: $(one_line "$out"))"
         stop "$PID"
