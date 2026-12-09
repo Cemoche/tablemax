@@ -990,13 +990,21 @@ async fn apply_is_cancellable_and_rolls_back() {
         let browse = fx.mgr.browse(&fx.ws).await.unwrap();
         let canceller = browse.canceller();
         let stmts = vec![write, endless(&fx, "cx")];
-        let running = tokio::spawn(async move { browse.apply(&stmts, &[true, false]).await });
-        tokio::time::sleep(Duration::from_millis(400)).await;
-        canceller.cancel().await.unwrap();
-        let res = tokio::time::timeout(WAIT, running)
-            .await
-            .expect("cancelled apply must end")
-            .unwrap();
+        let mut running = tokio::spawn(async move { browse.apply(&stmts, &[true, false]).await });
+        // A cancel only stops a statement that already runs: re-send it until the commit
+        // returns (as `SessionManager` does) rather than guess when the endless one starts.
+        let res = tokio::time::timeout(WAIT, async {
+            loop {
+                canceller.cancel().await.unwrap();
+                if let Ok(joined) =
+                    tokio::time::timeout(Duration::from_millis(100), &mut running).await
+                {
+                    break joined.unwrap();
+                }
+            }
+        })
+        .await
+        .expect("cancelled apply must end");
         assert_eq!(res.unwrap_err().kind, ErrorKind::Cancelled, "{k:?}");
         // Rolled back, and the browse connection is still usable.
         let rs = fx.page("cx").await;
@@ -1515,6 +1523,138 @@ async fn count_follows_the_exact_count_threshold() {
             "{k:?}"
         );
         assert_eq!(count(500_000, id_pos).await, RowCount::Exact(25), "{k:?}");
+    }
+}
+
+/// A count stopped by its id (`table_count_cancel`) fails with `Cancelled` and leaves the
+/// browse connection usable: pages and counts go on, and on MySQL / MariaDB no bound value
+/// is left in the session.
+#[tokio::test]
+async fn a_running_count_is_cancelled_by_its_id() {
+    for fx in all_fixtures().await {
+        let t = fx.q("cnt");
+        fx.run(&format!("CREATE TABLE {t} (id int PRIMARY KEY)"))
+            .await;
+        fx.run(&format!("INSERT INTO {t} VALUES (1), (2), (3)"))
+            .await;
+        let k = fx.kind;
+        let obj = fx.obj("cnt");
+        let slow = fx.pick(
+            "pg_sleep(30) IS NOT NULL",
+            "SLEEP(30) = 0",
+            "(WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c \
+             WHERE x < 1000000000) SELECT count(*) FROM c) > 0",
+        );
+        // A bound value too: on MySQL it travels through session variables.
+        let id_pos = Filter {
+            column: Some("id".into()),
+            op: FilterOp::Gt,
+            values: vec!["0".into()],
+        };
+        let filters = vec![
+            id_pos.clone(),
+            Filter {
+                column: None,
+                op: FilterOp::Raw,
+                values: vec![slow.into()],
+            },
+        ];
+        let count = {
+            let (mgr, ws, obj) = (fx.mgr.clone(), fx.ws.clone(), obj.clone());
+            tokio::spawn(async move {
+                mgr.table_count_with_id(&ws, &obj, &filters, FilterCombine::And, 1000, Some("slow"))
+                    .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let started = std::time::Instant::now();
+        tokio::time::timeout(WAIT, fx.mgr.table_count_cancel(&fx.ws, "slow"))
+            .await
+            .expect("cancel timed out")
+            .unwrap_or_else(|e| panic!("{k:?}: {e:?}"));
+        let res = tokio::time::timeout(WAIT, count).await.unwrap().unwrap();
+        assert_eq!(res.unwrap_err().kind, ErrorKind::Cancelled, "{k:?}");
+        assert!(started.elapsed() < Duration::from_secs(8), "{k:?}");
+        // Straight away: no cancel of the count is left to hit the next statements.
+        assert_eq!(fx.page("cnt").await.rows.len(), 3, "{k:?}");
+        let n = fx
+            .mgr
+            .table_count_with_id(&fx.ws, &obj, &[id_pos], FilterCombine::And, 1000, Some("next"))
+            .await;
+        assert_eq!(n.unwrap(), RowCount::Exact(3), "{k:?}");
+        if fx.d() == Dialect::MySql {
+            let browse = fx.mgr.browse(&fx.ws).await.unwrap();
+            let left = browse
+                .execute("SELECT @__tablemax_sql, @__tablemax_p1")
+                .await
+                .unwrap()
+                .result
+                .unwrap();
+            assert_eq!(left.rows[0], [CellValue::Null, CellValue::Null], "{k:?}");
+        }
+    }
+}
+
+/// A count queued behind a commit (which holds the browse connection for its whole
+/// transaction, here waiting on a row lock) is stopped without touching the commit: the
+/// count's cancel is armed only once its own statement holds the connection.
+#[tokio::test]
+async fn stopping_a_count_queued_behind_a_commit_leaves_the_commit_alone() {
+    for fx in all_fixtures().await {
+        if fx.d() == Dialect::Sqlite {
+            continue;
+        }
+        let t = fx.q("q");
+        fx.run(&format!("CREATE TABLE {t} (id int PRIMARY KEY, v int)"))
+            .await;
+        fx.run(&format!("INSERT INTO {t} VALUES (1, 1), (2, 2)"))
+            .await;
+        let k = fx.kind;
+        let obj = fx.obj("q");
+        // Someone else holds row 1.
+        fx.run(fx.pick("BEGIN", "START TRANSACTION", "")).await;
+        fx.run(&format!("UPDATE {t} SET v = 10 WHERE id = 1")).await;
+
+        let commit = {
+            let (mgr, ws, obj) = (fx.mgr.clone(), fx.ws.clone(), obj.clone());
+            let changes = vec![update(int_key(1), &[("v", text("11"))])];
+            tokio::spawn(async move { mgr.changes_apply(&ws, &obj, &changes, false).await })
+        };
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let id_pos = vec![Filter {
+            column: Some("id".into()),
+            op: FilterOp::Gt,
+            values: vec!["0".into()],
+        }];
+        let count = {
+            let (mgr, ws, obj) = (fx.mgr.clone(), fx.ws.clone(), obj.clone());
+            tokio::spawn(async move {
+                mgr.table_count_with_id(&ws, &obj, &id_pos, FilterCombine::And, 1000, Some("q"))
+                    .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let cancel = {
+            let (mgr, ws) = (fx.mgr.clone(), fx.ws.clone());
+            tokio::spawn(async move { mgr.table_count_cancel(&ws, "q").await })
+        };
+        // The cancel keeps trying for a while: the commit must go on waiting meanwhile.
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let commit_waits = !commit.is_finished();
+        fx.run("ROLLBACK").await;
+        let applied = tokio::time::timeout(WAIT, commit).await.unwrap().unwrap();
+        let counted = tokio::time::timeout(WAIT, count).await.unwrap().unwrap();
+        tokio::time::timeout(WAIT, cancel)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_or_else(|e| panic!("{k:?}: {e:?}"));
+        assert!(commit_waits, "{k:?}: the count's cancel ended the commit");
+        let o = applied.unwrap_or_else(|e| panic!("{k:?}: the commit failed: {e:?}"));
+        assert!(o.applied, "{k:?}: {:?}", o.error);
+        assert_eq!(o.affected, vec![1], "{k:?}");
+        assert_eq!(counted.unwrap_err().kind, ErrorKind::Cancelled, "{k:?}");
+        assert_eq!(cell(&fx.page("q").await, 0, "v"), CellValue::Int(11), "{k:?}");
     }
 }
 
