@@ -87,6 +87,8 @@ pub fn ssl_modes_for(kind: DriverKind) -> &'static [SslMode] {
     match kind {
         DriverKind::Postgres | DriverKind::Sqlite => &[Disable, Prefer, Require, VerifyCa, VerifyFull],
         DriverKind::MySql | DriverKind::MariaDb => &[Disable, Prefer, Require, VerifyFull],
+        // No `VerifyCa`: the TDS client cannot check a chain without the host name.
+        DriverKind::SqlServer => &[Disable, Prefer, Require, VerifyFull],
         DriverKind::MongoDb => &[Disable, Require, VerifyFull],
         DriverKind::Redis => &[Disable, Require, VerifyCa, VerifyFull],
     }
@@ -537,6 +539,37 @@ mod tests {
         ] {
             assert_eq!(default_ssl_mode(h, false), SslMode::Prefer, "{h}");
             assert_eq!(default_ssl_mode(h, true), SslMode::Prefer, "{h} over ssh");
+        }
+    }
+}
+
+#[cfg(test)]
+mod sqlserver_tests {
+    use super::*;
+
+    #[test]
+    fn ssl_modes_for_sql_server() {
+        assert_eq!(
+            ssl_modes_for(DriverKind::SqlServer),
+            [
+                SslMode::Disable,
+                SslMode::Prefer,
+                SslMode::Require,
+                SslMode::VerifyFull
+            ]
+        );
+        // A new connection starts with the shared default, which SQL Server offers.
+        for (host, over_ssh) in [
+            ("localhost", false),
+            ("db.example.com", false),
+            ("db.example.com", true),
+        ] {
+            let mode = default_ssl_mode_for(DriverKind::SqlServer, host, over_ssh);
+            assert_eq!(mode, default_ssl_mode(host, over_ssh), "{host}");
+            assert!(
+                ssl_modes_for(DriverKind::SqlServer).contains(&mode),
+                "{host}"
+            );
         }
     }
 }

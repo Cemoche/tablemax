@@ -16,6 +16,7 @@ import {
   sqlDialect,
   useWorkspaces,
 } from "../../stores/workspaces";
+import { BoardTab } from "../boards/BoardTab";
 import { QueryTab } from "../editor/QueryTab";
 import { TableDataTab } from "../grid/TableDataTab";
 import { ProcessListDialog } from "../processes/ProcessListDialog";
@@ -68,6 +69,7 @@ export function TabContent({ workspace, tab }: { workspace: Workspace; tab: Tab 
       />
     );
   }
+  if (tab.kind === "board") return <BoardTab workspace={workspace} tab={tab} />;
   return <QueryTab workspace={workspace} tab={tab} />;
 }
 

@@ -266,7 +266,7 @@ test("an applied filter row's mark reads 3:1 on the tint and the bar: the cue is
 
 test("driver tiles: each engine's monogram reads 4.5:1 on its tile, the same in both themes (#88)", () => {
   const light = values(LIGHT);
-  const tiles = ["pg", "my", "ma", "sl", "other"];
+  const tiles = ["pg", "my", "ma", "sl", "rd", "other"];
   for (const t of tiles) {
     expect(light[`--driver-${t}`], t).toMatch(/^#[0-9A-F]{6}$/i);
     expect(contrastRatio(light[`--driver-${t}-text`], light[`--driver-${t}`]), t).toBeGreaterThanOrEqual(4.5);
@@ -315,6 +315,26 @@ test("connection list rows: the subtitle reads 4.5:1 at rest, hovered and select
     // Selected rows show the subtitle in --text (--text-2 is 3.9:1 on the light --sel).
     expect(ratio("--text", "--sel"), `${selector} selected`).toBeGreaterThanOrEqual(4.5);
   }
+});
+
+test("board list rows: the name and the widget count read 4.5:1 at rest, hovered and selected, in every theme (metrics boards)", () => {
+  // features/boards/BoardList: rows on the list's --side, hovered --seg-sel, selected --sel.
+  for (const selector of [LIGHT, DARK_MEDIA, DARK_FORCED]) {
+    const v = { ...values(LIGHT), ...values(selector) };
+    const ratio = (fg: string, bg: string) => contrastRatio(v[fg], v[bg]);
+    for (const bg of ["--side", "--seg-sel", "--sel"]) {
+      expect(ratio("--text", bg), `${selector} name on ${bg}`).toBeGreaterThanOrEqual(4.5);
+    }
+    // The count is in --text-2 at rest only: hovered and selected rows show it in --text
+    // (--text-2 is under 4.5:1 on the light --seg-sel and on --sel).
+    expect(ratio("--text-2", "--side"), `${selector} count at rest`).toBeGreaterThanOrEqual(4.5);
+    expect(ratio("--text", "--seg-sel"), `${selector} count hovered`).toBeGreaterThanOrEqual(4.5);
+    expect(ratio("--text", "--sel"), `${selector} count selected`).toBeGreaterThanOrEqual(4.5);
+  }
+  // Why the count changes colour: --text-2 does not make it on those two.
+  const light = values(LIGHT);
+  expect(contrastRatio(light["--text-2"], light["--seg-sel"])).toBeLessThan(4.5);
+  expect(contrastRatio(light["--text-2"], light["--sel"])).toBeLessThan(4.5);
 });
 
 test("sql_editor_contrast: the SQL text colours read 4.5:1 on the editor, the current-statement band and the selection, in both themes (#89, #156)", () => {

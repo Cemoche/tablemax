@@ -3,6 +3,7 @@
 // "Global Constraints" of docs/superpowers/plans/2026-10-19-tablemax-mongodb-01-read.md.
 import { strings } from "./strings";
 import type { ConnectionConfig, MongoAuth, MongoSettings, SslMode } from "./types";
+import { bracket, decode, userInfoEnd } from "./urlParts";
 
 /** Advanced options that are kept (and the only ones saved) in `MongoSettings.options`. */
 export const MONGO_ALLOWED_OPTIONS = [
@@ -59,16 +60,6 @@ const MECHANISM_NAME: Record<MongoAuth, string | null> = {
   plain: "PLAIN",
 };
 
-const decode = (s: string) => {
-  try {
-    return decodeURIComponent(s);
-  } catch {
-    return s;
-  }
-};
-
-const bracket = (host: string) => (host.includes(":") && !host.startsWith("[") ? `[${host}]` : host);
-
 /** `host`, `host:port`, `[v6]` or `[v6]:port` as [host, port | null]; null when malformed. */
 function splitHost(entry: string): [string, number | null] | null {
   const m = /^(\[[^\]]+\]|[^:[\]/@]+)(?::(\d{1,5}))?$/.exec(entry);
@@ -79,19 +70,6 @@ function splitHost(entry: string): [string, number | null] | null {
 }
 
 const isTrue = (v: string) => v.toLowerCase() === "true";
-
-/**
- * Where the user info of a URI's text after the scheme ends (the index of its "@"), or -1.
- * As the Node.js driver: the last "@" of the authority; when the authority has none, a
- * `user:password@` whose password holds a raw "/", "?" or "#" still ends at the first "@"
- * after it, so that no part of the password is read as a host, a port or a database.
- */
-function userInfoEnd(rest: string): number {
-  const standard = (/^[^/?#]*/.exec(rest)?.[0] ?? "").lastIndexOf("@");
-  if (standard >= 0) return standard;
-  const node = /^[^:@/?#]*:[^@]*@/.exec(rest);
-  return node ? node[0].length - 1 : -1;
-}
 
 /**
  * Where the password of a MongoDB URI lies in `text`, as [start, end): from the ":" after
