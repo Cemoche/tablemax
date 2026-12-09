@@ -459,14 +459,26 @@ fn build_opts(p: &ConnectParams, ssl: Option<SslOpts>) -> Opts {
 /// Connects; the outer error is the timeout (or, counted, why the relay could not reach
 /// the server), the inner one the driver's.
 ///
+/// The server picks the authentication plugin (#520). The ones mysql_async refuses are
+/// outer errors in TableMax's words (`login_refusal`), and so is a panic of the driver on
+/// what a server sends while logging in (mysql_common panics on a parsec exchange, a
+/// malformed RSA key, a second switch after parsec…): it never reaches the caller, and
+/// the error carries none of its text.
+///
 /// Counted (`route`, #112): mysql_async dials TCP itself, so the connection goes through
 /// a one-shot relay opened for it alone (`relay::OneShot`: one connection accepted, then
 /// the listener closes).
 async fn try_conn(opts: &Opts, route: Option<&Route>) -> AppResult<Result<Conn, MyError>> {
     let timed = |opts: Opts| async move {
-        tokio::time::timeout(CONNECT_TIMEOUT, Conn::new(opts))
-            .await
-            .map_err(|_| AppError::new(ErrorKind::Connection, "connection timed out"))
+        // Nothing of the panicked future is used again: it is dropped as it is.
+        let connecting =
+            futures_util::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(Conn::new(opts)));
+        match tokio::time::timeout(CONNECT_TIMEOUT, connecting).await {
+            Err(_) => Err(AppError::new(ErrorKind::Connection, "connection timed out")),
+            Ok(Err(_panic)) => Err(AppError::new(ErrorKind::Connection, LOGIN_FAILED)),
+            Ok(Ok(Err(e))) => login_refusal(&e).map_or(Ok(Err(e)), Err),
+            Ok(Ok(Ok(conn))) => Ok(Ok(conn)),
+        }
     };
     let Some(route) = route else {
         return timed(opts.clone()).await;
@@ -484,6 +496,55 @@ async fn try_conn(opts: &Opts, route: Option<&Route>) -> AppResult<Result<Conn, 
         return Err(unreachable);
     }
     Ok(res)
+}
+
+/// A panic of the driver while connecting (see `try_conn`).
+const LOGIN_FAILED: &str = "this server's login exchange is one TableMax cannot complete \
+                            (an authentication method it does not support, such as parsec, \
+                            or a malformed reply)";
+
+/// The authentication plugins mysql_async refuses, said in TableMax's words: of the
+/// server's text, only a plugin name made of plain characters is shown.
+fn login_refusal(e: &MyError) -> Option<AppError> {
+    let message = match e {
+        // Never answered, even over TLS: nothing is sent once the server asks for it.
+        MyError::Driver(DriverError::CleartextPluginDisabled) => {
+            "this server asks for mysql_clear_password authentication, which sends the \
+             password as is: TableMax refuses it"
+                .to_string()
+        }
+        MyError::Driver(DriverError::MysqlOldPasswordDisabled) => {
+            "this server asks for mysql_old_password authentication, which is insecure: \
+             TableMax refuses it"
+                .to_string()
+        }
+        MyError::Driver(DriverError::UnknownAuthPlugin { name }) if plain_plugin_name(name) => {
+            format!(
+                "this server asks for {name} authentication, which TableMax does not support yet"
+            )
+        }
+        MyError::Driver(DriverError::UnknownAuthPlugin { .. }) => {
+            "this server asks for an unknown authentication method, which TableMax does not \
+             support"
+                .to_string()
+        }
+        // Only the authentication steps raise it (e.g. a second change of plugin).
+        MyError::Driver(DriverError::UnexpectedPacket { .. }) => {
+            "unexpected reply from the server during authentication (TableMax follows one \
+             change of authentication method, not more)"
+                .to_string()
+        }
+        _ => return None,
+    };
+    Some(AppError::new(ErrorKind::Auth, message))
+}
+
+/// A plugin name as the servers name them (`dialog`, `auth_gssapi_client`).
+fn plain_plugin_name(name: &str) -> bool {
+    (1..=64).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
 }
 
 async fn open_conn(opts: &Opts, route: Option<&Route>) -> AppResult<Conn> {
@@ -3857,6 +3918,48 @@ mod tests {
             "create procedure p() begin end create procedure q() begin end",
             DEFAULT
         ));
+    }
+
+    #[test]
+    fn login_refusals_name_only_plain_plugins() {
+        let refusal = |e: DriverError| login_refusal(&MyError::Driver(e)).unwrap();
+        let named = refusal(DriverError::UnknownAuthPlugin {
+            name: "auth_gssapi_client".into(),
+        });
+        assert_eq!(named.kind, ErrorKind::Auth);
+        assert!(
+            named.message.contains("asks for auth_gssapi_client authentication"),
+            "{}",
+            named.message
+        );
+        let long = "a".repeat(65);
+        for name in ["", "Dialog", "two words", "<b>re-enter</b>", long.as_str()] {
+            let e = refusal(DriverError::UnknownAuthPlugin { name: name.into() });
+            assert!(e.message.contains("an unknown authentication method"), "{name:?}");
+            assert!(name.is_empty() || !e.message.contains(name), "{name:?}");
+        }
+        assert_eq!(refusal(DriverError::CleartextPluginDisabled).kind, ErrorKind::Auth);
+        assert!(login_refusal(&MyError::Driver(DriverError::ConnectionClosed)).is_none());
+    }
+
+    #[test]
+    fn sessions_never_answer_clear_or_old_passwords() {
+        let p = ConnectParams {
+            kind: crate::driver::DriverKind::MySql,
+            host: "h".into(),
+            port: 3306,
+            user: "u".into(),
+            password: Some("pw".into()),
+            database: None,
+            sqlite_path: None,
+            ssl: SslConfig::default(),
+            dial: None,
+            mongo: None,
+            traffic: None,
+        };
+        let opts = build_opts(&p, None);
+        assert!(!opts.enable_cleartext_plugin());
+        assert!(opts.secure_auth());
     }
 
     #[test]
