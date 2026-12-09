@@ -93,6 +93,12 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   statement that changes rows). The questions `sqlcmd` can ask a real server are in
   `tests/docker/mssql-lexing-probe.sql` (SQL Server workflow, run for every change under
   `safety/`): a rule is relaxed only with a probe line that asserts what it relies on.
+  `safety/clickhouse.rs`: the ClickHouse reader (one statement, lexed four ways: comments
+  nested or not, heredocs as strings or not; reads = `SELECT` / `WITH` / `SHOW` /
+  `DESCRIBE` / `EXISTS` / `EXPLAIN` of a query; a table function outside
+  `LOCAL_TABLE_FUNCTIONS`, a listed scalar such as `file`, or a setting outside
+  `HARMLESS_SETTINGS` is a write) and `clickhouse_output` (where a `FORMAT` clause is or
+  goes). Its rules and what `readonly = 1` does not stop are in its module docs.
 - `settings.rs` — user settings in `<app_data_dir>/settings.json` (versioned, written
   atomically and owner-only, read field by field, values clamped, unsafe editor font
   family reset to "", keymap entries with an unknown action id or an invalid shortcut
@@ -245,6 +251,10 @@ What these rules do not cover (say it again in a PR that touches them):
   long run ignored, command in the file's header). Both only err on the closed side: a
   shape they newly accept goes into the file's generators first, a divergence it reports
   goes into its `CORPUS` with the fix, and what is refused on purpose into `KNOWN_REFUSALS`.
+- `tests/clickhouse_safety_fuzz.rs` does the same for the ClickHouse classifier: every
+  text it calls a read must run for a `readonly = 1` user (created per test with every
+  grant, the harmless settings changeable) without a `READONLY` error, change nothing when
+  the read/write user runs it, and accept `FORMAT` where `clickhouse_output` puts it.
 - Adding a server version = one service in `docker-compose.test.yml` + one URL in the
   `PG_URLS` / `MYSQL_URLS` list of `scripts/test-dbs.sh`.
 - `pnpm lint` runs clippy on all targets (tests included) with `-D warnings`, as CI does: fix
