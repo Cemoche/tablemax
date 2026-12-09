@@ -108,6 +108,10 @@ export const importTablePlusDiscard = (importId: string | null) =>
 export const workspaceClose = (workspaceId: string) =>
   invoke<void>("workspace_close", { workspaceId });
 
+/** Closes the workspace's connections and opens them again, same parameters and id (#123). */
+export const workspaceReconnect = (workspaceId: string) =>
+  invoke<WorkspaceInfo>("workspace_reconnect", { workspaceId });
+
 /** Bytes/s over the last 2 s; null when not counted (SQLite, MongoDB) or not known yet. */
 export const workspaceThroughput = (workspaceId: string) =>
   invoke<Throughput | null>("workspace_throughput", { workspaceId });
