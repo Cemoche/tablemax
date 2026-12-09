@@ -109,6 +109,13 @@ mod tests {
             serde_json::to_string(&plain).unwrap(),
             r#"{"kind":"auth","message":"password required"}"#
         );
+        // A server's error number stays in the backend.
+        let numbered = AppError::new(ErrorKind::Auth, "password required").with_code(1045);
+        assert_eq!(numbered.code, Some(1045));
+        assert_eq!(
+            serde_json::to_string(&numbered).unwrap(),
+            r#"{"kind":"auth","message":"password required"}"#
+        );
         let hk = AppError::new(ErrorKind::HostKeyUnknown, "SHA256:x").with_host("db.example:2222");
         assert_eq!(
             serde_json::to_string(&hk).unwrap(),
