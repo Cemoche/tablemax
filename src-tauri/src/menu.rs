@@ -1,8 +1,8 @@
 //! The macOS application menu: TableMax (About, Settings…, Services, Hide, Hide Others,
 //! Show All, Quit), Edit (Undo, Redo, Cut, Copy, Paste, Select All) and Window (Minimize,
 //! Zoom). Without the Edit menu ⌘C / ⌘V do nothing in a text field of a WKWebView. There is
-//! no Close Window item: ⌘W stays the page's "Close tab" (the default menu of Tauri takes
-//! it for the window).
+//! no Close Window item: ⌘W stays the page's "Close tab" (with Tauri's default menu it
+//! closes the window whenever the page does not take the key).
 //!
 //! The menu is data first ([`macos_menu_spec`], tested on every system), with its labels
 //! in `src/lib/macos-menu.json`, which the frontend reads too. [`install`] registers it on
@@ -278,7 +278,8 @@ fn predefined_item<R: Runtime>(
 }
 
 /// Builds the native menu of [`macos_menu_spec`]. Written for any system and any runtime so
-/// the Linux build checks it; only macOS calls it ([`install`]).
+/// the Linux build checks it and a Linux test runs it on Tauri's mock runtime; only macOS
+/// registers it ([`install`]).
 pub fn build<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
     let labels = MenuLabels::load()?;
     let menu = Menu::new(app)?;
@@ -365,6 +366,26 @@ pub fn on_menu_event<R: Runtime>(app: &AppHandle<R>, event: MenuEvent) {
     dispatch(app, event.id().as_ref());
 }
 
+/// The menu of [`build`]; when it cannot be built, an empty one and a line on stderr. The
+/// app then starts without its menu (no ⌘Q, no Edit keys in text fields; the window's close
+/// button still goes through the close handshake) instead of not starting at all. Never
+/// Tauri's default menu: its Quit ends the process without the handshake.
+fn build_or_empty<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
+    or_empty(app, build(app))
+}
+
+fn or_empty<R: Runtime>(app: &AppHandle<R>, built: tauri::Result<Menu<R>>) -> tauri::Result<Menu<R>> {
+    built.or_else(|error| {
+        use std::io::Write;
+        // A write whose error is dropped: `eprintln!` panics when stderr is a closed pipe.
+        let _ = writeln!(
+            std::io::stderr(),
+            "tablemax: could not build the application menu, starting without it: {error}"
+        );
+        Menu::new(app)
+    })
+}
+
 /// Whether this build has the application menu: macOS only.
 pub const REGISTERED: bool = cfg!(target_os = "macos");
 
@@ -373,7 +394,7 @@ pub const REGISTERED: bool = cfg!(target_os = "macos");
 /// Windows the builder comes back untouched: no menu, no handler.
 pub fn install<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
     if REGISTERED {
-        builder.menu(build).on_menu_event(on_menu_event)
+        builder.menu(build_or_empty).on_menu_event(on_menu_event)
     } else {
         builder
     }
@@ -597,6 +618,27 @@ mod tests {
     }
 
     #[test]
+    fn every_key_of_the_menu_parses_as_a_native_accelerator() {
+        // Tauri drops an accelerator it cannot parse without a word (`parse().ok()` in
+        // `MenuItem::with_id`): Quit would be left without ⌘Q. The parser is muda's, the
+        // crate Tauri builds its menus with: one version of it in the lock file.
+        use muda::accelerator::Accelerator;
+        let lock = include_str!("../Cargo.lock");
+        assert_eq!(lock.matches("\nname = \"muda\"\n").count(), 1);
+        let mut keys = fixture().accelerators;
+        keys.push(QUIT_ACCELERATOR.to_owned());
+        for key in &keys {
+            let native = native_accelerator(key);
+            assert!(!native.contains("Mod"), "{native}");
+            assert!(native.parse::<Accelerator>().is_ok(), "{key} → {native} does not parse");
+        }
+        assert!(native_accelerator(QUIT_ACCELERATOR).parse::<Accelerator>().is_ok());
+        // The parser does refuse what it does not know: the check above is not empty.
+        assert!("Mod+Q".parse::<Accelerator>().is_err());
+        assert!("CmdOrCtrl+NoSuchKey".parse::<Accelerator>().is_err());
+    }
+
+    #[test]
     fn route_knows_only_our_items() {
         assert_eq!(route(QUIT_ID), MenuRoute::Quit);
         assert_eq!(route("settings.open"), MenuRoute::Action("settings.open"));
@@ -669,9 +711,13 @@ mod tests {
         }
         // And `install` is the only place that does.
         let source = shipped_source();
-        assert_eq!(source.matches(".menu(build)").count(), 1);
+        assert_eq!(source.matches(".menu(").count(), 1);
         assert_eq!(source.matches(".on_menu_event(on_menu_event)").count(), 1);
-        assert!(source.contains("if REGISTERED {\n        builder.menu(build).on_menu_event(on_menu_event)"));
+        assert!(source.contains(
+            "if REGISTERED {\n        builder.menu(build_or_empty).on_menu_event(on_menu_event)"
+        ));
+        // A menu that cannot be built never falls back to Tauri's default one (native Quit).
+        assert!(!source.contains("Menu::default"));
     }
 
     /// The app `install` gives on this system, on Tauri's mock runtime.
@@ -684,6 +730,7 @@ mod tests {
     mod on_linux {
         use std::sync::{Arc, Mutex};
 
+        use tauri::menu::MenuItemKind;
         use tauri::test::{mock_builder, mock_context, noop_assets};
         use tauri::{Listener, WebviewUrl, WebviewWindowBuilder};
 
@@ -705,6 +752,63 @@ mod tests {
                 .build()
                 .unwrap();
             assert!(window.menu().is_none());
+        }
+
+        #[test]
+        fn build_gives_the_menu_of_the_spec() {
+            // `install` leaves `build` to macOS, where no test can run it (a native menu
+            // needs the main thread of a real app). It runs here on the mock runtime: a
+            // failure in it would otherwise first show as a Mac that starts without menu.
+            let app = app();
+            let menu = build(app.handle()).expect("the menu builds");
+            let labels = MenuLabels::load().unwrap();
+            let spec = macos_menu_spec(&labels);
+            let submenus = menu.items().unwrap();
+            assert_eq!(submenus.len(), 3);
+            for (built, wanted) in submenus.iter().zip(&spec) {
+                let submenu = built.as_submenu().expect("a submenu");
+                assert_eq!(submenu.text().unwrap(), wanted.label);
+                let items = submenu.items().unwrap();
+                assert_eq!(items.len(), wanted.items.len(), "{}", wanted.label);
+                for (item, wanted) in items.iter().zip(&wanted.items) {
+                    match (item, wanted) {
+                        (MenuItemKind::MenuItem(item), MenuItemSpec::Custom { id, label }) => {
+                            assert_eq!(item.id().as_ref(), *id);
+                            assert_eq!(&item.text().unwrap(), label);
+                        }
+                        (MenuItemKind::MenuItem(item), MenuItemSpec::Quit { label }) => {
+                            assert_eq!(item.id().as_ref(), QUIT_ID);
+                            assert_eq!(&item.text().unwrap(), label);
+                        }
+                        (
+                            MenuItemKind::Predefined(_),
+                            MenuItemSpec::Predefined(_) | MenuItemSpec::Separator,
+                        ) => {}
+                        (_, wanted) => panic!("{wanted:?} was built as another kind of item"),
+                    }
+                }
+            }
+            // The Window menu carries the id Tauri hands to macOS as the app's Window menu.
+            let window = menu.get(WINDOW_SUBMENU_ID).expect("the Window menu, by its id");
+            assert_eq!(window.as_submenu().unwrap().text().unwrap(), labels.window);
+            // Our two items are in the application menu, under their ids.
+            let app_menu = submenus[0].as_submenu().unwrap();
+            assert!(app_menu.get(QUIT_ID).is_some());
+            assert!(app_menu.get("settings.open").is_some());
+        }
+
+        #[test]
+        fn a_menu_that_cannot_be_built_leaves_an_empty_one() {
+            // The app starts without its menu rather than not at all (`lib.rs` would panic
+            // on the builder's error), and not with Tauri's default menu.
+            let app = app();
+            let failed = serde_json::from_str::<MenuLabels>("{}").unwrap_err();
+            let menu = or_empty(app.handle(), Err(failed.into())).expect("an empty menu");
+            assert!(menu.items().unwrap().is_empty());
+            // A menu that builds is the one used.
+            let menu = or_empty(app.handle(), build(app.handle())).unwrap();
+            assert_eq!(menu.items().unwrap().len(), 3);
+            assert_eq!(build_or_empty(app.handle()).unwrap().items().unwrap().len(), 3);
         }
 
         #[test]

@@ -58,6 +58,8 @@ rand = "0.10"
 tokio = { version = "1", features = ["time", "test-util"] }
 # Tauri's mock runtime: the app `menu::install` builds off macOS has no menu (menu.rs tests).
 tauri = { version = "2", features = ["test"] }
+# The accelerator parser Tauri's menus use (already in the tree through tauri, same features).
+muda = { version = "0.20", default-features = false }
 # The parser of the `csv` crate: the CSV reader is compared with it in a test.
 csv-core = "0.1"
 

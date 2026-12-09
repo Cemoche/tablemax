@@ -193,6 +193,9 @@ pub trait CloseTarget: Clone + Send + 'static {
     fn request_flush(&self, quitting: bool);
     /// Closes the window for real (its close request comes back, now allowed).
     fn close(&self);
+    /// Puts the window in front of its user: unminimised, shown, focused (and the app shown,
+    /// where an app can be hidden). Its page is about to ask a question in it.
+    fn bring_to_front(&self);
     /// Runs `fire` once [`CLOSE_FALLBACK`] elapsed, off the event loop.
     fn after_fallback(&self, fire: Fallback);
     /// Says on stderr that the fallback, not the page, closed this window. Best effort:
@@ -213,7 +216,9 @@ pub fn on_close_requested<T: CloseTarget>(target: &T) -> bool {
 /// The app is quitting ([`exit_requested`]) and `target` is one of its open windows: the
 /// same handshake as a close request of that window, with its page told that the app quits
 /// (`quitting: true` in the event). A quit asked while the page shows its question for a
-/// plain close is a new round, so the page hears of it.
+/// plain close is a new round, so the page hears of it. One asked while a plain close still
+/// waits for the page's first answer starts no round (the page was asked a moment ago): if
+/// the page then asks its user, it asks about a close, not a quit.
 pub fn on_quit_requested<T: CloseTarget>(target: &T) -> bool {
     request_close(target, true)
 }
@@ -241,9 +246,15 @@ pub fn confirm_close<T: CloseTarget>(target: &T) {
 }
 
 /// The page of `target` asks its user (`window_close_hold`): true when a close of that
-/// window was pending and is now held.
+/// window was pending and is now held. The window then comes to the front: a question in a
+/// minimised or hidden window (Quit from the menu bar reaches those) is one nobody sees,
+/// and with the fallback suspended the app would look stuck.
 pub fn hold_close<T: CloseTarget>(target: &T) -> bool {
-    target.gate().hold(target.label())
+    let held = target.gate().hold(target.label());
+    if held {
+        target.bring_to_front();
+    }
+    held
 }
 
 /// The user kept `target` open (`window_close_cancelled`): true when a held close of that
@@ -331,6 +342,17 @@ impl<R: tauri::Runtime> CloseTarget for tauri::Window<R> {
     }
     fn close(&self) {
         let _ = tauri::Window::close(self);
+    }
+    fn bring_to_front(&self) {
+        // A hidden app (⌘H) shows none of its windows, whatever their own state.
+        #[cfg(target_os = "macos")]
+        {
+            use tauri::Manager;
+            let _ = self.app_handle().show();
+        }
+        let _ = tauri::Window::unminimize(self);
+        let _ = tauri::Window::show(self);
+        let _ = tauri::Window::set_focus(self);
     }
     fn after_fallback(&self, fire: Fallback) {
         tauri::async_runtime::spawn(async move {
@@ -476,6 +498,8 @@ mod tests {
         notice_panics: bool,
         /// What each flush request said: true when the app was quitting.
         quitting: Arc<Mutex<Vec<bool>>>,
+        /// How many times the window was brought to the front.
+        fronts: Arc<AtomicUsize>,
     }
 
     impl Default for FakeWindow {
@@ -500,6 +524,9 @@ mod tests {
             // The real window's close comes back as a close request.
             assert!(!on_close_requested(self), "a confirmed close goes through");
         }
+        fn bring_to_front(&self) {
+            self.fronts.fetch_add(1, Ordering::SeqCst);
+        }
         fn after_fallback(&self, fire: Fallback) {
             self.fallbacks.lock().unwrap().push(Some(fire));
         }
@@ -520,6 +547,7 @@ mod tests {
                 notices: Arc::default(),
                 notice_panics: false,
                 quitting: Arc::default(),
+                fronts: Arc::default(),
             }
         }
         /// Another window of the same app: its own label, the app's one gate.
@@ -536,6 +564,10 @@ mod tests {
         /// What each flush request of this window said, in order (true: the app quits).
         fn said_quitting(&self) -> Vec<bool> {
             self.quitting.lock().unwrap().clone()
+        }
+        /// How many times this window was brought to the front.
+        fn fronted(&self) -> usize {
+            self.fronts.load(Ordering::SeqCst)
         }
         fn counts(&self) -> (usize, usize) {
             (
@@ -1024,6 +1056,60 @@ mod tests {
         let body = real_window_method("request_flush");
         assert!(body.contains("fn request_flush(&self, quitting: bool)"), "{body}");
         assert!(body.contains("FlushPayload { quitting },"), "{body}");
+    }
+
+    #[test]
+    fn a_held_close_brings_the_window_forward() {
+        // Quit with the only window minimised (⌘M) or the app hidden (⌘H), and something
+        // pending: the page holds the close and asks in that window. Unseen, the question
+        // would leave Quit looking dead, the fallback suspended.
+        let w = FakeWindow::default();
+        assert!(exit_requested(Some(0), std::slice::from_ref(&w)));
+        assert_eq!(w.fronted(), 0, "asked to flush: nothing to show yet");
+        assert!(hold_close(&w));
+        assert_eq!(w.fronted(), 1, "the question is put in front of the user, once");
+        // Quit again while it shows: the page holds again, the window comes forward again.
+        assert!(exit_requested(Some(0), std::slice::from_ref(&w)));
+        assert_eq!(w.fronted(), 1);
+        assert!(hold_close(&w));
+        assert_eq!(w.fronted(), 2);
+        confirm_close(&w);
+        assert_eq!((w.counts(), w.fronted()), ((2, 1), 2));
+        // The same for the window's own close request.
+        let w = FakeWindow::default();
+        assert!(on_close_requested(&w));
+        assert!(hold_close(&w));
+        assert_eq!(w.fronted(), 1);
+        // A close nobody is asked about moves no window: confirmed by the page, closed by
+        // the fallback, or a hold that holds nothing (no close pending, already closing).
+        let w = FakeWindow::default();
+        assert!(!hold_close(&w));
+        assert!(exit_requested(Some(0), std::slice::from_ref(&w)));
+        confirm_close(&w);
+        assert!(!hold_close(&w));
+        let silent = FakeWindow::default();
+        assert!(on_close_requested(&silent));
+        silent.fire_fallback(0);
+        assert!(!cancel_close(&silent));
+        assert_eq!((w.fronted(), silent.fronted()), (0, 0));
+        // Only the window whose page asks comes forward.
+        let main = FakeWindow::default();
+        let other = main.sibling(OTHER);
+        assert!(exit_requested(Some(0), &[main.clone(), other.clone()]));
+        assert!(hold_close(&other));
+        assert_eq!((main.fronted(), other.fronted()), (0, 1));
+        // The real window: shown, out of the Dock or the taskbar, focused; and on macOS
+        // the app itself is shown first (a hidden app shows no window).
+        let body = real_window_method("bring_to_front");
+        for call in [
+            "tauri::Window::unminimize(self)",
+            "tauri::Window::show(self)",
+            "tauri::Window::set_focus(self)",
+            "#[cfg(target_os = \"macos\")]",
+            "self.app_handle().show()",
+        ] {
+            assert!(body.contains(call), "{call}:\n{body}");
+        }
     }
 
     /// The body of `fn <name>(&self…)` in the `CloseTarget` of the real window.
