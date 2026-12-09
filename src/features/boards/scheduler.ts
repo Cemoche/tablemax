@@ -23,6 +23,11 @@ export const MIN_INTERVAL_MS = Math.min(...REFRESH_CHOICES) * 1000;
 /** First delay after a failure; doubled by each failure in a row. */
 export const BACKOFF_BASE_MS = 5_000;
 export const BACKOFF_MAX_MS = 300_000;
+/**
+ * At the end of a pause, the late jobs that already have a result start this far apart, one
+ * after the other: coming back to a board of fifty widgets is not fifty queries in a row.
+ */
+export const RESUME_STAGGER_MS = 100;
 
 /** The delay after the `failures`-th failure in a row: 5 s, 10 s, 20 s… 5 min at most. */
 export function backoffMs(failures: number): number {
@@ -190,9 +195,22 @@ export class Scheduler {
     this.paused = true;
   }
 
-  /** Overdue jobs run once each after a pause, whatever its length. */
-  resume(_now: number): void {
+  /**
+   * Overdue jobs run once each after a pause, whatever its length, and not in a burst: those
+   * that already ran are spread `RESUME_STAGGER_MS` apart, the most overdue first. A job
+   * that never ran (nothing to show yet) and a job asked for by hand are not delayed.
+   */
+  resume(now: number): void {
+    if (!this.paused) return;
     this.paused = false;
+    const late = [...this.jobs]
+      .filter(([id, e]) => id !== this.inFlight && e.requested === null && !e.stopped && e.lastEnd !== null)
+      .map(([, e]) => e)
+      .filter((e) => e.dueAt !== null && e.dueAt <= now)
+      .sort((a, b) => (this.before(a, b) ? -1 : 1));
+    late.forEach((entry, i) => {
+      entry.dueAt = now + i * RESUME_STAGGER_MS;
+    });
   }
 
   /** How long until `next` has something, or null: paused, in flight, or nothing scheduled. */

@@ -14,6 +14,7 @@ import {
   type Rect,
   resizeBy,
 } from "./layout";
+import shared from "../../lib/board-limits.json";
 import * as limits from "./limits";
 
 const r = (id: string, x: number, y: number, w: number, h: number): Rect => ({ id, x, y, w, h });
@@ -33,13 +34,22 @@ function holes(rects: Rect[]): string[] {
     .map((a) => a.id);
 }
 
-test("layout_constants_match_limits", () => {
+test("layout_constants_come_from_the_limits", () => {
+  // No number of its own: the grid's bounds are those of `board-limits.json` (through
+  // `limits.ts`), the file the backend checks its own against.
   expect({ COLUMNS, MIN_W, MIN_H, MAX_H }).toEqual({
     COLUMNS: limits.GRID_COLUMNS,
     MIN_W: limits.MIN_W,
     MIN_H: limits.MIN_H,
     MAX_H: limits.MAX_H,
   });
+  expect({ COLUMNS, MIN_W, MIN_H, MAX_H }).toEqual({
+    COLUMNS: shared.gridColumns,
+    MIN_W: shared.minW,
+    MIN_H: shared.minH,
+    MAX_H: shared.maxH,
+  });
+  expect(clamp(r("a", 0, shared.maxY + 5, 2, 2)).y).toBe(shared.maxY);
 });
 
 test("collides only when two rectangles share a cell", () => {

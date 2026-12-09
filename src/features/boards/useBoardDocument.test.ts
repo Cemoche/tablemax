@@ -3,6 +3,7 @@ import { beforeEach, expect, test, vi } from "vitest";
 import * as ipc from "../../lib/ipc";
 import { strings } from "../../lib/strings";
 import type { Board, BoardSaveOutcome, Widget } from "../../lib/types";
+import { useBoardDocs } from "../../stores/boardDocs";
 import { MAX_NAME_CHARS, MAX_SQL_BYTES, MAX_WIDGETS } from "./limits";
 import {
   MAX_BOARDS_LISTED,
@@ -51,11 +52,15 @@ function pendingSave() {
 
 beforeEach(() => {
   vi.resetAllMocks();
+  useBoardDocs.setState({ tabs: {} });
   vi.mocked(ipc.boardGet).mockResolvedValue(board());
 });
 
-async function loaded(boardId: string | null = "b1") {
-  const hook = renderHook(({ id }: { id: string | null }) => useBoardDocument("c1", id), { initialProps: { id: boardId } });
+/** The hook as a board tab mounts it: the document is the tab's (`tabId`), not the hook's. */
+async function loaded(boardId: string | null = "b1", tabId = "t1") {
+  const hook = renderHook(({ id }: { id: string | null }) => useBoardDocument(tabId, "c1", id), {
+    initialProps: { id: boardId },
+  });
   await waitFor(() => expect(hook.result.current.loading).toBe(false));
   return hook;
 }
@@ -158,14 +163,15 @@ test("a board that is gone, another connection's or unreadable gives an error an
   expect(isBoardProblem(gone.result.current.error)).toBe(false);
   gone.unmount();
 
+  // (Another tab each time: a tab that already failed to read a board does not try again.)
   vi.mocked(ipc.boardGet).mockResolvedValue(board({ connectionId: "c2" }));
-  const foreign = await loaded();
+  const foreign = await loaded("b1", "t2");
   expect(foreign.result.current).toMatchObject({ board: null, error: { kind: "invalid", message: strings.boards.foreign } });
   expect(isBoardProblem(foreign.result.current.error)).toBe(true);
   foreign.unmount();
 
   vi.mocked(ipc.boardGet).mockResolvedValue({ id: "b1", connectionId: "c1", widgets: "DROP TABLE" } as never);
-  const unreadable = await loaded();
+  const unreadable = await loaded("b1", "t3");
   expect(unreadable.result.current).toMatchObject({ board: null, error: { message: strings.boards.unreadable } });
   // One read each: an error is never tried again by itself.
   expect(ipc.boardGet).toHaveBeenCalledTimes(3);
@@ -192,6 +198,102 @@ test("a save that ends after the hook shows another board changes nothing shown,
   // The change made before leaving is not lost.
   expect(vi.mocked(ipc.boardSave).mock.calls[1][0]).toMatchObject({ id: "b1", name: "Kept", updatedAt: 200 });
   expect(result.current.board).toMatchObject({ id: "b2", name: "Other" });
+});
+
+test("a remount shows the tab's board at once and reads nothing, whatever it was doing", async () => {
+  const first = await loaded();
+  first.unmount();
+  const renders: Array<{ board: Board | null; loading: boolean }> = [];
+  const again = renderHook(() => {
+    const doc = useBoardDocument("t1", "c1", "b1");
+    renders.push({ board: doc.board, loading: doc.loading });
+    return doc;
+  });
+  // The first render already has it: no empty tab while a read comes back.
+  expect(renders[0]).toEqual({ board: board(), loading: false });
+  expect(again.result.current).toMatchObject({ board: board(), loading: false, error: null });
+  await act(async () => {});
+  expect(ipc.boardGet).toHaveBeenCalledTimes(1);
+
+  // A board that could not be read is not read again by a remount either (the user asks).
+  vi.mocked(ipc.boardGet).mockRejectedValue({ kind: "io", message: "database is locked" });
+  const failed = await loaded("b9", "t2");
+  expect(failed.result.current.error).toMatchObject({ kind: "io" });
+  failed.unmount();
+  const failedAgain = renderHook(() => useBoardDocument("t2", "c1", "b9"));
+  await act(async () => {});
+  expect(failedAgain.result.current).toMatchObject({ board: null, loading: false, error: { kind: "io" } });
+  expect(ipc.boardGet).toHaveBeenCalledTimes(2);
+});
+
+test("a save in flight survives a remount: nothing is read, and the next change is saved on the stored version", async () => {
+  const first = await loaded();
+  const save = pendingSave();
+  vi.mocked(ipc.boardSave).mockReturnValueOnce(save.promise);
+  act(() => first.result.current.update((b) => ({ ...b, locked: true })));
+  expect(first.result.current.saving).toBe(true);
+  // The tab is left and shown again while the save is on the wire.
+  first.unmount();
+  const again = renderHook(() => useBoardDocument("t1", "c1", "b1"));
+  expect(again.result.current).toMatchObject({ board: { locked: true, updatedAt: 100 }, saving: true, loading: false });
+  await act(async () => {});
+  // The version from before the save is never read back.
+  expect(ipc.boardGet).toHaveBeenCalledTimes(1);
+
+  await act(async () => save.resolve({ t: "saved", v: board({ locked: true, updatedAt: 200 }) }));
+  expect(again.result.current).toMatchObject({ board: { locked: true, updatedAt: 200 }, saving: false, notice: null });
+
+  // The next change is sent with the stored version's time: saved, not answered "changed".
+  vi.mocked(ipc.boardSave).mockResolvedValue({ t: "saved", v: board({ locked: true, name: "Next", updatedAt: 300 }) });
+  await act(async () => again.result.current.update((b) => ({ ...b, name: "Next" })));
+  expect(vi.mocked(ipc.boardSave).mock.lastCall?.[0]).toMatchObject({ name: "Next", locked: true, updatedAt: 200 });
+  expect(again.result.current).toMatchObject({ board: { name: "Next", updatedAt: 300 }, notice: null, error: null });
+});
+
+test("a reload asked while a save is in flight reads after the save, never the version before it", async () => {
+  const { result } = await loaded();
+  const save = pendingSave();
+  vi.mocked(ipc.boardSave).mockReturnValueOnce(save.promise);
+  act(() => result.current.update((b) => ({ ...b, locked: true })));
+  act(() => result.current.reload());
+  await act(async () => {});
+  // Still the one read of the start: the reload waits for the save's answer.
+  expect(ipc.boardGet).toHaveBeenCalledTimes(1);
+  // The board stays on screen meanwhile.
+  expect(result.current.board).toMatchObject({ locked: true });
+
+  vi.mocked(ipc.boardGet).mockResolvedValue(board({ locked: true, updatedAt: 200 }));
+  await act(async () => save.resolve({ t: "saved", v: board({ locked: true, updatedAt: 200 }) }));
+  await waitFor(() => expect(ipc.boardGet).toHaveBeenCalledTimes(2));
+  await waitFor(() => expect(result.current).toMatchObject({ board: { locked: true, updatedAt: 200 }, loading: false }));
+});
+
+test("another tab that shows a board while it is being saved reads it after the save", async () => {
+  const { result } = await loaded();
+  const save = pendingSave();
+  vi.mocked(ipc.boardSave).mockReturnValueOnce(save.promise);
+  act(() => result.current.update((b) => ({ ...b, locked: true })));
+  const other = renderHook(() => useBoardDocument("t2", "c1", "b1"));
+  await act(async () => {});
+  expect(ipc.boardGet).toHaveBeenCalledTimes(1);
+  expect(other.result.current).toMatchObject({ board: null, loading: true });
+  vi.mocked(ipc.boardGet).mockResolvedValue(board({ locked: true, updatedAt: 200 }));
+  await act(async () => save.resolve({ t: "saved", v: board({ locked: true, updatedAt: 200 }) }));
+  await waitFor(() => expect(other.result.current.board).toMatchObject({ locked: true, updatedAt: 200 }));
+});
+
+test("a closed tab's board is forgotten; its save in flight still ends and sends what waited", async () => {
+  const { result } = await loaded();
+  const save = pendingSave();
+  vi.mocked(ipc.boardSave).mockReturnValueOnce(save.promise).mockResolvedValue({ t: "saved", v: board({ updatedAt: 300 }) });
+  act(() => result.current.update((b) => ({ ...b, locked: true })));
+  act(() => result.current.update((b) => ({ ...b, name: "Kept" })));
+  act(() => useBoardDocs.getState().drop("t1"));
+  expect(useBoardDocs.getState().tabs).toEqual({});
+  await act(async () => save.resolve({ t: "saved", v: board({ locked: true, updatedAt: 200 }) }));
+  expect(vi.mocked(ipc.boardSave).mock.calls[1][0]).toMatchObject({ id: "b1", name: "Kept", updatedAt: 200 });
+  // Nothing of it comes back into the store.
+  expect(useBoardDocs.getState().tabs).toEqual({});
 });
 
 test("readBoard takes nothing on trust from a stored board", () => {

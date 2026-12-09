@@ -15,7 +15,7 @@ import {
   type WidgetRun,
   type WidgetRunStatus,
 } from "../../stores/boardRuns";
-import type { Workspace } from "../../stores/workspaces";
+import { type Workspace, useWorkspaces } from "../../stores/workspaces";
 import { MAX_SAMPLE_COLUMNS, MAX_VALUE_COLUMNS, MAX_WIDGETS, WIDGET_TIMEOUT_SECS } from "./limits";
 import { Scheduler, refreshIntervalMs, type Job } from "./scheduler";
 import type { Sample } from "./types";
@@ -199,6 +199,7 @@ class BoardEngine {
   /** The widgets of the board shown, by id. */
   private widgets = new Map<string, Widget>();
   private readonly unsubscribe: () => void;
+  private readonly unfollow: () => void;
 
   constructor(private readonly tabId: string) {
     useBoardRuns.getState().ensure(tabId);
@@ -206,6 +207,28 @@ class BoardEngine {
     this.unsubscribe = useBoardRuns.subscribe((s) => {
       if (!s.tabs[tabId]) this.dispose();
     });
+    // The tab's workspace, whether or not the tab is shown: a session must not stay open on
+    // a database the workspace has left, nor be kept after its connection went.
+    this.unfollow = useWorkspaces.subscribe((state, prev) => {
+      if (state.workspaces !== prev.workspaces) this.followWorkspace(state.workspaces);
+    });
+  }
+
+  /**
+   * The workspace that holds the tab changed its database, its connection or its id while
+   * nothing may be showing the tab: the inputs follow at once (a hook that is mounted brings
+   * the same values with its next render).
+   */
+  private followWorkspace(workspaces: readonly Workspace[]): void {
+    const inputs = this.inputs;
+    if (this.disposed || !inputs) return;
+    const ws = workspaces.find((w) => w.tabs.some((t) => t.id === this.tabId));
+    // Not a tab of the store (closing: `drop` ends this engine).
+    if (!ws) return;
+    const connected = ws.status === "connected";
+    if (ws.id === inputs.workspaceId && connected === inputs.connected && ws.database === inputs.database) return;
+    this.inputs = { ...inputs, workspaceId: ws.id, connected, database: ws.database };
+    this.reconcile();
   }
 
   attach(): void {
@@ -303,7 +326,9 @@ class BoardEngine {
 
     if (this.sessionFor !== null) {
       if (!inputs.connected || inputs.workspaceId !== this.sessionFor.workspaceId) {
-        // The backend closed the session with its workspace.
+        // The backend closes the session with its workspace (a disconnect, a reconnect in
+        // place): the query in flight is cancelled first, in case it is still there.
+        this.supersede(true);
         this.forgetSession(false);
       } else if (inputs.database !== this.sessionFor.database) {
         // The workspace moved to another database: what is shown belongs to the old one.
@@ -664,6 +689,7 @@ class BoardEngine {
     this.startPending = false;
     document.removeEventListener("visibilitychange", this.onVisibility);
     this.unsubscribe();
+    this.unfollow();
     this.rejectAdHoc();
     // Whoever waits for an answer stops waiting (and its deadline timer goes).
     this.abortWire?.(CANCELLED);
@@ -681,6 +707,20 @@ function engineFor(tabId: string): BoardEngine {
     engines.set(tabId, engine);
   }
   return engine;
+}
+
+/**
+ * The run of one widget of the board `boardId` shown in the tab `tabId`, read by its own
+ * frame: a result that arrives draws that frame again, not the board. Like `BoardRunner.runs`,
+ * it is an idle run while the stored one is another board's or another query's (just edited).
+ */
+export function useWidgetRun(tabId: string, boardId: string, widget: Widget): WidgetRun {
+  const run = useBoardRuns((s) => {
+    const tab = s.tabs[tabId];
+    return tab !== undefined && tab.boardId === boardId ? tab.widgets[widget.id] : undefined;
+  });
+  const sql = widget.sql;
+  return useMemo(() => (run !== undefined && run.sql === sql ? run : idleRun(sql)), [run, sql]);
 }
 
 /**

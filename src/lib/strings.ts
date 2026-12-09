@@ -1499,6 +1499,66 @@ export const strings = {
     /** A board tab on a connection without metrics boards (restored from another version or connection kind). */
     unavailable: "Metrics boards are not available on this connection.",
     closeTab: "Close tab",
+    /** The live board (features/boards/BoardTab): its bar, its banners. */
+    toolbar: "Board actions",
+    refreshAll: "Refresh All",
+    pause: "Pause",
+    resume: "Resume",
+    /** The layout lock: no handles, no gestures (the widgets keep refreshing). */
+    lock: "Lock",
+    unlock: "Unlock",
+    lockHint: "Lock the layout: widgets can no longer be moved or resized",
+    unlockHint: "Unlock the layout",
+    /** The board's state, next to its name. */
+    paused: "Paused",
+    /** Why Refresh, Refresh All or Pause cannot act now (their tooltip). */
+    off: {
+      notStarted: "The board is not started",
+      paused: "The board is paused",
+      connectionLost: "The connection was lost",
+      confirm: "The board waits for your confirmation",
+      refused: "Edit the query to run it again",
+      noWidgets: "This board has no widgets",
+    },
+    connectionLost: "Connection lost. The widgets are paused.",
+    retryConnection: "Retry",
+    /** Safe mode "confirm all queries": nothing runs before Start and its confirmation. */
+    confirmAll: "This connection confirms every query.",
+    confirmCount: (n: number) =>
+      n === 1 ? "1 query waits for your confirmation." : `${n.toLocaleString("en-US")} queries wait for your confirmation.`,
+    start: "Start",
+    /** The scrolling area of the widgets. */
+    widgetsLabel: "Widgets",
+    /** One widget's frame (features/boards/WidgetFrame). */
+    frame: {
+      /** A widget saved without a title. */
+      untitled: "Untitled widget",
+      actions: "Widget actions",
+      refresh: "Refresh",
+      refreshing: "Refreshing…",
+      loading: "Loading…",
+      /** The age of the value shown: "Updated just now", "Updated 12 s ago", "Updated 5 min ago". */
+      updatedNow: "Updated just now",
+      updatedSeconds: (n: number) => `Updated ${n} s ago`,
+      updatedMinutes: (n: number) => `Updated ${n} min ago`,
+      updatedHours: (n: number) => `Updated ${n} h ago`,
+      updatedDays: (n: number) => `Updated ${n} d ago`,
+      /** The tooltip of that line: how long the query took. */
+      took: (ms: number) => `Query took ${ms.toLocaleString("en-US")} ms`,
+      /** The value shown is older than the last try (which failed, was refused or waits). */
+      stale: "Stale",
+      staleSeparator: " · ",
+      failed: "Query failed:",
+      retry: "Retry",
+      /** That button's name (a board has one per failed widget, and its own Retry). */
+      retryWidget: (title: string) => `Retry ${title}`,
+      /** The backend refused the query (not a read): its reason follows. */
+      refused: "Query refused:",
+      refusedHint: "Edit the query to run it again.",
+      needsConfirm: "Waiting for confirmation",
+      /** The end of an error message cut to a bounded length. */
+      ellipsis: "…",
+    },
   },
   /** The Process List dialog (server sessions; plan process-list-01). */
   processes: {
