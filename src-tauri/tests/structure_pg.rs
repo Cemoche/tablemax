@@ -275,6 +275,18 @@ fn retype(name: &str, type_name: &str) -> AlterOp {
     )
 }
 
+/// A type change and a comment on one column: one change (a column takes one at most).
+fn retype_with_comment(name: &str, type_name: &str, text: &str) -> AlterOp {
+    alter(
+        name,
+        ColumnPatch {
+            type_name: Some(type_name.into()),
+            comment: Some(text.into()),
+            ..ColumnPatch::default()
+        },
+    )
+}
+
 fn comment(name: &str, text: &str) -> AlterOp {
     alter(
         name,
@@ -539,9 +551,8 @@ async fn failure_rolls_back_every_statement() {
         .await;
         let before = db.snapshot("t").await;
         let ops = [
-            retype("v", "bigint"),
+            retype_with_comment("v", "bigint", "about to vanish"),
             add("extra", "text", true, expr("'x'")),
-            comment("v", "about to vanish"),
             add_index("t_v_idx", &["v"], false),
             add_index("t_dup_key", &["dup"], true),
         ];
@@ -928,9 +939,8 @@ async fn cancel_at_any_moment_never_hides_a_change() {
             let before = db.snapshot(&table).await;
             let index = format!("{table}_v_idx");
             let ops = [
-                retype("v", "bigint"),
+                retype_with_comment("v", "bigint", "c"),
                 add_index(&index, &["v"], false),
-                comment("v", "c"),
             ];
             let (ctx, plan) = db.plan(&table, &ops).await;
             let s = db.s.clone();
