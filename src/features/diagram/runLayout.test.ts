@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { layoutGraph, type LayoutInput, type LayoutResult } from "./layout";
 import type { LayoutRequest, LayoutResponse } from "./layout.worker";
-import { runLayout } from "./runLayout";
+import { LAYOUT_TIMEOUT_MS, runLayout } from "./runLayout";
 
 const input: LayoutInput = {
   nodes: [
@@ -177,6 +177,38 @@ describe("runLayout", () => {
     await expect(pending).rejects.toThrow();
     expect(worker.terminate).toHaveBeenCalledTimes(1);
     expect(worker.onmessageerror).toBeNull();
+  });
+
+  it("a_worker_that_never_answers_is_given_up_after_the_time_bound", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    vi.stubGlobal("Worker", FakeWorker);
+    const controller = new AbortController();
+    const pending = runLayout(input, controller.signal);
+    let failure: unknown = null;
+    pending.catch((e) => {
+      failure = e;
+    });
+    const worker = FakeWorker.instances[0];
+    vi.advanceTimersByTime(LAYOUT_TIMEOUT_MS - 1);
+    await Promise.resolve();
+    expect(failure).toBeNull();
+    expect(worker.terminate).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(1);
+    await expect(pending).rejects.toMatchObject({ name: "TimeoutError" });
+    expect(worker.terminate).toHaveBeenCalledTimes(1);
+    expect(worker.onmessage).toBeNull();
+    // Not an abort (the tab shows an error with Retry), and nothing more happens after it.
+    expect(failure).not.toMatchObject({ name: "AbortError" });
+    controller.abort();
+    worker.reply({ id: worker.posted[0].id, result: canned });
+    expect(worker.terminate).toHaveBeenCalledTimes(1);
+
+    // An answer in time clears the timer.
+    const answered = runLayout(input, new AbortController().signal);
+    const second = FakeWorker.instances[1];
+    second.reply({ id: second.posted[0].id, result: canned });
+    await expect(answered).resolves.toEqual(canned);
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it("abort_rejects_and_terminates_the_worker", async () => {

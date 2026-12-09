@@ -258,7 +258,6 @@ export function DiagramCanvas(props: DiagramCanvasProps) {
       e.preventDefault();
       live.gesture = { kind: "pan", pointerId: e.pointerId, start: at, from: current(), moved: false, clears: false };
     } else if (e.button === 0) {
-      hostRef.current?.focus({ preventScroll: true });
       const hit = hitAt(at);
       const node = hit ? shownScene().byId.get(hit.id) : undefined;
       live.gesture = node
@@ -275,6 +274,9 @@ export function DiagramCanvas(props: DiagramCanvasProps) {
     } else {
       return;
     }
+    // Every press that starts a pan or a drag focuses the area (the middle button's too, whose
+    // default is prevented), so Escape can undo it and the area's pane is the focused one.
+    hostRef.current?.focus({ preventScroll: true });
     capture(e.pointerId, true);
   };
 

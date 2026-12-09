@@ -6,6 +6,13 @@ let lastRequest = 0;
 /** The message of a worker answer that could not be read (not shown as is: a developer's hint). */
 const LAYOUT_UNREADABLE = "The layout worker sent an answer that could not be read.";
 
+/**
+ * How long a worker may take before it is given up (the plan gives no value). Generous: the
+ * layout of the caps (2,000 tables, 50,000 links) takes seconds; a worker that hangs or died
+ * without an error event must not leave "Laying out…" forever.
+ */
+export const LAYOUT_TIMEOUT_MS = 120_000;
+
 function aborted(): DOMException {
   return new DOMException("The layout was aborted.", "AbortError");
 }
@@ -18,7 +25,8 @@ function aborted(): DOMException {
  * own origin, so the CSP stays as it is. Without `Worker` (jsdom), or when it cannot be built,
  * the layout runs on the main thread in a later task (`setTimeout(0)`). A worker that fails
  * (its script, a request it cannot be sent, an answer that cannot be read) rejects the
- * promise and is terminated: the caller says so and offers to try again.
+ * promise and is terminated: the caller says so and offers to try again. So does a worker that
+ * has not answered after `LAYOUT_TIMEOUT_MS`.
  */
 export function runLayout(
   input: LayoutInput,
@@ -42,6 +50,7 @@ export function runLayout(
   const id = ++lastRequest;
   return new Promise<LayoutResult>((resolve, reject) => {
     const finish = () => {
+      clearTimeout(timer);
       signal.removeEventListener("abort", onAbort);
       running.onmessage = null;
       running.onerror = null;
@@ -69,6 +78,11 @@ export function runLayout(
       reject(new Error(LAYOUT_UNREADABLE));
     };
     signal.addEventListener("abort", onAbort, { once: true });
+    // No answer in time: given up like the other ends (terminated, rejected, Retry shown).
+    const timer = setTimeout(() => {
+      finish();
+      reject(new DOMException("The layout took too long.", "TimeoutError"));
+    }, LAYOUT_TIMEOUT_MS);
     const request: LayoutRequest = { id, input, opts };
     try {
       running.postMessage(request);

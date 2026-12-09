@@ -296,6 +296,21 @@ test("middle_button_and_space_drag_pan_even_over_a_table", () => {
   expect(host.style.cursor).toBe("");
 });
 
+test("a_middle_button_pan_focuses_the_area_so_escape_undoes_it", () => {
+  const { host } = setup();
+  frame();
+  (document.activeElement as HTMLElement | null)?.blur();
+  expect(host).not.toHaveFocus();
+  fireEvent.pointerDown(host, pointer(790, 590, { button: 1, buttons: 4 }));
+  expect(host).toHaveFocus();
+  fireEvent.pointerMove(host, pointer(700, 500, { buttons: 4 }));
+  frame();
+  expect(drawnViewport()).toEqual({ x: 90, y: 90, zoom: 1 });
+  fireEvent.keyDown(document.activeElement as HTMLElement, { key: "Escape" });
+  frame();
+  expect(drawnViewport()).toEqual(AT_ORIGIN);
+});
+
 test("dragging_a_table_moves_it_and_its_links", () => {
   const { props, host } = setup({ initialViewport: { x: 0, y: 0, zoom: 0.5 } });
   frame();
