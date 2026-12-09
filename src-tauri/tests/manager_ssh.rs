@@ -430,6 +430,75 @@ async fn reopens_tunnel_after_it_dies() {
     assert!(!new.is_alive());
 }
 
+/// Reconnect (#123): the SSH tunnel is closed and a new one opened with the secret typed
+/// at opening (Ask mode: nothing to read from the keyring), its running query cancelled
+/// first, its SQL sessions closed; the workspace keeps its id.
+#[tokio::test]
+async fn reconnect_workspace_rebuilds_the_tunnel() {
+    let fx = fixture();
+    let (cfg, pw) = pg_over_ssh(ssh_settings(SshAuth::Password, PasswordMode::Ask));
+    let saved = fx.mgr.save_connection(cfg, pw, None).await.unwrap();
+    let ws = open_confirming(&fx, &saved.id, None, Some(SSH_PASSWORD)).await;
+    let id = ws.workspace_id.as_str();
+    let old = fx.mgr.workspace_tunnel(id).await.unwrap();
+    let before = fx.mgr.browse(id).await.unwrap();
+    let sid = fx.mgr.open_sql_session(id).await.unwrap();
+    let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+    let batch = {
+        let (mgr, sid) = (fx.mgr.clone(), sid.clone());
+        tokio::spawn(async move {
+            mgr.execute_batch(&sid, vec!["select pg_sleep(30)".into()], false, move |e| {
+                let _ = tx.send(match e {
+                    ExecEvent::StatementStarted { .. } => "started".into(),
+                    ExecEvent::BatchFinished { cancelled } => format!("batch:{cancelled}"),
+                    _ => String::new(),
+                });
+            })
+            .await
+        })
+    };
+    assert_eq!(rx.recv().await.as_deref(), Some("started"));
+
+    let info = tokio::time::timeout(WAIT, fx.mgr.reconnect_workspace(id))
+        .await
+        .expect("reconnect must not wait for the query")
+        .unwrap();
+    assert_eq!(info.workspace_id, ws.workspace_id);
+    tokio::time::timeout(WAIT, batch)
+        .await
+        .expect("the running query was cancelled")
+        .unwrap()
+        .unwrap();
+    let mut events = Vec::new();
+    while let Ok(e) = rx.try_recv() {
+        events.push(e);
+    }
+    assert!(events.contains(&"batch:true".to_string()), "{events:?}");
+
+    assert!(!old.is_alive());
+    let new = fx.mgr.workspace_tunnel(id).await.unwrap();
+    assert!(new.is_alive() && !Arc::ptr_eq(&old, &new));
+    let browse = fx.mgr.browse(id).await.unwrap();
+    assert!(!Arc::ptr_eq(&before, &browse));
+    let schemas = tokio::time::timeout(WAIT, browse.list_schemas())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(schemas.iter().any(|s| s == "public"), "{schemas:?}");
+    assert_eq!(
+        fx.mgr
+            .execute_batch(&sid, vec!["select 1".into()], false, |_| {})
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::NotFound
+    );
+    let fresh = fx.mgr.open_sql_session(id).await.unwrap();
+    assert_select_one(&fx.mgr, &fresh).await.unwrap();
+    fx.mgr.close_workspace(id).await.unwrap();
+    assert!(!new.is_alive());
+}
+
 /// After the saved connection was moved to another SSH account (with its own stored
 /// password), a workspace still on the old one must not read the keyring to reopen its
 /// tunnel: that secret belongs to the new target.

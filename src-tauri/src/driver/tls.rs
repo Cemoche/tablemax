@@ -69,24 +69,31 @@ pub fn default_ssl_mode(host: &str, over_ssh: bool) -> SslMode {
 }
 
 /// [`default_ssl_mode`] for a driver. Redis has no `Prefer` (its TLS is not negotiated
-/// in the protocol): `Disable` for a local host or through an SSH tunnel.
+/// in the protocol), nor has ClickHouse (HTTP or HTTPS): `Disable` for a local host or
+/// through an SSH tunnel.
 pub fn default_ssl_mode_for(kind: DriverKind, host: &str, over_ssh: bool) -> SslMode {
     match kind {
-        DriverKind::Redis if over_ssh || is_local_host(host) => SslMode::Disable,
-        DriverKind::Redis => SslMode::VerifyFull,
+        DriverKind::ClickHouse | DriverKind::Redis if over_ssh || is_local_host(host) => {
+            SslMode::Disable
+        }
+        DriverKind::ClickHouse | DriverKind::Redis => SslMode::VerifyFull,
         _ => default_ssl_mode(host, over_ssh),
     }
 }
 
 /// The SSL modes a driver offers: MySQL/MariaDB have no `VerifyCa` (mysql_async), MongoDB
 /// only `Disable`, `Require` and `VerifyFull` (the `mongodb` crate cannot verify a
-/// certificate without verifying the host name), Redis no `Prefer` (TLS or not is
+/// certificate without verifying the host name), ClickHouse no `Prefer` (HTTP and HTTPS
+/// are two ports: there is nothing to fall back to), Redis no `Prefer` (TLS or not is
 /// decided before the first byte: there is nothing to fall back from).
 pub fn ssl_modes_for(kind: DriverKind) -> &'static [SslMode] {
     use SslMode::*;
     match kind {
         DriverKind::Postgres | DriverKind::Sqlite => &[Disable, Prefer, Require, VerifyCa, VerifyFull],
         DriverKind::MySql | DriverKind::MariaDb => &[Disable, Prefer, Require, VerifyFull],
+        // No `VerifyCa`: the TDS client cannot check a chain without the host name.
+        DriverKind::SqlServer => &[Disable, Prefer, Require, VerifyFull],
+        DriverKind::ClickHouse => &[Disable, Require, VerifyCa, VerifyFull],
         DriverKind::MongoDb => &[Disable, Require, VerifyFull],
         DriverKind::Redis => &[Disable, Require, VerifyCa, VerifyFull],
     }
@@ -537,6 +544,73 @@ mod tests {
         ] {
             assert_eq!(default_ssl_mode(h, false), SslMode::Prefer, "{h}");
             assert_eq!(default_ssl_mode(h, true), SslMode::Prefer, "{h} over ssh");
+        }
+    }
+}
+
+#[cfg(test)]
+mod sqlserver_tests {
+    use super::*;
+
+    #[test]
+    fn ssl_modes_for_sql_server() {
+        assert_eq!(
+            ssl_modes_for(DriverKind::SqlServer),
+            [
+                SslMode::Disable,
+                SslMode::Prefer,
+                SslMode::Require,
+                SslMode::VerifyFull
+            ]
+        );
+        // A new connection starts with the shared default, which SQL Server offers.
+        for (host, over_ssh) in [
+            ("localhost", false),
+            ("db.example.com", false),
+            ("db.example.com", true),
+        ] {
+            let mode = default_ssl_mode_for(DriverKind::SqlServer, host, over_ssh);
+            assert_eq!(mode, default_ssl_mode(host, over_ssh), "{host}");
+            assert!(
+                ssl_modes_for(DriverKind::SqlServer).contains(&mode),
+                "{host}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod clickhouse_tests {
+    use super::*;
+
+    /// No `Prefer`: HTTP and HTTPS are two ports, there is nothing to fall back to.
+    #[test]
+    fn ssl_modes_for_clickhouse() {
+        assert_eq!(
+            ssl_modes_for(DriverKind::ClickHouse),
+            [
+                SslMode::Disable,
+                SslMode::Require,
+                SslMode::VerifyCa,
+                SslMode::VerifyFull
+            ]
+        );
+    }
+
+    /// The default of a ClickHouse connection is a mode ClickHouse offers: `VerifyFull`
+    /// for a remote host reached directly, `Disable` for a local host or through SSH.
+    #[test]
+    fn default_ssl_mode_for_clickhouse() {
+        let k = DriverKind::ClickHouse;
+        for (host, over_ssh, expected) in [
+            ("ch.example.com", false, SslMode::VerifyFull),
+            ("ch.example.com", true, SslMode::Disable),
+            ("localhost", false, SslMode::Disable),
+            ("127.0.0.1", true, SslMode::Disable),
+        ] {
+            let mode = default_ssl_mode_for(k, host, over_ssh);
+            assert_eq!(mode, expected, "{host} {over_ssh}");
+            assert!(ssl_modes_for(k).contains(&mode), "{host} {over_ssh}");
         }
     }
 }

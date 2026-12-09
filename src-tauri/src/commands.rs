@@ -206,6 +206,16 @@ pub async fn workspace_close(
     state.close_workspace(&workspace_id).await
 }
 
+/// Reconnect (#123): closes the workspace's connections (SQL sessions, browse connection,
+/// SSH tunnel) and opens new ones with the same parameters, under the same workspace id.
+#[tauri::command]
+pub async fn workspace_reconnect(
+    state: State<'_, SessionManager>,
+    workspace_id: String,
+) -> AppResult<WorkspaceInfo> {
+    state.reconnect_workspace(&workspace_id).await
+}
+
 /// Bytes per second moved by the workspace's network connections (#112), polled by the
 /// status pill; `null` when not counted (SQLite, MongoDB) or not known yet. Counts only.
 #[tauri::command]
@@ -253,7 +263,8 @@ pub async fn table_page(
 }
 
 /// `filters` may be omitted (no filter), `combine` too (AND). The exact count threshold
-/// comes from the user's settings (`exact_count_threshold`), read at each call.
+/// comes from the user's settings (`exact_count_threshold`), read at each call. With a
+/// `count_id`, `table_count_cancel` can stop the count.
 #[tauri::command]
 pub async fn table_count(
     app: AppHandle,
@@ -262,20 +273,33 @@ pub async fn table_count(
     object: ObjectRef,
     filters: Option<Vec<Filter>>,
     combine: Option<FilterCombine>,
+    count_id: Option<String>,
 ) -> AppResult<RowCount> {
     let path = settings_path(&app)?;
     let settings = tokio::task::spawn_blocking(move || settings::load(&path))
         .await
         .map_err(|e| AppError::new(ErrorKind::Io, e.to_string()))?;
     state
-        .table_count(
+        .table_count_with_id(
             &workspace_id,
             &object,
             &filters.unwrap_or_default(),
             combine.unwrap_or_default(),
             settings.exact_count_threshold,
+            count_id.as_deref(),
         )
         .await
+}
+
+/// Stops the count started with `count_id` (`table_count`): it fails with `Cancelled`, the
+/// browse connection stays usable. `Ok` when no such count runs.
+#[tauri::command]
+pub async fn table_count_cancel(
+    state: State<'_, SessionManager>,
+    workspace_id: String,
+    count_id: String,
+) -> AppResult<()> {
+    state.table_count_cancel(&workspace_id, &count_id).await
 }
 
 /// The WHERE clause the grid's filters give, with placeholders (`sql`) and, for display

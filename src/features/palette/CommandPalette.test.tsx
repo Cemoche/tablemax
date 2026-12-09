@@ -12,7 +12,8 @@ import { useConnections } from "../../stores/connections";
 import { formatShortcut } from "../../lib/platform";
 import { usePendingChanges } from "../../stores/pendingChanges";
 import { DEFAULT_SETTINGS, useSettings } from "../../stores/settings";
-import { type Workspace, sqlCapabilities, useWorkspaces } from "../../stores/workspaces";
+import { useWindowClose } from "../../stores/windowClose";
+import { type Workspace, keyValueCapabilities, sqlCapabilities, useWorkspaces } from "../../stores/workspaces";
 import { registerEditorCommands } from "../editor/editorCommands";
 import { CommandPalette } from "./CommandPalette";
 
@@ -274,6 +275,24 @@ test("Mod+K picks a schema where the database cannot be switched; nothing when d
   useWorkspaces.setState({ workspaces: [workspace({ status: "disconnected" })] });
   await user.keyboard(MOD_K);
   expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+});
+
+test("ctrl_k_lists_redis_databases: Mod+K on a key-value workspace picks one of db0…dbN", async () => {
+  const dbs = ["db0", "db1", "db2", "db15"];
+  useWorkspaces.setState({
+    workspaces: [
+      workspace({ dialect: null, kind: "redis", capabilities: keyValueCapabilities, database: "db0", schemas: dbs, currentSchema: "db0" }),
+    ],
+  });
+  const user = await open(MOD_K);
+  const dialog = await screen.findByRole("dialog");
+  expect(within(dialog).getByRole("combobox")).toHaveAttribute("placeholder", strings.palette.schemaPlaceholder);
+  const listed = within(dialog).getAllByRole("option").map((o) => o.firstElementChild?.textContent);
+  expect(listed).toEqual(dbs);
+  // Logical databases are not switched like PostgreSQL's: no database list is asked.
+  expect(ipc.databasesList).not.toHaveBeenCalled();
+  await user.click(within(dialog).getByText("db15"));
+  expect(useWorkspaces.getState().workspaces[0].currentSchema).toBe("db15");
 });
 
 test("the toolbar's Open Anything and database buttons open the palette", async () => {
@@ -567,4 +586,23 @@ test("palette_process_list_row: not listed while the connection list is shown (n
   await openActions();
   expect(screen.getByText(strings.palette.action.newQuery)).toBeInTheDocument();
   expect(processListOption()).toBeUndefined();
+});
+
+test("the window's close question closes an open palette (its backdrop would cover the question)", async () => {
+  await open(MOD_P);
+  await screen.findByRole("dialog", { name: strings.palette.label });
+  act(() => {
+    void useWindowClose.getState().ask({
+      quitting: false,
+      count: 1,
+      tabs: 1,
+      unsure: false,
+      tables: ["t"],
+      queries: 0,
+      transfers: 0,
+      saveFailed: false,
+    });
+  });
+  await waitFor(() => expect(screen.queryByRole("dialog", { name: strings.palette.label })).toBeNull());
+  act(() => useWindowClose.getState().cancel());
 });

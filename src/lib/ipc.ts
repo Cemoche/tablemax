@@ -111,6 +111,10 @@ export const importTablePlusDiscard = (importId: string | null) =>
 export const workspaceClose = (workspaceId: string) =>
   invoke<void>("workspace_close", { workspaceId });
 
+/** Closes the workspace's connections and opens them again, same parameters and id (#123). */
+export const workspaceReconnect = (workspaceId: string) =>
+  invoke<WorkspaceInfo>("workspace_reconnect", { workspaceId });
+
 /** Bytes/s over the last 2 s; null when not counted (SQLite, MongoDB) or not known yet. */
 export const workspaceThroughput = (workspaceId: string) =>
   invoke<Throughput | null>("workspace_throughput", { workspaceId });
@@ -126,14 +130,23 @@ export const tablePage = (workspaceId: string, request: PageRequest) =>
 
 /**
  * Above the exact count threshold (a setting) the count is an estimate; with filters it
- * is capped (estimate = the threshold beyond).
+ * is capped (estimate = the threshold beyond). With a `countId` (unique in the app),
+ * `tableCountCancel` can stop it: it then rejects with `cancelled`.
  */
 export const tableCount = (
   workspaceId: string,
   object: ObjectRef,
   filters: Filter[] = [],
   combine: FilterCombine = "and",
-) => invoke<RowCount>("table_count", { workspaceId, object, filters, combine });
+  countId?: string,
+) => invoke<RowCount>("table_count", { workspaceId, object, filters, combine, countId });
+
+/**
+ * Stops the count started with `countId` (no-op once it ended): its statement is
+ * interrupted on the browse connection, which stays usable.
+ */
+export const tableCountCancel = (workspaceId: string, countId: string) =>
+  invoke<void>("table_count_cancel", { workspaceId, countId });
 
 /**
  * The WHERE clause the grid's page uses for these filters (`WHERE …`, or "" without

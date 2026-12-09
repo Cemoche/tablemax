@@ -17,6 +17,7 @@ use async_trait::async_trait;
 use rusqlite::types::{ToSqlOutput, ValueRef};
 use rusqlite::{Connection, InterruptHandle, OpenFlags, OptionalExtension, ToSql};
 
+use super::cancel::StatementCancel;
 use super::catalog::{Catalog, CatalogColumn, DbRoutine, group_rows};
 use super::dml::{self, ApplyOutcome};
 use super::meta::{
@@ -659,6 +660,30 @@ impl Session for SqliteSession {
 
     async fn query_full(&self, stmt: &Statement) -> AppResult<ResultSet> {
         self.query_with(stmt, true).await
+    }
+
+    /// Armed under the connection's mutex: an interrupt with no statement running is a
+    /// no-op, so it can only stop this one.
+    async fn query_cancellable(
+        &self,
+        stmt: &Statement,
+        cancel: &StatementCancel,
+    ) -> AppResult<ResultSet> {
+        let stmt = stmt.clone();
+        let (cancel, canceller) = (cancel.clone(), self.canceller());
+        self.with_conn(move |c| {
+            cancel.arm(canceller)?;
+            let out = c.prepare(&stmt.sql).map_err(map_err).and_then(|mut prepared| {
+                read_rows(
+                    &mut prepared,
+                    rusqlite::params_from_iter(stmt.params.iter()),
+                    false,
+                )
+            });
+            cancel.disarm_blocking();
+            out
+        })
+        .await
     }
 
     async fn apply(&self, stmts: &[Statement], expect_one: &[bool]) -> AppResult<ApplyOutcome> {
