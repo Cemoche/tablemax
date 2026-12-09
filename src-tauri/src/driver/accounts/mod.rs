@@ -50,6 +50,10 @@ pub enum Limitation {
     RolesHidden,
     /// Routine privileges (`mysql.procs_priv`) cannot be read.
     RoutinesHidden,
+    /// The global privileges are not read: the list has no `Global` row whatever the
+    /// account holds (a MariaDB role: `information_schema` lists the global privileges of
+    /// accounts only).
+    GlobalPrivilegesHidden,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -151,7 +155,7 @@ pub async fn list_accounts(s: &dyn Session) -> AppResult<AccountList> {
         Dialect::Postgres => postgres::list(s).await,
         Dialect::MySql => mysql::list(s).await,
         Dialect::Sqlite => Err(no_users()),
-        Dialect::SqlServer => Err(super::not_supported()),
+        Dialect::SqlServer | Dialect::ClickHouse => Err(super::not_supported()),
     }
 }
 
@@ -162,7 +166,7 @@ pub async fn account_detail(s: &dyn Session, a: &AccountRef) -> AppResult<Accoun
         Dialect::Postgres => postgres::detail(s, a).await,
         Dialect::MySql => mysql::detail(s, a).await,
         Dialect::Sqlite => Err(no_users()),
-        Dialect::SqlServer => Err(super::not_supported()),
+        Dialect::SqlServer | Dialect::ClickHouse => Err(super::not_supported()),
     }
 }
 
@@ -192,7 +196,7 @@ pub(crate) fn secrets_in(dialect: Dialect, sql: &str) -> Vec<&'static str> {
     let words = match dialect {
         Dialect::Postgres => PG_SECRET_WORDS,
         Dialect::MySql => MYSQL_SECRET_WORDS,
-        Dialect::Sqlite | Dialect::SqlServer => &[],
+        Dialect::Sqlite | Dialect::SqlServer | Dialect::ClickHouse => &[],
     };
     let text = sql
         .split_whitespace()
@@ -212,8 +216,9 @@ pub(crate) fn secrets_in(dialect: Dialect, sql: &str) -> Vec<&'static str> {
 }
 
 /// `text` (lowercase) without the `priv` of each `json_value(priv, '$.<key>')` whose key
-/// is one plain name: one value of `mysql.global_priv`, not the whole document (`'$'`) or a
-/// wildcard path. The key stays, so a secret key is still found.
+/// is one plain name, or the plugin name of one alternative authentication
+/// (`auth_or[<n>].plugin`): one value of `mysql.global_priv`, not the whole document
+/// (`'$'`) or a wildcard path. The key stays, so a secret key is still found.
 #[cfg(test)]
 fn without_one_key_reads(text: &str) -> String {
     const HEAD: &str = "json_value(priv,";
@@ -226,7 +231,14 @@ fn without_one_key_reads(text: &str) -> String {
             .strip_prefix("'$.")
             .and_then(|p| p.split_once("')"))
             .is_some_and(|(key, _)| {
-                !key.is_empty() && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                let plain = |k: &str| {
+                    !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                };
+                let alternative_plugin = key
+                    .strip_prefix("auth_or[")
+                    .and_then(|k| k.strip_suffix("].plugin"))
+                    .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
+                plain(key) || alternative_plugin
             });
         out.push_str(&rest[..i]);
         out.push_str(if one_key { "json_value(," } else { HEAD });
@@ -373,10 +385,16 @@ mod tests {
             serde_json::to_value([
                 Limitation::OwnAccountOnly,
                 Limitation::RolesHidden,
-                Limitation::RoutinesHidden
+                Limitation::RoutinesHidden,
+                Limitation::GlobalPrivilegesHidden
             ])
             .unwrap(),
-            json!(["ownAccountOnly", "rolesHidden", "routinesHidden"])
+            json!([
+                "ownAccountOnly",
+                "rolesHidden",
+                "routinesHidden",
+                "globalPrivilegesHidden"
+            ])
         );
 
         // The frontend sends the account back (`user_detail`).
@@ -411,22 +429,29 @@ mod tests {
             pg("SELECT rolname, rolpassword FROM pg_catalog.pg_authid"),
             ["pg_authid", "rolpassword"]
         );
-        assert_eq!(pg("select usename, PASSWD from pg_user"), ["pg_user", "passwd"]);
-        assert_eq!(pg(r#"SELECT "passwd" FROM pg_shadow"#), ["pg_shadow", "passwd"]);
+        assert_eq!(
+            pg("select usename, PASSWD from pg_user"),
+            ["pg_user", "passwd"]
+        );
+        assert_eq!(
+            pg(r#"SELECT "passwd" FROM pg_shadow"#),
+            ["pg_shadow", "passwd"]
+        );
         // Whole words only: other catalogs that merely start the same way are fine.
         assert!(pg("SELECT rolname FROM pg_roles, pg_user_mappings").is_empty());
         // Every column of a row, however it is spelt.
         assert_eq!(pg("SELECT * FROM pg_shadow"), ["pg_shadow", "*"]);
         assert_eq!(pg("SELECT pg_authid.* FROM pg_authid"), ["pg_authid", "*"]);
         assert_eq!(pg("SELECT a.* FROM pg_roles a"), ["*"]);
-        assert_eq!(pg("SELECT r.rolname FROM (SELECT * FROM pg_roles) r"), ["*"]);
+        assert_eq!(
+            pg("SELECT r.rolname FROM (SELECT * FROM pg_roles) r"),
+            ["*"]
+        );
         assert_eq!(pg("SELECT/**/*FROM pg_roles"), ["*"]);
         assert_eq!(pg("SELECT (aclexplode(datacl)).* FROM pg_database"), ["*"]);
         // A count, and a `*` in a string, a dollar-quoted string, a quoted name or a
         // comment, are fine.
-        assert!(
-            pg(r#"SELECT count(*), '*', $$*$$, "a*" /* * */ FROM pg_roles -- *"#).is_empty()
-        );
+        assert!(pg(r#"SELECT count(*), '*', $$*$$, "a*" /* * */ FROM pg_roles -- *"#).is_empty());
 
         let my = |sql| secrets_in(Dialect::MySql, sql);
         assert_eq!(
@@ -451,8 +476,14 @@ mod tests {
         assert!(my("SELECT COUNT(*), '*.*', \"*\", `a*` /* * */ FROM mysql.user # *").is_empty());
         assert!(my("SELECT User -- *\nFROM mysql.user").is_empty());
         // `Priv`: one named key, never the whole document or a wildcard path.
-        assert_eq!(my("SELECT JSON_VALUE(Priv, '$') FROM mysql.global_priv"), ["priv"]);
-        assert_eq!(my("SELECT JSON_VALUE(Priv, '$.*') FROM mysql.global_priv"), ["priv"]);
+        assert_eq!(
+            my("SELECT JSON_VALUE(Priv, '$') FROM mysql.global_priv"),
+            ["priv"]
+        );
+        assert_eq!(
+            my("SELECT JSON_VALUE(Priv, '$.*') FROM mysql.global_priv"),
+            ["priv"]
+        );
         assert_eq!(
             my("SELECT JSON_EXTRACT(Priv, '$.plugin') FROM mysql.global_priv"),
             ["priv"]
@@ -460,6 +491,28 @@ mod tests {
         assert_eq!(
             my("SELECT JSON_VALUE(Priv, '$.authentication_string') FROM mysql.global_priv"),
             ["authentication_string"]
+        );
+        // The plugin name of one alternative authentication, and nothing else of it.
+        assert!(
+            my("SELECT JSON_VALUE(Priv, '$.auth_or[0].plugin') FROM mysql.global_priv").is_empty()
+        );
+        assert_eq!(
+            my(
+                "SELECT JSON_VALUE(Priv, '$.auth_or[0].authentication_string') FROM mysql.global_priv"
+            ),
+            ["authentication_string", "priv"]
+        );
+        assert_eq!(
+            my("SELECT JSON_VALUE(Priv, '$.auth_or[*].plugin') FROM mysql.global_priv"),
+            ["priv"]
+        );
+        assert_eq!(
+            my("SELECT JSON_VALUE(Priv, '$.auth_or[0]') FROM mysql.global_priv"),
+            ["priv"]
+        );
+        assert_eq!(
+            my("SELECT JSON_VALUE(Priv, '$.auth_or[0].plugin.x') FROM mysql.global_priv"),
+            ["priv"]
         );
         // Columns about the password (not the password), one key of `Priv`, privilege
         // tables and a count are fine.

@@ -33,6 +33,18 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   `Session::stream_rows` (file exports): every row of one statement, values whole (bytes
   too), sent in `RowBatch`es of `STREAM_BATCH_ROWS` through a bounded channel; reads only,
   cancellable, and a reader that goes away stops the read on the server.
+  `bulk.rs` + `Session::insert_batches` (file imports; no command reaches it yet): rows from
+  a bounded channel written by multi-row `INSERT`s in one transaction, all or nothing.
+  Values are always bound parameters, names quoted (`sql.rs`), a NUL byte in a name
+  refused; batches bounded in rows and bytes (`BulkBatcher`, enforced), statements by the
+  server's own limits (parameters, `max_allowed_packet`); a failed statement is rolled
+  back, then replayed row by row in a transaction that is never kept, to name the line;
+  cancel by flag or `canceller()`; an interrupted `COMMIT` or a rollback that could not
+  be confirmed (the connection is then dropped at once and nothing more is sent on it)
+  are the errors with an unknown outcome (`bulk::outcome_unknown`); messages are cut to
+  `MAX_MESSAGE_BYTES` (a database quotes the value it refuses). MySQL / MariaDB: only a
+  base table on a transactional engine without an `INSERT` trigger (fails closed). The
+  caller applies safe mode first.
   `accounts/`: users, roles and privileges, read only (`list_accounts`, `account_detail`
   dispatch by dialect to `postgres.rs` / `mysql.rs`; every statement in the file's
   `ALL_SQL`, tested to be a read that never names a password or hash column nor reads
@@ -66,13 +78,21 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   a `user_version` higher than the build knows is left alone.
 - `boards.rs` — metrics boards: wire types, shared limits (`src/lib/board-limits.json`),
   validation of a whole board (every widget query one read in the connection's dialect,
-  bounds, overlaps) and storage in `app.db` (`boards`, names unique per connection,
+  bounds, overlaps; SQL Server refused until `readonly` has a T-SQL path) and storage in `app.db` (`boards`, names unique per connection,
   optimistic saves on `updatedAt`, deleted with the connection).
 - `safety.rs` — safe mode: statement classification (read / write, strict and fail-safe),
   effective mode per connection (prod defaults to confirm writes), which statements of a
   batch need a confirmation. `safety/side_effects.rs`: the built-in functions that make a
   query a write (`pg_terminate_backend`, `nextval`, `GET_LOCK`…), per dialect, with the
   rule for listing one; user-defined functions are not known and stay reads.
+  `safety/tsql.rs`: the SQL Server reader, apart from the shared lexer: a text is a whole
+  batch (statements follow each other without `;`), a read only when every statement
+  starts with `SELECT` / `WITH` and no word that starts another statement appears
+  anywhere; what it is not sure SQL Server reads the same way is a write (the list is in
+  its module docs); a T-SQL read may be several statements; `sql_server_single_dml` (one
+  statement that changes rows). The questions `sqlcmd` can ask a real server are in
+  `tests/docker/mssql-lexing-probe.sql` (SQL Server workflow, run for every change under
+  `safety/`): a rule is relaxed only with a probe line that asserts what it relies on.
 - `settings.rs` — user settings in `<app_data_dir>/settings.json` (versioned, written
   atomically and owner-only, read field by field, values clamped, unsafe editor font
   family reset to "", keymap entries with an unknown action id or an invalid shortcut
@@ -89,13 +109,36 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   (`PREVIOUS_IDENTIFIERS`) at startup, before anything opens it; a new identifier change
   adds the old one at the front of that list. The keyring service name (`secrets::SERVICE`)
   does not follow the identifier.
+- `menu.rs` — the macOS application menu (`macos_menu_spec`: data, tested on every system;
+  labels and keys in `src/lib/macos-menu.json`, shared with the frontend). `install`
+  registers it on macOS only. An item of ours sends `menu-action` (a keymap action id) to
+  the focused window; Quit is an item of ours that calls `AppHandle::exit`, which `lib.rs`
+  takes through `close_gate::exit_requested` (the native Quit would end the process without
+  the close handshake). Never add the predefined Quit or Close Window.
 - `commands.rs` — Tauri commands, thin async wrappers over `SessionManager`. Their names
   and parameters are the frontend contract.
 - `error.rs` — `AppError`; `value.rs` — typed cell values.
+- `windows.rs` — `WindowRegistry` (open windows, last focused, labels `main`, `window-1`…).
+  `window_guard.rs` — the window guard in front of the whole command table: a workspace
+  belongs to the window that opened it (`SessionManager::open_workspace_for`, closed with
+  its window by `close_owned_by`), and a call whose JSON arguments contain, anywhere, the id
+  of a workspace, a SQL session or a transfer job of another window is refused
+  (`OpenInOtherWindow`). The caller is the window Tauri received the call from, never a
+  label sent by a page. What it knows: the workspaces, the sessions of
+  `SessionManager`'s session table (`open_sql_session`…) and the jobs of `Transfers`. A new
+  kind of session or job kept anywhere else must register there or extend
+  `SessionManager::ids_of_other_windows`. A workspace is inserted in one place only
+  (`Opening::settle`, with its owner).
 
 A new command = function in `commands.rs` + entry in `tauri::generate_handler!` in
 `lib.rs` + wrapper in `src/lib/ipc.ts` + types in `src/lib/types.ts` (and
 `src/lib/types.shape.test.ts`). Serde types use `#[serde(rename_all = "camelCase")]`.
+Nothing to add in a command for the window guard, with two limits: an id passed inside a
+string (JSON as text, SQL) is not seen, and a command that takes `tauri::ipc::Request` (a
+bytes body) is refused unless it is in `window_guard::RAW_BODY_COMMANDS`, where it may go
+only when neither its body nor its headers carry a workspace, session or job id
+(`window_guard::tests::every_registered_command_is_guarded` fails otherwise). tauri is
+pinned to an exact version in `Cargo.toml` because of that guard.
 
 ## Errors
 
@@ -103,7 +146,7 @@ A new command = function in `commands.rs` + entry in `tauri::generate_handler!` 
 - `AppError { kind, message }` (plus optional `host` for host key errors), serialized as
   `{"kind": "...", "message": "..."}`. Kinds (`ErrorKind`): `Connection`, `Auth`, `Query`,
   `Cancelled`, `ConnectionLost`, `NotFound`, `Secret`, `Io`, `Invalid`, `HostKeyUnknown`,
-  `HostKeyChanged`, `ConfirmationRequired`. Pick the kind the frontend should branch on; a
+  `HostKeyChanged`, `OpenInOtherWindow`, `ConfirmationRequired`. Pick the kind the frontend should branch on; a
   new kind also goes into `ErrorKind` in `src/lib/types.ts`.
 - `ConfirmationRequired`: `execute_batch` refuses an unconfirmed batch on a protected
   connection before anything of it runs (message: the indices to confirm). Grid commits

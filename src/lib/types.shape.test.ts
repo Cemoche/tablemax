@@ -57,6 +57,7 @@ import type {
   SchemaGraph,
   SshAuth,
   SslMode,
+  StatementOutcome,
   StringValue,
   TableInfo,
   Throughput,
@@ -80,6 +81,7 @@ import type {
   StructurePreview,
   TableAction,
 } from "./types";
+import type { WindowReady } from "./types";
 
 // Literal fixtures copied from the Rust serde tests (value.rs, manager.rs).
 test("CellValue fixtures", () => {
@@ -145,6 +147,25 @@ test("ExecEvent fixtures", () => {
   const f = events[3];
   if (f.event === "statementFinished") expect(f.data.outcome.rowsAffected).toBe(3);
   expect(events[2].event).toBe("statementFailed");
+});
+
+// driver/mod.rs extra_result_sets_are_additive_on_the_wire, manager.rs exec_event_serde_shape (#36).
+test("StatementOutcome with several result sets, and the sets received before an error", () => {
+  const several: StatementOutcome = JSON.parse(
+    '{"result":{"columns":[{"name":"a","typeName":"int"}],"rows":[[{"t":"int","v":1}]],"truncated":false},' +
+      '"rowsAffected":null,"elapsedMs":3,"more":[{"columns":[{"name":"a","typeName":"int"}],"rows":[[{"t":"int","v":1}]],"truncated":false}],"setsDropped":4}',
+  );
+  expect(several.more?.[0].rows[0][0]).toEqual({ t: "int", v: 1 });
+  expect(several.setsDropped).toBe(4);
+  const one: StatementOutcome = JSON.parse('{"result":null,"rowsAffected":3,"elapsedMs":4}');
+  expect(one.more).toBeUndefined();
+  const failed: ExecEvent = JSON.parse(
+    '{"event":"statementFailed","data":{"index":1,"error":{"kind":"query","message":"boom"},' +
+      '"received":{"result":{"columns":[],"rows":[],"truncated":false},"rowsAffected":null,"elapsedMs":2,' +
+      '"more":[{"columns":[],"rows":[],"truncated":false}]}}}',
+  );
+  if (failed.event !== "statementFailed") throw new Error("statementFailed");
+  expect(failed.data.received?.more).toHaveLength(1);
 });
 
 // transfer/mod.rs TransferEvent and TransferStart (transfer_event_serde_shape on the Rust side).
@@ -379,6 +400,20 @@ test("Safe mode", () => {
   expect(e.kind).toBe(kind);
 });
 
+// error.rs open_in_other_window_kind_serde, commands.rs window_wire_shapes.
+test("openInOtherWindow and WindowReady", () => {
+  const kind: ErrorKind = "openInOtherWindow";
+  const e = JSON.parse('{"kind":"openInOtherWindow","message":"This connection is open in another window."}');
+  expect(e.kind).toBe(kind);
+  expect(Object.keys(e)).toEqual(["kind", "message"]);
+  const ready: WindowReady = JSON.parse('{"label":"window-1","openConnection":null}');
+  const keys: (keyof WindowReady)[] = ["label", "openConnection"];
+  expect(Object.keys(ready)).toEqual(keys);
+  expect(ready.openConnection).toBeNull();
+  const asked: WindowReady = { label: "main", openConnection: "c1" };
+  expect(asked.openConnection).toBe("c1");
+});
+
 // history.rs HistoryEntry / saved_queries.rs SavedQuery (tests/persistence.rs checks the
 // camelCase keys on the Rust side).
 test("HistoryEntry and SavedQuery", () => {
@@ -459,10 +494,11 @@ test("sql_server_shapes", () => {
     mariaDb: true,
     sqlite: true,
     sqlServer: true,
+    clickHouse: true,
     mongoDb: true,
     redis: true,
   };
-  const dialects: Record<Dialect, true> = { postgres: true, mySql: true, sqlite: true, sqlServer: true };
+  const dialects: Record<Dialect, true> = { postgres: true, mySql: true, sqlite: true, sqlServer: true, clickHouse: true };
   expect(Object.keys(kinds)).toContain("sqlServer");
   expect(Object.keys(dialects)).toContain("sqlServer");
   const flags: AppFlags = JSON.parse('{"mongodb":false,"sqlserver":true}');
@@ -775,8 +811,15 @@ test("Users and privileges: AccountList, AccountDetail and AccountRef", () => {
   expect(Object.keys(kinds)).toEqual(JSON.parse('["user","role"]'));
   const via = { owner: 1, public: 1 } satisfies Record<Via, 1>;
   expect(Object.keys(via)).toEqual(JSON.parse('["owner","public"]'));
-  const limitations = { ownAccountOnly: 1, rolesHidden: 1, routinesHidden: 1 } satisfies Record<Limitation, 1>;
-  expect(Object.keys(limitations)).toEqual(JSON.parse('["ownAccountOnly","rolesHidden","routinesHidden"]'));
+  const limitations = {
+    ownAccountOnly: 1,
+    rolesHidden: 1,
+    routinesHidden: 1,
+    globalPrivilegesHidden: 1,
+  } satisfies Record<Limitation, 1>;
+  expect(Object.keys(limitations)).toEqual(
+    JSON.parse('["ownAccountOnly","rolesHidden","routinesHidden","globalPrivilegesHidden"]'),
+  );
   // Sent back by `userDetail`.
   const a: AccountRef = { name: "a", host: null };
   expect(a).toEqual(JSON.parse('{"name":"a","host":null}'));

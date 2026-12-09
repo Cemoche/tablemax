@@ -253,7 +253,12 @@ function WorkspaceTools({
   const canPickDatabase = connected && (caps.databaseSwitch || workspace.schemas.length > 0);
   // Off buttons stay hovered and focused for their tooltip (aria-disabled, #110): WebKitGTK
   // may give a native disabled button no hover event. Their shortcuts guard themselves.
-  const commitOff = otherCommitting || count === 0 || busy || outcomeUnknown || editorOpen;
+  // Structure changes commit only once their SQL, planned for the changes as they are now,
+  // is on screen (the changes panel): until then Commit is off and says why.
+  const awaitingSql = usePendingChanges(
+    (s) => table !== null && s.tabs[table.id]?.structure !== undefined && s.structureReview(table.id, workspace.id) === null,
+  );
+  const commitOff = otherCommitting || count === 0 || busy || outcomeUnknown || editorOpen || awaitingSql;
 
   return (
     <>
@@ -333,7 +338,11 @@ function WorkspaceTools({
           aria-describedby={
             [count > 0 ? countId : "", otherCommitting ? reasonId : ""].filter(Boolean).join(" ") || undefined
           }
-          {...(otherCommitting ? tip(strings.grid.otherTabCommitting) : commitHint)}
+          {...(otherCommitting
+            ? tip(strings.grid.otherTabCommitting)
+            : awaitingSql
+              ? tip(strings.structureEdit.changes.previewFirst)
+              : commitHint)}
           // Waiting on another tab is a reason to read (review #109): its tooltip says it.
           {...softDisabled(commitOff, () => {
             if (table) void usePendingChanges.getState().commit(table.id, workspace.id, table.object);

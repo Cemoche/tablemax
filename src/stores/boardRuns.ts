@@ -113,6 +113,8 @@ interface BoardRunsState {
   showBoard: (tabId: string, boardId: string) => void;
   /** Adds query texts confirmed by the user. */
   confirmSql: (tabId: string, sqls: readonly string[]) => void;
+  /** The confirmed texts no longer count (the workspace moved to another database). */
+  forgetConfirmed: (tabId: string) => void;
   /**
    * The widget's query is `sql`: a fresh idle run unless it already has one for that
    * exact text (an edited query never keeps the old one's result, error or readings).
@@ -173,6 +175,7 @@ export const useBoardRuns = create<BoardRunsState>((set, get) => {
           ? t
           : { ...t, boardId, started: false, paused: false, blocked: null, widgets: {} },
       ),
+    forgetConfirmed: (tabId) => patchTab(tabId, (t) => (t.confirmedSql.length === 0 ? t : { ...t, confirmedSql: [] })),
     confirmSql: (tabId, sqls) =>
       patchTab(tabId, (t) => {
         const added = [...new Set(sqls)].filter((sql) => !t.confirmedSql.includes(sql));

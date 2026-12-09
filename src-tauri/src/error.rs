@@ -14,6 +14,9 @@ pub enum ErrorKind {
     Invalid,
     HostKeyUnknown,
     HostKeyChanged,
+    /// The connection, or the workspace, SQL session or transfer a command names, is open
+    /// in another window. The message is a fixed text: it tells nothing about that window.
+    OpenInOtherWindow,
     /// Safe mode: the batch needs a confirmation and nothing of it was run; the message
     /// lists the indices of the statements to confirm, comma-separated (`"0,2"`).
     ConfirmationRequired,
@@ -29,6 +32,11 @@ pub struct AppError {
     /// Serialized only when set, so every other error keeps the `{kind, message}` shape.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
+    /// The server's own error number, where a driver keeps it (MySQL / MariaDB: 1142
+    /// "command denied"…). For the backend only: the message is in the server's language
+    /// (`lc_messages`), the number is not. Never serialized.
+    #[serde(skip)]
+    pub code: Option<u16>,
 }
 
 impl AppError {
@@ -37,7 +45,13 @@ impl AppError {
             kind,
             message: message.into(),
             host: None,
+            code: None,
         }
+    }
+
+    pub fn with_code(mut self, code: u16) -> Self {
+        self.code = Some(code);
+        self
     }
 
     pub fn with_host(mut self, host: impl Into<String>) -> Self {
@@ -59,10 +73,45 @@ mod tests {
             serde_json::to_string(&plain).unwrap(),
             r#"{"kind":"auth","message":"password required"}"#
         );
+        // A server's error number stays in the backend.
+        let numbered = AppError::new(ErrorKind::Auth, "password required").with_code(1045);
+        assert_eq!(numbered.code, Some(1045));
+        assert_eq!(
+            serde_json::to_string(&numbered).unwrap(),
+            r#"{"kind":"auth","message":"password required"}"#
+        );
         let hk = AppError::new(ErrorKind::HostKeyUnknown, "SHA256:x").with_host("db.example:2222");
         assert_eq!(
             serde_json::to_string(&hk).unwrap(),
             r#"{"kind":"hostKeyUnknown","message":"SHA256:x","host":"db.example:2222"}"#
+        );
+    }
+
+    #[test]
+    fn open_in_other_window_kind_serde() {
+        assert_eq!(
+            serde_json::to_value(ErrorKind::OpenInOtherWindow).unwrap(),
+            serde_json::json!("openInOtherWindow")
+        );
+        // Both refusals of the kind are fixed texts with nothing after them: no window
+        // label, no connection name, no id (not even the one the caller sent).
+        for message in [
+            crate::manager::OPEN_IN_OTHER_WINDOW,
+            crate::manager::NOT_THIS_WINDOW,
+        ] {
+            let refusal = AppError::new(ErrorKind::OpenInOtherWindow, message);
+            assert_eq!(
+                serde_json::to_value(&refusal).unwrap(),
+                serde_json::json!({"kind": "openInOtherWindow", "message": message})
+            );
+        }
+        assert_eq!(
+            crate::manager::OPEN_IN_OTHER_WINDOW,
+            "This connection is open in another window."
+        );
+        assert_eq!(
+            crate::manager::NOT_THIS_WINDOW,
+            "This workspace is open in another window."
         );
     }
 }
