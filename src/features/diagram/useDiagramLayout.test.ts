@@ -1,12 +1,12 @@
 import { act, renderHook } from "@testing-library/react";
-import { beforeEach, expect, test, vi } from "vitest";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import type { SchemaGraph } from "../../lib/types";
 import { useDiagramViews } from "../../stores/diagramViews";
 import type { LayoutInput, LayoutResult } from "./layout";
 import { buildModel, type Measure } from "./model";
 import { runLayout } from "./runLayout";
 import type { DiagramModel } from "./types";
-import { layoutInput, sizesOf, useDiagramLayout } from "./useDiagramLayout";
+import { layoutInput, MEASURE_SLICE, sizesOf, useDiagramLayout } from "./useDiagramLayout";
 
 vi.mock("./runLayout");
 
@@ -69,6 +69,27 @@ beforeEach(() => {
         runs.push({ input, signal, resolve, reject });
       }),
   );
+});
+
+afterEach(() => {
+  vi.useRealTimers();
+});
+
+/** A model of `n` tables of two columns, without links (built directly: the sizes are what matter). */
+const bigModel = (n: number): DiagramModel => ({
+  schema: "public",
+  nodes: Array.from({ length: n }, (_, i) => ({
+    id: `t${i}`,
+    kind: "table" as const,
+    schema: "public",
+    name: `t${i}`,
+    rows: [
+      { name: "id", type: "integer", pk: true, fk: false, nullable: false },
+      { name: "note", type: "text", pk: false, fk: false, nullable: true },
+    ],
+    moreRows: 0,
+  })),
+  edges: [],
 });
 
 const hook = (model: DiagramModel | null, tabId = "d1") =>
@@ -198,4 +219,52 @@ test("no_model_no_run", () => {
   const view = hook(null);
   expect(view.result.current).toMatchObject({ laying: false, positions: null, failed: false });
   expect(runs).toHaveLength(0);
+});
+
+test("a_big_schema_is_measured_in_slices_then_laid_out", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  const counted = vi.fn(measure);
+  const n = MEASURE_SLICE * 2 + 50;
+  const model = bigModel(n);
+  const view = renderHook(() => useDiagramLayout(model, "d1", FONTS, counted));
+  // The first slice in the effect; the rest in later tasks: nothing sent to the worker yet.
+  expect(view.result.current.laying).toBe(true);
+  expect(runs).toHaveLength(0);
+  const perTable = counted.mock.calls.length / MEASURE_SLICE;
+  expect(perTable).toBe(3);
+  await act(async () => void vi.runOnlyPendingTimers());
+  expect(counted.mock.calls.length).toBe(perTable * MEASURE_SLICE * 2);
+  expect(runs).toHaveLength(0);
+  await act(async () => void vi.runOnlyPendingTimers());
+  // All measured, in model order: then the one worker run, with every table.
+  expect(runs).toHaveLength(1);
+  expect(runs[0].input.nodes).toHaveLength(n);
+  expect(runs[0].input).toEqual(layoutInput(model, sizesOf(model, FONTS, measure)));
+});
+
+test("cancel_while_measuring_never_starts_the_layout", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  const counted = vi.fn(measure);
+  const model = bigModel(MEASURE_SLICE * 3);
+  const view = renderHook(() => useDiagramLayout(model, "d1", FONTS, counted));
+  const measured = counted.mock.calls.length;
+  act(() => view.result.current.cancel());
+  expect(view.result.current).toMatchObject({ laying: false, cancelled: true });
+  await act(async () => void vi.runAllTimers());
+  // No slice measured after the cancel, no worker ever started.
+  expect(counted.mock.calls.length).toBe(measured);
+  expect(runLayout).not.toHaveBeenCalled();
+  // Retry measures from the start, then lays out.
+  act(() => view.result.current.retry());
+  await act(async () => void vi.runAllTimers());
+  expect(runs).toHaveLength(1);
+  expect(runs[0].input.nodes).toHaveLength(MEASURE_SLICE * 3);
+
+  // Unmounting while measuring stops it too.
+  vi.mocked(runLayout).mockClear();
+  useDiagramViews.setState({ views: new Map() });
+  const other = renderHook(() => useDiagramLayout(bigModel(MEASURE_SLICE * 3), "d2", FONTS, measure));
+  other.unmount();
+  await act(async () => void vi.runAllTimers());
+  expect(runLayout).not.toHaveBeenCalled();
 });

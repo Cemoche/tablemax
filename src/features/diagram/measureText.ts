@@ -2,7 +2,7 @@
 // own, with the same rule as the drawing. Names come from the database: each is cut to a
 // bounded length (`safeLabel`) BEFORE it is measured, and each width is measured once.
 
-import { safeLabel } from "./draw";
+import { isPlainLabel, safeLabel } from "./draw";
 import type { Measure } from "./model";
 
 /** What the measure needs of a 2D context (a canvas, an offscreen canvas, a test context). */
@@ -26,17 +26,20 @@ function fontPx(font: string): number {
 
 /**
  * A `Measure` on `ctx`, or the estimate `0.6 × font size × characters` without one (no canvas,
- * as in jsdom). The text is cut by `safeLabel` first (128 code points: what the drawing shows
- * of a name), so a name of any length costs one bounded `measureText`, and a width already
- * measured in the same font costs none.
+ * as in jsdom). A text longer than 128 code points or with an unsafe character is cut by
+ * `safeLabel` first (what the drawing shows of a name), so a name of any length costs one
+ * bounded `measureText`; a plain short text (nearly every row) is its own safe label and
+ * skips it (`isPlainLabel`: one regex test, no work per character). A width already measured
+ * in the same font costs none (cached by font, then by that text).
  */
 export function createMeasure(ctx: MeasureContext | null): Measure {
-  const widths = new Map<string, number>();
+  const byFont = new Map<string, Map<string, number>>();
+  let cached = 0;
   return (text, font) => {
-    const safe = safeLabel(text);
+    const safe = isPlainLabel(text) ? text : safeLabel(text);
     if (safe === "") return 0;
-    const key = `${font}\n${safe}`;
-    const known = widths.get(key);
+    let widths = byFont.get(font);
+    const known = widths?.get(safe);
     if (known !== undefined) return known;
     let w: number;
     if (ctx) {
@@ -46,8 +49,17 @@ export function createMeasure(ctx: MeasureContext | null): Measure {
     } else {
       w = CHAR_WIDTH * fontPx(font) * Array.from(safe).length;
     }
-    if (widths.size >= CACHE_LIMIT) widths.clear();
-    widths.set(key, w);
+    if (cached >= CACHE_LIMIT) {
+      byFont.clear();
+      cached = 0;
+      widths = undefined;
+    }
+    if (!widths) {
+      widths = new Map();
+      byFont.set(font, widths);
+    }
+    widths.set(safe, w);
+    cached++;
     return w;
   };
 }

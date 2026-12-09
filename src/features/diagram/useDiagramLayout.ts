@@ -25,10 +25,32 @@ export interface DiagramLayout {
 
 const NO_SIZES: Map<string, Size> = new Map();
 
-/** The size of every box of `model`, measured with `measure` in `fonts`. */
+/**
+ * Tables measured in one task: the measuring runs on the main thread (a canvas measures text),
+ * so a big schema is measured in slices with a task between them, where "Laying out…"
+ * paints and Cancel is heard.
+ */
+export const MEASURE_SLICE = 200;
+
+/** Adds the sizes of `model.nodes[start..end)` to `sizes`. */
+function measureSlice(
+  sizes: Map<string, Size>,
+  model: DiagramModel,
+  start: number,
+  end: number,
+  fonts: DiagramFonts,
+  measure: Measure,
+): void {
+  for (let i = start; i < end; i++) {
+    const n = model.nodes[i];
+    if (!sizes.has(n.id)) sizes.set(n.id, nodeSize(n, measure, fonts));
+  }
+}
+
+/** The size of every box of `model`, measured with `measure` in `fonts` (in one go). */
 export function sizesOf(model: DiagramModel, fonts: DiagramFonts, measure: Measure = appMeasure): Map<string, Size> {
   const sizes = new Map<string, Size>();
-  for (const n of model.nodes) if (!sizes.has(n.id)) sizes.set(n.id, nodeSize(n, measure, fonts));
+  measureSlice(sizes, model, 0, model.nodes.length, fonts, measure);
   return sizes;
 }
 
@@ -58,10 +80,14 @@ interface Outcome {
  * The layout of `model` for the diagram tab `tabId`: box sizes from `nodeSize`, positions from
  * `runLayout` (a Web Worker: the UI never waits for it).
  *
+ * The boxes are measured on the main thread (a canvas measures text) in slices of
+ * `MEASURE_SLICE` tables, one task each: "Laying out…" paints and Cancel stops the run between
+ * two slices, before any worker starts.
+ *
  * The result is kept per tab (`useDiagramViews`), for this model object: a tab switch or
  * "Open Data" and back finds it and runs nothing. A new model (a reread, "Keys only") or other
- * fonts lay out again; the run before is aborted (its worker terminated), and so is a run in
- * flight at unmount. Every run has an id: a late answer of a run given up is dropped. A run
+ * fonts lay out again; the run before is aborted (its measuring stopped, its worker
+ * terminated), and so is a run in flight at unmount. Every run has an id: a late answer of a run given up is dropped. A run
  * that fails (a dead worker, a request that cannot be sent) is `failed`, never an unhandled
  * rejection; `cancel` and `retry` are the user's.
  */
@@ -89,24 +115,42 @@ export function useDiagramLayout(
     if (!model || !needed) return;
     const id = ++lastId.current;
     const controller = new AbortController();
+    const { signal } = controller;
     running.current = { id, controller };
-    const sizes = sizesOf(model, fontsRef.current, measureRef.current);
-    runLayout(layoutInput(model, sizes), controller.signal).then(
-      (result) => {
-        if (running.current?.id !== id) return;
-        running.current = null;
-        // Own properties only, on an object without a prototype (a table may be `__proto__`).
-        const positions = Object.assign(Object.create(null) as Record<string, Point>, result.positions);
-        // A new layout: the view fits it when shown.
-        useDiagramViews.getState().setView(tabId, { layout: { model, fonts: key, sizes, positions }, viewport: null });
-      },
-      (e: unknown) => {
-        // Given up (unmount, another model, cancel): nothing more to say.
-        if (running.current?.id !== id) return;
-        running.current = null;
-        setOutcome({ model, fonts: key, kind: isAbort(e) ? "cancelled" : "failed" });
-      },
-    );
+    const fontsNow = fontsRef.current;
+    const measureNow = measureRef.current;
+    const sizes = new Map<string, Size>();
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    signal.addEventListener("abort", () => {
+      if (timer !== null) clearTimeout(timer);
+    });
+    // The boxes first, a slice per task (Cancel and unmount stop it between two), then the worker.
+    const measureFrom = (start: number) => {
+      timer = null;
+      if (signal.aborted || running.current?.id !== id) return;
+      const end = Math.min(model.nodes.length, start + MEASURE_SLICE);
+      measureSlice(sizes, model, start, end, fontsNow, measureNow);
+      if (end < model.nodes.length) timer = setTimeout(() => measureFrom(end), 0);
+      else layOut();
+    };
+    const layOut = () =>
+      runLayout(layoutInput(model, sizes), signal).then(
+        (result) => {
+          if (running.current?.id !== id) return;
+          running.current = null;
+          // Own properties only, on an object without a prototype (a table may be `__proto__`).
+          const positions = Object.assign(Object.create(null) as Record<string, Point>, result.positions);
+          // A new layout: the view fits it when shown.
+          useDiagramViews.getState().setView(tabId, { layout: { model, fonts: key, sizes, positions }, viewport: null });
+        },
+        (e: unknown) => {
+          // Given up (unmount, another model, cancel): nothing more to say.
+          if (running.current?.id !== id) return;
+          running.current = null;
+          setOutcome({ model, fonts: key, kind: isAbort(e) ? "cancelled" : "failed" });
+        },
+      );
+    measureFrom(0);
     return () => {
       if (running.current?.id !== id) return;
       running.current = null;

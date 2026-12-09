@@ -1,11 +1,21 @@
-import { expect, test } from "vitest";
-import { MAX_LABEL_CHARS, safeLabel } from "./draw";
+import { beforeEach, expect, test, vi } from "vitest";
+import { isPlainLabel, MAX_LABEL_CHARS, safeLabel } from "./draw";
 import { createMeasure } from "./measureText";
 import { nodeSize } from "./model";
 import { recordingContext } from "./recordingContext";
 import type { DiagramNode } from "./types";
 
+// The real `safeLabel`, watched: the slow path (a regex per character) must be the rare one.
+vi.mock("./draw", async (importOriginal) => {
+  const m = await importOriginal<typeof import("./draw")>();
+  return { ...m, safeLabel: vi.fn(m.safeLabel) };
+});
+
 const FONTS = { name: "600 13px system-ui", row: "12px system-ui" };
+
+beforeEach(() => {
+  vi.mocked(safeLabel).mockClear();
+});
 const MIB = 1024 * 1024;
 
 test("a_megabyte_long_name_costs_a_bounded_number_of_measures", () => {
@@ -77,4 +87,46 @@ test("estimate_without_a_canvas", () => {
 test("a_context_that_answers_nonsense_counts_as_zero_width", () => {
   const measure = createMeasure({ font: "", measureText: () => ({ width: Number.NaN }) });
   expect(measure("abc", FONTS.row)).toBe(0);
+});
+
+test("plain_rows_never_take_the_slow_path", () => {
+  const ctx = recordingContext();
+  const measure = createMeasure(ctx);
+  // The texts `nodeSize` asks for, as a schema has them: short, printable.
+  for (let i = 0; i < 2000; i++) {
+    measure(`table_${i}`, FONTS.name);
+    measure(`col_${i}  character varying(255)  PK  FK`, FONTS.row);
+    measure(`naïve_${i}  日本語  timestamp with time zone`, FONTS.row);
+  }
+  expect(safeLabel).not.toHaveBeenCalled();
+  expect(ctx.recording.measured()).toHaveLength(6000);
+  // Each measured once.
+  measure("table_7", FONTS.name);
+  expect(ctx.recording.measured()).toHaveLength(6000);
+});
+
+test("unsafe_or_long_names_are_still_cut_before_they_are_measured", () => {
+  const ctx = recordingContext();
+  const measure = createMeasure(ctx);
+  const cases = [
+    "evil\u202Ename",
+    "zero\u200Bwidth",
+    "tab\tin",
+    "lone \uD800 surrogate",
+    "x".repeat(MAX_LABEL_CHARS + 1),
+    "y".repeat(1024 * 1024),
+  ];
+  for (const text of cases) {
+    expect(isPlainLabel(text), JSON.stringify(text.slice(0, 20))).toBe(false);
+    measure(text, FONTS.row);
+  }
+  expect(safeLabel).toHaveBeenCalledTimes(cases.length);
+  // What was measured is what the drawing shows: cleaned, and cut to 128 code points.
+  expect(ctx.recording.measured()).toEqual(cases.map((t) => safeLabel(t)));
+  for (const m of ctx.recording.measured()) {
+    expect(Array.from(m).length).toBeLessThanOrEqual(MAX_LABEL_CHARS + 1);
+    expect(m).not.toMatch(/[\u202E\u200B\t\uD800]/);
+  }
+  // At the limit, a plain name is its own label.
+  expect(isPlainLabel("z".repeat(MAX_LABEL_CHARS))).toBe(true);
 });
