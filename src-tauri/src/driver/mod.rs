@@ -424,6 +424,16 @@ pub trait Session: SessionBase {
     async fn schema_graph(&self, _schema: Option<&str>) -> AppResult<SchemaGraph> {
         Err(not_supported())
     }
+    /// Tests only (never in a release build, see `graph::GraphLimits`): [`Self::schema_graph`]
+    /// under `limits` instead of `GraphLimits::DEFAULT`, with the bytes of text it charged.
+    #[cfg(any(test, feature = "test-hooks"))]
+    async fn schema_graph_limited(
+        &self,
+        _schema: Option<&str>,
+        _limits: graph::GraphLimits,
+    ) -> (AppResult<SchemaGraph>, usize) {
+        (Err(not_supported()), 0)
+    }
     /// Runs one statement and sends its rows to `out` as they are read, for a file export:
     /// `RowBatch::Columns` once, then `RowBatch::Rows` of at most `STREAM_BATCH_ROWS` rows.
     /// No row limit, every value whole (text, JSON and bytes: `CellValue::Bytes.hex_preview`

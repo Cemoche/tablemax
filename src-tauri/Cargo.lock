@@ -5510,6 +5510,7 @@ dependencies = [
  "sha1 0.11.0",
  "sha2 0.11.1",
  "socket2",
+ "tablemax",
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",

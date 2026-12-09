@@ -1488,7 +1488,19 @@ impl Session for PgSession {
     }
 
     async fn schema_graph(&self, schema: Option<&str>) -> AppResult<SchemaGraph> {
-        self.read_schema_graph(schema).await
+        let mut read = GraphRead::new(GraphLimits::DEFAULT);
+        self.read_schema_graph(schema, &mut read).await
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    async fn schema_graph_limited(
+        &self,
+        schema: Option<&str>,
+        limits: GraphLimits,
+    ) -> (AppResult<SchemaGraph>, usize) {
+        let mut read = GraphRead::new(limits);
+        let graph = self.read_schema_graph(schema, &mut read).await;
+        (graph, read.name_bytes())
     }
 
     async fn insert_batches(
@@ -1907,53 +1919,9 @@ mod bulk {
 // whatever the role may select: nothing here needs a privilege, and no table is opened or
 // locked.
 
-use super::graph::{self, GraphBuilder, GraphColumn, GraphLink, SchemaGraph};
-
-/// The bounds of one schema graph read.
-#[doc(hidden)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct GraphLimits {
-    /// `statement_timeout` of each statement of the read (the server's own when smaller).
-    pub statement_timeout: Duration,
-    /// Most column rows, unique keys and foreign keys read; one more refuses the schema
-    /// (`Invalid`): the wire type has no place to say that a graph is partial.
-    pub columns: usize,
-    pub keys: usize,
-    pub links: usize,
-}
-
-impl Default for GraphLimits {
-    fn default() -> Self {
-        Self {
-            statement_timeout: Duration::from_secs(30),
-            columns: 200_000,
-            keys: 50_000,
-            links: 50_000,
-        }
-    }
-}
-
-thread_local! {
-    static GRAPH_LIMITS_OVERRIDE: std::cell::Cell<Option<GraphLimits>> =
-        const { std::cell::Cell::new(None) };
-}
-
-fn graph_limits() -> GraphLimits {
-    GRAPH_LIMITS_OVERRIDE
-        .with(std::cell::Cell::get)
-        .unwrap_or_default()
-}
-
-/// Replaces the bounds on the calling thread only (`None` restores them), so a test can
-/// reach them with a few tables, like `graph::set_max_graph_tables_for_this_thread`.
-#[doc(hidden)]
-pub fn set_graph_limits_for_this_thread(limits: Option<GraphLimits>) {
-    GRAPH_LIMITS_OVERRIDE.with(|c| c.set(limits));
-}
-
-/// The table count is exact up to this many (the cap's message names it), and the scan
-/// stops there.
-const GRAPH_COUNT_LIMIT: i64 = 1_000_000;
+use super::graph::{
+    self, GraphBuilder, GraphCap, GraphColumn, GraphLimits, GraphLink, GraphRead, SchemaGraph,
+};
 
 /// Sent alone, as one simple query, before the read's transaction. First column: `t` only
 /// outside a transaction block. A transaction takes the statement timestamp of the
@@ -1968,14 +1936,15 @@ const GRAPH_TX_PROBE: &str =
     "SELECT pg_catalog.now() OPERATOR(pg_catalog.=) pg_catalog.statement_timestamp(), \
      pg_catalog.current_schema()";
 
-/// One row when the schema exists: its number of tables, counted up to `$2`.
+/// One row when the schema exists: its number of tables, counted up to `$2` (the table
+/// cap + 1) and no further.
 const GRAPH_COUNT_SQL: &str = "SELECT (SELECT count(*) FROM (SELECT 1 FROM pg_catalog.pg_class c \
        WHERE c.relnamespace = n.oid AND c.relkind IN ('r', 'p') AND NOT c.relispartition \
        LIMIT $2::int8) t) \
      FROM pg_catalog.pg_namespace n WHERE n.nspname = $1::text";
 
 /// One row per column in definition order (a table without column: one row without
-/// column). The type is `format_type` under the read's `search_path`: built-in types
+/// column, so at most columns + tables rows). The type is `format_type` under the read's `search_path`: built-in types
 /// bare, the others schema-qualified, minus the prefix of the schema read for its own
 /// types.
 const GRAPH_COLUMNS_SQL: &str = "SELECT c.relname::text, a.attname::text, \
@@ -2057,17 +2026,15 @@ const GRAPH_SQL: [&str; 4] = [
 
 /// What opens the read's transaction (see the notes above), one simple query. Its last
 /// statement sets the two limits and returns them in milliseconds, one row each: the
-/// read's own, or the session's current one when that is set and smaller. Being last, the
-/// new statement timeout bounds the statements that follow, not the rest of this message.
-/// After `SET LOCAL search_path`, every name here is the catalog's.
-fn graph_begin_sql(limits: &GraphLimits) -> String {
+/// read's own (`time`), or the session's current one when that is set and smaller. Being
+/// last, the new statement timeout bounds the statements that follow, not the rest of this
+/// message. After `SET LOCAL search_path`, every name here is the catalog's.
+fn graph_begin_sql(time: Duration) -> String {
     // 0 would lift a bound.
     let ms = |d: Duration| d.as_millis().clamp(1, i32::MAX as u128);
     // Never shorter than a slow link needs between two statements of the read.
-    let idle = ms(limits
-        .statement_timeout
-        .max(super::readonly::IDLE_LIMIT_FLOOR));
-    let statement = ms(limits.statement_timeout);
+    let idle = ms(time.max(super::readonly::IDLE_LIMIT_FLOOR));
+    let statement = ms(time);
     format!(
         "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; \
          SET LOCAL search_path = pg_catalog, pg_temp; \
@@ -2113,11 +2080,13 @@ fn graph_failure(
     }
 }
 
-fn graph_too_large(schema: &str, what: &str, max: usize) -> AppError {
-    AppError::new(
-        ErrorKind::Invalid,
-        format!("schema {schema} has more than {max} {what}; diagrams read up to {max}"),
-    )
+/// Column `i` of a catalog row. The error never quotes the row: names are data.
+fn graph_get<'a, T: tokio_postgres::types::FromSql<'a>>(
+    r: &'a tokio_postgres::Row,
+    i: usize,
+) -> AppResult<T> {
+    r.try_get(i)
+        .map_err(|_| AppError::new(ErrorKind::Query, "unexpected value type in a catalog row"))
 }
 
 /// The read's transaction: if the call is dropped while it is open, the connection is
@@ -2135,6 +2104,12 @@ impl Drop for GraphTx<'_> {
     }
 }
 
+/// The refusal of a statement that sent more than `rows` rows: one too many of `cap`.
+struct RowCap {
+    rows: usize,
+    cap: GraphCap,
+}
+
 impl PgSession {
     /// The error of a statement of the read that started at `started` under the statement
     /// timeout `limit`. `in_tx`: inside the read's own transaction, where an aborted
@@ -2149,25 +2124,23 @@ impl PgSession {
         let message = e.as_db_error().map(|db| db.message()).unwrap_or_default();
         let failure = graph_failure(e.code(), message, started.elapsed(), limit);
         match failure {
-            GraphFailure::TimedOut => AppError::new(
-                ErrorKind::Query,
-                format!("reading schema {schema} timed out"),
-            ),
-            GraphFailure::Interrupted if in_tx => AppError::new(
-                ErrorKind::Query,
-                format!("reading schema {schema} was interrupted by the server; try again"),
-            ),
+            GraphFailure::TimedOut => graph::timed_out(schema),
+            GraphFailure::Interrupted if in_tx => graph::interrupted(schema),
             _ => self.map_live_err(e),
         }
     }
 
     /// `schema`: `None` reads the session's current schema (see [`GRAPH_TX_PROBE`]).
-    async fn read_schema_graph(&self, schema: Option<&str>) -> AppResult<SchemaGraph> {
-        let limits = graph_limits();
+    async fn read_schema_graph(
+        &self,
+        schema: Option<&str>,
+        read: &mut GraphRead,
+    ) -> AppResult<SchemaGraph> {
+        let time = read.limits().time;
         let _gate = self.gate.write().await;
         let client = self.client()?;
         // The session's own statement timeout, if any, already bounds the probe.
-        let timing = (Instant::now(), limits.statement_timeout);
+        let timing = (Instant::now(), time);
         let probe = client
             .simple_query(GRAPH_TX_PROBE)
             .await
@@ -2184,14 +2157,13 @@ impl PgSession {
             ));
         }
         let current = row.and_then(|r| r.try_get(1).ok().flatten());
-        let schema = schema.or(current).ok_or_else(|| {
-            AppError::new(ErrorKind::NotFound, "no schema found in the search path")
-        })?;
+        let schema = schema.or(current).ok_or_else(graph::no_default_schema)?;
+        read.set_schema(schema);
         let mut tx = GraphTx {
             session: self,
             open: true,
         };
-        let result = self.graph_tx(&client, schema, limits).await;
+        let result = self.graph_tx(&client, read).await;
         if result.is_err() {
             self.rollback(&client).await;
         }
@@ -2201,17 +2173,14 @@ impl PgSession {
 
     /// `BEGIN` with the read's settings, the four statements, `COMMIT`. On an error the
     /// caller rolls back.
-    async fn graph_tx(
-        &self,
-        client: &Client,
-        schema: &str,
-        limits: GraphLimits,
-    ) -> AppResult<SchemaGraph> {
+    async fn graph_tx(&self, client: &Client, read: &mut GraphRead) -> AppResult<SchemaGraph> {
+        let schema = read.schema().to_string();
+        let time = read.limits().time;
         let started = Instant::now();
         let begun = client
-            .simple_query(&graph_begin_sql(&limits))
+            .simple_query(&graph_begin_sql(time))
             .await
-            .map_err(|e| self.graph_err(schema, e, (started, limits.statement_timeout), true))?;
+            .map_err(|e| self.graph_err(&schema, e, (started, time), true))?;
         // The limit the server took: the read's, or a smaller one of the role or database.
         let timeout = begun
             .iter()
@@ -2232,118 +2201,154 @@ impl PgSession {
                     "the server did not take the time limit of the schema read",
                 )
             })?;
-        let limits = GraphLimits {
-            statement_timeout: timeout,
-            ..limits
-        };
-        let graph = self.graph_statements(client, schema, &limits).await?;
+        let graph = self.graph_statements(client, read, timeout).await?;
         let started = Instant::now();
         client
             .batch_execute("COMMIT")
             .await
-            .map_err(|e| self.graph_err(schema, e, (started, timeout), true))?;
+            .map_err(|e| self.graph_err(&schema, e, (started, timeout), true))?;
         Ok(graph)
     }
 
-    /// The four catalog statements, inside the read's transaction.
+    /// The four catalog statements, inside the read's transaction, each under the
+    /// server's statement `timeout` and started only before the read's deadline.
     async fn graph_statements(
         &self,
         client: &Client,
-        schema: &str,
-        limits: &GraphLimits,
+        read: &mut GraphRead,
+        timeout: Duration,
     ) -> AppResult<SchemaGraph> {
+        let schema = read.schema().to_string();
+        let limits = *read.limits();
+        let rows_past = |n: usize| i64::try_from(GraphLimits::rows_past(n)).unwrap_or(i64::MAX);
+
+        read.check_time()?;
         let mut count: Option<i64> = None;
         self.graph_rows(
             client,
-            limits,
-            (GRAPH_COUNT_SQL, schema, GRAPH_COUNT_LIMIT),
-            (1, "rows"),
+            (&schema, timeout),
+            (GRAPH_COUNT_SQL, rows_past(limits.tables)),
+            RowCap {
+                rows: 1,
+                cap: GraphCap::Tables,
+            },
+            limits.tables,
             |r| {
-                count = Some(r.try_get(0)?);
+                count = Some(graph_get(r, 0)?);
                 Ok(())
             },
         )
         .await?;
-        let count = count.ok_or_else(|| graph::schema_not_found(schema))?;
-        graph::check_table_count(schema, count.max(0) as u64)?;
+        let count = count.ok_or_else(|| graph::schema_not_found(&schema))?;
+        read.count_tables(count.max(0) as u64)?;
 
-        let mut b = GraphBuilder::new(schema, false);
+        let mut b = GraphBuilder::new(read, false);
+        // A table without columns sends one row of its own.
+        let column_rows = limits.columns.saturating_add(limits.tables);
+        b.read().check_time()?;
         self.graph_rows(
             client,
-            limits,
-            (GRAPH_COLUMNS_SQL, schema, limits.columns as i64 + 1),
-            (limits.columns, "columns"),
+            (&schema, timeout),
+            (GRAPH_COLUMNS_SQL, rows_past(column_rows)),
+            RowCap {
+                rows: column_rows,
+                cap: GraphCap::Columns,
+            },
+            limits.columns,
             |r| {
-                let table: String = r.try_get(0)?;
-                b.table(&table);
-                if let Some(name) = r.try_get::<_, Option<String>>(1)? {
+                let table: &str = graph_get(r, 0)?;
+                b.table(table)?;
+                if let Some(name) = graph_get::<Option<&str>>(r, 1)? {
+                    let type_name = graph_get::<Option<&str>>(r, 2)?.unwrap_or_default();
+                    b.read().count(GraphCap::Columns, 1)?;
+                    let name = b.read().keep(name)?;
+                    let type_name = b.read().keep(type_name)?;
                     b.column(
-                        &table,
+                        table,
                         GraphColumn {
                             name,
-                            type_name: r.try_get::<_, Option<String>>(2)?.unwrap_or_default(),
-                            nullable: !r.try_get::<_, Option<bool>>(3)?.unwrap_or(false),
+                            type_name,
+                            nullable: !graph_get::<Option<bool>>(r, 3)?.unwrap_or(false),
                         },
-                    );
+                    )?;
                 }
                 Ok(())
             },
         )
         .await?;
+        b.read().check_time()?;
         self.graph_rows(
             client,
-            limits,
-            (GRAPH_KEYS_SQL, schema, limits.keys as i64 + 1),
-            (limits.keys, "unique keys"),
+            (&schema, timeout),
+            (GRAPH_KEYS_SQL, rows_past(limits.key_columns)),
+            RowCap {
+                rows: limits.key_columns,
+                cap: GraphCap::KeyColumns,
+            },
+            limits.key_columns,
             |r| {
-                let table: String = r.try_get(0)?;
-                let primary: bool = r.try_get(1)?;
-                let columns: Vec<String> = r.try_get(2)?;
-                let parts: i32 = r.try_get(3)?;
+                let table: &str = graph_get(r, 0)?;
+                let primary: bool = graph_get(r, 1)?;
+                let parts: i32 = graph_get(r, 3)?;
+                b.read()
+                    .count(GraphCap::KeyColumns, usize::try_from(parts).unwrap_or(0))?;
+                let columns: Vec<&str> = graph_get(r, 2)?;
                 // A part without a column name would leave a narrower, wrong key.
                 if columns.len() as i64 == i64::from(parts) {
-                    b.key(&table, primary, columns);
+                    let columns = keep_all(b.read(), &columns)?;
+                    b.key(table, primary, columns)?;
                 }
                 Ok(())
             },
         )
         .await?;
+        b.read().check_time()?;
         self.graph_rows(
             client,
-            limits,
-            (GRAPH_LINKS_SQL, schema, limits.links as i64 + 1),
-            (limits.links, "foreign keys"),
+            (&schema, timeout),
+            (GRAPH_LINKS_SQL, rows_past(limits.links)),
+            RowCap {
+                rows: limits.links,
+                cap: GraphCap::Links,
+            },
+            limits.links,
             |r| {
-                b.link(GraphLink {
-                    name: r.try_get(0)?,
-                    table: r.try_get(1)?,
-                    columns: r.try_get(2)?,
-                    ref_schema: Some(r.try_get(3)?),
-                    ref_table: r.try_get(4)?,
-                    ref_columns: r.try_get(5)?,
-                    on_update: pg_action(r.try_get(6)?),
-                    on_delete: pg_action(r.try_get(7)?),
-                });
-                Ok(())
+                let columns: Vec<&str> = graph_get(r, 2)?;
+                let read = b.read();
+                read.count(GraphCap::Links, 1)?;
+                read.count(GraphCap::LinkColumns, columns.len())?;
+                let link = GraphLink {
+                    name: read.keep(graph_get(r, 0)?)?,
+                    table: read.keep(graph_get(r, 1)?)?,
+                    columns: keep_all(read, &columns)?,
+                    ref_schema: Some(read.keep(graph_get(r, 3)?)?),
+                    ref_table: read.keep(graph_get(r, 4)?)?,
+                    ref_columns: keep_all(read, &graph_get::<Vec<&str>>(r, 5)?)?,
+                    on_update: read.keep(&pg_action(graph_get(r, 6)?))?,
+                    on_delete: read.keep(&pg_action(graph_get(r, 7)?))?,
+                };
+                b.link(link)
             },
         )
         .await?;
-        Ok(b.finish())
+        b.finish()
     }
 
-    /// Runs one catalog statement of the read (`(sql, schema, limit)`: an unnamed statement
-    /// of the extended protocol, both values bound with their types) and hands its rows to
-    /// `each` as they arrive, at most `max` of them: one more refuses the schema as having
-    /// too many of `what`.
+    /// Runs one catalog statement of the read (`sql` bound to the schema name and a row
+    /// `limit`: an unnamed statement of the extended protocol, both values bound with their
+    /// types) and hands its rows to `each` as they arrive. More rows than `over.rows`
+    /// refuse the schema as having more than `bound` of `over.cap` (`each` counts the
+    /// same, and usually refuses first).
     async fn graph_rows(
         &self,
         client: &Client,
-        limits: &GraphLimits,
-        (sql, schema, limit): (&str, &str, i64),
-        (max, what): (usize, &str),
-        mut each: impl FnMut(&tokio_postgres::Row) -> Result<(), tokio_postgres::Error> + Send,
+        (schema, timeout): (&str, Duration),
+        (sql, limit): (&str, i64),
+        over: RowCap,
+        bound: usize,
+        mut each: impl FnMut(&tokio_postgres::Row) -> AppResult<()> + Send,
     ) -> AppResult<()> {
-        let timing = (Instant::now(), limits.statement_timeout);
+        let timing = (Instant::now(), timeout);
         let fail = |e: tokio_postgres::Error| self.graph_err(schema, e, timing, true);
         let params: [(&(dyn ToSql + Sync), Type); 2] =
             [(&schema, Type::TEXT), (&limit, Type::INT8)];
@@ -2353,13 +2358,20 @@ impl PgSession {
         while let Some(row) = stream.next().await {
             let row = row.map_err(&fail)?;
             seen += 1;
-            if seen > max {
-                return Err(graph_too_large(schema, what, max));
+            if seen > over.rows {
+                return Err(graph::too_large(schema, over.cap, bound));
             }
-            each(&row).map_err(&fail)?;
+            each(&row)?;
         }
         Ok(())
     }
+}
+
+/// Owned copies of `names`, each charged to `read` first.
+fn keep_all(read: &mut GraphRead, names: &[&str]) -> AppResult<Vec<String>> {
+    let bytes: usize = names.iter().map(|n| n.len()).sum();
+    read.charge(bytes)?;
+    Ok(names.iter().map(|n| n.to_string()).collect())
 }
 
 #[cfg(test)]
@@ -2399,7 +2411,7 @@ mod graph_tests {
 
     #[test]
     fn graph_transaction_is_read_only_bounded_and_pinned() {
-        let begin = graph_begin_sql(&GraphLimits::default());
+        let begin = graph_begin_sql(GraphLimits::DEFAULT.time);
         assert!(
             begin.starts_with(
                 "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; \
@@ -2426,10 +2438,7 @@ mod graph_tests {
         // Nothing is spliced but the two integers.
         assert_eq!(begin.matches("30000").count(), 2, "{begin}");
         // Never 0, which would lift the bound; the idle limit keeps its floor.
-        let zero = graph_begin_sql(&GraphLimits {
-            statement_timeout: Duration::ZERO,
-            ..GraphLimits::default()
-        });
+        let zero = graph_begin_sql(Duration::ZERO);
         assert!(zero.contains("('statement_timeout', 1::int8)"), "{zero}");
         assert!(
             zero.contains("('idle_in_transaction_session_timeout', 5000::int8)"),
@@ -2473,32 +2482,6 @@ mod graph_tests {
             GraphFailure::Other
         );
         assert_eq!(graph_failure(None, "", late, limit), GraphFailure::Other);
-    }
-
-    #[test]
-    fn graph_limits_override_is_per_thread() {
-        let small = GraphLimits {
-            columns: 3,
-            ..GraphLimits::default()
-        };
-        set_graph_limits_for_this_thread(Some(small));
-        assert_eq!(graph_limits(), small);
-        assert_eq!(
-            std::thread::spawn(graph_limits).join().unwrap(),
-            GraphLimits::default()
-        );
-        set_graph_limits_for_this_thread(None);
-        assert_eq!(graph_limits(), GraphLimits::default());
-    }
-
-    #[test]
-    fn too_large_names_what_and_the_bound() {
-        let e = graph_too_large("s", "columns", 200_000);
-        assert_eq!(e.kind, ErrorKind::Invalid);
-        assert_eq!(
-            e.message,
-            "schema s has more than 200000 columns; diagrams read up to 200000"
-        );
     }
 }
 

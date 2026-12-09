@@ -54,7 +54,15 @@ libc = "0.2"
 # Asks a descriptor of this process for its socket addresses (peer.rs); already in the tree.
 socket2 = "0.6"
 
+[features]
+# Test-only: `Session::schema_graph_limited`, a schema graph read under limits a test
+# chooses (`driver::graph::GraphLimits`). Never in a release build: only the
+# dev-dependency below turns it on, for this crate's own unit and integration tests.
+test-hooks = []
+
 [dev-dependencies]
+# This crate itself, with its test-only hooks (`[features]` above).
+tablemax = { path = ".", features = ["test-hooks"] }
 tempfile = "3"
 url = "2"
 rand = "0.10"
