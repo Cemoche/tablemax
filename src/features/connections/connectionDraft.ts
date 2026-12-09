@@ -336,16 +336,18 @@ export function errorText(err: AppError): string {
 
 /**
  * The subtitle of a connection row: `tag : host:port : database` (no database part when
- * there is none), `tag : path` for SQLite. A Redis database is named as in the sidebar: `db3`.
+ * there is none; no port for MongoDB +srv connections), `tag : path` for SQLite.
+ * A Redis database is named as in the sidebar: `db3`.
  */
 export function connectionSubtitle(c: ConnectionConfig): string {
   const tag = strings.env[c.envTag] ?? c.envTag;
   const sep = strings.connections.subtitleSeparator;
   const index = c.kind === "redis" && c.database ? redisDbIndex(c.database) : null;
+  const endpoint = c.kind === "mongoDb" && c.mongo?.srv ? c.host : `${c.host}:${c.port}`;
   const where =
     c.kind === "sqlite"
       ? [c.sqlitePath]
-      : [`${c.host}:${c.port}`, index === null ? c.database : `db${index}`];
+      : [endpoint, index === null ? c.database : `db${index}`];
   return [tag, ...where.filter((p): p is string => !!p)].join(sep);
 }
 
