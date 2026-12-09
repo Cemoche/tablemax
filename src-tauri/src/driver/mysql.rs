@@ -200,6 +200,9 @@ struct MySession {
     canceller: Arc<MyCanceller>,
     version: String,
     mariadb: bool,
+    /// `ddl_context` / `apply_ddl` answer (see `structure`): `structure_editing_ready` of the
+    /// driver kind at connect, or a test session ([`connect_mysql_with_structure_editing`]).
+    structure_editing: bool,
 }
 
 struct MyCanceller {
@@ -510,6 +513,23 @@ async fn open_session_conn(
 }
 
 pub async fn connect_mysql(p: &ConnectParams) -> AppResult<Arc<dyn Session>> {
+    Ok(Arc::new(open_session(p).await?))
+}
+
+/// Tests only: a session whose structure editing (`ddl_context`, `apply_ddl`) works
+/// whatever `structure_editing_ready` says for its kind, so the driver's integration tests
+/// run before the interface offers it. The app never calls it: its sessions come from
+/// [`connect_mysql`], where the capability decides.
+#[doc(hidden)]
+pub async fn connect_mysql_with_structure_editing(
+    p: &ConnectParams,
+) -> AppResult<Arc<dyn Session>> {
+    let mut session = open_session(p).await?;
+    session.structure_editing = true;
+    Ok(Arc::new(session))
+}
+
+async fn open_session(p: &ConnectParams) -> AppResult<MySession> {
     let route = p.counted_route();
     // Only the SSL settings go to the blocking thread (file reads), not the password.
     let ssl = {
@@ -536,7 +556,8 @@ pub async fn connect_mysql(p: &ConnectParams) -> AppResult<Arc<dyn Session>> {
     };
     // The canceller must keep working if the selected database is dropped.
     let cancel_opts: Opts = OptsBuilder::from_opts(opts).db_name(None::<String>).into();
-    Ok(Arc::new(MySession {
+    Ok(MySession {
+        structure_editing: super::structure_editing_ready(p.kind),
         mariadb: version.contains("MariaDB"),
         inner: tokio::sync::Mutex::new(Inner {
             conn: Some(conn),
@@ -558,7 +579,7 @@ pub async fn connect_mysql(p: &ConnectParams) -> AppResult<Arc<dyn Session>> {
             kill_done: tokio::sync::Notify::new(),
         }),
         version,
-    }))
+    })
 }
 
 /// One significant token of the multi-statement lexer: whitespace and comments are not
@@ -3365,7 +3386,23 @@ impl Session for MySession {
     async fn stream_rows(&self, stmt: &Statement, out: super::RowSender) -> AppResult<u64> {
         self.stream_with(stmt, &out).await
     }
+
+    async fn ddl_context(&self, obj: &ObjectRef) -> AppResult<super::ddl::DdlContext> {
+        self.structure_context(obj).await
+    }
+
+    async fn apply_ddl(
+        &self,
+        ctx: &super::ddl::DdlContext,
+        plan: &super::ddl::DdlPlan,
+    ) -> AppResult<super::ddl::StructureOutcome> {
+        self.structure_apply(ctx, plan).await
+    }
 }
+
+/// Structure editing: `ddl_context` and `apply_ddl` (`mysql/structure.rs`).
+mod structure;
+pub use structure::{AUTOCOMMIT_OFF, MSSQL_MODE, OPEN_TRANSACTION, TABLE_IN_USE};
 
 /// `Session::stream_rows`: the path of `run_bound` (same one-statement guard, cancel
 /// bookkeeping and session-state re-read; parameters through session variables and
