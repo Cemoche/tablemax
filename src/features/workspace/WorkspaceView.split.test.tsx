@@ -901,6 +901,58 @@ test("macOS: a press on a grid button of the other pane that moves no focus acts
   expect(usePendingChanges.getState().count("t2")).toBe(1);
 });
 
+/** A press as WebKit on macOS delivers it on a button: the events, and no focus change. */
+const pressLikeWebKit = (el: Element) => {
+  fireEvent.mouseDown(el);
+  fireEvent.mouseUp(el);
+  fireEvent.click(el);
+};
+/** Lets a closed menu's give-back run (it waits for the press to be over). */
+const menuSettled = () => act(() => new Promise((r) => setTimeout(r, 20)));
+
+test("macOS: a press on a grid button of the OTHER pane while a tab menu is open focuses that pane, never the menu's tab (#158)", async () => {
+  setup();
+  await gridsReady();
+  const trigger = within(left()).getByRole("tab", { name: "users" });
+  fireEvent.contextMenu(trigger);
+  expect(screen.getByRole("menu")).toBeInTheDocument();
+  expect(current().split?.focused).toBe(0);
+  const focused: string[] = [];
+  trigger.addEventListener("focus", () => focused.push("trigger"));
+  // The pressed control is not held to the give-back rule (restoreFocusOnClose): PaneView
+  // focuses its pane first, in the capture phase, so the menu finds the focus taken.
+  const add = within(right()).getByRole("button", { name: strings.grid.addRow });
+  pressLikeWebKit(add);
+  await menuSettled();
+  expect(screen.queryByRole("menu")).toBeNull();
+  expect(current().split?.focused).toBe(1);
+  focusInside(right());
+  expect(trigger).not.toHaveFocus();
+  expect(focused).toEqual([]);
+  // The button acted in its own pane.
+  expect(usePendingChanges.getState().count("t2")).toBe(1);
+  expect(usePendingChanges.getState().count("t1")).toBe(0);
+});
+
+test("macOS: a press on a grid button of the focused pane while a tab menu is open leaves the focus on that button, the pane unchanged (#158)", async () => {
+  setup();
+  await gridsReady();
+  const trigger = within(left()).getByRole("tab", { name: "users" });
+  fireEvent.contextMenu(trigger);
+  expect(screen.getByRole("menu")).toBeInTheDocument();
+  const focused: string[] = [];
+  trigger.addEventListener("focus", () => focused.push("trigger"));
+  const add = within(left()).getByRole("button", { name: strings.grid.addRow });
+  pressLikeWebKit(add);
+  await menuSettled();
+  expect(screen.queryByRole("menu")).toBeNull();
+  expect(add).toHaveFocus();
+  expect(focused).toEqual([]);
+  expect(current().split?.focused).toBe(0);
+  expect(usePendingChanges.getState().count("t1")).toBe(1);
+  expect(usePendingChanges.getState().count("t2")).toBe(0);
+});
+
 test("the Discard and close questions name the table (two panes, two tables with pending changes)", async () => {
   const user = userEvent.setup();
   useWorkspaces.setState({ workspaces: [ws()], activeWorkspaceId: "w1", closeRequest: null });

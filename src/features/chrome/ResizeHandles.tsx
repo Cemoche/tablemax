@@ -1,7 +1,7 @@
 import type { MouseEvent } from "react";
 import * as ipc from "../../lib/ipc";
 import { isLinux } from "../../lib/platform";
-import { hasSystemTitleBar } from "../../lib/windowFrame";
+import { hasSystemTitleBar, hasTrafficLights } from "../../lib/windowFrame";
 import type { ResizeDirection } from "../../lib/types";
 import { useChrome } from "../../stores/chrome";
 
@@ -20,7 +20,8 @@ const HANDLES: { dir: ResizeDirection; className: string }[] = [
 /**
  * Invisible grips along the edges and corners of the frameless window: a press starts a
  * native resize from that side (Rust `window_start_resize`). Not rendered:
- * - with the system title bar (native borders then: `hasSystemTitleBar`);
+ * - with the system title bar (native borders then: `hasSystemTitleBar`), or under the
+ *   macOS traffic lights (the window keeps its decorations, so its borders: `hasTrafficLights`);
  * - while maximized (a maximized window has nothing to resize; the grips would take the
  *   presses along the screen edges);
  * - on Linux, where the Tauri runtime already gives undecorated windows a native 5 px
@@ -28,7 +29,7 @@ const HANDLES: { dir: ResizeDirection; className: string }[] = [
  */
 export function ResizeHandles() {
   const maximized = useChrome((s) => s.maximized);
-  if (hasSystemTitleBar() || maximized || isLinux()) return null;
+  if (hasSystemTitleBar() || hasTrafficLights() || maximized || isLinux()) return null;
   const start = (dir: ResizeDirection) => (e: MouseEvent) => {
     if (e.button !== 0) return;
     e.preventDefault();
