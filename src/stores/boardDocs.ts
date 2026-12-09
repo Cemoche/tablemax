@@ -5,11 +5,42 @@
 // is mounted. Never part of the session snapshot (`session.ts` reads `useWorkspaces` only):
 // a board lives in `app.db`.
 import { create } from "zustand";
-import { loadBoard, problemError, readBoard } from "../features/boards/boardRead";
+import { isBoardProblem, loadBoard, problemError, readBoard } from "../features/boards/boardRead";
 import { toAppError } from "../lib/errors";
 import * as ipc from "../lib/ipc";
 import { strings } from "../lib/strings";
-import type { AppError, Board, BoardSummary } from "../lib/types";
+import type { AppError, Board, BoardSaveOutcome, BoardSummary } from "../lib/types";
+
+/**
+ * How one change of a board ended (`save`). It always comes: a save that gets no answer
+ * within `SAVE_DEADLINE_MS` is `failed`, and so is one whose tab was closed meanwhile.
+ * - `saved`: stored; `board` is the stored version (its new `updatedAt`).
+ * - `refused`: the backend refused the board (`kind: "invalid"`: a query that is not a read,
+ *   a name already taken…); `error.message` is its reason, whole (it names the widget in
+ *   words; there is no widget id on the wire). Nothing was stored; the board shown is back
+ *   to its last saved version.
+ * - `changed`: the board was saved elsewhere since it was read; nothing was stored and
+ *   `board` is the stored version, now shown (with the notice).
+ * - `failed`: anything else (`error`); nothing of the change is shown any more. Kind
+ *   `cancelled`: nobody waits for the answer any more (tab closed, or the caller unmounted);
+ *   the save itself may still land.
+ */
+export type BoardSaveResult =
+  | { t: "saved"; board: Board }
+  | { t: "refused"; error: AppError }
+  | { t: "changed"; board: Board }
+  | { t: "failed"; error: AppError };
+
+/** How long one `board_save` may take before its change is given up as `failed`. */
+export const SAVE_DEADLINE_MS = 30_000;
+
+/** The save was given up by this side: the tab was closed, or nobody waits any more. */
+export const saveCancelled = (): BoardSaveResult => ({
+  t: "failed",
+  error: { kind: "cancelled", message: strings.boards.saveCancelled },
+});
+
+type Waiter = (result: BoardSaveResult) => void;
 
 /** What a tab shows of its board. */
 export interface BoardDocState {
@@ -48,6 +79,10 @@ interface DocSession {
   dirty: boolean;
   /** The read asked last: an older one that answers later changes nothing. */
   reads: number;
+  /** Who waits for the outcome of changes not sent yet (they go with the next save). */
+  waiting: Waiter[];
+  /** Who waits for the outcome of the save in flight. */
+  flying: Waiter[];
 }
 
 interface TabDocs {
@@ -66,8 +101,19 @@ interface BoardDocsState {
    * otherwise the board is read.
    */
   open: (tabId: string, connectionId: string, boardId: string | null) => void;
-  /** Changes the board now and saves it: one save at a time, the latest change wins. */
+  /**
+   * Changes the board now and saves it: one save at a time, the latest change wins. A
+   * failed save puts the last saved version back and sets `error` (for callers that do not
+   * wait; those that do use `save`).
+   */
   update: (tabId: string, fn: (board: Board) => Board) => void;
+  /**
+   * `update`, with the outcome of that change: the promise settles when the save that
+   * carried it was answered (a change made while a save is in flight goes with the next
+   * one). It always settles, and never rejects. A save that fails takes with it the changes
+   * that waited behind it: they get the same outcome.
+   */
+  save: (tabId: string, fn: (board: Board) => Board) => Promise<BoardSaveResult>;
   /**
    * Reads the tab's board again (after an error, or when it was changed from the list). A
    * save in flight is answered first: the read never brings back the version from before it.
@@ -75,7 +121,10 @@ interface BoardDocsState {
   reload: (tabId: string) => void;
   /** The connection's boards as the tab's list last read them (null: it could not be read). */
   setList: (tabId: string, connectionId: string, boards: BoardSummary[] | null) => void;
-  /** The tab is closed: its board is forgotten. A save in flight still ends. */
+  /**
+   * The tab is closed: its board is forgotten. A save in flight still ends (and a change
+   * waiting behind it is still sent); whoever waited for an outcome gets `failed`, `cancelled`.
+   */
   drop: (tabId: string) => void;
 }
 
@@ -118,27 +167,82 @@ export const useBoardDocs = create<BoardDocsState>((set, get) => {
     }
   };
 
+  /** Tells everybody who waits on `session` (the save in flight and the changes behind it). */
+  const settle = (session: DocSession, result: BoardSaveResult) => {
+    const waiters = [...session.flying, ...session.waiting];
+    session.flying = [];
+    session.waiting = [];
+    for (const tell of waiters) tell(result);
+  };
+
+  /**
+   * One `board_save`, `SAVE_DEADLINE_MS` at most: a call that never answers would hold every
+   * later change of the board (and whoever waits for this one). An answer that comes after
+   * the deadline goes to `late`.
+   */
+  const send = (board: Board, late: (outcome: BoardSaveOutcome) => void): Promise<BoardSaveOutcome> =>
+    new Promise((resolve, reject) => {
+      let waiting = true;
+      const deadline = setTimeout(() => {
+        waiting = false;
+        reject({ kind: "io", message: strings.boards.saveNoAnswer(SAVE_DEADLINE_MS / 1000) } satisfies AppError);
+      }, SAVE_DEADLINE_MS);
+      let call: Promise<BoardSaveOutcome>;
+      try {
+        call = Promise.resolve(ipc.boardSave(board));
+      } catch (e) {
+        call = Promise.reject(e);
+      }
+      call.then(
+        (outcome) => {
+          if (waiting) resolve(outcome);
+          else late(outcome);
+          waiting = false;
+          clearTimeout(deadline);
+        },
+        (e) => {
+          if (waiting) reject(e);
+          waiting = false;
+          clearTimeout(deadline);
+        },
+      );
+    });
+
   const save = async (tabId: string, session: DocSession) => {
     session.saving = true;
+    /** The save failed: nothing of the changes is stored, back to the last saved version. */
+    const revert = (error: AppError) => {
+      session.dirty = false;
+      session.local = session.saved;
+      show(tabId, session, { board: session.saved, error });
+      // Refused is the backend's word; an answer this side could not read is a failure.
+      const refused = error.kind === "invalid" && !isBoardProblem(error);
+      settle(session, refused ? { t: "refused", error } : { t: "failed", error });
+    };
     try {
       do {
         session.dirty = false;
+        // Whoever waited for a change not sent yet waits for this save.
+        session.flying = session.waiting;
+        session.waiting = [];
         const sent = session.local as Board;
-        let outcome: Awaited<ReturnType<typeof ipc.boardSave>>;
+        let outcome: BoardSaveOutcome;
         try {
-          outcome = await ipc.boardSave(sent);
+          outcome = await send(sent, (late) => {
+            // Stored after all, once nobody waited: the version to save on next is that one.
+            const stored = readBoard(late?.v, sent.connectionId, sent.id);
+            if (typeof stored === "string" || !session.live || session.saving) return;
+            session.saved = stored;
+            session.local = stored;
+            show(tabId, session, { board: stored });
+          });
         } catch (e) {
-          // Nothing of the change is stored: back to the last saved version.
-          session.dirty = false;
-          session.local = session.saved;
-          show(tabId, session, { board: session.saved, error: toAppError(e) });
+          revert(toAppError(e));
           return;
         }
         const stored = readBoard(outcome?.v, sent.connectionId, sent.id);
         if (typeof stored === "string") {
-          session.dirty = false;
-          session.local = session.saved;
-          show(tabId, session, { board: session.saved, error: problemError(stored) });
+          revert(problemError(stored));
           return;
         }
         session.saved = stored;
@@ -147,11 +251,15 @@ export const useBoardDocs = create<BoardDocsState>((set, get) => {
           session.dirty = false;
           session.local = stored;
           show(tabId, session, { board: stored, error: null, notice: strings.boards.changedElsewhere });
+          settle(session, { t: "changed", board: stored });
           return;
         }
         // Saved. A change made meanwhile goes next, on top of the version just stored.
         session.local = session.dirty ? { ...(session.local as Board), updatedAt: stored.updatedAt } : stored;
         show(tabId, session, { board: session.local });
+        const told = session.flying;
+        session.flying = [];
+        for (const tell of told) tell({ t: "saved", board: stored });
       } while (session.dirty);
     } finally {
       session.saving = false;
@@ -175,6 +283,8 @@ export const useBoardDocs = create<BoardDocsState>((set, get) => {
         saving: false,
         dirty: false,
         reads: 0,
+        waiting: [],
+        flying: [],
       };
       const doc: BoardDocState = {
         connectionId,
@@ -191,19 +301,25 @@ export const useBoardDocs = create<BoardDocsState>((set, get) => {
       void read(tabId, session);
     },
     update: (tabId, fn) => {
+      void get().save(tabId, fn);
+    },
+    save: (tabId, fn) => {
       const session = get().tabs[tabId]?.session;
-      if (!session || !session.live || session.local === null) return;
+      // No board to change (closed tab, board not read): nothing is sent.
+      if (!session || !session.live || session.local === null) return Promise.resolve(saveCancelled());
       session.local = fn(session.local);
       show(tabId, session, { board: session.local, error: null, notice: null, saving: true });
+      const outcome = new Promise<BoardSaveResult>((resolve) => session.waiting.push(resolve));
       if (session.saving) {
         session.dirty = true;
-        return;
+        return outcome;
       }
       const boardId = session.local.id;
       const saving = save(tabId, session).finally(() => {
         if (savesInFlight.get(boardId) === saving) savesInFlight.delete(boardId);
       });
       savesInFlight.set(boardId, saving);
+      return outcome;
     },
     reload: (tabId) => {
       const session = get().tabs[tabId]?.session;
@@ -230,6 +346,8 @@ export const useBoardDocs = create<BoardDocsState>((set, get) => {
         delete tabs[tabId];
         return { tabs };
       });
+      // Nobody is left to hear how its saves end (the one in flight still ends).
+      settle(tab.session, saveCancelled());
     },
   };
 });

@@ -1645,6 +1645,10 @@ export const strings = {
     unreadable: "This board could not be read.",
     loadFailed: (message: string) => `Could not load the board: ${message}`,
     saveFailed: (message: string) => `Could not save the board: ${message}`,
+    /** `board_save` got no answer in time (the change is given up). */
+    saveNoAnswer: (seconds: number) => `the board store did not answer within ${seconds} s`,
+    /** A save nobody waits for any more (its tab was closed or left): error kind `cancelled`. */
+    saveCancelled: "save cancelled",
     noWidgets: "This board has no widgets yet.",
     choose: "Select a board in the list.",
     /** A board tab on a connection without metrics boards (restored from another version or connection kind). */

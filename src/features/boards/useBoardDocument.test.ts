@@ -1,9 +1,9 @@
 import { act, renderHook, waitFor } from "@testing-library/react";
-import { beforeEach, expect, test, vi } from "vitest";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import * as ipc from "../../lib/ipc";
 import { strings } from "../../lib/strings";
 import type { Board, BoardSaveOutcome, Widget } from "../../lib/types";
-import { useBoardDocs } from "../../stores/boardDocs";
+import { type BoardSaveResult, SAVE_DEADLINE_MS, useBoardDocs } from "../../stores/boardDocs";
 import { MAX_NAME_CHARS, MAX_SQL_BYTES, MAX_WIDGETS } from "./limits";
 import {
   MAX_BOARDS_LISTED,
@@ -294,6 +294,179 @@ test("a closed tab's board is forgotten; its save in flight still ends and sends
   expect(vi.mocked(ipc.boardSave).mock.calls[1][0]).toMatchObject({ id: "b1", name: "Kept", updatedAt: 200 });
   // Nothing of it comes back into the store.
   expect(useBoardDocs.getState().tabs).toEqual({});
+});
+
+afterEach(() => {
+  vi.useRealTimers();
+});
+
+/** Starts an awaited save and records how it ended (undefined while it has not). */
+function awaited(save: Promise<BoardSaveResult>) {
+  const box: { result?: BoardSaveResult } = {};
+  void save.then((result) => {
+    box.result = result;
+  });
+  return box;
+}
+
+test("an awaited save says how that one change ended: saved, with the stored version", async () => {
+  const { result } = await loaded();
+  vi.mocked(ipc.boardSave).mockResolvedValue({ t: "saved", v: board({ locked: true, updatedAt: 200 }) });
+  let outcome!: BoardSaveResult;
+  await act(async () => {
+    outcome = await result.current.save((b) => ({ ...b, locked: true }));
+  });
+  expect(outcome).toEqual({ t: "saved", board: board({ locked: true, updatedAt: 200 }) });
+  expect(result.current).toMatchObject({ board: { locked: true, updatedAt: 200 }, error: null, saving: false });
+});
+
+test("an awaited save the backend refuses comes back refused, with its reason whole; the board is back to its saved version", async () => {
+  const { result } = await loaded();
+  const reason = 'widget "Widget w1": a widget runs one read statement';
+  vi.mocked(ipc.boardSave).mockRejectedValue({ kind: "invalid", message: reason });
+  let outcome!: BoardSaveResult;
+  await act(async () => {
+    outcome = await result.current.save((b) => ({ ...b, widgets: [widget("w1", { sql: "delete from t" })] }));
+  });
+  // Resolved, not rejected: the caller (the widget editor) keeps its dialog and the text.
+  expect(outcome).toEqual({ t: "refused", error: { kind: "invalid", message: reason } });
+  expect(result.current.board).toEqual(board());
+  expect(result.current.error).toEqual({ kind: "invalid", message: reason });
+
+  // Any other failure is "failed", with its error.
+  vi.mocked(ipc.boardSave).mockRejectedValue({ kind: "io", message: "database is locked" });
+  await act(async () => {
+    outcome = await result.current.save((b) => ({ ...b, locked: true }));
+  });
+  expect(outcome).toEqual({ t: "failed", error: { kind: "io", message: "database is locked" } });
+  expect(result.current.board).toEqual(board());
+  // And a stored answer that cannot be read is a failure too, not a board.
+  vi.mocked(ipc.boardSave).mockResolvedValue({ t: "saved", v: { id: "b1", widgets: "none" } as never });
+  await act(async () => {
+    outcome = await result.current.save((b) => ({ ...b, locked: true }));
+  });
+  expect(outcome).toMatchObject({ t: "failed", error: { message: strings.boards.unreadable } });
+});
+
+test("an awaited save answered 'changed' hands over the fresh document", async () => {
+  const { result } = await loaded();
+  const theirs = board({ name: "Theirs", updatedAt: 500 });
+  vi.mocked(ipc.boardSave).mockResolvedValue({ t: "changed", v: theirs });
+  let outcome!: BoardSaveResult;
+  await act(async () => {
+    outcome = await result.current.save((b) => ({ ...b, locked: true }));
+  });
+  expect(outcome).toEqual({ t: "changed", board: theirs });
+  expect(result.current).toMatchObject({ board: theirs, notice: strings.boards.changedElsewhere });
+});
+
+test("each awaited change gets the outcome of the save that carried it; a failed save takes the changes behind it along", async () => {
+  const { result } = await loaded();
+  const first = pendingSave();
+  const second = pendingSave();
+  vi.mocked(ipc.boardSave).mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+  let a!: ReturnType<typeof awaited>;
+  let b!: ReturnType<typeof awaited>;
+  let c!: ReturnType<typeof awaited>;
+  act(() => {
+    a = awaited(result.current.save((x) => ({ ...x, locked: true })));
+    b = awaited(result.current.save((x) => ({ ...x, name: "Two" })));
+    c = awaited(result.current.save((x) => ({ ...x, name: "Three" })));
+  });
+  await act(async () => first.resolve({ t: "saved", v: board({ locked: true, updatedAt: 200 }) }));
+  // The first change is stored; the two made meanwhile went together in the next save.
+  expect(a.result).toEqual({ t: "saved", board: board({ locked: true, updatedAt: 200 }) });
+  expect(b.result).toBeUndefined();
+  expect(c.result).toBeUndefined();
+  expect(ipc.boardSave).toHaveBeenCalledTimes(2);
+  await act(async () => second.resolve({ t: "saved", v: board({ locked: true, name: "Three", updatedAt: 300 }) }));
+  expect(b.result).toMatchObject({ t: "saved", board: { name: "Three", updatedAt: 300 } });
+  expect(c.result).toEqual(b.result);
+
+  // A save that fails: the change behind it was never sent, and ends the same way.
+  const third = pendingSave();
+  vi.mocked(ipc.boardSave).mockReturnValueOnce(third.promise);
+  let d!: ReturnType<typeof awaited>;
+  let e!: ReturnType<typeof awaited>;
+  act(() => {
+    d = awaited(result.current.save((x) => ({ ...x, name: "" })));
+    e = awaited(result.current.save((x) => ({ ...x, locked: false })));
+  });
+  await act(async () => third.reject({ kind: "invalid", message: "the board name is empty" }));
+  expect(d.result).toEqual({ t: "refused", error: { kind: "invalid", message: "the board name is empty" } });
+  expect(e.result).toEqual(d.result);
+  expect(ipc.boardSave).toHaveBeenCalledTimes(3);
+  expect(result.current.board).toMatchObject({ name: "Three", locked: true, updatedAt: 300 });
+});
+
+test("an awaited save always settles: a save that never answers fails after the deadline, and the board can be saved again", async () => {
+  const { result } = await loaded();
+  vi.useFakeTimers();
+  const never = pendingSave();
+  vi.mocked(ipc.boardSave).mockReturnValueOnce(never.promise);
+  let stuck!: ReturnType<typeof awaited>;
+  act(() => {
+    stuck = awaited(result.current.save((b) => ({ ...b, locked: true })));
+  });
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(SAVE_DEADLINE_MS - 1);
+  });
+  expect(stuck.result).toBeUndefined();
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(1);
+  });
+  expect(stuck.result).toEqual({
+    t: "failed",
+    error: { kind: "io", message: strings.boards.saveNoAnswer(SAVE_DEADLINE_MS / 1000) },
+  });
+  expect(result.current).toMatchObject({ board: board(), saving: false, error: { kind: "io" } });
+  expect(vi.getTimerCount()).toBe(0);
+
+  // It was stored after all: the answer that comes late is the version the next change is made on.
+  await act(async () => never.resolve({ t: "saved", v: board({ locked: true, updatedAt: 200 }) }));
+  expect(result.current.board).toMatchObject({ locked: true, updatedAt: 200 });
+  vi.mocked(ipc.boardSave).mockResolvedValue({ t: "saved", v: board({ locked: true, name: "After", updatedAt: 300 }) });
+  let outcome!: BoardSaveResult;
+  await act(async () => {
+    outcome = await result.current.save((b) => ({ ...b, name: "After" }));
+  });
+  expect(vi.mocked(ipc.boardSave).mock.lastCall?.[0]).toMatchObject({ locked: true, name: "After", updatedAt: 200 });
+  expect(outcome).toMatchObject({ t: "saved", board: { updatedAt: 300 } });
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+test("an awaited save settles when its tab is closed or its caller unmounted, while the save itself goes on", async () => {
+  const cancelled = { t: "failed", error: { kind: "cancelled", message: strings.boards.saveCancelled } };
+  // The caller is unmounted (the tab is left, the workspace disconnects): told at once.
+  const left = await loaded();
+  const save = pendingSave();
+  vi.mocked(ipc.boardSave).mockReturnValueOnce(save.promise);
+  let waiting!: ReturnType<typeof awaited>;
+  act(() => {
+    waiting = awaited(left.result.current.save((b) => ({ ...b, locked: true })));
+  });
+  left.unmount();
+  await act(async () => {});
+  expect(waiting.result).toEqual(cancelled);
+  // The save was not given up: it lands in the tab's document.
+  await act(async () => save.resolve({ t: "saved", v: board({ locked: true, updatedAt: 200 }) }));
+  expect(useBoardDocs.getState().tabs.t1.doc).toMatchObject({ board: { locked: true, updatedAt: 200 }, saving: false });
+
+  // The tab is closed: whoever waited on the store is told too.
+  const closing = pendingSave();
+  vi.mocked(ipc.boardSave).mockReturnValueOnce(closing.promise);
+  const direct = awaited(useBoardDocs.getState().save("t1", (b) => ({ ...b, name: "Closing" })));
+  const behind = awaited(useBoardDocs.getState().save("t1", (b) => ({ ...b, name: "Behind" })));
+  act(() => useBoardDocs.getState().drop("t1"));
+  await act(async () => {});
+  expect(direct.result).toEqual(cancelled);
+  expect(behind.result).toEqual(cancelled);
+
+  // Without a board to change (a closed tab, a board not read): settled at once, nothing sent.
+  const calls = vi.mocked(ipc.boardSave).mock.calls.length;
+  await expect(useBoardDocs.getState().save("t1", (b) => b)).resolves.toEqual(cancelled);
+  await expect(useBoardDocs.getState().save("nowhere", (b) => b)).resolves.toEqual(cancelled);
+  expect(vi.mocked(ipc.boardSave).mock.calls.length).toBe(calls);
 });
 
 test("readBoard takes nothing on trust from a stored board", () => {

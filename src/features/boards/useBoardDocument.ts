@@ -1,9 +1,11 @@
 // The board a Metrics Board tab shows. Its state and its saves live in the `boardDocs` store,
 // by tab id: this hook only says which board the tab shows and reads the store. What the
 // boards store returns is read as untrusted data (`boardRead.ts`, re-exported here).
-import { useCallback, useEffect } from "react";
+import { useCallback, useEffect, useRef } from "react";
 import type { AppError, Board } from "../../lib/types";
-import { useBoardDocs } from "../../stores/boardDocs";
+import { type BoardSaveResult, saveCancelled, useBoardDocs } from "../../stores/boardDocs";
+
+export type { BoardSaveResult } from "../../stores/boardDocs";
 
 export * from "./boardRead";
 
@@ -22,6 +24,14 @@ export interface BoardDocument {
   saving: boolean;
   /** Changes the board now and saves it: one save at a time, the latest change wins. */
   update: (fn: (board: Board) => Board) => void;
+  /**
+   * `update`, with the outcome of that one change (`BoardSaveResult`: saved, refused,
+   * changed or failed), for a caller that must wait for it (the widget editor keeps its
+   * dialog open on a refusal). The promise never rejects and always settles: with the
+   * save's answer, after `SAVE_DEADLINE_MS` without one, when the tab is closed, or when
+   * this hook is unmounted (`failed`, kind `cancelled`: the save itself goes on).
+   */
+  save: (fn: (board: Board) => Board) => Promise<BoardSaveResult>;
   /** Reads the board again (after an error, or when it was changed from the list). */
   reload: () => void;
 }
@@ -42,6 +52,32 @@ export function useBoardDocument(tabId: string, connectionId: string, boardId: s
   }, [tabId, connectionId, boardId]);
   const update = useCallback((fn: (board: Board) => Board) => useBoardDocs.getState().update(tabId, fn), [tabId]);
   const reload = useCallback(() => useBoardDocs.getState().reload(tabId), [tabId]);
+  /** Ends the wait of every `save` still pending from this mount. */
+  const waits = useRef(new Set<() => void>());
+  useEffect(() => {
+    const pending = waits.current;
+    return () => {
+      for (const end of [...pending]) end();
+    };
+  }, []);
+  const save = useCallback(
+    (fn: (board: Board) => Board) =>
+      new Promise<BoardSaveResult>((resolve) => {
+        const end = () => {
+          waits.current.delete(end);
+          resolve(saveCancelled());
+        };
+        waits.current.add(end);
+        void useBoardDocs
+          .getState()
+          .save(tabId, fn)
+          .then((result) => {
+            waits.current.delete(end);
+            resolve(result);
+          });
+      }),
+    [tabId],
+  );
   // The render that brings another board shows nothing of the last one.
   const mine = doc && doc.connectionId === connectionId && doc.boardId === boardId ? doc : null;
   return {
@@ -51,6 +87,7 @@ export function useBoardDocument(tabId: string, connectionId: string, boardId: s
     notice: mine?.notice ?? null,
     saving: mine?.saving ?? false,
     update,
+    save,
     reload,
   };
 }
