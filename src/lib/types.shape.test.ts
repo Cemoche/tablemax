@@ -788,6 +788,10 @@ test("Metrics boards", () => {
   expect(saved.v.widgets).toHaveLength(2);
   const summary: BoardSummary = JSON.parse('{"id":"7f0c","name":"Magento","widgetCount":2,"updatedAt":1765190000000}');
   expect(summary.widgetCount).toBe(2);
+  // error.rs widget_id_is_serialized_only_when_set (the same literal JSON).
+  const refused: AppError = JSON.parse('{"kind":"invalid","message":"widget \\"Sales\\": not a read","widgetId":"a1"}');
+  expect(refused.widgetId).toBe("a1");
+  expect(refused.message).toBe('widget "Sales": not a read');
 });
 
 // driver/accounts/mod.rs account_types_wire_shape (literal JSON as serialised).

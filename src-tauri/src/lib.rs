@@ -203,6 +203,8 @@ pub fn run() {
             commands::board_get,
             commands::board_save,
             commands::board_delete,
+            commands::board_session_open,
+            commands::board_query,
             commands::catalog_get,
             commands::routines_list,
             commands::databases_list,

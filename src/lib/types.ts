@@ -47,6 +47,11 @@ export interface AppError {
    * ~/.ssh/config) whose key was checked. Absent on every other error.
    */
   host?: string;
+  /**
+   * An `invalid` board save (`boardSave`) only: the id of the widget the message is
+   * about (for two widgets that overlap, the later one). Absent on every other error.
+   */
+  widgetId?: string;
 }
 
 export type CellValue =
