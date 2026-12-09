@@ -624,8 +624,9 @@ fn session_not_found(id: &str) -> AppError {
     AppError::new(ErrorKind::NotFound, format!("SQL session {id} not found"))
 }
 
-/// Runs blocking work (SQLite store, OS keyring) off the async runtime threads.
-async fn blocking<T, F>(f: F) -> AppResult<T>
+/// Runs blocking work (SQLite store, OS keyring, files of `ssh`) off the async runtime
+/// threads.
+pub(crate) async fn blocking<T, F>(f: F) -> AppResult<T>
 where
     T: Send + 'static,
     F: FnOnce() -> AppResult<T> + Send + 'static,
@@ -1366,10 +1367,7 @@ impl SessionManager {
             })
             .await?;
             let policy = HostKeyPolicy {
-                known_hosts: KnownHosts {
-                    system: self.known_hosts.system.clone(),
-                    app: self.known_hosts.app.clone(),
-                },
+                known_hosts: self.known_hosts.clone(),
                 accept_fingerprint,
             };
             tunnel::open_counted_tunnel(&target, &cfg.host, cfg.port, &policy, traffic).await
@@ -8001,6 +7999,9 @@ mod tests {
         );
         assert_eq!(start.elapsed(), SSH_OPEN_TIMEOUT);
         assert_eq!(SSH_OPEN_TIMEOUT, Duration::from_secs(30));
+        // The tunnel's own deadline (connect, key exchange, authentication) comes first,
+        // with its more precise error.
+        assert!(tunnel::HANDSHAKE_TIMEOUT + Duration::from_secs(5) <= SSH_OPEN_TIMEOUT);
         // A result within the bound passes through untouched.
         let ok = with_ssh_timeout(async { Ok::<_, AppError>(7) }).await;
         assert_eq!(ok.unwrap(), 7);
