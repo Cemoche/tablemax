@@ -84,8 +84,8 @@ use tokio_postgres_rustls::MakeRustlsConnect;
 use super::catalog::{Catalog, CatalogColumn, DbRoutine, RoutineKind, group_rows};
 use super::dml::{self, ApplyOutcome};
 use super::meta::{
-    ColumnInfo, ForeignKeyInfo, IndexInfo, TableInfo, derive_row_key, non_null_default,
-    object_not_found,
+    ColumnInfo, ForeignKeyInfo, IndexInfo, TableInfo, derive_row_key, index_order,
+    non_null_default, object_not_found,
 };
 use super::cancel::StatementCancel;
 use super::query::{SqlParam, Statement};
@@ -828,6 +828,7 @@ fn decode_bytea_escape(s: &str) -> Option<Vec<u8>> {
 /// A table or view found in the catalog.
 struct PgRel {
     oid: u32,
+    /// The schema holding the relation (the one the search path found for a name without one).
     schema: String,
     relkind: String,
     /// `schema.name`, each part quoted only when needed (server `quote_ident`).
@@ -840,6 +841,8 @@ struct PgColumn {
     quoted: String,
     /// `a` (ALWAYS) / `d` (BY DEFAULT) identity, else empty.
     identity: String,
+    /// `attgenerated`: `s` (STORED), `v` (VIRTUAL, PostgreSQL 18+), else empty.
+    generated_kind: String,
     /// The generation expression of a generated column.
     generation: Option<String>,
     /// `quote_literal(comment)`.
@@ -852,6 +855,9 @@ struct PgIndex {
     /// `indisvalid AND indislive`: an invalid index (e.g. left by a failed
     /// `CREATE UNIQUE INDEX CONCURRENTLY`) does not enforce uniqueness.
     valid: bool,
+    /// A key part is an expression (`indexprs`; INCLUDE columns cannot be one): its text
+    /// in `columns` could match a column named like it, so it is never a row key.
+    expression: bool,
     /// Backs a PRIMARY KEY / UNIQUE / EXCLUDE constraint (part of the constraint's DDL).
     constraint: bool,
 }
@@ -872,26 +878,44 @@ fn pg_action(code: &str) -> String {
     .to_string()
 }
 
+/// The generation clause of a generated column's DDL: `VIRTUAL` for `attgenerated = 'v'`
+/// (PostgreSQL 18+), `STORED` otherwise (`'s'`, the only kind before 18).
+fn pg_generation_clause(kind: &str, expression: &str) -> String {
+    let how = if kind == "v" { "VIRTUAL" } else { "STORED" };
+    format!(" GENERATED ALWAYS AS ({expression}) {how}")
+}
+
 impl PgSession {
+    /// The table or view `obj` names. Without a schema, the relation the server would use
+    /// for the bare name: the first schema of the session's search path (`pg_temp` and
+    /// `pg_catalog` included, as the server does) holding a relation of that name, which
+    /// must then be a table or view (a sequence there hides a table further down).
     async fn relation(&self, obj: &ObjectRef) -> AppResult<PgRel> {
-        let schema = obj.schema.clone().unwrap_or_else(|| "public".into());
         let row = self
             .client()?
             .query_opt(
-                "SELECT c.oid, c.relkind::text, format('%I.%I', n.nspname, c.relname) \
+                "SELECT c.oid, c.relkind::text, format('%I.%I', n.nspname, c.relname), \
+                 n.nspname::text \
                  FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
-                 WHERE n.nspname = $1::text AND c.relname = $2::text \
-                 AND c.relkind IN ('r', 'p', 'v', 'm')",
-                &[&schema, &obj.name],
+                 WHERE c.relname = $2::text AND c.relkind IN ('r', 'p', 'v', 'm') \
+                 AND CASE WHEN $1::text IS NULL THEN pg_table_is_visible(c.oid) \
+                 ELSE n.nspname = $1::text END",
+                &[&obj.schema, &obj.name],
             )
             .await
             .map_err(map_err)?
-            .ok_or_else(|| object_not_found(&schema, &obj.name))?;
+            .ok_or_else(|| match &obj.schema {
+                Some(schema) => object_not_found(schema, &obj.name),
+                None => AppError::new(
+                    ErrorKind::NotFound,
+                    format!("{} not found in the search path", obj.name),
+                ),
+            })?;
         Ok(PgRel {
             oid: row.get(0),
             relkind: row.get(1),
             qualified: row.get(2),
-            schema,
+            schema: row.get(3),
         })
     }
 
@@ -924,7 +948,8 @@ impl PgSession {
             .map(|r| {
                 let expr: Option<String> = r.get(4);
                 let identity: String = r.get(5);
-                let generated = !r.get::<_, String>(6).is_empty();
+                let generated_kind: String = r.get(6);
+                let generated = !generated_kind.is_empty();
                 let default = if generated {
                     None
                 } else {
@@ -947,6 +972,7 @@ impl PgSession {
                     },
                     quoted: r.get(1),
                     identity,
+                    generated_kind,
                     generation: if generated { expr } else { None },
                     comment_literal: r.get(8),
                 }
@@ -967,7 +993,7 @@ impl PgSession {
                    ORDER BY s.k), \
                  EXISTS (SELECT 1 FROM pg_constraint con WHERE con.conindid = ix.indexrelid \
                    AND con.conrelid = ix.indrelid AND con.contype IN ('p', 'u', 'x')), \
-                 ix.indisvalid AND ix.indislive \
+                 ix.indisvalid AND ix.indislive, ix.indexprs IS NOT NULL \
                  FROM pg_index ix JOIN pg_class i ON i.oid = ix.indexrelid \
                  WHERE ix.indrelid = $1",
                 &[&oid],
@@ -987,15 +1013,10 @@ impl PgSession {
                 partial: r.get(4),
                 constraint: r.get(6),
                 valid: r.get(7),
+                expression: r.get(8),
             })
             .collect();
-        // Primary first, then by name (as `meta::sort_indexes`).
-        out.sort_by(|a, b| {
-            b.info
-                .primary
-                .cmp(&a.info.primary)
-                .then_with(|| a.info.name.cmp(&b.info.name))
-        });
+        out.sort_by(|a, b| index_order(&a.info, &b.info));
         Ok(out)
     }
 
@@ -1044,12 +1065,17 @@ impl PgSession {
                 .await
                 .map_err(map_err)?;
             let def: String = row.get(0);
-            let what = if rel.relkind == "m" {
-                "MATERIALIZED VIEW"
-            } else {
-                "VIEW"
-            };
-            return Ok(format!("CREATE {what} {} AS\n{def}", rel.qualified));
+            if rel.relkind == "v" {
+                return Ok(format!("CREATE VIEW {} AS\n{def}", rel.qualified));
+            }
+            // A materialized view keeps indexes of its own, after its query (by name).
+            let mut ddl = format!("CREATE MATERIALIZED VIEW {} AS\n{def}", rel.qualified);
+            for i in self.indexes(oid).await? {
+                if let Some(def) = &i.info.definition {
+                    ddl.push_str(&format!("\n\n{def};"));
+                }
+            }
+            return Ok(ddl);
         }
         let columns = self.columns(oid).await?;
         let mut lines: Vec<String> = columns
@@ -1068,7 +1094,7 @@ impl PgSession {
                     _ => {}
                 }
                 if let Some(g) = &c.generation {
-                    l.push_str(&format!(" GENERATED ALWAYS AS ({g}) STORED"));
+                    l.push_str(&pg_generation_clause(&c.generated_kind, g));
                 }
                 l
             })
@@ -1383,7 +1409,7 @@ impl Session for PgSession {
             &primary_key,
             indexes
                 .iter()
-                .filter(|i| i.valid && !i.partial)
+                .filter(|i| i.valid && !i.partial && !i.expression)
                 .map(|i| &i.info),
             &columns,
         );
@@ -1669,6 +1695,20 @@ mod tests {
     use super::*;
     use crate::driver::DriverKind;
     use crate::driver::tls::SslConfig;
+
+    /// PostgreSQL 18 virtual generated columns (`attgenerated = 'v'`) read VIRTUAL in the
+    /// DDL; the test matrix has no PostgreSQL 18 (`tests/table_info.rs` skips there).
+    #[test]
+    fn generation_clause_follows_attgenerated() {
+        assert_eq!(
+            pg_generation_clause("v", "(a * 2)"),
+            " GENERATED ALWAYS AS ((a * 2)) VIRTUAL"
+        );
+        assert_eq!(
+            pg_generation_clause("s", "(a * 2)"),
+            " GENERATED ALWAYS AS ((a * 2)) STORED"
+        );
+    }
 
     #[tokio::test]
     async fn silent_server_times_out() {
