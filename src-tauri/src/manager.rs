@@ -2695,19 +2695,24 @@ impl SessionManager {
             return Err(cancelled());
         }
         let timed_out = AtomicBool::new(false);
-        let read = processes::list(entry.session.as_ref());
-        // Past the limit, the session's cancel (re-sent until the read returns): the read
-        // ends with an error and the session stays usable.
-        let deadline = async {
-            tokio::time::sleep(limit).await;
-            timed_out.store(true, SeqCst);
-            let _ = request_cancel(&entry).await;
-            std::future::pending::<AppResult<ProcessList>>().await
+        let read = async {
+            let read = processes::list(entry.session.as_ref()).await;
+            ctl.in_statement.store(false, SeqCst);
+            read
         };
+        tokio::pin!(read);
         let result = tokio::select! {
             biased;
-            read = read => read,
-            never = deadline => never,
+            read = &mut read => read,
+            () = tokio::time::sleep(limit) => {
+                timed_out.store(true, SeqCst);
+                // Past the limit, the session's cancel, re-sent until the read returns: the
+                // read ends with an error and the session stays usable. The cancel loop is
+                // awaited to its end (it stops once the read returned, each cancel sent
+                // having completed), so none of it can land on the session's next call.
+                let (read, _) = tokio::join!(&mut read, request_cancel(&entry));
+                read
+            }
         };
         ctl.in_statement.store(false, SeqCst);
         match result {

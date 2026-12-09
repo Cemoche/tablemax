@@ -439,10 +439,16 @@ async fn list_read_has_a_time_limit_and_the_session_survives() {
         (e.kind, e.message.as_str()),
         (ErrorKind::Query, PROCESS_LIST_TIMED_OUT)
     );
-    assert!(session.cancels.load(Ordering::SeqCst) >= 1);
-    // A cancel that came after the read does not hit the next one.
+    let sent = session.cancels.load(Ordering::SeqCst);
+    assert!(sent >= 1);
+    // The cancel loop ended with the call: nothing of it is left to hit the next one.
+    assert_eq!(
+        fx.mgr.sql_entry(&sid).unwrap().resend_loops.load(Ordering::SeqCst),
+        0
+    );
     session.block(None);
     let list = fx.mgr.processes_list(&sid).await.unwrap();
+    assert_eq!(session.cancels.load(Ordering::SeqCst), sent);
     assert_eq!(
         list.processes.iter().map(|p| p.id).collect::<Vec<_>>(),
         vec![10, 11, 12]

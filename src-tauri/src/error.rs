@@ -37,9 +37,8 @@ pub struct AppError {
     /// (`lc_messages`), the number is not. Never serialized.
     #[serde(skip)]
     pub code: Option<u16>,
-    /// The server's SQLSTATE, where it gave one (PostgreSQL `42501`; MySQL / MariaDB send
-    /// one next to their number, often the generic `HY000`). For the backend only, like
-    /// `code`; never a MySQL error number written as text. Never serialized.
+    /// The server's SQLSTATE for this error (PostgreSQL, MySQL, MariaDB), when it sent one.
+    /// Never serialized: the frontend branches on `kind`.
     #[serde(skip)]
     pub sqlstate: Option<String>,
 }
@@ -60,6 +59,7 @@ impl AppError {
         self
     }
 
+    /// The same error carrying the server's SQLSTATE.
     pub fn with_sqlstate(mut self, sqlstate: impl Into<String>) -> Self {
         self.sqlstate = Some(sqlstate.into());
         self
@@ -85,11 +85,8 @@ mod tests {
             r#"{"kind":"auth","message":"password required"}"#
         );
         // A server's error number stays in the backend.
-        let numbered = AppError::new(ErrorKind::Auth, "password required")
-            .with_code(1045)
-            .with_sqlstate("28000");
+        let numbered = AppError::new(ErrorKind::Auth, "password required").with_code(1045);
         assert_eq!(numbered.code, Some(1045));
-        assert_eq!(numbered.sqlstate.as_deref(), Some("28000"));
         assert_eq!(
             serde_json::to_string(&numbered).unwrap(),
             r#"{"kind":"auth","message":"password required"}"#

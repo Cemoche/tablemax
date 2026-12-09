@@ -5695,6 +5695,11 @@ mod tests {
         // Its code is kept for the backend (a kill refused for lack of privilege).
         assert_eq!(map_err(&e, true).code, Some(1095));
         assert_eq!(map_err(&e, true).sqlstate.as_deref(), Some("HY000"));
+        // Both stay in the backend.
+        assert_eq!(
+            serde_json::to_string(&map_err(&e, true)).unwrap(),
+            r#"{"kind":"query","message":"You are not owner of thread 7"}"#
+        );
         let closed = map_err(&MyError::Driver(mysql_async::DriverError::ConnectionClosed), true);
         assert_eq!((closed.code, closed.sqlstate), (None, None));
     }
