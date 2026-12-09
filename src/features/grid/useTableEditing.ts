@@ -8,7 +8,7 @@ import { effectiveShortcut } from "../../lib/keymap";
 import { useSettings } from "../../stores/settings";
 import type { GridEditing, RowsAction } from "./DataGrid";
 import { buildGridModel, type GridModel, type MenuAction, menuActions } from "./editModel";
-import { cellText, type GridCaps, insertValuesOf, parseEditorInput, readOnlyReason } from "./editing";
+import { cellText, engineReason, type GridCaps, gridEditingOn, insertValuesOf, parseEditorInput, readOnlyReason } from "./editing";
 import type { MenuItem } from "./GridContextMenu";
 import { blockAt, type CellBlock } from "./gridSelection";
 import { useTableInfo } from "./useTableInfo";
@@ -169,7 +169,10 @@ export function useTableEditing({ workspaceId, tabId, object, result, reload, ca
     const { model } = latest.current;
     const key = model?.rowKeyAt(row);
     const name = model?.columns[col];
-    if (!key || name === undefined) throw { kind: "invalid", message: strings.grid.nullKey };
+    // Without grid editing a row has no key: say so (full values come with the engine's own reads).
+    if (!key || name === undefined) {
+      throw { kind: "invalid", message: gridEditingOn(caps) ? strings.grid.nullKey : engineReason(caps) };
+    }
     return cellText(await ipc.cellValue(workspaceId, object, key, name));
   };
 

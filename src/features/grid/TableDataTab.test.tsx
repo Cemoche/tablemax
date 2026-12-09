@@ -2811,7 +2811,7 @@ test("sql_capabilities_keep_existing_reasons: on a SQL connection the key and vi
 test("no_add_row_nor_pending_panel_without_grid_editing: no + Row, no panel, no Ctrl+I, the store untouched", async () => {
   clickHouseTab();
   loadRows();
-  // A draft left in the store (from a restored session): its panel and its row stay hidden.
+  // A draft already in the store (a fail-closed check: none can exist for such a table today): its panel and row stay hidden.
   pending().addInsert("t1", obj);
   renderCh();
   await waitFor(() => expect(grid?.editing?.model.cell(0, 3)).toBeDefined());
@@ -2912,7 +2912,7 @@ test("foreign key jumps from a ClickHouse table navigate, they never edit", asyn
   expect(pending().count("t1")).toBe(0);
 });
 
-test("capabilities not loaded yet (a restored workspace), or unknown: the grid is read-only, never by the dialect alone", async () => {
+test("capabilities unknown (a fail-closed default, not a state the app shows): read-only, never by the dialect alone", async () => {
   // A PostgreSQL workspace whose capabilities were never reported: the dialect would say yes.
   useWorkspaces.setState({ workspaces: [workspaceOf({ capabilities: undefined })], activeWorkspaceId: "w1" });
   loadRows(2);
@@ -2937,7 +2937,27 @@ test("MongoDB, Redis and ClickHouse capabilities read as read-only through the s
     });
     loadRows(1);
     const { unmount } = render(<TableDataTab workspaceId="w1" tabId="t1" object={obj} dialect="postgres" />);
-    expect(await screen.findByText(engine)).toBeInTheDocument();
+    expect(await screen.findByText(caps.sqlEditor ? engine : strings.grid.readOnlyEngineNoSql)).toBeInTheDocument();
     unmount();
   }
+});
+
+test("a truncated cell of a ClickHouse table says the engine reason, not a NULL key", async () => {
+  clickHouseTab();
+  loadRows(1);
+  renderCh();
+  await waitFor(() => expect(grid?.editing?.model.cell(0, 3)).toBeDefined());
+  await expect(grid!.editing!.loadFull(0, 3)).rejects.toMatchObject({ message: engine });
+  expect(ipc.cellValue).not.toHaveBeenCalled();
+});
+
+test("a connection without a SQL editor gets the read-only text without the pointer to it", async () => {
+  useWorkspaces.setState({
+    workspaces: [workspaceOf({ capabilities: { ...documentCapabilities } })],
+    activeWorkspaceId: "w1",
+  });
+  loadRows(1);
+  render(<TableDataTab workspaceId="w1" tabId="t1" object={obj} dialect="postgres" />);
+  expect(await screen.findByText(strings.grid.readOnlyEngineNoSql)).toBeInTheDocument();
+  expect(screen.queryByText(engine)).toBeNull();
 });

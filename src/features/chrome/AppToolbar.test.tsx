@@ -193,22 +193,32 @@ test("without grid editing the commit group is off, says why in its tooltip, and
   useFlags.setState({ clickhouse: true });
   onTestFinished(() => useFlags.setState({ clickhouse: false }));
   setup(ws({ dialect: "clickHouse", kind: "clickHouse", capabilities: { ...clickHouseCapabilities } }));
-  // Even a draft left in the store (a restored session) gives the buttons nothing to act on.
+  // Even a draft already in the store (cannot exist for such a table today) must stay droppable.
   act(() => {
     usePendingChanges.getState().addInsert("t1", obj);
   });
-  for (const name of [t.discard, t.preview, t.commit]) {
+  for (const name of [t.preview, t.commit]) {
     const b = screen.getByRole("button", { name });
     expect(b).toHaveAttribute("aria-disabled", "true");
     expect(b).toHaveAttribute("data-tooltip", strings.grid.readOnlyEngine);
     await user.click(b);
   }
+  // Discard is never gated by the engine: whatever is held can be dropped.
+  const discardButton = screen.getByRole("button", { name: t.discard });
+  expect(discardButton).not.toHaveAttribute("aria-disabled");
+  await user.click(discardButton);
+  expect(discard).toHaveBeenCalledWith("t1");
   // The reason is also read by assistive tech with the Commit button.
   const commitButton = screen.getByRole("button", { name: t.commit });
   expect(commitButton).toHaveAccessibleDescription(expect.stringContaining(strings.grid.readOnlyEngine));
   expect(commit).not.toHaveBeenCalled();
-  expect(discard).not.toHaveBeenCalled();
   expect(useChrome.getState().previews.t1).toBeUndefined();
+});
+
+test("without a SQL editor (documents, keys) the Commit tooltip does not point to one", () => {
+  setup(ws({ dialect: null, kind: "redis", capabilities: { ...keyValueCapabilities } }));
+  expect(screen.getByRole("button", { name: t.commit })).toHaveAttribute("data-tooltip", strings.grid.readOnlyEngineNoSql);
+  expect(strings.grid.readOnlyEngineNoSql).not.toContain("SQL editor");
 });
 
 test("a workspace whose capabilities are not known yet has the commit group off (fail closed)", () => {

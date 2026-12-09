@@ -21,10 +21,14 @@ export function cellText(v: CellValue): string {
  * What the grid asks of the workspace's capabilities: `gridEditing` only. Null / undefined
  * (the capabilities are not known yet) is "off": editing fails closed.
  */
-export type GridCaps = Pick<Capabilities, "gridEditing"> | null | undefined;
+export type GridCaps = (Pick<Capabilities, "gridEditing"> & Partial<Pick<Capabilities, "sqlEditor">>) | null | undefined;
 
 /** The workspace's rows can be edited from the grid; anything else than a clear yes is no. */
 export const gridEditingOn = (caps: GridCaps): boolean => caps?.gridEditing === true;
+
+/** The engine reason; it points to the SQL editor only where the connection has one. */
+export const engineReason = (caps: GridCaps): string =>
+  caps?.sqlEditor === false ? strings.grid.readOnlyEngineNoSql : strings.grid.readOnlyEngine;
 
 /**
  * Why the whole table is read-only, or null when it can be edited. The reasons in order,
@@ -33,7 +37,7 @@ export const gridEditingOn = (caps: GridCaps): boolean => caps?.gridEditing === 
  * the engine reason when it applies, else nothing known.
  */
 export function readOnlyReason(info: TableInfo | null, caps: GridCaps): string | null {
-  if (!gridEditingOn(caps)) return strings.grid.readOnlyEngine;
+  if (!gridEditingOn(caps)) return engineReason(caps);
   if (!info) return null;
   if (info.kind === "view") return strings.grid.readOnlyView;
   if (!info.rowKey) return strings.grid.readOnlyNoKey;
@@ -50,7 +54,7 @@ export function rowKeyIssue(
   row: CellValue[],
   caps: GridCaps,
 ): string | null {
-  if (!gridEditingOn(caps)) return strings.grid.readOnlyEngine;
+  if (!gridEditingOn(caps)) return engineReason(caps);
   if (!info.rowKey) return readOnlyReason(info, caps);
   for (const name of info.rowKey) {
     const v = row[columns.indexOf(name)];

@@ -217,7 +217,8 @@ function TableDataView({
   // Rows are editable only when the workspace's connection reported `gridEditing` (never the
   // dialect alone; unknown: off). A boolean selector, so the object below is stable.
   const gridEditing = useWorkspaces((st) => gridEditingOf(st.workspaces.find((w) => w.id === workspaceId)));
-  const caps = useMemo(() => ({ gridEditing }), [gridEditing]);
+  const sqlEditor = useWorkspaces((st) => st.workspaces.find((w) => w.id === workspaceId)?.capabilities?.sqlEditor);
+  const caps = useMemo(() => ({ gridEditing, sqlEditor }), [gridEditing, sqlEditor]);
   const e = useTableEditing({ workspaceId, tabId, object, result: t.result, reload: t.reload, caps });
   // The table's structure changed (a structure commit in this tab, or in another tab or pane
   // showing the table): the page shown has the old columns, so it is loaded again. Not over

@@ -14,6 +14,7 @@ import { useChrome, useOnRequest } from "../../stores/chrome";
 import { useConnections } from "../../stores/connections";
 import { usePendingChanges } from "../../stores/pendingChanges";
 import { runHasResults, useQueryRuns } from "../../stores/queryRuns";
+import { engineReason } from "../grid/editing";
 import { type Workspace, canCommitChanges, capabilitiesOf, useQueryTabKind, useWorkspaces } from "../../stores/workspaces";
 import { focusActiveTab } from "../workspace/focusActiveTab";
 import { ConfirmDialog } from "../workspace/ConfirmDialog";
@@ -258,9 +259,10 @@ function WorkspaceTools({
   const awaitingSql = usePendingChanges(
     (s) => table !== null && s.tabs[table.id]?.structure !== undefined && s.structureReview(table.id, workspace.id) === null,
   );
-  // The connection edits neither rows nor tables (ClickHouse): the three buttons stay off and
-  // their tooltip says why (strings.grid.readOnlyEngine, as the grid's banner does).
+  // The connection edits neither rows nor tables (ClickHouse): Commit and Preview stay off and
+  // their tooltip says why; Discard is never gated (changes held must always be droppable) (strings.grid.readOnlyEngine, as the grid's banner does).
   const editsOff = table !== null && !canCommitChanges(workspace);
+  const reason = engineReason(caps);
   const commitOff = editsOff || otherCommitting || count === 0 || busy || outcomeUnknown || editorOpen || awaitingSql;
 
   return (
@@ -319,8 +321,8 @@ function WorkspaceTools({
           <button
             type="button"
             aria-label={t.discard}
-            {...(editsOff ? tip(strings.grid.readOnlyEngine) : discardHint)}
-            {...softDisabled(editsOff || count === 0 || busy, () => table && usePendingChanges.getState().discard(table.id))}
+            {...discardHint}
+            {...softDisabled(count === 0 || busy, () => table && usePendingChanges.getState().discard(table.id))}
             className={iconButton}
           >
             <CircleX aria-hidden {...ICON} />
@@ -329,7 +331,7 @@ function WorkspaceTools({
         <button
           type="button"
           aria-label={t.preview}
-          {...(editsOff ? tip(strings.grid.readOnlyEngine) : previewHint)}
+          {...(editsOff ? tip(reason) : previewHint)}
           {...softDisabled(editsOff || count === 0, () => table && useChrome.getState().requestPreview(table.id))}
           className={iconButton}
         >
@@ -342,7 +344,7 @@ function WorkspaceTools({
             [count > 0 ? countId : "", editsOff || otherCommitting ? reasonId : ""].filter(Boolean).join(" ") || undefined
           }
           {...(editsOff
-            ? tip(strings.grid.readOnlyEngine)
+            ? tip(reason)
             : otherCommitting
             ? tip(strings.grid.otherTabCommitting)
             : awaitingSql
@@ -374,7 +376,7 @@ function WorkspaceTools({
         )}
         {(editsOff || otherCommitting) && (
           <span id={reasonId} hidden>
-            {editsOff ? strings.grid.readOnlyEngine : strings.grid.otherTabCommitting}
+            {editsOff ? reason : strings.grid.otherTabCommitting}
           </span>
         )}
       </Group>
