@@ -60,9 +60,13 @@
 //!   statement word if it were cut there (`exec@sql`, `into#t`, `@v$into`): documented
 //!   as one name (2022: yes, and the probe asserts it for `$` in a variable name);
 //! - a lock hint or the words of `NEXT VALUE FOR` written as delimited names
-//!   (`with ([updlock])`, `select [next] value for seq`): these words are not reserved
-//!   and the server looks hints up by name; whether a delimited one counts is not
-//!   documented. A column named `[rowlock]` therefore asks for a confirmation;
+//!   (`from t ([tablockx])`, `select [next] value for seq`): these words are not
+//!   reserved. 2022: `with ([xlock])` is a syntax error, but the hint list without
+//!   `WITH` takes a delimited name (`from t ([tablockx])`, and `from t ("tablockx")`
+//!   with `QUOTED_IDENTIFIER ON`, lock the table), compared in ASCII without case,
+//!   spaces after it ignored; a full-width, accented or U+212A spelling is not a hint
+//!   (asserted by the probe, as is `[throw]` not being `THROW`). A column named
+//!   `[rowlock]` therefore asks for a confirmation;
 //! - a NUL character anywhere.
 //!
 //! `"…"` is a name with `QUOTED_IDENTIFIER ON` and a string with it `OFF`; both end at the
@@ -800,6 +804,11 @@ mod tests {
                 "select @set, @into, a from #load join ##drop on 1 = 1",
                 "select @v$x, #t$1, #a#b from #t$1",
                 "select [next], [value] from t",
+                // Not hints for SQL Server 2022 (the probe asserts it): compared in ASCII.
+                "select * from t ([\u{ff34}\u{ff21}\u{ff22}\u{ff2c}\u{ff2f}\u{ff23}\u{ff2b}\u{ff38}])",
+                "select * from t ([tabloc\u{212a}x]), u ([t\u{e0}blockx])",
+                "select * from t ([nolock])",
+                "select [throw], [go], [enable] from [set]",
                 "select next, value from t",
                 "select a$b, a#b, a@b, _x from t",
                 "select [a]]b], [select 1; drop table t], [it's] from t",
@@ -940,6 +949,9 @@ mod tests {
                 "select * from t with ([serializable])",
                 "select * from t with (\"xlock\")",
                 "select * from t with ([ RowLock ])",
+                "select * from t ([tablockx ])",
+                "select * from t (\"tablockx\")",
+                "select * from t as a ([holdlock]) join u ([XLOCK]) on 1 = 1",
                 "select [rowlock] from t",
                 // Writes inside a query.
                 "select 1 into t",

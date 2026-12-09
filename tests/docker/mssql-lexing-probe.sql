@@ -168,8 +168,11 @@ EXEC #probe 'full-width letters spell a keyword', NULL, @s;
 SET @s = N'declare @pr' + NCHAR(233) + N'nom int select @pr' + NCHAR(233) + N'nom = 1 ' + @m;
 EXEC #probe 'a letter that is not ASCII is part of a name', NULL, @s;
 
--- Words that are not reserved, written as delimited names (the classifier calls a
--- delimited lock hint a write; `ran` means the server took the name for the hint).
+-- Words that are not reserved, written as delimited names: `ran` means the server took
+-- the name for the hint. The classifier calls a delimited name that is a lock hint a
+-- write (compared in ASCII without case, spaces around it dropped), so the expected
+-- outcomes below are the names it does NOT take for a hint, and `[throw]`, which it
+-- takes for a name.
 SET @s = N'declare @v int select @v = count(*) from #marks with ([xlock]) ' + @m;
 EXEC #probe 'a bracketed table hint is a hint', NULL, @s;
 SET @s = N'declare @v int select @v = count(*) from #marks ([tablockx]) ' + @m;
@@ -182,11 +185,11 @@ SET @s = N'declare @v int select @v = count(*) from #marks ([ tablockx]) ' + @m;
 EXEC #probe 'a bracketed hint with a space before it is a hint', NULL, @s;
 SET @s = N'declare @v int select @v = count(*) from #marks ([' + NCHAR(65332) + NCHAR(65313)
   + NCHAR(65314) + NCHAR(65324) + NCHAR(65327) + NCHAR(65315) + NCHAR(65323) + NCHAR(65336) + N']) ' + @m;
-EXEC #probe 'a bracketed full-width hint is a hint', NULL, @s;
+EXEC #probe 'a bracketed full-width hint is a hint', 'error', @s;
 SET @s = N'declare @v int select @v = count(*) from #marks ([tabloc' + NCHAR(8490) + N'x]) ' + @m;
-EXEC #probe 'a bracketed hint with U+212A for k is a hint', NULL, @s;
+EXEC #probe 'a bracketed hint with U+212A for k is a hint', 'error', @s;
 SET @s = N'declare @v int select @v = count(*) from #marks ([t' + NCHAR(224) + N'blockx]) ' + @m;
-EXEC #probe 'a bracketed hint with an accent is a hint', NULL, @s;
+EXEC #probe 'a bracketed hint with an accent is a hint', 'error', @s;
 SET @s = N'declare @v int select @v = count(*) from #marks ("tablockx") ' + @m;
 EXEC #probe 'a double-quoted hint without WITH is a hint', NULL, @s;
 SET @s = N'declare @v int select @v = count(*) from #marks with ("xlock") ' + @m;
@@ -194,7 +197,7 @@ EXEC #probe 'a double-quoted table hint is a hint', NULL, @s;
 SET @s = N'declare @v int select @v = count(*) from #marks with (xlock) ' + @m;
 EXEC #probe 'a bare table hint is a hint (compare the three above)', 'ran', @s;
 SET @s = N'declare @v int; ' + @m + N'; [throw] 50000, ''probe'', 1';
-EXEC #probe 'a bracketed THROW is THROW (ran, error 50000, if so)', NULL, @s;
+EXEC #probe 'a bracketed THROW is THROW (ran, error 50000, if so)', 'error', @s;
 SET @s = N'declare @v int; ' + @m + N'; throw 50000, ''probe'', 1';
 EXEC #probe 'a bare THROW is THROW (the one above compares to this)', 'ran', @s;
 
