@@ -1,0 +1,1426 @@
+//! `Session::schema_graph` on PostgreSQL (ER diagrams, plan étape 1, Task 2).
+//! Requires the test databases: `eval "$(bash scripts/test-dbs.sh env)"`.
+//! Every test creates its own schema (and role) under a unique name: the server is shared.
+
+mod common;
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use common::{params_from_url, pg_urls, unique_schema};
+use tablemax_lib::driver::graph::{
+    GraphColumn, GraphLink, GraphTable, SchemaGraph, set_max_graph_tables_for_this_thread,
+};
+use tablemax_lib::driver::postgres::{
+    GraphLimits, connect_postgres, set_graph_limits_for_this_thread,
+};
+use tablemax_lib::driver::{ConnectParams, DriverKind, Session};
+use tablemax_lib::error::ErrorKind;
+use tablemax_lib::value::CellValue;
+
+/// Runs `sql` on a throwaway connection when dropped (cleanup even if an assertion fails).
+struct Cleanup {
+    params: ConnectParams,
+    sql: Vec<String>,
+}
+
+impl Drop for Cleanup {
+    fn drop(&mut self) {
+        let params = self.params.clone();
+        let sql = self.sql.clone();
+        let _ = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                if let Ok(s) = connect_postgres(&params).await {
+                    for q in &sql {
+                        let _ = s.execute(q).await;
+                    }
+                    let _ = s.close().await;
+                }
+            });
+        })
+        .join();
+    }
+}
+
+/// One server with a fresh schema, first in the session's `search_path`.
+struct Db {
+    s: Arc<dyn Session>,
+    /// Another connection, to look at `s` from outside.
+    watch: Arc<dyn Session>,
+    /// Backend pid of `s`.
+    pid: String,
+    schema: String,
+    params: ConnectParams,
+    cleanup: Cleanup,
+}
+
+/// `ident` as a quoted identifier.
+fn q(ident: &str) -> String {
+    format!("\"{}\"", ident.replace('"', "\"\""))
+}
+
+async fn run(s: &Arc<dyn Session>, sql: &str) {
+    s.execute(sql)
+        .await
+        .unwrap_or_else(|e| panic!("{sql}: {}", e.message));
+}
+
+async fn run_all(s: &Arc<dyn Session>, sql: &[&str]) {
+    for one in sql {
+        run(s, one).await;
+    }
+}
+
+/// The first cell of the first row, as text.
+async fn scalar(s: &Arc<dyn Session>, sql: &str) -> String {
+    let out = s
+        .execute(sql)
+        .await
+        .unwrap_or_else(|e| panic!("{sql}: {}", e.message));
+    let rows = out.result.expect("a result set").rows;
+    match rows.first().and_then(|r| r.first()) {
+        Some(CellValue::Text(t)) => t.clone(),
+        Some(CellValue::Int(i)) => i.to_string(),
+        Some(CellValue::BigInt(i)) => i.clone(),
+        Some(CellValue::Bool(b)) => b.to_string(),
+        other => panic!("{sql}: unexpected cell {other:?}"),
+    }
+}
+
+async fn open_named(url: &str, schema: String) -> Db {
+    let params = params_from_url(url, DriverKind::Postgres);
+    let s = connect_postgres(&params).await.unwrap();
+    let watch = connect_postgres(&params).await.unwrap();
+    let cleanup = Cleanup {
+        params: params.clone(),
+        sql: vec![format!("DROP SCHEMA IF EXISTS {} CASCADE", q(&schema))],
+    };
+    run(&s, &format!("CREATE SCHEMA {}", q(&schema))).await;
+    run(&s, &format!("SET search_path TO {}", q(&schema))).await;
+    let pid = scalar(&s, "SELECT pg_backend_pid()").await;
+    Db {
+        s,
+        watch,
+        pid,
+        schema,
+        params,
+        cleanup,
+    }
+}
+
+async fn open(url: &str) -> Db {
+    open_named(url, unique_schema()).await
+}
+
+impl Db {
+    async fn graph(&self) -> SchemaGraph {
+        self.s
+            .schema_graph(Some(&self.schema))
+            .await
+            .unwrap_or_else(|e| panic!("schema_graph: {:?} {}", e.kind, e.message))
+    }
+
+    /// `pg_stat_activity.state` of the session: `idle` when no transaction is open.
+    async fn state(&self) -> String {
+        scalar(
+            &self.watch,
+            &format!(
+                "SELECT state FROM pg_stat_activity WHERE pid = {}",
+                self.pid
+            ),
+        )
+        .await
+    }
+
+    /// The session's `search_path` and `statement_timeout`.
+    async fn settings(&self) -> (String, String) {
+        (
+            scalar(&self.s, "SHOW search_path").await,
+            scalar(&self.s, "SHOW statement_timeout").await,
+        )
+    }
+
+    /// A second schema, dropped with the first.
+    async fn other_schema(&mut self) -> String {
+        let other = unique_schema();
+        self.cleanup
+            .sql
+            .push(format!("DROP SCHEMA IF EXISTS {} CASCADE", q(&other)));
+        run(&self.s, &format!("CREATE SCHEMA {}", q(&other))).await;
+        other
+    }
+
+    async fn close(self) {
+        let _ = self.s.close().await;
+        let _ = self.watch.close().await;
+    }
+}
+
+fn table<'a>(g: &'a SchemaGraph, name: &str) -> &'a GraphTable {
+    g.tables
+        .iter()
+        .find(|t| t.name == name)
+        .unwrap_or_else(|| panic!("table {name:?} missing in {:?}", table_names(g)))
+}
+
+fn table_names(g: &SchemaGraph) -> Vec<&str> {
+    g.tables.iter().map(|t| t.name.as_str()).collect()
+}
+
+fn col(name: &str, type_name: &str, nullable: bool) -> GraphColumn {
+    GraphColumn {
+        name: name.into(),
+        type_name: type_name.into(),
+        nullable,
+    }
+}
+
+fn v(names: &[&str]) -> Vec<String> {
+    names.iter().map(|s| s.to_string()).collect()
+}
+
+/// A link inside the schema read, with the default actions.
+fn link(
+    name: &str,
+    table: &str,
+    columns: &[&str],
+    ref_table: &str,
+    ref_columns: &[&str],
+) -> GraphLink {
+    GraphLink {
+        name: name.into(),
+        table: table.into(),
+        columns: v(columns),
+        ref_schema: None,
+        ref_table: ref_table.into(),
+        ref_columns: v(ref_columns),
+        on_update: "NO ACTION".into(),
+        on_delete: "NO ACTION".into(),
+    }
+}
+
+fn types(t: &GraphTable) -> Vec<(&str, &str)> {
+    t.columns
+        .iter()
+        .map(|c| (c.name.as_str(), c.type_name.as_str()))
+        .collect()
+}
+
+/// Tables wide enough for the column read to take far longer than a millisecond.
+async fn create_wide_tables(s: &Arc<dyn Session>) {
+    run(
+        s,
+        "DO $$ DECLARE cols text; BEGIN \
+           SELECT string_agg(format('c%s integer', g), ', ') INTO cols \
+             FROM generate_series(1, 400) g; \
+           FOR i IN 1..40 LOOP \
+             EXECUTE format('CREATE TABLE wide_%s (%s)', i, cols); \
+           END LOOP; \
+         END $$",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn reads_tables_columns_keys_and_links() {
+    for url in pg_urls() {
+        let db = open(&url).await;
+        run_all(
+            &db.s,
+            &[
+                "CREATE TABLE customers (id integer PRIMARY KEY, \
+                 email varchar(120) NOT NULL UNIQUE, name text)",
+                "CREATE TABLE products (id bigint PRIMARY KEY, sku text NOT NULL, \
+                 price numeric(10,2))",
+                "CREATE TABLE orders (id integer PRIMARY KEY, \
+                 customer_id integer NOT NULL REFERENCES customers (id) ON DELETE CASCADE, \
+                 placed_at timestamptz NOT NULL DEFAULT now(), \
+                 paid boolean NOT NULL DEFAULT false)",
+                "CREATE TABLE order_items (\
+                 order_id integer NOT NULL REFERENCES orders (id) ON DELETE CASCADE, \
+                 product_id bigint NOT NULL REFERENCES products (id) \
+                   ON UPDATE CASCADE ON DELETE RESTRICT, \
+                 qty integer NOT NULL, PRIMARY KEY (order_id, product_id))",
+                "CREATE TABLE addresses (id integer PRIMARY KEY, \
+                 customer_id integer UNIQUE REFERENCES customers (id) ON DELETE SET NULL, \
+                 city text)",
+                "CREATE TABLE employees (id integer PRIMARY KEY, \
+                 manager_id integer REFERENCES employees (id) ON DELETE SET DEFAULT, \
+                 name text NOT NULL)",
+                "CREATE VIEW paid_orders AS SELECT id FROM orders WHERE paid",
+                "CREATE MATERIALIZED VIEW order_counts AS \
+                 SELECT customer_id, count(*) AS n FROM orders GROUP BY customer_id",
+                "CREATE SEQUENCE ticket_numbers",
+            ],
+        )
+        .await;
+        let g = db.graph().await;
+        assert_eq!(g.schema, db.schema);
+        assert!(g.notes.is_empty());
+        // Tables only, sorted by name: no view, materialized view, sequence or index.
+        assert_eq!(
+            table_names(&g),
+            [
+                "addresses",
+                "customers",
+                "employees",
+                "order_items",
+                "orders",
+                "products"
+            ]
+        );
+
+        let customers = table(&g, "customers");
+        assert_eq!(
+            customers.columns,
+            [
+                col("id", "integer", false),
+                col("email", "character varying(120)", false),
+                col("name", "text", true),
+            ]
+        );
+        assert_eq!(customers.primary_key, v(&["id"]));
+        assert_eq!(customers.unique_keys, [v(&["email"])]);
+
+        assert_eq!(
+            table(&g, "orders").columns,
+            [
+                col("id", "integer", false),
+                col("customer_id", "integer", false),
+                col("placed_at", "timestamp with time zone", false),
+                col("paid", "boolean", false),
+            ]
+        );
+        assert_eq!(
+            table(&g, "products").columns,
+            [
+                col("id", "bigint", false),
+                col("sku", "text", false),
+                col("price", "numeric(10,2)", true),
+            ]
+        );
+        let items = table(&g, "order_items");
+        assert_eq!(items.primary_key, v(&["order_id", "product_id"]));
+        assert!(items.unique_keys.is_empty());
+        let addresses = table(&g, "addresses");
+        assert_eq!(addresses.columns[1], col("customer_id", "integer", true));
+        assert_eq!(addresses.unique_keys, [v(&["customer_id"])]);
+
+        // Sorted by table, then name; the schema read is never named.
+        assert_eq!(
+            g.links,
+            [
+                GraphLink {
+                    on_delete: "SET NULL".into(),
+                    ..link(
+                        "addresses_customer_id_fkey",
+                        "addresses",
+                        &["customer_id"],
+                        "customers",
+                        &["id"]
+                    )
+                },
+                GraphLink {
+                    on_delete: "SET DEFAULT".into(),
+                    ..link(
+                        "employees_manager_id_fkey",
+                        "employees",
+                        &["manager_id"],
+                        "employees",
+                        &["id"]
+                    )
+                },
+                GraphLink {
+                    on_delete: "CASCADE".into(),
+                    ..link(
+                        "order_items_order_id_fkey",
+                        "order_items",
+                        &["order_id"],
+                        "orders",
+                        &["id"]
+                    )
+                },
+                GraphLink {
+                    on_update: "CASCADE".into(),
+                    on_delete: "RESTRICT".into(),
+                    ..link(
+                        "order_items_product_id_fkey",
+                        "order_items",
+                        &["product_id"],
+                        "products",
+                        &["id"]
+                    )
+                },
+                GraphLink {
+                    on_delete: "CASCADE".into(),
+                    ..link(
+                        "orders_customer_id_fkey",
+                        "orders",
+                        &["customer_id"],
+                        "customers",
+                        &["id"]
+                    )
+                },
+            ]
+        );
+        db.close().await;
+    }
+}
+
+#[tokio::test]
+async fn composite_fk_keeps_column_order() {
+    for url in pg_urls() {
+        let db = open(&url).await;
+        run_all(
+            &db.s,
+            &[
+                // Key orders that differ from the definition order, on both sides.
+                "CREATE TABLE p (x integer, y integer, z integer, PRIMARY KEY (y, x))",
+                "CREATE TABLE c (a integer, b integer, FOREIGN KEY (b, a) REFERENCES p (y, x))",
+                "CREATE TABLE q3 (k1 integer, k2 integer, k3 integer, UNIQUE (k2, k3, k1))",
+                "CREATE TABLE c3 (c1 integer, c2 integer, c3 integer, \
+                 CONSTRAINT scrambled FOREIGN KEY (c3, c1, c2) REFERENCES q3 (k2, k3, k1))",
+            ],
+        )
+        .await;
+        let g = db.graph().await;
+        assert_eq!(table(&g, "p").primary_key, v(&["y", "x"]));
+        assert_eq!(table(&g, "q3").unique_keys, [v(&["k2", "k3", "k1"])]);
+        assert_eq!(
+            g.links,
+            [
+                link("c_b_a_fkey", "c", &["b", "a"], "p", &["y", "x"]),
+                link(
+                    "scrambled",
+                    "c3",
+                    &["c3", "c1", "c2"],
+                    "q3",
+                    &["k2", "k3", "k1"]
+                ),
+            ]
+        );
+        db.close().await;
+    }
+}
+
+#[tokio::test]
+async fn cross_schema_link_names_the_other_schema() {
+    for url in pg_urls() {
+        let mut db = open(&url).await;
+        let other = db.other_schema().await;
+        let (here, there) = (q(&db.schema), q(&other));
+        run_all(
+            &db.s,
+            &[
+                &format!("CREATE TABLE {there}.accounts (id integer PRIMARY KEY, label text)"),
+                &format!(
+                    "CREATE TABLE {here}.local (id integer PRIMARY KEY, \
+                     account_id integer REFERENCES {there}.accounts (id) ON DELETE CASCADE)"
+                ),
+                // The same table name in both schemas: the reference stays the other one.
+                &format!("CREATE TABLE {here}.accounts (id integer PRIMARY KEY)"),
+                &format!(
+                    "CREATE TABLE {there}.inbound (id integer PRIMARY KEY, \
+                     local_id integer REFERENCES {here}.local (id))"
+                ),
+            ],
+        )
+        .await;
+        let g = db.graph().await;
+        // The other schema's table is not read: named by the link only.
+        assert_eq!(table_names(&g), ["accounts", "local"]);
+        assert_eq!(table(&g, "accounts").columns, [col("id", "integer", false)]);
+        assert_eq!(
+            g.links,
+            [GraphLink {
+                ref_schema: Some(other.clone()),
+                on_delete: "CASCADE".into(),
+                ..link(
+                    "local_account_id_fkey",
+                    "local",
+                    &["account_id"],
+                    "accounts",
+                    &["id"]
+                )
+            }]
+        );
+        // Seen from the other side: its own link out, nothing of the links coming in.
+        let g = db.s.schema_graph(Some(&other)).await.unwrap();
+        assert_eq!(g.schema, other);
+        assert_eq!(table_names(&g), ["accounts", "inbound"]);
+        assert_eq!(
+            g.links,
+            [GraphLink {
+                ref_schema: Some(db.schema.clone()),
+                ..link(
+                    "inbound_local_id_fkey",
+                    "inbound",
+                    &["local_id"],
+                    "local",
+                    &["id"]
+                )
+            }]
+        );
+        db.close().await;
+    }
+}
+
+#[tokio::test]
+async fn partitions_are_folded_into_their_parent() {
+    for url in pg_urls() {
+        let db = open(&url).await;
+        run_all(
+            &db.s,
+            &[
+                "CREATE TABLE customers (id integer PRIMARY KEY)",
+                "CREATE TABLE events (id integer NOT NULL, \
+                 customer_id integer REFERENCES customers (id), day date NOT NULL, \
+                 PRIMARY KEY (id, day)) PARTITION BY RANGE (day)",
+                "CREATE TABLE events_2025 PARTITION OF events \
+                 FOR VALUES FROM ('2025-01-01') TO ('2026-01-01')",
+                "CREATE TABLE events_2026 PARTITION OF events \
+                 FOR VALUES FROM ('2026-01-01') TO ('2027-01-01')",
+                "CREATE TABLE event_notes (id integer PRIMARY KEY, event_id integer, \
+                 event_day date, FOREIGN KEY (event_id, event_day) REFERENCES events (id, day))",
+            ],
+        )
+        .await;
+        let g = db.graph().await;
+        assert_eq!(table_names(&g), ["customers", "event_notes", "events"]);
+        let events = table(&g, "events");
+        assert_eq!(
+            events.columns,
+            [
+                col("id", "integer", false),
+                col("customer_id", "integer", true),
+                col("day", "date", false),
+            ]
+        );
+        assert_eq!(events.primary_key, v(&["id", "day"]));
+        // Neither the partitions' copies of the key out of `events` nor the per-partition
+        // rows of the key into it.
+        assert_eq!(
+            g.links,
+            [
+                link(
+                    "event_notes_event_id_event_day_fkey",
+                    "event_notes",
+                    &["event_id", "event_day"],
+                    "events",
+                    &["id", "day"]
+                ),
+                link(
+                    "events_customer_id_fkey",
+                    "events",
+                    &["customer_id"],
+                    "customers",
+                    &["id"]
+                ),
+            ]
+        );
+        db.close().await;
+    }
+}
+
+/// A key that names a partition as its target (two levels down here) is drawn to the
+/// partitioned table, the only one of them in the graph.
+#[tokio::test]
+async fn link_to_a_partition_points_at_the_partitioned_table() {
+    for url in pg_urls() {
+        let db = open(&url).await;
+        run_all(
+            &db.s,
+            &[
+                "CREATE TABLE m (id integer NOT NULL, day date NOT NULL, PRIMARY KEY (id, day)) \
+                 PARTITION BY RANGE (day)",
+                "CREATE TABLE m_2026 PARTITION OF m \
+                 FOR VALUES FROM ('2026-01-01') TO ('2027-01-01') PARTITION BY RANGE (id)",
+                "CREATE TABLE m_2026_low PARTITION OF m_2026 FOR VALUES FROM (0) TO (1000)",
+                "CREATE TABLE notes (id integer PRIMARY KEY, m_id integer, m_day date, \
+                 CONSTRAINT to_leaf FOREIGN KEY (m_id, m_day) REFERENCES m_2026_low (id, day), \
+                 CONSTRAINT to_middle FOREIGN KEY (m_id, m_day) REFERENCES m_2026 (id, day), \
+                 CONSTRAINT to_root FOREIGN KEY (m_id, m_day) REFERENCES m (id, day))",
+            ],
+        )
+        .await;
+        let g = db.graph().await;
+        assert_eq!(table_names(&g), ["m", "notes"]);
+        let to_m = |name: &str| link(name, "notes", &["m_id", "m_day"], "m", &["id", "day"]);
+        assert_eq!(
+            g.links,
+            [to_m("to_leaf"), to_m("to_middle"), to_m("to_root")]
+        );
+        db.close().await;
+    }
+}
+
+/// Old-style inheritance is not partitioning: the child is a table of its own, with the
+/// columns it inherits and none of the parent's keys.
+#[tokio::test]
+async fn inheritance_children_are_ordinary_tables() {
+    for url in pg_urls() {
+        let db = open(&url).await;
+        run_all(
+            &db.s,
+            &[
+                "CREATE TABLE owners (id integer PRIMARY KEY)",
+                "CREATE TABLE base (id integer NOT NULL PRIMARY KEY, \
+                 owner_id integer REFERENCES owners (id), label text)",
+                "CREATE TABLE child (extra integer) INHERITS (base)",
+            ],
+        )
+        .await;
+        let g = db.graph().await;
+        assert_eq!(table_names(&g), ["base", "child", "owners"]);
+        let child = table(&g, "child");
+        assert_eq!(
+            child.columns,
+            [
+                col("id", "integer", false),
+                col("owner_id", "integer", true),
+                col("label", "text", true),
+                col("extra", "integer", true),
+            ]
+        );
+        assert!(child.primary_key.is_empty());
+        assert_eq!(
+            g.links,
+            [link(
+                "base_owner_id_fkey",
+                "base",
+                &["owner_id"],
+                "owners",
+                &["id"]
+            )]
+        );
+        db.close().await;
+    }
+}
+
+#[tokio::test]
+async fn unique_index_counts_but_partial_and_expression_do_not() {
+    for url in pg_urls() {
+        let db = open(&url).await;
+        run_all(
+            &db.s,
+            &[
+                "CREATE TABLE u (id integer PRIMARY KEY, a integer, b integer, c text, \
+                 d integer, e integer)",
+                "CREATE UNIQUE INDEX u_b_a ON u (b, a)",
+                "CREATE UNIQUE INDEX u_partial ON u (c) WHERE c IS NOT NULL",
+                "CREATE UNIQUE INDEX u_expression ON u (lower(c))",
+                "CREATE UNIQUE INDEX u_mixed ON u (a, (e + 1))",
+                // Unique on `d` alone: the INCLUDE column is not part of the key.
+                "CREATE UNIQUE INDEX u_include ON u (d) INCLUDE (e)",
+                "CREATE INDEX u_plain ON u (e)",
+                "ALTER TABLE u ADD CONSTRAINT u_e_d UNIQUE (e, d)",
+                // The primary key again, and a key already known in another order.
+                "CREATE UNIQUE INDEX u_id_again ON u (id)",
+                "CREATE UNIQUE INDEX u_a_b ON u (a, b)",
+                "CREATE TABLE no_key (x integer, y integer)",
+            ],
+        )
+        .await;
+        let g = db.graph().await;
+        let u = table(&g, "u");
+        assert_eq!(u.primary_key, v(&["id"]));
+        let mut keys = u.unique_keys.clone();
+        keys.sort();
+        assert_eq!(keys, [v(&["b", "a"]), v(&["d"]), v(&["e", "d"])]);
+        let none = table(&g, "no_key");
+        assert!(none.primary_key.is_empty() && none.unique_keys.is_empty());
+        db.close().await;
+    }
+}
+
+#[tokio::test]
+async fn odd_names() {
+    for url in pg_urls() {
+        let db = open(&url).await;
+        // 63 bytes, the longest name the server keeps.
+        let long = format!("{}x", "é".repeat(31));
+        assert_eq!(long.len(), 63);
+        run_all(
+            &db.s,
+            &[
+                "CREATE TABLE \"we\"\"ird\" (\"co\"\"l\" integer PRIMARY KEY, \
+                 \"line\nbreak\" text, \"semi;colon--\" text, \"$1\" text, \"per%cent\" text, \
+                 \"back\\slash\" text, \"'single'\" text)",
+                "CREATE TABLE \"Ünï code <&>\" (\"clé\" integer PRIMARY KEY, \
+                 \"we\"\"ird id\" integer, \
+                 CONSTRAINT \"fk \"\"q\"\" 'x'\n<b>\" FOREIGN KEY (\"we\"\"ird id\") \
+                 REFERENCES \"we\"\"ird\" (\"co\"\"l\"))",
+                "CREATE TABLE \"__proto__\" (\"constructor\" integer PRIMARY KEY, \
+                 \"toString\" text, \"hasOwnProperty\" text)",
+                // Names that differ only by case are different tables and columns.
+                "CREATE TABLE orders (id integer PRIMARY KEY, \"ID\" integer)",
+                "CREATE TABLE \"Orders\" (id integer PRIMARY KEY, \
+                 lower_id integer REFERENCES orders (id))",
+                "CREATE TABLE \"ORDERS\" (id integer PRIMARY KEY, \
+                 mixed_id integer REFERENCES \"Orders\" (id))",
+                &format!(
+                    "CREATE TABLE {l} ({l} integer PRIMARY KEY, \
+                     CONSTRAINT {l} FOREIGN KEY ({l}) REFERENCES \"__proto__\" (\"constructor\"))",
+                    l = q(&long)
+                ),
+            ],
+        )
+        .await;
+        let g = db.graph().await;
+        let mut expected = vec![
+            "ORDERS",
+            "Orders",
+            "__proto__",
+            "orders",
+            "we\"ird",
+            "Ünï code <&>",
+            long.as_str(),
+        ];
+        expected.sort();
+        assert_eq!(table_names(&g), expected);
+        assert_eq!(
+            types(table(&g, "we\"ird")),
+            [
+                ("co\"l", "integer"),
+                ("line\nbreak", "text"),
+                ("semi;colon--", "text"),
+                ("$1", "text"),
+                ("per%cent", "text"),
+                ("back\\slash", "text"),
+                ("'single'", "text"),
+            ]
+        );
+        assert_eq!(table(&g, "we\"ird").primary_key, v(&["co\"l"]));
+        assert_eq!(
+            types(table(&g, "__proto__")),
+            [
+                ("constructor", "integer"),
+                ("toString", "text"),
+                ("hasOwnProperty", "text")
+            ]
+        );
+        assert_eq!(
+            types(table(&g, "orders")),
+            [("id", "integer"), ("ID", "integer")]
+        );
+        let mut links = vec![
+            link(
+                "ORDERS_mixed_id_fkey",
+                "ORDERS",
+                &["mixed_id"],
+                "Orders",
+                &["id"],
+            ),
+            link(
+                "Orders_lower_id_fkey",
+                "Orders",
+                &["lower_id"],
+                "orders",
+                &["id"],
+            ),
+            link(
+                "fk \"q\" 'x'\n<b>",
+                "Ünï code <&>",
+                &["we\"ird id"],
+                "we\"ird",
+                &["co\"l"],
+            ),
+            link(
+                &long,
+                &long,
+                &[long.as_str()],
+                "__proto__",
+                &["constructor"],
+            ),
+        ];
+        links.sort_by(|a, b| a.table.cmp(&b.table).then_with(|| a.name.cmp(&b.name)));
+        assert_eq!(g.links, links);
+        db.close().await;
+    }
+}
+
+/// The schema name is a bound value: quotes, a newline, a comment and SQL in it name a
+/// schema, exactly, and nothing else.
+#[tokio::test]
+async fn schema_name_is_bound_never_spliced() {
+    for url in pg_urls() {
+        let name = format!("{} \"q\" 'x'\n;--$1%", unique_schema());
+        assert!(name.len() <= 63);
+        let db = open_named(&url, name.clone()).await;
+        run_all(
+            &db.s,
+            &[
+                "CREATE TYPE mood AS ENUM ('ok')",
+                "CREATE TABLE t (id integer PRIMARY KEY, m mood, ms mood[])",
+                "CREATE TABLE r (id integer PRIMARY KEY, t_id integer REFERENCES t (id))",
+            ],
+        )
+        .await;
+        let g = db.graph().await;
+        assert_eq!(g.schema, name);
+        assert_eq!(table_names(&g), ["r", "t"]);
+        // The schema's own types lose its prefix, however the schema is spelled.
+        assert_eq!(
+            types(table(&g, "t")),
+            [("id", "integer"), ("m", "mood"), ("ms", "mood[]")]
+        );
+        assert_eq!(g.links, [link("r_t_id_fkey", "r", &["t_id"], "t", &["id"])]);
+
+        // Close spellings are other schemas: no pattern, no case folding, no trimming.
+        for near in [
+            name.to_uppercase(),
+            name.replace('%', "_"),
+            format!("{name} "),
+            name.replace('\n', " "),
+            format!("\"{name}\""),
+        ] {
+            let err = db.s.schema_graph(Some(&near)).await.unwrap_err();
+            assert_eq!(err.kind, ErrorKind::NotFound, "{near:?}: {}", err.message);
+        }
+        db.close().await;
+    }
+}
+
+#[tokio::test]
+async fn empty_schema_gives_an_empty_graph() {
+    for url in pg_urls() {
+        let db = open(&url).await;
+        // Things that are not tables do not count.
+        run_all(
+            &db.s,
+            &[
+                "CREATE VIEW only_view AS SELECT 1 AS one",
+                "CREATE SEQUENCE only_sequence",
+                "CREATE TYPE only_type AS ENUM ('a')",
+            ],
+        )
+        .await;
+        let g = db.graph().await;
+        assert_eq!(g.schema, db.schema);
+        assert!(g.tables.is_empty() && g.links.is_empty() && g.notes.is_empty());
+        db.close().await;
+    }
+}
+
+#[tokio::test]
+async fn unknown_schema_is_not_found() {
+    for url in pg_urls() {
+        let db = open(&url).await;
+        let missing = unique_schema();
+        let err = db.s.schema_graph(Some(&missing)).await.unwrap_err();
+        assert_eq!(err.kind, ErrorKind::NotFound);
+        assert_eq!(err.message, format!("schema {missing} not found"));
+        for name in [
+            "",
+            "%",
+            "publi_",
+            "PUBLIC",
+            "public'; DROP SCHEMA public CASCADE; --",
+            "public\" OR \"1\"=\"1",
+            "$1",
+        ] {
+            let err = db.s.schema_graph(Some(name)).await.unwrap_err();
+            assert_eq!(err.kind, ErrorKind::NotFound, "{name:?}: {}", err.message);
+        }
+        // Nothing is left open by a refusal, and the session still reads.
+        assert_eq!(db.state().await, "idle");
+        assert!(db.graph().await.tables.is_empty());
+        db.close().await;
+    }
+}
+
+#[tokio::test]
+async fn default_schema_is_public() {
+    for url in pg_urls() {
+        let db = open(&url).await;
+        // Whatever the session's search_path is (the test schema here).
+        let g = db.s.schema_graph(None).await.unwrap();
+        assert_eq!(g.schema, "public");
+        assert_eq!(g, db.s.schema_graph(Some("public")).await.unwrap());
+        db.close().await;
+    }
+}
+
+#[tokio::test]
+async fn cap_is_checked_before_reading_columns() {
+    for url in pg_urls() {
+        let db = open(&url).await;
+        run_all(
+            &db.s,
+            &[
+                "CREATE TABLE a (id integer PRIMARY KEY)",
+                "CREATE TABLE b (id integer PRIMARY KEY)",
+                "CREATE TABLE c (id integer PRIMARY KEY) PARTITION BY RANGE (id)",
+                // Partitions and views are not counted.
+                "CREATE TABLE c_1 PARTITION OF c FOR VALUES FROM (0) TO (10)",
+                "CREATE TABLE c_2 PARTITION OF c FOR VALUES FROM (10) TO (20)",
+                "CREATE VIEW w AS SELECT id FROM a",
+            ],
+        )
+        .await;
+        set_max_graph_tables_for_this_thread(Some(3));
+        assert_eq!(table_names(&db.graph().await), ["a", "b", "c"]);
+
+        run(&db.s, "CREATE TABLE d (id integer PRIMARY KEY)").await;
+        // Any column read would be refused as one too many: the table count answers first.
+        set_graph_limits_for_this_thread(Some(GraphLimits {
+            columns: 0,
+            ..GraphLimits::default()
+        }));
+        let err = db.s.schema_graph(Some(&db.schema)).await.unwrap_err();
+        set_graph_limits_for_this_thread(None);
+        assert_eq!(err.kind, ErrorKind::Invalid);
+        assert_eq!(
+            err.message,
+            format!("schema {} has 4 tables; diagrams show up to 3", db.schema)
+        );
+        assert_eq!(db.state().await, "idle");
+
+        set_max_graph_tables_for_this_thread(None);
+        assert_eq!(db.graph().await.tables.len(), 4);
+        db.close().await;
+    }
+}
+
+/// The reads after the count are bounded too. The wire type cannot mark a partial graph,
+/// so one row too many refuses the schema instead of drawing part of it.
+#[tokio::test]
+async fn row_limits_refuse_the_schema_instead_of_truncating() {
+    for url in pg_urls() {
+        let db = open(&url).await;
+        run_all(
+            &db.s,
+            &[
+                "CREATE TABLE a (id integer PRIMARY KEY, x integer UNIQUE, y integer)",
+                "CREATE TABLE b (id integer PRIMARY KEY, a_id integer REFERENCES a (id), \
+                 a_x integer REFERENCES a (x))",
+            ],
+        )
+        .await;
+        // 6 columns, 3 unique keys, 2 foreign keys.
+        let roomy = GraphLimits {
+            columns: 6,
+            keys: 3,
+            links: 2,
+            ..GraphLimits::default()
+        };
+        set_graph_limits_for_this_thread(Some(roomy));
+        let g = db.graph().await;
+        assert_eq!((g.tables.len(), g.links.len()), (2, 2));
+
+        for (limits, what) in [
+            (
+                GraphLimits {
+                    columns: 5,
+                    ..roomy
+                },
+                "5 columns",
+            ),
+            (GraphLimits { keys: 2, ..roomy }, "2 unique keys"),
+            (GraphLimits { links: 1, ..roomy }, "1 foreign keys"),
+        ] {
+            set_graph_limits_for_this_thread(Some(limits));
+            let err = db.s.schema_graph(Some(&db.schema)).await.unwrap_err();
+            assert_eq!(err.kind, ErrorKind::Invalid, "{what}: {}", err.message);
+            assert!(
+                err.message
+                    .starts_with(&format!("schema {} has more than {what};", db.schema)),
+                "{what}: {}",
+                err.message
+            );
+            // The transaction of the refused read is over.
+            assert_eq!(db.state().await, "idle", "{what}");
+        }
+        set_graph_limits_for_this_thread(None);
+        assert_eq!(db.graph().await, g);
+        db.close().await;
+    }
+}
+
+#[tokio::test]
+async fn reads_three_hundred_tables() {
+    for url in pg_urls() {
+        let db = open(&url).await;
+        run(
+            &db.s,
+            "DO $$ BEGIN \
+               EXECUTE 'CREATE TABLE t000 (id integer PRIMARY KEY, prev_id integer)'; \
+               FOR i IN 1..299 LOOP \
+                 EXECUTE format( \
+                   'CREATE TABLE %I (id integer PRIMARY KEY, prev_id integer REFERENCES %I (id))', \
+                   't' || to_char(i, 'FM000'), 't' || to_char(i - 1, 'FM000')); \
+               END LOOP; \
+             END $$",
+        )
+        .await;
+        let start = Instant::now();
+        let g = db.graph().await;
+        let took = start.elapsed();
+        assert!(took < Duration::from_secs(10), "took {took:?}");
+        assert_eq!(g.tables.len(), 300);
+        assert_eq!(g.links.len(), 299);
+        for (i, t) in g.tables.iter().enumerate() {
+            assert_eq!(t.name, format!("t{i:03}"));
+            assert_eq!(
+                t.columns,
+                [col("id", "integer", false), col("prev_id", "integer", true)]
+            );
+            assert_eq!(t.primary_key, v(&["id"]));
+        }
+        for (i, l) in g.links.iter().enumerate() {
+            let (from, to) = (format!("t{:03}", i + 1), format!("t{i:03}"));
+            assert_eq!(
+                *l,
+                link(
+                    &format!("{from}_prev_id_fkey"),
+                    &from,
+                    &["prev_id"],
+                    &to,
+                    &["id"]
+                )
+            );
+        }
+        db.close().await;
+    }
+}
+
+#[tokio::test]
+async fn self_references_and_several_links_between_two_tables() {
+    for url in pg_urls() {
+        let db = open(&url).await;
+        run_all(
+            &db.s,
+            &[
+                "CREATE TABLE people (id integer PRIMARY KEY, \
+                 boss_id integer REFERENCES people (id), \
+                 mentor_id integer REFERENCES people (id))",
+                "CREATE TABLE messages (id integer PRIMARY KEY, \
+                 sender_id integer NOT NULL REFERENCES people (id), \
+                 recipient_id integer NOT NULL REFERENCES people (id) ON DELETE CASCADE, \
+                 CONSTRAINT \"reviewed by\" FOREIGN KEY (id) REFERENCES people (id) \
+                   DEFERRABLE INITIALLY DEFERRED)",
+            ],
+        )
+        .await;
+        let g = db.graph().await;
+        assert_eq!(
+            g.links,
+            [
+                GraphLink {
+                    on_delete: "CASCADE".into(),
+                    ..link(
+                        "messages_recipient_id_fkey",
+                        "messages",
+                        &["recipient_id"],
+                        "people",
+                        &["id"]
+                    )
+                },
+                link(
+                    "messages_sender_id_fkey",
+                    "messages",
+                    &["sender_id"],
+                    "people",
+                    &["id"]
+                ),
+                link("reviewed by", "messages", &["id"], "people", &["id"]),
+                link(
+                    "people_boss_id_fkey",
+                    "people",
+                    &["boss_id"],
+                    "people",
+                    &["id"]
+                ),
+                link(
+                    "people_mentor_id_fkey",
+                    "people",
+                    &["mentor_id"],
+                    "people",
+                    &["id"]
+                ),
+            ]
+        );
+        db.close().await;
+    }
+}
+
+/// Type names do not depend on the session's `search_path`: built-in types bare, the
+/// schema's own types without its prefix, the others with their schema. Dropped columns
+/// are gone.
+#[tokio::test]
+async fn types_are_named_relative_to_the_schema_read() {
+    for url in pg_urls() {
+        let mut db = open(&url).await;
+        let other = db.other_schema().await;
+        run_all(
+            &db.s,
+            &[
+                "CREATE TYPE mood AS ENUM ('ok')",
+                "CREATE TYPE \"Odd Type\" AS ENUM ('x')",
+                "CREATE DOMAIN positive AS integer CHECK (VALUE > 0)",
+                &format!("CREATE TYPE {}.rating AS ENUM ('a')", q(&other)),
+                &format!(
+                    "CREATE TABLE typed (a mood, b mood[], c \"Odd Type\" NOT NULL, d positive, \
+                     e {o}.rating, f varchar(20)[], g numeric(12,3), \
+                     h timestamp(3) with time zone, i integer, j bit varying(5), k \"char\", \
+                     l interval day to second, m {o}.rating[])",
+                    o = q(&other)
+                ),
+                "ALTER TABLE typed DROP COLUMN i",
+            ],
+        )
+        .await;
+        let expected = [
+            ("a", "mood".to_string()),
+            ("b", "mood[]".to_string()),
+            ("c", "\"Odd Type\"".to_string()),
+            ("d", "positive".to_string()),
+            ("e", format!("{other}.rating")),
+            ("f", "character varying(20)[]".to_string()),
+            ("g", "numeric(12,3)".to_string()),
+            ("h", "timestamp(3) with time zone".to_string()),
+            ("j", "bit varying(5)".to_string()),
+            ("k", "\"char\"".to_string()),
+            ("l", "interval day to second".to_string()),
+            ("m", format!("{other}.rating[]")),
+        ];
+        let expected: Vec<(&str, &str)> = expected.iter().map(|(n, t)| (*n, t.as_str())).collect();
+        // The same under any search_path of the session.
+        for path in [
+            q(&db.schema),
+            format!("{}, {}", q(&other), q(&db.schema)),
+            "pg_catalog".to_string(),
+        ] {
+            run(&db.s, &format!("SET search_path TO {path}")).await;
+            let g = db.graph().await;
+            assert_eq!(types(table(&g, "typed")), expected, "search_path {path}");
+            assert!(!table(&g, "typed").columns[2].nullable);
+        }
+        db.close().await;
+    }
+}
+
+/// A schema placed before `pg_catalog` in the session's `search_path` (a database or role
+/// setting can do it) holds a table named like a catalog and a function named like one
+/// the read calls: the read names the catalog and pins its own `search_path`.
+#[tokio::test]
+async fn schema_objects_cannot_shadow_the_catalog() {
+    for url in pg_urls() {
+        let db = open(&url).await;
+        let here = q(&db.schema);
+        run_all(
+            &db.s,
+            &[
+                &format!("CREATE TABLE {here}.pg_class (relname text PRIMARY KEY, relkind text)"),
+                &format!("CREATE TABLE {here}.pg_namespace (nspname text, nspowner integer)"),
+                &format!(
+                    "CREATE FUNCTION {here}.format_type(oid, integer) RETURNS text \
+                     LANGUAGE sql AS 'SELECT ''hijacked''::text'"
+                ),
+                &format!(
+                    "CREATE FUNCTION {here}.quote_ident(text) RETURNS text \
+                     LANGUAGE sql AS 'SELECT ''hijacked''::text'"
+                ),
+                &format!("SET search_path TO {here}, pg_catalog"),
+            ],
+        )
+        .await;
+        // The trap is armed: the session itself now calls the schema's function.
+        assert_eq!(
+            scalar(&db.s, "SELECT format_type(23, -1)").await,
+            "hijacked"
+        );
+        let g = db.graph().await;
+        assert_eq!(table_names(&g), ["pg_class", "pg_namespace"]);
+        assert_eq!(
+            types(table(&g, "pg_class")),
+            [("relname", "text"), ("relkind", "text")]
+        );
+        assert_eq!(table(&g, "pg_class").primary_key, v(&["relname"]));
+        // And the session's setting is back once the read is over.
+        assert_eq!(
+            scalar(&db.s, "SELECT format_type(23, -1)").await,
+            "hijacked"
+        );
+        db.close().await;
+    }
+}
+
+/// An account without any right on the schema reads the same graph as its owner, with no
+/// error: the catalog is public, as in the sidebar. A table of a schema it cannot use is
+/// still only named by the link, never read.
+#[tokio::test]
+async fn account_without_privileges_reads_the_graph_without_error() {
+    for url in pg_urls() {
+        let mut db = open(&url).await;
+        let vault = db.other_schema().await;
+        let role = format!("r_{}", unique_schema());
+        let password = unique_schema();
+        db.cleanup
+            .sql
+            .push(format!("DROP ROLE IF EXISTS {}", q(&role)));
+        run_all(
+            &db.s,
+            &[
+                &format!("CREATE ROLE {} LOGIN PASSWORD '{password}'", q(&role)),
+                &format!(
+                    "CREATE TABLE {}.keys (id integer PRIMARY KEY, secret text)",
+                    q(&vault)
+                ),
+                "CREATE TABLE hidden (id integer PRIMARY KEY, note text)",
+                &format!(
+                    "CREATE TABLE shown (id integer PRIMARY KEY, \
+                     hidden_id integer REFERENCES hidden (id), \
+                     key_id integer REFERENCES {}.keys (id))",
+                    q(&vault)
+                ),
+            ],
+        )
+        .await;
+        let owner_view = db.graph().await;
+
+        let mut params = db.params.clone();
+        params.user = role.clone();
+        params.password = Some(password);
+        let low = connect_postgres(&params).await.unwrap();
+        // The account really has nothing: not even the right to name the tables.
+        for sql in [
+            format!("SELECT id FROM {}.hidden", q(&db.schema)),
+            format!("SELECT id FROM {}.shown", q(&db.schema)),
+            format!("SELECT id FROM {}.keys", q(&vault)),
+        ] {
+            let err = low.execute(&sql).await.unwrap_err();
+            assert!(
+                err.message.contains("permission denied"),
+                "{sql}: {}",
+                err.message
+            );
+        }
+        let g = low.schema_graph(Some(&db.schema)).await.unwrap();
+        assert_eq!(g, owner_view);
+        assert_eq!(table_names(&g), ["hidden", "shown"]);
+        assert_eq!(
+            g.links,
+            [
+                link(
+                    "shown_hidden_id_fkey",
+                    "shown",
+                    &["hidden_id"],
+                    "hidden",
+                    &["id"]
+                ),
+                GraphLink {
+                    ref_schema: Some(vault.clone()),
+                    ..link("shown_key_id_fkey", "shown", &["key_id"], "keys", &["id"])
+                },
+            ]
+        );
+        // With one table granted, the graph is the same again: no error for the rest.
+        run_all(
+            &db.s,
+            &[
+                &format!("GRANT USAGE ON SCHEMA {} TO {}", q(&db.schema), q(&role)),
+                &format!("GRANT SELECT ON {}.shown TO {}", q(&db.schema), q(&role)),
+            ],
+        )
+        .await;
+        assert_eq!(
+            low.schema_graph(Some(&db.schema)).await.unwrap(),
+            owner_view
+        );
+        let _ = low.close().await;
+        db.close().await;
+    }
+}
+
+/// The read opens no table: a table locked exclusively by another session (a long DDL
+/// transaction) does not make the diagram wait.
+#[tokio::test]
+async fn read_does_not_wait_for_table_locks() {
+    for url in pg_urls() {
+        let db = open(&url).await;
+        run_all(
+            &db.s,
+            &[
+                "CREATE TABLE parent (id integer PRIMARY KEY)",
+                "CREATE TABLE locked (id integer PRIMARY KEY, \
+                 parent_id integer REFERENCES parent (id), label varchar(10))",
+            ],
+        )
+        .await;
+        run_all(
+            &db.watch,
+            &[
+                "BEGIN",
+                &format!(
+                    "LOCK TABLE {}.locked IN ACCESS EXCLUSIVE MODE",
+                    q(&db.schema)
+                ),
+            ],
+        )
+        .await;
+        let g = tokio::time::timeout(Duration::from_secs(15), db.graph())
+            .await
+            .expect("the read waited for a table lock");
+        run(&db.watch, "ROLLBACK").await;
+        assert_eq!(
+            table(&g, "locked").columns,
+            [
+                col("id", "integer", false),
+                col("parent_id", "integer", true),
+                col("label", "character varying(10)", true),
+            ]
+        );
+        assert_eq!(
+            g.links,
+            [link(
+                "locked_parent_id_fkey",
+                "locked",
+                &["parent_id"],
+                "parent",
+                &["id"]
+            )]
+        );
+        db.close().await;
+    }
+}
+
+/// The read's settings (statement timeout, search_path) end with its transaction.
+#[tokio::test]
+async fn session_settings_survive_the_read() {
+    for url in pg_urls() {
+        let db = open(&url).await;
+        run(&db.s, "CREATE TABLE t (id integer PRIMARY KEY)").await;
+        run(&db.s, "SET statement_timeout = '7s'").await;
+        let before = db.settings().await;
+        assert_eq!(before.1, "7s");
+        assert_eq!(table_names(&db.graph().await), ["t"]);
+        assert_eq!(db.settings().await, before);
+        assert_eq!(db.state().await, "idle");
+        // After a refused read too.
+        let _ = db.s.schema_graph(Some(&unique_schema())).await.unwrap_err();
+        assert_eq!(db.settings().await, before);
+        db.close().await;
+    }
+}
+
+/// Each statement is bounded by the server: past the timeout the read fails as a query
+/// error (not as a cancellation), and leaves neither a transaction nor its settings.
+#[tokio::test]
+async fn statement_timeout_bounds_the_read() {
+    for url in pg_urls() {
+        let db = open(&url).await;
+        create_wide_tables(&db.s).await;
+        let before = db.settings().await;
+        set_graph_limits_for_this_thread(Some(GraphLimits {
+            statement_timeout: Duration::from_millis(1),
+            ..GraphLimits::default()
+        }));
+        let err = db.s.schema_graph(Some(&db.schema)).await.unwrap_err();
+        set_graph_limits_for_this_thread(None);
+        assert_eq!(err.kind, ErrorKind::Query, "{}", err.message);
+        assert_eq!(
+            err.message,
+            format!("reading schema {} timed out after 0.001 s", db.schema)
+        );
+        assert_eq!(db.state().await, "idle");
+        assert_eq!(db.settings().await, before);
+        // The same session reads the same schema within the ordinary bound.
+        let g = db.graph().await;
+        assert_eq!(g.tables.len(), 40);
+        assert_eq!(g.tables[0].columns.len(), 400);
+        db.close().await;
+    }
+}
+
+/// Cancelled at any point (before it starts, in a statement, between two, after the
+/// end), the read ends as a success or as `Cancelled`, and the session is left idle,
+/// with its settings, ready for the next read.
+#[tokio::test]
+async fn cancel_leaves_no_transaction_behind() {
+    for url in pg_urls() {
+        let db = open(&url).await;
+        create_wide_tables(&db.s).await;
+        let before = db.settings().await;
+        let canceller = db.s.canceller();
+        let mut cancelled = 0;
+        for delay_ms in [0u64, 1, 3, 8, 20, 50] {
+            let (s, schema) = (db.s.clone(), db.schema.clone());
+            let mut task = tokio::spawn(async move { s.schema_graph(Some(&schema)).await });
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            let res = tokio::time::timeout(Duration::from_secs(60), async {
+                loop {
+                    let _ = canceller.cancel().await;
+                    tokio::select! {
+                        r = &mut task => break r.unwrap(),
+                        _ = tokio::time::sleep(Duration::from_millis(4)) => {}
+                    }
+                }
+            })
+            .await
+            .expect("the read did not end");
+            match res {
+                Ok(g) => assert_eq!(g.tables.len(), 40),
+                Err(e) => {
+                    assert_eq!(e.kind, ErrorKind::Cancelled, "{}", e.message);
+                    cancelled += 1;
+                }
+            }
+            // A cancel request still on its way finds an idle session and does nothing.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert_eq!(db.state().await, "idle", "after a cancel at {delay_ms} ms");
+        }
+        eprintln!("cancel_leaves_no_transaction_behind: {cancelled} of 6 reads cancelled");
+        assert_eq!(db.settings().await, before);
+        assert_eq!(db.graph().await.tables.len(), 40);
+        db.close().await;
+    }
+}
+
+/// The session may be one where the user left a transaction open: the read never joins
+/// it (its COMMIT would commit the user's work), and leaves it exactly as it was.
+#[tokio::test]
+async fn open_transaction_is_refused_and_left_alone() {
+    for url in pg_urls() {
+        let db = open(&url).await;
+        run(&db.s, "CREATE TABLE t (id integer PRIMARY KEY)").await;
+        let before = db.settings().await;
+
+        run_all(&db.s, &["BEGIN", "CREATE TABLE made_in_tx (id integer)"]).await;
+        let err = db.s.schema_graph(Some(&db.schema)).await.unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Invalid, "{}", err.message);
+        assert!(
+            err.message.contains("transaction is open"),
+            "{}",
+            err.message
+        );
+        // Still open, not aborted, with what it did; its fate is the user's.
+        assert_eq!(db.state().await, "idle in transaction");
+        assert_eq!(scalar(&db.s, "SELECT count(*) FROM made_in_tx").await, "0");
+        run(&db.s, "ROLLBACK").await;
+        assert_eq!(table_names(&db.graph().await), ["t"]);
+
+        // A transaction that did nothing yet is refused all the same.
+        run(&db.s, "BEGIN").await;
+        let err = db.s.schema_graph(Some(&db.schema)).await.unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Invalid, "{}", err.message);
+        assert_eq!(db.state().await, "idle in transaction");
+        run(&db.s, "COMMIT").await;
+
+        // A failed one stays failed: the read reports the server's refusal.
+        run(&db.s, "BEGIN").await;
+        assert!(db.s.execute("SELECT 1 / 0").await.is_err());
+        let err = db.s.schema_graph(Some(&db.schema)).await.unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Query, "{}", err.message);
+        assert_eq!(db.state().await, "idle in transaction (aborted)");
+        run(&db.s, "ROLLBACK").await;
+
+        assert_eq!(db.settings().await, before);
+        assert_eq!(table_names(&db.graph().await), ["t"]);
+        db.close().await;
+    }
+}
