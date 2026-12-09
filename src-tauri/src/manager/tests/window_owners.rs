@@ -123,8 +123,9 @@ async fn a_refused_open_reads_no_secret_and_no_connection() {
         .save_connection(c, Some("pw".into()), None)
         .await
         .unwrap();
-    // The first window holds it (a workspace without an owner entry is the first window's).
+    // The first window holds it.
     insert_stub_workspace(&mgr, "w-main", Arc::new(CatalogSession(Arc::default())));
+    mgr.state().owners.insert("w-main".into(), MAIN.into());
     mgr.state().workspaces.get_mut("w-main").unwrap().config = saved.clone();
     let reads = secrets.gets.load(Ordering::SeqCst);
 
@@ -215,7 +216,8 @@ async fn owner_of_connection() {
     assert_eq!(fx.mgr.owner_of_connection(&a.id).as_deref(), Some(MAIN));
 }
 
-/// With one window, nothing changes: what it opens is its own, whatever opened it.
+/// With one window, nothing changes: nothing it opened is foreign to it. Seen from another
+/// window, all of it is: the workspace, its SQL session, its transfer job.
 #[tokio::test]
 async fn one_window_owns_everything_it_opens() {
     let fx = fixture();
@@ -226,31 +228,55 @@ async fn one_window_owns_everything_it_opens() {
         .transfers()
         .begin(&ws.workspace_id, JobKind::Import)
         .unwrap();
-    insert_stub_workspace(&fx.mgr, "w-stub", Arc::new(CatalogSession(Arc::default())));
-    for id in [ws.workspace_id.as_str(), "w-stub", "unknown"] {
-        fx.mgr.check_workspace_owner(MAIN, id).unwrap();
+    assert_eq!(fx.mgr.state().owner_of(&ws.workspace_id), Some(MAIN));
+    assert!(fx.mgr.ids_of_other_windows(MAIN).is_empty());
+    let mut foreign: Vec<String> = fx.mgr.ids_of_other_windows(OTHER).into_iter().collect();
+    foreign.sort();
+    let mut all = vec![ws.workspace_id.clone(), sid.clone(), job.id.clone()];
+    all.sort();
+    assert_eq!(foreign, all);
+
+    // Once the job ended and the session is closed, they are no longer anybody's.
+    drop(job);
+    fx.mgr.close_sql_session(&sid).await.unwrap();
+    assert_eq!(
+        fx.mgr.ids_of_other_windows(OTHER),
+        HashSet::from([ws.workspace_id.clone()])
+    );
+    fx.mgr.close_workspace(&ws.workspace_id).await.unwrap();
+    assert!(fx.mgr.ids_of_other_windows(OTHER).is_empty());
+}
+
+/// A workspace always has an owner: it is inserted in one place, with its owner, under one
+/// lock. One that had none (only a test can make it) is nobody's: every window is refused
+/// it and its connection, and no window's close takes it.
+#[tokio::test]
+async fn a_workspace_is_inserted_with_its_owner_only() {
+    let source = include_str!("../../manager.rs");
+    let production = &source[..source.find("#[cfg(test)]\nmod tests {").unwrap()];
+    assert_eq!(production.matches("workspaces.insert(").count(), 1);
+    assert_eq!(production.matches("owners.insert(").count(), 1);
+    let settle = &production[production.find("fn settle(").unwrap()..];
+    let settle = &settle[..settle.find("\n    }\n").unwrap()];
+    assert!(settle.contains("st.owners.insert(workspace_id.to_string(), owner);"), "{settle}");
+    assert!(settle.contains("st.workspaces.insert(workspace_id.to_string(), ws);"), "{settle}");
+    assert_eq!(production.matches("owners.remove(").count(), 1, "removed with its workspace");
+
+    let fx = fixture();
+    let saved = fx
+        .mgr
+        .save_connection(sqlite_cfg(&fx), None, None)
+        .await
+        .unwrap();
+    insert_stub_workspace(&fx.mgr, "w-nobody", Arc::new(CatalogSession(Arc::default())));
+    fx.mgr.state().workspaces.get_mut("w-nobody").unwrap().config = saved.clone();
+    for label in [MAIN, OTHER, ""] {
+        assert!(fx.mgr.ids_of_other_windows(label).contains("w-nobody"), "{label:?}");
+        assert_open_elsewhere(&open_for(&fx, label, &saved).await.unwrap_err());
+        fx.mgr.close_owned_by(label).await.unwrap();
+        assert!(fx.mgr.state().workspaces.contains_key("w-nobody"), "{label:?}");
     }
-    fx.mgr.check_session_owner(MAIN, &sid).unwrap();
-    fx.mgr.check_session_owner(MAIN, "unknown").unwrap();
-    fx.mgr.check_job_owner(MAIN, &job.id).unwrap();
-    fx.mgr.check_job_owner(MAIN, "unknown").unwrap();
-    // Another window is refused each of them, with the one fixed text.
-    for refused in [
-        fx.mgr.check_workspace_owner(OTHER, &ws.workspace_id),
-        fx.mgr.check_workspace_owner(OTHER, "w-stub"),
-        fx.mgr.check_session_owner(OTHER, &sid),
-        fx.mgr.check_job_owner(OTHER, &job.id),
-    ] {
-        let e = refused.unwrap_err();
-        assert_eq!(
-            (e.kind, e.message.as_str(), e.host.as_deref()),
-            (ErrorKind::OpenInOtherWindow, NOT_THIS_WINDOW, None)
-        );
-    }
-    // Ids that name nothing open pass for any window: the operation answers them.
-    fx.mgr.check_workspace_owner(OTHER, "unknown").unwrap();
-    fx.mgr.check_session_owner(OTHER, "unknown").unwrap();
-    fx.mgr.check_job_owner(OTHER, "unknown").unwrap();
+    assert_eq!(fx.mgr.owner_of_connection(&saved.id), None);
 }
 
 #[tokio::test]
@@ -329,7 +355,7 @@ async fn close_owned_by_closes_only_that_window() {
         fx.mgr.close_owned_by(label).await.unwrap();
     }
     assert_eq!(fx.mgr.state().workspaces.len(), 1);
-    fx.mgr.check_workspace_owner(MAIN, &ours).unwrap();
+    assert!(fx.mgr.ids_of_other_windows(MAIN).is_empty());
 
     // The connection the closed window held can be opened elsewhere again.
     open_for(&fx, "window-2", &b).await.unwrap();

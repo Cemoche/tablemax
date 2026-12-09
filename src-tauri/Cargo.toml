@@ -16,7 +16,10 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = [] }
+# Exact: `window_guard` wraps the command table through `tauri::ipc::Invoke` (documented as
+# not stable) and matches `ipc::InvokeBody` without a catch-all arm. Move the version on
+# purpose, in both places, and re-run `window_guard::tests` (they drive Tauri's IPC entry).
+tauri = { version = "=2.12.4", features = [] }
 tauri-plugin-dialog = "2.8"
 # `rc`: a cached catalog is returned to the frontend as the shared `Arc` it is kept in.
 serde = { version = "1", features = ["derive", "rc"] }
@@ -52,6 +55,8 @@ memchr = "2"
 libc = "0.2"
 
 [dev-dependencies]
+# `test`: the mock runtime, for `window_guard::tests::guard_in_a_tauri_app`. Tests only.
+tauri = { version = "=2.12.4", features = ["test"] }
 tempfile = "3"
 url = "2"
 rand = "0.10"

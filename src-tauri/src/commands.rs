@@ -678,6 +678,9 @@ pub async fn window_show_connection(
 ) -> AppResult<bool> {
     use tauri::{Emitter, EventTarget};
     let owner = state.owner_of_connection(&connection_id);
+    // The owner is a window label. Every window of the app is a webview window, whose
+    // webview carries the window's label, so this is the lookup by window label
+    // (`Manager::get_window` exists only with tauri's `unstable` feature).
     match holder(owner, |label| app.get_webview_window(label).is_some()) {
         Holder::Nobody => Ok(false),
         Holder::Gone(label) => {

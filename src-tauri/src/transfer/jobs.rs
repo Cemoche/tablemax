@@ -251,10 +251,13 @@ impl Transfers {
         }
     }
 
-    /// The workspace a running job belongs to (`None`: unknown or finished). A job follows
-    /// its workspace: only the window that owns the workspace may act on it.
-    pub fn workspace_of(&self, job_id: &str) -> Option<String> {
-        lock(&self.jobs).get(job_id).map(|j| j.workspace_id.clone())
+    /// Every running job with its workspace, as `(job id, workspace id)`. A job follows its
+    /// workspace: only the window that owns the workspace may act on it.
+    pub fn job_workspaces(&self) -> Vec<(String, String)> {
+        lock(&self.jobs)
+            .values()
+            .map(|j| (j.id.clone(), j.workspace_id.clone()))
+            .collect()
     }
 
     /// Cancels every job of the workspace and waits for them to end, for at most

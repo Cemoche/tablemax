@@ -32,11 +32,11 @@
 //! Windows: a workspace belongs to the window that opened it (its label, which the
 //! commands take from Tauri, never from a page). A connection is open in one window at a
 //! time ([`SessionManager::open_workspace_for`]), a window only reaches its own workspaces,
-//! SQL sessions and transfers ([`SessionManager::check_workspace_owner`] and its two
-//! siblings, called for every command by `window_guard`), and a window that goes away has
-//! its workspaces closed ([`SessionManager::close_owned_by`]).
+//! SQL sessions and transfers ([`SessionManager::ids_of_other_windows`], asked for every
+//! command by `window_guard`), and a window that goes away has its workspaces closed
+//! ([`SessionManager::close_owned_by`]).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
@@ -459,8 +459,9 @@ struct State {
     workspaces: HashMap<String, Workspace>,
     sessions: HashMap<String, Arc<SqlSession>>,
     /// The window (label) each open workspace belongs to, by workspace id: written with
-    /// the workspace, removed with it ([`State::take_workspace`]). A workspace without an
-    /// entry is the first window's ([`crate::windows::MAIN`]).
+    /// the workspace ([`Opening::settle`], the only place a workspace is inserted) and
+    /// removed with it ([`State::take_workspace`]). A workspace without an entry cannot
+    /// exist; one that did would be no window's: every window is refused it.
     owners: HashMap<String, String>,
     /// Workspaces being opened ([`SessionManager::open_workspace_for`]), by claim number:
     /// their connection is already held for their window.
@@ -476,14 +477,16 @@ struct Claim {
 }
 
 impl State {
-    /// The window that owns the open workspace `workspace_id`; `None` when no such
-    /// workspace is open.
+    /// The window that owns the workspace `workspace_id`; `None` when no such workspace
+    /// is open (or it has no owner entry, which never happens: see `owners`).
     fn owner_of(&self, workspace_id: &str) -> Option<&str> {
-        self.workspaces.contains_key(workspace_id).then(|| {
-            self.owners
-                .get(workspace_id)
-                .map_or(crate::windows::MAIN, String::as_str)
-        })
+        self.owners.get(workspace_id).map(String::as_str)
+    }
+
+    /// The open workspace `workspace_id` is not `label`'s. Fails closed: a workspace
+    /// without an owner entry is nobody's.
+    fn is_foreign(&self, workspace_id: &str, label: &str) -> bool {
+        self.workspaces.contains_key(workspace_id) && self.owner_of(workspace_id) != Some(label)
     }
 
     /// The window that holds the connection: one of its workspaces is open there, or is
@@ -503,6 +506,21 @@ impl State {
                     .find(|c| c.connection_id == connection_id)
                     .map(|c| c.owner.as_str())
             })
+    }
+
+    /// Another window than `label` holds the connection (a workspace open or being opened
+    /// there). Fails closed like [`Self::is_foreign`].
+    fn held_elsewhere(&self, connection_id: &str, label: &str) -> bool {
+        if connection_id.is_empty() {
+            return false;
+        }
+        self.workspaces
+            .iter()
+            .any(|(id, ws)| ws.config.id == connection_id && self.is_foreign(id, label))
+            || self
+                .opening
+                .values()
+                .any(|c| c.connection_id == connection_id && c.owner != label)
     }
 
     /// Takes the workspace out of the map, with its owner entry and its SQL sessions:
@@ -549,9 +567,6 @@ impl Drop for Opening<'_> {
     }
 }
 
-fn not_this_window() -> AppError {
-    AppError::new(ErrorKind::OpenInOtherWindow, NOT_THIS_WINDOW)
-}
 
 pub struct SessionManager {
     store: Arc<ConnectionStore>,
@@ -2758,10 +2773,7 @@ impl SessionManager {
     /// window holds it. One lock for the check and the claim.
     fn claim_connection(&self, connection_id: &str, owner: &str) -> AppResult<Opening<'_>> {
         let mut st = self.state();
-        if st
-            .owner_of_connection(connection_id)
-            .is_some_and(|held_by| held_by != owner)
-        {
+        if st.held_elsewhere(connection_id, owner) {
             return Err(AppError::new(
                 ErrorKind::OpenInOtherWindow,
                 OPEN_IN_OTHER_WINDOW,
@@ -2787,36 +2799,32 @@ impl SessionManager {
             .map(str::to_string)
     }
 
-    /// Refuses the window `label` a workspace of another window: `OpenInOtherWindow`
-    /// ([`NOT_THIS_WINDOW`]). An id that names no open workspace passes: the operation
-    /// itself then answers as it always did (`NotFound`, or nothing to do).
-    pub fn check_workspace_owner(&self, label: &str, workspace_id: &str) -> AppResult<()> {
-        match self.state().owner_of(workspace_id) {
-            Some(owner) if owner != label => Err(not_this_window()),
-            _ => Ok(()),
-        }
-    }
-
-    /// [`Self::check_workspace_owner`] for a SQL session (a query tab's, a diagram's, a
-    /// board's, a process list's: every dedicated session): it follows its workspace.
-    pub fn check_session_owner(&self, label: &str, session_id: &str) -> AppResult<()> {
+    /// Every id the window `label` must not use: the open workspaces of the other windows,
+    /// their SQL sessions (a query tab's, a diagram's, a board's, a process list's: every
+    /// dedicated session registered in the manager follows its workspace) and their running
+    /// transfer jobs. Empty while one window holds everything. The workspaces and sessions
+    /// are read under one lock; the jobs, kept by `Transfers`, right before it.
+    pub fn ids_of_other_windows(&self, label: &str) -> HashSet<String> {
+        let jobs = self.transfers.job_workspaces();
         let st = self.state();
-        let owner = st
-            .sessions
-            .get(session_id)
-            .and_then(|s| st.owner_of(&s.workspace_id));
-        match owner {
-            Some(owner) if owner != label => Err(not_this_window()),
-            _ => Ok(()),
-        }
-    }
-
-    /// [`Self::check_workspace_owner`] for a transfer job: it follows its workspace.
-    pub fn check_job_owner(&self, label: &str, job_id: &str) -> AppResult<()> {
-        match self.transfers.workspace_of(job_id) {
-            Some(workspace_id) => self.check_workspace_owner(label, &workspace_id),
-            None => Ok(()),
-        }
+        let mut ids: HashSet<String> = st
+            .workspaces
+            .keys()
+            .filter(|id| st.is_foreign(id, label))
+            .cloned()
+            .collect();
+        ids.extend(
+            st.sessions
+                .iter()
+                .filter(|(_, s)| st.is_foreign(&s.workspace_id, label))
+                .map(|(id, _)| id.clone()),
+        );
+        ids.extend(
+            jobs.into_iter()
+                .filter(|(_, workspace_id)| st.is_foreign(workspace_id, label))
+                .map(|(job_id, _)| job_id),
+        );
+        ids
     }
 
     /// Closes everything the window `label` holds: called when that window is destroyed,
