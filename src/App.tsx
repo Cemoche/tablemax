@@ -22,7 +22,6 @@ import { useChrome, useOnRequest } from "./stores/chrome";
 import { CloseConfirm } from "./features/workspace/CloseConfirm";
 import { ReconnectConfirm } from "./features/workspace/ReconnectConfirm";
 import { ConfirmDialog } from "./features/workspace/ConfirmDialog";
-import { QuitConfirm } from "./features/workspace/QuitConfirm";
 import { WorkspaceView } from "./features/workspace/WorkspaceView";
 import { strings } from "./lib/strings";
 import type { ConnectionConfig } from "./lib/types";
@@ -353,9 +352,7 @@ function App() {
       </div>
       {settingsOpen && <SettingsDialog onClose={() => setSettingsOpen(false)} />}
       {importDialog && <ImportDialog onClose={() => setImportDialog(false)} />}
-      <CloseConfirm />
       <ReconnectConfirm />
-      <QuitConfirm />
       {discardAsk && (
         <ConfirmDialog
           title={strings.connections.discardTitle}
@@ -387,6 +384,8 @@ function App() {
       />
       <ConnectPrompt flow={openFlow} connectionName={openFlow.context?.name ?? ""} />
       <ResizeHandles />
+      {/* Last in the document: the window question stacks above every other root overlay. */}
+      <CloseConfirm />
       <TooltipLayer />
     </div>
   );
