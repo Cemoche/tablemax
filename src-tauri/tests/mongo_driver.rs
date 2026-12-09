@@ -8,6 +8,7 @@ use std::sync::Arc;
 use common::{mongo_params, mongo_reader_url, mongo_urls, ssh_addr, ssl};
 use mongodb::bson::{Document, doc};
 use tablemax_lib::driver::mongo::bson_value::DocFormat;
+use tablemax_lib::driver::mongo::info::{CollectionInfo, IndexInfoDoc, InfoPart};
 use tablemax_lib::driver::mongo::options::check_tunnel;
 use tablemax_lib::driver::mongo::query::{
     DocumentPage, DocumentQuery, INLINE_DOC_BYTES, MAX_PAGE_BYTES,
@@ -1545,4 +1546,423 @@ async fn a_user_who_may_only_find_reads_and_counts() {
         .await
         .unwrap();
     root.shutdown().immediate(true).await;
+}
+
+// ---- Structure (`driver::mongo::info`) ----
+
+/// The index of `info` named `name`.
+fn index_named<'a>(info: &'a CollectionInfo, name: &str) -> &'a IndexInfoDoc {
+    info.indexes
+        .iter()
+        .find(|i| i.name == name)
+        .unwrap_or_else(|| panic!("no index {name}: {:?}", info.indexes))
+}
+
+/// The parts missing from `info`, and whether each was refused.
+fn missing(info: &CollectionInfo) -> Vec<(InfoPart, bool)> {
+    info.unavailable
+        .iter()
+        .map(|u| (u.part, u.refused))
+        .collect()
+}
+
+/// A scratch collection with one index of each kind and property (created as root).
+async fn indexed_scratch() -> Scratch {
+    let scratch = Scratch::new("indexes").await;
+    let docs: Vec<Document> = (0..20)
+        .map(|i| {
+            doc! {
+                "_id": i, "sku": format!("s{i}"), "qty": i, "at": mongodb::bson::DateTime::now(),
+                "title": "a title", "body": "a body", "b": i, "a": i, "h": i, "hh": i,
+                "loc": {"type": "Point", "coordinates": [2.35, 48.85]}, "name": "Été",
+            }
+        })
+        .collect();
+    scratch.coll().insert_many(docs).await.unwrap();
+    scratch
+        .client
+        .database(DB)
+        .run_command(doc! {
+            "createIndexes": scratch.name.as_str(),
+            "indexes": [
+                {"key": {"at": 1}, "name": "ttl", "expireAfterSeconds": 3600},
+                {"key": {"qty": 1}, "name": "partial", "partialFilterExpression": {"qty": {"$gt": 5}}},
+                {"key": {"sku": 1}, "name": "sku_1", "unique": true, "sparse": true},
+                {"key": {"title": "text", "body": "text"}, "name": "text"},
+                {"key": {"h": 1}, "name": "hidden", "hidden": true},
+                {"key": {"b": 1, "a": -1}, "name": "b_1_a_-1"},
+                {"key": {"loc": "2dsphere"}, "name": "geo"},
+                {"key": {"hh": "hashed"}, "name": "hashed"},
+                {"key": {"$**": 1}, "name": "wild"},
+                {"key": {"name": 1}, "name": "fr", "collation": {"locale": "fr", "strength": 2}},
+                {"key": {"a": 1, "loc": "2dsphere"}, "name": "mixed"},
+            ],
+        })
+        .await
+        .unwrap();
+    scratch
+}
+
+#[tokio::test]
+async fn indexes_with_properties_and_usage() {
+    let scratch = indexed_scratch().await;
+    // Two uses of sku_1, counted by the server that answers `$indexStats`.
+    for sku in ["s1", "s2"] {
+        let n = scratch
+            .coll()
+            .count_documents(doc! {"sku": sku})
+            .hint(mongodb::options::Hint::Name("sku_1".into()))
+            .await
+            .unwrap();
+        assert_eq!(n, 1);
+    }
+    for url in mongo_urls() {
+        let s = connect(&mongo_params(&url)).await.unwrap();
+        let info = s.collection_info(&scratch.obj()).await.unwrap();
+        assert_eq!(info.kind, ObjectKind::Table);
+        assert!(
+            info.unavailable.is_empty(),
+            "root reads it all: {:?}",
+            info.unavailable
+        );
+        assert!(!info.indexes_capped);
+        let names: Vec<_> = info.indexes.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "_id_", "ttl", "partial", "sku_1", "text", "hidden", "b_1_a_-1", "geo", "hashed",
+                "wild", "fr", "mixed"
+            ],
+            "in the server's order"
+        );
+        let id = index_named(&info, "_id_");
+        assert!(id.id_index && !id.unique);
+        assert_eq!(
+            (id.keys_ejson.as_str(), id.kind.as_str()),
+            (r#"{"_id": 1}"#, "regular")
+        );
+        assert_eq!(index_named(&info, "ttl").ttl_seconds, Some(3600));
+        assert_eq!(
+            index_named(&info, "partial")
+                .partial_filter_ejson
+                .as_deref(),
+            Some(r#"{"qty": {"$gt": 5}}"#)
+        );
+        let sku = index_named(&info, "sku_1");
+        assert!(sku.unique && sku.sparse && !sku.hidden && !sku.id_index);
+        assert!(sku.ops.unwrap() >= 2, "{sku:?}");
+        assert!(sku.since.as_deref().unwrap().ends_with('Z'), "{sku:?}");
+        assert_eq!(index_named(&info, "text").kind, "text");
+        assert!(index_named(&info, "hidden").hidden);
+        // A compound index keeps its key order.
+        assert_eq!(
+            index_named(&info, "b_1_a_-1").keys_ejson,
+            r#"{"b": 1, "a": -1}"#
+        );
+        assert_eq!(index_named(&info, "geo").kind, "2dsphere");
+        assert_eq!(index_named(&info, "hashed").kind, "hashed");
+        assert_eq!(index_named(&info, "wild").kind, "wildcard");
+        assert_eq!(
+            index_named(&info, "mixed").kind,
+            "compound (regular, 2dsphere)"
+        );
+        let fr = index_named(&info, "fr").collation_ejson.as_deref().unwrap();
+        assert!(fr.contains(r#""locale": "fr""#), "{fr}");
+        for i in &info.indexes {
+            assert!(i.size_bytes.is_some_and(|n| n > 0), "{i:?}");
+            assert!(i.ops.is_some() && !i.cut, "{i:?}");
+        }
+        let stats = info.stats.clone().unwrap();
+        assert_eq!(stats.count, Some(20));
+        assert_eq!(stats.nindexes, Some(12));
+        assert!(stats.size.is_some_and(|n| n > 0) && stats.avg_obj_size.is_some());
+        assert!(stats.storage_size.is_some() && stats.total_index_size.is_some());
+        assert!(!stats.capped);
+        assert_eq!(info.options_ejson, "{}");
+        assert_eq!(
+            (info.validator_ejson.as_deref(), info.view_on.as_deref()),
+            (None, None)
+        );
+        s.close().await.unwrap();
+    }
+    scratch.remove().await;
+}
+
+#[tokio::test]
+async fn validation_rules_level_and_action() {
+    let scratch = Scratch::new("validated").await;
+    scratch
+        .client
+        .database(DB)
+        .run_command(doc! {
+            "create": scratch.name.as_str(),
+            "validator": {"$jsonSchema": {
+                "bsonType": "object", "required": ["sku", "qty"],
+                "properties": {"qty": {"bsonType": "int", "minimum": 0}},
+            }},
+            "validationLevel": "moderate",
+            "validationAction": "warn",
+        })
+        .await
+        .unwrap();
+    let s = reader().await;
+    let info = s.collection_info(&scratch.obj()).await.unwrap();
+    assert_eq!(info.validation_level.as_deref(), Some("moderate"));
+    assert_eq!(info.validation_action.as_deref(), Some("warn"));
+    let validator = info.validator_ejson.as_deref().unwrap();
+    assert!(
+        validator.starts_with("{\n  \"$jsonSchema\": {"),
+        "{validator}"
+    );
+    // Keys in their order, as the server keeps them.
+    let at = |k: &str| validator.find(k).unwrap();
+    assert!(at("\"bsonType\"") < at("\"required\"") && at("\"required\"") < at("\"properties\""));
+    assert!(!info.validator_cut);
+    // Shown once: not again in the options.
+    assert!(
+        !info.options_ejson.contains("jsonSchema"),
+        "{}",
+        info.options_ejson
+    );
+    assert!(!info.options_ejson.contains("validationLevel"));
+    // `reader` may not read the index usage: that part only, said refused.
+    assert_eq!(missing(&info), [(InfoPart::IndexUsage, true)]);
+    s.close().await.unwrap();
+    scratch.remove().await;
+}
+
+#[tokio::test]
+async fn view_shows_source_and_pipeline() {
+    let s = reader().await;
+    let info = s.collection_info(&seed("paid_orders")).await.unwrap();
+    assert_eq!(info.kind, ObjectKind::View);
+    assert_eq!(info.view_on.as_deref(), Some("orders"));
+    let pipeline = info.pipeline_ejson.as_deref().unwrap();
+    assert!(pipeline.starts_with('['), "{pipeline}");
+    assert!(
+        pipeline.contains("\"$match\"") && pipeline.contains("\"paid\""),
+        "{pipeline}"
+    );
+    // A view has no indexes and no statistics of its own: nothing is missing.
+    assert!(info.indexes.is_empty() && info.stats.is_none());
+    assert!(info.unavailable.is_empty(), "{:?}", info.unavailable);
+    assert_eq!(info.options_ejson, "{}");
+    s.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn stats_missing_rights_degrade_gracefully() {
+    // `reader` (role `read`): statistics yes, index usage no (`indexStats` is not in `read`).
+    let s = reader().await;
+    let info = s.collection_info(&seed("orders")).await.unwrap();
+    assert_eq!(missing(&info), [(InfoPart::IndexUsage, true)]);
+    assert!(info.unavailable[0].message.contains("Unauthorized"));
+    assert!(
+        !info.unavailable[0].message.contains("lsid"),
+        "no echoed command"
+    );
+    assert_eq!(info.stats.as_ref().unwrap().count, Some(4));
+    let id = index_named(&info, "_id_");
+    assert!(id.size_bytes.is_some());
+    assert_eq!(
+        (id.ops, id.since.as_deref()),
+        (None, None),
+        "unknown, never 0"
+    );
+    let db = s.database_stats(DB).await.unwrap().unwrap();
+    assert!(db.collections.is_some_and(|n| n >= 6), "{db:?}");
+    assert!(db.data_size.is_some() && db.storage_size.is_some() && db.indexes.is_some());
+    // Another database: refused to `reader`, said as `None`, not as an error.
+    assert_eq!(s.database_stats("admin").await.unwrap(), None);
+    s.close().await.unwrap();
+
+    // A user who may only `find` in `orders`: every part refused, the call still answers.
+    let root = mongodb::Client::with_uri_str(&mongo_urls()[0])
+        .await
+        .unwrap();
+    let admin = root.database("admin");
+    let role = format!("r_{}", random_hex());
+    let user = format!("u_{}", random_hex());
+    let password = format!("Pw-{}-9x", random_hex());
+    admin
+        .run_command(doc! {
+            "createRole": role.as_str(),
+            "privileges": [
+                {"resource": {"db": DB, "collection": "orders"}, "actions": ["find"]},
+            ],
+            "roles": [],
+        })
+        .await
+        .unwrap();
+    admin
+        .run_command(doc! {
+            "createUser": user.as_str(),
+            "pwd": password.as_str(),
+            "roles": [{"role": role.as_str(), "db": "admin"}],
+        })
+        .await
+        .unwrap();
+    let mut p = mongo_params(&mongo_reader_url());
+    p.user = user.clone();
+    p.password = Some(password);
+    let s = connect(&p).await.unwrap();
+    let info = s.collection_info(&seed("orders")).await.unwrap();
+    assert_eq!(
+        missing(&info),
+        [
+            (InfoPart::Options, true),
+            (InfoPart::Indexes, true),
+            (InfoPart::Stats, true),
+            (InfoPart::IndexUsage, true),
+        ]
+    );
+    assert!(info.stats.is_none() && info.indexes.is_empty());
+    assert_eq!(info.options_ejson, "", "not shown as no options");
+    assert_eq!(s.database_stats(DB).await.unwrap(), None);
+    s.close().await.unwrap();
+    admin
+        .run_command(doc! {"dropUser": user.as_str()})
+        .await
+        .unwrap();
+    admin
+        .run_command(doc! {"dropRole": role.as_str()})
+        .await
+        .unwrap();
+    root.shutdown().immediate(true).await;
+}
+
+/// Time series, capped and clustered collections are told apart by their options, and
+/// none of them breaks the reading of the rest.
+#[tokio::test]
+async fn special_collections_report_what_they_are() {
+    use mongodb::options::TimeseriesOptions;
+    let series = Scratch::new("series").await;
+    let capped = Scratch::new("capped").await;
+    let clustered = Scratch::new("clustered").await;
+    let db = series.client.database(DB);
+    db.create_collection(&series.name)
+        .timeseries(
+            TimeseriesOptions::builder()
+                .time_field("ts".to_string())
+                .meta_field(Some("m".to_string()))
+                .build(),
+        )
+        .await
+        .unwrap();
+    series
+        .coll()
+        .insert_one(doc! {"ts": mongodb::bson::DateTime::now(), "m": 1, "v": 2})
+        .await
+        .unwrap();
+    db.run_command(
+        doc! {"create": capped.name.as_str(), "capped": true, "size": 65_536, "max": 10},
+    )
+    .await
+    .unwrap();
+    capped.coll().insert_one(doc! {"a": 1}).await.unwrap();
+    db.run_command(doc! {
+        "create": clustered.name.as_str(),
+        "clusteredIndex": {"key": {"_id": 1}, "unique": true},
+    })
+    .await
+    .unwrap();
+    clustered.coll().insert_one(doc! {"_id": 1}).await.unwrap();
+
+    let s = reader().await;
+    let info = s.collection_info(&series.obj()).await.unwrap();
+    assert_eq!(info.kind, ObjectKind::Table);
+    assert!(
+        info.options_ejson.contains("\"timeseries\""),
+        "{}",
+        info.options_ejson
+    );
+    assert!(info.options_ejson.contains("\"timeField\": \"ts\""));
+    // Whatever this server version says of a time series' statistics, never a failure
+    // of the whole view, and never a refusal for `reader` beyond the index usage.
+    assert!(
+        info.unavailable
+            .iter()
+            .all(|u| u.part == InfoPart::IndexUsage || !u.refused),
+        "{:?}",
+        info.unavailable
+    );
+
+    let info = s.collection_info(&capped.obj()).await.unwrap();
+    assert!(info.stats.as_ref().unwrap().capped);
+    assert!(
+        info.options_ejson.contains("\"capped\": true"),
+        "{}",
+        info.options_ejson
+    );
+    assert!(info.options_ejson.contains("\"max\": 10"));
+
+    let info = s.collection_info(&clustered.obj()).await.unwrap();
+    assert!(
+        info.options_ejson.contains("\"clusteredIndex\""),
+        "{}",
+        info.options_ejson
+    );
+    assert_eq!(info.stats.as_ref().unwrap().count, Some(1));
+    s.close().await.unwrap();
+    for scratch in [series, capped, clustered] {
+        scratch.remove().await;
+    }
+}
+
+/// Names are data: dots, unicode, long names reach the server as they are; a NUL is
+/// refused before anything is sent; a collection that does not exist is `NotFound`.
+#[tokio::test]
+async fn structure_names_are_data() {
+    let mut scratch = Scratch::new("x").await;
+    // tablemax_test.<name> stays within the server's 255 bytes for a namespace.
+    scratch.name = format!("t_{}_a.b.été 日本 {}", random_hex(), "n".repeat(150));
+    assert!(DB.len() + 1 + scratch.name.len() <= 255);
+    scratch.coll().insert_one(doc! {"a": 1}).await.unwrap();
+    let s = reader().await;
+    let info = s.collection_info(&scratch.obj()).await.unwrap();
+    assert_eq!(info.stats.as_ref().unwrap().count, Some(1));
+    assert_eq!(index_named(&info, "_id_").kind, "regular");
+
+    for (o, kind) in [
+        (obj(DB, "nope"), ErrorKind::NotFound),
+        (obj(DB, "a\0b"), ErrorKind::Invalid),
+        (obj(DB, "$cmd"), ErrorKind::Invalid),
+        (obj("tablemax\0test", "orders"), ErrorKind::Invalid),
+    ] {
+        let e = s.collection_info(&o).await.unwrap_err();
+        assert_eq!(e.kind, kind, "{:?}: {}", o.name, e.message);
+    }
+    for db in ["", "a\0b"] {
+        let e = s.database_stats(db).await.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Invalid, "{db:?}");
+    }
+    // The `system.*` collections are not listed (Task 3); asked by name, `system.views`
+    // (the seed created views) is read like any other or said not found, never a failure.
+    match s.collection_info(&seed("system.views")).await {
+        Ok(info) => assert_eq!(info.kind, ObjectKind::Table),
+        Err(e) => assert_eq!(e.kind, ErrorKind::NotFound, "{}", e.message),
+    }
+    s.close().await.unwrap();
+    scratch.remove().await;
+}
+
+/// A cancel of the collection's reads stops its structure read; the session stays usable.
+#[tokio::test]
+async fn structure_read_is_cancelled_with_its_collection() {
+    let s = reader().await;
+    let orders = seed("orders");
+    let canceller = s.reads_canceller(&orders);
+    let (read, sent) = tokio::join!(s.collection_info(&orders), async {
+        // The read has registered its cancel signal before its first await point.
+        tokio::task::yield_now().await;
+        canceller.cancel().await
+    });
+    sent.unwrap();
+    match read {
+        Err(e) => assert_eq!(e.kind, ErrorKind::Cancelled, "{}", e.message),
+        // Too fast to catch on an idle server: nothing to check then.
+        Ok(info) => assert_eq!(info.kind, ObjectKind::Table),
+    }
+    assert!(s.collection_info(&orders).await.is_ok());
+    s.close().await.unwrap();
 }

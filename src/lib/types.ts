@@ -158,6 +158,93 @@ export interface DocumentPage {
   columnsCapped: boolean;
 }
 
+/**
+ * One index of a collection (driver/mongo/info.rs IndexInfoDoc). Texts come from the
+ * server: show them as text, cut ones flagged by `cut`.
+ */
+export interface IndexInfoDoc {
+  name: string;
+  /** The key document on one line, keys in their order. */
+  keysEjson: string;
+  /** "regular", "text", "2dsphere", "2d", "hashed", "wildcard", another server word, or
+   * "compound (<kinds>)". */
+  kind: string;
+  unique: boolean;
+  sparse: boolean;
+  hidden: boolean;
+  /** TTL index: `expireAfterSeconds`. */
+  ttlSeconds: number | null;
+  partialFilterEjson: string | null;
+  collationEjson: string | null;
+  /** Bytes on disk; null without statistics (see `CollectionInfo.unavailable`). */
+  sizeBytes: number | null;
+  /** Accesses since `since`; null without usage statistics (never read it as 0). */
+  ops: number | null;
+  /** ISO 8601 (UTC). */
+  since: string | null;
+  /** The `_id_` index. */
+  idIndex: boolean;
+  /** A text of it (name, keys, filter, collation) was cut. */
+  cut: boolean;
+}
+
+/** Statistics of a collection (driver/mongo/info.rs CollStats); null: not given. */
+export interface CollStats {
+  count: number | null;
+  /** Bytes of uncompressed data. */
+  size: number | null;
+  avgObjSize: number | null;
+  /** Bytes on disk. */
+  storageSize: number | null;
+  nindexes: number | null;
+  totalIndexSize: number | null;
+  capped: boolean;
+}
+
+/** A part of `CollectionInfo` that can be missing (driver/mongo/info.rs InfoPart). */
+export type InfoPart = "options" | "indexes" | "stats" | "indexUsage";
+
+/** Why a part is missing: refused to this account, or failed / not on this server. */
+export interface Unavailable {
+  part: InfoPart;
+  refused: boolean;
+  /** The server's reason, short. */
+  message: string;
+}
+
+/** The structure of a collection or view (driver/mongo/info.rs CollectionInfo). */
+export interface CollectionInfo {
+  kind: ObjectKind;
+  /** null for a view, or when missing (`unavailable`). */
+  stats: CollStats | null;
+  /** In the server's order; empty for a view. */
+  indexes: IndexInfoDoc[];
+  /** The server listed more than 64 indexes: the rest are not here. */
+  indexesCapped: boolean;
+  /** Indented JSON; null without a validator. */
+  validatorEjson: string | null;
+  validatorCut: boolean;
+  validationLevel: string | null;
+  validationAction: string | null;
+  /** The other options, indented JSON; "{}" without any, "" when the options are missing. */
+  optionsEjson: string;
+  optionsCut: boolean;
+  /** A view: what it reads. */
+  viewOn: string | null;
+  /** A view: its pipeline, indented JSON. */
+  pipelineEjson: string | null;
+  pipelineCut: boolean;
+  unavailable: Unavailable[];
+}
+
+/** Statistics of a database (driver/mongo/info.rs DbStats); null: not given. */
+export interface DbStats {
+  collections: number | null;
+  dataSize: number | null;
+  storageSize: number | null;
+  indexes: number | null;
+}
+
 /** Redis-only connection settings (store.rs RedisSettings); no secret fields. */
 export interface RedisSettings {
   /** Splits key names into the sidebar's namespace tree; "" = a flat list. Default ":". */

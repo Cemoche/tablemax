@@ -27,6 +27,7 @@ use mongodb::results::CollectionType;
 use serde::{Deserialize, Serialize};
 
 use super::bson_value::{DocFormat, cell, format_document, one_line};
+use super::info::{CollectionInfo, DbStats};
 use super::input::{parse_hint, parse_object, parse_value};
 use super::{MongoCanceller, MongoSession, is_unauthorized, map_error};
 use crate::driver::{Canceller, DocumentSession, ObjectRef, RowCount};
@@ -231,7 +232,7 @@ fn window(c: &Compiled, offset: u64, limit: u32) -> AppResult<Option<(u64, u32)>
 /// A driver error of a read: the server's message through `map_error` (no connection
 /// string, no credentials: the driver puts neither in its errors), and a `maxTimeMS` that
 /// ran out said as such.
-fn read_error(e: &mongodb::error::Error, max_time: Duration) -> AppError {
+pub(super) fn read_error(e: &mongodb::error::Error, max_time: Duration) -> AppError {
     use mongodb::error::ErrorKind as K;
     if matches!(e.kind.as_ref(), K::Command(c) if c.code == MAX_TIME_MS_EXPIRED) {
         return AppError::new(
@@ -248,7 +249,7 @@ fn read_error(e: &mongodb::error::Error, max_time: Duration) -> AppError {
 /// Runs `work` (decoding documents, writing them out) on a thread of its own with a deep
 /// stack: off the async runtime, and safe for [`MAX_DOC_DEPTH`] levels of recursion,
 /// which a worker thread's 2 MiB may not hold in a debug build.
-async fn deep<T, F>(work: F) -> AppResult<T>
+pub(super) async fn deep<T, F>(work: F) -> AppResult<T>
 where
     T: Send + 'static,
     F: FnOnce() -> AppResult<T> + Send + 'static,
@@ -293,7 +294,7 @@ fn check_depth(raw: &RawDocument) -> Result<(), String> {
 }
 
 /// `raw` as a document, once [`check_depth`] passed.
-fn decode(raw: &RawDocument) -> Result<Document, String> {
+pub(super) fn decode(raw: &RawDocument) -> Result<Document, String> {
     check_depth(raw)?;
     Document::try_from(raw).map_err(|e| e.to_string())
 }
@@ -516,7 +517,7 @@ fn within_skip_limit(base: RowCount, c: &Compiled) -> RowCount {
     }
 }
 
-fn not_found(obj: &ObjectRef) -> AppError {
+pub(super) fn not_found(obj: &ObjectRef) -> AppError {
     AppError::new(
         ErrorKind::NotFound,
         format!("collection {} not found", obj.name),
@@ -805,6 +806,16 @@ impl DocumentSession for MongoSession {
             .await
         })
         .await
+    }
+
+    /// See `info`: `listCollections`, `listIndexes`, `$collStats`, `$indexStats`.
+    async fn collection_info(&self, obj: &ObjectRef) -> AppResult<CollectionInfo> {
+        self.read_collection_info(obj).await
+    }
+
+    /// See `info`: `dbStats`.
+    async fn database_stats(&self, db: &str) -> AppResult<Option<DbStats>> {
+        self.read_database_stats(db).await
     }
 
     fn reads_canceller(&self, obj: &ObjectRef) -> Arc<dyn Canceller> {

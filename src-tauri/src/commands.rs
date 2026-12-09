@@ -16,6 +16,7 @@ use crate::driver::dml::{ApplyOutcome, RowChange, RowKey};
 use crate::driver::graph::SchemaGraph;
 use crate::driver::meta::TableInfo;
 use crate::driver::mongo::bson_value::DocFormat;
+use crate::driver::mongo::info::{CollectionInfo, DbStats};
 use crate::driver::mongo::query::{DocumentPage, DocumentQuery};
 use crate::driver::query::{Filter, FilterCombine, WherePreview};
 use crate::driver::{DbObject, ObjectRef, PageRequest, ResultSet, RowCount};
@@ -412,6 +413,29 @@ pub async fn document_get(
     state
         .document_get(&workspace_id, &object, &id, format)
         .await
+}
+
+/// The structure of a collection or view: indexes with their size and usage, validation
+/// rules, options or view definition, statistics. Reads only; a part the account may not
+/// read is listed in `unavailable`. Stopped by `documents_cancel` of `object`.
+#[tauri::command]
+pub async fn collection_info(
+    state: State<'_, SessionManager>,
+    workspace_id: String,
+    object: ObjectRef,
+) -> AppResult<CollectionInfo> {
+    state.collection_info(&workspace_id, &object).await
+}
+
+/// The statistics of a database; `null` when the account may not read them. Stopped by
+/// `documents_cancel` of `{schema: database, name: ""}`.
+#[tauri::command]
+pub async fn database_stats(
+    state: State<'_, SessionManager>,
+    workspace_id: String,
+    database: String,
+) -> AppResult<Option<DbStats>> {
+    state.database_stats(&workspace_id, &database).await
 }
 
 /// Cancels the document reads in flight on `object` (they reject with `cancelled`); a

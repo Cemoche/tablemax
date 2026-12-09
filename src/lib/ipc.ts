@@ -12,12 +12,14 @@ import type {
   BoardSummary,
   Catalog,
   CellValue,
+  CollectionInfo,
   CommandCheck,
   ConnectionConfig,
   ConsoleEvent,
   DbKeyspace,
   DbObject,
   DbRoutine,
+  DbStats,
   DocFormat,
   DocumentPage,
   DocumentQuery,
@@ -223,6 +225,23 @@ export const documentGet = (
  */
 export const documentsCancel = (workspaceId: string, object: ObjectRef) =>
   invoke<void>("documents_cancel", { workspaceId, object });
+
+/**
+ * The structure of a collection or view: indexes with their size and usage, validation,
+ * options or view definition, statistics. A part the account may not read is listed in
+ * `unavailable` (the rest is still there). One of the collection's reads:
+ * `documentsCancel(workspaceId, object)` stops it. Rejects with notFound when the
+ * collection does not exist, invalid for a name with a NUL.
+ */
+export const collectionInfo = (workspaceId: string, object: ObjectRef) =>
+  invoke<CollectionInfo>("collection_info", { workspaceId, object });
+
+/**
+ * The statistics of a database; null when the account may not read them. Stopped by
+ * `documentsCancel(workspaceId, { schema: database, name: "" })`.
+ */
+export const databaseStats = (workspaceId: string, database: string) =>
+  invoke<DbStats | null>("database_stats", { workspaceId, database });
 
 /** Cached per workspace; `refresh` re-reads it from the database. */
 export const tableInfo = (workspaceId: string, object: ObjectRef, refresh: boolean) =>
