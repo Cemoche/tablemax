@@ -325,6 +325,33 @@ export const strings = {
     separatorBackslash: "The key separator cannot contain a backslash",
     separatorTooLong: "The key separator is 8 characters at most",
   },
+  /**
+   * The ClickHouse lines of the connection form and its `clickhouse://` URLs (plan
+   * 2026-12-08 ClickHouse step 1, Task 12). Fixed texts: none repeats a part of a URL.
+   */
+  clickHouseForm: {
+    /** Placeholders: what is used when the field is empty. */
+    userPlaceholder: "default",
+    databasePlaceholder: "The user's default database",
+    /** Under Port for 9000 / 9440, the native protocol's ports (spec §4). */
+    nativePort: "TableMax uses the HTTP interface (8123, or 8443 with TLS)",
+    /** After the clear-text warning: what HTTP without TLS sends in clear. */
+    passwordInClear: "ClickHouse sends the password in a request header: without TLS it crosses the network in clear text.",
+    /** A saved ClickHouse connection opened while the experimental flag is off. */
+    flagOff:
+      "ClickHouse support is experimental and switched off: start TableMax with TABLEMAX_EXPERIMENTAL=clickhouse to test, save or open this connection.",
+    urlPrefer: "ClickHouse has no sslmode prefer (HTTP and HTTPS are separate ports): it was read as disable",
+    urlEncoding: "This URL has a malformed %-escape in its user, password, database or parameters",
+    urlControl: "A ClickHouse user name, password or database cannot contain control characters (such as %00 or a line break)",
+    urlPort: "The port of this URL must be a number from 1 to 65535",
+    urlFragmentIgnored: "the part after # was ignored",
+    /** A raw "@" after the host: what is left of a password cut short by a raw "/", "?" or "#". */
+    urlRawAt:
+      "This URL has an @ after its host: a password holding @, /, ? or # must be percent-encoded (%40, %2F, %3F, %23), and so must an @ in the database",
+    /** A URL whose port is the other TLS mode's default: the request would fail, said before. */
+    urlHttpsPortWithoutTls: "Port 8443 is ClickHouse's HTTPS port, but TLS is off for this URL: check the SSL mode, or use 8123",
+    urlHttpPortWithTls: "Port 8123 is ClickHouse's HTTP port, but TLS is on for this URL: check the SSL mode, or use 8443",
+  },
   ssh: {
     enable: "Over SSH",
     /** The Over SSH box. */
@@ -672,6 +699,11 @@ export const strings = {
     binary: (len: number, hex: string) => `<binary ${len} B> ${hex}`,
     defaultText: "DEFAULT",
     readOnlyView: "Read-only: this is a view.",
+    /** The engine has no grid editing (`Capabilities.gridEditing` off: ClickHouse): first of the read-only reasons. */
+    readOnlyEngine:
+      "Read-only: rows of this database cannot be edited in the grid yet. Use the SQL editor to change data.",
+    /** The same for a connection without a SQL editor (documents, keys): no pointer to it. */
+    readOnlyEngineNoSql: "Read-only: rows of this database cannot be edited in the grid yet.",
     readOnlyNoKey:
       "Read-only: this table has no primary key and no unique index on NOT NULL columns, so a row cannot be identified.",
     infoFailed: (message: string) => `Read-only: could not load the table structure (${message}).`,
@@ -1189,6 +1221,101 @@ export const strings = {
     columns: {
       add: "+ Column",
       addHint: "Add a column",
+      /** Under the editable columns: how to work them (shortcuts from the live keymap). */
+      keysHelp: (menu: string, drop: string) =>
+        `Enter or F2 edits a cell (Enter keeps it, Escape cancels), Space switches NULL allowed, ${menu} lists types and defaults, Delete or ${drop} drops a column or brings it back.`,
+      /** The last column: what is pending on the line, and its Undo. */
+      changeHeader: "Pending",
+      state: { added: "New", changed: "Changed", dropped: "Dropped" },
+      /** Read after a changed cell's value (screen readers; an icon shows it). */
+      cellChanged: "(changed)",
+      undo: "Undo",
+      restore: "Restore",
+      undoLabel: (name: string) => `Undo the changes to column ${name}`,
+      removeLabel: (name: string) => `Remove the new column ${name}`,
+      restoreLabel: (name: string) => `Restore column ${name}`,
+      /** The field of a cell being edited. */
+      editLabel: {
+        name: (column: string) => `Name of column ${column}`,
+        type: (column: string) => `Type of column ${column}`,
+        default: (column: string) => `Default of column ${column}`,
+        comment: (column: string) => `Comment of column ${column}`,
+      },
+      nullableLabel: (column: string) => `NULL allowed in column ${column}`,
+      /** A default set to NULL (an expression shows as typed). */
+      defaultNull: "NULL",
+      rowMenuLabel: (column: string) => `Column ${column}`,
+      cellMenuLabel: (column: string) => `Values for column ${column}`,
+      menu: {
+        newColumn: "New column",
+        dropColumn: "Delete column",
+        restoreColumn: "Restore column",
+        removeColumn: "Remove new column",
+        copyName: "Copy name",
+        types: "Types",
+        noDefault: "No default",
+        null: "NULL",
+        emptyString: "Empty string",
+        currentTimestamp: "CURRENT_TIMESTAMP",
+        /** An entry that is off, with the reason. */
+        off: (label: string, reason: string) => `${label} (${reason})`,
+      },
+      copied: (column: string) => `Copied the name of column ${column}`,
+      copyFailed: "Could not copy to the clipboard",
+      /** Why a cell, or the whole view, cannot be changed now. */
+      reasons: {
+        primaryKeyDrop: "part of the primary key: it cannot be dropped at this step",
+        primaryKeyNull: "part of the primary key: it stays NOT NULL",
+        generated: "a generated column keeps its type and default",
+        generatedMySql: "on MySQL and MariaDB a generated column can only be renamed or dropped at this step",
+        dropped: "dropped: restore it to change it",
+        missing: "no longer in the table: undo its change",
+        committing: "A commit is running: wait for it to end.",
+        confirming: "Answer the confirmation first.",
+        reloading: "Reading the table again after the commit…",
+        loading: "Reading the table…",
+      },
+      /** What the backend would refuse, told in place. */
+      problems: {
+        nameEmpty: "The name is empty.",
+        nameNul: "The name contains a NUL character.",
+        nameEdges: "The name starts or ends with a space.",
+        nameHidden: (codePoint: string) => `The name contains the hidden or control character ${codePoint}.`,
+        nameTooLongBytes: (n: number) => `The name is longer than ${n} bytes.`,
+        nameTooLongChars: (n: number) => `The name is longer than ${n} characters.`,
+        duplicate: (name: string) => `A column named ${name} already exists.`,
+        duplicateChange: (name: string) => `Another new or renamed column is already named ${name}.`,
+        reusesFreed: (name: string) =>
+          `Column ${name} is dropped or renamed in these changes: commit that first, then reuse its name.`,
+        fragment: {
+          type: {
+            empty: "The type is empty.",
+            edges: "The type starts or ends with a space.",
+            hidden: (codePoint: string) => `The type contains the hidden or control character ${codePoint}.`,
+            tooLong: (n: number) => `The type is longer than ${n} characters.`,
+            ascii: "MySQL and MariaDB take only ASCII characters in a type.",
+          },
+          default: {
+            empty: "The default is empty.",
+            edges: "The default starts or ends with a space.",
+            hidden: (codePoint: string) => `The default contains the hidden or control character ${codePoint}.`,
+            tooLong: (n: number) => `The default is longer than ${n} characters.`,
+            ascii: "MySQL and MariaDB take only ASCII characters in a default: quote text in a string.",
+          },
+        },
+        commentNul: "The comment contains a NUL character.",
+        commentTooLong: (n: number) => `The comment is longer than ${n} characters.`,
+        lastColumn: "A table keeps at least one column: this drop is refused.",
+        missing: "This column is no longer in the table: undo its change.",
+      },
+      /** Why the structure is shown read-only while the connection can alter tables. */
+      readOnly: {
+        view: "This is a view: its structure is read-only.",
+        system: "This is a system table: its structure is read-only.",
+      },
+      tableName: "Table name",
+      /** Next to the table name field while a rename is pending (not applied before the commit). */
+      tableRenamed: (from: string) => `Renamed from ${from} when you commit`,
     },
     // Task 15
     indexes: {
@@ -1962,6 +2089,38 @@ export const strings = {
       /** The end of an error message cut to a bounded length. */
       ellipsis: "…",
     },
+    /** Adding, editing, duplicating and deleting widgets (features/boards/BoardTab, boardEdits). */
+    edit: {
+      addWidget: "Add Widget",
+      /** The widget editor's name. */
+      addTitle: "Add Widget",
+      editTitle: "Edit Widget",
+      /** A widget's menu. */
+      edit: "Edit",
+      duplicate: "Duplicate",
+      delete: "Delete",
+      /** A new widget's title: "Widget 1", "Widget 2"… (the first one no widget of the board has). */
+      defaultTitle: (n: number) => `Widget ${n}`,
+      /** A duplicate's title: "Sales copy", then "Sales copy 2"… */
+      copyTitle: (title: string, n: number) => (n <= 1 ? `${title} copy` : `${title} copy ${n}`),
+      /** Why Add Widget and Duplicate are off. */
+      full: (max: number) => `A board holds at most ${max} widgets`,
+      locked: "Unlock the layout to add, duplicate or delete widgets",
+      deleteTitle: "Delete widget",
+      deleteBody: (title: string) => `Delete widget "${title}"? This cannot be undone.`,
+      deleteConfirm: "Delete",
+      cancel: "Cancel",
+      /** The widget being edited was deleted in another tab: the dialog stays open. */
+      gone: "This widget was deleted in another tab. Save adds it back to the board.",
+      /** The widget being edited was edited in another tab meanwhile: the dialog stays open. */
+      editedElsewhere: "This widget was changed in another tab. Save again to replace that version with yours.",
+      /** The board changed elsewhere twice while the widget was being saved: the dialog stays open. */
+      changedTwice: "The board was changed in another tab while your widget was being saved. Save to try again.",
+      /** An edit that would change nothing on the board as it is now (never reported as saved). */
+      notApplied: "This change could not be made on the board as it is now.",
+      /** The board filled up (another tab) before a new widget or a duplicate could be added. */
+      boardFull: (max: number) => `The board already holds ${max} widgets.`,
+    },
   },
   /** The Process List dialog (server sessions; plan process-list-01). */
   processes: {
@@ -2041,6 +2200,9 @@ export const strings = {
       },
       on: (connection: string) => `Connection ${connection}`,
       statements: (n: number) => (n === 1 ? "The statement that will be sent:" : "The statements that will be sent:"),
+      /** Under a target the backend flags as a process of the server itself, not a client session. */
+      backgroundTarget:
+        "A server process, not a client session: stopping it can disturb replication, vacuuming or scheduled events.",
       /** One target: its id, then who it is as the list showed it when the confirmation opened. */
       target: (id: number, user: string | null, host: string | null, database: string | null) =>
         [`Process ${id}`, [user, host].filter(Boolean).join("@"), database].filter(Boolean).join(" · "),
@@ -2503,6 +2665,88 @@ export const strings = {
       capped: "Capped",
       collections: (n: string, indexes: string) => `${n} collections · ${indexes} indexes`,
       dataSize: (data: string, disk: string) => `${data} of data · ${disk} on disk`,
+  /** The collection tab of a document connection (MongoDB, read only). */
+  documents: {
+    queryBar: "Query",
+    /** The labels of the query bar's inputs (their names in the backend's errors: filter, project…). */
+    fields: {
+      filter: "Filter",
+      project: "Project",
+      sort: "Sort",
+      collation: "Collation",
+      hint: "Hint",
+      skip: "Skip",
+      limit: "Limit",
+      maxTimeMS: "Max time (ms)",
+    },
+    placeholders: {
+      filter: "{ field: 'value' }",
+      project: "{ field: 1 }",
+      sort: "{ field: -1 }",
+      collation: "{ locale: 'en' }",
+      hint: "{ field: 1 } or an index name",
+      skip: "0",
+      limit: "None",
+      /** The server-side time limit the backend uses when the field is empty. */
+      maxTimeMS: "60000",
+    },
+    find: "Find",
+    findHint: "Run the query",
+    reset: "Reset",
+    resetHint: "Empty the query and run it",
+    cancel: "Cancel",
+    cancelHint: "Stop the query",
+    options: "Options",
+    optionsHint: "Project, sort, collation, hint, skip, limit and time limit",
+    /** Options holding text while folded: how many. */
+    optionsSet: (n: number) => `Options (${n})`,
+    /** A number the bar sends as a number: what it must be. */
+    notCount: (field: string) => `${field}: a whole number, 0 or more`,
+    loading: "Loading…",
+    loadFailed: "The query failed",
+    reopenHint: "The connection was lost. Find again to reconnect.",
+    cancelled: "Query cancelled.",
+    cancelFailed: (message: string) => `Could not stop the query: ${message}`,
+    noDocuments: "No documents",
+    footerRange: (from: number, to: number, total: string) =>
+      `${from.toLocaleString("en-US")}–${to.toLocaleString("en-US")} of ${total} documents`,
+    /** A count the backend capped (counted up to the exact count threshold, no further). */
+    countMoreThan: (n: number) => `more than ${n.toLocaleString("en-US")}`,
+    /** The total of the bottom bar when there is no count. */
+    countNone: "?",
+    /** After the range: the count failed (its reason in the tooltip) or was stopped. */
+    countFailedNote: (text: string) => `${text} (count failed)`,
+    countFailedHint: (reason: string) => `The count failed: ${reason}`,
+    countCancelledNote: (text: string) => `${text} (count stopped)`,
+    /** A text cut for display (a long field name, a long count error). */
+    cutMark: "…",
+    /** A header click on a field no key can name: nothing is sorted, and this says why. */
+    notSortable: (name: string) =>
+      `"${name}" cannot be sorted from its header: MongoDB reads a field name that is empty, holds a dot or starts with $ as a path or an operator.`,
+    /** The header menu's entry for such a field, in place of the sort entries. */
+    notSortableMenu: "Not sortable (an empty name, a dot or a leading $)",
+    /** The page stopped at its size cap before the page size: Next goes on after it. */
+    truncated: (n: number) =>
+      `This page holds ${n.toLocaleString("en-US")} ${n === 1 ? "document" : "documents"}: it reached its size limit. Next page goes on from there.`,
+    columnsCapped: "More than 1,000 fields: the fields past them have no column.",
+    bottomBar: "Collection",
+    readOnly: "Read only",
+    /** The tooltip of the read-only badge. */
+    readOnlyHint: "MongoDB is read only in this version: nothing can be edited.",
+    detail: {
+      label: "Document",
+      close: "Close the document",
+      empty: "No document selected",
+      loading: "Loading the document…",
+      failed: (message: string) => `Could not load the document: ${message}`,
+      /** The page holds no `_id` for this document (projected out). */
+      noId: "This document has no _id in the result: it cannot be loaded again. Add _id to the projection.",
+      /** A document too long to show whole. */
+      cut: (shown: number, total: number) =>
+        `Showing the first ${shown.toLocaleString("en-US")} of ${total.toLocaleString("en-US")} characters: copy the document to read it all.`,
+      copy: "Copy document",
+      copied: "Document copied",
+      copyFailed: (message: string) => `Could not copy the document: ${message}`,
     },
   },
   selectPrompt: "Select a connection or create a new one",
