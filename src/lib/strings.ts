@@ -1314,6 +1314,8 @@ export const strings = {
       openSqliteFile: "Open SQLite file…",
       changeSchema: "Change schema…",
       changeDatabase: "Change database…",
+      // User management plan, Task 5 (no shortcut).
+      users: "Users and Privileges",
       format: "Format query",
       toggleComment: "Toggle comment",
       toggleSidebar: "Toggle sidebar",
@@ -1830,6 +1832,105 @@ export const strings = {
       dismiss: "Dismiss",
     },
   },
+  // Users and Privileges (user management plan, Task 5): a read-only dialog. Account names,
+  // hosts, attribute keys and values, and error messages are the server's data, shown as text.
+  users: {
+    title: "Users and Privileges",
+    close: "Close",
+    accounts: "Accounts",
+    filter: "Filter users",
+    showSystem: "Show system accounts",
+    kind: { user: "User", role: "Role" },
+    locked: "Locked",
+    system: "System",
+    /** An account whose name is empty (MySQL and MariaDB have one per host). */
+    anonymous: "(anonymous)",
+    /** The host part of an identity, after the name: `name@host`. */
+    atHost: (host: string) => `@${host}`,
+    /** The host named as its own part of a row's accessible name: "app, host localhost, User". */
+    hostPart: (host: string) => `host ${host}`,
+    /** An identity in words (tooltips): the name, then the host as its own part. */
+    said: (name: string, host: string) => `${name}, host ${host}`,
+    /** An account whose answer gave no type. */
+    unknownKind: "Unknown type",
+    /** The name of a list row, said whole: the identity, then what the row shows beside it. */
+    rowLabel: (parts: string[]) => parts.join(", "),
+    loading: "Reading the accounts…",
+    count: (shown: number, total: number) =>
+      shown === total
+        ? `${total.toLocaleString("en-US")} ${total === 1 ? "account" : "accounts"}`
+        : `${shown.toLocaleString("en-US")} of ${total.toLocaleString("en-US")} accounts`,
+    empty: "No account matches the filter.",
+    emptyHidden: (hidden: number) =>
+      `${hidden.toLocaleString("en-US")} system ${hidden === 1 ? "account is" : "accounts are"} hidden.`,
+    noAccounts: "The server listed no account.",
+    loadFailed: (message: string) => `Could not read the accounts: ${message}`,
+    retry: "Retry",
+    /** The dialog keeps this many accounts of a longer list. */
+    listCut: (kept: number) =>
+      `The server has more accounts: only the first ${kept.toLocaleString("en-US")} are listed.`,
+    /** The rows drawn of a longer list (1-based, inclusive). */
+    capped: (from: number, to: number, matching: number) =>
+      `Showing accounts ${from.toLocaleString("en-US")} to ${to.toLocaleString("en-US")} of ${matching.toLocaleString("en-US")} matching accounts. Filter the list, or move with the keys, to reach the others.`,
+    /** What the connection's account may not read (`Limitation`), one note each. */
+    limitation: {
+      ownAccountOnly:
+        "Only your own account is listed: this connection's account may not read the other accounts (on MySQL and MariaDB that takes SELECT on the mysql database).",
+      rolesHidden: "Role memberships are not shown: this connection's account may not read them.",
+      routinesHidden: "Privileges on routines are not shown: this connection's account may not read them.",
+    },
+    limitationOther: (key: string) => `Part of this information could not be read (${key}).`,
+    detail: "Account details",
+    noSelection: "Select an account to see its attributes.",
+    detailLoading: "Reading the account…",
+    detailFailed: (message: string) => `Could not read this account: ${message}`,
+    /** The answer was not an account list or the account asked for: nothing of it is shown. */
+    unreadable: "the server's answer could not be read",
+    general: "General",
+    name: "Name",
+    host: "Host",
+    kindLabel: "Type",
+    copyName: "Copy name",
+    copyHost: "Copy host",
+    copied: "Copied",
+    copyFailed: "Could not copy",
+    noAttributes: "This account shows no attribute.",
+    attributesCut: (kept: number) => `Only the first ${kept.toLocaleString("en-US")} attributes are shown.`,
+    /** `AccountDetail.truncated`: the backend kept the first privilege rows only. */
+    privilegesTruncated: (kept: number) =>
+      `This account has more privileges than were read: only the first ${kept.toLocaleString("en-US")} are kept.`,
+    yes: "Yes",
+    no: "No",
+    /** A value the server left out: not applicable, or unlimited. */
+    none: "—",
+    /** An error message longer than the dialog shows: its start, then its length. */
+    cut: (start: string, length: number) => `${start}… (${length.toLocaleString("en-US")} characters)`,
+    /** Labels of the attribute keys (plan, Global Constraints); an unknown key is shown as it came. */
+    attribute: {
+      superuser: "Superuser",
+      inherit: "Inherits privileges of its roles",
+      createRole: "Can create roles",
+      createDb: "Can create databases",
+      canLogin: "Can log in",
+      replication: "Replication",
+      bypassRls: "Bypasses row-level security",
+      connectionLimit: "Connection limit",
+      validUntil: "Password valid until",
+      authPlugin: "Authentication plugin",
+      locked: "Locked",
+      passwordExpired: "Password expired",
+      passwordLastChanged: "Password last changed",
+      passwordLifetime: "Password lifetime",
+      maxQueriesPerHour: "Max queries per hour",
+      maxUpdatesPerHour: "Max updates per hour",
+      maxConnectionsPerHour: "Max connections per hour",
+      maxUserConnections: "Max simultaneous connections",
+      ssl: "TLS requirement",
+      defaultRole: "Default role",
+      maxStatementTime: "Max statement time",
+    },
+    readOnly: "Read-only: editing users and privileges comes later.",
+  },
   /** Progress and the transfer center (features/transfer, stores/transfers). Names and paths are data: never put them in a string here. */
   transfer: {
     center: "Transfers",
@@ -1872,6 +1973,101 @@ export const strings = {
       seconds: (s: number) => `${s} s`,
       minutes: (m: number, s: number) => `${m} min ${String(s).padStart(2, "0")} s`,
       hours: (h: number, m: number) => `${h} h ${String(m).padStart(2, "0")} min`,
+    },
+  },
+  /** The command console of a key-value connection (Redis; plan redis-01 Task 11). */
+  console: {
+    /** A query tab of a key-value workspace is a console: the entries that open one. */
+    newConsole: "New console",
+    openConsole: "Open a console",
+    noTabsHint: (shortcut: string) => `Pick a key in the sidebar or press ${shortcut} for a console`,
+    toolbarLabel: "Console toolbar",
+    editorLabel: "Redis commands, one per line",
+    runCurrent: "Run Current",
+    runCurrentHint: "Run the command of the cursor's line, or the selected lines",
+    runAll: "Run All",
+    runMenu: "More run options",
+    runMenuLabel: "Run",
+    cancel: "Cancel",
+    clear: "Clear output",
+    copy: "Copy output",
+    copied: "Output copied",
+    copyFailed: (message: string) => `Could not copy the output: ${message}`,
+    /** The console's database (its own connection: `SELECT` moves it). */
+    dbLabel: (name: string) => `Database of the console: ${name}`,
+    outputLabel: "Console output",
+    outputEmpty: "No output yet. Run a command to see its reply here.",
+    alertsLabel: "Commands that were not sent",
+    dismissAlerts: "Dismiss",
+    /** A command of the output, named by its line in the editor when it was sent. */
+    lineLabel: (line: number) => `Line ${line.toLocaleString("en-US")}`,
+    /** A refusal or a malformed line: the backend's text, after the editor line. */
+    lineProblem: (line: number, detail: string) => `Line ${line.toLocaleString("en-US")}: ${detail}`,
+    moreProblems: (n: number) => `… and ${n.toLocaleString("en-US")} more`,
+    refusedNoReason: "this command is not available in the console",
+    nothingSent: "Nothing was sent.",
+    /** A batch that failed after `console_run` was called: nobody knows how far it went. */
+    maybeSent: "Part of the batch may have been sent: check the output.",
+    confirmTooMany: (lines: number, max: number) =>
+      `${lines.toLocaleString("en-US")} lines need a confirmation and at most ${max.toLocaleString("en-US")} can be listed: run them in smaller batches.`,
+    confirmLineTooLong: (chars: number, max: number) =>
+      `this line needs a confirmation and is too long to be shown whole (${chars.toLocaleString("en-US")} characters, at most ${max.toLocaleString("en-US")})`,
+    confirmTooLong: "The lines to confirm are too long to be shown whole together: run them in smaller batches.",
+    checkMismatch: "The commands could not be checked.",
+    confirmationVoid: "The text changed while the confirmation was open: run it again.",
+    runFailed: (message: string) => `Could not run: ${message}`,
+    running: (line: number) => `Running line ${line.toLocaleString("en-US")}…`,
+    runningBatch: "Running…",
+    elapsed: (ms: number) => `${ms.toLocaleString("en-US")} ms`,
+    /** Said once to a screen reader when a batch ends (the log itself is not a live region). */
+    batchDone: (commands: number, failed: number) =>
+      `${commands.toLocaleString("en-US")} ${commands === 1 ? "command" : "commands"} run${
+        failed > 0 ? `, ${failed.toLocaleString("en-US")} failed` : ""
+      }`,
+    batchCancelled: "Cancelled",
+    cancelledNote:
+      "Cancelled: the console's connection was closed. A command already sent may still have run on the server.",
+    /** Cancelled after the batch was sent, its connection already gone. */
+    cancelledSent: "Cancelled. A command already sent may still have run on the server.",
+    cancelledUnsent: "Cancelled. Nothing was sent.",
+    lostNote: "The console's connection was lost. The next command opens a new one.",
+    reopenedNote: (name: string) => `New console connection on ${name}.`,
+    droppedNote: (n: number) =>
+      `The oldest output was dropped (${n.toLocaleString("en-US")} ${n === 1 ? "command" : "commands"}) to keep the console light.`,
+    /** Reply types, shown beside each reply. */
+    types: {
+      nil: "nil",
+      int: "integer",
+      simple: "status",
+      bulk: "bulk string",
+      error: "error",
+      array: "array",
+      unknown: "unknown type",
+    },
+    typeWithSize: (type: string, size: string) => `${type} · ${size}`,
+    bulkSize: (bytes: number) => `${bytes.toLocaleString("en-US")} ${bytes === 1 ? "byte" : "bytes"}`,
+    arraySize: (items: number) => `${items.toLocaleString("en-US")} ${items === 1 ? "item" : "items"}`,
+    /** redis-cli's own wording for the replies (English, like the tool). */
+    reply: {
+      nil: "(nil)",
+      integer: (n: string) => `(integer) ${n}`,
+      error: (text: string) => `(error) ${text}`,
+      emptyArray: "(empty array)",
+      unknown: "(reply of an unknown type, not shown)",
+      tooDeep: "(nested reply not shown: too many levels)",
+      more: (n: number) => `… ${n.toLocaleString("en-US")} more`,
+      moreUnknown: "… more (truncated)",
+      textCut: " … (truncated)",
+      bulkCut: (bytes: number) => ` … (truncated, ${bytes.toLocaleString("en-US")} bytes in all)`,
+      replyCut: "… the rest of this reply is not shown (too long)",
+    },
+    confirm: {
+      dangerous: "Dangerous: server-wide or destructive",
+      /** A long batch lists the lines to confirm (all of them) and counts the others. */
+      onlyFlagged: (shown: number, total: number) =>
+        `Only the ${shown.toLocaleString("en-US")} ${shown === 1 ? "line" : "lines"} to confirm ${shown === 1 ? "is" : "are"} listed; ${total.toLocaleString("en-US")} lines would be sent in all.`,
+      /** In a long line that needs no confirmation: what its middle leaves out. */
+      cut: (chars: number) => ` … [${chars.toLocaleString("en-US")} characters not shown] … `,
     },
   },
   selectPrompt: "Select a connection or create a new one",
