@@ -19,14 +19,16 @@
 #    the quarantine attribute a browser download sets.
 # 4. Only when 1 and 2 passed: the app is opened (`open`, like a double click); a window
 #    within 30 s (System Events, which needs the Accessibility permission GitHub's macOS
-#    runners give osascript); still running <seconds> (default 20) later; screenshot
+#    runners give osascript); its stdout and stderr in the files read below (lsof); still
+#    running <seconds> (default 20) later; screenshot
 #    (screencapture); AppleScript `quit` -> the process ends within 10 s. That quit is a
 #    native terminate:, which does NOT go through close_gate (#526): it shows that the app
 #    ends, not that its session is saved. app.db exists. Second launch: the menu item
 #    "Quit TableMax" (ours, which menu.rs sends through close_gate) -> the process ends
 #    before close_gate's 2 s fallback (the page answered; whether it wrote anything is not
 #    visible from here). The quarantined copy is opened as a user would: whether macOS
-#    started it and the text of its dialog are recorded (info), with a second screenshot.
+#    showed its window and the texts of the dialogs on screen are recorded (info), with a
+#    second screenshot.
 #    Last: no crash report in ~/Library/Logs/DiagnosticReports, no Rust panic in the output.
 # 5. The README's `xattr -dr com.apple.quarantine` removes the attribute from the copy.
 # Processes it started are stopped on the way out; the data directory is left in place.
@@ -242,7 +244,7 @@ check_bundle() {
   if [[ "$v" == "$IDENTIFIER" ]]; then ok "code signing identifier $v"
   else fail "code signing identifier is '$v', expected '$IDENTIFIER'"; fi
   info "codesign -dv: $(one_line "$(grep -E '^(Format|CodeDirectory|TeamIdentifier|Runtime Version)' <<<"$details")")"
-  req="$(codesign -d -r- "$APP" 2>&1 | sed -n 's/^designated => //p')"
+  req="$(codesign -d -r- "$APP" 2>&1 | sed -n 's/^.*designated => //p')"
   info "designated requirement: ${req:-none} (ad hoc: the hash of this build, so the Keychain takes each build for another app)"
 
   # One executable, two architectures, two different slices.
@@ -394,6 +396,47 @@ end tell
 EOF
 }
 
+# The texts of every window on screen but Finder's and the Dock's, by process: Gatekeeper's
+# dialog, whichever process shows it.
+dialog_script() {
+  cat <<'APPLESCRIPT'
+tell application "System Events"
+  set out to ""
+  repeat with p in (every process whose name is not "Finder" and name is not "Dock")
+    try
+      if (count windows of p) > 0 then
+        repeat with w in (windows of p)
+          repeat with e in (entire contents of w)
+            try
+              if role of e is "AXStaticText" then set out to out & (name of p) & ": " & (value of e as text) & " / "
+            end try
+          end repeat
+        end repeat
+      end if
+    end try
+  end repeat
+  return out
+end tell
+APPLESCRIPT
+}
+
+# capture_check <name>: the app's stdout and stderr are the files the panic check reads.
+capture_check() {
+  local fds out err
+  if ! command -v lsof >/dev/null 2>&1; then
+    fail "$1: lsof is missing: cannot see where the app's output goes, the panic check would be blind"
+    return
+  fi
+  fds="$(lsof -a -p "$PID" -d 1,2 -Fn 2>/dev/null)"
+  out="$(awk '/^f/ { fd = substr($0, 2) } /^n/ && fd == "1" { print substr($0, 2) }' <<<"$fds")"
+  err="$(awk '/^f/ { fd = substr($0, 2) } /^n/ && fd == "2" { print substr($0, 2) }' <<<"$fds")"
+  if [[ -n "$out" && -n "$err" && "$out" -ef "$WORK/$1.out" && "$err" -ef "$WORK/$1.err" ]]; then
+    ok "$1: the app's stdout and stderr go to the files the panic check reads (lsof)"
+  else
+    fail "$1: the app's stdout and stderr are '${out:-?}' and '${err:-?}' (lsof), not the files the panic check reads"
+  fi
+}
+
 # launch <name>: opens the app and waits for its window; sets PID.
 launch() {
   local start out rc win="" err="" count title size
@@ -435,6 +478,7 @@ launch() {
   fi
   IFS='|' read -r count title size <<<"$win"
   ok "$1: window shown $(since "$start")s after open (System Events: $count window(s), the first named '$title', $size)"
+  capture_check "$1"
 }
 
 launch_checks() {
@@ -500,43 +544,43 @@ launch_checks() {
   fi
 
   # The quarantined copy, opened as a user would after a download (recorded, not judged).
+  # `open` waits while Gatekeeper's dialog is up. App Translocation runs a quarantined app
+  # from a random path, where its process can exist, held, without any window: only a window
+  # shows that macOS let it start.
   if [[ -d "$QAPP" ]]; then
-    out="$(bounded 30 open "$QAPP" 2>&1)"
-    info "open on the quarantined copy: exit $? $(one_line "$out")"
+    out="$(bounded 15 open "$QAPP" 2>&1)"
+    rc=$?
+    if [[ $rc -eq 124 ]]; then info "open on the quarantined copy was still waiting 15s later (stopped)"
+    else info "open on the quarantined copy: exit $rc $(one_line "$out")"; fi
     start="$(now)"
-    pid="" dialog=""
+    pid="" win="" dialog=""
     while less_than "$(since "$start")" "$GATEKEEPER_WAIT"; do
-      # App Translocation runs a quarantined app from a random path: match the bundle's end.
       pid="$(pids_of "$PRODUCT.app/Contents/MacOS/$EXE_NAME" | head -1)"
-      [[ -n "$pid" ]] && break
-      dialog="$(bounded 15 osascript -e 'tell application "System Events"
-  set out to ""
-  repeat with w in windows of process "CoreServicesUIAgent"
-    repeat with t in static texts of w
-      set out to out & (value of t as text) & " / "
-    end repeat
-  end repeat
-  return out
-end tell' 2>/dev/null)"
+      if [[ -n "$pid" ]]; then
+        win="$(bounded 15 osascript -e "$(window_script "$pid")" 2>/dev/null)"
+        [[ "$win" == [1-9]* ]] && break
+        win=""
+      fi
+      dialog="$(bounded 30 osascript -e "$(dialog_script)" 2>/dev/null)"
       [[ -n "$dialog" ]] && break
       sleep 1
     done
-    if [[ -n "$pid" ]]; then
-      STARTED="$STARTED $pid"
-      info "macOS started the quarantined copy ($(ps -o args= -p "$pid" 2>/dev/null)): Gatekeeper did not block it on this runner"
-      stop "$pid"
-    elif [[ -n "$dialog" ]]; then
-      info "macOS did not start the quarantined copy: it showed a dialog $(since "$start")s after open (expected for an ad hoc signed app that is not notarised)"
+    [[ -n "$pid" ]] && STARTED="$STARTED $pid"
+    if [[ -n "$win" ]]; then
+      info "macOS started the quarantined copy and showed its window ($(ps -o args= -p "$pid" 2>/dev/null)): Gatekeeper did not block it on this runner"
+    elif [[ -n "$pid" ]]; then
+      info "macOS showed no window of the quarantined copy; its process is held ($(ps -o args= -p "$pid" 2>/dev/null))"
     else
-      info "macOS did not start the quarantined copy within ${GATEKEEPER_WAIT}s, and System Events found no dialog"
+      info "macOS showed no window of the quarantined copy, and started no process of it"
     fi
-    info "Gatekeeper's dialog: ${dialog:-none found (System Events, process CoreServicesUIAgent)}"
+    info "dialog on screen: ${dialog:-none found by System Events}"
     if [[ -n "$SHOT" ]]; then
       shot_q="${SHOT%.png}-quarantined.png"
       if bounded 30 screencapture -x "$shot_q" >/dev/null 2>&1 && [[ -s "$shot_q" ]]; then
         info "screenshot after opening the quarantined copy: $shot_q"
       fi
     fi
+    [[ -n "$pid" ]] && stop "$pid"
   fi
 
   # Last, so that a report of a crash at quit had time to be written.

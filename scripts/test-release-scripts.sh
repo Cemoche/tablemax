@@ -590,7 +590,7 @@ for a; do
         echo "TeamIdentifier=not set"
       } >&2
       exit 0 ;;
-    -r-) echo 'designated => cdhash H"0123456789abcdef0123456789abcdef01234567"'; exit 0 ;;
+    -r-) echo '# designated => cdhash H"0123456789abcdef0123456789abcdef01234567"'; exit 0 ;;
   esac
 done
 exit 1
@@ -702,7 +702,7 @@ stub osascript <<'EOF'
 #!/bin/sh
 s="$2"
 case "$s" in
-  *CoreServicesUIAgent*) echo "“TableMax” Not Opened / Apple could not verify “TableMax” is free of malware." ;;
+  *AXStaticText*) echo "CoreServicesUIAgent: “TableMax” Not Opened / CoreServicesUIAgent: Apple could not verify “TableMax” is free of malware. / " ;;
   *"click menu item"*)
     pid="$(cat "$STUB_STATE/app.pid")"
     (sleep "${STUB_MENU_QUIT_DELAY:-0.2}"; kill "$pid") </dev/null >/dev/null 2>&1 & ;;
@@ -710,6 +710,14 @@ case "$s" in
   *"count windows"*) echo "1|TableMax|1400x900" ;;
   *) exit 1 ;;
 esac
+EOF
+# lsof -a -p <pid> -d 1,2 -Fn: where the process's stdout and stderr go (/proc on Linux).
+stub lsof <<'EOF'
+#!/bin/sh
+while [ $# -gt 0 ]; do [ "$1" = -p ] && pid="$2"; shift; done
+o="$(readlink "/proc/$pid/fd/1")" e="$(readlink "/proc/$pid/fd/2")"
+[ "${STUB_LSOF_DEVNULL:-0}" = 1 ] && o=/dev/null e=/dev/null
+printf 'p%s\nf1\nn%s\nf2\nn%s\n' "$pid" "$o" "$e"
 EOF
 stub screencapture <<'EOF'
 #!/bin/sh
@@ -781,11 +789,12 @@ for needle in "ok   TableMax_1.2.3_universal.dmg attached read-only" \
   "ok   the arm64 slice needs macOS 13.3 or later (vtool)" "ok   the x86_64 slice needs macOS 13.3 or later (vtool)" \
   "ok   the arm64 slice links 3 libraries, all under /System/Library or /usr/lib" \
   "ok   the x86_64 slice has no LC_RPATH" "ok   no other Mach-O file in the bundle" \
-  "info designated requirement: cdhash" "info spctl --assess --type execute, the quarantined copy" \
+  "info designated requirement: cdhash H\"0123456789abcdef0123456789abcdef01234567\"" "info spctl --assess --type execute, the quarantined copy" \
   "window shown" "ok   still running 1s after its window showed" "ok   screenshot $M/shots/arm64.png (1920x1080)" \
   "after AppleScript quit" "ok   data written:" "ok   menu 'Quit TableMax'" \
-  "before close_gate's 2s fallback" "info macOS did not start the quarantined copy" \
-  "info Gatekeeper's dialog: “TableMax” Not Opened" \
+  "before close_gate's 2s fallback" "ok   first launch: the app's stdout and stderr go to the files the panic check reads (lsof)" \
+  "info macOS showed no window of the quarantined copy, and started no process of it" \
+  "info dialog on screen: CoreServicesUIAgent: “TableMax” Not Opened" \
   "ok   the README's xattr -dr com.apple.quarantine removed the attribute" \
   "ok   no crash report" "ok   no Rust panic"; do
   [[ "$out" == *"$needle"* ]] || missing+=" [$needle]"
@@ -885,6 +894,8 @@ if [[ $rc -eq 1 && "$out" == *"FAIL crash report of the app: "*"tablemax-2026-12
 else
   fail "macOS smoke: a crash report, a panic in the output and a failed screenshot each fail (exit $rc, output: $out)"
 fi
+mac_expect "macOS smoke: output that does not reach the files the panic check reads fails" 1 \
+  "FAIL first launch: the app's stdout and stderr are '/dev/null' and '/dev/null' (lsof)" STUB_LSOF_DEVNULL=1 -- "$DMG" 1.2.3 1
 mac_expect "macOS smoke: a menu Quit that waits for close_gate's fallback fails" 1 \
   "at or past close_gate's 2s fallback" STUB_MENU_QUIT_DELAY=2.3 -- "$DMG" 1.2.3 1
 
