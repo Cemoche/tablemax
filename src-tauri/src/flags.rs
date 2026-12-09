@@ -1,6 +1,7 @@
 //! Experimental features, switched on by the `TABLEMAX_EXPERIMENTAL` environment variable
-//! (a comma-separated list such as `mongodb,redis,sqlserver`). Until MongoDB, Redis or
-//! SQL Server leaves this state it exists for the user only when the variable names it.
+//! (a comma-separated list such as `mongodb,redis,sqlserver,clickhouse`). Until MongoDB,
+//! Redis, SQL Server or ClickHouse leaves this state it exists for the user only when the
+//! variable names it.
 
 use serde::Serialize;
 
@@ -28,6 +29,21 @@ pub fn ensure_sqlserver_enabled(enabled: bool) -> AppResult<()> {
             ErrorKind::Invalid,
             format!(
                 "SQL Server support is experimental and switched off; set {ENV_VAR}=sqlserver to use it"
+            ),
+        ))
+    }
+}
+
+/// Refuses a ClickHouse connection while the feature is off (`enabled` is
+/// `experimental("clickhouse")`).
+pub fn ensure_clickhouse_enabled(enabled: bool) -> AppResult<()> {
+    if enabled {
+        Ok(())
+    } else {
+        Err(AppError::new(
+            ErrorKind::Invalid,
+            format!(
+                "ClickHouse support is experimental and switched off; set {ENV_VAR}=clickhouse to use it"
             ),
         ))
     }
@@ -67,6 +83,7 @@ pub fn ensure_redis_enabled(enabled: bool) -> AppResult<()> {
 #[serde(rename_all = "camelCase")]
 pub struct AppFlags {
     pub sqlserver: bool,
+    pub clickhouse: bool,
     pub mongodb: bool,
     pub redis: bool,
 }
@@ -74,6 +91,7 @@ pub struct AppFlags {
 pub fn app_flags() -> AppFlags {
     AppFlags {
         sqlserver: experimental("sqlserver"),
+        clickhouse: experimental("clickhouse"),
         mongodb: experimental("mongodb"),
         redis: experimental("redis"),
     }
@@ -158,14 +176,56 @@ mod tests {
             err.message
         );
         let wire = serde_json::to_value(AppFlags {
-            sqlserver: false,
-            mongodb: false,
             redis: true,
+            ..Default::default()
         })
         .unwrap();
         assert_eq!(
             wire,
-            serde_json::json!({"sqlserver": false, "mongodb": false, "redis": true})
+            serde_json::json!({
+                "sqlserver": false, "clickhouse": false, "mongodb": false, "redis": true
+            })
         );
+    }
+
+    #[test]
+    fn clickhouse_flag() {
+        assert!(experimental_in(Some("mongodb,clickhouse"), "clickhouse"));
+        assert!(experimental_in(Some(" clickhouse "), "clickhouse"));
+        assert!(!experimental_in(Some("mongodb"), "clickhouse"));
+        assert!(!experimental_in(None, "clickhouse"));
+        // The name is exact: not a prefix, not another spelling.
+        assert!(!experimental_in(
+            Some("clickhouse2,clickHouse,click-house,ch"),
+            "clickhouse"
+        ));
+        assert!(ensure_clickhouse_enabled(true).is_ok());
+        let err = ensure_clickhouse_enabled(false).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Invalid);
+        assert_eq!(
+            err.message,
+            "ClickHouse support is experimental and switched off; \
+             set TABLEMAX_EXPERIMENTAL=clickhouse to use it"
+        );
+    }
+
+    /// The flags as the frontend reads them (`AppFlags` in `src/lib/types.ts`): from the
+    /// environment, and every experimental feature off by default.
+    #[test]
+    fn app_flags_wire() {
+        let flags = app_flags();
+        assert_eq!(flags.clickhouse, experimental("clickhouse"));
+        let wire = serde_json::to_value(flags).unwrap();
+        assert_eq!(wire["clickhouse"], flags.clickhouse);
+        assert_eq!(wire["mongodb"], flags.mongodb);
+        let off = serde_json::to_value(AppFlags::default()).unwrap();
+        let off = off.as_object().unwrap();
+        assert!(off.contains_key("clickhouse"));
+        assert!(off.values().all(|v| *v == serde_json::Value::Bool(false)));
+        let on = AppFlags {
+            clickhouse: true,
+            ..Default::default()
+        };
+        assert_eq!(serde_json::to_value(on).unwrap()["clickhouse"], true);
     }
 }
