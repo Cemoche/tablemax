@@ -1,5 +1,5 @@
 import type { Dialect } from "../../lib/types";
-import { isComment, isPunct, tokenize, tsqlWork, wordOf } from "./sqlLexer";
+import { clickHouseExprEdge, isComment, isPunct, tokenize, tsqlWork, wordOf } from "./sqlLexer";
 
 /** Leading keywords of a `WITH …` statement whose main part is not a SELECT. */
 const NOT_SELECT = new Set(["INSERT", "UPDATE", "DELETE", "MERGE", "VALUES", "TABLE"]);
@@ -25,9 +25,7 @@ const FOR_LOCKS = [["UPDATE"], ["SHARE"], ["NO", "KEY", "UPDATE"], ["KEY", "SHAR
 export function applyAutoLimit(sql: string, dialect: Dialect, limit: number): string {
   // T-SQL has no LIMIT: SQL Server gets `TOP (n)`.
   if (dialect === "sqlServer") return applyAutoTop(sql, limit);
-  // ClickHouse (Task 11 places the LIMIT before FORMAT / SETTINGS): until then none is added,
-  // so a clause after the last LIMIT is never cut and no subquery is touched.
-  if (dialect === "clickHouse") return sql;
+  if (dialect === "clickHouse") return applyAutoLimitClickHouse(sql, limit);
   const tokens = tokenize(sql, dialect);
   if (tokens.some((t) => !t.closed || t.executable)) return sql;
   const code = tokens.filter((t) => !isComment(t));
@@ -102,6 +100,158 @@ export function applyAutoLimit(sql: string, dialect: Dialect, limit: number): st
   if (depth !== 0 || !inMain) return sql;
 
   const insertAt = offsetAt ?? lockAt;
+  if (insertAt !== null) {
+    const at = code[insertAt].from;
+    return `${sql.slice(0, at)}LIMIT ${limit} ${sql.slice(at)}`;
+  }
+  const at = code[end - 1].to;
+  return `${sql.slice(0, at)} LIMIT ${limit}${sql.slice(at)}`;
+}
+
+/** Clauses that close a `SAMPLE k OFFSET m` (the OFFSET there is the sample's). */
+const CH_AFTER_SAMPLE = new Set(["ARRAY", "JOIN", "PREWHERE", "WHERE", "GROUP", "HAVING", "WINDOW", "QUALIFY", "ORDER", "LIMIT"]);
+/** The words the scan below looks at. */
+const CH_CLAUSES = new Set(["LIMIT", "TOP", "FETCH", "UNION", "INTERSECT", "EXCEPT", "SAMPLE", "OFFSET", "SETTINGS", "FORMAT", "INTO"]);
+/** Words that end a `LIMIT n [OFFSET m]` without a BY: it limits the statement. */
+const CH_LIMIT_END = new Set(["LIMIT", "SETTINGS", "FORMAT", "INTO", "UNION", "EXCEPT", "INTERSECT", "WITH"]);
+
+/**
+ * ClickHouse: adds `LIMIT <limit>` to a top-level `SELECT` (or `WITH … SELECT`) that has none,
+ * where the server accepts it (checked on ClickHouse 25.8: `clickhouseCorpus.json`):
+ *
+ * - before the statement's tail clauses, the first of `OFFSET m` (a bare OFFSET: `LIMIT n
+ *   OFFSET m` is the same rows, capped), `SETTINGS …`, `INTO OUTFILE …` and `FORMAT <name>`
+ *   (both orders FORMAT / SETTINGS are valid; a LIMIT after either is a syntax error); else
+ *   after the last token of code, so trailing comments and a final `;` stay where they are;
+ * - `LIMIT k BY …` (with its own `OFFSET`) is not a limit; any other depth-0 `LIMIT`, a `TOP`,
+ *   a `FETCH` or `OFFSET m ROWS` keeps the statement unchanged;
+ * - a `UNION`, `INTERSECT` or `EXCEPT` (not `* EXCEPT (…)`, a column list) keeps it unchanged:
+ *   the server binds a trailing LIMIT to the LAST select only, which would not cap the result;
+ * - `format`, `settings`, `offset` and `limit` can be names (`SELECT format FROM t`): such a
+ *   word is a clause after the end of an expression (a name, number, string, `)`…) and, for
+ *   FORMAT / SETTINGS, with the clause's shape after it (`FORMAT <name>` at the end or before
+ *   SETTINGS, `SETTINGS <name> =`); it is a name after an operator, a `,` or a word that starts
+ *   an expression (`BY`, `WHERE`, `+`…). When that cannot be told (`GROUP BY ALL offset`,
+ *   `SELECT DISTINCT format JSON`) the statement is left alone. The OFFSET of `SAMPLE k
+ *   OFFSET m` is the sample's.
+ * Only depth-0 words count (a LIMIT, SETTINGS or FORMAT in a subquery changes nothing);
+ * anything else not a SELECT (`EXPLAIN`, `SHOW`, `DESCRIBE`, `EXISTS`, `INSERT … SELECT`), an
+ * unbalanced parenthesis, several statements or a string, name or comment not closed: unchanged.
+ */
+function applyAutoLimitClickHouse(sql: string, limit: number): string {
+  const tokens = tokenize(sql, "clickHouse");
+  if (tokens.some((t) => !t.closed)) return sql;
+  const code = tokens.filter((t) => !isComment(t));
+  let end = code.length;
+  if (end > 0 && isPunct(sql, code[end - 1], ";")) end--;
+  if (end === 0) return sql;
+  const w = (i: number) => (i >= 0 && i < end ? wordOf(sql, code[i]) : "");
+  const p = (i: number, ch: string) => i >= 0 && i < end && isPunct(sql, code[i], ch);
+  const first = w(0);
+  if (first !== "SELECT" && first !== "WITH") return sql;
+
+  const depth: number[] = [];
+  let d = 0;
+  for (let i = 0; i < end; i++) {
+    if (p(i, ";")) return sql;
+    if (p(i, ")") && --d < 0) return sql;
+    depth[i] = d;
+    if (p(i, "(")) d++;
+  }
+  if (d !== 0) return sql;
+  const top = (i: number) => i >= 0 && i < end && depth[i] === 0;
+  const isName = (i: number) => i < end && (code[i].kind === "word" || code[i].kind === "qident");
+  /** `SETTINGS <name> =` starts at `i`. */
+  const settingsAt = (i: number) => w(i) === "SETTINGS" && code[i + 1]?.kind === "word" && p(i + 2, "=");
+
+  let select = first === "SELECT" ? 0 : -1;
+  let insertAt: number | null = null;
+  let inSample = false;
+  /** Clause keywords read as names (`ORDER BY format`): they end an expression. */
+  const names = new Set<number>();
+  for (let i = 0; i < end; i++) {
+    if (!top(i) || code[i].kind !== "word") continue;
+    // A qualified name (`t.format`) or an alias (`AS settings`): a name, never a clause.
+    if (p(i - 1, ".") || p(i + 1, ".") || w(i - 1) === "AS") {
+      names.add(i);
+      continue;
+    }
+    const word = w(i);
+    if (select < 0) {
+      // Still in the WITH list: CTE bodies are in parentheses, so the first depth-0 SELECT is
+      // the main statement.
+      if (word === "SELECT") select = i;
+      else if (NOT_SELECT.has(word)) return sql;
+      continue;
+    }
+    if (i === select) continue;
+    if (CH_AFTER_SAMPLE.has(word)) inSample = false;
+    if (!CH_CLAUSES.has(word)) continue;
+    const prev = names.has(i - 1) ? "ends" : clickHouseExprEdge(sql, code[i - 1], code[i - 2]);
+    switch (word) {
+      case "LIMIT": {
+        if (prev === "starts") {
+          names.add(i); // a name: `SELECT limit FROM t`, `x + limit`
+          break;
+        }
+        // `LIMIT k [OFFSET m | , m] BY cols` limits rows per group: skip to its BY.
+        let by = -1;
+        for (let j = i + 1; j < end && by < 0; j++) {
+          if (!top(j) || code[j].kind !== "word") continue;
+          if (w(j) === "BY") by = j;
+          else if (CH_LIMIT_END.has(w(j))) break;
+        }
+        if (by < 0) return sql;
+        i = by;
+        break;
+      }
+      case "TOP":
+      case "FETCH":
+      case "UNION":
+      case "INTERSECT":
+        return sql;
+      case "EXCEPT":
+        if (!p(i - 1, "*")) return sql;
+        break;
+      case "SAMPLE":
+        inSample = true;
+        break;
+      case "OFFSET": {
+        if (inSample) break; // the sample's offset
+        if (prev === "starts") {
+          names.add(i);
+          break;
+        }
+        const v = code[i + 1];
+        if (prev === "either" || i + 1 >= end || !(v.kind === "number" || v.kind === "param" || p(i + 1, "("))) return sql;
+        for (let j = i + 1; j < end; j++) if (top(j) && ["ROW", "ROWS", "FETCH"].includes(w(j))) return sql;
+        insertAt ??= i;
+        break;
+      }
+      case "SETTINGS":
+        if (!settingsAt(i)) {
+          names.add(i);
+          break;
+        }
+        if (prev !== "ends") return sql;
+        insertAt ??= i;
+        break;
+      case "FORMAT":
+        // The clause is `FORMAT <name>`, then the end or a SETTINGS clause.
+        if (!isName(i + 1) || !(i + 2 === end || settingsAt(i + 2))) {
+          names.add(i); // a name, `format(…)`
+          break;
+        }
+        if (prev !== "ends") return sql;
+        insertAt ??= i;
+        break;
+      case "INTO":
+        if (w(i + 1) !== "OUTFILE" || prev !== "ends") return sql;
+        insertAt ??= i;
+        break;
+    }
+  }
+  if (select < 0) return sql;
   if (insertAt !== null) {
     const at = code[insertAt].from;
     return `${sql.slice(0, at)}LIMIT ${limit} ${sql.slice(at)}`;

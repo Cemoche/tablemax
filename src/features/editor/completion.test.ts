@@ -238,3 +238,50 @@ test("the completion detail of a table or view is the localized kind label (#39)
   expect(option(r, "t1").detail).toBe(strings.sidebar.kinds.table);
   expect(option(r, "v1").detail).toBe(strings.sidebar.kinds.view);
 });
+
+describe("ClickHouse", () => {
+  const chCatalog: Catalog = {
+    schema: "tablemax_test",
+    tables: [
+      table("events", ["id", "user\\id", "a`b", "a\"b"]),
+      table("we`ird\\x", ["v"]),
+      table("été", ["n"]),
+    ],
+  };
+  const ch = buildCompletionSource(chCatalog, "clickHouse");
+
+  test("completion_offers_clickhouse_functions_and_types", async () => {
+    const fns = await complete(ch, "select uniqEx|");
+    expect(labels(fns)).toContain("uniqExact");
+    expect(option(fns, "uniqExact").type).toBe("function");
+    const types = await complete(ch, "select CAST(x AS LowCard|");
+    expect(labels(types)).toContain("LowCardinality");
+    // Spelled as the server does (case-sensitive there), keywords upper-cased.
+    expect(labels(types)).toEqual(expect.arrayContaining(["DateTime64", "toStartOfHour", "PREWHERE", "SETTINGS"]));
+    expect(labels(types)).not.toContain("UNIQEXACT");
+  });
+
+  test("names are inserted in backticks only when needed, escaped like quoteIdent", async () => {
+    const r = await complete(ch, "select * from ev|");
+    expect(inserted(r, "events")).toBe("events");
+    expect(inserted(r, "we`ird\\x")).toBe("`we\\`ird\\\\x`");
+    expect(inserted(r, "été")).toBe("`été`");
+    const columns = await complete(ch, "select e.| from events e");
+    expect(inserted(columns, "user\\id")).toBe("`user\\\\id`");
+    expect(inserted(columns, "a`b")).toBe("`a\\`b`");
+  });
+
+  test("inside backticks or double quotes, backslash escapes are written", async () => {
+    const r = await complete(ch, "select * from `we|`");
+    expect(inserted(r, "we`ird\\x")).toBe("we\\`ird\\\\x");
+    const dq = await complete(ch, 'select * from events e where e."a|');
+    expect(inserted(dq, 'a"b')).toBe('a\\"b"');
+    expect(inserted(dq, "a`b")).toBe('a\\`b"');
+  });
+
+  test("a quoted name with escapes resolves to its table (identName decodes them)", async () => {
+    expect(labels(await complete(ch, "select t.| from `we\\`ird\\\\x` t"))).toEqual(["v"]);
+    expect(labels(await complete(ch, "select t.| from `\\xC3\\xA9t\\xC3\\xA9` t"))).toEqual(["n"]);
+    expect(labels(await complete(ch, 'select t.| from "\\x65vents" t'))).toEqual(["id", "user\\id", "a`b", 'a"b']);
+  });
+});
