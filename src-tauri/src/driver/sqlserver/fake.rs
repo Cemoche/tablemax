@@ -1,0 +1,206 @@
+//! A scripted TDS server for the driver's unit tests, on an in-memory stream.
+//!
+//! It logs in without TLS: the test client asks for `EncryptionLevel::NotSupported`, which
+//! the driver itself never does (`connect::tls_settings`), and its stream guard is told
+//! the login is done up front, as it would refuse such a server. Answers are built byte
+//! by byte from MS-TDS (pre-login, LOGINACK, DONE, ERROR, COLMETADATA, ROW).
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use tiberius::{AuthMethod, Client, Config, EncryptionLevel};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, DuplexStream};
+use tokio_util::compat::TokioAsyncReadCompatExt;
+
+use super::SqlServerSession;
+use super::connect::ServerInfo;
+use super::guard::tests::{packet, prelogin_answer};
+use super::guard::{ENCRYPT_NOT_SUP, Guarded, Watch};
+
+/// The test login's password: never in an error, a `Debug` or a log.
+pub(crate) const PASSWORD: &str = "fake-S3cret-pw";
+
+/// TDS packet types the client sends.
+pub(crate) const PRELOGIN: u8 = 0x12;
+pub(crate) const LOGIN7: u8 = 0x10;
+
+/// Reads one client message, all its packets: its packet type and payload.
+pub(crate) async fn read_message(
+    s: &mut (impl AsyncRead + Unpin),
+) -> std::io::Result<(u8, Vec<u8>)> {
+    let mut payload = Vec::new();
+    loop {
+        let mut header = [0u8; 8];
+        s.read_exact(&mut header).await?;
+        let length = usize::from(u16::from_be_bytes([header[2], header[3]]));
+        let mut body = vec![0u8; length.saturating_sub(8)];
+        s.read_exact(&mut body).await?;
+        payload.extend_from_slice(&body);
+        if header[1] & 0x01 != 0 {
+            return Ok((header[0], payload));
+        }
+    }
+}
+
+fn utf16(text: &str) -> Vec<u8> {
+    text.encode_utf16().flat_map(u16::to_le_bytes).collect()
+}
+
+fn b_varchar(text: &str) -> Vec<u8> {
+    let mut out = vec![text.encode_utf16().count() as u8];
+    out.extend(utf16(text));
+    out
+}
+
+fn us_varchar(text: &str) -> Vec<u8> {
+    let mut out = (text.encode_utf16().count() as u16).to_le_bytes().to_vec();
+    out.extend(utf16(text));
+    out
+}
+
+/// A DONE token (`status`: 0 final, 0x02 error, 0x10 count).
+fn done(status: u16, rows: u64) -> Vec<u8> {
+    let mut out = vec![0xFD];
+    out.extend_from_slice(&status.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&rows.to_le_bytes());
+    out
+}
+
+/// An ERROR token.
+pub(crate) fn error_token(code: u32, line: u32, message: &str) -> Vec<u8> {
+    let mut body = code.to_le_bytes().to_vec();
+    body.extend_from_slice(&[1, 16]);
+    body.extend(us_varchar(message));
+    body.extend(b_varchar("fake"));
+    body.extend(b_varchar(""));
+    body.extend_from_slice(&line.to_le_bytes());
+    let mut out = vec![0xAA];
+    out.extend_from_slice(&(body.len() as u16).to_le_bytes());
+    out.extend(body);
+    out
+}
+
+/// The answer to a login: LOGINACK then DONE.
+pub(crate) fn login_answer() -> Vec<u8> {
+    let mut body = vec![1u8];
+    body.extend_from_slice(&0x7400_0004u32.to_be_bytes());
+    body.extend(b_varchar("Microsoft SQL Server"));
+    body.extend_from_slice(&[16, 0, 0x03, 0xE8]);
+    let mut tokens = vec![0xAD];
+    tokens.extend_from_slice(&(body.len() as u16).to_le_bytes());
+    tokens.extend(body);
+    tokens.extend(done(0, 0));
+    packet(4, &tokens)
+}
+
+/// The answer to a login refused with error `code` (the server's `message`).
+pub(crate) fn login_refused(code: u32, message: &str) -> Vec<u8> {
+    let mut tokens = error_token(code, 1, message);
+    tokens.extend(done(0x02, 0));
+    packet(4, &tokens)
+}
+
+/// A response with nothing in it.
+pub(crate) fn done_answer() -> Vec<u8> {
+    packet(4, &done(0, 0))
+}
+
+/// A response that is a server error.
+pub(crate) fn error_answer(code: u32, line: u32, message: &str) -> Vec<u8> {
+    let mut tokens = error_token(code, line, message);
+    tokens.extend(done(0x02, 0));
+    packet(4, &tokens)
+}
+
+/// A response of one result set per slice, one `int` column `n`.
+pub(crate) fn int_sets_answer(sets: &[&[i32]]) -> Vec<u8> {
+    let mut tokens = Vec::new();
+    for (i, values) in sets.iter().enumerate() {
+        tokens.push(0x81);
+        tokens.extend_from_slice(&1u16.to_le_bytes());
+        tokens.extend_from_slice(&0u32.to_le_bytes());
+        tokens.extend_from_slice(&0x0001u16.to_le_bytes());
+        tokens.extend_from_slice(&[0x26, 4]);
+        tokens.extend(b_varchar("n"));
+        for v in values.iter() {
+            tokens.extend_from_slice(&[0xD1, 4]);
+            tokens.extend_from_slice(&v.to_le_bytes());
+        }
+        let more = if i + 1 < sets.len() { 0x01 } else { 0 };
+        tokens.extend(done(0x10 | more, values.len() as u64));
+    }
+    packet(4, &tokens)
+}
+
+/// What a fake SQL Server 2022 reports.
+pub(crate) fn server_info() -> ServerInfo {
+    ServerInfo {
+        product_version: "16.0.1000.6".into(),
+        major: 16,
+        engine_edition: 3,
+    }
+}
+
+/// A login on the fake server answered with `answer`: the client (or tiberius' error),
+/// and the server's end of the stream.
+pub(crate) async fn login(
+    answer: Vec<u8>,
+) -> (
+    Result<super::conn::TdsClient, tiberius::error::Error>,
+    DuplexStream,
+) {
+    let (near, mut far) = tokio::io::duplex(1 << 20);
+    let watch = Arc::new(Watch::default());
+    watch.logged_in();
+    let mut config = Config::new();
+    config.encryption(EncryptionLevel::NotSupported);
+    config.authentication(AuthMethod::sql_server("sa", PASSWORD));
+    let serve = async {
+        let (kind, _) = read_message(&mut far).await.unwrap();
+        assert_eq!(kind, PRELOGIN);
+        far.write_all(&prelogin_answer(ENCRYPT_NOT_SUP)).await.unwrap();
+        let (kind, _) = read_message(&mut far).await.unwrap();
+        assert_eq!(kind, LOGIN7);
+        far.write_all(&answer).await.unwrap();
+    };
+    let login = Client::connect(config, Guarded::new(Box::new(near), watch).compat());
+    let (client, ()) = tokio::join!(login, serve);
+    (client, far)
+}
+
+/// A client logged in to the fake server, and the server's end of the stream.
+pub(crate) async fn client() -> (super::conn::TdsClient, DuplexStream) {
+    let (client, far) = login(login_answer()).await;
+    (client.expect("fake login"), far)
+}
+
+/// A session logged in to the fake server, and the server's end of the stream.
+pub(crate) async fn session() -> (SqlServerSession, DuplexStream) {
+    let (client, far) = client().await;
+    (SqlServerSession::new(client, server_info()), far)
+}
+
+/// A server that answers each request with the next canned answer, recording what it got.
+pub(crate) struct Script(tokio::task::JoinHandle<Vec<(u8, Vec<u8>)>>);
+
+impl Script {
+    pub(crate) fn run(mut far: DuplexStream, answers: Vec<Vec<u8>>) -> Script {
+        Script(tokio::spawn(async move {
+            let mut received = Vec::new();
+            for answer in answers {
+                received.push(read_message(&mut far).await.expect("a request"));
+                far.write_all(&answer).await.unwrap();
+            }
+            received
+        }))
+    }
+
+    /// Every request the server got, once it answered them all.
+    pub(crate) async fn finish(self) -> Vec<(u8, Vec<u8>)> {
+        tokio::time::timeout(Duration::from_secs(5), self.0)
+            .await
+            .expect("every canned answer was asked for")
+            .unwrap()
+    }
+}
