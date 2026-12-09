@@ -22,7 +22,7 @@ import { useConsoleRuns } from "./consoleRuns";
 import { useDiagramGraphs } from "./diagramGraphs";
 import { useFlags } from "./flags";
 import { type GridView, type TrailEntry, useGridViews } from "./gridViews";
-import { type StructureCommit, setTabWorkspaceLookup, usePendingChanges } from "./pendingChanges";
+import { type StructureCommit, setTabLookup, usePendingChanges } from "./pendingChanges";
 import { useQueryRuns } from "./queryRuns";
 
 export type Tab =
@@ -1681,11 +1681,14 @@ usePendingChanges.subscribe((state, prev) => {
   }
 });
 
-// The pending changes store asks which workspace a tab belongs to (it cannot import this one).
-setTabWorkspaceLookup((tabId) => {
-  const { workspaces } = useWorkspaces.getState();
+// The pending changes store asks where a tab is (it cannot import this one).
+setTabLookup((tabId) => {
+  for (const w of useWorkspaces.getState().workspaces) {
+    const t = w.tabs.find((x) => x.id === tabId);
+    if (t) return { workspaceId: w.id, title: t.title, pane: paneIn(w, t) };
+  }
   // A tab of no workspace is closed: its leftovers belong to none.
-  return workspaces.find((w) => w.tabs.some((t) => t.id === tabId))?.id ?? "";
+  return null;
 });
 
 /**

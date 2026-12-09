@@ -21,7 +21,7 @@ import {
   refusedChange,
   refusedEntry,
   rowKeyId,
-  setTabWorkspaceLookup,
+  setTabLookup,
   tableKey,
   usePendingChanges,
   useTableRevision,
@@ -933,6 +933,22 @@ describe("structure drafts", () => {
     expect(s().applied[T]).toBe(1);
     expect(s().awaitingReload[T]).toBe(true);
     expect(s().structureCommits[T]).toBeUndefined();
+    // Something was written: flagged, so that no view says "nothing was written".
+    expect(s().partlyApplied(T)).toBe(true);
+    expect(s().partlyApplied("other tab")).toBe(false);
+    // The flag is that error's: a new change, which clears the error, clears it.
+    s().pageSettled(T, s().epochOf(T), true);
+    editNote({ nullable: false });
+    expect(s().tabs[T].error).toBeNull();
+    expect(s().partlyApplied(T)).toBe(false);
+    // And another error is not a partial one.
+    vi.mocked(ipc.structureApply).mockResolvedValueOnce(
+      outcome({ applied: false, failedIndex: 0, error: { kind: "query", message: "duplicate" }, committed: 0 }),
+    );
+    await commit();
+    expect(s().tabs[T].error).toBe(strings.structureEdit.store.statementFailed(1, "duplicate"));
+    expect(s().partlyApplied(T)).toBe(false);
+    s().discard(T);
   });
 
   test("discard_and_drop_forget_the_draft", async () => {
@@ -964,6 +980,8 @@ describe("structure drafts", () => {
     await act(() => commit());
     expect(hook.result.current).toBe(1);
     expect(s().structureCommits[T]).toEqual({ seq: expect.any(Number), workspaceId: "w1", object: obj, ops });
+    // The table under its new name is read from the database too, never from a cache.
+    expect(s().revisions[tableKey("w1", { schema: "public", name: "lines" })]).toBe(1);
     const first = s().structureCommits[T].seq;
     // Another table, another workspace: their own revisions.
     expect(s().revisions[tableKey("w1", orders)]).toBeUndefined();
@@ -1165,12 +1183,19 @@ describe("structure drafts", () => {
   test("row changes of the table in another tab and a structure commit exclude each other", async () => {
     twoOps();
     // Tabs of the same workspace, except `far`.
-    setTabWorkspaceLookup((tabId) => (tabId === "far" ? "w2" : "w1"));
+    setTabLookup((tabId) => ({
+      workspaceId: tabId === "far" ? "w2" : "w1",
+      title: tabId === "tab2" ? `lines${String.fromCharCode(0x202e)}` : "order_lines",
+      pane: tabId === "tab2" ? 1 : 0,
+    }));
     try {
       s().toggleDelete("far", obj, key(1));
       s().toggleDelete("tab2", obj, key(1));
       await expect(commit()).resolves.toBe(false);
-      expect(s().tabs[T].refusal).toBe(strings.structureEdit.changes.rowChangesElsewhere);
+      // The tab holding them is named (its title shown inert), and that it is in the other pane.
+      expect(s().tabs[T].refusal).toBe(
+        strings.structureEdit.changes.rowChangesElsewhere("lines\\xe2\\x80\\xae", true),
+      );
       expect(ipc.structureApply).not.toHaveBeenCalled();
       // Nothing was dropped on either side.
       expect(s().rowCount("tab2")).toBe(1);
@@ -1195,7 +1220,7 @@ describe("structure drafts", () => {
       s().discard("tab2");
       expect(s().toggleDelete("tab2", obj, key(1))).toBe(true);
     } finally {
-      setTabWorkspaceLookup(() => undefined);
+      setTabLookup(() => undefined);
     }
   });
 
@@ -1206,7 +1231,8 @@ describe("structure drafts", () => {
     await commit();
     s().toggleDelete("tab2", obj, key(1));
     await expect(s().confirmCommit(T)).resolves.toBe(false);
-    expect(s().tabs[T].refusal).toBe(strings.structureEdit.changes.rowChangesElsewhere);
+    // Where the tabs are is not known here: the message names none.
+    expect(s().tabs[T].refusal).toBe(strings.structureEdit.changes.rowChangesElsewhere(null, false));
     expect(ipc.structureApply).toHaveBeenCalledTimes(1);
     expect(s().confirming[T]).toBeUndefined();
   });

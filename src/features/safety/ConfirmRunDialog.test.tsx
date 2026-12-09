@@ -271,3 +271,37 @@ test("without the console's props the dialog is as before", () => {
   expect(items.map((i) => i.querySelector("span")?.textContent)).toEqual([1, 2, 3].map((n) => strings.safety.statementLabel(n)));
   for (const item of items) expect(item).not.toHaveAttribute("data-dangerous");
 });
+
+test("a statement with hidden or reordering characters shows them as marked escapes, never raw", () => {
+  const rlo = String.fromCharCode(0x202e);
+  const zwsp = String.fromCharCode(0x200b);
+  const { container } = render(
+    <ConfirmRunDialog
+      connectionName="Shop DB"
+      envTag="prod"
+      statements={[`DROP TABLE "${rlo}sresu"`, `select 1 -- pa${zwsp}id`, "select 2"]}
+      flagged={[0]}
+      onRun={vi.fn()}
+      onCancel={vi.fn()}
+    />,
+  );
+  const dialog = screen.getByRole("dialog");
+  // Neither character is in the dialog: the decisive question shows nothing reordered or unseen.
+  expect(dialog.textContent).not.toContain(rlo);
+  expect(dialog.textContent).not.toContain(zwsp);
+  const items = Array.from(container.querySelectorAll("li pre")).map((pre) => pre.textContent);
+  expect(items).toEqual(['DROP TABLE "\\xe2\\x80\\xaesresu"', "select 1 -- pa\\xe2\\x80\\x8bid", "select 2"]);
+  const marks = container.querySelectorAll("[data-hidden-char]");
+  expect(marks).toHaveLength(2);
+  expect(marks[0]).toHaveAccessibleName(strings.safety.hiddenChar("U+202E"));
+  expect(marks[1]).toHaveAccessibleName(strings.safety.hiddenChar("U+200B"));
+  // And says so, once.
+  expect(screen.getByText(strings.safety.hiddenCharsShown)).toBeInTheDocument();
+});
+
+test("plain statements are shown as they are, without the sentence about hidden characters", () => {
+  setup();
+  expect(screen.queryByText(strings.safety.hiddenCharsShown)).toBeNull();
+  expect(document.querySelector("[data-hidden-char]")).toBeNull();
+  expect(screen.getByText("delete from t").childNodes).toHaveLength(1);
+});

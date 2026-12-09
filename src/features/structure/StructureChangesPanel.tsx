@@ -2,17 +2,19 @@ import { TriangleAlert } from "lucide-react";
 import { type KeyboardEvent, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { toAppError } from "../../lib/errors";
 import * as ipc from "../../lib/ipc";
+import { hasHidden } from "../../lib/hiddenChars";
 import { softDisabled } from "../../lib/softDisabled";
 import { strings } from "../../lib/strings";
 import type { ColumnDefault, ObjectRef } from "../../lib/types";
 import { canRestoreTo } from "../../lib/useRestoreFocus";
 import { useChrome, useOnRequest } from "../../stores/chrome";
 import { refusedEntry, structureSignature, usePendingChanges } from "../../stores/pendingChanges";
+import { InertSql } from "../safety/InertSql";
 import { focusActiveTab, guardFocusRestore } from "../workspace/focusActiveTab";
 import { usePaneFocused } from "../workspace/paneContext";
 import { EMPTY_DRAFT, type StructureEntry, draftEntries } from "./draft";
 import { MAX_NOTE_NAMES, noteText } from "./notes";
-import { inertSql, shownMessage, shownName } from "./shownText";
+import { shownMessage, shownName } from "./shownText";
 
 interface Props {
   workspaceId: string;
@@ -26,7 +28,7 @@ export const STRUCTURE_PREVIEW_DELAY_MS = 200;
 const c = strings.structureEdit.changes;
 
 const btn =
-  "shrink-0 rounded-sm border border-border px-2 py-0.5 hover:bg-surface-2 outline-none focus-visible:focus-ring-inset disabled:opacity-40 disabled:hover:bg-transparent aria-disabled:opacity-40 aria-disabled:hover:bg-transparent";
+  "shrink-0 rounded-sm border border-border px-2 py-0.5 hover:bg-surface-2 outline-none focus-visible:focus-ring-inset aria-disabled:opacity-40 aria-disabled:hover:bg-transparent";
 
 const BADGE: Record<StructureEntry["op"]["kind"], string> = {
   addColumn: "bg-pending-insert",
@@ -75,7 +77,12 @@ function describe(entry: StructureEntry, object: ObjectRef): { target: string; d
       return {
         target: shownName(op.index.name),
         details: [
-          c.indexOn(op.index.columns.slice(0, MAX_NOTE_NAMES).map((n) => shownName(n)).join(c.detailSeparator)),
+          c.indexOn(
+            [
+              ...op.index.columns.slice(0, MAX_NOTE_NAMES).map((n) => shownName(n)),
+              ...(op.index.columns.length > MAX_NOTE_NAMES ? [c.moreColumns(op.index.columns.length - MAX_NOTE_NAMES)] : []),
+            ].join(c.detailSeparator),
+          ),
           ...(op.index.unique ? [c.unique] : []),
         ],
       };
@@ -309,8 +316,8 @@ export function StructureChangesPanel({ workspaceId, tabId, object }: Props) {
                   type="button"
                   className={`${btn} ml-auto`}
                   aria-label={c.undoLabel(label, target)}
-                  disabled={locked}
-                  onClick={() => usePendingChanges.getState().revertChange(tabId, entry.id)}
+                  // Off, not gone from the tab order: it keeps the focus while a commit runs (#110).
+                  {...softDisabled(locked, () => usePendingChanges.getState().revertChange(tabId, entry.id))}
                 >
                   {c.undo}
                 </button>
@@ -352,11 +359,16 @@ export function StructureChangesPanel({ workspaceId, tabId, object }: Props) {
         </div>
         {review ? (
           <>
+            {review.statements.some(hasHidden) && (
+              <p data-hidden-chars-note className="pt-1 text-warning">
+                {strings.safety.hiddenCharsShown} {c.copyKeepsHidden}
+              </p>
+            )}
             <ol aria-label={c.sqlLabel} className="flex flex-col gap-1 py-1">
               {review.statements.map((sql, i) => (
                 <li key={i} aria-label={c.statementLabel(i + 1)}>
                   <pre className="whitespace-pre-wrap break-all rounded-sm bg-bg px-2 py-1 font-mono text-xs">
-                    {inertSql(sql)}
+                    <InertSql sql={sql} />
                   </pre>
                 </li>
               ))}

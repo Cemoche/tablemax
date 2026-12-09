@@ -174,6 +174,10 @@ export const strings = {
     statementLabel: (n: number) => `Statement ${n}`,
     confirmRun: "Run",
     confirmCancel: "Cancel",
+    /** A hidden or text-reordering character of a statement, drawn as a marked escape. */
+    hiddenChar: (codePoint: string) => `hidden character ${codePoint}`,
+    hiddenCharsShown:
+      "These statements hold hidden or text-reordering characters: each is shown as a marked escape, in a dashed box. What runs holds the characters themselves.",
   },
   windowTitle: { separator: " — " },
   driver: {
@@ -1110,6 +1114,10 @@ export const strings = {
       sqlReady: (n: number) =>
         `SQL ready: ${n.toLocaleString("en-US")} ${n === 1 ? "statement" : "statements"}. Nothing has run yet.`,
       allOrNothing: "All statements run in one transaction: all or nothing.",
+      /** Said next to `safety.hiddenCharsShown` when the SQL holds hidden characters. */
+      copyKeepsHidden: "Copy SQL copies them as they are.",
+      /** The columns of an added index past the ones listed. */
+      moreColumns: (n: number) => `and ${n.toLocaleString("en-US")} more`,
       copy: "Copy SQL",
       copied: "Copied",
       copyFailed: "Could not copy to the clipboard",
@@ -1135,8 +1143,9 @@ export const strings = {
       /** The backend planned different statements than the ones shown: nothing ran. */
       tableChanged:
         "The table changed since this SQL was planned, so nothing was committed. Review the new SQL below, then commit again.",
-      rowChangesElsewhere:
-        "Another tab has pending row changes for this table: commit or discard them first.",
+      /** `tab`: the title of the tab holding them (null: not known); it may be in the other pane. */
+      rowChangesElsewhere: (tab: string | null, otherPane: boolean) =>
+        `${tab === null ? "Another tab" : `The tab "${tab}"`}${otherPane ? " in the other pane" : ""} has pending row changes for this table: commit or discard them there first.`,
       structureCommitRunning: "The structure of this table is being changed: wait for that commit to end.",
       /** Never "failed" nor "done": the connection was lost while the commit ran. */
       outcomeUnknown:

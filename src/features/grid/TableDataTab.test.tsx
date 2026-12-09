@@ -104,6 +104,9 @@ beforeEach(() => {
     editorOpen: {},
     awaitingReload: {},
     epoch: {},
+    revisions: {},
+    structureCommits: {},
+    structureReviews: {},
   });
   useSettings.setState({ settings: DEFAULT_SETTINGS });
   useChrome.setState({ rowDetailsOpen: false, reloads: {}, previews: {}, paletteRequest: null, tableViews: {} });
@@ -2639,4 +2642,95 @@ test("after a structure commit of unknown outcome the structure is read again, n
   act(() => useChrome.getState().requestReload("t1"));
   await waitFor(() => expect(pending().tabs.t1.outcomeUnknown).toBe(false));
   expect(pending().count("t1")).toBe(2);
+});
+
+test("the confirmation of a structure commit shows hidden characters as marked escapes, like the panel", async () => {
+  const user = userEvent.setup();
+  structureDraft("prod");
+  const rlo = String.fromCharCode(0x202e);
+  const sql = `ALTER TABLE "order_lines" DROP COLUMN "${rlo}atad"`;
+  const asked: StructurePreview = { statements: [sql], transactional: true, notes: [] };
+  vi.mocked(ipc.structurePreview).mockResolvedValue(asked);
+  render(
+    <>
+      <Toolbar />
+      <TableDataTab workspaceId="w1" tabId="t1" object={obj} dialect="postgres" />
+    </>,
+  );
+  const escaped = 'ALTER TABLE "order_lines" DROP COLUMN "\\xe2\\x80\\xaeatad"';
+  await waitFor(() => expect(shownSql()).toEqual([escaped]));
+  vi.mocked(ipc.structureApply).mockRejectedValueOnce({ kind: "confirmationRequired", message: "0" });
+  await user.click(screen.getByRole("button", { name: commitName }));
+  const dialog = await screen.findByRole("dialog");
+  // The same statement reads the same in the question as in the panel, and never raw.
+  expect(dialog.querySelector("li pre")?.textContent).toBe(escaped);
+  expect(dialog.textContent).not.toContain(rlo);
+  expect(dialog.querySelector("[data-hidden-char]")).toHaveAccessibleName(strings.safety.hiddenChar("U+202E"));
+  expect(within(dialog).getByText(strings.safety.hiddenCharsShown)).toBeInTheDocument();
+  // Display only: Run passes back the plan as the backend answered it.
+  vi.mocked(ipc.structureApply).mockResolvedValueOnce(structureApplied);
+  await user.click(within(dialog).getByRole("button", { name: strings.safety.confirmRun }));
+  expect(vi.mocked(ipc.structureApply).mock.lastCall?.[4]).toBe(asked);
+  expect(asked.statements[0]).toBe(sql);
+});
+
+test("a structure commit applied in part says so in every view, once, and never that nothing was written", async () => {
+  const user = userEvent.setup();
+  structureDraft("local");
+  render(
+    <>
+      <Toolbar />
+      <TableDataTab workspaceId="w1" tabId="t1" object={obj} dialect="postgres" />
+    </>,
+  );
+  await waitFor(() => expect(shownSql()).toEqual(STRUCTURE_SQL));
+  // Committed from the Structure view: the first statement stayed, the second failed.
+  vi.mocked(ipc.structureApply).mockResolvedValueOnce({
+    applied: false,
+    failedIndex: 1,
+    error: { kind: "query", message: "cannot cast type" },
+    committed: 1,
+  });
+  await user.click(screen.getByRole("button", { name: commitName }));
+  const partial = strings.structureEdit.store.partiallyApplied(1);
+  const visibleAlerts = () => screen.getAllByRole("alert").filter((a) => !a.closest("[hidden]"));
+  await waitFor(() => expect(visibleAlerts()).toHaveLength(1));
+  expect(screen.getByRole("tab", { name: strings.grid.view.structure })).toHaveAttribute("aria-selected", "true");
+  // The draft was discarded with its panel; the message is the tab's, shown under the view.
+  expect(screen.queryByRole("region", { name: sc.title(2) })).toBeNull();
+  for (const key of ["2", "3", "1"]) {
+    await user.keyboard(`{Alt>}${key}{/Alt}`);
+    expect(visibleAlerts()).toHaveLength(1);
+    expect(screen.getAllByRole("alert")).toHaveLength(1);
+    expect(visibleAlerts()[0]).toHaveTextContent(partial);
+    // Something was written, and nothing is pending any more: neither half is claimed.
+    expect(screen.queryByText(strings.grid.nothingWritten)).toBeNull();
+    expect(visibleAlerts()[0]).not.toHaveTextContent(/Commit failed|Nothing was/);
+  }
+  // The table was read again from the database: part of the change is there.
+  expect(ipc.tableInfo).toHaveBeenCalledWith("w1", obj, true);
+});
+
+test("a renamed table is read from the database under its new name, not from the cache", async () => {
+  setTab();
+  useWorkspaces.setState((st) => ({
+    workspaces: st.workspaces.map((w) => ({ ...w, capabilities: { ...sqlCapabilities("postgres"), structureEditing: true } })),
+  }));
+  vi.mocked(ipc.tablePage).mockResolvedValue(lines(3));
+  vi.mocked(ipc.tableCount).mockResolvedValue({ t: "exact", v: 3 });
+  vi.mocked(ipc.structurePreview).mockResolvedValue({ statements: ["ALTER TABLE order_lines RENAME TO lines"], transactional: true, notes: [] });
+  render(<StoreTab />);
+  await waitFor(() => expect(ipc.tableInfo).toHaveBeenCalledWith("w1", obj, false));
+  act(() => {
+    pending().editStructure("t1", obj, [], (d) => ({ ...d, rename: "lines" }));
+  });
+  await waitFor(() => expect(shownSql()).toHaveLength(1));
+  vi.mocked(ipc.structureApply).mockResolvedValueOnce(structureApplied);
+  await act(() => pending().commit("t1", "w1", obj));
+  const renamed = { schema: "public", name: "lines" };
+  // The tab now shows the table under its new name, and reads it afresh.
+  await waitFor(() => expect(theTab()).toMatchObject({ object: renamed, title: "lines" }));
+  await waitFor(() => expect(ipc.tableInfo).toHaveBeenLastCalledWith("w1", renamed, true));
+  expect(vi.mocked(ipc.tableInfo).mock.calls.filter((call) => call[1].name === "lines" && call[2] === false)).toEqual([]);
+  await waitFor(() => expect(ipc.tablePage).toHaveBeenLastCalledWith("w1", expect.objectContaining({ object: renamed })));
 });

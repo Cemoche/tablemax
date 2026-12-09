@@ -554,7 +554,7 @@ function TableDataView({
             </div>
           )}
           {/* With structure changes pending their panel says it, in every view (once). */}
-          {e.failure && !structurePending && (
+          {e.failure && !structurePending && !e.partlyApplied && (
             <div role="alert" className="border-b border-border px-3 py-1 text-sm text-danger-text">
               <p className="break-words">{e.failure}</p>
               {/* Only a rolled-back commit wrote nothing; an unknown outcome says so itself. */}
@@ -642,6 +642,13 @@ function TableDataView({
       {otherViews}
       {/* The structure changes and the SQL of their commit, whatever the view shown. */}
       {structureEditing && <StructureChangesPanel workspaceId={workspaceId} tabId={tabId} object={object} />}
+      {/* A commit applied in part discarded its draft, so its panel is gone: said here, in
+          every view, and never as "nothing was written". */}
+      {e.partlyApplied && e.failure && (
+        <div role="alert" className="shrink-0 break-words border-t border-border px-3 py-1 text-sm text-danger-text">
+          {e.failure}
+        </div>
+      )}
       <TableBottomBar
         view={view}
         onView={onView}

@@ -995,7 +995,9 @@ test("a structure commit waits while the table's other pane holds row changes: n
   p.reviewStructure(a, id, table("a"), p.structureList(a), { statements: ["x"], transactional: true, notes: [] });
   await expect(p.commit(a, id, table("a"))).resolves.toBe(false);
   expect(ipc.structureApply).not.toHaveBeenCalled();
-  expect(usePendingChanges.getState().tabs[a].refusal).toBe(strings.structureEdit.changes.rowChangesElsewhere);
+  // The tab holding them is named: it shows `a` too (it came by a foreign key, its title
+  // followed), in the other pane.
+  expect(usePendingChanges.getState().tabs[a].refusal).toBe(strings.structureEdit.changes.rowChangesElsewhere("a", true));
   expect(usePendingChanges.getState().rowCount(other)).toBe(1);
   expect(usePendingChanges.getState().count(a)).toBe(1);
   // The same table name on another connection's workspace would not hold it.

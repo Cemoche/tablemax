@@ -1,10 +1,12 @@
 import { TriangleAlert } from "lucide-react";
 import { useEffect, useRef } from "react";
+import { hasHidden } from "../../lib/hiddenChars";
 import { safeModeBannerText } from "../../lib/safeMode";
 import { strings } from "../../lib/strings";
 import { isTopModal, useModalFocus } from "../../lib/useModalFocus";
 import type { EnvTag, SafeMode } from "../../lib/types";
 import { tagDotClass } from "../chrome/swatch";
+import { InertSql } from "./InertSql";
 
 interface Props {
   connectionName: string;
@@ -93,6 +95,11 @@ export function ConfirmRunDialog({
         <p className="text-muted">{strings.safety.dialogIntro(connectionName, tag)}</p>
         {safeMode && <p className="text-muted">{strings.safety.bannerMode(safeModeBannerText(safeMode))}</p>}
         {note && <p className="text-muted">{note}</p>}
+        {statements.some(hasHidden) && (
+          <p data-hidden-chars-note className="text-warning">
+            {strings.safety.hiddenCharsShown}
+          </p>
+        )}
         <ol className="flex min-h-0 flex-col gap-1 overflow-auto">
           {statements.map((s, i) => {
             const isFlagged = flagged.includes(i);
@@ -113,7 +120,10 @@ export function ConfirmRunDialog({
                 <span className="text-muted">{labels?.[i] ?? strings.safety.statementLabel(i + 1)}</span>
                 {isFlagged && <span className="ml-2 text-warning">{strings.safety.needsConfirmation}</span>}
                 {isDangerous && <span className="ml-2 font-semibold text-warning">{strings.console.confirm.dangerous}</span>}
-                <pre className="mt-0.5 whitespace-pre-wrap break-words font-mono text-sm">{s}</pre>
+                {/* Display only: Run resends nothing of what is drawn here. */}
+                <pre className="mt-0.5 whitespace-pre-wrap break-words font-mono text-sm">
+                  <InertSql sql={s} />
+                </pre>
               </li>
             );
           })}

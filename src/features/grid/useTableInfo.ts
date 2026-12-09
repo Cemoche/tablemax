@@ -6,9 +6,10 @@ import { useTableRevision } from "../../stores/pendingChanges";
 
 /**
  * The table's metadata (cached by the backend), which decides what the grid may edit. Read
- * again from the database when the table's structure may have changed (`useTableRevision`: a
- * structure commit applied, partly applied or of unknown outcome, in any tab or pane); the
- * metadata shown stays until the new one arrives.
+ * from the database instead, never from that cache, once the table's structure may have
+ * changed in this session (`useTableRevision`: a structure commit applied, partly applied or
+ * of unknown outcome, in any tab or pane; a renamed table counts under its new name too).
+ * On such a re-read of the table shown, the metadata on screen stays until the new arrives.
  */
 export function useTableInfo(workspaceId: string, object: ObjectRef) {
   const [state, setState] = useState<{ info: TableInfo | null; error: AppError | null }>({
@@ -16,15 +17,17 @@ export function useTableInfo(workspaceId: string, object: ObjectRef) {
     error: null,
   });
   const revision = useTableRevision(workspaceId, object);
-  /** The table and revision of the last load: the same table at another revision is a re-read. */
+  /** The table and revision of the last load. */
   const loaded = useRef<{ key: string; revision: number } | null>(null);
   useEffect(() => {
     let live = true;
     const key = JSON.stringify([workspaceId, object.schema, object.name]);
-    const reread = loaded.current?.key === key && loaded.current.revision !== revision;
+    const same = loaded.current?.key === key;
+    // A revision this hook has not read yet: from the database (0: nothing changed, the cache does).
+    const fresh = revision !== (same ? loaded.current?.revision : 0);
     loaded.current = { key, revision };
-    if (!reread) setState({ info: null, error: null });
-    ipc.tableInfo(workspaceId, object, reread).then(
+    if (!same) setState({ info: null, error: null });
+    ipc.tableInfo(workspaceId, object, fresh).then(
       (info) => live && setState({ info, error: null }),
       (e) => live && setState({ info: null, error: toAppError(e) }),
     );

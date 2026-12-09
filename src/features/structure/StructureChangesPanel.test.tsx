@@ -135,11 +135,12 @@ test("the SQL shown is the backend's text, as text: nothing is built or rendered
   const { container } = render(<Panel />);
   await waitFor(() => expect(statements()).toEqual(hostile));
   expect(container.querySelector("img, script")).toBeNull();
-  // One text node per statement.
+  // One text node per statement (nothing in these is hidden: no mark either).
   for (const pre of container.querySelectorAll("pre")) {
     expect(pre.childNodes).toHaveLength(1);
     expect(pre.firstChild?.nodeType).toBe(Node.TEXT_NODE);
   }
+  expect(container.querySelector("[data-hidden-chars-note]")).toBeNull();
 });
 
 test("a draft edited after the preview shows no stale SQL and lets no commit out", async () => {
@@ -270,7 +271,12 @@ test("undo_removes_one_change", async () => {
   expect(ipc.structurePreview).toHaveBeenLastCalledWith("w1", obj, ops());
   // Nothing can be undone while a commit runs or waits for its confirmation.
   act(() => usePendingChanges.setState({ committing: { t1: true } }));
-  expect(screen.getByRole("button", { name: c.undoLabel(c.badge.alterColumn, "note") })).toBeDisabled();
+  const off = screen.getByRole("button", { name: c.undoLabel(c.badge.alterColumn, "note") });
+  // Off the project's way (#110): still focusable, said unavailable, and its press does nothing.
+  expect(off).toHaveAttribute("aria-disabled", "true");
+  expect(off).not.toBeDisabled();
+  await user.click(off);
+  expect(pending().structureList("t1").map((e) => e.id)).toEqual(["alterColumn:note"]);
 });
 
 test("destructive changes say so in words, with an icon", async () => {
@@ -294,6 +300,21 @@ test("destructive changes say so in words, with an icon", async () => {
   await waitFor(() => expect(ipc.structurePreview).toHaveBeenCalledTimes(3));
   await waitFor(() => expect(screen.getByRole("list", { name: c.sqlLabel })).toBeInTheDocument());
   expect(changes()[1].querySelector("[data-destructive]")).toBeNull();
+});
+
+test("an added index over many columns lists the first and counts the rest", () => {
+  const columns = Array.from({ length: MAX_NOTE_NAMES + 3 }, (_, i) => `c${i}`);
+  edit((d) => {
+    const added = addIndex(d);
+    return updateAddedIndex(added.draft, added.tempId, { columns, name: "wide_idx", unique: true }, "order_lines");
+  });
+  render(<Panel />);
+  const [line] = changes();
+  expect(line).toHaveTextContent(c.badge.addIndex);
+  expect(line).toHaveTextContent("wide_idx");
+  expect(line).toHaveTextContent(`c${MAX_NOTE_NAMES - 1}${c.detailSeparator}${c.moreColumns(3)}`);
+  expect(line).not.toHaveTextContent(`c${MAX_NOTE_NAMES}${c.detailSeparator}`);
+  expect(line).toHaveTextContent(c.unique);
 });
 
 test("notes_are_explained", async () => {
@@ -389,8 +410,46 @@ test("names from the server are text, cut, with hidden and reordering characters
   expect(container.innerHTML.length).toBeLessThan(20_000);
   const writeText = vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue();
   await waitFor(() => expect(statements()).toEqual(['ALTER TABLE "t" DROP COLUMN "evil\\xe2\\x80\\xaetxt"']));
+  expect(container.textContent).not.toContain(rlo);
+  // The escape is marked (its own boxed element, named for a screen reader), so it is not
+  // taken for the same characters typed in the SQL, and a sentence says what the marks are.
+  const mark = container.querySelector("pre [data-hidden-char]") as HTMLElement;
+  expect(mark).toHaveTextContent("\\xe2\\x80\\xae");
+  expect(mark).toHaveAccessibleName(strings.safety.hiddenChar("U+202E"));
+  expect(container.querySelector("[data-hidden-chars-note]")).toHaveTextContent(
+    `${strings.safety.hiddenCharsShown} ${c.copyKeepsHidden}`,
+  );
+  // Copy takes the statement itself, hidden character included.
   await userEvent.click(screen.getByRole("button", { name: c.copy }));
   expect(writeText).toHaveBeenCalledWith(`${sql};`);
+});
+
+test("an escape typed in the SQL is not marked, and no sentence about hidden characters is shown", async () => {
+  // The backend wrote these characters: a column really named with a backslash sequence.
+  const typed = 'ALTER TABLE "t" DROP COLUMN "a\\xe2\\x80\\x8b"';
+  vi.mocked(ipc.structurePreview).mockResolvedValue(plan([typed]));
+  twoChanges();
+  const { container } = render(<Panel />);
+  await waitFor(() => expect(statements()).toEqual([typed]));
+  expect(container.querySelector("[data-hidden-char]")).toBeNull();
+  expect(container.querySelector("[data-hidden-chars-note]")).toBeNull();
+  // The same column with a real zero-width space reads the same but for the mark.
+  vi.mocked(ipc.structurePreview).mockResolvedValue(plan([`ALTER TABLE "t" DROP COLUMN "a${ch(0x200b)}"`]));
+  edit((d) => patchColumn(d, note, { nullable: false }));
+  await waitFor(() => expect(container.querySelector("pre [data-hidden-char]")).not.toBeNull());
+  expect(statements()).toEqual([typed]);
+  expect(container.querySelector("[data-hidden-chars-note]")).not.toBeNull();
+});
+
+test("two names that differ only by an escape typed as such get different lines and Undo labels", () => {
+  edit((d) => toggleDropColumn(d, "a "));
+  edit((d) => toggleDropColumn(d, "a\\x20"));
+  render(<Panel />);
+  const [space, typed] = changes();
+  expect(space).toHaveTextContent("a\\x20");
+  expect(typed).toHaveTextContent("a\\\\x20");
+  const labels = screen.getAllByRole("button", { name: /^Undo/ }).map((b) => b.getAttribute("aria-label"));
+  expect(new Set(labels).size).toBe(2);
 });
 
 test("preview_request_opens_and_focuses_the_panel", async () => {
