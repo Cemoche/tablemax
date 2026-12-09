@@ -1,4 +1,5 @@
 pub mod accounts;
+pub mod cancel;
 pub mod catalog;
 pub mod clickhouse;
 pub mod ddl;
@@ -11,9 +12,11 @@ pub mod mysql;
 pub mod postgres;
 pub mod processes;
 pub mod query;
+pub mod readonly;
 pub mod redis;
 pub mod sql;
 pub mod sqlite;
+pub mod sqlserver;
 pub mod tls;
 
 use std::net::SocketAddr;
@@ -28,6 +31,7 @@ use crate::relay::Route;
 use crate::store::MongoSettings;
 use crate::traffic::Traffic;
 use crate::value::CellValue;
+use cancel::StatementCancel;
 use catalog::{Catalog, DbRoutine};
 use dml::ApplyOutcome;
 use graph::SchemaGraph;
@@ -43,6 +47,7 @@ pub enum DriverKind {
     MySql,
     MariaDb,
     Sqlite,
+    SqlServer,
     ClickHouse,
     MongoDb,
     Redis,
@@ -64,8 +69,10 @@ impl DriverKind {
         match self {
             DriverKind::Postgres => Some(Dialect::Postgres),
             DriverKind::MySql | DriverKind::MariaDb => Some(Dialect::MySql),
+            DriverKind::SqlServer => Some(Dialect::SqlServer),
             DriverKind::Sqlite => Some(Dialect::Sqlite),
-            // Until Task 3 of the ClickHouse plan adds `Dialect::ClickHouse`.
+            // Until Task 3 of the ClickHouse plan adds `Dialect::ClickHouse`: no dialect,
+            // so no session and nothing for safe mode to read as another engine's SQL.
             DriverKind::ClickHouse => None,
             DriverKind::MongoDb | DriverKind::Redis => None,
         }
@@ -326,6 +333,21 @@ pub trait Session: SessionBase {
     /// `query` with text and JSON values whole (no `TEXT_PREVIEW_CHARS` cut); bytes stay
     /// a preview. For loading one cell to edit it.
     async fn query_full(&self, stmt: &Statement) -> AppResult<ResultSet>;
+    /// `query` that `cancel` stops: the driver arms it only once the statement holds the
+    /// connection alone (after a commit or page in progress there), so its cancel never
+    /// interrupts anything else, and disarms it before releasing the connection. A cancel
+    /// requested before is `Cancelled` without running anything. The default (no driver
+    /// support) only honours a cancel requested before it starts.
+    async fn query_cancellable(
+        &self,
+        stmt: &Statement,
+        cancel: &StatementCancel,
+    ) -> AppResult<ResultSet> {
+        if cancel.is_requested() {
+            return Err(cancel::cancelled());
+        }
+        self.query(stmt).await
+    }
     /// Runs `stmts` in one transaction (see `dml`): each statement whose `expect_one` flag
     /// is set must touch exactly one row. At the first error or other row count everything
     /// is rolled back and the outcome says which statement failed and why (the database's
@@ -496,9 +518,22 @@ pub fn capabilities(kind: DriverKind) -> Capabilities {
             throughput: false,
             ..sql
         },
-        // Read only in the grid, no routines, no foreign keys, no database switch. Named
-        // one by one: a capability another plan adds stays off on ClickHouse until a
-        // ClickHouse task turns it on here.
+        // What PostgreSQL offers, named one by one: a capability another plan adds stays
+        // off on SQL Server until that plan's own SQL Server task turns it on here.
+        DriverKind::SqlServer => Capabilities {
+            sql_editor: true,
+            grid_editing: true,
+            routines: true,
+            ddl: true,
+            foreign_keys: true,
+            database_switch: true,
+            throughput: true,
+            ..Capabilities::default()
+        },
+        // The SQL editor, DDL text and the byte counter: read only in the grid, no
+        // routines, no foreign keys, no database switch. Named one by one over "nothing":
+        // a capability another plan adds (diagrams, boards, users…) stays off on
+        // ClickHouse until a ClickHouse task turns it on here.
         DriverKind::ClickHouse => Capabilities {
             sql_editor: true,
             ddl: true,
@@ -541,18 +576,24 @@ pub fn capabilities(kind: DriverKind) -> Capabilities {
     }
 }
 
+/// [`connect_with`] under the experimental flags of the environment.
 pub async fn connect(params: &ConnectParams) -> AppResult<AnySession> {
+    connect_with(params, crate::flags::app_flags()).await
+}
+
+/// Opens a session of the driver `params` names. An experimental driver is refused
+/// (`Invalid`) unless `flags` switches it on.
+pub async fn connect_with(
+    params: &ConnectParams,
+    flags: crate::flags::AppFlags,
+) -> AppResult<AnySession> {
     let session = match params.kind {
-        DriverKind::ClickHouse => {
-            crate::flags::ensure_clickhouse_enabled(crate::flags::experimental("clickhouse"))?;
-            clickhouse::connect_clickhouse(params).await
-        }
         DriverKind::MongoDb => {
-            crate::flags::ensure_mongodb_enabled(crate::flags::experimental("mongodb"))?;
+            crate::flags::ensure_mongodb_enabled(flags.mongodb)?;
             return mongo::connect_mongo(params).await;
         }
         DriverKind::Redis => {
-            crate::flags::ensure_redis_enabled(crate::flags::experimental("redis"))?;
+            crate::flags::ensure_redis_enabled(flags.redis)?;
             return Err(AppError::new(
                 ErrorKind::Invalid,
                 "the Redis driver is not built yet",
@@ -564,6 +605,14 @@ pub async fn connect(params: &ConnectParams) -> AppResult<AnySession> {
         },
         DriverKind::Postgres => postgres::connect_postgres(params).await,
         DriverKind::MySql | DriverKind::MariaDb => mysql::connect_mysql(params).await,
+        DriverKind::SqlServer => {
+            crate::flags::ensure_sqlserver_enabled(flags.sqlserver)?;
+            sqlserver::connect_sqlserver(params).await
+        }
+        DriverKind::ClickHouse => {
+            crate::flags::ensure_clickhouse_enabled(flags.clickhouse)?;
+            clickhouse::connect_clickhouse(params).await
+        }
     }?;
     Ok(AnySession::Sql(session))
 }
@@ -593,6 +642,97 @@ mod tests {
     }
 
     #[test]
+    fn driver_kind_wire_name() {
+        let json = |kind: DriverKind| serde_json::to_value(kind).unwrap();
+        assert_eq!(json(DriverKind::SqlServer), serde_json::json!("sqlServer"));
+        let kind: DriverKind = serde_json::from_value(serde_json::json!("sqlServer")).unwrap();
+        assert_eq!(kind, DriverKind::SqlServer);
+        assert_eq!(kind.dialect(), Some(Dialect::SqlServer));
+        assert_eq!(
+            serde_json::to_value(Dialect::SqlServer).unwrap(),
+            serde_json::json!("sqlServer")
+        );
+        // Not another spelling, and the names stored in `app.db` did not move.
+        for other in ["sqlserver", "SqlServer", "mssql"] {
+            assert!(serde_json::from_value::<DriverKind>(serde_json::json!(other)).is_err());
+        }
+        for (kind, name) in [
+            (DriverKind::Postgres, "postgres"),
+            (DriverKind::MySql, "mySql"),
+            (DriverKind::MariaDb, "mariaDb"),
+            (DriverKind::Sqlite, "sqlite"),
+            (DriverKind::MongoDb, "mongoDb"),
+            (DriverKind::Redis, "redis"),
+        ] {
+            assert_eq!(json(kind), serde_json::json!(name));
+        }
+    }
+
+    /// Until the driver exists (Task 8), connecting is refused with an explanation: no
+    /// panic, and nothing is dialed (nothing listens on port 1: trying would be a
+    /// Connection error).
+    #[tokio::test]
+    async fn sqlserver_connect_is_explained_until_built() {
+        let params = ConnectParams {
+            kind: DriverKind::SqlServer,
+            host: "127.0.0.1".into(),
+            port: 1,
+            user: "sa".into(),
+            password: Some("s3cret-value".into()),
+            database: None,
+            sqlite_path: None,
+            ssl: SslConfig::default(),
+            dial: None,
+            mongo: None,
+            traffic: None,
+        };
+        let err = sqlserver::connect_sqlserver(&params)
+            .await
+            .err()
+            .expect("no SQL Server driver yet");
+        assert_eq!(err.kind, ErrorKind::Invalid);
+        assert_eq!(err.message, "the SQL Server driver is not built yet");
+        // Through `connect_with`: the experimental flag first.
+        let off = crate::flags::AppFlags::default();
+        let err = connect_with(&params, off)
+            .await
+            .err()
+            .expect("the flag is off");
+        assert_eq!(err.kind, ErrorKind::Invalid);
+        assert!(
+            err.message.contains("SQL Server support is experimental"),
+            "{}",
+            err.message
+        );
+        assert!(!err.message.contains("s3cret-value"));
+        // Flag on: the same refusal as the entry point. The other flags do not open it.
+        let on = crate::flags::AppFlags {
+            sqlserver: true,
+            ..off
+        };
+        let err = connect_with(&params, on)
+            .await
+            .err()
+            .expect("no SQL Server driver yet");
+        assert_eq!(err.kind, ErrorKind::Invalid);
+        assert_eq!(err.message, "the SQL Server driver is not built yet");
+        let others = crate::flags::AppFlags {
+            mongodb: true,
+            redis: true,
+            ..off
+        };
+        let err = connect_with(&params, others)
+            .await
+            .err()
+            .expect("the sqlserver flag is off");
+        assert!(
+            err.message.contains("SQL Server support is experimental"),
+            "{}",
+            err.message
+        );
+    }
+
+    #[test]
     fn driver_kind_clickhouse_wire() {
         let json = |kind: DriverKind| serde_json::to_value(kind).unwrap();
         assert_eq!(json(DriverKind::ClickHouse), serde_json::json!("clickHouse"));
@@ -607,7 +747,9 @@ mod tests {
             (DriverKind::MySql, "mySql"),
             (DriverKind::MariaDb, "mariaDb"),
             (DriverKind::Sqlite, "sqlite"),
+            (DriverKind::SqlServer, "sqlServer"),
             (DriverKind::MongoDb, "mongoDb"),
+            (DriverKind::Redis, "redis"),
         ] {
             assert_eq!(json(kind), serde_json::json!(name));
         }
@@ -632,33 +774,58 @@ mod tests {
         }
     }
 
-    /// With the flag off, `connect` refuses a ClickHouse connection before the driver
-    /// sees it. With it on, the driver explains that it is not complete (until Task 7 of
-    /// the plan). Either way: `Invalid`, no panic, nothing dialed (nothing listens on
-    /// port 1: trying would be a `Connection` error) and no secret in the message.
+    /// With the `clickhouse` flag off, `connect_with` refuses before the driver sees the
+    /// parameters, whatever the other flags say. The flags are given, not read from the
+    /// environment (CI runs with the flag on). `Invalid`, no panic, nothing dialed
+    /// (nothing listens on port 1: trying would be a `Connection` error), no secret in
+    /// the message.
     #[tokio::test]
     async fn connect_clickhouse_refused_when_flag_off() {
         let params = clickhouse_params();
-        let err = connect(&params).await.err().expect("refused");
-        assert_eq!(err.kind, ErrorKind::Invalid);
-        let expected = if crate::flags::experimental("clickhouse") {
-            "the ClickHouse driver is not complete yet"
-        } else {
-            "ClickHouse support is experimental and switched off; \
-             set TABLEMAX_EXPERIMENTAL=clickhouse to use it"
+        let off = crate::flags::AppFlags::default();
+        let others = crate::flags::AppFlags {
+            sqlserver: true,
+            mongodb: true,
+            redis: true,
+            ..off
         };
-        assert_eq!(err.message, expected);
-        assert!(!err.message.contains("s3cret-value"));
+        for flags in [off, others] {
+            let err = connect_with(&params, flags)
+                .await
+                .err()
+                .expect("the clickhouse flag is off");
+            assert_eq!(err.kind, ErrorKind::Invalid);
+            assert_eq!(
+                err.message,
+                "ClickHouse support is experimental and switched off; \
+                 set TABLEMAX_EXPERIMENTAL=clickhouse to use it"
+            );
+            assert!(!err.message.contains("s3cret-value"));
+        }
     }
 
+    /// With the flag on and no session yet (until Task 7 of the plan), connecting is
+    /// refused with an explanation: no panic, nothing dialed.
     #[tokio::test]
     async fn connect_clickhouse_is_explained_until_complete() {
-        let err = clickhouse::connect_clickhouse(&clickhouse_params())
+        let params = clickhouse_params();
+        let err = clickhouse::connect_clickhouse(&params)
             .await
             .err()
             .expect("no ClickHouse session yet");
         assert_eq!(err.kind, ErrorKind::Invalid);
         assert_eq!(err.message, "the ClickHouse driver is not complete yet");
+        let on = crate::flags::AppFlags {
+            clickhouse: true,
+            ..Default::default()
+        };
+        let err = connect_with(&params, on)
+            .await
+            .err()
+            .expect("no ClickHouse session yet");
+        assert_eq!(err.kind, ErrorKind::Invalid);
+        assert_eq!(err.message, "the ClickHouse driver is not complete yet");
+        assert!(!err.message.contains("s3cret-value"));
     }
 
     #[test]
@@ -697,6 +864,50 @@ mod tests {
                 "{kind:?}"
             );
         }
+        // SQL Server offers what PostgreSQL does and nothing else: the flags that are on
+        // are named here, so a capability another plan adds stays off without a line here.
+        let sql_server = serde_json::to_value(capabilities(DriverKind::SqlServer)).unwrap();
+        let sql_server = sql_server.as_object().unwrap();
+        assert!(sql_server.values().all(serde_json::Value::is_boolean));
+        let mut on: Vec<&str> = sql_server
+            .iter()
+            .filter(|(_, v)| **v == serde_json::Value::Bool(true))
+            .map(|(k, _)| k.as_str())
+            .collect();
+        on.sort_unstable();
+        assert_eq!(
+            on,
+            [
+                "databaseSwitch",
+                "ddl",
+                "foreignKeys",
+                "gridEditing",
+                "routines",
+                "sqlEditor",
+                "throughput"
+            ]
+        );
+        assert!(!structure_editing_ready(DriverKind::SqlServer));
+        // ClickHouse: the SQL editor, DDL text and the byte counter, nothing else. Also
+        // an allowlist: `diagrams`, `boards`, `users`, `processes`… stay off.
+        let clickhouse = serde_json::to_value(capabilities(DriverKind::ClickHouse)).unwrap();
+        let clickhouse = clickhouse.as_object().unwrap();
+        assert!(clickhouse.values().all(serde_json::Value::is_boolean));
+        let mut on: Vec<&str> = clickhouse
+            .iter()
+            .filter(|(_, v)| **v == serde_json::Value::Bool(true))
+            .map(|(k, _)| k.as_str())
+            .collect();
+        on.sort_unstable();
+        assert_eq!(on, ["ddl", "sqlEditor", "throughput"]);
+        let ch = capabilities(DriverKind::ClickHouse);
+        assert!(!ch.grid_editing && !ch.routines && !ch.foreign_keys);
+        assert!(!ch.documents && !ch.database_switch && !ch.key_value);
+        assert!(!structure_editing_ready(DriverKind::ClickHouse));
+        // `Default` offers nothing.
+        let nothing = serde_json::to_value(Capabilities::default()).unwrap();
+        let nothing = nothing.as_object().unwrap();
+        assert!(nothing.values().all(|v| *v == serde_json::Value::Bool(false)));
         // A file has no network traffic to count (#112).
         assert_eq!(
             capabilities(DriverKind::Sqlite),
@@ -724,23 +935,6 @@ mod tests {
         };
         assert_eq!(capabilities(DriverKind::MongoDb), only_documents);
         assert!(!structure_editing_ready(DriverKind::MongoDb));
-        // ClickHouse: the SQL editor, DDL text and the byte counter, nothing else. The
-        // flags that are on are named here, so a capability another plan adds stays off
-        // without a line here.
-        let clickhouse = serde_json::to_value(capabilities(DriverKind::ClickHouse)).unwrap();
-        let clickhouse = clickhouse.as_object().unwrap();
-        assert!(clickhouse.values().all(serde_json::Value::is_boolean));
-        let mut on: Vec<&str> = clickhouse
-            .iter()
-            .filter(|(_, v)| **v == serde_json::Value::Bool(true))
-            .map(|(k, _)| k.as_str())
-            .collect();
-        on.sort_unstable();
-        assert_eq!(on, ["ddl", "sqlEditor", "throughput"]);
-        let ch = capabilities(DriverKind::ClickHouse);
-        assert!(!ch.grid_editing && !ch.routines && !ch.foreign_keys);
-        assert!(!ch.documents && !ch.database_switch);
-        assert!(!structure_editing_ready(DriverKind::ClickHouse));
         // Redis: keys and a console; its own stream is counted (#112).
         let only_keys = Capabilities {
             key_value: true,
@@ -1047,12 +1241,23 @@ mod tests {
             traffic: None,
         };
         // Flag on or off, nothing is dialed: always Invalid (no Connection error).
-        let err = connect(&params).await.err().expect("no Redis driver yet");
+        let off = crate::flags::AppFlags::default();
+        let err = connect_with(&params, off)
+            .await
+            .err()
+            .expect("the flag is off");
         assert_eq!(err.kind, ErrorKind::Invalid);
         assert!(
-            err.message.contains("experimental") || err.message.contains("not built yet"),
+            err.message.contains("Redis support is experimental"),
             "{}",
             err.message
         );
+        let on = crate::flags::AppFlags { redis: true, ..off };
+        let err = connect_with(&params, on)
+            .await
+            .err()
+            .expect("no Redis driver yet");
+        assert_eq!(err.kind, ErrorKind::Invalid);
+        assert!(err.message.contains("not built yet"), "{}", err.message);
     }
 }

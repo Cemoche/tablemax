@@ -8,6 +8,7 @@ import type { ConnectionConfig } from "./lib/types";
 import { useConnections } from "./stores/connections";
 import { useFlags } from "./stores/flags";
 import type { SessionSnapshot } from "./stores/session";
+import { useQueryRuns } from "./stores/queryRuns";
 import { sqlCapabilities, useWorkspaces } from "./stores/workspaces";
 
 vi.mock("./lib/ipc");
@@ -176,6 +177,90 @@ test("a connect error is shown in the disconnected workspace", async () => {
   await user.click(reconnect()!);
   expect(await screen.findByText("connection refused")).toBeInTheDocument();
   expect(reconnect()).toBeInTheDocument();
+});
+
+test("Ctrl+Shift+R reconnects a connected workspace in place, tabs kept (#123)", async () => {
+  const user = userEvent.setup();
+  render(<App />);
+  await screen.findByRole("tab", { name: "users" });
+  vi.mocked(ipc.workspaceOpen).mockResolvedValueOnce(info);
+  await user.click(tab("users"));
+  expect(await screen.findByText("table data in w1")).toBeInTheDocument();
+
+  let done!: (v: typeof info) => void;
+  vi.mocked(ipc.workspaceReconnect).mockReturnValueOnce(new Promise((r) => (done = r)));
+  await user.keyboard("{Control>}{Shift>}r{/Shift}{/Control}");
+  expect(ipc.workspaceReconnect).toHaveBeenCalledWith("w1");
+  // Visible while it reconnects; the tab's content comes back (and loads again) after.
+  expect(await screen.findByText(strings.session.connecting)).toBeInTheDocument();
+  expect(screen.queryByText("table data in w1")).toBeNull();
+  await act(async () => done({ ...info, serverVersion: "17" }));
+  expect(await screen.findByText("table data in w1")).toBeInTheDocument();
+  expect(tab("users")).toBeInTheDocument();
+  expect(tab("Query 1")).toBeInTheDocument();
+  expect(useWorkspaces.getState().workspaces[0]).toMatchObject({ id: "w1", status: "connected", serverVersion: "17" });
+  expect(ipc.workspaceOpen).toHaveBeenCalledTimes(1);
+  expect(ipc.workspaceClose).not.toHaveBeenCalled();
+
+  // A running query: asked first; Cancel changes nothing.
+  const queryTab = useWorkspaces.getState().workspaces[0].tabs[1].id;
+  act(() => useQueryRuns.getState().start(queryTab, ["select 1"]));
+  await user.keyboard("{Control>}{Shift>}r{/Shift}{/Control}");
+  const ask = await screen.findByRole("dialog", { name: strings.workspace.reconnectTitle });
+  expect(ask).toHaveTextContent(strings.workspace.reconnectMessage("Prod PG", 1, 1));
+  await user.click(within(ask).getByRole("button", { name: strings.workspace.reconnectCancel }));
+  expect(ipc.workspaceReconnect).toHaveBeenCalledTimes(1);
+  act(() => useQueryRuns.getState().drop(queryTab));
+
+  // A failure: disconnected, the error shown; Reconnect then runs the connect flow.
+  vi.mocked(ipc.workspaceReconnect).mockRejectedValueOnce({ kind: "connection", message: "connection refused" });
+  await user.keyboard("{Control>}{Shift>}r{/Shift}{/Control}");
+  expect(await screen.findByText("connection refused")).toBeInTheDocument();
+  expect(ipc.workspaceClose).toHaveBeenCalledWith("w1");
+  expect(useWorkspaces.getState().workspaces[0].status).toBe("disconnected");
+  expect(useWorkspaces.getState().workspaces[0].tabs).toHaveLength(2);
+  vi.mocked(ipc.workspaceOpen).mockResolvedValueOnce({ ...info, workspaceId: "w2" });
+  await user.click(reconnect()!);
+  expect(await screen.findByText("table data in w2")).toBeInTheDocument();
+  expect(ipc.workspaceReconnect).toHaveBeenCalledTimes(2);
+});
+
+/** Renders App with the restored workspace connected as w1. */
+const connectedApp = async () => {
+  const user = userEvent.setup();
+  render(<App />);
+  await screen.findByRole("tab", { name: "users" });
+  vi.mocked(ipc.workspaceOpen).mockResolvedValueOnce(info);
+  await user.click(tab("users"));
+  expect(await screen.findByText("table data in w1")).toBeInTheDocument();
+  return user;
+};
+
+test("a reconnect that meets a changed host key shows the warning, not the bare fingerprint (#123)", async () => {
+  const user = await connectedApp();
+  vi.mocked(ipc.workspaceReconnect).mockRejectedValueOnce({
+    kind: "hostKeyChanged",
+    message: "SHA256:x",
+    host: "h:22",
+  });
+  await user.keyboard("{Control>}{Shift>}r{/Shift}{/Control}");
+  expect(await screen.findByText(strings.ssh.hostKeyChanged("SHA256:x", "h:22"))).toBeInTheDocument();
+  expect(useWorkspaces.getState().workspaces[0].status).toBe("disconnected");
+  // Nothing is retried on its own after a changed key.
+  expect(ipc.workspaceOpen).toHaveBeenCalledTimes(1);
+});
+
+test("a reconnect whose secret is gone runs the connect flow, which asks for it (#123)", async () => {
+  const user = await connectedApp();
+  vi.mocked(ipc.workspaceReconnect).mockRejectedValueOnce(passwordRequired);
+  vi.mocked(ipc.workspaceOpen).mockRejectedValueOnce(passwordRequired).mockResolvedValueOnce({ ...info, workspaceId: "w2" });
+  await user.keyboard("{Control>}{Shift>}r{/Shift}{/Control}");
+  const prompt = await screen.findByRole("dialog", { name: strings.secretPrompt.password.title });
+  await user.type(within(prompt).getByLabelText(strings.secretPrompt.password.label), "pw");
+  await user.click(within(prompt).getByRole("button", { name: strings.secretPrompt.ok }));
+  expect(await screen.findByText("table data in w2")).toBeInTheDocument();
+  expect(ipc.workspaceOpen).toHaveBeenLastCalledWith("c1", "pw", null, null);
+  expect(screen.queryByText(passwordRequired.message)).toBeNull();
 });
 
 test("a restored workspace whose connection was deleted says so and offers Close, not a dead Reconnect", async () => {
@@ -366,6 +451,45 @@ test("the experimental flags come from the backend: MongoDB is offered only when
   await waitFor(() => expect(ipc.appFlags).toHaveBeenCalled());
   await user.keyboard("{Control>}n{/Control}");
   await waitFor(() => expect(drivers()).toContain("mongoDb"));
+});
+
+test("Redis is offered only when the backend says its experimental flag is on; off by default, off on a failed read (#297)", async () => {
+  const user = userEvent.setup();
+  vi.mocked(ipc.sessionLoad).mockResolvedValue(null);
+  const drivers = () =>
+    [...(screen.getByLabelText(strings.form.driver) as HTMLSelectElement).options].map((o) => o.value);
+  const openForm = async () => {
+    const view = render(<App />);
+    await screen.findByRole("option", { name: "Prod PG" });
+    await waitFor(() => expect(ipc.appFlags).toHaveBeenCalled());
+    await user.keyboard("{Control>}n{/Control}");
+    return view;
+  };
+  // No answer, an answer without the flag, the other flags alone, a failed read: no Redis anywhere.
+  const off: (() => void)[] = [
+    () => {},
+    () => vi.mocked(ipc.appFlags).mockResolvedValue({ mongodb: false, sqlserver: false, redis: false, clickhouse: false }),
+    () => vi.mocked(ipc.appFlags).mockResolvedValue({ mongodb: true, sqlserver: true, redis: false, clickhouse: false }),
+    () => vi.mocked(ipc.appFlags).mockRejectedValue({ kind: "io", message: "no flags" }),
+  ];
+  for (const [i, arrange] of off.entries()) {
+    arrange();
+    const { unmount } = await openForm();
+    expect(drivers(), `${i}`).not.toContain("redis");
+    expect(document.body.textContent, `${i}`).not.toMatch(/redis/i);
+    await user.click(screen.getByRole("button", { name: strings.form.importUrl }));
+    const dialog = screen.getByRole("dialog", { name: strings.url.dialogTitle });
+    await user.type(within(dialog).getByLabelText(strings.url.label), "redis://localhost");
+    expect(within(dialog).getByRole("alert"), `${i}`).toHaveTextContent(strings.url.invalid);
+    expect(document.body.textContent, `${i}`).not.toMatch(/redis/i);
+    expect(within(dialog).getByRole("button", { name: strings.url.open }), `${i}`).toBeDisabled();
+    unmount();
+    vi.mocked(ipc.appFlags).mockClear();
+  }
+  vi.mocked(ipc.appFlags).mockResolvedValue({ mongodb: false, sqlserver: false, redis: true, clickhouse: false });
+  await openForm();
+  await waitFor(() => expect(drivers()).toContain("redis"));
+  expect(drivers()).not.toContain("mongoDb");
 });
 
 test("the row menu's Edit… opens the connection's form; Create connection… a new one", async () => {

@@ -103,7 +103,7 @@ Screenshots: `<pass>-toolbar.png`, `<pass>-maximized.png`
       wraps.
 - [ ] Production connection: `[PROD]` at the end of the window title.
 - [ ] Click the pill (or Enter on it): engine, server, host, user, database, TLS; Edit,
-      Reconnect (disabled while connected), Disconnect.
+      Reconnect (on a connected workspace too: it reconnects in place, #123), Disconnect.
 - [ ] Connecting / reconnecting / error states show in the pill; a long error wraps in its
       tooltip.
 
