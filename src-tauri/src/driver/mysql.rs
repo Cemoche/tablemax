@@ -320,7 +320,8 @@ fn map_err(e: &MyError, live: bool) -> AppError {
             let kind = match se.code {
                 1045 => ErrorKind::Auth,
                 1317 => ErrorKind::Cancelled,
-                1049 => ErrorKind::NotFound,
+                // 1049 unknown database, 1094 unknown thread id (the target of a `KILL`).
+                1049 | 1094 => ErrorKind::NotFound,
                 // 1053 server shutdown, 1927 MariaDB "Connection was killed",
                 // 4031 MySQL 8 "disconnected by the server because of inactivity".
                 2002 | 2003 | 2013 | 2006 | 1053 | 1927 | 4031 => ErrorKind::ConnectionLost,
@@ -4605,5 +4606,19 @@ mod tests {
             state: "HY000".into(),
         });
         assert_eq!(map_err(&e, true).kind, ErrorKind::ConnectionLost);
+        // The target of a `KILL` is gone: told by its code, whatever `lc_messages` says.
+        let e = MyError::Server(mysql_async::ServerError {
+            code: 1094,
+            message: "Numéro de thread inconnu: 7".into(),
+            state: "HY000".into(),
+        });
+        assert_eq!(map_err(&e, true).kind, ErrorKind::NotFound);
+        // "You are not owner of thread" stays an ordinary refusal.
+        let e = MyError::Server(mysql_async::ServerError {
+            code: 1095,
+            message: "You are not owner of thread 7".into(),
+            state: "HY000".into(),
+        });
+        assert_eq!(map_err(&e, true).kind, ErrorKind::Query);
     }
 }

@@ -111,6 +111,53 @@ export interface MongoSettings {
 /** How a whole MongoDB document is written out (driver/mongo/bson_value.rs DocFormat). */
 export type DocFormat = "relaxedJson" | "canonicalJson" | "shell";
 
+/**
+ * What the query bar of a collection holds, as typed (driver/mongo/query.rs
+ * DocumentQuery): each text is JSON5 read as Extended JSON (`hint`: that, or an index
+ * name), "" for none. The backend parses it as data; it is never run as code. Every field
+ * may be left out; an unknown one is refused.
+ */
+export interface DocumentQuery {
+  filter: string;
+  project: string;
+  sort: string;
+  collation: string;
+  hint: string;
+  /** Applies to the query; pages are cut inside the result. */
+  skip: number | null;
+  /** Applies to the query; null or 0: none. */
+  limit: number | null;
+  /** Server-side time limit, 1 to 3600000 ms; null: 60000. */
+  maxTimeMs: number | null;
+}
+
+/** One document of a page (driver/mongo/query.rs PageDoc). */
+export interface PageDoc {
+  /**
+   * Relaxed Extended JSON, indented; null when the document is deferred (above 512 KiB,
+   * or the page already carries 4 MiB): load it with `documentGet`. Do not `JSON.parse`
+   * it to read numbers: integers above 2^53 would be rounded.
+   */
+  ejson: string | null;
+  /** BSON size in bytes. */
+  size: number;
+}
+
+/** One page of documents (driver/mongo/query.rs DocumentPage); same order in every list. */
+export interface DocumentPage {
+  /** Top-level field names: the known columns, then this page's new fields. */
+  columns: string[];
+  /** One row per document, one cell per column; `absent` where it has no such field. */
+  rows: CellValue[][];
+  docs: PageDoc[];
+  /** Each document's `_id` in canonical Extended JSON, for `documentGet`; "" without one. */
+  ids: string[];
+  /** The page stopped at 16 MiB before `limit` documents: go on at `offset + rows.length`. */
+  truncated: boolean;
+  /** More than 1000 distinct fields: the ones past it have no column. */
+  columnsCapped: boolean;
+}
+
 /** Redis-only connection settings (store.rs RedisSettings); no secret fields. */
 export interface RedisSettings {
   /** Splits key names into the sidebar's namespace tree; "" = a flat list. Default ":". */
