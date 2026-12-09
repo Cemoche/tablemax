@@ -310,11 +310,18 @@ async fn lists_accounts_with_hosts() {
             ]
         );
         assert!(list.limitations.is_empty(), "{:?}", list.limitations);
-        // Sorted by name, then host; the stack's own account is there, as a user.
+        // Sorted by name (without regard to case first), then host; the stack's own
+        // account is there, as a user.
         let order: Vec<_> = list
             .accounts
             .iter()
-            .map(|a| (&a.account.name, &a.account.host))
+            .map(|a| {
+                (
+                    a.account.name.to_lowercase(),
+                    &a.account.name,
+                    &a.account.host,
+                )
+            })
             .collect();
         let mut sorted = order.clone();
         sorted.sort();

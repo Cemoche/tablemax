@@ -18,12 +18,16 @@
 //!   is compared to included;
 //! - no write: every statement is a `SELECT` (`accounts::tests` classifies them all).
 //!
-//! Bounds: each statement carries its own `LIMIT` (one row past the cap, so a cut is
-//! known), MySQL stops a statement after [`TIME_LIMIT`] by itself (`MAX_EXECUTION_TIME`,
-//! a comment for MariaDB), and one `list` or `detail` as a whole gets [`TIME_LIMIT`]: past
-//! it the running statement is cancelled through the session's canceller (`KILL QUERY`)
-//! and the call fails with [`TIMED_OUT`]. A cancel from outside ends the call with
-//! `Cancelled` at the statement it interrupts.
+//! Bounds: each statement carries its own `LIMIT` (privileges: one row past the cap, so a
+//! cut is known; accounts and role grants: as many rows as a session keeps, and more is an
+//! error, not a cut list). MySQL stops a statement after [`TIME_LIMIT`] by itself
+//! (`MAX_EXECUTION_TIME`, a comment for MariaDB), and one `list` or `detail` as a whole
+//! gets [`TIME_LIMIT`]: past it the statement that runs is interrupted, it and nothing else
+//! on the connection (`Session::query_cancellable`, `KILL QUERY`), and the call fails with
+//! [`TIMED_OUT`]. A cancel from outside (the session's canceller) ends the call with
+//! `Cancelled` at the statement it interrupts. The driver checks every statement before
+//! it is sent (one statement, under the session's `sql_mode` and client character set):
+//! the constants are plain ASCII without `"`, `\` or `[`, so no mode changes their reading.
 //!
 //! An account that may not read `mysql.*` gets its own account from `CURRENT_USER()` and
 //! what `information_schema` shows it, with a [`Limitation`] for each part it cannot read,
@@ -41,6 +45,7 @@ use super::{
     AccountAttribute, AccountDetail, AccountKind, AccountList, AccountRef, AccountSummary,
     Limitation, MAX_PRIVILEGE_ROWS, PrivilegeRow, PrivilegeScope, RoleGrant,
 };
+use crate::driver::cancel::StatementCancel;
 use crate::driver::query::{SqlParam, Statement};
 use crate::driver::{ResultSet, Session};
 use crate::error::{AppError, AppResult, ErrorKind};
@@ -56,13 +61,14 @@ const CANCEL_WAIT: Duration = Duration::from_secs(5);
 /// The `Query` message of a `list` or `detail` that passed [`TIME_LIMIT`].
 pub const TIMED_OUT: &str = "reading the accounts took too long";
 
-/// Accounts one `list` can return (what a session keeps of one result).
+/// Accounts one `list` can return, and role grants one `detail` can (what a session keeps
+/// of one result).
 pub const MAX_ACCOUNTS: usize = MAX_RESULT_ROWS;
 
-/// The `Query` message of a `list` on a server with more than [`MAX_ACCOUNTS`] accounts:
-/// `AccountList` has no "truncated" marker, and a list cut without a word would hide
-/// accounts.
-pub const TOO_MANY_ACCOUNTS: &str = "this server has more than 10000 accounts: too many to list";
+/// The `Invalid` message of a `list` on a server with more than [`MAX_ACCOUNTS`] accounts,
+/// and of a `detail` with more role grants: `AccountList` and the role lists have no
+/// "truncated" marker, and a list cut without a word would look complete.
+pub const TOO_MANY: &str = "more than 10000 accounts or role grants: too many to list";
 
 /// The `NotFound` message of `detail` (no name in it: a name is data).
 pub const NO_ACCOUNT: &str = "account not found";
@@ -180,12 +186,12 @@ const ROUTINE_PRIVILEGES_SQL: &str = read!(
 
 const MYSQL_MEMBER_OF_SQL: &str = read!(
     "FROM_USER, FROM_HOST, WITH_ADMIN_OPTION FROM mysql.role_edges \
-     WHERE TO_USER = ? AND TO_HOST = ? ORDER BY FROM_USER, FROM_HOST LIMIT 5001"
+     WHERE TO_USER = ? AND TO_HOST = ? LIMIT 10001"
 );
 
 const MYSQL_MEMBERS_SQL: &str = read!(
     "TO_USER, TO_HOST, WITH_ADMIN_OPTION FROM mysql.role_edges \
-     WHERE FROM_USER = ? AND FROM_HOST = ? ORDER BY TO_USER, TO_HOST LIMIT 5001"
+     WHERE FROM_USER = ? AND FROM_HOST = ? LIMIT 10001"
 );
 
 const MYSQL_DEFAULT_ROLES_SQL: &str = read!(
@@ -197,24 +203,24 @@ const MYSQL_DEFAULT_ROLES_SQL: &str = read!(
 /// `mysql.role_edges` (roles granted to its roles have another grantee).
 const MYSQL_OWN_ROLES_SQL: &str = read!(
     "ROLE_NAME, ROLE_HOST, IS_GRANTABLE FROM information_schema.APPLICABLE_ROLES \
-     WHERE GRANTEE = ? AND GRANTEE_HOST = ? ORDER BY ROLE_NAME, ROLE_HOST LIMIT 5001"
+     WHERE GRANTEE = ? AND GRANTEE_HOST = ? LIMIT 10001"
 );
 
 const MARIADB_MEMBER_OF_SQL: &str = read!(
     "`Role`, Admin_option FROM mysql.roles_mapping WHERE `User` = ? AND `Host` = ? \
-     ORDER BY `Role` LIMIT 5001"
+     LIMIT 10001"
 );
 
 /// The grantees of a role: accounts, and roles (empty host).
 const MARIADB_MEMBERS_SQL: &str = read!(
     "`User`, `Host`, Admin_option FROM mysql.roles_mapping WHERE `Role` = ? \
-     ORDER BY `User`, `Host` LIMIT 5001"
+     LIMIT 10001"
 );
 
 /// The same as [`MYSQL_OWN_ROLES_SQL`]; MariaDB writes this grantee `name@host`.
 const MARIADB_OWN_ROLES_SQL: &str = read!(
     "ROLE_NAME, IS_GRANTABLE FROM information_schema.APPLICABLE_ROLES \
-     WHERE GRANTEE = ? ORDER BY ROLE_NAME LIMIT 5001"
+     WHERE GRANTEE = ? LIMIT 10001"
 );
 
 /// Every statement this file runs (checked by `accounts::tests` and by the tests below);
@@ -374,9 +380,12 @@ impl<'a> Reads<'a> {
     }
 
     /// Runs one statement of [`ALL_SQL`] with its bound parameters. Past the deadline the
-    /// statement is cancelled and then awaited to its end, never dropped half-read (the
-    /// connection would keep its unread result): the call fails with [`TIMED_OUT`], or
-    /// with the statement's own error when the connection is lost.
+    /// statement is cancelled (`Session::query_cancellable`: only this statement, and only
+    /// while it holds the connection) and then awaited to its end, never dropped half-read
+    /// (the driver would skip its cleanup): the call fails with [`TIMED_OUT`], or with the
+    /// statement's own error when the connection is lost. A cancel that cannot be sent
+    /// leaves the statement to its own end (MySQL's time limit; MariaDB has none that is
+    /// a plain read), as for every other read of the connection.
     async fn query(&self, sql: &'static str, params: &[&str]) -> AppResult<ResultSet> {
         if !ALL_SQL.contains(&sql) {
             return Err(AppError::new(
@@ -394,14 +403,17 @@ impl<'a> Reads<'a> {
                 .map(|p| SqlParam::Text((*p).to_string()))
                 .collect(),
         };
-        let query = self.s.query(&stmt);
+        let cancel = StatementCancel::default();
+        let query = self.s.query_cancellable(&stmt, &cancel);
         tokio::pin!(query);
         match tokio::time::timeout_at(self.deadline, &mut query).await {
             Ok(out) => out,
             Err(_) => {
-                let canceller = self.s.canceller();
-                let cancel = tokio::time::timeout(CANCEL_WAIT, canceller.cancel());
-                let (_, out) = tokio::join!(cancel, &mut query);
+                // Still waiting for the connection: it will not run. Running: the driver
+                // interrupts this statement and nothing else on the connection.
+                cancel.request();
+                let send = tokio::time::timeout(CANCEL_WAIT, cancel.send());
+                let (_, out) = tokio::join!(send, &mut query);
                 match out {
                     Err(e) if e.kind == ErrorKind::ConnectionLost => Err(e),
                     _ => Err(timed_out()),
@@ -435,19 +447,29 @@ impl<'a> Reads<'a> {
     }
 }
 
-/// More rows than one result keeps: the list would be cut.
+/// The rows of a list that must be whole (accounts, role grants): more than one result
+/// keeps is refused, since the list would be cut.
 fn all_rows(rs: &ResultSet) -> AppResult<&[Vec<CellValue>]> {
     if rs.truncated || rs.rows.len() > MAX_ACCOUNTS {
-        return Err(AppError::new(ErrorKind::Query, TOO_MANY_ACCOUNTS));
+        return Err(AppError::new(ErrorKind::Invalid, TOO_MANY));
     }
     Ok(&rs.rows)
 }
 
+/// The order of every list of accounts: by name without regard to case (`Admin`, `app`,
+/// `Zed`, as the PostgreSQL half sorts), then exactly, then by host.
+fn order(a: &AccountRef) -> (String, &str, Option<&str>) {
+    (a.name.to_lowercase(), a.name.as_str(), a.host.as_deref())
+}
+
 fn sorted(mut accounts: Vec<AccountSummary>) -> Vec<AccountSummary> {
-    accounts.sort_by(|a, b| {
-        (&a.account.name, &a.account.host).cmp(&(&b.account.name, &b.account.host))
-    });
+    accounts.sort_by(|a, b| order(&a.account).cmp(&order(&b.account)));
     accounts
+}
+
+fn sorted_grants(mut grants: Vec<RoleGrant>) -> Vec<RoleGrant> {
+    grants.sort_by(|a, b| order(&a.role).cmp(&order(&b.role)));
+    grants
 }
 
 /// The accounts of the server: `mysql.user` (MySQL) or `mysql.global_priv` (MariaDB),
@@ -716,8 +738,7 @@ fn routine_rows(row: &[CellValue]) -> AppResult<Vec<PrivilegeRow>> {
         .collect())
 }
 
-/// `detail` with another cap (tests). The cap also bounds each role list; `truncated`
-/// then says so too.
+/// `detail` with another cap on the privilege rows (tests).
 ///
 /// `OwnAccountOnly` in a detail: the account catalog is not readable. For the connection's
 /// own account its attributes are missing; for another account (seen through a grant on
@@ -780,15 +801,15 @@ pub(crate) async fn detail_capped(
     let account_params = [user.as_str(), host.as_str()];
 
     // Roles: the grant tables, else what `information_schema` says of the own account.
-    let mut member_of = Capped::new(cap);
-    let mut members = Capped::new(cap);
+    let mut member_of: Vec<RoleGrant> = Vec::new();
+    let mut members: Vec<RoleGrant> = Vec::new();
     if mariadb {
         match reads
             .optional("roles_mapping", MARIADB_MEMBER_OF_SQL, &account_params)
             .await?
         {
             Some(rs) => {
-                for row in &rs.rows {
+                for row in all_rows(&rs)? {
                     member_of.push(RoleGrant {
                         role: AccountRef {
                             name: required(row, 0)?,
@@ -803,7 +824,7 @@ pub(crate) async fn detail_capped(
                         .await?
                     {
                         Some(rs) => {
-                            for row in &rs.rows {
+                            for row in all_rows(&rs)? {
                                 // An empty host: the grantee is a role.
                                 let host = required(row, 1)?;
                                 members.push(RoleGrant {
@@ -824,7 +845,7 @@ pub(crate) async fn detail_capped(
                 let rs = reads
                     .query(MARIADB_OWN_ROLES_SQL, &[grantee.as_str()])
                     .await?;
-                for row in &rs.rows {
+                for row in all_rows(&rs)? {
                     member_of.push(RoleGrant {
                         role: AccountRef {
                             name: required(row, 0)?,
@@ -851,7 +872,7 @@ pub(crate) async fn detail_capped(
             .await?
         {
             Some(rs) => {
-                for row in &rs.rows {
+                for row in all_rows(&rs)? {
                     member_of.push(edge(row)?);
                 }
                 match reads
@@ -859,7 +880,7 @@ pub(crate) async fn detail_capped(
                     .await?
                 {
                     Some(rs) => {
-                        for row in &rs.rows {
+                        for row in all_rows(&rs)? {
                             members.push(edge(row)?);
                         }
                     }
@@ -868,7 +889,7 @@ pub(crate) async fn detail_capped(
             }
             None if own => {
                 let rs = reads.query(MYSQL_OWN_ROLES_SQL, &account_params).await?;
-                for row in &rs.rows {
+                for row in all_rows(&rs)? {
                     member_of.push(edge(row)?);
                 }
             }
@@ -895,7 +916,7 @@ pub(crate) async fn detail_capped(
     }
     attributes.extend(tail);
     // MySQL: a role is an account granted to another one.
-    let kind = kind.unwrap_or(if members.rows.is_empty() {
+    let kind = kind.unwrap_or(if members.is_empty() {
         AccountKind::User
     } else {
         AccountKind::Role
@@ -962,9 +983,9 @@ pub(crate) async fn detail_capped(
         },
         kind,
         attributes,
-        truncated: privileges.truncated || member_of.truncated || members.truncated,
-        member_of: member_of.rows,
-        members: members.rows,
+        truncated: privileges.truncated,
+        member_of: sorted_grants(member_of),
+        members: sorted_grants(members),
         privileges: privileges.rows,
         database: None,
         limitations,
@@ -1001,6 +1022,8 @@ mod tests {
         sent: Mutex<Vec<Statement>>,
         /// Every statement waits for the canceller, then ends like an interrupted one.
         hangs: bool,
+        /// The connection is busy with something else: no statement gets it.
+        queued: bool,
         cancel: Arc<tokio::sync::Notify>,
         cancels: Arc<AtomicUsize>,
     }
@@ -1014,6 +1037,7 @@ mod tests {
             answer: Box::new(answer),
             sent: Mutex::new(Vec::new()),
             hangs: false,
+            queued: false,
             cancel: Arc::default(),
             cancels: Arc::default(),
         }
@@ -1086,6 +1110,20 @@ mod tests {
                 return Err(AppError::new(ErrorKind::Cancelled, "query cancelled"));
             }
             (self.answer)(stmt)
+        }
+        /// As a driver does: wait for the connection, arm the cancel, run, disarm.
+        async fn query_cancellable(
+            &self,
+            stmt: &Statement,
+            cancel: &StatementCancel,
+        ) -> AppResult<ResultSet> {
+            while self.queued && !cancel.is_requested() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            cancel.arm(self.canceller())?;
+            let out = self.query(stmt).await;
+            cancel.disarm().await;
+            out
         }
         async fn query_full(&self, _: &Statement) -> AppResult<ResultSet> {
             stub()
@@ -1430,10 +1468,21 @@ mod tests {
     #[test]
     fn statements_are_bounded() {
         let accounts = format!(" LIMIT {}", MAX_ACCOUNTS + 1);
-        for sql in [MYSQL_LIST_SQL, MYSQL_GRANTED_ROLES_SQL, MARIADB_LIST_SQL] {
+        // Lists that must be whole: as many rows as a session keeps, one more is refused.
+        for sql in [
+            MYSQL_LIST_SQL,
+            MYSQL_GRANTED_ROLES_SQL,
+            MARIADB_LIST_SQL,
+            MYSQL_MEMBER_OF_SQL,
+            MYSQL_MEMBERS_SQL,
+            MYSQL_OWN_ROLES_SQL,
+            MARIADB_MEMBER_OF_SQL,
+            MARIADB_MEMBERS_SQL,
+            MARIADB_OWN_ROLES_SQL,
+        ] {
             assert!(sql.ends_with(&accounts), "{sql}");
         }
-        assert!(TOO_MANY_ACCOUNTS.contains(&MAX_ACCOUNTS.to_string()));
+        assert!(TOO_MANY.contains(&MAX_ACCOUNTS.to_string()));
         // One row past the cap, so a cut is known; a session keeps that many rows.
         const { assert!(MAX_PRIVILEGE_ROWS < MAX_RESULT_ROWS) };
         let capped = format!(" LIMIT {}", MAX_PRIVILEGE_ROWS + 1);
@@ -1443,12 +1492,6 @@ mod tests {
             TABLE_PRIVILEGES_SQL,
             COLUMN_PRIVILEGES_SQL,
             ROUTINE_PRIVILEGES_SQL,
-            MYSQL_MEMBER_OF_SQL,
-            MYSQL_MEMBERS_SQL,
-            MYSQL_OWN_ROLES_SQL,
-            MARIADB_MEMBER_OF_SQL,
-            MARIADB_MEMBERS_SQL,
-            MARIADB_OWN_ROLES_SQL,
         ] {
             assert!(sql.ends_with(&capped), "{sql}");
         }
@@ -1532,9 +1575,9 @@ mod tests {
         assert_eq!(
             summary(&listed),
             [
-                ("PUBLIC", None, Role, true, false),
                 ("app", Some("%"), User, false, true),
                 ("mariadb.sys", Some("localhost"), User, true, true),
+                ("PUBLIC", None, Role, true, false),
                 ("readers", None, Role, false, false),
                 ("root", Some("%"), User, false, false),
             ]
@@ -2005,10 +2048,113 @@ mod tests {
         let d = detail_capped(&s, &app, 9).await.unwrap();
         assert_eq!(d.privileges.len(), 9);
         assert!(d.truncated);
-        // The role lists are bounded by the same cap.
+        // The cap is for the privileges; the roles are whole.
         let d = detail_capped(&s, &app, 0).await.unwrap();
-        assert!(d.privileges.is_empty() && d.member_of.is_empty());
+        assert!(d.privileges.is_empty());
+        assert_eq!(d.member_of.len(), 1);
         assert!(d.truncated);
+    }
+
+    /// The role lists have no "truncated" mark: more grants than a result keeps is an
+    /// error, like too many accounts.
+    #[tokio::test]
+    async fn too_many_role_grants_is_an_error_not_a_cut_list() {
+        for (version, cut) in [
+            (MYSQL, MYSQL_MEMBER_OF_SQL),
+            (MYSQL, MYSQL_MEMBERS_SQL),
+            (MARIADB, MARIADB_MEMBER_OF_SQL),
+            (MARIADB, MARIADB_MEMBERS_SQL),
+        ] {
+            let s = fake(version, move |stmt| {
+                let answer = if version == MYSQL {
+                    mysql_server(stmt)
+                } else {
+                    mariadb_server(stmt)
+                };
+                if stmt.sql == cut {
+                    return Ok(ResultSet {
+                        truncated: true,
+                        ..rows(&[])
+                    });
+                }
+                answer
+            });
+            let role = acc("readers", (version == MYSQL).then_some("%"));
+            let err = detail(&s, &role).await.unwrap_err();
+            assert_eq!(
+                (err.kind, err.message.as_str()),
+                (ErrorKind::Invalid, TOO_MANY),
+                "{cut}"
+            );
+        }
+    }
+
+    /// Lists are sorted alike on every engine: by name without regard to case, then
+    /// exactly, then by host.
+    #[test]
+    fn the_order_of_accounts() {
+        let summary = |name: &str, host: Option<&str>| AccountSummary {
+            account: acc(name, host),
+            kind: AccountKind::User,
+            system: false,
+            locked: false,
+        };
+        let listed = sorted(vec![
+            summary("Zed", Some("%")),
+            summary("app", Some("localhost")),
+            summary("App", Some("%")),
+            summary("admin", None),
+            summary("app", Some("%")),
+            summary("Admin", Some("%")),
+        ]);
+        let order: Vec<_> = listed
+            .iter()
+            .map(|a| (a.account.name.as_str(), a.account.host.as_deref()))
+            .collect();
+        assert_eq!(
+            order,
+            [
+                ("Admin", Some("%")),
+                ("admin", None),
+                ("App", Some("%")),
+                ("app", Some("%")),
+                ("app", Some("localhost")),
+                ("Zed", Some("%")),
+            ]
+        );
+    }
+
+    /// The driver checks every statement before it sends it (one statement, comments it
+    /// trusts, ASCII only under a client character set that is not UTF-8): none of the
+    /// constants is refused, whatever the session's `sql_mode`.
+    #[test]
+    fn the_driver_guard_lets_every_statement_through() {
+        use crate::driver::mysql::guard_refusal_under;
+        for sql in ALL_SQL {
+            assert!(sql.is_ascii(), "{sql}");
+            // Nothing a mode reads another way: `"` (ANSI_QUOTES), `\`
+            // (NO_BACKSLASH_ESCAPES), `[` (MSSQL), and no second statement or line comment.
+            for odd in ['"', '\\', '[', '\0', ';', '#'] {
+                assert!(!sql.contains(odd), "{odd:?} in {sql}");
+            }
+            assert!(!sql.contains("--"), "{sql}");
+            for mode in [
+                "",
+                "ANSI_QUOTES",
+                "NO_BACKSLASH_ESCAPES",
+                "ANSI_QUOTES,NO_BACKSLASH_ESCAPES,PIPES_AS_CONCAT,IGNORE_SPACE",
+                "MSSQL",
+                "ORACLE",
+            ] {
+                for charset in ["utf8mb4", "utf8mb3", "latin1", "ascii"] {
+                    assert_eq!(
+                        guard_refusal_under(sql, mode, charset),
+                        None,
+                        "{mode} {charset}: {sql}"
+                    );
+                }
+            }
+        }
     }
 
     #[tokio::test]
@@ -2023,7 +2169,7 @@ mod tests {
         let err = list(&s).await.unwrap_err();
         assert_eq!(
             (err.kind, err.message.as_str()),
-            (ErrorKind::Query, TOO_MANY_ACCOUNTS)
+            (ErrorKind::Invalid, TOO_MANY)
         );
     }
 
@@ -2056,6 +2202,23 @@ mod tests {
         assert!(within_a_second_of_the_limit(started.elapsed()));
         assert_eq!(s.cancels.load(Ordering::SeqCst), 2);
         assert_eq!(s.sent().len(), 2);
+    }
+
+    /// A statement still waiting for the connection at the limit (a commit holds it) never
+    /// runs, and nothing is interrupted: the cancel is only sent for a running statement.
+    #[tokio::test(start_paused = true)]
+    async fn a_statement_still_queued_at_the_limit_never_runs() {
+        let mut s = fake(MYSQL, mysql_server);
+        s.queued = true;
+        let started = Instant::now();
+        let err = list(&s).await.unwrap_err();
+        assert_eq!(
+            (err.kind, err.message.as_str()),
+            (ErrorKind::Query, TIMED_OUT)
+        );
+        assert!(within_a_second_of_the_limit(started.elapsed()));
+        assert!(s.sent().is_empty());
+        assert_eq!(s.cancels.load(Ordering::SeqCst), 0);
     }
 
     /// The limit is for the whole call: a slow statement leaves less to the next ones.
