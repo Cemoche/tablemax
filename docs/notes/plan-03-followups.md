@@ -112,10 +112,14 @@ out; lines it resolved in part keep only what is still open.
 ## Deferred (Task 3)
 
 - Resolved by #46: a SQLite row whose primary key (not `INTEGER PRIMARY KEY`) holds NULL
-  is edited by its rowid (the page selects it apart from the columns, `RowKey` ends with
-  it, `k IS NULL AND rowid = …`; WITHOUT ROWID tables refuse a rowid: their key is NOT
-  NULL). A key column without type affinity is compared by the storage class it was
-  loaded with (`CAST(? AS INTEGER) + 0`: the integer 42, never the text '42'). An UPDATE /
+  is edited by its rowid (the page selects it under a fixed alias and hands it over apart
+  from the columns, taken out by position: SQLite names every rowid alias `rowid` in a
+  result; `RowKey` ends with it, `k IS NULL AND rowid = …`; WITHOUT ROWID tables refuse a
+  rowid: their key is NOT NULL; with columns named `rowid`, `_rowid_` and `oid` no rowid
+  is reachable and such a row is refused). A key column without type affinity, or
+  declared `ANY` (STRICT tables keep the storage class there), is compared by the storage
+  class it was loaded with (`CAST(? AS INTEGER) + 0`: the integer 42, never the text
+  '42'). An UPDATE /
   DELETE a trigger or rule skipped (PG `BEFORE` trigger returning NULL, SQLite
   `RAISE(IGNORE)`) says so instead of "stale row" (probed in the transaction).
 - MySQL `FLOAT` (single precision) key columns: refused since #46 ("row key column k is
@@ -138,14 +142,17 @@ out; lines it resolved in part keep only what is still open.
   `E'…'` for backslashes and bytes, like the frontend copy, whatever
   `standard_conforming_strings` says.
 - `dml.rs` mixes statement building and apply bookkeeping.
-- Resolved by #46: PG arrays of a domain (`d5[]` over `varchar(5)`) are cast to the
-  element's base type (`character varying[]`), the column applying the modifier; their
-  comparisons cast the column too (no `=` between `d5[]` and `character varying[]`; a
-  no-op for other arrays, index kept). Arrays of a domain over an array keep the domain's
-  type. The first commit after a server closed the idle browse connection finds it
-  before sending any change (`dml::NOTHING_SENT`) and runs once more on a fresh
-  connection; a connection lost after a change may have been sent stays an unknown
-  outcome and is never retried.
+- Resolved by #46: PG arrays of a domain (`d5[]` over `varchar(5)`) are written cast to
+  the element's base type (`character varying[]`), the column applying the modifier. No
+  `=` compares `d5[]` with `character varying[]`: a row key is compared with the loaded
+  value cast to the column's own type (`type_name`; the bare column keeps its index), a
+  filter casts the column to the base type (exact: a too-long value matches nothing; the
+  index of an array of a domain is not used by such a filter). Arrays of a domain over an
+  array keep the domain's type. The first commit after a server closed the idle browse
+  connection finds it before sending any change (`dml::NOTHING_SENT`) and runs once more
+  on a fresh connection to the same database (only while the lost connection is still
+  the workspace's; `switch_database` is refused while a commit runs); a connection lost
+  after a change may have been sent stays an unknown outcome and is never retried.
 
 ## Deferred (Task 4)
 

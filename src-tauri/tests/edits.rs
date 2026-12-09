@@ -13,7 +13,8 @@ use std::time::Duration;
 
 use common::{mysql_urls, params_from_url, pg_urls, unique_schema};
 use tablemax_lib::driver::dml::{
-    ApplyOutcome, EditValue, RowChange, RowKey, SKIPPED_ROW, STALE_ROW, build_change,
+    ApplyOutcome, EditValue, RowChange, RowKey, SKIPPED_ROW, STALE_ROW, build_change, build_probe,
+    render_preview,
 };
 use tablemax_lib::driver::mysql::connect_mysql;
 use tablemax_lib::driver::postgres::connect_postgres;
@@ -25,8 +26,8 @@ use tablemax_lib::driver::{
     ConnectParams, Dialect, DriverKind, ObjectRef, PageRequest, ResultSet, RowCount, Session,
 };
 use tablemax_lib::error::ErrorKind;
-use tablemax_lib::manager::COMMIT_ALREADY_RUNNING;
 use tablemax_lib::manager::SessionManager;
+use tablemax_lib::manager::{COMMIT_ALREADY_RUNNING, RECONNECT_DURING_COMMIT};
 use tablemax_lib::secrets::MemorySecretStore;
 use tablemax_lib::ssh::known_hosts::KnownHosts;
 use tablemax_lib::store::{ConnectionConfig, ConnectionStore, EnvTag, PasswordMode};
@@ -1977,7 +1978,10 @@ async fn pg_arrays_of_typmod_domains_cast_to_the_element_base_type() {
         let other = 1 - at;
         assert_eq!(as_str(&cell(&rs, other, "m")), "{happy}");
 
-        // The preview shows the casts that run.
+        // The preview shows the casts that run: the value written as the element's base
+        // type, the key compared as the column's own type (its index stays usable).
+        let own = info.column("k").unwrap().type_name.clone();
+        assert!(own.ends_with(".d5[]"), "{own}");
         let preview = fx
             .mgr
             .changes_preview(
@@ -1991,7 +1995,7 @@ async fn pg_arrays_of_typmod_domains_cast_to_the_element_base_type() {
             preview,
             [format!(
                 "UPDATE {t} SET \"k\" = CAST('{{xyz}}'::text AS character varying[]) WHERE \
-                 CAST(\"k\" AS character varying[]) = CAST('{{abc}}'::text AS character varying[])"
+                 \"k\" = CAST('{{abc}}'::text AS {own})"
             )]
         );
 
@@ -2536,5 +2540,357 @@ async fn server_pages_carry_no_rowids() {
             .await
             .unwrap();
         assert!(page.row_ids.is_none(), "{:?}", fx.kind);
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Review of #46 (PR #529): a retry never changes database, rowids never leak into a page,
+// STRICT `ANY` keys, domain-array keys keep their index
+// ---------------------------------------------------------------------------------------
+
+/// `SELECT v FROM public.r46 WHERE id = 1` in database `db`.
+async fn v_in(params: &ConnectParams, db: &str) -> CellValue {
+    let mut p = params.clone();
+    p.database = Some(db.into());
+    let s = connect_postgres(&p).await.unwrap();
+    let rs = s
+        .query(&Statement {
+            sql: "SELECT v FROM public.r46 WHERE id = 1".into(),
+            params: vec![],
+        })
+        .await
+        .unwrap();
+    let _ = s.close().await;
+    rs.rows[0][0].clone()
+}
+
+/// A database switch while a commit waits for the browse connection (queued behind a
+/// read) is refused: the commit can never end up on the other database's connection
+/// (found closed, it would count as "nothing sent" and be sent again there).
+#[tokio::test]
+async fn switching_database_during_a_commit_is_refused() {
+    for url in pg_urls() {
+        let params = params_from_url(&url, DriverKind::Postgres);
+        let admin = connect_postgres(&params).await.unwrap();
+        let tag = unique_schema();
+        let (a, b) = (format!("{tag}_a"), format!("{tag}_b"));
+        let mut cleanups = Vec::new();
+        for db in [&a, &b] {
+            admin
+                .execute(&format!("CREATE DATABASE {db}"))
+                .await
+                .unwrap();
+            cleanups.push(Cleanup {
+                params: params.clone(),
+                sql: format!("DROP DATABASE IF EXISTS {db} WITH (FORCE)"),
+            });
+            let mut p = params.clone();
+            p.database = Some(db.clone());
+            let s = connect_postgres(&p).await.unwrap();
+            s.execute("CREATE TABLE public.r46 (id int PRIMARY KEY, v int)")
+                .await
+                .unwrap();
+            s.execute("INSERT INTO public.r46 VALUES (1, 1)")
+                .await
+                .unwrap();
+            let _ = s.close().await;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = manager(&dir);
+        let mut pa = params.clone();
+        pa.database = Some(a.clone());
+        let ws = open(
+            &mgr,
+            config(DriverKind::Postgres, Some(&pa), None),
+            pa.password.clone(),
+        )
+        .await;
+        let obj = ObjectRef {
+            schema: Some("public".into()),
+            name: "r46".into(),
+        };
+        let req = PageRequest {
+            object: obj.clone(),
+            limit: 300,
+            offset: 0,
+            sort: None,
+            filters: vec![],
+            combine: FilterCombine::And,
+        };
+        mgr.table_page(&ws, &req).await.unwrap();
+        // A read in flight on the browse connection: the commit waits behind it.
+        let browse = mgr.browse(&ws).await.unwrap();
+        let sleeper = tokio::spawn(async move {
+            browse
+                .query(&Statement {
+                    sql: "SELECT pg_sleep(3)".into(),
+                    params: vec![],
+                })
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let (m2, ws2, o2) = (mgr.clone(), ws.clone(), obj.clone());
+        let commit = tokio::spawn(async move {
+            m2.changes_apply(&ws2, &o2, &[update(int_key(1), &[("v", text("2"))])], true)
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let switched = mgr.switch_database(&ws, &b).await;
+        let out = tokio::time::timeout(WAIT, commit)
+            .await
+            .expect("the commit must end")
+            .unwrap();
+        let _ = sleeper.await;
+        let (va, vb) = (v_in(&params, &a).await, v_in(&params, &b).await);
+        let _ = mgr.close_workspace(&ws).await;
+        let _ = admin.close().await;
+        assert_eq!(vb, CellValue::Int(1), "database B was written: {out:?}");
+        let e = switched.expect_err("the switch must be refused while the commit runs");
+        assert_eq!(
+            (e.kind, e.message.as_str()),
+            (ErrorKind::Invalid, RECONNECT_DURING_COMMIT)
+        );
+        let o = out.unwrap();
+        assert!(o.applied, "{o:?}");
+        assert_eq!(va, CellValue::Int(2));
+        drop(cleanups);
+    }
+}
+
+/// SQLite reports any rowid name as `rowid` in a result: the page's rowid comes under a
+/// fixed alias and is taken out by position, so a column named `rowid`, `_rowid_` or `oid`
+/// never loses its values to it and the rowid never shows as a column. With all three
+/// names taken, no rowid is reachable: a row whose key is NULL is refused.
+#[tokio::test]
+async fn shadowed_rowid_names_never_leak_into_the_page() {
+    let fx = sqlite_fixture().await;
+    let shadows: [&[&str]; 4] = [
+        &["rowid"],
+        &["_rowid_"],
+        &["oid"],
+        &["rowid", "_rowid_", "oid"],
+    ];
+    for (n, names) in shadows.into_iter().enumerate() {
+        let name = format!("sh{n}");
+        let t = fx.q(&name);
+        let extra: Vec<String> = names.iter().map(|c| format!("\"{c}\" text")).collect();
+        fx.run(&format!(
+            "CREATE TABLE {t} ({}, code text PRIMARY KEY, v int)",
+            extra.join(", ")
+        ))
+        .await;
+        let vals = |code: &str, v: i64| {
+            let own: Vec<String> = names.iter().map(|c| format!("'{c}-{v}'")).collect();
+            format!("({}, {code}, {v})", own.join(", "))
+        };
+        fx.run(&format!(
+            "INSERT INTO {t} VALUES {}, {}, {}",
+            vals("NULL", 1),
+            vals("NULL", 2),
+            vals("'k'", 3)
+        ))
+        .await;
+        let page = fx
+            .mgr
+            .table_page_keyed(
+                &fx.ws,
+                &PageRequest {
+                    object: fx.obj(&name),
+                    limit: 300,
+                    offset: 0,
+                    sort: None,
+                    filters: vec![],
+                    combine: FilterCombine::And,
+                },
+            )
+            .await
+            .unwrap();
+        let mut want: Vec<String> = names.iter().map(|c| c.to_string()).collect();
+        want.extend(["code".to_string(), "v".to_string()]);
+        let got: Vec<String> = page.result.columns.iter().map(|c| c.name.clone()).collect();
+        assert_eq!(got, want, "{names:?}");
+        let rs = &page.result;
+        assert!(rs.rows.iter().all(|r| r.len() == want.len()), "{names:?}");
+        let at = |v: i64| {
+            (0..rs.rows.len())
+                .find(|&i| cell(rs, i, "v") == CellValue::Int(v))
+                .unwrap()
+        };
+        // The user's own columns keep their values.
+        for c in names {
+            assert_eq!(
+                cell(rs, at(2), c),
+                CellValue::Text(format!("{c}-2")),
+                "{names:?}"
+            );
+        }
+        let null_key = key(rs, at(2), &["code"]);
+        if names.len() == 3 {
+            assert!(page.row_ids.is_none(), "{names:?}");
+            let e = fx
+                .mgr
+                .changes_apply(
+                    &fx.ws,
+                    &fx.obj(&name),
+                    &[update(null_key, &[("v", text("9"))])],
+                    false,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(e.kind, ErrorKind::Invalid);
+            assert_eq!(
+                e.message,
+                "change 0: row has a NULL key, and columns named rowid, _rowid_ and oid hide \
+                 its rowid: it cannot be edited"
+            );
+            continue;
+        }
+        let ids = page.row_ids.clone().expect("rowids");
+        assert!(
+            !names.contains(&ids.column.as_str()),
+            "{names:?}: {}",
+            ids.column
+        );
+        let mut k = null_key;
+        k.0.push((ids.column.clone(), ids.values[at(2)].clone()));
+        // Writing the user's own `rowid`-named column and `v` of the NULL-key row 2.
+        let c0 = names[0];
+        let o = fx
+            .apply(
+                &name,
+                vec![update(k, &[(c0, text("mine")), ("v", text("20"))])],
+            )
+            .await;
+        assert!(o.applied, "{names:?}: {o:?}");
+        assert_eq!(o.affected, vec![1]);
+        let rs2 = fx.page(&name).await;
+        let at2 = |v: i64| {
+            (0..rs2.rows.len())
+                .find(|&i| cell(&rs2, i, "v") == CellValue::Int(v))
+                .unwrap()
+        };
+        assert_eq!(
+            cell(&rs2, at2(20), c0),
+            CellValue::Text("mine".into()),
+            "{names:?}"
+        );
+        assert_eq!(
+            cell(&rs2, at2(1), c0),
+            CellValue::Text(format!("{c0}-1")),
+            "{names:?}"
+        );
+        assert_eq!(
+            cell(&rs2, at2(3), c0),
+            CellValue::Text(format!("{c0}-3")),
+            "{names:?}"
+        );
+    }
+}
+
+/// A STRICT table's `ANY` column keeps each value's storage class (the integer 42 and the
+/// text '42' can both be keys), and a non-STRICT `ANY` column has NUMERIC affinity: both
+/// are compared by the storage class the key was loaded with.
+#[tokio::test]
+async fn sqlite_any_keys_hit_exactly_their_row() {
+    let fx = sqlite_fixture().await;
+    let t = fx.q("strict_any");
+    fx.run(&format!(
+        "CREATE TABLE {t} (k ANY PRIMARY KEY, v TEXT) STRICT"
+    ))
+    .await;
+    let literals = ["42", "'42'", "1.5", "'1.5'", "-7"];
+    for (i, lit) in literals.iter().enumerate() {
+        fx.run(&format!("INSERT INTO {t} VALUES ({lit}, 'r{i}')"))
+            .await;
+    }
+    for target in 0..literals.len() {
+        let rs = fx.page("strict_any").await;
+        let at = (0..rs.rows.len())
+            .find(|&i| cell(&rs, i, "v") == CellValue::Text(format!("r{target}")))
+            .unwrap();
+        let o = fx
+            .apply(
+                "strict_any",
+                vec![update(
+                    key(&rs, at, &["k"]),
+                    &[("v", text(&format!("hit{target}")))],
+                )],
+            )
+            .await;
+        assert!(o.applied, "{target}: {o:?}");
+        assert_eq!(o.affected, vec![1]);
+        let rs = fx.page("strict_any").await;
+        let hits: Vec<String> = (0..rs.rows.len())
+            .map(|i| as_str(&cell(&rs, i, "v")).to_string())
+            .filter(|v| v.starts_with("hit"))
+            .collect();
+        assert_eq!(hits.len(), target + 1, "{target}: {hits:?}");
+        assert!(hits.contains(&format!("hit{target}")), "{target}: {hits:?}");
+    }
+    // Not STRICT: `ANY` gives NUMERIC affinity.
+    let literals = ["42", "'abc'", "1.5", "-7"];
+    for target in 0..literals.len() {
+        key_hits_one_row(&fx, &format!("any_{target}"), "ANY", &literals, target).await;
+    }
+}
+
+/// A key of an array of a domain is compared with the value cast to the column's own type:
+/// the column stays bare, so its primary key index serves the UPDATE, the probe and the
+/// cell read (a cast of the column would hide it).
+#[tokio::test]
+async fn pg_domain_array_keys_use_their_index() {
+    for url in pg_urls() {
+        let fx = pg_fixture(&url).await;
+        let s = quote_ident(Dialect::Postgres, &fx.schema);
+        fx.run(&format!("CREATE DOMAIN {s}.d5 AS varchar(5)")).await;
+        let t = fx.q("dk");
+        fx.run(&format!("CREATE TABLE {t} (k {s}.d5[] PRIMARY KEY, v int)"))
+            .await;
+        fx.run(&format!(
+            "INSERT INTO {t} SELECT ARRAY['a' || g], g FROM generate_series(1, 2000) g"
+        ))
+        .await;
+        fx.run(&format!("ANALYZE {t}")).await;
+        let info = fx.mgr.table_info(&fx.ws, &fx.obj("dk")).await.unwrap();
+        let k = RowKey(vec![("k".into(), CellValue::Text("{a7}".into()))]);
+        let upd = update(k.clone(), &[("v", text("70"))]);
+        let probe = build_probe(Dialect::Postgres, &info, &upd)
+            .unwrap()
+            .unwrap();
+        let change = build_change(Dialect::Postgres, &info, &upd).unwrap();
+        fx.run("SET enable_seqscan = off").await;
+        for stmt in [&probe, &change] {
+            let sql = format!(
+                "EXPLAIN (COSTS OFF) {}",
+                render_preview(Dialect::Postgres, stmt, true)
+            );
+            let plan = fx
+                .raw
+                .query(&Statement {
+                    sql: sql.clone(),
+                    params: vec![],
+                })
+                .await
+                .unwrap();
+            let text: Vec<String> = plan
+                .rows
+                .iter()
+                .map(|r| as_str(&r[0]).to_string())
+                .collect();
+            let text = text.join("\n");
+            assert!(text.contains("Index"), "{sql}\n{text}");
+            assert!(!text.contains("Seq Scan"), "{sql}\n{text}");
+        }
+        fx.run("SET enable_seqscan = on").await;
+        let o = fx.apply("dk", vec![upd]).await;
+        assert!(o.applied, "{o:?}");
+        assert_eq!(o.affected, vec![1]);
+        assert_eq!(
+            fx.mgr
+                .cell_value(&fx.ws, &fx.obj("dk"), &k, "v")
+                .await
+                .unwrap(),
+            CellValue::Int(70)
+        );
     }
 }

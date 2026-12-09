@@ -105,10 +105,11 @@ pub fn build_page(d: Dialect, info: &TableInfo, req: &PageRequest) -> AppResult<
     let mut b = Builder::new(d);
     let zero_top = d == Dialect::SqlServer && req.limit == 0;
     let top = if zero_top { "TOP (0) " } else { "" };
-    // A row whose key holds NULL is found by its rowid: selected after the columns
-    // ([`split_row_ids`] takes it out again).
+    // A row whose key holds NULL is found by its rowid: selected after the columns, under
+    // a fixed alias (SQLite names every rowid alias `rowid` in a result), and taken out
+    // again by position ([`split_row_ids`]).
     let rowid = rowid_fallback(d, info)
-        .map(|r| format!(", {r}"))
+        .map(|r| format!(", {r} AS {}", quote_ident(d, PAGE_ROWID_ALIAS)))
         .unwrap_or_default();
     b.sql = format!("SELECT {top}*{rowid} FROM {}", qualified(d, &info.object));
     b.push_where(info, &req.filters, req.combine)?;
@@ -284,7 +285,7 @@ fn default_order(d: Dialect, info: &TableInfo) -> Vec<(String, String)> {
 
 /// The first of the names SQLite reads as a table's rowid that no column of `info` takes
 /// (a real column shadows the name).
-fn rowid_name(info: &TableInfo) -> Option<&'static str> {
+pub(super) fn rowid_name(info: &TableInfo) -> Option<&'static str> {
     ["rowid", "_rowid_", "oid"].into_iter().find(|alias| {
         !info
             .columns
@@ -332,25 +333,20 @@ pub struct TablePage {
     pub row_ids: Option<RowIds>,
 }
 
-/// Takes the rowid [`build_page`] selected after the columns out of `rs` (no-op when it
-/// selected none).
+/// The alias of the rowid [`build_page`] selects after the columns. Only a name for the
+/// result: [`split_row_ids`] takes that column out by its position, the last one, so a
+/// table column with the same name is never mistaken for it.
+const PAGE_ROWID_ALIAS: &str = "tablemax_rowid";
+
+/// Takes the rowid [`build_page`] selected after the columns out of `rs`: the last column
+/// whenever the table has a [`rowid_fallback`] (no-op otherwise).
 pub fn split_row_ids(d: Dialect, info: &TableInfo, mut rs: ResultSet) -> TablePage {
-    let Some(name) = rowid_fallback(d, info) else {
+    let Some(name) = rowid_fallback(d, info).filter(|_| !rs.columns.is_empty()) else {
         return TablePage {
             result: rs,
             row_ids: None,
         };
     };
-    if rs
-        .columns
-        .last()
-        .is_none_or(|c| !c.name.eq_ignore_ascii_case(name))
-    {
-        return TablePage {
-            result: rs,
-            row_ids: None,
-        };
-    }
     rs.columns.pop();
     let values = rs
         .rows
@@ -1548,7 +1544,7 @@ mod tests {
         let s = build_page(Dialect::Sqlite, &info, &req_with(vec![])).unwrap();
         assert_eq!(
             s.sql,
-            r#"SELECT *, rowid FROM "main"."order" ORDER BY "code" LIMIT 300 OFFSET 0"#
+            r#"SELECT *, rowid AS "tablemax_rowid" FROM "main"."order" ORDER BY "code" LIMIT 300 OFFSET 0"#
         );
         let mut shadowed = sqlite_nullable_key();
         shadowed.columns.push(column("rowid", "INT"));
@@ -1618,11 +1614,36 @@ mod tests {
         assert!(page.row_ids.is_none());
         let v = serde_json::to_value(&page).unwrap();
         assert!(v.get("rowIds").is_none());
-        let mut short = rs.clone();
-        short.columns.pop();
-        let page = split_row_ids(Dialect::Sqlite, &info, short.clone());
-        assert_eq!(page.result, short);
-        assert!(page.row_ids.is_none());
+        // By position, never by name: a table's own `rowid` (or alias-named) column stays.
+        let mut shadowed = info.clone();
+        shadowed.columns.insert(0, column("rowid", "TEXT"));
+        shadowed.columns.push(column("tablemax_rowid", "TEXT"));
+        let names = ["rowid", "code", "v", "tablemax_rowid", "tablemax_rowid"];
+        let rs = ResultSet {
+            columns: names.iter().map(|n| meta(n)).collect(),
+            rows: vec![vec![
+                CellValue::Text("mine".into()),
+                CellValue::Null,
+                CellValue::Int(1),
+                CellValue::Text("also mine".into()),
+                CellValue::Int(5),
+            ]],
+            truncated: false,
+        };
+        let page = split_row_ids(Dialect::Sqlite, &shadowed, rs);
+        let kept: Vec<&str> = page
+            .result
+            .columns
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect();
+        assert_eq!(kept, names[..4]);
+        assert_eq!(page.result.rows[0][3], CellValue::Text("also mine".into()));
+        let ids = page.row_ids.unwrap();
+        assert_eq!(
+            (ids.column.as_str(), ids.values),
+            ("_rowid_", vec![CellValue::Int(5)])
+        );
     }
 
     #[test]

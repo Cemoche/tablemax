@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use super::meta::{ColumnInfo, TableInfo};
 use super::query::{
-    Builder, SqlParam, Statement, compared_column, mysql_single_float, rowid_fallback,
+    Builder, SqlParam, Statement, mysql_single_float, rowid_fallback, rowid_name,
     sqlite_without_affinity,
 };
 use super::sql::{qualified, quote_ident, quote_literal, reserve_value};
@@ -537,9 +537,11 @@ fn once_each(pairs: &[(String, EditValue)]) -> AppResult<&[(String, EditValue)]>
 
 /// ` WHERE k1 = … AND k2 = …` over the row key columns, in row key order. Each value is
 /// compared so that it matches only what the row stores (the key is unique, so one row at
-/// most): a SQLite column without type affinity by the storage class the value was loaded
-/// with (`CAST(? AS INTEGER) + 0`: no affinity either, so the integer 42 never matches the
-/// text '42'), a PostgreSQL array as its base type on both sides ([`compared_column`]). A
+/// most): a SQLite column without type affinity, or declared `ANY`, by the storage class
+/// the value was loaded with (`CAST(? AS INTEGER) + 0`: no affinity either, so the integer
+/// 42 never matches the text '42'); a PostgreSQL array with the value cast to the column's
+/// own type (`type_name`: no `=` compares an array of a domain with its base type's array,
+/// and the bare column keeps its index; the loaded value already fits the modifier). A
 /// MySQL FLOAT key is refused: the server shows it rounded, so the loaded value finds no
 /// row or another one. A SQLite key holding NULL needs the row's rowid
 /// ([`rowid_fallback`]): `k IS NULL AND rowid = …`.
@@ -585,14 +587,27 @@ fn push_key_where(b: &mut Builder, info: &TableInfo, key: &RowKey) -> AppResult<
             conds.push(format!("{} IS NULL", quote_ident(b.d, col)));
             continue;
         }
+        if *value == CellValue::Null
+            && b.d == Dialect::Sqlite
+            && info.has_rowid
+            && rowid_name(info).is_none()
+        {
+            return Err(invalid(
+                "row has a NULL key, and columns named rowid, _rowid_ and oid hide its rowid: \
+                 it cannot be edited",
+            ));
+        }
         let rhs = match key_param(b.d, col, value)? {
             SqlParam::Text(t) => match sqlite_storage_class(b.d, column, value) {
                 Some(class) => b.stored_as(&t, class),
+                None if b.d == Dialect::Postgres && column.base_type.ends_with("[]") => {
+                    b.typed(&t, &column.type_name)
+                }
                 None => b.typed(&t, &column.base_type),
             },
             SqlParam::Bytes(v) => b.bytes(v),
         };
-        conds.push(format!("{} = {rhs}", compared_column(b.d, column)));
+        conds.push(format!("{} = {rhs}", quote_ident(b.d, col)));
     }
     if let (Some(name), Some(id)) = (rowid, row_id) {
         let id = match id {
@@ -614,11 +629,14 @@ fn is_rowid_name(name: &str) -> bool {
         .any(|r| name.eq_ignore_ascii_case(r))
 }
 
-/// SQLite: the storage class a key value of a column without type affinity is compared
+/// SQLite: the storage class a key value of a column without type affinity, or declared
+/// `ANY` (a STRICT table keeps each value's storage class there; elsewhere `ANY` gives
+/// NUMERIC affinity, which an integer or a real compares exactly with too), is compared
 /// with, from how it was loaded (an integer or a real; text and bytes are bound as they
 /// are). None elsewhere.
 fn sqlite_storage_class(d: Dialect, column: &ColumnInfo, v: &CellValue) -> Option<&'static str> {
-    if d != Dialect::Sqlite || !sqlite_without_affinity(&column.type_name) {
+    let any = column.type_name.trim().eq_ignore_ascii_case("ANY");
+    if d != Dialect::Sqlite || !(any || sqlite_without_affinity(&column.type_name)) {
         return None;
     }
     match v {
@@ -1862,8 +1880,10 @@ mod tests {
     }
 
     #[test]
-    fn pg_array_keys_compare_as_their_base_type() {
-        let t = keyed(Dialect::Postgres, "character varying[]", &["k"]);
+    fn pg_array_keys_compare_with_the_value_cast_to_the_column_type() {
+        // An array of a domain: written as its element's base type, compared as itself.
+        let mut t = keyed(Dialect::Postgres, "character varying[]", &["k"]);
+        t.columns[0].type_name = r#"s."d 5"[]"#.into();
         let k = key(&[("k", CellValue::Text("{ab}".into()))]);
         let s = build_change(
             Dialect::Postgres,
@@ -1876,14 +1896,75 @@ mod tests {
         .unwrap();
         assert_eq!(
             s.sql,
-            r#"UPDATE "public"."order" SET "k" = CAST($1::text AS character varying[]) WHERE CAST("k" AS character varying[]) = CAST($2::text AS character varying[])"#
+            r#"UPDATE "public"."order" SET "k" = CAST($1::text AS character varying[]) WHERE "k" = CAST($2::text AS s."d 5"[])"#
         );
-        let s = build_probe(Dialect::Postgres, &t, &RowChange::Delete { key: k })
+        let s = build_probe(Dialect::Postgres, &t, &RowChange::Delete { key: k.clone() })
             .unwrap()
             .unwrap();
         assert_eq!(
             s.sql,
-            r#"SELECT 1 FROM "public"."order" WHERE CAST("k" AS character varying[]) = CAST($1::text AS character varying[])"#
+            r#"SELECT 1 FROM "public"."order" WHERE "k" = CAST($1::text AS s."d 5"[])"#
+        );
+        // A plain array with a modifier: its own type too (the loaded value fits it).
+        t.columns[0].type_name = "character varying(5)[]".into();
+        let s = build_cell_value(Dialect::Postgres, &t, &k, "v").unwrap();
+        assert!(
+            s.sql
+                .ends_with(r#"WHERE "k" = CAST($1::text AS character varying(5)[])"#),
+            "{}",
+            s.sql
+        );
+        // Scalars keep the base type.
+        let t = keyed(Dialect::Postgres, "varchar(5)", &["k"]);
+        let s = build_cell_value(Dialect::Postgres, &t, &k, "v").unwrap();
+        assert!(
+            s.sql.ends_with(r#"WHERE "k" = CAST($1::text AS varchar)"#),
+            "{}",
+            s.sql
+        );
+    }
+
+    #[test]
+    fn sqlite_any_keys_compare_by_storage_class() {
+        for ty in ["ANY", "any", " Any "] {
+            let t = keyed(Dialect::Sqlite, ty, &["k"]);
+            let del = |v: CellValue| RowChange::Delete {
+                key: key(&[("k", v)]),
+            };
+            let s = build_change(Dialect::Sqlite, &t, &del(CellValue::Int(42))).unwrap();
+            assert_eq!(where_of(&s), r#""k" = CAST(? AS INTEGER) + 0"#, "{ty}");
+            let s = build_change(Dialect::Sqlite, &t, &del(CellValue::Float(1.5))).unwrap();
+            assert_eq!(where_of(&s), r#""k" = CAST(? AS REAL) + 0"#, "{ty}");
+            let s = build_change(Dialect::Sqlite, &t, &del(CellValue::Text("42".into()))).unwrap();
+            assert_eq!(where_of(&s), r#""k" = ?"#, "{ty}");
+        }
+        // A name merely containing ANY is not `ANY`.
+        let t = keyed(Dialect::Sqlite, "COMPANY", &["k"]);
+        let c = RowChange::Delete {
+            key: key(&[("k", CellValue::Int(42))]),
+        };
+        assert_eq!(
+            where_of(&build_change(Dialect::Sqlite, &t, &c).unwrap()),
+            r#""k" = ?"#
+        );
+    }
+
+    #[test]
+    fn a_null_key_with_every_rowid_name_taken_is_refused() {
+        let mut t = nullable_key_table();
+        for name in ["rowid", "_rowid_", "oid"] {
+            t.columns.push(column(name, "text", "text"));
+        }
+        let c = RowChange::Delete {
+            key: key(&[
+                ("k", CellValue::Null),
+                ("code", CellValue::Text("a".into())),
+            ]),
+        };
+        assert_eq!(
+            err(Dialect::Sqlite, &t, &c),
+            "row has a NULL key, and columns named rowid, _rowid_ and oid hide its rowid: it \
+             cannot be edited"
         );
     }
 
