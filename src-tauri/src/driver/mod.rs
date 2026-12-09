@@ -411,6 +411,62 @@ pub trait Session: SessionBase {
     ) -> AppResult<BulkOutcome> {
         Err(not_supported())
     }
+    /// The structure of a table as it is in the database now, with what the engine's
+    /// generator needs beyond it (`ddl::DialectContext`): read on this connection for each
+    /// structure preview and commit, never from a cache. A read only: it changes nothing,
+    /// and `canceller()` interrupts it (`Cancelled`). `NotFound` when the table is gone.
+    /// The context is of this session's dialect, and holds the session settings the plan is
+    /// written for (MySQL / MariaDB: the sql_mode, never a fallback when it is unknown).
+    /// `Invalid` ([`ddl::not_available`]) where the driver does not edit structure (the
+    /// default).
+    async fn ddl_context(&self, _obj: &ObjectRef) -> AppResult<ddl::DdlContext> {
+        Err(ddl::not_available())
+    }
+    /// Runs `plan.statements`, written by `ddl::plan` from `ctx` (this session's own
+    /// `ddl_context` of the same commit), exactly as written and in order. Those statements
+    /// are what the user approved: the driver adds only what frames them and is not in the
+    /// list (`BEGIN`, the lock wait bound of `ddl::ddl_lock_timeout_secs`, `COMMIT` /
+    /// `ROLLBACK`, SQLite's `foreign_keys` around a rebuild). Nothing else runs on the
+    /// session meanwhile. The driver's obligations:
+    ///
+    /// - **All or nothing** where `plan.transactional`: one transaction, rolled back at the
+    ///   first statement the server refuses.
+    /// - **A refused statement is an outcome, not an error**: `Ok` with `applied: false`,
+    ///   `failed_index`, the server's error and `committed` = the statements that stayed
+    ///   applied. Never `Err(Query)` once a statement was sent: the interface would read it
+    ///   as a commit that changed nothing.
+    /// - **`Err` only for what stops the commit or leaves its outcome open**: `Cancelled`
+    ///   (through `canceller()`) when everything was rolled back or nothing had started;
+    ///   `ConnectionLost` or `Connection` when the statements may or may not have been
+    ///   applied (the manager reports that as unknown, never as a failure); a refusal of the
+    ///   checks below (`Invalid`), before any statement.
+    /// - **A late cancel never hides a change**: once something has been committed (the
+    ///   `COMMIT` went through, or a non-transactional statement completed), the result is
+    ///   the applied outcome, never `Cancelled`.
+    /// - **The session must still be the one the plan was written for.** `ctx` is there for
+    ///   that: where the SQL text depends on session state, read that state again under the
+    ///   lock that runs the statements and refuse (`Invalid`, nothing sent) when it differs
+    ///   from `ctx` or is unknown. MySQL / MariaDB (`ddl::mysql::MyContext`): the sql_mode
+    ///   (`NO_BACKSLASH_ESCAPES` decides how the literals of the `ALTER` were escaped: a
+    ///   mismatch lets a literal end early inside the one statement, which no
+    ///   single-statement guard can see), never a fallback for unknown modes, MariaDB's
+    ///   `MSSQL` mode refused, and the `ALTER` passed through the driver's own statement
+    ///   guard (`refusal()`: client character set, dollar quotes, more than one statement)
+    ///   before it is sent.
+    /// - **The table may have changed since `ddl_context`**: a driver that can lock the
+    ///   table inside its transaction (PostgreSQL) reads the structure again there and
+    ///   refuses (`Invalid`) when it is no longer `ctx`, which closes the window between the
+    ///   read and the statements.
+    ///
+    /// `Invalid` ([`ddl::not_available`]) where the driver does not edit structure (the
+    /// default).
+    async fn apply_ddl(
+        &self,
+        _ctx: &ddl::DdlContext,
+        _plan: &ddl::DdlPlan,
+    ) -> AppResult<ddl::StructureOutcome> {
+        Err(ddl::not_available())
+    }
 }
 
 /// A live document session (collections of documents instead of SQL tables).
