@@ -1015,6 +1015,8 @@ export const strings = {
         notStrictSqlMode:
           "The server's SQL mode is not strict: a type change may cut or change stored values without an error.",
         indexesAffected: (names: string) => `Dropping a column also drops these indexes: ${names}`,
+        /** A note of a kind this version cannot explain: said, with its kind, never hidden. */
+        unknown: (kind: string) => `The database reports something this version cannot explain (${kind}).`,
         /** The names past the ones listed. */
         moreNames: (n: number) => `and ${n.toLocaleString("en-US")} more`,
         nameSeparator: ", ",

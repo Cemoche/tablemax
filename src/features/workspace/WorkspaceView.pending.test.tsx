@@ -194,24 +194,21 @@ test("ctrl_s_commits_structure_changes", async () => {
     p().editStructure("t1", object, [], (d) => toggleDropColumn(d, "note"));
   });
   const ops = p().structureList("t1").map((e) => e.op);
+  const shown = { statements: ['ALTER TABLE "users" DROP COLUMN "note"'], transactional: true, notes: [] };
   render(<View />);
   // Before the SQL of the changes is shown (the tab's panel asks for it), Ctrl+S sends nothing.
   await userEvent.keyboard("{Control>}s{/Control}");
   expect(ipc.structureApply).not.toHaveBeenCalled();
   expect(p().tabs.t1.refusal).toBe(strings.structureEdit.changes.previewFirst);
   expect(p().count("t1")).toBe(1);
-  // Shown: Ctrl+S commits the structure changes, with the statements shown.
+  // Shown: Ctrl+S commits the structure changes, with the plan shown.
   act(() => {
-    p().reviewStructure("t1", "w1", object, p().structureList("t1"), {
-      statements: ['ALTER TABLE "users" DROP COLUMN "note"'],
-      transactional: true,
-      notes: [],
-    });
+    p().reviewStructure("t1", "w1", object, p().structureList("t1"), shown);
   });
   await userEvent.keyboard("{Control>}s{/Control}");
   await waitFor(() => expect(p().count("t1")).toBe(0));
   expect(ipc.structureApply).toHaveBeenCalledTimes(1);
-  expect(ipc.structureApply).toHaveBeenCalledWith("w1", object, ops, false, ['ALTER TABLE "users" DROP COLUMN "note"']);
+  expect(ipc.structureApply).toHaveBeenCalledWith("w1", object, ops, false, shown);
   expect(ipc.changesApply).not.toHaveBeenCalled();
   // Nothing left to commit: Ctrl+S is quiet.
   await userEvent.keyboard("{Control>}s{/Control}");

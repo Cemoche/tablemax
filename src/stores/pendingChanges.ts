@@ -17,7 +17,6 @@ import type {
   AlterOp,
   AppError,
   CellValue,
-  DdlNote,
   EditValue,
   ObjectRef,
   RowChange,
@@ -96,14 +95,19 @@ export interface RowsConfirm {
 
 /**
  * A structure commit waiting for its confirmation: Run resends exactly `entries`, with
- * `statements` as what was approved (the backend refuses to run anything else).
+ * `preview` as what was approved (the backend refuses to run anything else).
  */
 export interface StructureConfirm {
   kind: "structure";
   workspaceId: string;
   object: ObjectRef;
   entries: StructureEntry[];
-  /** The statements of the whole commit (a fresh structure_preview of `entries`). */
+  /**
+   * The plan of the whole commit (a fresh structure_preview of `entries`, as received): the
+   * question shows its statements and its notes, and Run passes it back whole.
+   */
+  preview: StructurePreview;
+  /** `preview.statements` (the same array). */
   statements: string[];
   /** Every statement: each one is a write. */
   flagged: number[];
@@ -126,17 +130,20 @@ export const tableKey = (wsId: string, o: ObjectRef) => JSON.stringify([wsId, o.
 /**
  * The backend's plan (`structure_preview`) of a tab's structure draft, as the changes panel
  * shows it: the SQL the user reads before a commit. A commit goes out only with the review
- * of the draft as it is now, and sends its `statements` back so that the backend refuses to
- * run anything else (spec §5: no statement runs that was not shown).
+ * of the draft as it is now, and sends it back whole (statements, notes, transactional) so
+ * that the backend refuses to run anything else (spec §5: no statement runs that was not
+ * shown; nor one whose notes changed since).
  */
 export interface StructureReview {
   /** `tableKey` of the table it was planned for. */
   table: string;
   /** `structureSignature` of the changes it was planned from. */
   signature: string;
-  statements: string[];
-  transactional: boolean;
-  notes: DdlNote[];
+  /**
+   * The `structure_preview` answer itself, as received (frozen, never copied or rebuilt):
+   * what is shown, and what a commit passes back as `approved`.
+   */
+  preview: StructurePreview;
 }
 
 /** What tells two lists of structure changes apart: their ids and operations, in order. */
@@ -156,20 +163,29 @@ const inWorkspace = (tabId: string, workspaceId: string) => {
   return own === undefined || own === workspaceId;
 };
 
-/** A `structure_preview` answer of the right shape, as a review; else null. */
-function reviewOf(table: string, entries: StructureEntry[], preview: StructurePreview): StructureReview | null {
+/**
+ * `preview` when it has the shape of a `structure_preview` answer (nothing is repaired: an
+ * answer of another shape is no plan), frozen so that what is sent back is what was received.
+ */
+function receivedPreview(preview: StructurePreview): StructurePreview | null {
   const p = preview as Partial<StructurePreview> | null | undefined;
-  if (!p || !Array.isArray(p.statements) || !p.statements.every((x) => typeof x === "string")) return null;
-  const notes = Array.isArray(p.notes)
-    ? p.notes.filter((n) => typeof n === "object" && n !== null && typeof n.kind === "string")
-    : [];
-  return {
-    table,
-    signature: structureSignature(entries),
-    statements: [...p.statements],
-    transactional: p.transactional === true,
-    notes,
-  };
+  if (typeof p !== "object" || p === null) return null;
+  if (!Array.isArray(p.statements) || !p.statements.every((x) => typeof x === "string")) return null;
+  if (typeof p.transactional !== "boolean" || !Array.isArray(p.notes)) return null;
+  for (const note of p.notes as unknown[]) {
+    if (typeof note !== "object" || note === null || typeof (note as { kind?: unknown }).kind !== "string") return null;
+    for (const value of Object.values(note)) if (Array.isArray(value)) Object.freeze(value);
+    Object.freeze(note);
+  }
+  Object.freeze(p.statements);
+  Object.freeze(p.notes);
+  return Object.freeze(p) as StructurePreview;
+}
+
+/** A `structure_preview` answer of the right shape, as a review of `entries`; else null. */
+function reviewOf(table: string, entries: StructureEntry[], preview: StructurePreview): StructureReview | null {
+  const received = receivedPreview(preview);
+  return received ? { table, signature: structureSignature(entries), preview: received } : null;
 }
 
 export const rowKeyId = (key: RowKey) => JSON.stringify(key);
@@ -609,9 +625,9 @@ export const usePendingChanges = create<PendingState>((set, get) => {
 
   /**
    * Sends the structure `entries` (checked by the caller) as one structure commit and
-   * handles the outcome like `apply` does for rows. `approved` are the statements the user
-   * was shown for them (the panel's review, or the confirmation's): the backend plans again
-   * and refuses to run anything else. The backend plans the statements; a failing one is
+   * handles the outcome like `apply` does for rows. `approved` is the plan the user was
+   * shown for them (the panel's review, or the confirmation's), as it was received: the
+   * backend plans again and refuses to run anything else. The backend plans the statements; a failing one is
    * named on the tab ("Statement <n> failed"), a refused operation on its entry. Applied,
    * or partly (`committed` > 0, the draft is then discarded): the table's revision is
    * bumped, even when the tab was closed meanwhile. Whatever did not apply drops the
@@ -623,7 +639,7 @@ export const usePendingChanges = create<PendingState>((set, get) => {
     object: ObjectRef,
     entries: StructureEntry[],
     confirmed: boolean,
-    approved: string[],
+    approved: StructurePreview,
   ): Promise<boolean> => {
     const ops = entries.map((e) => e.op);
     const gone = () => get().tabs[tabId] === undefined;
@@ -690,13 +706,13 @@ export const usePendingChanges = create<PendingState>((set, get) => {
           failCommit(tabId, null, strings.grid.confirmPreviewFailed(strings.unknownError));
           return false;
         }
-        const { statements } = review;
+        const { statements } = review.preview;
         const flagged = statements.map((_, i) => i);
         set((s) => ({
           structureReviews: { ...s.structureReviews, [tabId]: review },
           confirming: {
             ...s.confirming,
-            [tabId]: { kind: "structure", workspaceId, object, entries, statements, flagged },
+            [tabId]: { kind: "structure", workspaceId, object, entries, preview: review.preview, statements, flagged },
           },
         }));
         return false;
@@ -957,7 +973,7 @@ export const usePendingChanges = create<PendingState>((set, get) => {
         // Only what the user is shown goes out: the plan of the draft as it is now.
         const review = get().structureReview(tabId, workspaceId);
         if (!review) return refuseEdit(tabId, strings.structureEdit.changes.previewFirst);
-        return applyStructure(tabId, workspaceId, object, entries, false, review.statements);
+        return applyStructure(tabId, workspaceId, object, entries, false, review.preview);
       }
       return apply(tabId, workspaceId, object, list, false);
     },
@@ -976,8 +992,8 @@ export const usePendingChanges = create<PendingState>((set, get) => {
         if (rowChangesElsewhere(tabId, c.workspaceId, c.object)) {
           return refuseEdit(tabId, strings.structureEdit.changes.rowChangesElsewhere);
         }
-        // Confirmed: exactly the statements of the question, and nothing else may run.
-        return applyStructure(tabId, c.workspaceId, c.object, c.entries, true, c.statements);
+        // Confirmed: exactly the plan of the question, and nothing else may run.
+        return applyStructure(tabId, c.workspaceId, c.object, c.entries, true, c.preview);
       }
       return apply(tabId, c.workspaceId, c.object, c.list, true);
     },

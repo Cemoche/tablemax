@@ -1,3 +1,4 @@
+import { TriangleAlert } from "lucide-react";
 import { useEffect, useRef } from "react";
 import { safeModeBannerText } from "../../lib/safeMode";
 import { strings } from "../../lib/strings";
@@ -14,6 +15,11 @@ interface Props {
   statements: string[];
   /** Indices (into `statements`) the backend wants confirmed. */
   flagged: number[];
+  /**
+   * What the backend says about the statements besides their text (a structure commit's
+   * notes), in words: shown under them, as part of what Run approves.
+   */
+  notes?: { label: string; items: string[] };
   onRun: () => void;
   onCancel: () => void;
 }
@@ -24,7 +30,16 @@ const btn = "rounded-sm border border-border px-3 py-1 hover:bg-surface-2 outlin
  * Modal shown when a protected connection refused an unconfirmed batch (nothing ran yet).
  * Cancel has the focus, and a held key's repeats are ignored.
  */
-export function ConfirmRunDialog({ connectionName, envTag, safeMode, statements, flagged, onRun, onCancel }: Props) {
+export function ConfirmRunDialog({
+  connectionName,
+  envTag,
+  safeMode,
+  statements,
+  flagged,
+  notes,
+  onRun,
+  onCancel,
+}: Props) {
   const dialogRef = useRef<HTMLDivElement>(null);
   useModalFocus(dialogRef);
   const cancelRef = useRef<HTMLButtonElement>(null);
@@ -84,6 +99,16 @@ export function ConfirmRunDialog({ connectionName, envTag, safeMode, statements,
             );
           })}
         </ol>
+        {notes && notes.items.length > 0 && (
+          <ul aria-label={notes.label} className="flex max-h-[25vh] shrink-0 flex-col gap-1 overflow-auto">
+            {notes.items.map((text, i) => (
+              <li key={i} className="flex items-start gap-1 text-warning">
+                <TriangleAlert aria-hidden size={14} className="mt-0.5 shrink-0" />
+                <span className="break-words">{text}</span>
+              </li>
+            ))}
+          </ul>
+        )}
         <div className="flex justify-end gap-2">
           <button ref={cancelRef} type="button" className={btn} onClick={onCancel}>
             {strings.safety.confirmCancel}

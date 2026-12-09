@@ -192,3 +192,25 @@ test("a key held down answers nothing: the repeats of Enter or Space neither run
   await userEvent.keyboard("{Enter}");
   expect(onRun).toHaveBeenCalledTimes(1);
 });
+
+test("notes about the statements are listed under them; none, no list", () => {
+  setup();
+  expect(screen.getAllByRole("list")).toHaveLength(1);
+  render(
+    <ConfirmRunDialog
+      connectionName="Shop DB"
+      envTag="prod"
+      statements={["ALTER TABLE t DROP COLUMN c"]}
+      flagged={[0]}
+      notes={{ label: "Notes from the database", items: ["This also drops index t_c_idx", "<b>not markup</b>"] }}
+      onRun={vi.fn()}
+      onCancel={vi.fn()}
+    />,
+  );
+  const notes = screen.getByRole("list", { name: "Notes from the database" });
+  expect(Array.from(notes.querySelectorAll("li")).map((li) => li.textContent)).toEqual([
+    "This also drops index t_c_idx",
+    "<b>not markup</b>",
+  ]);
+  expect(notes.querySelector("b")).toBeNull();
+});

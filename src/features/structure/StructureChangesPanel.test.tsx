@@ -10,7 +10,8 @@ import { useWorkspaces } from "../../stores/workspaces";
 import { tableInfo } from "../../test/tableInfo";
 import { PaneContext } from "../workspace/paneContext";
 import { addColumn, addIndex, patchColumn, renameTable, toggleDropColumn, toggleDropIndex, updateAddedIndex } from "./draft";
-import { MAX_NOTE_NAMES, StructureChangesPanel } from "./StructureChangesPanel";
+import { MAX_NOTE_NAMES } from "./notes";
+import { StructureChangesPanel } from "./StructureChangesPanel";
 import { LABEL_MAX, fingerprint } from "../keys/keyLabel";
 
 vi.mock("../../lib/ipc");
@@ -168,7 +169,7 @@ test("a draft edited after the preview shows no stale SQL and lets no commit out
   const sent = ops();
   await act(() => pending().commit("t1", "w1", obj));
   expect(ipc.structureApply).toHaveBeenCalledTimes(1);
-  expect(ipc.structureApply).toHaveBeenCalledWith("w1", obj, sent, false, fresh);
+  expect(ipc.structureApply).toHaveBeenCalledWith("w1", obj, sent, false, plan(fresh));
 });
 
 test("an answer for an older draft is ignored", async () => {
@@ -182,7 +183,7 @@ test("an answer for an older draft is ignored", async () => {
   await waitFor(() => expect(statements()).toEqual(["NEW"]));
   await act(async () => slow.resolve(plan(["OLD"])));
   expect(statements()).toEqual(["NEW"]);
-  expect(pending().structureReview("t1", "w1")?.statements).toEqual(["NEW"]);
+  expect(pending().structureReview("t1", "w1")?.preview.statements).toEqual(["NEW"]);
 });
 
 test("a commit refused because the table changed says so, commits nothing and plans again", async () => {
@@ -306,9 +307,8 @@ test("notes_are_explained", async () => {
         { kind: "notStrictSqlMode" },
         { kind: "indexesAffected", names: ["order_lines_data_idx", "x".repeat(1 << 20)] },
         { kind: "indexesAffected", names: many },
-        // A kind from a newer backend, and garbage: left out, nothing breaks.
+        // A kind from a newer backend: said as such, never hidden (it is part of the plan).
         { kind: "somethingNew" } as unknown as DdlNote,
-        { kind: "indexesAffected", names: "not a list" } as unknown as DdlNote,
       ],
       false,
     ),
@@ -317,6 +317,7 @@ test("notes_are_explained", async () => {
   render(<Panel />);
   const notes = within(await screen.findByRole("list", { name: c.notesLabel })).getAllByRole("listitem");
   expect(notes).toHaveLength(6);
+  expect(notes[5]).toHaveTextContent(c.notes.unknown("somethingNew"));
   expect(notes[0]).toHaveTextContent(c.notes.tableRebuild);
   expect(notes[1]).toHaveTextContent(c.notes.nonTransactional);
   expect(notes[2]).toHaveTextContent(c.notes.notStrictSqlMode);
@@ -333,13 +334,17 @@ test("notes_are_explained", async () => {
 test("copy_sql", async () => {
   const user = userEvent.setup();
   const writeText = vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue();
+  const answer = deferred<StructurePreview>();
+  vi.mocked(ipc.structurePreview).mockReturnValue(answer.promise);
   twoChanges();
   render(<Panel />);
   const copy = screen.getByRole("button", { name: c.copy });
   // Nothing to copy before the plan is there.
   await user.click(copy);
   expect(writeText).not.toHaveBeenCalled();
-  await waitFor(() => expect(statements()).toEqual(SQL));
+  await waitFor(() => expect(ipc.structurePreview).toHaveBeenCalledTimes(1));
+  await act(async () => answer.resolve(plan()));
+  expect(statements()).toEqual(SQL);
   await user.click(copy);
   // The statements themselves, each closed by a semicolon.
   expect(writeText).toHaveBeenCalledWith(`${SQL[0]};\n${SQL[1]};`);

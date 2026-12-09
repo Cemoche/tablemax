@@ -4,7 +4,7 @@ import { insertValuesOf } from "../features/grid/editing";
 import { EMPTY_DRAFT, patchColumn, renameTable, toggleDropColumn } from "../features/structure/draft";
 import * as ipc from "../lib/ipc";
 import { strings } from "../lib/strings";
-import type { CellValue, ColumnPatch, RowKey, StructureOutcome } from "../lib/types";
+import type { CellValue, ColumnPatch, DdlNote, RowKey, StructureOutcome, StructurePreview } from "../lib/types";
 import { tableInfo } from "../test/tableInfo";
 import {
   guardPending,
@@ -655,8 +655,14 @@ describe("structure drafts", () => {
   const revision = () => s().revisions[tableKey("w1", obj)];
   /** The SQL the user was shown for the draft as it is now (the changes panel's preview). */
   const SHOWN = ["ALTER TABLE shown"];
+  /** A `structure_preview` answer. */
+  const plan = (statements: string[], notes: DdlNote[] = [], transactional = true): StructurePreview => ({
+    statements,
+    transactional,
+    notes,
+  });
   const approve = (statements: string[] = SHOWN) =>
-    s().reviewStructure(T, "w1", obj, s().structureList(T), { statements, transactional: true, notes: [] });
+    s().reviewStructure(T, "w1", obj, s().structureList(T), plan(statements));
   /** Commits the draft once its SQL was shown, as the toolbar's Commit does. */
   const commit = () => {
     approve();
@@ -723,7 +729,7 @@ describe("structure drafts", () => {
     const ops = twoOps().map((e) => e.op);
     vi.mocked(ipc.structureApply).mockResolvedValueOnce(outcome());
     await expect(commit()).resolves.toBe(true);
-    expect(ipc.structureApply).toHaveBeenCalledWith("w1", obj, ops, false, SHOWN);
+    expect(ipc.structureApply).toHaveBeenCalledWith("w1", obj, ops, false, plan(SHOWN));
     expect(ipc.changesApply).not.toHaveBeenCalled();
     expect(s().count(T)).toBe(0);
     expect(s().tabs[T].structure).toBeUndefined();
@@ -774,6 +780,7 @@ describe("structure drafts", () => {
       workspaceId: "w1",
       object: obj,
       entries,
+      preview: plan(["ALTER TABLE a", "ALTER TABLE b", "ALTER TABLE c"]),
       statements: ["ALTER TABLE a", "ALTER TABLE b", "ALTER TABLE c"],
       flagged: [0, 1, 2],
     });
@@ -797,8 +804,8 @@ describe("structure drafts", () => {
     vi.mocked(ipc.structureApply).mockResolvedValueOnce(outcome());
     await expect(s().confirmCommit(T)).resolves.toBe(true);
     expect(ipc.structureApply).toHaveBeenCalledTimes(2);
-    // Confirmed: with the statements of the question, which the backend must plan again.
-    expect(ipc.structureApply).toHaveBeenLastCalledWith("w1", obj, ops, true, ["a", "b"]);
+    // Confirmed: with the plan of the question, which the backend must plan again.
+    expect(ipc.structureApply).toHaveBeenLastCalledWith("w1", obj, ops, true, plan(["a", "b"]));
     expect(ipc.structurePreview).toHaveBeenCalledTimes(1);
     expect(ipc.changesApply).not.toHaveBeenCalled();
     expect(s().confirming[T]).toBeUndefined();
@@ -973,7 +980,7 @@ describe("structure drafts", () => {
     expect(ipc.structureApply).not.toHaveBeenCalled();
     expect(approve(["ALTER 1"])).toBe(true);
     expect(s().tabs[T].refusal).toBeNull();
-    expect(s().structureReview(T, "w1")?.statements).toEqual(["ALTER 1"]);
+    expect(s().structureReview(T, "w1")?.preview.statements).toEqual(["ALTER 1"]);
     // The draft changes after that preview: the SQL shown is no longer its plan.
     editNote({ nullable: false });
     expect(s().structureReview(T, "w1")).toBeNull();
@@ -990,6 +997,14 @@ describe("structure drafts", () => {
     ).toBe(false);
     expect(s().reviewStructure(T, "w1", obj, s().structureList(T), { statements: "ALTER" } as never)).toBe(false);
     expect(s().reviewStructure(T, "w1", obj, s().structureList(T), { statements: [1] } as never)).toBe(false);
+    // Nothing is repaired: an answer without its notes or its transactional flag is no plan.
+    expect(s().reviewStructure(T, "w1", obj, s().structureList(T), { statements: ["x"], notes: [] } as never)).toBe(false);
+    expect(
+      s().reviewStructure(T, "w1", obj, s().structureList(T), { statements: ["x"], transactional: true } as never),
+    ).toBe(false);
+    expect(
+      s().reviewStructure(T, "w1", obj, s().structureList(T), { statements: ["x"], transactional: true, notes: ["n"] } as never),
+    ).toBe(false);
     await expect(s().commit(T, "w1", obj)).resolves.toBe(false);
     expect(ipc.structureApply).not.toHaveBeenCalled();
     // The plan of the draft as it is now: the commit sends exactly its statements back.
@@ -997,7 +1012,7 @@ describe("structure drafts", () => {
     expect(approve(["ALTER 2", "COMMENT 2"])).toBe(true);
     await expect(s().commit(T, "w1", obj)).resolves.toBe(true);
     expect(ipc.structureApply).toHaveBeenCalledTimes(1);
-    expect(ipc.structureApply).toHaveBeenCalledWith("w1", obj, ops, false, ["ALTER 2", "COMMENT 2"]);
+    expect(ipc.structureApply).toHaveBeenCalledWith("w1", obj, ops, false, plan(["ALTER 2", "COMMENT 2"]));
     expect(s().structureReviews[T]).toBeUndefined();
   });
 
@@ -1011,6 +1026,37 @@ describe("structure drafts", () => {
     expect(ipc.structureApply).not.toHaveBeenCalled();
   });
 
+  test("the commit passes back the whole plan it was shown, as it was received", async () => {
+    const ops = twoOps().map((e) => e.op);
+    // As the backend answered: notes, and not one transaction. Key order and text are its own.
+    const received = JSON.parse(
+      '{"notes":[{"kind":"notStrictSqlMode"},{"names":["order_lines_data_idx"],"kind":"indexesAffected"},{"kind":"somethingNew","detail":" kept "}],"transactional":false,"statements":["ALTER  TABLE t  DROP COLUMN data ","ALTER TABLE t MODIFY note varchar(20)"]}',
+    ) as StructurePreview;
+    const text = JSON.stringify(received);
+    expect(s().reviewStructure(T, "w1", obj, s().structureList(T), received)).toBe(true);
+    vi.mocked(ipc.structureApply).mockRejectedValueOnce({ kind: "confirmationRequired", message: "0,1" });
+    const asked = JSON.parse(text) as StructurePreview;
+    vi.mocked(ipc.structurePreview).mockResolvedValueOnce(asked);
+    await s().commit(T, "w1", obj);
+    // Unconfirmed: the very object the panel showed, not a copy rebuilt field by field.
+    expect(vi.mocked(ipc.structureApply).mock.calls[0][4]).toBe(received);
+    expect(JSON.stringify(vi.mocked(ipc.structureApply).mock.calls[0][4])).toBe(text);
+    // The question keeps the whole plan, notes included.
+    const confirm = s().confirming[T];
+    expect(confirm.kind === "structure" && confirm.preview).toBe(asked);
+    expect(confirm.statements).toBe(asked.statements);
+    expect(s().structureReview(T, "w1")?.preview).toBe(asked);
+    vi.mocked(ipc.structureApply).mockResolvedValueOnce(outcome());
+    await expect(s().confirmCommit(T)).resolves.toBe(true);
+    // Confirmed: the very object of the question.
+    expect(vi.mocked(ipc.structureApply).mock.calls[1]).toEqual(["w1", obj, ops, true, asked]);
+    expect(vi.mocked(ipc.structureApply).mock.calls[1][4]).toBe(asked);
+    expect(JSON.stringify(asked)).toBe(text);
+    // And nothing can change it on the way.
+    expect(Object.isFrozen(asked) && Object.isFrozen(asked.statements) && Object.isFrozen(asked.notes)).toBe(true);
+    expect(Object.isFrozen(asked.notes[1])).toBe(true);
+  });
+
   test("going back to a draft already shown needs no new plan", () => {
     twoOps();
     approve(["ALTER 1"]);
@@ -1018,7 +1064,7 @@ describe("structure drafts", () => {
     expect(s().structureReview(T, "w1")).toBeNull();
     // Undone: the draft is the one whose SQL is still known.
     editNote({ nullable: true });
-    expect(s().structureReview(T, "w1")?.statements).toEqual(["ALTER 1"]);
+    expect(s().structureReview(T, "w1")?.preview.statements).toEqual(["ALTER 1"]);
   });
 
   test("a plan that changed since the preview is refused as such, and nothing is committed", async () => {
@@ -1068,12 +1114,12 @@ describe("structure drafts", () => {
     preview(["NEW 1", "NEW 2"]);
     approve(["OLD"]);
     await s().commit(T, "w1", obj);
-    expect(ipc.structureApply).toHaveBeenLastCalledWith("w1", obj, ops, false, ["OLD"]);
+    expect(ipc.structureApply).toHaveBeenLastCalledWith("w1", obj, ops, false, plan(["OLD"]));
     expect(s().confirming[T].statements).toEqual(["NEW 1", "NEW 2"]);
-    expect(s().structureReview(T, "w1")?.statements).toEqual(["NEW 1", "NEW 2"]);
+    expect(s().structureReview(T, "w1")?.preview.statements).toEqual(["NEW 1", "NEW 2"]);
     vi.mocked(ipc.structureApply).mockResolvedValueOnce(outcome());
     await expect(s().confirmCommit(T)).resolves.toBe(true);
-    expect(ipc.structureApply).toHaveBeenLastCalledWith("w1", obj, ops, true, ["NEW 1", "NEW 2"]);
+    expect(ipc.structureApply).toHaveBeenLastCalledWith("w1", obj, ops, true, plan(["NEW 1", "NEW 2"]));
     // A question whose preview is no preview asks nothing.
     s().pageSettled(T, s().epochOf(T), true);
     twoOps();

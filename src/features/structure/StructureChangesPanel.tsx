@@ -4,13 +4,14 @@ import { toAppError } from "../../lib/errors";
 import * as ipc from "../../lib/ipc";
 import { softDisabled } from "../../lib/softDisabled";
 import { strings } from "../../lib/strings";
-import type { ColumnDefault, DdlNote, ObjectRef } from "../../lib/types";
+import type { ColumnDefault, ObjectRef } from "../../lib/types";
 import { canRestoreTo } from "../../lib/useRestoreFocus";
 import { useChrome, useOnRequest } from "../../stores/chrome";
 import { refusedEntry, structureSignature, usePendingChanges } from "../../stores/pendingChanges";
 import { focusActiveTab, guardFocusRestore } from "../workspace/focusActiveTab";
 import { usePaneFocused } from "../workspace/paneContext";
 import { EMPTY_DRAFT, type StructureEntry, draftEntries } from "./draft";
+import { MAX_NOTE_NAMES, noteText } from "./notes";
 import { inertSql, shownMessage, shownName } from "./shownText";
 
 interface Props {
@@ -21,8 +22,6 @@ interface Props {
 
 /** Delay between the last change and the request for the commit's SQL (as for row changes). */
 export const STRUCTURE_PREVIEW_DELAY_MS = 200;
-/** Index names listed by an "indexes affected" note; the rest is counted. */
-export const MAX_NOTE_NAMES = 20;
 
 const c = strings.structureEdit.changes;
 
@@ -85,26 +84,6 @@ function describe(entry: StructureEntry, object: ObjectRef): { target: string; d
   }
 }
 
-/** A backend note in words; null for a kind this version does not know. */
-function noteText(note: DdlNote): string | null {
-  switch (note.kind) {
-    case "tableRebuild":
-      return c.notes.tableRebuild;
-    case "nonTransactional":
-      return c.notes.nonTransactional;
-    case "notStrictSqlMode":
-      return c.notes.notStrictSqlMode;
-    case "indexesAffected": {
-      const names = Array.isArray(note.names) ? note.names.filter((n) => typeof n === "string") : [];
-      const listed = names.slice(0, MAX_NOTE_NAMES).map((n) => shownName(n));
-      if (names.length > listed.length) listed.push(c.notes.moreNames(names.length - listed.length));
-      return c.notes.indexesAffected(listed.join(c.notes.nameSeparator));
-    }
-    default:
-      return null;
-  }
-}
-
 /** A preview that failed for the changes of `signature`: on one change, or as a whole. */
 interface PreviewFailure {
   signature: string;
@@ -137,7 +116,7 @@ export function StructureChangesPanel({ workspaceId, tabId, object }: Props) {
   );
   const locked = usePendingChanges((st) => st.awaitingReload[tabId] ?? false) || busy;
   // The plan of the draft as it is now, or null: never the SQL of an older draft.
-  const review = usePendingChanges((st) => st.structureReview(tabId, workspaceId));
+  const review = usePendingChanges((st) => st.structureReview(tabId, workspaceId))?.preview ?? null;
   const reviewed = review !== null;
   const [failure, setFailure] = useState<PreviewFailure | null>(null);
   const [retry, setRetry] = useState(0);
@@ -271,7 +250,7 @@ export function StructureChangesPanel({ workspaceId, tabId, object }: Props) {
   if (entries.length === 0) return null;
   const errors = tab?.errors ?? {};
   const notStrict = review?.notes.some((n) => n.kind === "notStrictSqlMode") ?? false;
-  const notes = (review?.notes ?? []).map(noteText).filter((t): t is string => t !== null);
+  const notes = (review?.notes ?? []).map(noteText);
 
   return (
     <section

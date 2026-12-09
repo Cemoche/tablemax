@@ -12,6 +12,7 @@ import { capabilitiesOf, useWorkspaces } from "../../stores/workspaces";
 import { ConfirmRunDialog } from "../safety/ConfirmRunDialog";
 import { addColumn, addIndex, columnNamesAfter } from "../structure/draft";
 import { IndexView } from "../structure/IndexView";
+import { planRemarks } from "../structure/notes";
 import { StructureChangesPanel } from "../structure/StructureChangesPanel";
 import { StructureTab } from "../structure/StructureTab";
 import { usePaneFocused } from "../workspace/paneContext";
@@ -92,6 +93,12 @@ function CommitConfirmDialog({
       safeMode={env.mode}
       statements={confirm.statements}
       flagged={confirm.flagged}
+      // A structure commit: its plan's notes are part of what Run approves.
+      notes={
+        confirm.kind === "structure"
+          ? { label: strings.structureEdit.changes.notesLabel, items: planRemarks(confirm.preview) }
+          : undefined
+      }
       onRun={() => {
         onClose(opener.current);
         void store().confirmCommit(tabId);

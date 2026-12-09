@@ -219,18 +219,18 @@ export const structurePreview = (workspaceId: string, object: ObjectRef, ops: Al
  * `confirmed` (before anything is read), cancelled (`changesCancel`), or connectionLost /
  * connection / io (outcome unknown: the structure may or may not have changed).
  *
- * `approved`: the statements the user was shown (`structurePreview().statements`, as
- * received). The backend compares them with the statements it plans now and, when they
- * differ in any way, runs nothing and rejects with invalid (`isStructureChanged`): the table
- * changed since the preview, show the new statements. Required with `confirmed` (a
- * confirmed call without it is rejected with invalid); optional otherwise.
+ * `approved`: the whole `structurePreview()` answer the user was shown (statements, notes
+ * and the transactional flag), passed back as received. The backend compares it with what
+ * it plans now and, when anything differs, runs nothing and rejects with invalid
+ * (`isStructureChanged`): the table changed since the preview, show the new plan. Sent with
+ * every commit, confirmed or not.
  */
 export const structureApply = (
   workspaceId: string,
   object: ObjectRef,
   ops: AlterOp[],
-  confirmed = false,
-  approved: string[] | null = null,
+  confirmed: boolean,
+  approved: StructurePreview,
 ) => invoke<StructureOutcome>("structure_apply", { workspaceId, object, ops, confirmed, approved });
 
 /** The exact SQL that truncating or dropping the table would run; never executed. */

@@ -5,7 +5,7 @@ import * as ipc from "../../lib/ipc";
 import { CAPTURE_PHASE_ACTIONS, KEYMAP_ACTIONS } from "../../lib/keymap";
 import { softDisabled } from "../../lib/softDisabled";
 import { strings } from "../../lib/strings";
-import type { CellValue, ForeignKeyInfo, ResultSet, RowKey } from "../../lib/types";
+import type { CellValue, ForeignKeyInfo, ResultSet, RowKey, StructurePreview } from "../../lib/types";
 import { useChrome } from "../../stores/chrome";
 import { useGridViews } from "../../stores/gridViews";
 import { usePendingChanges } from "../../stores/pendingChanges";
@@ -2469,18 +2469,34 @@ test("confirmation_lists_every_statement", async () => {
   await waitFor(() => expect(shownSql()).toEqual(STRUCTURE_SQL));
   // The backend decides that this connection confirms its writes, before reading anything.
   vi.mocked(ipc.structureApply).mockRejectedValueOnce({ kind: "confirmationRequired", message: "0,1" });
-  // The table changed since the panel's preview: the question shows the plan as it is now.
+  // The table changed since the panel's preview: the question shows the plan as it is now,
+  // with what the backend says about it.
   const now = [...STRUCTURE_SQL, 'COMMENT ON COLUMN "order_lines"."note" IS NULL'];
-  vi.mocked(ipc.structurePreview).mockResolvedValue({ statements: now, transactional: true, notes: [] });
+  const asked: StructurePreview = {
+    statements: now,
+    transactional: false,
+    notes: [{ kind: "notStrictSqlMode" }, { kind: "indexesAffected", names: ["order_lines_data_idx"] }],
+  };
+  vi.mocked(ipc.structurePreview).mockResolvedValue(asked);
   await user.click(screen.getByRole("button", { name: commitName }));
   const dialog = await screen.findByRole("dialog");
-  // Unconfirmed, with the statements the user was shown.
+  // Unconfirmed, with the plan the user was shown.
   expect(ipc.structureApply).toHaveBeenCalledTimes(1);
-  expect(ipc.structureApply).toHaveBeenLastCalledWith("w1", obj, ops, false, STRUCTURE_SQL);
+  expect(ipc.structureApply).toHaveBeenLastCalledWith("w1", obj, ops, false, {
+    statements: STRUCTURE_SQL,
+    transactional: true,
+    notes: [],
+  });
   // The existing confirmation: connection, tag, and every statement of the commit, each flagged.
   expect(within(dialog).getByText(strings.safety.dialogIntro("Billing", "PROD"))).toBeInTheDocument();
   for (const sql of now) expect(within(dialog).getByText(sql)).toBeInTheDocument();
   expect(within(dialog).getAllByText(strings.safety.needsConfirmation)).toHaveLength(3);
+  // The notes of that plan are part of what Run approves: they are in the question, in words.
+  const remarks = within(within(dialog).getByRole("list", { name: sc.notesLabel })).getAllByRole("listitem");
+  expect(remarks.map((li) => li.textContent)).toEqual([
+    sc.notes.notStrictSqlMode,
+    sc.notes.indexesAffected("order_lines_data_idx"),
+  ]);
   // The safe button has the focus, and an Enter still held down from the commit answers
   // nothing: its repeats neither cancel nor run, on either button.
   const cancel = within(dialog).getByRole("button", { name: strings.safety.confirmCancel });
@@ -2501,11 +2517,13 @@ test("confirmation_lists_every_statement", async () => {
   vi.mocked(ipc.structureApply).mockRejectedValueOnce({ kind: "confirmationRequired", message: "0,1" });
   await user.click(screen.getByRole("button", { name: commitName }));
   const again = await screen.findByRole("dialog");
-  expect(ipc.structureApply).toHaveBeenLastCalledWith("w1", obj, ops, false, now);
+  expect(ipc.structureApply).toHaveBeenLastCalledWith("w1", obj, ops, false, asked);
   vi.mocked(ipc.structureApply).mockResolvedValueOnce(structureApplied);
   await user.click(within(again).getByRole("button", { name: strings.safety.confirmRun }));
   expect(ipc.structureApply).toHaveBeenCalledTimes(3);
-  expect(ipc.structureApply).toHaveBeenLastCalledWith("w1", obj, ops, true, now);
+  // The whole plan of the question goes back, the very object the backend answered.
+  expect(ipc.structureApply).toHaveBeenLastCalledWith("w1", obj, ops, true, asked);
+  expect(vi.mocked(ipc.structureApply).mock.lastCall?.[4]).toBe(asked);
   await waitFor(() => expect(pending().count("t1")).toBe(0));
   expect(screen.queryByRole("dialog")).toBeNull();
   expect(screen.queryByRole("region", { name: sc.title(2) })).toBeNull();
