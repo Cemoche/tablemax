@@ -259,8 +259,10 @@ export interface ColumnMeta {
   typeName: string;
 }
 
-/** Rows a SQL-tab statement returns at most (MAX_RESULT_ROWS in value.rs). */
+/** Rows a SQL-tab statement returns at most (MAX_RESULT_ROWS in value.rs), all its result sets together. */
 export const MAX_RESULT_ROWS = 10_000;
+/** Result sets one statement returns at most (MAX_RESULT_SETS in value.rs). */
+export const MAX_RESULT_SETS = 100;
 
 export interface ResultSet {
   columns: ColumnMeta[];
@@ -271,9 +273,16 @@ export interface ResultSet {
 
 export interface StatementOutcome {
   result: ResultSet | null;
-  /** A command's row count: set when `result` is null, and also next to rows a command returned (a PostgreSQL rule's SELECT). */
+  /** A command's row count: set when `result` is null, and also next to rows a command returned (a PostgreSQL rule's SELECT, a MySQL CALL whose procedure ended with a write). */
   rowsAffected: number | null;
   elapsedMs: number;
+  /**
+   * The result sets the same statement sent after `result`, in order (a MySQL / MariaDB CALL sends
+   * one per SELECT its procedure runs, #36). Absent when the statement returned one set or none.
+   */
+  more?: ResultSet[];
+  /** Result sets read past MAX_RESULT_SETS and not kept. Absent when none. */
+  setsDropped?: number;
 }
 
 export type SortDir = "asc" | "desc";
@@ -334,7 +343,10 @@ export interface PageRequest {
 /** driver/meta.rs ColumnInfo. */
 export interface ColumnInfo {
   name: string;
-  /** PostgreSQL: format_type; MySQL/MariaDB: COLUMN_TYPE; SQLite: the declared type. */
+  /**
+   * PostgreSQL: format_type; MySQL/MariaDB: COLUMN_TYPE in MySQL 8's form on both (no integer
+   * display width but `tinyint(1)` and ZEROFILL ones); SQLite: the declared type.
+   */
   typeName: string;
   /** The type without its modifier (what values are cast to). */
   baseType: string;
@@ -355,6 +367,10 @@ export interface IndexInfo {
   columns: string[];
   unique: boolean;
   primary: boolean;
+  /**
+   * `CREATE INDEX …`; null without one. MySQL/MariaDB: written from the catalog (`ALTER TABLE …
+   * ADD PRIMARY KEY` for the primary key), INVISIBLE / IGNORED kept, COMMENT and WITH PARSER left out.
+   */
   definition: string | null;
 }
 
@@ -364,6 +380,7 @@ export interface ForeignKeyInfo {
   refSchema: string | null;
   refTable: string;
   refColumns: string[];
+  /** NO ACTION, RESTRICT, CASCADE, SET NULL or SET DEFAULT (MySQL/MariaDB: RESTRICT reads NO ACTION, but on NDB tables). */
   onUpdate: string;
   onDelete: string;
 }
@@ -375,7 +392,7 @@ export interface TableInfo {
   primaryKey: string[];
   indexes: IndexInfo[];
   foreignKeys: ForeignKeyInfo[];
-  /** Columns identifying one row (primary key, else a unique NOT NULL index); null = read-only. */
+  /** Columns identifying one row (primary key, else a unique NOT NULL index, never a partial or expression one); null = read-only. */
   rowKey: string[] | null;
   hasRowid: boolean;
 }
@@ -531,7 +548,8 @@ export interface WorkspaceInfo {
 export type ExecEvent =
   | { event: "statementStarted"; data: { index: number } }
   | { event: "statementFinished"; data: { index: number; outcome: StatementOutcome } }
-  | { event: "statementFailed"; data: { index: number; error: AppError } }
+  /** `received`: the result sets the statement sent before its error (a MySQL / MariaDB procedure that fails after a SELECT). */
+  | { event: "statementFailed"; data: { index: number; error: AppError; received?: StatementOutcome } }
   | { event: "batchFinished"; data: { cancelled: boolean } };
 
 // ---- File transfers: export and import (transfer/mod.rs) ----
@@ -850,7 +868,11 @@ export interface AccountRef {
 export type AccountKind = "user" | "role";
 
 /** A catalog the connection's account cannot read; the interface writes a note for each. */
-export type Limitation = "ownAccountOnly" | "rolesHidden" | "routinesHidden";
+export type Limitation =
+  | "ownAccountOnly"
+  | "rolesHidden"
+  | "routinesHidden"
+  | "globalPrivilegesHidden";
 
 export type PrivilegeScope = "global" | "database" | "schema" | "table" | "column" | "routine" | "sequence";
 

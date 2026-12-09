@@ -22,6 +22,7 @@ test("limits_mirror_the_fixture", () => {
     maxSqlBytes: 65536,
     maxNameChars: 120,
     maxValueColumns: 6,
+    maxColumnChars: 256,
     maxWidgetRows: 1000,
     maxBars: 100,
     maxSamples: 500,

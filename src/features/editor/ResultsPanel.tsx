@@ -3,7 +3,7 @@ import { type KeyboardEvent, useEffect, useId, useRef, useState } from "react";
 import { useEffectiveShortcut } from "../../lib/keymap";
 import { formatShortcut } from "../../lib/platform";
 import { strings } from "../../lib/strings";
-import type { Dialect, ResultSet } from "../../lib/types";
+import { type Dialect, MAX_RESULT_ROWS, MAX_RESULT_SETS, type ResultSet, type StatementOutcome } from "../../lib/types";
 import type { QueryRun } from "../../stores/queryRuns";
 import { ResultGrid } from "../grid/ResultGrid";
 
@@ -46,6 +46,20 @@ function StatementSql({ text }: { text: string | undefined }) {
   );
 }
 
+/** Every result set of a statement: `result`, then the ones it sent after it (a MySQL CALL, #36). */
+function setsOf(outcome: StatementOutcome): ResultSet[] {
+  return outcome.result ? [outcome.result, ...(outcome.more ?? [])] : [];
+}
+
+/** One result set the Data view can show: set `set` (0-based) of the `of` that statement `index` returned. */
+interface ShownSet {
+  index: number;
+  set: number;
+  of: number;
+  data: ResultSet;
+  outcome: StatementOutcome;
+}
+
 /** What the row details panel of a SQL tab shows: the result set on screen and its selected row. */
 export interface ShownRow {
   data: ResultSet;
@@ -70,14 +84,14 @@ interface Props {
 
 /**
  * The results of a SQL tab: Data (the result sets in the grid, one tab per set when there
- * are several) and Message (what each statement did, the error, a cancel). A run shows
- * Data when it returned rows and nothing went wrong, else Message (statements without
- * rows, an error or a cancel are only seen there); a tab chosen by hand stays until the
- * next run.
+ * are several, a statement that sent several sets giving one tab to each, #36) and Message
+ * (what each statement did, the error, a cancel). A run shows Data when it returned rows and
+ * nothing went wrong, else Message (statements without rows, an error or a cancel are only
+ * seen there); a tab chosen by hand stays until the next run. Only the set shown has a grid.
  */
 export function ResultsPanel({ run, onShownRow, onToggleDetails, focusRequest, dialect }: Props) {
   // Both choices hold for the run they were made in only.
-  const [selected, setSelected] = useState<{ run: number; index: number } | null>(null);
+  const [selected, setSelected] = useState<{ run: number; index: number; set: number } | null>(null);
   const [chosen, setChosen] = useState<{ run: number; view: View } | null>(null);
   /** The row selected in the grid, for the result set it was selected in. */
   const [pick, setPick] = useState<ShownRow | null>(null);
@@ -86,9 +100,17 @@ export function ResultsPanel({ run, onShownRow, onToggleDetails, focusRequest, d
   const runShortcut = useEffectiveShortcut("editor.run");
   const uid = useId();
 
-  const sets = run ? run.results.filter((r) => r.outcome.result) : [];
-  const active = sets.find((r) => run && selected?.run === run.id && r.index === selected.index) ?? sets[0];
-  const result = active?.outcome.result ?? null;
+  const sets: ShownSet[] = run
+    ? run.results.flatMap((r) => {
+        const all = setsOf(r.outcome);
+        return all.map((data, set) => ({ index: r.index, set, of: all.length, data, outcome: r.outcome }));
+      })
+    : [];
+  const active =
+    sets.find(
+      (s) => run && selected?.run === run.id && s.index === selected.index && s.set === selected.set,
+    ) ?? sets[0];
+  const result = active?.data ?? null;
   const preferred: View = sets.length > 0 && !run?.error && !run?.cancelled ? "data" : "message";
   const view = run && chosen?.run === run.id ? chosen.view : preferred;
   const shownData = run && view === "data" ? result : null;
@@ -114,6 +136,23 @@ export function ResultsPanel({ run, onShownRow, onToggleDetails, focusRequest, d
   // An error the Data view hides: the Message tab carries a mark until it is shown (#156).
   const errorHidden = view === "data" && run.error !== null && errorSeen !== run.id;
   const failedAt = run.error?.index ?? null;
+  /** What the statement the run failed at sent before its error (#36): shown with the error. */
+  const received = failedAt === null ? undefined : run.results.find((r) => r.index === failedAt);
+  const receivedSets = received ? setsOf(received.outcome) : [];
+  const rowsIn = (all: ResultSet[]) => all.reduce((n, set) => n + set.rows.length, 0);
+  // A set of a statement that sent several, or sent before an error, says which one it is.
+  const setHeader =
+    active && result && (active.of > 1 || active.index === failedAt)
+      ? strings.query.setHeader(
+          active.set + 1,
+          active.of,
+          active.outcome.setsDropped ?? 0,
+          result.rows.length,
+          active.outcome.elapsedMs,
+          result.truncated ? MAX_RESULT_ROWS : null,
+          active.index === failedAt,
+        )
+      : null;
 
   return (
     <div className="flex h-full min-h-0 flex-col bg-content">
@@ -145,7 +184,7 @@ export function ResultsPanel({ run, onShownRow, onToggleDetails, focusRequest, d
         })}
         {view === "data" && active && result && (
           <span className="ml-auto truncate text-sm text-text-2">
-            {strings.query.resultHeader(result.rows.length, active.outcome.elapsedMs, result.truncated)}
+            {setHeader ?? strings.query.resultHeader(result.rows.length, active.outcome.elapsedMs, result.truncated)}
           </span>
         )}
       </div>
@@ -162,19 +201,20 @@ export function ResultsPanel({ run, onShownRow, onToggleDetails, focusRequest, d
                 role="tablist"
                 aria-label={strings.query.resultSetsLabel}
                 onKeyDown={onTabListKey}
-                className="flex shrink-0 gap-1 border-b border-grid-sep px-2 py-1"
+                // A CALL may send up to MAX_RESULT_SETS sets: the tabs scroll, they never wrap.
+                className="flex shrink-0 scroll-px-2 gap-1 overflow-x-auto border-b border-grid-sep px-2 py-1"
               >
-                {sets.map((r, n) => (
+                {sets.map((s, n) => (
                   <button
-                    key={r.index}
+                    key={`${s.index}-${s.set}`}
                     type="button"
                     role="tab"
-                    id={`${uid}-set-${r.index}`}
-                    aria-selected={r === active}
+                    id={`${uid}-set-${s.index}-${s.set}`}
+                    aria-selected={s === active}
                     aria-controls={`${uid}-set-panel`}
-                    tabIndex={r === active ? 0 : -1}
-                    onClick={() => setSelected({ run: run.id, index: r.index })}
-                    className={tabClass(r === active)}
+                    tabIndex={s === active ? 0 : -1}
+                    onClick={() => setSelected({ run: run.id, index: s.index, set: s.set })}
+                    className={`${tabClass(s === active)} shrink-0 whitespace-nowrap`}
                   >
                     {strings.query.resultTab(n + 1)}
                   </button>
@@ -188,7 +228,7 @@ export function ResultsPanel({ run, onShownRow, onToggleDetails, focusRequest, d
                 {...(sets.length > 1 && {
                   role: "tabpanel",
                   id: `${uid}-set-panel`,
-                  "aria-labelledby": `${uid}-set-${active?.index}`,
+                  "aria-labelledby": `${uid}-set-${active?.index}-${active?.set}`,
                 })}
               >
                 <ResultGrid
@@ -207,30 +247,48 @@ export function ResultsPanel({ run, onShownRow, onToggleDetails, focusRequest, d
           <div className="min-h-0 flex-1 overflow-auto px-3 py-2 font-mono text-sm">
             {/* Each statement that ran or failed: its SQL, then what it did (#156). */}
             <ol className="flex flex-col gap-2">
-              {ordered.map((r) => (
-                <li key={r.index}>
-                  <StatementSql text={run.statements[r.index]} />
-                  <p>
-                    {r.outcome.result
-                      ? strings.query.statementRows(
-                          r.index + 1,
-                          r.outcome.result.rows.length,
-                          r.outcome.elapsedMs,
-                          r.outcome.result.truncated,
-                        )
-                      : r.outcome.rowsAffected === null
-                        ? strings.query.done(r.index + 1, r.outcome.elapsedMs)
-                        : strings.query.rowsAffected(r.index + 1, r.outcome.rowsAffected, r.outcome.elapsedMs)}
-                  </p>
-                  {/* A command that also returned rows (a PostgreSQL rule's SELECT): its own count too. */}
-                  {r.outcome.result && r.outcome.rowsAffected !== null && (
-                    <p>{strings.query.rowsAffected(r.index + 1, r.outcome.rowsAffected, r.outcome.elapsedMs)}</p>
-                  )}
-                </li>
-              ))}
+              {ordered
+                .filter((r) => r !== received)
+                .map((r) => {
+                  const all = setsOf(r.outcome);
+                  const dropped = r.outcome.setsDropped ?? 0;
+                  return (
+                    <li key={r.index}>
+                      <StatementSql text={run.statements[r.index]} />
+                      <p>
+                        {all.length > 1
+                          ? strings.query.statementSets(
+                              r.index + 1,
+                              all.length,
+                              rowsIn(all),
+                              r.outcome.elapsedMs,
+                              all.some((set) => set.truncated) ? MAX_RESULT_ROWS : null,
+                            )
+                          : r.outcome.result
+                            ? strings.query.statementRows(
+                                r.index + 1,
+                                r.outcome.result.rows.length,
+                                r.outcome.elapsedMs,
+                                r.outcome.result.truncated,
+                              )
+                            : r.outcome.rowsAffected === null
+                              ? strings.query.done(r.index + 1, r.outcome.elapsedMs)
+                              : strings.query.rowsAffected(r.index + 1, r.outcome.rowsAffected, r.outcome.elapsedMs)}
+                      </p>
+                      {dropped > 0 && <p>{strings.query.setsDropped(r.index + 1, dropped, MAX_RESULT_SETS)}</p>}
+                      {/* A command that also returned rows (a PostgreSQL rule's SELECT, a CALL that ended with a write): its own count too. */}
+                      {r.outcome.result && r.outcome.rowsAffected !== null && (
+                        <p>{strings.query.rowsAffected(r.index + 1, r.outcome.rowsAffected, r.outcome.elapsedMs)}</p>
+                      )}
+                    </li>
+                  );
+                })}
               {run.error && failedAt !== null && (
                 <li>
                   <StatementSql text={run.statements[failedAt]} />
+                  {receivedSets.length > 0 && (
+                    <p>{strings.query.receivedBeforeError(failedAt + 1, receivedSets.length, rowsIn(receivedSets))}</p>
+                  )}
                   <p role="alert" className="break-words text-danger-text">
                     {strings.query.failed(failedAt + 1, run.error.message)}
                   </p>
