@@ -10,8 +10,9 @@
 //!
 //! Nothing here can hold the interface: every read carries a `maxTimeMS`, races the
 //! session's cancel signals (`MongoSession::run_read`) and is bounded: a page reads at most
-//! [`MAX_PAGE_DOCS`] documents and [`MAX_PAGE_BYTES`] of BSON, a count stops one past the
-//! exact count threshold, a sample reads [`SAMPLE_DOCS`] documents. Documents are decoded
+//! [`MAX_PAGE_DOCS`] documents and [`MAX_PAGE_BYTES`] of BSON and holds at most
+//! [`MAX_PAGE_CELLS`] cells, a count stops one past the exact count threshold (only a plain
+//! collection has an estimate that costs nothing), a sample reads [`SAMPLE_DOCS`] documents. Documents are decoded
 //! and written out off the async runtime, on a thread with a deep stack ([`deep`]).
 
 use std::collections::HashMap;
@@ -28,7 +29,7 @@ use serde::{Deserialize, Serialize};
 use super::bson_value::{DocFormat, cell, format_document, one_line};
 use super::input::{parse_hint, parse_object, parse_value};
 use super::{MongoCanceller, MongoSession, is_unauthorized, map_error};
-use crate::driver::{Canceller, DocumentSession, ObjectRef, RowCount, SessionBase};
+use crate::driver::{Canceller, DocumentSession, ObjectRef, RowCount};
 use crate::error::{AppError, AppResult, ErrorKind};
 use crate::value::CellValue;
 
@@ -52,6 +53,10 @@ pub const MAX_PAGE_INLINE_BYTES: u64 = 4 * 1024 * 1024;
 /// Most columns of the table view (and sampled field names). The fields past it have no
 /// column (`DocumentPage::columns_capped`); the JSON of each document still has them.
 pub const MAX_COLUMNS: usize = 1_000;
+/// Most cells (rows × columns) of one page: sparse wide documents at the largest page size
+/// would otherwise make millions of mostly absent cells. A page always holds its first
+/// document, then stops before the one that would pass this (`DocumentPage::truncated`).
+pub const MAX_PAGE_CELLS: usize = 500_000;
 /// Documents read for the sampled field names.
 pub const SAMPLE_DOCS: u32 = 100;
 /// Deepest nesting of a document read from a server: the server's own bound
@@ -112,8 +117,8 @@ pub struct DocumentPage {
     /// The `_id` of each document in canonical Extended JSON, for `get_document`; "" when
     /// the document has none (projected out).
     pub ids: Vec<String>,
-    /// The page stopped at [`MAX_PAGE_BYTES`] before the number of documents asked for:
-    /// the following ones, if any, start at `offset + rows.len()`.
+    /// The page stopped at [`MAX_PAGE_BYTES`] or [`MAX_PAGE_CELLS`] before the number of
+    /// documents asked for: the following ones, if any, start at `offset + rows.len()`.
     pub truncated: bool,
     /// Some fields have no column: the page met more than [`MAX_COLUMNS`] distinct ones.
     pub columns_capped: bool,
@@ -190,7 +195,7 @@ async fn compile(q: &DocumentQuery) -> AppResult<Compiled> {
 
 /// The name of the collection or view `obj`: never empty, and without the characters no
 /// collection name has (`$` would address a pseudo-collection such as `$cmd`).
-fn collection_name(obj: &ObjectRef) -> AppResult<&str> {
+pub(super) fn collection_name(obj: &ObjectRef) -> AppResult<&str> {
     let name = obj.name.as_str();
     if name.is_empty() || name.contains(['\0', '$']) {
         return Err(AppError::new(
@@ -334,6 +339,17 @@ impl Columns {
         Some(at)
     }
 
+    fn len(&self) -> usize {
+        self.names.len()
+    }
+
+    /// Forgets the columns added since there were `len` of them (and `capped` as it was).
+    fn rollback(&mut self, len: usize, capped: bool) {
+        self.names.truncate(len);
+        self.index.retain(|_, at| *at < len);
+        self.capped = capped;
+    }
+
     /// The names in their final order, the final place of each index, and whether a field
     /// was left out. `_id` comes first when no column was given.
     fn finish(self) -> (Vec<String>, Vec<usize>, bool) {
@@ -399,12 +415,13 @@ fn initial_columns(known: &[String], projection: Option<&Document>) -> Vec<Strin
     out
 }
 
-/// The page of `raws` (the documents as read, in order): cells, JSON and ids.
+/// The page of `raws` (the documents as read, in order): cells, JSON and ids. `truncated`:
+/// the read already stopped at its byte cap; the cell budget may stop the page earlier.
 pub(crate) fn build_page(
     raws: Vec<RawDocumentBuf>,
     known: &[String],
     projection: Option<&Document>,
-    truncated: bool,
+    mut truncated: bool,
 ) -> AppResult<DocumentPage> {
     let mut columns = Columns::new(initial_columns(known, projection));
     let mut cells: Vec<Vec<(usize, CellValue)>> = Vec::with_capacity(raws.len());
@@ -420,6 +437,20 @@ pub(crate) fn build_page(
             )
         })?;
         drop(raw);
+        let before = (columns.len(), columns.capped);
+        let mut row = Vec::with_capacity(document.len());
+        for (name, value) in &document {
+            if let Some(at) = columns.index_of(name) {
+                row.push((at, cell(value)));
+            }
+        }
+        // With this document and the columns it adds, the table would pass its budget:
+        // the page ends before it, and its columns are not this page's.
+        if !cells.is_empty() && (cells.len() + 1).saturating_mul(columns.len()) > MAX_PAGE_CELLS {
+            columns.rollback(before.0, before.1);
+            truncated = true;
+            break;
+        }
         let sent = size <= INLINE_DOC_BYTES && inline + size <= MAX_PAGE_INLINE_BYTES;
         let ejson = sent.then(|| format_document(&document, DocFormat::RelaxedJson));
         if sent {
@@ -428,12 +459,6 @@ pub(crate) fn build_page(
         ids.push(document.get("_id").map_or_else(String::new, |id| {
             one_line(&id.clone().into_canonical_extjson())
         }));
-        let mut row = Vec::with_capacity(document.len());
-        for (name, value) in &document {
-            if let Some(at) = columns.index_of(name) {
-                row.push((at, cell(value)));
-            }
-        }
         cells.push(row);
         docs.push(PageDoc { ejson, size });
     }
@@ -458,6 +483,27 @@ pub(crate) fn build_page(
     })
 }
 
+/// The `_id` a page gave (`DocumentPage::ids`) as a value. The reader is the query bar's,
+/// with its limits (1 MiB of text, 100 levels): an `_id` beyond them is said to be so.
+fn parse_id(text: &str) -> AppResult<Bson> {
+    if text.trim().is_empty() {
+        return Err(invalid("id", "this document has no _id to load it by"));
+    }
+    parse_value("id", text).map_err(|e| {
+        if e.message.contains("too large") || e.message.contains("nested deeper") {
+            AppError::new(
+                ErrorKind::Invalid,
+                format!(
+                    "{}: this document cannot be loaded by its _id; filter on another field",
+                    e.message
+                ),
+            )
+        } else {
+            e
+        }
+    })
+}
+
 /// A count of the whole collection (`base`) seen through the query's own skip and limit.
 fn within_skip_limit(base: RowCount, c: &Compiled) -> RowCount {
     let cut = |n: u64| {
@@ -478,14 +524,15 @@ fn not_found(obj: &ObjectRef) -> AppError {
 }
 
 impl MongoSession {
-    /// Whether a page of `obj` without a sort of the user is sorted by `_id`: a plain
-    /// collection (its `_id` index gives a stable order for free). A view or a time series
-    /// keeps its natural order. Asked once per collection and session; `NotFound` when
-    /// `obj` does not exist.
-    async fn sorted_by_id(&self, db: &Database, obj: &ObjectRef) -> AppResult<bool> {
+    /// Whether `obj` is a plain collection: not a view, not a time series. A page of one
+    /// without a sort of the user is sorted by `_id` (its `_id` index gives a stable order
+    /// for free; the others keep their natural order), and only its count has an estimate
+    /// read from metadata. Asked once per collection and session; `NotFound` when `obj`
+    /// does not exist. A user who may read the collection without listing it gets `true`.
+    pub(super) async fn plain_collection(&self, db: &Database, obj: &ObjectRef) -> AppResult<bool> {
         let key = self.scope_key(obj);
         let known = self
-            .id_sorted
+            .plain
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&key)
@@ -511,11 +558,45 @@ impl MongoSession {
             Err(e) if is_unauthorized(&e) => return Ok(true),
             Err(e) => return Err(map_error(&e, true)),
         };
-        self.id_sorted
+        self.plain
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(key, plain);
         Ok(plain)
+    }
+
+    /// How many documents `obj` holds, never by an unbounded scan: a plain collection's
+    /// estimate (metadata); a view or a time series (whose "estimate" unpacks every
+    /// bucket) counted up to `exact_threshold + 1`, an estimate of `exact_threshold`
+    /// beyond. Both carry `max_time`. The sidebar's count (`count_rows`) and a count
+    /// without a filter.
+    pub(super) async fn count_all(
+        &self,
+        db: &Database,
+        obj: &ObjectRef,
+        exact_threshold: u64,
+        max_time: Duration,
+    ) -> AppResult<RowCount> {
+        let coll = db.collection::<Document>(collection_name(obj)?);
+        if self.plain_collection(db, obj).await? {
+            let n = coll
+                .estimated_document_count()
+                .max_time(max_time)
+                .await
+                .map_err(|e| read_error(&e, max_time))?;
+            return Ok(RowCount::Estimate(n));
+        }
+        let n = coll
+            .count_documents(doc! {})
+            .limit(exact_threshold.saturating_add(1).min(MAX_SKIP))
+            .max_time(max_time)
+            .await
+            .map_err(|e| read_error(&e, max_time))?;
+        Ok(if n > exact_threshold {
+            RowCount::Estimate(exact_threshold)
+        } else {
+            RowCount::Exact(n)
+        })
     }
 
     /// Reads at most `n` documents from `skip` on: the documents, and whether the page
@@ -529,7 +610,7 @@ impl MongoSession {
         skip: u64,
         n: u32,
     ) -> AppResult<(Vec<RawDocumentBuf>, bool)> {
-        let by_id = self.sorted_by_id(db, obj).await?;
+        let by_id = self.plain_collection(db, obj).await?;
         let sort = c.sort.clone().or_else(|| by_id.then(|| doc! { "_id": 1 }));
         let failed = |e: mongodb::error::Error| read_error(&e, c.max_time);
         let coll = db.collection::<RawDocumentBuf>(collection_name(obj)?);
@@ -604,8 +685,8 @@ impl DocumentSession for MongoSession {
         .await
     }
 
-    /// Without a filter: the collection's estimate (a view: counted, bounded), seen
-    /// through the query's skip and limit. With one: counted up to `exact_threshold + 1`
+    /// Without a filter: the collection's estimate (a view or a time series: counted,
+    /// bounded; see `count_all`), seen through the query's skip and limit. With one: counted up to `exact_threshold + 1`
     /// documents, an estimate of `exact_threshold` ("at least") beyond.
     async fn count(
         &self,
@@ -618,7 +699,9 @@ impl DocumentSession for MongoSession {
         let db = self.db_of(obj)?;
         self.run_read(obj, async {
             if c.filter.is_empty() {
-                let base = self.count_rows(obj, exact_threshold).await?;
+                let base = self
+                    .count_all(&db, obj, exact_threshold, c.max_time)
+                    .await?;
                 return Ok(within_skip_limit(base, &c));
             }
             let cap = exact_threshold.saturating_add(1).min(MAX_SKIP);
@@ -691,11 +774,8 @@ impl DocumentSession for MongoSession {
         f: DocFormat,
     ) -> AppResult<String> {
         let name = collection_name(obj)?;
-        if id_canonical.trim().is_empty() {
-            return Err(invalid("id", "this document has no _id to load it by"));
-        }
         let text = id_canonical.to_string();
-        let id = tokio::task::spawn_blocking(move || parse_value("id", &text))
+        let id = tokio::task::spawn_blocking(move || parse_id(&text))
             .await
             .map_err(|e| AppError::new(ErrorKind::Io, e.to_string()))??;
         let db = self.db_of(obj)?;
@@ -925,8 +1005,9 @@ mod tests {
             format!(
                 "{{$expr: {{$eq: [{{$accumulator: {{init: '{js}', accumulate: '{js}', merge: '{js}', lang: 'js'}}}}, 1]}}}}"
             ),
-            // Escaped in the text, the same operator once read.
+            // A quoted key, and one escaped in the text: the same operator once read.
             format!(r#"{{"$where": "{js}"}}"#),
+            format!(r#"{{"\u0024where": "{js}"}}"#),
             format!("{{a: {{$elemMatch: {{$where: '{js}'}}}}}}"),
             // Code with a scope: the scope is searched too.
             format!(r#"{{a: {{$code: "x", $scope: {{$where: "{js}"}}}}}}"#),
@@ -1235,6 +1316,79 @@ mod tests {
         let p = page(vec![doc! {"_id": 1}], &known, None);
         assert_eq!(p.columns.len(), MAX_COLUMNS);
         assert!(p.columns_capped, "_id found no column");
+    }
+
+    #[test]
+    fn a_page_keeps_to_its_cell_budget() {
+        // 1000 columns already shown: 500 rows fill the budget, whatever was asked.
+        let known: Vec<String> = (0..MAX_COLUMNS).map(|i| format!("k{i}")).collect();
+        let known: Vec<&str> = known.iter().map(String::as_str).collect();
+        let docs: Vec<Document> = (0..600).map(|i| doc! {"k0": i}).collect();
+        let p = page(docs, &known, None);
+        assert_eq!(p.rows.len(), MAX_PAGE_CELLS / MAX_COLUMNS);
+        assert_eq!((p.docs.len(), p.ids.len()), (p.rows.len(), p.rows.len()));
+        assert!(p.truncated, "the rest starts at offset + rows.len()");
+        assert_eq!(p.rows.len() * p.columns.len(), MAX_PAGE_CELLS);
+        assert_eq!(p.rows[499][0], CellValue::Int(499));
+
+        // A wide document after many narrow ones: its columns would multiply every row.
+        // The page ends before it, without its columns.
+        let mut wide = doc! {"a": 600};
+        for i in 0..(MAX_COLUMNS - 1) {
+            wide.insert(format!("w{i}"), 1);
+        }
+        let mut docs: Vec<Document> = (0..600).map(|i| doc! {"a": i}).collect();
+        docs.push(wide.clone());
+        docs.push(doc! {"a": 601});
+        let p = page(docs, &["a"], None);
+        assert_eq!(
+            (p.rows.len(), p.columns.as_slice()),
+            (600, &["a".to_string()][..])
+        );
+        assert!(p.truncated && !p.columns_capped);
+        // The first document of a page is always there, however wide.
+        let p = page(vec![wide, doc! {"a": 1}], &[], None);
+        assert_eq!((p.rows.len(), p.columns.len()), (2, MAX_COLUMNS));
+        assert!(!p.truncated);
+    }
+
+    #[test]
+    fn an_id_is_read_as_a_value_within_the_readers_limits() {
+        assert_eq!(parse_id(r#"{"$numberInt": "7"}"#).unwrap(), Bson::Int32(7));
+        assert_eq!(parse_id(r#""7""#).unwrap(), Bson::String("7".into()));
+        // An operator-looking id is a document to compare with, not an operator.
+        assert_eq!(
+            parse_id(r#"{"$gt": ""}"#).unwrap(),
+            Bson::Document(doc! {"$gt": ""})
+        );
+        for (bad, why) in [
+            ("", "no _id"),
+            ("  ", "no _id"),
+            ("{", ""),
+            (r#"{"$oid": "zz"}"#, ""),
+        ] {
+            let e = parse_id(bad).unwrap_err();
+            assert_eq!(e.kind, ErrorKind::Invalid, "{bad:?}");
+            assert!(
+                e.message.starts_with("id: ") && e.message.contains(why),
+                "{}",
+                e.message
+            );
+        }
+        // Beyond the reader's limits: said so, with what to do.
+        let large = format!("\"{}\"", "x".repeat(1024 * 1024));
+        let deep_id = format!("{}1{}", "[".repeat(200), "]".repeat(200));
+        for (id, why) in [(large, "too large"), (deep_id, "nested deeper")] {
+            let e = parse_id(&id).unwrap_err();
+            assert_eq!(e.kind, ErrorKind::Invalid);
+            assert!(
+                e.message.starts_with("id: ")
+                    && e.message.contains(why)
+                    && e.message.contains("cannot be loaded by its _id"),
+                "{}",
+                e.message
+            );
+        }
     }
 
     #[tokio::test]

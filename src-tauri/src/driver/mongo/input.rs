@@ -60,7 +60,9 @@ pub fn parse_object(field: &str, text: &str) -> AppResult<Option<Document>> {
 /// document's `_id` in the form a page gave it. Same reader and limits as [`parse_object`];
 /// the value is data to compare with, so no operator is looked for in it.
 pub fn parse_value(field: &str, text: &str) -> AppResult<Bson> {
-    read(text).map_err(|e| invalid(field, e))
+    let value = read(text).map_err(|e| invalid(field, e))?;
+    check_nul(field, &value)?;
+    Ok(value)
 }
 
 /// The hint: an object gives the index keys, a JSON string or bare text (one line, not
@@ -192,7 +194,48 @@ fn condition(path: &[String], value: Bson) -> (String, Bson) {
     ("$expr".into(), bson!({"$eq": [get, {"$literal": value}]}))
 }
 
+/// What BSON writes as a C string cannot hold a NUL: a field name, a regular expression.
+/// The driver would refuse to encode it, with a message about the server's reply; this
+/// says which input is wrong.
+fn check_nul(field: &str, v: &Bson) -> AppResult<()> {
+    match nul_in(v) {
+        Some(what) => Err(invalid(
+            field,
+            format!("{what} cannot contain a NUL character (\\u0000)"),
+        )),
+        None => Ok(()),
+    }
+}
+
+fn nul_in_document(d: &Document) -> Option<&'static str> {
+    d.iter().find_map(|(k, v)| {
+        if k.contains('\0') {
+            Some("a field name")
+        } else {
+            nul_in(v)
+        }
+    })
+}
+
+fn nul_in(v: &Bson) -> Option<&'static str> {
+    match v {
+        Bson::Document(d) => nul_in_document(d),
+        Bson::Array(a) => a.iter().find_map(nul_in),
+        Bson::RegularExpression(r) if r.pattern.contains('\0') || r.options.contains('\0') => {
+            Some("a regular expression")
+        }
+        Bson::JavaScriptCodeWithScope(c) => nul_in_document(&c.scope),
+        _ => None,
+    }
+}
+
 fn check_operators(field: &str, d: &Document) -> AppResult<()> {
+    if let Some(what) = nul_in_document(d) {
+        return Err(invalid(
+            field,
+            format!("{what} cannot contain a NUL character (\\u0000)"),
+        ));
+    }
     match forbidden_in_document(d) {
         Some(op) => Err(invalid(
             field,
@@ -507,6 +550,38 @@ mod tests {
         let e = filter_with("", &["a".into()], "{$where: '1'}").unwrap_err();
         assert_eq!(e.kind, ErrorKind::Invalid);
         assert!(e.message.contains("$where"), "{}", e.message);
+    }
+
+    #[test]
+    fn a_nul_in_a_name_or_a_regex_is_refused_with_its_field() {
+        let js = "function() { return true }";
+        for (field, text) in [
+            ("filter", format!(r#"{{"$where\u0000": "{js}"}}"#)),
+            (
+                "filter",
+                r#"{$and: [{a: 1}, {b: {"c\u0000d": 1}}]}"#.to_string(),
+            ),
+            ("project", r#"{"a\u0000": 1}"#.to_string()),
+            ("sort", r#"{"\u0000": 1}"#.to_string()),
+            (
+                "filter",
+                r#"{a: {$regularExpression: {pattern: "a\u0000b", options: ""}}}"#.to_string(),
+            ),
+        ] {
+            let m = invalid(field, &text);
+            assert!(m.contains("cannot contain a NUL character"), "{text}: {m}");
+        }
+        let e = parse_hint(r#"{"a\u0000": 1}"#).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Invalid);
+        assert!(e.message.starts_with("hint: a field name"), "{}", e.message);
+        let e = parse_value("id", r#"{"a\u0000": 1}"#).unwrap_err();
+        assert!(e.message.starts_with("id: a field name"), "{}", e.message);
+        // In a value a NUL is data.
+        assert!(
+            parse_object("filter", r#"{a: "x\u0000y"}"#)
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[test]
