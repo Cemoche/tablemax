@@ -72,6 +72,14 @@ jobs:
             | tr -d '[:space:]')
           echo "fixture.orders rows seen by reader: $rows"
           test "$rows" = 4
+      # What safe mode's T-SQL reader (src-tauri/src/safety/tsql.rs) takes for granted
+      # about how SQL Server reads a text, asked to the server itself; the answers to the
+      # questions it does not depend on are printed for the driver tasks.
+      - name: SQL Server reads T-SQL the way safe mode relies on
+        run: |
+          docker compose -p "$TABLEMAX_TEST_PROJECT" -f docker-compose.test.yml exec -T mssql \
+            /opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -P Tablemax-test-1 \
+            -b -W -s '|' -i /dev/stdin < tests/docker/mssql-lexing-probe.sql
       - name: cargo test, SQL Server tests only
         run: |
           eval "$(scripts/test-dbs.sh env)"
