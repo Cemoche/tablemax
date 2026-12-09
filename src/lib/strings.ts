@@ -1226,6 +1226,8 @@ export const strings = {
       nameEmpty: "Give the index a name: the database does not choose one",
       nameHidden: "The name has a control or invisible character",
       nameEdges: "The name starts or ends with a space",
+      nameTooLongBytes: (n: number) => `The name is longer than ${n} bytes`,
+      nameTooLongChars: (n: number) => `The name is longer than ${n} characters`,
       nameTaken: (name: string) => `An index of this table is already named ${name}`,
       nameDropped: (name: string) => `The index ${name} is being dropped: commit that first, then reuse its name`,
       nameAddedTwice: (name: string) => `Another new index is already named ${name}`,

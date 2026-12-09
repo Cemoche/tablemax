@@ -5,11 +5,12 @@ import * as ipc from "../../lib/ipc";
 import { strings } from "../../lib/strings";
 import type { TableInfo } from "../../lib/types";
 import { col, tableInfo } from "../../test/tableInfo";
-import { IndexView, foldName, formatColumnList, parseColumnList } from "./IndexView";
+import { IndexView, formatColumnList, parseColumnList, sameName } from "./IndexView";
 import { usePendingChanges } from "../../stores/pendingChanges";
 import { sqlCapabilities, useWorkspaces } from "../../stores/workspaces";
 import { patchColumn, toggleDropColumn, toggleDropIndex } from "./draft";
 import { shownName } from "./shownText";
+import { indexDetails } from "./indexDetails";
 
 vi.mock("../../lib/ipc");
 
@@ -145,10 +146,12 @@ test("column list: commas, trimmed spaces, quoted names, and what is refused", (
   expect(parseColumnList(formatColumnList(names))).toEqual({ names, error: null });
 });
 
-test("name folding follows the dialect", () => {
-  expect(foldName("postgres", "AbC")).toBe("AbC");
-  expect(foldName("mySql", "AbC")).toBe("abc");
-  expect(foldName("sqlite", "AbÉ")).toBe("abÉ");
+test("names compare as the engine does", () => {
+  expect(sameName("postgres", "AbC", "abc")).toBe(false);
+  expect(sameName("clickHouse", "AbC", "abc")).toBe(false);
+  expect(sameName("mySql", "AbC", "abc")).toBe(true);
+  expect(sameName("sqlite", "AbC", "abc")).toBe(true);
+  expect(sameName("sqlite", "AbÉ", "abé")).toBe(false);
 });
 
 test("add_index_with_columns_and_unique: typed fields go into the draft only", async () => {
@@ -156,7 +159,7 @@ test("add_index_with_columns_and_unique: typed fields go into the draft only", a
   await screen.findByRole("table", { name: s.indexView.label });
   const cols = screen.getByLabelText(e.columnsField(1));
   await userEvent.type(cols, "status, created_at");
-  await userEvent.click(screen.getByLabelText(e.uniqueField(1)));
+  await userEvent.click(screen.getByRole("checkbox", { name: e.uniqueField(1) }));
   expect(ops()).toEqual([
     { kind: "addIndex", index: { name: "orders_status_created_at_key", columns: ["status", "created_at"], unique: true } },
   ]);
@@ -323,7 +326,7 @@ test("controls are off, with the reason, while a commit runs", async () => {
 });
 
 test("hidden characters in server names are written out", async () => {
-  setup(false);
+  setup();
   const odd = "a\u202eb";
   vi.mocked(ipc.tableInfo).mockResolvedValue({ ...info, indexes: [{ ...info.indexes[1], name: odd, columns: ["x\u200by"] }] });
   view();
@@ -333,7 +336,7 @@ test("hidden characters in server names are written out", async () => {
 });
 
 test("long column lists are cut with 'and N more'", async () => {
-  setup(false);
+  setup();
   const many = Array.from({ length: 25 }, (_, k) => `c${k}`);
   vi.mocked(ipc.tableInfo).mockResolvedValue({ ...info, indexes: [{ ...info.indexes[1], columns: many }] });
   view();
@@ -364,4 +367,128 @@ test("removing an added row moves the focus to a neighbour", async () => {
   await userEvent.click(remove);
   expect(ops()).toEqual([]);
   expect(document.body).not.toHaveFocus();
+});
+
+test("Delete on a focused row drops and restores it; not inside a field", async () => {
+  setup();
+  view();
+  const table = await screen.findByRole("table", { name: s.indexView.label });
+  within(table).getByRole("button", { name: e.dropLabel("orders_user_uq") }).focus();
+  await userEvent.keyboard("{Delete}");
+  expect(ops()).toEqual([{ kind: "dropIndex", name: "orders_user_uq" }]);
+  await userEvent.keyboard("{Delete}");
+  expect(ops()).toEqual([]);
+});
+
+test("the delete action is silent while the focus is outside the view", async () => {
+  setup();
+  view();
+  await screen.findByRole("table", { name: s.indexView.label });
+  const outside = document.createElement("button");
+  document.body.append(outside);
+  outside.focus();
+  const ev = new KeyboardEvent("keydown", { key: "Backspace", ctrlKey: true, bubbles: true, cancelable: true });
+  window.dispatchEvent(ev);
+  expect(ev.defaultPrevented).toBe(false);
+  outside.remove();
+});
+
+test("a system table stays read-only", async () => {
+  setup();
+  const sys = { schema: "pg_catalog", name: "pg_class" };
+  vi.mocked(ipc.tableInfo).mockResolvedValue({ ...info, object: sys });
+  render(<IndexView workspaceId="w1" tabId="t1" object={sys} />);
+  const table = await screen.findByRole("table", { name: s.indexView.label });
+  expect(within(table).queryByRole("button")).toBeNull();
+});
+
+test("a name over the engine's limit is flagged", async () => {
+  await withAdded();
+  await userEvent.type(await screen.findByLabelText(e.nameField(1)), "x".repeat(64));
+  expect(screen.getByText(e.nameTooLongBytes(63))).toBeInTheDocument();
+});
+
+test("a refused change is tied to its control", async () => {
+  setup();
+  const { addIndex } = await import("./draft");
+  edit((d) => addIndex(d).draft);
+  const id = pending().structureList("t1")[0].id;
+  act(() => usePendingChanges.setState((st) => ({ tabs: { ...st.tabs, t1: { ...st.tabs.t1, errors: { [id]: "boom" } } } })));
+  view();
+  const name = await screen.findByLabelText(e.nameField(1));
+  const ids = name.getAttribute("aria-describedby")!.split(" ");
+  expect(ids.some((i) => document.getElementById(i)?.textContent?.includes(e.refused("boom")))).toBe(true);
+});
+
+test("a row added after the first render takes the focus in its name field; Escape leaves it", async () => {
+  setup();
+  view();
+  await screen.findByRole("table", { name: s.indexView.label });
+  const { addIndex } = await import("./draft");
+  edit((d) => addIndex(d).draft);
+  const name = await screen.findByLabelText(e.nameField(1));
+  expect(name).toHaveFocus();
+  await userEvent.keyboard("{Escape}");
+  expect(name).not.toHaveFocus();
+});
+
+// The read-only view is the markup of main's view, whatever the text holds.
+function Reference({ info }: { info: TableInfo }) {
+  return (
+    <div className="flex h-full flex-col bg-bg text-fg">
+      <div className="flex items-center justify-end border-b border-border px-2 py-1">
+        <button type="button" aria-busy={false} className="rounded-sm border border-border px-2 py-1 outline-none focus-visible:focus-ring">
+          {s.refresh}
+        </button>
+      </div>
+      <div className="min-h-0 flex-1 overflow-auto">
+        <table aria-label={s.indexView.label} className="w-full border-collapse">
+          <thead>
+            <tr>
+              {(["name", "columns", "unique", "type", "condition"] as const).map((k) => (
+                <th key={k} scope="col" className="border-b border-border px-2 py-1 text-left font-medium text-muted">
+                  {s.indexView.headers[k]}
+                </th>
+              ))}
+            </tr>
+          </thead>
+          <tbody>
+            {info.indexes.map((i, n) => (
+              <tr key={`${i.name}#${n}`}>
+                <td className="border-b border-border px-2 py-1 align-top">
+                  <span className="flex items-center gap-1">
+                    {i.name}
+                    {i.primary && <span className="rounded-sm border border-border bg-surface-2 px-1 text-xs text-muted">{s.primary}</span>}
+                  </span>
+                </td>
+                <td className="border-b border-border px-2 py-1 align-top">{i.columns.join(", ")}</td>
+                <td className="border-b border-border px-2 py-1 align-top">{i.unique ? s.yes : s.no}</td>
+                <td className="border-b border-border px-2 py-1 align-top font-mono">{indexDetails(i.definition).type}</td>
+                <td className="border-b border-border px-2 py-1 align-top font-mono">{indexDetails(i.definition).condition}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}
+
+test.each(["postgres", "mySql", "sqlite"] as const)("capability off: the %s Index view is the markup it was", async (dialect) => {
+  setup(false, dialect);
+  const odd: TableInfo = {
+    ...info,
+    indexes: [
+      { name: "ix\\dup", columns: ["a,b", " c", 'q"q'], unique: true, primary: false, definition: "CREATE INDEX ix ON t USING btree (b) WHERE (b ~ '\\d+'::text)" },
+      info.indexes[0],
+    ],
+  };
+  vi.mocked(ipc.tableInfo).mockResolvedValue(odd);
+  const a = render(<IndexView workspaceId="w1" tabId="t1" object={object} />);
+  await a.findByRole("table", { name: s.indexView.label });
+  const actual = a.container.innerHTML;
+  a.unmount();
+  const b = render(<Reference info={odd} />);
+  expect(actual).toBe(b.container.innerHTML);
+  expect(actual).toContain("\\d+");
 });

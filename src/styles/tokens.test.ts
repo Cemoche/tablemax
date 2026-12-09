@@ -647,6 +647,9 @@ const FOCUS_RING_BACKGROUNDS = [
   "--row-b",
   "--accent-strong",
   "--modified",
+  // The editable Structure view's cells and Undo buttons on an added or a dropped column.
+  "--inserted",
+  "--deleted",
   ...[1, 2, 3, 4, 5, 6].map((n) => `--swatch-${n}-tint`),
   ...["local", "dev", "staging", "prod"].map((t) => `--tag-${t}-bg`),
 ];

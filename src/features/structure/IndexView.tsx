@@ -1,3 +1,4 @@
+import { Square, SquareCheck, TriangleAlert } from "lucide-react";
 import { type KeyboardEvent, type MouseEvent, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { toAppError } from "../../lib/errors";
 import * as ipc from "../../lib/ipc";
@@ -20,6 +21,7 @@ import { usePendingChanges, useTableRevision } from "../../stores/pendingChanges
 import { capabilitiesOf, useWorkspaces } from "../../stores/workspaces";
 import { ContextMenu, type MenuAnchor, keyboardMenuAnchor, restoreFocusOnClose } from "../sidebar/ContextMenu";
 import { indexDetails } from "./indexDetails";
+import { visibleText } from "../keys/keyLabel";
 import { shownMessage, shownName } from "./shownText";
 import { Empty, badge, td, th } from "./tableStyles";
 
@@ -101,45 +103,82 @@ export function formatColumnList(names: readonly string[]): string {
 // ---------------------------------------------------------------------------------------
 
 /**
- * A name as the engine compares it: exact on PostgreSQL (the generators always quote),
- * case-insensitive on MySQL and MariaDB, ASCII case-insensitive on SQLite (the backend's
- * `same_name`).
+ * Two names are the same for the engine (the backend's `same_name`, as the Structure view's
+ * `sameColumnName`): exact on PostgreSQL and ClickHouse (every name is quoted), case-insensitive
+ * on MySQL / MariaDB, ASCII case-insensitive on SQLite. Copied from the Structure view's rule
+ * (PR #557) until that one is on `main`: switch to the shared one then.
  */
-export function foldName(dialect: Dialect, name: string): string {
-  if (dialect === "postgres") return name;
-  if (dialect === "sqlite") return name.replace(/[A-Z]/g, (c) => c.toLowerCase());
-  return name.toLowerCase();
+export function sameName(dialect: Dialect, a: string, b: string): boolean {
+  if (a === b) return true;
+  switch (dialect) {
+    case "postgres":
+    case "clickHouse":
+      return false;
+    case "mySql":
+    case "sqlServer":
+      return a.toLowerCase() === b.toLowerCase();
+    case "sqlite": {
+      const fold = (x: string) => x.replace(/[A-Z]/g, (c) => c.toLowerCase());
+      return fold(a) === fold(b);
+    }
+  }
 }
 
-// Control (NUL included) and format characters, which the backend refuses in a name.
-const HIDDEN_IN_NAME = /[\p{Cc}\p{Cf}]/u;
+/** Control (NUL included), format, line and paragraph separator characters: the backend's `is_control_or_format`. */
+const HIDDEN_IN_NAME = /[\p{Cc}\p{Cf}\u2028\u2029]/u;
+const encoder = new TextEncoder();
+const charCount = (x: string) => Array.from(x).length;
+
+/** The engines' name limits (`ddl::validate`): 63 bytes on PostgreSQL, 64 characters on MySQL, 255 on SQLite. */
+function lengthProblem(dialect: Dialect, name: string): string | null {
+  if (dialect === "postgres" && encoder.encode(name).length > 63) return t.nameTooLongBytes(63);
+  if (dialect === "mySql" && charCount(name) > 64) return t.nameTooLongChars(64);
+  if (dialect === "sqlite" && charCount(name) > 255) return t.nameTooLongChars(255);
+  return null;
+}
+
+const SYSTEM_SCHEMAS: Record<Dialect, readonly string[]> = {
+  postgres: ["pg_catalog", "information_schema"],
+  mySql: ["mysql", "information_schema", "performance_schema", "sys"],
+  sqlite: [],
+  sqlServer: ["sys", "information_schema"],
+  clickHouse: ["system", "information_schema"],
+};
+
+/** A table of the engine itself (catalogs, `sqlite_…` tables), never altered from here (as the Structure view). */
+function isSystemTable(dialect: Dialect, object: ObjectRef): boolean {
+  const schema = object.schema?.toLowerCase() ?? null;
+  if (schema !== null && SYSTEM_SCHEMAS[dialect].includes(schema)) return true;
+  if (dialect === "postgres" && schema?.startsWith("pg_toast")) return true;
+  return dialect === "sqlite" && object.name.toLowerCase().startsWith("sqlite_");
+}
 
 function nameProblem(info: TableInfo, draft: StructureDraft, dialect: Dialect, added: AddedIndex): string | null {
   const name = added.index.name;
   if (name.trim() === "") return t.nameEmpty;
   if (HIDDEN_IN_NAME.test(name)) return t.nameHidden;
   if (name.trim() !== name) return t.nameEdges;
-  const same = foldName(dialect, name);
-  const existing = info.indexes.find((x) => foldName(dialect, x.name) === same);
+  const long = lengthProblem(dialect, name);
+  if (long) return long;
+  const existing = info.indexes.find((x) => sameName(dialect, x.name, name));
   if (existing) {
     // The generators run the drops first, but the backend still refuses a reused name.
     return hasKey(draft.droppedIndexes, existing.name) ? t.nameDropped(shownName(existing.name)) : t.nameTaken(shownName(name));
   }
   const at = draft.addedIndexes.findIndex((x) => x.tempId === added.tempId);
-  const earlier = draft.addedIndexes.slice(0, at).some((x) => foldName(dialect, x.index.name) === same);
+  const earlier = draft.addedIndexes.slice(0, at).some((x) => sameName(dialect, x.index.name, name));
   return earlier ? t.nameAddedTwice(shownName(name)) : null;
 }
 
 function columnProblems(info: TableInfo, draft: StructureDraft, dialect: Dialect, added: AddedIndex): string[] {
   const columns = added.index.columns;
   if (columns.length === 0) return [t.columnsEmpty];
-  const after = new Set(columnNamesAfter(info, draft).map((c) => foldName(dialect, c)));
+  const after = columnNamesAfter(info, draft);
   const out: string[] = [];
   columns.forEach((name, k) => {
-    const same = foldName(dialect, name);
-    if (columns.slice(0, k).some((c) => foldName(dialect, c) === same)) out.push(t.columnTwice(shownName(name)));
-    if (after.has(same)) return;
-    const loaded = info.columns.find((c) => foldName(dialect, c.name) === same);
+    if (columns.slice(0, k).some((c) => sameName(dialect, c, name))) out.push(t.columnTwice(shownName(name)));
+    if (after.some((c) => sameName(dialect, c, name))) return;
+    const loaded = info.columns.find((c) => sameName(dialect, c.name, name));
     if (loaded && hasKey(draft.droppedColumns, loaded.name)) out.push(t.columnDropped(shownName(name)));
     else if (loaded && hasKey(draft.columns, loaded.name) && draft.columns[loaded.name].name !== undefined)
       out.push(t.columnRenamed(shownName(name), shownName(draft.columns[loaded.name].name as string)));
@@ -170,7 +209,20 @@ const input =
   "w-full min-w-24 rounded-sm border border-border bg-bg px-1 py-0.5 outline-none focus-visible:focus-ring-inset aria-[invalid=true]:border-danger";
 const rowButton =
   "shrink-0 rounded-sm border border-border px-2 py-0.5 hover:bg-surface-2 outline-none focus-visible:focus-ring-inset aria-disabled:opacity-40 aria-disabled:hover:bg-transparent";
-const pendingBadge = "rounded-sm px-1 font-mono text-xs font-semibold";
+const pendingBadge = "rounded-sm border border-border px-1 font-mono text-xs font-semibold";
+// The grid's change fills: only --text (or a dropped line's --deleted-text) is drawn on them
+// (the pairs tokens.test.ts checks); a problem is told with an icon and words, never a text colour.
+const pendingInsert = "bg-pending-insert text-fg";
+const pendingDelete = "bg-pending-delete text-deleted-text";
+
+function Problem({ id, message }: { id?: string; message: string }) {
+  return (
+    <p id={id} className="mt-0.5 flex items-start gap-1">
+      <TriangleAlert aria-hidden size={12} className="mt-0.5 shrink-0" />
+      <span className="break-words">{message}</span>
+    </p>
+  );
+}
 
 /** The columns of an index as a list of names, cut after `MAX_LISTED`. */
 function columnsText(columns: readonly string[]): string {
@@ -254,7 +306,8 @@ export function IndexView({
   );
   const rowChanges = usePendingChanges((st) => (tabId ? st.rowCount(tabId) > 0 : false));
   const info = state.info;
-  const editable = !!tabId && structureEditing && hasDialect && info?.kind === "table";
+  const editable =
+    !!tabId && structureEditing && hasDialect && info?.kind === "table" && !isSystemTable(dialect, info.object);
   /** Why every control is off right now, else null. */
   const offReason = pending ? t.loading : busy ? t.locked : rowChanges ? strings.structureEdit.store.rowChangesFirst : null;
 
@@ -265,6 +318,8 @@ export function IndexView({
   const [typed, setTyped] = useState<Record<string, string>>({});
   const [menu, setMenu] = useState<{ anchor: MenuAnchor; row: string } | null>(null);
   const root = useRef<HTMLDivElement>(null);
+  /** The focus is in this view (it stays mounted, hidden, under the other views). */
+  const [focusInside, setFocusInside] = useState(false);
 
   type Row = { id: string; existing: TableInfo["indexes"][number] } | { id: string; added: AddedIndex; position: number };
   const rows = useMemo<Row[]>(() => {
@@ -306,7 +361,7 @@ export function IndexView({
       const row = rows.find((r) => r.id === id);
       if (row) toggleRow(row);
     },
-    { enabled: editable, skipInEditable: true },
+    { enabled: editable && focusInside, skipInEditable: true },
   );
 
   const openMenu = (row: Row, anchor: MenuAnchor | null) => {
@@ -314,7 +369,38 @@ export function IndexView({
     if ("existing" in row && undroppable(dialect, row.existing)) return;
     setMenu({ anchor, row: row.id });
   };
-  const onRowKeyDown = (row: Row) => (e: KeyboardEvent<HTMLElement>) => openMenu(row, keyboardMenuAnchor(e));
+  const onRowKeyDown = (row: Row) => (e: KeyboardEvent<HTMLElement>) => {
+    const target = e.target as HTMLElement;
+    const plain = !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey;
+    if (plain && e.key === "Delete" && target.tagName !== "INPUT") {
+      // Delete is a fixed key here as in the data grid (grid.deleteRows keeps its own shortcut).
+      e.preventDefault();
+      toggleRow(row);
+      return;
+    }
+    // Escape leaves a field, so the view keys (Alt+1…) work again.
+    if (plain && e.key === "Escape" && target.tagName === "INPUT") {
+      e.preventDefault();
+      root.current?.focus();
+      return;
+    }
+    openMenu(row, keyboardMenuAnchor(e));
+  };
+
+  // A row added with `+ Index` takes the focus in its name field (not one restored with the draft).
+  const seenAdded = useRef<Set<string> | null>(null);
+  useEffect(() => {
+    if (!editable || !info) {
+      seenAdded.current = null;
+      return;
+    }
+    const ids = new Set(draft.addedIndexes.map((a) => a.tempId));
+    const before = seenAdded.current;
+    seenAdded.current = ids;
+    if (!before || root.current?.closest("[hidden]")) return;
+    const fresh = draft.addedIndexes.find((a) => !before.has(a.tempId));
+    if (fresh) root.current?.querySelector<HTMLElement>(`tr[data-index-row="a:${fresh.tempId}"] [data-name-field]`)?.focus();
+  }, [editable, info, draft.addedIndexes]);
   const onRowContextMenu = (row: Row) => (e: MouseEvent<HTMLElement>) => {
     if (!editable) return;
     e.preventDefault();
@@ -330,7 +416,7 @@ export function IndexView({
     if (rows.length === 0) return <Empty text={s.noIndexes} />;
     return (
       <>
-        <table aria-label={s.indexView.label} aria-busy={pending} className="w-full border-collapse">
+        <table aria-label={s.indexView.label} aria-busy={editable ? pending : undefined} className="w-full border-collapse">
           <thead>
             <tr>
               {HEADERS.map((k) => (
@@ -402,7 +488,13 @@ export function IndexView({
 
   const menuRow = menu ? rows.find((r) => r.id === menu.row) : undefined;
   return (
-    <div ref={root} tabIndex={-1} className="flex h-full flex-col bg-bg text-fg outline-none">
+    <div
+      ref={root}
+      tabIndex={editable ? -1 : undefined}
+      onFocus={editable ? () => setFocusInside(true) : undefined}
+      onBlur={editable ? (e) => setFocusInside(e.currentTarget.contains(e.relatedTarget as Node | null)) : undefined}
+      className={editable ? "flex h-full flex-col bg-bg text-fg outline-none focus-visible:focus-ring-inset" : "flex h-full flex-col bg-bg text-fg"}
+    >
       <div className="flex items-center justify-end border-b border-border px-2 py-1">
         <button
           type="button"
@@ -463,16 +555,35 @@ function ExistingRow({
 }) {
   const i = row.existing;
   const d = indexDetails(i.definition);
+  const refusedId = `${useId()}-refused`;
+  if (!editable) {
+    // Read-only: the markup of the view before structure editing existed, text as the server sent it.
+    return (
+      <tr>
+        <td className={td}>
+          <span className="flex items-center gap-1">
+            {i.name}
+            {i.primary && <span className={badge}>{s.primary}</span>}
+          </span>
+        </td>
+        <td className={td}>{i.columns.join(", ")}</td>
+        <td className={td}>{i.unique ? s.yes : s.no}</td>
+        <td className={`${td} font-mono`}>{d.type}</td>
+        <td className={`${td} font-mono`}>{d.condition}</td>
+      </tr>
+    );
+  }
   const name = shownName(i.name);
-  const type = shownName(d.type);
-  const condition = shownName(d.condition);
+  // Type and condition are SQL text: hidden characters written out, backslashes as they are.
+  const type = visibleText(d.type);
+  const condition = visibleText(d.condition);
   return (
     <tr
       data-index-row={row.id}
       data-dropped={dropped || undefined}
-      onKeyDown={editable ? onKeyDown : undefined}
-      onContextMenu={editable ? onContextMenu : undefined}
-      className={dropped ? "bg-pending-delete text-deleted-text" : undefined}
+      onKeyDown={onKeyDown}
+      onContextMenu={onContextMenu}
+      className={dropped ? pendingDelete : undefined}
     >
       <td className={`${td} max-w-[24rem]`}>
         <span className="flex items-center gap-1">
@@ -480,9 +591,9 @@ function ExistingRow({
             {name}
           </span>
           {i.primary && <span className={badge}>{s.primary}</span>}
-          {dropped && <span className={`${pendingBadge} bg-pending-delete`}>{t.badgeDropped}</span>}
+          {dropped && <span className={pendingBadge}>{t.badgeDropped}</span>}
         </span>
-        {refused && <p className="text-danger-text">{t.refused(shownMessage(refused))}</p>}
+        {refused && <Problem id={refusedId} message={t.refused(shownMessage(refused))} />}
       </td>
       <td className={`${td} max-w-[24rem]`}>
         <span className={`block min-w-0 truncate ${dropped ? "line-through" : ""}`} {...tipIfCut(columnsText(i.columns))}>
@@ -500,20 +611,19 @@ function ExistingRow({
           {condition}
         </span>
       </td>
-      {editable && (
-        <td className={td}>
-          <button
-            type="button"
-            data-row-focus=""
-            aria-label={dropped ? t.restoreLabel(name) : t.dropLabel(name)}
-            className={rowButton}
-            {...tip(reason)}
-            {...softDisabled(reason !== null, onToggle)}
-          >
-            {dropped ? t.restore : t.drop}
-          </button>
-        </td>
-      )}
+      <td className={td}>
+        <button
+          type="button"
+          data-row-focus=""
+          aria-label={dropped ? t.restoreLabel(name) : t.dropLabel(name)}
+          aria-describedby={refused ? refusedId : undefined}
+          className={rowButton}
+          {...tip(reason)}
+          {...softDisabled(reason !== null, onToggle)}
+        >
+          {dropped ? t.restore : t.drop}
+        </button>
+      </td>
     </tr>
   );
 }
@@ -552,6 +662,7 @@ function AddedRow({
   const base = useId();
   const nameErr = `${base}-name-err`;
   const colsErr = `${base}-cols-err`;
+  const refusedId = `${base}-refused`;
   // The typed text counts only while it still reads as the draft's columns (else: the draft's).
   const parsed = typed === undefined ? null : parseColumnList(typed);
   const consistent =
@@ -564,23 +675,19 @@ function AddedRow({
   const problems = syntax ? [syntax] : columnErrors;
   const shownProblems = problems.slice(0, MAX_LISTED);
   const readOnly = off !== null;
+  const unique = added.index.unique;
   return (
-    <tr
-      data-index-row={row.id}
-      onKeyDown={onKeyDown}
-      onContextMenu={onContextMenu}
-      className="bg-pending-insert"
-    >
+    <tr data-index-row={row.id} onKeyDown={onKeyDown} onContextMenu={onContextMenu} className={pendingInsert}>
       <td className={td}>
         <span className="flex items-center gap-1">
-          <span className={`${pendingBadge} shrink-0 bg-pending-insert`}>{t.badgeNew}</span>
+          <span className={`${pendingBadge} shrink-0`}>{t.badgeNew}</span>
           <input
             type="text"
             data-name-field=""
             data-row-focus=""
             aria-label={t.nameField(position)}
             aria-invalid={nameError !== null}
-            aria-describedby={nameError ? nameErr : undefined}
+            aria-describedby={[nameError ? nameErr : null, refused ? refusedId : null].filter(Boolean).join(" ") || undefined}
             placeholder={t.namePlaceholder}
             value={added.index.name}
             readOnly={readOnly}
@@ -589,12 +696,8 @@ function AddedRow({
             {...tip(off)}
           />
         </span>
-        {nameError && (
-          <p id={nameErr} className="text-danger-text">
-            {nameError}
-          </p>
-        )}
-        {refused && <p className="text-danger-text">{t.refused(shownMessage(refused))}</p>}
+        {nameError && <Problem id={nameErr} message={nameError} />}
+        {refused && <Problem id={refusedId} message={t.refused(shownMessage(refused))} />}
       </td>
       <td className={td}>
         <input
@@ -610,30 +713,39 @@ function AddedRow({
           {...tip(off)}
         />
         {problems.length > 0 && (
-          <ul id={colsErr} className="text-danger-text">
+          <div id={colsErr}>
             {shownProblems.map((p) => (
-              <li key={p}>{p}</li>
+              <Problem key={p} message={p} />
             ))}
             {problems.length > shownProblems.length && (
-              <li>{strings.structureEdit.changes.moreColumns(problems.length - shownProblems.length)}</li>
+              <Problem message={strings.structureEdit.changes.moreColumns(problems.length - shownProblems.length)} />
             )}
-          </ul>
+          </div>
         )}
       </td>
       <td className={td}>
-        <input
-          type="checkbox"
+        <span
+          role="checkbox"
+          tabIndex={0}
+          aria-checked={unique}
           aria-label={t.uniqueField(position)}
-          checked={added.index.unique}
-          // Off, but not gone from the tab order (a native `disabled` would drop its tooltip).
-          onChange={(e) => !readOnly && onUnique(e.target.checked)}
           aria-disabled={readOnly || undefined}
-          className="accent-accent-control outline-none focus-visible:focus-ring"
           {...tip(off)}
-        />
+          onClick={() => !readOnly && onUnique(!unique)}
+          onKeyDown={(e) => {
+            if (e.key === " " && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey) {
+              e.preventDefault();
+              e.stopPropagation();
+              if (!readOnly) onUnique(!unique);
+            }
+          }}
+          className="inline-flex items-center rounded-sm outline-none focus-visible:focus-ring-inset aria-disabled:opacity-40"
+        >
+          {unique ? <SquareCheck aria-hidden size={14} /> : <Square aria-hidden size={14} />}
+        </span>
       </td>
-      <td className={`${td} text-muted`}>—</td>
-      <td className={`${td} text-muted`}>—</td>
+      <td className={td}>—</td>
+      <td className={td}>—</td>
       <td className={td}>
         <button
           type="button"
