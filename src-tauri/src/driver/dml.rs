@@ -21,7 +21,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde::{Deserialize, Serialize};
 
 use super::meta::{ColumnInfo, TableInfo};
-use super::query::{Builder, SqlParam, Statement, clickhouse_display_typed};
+use super::query::{
+    Builder, SqlParam, Statement, clickhouse_display_typed, mysql_single_float, rowid_fallback,
+    rowid_name, sqlite_without_affinity,
+};
 use super::sql::{qualified, quote_ident, quote_literal, reserve_value};
 use super::{Dialect, ObjectKind};
 use crate::error::{AppError, AppResult, ErrorKind};
@@ -29,6 +32,12 @@ use crate::value::{BYTES_PREVIEW, CellValue, decode_hex};
 
 /// `ApplyOutcome.error` message when an UPDATE / DELETE did not touch exactly one row.
 pub const STALE_ROW: &str = "the row was deleted or its key changed since it was loaded";
+
+/// `ApplyOutcome.error` message when an UPDATE / DELETE touched no row although its row is
+/// still there: the database skipped it (a BEFORE trigger returning NULL, a rule, SQLite's
+/// `RAISE(IGNORE)`).
+pub const SKIPPED_ROW: &str =
+    "the database skipped the change (a trigger or a rule left the row as it was)";
 
 /// How long `Session::apply` lets a change wait for a row lock held by another session
 /// (PostgreSQL `lock_timeout`, MySQL/MariaDB `innodb_lock_wait_timeout`, spec §4): past
@@ -565,11 +574,22 @@ fn push_numbered(
     }
 }
 
+/// SQLSTATEs of a column, table, schema, type, function or operator that does not exist:
+/// PostgreSQL (42703, 42P01, 3F000, 42704, 42883) and MySQL / MariaDB (42S22, 42S02).
+const SCHEMA_CHANGE_STATES: [&str; 7] = [
+    "42703", "42P01", "3F000", "42704", "42883", "42S22", "42S02",
+];
+
 /// A failed change whose error hints that the table's metadata is stale (a column or
-/// table that no longer exists): the cached `TableInfo` should be re-read.
+/// table that no longer exists): the cached `TableInfo` should be re-read. Read from the
+/// server's SQLSTATE when it gave one (`AppError::sqlstate`: its message may be in another
+/// language), else from the message (SQLite and SQL Server answer in English).
 pub fn suggests_schema_change(e: &AppError) -> bool {
     if e.kind != ErrorKind::Query {
         return false;
+    }
+    if let Some(state) = &e.sqlstate {
+        return SCHEMA_CHANGE_STATES.contains(&state.as_str());
     }
     let m = e.message.to_ascii_lowercase();
     [
@@ -637,7 +657,7 @@ fn once_each(pairs: &[(String, EditValue)]) -> AppResult<&[(String, EditValue)]>
     Ok(pairs)
 }
 
-/// ` WHERE k1 = … AND k2 = …` over the row key columns, in row key order.
+/// ` WHERE ` and the row key condition ([`key_condition`]).
 fn push_key_where(b: &mut Builder, info: &TableInfo, key: &RowKey) -> AppResult<()> {
     let condition = key_condition(b, info, key)?;
     b.sql.push_str(" WHERE ");
@@ -649,13 +669,28 @@ fn push_key_where(b: &mut Builder, info: &TableInfo, key: &RowKey) -> AppResult<
 /// ([`key_value`]): the condition that finds one row by its key (row changes, and the
 /// file export of selected rows, `query::build_rows_by_keys`). `Invalid` when the key
 /// misses a column, names another one or one twice, or holds a value that cannot find the
-/// row again (NULL, cut).
+/// row again (NULL, cut). A SQLite key holding NULL needs the row's rowid
+/// ([`rowid_fallback`]): `k IS NULL AND rowid = …`.
 pub(super) fn key_condition(b: &mut Builder, info: &TableInfo, key: &RowKey) -> AppResult<String> {
     let cols: &[String] = info.row_key.as_deref().unwrap_or_default();
-    if let Some((extra, _)) = key.0.iter().find(|(n, _)| !cols.contains(n)) {
-        return Err(invalid(format!("{extra} is not part of the row key")));
+    let rowid = rowid_fallback(b.d, info);
+    let mut row_id = None;
+    for (name, v) in key.0.iter().filter(|(n, _)| !cols.contains(n)) {
+        match rowid {
+            Some(r) if name == r => {
+                if row_id.replace(v).is_some() {
+                    return Err(invalid(format!("row key column {name} is given twice")));
+                }
+            }
+            None if b.d == Dialect::Sqlite && !info.has_rowid && is_rowid_name(name) => {
+                return Err(invalid(
+                    "the table has no rowid (WITHOUT ROWID): its rows are found by their key only",
+                ));
+            }
+            _ => return Err(invalid(format!("{name} is not part of the row key"))),
+        }
     }
-    let mut conds = Vec::with_capacity(cols.len());
+    let mut conds = Vec::with_capacity(cols.len() + 1);
     for col in cols {
         let mut found = key.0.iter().filter(|(n, _)| n == col);
         let value = match (found.next(), found.next()) {
@@ -667,15 +702,35 @@ pub(super) fn key_condition(b: &mut Builder, info: &TableInfo, key: &RowKey) -> 
                 return Err(invalid(format!("row key column {col} is given twice")));
             }
         };
+        if row_id.is_some() && *value == CellValue::Null {
+            conds.push(format!("{} IS NULL", quote_ident(b.d, col)));
+            continue;
+        }
         let rhs = key_value(b, info, col, value)?;
         conds.push(format!("{} = {rhs}", quote_ident(b.d, col)));
+    }
+    if let (Some(name), Some(id)) = (rowid, row_id) {
+        let id = match id {
+            CellValue::Int(n) => n.to_string(),
+            CellValue::BigInt(s) if s.parse::<i64>().is_ok() => s.clone(),
+            _ => return Err(invalid("the rowid of the row is not an integer")),
+        };
+        conds.push(format!("{name} = {}", b.stored_as(&id, "INTEGER")));
     }
     Ok(conds.join(" AND "))
 }
 
-/// The bound value row key column `col` is compared with: complete bytes natively,
+/// The bound value row key column `col` is compared with, so that it matches only what
+/// the row stores (the key is unique, so one row at most): complete bytes natively,
 /// anything else as text cast to the column's type like a filter value
-/// (`Builder::typed`).
+/// (`Builder::typed`), except a SQLite column without type affinity, or declared `ANY`,
+/// compared by the storage class the value was loaded with (`CAST(? AS INTEGER) + 0`: no
+/// affinity either, so the integer 42 never matches the text '42'), and a PostgreSQL array,
+/// cast to the column's own type (`type_name`: no `=` compares an array of a domain with
+/// its base type's array, and the bare column keeps its index; the loaded value already
+/// fits the modifier). A MySQL FLOAT key is refused: the server shows it rounded, so the
+/// loaded value finds no row or another one. So is a NULL value (a SQLite one needs the
+/// row's rowid: [`key_condition`]).
 pub(super) fn key_value(
     b: &mut Builder,
     info: &TableInfo,
@@ -683,10 +738,56 @@ pub(super) fn key_value(
     value: &CellValue,
 ) -> AppResult<String> {
     let column = known(info, col)?;
+    if b.d == Dialect::MySql && mysql_single_float(&column.base_type) {
+        return Err(invalid(format!(
+            "row key column {col} is FLOAT: its values are shown rounded, so its row \
+             cannot be found exactly"
+        )));
+    }
+    if *value == CellValue::Null
+        && b.d == Dialect::Sqlite
+        && info.has_rowid
+        && rowid_name(info).is_none()
+    {
+        return Err(invalid(
+            "row has a NULL key, and columns named rowid, _rowid_ and oid hide its rowid: \
+             it cannot be edited",
+        ));
+    }
     Ok(match key_param(b.d, col, value)? {
-        SqlParam::Text(t) => b.typed(&t, &column.base_type),
+        SqlParam::Text(t) => match sqlite_storage_class(b.d, column, value) {
+            Some(class) => b.stored_as(&t, class),
+            None if b.d == Dialect::Postgres && column.base_type.ends_with("[]") => {
+                b.typed(&t, &column.type_name)
+            }
+            None => b.typed(&t, &column.base_type),
+        },
         SqlParam::Bytes(v) => b.bytes(v),
     })
+}
+
+/// Whether `name` is one of the names SQLite reads as a table's rowid.
+fn is_rowid_name(name: &str) -> bool {
+    ["rowid", "_rowid_", "oid"]
+        .iter()
+        .any(|r| name.eq_ignore_ascii_case(r))
+}
+
+/// SQLite: the storage class a key value of a column without type affinity, or declared
+/// `ANY` (a STRICT table keeps each value's storage class there; elsewhere `ANY` gives
+/// NUMERIC affinity, which an integer or a real compares exactly with too), is compared
+/// with, from how it was loaded (an integer or a real; text and bytes are bound as they
+/// are). None elsewhere.
+fn sqlite_storage_class(d: Dialect, column: &ColumnInfo, v: &CellValue) -> Option<&'static str> {
+    let any = column.type_name.trim().eq_ignore_ascii_case("ANY");
+    if d != Dialect::Sqlite || !(any || sqlite_without_affinity(&column.type_name)) {
+        return None;
+    }
+    match v {
+        CellValue::Int(_) | CellValue::BigInt(_) => Some("INTEGER"),
+        CellValue::Float(_) => Some("REAL"),
+        _ => None,
+    }
 }
 
 /// A loaded key value as a parameter: complete bytes natively, everything else as text
@@ -809,6 +910,79 @@ pub(crate) fn applied(affected: Vec<u64>) -> ApplyOutcome {
         failed_index: None,
         error: None,
     }
+}
+
+/// `SELECT 1 FROM t WHERE <row key>` for an UPDATE / DELETE (None for an INSERT): run in
+/// the transaction of `Session::apply_probed` when the change touched no row, it tells a
+/// row the database skipped ([`SKIPPED_ROW`]) from one that is gone ([`STALE_ROW`]).
+pub fn build_probe(d: Dialect, info: &TableInfo, c: &RowChange) -> AppResult<Option<Statement>> {
+    edits_rows(d)?;
+    match c {
+        RowChange::Update { key, .. } | RowChange::Delete { key } => {
+            cell_select(d, info, key, "1").map(Some)
+        }
+        RowChange::Insert { .. } => Ok(None),
+    }
+}
+
+/// Whether statement `index` of `apply_probed` calls for its probe: an UPDATE / DELETE
+/// that touched no row.
+pub(crate) fn untouched(expect_one: bool, result: &AppResult<u64>) -> bool {
+    expect_one && matches!(result, Ok(0))
+}
+
+/// [`record`] for a statement that touched no row, with what its probe found: the row
+/// still there was skipped by the database ([`SKIPPED_ROW`]); a probe that fails on a lost
+/// connection or a cancel aborts; anything else is the stale row `record` reports.
+pub(crate) fn record_probed(
+    index: usize,
+    expect_one: bool,
+    result: AppResult<u64>,
+    found: AppResult<bool>,
+    affected: &mut Vec<u64>,
+) -> Result<(), Halt> {
+    match found {
+        Ok(true) => {
+            affected.push(0);
+            Err(Halt::Failed(Box::new(failed(
+                Some(index),
+                std::mem::take(affected),
+                AppError::new(ErrorKind::Query, SKIPPED_ROW),
+            ))))
+        }
+        Err(e) if aborts(&e) => Err(Halt::Abort(e)),
+        _ => record(index, expect_one, result, affected),
+    }
+}
+
+/// Message of a commit that found its connection lost before it sent any change.
+pub const NOTHING_SENT: &str =
+    "the connection was lost before the changes were sent: nothing was written";
+
+/// `Session::apply` failed with `e` before sending any change (its setup: transaction
+/// start, lock wait bound): a lost connection there is no unknown outcome but a failed one
+/// ([`NOTHING_SENT`], kind `ConnectionLost`), which the caller may send again on a fresh
+/// connection ([`nothing_sent`]). Any other error is returned as is.
+pub(crate) fn lost_before_sending(e: AppError) -> AppResult<ApplyOutcome> {
+    if e.kind != ErrorKind::ConnectionLost {
+        return Err(e);
+    }
+    Ok(failed(
+        None,
+        vec![],
+        AppError::new(ErrorKind::ConnectionLost, NOTHING_SENT),
+    ))
+}
+
+/// The outcome of a commit whose connection was lost before it sent any change
+/// ([`lost_before_sending`]).
+pub fn nothing_sent(o: &ApplyOutcome) -> bool {
+    !o.applied
+        && o.failed_index.is_none()
+        && o.affected.is_empty()
+        && o.error
+            .as_ref()
+            .is_some_and(|e| e.kind == ErrorKind::ConnectionLost)
 }
 
 /// Message of an interrupted COMMIT (`Connection`: outcome unknown).
@@ -1725,10 +1899,458 @@ mod tests {
         for m in [STALE_ROW, "duplicate key value violates unique constraint"] {
             assert!(!suggests_schema_change(&q(m)), "{m}");
         }
+        // A server's SQLSTATE decides, whatever the language of its message.
+        for (code, m) in [
+            ("42703", "la colonne « v » n'existe pas"),
+            ("42P01", "la relation « s.t » n'existe pas"),
+            ("42S22", "Champ 'v' inconnu dans field list"),
+            ("42S02", "La table 'db.t' n'existe pas"),
+            ("3F000", "le schéma « s » n'existe pas"),
+        ] {
+            assert!(suggests_schema_change(&q(m).with_sqlstate(code)), "{code}");
+        }
+        for (code, m) in [("23505", "relation does not exist"), ("22001", "x")] {
+            assert!(!suggests_schema_change(&q(m).with_sqlstate(code)), "{code}");
+        }
         assert!(!suggests_schema_change(&AppError::new(
             ErrorKind::ConnectionLost,
             "no such table"
         )));
+    }
+
+    /// `<schema>.t (k <ty>, code text, v text)` keyed by (k, code) or by `key`.
+    fn keyed(d: Dialect, k_type: &str, key: &[&str]) -> TableInfo {
+        let mut t = info(match d {
+            Dialect::Postgres => "public",
+            Dialect::MySql => "shop",
+            _ => "main",
+        });
+        t.columns = vec![
+            column("k", k_type, k_type.split('(').next().unwrap()),
+            column("code", "text", "text"),
+            column("v", "text", "text"),
+        ];
+        t.row_key = Some(key.iter().map(|c| c.to_string()).collect());
+        t
+    }
+
+    fn where_of(s: &Statement) -> &str {
+        s.sql.split(" WHERE ").nth(1).unwrap()
+    }
+
+    #[test]
+    fn sqlite_untyped_keys_compare_by_storage_class() {
+        for ty in ["", "BLOB", "blob(10)"] {
+            let t = keyed(Dialect::Sqlite, ty, &["k"]);
+            let del = |v: CellValue| RowChange::Delete {
+                key: key(&[("k", v)]),
+            };
+            let s = build_change(Dialect::Sqlite, &t, &del(CellValue::Int(42))).unwrap();
+            assert_eq!(where_of(&s), r#""k" = CAST(? AS INTEGER) + 0"#, "{ty}");
+            assert_eq!(s.params, texts(&["42"]));
+            let big = CellValue::BigInt("9007199254740993".into());
+            let s = build_change(Dialect::Sqlite, &t, &del(big)).unwrap();
+            assert_eq!(where_of(&s), r#""k" = CAST(? AS INTEGER) + 0"#, "{ty}");
+            let s = build_change(Dialect::Sqlite, &t, &del(CellValue::Float(1.5))).unwrap();
+            assert_eq!(where_of(&s), r#""k" = CAST(? AS REAL) + 0"#, "{ty}");
+            // Text and bytes are bound as they are.
+            let s = build_change(Dialect::Sqlite, &t, &del(CellValue::Text("42".into()))).unwrap();
+            assert_eq!(where_of(&s), r#""k" = ?"#, "{ty}");
+            assert_eq!(
+                render_preview(
+                    Dialect::Sqlite,
+                    &build_change(Dialect::Sqlite, &t, &del(CellValue::Int(42))).unwrap(),
+                    true
+                ),
+                r#"DELETE FROM "main"."order" WHERE "k" = CAST('42' AS INTEGER) + 0"#
+            );
+        }
+        // A column with an affinity converts the bound text itself.
+        let t = keyed(Dialect::Sqlite, "INTEGER", &["k"]);
+        let s = build_change(
+            Dialect::Sqlite,
+            &t,
+            &RowChange::Delete {
+                key: key(&[("k", CellValue::Int(42))]),
+            },
+        )
+        .unwrap();
+        assert_eq!(where_of(&s), r#""k" = ?"#);
+        // Elsewhere nothing changes.
+        let t = keyed(Dialect::MySql, "blob", &["k"]);
+        let s = build_change(
+            Dialect::MySql,
+            &t,
+            &RowChange::Delete {
+                key: key(&[("k", CellValue::Int(42))]),
+            },
+        )
+        .unwrap();
+        assert_eq!(where_of(&s), "`k` = ?");
+    }
+
+    #[test]
+    fn mysql_float_keys_are_refused() {
+        for ty in ["float", "float unsigned", "FLOAT(10,2)", "float(12)"] {
+            let t = keyed(Dialect::MySql, ty, &["k", "code"]);
+            let k = key(&[
+                ("k", CellValue::Float(123457.0)),
+                ("code", CellValue::Text("a".into())),
+            ]);
+            let msg = "row key column k is FLOAT: its values are shown rounded, so its row \
+                       cannot be found exactly";
+            assert_eq!(
+                err(Dialect::MySql, &t, &RowChange::Delete { key: k.clone() }),
+                msg
+            );
+            let e = build_cell_value(Dialect::MySql, &t, &k, "v").unwrap_err();
+            assert_eq!(e.message, msg, "{ty}");
+        }
+        // DOUBLE is shown whole; so is FLOAT on the other engines.
+        for (d, ty) in [
+            (Dialect::MySql, "double"),
+            (Dialect::MySql, "float(53)"),
+            (Dialect::Sqlite, "FLOAT"),
+            (Dialect::Postgres, "real"),
+        ] {
+            let mut t = keyed(d, ty, &["k"]);
+            if ty == "float(53)" {
+                // MySQL shows FLOAT(p) above 24 as a DOUBLE.
+                t.columns[0].base_type = "double".into();
+            }
+            let c = RowChange::Delete {
+                key: key(&[("k", CellValue::Float(0.1))]),
+            };
+            assert!(build_change(d, &t, &c).is_ok(), "{d:?} {ty}");
+        }
+    }
+
+    #[test]
+    fn pg_array_keys_compare_with_the_value_cast_to_the_column_type() {
+        // An array of a domain: written as its element's base type, compared as itself.
+        let mut t = keyed(Dialect::Postgres, "character varying[]", &["k"]);
+        t.columns[0].type_name = r#"s."d 5"[]"#.into();
+        let k = key(&[("k", CellValue::Text("{ab}".into()))]);
+        let s = build_change(
+            Dialect::Postgres,
+            &t,
+            &RowChange::Update {
+                key: k.clone(),
+                set: set(&[("k", text("{xy}"))]),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            s.sql,
+            r#"UPDATE "public"."order" SET "k" = CAST($1::text AS character varying[]) WHERE "k" = CAST($2::text AS s."d 5"[])"#
+        );
+        let s = build_probe(Dialect::Postgres, &t, &RowChange::Delete { key: k.clone() })
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            s.sql,
+            r#"SELECT 1 FROM "public"."order" WHERE "k" = CAST($1::text AS s."d 5"[])"#
+        );
+        // A plain array with a modifier: its own type too (the loaded value fits it).
+        t.columns[0].type_name = "character varying(5)[]".into();
+        let s = build_cell_value(Dialect::Postgres, &t, &k, "v").unwrap();
+        assert!(
+            s.sql
+                .ends_with(r#"WHERE "k" = CAST($1::text AS character varying(5)[])"#),
+            "{}",
+            s.sql
+        );
+        // Scalars keep the base type.
+        let t = keyed(Dialect::Postgres, "varchar(5)", &["k"]);
+        let s = build_cell_value(Dialect::Postgres, &t, &k, "v").unwrap();
+        assert!(
+            s.sql.ends_with(r#"WHERE "k" = CAST($1::text AS varchar)"#),
+            "{}",
+            s.sql
+        );
+    }
+
+    #[test]
+    fn sqlite_any_keys_compare_by_storage_class() {
+        for ty in ["ANY", "any", " Any "] {
+            let t = keyed(Dialect::Sqlite, ty, &["k"]);
+            let del = |v: CellValue| RowChange::Delete {
+                key: key(&[("k", v)]),
+            };
+            let s = build_change(Dialect::Sqlite, &t, &del(CellValue::Int(42))).unwrap();
+            assert_eq!(where_of(&s), r#""k" = CAST(? AS INTEGER) + 0"#, "{ty}");
+            let s = build_change(Dialect::Sqlite, &t, &del(CellValue::Float(1.5))).unwrap();
+            assert_eq!(where_of(&s), r#""k" = CAST(? AS REAL) + 0"#, "{ty}");
+            let s = build_change(Dialect::Sqlite, &t, &del(CellValue::Text("42".into()))).unwrap();
+            assert_eq!(where_of(&s), r#""k" = ?"#, "{ty}");
+        }
+        // A name merely containing ANY is not `ANY`.
+        let t = keyed(Dialect::Sqlite, "COMPANY", &["k"]);
+        let c = RowChange::Delete {
+            key: key(&[("k", CellValue::Int(42))]),
+        };
+        assert_eq!(
+            where_of(&build_change(Dialect::Sqlite, &t, &c).unwrap()),
+            r#""k" = ?"#
+        );
+    }
+
+    #[test]
+    fn a_null_key_with_every_rowid_name_taken_is_refused() {
+        let mut t = nullable_key_table();
+        for name in ["rowid", "_rowid_", "oid"] {
+            t.columns.push(column(name, "text", "text"));
+        }
+        let c = RowChange::Delete {
+            key: key(&[
+                ("k", CellValue::Null),
+                ("code", CellValue::Text("a".into())),
+            ]),
+        };
+        assert_eq!(
+            err(Dialect::Sqlite, &t, &c),
+            "row has a NULL key, and columns named rowid, _rowid_ and oid hide its rowid: it \
+             cannot be edited"
+        );
+    }
+
+    /// `main.order (k text PRIMARY KEY, code, v)` in a rowid table: the key may hold NULL.
+    fn nullable_key_table() -> TableInfo {
+        let mut t = keyed(Dialect::Sqlite, "text", &["k", "code"]);
+        t.has_rowid = true;
+        t
+    }
+
+    #[test]
+    fn sqlite_null_keys_are_found_by_rowid() {
+        let t = nullable_key_table();
+        let k = key(&[
+            ("k", CellValue::Null),
+            ("code", CellValue::Text("a".into())),
+            ("rowid", CellValue::Int(7)),
+        ]);
+        let upd = RowChange::Update {
+            key: k.clone(),
+            set: set(&[("v", text("x"))]),
+        };
+        let s = build_change(Dialect::Sqlite, &t, &upd).unwrap();
+        assert_eq!(
+            s.sql,
+            r#"UPDATE "main"."order" SET "v" = ? WHERE "k" IS NULL AND "code" = ? AND rowid = CAST(? AS INTEGER) + 0"#
+        );
+        assert_eq!(s.params, texts(&["x", "a", "7"]));
+        assert_eq!(
+            render_preview(Dialect::Sqlite, &s, true),
+            r#"UPDATE "main"."order" SET "v" = 'x' WHERE "k" IS NULL AND "code" = 'a' AND rowid = CAST('7' AS INTEGER) + 0"#
+        );
+        let s = build_cell_value(Dialect::Sqlite, &t, &k, "v").unwrap();
+        assert!(
+            s.sql.ends_with("AND rowid = CAST(? AS INTEGER) + 0"),
+            "{}",
+            s.sql
+        );
+        // Big rowids come as BigInt.
+        let big = key(&[
+            ("k", CellValue::Null),
+            ("code", CellValue::Null),
+            ("rowid", CellValue::BigInt("9007199254740993".into())),
+        ]);
+        let s = build_change(Dialect::Sqlite, &t, &RowChange::Delete { key: big }).unwrap();
+        assert_eq!(
+            where_of(&s),
+            r#""k" IS NULL AND "code" IS NULL AND rowid = CAST(? AS INTEGER) + 0"#
+        );
+        // A shadowed rowid name: the next one.
+        let mut shadowed = nullable_key_table();
+        shadowed.columns.push(column("ROWID", "text", "text"));
+        let k2 = key(&[
+            ("k", CellValue::Null),
+            ("code", CellValue::Null),
+            ("_rowid_", CellValue::Int(1)),
+        ]);
+        let s = build_change(Dialect::Sqlite, &shadowed, &RowChange::Delete { key: k2 }).unwrap();
+        assert!(
+            s.sql.ends_with("_rowid_ = CAST(? AS INTEGER) + 0"),
+            "{}",
+            s.sql
+        );
+
+        let d = Dialect::Sqlite;
+        let del = |pairs: &[(&str, CellValue)]| RowChange::Delete { key: key(pairs) };
+        // No rowid: a NULL key cannot be found.
+        assert_eq!(
+            err(
+                d,
+                &t,
+                &del(&[
+                    ("k", CellValue::Null),
+                    ("code", CellValue::Text("a".into()))
+                ])
+            ),
+            "row has a NULL key: it cannot be edited"
+        );
+        assert_eq!(
+            err(
+                d,
+                &t,
+                &del(&[
+                    ("k", CellValue::Null),
+                    ("code", CellValue::Null),
+                    ("rowid", CellValue::Text("7".into()))
+                ])
+            ),
+            "the rowid of the row is not an integer"
+        );
+        assert_eq!(
+            err(
+                d,
+                &t,
+                &del(&[
+                    ("k", CellValue::Null),
+                    ("code", CellValue::Null),
+                    ("rowid", CellValue::Int(1)),
+                    ("rowid", CellValue::Int(2))
+                ])
+            ),
+            "row key column rowid is given twice"
+        );
+        // WITHOUT ROWID: refused by name.
+        let mut without = nullable_key_table();
+        without.has_rowid = false;
+        for name in ["rowid", "OID", "_rowid_"] {
+            assert_eq!(
+                err(
+                    d,
+                    &without,
+                    &del(&[
+                        ("k", CellValue::Text("a".into())),
+                        ("code", CellValue::Null),
+                        (name, CellValue::Int(1))
+                    ])
+                ),
+                "the table has no rowid (WITHOUT ROWID): its rows are found by their key only"
+            );
+        }
+        // A key without nullable columns, other engines: rowid is no key column.
+        let mut not_null = nullable_key_table();
+        for c in &mut not_null.columns {
+            c.nullable = false;
+        }
+        assert_eq!(
+            err(
+                d,
+                &not_null,
+                &del(&[
+                    ("k", CellValue::Text("a".into())),
+                    ("code", CellValue::Text("b".into())),
+                    ("rowid", CellValue::Int(1))
+                ])
+            ),
+            "rowid is not part of the row key"
+        );
+        let mut pg = nullable_key_table();
+        pg.object.schema = Some("public".into());
+        assert_eq!(
+            err(
+                Dialect::Postgres,
+                &pg,
+                &del(&[
+                    ("k", CellValue::Null),
+                    ("code", CellValue::Null),
+                    ("rowid", CellValue::Int(1))
+                ])
+            ),
+            "rowid is not part of the row key"
+        );
+    }
+
+    #[test]
+    fn probes_find_the_row_of_updates_and_deletes() {
+        let t = info("public");
+        let p = build_probe(Dialect::Postgres, &t, &update())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            p.sql,
+            r#"SELECT 1 FROM "public"."order" WHERE "id" = CAST($1::text AS integer) AND "code" = CAST($2::text AS text)"#
+        );
+        assert_eq!(p.params, texts(&["7", "a'b"]));
+        let p = build_probe(
+            Dialect::MySql,
+            &info("shop"),
+            &RowChange::Delete { key: std_key() },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            p.sql,
+            "SELECT 1 FROM `shop`.`order` WHERE `id` = ? AND `code` = ?"
+        );
+        let ins = RowChange::Insert { values: vec![] };
+        assert!(build_probe(Dialect::Postgres, &t, &ins).unwrap().is_none());
+        let bad = RowChange::Delete {
+            key: key(&[("id", CellValue::Int(1))]),
+        };
+        assert!(build_probe(Dialect::Postgres, &t, &bad).is_err());
+    }
+
+    #[test]
+    fn a_probed_row_still_there_was_skipped() {
+        assert!(untouched(true, &Ok(0)));
+        assert!(!untouched(true, &Ok(1)));
+        assert!(!untouched(false, &Ok(0)));
+        assert!(!untouched(true, &Err(AppError::new(ErrorKind::Query, "x"))));
+        let mut affected = vec![1];
+        match record_probed(1, true, Ok(0), Ok(true), &mut affected) {
+            Err(Halt::Failed(o)) => {
+                assert_eq!(o.affected, vec![1, 0]);
+                assert_eq!(o.failed_index, Some(1));
+                let e = o.error.unwrap();
+                assert_eq!(
+                    (e.kind, e.message.as_str()),
+                    (ErrorKind::Query, SKIPPED_ROW)
+                );
+            }
+            _ => panic!("a row still there was skipped"),
+        }
+        for found in [Ok(false), Err(AppError::new(ErrorKind::Query, "denied"))] {
+            match record_probed(0, true, Ok(0), found, &mut vec![]) {
+                Err(Halt::Failed(o)) => assert_eq!(o.error.unwrap().message, STALE_ROW),
+                _ => panic!("a row that is gone is stale"),
+            }
+        }
+        for kind in [ErrorKind::ConnectionLost, ErrorKind::Cancelled] {
+            match record_probed(0, true, Ok(0), Err(AppError::new(kind, "x")), &mut vec![]) {
+                Err(Halt::Abort(e)) => assert_eq!(e.kind, kind),
+                _ => panic!("{kind:?} aborts"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_connection_lost_before_sending_is_a_failed_outcome() {
+        let o = lost_before_sending(AppError::new(ErrorKind::ConnectionLost, "gone")).unwrap();
+        assert!(nothing_sent(&o));
+        assert!(!o.applied && o.affected.is_empty() && o.failed_index.is_none());
+        let e = o.error.unwrap();
+        assert_eq!(
+            (e.kind, e.message.as_str()),
+            (ErrorKind::ConnectionLost, NOTHING_SENT)
+        );
+        for kind in [
+            ErrorKind::Query,
+            ErrorKind::Connection,
+            ErrorKind::Cancelled,
+        ] {
+            let e = lost_before_sending(AppError::new(kind, "x")).unwrap_err();
+            assert_eq!(e.kind, kind);
+        }
+        // Other outcomes are not.
+        assert!(!nothing_sent(&applied(vec![])));
+        let stale = failed(Some(0), vec![0], AppError::new(ErrorKind::Query, STALE_ROW));
+        assert!(!nothing_sent(&stale));
+        let commit = failed(None, vec![1], AppError::new(ErrorKind::Query, "deferred"));
+        assert!(!nothing_sent(&commit));
     }
 
     #[test]
