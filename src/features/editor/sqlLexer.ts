@@ -184,6 +184,10 @@ export function tokenize(sql: string, dialect: Dialect): Token[] {
   const mysql = dialect === "mySql";
   const pg = dialect === "postgres";
   const sqlite = dialect === "sqlite";
+  // ClickHouse: backslash escapes in every quote, `"` quotes an identifier, and `#` / `#!`
+  // start a line comment (`# ` as well); block comments NEST and `$$…$$` / `$tag$…$tag$`
+  // heredocs are strings, like PostgreSQL (the server nests: `SELECT /* /* */ 1 */ 2` is 2).
+  const ch = dialect === "clickHouse";
   const n = sql.length;
   let i = 0;
 
@@ -216,7 +220,7 @@ export function tokenize(sql: string, dialect: Dialect): Token[] {
       while (j < n && sql[j] !== "\n") j++;
       push("lineComment", i, j);
       i = j;
-    } else if (c === "#" && mysql) {
+    } else if (c === "#" && (mysql || (ch && (next === " " || next === "!" || i + 1 >= n)))) {
       let j = i + 1;
       while (j < n && sql[j] !== "\n") j++;
       push("lineComment", i, j);
@@ -229,7 +233,7 @@ export function tokenize(sql: string, dialect: Dialect): Token[] {
         if (sql[j] === "*" && sql[j + 1] === "/") {
           depth--;
           j += 2;
-        } else if (pg && sql[j] === "/" && sql[j + 1] === "*") {
+        } else if ((pg || ch) && sql[j] === "/" && sql[j + 1] === "*") {
           depth++;
           j += 2;
         } else j++;
@@ -242,18 +246,18 @@ export function tokenize(sql: string, dialect: Dialect): Token[] {
       const prev = out[out.length - 1];
       const eString =
         pg && prev?.kind === "word" && prev.to === i && prev.to - prev.from === 1 && /[eE]/.test(sql[prev.from]);
-      const [end, closed] = quoted(i, "'", mysql || eString);
+      const [end, closed] = quoted(i, "'", mysql || ch || eString);
       if (eString) {
         out.pop();
         push("string", i - 1, end, closed);
       } else push("string", i, end, closed);
       i = end;
     } else if (c === '"') {
-      const [end, closed] = quoted(i, '"', mysql);
+      const [end, closed] = quoted(i, '"', mysql || ch);
       push(mysql ? "string" : "qident", i, end, closed);
       i = end;
     } else if (c === "`") {
-      const [end, closed] = quoted(i, "`", false);
+      const [end, closed] = quoted(i, "`", ch);
       push("qident", i, end, closed);
       i = end;
     } else if (c === "[" && sqlite) {
@@ -261,7 +265,7 @@ export function tokenize(sql: string, dialect: Dialect): Token[] {
       const end = close === -1 ? n : close + 1;
       push("qident", i, end, close !== -1);
       i = end;
-    } else if (c === "$" && pg && (i === 0 || (!isWordChar(sql[i - 1]) && sql[i - 1] !== "$"))) {
+    } else if (c === "$" && (pg || ch) && (i === 0 || (!isWordChar(sql[i - 1]) && sql[i - 1] !== "$"))) {
       let j = i + 1;
       if (j < n && isWordStart(sql[j])) {
         while (j < n && /[A-Za-z0-9_\u0080-\uffff]/.test(sql[j])) j++;

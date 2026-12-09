@@ -5,22 +5,28 @@ import type { AccountRef, AccountSummary } from "../../lib/types";
 import { isTopModal, useModalFocus } from "../../lib/useModalFocus";
 import type { Workspace } from "../../stores/workspaces";
 import {
+  DETAIL_TABS,
+  type DetailTab,
   MAX_ACCOUNTS,
   MAX_ATTRIBUTES,
-  MAX_PRIVILEGE_ROWS,
   MAX_SHOWN_ACCOUNTS,
   accountSaid,
   attributeRows,
   filterAccounts,
   kindLabel,
   limitationNote,
+  limitationsOf,
   sameAccount,
+  serverFlavor,
   shownHost,
   shownMessage,
   shownName,
   typeAheadIndex,
   typeAheadText,
+  unknownLimitations,
 } from "./accountRows";
+import { PrivilegesPanel } from "./PrivilegesPanel";
+import { RolesPanel } from "./RolesPanel";
 import { useAccounts } from "./useAccounts";
 
 const S = strings.users;
@@ -35,19 +41,32 @@ const button = `h-7 shrink-0 rounded-md border border-pill-border bg-btn px-3 te
 const smallButton = `h-6 shrink-0 rounded-md border border-pill-border bg-btn px-2 text-sm text-text hover:bg-seg-sel ${focusRing}`;
 const check = `h-3.5 w-3.5 accent-accent-control ${focusRing}`;
 const note = "text-sm text-text-2";
+/** A tab: the selected one is bold and underlined (a shape, not a colour alone); the others --text-2 on --content. */
+const tabBase = `-mb-px flex h-8 shrink-0 items-center border-b-2 px-3 ${focusRingInset}`;
+const tabSelected = "border-current font-semibold text-text";
+const tabIdle = "border-transparent text-text-2 hover:bg-row-b";
 /** A mark that is words in a box, never a colour alone; it takes the colour of its row's text. */
 const badge = "shrink-0 rounded-sm border border-current px-1 text-xs";
 
 interface Props {
-  /** The workspace (a connection, whatever its panes show) whose server is read. */
-  workspace: Pick<Workspace, "id" | "name">;
+  /**
+   * The workspace (a connection, whatever its panes show) whose server is read. Its dialect
+   * and server version say which server family it is, for what the Privileges tab says its
+   * reader leaves out.
+   */
+  workspace: Pick<Workspace, "id" | "name"> & Partial<Pick<Workspace, "dialect" | "serverVersion">>;
   onClose: () => void;
 }
 
 /**
  * Users and Privileges: the accounts and roles of the workspace's server on the left (a
- * filter, "Show system accounts", a listbox), the selected account's attributes on the right
- * (General). Read only: nothing here writes, and the only fields are the two filters.
+ * filter, "Show system accounts", a listbox), the selected account on the right: its
+ * identity, then three tabs, General (attributes), Privileges (`PrivilegesPanel`) and Roles
+ * (`RolesPanel`). The tabs are a tab list (← / → / Home / End, choosing as they go); the tab
+ * chosen and the Privileges filters stay while the dialog is open. Each tab shows the
+ * detail's pending state or error (with Retry) and the limitations that concern it; one this
+ * version does not know is said above the tabs. Read only: nothing here writes, and the only
+ * fields are the filters.
  *
  * Everything shown is the server's data, drawn as text nodes of bounded length with
  * invisible and reordering characters written out (`accountRows`). An identity is drawn
@@ -68,8 +87,18 @@ export function UsersDialog({ workspace, onClose }: Props) {
   useModalFocus(ref);
   const titleId = useId();
   const nameId = useId();
-  const generalId = useId();
+  const tabsId = useId();
+  const tabId = (t: DetailTab) => `${tabsId}-tab-${t}`;
+  const panelId = `${tabsId}-panel`;
   const listRef = useRef<HTMLDivElement>(null);
+  const filterRef = useRef<HTMLInputElement>(null);
+  const panelRef = useRef<HTMLDivElement>(null);
+  const flavor = serverFlavor(workspace.dialect, workspace.serverVersion);
+  /** The tab shown: kept while the dialog is open, whatever account is selected. */
+  const [tab, setTab] = useState<DetailTab>("general");
+  /** The Privileges tab's filters, kept the same way (one filter followed across accounts). */
+  const [privilegeScope, setPrivilegeScope] = useState<string | null>(null);
+  const [privilegeText, setPrivilegeText] = useState("");
 
   const { list, loading, error, selected, detail, detailLoading, detailError, select, reload, retryDetail } =
     useAccounts(workspace.id);
@@ -136,6 +165,62 @@ export function UsersDialog({ workspace, onClose }: Props) {
     const last = Math.max(0, matching.length - MAX_SHOWN_ACCOUNTS);
     focusNext.current = index;
     setDrawn({ start: Math.min(last, Math.max(0, index - Math.floor(MAX_SHOWN_ACCOUNTS / 2))), of: matching });
+  };
+
+  /**
+   * The account the Roles tab picked: once the filters that hid it are cleared and the list
+   * is drawn again, its row is drawn, focused and scrolled to (the button pressed goes away
+   * with the account it belonged to, so the focus goes to the row of the one picked).
+   */
+  const reveal = useRef<AccountRef | null>(null);
+  useEffect(() => {
+    const account = reveal.current;
+    if (account === null) return;
+    reveal.current = null;
+    const index = matching.findIndex((a) => sameAccount(a.account, account));
+    if (index < 0) return;
+    const option = optionAt(index);
+    if (option) {
+      option.focus();
+      option.scrollIntoView?.({ block: "nearest" });
+      return;
+    }
+    focusNext.current = index;
+    const last = Math.max(0, matching.length - MAX_SHOWN_ACCOUNTS);
+    setDrawn({ start: Math.min(last, Math.max(0, index - Math.floor(MAX_SHOWN_ACCOUNTS / 2))), of: matching });
+  });
+
+  /** Selects an account of the list from the Roles tab, showing system accounts or clearing the filter if they hid it. */
+  const pick = (account: AccountRef) => {
+    const listed = accounts?.find((a) => sameAccount(a.account, account));
+    if (!listed) return;
+    const show = showSystem || listed.system;
+    if (show !== showSystem) setShowSystem(true);
+    if (filterAccounts([listed], text, show).length === 0) setText("");
+    reveal.current = account;
+    // Selecting it redraws the dialog, and the effect above brings its row into view.
+    if (sameAccount(selected, account)) setDrawn((d) => ({ ...d }));
+    select(account);
+  };
+
+  /** ← / → (Home / End) between the tabs, choosing as they go (the app's tab lists: `ResultsPanel`). */
+  const onTabsKey = (e: KeyboardEvent<HTMLDivElement>) => {
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    const at = DETAIL_TABS.indexOf(tab);
+    const to =
+      e.key === "ArrowRight"
+        ? (at + 1) % DETAIL_TABS.length
+        : e.key === "ArrowLeft"
+          ? (at - 1 + DETAIL_TABS.length) % DETAIL_TABS.length
+          : e.key === "Home"
+            ? 0
+            : e.key === "End"
+              ? DETAIL_TABS.length - 1
+              : null;
+    if (to === null) return;
+    e.preventDefault();
+    setTab(DETAIL_TABS[to]);
+    document.getElementById(tabId(DETAIL_TABS[to]))?.focus();
   };
 
   /** The position of the row that has the focus, or -1. */
@@ -288,14 +373,67 @@ export function UsersDialog({ workspace, onClose }: Props) {
   );
 
   const attributes = detail ? attributeRows(detail.attributes) : [];
-  const detailNotes = detail
+  // Each limitation is said in the tab it empties or makes incomplete (`limitationsOf`); one
+  // this version does not know is said above the tabs, by its key, whatever the tab.
+  // `ownAccountOnly` empties the attributes (the account catalog is closed): said when it did.
+  const attributesHidden =
+    detail !== null && detail.attributes.length === 0 && limitationsOf("general", detail.limitations).length > 0;
+  const generalNotes = detail
     ? [
-        // A limitation the list already explains is not repeated under each account.
-        ...detail.limitations.filter((l) => !list?.limitations.includes(l)).map(limitationNote),
-        ...(detail.truncated ? [S.privilegesTruncated(MAX_PRIVILEGE_ROWS)] : []),
+        ...(attributesHidden ? [S.attributesHidden] : []),
         ...(detail.attributesCut ? [S.attributesCut(MAX_ATTRIBUTES)] : []),
       ]
     : [];
+  const unknownNotes = detail ? unknownLimitations(detail.limitations).map(limitationNote) : [];
+
+  /** The detail's pending state or error, in whichever tab is shown (one read feeds the three). */
+  const detailState = (
+    <>
+      {detailLoading && <p className={note}>{S.detailLoading}</p>}
+      {detailError && (
+        <div className="flex flex-col items-start gap-2">
+          <p role="alert" className="break-words text-danger-text">
+            {detailError.kind === "notFound" ? S.detailNotFound : S.detailFailed(shownMessage(detailError.message))}
+          </p>
+          <button
+            type="button"
+            className={button}
+            onClick={() => {
+              // The button goes away with the error: the focus stays in the tab, not on <body>.
+              panelRef.current?.focus();
+              retryDetail();
+            }}
+          >
+            {S.retry}
+          </button>
+        </div>
+      )}
+    </>
+  );
+
+  const general = detail && (
+    <>
+      {generalNotes.length > 0 && (
+        <ul className={`flex flex-col gap-1 ${note}`}>
+          {generalNotes.map((line, i) => (
+            <li key={i}>{line}</li>
+          ))}
+        </ul>
+      )}
+      {attributes.length === 0 ? (
+        <p className={note}>{attributesHidden || unknownNotes.length > 0 ? S.noAttributesRead : S.noAttributes}</p>
+      ) : (
+        <dl aria-labelledby={tabId("general")} className="grid grid-cols-[max-content_minmax(0,1fr)] gap-x-4 gap-y-1">
+          {attributes.map((a, i) => (
+            <div key={i} className="contents">
+              <dt className="max-w-64 break-words text-text-2">{a.label}</dt>
+              <dd className="min-w-0 break-words">{a.value}</dd>
+            </div>
+          ))}
+        </dl>
+      )}
+    </>
+  );
 
   return (
     <div className="fixed inset-0 z-30 flex items-center justify-center bg-bg/70">
@@ -323,6 +461,7 @@ export function UsersDialog({ workspace, onClose }: Props) {
           <section aria-label={S.accounts} className="flex w-80 shrink-0 flex-col border-r border-sep">
             <div className="flex shrink-0 flex-col gap-2 border-b border-sep px-3 py-2">
               <input
+                ref={filterRef}
                 type="text"
                 autoFocus
                 spellCheck={false}
@@ -349,7 +488,15 @@ export function UsersDialog({ workspace, onClose }: Props) {
                 <p role="alert" className="break-words text-danger-text">
                   {S.loadFailed(shownMessage(error.message))}
                 </p>
-                <button type="button" className={button} onClick={reload}>
+                <button
+                  type="button"
+                  className={button}
+                  onClick={() => {
+                    // The button goes away with the error: the focus goes to the filter, not to <body>.
+                    filterRef.current?.focus();
+                    reload();
+                  }}
+                >
                   {S.retry}
                 </button>
               </div>
@@ -386,50 +533,63 @@ export function UsersDialog({ workspace, onClose }: Props) {
             </div>
           </section>
 
-          <section aria-label={S.detail} className="flex min-w-0 flex-1 flex-col overflow-auto">
+          <section aria-label={S.detail} className="flex min-w-0 flex-1 flex-col overflow-hidden">
             {selected === null ? (
               <p className={`px-4 py-3 ${note}`}>{list && !loading ? S.noSelection : ""}</p>
             ) : (
               <>
                 {identity(selected)}
-                <div aria-busy={detailLoading} className="flex flex-col gap-2 px-4 py-3">
-                  <h3 id={generalId} className="font-semibold">
-                    {S.general}
-                  </h3>
-                  {detailLoading && <p className={note}>{S.detailLoading}</p>}
-                  {detailError && (
-                    <div className="flex flex-col items-start gap-2">
-                      <p role="alert" className="break-words text-danger-text">
-                        {S.detailFailed(shownMessage(detailError.message))}
-                      </p>
-                      <button type="button" className={button} onClick={retryDetail}>
-                        {S.retry}
-                      </button>
-                    </div>
-                  )}
-                  {detailNotes.length > 0 && (
-                    <ul className={`flex flex-col gap-1 ${note}`}>
-                      {detailNotes.map((line, i) => (
-                        <li key={i}>{line}</li>
-                      ))}
-                    </ul>
-                  )}
-                  {detail &&
-                    (attributes.length === 0 ? (
-                      <p className={note}>{S.noAttributes}</p>
-                    ) : (
-                      <dl
-                        aria-labelledby={generalId}
-                        className="grid grid-cols-[max-content_minmax(0,1fr)] gap-x-4 gap-y-1"
-                      >
-                        {attributes.map((a, i) => (
-                          <div key={i} className="contents">
-                            <dt className="max-w-64 break-words text-text-2">{a.label}</dt>
-                            <dd className="min-w-0 break-words">{a.value}</dd>
-                          </div>
-                        ))}
-                      </dl>
+                {unknownNotes.length > 0 && (
+                  <ul className={`flex shrink-0 flex-col gap-1 border-b border-sep px-4 py-2 ${note}`}>
+                    {unknownNotes.map((line, i) => (
+                      <li key={i}>{line}</li>
                     ))}
+                  </ul>
+                )}
+                <div
+                  role="tablist"
+                  aria-label={S.tabsLabel}
+                  onKeyDown={onTabsKey}
+                  className="flex shrink-0 items-end gap-1 border-b border-sep px-3"
+                >
+                  {DETAIL_TABS.map((t) => (
+                    <button
+                      key={t}
+                      type="button"
+                      role="tab"
+                      id={tabId(t)}
+                      aria-selected={t === tab}
+                      aria-controls={panelId}
+                      tabIndex={t === tab ? 0 : -1}
+                      onClick={() => setTab(t)}
+                      className={`${tabBase} ${t === tab ? tabSelected : tabIdle}`}
+                    >
+                      {S.tabs[t]}
+                    </button>
+                  ))}
+                </div>
+                <div
+                  ref={panelRef}
+                  role="tabpanel"
+                  id={panelId}
+                  aria-labelledby={tabId(tab)}
+                  aria-busy={detailLoading}
+                  tabIndex={0}
+                  className={`flex min-h-0 flex-1 flex-col gap-2 overflow-auto px-4 py-3 ${focusRingInset}`}
+                >
+                  {detailState}
+                  {tab === "general" && general}
+                  {tab === "privileges" && detail && (
+                    <PrivilegesPanel
+                      detail={detail}
+                      flavor={flavor}
+                      scope={privilegeScope}
+                      onScope={setPrivilegeScope}
+                      text={privilegeText}
+                      onText={setPrivilegeText}
+                    />
+                  )}
+                  {tab === "roles" && detail && <RolesPanel detail={detail} accounts={accounts ?? []} onPick={pick} />}
                 </div>
               </>
             )}

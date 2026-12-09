@@ -479,10 +479,11 @@ test("sql_server_shapes", () => {
     mariaDb: true,
     sqlite: true,
     sqlServer: true,
+    clickHouse: true,
     mongoDb: true,
     redis: true,
   };
-  const dialects: Record<Dialect, true> = { postgres: true, mySql: true, sqlite: true, sqlServer: true };
+  const dialects: Record<Dialect, true> = { postgres: true, mySql: true, sqlite: true, sqlServer: true, clickHouse: true };
   expect(Object.keys(kinds)).toContain("sqlServer");
   expect(Object.keys(dialects)).toContain("sqlServer");
   const flags: AppFlags = JSON.parse('{"mongodb":false,"sqlserver":true}');

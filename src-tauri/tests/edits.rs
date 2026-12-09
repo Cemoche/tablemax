@@ -264,6 +264,7 @@ impl Fx {
             Dialect::MySql => my,
             Dialect::Sqlite => lite,
             Dialect::SqlServer => unreachable!("no SQL Server edits fixture"),
+            Dialect::ClickHouse => unreachable!("no ClickHouse edits fixture"),
         }
     }
 
@@ -415,6 +416,7 @@ async fn edits_round_trip_types() {
             Dialect::MySql => ("e", "large"),
             Dialect::Sqlite => ("x", "plain"),
             Dialect::SqlServer => unreachable!("no SQL Server edits fixture"),
+            Dialect::ClickHouse => unreachable!("no ClickHouse edits fixture"),
         };
         let rs = fx.page("typed").await;
         fx.apply_ok(
@@ -871,6 +873,7 @@ async fn editing_long_text_keeps_full_value() {
             Dialect::Sqlite => "replace(hex(zeroblob(17 * 1024 * 1024 / 2)), '0', 'a')",
             Dialect::MySql => "REPEAT('a', 17 * 1024 * 1024)",
             Dialect::SqlServer => unreachable!("no SQL Server edits fixture"),
+            Dialect::ClickHouse => unreachable!("no ClickHouse edits fixture"),
         };
         if fx.d() == Dialect::MySql {
             // REPEAT gives NULL past max_allowed_packet: MariaDB 11.4 ships 16 MiB (MySQL
@@ -1005,6 +1008,7 @@ fn endless(fx: &Fx, table: &str) -> Statement {
             fx.q(table)
         ),
         Dialect::SqlServer => unreachable!("no SQL Server edits fixture"),
+        Dialect::ClickHouse => unreachable!("no ClickHouse edits fixture"),
     };
     Statement {
         sql,
@@ -1813,6 +1817,7 @@ async fn key_types_hit_exactly_the_intended_row() {
                 key_hits_one_row(&fx, "k_ts", "DATETIME", &ts, 1).await;
             }
             Dialect::SqlServer => unreachable!("no SQL Server edits fixture"),
+            Dialect::ClickHouse => unreachable!("no ClickHouse edits fixture"),
         }
     }
 }
@@ -1833,6 +1838,7 @@ async fn binary_columns_are_flagged_and_refuse_text() {
             Dialect::MySql => "b BIT(8), b2 varbinary(8), b3 blob, n text".to_string(),
             Dialect::Sqlite => "b BLOB, b2 blob, b3 BLOB, n TEXT".to_string(),
             Dialect::SqlServer => unreachable!("no SQL Server edits fixture"),
+            Dialect::ClickHouse => unreachable!("no ClickHouse edits fixture"),
         };
         fx.run(&format!("CREATE TABLE {t} (id int PRIMARY KEY, {cols})"))
             .await;
