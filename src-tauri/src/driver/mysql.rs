@@ -117,7 +117,7 @@ use super::{
     Canceller, ColumnMeta, ConnectParams, DbObject, Dialect, ObjectKind, ObjectRef, ResultSet,
     RowCount, Session, SessionBase, StatementOutcome,
 };
-use crate::error::{AppError, AppResult, ErrorKind};
+use crate::error::{AppError, AppResult, ErrorKind, ServerCode};
 use crate::relay::{OneShot, Route};
 use crate::value::{
     CellValue, MAX_RESULT_ROWS, bytes_value, float_value, int_value, json_cell, text_cell,
@@ -315,7 +315,7 @@ fn map_err(e: &MyError, live: bool) -> AppError {
                 2002 | 2003 | 2013 | 2006 | 1053 | 1927 | 4031 => ErrorKind::ConnectionLost,
                 _ => ErrorKind::Query,
             };
-            AppError::new(kind, se.message.clone())
+            AppError::new(kind, se.message.clone()).with_code(ServerCode::Mysql(se.code))
         }
         MyError::Io(_) | MyError::Driver(mysql_async::DriverError::ConnectionClosed) => {
             AppError::new(
@@ -4432,5 +4432,11 @@ mod tests {
             state: "HY000".into(),
         });
         assert_eq!(map_err(&e, true).kind, ErrorKind::Query);
+        // Its code is kept for the backend (a kill refused for lack of privilege).
+        assert_eq!(map_err(&e, true).code, Some(ServerCode::Mysql(1095)));
+        assert_eq!(
+            map_err(&MyError::Driver(mysql_async::DriverError::ConnectionClosed), true).code,
+            None
+        );
     }
 }

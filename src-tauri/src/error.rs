@@ -29,6 +29,20 @@ pub struct AppError {
     /// Serialized only when set, so every other error keeps the `{kind, message}` shape.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
+    /// The server's own code for a statement it refused, for decisions the backend makes
+    /// (a kill refused for lack of privilege, for instance). Never serialized: the wire
+    /// shape stays `{kind, message}`.
+    #[serde(skip)]
+    pub code: Option<ServerCode>,
+}
+
+/// The code a database server gives with an error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServerCode {
+    /// PostgreSQL SQLSTATE (five characters, `42501`).
+    Sqlstate(String),
+    /// MySQL / MariaDB error number (`1095`).
+    Mysql(u16),
 }
 
 impl AppError {
@@ -37,7 +51,13 @@ impl AppError {
             kind,
             message: message.into(),
             host: None,
+            code: None,
         }
+    }
+
+    pub fn with_code(mut self, code: ServerCode) -> Self {
+        self.code = Some(code);
+        self
     }
 
     pub fn with_host(mut self, host: impl Into<String>) -> Self {
@@ -63,6 +83,13 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&hk).unwrap(),
             r#"{"kind":"hostKeyUnknown","message":"SHA256:x","host":"db.example:2222"}"#
+        );
+        // The server's code stays in the backend.
+        let coded = AppError::new(ErrorKind::Query, "permission denied")
+            .with_code(ServerCode::Sqlstate("42501".into()));
+        assert_eq!(
+            serde_json::to_string(&coded).unwrap(),
+            r#"{"kind":"query","message":"permission denied"}"#
         );
     }
 }
