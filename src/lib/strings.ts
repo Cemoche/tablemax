@@ -1326,6 +1326,78 @@ export const strings = {
     /** The list of notes under a widget (rows cut, columns not found…). */
     notes: "Notes",
   },
+  /** The widget editor dialog (features/boards/WidgetEditor). */
+  widgetEditor: {
+    titleLabel: "Title",
+    typeLabel: "Type",
+    kind: { value: "Value", table: "Table", bar: "Bar", line: "Line" },
+    queryLabel: "Query",
+    /** Read after the Query field's name. */
+    queryHint: "One read statement (SELECT, WITH, SHOW, EXPLAIN…). The database checks it when you run or save.",
+    refreshLabel: "Refresh",
+    refreshOff: "Off",
+    /** A refresh rate: "5 s", "1 min", "30 min". */
+    refreshEvery: (secs: number) => (secs % 60 === 0 ? `${secs / 60} min` : `${secs} s`),
+    run: "Run",
+    /** The Run button's tooltip. */
+    runHint: "Run the query and preview the widget",
+    running: "Running…",
+    save: "Save",
+    saving: "Saving…",
+    cancel: "Cancel",
+    /** Save's tooltip once the widget is saved and nothing changed since. */
+    saved: "Saved",
+    previewLabel: "Preview",
+    previewEmpty: "Run the query to preview the widget.",
+    /** The preview shows the result of a text that was edited since. */
+    previewStale: "The query changed since this preview.",
+    columnsLabel: "Columns",
+    labelColumn: "Label column",
+    valueColumn: "Value column",
+    valueColumns: "Value columns",
+    automatic: "Automatic",
+    /** Under "Value columns": the limit, and what no choice means. */
+    valueColumnsHint: (max: number) => `Tick up to ${max}. With none ticked, the numeric columns are drawn.`,
+    /** A chosen column the last result does not have. */
+    notInResult: (name: string) => `${name} (not in the result)`,
+    /** No result yet: only the columns already chosen are listed. */
+    columnsHint: "Run the query to list its columns.",
+    /** What the widget does with a chosen column the query stops returning (WidgetBody does it). */
+    missingHint:
+      "If the query stops returning a chosen column, the widget names it in a note: a missing value column is left out, a missing label column falls back to the automatic one.",
+    columnsCut: (shown: number) => `Showing the first ${shown.toLocaleString("en-US")} columns.`,
+    xAxisLabel: "X axis",
+    xAxisColumn: "Column",
+    xAxisRefreshTime: "Time of refresh",
+    xAxisRefreshTimeHint: "Each refresh adds the first row of the result as one point.",
+    // ---- Problems, each with its limit (the numbers of board-limits.json) ----
+    titleEmpty: "Give the widget a title.",
+    titleTooLong: (chars: number, max: number) =>
+      `The title is ${chars.toLocaleString("en-US")} characters long; the limit is ${max.toLocaleString("en-US")}.`,
+    titleControl: "The title holds a control character (a tab or a line break, for example).",
+    /** Not an error: the backend takes these characters. `shown` has each of them replaced by a mark. */
+    titleInvisible: (shown: string) => `This title holds invisible or direction-changing characters. As written: ${shown}`,
+    sqlEmpty: "Write the widget's query.",
+    sqlTooLong: (bytes: number, max: number) =>
+      `The query is ${bytes.toLocaleString("en-US")} bytes long; the limit is ${max.toLocaleString("en-US")} bytes.`,
+    /** A paste or an edit that would have taken the text over the limit: nothing was inserted. */
+    sqlNotInserted: (max: number) =>
+      `That text was not inserted: a widget query holds at most ${max.toLocaleString("en-US")} bytes.`,
+    /** A stored query too long to open in the editor. */
+    sqlTooLongToEdit: "This query is too long to edit here.",
+    sqlClear: "Clear the query",
+    refreshNotAChoice: (min: string, max: string) => `Pick Off or one of the listed rates, from ${min} to ${max}.`,
+    tooManyValueColumns: (max: number) => `A widget draws at most ${max} value columns.`,
+    tooManyWidgets: (max: number) => `A board holds at most ${max} widgets.`,
+    /** The backend refused the preview (not a read statement, for example): nothing ran. */
+    previewRefused: (message: string) => `The preview was refused: ${message}`,
+    previewFailed: (message: string) => `The preview failed: ${message}`,
+    saveFailed: (message: string) => `The widget was not saved: ${message}`,
+    discardTitle: "Discard changes?",
+    discardBody: "Your changes to this widget will be lost.",
+    discardConfirm: "Discard",
+    discardCancel: "Keep Editing",
+  },
   /** Errors the metrics board runner makes itself (features/boards/useBoardRunner). */
   boardRunner: {
     /** A query, or the opening of the session, that got no answer before the runner's deadline. */
