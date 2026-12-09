@@ -45,6 +45,8 @@ hmac = "0.13.0"
 sha1 = "0.11.0"
 sha2 = "0.11.1"
 pbkdf2 = { version = "0.13.0", default-features = false, features = ["hmac"] }
+# Hashed known_hosts names (`|1|salt|hash`) read as russh reads them (ssh/known_hosts.rs); already in the tree.
+data-encoding = "2.3"
 # rustls with ring only (no aws-lc, no OpenSSL): re-check `cargo tree` when adding a feature.
 # socks5-proxy: how the driver reaches an SSH tunnel's authenticated loopback end (ssh/socks.rs).
 mongodb = { version = "3.9", default-features = false, features = ["compat-3-0-0", "rustls-tls", "dns-resolver", "socks5-proxy"] }
