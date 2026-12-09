@@ -2372,6 +2372,22 @@ test("no_add_button_without_the_capability_or_on_a_view", async () => {
   expect(pending().count("t1")).toBe(0);
 });
 
+test("no + Column where the Structure view stays read-only: a table without a usable key (Task 14)", async () => {
+  const user = userEvent.setup();
+  const e = strings.structureEdit;
+  alterableTab(true);
+  vi.mocked(ipc.tableInfo).mockResolvedValue(tableInfo({ rowKey: null, primaryKey: [] }));
+  render(<TableDataTab workspaceId="w1" tabId="t1" object={obj} dialect="postgres" />);
+  await waitFor(() => expect(ipc.tableInfo).toHaveBeenCalled());
+  await act(async () => {});
+  expect(screen.queryByRole("button", { name: e.columns.add })).toBeNull();
+  await user.keyboard("{Control>}i{/Control}");
+  expect(pending().count("t1")).toBe(0);
+  // The Index view is Task 15's: its + Index is left as it is.
+  await user.keyboard("{Alt>}3{/Alt}");
+  expect(await screen.findByRole("button", { name: e.indexes.add })).toBeInTheDocument();
+});
+
 test("a structure draft leaves the filter bar free (spec D3)", async () => {
   vi.mocked(ipc.tablePage).mockResolvedValue(lines(3));
   vi.mocked(ipc.tableCount).mockResolvedValue({ t: "exact", v: 3 });

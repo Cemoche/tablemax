@@ -10,6 +10,7 @@ import { usePendingChanges, useTableRevision } from "../../stores/pendingChanges
 import { useSettings } from "../../stores/settings";
 import { capabilitiesOf, useWorkspaces } from "../../stores/workspaces";
 import { ConfirmRunDialog } from "../safety/ConfirmRunDialog";
+import { readOnlyReason } from "../structure/columnChecks";
 import { addColumn, addIndex, columnNamesAfter } from "../structure/draft";
 import { IndexView } from "../structure/IndexView";
 import { planRemarks } from "../structure/notes";
@@ -143,7 +144,7 @@ export function TableDataTab(props: Props) {
           hidden={view !== "structure"}
           className="min-h-0 flex-1"
         >
-          <StructureTab workspaceId={props.workspaceId} object={props.object} dialect={props.dialect} />
+          <StructureTab workspaceId={props.workspaceId} tabId={props.tabId} object={props.object} dialect={props.dialect} />
         </div>
       )}
       {seen.index && (
@@ -462,8 +463,11 @@ function TableDataView({
       .editStructure(tabId, object, [], (d) =>
         view === "structure" && tableInfo ? addColumn(d, dialect, columnNamesAfter(tableInfo, d)).draft : addIndex(d).draft,
       );
+  // The Structure view keeps views, system tables and tables without a usable key read-only
+  // (`readOnlyReason`): no + Column there either.
+  const columnsReadOnly = view === "structure" && tableInfo !== null && readOnlyReason(tableInfo, dialect) !== null;
   const structureAdd =
-    structureEditing && tableInfo && !active
+    structureEditing && tableInfo && !active && !columnsReadOnly
       ? {
           label: addText.add,
           // Off while row changes are pending: the tooltip says why.
