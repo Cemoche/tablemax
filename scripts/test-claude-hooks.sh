@@ -166,7 +166,7 @@ else fail "secrets: other command (code=$code err=$err)"; fi
 
 echo "export const t = \"$TOKEN\";" >"$SREPO/src/token.ts"
 run_hook "$SHOOK" "$(bash_input 'git add src/token.ts && git commit -m "feat: x"' "$SREPO")"
-if [[ $code -eq 2 && $err == *"src/token.ts:1 (not staged)  github-token"* && $err == *"rotate"* \
+if [[ $code -eq 2 && $err == *"src/token.ts:1 (untracked)  github-token"* && $err == *"rotate"* \
    && $err != *"$TOKEN"* ]]; then ok "secrets: git add && git commit of a token is blocked, rule and path:line, no value"
 else fail "secrets: commit of a token (code=$code err=$err)"; fi
 
@@ -234,6 +234,63 @@ rm "$SREPO/src/d.ts"
 run_hook "$SHOOK" "$(bash_input 'git commit -m x' "$SREPO")" "$TMP/bin-nojq"
 if [[ $code -eq 0 && $err == *"jq"* ]]; then ok "secrets: without jq it allows and warns"
 else fail "secrets: without jq (code=$code err=$err)"; fi
+
+# How agents really call git: from another directory with `cd W &&`, with global options,
+# through a path or a nested shell. The session's cwd is the main checkout; W is a worktree.
+W="$TMP/secrets-wt"
+git -C "$SREPO" worktree add -q -b issue-2-wt "$W" origin/issue-1-demo 2>/dev/null
+echo "export const t = \"$TOKEN\";" >"$W/src/leak.ts"
+git -C "$W" add src/leak.ts
+forms=(
+  "cd '$W' && git commit -m x"
+  "cd $W; git add src/leak.ts && git commit -m x"
+  "git -c core.pager=cat commit -m x"
+  "git --no-pager commit -m x"
+  "git --git-dir=.git commit -m x"
+  "/usr/bin/git commit -m x"
+  "sg docker -c 'git commit -m x'"
+  "bash -c \"git commit -m x\""
+)
+for form in "${forms[@]}"; do
+  case $form in cd*) at="$SREPO" ;; *) at="$W" ;; esac
+  run_hook "$SHOOK" "$(bash_input "$form" "$at")"
+  if [[ $code -eq 2 && $err == *"src/leak.ts:1 (staged)  github-token"* ]]; then ok "secrets: blocked: $form"
+  else fail "secrets: not blocked: $form (code=$code err=$err)"; fi
+done
+run_hook "$SHOOK" "$(bash_input 'cd "$WORKTREE" && git commit -m x' "$SREPO")"
+if [[ $code -eq 2 && $err == *"cannot tell which repository"* && $err == *"git -C"* ]]; then
+  ok "secrets: a cd that cannot be resolved blocks with 'use git -C'"
+else fail "secrets: unresolved cd (code=$code err=$err)"; fi
+git -C "$W" rm -q --cached src/leak.ts
+rm "$W/src/leak.ts"
+
+run_hook "$SHOOK" "$(bash_input "git commit -m 'docs: see /home/$name/notes'" "$W")"
+if [[ $code -eq 2 && $err == *"commit message:1  home-path"* ]]; then ok "secrets: a -m message is checked"
+else fail "secrets: -m message (code=$code err=$err)"; fi
+run_hook "$SHOOK" "$(bash_input "$(printf "git commit -F - <<'EOF'\ndocs: x\n\nwrite to %s@%s\nEOF" "$name" "acme-corp.io")" "$W")"
+if [[ $code -eq 2 && $err == *"commit message:3  personal-email"* ]]; then ok "secrets: a heredoc message is checked"
+else fail "secrets: heredoc message (code=$code err=$err)"; fi
+
+corp='acme-corp''.io'
+git -C "$W" config user.email "$name@$corp"
+run_hook "$SHOOK" "$(bash_input 'git commit -m x' "$W")"
+if [[ $code -eq 2 && $err == *"commit author: the mail is not a no-reply"* && $err != *"acme-corp"* ]]; then
+  ok "secrets: a commit with a personal identity is blocked, without printing it"
+else fail "secrets: commit identity (code=$code err=$err)"; fi
+echo x >"$W/src/e.ts"
+git -C "$W" add src/e.ts
+git -C "$W" commit -q -m "personal identity"
+git -C "$W" config user.email test@example.com
+run_hook "$SHOOK" "$(bash_input "cd '$W' && git push -u origin HEAD" "$SREPO")"
+if [[ $code -eq 2 && $err == *"author: the mail is not a no-reply"* ]]; then ok "secrets: cd W && git push of a commit with a personal identity is blocked"
+else fail "secrets: push identity (code=$code err=$err)"; fi
+
+echo "export const t = \"$TOKEN\";" >"$W/src/untracked.ts"
+run_hook "$SHOOK" "$(bash_input 'git status && git commit -m x' "$W")"
+if [[ $code -eq 2 && $err == *"src/untracked.ts:1 (untracked)"* && $err == *"UNTRACKED file"* ]]; then
+  ok "secrets: an untracked file is reported as such"
+else fail "secrets: untracked message (code=$code err=$err)"; fi
+rm "$W/src/untracked.ts"
 
 # ---------------------------------------------------------------- session-context.sh
 
