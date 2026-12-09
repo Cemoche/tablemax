@@ -37,6 +37,11 @@ on:
       - "src-tauri/tests/fixtures/tableplus/**"
       # The real agent test rust-tests-macos runs (it came from the SSH agent workflow).
       - "src-tauri/tests/ssh_agent_local.rs"
+      # The termination hook of macOS (#526): its Objective-C code, and the test
+      # rust-tests-macos runs on a real AppKit application.
+      - "src-tauri/src/terminate.rs"
+      - "src-tauri/src/terminate/**"
+      - "src-tauri/tests/macos_terminate.rs"
       - "package.json"
       - "pnpm-lock.yaml"
   push:
@@ -148,7 +153,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build the tests
         id: build
-        run: cargo test --manifest-path src-tauri/Cargo.toml --no-run --lib --test sqlite_driver --test persistence --test tableplus_import --test safety --test ssh_agent_local
+        run: cargo test --manifest-path src-tauri/Cargo.toml --no-run --lib --test sqlite_driver --test persistence --test tableplus_import --test safety --test ssh_agent_local --test macos_terminate
       # macOS runners are the scarce ones (5 at a time for the whole account): once the
       # tests are built, every test step runs even when an earlier one failed, and cargo
       # goes on after a failing test binary, so that one run shows every failure.
@@ -157,6 +162,13 @@ jobs:
       - name: Integration tests without a server
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: cargo test --manifest-path src-tauri/Cargo.toml --no-fail-fast --test sqlite_driver --test persistence --test tableplus_import --test safety
+      # Dock ▸ Quit, Apple events and log out (#526): `applicationShouldTerminate:` added to
+      # tao's delegate, asked by `terminate:` on a real AppKit app that Tauri builds. No
+      # libtest harness (AppKit needs the main thread); it ends itself, or its watchdog does.
+      - name: Termination hook on a real AppKit app
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        timeout-minutes: 5
+        run: cargo test --manifest-path src-tauri/Cargo.toml --test macos_terminate
       # The keyring crate (4.2: apple-native-keyring-store, feature "keychain") passes the
       # default keychain of the user domain to every call it makes. The tests get a keychain
       # of their own: created for this job under RUNNER_TEMP (create-keychain also adds it
