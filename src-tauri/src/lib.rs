@@ -233,13 +233,12 @@ pub fn run() {
             // (`terminate.rs`) and waits for them. When the exit then goes on (the last
             // window is gone), that waiting request is answered "terminate" and the system
             // ends the process (`applicationWillTerminate:`, then `RunEvent::Exit`); Tauri's
-            // own exit is held so that the two do not race.
+            // own exit is held so that the two do not race, and comes back after
+            // `terminate::SYSTEM_EXIT_GRACE` should the system not end the process.
             if let tauri::RunEvent::ExitRequested { api, code, .. } = &event {
                 let open = windows::open_windows(app);
                 let held = close_gate::exit_requested(*code, &open)
-                    || app.try_state::<close_gate::CloseGate>().is_some_and(|gate| {
-                        close_gate::exit_through_pending_terminate(&gate, *code)
-                    });
+                    || terminate::exit_through_the_system(app, *code);
                 if held {
                     api.prevent_exit();
                 }

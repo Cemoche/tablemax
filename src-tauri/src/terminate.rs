@@ -47,6 +47,30 @@ pub fn on_terminate<R: Runtime>(app: &AppHandle<R>, answer: TerminateAnswer) -> 
     reply
 }
 
+/// How long an exit handed to the system ([`exit_through_the_system`]) may take before the
+/// app exits by itself: AppKit ends the process at once once answered "terminate"; past this
+/// it no longer waited for that answer, and a process without a window must not stay.
+pub const SYSTEM_EXIT_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// An exit Tauri would let through (`lib.rs`) while a termination of the system waits: the
+/// system is answered "terminate" (`close_gate::exit_through_pending_terminate`) and true is
+/// returned, Tauri's exit to be held. Should the process still run after
+/// [`SYSTEM_EXIT_GRACE`], the app exits by itself (`AppHandle::exit`, with no window left
+/// nothing holds it).
+pub fn exit_through_the_system<R: Runtime>(app: &AppHandle<R>, code: Option<i32>) -> bool {
+    let handed = app
+        .try_state::<CloseGate>()
+        .is_some_and(|gate| close_gate::exit_through_pending_terminate(&gate, code));
+    if handed {
+        let app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(SYSTEM_EXIT_GRACE).await;
+            app.exit(0);
+        });
+    }
+    handed
+}
+
 /// Hooks [`on_terminate`] to the system's request, on macOS: in `setup`, on the main thread,
 /// once tao set its application delegate. Elsewhere it does nothing (module docs). A failure
 /// is said on stderr and leaves those routes as tao has them: the app still starts.
@@ -112,7 +136,17 @@ mod tests {
         );
         let lib = include_str!("lib.rs");
         assert_eq!(lib.matches("terminate::install(app.handle());").count(), 1);
-        assert!(lib.contains("close_gate::exit_through_pending_terminate(&gate, *code)"));
+        assert!(lib.contains("|| terminate::exit_through_the_system(app, *code);"));
+        // The system is answered "terminate" by the gate, and the app exits by itself if the
+        // process outlives the grace period.
+        let handed = &this[this.find("pub fn exit_through_the_system").unwrap()..];
+        let handed = &handed[..handed.find("\n}\n").unwrap()];
+        assert!(handed.contains("close_gate::exit_through_pending_terminate(&gate, code)"));
+        assert!(
+            handed
+                .contains("tokio::time::sleep(SYSTEM_EXIT_GRACE).await;\n            app.exit(0);")
+        );
+        assert!(super::SYSTEM_EXIT_GRACE >= std::time::Duration::from_secs(1));
     }
 
     #[test]
@@ -230,6 +264,8 @@ mod tests {
             let app = app();
             install(app.handle());
             assert!(!app.state::<CloseGate>().terminate_pending());
+            // Nothing waits: Tauri's own exit goes on, no timer is armed.
+            assert!(!exit_through_the_system(app.handle(), None));
         }
     }
 }

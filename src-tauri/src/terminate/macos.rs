@@ -15,7 +15,8 @@
 //! `NSTerminateCancel` or `NSTerminateLater`); a later reply goes through [`answer`]
 //! (`replyToApplicationShouldTerminate:`). Meanwhile AppKit runs the run loop in
 //! `NSModalPanelRunLoopMode`, one of the common modes in which tao's sources and observers
-//! keep running (Tauri's messages get through: the pages are asked and answer as for ⌘Q).
+//! keep running: Tauri's messages get through (`tests/macos_terminate.rs`), and the pages'
+//! answers should too, by the same run loop (checked by hand, not by CI).
 //!
 //! What the compiler cannot check here is three blocks: the function pointer handed to the
 //! runtime, the `class_addMethod` call, and the run loop block that carries an answer (see
