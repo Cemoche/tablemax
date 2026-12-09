@@ -1898,7 +1898,7 @@ mod ddl_tests {
         let comment = format!("COMMENT ON COLUMN {T}.\"a\" IS NULL");
         for sql in [
             format!("CREATE INDEX CONCURRENTLY \"i\" ON {T} (\"a\")"),
-            format!("CREATE INDEX \"i\" ON \"we\"\"ird\".\"victim\" (\"a\")"),
+            "CREATE INDEX \"i\" ON \"we\"\"ird\".\"victim\" (\"a\")".to_string(),
             "ALTER TABLE \"s\".\"t\" DROP COLUMN \"a\"".to_string(),
             format!("ALTER TABLE {T} OWNER TO CURRENT_USER"),
             format!("ALTER TABLE {T} DROP COLUMN \"a\" CASCADE"),
