@@ -674,14 +674,23 @@ test("AlterOp, TableAction, StructurePreview and StructureOutcome", () => {
       {"kind":"tableRebuild"},
       {"kind":"nonTransactional"},
       {"kind":"notStrictSqlMode"},
-      {"kind":"indexesAffected","names":["i"]}
+      {"kind":"indexesAffected","names":["i"]},
+      {"kind":"valuesConverted","columns":["c"]}
     ]
   }`);
   expect(preview.statements).toEqual([`ALTER TABLE "t" DROP COLUMN "f"`]);
   const notes: DdlNote[] = preview.notes;
   const affected = notes[3];
   if (affected.kind === "indexesAffected") expect(affected.names).toEqual(["i"]);
-  expect(notes.map((n) => n.kind)).toEqual(["tableRebuild", "nonTransactional", "notStrictSqlMode", "indexesAffected"]);
+  const converted = notes[4];
+  if (converted.kind === "valuesConverted") expect(converted.columns).toEqual(["c"]);
+  expect(notes.map((n) => n.kind)).toEqual([
+    "tableRebuild",
+    "nonTransactional",
+    "notStrictSqlMode",
+    "indexesAffected",
+    "valuesConverted",
+  ]);
   const failed: StructureOutcome = JSON.parse(
     '{"applied":false,"failedIndex":1,"error":{"kind":"query","message":"boom"},"committed":0}',
   );

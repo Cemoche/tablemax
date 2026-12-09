@@ -474,7 +474,10 @@ export type DdlNote =
   /** MySQL / MariaDB without a strict sql_mode: a type change may truncate values silently. */
   | { kind: "notStrictSqlMode" }
   /** Indexes the commit drops along with a dropped column. */
-  | { kind: "indexesAffected"; names: string[] };
+  | { kind: "indexesAffected"; names: string[] }
+  /** SQLite rebuild: these retyped columns' values are stored as their new type converts them
+   * (type affinity), and a value a STRICT type cannot store fails the commit. */
+  | { kind: "valuesConverted"; columns: string[] };
 
 /** The exact SQL a structure commit runs (never executed by the preview). */
 export interface StructurePreview {
