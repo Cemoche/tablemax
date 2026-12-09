@@ -520,7 +520,10 @@ fn within_skip_limit(base: RowCount, c: &Compiled) -> RowCount {
 pub(super) fn not_found(obj: &ObjectRef) -> AppError {
     AppError::new(
         ErrorKind::NotFound,
-        format!("collection {} not found", obj.name),
+        format!(
+            "collection {} not found",
+            crate::driver::ddl::shown(&obj.name)
+        ),
     )
 }
 
@@ -1461,6 +1464,18 @@ mod tests {
 
     /// A tripwire: this module, where the document reads live, calls no API of the driver
     /// that writes, runs a command or a pipeline of the user, or runs JavaScript.
+    #[test]
+    fn a_missing_collection_is_named_short() {
+        let obj = ObjectRef {
+            schema: Some("db".into()),
+            name: format!("a\u{202e}{}", "n".repeat(10_240)),
+        };
+        let e = not_found(&obj);
+        assert_eq!(e.kind, ErrorKind::NotFound);
+        assert!(e.message.len() < 200, "{} bytes", e.message.len());
+        assert!(e.message.contains("\\u{202e}"), "{}", e.message);
+    }
+
     #[test]
     fn the_read_path_calls_no_write_api() {
         let source = include_str!("query.rs");

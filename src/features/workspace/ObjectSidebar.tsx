@@ -17,7 +17,7 @@ import { ContextMenu, type MenuAnchor, type MenuItem, restoreFocusOnClose } from
 import { ObjectIcon } from "../sidebar/ObjectIcon";
 import { SidebarSearch, nameMatches } from "../sidebar/SidebarSearch";
 import { copyText } from "../sidebar/sqlActions";
-import { collectionTipText, useStatsTip } from "../documents/statsTip";
+import { collectionTip, tipLabel, useStatsTip } from "../documents/statsTip";
 import { type TreeApi, treeRowHeight, useVirtualTree } from "../sidebar/virtualTree";
 
 export { type TreeApi, treeRowHeight };
@@ -439,12 +439,12 @@ function useObjectStatsTip(workspace: Workspace): ObjectTip | undefined {
   if (!mongodb || !capabilitiesOf(workspace).documents) return undefined;
   const key = (o: DbObject) => JSON.stringify([id, o.schema, o.name]);
   return {
-    label: (o) => `${o.name}\n${tips.text(key(o)) ?? strings.collectionStructure.tip.loading}`,
+    label: (o) => tipLabel(o.name, tips.text(key(o))),
     enter: (o) => {
       const object = { schema: o.schema, name: o.name };
       tips.enter(
         key(o),
-        () => ipc.collectionInfo(id, object).then(collectionTipText),
+        () => ipc.collectionInfo(id, object).then(collectionTip),
         () => {
           const ws = useWorkspaces.getState().workspaces.find((w) => w.id === id);
           const open = ws?.tabs.some(

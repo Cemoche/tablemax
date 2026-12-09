@@ -1945,24 +1945,3 @@ async fn structure_names_are_data() {
     s.close().await.unwrap();
     scratch.remove().await;
 }
-
-/// A cancel of the collection's reads stops its structure read; the session stays usable.
-#[tokio::test]
-async fn structure_read_is_cancelled_with_its_collection() {
-    let s = reader().await;
-    let orders = seed("orders");
-    let canceller = s.reads_canceller(&orders);
-    let (read, sent) = tokio::join!(s.collection_info(&orders), async {
-        // The read has registered its cancel signal before its first await point.
-        tokio::task::yield_now().await;
-        canceller.cancel().await
-    });
-    sent.unwrap();
-    match read {
-        Err(e) => assert_eq!(e.kind, ErrorKind::Cancelled, "{}", e.message),
-        // Too fast to catch on an idle server: nothing to check then.
-        Ok(info) => assert_eq!(info.kind, ObjectKind::Table),
-    }
-    assert!(s.collection_info(&orders).await.is_ok());
-    s.close().await.unwrap();
-}

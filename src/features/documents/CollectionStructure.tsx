@@ -12,6 +12,7 @@ import type { AppError, CollectionInfo, IndexInfoDoc, InfoPart, ObjectRef, Unava
 import { useSettings } from "../../stores/settings";
 import { buildEditorTheme, editorFontStyle, highlight } from "../editor/SqlEditor";
 import { formatSize } from "../transfer/format";
+import { visibleName } from "./fieldNames";
 
 const S = strings.collectionStructure;
 const nf = new Intl.NumberFormat("en-US");
@@ -51,8 +52,9 @@ function ReadOnlyJson({ text, label }: { text: string; label: string }) {
       buildEditorTheme(dark),
       jsonLanguage,
       highlight,
-      // Control and invisible characters (NUL, bidi overrides) show as marks.
-      highlightSpecialChars(),
+      // Control and invisible characters (NUL, bidi overrides) show as marks: the default set
+      // plus the bidi embeddings and the first-strong isolate it leaves out.
+      highlightSpecialChars({ addSpecialChars: /[\u202a-\u202c\u2068]/ }),
       EditorView.lineWrapping,
       EditorView.contentAttributes.of({ tabindex: "0", "aria-label": label, "aria-readonly": "true" }),
       keymap.of([{ key: "Mod-a", run: selectAll }]),
@@ -78,7 +80,20 @@ function ReadOnlyJson({ text, label }: { text: string; label: string }) {
 
 /** Why a part is missing: refused to this account, or the server's reason. */
 function whyText(u: Unavailable): string {
-  return u.refused ? S.refused : S.failed(u.message);
+  return u.refused ? S.refused : S.failed(visibleName(u.message));
+}
+
+/**
+ * A server text as it can be read (bidi overrides, zero-width… written as escapes), cut by
+ * CSS with its whole (escaped) text in the tooltip.
+ */
+function ServerText({ text, className }: { text: string; className: string }) {
+  const shown = visibleName(text);
+  return (
+    <span className={className} {...tipIfCut(shown)}>
+      {shown}
+    </span>
+  );
 }
 
 function Note({ children, refused = false }: { children: ReactNode; refused?: boolean }) {
@@ -108,7 +123,7 @@ const size = (n: number | null) => (n === null ? S.unknown : formatSize(n));
 /** `2026-12-09 10:04 UTC` from the server's ISO time. */
 function sinceText(iso: string | null): string | null {
   if (!iso) return null;
-  return `${iso.slice(0, 16).replace("T", " ")} UTC`;
+  return S.indexes.utc(iso.slice(0, 16).replace("T", " "));
 }
 
 function StatsSection({ info, missing }: { info: CollectionInfo; missing: Unavailable | undefined }) {
@@ -149,9 +164,7 @@ function Properties({ index }: { index: IndexInfoDoc }) {
     text !== null && (
       <div className="flex min-w-0 gap-1">
         <span className="shrink-0 text-text-2">{label}</span>
-        <span className="min-w-0 truncate font-mono" {...tipIfCut(text)}>
-          {text}
-        </span>
+        <ServerText text={text} className="min-w-0 truncate font-mono" />
       </div>
     );
   return (
@@ -199,19 +212,13 @@ function IndexesSection({ info, part }: { info: CollectionInfo; part: (p: InfoPa
             // Index names are unique per collection, but a cut one may meet another.
             <tr key={`${at}:${i.name}`}>
               <td className={cell}>
-                <span className="block truncate font-mono" {...tipIfCut(i.name)}>
-                  {i.name}
-                </span>
+                <ServerText text={i.name} className="block truncate font-mono" />
               </td>
               <td className={cell}>
-                <span className="block truncate font-mono" {...tipIfCut(i.keysEjson)}>
-                  {i.keysEjson}
-                </span>
+                <ServerText text={i.keysEjson} className="block truncate font-mono" />
               </td>
               <td className={cell}>
-                <span className="block truncate" {...tipIfCut(i.kind)}>
-                  {i.kind}
-                </span>
+                <ServerText text={i.kind} className="block truncate" />
               </td>
               <td className={cell}>
                 <Properties index={i} />
@@ -242,16 +249,16 @@ function ValidationSection({ info, missing }: { info: CollectionInfo; missing: U
         {info.validationLevel !== null && (
           <>
             <dt className="text-text-2">{v.level}</dt>
-            <dd className="truncate" {...tipIfCut(info.validationLevel)}>
-              {info.validationLevel}
+            <dd className="min-w-0">
+              <ServerText text={info.validationLevel} className="block truncate" />
             </dd>
           </>
         )}
         {info.validationAction !== null && (
           <>
             <dt className="text-text-2">{v.action}</dt>
-            <dd className="truncate" {...tipIfCut(info.validationAction)}>
-              {info.validationAction}
+            <dd className="min-w-0">
+              <ServerText text={info.validationAction} className="block truncate" />
             </dd>
           </>
         )}
@@ -284,8 +291,8 @@ function ViewSection({ info, missing }: { info: CollectionInfo; missing: Unavail
       {info.viewOn !== null && (
         <dl className="mb-2 grid grid-cols-[max-content_1fr] gap-x-6">
           <dt className="text-text-2">{S.view.on}</dt>
-          <dd className="truncate font-mono" {...tipIfCut(info.viewOn)}>
-            {info.viewOn}
+          <dd className="min-w-0">
+            <ServerText text={info.viewOn} className="block truncate font-mono" />
           </dd>
         </dl>
       )}

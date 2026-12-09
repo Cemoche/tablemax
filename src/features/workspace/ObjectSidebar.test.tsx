@@ -9,6 +9,7 @@ import { useFlags } from "../../stores/flags";
 import { useSettings } from "../../stores/settings";
 import { useSidebar } from "../../stores/sidebar";
 import { type Workspace, documentCapabilities, useWorkspaces } from "../../stores/workspaces";
+import { TOOLTIP_DELAY_MS } from "../chrome/TooltipLayer";
 import { clearStatsTips } from "../documents/statsTip";
 import { FUNCTIONS_GRACE_MS, ObjectSidebar } from "./ObjectSidebar";
 
@@ -959,23 +960,81 @@ test("a statistics tooltip reads only when the pointer rests, and leaving cancel
   render(<ObjectSidebar workspace={mongo} />);
   const users = await screen.findByRole("treeitem", { name: /^users$/ });
   const orders = screen.getByRole("treeitem", { name: /^orders$/ });
-  // Passing over rows reads nothing.
-  await userEvent.hover(users);
-  await userEvent.hover(orders);
-  await userEvent.unhover(orders);
-  await new Promise((r) => setTimeout(r, 400));
+  vi.useFakeTimers();
+  onTestFinished(() => {
+    vi.useRealTimers();
+  });
+  // Pointer events alone (userEvent waits on timers of its own).
+  const hover = (el: HTMLElement) => fireEvent.pointerEnter(el);
+  const unhover = (el: HTMLElement) => fireEvent.pointerLeave(el);
+  // Passing over rows reads nothing, however long after.
+  hover(users);
+  unhover(users);
+  hover(orders);
+  unhover(orders);
+  act(() => vi.advanceTimersByTime(10 * TOOLTIP_DELAY_MS));
   expect(ipc.collectionInfo).not.toHaveBeenCalled();
-  // Resting reads once; leaving stops that read on the server.
-  await userEvent.hover(users);
-  await waitFor(() => expect(ipc.collectionInfo).toHaveBeenCalledTimes(1));
-  await userEvent.unhover(users);
+  // Resting reads once, after the tooltip's delay; leaving stops that read on the server.
+  hover(users);
+  act(() => vi.advanceTimersByTime(TOOLTIP_DELAY_MS - 1));
+  expect(ipc.collectionInfo).not.toHaveBeenCalled();
+  act(() => vi.advanceTimersByTime(1));
+  expect(ipc.collectionInfo).toHaveBeenCalledTimes(1);
+  unhover(users);
   expect(ipc.documentsCancel).toHaveBeenCalledExactlyOnceWith("w1", { schema: "public", name: "users" });
   // A collection open in a tab: its tab's reads are not cancelled with the tooltip's.
   act(() => useWorkspaces.getState().openTableTab("w1", { schema: "public", name: "orders" }));
-  await userEvent.hover(orders);
-  await waitFor(() => expect(ipc.collectionInfo).toHaveBeenCalledTimes(2));
-  await userEvent.unhover(orders);
+  hover(orders);
+  act(() => vi.advanceTimersByTime(TOOLTIP_DELAY_MS));
+  expect(ipc.collectionInfo).toHaveBeenCalledTimes(2);
+  unhover(orders);
   expect(ipc.documentsCancel).toHaveBeenCalledTimes(1);
+});
+
+test("a tooltip answer with a failed part is shown, not kept; a refusal is kept", async () => {
+  const mongo = mongoWorkspace();
+  const failed = collectionInfo({
+    stats: null,
+    unavailable: [{ part: "stats", refused: false, message: "the server did not answer within 65 s" }],
+  });
+  vi.mocked(ipc.collectionInfo).mockResolvedValue(failed);
+  render(<ObjectSidebar workspace={mongo} />);
+  const row = await screen.findByRole("treeitem", { name: /^orders$/ });
+  await userEvent.hover(row);
+  await waitFor(() => expect(row).toHaveAttribute("data-tooltip", `orders\n${TIP.failed("the server did not answer within 65 s")}`));
+  await userEvent.unhover(row);
+  await userEvent.hover(row);
+  await waitFor(() => expect(ipc.collectionInfo).toHaveBeenCalledTimes(2));
+  // Refused to the account: the same answer next time, without a read.
+  vi.mocked(ipc.collectionInfo).mockResolvedValue(
+    collectionInfo({ stats: null, unavailable: [{ part: "stats", refused: true, message: "no" }] }),
+  );
+  await userEvent.unhover(row);
+  await userEvent.hover(row);
+  await waitFor(() => expect(row).toHaveAttribute("data-tooltip", `orders\n${TIP.refused}`));
+  await userEvent.unhover(row);
+  await userEvent.hover(row);
+  expect(row).toHaveAttribute("data-tooltip", `orders\n${TIP.refused}`);
+  expect(ipc.collectionInfo).toHaveBeenCalledTimes(3);
+});
+
+test("a tooltip read cancelled by the tab is asked again once, then shows no statistics", async () => {
+  const mongo = mongoWorkspace();
+  const cancelled = { kind: "cancelled", message: "query cancelled" };
+  vi.mocked(ipc.collectionInfo).mockRejectedValueOnce(cancelled).mockResolvedValueOnce(collectionInfo());
+  render(<ObjectSidebar workspace={mongo} />);
+  const row = await screen.findByRole("treeitem", { name: /^orders$/ });
+  await userEvent.hover(row);
+  await waitFor(() => expect(row.getAttribute("data-tooltip")).toContain(TIP.documents("1,234", "120 KB")));
+  expect(ipc.collectionInfo).toHaveBeenCalledTimes(2);
+  // Cancelled twice: the name alone, no endless "Loading statistics…".
+  clearStatsTips();
+  vi.mocked(ipc.collectionInfo).mockRejectedValue(cancelled);
+  const users = screen.getByRole("treeitem", { name: /^users$/ });
+  await userEvent.hover(users);
+  await waitFor(() => expect(users).toHaveAttribute("data-tooltip", "users"));
+  expect(ipc.collectionInfo).toHaveBeenCalledTimes(4);
+  expect(ipc.documentsCancel).not.toHaveBeenCalled();
 });
 
 test("a refused or failed tooltip read says so; a view says what it reads", async () => {

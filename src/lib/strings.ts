@@ -2631,6 +2631,8 @@ export const strings = {
       ttl: (seconds: number) => `TTL ${seconds.toLocaleString("en-US")} s`,
       partial: "Partial filter",
       collation: "Collation",
+      /** A server time, already written `YYYY-MM-DD HH:MM`, in UTC. */
+      utc: (time: string) => `${time} UTC`,
       ops: (ops: number, since: string | null) =>
         `${ops.toLocaleString("en-US")} ${ops === 1 ? "use" : "uses"}${since ? ` since ${since}` : ""}`,
       sizesRefused: "Index sizes: not available with this account",

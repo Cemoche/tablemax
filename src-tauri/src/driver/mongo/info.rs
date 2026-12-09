@@ -904,11 +904,20 @@ mod tests {
             assert!(!code.contains(api), "{api} in the structure reads");
         }
         for (api, n) in [
+            // No other read: what a document read would send is not here.
+            (".find_one(", 0),
+            (".count_documents(", 0),
+            (".distinct(", 0),
+            (".list_collections()", 0),
+            (".estimated_document_count(", 0),
+            (".aggregate(", 2),
+            // Each typed read carries the time limit (the commands carry `maxTimeMS` in
+            // their documents, pinned above): listIndexes and the two aggregates.
+            (".max_time(max_time)", 3),
             (".run_cursor_command(", 1),
             (".run_cursor_command(list_collections_command(", 1),
             (".run_command(", 1),
             (".run_command(db_stats_command(", 1),
-            (".aggregate(", 2),
             (".aggregate(coll_stats_pipeline())", 1),
             (".aggregate(index_stats_pipeline())", 1),
             (".list_indexes()", 1),

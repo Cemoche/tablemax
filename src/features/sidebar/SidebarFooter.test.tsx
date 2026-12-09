@@ -186,6 +186,29 @@ test("a document database's picker shows its statistics, read on hover and cance
   await waitFor(() => expect(picker).toHaveAttribute("data-tooltip", `${T.database("shop")}\n${T.refused}`));
 });
 
+test("another database picked while the picker has the focus cancels the read and reads the new one", async () => {
+  useFlags.setState({ mongodb: true });
+  onTestFinished(() => useFlags.setState({ mongodb: false }));
+  clearStatsTips();
+  vi.mocked(ipc.documentsCancel).mockResolvedValue(undefined);
+  vi.mocked(ipc.databaseStats).mockReturnValue(new Promise(() => {}));
+  const mongo: Workspace = {
+    ...ws,
+    dialect: null,
+    capabilities: documentCapabilities,
+    schemas: ["shop", "admin"],
+    currentSchema: "shop",
+  };
+  const { rerender } = render(<SidebarFooter workspace={mongo} />);
+  const picker = screen.getByRole("combobox", { name: S.schema });
+  act(() => picker.focus());
+  await waitFor(() => expect(ipc.databaseStats).toHaveBeenCalledExactlyOnceWith("w1", "shop"));
+  rerender(<SidebarFooter workspace={{ ...mongo, currentSchema: "admin" }} />);
+  expect(ipc.documentsCancel).toHaveBeenCalledExactlyOnceWith("w1", { schema: "shop", name: "" });
+  await waitFor(() => expect(ipc.databaseStats).toHaveBeenLastCalledWith("w1", "admin"));
+  expect(picker).toHaveAttribute("data-tooltip", `${strings.collectionStructure.tip.database("admin")}\n${strings.collectionStructure.tip.loading}`);
+});
+
 test("a SQL workspace's picker keeps its plain tooltip and reads nothing", async () => {
   useFlags.setState({ mongodb: true });
   onTestFinished(() => useFlags.setState({ mongodb: false }));

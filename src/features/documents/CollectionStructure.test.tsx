@@ -5,6 +5,7 @@ import * as ipc from "../../lib/ipc";
 import { strings } from "../../lib/strings";
 import type { CollectionInfo, IndexInfoDoc } from "../../lib/types";
 import { CollectionStructure } from "./CollectionStructure";
+import { visibleName } from "./fieldNames";
 
 vi.mock("../../lib/ipc");
 
@@ -223,6 +224,33 @@ describe("CollectionStructure", () => {
     expect(container.querySelector("img")).toBeNull();
     expect(screen.getAllByText(hostile).length).toBeGreaterThan(0);
     expect(screen.getByText(S.cut)).toBeInTheDocument();
+  });
+
+  test("hidden and bidi characters of the server are shown as escapes", async () => {
+    const name = "abc\u202Edef";
+    const keys = '{"x\u202Ey": 1}';
+    vi.mocked(ipc.collectionInfo).mockResolvedValue(
+      info({
+        indexes: [index({ name, keysEjson: keys, partialFilterEjson: '{"\u2068q": 1}' })],
+        validationLevel: "strict\u202B",
+        validatorEjson: '{\n  "a\u202Ab": 1\n}',
+      }),
+    );
+    render(<CollectionStructure workspaceId="w" object={orders} />);
+    const table = await screen.findByRole("table", { name: S.indexes.table });
+    for (const raw of [name, keys, '{"\u2068q": 1}']) {
+      expect(visibleName(raw)).not.toBe(raw);
+      expect(table).toHaveTextContent(visibleName(raw), { normalizeWhitespace: false });
+    }
+    expect(table.textContent).not.toMatch(/[\u202A-\u202E\u2066-\u2069]/);
+    expect(section(S.sections.validation).getByText(S.validation.level).nextSibling).toHaveTextContent(
+      visibleName("strict\u202B"),
+    );
+    // The tooltip of a cut name carries the escaped text too.
+    expect(within(table).getByText(visibleName(name))).toHaveAttribute("data-tooltip", visibleName(name));
+    // In the JSON, CodeMirror draws the embedding as a mark, not as the character.
+    const rules = await screen.findByRole("textbox", { name: S.validation.rules });
+    expect(rules.querySelector(".cm-specialChar")).not.toBeNull();
   });
 
   test("capped and cut options are said", async () => {

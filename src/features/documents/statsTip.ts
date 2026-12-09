@@ -4,6 +4,7 @@ import { strings } from "../../lib/strings";
 import type { CollectionInfo, DbStats } from "../../lib/types";
 import { TOOLTIP_DELAY_MS } from "../chrome/TooltipLayer";
 import { formatSize } from "../transfer/format";
+import { visibleName } from "./fieldNames";
 
 const T = strings.collectionStructure.tip;
 const nf = new Intl.NumberFormat("en-US");
@@ -16,14 +17,29 @@ export const STATS_TIP_MAX_ENTRIES = 200;
 const count = (n: number | null) => (n === null ? strings.collectionStructure.unknown : nf.format(n));
 const size = (n: number | null) => (n === null ? strings.collectionStructure.unknown : formatSize(n));
 
+/** What a tooltip read gives: its lines, and whether they may be kept (see `useStatsTip`). */
+export interface TipAnswer {
+  text: string;
+  keep: boolean;
+}
+
+/**
+ * The tooltip of a collection or view: its statistics, or why there are none. Kept only
+ * when nothing is missing but by refusal (a refusal is the account's, it stays; a failure,
+ * a deadline, may not).
+ */
+export function collectionTip(info: CollectionInfo): TipAnswer {
+  return { text: collectionTipText(info), keep: info.unavailable.every((u) => u.refused) };
+}
+
 /** The tooltip lines of a collection or view: its statistics, or why there are none. */
 export function collectionTipText(info: CollectionInfo): string {
-  if (info.kind === "view") return info.viewOn === null ? "" : T.view(info.viewOn);
+  if (info.kind === "view") return info.viewOn === null ? "" : T.view(visibleName(info.viewOn));
   const s = info.stats;
   if (!s) {
     const why = info.unavailable.find((u) => u.part === "stats");
     if (why?.refused) return T.refused;
-    return T.failed(why?.message ?? strings.collectionStructure.unknown);
+    return T.failed(visibleName(why?.message ?? strings.collectionStructure.unknown));
   }
   const lines = [
     T.documents(count(s.count), size(s.size)),
@@ -32,6 +48,11 @@ export function collectionTipText(info: CollectionInfo): string {
   ];
   if (s.capped) lines.push(T.capped);
   return lines.join("\n");
+}
+
+/** The tooltip of a database: its statistics, or that the account may not read them. */
+export function databaseTip(stats: DbStats | null): TipAnswer {
+  return { text: databaseTipText(stats), keep: true };
 }
 
 /** The tooltip lines of a database: its statistics, or that the account may not read them. */
@@ -83,13 +104,23 @@ interface Read {
   done: boolean;
 }
 
+/** The lines of a tooltip with a name above its statistics; nothing more when they are empty. */
+export function tipLabel(name: string, text: string | null): string {
+  const shown = visibleName(name);
+  if (text === null) return `${shown}\n${T.loading}`;
+  return text === "" ? shown : `${shown}\n${text}`;
+}
+
 /**
  * Statistics for a tooltip, read only when the pointer rests on its row: `enter` when the
  * pointer comes in (once per entry, not per move), `leave` when it goes. The read starts
  * after the tooltip's own delay, so passing over rows reads nothing; one read at a time;
- * leaving stops it on the server (`cancel`) and drops its answer. An answer is kept
- * {@link STATS_TIP_TTL_MS} (the next hover shows it at once, without a read); an error is
- * shown, not kept. `text(key)`: what the tooltip of `key` says now, `null` before any read.
+ * leaving stops it on the server (`cancel`) and drops its answer. A complete answer is kept
+ * {@link STATS_TIP_TTL_MS} (the next hover shows it at once, without a read); an error, or
+ * an answer that says a part failed, is shown, not kept. A read cancelled by something else
+ * (the collection's tab: close, Stop, a new query) is asked again once, then the tooltip
+ * shows no statistics. `text(key)`: what the tooltip of `key` says now, `null` before an
+ * answer ("" for none).
  */
 export function useStatsTip() {
   const [shown, setShown] = useState<{ key: string; text: string } | null>(null);
@@ -106,7 +137,7 @@ export function useStatsTip() {
   }, []);
 
   const enter = useCallback(
-    (key: string, read: () => Promise<string>, cancel: () => void) => {
+    (key: string, read: () => Promise<TipAnswer>, cancel: () => void) => {
       if (current.current === key) return;
       stop();
       current.current = key;
@@ -115,24 +146,30 @@ export function useStatsTip() {
         setShown({ key, text: known });
         return;
       }
-      setShown({ key, text: T.loading });
-      timer.current = setTimeout(() => {
-        timer.current = null;
+      setShown(null);
+      const start = (retries: number) => {
         const r: Read = { key, cancel, done: false };
         reading.current = r;
         read().then(
-          (text) => {
+          (answer) => {
             r.done = true;
-            remember(key, text);
-            if (current.current === key) setShown({ key, text });
+            if (answer.keep) remember(key, answer.text);
+            if (current.current === key) setShown({ key, text: answer.text });
           },
           (e: unknown) => {
             r.done = true;
+            // Left meanwhile (this read was stopped on purpose), or another read since.
+            if (current.current !== key || reading.current !== r) return;
             const err = toAppError(e);
-            if (current.current !== key || err.kind === "cancelled") return;
-            setShown({ key, text: T.failed(err.message) });
+            if (err.kind !== "cancelled") setShown({ key, text: T.failed(visibleName(err.message)) });
+            else if (retries > 0) start(retries - 1);
+            else setShown({ key, text: "" });
           },
         );
+      };
+      timer.current = setTimeout(() => {
+        timer.current = null;
+        start(1);
       }, TOOLTIP_DELAY_MS);
     },
     [stop],
