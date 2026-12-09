@@ -3,8 +3,8 @@
 // driver/{mod,tls,meta,query,dml,keyvalue}.rs and import/{mod,tableplus}.rs.
 // Pinned by types.shape.test.ts.
 
-export type DriverKind = "postgres" | "mySql" | "mariaDb" | "sqlite" | "sqlServer" | "mongoDb" | "redis";
-export type Dialect = "postgres" | "mySql" | "sqlite" | "sqlServer";
+export type DriverKind = "postgres" | "mySql" | "mariaDb" | "sqlite" | "sqlServer" | "clickHouse" | "mongoDb" | "redis";
+export type Dialect = "postgres" | "mySql" | "sqlite" | "sqlServer" | "clickHouse";
 export type EnvTag = "local" | "dev" | "staging" | "prod";
 export type PasswordMode = "keyring" | "ask" | "none";
 /**

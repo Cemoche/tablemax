@@ -21,6 +21,7 @@ import { useChrome } from "./chrome";
 import { useConnections } from "./connections";
 import { useConsoleRuns } from "./consoleRuns";
 import { useDiagramGraphs } from "./diagramGraphs";
+import { useDiagramViews } from "./diagramViews";
 import { useFlags } from "./flags";
 import { type GridView, type TrailEntry, useGridViews } from "./gridViews";
 import { type StructureCommit, setTabLookup, usePendingChanges } from "./pendingChanges";
@@ -425,6 +426,8 @@ const reconnecting = new Map<string, Promise<void>>();
 export const STRUCTURE_EDITING: Record<Dialect, boolean> = {
   // SQL Server (plan 2026-12-08 SQL Server step 1): its structure is read-only.
   sqlServer: false,
+  // ClickHouse (plan 2026-12-08 ClickHouse step 1): read-only structure.
+  clickHouse: false,
   // Task 8
   postgres: false,
   // Task 9
@@ -434,10 +437,49 @@ export const STRUCTURE_EDITING: Record<Dialect, boolean> = {
 };
 
 /** Dialects whose connection moves to another database of the server (the others use the schema). */
-const SWITCHES_DATABASE: Record<Dialect, boolean> = { postgres: true, mySql: false, sqlite: false, sqlServer: true };
+const SWITCHES_DATABASE: Record<Dialect, boolean> = {
+  postgres: true,
+  mySql: false,
+  sqlite: false,
+  sqlServer: true,
+  // ClickHouse databases are schemas of one session (spec): no switch.
+  clickHouse: false,
+};
+
+/** Nothing offered: the base an allowlist is written over, so a new capability starts off. */
+const noCapabilities: Capabilities = {
+  keyValue: false,
+  sqlEditor: false,
+  gridEditing: false,
+  routines: false,
+  ddl: false,
+  foreignKeys: false,
+  documents: false,
+  databaseSwitch: false,
+  throughput: false,
+  structureEditing: false,
+  boards: false,
+  diagrams: false,
+  users: false,
+  processes: false,
+};
+
+/**
+ * ClickHouse (mirror of `driver::capabilities(ClickHouse)`, an allowlist over nothing): the SQL
+ * editor, DDL text and the byte counter. Grid editing, structure editing, diagrams, boards,
+ * users, processes, routines, foreign keys and the database switch stay off, and so does
+ * any capability a later plan adds until a ClickHouse task turns it on here AND in Rust.
+ */
+export const clickHouseCapabilities: Capabilities = {
+  ...noCapabilities,
+  sqlEditor: true,
+  ddl: true,
+  throughput: true,
+};
 
 /** The capabilities of a SQL connection of `dialect` (mirror of `driver::capabilities`). */
 export function sqlCapabilities(dialect: Dialect): Capabilities {
+  if (dialect === "clickHouse") return { ...clickHouseCapabilities };
   return {
     keyValue: false,
     sqlEditor: true,
@@ -502,6 +544,9 @@ export const keyValueCapabilities: Capabilities = {
  * dialect nor a known driver).
  */
 export function capabilitiesOf(w: Pick<Workspace, "capabilities" | "dialect" | "kind">): Capabilities {
+  // A ClickHouse workspace (restored from the session, or reported by the backend) without
+  // its experimental flag offers nothing: no entry point, whatever it reported.
+  if ((w.kind === "clickHouse" || w.dialect === "clickHouse") && !useFlags.getState().clickhouse) return { ...noCapabilities };
   if (w.capabilities) return w.capabilities;
   if (w.dialect) return sqlCapabilities(w.dialect);
   return w.kind === "redis" ? keyValueCapabilities : documentCapabilities;
@@ -572,6 +617,9 @@ export function defaultSchema(
       return pick("main") ?? schemas[0] ?? null;
     case "sqlServer":
       return pick("dbo") ?? schemas[0] ?? null;
+    case "clickHouse":
+      // Databases play the schemas' part: the connection's database, else `default`.
+      return pick(database) ?? pick("default") ?? schemas[0] ?? null;
     default:
       return schemas[0] ?? null;
   }
@@ -987,8 +1035,9 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
       // the board it showed is forgotten (boardDocs).
       useBoardRuns.getState().drop(t.id);
       useBoardDocs.getState().drop(t.id);
-      // ER diagrams: the graph a diagram tab read goes with it.
+      // ER diagrams: the graph a diagram tab read goes with it, and its layout and view.
       useDiagramGraphs.getState().drop(t.id);
+      useDiagramViews.getState().dropView(t.id);
     }
     set((s) => {
       const idx = s.workspaces.findIndex((w) => w.id === id);
@@ -1022,8 +1071,10 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
     useBoardRuns.getState().drop(tabId);
     useBoardDocs.getState().drop(tabId);
     // ER diagrams: the graph a diagram tab read goes with it (a database switch and a
-    // reconnect on another database close diagram tabs through here too).
+    // reconnect on another database close diagram tabs through here too), and its layout
+    // and view.
     useDiagramGraphs.getState().drop(tabId);
+    useDiagramViews.getState().dropView(tabId);
     update(wsId, (w) => withoutTab(w, tabId));
   };
 
@@ -1327,6 +1378,9 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
     },
 
     openQueryTab: (wsId, sql = "") => {
+      // Fail closed: a ClickHouse workspace without its flag opens no query tab.
+      const target = get().workspaces.find((x) => x.id === wsId);
+      if (target?.kind === "clickHouse" && !canOpenQueryTab(capabilitiesOf(target))) return;
       const tabId = crypto.randomUUID();
       update(wsId, (w) => {
         const n = (queryCounters.get(wsId) ?? 0) + 1;

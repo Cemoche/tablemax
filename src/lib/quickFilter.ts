@@ -336,7 +336,7 @@ export function readRawCondition(
     throw e;
   }
   if (filters.length === 0) return sql;
-  if (dialect !== undefined && dialect !== "postgres" && filters.some((f) => f.op === "ilike")) {
+  if (dialect !== undefined && dialect !== "postgres" && dialect !== "clickHouse" && filters.some((f) => f.op === "ilike")) {
     return { kind: "error", message: strings.filters.ilikePostgresOnly(dialect), label: strings.filters.rawRead.useLike };
   }
   if (filters.length === 1 || combine === "and") return { kind: "bound", filters };
