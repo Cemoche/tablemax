@@ -323,6 +323,8 @@ describe("clickhouse", () => {
     expect(
       toInsert("clickHouse", { schema: null, name: "t" }, ["a"], [[{ t: "longText", v: { preview: "x", len: 9 } }]]),
     ).toContain("row 1 skipped");
+  });
+});
 
 /**
  * One case of `src-tauri/tests/fixtures/transfer/formats.json`, the file the export
@@ -366,7 +368,8 @@ describe("copy formats and export files (shared fixture)", () => {
   // 4. A NUL character is never written raw (it ends the statement for the sqlite3 shell
   // and the mysql client): it goes between the pieces of the literal, by the engine's own
   // means. PostgreSQL cannot store one: the export refuses the rows.
-  const NUL_IN_SQL: Record<Exclude<Dialect, "postgres">, string> = {
+  // ClickHouse has no export writer yet (Rust `Dialect::ClickHouse` comes with Task 3; the fixture has no case for it).
+  const NUL_IN_SQL: Record<Exclude<Dialect, "postgres" | "clickHouse">, string> = {
     sqlite: "' || char(0) || '",
     mySql: "' '\\0' '",
     sqlServer: "' + NCHAR(0) + N'",
