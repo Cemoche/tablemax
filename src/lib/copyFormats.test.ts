@@ -361,11 +361,17 @@ describe("copy formats and export files (shared fixture)", () => {
       .join("");
 
   // SQL files are replayed elsewhere, by tools that read them as text:
-  // 3. MySQL / MariaDB: the file starts with a header that says it is UTF-8, keeps the
-  // replaying session's sql_mode (the export puts it back at the end) and takes
-  // NO_BACKSLASH_ESCAPES out of it (the literals double `\`, as the copy).
+  // 3. MySQL / MariaDB: the file starts with a header that keeps the replaying session's
+  // sql_mode, time zone and client character sets (the export puts them back at the end),
+  // says the file is UTF-8 and its TIMESTAMPs UTC, and takes NO_BACKSLASH_ESCAPES out of the
+  // sql_mode (the literals double `\`, as the copy).
   const MYSQL_HEADER =
-    "SET NAMES utf8mb4;\nSET @__tablemax_sql_mode = @@SESSION.sql_mode;\nSET SESSION sql_mode = TRIM(BOTH ',' FROM REPLACE(CONCAT(',', @@SESSION.sql_mode, ','), ',NO_BACKSLASH_ESCAPES,', ','));\n\n";
+    "SET @__tablemax_sql_mode = @@SESSION.sql_mode, @__tablemax_time_zone = @@SESSION.time_zone, " +
+    "@__tablemax_character_set_client = @@SESSION.character_set_client, " +
+    "@__tablemax_character_set_results = @@SESSION.character_set_results, " +
+    "@__tablemax_collation_connection = @@SESSION.collation_connection;\n" +
+    "SET NAMES utf8mb4;\nSET SESSION time_zone = '+00:00';\n" +
+    "SET SESSION sql_mode = TRIM(BOTH ',' FROM REPLACE(CONCAT(',', @@SESSION.sql_mode, ','), ',NO_BACKSLASH_ESCAPES,', ','));\n\n";
   // 4. A NUL character is never written raw (it ends the statement for the sqlite3 shell
   // and the mysql client): it goes between the pieces of the literal, by the engine's own
   // means. PostgreSQL cannot store one: the export refuses the rows.

@@ -624,6 +624,9 @@ pub async fn export_start(
     confirmed: bool,
     on_event: Channel<TransferEvent>,
 ) -> AppResult<Option<TransferStart>> {
+    // The database the export is asked on: a switch while the dialog is open (#542) does
+    // not change what is exported.
+    let database = state.workspace_database(&workspace_id)?;
     export::check(&state, &workspace_id, &request, confirmed).await?;
     let (stem, kind) = export::suggested(&request);
     let Some(target) = dialog::pick_save(&app, &stem, kind).await? else {
@@ -633,7 +636,7 @@ pub async fn export_start(
         // A closed webview just drops the event; the job still ends and cleans up.
         let _ = on_event.send(event);
     });
-    export::start_export(&state, &workspace_id, request, target, sink)
+    export::start_export(&state, &workspace_id, request, database, target, sink)
         .await
         .map(Some)
 }

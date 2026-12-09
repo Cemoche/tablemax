@@ -94,6 +94,10 @@ pub const COMMIT_ALREADY_RUNNING: &str = "a commit is already running in this wo
 pub const RECONNECT_DURING_COMMIT: &str = "a commit is running in this workspace";
 /// A grid commit, a second reconnect or a new SQL session while the workspace reconnects.
 pub const RECONNECT_RUNNING: &str = "the workspace is reconnecting";
+/// A transfer job asked for on one database while the workspace switched to another, and
+/// the first one cannot be reconnected to by name (`SessionManager::open_job_session_on`).
+pub const DATABASE_SWITCHED: &str =
+    "the workspace switched to another database meanwhile: start the transfer again";
 
 /// How often a pending cancel is re-sent while the statement is still running.
 pub const CANCEL_RESEND_INTERVAL: Duration = Duration::from_millis(100);
@@ -1786,7 +1790,7 @@ impl SessionManager {
     }
 
     /// The workspace's switched-to database (`None`: the connection's own).
-    fn workspace_database(&self, workspace_id: &str) -> AppResult<Option<String>> {
+    pub fn workspace_database(&self, workspace_id: &str) -> AppResult<Option<String>> {
         let st = self.state();
         let ws = st
             .workspaces
@@ -2366,12 +2370,62 @@ impl SessionManager {
     /// close after this check cancels the job.
     pub async fn open_job_session(&self, workspace_id: &str) -> AppResult<Arc<dyn Session>> {
         let session = self.connect_sql(workspace_id, None).await?;
+        self.keep_job_session(workspace_id, session, false).await
+    }
+
+    /// [`Self::open_job_session`] on the database the workspace was on when the job was
+    /// asked for (`database`, read with [`Self::workspace_database`] before the file dialog
+    /// opened): a database switch meanwhile does not move the job. `None` is the
+    /// connection's own database: named from its config when the workspace has switched
+    /// since; `Invalid` ([`DATABASE_SWITCHED`]) when that database has no name to reconnect
+    /// to, or the workspace switches while the job's connection opens.
+    pub async fn open_job_session_on(
+        &self,
+        workspace_id: &str,
+        database: Option<&str>,
+    ) -> AppResult<Arc<dyn Session>> {
+        let named = match database {
+            Some(db) => Some(db.to_string()),
+            None => {
+                let st = self.state();
+                let ws = st
+                    .workspaces
+                    .get(workspace_id)
+                    .ok_or_else(|| workspace_not_found(workspace_id))?;
+                match (&ws.database, &ws.config.database) {
+                    (None, _) => None,
+                    (Some(_), Some(own)) if !own.trim().is_empty() => Some(own.clone()),
+                    (Some(_), _) => {
+                        return Err(AppError::new(ErrorKind::Invalid, DATABASE_SWITCHED));
+                    }
+                }
+            }
+        };
+        let session = self.connect_sql(workspace_id, named.as_deref()).await?;
+        self.keep_job_session(workspace_id, session, named.is_none())
+            .await
+    }
+
+    /// The job's connection, unless the workspace was closed or began to reconnect while it
+    /// opened (it may have gone through the tunnel the reconnect closes), or, for a job on
+    /// the connection's own database (`own_database`), switched database meanwhile: then
+    /// the connection is closed and refused.
+    async fn keep_job_session(
+        &self,
+        workspace_id: &str,
+        session: Arc<dyn Session>,
+        own_database: bool,
+    ) -> AppResult<Arc<dyn Session>> {
         let refused = match self.state().workspaces.get(workspace_id) {
             // Closed while we were connecting: the job must not get a live connection.
             None => Some(workspace_not_found(workspace_id)),
             // It may have gone through the tunnel the reconnect is closing.
             Some(ws) if ws.reconnecting => {
                 Some(AppError::new(ErrorKind::Invalid, RECONNECT_RUNNING))
+            }
+            // It may have opened on the database the workspace switched to.
+            Some(ws) if own_database && ws.database.is_some() => {
+                Some(AppError::new(ErrorKind::Invalid, DATABASE_SWITCHED))
             }
             Some(_) => None,
         };

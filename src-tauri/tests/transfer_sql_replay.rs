@@ -348,8 +348,11 @@ async fn mysql_footer_gives_the_session_its_sql_mode_back() {
                     )
                     .await
                     .unwrap();
+                    conn.query_drop("SET time_zone = '+02:00'").await.unwrap();
                 }
                 let before = sql_mode(&mut conn).await;
+                let zone_before: Option<String> =
+                    conn.query_first("SELECT @@SESSION.time_zone").await.unwrap();
                 let (file, _, footer) = exported_in_parts(rows_per_statement);
                 assert_eq!(footer, MYSQL_FOOTER, "{what}");
                 assert!(!footer.contains('\\') && !footer.contains('\0'), "{what}");
@@ -357,8 +360,11 @@ async fn mysql_footer_gives_the_session_its_sql_mode_back() {
 
                 assert!(canary_is_alive(&mut conn).await, "{what}: canary dropped");
                 assert_eq!(stored(&mut conn).await, expected(), "{what}");
-                // The very mode the session had, and no variable left behind.
+                // The very mode and time zone the session had, and no variable left behind.
                 assert_eq!(sql_mode(&mut conn).await, before, "{what}");
+                let zone_after: Option<String> =
+                    conn.query_first("SELECT @@SESSION.time_zone").await.unwrap();
+                assert_eq!(zone_after, zone_before, "{what}");
                 assert_eq!(saved_mode(&mut conn).await, None, "{what}");
                 conn.disconnect().await.unwrap();
             }

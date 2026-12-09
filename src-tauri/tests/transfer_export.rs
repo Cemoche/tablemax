@@ -29,7 +29,9 @@ use tablemax_lib::secrets::MemorySecretStore;
 use tablemax_lib::ssh::known_hosts::KnownHosts;
 use tablemax_lib::store::{ConnectionConfig, ConnectionStore, EnvTag, PasswordMode};
 use tablemax_lib::transfer::export::{self, ExportFormat, ExportRequest, ExportSource};
-use tablemax_lib::transfer::formats::{CsvEncoder, CsvOptions, JsonArrayWriter, LineBreak};
+use tablemax_lib::transfer::formats::{
+    CsvEncoder, CsvOptions, JsonArrayWriter, LineBreak, MYSQL_FOOTER,
+};
 use tablemax_lib::transfer::jobs::{JobKind, TOO_MANY_JOBS};
 use tablemax_lib::transfer::{EventSink, MAX_JOBS_PER_WORKSPACE, TransferEvent, TransferStart};
 use tablemax_lib::value::CellValue;
@@ -353,8 +355,9 @@ impl Fx {
         target: &Path,
         sink: EventSink,
     ) -> AppResult<TransferStart> {
+        let database = self.mgr.workspace_database(&self.ws)?;
         export::check(&self.mgr, &self.ws, &req, false).await?;
-        export::start_export(&self.mgr, &self.ws, req, target.to_path_buf(), sink).await
+        export::start_export(&self.mgr, &self.ws, req, database, target.to_path_buf(), sink).await
     }
 
     /// Runs an export to its end: the final event (checked to be the only one), and the
@@ -861,6 +864,13 @@ async fn export_json_is_the_copy_format() {
 /// Replays an exported SQL file the way a client sends one: the whole text, several
 /// statements in one go.
 async fn replay(fx: &Fx, file: &str) {
+    replay_in(fx, None, &[], file).await;
+}
+
+/// [`replay`] on a client whose current database is `database` (MySQL / MariaDB; the
+/// test's schema when `None`), after running `setup` in its session; returns what `after`
+/// reads in that session once the file ran (MySQL / MariaDB: `SELECT` of one row).
+async fn replay_in(fx: &Fx, database: Option<&str>, setup: &[&str], file: &str) -> Vec<String> {
     match fx.kind {
         DriverKind::Postgres => {
             let p = fx.params.as_ref().unwrap();
@@ -878,6 +888,7 @@ async fn replay(fx: &Fx, file: &str) {
                 .unwrap_or_else(|e| panic!("{:?}: replay: {e}", fx.kind));
             drop(client);
             let _ = task.await;
+            Vec::new()
         }
         DriverKind::MySql | DriverKind::MariaDb => {
             let p = fx.params.as_ref().unwrap();
@@ -886,18 +897,30 @@ async fn replay(fx: &Fx, file: &str) {
                 .tcp_port(p.port)
                 .user(Some(p.user.clone()))
                 .pass(p.password.clone())
-                .db_name(Some(fx.schema.clone()))
+                .db_name(Some(database.unwrap_or(&fx.schema).to_string()))
                 .prefer_socket(false);
             let mut conn = mysql_async::Conn::new(opts).await.unwrap();
+            for sql in setup {
+                conn.query_drop(*sql).await.unwrap();
+            }
             conn.query_drop(file)
                 .await
                 .unwrap_or_else(|e| panic!("{:?}: replay: {e}", fx.kind));
+            let session: Option<(String, String, String)> = conn
+                .query_first(
+                    "SELECT @@SESSION.time_zone, @@SESSION.character_set_client, @@SESSION.sql_mode",
+                )
+                .await
+                .unwrap();
             conn.disconnect().await.unwrap();
+            let (tz, charset, mode) = session.unwrap();
+            vec![tz, charset, mode]
         }
         _ => {
             let c = rusqlite::Connection::open(fx.path.as_ref().unwrap()).unwrap();
             c.execute_batch(file)
                 .unwrap_or_else(|e| panic!("{:?}: replay: {e}", fx.kind));
+            Vec::new()
         }
     }
 }
@@ -957,7 +980,7 @@ async fn export_sql_round_trips() {
         assert!(sql.contains("DROP TABLE IF EXISTS "), "{k:?}");
         if matches!(fx.kind, DriverKind::MySql | DriverKind::MariaDb) {
             // The session's sql_mode is given back at the end of a complete file.
-            assert!(sql.ends_with("SET @__tablemax_sql_mode = NULL;\n"), "{k:?}: {sql}");
+            assert!(sql.ends_with(MYSQL_FOOTER), "{k:?}: {sql}");
         }
         // The file drops the table, creates it again and fills it: the same rows.
         replay(&fx, &sql).await;
@@ -1337,4 +1360,388 @@ async fn export_to_a_folder_it_cannot_write_fails_cleanly() {
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
     assert!(names_in(&dir).is_empty());
     assert_eq!(fx.mgr.transfers().running(&fx.ws), 0);
+}
+
+// ---------------------------------------------------------------------------------------
+// Review of #533: keys, table names, time zones, generated columns, views, database switch
+// ---------------------------------------------------------------------------------------
+
+/// 1,000 selected rows of a two-column key: within SQLite's expression depth (the keys of
+/// one statement are bounded), on every engine.
+#[tokio::test]
+async fn export_rows_by_a_two_column_key() {
+    for fx in all_fixtures().await {
+        let k = fx.kind;
+        fx.seed_big().await;
+        let pair = fx.q("pair");
+        let int = fx.pick("integer", "int", "INTEGER");
+        fx.run(&format!(
+            "CREATE TABLE {pair} (a {int} NOT NULL, b {int} NOT NULL, v {}, PRIMARY KEY (a, b))",
+            fx.pick("text", "varchar(20)", "TEXT")
+        ))
+        .await;
+        let concat = fx.pick("'v' || id", "CONCAT('v', id)", "'v' || id");
+        fx.run(&format!(
+            "INSERT INTO {pair} SELECT id, id % 7, {concat} FROM {} WHERE id <= 1000",
+            fx.q("big")
+        ))
+        .await;
+        let keys: Vec<RowKey> = (1..=1000)
+            .map(|i: i64| {
+                RowKey(vec![
+                    ("a".into(), CellValue::Int(i)),
+                    ("b".into(), CellValue::Int(i % 7)),
+                ])
+            })
+            .collect();
+        let target = fx.target("pair.csv");
+        let (last, _) = fx
+            .export(
+                ExportRequest {
+                    source: ExportSource::Rows {
+                        object: fx.obj("pair"),
+                        columns: s(&["a", "v"]),
+                        keys,
+                    },
+                    format: csv_lf(""),
+                },
+                &target,
+            )
+            .await;
+        assert_eq!(finished_rows(&last), 1000, "{k:?}: {last:?}");
+        assert!(notes(&last).is_empty(), "{k:?}");
+        let want: String = std::iter::once("a,v\n".to_string())
+            .chain((1..=1000).map(|i| format!("{i},v{i}\n")))
+            .collect();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), want, "{k:?}");
+    }
+}
+
+/// A key whose loaded value can find another row (MySQL / MariaDB FLOAT shown rounded,
+/// SQLite without type affinity) is refused before anything is written, instead of
+/// exporting the wrong row.
+#[tokio::test]
+async fn selected_rows_by_a_loose_key_are_refused() {
+    for fx in all_fixtures().await {
+        let k = fx.kind;
+        let (create, rows, loaded) = match fx.kind {
+            DriverKind::MySql | DriverKind::MariaDb => (
+                "(k FLOAT PRIMARY KEY, v varchar(5))",
+                "(123456.789, 'a'), (123457, 'b')",
+                // What the grid shows (and loads) for row 'a'.
+                CellValue::Float(123457.0),
+            ),
+            DriverKind::Sqlite => ("(k PRIMARY KEY, v TEXT)", "(42, 'a'), ('42', 'b')", CellValue::Int(42)),
+            _ => continue,
+        };
+        let t = fx.q("loose");
+        fx.run(&format!("CREATE TABLE {t} {create}")).await;
+        fx.run(&format!("INSERT INTO {t} VALUES {rows}")).await;
+        let req = ExportRequest {
+            source: ExportSource::Rows {
+                object: fx.obj("loose"),
+                columns: vec![],
+                keys: vec![RowKey(vec![("k".into(), loaded)])],
+            },
+            format: csv_lf(""),
+        };
+        let e = export::check(&fx.mgr, &fx.ws, &req, false).await.unwrap_err();
+        assert_eq!(
+            (e.kind, e.message.as_str()),
+            (ErrorKind::Invalid, tablemax_lib::driver::query::UNRELIABLE_KEY),
+            "{k:?}"
+        );
+        // The whole table (or a filter) still exports.
+        let text = fx
+            .export_text(
+                ExportRequest {
+                    source: fx.table("loose", &["v"]),
+                    format: csv_lf(""),
+                },
+                "loose.csv",
+            )
+            .await;
+        assert_eq!(text, "v\na\nb\n", "{k:?}");
+    }
+}
+
+/// DROP TABLE, CREATE TABLE and INSERT name the same table: replayed by a client whose
+/// current database is another one, a MySQL / MariaDB file never touches the source table
+/// (as mysqldump's). PostgreSQL files name the schema everywhere (its DDL does); SQLite
+/// files name the table bare everywhere (its DDL does).
+#[tokio::test]
+async fn sql_file_names_one_table_everywhere() {
+    for fx in all_fixtures().await {
+        let k = fx.kind;
+        fx.seed_items().await;
+        let sql = fx
+            .export_text(
+                ExportRequest {
+                    source: fx.table("items", &[]),
+                    format: ExportFormat::Sql {
+                        table: None,
+                        rows_per_statement: 2,
+                        drop_table: true,
+                        create_table: true,
+                    },
+                },
+                "items.sql",
+            )
+            .await;
+        match fx.kind {
+            DriverKind::Postgres => {
+                let q = fx.q("items");
+                assert!(sql.contains(&format!("DROP TABLE IF EXISTS {q};")), "{k:?}");
+                assert!(sql.contains(&format!("INSERT INTO {q} (")), "{k:?}");
+            }
+            DriverKind::Sqlite => {
+                assert!(sql.contains("DROP TABLE IF EXISTS \"items\";"), "{k:?}: {sql}");
+                assert!(sql.contains("INSERT INTO \"items\" ("), "{k:?}");
+                assert!(!sql.contains("\"main\"."), "{k:?}");
+            }
+            _ => {
+                assert!(sql.contains("DROP TABLE IF EXISTS `items`;"), "{k:?}: {sql}");
+                assert!(sql.contains("INSERT INTO `items` ("), "{k:?}");
+                assert!(!sql.contains(&format!("`{}`.", fx.schema)), "{k:?}");
+                // Replayed in another database of the same server.
+                let other = format!("{}_b", fx.schema);
+                fx.run(&format!("CREATE DATABASE `{other}` CHARACTER SET utf8mb4")).await;
+                let _drop_other = Cleanup {
+                    params: fx.params.clone().unwrap(),
+                    sql: format!("DROP DATABASE IF EXISTS `{other}`"),
+                };
+                replay_in(&fx, Some(other.as_str()), &[], &sql).await;
+                let count = |db: &str| format!("SELECT COUNT(*) FROM `{db}`.`items`");
+                assert_eq!(fx.query(&count(&fx.schema)).await.rows[0][0], CellValue::Int(6), "{k:?}: the source table");
+                assert_eq!(fx.query(&count(&other)).await.rows[0][0], CellValue::Int(6), "{k:?}: the copy");
+            }
+        }
+    }
+}
+
+/// MySQL / MariaDB `TIMESTAMP` values are written in UTC and the file says so: replayed in
+/// a session with another time zone they are the same instants. The session gets its time
+/// zone, client character set and sql_mode back at the end of the file.
+#[tokio::test]
+async fn mysql_timestamps_replay_in_any_time_zone() {
+    for fx in all_fixtures().await {
+        if !matches!(fx.kind, DriverKind::MySql | DriverKind::MariaDb) {
+            continue;
+        }
+        let k = fx.kind;
+        let t = fx.q("tz");
+        fx.run(&format!(
+            "CREATE TABLE {t} (id int PRIMARY KEY, ts TIMESTAMP(3) NULL, dt DATETIME NULL)"
+        ))
+        .await;
+        fx.run(&format!(
+            "INSERT INTO {t} VALUES (1, FROM_UNIXTIME(1748779200.123), '2025-06-01 12:00:00'), \
+             (2, FROM_UNIXTIME(1), NULL), (3, NULL, NULL)"
+        ))
+        .await;
+        let instants = format!("SELECT id, UNIX_TIMESTAMP(ts), dt FROM {t} ORDER BY id");
+        let before = fx.query(&instants).await.rows;
+        let sql = fx
+            .export_text(
+                ExportRequest {
+                    source: fx.table("tz", &[]),
+                    format: ExportFormat::Sql {
+                        table: None,
+                        rows_per_statement: 1,
+                        drop_table: true,
+                        create_table: true,
+                    },
+                },
+                "tz.sql",
+            )
+            .await;
+        assert!(sql.contains("'2025-06-01 12:00:00.123'"), "{k:?}: written in UTC: {sql}");
+        let session = replay_in(
+            &fx,
+            None,
+            &[
+                "SET time_zone = '+02:00'",
+                "SET NAMES latin1",
+                "SET SESSION sql_mode = CONCAT(@@SESSION.sql_mode, ',NO_BACKSLASH_ESCAPES')",
+            ],
+            &sql,
+        )
+        .await;
+        assert_eq!(fx.query(&instants).await.rows, before, "{k:?}: the same instants");
+        assert_eq!(session[0], "+02:00", "{k:?}: time zone given back");
+        assert_eq!(session[1], "latin1", "{k:?}: client character set given back");
+        assert!(session[2].contains("NO_BACKSLASH_ESCAPES"), "{k:?}: sql_mode given back");
+    }
+}
+
+/// Generated columns are left out of the INSERTs, identity values are kept (PostgreSQL:
+/// `OVERRIDING SYSTEM VALUE`), and the table the file creates goes on numbering after them.
+#[tokio::test]
+async fn generated_and_identity_columns_replay() {
+    for fx in all_fixtures().await {
+        let k = fx.kind;
+        let t = fx.q("gen");
+        let create = match fx.kind {
+            DriverKind::Postgres => format!(
+                "CREATE TABLE {t} (id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY, a int, \
+                 g int GENERATED ALWAYS AS (a * 2) STORED)"
+            ),
+            DriverKind::MySql | DriverKind::MariaDb => format!(
+                "CREATE TABLE {t} (id int AUTO_INCREMENT PRIMARY KEY, a int, \
+                 g int AS (a * 2) STORED, v int AS (a + 1) VIRTUAL)"
+            ),
+            _ => format!(
+                "CREATE TABLE {t} (id INTEGER PRIMARY KEY, a INT, \
+                 g INT GENERATED ALWAYS AS (a * 2) STORED, v INT AS (a + 1) VIRTUAL)"
+            ),
+        };
+        fx.run(&create).await;
+        fx.run(&format!("INSERT INTO {t} (a) VALUES (10), (20)")).await;
+        fx.run(&format!("DELETE FROM {t} WHERE a = 10")).await;
+        fx.run(&format!("INSERT INTO {t} (a) VALUES (30)")).await;
+        let before = rows_json(&fx, "gen").await;
+        let sql = fx
+            .export_text(
+                ExportRequest {
+                    source: fx.table("gen", &[]),
+                    format: ExportFormat::Sql {
+                        table: None,
+                        rows_per_statement: 5,
+                        drop_table: true,
+                        create_table: true,
+                    },
+                },
+                "gen.sql",
+            )
+            .await;
+        let insert = sql.lines().find(|l| l.starts_with("INSERT INTO")).unwrap();
+        assert!(!insert.contains(&tablemax_lib::driver::sql::quote_ident(fx.d(), "g")), "{k:?}: {insert}");
+        replay(&fx, &sql).await;
+        assert_eq!(rows_json(&fx, "gen").await, before, "{k:?}: the same rows, ids kept");
+        // The next generated id follows the rows the file brought back.
+        fx.run(&format!("INSERT INTO {t} (a) VALUES (40)")).await;
+        let rs = fx.query(&format!("SELECT id FROM {t} WHERE a = 40")).await;
+        let id = match &rs.rows[0][0] {
+            CellValue::Int(n) => *n,
+            other => panic!("{other:?}"),
+        };
+        assert!(id > 3, "{k:?}: the new row got id {id}, which a replayed row may hold");
+    }
+}
+
+/// What a SQL file could not replay faithfully is refused before anything is written: DROP
+/// or CREATE of a view (its INSERTs would write into the base tables), a view's INSERTs
+/// with no table named, CREATE TABLE of a PostgreSQL table whose column takes a sequence.
+#[tokio::test]
+async fn sql_structure_of_views_and_sequences_is_refused() {
+    use tablemax_lib::transfer::export::{SEQUENCE_DDL, VIEW_STRUCTURE, VIEW_TARGET};
+    for fx in all_fixtures().await {
+        let k = fx.kind;
+        fx.seed_items().await;
+        fx.run(&format!(
+            "CREATE VIEW {} AS SELECT id, name FROM {} WHERE id > 1",
+            fx.q("v_items"),
+            fx.q("items")
+        ))
+        .await;
+        let sql = |table: Option<ObjectRef>, drop: bool, create: bool| ExportFormat::Sql {
+            table,
+            rows_per_statement: 1,
+            drop_table: drop,
+            create_table: create,
+        };
+        assert_eq!(refusal(&fx, sql(None, true, true), "v_items").await, VIEW_STRUCTURE, "{k:?}");
+        assert_eq!(refusal(&fx, sql(None, false, false), "v_items").await, VIEW_TARGET, "{k:?}");
+        let copy = ObjectRef {
+            schema: None,
+            name: "items_copy".into(),
+        };
+        for format in [sql(Some(copy), false, false), csv_lf(""), ExportFormat::Json {}] {
+            let req = ExportRequest {
+                source: fx.table("v_items", &[]),
+                format,
+            };
+            export::check(&fx.mgr, &fx.ws, &req, false)
+                .await
+                .unwrap_or_else(|e| panic!("{k:?}: {e:?}"));
+        }
+        if fx.kind == DriverKind::Postgres {
+            fx.run(&format!("CREATE TABLE {} (id serial PRIMARY KEY, a int)", fx.q("ser"))).await;
+            assert_eq!(refusal(&fx, sql(None, true, true), "ser").await, SEQUENCE_DDL, "{k:?}");
+            let req = ExportRequest {
+                source: fx.table("ser", &[]),
+                format: sql(None, false, false),
+            };
+            export::check(&fx.mgr, &fx.ws, &req, false).await.unwrap();
+        }
+        assert!(names_in(fx.out.path()).is_empty(), "{k:?}");
+    }
+}
+
+/// Why `export::check` refuses the export of `object` in `format`.
+async fn refusal(fx: &Fx, format: ExportFormat, object: &str) -> String {
+    let req = ExportRequest {
+        source: fx.table(object, &[]),
+        format,
+    };
+    export::check(&fx.mgr, &fx.ws, &req, false)
+        .await
+        .unwrap_err()
+        .message
+}
+
+/// #542: the workspace switches database while the save dialog is open. The export reads
+/// the database it was asked on, not the same-named table of the new one.
+#[tokio::test]
+async fn database_switch_during_the_dialog_does_not_change_the_export() {
+    for url in pg_urls() {
+        let fx = server_fixture(&url, DriverKind::Postgres).await;
+        let p = fx.params.clone().unwrap();
+        let other_db = unique_schema();
+        fx.run(&format!("CREATE DATABASE \"{other_db}\"")).await;
+        let _drop_db = Cleanup {
+            params: p.clone(),
+            sql: format!("DROP DATABASE IF EXISTS \"{other_db}\" WITH (FORCE)"),
+        };
+        let t = fx.q("same");
+        fx.run(&format!("CREATE TABLE {t} (id int PRIMARY KEY, v text)")).await;
+        fx.run(&format!("INSERT INTO {t} VALUES (1, 'asked')")).await;
+        let mut other_params = p.clone();
+        other_params.database = Some(other_db.clone());
+        let other = connect_postgres(&other_params).await.unwrap();
+        for sql in [
+            format!("CREATE SCHEMA \"{}\"", fx.schema),
+            format!("CREATE TABLE {t} (id int PRIMARY KEY, v text)"),
+            format!("INSERT INTO {t} VALUES (2, 'other')"),
+        ] {
+            other.execute(&sql).await.unwrap();
+        }
+        other.close().await.unwrap();
+
+        // `export_start`: the database read before the dialog, then the switch.
+        let req = ExportRequest {
+            source: fx.table("same", &[]),
+            format: csv_lf(""),
+        };
+        let database = fx.mgr.workspace_database(&fx.ws).unwrap();
+        export::check(&fx.mgr, &fx.ws, &req, false).await.unwrap();
+        fx.mgr.switch_database(&fx.ws, &other_db).await.unwrap();
+        let target = fx.target("same.csv");
+        let (sink, mut rx) = collector();
+        export::start_export(&fx.mgr, &fx.ws, req, database, target.clone(), sink)
+            .await
+            .unwrap();
+        let last = loop {
+            let e = tokio::time::timeout(WAIT, rx.recv()).await.unwrap().unwrap();
+            if !matches!(e, TransferEvent::Progress { .. }) {
+                break e;
+            }
+        };
+        assert_eq!(finished_rows(&last), 1, "{last:?}");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "id,v\n1,asked\n");
+        // Back on its own database before the cleanup drops the other one.
+        let own = p.database.clone().unwrap();
+        fx.mgr.switch_database(&fx.ws, &own).await.unwrap();
+        fx.mgr.close_workspace(&fx.ws).await.unwrap();
+    }
 }
