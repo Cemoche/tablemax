@@ -12,6 +12,7 @@ const SCHEME: Record<DriverKind, string> = {
   mariaDb: "mariadb",
   sqlite: "sqlite",
   sqlServer: "sqlserver",
+  clickHouse: "clickhouse",
   mongoDb: "mongodb",
   redis: "redis",
 };
@@ -32,6 +33,7 @@ const DEFAULT_PORT: Record<DriverKind, number> = {
   mariaDb: 3306,
   sqlite: 0,
   sqlServer: 1433,
+  clickHouse: 8123,
   mongoDb: 27017,
   redis: 6379,
 };
@@ -49,6 +51,7 @@ function verifyCaWarning(kind: DriverKind): string | null {
       return strings.sqlServer.url.verifyCa;
     case "postgres":
     case "sqlite":
+    case "clickHouse":
     case "mongoDb":
     case "redis":
       return null;

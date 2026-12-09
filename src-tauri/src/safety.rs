@@ -8,6 +8,9 @@ pub use crate::store::SafeMode;
 use crate::store::{ConnectionConfig, EnvTag};
 
 mod side_effects;
+mod tsql;
+
+pub use tsql::sql_server_single_dml;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -77,6 +80,13 @@ pub fn needs_confirmation(mode: SafeMode, classes: &[StatementClass]) -> Vec<usi
 ///   (a skipped comment may nest another) or a version of more than five digits (the
 ///   sixth is code for MySQL, version for MariaDB) is a `Write`.
 ///
+/// SQL Server is read by its own module ([`tsql`]): there `sql` is a whole batch, in
+/// which statements follow each other without a `;`, so the rule is stricter (only
+/// `SELECT` and `WITH`, and no word that starts another statement anywhere). **For SQL
+/// Server a `Read` may be several statements** (`select 1 select 2`, `select 1;
+/// select 2`), each of them a read: "one statement" is not part of the answer there, and
+/// a caller that needs it (a row stream, a widget) has to check it another way.
+///
 /// Limit: functions are known by name only. A `SELECT` calling a user-defined function
 /// that writes, or a function of an extension that is not in the list, is still a `Read`.
 pub fn classify(dialect: Dialect, sql: &str) -> StatementClass {
@@ -84,6 +94,9 @@ pub fn classify(dialect: Dialect, sql: &str) -> StatementClass {
     // syntax error on others, and never belongs in a statement.
     if sql.contains('\0') {
         return StatementClass::Write;
+    }
+    if dialect == Dialect::SqlServer {
+        return tsql::classify(sql);
     }
     let readings = lexings(dialect);
     // Fail closed: a dialect with no reading has no reads.
@@ -317,8 +330,13 @@ fn lexings(dialect: Dialect) -> &'static [Lexing] {
         Dialect::Postgres => PG,
         Dialect::MySql => MYSQL,
         Dialect::Sqlite => SQLITE,
-        // Provisional: no T-SQL reading yet, so every statement is a write (`classify`).
+        // T-SQL has its own reader (`tsql`, for `classify` only). This lexer has no
+        // T-SQL reading, so what is built on it (`star_outside_count`,
+        // `one_statement_starting_with`, `single_expression`) still fails closed.
         Dialect::SqlServer => &[],
+        // Provisional too (ClickHouse plan, Task 4 writes its lexer): every statement is a
+        // write, every board query and DDL fragment is refused.
+        Dialect::ClickHouse => &[],
     }
 }
 
@@ -637,8 +655,9 @@ fn calls_side_effect_function(dialect: Dialect, toks: &[Tok]) -> bool {
                         Dialect::Postgres => listed(name) || starts_unicode_quoted(&toks[i..]),
                         Dialect::MySql => name == "NEXTVAL",
                         Dialect::Sqlite => false,
-                        // No list yet: fails closed, like `side_effects::is_listed`.
-                        Dialect::SqlServer => true,
+                        // Never reached (`lexings` has no T-SQL or ClickHouse reading);
+                        // closed.
+                        Dialect::SqlServer | Dialect::ClickHouse => true,
                     })
         }
         _ => false,
@@ -1947,27 +1966,129 @@ mod tests {
         );
     }
 
+    /// The baseline before SQL Server had a reader was "every statement is a write".
+    /// With the reader (`tsql`, where the corpus is), what it does not read for certain
+    /// as a read still is one, and what is built on the shared lexer stays closed.
     #[test]
-    fn sql_server_is_write_until_classified() {
-        // No T-SQL reading yet: every statement, even a plain SELECT, is a write.
+    fn sql_server_is_a_write_unless_read_for_certain() {
         check(
             &[Dialect::SqlServer],
             &[
-                "select 1",
-                "SELECT * FROM [t]",
                 "show tables",
                 "explain select 1",
+                "values (1)",
                 "",
                 "select 1 drop table t",
+                "select 1\0",
+                "select [x",
+                "select pr\u{e9}nom from t",
+                "sp_who",
+            ],
+            Write,
+        );
+        for sql in ["select 1 drop table t", "select [x", "sp_who"] {
+            assert_eq!(
+                needs_confirmation(
+                    SafeMode::ConfirmWrites,
+                    &[classify(Dialect::SqlServer, sql)]
+                ),
+                vec![0],
+                "{sql:?}"
+            );
+        }
+        check(&[Dialect::SqlServer], &["select 1", "SELECT * FROM [t]"], Read);
+        // Not opened by the reader: metrics board widgets, DDL fragments, `*` checks.
+        assert!(!one_statement_starting_with(
+            Dialect::SqlServer,
+            "SELECT 1",
+            &["SELECT"],
+            &[]
+        ));
+        assert!(single_expression(Dialect::SqlServer, "0").is_err());
+        assert!(star_outside_count(Dialect::SqlServer, "select 1"));
+    }
+
+    #[test]
+    fn clickhouse_is_write_until_lexed() {
+        // Pinned for good (ClickHouse plan, Task 3): what is a write here today must stay a
+        // write once Task 4 gives ClickHouse its lexer. Only add to this list.
+        let ch = Dialect::ClickHouse;
+        check(
+            &[ch],
+            &[
+                "",
+                "INSERT INTO t SELECT * FROM numbers(10)",
+                "INSERT INTO t FORMAT TabSeparated",
+                "ALTER TABLE t UPDATE x = 1 WHERE 1",
+                "ALTER TABLE t DELETE WHERE 1",
+                "DELETE FROM t WHERE 1",
+                "OPTIMIZE TABLE t FINAL",
+                "SYSTEM DROP DNS CACHE",
+                "KILL QUERY WHERE 1",
+                "SELECT * FROM t INTO OUTFILE 'f'",
+                "SET max_threads = 1",
+                "USE db",
+                "TRUNCATE TABLE t",
+                "DROP TABLE t",
+                "CREATE TABLE t (x UInt8) ENGINE = Memory",
+                "RENAME TABLE a TO b",
+                "EXCHANGE TABLES a AND b",
+                "DETACH TABLE t",
+                "GRANT SELECT ON *.* TO u",
+                "BACKUP TABLE t TO Disk('backups', 'x')",
+                "EXPLAIN INSERT INTO t SELECT 1",
+                "select 1; drop table t",
+                "select 1\0",
+                "SELECT 'unterminated",
+                "SELECT 1 /* unterminated",
             ],
             Write,
         );
         assert_eq!(
             needs_confirmation(
                 SafeMode::ConfirmWrites,
-                &[classify(Dialect::SqlServer, "select 1")]
+                &[classify(ch, "ALTER TABLE t DELETE WHERE 1")]
             ),
             vec![0]
         );
+    }
+
+    #[test]
+    fn clickhouse_reads_are_writes_until_task_4() {
+        // Provisional (no ClickHouse reading yet): even a plain SELECT is a write, and the
+        // helpers built on the lexer refuse everything. Task 4 replaces this test with
+        // `clickhouse_reads_and_writes`; `clickhouse_is_write_until_lexed` stays.
+        let ch = Dialect::ClickHouse;
+        check(
+            &[ch],
+            &[
+                "select 1",
+                "SELECT * FROM `db`.`t` LIMIT 10",
+                "SELECT count() FROM (SELECT 1 FROM t LIMIT 1001) AS t",
+                "show tables",
+            ],
+            Write,
+        );
+        assert_eq!(
+            needs_confirmation(SafeMode::ConfirmWrites, &[classify(ch, "select 1")]),
+            vec![0]
+        );
+        assert!(!one_statement_starting_with(
+            ch,
+            "SELECT 1",
+            &["SELECT"],
+            &[]
+        ));
+        assert!(single_expression(ch, "1").is_err());
+        assert!(star_outside_count(ch, "SELECT a FROM t"));
+        assert!(side_effects::is_listed(ch, "count"));
+        assert!(calls_side_effect_function(
+            ch,
+            &[
+                Tok::Word("A".into()),
+                Tok::Punct('.'),
+                Tok::Word("B".into())
+            ]
+        ));
     }
 }

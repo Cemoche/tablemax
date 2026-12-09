@@ -78,13 +78,21 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   a `user_version` higher than the build knows is left alone.
 - `boards.rs` — metrics boards: wire types, shared limits (`src/lib/board-limits.json`),
   validation of a whole board (every widget query one read in the connection's dialect,
-  bounds, overlaps) and storage in `app.db` (`boards`, names unique per connection,
+  bounds, overlaps; SQL Server refused until `readonly` has a T-SQL path) and storage in `app.db` (`boards`, names unique per connection,
   optimistic saves on `updatedAt`, deleted with the connection).
 - `safety.rs` — safe mode: statement classification (read / write, strict and fail-safe),
   effective mode per connection (prod defaults to confirm writes), which statements of a
   batch need a confirmation. `safety/side_effects.rs`: the built-in functions that make a
   query a write (`pg_terminate_backend`, `nextval`, `GET_LOCK`…), per dialect, with the
   rule for listing one; user-defined functions are not known and stay reads.
+  `safety/tsql.rs`: the SQL Server reader, apart from the shared lexer: a text is a whole
+  batch (statements follow each other without `;`), a read only when every statement
+  starts with `SELECT` / `WITH` and no word that starts another statement appears
+  anywhere; what it is not sure SQL Server reads the same way is a write (the list is in
+  its module docs); a T-SQL read may be several statements; `sql_server_single_dml` (one
+  statement that changes rows). The questions `sqlcmd` can ask a real server are in
+  `tests/docker/mssql-lexing-probe.sql` (SQL Server workflow, run for every change under
+  `safety/`): a rule is relaxed only with a probe line that asserts what it relies on.
 - `settings.rs` — user settings in `<app_data_dir>/settings.json` (versioned, written
   atomically and owner-only, read field by field, values clamped, unsafe editor font
   family reset to "", keymap entries with an unknown action id or an invalid shortcut
@@ -101,6 +109,12 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   (`PREVIOUS_IDENTIFIERS`) at startup, before anything opens it; a new identifier change
   adds the old one at the front of that list. The keyring service name (`secrets::SERVICE`)
   does not follow the identifier.
+- `menu.rs` — the macOS application menu (`macos_menu_spec`: data, tested on every system;
+  labels and keys in `src/lib/macos-menu.json`, shared with the frontend). `install`
+  registers it on macOS only. An item of ours sends `menu-action` (a keymap action id) to
+  the focused window; Quit is an item of ours that calls `AppHandle::exit`, which `lib.rs`
+  takes through `close_gate::exit_requested` (the native Quit would end the process without
+  the close handshake). Never add the predefined Quit or Close Window.
 - `commands.rs` — Tauri commands, thin async wrappers over `SessionManager`. Their names
   and parameters are the frontend contract.
 - `error.rs` — `AppError`; `value.rs` — typed cell values.

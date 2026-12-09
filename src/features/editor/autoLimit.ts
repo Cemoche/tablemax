@@ -25,6 +25,9 @@ const FOR_LOCKS = [["UPDATE"], ["SHARE"], ["NO", "KEY", "UPDATE"], ["KEY", "SHAR
 export function applyAutoLimit(sql: string, dialect: Dialect, limit: number): string {
   // T-SQL has no LIMIT: SQL Server gets `TOP (n)`.
   if (dialect === "sqlServer") return applyAutoTop(sql, limit);
+  // ClickHouse (Task 11 places the LIMIT before FORMAT / SETTINGS): until then none is added,
+  // so a clause after the last LIMIT is never cut and no subquery is touched.
+  if (dialect === "clickHouse") return sql;
   const tokens = tokenize(sql, dialect);
   if (tokens.some((t) => !t.closed || t.executable)) return sql;
   const code = tokens.filter((t) => !isComment(t));

@@ -1,0 +1,37 @@
+{
+  "labels": {
+    "app": "TableMax",
+    "about": "About TableMax",
+    "settings": "Settings…",
+    "services": "Services",
+    "hide": "Hide TableMax",
+    "hideOthers": "Hide Others",
+    "showAll": "Show All",
+    "quit": "Quit TableMax",
+    "edit": "Edit",
+    "undo": "Undo",
+    "redo": "Redo",
+    "cut": "Cut",
+    "copy": "Copy",
+    "paste": "Paste",
+    "selectAll": "Select All",
+    "window": "Window",
+    "minimize": "Minimize",
+    "zoom": "Zoom"
+  },
+  "actions": {
+    "settings": "settings.open"
+  },
+  "accelerators": [
+    "Mod+Q",
+    "Mod+H",
+    "Mod+Alt+H",
+    "Mod+Z",
+    "Mod+Shift+Z",
+    "Mod+X",
+    "Mod+C",
+    "Mod+V",
+    "Mod+A",
+    "Mod+M"
+  ]
+}
