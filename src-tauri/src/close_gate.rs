@@ -17,8 +17,12 @@
 //!
 //! An exit requested through `AppHandle::exit` (the macOS menu's Quit, `menu.rs`) goes
 //! through the same handshake: [`exit_requested`] holds it and hands every open window to
-//! its gate; the app exits as its last window closes. The window side ([`CloseTarget`]) is
-//! a trait so the handshake is tested with fake windows.
+//! its gate; the app exits as its last window closes. So does the system's request to
+//! terminate the app (macOS `applicationShouldTerminate:`: Dock ▸ Quit, an Apple event, log
+//! out, restart, shut down; `terminate.rs`): [`terminate_requested`] tells the system to
+//! wait and answers it once, "terminate" when the last window is gone, "cancel" when a page
+//! asks its user or at [`TERMINATE_DEADLINE`]. The window side ([`CloseTarget`]) is a trait
+//! so the handshake is tested with fake windows.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -82,6 +86,22 @@ struct State {
     /// The last round handed out, over all windows: no two close requests share one, not
     /// even those of two windows that carried the same label one after the other.
     last_round: u64,
+    /// The system's termination request waiting for its answer, if any: at most one.
+    terminate: Option<PendingTerminate>,
+    /// The last termination id handed out: a deadline only answers its own request.
+    last_terminate: u64,
+}
+
+/// A termination request of the system told to wait ([`TerminateReply::Later`]).
+struct PendingTerminate {
+    id: u64,
+    answer: TerminateAnswer,
+}
+
+impl std::fmt::Debug for PendingTerminate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PendingTerminate").field("id", &self.id).finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Default)]
@@ -172,6 +192,39 @@ impl CloseGate {
         self.state().gates.remove(label);
     }
 
+    /// A termination request now waits for its answer: its id. `None` (and `answer` dropped
+    /// unused) when another one already waits.
+    fn begin_terminate(&self, answer: TerminateAnswer) -> Option<u64> {
+        let mut s = self.state();
+        if s.terminate.is_some() {
+            return None;
+        }
+        s.last_terminate += 1;
+        let id = s.last_terminate;
+        s.terminate = Some(PendingTerminate { id, answer });
+        Some(id)
+    }
+
+    /// The answer of the waiting termination request (only if it is `id`, when given), taken:
+    /// it is given once. Called outside the lock by the caller.
+    fn take_terminate(&self, id: Option<u64>) -> Option<TerminateAnswer> {
+        let mut s = self.state();
+        let this_one = s
+            .terminate
+            .as_ref()
+            .is_some_and(|pending| id.is_none_or(|id| id == pending.id));
+        if this_one {
+            s.terminate.take().map(|pending| pending.answer)
+        } else {
+            None
+        }
+    }
+
+    /// Whether a termination request of the system waits for its answer.
+    pub fn terminate_pending(&self) -> bool {
+        self.state().terminate.is_some()
+    }
+
     /// How many windows have a close under way or let through.
     #[cfg(test)]
     fn tracked(&self) -> usize {
@@ -249,10 +302,18 @@ pub fn confirm_close<T: CloseTarget>(target: &T) {
 /// window was pending and is now held. The window then comes to the front: a question in a
 /// minimised or hidden window (Quit from the menu bar reaches those) is one nobody sees,
 /// and with the fallback suspended the app would look stuck.
+///
+/// A termination request of the system waiting for the pages ([`terminate_requested`]) is
+/// answered "cancel" at once: the question stays on screen and is answered as for ⌘Q
+/// ("Discard and Quit" quits through the gate), and the system is not kept waiting on a user
+/// who may be away. A log out, restart or shut down is then interrupted (macOS says so).
 pub fn hold_close<T: CloseTarget>(target: &T) -> bool {
     let held = target.gate().hold(target.label());
     if held {
         target.bring_to_front();
+        if let Some(answer) = target.gate().take_terminate(None) {
+            answer(false);
+        }
     }
     held
 }
@@ -312,14 +373,105 @@ pub fn on_exit_requested(code: Option<i32>, windows_open: usize) -> ExitDecision
 pub fn exit_requested<T: CloseTarget>(code: Option<i32>, windows: &[T]) -> bool {
     match on_exit_requested(code, windows.len()) {
         ExitDecision::Allow => false,
-        ExitDecision::CloseWindowFirst => {
-            let mut held = false;
-            for window in windows {
-                // Every window is asked, also after one already holds the exit.
-                held |= on_quit_requested(window);
-            }
-            held
+        ExitDecision::CloseWindowFirst => quit_windows(windows),
+    }
+}
+
+/// Hands every window to its gate for a quit ([`on_quit_requested`]): true while at least
+/// one close is held.
+fn quit_windows<T: CloseTarget>(windows: &[T]) -> bool {
+    let mut held = false;
+    for window in windows {
+        // Every window is asked, also after one already holds the exit.
+        held |= on_quit_requested(window);
+    }
+    held
+}
+
+/// What the system is told when it asks the app to terminate (macOS
+/// `applicationShouldTerminate:`, `terminate.rs`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TerminateReply {
+    /// Terminate now (`NSTerminateNow`): no window is open, or every window's close already
+    /// went through (its page flushed, or its fallback fired).
+    Now,
+    /// Wait (`NSTerminateLater`): the windows close through their gates first, and the
+    /// request's [`TerminateAnswer`] is called once with the outcome. The number names the
+    /// request for its deadline ([`terminate_deadline`]).
+    Later(u64),
+    /// Do not terminate (`NSTerminateCancel`): another request already waits, and decides.
+    Cancel,
+}
+
+/// How a termination request told to wait is answered, once: true terminates the app, false
+/// cancels the termination (the app stays; a log out or shut down is interrupted).
+pub type TerminateAnswer = Box<dyn FnOnce(bool) + Send>;
+
+/// How long a termination request waits at most. Longer than [`CLOSE_FALLBACK`]: a page that
+/// does not answer is closed by its fallback first, as for ⌘Q. Past it, no window's close got
+/// through and none asked (a close that does not go through): the request is cancelled and
+/// the windows come forward, so a log out is interrupted, never hung, and nothing is dropped
+/// unasked.
+pub const TERMINATE_DEADLINE: Duration = Duration::from_secs(5);
+
+/// The system asks the app to terminate, with its open windows: the same handshake as a Quit
+/// ([`exit_requested`]), every window handed to its gate with its page told that the app
+/// quits. With nothing to wait for (no window, or every close already let through):
+/// [`TerminateReply::Now`]. Otherwise [`TerminateReply::Later`], and `answer` is called once:
+/// true once the last window is gone ([`exit_through_pending_terminate`]), false as soon as a
+/// page asks its user ([`hold_close`]) or at the deadline ([`terminate_deadline`]). A request
+/// while another one waits is cancelled and asks no page again.
+pub fn terminate_requested<T: CloseTarget>(
+    gate: &CloseGate,
+    windows: &[T],
+    answer: TerminateAnswer,
+) -> TerminateReply {
+    // Recorded before any page is asked: whatever a page answers finds the request.
+    let Some(id) = gate.begin_terminate(answer) else {
+        return TerminateReply::Cancel;
+    };
+    if quit_windows(windows) {
+        TerminateReply::Later(id)
+    } else {
+        // Nothing to wait for: answered by the reply itself.
+        gate.take_terminate(Some(id));
+        TerminateReply::Now
+    }
+}
+
+/// An exit that [`exit_requested`] did not hold (in practice Tauri's own request once the
+/// last window is gone, `code: None`), while a termination request of the system waits: that
+/// request is answered "terminate" and true is returned. The caller then holds Tauri's exit
+/// and the system ends the process (macOS: `applicationWillTerminate:`, then
+/// `RunEvent::Exit`); two exits at once would race (Tauri would stop the run loop from inside
+/// AppKit's wait). A restart answers nothing: it cannot be held and starts the new process
+/// itself.
+pub fn exit_through_pending_terminate(gate: &CloseGate, code: Option<i32>) -> bool {
+    if code == Some(tauri::RESTART_EXIT_CODE) {
+        return false;
+    }
+    match gate.take_terminate(None) {
+        Some(answer) => {
+            answer(true);
+            true
         }
+        None => false,
+    }
+}
+
+/// The deadline ([`TERMINATE_DEADLINE`]) of termination request `id` passed. When it still
+/// waits it is answered "cancel" and every open window comes to the front: true. An answered
+/// request, or another one, is left alone.
+pub fn terminate_deadline<T: CloseTarget>(gate: &CloseGate, id: u64, windows: &[T]) -> bool {
+    match gate.take_terminate(Some(id)) {
+        Some(answer) => {
+            answer(false);
+            for window in windows {
+                window.bring_to_front();
+            }
+            true
+        }
+        None => false,
     }
 }
 
@@ -574,6 +726,11 @@ mod tests {
                 self.flushes.load(Ordering::SeqCst),
                 self.closes.load(Ordering::SeqCst),
             )
+        }
+        /// The fallback of this window's latest round fires (a page that never answers).
+        fn fire_last_fallback(&self) {
+            let last = self.fallbacks.lock().unwrap().len() - 1;
+            self.fire_fallback(last);
         }
     }
 
@@ -1110,6 +1267,360 @@ mod tests {
         ] {
             assert!(body.contains(call), "{call}:\n{body}");
         }
+    }
+
+    // ---- The system asks the app to terminate (macOS: Dock ▸ Quit, Apple event, log out) ----
+
+    /// The app around the gate, as far as quitting goes: its windows; what Tauri does once a
+    /// window's close went through (the window is destroyed and its gate forgotten, and after
+    /// the last one Tauri asks to exit with `code: None`, which `lib.rs` hands to
+    /// `exit_requested` and `exit_through_pending_terminate`); and what the system was told.
+    struct Model {
+        gate: Arc<CloseGate>,
+        windows: Vec<FakeWindow>,
+        /// Every answer given to a termination told to wait (true: terminate).
+        answers: Arc<Mutex<Vec<bool>>>,
+        /// The reply of the last termination request.
+        reply: Option<TerminateReply>,
+        ended: Option<Ended>,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Ended {
+        /// Tauri exited (its exit request was let through).
+        ByTauri,
+        /// The system terminated the app (`NSTerminateNow`, or a later "terminate").
+        BySystem,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Route {
+        /// ⌘Q and the menu's Quit: `AppHandle::exit(0)`.
+        Quit,
+        /// The window's close button (the last window).
+        CloseButton,
+        /// `applicationShouldTerminate:`: Dock ▸ Quit, an Apple event `quit`, log out,
+        /// restart, shut down.
+        System,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Page {
+        /// Nothing pending: the page flushes and confirms.
+        Flushes,
+        /// A frozen page: it never answers, the fallback fires.
+        Silent,
+        /// Pending changes: the page asks, the user chooses "Discard and Quit".
+        AsksThenDiscards,
+        /// Pending changes: the page asks, the user chooses Cancel.
+        AsksThenCancels,
+        /// Pending changes: the page asks, nobody answers (the fallback fires, in vain).
+        AsksNobodyAnswers,
+    }
+
+    impl Model {
+        fn with_windows(labels: &[&'static str]) -> Self {
+            let gate = Arc::new(CloseGate::default());
+            Self {
+                windows: labels
+                    .iter()
+                    .map(|&l| FakeWindow::labelled(l, gate.clone()))
+                    .collect(),
+                gate,
+                answers: Arc::default(),
+                reply: None,
+                ended: None,
+            }
+        }
+        fn answer(&self) -> TerminateAnswer {
+            let answers = self.answers.clone();
+            Box::new(move |terminate| answers.lock().unwrap().push(terminate))
+        }
+        fn answers(&self) -> Vec<bool> {
+            self.answers.lock().unwrap().clone()
+        }
+        fn window(&self, label: &str) -> FakeWindow {
+            self.windows.iter().find(|w| w.label == label).unwrap().clone()
+        }
+        /// An exit request as `lib.rs` handles it: held by the gate, or answered to a
+        /// waiting termination (then held too: the system ends the process), or let through.
+        fn tauri_exit_request(&mut self, code: Option<i32>) {
+            let held = exit_requested(code, &self.windows)
+                || exit_through_pending_terminate(&self.gate, code);
+            if self.ended.is_none() {
+                if self.answers().last() == Some(&true) {
+                    self.ended = Some(Ended::BySystem);
+                } else if !held {
+                    self.ended = Some(Ended::ByTauri);
+                }
+            }
+        }
+        fn system_terminate(&mut self) -> TerminateReply {
+            let reply = terminate_requested(&self.gate, &self.windows, self.answer());
+            if reply == TerminateReply::Now && self.ended.is_none() {
+                self.ended = Some(Ended::BySystem);
+            }
+            self.reply = Some(reply);
+            reply
+        }
+        fn route(&mut self, route: Route) {
+            match route {
+                Route::Quit => self.tauri_exit_request(Some(0)),
+                Route::CloseButton => {
+                    assert!(on_close_requested(&self.windows[0]), "the close is held")
+                }
+                Route::System => {
+                    self.system_terminate();
+                }
+            }
+            self.settle();
+        }
+        fn page(&mut self, label: &str, page: Page) {
+            let w = self.window(label);
+            match page {
+                Page::Flushes => confirm_close(&w),
+                Page::Silent => w.fire_last_fallback(),
+                Page::AsksThenDiscards => {
+                    assert!(hold_close(&w));
+                    confirm_close(&w);
+                }
+                Page::AsksThenCancels => {
+                    assert!(hold_close(&w));
+                    assert!(cancel_close(&w));
+                }
+                Page::AsksNobodyAnswers => {
+                    assert!(hold_close(&w));
+                    w.fire_last_fallback();
+                }
+            }
+            self.settle();
+        }
+        /// The deadline of the last termination told to wait.
+        fn deadline(&mut self) -> bool {
+            let Some(TerminateReply::Later(id)) = self.reply else {
+                return false;
+            };
+            let fired = terminate_deadline(&self.gate, id, &self.windows);
+            self.settle();
+            fired
+        }
+        /// What Tauri does next: windows whose close went through are destroyed; once none
+        /// is left it asks to exit.
+        fn settle(&mut self) {
+            let closed: Vec<&str> = self
+                .windows
+                .iter()
+                .filter(|w| w.counts().1 > 0)
+                .map(|w| w.label)
+                .collect();
+            for label in &closed {
+                self.gate.forget(label);
+            }
+            self.windows.retain(|w| !closed.contains(&w.label));
+            if !closed.is_empty() && self.windows.is_empty() {
+                self.tauri_exit_request(None);
+            }
+        }
+    }
+
+    #[test]
+    fn every_route_goes_through_the_same_gate() {
+        // The decision table of spec decision 9 (#526): whatever ends the app, its page is
+        // asked first (session flushed, the question when changes are pending), Cancel keeps
+        // the app, and a page that never answers is closed by the 2 s fallback. On top, for
+        // the system's request (macOS `applicationShouldTerminate:`): the reply it gets, and
+        // the one later answer (true: terminate, false: the termination is cancelled, a log
+        // out is interrupted).
+        use Ended::*;
+        use Page::*;
+        use Route::*;
+        #[rustfmt::skip]
+        let table: &[(Route, Page, Option<Ended>, &[bool])] = &[
+            // route        page                 how the app ends   answers to the system
+            (Quit,          Flushes,             Some(ByTauri),     &[]),
+            (Quit,          Silent,              Some(ByTauri),     &[]),
+            (Quit,          AsksThenDiscards,    Some(ByTauri),     &[]),
+            (Quit,          AsksThenCancels,     None,              &[]),
+            (Quit,          AsksNobodyAnswers,   None,              &[]),
+            (CloseButton,   Flushes,             Some(ByTauri),     &[]),
+            (CloseButton,   Silent,              Some(ByTauri),     &[]),
+            (CloseButton,   AsksThenDiscards,    Some(ByTauri),     &[]),
+            (CloseButton,   AsksThenCancels,     None,              &[]),
+            (CloseButton,   AsksNobodyAnswers,   None,              &[]),
+            // The system waits while the page flushes, then terminates the app itself.
+            (System,        Flushes,             Some(BySystem),    &[true]),
+            (System,        Silent,              Some(BySystem),    &[true]),
+            // A question on screen cancels the termination at once; "Discard and Quit"
+            // then quits as ⌘Q does.
+            (System,        AsksThenDiscards,    Some(ByTauri),     &[false]),
+            (System,        AsksThenCancels,     None,              &[false]),
+            (System,        AsksNobodyAnswers,   None,              &[false]),
+        ];
+        for &(route, page, ended, answers) in table {
+            let mut app = Model::with_windows(&[MAIN]);
+            let w = app.window(MAIN);
+            app.route(route);
+            assert_eq!(app.ended, None, "{route:?} {page:?}: nothing ends before the page");
+            assert_eq!(w.counts(), (1, 0), "{route:?} {page:?}: the page is asked once");
+            assert_eq!(w.said_quitting(), [route != CloseButton], "{route:?} {page:?}");
+            if route == System {
+                assert!(matches!(app.reply, Some(TerminateReply::Later(_))), "{page:?}");
+                assert!(app.answers().is_empty(), "{page:?}: no answer before the page");
+            }
+            app.page(MAIN, page);
+            assert_eq!(app.ended, ended, "{route:?} {page:?}");
+            assert_eq!(app.answers(), answers, "{route:?} {page:?}");
+            let asked = matches!(page, AsksThenDiscards | AsksThenCancels | AsksNobodyAnswers);
+            assert_eq!(w.fronted(), usize::from(asked), "{route:?} {page:?}");
+            // The deadline after that changes nothing: the system was answered once, or
+            // never asked.
+            assert!(!app.deadline(), "{route:?} {page:?}");
+            assert_eq!(app.answers(), answers, "{route:?} {page:?}");
+            assert_eq!(w.fronted(), usize::from(asked), "{route:?} {page:?}");
+            assert!(!app.gate.terminate_pending(), "{route:?} {page:?}");
+        }
+    }
+
+    #[test]
+    fn a_termination_past_its_deadline_is_cancelled_and_the_window_comes_forward() {
+        // The pages did not get through within TERMINATE_DEADLINE (none asked, none
+        // closed): the system is told "cancel" (a log out is interrupted, never hung) and
+        // the windows come forward. The quit itself goes on as for ⌘Q.
+        let mut app = Model::with_windows(&[MAIN]);
+        let w = app.window(MAIN);
+        app.route(Route::System);
+        assert!(app.deadline());
+        assert_eq!(app.answers(), [false]);
+        assert_eq!((w.fronted(), app.ended), (1, None));
+        // The page answers late: its window closes, Tauri exits; the system is not
+        // answered twice.
+        app.page(MAIN, Page::Flushes);
+        assert_eq!((app.answers(), app.ended), (vec![false], Some(Ended::ByTauri)));
+        // Late question instead: the system is not answered twice either.
+        let mut app = Model::with_windows(&[MAIN]);
+        app.route(Route::System);
+        assert!(app.deadline());
+        assert!(!app.deadline(), "one answer per termination");
+        app.page(MAIN, Page::AsksThenCancels);
+        assert_eq!((app.answers(), app.ended), (vec![false], None));
+    }
+
+    #[test]
+    fn a_termination_with_nothing_to_wait_for_goes_on_now() {
+        // No window open: nothing to ask, the system terminates the app at once.
+        let mut app = Model::with_windows(&[]);
+        assert_eq!(app.system_terminate(), TerminateReply::Now);
+        assert_eq!(app.ended, Some(Ended::BySystem));
+        // Every window's close already let through (confirmed, or closed by the fallback):
+        // their pages flushed, nothing is asked again.
+        let mut app = Model::with_windows(&[MAIN, OTHER]);
+        let (main, other) = (app.window(MAIN), app.window(OTHER));
+        assert!(on_close_requested(&main));
+        assert!(on_close_requested(&other));
+        confirm_close(&main);
+        other.fire_fallback(0);
+        assert_eq!(app.system_terminate(), TerminateReply::Now);
+        assert_eq!((main.counts(), other.counts()), ((1, 1), (1, 1)));
+        assert!(app.answers().is_empty());
+        assert!(!app.gate.terminate_pending(), "nothing waits");
+    }
+
+    #[test]
+    fn a_second_termination_while_one_waits_is_cancelled() {
+        // Dock ▸ Quit twice, or a log out during a Dock ▸ Quit: the first one decides, the
+        // second is told "cancel" at once and asks no page again.
+        let mut app = Model::with_windows(&[MAIN]);
+        let w = app.window(MAIN);
+        app.route(Route::System);
+        assert_eq!(app.system_terminate(), TerminateReply::Cancel);
+        assert_eq!(w.counts(), (1, 0));
+        assert!(app.gate.terminate_pending(), "the first one still waits");
+        app.page(MAIN, Page::Flushes);
+        assert_eq!((app.answers(), app.ended), (vec![true], Some(Ended::BySystem)));
+        // Once answered, a new request is handled anew (here after a question: Later).
+        let mut app = Model::with_windows(&[MAIN]);
+        app.route(Route::System);
+        app.page(MAIN, Page::AsksThenCancels);
+        assert!(matches!(app.system_terminate(), TerminateReply::Later(_)));
+        assert_eq!(app.window(MAIN).counts(), (2, 0), "asked again");
+    }
+
+    #[test]
+    fn a_termination_asks_every_window_and_waits_for_the_last() {
+        // Several windows (multi-window, later): each is asked as for a Quit; the system is
+        // answered when the last one is gone, or at the first question.
+        let mut app = Model::with_windows(&[MAIN, OTHER]);
+        let (main, other) = (app.window(MAIN), app.window(OTHER));
+        app.route(Route::System);
+        assert_eq!((main.said_quitting(), other.said_quitting()), (vec![true], vec![true]));
+        app.page(MAIN, Page::Flushes);
+        assert!(app.answers().is_empty(), "one window is still open");
+        assert_eq!(app.ended, None);
+        app.page(OTHER, Page::Silent);
+        assert_eq!((app.answers(), app.ended), (vec![true], Some(Ended::BySystem)));
+        // A question in either window cancels the termination.
+        let mut app = Model::with_windows(&[MAIN, OTHER]);
+        app.route(Route::System);
+        app.page(MAIN, Page::Flushes);
+        app.page(OTHER, Page::AsksThenCancels);
+        assert_eq!((app.answers(), app.ended), (vec![false], None));
+        // A window that showed its own close question before the system's request is asked
+        // again, now as a quit.
+        let mut app = Model::with_windows(&[MAIN]);
+        let w = app.window(MAIN);
+        assert!(on_close_requested(&w));
+        assert!(hold_close(&w));
+        app.route(Route::System);
+        assert_eq!(w.said_quitting(), [false, true]);
+        assert!(matches!(app.reply, Some(TerminateReply::Later(_))));
+        app.page(MAIN, Page::AsksThenDiscards);
+        assert_eq!((app.answers(), app.ended), (vec![false], Some(Ended::ByTauri)));
+    }
+
+    #[test]
+    fn only_a_quit_answers_a_waiting_termination() {
+        // While a termination waits: a restart is left alone (it cannot be held, and it
+        // starts the new process itself); a held ⌘Q answers nothing; a ⌘Q let through
+        // (every window already closing) answers "terminate", once.
+        let gate = Arc::new(CloseGate::default());
+        let answers: Arc<Mutex<Vec<bool>>> = Arc::default();
+        let answer = {
+            let answers = answers.clone();
+            Box::new(move |t| answers.lock().unwrap().push(t)) as TerminateAnswer
+        };
+        let w = FakeWindow::labelled(MAIN, gate.clone());
+        assert!(matches!(
+            terminate_requested(&gate, std::slice::from_ref(&w), answer),
+            TerminateReply::Later(_)
+        ));
+        assert!(!exit_through_pending_terminate(&gate, Some(tauri::RESTART_EXIT_CODE)));
+        assert!(gate.terminate_pending());
+        assert!(exit_through_pending_terminate(&gate, Some(0)));
+        assert!(!exit_through_pending_terminate(&gate, None), "answered once");
+        assert_eq!(*answers.lock().unwrap(), [true]);
+        // Without a waiting termination, nothing is answered and Tauri's exit goes on.
+        assert!(!exit_through_pending_terminate(&CloseGate::default(), None));
+    }
+
+    #[test]
+    fn the_termination_deadline_outlasts_the_fallback() {
+        // A silent page is closed by its fallback (as for ⌘Q) before the deadline cancels
+        // the termination; and the system is not kept waiting long.
+        assert!(TERMINATE_DEADLINE >= CLOSE_FALLBACK + Duration::from_secs(2));
+        assert!(TERMINATE_DEADLINE <= Duration::from_secs(10));
+        // A deadline of another termination, or of none, does nothing.
+        let gate = Arc::new(CloseGate::default());
+        assert!(!terminate_deadline(&gate, 1, &no_windows()));
+        let w = FakeWindow::labelled(MAIN, gate.clone());
+        let TerminateReply::Later(id) =
+            terminate_requested(&gate, std::slice::from_ref(&w), Box::new(|_| {}))
+        else {
+            panic!("a window is open: the termination waits");
+        };
+        assert!(!terminate_deadline(&gate, id + 1, std::slice::from_ref(&w)));
+        assert_eq!(w.fronted(), 0);
+        assert!(terminate_deadline(&gate, id, std::slice::from_ref(&w)));
+        assert_eq!(w.fronted(), 1);
     }
 
     /// The body of `fn <name>(&self…)` in the `CloseTarget` of the real window.

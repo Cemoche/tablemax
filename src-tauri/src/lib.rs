@@ -19,6 +19,7 @@ pub mod session_state;
 pub mod settings;
 pub mod ssh;
 pub mod store;
+pub mod terminate;
 pub mod traffic;
 pub mod transfer;
 pub mod value;
@@ -103,6 +104,9 @@ pub fn run() {
             let main = commands::build_window(app.handle(), &config)?;
             app.state::<windows::WindowRegistry>().opened(main.label());
             commands::apply_window_zoom(&main, &saved);
+            // On macOS the Dock's Quit, Apple events, log out, restart and shut down ask the
+            // pages first, as ⌘Q does (`terminate.rs`); elsewhere this does nothing.
+            terminate::install(app.handle());
             Ok(())
         })
         // Closing a window waits for its page to flush its session (see `close_gate`, one
@@ -207,19 +211,21 @@ pub fn run() {
             // gate (its page flushes its session, asks about pending changes, or the
             // fallback closes it), and the app exits as its last window closes. Not held:
             // a restart, and Tauri's own request once the last window is gone
-            // (`code: None`). Out of reach: what ends the process without an
-            // `ExitRequested` (on macOS the Dock's Quit, an Apple event and a logout are a
-            // native `terminate:`).
+            // (`code: None`).
+            //
+            // The system's own request (on macOS the Dock's Quit, an Apple event, a log out,
+            // restart or shut down: a native `terminate:`) goes through the same gates
+            // (`terminate.rs`) and waits for them. When the exit then goes on (the last
+            // window is gone), that waiting request is answered "terminate" and the system
+            // ends the process (`applicationWillTerminate:`, then `RunEvent::Exit`); Tauri's
+            // own exit is held so that the two do not race.
             if let tauri::RunEvent::ExitRequested { api, code, .. } = &event {
-                let open: Vec<tauri::Window> = app
-                    .try_state::<windows::WindowRegistry>()
-                    .map(|registry| registry.open_labels())
-                    .unwrap_or_default()
-                    .iter()
-                    .filter_map(|label| app.get_webview_window(label))
-                    .map(|window| window.as_ref().window())
-                    .collect();
-                if close_gate::exit_requested(*code, &open) {
+                let open = windows::open_windows(app);
+                let held = close_gate::exit_requested(*code, &open)
+                    || app.try_state::<close_gate::CloseGate>().is_some_and(|gate| {
+                        close_gate::exit_through_pending_terminate(&gate, *code)
+                    });
+                if held {
                     api.prevent_exit();
                 }
             }

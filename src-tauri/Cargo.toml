@@ -54,6 +54,21 @@ libc = "0.2"
 # Asks a descriptor of this process for its socket addresses (peer.rs); already in the tree.
 socket2 = "0.6"
 
+[target.'cfg(target_os = "macos")'.dependencies]
+# `applicationShouldTerminate:` on tao's application delegate (terminate/macos.rs, #526): the
+# Objective-C runtime, AppKit's NSApplication, blocks and the main run loop. All four are
+# already in the tree through tao, with the same versions: no new crate.
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSResponder"] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFRunLoop", "CFString", "block2"] }
+block2 = "0.6"
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+# tests/macos_terminate.rs sends `terminate:` from a run loop timer and from the main dispatch
+# queue. Already in the tree through tao.
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSDate", "NSTimer", "block2"] }
+dispatch2 = "0.3"
+
 [dev-dependencies]
 # Tauri's mock runtime: the app `menu::install` builds off macOS has no menu (menu.rs tests).
 tauri = { version = "2", features = ["test"] }
@@ -67,6 +82,12 @@ tokio = { version = "1", features = ["time", "test-util"] }
 socket2 = "0.6"
 # The parser of the `csv` crate: the CSV reader is compared with it in a test.
 csv-core = "0.1"
+
+# A real AppKit application on the main thread (macOS only, empty elsewhere): no libtest
+# harness, which keeps the main thread for itself.
+[[test]]
+name = "macos_terminate"
+harness = false
 
 # Small, fast release binary (https://tauri.app/concept/size/#cargo-configuration).
 [profile.release]
