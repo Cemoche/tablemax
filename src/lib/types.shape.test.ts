@@ -721,8 +721,15 @@ test("Users and privileges: AccountList, AccountDetail and AccountRef", () => {
   expect(Object.keys(kinds)).toEqual(JSON.parse('["user","role"]'));
   const via = { owner: 1, public: 1 } satisfies Record<Via, 1>;
   expect(Object.keys(via)).toEqual(JSON.parse('["owner","public"]'));
-  const limitations = { ownAccountOnly: 1, rolesHidden: 1, routinesHidden: 1 } satisfies Record<Limitation, 1>;
-  expect(Object.keys(limitations)).toEqual(JSON.parse('["ownAccountOnly","rolesHidden","routinesHidden"]'));
+  const limitations = {
+    ownAccountOnly: 1,
+    rolesHidden: 1,
+    routinesHidden: 1,
+    globalPrivilegesHidden: 1,
+  } satisfies Record<Limitation, 1>;
+  expect(Object.keys(limitations)).toEqual(
+    JSON.parse('["ownAccountOnly","rolesHidden","routinesHidden","globalPrivilegesHidden"]'),
+  );
   // Sent back by `userDetail`.
   const a: AccountRef = { name: "a", host: null };
   expect(a).toEqual(JSON.parse('{"name":"a","host":null}'));

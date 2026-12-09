@@ -2,39 +2,47 @@
 //! Task 3).
 //!
 //! Sources (spec §B.4, U2). Accounts and attributes: `mysql.user` by named columns
-//! (MySQL), `mysql.global_priv` one named key at a time (MariaDB, whose `mysql.user` is a
-//! view of it). Privileges: `information_schema` (`USER_PRIVILEGES`, `SCHEMA_PRIVILEGES`,
-//! `TABLE_PRIVILEGES`, `COLUMN_PRIVILEGES`) and `mysql.procs_priv` for routines. Roles:
-//! `mysql.role_edges` and `mysql.default_roles` (MySQL), `mysql.roles_mapping` (MariaDB),
-//! else `information_schema.APPLICABLE_ROLES` for the connection's own account.
+//! (MySQL); `mysql.global_priv` one named key at a time (MariaDB), else its `mysql.user`
+//! view by named columns for an account that may read the view only (the view has no lock
+//! state and no password dates). Privileges: `information_schema` (`USER_PRIVILEGES`,
+//! `SCHEMA_PRIVILEGES`, `TABLE_PRIVILEGES`, `COLUMN_PRIVILEGES`) and `mysql.procs_priv` for
+//! routines. Roles: `mysql.role_edges` and `mysql.default_roles` (MySQL),
+//! `mysql.roles_mapping` (MariaDB), else `information_schema.APPLICABLE_ROLES` for the
+//! connection's own account.
 //!
 //! What never happens here:
 //! - no password and no hash: never `authentication_string`, the `Password` column, the
-//!   whole `Priv` document or its `auth_or` key (MariaDB), `User_attributes` (MySQL keeps a
-//!   second password hash there), `SHOW GRANTS` or `SHOW CREATE USER` (they print the hash);
+//!   whole `Priv` document (MariaDB; of its `auth_or` alternatives only each plugin's
+//!   name), `User_attributes` (MySQL keeps a second password hash there), `SHOW GRANTS` or
+//!   `SHOW CREATE USER` (they print the hash);
 //! - no account, role or host name in SQL text: every statement is one of the constants of
 //!   [`ALL_SQL`] (a statement that is not listed is refused before it is sent) and names
 //!   travel as bound parameters only, the `'name'@'host'` an `information_schema` grantee
 //!   is compared to included;
+//! - no name compared in a column's collation: several of these columns are case- or
+//!   accent-insensitive while account names are not, so every bound name is compared byte
+//!   for byte ([`is!`]) and `App` never gets what belongs to `app`;
 //! - no write: every statement is a `SELECT` (`accounts::tests` classifies them all).
 //!
-//! Bounds: each statement carries its own `LIMIT` (privileges: one row past the cap, so a
-//! cut is known; accounts and role grants: as many rows as a session keeps, and more is an
-//! error, not a cut list). MySQL stops a statement after [`TIME_LIMIT`] by itself
-//! (`MAX_EXECUTION_TIME`, a comment for MariaDB), and one `list` or `detail` as a whole
-//! gets [`TIME_LIMIT`]: past it the statement that runs is interrupted, it and nothing else
-//! on the connection (`Session::query_cancellable`, `KILL QUERY`), and the call fails with
-//! [`TIMED_OUT`]. A cancel from outside (the session's canceller) ends the call with
-//! `Cancelled` at the statement it interrupts. The driver checks every statement before
-//! it is sent (one statement, under the session's `sql_mode` and client character set):
-//! the constants are plain ASCII without `"`, `\` or `[`, so no mode changes their reading.
+//! Bounds: each statement carries its own `LIMIT`. Privileges: one row past the cap, so a
+//! cut is known. Accounts: pages of [`PAGE`] rows after the last key, up to
+//! [`MAX_ACCOUNTS`]; role grants of one account: as many as a session keeps; more of
+//! either is an error, not a cut list. MySQL stops a statement after [`TIME_LIMIT`] by
+//! itself (`MAX_EXECUTION_TIME`, a comment for MariaDB), and one `list` or `detail` as a
+//! whole gets [`TIME_LIMIT`]: past it the statement that runs is interrupted, it and
+//! nothing else on the connection (`Session::query_cancellable`, `KILL QUERY`), and the
+//! call fails with [`TIMED_OUT`]. A cancel from outside (the session's canceller) ends the
+//! call with `Cancelled` at the statement it interrupts. The driver checks every statement
+//! before it is sent (one statement, under the session's `sql_mode` and client character
+//! set): the constants are plain ASCII without `"`, `\` or `[`, so no mode changes their
+//! reading.
 //!
 //! An account that may not read `mysql.*` gets its own account from `CURRENT_USER()` and
 //! what `information_schema` shows it, with a [`Limitation`] for each part it cannot read,
 //! never an error for the whole call. Tables the account has no privilege on are known
 //! from `information_schema.TABLES` (which hides them) and are not queried; a refusal that
-//! still comes back is recognised by the server's message, since the driver keeps no
-//! error code (English `lc_messages` only: see [`is_denied`]).
+//! still comes back is recognised by the server's error number ([`is_denied`]), not by its
+//! message, which follows the server's `lc_messages`.
 
 use std::collections::HashSet;
 use std::time::Duration;
@@ -61,14 +69,21 @@ const CANCEL_WAIT: Duration = Duration::from_secs(5);
 /// The `Query` message of a `list` or `detail` that passed [`TIME_LIMIT`].
 pub const TIMED_OUT: &str = "reading the accounts took too long";
 
-/// Accounts one `list` can return, and role grants one `detail` can (what a session keeps
-/// of one result).
-pub const MAX_ACCOUNTS: usize = MAX_RESULT_ROWS;
+/// Accounts read by one statement of a `list` (the `LIMIT` of [`in_order!`]).
+pub const PAGE: usize = 5_000;
+
+/// Accounts one `list` can return (spec U6 does not cap the list; this bounds it, like
+/// the PostgreSQL half).
+pub const MAX_ACCOUNTS: usize = 100_000;
+
+/// Role grants one `detail` can return, each way (what a session keeps of one result).
+pub const MAX_ROLE_GRANTS: usize = MAX_RESULT_ROWS;
 
 /// The `Invalid` message of a `list` on a server with more than [`MAX_ACCOUNTS`] accounts,
-/// and of a `detail` with more role grants: `AccountList` and the role lists have no
-/// "truncated" marker, and a list cut without a word would look complete.
-pub const TOO_MANY: &str = "more than 10000 accounts or role grants: too many to list";
+/// and of a `detail` with more than [`MAX_ROLE_GRANTS`] role grants: `AccountList` and the
+/// role lists have no "truncated" marker, and a list cut without a word would look
+/// complete.
+pub const TOO_MANY: &str = "too many accounts or role grants to list";
 
 /// The `NotFound` message of `detail` (no name in it: a name is data).
 pub const NO_ACCOUNT: &str = "account not found";
@@ -83,6 +98,10 @@ const MAX_HOST_CHARS: usize = 255;
 /// Default roles written in the `defaultRole` attribute (MySQL); more end with `…`.
 const MAX_DEFAULT_ROLES: usize = 100;
 
+/// Alternative authentications read from MariaDB's `auth_or` (their plugin names); a
+/// longer chain ends with `…`.
+const MAX_AUTH_ALTERNATIVES: usize = 5;
+
 /// Built-in accounts (`system: true`), whatever their host.
 const SYSTEM_ACCOUNTS: [&str; 4] = [
     "mysql.sys",
@@ -93,8 +112,75 @@ const SYSTEM_ACCOUNTS: [&str; 4] = [
 
 /// A statement of this file: a `SELECT` with MySQL's time limit as an optimizer hint.
 macro_rules! read {
-    ($rest:literal) => {
-        concat!("SELECT /*+ MAX_EXECUTION_TIME(30000) */ ", $rest)
+    ($($part:expr),+ $(,)?) => {
+        concat!("SELECT /*+ MAX_EXECUTION_TIME(30000) */ ", $($part),+)
+    };
+}
+
+/// A column that is the bound name, byte for byte: never in the column's collation (often
+/// case- and accent-insensitive, and blind to trailing spaces). Every `?` of this file is
+/// written by this macro, [`after!`] or [`is_not!`].
+macro_rules! is {
+    ($column:literal) => {
+        concat!(
+            "CAST(",
+            $column,
+            " AS BINARY) = CAST(CONVERT(? USING utf8mb4) AS BINARY)"
+        )
+    };
+}
+
+macro_rules! is_not {
+    ($column:literal) => {
+        concat!(
+            "CAST(",
+            $column,
+            " AS BINARY) <> CAST(CONVERT(? USING utf8mb4) AS BINARY)"
+        )
+    };
+}
+
+/// A column after the bound name in byte order.
+macro_rules! after {
+    ($column:literal) => {
+        concat!(
+            "CAST(",
+            $column,
+            " AS BINARY) > CAST(CONVERT(? USING utf8mb4) AS BINARY)"
+        )
+    };
+}
+
+/// The rows of one page of a list: all of them when the first parameter is empty (the
+/// first page), else the ones after the key `(a, b)` in the order of [`in_order!`]. Bound
+/// as `start`, `a`, `a`, `b`. One statement for every page, so the text that pages is the
+/// text every `list` runs.
+macro_rules! past {
+    ($a:literal, $b:literal) => {
+        concat!(
+            "(",
+            is!("''"),
+            " OR ",
+            after!($a),
+            " OR (",
+            is!($a),
+            " AND ",
+            after!($b),
+            "))"
+        )
+    };
+}
+
+/// One page of a list: [`PAGE`] rows in the byte order of the key `(a, b)`.
+macro_rules! in_order {
+    ($a:literal, $b:literal) => {
+        concat!(
+            " ORDER BY CAST(",
+            $a,
+            " AS BINARY), CAST(",
+            $b,
+            " AS BINARY) LIMIT 5000"
+        )
     };
 }
 
@@ -109,22 +195,44 @@ const VISIBLE_TABLES_SQL: &str = read!(
      LIMIT 6"
 );
 
-const MYSQL_LIST_SQL: &str = read!("User, Host, account_locked FROM mysql.user LIMIT 10001");
+const MYSQL_LIST_SQL: &str = read!(
+    "User, Host, account_locked, password_expired FROM mysql.user WHERE ",
+    past!("User", "Host"),
+    in_order!("User", "Host")
+);
 
-/// MySQL has no role flag: a role is an account that is granted to another one.
-const MYSQL_GRANTED_ROLES_SQL: &str =
-    read!("FROM_USER, FROM_HOST FROM mysql.role_edges GROUP BY FROM_USER, FROM_HOST LIMIT 10001");
+/// MySQL has no role flag: a role is first an account that is granted to another one.
+const MYSQL_GRANTED_ROLES_SQL: &str = read!(
+    "FROM_USER, FROM_HOST FROM mysql.role_edges WHERE ",
+    past!("FROM_USER", "FROM_HOST"),
+    " GROUP BY FROM_USER, FROM_HOST",
+    in_order!("FROM_USER", "FROM_HOST")
+);
 
 const MARIADB_LIST_SQL: &str = read!(
     "User, Host, JSON_VALUE(Priv, '$.is_role'), JSON_VALUE(Priv, '$.account_locked') \
-     FROM mysql.global_priv LIMIT 10001"
+     FROM mysql.global_priv WHERE ",
+    past!("User", "Host"),
+    in_order!("User", "Host")
+);
+
+/// MariaDB's `mysql.user` view, for an account that may read it but not the table under
+/// it: every account, without its lock state.
+const MARIADB_VIEW_LIST_SQL: &str = read!(
+    "User, Host, is_role FROM mysql.user WHERE ",
+    past!("User", "Host"),
+    in_order!("User", "Host")
 );
 
 const MYSQL_ACCOUNT_SQL: &str = read!(
     "User, Host, plugin, account_locked, password_expired, \
      CAST(password_last_changed AS CHAR), password_lifetime, max_questions, max_updates, \
      max_connections, max_user_connections, ssl_type \
-     FROM mysql.user WHERE User = ? AND Host = ? LIMIT 1"
+     FROM mysql.user WHERE ",
+    is!("User"),
+    " AND ",
+    is!("Host"),
+    " LIMIT 1"
 );
 
 /// `password_last_changed` twice: as stored (seconds since 1970; 0 = expired) and as a
@@ -137,16 +245,45 @@ const MARIADB_ACCOUNT_SQL: &str = read!(
      JSON_VALUE(Priv, '$.max_updates'), JSON_VALUE(Priv, '$.max_connections'), \
      JSON_VALUE(Priv, '$.max_user_connections'), JSON_VALUE(Priv, '$.ssl_type'), \
      JSON_VALUE(Priv, '$.default_role'), JSON_VALUE(Priv, '$.max_statement_time') \
-     FROM mysql.global_priv WHERE User = ? AND Host = ? LIMIT 1"
+     FROM mysql.global_priv WHERE ",
+    is!("User"),
+    " AND ",
+    is!("Host"),
+    " LIMIT 1"
 );
 
-// The grantee of `information_schema` is `'name'@'host'` in a case-insensitive collation:
-// compared byte for byte, `'App'@'%'` never gets the privileges of `'app'@'%'`. A `USAGE`
-// row (no privilege) is kept only when it carries the grant option.
+/// The alternative authentications of an account (`IDENTIFIED VIA a OR b`): the plugin
+/// name of each of the first [`MAX_AUTH_ALTERNATIVES`] entries of `auth_or`, never its
+/// string. A statement of its own: it is the only one with a `[`, which the driver
+/// refuses under MariaDB's `sql_mode = MSSQL`, and the account is read without it then.
+const MARIADB_AUTH_CHAIN_SQL: &str = read!(
+    "JSON_VALUE(Priv, '$.auth_or[0].plugin'), JSON_VALUE(Priv, '$.auth_or[1].plugin'), \
+     JSON_VALUE(Priv, '$.auth_or[2].plugin'), JSON_VALUE(Priv, '$.auth_or[3].plugin'), \
+     JSON_VALUE(Priv, '$.auth_or[4].plugin') \
+     FROM mysql.global_priv WHERE ",
+    is!("User"),
+    " AND ",
+    is!("Host"),
+    " LIMIT 1"
+);
+
+/// The same account through the view: what the view has of it.
+const MARIADB_VIEW_ACCOUNT_SQL: &str = read!(
+    "User, Host, is_role, plugin, password_expired, max_questions, max_updates, \
+     max_connections, max_user_connections, ssl_type, default_role, max_statement_time \
+     FROM mysql.user WHERE ",
+    is!("User"),
+    " AND ",
+    is!("Host"),
+    " LIMIT 1"
+);
+
+// The grantee of `information_schema` is `'name'@'host'`. A `USAGE` row (no privilege) is
+// kept only when it carries the grant option.
 const GLOBAL_PRIVILEGES_SQL: &str = read!(
-    "PRIVILEGE_TYPE, IS_GRANTABLE FROM information_schema.USER_PRIVILEGES \
-     WHERE CAST(GRANTEE AS BINARY) = CAST(CONVERT(? USING utf8mb4) AS BINARY) \
-     AND (PRIVILEGE_TYPE <> 'USAGE' OR IS_GRANTABLE = 'YES') \
+    "PRIVILEGE_TYPE, IS_GRANTABLE FROM information_schema.USER_PRIVILEGES WHERE ",
+    is!("GRANTEE"),
+    " AND (PRIVILEGE_TYPE <> 'USAGE' OR IS_GRANTABLE = 'YES') \
      ORDER BY PRIVILEGE_TYPE LIMIT 5001"
 );
 
@@ -154,73 +291,98 @@ const GLOBAL_PRIVILEGES_SQL: &str = read!(
 /// it does with `SELECT` on the `mysql` database, else each account sees its own rows only
 /// (a grant on `mysql.user` alone lists the accounts without their privileges).
 const OTHERS_VISIBLE_SQL: &str = read!(
-    "1 FROM information_schema.USER_PRIVILEGES \
-     WHERE CAST(GRANTEE AS BINARY) <> CAST(CONVERT(? USING utf8mb4) AS BINARY) LIMIT 1"
+    "1 FROM information_schema.USER_PRIVILEGES WHERE ",
+    is_not!("GRANTEE"),
+    " LIMIT 1"
 );
 
 const DATABASE_PRIVILEGES_SQL: &str = read!(
-    "TABLE_SCHEMA, PRIVILEGE_TYPE, IS_GRANTABLE FROM information_schema.SCHEMA_PRIVILEGES \
-     WHERE CAST(GRANTEE AS BINARY) = CAST(CONVERT(? USING utf8mb4) AS BINARY) \
-     ORDER BY TABLE_SCHEMA, PRIVILEGE_TYPE LIMIT 5001"
+    "TABLE_SCHEMA, PRIVILEGE_TYPE, IS_GRANTABLE \
+     FROM information_schema.SCHEMA_PRIVILEGES WHERE ",
+    is!("GRANTEE"),
+    " ORDER BY TABLE_SCHEMA, PRIVILEGE_TYPE LIMIT 5001"
 );
 
 const TABLE_PRIVILEGES_SQL: &str = read!(
     "TABLE_SCHEMA, TABLE_NAME, PRIVILEGE_TYPE, IS_GRANTABLE \
-     FROM information_schema.TABLE_PRIVILEGES \
-     WHERE CAST(GRANTEE AS BINARY) = CAST(CONVERT(? USING utf8mb4) AS BINARY) \
-     ORDER BY TABLE_SCHEMA, TABLE_NAME, PRIVILEGE_TYPE LIMIT 5001"
+     FROM information_schema.TABLE_PRIVILEGES WHERE ",
+    is!("GRANTEE"),
+    " ORDER BY TABLE_SCHEMA, TABLE_NAME, PRIVILEGE_TYPE LIMIT 5001"
 );
 
 const COLUMN_PRIVILEGES_SQL: &str = read!(
     "TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, PRIVILEGE_TYPE, IS_GRANTABLE \
-     FROM information_schema.COLUMN_PRIVILEGES \
-     WHERE CAST(GRANTEE AS BINARY) = CAST(CONVERT(? USING utf8mb4) AS BINARY) \
-     ORDER BY TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, PRIVILEGE_TYPE LIMIT 5001"
+     FROM information_schema.COLUMN_PRIVILEGES WHERE ",
+    is!("GRANTEE"),
+    " ORDER BY TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, PRIVILEGE_TYPE LIMIT 5001"
 );
 
+/// `Routine_type`: `FUNCTION`, `PROCEDURE` (MariaDB also `PACKAGE`, `PACKAGE BODY`);
 /// `Proc_priv` is a set: `Execute`, `Alter Routine`, `Grant`.
 const ROUTINE_PRIVILEGES_SQL: &str = read!(
-    "Db, Routine_name, Proc_priv FROM mysql.procs_priv WHERE `User` = ? AND `Host` = ? \
-     ORDER BY Db, Routine_name, Routine_type LIMIT 5001"
+    "Db, Routine_name, Routine_type, Proc_priv FROM mysql.procs_priv WHERE ",
+    is!("`User`"),
+    " AND ",
+    is!("`Host`"),
+    " ORDER BY Db, Routine_name, Routine_type LIMIT 5001"
 );
 
 const MYSQL_MEMBER_OF_SQL: &str = read!(
-    "FROM_USER, FROM_HOST, WITH_ADMIN_OPTION FROM mysql.role_edges \
-     WHERE TO_USER = ? AND TO_HOST = ? LIMIT 10001"
+    "FROM_USER, FROM_HOST, WITH_ADMIN_OPTION FROM mysql.role_edges WHERE ",
+    is!("TO_USER"),
+    " AND ",
+    is!("TO_HOST"),
+    " LIMIT 10001"
 );
 
 const MYSQL_MEMBERS_SQL: &str = read!(
-    "TO_USER, TO_HOST, WITH_ADMIN_OPTION FROM mysql.role_edges \
-     WHERE FROM_USER = ? AND FROM_HOST = ? LIMIT 10001"
+    "TO_USER, TO_HOST, WITH_ADMIN_OPTION FROM mysql.role_edges WHERE ",
+    is!("FROM_USER"),
+    " AND ",
+    is!("FROM_HOST"),
+    " LIMIT 10001"
 );
 
 const MYSQL_DEFAULT_ROLES_SQL: &str = read!(
-    "DEFAULT_ROLE_USER, DEFAULT_ROLE_HOST FROM mysql.default_roles \
-     WHERE `USER` = ? AND `HOST` = ? ORDER BY DEFAULT_ROLE_USER, DEFAULT_ROLE_HOST LIMIT 101"
+    "DEFAULT_ROLE_USER, DEFAULT_ROLE_HOST FROM mysql.default_roles WHERE ",
+    is!("`USER`"),
+    " AND ",
+    is!("`HOST`"),
+    " ORDER BY DEFAULT_ROLE_USER, DEFAULT_ROLE_HOST LIMIT 101"
 );
 
 /// The roles granted to the connection's own account, for one that may not read
-/// `mysql.role_edges` (roles granted to its roles have another grantee).
+/// `mysql.role_edges`. The roles granted to its roles are rows of another grantee, and
+/// this grantee column is case- and accent-insensitive: byte for byte, or the roles of a
+/// role named `App` would be listed as direct grants of the account `app`.
 const MYSQL_OWN_ROLES_SQL: &str = read!(
-    "ROLE_NAME, ROLE_HOST, IS_GRANTABLE FROM information_schema.APPLICABLE_ROLES \
-     WHERE GRANTEE = ? AND GRANTEE_HOST = ? LIMIT 10001"
+    "ROLE_NAME, ROLE_HOST, IS_GRANTABLE FROM information_schema.APPLICABLE_ROLES WHERE ",
+    is!("GRANTEE"),
+    " AND ",
+    is!("GRANTEE_HOST"),
+    " LIMIT 10001"
 );
 
 const MARIADB_MEMBER_OF_SQL: &str = read!(
-    "`Role`, Admin_option FROM mysql.roles_mapping WHERE `User` = ? AND `Host` = ? \
-     LIMIT 10001"
+    "`Role`, Admin_option FROM mysql.roles_mapping WHERE ",
+    is!("`User`"),
+    " AND ",
+    is!("`Host`"),
+    " LIMIT 10001"
 );
 
 /// The grantees of a role: accounts, and roles (empty host).
 const MARIADB_MEMBERS_SQL: &str = read!(
-    "`User`, `Host`, Admin_option FROM mysql.roles_mapping WHERE `Role` = ? \
-     LIMIT 10001"
+    "`User`, `Host`, Admin_option FROM mysql.roles_mapping WHERE ",
+    is!("`Role`"),
+    " LIMIT 10001"
 );
 
 /// The same as [`MYSQL_OWN_ROLES_SQL`]; MariaDB writes this grantee `name@host`.
 const MARIADB_OWN_ROLES_SQL: &str = read!(
-    "ROLE_NAME, IS_GRANTABLE FROM information_schema.APPLICABLE_ROLES \
-     WHERE GRANTEE = ? LIMIT 10001"
+    "ROLE_NAME, IS_GRANTABLE FROM information_schema.APPLICABLE_ROLES WHERE ",
+    is!("GRANTEE"),
+    " LIMIT 10001"
 );
 
 /// Every statement this file runs (checked by `accounts::tests` and by the tests below);
@@ -231,8 +393,11 @@ pub const ALL_SQL: &[&str] = &[
     MYSQL_LIST_SQL,
     MYSQL_GRANTED_ROLES_SQL,
     MARIADB_LIST_SQL,
+    MARIADB_VIEW_LIST_SQL,
     MYSQL_ACCOUNT_SQL,
     MARIADB_ACCOUNT_SQL,
+    MARIADB_AUTH_CHAIN_SQL,
+    MARIADB_VIEW_ACCOUNT_SQL,
     OTHERS_VISIBLE_SQL,
     GLOBAL_PRIVILEGES_SQL,
     DATABASE_PRIVILEGES_SQL,
@@ -268,14 +433,19 @@ fn split_current_user(s: &str) -> AccountRef {
     }
 }
 
-/// Whether the server refused a read for lack of privileges: errors 1142 and 1143
-/// (`SELECT command denied to user … for table | column …`), 1044 and 1227 (`Access
-/// denied …`). The driver's `AppError` carries the server's message without its code, so
-/// this reads the message: it holds for English `lc_messages` (the default). On a server
-/// with translated messages such a refusal stays an error; it is rare, since the tables
-/// the account has no privilege at all on are not queried (see [`Reads::visible`]).
+/// Whether the server refused a read for lack of privileges, by its error number (the
+/// driver keeps it; the message follows the server's `lc_messages`): 1142 and 1143
+/// (`SELECT command denied to user … for table | column …`), 1044, 1045 and 1227 (`Access
+/// denied …`).
 fn is_denied(e: &AppError) -> bool {
-    e.kind == ErrorKind::Query && e.message.to_ascii_lowercase().contains("denied")
+    matches!(e.code, Some(1142 | 1143 | 1044 | 1045 | 1227))
+}
+
+/// The server's own time limit stopped the statement: MySQL 3024 (the
+/// `MAX_EXECUTION_TIME` of [`read!`]), MariaDB 1969 (`max_statement_time`, when the
+/// server or the account has one).
+fn is_server_timeout(e: &AppError) -> bool {
+    matches!(e.code, Some(3024 | 1969))
 }
 
 fn unexpected() -> AppError {
@@ -288,6 +458,10 @@ fn not_found() -> AppError {
 
 fn timed_out() -> AppError {
     AppError::new(ErrorKind::Query, TIMED_OUT)
+}
+
+fn too_many() -> AppError {
+    AppError::new(ErrorKind::Invalid, TOO_MANY)
 }
 
 /// A catalog value as text; `None` for NULL (and for bytes, which no statement here
@@ -330,6 +504,10 @@ fn limit(value: Option<String>) -> Option<String> {
     value.filter(|v| v.parse::<f64>().map_or(!v.is_empty(), |n| n != 0.0))
 }
 
+fn non_empty(value: Option<String>) -> Option<String> {
+    value.filter(|v| !v.is_empty())
+}
+
 fn attribute(key: &str, value: Option<String>) -> AccountAttribute {
     AccountAttribute {
         key: key.to_string(),
@@ -339,6 +517,18 @@ fn attribute(key: &str, value: Option<String>) -> AccountAttribute {
 
 fn is_system(name: &str, kind: AccountKind, mariadb: bool) -> bool {
     SYSTEM_ACCOUNTS.contains(&name) || (mariadb && kind == AccountKind::Role && name == "PUBLIC")
+}
+
+/// MySQL has no role flag. An account is a role when it is granted to another one, or
+/// when it is as `CREATE ROLE` makes it: locked, with an expired password (a role nobody
+/// received yet). An account an administrator locked and expired is one too: by the
+/// contract a `User` can log in, and that one cannot.
+fn mysql_kind(granted: bool, locked: bool, expired: bool) -> AccountKind {
+    if granted || (locked && expired) {
+        AccountKind::Role
+    } else {
+        AccountKind::User
+    }
 }
 
 /// What `detail` is asked for must be a possible name before anything is sent: no NUL
@@ -385,7 +575,8 @@ impl<'a> Reads<'a> {
     /// (the driver would skip its cleanup): the call fails with [`TIMED_OUT`], or with the
     /// statement's own error when the connection is lost. A cancel that cannot be sent
     /// leaves the statement to its own end (MySQL's time limit; MariaDB has none that is
-    /// a plain read), as for every other read of the connection.
+    /// a plain read), as for every other read of the connection. The server's own time
+    /// limit, when it wins the race, is [`TIMED_OUT`] too.
     async fn query(&self, sql: &'static str, params: &[&str]) -> AppResult<ResultSet> {
         if !ALL_SQL.contains(&sql) {
             return Err(AppError::new(
@@ -407,6 +598,7 @@ impl<'a> Reads<'a> {
         let query = self.s.query_cancellable(&stmt, &cancel);
         tokio::pin!(query);
         match tokio::time::timeout_at(self.deadline, &mut query).await {
+            Ok(Err(e)) if is_server_timeout(&e) => Err(timed_out()),
             Ok(out) => out,
             Err(_) => {
                 // Still waiting for the connection: it will not run. Running: the driver
@@ -440,6 +632,49 @@ impl<'a> Reads<'a> {
         }
     }
 
+    /// A whole list of accounts, read by pages of [`PAGE`] rows: `sql` (a [`past!`]
+    /// statement) from the start, then after the last key read (the first two columns, in
+    /// byte order) until a page is not full. `None` when `table` cannot be read; more
+    /// than [`MAX_ACCOUNTS`] rows is refused.
+    async fn pages(
+        &self,
+        table: &str,
+        sql: &'static str,
+    ) -> AppResult<Option<Vec<Vec<CellValue>>>> {
+        let mut rows: Vec<Vec<CellValue>> = Vec::new();
+        let mut last: Option<(String, String)> = None;
+        loop {
+            // An empty first parameter: from the start.
+            let after = match &last {
+                None => ["", "", "", ""],
+                Some((user, host)) => ["-", user.as_str(), user.as_str(), host.as_str()],
+            };
+            let Some(page) = self.optional(table, sql, &after).await? else {
+                return Ok(None);
+            };
+            let full = page.truncated || page.rows.len() >= PAGE;
+            for row in page.rows {
+                let key = (required(&row, 0)?, required(&row, 1)?);
+                // Strictly forward, whatever the server answers: each page starts after
+                // the last key, so the read ends and no account comes twice.
+                let forward = last.as_ref().is_none_or(|(user, host)| {
+                    (user.as_bytes(), host.as_bytes()) < (key.0.as_bytes(), key.1.as_bytes())
+                });
+                if !forward {
+                    return Err(unexpected());
+                }
+                last = Some(key);
+                rows.push(row);
+            }
+            if rows.len() > MAX_ACCOUNTS {
+                return Err(too_many());
+            }
+            if !full {
+                return Ok(Some(rows));
+            }
+        }
+    }
+
     async fn current_account(&self) -> AppResult<AccountRef> {
         let rs = self.query(CURRENT_ACCOUNT_SQL, &[]).await?;
         let me = rs.rows.first().and_then(|row| cell(row, 0));
@@ -447,11 +682,11 @@ impl<'a> Reads<'a> {
     }
 }
 
-/// The rows of a list that must be whole (accounts, role grants): more than one result
-/// keeps is refused, since the list would be cut.
+/// The rows of a list of role grants, which must be whole: more than one result keeps is
+/// refused, since the list would be cut.
 fn all_rows(rs: &ResultSet) -> AppResult<&[Vec<CellValue>]> {
-    if rs.truncated || rs.rows.len() > MAX_ACCOUNTS {
-        return Err(AppError::new(ErrorKind::Invalid, TOO_MANY));
+    if rs.truncated || rs.rows.len() > MAX_ROLE_GRANTS {
+        return Err(too_many());
     }
     Ok(&rs.rows)
 }
@@ -472,20 +707,23 @@ fn sorted_grants(mut grants: Vec<RoleGrant>) -> Vec<RoleGrant> {
     grants
 }
 
-/// The accounts of the server: `mysql.user` (MySQL) or `mysql.global_priv` (MariaDB),
-/// sorted by name then host; only the connection's own account, with `OwnAccountOnly`,
-/// when it may not read that table.
+/// The accounts of the server: `mysql.user` (MySQL), `mysql.global_priv` or else the
+/// `mysql.user` view (MariaDB), sorted by name then host; only the connection's own
+/// account, with `OwnAccountOnly`, when it may read none of them.
 pub async fn list(s: &dyn Session) -> AppResult<AccountList> {
     let mariadb = is_mariadb(&s.server_version());
     let reads = Reads::start(s).await?;
     let me = reads.current_account().await?;
 
-    let (table, sql) = if mariadb {
-        ("global_priv", MARIADB_LIST_SQL)
+    let mut rows = if mariadb {
+        reads.pages("global_priv", MARIADB_LIST_SQL).await?
     } else {
-        ("user", MYSQL_LIST_SQL)
+        reads.pages("user", MYSQL_LIST_SQL).await?
     };
-    let Some(rs) = reads.optional(table, sql, &[]).await? else {
+    if mariadb && rows.is_none() {
+        rows = reads.pages("user", MARIADB_VIEW_LIST_SQL).await?;
+    }
+    let Some(rows) = rows else {
         return Ok(AccountList {
             accounts: vec![AccountSummary {
                 system: is_system(&me.name, AccountKind::User, mariadb),
@@ -497,10 +735,11 @@ pub async fn list(s: &dyn Session) -> AppResult<AccountList> {
         });
     };
 
-    let mut accounts = Vec::new();
+    let mut accounts = Vec::with_capacity(rows.len());
     let mut limitations = Vec::new();
     if mariadb {
-        for row in all_rows(&rs)? {
+        // `User`, `Host`, the role flag, and the lock (the table only: the view has none).
+        for row in &rows {
             let (name, host) = (required(row, 0)?, required(row, 1)?);
             let kind = if flag(cell(row, 2)) {
                 AccountKind::Role
@@ -520,24 +759,18 @@ pub async fn list(s: &dyn Session) -> AppResult<AccountList> {
         }
     } else {
         let mut roles: HashSet<(String, String)> = HashSet::new();
-        match reads
-            .optional("role_edges", MYSQL_GRANTED_ROLES_SQL, &[])
-            .await?
-        {
+        match reads.pages("role_edges", MYSQL_GRANTED_ROLES_SQL).await? {
             Some(granted) => {
-                for row in all_rows(&granted)? {
+                for row in &granted {
                     roles.insert((required(row, 0)?, required(row, 1)?));
                 }
             }
             None => limitations.push(Limitation::RolesHidden),
         }
-        for row in all_rows(&rs)? {
+        for row in &rows {
             let key = (required(row, 0)?, required(row, 1)?);
-            let kind = if roles.contains(&key) {
-                AccountKind::Role
-            } else {
-                AccountKind::User
-            };
+            let locked = flag(cell(row, 2));
+            let kind = mysql_kind(roles.contains(&key), locked, flag(cell(row, 3)));
             let (name, host) = key;
             accounts.push(AccountSummary {
                 system: is_system(&name, kind, false),
@@ -546,7 +779,7 @@ pub async fn list(s: &dyn Session) -> AppResult<AccountList> {
                     host: Some(host),
                 },
                 kind,
-                locked: flag(cell(row, 2)),
+                locked,
             });
         }
     }
@@ -568,8 +801,10 @@ struct Found {
     /// The server's own spelling of the name and host (what the other tables hold).
     user: String,
     host: String,
-    /// `None` on MySQL, where a role is known by its members.
+    /// `None` on MySQL, where a role is first known by its members.
     kind: Option<AccountKind>,
+    /// MySQL: as `CREATE ROLE` leaves an account (see [`mysql_kind`]).
+    role_like: bool,
     /// Without `defaultRole` on MySQL (another table).
     attributes: Vec<AccountAttribute>,
     /// MariaDB: the `defaultRole` and `maxStatementTime` values, after the common keys.
@@ -577,14 +812,17 @@ struct Found {
 }
 
 fn mysql_found(row: &[CellValue]) -> AppResult<Found> {
+    let (locked, expired) = (flag(cell(row, 3)), flag(cell(row, 4)));
     Ok(Found {
         user: required(row, 0)?,
         host: required(row, 1)?,
         kind: None,
+        role_like: locked && expired,
         attributes: vec![
-            attribute("authPlugin", cell(row, 2).filter(|p| !p.is_empty())),
-            attribute("locked", bool_text(flag(cell(row, 3)))),
-            attribute("passwordExpired", bool_text(flag(cell(row, 4)))),
+            // The first factor's plugin (the others are in `User_attributes`, never read).
+            attribute("authPlugin", non_empty(cell(row, 2))),
+            attribute("locked", bool_text(locked)),
+            attribute("passwordExpired", bool_text(expired)),
             attribute("passwordLastChanged", cell(row, 5)),
             // NULL: the server's default policy; 0: never expires.
             attribute("passwordLifetime", cell(row, 6)),
@@ -594,37 +832,80 @@ fn mysql_found(row: &[CellValue]) -> AppResult<Found> {
             attribute("maxUserConnections", limit(cell(row, 10))),
             attribute(
                 "ssl",
-                cell(row, 11)
-                    .filter(|t| !t.is_empty())
-                    .map(|t| t.to_ascii_uppercase()),
+                non_empty(cell(row, 11)).map(|t| t.to_ascii_uppercase()),
             ),
         ],
         tail: Vec::new(),
     })
 }
 
-fn mariadb_found(row: &[CellValue]) -> AppResult<Found> {
-    let kind = if flag(cell(row, 2)) {
-        AccountKind::Role
-    } else {
-        AccountKind::User
+/// The plugins an account may authenticate with, `a OR b` in the order of
+/// `IDENTIFIED VIA a OR b`: `top` is the account's own `plugin`, `alternatives` the plugin
+/// of each `auth_or` entry. That array holds every authentication of the chain in order,
+/// one of them as an empty object standing for the account's own (`plugin` and
+/// `authentication_string` beside `auth_or`); an entry without a plugin is therefore that
+/// one, or the end of the array.
+fn auth_chain(top: Option<String>, alternatives: &[Option<String>]) -> Option<String> {
+    let Some(last) = alternatives.iter().rposition(Option::is_some) else {
+        return top;
     };
-    // 0 marks an expired password; then there is no date of a last change.
-    let changed = cell(row, 5);
-    let expired = changed.as_deref().is_some_and(|c| c.trim() == "0");
-    let ssl = cell(row, 12).and_then(|t| match t.trim() {
+    // The account's own place: the gap before the last named entry, else right after it.
+    let own = alternatives[..last]
+        .iter()
+        .position(Option::is_none)
+        .unwrap_or(last + 1);
+    let mut names: Vec<String> = Vec::new();
+    for i in 0..=last.max(own) {
+        let name = if i == own {
+            top.clone()
+        } else {
+            alternatives.get(i).cloned().flatten()
+        };
+        names.extend(name);
+    }
+    // Every entry read has a plugin: the chain may go on.
+    if alternatives.iter().all(Option::is_some) {
+        names.push("…".to_string());
+    }
+    Some(names.join(" OR "))
+}
+
+/// MariaDB's `ssl_type`: a number in `Priv`, a word in the view.
+fn mariadb_ssl(value: Option<String>) -> Option<String> {
+    value.and_then(|t| match t.trim() {
         "" | "0" => None,
         "1" => Some("ANY".to_string()),
         "2" => Some("X509".to_string()),
         "3" => Some("SPECIFIED".to_string()),
-        other => Some(other.to_string()),
-    });
+        other => Some(other.to_ascii_uppercase()),
+    })
+}
+
+fn mariadb_kind(is_role: Option<String>) -> AccountKind {
+    if flag(is_role) {
+        AccountKind::Role
+    } else {
+        AccountKind::User
+    }
+}
+
+fn mariadb_found(row: &[CellValue], chain: &[CellValue]) -> AppResult<Found> {
+    // 0 marks an expired password; then there is no date of a last change.
+    let changed = cell(row, 5);
+    let expired = changed.as_deref().is_some_and(|c| c.trim() == "0");
+    let alternatives: Vec<Option<String>> = (0..MAX_AUTH_ALTERNATIVES)
+        .map(|i| non_empty(cell(chain, i)))
+        .collect();
     Ok(Found {
         user: required(row, 0)?,
         host: required(row, 1)?,
-        kind: Some(kind),
+        kind: Some(mariadb_kind(cell(row, 2))),
+        role_like: false,
         attributes: vec![
-            attribute("authPlugin", cell(row, 3).filter(|p| !p.is_empty())),
+            attribute(
+                "authPlugin",
+                auth_chain(non_empty(cell(row, 3)), &alternatives),
+            ),
             attribute("locked", bool_text(flag(cell(row, 4)))),
             attribute("passwordExpired", bool_text(expired)),
             attribute(
@@ -644,23 +925,47 @@ fn mariadb_found(row: &[CellValue]) -> AppResult<Found> {
             attribute("maxUpdatesPerHour", limit(cell(row, 9))),
             attribute("maxConnectionsPerHour", limit(cell(row, 10))),
             attribute("maxUserConnections", limit(cell(row, 11))),
-            attribute("ssl", ssl),
+            attribute("ssl", mariadb_ssl(cell(row, 12))),
         ],
         tail: vec![
-            attribute("defaultRole", cell(row, 13).filter(|r| !r.is_empty())),
+            attribute("defaultRole", non_empty(cell(row, 13))),
             attribute("maxStatementTime", limit(cell(row, 14))),
         ],
     })
 }
 
+/// The account through MariaDB's `mysql.user` view: no `locked`, `passwordLastChanged` or
+/// `passwordLifetime` key (the view has none of them), and the first plugin only.
+fn mariadb_view_found(row: &[CellValue]) -> AppResult<Found> {
+    Ok(Found {
+        user: required(row, 0)?,
+        host: required(row, 1)?,
+        kind: Some(mariadb_kind(cell(row, 2))),
+        role_like: false,
+        attributes: vec![
+            attribute("authPlugin", non_empty(cell(row, 3))),
+            attribute("passwordExpired", bool_text(flag(cell(row, 4)))),
+            attribute("maxQueriesPerHour", limit(cell(row, 5))),
+            attribute("maxUpdatesPerHour", limit(cell(row, 6))),
+            attribute("maxConnectionsPerHour", limit(cell(row, 7))),
+            attribute("maxUserConnections", limit(cell(row, 8))),
+            attribute("ssl", mariadb_ssl(cell(row, 9))),
+        ],
+        tail: vec![
+            attribute("defaultRole", non_empty(cell(row, 10))),
+            attribute("maxStatementTime", limit(cell(row, 11))),
+        ],
+    })
+}
+
 /// Privilege rows up to the cap; one more sets `truncated` and nothing else is read.
-struct Capped<T> {
-    rows: Vec<T>,
+struct Capped {
+    rows: Vec<PrivilegeRow>,
     cap: usize,
     truncated: bool,
 }
 
-impl<T> Capped<T> {
+impl Capped {
     fn new(cap: usize) -> Self {
         Capped {
             rows: Vec::new(),
@@ -669,7 +974,7 @@ impl<T> Capped<T> {
         }
     }
 
-    fn push(&mut self, row: T) {
+    fn push(&mut self, row: PrivilegeRow) {
         if self.rows.len() < self.cap {
             self.rows.push(row);
         } else {
@@ -706,11 +1011,16 @@ fn privilege_row(scope: PrivilegeScope, row: &[CellValue]) -> AppResult<Privileg
     })
 }
 
-/// The rows of one `mysql.procs_priv` row (`Db`, `Routine_name`, `Proc_priv`): one per
-/// privilege of the set, `Grant` being their grant option (alone, a `USAGE` row with it).
+/// The rows of one `mysql.procs_priv` row (`Db`, `Routine_name`, `Routine_type`,
+/// `Proc_priv`): one per privilege of the set, `Grant` being their grant option (alone, a
+/// `USAGE` row with it). The object says which routine it is (`shop.total (function)`): a
+/// function and a procedure may share a name.
 fn routine_rows(row: &[CellValue]) -> AppResult<Vec<PrivilegeRow>> {
-    let object = format!("{}.{}", required(row, 0)?, required(row, 1)?);
-    let set = cell(row, 2).unwrap_or_default();
+    let mut object = format!("{}.{}", required(row, 0)?, required(row, 1)?);
+    if let Some(kind) = non_empty(cell(row, 2)) {
+        object.push_str(&format!(" ({})", kind.to_ascii_lowercase()));
+    }
+    let set = cell(row, 3).unwrap_or_default();
     let all: Vec<&str> = set
         .split(',')
         .map(str::trim)
@@ -743,7 +1053,9 @@ fn routine_rows(row: &[CellValue]) -> AppResult<Vec<PrivilegeRow>> {
 /// `OwnAccountOnly` in a detail: the account catalog is not readable. For the connection's
 /// own account its attributes are missing; for another account (seen through a grant on
 /// the account table alone) its `information_schema` privileges are, and the empty list
-/// must not be read as "no privilege".
+/// must not be read as "no privilege". `GlobalPrivilegesHidden`: a MariaDB role, whose
+/// global privileges `information_schema` does not list (they are a bit mask in `Priv`,
+/// not decoded here).
 pub(crate) async fn detail_capped(
     s: &dyn Session,
     a: &AccountRef,
@@ -760,20 +1072,33 @@ pub(crate) async fn detail_capped(
     let (mut own_only, mut roles_hidden, mut routines_hidden) = (false, false, false);
 
     // The account and its attributes.
-    let (table, sql) = if mariadb {
-        ("global_priv", MARIADB_ACCOUNT_SQL)
-    } else {
-        ("user", MYSQL_ACCOUNT_SQL)
-    };
-    let found = match reads.optional(table, sql, &asked).await? {
-        Some(rs) => {
-            let row = rs.rows.first().ok_or_else(not_found)?;
-            if mariadb {
-                mariadb_found(row)?
-            } else {
-                mysql_found(row)?
-            }
+    let first = |rs: &ResultSet| rs.rows.first().cloned().ok_or_else(not_found);
+    let mut found = None;
+    if !mariadb {
+        if let Some(rs) = reads.optional("user", MYSQL_ACCOUNT_SQL, &asked).await? {
+            found = Some(mysql_found(&first(&rs)?)?);
         }
+    } else if let Some(rs) = reads
+        .optional("global_priv", MARIADB_ACCOUNT_SQL, &asked)
+        .await?
+    {
+        let row = first(&rs)?;
+        // The other plugins of an `OR` chain; without them (the driver refuses the
+        // statement under `sql_mode = MSSQL`), the account's own plugin alone.
+        let chain = match reads.query(MARIADB_AUTH_CHAIN_SQL, &asked).await {
+            Ok(rs) => rs.rows.into_iter().next().unwrap_or_default(),
+            Err(e) if e.kind == ErrorKind::Invalid || is_denied(&e) => Vec::new(),
+            Err(e) => return Err(e),
+        };
+        found = Some(mariadb_found(&row, &chain)?);
+    } else if let Some(rs) = reads
+        .optional("user", MARIADB_VIEW_ACCOUNT_SQL, &asked)
+        .await?
+    {
+        found = Some(mariadb_view_found(&first(&rs)?)?);
+    }
+    let found = match found {
+        Some(found) => found,
         // The account list is not readable: only the connection's own account is known
         // to exist, and its attributes stay unread.
         None => {
@@ -785,6 +1110,7 @@ pub(crate) async fn detail_capped(
                 user: me.name.clone(),
                 host: my_host.clone(),
                 kind: mariadb.then_some(AccountKind::User),
+                role_like: false,
                 attributes: Vec::new(),
                 tail: Vec::new(),
             }
@@ -794,6 +1120,7 @@ pub(crate) async fn detail_capped(
         user,
         host,
         kind,
+        role_like,
         mut attributes,
         tail,
     } = found;
@@ -915,12 +1242,7 @@ pub(crate) async fn detail_capped(
         }
     }
     attributes.extend(tail);
-    // MySQL: a role is an account granted to another one.
-    let kind = kind.unwrap_or(if members.is_empty() {
-        AccountKind::User
-    } else {
-        AccountKind::Role
-    });
+    let kind = kind.unwrap_or_else(|| mysql_kind(!members.is_empty(), role_like, role_like));
 
     // Privileges, scope after scope until the cap. `information_schema` writes a grantee
     // `'name'@'host'` with nothing escaped (a role of MariaDB: an empty host).
@@ -965,21 +1287,23 @@ pub(crate) async fn detail_capped(
             None => routines_hidden = true,
         }
     }
+    // A role of MariaDB has no host, and `information_schema.USER_PRIVILEGES` lists the
+    // global privileges of accounts only: whatever the role holds on `*.*` is not above.
+    let mariadb_role = mariadb && kind == AccountKind::Role;
     let limitations = [
         (own_only, Limitation::OwnAccountOnly),
         (roles_hidden, Limitation::RolesHidden),
         (routines_hidden, Limitation::RoutinesHidden),
+        (mariadb_role, Limitation::GlobalPrivilegesHidden),
     ]
     .into_iter()
     .filter_map(|(set, limitation)| set.then_some(limitation))
     .collect();
 
-    // A role of MariaDB has no host.
-    let hostless = mariadb && kind == AccountKind::Role;
     Ok(AccountDetail {
         account: AccountRef {
             name: user,
-            host: if hostless { None } else { Some(host) },
+            host: if mariadb_role { None } else { Some(host) },
         },
         kind,
         attributes,
@@ -1184,15 +1508,20 @@ mod tests {
         }
     }
 
+    /// The server's refusal (error 1142), in the language of a French `lc_messages`.
     fn denied(table: &str) -> AppResult<ResultSet> {
         Err(AppError::new(
             ErrorKind::Query,
-            format!("SELECT command denied to user 'app'@'%' for table '{table}'"),
-        ))
+            format!(
+                "La commande 'SELECT' est interdite à l'utilisateur: 'app'@'%' sur la table '{table}'"
+            ),
+        )
+        .with_code(1142))
     }
 
     /// A MySQL server seen by an account with every right: `root@%`, an account `app@%`
-    /// member of the role `readers@%`; any other account asked for exists, bare.
+    /// member of the role `readers@%`, a role `writers@%` nobody received yet; any other
+    /// account asked for exists, bare. The list comes in the byte order of its key.
     fn mysql_server(stmt: &Statement) -> AppResult<ResultSet> {
         Ok(match stmt.sql.as_str() {
             CURRENT_ACCOUNT_SQL => rows(&[&["root@%"]]),
@@ -1203,12 +1532,13 @@ mod tests {
                 &["default_roles"],
             ]),
             MYSQL_LIST_SQL => rows(&[
-                &["zed", "%", "N"],
-                &["app", "localhost", "Y"],
-                &["readers", "%", "Y"],
-                &["mysql.sys", "localhost", "Y"],
-                &["app", "%", "N"],
-                &["root", "%", "N"],
+                &["app", "%", "N", "N"],
+                &["app", "localhost", "Y", "N"],
+                &["mysql.sys", "localhost", "Y", "N"],
+                &["readers", "%", "N", "N"],
+                &["root", "%", "N", "N"],
+                &["writers", "%", "Y", "Y"],
+                &["zed", "%", "N", "Y"],
             ]),
             MYSQL_GRANTED_ROLES_SQL => rows(&[&["readers", "%"]]),
             MYSQL_ACCOUNT_SQL if param(stmt, 0) == "app" => cells(vec![vec![
@@ -1259,9 +1589,15 @@ mod tests {
                 rows(&[&["shop", "orders", "total", "UPDATE", "NO"]])
             }
             ROUTINE_PRIVILEGES_SQL if param(stmt, 0) == "app" => rows(&[
-                &["shop", "close_day", "Execute,Alter Routine,Grant"],
-                &["shop", "open_day", "Execute"],
-                &["shop", "audit", "Grant"],
+                &["shop", "audit", "PROCEDURE", "Grant"],
+                &[
+                    "shop",
+                    "close_day",
+                    "PROCEDURE",
+                    "Execute,Alter Routine,Grant",
+                ],
+                &["shop", "total", "FUNCTION", "Execute"],
+                &["shop", "total", "PROCEDURE", "Execute"],
             ]),
             _ => rows(&[]),
         })
@@ -1278,10 +1614,10 @@ mod tests {
                 &["roles_mapping"],
             ]),
             MARIADB_LIST_SQL => rows(&[
-                &["readers", "", "1", "\0"],
-                &["app", "%", "\0", "1"],
                 &["PUBLIC", "", "1", "\0"],
+                &["app", "%", "\0", "1"],
                 &["mariadb.sys", "localhost", "\0", "1"],
+                &["readers", "", "1", "\0"],
                 &["root", "%", "\0", "\0"],
             ]),
             MARIADB_ACCOUNT_SQL if param(stmt, 0) == "app" && param(stmt, 1) == "%" => rows(&[&[
@@ -1397,6 +1733,7 @@ mod tests {
             assert_eq!(sql.matches("SELECT").count(), 1, "{sql}");
             assert!(sql.contains(" LIMIT "), "{sql}");
         }
+        assert_eq!(ALL_SQL.len(), 23);
         assert_eq!(
             HEAD,
             format!(
@@ -1410,10 +1747,15 @@ mod tests {
 
     #[test]
     fn sql_never_reads_secrets() {
-        // The keys of MariaDB's `Priv` document this file may read: attributes, never
-        // `authentication_string` or `auth_or` (the alternative authentications, hashes
-        // included).
-        const KEYS: [&str; 12] = [
+        // The keys of MariaDB's `Priv` document this file may read: attributes, and of
+        // each alternative authentication (`auth_or`) its plugin name; never an
+        // `authentication_string`.
+        const KEYS: [&str; 17] = [
+            "auth_or[0].plugin",
+            "auth_or[1].plugin",
+            "auth_or[2].plugin",
+            "auth_or[3].plugin",
+            "auth_or[4].plugin",
             "is_role",
             "account_locked",
             "plugin",
@@ -1435,7 +1777,6 @@ mod tests {
             // `SHOW CREATE USER` print `IDENTIFIED … AS '<hash>'`.
             for word in [
                 "user_attributes",
-                "auth_or",
                 "identified",
                 "show",
                 "json_extract",
@@ -1454,6 +1795,17 @@ mod tests {
                 let key = sql[i + 3..].split('\'').next().unwrap();
                 assert!(KEYS.contains(&key), "{key} in {sql}");
             }
+            // `auth_or` only in those paths, and only in the statement made for them.
+            assert_eq!(
+                lower.matches("auth_or").count(),
+                lower.matches("'$.auth_or[").count(),
+                "{sql}"
+            );
+            assert_eq!(
+                lower.contains("auth_or"),
+                *sql == MARIADB_AUTH_CHAIN_SQL,
+                "{sql}"
+            );
         }
         // The guard does see what it is there for.
         assert_eq!(
@@ -1467,12 +1819,22 @@ mod tests {
 
     #[test]
     fn statements_are_bounded() {
-        let accounts = format!(" LIMIT {}", MAX_ACCOUNTS + 1);
-        // Lists that must be whole: as many rows as a session keeps, one more is refused.
+        // Accounts: by pages, in the byte order of the key each page continues after.
+        let page = format!(" LIMIT {PAGE}");
         for sql in [
             MYSQL_LIST_SQL,
             MYSQL_GRANTED_ROLES_SQL,
             MARIADB_LIST_SQL,
+            MARIADB_VIEW_LIST_SQL,
+        ] {
+            assert!(sql.ends_with(&page), "{sql}");
+            assert!(sql.contains(" ORDER BY CAST("), "{sql}");
+            assert_eq!(sql.matches('?').count(), 4, "{sql}");
+        }
+        const { assert!(PAGE <= MAX_RESULT_ROWS && MAX_ACCOUNTS % PAGE == 0) };
+        // Role grants must be whole: as many rows as a session keeps, one more is refused.
+        let grants = format!(" LIMIT {}", MAX_ROLE_GRANTS + 1);
+        for sql in [
             MYSQL_MEMBER_OF_SQL,
             MYSQL_MEMBERS_SQL,
             MYSQL_OWN_ROLES_SQL,
@@ -1480,9 +1842,8 @@ mod tests {
             MARIADB_MEMBERS_SQL,
             MARIADB_OWN_ROLES_SQL,
         ] {
-            assert!(sql.ends_with(&accounts), "{sql}");
+            assert!(sql.ends_with(&grants), "{sql}");
         }
-        assert!(TOO_MANY.contains(&MAX_ACCOUNTS.to_string()));
         // One row past the cap, so a cut is known; a session keeps that many rows.
         const { assert!(MAX_PRIVILEGE_ROWS < MAX_RESULT_ROWS) };
         let capped = format!(" LIMIT {}", MAX_PRIVILEGE_ROWS + 1);
@@ -1521,28 +1882,96 @@ mod tests {
         assert_eq!(split_current_user("odd"), acc("odd", None));
     }
 
+    /// Account names are case-sensitive; several of the columns they are compared with
+    /// are not (and ignore accents and trailing spaces). Every bound name is therefore
+    /// compared byte for byte: no `?` stands anywhere else in a statement.
     #[test]
-    fn denied_is_read_from_the_message() {
-        let query = |m: &str| AppError::new(ErrorKind::Query, m);
-        for message in [
-            "SELECT command denied to user 'app'@'%' for table 'user'",
-            "SELECT command denied to user 'app'@'%' for table `mysql`.`global_priv`",
-            "SELECT command denied to user 'app'@'%' for column 'account_locked' in table 'user'",
-            "Access denied for user 'app'@'%' to database 'mysql'",
-            "Access denied; you need (at least one of) the SUPER privilege(s) for this operation",
-        ] {
-            assert!(is_denied(&query(message)), "{message}");
+    fn every_bound_name_is_compared_byte_for_byte() {
+        const BOUND: &str = " CAST(CONVERT(? USING utf8mb4) AS BINARY)";
+        let mut bound = 0;
+        for sql in ALL_SQL {
+            for (i, _) in sql.match_indices('?') {
+                // `CAST(<column> AS BINARY) <operator> CAST(CONVERT(? USING utf8mb4) AS BINARY)`
+                let start = i - " CAST(CONVERT(".len();
+                assert!(sql[start..].starts_with(BOUND), "{sql}");
+                let left = &sql[..start];
+                let operator = ["<>", "=", ">"]
+                    .into_iter()
+                    .find(|op| left.ends_with(op))
+                    .unwrap_or_else(|| panic!("no comparison before a parameter: {sql}"));
+                let left = left[..left.len() - operator.len()].trim_end();
+                assert!(left.ends_with(" AS BINARY)"), "{sql}");
+                let column = &left[left.rfind("CAST(").expect("a cast")..];
+                assert!(
+                    !column.contains('?') && !column.contains("CONVERT"),
+                    "{sql}"
+                );
+                bound += 1;
+            }
+            // No comparison with a name written any other way.
+            assert!(!sql.contains("= ?") && !sql.contains("LIKE"), "{sql}");
         }
-        assert!(!is_denied(&query("Table 'mysql.role_edges' doesn't exist")));
+        assert_eq!(bound, 43);
+    }
+
+    /// A refusal is known by the server's error number, whatever the language of its
+    /// message (`lc_messages`).
+    #[test]
+    fn denied_is_read_from_the_error_number() {
+        let query = |m: &str, code: u16| AppError::new(ErrorKind::Query, m).with_code(code);
+        for (message, code) in [
+            (
+                "SELECT command denied to user 'app'@'%' for table 'user'",
+                1142,
+            ),
+            (
+                "La commande 'SELECT' est interdite à l'utilisateur: 'app'@'%' sur la table 'user'",
+                1142,
+            ),
+            (
+                "Befehl SELECT nicht erlaubt für Benutzer 'app'@'%' und Feld 'Host' in Tabelle 'user'",
+                1143,
+            ),
+            (
+                "Accès refusé pour l'utilisateur: 'app'@'%'. Base 'mysql'",
+                1044,
+            ),
+            (
+                "Access denied; you need (at least one of) the SUPER privilege(s) for this operation",
+                1227,
+            ),
+        ] {
+            assert!(is_denied(&query(message, code)), "{message}");
+        }
+        assert!(is_denied(
+            &AppError::new(ErrorKind::Auth, "Access denied for user 'app'@'%'").with_code(1045)
+        ));
+        // Another error, or the same words without the server's number.
         assert!(!is_denied(&query(
-            "Query execution was interrupted, maximum statement execution time exceeded"
+            "Table 'mysql.role_edges' doesn't exist",
+            1146
         )));
-        // Only a statement the server answered: not a lost link, not a cancel.
+        assert!(!is_denied(&AppError::new(
+            ErrorKind::Query,
+            "SELECT command denied to user 'app'@'%' for table 'user'"
+        )));
         assert!(!is_denied(&AppError::new(
             ErrorKind::ConnectionLost,
             "Access denied"
         )));
-        assert!(!is_denied(&AppError::new(ErrorKind::Cancelled, "denied")));
+        // The servers' own time limits.
+        assert!(is_server_timeout(&query(
+            "maximum statement execution time exceeded",
+            3024
+        )));
+        assert!(is_server_timeout(&query(
+            "max_statement_time exceeded",
+            1969
+        )));
+        assert!(!is_server_timeout(&query(
+            "Query execution was interrupted",
+            1317
+        )));
     }
 
     #[tokio::test]
@@ -1556,15 +1985,29 @@ mod tests {
                 ("app", Some("%"), User, false, false),
                 ("app", Some("localhost"), User, false, true),
                 ("mysql.sys", Some("localhost"), User, true, true),
-                ("readers", Some("%"), Role, false, true),
+                // Granted to `app`: a role, though nothing else says so.
+                ("readers", Some("%"), Role, false, false),
                 ("root", Some("%"), User, false, false),
+                // As `CREATE ROLE` left it (locked, password expired): a role nobody
+                // received yet. An expired password alone (`zed`) is a user.
+                ("writers", Some("%"), Role, false, true),
                 ("zed", Some("%"), User, false, false),
             ]
         );
         assert!(listed.limitations.is_empty());
         let sent = s.sent();
         assert_only_listed(&sent);
-        assert!(sent.iter().all(|stmt| stmt.params.is_empty()));
+        // One page each, from the start (an empty first parameter).
+        let from_the_start = vec![SqlParam::Text(String::new()); 4];
+        for stmt in &sent {
+            match stmt.sql.as_str() {
+                MYSQL_LIST_SQL | MYSQL_GRANTED_ROLES_SQL => {
+                    assert_eq!(stmt.params, from_the_start);
+                }
+                _ => assert!(stmt.params.is_empty()),
+            }
+        }
+        assert_eq!(sent.len(), 4);
     }
 
     #[tokio::test]
@@ -1630,10 +2073,36 @@ mod tests {
                 (Database, Some("shop\\_%"), None, "INSERT", false),
                 (Table, Some("shop.orders"), None, "INSERT", false),
                 (Column, Some("shop.orders"), Some("total"), "UPDATE", false),
-                (Routine, Some("shop.close_day"), None, "EXECUTE", true),
-                (Routine, Some("shop.close_day"), None, "ALTER ROUTINE", true),
-                (Routine, Some("shop.open_day"), None, "EXECUTE", false),
-                (Routine, Some("shop.audit"), None, "USAGE", true),
+                (Routine, Some("shop.audit (procedure)"), None, "USAGE", true),
+                (
+                    Routine,
+                    Some("shop.close_day (procedure)"),
+                    None,
+                    "EXECUTE",
+                    true
+                ),
+                (
+                    Routine,
+                    Some("shop.close_day (procedure)"),
+                    None,
+                    "ALTER ROUTINE",
+                    true
+                ),
+                // A function and a procedure of one name are two objects.
+                (
+                    Routine,
+                    Some("shop.total (function)"),
+                    None,
+                    "EXECUTE",
+                    false
+                ),
+                (
+                    Routine,
+                    Some("shop.total (procedure)"),
+                    None,
+                    "EXECUTE",
+                    false
+                ),
             ]
         );
         assert!(!d.truncated);
@@ -1735,7 +2204,9 @@ mod tests {
                 false
             )]
         );
-        assert!(d.limitations.is_empty());
+        // Whatever the role holds on `*.*` is not in `information_schema`: said, not
+        // left out without a word.
+        assert_eq!(d.limitations, [Limitation::GlobalPrivilegesHidden]);
         assert_only_listed(&s.sent());
     }
 
@@ -1827,8 +2298,16 @@ mod tests {
             _ => mysql_server(stmt),
         });
         let listed = list(&s).await.unwrap();
-        assert_eq!(listed.accounts.len(), 6);
-        assert!(listed.accounts.iter().all(|a| a.kind == AccountKind::User));
+        assert_eq!(listed.accounts.len(), 7);
+        // Without the grants, only what `CREATE ROLE` leaves tells a role (`writers`);
+        // `readers`, known by its grant alone, is listed as a user.
+        let roles: Vec<_> = listed
+            .accounts
+            .iter()
+            .filter(|a| a.kind == AccountKind::Role)
+            .map(|a| a.account.name.as_str())
+            .collect();
+        assert_eq!(roles, ["writers"]);
         assert_eq!(listed.limitations, [Limitation::RolesHidden]);
 
         let d = detail(&s, &acc("app", Some("%"))).await.unwrap();
@@ -1875,7 +2354,7 @@ mod tests {
                 .iter()
                 .all(|p| p.scope == PrivilegeScope::Routine)
         );
-        assert_eq!(d.privileges.len(), 4);
+        assert_eq!(d.privileges.len(), 5);
         assert_eq!(d.limitations, [Limitation::OwnAccountOnly]);
         let sent = s.sent();
         for unread in [
@@ -2027,7 +2506,7 @@ mod tests {
     async fn privileges_are_capped() {
         let s = fake(MYSQL, mysql_server);
         let app = acc("app", Some("%"));
-        // 2 global, 2 database, 1 table, 1 column and 4 routine rows.
+        // 2 global, 2 database, 1 table, 1 column and 5 routine rows.
         let d = detail_capped(&s, &app, 3).await.unwrap();
         assert_eq!(d.privileges.len(), 3);
         assert!(d.truncated);
@@ -2042,11 +2521,11 @@ mod tests {
             assert!(sent.iter().all(|stmt| stmt.sql != unread), "{unread}");
         }
         // The cap exactly: everything, and not truncated.
+        let d = detail_capped(&s, &app, 11).await.unwrap();
+        assert_eq!(d.privileges.len(), 11);
+        assert!(!d.truncated);
         let d = detail_capped(&s, &app, 10).await.unwrap();
         assert_eq!(d.privileges.len(), 10);
-        assert!(!d.truncated);
-        let d = detail_capped(&s, &app, 9).await.unwrap();
-        assert_eq!(d.privileges.len(), 9);
         assert!(d.truncated);
         // The cap is for the privileges; the roles are whole.
         let d = detail_capped(&s, &app, 0).await.unwrap();
@@ -2134,7 +2613,10 @@ mod tests {
             assert!(sql.is_ascii(), "{sql}");
             // Nothing a mode reads another way: `"` (ANSI_QUOTES), `\`
             // (NO_BACKSLASH_ESCAPES), `[` (MSSQL), and no second statement or line comment.
-            for odd in ['"', '\\', '[', '\0', ';', '#'] {
+            // One statement has a `[`: the plugin names of `auth_or`, read apart.
+            let brackets = *sql == MARIADB_AUTH_CHAIN_SQL;
+            assert_eq!(sql.contains('['), brackets, "{sql}");
+            for odd in ['"', '\\', '\0', ';', '#'] {
                 assert!(!sql.contains(odd), "{odd:?} in {sql}");
             }
             assert!(!sql.contains("--"), "{sql}");
@@ -2147,9 +2629,10 @@ mod tests {
                 "ORACLE",
             ] {
                 for charset in ["utf8mb4", "utf8mb3", "latin1", "ascii"] {
+                    let refused = guard_refusal_under(sql, mode, charset).is_some();
                     assert_eq!(
-                        guard_refusal_under(sql, mode, charset),
-                        None,
+                        refused,
+                        brackets && mode == "MSSQL",
                         "{mode} {charset}: {sql}"
                     );
                 }
@@ -2157,13 +2640,228 @@ mod tests {
         }
     }
 
+    /// The plugin names of an `OR` chain are read apart; when that read is refused (the
+    /// driver, under `sql_mode = MSSQL`), the account is still read, with its own plugin.
+    #[tokio::test]
+    async fn the_authentication_chain_is_optional() {
+        let with_chain = |chain: AppResult<ResultSet>| {
+            fake(MARIADB, move |stmt| match stmt.sql.as_str() {
+                MARIADB_AUTH_CHAIN_SQL => chain.clone(),
+                _ => mariadb_server(stmt),
+            })
+        };
+        let plugin = |d: &AccountDetail| attributes(d)[0].1.map(str::to_string);
+        let app = acc("app", Some("%"));
+
+        let s = with_chain(Ok(rows(&[&["unix_socket", "\0", "\0", "\0", "\0"]])));
+        let d = detail(&s, &app).await.unwrap();
+        assert_eq!(
+            plugin(&d).as_deref(),
+            Some("unix_socket OR mysql_native_password")
+        );
+
+        let refused = AppError::new(
+            ErrorKind::Invalid,
+            "sql_mode MSSQL: a statement holding [ is not supported",
+        );
+        let s = with_chain(Err(refused));
+        let d = detail(&s, &app).await.unwrap();
+        assert_eq!(plugin(&d).as_deref(), Some("mysql_native_password"));
+        assert_eq!(d.attributes.len(), 12);
+
+        // Anything else is an error of the whole read.
+        let s = with_chain(Err(AppError::new(ErrorKind::ConnectionLost, "gone")));
+        let err = detail(&s, &app).await.unwrap_err();
+        assert_eq!(err.kind, ErrorKind::ConnectionLost);
+    }
+
+    /// `auth_or` holds the chain in order, with an empty entry where the account's own
+    /// plugin stands.
+    #[test]
+    fn the_plugins_of_an_authentication_chain() {
+        let chain = |top: Option<&str>, entries: &[Option<&str>]| {
+            let entries: Vec<Option<String>> =
+                entries.iter().map(|e| e.map(str::to_string)).collect();
+            auth_chain(top.map(str::to_string), &entries)
+        };
+        let native = Some("mysql_native_password");
+        // No alternative: the plugin alone (none for a role).
+        assert_eq!(chain(native, &[None; 5]).as_deref(), native);
+        assert_eq!(chain(None, &[None; 5]), None);
+        assert_eq!(chain(native, &[]).as_deref(), native);
+        // `VIA ed25519 OR mysql_native_password`: `[{ed25519}, {}]`.
+        assert_eq!(
+            chain(native, &[Some("ed25519"), None, None, None, None]).as_deref(),
+            Some("ed25519 OR mysql_native_password")
+        );
+        // `VIA mysql_native_password OR unix_socket`: `[{}, {unix_socket}]`.
+        assert_eq!(
+            chain(native, &[None, Some("unix_socket"), None, None, None]).as_deref(),
+            Some("mysql_native_password OR unix_socket")
+        );
+        // Three, the account's own in the middle.
+        assert_eq!(
+            chain(
+                native,
+                &[Some("ed25519"), None, Some("unix_socket"), None, None]
+            )
+            .as_deref(),
+            Some("ed25519 OR mysql_native_password OR unix_socket")
+        );
+        // More entries than are read: the chain goes on.
+        assert_eq!(
+            chain(
+                Some("pam"),
+                &[Some("a"), Some("b"), Some("c"), Some("d"), Some("e")]
+            )
+            .as_deref(),
+            Some("a OR b OR c OR d OR e OR pam OR …")
+        );
+    }
+
+    /// MariaDB, with `SELECT` on the `mysql.user` view but not on the table under it: the
+    /// view lists every account, without the lock state and the password dates.
+    #[tokio::test]
+    async fn mariadb_view_when_the_table_is_closed() {
+        for table_visible in [false, true] {
+            let s = fake(MARIADB, move |stmt| {
+                Ok(match stmt.sql.as_str() {
+                    VISIBLE_TABLES_SQL if table_visible => rows(&[&["user"], &["global_priv"]]),
+                    VISIBLE_TABLES_SQL => rows(&[&["user"]]),
+                    MARIADB_LIST_SQL | MARIADB_ACCOUNT_SQL | MARIADB_AUTH_CHAIN_SQL => {
+                        assert!(table_visible, "a hidden table was queried");
+                        return denied("global_priv");
+                    }
+                    MARIADB_VIEW_LIST_SQL => rows(&[
+                        &["app", "%", "N"],
+                        &["readers", "", "Y"],
+                        &["root", "%", "N"],
+                    ]),
+                    MARIADB_VIEW_ACCOUNT_SQL if param(stmt, 0) == "app" => rows(&[&[
+                        "app",
+                        "%",
+                        "N",
+                        "mysql_native_password",
+                        "Y",
+                        "10",
+                        "0",
+                        "0",
+                        "0",
+                        "ANY",
+                        "readers",
+                        "0.000000",
+                    ]]),
+                    MARIADB_VIEW_ACCOUNT_SQL => rows(&[]),
+                    OTHERS_VISIBLE_SQL => rows(&[]),
+                    _ => return mariadb_server(stmt),
+                })
+            });
+            let listed = list(&s).await.unwrap();
+            use AccountKind::{Role, User};
+            assert_eq!(
+                summary(&listed),
+                [
+                    ("app", Some("%"), User, false, false),
+                    ("readers", None, Role, false, false),
+                    ("root", Some("%"), User, false, false),
+                ]
+            );
+            assert!(listed.limitations.is_empty());
+
+            let d = detail(&s, &acc("app", Some("%"))).await.unwrap();
+            assert_eq!(
+                attributes(&d),
+                [
+                    ("authPlugin", Some("mysql_native_password")),
+                    ("passwordExpired", Some("true")),
+                    ("maxQueriesPerHour", Some("10")),
+                    ("maxUpdatesPerHour", None),
+                    ("maxConnectionsPerHour", None),
+                    ("maxUserConnections", None),
+                    ("ssl", Some("ANY")),
+                    ("defaultRole", Some("readers")),
+                    ("maxStatementTime", None),
+                ]
+            );
+            // Its privileges, roles and routines are not readable with the view alone.
+            assert!(d.privileges.is_empty());
+            assert_eq!(
+                d.limitations,
+                [
+                    Limitation::OwnAccountOnly,
+                    Limitation::RolesHidden,
+                    Limitation::RoutinesHidden
+                ]
+            );
+            let err = detail(&s, &acc("ghost", Some("%"))).await.unwrap_err();
+            assert_eq!(err.kind, ErrorKind::NotFound);
+            assert_only_listed(&s.sent());
+        }
+    }
+
+    /// `n` accounts `u000000@%`… in order, as a server pages them: `PAGE` rows after the
+    /// key of the request.
+    fn paged(stmt: &Statement, n: usize) -> ResultSet {
+        let from = if param(stmt, 0).is_empty() {
+            0
+        } else {
+            assert_eq!(param(stmt, 1), param(stmt, 2));
+            assert_eq!(param(stmt, 3), "%");
+            param(stmt, 1)[1..].parse::<usize>().unwrap() + 1
+        };
+        cells(
+            (from..n.min(from + PAGE))
+                .map(|i| vec![t(&format!("u{i:06}")), t("%"), t("N"), t("N")])
+                .collect(),
+        )
+    }
+
+    /// The list is not capped at what one result keeps: it is read page after page, each
+    /// one after the last key of the one before.
+    #[tokio::test]
+    async fn accounts_are_read_by_pages() {
+        for (n, statements) in [
+            (PAGE - 1, 1),
+            (PAGE, 2),
+            (2 * PAGE + 3, 3),
+            (MAX_ACCOUNTS, 21),
+        ] {
+            let s = fake(MYSQL, move |stmt| match stmt.sql.as_str() {
+                MYSQL_LIST_SQL => Ok(paged(stmt, n)),
+                _ => mysql_server(stmt),
+            });
+            let listed = list(&s).await.unwrap();
+            assert_eq!(listed.accounts.len(), n);
+            assert_eq!(
+                listed.accounts[n - 1].account.name,
+                format!("u{:06}", n - 1)
+            );
+            let pages: Vec<_> = s
+                .sent()
+                .into_iter()
+                .filter(|stmt| stmt.sql == MYSQL_LIST_SQL)
+                .collect();
+            assert_eq!(pages.len(), statements, "{n}");
+            // Every page after the first one continues after the last account read.
+            for (i, page) in pages.iter().enumerate().skip(1) {
+                let last = format!("u{:06}", i * PAGE - 1);
+                assert_eq!(
+                    page.params,
+                    [
+                        SqlParam::Text("-".into()),
+                        SqlParam::Text(last.clone()),
+                        SqlParam::Text(last),
+                        SqlParam::Text("%".into()),
+                    ]
+                );
+            }
+        }
+    }
+
     #[tokio::test]
     async fn too_many_accounts_is_an_error_not_a_cut_list() {
         let s = fake(MYSQL, |stmt| match stmt.sql.as_str() {
-            MYSQL_LIST_SQL => Ok(ResultSet {
-                truncated: true,
-                ..rows(&[&["app", "%", "N"]])
-            }),
+            MYSQL_LIST_SQL => Ok(paged(stmt, MAX_ACCOUNTS + 1)),
             _ => mysql_server(stmt),
         });
         let err = list(&s).await.unwrap_err();
@@ -2171,6 +2869,59 @@ mod tests {
             (err.kind, err.message.as_str()),
             (ErrorKind::Invalid, TOO_MANY)
         );
+        // The granted roles of MySQL are a list of accounts too.
+        let s = fake(MYSQL, |stmt| match stmt.sql.as_str() {
+            MYSQL_GRANTED_ROLES_SQL => Ok(paged(stmt, MAX_ACCOUNTS + 1)),
+            _ => mysql_server(stmt),
+        });
+        assert_eq!(list(&s).await.unwrap_err().message, TOO_MANY);
+    }
+
+    /// A server that answers a page with rows at or before its key (it cannot, unless the
+    /// comparison is not the one this file asks for) is an error, not an endless read.
+    #[tokio::test]
+    async fn a_page_that_does_not_move_forward_is_an_error() {
+        let s = fake(MYSQL, |stmt| match stmt.sql.as_str() {
+            MYSQL_LIST_SQL => Ok(paged(
+                &Statement {
+                    sql: String::new(),
+                    params: vec![SqlParam::Text(String::new())],
+                },
+                PAGE,
+            )),
+            _ => mysql_server(stmt),
+        });
+        let err = list(&s).await.unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Query);
+        assert_eq!(
+            s.sent()
+                .iter()
+                .filter(|stmt| stmt.sql == MYSQL_LIST_SQL)
+                .count(),
+            2
+        );
+    }
+
+    /// The server's own time limit can stop a statement before the call's deadline does:
+    /// the same error, not the server's text.
+    #[tokio::test]
+    async fn the_servers_own_time_limit_is_the_same_error() {
+        for (version, code) in [(MYSQL, 3024), (MARIADB, 1969)] {
+            let s = fake(version, move |stmt| match stmt.sql.as_str() {
+                TABLE_PRIVILEGES_SQL => Err(AppError::new(
+                    ErrorKind::Query,
+                    "Query execution was interrupted, maximum statement execution time exceeded",
+                )
+                .with_code(code)),
+                _ if version == MYSQL => mysql_server(stmt),
+                _ => mariadb_server(stmt),
+            });
+            let err = detail(&s, &acc("app", Some("%"))).await.unwrap_err();
+            assert_eq!(
+                (err.kind, err.message.as_str()),
+                (ErrorKind::Query, TIMED_OUT)
+            );
+        }
     }
 
     fn within_a_second_of_the_limit(elapsed: Duration) -> bool {

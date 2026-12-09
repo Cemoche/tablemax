@@ -10,12 +10,13 @@ use std::future::Future;
 use std::sync::{Arc, Mutex};
 
 use common::{mysql_urls, params_from_url, unique_schema};
-use tablemax_lib::driver::accounts::mysql::{NO_ACCOUNT, NUL_IN_NAME};
+use tablemax_lib::driver::accounts::mysql::{ALL_SQL, NO_ACCOUNT, NUL_IN_NAME};
 use tablemax_lib::driver::accounts::{
     AccountDetail, AccountKind, AccountList, AccountRef, Limitation, PrivilegeScope, RoleGrant,
     account_detail, list_accounts,
 };
 use tablemax_lib::driver::mysql::connect_mysql;
+use tablemax_lib::driver::query::{SqlParam, Statement};
 use tablemax_lib::driver::{ConnectParams, DriverKind, ResultSet, Session};
 use tablemax_lib::error::ErrorKind;
 use tablemax_lib::value::CellValue;
@@ -409,16 +410,25 @@ async fn detail_attributes() {
             assert_eq!(seconds, 2.5);
         }
 
-        // The list has the lock.
+        // The list has the lock. MySQL has no role flag: an account that is both locked
+        // and expired is as `CREATE ROLE` makes one, and is listed as a role (it cannot
+        // log in either); MariaDB knows it is a user.
+        let locked_and_expired = if server.mariadb {
+            AccountKind::User
+        } else {
+            AccountKind::Role
+        };
         let list = server.list().await;
-        use AccountKind::User;
         assert_eq!(
             named(&list, &server.base),
             [
-                (plain.as_str(), Some("%"), User, false, false),
-                (strict.as_str(), Some("%"), User, false, true),
+                (plain.as_str(), Some("%"), AccountKind::User, false, false),
+                (strict.as_str(), Some("%"), locked_and_expired, false, true),
             ]
         );
+        let detail = server.detail(&acc(&strict, Some("%"))).await;
+        assert_eq!(detail.kind, locked_and_expired);
+        assert_eq!(detail.account, acc(&strict, Some("%")));
         server.finish().await;
     })
     .await;
@@ -437,8 +447,14 @@ async fn privileges_by_scope() {
                 "CREATE TABLE `{db}`.t (id INT PRIMARY KEY, c INT)"
             ))
             .await;
+        // A procedure and a function of one name: two routines.
         server
             .sql(&format!("CREATE PROCEDURE `{db}`.p() SELECT 1"))
+            .await;
+        server
+            .sql(&format!(
+                "CREATE FUNCTION `{db}`.p() RETURNS INT DETERMINISTIC RETURN 1"
+            ))
             .await;
         for grant in [
             format!("GRANT PROCESS ON *.* TO {account}"),
@@ -446,13 +462,14 @@ async fn privileges_by_scope() {
             format!("GRANT INSERT ON `{db}`.t TO {account}"),
             format!("GRANT UPDATE (c) ON `{db}`.t TO {account}"),
             format!("GRANT EXECUTE ON PROCEDURE `{db}`.p TO {account}"),
+            format!("GRANT EXECUTE ON FUNCTION `{db}`.p TO {account}"),
         ] {
             server.sql(&grant).await;
         }
 
         let detail = server.detail(&acc(&name, Some("%"))).await;
         let table = format!("{db}.t");
-        let routine = format!("{db}.p");
+        let (function, procedure) = (format!("{db}.p (function)"), format!("{db}.p (procedure)"));
         use PrivilegeScope::*;
         assert_eq!(
             privileges(&detail),
@@ -461,7 +478,8 @@ async fn privileges_by_scope() {
                 (Database, Some(db.as_str()), None, "SELECT", true),
                 (Table, Some(table.as_str()), None, "INSERT", false),
                 (Column, Some(table.as_str()), Some("c"), "UPDATE", false),
-                (Routine, Some(routine.as_str()), None, "EXECUTE", false),
+                (Routine, Some(function.as_str()), None, "EXECUTE", false),
+                (Routine, Some(procedure.as_str()), None, "EXECUTE", false),
             ]
         );
         assert!(!detail.truncated);
@@ -516,6 +534,12 @@ async fn roles_on_mysql_and_mariadb() {
         );
         assert!(
             kinds.contains(&(role.clone(), AccountKind::Role)),
+            "{kinds:?}"
+        );
+        // A role nobody received: MariaDB flags it; on MySQL it is known by the state
+        // `CREATE ROLE` leaves it in (locked, password expired).
+        assert!(
+            kinds.contains(&(nested.clone(), AccountKind::Role)),
             "{kinds:?}"
         );
         assert_eq!(kinds.len(), 3, "{kinds:?}");
@@ -579,14 +603,22 @@ async fn roles_on_mysql_and_mariadb() {
             )),
             "{held:?}"
         );
-        // Known limit, pinned: MariaDB's `information_schema.USER_PRIVILEGES` lists
-        // accounts only, so the global privileges of a role are not shown there.
+        // MariaDB's `information_schema.USER_PRIVILEGES` lists accounts only: the global
+        // privileges of a role are not there, and the detail says so instead of showing a
+        // role that looks harmless.
         assert_eq!(
             held.contains(&(PrivilegeScope::Global, None, None, "PROCESS", false)),
             !server.mariadb,
             "{held:?}"
         );
-        assert!(detail.limitations.is_empty(), "{:?}", detail.limitations);
+        let expected: &[Limitation] = if server.mariadb {
+            &[Limitation::GlobalPrivilegesHidden]
+        } else {
+            &[]
+        };
+        assert_eq!(detail.limitations, expected);
+        // An account's global privileges are read on both: no such note for the user.
+        assert!(server.detail(&user).await.limitations.is_empty());
 
         let detail = server.detail(&nested).await;
         assert_eq!(
@@ -1027,6 +1059,439 @@ async fn no_password_hash_in_output() {
             .unwrap_err();
         assert_eq!(err.message, NO_ACCOUNT);
         own.close().await.unwrap();
+        server.finish().await;
+    })
+    .await;
+}
+
+/// A role whose name differs from an account's only by case or by an accent is another
+/// grantee: its own roles are not the account's. (`APPLICABLE_ROLES.GRANTEE`, the source
+/// for an account that may not read the grant tables, is case- and accent-insensitive.)
+#[tokio::test]
+async fn roles_named_like_the_account_keep_their_own_grants() {
+    on_all_targets(|url, kind| async move {
+        let server = Server::open(&url, kind).await;
+        let name = server.name("_app");
+        server.user(&name, "%").await;
+        let me = acc(&name, Some("%"));
+        let by_case = server.role(&server.name("_App")).await;
+        let by_accent = server.role(&server.name("_äpp")).await;
+        let of_case = server.role(&server.name("_adm")).await;
+        let of_accent = server.role(&server.name("_bos")).await;
+        let account = account_sql(&name, "%");
+        for sql in [
+            format!("GRANT {} TO {account}", lit(&by_case.name)),
+            format!(
+                "GRANT {} TO {account} WITH ADMIN OPTION",
+                lit(&by_accent.name)
+            ),
+            format!("GRANT {} TO {}", lit(&of_case.name), lit(&by_case.name)),
+            format!("GRANT {} TO {}", lit(&of_accent.name), lit(&by_accent.name)),
+        ] {
+            server.sql(&sql).await;
+        }
+        let direct = [
+            RoleGrant {
+                role: by_case.clone(),
+                admin: false,
+            },
+            RoleGrant {
+                role: by_accent.clone(),
+                admin: true,
+            },
+        ];
+
+        // From the grant tables (`root`), and from `information_schema` (the account).
+        let detail = server.detail(&me).await;
+        assert_eq!(detail.member_of, direct, "read by root");
+        let s = server.login(&name).await;
+        let detail = account_detail(s.as_ref(), &me).await.unwrap();
+        assert_eq!(detail.member_of, direct, "read by the account itself");
+        assert_eq!(
+            detail.limitations,
+            [Limitation::OwnAccountOnly, Limitation::RoutinesHidden]
+        );
+        s.close().await.unwrap();
+
+        // Each look-alike role has its own grant, and the account as its member.
+        for (role, own) in [(&by_case, &of_case), (&by_accent, &of_accent)] {
+            let detail = server.detail(role).await;
+            assert_eq!(detail.account, *role);
+            assert_eq!(
+                detail.member_of,
+                [RoleGrant {
+                    role: own.clone(),
+                    admin: false
+                }]
+            );
+            let members: Vec<_> = detail
+                .members
+                .iter()
+                .filter(|m| m.role.name.starts_with(&server.base))
+                .map(|m| m.role.clone())
+                .collect();
+            assert_eq!(members, [me.clone()]);
+        }
+        server.finish().await;
+    })
+    .await;
+}
+
+/// A refusal is known by the server's error number, not by its English text: with French
+/// messages (`lc_messages`) a table that is visible but not readable is still a note.
+#[tokio::test]
+async fn refusals_are_notes_in_any_language() {
+    on_all_targets(|url, kind| async move {
+        let server = Server::open(&url, kind).await;
+        let name = server.name("");
+        server.user(&name, "%").await;
+        let me = acc(&name, Some("%"));
+        // One column of the account table: the table is visible, most of it is closed.
+        let table = if server.mariadb {
+            "global_priv"
+        } else {
+            "user"
+        };
+        server
+            .sql(&format!(
+                "GRANT SELECT (User) ON mysql.{table} TO {}",
+                account_sql(&name, "%")
+            ))
+            .await;
+
+        let s = server.login(&name).await;
+        s.execute("SET SESSION lc_messages = 'fr_FR'")
+            .await
+            .unwrap();
+        let refusal = s
+            .execute(&format!("SELECT Host FROM mysql.{table} LIMIT 1"))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(refusal.code, Some(1142 | 1143)),
+            "{:?} {}",
+            refusal.code,
+            refusal.message
+        );
+        // The message is the server's, in its language. MariaDB's image has the French
+        // messages; a server without them answers in English, and the rest still holds.
+        let translated = !refusal.message.to_lowercase().contains("denied");
+        if server.mariadb {
+            assert!(translated, "{}", refusal.message);
+        } else if !translated {
+            eprintln!(
+                "this MySQL server has no French messages: {}",
+                refusal.message
+            );
+        }
+
+        let list = list_accounts(s.as_ref()).await.unwrap();
+        assert_eq!(
+            named(&list, ""),
+            [(name.as_str(), Some("%"), AccountKind::User, false, false)]
+        );
+        assert_eq!(list.limitations, [Limitation::OwnAccountOnly]);
+        let detail = account_detail(s.as_ref(), &me).await.unwrap();
+        assert!(detail.attributes.is_empty(), "{:?}", detail.attributes);
+        let object = format!("mysql.{table}");
+        assert_eq!(
+            privileges(&detail),
+            [(
+                PrivilegeScope::Column,
+                Some(object.as_str()),
+                Some("User"),
+                "SELECT",
+                false
+            )]
+        );
+        assert_eq!(
+            detail.limitations,
+            [Limitation::OwnAccountOnly, Limitation::RoutinesHidden]
+        );
+        s.close().await.unwrap();
+        server.finish().await;
+    })
+    .await;
+}
+
+const VIEW_KEYS: [&str; 9] = [
+    "authPlugin",
+    "passwordExpired",
+    "maxQueriesPerHour",
+    "maxUpdatesPerHour",
+    "maxConnectionsPerHour",
+    "maxUserConnections",
+    "ssl",
+    "defaultRole",
+    "maxStatementTime",
+];
+
+/// MariaDB: `SELECT` on the `mysql.user` view only. The view lists every account (without
+/// its lock state and password dates), so the list is whole.
+#[tokio::test]
+async fn mariadb_view_grant_alone() {
+    on_all_targets(|url, kind| async move {
+        let server = Server::open(&url, kind).await;
+        if !server.mariadb {
+            return server.finish().await;
+        }
+        let name = server.name("");
+        server.user(&name, "%").await;
+        let me = acc(&name, Some("%"));
+        let role = server.role(&server.name("_r")).await;
+        let account = account_sql(&name, "%");
+        server
+            .sql(&format!("GRANT SELECT ON mysql.user TO {account}"))
+            .await;
+        server
+            .sql(&format!("GRANT {} TO {account}", lit(&role.name)))
+            .await;
+        let other = server.name("_t");
+        server.user(&other, "%").await;
+        server
+            .sql(&format!(
+                "ALTER USER {} REQUIRE SSL WITH MAX_QUERIES_PER_HOUR 7",
+                account_sql(&other, "%")
+            ))
+            .await;
+
+        let s = server.login(&name).await;
+        let list = list_accounts(s.as_ref()).await.unwrap();
+        assert!(
+            named(&list, "root").contains(&("root", Some("%"), AccountKind::User, false, false)),
+            "{:?}",
+            named(&list, "root")
+        );
+        let mine: Vec<_> = named(&list, &server.base)
+            .into_iter()
+            .map(|(name, host, kind, ..)| (acc(name, host), kind))
+            .collect();
+        assert_eq!(
+            mine,
+            [
+                (me.clone(), AccountKind::User),
+                (role.clone(), AccountKind::Role),
+                (acc(&other, Some("%")), AccountKind::User),
+            ]
+        );
+        assert!(list.limitations.is_empty(), "{:?}", list.limitations);
+
+        let detail = account_detail(s.as_ref(), &acc("root", Some("%")))
+            .await
+            .unwrap();
+        assert_eq!(keys(&detail), VIEW_KEYS, "{detail:?}");
+        assert!(detail.privileges.is_empty(), "{:?}", detail.privileges);
+        assert_eq!(
+            detail.limitations,
+            [
+                Limitation::OwnAccountOnly,
+                Limitation::RolesHidden,
+                Limitation::RoutinesHidden
+            ]
+        );
+
+        let detail = account_detail(s.as_ref(), &acc(&other, Some("%")))
+            .await
+            .unwrap();
+        assert_eq!(keys(&detail), VIEW_KEYS, "{detail:?}");
+        assert_eq!(attribute(&detail, "ssl"), Some("ANY"));
+        assert_eq!(attribute(&detail, "maxQueriesPerHour"), Some("7"));
+        assert_eq!(attribute(&detail, "passwordExpired"), Some("false"));
+
+        let detail = account_detail(s.as_ref(), &me).await.unwrap();
+        assert_eq!(keys(&detail), VIEW_KEYS, "{detail:?}");
+        assert_eq!(attribute(&detail, "ssl"), None);
+        assert_eq!(
+            detail.member_of,
+            [RoleGrant {
+                role: role.clone(),
+                admin: false
+            }]
+        );
+        assert_eq!(detail.limitations, [Limitation::RoutinesHidden]);
+        s.close().await.unwrap();
+        server.finish().await;
+    })
+    .await;
+}
+
+/// MariaDB: `IDENTIFIED VIA a OR b`. The plugin names of the chain, in its order, and none
+/// of their strings.
+#[tokio::test]
+async fn mariadb_authentication_chain() {
+    on_all_targets(|url, kind| async move {
+        let server = Server::open(&url, kind).await;
+        if !server.mariadb {
+            return server.finish().await;
+        }
+        let password = format!("mysql_native_password USING PASSWORD({})", lit(PASSWORD));
+        let chains = [
+            (
+                server.name("_a"),
+                format!("unix_socket OR {password}"),
+                "unix_socket OR mysql_native_password",
+            ),
+            (
+                server.name("_b"),
+                format!("{password} OR unix_socket"),
+                "mysql_native_password OR unix_socket",
+            ),
+        ];
+        for (name, via, expected) in &chains {
+            let account = account_sql(name, "%");
+            server.undo(format!("DROP USER IF EXISTS {account}"));
+            server
+                .sql(&format!("CREATE USER {account} IDENTIFIED VIA {via}"))
+                .await;
+            let stored = server
+                .column(&format!(
+                    "SELECT JSON_VALUE(Priv, '$.authentication_string') \
+                     FROM mysql.global_priv WHERE User = {} AND Host = '%'",
+                    lit(name)
+                ))
+                .await
+                .remove(0);
+            assert!(stored.len() >= 41, "no hash was stored: {stored}");
+
+            let detail = server.detail(&acc(name, Some("%"))).await;
+            assert_eq!(attribute(&detail, "authPlugin"), Some(*expected));
+            let json = serde_json::to_value(&detail).unwrap();
+            assert_absent(&stored, "the hash", &json, &format!("{detail:?}"));
+            assert_absent(&stored[1..], "the digest", &json, &format!("{detail:?}"));
+        }
+        // One plugin: its name alone.
+        let single = server.name("_c");
+        server.user(&single, "%").await;
+        let detail = server.detail(&acc(&single, Some("%"))).await;
+        assert_eq!(
+            attribute(&detail, "authPlugin"),
+            Some("mysql_native_password")
+        );
+        server.finish().await;
+    })
+    .await;
+}
+
+/// The rows of `sql` (bound to `params`, read by `root`) whose first column starts with
+/// the test's prefix: `(name, host)`.
+async fn rows_after(server: &Server, sql: &str, params: [&str; 4]) -> Vec<(String, String)> {
+    let stmt = Statement {
+        sql: sql.to_string(),
+        params: params
+            .iter()
+            .map(|p| SqlParam::Text((*p).to_string()))
+            .collect(),
+    };
+    let rs = match server.root.query(&stmt).await {
+        Ok(rs) => rs,
+        Err(e) => panic!("{sql}: {}", e.message),
+    };
+    let text = |cell: &CellValue| match cell {
+        CellValue::Text(s) => s.clone(),
+        other => panic!("{sql}: {other:?}"),
+    };
+    rs.rows
+        .iter()
+        .map(|row| (text(&row[0]), text(&row[1])))
+        .filter(|(name, _)| name.starts_with(&server.base))
+        .collect()
+}
+
+/// The statements that page the account list, on the servers themselves: from the start
+/// they give every account in byte order (`B` before `a`), and after a key only what
+/// follows it. (A second page needs more than 5,000 accounts; this runs its statement.)
+#[tokio::test]
+async fn list_statements_page_after_a_key() {
+    on_all_targets(|url, kind| async move {
+        let server = Server::open(&url, kind).await;
+        let name = |suffix: &str| server.name(suffix);
+        let (upper, a, b, c) = (name("_B"), name("_a"), name("_b"), name("_c"));
+        for (account, host) in [
+            (&a, "%"),
+            (&c, "%"),
+            (&b, "localhost"),
+            (&upper, "%"),
+            (&b, "%"),
+        ] {
+            server.user(account, host).await;
+        }
+        let pair = |name: &String, host: &str| (name.clone(), host.to_string());
+        let all = [
+            pair(&upper, "%"),
+            pair(&a, "%"),
+            pair(&b, "%"),
+            pair(&b, "localhost"),
+            pair(&c, "%"),
+        ];
+        let lists: Vec<&str> = ALL_SQL
+            .iter()
+            .copied()
+            .filter(|sql| {
+                if server.mariadb {
+                    (sql.contains("FROM mysql.global_priv WHERE") && sql.contains(" ORDER BY "))
+                        || sql.contains("is_role FROM mysql.user WHERE")
+                } else {
+                    sql.contains("account_locked, password_expired FROM mysql.user WHERE")
+                }
+            })
+            .collect();
+        assert_eq!(lists.len(), if server.mariadb { 2 } else { 1 });
+        for sql in lists {
+            assert_eq!(
+                rows_after(&server, sql, ["", "", "", ""]).await,
+                all,
+                "{sql}"
+            );
+            assert_eq!(
+                rows_after(&server, sql, ["-", &b, &b, "%"]).await,
+                all[3..],
+                "{sql}"
+            );
+            assert_eq!(
+                rows_after(&server, sql, ["-", &upper, &upper, "%"]).await,
+                all[1..],
+                "{sql}"
+            );
+            assert!(
+                rows_after(&server, sql, ["-", &c, &c, "%"])
+                    .await
+                    .is_empty()
+            );
+        }
+
+        // MySQL: the roles that are granted, paged the same way.
+        if !server.mariadb {
+            let (r1, r2) = (
+                server.role(&name("_r1")).await,
+                server.role(&name("_r2")).await,
+            );
+            for role in [&r1, &r2] {
+                server
+                    .sql(&format!(
+                        "GRANT {} TO {}",
+                        lit(&role.name),
+                        account_sql(&a, "%")
+                    ))
+                    .await;
+            }
+            let granted: Vec<&str> = ALL_SQL
+                .iter()
+                .copied()
+                .filter(|sql| {
+                    sql.contains("FROM mysql.role_edges WHERE") && sql.contains("GROUP BY")
+                })
+                .collect();
+            assert_eq!(granted.len(), 1);
+            let both = [pair(&r1.name, "%"), pair(&r2.name, "%")];
+            assert_eq!(
+                rows_after(&server, granted[0], ["", "", "", ""]).await,
+                both
+            );
+            assert_eq!(
+                rows_after(&server, granted[0], ["-", &r1.name, &r1.name, "%"]).await,
+                both[1..]
+            );
+        }
         server.finish().await;
     })
     .await;
