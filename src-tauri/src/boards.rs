@@ -44,6 +44,7 @@ pub const MAX_WIDGET_ROWS: usize = 1000;
 pub const WIDGET_TIMEOUT_SECS: u64 = 30;
 
 pub const NO_SQL_BOARDS: &str = "boards need a SQL connection";
+pub const NO_SQL_SERVER_BOARDS: &str = "boards are not available for SQL Server yet";
 pub const NOT_A_READ: &str = "a widget runs one read statement (SELECT, WITH, SHOW, EXPLAIN…)";
 pub const BOARD_SESSION_ONLY: &str = "this session only runs widget queries";
 pub const NOT_A_BOARD_SESSION: &str = "not a board session";
@@ -243,6 +244,11 @@ fn overlap(a: WidgetLayout, b: WidgetLayout) -> bool {
 /// choice, cells inside the grid, options), then that no two widgets share an id or
 /// overlap. `Invalid` names the widget at fault (`widget "Sales": …`).
 pub fn validate(board: &Board, dialect: Dialect) -> AppResult<()> {
+    // Widget queries have no SQL Server path (`driver::readonly`), and a T-SQL read may
+    // be several statements (`safety::classify`): no board is stored for one.
+    if dialect == Dialect::SqlServer {
+        return Err(invalid(NO_SQL_SERVER_BOARDS));
+    }
     if board.version != BOARD_VERSION {
         return Err(invalid(format!(
             "board version {} is not supported",
@@ -778,6 +784,20 @@ mod tests {
                     "{dialect:?} {sql}"
                 );
             }
+        }
+    }
+
+    /// No widget query runs on SQL Server yet (`driver::readonly`), and a T-SQL read may
+    /// be several statements: no board is accepted, whatever it holds.
+    #[test]
+    fn validate_refuses_sql_server() {
+        for b in [
+            board(vec![]),
+            sample_board(),
+            one(|w| w.sql = "SELECT 1".into()),
+            one(|w| w.sql = "select 1 select 2".into()),
+        ] {
+            assert_eq!(refusal(&b, Dialect::SqlServer), NO_SQL_SERVER_BOARDS);
         }
     }
 
