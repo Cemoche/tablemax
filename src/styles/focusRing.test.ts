@@ -114,6 +114,11 @@ const ALLOWED: { file: string; has: string; reason: string }[] = [
     has: "absolute top-full right-0 z-50 mt-1.5 flex max-h-96 w-80",
     reason: "a popover container focused by code (tabIndex -1); its controls draw the ring",
   },
+  {
+    file: "src/features/documents/QueryHistory.tsx",
+    has: "absolute top-full right-0 z-30 mt-1.5 flex w-96",
+    reason: "a popover container focused by code (tabIndex -1); its controls draw the ring",
+  },
 ];
 
 // The exception lists spell paths with "/"; the scan gives the OS separator ("\\" on Windows).

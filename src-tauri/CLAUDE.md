@@ -103,6 +103,13 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   refused until `readonly` has a T-SQL path; a refusal names the widget and carries its
   id, `widgetId`) and storage in `app.db` (`boards`, names unique per connection,
   optimistic saves on `updatedAt`, deleted with the connection).
+- `mongo_queries.rs` — recent and favorite queries of a document collection in `app.db`
+  (`mongo_queries`, per connection + database + collection, names compared as exact
+  strings): the `DocumentQuery` as typed, recorded after a first page that succeeded (best
+  effort, off the response path, failures only counted), 20 recent kept, favorites never
+  evicted, bounded in size, deleted with the connection; read back as data (the page
+  checks it like typed text). The commands take the workspace and refuse another
+  connection's queries.
 - `safety.rs` — safe mode: statement classification (read / write, strict and fail-safe),
   effective mode per connection (prod defaults to confirm writes), which statements of a
   batch need a confirmation. `safety/side_effects.rs`: the built-in functions that make a

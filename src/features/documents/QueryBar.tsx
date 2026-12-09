@@ -4,7 +4,7 @@ import { Prec } from "@codemirror/state";
 import { EditorView, keymap, placeholder } from "@codemirror/view";
 import CodeMirror from "@uiw/react-codemirror";
 import { ChevronDown, ChevronRight, CircleStop, Play, RotateCcw } from "lucide-react";
-import { type FormEvent, useEffect, useId, useLayoutEffect, useMemo, useRef } from "react";
+import { type FormEvent, type ReactNode, useEffect, useId, useLayoutEffect, useMemo, useRef } from "react";
 import { useEffectiveShortcuts } from "../../lib/keymap";
 import { isModalOpen, matchCombination, matchShortcut } from "../../lib/shortcuts";
 import { strings } from "../../lib/strings";
@@ -284,6 +284,8 @@ interface Props {
   onNeedFields: () => void;
   /** Each new value puts the focus in the filter. */
   focusFilter?: number;
+  /** The History button and its popover (`QueryHistory`), next to Options. */
+  history?: ReactNode;
 }
 
 /**
@@ -307,6 +309,7 @@ export function QueryBar({
   fields,
   onNeedFields,
   focusFilter,
+  history,
 }: Props) {
   const id = useId();
   const labelId = (f: QueryField) => `${id}-${f}-label`;
@@ -382,6 +385,7 @@ export function QueryBar({
           {optionsOpen ? <ChevronDown {...ICON} /> : <ChevronRight {...ICON} />}
           <span>{optionsSet > 0 && !optionsOpen ? S.optionsSet(optionsSet) : S.options}</span>
         </button>
+        {history}
         <button type="button" className={btn} {...tip(S.resetHint)} onClick={onReset}>
           <RotateCcw {...ICON} />
           <span>{S.reset}</span>

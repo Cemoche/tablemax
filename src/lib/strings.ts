@@ -1649,6 +1649,49 @@ export const strings = {
     saveFailed: (message: string) => `Could not save the query: ${message}`,
     actionFailed: (message: string) => `Saved queries: ${message}`,
   },
+  /** Recent and favorite queries of a collection tab (MongoDB query bar, History button). */
+  queryHistory: {
+    button: "History",
+    buttonHint: "Recent and favorite queries of this collection",
+    label: "Query history",
+    favorites: "Favorites",
+    recent: "Recent",
+    loading: "Loading…",
+    loadFailed: "Could not load the query history",
+    empty: "No query run on this collection yet",
+    noRecent: "No recent query",
+    /** The summary of a query whose filter is empty. */
+    emptyFilter: "{}",
+    /** The other inputs of a query, in its one-line summary ("sort {a: 1}"). */
+    parts: {
+      project: "project",
+      sort: "sort",
+      collation: "collation",
+      hint: "hint",
+      skip: "skip",
+      limit: "limit",
+      maxTimeMs: "max time",
+    },
+    part: (label: string, text: string) => `${label} ${text}`,
+    partSeparator: " · ",
+    /** A summary cut for display (the whole query is recalled). */
+    cut: "…",
+    recallHint: "Put this query in the bar and run it",
+    saveFavorite: "Save as favorite",
+    /** The star's hint once the collection holds MAX_FAVORITES favorites. */
+    favoritesFull: "At most 100 favorites per collection: remove one first",
+    rename: "Rename favorite",
+    unfavorite: "Remove from favorites",
+    nameLabel: "Favorite name",
+    save: "Save",
+    cancel: "Cancel",
+    actionFailed: (message: string) => `Could not change the favorite: ${message}`,
+    clear: "Clear history",
+    clearHint: "Delete the recent queries of this collection; favorites stay",
+    clearQuestion: "Delete the recent queries of this collection? They may hold sensitive values. Favorites stay.",
+    clearConfirm: "Clear",
+    clearFailed: "Could not clear the history",
+  },
   /** Context menu of a saved query or a history entry (the sidebar's Queries and History). */
   sqlMenu: {
     run: "Run",
