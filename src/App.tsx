@@ -7,9 +7,9 @@ import { ConnectionForm } from "./features/connections/ConnectionForm";
 import { ImportDialog } from "./features/connections/ImportDialog";
 import { ConnectionList } from "./features/connections/ConnectionList";
 import { WelcomePane } from "./features/connections/WelcomePane";
-import { flowTarget, useConnectFlow } from "./features/connections/useConnectFlow";
+import { flowPrompts, flowTarget, useConnectFlow } from "./features/connections/useConnectFlow";
 import { sqliteFileDraft } from "./features/connections/connectionDraft";
-import { toAppError } from "./lib/errors";
+import { isHostKeyChanged, toAppError } from "./lib/errors";
 import * as ipc from "./lib/ipc";
 import { AppToolbar } from "./features/chrome/AppToolbar";
 import { ResizeHandles } from "./features/chrome/ResizeHandles";
@@ -19,8 +19,8 @@ import { useWindowTitle } from "./features/workspace/useWindowTitle";
 import { OpenConnectionsColumn } from "./features/chrome/OpenConnectionsColumn";
 import { useChrome, useOnRequest } from "./stores/chrome";
 import { CloseConfirm } from "./features/workspace/CloseConfirm";
+import { ReconnectConfirm } from "./features/workspace/ReconnectConfirm";
 import { ConfirmDialog } from "./features/workspace/ConfirmDialog";
-import { QuitConfirm } from "./features/workspace/QuitConfirm";
 import { WorkspaceView } from "./features/workspace/WorkspaceView";
 import { strings } from "./lib/strings";
 import type { ConnectionConfig } from "./lib/types";
@@ -227,12 +227,39 @@ function App() {
     }
   };
 
+  /**
+   * Reconnect on a connected workspace (#123): in place, no prompt (the secrets it was opened
+   * with, else the keyring). A failure leaves it disconnected. An error the connect flow
+   * prompts for (a secret no longer in the keyring, an unknown host key) runs that flow at
+   * once; any other is shown, a changed host key with its warning, and the next Reconnect
+   * runs the flow.
+   */
+  const reconnectLive = async (wsId: string, connectionId: string) => {
+    setConnectError(null);
+    try {
+      await useWorkspaces.getState().reconnectWorkspace(wsId);
+    } catch (e) {
+      const err = toAppError(e);
+      const cfg = useConnections.getState().items.find((c) => c.id === connectionId);
+      if (cfg && flowPrompts(err, flowTarget(cfg))) {
+        void open(cfg);
+        return;
+      }
+      const message = isHostKeyChanged(err) ? strings.ssh.hostKeyChanged(err.message, err.host) : err.message;
+      setConnectError({ connectionId, message });
+    }
+  };
+
   // Activating a disconnected workspace (one of its tabs, the workspace itself or its
   // Reconnect button) runs the same flow as opening it, prompts included.
   useEffect(() => {
     if (!connectRequest) return;
     useWorkspaces.getState().clearConnectRequest();
     const ws = useWorkspaces.getState().workspaces.find((w) => w.id === connectRequest.workspaceId);
+    if (ws && connectRequest.live) {
+      void reconnectLive(ws.id, ws.connectionId);
+      return;
+    }
     const cfg = ws && useConnections.getState().items.find((c) => c.id === ws.connectionId);
     if (cfg) void open(cfg);
     // eslint-disable-next-line react-hooks/exhaustive-deps -- runs once per request
@@ -299,6 +326,7 @@ function App() {
               active={!showWorkspace}
               sqlserver={flags.sqlserver}
               mongodb={flags.mongodb}
+              redis={flags.redis}
               onDirtyChange={(dirty) => {
                 formDirty.current = dirty;
               }}
@@ -321,8 +349,7 @@ function App() {
       </div>
       {settingsOpen && <SettingsDialog onClose={() => setSettingsOpen(false)} />}
       {importDialog && <ImportDialog onClose={() => setImportDialog(false)} />}
-      <CloseConfirm />
-      <QuitConfirm />
+      <ReconnectConfirm />
       {discardAsk && (
         <ConfirmDialog
           title={strings.connections.discardTitle}
@@ -354,6 +381,8 @@ function App() {
       />
       <ConnectPrompt flow={openFlow} connectionName={openFlow.context?.name ?? ""} />
       <ResizeHandles />
+      {/* Last in the document: the window question stacks above every other root overlay. */}
+      <CloseConfirm />
       <TooltipLayer />
     </div>
   );
