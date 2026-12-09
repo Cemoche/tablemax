@@ -20,6 +20,14 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   listing session itself), `kill_sql` / `kill` (the id stays a `u64` up to the statement
   text, one outcome per id, the own session refused). Other sessions' statement text is
   cut like a cell, never logged, never in an error. Callers add the safe mode guard.
+  `readonly.rs`: metrics board widget queries on any `&dyn Session`. `run` holds a lock per
+  session for its whole sequence, sends only one read statement (allow-list of first
+  keywords per engine; MySQL executable comments, hints and `INTO OUTFILE` refused), sends
+  its settings around it (PostgreSQL: limits local to a `READ ONLY` transaction, nothing at
+  session level; MySQL / MariaDB: session limit and read-only default, then a `READ ONLY`
+  transaction; SQLite: `query_only`), always ends with `ROLLBACK` (a failed one closes the
+  session as lost) and caps rows at `boards::MAX_WIDGET_ROWS`; `prepare` checks the
+  settings once. The manager classifies the SQL first (`safety::classify`).
   `Session::stream_rows` (file exports): every row of one statement, values whole (bytes
   too), sent in `RowBatch`es of `STREAM_BATCH_ROWS` through a bounded channel; reads only,
   cancellable, and a reader that goes away stops the read on the server.

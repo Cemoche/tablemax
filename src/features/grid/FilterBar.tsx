@@ -202,7 +202,7 @@ export function FilterBar({
 
   /** Applies `chosen` rows joined by `how`; false (and messages) when a row is invalid or the apply is refused. */
   const applyRows = (chosen: FilterDraft[], how: FilterCombine): boolean => {
-    const r = filtersFromDrafts(chosen, { columns, combine: how });
+    const r = filtersFromDrafts(chosen, { columns, combine: how, dialect });
     setErrors(r.errors);
     if (Object.keys(r.errors).length > 0) return false;
     own.current = keyOf(r.filters, how);
@@ -371,7 +371,7 @@ export function FilterBar({
   const showSql = () => {
     const run = ++sqlRun.current;
     const chosen = rows.filter((r) => !blank.has(r.id) && !off.has(r.id));
-    const r = filtersFromDrafts(chosen, { columns, combine: mode });
+    const r = filtersFromDrafts(chosen, { columns, combine: mode, dialect });
     setErrors(r.errors);
     if (Object.keys(r.errors).length > 0) return setSql({ status: "error", message: f.sqlRowErrors });
     setSql({ status: "loading" });
@@ -428,7 +428,7 @@ export function FilterBar({
         const arity = arityOf(d.op);
         // How a Raw SQL row reads, with the join Apply All would use (shown next to it).
         const rawText = d.column === RAW_SQL ? (d.values[0] ?? "") : "";
-        const reading = rawText.trim() === "" ? null : readRawCondition(rawText, columns, mode);
+        const reading = rawText.trim() === "" ? null : readRawCondition(rawText, columns, mode, dialect);
         const readingId = `${uid}-reading-${d.id}`;
         const setValue = (k: number, v: string) =>
           update(d.id, (x) => ({ ...x, values: x.values.map((old, j) => (j === k ? v : old)) }));
@@ -558,7 +558,11 @@ export function FilterBar({
                   className={`shrink-0 text-xs ${reading.kind === "error" ? "text-danger-text" : "text-text"}`}
                 >
                   <span aria-hidden="true">
-                    {reading.kind === "bound" ? f.rawRead.bound : reading.kind === "sql" ? f.rawRead.sql : f.rawRead.error}
+                    {reading.kind === "bound"
+                      ? f.rawRead.bound
+                      : reading.kind === "sql"
+                        ? f.rawRead.sql
+                        : (reading.label ?? f.rawRead.error)}
                   </span>
                   <span id={readingId} hidden>
                     {`${reading.kind === "bound" ? f.rawRead.boundHint : reading.kind === "sql" ? f.rawRead.sqlHint : reading.message} ${f.rawRead.applyNote}`}

@@ -614,8 +614,8 @@ en-tête de grille 30, lignes 26, numéros 46 ; barre du bas 42, contrôles 26 ;
 > de la barre d'outils, geste délibéré, reste immédiat), `grid.preview` (Ctrl+Shift+P),
 > comme son bouton ; `tab.reload` (Alt+R hors macOS, ⌥⌘R sur macOS :
 > recharge la page de l'onglet de table seul) ; `workspace.reconnect` (Ctrl+Shift+R :
-> reconnecte le workspace affiché s'il est déconnecté, rien sinon — l'app ne sait pas
-> couper puis rouvrir une connexion ouverte) ; `editor.complete` (Ctrl+Space, remplace le
+> reconnecte le workspace affiché : déconnecté, il se connecte ; connecté, ses connexions
+> sont fermées puis rouvertes en place, onglets gardés — #123, 2026-12-08) ; `editor.complete` (Ctrl+Space, remplace le
 > Ctrl-Space de CodeMirror, réassignable ; les touches de CodeMirror qui lancent la
 > complétion, Alt-` / Alt-i sur macOS comprises, sont retirées). Beautify répond aussi à Ctrl+Shift+F dans
 > l'éditeur. Taille de police : aussi Ctrl+Shift+= (« Ctrl++ ») et + / − du pavé numérique
