@@ -186,6 +186,7 @@ pub fn run() {
             commands::window_start_resize,
             commands::window_close,
             commands::transfer_cancel,
+            commands::export_start,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")

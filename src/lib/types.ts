@@ -508,6 +508,44 @@ export interface TransferStart {
   path: string;
 }
 
+/** transfer/formats.rs LineBreak: the line break after each CSV record. */
+export type LineBreak = "crlf" | "lf";
+
+/**
+ * transfer/export.rs ExportSource: what an export reads. `columns`: the exported columns by
+ * name, in the file's order; empty = every column, in definition order. `table`: every row
+ * through the grid's filters and order; `page`: exactly the page the grid shows; `rows`: the
+ * selected rows, read again by their row key (1,000 at most).
+ */
+export type ExportSource =
+  | {
+      kind: "table";
+      object: ObjectRef;
+      columns: string[];
+      filters: Filter[];
+      combine: FilterCombine;
+      sort: [string, SortDir] | null;
+    }
+  | { kind: "page"; request: PageRequest; columns: string[] }
+  | { kind: "rows"; object: ObjectRef; columns: string[]; keys: RowKey[] };
+
+/**
+ * transfer/export.rs ExportFormat. CSV: `delimiter` one character (`,` `;` tab `|`…),
+ * `nullText` what NULL is written as (64 characters at most). SQL: `table` the table the
+ * INSERTs name when not the exported one, `rowsPerStatement` 1–1000, `createTable` the
+ * exported object's own DDL first (not with another `table`).
+ */
+export type ExportFormat =
+  | { kind: "csv"; delimiter: string; header: boolean; nullText: string; lineBreak: LineBreak; bom: boolean }
+  | { kind: "json" }
+  | { kind: "sql"; table: ObjectRef | null; rowsPerStatement: number; dropTable: boolean; createTable: boolean };
+
+/** transfer/export.rs ExportRequest (`exportStart`). No path: Rust opens the save dialog. */
+export interface ExportRequest {
+  source: ExportSource;
+  format: ExportFormat;
+}
+
 // ---- Key-value family (driver/keyvalue.rs): Redis keys, values and console ----
 // A key travels in an escaped form (driver/redis/key.rs): UTF-8 text as is, "\\" for a
 // backslash, "\xHH" for a control byte or a byte that is not UTF-8. A logical database is

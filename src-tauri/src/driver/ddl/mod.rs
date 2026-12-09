@@ -627,7 +627,7 @@ fn shown(name: &str) -> String {
 
 /// A column, index or table name the commit gives (`what` names it in the reason; the name
 /// itself is never echoed).
-fn check_name(d: Dialect, what: &str, name: &str) -> Result<(), String> {
+pub(crate) fn check_name(d: Dialect, what: &str, name: &str) -> Result<(), String> {
     if name.trim().is_empty() {
         return Err(format!("{what} name is empty"));
     }

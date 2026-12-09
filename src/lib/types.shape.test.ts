@@ -66,7 +66,7 @@ import type {
   XAxis,
 } from "./types";
 import { RESIZE_DIRECTIONS, type ResizeDirection } from "./types";
-import type { TransferEvent, TransferStart } from "./types";
+import type { ExportRequest, TransferEvent, TransferStart } from "./types";
 import type {
   AlterOp,
   ColumnPatch,
@@ -129,6 +129,32 @@ test("TransferEvent and TransferStart fixtures", () => {
   expect(events.map((e) => e.data.rows)).toEqual([256, 2, 3, 0]);
   const start: TransferStart = JSON.parse('{"jobId":"j","fileName":"items.csv","path":"/home/u/items.csv"}');
   expect(Object.keys(start)).toEqual(["jobId", "fileName", "path"]);
+});
+
+// transfer/export.rs ExportRequest: the same JSON as its Rust test request_shapes.
+test("ExportRequest fixtures", () => {
+  const requests: ExportRequest[] = [
+    JSON.parse(
+      '{"source":{"kind":"table","object":{"schema":"public","name":"items"},"columns":["id","name"],"filters":[{"column":"id","op":"gt","values":["5"]}],"combine":"or","sort":["name","desc"]},"format":{"kind":"csv","delimiter":";","header":true,"nullText":"\\\\N","lineBreak":"lf","bom":true}}',
+    ),
+    JSON.parse(
+      '{"source":{"kind":"page","request":{"object":{"schema":null,"name":"items"},"limit":300,"offset":600,"sort":null,"filters":[],"combine":"and"},"columns":[]},"format":{"kind":"json"}}',
+    ),
+    JSON.parse(
+      '{"source":{"kind":"rows","object":{"schema":"app","name":"items"},"columns":["id"],"keys":[[["id",{"t":"int","v":1}]],[["id",{"t":"int","v":2}]]]},"format":{"kind":"sql","table":null,"rowsPerStatement":100,"dropTable":true,"createTable":true}}',
+    ),
+  ];
+  const [table, page, rows] = requests;
+  if (table.source.kind === "table") expect(table.source.sort).toEqual(["name", "desc"]);
+  if (table.format.kind === "csv") expect([table.format.delimiter, table.format.nullText]).toEqual([";", "\\N"]);
+  if (page.source.kind === "page") expect(page.source.request.offset).toBe(600);
+  if (rows.source.kind === "rows") expect(rows.source.keys[1]).toEqual([["id", { t: "int", v: 2 }]]);
+  if (rows.format.kind === "sql") expect(rows.format.rowsPerStatement).toBe(100);
+  expect(requests.map((r) => [r.source.kind, r.format.kind])).toEqual([
+    ["table", "csv"],
+    ["page", "json"],
+    ["rows", "sql"],
+  ]);
 });
 
 test("WorkspaceInfo, RowCount and ConnectionConfig fixtures", () => {

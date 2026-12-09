@@ -43,7 +43,10 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   moved only at `commit`: renamed over a file the dialog confirmed replacing, hard-linked
   otherwise so a file created meanwhile is kept), `dialog.rs` (native save / open dialogs
   from Rust, safe suggested names), `formats.rs` (CSV / JSON / INSERT writers), `csv_in.rs`
-  (CSV reading). No command takes a path: files are chosen in dialogs opened by Rust, and
+  (CSV reading), `export.rs` (export of a table, filtered grid, page or selected rows:
+  `check` refuses before the dialog, the job reads in one read-only transaction on its own
+  connection, always ends it, and abandons the file on any error or cancel; exactly one
+  final event, even after a panic). No command takes a path: files are chosen in dialogs opened by Rust, and
   requests use `deny_unknown_fields`. A table export or import runs on its own connection
   (`SessionManager::open_job_session`); closing a workspace cancels its jobs first.
 - `manager.rs` — `SessionManager`: open workspaces, dedicated SQL sessions, batches,
