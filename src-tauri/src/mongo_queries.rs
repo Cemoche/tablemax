@@ -276,7 +276,7 @@ pub fn list(
                 });
             }
         }
-        out.sort_by(|a, b| (b.used_at, b.id).cmp(&(a.used_at, a.id)));
+        out.sort_by_key(|q| std::cmp::Reverse((q.used_at, q.id)));
         Ok(out)
     })
 }
