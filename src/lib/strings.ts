@@ -2090,7 +2090,6 @@ export const strings = {
     privilegesLabel: "Privileges of the account",
     column: {
       scope: "Scope",
-      schema: "Schema",
       object: "Object",
       column: "Column",
       privilege: "Privilege",
@@ -2105,6 +2104,37 @@ export const strings = {
         ? `${total.toLocaleString("en-US")} ${total === 1 ? "privilege" : "privileges"}`
         : `${shown.toLocaleString("en-US")} of ${total.toLocaleString("en-US")} privileges`,
     noPrivileges: "No privilege is listed for this account.",
+    /** No direct row, and the account is a member of roles: what they grant is elsewhere. */
+    noDirectPrivileges:
+      "No privilege is granted to this account itself. It may hold privileges through the roles it is a member of: see the Roles tab.",
+    /** No direct row, and `rolesHidden`: its roles are unknown, so never "none". */
+    noDirectPrivilegesRolesUnknown:
+      "No privilege is granted to this account itself. Its role memberships could not be read, so it may hold privileges through roles.",
+    /** No row, and a superuser (PostgreSQL): the bypass note above says what it can do. */
+    noDirectPrivilegesSuperuser: "No privilege is granted to this account itself: as a superuser it needs none.",
+    /** Attributes under which the list does not say what the account can do (PostgreSQL), one note each. */
+    bypass: {
+      superuser:
+        "This account is a superuser: privilege checks do not apply to it. It can read, change and drop anything on this server, whatever this list shows.",
+      bypassRls: "This account bypasses row-level security: row security policies never limit what it reads or changes.",
+      replication:
+        "This account can connect for replication: a physical replication connection copies the data of every database, whatever this list shows.",
+    },
+    /** What the server's reader does not read (checked against driver/accounts/postgres.rs and mysql.rs), by server family. */
+    notIncluded: {
+      postgres:
+        "Not included here: privileges held through roles (see the Roles tab); what PUBLIC is granted on tables, views, sequences, columns and routines; default privileges; and privileges on tablespaces, types, languages, foreign-data wrappers and servers, large objects and configuration parameters.",
+      mysql:
+        "Not included here: privileges held through roles (see the Roles tab), mandatory roles included; PROXY privileges; partial revokes.",
+      mariadb:
+        "Not included here: privileges held through roles (see the Roles tab); PROXY privileges; what is granted to the PUBLIC role, which every account holds.",
+      unknown: "Not included here: privileges held through roles (see the Roles tab).",
+    },
+    /** Privilege rows or memberships the server sent in a form this version cannot read. */
+    rowsUnreadable: (count: number) =>
+      `${count.toLocaleString("en-US")} ${count === 1 ? "row" : "rows"} of the server's answer could not be read and ${count === 1 ? "is" : "are"} not shown.`,
+    /** A `via`, `grantable` or admin option the server sent in a form this version cannot read. */
+    unknownValue: "Unknown",
     /** No row, and a limitation says that some could not be read: never "no privileges". */
     noPrivilegesRead: "No privilege could be read for this account.",
     noPrivilegesMatch: "No privilege matches the filter.",

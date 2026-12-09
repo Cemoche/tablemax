@@ -5,7 +5,7 @@ import { expect, test } from "vitest";
 import { strings } from "../../lib/strings";
 import { TIP_ATTR, TIP_OVERFLOW_ATTR } from "../../lib/tooltip";
 import { LABEL_MAX, fingerprint } from "../keys/keyLabel";
-import { type AccountDetailRead, MAX_PRIVILEGE_ROWS, MAX_SHOWN_PRIVILEGES, readAccountDetail } from "./accountRows";
+import { type AccountDetailRead, MAX_PRIVILEGE_ROWS, MAX_SHOWN_PRIVILEGES, type ServerFlavor, readAccountDetail } from "./accountRows";
 import { PrivilegesPanel } from "./PrivilegesPanel";
 
 const S = strings.users;
@@ -29,15 +29,15 @@ const row = (scope: string, object: string | null, privilege: string, over: Reco
 });
 
 /** The panel with the dialog's filter state around it. */
-function Harness({ detail }: { detail: AccountDetailRead }) {
+function Harness({ detail, flavor = "postgres" }: { detail: AccountDetailRead; flavor?: ServerFlavor | null }) {
   const [scope, setScope] = useState<string | null>(null);
   const [text, setText] = useState("");
-  return <PrivilegesPanel detail={detail} scope={scope} onScope={setScope} text={text} onText={setText} />;
+  return <PrivilegesPanel detail={detail} flavor={flavor} scope={scope} onScope={setScope} text={text} onText={setText} />;
 }
 
-function show(over: Record<string, unknown>) {
+function show(over: Record<string, unknown>, flavor: ServerFlavor | null = "postgres") {
   const user = userEvent.setup();
-  const view = render(<Harness detail={detailFrom(over)} />);
+  const view = render(<Harness detail={detailFrom(over)} flavor={flavor} />);
   return { user, ...view };
 }
 
@@ -141,8 +141,9 @@ test("database_named_on_postgres: the database whose objects were read heads the
   expect(screen.queryByText(/Objects of database/)).toBeNull();
 });
 
-/** The notes at the top of the tab (a cheap query: thousands of cells may be drawn below). */
-const topNotes = () => [...document.querySelectorAll("ul > li")].map((li) => li.textContent);
+/** The notes at the top of the tab but the fixed "not included" line (a cheap query: thousands of cells may be drawn below). */
+const topNotes = () =>
+  [...document.querySelectorAll("ul > li")].map((li) => li.textContent).filter((t) => t !== S.notIncluded.postgres);
 
 test("truncated_note: a list the backend cut says so with its count; one it did not cut says nothing", () => {
   const rows = Array.from({ length: MAX_PRIVILEGE_ROWS }, (_, i) => row("table", `s.t${i}`, "SELECT"));
@@ -220,23 +221,15 @@ test("unknown scopes and vias are shown as text, never looked up", () => {
   expect(document.body.textContent).not.toMatch(/function|\[object|native code/);
 });
 
-test("object_parts_are_never_joined: a schema and a name sent apart are two columns; a joined object is shown as it came", () => {
+test("the object is shown as the backend joined it, never split; fields the wire type does not have are ignored", () => {
   show({
     privileges: [
-      { ...row("table", null, "SELECT"), schema: "a.b", name: "c" },
-      { ...row("table", null, "SELECT"), schema: "a", name: "b.c" },
-      row("table", "a.b.c", "SELECT"),
+      { ...row("table", "a.b.c", "SELECT"), schema: "a.b", name: "c" },
+      row("table", "a.b.c", "INSERT"),
     ],
   });
-  expect([...table().querySelectorAll("thead th")].map((th) => th.textContent)).toContain(S.column.schema);
-  const objects = dataRows().map((r) => [r[1], r[2]]);
-  expect(objects).toEqual([
-    ["a.b", "c"],
-    ["a", "b.c"],
-    // The backend's joined form, not split: no schema of its own.
-    ["", "a.b.c"],
-  ]);
-  expect(new Set(objects.map((o) => JSON.stringify(o))).size).toBe(3);
+  expect([...table().querySelectorAll("thead th")].map((th) => th.textContent)).not.toContain("Schema");
+  expect(dataRows().map((r) => r[1])).toEqual(["a.b.c", "a.b.c"]);
 });
 
 test("untrusted_names_are_inert_text: markup is text, hidden characters are written out, backslashes doubled, long names bounded", async () => {
@@ -329,4 +322,99 @@ test("no_secret_in_privilege_rows: fields the wire types do not name are nowhere
   // Nothing was copied into the global prototype by the answer either.
   expect(({} as Record<string, unknown>).polluted).toBeUndefined();
   expect(within(table()).getAllByText("s.t")).toHaveLength(2);
+});
+
+// ---- Never understate what the account can do ----
+
+test("superuser_is_said_first: a PostgreSQL superuser who owns nothing reads that checks do not apply, not 'no privilege'", () => {
+  const { unmount } = show({
+    attributes: [{ key: "superuser", value: "true" }],
+    database: "shop",
+    privileges: [row("database", "shop", "CONNECT", { via: "public" }), row("database", "shop", "TEMPORARY", { via: "public" })],
+  });
+  const notes = [...document.querySelectorAll("ul > li")].map((li) => li.textContent);
+  expect(notes[0]).toBe(S.bypass.superuser);
+  // Said in the base text colour and bold, before every other note.
+  expect(screen.getByText(S.bypass.superuser)).toHaveClass("font-semibold", "text-text");
+  unmount();
+  // No row at all: not "No privilege is listed".
+  show({ attributes: [{ key: "superuser", value: "true" }], privileges: [] });
+  expect(screen.getByText(S.bypass.superuser)).toBeVisible();
+  expect(screen.getByText(S.noDirectPrivilegesSuperuser)).toBeVisible();
+  expect(screen.queryByText(S.noPrivileges)).toBeNull();
+});
+
+test("bypass_attributes: BYPASSRLS and REPLICATION each get their own line; a false one says nothing", () => {
+  show({
+    attributes: [
+      { key: "superuser", value: "false" },
+      { key: "bypassRls", value: "true" },
+      { key: "replication", value: "true" },
+    ],
+    privileges: [row("table", "s.t", "SELECT")],
+  });
+  expect(screen.getByText(S.bypass.bypassRls)).toBeVisible();
+  expect(screen.getByText(S.bypass.replication)).toBeVisible();
+  expect(screen.queryByText(S.bypass.superuser)).toBeNull();
+});
+
+test("member_of_roles_without_direct_grant: the empty list points to the Roles tab, never 'no privilege'", () => {
+  const { unmount } = show({ memberOf: [{ role: { name: "pg_write_all_data", host: null }, admin: false }], privileges: [] });
+  expect(screen.getByText(S.noDirectPrivileges)).toBeVisible();
+  expect(S.noDirectPrivileges).toMatch(/Roles tab/);
+  expect(screen.queryByText(S.noPrivileges)).toBeNull();
+  unmount();
+  // Memberships that could not be read: unknown, so never "none".
+  const second = show({ limitations: ["rolesHidden"], privileges: [] });
+  expect(screen.getByText(S.noDirectPrivilegesRolesUnknown)).toBeVisible();
+  expect(screen.queryByText(S.noPrivileges)).toBeNull();
+  second.unmount();
+  // A membership the server sent in a form this version cannot read counts as one.
+  const third = show({ memberOf: [{ role: "readers", admin: true }], privileges: [] });
+  expect(screen.queryByText(S.noPrivileges)).toBeNull();
+  third.unmount();
+  // Nothing at all: then "No privilege is listed", with the line that says what is not included.
+  show({ privileges: [] });
+  expect(screen.getByText(S.noPrivileges)).toBeVisible();
+  expect(screen.getByText(S.notIncluded.postgres)).toBeVisible();
+});
+
+test("not_included_line: one fixed line per server family says what its reader leaves out", () => {
+  for (const flavor of ["postgres", "mysql", "mariadb"] as const) {
+    const { unmount } = show({ privileges: [row("table", "s.t", "SELECT")] }, flavor);
+    expect(screen.getByText(S.notIncluded[flavor])).toBeVisible();
+    expect(S.notIncluded[flavor]).toMatch(/through roles/);
+    unmount();
+  }
+  expect(S.notIncluded.postgres).toMatch(/PUBLIC/);
+  expect(S.notIncluded.postgres).toMatch(/default privileges/);
+  expect(S.notIncluded.mysql).toMatch(/PROXY/);
+  expect(S.notIncluded.mariadb).toMatch(/PROXY/);
+  expect(S.notIncluded.mariadb).toMatch(/PUBLIC role/);
+  // A workspace that does not say its family: roles only, which every reader leaves out.
+  show({ privileges: [] }, null);
+  expect(screen.getByText(S.notIncluded.unknown)).toBeVisible();
+});
+
+test("typed_as_shown: a name typed the way the cell shows it (DOMAIN\\\\user) finds its row", async () => {
+  const { user } = show({ privileges: [row("table", "DOMAIN\\user.t", "SELECT"), row("table", "x.y", "SELECT")] });
+  const shown = dataRows()[0][1] ?? "";
+  expect(shown).toBe("DOMAIN\\\\user.t");
+  await user.click(filterField());
+  await user.paste(shown);
+  expect(document.querySelector('[role="status"]')).toHaveTextContent(S.privilegeCount(1, 2));
+  expect(dataRows().map((r) => r[1])).toEqual(["DOMAIN\\\\user.t"]);
+});
+
+test("unreadable_rows_are_counted: malformed rows are said, an unknown via or grantable reads Unknown", () => {
+  show({
+    privileges: [
+      row("table", "s.t", "SELECT", { via: 5, grantable: "yes" }),
+      { scope: 7, object: "s.t", column: null, privilege: "SELECT", grantable: false, via: null },
+      "garbage",
+    ],
+  });
+  expect(screen.getByText(S.rowsUnreadable(2))).toBeVisible();
+  expect(dataRows()).toEqual([[S.scope.table, "s.t", "", "SELECT", S.unknownValue, S.unknownValue]]);
+  expect(dataRows()[0][5]).not.toBe(S.directGrant);
 });
