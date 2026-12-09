@@ -6,6 +6,7 @@ import { strings } from "../../lib/strings";
 import { useChrome } from "../../stores/chrome";
 import { useFlags } from "../../stores/flags";
 import { type Workspace, documentCapabilities, keyValueCapabilities, useWorkspaces } from "../../stores/workspaces";
+import { clearStatsTips } from "../documents/statsTip";
 import { SidebarFooter } from "./SidebarFooter";
 
 vi.mock("../../lib/ipc");
@@ -141,4 +142,57 @@ test("a key-value workspace: + and the menu open a console (canOpenQueryTab); a 
   render(<SidebarFooter workspace={{ ...ws, dialect: null, capabilities: documentCapabilities }} />);
   expect(screen.queryByRole("button", { name: S.newQuery })).toBeNull();
   expect(screen.queryByRole("button", { name: strings.console.newConsole })).toBeNull();
+});
+
+test("a document database's picker shows its statistics, read on hover and cancelled on leave", async () => {
+  const T = strings.collectionStructure.tip;
+  useFlags.setState({ mongodb: true });
+  onTestFinished(() => useFlags.setState({ mongodb: false }));
+  clearStatsTips();
+  vi.mocked(ipc.documentsCancel).mockResolvedValue(undefined);
+  const mongo: Workspace = {
+    ...ws,
+    dialect: null,
+    capabilities: documentCapabilities,
+    schemas: ["shop", "admin"],
+    currentSchema: "shop",
+  };
+  let answer: (v: { collections: number; dataSize: number; storageSize: number; indexes: number } | null) => void =
+    () => {};
+  vi.mocked(ipc.databaseStats).mockImplementation(() => new Promise((r) => (answer = r)));
+  render(<SidebarFooter workspace={mongo} />);
+  const picker = screen.getByRole("combobox", { name: S.schema });
+  expect(picker).toHaveAttribute("data-tooltip", `${T.database("shop")}\n${T.loading}`);
+  await userEvent.hover(picker);
+  await waitFor(() => expect(ipc.databaseStats).toHaveBeenCalledExactlyOnceWith("w1", "shop"));
+  act(() => answer({ collections: 12, dataSize: 2_500_000, storageSize: 4_000_000, indexes: 20 }));
+  await waitFor(() =>
+    expect(picker).toHaveAttribute(
+      "data-tooltip",
+      [T.database("shop"), T.collections("12", "20"), T.dataSize("2.5 MB", "4.0 MB")].join("\n"),
+    ),
+  );
+  await userEvent.unhover(picker);
+  expect(ipc.documentsCancel).not.toHaveBeenCalled();
+
+  // Refused: said, not shown as zeros. Leaving before the answer cancels the read.
+  clearStatsTips();
+  await userEvent.hover(picker);
+  await waitFor(() => expect(ipc.databaseStats).toHaveBeenCalledTimes(2));
+  await userEvent.unhover(picker);
+  expect(ipc.documentsCancel).toHaveBeenCalledExactlyOnceWith("w1", { schema: "shop", name: "" });
+  vi.mocked(ipc.databaseStats).mockResolvedValue(null);
+  await userEvent.hover(picker);
+  await waitFor(() => expect(picker).toHaveAttribute("data-tooltip", `${T.database("shop")}\n${T.refused}`));
+});
+
+test("a SQL workspace's picker keeps its plain tooltip and reads nothing", async () => {
+  useFlags.setState({ mongodb: true });
+  onTestFinished(() => useFlags.setState({ mongodb: false }));
+  render(<SidebarFooter workspace={ws} />);
+  const picker = screen.getByRole("combobox", { name: S.schema });
+  expect(picker).toHaveAttribute("data-tooltip", S.schema);
+  await userEvent.hover(picker);
+  await new Promise((r) => setTimeout(r, 400));
+  expect(ipc.databaseStats).not.toHaveBeenCalled();
 });
