@@ -1,17 +1,18 @@
 import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { afterEach, beforeEach, expect, onTestFinished, test, vi } from "vitest";
 import * as ipc from "../../lib/ipc";
 import { CAPTURE_PHASE_ACTIONS, KEYMAP_ACTIONS } from "../../lib/keymap";
 import { strings } from "../../lib/strings";
 import type { ConnectionConfig } from "../../lib/types";
 import { useChrome } from "../../stores/chrome";
 import { useConnections } from "../../stores/connections";
+import { useFlags } from "../../stores/flags";
 import { usePendingChanges } from "../../stores/pendingChanges";
 import { useQueryRuns } from "../../stores/queryRuns";
 import { useTransfers } from "../../stores/transfers";
 import { DEFAULT_SETTINGS, __resetSettingsQueueForTests, useSettings } from "../../stores/settings";
-import { type Workspace, useWorkspaces } from "../../stores/workspaces";
+import { type Workspace, documentCapabilities, keyValueCapabilities, useWorkspaces } from "../../stores/workspaces";
 import { onWindowResized } from "../../lib/windowResize";
 import { SYSTEM_TITLE_BAR_GLOBAL, TRAFFIC_LIGHTS_GLOBAL } from "../../lib/windowFrame";
 import { expectSoftDisabled } from "../../test/softDisabled";
@@ -999,6 +1000,32 @@ test("row_details_button_sql_tab (#115): on with result sets (or a run going), s
   expect(details()).toHaveAttribute("aria-pressed", "true");
   await user.click(details());
   expect(useChrome.getState().rowDetailsOpen).toBe(false);
+});
+
+test("a key-value workspace: the SQL button's place opens a console; a document workspace has neither", async () => {
+  const user = userEvent.setup();
+  const redis = ws({ dialect: null, kind: "redis", capabilities: keyValueCapabilities, tabs: [], activeTabId: null, mru: [] });
+  // Not without the experimental flag (nor on a restored workspace, key-value by its driver alone).
+  onTestFinished(() => useFlags.setState({ redis: false }));
+  for (const w of [redis, ws({ dialect: null, kind: "redis", capabilities: undefined, status: "disconnected", tabs: [], activeTabId: null, mru: [] })]) {
+    const off = setup(w);
+    expect(screen.queryByRole("button", { name: strings.console.openConsole })).toBeNull();
+    expect(screen.queryByRole("button", { name: t.sql })).toBeNull();
+    off.view.unmount();
+  }
+  useFlags.setState({ redis: true });
+  const first = setup(redis);
+  expect(screen.queryByRole("button", { name: t.sql })).toBeNull();
+  const button = screen.getByRole("button", { name: strings.console.openConsole });
+  // Its hint names the same action as the SQL button (Mod+E).
+  expect(button).toHaveAttribute("data-tooltip", strings.console.openConsole);
+  await user.click(button);
+  expect(useWorkspaces.getState().workspaces[0].tabs).toMatchObject([{ kind: "query" }]);
+  first.view.unmount();
+
+  setup(ws({ dialect: null, capabilities: documentCapabilities }));
+  expect(screen.queryByRole("button", { name: t.sql })).toBeNull();
+  expect(screen.queryByRole("button", { name: strings.console.openConsole })).toBeNull();
 });
 
 test("the transfer center shows only once a transfer exists, on every screen, beside the existing groups", () => {

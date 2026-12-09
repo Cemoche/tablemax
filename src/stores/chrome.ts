@@ -108,6 +108,20 @@ interface ChromeState {
   historyBumps: Record<string, number>;
   bumpHistory: (connectionId: string) => void;
   /**
+   * The last request to open Users and Privileges, for one workspace (the palette's action).
+   * The WorkspaceView of that workspace owns the dialog and answers a new `seq` only.
+   */
+  usersRequest: { workspaceId: string; seq: number } | null;
+  requestUsers: (workspaceId: string) => void;
+  /**
+   * The workspace whose view is on screen and would answer `requestUsers` (connected, its
+   * connection reads users); null behind the connection list. The palette lists the action
+   * for that workspace only: an action nobody would answer is not listed.
+   */
+  usersHost: string | null;
+  /** WorkspaceView offers while it can show the dialog; withdrawing drops `workspaceId`'s own offer only. */
+  setUsersHost: (workspaceId: string, hosting: boolean) => void;
+  /**
    * One-shot requests to a SQL tab, consumed by the tab (also when it mounts after the
    * request, e.g. a tab just opened): run all of it, insert text at the cursor.
    */
@@ -176,6 +190,16 @@ export const useChrome = create<ChromeState>((set, get) => ({
     }),
   historyBumps: {},
   bumpHistory: (connectionId) => set((s) => ({ historyBumps: bump(s.historyBumps, connectionId) })),
+  usersRequest: null,
+  requestUsers: (workspaceId) =>
+    set((s) => ({ usersRequest: { workspaceId, seq: (s.usersRequest?.seq ?? 0) + 1 } })),
+  usersHost: null,
+  setUsersHost: (workspaceId, hosting) =>
+    set((s) => {
+      if (hosting) return s.usersHost === workspaceId ? s : { usersHost: workspaceId };
+      // Another view that took over since keeps its offer.
+      return s.usersHost === workspaceId ? { usersHost: null } : s;
+    }),
   runRequests: {},
   requestRun: (tabId) => set((s) => ({ runRequests: bump(s.runRequests, tabId) })),
   takeRun: (tabId) => {
