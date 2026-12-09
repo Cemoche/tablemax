@@ -3516,6 +3516,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2a180dd8642fa45cdb7dd721cd4c11b1cadd4929ce112ebd8b9f5803cc79d536"
 dependencies = [
  "bitflags 2.13.2",
+ "block2",
  "dispatch2",
  "objc2",
 ]
@@ -5533,9 +5534,11 @@ version = "0.1.0"
 dependencies = [
  "aes",
  "async-trait",
+ "block2",
  "cbc",
  "csv-core",
  "data-encoding",
+ "dispatch2",
  "futures-util",
  "hmac",
  "json5",
@@ -5545,6 +5548,10 @@ dependencies = [
  "mongodb",
  "muda",
  "mysql_async",
+ "objc2",
+ "objc2-app-kit",
+ "objc2-core-foundation",
+ "objc2-foundation",
  "pbkdf2",
  "rand 0.10.3",
  "rusqlite",
