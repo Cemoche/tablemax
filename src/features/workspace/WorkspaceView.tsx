@@ -17,6 +17,7 @@ import {
   useWorkspaces,
 } from "../../stores/workspaces";
 import { BoardTab } from "../boards/BoardTab";
+import { DiagramTab } from "../diagram/DiagramTab";
 import { QueryTab } from "../editor/QueryTab";
 import { TableDataTab } from "../grid/TableDataTab";
 import { KeyTab } from "../keys/KeyTab";
@@ -75,6 +76,7 @@ export function TabContent({ workspace, tab }: { workspace: Workspace; tab: Tab 
     );
   }
   if (tab.kind === "board") return <BoardTab workspace={workspace} tab={tab} />;
+  if (tab.kind === "diagram") return <DiagramTab workspace={workspace} tab={tab} />;
   return <QueryTab workspace={workspace} tab={tab} />;
 }
 
