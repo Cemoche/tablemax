@@ -1679,7 +1679,16 @@ export const strings = {
       empty: "This schema has no tables.",
     },
     // Task 10
-    layout: {},
+    layout: {
+      reset: "Reset Layout",
+      resetHint: "Forget the saved positions and arrange the tables again",
+      /** New tables of a saved layout, placed beside it (said once). */
+      placed: (n: number) =>
+        `${n.toLocaleString("en-US")} new ${n === 1 ? "table" : "tables"} placed on the right. Reset Layout to rearrange.`,
+      /** Saved tables that overlapped with the boxes of the other "Keys only" mode (said once). */
+      separated: (n: number) =>
+        `${n.toLocaleString("en-US")} ${n === 1 ? "table" : "tables"} moved to the right to avoid overlap. Reset Layout to rearrange.`,
+    },
     // Task 11
     panel: {},
     // Task 12

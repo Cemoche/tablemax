@@ -5,6 +5,7 @@ import { strings } from "../../lib/strings";
 import { tip, tipIfCut } from "../../lib/tooltip";
 import type { SchemaGraph } from "../../lib/types";
 import { useChrome } from "../../stores/chrome";
+import { diagramLayoutKey, pointsOf, sizesOfLayout, useDiagramLayouts } from "../../stores/diagramLayouts";
 import { DEFAULT_DIAGRAM_VIEW, useDiagramViews } from "../../stores/diagramViews";
 import { type Tab, type Workspace, capabilitiesOf, useWorkspaces } from "../../stores/workspaces";
 import { focusActiveTab } from "../workspace/focusActiveTab";
@@ -16,11 +17,12 @@ import { type DrawState, IDLE_STATE, safeLabel } from "./draw";
 import { buildModel } from "./model";
 import { buildScene } from "./scene";
 import type { DiagramModel, DiagramNode, Point, Viewport } from "./types";
-import { useDiagramLayout } from "./useDiagramLayout";
+import { type SavedPlaces, useDiagramLayout } from "./useDiagramLayout";
 import { useSchemaGraph } from "./useSchemaGraph";
 
 const S = strings.diagram.tab;
 const C = strings.diagram.canvas;
+const L = strings.diagram.layout;
 
 export type DiagramTabData = Extract<Tab, { kind: "diagram" }>;
 
@@ -51,7 +53,15 @@ export function DiagramTab({ workspace, tab }: { workspace: Workspace; tab: Diag
       </div>
     );
   }
-  return <SchemaDiagram workspaceId={workspace.id} tabId={tab.id} schema={tab.schema} />;
+  return (
+    <SchemaDiagram
+      workspaceId={workspace.id}
+      connectionId={workspace.connectionId}
+      database={workspace.database}
+      tabId={tab.id}
+      schema={tab.schema}
+    />
+  );
 }
 
 const models = new WeakMap<SchemaGraph, { all?: DiagramModel; keys?: DiagramModel }>();
@@ -92,7 +102,19 @@ function spokenName(node: DiagramNode): string {
  * back to the same control of the next state if it has one (the toolbar's), else to its
  * main one (that button, the canvas), and only when it is nowhere: never into another pane.
  */
-function SchemaDiagram({ workspaceId, tabId, schema }: { workspaceId: string; tabId: string; schema: string }) {
+function SchemaDiagram({
+  workspaceId,
+  connectionId,
+  database,
+  tabId,
+  schema,
+}: {
+  workspaceId: string;
+  connectionId: string;
+  database: string | null;
+  tabId: string;
+  schema: string;
+}) {
   const reloadKey = useChrome((s) => s.reloads[tabId] ?? 0);
   const read = useSchemaGraph(workspaceId, schema, reloadKey, tabId);
   const view = useDiagramViews((s) => s.views.get(tabId)) ?? DEFAULT_DIAGRAM_VIEW;
@@ -105,7 +127,15 @@ function SchemaDiagram({ workspaceId, tabId, schema }: { workspaceId: string; ta
   const graph = !read.loading && !read.error && !read.cancelled ? read.graph : null;
   const empty = graph !== null && graph.tables.length === 0;
   const model = useMemo(() => (graph && !empty ? modelOf(graph, keysOnly) : null), [graph, empty, keysOnly]);
-  const layout = useDiagramLayout(model, tabId, fonts);
+  // One saved layout per connection, database and schema, shared by the tabs that show it
+  // (Task 11's "Neighbours" view passes a variant to `diagramLayoutKey`).
+  const layoutKey = diagramLayoutKey(connectionId, database, schema);
+  const savedAt = useCallback((): SavedPlaces | null => {
+    const saved = useDiagramLayouts.getState().get(layoutKey);
+    const positions = pointsOf(saved);
+    return saved && positions ? { positions, viewport: saved.viewport, sizes: sizesOfLayout(saved) } : null;
+  }, [layoutKey]);
+  const layout = useDiagramLayout(model, tabId, fonts, undefined, savedAt);
   const { sizes, positions } = layout;
   const scene = useMemo(
     () => (model && positions ? buildScene(model, sizes, positions) : null),
@@ -140,7 +170,17 @@ function SchemaDiagram({ workspaceId, tabId, schema }: { workspaceId: string; ta
 
   const state: DrawState = useMemo(() => ({ ...IDLE_STATE, selected }), [selected]);
   const onSelect = useCallback((id: string | null) => patchView(tabId, { selected: id }), [patchView, tabId]);
-  const onViewport = useCallback((v: Viewport) => patchView(tabId, { viewport: v }), [patchView, tabId]);
+  const onViewport = useCallback(
+    (v: Viewport) => {
+      patchView(tabId, { viewport: v });
+      // A closed tab's canvas reports its view as it unmounts: only a tab that still has its
+      // view writes to the saved layout (and a diagram never moved saves nothing).
+      if (useDiagramViews.getState().views.has(tabId)) useDiagramLayouts.getState().setViewport(layoutKey, v);
+    },
+    [patchView, tabId, layoutKey],
+  );
+  /** What a saved layout could not place by itself, said once (cleared by the next change). */
+  const [notice, setNotice] = useState("");
   const onMove = useCallback((id: string, p: Point) => {
     moving.current = { id, p };
   }, []);
@@ -154,9 +194,32 @@ function SchemaDiagram({ workspaceId, tabId, schema }: { workspaceId: string; ta
       const next = Object.assign(Object.create(null) as Record<string, Point>, entry.positions);
       next[id] = move.p;
       patchView(tabId, { layout: { ...entry, positions: next } });
+      setNotice("");
+      // The first move saves the layout (all the positions as they are now); later ones update it.
+      useDiagramLayouts
+        .getState()
+        .setPositions(layoutKey, next, {
+          viewport: useDiagramViews.getState().getView(tabId).viewport ?? undefined,
+          keysOnly,
+          sizes: entry.sizes,
+        });
     },
-    [model, patchView, tabId],
+    [model, patchView, tabId, layoutKey, keysOnly],
   );
+  // The run that used a saved layout says what it placed itself, once.
+  const layoutEntry = view.layout;
+  useEffect(() => {
+    const n = layoutEntry?.notice;
+    if (!layoutEntry || !n) return;
+    setNotice([n.placed > 0 ? L.placed(n.placed) : "", n.separated > 0 ? L.separated(n.separated) : ""].filter(Boolean).join(" "));
+    patchView(tabId, { layout: { ...layoutEntry, notice: null } });
+  }, [layoutEntry, patchView, tabId]);
+  const onResetLayout = useCallback(() => {
+    useDiagramLayouts.getState().reset(layoutKey);
+    setNotice("");
+    // No layout kept: the tab lays out in full and fits the view.
+    patchView(tabId, { layout: null, viewport: null });
+  }, [layoutKey, patchView, tabId]);
   const onOpen = useCallback(
     (id: string) => {
       const node = scene?.byId.get(id)?.node;
@@ -233,7 +296,7 @@ function SchemaDiagram({ workspaceId, tabId, schema }: { workspaceId: string; ta
             : phase === "layoutCancelled"
               ? C.layoutCancelled
               : phase === "ready"
-                ? counts
+                ? notice ? `${counts} · ${notice}` : counts
                 : "";
 
   // The one button of the states before the canvas.
@@ -264,15 +327,26 @@ function SchemaDiagram({ workspaceId, tabId, schema }: { workspaceId: string; ta
             onZoomIn={() => canvas.current?.zoomBy(ZOOM_STEP)}
             onZoomReset={() => canvas.current?.zoomTo(1)}
             onFit={() => canvas.current?.fit()}
-            onKeysOnly={() => patchView(tabId, { keysOnly: !keysOnly })}
-            onRefresh={read.retry}
+            onKeysOnly={() => {
+              setNotice("");
+              patchView(tabId, { keysOnly: !keysOnly });
+            }}
+            onRefresh={() => {
+              setNotice("");
+              read.retry();
+            }}
+            onResetLayout={onResetLayout}
             onOpen={() => {
               if (selected !== null) onOpen(selected);
             }}
           />
         )}
         {/* Always there (the same element in every state), so a change of its text is announced. */}
-        <p role="status" className={ready ? "ml-auto min-w-0 shrink truncate text-sm text-text-2" : ""}>
+        <p
+          role="status"
+          className={ready ? "ml-auto min-w-0 shrink truncate text-sm text-text-2" : ""}
+          {...(ready ? tipIfCut(status) : {})}
+        >
           {status}
         </p>
         {ready && (

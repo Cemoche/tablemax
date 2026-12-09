@@ -2,6 +2,7 @@ import { beforeEach, expect, test, vi } from "vitest";
 import * as ipc from "../lib/ipc";
 import type { ConnectionConfig } from "../lib/types";
 import { useConnections } from "./connections";
+import { diagramLayoutKey, flushDiagramLayouts, useDiagramLayouts } from "./diagramLayouts";
 
 vi.mock("../lib/ipc");
 
@@ -43,4 +44,16 @@ test("save upserts the returned config and forwards the password", async () => {
   expect(ipc.connectionSave).toHaveBeenCalledWith(expect.objectContaining({ name: "Zed" }), "pw", "ssh-pw");
   expect(saved.id).toBe("9");
   expect(useConnections.getState().items).toHaveLength(1);
+});
+
+test("removing a connection forgets its saved ER diagram layouts", async () => {
+  vi.mocked(ipc.connectionDelete).mockResolvedValue(undefined);
+  const gone = diagramLayoutKey("1", "app", "public");
+  const kept = diagramLayoutKey("2", "app", "public");
+  useDiagramLayouts.setState({ layouts: new Map() });
+  useDiagramLayouts.getState().setPositions(gone, { a: { x: 1, y: 1 } });
+  useDiagramLayouts.getState().setPositions(kept, { a: { x: 1, y: 1 } });
+  await useConnections.getState().remove("1");
+  expect([...useDiagramLayouts.getState().layouts.keys()]).toEqual([kept]);
+  flushDiagramLayouts();
 });

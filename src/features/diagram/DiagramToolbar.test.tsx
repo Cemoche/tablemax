@@ -9,6 +9,7 @@ import { DiagramToolbar, type DiagramToolbarProps } from "./DiagramToolbar";
 import { MAX_ZOOM, MIN_ZOOM } from "./metrics";
 
 const C = strings.diagram.canvas;
+const L = strings.diagram.layout;
 
 function setup(over: Partial<DiagramToolbarProps> = {}, focused = true) {
   const props: DiagramToolbarProps = {
@@ -21,6 +22,7 @@ function setup(over: Partial<DiagramToolbarProps> = {}, focused = true) {
     onFit: vi.fn(),
     onKeysOnly: vi.fn(),
     onRefresh: vi.fn(),
+    onResetLayout: vi.fn(),
     onOpen: vi.fn(),
     ...over,
   };
@@ -121,7 +123,7 @@ test("open_data_names_its_table_as_text_and_is_off_without_one", async () => {
 test("arrows_move_along_the_toolbar", async () => {
   const user = userEvent.setup();
   setup({ zoom: MIN_ZOOM });
-  const names = [C.zoomOut, C.zoomReset("10%"), C.zoomIn, C.fit, C.keysOnly, C.refresh, C.openData];
+  const names = [C.zoomOut, C.zoomReset("10%"), C.zoomIn, C.fit, C.keysOnly, C.refresh, L.reset, C.openData];
   // One shared handler with the SQL tab's toolbar: off buttons stay in the way (focusable).
   button(C.zoomOut).focus();
   for (const name of names.slice(1)) {
@@ -139,4 +141,19 @@ test("arrows_move_along_the_toolbar", async () => {
   // Keys with a modifier are left to the app's shortcuts.
   await user.keyboard("{Control>}{ArrowLeft}{/Control}");
   expect(button(C.openData)).toHaveFocus();
+});
+
+test("reset_layout_is_a_button_of_the_view_group_reachable_by_arrow_keys", async () => {
+  const user = userEvent.setup();
+  const { props } = setup();
+  const group = screen.getByRole("group", { name: C.viewGroup });
+  const reset = button(L.reset);
+  expect(group).toContainElement(reset);
+  expect(reset.getAttribute(TIP_ATTR)).toBe(L.resetHint);
+  // The arrow keys of the toolbar walk to it from the Refresh button.
+  button(C.refresh).focus();
+  await user.keyboard("{ArrowRight}");
+  expect(reset).toHaveFocus();
+  await user.keyboard("{Enter}");
+  expect(props.onResetLayout).toHaveBeenCalledTimes(1);
 });
