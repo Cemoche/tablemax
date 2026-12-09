@@ -2375,6 +2375,31 @@ test("no_add_button_without_the_capability_or_on_a_view", async () => {
   expect(pending().count("t1")).toBe(0);
 });
 
+test("+ Column on a table without a usable key, none on a system table (Task 14)", async () => {
+  const user = userEvent.setup();
+  const e = strings.structureEdit;
+  // No key: altered like any other table, + Column and + Index agree.
+  alterableTab(true);
+  vi.mocked(ipc.tableInfo).mockResolvedValue(tableInfo({ rowKey: null, primaryKey: [] }));
+  const keyless = render(<TableDataTab workspaceId="w1" tabId="t1" object={obj} dialect="postgres" />);
+  await user.click(await screen.findByRole("button", { name: e.columns.add }));
+  expect(pending().structureList("t1").map((x) => x.op.kind)).toEqual(["addColumn"]);
+  act(() => {
+    pending().discard("t1");
+  });
+  keyless.unmount();
+  // A table of the catalog: the Structure view is read-only, no + Column.
+  alterableTab(true);
+  const catalog = { schema: "pg_catalog", name: "pg_class" };
+  vi.mocked(ipc.tableInfo).mockResolvedValue(tableInfo({ object: catalog }));
+  render(<TableDataTab workspaceId="w1" tabId="t1" object={catalog} dialect="postgres" />);
+  await waitFor(() => expect(ipc.tableInfo).toHaveBeenCalled());
+  await act(async () => {});
+  expect(screen.queryByRole("button", { name: e.columns.add })).toBeNull();
+  await user.keyboard("{Control>}i{/Control}");
+  expect(pending().count("t1")).toBe(0);
+});
+
 test("a structure draft leaves the filter bar free (spec D3)", async () => {
   vi.mocked(ipc.tablePage).mockResolvedValue(lines(3));
   vi.mocked(ipc.tableCount).mockResolvedValue({ t: "exact", v: 3 });
