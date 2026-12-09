@@ -62,13 +62,32 @@ fn map_err(e: rusqlite::Error) -> AppError {
     {
         return AppError::new(ErrorKind::Cancelled, "query cancelled");
     }
-    AppError::new(ErrorKind::Query, e.to_string())
+    // The extended result code (`SQLITE_READONLY_…`): its low byte is the primary code.
+    let code = match &e {
+        rusqlite::Error::SqliteFailure(f, _) => u16::try_from(f.extended_code).ok(),
+        _ => None,
+    };
+    let error = AppError::new(ErrorKind::Query, e.to_string());
+    match code {
+        Some(code) => error.with_code(code),
+        None => error,
+    }
 }
 
 pub async fn connect_sqlite(path: &Path) -> AppResult<Arc<dyn Session>> {
+    open_sqlite(path, OpenFlags::SQLITE_OPEN_READ_WRITE).await
+}
+
+/// [`connect_sqlite`], the file opened read-only (`SQLITE_OPEN_READONLY`): nothing sent on
+/// this session can write it, whatever its pragmas say (metrics board sessions).
+pub async fn connect_sqlite_read_only(path: &Path) -> AppResult<Arc<dyn Session>> {
+    open_sqlite(path, OpenFlags::SQLITE_OPEN_READ_ONLY).await
+}
+
+async fn open_sqlite(path: &Path, mode: OpenFlags) -> AppResult<Arc<dyn Session>> {
     let path = path.to_path_buf();
     tokio::task::spawn_blocking(move || {
-        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let flags = mode | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         // The bundled SQLite is built with SQLITE_USE_URI, so a user path starting with
         // `file:` would be read as a URI. A `./` prefix makes it a plain relative path.
         let open_path = if path.to_string_lossy().starts_with("file:") {
