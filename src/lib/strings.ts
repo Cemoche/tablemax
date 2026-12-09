@@ -358,7 +358,13 @@ export const strings = {
     tabListLabel: "All tabs",
     tabListEmpty: "No matching tab",
     tabSwitcherLabel: "Recent tabs",
-    tabKind: { table: "Table", query: "Query", board: "Board" },
+    tabKind: {
+      table: "Table",
+      query: "Query",
+      board: "Board",
+      // ER diagrams, Task 8
+      diagram: "Diagram",
+    },
     switchDatabasePending: (n: number) =>
       `Commit or discard the ${n} pending change${n === 1 ? "" : "s"} first: switching the database closes the table tabs`,
     // #40: a second switch while one runs; the schemas of the new database failed.
@@ -930,6 +936,86 @@ export const strings = {
       applyNote: "This is how Apply All reads it; the row's own Apply always joins with AND.",
     },
   },
+  /** A Redis key's tab (plan redis-01, Task 9): its header, the string viewer, the key delete. */
+  keyTab: {
+    loading: "Loading key…",
+    notFound: "Key not found",
+    notFoundHint: "It may have expired or been deleted. Refresh to look again.",
+    loadFailed: (message: string) => `Could not load the key: ${message}`,
+    refresh: "Refresh",
+    refreshing: "Refreshing…",
+    noViewer: "No viewer for this type yet",
+    header: {
+      label: "Key details",
+      copyName: "Copy key name",
+      copied: "Copied",
+      copyFailed: "Could not copy to the clipboard",
+      type: "Type",
+      ttl: "TTL",
+      noExpiry: "No expiry",
+      expired: "Expired",
+      /** A time to live, largest unit first: "2d 03h 04m 05s", "4m 05s", "5s". */
+      duration: (days: number, hours: number, minutes: number, seconds: number) => {
+        const two = (n: number) => String(n).padStart(2, "0");
+        if (days > 0) return `${days.toLocaleString("en-US")}d ${two(hours)}h ${two(minutes)}m ${two(seconds)}s`;
+        if (hours > 0) return `${hours}h ${two(minutes)}m ${two(seconds)}s`;
+        if (minutes > 0) return `${minutes}m ${two(seconds)}s`;
+        return `${seconds}s`;
+      },
+      size: "Size",
+      elements: (n: number) => `${n.toLocaleString("en-US")} ${n === 1 ? "element" : "elements"}`,
+      encoding: "Encoding",
+      memory: "Memory",
+      delete: "Delete…",
+      deleteHint: "Delete this key",
+    },
+    /** Sizes in bytes: "512 B", "1.5 KiB", "16 MiB". */
+    bytes: (n: number) => {
+      const units = ["KiB", "MiB", "GiB", "TiB"];
+      if (n < 1024) return `${n.toLocaleString("en-US")} B`;
+      let v = n / 1024;
+      let u = 0;
+      while (v >= 1024 && u < units.length - 1) {
+        v /= 1024;
+        u++;
+      }
+      return `${v.toLocaleString("en-US", { maximumFractionDigits: 1 })} ${units[u]}`;
+    },
+    viewer: {
+      formats: "Value format",
+      format: { text: "Text", json: "JSON", hex: "Hex" },
+      value: "Value",
+      loading: "Loading value…",
+      loadFailed: (message: string) => `Could not load the value: ${message}`,
+      undecodable: "The value could not be decoded",
+      retry: "Retry",
+      empty: "Empty string",
+      partial: (shown: string, total: string) => `First ${shown} of ${total}`,
+      loadWhole: "Load whole value",
+      loadingWhole: "Loading the whole value…",
+      tooLarge: (max: string) => `Values over ${max} are not loaded whole.`,
+      hexPartial: (shown: string) => `The hex view shows the first ${shown}.`,
+      notUtf8: "Not valid UTF-8: the bytes that are not text are written \\xHH.",
+      notJson: "Not a JSON object or array: shown as text.",
+      jsonTooLarge: (max: string) => `JSON is read and indented up to ${max} only: shown as text.`,
+    },
+    delete: {
+      title: "Delete this key?",
+      /** `tag`: the environment tag in capitals; `db`: the logical database ("db3"). */
+      target: (connection: string, tag: string, db: string) => `Connection ${connection} · ${tag} · database ${db}`,
+      key: "Key",
+      command: "Command that will run",
+      /** The Redis command, as typed in redis-cli (not translated). */
+      unlink: (key: string) => `UNLINK ${key}`,
+      nameCut: (chars: number) =>
+        `The key name is ${chars.toLocaleString("en-US")} characters long: only its start is shown. The whole key is deleted.`,
+      irreversible: "The key and its value are removed. This cannot be undone.",
+      confirm: "Delete Key",
+      cancel: "Cancel",
+      running: "Deleting the key…",
+      failed: (message: string) => `Could not delete the key: ${message}`,
+    },
+  },
   structure: {
     tabsLabel: "Structure sections",
     tabs: { columns: "Columns", foreignKeys: "Foreign keys", ddl: "DDL" },
@@ -1249,6 +1335,8 @@ export const strings = {
       moveTabToOtherPane: "Move Tab to Other Pane",
       // Metrics boards (no shortcut, spec M16).
       metricsBoard: "Metrics Board",
+      // ER diagrams, Task 8
+      openDiagram: "Open ER Diagram",
     },
   },
   // Plan 4 Task 8: query history panel (right side of the SQL tab).
@@ -1413,7 +1501,29 @@ export const strings = {
         `${relationships.toLocaleString("en-US")} ${relationships === 1 ? "relationship" : "relationships"}`,
     },
     // Task 8
-    tab: {},
+    tab: {
+      /** The tab's title until the user renames it. */
+      title: (schema: string) => `Diagram: ${schema}`,
+      reading: "Reading schema…",
+      cancel: "Cancel",
+      cancelled: "Cancelled",
+      retry: "Retry",
+      reload: "Reload",
+      counts: (tables: number, links: number) =>
+        `${tables.toLocaleString("en-US")} ${tables === 1 ? "table" : "tables"} · ${links.toLocaleString("en-US")} ${
+          links === 1 ? "relationship" : "relationships"
+        }`,
+      /** A restored tab on a connection that does not draw diagrams (another driver, the flag removed). */
+      unavailable: "ER diagrams are not available on this connection.",
+      unavailableHint: "Close this tab, or open it again on a connection that supports them.",
+      /** A graph over the table cap that the backend let through: nothing of it is kept. */
+      tooManyTables: (tables: number, max: number) =>
+        `This schema has ${tables.toLocaleString("en-US")} tables; diagrams show up to ${max.toLocaleString("en-US")}.`,
+      /** A graph within the table cap whose columns or relationships are past what the tab keeps. */
+      tooLarge: "This schema is too large to draw.",
+      /** The end of a backend message cut to what the tab keeps. */
+      ellipsis: "…",
+    },
     // Task 9
     canvas: {},
     // Task 10
