@@ -9,6 +9,7 @@ import { useCatalog } from "../../stores/catalog";
 import { useChrome } from "../../stores/chrome";
 import { useConnections } from "../../stores/connections";
 import { useDiagramGraphs } from "../../stores/diagramGraphs";
+import { useDiagramViews } from "../../stores/diagramViews";
 import { usePendingChanges } from "../../stores/pendingChanges";
 import { DEFAULT_SETTINGS, useSettings } from "../../stores/settings";
 import { type Tab, type Workspace, sqlCapabilities, useWorkspaces } from "../../stores/workspaces";
@@ -17,6 +18,8 @@ import { statusText } from "../chrome/StatusPill";
 import { CommandPalette } from "../palette/CommandPalette";
 import { tabKindLabel, tabSchema } from "../workspace/tabInfo";
 import { WorkspaceView } from "../workspace/WorkspaceView";
+import { installCanvasEnv } from "./canvasTestEnv";
+import { toScreen } from "./viewport";
 
 // The diagram tab in the real workspace view (tab bar, panes, the one Reconnect), with the real
 // toolbar (it owns `workspace.reload`) and the real palette. Only the backend, the sidebar and
@@ -32,6 +35,7 @@ vi.mock("../grid/TableDataTab", () => ({
 }));
 
 const S = strings.diagram.tab;
+const C = strings.diagram.canvas;
 const DIAGRAMS: Capabilities = { ...sqlCapabilities("postgres"), diagrams: true };
 const Q1: Tab = { id: "q1", kind: "query", title: "Query 1", sql: "", sqlSessionId: null };
 const T1: Tab = { id: "t1", kind: "table", object: { schema: "public", name: "orders" }, title: "orders", preview: false };
@@ -113,6 +117,10 @@ beforeEach(() => {
   useSettings.setState({ settings: DEFAULT_SETTINGS, confirmed: DEFAULT_SETTINGS });
   useChrome.setState(useChrome.getInitialState());
   useDiagramGraphs.setState({ tabs: {} });
+  useDiagramViews.setState({ views: new Map() });
+  // jsdom has no canvas: the box sizes are estimated, nothing is drawn.
+  const canvas = vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
+  onTestFinished(() => canvas.mockRestore());
   useCatalog.setState({ catalogs: {}, errors: {}, loading: {} });
   // The workspace's saved connection (one deleted since would offer Close, not Reconnect).
   useConnections.setState({ items: [{ id: "c1", name: "PG" } as ConnectionConfig] });
@@ -155,7 +163,7 @@ test("moving the tab to the other pane neither restarts nor cancels its read", a
   expect(ipc.sqlCancel).not.toHaveBeenCalled();
   expect(ipc.sqlSessionClose).not.toHaveBeenCalled();
   await act(async () => read.resolve(graph("public", 7)));
-  expect(within(right()).getByRole("status")).toHaveTextContent(S.counts(7, 0));
+  await waitFor(() => expect(within(right()).getByRole("status")).toHaveTextContent(S.counts(7, 0)));
   expect(ipc.sqlSessionClose).toHaveBeenCalledTimes(1);
   // Back to one pane: the loaded graph is kept, nothing is read again.
   act(() => store().closeSplit("w1"));
@@ -226,7 +234,7 @@ test("Reload reads the focused pane's diagram again, not the other pane's", asyn
   await waitFor(() => expect(within(left()).getByRole("status")).toHaveTextContent(S.counts(7, 0)));
   await waitFor(() => expect(within(right()).getByRole("status")).toHaveTextContent(S.counts(3, 0)));
   expect([reads("public"), reads("audit")]).toEqual([1, 1]);
-  const reloadOf = (pane: HTMLElement) => within(pane).getByRole("button", { name: S.reload });
+  const reloadOf = (pane: HTMLElement) => within(pane).getByRole("button", { name: C.refresh });
   // Its key is shown where it acts.
   expect(reloadOf(left()).getAttribute(TIP_KEY_ATTR)).toBe("Ctrl+R");
   expect(reloadOf(right()).hasAttribute(TIP_KEY_ATTR)).toBe(false);
@@ -243,10 +251,42 @@ test("Reload reads the focused pane's diagram again, not the other pane's", asyn
   await waitFor(() => expect(reads("audit")).toBe(2));
   expect(reads("public")).toBe(2);
   // A button of the pane that is not focused acts on its own tab.
-  await waitFor(() => expect(within(left()).getByRole("button", { name: S.reload })).toBeInTheDocument());
+  await waitFor(() => expect(within(left()).getByRole("button", { name: C.refresh })).toBeInTheDocument());
   fireEvent.click(reloadOf(left()));
   await waitFor(() => expect(reads("public")).toBe(3));
   expect(reads("audit")).toBe(2);
+});
+
+test("a double-click on a table in the other pane opens it there, and the focus stays in that pane", async () => {
+  const env = installCanvasEnv();
+  onTestFinished(() => env.restore());
+  setup(
+    ws({
+      tabs: [Q1, { ...D1, pane: 1 }],
+      activeTabId: "q1",
+      mru: ["q1", "d1"],
+      split: { direction: "right", ratio: 0.5, focused: 0, otherActiveTabId: "d1" },
+    }),
+  );
+  act(() => within(left()).getByRole("button", { name: "sql q1" }).focus());
+  const area = await within(right()).findByRole("group", { name: C.area });
+  act(() => void env.flush());
+  const { layout, viewport } = useDiagramViews.getState().getView("d1");
+  const p = toScreen(viewport!, { x: layout!.positions.t3.x + 20, y: layout!.positions.t3.y + 10 });
+  fireEvent.doubleClick(area, { clientX: p.x, clientY: p.y, button: 0 });
+  // The diagram's pane took the focus first: the table opens there, pinned.
+  const table = current().tabs.find((t) => t.kind === "table");
+  expect(table).toMatchObject({ object: { schema: "public", name: "t3" }, preview: false, pane: 1 });
+  expect(current().split?.focused).toBe(1);
+  expect(await within(right()).findByRole("button", { name: `grid ${table?.id}` })).toBeInTheDocument();
+  // The focus is in that pane (its new tab's content), never in the other one nor nowhere.
+  await waitFor(() => expect(right()).toContainElement(document.activeElement as HTMLElement));
+  expect(left()).not.toContainElement(document.activeElement as HTMLElement);
+  // Back to the diagram: its layout and view are as they were (nothing laid out again).
+  act(() => store().activateTab("w1", "d1"));
+  expect(await within(right()).findByRole("group", { name: C.area })).toBeInTheDocument();
+  expect(useDiagramViews.getState().getView("d1").layout).toBe(layout);
+  expect(useDiagramViews.getState().getView("d1").viewport).toBe(viewport);
 });
 
 test("closing the tab cancels its read, without asking (a diagram has no pending changes)", async () => {

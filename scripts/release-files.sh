@@ -11,19 +11,33 @@
 #   or the installer alone (no SHA256SUMS: the publish job writes it over all of them).
 # - With <dist-dir> (the frontend build embedded in the app, dist/), it also requires the font
 #   licence licenses/JetBrainsMono-OFL.txt in it (non-empty): the OFL must ship with the font.
-# Usage: bash scripts/release-files.sh [--platform linux|windows] <dir> [<dist-dir>]
+# - --version <version> requires the exact names TableMax_<version>_amd64.deb,
+#   TableMax_<version>_amd64.AppImage and TableMax_<version>_x64-setup.exe, not just their
+#   endings (the publish job passes the version of the tag).
+# Usage: bash scripts/release-files.sh [--platform linux|windows] [--version <version>] <dir> [<dist-dir>]
 set -euo pipefail
 
 usage() {
-  echo "Usage: bash scripts/release-files.sh [--platform linux|windows] <dir> [<dist-dir>]" >&2
+  echo "Usage: bash scripts/release-files.sh [--platform linux|windows] [--version <version>] <dir> [<dist-dir>]" >&2
   exit 2
 }
 
 platform=all
-if [[ "${1:-}" == --platform ]]; then
-  platform="${2:-}"
-  case "$platform" in linux | windows) shift 2 ;; *) usage ;; esac
-fi
+version=""
+while [[ "${1:-}" == --* ]]; do
+  case "$1" in
+    --platform)
+      platform="${2:-}"
+      case "$platform" in linux | windows) shift 2 ;; *) usage ;; esac
+      ;;
+    --version)
+      version="${2:-}"
+      [[ "$version" =~ ^[0-9A-Za-z.+-]+$ ]] || usage
+      shift 2
+      ;;
+    *) usage ;;
+  esac
+done
 dir="${1:-}"
 dist="${2:-}"
 [[ -d "$dir" && "$dir" != *$'\n'* ]] || { printf 'error: no such directory: %q\n' "$dir" >&2; exit 1; }
@@ -77,6 +91,15 @@ fi
 if [[ -n "$dist" && ! -s "$dist/licenses/JetBrainsMono-OFL.txt" ]]; then
   echo "error: licenses/JetBrainsMono-OFL.txt is missing or empty in $dist" >&2
   status=1
+fi
+if [[ -n "$version" ]]; then
+  for want in "TableMax_${version}_amd64.deb:deb" "TableMax_${version}_amd64.AppImage:appimage" \
+    "TableMax_${version}_x64-setup.exe:installer"; do
+    wanted "${want##*:}" || continue
+    found=0
+    for p in "${packages[@]}"; do [[ "${p##*/}" == "${want%:*}" ]] && found=1; done
+    [[ $found -eq 1 ]] || { echo "error: $dir has no ${want%:*} (the name must carry the version $version)" >&2; status=1; }
+  done
 fi
 [[ $status -eq 0 ]] || exit 1
 

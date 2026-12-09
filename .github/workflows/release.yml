@@ -298,12 +298,12 @@ jobs:
           }
           Write-Output 'ok   the README checksum check says True for the installer, False for a changed copy'
 
-  # Runs on a tag only, after every smoke test. It needs no secret besides the job token:
+  # Runs on a tag push only (not on a manual run, even one started on a tag ref), after every smoke test. It needs no secret besides the job token:
   # nothing is signed here (no Windows code-signing certificate, no updater signature).
   publish:
     name: Publish the GitHub Release
     needs: [smoke, smoke-windows]
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -323,8 +323,10 @@ jobs:
           path: packages
       - name: Checksums
         run: |
-          # The .deb, the AppImage and the Windows installer, and nothing else in packages/.
-          list="$(bash scripts/release-files.sh packages)"
+          # The .deb, the AppImage and the Windows installer, named for the tag's version, and
+          # nothing else in packages/.
+          version="$(bash scripts/release-check-version.sh "$GITHUB_REF_NAME")"
+          list="$(bash scripts/release-files.sh --version "$version" packages)"
           mapfile -t files <<<"$list"
           (cd packages && sha256sum -- "${files[@]##*/}" | tee SHA256SUMS)
       - name: Create the release
@@ -351,7 +353,7 @@ jobs:
           )"
           # Checked again with SHA256SUMS in place: it must list the three packages and match
           # them. A failure stops here, before anything is public.
-          list="$(bash scripts/release-files.sh packages)"
+          list="$(bash scripts/release-files.sh --version "$version" packages)"
           mapfile -t files <<<"$list"
           gh release create "$GITHUB_REF_NAME" "${files[@]}" \
             --verify-tag --title "TableMax $version" --generate-notes --notes "$notes" "${prerelease[@]}"
