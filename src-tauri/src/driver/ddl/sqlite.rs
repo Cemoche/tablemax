@@ -73,6 +73,7 @@ mod tests {
             foreign_keys: vec![],
             row_key: None,
             has_rowid: true,
+            order_key: Vec::new(),
         };
         let ops = [AlterOp::DropColumn { name: "a".into() }];
         let err = plan(&info, &SqliteContext::default(), &ops).expect_err("no generator yet");
