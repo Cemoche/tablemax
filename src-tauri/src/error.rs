@@ -28,10 +28,9 @@ pub struct AppError {
     pub kind: ErrorKind,
     pub message: String,
     /// The widget an `Invalid` board save is about (`boards::validate`): its id, as the
-    /// interface sent it. Serialized as `widgetId` only when set. Boxed: an `AppError`
-    /// travels in every `Result`.
+    /// interface sent it. Serialized as `widgetId` only when set.
     #[serde(rename = "widgetId", skip_serializing_if = "Option::is_none")]
-    pub widget_id: Option<Box<WidgetId>>,
+    pub widget_id: Option<String>,
     /// The SSH server (`host:port`, after `~/.ssh/config`) a `HostKeyUnknown` /
     /// `HostKeyChanged` error is about: the name its key is checked and stored under.
     /// Serialized only when set, so every other error keeps the `{kind, message}` shape.
@@ -77,19 +76,10 @@ impl AppError {
     }
 
     pub fn with_widget(mut self, widget_id: impl Into<String>) -> Self {
-        self.widget_id = Some(Box::new(WidgetId(widget_id.into())));
+        self.widget_id = Some(widget_id.into());
         self
     }
-
-    pub fn widget_id(&self) -> Option<&str> {
-        self.widget_id.as_deref().map(|w| w.0.as_str())
-    }
 }
-
-/// See [`AppError::widget_id`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(transparent)]
-pub struct WidgetId(pub String);
 
 pub type AppResult<T> = Result<T, AppError>;
 
@@ -152,7 +142,7 @@ mod tests {
             .with_widget("a1")
             .with_code(1792)
             .with_sqlstate("25006");
-        assert_eq!(e.widget_id(), Some("a1"));
+        assert_eq!(e.widget_id.as_deref(), Some("a1"));
         assert_eq!(e.sqlstate.as_deref(), Some("25006"));
         assert_eq!(
             serde_json::to_string(&e).unwrap(),

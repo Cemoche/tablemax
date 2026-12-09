@@ -948,8 +948,7 @@ mod tests {
         let id_of = |b: &Board| {
             validate(b, Dialect::Postgres)
                 .unwrap_err()
-                .widget_id()
-                .map(str::to_string)
+                .widget_id
         };
         let nextval = board(vec![
             widget("a", "Fine", 0, 0, 2, 2),
@@ -982,7 +981,7 @@ mod tests {
         assert_eq!(
             check_widget_sql(Dialect::Postgres, "SELECT nextval('s')")
                 .unwrap_err()
-                .widget_id(),
+                .widget_id,
             None
         );
     }
