@@ -214,3 +214,23 @@ test("notes about the statements are listed under them; none, no list", () => {
   ]);
   expect(notes.querySelector("b")).toBeNull();
 });
+
+test("Escape answers the topmost question only, and not by its repeats", async () => {
+  const { fireEvent } = await import("@testing-library/react");
+  const { ConfirmDialog } = await import("../workspace/ConfirmDialog");
+  const { onCancel } = setup();
+  // A held Escape cancels nothing.
+  fireEvent.keyDown(document.body, { key: "Escape", repeat: true });
+  expect(onCancel).not.toHaveBeenCalled();
+  // Another question opens above (the window's close question): Escape is its own.
+  const above = vi.fn();
+  const top = render(
+    <ConfirmDialog title="Close?" message="m" confirmLabel="Close" cancelLabel="Keep" onConfirm={vi.fn()} onCancel={above} aboveDialogs />,
+  );
+  await userEvent.keyboard("{Escape}");
+  expect(above).toHaveBeenCalledTimes(1);
+  expect(onCancel).not.toHaveBeenCalled();
+  top.unmount();
+  await userEvent.keyboard("{Escape}");
+  expect(onCancel).toHaveBeenCalledTimes(1);
+});

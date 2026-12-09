@@ -2,7 +2,7 @@ import { TriangleAlert } from "lucide-react";
 import { useEffect, useRef } from "react";
 import { safeModeBannerText } from "../../lib/safeMode";
 import { strings } from "../../lib/strings";
-import { useModalFocus } from "../../lib/useModalFocus";
+import { isTopModal, useModalFocus } from "../../lib/useModalFocus";
 import type { EnvTag, SafeMode } from "../../lib/types";
 import { tagDotClass } from "../chrome/swatch";
 
@@ -51,9 +51,11 @@ export function ConfirmRunDialog({
     // On the document so Escape cancels even when focus fell to the body (a click on the
     // overlay); stopped there so window listeners never see it.
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
+      // Only the topmost question answers (the window's close question may open above this
+      // one, #495), and a held key acts once: its repeats never cancel a question.
+      if (e.key === "Escape" && isTopModal(dialogRef.current)) {
         e.stopPropagation();
-        onCancelRef.current();
+        if (!e.repeat) onCancelRef.current();
       }
     };
     document.addEventListener("keydown", onKey);
