@@ -1,4 +1,4 @@
-import { AlertTriangle, Lock, LockOpen, Pause, Play, RefreshCw } from "lucide-react";
+import { AlertTriangle, Lock, LockOpen, Pause, Play, Plus, RefreshCw } from "lucide-react";
 import { type ReactNode, type RefObject, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { softDisabled } from "../../lib/softDisabled";
 import { strings } from "../../lib/strings";
@@ -6,18 +6,34 @@ import { tip, tipIfCut } from "../../lib/tooltip";
 import type { AppError, Board, BoardSummary, Widget } from "../../lib/types";
 import { useBoardDocs } from "../../stores/boardDocs";
 import { type Tab, type Workspace, canOpenBoards, capabilitiesOf, useWorkspaces } from "../../stores/workspaces";
+import { safeLabel } from "../diagram/draw";
 import { ConfirmRunDialog } from "../safety/ConfirmRunDialog";
-import { focusActiveTab } from "../workspace/focusActiveTab";
+import { ConfirmDialog } from "../workspace/ConfirmDialog";
+import { focusActiveTab, guardFocusRestore } from "../workspace/focusActiveTab";
 import { useLiveEnv } from "../workspace/useLiveEnv";
 import { BoardGrid, DRAG_HANDLE_PROPS, ROW_PX } from "./BoardGrid";
 import { BoardList, shownName } from "./BoardList";
+import {
+  DEFAULT_SIZE,
+  addWidget,
+  canAddWidget,
+  duplicateWidget,
+  hasWidget,
+  newWidget,
+  removeWidget,
+  replaceWidget,
+} from "./boardEdits";
 import { type Rect, compact } from "./layout";
+import { MAX_WIDGETS } from "./limits";
 import { refreshIntervalMs } from "./scheduler";
-import { isBoardProblem, useBoardDocument } from "./useBoardDocument";
+import { type BoardSaveResult, isBoardProblem, useBoardDocument } from "./useBoardDocument";
 import { useBoardRunner, useWidgetRun } from "./useBoardRunner";
+import { WidgetEditor } from "./WidgetEditor";
+import { sameWidget } from "./widgetForm";
 import { WidgetFrame } from "./WidgetFrame";
 
 const S = strings.boards;
+const E = S.edit;
 const button =
   "rounded-sm border border-border px-3 py-1 text-text outline-none hover:bg-surface-2 focus-visible:focus-ring";
 /** A button of the board's bar: its icon and its words. Off, it keeps its tooltip (the reason). */
@@ -186,7 +202,16 @@ function Boards({ workspace, tab }: { workspace: Workspace; tab: BoardTabData })
     // The list says what it is doing (loading, or why it failed, with its own Try again).
     body = null;
   } else if (shown) {
-    body = <LiveBoard workspace={workspace} tabId={tabId} board={shown} update={doc.update} saveError={doc.error} />;
+    body = (
+      <LiveBoard
+        workspace={workspace}
+        tabId={tabId}
+        board={shown}
+        update={doc.update}
+        save={doc.save}
+        saveError={doc.error}
+      />
+    );
   } else if (doc.error && doc.error.kind !== "notFound") {
     // Never tried again by itself: the user asks, or picks another board.
     body = (
@@ -271,19 +296,24 @@ interface LiveFrameProps {
   /** Why the board cannot refresh now; null: it can. */
   off: string | null;
   offscreen: boolean;
+  onEdit: (widgetId: string) => void;
+  onDuplicate: (widgetId: string) => void;
+  onDelete: (widgetId: string) => void;
+  /** Why Duplicate / Delete cannot act now; null: they can. */
+  duplicateOff: string | null;
+  deleteOff: string | null;
 }
 
 /** One widget's frame with its run, read from the store by the frame itself. */
-const LiveFrame = memo(function LiveFrame({ tabId, boardId, widget, onRefresh, off, offscreen }: LiveFrameProps) {
+const LiveFrame = memo(function LiveFrame({ tabId, boardId, widget, off, ...frame }: LiveFrameProps) {
   const run = useWidgetRun(tabId, boardId, widget);
   return (
     <WidgetFrame
+      {...frame}
       widget={widget}
       run={run}
-      onRefresh={onRefresh}
       dragHandleProps={DRAG_HANDLE_PROPS}
       refreshOff={run.status === "needsConfirm" ? S.off.confirm : off}
-      offscreen={offscreen}
     />
   );
 });
@@ -304,9 +334,37 @@ interface LiveBoardProps {
   tabId: string;
   board: Board;
   update: (fn: (board: Board) => Board) => void;
+  /** `update`, with the outcome of that change (`useBoardDocument().save`). */
+  save: (fn: (board: Board) => Board) => Promise<BoardSaveResult>;
   /** Why the last change was not saved. */
   saveError: AppError | null;
 }
+
+/** Characters of a widget's title shown in the delete question (the rest is cut). */
+const MAX_TITLE_SHOWN = 80;
+
+/** The widget being edited is no longer on the board (deleted in another tab). */
+const GONE: AppError = { kind: "notFound", message: E.gone };
+/** The board filled up (another tab) before a new widget or a copy could go on it. */
+const FULL: AppError = { kind: "invalid", message: E.boardFull(MAX_WIDGETS) };
+/** The widget being edited was edited in another tab since this edit began. */
+const EDITED: AppError = { kind: "invalid", message: E.editedElsewhere };
+const isEditError = (e: AppError, which: AppError) => e.kind === which.kind && e.message === which.message;
+
+/** The widget editor open on the board: a new widget, or one of the board's. */
+interface Editing {
+  /** Save adds the widget, or replaces the one with its id. */
+  mode: "add" | "edit";
+  /** What the editor opened with. */
+  widget: Widget;
+  /** A new widget's draft (`newWidget`): it takes the default size of the kind chosen. */
+  fresh: boolean;
+  /** The version of the widget this edit replaces (another tab may have edited it since). */
+  base: Widget;
+}
+
+/** A new widget at its kind's default size (the draft was made as a Value; the user may have picked another kind). */
+const sized = (w: Widget): Widget => ({ ...w, layout: { ...w.layout, ...DEFAULT_SIZE[w.kind] } });
 
 /**
  * The board shown, live: its name and its bar (Refresh All, Pause / Resume, Lock / Unlock),
@@ -319,7 +377,7 @@ interface LiveBoardProps {
  * arrives draws its own frame again, not the grid, and a frame outside the visible rows
  * draws nothing of its result: a board of fifty widgets costs what is on screen.
  */
-function LiveBoard({ workspace, tabId, board, update, saveError }: LiveBoardProps) {
+function LiveBoard({ workspace, tabId, board, update, save, saveError }: LiveBoardProps) {
   const env = useLiveEnv(workspace);
   const runner = useBoardRunner(workspace, tabId, board, env.mode);
   const { start, refresh, runs, started, paused, blocked, pendingConfirm } = runner;
@@ -397,6 +455,140 @@ function LiveBoard({ workspace, tabId, board, update, saveError }: LiveBoardProp
     else if (run?.error) failed += 1;
   }
 
+  // ---- Adding, editing, duplicating, deleting widgets ----
+  const [editing, setEditing] = useState<Editing | null>(null);
+  const editingRef = useRef(editing);
+  editingRef.current = editing;
+  const [deleting, setDeleting] = useState<Widget | null>(null);
+  /** Why the last duplicate was not made (the board filled up in another tab). */
+  const [editProblem, setEditProblem] = useState<string | null>(null);
+  const addButton = useRef<HTMLButtonElement>(null);
+  const boardRef = useRef(board);
+  boardRef.current = board;
+  /**
+   * Add, Duplicate and Delete move other widgets (a copy pushes them down, a deletion lets
+   * them float up): not while the layout is locked. Edit keeps every place and size.
+   */
+  const addOff = !canAddWidget(board) ? E.full(MAX_WIDGETS) : board.locked ? E.locked : null;
+  const deleteOff = board.locked ? E.locked : null;
+
+  /**
+   * Saves one edit. `apply` is pure and gets the board as it is then: saved elsewhere
+   * meanwhile (`changed`), the edit is made once more on that version, never over it.
+   */
+  const saveEdit = useCallback(
+    async (apply: (b: Board) => Board): Promise<BoardSaveResult> => {
+      const first = await save(apply);
+      return first.t === "changed" ? save(apply) : first;
+    },
+    [save],
+  );
+
+  const openAdd = () => {
+    setEditProblem(null);
+    const draft = newWidget(boardRef.current, "value");
+    setEditing({ mode: "add", widget: draft, fresh: true, base: draft });
+  };
+  const onEdit = useCallback((id: string) => {
+    const widget = boardRef.current.widgets.find((w) => w.id === id);
+    if (!widget) return;
+    setEditProblem(null);
+    setEditing({ mode: "edit", widget, fresh: false, base: widget });
+  }, []);
+  const onDuplicate = useCallback(
+    (id: string) => {
+      setEditProblem(null);
+      // Made here, not in the change: the change stays pure (it may run twice).
+      const copyId = crypto.randomUUID();
+      void saveEdit((b) => {
+        if (!hasWidget(b, id)) throw GONE;
+        if (!canAddWidget(b)) throw FULL;
+        return duplicateWidget(b, id, () => copyId);
+      }).then((result) => {
+        // Gone meanwhile: nothing to copy, nothing to say. Other failures are the board's (`saveError`).
+        if (result.t === "failed" && isEditError(result.error, FULL)) setEditProblem(FULL.message);
+      });
+    },
+    [saveEdit],
+  );
+  const onDelete = useCallback((id: string) => {
+    const widget = boardRef.current.widgets.find((w) => w.id === id);
+    if (widget) setDeleting(widget);
+  }, []);
+  const confirmDelete = (id: string) => {
+    setDeleting(null);
+    setEditProblem(null);
+    // Already gone (deleted elsewhere, the board reloaded): nothing is sent, nothing is said.
+    void saveEdit((b) => {
+      if (!hasWidget(b, id)) throw GONE;
+      return removeWidget(b, id);
+    });
+  };
+
+  /**
+   * The editor's Save (#512's contract: resolve closes it, a rejection keeps it open with
+   * the user's text and shows the reason). A refusal, a failure, a board changed twice
+   * elsewhere, a board that filled up, the widget deleted elsewhere (Save then puts it
+   * back), the widget edited elsewhere (Save then replaces that version): the dialog stays.
+   * Never `update`: a refused query would close the dialog and lose the text.
+   */
+  const onSaveWidget = useCallback(
+    async (w: Widget): Promise<void> => {
+      const session = editingRef.current;
+      if (!session) return;
+      const { base } = session;
+      const apply =
+        session.mode === "add"
+          ? (b: Board) => {
+              if (!canAddWidget(b)) throw FULL;
+              return addWidget(b, session.fresh ? sized(w) : w);
+            }
+          : (b: Board) => {
+              const now = b.widgets.find((x) => x.id === w.id);
+              if (!now) throw GONE;
+              // Another tab edited this very widget since: never replaced without the user knowing.
+              if (!sameWidget(now, base)) throw EDITED;
+              return replaceWidget(b, w);
+            };
+      const result = await saveEdit(apply);
+      // Saved; or nobody waits any more (the tab was left or closed, the save goes on).
+      if (result.t === "saved" || (result.t === "failed" && result.error.kind === "cancelled")) {
+        setEditing((now) => (now === session ? null : now));
+        return;
+      }
+      if (result.t === "failed" && isEditError(result.error, GONE)) {
+        // The next Save puts it back, at a free place: the user's text is not lost.
+        setEditing((now) => (now === session ? { ...session, mode: "add" } : now));
+      } else if (result.t === "failed" && isEditError(result.error, EDITED)) {
+        // The next Save replaces the version now on the board (the one the user was told of).
+        const theirs = useBoardDocs.getState().tabs[tabId]?.doc.board?.widgets.find((x) => x.id === w.id);
+        if (theirs) setEditing((now) => (now === session ? { ...session, base: theirs } : now));
+      }
+      throw result.t === "changed" ? ({ kind: "io", message: E.changedTwice } satisfies AppError) : result.error;
+    },
+    [saveEdit, tabId],
+  );
+
+  // The editor closed with the focus nowhere (its opener is gone: the empty board's
+  // button, a widget deleted meanwhile): the widget's menu button, else Add Widget.
+  const edited = useRef<string | null>(null);
+  useEffect(() => {
+    if (editing) {
+      edited.current = editing.widget.id;
+      return;
+    }
+    const id = edited.current;
+    edited.current = null;
+    if (id === null) return;
+    const now = document.activeElement;
+    if (now && now !== document.body) return;
+    const frame = [...(scroller.current?.querySelectorAll<HTMLElement>("[data-widget-frame]") ?? [])].find(
+      (el) => el.getAttribute("data-widget-frame") === id,
+    );
+    const target = frame?.querySelector<HTMLElement>('[aria-haspopup="menu"]') ?? addButton.current;
+    guardFocusRestore(() => target?.focus());
+  }, [editing]);
+
   const renderItem = useCallback(
     (id: string) => {
       const widget = byId.get(id);
@@ -410,11 +602,17 @@ function LiveBoard({ workspace, tabId, board, update, saveError }: LiveBoardProp
           onRefresh={refresh}
           off={off}
           offscreen={rect.y + rect.h <= first || rect.y >= last}
+          onEdit={onEdit}
+          onDuplicate={onDuplicate}
+          onDelete={onDelete}
+          duplicateOff={addOff}
+          deleteOff={deleteOff}
         />
       );
     },
-    [byId, rects, tabId, boardId, refresh, off, first, last],
+    [byId, rects, tabId, boardId, refresh, off, first, last, onEdit, onDuplicate, onDelete, addOff, deleteOff],
   );
+  const editingThere = editing?.mode === "edit" && hasWidget(board, editing.widget.id);
 
   return (
     <>
@@ -430,6 +628,10 @@ function LiveBoard({ workspace, tabId, board, update, saveError }: LiveBoardProp
         </p>
         <span className="flex-1" />
         <div role="group" aria-label={S.toolbar} className="flex shrink-0 items-center gap-0.5">
+          <button ref={addButton} type="button" {...tip(addOff)} {...softDisabled(addOff !== null, openAdd)} className={barButton}>
+            <Plus size={14} aria-hidden="true" />
+            {E.addWidget}
+          </button>
           <button type="button" {...tip(refreshAllOff)} {...softDisabled(refreshAllOff !== null, refreshAll)} className={barButton}>
             <RefreshCw size={14} aria-hidden="true" />
             {S.refreshAll}
@@ -457,6 +659,11 @@ function LiveBoard({ workspace, tabId, board, update, saveError }: LiveBoardProp
       {saveError && (
         <p role="alert" className="shrink-0 px-5 pb-2 text-danger-text">
           {S.saveFailed(saveError.message)}
+        </p>
+      )}
+      {editProblem && (
+        <p role="alert" className="shrink-0 px-5 pb-2 text-danger-text">
+          {editProblem}
         </p>
       )}
       {blocked === "connectionLost" && (
@@ -506,6 +713,34 @@ function LiveBoard({ workspace, tabId, board, update, saveError }: LiveBoardProp
             setConfirming(null);
             runner.confirm(sqls);
           }}
+        />
+      )}
+      {editing && (
+        // The preview runs on the board's read-only session and nothing else; under
+        // "confirm all queries" it asks first, and that confirmation is the preview's only:
+        // the saved widget waits for its own (Start), as an edited query does (spec M5).
+        <WidgetEditor
+          workspace={workspace}
+          initial={editing.widget}
+          title={editing.fresh ? E.addTitle : E.editTitle}
+          confirmEach={env.mode === "confirmAll"}
+          run={runner.runAdHoc}
+          onSave={onSaveWidget}
+          onCancel={() => setEditing(null)}
+          otherWidgets={widgets.length - (editingThere ? 1 : 0)}
+        />
+      )}
+      {deleting && (
+        <ConfirmDialog
+          title={E.deleteTitle}
+          // The title is the user's text: cut, its invisible and reordering characters shown as marks.
+          message={E.deleteBody(safeLabel(deleting.title || S.frame.untitled, MAX_TITLE_SHOWN))}
+          confirmLabel={E.deleteConfirm}
+          cancelLabel={E.cancel}
+          onConfirm={() => confirmDelete(deleting.id)}
+          onCancel={() => setDeleting(null)}
+          // Its widget is gone once deleted: the focus goes to Add Widget.
+          fallbackFocus={() => addButton.current}
         />
       )}
     </>
