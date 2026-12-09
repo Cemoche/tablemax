@@ -5513,6 +5513,7 @@ dependencies = [
  "async-trait",
  "cbc",
  "csv-core",
+ "data-encoding",
  "futures-util",
  "hmac",
  "json5",
