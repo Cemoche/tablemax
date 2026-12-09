@@ -3893,6 +3893,7 @@ impl Session for MySession {
             primary_key,
             indexes,
             has_rowid: false,
+            order_key: Vec::new(),
         })
     }
 
