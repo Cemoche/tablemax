@@ -1,4 +1,4 @@
-import { type ReactNode, type RefObject, useEffect, useId, useRef, useState } from "react";
+import { type ReactNode, type RefObject, useEffect, useId, useMemo, useRef, useState } from "react";
 import * as ipc from "../../lib/ipc";
 import { useAction } from "../../lib/keymap";
 import { isDisabled } from "../../lib/softDisabled";
@@ -8,7 +8,7 @@ import { useChrome, useOnRequest } from "../../stores/chrome";
 import { useGridViews } from "../../stores/gridViews";
 import { usePendingChanges, useTableRevision } from "../../stores/pendingChanges";
 import { useSettings } from "../../stores/settings";
-import { capabilitiesOf, useWorkspaces } from "../../stores/workspaces";
+import { capabilitiesOf, gridEditingOf, useWorkspaces } from "../../stores/workspaces";
 import { ConfirmRunDialog } from "../safety/ConfirmRunDialog";
 import { addColumn, addIndex, columnNamesAfter } from "../structure/draft";
 import { IndexView } from "../structure/IndexView";
@@ -214,7 +214,11 @@ function TableDataView({
   const t = usePagedTable(workspaceId, object, tabId, pageSizeSetting);
   // The toolbar's Reload (and Mod+R) reload this tab's page like its own Reload button.
   useOnRequest(useChrome((s) => s.reloads[tabId] ?? 0), t.reload);
-  const e = useTableEditing({ workspaceId, tabId, object, result: t.result, reload: t.reload });
+  // Rows are editable only when the workspace's connection reported `gridEditing` (never the
+  // dialect alone; unknown: off). A boolean selector, so the object below is stable.
+  const gridEditing = useWorkspaces((st) => gridEditingOf(st.workspaces.find((w) => w.id === workspaceId)));
+  const caps = useMemo(() => ({ gridEditing }), [gridEditing]);
+  const e = useTableEditing({ workspaceId, tabId, object, result: t.result, reload: t.reload, caps });
   // The table's structure changed (a structure commit in this tab, or in another tab or pane
   // showing the table): the page shown has the old columns, so it is loaded again. Not over
   // pending row changes (they belong to the rows shown), nor after a commit whose outcome is

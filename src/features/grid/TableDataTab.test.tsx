@@ -7,10 +7,11 @@ import { softDisabled } from "../../lib/softDisabled";
 import { strings } from "../../lib/strings";
 import type { CellValue, ForeignKeyInfo, ResultSet, RowKey, StructurePreview } from "../../lib/types";
 import { useChrome } from "../../stores/chrome";
+import { useFlags } from "../../stores/flags";
 import { useGridViews } from "../../stores/gridViews";
 import { usePendingChanges } from "../../stores/pendingChanges";
 import { DEFAULT_SETTINGS, useSettings } from "../../stores/settings";
-import { sqlCapabilities, useWorkspaces } from "../../stores/workspaces";
+import { type Workspace, clickHouseCapabilities, documentCapabilities, keyValueCapabilities, sqlCapabilities, useWorkspaces } from "../../stores/workspaces";
 import { tableInfo } from "../../test/tableInfo";
 import type { DataGridProps } from "./DataGrid";
 import { patchColumn, toggleDropColumn } from "../structure/draft";
@@ -89,9 +90,29 @@ const toggleDetails = () => act(() => useChrome.getState().toggleRowDetails());
 /** One panel for the window (#79): it stays open across tab and workspace switches. */
 const detailsOpen = () => useChrome.getState().rowDetailsOpen;
 
+/** The workspace the tab is rendered in: a connected PostgreSQL one that reported its capabilities. */
+const workspaceOf = (over: Partial<Workspace> = {}): Workspace => ({
+  id: "w1",
+  connectionId: "c1",
+  name: "PG",
+  color: "swatch-1",
+  envTag: "local",
+  dialect: "postgres",
+  capabilities: sqlCapabilities("postgres"),
+  status: "connected",
+  database: null,
+  schemas: ["public"],
+  currentSchema: "public",
+  tabs: [],
+  activeTabId: null,
+  mru: [],
+  ...over,
+});
+
 beforeEach(() => {
   vi.resetAllMocks();
   grid = null;
+  useWorkspaces.setState({ workspaces: [workspaceOf()], activeWorkspaceId: "w1" });
   structureMounts = 0;
   useGridViews.setState({ views: {}, trails: {}, layouts: {} });
   usePendingChanges.setState({
@@ -762,21 +783,11 @@ const fkInfo = (over: Partial<ForeignKeyInfo> = {}) =>
 function setTab() {
   useWorkspaces.setState({
     workspaces: [
-      {
-        id: "w1",
-        connectionId: "c1",
-        name: "PG",
-        color: "swatch-1",
-        envTag: "local",
-        dialect: "postgres",
-        status: "connected",
-        database: null,
-        schemas: ["public"],
-        currentSchema: "public",
+      workspaceOf({
         tabs: [{ id: "t1", kind: "table", object: obj, title: obj.name, preview: false }],
         activeTabId: "t1",
         mru: ["t1"],
-      },
+      }),
     ],
     activeWorkspaceId: "w1",
   });
@@ -1597,21 +1608,13 @@ const applied = { applied: true, affected: [1, 1], failedIndex: null, error: nul
 function setWorkspace(envTag: "prod" | "local") {
   useWorkspaces.setState({
     workspaces: [
-      {
-        id: "w1",
-        connectionId: "c1",
+      workspaceOf({
         name: "Billing",
-        color: "swatch-1",
         envTag,
-        dialect: "postgres",
-        status: "connected",
-        database: null,
-        schemas: ["public"],
-        currentSchema: "public",
         tabs: [{ id: "t1", kind: "table", object: obj, title: obj.name, preview: false }],
         activeTabId: "t1",
         mru: ["t1"],
-      },
+      }),
     ],
     activeWorkspaceId: "w1",
   });
@@ -2733,4 +2736,208 @@ test("a renamed table is read from the database under its new name, not from the
   await waitFor(() => expect(ipc.tableInfo).toHaveBeenLastCalledWith("w1", renamed, true));
   expect(vi.mocked(ipc.tableInfo).mock.calls.filter((call) => call[1].name === "lines" && call[2] === false)).toEqual([]);
   await waitFor(() => expect(ipc.tablePage).toHaveBeenLastCalledWith("w1", expect.objectContaining({ object: renamed })));
+});
+
+// ---- Read-only by the engine (ClickHouse: `gridEditing` off), plan Task 13 ----
+
+const engine = strings.grid.readOnlyEngine;
+/** A connected ClickHouse workspace that reported its capabilities, tab t1 showing the table. */
+function clickHouseTab(over: Partial<Workspace> = {}) {
+  useFlags.setState({ clickhouse: true });
+  onTestFinished(() => useFlags.setState({ clickhouse: false }));
+  useWorkspaces.setState({
+    workspaces: [
+      workspaceOf({
+        name: "CH",
+        dialect: "clickHouse",
+        kind: "clickHouse",
+        capabilities: { ...clickHouseCapabilities },
+        tabs: [{ id: "t1", kind: "table", object: obj, title: obj.name, preview: false }],
+        activeTabId: "t1",
+        mru: ["t1"],
+        ...over,
+      }),
+    ],
+    activeWorkspaceId: "w1",
+  });
+}
+const loadRows = (n = 3) => {
+  // A table that would be editable on any other engine: the key is there.
+  vi.mocked(ipc.tableInfo).mockResolvedValue(tableInfo());
+  vi.mocked(ipc.tablePage).mockResolvedValue(lines(n));
+  vi.mocked(ipc.tableCount).mockResolvedValue({ t: "exact", v: n });
+};
+const renderCh = () => render(<TableDataTab workspaceId="w1" tabId="t1" object={obj} dialect="clickHouse" />);
+/** The pending changes store must stay exactly as it was: not a single `set` after this. */
+function watchStore() {
+  const touched = vi.fn();
+  const off = usePendingChanges.subscribe(touched);
+  onTestFinished(off);
+  return touched;
+}
+
+test("engine_read_only_reason_wins: a ClickHouse table without a key shows the engine reason, once, as a status", async () => {
+  clickHouseTab();
+  vi.mocked(ipc.tableInfo).mockResolvedValue(tableInfo({ rowKey: null, primaryKey: [] }));
+  vi.mocked(ipc.tablePage).mockResolvedValue(lines(2));
+  vi.mocked(ipc.tableCount).mockResolvedValue({ t: "exact", v: 2 });
+  renderCh();
+  expect(await screen.findByRole("status")).toHaveTextContent(engine);
+  expect(screen.getAllByText(engine)).toHaveLength(1);
+  expect(screen.queryByText(strings.grid.readOnlyNoKey)).toBeNull();
+  expect(screen.queryByText(strings.grid.readOnlyView)).toBeNull();
+  // A view, too: the engine first.
+  expect(screen.queryByRole("button", { name: strings.grid.addRow })).toBeNull();
+});
+
+test("a ClickHouse view says the engine reason, not the view's", async () => {
+  clickHouseTab();
+  vi.mocked(ipc.tableInfo).mockResolvedValue(tableInfo({ kind: "view", rowKey: null, primaryKey: [] }));
+  vi.mocked(ipc.tablePage).mockResolvedValue(lines(1));
+  vi.mocked(ipc.tableCount).mockResolvedValue({ t: "exact", v: 1 });
+  renderCh();
+  expect(await screen.findByText(engine)).toBeInTheDocument();
+  expect(screen.queryByText(strings.grid.readOnlyView)).toBeNull();
+});
+
+test("sql_capabilities_keep_existing_reasons: on a SQL connection the key and view reasons stay", async () => {
+  loadRows();
+  vi.mocked(ipc.tableInfo).mockResolvedValue(tableInfo({ rowKey: null, primaryKey: [] }));
+  render(<TableDataTab workspaceId="w1" tabId="t1" object={obj} dialect="postgres" />);
+  expect(await screen.findByText(strings.grid.readOnlyNoKey)).toBeInTheDocument();
+  expect(screen.queryByText(engine)).toBeNull();
+});
+
+test("no_add_row_nor_pending_panel_without_grid_editing: no + Row, no panel, no Ctrl+I, the store untouched", async () => {
+  clickHouseTab();
+  loadRows();
+  // A draft left in the store (from a restored session): its panel and its row stay hidden.
+  pending().addInsert("t1", obj);
+  renderCh();
+  await waitFor(() => expect(grid?.editing?.model.cell(0, 3)).toBeDefined());
+  await screen.findByText(engine);
+  expect(grid!.editing!.model.rows.some((r) => r.kind === "insert")).toBe(false);
+  const touched = watchStore();
+  expect(screen.queryByRole("button", { name: strings.grid.addRow })).toBeNull();
+  expect(screen.queryByRole("list", { name: strings.grid.changes.label })).toBeNull();
+  // Ctrl+I (grid.addRow), with the focus on the page.
+  await userEvent.keyboard("{Control>}i{/Control}");
+  expect(touched).not.toHaveBeenCalled();
+  expect(pending().count("t1")).toBe(1);
+});
+
+test("entry points: typing, paste and the editor never open on a ClickHouse cell; set NULL, add / duplicate / delete do nothing", async () => {
+  clickHouseTab();
+  loadRows();
+  renderCh();
+  await waitFor(() => expect(grid?.editing?.model.cell(1, 3)).toBeDefined());
+  await screen.findByText(engine);
+  const touched = watchStore();
+  const m = grid!.editing!.model;
+  // The grid opens a cell editor / takes typed or pasted text only on `editable` cells.
+  for (const r of [0, 1, 2]) {
+    for (const c of [0, 1, 2, 3, 4, 5]) {
+      expect(m.cell(r, c)).toMatchObject({ editable: false, reason: engine });
+    }
+    expect(m.rowEditable(r)).toBe(false);
+    expect(m.rowKeyAt(r)).toBeNull();
+  }
+  // Callbacks reached anyway (a paste handler, an editor already open): refused one level down.
+  act(() => grid!.editing!.onEdit(1, 3, "pasted"));
+  act(() => grid!.editing!.onEditorOpen(true));
+  act(() => grid!.onRowsAction!("delete", [0, 1]));
+  act(() => grid!.onRowsAction!("duplicate", [0, 1]));
+  expect(ipc.cellValue).not.toHaveBeenCalled();
+  expect(touched).not.toHaveBeenCalled();
+  expect(pending().count("t1")).toBe(0);
+});
+
+test("context menu on a ClickHouse cell: the reason, quick filters and copies, nothing that edits", async () => {
+  clickHouseTab();
+  loadRows();
+  renderCh();
+  await waitFor(() => expect(grid?.editing?.model.cell(1, 3)).toBeDefined());
+  await screen.findByText(engine);
+  const touched = watchStore();
+  act(() => grid!.editing!.onContextMenu(1, 3, 5, 5));
+  const reason = await screen.findByRole("menuitem", { name: engine });
+  expect(reason).toBeDisabled();
+  for (const label of [
+    strings.grid.menu.setNull,
+    strings.grid.menu.setEmpty,
+    strings.grid.menu.setDefault,
+    strings.grid.menu.addRow,
+    strings.grid.menu.duplicateRow,
+    strings.grid.menu.deleteRow,
+    strings.grid.menu.revertCell,
+  ]) {
+    expect(screen.queryByRole("menuitem", { name: label })).toBeNull();
+  }
+  // The row marker's menu offers no row edit either.
+  act(() => grid!.editing!.onContextMenu(1, null, 5, 5));
+  expect(screen.queryByRole("menuitem", { name: strings.grid.menu.deleteRow })).toBeNull();
+  expect(screen.queryByRole("menuitem", { name: strings.grid.menu.addRow })).toBeNull();
+  expect(touched).not.toHaveBeenCalled();
+});
+
+test("row details on a ClickHouse table: fields are read-only, nothing reaches the store", async () => {
+  clickHouseTab();
+  loadRows();
+  renderCh();
+  await waitFor(() => expect(grid?.editing?.model.cell(1, 3)).toBeDefined());
+  await screen.findByText(engine);
+  const touched = watchStore();
+  toggleDetails();
+  act(() => grid!.editing!.onSelect(1));
+  const note = screen.getByLabelText("note") as HTMLTextAreaElement;
+  expect(note).toHaveAttribute("readonly");
+  await userEvent.type(note, "!");
+  expect(note.value).toBe("note 1");
+  expect(touched).not.toHaveBeenCalled();
+});
+
+test("foreign key jumps from a ClickHouse table navigate, they never edit", async () => {
+  clickHouseTab();
+  vi.mocked(ipc.tableInfo).mockResolvedValue(tableInfo());
+  vi.mocked(ipc.tablePage).mockResolvedValue(lines(2));
+  vi.mocked(ipc.tableCount).mockResolvedValue({ t: "exact", v: 2 });
+  render(<StoreTab />);
+  await waitFor(() => expect(grid?.editing?.model.cell(0, 3)).toBeDefined());
+  const touched = watchStore();
+  // No link (foreign keys are off there), and a link asked for anyway changes no cell.
+  expect(grid!.editing!.linkAt(0, 1)).toBe(false);
+  act(() => grid!.editing!.onOpenLink(0, 1));
+  act(() => grid!.editing!.onEdit(0, 1, "7"));
+  expect(touched).not.toHaveBeenCalled();
+  expect(pending().count("t1")).toBe(0);
+});
+
+test("capabilities not loaded yet (a restored workspace), or unknown: the grid is read-only, never by the dialect alone", async () => {
+  // A PostgreSQL workspace whose capabilities were never reported: the dialect would say yes.
+  useWorkspaces.setState({ workspaces: [workspaceOf({ capabilities: undefined })], activeWorkspaceId: "w1" });
+  loadRows(2);
+  render(<TableDataTab workspaceId="w1" tabId="t1" object={obj} dialect="postgres" />);
+  expect(await screen.findByText(engine)).toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: strings.grid.addRow })).toBeNull();
+  await waitFor(() => expect(grid?.editing?.model.cell(0, 3).editable).toBe(false));
+});
+
+test("the workspace is gone: nothing is editable", async () => {
+  useWorkspaces.setState({ workspaces: [], activeWorkspaceId: null });
+  loadRows(2);
+  render(<TableDataTab workspaceId="w1" tabId="t1" object={obj} dialect="postgres" />);
+  expect(await screen.findByText(engine)).toBeInTheDocument();
+});
+
+test("MongoDB, Redis and ClickHouse capabilities read as read-only through the same path", async () => {
+  for (const caps of [documentCapabilities, keyValueCapabilities, clickHouseCapabilities]) {
+    useWorkspaces.setState({
+      workspaces: [workspaceOf({ capabilities: { ...caps } })],
+      activeWorkspaceId: "w1",
+    });
+    loadRows(1);
+    const { unmount } = render(<TableDataTab workspaceId="w1" tabId="t1" object={obj} dialect="postgres" />);
+    expect(await screen.findByText(engine)).toBeInTheDocument();
+    unmount();
+  }
 });
