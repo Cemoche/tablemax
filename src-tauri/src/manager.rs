@@ -91,6 +91,9 @@ use crate::traffic::{RateWindow, Throughput, Traffic};
 use crate::transfer::jobs::Transfers;
 use crate::value::{CellValue, MAX_EDIT_BYTES, filtered_count_cap};
 
+mod board_sessions;
+pub use board_sessions::{BOARD_QUERY_RUNNING, BOARD_SESSION_CLOSED, MAX_BOARD_SESSIONS};
+
 /// `changes_apply` while another commit of the same workspace is running.
 pub const COMMIT_ALREADY_RUNNING: &str = "a commit is already running in this workspace";
 /// `reconnect_workspace` while a grid commit of the workspace is running.
@@ -407,6 +410,9 @@ struct SqlSession {
     /// Cancel loops still alive on this session (they may outlive their batch while a
     /// re-sent cancel is in flight); a new batch waits for them before its first statement.
     resend_loops: AtomicUsize,
+    /// A metrics board session (`board_sessions.rs`): it only runs `board_query`, and
+    /// nothing but `board_query`, `cancel` and `close_sql_session` reaches it.
+    board: Option<board_sessions::BoardSession>,
     /// Process List: what the last `processes_list` on this session read, the only
     /// processes a kill through it may target. Short lock, never held across `.await`.
     listed: Mutex<processes::Listed>,
@@ -420,6 +426,7 @@ impl SqlSession {
             session,
             current: Mutex::new(None),
             resend_loops: AtomicUsize::new(0),
+            board: None,
             listed: Mutex::new(processes::Listed::default()),
         }
     }
@@ -485,6 +492,9 @@ impl Drop for EndResendLoop<'_> {
 struct State {
     workspaces: HashMap<String, Workspace>,
     sessions: HashMap<String, Arc<SqlSession>>,
+    /// Board sessions being opened, by workspace id: each holds a slot of
+    /// `MAX_BOARD_SESSIONS` from before it connects (`board_sessions.rs`).
+    board_reservations: HashMap<String, usize>,
     /// The window (label) each open workspace belongs to, by workspace id: written with
     /// the workspace ([`Opening::settle`], the only place a workspace is inserted) and
     /// removed with it ([`State::take_workspace`]). A workspace without an entry cannot
@@ -622,6 +632,9 @@ pub struct SessionManager {
     /// its identity check ([`Self::bound_secret`]): a read never sees a connection half
     /// saved, its old identity with its new secret.
     identity: Arc<Mutex<()>>,
+    /// Server-side time limit of a board query (`readonly::WIDGET_TIMEOUT`; tests shorten
+    /// it, see `board_sessions.rs`).
+    widget_timeout: Duration,
 }
 
 /// Takes the connection identity lock ([`SessionManager::identity`]).
@@ -1094,6 +1107,7 @@ impl SessionManager {
             transfers: Arc::new(Transfers::new()),
             doc_reads: DocReads::default(),
             identity: Arc::default(),
+            widget_timeout: driver::readonly::WIDGET_TIMEOUT,
         }
     }
 
@@ -1139,7 +1153,23 @@ impl SessionManager {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// A SQL session for statements of any kind: a board session is refused
+    /// (`boards::BOARD_SESSION_ONLY`) before anything is sent, so a command added later
+    /// cannot reuse one by mistake (its session default is read-only; see
+    /// `board_sessions.rs`).
     fn sql_entry(&self, session_id: &str) -> AppResult<Arc<SqlSession>> {
+        let entry = self.any_entry(session_id)?;
+        if entry.board.is_some() {
+            return Err(AppError::new(
+                ErrorKind::Invalid,
+                boards::BOARD_SESSION_ONLY,
+            ));
+        }
+        Ok(entry)
+    }
+
+    /// A SQL session of either kind (query or board): for cancel and close only.
+    fn any_entry(&self, session_id: &str) -> AppResult<Arc<SqlSession>> {
         self.state()
             .sessions
             .get(session_id)
@@ -2751,7 +2781,7 @@ impl SessionManager {
     /// statement returned, an error when it still runs at [`CANCEL_TIMEOUT`] (the batch
     /// still stops after it).
     pub async fn cancel(&self, session_id: &str) -> AppResult<()> {
-        let entry = self.sql_entry(session_id)?;
+        let entry = self.any_entry(session_id)?;
         request_cancel(&entry).await
     }
 
@@ -3382,7 +3412,8 @@ impl SessionManager {
     /// workspace's browse connection to `database` (same host, user, TLS, secrets
     /// already held by the workspace, same SSH tunnel). SQL
     /// sessions opened from now on use it too; the ones already open keep their
-    /// connection and database. The workspace's cached catalogs are dropped.
+    /// connection and database, except board sessions, which are closed (a board follows
+    /// the workspace's database). The workspace's cached catalogs are dropped.
     ///
     /// MySQL / MariaDB / SQLite have no such switch (they change schema, as before):
     /// Invalid. A database that does not exist is NotFound and nothing changes. Refused
@@ -3467,8 +3498,12 @@ impl SessionManager {
             let _ = close_bounded(fresh).await;
             return Err(workspace_not_found(workspace_id));
         };
+        // Board sessions follow the workspace's database (spec M3): closed, reopened by
+        // the board on the new one.
+        let boards = board_sessions::take(&mut self.state(), workspace_id);
         self.catalogs.invalidate(workspace_id);
         let _ = close_bounded(old).await;
+        board_sessions::shut_down(boards).await;
         Ok(WorkspaceInfo {
             workspace_id: workspace_id.to_string(),
             connection_id,
@@ -4035,6 +4070,7 @@ mod tests {
     };
     use crate::value::{CellValue, EXACT_COUNT_THRESHOLD};
 
+    mod board_sessions;
     /// Process List commands, on fake sessions.
     mod process_list;
 
