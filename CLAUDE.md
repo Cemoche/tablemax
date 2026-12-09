@@ -16,12 +16,15 @@ Any global rule about Azure DevOps, Ticky, `develop` or Husky hooks does not app
 - `docs/superpowers/specs/` — design spec: `2026-10-16-tablemax-design.md` (goals, non-goals, anti-goals);
   UI redesign: `2026-10-19-tablemax-ui-redesign-design.md` (with dated amendments).
 - `docs/superpowers/plans/` — implementation plans, one per milestone (`### Task N` sections).
+- `docs/release-notes/` — the curated notes of each release, `<version>.md`, and what may be
+  announced (`README.md`).
 - `docs/research/` — background research (TablePlus behaviour, `.tableplusconnection` format).
 - `docs/notes/` — plan follow-ups (`plan-NN-followups.md`), manual checks (`plan-NN-manual-check.md`),
   the UI redesign's (`ui-redesign-followups.md`, `ui-redesign-manual-check.md`), `team-setup.md`.
 - `scripts/` — test stack (`test-dbs.sh`, `test-secrets.sh`), `demo-db.sh`, team tooling
   (`plan-to-issues.mjs`, `github-bootstrap.sh`, `check-no-secrets.sh`), release checks
-  (`release-bump.sh`, `release-check-version.sh`, `release-smoke.sh`, `release-smoke-windows.ps1`, `release-files.sh`,
+  (`release-bump.sh`, `release-check-version.sh`, `release-notes.sh`: curated notes of a version,
+  `release-smoke.sh`, `release-smoke-windows.ps1`, `release-files.sh`,
   `release-tools.sh`: pinned AppImage tools) and their tests, CI package install
   (`ci-apt-install.sh`: time-limited downloads, falls back to the main Ubuntu archive).
 - `tests/docker/` — test container files (PostgreSQL TLS entrypoint, test sshd, ClickHouse
