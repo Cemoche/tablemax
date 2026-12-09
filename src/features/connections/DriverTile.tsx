@@ -12,16 +12,17 @@ export interface DriverTileLook {
  * The engines with their own tile. Tailwind needs the literal class names, so a new engine
  * is one entry here plus its two `--driver-*` tokens; until then it gets the neutral tile.
  */
+const NEUTRAL = "bg-driver-other text-driver-other-text";
+
 const TILES: Partial<Record<DriverKind, DriverTileLook>> = {
   postgres: { monogram: "Pg", className: "bg-driver-pg text-driver-pg-text" },
   mySql: { monogram: "My", className: "bg-driver-my text-driver-my-text" },
   mariaDb: { monogram: "Ma", className: "bg-driver-ma text-driver-ma-text" },
   sqlServer: { monogram: "Ms", className: "bg-driver-ms text-driver-ms-text" },
+  clickHouse: { monogram: "CH", className: NEUTRAL },
   sqlite: { monogram: "SL", className: "bg-driver-sl text-driver-sl-text" },
   redis: { monogram: "Rd", className: "bg-driver-rd text-driver-rd-text" },
 };
-
-const NEUTRAL = "bg-driver-other text-driver-other-text";
 
 /** Monogram and colours of `kind`'s tile; the start of the engine's name on a neutral tile otherwise. */
 export function driverTile(kind: DriverKind): DriverTileLook {

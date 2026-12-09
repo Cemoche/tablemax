@@ -53,6 +53,7 @@ import type {
   ProcessList,
 } from "./types";
 import type { ResizeDirection } from "./types";
+import type { WindowReady } from "./types";
 import type { AlterOp, StructureOutcome, StructurePreview, TableAction } from "./types";
 
 export const connectionsList = () => invoke<ConnectionConfig[]>("connections_list");
@@ -282,17 +283,16 @@ export const structurePreview = (workspaceId: string, object: ObjectRef, ops: Al
  * received: statements, notes, transactional). The backend compares it with the preview of
  * the plan it makes now and, when they differ in any field (another statement, a warning
  * that appeared, no longer all or nothing), runs nothing and rejects with invalid
- * (`isStructureChanged`): the table changed since the preview, show the new one. Required
- * with `confirmed` (a confirmed call without it is rejected with invalid). Without
- * `confirmed` it may be left out for now, and the commit then runs unchecked against what
- * was shown: the changes panel always sends it, and it then becomes mandatory.
+ * (`isStructureChanged`): the table changed since the preview, show the new one. The backend
+ * requires it with `confirmed` and still accepts an unconfirmed call without it; this
+ * wrapper does not: the store sends the plan shown with every commit.
  */
 export const structureApply = (
   workspaceId: string,
   object: ObjectRef,
   ops: AlterOp[],
-  confirmed = false,
-  approved: StructurePreview | null = null,
+  confirmed: boolean,
+  approved: StructurePreview,
 ) => invoke<StructureOutcome>("structure_apply", { workspaceId, object, ops, confirmed, approved });
 
 /** The exact SQL that truncating or dropping the table would run; never executed. */
@@ -547,6 +547,22 @@ export const windowCloseHold = () => invoke<boolean>("window_close_hold");
 
 /** The user kept this window: its pending close is dropped, the next one asks again. */
 export const windowCloseCancelled = () => invoke<void>("window_close_cancelled");
+
+/**
+ * This page loaded: the backend closes whatever it still holds for this window (the
+ * workspaces of a page that was reloaded) and answers with the window's label. Call it
+ * once per page load, before anything opens a workspace. No label is sent: Rust takes the
+ * window from Tauri.
+ */
+export const windowReady = () => invoke<WindowReady>("window_ready");
+
+/**
+ * Brings forward the window that holds the connection and tells its page to show that
+ * workspace; resolves false when no window holds it (open it then). The answer to a
+ * `workspaceOpen` rejected with `openInOtherWindow`.
+ */
+export const windowShowConnection = (connectionId: string) =>
+  invoke<boolean>("window_show_connection", { connectionId });
 
 // ---- Frameless window (commands.rs): done in Rust so the capabilities stay at core:default ----
 

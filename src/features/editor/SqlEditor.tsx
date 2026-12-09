@@ -18,6 +18,7 @@ import { isModalOpenOver, matchCombination, matchShortcut } from "../../lib/shor
 import { strings } from "../../lib/strings";
 import { useResolvedDark } from "../../lib/theme";
 import { onModalOpen } from "../../lib/useModalFocus";
+import { ClickHouse, clickHouseUnformattable } from "./clickhouseDialect";
 import { registerEditorCommands } from "./editorCommands";
 import { type Statement, delimiterAt, splitStatements, statementAt } from "./splitStatements";
 import { isComment, tokenize } from "./sqlLexer";
@@ -81,12 +82,14 @@ export const DIALECTS: Record<Dialect, SQLDialect> = {
   mySql: MySQL,
   sqlite: SQLite,
   sqlServer: MSSQL,
+  clickHouse: ClickHouse,
 };
 const FORMAT_LANGUAGE = {
   postgres: "postgresql",
   mySql: "mysql",
   sqlite: "sqlite",
   sqlServer: "transactsql",
+  clickHouse: "clickhouse",
 } as const satisfies Record<Dialect, string>;
 
 type Formatter = (typeof import("sql-formatter"))["format"];
@@ -119,6 +122,10 @@ export async function formatEditor(
     (DELIMITER_LINE.test(source) || delimiterAt(state.doc.toString(), from, dialect) !== ";")
   ) {
     onNotice(strings.query.formatDelimiter);
+    return;
+  }
+  if (dialect === "clickHouse" && clickHouseUnformattable(source)) {
+    onNotice(strings.query.formatClickHouse);
     return;
   }
   const format = await loadFormatter();

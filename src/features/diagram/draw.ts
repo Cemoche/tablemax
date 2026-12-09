@@ -61,6 +61,15 @@ export const REPLACEMENT = "�";
 const UNSAFE = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Cs}ᅟᅠㅤﾠ]/u;
 
 /**
+ * Whether `text` is already its own safe label: at most `max` UTF-16 units (so at most `max`
+ * code points: nothing to cut) and no unsafe character. One precompiled test over the string,
+ * no work per character: the common case of `safeLabel` without its cost.
+ */
+export function isPlainLabel(text: string, max: number = MAX_LABEL_CHARS): boolean {
+  return text.length <= max && !UNSAFE.test(text);
+}
+
+/**
  * A database name made safe to draw: at most `max` code points (then an ellipsis), every
  * unsafe character shown as U+FFFD. Reads `2 × max` UTF-16 units of `text` at most, so a
  * name of any length costs the same.
