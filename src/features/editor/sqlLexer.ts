@@ -185,7 +185,8 @@ export function tokenize(sql: string, dialect: Dialect): Token[] {
   const pg = dialect === "postgres";
   const sqlite = dialect === "sqlite";
   // ClickHouse: backslash escapes in every quote, `"` quotes an identifier, and `#` / `#!`
-  // start a line comment (`# ` as well). Nested block comments are Task 11's to settle.
+  // start a line comment (`# ` as well); block comments NEST and `$$…$$` / `$tag$…$tag$`
+  // heredocs are strings, like PostgreSQL (the server nests: `SELECT /* /* */ 1 */ 2` is 2).
   const ch = dialect === "clickHouse";
   const n = sql.length;
   let i = 0;
@@ -232,7 +233,7 @@ export function tokenize(sql: string, dialect: Dialect): Token[] {
         if (sql[j] === "*" && sql[j + 1] === "/") {
           depth--;
           j += 2;
-        } else if (pg && sql[j] === "/" && sql[j + 1] === "*") {
+        } else if ((pg || ch) && sql[j] === "/" && sql[j + 1] === "*") {
           depth++;
           j += 2;
         } else j++;
@@ -264,7 +265,7 @@ export function tokenize(sql: string, dialect: Dialect): Token[] {
       const end = close === -1 ? n : close + 1;
       push("qident", i, end, close !== -1);
       i = end;
-    } else if (c === "$" && pg && (i === 0 || (!isWordChar(sql[i - 1]) && sql[i - 1] !== "$"))) {
+    } else if (c === "$" && (pg || ch) && (i === 0 || (!isWordChar(sql[i - 1]) && sql[i - 1] !== "$"))) {
       let j = i + 1;
       if (j < n && isWordStart(sql[j])) {
         while (j < n && /[A-Za-z0-9_\u0080-\uffff]/.test(sql[j])) j++;

@@ -509,6 +509,7 @@ function scan(sql: string, dialect: Dialect, initialDelimiter: string): ScanResu
   let firstWord = "";
   let prevWord = "";
   let parens = 0;
+  let sawQuery = false;
   const n = sql.length;
   let delimiter = mysql ? initialDelimiter : ";";
   let segStart = 0;
@@ -528,6 +529,7 @@ function scan(sql: string, dialect: Dialect, initialDelimiter: string): ScanResu
     firstWord = "";
     prevWord = "";
     parens = 0;
+    sawQuery = false;
     compound = new Compound(dialect);
   };
 
@@ -592,7 +594,7 @@ function scan(sql: string, dialect: Dialect, initialDelimiter: string): ScanResu
         if (sql[i] === "*" && sql[i + 1] === "/") {
           depth--;
           i += 2;
-        } else if (pg && sql[i] === "/" && sql[i + 1] === "*") {
+        } else if ((pg || ch) && sql[i] === "/" && sql[i + 1] === "*") {
           depth++;
           i += 2;
         } else i++;
@@ -606,7 +608,7 @@ function scan(sql: string, dialect: Dialect, initialDelimiter: string): ScanResu
       }
       i++;
       feed({ kind: "lit" });
-    } else if (c === "$" && pg && (i === 0 || (!isTagChar(sql[i - 1]) && sql[i - 1] !== "$"))) {
+    } else if (c === "$" && (pg || ch) && (i === 0 || (!isTagChar(sql[i - 1]) && sql[i - 1] !== "$"))) {
       hasCode = true;
       let j = i + 1;
       if (j < n && isTagStart(sql[j])) {
@@ -630,8 +632,12 @@ function scan(sql: string, dialect: Dialect, initialDelimiter: string): ScanResu
       i = j;
       if (ch) {
         if (firstWord === "") firstWord = up;
-        // `INSERT … FORMAT <name>` outside parentheses; `INTO format` and `db.format` are names.
-        if (firstWord === "INSERT" && prevWord === "FORMAT" && parens === 0) i = n;
+        // `INSERT … FORMAT <name>` outside parentheses is followed by DATA. Not data: `INTO format`
+        // and `db.format` (names), a FORMAT after a SELECT / WITH / VALUES (an output clause or an
+        // alias), and `FORMAT Values (…)`, which ends at its `;` like VALUES (the server would
+        // otherwise drop what follows).
+        if (firstWord === "INSERT" && prevWord === "FORMAT" && parens === 0 && !sawQuery && up !== "VALUES") i = n;
+        if (parens === 0 && (up === "SELECT" || up === "WITH" || up === "VALUES")) sawQuery = true;
         prevWord = up === "FORMAT" && ["INTO", "TABLE", "FUNCTION", "."].includes(prevWord) ? "" : up;
       }
     } else {

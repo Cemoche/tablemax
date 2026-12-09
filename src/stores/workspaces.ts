@@ -536,7 +536,7 @@ export const keyValueCapabilities: Capabilities = {
 export function capabilitiesOf(w: Pick<Workspace, "capabilities" | "dialect" | "kind">): Capabilities {
   // A ClickHouse workspace (restored from the session, or reported by the backend) without
   // its experimental flag offers nothing: no entry point, whatever it reported.
-  if (w.kind === "clickHouse" && !useFlags.getState().clickhouse) return { ...noCapabilities };
+  if ((w.kind === "clickHouse" || w.dialect === "clickHouse") && !useFlags.getState().clickhouse) return { ...noCapabilities };
   if (w.capabilities) return w.capabilities;
   if (w.dialect) return sqlCapabilities(w.dialect);
   return w.kind === "redis" ? keyValueCapabilities : documentCapabilities;

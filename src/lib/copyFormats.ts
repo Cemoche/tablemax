@@ -174,12 +174,6 @@ function boolLiteral(d: Dialect, v: boolean): string {
   }
 }
 
-/** NaN / Infinity: ClickHouse spells them `nan`, `inf`, `-inf`; the others have no such literal. */
-function nonFiniteLiteral(d: Dialect, v: number): string {
-  if (d !== "clickHouse") return quoteString(d, String(v));
-  return Number.isNaN(v) ? "nan" : v > 0 ? "inf" : "-inf";
-}
-
 /**
  * SQL literal of a complete cell. Booleans: see boolLiteral. Strings: see quoteString (MySQL
  * NO_BACKSLASH_ESCAPES caveat applies to the script).
@@ -193,7 +187,7 @@ function sqlLiteral(d: Dialect, c: CellValue): string {
       return boolLiteral(d, c.v);
     case "int":
     case "float":
-      return Number.isFinite(c.v) ? String(c.v) : nonFiniteLiteral(d, c.v);
+      return Number.isFinite(c.v) ? String(c.v) : quoteString(d, String(c.v));
     case "bytes":
       return bytesLiteral(d, c.v.hexPreview);
     case "bigInt":

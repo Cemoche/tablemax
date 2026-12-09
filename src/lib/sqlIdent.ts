@@ -24,10 +24,10 @@ export function quoteIdent(dialect: Dialect, name: string): string {
 /**
  * ClickHouse reads a quoted identifier like a string literal: a backslash starts an escape
  * (`\\` is one backslash, a backslash before the quote is the quote), so the backslash is
- * doubled BEFORE the quote is escaped. Mirror of `sql::quote_ident` for ClickHouse (docs:
+ * doubled BEFORE the quote is escaped, and NUL is always written `\0`, never raw (the same text as `push_clickhouse_quoted` in Rust). Mirror of `sql::quote_ident` for ClickHouse (docs:
  * SQL reference, "Syntax": identifiers; the escapes are those of string literals).
  */
-const clickHouseEscape = (s: string): string => s.split("\\").join("\\\\");
+const clickHouseEscape = (s: string): string => s.split("\\").join("\\\\").split("\0").join("\\0");
 
 /** `schema.name` quoted for the dialect; SQLite's `main` schema is omitted. */
 export function qualifiedName(dialect: Dialect, schema: string | null, name: string): string {

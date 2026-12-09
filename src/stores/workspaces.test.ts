@@ -1640,6 +1640,8 @@ test("a ClickHouse workspace offers nothing without the clickhouse flag (restore
   expect(none).toBe(true);
   expect(capabilitiesOf(w).sqlEditor).toBe(false);
   expect(capabilitiesOf({ dialect: "clickHouse", kind: "clickHouse", capabilities: undefined }).sqlEditor).toBe(false);
+  // Identified by its dialect alone (no kind): covered too.
+  expect(capabilitiesOf({ dialect: "clickHouse", capabilities: sqlCapabilities("clickHouse") }).sqlEditor).toBe(false);
   useWorkspaces.getState().openQueryTab(w.id);
   expect(useWorkspaces.getState().workspaces[0].tabs).toHaveLength(0);
   // Flag on: the reported capabilities, and a restored workspace falls back to the allowlist.

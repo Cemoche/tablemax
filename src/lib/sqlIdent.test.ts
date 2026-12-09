@@ -152,3 +152,10 @@ test("reserved_words_clickhouse", () => {
   expect(quoteIdentIfNeeded("clickHouse", "Events_2")).toBe("Events_2");
   expect(quoteIdentIfNeeded("clickHouse", "a-b")).toBe("`a-b`");
 });
+
+test("clickhouse_writes_nul_as_backslash_zero", () => {
+  expect(quoteIdent("clickHouse", "nul\0")).toBe("`nul\\0`");
+  expect(quoteString("clickHouse", "nul\0")).toBe("'nul\\0'");
+  // The backslash is doubled first: a real backslash then zero stays two characters.
+  expect(quoteString("clickHouse", "a\\0\0")).toBe("'a\\\\0\\0'");
+});

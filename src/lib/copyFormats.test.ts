@@ -304,16 +304,16 @@ describe("clickhouse", () => {
         { t: "temporal", v: "2026-12-08 10:00:00.123" },
         { t: "decimal", v: "1.10" },
         { t: "bool", v: true },
-        { t: "float", v: Number.NEGATIVE_INFINITY },
+        T("-Infinity"), // what the backend sends for -inf: the server accepts it quoted
       ],
-      [T("[1,2]"), { t: "bigInt", v: "-5" }, N, N, N, N, { t: "bool", v: false }, { t: "float", v: Number.NaN }],
+      [T("[1,2]"), { t: "bigInt", v: "-5" }, N, N, N, N, { t: "bool", v: false }, T("NaN")],
     ]);
     expect(out).toBe(
       "INSERT INTO `db`.`we\\`ird` (`a`, `b`, `c`, `d`, `e`, `f`, `g`, `h`) VALUES " +
         "('it\\'s \\\\ here', 340282366920938463463374607431768211455, unhex('0aff'), NULL, " +
-        "'2026-12-08 10:00:00.123', '1.10', TRUE, -inf);\n" +
+        "'2026-12-08 10:00:00.123', '1.10', TRUE, '-Infinity');\n" +
         "INSERT INTO `db`.`we\\`ird` (`a`, `b`, `c`, `d`, `e`, `f`, `g`, `h`) VALUES " +
-        "('[1,2]', -5, NULL, NULL, NULL, NULL, FALSE, nan);",
+        "('[1,2]', -5, NULL, NULL, NULL, NULL, FALSE, 'NaN');",
     );
   });
   test("a bigInt that is not digits stays a string; a truncated row is skipped", () => {
@@ -368,7 +368,7 @@ describe("copy formats and export files (shared fixture)", () => {
   // 4. A NUL character is never written raw (it ends the statement for the sqlite3 shell
   // and the mysql client): it goes between the pieces of the literal, by the engine's own
   // means. PostgreSQL cannot store one: the export refuses the rows.
-  // ClickHouse has no export writer yet (Rust `Dialect::ClickHouse` comes with Task 3; the fixture has no case for it).
+  // ClickHouse writes NUL as `\0` inside the literal, so no raw NUL ever reaches this table.
   const NUL_IN_SQL: Record<Exclude<Dialect, "postgres" | "clickHouse">, string> = {
     sqlite: "' || char(0) || '",
     mySql: "' '\\0' '",
@@ -398,7 +398,8 @@ describe("copy formats and export files (shared fixture)", () => {
       });
       if (statement.includes("\0")) {
         if (c.dialect === "postgres") return null;
-        statement = statement.split("\0").join(NUL_IN_SQL[c.dialect as keyof typeof NUL_IN_SQL]);
+        if (c.dialect === "clickHouse") throw new Error(`raw NUL in a ClickHouse statement: ${c.name}`);
+        statement = statement.split("\0").join(NUL_IN_SQL[c.dialect]);
       }
       expect(statement.startsWith(`${head} (`) && statement.endsWith(");"), c.name).toBe(true);
       tuples.push(statement.slice(head.length + 1, -1));
