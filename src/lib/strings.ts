@@ -699,6 +699,11 @@ export const strings = {
     binary: (len: number, hex: string) => `<binary ${len} B> ${hex}`,
     defaultText: "DEFAULT",
     readOnlyView: "Read-only: this is a view.",
+    /** The engine has no grid editing (`Capabilities.gridEditing` off: ClickHouse): first of the read-only reasons. */
+    readOnlyEngine:
+      "Read-only: rows of this database cannot be edited in the grid yet. Use the SQL editor to change data.",
+    /** The same for a connection without a SQL editor (documents, keys): no pointer to it. */
+    readOnlyEngineNoSql: "Read-only: rows of this database cannot be edited in the grid yet.",
     readOnlyNoKey:
       "Read-only: this table has no primary key and no unique index on NOT NULL columns, so a row cannot be identified.",
     infoFailed: (message: string) => `Read-only: could not load the table structure (${message}).`,
