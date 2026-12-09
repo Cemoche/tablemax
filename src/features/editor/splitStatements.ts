@@ -1,6 +1,6 @@
 import { strings } from "../../lib/strings";
 import type { Dialect } from "../../lib/types";
-import { type Token, isComment, isTsqlWs, tokenize, tsqlWork } from "./sqlLexer";
+import { type Token, clickHouseExprEdge, isComment, isTsqlWs, tokenize, tsqlWork } from "./sqlLexer";
 
 export type Statement = { text: string; from: number; to: number };
 
@@ -503,13 +503,6 @@ function scan(sql: string, dialect: Dialect, initialDelimiter: string): ScanResu
   const out: Statement[] = [];
   const mysql = dialect === "mySql";
   const pg = dialect === "postgres";
-  // ClickHouse: see `tokenize`. `INSERT … FORMAT <name>` is followed by raw DATA (the rest of
-  // the text, `;` included): it is never split (Task 4 owns what safe mode does with it).
-  const ch = dialect === "clickHouse";
-  let firstWord = "";
-  let prevWord = "";
-  let parens = 0;
-  let sawQuery = false;
   const n = sql.length;
   let delimiter = mysql ? initialDelimiter : ";";
   let segStart = 0;
@@ -526,10 +519,6 @@ function scan(sql: string, dialect: Dialect, initialDelimiter: string): ScanResu
       if (b > a) out.push({ text: sql.slice(a, b), from: a, to: b });
     }
     hasCode = false;
-    firstWord = "";
-    prevWord = "";
-    parens = 0;
-    sawQuery = false;
     compound = new Compound(dialect);
   };
 
@@ -581,7 +570,7 @@ function scan(sql: string, dialect: Dialect, initialDelimiter: string): ScanResu
       }
     } else if (c === "-" && next === "-" && (!mysql || i + 2 >= n || isWs(sql[i + 2]))) {
       i = skipLine(i + 2);
-    } else if (c === "#" && (mysql || (ch && (next === " " || next === "!" || i + 1 >= n)))) {
+    } else if (c === "#" && mysql) {
       i = skipLine(i + 1);
     } else if (c === "/" && next === "*") {
       // MySQL runs the body of `/*! ... */` and `/*M! ... */`: they are code.
@@ -594,7 +583,7 @@ function scan(sql: string, dialect: Dialect, initialDelimiter: string): ScanResu
         if (sql[i] === "*" && sql[i + 1] === "/") {
           depth--;
           i += 2;
-        } else if ((pg || ch) && sql[i] === "/" && sql[i + 1] === "*") {
+        } else if (pg && sql[i] === "/" && sql[i + 1] === "*") {
           depth++;
           i += 2;
         } else i++;
@@ -604,11 +593,11 @@ function scan(sql: string, dialect: Dialect, initialDelimiter: string): ScanResu
       i++;
       // Doubled quotes ('' "" ``) close and reopen, so they need no special case.
       while (i < n && sql[i] !== c) {
-        i += ((mysql && c !== "`") || ch) && sql[i] === "\\" ? 2 : 1;
+        i += mysql && sql[i] === "\\" && c !== "`" ? 2 : 1;
       }
       i++;
       feed({ kind: "lit" });
-    } else if (c === "$" && (pg || ch) && (i === 0 || (!isTagChar(sql[i - 1]) && sql[i - 1] !== "$"))) {
+    } else if (c === "$" && pg && (i === 0 || (!isTagChar(sql[i - 1]) && sql[i - 1] !== "$"))) {
       hasCode = true;
       let j = i + 1;
       if (j < n && isTagStart(sql[j])) {
@@ -627,26 +616,10 @@ function scan(sql: string, dialect: Dialect, initialDelimiter: string): ScanResu
       hasCode = true;
       let j = i + 1;
       while (j < n && isWordChar(sql[j]) && !(delimiter !== ";" && sql.startsWith(delimiter, j))) j++;
-      const up = sql.slice(i, j).toUpperCase();
-      feed({ kind: "word", up });
+      feed({ kind: "word", up: sql.slice(i, j).toUpperCase() });
       i = j;
-      if (ch) {
-        if (firstWord === "") firstWord = up;
-        // `INSERT … FORMAT <name>` outside parentheses is followed by DATA. Not data: `INTO format`
-        // and `db.format` (names), a FORMAT after a SELECT / WITH / VALUES (an output clause or an
-        // alias), and `FORMAT Values (…)`, which ends at its `;` like VALUES (the server would
-        // otherwise drop what follows).
-        if (firstWord === "INSERT" && prevWord === "FORMAT" && parens === 0 && !sawQuery && up !== "VALUES") i = n;
-        if (parens === 0 && (up === "SELECT" || up === "WITH" || up === "VALUES")) sawQuery = true;
-        prevWord = up === "FORMAT" && ["INTO", "TABLE", "FUNCTION", "."].includes(prevWord) ? "" : up;
-      }
     } else {
       hasCode = true;
-      if (ch) {
-        if (c === "(") parens++;
-        else if (c === ")" && parens > 0) parens--;
-        prevWord = c === "." ? "." : "";
-      }
       feed({ kind: "punct", ch: c });
       i++;
     }
@@ -939,8 +912,98 @@ function splitTsql(sql: string): Statement[] {
  * `TRIGGER` or `VIEW` runs to the end of its batch, and one that starts with `ELSE` is joined
  * to the statement before it. Statements written without `;` stay together.
  */
+/** Words after which `FORMAT` is a name (`INSERT INTO format`, `TABLE format`), not the clause. */
+const NAME_BEFORE_FORMAT = new Set(["INTO", "TABLE", "FUNCTION"]);
+
+/**
+ * ClickHouse: the text is cut at the `;` tokens of `tokenize(sql, "clickHouse")`, which reads
+ * strings, quoted names, comments, heredocs and query parameters as the server does, so a `;`
+ * the server does not see as one never cuts (`clickhouseCorpus.test.ts` replays the server's
+ * own reading of a corpus). What is not closed runs to the end of the text: nothing after it
+ * is ever split out.
+ *
+ * An INSERT (`INSERT …` or `WITH … INSERT …`) whose `FORMAT <name>` clause is outside
+ * parentheses is followed by DATA: everything after the name, `;` included, up to the end of
+ * the text, as the server reads it — `INSERT INTO t FORMAT CSV …`, and also after a SELECT
+ * (`INSERT INTO t SELECT … FORMAT CSV …`: the server reads the data for `input()` and silently
+ * drops it otherwise). The FORMAT is that clause before the SELECT unless it names the table
+ * (`INTO format`, `db.format`); after the SELECT when it follows the end of an expression or
+ * `ALL` (`SELECT format FROM s` is a column). After `VALUES` there is no FORMAT clause, and
+ * `FORMAT Values` is no data clause either: the server stops reading rows at the `;` and
+ * silently drops what follows, so the text is cut there and what follows runs as its own
+ * statement, as clickhouse-client does.
+ */
+function splitClickHouse(sql: string): Statement[] {
+  const tokens = tokenize(sql, "clickHouse");
+  const out: Statement[] = [];
+  let first = -1; // first token of the statement, comments included
+  let last = -1; // last token before the `;`
+  let hasCode = false;
+  let code: Token[] = []; // code tokens of the statement so far
+  let insert = false; // an INSERT outside parentheses was seen
+  let phase: "start" | "insert" | "query" | "values" = "start";
+  let parens = 0;
+  let formatAt = false; // the previous code token is a FORMAT clause keyword
+  const push = (from: number, to: number) => out.push({ text: sql.slice(from, to), from, to });
+  const flush = () => {
+    if (hasCode) push(tokens[first].from, tokens[last].to);
+    first = last = -1;
+    hasCode = formatAt = insert = false;
+    code = [];
+    phase = "start";
+    parens = 0;
+  };
+  for (let k = 0; k < tokens.length; k++) {
+    const t = tokens[k];
+    if (t.kind === "punct" && sql[t.from] === ";") {
+      flush();
+      continue;
+    }
+    if (first < 0) first = k;
+    last = k;
+    if (isComment(t)) continue;
+    hasCode = true;
+    if (formatAt && (t.kind === "word" || t.kind === "qident")) {
+      const name = sql.slice(t.from, t.to).replace(/^[`"]|[`"]$/g, "");
+      if (name.toUpperCase() !== "VALUES") {
+        // The rest of the text is the data of this INSERT.
+        let end = sql.length;
+        while (end > t.to && isWs(sql[end - 1])) end--;
+        push(tokens[first].from, end);
+        return out;
+      }
+    }
+    formatAt = false;
+    const prev = code[code.length - 1];
+    code.push(t);
+    if (t.kind === "punct" && sql[t.from] === "(") parens++;
+    else if (t.kind === "punct" && sql[t.from] === ")" && parens > 0) parens--;
+    if (t.kind !== "word" || parens > 0) continue;
+    const up = sql.slice(t.from, t.to).toUpperCase();
+    if (up === "INSERT" && (code.length === 1 || wordOfUp(sql, code[0]) === "WITH") && !insert) {
+      insert = true;
+      phase = "insert";
+    } else if (!insert) continue;
+    else if (up === "VALUES" && phase === "insert") phase = "values";
+    else if ((up === "SELECT" || up === "WITH") && phase === "insert") phase = "query";
+    else if (up === "FORMAT") {
+      if (phase === "insert") {
+        const name = prev?.kind === "word" ? NAME_BEFORE_FORMAT.has(wordOfUp(sql, prev)) : prev !== undefined && sql[prev.from] === ".";
+        formatAt = !name;
+      } else if (phase === "query") {
+        formatAt = clickHouseExprEdge(sql, prev, code[code.length - 3]) !== "starts" && !(prev && sql[prev.from] === ".");
+      }
+    }
+  }
+  flush();
+  return out;
+}
+
+const wordOfUp = (sql: string, t: Token) => (t.kind === "word" ? sql.slice(t.from, t.to).toUpperCase() : "");
+
 export function splitStatements(sql: string, dialect: Dialect, opts: SplitOptions = {}): Statement[] {
   if (dialect === "sqlServer") return splitTsql(sql);
+  if (dialect === "clickHouse") return splitClickHouse(sql);
   return scan(sql, dialect, opts.delimiter ?? ";").statements;
 }
 

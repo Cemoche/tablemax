@@ -1,5 +1,4 @@
 import { describe, expect, test } from "vitest";
-import { applyAutoLimit } from "./autoLimit";
 import { CLICKHOUSE_RESERVED, ClickHouse, clickHouseUnformattable } from "./clickhouseDialect";
 import { splitStatements } from "./splitStatements";
 import { tokenize } from "./sqlLexer";
@@ -45,15 +44,45 @@ describe("ClickHouse dialect", () => {
   });
 });
 
-describe("known gaps (Task 11)", () => {
-  // The CodeMirror grammar cannot nest block comments or read `$tag$…$tag$`: highlighting only.
-  test.todo("the highlighter reads a nested block comment as one comment");
-  test.todo("the highlighter reads a tagged heredoc `$tag$ … $tag$` as one string");
-  // `identName` (completion) does not decode `\` escapes of a quoted identifier.
-  test.todo("completion decodes the backslash escapes of a quoted identifier");
+describe("the highlighter reads like the splitter (server rules)", () => {
+  // Every text of the server corpus is checked in clickhouseCorpus.test.ts; these name the
+  // cases where lang-sql alone read otherwise.
+  const kinds = (text: string) => nodes(text).filter((x) => /Comment|String|QuotedIdentifier/.test(x.name));
+
+  test("a nested block comment is one comment", () => {
+    expect(kinds("select /* a /* b */ drop */ 2")).toEqual([{ name: "BlockComment", text: "/* a /* b */ drop */" }]);
+  });
+
+  test("a tagged heredoc is one string, never opened inside a word", () => {
+    expect(kinds("select $tag$ a; drop $TAG$ b $tag$ x")).toEqual([{ name: "String", text: "$tag$ a; drop $TAG$ b $tag$" }]);
+    expect(kinds("select $1$ a; b $1$")).toEqual([{ name: "String", text: "$1$ a; b $1$" }]);
+    // `a$x$` is a word on the server: what follows is code.
+    expect(kinds("select a$x$; drop table t; select $x$")).toEqual([{ name: "String", text: "$x$" }]);
+    expect(nodes("select a$x$; drop").map((x) => x.name)).toContain("Keyword");
+  });
+
+  test("# is a comment only before a space or !, and // is one", () => {
+    expect(kinds("select 1 #x; drop table t")).toEqual([]);
+    expect(kinds("select 1 # x; drop\nselect 1 #!y\nselect 4 // z")).toEqual([
+      { name: "LineComment", text: "# x; drop" },
+      { name: "LineComment", text: "#!y" },
+      { name: "LineComment", text: "// z" },
+    ]);
+  });
+
+  test("backslash escapes in quoted names, hex strings, exponents and operators", () => {
+    expect(kinds("select `a\\`; drop table t; --` from t")).toEqual([
+      { name: "QuotedIdentifier", text: "`a\\`; drop table t; --`" },
+    ]);
+    expect(kinds('select "a\\"; drop" from t')).toEqual([{ name: "QuotedIdentifier", text: '"a\\"; drop"' }]);
+    expect(kinds("select x'4g'; drop table t; select 'a")).toEqual([{ name: "String", text: "x'4g'; drop table t; select 'a" }]);
+    // `1e-` is a number (the server takes the exponent's sign), `=--x` an operator and a comment.
+    expect(kinds("select 1e--5; drop")).toEqual([]);
+    expect(kinds("select 1 =--x; drop")).toEqual([{ name: "LineComment", text: "--x; drop" }]);
+  });
 });
 
-describe("ClickHouse text handling (minimal; Task 11 completes it)", () => {
+describe("ClickHouse text handling", () => {
   test("backslash escapes and # comments are read by the lexer", () => {
     const kinds = tokenize("select 'a\\'b' # note\nfrom `t\\`x`", "clickHouse").map((t) => t.kind);
     expect(kinds).toEqual(["word", "string", "lineComment", "word", "qident"]);
@@ -81,10 +110,13 @@ describe("ClickHouse text handling (minimal; Task 11 completes it)", () => {
     expect(splitStatements("select 1 format JSON; select 2", "clickHouse")).toHaveLength(2);
   });
 
-  test("FORMAT is the data clause only before any SELECT / WITH / VALUES", () => {
+  test("after the SELECT of an INSERT, FORMAT is the data clause only after an expression", () => {
     expect(splitStatements("insert into t select format from s; select 2", "clickHouse")).toHaveLength(2);
     expect(splitStatements("insert into t select x as format from s; select 2", "clickHouse")).toHaveLength(2);
-    expect(splitStatements("with a as (select 1) insert into t select * from a format JSON; select 2", "clickHouse")).toHaveLength(2);
+    // The server reads (and, without input(), drops) data there: `; select 2` is data
+    // (clickhouseCorpus.json, group insert).
+    expect(splitStatements("with a as (select 1) insert into t select * from a format JSON; select 2", "clickHouse")).toHaveLength(1);
+    expect(splitStatements("insert into t select 1 format CSV\nx; select 2", "clickHouse")).toHaveLength(1);
   });
 
   test("INSERT … FORMAT Values ends at its ; like VALUES", () => {
@@ -107,12 +139,6 @@ describe("ClickHouse text handling (minimal; Task 11 completes it)", () => {
     expect(splitStatements("SELECT $tag$; DROP TABLE t; $TAG$ ; $tag$; SELECT 2", "clickHouse")).toHaveLength(2);
     // No escapes inside a heredoc.
     expect(splitStatements("SELECT $$a\\$$; SELECT 2", "clickHouse")).toHaveLength(2);
-  });
-
-  test("no LIMIT is added until Task 11 places it", () => {
-    for (const q of ["select * from t", "select * from t format JSON", "select * from (select 1) settings a = 1"]) {
-      expect(applyAutoLimit(q, "clickHouse", 100), q).toBe(q);
-    }
   });
 });
 

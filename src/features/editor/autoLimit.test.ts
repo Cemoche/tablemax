@@ -320,3 +320,85 @@ describe("SQL Server: an automatic TOP, never a LIMIT (T-SQL has none)", () => {
     expect(applyAutoLimit("select a from t", "sqlServer", 100000)).toBe("select TOP (100000) a from t");
   });
 });
+
+describe("ClickHouse: LIMIT before SETTINGS and FORMAT (server-checked cases: clickhouseCorpus.json)", () => {
+  const ch = (sql: string) => applyAutoLimit(sql, "clickHouse", 300);
+  const same = (sql: string) => expect(ch(sql), sql).toBe(sql);
+
+  test("auto_limit_before_settings_and_format", () => {
+    expect(ch("SELECT * FROM t SETTINGS max_threads = 1")).toBe("SELECT * FROM t LIMIT 300 SETTINGS max_threads = 1");
+    expect(ch("SELECT * FROM t FORMAT JSON")).toBe("SELECT * FROM t LIMIT 300 FORMAT JSON");
+    expect(ch("SELECT * FROM t FORMAT JSON SETTINGS a = 1;")).toBe("SELECT * FROM t LIMIT 300 FORMAT JSON SETTINGS a = 1;");
+    expect(ch("SELECT * FROM t SETTINGS a = 1 FORMAT JSON")).toBe("SELECT * FROM t LIMIT 300 SETTINGS a = 1 FORMAT JSON");
+    expect(ch("SELECT * FROM t INTO OUTFILE 'f' FORMAT CSV")).toBe("SELECT * FROM t LIMIT 300 INTO OUTFILE 'f' FORMAT CSV");
+    expect(ch("SELECT * FROM t OFFSET 10")).toBe("SELECT * FROM t LIMIT 300 OFFSET 10");
+    expect(ch("SELECT * FROM t -- note")).toBe("SELECT * FROM t LIMIT 300 -- note");
+    expect(ch("WITH x AS (SELECT 1 LIMIT 5) SELECT * FROM x")).toBe("WITH x AS (SELECT 1 LIMIT 5) SELECT * FROM x LIMIT 300");
+    // In a subquery, a SETTINGS, FORMAT or LIMIT is not the statement's.
+    expect(ch("SELECT * FROM (SELECT * FROM t LIMIT 5 SETTINGS a = 1)")).toBe(
+      "SELECT * FROM (SELECT * FROM t LIMIT 5 SETTINGS a = 1) LIMIT 300",
+    );
+  });
+
+  test("names spelled like clauses are names", () => {
+    expect(ch("SELECT format FROM t")).toBe("SELECT format FROM t LIMIT 300");
+    expect(ch("SELECT a FROM t ORDER BY format FORMAT CSV")).toBe("SELECT a FROM t ORDER BY format LIMIT 300 FORMAT CSV");
+    expect(ch("SELECT settings FROM t WHERE settings = 1")).toBe("SELECT settings FROM t WHERE settings = 1 LIMIT 300");
+    expect(ch("SELECT format('{}', a) FROM t")).toBe("SELECT format('{}', a) FROM t LIMIT 300");
+    expect(ch("SELECT a AS format FROM t FORMAT CSV")).toBe("SELECT a AS format FROM t LIMIT 300 FORMAT CSV");
+    expect(ch("WITH 1 AS limit SELECT a + limit FROM t")).toBe("WITH 1 AS limit SELECT a + limit FROM t LIMIT 300");
+    expect(ch("SELECT t.offset FROM t")).toBe("SELECT t.offset FROM t LIMIT 300");
+    // Strings, quoted names, comments and heredocs are never clauses.
+    expect(ch("SELECT 'limit 1', `format`, $$ SETTINGS a = 1 $$ FROM t # FORMAT JSON")).toBe(
+      "SELECT 'limit 1', `format`, $$ SETTINGS a = 1 $$ FROM t LIMIT 300 # FORMAT JSON",
+    );
+    // When it cannot be told, nothing is added.
+    same("SELECT DISTINCT format JSON");
+    same("SELECT a FROM t GROUP BY ALL OFFSET 5");
+    same("SELECT a FROM t GROUP BY ALL limit");
+    expect(ch("SELECT limit FROM t")).toBe("SELECT limit FROM t LIMIT 300");
+  });
+
+  test("auto_limit_ignores_limit_by", () => {
+    expect(ch("SELECT * FROM t LIMIT 2 BY a")).toBe("SELECT * FROM t LIMIT 2 BY a LIMIT 300");
+    expect(ch("SELECT * FROM t LIMIT 1 OFFSET 1 BY a, b FORMAT CSV")).toBe("SELECT * FROM t LIMIT 1 OFFSET 1 BY a, b LIMIT 300 FORMAT CSV");
+    expect(ch("SELECT * FROM t LIMIT 1, 2 BY a SETTINGS x = 1")).toBe("SELECT * FROM t LIMIT 1, 2 BY a LIMIT 300 SETTINGS x = 1");
+    same("SELECT * FROM t LIMIT 2 BY a LIMIT 10");
+  });
+
+  test("auto_limit_keeps_existing_limit_and_skips_writes", () => {
+    same("SELECT * FROM t LIMIT 10");
+    same("SELECT * FROM t LIMIT 10, 20");
+    same("SELECT * FROM t LIMIT 10 OFFSET 20 FORMAT CSV");
+    same("SELECT * FROM t ORDER BY a LIMIT 10 WITH TIES");
+    same("SELECT * FROM t LIMIT {n:UInt32}");
+    same("SELECT TOP 10 * FROM t");
+    same("SELECT * FROM t ORDER BY a OFFSET 5 ROWS FETCH FIRST 10 ROWS ONLY");
+    same("SELECT * FROM t OFFSET 5 ROWS");
+    // A trailing LIMIT would cut the last SELECT only.
+    same("SELECT 1 UNION ALL SELECT 2");
+    same("SELECT 1 EXCEPT SELECT 2");
+    // Not a SELECT.
+    for (const sql of [
+      "INSERT INTO t SELECT * FROM s",
+      "EXPLAIN SELECT * FROM t",
+      "SHOW TABLES",
+      "DESCRIBE TABLE t",
+      "EXISTS TABLE t",
+      "ALTER TABLE t DELETE WHERE 1",
+      "WITH x AS (SELECT 1) INSERT INTO t SELECT * FROM x",
+    ]) {
+      same(sql);
+    }
+    // Anything the scanner cannot vouch for.
+    same("SELECT 'unterminated");
+    same("SELECT 1 /* open");
+    same("SELECT (1");
+    same("SELECT 1; SELECT 2");
+  });
+
+  test("the SAMPLE clause's OFFSET is the sample's", () => {
+    expect(ch("SELECT * FROM t SAMPLE 1/10 OFFSET 1/2 WHERE a")).toBe("SELECT * FROM t SAMPLE 1/10 OFFSET 1/2 WHERE a LIMIT 300");
+    expect(ch("SELECT * EXCEPT (b) FROM t")).toBe("SELECT * EXCEPT (b) FROM t LIMIT 300");
+  });
+});

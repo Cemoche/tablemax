@@ -796,3 +796,43 @@ test("property: one megabyte of hostile T-SQL is read in linear time", () => {
   expect(splitBatches(fill("select 1\nGO\n")).batches).toHaveLength(Math.ceil(MB / 12));
   expect(splitBatches(fill("x\nGO 1000\n")).error).toBe(strings.sqlServer.editor.tooManyBatches);
 }, 600_000);
+
+test("splits_clickhouse_statements", () => {
+  const ch = (sql: string) => texts(sql, "clickHouse");
+  // Strings with escapes, line comments of every kind, heredocs: their `;` never cut.
+  expect(ch("select 'a\\';b'; select 2")).toEqual(["select 'a\\';b'", "select 2"]);
+  expect(ch("select 1 # a;b\n; select 2 // c;d\n; select 3 #!e;f\n")).toEqual([
+    "select 1 # a;b",
+    "select 2 // c;d",
+    "select 3 #!e;f",
+  ]);
+  expect(ch("select $x$a;b$x$; select $1$c;d$1$; select 3")).toEqual(["select $x$a;b$x$", "select $1$c;d$1$", "select 3"]);
+  expect(ch("select {p:Enum8('a;b' = 1)}; select 2")).toEqual(["select {p:Enum8('a;b' = 1)}", "select 2"]);
+  // The server's own reading, not lang-sql's: `#x` and `a$x$` hide nothing.
+  expect(ch("select 1 #x; select 2")).toEqual(["select 1 #x", "select 2"]);
+  expect(ch("select a$x$; select 2; select $x$")).toEqual(["select a$x$", "select 2", "select $x$"]);
+  // A number then a heredoc, `1e-` then `-`: what the server reads.
+  expect(ch("select 1$x$; drop table t; $x$")).toEqual(["select 1$x$; drop table t; $x$"]);
+  expect(ch("select 1e--; drop table t\n; select 2")).toEqual(["select 1e--", "drop table t", "select 2"]);
+});
+
+test("ClickHouse: what is not closed keeps the rest of the text in one statement", () => {
+  for (const tail of ["'a\\'", "`a", '"a', "/* /* */", "x'4g'", "$x$a", "$$a"]) {
+    const sql = `select 1; select ${tail}; drop table t; select 2`;
+    expect(texts(sql, "clickHouse"), sql).toEqual(["select 1", `select ${tail}; drop table t; select 2`]);
+  }
+});
+
+test("ClickHouse: INSERT data after FORMAT <name> is never split, before or after the SELECT", () => {
+  const ch = (sql: string) => texts(sql, "clickHouse");
+  expect(ch('insert into t format "CSV"\n\'a;b\';drop table t')).toHaveLength(1);
+  expect(ch("insert into t format -- c\nCSV x;drop table t")).toHaveLength(1);
+  expect(ch("insert into t select a from input('a String') format CSV\nx;drop table t")).toHaveLength(1);
+  expect(ch("insert into t select x from s format CSV\n; drop table t")).toHaveLength(1);
+  // A name, not the clause: the text splits at its `;`.
+  expect(ch("insert into t select format from s; select 2")).toHaveLength(2);
+  expect(ch("insert into t select s.format from s; select 2")).toHaveLength(2);
+  expect(ch("insert into format format CSV\nx;y")).toEqual(["insert into format format CSV\nx;y"]);
+  // VALUES rows end at their `;`.
+  expect(ch("insert into t values ('a;b'), ($$c;d$$); select 2")).toEqual(["insert into t values ('a;b'), ($$c;d$$)", "select 2"]);
+});
