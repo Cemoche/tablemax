@@ -71,7 +71,9 @@ fn ident(d: Dialect, s: &str) -> String {
 }
 
 /// What a test leaves on a server, undone in reverse order on a new connection when the
-/// test ends, also after a failed assertion.
+/// test ends, also after a failed assertion. Each statement waits at most a few seconds for
+/// a lock: after a failure, a session of the test (its runtime blocked by this drop) may
+/// still hold one, and the cleanup must not wait for it forever.
 struct Cleanup {
     params: ConnectParams,
     sql: Vec<String>,
@@ -90,6 +92,11 @@ impl Drop for Cleanup {
                 if let Ok(any) = driver::connect(&params).await
                     && let Ok(s) = any.sql()
                 {
+                    let bound = match s.dialect() {
+                        Dialect::Postgres => "SET lock_timeout = '5s'",
+                        _ => "SET SESSION lock_wait_timeout = 5, innodb_lock_wait_timeout = 5",
+                    };
+                    let _ = s.execute(bound).await;
                     for stmt in &sql {
                         let _ = s.execute(stmt).await;
                     }
@@ -330,37 +337,37 @@ impl Fx {
         }
     }
 
-    /// Whether another session runs a statement whose text contains `needle`; with
-    /// `lock`, only one waiting for a lock (PostgreSQL; on MySQL and MariaDB a statement
-    /// still in the process list is still running).
-    async fn running(&self, needle: &str, lock: bool) -> bool {
-        let sql = if self.pg() {
-            let wait = if lock {
-                " AND wait_event_type = 'Lock'"
-            } else {
-                ""
-            };
-            format!(
+    /// Whether the server-side session `id` (`browse_id`) waits for a row lock (`lock`), or
+    /// runs a statement. Found by its id, not by its text: a prepared statement's text is
+    /// not shown the same way everywhere.
+    async fn busy(&self, id: &str, lock: bool) -> bool {
+        let sql = match (self.pg(), lock) {
+            (true, true) => format!(
                 "SELECT count(*)::text FROM pg_catalog.pg_stat_activity \
-                 WHERE state = 'active' AND pid <> pg_backend_pid(){wait} \
-                 AND query LIKE '%{needle}%' AND query NOT LIKE '%pg_stat_activity%'"
-            )
-        } else {
-            format!(
+                 WHERE pid = {id} AND wait_event_type = 'Lock'"
+            ),
+            (true, false) => format!(
+                "SELECT count(*)::text FROM pg_catalog.pg_stat_activity \
+                 WHERE pid = {id} AND state = 'active'"
+            ),
+            (false, true) => format!(
+                "SELECT COUNT(*) FROM information_schema.INNODB_TRX \
+                 WHERE trx_mysql_thread_id = {id} AND trx_state = 'LOCK WAIT'"
+            ),
+            (false, false) => format!(
                 "SELECT COUNT(*) FROM information_schema.PROCESSLIST \
-                 WHERE ID <> CONNECTION_ID() AND INFO LIKE '%{needle}%' \
-                 AND INFO NOT LIKE '%PROCESSLIST%'"
-            )
+                 WHERE ID = {id} AND COMMAND <> 'Sleep'"
+            ),
         };
         self.scalar(&sql).await != "0"
     }
 
-    async fn until_running(&self, needle: &str, lock: bool) {
+    async fn until_busy(&self, id: &str, lock: bool) {
         let deadline = tokio::time::Instant::now() + WAIT;
-        while !self.running(needle, lock).await {
+        while !self.busy(id, lock).await {
             assert!(
                 tokio::time::Instant::now() < deadline,
-                "{:?}: {needle} never ran",
+                "{:?}: session {id} never got busy (lock: {lock})",
                 self.kind
             );
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -728,6 +735,7 @@ async fn a_users_cancel_never_reaches_the_commit_it_waits_behind() {
             schema: Some(schema.clone()),
             name: table.clone(),
         };
+        let browse = fx.browse_id(&ws).await;
         // Someone else holds row 1: the commit waits for it, holding the connection.
         fx.run(if fx.pg() {
             "BEGIN"
@@ -746,7 +754,7 @@ async fn a_users_cancel_never_reaches_the_commit_it_waits_behind() {
                 mgr.changes_apply(&ws, &obj, &[change], false).await
             }
         });
-        fx.until_running(&table, true).await;
+        fx.until_busy(&browse, true).await;
 
         let list = tokio::spawn({
             let (mgr, ws) = (fx.mgr.clone(), ws.clone());
@@ -824,12 +832,12 @@ async fn closing_or_reconnecting_ends_a_read_in_flight() {
         let ws = fx.workspace(None, None).await;
         for close in [false, true] {
             // Something long holds the browse connection (a page, a count…).
-            let needle = format!("tmx_hold_{}", fx.tag);
+            let id = fx.browse_id(&ws).await;
             let sleep = if fx.pg() { "pg_sleep(20)" } else { "SLEEP(20)" };
             let hold = tokio::spawn({
-                let (browse, needle) = (fx.mgr.browse(&ws).await.unwrap(), needle.clone());
+                let browse = fx.mgr.browse(&ws).await.unwrap();
                 let stmt = Statement {
-                    sql: format!("SELECT {sleep} AS {needle}"),
+                    sql: format!("SELECT {sleep}"),
                     params: vec![],
                 };
                 async move {
@@ -838,7 +846,7 @@ async fn closing_or_reconnecting_ends_a_read_in_flight() {
                         .await;
                 }
             });
-            fx.until_running(&needle, false).await;
+            fx.until_busy(&id, false).await;
             let list = tokio::spawn({
                 let (mgr, ws) = (fx.mgr.clone(), ws.clone());
                 async move { mgr.users_list(&ws).await }
