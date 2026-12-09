@@ -8,7 +8,8 @@
  * (`close_gate.rs`).
  *
  * The labels, the action ids and the keys the menu takes are in `macos-menu.json`, read by
- * Rust too. Outside Tauri (`pnpm web`, tests) nothing is listened to.
+ * Rust too. The page sees a ⌘ key before the menu and the menu only gets the keys the page
+ * did not cancel, so no default shortcut may be one of the menu's keys (macosMenu.test.ts). Outside Tauri (`pnpm web`, tests) nothing is listened to.
  */
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import type { KeymapActionId } from "./keymapRegistry";

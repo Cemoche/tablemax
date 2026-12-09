@@ -40,8 +40,10 @@ const sorted = (spec: string) => {
 };
 
 test("menu_accelerators_never_shadow_a_mac_default: no action's macOS default or alternate is a key of the menu", () => {
-  // A key of the native menu never reaches the page on macOS: an action bound to it by
-  // default would be dead there.
+  // On macOS the page sees a ⌘ key before the menu does, and the menu only gets the keys
+  // the page did not cancel (wry hands them to WebKit first). A shortcut cancels its key:
+  // an action bound by default to a key of the menu would take it from the menu, and ⌘Q
+  // would stop quitting, ⌘H hiding, ⌘M minimizing.
   const taken = new Set(menu.accelerators.map(sorted));
   expect(taken.size).toBe(menu.accelerators.length);
   for (const action of KEYMAP_ACTIONS) {
