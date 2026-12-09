@@ -651,7 +651,8 @@ async fn expression_default_round_trip() {
             fx.line("t", "ts").await,
             fx.line("t", "n").await,
         ];
-        assert!(lines[0].contains("lower("), "{lines:?}");
+        // MySQL keeps `lower(…)`, MariaDB prints `lcase(…)`.
+        assert!(lines[0].contains("'ABC')"), "{lines:?}");
         assert!(lines[1].to_ascii_lowercase().contains("current_timestamp(3)"), "{lines:?}");
         fx.applied(
             "t",
@@ -836,8 +837,8 @@ async fn several_statements_report_what_stayed_applied() {
         let table = format!("`{}`.`t`", fx.db);
         let two = |notes: Vec<DdlNote>| DdlPlan {
             statements: vec![
-                format!("ALTER TABLE {table} ADD COLUMN x int"),
-                format!("ALTER TABLE {table} ADD UNIQUE INDEX ua (a)"),
+                format!("ALTER TABLE {table} ADD COLUMN `x` int NULL"),
+                format!("ALTER TABLE {table} ADD UNIQUE INDEX `ua` (`a`)"),
             ],
             transactional: false,
             notes,
