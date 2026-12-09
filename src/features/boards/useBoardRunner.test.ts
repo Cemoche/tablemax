@@ -447,6 +447,31 @@ test("confirmation_required_pauses_the_board", async () => {
   expect(result.current).toMatchObject({ blocked: null, paused: false, pendingConfirm: [] });
 });
 
+test("what unblocks the board does not end a pause the user set", async () => {
+  const b = board("b1", [widget("a", "select 1", 1)]);
+  const { result } = mount({ board: b });
+  act(() => result.current.start());
+  await settle();
+  // The user pauses while a query is in flight; that query then asks for a confirmation.
+  const slow = deferred<StatementOutcome>();
+  vi.mocked(ipc.boardQuery).mockReturnValueOnce(slow.promise);
+  await advance(SEC);
+  act(() => result.current.setPaused(true));
+  await act(async () => slow.reject({ kind: "confirmationRequired", message: "0" }));
+  await settle();
+  expect(result.current).toMatchObject({ blocked: "confirm", paused: true });
+
+  // Confirmed: no longer blocked, still paused, nothing sent.
+  act(() => result.current.confirm(["select 1"]));
+  await advance(HOUR);
+  expect(result.current).toMatchObject({ blocked: null, paused: true, started: true });
+  expect(queries()).toHaveLength(2);
+  act(() => result.current.setPaused(false));
+  await settle();
+  expect(queries()[2]).toEqual(["s1", "select 1", true]);
+
+});
+
 test("refresh_time_samples_append_and_cap", async () => {
   let n = 0;
   vi.mocked(ipc.boardQuery).mockImplementation((_session, sql) => {

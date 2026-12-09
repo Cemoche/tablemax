@@ -227,3 +227,89 @@ async fn mysql_compound_procedure_runs_through_execute_batch() {
         m.mgr.close_workspace(&ws.workspace_id).await.unwrap();
     }
 }
+
+/// A CALL's result sets reach the SQL tab through `execute_batch` (#36): every set in its
+/// `StatementFinished` outcome, and the sets a failing procedure sent before its error in
+/// its `StatementFailed` event, which still stops the batch.
+#[tokio::test]
+async fn mysql_call_sets_reach_execute_batch_events() {
+    let m = manager();
+    for (i, url) in mysql_urls().into_iter().enumerate() {
+        let kind = kind_for(i);
+        let params = params_from_url(&url, kind);
+        let db = unique_schema();
+        let admin = connect_mysql(&params).await.unwrap();
+        admin
+            .execute(&format!("CREATE DATABASE `{db}`"))
+            .await
+            .unwrap();
+        admin
+            .execute(&format!(
+                "CREATE PROCEDURE `{db}`.two_sets() BEGIN SELECT 1 AS a; SELECT 2 AS b; END"
+            ))
+            .await
+            .unwrap();
+        admin
+            .execute(&format!(
+                "CREATE PROCEDURE `{db}`.set_then_fail() BEGIN SELECT 1 AS a; \
+                 SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'boom'; END"
+            ))
+            .await
+            .unwrap();
+        admin.close().await.unwrap();
+        let _guard = DropDb {
+            params,
+            name: db.clone(),
+        };
+        let id = save(&m, &url, kind, &db).await;
+        let ws = m.mgr.open_workspace(&id, None, None, None).await.unwrap();
+        let sid = m.mgr.open_sql_session(&ws.workspace_id).await.unwrap();
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink = {
+            let events = events.clone();
+            move |e: ExecEvent| match e {
+                ExecEvent::StatementFinished { index, outcome } => {
+                    events.lock().unwrap().push((index, Ok(outcome)))
+                }
+                ExecEvent::StatementFailed {
+                    index,
+                    error,
+                    received,
+                } => events.lock().unwrap().push((index, Err((error, received)))),
+                _ => {}
+            }
+        };
+        let statements = ["CALL two_sets()", "CALL set_then_fail()", "SELECT 3"]
+            .map(String::from)
+            .to_vec();
+        m.mgr
+            .execute_batch(&sid, statements, true, sink)
+            .await
+            .unwrap();
+        let got = std::mem::take(&mut *events.lock().unwrap());
+        assert_eq!(got.len(), 2, "{url}: the batch stops at the error: {got:?}");
+        match &got[0] {
+            (0, Ok(out)) => {
+                assert_eq!(out.result.as_ref().unwrap().rows, [[CellValue::Int(1)]]);
+                assert_eq!(out.more.len(), 1, "{url}");
+                assert_eq!(out.more[0].rows, [[CellValue::Int(2)]]);
+            }
+            other => panic!("{url}: {other:?}"),
+        }
+        match &got[1] {
+            (1, Err((error, Some(received)))) => {
+                assert_eq!(error.kind, ErrorKind::Query, "{url}");
+                assert!(error.message.contains("boom"), "{url}: {error:?}");
+                assert_eq!(
+                    received.result.as_ref().unwrap().rows,
+                    [[CellValue::Int(1)]]
+                );
+                assert!(received.more.is_empty(), "{url}");
+            }
+            other => panic!("{url}: {other:?}"),
+        }
+        m.mgr.close_sql_session(&sid).await.unwrap();
+        m.mgr.close_workspace(&ws.workspace_id).await.unwrap();
+    }
+}

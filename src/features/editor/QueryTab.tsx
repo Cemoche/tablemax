@@ -9,7 +9,6 @@ import { ariaShortcut, formatShortcut } from "../../lib/platform";
 import { strings } from "../../lib/strings";
 import { tip } from "../../lib/tooltip";
 import { autoLimitTexts, limitMenuValues, useAutoLimit, useAutoLimitOf } from "../../stores/autoLimit";
-import { useCatalog } from "../../stores/catalog";
 import { useChrome } from "../../stores/chrome";
 import { buildGridModel } from "../grid/editModel";
 import { MenuButton } from "../grid/MenuButton";
@@ -22,7 +21,7 @@ import { runHasResults, useQueryRuns } from "../../stores/queryRuns";
 import { useSavedQueries } from "../../stores/savedQueries";
 import { useSettings } from "../../stores/settings";
 import { type Tab, type Workspace, capabilitiesOf, sqlDialect, useWorkspaces } from "../../stores/workspaces";
-import { buildCompletionSource } from "./completion";
+import { useCatalogCompletion } from "./useCatalogCompletion";
 import { ConfirmDialog, NameDialog } from "./Dialogs";
 import { runEditorCommand } from "./editorCommands";
 import { changesSchema } from "./schemaChange";
@@ -138,25 +137,9 @@ export function QueryTab({ workspace, tab }: Props) {
     return () => clearTimeout(t);
   }, [running, connectionId]);
 
-  // Completion catalog of the current schema (loaded once per schema by the store); other
-  // schemas already in the store are offered as `schema.table`.
-  const { status, currentSchema: schema, database, schemas } = workspace;
-  useEffect(() => {
-    if (status === "connected") void useCatalog.getState().ensureCatalog(wsId, schema);
-  }, [wsId, schema, status, database]);
-  const wsCatalogs = useCatalog((s) => s.catalogs[wsId]);
-  const completionSource = useMemo(() => {
-    const key = schema ?? "";
-    const others = Object.entries(wsCatalogs ?? {})
-      .filter(([k]) => k !== key)
-      .map(([, e]) => e.catalog);
-    return buildCompletionSource(wsCatalogs?.[key]?.catalog ?? null, dialect, {
-      otherCatalogs: others,
-      schemas,
-      loadSchema: (s) =>
-        status === "connected" ? useCatalog.getState().ensureCatalog(wsId, s) : Promise.resolve(null),
-    });
-  }, [wsCatalogs, schema, schemas, dialect, status, wsId]);
+  // Completion catalog of the current schema; other schemas already in the store are
+  // offered as `schema.table`.
+  const completionSource = useCatalogCompletion(workspace);
 
   const env = useLiveEnv(workspace);
 

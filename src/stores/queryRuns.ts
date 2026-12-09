@@ -4,6 +4,7 @@ import type { AppError, ErrorKind, ExecEvent, StatementOutcome } from "../lib/ty
 export interface StatementResult {
   /** Index within the batch that was sent (0-based). */
   index: number;
+  /** What the statement returned; for the statement the run failed at, the sets it sent before its error. */
   outcome: StatementOutcome;
 }
 
@@ -76,6 +77,10 @@ export const useQueryRuns = create<QueryRunsState>((set) => {
           case "statementFailed":
             return {
               ...r,
+              // The sets a procedure sent before its error are shown with it (#36).
+              results: e.data.received
+                ? [...r.results, { index: e.data.index, outcome: e.data.received }]
+                : r.results,
               error: { index: e.data.index, kind: e.data.error.kind, message: e.data.error.message },
             };
           case "batchFinished":

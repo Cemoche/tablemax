@@ -154,12 +154,16 @@ export function SavedQueries({ workspace }: { workspace: Workspace }) {
           label={S.menuLabel}
           anchor={menu.anchor}
           items={menuItems(menu.name)}
-          onClose={(reason) => {
+          onClose={(reason, pressed) => {
             setMenu(null);
             const { trigger } = menu;
-            restoreFocusOnClose(reason, () => {
-              if (trigger.isConnected) trigger.focus();
-            });
+            restoreFocusOnClose(
+              reason,
+              () => {
+                if (trigger.isConnected) trigger.focus();
+              },
+              pressed,
+            );
           }}
         />
       )}
