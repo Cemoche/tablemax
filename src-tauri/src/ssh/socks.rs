@@ -15,6 +15,10 @@
 //! - only does `CONNECT`, and only to the tunnel's own target: the address in the request
 //!   is read and ignored, so even with the secret this is not a proxy to anywhere else;
 //! - bounds the handshake in time and in number, so idle connections cannot pile up;
+//! - retries a failing `accept` (out of file descriptors…) a few times, waiting longer each
+//!   time (`relay::AcceptRetry`), then stops accepting and says why: the tunnel then
+//!   reads as dead ([`super::tunnel::SshTunnel::is_alive`]), so the workspace opens a new
+//!   one, and the reason is the error of whoever asks for the hop;
 //! - keeps its port until the tunnel is dropped, which the driver's session waits for
 //!   (it holds the tunnel): once the tunnel is closed everything that connects is
 //!   dropped, but no other program can take the port and pose as the server to a driver
@@ -34,7 +38,7 @@
 //! - Another program can keep connecting: each connection costs one look at this
 //!   process's sockets before it is dropped, which delays the driver's own connections.
 use std::net::{Ipv4Addr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -45,6 +49,7 @@ use tokio::task::{JoinHandle, JoinSet};
 use super::tunnel::Forward;
 use crate::error::{AppError, AppResult, ErrorKind};
 use crate::peer;
+use crate::relay::{AcceptNext, AcceptRetry};
 use crate::traffic::forward;
 
 /// A client has this long to authenticate and send its request.
@@ -107,7 +112,11 @@ fn new_secret() -> String {
 }
 
 impl SocksServer {
-    pub(super) async fn start(target: Forward) -> AppResult<SocksServer> {
+    /// Serves `target`; `failure` is set if the hop stops accepting connections.
+    pub(super) async fn start(
+        target: Forward,
+        failure: Arc<OnceLock<AppError>>,
+    ) -> AppResult<SocksServer> {
         let io_err = |e: std::io::Error| {
             AppError::new(
                 ErrorKind::Io,
@@ -125,7 +134,12 @@ impl SocksServer {
             user: USER.into(),
             password: new_secret(),
         };
-        let task = tokio::spawn(serve(listener, target, hop.password.as_str().into()));
+        let task = tokio::spawn(serve(
+            listener,
+            target,
+            hop.password.as_str().into(),
+            failure,
+        ));
         Ok(SocksServer { hop, task })
     }
 
@@ -134,13 +148,20 @@ impl SocksServer {
     }
 }
 
-async fn serve(listener: TcpListener, target: Forward, secret: Arc<str>) {
+async fn serve(
+    listener: TcpListener,
+    target: Forward,
+    secret: Arc<str>,
+    failure: Arc<OnceLock<AppError>>,
+) {
     let handshakes = Arc::new(Semaphore::new(MAX_HANDSHAKES));
     let mut clients = JoinSet::new();
+    let mut retry = AcceptRetry::default();
     loop {
         tokio::select! {
             accepted = listener.accept() => match accepted {
                 Ok((sock, _)) => {
+                    retry.accepted();
                     // A closed tunnel leads nowhere; and too many clients that have not
                     // authenticated yet: closed unread.
                     if target.is_closed() {
@@ -154,12 +175,29 @@ async fn serve(listener: TcpListener, target: Forward, secret: Arc<str>) {
                         clients.spawn(client(sock, permit, target.clone(), secret.clone()));
                     }
                 }
-                // Per-connection failures (e.g. too many open files): back off a little.
-                Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+                Err(e) => match retry.failed(&e) {
+                    AcceptNext::Now => {}
+                    AcceptNext::After(wait) => tokio::time::sleep(wait).await,
+                    AcceptNext::GiveUp => {
+                        let _ = failure.set(AppError::new(
+                            ErrorKind::Connection,
+                            format!(
+                                "the SSH tunnel's local end for MongoDB stopped accepting \
+                                 connections: {e}"
+                            ),
+                        ));
+                        break;
+                    }
+                },
             },
             Some(_) = clients.join_next(), if !clients.is_empty() => {}
         }
     }
+    // The port stays this hop's until the tunnel is dropped (the task is aborted then);
+    // the connections already through it go on.
+    while clients.join_next().await.is_some() {}
+    std::future::pending::<()>().await;
+    drop(listener);
 }
 
 async fn client(

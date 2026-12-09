@@ -15,6 +15,16 @@
 //! secret is sent: unknown keys are only trusted when the user confirmed the exact
 //! fingerprint; a changed or unverifiable key always blocks the connection.
 //!
+//! Opening a tunnel (TCP connect, key exchange, authentication) has one deadline,
+//! [`HANDSHAKE_TIMEOUT`]; an opening that is abandoned, at the deadline or because its
+//! caller stopped waiting, leaves no connection behind. The files it reads (private key,
+//! `known_hosts`) are read off the async runtime, bounded in size.
+//!
+//! With the agent, every key it holds is offered in turn (at most [`MAX_AGENT_KEYS`]),
+//! including after one it could not sign with; a server that closes the connection after
+//! too many refused keys is said as such. Authentication never moves to another method
+//! than the configured one.
+//!
 //! The bytes of every channel are counted, in each direction, into the tunnel's
 //! [`Traffic`] (the workspace's, #112): the database protocol's bytes, not the SSH overhead.
 //!
@@ -22,23 +32,38 @@
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use russh::client::{self, AuthResult, Handle, Msg};
 use russh::keys::agent::AgentIdentity;
-use russh::keys::{PrivateKey, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
+use russh::keys::{HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate};
 use russh::{ChannelStream, Disconnect};
+use tokio::net::TcpStream;
 
 use super::agent::{DynAgent, connect_agent};
 use super::known_hosts::{HostKeyVerdict, KnownHosts, preferred_host_key_algorithms};
 use super::socks::{SocksHop, SocksServer};
 use crate::error::{AppError, AppResult, ErrorKind};
+use crate::manager::blocking;
 use crate::traffic::{Counted, Traffic};
 
-/// TCP connect + SSH key exchange must finish within this delay; so must each channel
-/// (the SSH server reaching the database host).
+/// Each channel (the SSH server reaching the database host) must open within this delay.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// TCP connect, banner, key exchange and authentication together must finish within this
+/// delay, or the attempt is abandoned: "the SSH server did not answer in time"
+/// (Connection), or "ssh agent did not answer in time" (Auth) when the agent was signing.
+/// Below the manager's `SSH_OPEN_TIMEOUT`, which also covers reading the secret and
+/// `~/.ssh/config`, so this more precise error is the one the user sees.
+pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Most keys of the agent offered to the server, in the agent's order. Servers stop
+/// earlier anyway (OpenSSH's `MaxAuthTries` is 6 by default).
+pub const MAX_AGENT_KEYS: usize = 16;
+
+/// A private key file larger than this is not read: real keys take a few KiB.
+const KEY_FILE_MAX: u64 = 1024 * 1024;
 
 /// One connection to the tunnel's target: an SSH channel, its bytes counted.
 pub type TunnelStream = Counted<ChannelStream<Msg>>;
@@ -116,28 +141,34 @@ fn host_label(host: &str, port: u16) -> String {
 }
 
 impl TunnelHandler {
-    fn decide(&self, server: &PublicKeyOrCertificate) -> Result<(), AppError> {
-        let label = || host_label(&self.host, self.port);
+    /// Reads and writes the `known_hosts` files: off the async runtime.
+    async fn decide(&self, server: &PublicKeyOrCertificate) -> Result<(), AppError> {
         // For a host certificate only the underlying key is pinned (no CA trust).
         let key = server.public_key();
-        match self.known_hosts.verify(&self.host, self.port, &key) {
-            HostKeyVerdict::Known => Ok(()),
-            HostKeyVerdict::Unknown { fingerprint }
-                if self.accept_fingerprint.as_deref() == Some(fingerprint.as_str()) =>
-            {
-                self.known_hosts.trust(&self.host, self.port, &key)
+        let (known_hosts, host, port) = (self.known_hosts.clone(), self.host.clone(), self.port);
+        let accept = self.accept_fingerprint.clone();
+        blocking(move || {
+            let label = || host_label(&host, port);
+            match known_hosts.verify(&host, port, &key) {
+                HostKeyVerdict::Known => Ok(()),
+                HostKeyVerdict::Unknown { fingerprint }
+                    if accept.as_deref() == Some(fingerprint.as_str()) =>
+                {
+                    known_hosts.trust(&host, port, &key)
+                }
+                HostKeyVerdict::Unknown { fingerprint } => {
+                    Err(AppError::new(ErrorKind::HostKeyUnknown, fingerprint).with_host(label()))
+                }
+                HostKeyVerdict::Changed { fingerprint } => {
+                    Err(AppError::new(ErrorKind::HostKeyChanged, fingerprint).with_host(label()))
+                }
+                HostKeyVerdict::Unverifiable { reason } => Err(AppError::new(
+                    ErrorKind::Connection,
+                    format!("cannot verify the SSH host key: {reason}"),
+                )),
             }
-            HostKeyVerdict::Unknown { fingerprint } => {
-                Err(AppError::new(ErrorKind::HostKeyUnknown, fingerprint).with_host(label()))
-            }
-            HostKeyVerdict::Changed { fingerprint } => {
-                Err(AppError::new(ErrorKind::HostKeyChanged, fingerprint).with_host(label()))
-            }
-            HostKeyVerdict::Unverifiable { reason } => Err(AppError::new(
-                ErrorKind::Connection,
-                format!("cannot verify the SSH host key: {reason}"),
-            )),
-        }
+        })
+        .await
     }
 }
 
@@ -148,7 +179,7 @@ impl client::Handler for TunnelHandler {
         &mut self,
         server: &PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
-        match self.decide(server) {
+        match self.decide(server).await {
             Ok(()) => Ok(true),
             Err(e) => {
                 *self.refusal.lock().unwrap_or_else(|p| p.into_inner()) = Some(e);
@@ -166,18 +197,24 @@ enum Credentials {
     Agent(DynAgent),
 }
 
+/// Reads and decodes the key at `path` (blocking: see [`credentials`]), the file read
+/// once, at most [`KEY_FILE_MAX`] bytes, never from a FIFO or a directory.
 fn load_key(path: &Path, passphrase: Option<&str>) -> AppResult<PrivateKey> {
     let passphrase = passphrase.filter(|p| !p.is_empty());
-    match russh::keys::load_secret_key(path, passphrase) {
-        Ok(key) => Ok(key),
-        Err(russh::keys::Error::KeyIsEncrypted) => Err(auth_err("ssh passphrase required")),
-        Err(russh::keys::Error::IO(e)) => Err(AppError::new(
+    let cannot_read = |e: &dyn std::fmt::Display| {
+        AppError::new(
             ErrorKind::Io,
             format!("cannot read SSH key {}: {e}", path.display()),
-        )),
+        )
+    };
+    let text = super::read_text_file(path, KEY_FILE_MAX).map_err(|e| cannot_read(&e))?;
+    match russh::keys::decode_secret_key(&text, passphrase) {
+        Ok(key) => Ok(key),
+        Err(russh::keys::Error::KeyIsEncrypted) => Err(auth_err("ssh passphrase required")),
+        Err(russh::keys::Error::IO(e)) => Err(cannot_read(&e)),
         // A wrong passphrase surfaces as a decryption/format error: if the key is
         // encrypted, ask for the passphrase again.
-        Err(e) => match russh::keys::load_secret_key(path, None) {
+        Err(e) => match russh::keys::decode_secret_key(&text, None) {
             Err(russh::keys::Error::KeyIsEncrypted) => Err(auth_err("ssh passphrase required")),
             _ => Err(AppError::new(
                 ErrorKind::Invalid,
@@ -191,10 +228,11 @@ async fn credentials(auth: &SshAuthMaterial) -> AppResult<Credentials> {
     match auth {
         SshAuthMaterial::Password(p) if p.is_empty() => Err(auth_err("ssh password required")),
         SshAuthMaterial::Password(p) => Ok(Credentials::Password(p.clone())),
-        SshAuthMaterial::Key { path, passphrase } => Ok(Credentials::Key(Box::new(load_key(
-            path,
-            passphrase.as_deref(),
-        )?))),
+        SshAuthMaterial::Key { path, passphrase } => {
+            let (path, passphrase) = (path.clone(), passphrase.clone());
+            let key = blocking(move || load_key(&path, passphrase.as_deref())).await?;
+            Ok(Credentials::Key(Box::new(key)))
+        }
         SshAuthMaterial::Agent => Ok(Credentials::Agent(connect_agent().await?)),
     }
 }
@@ -203,6 +241,7 @@ async fn authenticate(
     h: &mut Handle<TunnelHandler>,
     target: &SshTarget,
     creds: Credentials,
+    agent_signing: &AtomicBool,
 ) -> AppResult<()> {
     let user = target.user.as_str();
     let success = match creds {
@@ -223,38 +262,159 @@ async fn authenticate(
                 .map_err(|e| ssh_err(target, e))?
                 .success()
         }
-        Credentials::Agent(mut agent) => {
-            let identities = agent
-                .request_identities()
-                .await
-                .map_err(|_| auth_err("ssh agent not available"))?;
-            let hash = h
-                .best_supported_rsa_hash()
-                .await
-                .map_err(|e| ssh_err(target, e))?
-                .flatten();
-            let mut success = false;
-            for id in identities {
-                // Certificates held by the agent are not offered (plain keys only).
-                let AgentIdentity::PublicKey { key, .. } = id else {
-                    continue;
-                };
-                let res = h
-                    .authenticate_publickey_with(user, key, hash, &mut agent)
-                    .await
-                    .map_err(|e| ssh_err(target, e))?;
-                if let AuthResult::Success = res {
-                    success = true;
-                    break;
-                }
-            }
-            success
-        }
+        Credentials::Agent(agent) => return agent_auth(h, target, agent, agent_signing).await,
     };
     if success {
         Ok(())
     } else {
         Err(auth_err("ssh authentication failed"))
+    }
+}
+
+/// The agent's plain keys (certificates are not offered), at most [`MAX_AGENT_KEYS`] of
+/// them, and how many it holds.
+fn agent_keys(identities: Vec<AgentIdentity>) -> (Vec<PublicKey>, usize) {
+    let plain: Vec<PublicKey> = identities
+        .into_iter()
+        .filter_map(|id| match id {
+            AgentIdentity::PublicKey { key, .. } => Some(key),
+            AgentIdentity::Certificate { .. } => None,
+        })
+        .collect();
+    let held = plain.len();
+    (plain.into_iter().take(MAX_AGENT_KEYS).collect(), held)
+}
+
+/// Offers the agent's keys one by one until the server accepts one. A key the agent cannot
+/// sign with (locked, confirmation refused, hardware key absent) is passed over for the
+/// next one. Stops when the server closes the connection (too many failures). The error
+/// never names a key: neither its comment nor its fingerprint.
+async fn agent_auth(
+    h: &mut Handle<TunnelHandler>,
+    target: &SshTarget,
+    mut agent: DynAgent,
+    agent_signing: &AtomicBool,
+) -> AppResult<()> {
+    let identities = agent
+        .request_identities()
+        .await
+        .map_err(|_| auth_err("ssh agent not available"))?;
+    let (keys, held) = agent_keys(identities);
+    let hash = h
+        .best_supported_rsa_hash()
+        .await
+        .map_err(|e| ssh_err(target, e))?
+        .flatten();
+    let mut offered = 0;
+    let mut unsigned = false;
+    for key in keys {
+        offered += 1;
+        match offer_agent_key(h, target, key, hash, &mut agent, agent_signing).await {
+            AgentAttempt::Accepted => return Ok(()),
+            AgentAttempt::Refused => {}
+            AgentAttempt::NotSigned => unsigned = true,
+        }
+        if h.is_closed() {
+            // OpenSSH closes after `MaxAuthTries` failures, russh after
+            // `max_auth_attempts`: any more keys would not be looked at.
+            return Err(auth_err(&format!(
+                "ssh authentication failed: too many authentication failures (the SSH server \
+                 closed the connection after {offered} of the agent's keys)"
+            )));
+        }
+    }
+    Err(if offered == 0 {
+        auth_err("ssh authentication failed: the SSH agent has no key to offer")
+    } else if unsigned {
+        auth_err(
+            "ssh authentication failed: the SSH agent did not sign with a key the server \
+             accepts (the key is locked, or its use was not confirmed)",
+        )
+    } else if held > offered {
+        auth_err(&format!(
+            "ssh authentication failed: the SSH server refused the first {offered} of the \
+             agent's {held} keys"
+        ))
+    } else {
+        auth_err("ssh authentication failed")
+    })
+}
+
+/// How the server and the agent took one key.
+enum AgentAttempt {
+    Accepted,
+    /// The server refused it, or the session ended (the caller checks).
+    Refused,
+    /// The server would take it but the agent did not sign: nothing was sent.
+    NotSigned,
+}
+
+/// Offers `key`. russh's session waits for the signature once the server said it would
+/// accept the key, and russh has no way to say "no signature": a failed signature is
+/// handed back as the unsigned request, which russh then does not send, and this attempt
+/// is abandoned so that the next key can be offered on the same session. Nothing reaches
+/// the server for it (the server never asked for anything more).
+async fn offer_agent_key(
+    h: &mut Handle<TunnelHandler>,
+    target: &SshTarget,
+    key: PublicKey,
+    hash: Option<HashAlg>,
+    agent: &mut DynAgent,
+    agent_signing: &AtomicBool,
+) -> AgentAttempt {
+    let (not_signed, mut gave_up) = tokio::sync::oneshot::channel();
+    let mut signer = Unsigned {
+        agent,
+        not_signed: Some(not_signed),
+        signing: agent_signing,
+    };
+    let user = target.user.as_str();
+    tokio::select! {
+        biased;
+        result = h.authenticate_publickey_with(user, key, hash, &mut signer) => match result {
+            Ok(AuthResult::Success) => AgentAttempt::Accepted,
+            // A failure, or russh could not reach its session (it ended).
+            Ok(AuthResult::Failure { .. }) | Err(_) => AgentAttempt::Refused,
+        },
+        // russh enqueued the unsigned request before this is seen (same poll), and now
+        // waits for an answer the server will never send.
+        Ok(()) = &mut gave_up => AgentAttempt::NotSigned,
+    }
+}
+
+/// The agent as russh's signer, a signature that fails turned into "nothing to send"
+/// (see [`offer_agent_key`]); `signing` says whether the agent is being waited for.
+struct Unsigned<'a> {
+    agent: &'a mut DynAgent,
+    not_signed: Option<tokio::sync::oneshot::Sender<()>>,
+    signing: &'a AtomicBool,
+}
+
+impl russh::Signer for Unsigned<'_> {
+    type Error = russh::AgentAuthError;
+
+    fn auth_sign(
+        &mut self,
+        key: &AgentIdentity,
+        hash_alg: Option<HashAlg>,
+        to_sign: Vec<u8>,
+    ) -> impl Future<Output = Result<Vec<u8>, Self::Error>> + Send {
+        async move {
+            self.signing.store(true, Ordering::SeqCst);
+            let signed =
+                russh::Signer::auth_sign(&mut *self.agent, key, hash_alg, to_sign.clone()).await;
+            self.signing.store(false, Ordering::SeqCst);
+            match signed {
+                Ok(signed) => Ok(signed),
+                // The agent's reason is not kept: it could name the key.
+                Err(_) => {
+                    if let Some(not_signed) = self.not_signed.take() {
+                        let _ = not_signed.send(());
+                    }
+                    Ok(to_sign)
+                }
+            }
+        }
     }
 }
 
@@ -328,6 +488,8 @@ pub struct SshTunnel {
     /// The SOCKS hop, started by the first [`SshTunnel::socks_hop`] (MongoDB only) and
     /// kept until the tunnel is dropped.
     socks: tokio::sync::Mutex<Option<SocksServer>>,
+    /// Why the SOCKS hop stopped accepting connections, if it did.
+    socks_failure: Arc<OnceLock<AppError>>,
 }
 
 impl SshTunnel {
@@ -349,10 +511,13 @@ impl SshTunnel {
         if self.forward.is_closed() {
             return Err(closed_tunnel());
         }
+        if let Some(stopped) = self.socks_failure.get() {
+            return Err(stopped.clone());
+        }
         if let Some(server) = slot.as_ref() {
             return Ok(server.hop());
         }
-        let server = SocksServer::start(self.forward.clone()).await?;
+        let server = SocksServer::start(self.forward.clone(), self.socks_failure.clone()).await?;
         let hop = server.hop();
         *slot = Some(server);
         Ok(hop)
@@ -363,9 +528,12 @@ impl SshTunnel {
         &self.forward.traffic
     }
 
-    /// False once closed, or when the SSH session has ended.
+    /// False once closed, when the SSH session has ended, or when its SOCKS hop stopped
+    /// accepting connections (the workspace then opens a new tunnel).
     pub fn is_alive(&self) -> bool {
-        !self.forward.is_closed() && !self.forward.session.is_closed()
+        !self.forward.is_closed()
+            && !self.forward.session.is_closed()
+            && self.socks_failure.get().is_none()
     }
 
     /// Ends the SSH session, and with it every connection that goes through the tunnel.
@@ -402,22 +570,42 @@ pub async fn open_counted_tunnel(
     traffic: Arc<Traffic>,
 ) -> AppResult<Arc<SshTunnel>> {
     let creds = credentials(&target.auth).await?;
+    let session = establish(target, creds, policy, HANDSHAKE_TIMEOUT).await?;
+    Ok(Arc::new(SshTunnel {
+        forward: Forward {
+            session: Arc::new(session),
+            remote_host: remote_host.into(),
+            remote_port,
+            traffic,
+            closed: Arc::default(),
+        },
+        socks: tokio::sync::Mutex::new(None),
+        socks_failure: Arc::default(),
+    }))
+}
 
+/// Connects to `target`, checks its host key against `policy` and authenticates with
+/// `creds`, all within `deadline` (see [`HANDSHAKE_TIMEOUT`]).
+async fn establish(
+    target: &SshTarget,
+    creds: Credentials,
+    policy: &HostKeyPolicy,
+    deadline: Duration,
+) -> AppResult<Handle<TunnelHandler>> {
+    // Ask for the key type known_hosts records for this server, as OpenSSH does.
+    let recorded = {
+        let (known_hosts, host, port) =
+            (policy.known_hosts.clone(), target.host.clone(), target.port);
+        blocking(move || Ok(known_hosts.host_key_algorithms(&host, port))).await?
+    };
     let refusal = Arc::new(Mutex::new(None));
     let handler = TunnelHandler {
         host: target.host.clone(),
         port: target.port,
-        known_hosts: KnownHosts {
-            system: policy.known_hosts.system.clone(),
-            app: policy.known_hosts.app.clone(),
-        },
+        known_hosts: policy.known_hosts.clone(),
         accept_fingerprint: policy.accept_fingerprint.clone(),
         refusal: refusal.clone(),
     };
-    // Ask for the key type known_hosts records for this server, as OpenSSH does.
-    let recorded = policy
-        .known_hosts
-        .host_key_algorithms(&target.host, target.port);
     let config = Arc::new(client::Config {
         preferred: russh::Preferred {
             key: Cow::Owned(preferred_host_key_algorithms(&recorded)),
@@ -429,37 +617,76 @@ pub async fn open_counted_tunnel(
         nodelay: true,
         ..Default::default()
     });
-    let connected = tokio::time::timeout(
-        CONNECT_TIMEOUT,
-        client::connect(config, (target.host.as_str(), target.port), handler),
-    )
-    .await
-    .map_err(|_| ssh_err(target, "connection timed out"))?;
-    let mut session = match connected {
+    let agent_signing = AtomicBool::new(false);
+    let opening = handshake(target, creds, config, handler, &refusal, &agent_signing);
+    match tokio::time::timeout(deadline, opening).await {
+        Ok(opened) => opened,
+        Err(_) if agent_signing.load(Ordering::SeqCst) => {
+            Err(auth_err("ssh agent did not answer in time"))
+        }
+        Err(_) => Err(ssh_err(target, "the SSH server did not answer in time")),
+    }
+}
+
+/// [`establish`] without its deadline.
+async fn handshake(
+    target: &SshTarget,
+    creds: Credentials,
+    config: Arc<client::Config>,
+    handler: TunnelHandler,
+    refusal: &Mutex<Option<AppError>>,
+    agent_signing: &AtomicBool,
+) -> AppResult<Handle<TunnelHandler>> {
+    let tcp = TcpStream::connect((target.host.as_str(), target.port))
+        .await
+        .map_err(|e| ssh_err(target, e))?;
+    let _ = tcp.set_nodelay(true);
+    let (tcp, abandon) = Abandon::guard(tcp).map_err(|e| ssh_err(target, e))?;
+    let mut session = match client::connect_stream(config, tcp, handler).await {
         Ok(h) => h,
         Err(e) => {
             let refused = refusal.lock().unwrap_or_else(|p| p.into_inner()).take();
             return Err(refused.unwrap_or_else(|| ssh_err(target, e)));
         }
     };
-
-    if let Err(e) = authenticate(&mut session, target, creds).await {
+    if let Err(e) = authenticate(&mut session, target, creds, agent_signing).await {
         let _ = session
             .disconnect(Disconnect::ByApplication, "", "en")
             .await;
         return Err(e);
     }
+    abandon.disarm();
+    Ok(session)
+}
 
-    Ok(Arc::new(SshTunnel {
-        forward: Forward {
-            session: Arc::new(session),
-            remote_host: remote_host.into(),
-            remote_port,
-            traffic,
-            closed: Arc::default(),
-        },
-        socks: tokio::sync::Mutex::new(None),
-    }))
+/// A second handle on the TCP connection to the SSH server, which shuts the connection
+/// down when dropped unless the tunnel opened: an opening abandoned at the deadline, or
+/// by a caller that stopped waiting, leaves nothing behind. Dropping russh's futures is
+/// not enough: during the key exchange its session task does not watch its handle, and
+/// would keep the connection (and itself) until the server closes it.
+struct Abandon(Option<std::net::TcpStream>);
+
+impl Abandon {
+    /// `tcp` back for russh, and the guard holding another handle on the same socket.
+    fn guard(tcp: TcpStream) -> std::io::Result<(TcpStream, Abandon)> {
+        let tcp = tcp.into_std()?;
+        let other = tcp.try_clone()?;
+        Ok((TcpStream::from_std(tcp)?, Abandon(Some(other))))
+    }
+
+    /// The tunnel is open: the connection is russh's alone (closing this other handle
+    /// does not end it).
+    fn disarm(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for Abandon {
+    fn drop(&mut self) {
+        if let Some(tcp) = self.0.take() {
+            let _ = tcp.shutdown(std::net::Shutdown::Both);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -498,5 +725,599 @@ mod tests {
             target.contains("/k/id") && target.contains("<redacted>"),
             "{target}"
         );
+    }
+
+    // ---- An SSH server in this process (russh), an agent, and silent servers ----
+
+    use std::net::{Ipv4Addr, SocketAddr};
+
+    use russh::keys::Algorithm;
+    use russh::keys::agent::client::AgentClient;
+    use russh::keys::signature::Signer as _;
+    use russh::keys::ssh_encoding::Encode;
+    use russh::keys::ssh_key::Signature;
+    use russh::server::Auth;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    /// What the test server was asked.
+    #[derive(Default)]
+    struct Seen {
+        /// Methods of the authentication requests the server looked at, in order.
+        methods: Vec<&'static str>,
+        /// Public keys offered (probes and signed requests alike).
+        offered: usize,
+        /// Some password was received (never which).
+        password: bool,
+    }
+
+    /// The server side: which keys and which password it takes; `stall` never answers an
+    /// authentication request.
+    #[derive(Clone, Default)]
+    struct TestServer {
+        keys: Vec<PublicKey>,
+        password: Option<&'static str>,
+        stall: bool,
+        seen: Arc<Mutex<Seen>>,
+    }
+
+    impl TestServer {
+        fn seen(&self) -> std::sync::MutexGuard<'_, Seen> {
+            self.seen.lock().unwrap()
+        }
+
+        async fn answer(&self, method: &'static str, accepted: bool) -> Auth {
+            self.seen.lock().unwrap().methods.push(method);
+            if self.stall {
+                std::future::pending::<()>().await;
+            }
+            if accepted {
+                Auth::Accept
+            } else {
+                Auth::reject()
+            }
+        }
+    }
+
+    impl russh::server::Handler for TestServer {
+        type Error = russh::Error;
+
+        async fn auth_password(&mut self, _: &str, password: &str) -> Result<Auth, Self::Error> {
+            self.seen.lock().unwrap().password = true;
+            let accepted = self.password == Some(password);
+            Ok(self.answer("password", accepted).await)
+        }
+
+        async fn auth_publickey_offered(
+            &mut self,
+            _: &str,
+            key: &PublicKey,
+        ) -> Result<Auth, Self::Error> {
+            self.seen.lock().unwrap().offered += 1;
+            let accepted = self.keys.contains(key);
+            Ok(self.answer("publickey", accepted).await)
+        }
+
+        async fn auth_publickey(&mut self, _: &str, key: &PublicKey) -> Result<Auth, Self::Error> {
+            let accepted = self.keys.contains(key);
+            Ok(self.answer("publickey", accepted).await)
+        }
+    }
+
+    fn ed25519() -> PrivateKey {
+        PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap()
+    }
+
+    /// Serves `server` on a loopback port; `max_auth_attempts` as russh counts them (0: no
+    /// limit). The host key it presents is returned.
+    async fn ssh_server(server: TestServer, max_auth_attempts: usize) -> (SocketAddr, PublicKey) {
+        let host_key = ed25519();
+        let public = host_key.public_key().clone();
+        let config = Arc::new(russh::server::Config {
+            keys: vec![host_key],
+            auth_rejection_time: Duration::ZERO,
+            auth_rejection_time_initial: Some(Duration::ZERO),
+            max_auth_attempts,
+            ..Default::default()
+        });
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((sock, _)) = listener.accept().await {
+                let (config, server) = (config.clone(), server.clone());
+                tokio::spawn(async move {
+                    if let Ok(session) = russh::server::run_stream(config, sock, server).await {
+                        let _ = session.await;
+                    }
+                });
+            }
+        });
+        (addr, public)
+    }
+
+    fn target_at(addr: SocketAddr, auth: SshAuthMaterial) -> SshTarget {
+        SshTarget {
+            host: "127.0.0.1".into(),
+            port: addr.port(),
+            user: "u".into(),
+            auth,
+        }
+    }
+
+    /// A policy whose app known_hosts trusts `host_key` for `addr` (`None`: knows nothing).
+    fn policy(
+        dir: &tempfile::TempDir,
+        addr: SocketAddr,
+        host_key: Option<&PublicKey>,
+    ) -> HostKeyPolicy {
+        let known_hosts = KnownHosts {
+            system: None,
+            app: dir.path().join("known_hosts"),
+        };
+        if let Some(key) = host_key {
+            known_hosts.trust("127.0.0.1", addr.port(), key).unwrap();
+        }
+        HostKeyPolicy {
+            known_hosts,
+            accept_fingerprint: None,
+        }
+    }
+
+    /// How a key of the fake agent answers a signature request.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Signs {
+        Yes,
+        /// SSH_AGENT_FAILURE, as an agent whose user refused the confirmation.
+        No,
+        /// No answer at all.
+        Never,
+    }
+
+    fn put_string(out: &mut Vec<u8>, bytes: &[u8]) {
+        out.extend((bytes.len() as u32).to_be_bytes());
+        out.extend_from_slice(bytes);
+    }
+
+    fn take_string<'a>(bytes: &mut &'a [u8]) -> &'a [u8] {
+        let len = u32::from_be_bytes(bytes[..4].try_into().unwrap()) as usize;
+        let (s, rest) = bytes[4..].split_at(len);
+        *bytes = rest;
+        s
+    }
+
+    /// An SSH agent (draft-miller-ssh-agent) holding `keys` in this order, each signing as
+    /// told; Ed25519 keys only.
+    async fn fake_agent(keys: Vec<(PrivateKey, Signs)>) -> DynAgent {
+        let (ours, mut theirs) = tokio::io::duplex(1 << 16);
+        let blob = |k: &PrivateKey| k.public_key().key_data().encode_vec().unwrap();
+        tokio::spawn(async move {
+            while let Ok(len) = theirs.read_u32().await {
+                let mut body = vec![0u8; len as usize];
+                if theirs.read_exact(&mut body).await.is_err() {
+                    return;
+                }
+                let reply = match body.split_first() {
+                    // REQUEST_IDENTITIES -> IDENTITIES_ANSWER
+                    Some((&11, _)) => {
+                        let mut r = vec![12];
+                        r.extend((keys.len() as u32).to_be_bytes());
+                        for (k, _) in &keys {
+                            put_string(&mut r, &blob(k));
+                            put_string(&mut r, b"tablemax-fake");
+                        }
+                        r
+                    }
+                    // SIGN_REQUEST -> SIGN_RESPONSE, or FAILURE
+                    Some((&13, mut rest)) => {
+                        let wanted = take_string(&mut rest).to_vec();
+                        let data = take_string(&mut rest);
+                        match keys.iter().find(|(k, _)| blob(k) == wanted) {
+                            Some((k, Signs::Yes)) => {
+                                let signature: Signature = k.try_sign(data).unwrap();
+                                let mut r = vec![14];
+                                put_string(&mut r, &signature.encode_vec().unwrap());
+                                r
+                            }
+                            Some((_, Signs::Never)) => std::future::pending().await,
+                            _ => vec![5],
+                        }
+                    }
+                    _ => vec![5],
+                };
+                let mut frame = (reply.len() as u32).to_be_bytes().to_vec();
+                frame.extend(reply);
+                if theirs.write_all(&frame).await.is_err() {
+                    return;
+                }
+            }
+        });
+        AgentClient::connect(ours).dynamic()
+    }
+
+    /// Opens a session to the test server with the fake agent's `keys`, the server taking
+    /// `accepted` ones.
+    async fn agent_login(
+        keys: &[(PrivateKey, Signs)],
+        accepted: &[&PrivateKey],
+        max_auth_attempts: usize,
+        deadline: Duration,
+    ) -> (AppResult<Handle<TunnelHandler>>, TestServer) {
+        let server = TestServer {
+            keys: accepted.iter().map(|k| k.public_key().clone()).collect(),
+            ..Default::default()
+        };
+        let (addr, host_key) = ssh_server(server.clone(), max_auth_attempts).await;
+        let dir = tempfile::tempdir().unwrap();
+        let creds = Credentials::Agent(fake_agent(keys.to_vec()).await);
+        let res = establish(
+            &target_at(addr, SshAuthMaterial::Agent),
+            creds,
+            &policy(&dir, addr, Some(&host_key)),
+            deadline,
+        )
+        .await;
+        (res, server)
+    }
+
+    fn auth_message(res: AppResult<Handle<TunnelHandler>>) -> String {
+        let e = res.err().expect("authentication must fail");
+        assert_eq!(e.kind, ErrorKind::Auth, "{}", e.message);
+        e.message
+    }
+
+    /// The first key the agent holds is one the server takes but the agent will not sign
+    /// with: the next key is tried and logs in (the loop used to stop there with a
+    /// Connection error).
+    #[tokio::test]
+    async fn a_key_the_agent_cannot_sign_with_is_passed_over() {
+        let (refusing, signing) = (ed25519(), ed25519());
+        let keys = [(refusing.clone(), Signs::No), (signing.clone(), Signs::Yes)];
+        let (res, server) = agent_login(&keys, &[&refusing, &signing], 0, HANDSHAKE_TIMEOUT).await;
+        let session = res.expect("the second key logs in");
+        assert!(!session.is_closed());
+        assert_eq!(
+            server.seen().methods,
+            ["publickey", "publickey", "publickey"]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_agent_that_cannot_sign_says_so() {
+        let refusing = ed25519();
+        let (res, server) = agent_login(
+            &[(refusing.clone(), Signs::No)],
+            &[&refusing],
+            0,
+            HANDSHAKE_TIMEOUT,
+        )
+        .await;
+        assert_eq!(
+            auth_message(res),
+            "ssh authentication failed: the SSH agent did not sign with a key the server \
+             accepts (the key is locked, or its use was not confirmed)"
+        );
+        assert!(!server.seen().password, "never falls back to a password");
+    }
+
+    /// A server that closes the connection after a few refused keys (OpenSSH's
+    /// `MaxAuthTries`): said as too many failures, at once, and the keys after that are
+    /// never offered.
+    #[tokio::test]
+    async fn too_many_failures_is_said_and_stops_the_offers() {
+        let keys: Vec<_> = (0..6).map(|_| (ed25519(), Signs::Yes)).collect();
+        let started = std::time::Instant::now();
+        let (res, server) = agent_login(&keys, &[], 3, HANDSHAKE_TIMEOUT).await;
+        assert_eq!(
+            auth_message(res),
+            "ssh authentication failed: too many authentication failures (the SSH server \
+             closed the connection after 4 of the agent's keys)"
+        );
+        assert!(started.elapsed() < Duration::from_secs(5), "no hang");
+        assert_eq!(server.seen().offered, 3, "nothing offered after the limit");
+    }
+
+    #[tokio::test]
+    async fn the_agent_keys_offered_are_bounded() {
+        let keys: Vec<_> = (0..MAX_AGENT_KEYS + 3)
+            .map(|_| (ed25519(), Signs::Yes))
+            .collect();
+        let (res, server) = agent_login(&keys, &[], 0, HANDSHAKE_TIMEOUT).await;
+        assert_eq!(
+            auth_message(res),
+            format!(
+                "ssh authentication failed: the SSH server refused the first {MAX_AGENT_KEYS} \
+                 of the agent's {} keys",
+                MAX_AGENT_KEYS + 3
+            )
+        );
+        assert_eq!(server.seen().offered, MAX_AGENT_KEYS);
+    }
+
+    #[tokio::test]
+    async fn refused_agent_keys_keep_the_plain_message() {
+        let (res, _) = agent_login(&[(ed25519(), Signs::Yes)], &[], 0, HANDSHAKE_TIMEOUT).await;
+        assert_eq!(auth_message(res), "ssh authentication failed");
+        let (res, _) = agent_login(&[], &[], 0, HANDSHAKE_TIMEOUT).await;
+        assert_eq!(
+            auth_message(res),
+            "ssh authentication failed: the SSH agent has no key to offer"
+        );
+    }
+
+    /// An agent that never answers the signature request: the deadline says it is the
+    /// agent, not the server.
+    #[tokio::test]
+    async fn an_agent_that_never_signs_is_named_at_the_deadline() {
+        let stuck = ed25519();
+        let (res, _) = agent_login(
+            &[(stuck.clone(), Signs::Never)],
+            &[&stuck],
+            0,
+            Duration::from_millis(800),
+        )
+        .await;
+        assert_eq!(auth_message(res), "ssh agent did not answer in time");
+    }
+
+    /// A deadline error, and the server's end of the connection closed soon after (the
+    /// abandoned opening left nothing behind).
+    async fn assert_timed_out_and_hung_up(
+        res: AppResult<Handle<TunnelHandler>>,
+        closed: tokio::sync::oneshot::Receiver<()>,
+    ) {
+        let e = res.err().expect("a silent server must time out");
+        assert_eq!(e.kind, ErrorKind::Connection, "{}", e.message);
+        assert!(
+            e.message
+                .ends_with(": the SSH server did not answer in time"),
+            "{}",
+            e.message
+        );
+        tokio::time::timeout(Duration::from_secs(5), closed)
+            .await
+            .expect("the connection must be closed after the deadline")
+            .unwrap();
+    }
+
+    /// A TCP server that accepts one connection, sends `banner` (maybe nothing), reads what
+    /// the client sends and says when the client closed the connection.
+    async fn silent_server(
+        banner: &'static [u8],
+    ) -> (SocketAddr, tokio::sync::oneshot::Receiver<()>) {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (closed, on_close) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            sock.write_all(banner).await.unwrap();
+            let mut buf = [0u8; 4096];
+            while matches!(sock.read(&mut buf).await, Ok(n) if n > 0) {}
+            let _ = closed.send(());
+        });
+        (addr, on_close)
+    }
+
+    async fn open_with_password(
+        addr: SocketAddr,
+        deadline: Duration,
+    ) -> AppResult<Handle<TunnelHandler>> {
+        let dir = tempfile::tempdir().unwrap();
+        let auth = SshAuthMaterial::Password("s3cret-pw".into());
+        let creds = credentials(&auth).await.unwrap();
+        establish(
+            &target_at(addr, auth),
+            creds,
+            &policy(&dir, addr, None),
+            deadline,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_server_that_never_speaks_times_out() {
+        let (addr, closed) = silent_server(b"").await;
+        let started = std::time::Instant::now();
+        let res = open_with_password(addr, Duration::from_millis(500)).await;
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert_timed_out_and_hung_up(res, closed).await;
+    }
+
+    /// Banner sent, then nothing: russh is in its key exchange, where its session task
+    /// does not watch its handle; the connection is still closed at the deadline.
+    #[tokio::test]
+    async fn a_server_that_stalls_after_its_banner_times_out() {
+        let (addr, closed) = silent_server(b"SSH-2.0-OpenSSH_9.6\r\n").await;
+        let res = open_with_password(addr, Duration::from_millis(500)).await;
+        assert_timed_out_and_hung_up(res, closed).await;
+    }
+
+    /// Key exchange done, then no answer to the password: a timeout (Connection), never a
+    /// misleading "authentication failed".
+    #[tokio::test]
+    async fn a_server_that_stalls_in_authentication_times_out() {
+        let server = TestServer {
+            password: Some("s3cret-pw"),
+            stall: true,
+            ..Default::default()
+        };
+        let (addr, host_key) = ssh_server(server.clone(), 0).await;
+        let dir = tempfile::tempdir().unwrap();
+        let auth = SshAuthMaterial::Password("s3cret-pw".into());
+        let creds = credentials(&auth).await.unwrap();
+        let e = establish(
+            &target_at(addr, auth),
+            creds,
+            &policy(&dir, addr, Some(&host_key)),
+            Duration::from_millis(800),
+        )
+        .await
+        .err()
+        .expect("a stalled authentication must time out");
+        assert_eq!(e.kind, ErrorKind::Connection, "{}", e.message);
+        assert!(
+            e.message.ends_with("the SSH server did not answer in time"),
+            "{}",
+            e.message
+        );
+        assert!(!e.message.contains("s3cret-pw"));
+        assert_eq!(server.seen().methods, ["password"]);
+    }
+
+    /// The host key is checked before anything is sent for authentication: an unknown key
+    /// stops the opening with no password, key or agent signature sent.
+    #[tokio::test]
+    async fn an_unknown_host_key_stops_before_any_authentication() {
+        let accepted = ed25519();
+        let server = TestServer {
+            keys: vec![accepted.public_key().clone()],
+            password: Some("s3cret-pw"),
+            ..Default::default()
+        };
+        let (addr, host_key) = ssh_server(server.clone(), 0).await;
+        let dir = tempfile::tempdir().unwrap();
+        for auth in [
+            SshAuthMaterial::Password("s3cret-pw".into()),
+            SshAuthMaterial::Agent,
+        ] {
+            let creds = match auth {
+                SshAuthMaterial::Agent => {
+                    Credentials::Agent(fake_agent(vec![(accepted.clone(), Signs::Yes)]).await)
+                }
+                _ => credentials(&auth).await.unwrap(),
+            };
+            let e = establish(
+                &target_at(addr, auth),
+                creds,
+                &policy(&dir, addr, None),
+                HANDSHAKE_TIMEOUT,
+            )
+            .await
+            .err()
+            .expect("an unknown host key must stop the opening");
+            assert_eq!(e.kind, ErrorKind::HostKeyUnknown);
+            assert_eq!(e.message, crate::ssh::known_hosts::fingerprint(&host_key));
+        }
+        let seen = server.seen();
+        assert!(seen.methods.is_empty() && !seen.password && seen.offered == 0);
+    }
+
+    /// Each method stays the configured one: a refused password is not followed by keys,
+    /// refused agent keys are not followed by a password, and the secret is in no error.
+    #[tokio::test]
+    async fn authentication_never_moves_to_another_method() {
+        let server = TestServer {
+            password: Some("right-pw"),
+            ..Default::default()
+        };
+        let (addr, host_key) = ssh_server(server.clone(), 0).await;
+        let dir = tempfile::tempdir().unwrap();
+        let auth = SshAuthMaterial::Password("s3cret-wrong-pw".into());
+        let creds = credentials(&auth).await.unwrap();
+        let e = establish(
+            &target_at(addr, auth),
+            creds,
+            &policy(&dir, addr, Some(&host_key)),
+            HANDSHAKE_TIMEOUT,
+        )
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(
+            (e.kind, e.message.as_str()),
+            (ErrorKind::Auth, "ssh authentication failed")
+        );
+        assert_eq!(server.seen().methods, ["password"]);
+
+        let (res, server) =
+            agent_login(&[(ed25519(), Signs::Yes)], &[], 0, HANDSHAKE_TIMEOUT).await;
+        assert!(res.is_err());
+        let seen = server.seen();
+        assert!(!seen.password && seen.methods.iter().all(|m| *m == "publickey"));
+    }
+
+    #[tokio::test]
+    async fn a_password_login_succeeds() {
+        let server = TestServer {
+            password: Some("s3cret-pw"),
+            ..Default::default()
+        };
+        let (addr, host_key) = ssh_server(server, 0).await;
+        let dir = tempfile::tempdir().unwrap();
+        let auth = SshAuthMaterial::Password("s3cret-pw".into());
+        let creds = credentials(&auth).await.unwrap();
+        let session = establish(
+            &target_at(addr, auth),
+            creds,
+            &policy(&dir, addr, Some(&host_key)),
+            HANDSHAKE_TIMEOUT,
+        )
+        .await
+        .unwrap();
+        assert!(!session.is_closed());
+    }
+
+    // ---- Key files ----
+
+    fn key_error(path: &Path) -> AppError {
+        load_key(path, None).err().expect("not a usable key")
+    }
+
+    #[test]
+    fn key_files_are_read_bounded_and_regular_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("absent");
+        let e = key_error(&missing);
+        assert_eq!(e.kind, ErrorKind::Io);
+        assert!(
+            e.message.starts_with("cannot read SSH key "),
+            "{}",
+            e.message
+        );
+        // A directory.
+        let e = key_error(dir.path());
+        assert_eq!(e.kind, ErrorKind::Io, "{}", e.message);
+        // Several hundred MiB (sparse): refused after reading 1 MiB + 1 byte.
+        let huge = dir.path().join("huge");
+        std::fs::File::create(&huge)
+            .unwrap()
+            .set_len(512 * 1024 * 1024)
+            .unwrap();
+        let e = key_error(&huge);
+        assert_eq!(e.kind, ErrorKind::Io);
+        assert!(e.message.ends_with("larger than 1 MiB"), "{}", e.message);
+        // A real key still loads.
+        let key = ed25519();
+        let plain = dir.path().join("id_plain");
+        std::fs::write(
+            &plain,
+            key.to_openssh(russh::keys::ssh_key::LineEnding::LF)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            load_key(&plain, None).unwrap().public_key(),
+            key.public_key()
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_fifo_in_place_of_the_key_does_not_hang() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fifo");
+        let c_path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: a valid NUL-terminated path; mkfifo only creates the node.
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        let auth = SshAuthMaterial::Key {
+            path,
+            passphrase: Some("s3cret-pass".into()),
+        };
+        let res = tokio::time::timeout(Duration::from_secs(5), credentials(&auth))
+            .await
+            .expect("a FIFO must not block");
+        let e = res.err().expect("a FIFO is not a key");
+        assert_eq!(e.kind, ErrorKind::Io);
+        assert!(e.message.ends_with("not a regular file"), "{}", e.message);
+        assert!(!e.message.contains("s3cret-pass"));
     }
 }
