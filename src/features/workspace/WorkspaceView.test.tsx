@@ -1,13 +1,20 @@
 import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { afterEach, beforeEach, expect, onTestFinished, test, vi } from "vitest";
 import * as ipc from "../../lib/ipc";
 import { KEYMAP_ACTIONS, SKIP_IN_EDITOR_ACTIONS, effectiveShortcuts } from "../../lib/keymap";
 import { strings } from "../../lib/strings";
-import type { Capabilities } from "../../lib/types";
+import type { Capabilities, ConnectionConfig } from "../../lib/types";
 import { useChrome } from "../../stores/chrome";
+import { useConnections } from "../../stores/connections";
 import { DEFAULT_SETTINGS, useSettings } from "../../stores/settings";
-import { type Workspace, documentCapabilities, sqlCapabilities, useWorkspaces } from "../../stores/workspaces";
+import {
+  type Workspace,
+  documentCapabilities,
+  keyValueCapabilities,
+  sqlCapabilities,
+  useWorkspaces,
+} from "../../stores/workspaces";
 import { SettingsDialog } from "../settings/SettingsDialog";
 import { WorkspaceView } from "./WorkspaceView";
 
@@ -336,6 +343,31 @@ test("with no tab the content is no tabpanel", () => {
   expect(content).not.toHaveAttribute("aria-labelledby");
 });
 
+test("key_value_table_tab_renders_key_tab: the table tab of a key-value workspace is the key's tab, before any dialect; no other workspace shows it", async () => {
+  const key = { schema: "db3", name: "user:1" };
+  const tab = { id: "k1", kind: "table" as const, object: key, title: "user:1", preview: false };
+  const open = { tabs: [tab], activeTabId: "k1", mru: ["k1"] };
+  vi.mocked(ipc.keyInfo).mockResolvedValue({ key: "user:1", kind: "hash", ttlMs: null, length: 2, encoding: null, memoryBytes: null });
+  const keyHeader = () => screen.queryByRole("region", { name: strings.keyTab.header.label });
+  // A SQL workspace, connected (its capabilities) or restored (its dialect): the table tab as
+  // before. Without a Redis connection, which only the `redis` flag allows, nothing of the key
+  // tab is rendered and none of its commands is called.
+  for (const over of [{}, { capabilities: sqlCapabilities("postgres") }, { dialect: "sqlite" as const, kind: "sqlite" as const }]) {
+    renderLive({ ...over, ...open });
+    expect(screen.getByRole("tabpanel", { name: "user:1" })).toBeEmptyDOMElement();
+  }
+  expect(ipc.keyInfo).not.toHaveBeenCalled();
+  // Key-value as the connection reports it, even with a dialect left on the workspace.
+  renderLive({ dialect: "postgres", capabilities: keyValueCapabilities, ...open });
+  await waitFor(() => expect(keyHeader()).toBeInTheDocument());
+  expect(ipc.keyInfo).toHaveBeenCalledTimes(1);
+  expect(ipc.keyInfo).toHaveBeenCalledWith("w1", key);
+  // And a Redis workspace known by its driver only (restored, then connected).
+  renderLive({ dialect: null, kind: "redis", ...open });
+  await waitFor(() => expect(keyHeader()).toBeInTheDocument());
+  expect(ipc.keyInfo).toHaveBeenCalledTimes(2);
+});
+
 // ---- Process list entry points (process list plan, Task 5) ----
 
 /** A connection that lists its server's processes, and the same one without it. */
@@ -458,4 +490,47 @@ test("the Process List shortcut follows the keymap: a custom combination opens i
   // Shift+. types ">" on a US layout: still the "." key with Shift.
   expect(pressPeriod({ shiftKey: true, key: ">" }).defaultPrevented).toBe(true);
   expect(await screen.findByRole("dialog", { name: strings.processes.title })).toBeInTheDocument();
+});
+
+// ---- ER diagram tabs (plan 2026-12-08 ER diagrams, Task 8) ----
+
+test("diagram_tab_renders_its_content", async () => {
+  const d = strings.diagram.tab;
+  const diagrams: Capabilities = { ...sqlCapabilities("postgres"), diagrams: true };
+  vi.mocked(ipc.sqlSessionOpen).mockResolvedValue("s1");
+  vi.mocked(ipc.sqlSessionClose).mockResolvedValue(undefined);
+  vi.mocked(ipc.schemaGraph).mockResolvedValue({
+    schema: "public",
+    tables: [
+      { name: "orders", columns: [], primaryKey: [], uniqueKeys: [] },
+      { name: "users", columns: [], primaryKey: [], uniqueKeys: [] },
+    ],
+    links: [],
+    notes: [],
+  });
+  renderLive({
+    capabilities: diagrams,
+    tabs: [...workspace.tabs, { id: "d", kind: "diagram", title: d.title("public"), schema: "public" }],
+    activeTabId: "d",
+    mru: ["d", "a"],
+  });
+  // The diagram tab's own content, in the panel its tab names: the read, then its counts.
+  const panel = screen.getByRole("tabpanel", { name: "Diagram: public" });
+  expect(panel).toHaveTextContent(d.reading);
+  expect(await screen.findByText(d.counts(2, 0))).toBeInTheDocument();
+  expect(ipc.schemaGraph).toHaveBeenCalledWith("s1", "public");
+  // Not connected: the workspace's Reconnect stands in for it, as for every tab.
+  cleanup();
+  vi.mocked(ipc.sqlSessionOpen).mockClear();
+  useConnections.setState({ items: [{ id: "c1", name: "PG" } as ConnectionConfig] });
+  onTestFinished(() => useConnections.setState({ items: [] }));
+  renderLive({
+    status: "disconnected",
+    tabs: [{ id: "d", kind: "diagram", title: d.title("public"), schema: "public" }],
+    activeTabId: "d",
+    mru: ["d"],
+  });
+  expect(screen.getByRole("button", { name: strings.session.reconnect })).toBeInTheDocument();
+  expect(screen.queryByText(d.reading)).toBeNull();
+  expect(ipc.sqlSessionOpen).not.toHaveBeenCalled();
 });
