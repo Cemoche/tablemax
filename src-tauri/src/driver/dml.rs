@@ -592,14 +592,15 @@ fn key_param(d: Dialect, col: &str, v: &CellValue) -> AppResult<SqlParam> {
 /// through [`commit_failed`].
 pub(crate) enum Halt {
     Abort(AppError),
-    Failed(ApplyOutcome),
+    /// Boxed: the outcome (with its error) is large next to `Ok(())`.
+    Failed(Box<ApplyOutcome>),
 }
 
 impl Halt {
     pub(crate) fn into_result(self) -> AppResult<ApplyOutcome> {
         match self {
             Halt::Abort(e) => Err(e),
-            Halt::Failed(o) => Ok(o),
+            Halt::Failed(o) => Ok(*o),
         }
     }
 }
@@ -640,20 +641,20 @@ pub(crate) fn record(
         Ok(n) => {
             affected.push(n);
             if expect_one && n != 1 {
-                return Err(Halt::Failed(failed(
+                return Err(Halt::Failed(Box::new(failed(
                     Some(index),
                     std::mem::take(affected),
                     AppError::new(ErrorKind::Query, STALE_ROW),
-                )));
+                ))));
             }
             Ok(())
         }
         Err(e) if aborts(&e) => Err(Halt::Abort(e)),
-        Err(e) => Err(Halt::Failed(failed(
+        Err(e) => Err(Halt::Failed(Box::new(failed(
             Some(index),
             std::mem::take(affected),
             e,
-        ))),
+        )))),
     }
 }
 

@@ -10,7 +10,7 @@ import type { Board, BoardSummary } from "../../lib/types";
 import { ConfirmDialog } from "../workspace/ConfirmDialog";
 import { BOARD_VERSION, MAX_NAME_CHARS } from "./limits";
 import { inUnfocusedPane } from "../workspace/focusActiveTab";
-import { MAX_BOARDS_LISTED, listedRows, loadBoard, readBoard, readSummaries, summaryOf } from "./useBoardDocument";
+import { MAX_BOARDS_LISTED, listedRows, loadBoard, readBoard, readSummaries, summaryOf } from "./boardRead";
 
 const S = strings.boards;
 const iconButton =
@@ -49,6 +49,11 @@ interface Props {
   onBoards?: (boards: BoardSummary[] | null) => void;
   /** The list is read again when this changes (the board shown was saved). */
   reloadKey?: unknown;
+  /**
+   * The list as its tab last read it: shown at once, while it is read again behind (boards
+   * may have changed from another workspace of the connection). None: "Loading…" meanwhile.
+   */
+  initialBoards?: BoardSummary[] | null;
 }
 
 /**
@@ -57,8 +62,8 @@ interface Props {
  * Board, and Rename, Duplicate, Delete for the board shown). Every change is saved at once
  * and announced; nothing here runs a query.
  */
-export function BoardList({ connectionId, selectedId, onSelect, onBoards, reloadKey }: Props) {
-  const [boards, setBoards] = useState<BoardSummary[] | null>(null);
+export function BoardList({ connectionId, selectedId, onSelect, onBoards, reloadKey, initialBoards = null }: Props) {
+  const [boards, setBoards] = useState<BoardSummary[] | null>(initialBoards);
   const [loadError, setLoadError] = useState<string | null>(null);
   /** The last change, announced (`role="status"`), and the last failure (`role="alert"`). */
   const [said, setSaid] = useState("");

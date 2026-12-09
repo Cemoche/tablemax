@@ -29,20 +29,16 @@ pub struct AppError {
     /// Serialized only when set, so every other error keeps the `{kind, message}` shape.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
-    /// The server's own code for a statement it refused, for decisions the backend makes
-    /// (a kill refused for lack of privilege, for instance). Never serialized: the wire
-    /// shape stays `{kind, message}`.
+    /// The server's own error number, where a driver keeps it (MySQL / MariaDB: 1142
+    /// "command denied"…). For the backend only: the message is in the server's language
+    /// (`lc_messages`), the number is not. Never serialized.
     #[serde(skip)]
-    pub code: Option<ServerCode>,
-}
-
-/// The code a database server gives with an error.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ServerCode {
-    /// PostgreSQL SQLSTATE (five characters, `42501`).
-    Sqlstate(String),
-    /// MySQL / MariaDB error number (`1095`).
-    Mysql(u16),
+    pub code: Option<u16>,
+    /// The server's SQLSTATE, where it gave one (PostgreSQL `42501`; MySQL / MariaDB send
+    /// one next to their number, often the generic `HY000`). For the backend only, like
+    /// `code`; never a MySQL error number written as text. Never serialized.
+    #[serde(skip)]
+    pub sqlstate: Option<String>,
 }
 
 impl AppError {
@@ -52,11 +48,17 @@ impl AppError {
             message: message.into(),
             host: None,
             code: None,
+            sqlstate: None,
         }
     }
 
-    pub fn with_code(mut self, code: ServerCode) -> Self {
+    pub fn with_code(mut self, code: u16) -> Self {
         self.code = Some(code);
+        self
+    }
+
+    pub fn with_sqlstate(mut self, sqlstate: impl Into<String>) -> Self {
+        self.sqlstate = Some(sqlstate.into());
         self
     }
 
@@ -79,17 +81,20 @@ mod tests {
             serde_json::to_string(&plain).unwrap(),
             r#"{"kind":"auth","message":"password required"}"#
         );
+        // A server's error number stays in the backend.
+        let numbered = AppError::new(ErrorKind::Auth, "password required")
+            .with_code(1045)
+            .with_sqlstate("28000");
+        assert_eq!(numbered.code, Some(1045));
+        assert_eq!(numbered.sqlstate.as_deref(), Some("28000"));
+        assert_eq!(
+            serde_json::to_string(&numbered).unwrap(),
+            r#"{"kind":"auth","message":"password required"}"#
+        );
         let hk = AppError::new(ErrorKind::HostKeyUnknown, "SHA256:x").with_host("db.example:2222");
         assert_eq!(
             serde_json::to_string(&hk).unwrap(),
             r#"{"kind":"hostKeyUnknown","message":"SHA256:x","host":"db.example:2222"}"#
-        );
-        // The server's code stays in the backend.
-        let coded = AppError::new(ErrorKind::Query, "permission denied")
-            .with_code(ServerCode::Sqlstate("42501".into()));
-        assert_eq!(
-            serde_json::to_string(&coded).unwrap(),
-            r#"{"kind":"query","message":"permission denied"}"#
         );
     }
 }

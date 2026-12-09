@@ -337,6 +337,30 @@ test("board list rows: the name and the widget count read 4.5:1 at rest, hovered
   expect(contrastRatio(light["--text-2"], light["--sel"])).toBeLessThan(4.5);
 });
 
+test("live board: every text of the board and of a widget frame reads 4.5:1 on --content, its hovered controls on --seg-sel, in every theme (metrics boards)", () => {
+  // features/boards/BoardTab (the board's side) and WidgetFrame, all on --content: names,
+  // titles, values and bar buttons in --text; counts, ages, "Refreshing…", hints and off
+  // buttons in --text-2; failures and refusals in --danger-text.
+  for (const selector of [LIGHT, DARK_MEDIA, DARK_FORCED]) {
+    const v = { ...values(LIGHT), ...values(selector) };
+    const ratio = (fg: string, bg: string) => contrastRatio(v[fg], v[bg]);
+    for (const fg of ["--text", "--text-2", "--danger-text"]) {
+      expect(ratio(fg, "--content"), `${selector} ${fg} on content`).toBeGreaterThanOrEqual(4.5);
+    }
+    // A hovered bar button, Retry or menu item: --text (or its --icon) on --seg-sel. An off
+    // button is in --text-2 and takes no hover fill: it stays on --content.
+    expect(ratio("--text", "--seg-sel"), `${selector} hovered button`).toBeGreaterThanOrEqual(4.5);
+    expect(ratio("--icon", "--seg-sel"), `${selector} hovered icon`).toBeGreaterThanOrEqual(3);
+    expect(ratio("--icon", "--content"), `${selector} icon`).toBeGreaterThanOrEqual(3);
+    // --warning only marks (the banners' icon, the notice's edge): a graphical object, 3:1.
+    expect(ratio("--warning", "--content"), `${selector} warning mark`).toBeGreaterThanOrEqual(3);
+  }
+  // Why none of these texts is in --warning, and why an off button gets no hover fill.
+  const light = values(LIGHT);
+  expect(contrastRatio(light["--warning"], light["--content"])).toBeLessThan(4.5);
+  expect(contrastRatio(light["--text-2"], light["--seg-sel"])).toBeLessThan(4.5);
+});
+
 test("sql_editor_contrast: the SQL text colours read 4.5:1 on the editor, the current-statement band and the selection, in both themes (#89, #156)", () => {
   const SQL_TEXT = ["--sql-keyword", "--sql-function", "--sql-number", "--sql-string", "--sql-comment"];
   for (const selector of [LIGHT, DARK_MEDIA, DARK_FORCED]) {
