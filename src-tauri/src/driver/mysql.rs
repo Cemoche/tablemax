@@ -3177,15 +3177,20 @@ mod stream {
 /// - Limits come from the server: `max_allowed_packet` bounds a statement's text (so the
 ///   parameters of one `INSERT`), its values, and one row (a larger one is refused with its
 ///   line before it is sent: the server would close the connection).
-/// - All or nothing needs a transactional table: one whose engine has no transactions
-///   (MyISAM, Aria, MEMORY…) is refused before the first row.
+/// - All or nothing needs a target a `ROLLBACK` takes back for sure, checked before the
+///   first row and failing closed (`target_refusal`): exactly one base table, on an engine
+///   with transactions, without an `INSERT` trigger. A view, a sequence, a table that
+///   `information_schema` does not show (a temporary one), MyISAM / Aria / MEMORY and a
+///   table with an `INSERT` trigger are refused.
 /// - The script sets `innodb_lock_wait_timeout` and a strict `sql_mode` for the import;
-///   both are saved first and restored at the end, whatever the outcome.
+///   both are saved first and restored at the end, whatever the outcome. A session that
+///   cannot be restored is closed (lost) rather than handed back with the import's mode.
 /// - The warnings of each `INSERT` (the OK packet's count) are added up and the first
 ///   messages kept (`SHOW WARNINGS`): a value the server adjusted instead of refusing.
 /// - `running` is set for the whole call, so a cancel sends `KILL QUERY` at any time; a
 ///   cancel requested for this call also ends it between two statements. A transaction
-///   that cannot be rolled back, or a call dropped mid-way, ends the connection.
+///   that cannot be rolled back, or a call dropped mid-way, ends the connection at once,
+///   and nothing is sent on it after that.
 mod bulk {
     use std::sync::atomic::Ordering;
 
@@ -3217,11 +3222,77 @@ mod bulk {
 
     const STATE_SQL: &str = "SELECT @@SESSION.sql_mode, @@SESSION.character_set_client, \
          @@max_allowed_packet LIMIT 1";
-    /// The engine of the target table and whether it has transactions.
-    const ENGINE_SQL: &str = "SELECT CAST(t.ENGINE AS CHAR), CAST(e.TRANSACTIONS AS CHAR) \
+    /// What the target is: its kind, its engine and whether that engine has transactions.
+    const TARGET_SQL: &str = "SELECT CAST(t.TABLE_TYPE AS CHAR), CAST(t.ENGINE AS CHAR), \
+         CAST(e.TRANSACTIONS AS CHAR) \
          FROM information_schema.TABLES t \
          LEFT JOIN information_schema.ENGINES e ON e.ENGINE = t.ENGINE \
          WHERE t.TABLE_SCHEMA = COALESCE(?, DATABASE()) AND t.TABLE_NAME = ?";
+    /// The triggers an `INSERT` into the target fires.
+    const TRIGGERS_SQL: &str = "SELECT COUNT(*) FROM information_schema.TRIGGERS \
+         WHERE EVENT_OBJECT_SCHEMA = COALESCE(?, DATABASE()) AND EVENT_OBJECT_TABLE = ? \
+         AND EVENT_MANIPULATION = 'INSERT'";
+    /// The only kinds of target whose rows a `ROLLBACK` takes back for sure (MariaDB lists
+    /// a system-versioned table apart).
+    const BASE_TABLE_TYPES: [&str; 2] = ["BASE TABLE", "SYSTEM VERSIONED"];
+
+    /// Why the target (the rows of [`TARGET_SQL`], the count of [`TRIGGERS_SQL`]) cannot
+    /// take an all-or-nothing import. Fails closed: whatever cannot be verified is
+    /// refused. A view's rows go to its base tables, a sequence moves outside any
+    /// transaction, an engine without transactions keeps what a rolled-back statement
+    /// wrote (and the failing-line diagnosis would write it a second time), and so does
+    /// whatever an `INSERT` trigger writes to such a table.
+    pub(super) fn target_refusal(
+        rows: &[(Option<String>, Option<String>, Option<String>)],
+        insert_triggers: u64,
+    ) -> Option<String> {
+        let (kind, engine, transactions) = match rows {
+            [one] => one,
+            [] => {
+                return Some(
+                    "the table was not found: an import writes to an existing base table"
+                        .to_string(),
+                );
+            }
+            _ => return Some("the name matches more than one table".to_string()),
+        };
+        let kind = kind.as_deref().unwrap_or("");
+        if !BASE_TABLE_TYPES.iter().any(|t| t.eq_ignore_ascii_case(kind)) {
+            return Some(format!(
+                "the target is not a base table ({}): an import could not be rolled back",
+                kind.to_ascii_lowercase()
+            ));
+        }
+        let transactional = transactions
+            .as_deref()
+            .is_some_and(|t| t.eq_ignore_ascii_case("YES"));
+        if !transactional {
+            return Some(format!(
+                "the table uses the {} engine, which has no transactions: a failed import \
+                 could not be rolled back",
+                engine.as_deref().unwrap_or("unknown")
+            ));
+        }
+        if insert_triggers > 0 {
+            return Some(
+                "the table has an INSERT trigger: what a trigger writes may not be rolled \
+                 back with the import"
+                    .to_string(),
+            );
+        }
+        None
+    }
+
+    /// Why `sql` must not be sent, under the session's state as last read: the one place
+    /// the bulk insert asks the session's guard.
+    fn guard(inner: &Inner, sql: &str) -> Option<AppError> {
+        refusal(
+            sql,
+            inner.modes,
+            inner.unsafe_charset.as_deref(),
+            inner.modes_unknown,
+        )
+    }
 
     fn invalid(msg: impl Into<String>) -> AppError {
         AppError::new(ErrorKind::Invalid, msg)
@@ -3252,14 +3323,8 @@ mod bulk {
     }
 
     impl MyExec<'_> {
-        /// Why `sql` must not be sent, under the session's state as last read.
         fn refused(&self, sql: &str) -> Option<AppError> {
-            refusal(
-                sql,
-                self.inner.modes,
-                self.inner.unsafe_charset.as_deref(),
-                self.inner.modes_unknown,
-            )
+            guard(self.inner, sql)
         }
 
         /// Notes a lost link on the session.
@@ -3393,25 +3458,21 @@ mod bulk {
             let Some(conn) = self.inner.conn.as_mut() else {
                 return Err(MySession::gone());
             };
-            let engine: Result<Vec<Row>, MyError> = conn
-                .exec(
-                    ENGINE_SQL,
-                    (target.object.schema.clone(), target.object.name.clone()),
-                )
-                .await;
-            let engine = engine.map_err(|e| map_err(&e, true));
-            let engine = self.seen(engine)?;
-            if let Some((name, transactions)) =
-                from_rows::<(Option<String>, Option<String>)>(engine)?
-                    .into_iter()
-                    .next()
-                && transactions.is_some_and(|t| t.eq_ignore_ascii_case("NO"))
-            {
-                return Err(invalid(format!(
-                    "the table uses the {} engine, which has no transactions: a failed \
-                     import could not be rolled back",
-                    name.unwrap_or_default()
-                )));
+            let name = (target.object.schema.clone(), target.object.name.clone());
+            let found: Result<Vec<Row>, MyError> = conn.exec(TARGET_SQL, name.clone()).await;
+            let found = found.map_err(|e| map_err(&e, true));
+            let found =
+                from_rows::<(Option<String>, Option<String>, Option<String>)>(self.seen(found)?)?;
+            let Some(conn) = self.inner.conn.as_mut() else {
+                return Err(MySession::gone());
+            };
+            let triggers: Result<Vec<Row>, MyError> = conn.exec(TRIGGERS_SQL, name).await;
+            let triggers = triggers.map_err(|e| map_err(&e, true));
+            let triggers = from_rows::<(u64,)>(self.seen(triggers)?)?
+                .first()
+                .map_or(0, |row| row.0);
+            if let Some(why) = target_refusal(&found, triggers) {
+                return Err(invalid(why));
             }
             let packet = usize::try_from(packet).unwrap_or(usize::MAX);
             let room = packet.saturating_sub(PACKET_MARGIN);
@@ -3445,8 +3506,14 @@ mod bulk {
             std::mem::take(&mut self.warnings)
         }
 
+        /// The connection goes at once: the transaction is still open on it, and the
+        /// server takes it back only when the connection ends. Nothing is sent on it any
+        /// more (a `START TRANSACTION` would commit what is open).
         async fn abandon(&mut self) {
             self.session.lost.store(true, Ordering::SeqCst);
+            if let Some(conn) = self.inner.conn.take() {
+                let _ = tokio::time::timeout(CONNECT_TIMEOUT, conn.disconnect()).await;
+            }
         }
     }
 
@@ -3466,14 +3533,7 @@ mod bulk {
             let inner = &mut *guard;
             // The same session guard as `run_bound` (unknown state, client charset).
             self.recheck_session_state(inner).await?;
-            if let Some(e) = prelude.iter().find_map(|sql| {
-                refusal(
-                    sql,
-                    inner.modes,
-                    inner.unsafe_charset.as_deref(),
-                    inner.modes_unknown,
-                )
-            }) {
+            if let Some(e) = prelude.iter().find_map(|sql| guard(inner, sql)) {
                 return Err(e);
             }
             if inner.conn.is_none() {
@@ -3540,6 +3600,7 @@ mod bulk {
                  SESSION sql_mode = {SAVED_SQL_MODE}, \
                  {SAVED_LOCK_WAIT} = NULL, {SAVED_SQL_MODE} = NULL"
             );
+            let mut restored = false;
             for _ in 0..2 {
                 if self.lost.load(Ordering::SeqCst) {
                     return;
@@ -3548,9 +3609,17 @@ mod bulk {
                     return;
                 };
                 match conn.query_drop(restore.as_str()).await {
-                    Ok(()) => break,
+                    Ok(()) => {
+                        restored = true;
+                        break;
+                    }
                     Err(e) => self.note_loss(&map_err(&e, true)),
                 }
+            }
+            if !restored {
+                // The session would keep the import's strict mode and lock wait: it is
+                // not the session the caller had any more.
+                self.lost.store(true, Ordering::SeqCst);
             }
             if self.lost.load(Ordering::SeqCst) {
                 return;
@@ -4298,6 +4367,49 @@ mod tests {
             state: "HY000".into(),
         });
         assert_eq!(map_err(&e, true).kind, ErrorKind::ConnectionLost);
+    }
+
+    /// The target of a bulk insert is refused unless a ROLLBACK takes its rows back for
+    /// sure: whatever cannot be verified does not pass.
+    #[test]
+    fn bulk_target_check_fails_closed() {
+        let row = |kind: Option<&str>, engine: Option<&str>, tx: Option<&str>| {
+            (
+                kind.map(String::from),
+                engine.map(String::from),
+                tx.map(String::from),
+            )
+        };
+        let innodb = row(Some("BASE TABLE"), Some("InnoDB"), Some("YES"));
+        assert_eq!(bulk::target_refusal(std::slice::from_ref(&innodb), 0), None);
+        let versioned = row(Some("SYSTEM VERSIONED"), Some("InnoDB"), Some("YES"));
+        assert_eq!(bulk::target_refusal(&[versioned], 0), None);
+        // An INSERT trigger can write where a ROLLBACK does not reach.
+        let e = bulk::target_refusal(std::slice::from_ref(&innodb), 1).expect("trigger");
+        assert!(e.contains("trigger"), "{e}");
+        // No row (a missing or temporary table), several rows.
+        assert!(bulk::target_refusal(&[], 0).expect("missing").contains("not found"));
+        assert!(bulk::target_refusal(&[innodb.clone(), innodb], 0).is_some());
+        for (case, needle) in [
+            // A view has no engine: its rows go to its base tables.
+            (row(Some("VIEW"), None, None), "view"),
+            // A MariaDB sequence moves outside any transaction.
+            (row(Some("SEQUENCE"), Some("InnoDB"), Some("YES")), "sequence"),
+            (row(Some("SYSTEM VIEW"), Some("MEMORY"), Some("NO")), "system view"),
+            (row(Some("TEMPORARY"), Some("InnoDB"), Some("YES")), "temporary"),
+            (row(None, Some("InnoDB"), Some("YES")), "not a base table"),
+            (row(Some("BASE TABLE"), Some("MyISAM"), Some("NO")), "MyISAM"),
+            (row(Some("BASE TABLE"), Some("Aria"), Some("NO")), "Aria"),
+            // An engine `ENGINES` does not list, or lists without an answer (FEDERATED
+            // when it is disabled): not verified.
+            (row(Some("BASE TABLE"), Some("FEDERATED"), None), "FEDERATED"),
+            (row(Some("BASE TABLE"), None, None), "unknown"),
+            (row(Some("BASE TABLE"), Some("InnoDB"), Some("")), "InnoDB"),
+        ] {
+            let e = bulk::target_refusal(std::slice::from_ref(&case), 0)
+                .unwrap_or_else(|| panic!("{case:?} passed"));
+            assert!(e.contains(needle), "{case:?}: {e}");
+        }
     }
 
     /// The `INSERT` of a bulk insert is one statement for the session's guard whatever

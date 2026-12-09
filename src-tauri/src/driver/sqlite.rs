@@ -886,6 +886,10 @@ mod bulk {
         Batch(String, oneshot::Sender<AppResult<()>>),
         Run(Statement, oneshot::Sender<AppResult<u64>>),
         Limits(oneshot::Sender<AppResult<BulkLimits>>),
+        /// After a failed `COMMIT`: whether it is certain that nothing was committed.
+        CommitRefused(oneshot::Sender<bool>),
+        /// Close the connection: its transaction could not be rolled back.
+        Abandon,
     }
 
     fn closed() -> AppError {
@@ -922,6 +926,18 @@ mod bulk {
 
         async fn limits(&mut self, _target: &BulkTarget) -> AppResult<BulkLimits> {
             self.ask(Cmd::Limits).await
+        }
+
+        async fn commit_refused(&mut self) -> bool {
+            let (reply, answer) = oneshot::channel();
+            if self.cmds.send(Cmd::CommitRefused(reply)).await.is_err() {
+                return false;
+            }
+            answer.await.unwrap_or(false)
+        }
+
+        async fn abandon(&mut self) {
+            let _ = self.cmds.send(Cmd::Abandon).await;
         }
     }
 
@@ -968,11 +984,15 @@ mod bulk {
     }
 
     /// Runs the commands until the async side is done or gone, then leaves no transaction.
-    fn serve(c: &Connection, mut cmds: mpsc::Receiver<Cmd>) {
+    /// Returns whether the connection must be closed (asked for, or still in a transaction).
+    fn serve(c: &Connection, mut cmds: mpsc::Receiver<Cmd>) -> bool {
+        // A `COMMIT` returned an error and nothing ran since.
+        let mut commit_failed = false;
         while let Some(cmd) = cmds.blocking_recv() {
             match cmd {
                 Cmd::Batch(sql, reply) => {
                     let mut out = one_statement(c, &sql);
+                    commit_failed = sql == "COMMIT" && out.is_err();
                     // An interrupt can make SQLite roll back by itself: nothing is left
                     // for the ROLLBACK to end.
                     if out.is_err() && sql == "ROLLBACK" && c.is_autocommit() {
@@ -981,16 +1001,27 @@ mod bulk {
                     let _ = reply.send(out);
                 }
                 Cmd::Run(stmt, reply) => {
+                    commit_failed = false;
                     let _ = reply.send(insert(c, &stmt));
                 }
                 Cmd::Limits(reply) => {
                     let _ = reply.send(limits(c));
                 }
+                // SQLite's commit is atomic: a `COMMIT` that returned an error committed
+                // nothing. The transaction is then either still open (`!is_autocommit()`,
+                // the ROLLBACK that follows ends it) or was rolled back by SQLite itself
+                // (`is_autocommit()`, which the ROLLBACK above tolerates). Never an
+                // unknown outcome.
+                Cmd::CommitRefused(reply) => {
+                    let _ = reply.send(commit_failed);
+                }
+                Cmd::Abandon => return true,
             }
         }
         if !c.is_autocommit() {
             let _ = c.execute_batch("ROLLBACK");
         }
+        !c.is_autocommit()
     }
 
     impl SqliteSession {
@@ -1011,10 +1042,9 @@ mod bulk {
                 let Some(c) = guard.as_ref() else {
                     return Err(closed());
                 };
-                serve(c, served);
                 // Still inside the transaction (the ROLLBACK failed): close the connection,
                 // which rolls it back, rather than leave it open on the session.
-                if !c.is_autocommit() {
+                if serve(c, served) {
                     drop(guard.take());
                 }
                 Ok(())

@@ -34,7 +34,15 @@
 //!   the transaction is rolled back and the call returns `Cancelled`.
 //! - **Unknown outcome**: when the `COMMIT` itself is interrupted (lost connection, cancel
 //!   landing on it), nobody knows whether the rows were written. That is returned as an
-//!   error for which [`outcome_unknown`] is true: never a failure, never a success.
+//!   error for which [`outcome_unknown`] is true: never a failure, never a success. So is
+//!   a rollback that could not be confirmed: the connection is abandoned at once (the
+//!   server discards the transaction when it sees the connection close) and **nothing
+//!   more is sent on it**, in particular no diagnosis.
+//! - **Short messages**: a database quotes the value it refuses, and a value can be tens
+//!   of MiB. Every error and failure message leaves [`run_bulk`] cut to
+//!   [`MAX_MESSAGE_BYTES`].
+//! - **Rows written** are the server's own count per statement (a trigger or a conflict
+//!   rule can skip rows), not the rows sent.
 
 use std::collections::HashSet;
 use std::time::Duration;
@@ -102,7 +110,9 @@ pub type BulkItem = Result<Vec<BulkRow>, BulkFailure>;
 pub type BulkReceiver = tokio::sync::mpsc::Receiver<BulkItem>;
 
 /// The result of a bulk insert that ended in a known state: committed when `failure` is
-/// `None` (`inserted` rows written), rolled back otherwise (`inserted` is 0).
+/// `None` (`inserted` rows written, as the server counted them: fewer than the rows sent
+/// when a trigger, a rule or a conflict clause skipped some), rolled back otherwise
+/// (`inserted` is 0).
 #[derive(Debug, Clone, Default)]
 pub struct BulkOutcome {
     pub inserted: u64,
@@ -242,21 +252,70 @@ fn cancelled_error() -> AppError {
     AppError::new(ErrorKind::Cancelled, "import cancelled")
 }
 
+/// Longest message of an error or failure returned by [`run_bulk`], in bytes.
+pub const MAX_MESSAGE_BYTES: usize = 512;
+/// Bytes of a cause quoted inside another message.
+const MAX_CAUSE_BYTES: usize = 200;
+
+/// The start of `text`, at most `max` bytes, cut between two characters.
+fn start_of(text: &str, max: usize) -> &str {
+    if text.len() <= max {
+        return text;
+    }
+    let mut cut = max;
+    while !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    &text[..cut]
+}
+
+/// Cuts `message` to [`MAX_MESSAGE_BYTES`] (an ellipsis says so).
+fn cap(message: &mut String) {
+    const ELLIPSIS: char = '…';
+    if message.len() > MAX_MESSAGE_BYTES {
+        let keep = start_of(message, MAX_MESSAGE_BYTES - ELLIPSIS.len_utf8()).len();
+        message.truncate(keep);
+        message.push(ELLIPSIS);
+    }
+}
+
 /// Message start of the error of an interrupted `COMMIT` (see [`outcome_unknown`]).
 pub const COMMIT_UNKNOWN: &str = "the commit of the import was interrupted: whether the rows \
      were written is unknown, check the table before importing again";
 
+/// Message start of the error of a rollback that could not be confirmed (see
+/// [`outcome_unknown`]).
+pub const ROLLBACK_UNCONFIRMED: &str = "the import was stopped but its rollback could not be \
+     confirmed: the connection was closed so that the server discards the transaction, \
+     check the table before importing again";
+
 fn commit_unknown(cause: &AppError) -> AppError {
     AppError::new(
         ErrorKind::Connection,
-        format!("{COMMIT_UNKNOWN} ({})", cause.message),
+        format!(
+            "{COMMIT_UNKNOWN} ({})",
+            start_of(&cause.message, MAX_CAUSE_BYTES)
+        ),
     )
 }
 
-/// True for the error of a bulk insert whose `COMMIT` was interrupted: the rows may or may
-/// not be written. Every other `Err` of `insert_batches` means nothing was written.
+fn rollback_unconfirmed(cause: &AppError) -> AppError {
+    AppError::new(
+        ErrorKind::Connection,
+        format!(
+            "{ROLLBACK_UNCONFIRMED} ({})",
+            start_of(&cause.message, MAX_CAUSE_BYTES)
+        ),
+    )
+}
+
+/// True for the error of a bulk insert that did not end in a known state: its `COMMIT`
+/// was interrupted (the rows may or may not be written), or its rollback could not be
+/// confirmed (the connection was abandoned with the transaction open). Every other `Err`
+/// of `insert_batches` means nothing was written.
 pub fn outcome_unknown(e: &AppError) -> bool {
-    e.kind == ErrorKind::Connection && e.message.starts_with(COMMIT_UNKNOWN)
+    e.kind == ErrorKind::Connection
+        && (e.message.starts_with(COMMIT_UNKNOWN) || e.message.starts_with(ROLLBACK_UNCONFIRMED))
 }
 
 /// Errors that are not about a row: the link, a cancel, or a statement the driver itself
@@ -282,7 +341,8 @@ fn check_name(name: &str) -> AppResult<()> {
 /// writes into the SQL besides quoted names: words (`timestamp with time zone`), dotted
 /// and quoted names (`"My Schema"."t"`), array brackets (`integer[]`). Anything else
 /// (parentheses, quotes, operators, comments, `;`) is refused: the type sits inside
-/// `CAST(… AS <type>)` and must not be able to leave it.
+/// `CAST(… AS <type>)` and must not be able to leave it. So are the spellings that would
+/// cut a value to one character ([`ONE_CHARACTER_TYPES`]).
 fn check_type_name(ty: &str) -> AppResult<()> {
     let bad = || invalid("a column type is not a plain type name");
     if ty.trim().is_empty() {
@@ -303,12 +363,39 @@ fn check_type_name(ty: &str) -> AppResult<()> {
                 }
             },
             '[' if chars.next() == Some(']') => {}
-            c if c.is_alphanumeric() || matches!(c, '_' | '$' | '.' | ' ') => {}
+            // No `$` outside quotes: `$tag$` would open a dollar-quoted string, and
+            // `format_type` quotes a name that holds one.
+            c if c.is_alphanumeric() || matches!(c, '_' | '.' | ' ') => {}
             _ => return Err(bad()),
         }
     }
+    let spelled = ty
+        .trim()
+        .trim_end_matches("[]")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    if ONE_CHARACTER_TYPES.contains(&spelled.as_str()) {
+        return Err(invalid(
+            "a column type spelled without its length would cut the value: use the base \
+             type's own name (bpchar, \"bit\")",
+        ));
+    }
     Ok(())
 }
+
+/// Spellings PostgreSQL reads as a length of 1: `CAST('hello'::text AS character)` is
+/// `'h'`, without an error. `format_type(oid, -1)`, where base types come from, never
+/// writes them (`bpchar`, `"bit"`).
+const ONE_CHARACTER_TYPES: [&str; 6] = [
+    "character",
+    "char",
+    "bit",
+    "nchar",
+    "national character",
+    "national char",
+];
 
 /// Refuses a target no statement may be built for: no column, an empty name or one with a
 /// NUL byte (no engine has such a name, and a driver could cut the text there), a column
@@ -489,21 +576,45 @@ pub trait TxExec: Send {
     fn take_warnings(&mut self) -> BulkWarnings {
         BulkWarnings::default()
     }
-    /// The transaction could not be rolled back: the connection must go, so that the
-    /// server ends the transaction (the session is lost).
+    /// After a `COMMIT` that returned an error: true when the engine guarantees that
+    /// nothing was committed, whatever the error was (SQLite). `false`: only the error
+    /// itself tells (a link lost on a `COMMIT` is an unknown outcome).
+    async fn commit_refused(&mut self) -> bool {
+        false
+    }
+    /// The transaction could not be rolled back: the connection must go AT ONCE, so that
+    /// the server ends the transaction (the session is lost). Nothing is sent after it.
     async fn abandon(&mut self) {}
 }
 
 /// Rolls back, retried twice (a cancel is re-sent while the import ends, and a late one
-/// may interrupt an attempt). An open transaction must never outlive the insert: if every
-/// attempt fails, the connection is abandoned.
-async fn rollback<E: TxExec>(exec: &mut E, script: &TxScript) {
+/// may interrupt an attempt). Returns whether the transaction is ended. An open
+/// transaction must never outlive the insert: if every attempt fails the connection is
+/// abandoned, and nothing more may be sent on it (a statement sent now could run inside
+/// the transaction, or commit it: MySQL's `START TRANSACTION` does).
+async fn rollback<E: TxExec>(exec: &mut E, script: &TxScript) -> bool {
     for _ in 0..3 {
         if exec.batch(&script.rollback).await.is_ok() {
-            return;
+            return true;
         }
     }
     exec.abandon().await;
+    false
+}
+
+/// Ends the transaction because of `cause`. `Err` when the rollback could not be
+/// confirmed: the connection is abandoned and the caller returns that error at once. It
+/// is `cause` itself when the link was already lost (the server discards the transaction
+/// of a connection it lost), else the error [`outcome_unknown`] recognises.
+async fn undo<E: TxExec>(exec: &mut E, script: &TxScript, cause: &AppError) -> AppResult<()> {
+    if rollback(exec, script).await {
+        return Ok(());
+    }
+    Err(if cause.kind == ErrorKind::ConnectionLost {
+        cause.clone()
+    } else {
+        rollback_unconfirmed(cause)
+    })
 }
 
 /// `begin`, the prelude, and what follows it.
@@ -636,26 +747,24 @@ async fn diagnose<E: TxExec>(
         error: original,
     };
     if let Err(e) = open(exec, job.script, job.prelude).await {
-        rollback(exec, job.script).await;
+        undo(exec, job.script, &e).await?;
         return if aborts(&e) { Err(e) } else { Ok(range) };
     }
     let mut found = None;
     for row in rows {
         if (job.cancelled)() {
-            rollback(exec, job.script).await;
-            return Err(cancelled_error());
+            let e = cancelled_error();
+            undo(exec, job.script, &e).await?;
+            return Err(e);
         }
-        let stmt = match build_insert(job.d, job.target, std::slice::from_ref(row)) {
-            Ok(stmt) => stmt,
-            Err(e) => {
-                rollback(exec, job.script).await;
-                return Err(e);
-            }
+        let run = match build_insert(job.d, job.target, std::slice::from_ref(row)) {
+            Ok(stmt) => exec.run(&stmt).await,
+            Err(e) => Err(e),
         };
-        match exec.run(&stmt).await {
+        match run {
             Ok(_) => {}
             Err(e) if aborts(&e) => {
-                rollback(exec, job.script).await;
+                undo(exec, job.script, &e).await?;
                 return Err(e);
             }
             Err(e) => {
@@ -668,7 +777,8 @@ async fn diagnose<E: TxExec>(
             }
         }
     }
-    rollback(exec, job.script).await;
+    // Never kept, whatever was found.
+    undo(exec, job.script, &range.error).await?;
     Ok(found.unwrap_or(range))
 }
 
@@ -676,13 +786,40 @@ async fn diagnose<E: TxExec>(
 /// docs): `begin`, `prelude` (the caller's statements, e.g. a `CREATE TABLE`, one each),
 /// the inserts, `commit`. `progress` gets the rows written so far after each statement.
 ///
-/// - `Ok` without `failure`: committed.
+/// - `Ok` without `failure`: committed, `inserted` rows as the server counted them.
 /// - `Ok` with a `failure`: rolled back, nothing written. A statement the database refused
 ///   (diagnosed to its line or line range), a row that cannot be sent, a `COMMIT` the
 ///   database refused, or the reader's own failure (`Err` received from `rx`).
 /// - `Err`: rolled back, nothing written (`Cancelled`, a lost connection, a refused target
-///   or prelude), except the error [`outcome_unknown`] recognises.
+///   or prelude), except the errors [`outcome_unknown`] recognises.
+///
+/// Messages are cut to [`MAX_MESSAGE_BYTES`].
 pub async fn run_bulk<E: TxExec>(
+    exec: &mut E,
+    d: Dialect,
+    prelude: &[String],
+    target: &BulkTarget,
+    rx: &mut BulkReceiver,
+    cancelled: &(dyn Fn() -> bool + Sync),
+    progress: &(dyn Fn(u64) + Sync),
+) -> AppResult<BulkOutcome> {
+    match transact(exec, d, prelude, target, rx, cancelled, progress).await {
+        Ok(mut outcome) => {
+            if let Some(failure) = &mut outcome.failure {
+                cap(&mut failure.error.message);
+            }
+            outcome.warning_samples.iter_mut().for_each(cap);
+            Ok(outcome)
+        }
+        Err(mut e) => {
+            cap(&mut e.message);
+            Err(e)
+        }
+    }
+}
+
+/// [`run_bulk`], its messages as the database worded them.
+async fn transact<E: TxExec>(
     exec: &mut E,
     d: Dialect,
     prelude: &[String],
@@ -701,72 +838,77 @@ pub async fn run_bulk<E: TxExec>(
         cancelled,
     };
     if let Err(e) = open(exec, &script, prelude).await {
-        rollback(exec, &script).await;
+        undo(exec, &script, &e).await?;
         return Err(e);
     }
     let limits = match exec.limits(target).await {
-        Ok(limits) if target.columns.len() <= limits.max_params => limits,
-        Ok(limits) => {
-            rollback(exec, &script).await;
-            return Err(invalid(format!(
-                "the table has more columns ({}) than one statement can bind here ({})",
-                target.columns.len(),
-                limits.max_params
-            )));
-        }
+        Ok(limits) if target.columns.len() <= limits.max_params => Ok(limits),
+        Ok(limits) => Err(invalid(format!(
+            "the table has more columns ({}) than one statement can bind here ({})",
+            target.columns.len(),
+            limits.max_params
+        ))),
+        Err(e) => Err(e),
+    };
+    let limits = match limits {
+        Ok(limits) => limits,
         Err(e) => {
-            rollback(exec, &script).await;
+            undo(exec, &script, &e).await?;
             return Err(e);
         }
     };
     let mut inserted = 0u64;
     loop {
-        let rows = match next_item(rx, cancelled).await {
-            None => {
-                rollback(exec, &script).await;
-                return Err(cancelled_error());
-            }
+        // What stops the insert here, if anything: an error, or a failure to report.
+        let stop = match next_item(rx, cancelled).await {
+            None => Err(Err(cancelled_error())),
             Some(None) => break,
-            Some(Some(Err(failure))) => {
-                rollback(exec, &script).await;
-                return Ok(failed(failure));
-            }
-            Some(Some(Ok(rows))) => rows,
-        };
-        if !batch_is_bounded(&rows) {
-            rollback(exec, &script).await;
-            return Err(invalid(
+            Some(Some(Err(failure))) => Err(Ok(failure)),
+            Some(Some(Ok(rows))) if !batch_is_bounded(&rows) => Err(Err(invalid(
                 "a batch of rows is larger than the bulk insert allows: build batches \
                  with BulkBatcher",
-            ));
-        }
-        for chunk in split(target, &rows, &limits) {
-            if cancelled() {
-                rollback(exec, &script).await;
-                return Err(cancelled_error());
+            ))),
+            Some(Some(Ok(rows))) => Ok(rows),
+        };
+        let rows = match stop {
+            Ok(rows) => rows,
+            Err(Err(e)) => {
+                undo(exec, &script, &e).await?;
+                return Err(e);
             }
-            if let Some(failure) = refused_row(target, chunk, &limits) {
-                rollback(exec, &script).await;
+            Err(Ok(failure)) => {
+                undo(exec, &script, &failure.error).await?;
                 return Ok(failed(failure));
             }
-            let stmt = match build_insert(d, target, chunk) {
-                Ok(stmt) => stmt,
-                Err(e) => {
-                    rollback(exec, &script).await;
-                    return Err(e);
-                }
+        };
+        for chunk in split(target, &rows, &limits) {
+            if cancelled() {
+                let e = cancelled_error();
+                undo(exec, &script, &e).await?;
+                return Err(e);
+            }
+            if let Some(failure) = refused_row(target, chunk, &limits) {
+                undo(exec, &script, &failure.error).await?;
+                return Ok(failed(failure));
+            }
+            let run = match build_insert(d, target, chunk) {
+                Ok(stmt) => exec.run(&stmt).await,
+                Err(e) => Err(e),
             };
-            match exec.run(&stmt).await {
-                Ok(_) => {
-                    inserted += chunk.len() as u64;
+            match run {
+                // The server's own count: a trigger or a conflict rule can skip rows.
+                Ok(written) => {
+                    inserted += written;
                     progress(inserted);
                 }
                 Err(e) if aborts(&e) => {
-                    rollback(exec, &script).await;
+                    undo(exec, &script, &e).await?;
                     return Err(e);
                 }
                 Err(e) => {
-                    rollback(exec, &script).await;
+                    // Only once the transaction is known to be ended: the diagnosis
+                    // opens another one.
+                    undo(exec, &script, &e).await?;
                     return diagnose(exec, &job, chunk, e).await.map(failed);
                 }
             }
@@ -774,33 +916,38 @@ pub async fn run_bulk<E: TxExec>(
     }
     // The last moment a cancel can still be honoured: past it, the commit decides.
     if cancelled() {
-        rollback(exec, &script).await;
-        return Err(cancelled_error());
+        let e = cancelled_error();
+        undo(exec, &script, &e).await?;
+        return Err(e);
     }
-    match exec.batch(&script.commit).await {
+    let e = match exec.batch(&script.commit).await {
         Ok(()) => {
             let warnings = exec.take_warnings();
-            Ok(BulkOutcome {
+            return Ok(BulkOutcome {
                 inserted,
                 failure: None,
                 warnings: warnings.count,
                 warning_samples: warnings.samples,
-            })
+            });
         }
-        Err(e) => {
-            // Ends a transaction the failed commit left open; a no-op when it went through.
-            rollback(exec, &script).await;
-            if aborts(&e) {
-                Err(commit_unknown(&e))
-            } else {
-                Ok(failed(BulkFailure {
-                    line: None,
-                    lines: None,
-                    error: e,
-                }))
-            }
-        }
+        Err(e) => e,
+    };
+    // Asked before anything else is sent: what the engine knows about that commit.
+    let refused = exec.commit_refused().await;
+    if aborts(&e) && !refused {
+        // Ends a transaction the commit left open; a no-op when it went through.
+        rollback(exec, &script).await;
+        return Err(commit_unknown(&e));
     }
+    undo(exec, &script, &e).await?;
+    if aborts(&e) {
+        return Err(e);
+    }
+    Ok(failed(BulkFailure {
+        line: None,
+        lines: None,
+        error: e,
+    }))
 }
 
 #[cfg(test)]
@@ -857,6 +1004,12 @@ mod tests {
         log: Vec<String>,
         /// A `run` holding one of these values fails (a row the database refuses).
         bad_values: Vec<String>,
+        /// What such a `run` fails with (default: a `Query` error, "invalid input").
+        bad_value_error: Option<AppError>,
+        /// Rows each `run` reports as written (default: every row it was given).
+        written: Option<u64>,
+        /// What [`TxExec::commit_refused`] answers.
+        commit_refused: bool,
         /// The `run` calls (0-based) that fail once whatever they hold.
         bad_runs: Vec<usize>,
         /// Script statements that fail, with their error (each time).
@@ -898,9 +1051,16 @@ mod tests {
                 return Err(query_error("duplicate key"));
             }
             if values.iter().any(|v| self.bad_values.contains(v)) {
-                return Err(query_error("invalid input"));
+                return Err(self
+                    .bad_value_error
+                    .clone()
+                    .unwrap_or_else(|| query_error("invalid input")));
             }
-            Ok(values.len() as u64)
+            Ok(self.written.unwrap_or(values.len() as u64))
+        }
+
+        async fn commit_refused(&mut self) -> bool {
+            self.commit_refused
         }
 
         async fn limits(&mut self, _target: &BulkTarget) -> AppResult<BulkLimits> {
@@ -1097,10 +1257,28 @@ mod tests {
             "integer[]",
             "\"char\"",
             "public.citext",
-            "\"My Schema\".\"we\"\"ird; -- type\"[]",
+            "\"My Schema\".\"we\"\"ird; -- $t$ type\"[]",
             "été",
+            "bpchar",
+            "bpchar[]",
+            "\"bit\"",
+            "bit varying",
+            "character varying",
         ] {
             assert!(check_type_name(ok).is_ok(), "{ok}");
+        }
+        // A length of 1 PostgreSQL would cut the value to, without an error.
+        for cut in [
+            "character",
+            "CHAR",
+            "bit",
+            "nchar",
+            " national   character ",
+            "character[]",
+            "char[][]",
+        ] {
+            let e = check_type_name(cut).unwrap_err();
+            assert!(e.message.contains("bpchar"), "{cut:?}: {}", e.message);
         }
         for bad in [
             "",
@@ -1118,6 +1296,10 @@ mod tests {
             "int[",
             "a,b",
             "a\nb",
+            // A dollar outside quotes could open a dollar-quoted string.
+            "a$b",
+            "$tag$ x $tag$",
+            "$$",
         ] {
             assert!(check_type_name(bad).is_err(), "{bad:?}");
         }
@@ -1573,28 +1755,284 @@ mod tests {
         assert_eq!(mock.log.last().map(String::as_str), Some("batch ROLLBACK"));
     }
 
-    /// A lost link mid-way is an error (rolled back by the server), never an outcome.
+    /// A rollback that fails: the connection is abandoned and NOTHING more is sent on it.
+    /// No diagnosis: its `begin` would run inside the open transaction (on MySQL,
+    /// `START TRANSACTION` commits it). And the answer is not "nothing was written".
     #[tokio::test]
-    async fn a_failed_rollback_abandons_the_connection() {
+    async fn nothing_is_sent_after_a_failed_rollback() {
+        let mut mock = Mock {
+            bad_values: vec!["3".into()],
+            bad_batches: vec![("ROLLBACK".into(), query_error("interrupted"))],
+            ..Mock::default()
+        };
+        let err = bulk(
+            &mut mock,
+            &[],
+            &one_column(),
+            vec![Ok(rows(1, 1)), Ok(rows(2, 3))],
+        )
+        .await
+        .unwrap_err();
+        assert!(outcome_unknown(&err), "{err:?}");
+        assert_eq!(err.kind, ErrorKind::Connection);
+        assert!(err.message.starts_with(ROLLBACK_UNCONFIRMED), "{}", err.message);
+        assert!(err.message.contains("invalid input"), "{}", err.message);
+        assert!(mock.abandoned, "the transaction may still be open");
+        let stopped = [
+            "batch BEGIN IMMEDIATE",
+            "run 1",
+            "run 2,3",
+            "batch ROLLBACK",
+            "batch ROLLBACK",
+            "batch ROLLBACK",
+        ];
+        assert_eq!(mock.log, stopped);
+
+        // The same for every other way to stop: a reader failure, a cancel, a refused commit.
+        let reader = BulkFailure {
+            line: Some(2),
+            lines: None,
+            error: AppError::new(ErrorKind::Invalid, "bad line"),
+        };
+        let mut mock = Mock {
+            bad_batches: vec![("ROLLBACK".into(), query_error("interrupted"))],
+            ..Mock::default()
+        };
+        let err = bulk(&mut mock, &[], &one_column(), vec![Ok(rows(1, 1)), Err(reader)])
+            .await
+            .unwrap_err();
+        assert!(outcome_unknown(&err), "{err:?}");
+        assert!(mock.abandoned);
+        assert_eq!(mock.log.last().map(String::as_str), Some("batch ROLLBACK"));
+        assert_eq!(mock.log.len(), 5, "{:?}", mock.log);
+
+        let mut mock = Mock {
+            bad_batches: vec![
+                ("COMMIT".into(), query_error("deferred constraint")),
+                ("ROLLBACK".into(), query_error("interrupted")),
+            ],
+            ..Mock::default()
+        };
+        let err = bulk(&mut mock, &[], &one_column(), vec![Ok(rows(1, 1))])
+            .await
+            .unwrap_err();
+        assert!(outcome_unknown(&err), "{err:?}");
+        assert!(err.message.starts_with(ROLLBACK_UNCONFIRMED), "{}", err.message);
+        assert!(mock.abandoned);
+
+        // The link was already lost: that is the answer (the server discards the
+        // transaction of a connection it lost), and still nothing more is sent.
         let lost = AppError::new(ErrorKind::ConnectionLost, "connection lost");
         let mut mock = Mock {
-            bad_values: vec!["2".into()],
+            bad_values: vec!["3".into()],
+            bad_value_error: Some(lost.clone()),
             bad_batches: vec![("ROLLBACK".into(), lost)],
             ..Mock::default()
         };
-        let out = bulk(&mut mock, &[], &one_column(), vec![Ok(rows(1, 1)), Ok(rows(2, 2))])
-            .await
-            .unwrap();
-        assert!(out.failure.is_some());
-        assert!(mock.abandoned, "the transaction may still be open");
+        let err = bulk(
+            &mut mock,
+            &[],
+            &one_column(),
+            vec![Ok(rows(1, 1)), Ok(rows(2, 3))],
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::ConnectionLost);
+        assert!(!outcome_unknown(&err));
+        assert!(mock.abandoned);
+        assert_eq!(mock.log, stopped);
+    }
+
+    /// The diagnosis' own transaction is never kept: if it cannot be rolled back, the
+    /// outcome is not known either.
+    #[tokio::test]
+    async fn a_diagnosis_that_cannot_be_rolled_back_is_not_a_failure() {
+        /// Fails the ROLLBACK of the second transaction only.
+        struct SecondRollbackFails {
+            inner: Mock,
+            rollbacks: usize,
+        }
+
+        #[async_trait]
+        impl TxExec for SecondRollbackFails {
+            async fn batch(&mut self, sql: &str) -> AppResult<()> {
+                if sql == "ROLLBACK" {
+                    self.rollbacks += 1;
+                    if self.rollbacks > 1 {
+                        self.inner.log.push("batch ROLLBACK".into());
+                        return Err(query_error("interrupted"));
+                    }
+                }
+                self.inner.batch(sql).await
+            }
+            async fn run(&mut self, stmt: &Statement) -> AppResult<u64> {
+                self.inner.run(stmt).await
+            }
+            async fn abandon(&mut self) {
+                self.inner.abandon().await;
+            }
+        }
+
+        let mut exec = SecondRollbackFails {
+            inner: Mock {
+                bad_values: vec!["2".into()],
+                ..Mock::default()
+            },
+            rollbacks: 0,
+        };
+        let mut rx = feed(vec![Ok(rows(1, 3))]);
+        let err = run_bulk(
+            &mut exec,
+            Dialect::Sqlite,
+            &[],
+            &one_column(),
+            &mut rx,
+            &|| false,
+            &|_| {},
+        )
+        .await
+        .unwrap_err();
+        assert!(outcome_unknown(&err), "{err:?}");
+        assert!(exec.inner.abandoned);
         assert_eq!(
-            mock.log,
+            exec.inner.log,
             [
+                "batch BEGIN IMMEDIATE",
+                "run 1,2,3",
+                "batch ROLLBACK",
                 "batch BEGIN IMMEDIATE",
                 "run 1",
                 "run 2",
                 "batch ROLLBACK",
                 "batch ROLLBACK",
+                "batch ROLLBACK",
+            ]
+        );
+    }
+
+    /// A database quotes the value it refuses, and a value can be tens of MiB: no message
+    /// leaves `run_bulk` longer than `MAX_MESSAGE_BYTES`.
+    #[tokio::test]
+    async fn messages_are_capped() {
+        // Two bytes per character: the cut must fall between two of them.
+        let huge = format!("invalid input syntax for type integer: \"{}\"", "é".repeat(600_000));
+        assert!(huge.len() > 1024 * 1024);
+        let capped = |message: &str| {
+            assert!(message.len() <= MAX_MESSAGE_BYTES, "{} bytes", message.len());
+            assert!(message.ends_with('…'), "{message}");
+        };
+        // A row the database refuses, in a statement and alone.
+        for items in [vec![Ok(rows(1, 3))], vec![Ok(rows(2, 2))]] {
+            let mut mock = Mock {
+                bad_values: vec!["2".into()],
+                bad_value_error: Some(query_error(&huge)),
+                ..Mock::default()
+            };
+            let out = bulk(&mut mock, &[], &one_column(), items).await.unwrap();
+            let failure = out.failure.expect("a failure");
+            assert_eq!(failure.line, Some(2));
+            capped(&failure.error.message);
+            assert!(failure.error.message.starts_with("invalid input syntax"));
+        }
+        // The reader's own failure.
+        let mut mock = Mock::default();
+        let reader = BulkFailure {
+            line: Some(9),
+            lines: None,
+            error: AppError::new(ErrorKind::Invalid, huge.clone()),
+        };
+        let out = bulk(&mut mock, &[], &one_column(), vec![Err(reader)])
+            .await
+            .unwrap();
+        capped(&out.failure.expect("the reader's failure").error.message);
+        // Errors: a statement that aborts, an unknown outcome (still recognised).
+        let mut mock = Mock {
+            bad_values: vec!["2".into()],
+            bad_value_error: Some(AppError::new(ErrorKind::ConnectionLost, huge.clone())),
+            ..Mock::default()
+        };
+        let err = bulk(&mut mock, &[], &one_column(), vec![Ok(rows(1, 3))])
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::ConnectionLost);
+        capped(&err.message);
+        let mut mock = Mock {
+            bad_batches: vec![(
+                "COMMIT".into(),
+                AppError::new(ErrorKind::ConnectionLost, huge.clone()),
+            )],
+            ..Mock::default()
+        };
+        let err = bulk(&mut mock, &[], &one_column(), vec![Ok(rows(1, 3))])
+            .await
+            .unwrap_err();
+        assert!(outcome_unknown(&err));
+        assert!(err.message.len() <= MAX_MESSAGE_BYTES, "{}", err.message.len());
+        // Warnings quote values too.
+        let mut mock = Mock {
+            warnings: BulkWarnings {
+                count: 1,
+                samples: vec![huge.clone()],
+            },
+            ..Mock::default()
+        };
+        let out = bulk(&mut mock, &[], &one_column(), vec![Ok(rows(1, 3))])
+            .await
+            .unwrap();
+        capped(&out.warning_samples[0]);
+        // A short message is left alone.
+        let mut short = "é".repeat(MAX_MESSAGE_BYTES / 2);
+        cap(&mut short);
+        assert_eq!(short.len(), MAX_MESSAGE_BYTES);
+        assert!(!short.ends_with('…'));
+    }
+
+    /// Rows written are the server's count, not the rows sent (a trigger, a rule or a
+    /// conflict clause can skip some).
+    #[tokio::test]
+    async fn inserted_is_what_the_server_counted() {
+        let mut mock = Mock {
+            written: Some(1),
+            ..Mock::default()
+        };
+        let progress = Mutex::new(Vec::new());
+        let mut rx = feed(vec![Ok(rows(1, 3)), Ok(rows(4, 6))]);
+        let out = run_bulk(
+            &mut mock,
+            Dialect::Sqlite,
+            &[],
+            &one_column(),
+            &mut rx,
+            &|| false,
+            &|n| progress.lock().unwrap().push(n),
+        )
+        .await
+        .unwrap();
+        assert!(out.failure.is_none());
+        assert_eq!(out.inserted, 2);
+        assert_eq!(*progress.lock().unwrap(), [1, 2]);
+    }
+
+    /// An engine that knows a failed `COMMIT` committed nothing (SQLite) settles it: an
+    /// interrupt that lands on the commit is a cancel, not an unknown outcome.
+    #[tokio::test]
+    async fn a_commit_the_engine_knows_failed_is_not_unknown() {
+        let mut mock = Mock {
+            bad_batches: vec![("COMMIT".into(), cancelled_error())],
+            commit_refused: true,
+            ..Mock::default()
+        };
+        let err = bulk(&mut mock, &[], &one_column(), vec![Ok(rows(1, 2))])
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Cancelled);
+        assert!(!outcome_unknown(&err));
+        assert_eq!(
+            mock.log,
+            [
+                "batch BEGIN IMMEDIATE",
+                "run 1,2",
+                "batch COMMIT",
                 "batch ROLLBACK"
             ]
         );

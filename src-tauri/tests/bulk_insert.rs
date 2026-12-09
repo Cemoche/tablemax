@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use common::{mysql_urls, params_from_url, pg_urls, unique_schema};
 use tablemax_lib::driver::bulk::{
     BULK_QUEUE, BulkBatcher, BulkColumn, BulkItem, BulkOutcome, BulkRow, BulkTarget,
-    MAX_BATCH_BYTES, outcome_unknown, rows_per_batch,
+    MAX_BATCH_BYTES, MAX_MESSAGE_BYTES, outcome_unknown, rows_per_batch,
 };
 use tablemax_lib::driver::mysql::connect_mysql;
 use tablemax_lib::driver::postgres::connect_postgres;
@@ -822,6 +822,155 @@ async fn non_transactional_mysql_table_is_refused() {
         assert!(err.message.contains("MyISAM"), "{k:?}: {}", err.message);
         assert_eq!(fx.count("t").await, 0, "{k:?}");
         fx.assert_usable().await;
+    }
+}
+
+/// What a `ROLLBACK` does not take back for sure is refused before the first row, and
+/// whatever cannot be verified is refused too: a view (its rows go to a MyISAM table
+/// here), a table that does not exist, a table with an `INSERT` trigger (it writes to a
+/// MyISAM table here, and the diagnosis would replay it), a MariaDB sequence.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mysql_targets_a_rollback_cannot_undo_are_refused() {
+    for fx in mysql_fixtures().await {
+        let k = fx.kind;
+        fx.run(&format!(
+            "CREATE TABLE {} (id int PRIMARY KEY) ENGINE=MyISAM",
+            fx.q("base")
+        ))
+        .await;
+        fx.run(&format!(
+            "CREATE VIEW {} AS SELECT id FROM {}",
+            fx.q("v"),
+            fx.q("base")
+        ))
+        .await;
+        fx.run(&format!("CREATE TABLE {} (id int PRIMARY KEY)", fx.q("logged")))
+            .await;
+        fx.run(&format!("CREATE TABLE {} (id int) ENGINE=MyISAM", fx.q("log")))
+            .await;
+        fx.run(&format!(
+            "CREATE TRIGGER {} BEFORE INSERT ON {} FOR EACH ROW INSERT INTO {} VALUES (NEW.id)",
+            fx.q("trg"),
+            fx.q("logged"),
+            fx.q("log")
+        ))
+        .await;
+        // A failing row among the rows: without the refusal, the first statement would
+        // leave rows behind and the diagnosis would write them again.
+        let mut rows = ids(1, 20);
+        rows[14] = row(15, &[Some("not a number")]);
+        for (table, needle) in [("v", "view"), ("missing", "not found"), ("logged", "trigger")] {
+            let err = fx
+                .import(fx.target(table, &[("id", "int", false)]), rows.clone())
+                .await
+                .expect_err("refused");
+            assert_eq!(err.kind, ErrorKind::Invalid, "{k:?} {table}: {err:?}");
+            assert!(err.message.contains(needle), "{k:?} {table}: {}", err.message);
+            assert!(!outcome_unknown(&err), "{k:?} {table}");
+        }
+        for table in ["base", "logged", "log"] {
+            assert_eq!(fx.count(table).await, 0, "{k:?}: rows in {table}");
+        }
+        if k == DriverKind::MariaDb {
+            let seq = fx.q("seq");
+            fx.run(&format!("CREATE SEQUENCE {seq}")).await;
+            let target = fx.target("seq", &[("next_not_cached_value", "bigint", false)]);
+            let err = fx
+                .import(target, vec![row(1, &[Some("500")])])
+                .await
+                .expect_err("refused");
+            assert_eq!(err.kind, ErrorKind::Invalid, "{k:?}: {err:?}");
+            assert!(err.message.contains("sequence"), "{k:?}: {}", err.message);
+            // The sequence did not move.
+            assert_eq!(
+                fx.scalar(&format!("SELECT NEXTVAL({seq})")).await.as_deref(),
+                Some("1"),
+                "{k:?}"
+            );
+        }
+        fx.assert_released(fx.backend_id().await.as_deref(), "logged").await;
+        fx.assert_usable().await;
+    }
+}
+
+/// The rows written are the ones the server counted: a trigger that skips rows
+/// (PostgreSQL) or a conflict clause that ignores them (SQLite) is not counted as written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inserted_is_the_servers_count() {
+    for fx in pg_fixtures().await {
+        let k = fx.kind;
+        let t = fx.q("t");
+        let skip = fx.q("skip_even");
+        fx.run(&format!("CREATE TABLE {t} (id integer PRIMARY KEY)")).await;
+        fx.run(&format!(
+            "CREATE FUNCTION {skip}() RETURNS trigger LANGUAGE plpgsql AS $f$ BEGIN \
+             IF NEW.id % 2 = 0 THEN RETURN NULL; END IF; RETURN NEW; END $f$"
+        ))
+        .await;
+        fx.run(&format!(
+            "CREATE TRIGGER skip BEFORE INSERT ON {t} FOR EACH ROW EXECUTE FUNCTION {skip}()"
+        ))
+        .await;
+        let out = fx.import(fx.target("t", &[("id", "integer", false)]), ids(1, 10)).await;
+        assert_committed(k, &out, 5);
+        assert_eq!(fx.count("t").await, 5, "{k:?}");
+    }
+    let fx = sqlite_fixture().await;
+    fx.run("CREATE TABLE t (id INTEGER PRIMARY KEY ON CONFLICT IGNORE)").await;
+    let rows = vec![
+        row(1, &[Some("1")]),
+        row(2, &[Some("2")]),
+        row(3, &[Some("2")]),
+        row(4, &[Some("3")]),
+    ];
+    let out = fx.import(fx.target("t", &[("id", "INTEGER", false)]), rows).await;
+    assert_committed(fx.kind, &out, 3);
+    assert_eq!(fx.count("t").await, 3);
+}
+
+/// A database quotes the value it refuses: with a 1 MiB field the message would be 1 MiB
+/// (PostgreSQL: `invalid input syntax for type integer: "<the whole field>"`). What is
+/// reported stays short.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failure_message_is_short_even_for_a_huge_value() {
+    let huge = "x".repeat(1024 * 1024);
+    for fx in all_fixtures().await {
+        let k = fx.kind;
+        let strict = if fx.server() { "" } else { " STRICT" };
+        fx.run(&format!(
+            "CREATE TABLE {} (id integer PRIMARY KEY, n integer){strict}",
+            fx.q("t")
+        ))
+        .await;
+        let target = fx.target("t", &[("id", "integer", false), ("n", "integer", false)]);
+        // In a statement of several rows (diagnosed) and alone.
+        for rows in [
+            vec![
+                row(1, &[Some("1"), Some("1")]),
+                row(2, &[Some("2"), Some(&huge)]),
+                row(3, &[Some("3"), Some("3")]),
+            ],
+            vec![row(2, &[Some("2"), Some(&huge)])],
+        ] {
+            let batches = vec![rows];
+            let out = fx
+                .import_batches(target.clone(), vec![], batches)
+                .await
+                .unwrap_or_else(|e| panic!("{k:?}: {e:?}"));
+            let failure = out.failure.unwrap_or_else(|| panic!("{k:?}: no failure"));
+            assert_eq!(failure.line, Some(2), "{k:?}");
+            let message = &failure.error.message;
+            assert!(
+                message.len() <= MAX_MESSAGE_BYTES,
+                "{k:?}: a message of {} bytes",
+                message.len()
+            );
+            if k == DriverKind::Postgres {
+                assert!(message.starts_with("invalid input syntax"), "{k:?}: {message}");
+                assert!(message.ends_with('…'), "{k:?}: {message}");
+            }
+        }
+        assert_eq!(fx.count("t").await, 0, "{k:?}");
     }
 }
 
