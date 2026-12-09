@@ -59,7 +59,8 @@ use crate::driver::query::{
 };
 use crate::driver::{
     self, AnySession, Canceller, Capabilities, ConnectParams, Dialect, DocumentSession, DriverKind,
-    ObjectRef, PageRequest, ResultSet, RowCount, Session, SessionBase, StatementOutcome,
+    ExecFailure, ObjectRef, PageRequest, ResultSet, RowCount, Session, SessionBase,
+    StatementOutcome,
 };
 use crate::error::{AppError, AppResult, ErrorKind};
 use crate::flags;
@@ -138,6 +139,10 @@ pub enum ExecEvent {
     StatementFailed {
         index: usize,
         error: AppError,
+        /// The result sets the statement sent before its error (a MySQL / MariaDB
+        /// procedure that fails after a SELECT, see `driver::ExecFailure`); absent when none.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        received: Option<StatementOutcome>,
     },
     BatchFinished {
         cancelled: bool,
@@ -2377,10 +2382,11 @@ impl SessionManager {
                 break;
             }
             sink(ExecEvent::StatementStarted { index });
-            let result = entry.session.execute(sql).await;
+            let result = entry.session.execute_with_received(sql).await;
             ctl.in_statement.store(false, SeqCst);
             if let Some(conn_id) = &history_conn {
-                history_entries.push(history_entry(conn_id, sql, &result));
+                let outcome = result.as_ref().map_err(|f| &f.error);
+                history_entries.push(history_entry(conn_id, sql, outcome));
             }
             match result {
                 Ok(outcome) => {
@@ -2390,10 +2396,14 @@ impl SessionManager {
                         break;
                     }
                 }
-                Err(error) => {
+                Err(ExecFailure { error, received }) => {
                     cancelled =
                         error.kind == ErrorKind::Cancelled || ctl.cancel_requested.load(SeqCst);
-                    sink(ExecEvent::StatementFailed { index, error });
+                    sink(ExecEvent::StatementFailed {
+                        index,
+                        error,
+                        received,
+                    });
                     break;
                 }
             }
@@ -3119,15 +3129,22 @@ impl SessionManager {
 fn history_entry(
     connection_id: &str,
     sql: &str,
-    result: &AppResult<StatementOutcome>,
+    result: Result<&StatementOutcome, &AppError>,
 ) -> NewHistoryEntry {
     let (elapsed_ms, rows, error) = match result {
         Ok(o) => (
             Some(o.elapsed_ms),
             // A command's own count first: rows a PostgreSQL rule returned with it are not
-            // the rows it wrote.
-            o.rows_affected
-                .or_else(|| o.result.as_ref().map(|r| r.rows.len() as u64)),
+            // the rows it wrote. Otherwise the rows of every set the statement returned
+            // (a MySQL CALL may send several): one entry per statement.
+            o.rows_affected.or_else(|| {
+                o.result.as_ref().map(|r| {
+                    std::iter::once(r)
+                        .chain(&o.more)
+                        .map(|set| set.rows.len() as u64)
+                        .sum()
+                })
+            }),
             None,
         ),
         Err(e) => (None, None, Some(e.message.clone())),
@@ -3329,10 +3346,11 @@ mod tests {
             history_entry(
                 "c",
                 "q",
-                &Ok(StatementOutcome {
+                Ok(&StatementOutcome {
                     result,
                     rows_affected,
                     elapsed_ms: 1,
+                    ..Default::default()
                 }),
             )
             .rows
@@ -3342,6 +3360,19 @@ mod tests {
         assert_eq!(rows(Some(set(2)), None), Some(2));
         assert_eq!(rows(None, Some(5)), Some(5));
         assert_eq!(rows(None, None), None);
+        // A MySQL CALL that sent three sets: one entry, the rows of all of them (#36).
+        let call = history_entry(
+            "c",
+            "call p()",
+            Ok(&StatementOutcome {
+                result: Some(set(2)),
+                more: vec![set(3), set(0)],
+                ..Default::default()
+            }),
+        );
+        assert_eq!(call.rows, Some(5));
+        let failed = history_entry("c", "call p()", Err(&AppError::new(ErrorKind::Query, "boom")));
+        assert_eq!((failed.rows, failed.error.as_deref()), (None, Some("boom")));
     }
 
     struct Fx {
@@ -3433,7 +3464,7 @@ mod tests {
         match e {
             ExecEvent::StatementStarted { index } => format!("started{index}"),
             ExecEvent::StatementFinished { index, .. } => format!("finished{index}"),
-            ExecEvent::StatementFailed { index, error } => {
+            ExecEvent::StatementFailed { index, error, .. } => {
                 format!("failed{index}:{:?}", error.kind)
             }
             ExecEvent::BatchFinished { cancelled } => format!("batch:{cancelled}"),
@@ -5201,15 +5232,40 @@ mod tests {
         let failed = j(ExecEvent::StatementFailed {
             index: 0,
             error: AppError::new(ErrorKind::Cancelled, "query cancelled"),
+            received: None,
         });
         assert_eq!(failed["event"], "statementFailed");
         assert_eq!(failed["data"]["error"]["kind"], "cancelled");
+        assert!(failed["data"].get("received").is_none(), "{failed}");
+        // A procedure that failed after a SELECT: the set it sent comes with the error (#36).
+        let set = ResultSet {
+            columns: vec![],
+            rows: vec![],
+            truncated: false,
+        };
+        let failed = j(ExecEvent::StatementFailed {
+            index: 1,
+            error: AppError::new(ErrorKind::Query, "boom"),
+            received: Some(StatementOutcome {
+                result: Some(set.clone()),
+                more: vec![set],
+                elapsed_ms: 2,
+                ..Default::default()
+            }),
+        });
+        assert_eq!(
+            failed["data"]["received"],
+            serde_json::json!({"result": {"columns": [], "rows": [], "truncated": false},
+                "rowsAffected": null, "elapsedMs": 2,
+                "more": [{"columns": [], "rows": [], "truncated": false}]})
+        );
         let fin = j(ExecEvent::StatementFinished {
             index: 1,
             outcome: StatementOutcome {
                 result: None,
                 rows_affected: Some(3),
                 elapsed_ms: 4,
+                ..Default::default()
             },
         });
         assert_eq!(fin["data"]["outcome"]["rowsAffected"], 3);
@@ -5338,6 +5394,7 @@ mod tests {
                 result: None,
                 rows_affected: Some(0),
                 elapsed_ms: 0,
+                ..Default::default()
             })
         }
         async fn list_routines(&self, _: Option<&str>) -> AppResult<Vec<DbRoutine>> {

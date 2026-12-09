@@ -70,6 +70,17 @@
 //! executable comment disables it. The client-side `DELIMITER` command never reaches the
 //! driver: the frontend splitter (`splitStatements`) handles it.
 //!
+//! Several result sets for one statement (#36): a `CALL` sends one set per SELECT its
+//! procedure runs, then an OK packet (mysql_async advertises CLIENT_MULTI_RESULTS, which
+//! `CALL` needs). `run_on` reads every result to the end and keeps the sets (`Sent`;
+//! `StatementOutcome::more` past the first), rows capped for the whole statement and sets
+//! at `MAX_RESULT_SETS`. CLIENT_MULTI_STATEMENTS stays advertised as well (see above): the
+//! server would run a second statement of the same text, so the guard, which runs before
+//! anything is sent, is what keeps a call to one statement; reading the sets only reads
+//! what that one statement sent. A server error after complete sets (a SIGNAL after a
+//! SELECT) is returned with them (`Session::execute_with_received`), never next to a
+//! cancel or a lost link.
+//!
 //! Parameters (`query`): a server-side prepared statement (`exec`) would return rows in the
 //! binary protocol, decoded differently (dates, floats, YEAR). Instead the values are bound
 //! into session variables (`SET @__tablemax_p1 = ?, ..` through `exec`, so they never enter
@@ -115,13 +126,14 @@ use super::query::{SqlParam, Statement, is_binary};
 use super::sql::qualified;
 use super::tls::{SslConfig, SslMode, load_files, native_roots, off_runtime};
 use super::{
-    Canceller, ColumnMeta, ConnectParams, DbObject, Dialect, ObjectKind, ObjectRef, ResultSet,
-    RowCount, Session, SessionBase, StatementOutcome,
+    Canceller, ColumnMeta, ConnectParams, DbObject, Dialect, ExecFailure, ObjectKind, ObjectRef,
+    ResultSet, RowCount, Session, SessionBase, StatementOutcome,
 };
 use crate::error::{AppError, AppResult, ErrorKind};
 use crate::relay::{OneShot, Route};
 use crate::value::{
-    CellValue, MAX_RESULT_ROWS, bytes_value, float_value, int_value, json_cell, text_cell,
+    CellValue, MAX_RESULT_ROWS, MAX_RESULT_SETS, bytes_value, float_value, int_value, json_cell,
+    text_cell,
 };
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -356,6 +368,73 @@ fn from_rows<T: FromRow>(rows: Vec<Row>) -> AppResult<Vec<T>> {
 /// The session-state query. The explicit LIMIT overrides `sql_select_limit` (which the
 /// user can set to 0 to get an empty answer).
 const SESSION_MODES_SQL: &str = "SELECT @@SESSION.sql_mode, @@SESSION.character_set_client LIMIT 1";
+
+type JsonCache = HashMap<(String, String), HashSet<String>>;
+
+/// What one statement sent (see `MySession::run_on`): its result sets in order (rows capped
+/// together at `MAX_RESULT_ROWS`, sets at `MAX_RESULT_SETS`; `dropped`: the sets read past
+/// that limit and not kept), and the affected rows of its final status (the OK packet of a
+/// statement without rows, or the one that ends a `CALL`).
+#[derive(Default)]
+struct Sent {
+    sets: Vec<ResultSet>,
+    dropped: u64,
+    affected: u64,
+}
+
+impl Sent {
+    fn first(self) -> Option<ResultSet> {
+        self.sets.into_iter().next()
+    }
+
+    fn outcome(self, elapsed: Duration) -> StatementOutcome {
+        let mut sets = self.sets.into_iter();
+        let result = sets.next();
+        StatementOutcome {
+            // A statement without rows reports its count, as always. Next to sets, the
+            // status that ends a `CALL` keeps the count of the procedure's last statement
+            // when it wrote rows (what the mysql client prints after the sets).
+            rows_affected: (result.is_none() || self.affected > 0).then_some(self.affected),
+            result,
+            elapsed_ms: elapsed.as_millis() as u64,
+            more: sets.collect(),
+            sets_dropped: self.dropped,
+        }
+    }
+}
+
+/// A statement that failed, with the complete result sets it sent before its error
+/// (a procedure that raises an error after a SELECT; see [`ExecFailure`]). Turns into its
+/// `AppError` (the sets dropped) wherever a caller has no use for them.
+struct RunFailure {
+    error: AppError,
+    received: Option<Sent>,
+}
+
+impl From<AppError> for RunFailure {
+    fn from(error: AppError) -> Self {
+        RunFailure {
+            error,
+            received: None,
+        }
+    }
+}
+
+impl From<RunFailure> for AppError {
+    fn from(f: RunFailure) -> Self {
+        f.error
+    }
+}
+
+type RunResult<T> = Result<T, RunFailure>;
+
+/// One result set as read off the wire, decoded once the statement's response is over
+/// (the MariaDB JSON lookup needs the connection).
+struct RawSet {
+    cols: Vec<Column>,
+    rows: Vec<Row>,
+    truncated: bool,
+}
 
 /// The session's sql_mode flags and its unsafe client character set, if any.
 async fn read_session_modes(conn: &mut Conn) -> Result<(Modes, Option<String>), AppError> {
@@ -1832,12 +1911,12 @@ impl MySession {
         Ok(())
     }
 
-    async fn run(&self, sql: &str) -> AppResult<(Option<ResultSet>, u64)> {
+    async fn run(&self, sql: &str) -> RunResult<Sent> {
         self.run_bound(sql, &[], false, None).await
     }
 
     /// Runs one statement (with its bound parameters) under the connection lock.
-    /// Returns (result set, rows affected); `full` keeps text and JSON values whole.
+    /// Returns what it sent (see [`Sent`]); `full` keeps text and JSON values whole.
     /// `cancel` is armed while this statement holds the lock, before anything of it runs,
     /// and disarmed (its `KILL QUERY`s ended) before the cleanup that follows it.
     async fn run_bound(
@@ -1846,9 +1925,9 @@ impl MySession {
         params: &[SqlParam],
         full: bool,
         cancel: Option<&StatementCancel>,
-    ) -> AppResult<(Option<ResultSet>, u64)> {
+    ) -> RunResult<Sent> {
         if self.lost.load(Ordering::SeqCst) {
-            return Err(Self::gone());
+            return Err(Self::gone().into());
         }
         let mut guard = self.inner.lock().await;
         let inner = &mut *guard;
@@ -1860,10 +1939,10 @@ impl MySession {
             inner.unsafe_charset.as_deref(),
             inner.modes_unknown,
         ) {
-            return Err(e);
+            return Err(e.into());
         }
         let Some(conn) = inner.conn.as_mut() else {
-            return Err(Self::gone());
+            return Err(Self::gone().into());
         };
         if self.mariadb && !keeps_json_cache(sql, inner.modes) {
             inner.json_cache.clear();
@@ -1888,7 +1967,7 @@ impl MySession {
         // Settled before the cleanup and the re-read below: a KILL still in flight would
         // otherwise hit them (and could leave the bound values set).
         let was_cancelled = self.canceller.delivered(my_seq).await;
-        let link_lost = matches!(&out, Err(e) if e.kind == ErrorKind::ConnectionLost);
+        let link_lost = matches!(&out, Err(f) if f.error.kind == ErrorKind::ConnectionLost);
         if !params.is_empty() && !link_lost {
             Self::clear_prepared(conn, params.len(), prepared).await;
         }
@@ -1904,18 +1983,25 @@ impl MySession {
             }
         }
         match out {
-            Err(e) => {
-                self.note_loss(&e);
-                Err(e)
+            Err(f) => {
+                self.note_loss(&f.error);
+                // Sets received before an error go with the statement's own error only:
+                // never with a cancel (one of them may be an interrupted `SLEEP()`'s) or a
+                // lost link.
+                if was_cancelled || f.error.kind != ErrorKind::Query {
+                    Err(f.error.into())
+                } else {
+                    Err(f)
+                }
             }
             // MySQL/MariaDB answer an interrupted `SELECT SLEEP()` (and similar) with a
             // normal result instead of error 1317. A cancel that landed while a
             // row-returning statement was running therefore reports Cancelled; DML is
             // never rewritten since its effects may have been applied.
-            Ok((Some(_), _)) if was_cancelled => {
-                Err(AppError::new(ErrorKind::Cancelled, "query cancelled"))
+            Ok(sent) if was_cancelled && !sent.sets.is_empty() => {
+                Err(AppError::new(ErrorKind::Cancelled, "query cancelled").into())
             }
-            Ok(v) => Ok(v),
+            Ok(sent) => Ok(sent),
         }
     }
 
@@ -1924,12 +2010,12 @@ impl MySession {
     /// returns whether the statement was prepared; [`Self::clear_prepared`] clears both.
     async fn run_prepared(
         conn: &mut Conn,
-        json_cache: &mut HashMap<(String, String), HashSet<String>>,
+        json_cache: &mut JsonCache,
         mariadb: bool,
         sql: &str,
         params: &[SqlParam],
         full: bool,
-    ) -> (AppResult<(Option<ResultSet>, u64)>, bool) {
+    ) -> (RunResult<Sent>, bool) {
         let vars = param_vars(params.len());
         let mut set = format!("SET {SQL_VAR} = ?");
         let mut values = vec![Value::Bytes(sql.as_bytes().to_vec())];
@@ -1947,13 +2033,13 @@ impl MySession {
         }
         let live = |e: MyError| map_err(&e, true);
         if let Err(e) = conn.exec_drop(set, values).await {
-            return (Err(live(e)), false);
+            return (Err(live(e).into()), false);
         }
         if let Err(e) = conn
             .query_drop(format!("PREPARE {STMT_NAME} FROM {SQL_VAR}"))
             .await
         {
-            return (Err(live(e)), false);
+            return (Err(live(e).into()), false);
         }
         let exec = format!("EXECUTE {STMT_NAME} USING {}", vars.join(", "));
         (
@@ -1985,34 +2071,137 @@ impl MySession {
         }
     }
 
+    /// Runs `sql` and reads everything it sends: every result set in order, then its final
+    /// status, so the session stays in sync (a cancel still lands meanwhile). Only a `CALL`
+    /// sends more than one set: one per SELECT its procedure runs, then an OK packet (the
+    /// single-statement guard ran before, in `run_bound`; reading the sets adds no way
+    /// in). At most `MAX_RESULT_ROWS` rows are kept for the whole statement (one more row
+    /// marks its set truncated; a later set keeps its columns, and is truncated when it had
+    /// rows) and at most `MAX_RESULT_SETS` sets (the rest is read and counted). An error
+    /// after complete sets (a procedure's SIGNAL) comes back with them (`RunFailure`); an
+    /// error inside a set drops that set.
     async fn run_on(
         conn: &mut Conn,
-        json_cache: &mut HashMap<(String, String), HashSet<String>>,
+        json_cache: &mut JsonCache,
         mariadb: bool,
         sql: &str,
         full: bool,
-    ) -> AppResult<(Option<ResultSet>, u64)> {
-        let mut qr = conn.query_iter(sql).await.map_err(|e| map_err(&e, true))?;
-        let cols: Vec<Column> = qr.columns_ref().to_vec();
-        if cols.is_empty() {
-            let affected = qr.affected_rows();
-            qr.drop_result().await.map_err(|e| map_err(&e, true))?;
-            return Ok((None, affected));
-        }
-        // Keep at most MAX_RESULT_ROWS rows in memory; one more row marks the result as
-        // truncated and the rest is read and discarded by `drop_result` (a cancel still
-        // lands while it drains).
-        let mut rows: Vec<Row> = Vec::new();
-        let mut truncated = false;
-        while let Some(row) = qr.next().await.map_err(|e| map_err(&e, true))? {
-            if rows.len() == MAX_RESULT_ROWS {
-                truncated = true;
-                break;
+    ) -> RunResult<Sent> {
+        let mut qr = conn
+            .query_iter(sql)
+            .await
+            .map_err(|e| map_err(&e, true))?;
+        let mut raw: Vec<RawSet> = Vec::new();
+        let mut kept = 0usize;
+        let mut dropped = 0u64;
+        let mut affected = 0u64;
+        let read = async {
+            // `columns` is `None` once nothing is pending: the response is over (or the
+            // server sent an error, which `drop_result` below surfaces).
+            while let Some(cols) = qr.columns() {
+                if cols.is_empty() {
+                    // A status without rows: a statement's count, or the OK packet that
+                    // ends a CALL (after its sets).
+                    affected = qr.affected_rows();
+                    if qr.is_empty() {
+                        break;
+                    }
+                    qr.next().await?;
+                    continue;
+                }
+                let cols: Vec<Column> = cols.to_vec();
+                let keep = raw.len() < MAX_RESULT_SETS;
+                let mut rows: Vec<Row> = Vec::new();
+                let mut truncated = false;
+                // `next` ends the set with `None` and moves on to the next result.
+                while let Some(row) = qr.next().await? {
+                    if !keep {
+                        continue;
+                    }
+                    if kept == MAX_RESULT_ROWS {
+                        truncated = true;
+                        continue;
+                    }
+                    rows.push(row);
+                    kept += 1;
+                }
+                if keep {
+                    raw.push(RawSet {
+                        cols,
+                        rows,
+                        truncated,
+                    });
+                } else {
+                    dropped += 1;
+                }
             }
-            rows.push(row);
+            Ok::<(), MyError>(())
         }
-        // Drain the rest, plus any trailing result sets (e.g. the OK packet after CALL).
-        qr.drop_result().await.map_err(|e| map_err(&e, true))?;
+        .await;
+        // Anything left (an error the server sent after the last set surfaces here).
+        let read = match read {
+            Ok(()) => qr.drop_result().await,
+            Err(e) => {
+                drop(qr);
+                Err(e)
+            }
+        };
+        let error = match read {
+            Ok(()) => None,
+            Err(e) => Some(map_err(&e, true)),
+        };
+        if let Some(error) = error {
+            // Only the statement's own error keeps what came before it.
+            if raw.is_empty() || error.kind != ErrorKind::Query {
+                return Err(error.into());
+            }
+            let sets = match Self::decode_sets(conn, json_cache, mariadb, raw, full).await {
+                Ok(sets) => sets,
+                Err(_) => return Err(error.into()),
+            };
+            return Err(RunFailure {
+                error,
+                received: Some(Sent {
+                    sets,
+                    dropped,
+                    affected: 0,
+                }),
+            });
+        }
+        Ok(Sent {
+            sets: Self::decode_sets(conn, json_cache, mariadb, raw, full).await?,
+            dropped,
+            affected,
+        })
+    }
+
+    async fn decode_sets(
+        conn: &mut Conn,
+        json_cache: &mut JsonCache,
+        mariadb: bool,
+        raw: Vec<RawSet>,
+        full: bool,
+    ) -> AppResult<Vec<ResultSet>> {
+        let mut sets = Vec::with_capacity(raw.len());
+        for set in raw {
+            sets.push(Self::decode_set(conn, json_cache, mariadb, set, full).await?);
+        }
+        Ok(sets)
+    }
+
+    /// One set's values, typed from its columns.
+    async fn decode_set(
+        conn: &mut Conn,
+        json_cache: &mut JsonCache,
+        mariadb: bool,
+        set: RawSet,
+        full: bool,
+    ) -> AppResult<ResultSet> {
+        let RawSet {
+            cols,
+            rows,
+            truncated,
+        } = set;
         // MariaDB has no JSON column type (JSON = LONGTEXT + CHECK json_valid) and
         // mysql_async does not negotiate extended metadata: recover it from the catalog.
         let mut is_json = vec![false; cols.len()];
@@ -2088,14 +2277,11 @@ impl MySession {
                 },
             })
             .collect();
-        Ok((
-            Some(ResultSet {
-                columns,
-                rows: out_rows,
-                truncated,
-            }),
-            0,
-        ))
+        Ok(ResultSet {
+            columns,
+            rows: out_rows,
+            truncated,
+        })
     }
 
     /// `query` / `query_full` / `query_cancellable`; `full` keeps text and JSON values whole.
@@ -2105,8 +2291,8 @@ impl MySession {
         full: bool,
         cancel: Option<&StatementCancel>,
     ) -> AppResult<ResultSet> {
-        let (rs, _) = self.run_bound(&stmt.sql, &stmt.params, full, cancel).await?;
-        Ok(rs.unwrap_or(ResultSet {
+        let sent = self.run_bound(&stmt.sql, &stmt.params, full, cancel).await?;
+        Ok(sent.first().unwrap_or(ResultSet {
             columns: vec![],
             rows: vec![],
             truncated: false,
@@ -2178,12 +2364,13 @@ impl MySession {
                     false,
                 )
                 .await;
-                if !matches!(&out, Err(e) if e.kind == ErrorKind::ConnectionLost) {
+                if !matches!(&out, Err(f) if f.error.kind == ErrorKind::ConnectionLost) {
                     Self::clear_prepared(conn, stmt.params.len(), prepared).await;
                 }
                 out
             }
-            .map(|(_, n)| n);
+            .map(|sent| sent.affected)
+            .map_err(AppError::from);
             if self.canceller.requested_seq.load(Ordering::SeqCst) == my_seq {
                 result = Err(AppError::new(ErrorKind::Cancelled, "query cancelled"));
             }
@@ -3117,7 +3304,7 @@ impl SessionBase for MySession {
             }
         }
         let q = qualified(Dialect::MySql, obj);
-        let (rs, _) = self.run(&format!("SELECT COUNT(*) FROM {q}")).await?;
+        let rs = self.run(&format!("SELECT COUNT(*) FROM {q}")).await?.first();
         match rs
             .and_then(|r| r.rows.into_iter().next())
             .map(|mut r| r.remove(0))
@@ -3319,17 +3506,18 @@ impl Session for MySession {
     }
 
     async fn execute(&self, sql: &str) -> AppResult<StatementOutcome> {
+        self.execute_with_received(sql).await.map_err(|f| f.error)
+    }
+
+    async fn execute_with_received(&self, sql: &str) -> Result<StatementOutcome, ExecFailure> {
         let start = Instant::now();
-        let (result, affected) = self.run(sql).await?;
-        Ok(StatementOutcome {
-            rows_affected: if result.is_none() {
-                Some(affected)
-            } else {
-                None
-            },
-            result,
-            elapsed_ms: start.elapsed().as_millis() as u64,
-        })
+        match self.run(sql).await {
+            Ok(sent) => Ok(sent.outcome(start.elapsed())),
+            Err(RunFailure { error, received }) => Err(ExecFailure {
+                error,
+                received: received.map(|sent| sent.outcome(start.elapsed())),
+            }),
+        }
     }
 
     async fn schema_graph(&self, schema: Option<&str>) -> AppResult<SchemaGraph> {
