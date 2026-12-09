@@ -202,6 +202,11 @@ impl Expansion<'_> {
                     if self.files_left == 0 || self.problem.is_some() {
                         return;
                     }
+                    // A directory (`Include ~/.ssh/config.d` without a `*`) is skipped, as
+                    // OpenSSH 10 does; an unreadable file, a FIFO or a device stays an error.
+                    if file.is_dir() {
+                        continue;
+                    }
                     let inner_label: Arc<str> = display_path(&file, self.home).into();
                     let inner = match read_config(&file) {
                         Ok(inner) => inner,
@@ -642,6 +647,15 @@ mod tests {
         let r = c.resolve("h").unwrap();
         assert_eq!((r.port, r.user), (2200, None));
         assert_eq!(c.resolve("bad").unwrap_err().message, "~/.ssh/config line 6: bad Port \"22x\"");
+    }
+
+    /// An `Include` naming a directory is skipped, as OpenSSH 10 does (`Include
+    /// ~/.ssh/config.d` without a `*`), on every system.
+    #[test]
+    fn a_directory_include_is_skipped() {
+        let dir = home_with_config(b"Include adir\nHost h\n  Port 2200\n");
+        std::fs::create_dir(dir.path().join(".ssh").join("adir")).unwrap();
+        assert_eq!(load_home(dir.path()).resolve("h").unwrap().port, 2200);
     }
 
     /// An `Include` naming a file that does not exist is ignored, as OpenSSH does.
