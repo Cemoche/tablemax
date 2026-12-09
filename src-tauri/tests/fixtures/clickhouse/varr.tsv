@@ -1,0 +1,4 @@
+v	sv
+Variant(Array(String), UInt8)	String
+['it\'s','a\tb']	[\'it\\\'s\',\'a\\tb\']
+7	7

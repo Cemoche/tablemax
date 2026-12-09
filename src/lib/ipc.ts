@@ -51,10 +51,14 @@ import type {
   SavedQuery,
   KillAction,
   KillOutcome,
+  KillStatement,
+  KillTarget,
   ProcessList,
 } from "./types";
 import type { ResizeDirection } from "./types";
+import type { WindowReady } from "./types";
 import type { AlterOp, StructureOutcome, StructurePreview, TableAction } from "./types";
+import type { ExportRequest, TransferEvent, TransferStart } from "./types";
 
 export const connectionsList = () => invoke<ConnectionConfig[]>("connections_list");
 
@@ -382,6 +386,24 @@ export const sqlCancel = (sessionId: string) => invoke<void>("sql_cancel", { ses
 export const transferCancel = (jobId: string) => invoke<void>("transfer_cancel", { jobId });
 
 /**
+ * Exports rows to a file: the backend checks the request (rejects before any dialog when it
+ * would refuse it), opens the native save dialog itself (no path goes through the webview),
+ * then starts the job. Resolves `null` when the dialog is cancelled, else the started
+ * transfer; its events then arrive on `onEvent` (possibly before the promise resolves:
+ * keep them until the job id is known). `confirmed`: for a SQL result's export only.
+ */
+export const exportStart = (
+  workspaceId: string,
+  request: ExportRequest,
+  onEvent: (e: TransferEvent) => void,
+  confirmed = false,
+) => {
+  const channel = new Channel<TransferEvent>();
+  channel.onmessage = onEvent;
+  return invoke<TransferStart | null>("export_start", { workspaceId, request, confirmed, onEvent: channel });
+};
+
+/**
  * The ER graph of `schema` (null = the engine's default), read on the dedicated SQL session
  * `sessionId` as its batch: `sqlCancel(sessionId)` stops it (rejects with `cancelled`), a
  * batch already running there makes it reject with `invalid`. Catalog reads only.
@@ -449,7 +471,8 @@ export const boardGet = (boardId: string) => invoke<Board>("board_get", { boardI
 
 /**
  * Validates and saves the whole board (an empty `id` creates it). `changed`: it was saved
- * elsewhere since it was read; nothing was written and `v` is the saved version.
+ * elsewhere since it was read; nothing was written and `v` is the saved version. A
+ * refusal (`invalid`) about one widget carries its id in `widgetId`.
  */
 export const boardSave = (board: Board) => invoke<BoardSaveOutcome>("board_save", { board });
 
@@ -457,15 +480,21 @@ export const boardDelete = (boardId: string) => invoke<void>("board_delete", { b
 
 /**
  * Opens a dedicated read-only session for a board tab (on the workspace's current
- * database); close it with `sqlSessionClose`, cancel a query with `sqlCancel`.
+ * database); close it with `sqlSessionClose`, cancel a query with `sqlCancel`. Nothing but
+ * `boardQuery` runs on it. The backend closes it with the workspace, on a reconnect and on
+ * a database switch.
  */
 export const boardSessionOpen = (workspaceId: string) =>
   invoke<string>("board_session_open", { workspaceId });
 
 /**
  * Runs one widget query on a board session (one read statement, read-only transaction,
- * capped rows, server time limit). Safe mode `confirmAll`: rejects with
- * `confirmationRequired` unless `confirmed`.
+ * capped rows and cells, server time limit). Rejects with: `invalid` when it will not run
+ * as it is (checked like a saved widget, or refused by the database as a write);
+ * `confirmationRequired` under safe mode `confirmAll` unless `confirmed` (which covers
+ * this text only); `query` for a time limit (`WIDGET_TIMED_OUT`), a query already running
+ * on the session, or any other database error; `connectionLost` / `notFound` when the
+ * session is gone; `cancelled` after `sqlCancel`.
  */
 export const boardQuery = (sessionId: string, sql: string, confirmed = false) =>
   invoke<StatementOutcome>("board_query", { sessionId, sql, confirmed });
@@ -573,6 +602,22 @@ export const windowCloseHold = () => invoke<boolean>("window_close_hold");
 /** The user kept this window: its pending close is dropped, the next one asks again. */
 export const windowCloseCancelled = () => invoke<void>("window_close_cancelled");
 
+/**
+ * This page loaded: the backend closes whatever it still holds for this window (the
+ * workspaces of a page that was reloaded) and answers with the window's label. Call it
+ * once per page load, before anything opens a workspace. No label is sent: Rust takes the
+ * window from Tauri.
+ */
+export const windowReady = () => invoke<WindowReady>("window_ready");
+
+/**
+ * Brings forward the window that holds the connection and tells its page to show that
+ * workspace; resolves false when no window holds it (open it then). The answer to a
+ * `workspaceOpen` rejected with `openInOtherWindow`.
+ */
+export const windowShowConnection = (connectionId: string) =>
+  invoke<boolean>("window_show_connection", { connectionId });
+
 // ---- Frameless window (commands.rs): done in Rust so the capabilities stay at core:default ----
 
 export const windowMinimize = () => invoke<void>("window_minimize");
@@ -601,17 +646,23 @@ export const windowClose = () => invoke<void>("window_close");
 export const processesList = (sessionId: string) =>
   invoke<ProcessList>("processes_list", { sessionId });
 
-/** The exact statements `processesKill` would send, one per id (display only, nothing sent). */
-export const processesKillSql = (sessionId: string, ids: number[], action: KillAction) =>
-  invoke<string[]>("processes_kill_sql", { sessionId, ids, action });
+/**
+ * The exact statements `processesKill` would send, one per target with its id (display only,
+ * nothing sent). Rejects (invalid) for a target the last list of this session did not show.
+ */
+export const processesKillSql = (sessionId: string, targets: KillTarget[], action: KillAction) =>
+  invoke<KillStatement[]>("processes_kill_sql", { sessionId, targets, action });
 
 /**
- * Kills each id, independently (one outcome per id, with its error). Unconfirmed on a
+ * Kills each target, independently (one outcome per target). `approved`: the `sql` of the
+ * statements the confirmation showed for exactly these targets, in order (required with
+ * `confirmed`; other statements reject with invalid, nothing sent). Unconfirmed on a
  * connection whose safe mode asks for it: rejects with confirmationRequired, nothing sent.
  */
 export const processesKill = (
   sessionId: string,
-  ids: number[],
+  targets: KillTarget[],
   action: KillAction,
   confirmed: boolean,
-) => invoke<KillOutcome[]>("processes_kill", { sessionId, ids, action, confirmed });
+  approved: string[] | null,
+) => invoke<KillOutcome[]>("processes_kill", { sessionId, targets, action, confirmed, approved });

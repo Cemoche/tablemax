@@ -16,12 +16,22 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   table metadata (`TableInfo`: columns, keys, indexes, foreign keys, row key). `query.rs`: parameterized
   grid statements (`Statement`/`SqlParam`, filters, page and capped filtered count).
   `dml.rs`: row changes from the grid (`RowChange` → UPDATE/INSERT/DELETE, display-only
-  preview, full cell value statements); `Session::apply` runs them in one transaction.
+  preview, full cell value statements); `Session::apply` runs them in one transaction
+  (`apply_probed`: an UPDATE / DELETE that touched no row is probed there, a row still
+  present was skipped by a trigger or rule). SQLite rows whose key holds NULL are found
+  by their rowid (`query::rowid_fallback`: pages select it, `TablePage.row_ids` hands it
+  over apart from the columns).
   `processes.rs`: server processes (Process List) through the `Session` trait: `list`
   (PostgreSQL `pg_stat_activity`, MySQL / MariaDB `SHOW FULL PROCESSLIST`, never the
-  listing session itself), `kill_sql` / `kill` (the id stays a `u64` up to the statement
-  text, one outcome per id, the own session refused). Other sessions' statement text is
-  cut like a cell, never logged, never in an error. Callers add the safe mode guard.
+  listing session itself), `kill_sql` / `kill` on typed `KillTarget { id, started }` (no
+  id-only kill; PostgreSQL: one statement checks the session's start, `PG_STARTED`, and
+  that it is not the listing session, then signals; MySQL / MariaDB: the id alone, at most
+  `u32::MAX`), one outcome per target with a `KillOutcomeKind` read from server error
+  codes (`AppError::sqlstate` on PostgreSQL, the number `AppError::code` on MySQL /
+  MariaDB; neither is serialised), targets deduplicated and capped. Other
+  sessions' statement text is cut like a cell, never logged, never in an error. The
+  manager's `processes_*` commands add the safe mode guard, the confirmed statements,
+  the batch control and the history, and kill only what the session's last list showed.
   `readonly.rs`: metrics board widget queries on any `&dyn Session`. `run` holds a lock per
   session for its whole sequence, sends only one read statement (allow-list of first
   keywords per engine; MySQL executable comments, hints and `INTO OUTFILE` refused), sends
@@ -67,18 +77,31 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   moved only at `commit`: renamed over a file the dialog confirmed replacing, hard-linked
   otherwise so a file created meanwhile is kept), `dialog.rs` (native save / open dialogs
   from Rust, safe suggested names), `formats.rs` (CSV / JSON / INSERT writers), `csv_in.rs`
-  (CSV reading). No command takes a path: files are chosen in dialogs opened by Rust, and
+  (CSV reading), `export.rs` (export of a table, filtered grid, page or selected rows:
+  `check` refuses before the dialog, the job reads in one read-only transaction on its own
+  connection, always ends it, and abandons the file on any error or cancel; exactly one
+  final event, even after a panic). No command takes a path: files are chosen in dialogs opened by Rust, and
   requests use `deny_unknown_fields`. A table export or import runs on its own connection
   (`SessionManager::open_job_session`); closing a workspace cancels its jobs first.
 - `manager.rs` — `SessionManager`: open workspaces, dedicated SQL sessions, batches,
   cancellation, secret resolution; document reads (`documents_*`) on the browse
-  connection, cancelled per collection by `documents_cancel` (same contract as `cancel`).
+  connection, cancelled per collection by `documents_cancel` (same contract as `cancel`). `manager/board_sessions.rs`:
+  metrics board sessions (registered with the SQL sessions, marked: `sql_entry` refuses
+  them, so only `board_query`, `cancel` and `close_sql_session` reach one; SQLite opened
+  read-only; at most `MAX_BOARD_SESSIONS` per workspace; closed with the workspace, by a
+  reconnect and by a database switch) and `board_query` (the text checked like a saved
+  widget, `boards::check_widget_sql`; safe mode per call; one query at a time;
+  `readonly::run` with a backstop that cancels and never drops it; answers at once when
+  the session is taken away; time limits → `Query` `WIDGET_TIMED_OUT`, read-only refusals
+  of the database → `Invalid`; bounded messages, capped cells; no history).
 - `store.rs` — `ConnectionStore`: local SQLite `app.db` (connections without secrets).
   Migrations are appended to `MIGRATIONS` (never edited or reordered) and stay additive;
   a `user_version` higher than the build knows is left alone.
 - `boards.rs` — metrics boards: wire types, shared limits (`src/lib/board-limits.json`),
-  validation of a whole board (every widget query one read in the connection's dialect,
-  bounds, overlaps; SQL Server refused until `readonly` has a T-SQL path) and storage in `app.db` (`boards`, names unique per connection,
+  validation of a whole board (every widget query one read in the connection's dialect
+  with the check `board_query` repeats, `check_widget_sql`; bounds, overlaps; SQL Server
+  refused until `readonly` has a T-SQL path; a refusal names the widget and carries its
+  id, `widgetId`) and storage in `app.db` (`boards`, names unique per connection,
   optimistic saves on `updatedAt`, deleted with the connection).
 - `mongo_queries.rs` — recent and favorite queries of a document collection in `app.db`
   (`mongo_queries`, per connection + database + collection, names compared as exact
@@ -122,21 +145,49 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   the focused window; Quit is an item of ours that calls `AppHandle::exit`, which `lib.rs`
   takes through `close_gate::exit_requested` (the native Quit would end the process without
   the close handshake). Never add the predefined Quit or Close Window.
+- `terminate.rs` — the system's request to terminate the app (macOS
+  `applicationShouldTerminate:`: Dock ▸ Quit, Apple event `quit`, log out, restart, shut down)
+  through the same gates as ⌘Q (`close_gate::terminate_requested`: `NSTerminateLater` while
+  the pages flush; answered "terminate" when the last window is gone, "cancel" at the first
+  question or after `TERMINATE_DEADLINE`). `terminate/macos.rs` is the only Objective-C code:
+  it adds that one method to tao's delegate class (`class_addMethod`, never a replacement)
+  and replies through a block of the main run loop; `tests/macos_terminate.rs` (no harness) runs it
+  on a real AppKit app in the macOS CI job. Other systems: nothing to hook (module docs).
 - `commands.rs` — Tauri commands, thin async wrappers over `SessionManager`. Their names
   and parameters are the frontend contract.
 - `error.rs` — `AppError`; `value.rs` — typed cell values.
+- `windows.rs` — `WindowRegistry` (open windows, last focused, labels `main`, `window-1`…).
+  `window_guard.rs` — the window guard in front of the whole command table: a workspace
+  belongs to the window that opened it (`SessionManager::open_workspace_for`, closed with
+  its window by `close_owned_by`), and a call whose JSON arguments contain, anywhere, the id
+  of a workspace, a SQL session or a transfer job of another window is refused
+  (`OpenInOtherWindow`). The caller is the window Tauri received the call from, never a
+  label sent by a page. What it knows: the workspaces, the sessions of
+  `SessionManager`'s session table (`open_sql_session`…) and the jobs of `Transfers`. A new
+  kind of session or job kept anywhere else must register there or extend
+  `SessionManager::ids_of_other_windows`. A workspace is inserted in one place only
+  (`Opening::settle`, with its owner).
 
 A new command = function in `commands.rs` + entry in `tauri::generate_handler!` in
 `lib.rs` + wrapper in `src/lib/ipc.ts` + types in `src/lib/types.ts` (and
 `src/lib/types.shape.test.ts`). Serde types use `#[serde(rename_all = "camelCase")]`.
+Nothing to add in a command for the window guard, with two limits: an id passed inside a
+string (JSON as text, SQL) is not seen, and a command that takes `tauri::ipc::Request` (a
+bytes body) is refused unless it is in `window_guard::RAW_BODY_COMMANDS`, where it may go
+only when neither its body nor its headers carry a workspace, session or job id
+(`window_guard::tests::every_registered_command_is_guarded` fails otherwise). tauri is
+pinned to an exact version in `Cargo.toml` because of that guard.
 
 ## Errors
 
 - Every fallible path returns `AppResult<T>` = `Result<T, AppError>`.
-- `AppError { kind, message }` (plus optional `host` for host key errors), serialized as
-  `{"kind": "...", "message": "..."}`. Kinds (`ErrorKind`): `Connection`, `Auth`, `Query`,
-  `Cancelled`, `ConnectionLost`, `NotFound`, `Secret`, `Io`, `Invalid`, `HostKeyUnknown`,
-  `HostKeyChanged`, `ConfirmationRequired`. Pick the kind the frontend should branch on; a
+- `AppError { kind, message }` (plus optional `host` for host key errors and `widgetId`
+  for a board save refusal), serialized as `{"kind": "...", "message": "..."}`. `code`
+  (MySQL / MariaDB error number, SQLite extended result code) and `sqlstate` are kept by
+  the drivers for backend decisions and never serialized. Kinds (`ErrorKind`):
+  `Connection`, `Auth`, `Query`, `Cancelled`, `ConnectionLost`, `NotFound`, `Secret`,
+  `Io`, `Invalid`, `HostKeyUnknown`, `HostKeyChanged`, `OpenInOtherWindow`,
+  `ConfirmationRequired`. Pick the kind the frontend should branch on; a
   new kind also goes into `ErrorKind` in `src/lib/types.ts`.
 - `ConfirmationRequired`: `execute_batch` refuses an unconfirmed batch on a protected
   connection before anything of it runs (message: the indices to confirm). Grid commits
@@ -209,6 +260,9 @@ What these rules do not cover (say it again in a PR that touches them):
 
 - Unit tests in `#[cfg(test)] mod tests` next to the code; integration tests in `tests/`
   (helpers in `tests/common/mod.rs`, TablePlus fixtures in `tests/fixtures/`).
+  `tests/common/fake_mysql.rs`: a fake MySQL server for the handshakes real servers cannot
+  be made to send (any auth plugin name, malformed keys, repeated switches), used by
+  `tests/mysql_auth_plugins.rs` (no database needed).
 - Integration tests run against real servers and read `TABLEMAX_TEST_*`
   (`TABLEMAX_TEST_PG_URLS`, `TABLEMAX_TEST_MYSQL_URLS`, `TABLEMAX_TEST_MONGO_URLS`,
   `TABLEMAX_TEST_MONGO_READER_URL`, `TABLEMAX_TEST_TLS_DIR`, `TABLEMAX_TEST_SSH`,

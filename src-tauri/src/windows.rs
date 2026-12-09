@@ -89,6 +89,19 @@ impl WindowRegistry {
     }
 }
 
+/// The open windows as Tauri windows, in opening order: those the registry lists and Tauri
+/// still has. What a quit hands to the close gate (`lib.rs`, `terminate.rs`).
+pub fn open_windows<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Vec<tauri::Window<R>> {
+    use tauri::Manager;
+    app.try_state::<WindowRegistry>()
+        .map(|registry| registry.open_labels())
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|label| app.get_webview_window(label))
+        .map(|window| window.as_ref().window())
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

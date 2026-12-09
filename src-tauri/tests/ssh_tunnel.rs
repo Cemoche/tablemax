@@ -20,7 +20,7 @@ use tablemax_lib::error::{AppResult, ErrorKind};
 use tablemax_lib::relay::{OneShot, Route};
 use tablemax_lib::ssh::known_hosts::KnownHosts;
 use tablemax_lib::ssh::tunnel::{
-    HostKeyPolicy, SshAuthMaterial, SshTarget, SshTunnel, open_tunnel,
+    HANDSHAKE_TIMEOUT, HostKeyPolicy, SshAuthMaterial, SshTarget, SshTunnel, open_tunnel,
 };
 use tablemax_lib::traffic::Totals;
 use tablemax_lib::value::CellValue;
@@ -347,6 +347,27 @@ async fn ecdsa_key_auth() {
     tunnel.close().await;
 }
 
+/// #516: a P-256 key whose private scalar ssh-keygen wrote on 31 bytes (about 1 key in 512)
+/// loads, signs and is accepted by OpenSSH, plain and encrypted. Fake committed fixture
+/// (`tests/fixtures/ssh-keys/`), authorized by `scripts/test-secrets.sh`.
+#[tokio::test]
+async fn ecdsa_short_scalar_key_auth() {
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ssh-keys");
+    for (name, passphrase) in [
+        ("ecdsa-p256-short-scalar", None),
+        ("ecdsa-p256-short-scalar-enc", Some("fixture-pass")),
+    ] {
+        let auth = SshAuthMaterial::Key {
+            path: fixtures.join(name),
+            passphrase: passphrase.map(String::from),
+        };
+        let (_dir, tunnel) = open_trusted(auth, "pg16", 5432).await;
+        let tunnel = tunnel.unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        assert_pg_reachable(&tunnel).await;
+        tunnel.close().await;
+    }
+}
+
 #[tokio::test]
 async fn encrypted_legacy_pem_key_auth() {
     let pem = std::fs::read_to_string(ssh_file("id_rsa_pem_enc")).unwrap();
@@ -602,27 +623,39 @@ fn run_agent_child(sock: Option<&Path>, expect: &str) {
     );
 }
 
-#[test]
-fn agent_auth_reaches_postgres() {
-    let dir = tempfile::tempdir().unwrap();
-    let sock = dir.path().join("agent.sock");
+/// Starts a throwaway `ssh-agent` on a socket in `dir`. A key added with a confirmation
+/// (`ssh-add -c`) is never confirmed: the agent asks `false`, which says no, as a user who
+/// refuses the prompt (or the touch of a hardware key that is not there).
+fn start_agent(dir: &Path) -> (Agent, std::path::PathBuf) {
+    let sock = dir.join("agent.sock");
     let agent = std::process::Command::new("ssh-agent")
         .arg("-D")
         .arg("-a")
         .arg(&sock)
+        .env("SSH_ASKPASS", "false")
+        .env("SSH_ASKPASS_REQUIRE", "force")
+        .env("DISPLAY", ":0")
+        .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .spawn()
         .expect("ssh-agent must be installed");
-    let _agent = Agent(agent);
+    let agent = Agent(agent);
     let deadline = Instant::now() + Duration::from_secs(5);
     while !sock.exists() {
         assert!(Instant::now() < deadline, "ssh-agent did not start");
         std::thread::sleep(Duration::from_millis(20));
     }
+    (agent, sock)
+}
+
+/// `ssh-add [args] key` on the agent at `sock`.
+fn ssh_add(sock: &Path, args: &[&str], key: &Path) {
     let added = std::process::Command::new("ssh-add")
         .arg("-q")
-        .arg(ssh_file("id_ed25519"))
-        .env("SSH_AUTH_SOCK", &sock)
+        .args(args)
+        .arg(key)
+        .env("SSH_AUTH_SOCK", sock)
+        .stdin(std::process::Stdio::null())
         .output()
         .unwrap();
     assert!(
@@ -630,30 +663,134 @@ fn agent_auth_reaches_postgres() {
         "{}",
         String::from_utf8_lossy(&added.stderr)
     );
+}
 
+#[test]
+fn agent_auth_reaches_postgres() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_agent, sock) = start_agent(dir.path());
+    ssh_add(&sock, &[], &ssh_file("id_ed25519"));
     run_agent_child(Some(&sock), "ok");
     run_agent_child(None, "absent");
 }
 
+/// The agent's first key is one the server takes, but the agent does not sign with it
+/// (its use is not confirmed): the next key is tried and logs in. With that key alone,
+/// the error says the agent did not sign, and comes at once.
+#[test]
+fn agent_key_the_agent_will_not_sign_with_is_passed_over() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_agent, sock) = start_agent(dir.path());
+    ssh_add(&sock, &["-c"], &ssh_file("id_ed25519"));
+    ssh_add(&sock, &[], &ssh_file("id_ecdsa"));
+    run_agent_child(Some(&sock), "ok");
+
+    let dir = tempfile::tempdir().unwrap();
+    let (_agent, sock) = start_agent(dir.path());
+    ssh_add(&sock, &["-c"], &ssh_file("id_ed25519"));
+    run_agent_child(Some(&sock), "unsigned");
+}
+
+/// More keys the server refuses than OpenSSH's `MaxAuthTries` (6): the sshd closes the
+/// connection, which is said as too many authentication failures, at once (the agent's
+/// authorized key, added last, is never reached).
+#[test]
+fn too_many_agent_keys_is_said_as_such() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_agent, sock) = start_agent(dir.path());
+    for i in 0..7 {
+        let stranger = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+        let path = dir.path().join(format!("stranger_{i}"));
+        let pem = stranger
+            .to_openssh(russh::keys::ssh_key::LineEnding::LF)
+            .unwrap();
+        std::fs::write(&path, pem.as_bytes()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        ssh_add(&sock, &[], &path);
+    }
+    ssh_add(&sock, &[], &ssh_file("id_ed25519"));
+    run_agent_child(Some(&sock), "too-many");
+}
+
 #[tokio::test]
-#[ignore = "run by agent_auth_reaches_postgres in a child process with its own SSH_AUTH_SOCK"]
+#[ignore = "run by the agent tests above in a child process with its own SSH_AUTH_SOCK"]
 async fn agent_auth_child() {
     let expect =
         std::env::var("TABLEMAX_AGENT_EXPECT").expect("run by agent_auth_reaches_postgres");
+    let started = Instant::now();
     let (_dir, res) = open_trusted(SshAuthMaterial::Agent, "pg16", 5432).await;
+    let refused = |res: AppResult<Arc<SshTunnel>>| {
+        let e = res.err().expect("the agent login must fail");
+        assert_eq!(e.kind, ErrorKind::Auth, "{}", e.message);
+        assert!(started.elapsed() < Duration::from_secs(15), "no hang");
+        e.message
+    };
     match expect.as_str() {
         "ok" => {
             let tunnel = res.unwrap();
             assert_pg_reachable(&tunnel).await;
             tunnel.close().await;
         }
-        "absent" => {
-            let e = res.err().expect("no agent must fail");
-            assert_eq!(e.kind, ErrorKind::Auth, "{}", e.message);
-            assert_eq!(e.message, "ssh agent not available");
+        "absent" => assert_eq!(refused(res), "ssh agent not available"),
+        "unsigned" => assert_eq!(
+            refused(res),
+            "ssh authentication failed: the SSH agent did not sign with a key the server \
+             accepts (the key is locked, or its use was not confirmed)"
+        ),
+        "too-many" => {
+            let message = refused(res);
+            assert!(
+                message.starts_with(
+                    "ssh authentication failed: too many authentication failures (the SSH \
+                     server closed the connection after "
+                ),
+                "{message}"
+            );
         }
         other => panic!("unexpected TABLEMAX_AGENT_EXPECT {other}"),
     }
+}
+
+/// The tunnel's TCP connection is abandoned at the deadline: a server that accepts and
+/// never answers gives a timeout error (Connection, not Auth), whatever the auth.
+#[tokio::test]
+async fn a_silent_ssh_server_is_a_connection_error_in_time() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let held = tokio::spawn(async move {
+        let (sock, _) = listener.accept().await.unwrap();
+        std::future::pending::<()>().await;
+        drop(sock);
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let t = SshTarget {
+        host: "127.0.0.1".into(),
+        port: addr.port(),
+        user: SSH_USER.into(),
+        auth: password(),
+    };
+    let started = Instant::now();
+    let e = open_tunnel(&t, "pg16", 5432, &policy(&dir, None))
+        .await
+        .err()
+        .expect("a silent server must fail");
+    assert_eq!(e.kind, ErrorKind::Connection, "{}", e.message);
+    assert!(
+        e.message.ends_with("the SSH server did not answer in time"),
+        "{}",
+        e.message
+    );
+    let waited = started.elapsed();
+    assert!(
+        waited >= HANDSHAKE_TIMEOUT && waited < HANDSHAKE_TIMEOUT + Duration::from_secs(5),
+        "{waited:?}"
+    );
+    assert!(!e.message.contains(SSH_PASSWORD));
+    held.abort();
 }
 
 // ---- #151: the tunnel is not a forwarder on a local port ----

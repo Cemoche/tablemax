@@ -3,6 +3,7 @@ import { expect, test } from "vitest";
 import { strings } from "../../lib/strings";
 import type { CellValue, ResultSet } from "../../lib/types";
 import { col, tableInfo } from "../../test/tableInfo";
+import { sqlCapabilities } from "../../stores/workspaces";
 import { buildGridModel } from "./editModel";
 import { useFkLinks } from "./useFkLinks";
 
@@ -27,7 +28,7 @@ const args = (data: ResultSet) => ({
   dialect: "postgres" as const,
   info,
   data,
-  model: buildGridModel(data, info, undefined, false),
+  model: buildGridModel(data, info, undefined, false, sqlCapabilities("postgres")),
 });
 
 test("linkAt is memoized per page: the grid asks at every draw (#44)", () => {

@@ -22,6 +22,7 @@ import { useConnections } from "./connections";
 import { useConsoleRuns } from "./consoleRuns";
 import { useDiagramGraphs } from "./diagramGraphs";
 import { useDiagramViews } from "./diagramViews";
+import { useDocumentTabs } from "./documentTabs";
 import { useFlags } from "./flags";
 import { type GridView, type TrailEntry, useGridViews } from "./gridViews";
 import { type StructureCommit, setTabLookup, usePendingChanges } from "./pendingChanges";
@@ -553,6 +554,25 @@ export function capabilitiesOf(w: Pick<Workspace, "capabilities" | "dialect" | "
 }
 
 /**
+ * Whether rows can be edited in the grid of workspace `w`: its connection's own report
+ * (`capabilities`, set on connect) and nothing else. Fails closed: no workspace, or one whose
+ * capabilities were never reported, is not editable (a fail-closed default: the app renders the grid only for a connected workspace, which always has them); the dialect
+ * alone never says yes. The experimental-flag gate of `capabilitiesOf` applies.
+ */
+export function gridEditingOf(w: Pick<Workspace, "capabilities" | "dialect" | "kind"> | null | undefined): boolean {
+  if (!w || !w.capabilities) return false;
+  return capabilitiesOf(w).gridEditing === true;
+}
+
+/**
+ * Whether the table changes of `w` (rows, or the structure) can be committed at all: Mod+S
+ * and the toolbar's Commit act only where the connection edits rows or tables.
+ */
+export function canCommitChanges(w: Pick<Workspace, "capabilities" | "dialect" | "kind"> | null | undefined): boolean {
+  return w ? gridEditingOf(w) || capabilitiesOf(w).structureEditing : false;
+}
+
+/**
  * Whether a connection with capabilities `c` has query tabs at all: a SQL editor, or a
  * command console (keys). Capabilities only: what the interface offers is `queryTabKind`,
  * which also wants the experimental flag of the console.
@@ -959,6 +979,8 @@ function placeTable(
 function forgetReplaced(tabId: string) {
   useGridViews.getState().dropView(tabId);
   useChrome.getState().forget(tabId);
+  // A collection tab (MongoDB): its query and results, a read in flight cancelled.
+  useDocumentTabs.getState().drop(tabId);
 }
 
 /** The highest `n` of the query tabs titled `strings.workspace.queryTitle(n)`. */
@@ -1038,6 +1060,8 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
       // ER diagrams: the graph a diagram tab read goes with it, and its layout and view.
       useDiagramGraphs.getState().drop(t.id);
       useDiagramViews.getState().dropView(t.id);
+      // A collection tab (MongoDB): its query and results, a read in flight cancelled.
+      useDocumentTabs.getState().drop(t.id);
     }
     set((s) => {
       const idx = s.workspaces.findIndex((w) => w.id === id);
@@ -1075,6 +1099,8 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
     // and view.
     useDiagramGraphs.getState().drop(tabId);
     useDiagramViews.getState().dropView(tabId);
+    // A collection tab (MongoDB): its query and results, a read in flight cancelled.
+    useDocumentTabs.getState().drop(tabId);
     update(wsId, (w) => withoutTab(w, tabId));
   };
 
@@ -1737,6 +1763,22 @@ usePendingChanges.subscribe((state, prev) => {
         useWorkspaces.getState().pinTab(w.id, tabId);
       }
     }
+  }
+});
+
+// A collection tab's query and results (documentTabs) go with the tab on every path, its
+// reads in flight cancelled: the store's own closes drop them themselves; this is for any
+// other way a tab leaves the store. A tab that changes pane, or whose workspace connects
+// under a new id, keeps its id and so its results.
+useWorkspaces.subscribe((state, prev) => {
+  if (state.workspaces === prev.workspaces) return;
+  const docs = useDocumentTabs.getState();
+  const held = new Set([...Object.keys(docs.tabs), ...Object.keys(docs.queries)]);
+  if (held.size === 0) return;
+  const now = new Set(state.workspaces.flatMap((w) => w.tabs.map((t) => t.id)));
+  const before = new Set(prev.workspaces.flatMap((w) => w.tabs.map((t) => t.id)));
+  for (const tabId of held) {
+    if (before.has(tabId) && !now.has(tabId)) docs.drop(tabId);
   }
 });
 

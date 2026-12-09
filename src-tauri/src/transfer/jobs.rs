@@ -239,6 +239,15 @@ impl Transfers {
         })
     }
 
+    /// The jobs of `workspace_id` running now: a start can be refused before its file is
+    /// chosen when [`MAX_JOBS_PER_WORKSPACE`] are ([`Self::begin`] still decides).
+    pub fn running(&self, workspace_id: &str) -> usize {
+        lock(&self.jobs)
+            .values()
+            .filter(|j| j.workspace_id == workspace_id)
+            .count()
+    }
+
     /// Cancels the job: raises its flag, then sends its driver cancel and re-sends it every
     /// [`CANCEL_RESEND_INTERVAL`] until the job ends, for at most [`CANCEL_TIMEOUT`]
     /// (like `changes_cancel`). An unknown or finished job is `Ok`. At the deadline the
@@ -249,6 +258,15 @@ impl Transfers {
             Some(job) => cancel_job(&job).await,
             None => Ok(()),
         }
+    }
+
+    /// Every running job with its workspace, as `(job id, workspace id)`. A job follows its
+    /// workspace: only the window that owns the workspace may act on it.
+    pub fn job_workspaces(&self) -> Vec<(String, String)> {
+        lock(&self.jobs)
+            .values()
+            .map(|j| (j.id.clone(), j.workspace_id.clone()))
+            .collect()
     }
 
     /// Cancels every job of the workspace and waits for them to end, for at most
@@ -409,6 +427,9 @@ mod tests {
         );
         let other = t.begin("w2", JobKind::Import).unwrap();
         assert_eq!((other.workspace_id.as_str(), other.kind), ("w2", JobKind::Import));
+        assert_eq!(t.running("w1"), MAX_JOBS_PER_WORKSPACE);
+        assert_eq!(t.running("w2"), 1);
+        assert_eq!(t.running("w3"), 0);
         // A job that ends frees its place.
         let ended = held.pop().unwrap();
         let ended_job = Arc::clone(&ended);

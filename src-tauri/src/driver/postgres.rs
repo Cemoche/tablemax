@@ -272,7 +272,7 @@ fn map_db_error(e: &tokio_postgres::Error) -> Option<AppError> {
     } else {
         ErrorKind::Query
     };
-    Some(AppError::new(kind, db.message()))
+    Some(AppError::new(kind, db.message()).with_sqlstate(code.code()))
 }
 
 /// `e` followed by its sources: tokio-postgres' own message omits the cause (e.g. which
@@ -928,7 +928,7 @@ impl PgSession {
                  pg_get_expr(d.adbin, d.adrelid), a.attidentity::text, a.attgenerated::text, \
                  col_description(a.attrelid, a.attnum), \
                  quote_literal(col_description(a.attrelid, a.attnum)), \
-                 b.base_type, b.is_bytea \
+                 COALESCE(e.base_type, b.base_type), b.is_bytea \
                  FROM pg_attribute a \
                  LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum \
                  CROSS JOIN LATERAL (WITH RECURSIVE ty(oid, base) AS ( \
@@ -937,6 +937,16 @@ impl PgSession {
                     SELECT t.oid, t.typbasetype FROM pg_type t JOIN ty ON t.oid = ty.base \
                   ) SELECT format_type(max(ty.oid) FILTER (WHERE ty.base = 0), -1) AS base_type, \
                     bool_or(ty.oid = 'bytea'::regtype) AS is_bytea FROM ty) b \
+                 CROSS JOIN LATERAL (WITH RECURSIVE el(oid, base) AS ( \
+                    SELECT dom.oid, dom.typbasetype FROM pg_type arr \
+                    JOIN pg_type dom ON dom.oid = arr.typelem AND dom.typtype = 'd' \
+                    WHERE arr.oid = a.atttypid AND arr.typlen = -1 \
+                    UNION ALL \
+                    SELECT t.oid, t.typbasetype FROM pg_type t JOIN el ON t.oid = el.base \
+                  ) SELECT (SELECT format_type(r.oid, -1) || '[]' FROM pg_type r \
+                    WHERE r.typcategory <> 'A' \
+                    AND r.oid = (SELECT max(el.oid) FILTER (WHERE el.base = 0) FROM el) \
+                  ) AS base_type) e \
                  WHERE a.attrelid = $1 AND a.attnum > 0 AND NOT a.attisdropped \
                  ORDER BY a.attnum",
                 &[&oid],
@@ -1359,9 +1369,22 @@ impl Session for PgSession {
     }
 
     async fn apply(&self, stmts: &[Statement], expect_one: &[bool]) -> AppResult<ApplyOutcome> {
+        self.apply_probed(stmts, expect_one, &[]).await
+    }
+
+    async fn apply_probed(
+        &self,
+        stmts: &[Statement],
+        expect_one: &[bool],
+        probes: &[Option<Statement>],
+    ) -> AppResult<ApplyOutcome> {
         dml::check_apply_args(stmts, expect_one)?;
         let _gate = self.gate.write().await;
-        let client = self.client()?;
+        let client = match self.client() {
+            Ok(c) => c,
+            // Found closed before anything was sent.
+            Err(e) => return dml::lost_before_sending(e),
+        };
         // The bound ends with the transaction (SET LOCAL).
         let begin = format!(
             "BEGIN; SET LOCAL lock_timeout = '{}s'",
@@ -1370,12 +1393,21 @@ impl Session for PgSession {
         if let Err(e) = client.batch_execute(&begin).await {
             let err = self.map_live_err(e);
             self.rollback(&client).await;
-            return Err(err);
+            // No change was sent yet.
+            return dml::lost_before_sending(err);
         }
         let mut affected = Vec::with_capacity(stmts.len());
         for (i, stmt) in stmts.iter().enumerate() {
             let result = self.apply_one(&client, stmt).await;
-            if let Err(halt) = dml::record(i, expect_one[i], result, &mut affected) {
+            let probe = probes.get(i).and_then(Option::as_ref);
+            let recorded = match probe.filter(|_| dml::untouched(expect_one[i], &result)) {
+                Some(p) => {
+                    let found = self.apply_one(&client, p).await.map(|n| n > 0);
+                    dml::record_probed(i, expect_one[i], result, found, &mut affected)
+                }
+                None => dml::record(i, expect_one[i], result, &mut affected),
+            };
+            if let Err(halt) = recorded {
                 self.rollback(&client).await;
                 return halt.into_result();
             }

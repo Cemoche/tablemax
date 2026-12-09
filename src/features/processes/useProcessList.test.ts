@@ -2,7 +2,7 @@ import { act, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import * as ipc from "../../lib/ipc";
 import { strings } from "../../lib/strings";
-import type { AppError, KillAction, KillOutcome, ProcessInfo, ProcessList } from "../../lib/types";
+import type { AppError, KillAction, KillOutcome, KillTarget, ProcessInfo, ProcessList } from "../../lib/types";
 import { type Workspace, useWorkspaces } from "../../stores/workspaces";
 import type { KillRequest } from "./processKill";
 import { type KillAnswer, forgetProcessListChoices, useProcessList } from "./useProcessList";
@@ -28,6 +28,7 @@ const workspace = (over: Partial<Workspace> = {}): Workspace => ({
 
 const proc = (id: number): ProcessInfo => ({
   id,
+  started: 1_765_200_000_000_000 + id,
   user: "app",
   host: null,
   database: "shop",
@@ -38,6 +39,7 @@ const proc = (id: number): ProcessInfo => ({
   transactionSeconds: null,
   query: "SELECT 1",
   idle: false,
+  running: true,
   background: false,
 });
 
@@ -294,16 +296,21 @@ test("the auto refresh choice is kept per workspace until the app quits", async 
 });
 
 const killed = (...ids: number[]): KillOutcome[] =>
-  ids.map((id) => ({ id, sql: `SELECT pg_cancel_backend(${id})`, error: null }));
+  ids.map((id) => ({ id, sql: `SELECT pg_cancel_backend(${id})`, kind: "killed", error: null }));
 
 /** A confirmed request for `ids`, frozen on session `sessionId` from the rows of `proc`. */
 const request = (ids: number[], action: KillAction = "query", sessionId = "s1"): KillRequest => ({
   action,
   targets: ids.map(proc),
-  statements: ids.map((id) => `SELECT pg_cancel_backend(${id})`),
+  statements: ids.map((id) => ({ id, sql: `SELECT pg_cancel_backend(${id})`, background: false })),
   sessionId,
   dialect: "postgres",
 });
+/** The targets the backend is sent for `ids`: each with the start the list showed. */
+const tg = (...ids: number[]): KillTarget[] => ids.map((id) => ({ id, started: 1_765_200_000_000_000 + id }));
+/** The arguments of a confirmed kill of `ids` (`request`'s statements). */
+const killCall = (action: KillAction, ...ids: number[]) =>
+  ["s1", tg(...ids), action, true, ids.map((id) => `SELECT pg_cancel_backend(${id})`)] as const;
 
 /** The IPC calls that reached the server, in order. */
 const calls = () =>
@@ -317,13 +324,11 @@ const calls = () =>
 test("kill reads the list once to check its targets, sends the ids confirmed, then reads once more", async () => {
   const { result } = renderHook(() => useProcessList("w1"));
   await flush();
-  vi.mocked(ipc.processesKillSql).mockResolvedValue(["SELECT pg_cancel_backend(2)"]);
+  const preview = [{ id: 2, sql: "SELECT pg_cancel_backend(2)", background: false }];
+  vi.mocked(ipc.processesKillSql).mockResolvedValue(preview);
   // The preview names the session that gave it: the one the targets are frozen on.
-  expect(await result.current.killSql([2], "query")).toEqual({
-    sessionId: "s1",
-    statements: ["SELECT pg_cancel_backend(2)"],
-  });
-  expect(ipc.processesKillSql).toHaveBeenCalledWith("s1", [2], "query");
+  expect(await result.current.killSql(tg(2), "query")).toEqual({ sessionId: "s1", statements: preview });
+  expect(ipc.processesKillSql).toHaveBeenCalledWith("s1", tg(2), "query");
   expect(ipc.processesKill).not.toHaveBeenCalled();
 
   // Auto refresh is off: the list on screen is as old as the dialog. Minutes later…
@@ -337,7 +342,7 @@ test("kill reads the list once to check its targets, sends the ids confirmed, th
   expect(answer).toEqual({ held: new Map(), outcomes: killed(2) });
   // Confirmed by the caller's dialog: the backend's safe mode guard gets `confirmed`.
   expect(ipc.processesKill).toHaveBeenCalledTimes(1);
-  expect(ipc.processesKill).toHaveBeenCalledWith("s1", [2], "query", true);
+  expect(ipc.processesKill).toHaveBeenCalledWith(...killCall("query", 2));
   // …the targets were read again right before the kill, on the same session, and once after.
   expect(calls()).toEqual(["list", "list", "kill", "list"]);
   expect(vi.mocked(ipc.processesList).mock.calls.every(([id]) => id === "s1")).toBe(true);
@@ -356,14 +361,14 @@ test("a target that is not the session confirmed any more is held back by the ch
     truncated: false,
   });
   vi.mocked(ipc.processesKill).mockResolvedValue([
-    { id: 2, sql: "SELECT pg_terminate_backend(2)", error: null },
+    { id: 2, sql: "SELECT pg_terminate_backend(2)", kind: "killed", error: null },
   ]);
   let answer!: KillAnswer;
   await act(async () => {
     answer = await result.current.kill(request([1, 2, 3], "connection"));
   });
   expect(ipc.processesKill).toHaveBeenCalledTimes(1);
-  expect(ipc.processesKill).toHaveBeenCalledWith("s1", [2], "connection", true);
+  expect(ipc.processesKill).toHaveBeenCalledWith(...killCall("connection", 2));
   expect(answer.held).toEqual(
     new Map([
       [1, strings.processes.kill.otherSession],
@@ -379,7 +384,7 @@ test("Kill Query on a session gone idle sends nothing and reads nothing more; th
   await flush();
   act(() => result.current.setAutoRefresh(2));
   vi.mocked(ipc.processesList).mockResolvedValue({
-    processes: [{ ...proc(1), idle: true, state: "idle" }],
+    processes: [{ ...proc(1), idle: true, running: false, state: "idle" }],
     truncated: false,
   });
   let answer!: KillAnswer;
@@ -469,7 +474,7 @@ test("kill waits for the read in flight and no automatic read starts under it", 
   vi.mocked(ipc.processesList).mockResolvedValue(listOf(1, 2));
   await act(async () => slow.resolve(listOf(1, 2)));
   expect(ipc.processesKill).toHaveBeenCalledTimes(1);
-  expect(ipc.processesKill).toHaveBeenCalledWith("s1", [1], "connection", true);
+  expect(ipc.processesKill).toHaveBeenCalledWith(...killCall("connection", 1));
   expect(calls()).toEqual(["list", "list", "list", "kill"]);
 
   // While the kill runs, neither the timer nor Refresh reads.
@@ -506,7 +511,7 @@ test("without a session nothing is previewed nor sent", async () => {
   vi.mocked(ipc.sqlSessionOpen).mockRejectedValue({ kind: "connection", message: "refused" });
   const { result } = renderHook(() => useProcessList("w1"));
   await flush();
-  await expect(result.current.killSql([1], "query")).rejects.toMatchObject({ kind: "connection" });
+  await expect(result.current.killSql(tg(1), "query")).rejects.toMatchObject({ kind: "connection" });
   await expect(result.current.kill(request([1]))).rejects.toMatchObject({ kind: "connection", sent: false });
   expect(ipc.processesKillSql).not.toHaveBeenCalled();
   expect(ipc.processesKill).not.toHaveBeenCalled();

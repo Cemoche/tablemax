@@ -14,6 +14,9 @@ pub enum ErrorKind {
     Invalid,
     HostKeyUnknown,
     HostKeyChanged,
+    /// The connection, or the workspace, SQL session or transfer a command names, is open
+    /// in another window. The message is a fixed text: it tells nothing about that window.
+    OpenInOtherWindow,
     /// Safe mode: the batch needs a confirmation and nothing of it was run; the message
     /// lists the indices of the statements to confirm, comma-separated (`"0,2"`).
     ConfirmationRequired,
@@ -24,6 +27,10 @@ pub enum ErrorKind {
 pub struct AppError {
     pub kind: ErrorKind,
     pub message: String,
+    /// The widget an `Invalid` board save is about (`boards::validate`): its id, as the
+    /// interface sent it. Serialized as `widgetId` only when set.
+    #[serde(rename = "widgetId", skip_serializing_if = "Option::is_none")]
+    pub widget_id: Option<String>,
     /// The SSH server (`host:port`, after `~/.ssh/config`) a `HostKeyUnknown` /
     /// `HostKeyChanged` error is about: the name its key is checked and stored under.
     /// Serialized only when set, so every other error keeps the `{kind, message}` shape.
@@ -34,6 +41,10 @@ pub struct AppError {
     /// (`lc_messages`), the number is not. Never serialized.
     #[serde(skip)]
     pub code: Option<u16>,
+    /// The server's SQLSTATE for this error (PostgreSQL, MySQL, MariaDB), when it sent one.
+    /// Never serialized: the frontend branches on `kind`.
+    #[serde(skip)]
+    pub sqlstate: Option<String>,
 }
 
 impl AppError {
@@ -41,8 +52,10 @@ impl AppError {
         Self {
             kind,
             message: message.into(),
+            widget_id: None,
             host: None,
             code: None,
+            sqlstate: None,
         }
     }
 
@@ -51,8 +64,19 @@ impl AppError {
         self
     }
 
+    /// The same error carrying the server's SQLSTATE.
+    pub fn with_sqlstate(mut self, sqlstate: impl Into<String>) -> Self {
+        self.sqlstate = Some(sqlstate.into());
+        self
+    }
+
     pub fn with_host(mut self, host: impl Into<String>) -> Self {
         self.host = Some(host.into());
+        self
+    }
+
+    pub fn with_widget(mut self, widget_id: impl Into<String>) -> Self {
+        self.widget_id = Some(widget_id.into());
         self
     }
 }
@@ -81,6 +105,60 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&hk).unwrap(),
             r#"{"kind":"hostKeyUnknown","message":"SHA256:x","host":"db.example:2222"}"#
+        );
+    }
+
+    #[test]
+    fn sqlstate_is_never_serialized() {
+        let e = AppError::new(ErrorKind::Query, "x")
+            .with_code(1054)
+            .with_sqlstate("42S22");
+        assert_eq!((e.code, e.sqlstate.as_deref()), (Some(1054), Some("42S22")));
+        assert_eq!(
+            serde_json::to_string(&e).unwrap(),
+            r#"{"kind":"query","message":"x"}"#
+        );
+    }
+
+    #[test]
+    fn open_in_other_window_kind_serde() {
+        assert_eq!(
+            serde_json::to_value(ErrorKind::OpenInOtherWindow).unwrap(),
+            serde_json::json!("openInOtherWindow")
+        );
+        // Both refusals of the kind are fixed texts with nothing after them: no window
+        // label, no connection name, no id (not even the one the caller sent).
+        for message in [
+            crate::manager::OPEN_IN_OTHER_WINDOW,
+            crate::manager::NOT_THIS_WINDOW,
+        ] {
+            let refusal = AppError::new(ErrorKind::OpenInOtherWindow, message);
+            assert_eq!(
+                serde_json::to_value(&refusal).unwrap(),
+                serde_json::json!({"kind": "openInOtherWindow", "message": message})
+            );
+        }
+        assert_eq!(
+            crate::manager::OPEN_IN_OTHER_WINDOW,
+            "This connection is open in another window."
+        );
+        assert_eq!(
+            crate::manager::NOT_THIS_WINDOW,
+            "This workspace is open in another window."
+        );
+    }
+
+    #[test]
+    fn widget_id_is_serialized_only_when_set() {
+        let e = AppError::new(ErrorKind::Invalid, "widget \"Sales\": not a read")
+            .with_widget("a1")
+            .with_code(1792)
+            .with_sqlstate("25006");
+        assert_eq!(e.widget_id.as_deref(), Some("a1"));
+        assert_eq!(e.sqlstate.as_deref(), Some("25006"));
+        assert_eq!(
+            serde_json::to_string(&e).unwrap(),
+            r#"{"kind":"invalid","message":"widget \"Sales\": not a read","widgetId":"a1"}"#
         );
     }
 }

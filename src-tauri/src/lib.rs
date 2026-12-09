@@ -20,9 +20,11 @@ pub mod session_state;
 pub mod settings;
 pub mod ssh;
 pub mod store;
+pub mod terminate;
 pub mod traffic;
 pub mod transfer;
 pub mod value;
+pub mod window_guard;
 pub mod windows;
 
 use std::sync::Arc;
@@ -33,6 +35,7 @@ use crate::manager::SessionManager;
 use crate::secrets::KeyringSecretStore;
 use crate::ssh::known_hosts::KnownHosts;
 use crate::store::ConnectionStore;
+use crate::window_guard::GuardedCommands;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -104,12 +107,16 @@ pub fn run() {
             let main = commands::build_window(app.handle(), &config)?;
             app.state::<windows::WindowRegistry>().opened(main.label());
             commands::apply_window_zoom(&main, &saved);
+            // On macOS the Dock's Quit, Apple events, log out, restart and shut down ask the
+            // pages first, as ⌘Q does (`terminate.rs`); elsewhere this does nothing.
+            terminate::install(app.handle());
             Ok(())
         })
         // Closing a window waits for its page to flush its session (see `close_gate`, one
         // gate per window); a 2 s fallback closes anyway, unless the page holds the close
         // while it asks about pending grid changes. The registry follows the open windows
-        // and their focus; a destroyed window leaves neither an entry nor a gate behind.
+        // and their focus; a destroyed window leaves neither an entry nor a gate behind, and
+        // what it held is closed: its workspaces, SQL sessions, transfers and tunnels.
         .on_window_event(|window, event| match event {
             tauri::WindowEvent::CloseRequested { api, .. } => {
                 if close_gate::on_close_requested(window) {
@@ -122,10 +129,20 @@ pub fn run() {
             tauri::WindowEvent::Destroyed => {
                 window.state::<windows::WindowRegistry>().destroyed(window.label());
                 window.state::<close_gate::CloseGate>().forget(window.label());
+                // In a task: closing waits for connections (bounded). Every close is
+                // attempted; a failed one has nobody left to be shown to.
+                let (app, label) = (window.app_handle().clone(), window.label().to_string());
+                tauri::async_runtime::spawn(async move {
+                    if let Some(manager) = app.try_state::<SessionManager>() {
+                        let _ = manager.close_owned_by(&label).await;
+                    }
+                });
             }
             _ => {}
         })
-        .invoke_handler(tauri::generate_handler![
+        // Behind the window guard (`window_guard`): a window never reaches a workspace, a
+        // SQL session or a transfer of another one, whatever the command.
+        .guarded_invoke_handler(tauri::generate_handler![
             commands::app_flags,
             commands::connections_list,
             commands::connection_save,
@@ -168,6 +185,9 @@ pub fn run() {
             commands::sql_execute,
             commands::sql_cancel,
             commands::schema_graph,
+            commands::processes_list,
+            commands::processes_kill_sql,
+            commands::processes_kill,
             commands::settings_get,
             commands::settings_set,
             commands::window_set_title,
@@ -187,6 +207,8 @@ pub fn run() {
             commands::board_get,
             commands::board_save,
             commands::board_delete,
+            commands::board_session_open,
+            commands::board_query,
             commands::catalog_get,
             commands::routines_list,
             commands::databases_list,
@@ -194,6 +216,8 @@ pub fn run() {
             commands::window_close_confirmed,
             commands::window_close_hold,
             commands::window_close_cancelled,
+            commands::window_ready,
+            commands::window_show_connection,
             commands::window_minimize,
             commands::window_toggle_maximize,
             commands::window_is_maximized,
@@ -202,6 +226,7 @@ pub fn run() {
             commands::window_start_resize,
             commands::window_close,
             commands::transfer_cancel,
+            commands::export_start,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
@@ -211,19 +236,20 @@ pub fn run() {
             // gate (its page flushes its session, asks about pending changes, or the
             // fallback closes it), and the app exits as its last window closes. Not held:
             // a restart, and Tauri's own request once the last window is gone
-            // (`code: None`). Out of reach: what ends the process without an
-            // `ExitRequested` (on macOS the Dock's Quit, an Apple event and a logout are a
-            // native `terminate:`).
+            // (`code: None`).
+            //
+            // The system's own request (on macOS the Dock's Quit, an Apple event, a log out,
+            // restart or shut down: a native `terminate:`) goes through the same gates
+            // (`terminate.rs`) and waits for them. When the exit then goes on (the last
+            // window is gone), that waiting request is answered "terminate" and the system
+            // ends the process (`applicationWillTerminate:`, then `RunEvent::Exit`); Tauri's
+            // own exit is held so that the two do not race, and comes back after
+            // `terminate::SYSTEM_EXIT_GRACE` should the system not end the process.
             if let tauri::RunEvent::ExitRequested { api, code, .. } = &event {
-                let open: Vec<tauri::Window> = app
-                    .try_state::<windows::WindowRegistry>()
-                    .map(|registry| registry.open_labels())
-                    .unwrap_or_default()
-                    .iter()
-                    .filter_map(|label| app.get_webview_window(label))
-                    .map(|window| window.as_ref().window())
-                    .collect();
-                if close_gate::exit_requested(*code, &open) {
+                let open = windows::open_windows(app);
+                let held = close_gate::exit_requested(*code, &open)
+                    || terminate::exit_through_the_system(app, *code);
+                if held {
                     api.prevent_exit();
                 }
             }
