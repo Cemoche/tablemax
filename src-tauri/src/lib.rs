@@ -23,6 +23,7 @@ pub mod terminate;
 pub mod traffic;
 pub mod transfer;
 pub mod value;
+pub mod window_guard;
 pub mod windows;
 
 use std::sync::Arc;
@@ -33,6 +34,7 @@ use crate::manager::SessionManager;
 use crate::secrets::KeyringSecretStore;
 use crate::ssh::known_hosts::KnownHosts;
 use crate::store::ConnectionStore;
+use crate::window_guard::GuardedCommands;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -112,7 +114,8 @@ pub fn run() {
         // Closing a window waits for its page to flush its session (see `close_gate`, one
         // gate per window); a 2 s fallback closes anyway, unless the page holds the close
         // while it asks about pending grid changes. The registry follows the open windows
-        // and their focus; a destroyed window leaves neither an entry nor a gate behind.
+        // and their focus; a destroyed window leaves neither an entry nor a gate behind, and
+        // what it held is closed: its workspaces, SQL sessions, transfers and tunnels.
         .on_window_event(|window, event| match event {
             tauri::WindowEvent::CloseRequested { api, .. } => {
                 if close_gate::on_close_requested(window) {
@@ -125,10 +128,20 @@ pub fn run() {
             tauri::WindowEvent::Destroyed => {
                 window.state::<windows::WindowRegistry>().destroyed(window.label());
                 window.state::<close_gate::CloseGate>().forget(window.label());
+                // In a task: closing waits for connections (bounded). Every close is
+                // attempted; a failed one has nobody left to be shown to.
+                let (app, label) = (window.app_handle().clone(), window.label().to_string());
+                tauri::async_runtime::spawn(async move {
+                    if let Some(manager) = app.try_state::<SessionManager>() {
+                        let _ = manager.close_owned_by(&label).await;
+                    }
+                });
             }
             _ => {}
         })
-        .invoke_handler(tauri::generate_handler![
+        // Behind the window guard (`window_guard`): a window never reaches a workspace, a
+        // SQL session or a transfer of another one, whatever the command.
+        .guarded_invoke_handler(tauri::generate_handler![
             commands::app_flags,
             commands::connections_list,
             commands::connection_save,
@@ -194,6 +207,8 @@ pub fn run() {
             commands::window_close_confirmed,
             commands::window_close_hold,
             commands::window_close_cancelled,
+            commands::window_ready,
+            commands::window_show_connection,
             commands::window_minimize,
             commands::window_toggle_maximize,
             commands::window_is_maximized,
