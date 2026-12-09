@@ -148,6 +148,8 @@ pub fn run() {
             commands::changes_preview,
             commands::changes_apply,
             commands::changes_cancel,
+            commands::structure_preview,
+            commands::structure_apply,
             commands::cell_value,
             commands::sql_session_open,
             commands::sql_session_close,
