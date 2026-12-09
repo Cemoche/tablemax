@@ -86,7 +86,9 @@ export function commentProblem(dialect: Dialect, comment: string): string | null
 export function sameColumnName(dialect: Dialect, a: string, b: string): boolean {
   if (a === b) return true;
   switch (dialect) {
+    // ClickHouse names are case-sensitive too.
     case "postgres":
+    case "clickHouse":
       return false;
     case "mySql":
     case "sqlServer":
@@ -260,6 +262,7 @@ const SYSTEM_SCHEMAS: Record<Dialect, readonly string[]> = {
   mySql: ["mysql", "information_schema", "performance_schema", "sys"],
   sqlite: [],
   sqlServer: ["sys", "information_schema"],
+  clickHouse: ["system", "information_schema"],
 };
 
 /** A table of the engine itself (catalogs, `sqlite_…` tables), never altered from here. */

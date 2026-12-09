@@ -4,7 +4,7 @@ import { fragmentProblem } from "./columnChecks";
 import { dataTypes, newColumnType } from "./dataTypes";
 import { NEW_COLUMN_TYPE } from "./draft";
 
-const DIALECTS: Dialect[] = ["postgres", "mySql", "sqlite", "sqlServer"];
+const DIALECTS: Dialect[] = ["postgres", "mySql", "sqlite", "sqlServer", "clickHouse"];
 
 /**
  * A type name of the engine: words (`double precision`, `int unsigned`), an optional
@@ -16,6 +16,8 @@ const TYPE_NAME: Record<Dialect, RegExp> = {
   mySql: /^[a-z][a-z0-9]*(?:\(\d+(?:,\d+)?\))?(?: unsigned)?$/,
   sqlite: /^[A-Z][A-Z0-9]*(?:\(\d+(?:, \d+)?\))?$/,
   sqlServer: /^[a-z][a-z0-9]*(?:\((?:\d+(?:, \d+)?|max)\))?$/,
+  // Case-sensitive names (`String`, `UInt64`, `DateTime64(3)`).
+  clickHouse: /^[A-Z][A-Za-z0-9]*(?:\(\d+(?:, \d+)?\))?$/,
 };
 
 /**

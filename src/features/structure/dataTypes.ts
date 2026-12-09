@@ -73,6 +73,26 @@ const TYPES: Record<Dialect, readonly string[]> = {
   // SQLite takes any type name (its affinity rules); a STRICT table only INTEGER, INT, REAL,
   // TEXT, BLOB and ANY: the first five lead.
   sqlite: ["INTEGER", "TEXT", "REAL", "NUMERIC", "BLOB", "BOOLEAN", "DATE", "DATETIME", "VARCHAR(255)", "DECIMAL(12, 2)", "JSON"],
+  // ClickHouse's structure is read-only for now (`STRUCTURE_EDITING`): listed for the day it is not.
+  clickHouse: [
+    "String",
+    "FixedString(16)",
+    "UInt8",
+    "UInt32",
+    "UInt64",
+    "Int32",
+    "Int64",
+    "Float64",
+    "Decimal(12, 2)",
+    "Bool",
+    "Date",
+    "Date32",
+    "DateTime",
+    "DateTime64(3)",
+    "UUID",
+    "IPv4",
+    "IPv6",
+  ],
   // SQL Server's structure is read-only for now (`STRUCTURE_EDITING`): listed for the day it is not.
   sqlServer: [
     "int",
