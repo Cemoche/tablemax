@@ -419,6 +419,10 @@ async fn pg_indexes() {
             .unwrap();
         let def = note.definition.as_deref().unwrap_or_default();
         assert!(def.starts_with("CREATE INDEX order_note_idx"), "{def}");
+        // Primary first, then by name.
+        let parent = fx.info("parent").await;
+        let listed: Vec<&str> = parent.indexes.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(listed, ["parent_pkey", "parent_code_key"]);
     }
 }
 
@@ -480,6 +484,240 @@ async fn pg_missing_table_is_not_found() {
     }
 }
 
+/// A unique index that does not identify every row is never a row key (#52): a partial
+/// one (unique on a subset of the rows) and one with an expression part, even when a
+/// column happens to be named like the expression.
+#[tokio::test]
+async fn pg_partial_and_expression_unique_indexes_are_never_a_row_key() {
+    for url in pg_urls() {
+        let fx = pg_fixture(&url).await;
+        let q = format!("\"{}\"", fx.schema);
+        for sql in [
+            format!(
+                "CREATE TABLE {q}.pe (a int NOT NULL, code text NOT NULL, \
+                 \"lower(code)\" text NOT NULL)"
+            ),
+            format!("CREATE UNIQUE INDEX pe_a_partial ON {q}.pe (a) WHERE a > 0"),
+            format!("CREATE UNIQUE INDEX pe_lower ON {q}.pe (lower(code))"),
+            format!("CREATE UNIQUE INDEX pe_mixed ON {q}.pe (a, lower(code))"),
+        ] {
+            fx.run(&sql).await;
+        }
+        let pe = fx.info("pe").await;
+        assert_eq!(pe.row_key, None, "{:?}", pe.indexes);
+        assert!(!pe.editable());
+        // Still listed as they are.
+        let index = |name: &str| {
+            pe.indexes
+                .iter()
+                .find(|i| i.name == name)
+                .unwrap_or_else(|| panic!("no {name}: {:?}", pe.indexes))
+        };
+        assert!(index("pe_lower").unique);
+        assert_eq!(names(&index("pe_lower").columns), ["lower(code)"]);
+        assert_eq!(names(&index("pe_mixed").columns), ["a", "lower(code)"]);
+        let partial = index("pe_a_partial");
+        assert!(partial.unique);
+        let def = partial.definition.as_deref().unwrap_or_default();
+        assert!(def.ends_with("WHERE (a > 0)"), "{def}");
+        // A plain unique index on NOT NULL columns is one.
+        fx.run(&format!("CREATE UNIQUE INDEX pe_z_code ON {q}.pe (code)"))
+            .await;
+        assert_eq!(fx.info("pe").await.row_key, Some(vec!["code".to_string()]));
+    }
+}
+
+/// `type_name` is `format_type` with the modifier, `base_type` without it (#52).
+#[tokio::test]
+async fn pg_type_names_of_arrays_enums_varchar_and_timestamptz() {
+    for url in pg_urls() {
+        let fx = pg_fixture(&url).await;
+        let s = fx.schema.clone();
+        let q = format!("\"{s}\"");
+        fx.run(&format!("CREATE TYPE {q}.mood AS ENUM ('sad', 'ok')"))
+            .await;
+        fx.run(&format!(
+            "CREATE TABLE {q}.typed (ints int[], tags varchar(20)[], grid int[][], \
+             mood {q}.mood, moods {q}.mood[], name varchar(20), free varchar, \
+             ts timestamptz, ts3 timestamptz(3), code char(3))"
+        ))
+        .await;
+        let info = fx.info("typed").await;
+        let got: Vec<(&str, &str, &str)> = info
+            .columns
+            .iter()
+            .map(|c| (c.name.as_str(), c.type_name.as_str(), c.base_type.as_str()))
+            .collect();
+        // The enum lives in a schema off the search path: qualified, as format_type says.
+        let mood = format!("{s}.mood");
+        let moods = format!("{s}.mood[]");
+        assert_eq!(
+            got,
+            [
+                ("ints", "integer[]", "integer[]"),
+                ("tags", "character varying(20)[]", "character varying[]"),
+                // PostgreSQL does not keep the number of dimensions.
+                ("grid", "integer[]", "integer[]"),
+                ("mood", mood.as_str(), mood.as_str()),
+                ("moods", moods.as_str(), moods.as_str()),
+                ("name", "character varying(20)", "character varying"),
+                ("free", "character varying", "character varying"),
+                ("ts", "timestamp with time zone", "timestamp with time zone"),
+                (
+                    "ts3",
+                    "timestamp(3) with time zone",
+                    "timestamp with time zone"
+                ),
+                ("code", "character(3)", "bpchar"),
+            ]
+        );
+        assert!(info.columns.iter().all(|c| !c.binary && !c.generated));
+    }
+}
+
+/// An unqualified name resolves like the server resolves it: the first schema of the
+/// search path holding a relation of that name (#52), not `public`.
+#[tokio::test]
+async fn pg_unqualified_name_resolves_through_the_search_path() {
+    for url in pg_urls() {
+        let fx = pg_fixture(&url).await;
+        let a = fx.schema.clone();
+        let b = format!("{a}_b");
+        let _drop_b = Cleanup {
+            params: params_from_url(&url, DriverKind::Postgres),
+            sql: format!("DROP SCHEMA IF EXISTS \"{b}\" CASCADE"),
+        };
+        for sql in [
+            format!("CREATE SCHEMA \"{b}\""),
+            format!("CREATE TABLE \"{a}\".dup (in_a int)"),
+            format!("CREATE TABLE \"{b}\".dup (in_b int)"),
+            format!("CREATE TABLE \"{a}\".only_a (x int)"),
+            // A sequence earlier in the path hides a table of the same name further down.
+            format!("CREATE SEQUENCE \"{b}\".hidden"),
+            format!("CREATE TABLE \"{a}\".hidden (x int)"),
+            format!("SET search_path TO \"{b}\", \"{a}\""),
+        ] {
+            fx.run(&sql).await;
+        }
+        let bare = |name: &str| ObjectRef {
+            schema: None,
+            name: name.into(),
+        };
+        let dup = fx.s.table_info(&bare("dup")).await.unwrap();
+        assert_eq!(dup.object, fx_obj(&b, "dup"));
+        assert_eq!(dup.columns[0].name, "in_b");
+        let ddl = fx.s.table_ddl(&bare("dup")).await.unwrap();
+        assert!(ddl.starts_with(&format!("CREATE TABLE {b}.dup")), "{ddl}");
+        let only = fx.s.table_info(&bare("only_a")).await.unwrap();
+        assert_eq!(only.object, fx_obj(&a, "only_a"));
+        let e = fx.s.table_info(&bare("hidden")).await.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::NotFound, "{e:?}");
+
+        fx.run(&format!("SET search_path TO \"{a}\", \"{b}\""))
+            .await;
+        let dup = fx.s.table_info(&bare("dup")).await.unwrap();
+        assert_eq!(dup.object, fx_obj(&a, "dup"));
+        assert_eq!(dup.columns[0].name, "in_a");
+
+        fx.run(&format!("SET search_path TO \"{b}\"")).await;
+        let e = fx.s.table_info(&bare("only_a")).await.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::NotFound, "{e:?}");
+        let e = fx.s.table_ddl(&bare("only_a")).await.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::NotFound, "{e:?}");
+    }
+}
+
+fn fx_obj(schema: &str, name: &str) -> ObjectRef {
+    ObjectRef {
+        schema: Some(schema.into()),
+        name: name.into(),
+    }
+}
+
+/// A materialized view's DDL lists its indexes after its query (#52).
+#[tokio::test]
+async fn pg_materialized_view_ddl_lists_its_indexes() {
+    for url in pg_urls() {
+        let fx = pg_fixture(&url).await;
+        let s = fx.schema.clone();
+        let q = format!("\"{s}\"");
+        for sql in [
+            format!("CREATE MATERIALIZED VIEW {q}.mv AS SELECT id, amount FROM {q}.\"order\""),
+            format!("CREATE UNIQUE INDEX mv_id ON {q}.mv (id)"),
+            format!("CREATE INDEX mv_amount ON {q}.mv (amount) WHERE amount > 0"),
+        ] {
+            fx.run(&sql).await;
+        }
+        let ddl = fx.ddl("mv").await;
+        assert!(
+            ddl.starts_with(&format!("CREATE MATERIALIZED VIEW {s}.mv AS")),
+            "{ddl}"
+        );
+        let unique = format!("\n\nCREATE UNIQUE INDEX mv_id ON {s}.mv USING btree (id);");
+        let partial = format!(
+            "\n\nCREATE INDEX mv_amount ON {s}.mv USING btree (amount) WHERE (amount > (0)::numeric);"
+        );
+        // By name, after the query (which ends with its own `;`).
+        let (at_partial, at_unique) = (ddl.find(&partial), ddl.find(&unique));
+        assert!(at_partial.is_some() && at_unique.is_some(), "{ddl}");
+        assert!(at_partial < at_unique, "{ddl}");
+        assert!(ddl.ends_with(&unique[2..]), "{ddl}");
+
+        let info = fx.info("mv").await;
+        assert_eq!(info.kind, ObjectKind::View);
+        let listed: Vec<&str> = info.indexes.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(listed, ["mv_amount", "mv_id"]);
+        assert!(!info.editable());
+        // A plain view has no index: its DDL is the query alone.
+        assert!(fx.ddl("v_order").await.ends_with(';'));
+    }
+}
+
+/// The major version of a `server_version()` such as `16.4 (Debian …)`.
+fn pg_major(version: &str) -> u32 {
+    version
+        .split(|c: char| !c.is_ascii_digit())
+        .next()
+        .and_then(|m| m.parse().ok())
+        .unwrap_or(0)
+}
+
+/// PostgreSQL 18 virtual generated columns (#52): generated (never written by the grid),
+/// no default, and `VIRTUAL` in the DDL. Skipped on an older server, which has none; the
+/// DDL clause is also unit-tested in `driver::postgres`.
+#[tokio::test]
+async fn pg_virtual_generated_columns() {
+    for url in pg_urls() {
+        let fx = pg_fixture(&url).await;
+        let version = fx.s.server_version();
+        if pg_major(&version) < 18 {
+            eprintln!("pg_virtual_generated_columns: skipped on PostgreSQL {version} (< 18)");
+            continue;
+        }
+        let q = format!("\"{}\"", fx.schema);
+        fx.run(&format!(
+            "CREATE TABLE {q}.virt (id int PRIMARY KEY, a int, \
+             twice int GENERATED ALWAYS AS (a * 2) VIRTUAL, \
+             thrice int GENERATED ALWAYS AS (a * 3) STORED)"
+        ))
+        .await;
+        let info = fx.info("virt").await;
+        for name in ["twice", "thrice"] {
+            let c = col(&info, name);
+            assert!(c.generated && c.default.is_none(), "{c:?}");
+        }
+        let ddl = fx.ddl("virt").await;
+        assert!(
+            ddl.contains("twice integer GENERATED ALWAYS AS ((a * 2)) VIRTUAL"),
+            "{ddl}"
+        );
+        assert!(
+            ddl.contains("thrice integer GENERATED ALWAYS AS ((a * 3)) STORED"),
+            "{ddl}"
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------------------
 // MySQL / MariaDB
 // ---------------------------------------------------------------------------------------
@@ -498,9 +736,8 @@ async fn mysql_columns_types_and_flags() {
         let fx = mysql_fixture(&url, kind).await;
         check_columns(&fx, &MYSQL).await;
         let order = fx.info("order").await;
-        // MySQL 8 prints `int`, MariaDB `int(11)`.
-        let id = &col(&order, "id").type_name;
-        assert!(id.starts_with("int"), "{kind:?}: {id}");
+        // MySQL 8 prints `int`, MariaDB `int(11)`: read as `int` on both (#52).
+        assert_eq!(col(&order, "id").type_name, "int", "{kind:?}");
         assert_eq!(col(&order, "id").default, None);
         assert!(!order.has_rowid);
     }
@@ -583,15 +820,10 @@ async fn mysql_foreign_keys() {
     for (url, kind) in mysql_targets() {
         let fx = mysql_fixture(&url, kind).await;
         check_foreign_keys(&fx, &MYSQL).await;
-        // Unspecified ON UPDATE: MySQL reports NO ACTION, MariaDB RESTRICT (same effect
-        // in InnoDB); reported as the server says.
+        // Unspecified ON UPDATE: MySQL reports NO ACTION, MariaDB RESTRICT (the same
+        // check in InnoDB): NO ACTION on both (#52).
         let fk = &fx.info("order").await.foreign_keys[0];
-        let want = if kind == DriverKind::MySql {
-            "NO ACTION"
-        } else {
-            "RESTRICT"
-        };
-        assert_eq!(fk.on_update, want, "{kind:?}");
+        assert_eq!(fk.on_update, "NO ACTION", "{kind:?}");
     }
 }
 
@@ -629,6 +861,227 @@ async fn mysql_ddl_mentions_columns_and_constraints() {
 async fn mysql_missing_table_is_not_found() {
     for (url, kind) in mysql_targets() {
         check_missing(&mysql_fixture(&url, kind).await).await;
+    }
+}
+
+/// STORED and VIRTUAL generated columns (and MariaDB's PERSISTENT) are flagged, so the grid
+/// never writes them (#52); an expression default or ON UPDATE is not a generated column.
+#[tokio::test]
+async fn mysql_stored_and_virtual_generated_columns() {
+    for (url, kind) in mysql_targets() {
+        let fx = mysql_fixture(&url, kind).await;
+        let persistent = if kind == DriverKind::MariaDb {
+            ", p int AS (a + 4) PERSISTENT"
+        } else {
+            ""
+        };
+        fx.run(&format!(
+            "CREATE TABLE `{}`.gen (id int PRIMARY KEY, a int, \
+             s int AS (a + 1) STORED, v int AS (a + 2) VIRTUAL, \
+             g int GENERATED ALWAYS AS (a + 3) STORED, \
+             e int DEFAULT (abs(-5)), \
+             ts timestamp NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP{persistent})",
+            fx.schema
+        ))
+        .await;
+        let info = fx.info("gen").await;
+        let generated: Vec<&str> = info
+            .columns
+            .iter()
+            .filter(|c| c.generated)
+            .map(|c| c.name.as_str())
+            .collect();
+        let want: &[&str] = if kind == DriverKind::MariaDb {
+            &["s", "v", "g", "p"]
+        } else {
+            &["s", "v", "g"]
+        };
+        assert_eq!(generated, want, "{kind:?}");
+        for name in want {
+            let c = col(&info, name);
+            assert!(c.default.is_none() && !c.auto_increment, "{kind:?}: {c:?}");
+        }
+        assert!(col(&info, "e").default.is_some(), "{kind:?}");
+        assert!(info.editable());
+    }
+}
+
+/// A MariaDB SEQUENCE is no table (#52): not found, like a PostgreSQL sequence (the object
+/// list never shows it).
+#[tokio::test]
+async fn mariadb_sequence_is_not_a_table() {
+    for (url, kind) in mysql_targets() {
+        if kind != DriverKind::MariaDb {
+            continue;
+        }
+        let fx = mysql_fixture(&url, kind).await;
+        fx.run(&format!("CREATE SEQUENCE `{}`.seq", fx.schema))
+            .await;
+        let e = fx.s.table_info(&fx.obj("seq")).await.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::NotFound, "{e:?}");
+        let e = fx.s.table_ddl(&fx.obj("seq")).await.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::NotFound, "{e:?}");
+        let listed = fx.s.list_objects(Some(&fx.schema)).await.unwrap();
+        assert!(listed.iter().all(|o| o.name != "seq"), "{listed:?}");
+    }
+}
+
+/// Each index carries a definition read from the catalog (#52): `CREATE … INDEX` with its
+/// key parts (prefix length, DESC, expression) and method, `ADD PRIMARY KEY` for the
+/// primary key. An index with an expression part is never a row key.
+#[tokio::test]
+async fn mysql_index_definitions() {
+    for (url, kind) in mysql_targets() {
+        let fx = mysql_fixture(&url, kind).await;
+        let s = fx.schema.clone();
+        fx.run(&format!(
+            "CREATE TABLE `{s}`.ix (id int NOT NULL, code varchar(40) NOT NULL, body text, \
+             `odd``name` int, PRIMARY KEY (id), UNIQUE KEY ix_code (code(10), id DESC), \
+             KEY ix_odd (`odd``name`), FULLTEXT KEY ix_body (body))"
+        ))
+        .await;
+        let info = fx.info("ix").await;
+        let def = |name: &str| {
+            info.indexes
+                .iter()
+                .find(|i| i.name == name)
+                .unwrap_or_else(|| panic!("{kind:?}: no {name} in {:?}", info.indexes))
+                .definition
+                .clone()
+        };
+        let t = format!("`{s}`.`ix`");
+        assert_eq!(
+            def("PRIMARY").as_deref(),
+            Some(format!("ALTER TABLE {t} ADD PRIMARY KEY (`id`) USING BTREE").as_str()),
+            "{kind:?}"
+        );
+        assert_eq!(
+            def("ix_code").as_deref(),
+            Some(
+                format!("CREATE UNIQUE INDEX `ix_code` ON {t} (`code`(10), `id` DESC) USING BTREE")
+                    .as_str()
+            ),
+            "{kind:?}"
+        );
+        assert_eq!(
+            def("ix_odd").as_deref(),
+            Some(format!("CREATE INDEX `ix_odd` ON {t} (`odd``name`) USING BTREE").as_str()),
+            "{kind:?}"
+        );
+        assert_eq!(
+            def("ix_body").as_deref(),
+            Some(format!("CREATE FULLTEXT INDEX `ix_body` ON {t} (`body`)").as_str()),
+            "{kind:?}"
+        );
+        assert_eq!(info.row_key, Some(vec!["id".to_string()]));
+
+        // Functional key parts: MySQL 8 only.
+        if kind != DriverKind::MySql {
+            continue;
+        }
+        fx.run(&format!(
+            "CREATE TABLE `{s}`.fx (code varchar(10) NOT NULL, \
+             `(lower(``code``))` varchar(10) NOT NULL)"
+        ))
+        .await;
+        fx.run(&format!(
+            "CREATE UNIQUE INDEX fx_lower ON `{s}`.fx ((lower(code)))"
+        ))
+        .await;
+        let info = fx.info("fx").await;
+        let lower = info.indexes.iter().find(|i| i.name == "fx_lower").unwrap();
+        assert_eq!(names(&lower.columns), ["(lower(`code`))"]);
+        assert_eq!(
+            lower.definition.as_deref(),
+            Some(
+                format!("CREATE UNIQUE INDEX `fx_lower` ON `{s}`.`fx` ((lower(`code`))) USING BTREE")
+                    .as_str()
+            )
+        );
+        // The expression is no column, even one named like it.
+        assert_eq!(info.row_key, None, "{:?}", info.indexes);
+    }
+}
+
+/// The same DDL reads the same on MySQL and MariaDB (#52). Integer display widths are
+/// dropped as MySQL 8.0.19+ does (`int(11)` → `int`), except `tinyint(1)` (the boolean
+/// convention) and ZEROFILL columns (the width pads the value); RESTRICT reads NO ACTION
+/// (one immediate check in InnoDB, synonyms in MariaDB).
+#[tokio::test]
+async fn mysql_and_mariadb_report_the_same_actions_and_integer_types() {
+    for (url, kind) in mysql_targets() {
+        let fx = mysql_fixture(&url, kind).await;
+        let q = format!("`{}`", fx.schema);
+        fx.run(&format!(
+            "CREATE TABLE {q}.ints (i int, i11 int(11), u int unsigned, u10 int(10) unsigned, \
+             b bigint, b20 bigint(20) unsigned, s smallint(5), m mediumint, t tinyint, \
+             t4 tinyint(4), flag tinyint(1), flag_u tinyint(1) unsigned, yes bool, \
+             z int(5) zerofill, y year, bits bit(1), amount decimal(10,2), d double, f float)"
+        ))
+        .await;
+        let info = fx.info("ints").await;
+        let got: Vec<(&str, &str)> = info
+            .columns
+            .iter()
+            .map(|c| (c.name.as_str(), c.type_name.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("i", "int"),
+                ("i11", "int"),
+                ("u", "int unsigned"),
+                ("u10", "int unsigned"),
+                ("b", "bigint"),
+                ("b20", "bigint unsigned"),
+                ("s", "smallint"),
+                ("m", "mediumint"),
+                ("t", "tinyint"),
+                ("t4", "tinyint"),
+                ("flag", "tinyint(1)"),
+                ("flag_u", "tinyint(1) unsigned"),
+                ("yes", "tinyint(1)"),
+                ("z", "int(5) unsigned zerofill"),
+                ("y", "year"),
+                ("bits", "bit(1)"),
+                ("amount", "decimal(10,2)"),
+                ("d", "double"),
+                ("f", "float"),
+            ],
+            "{kind:?}"
+        );
+        assert!(info.columns.iter().all(|c| c.base_type == c.type_name));
+
+        fx.run(&format!(
+            "CREATE TABLE {q}.acts (id int PRIMARY KEY, p1 int, p2 int, p3 int, p4 int, p5 int, \
+             CONSTRAINT f1_default FOREIGN KEY (p1) REFERENCES {q}.parent(id), \
+             CONSTRAINT f2_restrict FOREIGN KEY (p2) REFERENCES {q}.parent(id) \
+               ON DELETE RESTRICT ON UPDATE RESTRICT, \
+             CONSTRAINT f3_no_action FOREIGN KEY (p3) REFERENCES {q}.parent(id) \
+               ON DELETE NO ACTION ON UPDATE NO ACTION, \
+             CONSTRAINT f4_cascade FOREIGN KEY (p4) REFERENCES {q}.parent(id) \
+               ON DELETE CASCADE ON UPDATE CASCADE, \
+             CONSTRAINT f5_set_null FOREIGN KEY (p5) REFERENCES {q}.parent(id) \
+               ON DELETE SET NULL ON UPDATE SET NULL)"
+        ))
+        .await;
+        let acts = fx.info("acts").await;
+        let got: Vec<(&str, &str, &str)> = acts
+            .foreign_keys
+            .iter()
+            .map(|f| (f.name.as_str(), f.on_update.as_str(), f.on_delete.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("f1_default", "NO ACTION", "NO ACTION"),
+                ("f2_restrict", "NO ACTION", "NO ACTION"),
+                ("f3_no_action", "NO ACTION", "NO ACTION"),
+                ("f4_cascade", "CASCADE", "CASCADE"),
+                ("f5_set_null", "SET NULL", "SET NULL"),
+            ],
+            "{kind:?}"
+        );
     }
 }
 
