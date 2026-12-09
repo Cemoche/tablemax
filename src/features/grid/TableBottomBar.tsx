@@ -1,4 +1,4 @@
-import { ChevronLeft, ChevronRight, Search, Settings2 } from "lucide-react";
+import { ChevronLeft, ChevronRight, CircleStop, Search, Settings2 } from "lucide-react";
 import { type KeyboardEvent, type RefObject, useEffect, useRef, useState } from "react";
 import { type KeymapActionId, useAction, useEffectiveShortcut } from "../../lib/keymap";
 import { ariaShortcut, formatShortcut } from "../../lib/platform";
@@ -42,6 +42,8 @@ export interface BottomBarData {
   counter: string;
   /** A page is loading. */
   busy: boolean;
+  /** Stops the row count: only while a count runs long (it holds the connection). */
+  stopCount?: () => void;
   filters: {
     open: boolean;
     /** Applied filters. */
@@ -127,6 +129,17 @@ export function TableBottomBar({ view, onView, tabsRef, panelIds, data, add }: P
   } satisfies Record<string, string>;
   const keys = (spec: string) => ariaShortcut(spec);
 
+  // The Stop of a slow count goes once the count ends: its focus moves on to Filters, the
+  // next control, instead of falling back to the page.
+  const stopFocused = useRef(false);
+  const hasStop = data?.stopCount !== undefined;
+  const filtersRef = data?.filters.ref;
+  useEffect(() => {
+    if (hasStop || !stopFocused.current) return;
+    stopFocused.current = false;
+    filtersRef?.current?.focus();
+  }, [hasStop, filtersRef]);
+
   // Arrows move the selection (and the focus) along the switch; one Tab stop.
   const focusTab = useRef(false);
   const tabRefs = useRef<Partial<Record<TableView, HTMLButtonElement | null>>>({});
@@ -208,14 +221,30 @@ export function TableBottomBar({ view, onView, tabsRef, panelIds, data, add }: P
         )}
       </div>
       {data ? (
-        <span
-          data-testid="footer-range"
-          aria-live="polite"
-          aria-busy={data.busy}
-          className={`truncate text-center tabular-nums ${data.busy ? "text-text-2" : ""}`}
-        >
-          {data.counter}
-        </span>
+        // The Stop sits outside the counter's box (absolute): the counter does not move.
+        <div className="relative flex min-w-0 items-center justify-center">
+          <span
+            data-testid="footer-range"
+            aria-live="polite"
+            aria-busy={data.busy}
+            className={`truncate text-center tabular-nums ${data.busy ? "text-text-2" : ""}`}
+          >
+            {data.counter}
+          </span>
+          {data.stopCount && (
+            <button
+              type="button"
+              aria-label={g.countStop}
+              {...tip(g.countStopHint)}
+              className={`${control} absolute top-1/2 left-full ml-1.5 w-7 -translate-y-1/2 px-0`}
+              onClick={data.stopCount}
+              onFocus={() => (stopFocused.current = true)}
+              onBlur={() => (stopFocused.current = false)}
+            >
+              <CircleStop {...ICON} />
+            </button>
+          )}
+        </div>
       ) : (
         <span />
       )}

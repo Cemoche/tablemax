@@ -15,6 +15,17 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   grid statements (`Statement`/`SqlParam`, filters, page and capped filtered count).
   `dml.rs`: row changes from the grid (`RowChange` → UPDATE/INSERT/DELETE, display-only
   preview, full cell value statements); `Session::apply` runs them in one transaction.
+  `readonly.rs`: metrics board widget queries on any `&dyn Session`. `run` holds a lock per
+  session for its whole sequence, sends only one read statement (allow-list of first
+  keywords per engine; MySQL executable comments, hints and `INTO OUTFILE` refused), sends
+  its settings around it (PostgreSQL: limits local to a `READ ONLY` transaction, nothing at
+  session level; MySQL / MariaDB: session limit and read-only default, then a `READ ONLY`
+  transaction; SQLite: `query_only`), always ends with `ROLLBACK` (a failed one closes the
+  session as lost) and caps rows at `boards::MAX_WIDGET_ROWS`; `prepare` checks the
+  settings once. The manager classifies the SQL first (`safety::classify`).
+  `Session::stream_rows` (file exports): every row of one statement, values whole (bytes
+  too), sent in `RowBatch`es of `STREAM_BATCH_ROWS` through a bounded channel; reads only,
+  cancellable, and a reader that goes away stops the read on the server.
   `accounts/`: users, roles and privileges, read only (`list_accounts`, `account_detail`
   dispatch by dialect to `postgres.rs` / `mysql.rs`; every statement in the file's
   `ALL_SQL`, tested to be a read that never names a password or hash column nor reads
@@ -38,6 +49,12 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
 - `manager.rs` — `SessionManager`: open workspaces, dedicated SQL sessions, batches,
   cancellation, secret resolution.
 - `store.rs` — `ConnectionStore`: local SQLite `app.db` (connections without secrets).
+  Migrations are appended to `MIGRATIONS` (never edited or reordered) and stay additive;
+  a `user_version` higher than the build knows is left alone.
+- `boards.rs` — metrics boards: wire types, shared limits (`src/lib/board-limits.json`),
+  validation of a whole board (every widget query one read in the connection's dialect,
+  bounds, overlaps) and storage in `app.db` (`boards`, names unique per connection,
+  optimistic saves on `updatedAt`, deleted with the connection).
 - `safety.rs` — safe mode: statement classification (read / write, strict and fail-safe),
   effective mode per connection (prod defaults to confirm writes), which statements of a
   batch need a confirmation. `safety/side_effects.rs`: the built-in functions that make a
@@ -130,6 +147,12 @@ A new command = function in `commands.rs` + entry in `tauri::generate_handler!` 
 - Run everything: `pnpm test:rust`. One file, containers already up:
   `eval "$(scripts/test-dbs.sh env)" && cargo test --manifest-path src-tauri/Cargo.toml --test postgres_driver`.
   Unit tests only (no Docker): `cargo test --manifest-path src-tauri/Cargo.toml --lib`.
+- `tests/mysql_guard_fuzz.rs` checks the MySQL single-statement guard (`driver/mysql.rs`:
+  `lex`, `Compound`) and `safety::classify` against what MySQL and MariaDB really run
+  (differential fuzzing: fixed-seed sample and regression corpus in every `cargo test`,
+  long run ignored, command in the file's header). Both only err on the closed side: a
+  shape they newly accept goes into the file's generators first, a divergence it reports
+  goes into its `CORPUS` with the fix, and what is refused on purpose into `KNOWN_REFUSALS`.
 - Adding a server version = one service in `docker-compose.test.yml` + one URL in the
   `PG_URLS` / `MYSQL_URLS` list of `scripts/test-dbs.sh`.
 - `pnpm lint` runs clippy on all targets (tests included) with `-D warnings`, as CI does: fix

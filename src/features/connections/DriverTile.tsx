@@ -18,6 +18,7 @@ const TILES: Partial<Record<DriverKind, DriverTileLook>> = {
   mariaDb: { monogram: "Ma", className: "bg-driver-ma text-driver-ma-text" },
   sqlServer: { monogram: "Ms", className: "bg-driver-ms text-driver-ms-text" },
   sqlite: { monogram: "SL", className: "bg-driver-sl text-driver-sl-text" },
+  redis: { monogram: "Rd", className: "bg-driver-rd text-driver-rd-text" },
 };
 
 const NEUTRAL = "bg-driver-other text-driver-other-text";

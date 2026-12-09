@@ -12,7 +12,7 @@ import { useConnections } from "../../stores/connections";
 import { formatShortcut } from "../../lib/platform";
 import { usePendingChanges } from "../../stores/pendingChanges";
 import { DEFAULT_SETTINGS, useSettings } from "../../stores/settings";
-import { type Workspace, useWorkspaces } from "../../stores/workspaces";
+import { type Workspace, keyValueCapabilities, sqlCapabilities, useWorkspaces } from "../../stores/workspaces";
 import { registerEditorCommands } from "../editor/editorCommands";
 import { CommandPalette } from "./CommandPalette";
 
@@ -70,7 +70,7 @@ beforeEach(() => {
   useConnections.setState({ items: [conn] });
   useSettings.setState({ settings: DEFAULT_SETTINGS });
   useWorkspaces.setState({ workspaces: [workspace()], activeWorkspaceId: "w1", sidebarVisible: true });
-  useChrome.setState({ paletteRequest: null });
+  useChrome.setState({ paletteRequest: null, processListHost: null });
   vi.mocked(ipc.catalogGet).mockResolvedValue(catalog(["users", "orders", "order_items"]));
 });
 
@@ -274,6 +274,24 @@ test("Mod+K picks a schema where the database cannot be switched; nothing when d
   useWorkspaces.setState({ workspaces: [workspace({ status: "disconnected" })] });
   await user.keyboard(MOD_K);
   expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+});
+
+test("ctrl_k_lists_redis_databases: Mod+K on a key-value workspace picks one of db0…dbN", async () => {
+  const dbs = ["db0", "db1", "db2", "db15"];
+  useWorkspaces.setState({
+    workspaces: [
+      workspace({ dialect: null, kind: "redis", capabilities: keyValueCapabilities, database: "db0", schemas: dbs, currentSchema: "db0" }),
+    ],
+  });
+  const user = await open(MOD_K);
+  const dialog = await screen.findByRole("dialog");
+  expect(within(dialog).getByRole("combobox")).toHaveAttribute("placeholder", strings.palette.schemaPlaceholder);
+  const listed = within(dialog).getAllByRole("option").map((o) => o.firstElementChild?.textContent);
+  expect(listed).toEqual(dbs);
+  // Logical databases are not switched like PostgreSQL's: no database list is asked.
+  expect(ipc.databasesList).not.toHaveBeenCalled();
+  await user.click(within(dialog).getByText("db15"));
+  expect(useWorkspaces.getState().workspaces[0].currentSchema).toBe("db15");
 });
 
 test("the toolbar's Open Anything and database buttons open the palette", async () => {
@@ -520,4 +538,51 @@ test("palette_closed_no_rerender: a closed palette does not re-render on workspa
   const open = renders;
   act(() => useWorkspaces.getState().openQueryTab("w1"));
   expect(renders).toBeGreaterThan(open);
+});
+
+// ---- Process list entry point (process list plan, Task 5) ----
+
+const WITH_PROCESSES = { ...sqlCapabilities("postgres"), processes: true };
+const processListOption = () =>
+  screen.queryAllByRole("option").find((o) => o.getAttribute("data-value") === "action:processes.open");
+
+test("palette_process_list_row: listed with its shortcut on a connected workspace that has the capability, and it asks for the dialog", async () => {
+  useWorkspaces.setState({ workspaces: [workspace({ capabilities: WITH_PROCESSES })], activeWorkspaceId: "w1" });
+  // The workspace's view is on screen (WorkspaceView offers its Process List).
+  useChrome.setState({ processListRequest: 0, processListHost: "w1" });
+  const user = await openActions();
+  const row = processListOption() as HTMLElement;
+  expect(row).toHaveTextContent(strings.palette.action.processList);
+  expect(within(row).getByText("Ctrl+.")).toBeInTheDocument();
+  await user.click(row);
+  expect(useChrome.getState().processListRequest).toBe(1);
+  expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+});
+
+test("palette_process_list_row: not listed without the capability", async () => {
+  useChrome.setState({ processListHost: "w1" });
+  await openActions();
+  expect(screen.getByText(strings.palette.action.newQuery)).toBeInTheDocument();
+  expect(processListOption()).toBeUndefined();
+  expect(screen.queryByText(strings.palette.action.processList)).not.toBeInTheDocument();
+});
+
+test("palette_process_list_row: not listed while the workspace is disconnected", async () => {
+  useWorkspaces.setState({
+    workspaces: [workspace({ capabilities: WITH_PROCESSES, status: "disconnected" })],
+    activeWorkspaceId: "w1",
+  });
+  useChrome.setState({ processListHost: "w1" });
+  const user = await openActions();
+  await user.type(screen.getByRole("combobox"), "process");
+  expect(processListOption()).toBeUndefined();
+  expect(screen.queryByText(strings.palette.action.processList)).not.toBeInTheDocument();
+});
+
+test("palette_process_list_row: not listed while the connection list is shown (no workspace view to open the dialog)", async () => {
+  useWorkspaces.setState({ workspaces: [workspace({ capabilities: WITH_PROCESSES })], activeWorkspaceId: "w1" });
+  useChrome.setState({ processListHost: null });
+  await openActions();
+  expect(screen.getByText(strings.palette.action.newQuery)).toBeInTheDocument();
+  expect(processListOption()).toBeUndefined();
 });

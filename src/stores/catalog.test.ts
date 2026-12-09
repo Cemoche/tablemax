@@ -2,6 +2,7 @@ import { beforeEach, expect, test, vi } from "vitest";
 import * as ipc from "../lib/ipc";
 import type { Catalog } from "../lib/types";
 import { useCatalog } from "./catalog";
+import { type Workspace, useWorkspaces } from "./workspaces";
 
 vi.mock("../lib/ipc");
 
@@ -77,4 +78,17 @@ test("a load started before dropWorkspace never writes after it", async () => {
   await expect(failing).resolves.toBeNull();
   expect(useCatalog.getState().errors).toEqual({});
   expect(useCatalog.getState().catalogs.w1).toBeUndefined();
+});
+
+test("a workspace that stops being connected (a reconnect, #123) forgets its catalogs", async () => {
+  vi.mocked(ipc.catalogGet).mockResolvedValue(cat("public"));
+  const w = { id: "w1", status: "connected", database: "app" } as Workspace;
+  useWorkspaces.setState({ workspaces: [w] });
+  await useCatalog.getState().ensureCatalog("w1", "public");
+  // Another field changes: kept.
+  useWorkspaces.setState({ workspaces: [{ ...w, name: "renamed" }] });
+  expect(useCatalog.getState().catalogs.w1).toBeDefined();
+  useWorkspaces.setState({ workspaces: [{ ...w, status: "connecting" }] });
+  expect(useCatalog.getState().catalogs.w1).toBeUndefined();
+  useWorkspaces.setState({ workspaces: [] });
 });

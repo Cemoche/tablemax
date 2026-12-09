@@ -84,6 +84,20 @@ interface ChromeState {
   /** Requests to open the settings dialog (the sidebar's gear; App owns the dialog). */
   settingsRequest: number;
   requestSettings: () => void;
+  /**
+   * Requests to open the Process List of the workspace on screen (the palette's action;
+   * WorkspaceView owns the dialog and decides whether its connection has one).
+   */
+  processListRequest: number;
+  requestProcessList: () => void;
+  /**
+   * The workspace whose view is on screen and would answer `requestProcessList` (connected,
+   * its connection lists its processes); null behind the connection list. The palette lists
+   * the action for that workspace only.
+   */
+  processListHost: string | null;
+  /** WorkspaceView offers while it can show the Process List; withdrawing drops `workspaceId`'s own offer only. */
+  setProcessListHost: (workspaceId: string, hosting: boolean) => void;
   /** Bumped when a run of a connection ended: its sidebar History reloads. */
   historyBumps: Record<string, number>;
   bumpHistory: (connectionId: string) => void;
@@ -157,6 +171,15 @@ export const useChrome = create<ChromeState>((set, get) => ({
   setMaximized: (maximized) => set({ maximized }),
   settingsRequest: 0,
   requestSettings: () => set((s) => ({ settingsRequest: s.settingsRequest + 1 })),
+  processListRequest: 0,
+  requestProcessList: () => set((s) => ({ processListRequest: s.processListRequest + 1 })),
+  processListHost: null,
+  setProcessListHost: (workspaceId, hosting) =>
+    set((s) => {
+      if (hosting) return s.processListHost === workspaceId ? s : { processListHost: workspaceId };
+      // Another view that took over since keeps its offer.
+      return s.processListHost === workspaceId ? { processListHost: null } : s;
+    }),
   historyBumps: {},
   bumpHistory: (connectionId) => set((s) => ({ historyBumps: bump(s.historyBumps, connectionId) })),
   usersRequest: null,
