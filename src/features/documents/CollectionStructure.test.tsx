@@ -180,7 +180,7 @@ describe("CollectionStructure", () => {
       }),
     );
     render(<CollectionStructure workspaceId="w" object={orders} />);
-    const note = await section(S.sections.stats).findByRole("note");
+    const note = within(await screen.findByRole("region", { name: S.sections.stats })).getByRole("note");
     expect(note).toHaveTextContent(S.failed("Unrecognized pipeline stage name: '$collStats'"));
     expect(screen.queryByText(S.refused)).toBeNull();
   });

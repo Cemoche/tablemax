@@ -666,7 +666,11 @@ function Tree({ apiRef, rows, rowHeight, fontSize, selectedKey, onToggle, onTogg
         {...(stats && row.type === "object" ? tip(stats.label(row.object)) : tipIfCut(name))}
         onPointerEnter={stats && row.type === "object" ? () => stats.enter(row.object) : undefined}
         onPointerLeave={stats && row.type === "object" ? () => stats.leave(row.object) : undefined}
-        onFocus={stats && row.type === "object" ? () => stats.enter(row.object) : undefined}
+        // The tree's own focus tracking (`rowProps`) first, then the tooltip's read.
+        onFocus={() => {
+          common.onFocus();
+          if (stats && row.type === "object") stats.enter(row.object);
+        }}
         onBlur={stats && row.type === "object" ? () => stats.leave(row.object) : undefined}
         data-object-row={row.type === "object" ? name : undefined}
         onClick={() => onSelect(row, false)}

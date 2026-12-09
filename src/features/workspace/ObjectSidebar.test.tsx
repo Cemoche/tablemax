@@ -887,7 +887,7 @@ test("a database switch lists the new database once, never with the old schema (
 
 // ---- Statistics tooltips of a document workspace (MongoDB) ----
 
-const T = strings.collectionStructure.tip;
+const TIP = strings.collectionStructure.tip;
 
 function collectionInfo(over: Partial<CollectionInfo> = {}): CollectionInfo {
   return {
@@ -935,13 +935,13 @@ test("sidebar_tooltip_shows_stats", async () => {
   const row = await screen.findByRole("treeitem", { name: /^orders$/ });
   expect(ipc.collectionInfo).not.toHaveBeenCalled();
   await userEvent.hover(row);
-  expect(row).toHaveAttribute("data-tooltip", `orders\n${T.loading}`);
+  expect(row).toHaveAttribute("data-tooltip", `orders\n${TIP.loading}`);
   // Always shown (not only when the name is cut).
   expect(row).not.toHaveAttribute("data-tooltip-overflow");
   await waitFor(() =>
     expect(row).toHaveAttribute(
       "data-tooltip",
-      ["orders", T.documents("1,234", "120 KB"), T.storage("97 B", "41 KB"), T.indexes("3", "12 KB")].join("\n"),
+      ["orders", TIP.documents("1,234", "120 KB"), TIP.storage("97 B", "41 KB"), TIP.indexes("3", "12 KB")].join("\n"),
     ),
   );
   expect(ipc.collectionInfo).toHaveBeenCalledExactlyOnceWith("w1", { schema: "public", name: "orders" });
@@ -949,7 +949,7 @@ test("sidebar_tooltip_shows_stats", async () => {
   await userEvent.unhover(row);
   expect(ipc.documentsCancel).not.toHaveBeenCalled();
   await userEvent.hover(row);
-  expect(row.getAttribute("data-tooltip")).toContain(T.documents("1,234", "120 KB"));
+  expect(row.getAttribute("data-tooltip")).toContain(TIP.documents("1,234", "120 KB"));
   expect(ipc.collectionInfo).toHaveBeenCalledTimes(1);
 });
 
@@ -992,9 +992,9 @@ test("a refused or failed tooltip read says so; a view says what it reads", asyn
   });
   render(<ObjectSidebar workspace={mongo} />);
   for (const [name, text] of [
-    ["secret", T.refused],
-    ["broken", T.failed("boom")],
-    ["paid", T.view("orders")],
+    ["secret", TIP.refused],
+    ["broken", TIP.failed("boom")],
+    ["paid", TIP.view("orders")],
   ]) {
     const row = await screen.findByRole("treeitem", { name: new RegExp(`^${name}$`) });
     await userEvent.hover(row);
