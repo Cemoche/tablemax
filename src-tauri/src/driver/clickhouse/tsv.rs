@@ -6,27 +6,41 @@
 //! one of them is untrusted. The decoder is a byte state machine fed by chunks cut anywhere
 //! (inside an escape sequence, a UTF-8 character, a `\r\n`, a header line); it never holds
 //! more than its caps, whatever the response: a field keeps its preview
-//! ([`PREVIEW_FIELD_BYTES`], or [`FULL_FIELD_BYTES`] then an error), a row
-//! [`MAX_ROW_BYTES`], the header [`MAX_COLUMNS`] columns and [`MAX_HEADER_LINE_BYTES`] per
-//! line, the raw end of the body [`EXCEPTION_TAIL_BYTES`]. Each byte is looked at once.
+//! ([`PREVIEW_FIELD_BYTES`], or [`FULL_FIELD_BYTES`] then an error), a row costs at most
+//! [`MAX_ROW_BYTES`] and the rows of a result [`MAX_RESULT_BYTES`] (each cell counted
+//! [`CELL_BYTES`] on top of what it keeps), the header has [`MAX_COLUMNS`] columns and
+//! [`MAX_HEADER_LINE_BYTES`] per line, and the raw end of the body kept for the exception
+//! search is [`EXCEPTION_TAIL_BYTES`]. Each byte is looked at once.
 //!
 //! Escaping is ClickHouse's: the server writes `\b \f \r \n \t \0 \' \\` and `\N` (`NULL`,
 //! only as a whole field). Reading accepts what ClickHouse's own `TabSeparated` reader
 //! accepts: also `\a`, `\v`, `\xHH`, and `\c` for any other byte `c` (that byte itself);
 //! a `\x` without two hex digits is malformed. `Array`, `Map`, `Tuple`, `Nested` and geo
-//! fields are ClickHouse literals with their own quoting (`['a\'b']`) and are kept as sent.
+//! fields are ClickHouse literals with their own quoting (`['a\'b']`) and are kept as sent;
+//! `Variant` and `Dynamic` fields are either (see [`TextForm::Mixed`]).
+//!
+//! Every line ends like the names line: `\n`, or `\r\n` when the server's
+//! `output_format_tsv_crlf_end_of_line` is set. The server escapes `\r` in values, so a raw
+//! `\r` in a `\n` body is never data: it is the `__exception__\r\n` line the server writes
+//! when a query fails after rows were sent, or a malformed body.
+//!
+//! A blank line ends the data: what follows is the `WITH TOTALS` row and the `extremes`
+//! rows, counted ([`TsvDecoder::extra_rows`]) and never returned as rows. A one-column
+//! result whose fields may be empty text (`String`…, [`types::may_be_empty`]) is the one
+//! case where a blank line cannot be told from an empty value: it is read as one.
 //!
 //! A malformed or broken response is an error, never a partial result: rows handed out by
 //! [`TsvDecoder::take_rows`] count only once [`TsvDecoder::finish`] returns `Ok`. The error
-//! is the server's exception when one is found in the last bytes (an exception the server
-//! wrote into the body after rows: tagged block, plain text, or a broken response), else a
-//! short message of the decoder's own that never quotes the data.
+//! is the server's exception when the body carries one (after the `__exception__` line, in
+//! the block tagged by `X-ClickHouse-Exception-Tag`, or as the plain text an older server
+//! wrote on the malformed line), else a short message of the decoder's own that never
+//! quotes the data.
 
 use crate::driver::ColumnMeta;
 use crate::error::{AppError, AppResult, ErrorKind};
 use crate::value::{CellValue, MAX_EDIT_BYTES, TEXT_PREVIEW_CHARS};
 
-use super::types::{self, ChType, Seen, parse_type};
+use super::types::{self, ChType, Seen, TextForm, parse_type};
 
 /// Most columns a result may have.
 pub const MAX_COLUMNS: usize = 10_000;
@@ -34,8 +48,15 @@ pub const MAX_COLUMNS: usize = 10_000;
 pub const MAX_HEADER_LINE_BYTES: usize = 8 << 20;
 /// A column name longer than this many characters is cut and ends with `…`.
 pub const MAX_NAME_CHARS: usize = 1_000;
-/// Most bytes the cells of one row keep (after previews).
+/// What one cell costs on top of the bytes it keeps.
+pub const CELL_BYTES: usize = size_of::<CellValue>();
+/// What one row costs on top of its cells.
+const ROW_BYTES: usize = size_of::<Vec<CellValue>>();
+/// Most one row may cost (kept bytes and [`CELL_BYTES`] per cell); more is an error.
 pub const MAX_ROW_BYTES: usize = 32 << 20;
+/// Most the rows of one result may cost, same measure: reaching it ends the result like the
+/// row cap ([`TsvDecoder::is_full`]). [`TsvDecoder::set_max_bytes`] changes it.
+pub const MAX_RESULT_BYTES: usize = 64 << 20;
 /// Bytes of a field kept in [`Fidelity::Preview`]: `TEXT_PREVIEW_CHARS` characters of any
 /// width. The rest is counted, not kept.
 pub const PREVIEW_FIELD_BYTES: usize = 4 * TEXT_PREVIEW_CHARS;
@@ -47,6 +68,7 @@ pub const EXCEPTION_TAIL_BYTES: usize = 64 << 10;
 pub const MAX_ERROR_CHARS: usize = 2_000;
 
 const ENDED_EARLY: &str = "the server ended the result early";
+const CUT: &str = "the connection was cut before the end of the result";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Fidelity {
@@ -84,7 +106,7 @@ enum Esc {
     Hex0,
     /// After `\x` and one hex digit.
     Hex1(u8),
-    /// After a raw `\r`: only `\n` may follow (a `\r\n` line end).
+    /// After a raw `\r` in a `\r\n` body: only `\n` may follow.
     Cr,
 }
 
@@ -161,6 +183,8 @@ struct Field {
     /// Raw (escaped) bytes of the field and its first two: `\N` is `NULL`.
     raw_len: u64,
     raw_head: [u8; 2],
+    /// A [`TextForm::Mixed`] field met a bare `'`: a literal, kept as sent from there on.
+    literal: bool,
 }
 
 impl Field {
@@ -257,6 +281,8 @@ struct Failure {
     wait: bool,
     /// Bytes received after the failure.
     after: usize,
+    /// Where the line the failure is on starts in the body.
+    line_start: u64,
 }
 
 /// Streaming decoder of one `TabSeparatedWithNamesAndTypes` body. See the module comment.
@@ -264,6 +290,7 @@ struct Failure {
 pub struct TsvDecoder {
     fidelity: Fidelity,
     max_rows: Option<usize>,
+    max_bytes: Option<usize>,
     old_style: bool,
     stage: Stage,
     names: Vec<String>,
@@ -271,19 +298,34 @@ pub struct TsvDecoder {
     header_bytes: usize,
     columns: Option<Vec<ColumnMeta>>,
     types: Vec<ChType>,
+    /// Lines end with `\r\n` (`Some(true)`) or `\n`, as the names line did.
+    crlf: Option<bool>,
+    /// One column whose fields may be empty text: a blank line is an empty value.
+    blank_is_row: bool,
+    /// A blank line ended the data: the rows after it are totals and extremes.
+    after_break: bool,
+    extra_rows: usize,
     esc: Esc,
     field: Field,
     /// Raw bytes of the current line, and whether it has any besides its end.
     line_len: usize,
     line_content: bool,
+    /// Where the current line starts in the body.
+    line_start: u64,
     row: Vec<CellValue>,
     row_bytes: usize,
     rows: Vec<Vec<CellValue>>,
     rows_bytes: usize,
-    /// Complete rows read (the row in progress is `rows_read + 1`).
-    rows_read: usize,
+    /// Rows kept, and what they cost ([`CELL_BYTES`] per cell and what the cells keep).
+    rows_kept: usize,
+    result_bytes: usize,
+    /// Row lines read (numbering for messages).
+    lines_read: usize,
     full: bool,
     tail: Tail,
+    /// Bytes pushed, and bytes decoded.
+    pushed: u64,
+    pos: u64,
     failure: Option<Failure>,
     #[cfg(test)]
     steps: u64,
@@ -291,11 +333,13 @@ pub struct TsvDecoder {
 
 impl TsvDecoder {
     /// `max_rows`: rows kept; one more complete row makes [`Self::is_full`] true (the
-    /// caller then stops reading and finishes with [`BodyEnd::Abandoned`]).
+    /// caller then stops reading and finishes with [`BodyEnd::Abandoned`]). The rows also
+    /// stop at [`MAX_RESULT_BYTES`].
     pub fn new(fidelity: Fidelity, max_rows: Option<usize>) -> Self {
         Self {
             fidelity,
             max_rows,
+            max_bytes: Some(MAX_RESULT_BYTES),
             old_style: true,
             stage: Stage::Names,
             names: Vec::new(),
@@ -303,28 +347,44 @@ impl TsvDecoder {
             header_bytes: 0,
             columns: None,
             types: Vec::new(),
+            crlf: None,
+            blank_is_row: false,
+            after_break: false,
+            extra_rows: 0,
             esc: Esc::None,
             field: Field::default(),
             line_len: 0,
             line_content: false,
+            line_start: 0,
             row: Vec::new(),
             row_bytes: 0,
             rows: Vec::new(),
             rows_bytes: 0,
-            rows_read: 0,
+            rows_kept: 0,
+            result_bytes: 0,
+            lines_read: 0,
             full: false,
             tail: Tail::default(),
+            pushed: 0,
+            pos: 0,
             failure: None,
             #[cfg(test)]
             steps: 0,
         }
     }
 
+    /// The cost the rows of the result may reach before [`Self::is_full`] (default
+    /// [`MAX_RESULT_BYTES`]); `None` for a caller that does not keep the rows it takes (a
+    /// file export streams them out).
+    pub fn set_max_bytes(&mut self, max: Option<usize>) {
+        self.max_bytes = max;
+    }
+
     /// Whether a one-column body whose last line reads `Code: <n>. DB::Exception: …
-    /// (version …)` is the server's exception (spec §6.2; on by default). Servers that cut
-    /// the response after an exception (`BodyEnd::Broken`) or tag it never need it, and a
-    /// genuine value of that shape (`SELECT exception FROM system.query_log`) is then read
-    /// as data: the session may turn it off for them.
+    /// (version …)` is the server's exception (spec §6.2; on by default). A genuine value of
+    /// that shape (`SELECT exception FROM system.query_log`) then fails the result: a session
+    /// talking to a server that writes the `__exception__` line instead (25.8 does) may turn
+    /// it off.
     pub fn set_old_style_exceptions(&mut self, on: bool) {
         self.old_style = on;
     }
@@ -333,9 +393,12 @@ impl TsvDecoder {
     /// once the server's exception had room to arrive; the decoder then stays failed.
     pub fn push(&mut self, chunk: &[u8]) -> AppResult<()> {
         self.tail.push(chunk);
+        self.pushed += chunk.len() as u64;
         let mut i = 0;
         while i < chunk.len() && self.failure.is_none() {
-            i += self.step(&chunk[i..]);
+            let n = self.step(&chunk[i..]);
+            i += n;
+            self.pos += n as u64;
         }
         match &mut self.failure {
             None => Ok(()),
@@ -361,9 +424,15 @@ impl TsvDecoder {
         std::mem::take(&mut self.rows)
     }
 
-    /// `max_rows` rows were kept and another complete row came.
+    /// The result stops here: `max_rows` rows were kept and another complete row came, or
+    /// the next row would pass the byte budget. The rows kept are a truncated result.
     pub fn is_full(&self) -> bool {
         self.full
+    }
+
+    /// Rows after a blank line (`WITH TOTALS`, `extremes`): read, counted, not returned.
+    pub fn extra_rows(&self) -> usize {
+        self.extra_rows
     }
 
     /// Bytes the decoder holds: the header, the field and row in progress, rows not taken
@@ -377,7 +446,7 @@ impl TsvDecoder {
     }
 
     /// Ends the body: the columns and the rows not taken yet, or the error (the server's
-    /// exception found in the last bytes, else the decoder's). `exception_tag`: the
+    /// exception found in the body, else the decoder's). `exception_tag`: the
     /// `X-ClickHouse-Exception-Tag` response header, when the server sent one.
     pub fn finish(
         self,
@@ -388,23 +457,26 @@ impl TsvDecoder {
         if self.failure.is_some() {
             return Err(self.failure_error(tag));
         }
-        let tail = self.tail.bytes();
         match end {
             BodyEnd::Abandoned => {}
             BodyEnd::Broken => {
-                return Err(find_exception(&tail, tag).unwrap_or_else(|| query_error(ENDED_EARLY)));
+                return Err(self
+                    .tail_exception(tag, None)
+                    .unwrap_or_else(|| AppError::new(ErrorKind::ConnectionLost, CUT)));
             }
             BodyEnd::Complete => {
+                let here = Some(self.line_start);
                 if self.stage != Stage::Rows {
-                    return Err(find_exception(&tail, tag).unwrap_or_else(|| {
+                    return Err(self.tail_exception(tag, here).unwrap_or_else(|| {
                         malformed_error("its header is missing or incomplete")
                     }));
                 }
                 if self.esc != Esc::None || self.line_len > 0 {
-                    return Err(
-                        find_exception(&tail, tag).unwrap_or_else(|| query_error(ENDED_EARLY))
-                    );
+                    return Err(self
+                        .tail_exception(tag, here)
+                        .unwrap_or_else(|| query_error(ENDED_EARLY)));
                 }
+                let tail = self.tail.bytes();
                 if let Some(tag) = tag
                     && let Some(e) = tagged(&tail, tag)
                 {
@@ -427,11 +499,30 @@ impl TsvDecoder {
             return query_error(ENDED_EARLY);
         };
         if f.wait
-            && let Some(e) = find_exception(&self.tail.bytes(), tag)
+            && let Some(e) = self.tail_exception(tag, Some(f.line_start))
         {
             return e;
         }
         f.error.clone()
+    }
+
+    /// The server's exception in the last bytes of the body: after the `__exception__` line
+    /// or in the tagged block; else the plain text an older server wrote at the start of
+    /// `line` (the line that did not decode); else a body that is nothing but one.
+    fn tail_exception(&self, tag: Option<&str>, line: Option<u64>) -> Option<AppError> {
+        let tail = self.tail.bytes();
+        if let Some(e) = server_exception(&tail, tag) {
+            return Some(e);
+        }
+        let tail_start = self.pushed - tail.len() as u64;
+        if let Some(at) = line.filter(|&at| at >= tail_start) {
+            let line = &tail[(at - tail_start) as usize..];
+            if is_code_at(line) {
+                return Some(exception_error(line, false));
+            }
+        }
+        let whole = tail.trim_ascii_start();
+        (tail_start == 0 && is_code_at(whole)).then(|| exception_error(whole, false))
     }
 
     /// Where the decoder is, for a message: never the data itself.
@@ -439,7 +530,7 @@ impl TsvDecoder {
         match self.stage {
             Stage::Names => "the column names line".into(),
             Stage::Types => "the column types line".into(),
-            Stage::Rows => format!("row {}", self.rows_read + 1),
+            Stage::Rows => format!("row {}", self.lines_read + 1),
         }
     }
 
@@ -463,21 +554,34 @@ impl TsvDecoder {
             error,
             wait,
             after: 0,
+            line_start: self.line_start,
         });
     }
 
-    /// Bytes of a field kept, and whether it is a literal kept as sent.
-    fn field_spec(&self) -> (usize, bool) {
+    /// The form of the current row field (`None` in the header).
+    fn form(&self) -> Option<TextForm> {
         match self.stage {
-            Stage::Names => (4 * MAX_NAME_CHARS, false),
-            Stage::Types => (MAX_HEADER_LINE_BYTES, false),
-            Stage::Rows => (
-                match self.fidelity {
-                    Fidelity::Preview => PREVIEW_FIELD_BYTES,
-                    Fidelity::Full => FULL_FIELD_BYTES,
-                },
-                self.types.get(self.row.len()).is_some_and(|t| t.literal),
-            ),
+            Stage::Rows => self.types.get(self.row.len()).map(|t| t.form),
+            _ => None,
+        }
+    }
+
+    /// The current field is kept as sent (a literal, or a mixed field past its first `'`).
+    fn literal_now(&self) -> bool {
+        match self.form() {
+            Some(TextForm::Literal) => true,
+            Some(TextForm::Mixed) => self.field.literal,
+            _ => false,
+        }
+    }
+
+    /// Bytes of the current field kept.
+    fn keep(&self) -> usize {
+        match (self.stage, self.fidelity) {
+            (Stage::Names, _) => 4 * MAX_NAME_CHARS,
+            (Stage::Types, _) => MAX_HEADER_LINE_BYTES,
+            (Stage::Rows, Fidelity::Preview) => PREVIEW_FIELD_BYTES,
+            (Stage::Rows, Fidelity::Full) => FULL_FIELD_BYTES,
         }
     }
 
@@ -499,7 +603,7 @@ impl TsvDecoder {
 
     /// Decoded bytes of the current field.
     fn add(&mut self, d: &[u8]) {
-        let (keep, _) = self.field_spec();
+        let keep = self.keep();
         self.field.data(d, keep);
         if self.stage != Stage::Rows {
             return;
@@ -514,15 +618,19 @@ impl TsvDecoder {
                 ),
             );
         } else if self.row_bytes + self.field.kept.len() > MAX_ROW_BYTES {
-            self.limit(
-                ErrorKind::Query,
-                format!(
-                    "{} of the result is larger than {} MiB",
-                    self.place(),
-                    MAX_ROW_BYTES >> 20
-                ),
-            );
+            self.row_too_large();
         }
+    }
+
+    fn row_too_large(&mut self) {
+        self.limit(
+            ErrorKind::Query,
+            format!(
+                "{} of the result is larger than {} MiB",
+                self.place(),
+                MAX_ROW_BYTES >> 20
+            ),
+        );
     }
 
     /// Reads from the start of `data` (not empty); returns how many bytes were used.
@@ -534,9 +642,13 @@ impl TsvDecoder {
         let b = data[0];
         match self.esc {
             Esc::None => {
+                // In a mixed field, a bare `'` starts a literal.
+                let quote = self.form() == Some(TextForm::Mixed) && !self.field.literal;
                 let n = data
                     .iter()
-                    .position(|&c| matches!(c, b'\t' | b'\n' | b'\\' | b'\r'))
+                    .position(|&c| {
+                        matches!(c, b'\t' | b'\n' | b'\\' | b'\r') || (quote && c == b'\'')
+                    })
                     .unwrap_or(data.len());
                 if n > 0 {
                     if self.count_line(n) {
@@ -554,12 +666,27 @@ impl TsvDecoder {
                         self.line_content = true;
                         self.end_field(true);
                     }
-                    b'\n' => self.end_line(),
+                    b'\n' if self.crlf == Some(true) => {
+                        self.malformed("ends with a line feed in a body of \\r\\n lines");
+                    }
+                    b'\n' => {
+                        self.crlf = Some(false);
+                        self.end_line();
+                    }
+                    b'\r' if self.crlf == Some(false) => {
+                        self.malformed("has a carriage return outside an escape sequence");
+                    }
                     b'\r' => self.esc = Esc::Cr,
+                    b'\'' => {
+                        self.line_content = true;
+                        self.field.literal = true;
+                        self.field.raw(b"'");
+                        self.add(b"'");
+                    }
                     _ => {
                         self.line_content = true;
                         self.field.raw(b"\\");
-                        if self.field_spec().1 {
+                        if self.literal_now() {
                             self.add(b"\\");
                         }
                         self.esc = Esc::Backslash;
@@ -571,6 +698,7 @@ impl TsvDecoder {
                 if b != b'\n' {
                     self.malformed("has a carriage return outside an escape sequence");
                 } else if self.count_line(1) {
+                    self.crlf = Some(true);
                     self.end_line();
                 }
             }
@@ -580,7 +708,7 @@ impl TsvDecoder {
                     return 1;
                 }
                 self.field.raw(&[b]);
-                if self.field_spec().1 {
+                if self.literal_now() {
                     self.add(&[b]);
                     return 1;
                 }
@@ -625,11 +753,8 @@ impl TsvDecoder {
     fn end_field(&mut self, at_tab: bool) {
         match self.stage {
             Stage::Names => {
-                if !self.field.utf8.valid() {
-                    let i = self.names.len() + 1;
-                    self.malformed(&format!("has a name that is not valid UTF-8 (column {i})"));
-                    return;
-                }
+                // Names and type names are display text: a byte that is not UTF-8 is shown
+                // as U+FFFD (values never are).
                 let name = cut_name(&self.field);
                 self.header_bytes += name.len();
                 self.names.push(name);
@@ -646,21 +771,13 @@ impl TsvDecoder {
                     self.malformed("has more types than there are column names");
                     return;
                 }
-                let Some(t) = std::str::from_utf8(&self.field.kept)
-                    .ok()
-                    .filter(|_| self.field.utf8.valid())
-                else {
-                    let i = self.type_names.len() + 1;
-                    self.malformed(&format!("has a type that is not valid UTF-8 (column {i})"));
-                    return;
-                };
+                let t = String::from_utf8_lossy(&self.field.kept).into_owned();
                 self.header_bytes += t.len();
-                self.type_names.push(t.to_string());
+                self.type_names.push(t);
             }
             Stage::Rows => {
-                let i = self.row.len();
-                let Some(ty) = self.types.get(i) else {
-                    let n = self.types.len();
+                let n = self.types.len();
+                let Some(ty) = self.types.get(self.row.len()) else {
                     self.malformed(&format!("has more than {n} fields"));
                     return;
                 };
@@ -669,10 +786,13 @@ impl TsvDecoder {
                 } else {
                     types::cell(ty, &self.field.seen(), self.fidelity == Fidelity::Full)
                 };
-                self.row_bytes += self.field.kept.len();
+                self.row_bytes += self.field.kept.len() + CELL_BYTES;
                 self.row.push(cell);
-                if at_tab && self.row.len() >= self.types.len() {
-                    let n = self.types.len();
+                if self.row_bytes > MAX_ROW_BYTES {
+                    self.row_too_large();
+                    return;
+                }
+                if at_tab && self.row.len() >= n {
                     self.malformed(&format!("has more than {n} fields"));
                     return;
                 }
@@ -701,6 +821,7 @@ impl TsvDecoder {
                     return;
                 }
                 self.types = self.type_names.iter().map(|t| parse_type(t)).collect();
+                self.blank_is_row = self.types.len() == 1 && types::may_be_empty(&self.type_names[0]);
                 self.columns = Some(
                     std::mem::take(&mut self.names)
                         .into_iter()
@@ -708,55 +829,61 @@ impl TsvDecoder {
                         .map(|(name, type_name)| ColumnMeta { name, type_name })
                         .collect(),
                 );
+                self.row = Vec::with_capacity(self.types.len());
                 self.stage = Stage::Rows;
             }
             Stage::Rows => {
                 let n = self.types.len();
-                // A blank line between sections (`WITH TOTALS`, extremes) is not a row of
-                // several columns.
-                if !self.line_content && n > 1 {
-                    self.line_len = 0;
-                    return;
-                }
-                self.end_field(false);
-                if self.failure.is_some() {
-                    return;
-                }
-                if self.row.len() != n {
-                    let got = self.row.len();
-                    self.malformed(&format!("has {got} fields, expected {n}"));
-                    return;
-                }
-                let row = std::mem::take(&mut self.row);
-                self.rows_read += 1;
-                if self.max_rows.is_some_and(|m| self.rows_read > m) {
-                    self.full = true;
+                if !self.line_content && !self.blank_is_row {
+                    // The end of the data: `WITH TOTALS` and `extremes` rows follow.
+                    self.after_break = true;
                 } else {
-                    self.rows_bytes += self.row_bytes;
-                    self.rows.push(row);
+                    self.end_field(false);
+                    if self.failure.is_some() {
+                        return;
+                    }
+                    if self.row.len() != n {
+                        let got = self.row.len();
+                        self.malformed(&format!("has {got} fields, expected {n}"));
+                        return;
+                    }
+                    let row = std::mem::replace(&mut self.row, Vec::with_capacity(n));
+                    let cost = self.row_bytes + ROW_BYTES;
+                    self.row_bytes = 0;
+                    self.lines_read += 1;
+                    let over = self.full
+                        || self.max_rows.is_some_and(|m| self.rows_kept >= m)
+                        || self
+                            .max_bytes
+                            .is_some_and(|m| self.result_bytes.saturating_add(cost) > m);
+                    if self.after_break {
+                        self.extra_rows += 1;
+                    } else if over {
+                        // Past the cap: read on (a later fault is still seen), not kept.
+                        self.full = true;
+                    } else {
+                        self.rows_kept += 1;
+                        self.result_bytes += cost;
+                        self.rows_bytes += cost;
+                        self.rows.push(row);
+                    }
                 }
-                self.row_bytes = 0;
             }
         }
         self.line_len = 0;
         self.line_content = false;
+        self.line_start = self.pos + 1;
     }
 }
 
-/// The name a field holds, cut to [`MAX_NAME_CHARS`] characters (then `…`).
+/// The name a field holds (lossy UTF-8), cut to [`MAX_NAME_CHARS`] characters (then `…`).
 fn cut_name(f: &Field) -> String {
-    let kept = match std::str::from_utf8(&f.kept) {
-        Ok(s) => s,
-        Err(e) => std::str::from_utf8(&f.kept[..e.valid_up_to()]).unwrap_or_default(),
-    };
-    if f.chars as usize <= MAX_NAME_CHARS && f.len == f.kept.len() as u64 {
-        return kept.to_string();
+    let s = String::from_utf8_lossy(&f.kept);
+    match s.char_indices().nth(MAX_NAME_CHARS) {
+        Some((end, _)) => format!("{}…", &s[..end]),
+        None if f.len > f.kept.len() as u64 => format!("{s}…"),
+        None => s.into_owned(),
     }
-    let end = kept
-        .char_indices()
-        .nth(MAX_NAME_CHARS)
-        .map_or(kept.len(), |(i, _)| i);
-    format!("{}…", &kept[..end])
 }
 
 fn query_error(message: &str) -> AppError {
@@ -780,19 +907,30 @@ pub fn exception_kind(code: Option<u32>) -> ErrorKind {
     }
 }
 
-/// The server's exception in the last bytes of a body: the block framed by `__exception__`
-/// and `tag` when a tag is given and found, else the last `Code: <n>. DB::…Exception…`
-/// text. The message keeps `Code: <n>. DB::Exception: <text>`, without the stack trace or
-/// the `(version …)` suffix, at most [`MAX_ERROR_CHARS`] characters; the kind follows the
-/// code (spec §6.9).
-pub fn find_exception(tail: &[u8], tag: Option<&str>) -> Option<AppError> {
-    if let Some(tag) = tag.filter(|t| valid_tag(t))
+/// The server's exception in a body: the block framed by `__exception__` and `tag` when a
+/// tag is given and found, else the text after the last `__exception__` line (25.8 writes
+/// `__exception__\r\n` then `Code: <n>. DB::Exception: … (version …)`), else a body that is
+/// nothing but `Code: <n>. DB::…Exception…` text (an HTTP error body). Never a `Code:` text
+/// found elsewhere in the data. The message keeps `Code: <n>. DB::Exception: <text>`,
+/// without the stack trace or the `(version …)` suffix, at most [`MAX_ERROR_CHARS`]
+/// characters; the kind follows the code (spec §6.9).
+pub fn find_exception(body: &[u8], tag: Option<&str>) -> Option<AppError> {
+    let tag = tag.filter(|t| valid_tag(t));
+    if let Some(e) = server_exception(body, tag) {
+        return Some(e);
+    }
+    let whole = body.trim_ascii_start();
+    is_code_at(whole).then(|| exception_error(whole, false))
+}
+
+/// The tagged block, or the text after the last `__exception__` line.
+fn server_exception(tail: &[u8], tag: Option<&str>) -> Option<AppError> {
+    if let Some(tag) = tag
         && let Some(e) = tagged(tail, tag)
     {
         return Some(e);
     }
-    let at = rfind_code(tail, false)?;
-    Some(exception_error(&tail[at..], false))
+    after_marker(tail)
 }
 
 /// An exception tag as the server makes them (16 random letters); anything else is ignored.
@@ -829,35 +967,58 @@ fn after_tag_line<'a>(d: &'a [u8], tag: &[u8]) -> Option<&'a [u8]> {
     d.strip_prefix(b"\n")
 }
 
-/// A last line `… (version …)` after a `Code: <n>. DB::…Exception` line: the exception an
-/// older server appended to a body it then ended normally.
+/// The text after the last `__exception__` line of `tail` (the one before it when the last
+/// is the closing line of a tagged block), from its `Code:` line.
+fn after_marker(tail: &[u8]) -> Option<AppError> {
+    const MARK: &[u8] = b"__exception__";
+    let mut end = tail.len();
+    let mut tries = 0;
+    while tries < 2 {
+        let at = rfind(&tail[..end], MARK)?;
+        end = at;
+        let rest = &tail[at + MARK.len()..];
+        let Some(text) = rest
+            .strip_prefix(b"\r\n")
+            .or_else(|| rest.strip_prefix(b"\n"))
+            .filter(|_| at == 0 || tail[at - 1] == b'\n')
+        else {
+            continue;
+        };
+        tries += 1;
+        if text.trim_ascii().is_empty() {
+            continue;
+        }
+        // The tagged block puts its tag line first.
+        let second = text
+            .iter()
+            .position(|&b| b == b'\n')
+            .map(|p| &text[p + 1..]);
+        let message = match second {
+            Some(s) if !is_code_at(text) && is_code_at(s) => s,
+            _ => text,
+        };
+        return Some(exception_error(message, false));
+    }
+    None
+}
+
+/// A last line `Code: <n>. DB::…Exception: … (version …)`: the exception an older server
+/// appended to a one-column body it then ended normally (spec §6.2).
 fn old_style_last_line(tail: &[u8]) -> Option<AppError> {
     let mut t = tail;
     while let Some(r) = t.strip_suffix(b"\n") {
         t = r.strip_suffix(b"\r").unwrap_or(r);
     }
     let last = &t[t.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1)..];
-    if !last.ends_with(b")") || find(last, b" (version ").is_none() {
-        return None;
-    }
-    let at = rfind_code(t, true)?;
-    Some(exception_error(&t[at..], false))
+    let versioned = last.ends_with(b")") && find(last, b" (version ").is_some();
+    (versioned && is_code_at(last)).then(|| exception_error(last, false))
 }
 
-/// The last `Code: <digits>. DB::<Name>Exception` in `d` (at a line start when `line_start`).
-fn rfind_code(d: &[u8], line_start: bool) -> Option<usize> {
-    let mut end = d.len();
-    while let Some(at) = rfind(&d[..end], b"Code: ") {
-        if (!line_start || at == 0 || d[at - 1] == b'\n') && is_code_at(&d[at..]) {
-            return Some(at);
-        }
-        end = at;
-    }
-    None
-}
-
+/// `d` starts with `Code: <digits>. DB::<Name>Exception`.
 fn is_code_at(d: &[u8]) -> bool {
-    let rest = &d[b"Code: ".len()..];
+    let Some(rest) = d.strip_prefix(b"Code: ") else {
+        return false;
+    };
     let digits = rest.iter().take_while(|b| b.is_ascii_digit()).count();
     if digits == 0 || digits > 10 {
         return false;
@@ -865,10 +1026,7 @@ fn is_code_at(d: &[u8]) -> bool {
     let Some(rest) = rest[digits..].strip_prefix(b". DB::") else {
         return false;
     };
-    let name = rest
-        .iter()
-        .take_while(|b| b.is_ascii_alphanumeric())
-        .count();
+    let name = rest.iter().take_while(|b| b.is_ascii_alphanumeric()).count();
     rest[..name].ends_with(b"Exception")
 }
 
@@ -1359,6 +1517,7 @@ mod tests {
         "DateTime64(3, 'UTC')",
         "AggregateFunction(uniq, UInt64)",
         "Variant(String, UInt64)",
+        "Dynamic",
     ];
 
     /// A field of type `ty` and, when the model knows it, the cell it must give.
@@ -1418,7 +1577,29 @@ mod tests {
                 None,
             ),
             "DateTime64(3, 'UTC')" => (b"2026-12-08 10:30:00.123".to_vec(), None),
-            _ => (esc(&gen_bytes(rng, false)), None),
+            "Variant(String, UInt64)" => {
+                let v = gen_bytes(rng, false);
+                (esc(&v), Some(string_cell(&v)))
+            }
+            "AggregateFunction(uniq, UInt64)" => {
+                let v = gen_bytes(rng, false);
+                (esc(&v), Some(bytes_value(&v)))
+            }
+            // Either an escaped scalar or an array sent as its literal (the server does both).
+            "Dynamic" if rng.chance(1, 2) => {
+                let items: Vec<Vec<u8>> = (0..1 + rng.below(3))
+                    .map(|_| quoted(&gen_bytes(rng, false)))
+                    .collect();
+                let mut lit = vec![b'['];
+                lit.extend(items.join(&b','));
+                lit.push(b']');
+                let want = string_cell(&lit);
+                (lit, Some(want))
+            }
+            _ => {
+                let v = gen_bytes(rng, false);
+                (esc(&v), Some(string_cell(&v)))
+            }
         }
     }
 
@@ -1726,14 +1907,11 @@ mod tests {
         // The message never quotes the data.
         let (_, msg) = decode(b"a\tb\nString\tString\nTOPSECRET\tx\textra\n").unwrap_err();
         assert!(!msg.contains("TOPSECRET"), "{msg}");
-        // A blank line of a multi-column result is a section break (`WITH TOTALS`), not a
-        // row; a single column reads it as an empty value.
+        // A blank line ends the data of a multi-column result (`WITH TOTALS`); a single
+        // column of text reads it as an empty value.
         assert_eq!(
             rows_of(b"k\tc\nString\tUInt64\na\t1\n\n\t3\n"),
-            vec![
-                vec![text("a"), CellValue::Int(1)],
-                vec![text(""), CellValue::Int(3)]
-            ]
+            vec![vec![text("a"), CellValue::Int(1)]]
         );
         assert_eq!(rows_of(b"s\nString\n\n"), vec![vec![text("")]]);
     }
@@ -1760,14 +1938,6 @@ mod tests {
             (
                 b"a\nUInt8\tUInt8\n",
                 "the server's result is malformed: the column types line has more types than there are column names",
-            ),
-            (
-                b"a\t\xff\nUInt8\tUInt8\n",
-                "the server's result is malformed: the column names line has a name that is not valid UTF-8 (column 2)",
-            ),
-            (
-                b"a\nEnum8('\xff' = 1)\n",
-                "the server's result is malformed: the column types line has a type that is not valid UTF-8 (column 1)",
             ),
             (
                 b"a\rb\nUInt8\n",
@@ -1885,27 +2055,42 @@ mod tests {
         assert_eq!(decode_end(&body, BodyEnd::Broken, None), want);
         // The same text ended normally (older servers): still the error, never ten rows.
         assert_eq!(decode_end(&body, BodyEnd::Complete, None), want);
-        // Cut in the middle of the exception text: the start of it.
-        let cut = &body[..body.len() - 40];
-        let (kind, msg) = decode_end(cut, BodyEnd::Broken, None).unwrap_err();
-        assert_eq!(kind, ErrorKind::Query);
-        assert!(
-            msg.starts_with("Code: 241. DB::Exception: Memory limit"),
-            "{msg}"
-        );
-        // Broken with nothing readable.
-        let ended = Err((ErrorKind::Query, ENDED_EARLY.to_string()));
-        assert_eq!(decode_end(&ten_rows(), BodyEnd::Broken, None), ended);
-        assert_eq!(decode_end(&ten_rows()[..60], BodyEnd::Broken, None), ended);
+        // Cut in the middle of a line, with no `__exception__` line: the connection was cut
+        // (the start of that line is not quoted: it may be data).
+        let cut_off = Err((ErrorKind::ConnectionLost, CUT.to_string()));
+        assert_eq!(decode_end(&body[..body.len() - 40], BodyEnd::Broken, None), cut_off);
+        assert_eq!(decode_end(&ten_rows(), BodyEnd::Broken, None), cut_off);
+        assert_eq!(decode_end(&ten_rows()[..60], BodyEnd::Broken, None), cut_off);
         // Complete, but in the middle of a row, an escape or a line end.
+        let ended = Err((ErrorKind::Query, ENDED_EARLY.to_string()));
         for body in [
             &b"a\nUInt8\n1\n2"[..],
             b"a\nString\nx\\",
             b"a\nString\nx\\x4",
-            b"a\nString\nx\r",
+            b"a\r\nString\r\nx\r",
         ] {
             assert_eq!(decode_end(body, BodyEnd::Complete, None), ended, "{body:?}");
         }
+    }
+
+    #[test]
+    fn a_broken_body_never_quotes_its_data() {
+        // Values that look like exceptions, then the connection is cut: not the error.
+        let body = tsv(
+            &["e", "n"],
+            &["String", "UInt8"],
+            &[
+                row(&[b"Code: 516. DB::Exception: x: Authentication failed (version 25.8.1.1)", b"1"]),
+                row(&[b"__exception__", b"2"]),
+            ],
+        );
+        assert_eq!(
+            decode_end(&body, BodyEnd::Broken, None),
+            Err((ErrorKind::ConnectionLost, CUT.to_string()))
+        );
+        let one = b"e\nString\nCode: 516. DB::Exception: Authentication failed\n";
+        let (kind, _) = decode_end(one, BodyEnd::Broken, None).unwrap_err();
+        assert_eq!(kind, ErrorKind::ConnectionLost);
     }
 
     #[test]
@@ -2057,23 +2242,45 @@ mod tests {
         assert!(e.message.ends_with('…'));
         let e = find_exception(b"Code: 1. DB::Exception: a\x07b\nnext", None).unwrap();
         assert_eq!(e.message, "Code: 1. DB::Exception: a b");
-        // The last exception wins; an unusable tag is ignored.
+        // Only the text after the `__exception__` line counts, never one in the data; an
+        // unusable tag is ignored.
         let e = find_exception(
-            b"Code: 1. DB::Exception: old\nrows\nCode: 2. DB::Exception: new (version 1.2)\n",
+            b"x\nCode: 1. DB::Exception: old (version 1)\nrows\n__exception__\r\nCode: 2. DB::Exception: new\nline 2 (version 1.2)\n",
             Some("bad/tag"),
         )
         .unwrap();
-        assert_eq!(e.message, "Code: 2. DB::Exception: new");
+        assert_eq!(e.message, "Code: 2. DB::Exception: new\nline 2");
+        assert!(find_exception(b"x\nCode: 1. DB::Exception: in the data (version 1)\n", None).is_none());
+        // A body that is the exception (an HTTP error body), kept whole up to its version.
+        let e = find_exception(
+            b"Code: 516. DB::Exception: default: Authentication failed (AUTHENTICATION_FAILED) (version 25.8.33.6 (official build))\n",
+            None,
+        )
+        .unwrap();
+        assert_eq!(e.kind, ErrorKind::Auth);
+        assert_eq!(
+            e.message,
+            "Code: 516. DB::Exception: default: Authentication failed (AUTHENTICATION_FAILED)"
+        );
     }
 
     #[test]
     fn crlf_lines_and_a_lone_carriage_return() {
         assert_eq!(
-            rows_of(b"a\tb\r\nUInt8\tString\r\n1\tx\r\n\r\n2\ty\r\n"),
+            rows_of(b"a\tb\r\nUInt8\tString\r\n1\tx\r\n2\ty\r\n"),
             vec![
                 vec![CellValue::Int(1), text("x")],
                 vec![CellValue::Int(2), text("y")]
             ]
+        );
+        // Line ends stay what the names line used.
+        assert_eq!(
+            decode(b"a\r\nUInt8\n1\r\n"),
+            Err((
+                ErrorKind::Query,
+                "the server's result is malformed: the column types line ends with a line feed in a body of \\r\\n lines"
+                    .to_string()
+            ))
         );
         let (kind, msg) = decode(b"a\tb\nUInt8\tUInt8\n1\r2\n").unwrap_err();
         assert_eq!(kind, ErrorKind::Query);
@@ -2101,5 +2308,295 @@ mod tests {
         assert!(refused);
         assert!(d.push(b"\n").is_err());
         assert!(d.finish(BodyEnd::Abandoned, None).is_err());
+    }
+    /// A body captured from ClickHouse 25.8 (`tests/fixtures/clickhouse/<name>.tsv`).
+    macro_rules! real {
+        ($name:literal) => {
+            &include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/fixtures/clickhouse/",
+                $name,
+                ".tsv"
+            ))[..]
+        };
+    }
+
+    /// The rows of a complete body and the totals / extremes rows it had.
+    fn real_rows(body: &[u8]) -> (Vec<Vec<CellValue>>, usize) {
+        let mut d = preview();
+        d.push(body).unwrap();
+        let mut rows = d.take_rows();
+        let extra = d.extra_rows();
+        rows.extend(d.finish(BodyEnd::Complete, None).unwrap().1);
+        (rows, extra)
+    }
+
+    #[test]
+    fn totals_and_extremes_are_not_rows() {
+        let int = CellValue::Int;
+        // `GROUP BY k WITH TOTALS`: the totals row `0 10` is not a row of the result.
+        assert_eq!(
+            real_rows(real!("tot2")),
+            (vec![vec![int(0), int(5)], vec![int(1), int(5)]], 1)
+        );
+        // With `extremes=1` too: totals, then min and max.
+        assert_eq!(
+            real_rows(real!("totext")),
+            (vec![vec![int(0), int(5)], vec![int(1), int(5)]], 3)
+        );
+        assert_eq!(
+            real_rows(real!("ext2")),
+            (
+                vec![
+                    vec![int(0), text("0")],
+                    vec![int(1), text("1")],
+                    vec![int(2), text("2")]
+                ],
+                2
+            )
+        );
+        // One column that is never empty text: the blank line still ends the data.
+        assert_eq!(real_rows(real!("tot1")), (vec![vec![int(5)], vec![int(5)]], 1));
+        assert_eq!(
+            real_rows(real!("ext1")),
+            (vec![vec![int(0)], vec![int(1)], vec![int(2)]], 2)
+        );
+        // One column of text: a blank line is an empty value (the one ambiguous case).
+        assert_eq!(
+            real_rows(real!("ext1s")),
+            (
+                ["0", "1", "", "0", "1"].map(|s| vec![text(s)]).to_vec(),
+                0
+            )
+        );
+        assert_eq!(real_rows(real!("tot1s")).1, 0);
+    }
+
+    #[test]
+    fn exception_line_at_the_row_cap_is_an_error() {
+        // 25.8: rows, then `__exception__\r\n` and the message, then the connection is cut.
+        let mut body = b"t\nUInt8\n".to_vec();
+        body.extend(b"0\n".repeat(100_000));
+        body.extend_from_slice(real!("exc1-tail"));
+        let want = "Code: 395. DB::Exception: Value passed to 'throwIf' function is non-zero: while executing 'FUNCTION throwIf(equals(__table1.number, 100000_UInt32) :: 0) -> throwIf(equals(__table1.number, 100000_UInt32)) UInt8 : 1'. (FUNCTION_THROW_IF_VALUE_IS_NON_ZERO)";
+        for max in [99_999, 100_000, 100_001, 100_002] {
+            let mut d = TsvDecoder::new(Fidelity::Preview, Some(max));
+            let mut kept = 0;
+            let mut end = BodyEnd::Broken;
+            for c in body.chunks(4096) {
+                d.push(c).unwrap();
+                kept += d.take_rows().len();
+                if d.is_full() {
+                    end = BodyEnd::Abandoned;
+                    break;
+                }
+            }
+            let got = d.finish(end, None);
+            if max < 100_000 {
+                // Full before the exception: the rows shown are all real rows.
+                assert_eq!(kept, max);
+                assert!(got.is_ok());
+            } else {
+                let e = got.unwrap_err();
+                assert_eq!((e.kind, e.message.as_str()), (ErrorKind::Query, want), "{max}");
+            }
+        }
+        let rows3 = "Code: 395. DB::Exception: Value passed to 'throwIf' function is non-zero: while executing 'FUNCTION throwIf(equals(__table1.number, 3_UInt8) :: 0) -> throwIf(equals(__table1.number, 3_UInt8)) UInt8 : 2'. (FUNCTION_THROW_IF_VALUE_IS_NON_ZERO)";
+        let tab = "Code: 395. DB::Exception: boom here\nline2: while executing 'FUNCTION throwIf(equals(__table1.number, 3_UInt8) :: 0, 'boom\\there\\nline2'_String :: 2) -> throwIf(equals(__table1.number, 3_UInt8), 'boom\\there\\nline2'_String) UInt8 : 3'. (FUNCTION_THROW_IF_VALUE_IS_NON_ZERO)";
+        for (body, want) in [(real!("exc_s"), rows3), (real!("exc_tab"), tab)] {
+            let want = Err((ErrorKind::Query, want.to_string()));
+            assert_eq!(decode_end(body, BodyEnd::Broken, None), want);
+            assert_eq!(
+                decode_pieces(preview(), body.chunks(1), BodyEnd::Broken, None),
+                want
+            );
+        }
+    }
+
+    #[test]
+    fn variant_and_dynamic_keep_their_literals() {
+        // Each value next to its `toString`: the cell must read the same.
+        let (rows, _) = real_rows(real!("jsub"));
+        assert_eq!(rows[0][0], text(r"['it\'s','a\tb']"));
+        assert_eq!(rows[0][0], rows[0][1]);
+        assert_eq!(rows[0][2], text("x\ty"));
+        assert_eq!(rows[0][3], CellValue::Null);
+        assert_eq!(rows[0][4], CellValue::Json(r#"{"k":"v'"}"#.into()));
+        assert_eq!(
+            real_rows(real!("varr")).0,
+            vec![
+                vec![text(r"['it\'s','a\tb']"), text(r"['it\'s','a\tb']")],
+                vec![text("7"), text("7")]
+            ]
+        );
+        let (rows, _) = real_rows(real!("dmap"));
+        assert_eq!(rows[0][0], text(r"{'k\t':'v\''}"));
+        assert_eq!(rows[0][0], rows[0][1]);
+        assert_eq!(rows[0][2], text(r"('x\ty', 1)"));
+        assert_eq!(rows[0][2], rows[0][3]);
+        assert_eq!(
+            real_rows(real!("dynamic")).0,
+            vec![
+                vec![text("a\tb")],
+                vec![text("1")],
+                vec![text("[1,2]")],
+                vec![CellValue::Null],
+                vec![text(r"['x\ty']")]
+            ]
+        );
+    }
+
+    #[test]
+    fn real_bodies_from_the_server() {
+        let bytes = |len, hex: &str| CellValue::Bytes {
+            len,
+            hex_preview: hex.into(),
+        };
+        let (rows, _) = real_rows(real!("str"));
+        assert_eq!(
+            rows[0],
+            vec![
+                text("a\tb"),
+                text("a\nb"),
+                text("a\\b"),
+                text("a\0b"),
+                text("\\N"),
+                bytes(1, "ff"),
+                text(""),
+                text("it's"),
+                text("x\ry"),
+                text("\u{8}\t\n\u{b}\u{c}\r\u{1b}\u{7f}"),
+                text("é€😀"),
+            ]
+        );
+        assert_eq!(
+            real_rows(real!("fixed")).0[0],
+            vec![
+                text("ab"),
+                text("abcd"),
+                bytes(4, "ff000000"),
+                bytes(4, "61006200"),
+                text("")
+            ]
+        );
+        assert_eq!(
+            real_rows(real!("enum")).0[0],
+            vec![text("a'b"), text("t\tx"), text("e)f")]
+        );
+        let (cols, rows) = decode(real!("weird")).unwrap();
+        assert_eq!(cols[0].type_name, r"Tuple(`we\`ird` Int32, `a b` String)");
+        assert_eq!(rows[0], vec![text("(1,'x')"), text("(2)"), text(r"it\'s")]);
+        let (rows, _) = real_rows(real!("json"));
+        let json = r#"{"a":"x\ty","b":[1,2],"c":"q\""}"#;
+        assert_eq!(rows[0], vec![CellValue::Json(json.into()), text(json)]);
+        assert_eq!(
+            real_rows(real!("jsonarr")).0[0][0],
+            CellValue::Json(r#"{"a":["x\ty","it's"]}"#.into())
+        );
+        assert_eq!(
+            real_rows(real!("tup")).0[0],
+            vec![
+                text(r"(1,'x\ty\'z')"),
+                text(r"(1,'x\ty\'z')"),
+                text("(NULL,1)")
+            ]
+        );
+        let (rows, _) = real_rows(real!("map"));
+        assert_eq!(rows[0][0], text(r"{'k\t1':[1,2],'k\'2':[]}"));
+        assert_eq!(rows[0][0], rows[0][1]);
+        assert_eq!(
+            real_rows(real!("crlf")).0,
+            vec![vec![CellValue::Int(1), text("x")]]
+        );
+    }
+
+    #[test]
+    fn names_and_type_texts_are_shown_lossy() {
+        let (cols, rows) = decode(real!("badname")).unwrap();
+        let names: Vec<&str> = cols.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["\u{fffd}", "a\tb", "x\ny"]);
+        assert_eq!(
+            rows[0],
+            vec![CellValue::Int(1), CellValue::Int(2), CellValue::Int(3)]
+        );
+        let (cols, rows) = decode(real!("badenum")).unwrap();
+        assert_eq!(cols[0].type_name, "Enum8('\u{fffd}' = 1)");
+        // The value keeps its byte.
+        assert_eq!(
+            rows[0][0],
+            CellValue::Bytes {
+                len: 1,
+                hex_preview: "ff".into()
+            }
+        );
+    }
+
+    #[test]
+    fn old_style_rule_and_its_false_positives_on_25_8() {
+        // Genuine values shaped like an exception, last in a one-column result: refused
+        // while the rule is on (spec §6.2), read once it is off.
+        for (body, n) in [(real!("qlog"), 2), (real!("fakeexc"), 1)] {
+            let (kind, _) = decode(body).unwrap_err();
+            assert_eq!(kind, ErrorKind::Query);
+            let mut d = preview();
+            d.set_old_style_exceptions(false);
+            let (_, rows) = decode_pieces(d, [body], BodyEnd::Complete, None).unwrap();
+            assert_eq!(rows.len(), n);
+        }
+    }
+
+    #[test]
+    fn every_cell_counts_in_the_result_budget() {
+        // 10,000 columns of empty values: 10 KB a row in, 400 KB a row held.
+        let n = MAX_COLUMNS;
+        let mut header = vec!["c"; n].join("\t").into_bytes();
+        header.push(b'\n');
+        header.extend(vec!["String"; n].join("\t").bytes());
+        header.push(b'\n');
+        let mut empty_row = vec![b'\t'; n - 1];
+        empty_row.push(b'\n');
+        let row_cost = n * CELL_BYTES + size_of::<Vec<CellValue>>();
+        let mut d = preview();
+        d.push(&header).unwrap();
+        let mut kept = 0;
+        let mut sent = 0;
+        while !d.is_full() {
+            d.push(&empty_row).unwrap();
+            sent += 1;
+            kept += d.take_rows().len();
+            assert!(sent <= MAX_RESULT_BYTES / row_cost + 1, "never full");
+        }
+        assert_eq!(kept, MAX_RESULT_BYTES / row_cost);
+        assert!(kept * row_cost <= MAX_RESULT_BYTES);
+        assert!(d.finish(BodyEnd::Abandoned, None).is_ok());
+
+        // The budget is the caller's: three rows, or none for a caller that keeps nothing.
+        let mut d = preview();
+        d.set_max_bytes(Some(3 * row_cost));
+        d.push(&header).unwrap();
+        for _ in 0..4 {
+            d.push(&empty_row).unwrap();
+        }
+        assert!(d.is_full());
+        assert_eq!(d.take_rows().len(), 3);
+        // Once full, a smaller row that would still fit is not kept either.
+        let mut d = preview();
+        d.set_max_bytes(Some(2 * row_cost + 10));
+        d.push(&header).unwrap();
+        let mut bigger = vec![b'x'; 20];
+        bigger.extend_from_slice(&empty_row);
+        for r in [&empty_row, &bigger, &empty_row] {
+            d.push(r).unwrap();
+        }
+        assert!(d.is_full());
+        assert_eq!(d.take_rows().len(), 1);
+        let mut d = preview();
+        d.set_max_bytes(None);
+        d.push(&header).unwrap();
+        for _ in 0..4 {
+            d.push(&empty_row).unwrap();
+        }
+        assert!(!d.is_full());
+        assert_eq!(d.take_rows().len(), 4);
     }
 }

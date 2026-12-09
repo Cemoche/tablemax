@@ -44,37 +44,81 @@ pub enum ChKind {
     Nothing,
 }
 
+/// How a column's fields are written in `TabSeparated`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextForm {
+    /// Escaped text (`\t`, `\n`, `\\`, `\'`…), decoded.
+    Escaped,
+    /// ClickHouse's own literal (`Array`, `Map`, `Tuple`, `Nested`, geo types): its strings
+    /// are already quoted and escaped inside it (`['a\'b']`) with no second layer of
+    /// escaping, so the cell keeps the field exactly as sent.
+    Literal,
+    /// Either, value by value (`Variant`, `Dynamic`, unknown types): a scalar is escaped, an
+    /// array, map or tuple may come as a literal (checked on 25.8). An escaped field never
+    /// holds a bare `'` (the server writes `\'`) and a literal holds no `\` before its first
+    /// `'`: escapes are decoded up to the first bare `'`, the rest is kept as sent.
+    Mixed,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ChType {
     pub kind: ChKind,
     pub nullable: bool,
-    /// The field is ClickHouse's own literal (`Array`, `Map`, `Tuple`, `Nested`, geo types):
-    /// in `TabSeparated` its strings are already quoted and escaped inside it (`['a\'b']`),
-    /// with no second layer of escaping, so the cell keeps the field exactly as sent. Every
-    /// other type is an escaped field, decoded (`\t`, `\n`, `\\`…).
-    pub literal: bool,
+    pub form: TextForm,
 }
-
-/// An unknown type: text, escaped like a string.
-const UNKNOWN: ChType = ChType {
-    kind: ChKind::Composite,
-    nullable: false,
-    literal: false,
-};
 
 /// The kind of the type `name` (after `Nullable`, `LowCardinality` and
 /// `SimpleAggregateFunction`) and whether `\N` may be its `NULL`. An unreadable name is an
-/// unknown type ([`ChKind::Composite`], text).
+/// unknown type ([`ChKind::Composite`], text); one that starts like a literal type
+/// (`Array(Array(…` nested too deep) keeps the literal form.
 pub fn parse_type(name: &str) -> ChType {
     let Ok(node) = parse(name) else {
-        return UNKNOWN;
+        return unknown(name);
     };
     let (base, nullable) = peel(&node);
-    let (kind, literal) = kind_of(base);
+    let (kind, form) = kind_of(&base.name);
     ChType {
         kind,
         nullable,
-        literal,
+        form,
+    }
+}
+
+/// An unreadable type name: text, in the form its first word (past `Nullable` and
+/// `LowCardinality`) names.
+fn unknown(name: &str) -> ChType {
+    let mut nullable = false;
+    let mut form = TextForm::Mixed;
+    for word in name.split(|c: char| c == '(' || c.is_whitespace()).filter(|w| !w.is_empty()) {
+        match word {
+            "Nullable" => nullable = true,
+            "LowCardinality" => {}
+            w => {
+                if kind_of(w).1 == TextForm::Literal {
+                    form = TextForm::Literal;
+                }
+                break;
+            }
+        }
+    }
+    ChType {
+        kind: ChKind::Composite,
+        nullable,
+        form,
+    }
+}
+
+/// Whether a field of the type `name` may be empty text: `String`, `Enum`, an aggregate
+/// state, `Variant`, `Dynamic` and unknown types. A number, a date, a UUID, an address,
+/// `JSON`, `FixedString(N)` (always `N` bytes) or a literal (`[]`, `{}`, `()`) never is, so
+/// a blank line in a one-column result of such a type is a section break, not a row.
+pub fn may_be_empty(name: &str) -> bool {
+    let t = parse_type(name);
+    match t.kind {
+        ChKind::String | ChKind::AggregateState => true,
+        ChKind::Plain => base_type(name).starts_with("Enum"),
+        ChKind::Composite => t.form == TextForm::Mixed,
+        _ => false,
     }
 }
 
@@ -487,10 +531,11 @@ fn peel(node: &Node) -> (&Node, bool) {
     }
 }
 
-/// The kind of a peeled type and whether its field is a literal kept as sent.
-fn kind_of(node: &Node) -> (ChKind, bool) {
-    let int = |signed, bits| (ChKind::Int { signed, bits }, false);
-    match node.name.as_str() {
+/// The kind of a type by its name, and the form of its fields.
+fn kind_of(name: &str) -> (ChKind, TextForm) {
+    use TextForm::{Escaped, Literal, Mixed};
+    let int = |signed, bits| (ChKind::Int { signed, bits }, Escaped);
+    match name {
         "Int8" => int(true, 8),
         "Int16" => int(true, 16),
         "Int32" => int(true, 32),
@@ -503,25 +548,26 @@ fn kind_of(node: &Node) -> (ChKind, bool) {
         "UInt64" => int(false, 64),
         "UInt128" => int(false, 128),
         "UInt256" => int(false, 256),
-        "Float32" | "Float64" | "BFloat16" => (ChKind::Float, false),
+        "Float32" | "Float64" | "BFloat16" => (ChKind::Float, Escaped),
         "Decimal" | "Decimal32" | "Decimal64" | "Decimal128" | "Decimal256" => {
-            (ChKind::Decimal, false)
+            (ChKind::Decimal, Escaped)
         }
-        "Bool" => (ChKind::Bool, false),
-        "String" => (ChKind::String, false),
-        "FixedString" => (ChKind::FixedString, false),
+        "Bool" => (ChKind::Bool, Escaped),
+        "String" => (ChKind::String, Escaped),
+        "FixedString" => (ChKind::FixedString, Escaped),
         "Date" | "Date32" | "DateTime" | "DateTime32" | "DateTime64" | "Time" | "Time64" => {
-            (ChKind::Temporal, false)
+            (ChKind::Temporal, Escaped)
         }
-        "UUID" | "IPv4" | "IPv6" | "Enum8" | "Enum16" | "Enum" => (ChKind::Plain, false),
-        "JSON" | "Object" => (ChKind::Json, false),
-        "AggregateFunction" => (ChKind::AggregateState, false),
-        "Nothing" => (ChKind::Nothing, false),
+        "UUID" | "IPv4" | "IPv6" | "Enum8" | "Enum16" | "Enum" => (ChKind::Plain, Escaped),
+        "JSON" | "Object" => (ChKind::Json, Escaped),
+        "AggregateFunction" => (ChKind::AggregateState, Escaped),
+        "Nothing" => (ChKind::Nothing, Escaped),
         "Array" | "Map" | "Tuple" | "Nested" | "Point" | "Ring" | "LineString"
-        | "MultiLineString" | "Polygon" | "MultiPolygon" | "Geometry" => (ChKind::Composite, true),
-        // `Variant`, `Dynamic` (each value written as its own type would be), `Interval…`,
-        // and every type this build does not know.
-        _ => (ChKind::Composite, false),
+        | "MultiLineString" | "Polygon" | "MultiPolygon" | "Geometry" => (ChKind::Composite, Literal),
+        _ if name.starts_with("Interval") => (ChKind::Composite, Escaped),
+        // `Variant`, `Dynamic` (each value written as its own type would be, an array as a
+        // literal or escaped), and every type this build does not know.
+        _ => (ChKind::Composite, Mixed),
     }
 }
 
@@ -540,7 +586,7 @@ mod tests {
             ChType {
                 kind: ChKind::String,
                 nullable: true,
-                literal: false
+                form: TextForm::Escaped
             }
         );
         assert_eq!(base_type("LowCardinality(Nullable(String))"), "String");
@@ -551,7 +597,7 @@ mod tests {
             ChType {
                 kind: ChKind::Temporal,
                 nullable: true,
-                literal: false
+                form: TextForm::Escaped
             }
         );
         assert_eq!(
@@ -578,118 +624,145 @@ mod tests {
             ChType {
                 kind: ChKind::Composite,
                 nullable: false,
-                literal: true
+                form: TextForm::Literal
             }
         );
         assert_eq!(base_type(map), map);
         assert!(!is_nullable(map));
 
+        // As the server writes them (25.8, types line decoded): `\'` and `''` in quotes,
+        // a backslash-escaped backquote.
         for e in [
             r"Enum8('a' = 1, 'b\'' = 2)",
             "Enum8('a' = 1, 'b''c' = 2)",
+            r"Enum8('a\'b' = 1, 'c\'d' = 2, 'e)f' = 3, 't\tx' = 4)",
+            r"Enum8('it\\\'s' = 1)",
             "Enum16('x, y' = -3, '(' = 4, ')' = 5)",
             "Enum8('' = 0)",
         ] {
             assert_eq!(kind(e), ChKind::Plain, "{e}");
             assert_eq!(base_type(e), e);
         }
+        for t in [
+            r"Tuple(`we\`ird` Int32, `a b` String)",
+            r"Tuple(`x\\y` Int8)",
+            "JSON(max_dynamic_paths=2, `a.b` UInt32, SKIP c)",
+        ] {
+            assert_ne!(parse_type(t).form, TextForm::Mixed, "{t} reads");
+        }
         assert_eq!(base_type("  Nullable( Int32 )  "), "Int32");
     }
 
     #[test]
     fn every_family_has_its_kind() {
-        let cases: &[(&str, ChKind, bool)] = &[
-            (
-                "Int8",
-                ChKind::Int {
-                    signed: true,
-                    bits: 8,
-                },
-                false,
-            ),
-            (
-                "Int256",
-                ChKind::Int {
-                    signed: true,
-                    bits: 256,
-                },
-                false,
-            ),
-            (
-                "UInt128",
-                ChKind::Int {
-                    signed: false,
-                    bits: 128,
-                },
-                false,
-            ),
-            ("Float32", ChKind::Float, false),
-            ("BFloat16", ChKind::Float, false),
-            ("Decimal(38, 10)", ChKind::Decimal, false),
-            ("Decimal256(20)", ChKind::Decimal, false),
-            ("Bool", ChKind::Bool, false),
-            ("String", ChKind::String, false),
-            ("FixedString(16)", ChKind::FixedString, false),
-            ("Date32", ChKind::Temporal, false),
-            ("DateTime('Europe/Paris')", ChKind::Temporal, false),
-            ("DateTime64(9)", ChKind::Temporal, false),
-            ("Time64(3)", ChKind::Temporal, false),
-            ("UUID", ChKind::Plain, false),
-            ("IPv6", ChKind::Plain, false),
-            ("JSON", ChKind::Json, false),
+        use TextForm::{Escaped, Literal, Mixed};
+        let int = |signed, bits| ChKind::Int { signed, bits };
+        let cases: &[(&str, ChKind, TextForm)] = &[
+            ("Int8", int(true, 8), Escaped),
+            ("Int256", int(true, 256), Escaped),
+            ("UInt128", int(false, 128), Escaped),
+            ("Float32", ChKind::Float, Escaped),
+            ("BFloat16", ChKind::Float, Escaped),
+            ("Decimal(38, 10)", ChKind::Decimal, Escaped),
+            ("Decimal256(20)", ChKind::Decimal, Escaped),
+            ("Bool", ChKind::Bool, Escaped),
+            ("String", ChKind::String, Escaped),
+            ("FixedString(16)", ChKind::FixedString, Escaped),
+            ("Date32", ChKind::Temporal, Escaped),
+            ("DateTime('Europe/Paris')", ChKind::Temporal, Escaped),
+            ("DateTime64(9)", ChKind::Temporal, Escaped),
+            ("Time64(3)", ChKind::Temporal, Escaped),
+            ("UUID", ChKind::Plain, Escaped),
+            ("IPv6", ChKind::Plain, Escaped),
+            ("JSON", ChKind::Json, Escaped),
             (
                 "JSON(max_dynamic_paths=1024, a.b UInt32, SKIP a.c, SKIP REGEXP 'x.*')",
                 ChKind::Json,
-                false,
+                Escaped,
             ),
-            ("Object('json')", ChKind::Json, false),
-            ("Array(Nullable(String))", ChKind::Composite, true),
-            ("Tuple(a Int32, b String)", ChKind::Composite, true),
+            ("Object('json')", ChKind::Json, Escaped),
+            ("Array(Nullable(String))", ChKind::Composite, Literal),
+            ("Array(JSON)", ChKind::Composite, Literal),
+            ("Tuple(a Int32, b String)", ChKind::Composite, Literal),
             (
                 "Tuple(`odd name` Int32, `x``y` String)",
                 ChKind::Composite,
-                true,
+                Literal,
             ),
-            ("Nested(a Int32, b String)", ChKind::Composite, true),
-            ("Point", ChKind::Composite, true),
-            ("MultiPolygon", ChKind::Composite, true),
-            ("Variant(String, UInt64)", ChKind::Composite, false),
-            ("Dynamic", ChKind::Composite, false),
-            ("Dynamic(max_types=10)", ChKind::Composite, false),
-            ("IntervalSecond", ChKind::Composite, false),
-            (
-                "AggregateFunction(uniq, UInt64)",
-                ChKind::AggregateState,
-                false,
-            ),
+            ("Nested(a Int32, b String)", ChKind::Composite, Literal),
+            ("Point", ChKind::Composite, Literal),
+            ("MultiPolygon", ChKind::Composite, Literal),
+            ("Variant(String, UInt64)", ChKind::Composite, Mixed),
+            ("Dynamic", ChKind::Composite, Mixed),
+            ("Dynamic(max_types=10)", ChKind::Composite, Mixed),
+            ("IntervalSecond", ChKind::Composite, Escaped),
+            ("AggregateFunction(uniq, UInt64)", ChKind::AggregateState, Escaped),
             (
                 "AggregateFunction(quantiles(0.5, 0.9), Float64)",
                 ChKind::AggregateState,
-                false,
+                Escaped,
             ),
-            ("Nothing", ChKind::Nothing, false),
-            ("SomethingNew(1, 'x')", ChKind::Composite, false),
+            ("Nothing", ChKind::Nothing, Escaped),
+            ("SomethingNew(1, 'x')", ChKind::Composite, Mixed),
         ];
-        for &(name, k, literal) in cases {
+        for &(name, k, form) in cases {
             let t = parse_type(name);
-            assert_eq!(
-                (t.kind, t.literal, t.nullable),
-                (k, literal, false),
-                "{name}"
-            );
+            assert_eq!((t.kind, t.form, t.nullable), (k, form, false), "{name}");
         }
         assert_eq!(
             parse_type("Nullable(Nothing)"),
             ChType {
                 kind: ChKind::Nothing,
                 nullable: true,
-                literal: false
+                form: Escaped
             }
         );
     }
 
     #[test]
+    fn which_types_may_be_empty_text() {
+        for t in [
+            "String",
+            "LowCardinality(Nullable(String))",
+            "Enum8('' = 0)",
+            "Variant(String, UInt8)",
+            "Dynamic",
+            "AggregateFunction(groupArray, String)",
+            "SomethingNew",
+            "Nullable(",
+        ] {
+            assert!(may_be_empty(t), "{t}");
+        }
+        for t in [
+            "UInt64",
+            "Nullable(Int8)",
+            "Float64",
+            "Decimal(9, 2)",
+            "Bool",
+            "Date",
+            "DateTime64(3, 'UTC')",
+            "UUID",
+            "IPv4",
+            "JSON",
+            "FixedString(4)",
+            "Array(String)",
+            "Map(String, UInt8)",
+            "Tuple(UInt8)",
+            "Point",
+            "IntervalDay",
+            "Nullable(Nothing)",
+        ] {
+            assert!(!may_be_empty(t), "{t}");
+        }
+    }
+
+    #[test]
     fn unreadable_names_are_unknown_text_never_a_panic() {
+        let unknown_mixed = ChType {
+            kind: ChKind::Composite,
+            nullable: false,
+            form: TextForm::Mixed,
+        };
         let deep = format!("{}String{}", "Array(".repeat(10_000), ")".repeat(10_000));
         let unclosed = "Array(".repeat(10_000);
         let long = format!("Enum8({})", "'a' = 1, ".repeat(200_000));
@@ -698,23 +771,29 @@ mod tests {
             "   ",
             "(",
             ")",
-            "Nullable(",
-            "Nullable(String",
-            "Nullable(String))",
-            "Enum8('a = 1)",
             "String String",
-            "Map(String,",
-            "Tuple(,)",
+            "Enum8('a = 1)",
             "'quoted'",
-            deep.as_str(),
-            unclosed.as_str(),
             long.as_str(),
         ] {
-            let t = parse_type(bad);
-            assert_eq!(t, UNKNOWN, "{}", &bad[..bad.len().min(40)]);
+            assert_eq!(parse_type(bad), unknown_mixed, "{}", &bad[..bad.len().min(40)]);
             assert_eq!(base_type(bad), bad.trim());
             assert!(!is_nullable(bad));
         }
+        // A literal type too deep or cut keeps the literal form; a nullable one is said so.
+        for bad in [deep.as_str(), unclosed.as_str(), "Map(String,", "Tuple(,)x"] {
+            let t = parse_type(bad);
+            assert_eq!(
+                (t.kind, t.form),
+                (ChKind::Composite, TextForm::Literal),
+                "{}",
+                &bad[..bad.len().min(40)]
+            );
+            assert_eq!(base_type(bad), bad.trim());
+        }
+        assert!(parse_type("Nullable(String").nullable);
+        assert!(!is_nullable("Nullable(String"));
+        assert!(!is_nullable("Nullable(String))"));
         // Within the depth bound, nesting is read.
         let ok = format!(
             "{}String{}",
@@ -722,13 +801,14 @@ mod tests {
             ")".repeat(MAX_TYPE_DEPTH)
         );
         assert_eq!(kind(&ok), ChKind::Composite);
-        assert!(parse_type(&ok).literal);
+        assert_eq!(parse_type(&ok).form, TextForm::Literal);
         let too_deep = format!(
             "{}String{}",
             "Array(".repeat(MAX_TYPE_DEPTH + 1),
             ")".repeat(MAX_TYPE_DEPTH + 1)
         );
-        assert_eq!(parse_type(&too_deep), UNKNOWN);
+        assert_eq!(parse_type(&too_deep).form, TextForm::Literal);
+        assert_eq!(base_type(&too_deep), too_deep);
     }
 
     fn seen(b: &[u8]) -> Seen<'_> {
