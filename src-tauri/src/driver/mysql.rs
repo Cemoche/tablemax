@@ -327,7 +327,9 @@ fn map_err(e: &MyError, live: bool) -> AppError {
                 2002 | 2003 | 2013 | 2006 | 1053 | 1927 | 4031 => ErrorKind::ConnectionLost,
                 _ => ErrorKind::Query,
             };
-            AppError::new(kind, se.message.clone()).with_code(se.code)
+            AppError::new(kind, se.message.clone())
+                .with_code(se.code)
+                .with_sqlstate(se.state.clone())
         }
         MyError::Io(_) | MyError::Driver(mysql_async::DriverError::ConnectionClosed) => {
             AppError::new(
@@ -5793,6 +5795,16 @@ mod tests {
             state: "HY000".into(),
         });
         assert_eq!(map_err(&e, true).kind, ErrorKind::Query);
+        // Its code is kept for the backend (a kill refused for lack of privilege).
+        assert_eq!(map_err(&e, true).code, Some(1095));
+        assert_eq!(map_err(&e, true).sqlstate.as_deref(), Some("HY000"));
+        // Both stay in the backend.
+        assert_eq!(
+            serde_json::to_string(&map_err(&e, true)).unwrap(),
+            r#"{"kind":"query","message":"You are not owner of thread 7"}"#
+        );
+        let closed = map_err(&MyError::Driver(mysql_async::DriverError::ConnectionClosed), true);
+        assert_eq!((closed.code, closed.sqlstate), (None, None));
     }
 
     /// The target of a bulk insert is refused unless a ROLLBACK takes its rows back for

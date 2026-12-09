@@ -19,9 +19,15 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   preview, full cell value statements); `Session::apply` runs them in one transaction.
   `processes.rs`: server processes (Process List) through the `Session` trait: `list`
   (PostgreSQL `pg_stat_activity`, MySQL / MariaDB `SHOW FULL PROCESSLIST`, never the
-  listing session itself), `kill_sql` / `kill` (the id stays a `u64` up to the statement
-  text, one outcome per id, the own session refused). Other sessions' statement text is
-  cut like a cell, never logged, never in an error. Callers add the safe mode guard.
+  listing session itself), `kill_sql` / `kill` on typed `KillTarget { id, started }` (no
+  id-only kill; PostgreSQL: one statement checks the session's start, `PG_STARTED`, and
+  that it is not the listing session, then signals; MySQL / MariaDB: the id alone, at most
+  `u32::MAX`), one outcome per target with a `KillOutcomeKind` read from server error
+  codes (`AppError::sqlstate` on PostgreSQL, the number `AppError::code` on MySQL /
+  MariaDB; neither is serialised), targets deduplicated and capped. Other
+  sessions' statement text is cut like a cell, never logged, never in an error. The
+  manager's `processes_*` commands add the safe mode guard, the confirmed statements,
+  the batch control and the history, and kill only what the session's last list showed.
   `readonly.rs`: metrics board widget queries on any `&dyn Session`. `run` holds a lock per
   session for its whole sequence, sends only one read statement (allow-list of first
   keywords per engine; MySQL executable comments, hints and `INTO OUTFILE` refused), sends
@@ -67,18 +73,31 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   moved only at `commit`: renamed over a file the dialog confirmed replacing, hard-linked
   otherwise so a file created meanwhile is kept), `dialog.rs` (native save / open dialogs
   from Rust, safe suggested names), `formats.rs` (CSV / JSON / INSERT writers), `csv_in.rs`
-  (CSV reading). No command takes a path: files are chosen in dialogs opened by Rust, and
+  (CSV reading), `export.rs` (export of a table, filtered grid, page or selected rows:
+  `check` refuses before the dialog, the job reads in one read-only transaction on its own
+  connection, always ends it, and abandons the file on any error or cancel; exactly one
+  final event, even after a panic). No command takes a path: files are chosen in dialogs opened by Rust, and
   requests use `deny_unknown_fields`. A table export or import runs on its own connection
   (`SessionManager::open_job_session`); closing a workspace cancels its jobs first.
 - `manager.rs` — `SessionManager`: open workspaces, dedicated SQL sessions, batches,
   cancellation, secret resolution; document reads (`documents_*`) on the browse
-  connection, cancelled per collection by `documents_cancel` (same contract as `cancel`).
+  connection, cancelled per collection by `documents_cancel` (same contract as `cancel`). `manager/board_sessions.rs`:
+  metrics board sessions (registered with the SQL sessions, marked: `sql_entry` refuses
+  them, so only `board_query`, `cancel` and `close_sql_session` reach one; SQLite opened
+  read-only; at most `MAX_BOARD_SESSIONS` per workspace; closed with the workspace, by a
+  reconnect and by a database switch) and `board_query` (the text checked like a saved
+  widget, `boards::check_widget_sql`; safe mode per call; one query at a time;
+  `readonly::run` with a backstop that cancels and never drops it; answers at once when
+  the session is taken away; time limits → `Query` `WIDGET_TIMED_OUT`, read-only refusals
+  of the database → `Invalid`; bounded messages, capped cells; no history).
 - `store.rs` — `ConnectionStore`: local SQLite `app.db` (connections without secrets).
   Migrations are appended to `MIGRATIONS` (never edited or reordered) and stay additive;
   a `user_version` higher than the build knows is left alone.
 - `boards.rs` — metrics boards: wire types, shared limits (`src/lib/board-limits.json`),
-  validation of a whole board (every widget query one read in the connection's dialect,
-  bounds, overlaps; SQL Server refused until `readonly` has a T-SQL path) and storage in `app.db` (`boards`, names unique per connection,
+  validation of a whole board (every widget query one read in the connection's dialect
+  with the check `board_query` repeats, `check_widget_sql`; bounds, overlaps; SQL Server
+  refused until `readonly` has a T-SQL path; a refusal names the widget and carries its
+  id, `widgetId`) and storage in `app.db` (`boards`, names unique per connection,
   optimistic saves on `updatedAt`, deleted with the connection).
 - `safety.rs` — safe mode: statement classification (read / write, strict and fail-safe),
   effective mode per connection (prod defaults to confirm writes), which statements of a
@@ -143,10 +162,13 @@ pinned to an exact version in `Cargo.toml` because of that guard.
 ## Errors
 
 - Every fallible path returns `AppResult<T>` = `Result<T, AppError>`.
-- `AppError { kind, message }` (plus optional `host` for host key errors), serialized as
-  `{"kind": "...", "message": "..."}`. Kinds (`ErrorKind`): `Connection`, `Auth`, `Query`,
-  `Cancelled`, `ConnectionLost`, `NotFound`, `Secret`, `Io`, `Invalid`, `HostKeyUnknown`,
-  `HostKeyChanged`, `OpenInOtherWindow`, `ConfirmationRequired`. Pick the kind the frontend should branch on; a
+- `AppError { kind, message }` (plus optional `host` for host key errors and `widgetId`
+  for a board save refusal), serialized as `{"kind": "...", "message": "..."}`. `code`
+  (MySQL / MariaDB error number, SQLite extended result code) and `sqlstate` are kept by
+  the drivers for backend decisions and never serialized. Kinds (`ErrorKind`):
+  `Connection`, `Auth`, `Query`, `Cancelled`, `ConnectionLost`, `NotFound`, `Secret`,
+  `Io`, `Invalid`, `HostKeyUnknown`, `HostKeyChanged`, `OpenInOtherWindow`,
+  `ConfirmationRequired`. Pick the kind the frontend should branch on; a
   new kind also goes into `ErrorKind` in `src/lib/types.ts`.
 - `ConfirmationRequired`: `execute_batch` refuses an unconfirmed batch on a protected
   connection before anything of it runs (message: the indices to confirm). Grid commits

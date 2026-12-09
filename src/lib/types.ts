@@ -47,6 +47,11 @@ export interface AppError {
    * ~/.ssh/config) whose key was checked. Absent on every other error.
    */
   host?: string;
+  /**
+   * An `invalid` board save (`boardSave`) only: the id of the widget the message is
+   * about (for two widgets that overlap, the later one). Absent on every other error.
+   */
+  widgetId?: string;
 }
 
 export type CellValue =
@@ -586,6 +591,44 @@ export interface TransferStart {
   path: string;
 }
 
+/** transfer/formats.rs LineBreak: the line break after each CSV record. */
+export type LineBreak = "crlf" | "lf";
+
+/**
+ * transfer/export.rs ExportSource: what an export reads. `columns`: the exported columns by
+ * name, in the file's order; empty = every column, in definition order. `table`: every row
+ * through the grid's filters and order; `page`: exactly the page the grid shows; `rows`: the
+ * selected rows, read again by their row key (1,000 at most).
+ */
+export type ExportSource =
+  | {
+      kind: "table";
+      object: ObjectRef;
+      columns: string[];
+      filters: Filter[];
+      combine: FilterCombine;
+      sort: [string, SortDir] | null;
+    }
+  | { kind: "page"; request: PageRequest; columns: string[] }
+  | { kind: "rows"; object: ObjectRef; columns: string[]; keys: RowKey[] };
+
+/**
+ * transfer/export.rs ExportFormat. CSV: `delimiter` one character (`,` `;` tab `|`…),
+ * `nullText` what NULL is written as (64 characters at most). SQL: `table` the table the
+ * INSERTs name when not the exported one, `rowsPerStatement` 1–1000, `createTable` the
+ * exported object's own DDL first (not with another `table`).
+ */
+export type ExportFormat =
+  | { kind: "csv"; delimiter: string; header: boolean; nullText: string; lineBreak: LineBreak; bom: boolean }
+  | { kind: "json" }
+  | { kind: "sql"; table: ObjectRef | null; rowsPerStatement: number; dropTable: boolean; createTable: boolean };
+
+/** transfer/export.rs ExportRequest (`exportStart`). No path: Rust opens the save dialog. */
+export interface ExportRequest {
+  source: ExportSource;
+  format: ExportFormat;
+}
+
 // ---- Key-value family (driver/keyvalue.rs): Redis keys, values and console ----
 // A key travels in an escaped form (driver/redis/key.rs): UTF-8 text as is, "\\" for a
 // backslash, "\xHH" for a control byte or a byte that is not UTF-8. A logical database is
@@ -968,6 +1011,12 @@ export type ResizeDirection = (typeof RESIZE_DIRECTIONS)[number];
 export interface ProcessInfo {
   /** PostgreSQL pid, MySQL / MariaDB thread id (at most 2^53 − 1). */
   id: number;
+  /**
+   * PostgreSQL: when the session started (µs since the epoch), the identity a kill checks;
+   * null when the account may not read it (that process cannot be killed). Always null on
+   * MySQL / MariaDB, which give no start time.
+   */
+  started: number | null;
   user: string | null;
   /** `address:port` of the client; null for a local socket or a background process. */
   host: string | null;
@@ -985,6 +1034,8 @@ export interface ProcessInfo {
   /** The statement text, cut like a cell. */
   query: string | null;
   idle: boolean;
+  /** A statement is executing now (what Kill Query can stop); false when idle in a transaction. */
+  running: boolean;
   /** Not a client session (PostgreSQL background worker, MySQL system thread). */
   background: boolean;
 }
@@ -999,9 +1050,31 @@ export interface ProcessList {
 /** Stop the running statement (the session stays) or the whole connection. */
 export type KillAction = "query" | "connection";
 
-/** One kill: the exact statement sent and its error (null: signal sent / thread killed). */
+/** One process to kill, as the list showed it: its id and its start (`ProcessInfo.started`). */
+export interface KillTarget {
+  id: number;
+  started: number | null;
+}
+
+/** The statement a kill would send for one target, for the confirmation (`processesKillSql`). */
+export interface KillStatement {
+  id: number;
+  sql: string;
+  /** Not a client session (replication, autovacuum, the event scheduler…): worth a warning. */
+  background: boolean;
+}
+
+/**
+ * What came of one kill. `notSent`: nothing left for it (the list's own session, not in the
+ * last list read on this session, or the run stopped before it); `lost`: in flight when the
+ * session was cancelled or lost, it may have reached the server.
+ */
+export type KillOutcomeKind = "killed" | "notFound" | "notPermitted" | "notAClient" | "lost" | "notSent" | "failed";
+
+/** One kill: the exact statement sent and what came of it (`error` null exactly when killed). */
 export interface KillOutcome {
   id: number;
   sql: string;
+  kind: KillOutcomeKind;
   error: string | null;
 }

@@ -639,6 +639,18 @@ fn once_each(pairs: &[(String, EditValue)]) -> AppResult<&[(String, EditValue)]>
 
 /// ` WHERE k1 = … AND k2 = …` over the row key columns, in row key order.
 fn push_key_where(b: &mut Builder, info: &TableInfo, key: &RowKey) -> AppResult<()> {
+    let condition = key_condition(b, info, key)?;
+    b.sql.push_str(" WHERE ");
+    b.sql.push_str(&condition);
+    Ok(())
+}
+
+/// `k1 = … AND k2 = …` over the row key columns, in row key order, each value bound
+/// ([`key_value`]): the condition that finds one row by its key (row changes, and the
+/// file export of selected rows, `query::build_rows_by_keys`). `Invalid` when the key
+/// misses a column, names another one or one twice, or holds a value that cannot find the
+/// row again (NULL, cut).
+pub(super) fn key_condition(b: &mut Builder, info: &TableInfo, key: &RowKey) -> AppResult<String> {
     let cols: &[String] = info.row_key.as_deref().unwrap_or_default();
     if let Some((extra, _)) = key.0.iter().find(|(n, _)| !cols.contains(n)) {
         return Err(invalid(format!("{extra} is not part of the row key")));
@@ -655,16 +667,26 @@ fn push_key_where(b: &mut Builder, info: &TableInfo, key: &RowKey) -> AppResult<
                 return Err(invalid(format!("row key column {col} is given twice")));
             }
         };
-        let column = known(info, col)?;
-        let rhs = match key_param(b.d, col, value)? {
-            SqlParam::Text(t) => b.typed(&t, &column.base_type),
-            SqlParam::Bytes(v) => b.bytes(v),
-        };
+        let rhs = key_value(b, info, col, value)?;
         conds.push(format!("{} = {rhs}", quote_ident(b.d, col)));
     }
-    b.sql.push_str(" WHERE ");
-    b.sql.push_str(&conds.join(" AND "));
-    Ok(())
+    Ok(conds.join(" AND "))
+}
+
+/// The bound value row key column `col` is compared with: complete bytes natively,
+/// anything else as text cast to the column's type like a filter value
+/// (`Builder::typed`).
+pub(super) fn key_value(
+    b: &mut Builder,
+    info: &TableInfo,
+    col: &str,
+    value: &CellValue,
+) -> AppResult<String> {
+    let column = known(info, col)?;
+    Ok(match key_param(b.d, col, value)? {
+        SqlParam::Text(t) => b.typed(&t, &column.base_type),
+        SqlParam::Bytes(v) => b.bytes(v),
+    })
 }
 
 /// A loaded key value as a parameter: complete bytes natively, everything else as text
@@ -714,14 +736,15 @@ fn key_param(d: Dialect, col: &str, v: &CellValue) -> AppResult<SqlParam> {
 /// through [`commit_failed`].
 pub(crate) enum Halt {
     Abort(AppError),
-    Failed(ApplyOutcome),
+    /// Boxed: the outcome (with its error) is large next to `Ok(())`.
+    Failed(Box<ApplyOutcome>),
 }
 
 impl Halt {
     pub(crate) fn into_result(self) -> AppResult<ApplyOutcome> {
         match self {
             Halt::Abort(e) => Err(e),
-            Halt::Failed(o) => Ok(o),
+            Halt::Failed(o) => Ok(*o),
         }
     }
 }
@@ -762,20 +785,20 @@ pub(crate) fn record(
         Ok(n) => {
             affected.push(n);
             if expect_one && n != 1 {
-                return Err(Halt::Failed(failed(
+                return Err(Halt::Failed(Box::new(failed(
                     Some(index),
                     std::mem::take(affected),
                     AppError::new(ErrorKind::Query, STALE_ROW),
-                )));
+                ))));
             }
             Ok(())
         }
         Err(e) if aborts(&e) => Err(Halt::Abort(e)),
-        Err(e) => Err(Halt::Failed(failed(
+        Err(e) => Err(Halt::Failed(Box::new(failed(
             Some(index),
             std::mem::take(affected),
             e,
-        ))),
+        )))),
     }
 }
 
