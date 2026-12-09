@@ -1757,5 +1757,31 @@
       "insert": "INSERT INTO [app].[t] ([id], [v]) VALUES (1, N'a' + NCHAR(0) + N'b');\nINSERT INTO [app].[t] ([id], [v]) VALUES (2, N'); DROP TABLE canary; --');\nINSERT INTO [app].[t] ([id], [v]) VALUES (3, N'' + NCHAR(0) + N'it''s' + NCHAR(0) + N'' + NCHAR(0) + N'\\');\nINSERT INTO [app].[t] ([id], [v]) VALUES (4, N'{\"a\":\"x' + NCHAR(0) + N'\"}');\n",
       "insert3": "INSERT INTO [app].[t] ([id], [v]) VALUES\n(1, N'a' + NCHAR(0) + N'b'),\n(2, N'); DROP TABLE canary; --'),\n(3, N'' + NCHAR(0) + N'it''s' + NCHAR(0) + N'' + NCHAR(0) + N'\\');\nINSERT INTO [app].[t] ([id], [v]) VALUES\n(4, N'{\"a\":\"x' + NCHAR(0) + N'\"}');\n"
     }
+  },
+  {
+    "name": "a NUL character in text (clickHouse)",
+    "dialect": "clickHouse",
+    "object": {"schema":"app","name":"t"},
+    "columns": ["id","v"],
+    "rows": [
+      [{"t":"int","v":1}, {"t":"text","v":"a\u0000b"}],
+      [{"t":"int","v":2}, {"t":"text","v":"); DROP TABLE canary; --"}],
+      [{"t":"int","v":3}, {"t":"text","v":"\u0000it's\u0000\u0000\\"}],
+      [{"t":"int","v":4}, {"t":"json","v":"{\"a\":\"x\u0000\"}"}]
+    ],
+    "copy": {
+      "csv": "1,a\u0000b\r\n2,); DROP TABLE canary; --\r\n3,\u0000it's\u0000\u0000\\\r\n4,\"{\"\"a\"\":\"\"x\u0000\"\"}\"",
+      "csvHeader": "id,v\r\n1,a\u0000b\r\n2,); DROP TABLE canary; --\r\n3,\u0000it's\u0000\u0000\\\r\n4,\"{\"\"a\"\":\"\"x\u0000\"\"}\"",
+      "tsv": "id\tv\n1\ta\u0000b\n2\t); DROP TABLE canary; --\n3\t\u0000it's\u0000\u0000\\\n4\t\"{\"\"a\"\":\"\"x\u0000\"\"}\"",
+      "json": "[\n  {\n    \"id\": 1,\n    \"v\": \"a\\u0000b\"\n  },\n  {\n    \"id\": 2,\n    \"v\": \"); DROP TABLE canary; --\"\n  },\n  {\n    \"id\": 3,\n    \"v\": \"\\u0000it's\\u0000\\u0000\\\\\"\n  },\n  {\n    \"id\": 4,\n    \"v\": \"{\\\"a\\\":\\\"x\\u0000\\\"}\"\n  }\n]",
+      "insert": "INSERT INTO `app`.`t` (`id`, `v`) VALUES (1, 'a\\0b');\nINSERT INTO `app`.`t` (`id`, `v`) VALUES (2, '); DROP TABLE canary; --');\nINSERT INTO `app`.`t` (`id`, `v`) VALUES (3, '\\0it\\'s\\0\\0\\\\');\nINSERT INTO `app`.`t` (`id`, `v`) VALUES (4, '{\"a\":\"x\\0\"}');"
+    },
+    "file": {
+      "csv": "id,v\r\n1,a\u0000b\r\n2,); DROP TABLE canary; --\r\n3,\u0000it's\u0000\u0000\\\r\n4,\"{\"\"a\"\":\"\"x\u0000\"\"}\"\r\n",
+      "tsv": "id\tv\n1\ta\u0000b\n2\t); DROP TABLE canary; --\n3\t\u0000it's\u0000\u0000\\\n4\t\"{\"\"a\"\":\"\"x\u0000\"\"}\"\n",
+      "json": "[\n  {\n    \"id\": 1,\n    \"v\": \"a\\u0000b\"\n  },\n  {\n    \"id\": 2,\n    \"v\": \"); DROP TABLE canary; --\"\n  },\n  {\n    \"id\": 3,\n    \"v\": \"\\u0000it's\\u0000\\u0000\\\\\"\n  },\n  {\n    \"id\": 4,\n    \"v\": \"{\\\"a\\\":\\\"x\\u0000\\\"}\"\n  }\n]\n",
+      "insert": "INSERT INTO `app`.`t` (`id`, `v`) VALUES (1, 'a\\0b');\nINSERT INTO `app`.`t` (`id`, `v`) VALUES (2, '); DROP TABLE canary; --');\nINSERT INTO `app`.`t` (`id`, `v`) VALUES (3, '\\0it\\'s\\0\\0\\\\');\nINSERT INTO `app`.`t` (`id`, `v`) VALUES (4, '{\"a\":\"x\\0\"}');\n",
+      "insert3": "INSERT INTO `app`.`t` (`id`, `v`) VALUES\n(1, 'a\\0b'),\n(2, '); DROP TABLE canary; --'),\n(3, '\\0it\\'s\\0\\0\\\\');\nINSERT INTO `app`.`t` (`id`, `v`) VALUES\n(4, '{\"a\":\"x\\0\"}');\n"
+    }
   }
 ]
