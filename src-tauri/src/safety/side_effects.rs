@@ -18,6 +18,12 @@
 //! 5. writes a file on the server, or loads code into it;
 //! 6. runs SQL given as text, which this classifier cannot read, or sends something to
 //!    another system (notifications, remote servers).
+//! 7. ClickHouse only: reaches outside the server's databases, to a file of the server or
+//!    to another server. There the *server* is the one that connects or reads, for any
+//!    user allowed to run a `SELECT` (`readonly = 1` does not stop these functions,
+//!    verified on 25.8), and the classifier calls every table function that does the
+//!    same a write (`safety/clickhouse.rs`): one unconfirmed read must not be a request
+//!    to an internal address or a copy of the server's files.
 //!
 //! Not listed, on purpose:
 //! - functions that only read, even sensitive things (`pg_read_file`, `pg_ls_dir`,
@@ -46,6 +52,14 @@
 //!   when the bundled SQLite has a `SQLITE_DIRECTONLY` function or a `pragma_…`
 //!   function taking an argument that is not covered (`tests/safety.rs`). MySQL and
 //!   MariaDB have no such catalog to test against.
+//!   ClickHouse's list was written from `system.functions` of 25.8.33 (names and
+//!   descriptions, with the functions reference) and each entry tried on that server
+//!   with `readonly = 1`; `tests/clickhouse_safety_fuzz.rs` fails when one of them is
+//!   gone from the tested server. Not listed there: `sleep`, `sleepEachRow`, `throwIf`
+//!   (they only wait or fail), `getMacro`, `getSetting`, `filesystemAvailable` and the
+//!   other readers of the server's own state, `dictGet…` and `joinGet` (they read
+//!   objects whose source their owner chose), `logTrace` (a line in the server log,
+//!   behind `allow_introspection_functions`).
 //!   SQL Server's list is short because T-SQL functions cannot change the database
 //!   (procedures do, and a procedure only runs through `EXEC`, which is a write as a
 //!   statement: `safety/tsql.rs`). It was written from the Transact-SQL reference alone
@@ -71,9 +85,7 @@ pub(super) fn is_listed(dialect: Dialect, name: &str) -> bool {
         Dialect::MySql => &MYSQL,
         Dialect::Sqlite => &SQLITE,
         Dialect::SqlServer => &SQLSERVER,
-        // No ClickHouse list yet (ClickHouse plan, Task 4; `classify` has no ClickHouse
-        // reading either): every call is a write.
-        Dialect::ClickHouse => return true,
+        Dialect::ClickHouse => &CLICKHOUSE,
     };
     names.exact.iter().any(|n| name.eq_ignore_ascii_case(n))
         || names.prefixes.iter().any(|p| {
@@ -349,20 +361,45 @@ const SQLSERVER: Names = Names {
         //    `sp_OACreate`) and write files (`xp_…`). T-SQL only runs a procedure
         //    through `EXEC`; this keeps a call written like a function a write, at the
         //    price of user functions named `sp_…` or `xp_…`.
-        "sp_",
-        "xp_",
+        "sp_", "xp_",
     ],
+};
+
+/// ClickHouse (the number is the rule above). Sources: `system.functions` of 25.8.33
+/// (`SELECT name, description FROM system.functions`), the functions reference, and a
+/// call of each on that server as a `readonly = 1` user. Its table functions are not
+/// here: `safety/clickhouse.rs` decides on them by position. Names are compared without
+/// case (the server's are case-sensitive: `FILE(…)` is an unknown function there).
+const CLICKHOUSE: Names = Names {
+    exact: &[
+        // 1. Takes the next number of a series kept in Keeper, for every server and user
+        //    (`nextval` of ClickHouse).
+        "generateserialid",
+        // 5. Loads a CatBoost model file and the library that evaluates it into the
+        //    server's library bridge (`modelEvaluate` is its older name).
+        "catboostevaluate",
+        "modelevaluate",
+        // 7. Reads a file of the server's `user_files_path` (the scalar twin of the
+        //    `file` table function).
+        "file",
+        // 7. With a host, a user and a password, connects to another server to look a
+        //    column up (25.8, `readonly = 1`: "Connection refused (127.0.0.1:1)" proves
+        //    it tried). Listed by name, so its local form asks for a confirmation too.
+        "hascolumnintable",
+    ],
+    prefixes: &[],
 };
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const ALL: [(Dialect, &Names); 4] = [
+    const ALL: [(Dialect, &Names); 5] = [
         (Dialect::Postgres, &POSTGRES),
         (Dialect::MySql, &MYSQL),
         (Dialect::Sqlite, &SQLITE),
         (Dialect::SqlServer, &SQLSERVER),
+        (Dialect::ClickHouse, &CLICKHOUSE),
     ];
 
     /// Names are compared without case against lowercase entries: an entry with an
@@ -440,5 +477,15 @@ mod tests {
         assert!(!is_listed(tsql, "OPENJSON"));
         assert!(!is_listed(tsql, "DBO_SP_X"));
         assert!(!is_listed(pg, "XP_CMDSHELL"));
+        let ch = Dialect::ClickHouse;
+        assert!(is_listed(ch, "file"));
+        assert!(is_listed(ch, "hasColumnInTable"));
+        assert!(is_listed(ch, "catboostEvaluate"));
+        assert!(is_listed(ch, "generateSerialID"));
+        assert!(!is_listed(ch, "count"));
+        assert!(!is_listed(ch, "sleep"));
+        assert!(!is_listed(ch, "dictGet"));
+        assert!(!is_listed(ch, "url"));
+        assert!(!is_listed(pg, "hasColumnInTable"));
     }
 }
