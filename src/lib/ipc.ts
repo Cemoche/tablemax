@@ -284,17 +284,16 @@ export const structurePreview = (workspaceId: string, object: ObjectRef, ops: Al
  * received: statements, notes, transactional). The backend compares it with the preview of
  * the plan it makes now and, when they differ in any field (another statement, a warning
  * that appeared, no longer all or nothing), runs nothing and rejects with invalid
- * (`isStructureChanged`): the table changed since the preview, show the new one. Required
- * with `confirmed` (a confirmed call without it is rejected with invalid). Without
- * `confirmed` it may be left out for now, and the commit then runs unchecked against what
- * was shown: the changes panel always sends it, and it then becomes mandatory.
+ * (`isStructureChanged`): the table changed since the preview, show the new one. The backend
+ * requires it with `confirmed` and still accepts an unconfirmed call without it; this
+ * wrapper does not: the store sends the plan shown with every commit.
  */
 export const structureApply = (
   workspaceId: string,
   object: ObjectRef,
   ops: AlterOp[],
-  confirmed = false,
-  approved: StructurePreview | null = null,
+  confirmed: boolean,
+  approved: StructurePreview,
 ) => invoke<StructureOutcome>("structure_apply", { workspaceId, object, ops, confirmed, approved });
 
 /** The exact SQL that truncating or dropping the table would run; never executed. */
