@@ -542,13 +542,18 @@ fn is_composite(ty: &str) -> bool {
 /// or the `Code: <n>.` the body starts with), else of the HTTP status (spec §6.9: 401 /
 /// 403 → `Auth`; a page that is not ClickHouse's — a proxy's, a redirect — → `Connection`).
 /// The message: the server's text without its stack trace and `(version …)`, controls but
-/// newlines replaced by spaces, cut at [`MAX_ERROR_CHARS`] characters.
+/// newlines replaced by spaces, cut at [`MAX_ERROR_CHARS`] characters. ClickHouse's code is
+/// also kept in [`AppError::code`] (backend only: 372, 373… for the session's retries).
 pub fn server_error(status: u16, code: Option<&str>, body: &[u8]) -> AppError {
     let code = code
         .and_then(|c| c.trim().parse::<u32>().ok())
         .or_else(|| code_in_body(body));
     match code {
-        Some(code) => AppError::new(kind_of_code(code), clickhouse_message(code, status, body)),
+        Some(code) => {
+            let mut e = AppError::new(kind_of_code(code), clickhouse_message(code, status, body));
+            e.code = u16::try_from(code).ok();
+            e
+        }
         None => AppError::new(kind_of_status(status), http_message(status, body)),
     }
 }
@@ -1922,6 +1927,10 @@ mod tests {
         // The code from the body when the header is missing.
         assert_eq!(kind(500, None, "Code: 516. DB::Exception: x"), ErrorKind::Auth);
         assert_eq!(kind(500, None, "Code: 999. DB::Exception: x"), ErrorKind::Query);
+        // The code is kept for the backend.
+        assert_eq!(server_error(500, Some("373"), b"Code: 373. x").code, Some(373));
+        assert_eq!(server_error(500, None, b"Code: 164. x").code, Some(164));
+        assert_eq!(server_error(502, None, b"<html>").code, None);
         // Not ClickHouse: a proxy's page, a redirect.
         for status in [404, 500, 502, 503, 301, 302, 307, 308] {
             assert_eq!(kind(status, None, "<h1>Bad Gateway</h1>"), ErrorKind::Connection);
