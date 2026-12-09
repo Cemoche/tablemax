@@ -31,7 +31,9 @@ first, then pass the warnings.
 
 1. Download the installer and `SHA256SUMS` from the same release. The browser may say that
    the file "isn't commonly downloaded": choose **Keep**.
-2. Check the download. In PowerShell, in the folder of the two files (`cd $HOME\Downloads`):
+2. Check the download. In PowerShell, in the folder of the two files (`cd $HOME\Downloads`).
+   Replace `<version>` in the second line with the version in the file name (for example
+   `0.2.0`), or PowerShell reports a parse error:
 
    ```powershell
    $expected = (Select-String -Path SHA256SUMS -Pattern '_x64-setup\.exe$').Line.Split(' ')[0]
