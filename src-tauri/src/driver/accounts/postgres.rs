@@ -2,7 +2,7 @@
 //! hide passwords (`pg_roles`, never `pg_authid`). User management étape 1 plan, Task 2.
 //!
 //! Read only, and built so that it stays so:
-//! - every statement is a constant of [`ALL_SQL`], and [`read`] refuses any other text, so
+//! - every statement is a constant of [`ALL_SQL`], and [`Call::read`] refuses any other text, so
 //!   the guard tests (`accounts::tests`, and the two below) see everything that is sent;
 //! - a role name from the interface is only ever a bound parameter; the role is resolved
 //!   to its oid first, and that oid is bound too (`CAST($n::text AS oid)`);
@@ -14,8 +14,13 @@
 //! Bounds: every statement has a `LIMIT`. Roles and memberships are read `PAGE` rows at a
 //! time and refused past [`MAX_ACCOUNTS`] (the wire types have no "truncated" mark for
 //! them, so a cut list would look complete); privileges stop at the cap with
-//! `truncated: true`. Each statement gets [`STATEMENT_TIMEOUT`]: past it the statement is
-//! cancelled on the server through the session's canceller.
+//! `truncated: true`.
+//!
+//! Time: one `list` or `detail` call has [`TIME_LIMIT`] for all its statements. Each one
+//! runs through `Session::query_cancellable` with a cancel of its own: past the limit that
+//! statement alone is interrupted (never a page, a count or a commit of the same
+//! connection, which the accounts dialog shares with the grid), and one still waiting for
+//! the connection does not start.
 //!
 //! Without superuser: PostgreSQL lets every role read these catalogs, so an ordinary role
 //! sees what a superuser sees. Where an administrator took that right away, the part that
@@ -27,6 +32,7 @@
 //! Privileges inherited through a role membership are not unfolded, and default
 //! privileges (`pg_default_acl`) are not read (spec B.3, étape 4).
 
+use std::task::Poll;
 use std::time::Duration;
 
 use tokio::time::Instant;
@@ -36,23 +42,24 @@ use super::{
     Limitation, MAX_PRIVILEGE_ROWS, PrivilegeRow, PrivilegeScope, RoleGrant, Via,
 };
 use crate::driver::Session;
+use crate::driver::cancel::StatementCancel;
 use crate::driver::query::{SqlParam, Statement};
 use crate::error::{AppError, AppResult, ErrorKind};
 use crate::value::CellValue;
 
-/// How long one catalog statement may run before it is cancelled.
-pub const STATEMENT_TIMEOUT: Duration = Duration::from_secs(30);
-/// How long a timed-out statement gets to stop once its cancel was sent.
+/// How long one `list` or `detail` call may take, all its statements together.
+pub const TIME_LIMIT: Duration = Duration::from_secs(30);
+/// How long the statement running at the limit gets to stop once its cancel was sent.
 pub const CANCEL_GRACE: Duration = Duration::from_secs(5);
 /// A cancel that lands between two protocol steps is lost: it is sent again.
 const CANCEL_RESEND_INTERVAL: Duration = Duration::from_millis(100);
 
-/// A statement was cancelled at [`STATEMENT_TIMEOUT`] (`Query`).
-pub const TIMED_OUT: &str = "reading the accounts timed out: the statement was cancelled";
-/// A statement still runs [`CANCEL_GRACE`] after its timeout (`Connection`, like a cancel
+/// The call reached [`TIME_LIMIT`] (`Query`): its statement was cancelled or never started.
+pub const TIMED_OUT: &str = "reading the accounts took too long";
+/// The statement still runs [`CANCEL_GRACE`] after the limit (`Connection`, like a cancel
 /// that reaches its deadline).
 pub const STILL_RUNNING: &str =
-    "reading the accounts timed out and the statement could not be cancelled: it is still running";
+    "reading the accounts took too long and the statement could not be cancelled: it is still running";
 
 /// Roles, or memberships of one role, read at most; past it the read is refused
 /// ([`TOO_MANY`]) instead of returning a list that looks complete.
@@ -61,6 +68,9 @@ pub const MAX_ACCOUNTS: usize = 100_000;
 pub const TOO_MANY: &str = "this server has more than 100,000 roles: the list is not shown";
 /// Rows per statement of a paged read (below `MAX_RESULT_ROWS`, the driver's own cap).
 const PAGE: usize = 5_000;
+
+/// The `validUntil` of a role whose password is never valid (`VALID UNTIL '-infinity'`).
+pub const ALWAYS_EXPIRED: &str = "expired";
 
 /// `NotFound`: no role of that name (or none the connection may see).
 pub const ROLE_NOT_FOUND: &str = "role not found";
@@ -169,7 +179,9 @@ const SCHEMA_PRIVILEGES_SQL: &str = concat!(
 );
 
 /// Tables, views, materialized views, foreign and partitioned tables (`table`) and
-/// sequences of the current database, system catalogs included (a grant on one matters).
+/// sequences of the current database. In the two system schemas only what was granted to
+/// another role than the owner (a grant on a catalog matters; the hundreds of catalogs
+/// their owner has every right on do not, and would fill the cap).
 const RELATION_PRIVILEGES_SQL: &str = concat!(
     r#"SELECT CASE WHEN c.relkind = 'S' THEN 'sequence'::text ELSE 'table'::text END,
        pg_catalog.format('%s.%s', n.nspname, c.relname), NULL::text,
@@ -180,6 +192,8 @@ CROSS JOIN LATERAL pg_catalog.aclexplode(coalesce(c.relacl, pg_catalog.acldefaul
     CASE WHEN c.relkind = 'S' THEN 's'::"char" ELSE 'r'::"char" END, c.relowner))) AS x
 WHERE x.grantee = CAST($1::text AS oid)
   AND c.relkind IN ('r', 'v', 'm', 'f', 'p', 'S')
+  AND ((n.nspname <> 'pg_catalog' AND n.nspname <> 'information_schema')
+       OR (c.relacl IS NOT NULL AND x.grantee <> c.relowner))
   AND "#,
     lasting_schema!(),
     " LIMIT CAST($2::text AS bigint)"
@@ -239,63 +253,92 @@ fn not_found() -> AppError {
     AppError::new(ErrorKind::NotFound, ROLE_NOT_FOUND)
 }
 
-/// `call`, a statement of `s`, with a time limit. Once `limit` has passed the statement is
-/// cancelled through the session's canceller (re-sent every [`CANCEL_RESEND_INTERVAL`],
-/// for at most [`CANCEL_GRACE`]) and the call is still awaited meanwhile, so the cancel stops as soon as the statement
-/// returns and cannot land on a later one. A statement that ends on its own in that time
-/// keeps its result; one that is still running at the end is reported as such.
-async fn within<T>(
-    s: &dyn Session,
-    limit: Duration,
-    call: impl Future<Output = AppResult<T>>,
-) -> AppResult<T> {
-    let mut call = std::pin::pin!(call);
-    if let Ok(done) = tokio::time::timeout(limit, &mut call).await {
-        return done;
-    }
-    let canceller = s.canceller();
-    let deadline = Instant::now() + CANCEL_GRACE;
-    loop {
-        let now = Instant::now();
-        if now >= deadline {
-            return Err(AppError::new(ErrorKind::Connection, STILL_RUNNING));
-        }
-        // A failed cancel request is tried again; the deadline bounds all of them.
-        let _ = tokio::time::timeout_at(deadline, canceller.cancel()).await;
-        let next = (now + CANCEL_RESEND_INTERVAL).min(deadline);
-        match tokio::time::timeout_at(next, &mut call).await {
-            Ok(Ok(done)) => return Ok(done),
-            Ok(Err(e)) if e.kind == ErrorKind::Cancelled => {
-                return Err(AppError::new(ErrorKind::Query, TIMED_OUT));
-            }
-            Ok(Err(e)) => return Err(e),
-            Err(_) => {}
-        }
-    }
+fn timed_out() -> AppError {
+    AppError::new(ErrorKind::Query, TIMED_OUT)
 }
 
-/// Runs one statement of [`ALL_SQL`] with its values bound, under [`STATEMENT_TIMEOUT`].
-/// Any other text is refused before it reaches the server. A cancel from the user
-/// (`Cancelled`) and a lost connection come back as they are.
-async fn read(
-    s: &dyn Session,
-    sql: &'static str,
-    params: &[&str],
-) -> AppResult<Vec<Vec<CellValue>>> {
-    if !ALL_SQL.contains(&sql) {
-        return Err(AppError::new(
-            ErrorKind::Invalid,
-            "statement not listed in ALL_SQL",
-        ));
+/// One `list` or `detail` call: its session and the instant all of it must end by.
+struct Call<'a> {
+    s: &'a dyn Session,
+    deadline: Instant,
+}
+
+impl<'a> Call<'a> {
+    /// `limit` is never more than [`TIME_LIMIT`].
+    fn new(s: &'a dyn Session, limit: Duration) -> Self {
+        Call {
+            s,
+            deadline: Instant::now() + limit.min(TIME_LIMIT),
+        }
     }
-    let stmt = Statement {
-        sql: sql.to_string(),
-        params: params
-            .iter()
-            .map(|p| SqlParam::Text((*p).to_string()))
-            .collect(),
-    };
-    Ok(within(s, STATEMENT_TIMEOUT, s.query(&stmt)).await?.rows)
+
+    /// Runs one statement of [`ALL_SQL`] with its values bound; any other text is refused
+    /// before it reaches the server. A cancel from outside (`Cancelled`) and a lost
+    /// connection come back as they are.
+    ///
+    /// At the call's deadline the statement's own cancel is requested: a statement still
+    /// waiting for the connection (behind a commit or a page) will not start, and the call
+    /// ends at once; a running one is interrupted, it alone (the driver arms the cancel
+    /// only while the statement holds the connection, and never sends one once it
+    /// returned), re-sent every [`CANCEL_RESEND_INTERVAL`] for at most [`CANCEL_GRACE`]
+    /// while the statement is still awaited. Both end with [`TIMED_OUT`]; a statement that
+    /// ends on its own in that time keeps its result, one that still runs at the end is
+    /// [`STILL_RUNNING`].
+    async fn read(&self, sql: &'static str, params: &[&str]) -> AppResult<Vec<Vec<CellValue>>> {
+        if !ALL_SQL.contains(&sql) {
+            return Err(AppError::new(
+                ErrorKind::Invalid,
+                "statement not listed in ALL_SQL",
+            ));
+        }
+        if Instant::now() >= self.deadline {
+            return Err(timed_out());
+        }
+        let stmt = Statement {
+            sql: sql.to_string(),
+            params: params
+                .iter()
+                .map(|p| SqlParam::Text((*p).to_string()))
+                .collect(),
+        };
+        let cancel = StatementCancel::default();
+        let mut call = std::pin::pin!(self.s.query_cancellable(&stmt, &cancel));
+        if let Ok(done) = tokio::time::timeout_at(self.deadline, &mut call).await {
+            return Ok(done?.rows);
+        }
+        cancel.request();
+        let give_up = Instant::now() + CANCEL_GRACE;
+        // Whether a cancel of ours reached the server: a `Cancelled` that follows cannot
+        // be told from one asked from outside, and the limit did pass.
+        let mut sent = false;
+        loop {
+            if !cancel.is_armed() {
+                // It never got the connection, and will not start now; or it has just
+                // returned, with its result.
+                let polled = std::future::poll_fn(|cx| Poll::Ready(call.as_mut().poll(cx))).await;
+                return match polled {
+                    Poll::Ready(Ok(done)) => Ok(done.rows),
+                    Poll::Ready(Err(e)) if e.kind != ErrorKind::Cancelled => Err(e),
+                    _ => Err(timed_out()),
+                };
+            }
+            let now = Instant::now();
+            if now >= give_up {
+                return Err(AppError::new(ErrorKind::Connection, STILL_RUNNING));
+            }
+            // A failed cancel request is tried again; `give_up` bounds all of them.
+            if let Ok(Ok(true)) = tokio::time::timeout_at(give_up, cancel.send()).await {
+                sent = true;
+            }
+            let next = (now + CANCEL_RESEND_INTERVAL).min(give_up);
+            match tokio::time::timeout_at(next, &mut call).await {
+                Ok(Ok(done)) => return Ok(done.rows),
+                Ok(Err(e)) if e.kind == ErrorKind::Cancelled && sent => return Err(timed_out()),
+                Ok(Err(e)) => return Err(e),
+                Err(_) => {}
+            }
+        }
+    }
 }
 
 /// A text cell; a value the driver cut (`LongText`) keeps its bounded preview.
@@ -341,8 +384,8 @@ struct Access {
     routines: bool,
 }
 
-async fn access(s: &dyn Session) -> AppResult<Access> {
-    let rows = read(s, ACCESS_SQL, &[]).await?;
+async fn access(call: &Call<'_>) -> AppResult<Access> {
+    let rows = call.read(ACCESS_SQL, &[]).await?;
     let row = rows.first().ok_or_else(unexpected)?;
     Ok(Access {
         user: required(row, 0)?,
@@ -357,7 +400,7 @@ async fn access(s: &dyn Session) -> AppResult<Access> {
 /// one read, `$2` the page size, then `fixed`). More than [`MAX_ACCOUNTS`] rows is an
 /// error, which also bounds the loop whatever the server answers.
 async fn all_pages(
-    s: &dyn Session,
+    call: &Call<'_>,
     sql: &'static str,
     fixed: &[&str],
 ) -> AppResult<Vec<Vec<CellValue>>> {
@@ -367,7 +410,7 @@ async fn all_pages(
     loop {
         let mut params = vec![after.as_str(), page_size.as_str()];
         params.extend_from_slice(fixed);
-        let page = read(s, sql, &params).await?;
+        let page = call.read(sql, &params).await?;
         let full = page.len() >= PAGE;
         if let Some(last) = page.last() {
             after = oid(last, 0)?;
@@ -407,7 +450,14 @@ fn kind_of(can_login: bool) -> AccountKind {
 /// Every role of the server, sorted by name. When `pg_roles` cannot be read: the current
 /// role alone, with `OwnAccountOnly`.
 pub async fn list(s: &dyn Session) -> AppResult<AccountList> {
-    let access = access(s).await?;
+    list_within(s, TIME_LIMIT).await
+}
+
+/// [`list`] with at most `limit` (never more than [`TIME_LIMIT`]) for the whole call;
+/// public for the integration tests.
+pub async fn list_within(s: &dyn Session, limit: Duration) -> AppResult<AccountList> {
+    let call = &Call::new(s, limit);
+    let access = access(call).await?;
     if !access.roles {
         return Ok(AccountList {
             accounts: vec![AccountSummary {
@@ -421,7 +471,7 @@ pub async fn list(s: &dyn Session) -> AppResult<AccountList> {
         });
     }
     let mut accounts = Vec::new();
-    for row in all_pages(s, ROLES_SQL, &[]).await? {
+    for row in all_pages(call, ROLES_SQL, &[]).await? {
         let name = required(&row, 1)?;
         accounts.push(AccountSummary {
             system: is_system(&name),
@@ -450,10 +500,10 @@ fn attribute(key: &str, value: Option<String>) -> AccountAttribute {
 
 /// The role named `a.name`: its oid, kind and attributes (`NotFound` when there is none).
 async fn role(
-    s: &dyn Session,
+    call: &Call<'_>,
     a: &AccountRef,
 ) -> AppResult<(String, AccountKind, Vec<AccountAttribute>)> {
-    let rows = read(s, ROLE_SQL, &[a.name.as_str()]).await?;
+    let rows = call.read(ROLE_SQL, &[a.name.as_str()]).await?;
     // The comparison is redone here: only the exact name is that role.
     let row = match rows.as_slice() {
         [row] if text(row, 1)?.as_deref() == Some(a.name.as_str()) => row,
@@ -467,8 +517,12 @@ async fn role(
         Some(CellValue::Int(_)) => None,
         _ => return Err(unexpected()),
     };
-    // No date, or `infinity`: the password never expires.
-    let valid_until = text(row, 10)?.filter(|v| v != "infinity");
+    // No date, or `infinity`: the password never expires. `-infinity`: it never works.
+    let valid_until = match text(row, 10)?.as_deref() {
+        None | Some("infinity") => None,
+        Some("-infinity") => Some(ALWAYS_EXPIRED.to_string()),
+        Some(date) => Some(date.to_string()),
+    };
     let attributes = vec![
         attribute("superuser", truth(2)?),
         attribute("inherit", truth(3)?),
@@ -484,9 +538,13 @@ async fn role(
 }
 
 /// The grants of a paged membership statement, sorted by role name.
-async fn grants(s: &dyn Session, sql: &'static str, role_oid: &str) -> AppResult<Vec<RoleGrant>> {
+async fn grants(
+    call: &Call<'_>,
+    sql: &'static str,
+    role_oid: &str,
+) -> AppResult<Vec<RoleGrant>> {
     let mut out = Vec::new();
-    for row in all_pages(s, sql, &[role_oid]).await? {
+    for row in all_pages(call, sql, &[role_oid]).await? {
         out.push(RoleGrant {
             role: role_ref(required(&row, 1)?),
             admin: flag(&row, 2)?,
@@ -551,16 +609,28 @@ pub async fn detail_capped(
     a: &AccountRef,
     cap: usize,
 ) -> AppResult<AccountDetail> {
+    detail_within(s, a, cap, TIME_LIMIT).await
+}
+
+/// [`detail_capped`] with at most `limit` (never more than [`TIME_LIMIT`]) for the whole
+/// call; public for the integration tests.
+pub async fn detail_within(
+    s: &dyn Session,
+    a: &AccountRef,
+    cap: usize,
+    limit: Duration,
+) -> AppResult<AccountDetail> {
     // A PostgreSQL role has no host.
     if a.host.is_some() {
         return Err(not_found());
     }
     let cap = cap.min(MAX_PRIVILEGE_ROWS);
-    let access = access(s).await?;
+    let call = &Call::new(s, limit);
+    let access = access(call).await?;
     let mut limitations = Vec::new();
 
     let (role_oid, kind, attributes) = if access.roles {
-        role(s, a).await?
+        role(call, a).await?
     } else {
         // Only the current role can be told apart without `pg_roles`; its attributes
         // cannot be read.
@@ -568,7 +638,7 @@ pub async fn detail_capped(
             return Err(not_found());
         }
         limitations.push(Limitation::OwnAccountOnly);
-        let rows = read(s, OWN_OID_SQL, &[]).await?;
+        let rows = call.read(OWN_OID_SQL, &[]).await?;
         let own = match rows.first() {
             Some(row) if text(row, 0)?.is_some() => oid(row, 0)?,
             _ => return Err(not_found()),
@@ -578,8 +648,8 @@ pub async fn detail_capped(
 
     let (member_of, members) = if access.memberships {
         (
-            grants(s, MEMBER_OF_SQL, &role_oid).await?,
-            grants(s, MEMBERS_SQL, &role_oid).await?,
+            grants(call, MEMBER_OF_SQL, &role_oid).await?,
+            grants(call, MEMBERS_SQL, &role_oid).await?,
         )
     } else {
         limitations.push(Limitation::RolesHidden);
@@ -602,7 +672,7 @@ pub async fn detail_capped(
     for sql in sources {
         // One row more than the room left tells a full list from a cut one.
         let room = (cap + 1 - privileges.len()).to_string();
-        for row in read(s, sql, &[role_oid.as_str(), room.as_str()]).await? {
+        for row in call.read(sql, &[role_oid.as_str(), room.as_str()]).await? {
             privileges.push(privilege(&row)?);
         }
         if privileges.len() > cap {
@@ -635,7 +705,7 @@ pub async fn detail_capped(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
     use async_trait::async_trait;
@@ -682,13 +752,24 @@ mod tests {
         UntilCancelled,
         /// Ignores the cancel.
         Forever,
+        /// Never gets the connection (a commit holds it).
+        Queued,
+        /// Answers after that long, unless it is cancelled first.
+        After(Duration, Vec<Vec<CellValue>>),
+        /// Ignores this file's cancel and fails as cancelled after that long: someone
+        /// else stopped it.
+        CancelledByAnother(Duration),
     }
 
+    /// A session that only knows `query_cancellable`, armed and disarmed as a driver does.
     struct Fake {
         answer: Box<dyn Fn(&Statement) -> Reply + Send + Sync>,
+        /// The statements that got the connection.
         seen: Mutex<Vec<Statement>>,
         cancels: Arc<AtomicUsize>,
         cancelled: Arc<tokio::sync::Notify>,
+        /// The cancel requests fail (the server cannot be reached for them).
+        cancel_fails: Arc<AtomicBool>,
     }
 
     impl Fake {
@@ -698,6 +779,7 @@ mod tests {
                 seen: Mutex::new(Vec::new()),
                 cancels: Arc::new(AtomicUsize::new(0)),
                 cancelled: Arc::new(tokio::sync::Notify::new()),
+                cancel_fails: Arc::new(AtomicBool::new(false)),
             }
         }
 
@@ -708,17 +790,32 @@ mod tests {
         fn ran(&self, sql: &str) -> usize {
             self.seen().iter().filter(|s| s.sql == sql).count()
         }
+
+        fn cancels(&self) -> usize {
+            self.cancels.load(Ordering::SeqCst)
+        }
     }
 
-    struct FakeCanceller(Arc<AtomicUsize>, Arc<tokio::sync::Notify>);
+    struct FakeCanceller {
+        count: Arc<AtomicUsize>,
+        cancelled: Arc<tokio::sync::Notify>,
+        fails: Arc<AtomicBool>,
+    }
 
     #[async_trait]
     impl Canceller for FakeCanceller {
         async fn cancel(&self) -> AppResult<()> {
-            self.0.fetch_add(1, Ordering::SeqCst);
-            self.1.notify_one();
+            self.count.fetch_add(1, Ordering::SeqCst);
+            if self.fails.load(Ordering::SeqCst) {
+                return Err(AppError::new(ErrorKind::Connection, "no route"));
+            }
+            self.cancelled.notify_one();
             Ok(())
         }
+    }
+
+    fn cancelled_by_server() -> AppError {
+        AppError::new(ErrorKind::Cancelled, "canceling statement due to user request")
     }
 
     fn stub<T>() -> AppResult<T> {
@@ -740,7 +837,11 @@ mod tests {
             stub()
         }
         fn canceller(&self) -> Arc<dyn Canceller> {
-            Arc::new(FakeCanceller(self.cancels.clone(), self.cancelled.clone()))
+            Arc::new(FakeCanceller {
+                count: self.cancels.clone(),
+                cancelled: self.cancelled.clone(),
+                fails: self.cancel_fails.clone(),
+            })
         }
         async fn close(&self) -> AppResult<()> {
             Ok(())
@@ -758,21 +859,44 @@ mod tests {
         fn dialect(&self) -> Dialect {
             Dialect::Postgres
         }
-        async fn query(&self, stmt: &Statement) -> AppResult<ResultSet> {
+        /// Not used: a plain query could only be stopped by a cancel of the whole session.
+        async fn query(&self, _: &Statement) -> AppResult<ResultSet> {
+            stub()
+        }
+        async fn query_cancellable(
+            &self,
+            stmt: &Statement,
+            cancel: &StatementCancel,
+        ) -> AppResult<ResultSet> {
+            let reply = (self.answer)(stmt);
+            if matches!(reply, Reply::Queued) {
+                return std::future::pending().await;
+            }
+            cancel.arm(self.canceller())?;
             self.seen.lock().unwrap().push(stmt.clone());
-            match (self.answer)(stmt) {
-                Reply::Rows(rows) => Ok(ResultSet {
-                    columns: vec![],
-                    rows,
-                    truncated: false,
-                }),
+            let rows = match reply {
+                Reply::Rows(rows) => Ok(rows),
                 Reply::Fail(kind) => Err(AppError::new(kind, "from the server")),
                 Reply::UntilCancelled => {
                     self.cancelled.notified().await;
-                    Err(AppError::new(ErrorKind::Cancelled, "canceling statement"))
+                    Err(cancelled_by_server())
                 }
-                Reply::Forever => std::future::pending().await,
-            }
+                Reply::Forever | Reply::Queued => std::future::pending().await,
+                Reply::After(wait, rows) => tokio::select! {
+                    _ = tokio::time::sleep(wait) => Ok(rows),
+                    _ = self.cancelled.notified() => Err(cancelled_by_server()),
+                },
+                Reply::CancelledByAnother(wait) => {
+                    tokio::time::sleep(wait).await;
+                    Err(cancelled_by_server())
+                }
+            };
+            cancel.disarm().await;
+            rows.map(|rows| ResultSet {
+                columns: vec![],
+                rows,
+                truncated: false,
+            })
         }
         async fn query_full(&self, _: &Statement) -> AppResult<ResultSet> {
             stub()
@@ -855,22 +979,39 @@ mod tests {
     #[tokio::test]
     async fn unlisted_statement_is_refused() {
         let fake = Fake::new(|_| Reply::Rows(vec![]));
-        let err = read(&fake, "SELECT 1", &[]).await.unwrap_err();
+        let call = Call::new(&fake, TIME_LIMIT);
+        let err = call.read("SELECT 1", &[]).await.unwrap_err();
         assert_eq!(err.kind, ErrorKind::Invalid);
         assert!(fake.seen().is_empty());
     }
 
+    fn is_timeout(err: &AppError) -> bool {
+        (err.kind, err.message.as_str()) == (ErrorKind::Query, TIMED_OUT)
+    }
+
     #[tokio::test(start_paused = true)]
-    async fn slow_statement_is_cancelled_at_the_timeout() {
+    async fn slow_statement_is_cancelled_at_the_limit() {
         let fake = Fake::new(|_| Reply::UntilCancelled);
         let start = Instant::now();
         let err = list(&fake).await.unwrap_err();
-        assert_eq!((err.kind, err.message.as_str()), (ErrorKind::Query, TIMED_OUT));
-        assert_eq!(fake.cancels.load(Ordering::SeqCst), 1);
+        assert!(is_timeout(&err), "{err:?}");
+        assert_eq!(fake.cancels(), 1);
         let took = start.elapsed();
-        assert!(took >= STATEMENT_TIMEOUT && took < STATEMENT_TIMEOUT + CANCEL_GRACE, "{took:?}");
+        assert!(took >= TIME_LIMIT && took < TIME_LIMIT + Duration::from_secs(1), "{took:?}");
         // Nothing else was sent after the statement that timed out.
         assert_eq!(fake.seen().len(), 1);
+
+        // The limit can be lowered (tests), never raised.
+        let fake = Fake::new(|_| Reply::UntilCancelled);
+        let start = Instant::now();
+        let err = list_within(&fake, Duration::from_secs(2)).await.unwrap_err();
+        assert!(is_timeout(&err), "{err:?}");
+        assert!(start.elapsed() < Duration::from_secs(3));
+        let fake = Fake::new(|_| Reply::UntilCancelled);
+        let start = Instant::now();
+        let err = detail_within(&fake, &account("me"), 10, Duration::MAX).await.unwrap_err();
+        assert!(is_timeout(&err), "{err:?}");
+        assert!(start.elapsed() < TIME_LIMIT + Duration::from_secs(1));
     }
 
     #[tokio::test(start_paused = true)]
@@ -882,8 +1023,95 @@ mod tests {
             (err.kind, err.message.as_str()),
             (ErrorKind::Connection, STILL_RUNNING)
         );
-        assert!(fake.cancels.load(Ordering::SeqCst) > 1, "the cancel is re-sent");
-        assert_eq!(start.elapsed(), STATEMENT_TIMEOUT + CANCEL_GRACE);
+        assert!(fake.cancels() > 1, "the cancel is re-sent");
+        assert_eq!(start.elapsed(), TIME_LIMIT + CANCEL_GRACE);
+    }
+
+    /// The connection is busy with something else (a commit) for longer than the limit:
+    /// the statement never starts, and nothing is cancelled, since a cancel would hit
+    /// that other work.
+    #[tokio::test(start_paused = true)]
+    async fn statement_still_queued_at_the_limit_never_starts() {
+        let fake = Fake::new(|_| Reply::Queued);
+        let start = Instant::now();
+        let err = list(&fake).await.unwrap_err();
+        assert!(is_timeout(&err), "{err:?}");
+        assert_eq!(start.elapsed(), TIME_LIMIT);
+        assert_eq!(fake.cancels(), 0);
+        assert!(fake.seen().is_empty());
+
+        // The same behind a first statement that ran.
+        let fake = Fake::new(|s| match s.sql.as_str() {
+            ACCESS_SQL => access_row(true, true, true),
+            _ => Reply::Queued,
+        });
+        let err = detail(&fake, &account("me")).await.unwrap_err();
+        assert!(is_timeout(&err), "{err:?}");
+        assert_eq!(fake.cancels(), 0);
+        assert_eq!(fake.seen().len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_whole_call_has_one_limit() {
+        // Each statement takes 12 s: the third one is running at 30 s.
+        let slow = |wait: u64| {
+            Fake::new(move |s| {
+                let rows = match s.sql.as_str() {
+                    ACCESS_SQL => vec![vec![t("me"), t("shop"), b(true), b(true), b(true)]],
+                    ROLE_SQL => vec![role_row("10", "me")],
+                    _ => vec![],
+                };
+                Reply::After(Duration::from_secs(wait), rows)
+            })
+        };
+        let fake = slow(12);
+        let start = Instant::now();
+        let err = detail(&fake, &account("me")).await.unwrap_err();
+        assert!(is_timeout(&err), "{err:?}");
+        let took = start.elapsed();
+        assert!(took >= TIME_LIMIT && took < TIME_LIMIT + Duration::from_secs(1), "{took:?}");
+        assert_eq!(fake.seen().len(), 3);
+        assert_eq!(fake.cancels(), 1);
+
+        // 15 s each: the second one ends as the limit is reached; the third is not sent.
+        let fake = slow(15);
+        let start = Instant::now();
+        let err = detail(&fake, &account("me")).await.unwrap_err();
+        assert!(is_timeout(&err), "{err:?}");
+        assert_eq!(start.elapsed(), TIME_LIMIT);
+        assert_eq!(fake.seen().len(), 2);
+        assert_eq!(fake.cancels(), 0);
+
+        // Pages of roles count against the same limit.
+        let fake = Fake::new(|s| match s.sql.as_str() {
+            ACCESS_SQL => access_row(true, true, true),
+            _ => {
+                let after: usize = param(s, 0).parse().unwrap();
+                let page = (after + 1..=after + PAGE)
+                    .map(|i| vec![t(&i.to_string()), t(&format!("r{i}")), b(true)])
+                    .collect();
+                Reply::After(Duration::from_secs(7), page)
+            }
+        });
+        let err = list(&fake).await.unwrap_err();
+        assert!(is_timeout(&err), "{err:?}");
+        assert_eq!(fake.ran(ROLES_SQL), 5);
+    }
+
+    /// Past the limit, a `Cancelled` is the timeout when a cancel of this file was sent;
+    /// when none could be sent, it came from outside and stays `Cancelled`.
+    #[tokio::test(start_paused = true)]
+    async fn cancel_from_outside_during_the_grace_time() {
+        let late = TIME_LIMIT + Duration::from_secs(1);
+        let fake = Fake::new(move |_| Reply::CancelledByAnother(late));
+        fake.cancel_fails.store(true, Ordering::SeqCst);
+        let err = list(&fake).await.unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Cancelled, "{err:?}");
+        assert!(fake.cancels() > 1, "a failed cancel is tried again");
+
+        let fake = Fake::new(move |_| Reply::CancelledByAnother(late));
+        let err = list(&fake).await.unwrap_err();
+        assert!(is_timeout(&err), "{err:?}");
     }
 
     #[tokio::test]
@@ -1237,6 +1465,6 @@ mod tests {
         let got = detail(&with(t("infinity")), &account("me")).await.unwrap();
         assert_eq!(value(&got, "validUntil"), None);
         let got = detail(&with(t("-infinity")), &account("me")).await.unwrap();
-        assert_eq!(value(&got, "validUntil").as_deref(), Some("-infinity"));
+        assert_eq!(value(&got, "validUntil").as_deref(), Some(ALWAYS_EXPIRED));
     }
 }

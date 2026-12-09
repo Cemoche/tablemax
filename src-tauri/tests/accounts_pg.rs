@@ -5,14 +5,18 @@
 mod common;
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use common::{params_from_url, pg_urls, unique_schema};
-use tablemax_lib::driver::accounts::postgres::detail_capped;
+use tablemax_lib::driver::accounts::postgres::{
+    ALWAYS_EXPIRED, TIMED_OUT, detail_capped, detail_within, list_within,
+};
 use tablemax_lib::driver::accounts::{
     AccountDetail, AccountKind, AccountList, AccountRef, AccountSummary, Limitation,
     PrivilegeRow, PrivilegeScope, RoleGrant, Via, account_detail, list_accounts,
 };
 use tablemax_lib::driver::postgres::connect_postgres;
+use tablemax_lib::driver::query::Statement;
 use tablemax_lib::driver::{ConnectParams, DriverKind, Session};
 use tablemax_lib::error::ErrorKind;
 use tablemax_lib::value::CellValue;
@@ -291,6 +295,11 @@ async fn detail_attributes() {
         // No limit, and a password that never expires: no value.
         assert_eq!(attribute(&d, "connectionLimit"), None);
         assert_eq!(attribute(&d, "validUntil"), None);
+
+        // A password that is never valid has a name, not a date.
+        let gone = fx.role("gone", "NOLOGIN VALID UNTIL '-infinity'").await;
+        let d = account_detail(fx.s(), &role(&gone)).await.unwrap();
+        assert_eq!(attribute(&d, "validUntil"), Some(ALWAYS_EXPIRED));
 
         // The superuser of the test server.
         let d = account_detail(fx.s(), &role(&fx.params.user)).await.unwrap();
@@ -833,6 +842,109 @@ async fn closed_catalogs_become_limitations() {
 
         low.close().await.unwrap();
         root.close().await.unwrap();
+        fx.admin.close().await.unwrap();
+    }
+}
+
+/// The bootstrap superuser owns every system catalog: those rows are left out (they would
+/// fill a third of the cap), while a grant on a catalog is what the dialog is for.
+#[tokio::test]
+async fn system_catalogs_show_grants_not_their_owner() {
+    for url in pg_urls() {
+        let mut fx = Fx::open(&url).await;
+        let login = fx.role("login", "LOGIN PASSWORD 'tablemax'").await;
+        let schema = fx.schema().await;
+        fx.cleanup.first.push(format!(
+            "REVOKE SELECT ON pg_catalog.pg_statistic FROM {}",
+            q(&login)
+        ));
+        fx.run(&format!(
+            "GRANT SELECT ON pg_catalog.pg_statistic TO {}",
+            q(&login)
+        ))
+        .await;
+
+        use PrivilegeScope::*;
+        let d = account_detail(fx.s(), &role(&login)).await.unwrap();
+        assert_eq!(
+            direct(&d),
+            [row(Table, "pg_catalog.pg_statistic", None, "SELECT", false, None)]
+        );
+
+        let d = account_detail(fx.s(), &role(&fx.params.user)).await.unwrap();
+        assert!(!d.truncated);
+        let in_system = |p: &&PrivilegeRow| {
+            let object = p.object.as_deref().unwrap_or_default();
+            object.starts_with("pg_catalog.") || object.starts_with("information_schema.")
+        };
+        let system: Vec<&PrivilegeRow> = d.privileges.iter().filter(in_system).collect();
+        assert!(
+            !system.iter().any(|p| p.via == Some(Via::Owner)),
+            "{} system rows, e.g. {:?}",
+            system.len(),
+            system.first()
+        );
+        // What it owns elsewhere is still there.
+        let items = format!("{schema}.items");
+        assert!(d.privileges.contains(&row(
+            Table,
+            &items,
+            None,
+            "SELECT",
+            false,
+            Some(Via::Owner)
+        )));
+        fx.admin.close().await.unwrap();
+    }
+}
+
+/// The accounts are read on the connection the grid uses. When they run out of time behind
+/// a read or a commit in flight there, that other statement is not cancelled: it ends on
+/// its own, and the accounts statement never starts.
+#[tokio::test]
+async fn timeout_spares_the_other_statements() {
+    for url in pg_urls() {
+        let fx = Fx::open(&url).await;
+        let limit = Duration::from_millis(300);
+        let sleep = || Statement {
+            sql: "SELECT pg_sleep(2)".to_string(),
+            params: vec![],
+        };
+        let assert_timed_out = |err: tablemax_lib::error::AppError, start: Instant| {
+            assert_eq!(
+                (err.kind, err.message.as_str()),
+                (ErrorKind::Query, TIMED_OUT)
+            );
+            let took = start.elapsed();
+            assert!(took >= limit && took < Duration::from_millis(1500), "{took:?}");
+        };
+
+        // A read (a page, a count).
+        let (s, stmt) = (fx.admin.clone(), sleep());
+        let read = tokio::spawn(async move { s.query(&stmt).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let start = Instant::now();
+        let err = list_within(fx.s(), limit).await.unwrap_err();
+        assert_timed_out(err, start);
+        let rows = read.await.unwrap().expect("the read in flight was cancelled");
+        assert_eq!(rows.rows.len(), 1);
+
+        // A commit.
+        let (s, stmt) = (fx.admin.clone(), sleep());
+        let commit = tokio::spawn(async move { s.apply(&[stmt], &[false]).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let start = Instant::now();
+        let me = role(&fx.params.user);
+        let err = detail_within(fx.s(), &me, 10, limit).await.unwrap_err();
+        assert_timed_out(err, start);
+        let outcome = commit.await.unwrap().expect("the commit in flight was cancelled");
+        assert!(outcome.applied, "{outcome:?}");
+
+        // The connection is as good as before.
+        let list = list_accounts(fx.s()).await.unwrap();
+        summary(&list, &fx.params.user);
+        let d = account_detail(fx.s(), &me).await.unwrap();
+        assert_eq!(d.account, me);
         fx.admin.close().await.unwrap();
     }
 }
