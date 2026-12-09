@@ -671,7 +671,8 @@ async fn default_is_the_current_database() {
         params.database = None;
         let s = connect_mysql(&params).await.unwrap();
         let err = s.schema_graph(None).await.unwrap_err();
-        assert_eq!(err.kind, ErrorKind::Invalid, "{}: {err:?}", t.label);
+        assert_eq!(err.kind, ErrorKind::NotFound, "{}: {err:?}", t.label);
+        assert_eq!(err.message, "no default schema on this session", "{}", t.label);
         // A named database needs none.
         let g = s.schema_graph(Some(&t.db)).await.unwrap();
         assert_eq!(table_names(&g), ["only_here"]);
