@@ -286,7 +286,10 @@ export interface PageRequest {
 /** driver/meta.rs ColumnInfo. */
 export interface ColumnInfo {
   name: string;
-  /** PostgreSQL: format_type; MySQL/MariaDB: COLUMN_TYPE; SQLite: the declared type. */
+  /**
+   * PostgreSQL: format_type; MySQL/MariaDB: COLUMN_TYPE in MySQL 8's form on both (no integer
+   * display width but `tinyint(1)` and ZEROFILL ones); SQLite: the declared type.
+   */
   typeName: string;
   /** The type without its modifier (what values are cast to). */
   baseType: string;
@@ -307,6 +310,7 @@ export interface IndexInfo {
   columns: string[];
   unique: boolean;
   primary: boolean;
+  /** `CREATE INDEX …` (MySQL/MariaDB: written from the catalog, `ALTER TABLE … ADD PRIMARY KEY` for the primary key); null without one. */
   definition: string | null;
 }
 
@@ -316,6 +320,7 @@ export interface ForeignKeyInfo {
   refSchema: string | null;
   refTable: string;
   refColumns: string[];
+  /** NO ACTION, RESTRICT, CASCADE, SET NULL or SET DEFAULT (MySQL/MariaDB: RESTRICT reads NO ACTION, but on NDB tables). */
   onUpdate: string;
   onDelete: string;
 }
@@ -327,7 +332,7 @@ export interface TableInfo {
   primaryKey: string[];
   indexes: IndexInfo[];
   foreignKeys: ForeignKeyInfo[];
-  /** Columns identifying one row (primary key, else a unique NOT NULL index); null = read-only. */
+  /** Columns identifying one row (primary key, else a unique NOT NULL index, never a partial or expression one); null = read-only. */
   rowKey: string[] | null;
   hasRowid: boolean;
 }
