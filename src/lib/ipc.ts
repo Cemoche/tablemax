@@ -18,6 +18,9 @@ import type {
   DbKeyspace,
   DbObject,
   DbRoutine,
+  DocFormat,
+  DocumentPage,
+  DocumentQuery,
   ExecEvent,
   FilePurpose,
   Filter,
@@ -166,6 +169,62 @@ export const filtersPreviewSql = (
 export const documentsFilterWith = (filter: string, path: string[], value: string) =>
   invoke<string>("documents_filter_with", { filter, path, value });
 
+/**
+ * One page of a collection or view of documents: `limit` documents from `offset` of what
+ * `query` selects (its own skip and limit apply first). `knownColumns`: the columns the
+ * table view already shows, kept first. A page may hold fewer documents than asked
+ * (`truncated`: continue at `offset + rows.length`). Rejects with invalid
+ * "<field>: <detail>" (filter, project, sort, collation, hint, skip, limit, maxTimeMS)
+ * before anything is sent, query when the server refuses or the time limit ran out,
+ * cancelled (`documentsCancel`), notFound when the collection is gone.
+ */
+export const documentsPage = (
+  workspaceId: string,
+  object: ObjectRef,
+  query: DocumentQuery,
+  offset: number,
+  limit: number,
+  knownColumns: string[] = [],
+) =>
+  invoke<DocumentPage>("documents_page", {
+    workspaceId,
+    object,
+    query,
+    offset,
+    limit,
+    knownColumns,
+  });
+
+/**
+ * How many documents `query` selects: the collection's estimate without a filter; with
+ * one, exact up to the exact count threshold (a setting), an estimate of it beyond.
+ */
+export const documentsCount = (workspaceId: string, object: ObjectRef, query: DocumentQuery) =>
+  invoke<RowCount>("documents_count", { workspaceId, object, query });
+
+/** Top-level field names of a sample of the collection, `_id` first (at most 1000). */
+export const documentsFields = (workspaceId: string, object: ObjectRef) =>
+  invoke<string[]>("documents_fields", { workspaceId, object });
+
+/**
+ * The whole document whose `_id` is `id` (one of a page's `ids`), written in `format`.
+ * Rejects with notFound when it is gone, invalid "id: …" for an empty or unreadable id.
+ */
+export const documentGet = (
+  workspaceId: string,
+  object: ObjectRef,
+  id: string,
+  format: DocFormat,
+) => invoke<string>("document_get", { workspaceId, object, id, format });
+
+/**
+ * Cancels the document reads in flight on `object` (page, count, fields, document): they
+ * reject with cancelled. Resolves once they returned (at once when there is none);
+ * rejects when one still runs after 5 s.
+ */
+export const documentsCancel = (workspaceId: string, object: ObjectRef) =>
+  invoke<void>("documents_cancel", { workspaceId, object });
+
 /** Cached per workspace; `refresh` re-reads it from the database. */
 export const tableInfo = (workspaceId: string, object: ObjectRef, refresh: boolean) =>
   invoke<TableInfo>("table_info", { workspaceId, object, refresh });
@@ -217,15 +276,25 @@ export const structurePreview = (workspaceId: string, object: ObjectRef, ops: Al
  * Plans `ops` again on the structure read now and runs them on the browse connection (all
  * or nothing on PostgreSQL and SQLite; one statement on MySQL / MariaDB). Rejects like
  * `structurePreview`, with confirmationRequired on a protected connection when not
- * `confirmed` (before anything is read), cancelled (`changesCancel`), or connectionLost
- * (outcome unknown).
+ * `confirmed` (before anything is read), cancelled (`changesCancel`), or connectionLost /
+ * connection / io (outcome unknown: the structure may or may not have changed).
+ *
+ * `approved`: the preview the user was shown (the whole `structurePreview()` result, as
+ * received: statements, notes, transactional). The backend compares it with the preview of
+ * the plan it makes now and, when they differ in any field (another statement, a warning
+ * that appeared, no longer all or nothing), runs nothing and rejects with invalid
+ * (`isStructureChanged`): the table changed since the preview, show the new one. Required
+ * with `confirmed` (a confirmed call without it is rejected with invalid). Without
+ * `confirmed` it may be left out for now, and the commit then runs unchecked against what
+ * was shown: the changes panel always sends it, and it then becomes mandatory.
  */
 export const structureApply = (
   workspaceId: string,
   object: ObjectRef,
   ops: AlterOp[],
   confirmed = false,
-) => invoke<StructureOutcome>("structure_apply", { workspaceId, object, ops, confirmed });
+  approved: StructurePreview | null = null,
+) => invoke<StructureOutcome>("structure_apply", { workspaceId, object, ops, confirmed, approved });
 
 /** The exact SQL that truncating or dropping the table would run; never executed. */
 export const tableActionPreview = (workspaceId: string, object: ObjectRef, action: TableAction) =>
@@ -499,6 +568,9 @@ export const windowMinimize = () => invoke<void>("window_minimize");
 export const windowToggleMaximize = () => invoke<boolean>("window_toggle_maximize");
 
 export const windowIsMaximized = () => invoke<boolean>("window_is_maximized");
+
+/** Whether the window is in full screen (macOS hides the traffic lights there). */
+export const windowIsFullscreen = () => invoke<boolean>("window_is_fullscreen");
 
 /** Starts moving the window with the pressed mouse button (toolbar drag area). */
 export const windowStartDrag = () => invoke<void>("window_start_drag");
