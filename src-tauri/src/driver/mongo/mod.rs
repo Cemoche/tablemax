@@ -30,6 +30,7 @@ use super::{
     AnySession, Canceller, ConnectParams, DbObject, ObjectKind, ObjectRef, RowCount, SessionBase,
 };
 use crate::error::{AppError, AppResult, ErrorKind};
+use crate::ssh::tunnel::SshTunnel;
 
 /// Lowest wire version the driver speaks: MongoDB 4.4.
 pub const MIN_WIRE_VERSION: i32 = 9;
@@ -73,14 +74,23 @@ fn selection_message(message: &str) -> String {
     }
 }
 
+/// The driver's "proxy host" is the SSH tunnel's local end (the only proxy this app ever
+/// gives it, see `options`): said as what the user set up.
+fn name_the_tunnel(message: &str) -> String {
+    message.replace(
+        "An error occurred when connecting to a proxy host",
+        "cannot connect through the SSH tunnel",
+    )
+}
+
 /// The message of a driver error without its debug wrapping (labels, sources).
 fn describe(e: &mongodb::error::Error) -> String {
     use mongodb::error::ErrorKind as K;
     match e.kind.as_ref() {
         K::Command(c) if c.code == UNAUTHORIZED => unauthorized_message(&c.message),
         K::Command(c) => format!("{} ({})", c.message, c.code_name),
-        K::ServerSelection { message, .. } => selection_message(message),
-        kind => kind.to_string(),
+        K::ServerSelection { message, .. } => name_the_tunnel(&selection_message(message)),
+        kind => name_the_tunnel(&kind.to_string()),
     }
 }
 
@@ -122,6 +132,7 @@ fn map_error(e: &mongodb::error::Error, connected: bool) -> AppError {
         | K::ServerSelection { .. }
         | K::ConnectionPoolCleared { .. }
         | K::DnsResolve { .. }
+        | K::ProxyConnect { .. }
         | K::Shutdown => network,
         _ => ErrorKind::Query,
     };
@@ -203,6 +214,7 @@ pub async fn connect_mongo(p: &ConnectParams) -> AppResult<AnySession> {
         read_scopes: Mutex::default(),
         plain: Mutex::default(),
         closed: AtomicBool::new(false),
+        _tunnel: p.tunnel.clone(),
     })))
 }
 
@@ -222,6 +234,9 @@ pub struct MongoSession {
     /// (`MongoSession::plain_collection`). It decides the default sort and how to count.
     plain: Mutex<HashMap<String, bool>>,
     closed: AtomicBool,
+    /// The SSH tunnel the client goes through: kept so that the tunnel's SOCKS end, which
+    /// the client dials at any time, stays this app's for as long as the client exists.
+    _tunnel: Option<Arc<SshTunnel>>,
 }
 
 struct MongoCanceller(Arc<Notify>);
@@ -483,6 +498,15 @@ mod tests {
             "cannot reach the server: I/O error: invalid peer certificate: UnknownIssuer"
         );
         assert_eq!(selection_message("no servers"), "no servers");
+        // Through SSH the driver's "proxy host" is the tunnel: the user set up no proxy.
+        let through_ssh = "Server selection timeout: No available servers. Topology: { Type: \
+                           Single, Servers: [ { Address: db:27017, Type: Unknown, Error: Kind: \
+                           An error occurred when connecting to a proxy host: Host unreachable, \
+                           labels: {}, source: None } ] }";
+        assert_eq!(
+            name_the_tunnel(&selection_message(through_ssh)),
+            "cannot reach the server: cannot connect through the SSH tunnel: Host unreachable"
+        );
         assert!(is_too_old(
             "Server at h:1 reports wire version 8, but this version of the MongoDB Rust \
              driver requires at least 9 (MongoDB 4.4)."

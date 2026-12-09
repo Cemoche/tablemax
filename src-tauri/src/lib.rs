@@ -8,6 +8,7 @@ pub mod history;
 pub mod import;
 pub mod manager;
 pub mod migrate;
+pub mod peer;
 pub mod private_fs;
 pub mod relay;
 pub mod safety;
