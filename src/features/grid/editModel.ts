@@ -8,6 +8,7 @@ import {
   cellEditability,
   isTruncated,
   readOnlyReason,
+  rowIdAt,
   rowKeyIssue,
   rowKeyOf,
 } from "./editing";
@@ -125,14 +126,15 @@ export function buildGridModel(
       (i): DisplayRow => ({ kind: "insert", tempId: i.tempId, values: i.values }),
     ),
     ...data.rows.map((r, index): DisplayRow => {
-      const key = info ? rowKeyOf(info, columns, r) : null;
+      const rowId = rowIdAt(data.rowIds, index);
+      const key = info ? rowKeyOf(info, columns, r, rowId) : null;
       const keyId = key ? rowKeyId(key) : null;
       return {
         kind: "row",
         index,
         key,
         keyId,
-        keyIssue: info && tableEditable ? rowKeyIssue(info, columns, r) : null,
+        keyIssue: info && tableEditable ? rowKeyIssue(info, columns, r, rowId) : null,
         deleted: keyId !== null && pending?.deletes[keyId] !== undefined,
         edit: keyId !== null ? (pending?.edits[keyId] ?? null) : null,
       };

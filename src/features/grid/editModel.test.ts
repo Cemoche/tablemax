@@ -115,6 +115,23 @@ test("read-only tables, locked grids and rows without a usable key", () => {
   expect(buildGridModel(data, null, undefined, false).cell(0, 3).editable).toBe(false);
 });
 
+test("a page's rowids complete the key of rows whose key holds NULL", () => {
+  const info = tableInfo({ rowKey: ["note"], primaryKey: ["note"], hasRowid: true });
+  const nul: CellValue = { t: "null" };
+  const data: ResultSet = { ...rs([row(1, nul), row(2)]), rowIds: { column: "rowid", values: [int(7), int(8)] } };
+  const m = model(data, info);
+  expect(m.rowKeyAt(0)).toEqual([
+    ["note", nul],
+    ["rowid", int(7)],
+  ]);
+  expect(m.rowKeyAt(1)).toEqual([["note", { t: "text", v: "n" }]]);
+  expect(m.cell(0, 3)).toMatchObject({ editable: true });
+  // Without rowids such a row stays read-only.
+  const plain = model(rs([row(1, nul)]), info);
+  expect(plain.rowKeyAt(0)).toBeNull();
+  expect(plain.cell(0, 3)).toMatchObject({ editable: false, reason: strings.grid.nullKey });
+});
+
 test("menu actions depend on the row and the cell", () => {
   const data = rs([row(1), row(2)]);
   s().setCell(T, obj, key(1), "note", { t: "null" }, row(1), names);

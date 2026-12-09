@@ -2,7 +2,7 @@
 // row, and how typed text becomes an EditValue. Pure functions (no store, no IPC).
 import { dict, hasKey } from "../../lib/records";
 import { strings } from "../../lib/strings";
-import type { CellValue, ColumnInfo, EditValue, RowKey, TableInfo } from "../../lib/types";
+import type { CellValue, ColumnInfo, EditValue, RowIds, RowKey, TableInfo } from "../../lib/types";
 import { cellContent } from "./cellContent";
 
 /** The loaded value is a preview: long text / JSON cut, or bytes beyond the preview. */
@@ -24,25 +24,43 @@ export function readOnlyReason(info: TableInfo): string | null {
   return null;
 }
 
+/** The rowid of a loaded row (`ResultSet.rowIds`), named as a RowKey gives it back. */
+export interface RowId {
+  column: string;
+  value: CellValue;
+}
+
+/** The rowid of page row `index`, when the page carries rowids. */
+export function rowIdAt(ids: RowIds | undefined, index: number): RowId | null {
+  const value = ids?.values[index];
+  return ids && value && value.t !== "null" ? { column: ids.column, value } : null;
+}
+
 /**
  * Why the row key of a loaded row cannot identify it (a NULL or truncated key value, a
- * key column missing from the result), or null when it can.
+ * key column missing from the result), or null when it can. A NULL key value is fine when
+ * the row's rowid is known (SQLite: `rowId`).
  */
-export function rowKeyIssue(info: TableInfo, columns: string[], row: CellValue[]): string | null {
+export function rowKeyIssue(info: TableInfo, columns: string[], row: CellValue[], rowId: RowId | null = null): string | null {
   if (!info.rowKey) return readOnlyReason(info);
   for (const name of info.rowKey) {
     const v = row[columns.indexOf(name)];
     if (!v) return strings.grid.readOnlyNoKey;
-    if (v.t === "null") return strings.grid.nullKey;
+    if (v.t === "null" && !rowId) return strings.grid.nullKey;
     if (isTruncated(v)) return strings.grid.truncatedKey;
   }
   return null;
 }
 
-/** The row key of a loaded row in row-key order, or null when it cannot identify the row. */
-export function rowKeyOf(info: TableInfo, columns: string[], row: CellValue[]): RowKey | null {
-  if (!info.rowKey || rowKeyIssue(info, columns, row) !== null) return null;
-  return info.rowKey.map((name) => [name, row[columns.indexOf(name)]]);
+/**
+ * The row key of a loaded row in row-key order, or null when it cannot identify the row.
+ * A key holding NULL ends with the row's rowid (`k IS NULL AND rowid = …` finds it).
+ */
+export function rowKeyOf(info: TableInfo, columns: string[], row: CellValue[], rowId: RowId | null = null): RowKey | null {
+  if (!info.rowKey || rowKeyIssue(info, columns, row, rowId) !== null) return null;
+  const key: RowKey = info.rowKey.map((name) => [name, row[columns.indexOf(name)]]);
+  if (rowId && key.some(([, v]) => v.t === "null")) key.push([rowId.column, rowId.value]);
+  return key;
 }
 
 export interface Editability {
