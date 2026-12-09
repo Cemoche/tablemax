@@ -7,8 +7,9 @@ export interface IndexDetails {
 }
 
 /**
- * The access method and the condition read from an index's `CREATE INDEX` text (PostgreSQL
- * and SQLite give one; MySQL and SQLite's automatic indexes do not). Only words outside
+ * The access method and the condition read from an index's `CREATE INDEX` text (PostgreSQL,
+ * SQLite and MySQL / MariaDB give one; SQLite's automatic indexes do not). A MySQL FULLTEXT or
+ * SPATIAL index has no `USING`: its type stays empty (the definition names its kind). Only words outside
  * quotes, identifiers (also SQLite's `[…]`), parentheses and comments count, so a column,
  * expression or comment saying "where" is never taken for the clause.
  */

@@ -1835,11 +1835,92 @@ export const strings = {
     unreadable: "This board could not be read.",
     loadFailed: (message: string) => `Could not load the board: ${message}`,
     saveFailed: (message: string) => `Could not save the board: ${message}`,
+    /** `board_save` got no answer in time (the change is given up). */
+    saveNoAnswer: (seconds: number) => `the board store did not answer within ${seconds} s`,
+    /** A save nobody waits for any more (its tab was closed or left): error kind `cancelled`. */
+    saveCancelled: "save cancelled",
     noWidgets: "This board has no widgets yet.",
     choose: "Select a board in the list.",
     /** A board tab on a connection without metrics boards (restored from another version or connection kind). */
     unavailable: "Metrics boards are not available on this connection.",
     closeTab: "Close tab",
+    /** The live board (features/boards/BoardTab): its bar, its banners. */
+    toolbar: "Board actions",
+    refreshAll: "Refresh All",
+    pause: "Pause",
+    resume: "Resume",
+    /** The layout lock: no handles, no gestures (the widgets keep refreshing). */
+    lock: "Lock layout",
+    unlock: "Unlock layout",
+    lockHint: "Lock the layout: widgets can no longer be moved or resized",
+    unlockHint: "Unlock the layout",
+    /** The board's state, next to its name. */
+    paused: "Paused",
+    /**
+     * How many widgets show a failure or a refusal, said once for the board (its frames
+     * carry their own message as plain text); "" when none.
+     */
+    problems: (failed: number, refused: number) => {
+      const widgets = (n: number) => (n === 1 ? "1 widget" : `${n.toLocaleString("en-US")} widgets`);
+      if (failed > 0 && refused > 0) return `${widgets(failed)} failed, ${refused.toLocaleString("en-US")} refused`;
+      if (failed > 0) return `${widgets(failed)} failed`;
+      return refused > 0 ? `${widgets(refused)} refused` : "";
+    },
+    /** A widget's refresh rate, in the confirmation of "confirm all queries". */
+    rateOff: "refresh off",
+    rateSeconds: (n: number) => `every ${n} s`,
+    rateMinutes: (n: number) => `every ${n} min`,
+    /** Which widget runs a query to confirm, and how often: "Orders today (every 5 s)". */
+    confirmWidget: (title: string, rate: string) => `${title} (${rate})`,
+    confirmWidgetSeparator: ", ",
+    /** Why Refresh, Refresh All or Pause cannot act now (their tooltip). */
+    off: {
+      notStarted: "The board is not started",
+      paused: "The board is paused",
+      connectionLost: "The connection was lost",
+      confirm: "The board waits for your confirmation",
+      refused: "Edit the query to run it again",
+      noWidgets: "This board has no widgets",
+    },
+    connectionLost: "Connection lost. The widgets are paused.",
+    retryConnection: "Retry",
+    /** Safe mode "confirm all queries": nothing runs before Start and its confirmation. */
+    confirmAll: "This connection confirms every query.",
+    confirmCount: (n: number) =>
+      n === 1 ? "1 query waits for your confirmation." : `${n.toLocaleString("en-US")} queries wait for your confirmation.`,
+    start: "Start",
+    /** The scrolling area of the widgets. */
+    widgetsLabel: "Widgets",
+    /** One widget's frame (features/boards/WidgetFrame). */
+    frame: {
+      /** A widget saved without a title. */
+      untitled: "Untitled widget",
+      actions: "Widget actions",
+      refresh: "Refresh",
+      refreshing: "Refreshing…",
+      loading: "Loading…",
+      /** The age of the value shown: "Updated just now", "Updated 12 s ago", "Updated 5 min ago". */
+      updatedNow: "Updated just now",
+      updatedSeconds: (n: number) => `Updated ${n} s ago`,
+      updatedMinutes: (n: number) => `Updated ${n} min ago`,
+      updatedHours: (n: number) => `Updated ${n} h ago`,
+      updatedDays: (n: number) => `Updated ${n} d ago`,
+      /** The tooltip of that line: how long the query took. */
+      took: (ms: number) => `Query took ${ms.toLocaleString("en-US")} ms`,
+      /** The value shown is older than the last try (which failed, was refused or waits). */
+      stale: "Stale",
+      staleSeparator: " · ",
+      failed: "Query failed:",
+      retry: "Retry",
+      /** That button's name (a board has one per failed widget, and its own Retry). */
+      retryWidget: (title: string) => `Retry ${title}`,
+      /** The backend refused the query (not a read): its reason follows. */
+      refused: "Query refused:",
+      refusedHint: "Edit the query to run it again.",
+      needsConfirm: "Waiting for confirmation",
+      /** The end of an error message cut to a bounded length. */
+      ellipsis: "…",
+    },
   },
   /** The Process List dialog (server sessions; plan process-list-01). */
   processes: {
@@ -2002,6 +2083,8 @@ export const strings = {
         "Only your own account is listed: this connection's account may not read the other accounts (on MySQL and MariaDB that takes SELECT on the mysql database).",
       rolesHidden: "Role memberships are not shown: this connection's account may not read them.",
       routinesHidden: "Privileges on routines are not shown: this connection's account may not read them.",
+      globalPrivilegesHidden:
+        "Global privileges are not shown: the server does not list those of a MariaDB role, so this role may hold more than what appears here.",
     },
     limitationOther: (key: string) => `Part of this information could not be read (${key}).`,
     detail: "Account details",
