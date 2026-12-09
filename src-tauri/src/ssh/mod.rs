@@ -4,3 +4,150 @@ pub mod known_hosts;
 pub mod socks;
 pub mod target;
 pub mod tunnel;
+
+use std::fs::File;
+use std::io::{self, Read};
+use std::path::Path;
+
+/// Reads the text file `path` (a private key, a `known_hosts`) through one handle, at most
+/// `max` bytes. Blocking: callers on the async runtime go through `spawn_blocking`.
+///
+/// The file is opened without blocking (Unix), so a FIFO put in its place is refused at
+/// once instead of waiting for a writer; then checked on that handle to be a regular file
+/// (not a FIFO, a directory or a device); a larger file is refused without being read
+/// whole. Symbolic links are followed: `~/.ssh` is often a set of links. A missing file is
+/// the open's `NotFound` error, for the caller to read as "nothing recorded" or not.
+pub(crate) fn read_text_file(path: &Path, max: u64) -> io::Result<String> {
+    let mut file = open_nonblocking(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    let mut bytes = Vec::new();
+    (&mut file).take(max + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("larger than {}", size_label(max)),
+        ));
+    }
+    // The same error as `std::fs::read_to_string`.
+    String::from_utf8(bytes).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "stream did not contain valid UTF-8",
+        )
+    })
+}
+
+/// `max` as an error says it: whole MiB when it is one, bytes otherwise.
+fn size_label(max: u64) -> String {
+    const MIB: u64 = 1024 * 1024;
+    if max >= MIB && max.is_multiple_of(MIB) {
+        format!("{} MiB", max / MIB)
+    } else {
+        format!("{max} bytes")
+    }
+}
+
+#[cfg(unix)]
+fn open_nonblocking(path: &Path) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+}
+
+/// Windows has no FIFO in the file system (named pipes live under `\\.\pipe\`, which a
+/// path in `~/.ssh` does not reach), and opening a directory there fails.
+#[cfg(not(unix))]
+fn open_nonblocking(path: &Path) -> io::Result<File> {
+    File::open(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_a_small_text_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f");
+        std::fs::write(&path, "line 1\nline 2\n").unwrap();
+        assert_eq!(read_text_file(&path, 64).unwrap(), "line 1\nline 2\n");
+        // Exactly at the bound is fine.
+        assert_eq!(read_text_file(&path, 14).unwrap().len(), 14);
+    }
+
+    #[test]
+    fn a_missing_file_is_not_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = read_text_file(&dir.path().join("absent"), 64).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::NotFound);
+    }
+
+    /// A file of several hundred MiB is refused after reading `max` + 1 bytes of it (the
+    /// file is sparse: nothing is written to disk).
+    #[test]
+    fn a_huge_file_is_refused_without_reading_it_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("huge");
+        File::create(&path)
+            .unwrap()
+            .set_len(512 * 1024 * 1024)
+            .unwrap();
+        let e = read_text_file(&path, 1024 * 1024).unwrap_err();
+        assert_eq!(e.to_string(), "larger than 1 MiB");
+        let e = read_text_file(&path, 10).unwrap_err();
+        assert_eq!(e.to_string(), "larger than 10 bytes");
+    }
+
+    #[test]
+    fn a_directory_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(read_text_file(dir.path(), 64).is_err());
+    }
+
+    #[test]
+    fn binary_content_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bin");
+        std::fs::write(&path, [0xff, 0xfe, 0x00]).unwrap();
+        let e = read_text_file(&path, 64).unwrap_err();
+        assert_eq!(e.to_string(), "stream did not contain valid UTF-8");
+    }
+
+    /// A FIFO nobody writes to is refused at once: reading it would wait forever.
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_is_refused_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fifo");
+        let c_path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: a valid NUL-terminated path; mkfifo only creates the node.
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(read_text_file(&path, 64).map_err(|e| e.to_string()));
+        });
+        let got = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("reading a FIFO must not block");
+        assert_eq!(got.unwrap_err(), "not a regular file");
+    }
+
+    /// A link to a file is read like the file (dotfiles managed with links).
+    #[cfg(unix)]
+    #[test]
+    fn a_symbolic_link_is_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        std::fs::write(&real, "text").unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert_eq!(read_text_file(&link, 64).unwrap(), "text");
+    }
+}

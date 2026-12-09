@@ -5481,6 +5481,7 @@ dependencies = [
  "aes",
  "async-trait",
  "cbc",
+ "data-encoding",
  "futures-util",
  "hmac",
  "json5",
