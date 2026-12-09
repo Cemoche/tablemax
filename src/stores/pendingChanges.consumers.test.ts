@@ -42,10 +42,15 @@ const workspace = (over: Partial<Workspace> = {}): Workspace => ({
 });
 const ws = () => useWorkspaces.getState().workspaces[0];
 const pending = () => usePendingChanges.getState();
-/** Two structure changes on t1's table. */
+/** Two structure changes on t1's table, their SQL shown (a commit goes out only then). */
 const draft = (tabId = "t1", object = obj) => {
   pending().editStructure(tabId, object, [], (d) => patchColumn(d, note, { nullable: false }));
   pending().editStructure(tabId, object, [], (d) => toggleDropColumn(d, "data"));
+  pending().reviewStructure(tabId, "w1", object, pending().structureList(tabId), {
+    statements: ["ALTER TABLE shown"],
+    transactional: true,
+    notes: [],
+  });
 };
 
 beforeEach(() => {
@@ -62,6 +67,7 @@ beforeEach(() => {
     epoch: {},
     revisions: {},
     structureCommits: {},
+    structureReviews: {},
   });
   useGridViews.setState({ views: {}, trails: {}, ahead: {} });
   useWorkspaces.setState({ workspaces: [workspace()], activeWorkspaceId: "w1", closeRequest: null, connectRequest: null });
