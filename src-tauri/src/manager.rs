@@ -26,9 +26,10 @@
 //! Lost browse connection (any workspace): once the session reports it lost, a call on it
 //! saw `ConnectionLost`, or its tunnel died, the next `browse()` rebuilds it (once per
 //! loss, under the workspace's reconnect lock); reads (`on_browse`) retry once on the new
-//! connection, writes never do.
+//! connection, writes never do. [`SessionManager::reconnect_workspace`] (the user's
+//! Reconnect) closes everything of a live workspace and goes through the same rebuild.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
@@ -45,6 +46,7 @@ use crate::driver::dml::{
     ApplyOutcome, RowChange, RowKey, STALE_ROW, build_cell_size, build_cell_value, build_change,
     render_preview, suggests_schema_change,
 };
+use crate::driver::cancel::StatementCancel;
 use crate::driver::graph::SchemaGraph;
 use crate::driver::meta::TableInfo;
 use crate::driver::query::{
@@ -76,6 +78,10 @@ use crate::value::{CellValue, MAX_EDIT_BYTES, filtered_count_cap};
 
 /// `changes_apply` while another commit of the same workspace is running.
 pub const COMMIT_ALREADY_RUNNING: &str = "a commit is already running in this workspace";
+/// `reconnect_workspace` while a grid commit of the workspace is running.
+pub const RECONNECT_DURING_COMMIT: &str = "a commit is running in this workspace";
+/// A grid commit, a second reconnect or a new SQL session while the workspace reconnects.
+pub const RECONNECT_RUNNING: &str = "the workspace is reconnecting";
 
 /// How often a pending cancel is re-sent while the statement is still running.
 pub const CANCEL_RESEND_INTERVAL: Duration = Duration::from_millis(100);
@@ -167,6 +173,11 @@ struct Workspace {
     table_info_gen: u64,
     /// The commit (`changes_apply`) in flight on `browse`, if any.
     applying: Option<Arc<ApplyCtl>>,
+    /// A user reconnect ([`SessionManager::reconnect_workspace`]) is in flight: checked with
+    /// `applying` under the state lock, so a commit and a reconnect never overlap.
+    reconnecting: bool,
+    /// The counts started with an id ([`SessionManager::table_count_with_id`]).
+    counts: Counts,
     /// PostgreSQL database chosen by `switch_database`. Kept apart from `config`
     /// (the saved connection's identity, which guards the keyring on reconnect) and
     /// applied to the browse connection and to every SQL session opened afterwards.
@@ -216,6 +227,107 @@ impl Drop for EndApply<'_> {
             ws.applying = None;
         }
     }
+}
+
+/// Clears the workspace's `reconnecting` flag when its reconnect ends (also on error, panic
+/// or drop).
+struct EndReconnect<'a> {
+    mgr: &'a SessionManager,
+    workspace_id: &'a str,
+}
+
+impl Drop for EndReconnect<'_> {
+    fn drop(&mut self) {
+        if let Some(ws) = self.mgr.state().workspaces.get_mut(self.workspace_id) {
+            ws.reconnecting = false;
+        }
+    }
+}
+
+/// How many ids [`Counts::cancelled_early`] keeps.
+const EARLY_CANCELS_KEPT: usize = 32;
+
+/// The running counts of a workspace that can be stopped, by id.
+#[derive(Default)]
+struct Counts {
+    running: HashMap<String, Arc<CountCtl>>,
+    /// Ids cancelled before their count was installed: the cancel and the count are two
+    /// commands, and the cancel can overtake the count. Such a count stops at once. The
+    /// oldest go first.
+    cancelled_early: VecDeque<String>,
+}
+
+/// Control flags of one count started with an id, installed in its workspace while it runs.
+#[derive(Default)]
+struct CountCtl {
+    /// The count's statement: the driver arms it only while the statement holds the
+    /// browse connection alone (`Session::query_cancellable`).
+    cancel: StatementCancel,
+    /// The count returned.
+    finished: AtomicBool,
+    /// A cancel loop is re-sending cancels for this count.
+    cancelling: AtomicBool,
+}
+
+fn count_cancelled() -> AppError {
+    AppError::new(ErrorKind::Cancelled, "count cancelled")
+}
+
+/// Marks the count finished and uninstalls its ctl (also on error, panic or drop).
+struct EndCount<'a> {
+    mgr: &'a SessionManager,
+    workspace_id: &'a str,
+    id: &'a str,
+    ctl: Arc<CountCtl>,
+}
+
+impl Drop for EndCount<'_> {
+    fn drop(&mut self) {
+        self.ctl.finished.store(true, SeqCst);
+        if let Some(ws) = self.mgr.state().workspaces.get_mut(self.workspace_id)
+            && ws
+                .counts
+                .running
+                .get(self.id)
+                .is_some_and(|c| Arc::ptr_eq(c, &self.ctl))
+        {
+            ws.counts.running.remove(self.id);
+        }
+    }
+}
+
+/// Calls `send` (a cancel, when there is something to cancel) every
+/// [`CANCEL_RESEND_INTERVAL`] until `finished`, for at most [`CANCEL_TIMEOUT`]. `Ok` once
+/// finished; at the deadline the work still runs, so it is an error: the last cancel error
+/// if any, else Connection [`CANCEL_TIMED_OUT`].
+async fn resend_cancel<F, Fut>(finished: &AtomicBool, send: F) -> AppResult<()>
+where
+    F: Fn() -> Fut,
+    Fut: Future<Output = AppResult<()>>,
+{
+    let deadline = Instant::now() + CANCEL_TIMEOUT;
+    let mut last_err = None;
+    while !finished.load(SeqCst) {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(
+                last_err.unwrap_or_else(|| AppError::new(ErrorKind::Connection, CANCEL_TIMED_OUT))
+            );
+        }
+        last_err = match tokio::time::timeout(deadline - now, send()).await {
+            Ok(Ok(())) => None,
+            Ok(Err(e)) => Some(e),
+            Err(_) => Some(AppError::new(
+                ErrorKind::Connection,
+                "cancel request timed out",
+            )),
+        };
+        let next = (now + CANCEL_RESEND_INTERVAL).min(deadline);
+        while !finished.load(SeqCst) && Instant::now() < next {
+            tokio::time::sleep(POLL).await;
+        }
+    }
+    Ok(())
 }
 
 /// A workspace's reconnect parameters (held secrets are copies, dropped after use).
@@ -1198,6 +1310,8 @@ impl SessionManager {
                 table_info: HashMap::new(),
                 table_info_gen: 0,
                 applying: None,
+                reconnecting: false,
+                counts: Counts::default(),
                 database: None,
                 traffic,
                 measured,
@@ -1253,6 +1367,98 @@ impl SessionManager {
             t.close().await;
         }
         first_err.map_or(Ok(()), Err)
+    }
+
+    /// Reconnect (#123): drops every connection of the workspace and opens new ones with
+    /// the parameters it was opened with, under the same workspace id. Its transfer jobs are
+    /// cancelled first (as on a close); then its SQL sessions are closed, running batches
+    /// cancelled first (a query tab opens a new session at its next run), and the browse
+    /// query in flight is cancelled, all at once within their bounds as in
+    /// [`Self::close_workspace`]; then the SSH tunnel is closed. The browse
+    /// connection is then rebuilt as after a lost connection ([`Self::browse_any`]): a new
+    /// tunnel (the host key confirmed at opening must still match), the held secrets or the
+    /// keyring (only while the saved connection keeps the workspace's identity), the
+    /// switched-to database. The opened config stays, and with it the workspace's safe mode
+    /// (a loosening saved since still waits for the next open). Table metadata and
+    /// completion catalogs are dropped.
+    ///
+    /// Refused with `Invalid` ([`RECONNECT_DURING_COMMIT`]) while a grid commit runs, and
+    /// ([`RECONNECT_RUNNING`]) while another reconnect of the workspace runs, before anything
+    /// is closed. Until it returns, grid commits and new SQL sessions of the workspace are
+    /// refused ([`RECONNECT_RUNNING`]): one could otherwise go through the old tunnel and be
+    /// cut mid-transaction. On failure the workspace stays open with a lost browse connection
+    /// (the next call retries), as after a lost connection.
+    pub async fn reconnect_workspace(&self, workspace_id: &str) -> AppResult<WorkspaceInfo> {
+        let (sessions, browse, slot) = {
+            let mut guard = self.state();
+            let st = &mut *guard;
+            let ws = st
+                .workspaces
+                .get_mut(workspace_id)
+                .ok_or_else(|| workspace_not_found(workspace_id))?;
+            if ws.applying.is_some() {
+                return Err(AppError::new(ErrorKind::Invalid, RECONNECT_DURING_COMMIT));
+            }
+            if ws.reconnecting {
+                return Err(AppError::new(ErrorKind::Invalid, RECONNECT_RUNNING));
+            }
+            ws.reconnecting = true;
+            ws.browse_lost = true;
+            ws.table_info.clear();
+            ws.table_info_gen += 1;
+            let ids = std::mem::take(&mut ws.sql_sessions);
+            let (browse, slot) = (ws.browse.clone(), ws.tunnel.clone());
+            let sessions: Vec<_> = ids.iter().filter_map(|id| st.sessions.remove(id)).collect();
+            (sessions, browse, slot)
+        };
+        let _end = EndReconnect {
+            mgr: self,
+            workspace_id,
+        };
+        self.catalogs.invalidate(workspace_id);
+        // Their connections go through the tunnel closed below.
+        self.transfers.cancel_workspace(workspace_id).await;
+        // Concurrently, as in `close_workspace`: N stuck sessions cost one cancel bound and
+        // one close bound. The old browse connection is only cancelled here: `browse_any`
+        // closes it once the new one is in place.
+        let mut closing = JoinSet::new();
+        for s in sessions {
+            closing.spawn(async move {
+                let _ = shutdown_sql(&s).await;
+            });
+        }
+        closing.spawn(async move {
+            let _ = tokio::time::timeout(CANCEL_TIMEOUT, browse.base().canceller().cancel()).await;
+        });
+        while closing.join_next().await.is_some() {}
+        {
+            // Left in its slot, dead: `browse_any` replaces it (`revive_tunnel`).
+            let current = slot.lock().await;
+            if let Some(t) = current.as_ref() {
+                t.close().await;
+            }
+        }
+        let browse = self.browse_any(workspace_id).await?;
+        let (config, switched) = {
+            let st = self.state();
+            let ws = st
+                .workspaces
+                .get(workspace_id)
+                .ok_or_else(|| workspace_not_found(workspace_id))?;
+            (ws.config.clone(), ws.database.clone())
+        };
+        let database = match switched {
+            Some(db) => Some(db),
+            None => opened_database(&config, &browse).await,
+        };
+        Ok(WorkspaceInfo {
+            workspace_id: workspace_id.to_string(),
+            connection_id: config.id.clone(),
+            dialect: browse.sql().ok().map(|s| s.dialect()),
+            capabilities: workspace_capabilities(&config),
+            server_version: browse.base().server_version(),
+            database,
+        })
     }
 
     /// The workspace's current SSH tunnel (tests: simulate a dropped SSH connection).
@@ -1560,7 +1766,8 @@ impl SessionManager {
     /// workspace's effective mode wants confirmed is refused with `ConfirmationRequired`
     /// (message: the change indices, `"0,1"`) before anything else: nothing is built or
     /// run. One commit per workspace at a time: a second one is refused with `Invalid`
-    /// ([`COMMIT_ALREADY_RUNNING`]) and leaves the running one (and its cancel) alone.
+    /// ([`COMMIT_ALREADY_RUNNING`]) and leaves the running one (and its cancel) alone; so is
+    /// one while the workspace reconnects ([`RECONNECT_RUNNING`]).
     pub async fn changes_apply(
         &self,
         workspace_id: &str,
@@ -1589,6 +1796,9 @@ impl SessionManager {
                 .ok_or_else(|| workspace_not_found(workspace_id))?;
             if ws.applying.is_some() {
                 return Err(AppError::new(ErrorKind::Invalid, COMMIT_ALREADY_RUNNING));
+            }
+            if ws.reconnecting {
+                return Err(AppError::new(ErrorKind::Invalid, RECONNECT_RUNNING));
             }
             ws.applying = Some(ctl.clone());
         }
@@ -1623,8 +1833,8 @@ impl SessionManager {
     /// transaction starts, or the running statement (e.g. waiting for a row lock) is
     /// interrupted and everything is rolled back. Re-sends the cancel every
     /// [`CANCEL_RESEND_INTERVAL`] until the commit returns, for at most
-    /// [`CANCEL_TIMEOUT`]; returns once the commit ended (or at the deadline, with the
-    /// last canceller error if any).
+    /// [`CANCEL_TIMEOUT`]; `Ok` once the commit ended, an error when it still runs at the
+    /// deadline (the last canceller error, else Connection [`CANCEL_TIMED_OUT`]).
     pub async fn changes_cancel(&self, workspace_id: &str) -> AppResult<()> {
         let ctl = self
             .state()
@@ -1640,29 +1850,14 @@ impl SessionManager {
         if ctl.cancelling.swap(true, SeqCst) {
             return Ok(());
         }
-        let deadline = Instant::now() + CANCEL_TIMEOUT;
-        let mut last_err = None;
-        while !ctl.finished.load(SeqCst) {
-            let now = Instant::now();
-            if now >= deadline {
-                return last_err.map_or(Ok(()), Err);
+        let ctl = &*ctl;
+        resend_cancel(&ctl.finished, move || async move {
+            match ctl.canceller() {
+                Some(canceller) => canceller.cancel().await,
+                None => Ok(()),
             }
-            if let Some(canceller) = ctl.canceller() {
-                last_err = match tokio::time::timeout(deadline - now, canceller.cancel()).await {
-                    Ok(Ok(())) => None,
-                    Ok(Err(e)) => Some(e),
-                    Err(_) => Some(AppError::new(
-                        ErrorKind::Connection,
-                        "cancel request timed out",
-                    )),
-                };
-            }
-            let next = (now + CANCEL_RESEND_INTERVAL).min(deadline);
-            while !ctl.finished.load(SeqCst) && Instant::now() < next {
-                tokio::time::sleep(POLL).await;
-            }
-        }
-        Ok(())
+        })
+        .await
     }
 
     /// The whole value of one cell (text and JSON never cut; bytes stay a preview), found
@@ -1709,7 +1904,40 @@ impl SessionManager {
         combine: FilterCombine,
         exact_threshold: u64,
     ) -> AppResult<RowCount> {
+        self.table_count_with_id(workspace_id, obj, filters, combine, exact_threshold, None)
+            .await
+    }
+
+    /// [`Self::table_count`]; with a `count_id` (unique in the workspace while it runs),
+    /// [`Self::table_count_cancel`] can stop it: it then fails with `Cancelled`. A count
+    /// whose id was cancelled before it started fails with `Cancelled` at once; an id
+    /// already running is `Invalid`.
+    pub async fn table_count_with_id(
+        &self,
+        workspace_id: &str,
+        obj: &ObjectRef,
+        filters: &[Filter],
+        combine: FilterCombine,
+        exact_threshold: u64,
+        count_id: Option<&str>,
+    ) -> AppResult<RowCount> {
+        let ctl = match count_id {
+            Some(id) => Some(self.begin_count(workspace_id, id)?),
+            None => None,
+        };
+        let _end = count_id.zip(ctl.clone()).map(|(id, ctl)| EndCount {
+            mgr: self,
+            workspace_id,
+            id,
+            ctl,
+        });
+        let ctl = ctl.as_deref();
         if filters.is_empty() {
+            // The engine's estimate or a count below the threshold: only a cancel that
+            // came first stops it.
+            if ctl.is_some_and(|c| c.cancel.is_requested()) {
+                return Err(count_cancelled());
+            }
             return self
                 .on_browse_any(workspace_id, |b| async move {
                     b.base().count_rows(obj, exact_threshold).await
@@ -1722,8 +1950,78 @@ impl SessionManager {
             let info = info.clone();
             async move {
                 let stmt = build_filtered_count(browse.dialect(), &info, filters, combine, cap)?;
-                read_count(&browse.query(&stmt).await?, cap)
+                let rs = match ctl {
+                    Some(ctl) => browse.query_cancellable(&stmt, &ctl.cancel).await?,
+                    None => browse.query(&stmt).await?,
+                };
+                read_count(&rs, cap)
             }
+        })
+        .await
+    }
+
+    /// Installs the ctl of count `id` in the workspace (see [`Self::table_count_with_id`]).
+    fn begin_count(&self, workspace_id: &str, id: &str) -> AppResult<Arc<CountCtl>> {
+        let mut st = self.state();
+        let counts = &mut st
+            .workspaces
+            .get_mut(workspace_id)
+            .ok_or_else(|| workspace_not_found(workspace_id))?
+            .counts;
+        if let Some(at) = counts.cancelled_early.iter().position(|c| c == id) {
+            counts.cancelled_early.remove(at);
+            return Err(count_cancelled());
+        }
+        if counts.running.contains_key(id) {
+            return Err(AppError::new(
+                ErrorKind::Invalid,
+                "a count with this id is already running",
+            ));
+        }
+        let ctl = Arc::new(CountCtl::default());
+        counts.running.insert(id.to_string(), ctl.clone());
+        Ok(ctl)
+    }
+
+    /// Stops the count started with `count_id` ([`Self::table_count_with_id`]): a filtered
+    /// count does not start its statement, or the statement is interrupted on the browse
+    /// connection (which stays usable), and the count fails with `Cancelled`; an unfiltered
+    /// one only stops before it starts. The driver interrupts the count's statement and
+    /// nothing else: its cancel is only armed while the statement holds the connection
+    /// alone (after a commit or a page it waited behind) and is never sent once the
+    /// statement returned (`Session::query_cancellable`). Re-sent every
+    /// [`CANCEL_RESEND_INTERVAL`] while armed, until the count returns, for at most
+    /// [`CANCEL_TIMEOUT`]: an error when it still runs then (e.g. still queued behind a
+    /// commit; it stops once it gets the connection). An id that is not running is
+    /// remembered (the cancel may have overtaken its count) and `Ok`.
+    pub async fn table_count_cancel(&self, workspace_id: &str, count_id: &str) -> AppResult<()> {
+        let ctl = {
+            let mut st = self.state();
+            let counts = &mut st
+                .workspaces
+                .get_mut(workspace_id)
+                .ok_or_else(|| workspace_not_found(workspace_id))?
+                .counts;
+            match counts.running.get(count_id) {
+                Some(ctl) => ctl.clone(),
+                None => {
+                    if !counts.cancelled_early.iter().any(|c| c == count_id) {
+                        if counts.cancelled_early.len() == EARLY_CANCELS_KEPT {
+                            counts.cancelled_early.pop_front();
+                        }
+                        counts.cancelled_early.push_back(count_id.to_string());
+                    }
+                    return Ok(());
+                }
+            }
+        };
+        ctl.cancel.request();
+        if ctl.cancelling.swap(true, SeqCst) {
+            return Ok(());
+        }
+        let ctl = &*ctl;
+        resend_cancel(&ctl.finished, move || async move {
+            ctl.cancel.send().await.map(|_| ())
         })
         .await
     }
@@ -1774,13 +2072,21 @@ impl SessionManager {
     /// close after this check cancels the job.
     pub async fn open_job_session(&self, workspace_id: &str) -> AppResult<Arc<dyn Session>> {
         let session = self.connect_sql(workspace_id, None).await?;
-        let open = self.state().workspaces.contains_key(workspace_id);
-        if open {
-            Ok(session)
-        } else {
+        let refused = match self.state().workspaces.get(workspace_id) {
             // Closed while we were connecting: the job must not get a live connection.
-            let _ = session.close().await;
-            Err(workspace_not_found(workspace_id))
+            None => Some(workspace_not_found(workspace_id)),
+            // It may have gone through the tunnel the reconnect is closing.
+            Some(ws) if ws.reconnecting => {
+                Some(AppError::new(ErrorKind::Invalid, RECONNECT_RUNNING))
+            }
+            Some(_) => None,
+        };
+        match refused {
+            None => Ok(session),
+            Some(e) => {
+                let _ = close_bounded(AnySession::Sql(session)).await;
+                Err(e)
+            }
         }
     }
 
@@ -1828,25 +2134,30 @@ impl SessionManager {
         session: Arc<dyn Session>,
     ) -> AppResult<String> {
         let id = uuid::Uuid::new_v4().to_string();
-        let registered = {
+        let refused = {
             let mut guard = self.state();
             let st = &mut *guard;
             match st.workspaces.get_mut(workspace_id) {
+                // It may have gone through the tunnel the reconnect is closing.
+                Some(ws) if ws.reconnecting => {
+                    Some(AppError::new(ErrorKind::Invalid, RECONNECT_RUNNING))
+                }
                 Some(ws) => {
                     ws.sql_sessions.push(id.clone());
                     let entry = Arc::new(SqlSession::new(workspace_id, session.clone()));
                     st.sessions.insert(id.clone(), entry);
-                    true
+                    None
                 }
-                None => false,
+                // The workspace was closed while we were connecting.
+                None => Some(workspace_not_found(workspace_id)),
             }
         };
-        if registered {
-            Ok(id)
-        } else {
-            // The workspace was closed while we were connecting.
-            let _ = close_bounded(AnySession::Sql(session)).await;
-            Err(workspace_not_found(workspace_id))
+        match refused {
+            None => Ok(id),
+            Some(e) => {
+                let _ = close_bounded(AnySession::Sql(session)).await;
+                Err(e)
+            }
         }
     }
 
@@ -2767,6 +3078,334 @@ mod tests {
         );
     }
 
+    /// Reconnect (#123): same workspace id, new browse connection, SQL sessions closed (a
+    /// query tab opens a new one at its next run), table metadata dropped.
+    #[tokio::test]
+    async fn reconnect_workspace_reopens_its_connections_in_place() {
+        let fx = fixture();
+        let ws = sqlite_ws(&fx).await;
+        let id = ws.workspace_id.as_str();
+        let before = fx.mgr.browse(id).await.unwrap();
+        let sid = fx.mgr.open_sql_session(id).await.unwrap();
+        fx.mgr
+            .table_info(id, &obj(Some("main"), "items"))
+            .await
+            .unwrap();
+
+        let info = fx.mgr.reconnect_workspace(id).await.unwrap();
+        assert_eq!(info.workspace_id, ws.workspace_id);
+        assert_eq!(info.connection_id, ws.connection_id);
+        assert_eq!(info.dialect, Some(Dialect::Sqlite));
+        assert_eq!(info.capabilities, ws.capabilities);
+        assert!(!info.server_version.is_empty());
+
+        assert!(before.is_lost(), "the old browse connection is closed");
+        let after = fx.mgr.browse(id).await.unwrap();
+        assert!(!Arc::ptr_eq(&before, &after));
+        let objs = after.list_objects(None).await.unwrap();
+        assert!(objs.iter().any(|o| o.name == "items"), "{objs:?}");
+        let err = fx
+            .mgr
+            .execute_batch(&sid, sql(&["select 1"]), false, |_| {})
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::NotFound);
+        {
+            let st = fx.mgr.state();
+            assert!(st.workspaces[id].sql_sessions.is_empty());
+            assert!(st.workspaces[id].table_info.is_empty());
+            assert!(!st.sessions.contains_key(&sid));
+        }
+        let fresh = fx.mgr.open_sql_session(id).await.unwrap();
+        let c = Collector::new();
+        fx.mgr
+            .execute_batch(&fresh, sql(&["select 1"]), false, c.sink())
+            .await
+            .unwrap();
+        assert_eq!(c.all(), ["started0", "finished0", "batch:false"]);
+        assert_eq!(
+            fx.mgr.reconnect_workspace("nope").await.unwrap_err().kind,
+            ErrorKind::NotFound
+        );
+    }
+
+    /// A batch running when the workspace reconnects is cancelled first, not left behind.
+    #[tokio::test]
+    async fn reconnect_workspace_cancels_a_running_batch_first() {
+        let fx = fixture();
+        let ws = sqlite_ws(&fx).await;
+        let sid = fx.mgr.open_sql_session(&ws.workspace_id).await.unwrap();
+        let mut c = Collector::new();
+        let sink = c.sink();
+        let (mgr, s) = (fx.mgr.clone(), sid.clone());
+        let batch = tokio::spawn(async move {
+            mgr.execute_batch(&s, sql(&[INFINITE_CTE, "select 2"]), false, sink)
+                .await
+        });
+        c.wait_for("started0").await;
+        tokio::time::timeout(WAIT, fx.mgr.reconnect_workspace(&ws.workspace_id))
+            .await
+            .expect("reconnect timed out")
+            .unwrap();
+        tokio::time::timeout(WAIT, batch)
+            .await
+            .expect("batch did not stop")
+            .unwrap()
+            .unwrap();
+        assert_eq!(c.all(), ["started0", "failed0:Cancelled", "batch:true"]);
+    }
+
+    /// A grid commit's outcome must never become unknown because of a reconnect: refused,
+    /// and nothing is closed.
+    #[tokio::test]
+    async fn reconnect_workspace_is_refused_while_a_commit_runs() {
+        let fx = fixture();
+        let ws = sqlite_ws(&fx).await.workspace_id;
+        let before = fx.mgr.browse(&ws).await.unwrap();
+        let sid = fx.mgr.open_sql_session(&ws).await.unwrap();
+        let running = Arc::new(ApplyCtl::default());
+        fx.mgr.state().workspaces.get_mut(&ws).unwrap().applying = Some(running.clone());
+        let e = fx.mgr.reconnect_workspace(&ws).await.unwrap_err();
+        assert_eq!(
+            (e.kind, e.message.as_str()),
+            (ErrorKind::Invalid, RECONNECT_DURING_COMMIT)
+        );
+        assert!(!before.is_lost());
+        assert!(Arc::ptr_eq(&before, &fx.mgr.browse(&ws).await.unwrap()));
+        let c = Collector::new();
+        fx.mgr
+            .execute_batch(&sid, sql(&["select 1"]), false, c.sink())
+            .await
+            .unwrap();
+        assert_eq!(c.all(), ["started0", "finished0", "batch:false"]);
+    }
+
+    /// The guard holds both ways: while a reconnect runs (kept busy here by a statement that
+    /// ignores cancellation), a grid commit is refused and writes nothing, and so are a
+    /// second reconnect and a new SQL session. Once it ends, all of them work again.
+    #[tokio::test]
+    async fn a_commit_during_a_reconnect_is_refused_and_writes_nothing() {
+        use crate::driver::dml::{EditValue, RowChange, RowKey};
+        let fx = fixture();
+        let (sid, _) = stubborn_session(&fx, Duration::from_millis(1500)).await;
+        let ws = fx.mgr.state().workspaces.keys().next().unwrap().clone();
+        let mut c = Collector::new();
+        let sink = c.sink();
+        let (mgr, s) = (fx.mgr.clone(), sid.clone());
+        let batch =
+            tokio::spawn(async move { mgr.execute_batch(&s, sql(&["slow"]), false, sink).await });
+        c.wait_for("started0").await;
+        let reconnect = {
+            let (mgr, ws) = (fx.mgr.clone(), ws.clone());
+            tokio::spawn(async move { mgr.reconnect_workspace(&ws).await })
+        };
+        tokio::time::timeout(WAIT, async {
+            while !fx.mgr.state().workspaces[&ws].reconnecting {
+                tokio::time::sleep(POLL).await;
+            }
+        })
+        .await
+        .expect("the reconnect started");
+
+        let items = obj(Some("main"), "items");
+        let changes = [RowChange::Update {
+            key: RowKey(vec![("id".into(), CellValue::Int(1))]),
+            set: vec![("name".into(), EditValue::Text("z".into()))],
+        }];
+        let e = fx
+            .mgr
+            .changes_apply(&ws, &items, &changes, true)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (e.kind, e.message.as_str()),
+            (ErrorKind::Invalid, RECONNECT_RUNNING)
+        );
+        assert!(fx.mgr.state().workspaces[&ws].applying.is_none());
+        let e = fx.mgr.reconnect_workspace(&ws).await.unwrap_err();
+        assert_eq!(
+            (e.kind, e.message.as_str()),
+            (ErrorKind::Invalid, RECONNECT_RUNNING)
+        );
+        let e = fx.mgr.open_sql_session(&ws).await.unwrap_err();
+        assert_eq!(
+            (e.kind, e.message.as_str()),
+            (ErrorKind::Invalid, RECONNECT_RUNNING)
+        );
+        assert!(fx.mgr.state().workspaces[&ws].sql_sessions.is_empty());
+        // Nor a transfer job's connection.
+        let e = fx.mgr.open_job_session(&ws).await.err().unwrap();
+        assert_eq!(
+            (e.kind, e.message.as_str()),
+            (ErrorKind::Invalid, RECONNECT_RUNNING)
+        );
+
+        tokio::time::timeout(WAIT, reconnect)
+            .await
+            .expect("reconnect timed out")
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(WAIT, batch)
+            .await
+            .expect("batch did not stop")
+            .unwrap()
+            .unwrap();
+        assert!(!fx.mgr.state().workspaces[&ws].reconnecting);
+        // Nothing of the refused commit was written.
+        let rows = fx
+            .mgr
+            .table_page(&ws, &page(items.clone(), vec![]))
+            .await
+            .unwrap()
+            .rows;
+        assert_eq!(rows[0][1], CellValue::Text("a".into()));
+        // After the reconnect: a commit runs again.
+        let o = fx
+            .mgr
+            .changes_apply(&ws, &items, &changes, true)
+            .await
+            .unwrap();
+        assert!(o.applied, "{o:?}");
+    }
+
+    /// A reconnect closes the workspace's SQL sessions all at once, as a close does: two
+    /// stuck ones cost one cancel bound and one close bound, not one each. (The stub's
+    /// rebuild is refused at once, a Redis connection without its driver, so the time
+    /// measured is the close phase.)
+    #[tokio::test(start_paused = true)]
+    async fn reconnect_closes_its_sessions_concurrently() {
+        let fx = fixture();
+        let stuck = || Arc::new(StubbornSession::new(HOUR, Duration::ZERO, Arc::default()));
+        insert_stub_workspace(&fx.mgr, "w-stub", stuck());
+        fx.mgr.state().workspaces.get_mut("w-stub").unwrap().config = redis_cfg();
+        let mut sids = Vec::new();
+        for _ in 0..2 {
+            let sid = fx
+                .mgr
+                .register_sql_session("w-stub", stuck())
+                .await
+                .unwrap();
+            let mut c = Collector::new();
+            let sink = c.sink();
+            let (mgr, s) = (fx.mgr.clone(), sid.clone());
+            tokio::spawn(async move { mgr.execute_batch(&s, sql(&["a"]), false, sink).await });
+            c.wait_for("started0").await;
+            sids.push(sid);
+        }
+        let start = Instant::now();
+        let e = fx.mgr.reconnect_workspace("w-stub").await.unwrap_err();
+        let took = start.elapsed();
+        assert!(took <= CANCEL_TIMEOUT + CLOSE_TIMEOUT + SLACK, "{took:?}");
+        assert_eq!(e.kind, ErrorKind::Invalid, "{}", e.message);
+        for sid in sids {
+            assert_eq!(
+                fx.mgr.cancel(&sid).await.unwrap_err().kind,
+                ErrorKind::NotFound
+            );
+        }
+    }
+
+    /// A key-value (Redis) workspace takes the same path: while its driver cannot connect
+    /// the reconnect is refused cleanly, the workspace left open as after a lost connection
+    /// (flag cleared, the next attempt gets the same answer) and closable.
+    #[tokio::test]
+    async fn a_redis_workspace_reconnect_is_refused_cleanly() {
+        let fx = fixture();
+        meta_workspace(&fx, "r1");
+        fx.mgr.state().workspaces.get_mut("r1").unwrap().config = redis_cfg();
+        let e = fx.mgr.reconnect_workspace("r1").await.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Invalid, "{}", e.message);
+        {
+            let st = fx.mgr.state();
+            assert!(!st.workspaces["r1"].reconnecting);
+            assert!(st.workspaces["r1"].browse_lost);
+        }
+        let again = fx.mgr.reconnect_workspace("r1").await.unwrap_err();
+        assert_eq!(again.message, e.message);
+        fx.mgr.close_workspace("r1").await.unwrap();
+    }
+
+    /// The workspace's transfer jobs go through the connections a reconnect closes: they
+    /// are cancelled first, as on a close; another workspace's job keeps running.
+    #[tokio::test]
+    async fn reconnect_workspace_cancels_its_transfers() {
+        use crate::transfer::jobs::JobKind;
+        let fx = fixture();
+        let ws = sqlite_ws(&fx).await;
+        let other = sqlite_ws(&fx).await;
+        let transfers = fx.mgr.transfers();
+        let mine = transfers.begin(&ws.workspace_id, JobKind::Import).unwrap();
+        let theirs = transfers
+            .begin(&other.workspace_id, JobKind::Export)
+            .unwrap();
+        let mine_job = Arc::clone(&mine);
+        // The job ends once it sees its cancel, as a running import would.
+        let runner = tokio::spawn(async move {
+            while !mine.is_cancelled() {
+                tokio::time::sleep(POLL).await;
+            }
+            drop(mine);
+        });
+        fx.mgr.reconnect_workspace(&ws.workspace_id).await.unwrap();
+        assert!(mine_job.is_cancelled());
+        assert!(mine_job.is_finished(), "the reconnect waited for the job");
+        assert!(
+            !theirs.is_cancelled(),
+            "another workspace's job keeps running"
+        );
+        runner.await.unwrap();
+    }
+
+    /// A failed reconnect clears its flag too: the next one is not refused as running.
+    #[tokio::test]
+    async fn a_failed_reconnect_does_not_block_the_next_one() {
+        let fx = fixture();
+        let ws = sqlite_ws(&fx).await.workspace_id;
+        // A SQLite file that is gone: the rebuild fails (NotFound).
+        let gone = fx._dir.path().join("gone.db");
+        fx.mgr
+            .state()
+            .workspaces
+            .get_mut(&ws)
+            .unwrap()
+            .config
+            .sqlite_path = Some(gone.to_string_lossy().into_owned());
+        assert!(fx.mgr.reconnect_workspace(&ws).await.is_err());
+        assert!(!fx.mgr.state().workspaces[&ws].reconnecting);
+        let e = fx.mgr.reconnect_workspace(&ws).await.unwrap_err();
+        assert_ne!(e.message, RECONNECT_RUNNING);
+    }
+
+    /// The workspace keeps the config it was opened with, so its safe mode: a loosening
+    /// saved since waits for the next open (Ruling R16), a reconnect is not one.
+    #[tokio::test]
+    async fn reconnect_workspace_keeps_the_opened_safe_mode() {
+        let fx = fixture();
+        let mut prod = sqlite_cfg(&fx);
+        prod.env_tag = EnvTag::Prod;
+        let saved = fx.mgr.save_connection(prod, None, None).await.unwrap();
+        let ws = fx
+            .mgr
+            .open_workspace(&saved.id, None, None, None)
+            .await
+            .unwrap();
+        let mut loosened = saved.clone();
+        loosened.env_tag = EnvTag::Local;
+        fx.mgr.save_connection(loosened, None, None).await.unwrap();
+
+        fx.mgr.reconnect_workspace(&ws.workspace_id).await.unwrap();
+        let sid = fx.mgr.open_sql_session(&ws.workspace_id).await.unwrap();
+        let e = fx
+            .mgr
+            .execute_batch(&sid, sql(&["UPDATE items SET name = 'z'"]), false, |_| {})
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (e.kind, e.message.as_str()),
+            (ErrorKind::ConfirmationRequired, "0")
+        );
+    }
+
     #[tokio::test]
     async fn close_sql_session_removes_only_that_session() {
         let fx = fixture();
@@ -3137,6 +3776,8 @@ mod tests {
                 table_info: HashMap::new(),
                 table_info_gen: 0,
                 applying: None,
+                reconnecting: false,
+                counts: Counts::default(),
                 database: None,
                 traffic: Default::default(),
                 measured: false,
@@ -3385,6 +4026,8 @@ mod tests {
                 table_info: HashMap::new(),
                 table_info_gen: 0,
                 applying: None,
+                reconnecting: false,
+                counts: Counts::default(),
                 database: None,
                 traffic: Default::default(),
                 measured: false,
@@ -3583,6 +4226,8 @@ mod tests {
                 table_info: HashMap::new(),
                 table_info_gen: 0,
                 applying: None,
+                reconnecting: false,
+                counts: Counts::default(),
                 database: None,
                 traffic: Default::default(),
                 measured: false,
@@ -3752,6 +4397,8 @@ mod tests {
                 table_info: HashMap::new(),
                 table_info_gen: 0,
                 applying: None,
+                reconnecting: false,
+                counts: Counts::default(),
                 database: None,
                 traffic: Default::default(),
                 measured: false,
@@ -3826,6 +4473,162 @@ mod tests {
                 .kind,
             ErrorKind::Invalid
         );
+    }
+
+    /// A filter SQLite takes seconds to evaluate (a recursive count to a billion).
+    fn slow_filter() -> Filter {
+        filter(
+            None,
+            FilterOp::Raw,
+            &["(WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c \
+               WHERE x < 1000000000) SELECT count(*) FROM c) > 0"],
+        )
+    }
+
+    /// The ctl of count `id`, once its statement runs on the browse connection.
+    async fn running_count(fx: &Fx, ws: &str, id: &str) -> Arc<CountCtl> {
+        tokio::time::timeout(WAIT, async {
+            loop {
+                let ctl = fx.mgr.state().workspaces[ws].counts.running.get(id).cloned();
+                if let Some(ctl) = ctl.filter(|c| c.cancel.is_armed()) {
+                    return ctl;
+                }
+                tokio::time::sleep(POLL).await;
+            }
+        })
+        .await
+        .expect("the count never started")
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn count_cancel_stops_a_running_count_and_the_browse_connection_stays_usable() {
+        let fx = fixture();
+        let ws = sqlite_ws(&fx).await.workspace_id;
+        let items = obj(Some("main"), "items");
+        let slow = vec![slow_filter()];
+        let count = {
+            let (mgr, ws, items) = (fx.mgr.clone(), ws.clone(), items.clone());
+            tokio::spawn(async move {
+                mgr.table_count_with_id(&ws, &items, &slow, FilterCombine::And, 10, Some("c1"))
+                    .await
+            })
+        };
+        running_count(&fx, &ws, "c1").await;
+        let started = Instant::now();
+        tokio::time::timeout(WAIT, fx.mgr.table_count_cancel(&ws, "c1"))
+            .await
+            .expect("cancel timed out")
+            .unwrap();
+        let res = tokio::time::timeout(WAIT, count).await.unwrap().unwrap();
+        assert_eq!(res.unwrap_err().kind, ErrorKind::Cancelled);
+        assert!(started.elapsed() < CANCEL_TIMEOUT);
+        assert!(fx.mgr.state().workspaces[&ws].counts.running.is_empty());
+        // The browse connection goes on: a page, then counts with and without filters.
+        let rows = fx.mgr.table_page(&ws, &page(items.clone(), vec![])).await;
+        assert_eq!(rows.unwrap().rows.len(), 2);
+        let only_b = vec![filter(Some("name"), FilterOp::Eq, &["b"])];
+        let n = fx
+            .mgr
+            .table_count_with_id(&ws, &items, &only_b, FilterCombine::And, 10, Some("c2"))
+            .await;
+        assert_eq!(n.unwrap(), RowCount::Exact(1));
+        let n = fx
+            .mgr
+            .table_count_with_id(&ws, &items, &[], FilterCombine::And, 10, Some("c3"))
+            .await;
+        assert_eq!(n.unwrap(), RowCount::Exact(2));
+        assert!(fx.mgr.state().workspaces[&ws].counts.running.is_empty());
+        // A cancel once it ended is a no-op.
+        fx.mgr.table_count_cancel(&ws, "c2").await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn count_cancel_that_overtakes_its_count_stops_it_at_once() {
+        let fx = fixture();
+        let ws = sqlite_ws(&fx).await.workspace_id;
+        let items = obj(Some("main"), "items");
+        let slow = vec![slow_filter()];
+        // The cancel command arrives first: the count never runs its statement.
+        fx.mgr.table_count_cancel(&ws, "early").await.unwrap();
+        let started = Instant::now();
+        let e = fx
+            .mgr
+            .table_count_with_id(&ws, &items, &slow, FilterCombine::And, 10, Some("early"))
+            .await
+            .unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Cancelled);
+        assert!(started.elapsed() < Duration::from_secs(1));
+        // Used once: the same id counts normally afterwards.
+        let n = fx
+            .mgr
+            .table_count_with_id(&ws, &items, &[], FilterCombine::And, 10, Some("early"))
+            .await;
+        assert_eq!(n.unwrap(), RowCount::Exact(2));
+        // Only the latest early cancels are kept.
+        for i in 0..=EARLY_CANCELS_KEPT {
+            fx.mgr.table_count_cancel(&ws, &format!("e{i}")).await.unwrap();
+        }
+        let counts = |id: &str| {
+            let (mgr, ws, items) = (fx.mgr.clone(), ws.clone(), items.clone());
+            let id = id.to_string();
+            async move {
+                mgr.table_count_with_id(&ws, &items, &[], FilterCombine::And, 10, Some(&id))
+                    .await
+            }
+        };
+        assert_eq!(counts("e0").await.unwrap(), RowCount::Exact(2));
+        let last = format!("e{EARLY_CANCELS_KEPT}");
+        assert_eq!(counts(&last).await.unwrap_err().kind, ErrorKind::Cancelled);
+        assert_eq!(
+            fx.mgr.table_count_cancel("nope", "x").await.unwrap_err().kind,
+            ErrorKind::NotFound
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cancel_still_unfinished_at_its_deadline_is_an_error() {
+        let sends = AtomicUsize::new(0);
+        let e = resend_cancel(&AtomicBool::new(false), || async {
+            sends.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Connection);
+        assert!(e.message.contains("still running"), "{}", e.message);
+        assert!(sends.load(Ordering::SeqCst) > 1, "re-sent until the deadline");
+        // Finished: Ok, nothing sent.
+        let none = resend_cancel(&AtomicBool::new(true), || async {
+            Err(AppError::new(ErrorKind::Invalid, "nothing runs: never sent"))
+        })
+        .await;
+        assert!(none.is_ok());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn count_ids_are_unique_while_running() {
+        let fx = fixture();
+        let ws = sqlite_ws(&fx).await.workspace_id;
+        let items = obj(Some("main"), "items");
+        let slow = vec![slow_filter()];
+        let count = {
+            let (mgr, ws, items, slow) = (fx.mgr.clone(), ws.clone(), items.clone(), slow.clone());
+            tokio::spawn(async move {
+                mgr.table_count_with_id(&ws, &items, &slow, FilterCombine::And, 10, Some("dup"))
+                    .await
+            })
+        };
+        running_count(&fx, &ws, "dup").await;
+        let e = fx
+            .mgr
+            .table_count_with_id(&ws, &items, &[], FilterCombine::And, 10, Some("dup"))
+            .await
+            .unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Invalid);
+        // The refused one left the running count (and its cancel) alone.
+        fx.mgr.table_count_cancel(&ws, "dup").await.unwrap();
+        let res = tokio::time::timeout(WAIT, count).await.unwrap().unwrap();
+        assert_eq!(res.unwrap_err().kind, ErrorKind::Cancelled);
     }
 
     #[tokio::test]
@@ -5041,6 +5844,8 @@ mod tests {
             table_info: HashMap::new(),
             table_info_gen: 0,
             applying: None,
+            reconnecting: false,
+            counts: Counts::default(),
             database: None,
             traffic,
             measured,

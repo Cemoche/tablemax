@@ -157,6 +157,34 @@ test("filters_button_accent: Filters has a search icon and is filled with the de
   expect(button).toHaveAttribute("aria-expanded", "true");
 });
 
+test("count_cancel: a slow count offers Stop next to the counter; it calls back and keeps its tooltip", async () => {
+  const stopCount = vi.fn();
+  const { rerender } = render(
+    <>
+      <TableBottomBar view="data" onView={vi.fn()} panelIds={ids} data={data({ counter: "1–300 of … rows", stopCount })} />
+      <TooltipLayer />
+    </>,
+  );
+  const stop = screen.getByRole("button", { name: g.countStop });
+  expect(stop).toHaveAttribute("data-tooltip", g.countStopHint);
+  expect(stop).not.toHaveAttribute("title");
+  // Right after the counter, outside its box: the counter stays where it was.
+  expect(screen.getByTestId("footer-range").nextElementSibling).toBe(stop);
+  expect(stop.className).toMatch(/(^|\s)absolute(\s|$)/);
+  expect(stop.className).toMatch(/(^|\s)left-full(\s|$)/);
+  await userEvent.click(stop);
+  expect(stopCount).toHaveBeenCalledTimes(1);
+  // The count ended: no button, and its focus moves on to Filters.
+  stop.focus();
+  const filtersRef = createRef<HTMLButtonElement>();
+  const ended = data();
+  rerender(
+    <TableBottomBar view="data" onView={vi.fn()} panelIds={ids} data={{ ...ended, filters: { ...ended.filters, ref: filtersRef } }} />,
+  );
+  expect(screen.queryByRole("button", { name: g.countStop })).toBeNull();
+  expect(screen.getByRole("button", { name: strings.filters.button(0) })).toHaveFocus();
+});
+
 test("a read-only table has no + Row; the structure view shows only the view switch", () => {
   const { rerender } = render(
     <TableBottomBar view="data" onView={vi.fn()} panelIds={ids} data={data({ addRow: undefined })} />,

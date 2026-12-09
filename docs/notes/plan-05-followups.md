@@ -43,7 +43,7 @@ rulings are below.
 - Ruling B-R2: the backend `render_preview` (`dml.rs`) writes PostgreSQL literals as `E'…'` / `E'\\x…'`, like the frontend's `quoteString` / `bytesLiteral`, so the confirmation preview reads the same under any `standard_conforming_strings` (cec5bc3) — cost if wrong: none (display only).
 - Open: `conflictFor` ignores CodeMirror's built-in keys (Mod+F, Mod+Z, Mod+D…) and Glide's own keys (Ctrl+C / Ctrl+A); a custom binding wins (Prec.highest / capture), so nothing breaks silently, but the built-in stops working.
 - Open: Auto LIMIT per-tab overrides are kept in memory only, not in Plan 4's session snapshot (documented choice).
-- Open: filtered counts at a high `exact_count_threshold` hold the browse connection without a user-facing cancel (already in `plan-03-followups.md`, "Deferred (Task 8)").
+- Resolved by #45: a filtered count that runs long can be stopped from the footer (see `plan-03-followups.md`, "Deferred (Task 8)").
 
 ## Deferred minors
 

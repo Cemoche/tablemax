@@ -344,6 +344,25 @@ export const strings = {
     // Plan 4 review fixes: a query tab keeps the database of its session.
     tabDatabase: (database: string) => `Runs on database ${database}`,
     dismissNotice: "Dismiss",
+    // #123: Reconnect on a connected workspace.
+    reconnectBusy: "Finish the commit or the cell edit in progress, then reconnect",
+    reconnectTitle: "Reconnect?",
+    /**
+     * Before a live reconnect closes the SQL sessions of `sessions` SQL tabs, `running` of
+     * them running a query: what is lost with them.
+     */
+    reconnectMessage: (name: string, running: number, sessions: number) =>
+      `${
+        running === 0
+          ? ""
+          : running === 1
+            ? "A query is running: reconnecting cancels it. "
+            : `${running} queries are running: reconnecting cancels them. `
+      }Reconnecting ${name} closes the session${sessions === 1 ? "" : "s"} of ${
+        sessions === 1 ? "1 SQL tab" : `${sessions} SQL tabs`
+      }: an uncommitted transaction is rolled back, and temporary tables and session settings (search path, variables, USE) are lost.`,
+    reconnectOk: "Reconnect",
+    reconnectCancel: "Cancel",
     /** #44: the filter mark beside a filtered table tab's title (its tooltip and name). */
     tabFiltered: (summary: string) => `Filtered: ${summary}`,
     // Task 4: capsule tab bar.
@@ -764,6 +783,11 @@ export const strings = {
       indexHint: "Show the indexes",
     },
     countAtLeast: (n: number) => `${n.toLocaleString("en-US")}+`,
+    /** The button next to the counter while a count runs long (it holds the connection). */
+    countStop: "Stop counting",
+    countStopHint: "Stop counting the rows",
+    /** The counter after a stopped count: the range, of at least the rows seen so far. */
+    countCancelled: (range: string) => `${range}, count cancelled`,
   },
   filters: {
     /** The bottom bar's button (the count of applied filters). */
@@ -862,6 +886,13 @@ export const strings = {
     rawEmpty: "enter an SQL condition",
     rawOrNeedsSql:
       "Under OR, write this row as plain SQL with the database's own quoting (or one condition per row)",
+    /** A Raw SQL row with ILIKE on MySQL / SQLite, which have no ILIKE. */
+    ilikePostgresOnly: (dialect: "mySql" | "sqlite" | "sqlServer") =>
+      dialect === "mySql"
+        ? "ILIKE is PostgreSQL only: write LIKE, which ignores case on MySQL (except under a _bin collation)"
+        : dialect === "sqlite"
+          ? "ILIKE is PostgreSQL only: write LIKE, which ignores case on SQLite (ASCII letters)"
+          : "ILIKE is PostgreSQL only: write LIKE, which ignores case on SQL Server under a case-insensitive (CI) collation",
     /** How a Raw SQL row is read, shown next to it. */
     rawRead: {
       bound: "filter",
@@ -869,6 +900,8 @@ export const strings = {
       sql: "SQL",
       sqlHint: "Sent to the database as written",
       error: "needs SQL",
+      /** ILIKE on MySQL / SQLite / SQL Server (`ilikePostgresOnly`). */
+      useLike: "use LIKE",
       /** Added to each reading's long text. */
       applyNote: "This is how Apply All reads it; the row's own Apply always joins with AND.",
     },
@@ -1097,7 +1130,7 @@ export const strings = {
     "grid.discard": "Discard pending changes (table tabs)",
     "grid.preview": "Preview the SQL of pending changes (table tabs)",
     "tab.reload": "Reload the data of the table tab",
-    "workspace.reconnect": "Reconnect a disconnected connection",
+    "workspace.reconnect": "Reconnect the connection",
     "editor.complete": "Show completions (SQL editor)",
     "pane.split": "Split pane",
     "pane.focusNext": "Next pane",
