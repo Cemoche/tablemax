@@ -133,7 +133,10 @@ pub fn too_large(schema: &str, cap: GraphCap, max: usize) -> AppError {
 /// The read went past its time limit, wherever that was noticed (this side's deadline, a
 /// server's statement limit, the session's own stricter one): `Query`, not `Cancelled`.
 pub fn timed_out(schema: &str) -> AppError {
-    AppError::new(ErrorKind::Query, format!("reading schema {schema} timed out"))
+    AppError::new(
+        ErrorKind::Query,
+        format!("reading schema {schema} timed out"),
+    )
 }
 
 /// The server stopped the read without saying why (PostgreSQL: a statement of the read's
@@ -395,7 +398,8 @@ impl<'r> GraphBuilder<'r> {
     /// `<table>_<columns>_fkey`, like `table_info` on SQLite.
     pub fn link(&mut self, mut l: GraphLink) -> AppResult<()> {
         if l.name.is_empty() {
-            let len = l.table.len() + 1 + text_bytes(&l.columns) + l.columns.len().saturating_sub(1) + 5;
+            let len =
+                l.table.len() + 1 + text_bytes(&l.columns) + l.columns.len().saturating_sub(1) + 5;
             self.read.charge(len)?;
             l.name = format!("{}_{}_fkey", l.table, l.columns.join("_"));
         }
@@ -695,7 +699,8 @@ mod tests {
     fn implicit_ref_columns_take_the_primary_key() {
         let mut r = read_of("s");
         let mut b = with_tables(
-            &mut r, true,
+            &mut r,
+            true,
             &[
                 ("p", &["a", "b", "c"]),
                 ("c", &["x", "y"]),
@@ -723,7 +728,8 @@ mod tests {
         for fold_case in [false, true] {
             let mut r = read_of("s");
             let mut b = with_tables(
-                &mut r, fold_case,
+                &mut r,
+                fold_case,
                 &[("Orders", &["id"]), ("orders", &["id"]), ("c", &["o"])],
             );
             b.link(link("c", &["o"], "orders", &["id"])).unwrap();
@@ -737,7 +743,11 @@ mod tests {
         // Only `Orders`: linked to it with `fold_case`, left as written without.
         let only = |fold_case: bool| {
             let mut r = read_of("s");
-            let mut b = with_tables(&mut r, fold_case, &[("Orders", &["Id"]), ("c", &["order_id"])]);
+            let mut b = with_tables(
+                &mut r,
+                fold_case,
+                &[("Orders", &["Id"]), ("c", &["order_id"])],
+            );
             let mut l = link("c", &["ORDER_ID"], "orders", &["id"]);
             l.ref_schema = Some("s".into());
             b.link(l).unwrap();
@@ -766,7 +776,8 @@ mod tests {
         // Two tables in other cases: ambiguous, left as written.
         let mut r = read_of("s");
         let mut b = with_tables(
-            &mut r, true,
+            &mut r,
+            true,
             &[("ORDERS", &["id"]), ("Orders", &["id"]), ("c", &["o"])],
         );
         b.link(link("c", &["o"], "orders", &["id"])).unwrap();
@@ -776,12 +787,17 @@ mod tests {
     #[test]
     fn links_of_unknown_tables_are_dropped_and_names_filled() {
         let mut r = read_of("s");
-        let mut b = with_tables(&mut r, false, &[("a", &["id", "b_id", "c_id"]), ("b", &["id"])]);
+        let mut b = with_tables(
+            &mut r,
+            false,
+            &[("a", &["id", "b_id", "c_id"]), ("b", &["id"])],
+        );
         b.link(link("ghost", &["x"], "a", &["id"])).unwrap();
         let mut named = link("b", &["id"], "a", &["id"]);
         named.name = "zz".into();
         b.link(named).unwrap();
-        b.link(link("a", &["b_id", "c_id"], "b", &["id", "id"])).unwrap();
+        b.link(link("a", &["b_id", "c_id"], "b", &["id", "id"]))
+            .unwrap();
         let mut first = link("a", &["b_id"], "b", &["id"]);
         first.name = "a_0".into();
         b.link(first).unwrap();
@@ -820,16 +836,27 @@ mod tests {
                 "schema s has more than 7 bytes of names; diagrams show up to 7",
             ]
         );
-        assert!(GraphCap::ALL
-            .iter()
-            .all(|&c| too_large("s", c, 1).kind == ErrorKind::Invalid));
+        assert!(
+            GraphCap::ALL
+                .iter()
+                .all(|&c| too_large("s", c, 1).kind == ErrorKind::Invalid)
+        );
         let e = timed_out("s");
-        assert_eq!((e.kind, e.message.as_str()), (ErrorKind::Query, "reading schema s timed out"));
+        assert_eq!(
+            (e.kind, e.message.as_str()),
+            (ErrorKind::Query, "reading schema s timed out")
+        );
         let e = interrupted("s");
         assert_eq!(e.kind, ErrorKind::Query);
-        assert_eq!(e.message, "reading schema s was interrupted by the server; try again");
+        assert_eq!(
+            e.message,
+            "reading schema s was interrupted by the server; try again"
+        );
         let e = schema_not_found("we\"ird");
-        assert_eq!((e.kind, e.message.as_str()), (ErrorKind::NotFound, "schema we\"ird not found"));
+        assert_eq!(
+            (e.kind, e.message.as_str()),
+            (ErrorKind::NotFound, "schema we\"ird not found")
+        );
         let e = no_default_schema();
         assert_eq!(e.kind, ErrorKind::NotFound);
     }
@@ -850,11 +877,17 @@ mod tests {
         r.set_schema("s");
         assert!(r.count_tables(3).is_ok());
         let e = GraphRead::new(limits).count_tables(4).unwrap_err();
-        assert_eq!(e.message, "schema  has more than 3 tables; diagrams show up to 3");
+        assert_eq!(
+            e.message,
+            "schema  has more than 3 tables; diagrams show up to 3"
+        );
         r.count(GraphCap::Columns, 3).unwrap();
         r.count(GraphCap::Columns, 1).unwrap();
         let e = r.count(GraphCap::Columns, 1).unwrap_err();
-        assert_eq!(e.message, "schema s has more than 4 columns; diagrams show up to 4");
+        assert_eq!(
+            e.message,
+            "schema s has more than 4 columns; diagrams show up to 4"
+        );
         assert_eq!(r.used(GraphCap::Columns), 4);
         r.count(GraphCap::Links, 1).unwrap();
         assert!(r.count(GraphCap::Links, 1).is_err());
@@ -863,7 +896,10 @@ mod tests {
         assert_eq!(r.keep("abcdefghij").unwrap(), "abcdefghij");
         assert_eq!(r.name_bytes(), 10);
         let e = r.charge(1).unwrap_err();
-        assert_eq!(e.message, "schema s has more than 10 bytes of names; diagrams show up to 10");
+        assert_eq!(
+            e.message,
+            "schema s has more than 10 bytes of names; diagrams show up to 10"
+        );
         assert_eq!(r.name_bytes(), 10);
         assert!(r.charge(usize::MAX).is_err());
         assert!(r.charge(0).is_ok());
@@ -899,11 +935,14 @@ mod tests {
                 b.table("parent")?;
                 b.column("parent", col("id"))?;
                 b.column("child", col("pid"))?;
-                b.column("child", GraphColumn {
-                    name: "e".into(),
-                    type_name: "x".repeat(MAX_TYPE_CHARS) + "yz",
-                    nullable: true,
-                })?;
+                b.column(
+                    "child",
+                    GraphColumn {
+                        name: "e".into(),
+                        type_name: "x".repeat(MAX_TYPE_CHARS) + "yz",
+                        nullable: true,
+                    },
+                )?;
                 b.key("parent", true, v(&["id"]))?;
                 b.key("child", false, v(&["pid"]))?;
                 // No name, no referenced columns: both made up by the builder.
@@ -915,7 +954,10 @@ mod tests {
         let (g, charged) = build(GraphLimits::DEFAULT);
         let g = g.unwrap();
         let l = &g.links[0];
-        assert_eq!((l.name.as_str(), l.ref_table.as_str()), ("child_pid_fkey", "parent"));
+        assert_eq!(
+            (l.name.as_str(), l.ref_table.as_str()),
+            ("child_pid_fkey", "parent")
+        );
         assert_eq!(l.ref_columns, ["id"]);
         let e = &table(&g, "child").columns[1];
         assert_eq!(e.type_name, "x".repeat(MAX_TYPE_CHARS) + "…");
@@ -958,7 +1000,10 @@ mod tests {
             dev.contains("\ntablemax = { path = \".\", features = [\"test-hooks\"] }\n"),
             "{dev}"
         );
-        for table in manifest.split("\n[").filter(|s| !s.starts_with("dev-dependencies]")) {
+        for table in manifest
+            .split("\n[")
+            .filter(|s| !s.starts_with("dev-dependencies]"))
+        {
             assert!(
                 !table.contains("\"test-hooks\"") || table.starts_with("features]"),
                 "test-hooks enabled outside the dev-dependencies: {table}"

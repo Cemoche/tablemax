@@ -122,7 +122,10 @@ impl Db {
 
     /// The read under `limits` (`Session::schema_graph_limited`, a test-only path).
     async fn graph_within(&self, limits: GraphLimits) -> Result<SchemaGraph, AppError> {
-        self.s.schema_graph_limited(Some(&self.schema), limits).await.0
+        self.s
+            .schema_graph_limited(Some(&self.schema), limits)
+            .await
+            .0
     }
 
     /// `pg_stat_activity.state` of the session: `idle` when no transaction is open.
@@ -946,18 +949,27 @@ async fn cap_is_checked_before_reading_columns() {
             tables: 3,
             ..GraphLimits::DEFAULT
         };
-        assert_eq!(table_names(&db.graph_within(three).await.unwrap()), ["a", "b", "c"]);
+        assert_eq!(
+            table_names(&db.graph_within(three).await.unwrap()),
+            ["a", "b", "c"]
+        );
 
         run(&db.s, "CREATE TABLE d (id integer PRIMARY KEY)").await;
         // Any column read would be refused as one too many: the table count answers first.
         let err = db
-            .graph_within(GraphLimits { columns: 0, ..three })
+            .graph_within(GraphLimits {
+                columns: 0,
+                ..three
+            })
             .await
             .unwrap_err();
         assert_eq!(err.kind, ErrorKind::Invalid);
         assert_eq!(
             err.message,
-            format!("schema {} has more than 3 tables; diagrams show up to 3", db.schema)
+            format!(
+                "schema {} has more than 3 tables; diagrams show up to 3",
+                db.schema
+            )
         );
         assert_eq!(db.state().await, "idle");
 
@@ -994,10 +1006,28 @@ async fn row_limits_refuse_the_schema_instead_of_truncating() {
         assert_eq!((g.tables.len(), g.links.len()), (2, 2));
 
         for (limits, what) in [
-            (GraphLimits { columns: 5, ..roomy }, "5 columns"),
-            (GraphLimits { key_columns: 2, ..roomy }, "2 key columns"),
+            (
+                GraphLimits {
+                    columns: 5,
+                    ..roomy
+                },
+                "5 columns",
+            ),
+            (
+                GraphLimits {
+                    key_columns: 2,
+                    ..roomy
+                },
+                "2 key columns",
+            ),
             (GraphLimits { links: 1, ..roomy }, "1 foreign keys"),
-            (GraphLimits { link_columns: 1, ..roomy }, "1 foreign key columns"),
+            (
+                GraphLimits {
+                    link_columns: 1,
+                    ..roomy
+                },
+                "1 foreign key columns",
+            ),
         ] {
             let err = db.graph_within(limits).await.unwrap_err();
             assert_eq!(err.kind, ErrorKind::Invalid, "{what}: {}", err.message);

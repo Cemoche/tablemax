@@ -3500,7 +3500,11 @@ impl MySession {
         )
         .await?;
         if rows > limits.key_columns {
-            return Err(graph::too_large(&db, GraphCap::KeyColumns, limits.key_columns));
+            return Err(graph::too_large(
+                &db,
+                GraphCap::KeyColumns,
+                limits.key_columns,
+            ));
         }
         if let Some(done) = key.take() {
             add_graph_key(&mut b, done)?;
@@ -3579,7 +3583,11 @@ impl MySession {
         )
         .await?;
         if rows > limits.link_columns {
-            return Err(graph::too_large(&db, GraphCap::LinkColumns, limits.link_columns));
+            return Err(graph::too_large(
+                &db,
+                GraphCap::LinkColumns,
+                limits.link_columns,
+            ));
         }
         if let Some(done) = link.take() {
             b.link(done)?;
@@ -3652,10 +3660,16 @@ mod schema_graph_tests {
         for sql in STATEMENTS {
             assert!(sql.starts_with("SELECT "), "{sql}");
             assert!(!sql.contains("/*"), "{sql}");
-            assert!(sql.ends_with(" LIMIT ?") || sql.ends_with(" LIMIT 1"), "{sql}");
+            assert!(
+                sql.ends_with(" LIMIT ?") || sql.ends_with(" LIMIT 1"),
+                "{sql}"
+            );
             let rest = &sql["SELECT ".len()..];
             let mysql = graph_statement(sql, false, thirty);
-            assert_eq!(mysql, format!("SELECT /*+ MAX_EXECUTION_TIME(30000) */ {rest}"));
+            assert_eq!(
+                mysql,
+                format!("SELECT /*+ MAX_EXECUTION_TIME(30000) */ {rest}")
+            );
             assert_eq!(
                 graph_statement(sql, true, thirty),
                 format!("SET STATEMENT max_statement_time=30 FOR {mysql}")

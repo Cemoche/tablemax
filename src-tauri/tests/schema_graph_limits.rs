@@ -326,7 +326,12 @@ async fn a_read_past_its_time_is_the_same_timeout() {
         let (out, _) = e.read(none).await;
         let err = out.expect_err(&e.label);
         assert_eq!(err.kind, ErrorKind::Query, "{}: {err:?}", e.label);
-        assert_eq!(e.generic(&err.message), "reading schema S timed out", "{}", e.label);
+        assert_eq!(
+            e.generic(&err.message),
+            "reading schema S timed out",
+            "{}",
+            e.label
+        );
         assert_eq!(e.graph().await, whole, "{}", e.label);
     }
 }
@@ -342,7 +347,12 @@ async fn an_unknown_schema_is_not_found() {
             .await
             .expect_err(&e.label);
         assert_eq!(err.kind, ErrorKind::NotFound, "{}: {err:?}", e.label);
-        assert_eq!(err.message, format!("schema {missing} not found"), "{}", e.label);
+        assert_eq!(
+            err.message,
+            format!("schema {missing} not found"),
+            "{}",
+            e.label
+        );
     }
 }
 

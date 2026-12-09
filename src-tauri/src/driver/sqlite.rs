@@ -14,7 +14,7 @@ use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use async_trait::async_trait;
 use rusqlite::types::{ToSqlOutput, ValueRef};
@@ -704,9 +704,11 @@ impl<'a> GraphReader<'a> {
         let limit = row_limit(self.read.limits().tables);
         let (known, tables): (i64, i64) = self
             .c
-            .query_row(GRAPH_COUNT_SQL, rusqlite::params![self.schema, limit], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })
+            .query_row(
+                GRAPH_COUNT_SQL,
+                rusqlite::params![self.schema, limit],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
             .map_err(map_err)?;
         Ok((known > 0).then_some(tables.max(0) as u64))
     }
@@ -1720,7 +1722,12 @@ mod tests {
         assert_eq!((used(GraphCap::Links), used(GraphCap::LinkColumns)), (1, 2));
         // Exactly that passes; one less of any is refused, never cut.
         let mut exact = all;
-        for cap in [GraphCap::Columns, GraphCap::KeyColumns, GraphCap::Links, GraphCap::LinkColumns] {
+        for cap in [
+            GraphCap::Columns,
+            GraphCap::KeyColumns,
+            GraphCap::Links,
+            GraphCap::LinkColumns,
+        ] {
             match cap {
                 GraphCap::Columns => exact.columns = used(cap),
                 GraphCap::KeyColumns => exact.key_columns = used(cap),
@@ -1746,7 +1753,13 @@ mod tests {
             },
             &format!("more than {short} columns;"),
         );
-        refused(GraphLimits { columns: 5, ..exact }, "more than 5 columns;");
+        refused(
+            GraphLimits {
+                columns: 5,
+                ..exact
+            },
+            "more than 5 columns;",
+        );
         let short = exact.key_columns - 1;
         refused(
             GraphLimits {
@@ -1763,7 +1776,10 @@ mod tests {
             },
             "more than 1 key columns;",
         );
-        refused(GraphLimits { links: 0, ..exact }, "more than 0 foreign keys;");
+        refused(
+            GraphLimits { links: 0, ..exact },
+            "more than 0 foreign keys;",
+        );
         refused(
             GraphLimits {
                 link_columns: 1,
@@ -1937,7 +1953,7 @@ mod tests {
     fn graph_read_stops_at_its_deadline() {
         let c = graph_db();
         let limits = GraphLimits {
-            time: Duration::ZERO,
+            time: std::time::Duration::ZERO,
             ..GraphLimits::DEFAULT
         };
         let e = GraphReader::new(&c, read_of(limits)).count().unwrap_err();
@@ -1951,7 +1967,9 @@ mod tests {
         // Checked before each statement, not only at a row: a schema without a single
         // table, whose statements return no row, stops as well.
         let empty = Connection::open_in_memory().unwrap();
-        let e = GraphReader::new(&empty, read_of(limits)).graph().unwrap_err();
+        let e = GraphReader::new(&empty, read_of(limits))
+            .graph()
+            .unwrap_err();
         assert_eq!(e.kind, ErrorKind::Query, "{}", e.message);
     }
 

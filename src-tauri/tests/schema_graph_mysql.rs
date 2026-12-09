@@ -672,7 +672,11 @@ async fn default_is_the_current_database() {
         let s = connect_mysql(&params).await.unwrap();
         let err = s.schema_graph(None).await.unwrap_err();
         assert_eq!(err.kind, ErrorKind::NotFound, "{}: {err:?}", t.label);
-        assert_eq!(err.message, "no default schema on this session", "{}", t.label);
+        assert_eq!(
+            err.message, "no default schema on this session",
+            "{}",
+            t.label
+        );
         // A named database needs none.
         let g = s.schema_graph(Some(&t.db)).await.unwrap();
         assert_eq!(table_names(&g), ["only_here"]);
@@ -700,7 +704,10 @@ async fn cap_is_checked_before_reading_columns() {
         assert_eq!(err.kind, ErrorKind::Invalid, "{}", t.label);
         assert_eq!(
             err.message,
-            format!("schema {} has more than 3 tables; diagrams show up to 3", t.db),
+            format!(
+                "schema {} has more than 3 tables; diagrams show up to 3",
+                t.db
+            ),
             "{}",
             t.label
         );
@@ -709,7 +716,12 @@ async fn cap_is_checked_before_reading_columns() {
             tables: 4,
             ..GraphLimits::DEFAULT
         };
-        assert_eq!(t.graph_within(four).await.unwrap().tables.len(), 4, "{}", t.label);
+        assert_eq!(
+            t.graph_within(four).await.unwrap().tables.len(),
+            4,
+            "{}",
+            t.label
+        );
     }
 }
 
@@ -744,13 +756,34 @@ async fn row_caps_refuse_a_schema_too_large() {
             }
         };
         let says = |n: usize, what: &str| {
-            format!("schema {} has more than {n} {what}; diagrams show up to {n}", t.db)
+            format!(
+                "schema {} has more than {n} {what}; diagrams show up to {n}",
+                t.db
+            )
         };
         for (limits, message) in [
-            (GraphLimits { columns: 4, ..exact }, says(4, "columns")),
-            (GraphLimits { key_columns: 2, ..exact }, says(2, "key columns")),
+            (
+                GraphLimits {
+                    columns: 4,
+                    ..exact
+                },
+                says(4, "columns"),
+            ),
+            (
+                GraphLimits {
+                    key_columns: 2,
+                    ..exact
+                },
+                says(2, "key columns"),
+            ),
             (GraphLimits { links: 0, ..exact }, says(0, "foreign keys")),
-            (GraphLimits { link_columns: 1, ..exact }, says(1, "foreign key columns")),
+            (
+                GraphLimits {
+                    link_columns: 1,
+                    ..exact
+                },
+                says(1, "foreign key columns"),
+            ),
             // The statement that reads the columns sends one row per table and one per
             // column, the view's too: past columns + tables rows the database has more
             // columns than a graph reads (here 9 rows for 5 + 2).
