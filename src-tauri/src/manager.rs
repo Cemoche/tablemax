@@ -14,12 +14,13 @@
 //! (no `Debug` output, not serializable) until the workspace is closed.
 //!
 //! SSH: a workspace whose connection has `ssh` settings opens one tunnel; the browse
-//! connection, every SQL session and every cancel request dial its local end
-//! (`ConnectParams.dial`) while `host` stays the DB host as seen from the SSH server
-//! (also the TLS name). A SQL session opened after the tunnel died reopens it.
+//! connection, every SQL session and every cancel request go through it on a channel of
+//! their own (`ConnectParams.tunnel`; nothing forwards a local port, see `ssh::tunnel`)
+//! while `host` stays the DB host as seen from the SSH server (also the TLS name). A SQL
+//! session opened after the tunnel died reopens it.
 //!
 //! Traffic (#112): the bytes of every network connection of a PostgreSQL / MySQL / MariaDB
-//! workspace are counted into its [`Traffic`]: by the SSH tunnel that forwards them, or for
+//! workspace are counted into its [`Traffic`]: by the SSH tunnel they go through, or for
 //! a direct connection by the driver (`ConnectParams.traffic`, see `relay`).
 //! [`SessionManager::workspace_throughput`] turns the counts into a rate.
 //!
@@ -42,6 +43,7 @@ use tokio::time::Instant;
 
 use crate::boards::{self, Board, BoardSaveOutcome, BoardSummary};
 use crate::driver::catalog::{CATALOG_TTL, Catalog, CatalogCache, DbRoutine};
+use crate::driver::ddl::{self, AlterOp, DdlContext, DdlPlan, StructureOutcome, StructurePreview};
 use crate::driver::dml::{
     ApplyOutcome, RowChange, RowKey, STALE_ROW, build_cell_size, build_cell_value, build_change,
     render_preview, suggests_schema_change,
@@ -49,13 +51,16 @@ use crate::driver::dml::{
 use crate::driver::cancel::StatementCancel;
 use crate::driver::graph::SchemaGraph;
 use crate::driver::meta::TableInfo;
+use crate::driver::mongo::bson_value::DocFormat;
+use crate::driver::mongo::query::{DocumentPage, DocumentQuery};
 use crate::driver::query::{
     Filter, FilterCombine, Statement, WherePreview, build_filtered_count, build_page, read_count,
     where_preview,
 };
 use crate::driver::{
-    self, AnySession, Canceller, Capabilities, ConnectParams, Dialect, DriverKind, ObjectRef,
-    PageRequest, ResultSet, RowCount, Session, SessionBase, StatementOutcome,
+    self, AnySession, Canceller, Capabilities, ConnectParams, Dialect, DocumentSession, DriverKind,
+    ExecFailure, ObjectRef, PageRequest, ResultSet, RowCount, Session, SessionBase,
+    StatementOutcome,
 };
 use crate::error::{AppError, AppResult, ErrorKind};
 use crate::flags;
@@ -137,6 +142,10 @@ pub enum ExecEvent {
     StatementFailed {
         index: usize,
         error: AppError,
+        /// The result sets the statement sent before its error (a MySQL / MariaDB
+        /// procedure that fails after a SELECT, see `driver::ExecFailure`); absent when none.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        received: Option<StatementOutcome>,
     },
     BatchFinished {
         cancelled: bool,
@@ -472,6 +481,8 @@ pub struct SessionManager {
     catalogs: CatalogCache,
     /// Running file exports and imports, and the files picked for an import.
     transfers: Arc<Transfers>,
+    /// Document reads in flight, for [`Self::documents_cancel`].
+    doc_reads: DocReads,
     /// Held (inside the blocking work, never across an `.await`) by a save or a delete of
     /// a connection, which writes the keyring then the row, and by each keyring read with
     /// its identity check ([`Self::bound_secret`]): a read never sees a connection half
@@ -507,14 +518,14 @@ where
         .map_err(|e| AppError::new(ErrorKind::Io, e.to_string()))?
 }
 
-/// Connects with `cfg`, dialing `tunnel`'s local end when there is one (`host` stays
-/// the DB host as seen from the SSH server, which is also the TLS name). A direct
-/// connection counts its bytes into `traffic` when given (through SSH the tunnel does).
+/// Connects with `cfg`, through `tunnel` when there is one (`host` stays the DB host as
+/// seen from the SSH server, which is also the TLS name). A direct connection counts its
+/// bytes into `traffic` when given (through SSH the tunnel does).
 async fn connect(
     flags: flags::AppFlags,
     cfg: &ConnectionConfig,
     password: Option<String>,
-    tunnel: Option<&SshTunnel>,
+    tunnel: Option<&Arc<SshTunnel>>,
     traffic: Option<&Arc<Traffic>>,
 ) -> AppResult<AnySession> {
     check_config(cfg, flags)?;
@@ -580,7 +591,7 @@ fn diagrams_on(kind: DriverKind, experimental: Option<&str>) -> bool {
 fn connect_params(
     cfg: &ConnectionConfig,
     password: Option<String>,
-    tunnel: Option<&SshTunnel>,
+    tunnel: Option<&Arc<SshTunnel>>,
 ) -> ConnectParams {
     ConnectParams {
         kind: cfg.kind,
@@ -591,7 +602,7 @@ fn connect_params(
         database: cfg.database.clone(),
         sqlite_path: cfg.sqlite_path.as_ref().map(Into::into),
         ssl: cfg.ssl.clone(),
-        dial: tunnel.map(SshTunnel::local_addr),
+        tunnel: tunnel.cloned(),
         mongo: cfg.mongo.clone(),
         traffic: None,
     }
@@ -949,6 +960,7 @@ impl SessionManager {
             queries_dir: None,
             catalogs: CatalogCache::new(CATALOG_TTL),
             transfers: Arc::new(Transfers::new()),
+            doc_reads: DocReads::default(),
             identity: Arc::default(),
             widget_timeout: driver::readonly::WIDGET_TIMEOUT,
         }
@@ -1363,7 +1375,7 @@ impl SessionManager {
         let tunnel = self
             .open_tunnel(cfg, ssh_secret, accept_fingerprint, Arc::default())
             .await?;
-        let result = match connect(self.flags, cfg, password, tunnel.as_deref(), None).await {
+        let result = match connect(self.flags, cfg, password, tunnel.as_ref(), None).await {
             Ok(session) => {
                 let version = session.base().server_version();
                 let _ = session.base().close().await;
@@ -1411,7 +1423,7 @@ impl SessionManager {
             self.flags,
             &config,
             resolved,
-            tunnel.as_deref(),
+            tunnel.as_ref(),
             Some(&traffic),
         );
         let browse = match connecting.await {
@@ -1760,7 +1772,7 @@ impl SessionManager {
             self.flags,
             &cfg,
             password,
-            tunnel.as_deref(),
+            tunnel.as_ref(),
             Some(&r.traffic),
         )
         .await?;
@@ -1930,21 +1942,7 @@ impl SessionManager {
                 ));
             }
         }
-        let ctl = Arc::new(ApplyCtl::default());
-        {
-            let mut st = self.state();
-            let ws = st
-                .workspaces
-                .get_mut(workspace_id)
-                .ok_or_else(|| workspace_not_found(workspace_id))?;
-            if ws.applying.is_some() {
-                return Err(AppError::new(ErrorKind::Invalid, COMMIT_ALREADY_RUNNING));
-            }
-            if ws.reconnecting {
-                return Err(AppError::new(ErrorKind::Invalid, RECONNECT_RUNNING));
-            }
-            ws.applying = Some(ctl.clone());
-        }
+        let ctl = self.take_commit_slot(workspace_id)?;
         // Only now: the slot holds this call's ctl, so the guard uninstalls only its own.
         let _end = EndApply {
             mgr: self,
@@ -1972,7 +1970,8 @@ impl SessionManager {
         Ok(outcome)
     }
 
-    /// Cancels the workspace's commit in flight (no-op when none): it stops before its
+    /// Cancels the workspace's commit in flight, of rows or of structure
+    /// ([`Self::structure_apply`]; no-op when none): it stops before its
     /// transaction starts, or the running statement (e.g. waiting for a row lock) is
     /// interrupted and everything is rolled back. Re-sends the cancel every
     /// [`CANCEL_RESEND_INTERVAL`] until the commit returns, for at most
@@ -2272,7 +2271,7 @@ impl SessionManager {
             self.flags,
             &r.config,
             password,
-            tunnel.as_deref(),
+            tunnel.as_ref(),
             Some(&r.traffic),
         )
         .await?;
@@ -2410,10 +2409,11 @@ impl SessionManager {
                 break;
             }
             sink(ExecEvent::StatementStarted { index });
-            let result = entry.session.execute(sql).await;
+            let result = entry.session.execute_with_received(sql).await;
             ctl.in_statement.store(false, SeqCst);
             if let Some(conn_id) = &history_conn {
-                history_entries.push(history_entry(conn_id, sql, &result));
+                let outcome = result.as_ref().map_err(|f| &f.error);
+                history_entries.push(history_entry(conn_id, sql, outcome));
             }
             match result {
                 Ok(outcome) => {
@@ -2423,10 +2423,14 @@ impl SessionManager {
                         break;
                     }
                 }
-                Err(error) => {
+                Err(ExecFailure { error, received }) => {
                     cancelled =
                         error.kind == ErrorKind::Cancelled || ctl.cancel_requested.load(SeqCst);
-                    sink(ExecEvent::StatementFailed { index, error });
+                    sink(ExecEvent::StatementFailed {
+                        index,
+                        error,
+                        received,
+                    });
                     break;
                 }
             }
@@ -2480,6 +2484,297 @@ impl SessionManager {
             .await
     }
 }
+
+// ---- Document reads (collections of a document session) ----
+
+/// One document read in flight (a page, a count, a sample or a document load).
+#[derive(Default)]
+struct DocReadCtl {
+    /// [`SessionManager::documents_cancel`] asked for this read: it must not start, or is
+    /// being interrupted.
+    cancel_requested: AtomicBool,
+    /// The canceller of the read on the session it runs on, once it has one.
+    canceller: Mutex<Option<Arc<dyn Canceller>>>,
+    /// The read returned.
+    finished: AtomicBool,
+    /// The cancels waiting for this read to return ([`DocCancelGroup`]). Read and written
+    /// under the [`DocReads`] lock.
+    waiters: Mutex<Vec<Arc<DocCancelGroup>>>,
+}
+
+/// The reads one [`SessionManager::documents_cancel`] waits for.
+struct DocCancelGroup {
+    /// Reads of the group that have not returned yet.
+    left: AtomicUsize,
+    /// Every read of the group returned.
+    done: AtomicBool,
+}
+
+impl DocReadCtl {
+    fn canceller(&self) -> Option<Arc<dyn Canceller>> {
+        self.canceller
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+}
+
+/// The document reads in flight on one collection of one workspace.
+#[derive(Default)]
+struct DocScope {
+    reads: Vec<Arc<DocReadCtl>>,
+    /// Cancel loops alive on this collection (one may have a re-sent cancel in flight): a
+    /// new read waits for them before it starts.
+    cancel_loops: usize,
+}
+
+/// (workspace, schema, name) of a collection.
+type DocKey = (String, Option<String>, String);
+
+/// The document reads in flight, by collection. Short lock, never held across `.await`.
+#[derive(Default)]
+struct DocReads(Mutex<HashMap<DocKey, DocScope>>);
+
+impl DocReads {
+    fn lock(&self) -> MutexGuard<'_, HashMap<DocKey, DocScope>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn key(workspace_id: &str, obj: &ObjectRef) -> DocKey {
+        (
+            workspace_id.to_string(),
+            obj.schema.clone(),
+            obj.name.clone(),
+        )
+    }
+
+    /// Whether a cancel loop is alive on `key`.
+    fn cancelling(&self, key: &DocKey) -> bool {
+        self.lock().get(key).is_some_and(|s| s.cancel_loops > 0)
+    }
+
+    /// Drops the entry of `key` once nothing reads or cancels there.
+    fn sweep(map: &mut HashMap<DocKey, DocScope>, key: &DocKey) {
+        if map
+            .get(key)
+            .is_some_and(|s| s.reads.is_empty() && s.cancel_loops == 0)
+        {
+            map.remove(key);
+        }
+    }
+}
+
+/// Marks the read finished and takes it off its collection (also on error, panic or drop).
+struct EndDocRead<'a> {
+    reads: &'a DocReads,
+    key: DocKey,
+    ctl: Arc<DocReadCtl>,
+}
+
+impl Drop for EndDocRead<'_> {
+    fn drop(&mut self) {
+        self.ctl.finished.store(true, SeqCst);
+        let mut map = self.reads.lock();
+        if let Some(scope) = map.get_mut(&self.key) {
+            scope.reads.retain(|c| !Arc::ptr_eq(c, &self.ctl));
+        }
+        let mut waiters = self.ctl.waiters.lock().unwrap_or_else(|e| e.into_inner());
+        for group in waiters.drain(..) {
+            if group.left.fetch_sub(1, SeqCst) == 1 {
+                group.done.store(true, SeqCst);
+            }
+        }
+        DocReads::sweep(&mut map, &self.key);
+    }
+}
+
+/// Ends a cancel loop of [`SessionManager::documents_cancel`].
+struct EndDocCancel<'a> {
+    reads: &'a DocReads,
+    key: DocKey,
+}
+
+impl Drop for EndDocCancel<'_> {
+    fn drop(&mut self) {
+        let mut map = self.reads.lock();
+        if let Some(scope) = map.get_mut(&self.key) {
+            scope.cancel_loops = scope.cancel_loops.saturating_sub(1);
+        }
+        DocReads::sweep(&mut map, &self.key);
+    }
+}
+
+impl SessionManager {
+    /// Runs one document read of `obj` on the browse connection, like every read
+    /// ([`Self::on_browse_any`]: rebuilt and retried once when the connection is gone).
+    /// `Invalid` on a connection without documents. [`Self::documents_cancel`] stops it:
+    /// an error that follows a cancel request is `Cancelled`. Reads only: nothing a
+    /// [`DocumentSession`] offers writes.
+    async fn document_read<T, F, Fut>(
+        &self,
+        workspace_id: &str,
+        obj: &ObjectRef,
+        read: F,
+    ) -> AppResult<T>
+    where
+        F: Fn(Arc<dyn DocumentSession>) -> Fut,
+        Fut: Future<Output = AppResult<T>>,
+    {
+        let key = DocReads::key(workspace_id, obj);
+        let ctl = Arc::new(DocReadCtl::default());
+        self.doc_reads
+            .lock()
+            .entry(key.clone())
+            .or_default()
+            .reads
+            .push(ctl.clone());
+        let _end = EndDocRead {
+            reads: &self.doc_reads,
+            key: key.clone(),
+            ctl: ctl.clone(),
+        };
+        // A cancel loop of earlier reads may still have a re-sent cancel in flight: wait
+        // for it to land (at most `CANCEL_TIMEOUT`) so it cannot hit this read. A cancel
+        // asked for this read meanwhile ends the wait.
+        let deadline = Instant::now() + CANCEL_TIMEOUT;
+        while self.doc_reads.cancelling(&key)
+            && !ctl.cancel_requested.load(SeqCst)
+            && Instant::now() < deadline
+        {
+            tokio::time::sleep(POLL).await;
+        }
+        let cancelled = || AppError::new(ErrorKind::Cancelled, "query cancelled");
+        let (read, this) = (&read, &ctl);
+        let result = self
+            .on_browse_any(workspace_id, |browse| async move {
+                let docs = browse.documents()?.clone();
+                let canceller = docs.reads_canceller(obj);
+                *this.canceller.lock().unwrap_or_else(|e| e.into_inner()) = Some(canceller);
+                // Read after the canceller is known: a cancel from now on reaches the read.
+                if this.cancel_requested.load(SeqCst) {
+                    return Err(cancelled());
+                }
+                read(docs).await
+            })
+            .await;
+        match result {
+            Err(_) if ctl.cancel_requested.load(SeqCst) => Err(cancelled()),
+            other => other,
+        }
+    }
+
+    /// One page of the documents `q` selects in the collection or view `obj`: `limit`
+    /// documents from `offset` (see [`DocumentSession::find_page`]).
+    pub async fn documents_page(
+        &self,
+        workspace_id: &str,
+        obj: &ObjectRef,
+        q: &DocumentQuery,
+        offset: u64,
+        limit: u32,
+        known_columns: &[String],
+    ) -> AppResult<DocumentPage> {
+        self.document_read(workspace_id, obj, |docs| async move {
+            docs.find_page(obj, q, offset, limit, known_columns).await
+        })
+        .await
+    }
+
+    /// How many documents `q` selects in `obj`, `exact_threshold` being the user's exact
+    /// count threshold: an estimate without a filter, counted up to one past the
+    /// threshold with one (see [`DocumentSession::count`]).
+    pub async fn documents_count(
+        &self,
+        workspace_id: &str,
+        obj: &ObjectRef,
+        q: &DocumentQuery,
+        exact_threshold: u64,
+    ) -> AppResult<RowCount> {
+        self.document_read(workspace_id, obj, |docs| async move {
+            docs.count(obj, q, exact_threshold).await
+        })
+        .await
+    }
+
+    /// Top-level field names of a sample of `obj`, `_id` first: the table view's first
+    /// columns and the query bar's completion.
+    pub async fn documents_fields(
+        &self,
+        workspace_id: &str,
+        obj: &ObjectRef,
+    ) -> AppResult<Vec<String>> {
+        self.document_read(workspace_id, obj, |docs| async move {
+            docs.sample_fields(obj).await
+        })
+        .await
+    }
+
+    /// The whole document of `obj` whose `_id` is `id` (canonical Extended JSON, as a
+    /// page's `ids` gives it), written in `format`.
+    pub async fn document_get(
+        &self,
+        workspace_id: &str,
+        obj: &ObjectRef,
+        id: &str,
+        format: DocFormat,
+    ) -> AppResult<String> {
+        self.document_read(workspace_id, obj, |docs| async move {
+            docs.get_document(obj, id, format).await
+        })
+        .await
+    }
+
+    /// Cancels the document reads in flight on `obj` (pages, counts, samples, document
+    /// loads): they reject with `Cancelled`. No-op when there is none. Same contract as
+    /// [`Self::cancel`]: the reads are marked first (one that has not started will not),
+    /// then the driver cancel is sent and re-sent until they returned ([`resend_cancel`]):
+    /// `Ok(())` once they did; when one still runs at [`CANCEL_TIMEOUT`], the last
+    /// canceller error if any, else Connection [`CANCEL_TIMED_OUT`]. Reads started after
+    /// this call are not its targets.
+    pub async fn documents_cancel(&self, workspace_id: &str, obj: &ObjectRef) -> AppResult<()> {
+        let key = DocReads::key(workspace_id, obj);
+        let (targets, group) = {
+            let mut map = self.doc_reads.lock();
+            let Some(scope) = map.get_mut(&key).filter(|s| !s.reads.is_empty()) else {
+                return Ok(());
+            };
+            scope.cancel_loops += 1;
+            let group = Arc::new(DocCancelGroup {
+                left: AtomicUsize::new(scope.reads.len()),
+                done: AtomicBool::new(false),
+            });
+            for read in &scope.reads {
+                read.cancel_requested.store(true, SeqCst);
+                read.waiters
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(group.clone());
+            }
+            (scope.reads.clone(), group)
+        };
+        let _end = EndDocCancel {
+            reads: &self.doc_reads,
+            key,
+        };
+        let targets = &targets;
+        resend_cancel(&group.done, move || async move {
+            // Usually one canceller for all (same collection, same session); a read that
+            // runs on a rebuilt connection has its own.
+            let mut sent = Ok(());
+            for target in targets.iter().filter(|t| !t.finished.load(SeqCst)) {
+                if let Some(canceller) = target.canceller()
+                    && let Err(e) = canceller.cancel().await
+                {
+                    sent = Err(e);
+                }
+            }
+            sent
+        })
+        .await
+    }
+}
+
+// ---- end of document reads ----
 
 impl SessionManager {
     /// Tables, views and columns of `schema` for completion and the palette, cached per
@@ -2577,7 +2872,7 @@ impl SessionManager {
             self.flags,
             &cfg,
             password,
-            tunnel.as_deref(),
+            tunnel.as_ref(),
             Some(&r.traffic),
         )
         .await?;
@@ -2620,18 +2915,268 @@ impl SessionManager {
     }
 }
 
+// ---- Structure editing (plan 2026-12-08-tablemax-structure-editing-01: Task 7 below,
+// Task 11 adds the table actions after it).
+
+/// `structure_apply` whose preview, planned on the structure as it is now, is not the one
+/// the call says was approved (another statement, another note, no longer all or nothing):
+/// the table or the session changed since it was shown. Nothing ran.
+pub const STRUCTURE_CHANGED: &str =
+    "the table changed since this commit was reviewed: review the changes again";
+/// A `confirmed` `structure_apply` that does not say which preview was confirmed.
+pub const STRUCTURE_APPROVAL_MISSING: &str =
+    "a confirmed structure commit must carry the statements that were approved";
+/// `structure_apply` whose connection failed while its statements ran: the commit is
+/// neither known applied nor known failed.
+pub const STRUCTURE_OUTCOME_UNKNOWN: &str = "the connection was lost during the structure commit: \
+     the structure may or may not have changed, reload the table to check";
+
+/// Forgets what the workspace cached about the tables of a structure commit (their
+/// metadata, the completion catalogs) when the attempt ends, however it ends: applied,
+/// refused, failed, cancelled, outcome unknown, panic or drop.
+struct ForgetStructure<'a> {
+    mgr: &'a SessionManager,
+    workspace_id: &'a str,
+    /// The table, and the name a `RenameTable` gives it.
+    objects: Vec<ObjectRef>,
+}
+
+impl Drop for ForgetStructure<'_> {
+    fn drop(&mut self) {
+        for obj in &self.objects {
+            self.mgr.invalidate_table_info(self.workspace_id, obj);
+        }
+        self.mgr.catalogs.invalidate(self.workspace_id);
+        // Closed meanwhile: `close_workspace` forgot its catalogs before this commit ended,
+        // and the invalidation above made an entry for it again. (Checked after, not
+        // before: a close between a check and the invalidation would leave the entry.)
+        if !self.mgr.state().workspaces.contains_key(self.workspace_id) {
+            self.mgr.catalogs.forget(self.workspace_id);
+        }
+    }
+}
+
+/// The plan of `ops` on the table as `session` reads it now: the one path of the preview
+/// and of the commit, so the SQL shown is written by the code that writes the SQL run.
+/// `ops` go to [`ddl::plan`] as they came off the wire (a typed type or default is checked
+/// and written byte for byte: nothing here trims or rewrites one). A context of another
+/// dialect than the session's is refused ([`ddl::not_available`]).
+async fn plan_structure(
+    session: &dyn Session,
+    obj: &ObjectRef,
+    ops: &[AlterOp],
+) -> AppResult<(DdlContext, DdlPlan)> {
+    let ctx = session.ddl_context(obj).await?;
+    if ctx.dialect.dialect() != session.dialect() {
+        return Err(ddl::not_available());
+    }
+    let plan = ddl::plan(&ctx, ops)?;
+    Ok((ctx, plan))
+}
+
+impl SessionManager {
+    /// The exact SQL a structure commit of `ops` would run now: the table is read from the
+    /// database through the browse connection (`Session::ddl_context`, never the
+    /// `table_info` cache) and planned by `ddl::plan`. Nothing is executed and nothing is
+    /// confirmed: a preview only reads. `Invalid` "change <index>: …" (0-based, in `ops`)
+    /// for the first change that does not apply, `Invalid` for the whole list ("nothing to
+    /// change", a view) or where the connection does not edit structure.
+    pub async fn structure_preview(
+        &self,
+        workspace_id: &str,
+        obj: &ObjectRef,
+        ops: &[AlterOp],
+    ) -> AppResult<StructurePreview> {
+        let (_, plan) = self
+            .on_browse(workspace_id, |b| async move {
+                plan_structure(b.as_ref(), obj, ops).await
+            })
+            .await?;
+        Ok(plan.preview())
+    }
+
+    /// Applies `ops` to the table on the browse connection (the only write path of the
+    /// Structure and Index views): the table is read again from the database, planned by
+    /// the function the preview uses, and the plan is run by `Session::apply_ddl` (all or
+    /// nothing where the plan is transactional, lock waits bounded by
+    /// `ddl::ddl_lock_timeout_secs`). A statement the server refuses is an outcome that is
+    /// not applied. The contract is the one of [`Self::changes_apply`]:
+    ///
+    /// - Safe mode: every change is a write, whatever it changes (a commit is never classed
+    ///   lighter than its heaviest statement, and every statement of a plan is DDL). Unless
+    ///   `confirmed`, a commit the workspace's effective mode wants confirmed is refused
+    ///   with `ConfirmationRequired` (message: the change indices, `"0,1"`) before anything
+    ///   else: nothing is read, planned or run, and the commit slot is not taken.
+    /// - What runs is what was approved: `approved` is the preview the user was shown
+    ///   (`structure_preview`, sent back as received). The table is read again here, and a
+    ///   plan depends on what is read: the statements (a default, an index that became a
+    ///   constraint's, the column order) and also what is said about them (the indexes a
+    ///   `DROP COLUMN` takes with it, a sql_mode that truncates silently, all or nothing).
+    ///   When the preview of the plan made now differs from `approved` in any field, the
+    ///   commit is refused with `Invalid` ([`STRUCTURE_CHANGED`]) and nothing runs: the same
+    ///   SQL text with a warning the user never saw is not what was approved. `approved` is
+    ///   only compared, never run. A `confirmed` call must carry it
+    ///   ([`STRUCTURE_APPROVAL_MISSING`], before anything is read). A call that needs no
+    ///   confirmation may leave it out **for now** and then runs the plan of the table as it
+    ///   is, unchecked against what the Structure view's panel showed: the panel (Task 13 of
+    ///   the plan) always sends it, and once it does this becomes mandatory for every call.
+    ///   The preview itself rather than a hash of it: it is short, the comparison is exact
+    ///   with no encoding to agree on between the two sides, and what is compared is what
+    ///   was on screen, not a token standing for it.
+    /// - One commit per workspace at a time, row or structure: the slot is the one of
+    ///   `changes_apply` (`take_commit_slot`), refused with `Invalid`
+    ///   ([`COMMIT_ALREADY_RUNNING`]) while either kind runs, leaving the running one (and
+    ///   its cancel) alone, and ([`RECONNECT_RUNNING`]) while the workspace reconnects. The
+    ///   slot is freed on every path (returned, refused, cancelled, outcome unknown, panic,
+    ///   drop).
+    /// - [`Self::changes_cancel`] interrupts it: the read of the table (which may wait
+    ///   behind a lock), or the running statement; a cancel that came before the statements
+    ///   stops the commit there, whatever the read answered. The result is `Cancelled`.
+    /// - Unknown outcome: when the connection fails while the statements run
+    ///   (`ConnectionLost`, `Connection`, `Io`), the error keeps its kind and says that the
+    ///   structure may or may not have changed ([`STRUCTURE_OUTCOME_UNKNOWN`]), never that
+    ///   the commit failed; the browse connection is rebuilt by the next call and the
+    ///   commit is never retried.
+    ///
+    /// After the attempt, whatever its end, the cached metadata of the table (and of the
+    /// name a `RenameTable` gives it) and the workspace's catalogs are dropped. Errors made
+    /// here name no table, column or index and hold nothing of the connection's settings.
+    pub async fn structure_apply(
+        &self,
+        workspace_id: &str,
+        obj: &ObjectRef,
+        ops: &[AlterOp],
+        confirmed: bool,
+        approved: Option<&StructurePreview>,
+    ) -> AppResult<StructureOutcome> {
+        if confirmed {
+            if approved.is_none() {
+                return Err(AppError::new(
+                    ErrorKind::Invalid,
+                    STRUCTURE_APPROVAL_MISSING,
+                ));
+            }
+        } else {
+            let mode = self.workspace_safe_mode(workspace_id).await?;
+            let classes = vec![safety::StatementClass::Write; ops.len()];
+            let pending = safety::needs_confirmation(mode, &classes);
+            if !pending.is_empty() {
+                let indices: Vec<String> = pending.iter().map(usize::to_string).collect();
+                return Err(AppError::new(
+                    ErrorKind::ConfirmationRequired,
+                    indices.join(","),
+                ));
+            }
+        }
+        let ctl = self.take_commit_slot(workspace_id)?;
+        // Only now: the slot holds this call's ctl, so the guard uninstalls only its own.
+        let _end = EndApply {
+            mgr: self,
+            workspace_id,
+            ctl: ctl.clone(),
+        };
+        // Declared after `_end`, so dropped before it: the caches are forgotten before the
+        // slot is free for the next commit.
+        let _forget = ForgetStructure {
+            mgr: self,
+            workspace_id,
+            objects: std::iter::once(obj.clone())
+                .chain(ops.iter().filter_map(|op| match op {
+                    AlterOp::RenameTable { name } => Some(ObjectRef {
+                        schema: obj.schema.clone(),
+                        name: name.clone(),
+                    }),
+                    _ => None,
+                }))
+                .collect(),
+        };
+        let browse = self.browse(workspace_id).await?;
+        // Before the read: a `ddl_context` stuck behind a lock would otherwise hold the
+        // slot with nothing to interrupt it.
+        *ctl.canceller.lock().unwrap_or_else(|e| e.into_inner()) = Some(browse.canceller());
+        if ctl.cancel_requested.load(SeqCst) {
+            return Err(AppError::new(ErrorKind::Cancelled, "commit cancelled"));
+        }
+        let (ctx, plan) = match plan_structure(browse.as_ref(), obj, ops).await {
+            Ok(planned) => planned,
+            Err(e) => {
+                // Nothing ran: the read failed, or a change no longer applies.
+                if e.kind == ErrorKind::ConnectionLost {
+                    self.mark_browse_lost(workspace_id, browse.as_ref());
+                }
+                return Err(e);
+            }
+        };
+        // Everything the user was shown: the statements, their notes, all-or-nothing.
+        if approved.is_some_and(|seen| plan.preview() != *seen) {
+            return Err(AppError::new(ErrorKind::Invalid, STRUCTURE_CHANGED));
+        }
+        // A cancel that came during the read, whatever the read answered.
+        if ctl.cancel_requested.load(SeqCst) {
+            return Err(AppError::new(ErrorKind::Cancelled, "commit cancelled"));
+        }
+        match browse.apply_ddl(&ctx, &plan).await {
+            Ok(outcome) => Ok(outcome),
+            Err(e)
+                if matches!(
+                    e.kind,
+                    ErrorKind::ConnectionLost | ErrorKind::Connection | ErrorKind::Io
+                ) =>
+            {
+                // The driver's message is dropped: it may name the server, and it would
+                // read as a failure.
+                self.mark_browse_lost(workspace_id, browse.as_ref());
+                Err(AppError::new(e.kind, STRUCTURE_OUTCOME_UNKNOWN))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Takes the workspace's commit slot (`applying`) for a commit on the browse
+    /// connection, of rows (`changes_apply`), of structure or a table action: the one place
+    /// that decides whether a commit may start. The caller wraps the ctl in an [`EndApply`]
+    /// at once. `Invalid` ([`COMMIT_ALREADY_RUNNING`]) while a commit of any kind runs, and
+    /// ([`RECONNECT_RUNNING`]) while the workspace reconnects: the commit would go through
+    /// the tunnel the reconnect is closing and be cut mid-way. Both are read under the one
+    /// state lock `reconnect_workspace` takes to read `applying` and set `reconnecting`, so
+    /// a commit and a reconnect never overlap.
+    fn take_commit_slot(&self, workspace_id: &str) -> AppResult<Arc<ApplyCtl>> {
+        let ctl = Arc::new(ApplyCtl::default());
+        let mut st = self.state();
+        let ws = st
+            .workspaces
+            .get_mut(workspace_id)
+            .ok_or_else(|| workspace_not_found(workspace_id))?;
+        if ws.applying.is_some() {
+            return Err(AppError::new(ErrorKind::Invalid, COMMIT_ALREADY_RUNNING));
+        }
+        if ws.reconnecting {
+            return Err(AppError::new(ErrorKind::Invalid, RECONNECT_RUNNING));
+        }
+        ws.applying = Some(ctl.clone());
+        Ok(ctl)
+    }
+}
+
 fn history_entry(
     connection_id: &str,
     sql: &str,
-    result: &AppResult<StatementOutcome>,
+    result: Result<&StatementOutcome, &AppError>,
 ) -> NewHistoryEntry {
     let (elapsed_ms, rows, error) = match result {
         Ok(o) => (
             Some(o.elapsed_ms),
             // A command's own count first: rows a PostgreSQL rule returned with it are not
-            // the rows it wrote.
-            o.rows_affected
-                .or_else(|| o.result.as_ref().map(|r| r.rows.len() as u64)),
+            // the rows it wrote. Otherwise the rows of every set the statement returned
+            // (a MySQL CALL may send several): one entry per statement.
+            o.rows_affected.or_else(|| {
+                o.result.as_ref().map(|r| {
+                    std::iter::once(r)
+                        .chain(&o.more)
+                        .map(|set| set.rows.len() as u64)
+                        .sum()
+                })
+            }),
             None,
         ),
         Err(e) => (None, None, Some(e.message.clone())),
@@ -2835,10 +3380,11 @@ mod tests {
             history_entry(
                 "c",
                 "q",
-                &Ok(StatementOutcome {
+                Ok(&StatementOutcome {
                     result,
                     rows_affected,
                     elapsed_ms: 1,
+                    ..Default::default()
                 }),
             )
             .rows
@@ -2848,6 +3394,19 @@ mod tests {
         assert_eq!(rows(Some(set(2)), None), Some(2));
         assert_eq!(rows(None, Some(5)), Some(5));
         assert_eq!(rows(None, None), None);
+        // A MySQL CALL that sent three sets: one entry, the rows of all of them (#36).
+        let call = history_entry(
+            "c",
+            "call p()",
+            Ok(&StatementOutcome {
+                result: Some(set(2)),
+                more: vec![set(3), set(0)],
+                ..Default::default()
+            }),
+        );
+        assert_eq!(call.rows, Some(5));
+        let failed = history_entry("c", "call p()", Err(&AppError::new(ErrorKind::Query, "boom")));
+        assert_eq!((failed.rows, failed.error.as_deref()), (None, Some("boom")));
     }
 
     struct Fx {
@@ -2939,7 +3498,7 @@ mod tests {
         match e {
             ExecEvent::StatementStarted { index } => format!("started{index}"),
             ExecEvent::StatementFinished { index, .. } => format!("finished{index}"),
-            ExecEvent::StatementFailed { index, error } => {
+            ExecEvent::StatementFailed { index, error, .. } => {
                 format!("failed{index}:{:?}", error.kind)
             }
             ExecEvent::BatchFinished { cancelled } => format!("batch:{cancelled}"),
@@ -3083,6 +3642,1000 @@ mod tests {
             .unwrap();
         assert!(o.applied, "{o:?}");
         assert!(fx.mgr.state().workspaces[&ws].applying.is_none());
+    }
+
+    /// Structure preview and commit (plan 2026-12-08-tablemax-structure-editing-01, Task 7)
+    /// on a fake PostgreSQL session: no database.
+    mod structure {
+        use super::*;
+        use crate::driver::ddl::postgres::PgContext;
+        use crate::driver::ddl::sqlite::SqliteContext;
+        use crate::driver::ddl::{
+            ColumnDefault, ColumnPatch, DdlNote, DialectContext, NewColumn, NewIndex,
+        };
+        use crate::driver::meta::{ColumnInfo, IndexInfo};
+
+        const WS: &str = "w-ddl";
+
+        /// What the fake session's `apply_ddl` does.
+        #[derive(Clone, Copy)]
+        enum Apply {
+            Done,
+            /// The server refuses the first statement.
+            Refused,
+            /// The connection drops while the statements run.
+            Lost,
+            /// The connection fails at COMMIT.
+            Interrupted,
+            /// Waits for its canceller, then `Cancelled`.
+            UntilCancelled,
+            Panics,
+        }
+
+        /// A PostgreSQL browse session that serves `ctx` as the structure of every table,
+        /// counts its `ddl_context` calls and keeps the statements of each `apply_ddl` call.
+        struct DdlSession {
+            ctx: Mutex<DdlContext>,
+            /// Held by a test to keep a `ddl_context` call in flight.
+            hold: Arc<tokio::sync::Mutex<()>>,
+            reads: AtomicUsize,
+            applied: Mutex<Vec<Vec<String>>>,
+            /// The context each `apply_ddl` call was given.
+            planned_on: Mutex<Vec<DdlContext>>,
+            apply: Mutex<Apply>,
+            /// An `apply_ddl` call is waiting for its cancel.
+            waiting: AtomicBool,
+            cancels: Arc<AtomicUsize>,
+        }
+
+        impl DdlSession {
+            fn reads(&self) -> usize {
+                self.reads.load(SeqCst)
+            }
+            fn applied(&self) -> Vec<Vec<String>> {
+                self.applied.lock().unwrap().clone()
+            }
+            fn set(&self, apply: Apply) {
+                *self.apply.lock().unwrap() = apply;
+            }
+            /// Another client changes the table.
+            fn change(&self, f: impl FnOnce(&mut DdlContext)) {
+                f(&mut self.ctx.lock().unwrap());
+            }
+        }
+
+        #[async_trait]
+        impl SessionBase for DdlSession {
+            fn server_version(&self) -> String {
+                "ddl".into()
+            }
+            async fn list_schemas(&self) -> AppResult<Vec<String>> {
+                Ok(vec![])
+            }
+            async fn list_objects(&self, _: Option<&str>) -> AppResult<Vec<DbObject>> {
+                Ok(vec![])
+            }
+            async fn count_rows(&self, _: &ObjectRef, _: u64) -> AppResult<RowCount> {
+                Ok(RowCount::Exact(0))
+            }
+            fn canceller(&self) -> Arc<dyn Canceller> {
+                Arc::new(CountingCanceller(self.cancels.clone(), Duration::ZERO))
+            }
+            async fn close(&self) -> AppResult<()> {
+                Ok(())
+            }
+            async fn catalog(&self, _: Option<&str>) -> AppResult<Catalog> {
+                Err(AppError::new(ErrorKind::Invalid, "ddl"))
+            }
+            async fn list_databases(&self) -> AppResult<Vec<String>> {
+                Ok(vec![])
+            }
+        }
+
+        #[async_trait]
+        impl Session for DdlSession {
+            fn dialect(&self) -> Dialect {
+                Dialect::Postgres
+            }
+            async fn query(&self, _: &Statement) -> AppResult<ResultSet> {
+                Err(AppError::new(ErrorKind::Invalid, "ddl"))
+            }
+            async fn query_full(&self, _: &Statement) -> AppResult<ResultSet> {
+                Err(AppError::new(ErrorKind::Invalid, "ddl"))
+            }
+            async fn apply(&self, _: &[Statement], _: &[bool]) -> AppResult<ApplyOutcome> {
+                Err(AppError::new(ErrorKind::Invalid, "ddl"))
+            }
+            async fn table_info(&self, _: &ObjectRef) -> AppResult<TableInfo> {
+                Err(AppError::new(ErrorKind::Invalid, "ddl"))
+            }
+            async fn table_ddl(&self, _: &ObjectRef) -> AppResult<String> {
+                Err(AppError::new(ErrorKind::Invalid, "ddl"))
+            }
+            async fn execute(&self, _: &str) -> AppResult<StatementOutcome> {
+                Err(AppError::new(ErrorKind::Invalid, "ddl"))
+            }
+            async fn list_routines(&self, _: Option<&str>) -> AppResult<Vec<DbRoutine>> {
+                Ok(vec![])
+            }
+            async fn ddl_context(&self, _: &ObjectRef) -> AppResult<DdlContext> {
+                self.reads.fetch_add(1, SeqCst);
+                let _hold = self.hold.lock().await;
+                Ok(self.ctx.lock().unwrap().clone())
+            }
+            async fn apply_ddl(
+                &self,
+                ctx: &DdlContext,
+                plan: &DdlPlan,
+            ) -> AppResult<StructureOutcome> {
+                self.applied.lock().unwrap().push(plan.statements.clone());
+                self.planned_on.lock().unwrap().push(ctx.clone());
+                let apply = *self.apply.lock().unwrap();
+                match apply {
+                    Apply::Done => Ok(StructureOutcome {
+                        applied: true,
+                        failed_index: None,
+                        error: None,
+                        committed: 0,
+                    }),
+                    Apply::Refused => Ok(StructureOutcome {
+                        applied: false,
+                        failed_index: Some(0),
+                        error: Some(AppError::new(ErrorKind::Query, "permission denied")),
+                        committed: 0,
+                    }),
+                    Apply::Lost => Err(AppError::new(
+                        ErrorKind::ConnectionLost,
+                        "connection to db.internal.example:5432 failed",
+                    )),
+                    Apply::Interrupted => Err(AppError::new(
+                        ErrorKind::Connection,
+                        "COMMIT failed: broken pipe (admin_user@db.internal.example)",
+                    )),
+                    Apply::UntilCancelled => {
+                        self.waiting.store(true, SeqCst);
+                        while self.cancels.load(SeqCst) == 0 {
+                            tokio::time::sleep(Duration::from_millis(2)).await;
+                        }
+                        Err(AppError::new(ErrorKind::Cancelled, "query cancelled"))
+                    }
+                    Apply::Panics => panic!("the fake session panics"),
+                }
+            }
+        }
+
+        fn column(name: &str, type_name: &str, nullable: bool) -> ColumnInfo {
+            ColumnInfo {
+                name: name.into(),
+                type_name: type_name.into(),
+                base_type: type_name.into(),
+                nullable,
+                default: None,
+                auto_increment: false,
+                generated: false,
+                binary: false,
+                comment: None,
+            }
+        }
+
+        fn items() -> ObjectRef {
+            obj(Some("public"), "items")
+        }
+
+        /// `public.items(id, name, note)`: a primary key and a plain index on `name`.
+        fn items_info() -> TableInfo {
+            let index = |name: &str, column: &str, primary: bool| IndexInfo {
+                name: name.into(),
+                columns: vec![column.into()],
+                unique: primary,
+                primary,
+                definition: None,
+            };
+            TableInfo {
+                object: items(),
+                kind: ObjectKind::Table,
+                columns: vec![
+                    column("id", "integer", false),
+                    column("name", "text", false),
+                    column("note", "text", true),
+                ],
+                primary_key: vec!["id".into()],
+                indexes: vec![
+                    index("items_pkey", "id", true),
+                    index("items_name_idx", "name", false),
+                ],
+                foreign_keys: vec![],
+                row_key: Some(vec!["id".into()]),
+                has_rowid: false,
+            }
+        }
+
+        /// A workspace (PostgreSQL, tagged local) whose browse connection is a [`DdlSession`].
+        fn ddl_workspace(fx: &Fx) -> Arc<DdlSession> {
+            let session = Arc::new(DdlSession {
+                ctx: Mutex::new(DdlContext {
+                    info: items_info(),
+                    dialect: DialectContext::Postgres(PgContext {
+                        constraint_indexes: vec!["items_pkey".into()],
+                    }),
+                }),
+                hold: Arc::default(),
+                reads: AtomicUsize::new(0),
+                applied: Mutex::new(Vec::new()),
+                planned_on: Mutex::new(Vec::new()),
+                apply: Mutex::new(Apply::Done),
+                waiting: AtomicBool::new(false),
+                cancels: Arc::default(),
+            });
+            insert_stub_workspace(&fx.mgr, WS, session.clone());
+            session
+        }
+
+        fn configure(fx: &Fx, f: impl FnOnce(&mut ConnectionConfig)) {
+            f(&mut fx.mgr.state().workspaces.get_mut(WS).unwrap().config);
+        }
+
+        fn prod(fx: &Fx) {
+            configure(fx, |c| c.env_tag = EnvTag::Prod);
+        }
+
+        fn patch(name: &str, patch: ColumnPatch) -> AlterOp {
+            AlterOp::AlterColumn {
+                name: name.into(),
+                patch,
+            }
+        }
+
+        /// A comment on `note` and the drop of `items_name_idx`: two statements.
+        fn two_ops() -> Vec<AlterOp> {
+            vec![
+                patch(
+                    "note",
+                    ColumnPatch {
+                        comment: Some("hello".into()),
+                        ..Default::default()
+                    },
+                ),
+                AlterOp::DropIndex {
+                    name: "items_name_idx".into(),
+                },
+            ]
+        }
+
+        /// The whole preview: what the interface shows and sends back as approved.
+        async fn seen(fx: &Fx, ops: &[AlterOp]) -> StructurePreview {
+            fx.mgr.structure_preview(WS, &items(), ops).await.unwrap()
+        }
+
+        async fn preview(fx: &Fx, ops: &[AlterOp]) -> Vec<String> {
+            seen(fx, ops).await.statements
+        }
+
+        /// A preview of `statements` without a note, in one transaction: what the fake
+        /// PostgreSQL table gives unless a test adds an index to a dropped column.
+        fn approval(statements: &[String]) -> StructurePreview {
+            StructurePreview {
+                statements: statements.to_vec(),
+                transactional: true,
+                notes: vec![],
+            }
+        }
+
+        async fn commit(
+            fx: &Fx,
+            ops: &[AlterOp],
+            confirmed: bool,
+            approved: Option<&StructurePreview>,
+        ) -> AppResult<StructureOutcome> {
+            fx.mgr
+                .structure_apply(WS, &items(), ops, confirmed, approved)
+                .await
+        }
+
+        /// Starts a commit of [`two_ops`] that the test leaves in flight.
+        fn start_commit(fx: &Fx) -> tokio::task::JoinHandle<AppResult<StructureOutcome>> {
+            let mgr = fx.mgr.clone();
+            tokio::spawn(async move {
+                mgr.structure_apply(WS, &items(), &two_ops(), false, None)
+                    .await
+            })
+        }
+
+        async fn until(cond: impl Fn() -> bool) {
+            tokio::time::timeout(WAIT, async {
+                while !cond() {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            })
+            .await
+            .expect("the awaited state was reached");
+        }
+
+        fn slot_free(fx: &Fx) -> bool {
+            fx.mgr.state().workspaces[WS].applying.is_none()
+        }
+
+        fn key(name: &str) -> (Option<String>, String) {
+            (Some("public".into()), name.into())
+        }
+
+        /// Caches the metadata of `names` and the catalog of `public`.
+        fn seed_caches(fx: &Fx, names: &[&str]) {
+            {
+                let mut st = fx.mgr.state();
+                let ws = st.workspaces.get_mut(WS).unwrap();
+                for name in names {
+                    ws.table_info.insert(key(name), Arc::new(items_info()));
+                }
+            }
+            let catalog = Arc::new(Catalog {
+                schema: Some("public".into()),
+                tables: vec![],
+            });
+            let generation = fx.mgr.catalogs.generation(WS);
+            fx.mgr
+                .catalogs
+                .put(WS, Some("public"), generation, catalog, || true);
+        }
+
+        fn cached(fx: &Fx, name: &str) -> bool {
+            fx.mgr.state().workspaces[WS]
+                .table_info
+                .contains_key(&key(name))
+        }
+
+        fn catalog_cached(fx: &Fx) -> bool {
+            fx.mgr.catalogs.get(WS, Some("public")).is_some()
+        }
+
+        #[tokio::test]
+        async fn unconfirmed_structure_commit_on_prod_is_refused_before_reading() {
+            let fx = fixture();
+            let s = ddl_workspace(&fx);
+            prod(&fx);
+            seed_caches(&fx, &["items"]);
+            let e = commit(&fx, &two_ops(), false, None).await.unwrap_err();
+            assert_eq!(
+                (e.kind, e.message.as_str()),
+                (ErrorKind::ConfirmationRequired, "0,1")
+            );
+            // Saying which statements were seen does not stand for the confirmation.
+            let seen = vec!["DROP INDEX x".to_string()];
+            let e = commit(&fx, &two_ops(), false, Some(&approval(&seen)))
+                .await
+                .unwrap_err();
+            assert_eq!(e.kind, ErrorKind::ConfirmationRequired);
+            // Nothing was read, run, taken or forgotten.
+            assert_eq!(s.reads(), 0);
+            assert!(s.applied().is_empty());
+            assert!(slot_free(&fx));
+            assert!(cached(&fx, "items") && catalog_cached(&fx));
+            // Confirmed, with the statements of the preview: they run.
+            let shown = preview(&fx, &two_ops()).await;
+            let o = commit(&fx, &two_ops(), true, Some(&approval(&shown)))
+                .await
+                .unwrap();
+            assert!(o.applied, "{o:?}");
+            assert_eq!(s.applied(), vec![shown]);
+        }
+
+        /// A structure change is never lighter than a write, whatever it changes, and no
+        /// statement of its plan is anything else; the mode decides as for `changes_apply`.
+        #[tokio::test]
+        async fn every_structure_change_is_confirmed_as_a_write() {
+            let fx = fixture();
+            let s = ddl_workspace(&fx);
+            prod(&fx);
+            let ops = vec![
+                patch(
+                    "note",
+                    ColumnPatch {
+                        comment: Some("only a comment".into()),
+                        ..Default::default()
+                    },
+                ),
+                AlterOp::AddIndex {
+                    index: NewIndex {
+                        name: "items_note_idx".into(),
+                        columns: vec!["note".into()],
+                        unique: false,
+                    },
+                },
+                AlterOp::RenameTable {
+                    name: "items2".into(),
+                },
+            ];
+            let e = commit(&fx, &ops, false, None).await.unwrap_err();
+            assert_eq!(
+                (e.kind, e.message.as_str()),
+                (ErrorKind::ConfirmationRequired, "0,1,2")
+            );
+            let shown = preview(&fx, &ops).await;
+            assert!(!shown.is_empty());
+            for sql in &shown {
+                assert_eq!(
+                    safety::classify(Dialect::Postgres, sql),
+                    safety::StatementClass::Write,
+                    "{sql}"
+                );
+            }
+            // Confirm-all, on any environment.
+            configure(&fx, |c| {
+                c.env_tag = EnvTag::Local;
+                c.safe_mode = Some(SafeMode::ConfirmAll);
+            });
+            let e = commit(&fx, &ops, false, None).await.unwrap_err();
+            assert_eq!(
+                (e.kind, e.message.as_str()),
+                (ErrorKind::ConfirmationRequired, "0,1,2")
+            );
+            assert!(s.applied().is_empty());
+            // Safe mode switched off for the connection: no confirmation, as for row commits.
+            configure(&fx, |c| {
+                c.env_tag = EnvTag::Prod;
+                c.safe_mode = Some(SafeMode::Off);
+            });
+            let o = commit(&fx, &ops, false, None).await.unwrap();
+            assert!(o.applied);
+            assert_eq!(s.applied(), vec![shown]);
+        }
+
+        /// What runs is what was approved: the table is read again at the commit, and when
+        /// the statements planned on it are not the approved ones, nothing runs.
+        #[tokio::test]
+        async fn a_table_changed_since_the_preview_is_refused_and_nothing_runs() {
+            let fx = fixture();
+            let s = ddl_workspace(&fx);
+            prod(&fx);
+            let ops = two_ops();
+            let shown = preview(&fx, &ops).await;
+            // Meanwhile another client made the index a constraint's: same changes, other SQL.
+            s.change(|ctx| {
+                if let DialectContext::Postgres(pg) = &mut ctx.dialect {
+                    pg.constraint_indexes.push("items_name_idx".into());
+                }
+            });
+            seed_caches(&fx, &["items"]);
+            let e = commit(&fx, &ops, true, Some(&approval(&shown)))
+                .await
+                .unwrap_err();
+            assert_eq!(
+                (e.kind, e.message.as_str()),
+                (ErrorKind::Invalid, STRUCTURE_CHANGED)
+            );
+            assert_eq!(
+                STRUCTURE_CHANGED,
+                "the table changed since this commit was reviewed: review the changes again"
+            );
+            assert!(s.applied().is_empty(), "nothing ran");
+            assert!(slot_free(&fx));
+            // The interface reads the table again: nothing cached about it is kept.
+            assert!(!cached(&fx, "items") && !catalog_cached(&fx));
+            // Any difference counts: fewer, more, reordered, padded, none.
+            let now = preview(&fx, &ops).await;
+            assert_eq!(now.len(), 2);
+            assert_ne!(now, shown);
+            let wrong: Vec<Vec<String>> = vec![
+                now[..1].to_vec(),
+                [now.clone(), vec!["DROP TABLE \"public\".\"items\"".into()]].concat(),
+                now.iter().rev().cloned().collect(),
+                now.iter().map(|sql| format!("{sql} ")).collect(),
+                vec![],
+            ];
+            for approved in &wrong {
+                let e = commit(&fx, &ops, true, Some(&approval(approved)))
+                    .await
+                    .unwrap_err();
+                assert_eq!(e.message, STRUCTURE_CHANGED, "{approved:?}");
+            }
+            assert!(
+                s.applied().is_empty(),
+                "the approved list is compared, never run"
+            );
+            // The statements of the table as it is now, approved: exactly those run.
+            let o = commit(&fx, &ops, true, Some(&approval(&now)))
+                .await
+                .unwrap();
+            assert!(o.applied);
+            assert_eq!(s.applied(), vec![now]);
+        }
+
+        /// The plan also follows the column order, and a call that needs no confirmation is
+        /// held to the statements it says were seen.
+        #[tokio::test]
+        async fn a_reordered_table_is_refused_without_safe_mode_too() {
+            let fx = fixture();
+            let s = ddl_workspace(&fx);
+            let nullable = |on: bool| ColumnPatch {
+                nullable: Some(on),
+                ..Default::default()
+            };
+            let ops = vec![
+                patch("name", nullable(true)),
+                patch("note", nullable(false)),
+            ];
+            let shown = preview(&fx, &ops).await;
+            s.change(|ctx| ctx.info.columns.swap(1, 2));
+            let e = commit(&fx, &ops, false, Some(&approval(&shown)))
+                .await
+                .unwrap_err();
+            assert_eq!(
+                (e.kind, e.message.as_str()),
+                (ErrorKind::Invalid, STRUCTURE_CHANGED)
+            );
+            assert!(s.applied().is_empty());
+            // Without a list of seen statements, the commit runs the plan of the table as it is.
+            let now = preview(&fx, &ops).await;
+            let o = commit(&fx, &ops, false, None).await.unwrap();
+            assert!(o.applied);
+            assert_eq!(s.applied(), vec![now]);
+        }
+
+        #[tokio::test]
+        async fn a_confirmed_commit_without_its_statements_is_refused_before_reading() {
+            let fx = fixture();
+            let s = ddl_workspace(&fx);
+            for tag in [EnvTag::Local, EnvTag::Prod] {
+                configure(&fx, |c| c.env_tag = tag);
+                let e = commit(&fx, &two_ops(), true, None).await.unwrap_err();
+                assert_eq!(
+                    (e.kind, e.message.as_str()),
+                    (ErrorKind::Invalid, STRUCTURE_APPROVAL_MISSING)
+                );
+            }
+            assert_eq!(s.reads(), 0);
+            assert!(s.applied().is_empty());
+            assert!(slot_free(&fx));
+        }
+
+        #[tokio::test]
+        async fn structure_commit_shares_the_commit_slot() {
+            use crate::driver::dml::{EditValue, RowChange, RowKey};
+            let fx = fixture();
+            let s = ddl_workspace(&fx);
+            // A row commit holds the slot: the structure commit is refused and reads nothing.
+            let running = Arc::new(ApplyCtl::default());
+            fx.mgr.state().workspaces.get_mut(WS).unwrap().applying = Some(running.clone());
+            let e = commit(&fx, &two_ops(), false, None).await.unwrap_err();
+            assert_eq!(
+                (e.kind, e.message.as_str()),
+                (ErrorKind::Invalid, COMMIT_ALREADY_RUNNING)
+            );
+            assert_eq!(s.reads(), 0);
+            let still = fx.mgr.state().workspaces[WS].applying.clone();
+            assert!(still.is_some_and(|c| Arc::ptr_eq(&c, &running)));
+            assert!(!running.finished.load(SeqCst));
+            fx.mgr.state().workspaces.get_mut(WS).unwrap().applying = None;
+            // A structure commit holds it: a row commit and a second structure commit are
+            // refused, and the running one stays cancellable.
+            s.set(Apply::UntilCancelled);
+            let task = start_commit(&fx);
+            until(|| s.waiting.load(SeqCst)).await;
+            let changes = [RowChange::Update {
+                key: RowKey(vec![("id".into(), CellValue::Int(1))]),
+                set: vec![("name".into(), EditValue::Text("z".into()))],
+            }];
+            let e = fx
+                .mgr
+                .changes_apply(WS, &items(), &changes, true)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                (e.kind, e.message.as_str()),
+                (ErrorKind::Invalid, COMMIT_ALREADY_RUNNING)
+            );
+            let e = commit(&fx, &two_ops(), false, None).await.unwrap_err();
+            assert_eq!(e.message, COMMIT_ALREADY_RUNNING);
+            assert_eq!(
+                s.applied().len(),
+                1,
+                "only the first commit reached the session"
+            );
+            assert!(!slot_free(&fx));
+            fx.mgr.changes_cancel(WS).await.unwrap();
+            assert_eq!(task.await.unwrap().unwrap_err().kind, ErrorKind::Cancelled);
+            assert!(slot_free(&fx));
+        }
+
+        #[tokio::test]
+        async fn changes_cancel_stops_a_structure_commit() {
+            let fx = fixture();
+            let s = ddl_workspace(&fx);
+            s.set(Apply::UntilCancelled);
+            let task = start_commit(&fx);
+            until(|| s.waiting.load(SeqCst)).await;
+            fx.mgr.changes_cancel(WS).await.unwrap();
+            let e = task.await.unwrap().unwrap_err();
+            assert_eq!(e.kind, ErrorKind::Cancelled);
+            assert!(s.cancels.load(SeqCst) >= 1);
+            assert!(slot_free(&fx));
+        }
+
+        /// A cancel while the table is still being read reaches the connection (a read stuck
+        /// behind a lock must not hold the commit slot), and the commit stops before any
+        /// statement whatever the read then answers.
+        #[tokio::test]
+        async fn cancel_during_the_read_reaches_the_connection_and_runs_nothing() {
+            let fx = fixture();
+            let s = ddl_workspace(&fx);
+            let reading = s.hold.clone().lock_owned().await;
+            let task = start_commit(&fx);
+            until(|| s.reads() == 1).await;
+            let cancel = {
+                let mgr = fx.mgr.clone();
+                tokio::spawn(async move { mgr.changes_cancel(WS).await })
+            };
+            until(|| s.cancels.load(SeqCst) >= 1).await;
+            // This fake read ignores its cancel and answers: the commit still stops.
+            drop(reading);
+            let e = task.await.unwrap().unwrap_err();
+            assert_eq!(
+                (e.kind, e.message.as_str()),
+                (ErrorKind::Cancelled, "commit cancelled")
+            );
+            cancel.await.unwrap().unwrap();
+            assert!(s.applied().is_empty());
+            assert!(slot_free(&fx));
+        }
+
+        /// Commits and a reconnect never overlap: while the workspace reconnects, a structure
+        /// commit (and a row commit, through the same check) is refused before anything.
+        #[tokio::test]
+        async fn structure_commit_is_refused_while_the_workspace_reconnects() {
+            use crate::driver::dml::{EditValue, RowChange, RowKey};
+            let fx = fixture();
+            let s = ddl_workspace(&fx);
+            let reconnecting = |on: bool| {
+                fx.mgr.state().workspaces.get_mut(WS).unwrap().reconnecting = on;
+            };
+            reconnecting(true);
+            let e = commit(&fx, &two_ops(), false, None).await.unwrap_err();
+            assert_eq!(
+                (e.kind, e.message.as_str()),
+                (ErrorKind::Invalid, RECONNECT_RUNNING)
+            );
+            let changes = [RowChange::Update {
+                key: RowKey(vec![("id".into(), CellValue::Int(1))]),
+                set: vec![("name".into(), EditValue::Text("z".into()))],
+            }];
+            let e = fx
+                .mgr
+                .changes_apply(WS, &items(), &changes, true)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                (e.kind, e.message.as_str()),
+                (ErrorKind::Invalid, RECONNECT_RUNNING)
+            );
+            assert_eq!(s.reads(), 0);
+            assert!(s.applied().is_empty());
+            assert!(slot_free(&fx));
+            // The reconnect over, the workspace commits again.
+            reconnecting(false);
+            let o = commit(&fx, &two_ops(), false, None).await.unwrap();
+            assert!(o.applied);
+        }
+
+        /// The approval covers everything the user was shown, not only the SQL text: a
+        /// warning that appeared since (here an index the `DROP COLUMN` now takes with it,
+        /// for the same statement) or a lost all-or-nothing guarantee refuses the commit.
+        #[tokio::test]
+        async fn a_warning_that_appeared_since_the_preview_is_refused() {
+            let fx = fixture();
+            let s = ddl_workspace(&fx);
+            prod(&fx);
+            let ops = vec![AlterOp::DropColumn {
+                name: "note".into(),
+            }];
+            let shown = seen(&fx, &ops).await;
+            assert!(shown.notes.is_empty() && shown.transactional);
+            // Meanwhile another client indexes the column.
+            s.change(|ctx| {
+                ctx.info.indexes.push(IndexInfo {
+                    name: "items_note_idx".into(),
+                    columns: vec!["note".into()],
+                    unique: false,
+                    primary: false,
+                    definition: None,
+                })
+            });
+            let now = seen(&fx, &ops).await;
+            assert_eq!(now.statements, shown.statements, "the same SQL text");
+            assert_eq!(
+                now.notes,
+                vec![DdlNote::IndexesAffected {
+                    names: vec!["items_note_idx".into()]
+                }]
+            );
+            let e = commit(&fx, &ops, true, Some(&shown)).await.unwrap_err();
+            assert_eq!(
+                (e.kind, e.message.as_str()),
+                (ErrorKind::Invalid, STRUCTURE_CHANGED)
+            );
+            let not_atomic = StructurePreview {
+                transactional: false,
+                ..now.clone()
+            };
+            let e = commit(&fx, &ops, true, Some(&not_atomic))
+                .await
+                .unwrap_err();
+            assert_eq!(e.message, STRUCTURE_CHANGED);
+            assert!(s.applied().is_empty(), "nothing ran");
+            assert!(slot_free(&fx));
+            // Shown with its warning and approved: it runs.
+            let o = commit(&fx, &ops, true, Some(&now)).await.unwrap();
+            assert!(o.applied);
+            assert_eq!(s.applied(), vec![now.statements]);
+        }
+
+        /// A workspace closed while its commit runs is forgotten for good: the end of the
+        /// commit does not make a catalog entry for it again.
+        #[tokio::test]
+        async fn a_workspace_closed_during_the_commit_leaves_no_catalog_entry() {
+            let fx = fixture();
+            let s = ddl_workspace(&fx);
+            s.set(Apply::UntilCancelled);
+            let task = start_commit(&fx);
+            until(|| s.waiting.load(SeqCst)).await;
+            fx.mgr.close_workspace(WS).await.unwrap();
+            assert_eq!(task.await.unwrap().unwrap_err().kind, ErrorKind::Cancelled);
+            assert_eq!(fx.mgr.catalogs.generation(WS), 0);
+            assert!(fx.mgr.catalogs.get(WS, Some("public")).is_none());
+        }
+
+        #[tokio::test]
+        async fn preview_and_apply_share_one_plan() {
+            let fx = fixture();
+            let s = ddl_workspace(&fx);
+            let p = fx
+                .mgr
+                .structure_preview(WS, &items(), &two_ops())
+                .await
+                .unwrap();
+            assert_eq!(p.statements.len(), 2);
+            assert!(p.transactional);
+            // A preview reads the table (never a cache) and runs nothing.
+            assert_eq!(s.reads(), 1);
+            assert!(s.applied().is_empty());
+            let again = preview(&fx, &two_ops()).await;
+            assert_eq!(again, p.statements);
+            assert_eq!(s.reads(), 2);
+            let o = commit(&fx, &two_ops(), false, None).await.unwrap();
+            assert!(o.applied);
+            // The commit read the table again and ran the statements of the preview, handing
+            // the driver the context they were written from.
+            assert_eq!(s.reads(), 3);
+            assert_eq!(s.applied(), vec![p.statements]);
+            let read = s.ctx.lock().unwrap().clone();
+            assert_eq!(*s.planned_on.lock().unwrap(), vec![read]);
+        }
+
+        /// A typed type or default reaches the statements as typed: nothing between the wire
+        /// type and the plan trims or rewrites it, so what `ddl::fragment` checked is what runs.
+        #[tokio::test]
+        async fn typed_fragments_reach_the_statements_byte_for_byte() {
+            let fx = fixture();
+            let s = ddl_workspace(&fx);
+            let add = |type_name: &str, default: &str| {
+                vec![AlterOp::AddColumn {
+                    column: NewColumn {
+                        name: "price".into(),
+                        type_name: type_name.into(),
+                        nullable: false,
+                        default: ColumnDefault::Expression(default.into()),
+                        comment: None,
+                    },
+                }]
+            };
+            let (type_name, default) = ("numeric(12,  2)", "'  a  B '");
+            let ops = add(type_name, default);
+            let shown = preview(&fx, &ops).await;
+            assert!(
+                shown
+                    .iter()
+                    .any(|sql| sql.contains(type_name) && sql.contains(default)),
+                "{shown:?}"
+            );
+            let o = commit(&fx, &ops, false, Some(&approval(&shown)))
+                .await
+                .unwrap();
+            assert!(o.applied);
+            assert_eq!(s.applied(), vec![shown]);
+            // A padded fragment is refused as it is, not trimmed into an accepted one.
+            for ops in [add(" integer", "0"), add("integer", "0 ")] {
+                let e = commit(&fx, &ops, false, None).await.unwrap_err();
+                assert_eq!(e.kind, ErrorKind::Invalid);
+                assert!(e.message.starts_with("change 0: "), "{}", e.message);
+            }
+            assert_eq!(s.applied().len(), 1);
+        }
+
+        #[tokio::test]
+        async fn caches_dropped_after_success_and_failure() {
+            let fx = fixture();
+            let s = ddl_workspace(&fx);
+            let rename = vec![AlterOp::RenameTable {
+                name: "items2".into(),
+            }];
+            let seed = || seed_caches(&fx, &["items", "items2", "other"]);
+            let dropped =
+                || !cached(&fx, "items") && !cached(&fx, "items2") && !catalog_cached(&fx);
+            // A preview leaves the caches alone.
+            seed();
+            assert_eq!(preview(&fx, &rename).await.len(), 1);
+            assert!(cached(&fx, "items") && cached(&fx, "items2") && catalog_cached(&fx));
+            // Applied: the old and the new name are forgotten, and the catalogs.
+            let o = commit(&fx, &rename, false, None).await.unwrap();
+            assert!(o.applied);
+            assert!(dropped());
+            assert!(cached(&fx, "other"), "other tables keep their metadata");
+            // Refused by the server: the outcome says which statement, and the same is forgotten.
+            s.set(Apply::Refused);
+            seed();
+            let o = commit(&fx, &rename, false, None).await.unwrap();
+            assert!(!o.applied);
+            assert_eq!((o.failed_index, o.committed), (Some(0), 0));
+            assert_eq!(o.error.map(|e| e.kind), Some(ErrorKind::Query));
+            assert!(dropped());
+            // A change that no longer applies: the cached table is stale too.
+            seed();
+            let gone = vec![AlterOp::DropColumn {
+                name: "gone".into(),
+            }];
+            let e = commit(&fx, &gone, false, None).await.unwrap_err();
+            assert_eq!(e.kind, ErrorKind::Invalid);
+            assert!(!cached(&fx, "items") && !catalog_cached(&fx));
+            assert!(slot_free(&fx));
+        }
+
+        #[tokio::test]
+        async fn plan_refusal_keeps_its_change_index() {
+            let fx = fixture();
+            let s = ddl_workspace(&fx);
+            let mut ops = two_ops();
+            ops.push(AlterOp::DropColumn {
+                name: "gone".into(),
+            });
+            let shown = fx
+                .mgr
+                .structure_preview(WS, &items(), &ops)
+                .await
+                .unwrap_err();
+            assert_eq!(shown.kind, ErrorKind::Invalid);
+            assert!(shown.message.starts_with("change 2: "), "{}", shown.message);
+            let e = commit(&fx, &ops, false, None).await.unwrap_err();
+            assert_eq!((e.kind, &e.message), (ErrorKind::Invalid, &shown.message));
+            assert!(s.applied().is_empty());
+            assert!(slot_free(&fx));
+            // A name in a refusal stays quoted and cut (`ddl::validate`), whatever was sent.
+            let long = vec![AlterOp::DropColumn {
+                name: format!("{}\u{202e}", "x".repeat(5000)),
+            }];
+            let e = commit(&fx, &long, false, None).await.unwrap_err();
+            assert!(e.message.starts_with("change 0: "));
+            assert!(e.message.chars().count() < 150, "{}", e.message.len());
+        }
+
+        #[tokio::test]
+        async fn lost_connection_marks_browse_lost() {
+            for (apply, kind) in [
+                (Apply::Lost, ErrorKind::ConnectionLost),
+                (Apply::Interrupted, ErrorKind::Connection),
+            ] {
+                let fx = fixture();
+                let s = ddl_workspace(&fx);
+                s.set(apply);
+                seed_caches(&fx, &["items"]);
+                let e = commit(&fx, &two_ops(), false, None).await.unwrap_err();
+                // Neither applied nor failed: the structure may or may not have changed.
+                assert_eq!(
+                    (e.kind, e.message.as_str()),
+                    (kind, STRUCTURE_OUTCOME_UNKNOWN)
+                );
+                assert!(e.message.contains("may or may not have changed"));
+                assert!(!e.message.contains("fail"), "{}", e.message);
+                assert!(!e.message.contains("db.internal"), "{}", e.message);
+                assert!(fx.mgr.state().workspaces[WS].browse_lost);
+                assert_eq!(s.applied().len(), 1, "a commit is never retried");
+                assert!(slot_free(&fx));
+                assert!(!cached(&fx, "items") && !catalog_cached(&fx));
+            }
+        }
+
+        #[tokio::test]
+        async fn slot_is_freed_when_the_session_panics() {
+            let fx = fixture();
+            let s = ddl_workspace(&fx);
+            s.set(Apply::Panics);
+            seed_caches(&fx, &["items"]);
+            let joined = start_commit(&fx).await;
+            assert!(joined.unwrap_err().is_panic());
+            assert!(slot_free(&fx));
+            assert!(!cached(&fx, "items") && !catalog_cached(&fx));
+            // The workspace commits again, rows or structure.
+            s.set(Apply::Done);
+            let o = commit(&fx, &two_ops(), false, None).await.unwrap();
+            assert!(o.applied);
+        }
+
+        /// A driver that does not edit structure (the trait's defaults), and a context that
+        /// is not of the session's dialect: refused before any statement.
+        #[tokio::test]
+        async fn connection_without_structure_editing_is_refused_before_any_statement() {
+            let fx = fixture();
+            let unavailable = ddl::not_available().message;
+            meta_workspace(&fx, "w-meta");
+            let e = fx
+                .mgr
+                .structure_preview("w-meta", &items(), &two_ops())
+                .await
+                .unwrap_err();
+            assert_eq!((e.kind, &e.message), (ErrorKind::Invalid, &unavailable));
+            let e = fx
+                .mgr
+                .structure_apply("w-meta", &items(), &two_ops(), false, None)
+                .await
+                .unwrap_err();
+            assert_eq!((e.kind, &e.message), (ErrorKind::Invalid, &unavailable));
+            assert!(fx.mgr.state().workspaces["w-meta"].applying.is_none());
+            let s = ddl_workspace(&fx);
+            s.change(|ctx| ctx.dialect = DialectContext::Sqlite(SqliteContext::default()));
+            let e = fx
+                .mgr
+                .structure_preview(WS, &items(), &two_ops())
+                .await
+                .unwrap_err();
+            assert_eq!(e.message, unavailable);
+            let e = commit(&fx, &two_ops(), false, None).await.unwrap_err();
+            assert_eq!((e.kind, &e.message), (ErrorKind::Invalid, &unavailable));
+            assert!(s.applied().is_empty());
+            assert!(slot_free(&fx));
+            assert_eq!(
+                fx.mgr
+                    .structure_apply("nope", &items(), &two_ops(), false, None)
+                    .await
+                    .unwrap_err()
+                    .kind,
+                ErrorKind::NotFound
+            );
+        }
+
+        /// The errors the manager makes itself name no table, column or index and hold
+        /// nothing of the connection's settings. Mirror of their JSON:
+        /// `src/lib/types.shape.test.ts` ("structure commit refusals").
+        #[tokio::test]
+        async fn structure_refusals_name_nothing_and_keep_their_wire_shape() {
+            let fx = fixture();
+            let s = ddl_workspace(&fx);
+            configure(&fx, |c| {
+                c.host = "db.internal.example".into();
+                c.user = "admin_user".into();
+                c.database = Some("payroll".into());
+            });
+            let shown = preview(&fx, &two_ops()).await;
+            let mut made = vec![
+                commit(&fx, &two_ops(), true, None).await.unwrap_err(),
+                commit(&fx, &two_ops(), true, Some(&approval(&shown[..1])))
+                    .await
+                    .unwrap_err(),
+            ];
+            s.set(Apply::Lost);
+            made.push(commit(&fx, &two_ops(), false, None).await.unwrap_err());
+            for e in &made {
+                for secret in ["items", "note", "db.internal", "admin_user", "payroll"] {
+                    assert!(!e.message.contains(secret), "{}", e.message);
+                }
+                assert!(e.host.is_none());
+            }
+            assert_eq!(
+                serde_json::to_string(&made[1]).unwrap(),
+                r#"{"kind":"invalid","message":"the table changed since this commit was reviewed: review the changes again"}"#
+            );
+            assert_eq!(
+                serde_json::to_string(&made[2]).unwrap(),
+                r#"{"kind":"connectionLost","message":"the connection was lost during the structure commit: the structure may or may not have changed, reload the table to check"}"#
+            );
+        }
     }
 
     #[tokio::test]
@@ -3713,15 +5266,40 @@ mod tests {
         let failed = j(ExecEvent::StatementFailed {
             index: 0,
             error: AppError::new(ErrorKind::Cancelled, "query cancelled"),
+            received: None,
         });
         assert_eq!(failed["event"], "statementFailed");
         assert_eq!(failed["data"]["error"]["kind"], "cancelled");
+        assert!(failed["data"].get("received").is_none(), "{failed}");
+        // A procedure that failed after a SELECT: the set it sent comes with the error (#36).
+        let set = ResultSet {
+            columns: vec![],
+            rows: vec![],
+            truncated: false,
+        };
+        let failed = j(ExecEvent::StatementFailed {
+            index: 1,
+            error: AppError::new(ErrorKind::Query, "boom"),
+            received: Some(StatementOutcome {
+                result: Some(set.clone()),
+                more: vec![set],
+                elapsed_ms: 2,
+                ..Default::default()
+            }),
+        });
+        assert_eq!(
+            failed["data"]["received"],
+            serde_json::json!({"result": {"columns": [], "rows": [], "truncated": false},
+                "rowsAffected": null, "elapsedMs": 2,
+                "more": [{"columns": [], "rows": [], "truncated": false}]})
+        );
         let fin = j(ExecEvent::StatementFinished {
             index: 1,
             outcome: StatementOutcome {
                 result: None,
                 rows_affected: Some(3),
                 elapsed_ms: 4,
+                ..Default::default()
             },
         });
         assert_eq!(fin["data"]["outcome"]["rowsAffected"], 3);
@@ -3850,10 +5428,308 @@ mod tests {
                 result: None,
                 rows_affected: Some(0),
                 elapsed_ms: 0,
+                ..Default::default()
             })
         }
         async fn list_routines(&self, _: Option<&str>) -> AppResult<Vec<DbRoutine>> {
             Ok(vec![])
+        }
+    }
+
+    /// Document reads through the manager (`documents_*`), on a stub document session.
+    mod documents {
+        use tokio::sync::Notify;
+
+        use super::*;
+
+        /// A document session whose pages take `hold`. A cancel of a collection's reads
+        /// ends them at once with a driver error when the session `obeys`, and is only
+        /// counted otherwise.
+        struct SlowDocuments {
+            hold: Duration,
+            obeys: bool,
+            started: Arc<AtomicUsize>,
+            cancels: Arc<AtomicUsize>,
+            signals: Mutex<HashMap<String, Arc<Notify>>>,
+        }
+
+        impl SlowDocuments {
+            fn signal(&self, obj: &ObjectRef) -> Arc<Notify> {
+                self.signals
+                    .lock()
+                    .unwrap()
+                    .entry(obj.name.clone())
+                    .or_default()
+                    .clone()
+            }
+        }
+
+        struct ScopedCanceller(Arc<AtomicUsize>, Option<Arc<Notify>>);
+
+        #[async_trait]
+        impl Canceller for ScopedCanceller {
+            async fn cancel(&self) -> AppResult<()> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                if let Some(signal) = &self.1 {
+                    signal.notify_waiters();
+                }
+                Ok(())
+            }
+        }
+
+        fn empty_page() -> DocumentPage {
+            DocumentPage {
+                columns: vec!["_id".into()],
+                rows: Vec::new(),
+                docs: Vec::new(),
+                ids: Vec::new(),
+                truncated: false,
+                columns_capped: false,
+            }
+        }
+
+        #[async_trait]
+        impl SessionBase for SlowDocuments {
+            fn server_version(&self) -> String {
+                "stub".into()
+            }
+            async fn list_schemas(&self) -> AppResult<Vec<String>> {
+                Ok(vec![])
+            }
+            async fn list_objects(&self, _: Option<&str>) -> AppResult<Vec<DbObject>> {
+                Ok(vec![])
+            }
+            async fn count_rows(&self, _: &ObjectRef, _: u64) -> AppResult<RowCount> {
+                Ok(RowCount::Exact(0))
+            }
+            fn canceller(&self) -> Arc<dyn Canceller> {
+                Arc::new(ScopedCanceller(self.cancels.clone(), None))
+            }
+            async fn close(&self) -> AppResult<()> {
+                Ok(())
+            }
+            async fn catalog(&self, _: Option<&str>) -> AppResult<Catalog> {
+                Err(AppError::new(ErrorKind::Invalid, "stub"))
+            }
+            async fn list_databases(&self) -> AppResult<Vec<String>> {
+                Ok(vec![])
+            }
+        }
+
+        #[async_trait]
+        impl DocumentSession for SlowDocuments {
+            async fn find_page(
+                &self,
+                obj: &ObjectRef,
+                _: &DocumentQuery,
+                _: u64,
+                _: u32,
+                _: &[String],
+            ) -> AppResult<DocumentPage> {
+                let signal = self.signal(obj);
+                let interrupted = signal.notified();
+                self.started.fetch_add(1, Ordering::SeqCst);
+                tokio::select! {
+                    // Not `Cancelled`: the manager is the one that says so.
+                    _ = interrupted => Err(AppError::new(ErrorKind::Query, "operation was interrupted")),
+                    _ = tokio::time::sleep(self.hold) => Ok(empty_page()),
+                }
+            }
+
+            fn reads_canceller(&self, obj: &ObjectRef) -> Arc<dyn Canceller> {
+                let signal = self.obeys.then(|| self.signal(obj));
+                Arc::new(ScopedCanceller(self.cancels.clone(), signal))
+            }
+        }
+
+        struct Stub {
+            started: Arc<AtomicUsize>,
+            cancels: Arc<AtomicUsize>,
+        }
+
+        fn insert(fx: &Fx, id: &str, hold: Duration, obeys: bool) -> Stub {
+            let stub = Stub {
+                started: Arc::default(),
+                cancels: Arc::default(),
+            };
+            let session = SlowDocuments {
+                hold,
+                obeys,
+                started: stub.started.clone(),
+                cancels: stub.cancels.clone(),
+                signals: Mutex::default(),
+            };
+            fx.mgr.state().workspaces.insert(
+                id.into(),
+                Workspace {
+                    config: cfg(DriverKind::MongoDb, PasswordMode::None),
+                    browse: AnySession::Documents(Arc::new(session)),
+                    ..counted_stub(Arc::default(), false)
+                },
+            );
+            stub
+        }
+
+        fn coll(name: &str) -> ObjectRef {
+            ObjectRef {
+                schema: Some("db".into()),
+                name: name.into(),
+            }
+        }
+
+        fn page_of(
+            fx: &Fx,
+            ws: &'static str,
+            name: &'static str,
+        ) -> tokio::task::JoinHandle<AppResult<DocumentPage>> {
+            let mgr = fx.mgr.clone();
+            tokio::spawn(async move {
+                mgr.documents_page(ws, &coll(name), &DocumentQuery::default(), 0, 10, &[])
+                    .await
+            })
+        }
+
+        async fn wait_started(stub: &Stub, n: usize) {
+            while stub.started.load(Ordering::SeqCst) < n {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn documents_cancel_stops_the_reads_of_one_collection() {
+            let fx = fixture();
+            let stub = insert(&fx, "w", Duration::from_secs(600), true);
+            // Nothing in flight, or an unknown workspace: a no-op.
+            fx.mgr.documents_cancel("w", &coll("a")).await.unwrap();
+            fx.mgr.documents_cancel("nope", &coll("a")).await.unwrap();
+            assert_eq!(stub.cancels.load(Ordering::SeqCst), 0);
+
+            let (a1, a2, b) = (
+                page_of(&fx, "w", "a"),
+                page_of(&fx, "w", "a"),
+                page_of(&fx, "w", "b"),
+            );
+            wait_started(&stub, 3).await;
+            let start = tokio::time::Instant::now();
+            fx.mgr.documents_cancel("w", &coll("a")).await.unwrap();
+            assert!(
+                start.elapsed() < Duration::from_secs(1),
+                "{:?}",
+                start.elapsed()
+            );
+            // Both reads of `a` ended, as `Cancelled` whatever the driver's own error.
+            for read in [a1, a2] {
+                let e = read.await.unwrap().unwrap_err();
+                assert_eq!(
+                    (e.kind, e.message.as_str()),
+                    (ErrorKind::Cancelled, "query cancelled")
+                );
+            }
+            // The read of `b` was left alone.
+            assert!(!b.is_finished());
+            fx.mgr.documents_cancel("w", &coll("b")).await.unwrap();
+            assert_eq!(b.await.unwrap().unwrap_err().kind, ErrorKind::Cancelled);
+            // Nothing is remembered, and the next read is not hit by the old cancels.
+            assert!(fx.mgr.doc_reads.lock().is_empty());
+            let again = page_of(&fx, "w", "a");
+            assert_eq!(again.await.unwrap().unwrap(), empty_page());
+            assert!(fx.mgr.doc_reads.lock().is_empty());
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn documents_cancel_is_an_error_while_the_read_still_runs() {
+            let fx = fixture();
+            let stub = insert(&fx, "w", Duration::from_secs(60), false);
+            let read = page_of(&fx, "w", "a");
+            wait_started(&stub, 1).await;
+            let start = tokio::time::Instant::now();
+            // Every cancel was sent fine, but the read still runs: not a success.
+            let err = fx.mgr.documents_cancel("w", &coll("a")).await.unwrap_err();
+            assert_eq!(
+                (err.kind, err.message.as_str()),
+                (ErrorKind::Connection, CANCEL_TIMED_OUT)
+            );
+            let took = start.elapsed();
+            assert!(
+                took >= Duration::from_secs(5) && took < Duration::from_secs(6),
+                "{took:?}"
+            );
+            let n = stub.cancels.load(Ordering::SeqCst);
+            assert!(
+                (40..=60).contains(&n),
+                "~one cancel per 100 ms for 5 s, got {n}"
+            );
+            // A read asked after that cancel is not one of its targets.
+            let late = page_of(&fx, "w", "a");
+            // The read that ignored its cancel ends on its own, with its result.
+            assert_eq!(read.await.unwrap().unwrap(), empty_page());
+            assert_eq!(late.await.unwrap().unwrap(), empty_page());
+            assert!(fx.mgr.doc_reads.lock().is_empty());
+        }
+
+        /// A cancel asked before the read reached its session: the read never starts.
+        #[tokio::test(start_paused = true)]
+        async fn a_read_cancelled_before_it_starts_never_runs() {
+            let fx = fixture();
+            let stub = insert(&fx, "w", Duration::from_secs(60), false);
+            // A cancel loop on a read that ignores it keeps the collection busy for 5 s...
+            let first = page_of(&fx, "w", "a");
+            wait_started(&stub, 1).await;
+            let mgr = fx.mgr.clone();
+            let loop1 = tokio::spawn(async move { mgr.documents_cancel("w", &coll("a")).await });
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            // ...so this read waits for it, and a second cancel finds it waiting.
+            let waiting = page_of(&fx, "w", "a");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!(stub.started.load(Ordering::SeqCst), 1);
+            let mgr = fx.mgr.clone();
+            let loop2 = tokio::spawn(async move { mgr.documents_cancel("w", &coll("a")).await });
+            let e = waiting.await.unwrap().unwrap_err();
+            assert_eq!(e.kind, ErrorKind::Cancelled);
+            assert_eq!(
+                stub.started.load(Ordering::SeqCst),
+                1,
+                "it never reached the session"
+            );
+            assert!(loop1.await.unwrap().is_err());
+            assert!(loop2.await.unwrap().is_err(), "the first read still runs");
+            assert_eq!(first.await.unwrap().unwrap(), empty_page());
+        }
+
+        #[tokio::test]
+        async fn document_reads_need_a_document_session() {
+            let fx = fixture();
+            // A SQL workspace: no document read exists there, whatever is asked.
+            insert_catalog_workspace(&fx, "sql");
+            let (ws, obj, q) = ("sql", coll("items"), DocumentQuery::default());
+            let errors = [
+                fx.mgr.documents_page(ws, &obj, &q, 0, 10, &[]).await.err(),
+                fx.mgr.documents_count(ws, &obj, &q, 10).await.err(),
+                fx.mgr.documents_fields(ws, &obj).await.err(),
+                fx.mgr
+                    .document_get(ws, &obj, "1", DocFormat::Shell)
+                    .await
+                    .err(),
+            ];
+            for e in errors {
+                let e = e.expect("refused");
+                assert_eq!(
+                    (e.kind, e.message.as_str()),
+                    (ErrorKind::Invalid, "not supported by this connection")
+                );
+            }
+            let e = fx
+                .mgr
+                .documents_page("nope", &obj, &q, 0, 10, &[])
+                .await
+                .unwrap_err();
+            assert_eq!(e.kind, ErrorKind::NotFound);
+            assert!(fx.mgr.doc_reads.lock().is_empty());
+            // A document session without these reads (the trait's defaults) says so too.
+            let stub = insert(&fx, "w", Duration::ZERO, true);
+            let e = fx.mgr.documents_fields("w", &coll("a")).await.unwrap_err();
+            assert_eq!(e.kind, ErrorKind::Invalid);
+            assert_eq!(stub.started.load(Ordering::SeqCst), 0);
         }
     }
 

@@ -753,6 +753,7 @@ impl Session for SqliteSession {
                     result: Some(rs),
                     rows_affected: None,
                     elapsed_ms: start.elapsed().as_millis() as u64,
+                    ..Default::default()
                 })
             } else {
                 // `changes()` keeps the last DML count across DDL, so trust it only when
@@ -769,6 +770,7 @@ impl Session for SqliteSession {
                     result: None,
                     rows_affected: Some(n),
                     elapsed_ms: start.elapsed().as_millis() as u64,
+                    ..Default::default()
                 })
             }
         })

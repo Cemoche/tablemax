@@ -2,23 +2,25 @@
 //!
 //! TLS: `Disable` connects with `NoTls`; `Prefer` lets the server decline TLS; every other
 //! mode requires it, the certificate checks living in the rustls config (see `tls`).
-//! `host` is always the TLS/display name; `dial`, when set, is the TCP target
-//! (`hostaddr` + `port`). The cancel token keeps both and reuses the same TLS connector.
+//! `host` is always the TLS/display name. The cancel token reuses the same TLS connector.
 //!
-//! Counted direct connection (`ConnectParams::counted_route`, #112): the driver opens the
-//! TCP stream itself (`relay::connect_server`), wraps it in `Counted` and hands it to
-//! `Config::connect_raw`; cancel requests open their own counted stream to the address the
-//! session reached (`CancelToken::cancel_query_raw`; not a new resolution, which could pick
-//! another server behind round-robin DNS). No listener is involved.
+//! Routed connection (`ConnectParams::route`): through an SSH tunnel (#151), or direct
+//! with its bytes counted (#112), the driver does not let tokio-postgres dial. It takes
+//! the stream from the route (an SSH channel, or a TCP stream the app opened), which
+//! counts its bytes, and hands it to `Config::connect_raw`; cancel requests take a stream
+//! of their own the same way (`CancelToken::cancel_query_raw`), over TCP to the address
+//! the session reached (not a new resolution, which could pick another server behind
+//! round-robin DNS). No listener is involved: nothing on this machine can join in.
 //!
 //! Cancel requests (#45): the server reads one on a connection of its own, signals the
 //! backend, then closes that connection. `cancel()` returns only once it has closed
 //! ([`UntilClosed`], what libpq's `PQcancel` waits for too): a request still on its way when
 //! `cancel()` returned would cancel whatever the session runs next (a grid commit). Every
-//! TCP route opens the cancel's stream in the driver ([`CancelTo`]): the counted one to the
-//! address the session reached, a dialled one (an SSH tunnel's local end) to that address,
-//! an uncounted direct one to its host resolved again. A Unix socket keeps tokio-postgres'
-//! own `cancel_query`, which returns once the request is written.
+//! route opens the cancel's stream in the driver ([`CancelTo`]): a routed one from its
+//! route (through an SSH tunnel, a channel of its own; counted over TCP, a connection to
+//! the address the session reached), an uncounted direct one to its host resolved again.
+//! A Unix socket keeps tokio-postgres' own `cancel_query`, which returns once the request
+//! is written.
 //!
 //! The `Client` is `&self`-usable: every call clones its handle out of a slot (a std mutex
 //! held only for the clone), so `canceller()` works while `execute` is in flight. The
@@ -77,7 +79,6 @@ use tokio_postgres::tls::MakeTlsConnect;
 use tokio_postgres::types::{ToSql, Type};
 use tokio_postgres::{CancelToken, Client, Config, NoTls, SimpleQueryMessage, Socket};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::net::TcpStream;
 use tokio_postgres_rustls::MakeRustlsConnect;
 
 use super::catalog::{Catalog, CatalogColumn, DbRoutine, RoutineKind, group_rows};
@@ -95,8 +96,7 @@ use super::{
     RowCount, Session, SessionBase, StatementOutcome,
 };
 use crate::error::{AppError, AppResult, ErrorKind};
-use crate::relay::{self, Route};
-use crate::traffic::Counted;
+use crate::relay::{self, Route, ServerStream};
 use crate::value::{
     CellValue, MAX_RESULT_ROWS, bytes_value, decimal_cell, decode_hex, float_value, int_value,
     json_cell, text_cell,
@@ -126,11 +126,9 @@ struct PgCanceller {
 /// Where a session's cancel requests go (see the module docs).
 #[derive(Clone)]
 enum CancelTo {
-    /// A counted connection: the address the session reached, the request counted too.
-    Counted(CountedCancel),
-    /// The address the session dialled (`ConnectParams::dial`, an SSH tunnel's local end);
-    /// `host` is the TLS name.
-    Dial { host: String, addr: std::net::SocketAddr },
+    /// The session took its stream from a route (an SSH channel, or a counted TCP
+    /// connection): the cancel request takes a stream of its own from the same route.
+    Routed(RoutedCancel),
     /// A direct connection that is not counted (a connection test): `host` resolved again.
     Resolve { host: String, port: u16 },
     /// A Unix socket (`host` is a directory): tokio-postgres' own cancel, which does not
@@ -193,19 +191,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for UntilClosed<S> {
     }
 }
 
-/// Where a counted session's cancel requests go: the server address the session itself
-/// reached, `route.host` staying the TLS name.
+/// Where a routed session's cancel requests go: over TCP, the server address the session
+/// itself reached (`None` through a tunnel), `route.host` staying the TLS name.
 #[derive(Clone)]
-struct CountedCancel {
+struct RoutedCancel {
     route: Route,
-    addr: std::net::SocketAddr,
-}
-
-impl CountedCancel {
-    async fn stream(&self) -> AppResult<Counted<TcpStream>> {
-        let stream = relay::connect_addr(&self.route.host, self.addr).await?;
-        Ok(Counted::new(stream, self.route.traffic.clone()))
-    }
+    addr: Option<std::net::SocketAddr>,
 }
 
 #[async_trait]
@@ -213,10 +204,10 @@ impl Canceller for PgCanceller {
     async fn cancel(&self) -> AppResult<()> {
         let request = async {
             match &self.to {
-                CancelTo::Counted(c) => self.send_on(c.stream().await?, &c.route.host).await,
-                CancelTo::Dial { host, addr } => {
-                    self.send_on(relay::connect_addr(host, *addr).await?, host)
-                        .await
+                // Through an SSH tunnel this is a channel of its own: no local port.
+                CancelTo::Routed(c) => {
+                    let stream = c.route.connect_again(c.addr).await?;
+                    self.send_on(stream, &c.route.host).await
                 }
                 CancelTo::Resolve { host, port } => {
                     self.send_on(relay::connect_server(host, *port).await?, host)
@@ -262,15 +253,6 @@ impl PgCanceller {
 
 fn cancel_failed(e: tokio_postgres::Error) -> AppError {
     AppError::new(ErrorKind::Connection, with_causes(&e))
-}
-
-/// A new TCP connection to `route`'s server, its bytes counted, with the address reached.
-async fn counted_stream(route: &Route) -> AppResult<(Counted<TcpStream>, std::net::SocketAddr)> {
-    let stream = relay::connect_server(&route.host, route.port).await?;
-    let addr = stream
-        .peer_addr()
-        .map_err(|e| AppError::new(ErrorKind::Connection, e.to_string()))?;
-    Ok((Counted::new(stream, route.traffic.clone()), addr))
 }
 
 /// Maps a server error; `None` when the error did not come from the server.
@@ -346,21 +328,21 @@ where
     Ok((client, handle))
 }
 
-/// [`open_client`] on a counted stream of our own (`connect_raw`): TLS (per the config's
-/// SSL mode) runs over it with `route.host` as the server name. Also returns where the
-/// session's cancel requests must go.
-async fn open_counted_client<T>(
+/// [`open_client`] on a stream of our own, taken from `route` (`connect_raw`): TLS (per
+/// the config's SSL mode) runs over it with `route.host` as the server name. Also returns
+/// where the session's cancel requests must go.
+async fn open_routed_client<T>(
     cfg: &Config,
     route: &Route,
     mut tls: T,
     lost: Arc<AtomicBool>,
-) -> AppResult<(Client, tokio::task::JoinHandle<()>, CountedCancel)>
+) -> AppResult<(Client, tokio::task::JoinHandle<()>, RoutedCancel)>
 where
-    T: MakeTlsConnect<Counted<TcpStream>>,
+    T: MakeTlsConnect<ServerStream>,
     T::TlsConnect: Send,
     T::Stream: Send + 'static,
 {
-    let (stream, addr) = counted_stream(route).await?;
+    let (stream, addr) = route.connect().await?;
     let tls = tls
         .make_tls_connect(&route.host)
         .map_err(|e| AppError::new(ErrorKind::Connection, e.into().to_string()))?;
@@ -372,7 +354,7 @@ where
         let _ = connection.await;
         lost.store(true, Ordering::SeqCst);
     });
-    let cancel = CountedCancel {
+    let cancel = RoutedCancel {
         route: route.clone(),
         addr,
     };
@@ -413,11 +395,10 @@ pub async fn connect_postgres(p: &ConnectParams) -> AppResult<Arc<dyn Session>> 
     let mut cfg = Config::new();
     cfg.host(&p.host)
         .user(&p.user)
+        .port(p.port)
+        // How the session shows in `pg_stat_activity` (the Process List reads it back).
+        .application_name("TableMax")
         .ssl_mode(pg_ssl_mode(p.ssl.mode));
-    match p.dial {
-        Some(addr) => cfg.hostaddr(addr.ip()).port(addr.port()),
-        None => cfg.port(p.port),
-    };
     if let Some(pw) = &p.password {
         cfg.password(pw);
     }
@@ -427,15 +408,15 @@ pub async fn connect_postgres(p: &ConnectParams) -> AppResult<Arc<dyn Session>> 
     // TCP connect only: the whole connect + startup is bounded by CONNECT_TIMEOUT below.
     cfg.connect_timeout(CONNECT_TIMEOUT);
     let lost = Arc::new(AtomicBool::new(false));
-    let route = p.counted_route();
+    let route = p.route();
     let opened = tokio::time::timeout(CONNECT_TIMEOUT, async {
         let (client, handle, cancel_to) = match (&route, &tls) {
             (Some(r), Some(tls)) => {
-                let (c, h, to) = open_counted_client(&cfg, r, tls.clone(), lost.clone()).await?;
+                let (c, h, to) = open_routed_client(&cfg, r, tls.clone(), lost.clone()).await?;
                 (c, h, Some(to))
             }
             (Some(r), None) => {
-                let (c, h, to) = open_counted_client(&cfg, r, NoTls, lost.clone()).await?;
+                let (c, h, to) = open_routed_client(&cfg, r, NoTls, lost.clone()).await?;
                 (c, h, Some(to))
             }
             (None, Some(tls)) => {
@@ -462,16 +443,12 @@ pub async fn connect_postgres(p: &ConnectParams) -> AppResult<Arc<dyn Session>> 
         Ok::<_, AppError>((client, handle, row.get::<_, String>(0), cancel_to))
     })
     .await;
-    let (client, handle, version, counted_cancel) =
+    let (client, handle, version, routed_cancel) =
         opened.map_err(|_| AppError::new(ErrorKind::Connection, "connection timed out"))??;
-    let cancel_to = match (counted_cancel, p.dial) {
-        (Some(counted), _) => CancelTo::Counted(counted),
-        (None, Some(addr)) => CancelTo::Dial {
-            host: p.host.clone(),
-            addr,
-        },
-        (None, None) if p.host.starts_with('/') => CancelTo::Socket,
-        (None, None) => CancelTo::Resolve {
+    let cancel_to = match routed_cancel {
+        Some(routed) => CancelTo::Routed(routed),
+        None if p.host.starts_with('/') => CancelTo::Socket,
+        None => CancelTo::Resolve {
             host: p.host.clone(),
             port: p.port,
         },
@@ -1445,6 +1422,7 @@ impl Session for PgSession {
             rows_affected: (out.result.is_none() || out.command).then_some(out.affected),
             result: out.result,
             elapsed_ms: start.elapsed().as_millis() as u64,
+            ..Default::default()
         })
     }
 
@@ -1715,7 +1693,7 @@ mod tests {
                 mode: SslMode::Disable,
                 ..Default::default()
             },
-            dial: None,
+            tunnel: None,
             mongo: None,
             traffic: None,
         };

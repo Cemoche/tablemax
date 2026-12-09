@@ -4,6 +4,7 @@ import { registerPendingFlush } from "../lib/pendingFlush";
 import type { ConnectionConfig } from "../lib/types";
 import { onFlushRequested } from "../lib/windowClose";
 import { useConnections } from "./connections";
+import { EMPTY_CONSOLE_RUN, useConsoleRuns } from "./consoleRuns";
 import { toggleDropColumn } from "../features/structure/draft";
 import { usePendingChanges } from "./pendingChanges";
 import { useQueryRuns } from "./queryRuns";
@@ -444,6 +445,22 @@ test("a commit running with nothing left to count still asks, as unsure (never c
   expect(calls).toEqual(["hold"]);
   useWindowClose.getState().cancel();
   await idle();
+  stop();
+});
+
+test("a running console batch asks and is counted like a running query; an ended one does not", async () => {
+  const w = workspace();
+  const stop = await open({ ...w, tabs: [...w.tabs, { id: "q2", kind: "query", title: "Query 2", sql: "", sqlSessionId: null }] });
+  useConsoleRuns.setState({ tabs: { q2: { ...EMPTY_CONSOLE_RUN, running: true } } });
+  await flushRequested();
+  expect(asked()).toMatchObject({ queries: 1, count: 0 });
+  useWindowClose.getState().cancel();
+  await idle();
+  useConsoleRuns.setState({ tabs: { q2: { ...EMPTY_CONSOLE_RUN, running: false } } });
+  calls.length = 0;
+  await flushRequested();
+  expect(calls).toEqual(["save", "close"]);
+  useConsoleRuns.setState({ tabs: {} });
   stop();
 });
 

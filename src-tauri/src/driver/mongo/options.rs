@@ -5,16 +5,21 @@
 //! options go through a connection string parsed by the crate (`mongodb+srv://` needs its
 //! DNS lookup), built **without the password**; the password, the mechanism, TLS, the
 //! topology and the read preference are set on the parsed options afterwards.
+//!
+//! Through an SSH tunnel (#151) the driver, which cannot be handed a stream and connects
+//! whenever it wants, goes through the tunnel's SOCKS5 end with the secret that end asks
+//! for (`ssh::socks`); the host it asks for stays the server's.
 
 use std::time::Duration;
 
 use mongodb::options::{
-    AuthMechanism, ClientOptions, ReadPreference, SelectionCriteria, Tls, TlsOptions,
+    AuthMechanism, ClientOptions, ReadPreference, SelectionCriteria, Socks5Proxy, Tls, TlsOptions,
 };
 
 use crate::driver::ConnectParams;
 use crate::driver::tls::SslMode;
 use crate::error::{AppError, AppResult, ErrorKind};
+use crate::ssh::socks::SocksHop;
 use crate::store::{MongoAuth, MongoSettings};
 
 /// The advanced URI options a connection may keep (`MongoSettings::options`); any other key
@@ -111,8 +116,9 @@ fn allowed_key(key: &str) -> Option<&'static str> {
         .copied()
 }
 
-/// The connection string without the password (see the module comment).
-fn connection_string(p: &ConnectParams, m: &MongoSettings) -> AppResult<String> {
+/// The connection string without the password (see the module comment). `tunnelled`:
+/// through an SSH tunnel, which leads to the one host ([`check_tunnel`]).
+fn connection_string(p: &ConnectParams, m: &MongoSettings, tunnelled: bool) -> AppResult<String> {
     let scheme = if m.srv { "mongodb+srv" } else { "mongodb" };
     let user = p.user.trim();
     let userinfo = if user.is_empty() {
@@ -120,17 +126,14 @@ fn connection_string(p: &ConnectParams, m: &MongoSettings) -> AppResult<String> 
     } else {
         format!("{}@", enc(user))
     };
-    let hosts = match p.dial {
-        // Through the SSH tunnel: its local end (check_tunnel allows one host only).
-        Some(addr) => addr.to_string(),
-        None if m.srv => check_host(&p.host)?.to_string(),
-        None => {
-            let mut hosts = vec![host_port(check_host(&p.host)?, p.port)];
-            for h in &m.extra_hosts {
-                hosts.push(check_host(h)?.to_string());
-            }
-            hosts.join(",")
+    let hosts = if m.srv {
+        check_host(&p.host)?.to_string()
+    } else {
+        let mut hosts = vec![host_port(check_host(&p.host)?, p.port)];
+        for h in &m.extra_hosts {
+            hosts.push(check_host(h)?.to_string());
         }
+        hosts.join(",")
     };
     let mut query: Vec<String> = Vec::new();
     let mut path_db = String::new();
@@ -160,7 +163,7 @@ fn connection_string(p: &ConnectParams, m: &MongoSettings) -> AppResult<String> 
             continue;
         }
         // Through SSH the topology is forced to one direct host below.
-        if key == "directConnection" && p.dial.is_some() {
+        if key == "directConnection" && tunnelled {
             continue;
         }
         query.push(format!("{key}={}", enc(value.trim())));
@@ -190,10 +193,25 @@ fn option_error(e: mongodb::error::Error) -> AppError {
 
 /// The client options of `p`: hosts (`mongodb+srv://` resolved through DNS), credential,
 /// TLS, topology, read preference and the allowed advanced options. Through an SSH tunnel
-/// (`p.dial`), [`check_tunnel`] applies and the tunnel's end is the only, direct host.
+/// (`p.tunnel`), [`check_tunnel`] applies, the server is the only, direct host and every
+/// connection goes through the tunnel's SOCKS5 end (started here if it is not yet).
 pub async fn client_options(p: &ConnectParams) -> AppResult<ClientOptions> {
+    let hop = match &p.tunnel {
+        Some(tunnel) => {
+            // Refused before anything listens.
+            check_tunnel(p)?;
+            Some(tunnel.socks_hop().await?)
+        }
+        None => None,
+    };
+    options_via(p, hop.as_ref()).await
+}
+
+/// [`client_options`], `hop` being the SOCKS5 end of the connection's SSH tunnel (`None`
+/// without a tunnel).
+async fn options_via(p: &ConnectParams, hop: Option<&SocksHop>) -> AppResult<ClientOptions> {
     let m = settings(p);
-    if p.dial.is_some() {
+    if hop.is_some() {
         check_tunnel(p)?;
     }
     let tls = match p.ssl.mode {
@@ -213,7 +231,7 @@ pub async fn client_options(p: &ConnectParams) -> AppResult<ClientOptions> {
         }
         SslMode::Prefer | SslMode::VerifyCa => return Err(invalid(TLS_MODES)),
     };
-    let uri = connection_string(p, &m)?;
+    let uri = connection_string(p, &m, hop.is_some())?;
     let mut o = ClientOptions::parse(uri.as_str())
         .await
         .map_err(option_error)?;
@@ -228,8 +246,16 @@ pub async fn client_options(p: &ConnectParams) -> AppResult<ClientOptions> {
     }
     o.tls = Some(tls);
     let discovery = m.srv || !m.extra_hosts.is_empty() || o.repl_set_name.is_some();
-    if p.dial.is_some() || (!discovery && o.direct_connection.is_none()) {
+    if hop.is_some() || (!discovery && o.direct_connection.is_none()) {
         o.direct_connection = Some(true);
+    }
+    if let Some(hop) = hop {
+        let mut proxy = Socks5Proxy::builder()
+            .host(hop.addr.ip().to_string())
+            .build();
+        proxy.port = Some(hop.addr.port());
+        proxy.authentication = Some((hop.user.clone(), hop.password.clone()));
+        o.socks5_proxy = Some(proxy);
     }
     if o.selection_criteria.is_none() {
         o.selection_criteria = Some(SelectionCriteria::ReadPreference(
@@ -242,8 +268,10 @@ pub async fn client_options(p: &ConnectParams) -> AppResult<ClientOptions> {
     Ok(o)
 }
 
-/// Refuses what an SSH tunnel cannot carry: it leads to one `host:port` and the driver
-/// verifies the certificate against the name it dials (the tunnel's `127.0.0.1`).
+/// Refuses what an SSH tunnel does not carry: it leads to one `host:port`. TLS
+/// verify-full stays refused as well: it was when the driver dialed a local port and
+/// would have checked the certificate against `127.0.0.1`, and nothing tests it yet
+/// through the SOCKS5 end, where the name checked would be the server's.
 /// Call before opening a tunnel for a MongoDB connection.
 pub fn check_tunnel(p: &ConnectParams) -> AppResult<()> {
     let m = settings(p);
@@ -261,9 +289,8 @@ pub fn check_tunnel(p: &ConnectParams) -> AppResult<()> {
     }
     if p.ssl.mode == SslMode::VerifyFull {
         return Err(invalid(
-            "TLS verify-full is not available through an SSH tunnel: the certificate would \
-             be checked against 127.0.0.1; use require (the tunnel already encrypts and \
-             authenticates the path to the SSH server) or disable",
+            "TLS verify-full is not available through an SSH tunnel; use require (the \
+             tunnel already encrypts and authenticates the path to the SSH server) or disable",
         ));
     }
     Ok(())
@@ -288,7 +315,7 @@ mod tests {
                 mode: SslMode::Disable,
                 ..Default::default()
             },
-            dial: None,
+            tunnel: None,
             mongo: Some(m),
             traffic: None,
         }
@@ -526,24 +553,40 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn through_tunnel_dials_its_end_directly() {
+    async fn through_tunnel_goes_to_its_socks_end_with_the_secret() {
+        let hop = SocksHop {
+            addr: "127.0.0.1:40123".parse().unwrap(),
+            user: "tablemax".into(),
+            password: "s3cret-of-the-tunnel".into(),
+        };
         let mut p = params("mongo7", base());
-        p.dial = Some("127.0.0.1:40123".parse().unwrap());
-        let o = client_options(&p).await.unwrap();
-        assert_eq!(hosts(&o), ["127.0.0.1:40123"]);
+        let o = options_via(&p, Some(&hop)).await.unwrap();
+        // The server keeps its name (asked from the SOCKS end, and checked by TLS).
+        assert_eq!(hosts(&o), ["mongo7:27017"]);
         assert_eq!(o.direct_connection, Some(true));
+        let proxy = o
+            .socks5_proxy
+            .expect("every connection goes through the hop");
+        assert_eq!(proxy.host, "127.0.0.1");
+        assert_eq!(proxy.port, Some(40123));
+        assert_eq!(
+            proxy.authentication,
+            Some(("tablemax".into(), "s3cret-of-the-tunnel".into()))
+        );
+        // Without a tunnel: no proxy.
+        assert!(options_via(&p, None).await.unwrap().socks5_proxy.is_none());
         // directConnection=false cannot undo it.
         p.mongo = Some(MongoSettings {
             options: vec![("directConnection".into(), "false".into())],
             ..base()
         });
         assert_eq!(
-            client_options(&p).await.unwrap().direct_connection,
+            options_via(&p, Some(&hop)).await.unwrap().direct_connection,
             Some(true)
         );
         p.ssl.mode = SslMode::VerifyFull;
         assert_eq!(
-            client_options(&p).await.unwrap_err().kind,
+            options_via(&p, Some(&hop)).await.unwrap_err().kind,
             ErrorKind::Invalid
         );
     }

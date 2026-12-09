@@ -2,12 +2,20 @@ import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, onTestFinished, test, vi } from "vitest";
 import { strings } from "../../lib/strings";
-import type { ObjectRef } from "../../lib/types";
+import type { Capabilities, ObjectRef } from "../../lib/types";
 import { useChrome } from "../../stores/chrome";
+import { useFlags } from "../../stores/flags";
 import { useGridViews } from "../../stores/gridViews";
 import { usePendingChanges } from "../../stores/pendingChanges";
 import { DEFAULT_SETTINGS, useSettings } from "../../stores/settings";
-import { type SplitLayout, type Tab, type Workspace, useWorkspaces } from "../../stores/workspaces";
+import {
+  type SplitLayout,
+  type Tab,
+  type Workspace,
+  documentCapabilities,
+  keyValueCapabilities,
+  useWorkspaces,
+} from "../../stores/workspaces";
 import { expectSoftDisabled } from "../../test/softDisabled";
 import { TooltipLayer } from "../chrome/TooltipLayer";
 import { CloseConfirm } from "./CloseConfirm";
@@ -653,4 +661,33 @@ test("the filter mark cuts a long filter list (#44)", () => {
   expect(shown).toHaveLength(FILTER_HINT_MAX);
   expect(shown.endsWith("…")).toBe(true);
   expect(mark).toHaveAccessibleName(strings.workspace.tabFiltered(shown));
+});
+
+test("the tab menu's New tab follows canOpenQueryTab: a console on a key-value workspace, none on documents", async () => {
+  const table: Tab = { id: "k", kind: "table", object: { schema: "db0", name: "user:1" }, title: "user:1", preview: false };
+  const menuOf = async (caps: Capabilities) => {
+    const r = setup([table]);
+    act(() =>
+      useWorkspaces.setState((s) => ({ workspaces: s.workspaces.map((w) => ({ ...w, dialect: null, capabilities: caps })) })),
+    );
+    await userEvent.pointer({ keys: "[MouseRight]", target: tab("user:1") });
+    const names = within(screen.getByRole("menu", { name: strings.workspace.tabMenu.label }))
+      .getAllByRole("menuitem")
+      .map((m) => m.textContent);
+    return { names, r };
+  };
+  // Not without the experimental flag.
+  onTestFinished(() => useFlags.setState({ redis: false }));
+  const off = await menuOf(keyValueCapabilities);
+  expect(off.names).not.toContain(strings.workspace.tabMenu.newTab);
+  await userEvent.keyboard("{Escape}");
+  off.r.unmount();
+  useFlags.setState({ redis: true });
+  const redis = await menuOf(keyValueCapabilities);
+  expect(redis.names).toContain(strings.workspace.tabMenu.newTab);
+  await userEvent.click(screen.getByRole("menuitem", { name: strings.workspace.tabMenu.newTab }));
+  expect(ws().tabs.map((t) => t.kind)).toEqual(["table", "query"]);
+  redis.r.unmount();
+  const docs = await menuOf(documentCapabilities);
+  expect(docs.names).not.toContain(strings.workspace.tabMenu.newTab);
 });

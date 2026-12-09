@@ -1,4 +1,6 @@
 import { expect, test } from "vitest";
+import { isStructureChanged } from "./errors";
+import type { AppError } from "./types";
 import type {
   AccountDetail,
   AccountKind,
@@ -18,6 +20,8 @@ import type {
   ConsoleEvent,
   DbKeyspace,
   DocFormat,
+  DocumentPage,
+  DocumentQuery,
   DbRoutine,
   Dialect,
   DriverKind,
@@ -53,6 +57,7 @@ import type {
   SchemaGraph,
   SshAuth,
   SslMode,
+  StatementOutcome,
   StringValue,
   TableInfo,
   Throughput,
@@ -97,6 +102,41 @@ test("DocFormat fixtures", () => {
   expect(formats).toEqual(["relaxedJson", "canonicalJson", "shell"] satisfies DocFormat[]);
 });
 
+// Literal JSON from the Rust serde test document_query_wire_names (driver/mongo/query.rs).
+test("DocumentQuery and DocumentPage fixtures", () => {
+  const query: DocumentQuery = JSON.parse(
+    `{"filter":"{a: 1}","project":"{a: 1}","sort":"{a: -1}","collation":"{locale: 'fr'}","hint":"a_1","skip":5,"limit":10,"maxTimeMs":2000}`,
+  );
+  expect(query).toEqual({
+    filter: "{a: 1}",
+    project: "{a: 1}",
+    sort: "{a: -1}",
+    collation: "{locale: 'fr'}",
+    hint: "a_1",
+    skip: 5,
+    limit: 10,
+    maxTimeMs: 2000,
+  } satisfies DocumentQuery);
+
+  const page: DocumentPage = JSON.parse(
+    String.raw`{"columns":["_id","a"],"rows":[[{"t":"int","v":1},{"t":"text","v":"x"}]],"docs":[{"ejson":"{\n  \"_id\": 1,\n  \"a\": \"x\"\n}","size":23}],"ids":["{\"$numberInt\": \"1\"}"],"truncated":false,"columnsCapped":false}`,
+  );
+  expect(page).toEqual({
+    columns: ["_id", "a"],
+    rows: [
+      [
+        { t: "int", v: 1 },
+        { t: "text", v: "x" },
+      ],
+    ],
+    docs: [{ ejson: '{\n  "_id": 1,\n  "a": "x"\n}', size: 23 }],
+    ids: ['{"$numberInt": "1"}'],
+    truncated: false,
+    columnsCapped: false,
+  } satisfies DocumentPage);
+  expect(page.rows[0]).toHaveLength(page.columns.length);
+});
+
 test("ExecEvent fixtures", () => {
   const events: ExecEvent[] = [
     { event: "statementStarted", data: { index: 2 } },
@@ -107,6 +147,25 @@ test("ExecEvent fixtures", () => {
   const f = events[3];
   if (f.event === "statementFinished") expect(f.data.outcome.rowsAffected).toBe(3);
   expect(events[2].event).toBe("statementFailed");
+});
+
+// driver/mod.rs extra_result_sets_are_additive_on_the_wire, manager.rs exec_event_serde_shape (#36).
+test("StatementOutcome with several result sets, and the sets received before an error", () => {
+  const several: StatementOutcome = JSON.parse(
+    '{"result":{"columns":[{"name":"a","typeName":"int"}],"rows":[[{"t":"int","v":1}]],"truncated":false},' +
+      '"rowsAffected":null,"elapsedMs":3,"more":[{"columns":[{"name":"a","typeName":"int"}],"rows":[[{"t":"int","v":1}]],"truncated":false}],"setsDropped":4}',
+  );
+  expect(several.more?.[0].rows[0][0]).toEqual({ t: "int", v: 1 });
+  expect(several.setsDropped).toBe(4);
+  const one: StatementOutcome = JSON.parse('{"result":null,"rowsAffected":3,"elapsedMs":4}');
+  expect(one.more).toBeUndefined();
+  const failed: ExecEvent = JSON.parse(
+    '{"event":"statementFailed","data":{"index":1,"error":{"kind":"query","message":"boom"},' +
+      '"received":{"result":{"columns":[],"rows":[],"truncated":false},"rowsAffected":null,"elapsedMs":2,' +
+      '"more":[{"columns":[],"rows":[],"truncated":false}]}}}',
+  );
+  if (failed.event !== "statementFailed") throw new Error("statementFailed");
+  expect(failed.data.received?.more).toHaveLength(1);
 });
 
 // transfer/mod.rs TransferEvent and TransferStart (transfer_event_serde_shape on the Rust side).
@@ -631,6 +690,21 @@ test("AlterOp, TableAction, StructurePreview and StructureOutcome", () => {
   expect(failed.error?.kind).toBe("query");
   const done: StructureOutcome = JSON.parse('{"applied":true,"failedIndex":null,"error":null,"committed":0}');
   expect(done).toEqual({ applied: true, failedIndex: null, error: null, committed: 0 });
+});
+
+// manager.rs structure_refusals_name_nothing_and_keep_their_wire_shape (the same literal JSON).
+test("structure commit refusals", () => {
+  const changed: AppError = JSON.parse(
+    '{"kind":"invalid","message":"the table changed since this commit was reviewed: review the changes again"}',
+  );
+  expect(isStructureChanged(changed)).toBe(true);
+  // Outcome unknown: the kind the store reloads on, never the "table changed" refusal.
+  const unknown: AppError = JSON.parse(
+    '{"kind":"connectionLost","message":"the connection was lost during the structure commit: the structure may or may not have changed, reload the table to check"}',
+  );
+  expect(unknown.kind).toBe("connectionLost");
+  expect(isStructureChanged(unknown)).toBe(false);
+  expect(isStructureChanged({ kind: "invalid", message: "change 0: type: empty" })).toBe(false);
 });
 
 // boards.rs board_wire_shape (the same literal JSON).
