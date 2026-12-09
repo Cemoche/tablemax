@@ -6,4 +6,4 @@ import type { AppFlags } from "../lib/types";
  * components App does not render itself. All off until App has asked the backend
  * (`ipc.appFlags`): an experimental feature never shows by mistake.
  */
-export const useFlags = create<AppFlags>(() => ({ mongodb: false, sqlserver: false, redis: false }));
+export const useFlags = create<AppFlags>(() => ({ mongodb: false, sqlserver: false, redis: false, clickhouse: false }));

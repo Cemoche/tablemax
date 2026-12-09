@@ -623,11 +623,12 @@ async fn connect(
     driver::connect_with(&params, flags).await
 }
 
-/// The checks of the experimental engines (SQL Server, MongoDB, Redis) on `cfg`: its
-/// flag in `flags`, then what its driver does not take. To save, to test and to open.
-/// Other drivers pass.
+/// The checks of the experimental engines (SQL Server, ClickHouse, MongoDB, Redis) on
+/// `cfg`: its flag in `flags`, then what its driver does not take. To save, to test and
+/// to open. Other drivers pass.
 fn check_config(cfg: &ConnectionConfig, flags: flags::AppFlags) -> AppResult<()> {
     check_sqlserver_config_with(cfg, flags.sqlserver)?;
+    check_clickhouse_config_with(cfg, flags.clickhouse)?;
     check_mongo_config_with(cfg, flags.mongodb)?;
     check_redis_config_with(cfg, flags.redis)
 }
@@ -635,11 +636,16 @@ fn check_config(cfg: &ConnectionConfig, flags: flags::AppFlags) -> AppResult<()>
 /// [`check_config`] before anything is read or contacted to connect with `cfg` (the
 /// keyring, an SSH server, the database). Provisional: a SQL Server connection is
 /// refused here too while its driver is not built (`sqlserver::not_built`), so a tunnel
-/// never opens for it; the task that builds the driver removes that.
+/// never opens for it; the task that builds the driver removes that. The same for a
+/// ClickHouse connection while its driver has no session (`clickhouse::not_complete`,
+/// removed by Task 7 of the ClickHouse plan).
 fn check_connectable(cfg: &ConnectionConfig, flags: flags::AppFlags) -> AppResult<()> {
     check_config(cfg, flags)?;
     if cfg.kind == DriverKind::SqlServer {
         return Err(driver::sqlserver::not_built());
+    }
+    if cfg.kind == DriverKind::ClickHouse {
+        return Err(driver::clickhouse::not_complete());
     }
     Ok(())
 }
@@ -731,6 +737,23 @@ fn check_sqlserver_config_with(cfg: &ConnectionConfig, enabled: bool) -> AppResu
         return invalid(
             "the port of a SQL Server connection cannot be 0: give the server's port (1433 by default)",
         );
+    }
+    Ok(())
+}
+
+/// Refuses a ClickHouse connection (to save, to test or to open) while the feature is off
+/// (`enabled`) or with a TLS mode the driver does not offer (`prefer`: HTTP and HTTPS are
+/// two ports). Other drivers pass.
+fn check_clickhouse_config_with(cfg: &ConnectionConfig, enabled: bool) -> AppResult<()> {
+    if cfg.kind != DriverKind::ClickHouse {
+        return Ok(());
+    }
+    crate::flags::ensure_clickhouse_enabled(enabled)?;
+    if !driver::tls::ssl_modes_for(cfg.kind).contains(&cfg.ssl.mode) {
+        return Err(AppError::new(
+            ErrorKind::Invalid,
+            "ClickHouse connections support the TLS modes disable, require, verify-ca and verify-full",
+        ));
     }
     Ok(())
 }
@@ -1296,8 +1319,8 @@ impl SessionManager {
         accept_fingerprint: Option<String>,
         traffic: Arc<Traffic>,
     ) -> AppResult<Option<Arc<SshTunnel>>> {
-        // Nothing reaches the SSH server for a SQL Server, MongoDB or Redis connection
-        // that would be refused.
+        // Nothing reaches the SSH server for a SQL Server, ClickHouse, MongoDB or Redis
+        // connection that would be refused.
         check_connectable(cfg, self.flags)?;
         let Some(ssh) = ssh_of(cfg) else {
             return Ok(None);
@@ -6279,6 +6302,192 @@ mod tests {
                 .test_connection(&stored, None, Some("ssh-pw".into()), None)
                 .await;
             not_built(tested.unwrap_err());
+        }
+        assert_eq!(
+            secrets.gets.load(Ordering::SeqCst),
+            reads,
+            "keyring never read"
+        );
+    }
+
+    fn clickhouse_cfg(mode: SslMode) -> ConnectionConfig {
+        let mut c = cfg(DriverKind::ClickHouse, PasswordMode::Ask);
+        c.port = 8123;
+        c.ssl = SslConfig {
+            mode,
+            ..Default::default()
+        };
+        c
+    }
+
+    #[test]
+    fn check_clickhouse_config_refuses_flag_off_and_prefer() {
+        // Flag off: refused whatever the TLS mode.
+        for mode in [SslMode::Disable, SslMode::Prefer, SslMode::VerifyCa] {
+            let err = check_clickhouse_config_with(&clickhouse_cfg(mode), false).unwrap_err();
+            assert_eq!(err.kind, ErrorKind::Invalid, "{mode:?}");
+            assert_eq!(
+                err.message,
+                "ClickHouse support is experimental and switched off; \
+                 set TABLEMAX_EXPERIMENTAL=clickhouse to use it"
+            );
+        }
+        // Flag on: no `prefer` (HTTP and HTTPS are two ports).
+        let err = check_clickhouse_config_with(&clickhouse_cfg(SslMode::Prefer), true).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Invalid);
+        assert_eq!(
+            err.message,
+            "ClickHouse connections support the TLS modes disable, require, verify-ca and verify-full"
+        );
+        for mode in [
+            SslMode::Disable,
+            SslMode::Require,
+            SslMode::VerifyCa,
+            SslMode::VerifyFull,
+        ] {
+            check_clickhouse_config_with(&clickhouse_cfg(mode), true).unwrap();
+        }
+        // Other drivers are not concerned, flag or not.
+        check_clickhouse_config_with(&cfg(DriverKind::Postgres, PasswordMode::Ask), false).unwrap();
+        check_clickhouse_config_with(&mongo_cfg(SslMode::Prefer), false).unwrap();
+        check_clickhouse_config_with(&sqlserver_cfg(), false).unwrap();
+    }
+
+    /// A ClickHouse connection already in `app.db` (as saved while the flag was on), its
+    /// password in the keyring, through an SSH server nobody answers at when `over_ssh`.
+    fn stored_clickhouse(
+        mgr: &SessionManager,
+        secrets: &CountingSecrets,
+        id: &str,
+        over_ssh: bool,
+    ) -> ConnectionConfig {
+        let mut c = clickhouse_cfg(SslMode::Disable);
+        c.id = id.into();
+        c.password_mode = PasswordMode::Keyring;
+        if over_ssh {
+            c.ssh = Some(unreachable_ssh());
+        }
+        mgr.store.upsert(&c).unwrap();
+        secrets
+            .inner
+            .set(&SecretKey::new(id, SecretKind::DbPassword), "stored-pw")
+            .unwrap();
+        c
+    }
+
+    /// With the flag off, a ClickHouse connection is not saved, not tested and not
+    /// opened; its keyring entry is not read and nothing reaches an SSH server for it
+    /// (nothing listens on port 1: trying would be a Connection error, not Invalid). The
+    /// flags are the manager's, not the environment's: CI runs with `clickhouse` on.
+    #[tokio::test]
+    async fn clickhouse_is_refused_without_the_flag() {
+        let (_dir, secrets, mgr) = flagged(flags::AppFlags::default());
+        let experimental = |err: AppError| {
+            assert_eq!(err.kind, ErrorKind::Invalid, "{}", err.message);
+            assert_eq!(
+                err.message,
+                "ClickHouse support is experimental and switched off; \
+                 set TABLEMAX_EXPERIMENTAL=clickhouse to use it"
+            );
+        };
+        let ch = || clickhouse_cfg(SslMode::Disable);
+        let saved = mgr.save_connection(ch(), Some("pw".into()), None).await;
+        experimental(saved.unwrap_err());
+        assert!(mgr.list_connections().await.unwrap().is_empty());
+
+        let tested = mgr
+            .test_connection(&ch(), Some("pw".into()), None, None)
+            .await;
+        experimental(tested.unwrap_err());
+        let mut over_ssh = ch();
+        over_ssh.ssh = Some(unreachable_ssh());
+        let tested = mgr
+            .test_connection(&over_ssh, Some("pw".into()), Some("ssh-pw".into()), None)
+            .await;
+        experimental(tested.unwrap_err());
+
+        // One already in `app.db` is neither opened nor tested, with or without SSH.
+        let reads = secrets.gets.load(Ordering::SeqCst);
+        for (id, ssh) in [("direct", false), ("tunnelled", true)] {
+            let stored = stored_clickhouse(&mgr, &secrets, id, ssh);
+            let opened = mgr
+                .open_workspace(id, None, Some("ssh-pw".into()), None)
+                .await;
+            experimental(opened.unwrap_err());
+            let tested = mgr
+                .test_connection(&stored, None, Some("ssh-pw".into()), None)
+                .await;
+            experimental(tested.unwrap_err());
+        }
+        assert_eq!(
+            secrets.gets.load(Ordering::SeqCst),
+            reads,
+            "keyring never read"
+        );
+        // The other flags do not open ClickHouse.
+        let (_dir, _secrets, mgr) = flagged(flags_with(|f| {
+            f.sqlserver = true;
+            f.mongodb = true;
+            f.redis = true;
+        }));
+        let saved = mgr.save_connection(ch(), None, None).await;
+        experimental(saved.unwrap_err());
+    }
+
+    /// With the flag on and no session yet: a ClickHouse connection is saved and listed
+    /// (not with `prefer`), but testing or opening it answers "not complete yet" before
+    /// the keyring is read and before an SSH server is contacted (that would be a
+    /// Connection error here). So no ClickHouse session exists, and no statement of one
+    /// can reach safe mode before the dialect and its classification do (Tasks 3 and 4).
+    #[tokio::test]
+    async fn clickhouse_with_the_flag_is_saved_but_does_not_connect_yet() {
+        let (_dir, secrets, mgr) = flagged(flags_with(|f| f.clickhouse = true));
+        let not_complete = |err: AppError| {
+            assert_eq!(err.kind, ErrorKind::Invalid, "{}", err.message);
+            assert_eq!(err.message, "the ClickHouse driver is not complete yet");
+        };
+        let ch = || clickhouse_cfg(SslMode::VerifyCa);
+        let saved = mgr
+            .save_connection(ch(), Some("pw".into()), None)
+            .await
+            .unwrap();
+        let listed = mgr.list_connections().await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, saved.id);
+        assert_eq!(listed[0].kind, DriverKind::ClickHouse);
+        // What the driver does not take is refused at save, flag or not.
+        let prefer = clickhouse_cfg(SslMode::Prefer);
+        let err = mgr.save_connection(prefer, None, None).await.unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Invalid);
+        assert!(err.message.contains("TLS modes"), "{}", err.message);
+        assert_eq!(mgr.list_connections().await.unwrap().len(), 1);
+
+        let tested = mgr
+            .test_connection(&ch(), Some("pw".into()), None, None)
+            .await;
+        not_complete(tested.unwrap_err());
+        let mut over_ssh = ch();
+        over_ssh.ssh = Some(unreachable_ssh());
+        let tested = mgr
+            .test_connection(&over_ssh, Some("pw".into()), Some("ssh-pw".into()), None)
+            .await;
+        not_complete(tested.unwrap_err());
+        let opened = mgr
+            .open_workspace(&saved.id, Some("pw".into()), None, None)
+            .await;
+        not_complete(opened.unwrap_err());
+
+        let reads = secrets.gets.load(Ordering::SeqCst);
+        for (id, ssh) in [("direct", false), ("tunnelled", true)] {
+            let stored = stored_clickhouse(&mgr, &secrets, id, ssh);
+            let opened = mgr
+                .open_workspace(id, None, Some("ssh-pw".into()), None)
+                .await;
+            not_complete(opened.unwrap_err());
+            let tested = mgr
+                .test_connection(&stored, None, Some("ssh-pw".into()), None)
+                .await;
+            not_complete(tested.unwrap_err());
         }
         assert_eq!(
             secrets.gets.load(Ordering::SeqCst),

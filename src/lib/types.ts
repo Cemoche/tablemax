@@ -127,6 +127,7 @@ export interface AppFlags {
   mongodb: boolean;
   sqlserver: boolean;
   redis: boolean;
+  clickhouse: boolean;
 }
 
 /**
