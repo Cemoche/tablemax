@@ -13,8 +13,18 @@ Spec distribution decision 9: Dock ▸ Quit, Q in the app switcher, an Apple eve
 out, restart and shut down go through the same close gate as ⌘Q (session saved, the question
 "Quit TableMax?" when changes are pending). CI on macOS only proves the AppKit mechanics
 (`src-tauri/tests/macos_terminate.rs`): `terminate:` asks the method added to tao's
-delegate, "cancel" and "later" work, Tauri's messages run while AppKit waits. Nobody has
-clicked the Dock or logged out with it.
+delegate, "cancel" and "later" work, Tauri's messages run while AppKit waits. That the
+page's own answer (the webview's IPC) gets through while AppKit waits is reasoned, not
+tested: step 3 is its proof. Nobody has clicked the Dock or logged out with it. CI ran on one
+Mac only (arm64, macOS 26.7.2): please run the minimal subset on the **oldest supported macOS
+(13.3)** and on an **Intel Mac** if you have them.
+
+**Steps 2, 3, 6, 7 and 10 block the macOS publication** (plan Tasks 9–10): a failure there
+means a quit that drops work or a smoke test that proves nothing. **Ten-minute subset**: 1, 2,
+3, 5, 7, 8, 10, 14. The full pass adds the others (17 and 18 included).
+
+After every step where TableMax quits: no "TableMax quit unexpectedly" report appears, then
+or at the next launch (a crash on the way out would show one).
 
 Setup: the built app (`pnpm tauri build`, or a CI DMG) in `/Applications`, started from the
 Dock or Finder, **not** from a terminal for steps 9 to 12 (a terminal with a running process
@@ -68,9 +78,25 @@ stderr.
   window only, Dock ▸ Quit: the first window closes, the second shows "Quit TableMax?";
   Cancel keeps it and the app.
 
-- [ ] 16. **A file dialog open.** Start an export (the Save dialog is open), then Dock ▸
-  Quit; again with a pending edit. Note what happens (macOS may ignore the request while
-  the dialog is open). The app must neither hang nor quit without the question.
+- [ ] 16. **A native file dialog open.** Start an export: its Save dialog is a sheet on the
+  window (rfd `beginSheetModalForWindow:`, opened from a Tauri task on the main thread; the
+  main thread is not blocked). Then Dock ▸ Quit, once with nothing pending and once with a
+  pending edit. What the code does: the page is asked at once. Nothing pending: the page
+  confirms and the gate lets the window's close through; whether AppKit closes a window that
+  has a sheet on it is AppKit's choice. If no window closed and no page asked within 5 s, the
+  deadline cancels the quit and brings the window forward; the close stays let through in
+  the gate, so after the dialog is dismissed, quitting again quits at once without a new
+  question. With a pending edit: the page asks (its question sits under the sheet until the
+  sheet is dismissed) and the quit is cancelled at once. Expected: no hang, and with a
+  pending edit the question, never a quit without it. Note which case you saw.
+- [ ] 17. **A commit in flight.** In `psql`: `BEGIN; LOCK TABLE <the table>;` (keep that
+  session open). In TableMax edit a cell and commit: the commit blocks. Dock ▸ Quit: "Quit
+  TableMax?" says that a commit is still running or its outcome is unknown, so quitting now
+  may leave it applied or rolled back, and its button reads "Quit anyway". Cancel: the app
+  stays. `ROLLBACK;` in `psql` afterwards.
+- [ ] 18. **Dock ▸ Quit twice.** With a pending edit, Dock ▸ Quit, then Dock ▸ Quit again
+  while "Quit TableMax?" is open: still one question, the app stays. **Discard and Quit**
+  then quits.
 
 Not covered on purpose: Force Quit and `kill` end the process without any handler, as on
 every system; the session keeps its 1 s autosave.
