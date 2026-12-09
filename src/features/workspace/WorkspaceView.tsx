@@ -14,9 +14,11 @@ import {
   capabilitiesOf,
   paneActiveTabId,
   sqlDialect,
+  useQueryTabKind,
   useWorkspaces,
 } from "../../stores/workspaces";
 import { BoardTab } from "../boards/BoardTab";
+import { RedisConsoleTab } from "../console/RedisConsoleTab";
 import { DiagramTab } from "../diagram/DiagramTab";
 import { QueryTab } from "../editor/QueryTab";
 import { TableDataTab } from "../grid/TableDataTab";
@@ -62,6 +64,7 @@ function useGotoTab(wsId: string, n: number) {
 }
 
 export function TabContent({ workspace, tab }: { workspace: Workspace; tab: Tab }) {
+  const queryKind = useQueryTabKind(workspace);
   // A key-value workspace (Redis): a table tab is a key's tab (spec R3), whatever the dialect.
   if (tab.kind === "table" && capabilitiesOf(workspace).keyValue) {
     return <KeyTab workspaceId={workspace.id} tabId={tab.id} object={tab.object} />;
@@ -78,6 +81,11 @@ export function TabContent({ workspace, tab }: { workspace: Workspace; tab: Tab 
   }
   if (tab.kind === "board") return <BoardTab workspace={workspace} tab={tab} />;
   if (tab.kind === "diagram") return <DiagramTab workspace={workspace} tab={tab} />;
+  // A key-value workspace (Redis): its query tab is the command console (Redis spec R20),
+  // behind the experimental flag (`queryTabKind`). Without it nothing stands in: never the
+  // SQL editor on a connection without SQL.
+  if (queryKind === "console") return <RedisConsoleTab workspace={workspace} tab={tab} />;
+  if (queryKind === null && capabilitiesOf(workspace).keyValue) return null;
   return <QueryTab workspace={workspace} tab={tab} />;
 }
 
@@ -135,7 +143,10 @@ export function WorkspaceView({ workspace, connectError = null }: Props) {
   const { id, activeTabId, split } = workspace;
   const active = workspace.tabs.find((t) => t.id === activeTabId) ?? null;
   const newTabShortcut = useEffectiveShortcut("query.new");
-  const { sqlEditor, processes } = capabilitiesOf(workspace);
+  const { processes } = capabilitiesOf(workspace);
+  // A query tab is a SQL editor, or the command console of a key-value workspace.
+  const queryKind = useQueryTabKind(workspace);
+  const queryTabs = queryKind !== null;
 
   // A restored workspace has a placeholder id until it connects: nothing below may
   // reach the backend with it.
@@ -145,11 +156,11 @@ export function WorkspaceView({ workspace, connectError = null }: Props) {
   useTabShortcuts(id);
   useNavigationShortcuts(id, true);
   useAction("query.new", () => {
-    if (sqlEditor) openQueryTab(id);
+    if (queryTabs) openQueryTab(id);
   });
   // Ctrl+E (TablePlus ⌘E): the SQL editor, in a new SQL tab like the toolbar's SQL button.
   useAction("editor.open", () => {
-    if (sqlEditor) openQueryTab(id);
+    if (queryTabs) openQueryTab(id);
   });
   useAction("tab.close", () => {
     if (activeTabId) closeTab(id, activeTabId);
@@ -256,7 +267,11 @@ export function WorkspaceView({ workspace, connectError = null }: Props) {
     return (
       <div className="p-5">
         <p>{strings.workspace.noTabs}</p>
-        {sqlEditor && <p className="text-muted">{strings.workspace.noTabsHint(formatShortcut(newTabShortcut))}</p>}
+        {queryTabs && (
+          <p className="text-muted">
+            {(queryKind === "console" ? strings.console.noTabsHint : strings.workspace.noTabsHint)(formatShortcut(newTabShortcut))}
+          </p>
+        )}
       </div>
     );
   };
