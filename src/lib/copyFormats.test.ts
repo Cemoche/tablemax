@@ -398,7 +398,7 @@ describe("copy formats and export files (shared fixture)", () => {
       });
       if (statement.includes("\0")) {
         if (c.dialect === "postgres") return null;
-        statement = statement.split("\0").join(NUL_IN_SQL[c.dialect]);
+        statement = statement.split("\0").join(NUL_IN_SQL[c.dialect as keyof typeof NUL_IN_SQL]);
       }
       expect(statement.startsWith(`${head} (`) && statement.endsWith(");"), c.name).toBe(true);
       tuples.push(statement.slice(head.length + 1, -1));
