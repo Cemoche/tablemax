@@ -1814,6 +1814,8 @@ export const strings = {
         "Only your own account is listed: this connection's account may not read the other accounts (on MySQL and MariaDB that takes SELECT on the mysql database).",
       rolesHidden: "Role memberships are not shown: this connection's account may not read them.",
       routinesHidden: "Privileges on routines are not shown: this connection's account may not read them.",
+      globalPrivilegesHidden:
+        "Global privileges are not shown for this account: the server does not list them for a role (MariaDB). It may hold some.",
     },
     limitationOther: (key: string) => `Part of this information could not be read (${key}).`,
     detail: "Account details",
@@ -1866,6 +1868,80 @@ export const strings = {
       maxStatementTime: "Max statement time",
     },
     readOnly: "Read-only: editing users and privileges comes later.",
+    // ---- Tabs of the account (General, Privileges, Roles) ----
+    tabs: { general: "General", privileges: "Privileges", roles: "Roles" },
+    tabsLabel: "Account information",
+    /** `AccountDetail` answered `notFound`: gone, or hidden from this connection's account. */
+    detailNotFound: "This account could not be read: it no longer exists, or this connection's account may not see it.",
+    /** `ownAccountOnly` in an account's detail, said in the tab it empties. */
+    attributesHidden: "The attributes cannot be read: this connection's account may not read the account catalog.",
+    noAttributesRead: "No attribute could be read.",
+    privilegesMayBeMissing:
+      "This list may be incomplete: this connection's account may not read the account catalog, so privileges it cannot see are not listed.",
+    /** `AccountDetail.database` (PostgreSQL): what the rows of the current database cover. */
+    databaseHeader: (database: string) =>
+      `Objects of database ${database}. Database privileges cover every database of the server.`,
+    scope: {
+      global: "Global",
+      database: "Database",
+      schema: "Schema",
+      table: "Table",
+      column: "Column",
+      routine: "Routine",
+      sequence: "Sequence",
+    },
+    /** A row whose scope is not a text. */
+    unknownScope: "Unknown scope",
+    scopeFilter: "Scope",
+    allScopes: (count: number) => `All scopes (${count.toLocaleString("en-US")})`,
+    scopeOption: (scope: string, count: number) => `${scope} (${count.toLocaleString("en-US")})`,
+    /** The head of a scope's group of rows. */
+    scopeSection: (scope: string, count: number) =>
+      `${scope}: ${count.toLocaleString("en-US")} ${count === 1 ? "privilege" : "privileges"}`,
+    privilegeFilter: "Filter privileges",
+    privilegesLabel: "Privileges of the account",
+    column: {
+      scope: "Scope",
+      schema: "Schema",
+      object: "Object",
+      column: "Column",
+      privilege: "Privilege",
+      grantable: "Grantable",
+      via: "Via",
+    },
+    /** `PrivilegeRow.via`: why the account has it. Said in words, never by a colour. */
+    via: { owner: "Owner", public: "PUBLIC" },
+    directGrant: "Direct grant",
+    privilegeCount: (shown: number, total: number) =>
+      shown === total
+        ? `${total.toLocaleString("en-US")} ${total === 1 ? "privilege" : "privileges"}`
+        : `${shown.toLocaleString("en-US")} of ${total.toLocaleString("en-US")} privileges`,
+    noPrivileges: "No privilege is listed for this account.",
+    /** No row, and a limitation says that some could not be read: never "no privileges". */
+    noPrivilegesRead: "No privilege could be read for this account.",
+    noPrivilegesMatch: "No privilege matches the filter.",
+    /** The rows drawn of a longer list (1-based, inclusive). */
+    rowsShown: (from: number, to: number, total: number) =>
+      `Showing ${from.toLocaleString("en-US")} to ${to.toLocaleString("en-US")} of ${total.toLocaleString("en-US")}. Filter, or use Previous and Next, to reach the others.`,
+    previousRows: "Previous",
+    nextRows: "Next",
+    memberOf: "Member of",
+    members: "Members",
+    roleColumn: "Role",
+    memberColumn: "Account",
+    typeColumn: "Type",
+    adminColumn: "Admin option",
+    /** A role or member the account list does not hold (hidden from this connection, or not listed): not selectable. */
+    notListed: "Not in the account list",
+    noMemberOf: "This account is not a member of any role.",
+    noMembers: "No account is a member of this one.",
+    /** Empty, and `rolesHidden`: never "none". */
+    rolesNotRead: "None could be read.",
+    /** `memberOfCut` / `membersCut`: the dialog keeps this many. */
+    grantsCut: (kept: number) => `The server sent more: only the first ${kept.toLocaleString("en-US")} are kept.`,
+    /** Spec U4: inherited privileges are not expanded (étape 4), and PostgreSQL 16's per-membership options are not read. */
+    inheritedNote:
+      "Privileges held through these roles are not listed in the Privileges tab, and whether a membership passes them on is not shown here.",
   },
   /** Progress and the transfer center (features/transfer, stores/transfers). Names and paths are data: never put them in a string here. */
   transfer: {

@@ -43,6 +43,10 @@ export const MAX_ATTRIBUTES = 100;
 export const MAX_PRIVILEGE_ROWS = 5000;
 /** Role memberships kept in each direction. */
 export const MAX_ROLE_GRANTS = 5000;
+/** Privilege rows drawn at a time; the filter works on every row kept, Previous / Next reach the others. */
+export const MAX_SHOWN_PRIVILEGES = 500;
+/** Memberships drawn at a time, in each direction. */
+export const MAX_SHOWN_ROLE_GRANTS = 500;
 /** Limitation notes kept of one answer. */
 const MAX_LIMITATIONS = 16;
 /** An error message longer than this (UTF-16 units) is shown cut. */
@@ -193,10 +197,142 @@ export function typeAheadIndex(labels: readonly string[], current: number, typed
   return -1;
 }
 
+// ---- The tabs: Privileges and Roles ----
+
+/** The tabs of an account, in their order. */
+export const DETAIL_TABS = ["general", "privileges", "roles"] as const;
+export type DetailTab = (typeof DETAIL_TABS)[number];
+
+/** The tabs each known limitation empties or makes incomplete: its note is shown there. */
+const LIMITATION_TABS: ReadonlyMap<string, readonly DetailTab[]> = new Map([
+  // MySQL / MariaDB: the account catalog is closed. The attributes are empty; another
+  // account's privileges are not readable either (#506). PostgreSQL: `pg_roles` is closed (#498).
+  ["ownAccountOnly", ["general", "privileges"]],
+  ["rolesHidden", ["roles"]],
+  ["routinesHidden", ["privileges"]],
+  ["globalPrivilegesHidden", ["privileges"]],
+]);
+
+/** The limitations of `limitations` whose note belongs to `tab`. */
+export function limitationsOf(tab: DetailTab, limitations: readonly string[]): string[] {
+  return limitations.filter((l) => LIMITATION_TABS.get(l)?.includes(tab) === true);
+}
+
+/** The limitations this version does not know: said by their key wherever the account is shown, never dropped. */
+export function unknownLimitations(limitations: readonly string[]): string[] {
+  return limitations.filter((l) => !LIMITATION_TABS.has(l));
+}
+
+/** The scope whose section a limitation's note heads (it says what that section cannot list). */
+const SECTION_LIMITATIONS: ReadonlyMap<string, string> = new Map([
+  ["globalPrivilegesHidden", "global"],
+  ["routinesHidden", "routine"],
+]);
+
+/** The scopes in the order the Privileges tab groups them (the backends' own order). */
+const SCOPE_ORDER: readonly string[] = ["global", "database", "schema", "table", "column", "routine", "sequence"];
+
+/** "Table", "Column"…; a scope this version does not know is shown as it came. */
+export function scopeLabel(scope: string): string {
+  return own(S.scope, scope) ?? (scope === "" ? S.unknownScope : label(scope));
+}
+
+/** Why the account has the privilege, in words: "Owner", "PUBLIC", or "Direct grant" (null); an unknown one as it came. */
+export function viaLabel(via: string | null): string {
+  if (via === null) return S.directGrant;
+  return own(S.via, via) ?? label(via);
+}
+
+/** The text a privilege row is found by: its object (both forms), column and privilege, apart, in lower case. */
+function privilegeText(row: PrivilegeRowRead): string {
+  // NUL between the fields: a typed text never matches across two of them.
+  return [row.object, row.schema, row.name, row.column, row.privilege]
+    .filter((v): v is string => v !== null)
+    .join("\u0000")
+    .toLowerCase();
+}
+
+/**
+ * The rows of `scope` (every scope when null) whose object, column or privilege contains
+ * `text` (case ignored, surrounding spaces dropped), in their order. Runs over every row it
+ * is given: what is drawn is cut afterwards.
+ */
+export function filterPrivileges<R extends PrivilegeRowRead>(rows: readonly R[], scope: string | null, text: string): R[] {
+  const wanted = text.trim().toLowerCase();
+  return rows.filter((r) => (scope === null || r.scope === scope) && (wanted === "" || privilegeText(r).includes(wanted)));
+}
+
+/** One scope's group of rows in the Privileges tab, with the notes that head it. */
+export interface PrivilegeSection<R> {
+  scope: string;
+  rows: R[];
+  /** Limitations that say what this section cannot list (shown at its top, even when it is empty). */
+  notes: string[];
+}
+
+/**
+ * The rows grouped by scope, in `SCOPE_ORDER` (a scope this version does not know after,
+ * in the order it came; the rows of a scope in the order they came). A scope a limitation
+ * speaks of has its section even when no row is left: its note says why. `only`: the scope
+ * chosen in the filter (null: all).
+ */
+export function privilegeSections<R extends PrivilegeRowRead>(
+  rows: readonly R[],
+  limitations: readonly string[],
+  only: string | null = null,
+): PrivilegeSection<R>[] {
+  const byScope = new Map<string, PrivilegeSection<R>>();
+  const section = (scope: string) => {
+    let s = byScope.get(scope);
+    if (!s) {
+      s = { scope, rows: [], notes: [] };
+      byScope.set(scope, s);
+    }
+    return s;
+  };
+  for (const l of limitations) {
+    const scope = SECTION_LIMITATIONS.get(l);
+    if (scope !== undefined && (only === null || only === scope)) section(scope).notes.push(l);
+  }
+  for (const r of rows) section(r.scope).rows.push(r);
+  const rank = (scope: string) => {
+    const i = SCOPE_ORDER.indexOf(scope);
+    return i < 0 ? SCOPE_ORDER.length : i;
+  };
+  // A stable sort: unknown scopes keep the order they came in.
+  return [...byScope.values()].sort((a, b) => rank(a.scope) - rank(b.scope));
+}
+
+/**
+ * Finds an account of the list by its two parts, exactly (the first one when the server
+ * listed it twice). Built once per list: the Roles tab looks up hundreds of memberships in
+ * lists of up to 100,000 accounts.
+ */
+export function accountIndex(accounts: readonly AccountSummary[]): (a: AccountRef) => AccountSummary | undefined {
+  const byName = new Map<string, Map<string | null, AccountSummary>>();
+  for (const s of accounts) {
+    let hosts = byName.get(s.account.name);
+    if (!hosts) {
+      hosts = new Map();
+      byName.set(s.account.name, hosts);
+    }
+    if (!hosts.has(s.account.host)) hosts.set(s.account.host, s);
+  }
+  return (a) => byName.get(a.name)?.get(a.host);
+}
+
+/** The scopes the filter offers: those with rows or with a note, in the tab's order, with their count. */
+export function scopeChoices(rows: readonly PrivilegeRowRead[], limitations: readonly string[]): { scope: string; count: number }[] {
+  return privilegeSections(rows, limitations).map((s) => ({ scope: s.scope, count: s.rows.length }));
+}
+
 // ---- Reading the answers ----
 
 const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null;
 const textOrNull = (v: unknown): string | null => (typeof v === "string" ? v : null);
+/** A field the object holds itself (never an inherited one such as `constructor`), when it is a text. */
+const ownText = (o: Record<string, unknown>, key: string): string | null =>
+  Object.prototype.hasOwnProperty.call(o, key) ? textOrNull(o[key]) : null;
 
 /** The two parts of an identity, as given; null when `v` is not one. */
 export function readAccountRef(v: unknown): AccountRef | null {
@@ -262,8 +398,24 @@ function readGrants(v: unknown): { grants: RoleGrant[]; cut: boolean } {
   return { grants, cut: false };
 }
 
+/**
+ * A privilege row as the dialog holds it: the wire fields, plus the object's two parts when
+ * the backend sends them apart (`schema`, `name`). With parts, the object is shown from them
+ * and never re-joined (`"a.b".c` and `a."b.c"` stay two different rows); without, `object`
+ * is the backend's joined display form, shown as it came and never split.
+ */
+export interface PrivilegeRowRead extends PrivilegeRow {
+  /** The schema (or database) of the object, when sent apart from its name. */
+  schema: string | null;
+  /** The object's own name, when sent apart. */
+  name: string | null;
+  /** True when `schema` or `name` came as a text: the object is shown from its parts. */
+  parts: boolean;
+}
+
 /** An account's detail as the dialog holds it. */
 export interface AccountDetailRead extends AccountDetail {
+  privileges: PrivilegeRowRead[];
   /** The answer held more than `MAX_ATTRIBUTES` attributes: only the first ones are kept. */
   attributesCut: boolean;
   /** `memberOf` / `members` held more than `MAX_ROLE_GRANTS` entries: only the first ones are kept. */
@@ -295,7 +447,7 @@ export function readAccountDetail(raw: unknown, asked: AccountRef): AccountDetai
     attributes.push({ key: entry.key, value });
   }
 
-  const privileges: PrivilegeRow[] = [];
+  const privileges: PrivilegeRowRead[] = [];
   let privilegesCut = false;
   for (const entry of Array.isArray(raw.privileges) ? (raw.privileges as unknown[]) : []) {
     if (!isObject(entry) || typeof entry.scope !== "string" || typeof entry.privilege !== "string") continue;
@@ -303,9 +455,14 @@ export function readAccountDetail(raw: unknown, asked: AccountRef): AccountDetai
       privilegesCut = true;
       break;
     }
+    const schema = ownText(entry, "schema");
+    const name = ownText(entry, "name");
     privileges.push({
       scope: entry.scope as PrivilegeScope,
       object: textOrNull(entry.object),
+      schema,
+      name,
+      parts: schema !== null || name !== null,
       column: textOrNull(entry.column),
       privilege: entry.privilege,
       grantable: entry.grantable === true,
