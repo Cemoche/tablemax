@@ -23,9 +23,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 
+use crate::driver::ddl::fragment::is_control_or_format;
 use crate::driver::mongo::query::DocumentQuery;
 use crate::error::{AppError, AppResult, ErrorKind};
-use crate::history::now_ms;
+use crate::history::{has_credentials, now_ms};
 use crate::store::ConnectionStore;
 
 /// Recent (not favorite) queries kept per connection, database and collection; the
@@ -36,10 +37,15 @@ pub const RECENT_CAP: usize = 20;
 pub const MAX_QUERY_JSON_BYTES: usize = 64 * 1024;
 /// Longest favorite name, in characters.
 pub const MAX_FAVORITE_NAME_CHARS: usize = 120;
+/// Favorites kept per collection (`src/features/documents/QueryHistory.tsx` has the same
+/// bound): one more is refused.
+pub const MAX_FAVORITES: usize = 100;
 
 pub const FAVORITE_NAME_REQUIRED: &str = "favorite name: required";
 pub const FAVORITE_NAME_TOO_LONG: &str = "favorite name: at most 120 characters";
-pub const FAVORITE_NAME_CONTROL: &str = "favorite name: no line break or control character";
+pub const FAVORITE_NAME_CONTROL: &str =
+    "favorite name: no line break, control or invisible formatting character";
+pub const FAVORITES_FULL: &str = "favorites: at most 100 per collection";
 pub const FAVORITE_NAME_TAKEN: &str =
     "favorite name: another favorite of this collection has this name";
 pub const QUERY_NOT_FOUND: &str = "saved query not found";
@@ -87,20 +93,31 @@ fn is_blank(q: &DocumentQuery) -> bool {
         && q.max_time_ms.is_none()
 }
 
-/// A cheap first look before copying `q` off the response path: false for a blank query
-/// and for one whose texts alone exceed [`MAX_QUERY_JSON_BYTES`]. [`record`] checks the
-/// exact size.
+/// True when a text of `q` may carry a password: the SQL history's rule
+/// ([`has_credentials`]: the word `password` or `identified`, any case). Such a query is
+/// never recorded; a projection such as `{password: 0}` is not either (the same false
+/// positive as in the SQL history).
+fn names_a_credential(q: &DocumentQuery) -> bool {
+    [&q.filter, &q.project, &q.sort, &q.collation, &q.hint]
+        .iter()
+        .any(|t| has_credentials(t))
+}
+
+/// A cheap first look before copying `q` off the response path: false for a blank query,
+/// for one whose texts alone exceed [`MAX_QUERY_JSON_BYTES`] and for one that may carry a
+/// password. [`record`] checks it all again, the exact size too.
 pub fn worth_recording(q: &DocumentQuery) -> bool {
     let texts = q.filter.len() + q.project.len() + q.sort.len() + q.collation.len() + q.hint.len();
-    !is_blank(q) && texts <= MAX_QUERY_JSON_BYTES
+    !is_blank(q) && texts <= MAX_QUERY_JSON_BYTES && !names_a_credential(q)
 }
 
 /// Records `q`, run on `collection` of `database` through connection `connection_id`, as
 /// that collection's most recent query: a query already stored there (same texts and
 /// numbers, favorite or not) moves to the top instead of being added again; beyond
 /// [`RECENT_CAP`] recent ones the oldest go, favorites never. One transaction. `Ok(false)`,
-/// nothing written: a blank query, one above [`MAX_QUERY_JSON_BYTES`], or a connection that
-/// is no longer saved (a page that finished after its connection was deleted).
+/// nothing written: a blank query, one above [`MAX_QUERY_JSON_BYTES`], one that may carry
+/// a password ([`names_a_credential`]), or a connection that is no longer saved (a page
+/// that finished after its connection was deleted).
 pub fn record(
     store: &ConnectionStore,
     connection_id: &str,
@@ -108,7 +125,7 @@ pub fn record(
     collection: &str,
     q: &DocumentQuery,
 ) -> AppResult<bool> {
-    if is_blank(q) {
+    if is_blank(q) || names_a_credential(q) {
         return Ok(false);
     }
     let json = serde_json::to_string(q).map_err(db_err)?;
@@ -208,7 +225,8 @@ fn prune(conn: &Connection, connection_id: &str, database: &str, collection: &st
 }
 
 /// The recent and favorite queries of `collection` in `database` of connection
-/// `connection_id`, most recently used first.
+/// `connection_id`, most recently used first: at most [`RECENT_CAP`] recent ones and
+/// [`MAX_FAVORITES`] favorites (a file edited by hand may hold more).
 pub fn list(
     store: &ConnectionStore,
     connection_id: &str,
@@ -216,48 +234,56 @@ pub fn list(
     collection: &str,
 ) -> AppResult<Vec<SavedMongoQuery>> {
     store.with_conn(|conn| {
-        let mut stmt = conn
-            .prepare(
-                "SELECT id, query_json, favorite_name, used_at FROM mongo_queries
-                 WHERE connection_id = ?1 AND \"database\" = ?2 AND collection = ?3
-                 ORDER BY used_at DESC, id DESC",
-            )
-            .map_err(db_err)?;
-        let rows = stmt
-            .query_map(params![connection_id, database, collection], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, Option<String>>(2)?,
-                    r.get::<_, i64>(3)?,
-                ))
-            })
-            .map_err(db_err)?;
         let mut out = Vec::new();
-        for row in rows {
-            // A row of another shape (edited by hand) is skipped, not an error.
-            let Ok((id, json, favorite_name, used_at)) = row else {
-                continue;
-            };
-            if json.len() > MAX_QUERY_JSON_BYTES {
-                continue;
+        for (favorites, cap) in [(false, RECENT_CAP), (true, MAX_FAVORITES)] {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, query_json, favorite_name, used_at FROM mongo_queries
+                     WHERE connection_id = ?1 AND \"database\" = ?2 AND collection = ?3
+                       AND (favorite_name IS NOT NULL) = ?4
+                     ORDER BY used_at DESC, id DESC LIMIT ?5",
+                )
+                .map_err(db_err)?;
+            let rows = stmt
+                .query_map(
+                    params![connection_id, database, collection, favorites, cap as i64],
+                    |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, Option<String>>(2)?,
+                            r.get::<_, i64>(3)?,
+                        ))
+                    },
+                )
+                .map_err(db_err)?;
+            for row in rows {
+                // A row of another shape (edited by hand) is skipped, not an error.
+                let Ok((id, json, favorite_name, used_at)) = row else {
+                    continue;
+                };
+                if json.len() > MAX_QUERY_JSON_BYTES {
+                    continue;
+                }
+                let Ok(query) = serde_json::from_str::<DocumentQuery>(&json) else {
+                    continue;
+                };
+                out.push(SavedMongoQuery {
+                    id,
+                    query,
+                    favorite_name,
+                    used_at,
+                });
             }
-            let Ok(query) = serde_json::from_str::<DocumentQuery>(&json) else {
-                continue;
-            };
-            out.push(SavedMongoQuery {
-                id,
-                query,
-                favorite_name,
-                used_at,
-            });
         }
+        out.sort_by(|a, b| (b.used_at, b.id).cmp(&(a.used_at, a.id)));
         Ok(out)
     })
 }
 
 /// A favorite name as stored: trimmed, 1 to [`MAX_FAVORITE_NAME_CHARS`] characters, no
-/// control character (it is shown on one line).
+/// control, line separator or format character (it is shown on one line, and a bidi
+/// override or a zero-width character would make it read as another name).
 fn favorite_name(name: &str) -> AppResult<String> {
     let name = name.trim();
     let invalid = |m: &str| AppError::new(ErrorKind::Invalid, m);
@@ -267,7 +293,7 @@ fn favorite_name(name: &str) -> AppResult<String> {
     if name.chars().count() > MAX_FAVORITE_NAME_CHARS {
         return Err(invalid(FAVORITE_NAME_TOO_LONG));
     }
-    if name.chars().any(char::is_control) {
+    if name.chars().any(is_control_or_format) {
         return Err(invalid(FAVORITE_NAME_CONTROL));
     }
     Ok(name.to_string())
@@ -275,7 +301,8 @@ fn favorite_name(name: &str) -> AppResult<String> {
 
 /// Makes query `id` of connection `connection_id` a favorite named `name` (saved or
 /// renamed; see [`favorite_name`]; a name another favorite of the same collection has is
-/// refused), or a recent query again with `None` (then the collection's oldest recent ones
+/// refused, and so is a new favorite past [`MAX_FAVORITES`]), or a recent query again with
+/// `None` (then the collection's oldest recent ones
 /// beyond [`RECENT_CAP`] go, possibly this one). `NotFound` for an id of another connection
 /// or one already gone. One transaction.
 pub fn set_favorite(
@@ -287,18 +314,32 @@ pub fn set_favorite(
     let name = name.map(favorite_name).transpose()?;
     store.with_conn(|conn| {
         let tx = conn.unchecked_transaction().map_err(db_err)?;
-        let Some((database, collection)) = tx
+        let Some((database, collection, was_favorite)) = tx
             .query_row(
-                "SELECT \"database\", collection FROM mongo_queries
+                "SELECT \"database\", collection, favorite_name IS NOT NULL FROM mongo_queries
                  WHERE id = ?1 AND connection_id = ?2",
                 params![id, connection_id],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, bool>(2)?)),
             )
             .optional()
             .map_err(db_err)?
         else {
             return Err(AppError::new(ErrorKind::NotFound, QUERY_NOT_FOUND));
         };
+        if name.is_some() && !was_favorite {
+            let favorites: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM mongo_queries
+                     WHERE connection_id = ?1 AND \"database\" = ?2 AND collection = ?3
+                       AND favorite_name IS NOT NULL",
+                    params![connection_id, database, collection],
+                    |r| r.get(0),
+                )
+                .map_err(db_err)?;
+            if favorites >= MAX_FAVORITES as i64 {
+                return Err(AppError::new(ErrorKind::Invalid, FAVORITES_FULL));
+            }
+        }
         if let Some(name) = &name {
             let taken: bool = tx
                 .query_row(
@@ -468,6 +509,10 @@ mod tests {
             (too_long.as_str(), FAVORITE_NAME_TOO_LONG),
             ("two\nlines", FAVORITE_NAME_CONTROL),
             ("nul\0", FAVORITE_NAME_CONTROL),
+            // Format characters: a bidi override reorders what is read, a zero-width one hides.
+            ("cba\u{202e}abc", FAVORITE_NAME_CONTROL),
+            ("pa\u{200b}id", FAVORITE_NAME_CONTROL),
+            ("a\u{2028}b", FAVORITE_NAME_CONTROL),
         ] {
             let e = refused(a, Some(name));
             assert_eq!((e.kind, e.message.as_str()), (ErrorKind::Invalid, message));
@@ -493,6 +538,57 @@ mod tests {
             .map(|e| e.favorite_name)
             .collect();
         assert_eq!(names, [Some("paid".to_string()), Some("Paid".to_string())]);
+    }
+
+    #[test]
+    fn favorites_are_capped_and_the_list_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(&dir);
+        saved(&store, "c");
+        // MAX_FAVORITES favorites, written at once.
+        store
+            .with_conn(|c| {
+                for i in 0..MAX_FAVORITES {
+                    c.execute(
+                        "INSERT INTO mongo_queries(connection_id, \"database\", collection, query_json, favorite_name, used_at)
+                         VALUES('c', 'db', 'coll', ?1, ?2, ?3)",
+                        params![format!(r#"{{"filter":"{{f: {i}}}"}}"#), format!("f{i}"), i as i64],
+                    )
+                    .map_err(db_err)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        record(&store, "c", "db", "coll", &q("{one: 1}")).unwrap();
+        let one = list(&store, "c", "db", "coll").unwrap()[0].id;
+        let e = set_favorite(&store, "c", one, Some("One more")).unwrap_err();
+        assert_eq!((e.kind, e.message.as_str()), (ErrorKind::Invalid, FAVORITES_FULL));
+        // Renaming one at the cap is fine; another collection has its own cap.
+        let first = list(&store, "c", "db", "coll").unwrap()[1].id;
+        set_favorite(&store, "c", first, Some("renamed")).unwrap();
+        record(&store, "c", "db", "other", &q("{one: 1}")).unwrap();
+        let other = list(&store, "c", "db", "other").unwrap()[0].id;
+        set_favorite(&store, "c", other, Some("One more")).unwrap();
+        // A file edited by hand with more rows: the list stays bounded.
+        store
+            .with_conn(|c| {
+                for i in 0..50 {
+                    for fav in [None, Some(format!("extra{i}"))] {
+                        c.execute(
+                            "INSERT INTO mongo_queries(connection_id, \"database\", collection, query_json, favorite_name, used_at)
+                             VALUES('c', 'db', 'coll', ?1, ?2, ?3)",
+                            params![format!(r#"{{"filter":"{{x: {i}}}"}}"#), fav, 1_000 + i],
+                        )
+                        .map_err(db_err)?;
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
+        let all = list(&store, "c", "db", "coll").unwrap();
+        let favorites = all.iter().filter(|e| e.favorite_name.is_some()).count();
+        assert_eq!((all.len() - favorites, favorites), (RECENT_CAP, MAX_FAVORITES));
+        assert!(all.windows(2).all(|w| w[0].used_at >= w[1].used_at));
     }
 
     #[test]
@@ -617,6 +713,24 @@ mod tests {
         let edge = q(&format!("{{a: '{}'}}", "x".repeat(MAX_QUERY_JSON_BYTES - 60)));
         assert!(worth_recording(&edge));
         assert!(!record(&store, "c", "db", "coll", &edge).unwrap(), "JSON form above the bound");
+        // A query that may carry a password, in any of its texts (the SQL history's rule;
+        // a `{password: 0}` projection is not recorded either).
+        let base = DocumentQuery::default;
+        for q in [
+            DocumentQuery { filter: "{user: 'u', password: 'tablemax'}".into(), ..base() },
+            DocumentQuery { filter: "{PassWord: {$exists: true}}".into(), ..base() },
+            DocumentQuery { project: "{password: 0}".into(), ..base() },
+            DocumentQuery { sort: "{password: 1}".into(), ..base() },
+            DocumentQuery { collation: "{locale: 'en', identified: 1}".into(), ..base() },
+            DocumentQuery { hint: "{password: 1}".into(), filter: "{a: 1}".into(), ..base() },
+        ] {
+            assert!(!worth_recording(&q), "{q:?}");
+            assert!(!record(&store, "c", "db", "coll", &q).unwrap(), "{q:?}");
+        }
+        // A word that only contains it is not one.
+        assert!(record(&store, "c", "db", "coll", &q("{passwords_reset: true}")).unwrap());
+        clear(&store, "c", "db", "coll").unwrap();
+        record(&store, "c", "db", "coll", &q("{kept: 1}")).unwrap();
         // A connection that is not saved (deleted while its page ran).
         assert!(!record(&store, "gone", "db", "coll", &q("{a: 1}")).unwrap());
         assert!(list(&store, "gone", "db", "coll").unwrap().is_empty());

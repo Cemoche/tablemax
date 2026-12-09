@@ -147,6 +147,17 @@ test("history_popover_recalls_and_runs", async () => {
   expect(inputView(S.fields.sort).state.doc.toString()).toBe(stored.sort);
   expect(screen.getByLabelText(S.fields.limit)).toHaveValue("5");
   expect(history).toHaveFocus();
+  // Recalled as a Find of its texts: a stored number that is not a safe integer is the
+  // bar's own error under its input, and nothing is sent.
+  const calls = vi.mocked(ipc.documentsPage).mock.calls.length;
+  vi.mocked(ipc.mongoQueriesList).mockResolvedValue([
+    { id: 2, query: { ...EMPTY_QUERY, filter: "{a: 1}", skip: 2 ** 60 }, favoriteName: null, usedAt: 2 },
+  ]);
+  await userEvent.click(history);
+  await userEvent.click(await screen.findByRole("button", { name: /\{a: 1\}/ }));
+  expect(await screen.findByText(S.notCount("skip"))).toBeInTheDocument();
+  expect(vi.mocked(ipc.documentsPage).mock.calls.length).toBe(calls);
+  expect(inputView(S.fields.filter).state.doc.toString()).toBe("{a: 1}");
 });
 
 test("runs_query_on_enter_and_shows_page", async () => {

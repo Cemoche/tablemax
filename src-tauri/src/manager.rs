@@ -4059,10 +4059,12 @@ impl SessionManager {
         }));
     }
 
-    /// `Ok` when workspace `workspace_id` is open on connection `connection_id`: a
-    /// workspace (and so a window, through the command guard) reaches the saved document
-    /// queries of its own connection only. `NotFound` for an unknown workspace, `Invalid`
-    /// ([`NOT_THIS_CONNECTION`]) for another connection.
+    /// `Ok` when workspace `workspace_id` is open on connection `connection_id` and reads
+    /// documents: a workspace (and so a window, through the command guard) reaches the saved
+    /// document queries of its own connection only, and only where documents exist (a
+    /// default build opens no MongoDB workspace, so these commands answer nothing there).
+    /// `NotFound` for an unknown workspace, `Invalid` ([`NOT_THIS_CONNECTION`]) for another
+    /// connection, `Invalid` "not supported by this connection" without documents.
     fn check_workspace_connection(&self, workspace_id: &str, connection_id: &str) -> AppResult<()> {
         let st = self.state();
         let ws = st
@@ -4072,6 +4074,7 @@ impl SessionManager {
         if ws.config.id != connection_id {
             return Err(AppError::new(ErrorKind::Invalid, NOT_THIS_CONNECTION));
         }
+        ws.browse.documents()?;
         Ok(())
     }
 
@@ -6757,6 +6760,24 @@ mod tests {
                 .await
                 .unwrap_err();
             assert_eq!(e.kind, ErrorKind::NotFound);
+            // A workspace without documents (SQL), even on that connection: refused.
+            insert_catalog_workspace(&fx, "sql");
+            fx.mgr.state().workspaces.get_mut("sql").unwrap().config.id = "ca".into();
+            let a_id = mongo_queries::list(store, "ca", "db", "coll").unwrap()[0].id;
+            let refusals = [
+                m.mongo_queries_list("sql", "ca", "db", "coll").await.err(),
+                m.mongo_query_favorite("sql", "ca", a_id, Some("A".into()))
+                    .await
+                    .err(),
+                m.mongo_queries_clear("sql", "ca", "db", "coll").await.err(),
+            ];
+            for e in refusals {
+                let e = e.expect("refused");
+                assert_eq!(
+                    (e.kind, e.message.as_str()),
+                    (ErrorKind::Invalid, "not supported by this connection")
+                );
+            }
             // Its own: listed, favorite, cleared; B's are untouched.
             let mine = m.mongo_queries_list("wa", "ca", "db", "coll").await.unwrap();
             assert_eq!(mine.len(), 1);

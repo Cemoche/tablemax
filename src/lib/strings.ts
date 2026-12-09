@@ -1678,6 +1678,8 @@ export const strings = {
     cut: "…",
     recallHint: "Put this query in the bar and run it",
     saveFavorite: "Save as favorite",
+    /** The star's hint once the collection holds MAX_FAVORITES favorites. */
+    favoritesFull: "At most 100 favorites per collection: remove one first",
     rename: "Rename favorite",
     unfavorite: "Remove from favorites",
     nameLabel: "Favorite name",

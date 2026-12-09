@@ -7,11 +7,14 @@ import { strings } from "../../lib/strings";
 import { tip, tipIfCut } from "../../lib/tooltip";
 import type { DocumentQuery, ObjectRef, SavedMongoQuery } from "../../lib/types";
 import { popoverButton, useDismiss } from "../grid/PagePopover";
+import { visibleName } from "./fieldNames";
 
 const H = strings.queryHistory;
 
 /** Characters of a summary drawn in the list (the whole query is recalled). */
 const SUMMARY_MAX = 300;
+/** Favorites kept per collection (mongo_queries.rs MAX_FAVORITES): the star is off beyond. */
+export const MAX_FAVORITES = 100;
 const TEXT_PARTS = ["project", "sort", "collation", "hint"] as const;
 const NUMBER_PARTS = ["skip", "limit", "maxTimeMs"] as const;
 
@@ -42,7 +45,7 @@ const box =
 const itemButton =
   "flex min-w-0 flex-1 flex-col items-start rounded-md px-1.5 py-0.5 text-left text-text outline-none hover:bg-seg-sel focus-visible:focus-ring-inset";
 const iconButton =
-  "flex size-6 shrink-0 items-center justify-center rounded-md text-icon outline-none hover:bg-seg-sel focus-visible:focus-ring-inset";
+  "flex size-6 shrink-0 items-center justify-center rounded-md text-icon outline-none hover:bg-seg-sel focus-visible:focus-ring-inset aria-disabled:text-icon-dim aria-disabled:hover:bg-transparent";
 const nameField =
   "h-6 min-w-0 flex-1 rounded-md border border-pill-border bg-search px-1.5 text-sm text-text outline-none focus-visible:focus-ring-inset aria-invalid:border-danger";
 const dangerButton =
@@ -261,9 +264,13 @@ function HistoryPopover({ workspaceId, connectionId, database, collection, onRec
     setFocusNext("[data-name-field]");
   };
 
+  const full = favorites.length >= MAX_FAVORITES;
   const entryRow = (entry: SavedMongoQuery) => {
-    const summary = querySummary(entry.query);
+    // Hidden and bidi characters drawn as escapes: what is read is what runs (the raw query
+    // is what is recalled).
+    const summary = visibleName(querySummary(entry.query));
     const name = entry.favoriteName;
+    const shownName = name === null ? null : visibleName(name);
     return (
       <li key={entry.id} data-entry={entry.id} className="flex flex-col">
         <div className="flex items-center gap-0.5">
@@ -274,7 +281,11 @@ function HistoryPopover({ workspaceId, connectionId, database, collection, onRec
             {...tip(H.recallHint)}
             onClick={() => recall(entry)}
           >
-            {name !== null && <span className="w-full truncate">{name}</span>}
+            {shownName !== null && (
+              <span className="w-full truncate" {...tipIfCut(shownName)}>
+                {shownName}
+              </span>
+            )}
             <span className={`w-full truncate font-mono ${name !== null ? "text-xs" : ""}`} {...tipIfCut(summary)}>
               {summary}
             </span>
@@ -284,8 +295,8 @@ function HistoryPopover({ workspaceId, connectionId, database, collection, onRec
               type="button"
               className={iconButton}
               aria-label={H.saveFavorite}
-              {...tip(H.saveFavorite)}
-              onClick={() => startEdit(entry.id, "")}
+              {...tip(full ? H.favoritesFull : H.saveFavorite)}
+              {...softDisabled(full, () => startEdit(entry.id, ""))}
             >
               <Star {...ICON} />
             </button>

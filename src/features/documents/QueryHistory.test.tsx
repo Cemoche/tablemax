@@ -4,7 +4,8 @@ import { beforeEach, expect, test, vi } from "vitest";
 import * as ipc from "../../lib/ipc";
 import { strings } from "../../lib/strings";
 import type { DocumentQuery, ObjectRef, SavedMongoQuery } from "../../lib/types";
-import { QueryHistory, querySummary } from "./QueryHistory";
+import { visibleName } from "./fieldNames";
+import { MAX_FAVORITES, QueryHistory, querySummary } from "./QueryHistory";
 
 vi.mock("../../lib/ipc");
 
@@ -69,7 +70,8 @@ test("history_popover_recalls_and_runs", async () => {
   expect(sections).toEqual([H.recent, H.favorites]);
   const recent = within(dialog).getByRole("region", { name: H.recent });
   const recentButtons = within(recent).getAllByRole("button", { name: /email|n: 1/ });
-  expect(recentButtons.map((b) => b.textContent)).toEqual([querySummary(TYPED), "{n: 1}"]);
+  // Drawn on one line (its line break as `\n`), recalled raw.
+  expect(recentButtons.map((b) => b.textContent)).toEqual([visibleName(querySummary(TYPED)), "{n: 1}"]);
   // The first entry has the focus (keyboard reachable).
   expect(recentButtons[0]).toHaveFocus();
   await userEvent.click(recentButtons[0]);
@@ -198,6 +200,33 @@ test("names and queries are text, never markup", async () => {
   const dialog = await open(button);
   expect(dialog.querySelector("img")).toBeNull();
   expect(within(dialog).getAllByText(markup)).toHaveLength(2);
+});
+
+test("hidden and bidi characters are drawn as escapes, and the raw query is recalled", async () => {
+  // Read raw, this filter would look like `{"user": "tom"}`; the name like "Paid".
+  const filter = '{"user": "\u202E"} ,"admin" :"role" {';
+  const name = "Pa\u200Bid";
+  const { onRecall, button } = setup([entry(1, query(filter)), entry(2, query("{b: 1}"), name)]);
+  const dialog = await open(button);
+  expect(dialog.textContent).not.toContain("\u202E");
+  expect(dialog.textContent).not.toContain("\u200B");
+  const shown = within(dialog).getByText(visibleName(querySummary(query(filter))));
+  expect(shown).toHaveAttribute("data-tooltip", visibleName(querySummary(query(filter))));
+  expect(within(dialog).getByText(visibleName(name))).toBeInTheDocument();
+  await userEvent.click(shown);
+  expect(onRecall).toHaveBeenCalledWith(query(filter));
+});
+
+test("past MAX_FAVORITES favorites the star is off and says why", async () => {
+  const favorites = Array.from({ length: MAX_FAVORITES }, (_, i) => entry(100 + i, query(`{f: ${i}}`), `f${i}`));
+  const { button } = setup([entry(1, query("{a: 1}")), ...favorites]);
+  const dialog = await open(button);
+  const star = within(dialog).getByRole("button", { name: H.saveFavorite });
+  expect(star).toHaveAttribute("aria-disabled", "true");
+  expect(star).toHaveAttribute("data-tooltip", H.favoritesFull);
+  await userEvent.click(star);
+  expect(within(dialog).queryByRole("textbox")).toBeNull();
+  expect(ipc.mongoQueryFavorite).not.toHaveBeenCalled();
 });
 
 test("a load failure is shown; an empty history says so", async () => {

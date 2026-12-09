@@ -152,12 +152,17 @@ export function DocumentTab({ workspaceId, tabId, object }: Props) {
     d.setHeaderSort(null);
     d.run(EMPTY_QUERY);
   };
-  /** A query of the History popover: back in the bar exactly as typed, and run as is. */
+  /**
+   * A query of the History popover: back in the bar exactly as typed, then run as a Find of
+   * those texts is (`runDraft`: the bar's own number checks first, a stored number that is
+   * not a safe integer shows under its input and nothing is sent).
+   */
   const onRecall = (q: DocumentQuery) => {
+    const draft = draftOf(q);
     setSortNotice(null);
-    d.setDraft(draftOf(q));
+    d.setDraft(draft);
     d.setHeaderSort(null);
-    d.run(q);
+    runDraft(draft);
   };
   const fieldsRef = useRef<readonly string[]>([]);
   fieldsRef.current = useMemo(() => [...(d.fields ?? []), ...d.columns], [d.fields, d.columns]);
