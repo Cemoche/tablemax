@@ -145,6 +145,7 @@ pub fn run() {
             commands::app_flags,
             commands::connections_list,
             commands::connection_save,
+            commands::connections_repair_notice,
             commands::connection_delete,
             commands::connection_test,
             commands::workspace_open,
