@@ -326,6 +326,7 @@ async fn filters_bind_values() {
                 assert!(r.unwrap().rows.is_empty(), "{d:?}")
             }
             Dialect::SqlServer => unreachable!("no SQL Server filters fixture"),
+            Dialect::ClickHouse => unreachable!("no ClickHouse filters fixture"),
         }
         // Typed comparisons: numbers, not text order.
         assert_eq!(
