@@ -53,7 +53,7 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   a `user_version` higher than the build knows is left alone.
 - `boards.rs` — metrics boards: wire types, shared limits (`src/lib/board-limits.json`),
   validation of a whole board (every widget query one read in the connection's dialect,
-  bounds, overlaps) and storage in `app.db` (`boards`, names unique per connection,
+  bounds, overlaps; SQL Server refused until `readonly` has a T-SQL path) and storage in `app.db` (`boards`, names unique per connection,
   optimistic saves on `updatedAt`, deleted with the connection).
 - `safety.rs` — safe mode: statement classification (read / write, strict and fail-safe),
   effective mode per connection (prod defaults to confirm writes), which statements of a
@@ -64,9 +64,10 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   batch (statements follow each other without `;`), a read only when every statement
   starts with `SELECT` / `WITH` and no word that starts another statement appears
   anywhere; what it is not sure SQL Server reads the same way is a write (the list is in
-  its module docs); `sql_server_single_dml` (one statement that changes rows). The
-  questions `sqlcmd` can ask a real server are in `tests/docker/mssql-lexing-probe.sql`
-  (SQL Server workflow).
+  its module docs); a T-SQL read may be several statements; `sql_server_single_dml` (one
+  statement that changes rows). The questions `sqlcmd` can ask a real server are in
+  `tests/docker/mssql-lexing-probe.sql` (SQL Server workflow, run for every change under
+  `safety/`): a rule is relaxed only with a probe line that asserts what it relies on.
 - `settings.rs` — user settings in `<app_data_dir>/settings.json` (versioned, written
   atomically and owner-only, read field by field, values clamped, unsafe editor font
   family reset to "", keymap entries with an unknown action id or an invalid shortcut

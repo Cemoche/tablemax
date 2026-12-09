@@ -82,7 +82,10 @@ pub fn needs_confirmation(mode: SafeMode, classes: &[StatementClass]) -> Vec<usi
 ///
 /// SQL Server is read by its own module ([`tsql`]): there `sql` is a whole batch, in
 /// which statements follow each other without a `;`, so the rule is stricter (only
-/// `SELECT` and `WITH`, and no word that starts another statement anywhere).
+/// `SELECT` and `WITH`, and no word that starts another statement anywhere). **For SQL
+/// Server a `Read` may be several statements** (`select 1 select 2`, `select 1;
+/// select 2`), each of them a read: "one statement" is not part of the answer there, and
+/// a caller that needs it (a row stream, a widget) has to check it another way.
 ///
 /// Limit: functions are known by name only. A `SELECT` calling a user-defined function
 /// that writes, or a function of an extension that is not in the list, is still a `Read`.

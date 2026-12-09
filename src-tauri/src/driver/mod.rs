@@ -288,6 +288,8 @@ pub(crate) fn not_a_read() -> AppError {
 /// `stream_rows` runs reads only, whatever the safe mode: refused before anything runs
 /// unless the safe-mode classifier calls `sql` a plain read (a write, a lock, a side-effect
 /// function, several statements: never streamed). Each driver also requires result columns.
+/// SQL Server is the exception for "several statements": a T-SQL read may be several
+/// `SELECT`s (`safety::classify`), so its `stream_rows` has to check that itself.
 pub(crate) fn refuse_unless_read(d: Dialect, sql: &str) -> AppResult<()> {
     match crate::safety::classify(d, sql) {
         crate::safety::StatementClass::Read => Ok(()),

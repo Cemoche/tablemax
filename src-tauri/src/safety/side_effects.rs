@@ -322,8 +322,8 @@ const SQLITE: Names = Names {
 /// 3.46: `pragma_journal_mode('wal')` reads `wal` as a schema name).
 const SQLITE_TABLE_VALUED: &[&str] = &["pragma_optimize"];
 
-/// SQL Server. Sources: "Rowset functions", "System stored procedures" and "General
-/// extended stored procedures" of the Transact-SQL reference.
+/// SQL Server. Sources: "Rowset functions", "System stored procedures", "General
+/// extended stored procedures" and `AI_GENERATE_EMBEDDINGS` of the Transact-SQL reference.
 ///
 /// `NEXT VALUE FOR seq` (rule 1) has no `(` and is matched in `safety/tsql.rs`, which
 /// also takes the three rowset functions for statement words wherever they stand.
@@ -335,6 +335,8 @@ const SQLSERVER: Names = Names {
         "opendatasource",
         "openquery",
         "openrowset",
+        // 6. Sends its input to an external model endpoint (SQL Server 2025, Azure SQL).
+        "ai_generate_embeddings",
     ],
     prefixes: &[
         // 1 to 6. System and extended stored procedures, listed as families: they
@@ -425,6 +427,8 @@ mod tests {
         assert!(is_listed(tsql, "OPENROWSET"));
         assert!(is_listed(tsql, "OpenQuery"));
         assert!(is_listed(tsql, "opendatasource"));
+        assert!(is_listed(tsql, "AI_GENERATE_EMBEDDINGS"));
+        assert!(!is_listed(tsql, "AI_GENERATE_CHUNKS"));
         assert!(is_listed(tsql, "SP_EXECUTESQL"));
         assert!(is_listed(tsql, "xp_cmdshell"));
         assert!(is_listed(tsql, "Sp_"));

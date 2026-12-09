@@ -28,6 +28,10 @@
 //! Everything else is a `Write`. Being wrong in that direction costs a confirmation on a
 //! `prod` connection; being wrong in the other one runs a write unconfirmed.
 //!
+//! **A `Read` may be several statements** (`select 1 select 2`, `select 1; select 2`):
+//! every one of them reads. A caller that needs exactly one statement has to check that
+//! itself; nothing here says where a statement ends.
+//!
 //! # Where this reader is stricter than SQL Server (on purpose)
 //!
 //! Each of these is a `Write`. "2022" is what SQL Server 2022 answered to
@@ -52,8 +56,13 @@
 //!   a lone `]`;
 //! - `/*/` and, inside a comment, `*/*`: a comment scanner written as a state machine can
 //!   read them either way (2022: `/*/` opens a comment and closes none, `*/*/` closes two);
-//! - a word that holds `@`, `#` or `$` and would be a statement word if it were cut there
-//!   (`exec@sql`, `into#t`): documented as one name (2022: yes);
+//! - a word, a variable or a temporary name that holds `@`, `#` or `$` and would be a
+//!   statement word if it were cut there (`exec@sql`, `into#t`, `@v$into`): documented
+//!   as one name (2022: yes, and the probe asserts it for `$` in a variable name);
+//! - a lock hint or the words of `NEXT VALUE FOR` written as delimited names
+//!   (`with ([updlock])`, `select [next] value for seq`): these words are not reserved
+//!   and the server looks hints up by name; whether a delimited one counts is not
+//!   documented. A column named `[rowlock]` therefore asks for a confirmation;
 //! - a NUL character anywhere.
 //!
 //! `"…"` is a name with `QUOTED_IDENTIFIER ON` and a string with it `OFF`; both end at the
@@ -197,14 +206,28 @@ fn is_word_char(c: char) -> bool {
 /// that writes when it stands alone: `exec@sql` and `into#t` are single names (documented,
 /// and SQL Server 2022 agrees), and writes here all the same.
 fn glues_a_keyword(word: &str) -> bool {
-    const MARKS: [char; 3] = ['@', '#', '$'];
-    word.contains(MARKS)
-        && word.split(MARKS).any(|part| {
-            STATEMENT_WORDS.contains(&part)
-                || DML_WORDS.contains(&part)
-                || LOCK_HINTS.contains(&part)
-                || matches!(part, "INTO" | "USE" | "FETCH")
-        })
+    word.contains(MARKS) && word.split(MARKS).any(writes_alone)
+}
+
+/// The characters a name may hold besides letters, digits and `_`.
+const MARKS: [char; 3] = ['@', '#', '$'];
+
+/// True for an uppercase word that makes a text a write when it stands alone.
+fn writes_alone(word: &str) -> bool {
+    STATEMENT_WORDS.contains(&word)
+        || DML_WORDS.contains(&word)
+        || LOCK_HINTS.contains(&word)
+        || matches!(word, "INTO" | "USE" | "FETCH")
+}
+
+/// [`glues_a_keyword`] for a variable or a temporary name (`@v$into`, `#t$into`): the
+/// part right after the leading `@` or `#` is the name itself (`#load`, `@set`) and is
+/// not looked at.
+fn sigil_glues_a_keyword(name: &str) -> bool {
+    name.split(MARKS)
+        .filter(|part| !part.is_empty())
+        .skip(1)
+        .any(writes_alone)
 }
 
 /// The text's tokens, comments dropped, or `None` when it cannot be read to its end or
@@ -287,9 +310,14 @@ fn lex(chars: &[char], work: &mut u64) -> Option<Vec<Tok>> {
                 i = end;
             }
             '@' | '#' => {
+                let start = i;
                 while i < n && is_word_char(chars[i]) {
                     *work += 1;
                     i += 1;
+                }
+                let name: String = chars[start..i].iter().collect();
+                if sigil_glues_a_keyword(&name.to_ascii_uppercase()) {
+                    return None;
                 }
                 out.push(Tok::Sigil);
             }
@@ -402,6 +430,17 @@ fn is_word_at(toks: &[Tok], i: usize, words: &[&str]) -> bool {
     word_at(toks, i).is_some_and(|w| words.contains(&w))
 }
 
+/// The text at `i` when it is a bare word or a delimited name: for the words that are
+/// not reserved (lock hints, `NEXT VALUE FOR`), which the server may know by their name
+/// even between brackets or double quotes.
+fn name_at(toks: &[Tok], i: usize) -> Option<&str> {
+    match toks.get(i)? {
+        Tok::Word(w) => Some(w),
+        Tok::Name(Some(n)) => Some(n),
+        _ => None,
+    }
+}
+
 /// For each `(`, the index of its `)`; `None` when the parentheses do not balance.
 fn closes(toks: &[Tok], work: &mut u64) -> Option<Vec<usize>> {
     let mut close = vec![0; toks.len()];
@@ -452,7 +491,7 @@ fn is_statement_word(toks: &[Tok], close: &[usize], i: usize) -> bool {
             let plan = is_word_at(toks, i + 1, &["PLAN"]) && toks.get(i + 2) == Some(&Tok::Str);
             !(in_list && (hint || plan))
         }
-        "END" => is_word_at(toks, i + 1, &["CONVERSATION"]),
+        "END" => name_at(toks, i + 1) == Some("CONVERSATION"),
         w => STATEMENT_WORDS.contains(&w),
     }
 }
@@ -501,6 +540,11 @@ fn is_read(toks: &[Tok], work: &mut u64) -> bool {
         if calls_listed_function(toks, i) {
             return false;
         }
+        if let Some(n) = name_at(toks, i)
+            && (LOCK_HINTS.contains(&n) || (n == "NEXT" && name_at(toks, i + 1) == Some("VALUE")))
+        {
+            return false;
+        }
         if let Tok::Word(w) = tok {
             let w = w.as_str();
             // `MERGE JOIN` and `MERGE UNION` are join and query hints; a `MERGE`
@@ -509,8 +553,6 @@ fn is_read(toks: &[Tok], work: &mut u64) -> bool {
             if is_statement_word(toks, &close, i)
                 || (DML_WORDS.contains(&w) && !merge_hint)
                 || w == "INTO"
-                || LOCK_HINTS.contains(&w)
-                || (w == "NEXT" && is_word_at(toks, i + 1, &["VALUE"]))
                 || glues_a_keyword(w)
             {
                 return false;
@@ -518,6 +560,66 @@ fn is_read(toks: &[Tok], work: &mut u64) -> bool {
         }
     }
     statements > 0
+}
+
+/// Reserved words after which a `(` continues the statement they are in.
+const BEFORE_A_SUBQUERY: &[&str] = &[
+    "ALL",
+    "AND",
+    "ANY",
+    "AS",
+    "BETWEEN",
+    "BY",
+    "CASE",
+    "DISTINCT",
+    "ELSE",
+    "EXCEPT",
+    "EXISTS",
+    "FROM",
+    "HAVING",
+    "IN",
+    "INTERSECT",
+    "JOIN",
+    "LIKE",
+    "NOT",
+    "ON",
+    "OR",
+    "SELECT",
+    "SOME",
+    "THEN",
+    "UNION",
+    "WHEN",
+    "WHERE",
+];
+
+/// True when the `(` at `i`, outside parentheses, may start a statement of its own: it
+/// opens a query (`(select …)`, `((with …`) and what stands before it does not ask for
+/// one. T-SQL needs no `;` before a parenthesized query: `delete from t where id = 1
+/// (select 1)` is two statements. An operator, a `,` or a reserved word that takes an
+/// operand continues the statement; so do `CROSS | OUTER APPLY`, `VALUES` (not
+/// `DEFAULT VALUES`) and the `USING` of a `MERGE` (`merge` says whether it is one).
+/// Anything else (a number, a string, a name, a `)`, a label's `:`) ends it.
+fn starts_a_query(toks: &[Tok], i: usize, merge: bool, work: &mut u64) -> bool {
+    let mut first = i + 1;
+    while toks.get(first) == Some(&Tok::Open) {
+        *work += 1;
+        first += 1;
+    }
+    if !is_word_at(toks, first, &["SELECT", "WITH"]) {
+        return false;
+    }
+    let before = |back: usize, words: &[&str]| i >= back && is_word_at(toks, i - back, words);
+    let continues = match i.checked_sub(1).map(|p| &toks[p]) {
+        Some(Tok::Punct(c)) => !matches!(c, ':' | '.'),
+        Some(Tok::Word(w)) => match w.as_str() {
+            "APPLY" => before(2, &["CROSS", "OUTER"]),
+            "VALUES" => !before(2, &["DEFAULT"]),
+            "USING" => merge,
+            w => BEFORE_A_SUBQUERY.contains(&w),
+        },
+        _ => false,
+    };
+    !continues
 }
 
 fn classify_counting(sql: &str, work: &mut u64) -> StatementClass {
@@ -574,7 +676,12 @@ fn single_dml_counting(sql: &str, work: &mut u64) -> bool {
     for (i, tok) in toks.iter().enumerate() {
         *work += 1;
         match tok {
-            Tok::Open => depth += 1,
+            Tok::Open => {
+                if depth == 0 && starts_a_query(toks, i, kind == Some("MERGE"), work) {
+                    return false;
+                }
+                depth += 1;
+            }
             Tok::Close => depth -= 1,
             Tok::Semi => return false,
             _ => {}
@@ -633,8 +740,10 @@ fn single_dml_counting(sql: &str, work: &mut u64) -> bool {
 /// server reports for it is the count of that statement: its first word is `INSERT`,
 /// `UPDATE`, `DELETE` or `MERGE`, or `WITH …` followed by one of them outside
 /// parentheses; no `OUTPUT` clause (it returns rows) and no word that starts another
-/// statement ([`STATEMENT_WORDS`]; a second statement needs no `;` in T-SQL). `;` may
-/// only come first or last, comments anywhere. It reads the same texts as [`classify`]
+/// statement ([`STATEMENT_WORDS`]; a second statement needs no `;` in T-SQL), no second
+/// `SELECT` or DML word outside parentheses that is not part of the first, and no
+/// parenthesized query after something that ends a statement ([`starts_a_query`]). `;`
+/// may only come first or last, comments anywhere. It reads the same texts as [`classify`]
 /// and fails the same way: a text the reader is not sure about is not one.
 pub fn sql_server_single_dml(sql: &str) -> bool {
     single_dml_counting(sql, &mut 0)
@@ -688,6 +797,10 @@ mod tests {
                 // Names that are not keywords.
                 "select #t.a, ##g.b from #t join ##g on 1 = 1",
                 "select @x, @@rowcount, @@spid",
+                "select @set, @into, a from #load join ##drop on 1 = 1",
+                "select @v$x, #t$1, #a#b from #t$1",
+                "select [next], [value] from t",
+                "select next, value from t",
                 "select a$b, a#b, a@b, _x from t",
                 "select [a]]b], [select 1; drop table t], [it's] from t",
                 "select \"delete\", \"a\"\"b\" from t",
@@ -818,11 +931,27 @@ mod tests {
                 "select * from t with (serializable)",
                 "select * from t with (repeatableread)",
                 "select * from t option (table hint(t, updlock))",
+                // Hints are looked up by name: a delimited one may be one too.
+                "select * from t with ([updlock])",
+                "select * from t with ([holdlock], [tablockx])",
+                "select * from t with (index(ix), [holdlock])",
+                "select * from t ([tablockx])",
+                "select * from t option (table hint(t, [updlock]))",
+                "select * from t with ([serializable])",
+                "select * from t with (\"xlock\")",
+                "select * from t with ([ RowLock ])",
+                "select [rowlock] from t",
                 // Writes inside a query.
                 "select 1 into t",
                 "select a into ##g from t",
                 "select next value for dbo.seq",
                 "select next value for [seq] over (order by a) from t",
+                "select [next] value for seq",
+                "select next [value] for seq",
+                "select \"next\" \"value\" for seq",
+                "select 1 end [conversation] @h",
+                "select ai_generate_embeddings(a use model m) from t",
+                "select [AI_Generate_Embeddings](a) from t",
                 "select * from openrowset('SQLNCLI', 'x', 'exec p')",
                 "select * from opendatasource('SQLNCLI', 'x').d.dbo.t",
                 "select * from [openquery](srv, 'x')",
@@ -941,10 +1070,18 @@ mod tests {
             for word in [word.to_string(), word.to_lowercase()] {
                 let sql = format!("select 1 {word} x");
                 assert_eq!(class(&sql), Write, "{sql:?}");
+                // Delimited, a reserved word is a name; a lock hint is not reserved.
+                let name = if LOCK_HINTS.contains(&word.to_uppercase().as_str()) {
+                    Write
+                } else {
+                    Read
+                };
                 let bracketed = format!("select 1 as [{word}]");
-                assert_eq!(class(&bracketed), Read, "{bracketed:?}");
-                let quoted = format!("select '{word}', \"{word}\"");
-                assert_eq!(class(&quoted), Read, "{quoted:?}");
+                assert_eq!(class(&bracketed), name, "{bracketed:?}");
+                let quoted = format!("select 1 as \"{word}\"");
+                assert_eq!(class(&quoted), name, "{quoted:?}");
+                let string = format!("select '{word}', N'{word}'");
+                assert_eq!(class(&string), Read, "{string:?}");
             }
         }
     }
@@ -1043,6 +1180,11 @@ mod tests {
                 "select 1 from t drop$x",
                 "select 1 x#delete from t",
                 "select 1 from t with (nolock#updlock)",
+                "select @v$into #t from u",
+                "select #t$into from u",
+                "select ##g#exec from u",
+                "select @a@drop from u",
+                "select @@spid$delete from u",
                 // Characters that are not ASCII, outside strings, names and comments.
                 "select 1\u{a0}drop table t",
                 "select\u{a0}1",
@@ -1136,6 +1278,12 @@ mod tests {
              WHEN NOT MATCHED THEN INSERT (id) VALUES (s.id) \
              WHEN NOT MATCHED BY SOURCE THEN DELETE;",
             "insert into t values (next value for seq)",
+            // A parenthesized query that is part of the statement.
+            "insert into t values ((select max(a) from u)), ((select 2))",
+            "delete from t where a = (select 1) and b in (select 2) or exists (select 3)",
+            "update t set a = 1 from t cross apply (select 1 as x) as c",
+            "delete t from t join (select 1 as id) as j on j.id = t.id where (select 1) = 1",
+            "insert t select 1 union all (select 2)",
         ] {
             assert!(super::sql_server_single_dml(sql), "{sql:?}");
             // A statement that changes rows is never a read.
@@ -1183,6 +1331,20 @@ mod tests {
             "",
             ";",
             "-- delete from t",
+            // A parenthesized query needs no `;` to be a statement of its own.
+            "delete from t where id = 1 (select 1)",
+            "update t set a = 1 where b = 2 (select @@rowcount)",
+            "insert t values (1) (select 2)",
+            "insert t select 1 (select 2)",
+            "insert t default values (select 1)",
+            "delete from t where id = 1 lbl: (select 2)",
+            "delete from t where id = 1 ((select 1))",
+            "delete from t where id = @id (with c as (select 1 as x) select x from c)",
+            "delete from t where name = 'a' (select 1)",
+            "delete from [t] (select 1)",
+            "delete from t apply (select 1)",
+            "delete from t using (select 1)",
+            "update t set a = b.c (select 1)",
             // What the reader is not sure about is not one statement either.
             "delete from t where a = 1drop table u",
             "delete from t -- x\rdrop table u",
@@ -1236,6 +1398,9 @@ mod tests {
             ("select 1 ", "rows fetch next (", ""),
             ("select 1 ", "rows fetch next (1) rows only ", ""),
             ("select 1 ", "merge join ", ""),
+            ("delete from t where a = 1 ", "(", "select 1"),
+            ("delete from t where a = ", "((1)) + ", "1"),
+            ("select ", "@a$b, ", "1"),
             ("select 1 ", "end ", ""),
             ("select ", "sp_x ", ""),
             ("select ", "[x](", ""),
