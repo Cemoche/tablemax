@@ -141,6 +141,9 @@ export function TabBar({ workspace, pane = 0 }: { workspace: Workspace; pane?: P
     focusActiveIfClosed(() => !tabIds().includes(tabId));
   };
 
+  /** A board tab is named after its board (renamed in the board list), not by the tab bar. */
+  const renamable = (tabId: string) => tabs.find((x) => x.id === tabId)?.kind !== "board";
+
   const onTabKeyDown = (e: KeyboardEvent<HTMLButtonElement>, t: Tab) => {
     const anchor = keyboardMenuAnchor(e);
     if (anchor) {
@@ -159,7 +162,7 @@ export function TabBar({ workspace, pane = 0 }: { workspace: Workspace; pane?: P
       return;
     } else if (e.key === "F2") {
       e.preventDefault();
-      setRenaming(t.id);
+      if (renamable(t.id)) setRenaming(t.id);
       return;
     } else return;
     e.preventDefault();
@@ -195,7 +198,7 @@ export function TabBar({ workspace, pane = 0 }: { workspace: Workspace; pane?: P
           },
         ]
       : []),
-    { label: S.tabMenu.rename, run: () => setRenaming(tabId) },
+    ...(renamable(tabId) ? [{ label: S.tabMenu.rename, run: () => setRenaming(tabId) }] : []),
   ];
 
   return (

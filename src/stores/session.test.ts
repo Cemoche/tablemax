@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import * as ipc from "../lib/ipc";
+import { strings } from "../lib/strings";
 import type { ConnectionConfig } from "../lib/types";
 import { useAutoLimit } from "./autoLimit";
 import { useConnections } from "./connections";
@@ -990,4 +991,100 @@ test("console_text_is_not_saved: a key-value workspace's query tab is stored emp
   expect(JSON.stringify(restored)).not.toContain("s3cr3t-pw");
   // A SQL tab's text is still saved as typed (#373 tracks that).
   expect(saved.workspaces[1].tabs[1]).toMatchObject({ kind: "query", sql: "select 1" });
+});
+
+// ---- Metrics boards étape 1, Task 8: the workspace's Metrics Board tab ----
+
+const BOARD_TAB: Tab = { id: "b1-tab", kind: "board", title: "Sales", boardId: "b1" };
+
+test("board_tab_round_trips", async () => {
+  const before = workspace({ tabs: [...workspace().tabs, BOARD_TAB], activeTabId: "b1-tab", mru: ["b1-tab", "t2", "t1"] });
+  const s = snapshot({ workspaces: [before], activeWorkspaceId: "w1" });
+  // Only the board's id: its name and widgets live in app.db, its runs nowhere.
+  expect(s.workspaces[0].tabs[2]).toEqual({ kind: "board", boardId: "b1" });
+  expect(parseSnapshot(JSON.stringify(s))).toEqual(s);
+
+  vi.mocked(ipc.sessionLoad).mockResolvedValue(JSON.stringify(s));
+  await restoreSession();
+  const w = state().workspaces[0];
+  const board = w.tabs[2];
+  // Titled "Metrics Board" until its list is read, under a new id (never the old tab's).
+  expect(board).toEqual({ id: board.id, kind: "board", title: strings.boards.tabTitle, boardId: "b1" });
+  expect(board.id).not.toBe("b1-tab");
+  expect(w.activeTabId).toBe(board.id);
+  expect(w.status).toBe("disconnected");
+  // Restoring opens no session and reads no board.
+  expect(ipc.boardSessionOpen).not.toHaveBeenCalled();
+  expect(ipc.boardGet).not.toHaveBeenCalled();
+  expect(ipc.boardsList).not.toHaveBeenCalled();
+  expect(snapshot(state())).toEqual(s);
+});
+
+test("a board tab without a board, and one in the second pane, round trip", async () => {
+  const split = splitWorkspace({
+    tabs: [...splitWorkspace().tabs, { id: "b-tab", kind: "board", title: strings.boards.tabTitle, boardId: null, pane: 1 }],
+    activeTabId: "b-tab",
+    mru: ["b-tab", "t4", "t2", "t3", "t1"],
+  });
+  const s = snapshot({ workspaces: [split], activeWorkspaceId: "w1" });
+  expect(s.workspaces[0].tabs[4]).toEqual({ kind: "board", boardId: null, pane: 1 });
+  vi.mocked(ipc.sessionLoad).mockResolvedValue(JSON.stringify(s));
+  await restoreSession();
+  const w = state().workspaces[0];
+  expect(paneTitles(w, 1)).toEqual(["Query 3", "items", strings.boards.tabTitle]);
+  expect(titleOf(w, w.activeTabId)).toBe(strings.boards.tabTitle);
+  expect(w.split).toMatchObject({ focused: 1 });
+  expect(snapshot(state())).toEqual(s);
+});
+
+test("malformed_board_tab_is_rejected", () => {
+  const doc = (tab: unknown) => {
+    const s = JSON.parse(JSON.stringify(snap));
+    s.workspaces[0].tabs.push(tab);
+    return JSON.stringify(s);
+  };
+  // `boardId` is required: a string or null.
+  for (const bad of [{ kind: "board" }, { kind: "board", boardId: 7 }, { kind: "board", boardId: {} }, { kind: "board", boardId: ["b1"] }]) {
+    expect(parseSnapshot(doc(bad)), JSON.stringify(bad)).toBeNull();
+  }
+  const tabs = (tab: unknown) => parseSnapshot(doc(tab))?.workspaces[0].tabs;
+  expect(tabs({ kind: "board", boardId: "b1", extra: 1 })?.[2]).toEqual({ kind: "board", boardId: "b1" });
+  // A string that cannot be a board id names no board: the tab comes back without one.
+  expect(tabs({ kind: "board", boardId: "" })?.[2]).toEqual({ kind: "board", boardId: null });
+  expect(tabs({ kind: "board", boardId: "x".repeat(5000) })?.[2]).toEqual({ kind: "board", boardId: null });
+});
+
+test("a session with two board tabs restores one, the active tabs still the right ones", async () => {
+  const s = JSON.parse(JSON.stringify(snap));
+  // Hand-edited: board, table, a second board, query (active).
+  s.workspaces[0].tabs = [
+    { kind: "board", boardId: "b1" },
+    s.workspaces[0].tabs[0],
+    { kind: "board", boardId: "b2" },
+    s.workspaces[0].tabs[1],
+  ];
+  s.workspaces[0].activeTabIndex = 3;
+  const parsed = parseSnapshot(JSON.stringify(s));
+  expect(parsed?.workspaces[0].tabs.map((t) => t.kind)).toEqual(["board", "table", "query"]);
+  expect(parsed?.workspaces[0].activeTabIndex).toBe(2);
+  vi.mocked(ipc.sessionLoad).mockResolvedValue(JSON.stringify(s));
+  await restoreSession();
+  const w = state().workspaces[0];
+  expect(w.tabs.filter((t) => t.kind === "board")).toHaveLength(1);
+  expect(w.tabs.find((t) => t.id === w.activeTabId)?.title).toBe("Query 3");
+});
+
+test("a board tab restores on any connection kind; what its tab may show is decided when it connects", async () => {
+  useConnections.setState({ items: [cfg("c1", { kind: "redis" })] });
+  const s: SessionSnapshot = {
+    version: 1,
+    activeWorkspaceIndex: 0,
+    workspaces: [{ connectionId: "c1", currentSchema: null, database: null, activeTabIndex: 0, tabs: [{ kind: "board", boardId: "b1" }] }],
+  };
+  vi.mocked(ipc.sessionLoad).mockResolvedValue(JSON.stringify(s));
+  await restoreSession();
+  const w = state().workspaces[0];
+  expect(w.tabs).toHaveLength(1);
+  expect(capabilitiesOf(w)).toEqual(keyValueCapabilities);
+  expect(capabilitiesOf(w).boards).toBe(false);
 });

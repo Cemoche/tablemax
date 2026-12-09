@@ -500,3 +500,36 @@ test("new_query_offered_on_key_value: as a console, and it opens a query tab", (
   expect(docs).not.toContain(t.newQuery);
   expect(docs).not.toContain(strings.console.newConsole);
 });
+
+// ---- Metrics boards étape 1, Task 8 ----
+
+test("metrics_board_action_needs_the_capability", () => {
+  const title = strings.palette.action.metricsBoard;
+  const boards: Capabilities = { ...sqlCapabilities("postgres"), boards: true };
+  // Off on every driver until the feature ships: the palette does not offer it.
+  expect(titles(ctx(ws()))).not.toContain(title);
+  for (const dialect of ["postgres", "mySql", "sqlite", "sqlServer"] as const) {
+    expect(titles(ctx(ws({ dialect, capabilities: sqlCapabilities(dialect) }))), dialect).not.toContain(title);
+  }
+  expect(titles(ctx(ws({ capabilities: boards })))).toContain(title);
+  // Never on documents or keys, whatever the connection reports; never while disconnected.
+  expect(titles(ctx(ws({ dialect: null, kind: "mongoDb", capabilities: { ...documentCapabilities, boards: true } })))).not.toContain(title);
+  expect(titles(ctx(ws({ dialect: null, kind: "redis", capabilities: { ...keyValueCapabilities, boards: true } })))).not.toContain(title);
+  expect(titles(ctx(ws({ dialect: null, kind: "mongoDb" })))).not.toContain(title);
+  expect(titles(ctx(ws({ capabilities: boards, status: "disconnected" })))).not.toContain(title);
+  expect(titles(ctx(null))).not.toContain(title);
+  // No shortcut (spec M16): not an action of the keymap registry.
+  expect(isKeymapActionId("boards.open")).toBe(false);
+});
+
+test("Metrics Board opens the workspace's board tab, once", () => {
+  const w = ws({ capabilities: { ...sqlCapabilities("postgres"), boards: true } });
+  useWorkspaces.setState({ workspaces: [w], activeWorkspaceId: w.id });
+  const action = ACTIONS.find((a) => a.id === "boards.open");
+  const current = () => useWorkspaces.getState().workspaces[0];
+  action?.run(ctx(current()));
+  action?.run(ctx(current()));
+  const board = current().tabs.filter((t) => t.kind === "board");
+  expect(board).toHaveLength(1);
+  expect(current().activeTabId).toBe(board[0].id);
+});

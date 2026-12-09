@@ -17,6 +17,7 @@ import {
   sqlDialect,
   useWorkspaces,
 } from "../../stores/workspaces";
+import { BoardTab } from "../boards/BoardTab";
 import { RedisConsoleTab } from "../console/RedisConsoleTab";
 import { QueryTab } from "../editor/QueryTab";
 import { TableDataTab } from "../grid/TableDataTab";
@@ -70,6 +71,7 @@ export function TabContent({ workspace, tab }: { workspace: Workspace; tab: Tab 
       />
     );
   }
+  if (tab.kind === "board") return <BoardTab workspace={workspace} tab={tab} />;
   // A key-value workspace (Redis): its query tab is the command console (Redis spec R20).
   if (tab.kind === "query" && capabilitiesOf(workspace).keyValue) return <RedisConsoleTab workspace={workspace} tab={tab} />;
   return <QueryTab workspace={workspace} tab={tab} />;
