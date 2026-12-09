@@ -10,7 +10,6 @@ import {
   isSystemTable,
   nameProblem,
   readOnlyReason,
-  sameColumnName,
 } from "./columnChecks";
 import { EMPTY_DRAFT, type StructureDraft, addColumn, patchColumn, toggleDropColumn, updateAddedColumn } from "./draft";
 
@@ -83,16 +82,6 @@ test("comments: NUL refused, 1024 characters at most on MySQL", () => {
   expect(commentProblem("mySql", "x".repeat(1024))).toBeNull();
   expect(commentProblem("mySql", "x".repeat(1025))).toBe(p.commentTooLong(1024));
   expect(commentProblem("postgres", "x".repeat(5000))).toBeNull();
-});
-
-test("same column name: exact on PostgreSQL, case-insensitive on MySQL, ASCII case-insensitive on SQLite", () => {
-  expect(sameColumnName("postgres", "note", "Note")).toBe(false);
-  expect(sameColumnName("postgres", "note", "note")).toBe(true);
-  expect(sameColumnName("mySql", "note", "NOTE")).toBe(true);
-  expect(sameColumnName("mySql", "été", "ÉTÉ")).toBe(true);
-  expect(sameColumnName("sqlite", "note", "NOTE")).toBe(true);
-  // SQLite folds ASCII letters only.
-  expect(sameColumnName("sqlite", "été", "ÉTÉ")).toBe(false);
 });
 
 test("a rename onto an existing name is flagged per dialect's case rules", () => {
@@ -182,19 +171,41 @@ test("editor rows: loaded columns with their draft, added ones, then the orphans
   expect((again[4] as { column: unknown }).column).toBe((rows[4] as { column: unknown }).column);
 });
 
-test("read-only: views, system tables, tables without a usable key", () => {
+test("read-only: views and system tables only; a table without a key is altered like any other", () => {
   expect(readOnlyReason({ ...info, kind: "view" }, "postgres")).toBe("view");
-  expect(readOnlyReason({ ...info, rowKey: null }, "postgres")).toBe("noKey");
   expect(readOnlyReason(info, "postgres")).toBeNull();
-  expect(isSystemTable("postgres", { schema: "pg_catalog", name: "pg_class" })).toBe(true);
-  expect(isSystemTable("postgres", { schema: "information_schema", name: "tables" })).toBe(true);
-  expect(isSystemTable("postgres", { schema: "pg_toast", name: "x" })).toBe(true);
-  expect(isSystemTable("postgres", { schema: "public", name: "pg_like_name" })).toBe(false);
-  expect(isSystemTable("mySql", { schema: "mysql", name: "user" })).toBe(true);
-  expect(isSystemTable("mySql", { schema: "PERFORMANCE_SCHEMA", name: "x" })).toBe(true);
-  expect(isSystemTable("mySql", { schema: "shop", name: "user" })).toBe(false);
-  expect(isSystemTable("sqlite", { schema: "main", name: "sqlite_sequence" })).toBe(true);
-  expect(isSystemTable("sqlite", { schema: "main", name: "SQLITE_stat1" })).toBe(true);
-  expect(isSystemTable("sqlite", { schema: "main", name: "my_sqlite_notes" })).toBe(false);
+  // No key needed to alter a table (spec §3, ddl::validate).
+  expect(readOnlyReason(tableInfo({ rowKey: null, primaryKey: [] }), "postgres")).toBeNull();
   expect(readOnlyReason({ ...info, object: { schema: "main", name: "sqlite_sequence" } }, "sqlite")).toBe("system");
+});
+
+test("system schemas compare as the engine does: exactly on PostgreSQL and ClickHouse", () => {
+  const sys = (dialect: Dialect, schema: string, name = "t") => isSystemTable(dialect, { schema, name });
+  // PostgreSQL: every name is quoted, so a user's "Information_Schema" is not the catalog.
+  expect(sys("postgres", "pg_catalog", "pg_class")).toBe(true);
+  expect(sys("postgres", "information_schema", "tables")).toBe(true);
+  expect(sys("postgres", "pg_toast")).toBe(true);
+  expect(sys("postgres", "pg_toast_temp_3")).toBe(true);
+  expect(sys("postgres", "Information_Schema")).toBe(false);
+  expect(sys("postgres", "PG_CATALOG")).toBe(false);
+  expect(sys("postgres", "public", "pg_like_name")).toBe(false);
+  // MySQL / MariaDB: database names are case-sensitive on Linux; INFORMATION_SCHEMA is the
+  // server's own whatever its case.
+  expect(sys("mySql", "mysql", "user")).toBe(true);
+  expect(sys("mySql", "performance_schema")).toBe(true);
+  expect(sys("mySql", "sys")).toBe(true);
+  expect(sys("mySql", "INFORMATION_SCHEMA")).toBe(true);
+  expect(sys("mySql", "MySQL")).toBe(false);
+  expect(sys("mySql", "shop", "user")).toBe(false);
+  // SQL Server: schema names under a case-insensitive collation.
+  expect(sys("sqlServer", "SYS")).toBe(true);
+  expect(sys("sqlServer", "dbo")).toBe(false);
+  // ClickHouse: case-sensitive, both information schemas.
+  expect(sys("clickHouse", "system")).toBe(true);
+  expect(sys("clickHouse", "INFORMATION_SCHEMA")).toBe(true);
+  expect(sys("clickHouse", "System")).toBe(false);
+  // SQLite reserves "sqlite_" names in any case, whatever the schema.
+  expect(sys("sqlite", "main", "sqlite_sequence")).toBe(true);
+  expect(sys("sqlite", "aux", "SQLITE_stat1")).toBe(true);
+  expect(sys("sqlite", "main", "my_sqlite_notes")).toBe(false);
 });

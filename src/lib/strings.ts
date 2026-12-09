@@ -1280,7 +1280,6 @@ export const strings = {
       readOnly: {
         view: "This is a view: its structure is read-only.",
         system: "This is a system table: its structure is read-only.",
-        noKey: "This table has no primary key or unique NOT NULL index: its structure is read-only here.",
       },
       tableName: "Table name",
       /** Next to the table name field while a rename is pending (not applied before the commit). */

@@ -8,7 +8,7 @@
 import { strings } from "../../lib/strings";
 import type { ColumnInfo, ColumnPatch, Dialect, NewColumn, ObjectRef, TableInfo } from "../../lib/types";
 import { hasKey } from "../../lib/records";
-import type { StructureDraft } from "./draft";
+import { type StructureDraft, sameName } from "./draft";
 import { shownName } from "./shownText";
 
 const p = strings.structureEdit.columns.problems;
@@ -76,26 +76,6 @@ export function commentProblem(dialect: Dialect, comment: string): string | null
   if (comment.includes("\0")) return p.commentNul;
   if (dialect === "mySql" && charCount(comment) > MYSQL_MAX_COMMENT_CHARS) return p.commentTooLong(MYSQL_MAX_COMMENT_CHARS);
   return null;
-}
-
-/**
- * Two column names are the same for the engine (the backend's `same_name`): exact on
- * PostgreSQL (every name is quoted, so case counts), case-insensitive on MySQL / MariaDB,
- * ASCII case-insensitive on SQLite.
- */
-export function sameColumnName(dialect: Dialect, a: string, b: string): boolean {
-  if (a === b) return true;
-  switch (dialect) {
-    // ClickHouse names are case-sensitive too.
-    case "postgres":
-    case "clickHouse":
-      return false;
-    case "mySql":
-    case "sqlServer":
-      return a.toLowerCase() === b.toLowerCase();
-    case "sqlite":
-      return a.length === b.length && a.replace(/[A-Z]/g, (c) => c.toLowerCase()) === b.replace(/[A-Z]/g, (c) => c.toLowerCase());
-  }
 }
 
 /** One line of the Structure view's columns, existing or added. */
@@ -202,9 +182,9 @@ export function columnProblems(info: TableInfo, d: StructureDraft, dialect: Dial
   const checkGivenName = (id: string, name: string, at: number) => {
     const problem = nameProblem(dialect, name);
     if (problem) return flag(id, "name", problem);
-    const freed = givenUp.find((g) => g.id !== id && sameColumnName(dialect, g.name, name));
+    const freed = givenUp.find((g) => g.id !== id && sameName(dialect, g.name, name));
     if (freed) return flag(id, "name", p.reusesFreed(shownName(freed.name)));
-    const taken = given.find((g) => (g.by === null || (g.by.id !== id && g.by.order < at)) && sameColumnName(dialect, g.name, name));
+    const taken = given.find((g) => (g.by === null || (g.by.id !== id && g.by.order < at)) && sameName(dialect, g.name, name));
     if (taken) flag(id, "name", taken.by === null ? p.duplicate(shownName(taken.name)) : p.duplicateChange(shownName(taken.name)));
   };
   const checkPatch = (id: string, patch: ColumnPatch) => {
@@ -255,32 +235,44 @@ export function columnProblems(info: TableInfo, d: StructureDraft, dialect: Dial
 }
 
 /** Why the structure of `info` stays read-only in this view, or null when it can be altered. */
-export type ReadOnlyReason = "view" | "system" | "noKey";
+export type ReadOnlyReason = "view" | "system";
 
-const SYSTEM_SCHEMAS: Record<Dialect, readonly string[]> = {
-  postgres: ["pg_catalog", "information_schema"],
-  mySql: ["mysql", "information_schema", "performance_schema", "sys"],
-  sqlite: [],
-  sqlServer: ["sys", "information_schema"],
-  clickHouse: ["system", "information_schema"],
+/**
+ * The engines' own schemas: `exact` compared as written (the engine's names are case-sensitive
+ * there), `folded` in any case (the engine itself compares them so).
+ */
+const SYSTEM_SCHEMAS: Record<Dialect, { exact: readonly string[]; folded: readonly string[] }> = {
+  // The app quotes every name: "Information_Schema" is a user's schema, not the catalog.
+  postgres: { exact: ["pg_catalog", "information_schema"], folded: [] },
+  // Database names follow the file system (case-sensitive on Linux); INFORMATION_SCHEMA is
+  // the server's own in any case.
+  mySql: { exact: ["mysql", "performance_schema", "sys"], folded: ["information_schema"] },
+  sqlite: { exact: [], folded: [] },
+  // Schema names compare under the database's collation, case-insensitive by default.
+  sqlServer: { exact: [], folded: ["sys", "information_schema"] },
+  // Case-sensitive: ClickHouse has both information_schema and INFORMATION_SCHEMA.
+  clickHouse: { exact: ["system", "information_schema", "INFORMATION_SCHEMA"], folded: [] },
 };
 
 /** A table of the engine itself (catalogs, `sqlite_…` tables), never altered from here. */
 export function isSystemTable(dialect: Dialect, object: ObjectRef): boolean {
-  const schema = object.schema?.toLowerCase() ?? null;
-  if (schema !== null && SYSTEM_SCHEMAS[dialect].includes(schema)) return true;
-  if (dialect === "postgres" && schema?.startsWith("pg_toast")) return true;
+  const schema = object.schema;
+  if (schema !== null) {
+    const own = SYSTEM_SCHEMAS[dialect];
+    if (own.exact.includes(schema) || own.folded.includes(schema.toLowerCase())) return true;
+    // TOAST tables, and the temporary sessions' (`pg_toast_temp_3`).
+    if (dialect === "postgres" && schema.startsWith("pg_toast")) return true;
+  }
+  // SQLite reserves every name starting with "sqlite_", in any case.
   return dialect === "sqlite" && object.name.toLowerCase().startsWith("sqlite_");
 }
 
 /**
- * Why the columns of `info` are read-only even with the capability: a view, a system table,
- * or a table without a usable key (no primary key nor unique NOT NULL index), kept
- * read-only as its rows are. Null: editable.
+ * Why the columns of `info` are read-only even with the capability: a view (spec §3), or a
+ * table of the engine itself. Null: editable (a table needs no key to be altered).
  */
 export function readOnlyReason(info: TableInfo, dialect: Dialect): ReadOnlyReason | null {
   if (info.kind !== "table") return "view";
   if (isSystemTable(dialect, info.object)) return "system";
-  if (info.rowKey === null) return "noKey";
   return null;
 }

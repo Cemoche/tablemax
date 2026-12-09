@@ -464,8 +464,8 @@ function TableDataView({
       .editStructure(tabId, object, [], (d) =>
         view === "structure" && tableInfo ? addColumn(d, dialect, columnNamesAfter(tableInfo, d)).draft : addIndex(d).draft,
       );
-  // The Structure view keeps views, system tables and tables without a usable key read-only
-  // (`readOnlyReason`): no + Column there either.
+  // The Structure view keeps views and system tables read-only (`readOnlyReason`): no
+  // + Column there either. A table without a key is altered like any other.
   const columnsReadOnly = view === "structure" && tableInfo !== null && readOnlyReason(tableInfo, dialect) !== null;
   const structureAdd =
     structureEditing && tableInfo && !active && !columnsReadOnly

@@ -278,12 +278,13 @@ test("view_and_missing_capability_stay_read_only", async () => {
   expect(screen.queryByRole("grid")).toBeNull();
   expect(screen.queryByLabelText(ce.tableName)).toBeNull();
   view.unmount();
-  // A table without a usable key, and a system table: the same.
-  vi.mocked(ipc.tableInfo).mockResolvedValue({ ...info, rowKey: null });
+  // A table without a usable key is altered like any other (spec §3).
+  vi.mocked(ipc.tableInfo).mockResolvedValue({ ...info, rowKey: null, primaryKey: [] });
   const keyless = renderEditable();
-  expect(await screen.findByRole("note")).toHaveTextContent(ce.readOnly.noKey);
-  expect(screen.queryByRole("grid")).toBeNull();
+  expect(await columnsGrid()).toBeInTheDocument();
+  expect(screen.queryByRole("note")).toBeNull();
   keyless.unmount();
+  // A system table: read-only, said.
   vi.mocked(ipc.tableInfo).mockResolvedValue({ ...info, object: { schema: "pg_catalog", name: "pg_class" } });
   render(<StructureTab workspaceId="w1" tabId="t1" object={{ schema: "pg_catalog", name: "pg_class" }} dialect="postgres" />);
   expect(await screen.findByRole("note")).toHaveTextContent(ce.readOnly.system);
