@@ -57,6 +57,8 @@ tempfile = "3"
 url = "2"
 rand = "0.10"
 tokio = { version = "1", features = ["time", "test-util"] }
+# Resets a test connection (SO_LINGER 0) on every platform; already in the tree.
+socket2 = "0.6"
 
 # Small, fast release binary (https://tauri.app/concept/size/#cargo-configuration).
 [profile.release]

@@ -21,20 +21,31 @@
 //!
 //! What it does not tell: which part of this process holds the socket (nothing else in
 //! it dials these ports), and whether another process shares the socket, having passed
-//! it to this one or inherited it.
+//! it to this one or inherited it. On Linux the app is on the session bus, and a D-Bus
+//! message can carry descriptors: that is a way, for a process of the same user only,
+//! to have a socket of its own held by this process (not demonstrated).
 use std::io;
 use std::net::SocketAddr;
 
 use tokio::net::TcpStream;
 
-/// Whether the other end of `accepted` (a connection a listener of this process just
-/// accepted) is a socket of this process. An error means it could not be found out:
-/// treat it as "no".
-pub async fn is_this_process(accepted: &TcpStream) -> io::Result<bool> {
-    let ends = Ends {
-        peer: accepted.peer_addr()?,
-        local: accepted.local_addr()?,
-    };
+/// Whether the other end of `accepted` is a socket of this process. `peer` is the address
+/// `accept()` gave for it and `local` the listener's own: they are not read from the
+/// connection, which may already be reset (its addresses can then no longer be read, and
+/// that is this connection's end, not a reason to refuse the next one).
+///
+/// `Ok(false)`: not this process's, or gone. An error means this process's sockets could
+/// not be listed at all: nothing can be told apart, and the caller fails closed.
+pub async fn is_this_process(
+    accepted: &TcpStream,
+    peer: SocketAddr,
+    local: SocketAddr,
+) -> io::Result<bool> {
+    #[cfg(test)]
+    if tests::LISTING_FAILS_FOR.load(std::sync::atomic::Ordering::SeqCst) == local.port() {
+        return Err(io::Error::other("the listing was made to fail (test)"));
+    }
+    let ends = Ends { peer, local };
     // A directory listing or a system call: short, but not for the async runtime.
     #[cfg(unix)]
     let check = {
@@ -42,7 +53,10 @@ pub async fn is_this_process(accepted: &TcpStream) -> io::Result<bool> {
         move || imp::holds_peer(ends, known)
     };
     #[cfg(not(unix))]
-    let check = move || imp::holds_peer(ends);
+    let check = {
+        let _ = accepted;
+        move || imp::holds_peer(ends)
+    };
     tokio::task::spawn_blocking(check)
         .await
         .map_err(io::Error::other)?
@@ -215,6 +229,8 @@ pub(crate) mod foreign {
     /// Where the child connects (`ip:port`), and what it sends first (may be empty).
     pub const ADDR: &str = "TABLEMAX_TEST_FOREIGN_ADDR";
     pub const SEND: &str = "TABLEMAX_TEST_FOREIGN_SEND";
+    /// Set: the child resets its connection at once (`SO_LINGER` 0, close) and reports.
+    pub const RESET: &str = "TABLEMAX_TEST_FOREIGN_RESET";
     /// What the child prints before its result.
     pub const REPORT: &str = "foreign-child-report=";
 
@@ -222,7 +238,32 @@ pub(crate) mod foreign {
     /// closes (or 10 s): `None` when it could not connect, else the bytes it received.
     /// Blocks: call it through `spawn_blocking` when the listener runs on this runtime.
     pub fn connect(addr: SocketAddr, send: &[u8]) -> Option<Vec<u8>> {
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
+        run(addr, send, false)
+    }
+
+    /// Another process connects to `addr` and resets the connection at once: `None` when
+    /// it could not connect. Returns once that process has ended. Blocks like `connect`.
+    pub fn connect_and_reset(addr: SocketAddr) -> Option<()> {
+        run(addr, b"", true).map(|_| ())
+    }
+
+    /// A connection of this process to `addr`, reset at once.
+    pub fn reset_from_here(addr: SocketAddr) {
+        let stream = std::net::TcpStream::connect(addr).unwrap();
+        reset(stream);
+    }
+
+    /// Closes `stream` with a reset instead of an orderly end.
+    pub fn reset(stream: std::net::TcpStream) {
+        socket2::SockRef::from(&stream)
+            .set_linger(Some(std::time::Duration::ZERO))
+            .unwrap();
+        drop(stream);
+    }
+
+    fn run(addr: SocketAddr, send: &[u8], reset: bool) -> Option<Vec<u8>> {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child
             .args([
                 "peer::tests::foreign_child",
                 "--exact",
@@ -230,9 +271,11 @@ pub(crate) mod foreign {
                 "--nocapture",
             ])
             .env(ADDR, addr.to_string())
-            .env(SEND, String::from_utf8_lossy(send).as_ref())
-            .output()
-            .unwrap();
+            .env(SEND, String::from_utf8_lossy(send).as_ref());
+        if reset {
+            child.env(RESET, "1");
+        }
+        let out = child.output().unwrap();
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(out.status.success(), "foreign child failed:\n{stdout}");
         // The test harness may print on the same line, before the report.
@@ -251,13 +294,25 @@ pub(crate) mod foreign {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::io::{Read, Write};
     use std::time::Duration;
 
     use tokio::net::TcpListener;
 
     use super::*;
+
+    /// The port of a listener for which [`is_this_process`] reports that this process's
+    /// sockets cannot be listed (0: none): how a caller's fail-closed path is reached.
+    pub(crate) static LISTING_FAILS_FOR: std::sync::atomic::AtomicU16 =
+        std::sync::atomic::AtomicU16::new(0);
+
+    /// `is_this_process` for a connection `listener` accepted.
+    async fn ours(listener: &TcpListener, accepted: &TcpStream, peer: SocketAddr) -> bool {
+        is_this_process(accepted, peer, listener.local_addr().unwrap())
+            .await
+            .unwrap()
+    }
 
     /// Not a test: the other process of [`foreign::connect`].
     #[test]
@@ -269,6 +324,11 @@ mod tests {
             println!("{}refused", foreign::REPORT);
             return;
         };
+        if std::env::var(foreign::RESET).is_ok() {
+            foreign::reset(stream);
+            println!("{}", foreign::REPORT);
+            return;
+        }
         stream
             .set_read_timeout(Some(Duration::from_secs(10)))
             .unwrap();
@@ -285,11 +345,11 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         // As a driver does: a non-blocking connect on the runtime.
         let client = tokio::spawn(TcpStream::connect(addr));
-        let (accepted, _) = listener.accept().await.unwrap();
-        assert!(is_this_process(&accepted).await.unwrap());
+        let (accepted, peer) = listener.accept().await.unwrap();
+        assert!(ours(&listener, &accepted, peer).await);
         // Still true while this process holds the socket, whoever else does.
         let client = client.await.unwrap().unwrap();
-        assert!(is_this_process(&accepted).await.unwrap());
+        assert!(ours(&listener, &accepted, peer).await);
         drop(client);
     }
 
@@ -298,13 +358,46 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let child = tokio::task::spawn_blocking(move || foreign::connect(addr, b""));
-        let (accepted, _) = listener.accept().await.unwrap();
-        assert!(!is_this_process(&accepted).await.unwrap());
+        let (accepted, peer) = listener.accept().await.unwrap();
+        assert!(!ours(&listener, &accepted, peer).await);
         // Nor a second look, with sockets of this process around.
         let _own = TcpStream::connect(addr).await.unwrap();
-        assert!(!is_this_process(&accepted).await.unwrap());
+        assert!(!ours(&listener, &accepted, peer).await);
         drop(accepted);
         assert_eq!(child.await.unwrap(), Some(Vec::new()));
+    }
+
+    /// A connection reset before anyone looked at it (its addresses can no longer be
+    /// read from it) is "not this process's", from wherever it came: not an error.
+    #[tokio::test]
+    async fn a_connection_that_is_already_reset_is_nobody_s() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        foreign::reset_from_here(addr);
+        let reset = tokio::task::spawn_blocking(move || foreign::connect_and_reset(addr));
+        assert_eq!(reset.await.unwrap(), Some(()));
+        for _ in 0..2 {
+            // Some systems do not hand out a connection that was reset in the queue.
+            let accepted = tokio::time::timeout(Duration::from_millis(500), listener.accept());
+            let Ok(Ok((accepted, peer))) = accepted.await else {
+                continue;
+            };
+            assert!(!ours(&listener, &accepted, peer).await);
+        }
+    }
+
+    /// A listing that does not hold the accepted connection itself is not this
+    /// process's table: an error, not a "no".
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    #[test]
+    fn a_listing_without_the_accepted_socket_is_an_error() {
+        let ends = Ends {
+            peer: "127.0.0.1:50123".parse().unwrap(),
+            local: "127.0.0.1:40001".parse().unwrap(),
+        };
+        // No process has this many descriptors.
+        let e = imp::holds_peer(ends, i32::MAX - 7).unwrap_err();
+        assert!(e.to_string().contains("does not list"), "{e}");
     }
 
     #[test]

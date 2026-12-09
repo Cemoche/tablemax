@@ -135,19 +135,23 @@ impl SocksServer {
 }
 
 async fn serve(listener: TcpListener, target: Forward, secret: Arc<str>) {
+    // Without its own address the hop can check no connection: it serves none.
+    let Ok(local) = listener.local_addr() else {
+        return std::future::pending().await;
+    };
     let handshakes = Arc::new(Semaphore::new(MAX_HANDSHAKES));
     let mut clients = JoinSet::new();
     loop {
         tokio::select! {
             accepted = listener.accept() => match accepted {
-                Ok((sock, _)) => {
+                Ok((sock, from)) => {
                     // A closed tunnel leads nowhere; and too many clients that have not
                     // authenticated yet: closed unread.
                     if target.is_closed() {
                         continue;
                     }
                     // Another program, or nobody knows whose: closed unread.
-                    if !matches!(peer::is_this_process(&sock).await, Ok(true)) {
+                    if !matches!(peer::is_this_process(&sock, from, local).await, Ok(true)) {
                         continue;
                     }
                     if let Ok(permit) = handshakes.clone().try_acquire_owned() {
