@@ -3,6 +3,7 @@ import * as ipc from "../../lib/ipc";
 import { isWindows } from "../../lib/platform";
 import { strings } from "../../lib/strings";
 import { tip } from "../../lib/tooltip";
+import { hasTrafficLights } from "../../lib/windowFrame";
 import { useChrome } from "../../stores/chrome";
 import { toggleMaximize } from "./windowState";
 
@@ -17,8 +18,10 @@ const focusRingInset = "outline-none focus-visible:focus-ring-inset";
  * The look of each platform (#104):
  * - Windows: flat caption buttons 46 px wide over the bar's full height, thin glyphs; close
  *   turns red with a white glyph on hover.
- * - Elsewhere (Linux, and macOS until it gets its own buttons): GNOME / libadwaita buttons,
+ * - Elsewhere (Linux, and a browser preview on any system): GNOME / libadwaita buttons,
  *   24 px circles with 16 px symbolic glyphs. GNOME never turns close red, so neither do we.
+ * - macOS: none of ours. The window keeps its native traffic lights, on the left of the
+ *   toolbar, which leaves them their room (`hasTrafficLights`, #158).
  */
 const STYLES = {
   windows: {
@@ -38,10 +41,12 @@ const STYLES = {
 /**
  * Minimize, maximize / restore (labelled Restore while maximized) and close for the
  * frameless window, at the right end of the toolbar, in the platform's style. Close takes
- * the system close path (session flush, `close_gate`).
+ * the system close path (session flush, `close_gate`). Nothing under the macOS traffic lights:
+ * the system draws and runs the window buttons there.
  */
 export function WindowControls() {
   const maximized = useChrome((s) => s.maximized);
+  if (hasTrafficLights()) return null;
   const kind = isWindows() ? "windows" : "linux";
   const style = STYLES[kind];
   const maximizeLabel = maximized ? strings.window.restore : strings.window.maximize;

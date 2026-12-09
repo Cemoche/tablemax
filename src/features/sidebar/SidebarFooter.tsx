@@ -85,9 +85,9 @@ export function SidebarFooter({ workspace, schemaPicker = true }: { workspace: W
             ...(queryTabs ? [{ label: newQueryLabel, run: newQuery }] : []),
             { label: S.refresh, run: () => refreshSidebar(workspace) },
           ]}
-          onClose={(reason) => {
+          onClose={(reason, pressed) => {
             setMenu(null);
-            restoreFocusOnClose(reason, () => more.current?.focus());
+            restoreFocusOnClose(reason, () => more.current?.focus(), pressed);
           }}
         />
       )}
