@@ -2,6 +2,7 @@ import { create } from "zustand";
 import * as ipc from "../lib/ipc";
 import { toAppError } from "../lib/errors";
 import type { Catalog } from "../lib/types";
+import { usePendingChanges } from "./pendingChanges";
 import { useWorkspaces } from "./workspaces";
 
 export interface CatalogEntry {
@@ -105,5 +106,19 @@ useWorkspaces.subscribe((state, prev) => {
     const cur = now.get(old.id);
     const left = old.status === "connected" && cur?.status !== "connected";
     if (!cur || cur.database !== old.database || left) useCatalog.getState().dropWorkspace(old.id);
+  }
+});
+
+// An applied structure commit changed a table of an open workspace: its schema's catalog is
+// rebuilt, once per commit (plan 2026-12-08, Task 13). A load already in flight may predate
+// the commit, so the rebuild waits for it instead of sharing its answer.
+usePendingChanges.subscribe((state, prev) => {
+  if (state.structureCommits === prev.structureCommits) return;
+  for (const [tabId, commit] of Object.entries(state.structureCommits)) {
+    if (commit === prev.structureCommits[tabId]) continue;
+    const { workspaceId, object } = commit;
+    if (!useWorkspaces.getState().workspaces.some((w) => w.id === workspaceId)) continue;
+    const running = inflight.get(catalogKey(workspaceId, object.schema));
+    void (running ?? Promise.resolve(null)).then(() => useCatalog.getState().refreshCatalog(workspaceId, object.schema));
   }
 });
