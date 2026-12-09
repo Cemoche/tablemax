@@ -22,6 +22,7 @@ import { useConnections } from "./connections";
 import { useConsoleRuns } from "./consoleRuns";
 import { useDiagramGraphs } from "./diagramGraphs";
 import { useDiagramViews } from "./diagramViews";
+import { useDocumentTabs } from "./documentTabs";
 import { useFlags } from "./flags";
 import { type GridView, type TrailEntry, useGridViews } from "./gridViews";
 import { type StructureCommit, setTabLookup, usePendingChanges } from "./pendingChanges";
@@ -538,6 +539,28 @@ export const keyValueCapabilities: Capabilities = {
 };
 
 /**
+ * Does an engine of this build offer capability `cap`: one the app can connect to (the SQL
+ * dialects; MongoDB, Redis, SQL Server and ClickHouse only with their experimental flag), or
+ * the connection of an open workspace (what it reported)? Settings lists the keymap actions
+ * of a feature only then (`isActionListed`).
+ */
+export function engineOffers(
+  cap: keyof Capabilities,
+  flags: AppFlags,
+  workspaces: readonly Pick<Workspace, "capabilities" | "dialect" | "kind">[],
+): boolean {
+  const dialects: Dialect[] = ["postgres", "mySql", "sqlite"];
+  if (flags.sqlserver) dialects.push("sqlServer");
+  if (flags.clickhouse) dialects.push("clickHouse");
+  return (
+    dialects.some((d) => sqlCapabilities(d)[cap]) ||
+    (flags.mongodb && documentCapabilities[cap]) ||
+    (flags.redis && keyValueCapabilities[cap]) ||
+    workspaces.some((w) => capabilitiesOf(w)[cap])
+  );
+}
+
+/**
  * What the interface may offer on `w`: what its connection reported, else (before its
  * first connect) the SQL capabilities of its dialect, the key-value capabilities for a
  * Redis connection, or the document capabilities (MongoDB, and a workspace without a
@@ -978,6 +1001,8 @@ function placeTable(
 function forgetReplaced(tabId: string) {
   useGridViews.getState().dropView(tabId);
   useChrome.getState().forget(tabId);
+  // A collection tab (MongoDB): its query and results, a read in flight cancelled.
+  useDocumentTabs.getState().drop(tabId);
 }
 
 /** The highest `n` of the query tabs titled `strings.workspace.queryTitle(n)`. */
@@ -1057,6 +1082,8 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
       // ER diagrams: the graph a diagram tab read goes with it, and its layout and view.
       useDiagramGraphs.getState().drop(t.id);
       useDiagramViews.getState().dropView(t.id);
+      // A collection tab (MongoDB): its query and results, a read in flight cancelled.
+      useDocumentTabs.getState().drop(t.id);
     }
     set((s) => {
       const idx = s.workspaces.findIndex((w) => w.id === id);
@@ -1094,6 +1121,8 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
     // and view.
     useDiagramGraphs.getState().drop(tabId);
     useDiagramViews.getState().dropView(tabId);
+    // A collection tab (MongoDB): its query and results, a read in flight cancelled.
+    useDocumentTabs.getState().drop(tabId);
     update(wsId, (w) => withoutTab(w, tabId));
   };
 
@@ -1756,6 +1785,22 @@ usePendingChanges.subscribe((state, prev) => {
         useWorkspaces.getState().pinTab(w.id, tabId);
       }
     }
+  }
+});
+
+// A collection tab's query and results (documentTabs) go with the tab on every path, its
+// reads in flight cancelled: the store's own closes drop them themselves; this is for any
+// other way a tab leaves the store. A tab that changes pane, or whose workspace connects
+// under a new id, keeps its id and so its results.
+useWorkspaces.subscribe((state, prev) => {
+  if (state.workspaces === prev.workspaces) return;
+  const docs = useDocumentTabs.getState();
+  const held = new Set([...Object.keys(docs.tabs), ...Object.keys(docs.queries)]);
+  if (held.size === 0) return;
+  const now = new Set(state.workspaces.flatMap((w) => w.tabs.map((t) => t.id)));
+  const before = new Set(prev.workspaces.flatMap((w) => w.tabs.map((t) => t.id)));
+  for (const tabId of held) {
+    if (before.has(tabId) && !now.has(tabId)) docs.drop(tabId);
   }
 });
 

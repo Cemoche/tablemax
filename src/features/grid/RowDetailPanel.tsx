@@ -1,12 +1,14 @@
-import { Search, X } from "lucide-react";
-import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Copy, Search, X } from "lucide-react";
+import { type ReactNode, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { toAppError } from "../../lib/errors";
 import * as ipc from "../../lib/ipc";
 import { strings } from "../../lib/strings";
 import { tip } from "../../lib/tooltip";
-import type { CellValue, EditValue, ObjectRef, ResultSet, TableInfo } from "../../lib/types";
+import { softDisabled } from "../../lib/softDisabled";
+import type { CellValue, DocumentPage, EditValue, ObjectRef, ResultSet, TableInfo } from "../../lib/types";
 import { ROW_DETAILS_MAX, ROW_DETAILS_MIN, useChrome } from "../../stores/chrome";
 import { ResizeEdge } from "../chrome/ResizeEdge";
+import { copyText } from "../sidebar/sqlActions";
 import { type EditCell, type GridModel, type MenuAction, menuActions } from "./editModel";
 import { cellText } from "./editing";
 import type { FkLink } from "./fkLinks";
@@ -130,6 +132,66 @@ function shown(value: CellValue | "default", full: Full | undefined): { text: st
  */
 export function RowDetailPanel(p: Props) {
   const [query, setQuery] = useState("");
+  return (
+    <DetailFrame
+      label={strings.grid.rowDetails}
+      onEscape={p.onEscape}
+      header={
+        <>
+          <div className="flex h-7 min-w-0 flex-1 items-center gap-1.5 rounded-md border border-pill-border bg-search px-2 focus-within:focus-ring-inset">
+            <Search aria-hidden size={14} strokeWidth={1.6} className="shrink-0 text-icon-dim" />
+            <input
+              type="search"
+              aria-label={strings.grid.rowDetailsSearchLabel}
+              placeholder={strings.grid.rowDetailsSearch}
+              value={query}
+              spellCheck={false}
+              onChange={(e) => setQuery(e.target.value)}
+              className="min-w-0 flex-1 bg-transparent text-sm text-text outline-none placeholder:text-text-2"
+            />
+          </div>
+          <CloseButton label={strings.grid.rowDetailsClose} onClose={p.onClose} />
+        </>
+      }
+    >
+      {p.data && p.model && p.row !== null && p.model.rows[p.row] ? (
+        <RowFields {...p} data={p.data} model={p.model} row={p.row} query={query} />
+      ) : (
+        <p className="pt-6 text-center text-text-2">{strings.grid.rowDetailsEmpty}</p>
+      )}
+    </DetailFrame>
+  );
+}
+
+function CloseButton({ label, onClose }: { label: string; onClose: () => void }) {
+  return (
+    <button
+      type="button"
+      aria-label={label}
+      {...tip(label)}
+      onClick={onClose}
+      className="flex size-7 shrink-0 items-center justify-center rounded-md text-icon outline-none hover:bg-seg-sel focus-visible:focus-ring"
+    >
+      <X aria-hidden size={15} strokeWidth={1.6} />
+    </button>
+  );
+}
+
+/**
+ * The right panel's frame (row details, a document's detail): its width (stored, resizable,
+ * never more than MAX_SHARE of the content area), its header and Escape back to the grid.
+ */
+function DetailFrame({
+  label,
+  header,
+  onEscape,
+  children,
+}: {
+  label: string;
+  header: ReactNode;
+  onEscape: () => void;
+  children: ReactNode;
+}) {
   const stored = useChrome((s) => s.rowDetailsWidth);
   const setStored = useChrome((s) => s.setRowDetailsWidth);
   const saveWidth = useChrome((s) => s.saveRowDetailsWidth);
@@ -150,8 +212,8 @@ export function RowDetailPanel(p: Props) {
   }, []);
   const max = cap === null ? ROW_DETAILS_MAX : Math.min(ROW_DETAILS_MAX, cap);
   const width = Math.min(stored, max);
-  const onEscapeRef = useRef(p.onEscape);
-  onEscapeRef.current = p.onEscape;
+  const onEscapeRef = useRef(onEscape);
+  onEscapeRef.current = onEscape;
   // Going away with the focus inside (its × button, Ctrl+Space in a field): the focus would
   // fall to the page, so it goes back to the grid. Layout cleanup: the panel is still there.
   useLayoutEffect(() => {
@@ -164,13 +226,13 @@ export function RowDetailPanel(p: Props) {
   return (
     <aside
       ref={asideRef}
-      aria-label={strings.grid.rowDetails}
+      aria-label={label}
       style={{ width }}
       onKeyDown={(e) => {
         if (e.key !== "Escape" || e.defaultPrevented) return;
         e.preventDefault();
         e.stopPropagation();
-        p.onEscape();
+        onEscape();
       }}
       className="relative flex max-w-[60%] shrink-0 flex-col border-l border-sep bg-side text-sm text-text"
     >
@@ -183,36 +245,8 @@ export function RowDetailPanel(p: Props) {
         setWidth={(px) => setStored(Math.min(px, max))}
         saveWidth={saveWidth}
       />
-      <div className="flex h-9 shrink-0 items-center gap-1 border-b border-sep px-2">
-        <div className="flex h-7 min-w-0 flex-1 items-center gap-1.5 rounded-md border border-pill-border bg-search px-2 focus-within:focus-ring-inset">
-          <Search aria-hidden size={14} strokeWidth={1.6} className="shrink-0 text-icon-dim" />
-          <input
-            type="search"
-            aria-label={strings.grid.rowDetailsSearchLabel}
-            placeholder={strings.grid.rowDetailsSearch}
-            value={query}
-            spellCheck={false}
-            onChange={(e) => setQuery(e.target.value)}
-            className="min-w-0 flex-1 bg-transparent text-sm text-text outline-none placeholder:text-text-2"
-          />
-        </div>
-        <button
-          type="button"
-          aria-label={strings.grid.rowDetailsClose}
-          {...tip(strings.grid.rowDetailsClose)}
-          onClick={p.onClose}
-          className="flex size-7 shrink-0 items-center justify-center rounded-md text-icon outline-none hover:bg-seg-sel focus-visible:focus-ring"
-        >
-          <X aria-hidden size={15} strokeWidth={1.6} />
-        </button>
-      </div>
-      <div className="min-h-0 flex-1 overflow-auto px-3 py-2">
-        {p.data && p.model && p.row !== null && p.model.rows[p.row] ? (
-          <RowFields {...p} data={p.data} model={p.model} row={p.row} query={query} />
-        ) : (
-          <p className="pt-6 text-center text-text-2">{strings.grid.rowDetailsEmpty}</p>
-        )}
-      </div>
+      <div className="flex h-9 shrink-0 items-center gap-1 border-b border-sep px-2">{header}</div>
+      <div className="min-h-0 flex-1 overflow-auto px-3 py-2">{children}</div>
     </aside>
   );
 }
@@ -416,5 +450,125 @@ function Field({
         </div>
       )}
     </div>
+  );
+}
+
+// ---- The document variant (a collection tab of a document connection, read only). ----
+
+/** A document's text past this many characters is not drawn (copy gives it whole). */
+export const DOCUMENT_RENDER_MAX = 256 * 1024;
+
+interface DocumentDetailProps {
+  /** The page shown; null while the tab loads its first page. */
+  page: DocumentPage | null;
+  /** The selected document's index in `page`, null when none is selected. */
+  row: number | null;
+  /** The document the tab loaded last (`documentGet`, relaxed JSON), whichever it is. */
+  detail: { id: string; s: "loading" } | { id: string; s: "ready"; text: string } | { id: string; s: "failed"; message: string } | null;
+  /** Asks the tab for document `id` (one read at a time, the last asked wins); `retry` after a failure. */
+  onWant: (id: string, retry?: boolean) => void;
+  onClose: () => void;
+  /** Hands the focus back to the grid (Escape, or the panel going away with the focus inside). */
+  onEscape: () => void;
+}
+
+type DocText = { s: "loading" } | { s: "ready"; text: string } | { s: "failed"; message: string };
+
+/** `text` cut to `max` UTF-16 units, never inside a surrogate pair. */
+function headOf(text: string, max: number): string {
+  if (text.length <= max) return text;
+  const c = text.charCodeAt(max - 1);
+  return text.slice(0, c >= 0xd800 && c <= 0xdbff ? max - 1 : max);
+}
+
+/**
+ * The detail of a collection tab's selected document: the whole document in relaxed
+ * Extended JSON, read only. The page's own text when it carries one; a document the page
+ * deferred (too large, `ejson: null`) is asked of the tab (`onWant`, `documentGet`) once the
+ * panel shows it, never before; the tab runs one such read at a time and drops a late one.
+ * Text nodes only; past DOCUMENT_RENDER_MAX characters the rest is not drawn (a 16 MiB
+ * document) and Copy document gives the whole text. An `_id` the backend cannot load the
+ * document by shows the backend's message.
+ */
+export function DocumentDetailPanel(p: DocumentDetailProps) {
+  const d = strings.documents.detail;
+  const doc = p.page && p.row !== null ? p.page.docs[p.row] : undefined;
+  const id = p.page && p.row !== null ? (p.page.ids[p.row] ?? "") : "";
+  const own = doc?.ejson ?? null;
+  const wantsLoad = doc !== undefined && own === null && id !== "";
+  const onWant = useRef(p.onWant);
+  onWant.current = p.onWant;
+  useEffect(() => {
+    if (wantsLoad) onWant.current(id);
+  }, [wantsLoad, id, p.page]);
+  const loaded = p.detail && p.detail.id === id ? p.detail : null;
+  const text: DocText | null =
+    doc === undefined ? null : own !== null ? { s: "ready", text: own } : wantsLoad ? (loaded ?? { s: "loading" }) : null;
+  const [copy, setCopy] = useState<{ ok: boolean; message: string } | null>(null);
+  const full = text?.s === "ready" ? text.text : null;
+  useEffect(() => setCopy(null), [full]);
+  const doCopy = () => {
+    if (full === null) return;
+    copyText(full).then(
+      () => setCopy({ ok: true, message: d.copied }),
+      (e) => setCopy({ ok: false, message: d.copyFailed(toAppError(e).message) }),
+    );
+  };
+
+  return (
+    <DetailFrame
+      label={d.label}
+      onEscape={p.onEscape}
+      header={
+        <>
+          <span className="min-w-0 flex-1 truncate px-1 font-semibold">{d.label}</span>
+          <button
+            type="button"
+            {...softDisabled(full === null, doCopy)}
+            className="flex h-7 shrink-0 items-center gap-1 rounded-md px-2 text-sm text-text outline-none hover:bg-seg-sel focus-visible:focus-ring aria-disabled:text-icon-dim aria-disabled:hover:bg-transparent"
+          >
+            <Copy aria-hidden size={14} strokeWidth={1.6} />
+            <span>{d.copy}</span>
+          </button>
+          <CloseButton label={d.close} onClose={p.onClose} />
+        </>
+      }
+    >
+      {copy && (
+        <p role="status" className={copy.ok ? "mb-2 text-xs text-muted" : "mb-2 text-xs text-danger-text"}>
+          {copy.message}
+        </p>
+      )}
+      {doc === undefined ? (
+        <p className="pt-6 text-center text-text-2">{d.empty}</p>
+      ) : own === null && id === "" ? (
+        <p className="text-muted">{d.noId}</p>
+      ) : text?.s === "loading" ? (
+        <p className="text-muted">{d.loading}</p>
+      ) : text?.s === "failed" ? (
+        <div role="alert" className="text-danger-text">
+          <p className="break-words">{d.failed(text.message)}</p>
+          <button
+            type="button"
+            onClick={() => p.onWant(id, true)}
+            className="mt-1 rounded-sm border border-border px-1.5 text-xs text-fg hover:bg-surface-2 outline-none focus-visible:focus-ring"
+          >
+            {strings.grid.retry}
+          </button>
+        </div>
+      ) : full !== null ? (
+        <>
+          {full.length > DOCUMENT_RENDER_MAX && (
+            <p className="mb-2 text-xs text-muted">{d.cut(DOCUMENT_RENDER_MAX, full.length)}</p>
+          )}
+          <pre
+            data-testid="document-text"
+            className="font-mono text-xs break-all whitespace-pre-wrap text-text select-text"
+          >
+            {headOf(full, DOCUMENT_RENDER_MAX)}
+          </pre>
+        </>
+      ) : null}
+    </DetailFrame>
   );
 }

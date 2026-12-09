@@ -108,6 +108,13 @@ export interface DataGridProps {
   layoutKey?: string;
   /** Header menu: sort the column one way (null removes the sort). */
   onSortTo?: (column: string, dir: SortDir | null) => void;
+  /**
+   * Why a column cannot be sorted (null: it can): its header menu shows this, off, in
+   * place of the sort entries. A header click still reaches `onSort`, which says it too.
+   */
+  sortBlocked?: (column: string) => string | null;
+  /** The header text of a column (display only: names stay the keys of sort and layout). Absent: the name. */
+  headerText?: (column: string) => string;
   /** Header menu: Filter with column. */
   onFilterColumn?: (column: string) => void;
   /** Space and grid.rowDetails (Ctrl+Space) in the grid: show or hide the row details. */
@@ -255,6 +262,8 @@ export function DataGrid({
   editing,
   layoutKey,
   onSortTo,
+  sortBlocked,
+  headerText,
   onFilterColumn,
   onToggleDetails,
   onSelectRow,
@@ -365,12 +374,12 @@ export function DataGrid({
           sort && sort[0] === name ? ` ${sort[1] === "asc" ? strings.grid.sortAsc : strings.grid.sortDesc}` : "";
         return {
           id: keys[c],
-          title: name + ind,
+          title: (headerText ? headerText(name) : name) + ind,
           width: layout.widths[keys[c]] ?? autoWidths[keys[c]],
           themeOverride: headerOverride,
         };
       }),
-    [shownCols, names, keys, sort, layout.widths, autoWidths, headerOverride],
+    [shownCols, names, keys, sort, layout.widths, autoWidths, headerOverride, headerText],
   );
 
   const highlighted = useMemo(() => highlightedRows(selection), [selection]);
@@ -710,7 +719,10 @@ export function DataGrid({
       item(strings.grid.headerMenu.resetPositions, () => resetLayout("order")),
       item(strings.grid.headerMenu.showAll, () => updateLayout({ hidden: [] }), layout.hidden.length === 0),
     );
-    if (sortable && onSortTo) {
+    const blocked = sortBlocked?.(name) ?? null;
+    if (sortable && onSortTo && blocked !== null) {
+      out.push("separator", { label: blocked, onSelect: () => {}, disabled: true, reachable: true });
+    } else if (sortable && onSortTo) {
       out.push(
         "separator",
         item(strings.grid.headerMenu.sortAsc, () => onSortTo(name, "asc")),

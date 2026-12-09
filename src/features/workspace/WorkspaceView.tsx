@@ -5,6 +5,7 @@ import { useShortcut } from "../../lib/shortcuts";
 import { strings } from "../../lib/strings";
 import { useChrome, useOnRequest } from "../../stores/chrome";
 import { useConnections } from "../../stores/connections";
+import { useFlags } from "../../stores/flags";
 import { usePendingChanges } from "../../stores/pendingChanges";
 import { useSettings } from "../../stores/settings";
 import {
@@ -21,6 +22,7 @@ import {
 import { BoardTab } from "../boards/BoardTab";
 import { RedisConsoleTab } from "../console/RedisConsoleTab";
 import { DiagramTab } from "../diagram/DiagramTab";
+import { DocumentTab } from "../documents/DocumentTab";
 import { QueryTab } from "../editor/QueryTab";
 import { TableDataTab } from "../grid/TableDataTab";
 import { KeyTab } from "../keys/KeyTab";
@@ -31,6 +33,7 @@ import { focusActiveTab, inUnfocusedPane } from "./focusActiveTab";
 import { KeepViewOnReorder, usePaneSlots } from "./paneSlots";
 import { PaneView } from "./PaneView";
 import { SplitSeparator } from "./SplitSeparator";
+import { TabErrorBoundary } from "./TabErrorBoundary";
 import { paneDomId } from "./tabDom";
 import { TabSwitcher } from "./TabSwitcher";
 import { useNavigationShortcuts } from "./navigation";
@@ -66,6 +69,21 @@ function useGotoTab(wsId: string, n: number) {
 
 export function TabContent({ workspace, tab }: { workspace: Workspace; tab: Tab }) {
   const queryKind = useQueryTabKind(workspace);
+  const mongodb = useFlags((f) => f.mongodb);
+  // A document workspace (MongoDB): a table tab is a collection's tab (plan MongoDB step 1,
+  // Task 7), only behind the experimental flag; without it nothing stands in, never the SQL
+  // grid on a connection without SQL. Keyed by the collection: another one starts afresh.
+  if (tab.kind === "table" && capabilitiesOf(workspace).documents) {
+    if (!mongodb) return null;
+    return (
+      <DocumentTab
+        key={JSON.stringify([tab.object.schema, tab.object.name])}
+        workspaceId={workspace.id}
+        tabId={tab.id}
+        object={tab.object}
+      />
+    );
+  }
   // A key-value workspace (Redis): a table tab is a key's tab (spec R3), whatever the dialect.
   if (tab.kind === "table" && capabilitiesOf(workspace).keyValue) {
     return <KeyTab workspaceId={workspace.id} tabId={tab.id} object={tab.object} />;
@@ -168,9 +186,10 @@ export function WorkspaceView({ workspace, connectError = null }: Props) {
   });
   // Mod+S commits the active table tab (a SQL tab binds Mod+S to save the query), unless
   // a modal (useAction) or the grid's cell editor is open: the edit being typed is not
-  // pending yet. A restored workspace's placeholder id must not reach the backend.
+  // pending yet. A restored workspace's placeholder id must not reach the backend. A
+  // document workspace (MongoDB, read only) has nothing to commit: the key does nothing.
   useAction("grid.commit", () => {
-    if (!connected || active?.kind !== "table") return;
+    if (!connected || active?.kind !== "table" || capabilitiesOf(workspace).documents) return;
     // A connection that edits neither rows nor tables (ClickHouse today) commits nothing.
     if (!canCommitChanges(workspace)) return;
     if (usePendingChanges.getState().editorOpen[active.id]) return;
@@ -266,7 +285,13 @@ export function WorkspaceView({ workspace, connectError = null }: Props) {
   const body = (pane: PaneIndex) => {
     const tab = workspace.tabs.find((t) => t.id === paneActiveTabId(workspace, pane)) ?? null;
     if (!connected) return pane === 0 ? <Disconnected workspace={workspace} error={connectError} /> : null;
-    if (tab) return <TabContent key={tab.id} workspace={workspace} tab={tab} />;
+    // A tab whose content throws shows an error panel in its place, not a blank window.
+    if (tab)
+      return (
+        <TabErrorBoundary key={tab.id} workspaceId={workspace.id} tabId={tab.id}>
+          <TabContent workspace={workspace} tab={tab} />
+        </TabErrorBoundary>
+      );
     return (
       <div className="p-5">
         <p>{strings.workspace.noTabs}</p>

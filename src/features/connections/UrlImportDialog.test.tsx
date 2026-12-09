@@ -119,7 +119,8 @@ test("a MongoDB URI is refused while MongoDB is experimental and off, taken when
   const onResult = vi.fn();
   const { unmount } = render(<UrlImportDialog onResult={onResult} onCancel={vi.fn()} />);
   await user.type(screen.getByLabelText("Connection URL"), "mongodb://db.example.com/shop");
-  expect(screen.getByRole("alert")).toHaveTextContent(strings.url.mongoOff);
+  expect(screen.getByRole("alert")).toHaveTextContent(strings.url.invalid);
+  expect(screen.getByRole("alert").textContent).not.toMatch(/MongoDB|EXPERIMENTAL/i);
   expect(screen.getByRole("button", { name: strings.url.open })).toBeDisabled();
   unmount();
   render(<UrlImportDialog mongodb onResult={onResult} onCancel={vi.fn()} />);

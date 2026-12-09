@@ -80,7 +80,6 @@ export const strings = {
     sshPasswordIgnored: "ssh password in the URL was ignored",
     mongoTlsConflict: (option: string) => `tls=false conflicts with ${option}`,
     mongoRefused: (names: string[]) => `MongoDB options not supported: ${names.join(", ")}`,
-    mongoOff: "MongoDB support is experimental and switched off: start TableMax with TABLEMAX_EXPERIMENTAL=mongodb",
     /** Redis URLs (redisUrl.ts, #297). None of these messages repeats a part of the URL. */
     redisDatabase: "The database of a Redis URL is its index: a whole number from 0, as in redis://host:6379/2",
     redisTlsConflict: "rediss:// means TLS: it cannot go with sslmode=disable (redis:// is the URL without TLS)",
@@ -389,6 +388,13 @@ export const strings = {
     noTabsHint: (shortcut: string) => `Pick a table in the sidebar or press ${shortcut} for a new query`,
     tabsLabel: "Open tabs",
     tabContentLabel: "Tab content",
+    /** A tab's content failed to render (TabErrorBoundary): the panel shown in its place. */
+    tabFailed: "This tab could not be shown.",
+    tabFailedHint: "The rest of TableMax still works. Close this tab, then open it again.",
+    tabFailedClose: "Close tab",
+    tabFailedUnknown: "Unknown error",
+    /** The console line logged with the error (not shown in the window). */
+    tabFailedLog: "TableMax: a tab's content failed to render",
     closeTab: (title: string) => `Close ${title}`,
     queryTitle: (n: number) => `Query ${n}`,
     tabList: "Search tabs",
@@ -1409,6 +1415,11 @@ export const strings = {
     editorKeysOwner: "the SQL editor",
     /** Who keeps Ctrl+C / X / V (#41), in `shortcutConflict` / `shortcutCollision`. */
     clipboardKeysOwner: "copy, cut and paste",
+    /**
+     * Who keeps the combination of an action Settings does not list (its feature is not in
+     * this build: `isActionListed`), in `shortcutConflict` / `shortcutCollision`.
+     */
+    reservedKeysOwner: "a feature of a later version",
     about: "About",
     version: "Version",
     versionUnknown: "…",
@@ -2582,6 +2593,90 @@ export const strings = {
         `Only the ${shown.toLocaleString("en-US")} ${shown === 1 ? "line" : "lines"} to confirm ${shown === 1 ? "is" : "are"} listed; ${total.toLocaleString("en-US")} lines would be sent in all.`,
       /** In a long line that needs no confirmation: what its middle leaves out. */
       cut: (chars: number) => ` … [${chars.toLocaleString("en-US")} characters not shown] … `,
+    },
+  },
+  /** The collection tab of a document connection (MongoDB, read only). */
+  documents: {
+    queryBar: "Query",
+    /** The labels of the query bar's inputs (their names in the backend's errors: filter, project…). */
+    fields: {
+      filter: "Filter",
+      project: "Project",
+      sort: "Sort",
+      collation: "Collation",
+      hint: "Hint",
+      skip: "Skip",
+      limit: "Limit",
+      maxTimeMS: "Max time (ms)",
+    },
+    placeholders: {
+      filter: "{ field: 'value' }",
+      project: "{ field: 1 }",
+      sort: "{ field: -1 }",
+      collation: "{ locale: 'en' }",
+      hint: "{ field: 1 } or an index name",
+      skip: "0",
+      limit: "None",
+      /** The server-side time limit the backend uses when the field is empty. */
+      maxTimeMS: "60000",
+    },
+    find: "Find",
+    findHint: "Run the query",
+    reset: "Reset",
+    resetHint: "Empty the query and run it",
+    cancel: "Cancel",
+    cancelHint: "Stop the query",
+    options: "Options",
+    optionsHint: "Project, sort, collation, hint, skip, limit and time limit",
+    /** Options holding text while folded: how many. */
+    optionsSet: (n: number) => `Options (${n})`,
+    /** A number the bar sends as a number: what it must be. */
+    notCount: (field: string) => `${field}: a whole number, 0 or more`,
+    loading: "Loading…",
+    loadFailed: "The query failed",
+    reopenHint: "The connection was lost. Find again to reconnect.",
+    cancelled: "Query cancelled.",
+    cancelFailed: (message: string) => `Could not stop the query: ${message}`,
+    noDocuments: "No documents",
+    footerRange: (from: number, to: number, total: string) =>
+      `${from.toLocaleString("en-US")}–${to.toLocaleString("en-US")} of ${total} documents`,
+    /** A count the backend capped (counted up to the exact count threshold, no further). */
+    countMoreThan: (n: number) => `more than ${n.toLocaleString("en-US")}`,
+    /** The total of the bottom bar when there is no count. */
+    countNone: "?",
+    /** After the range: the count failed (its reason in the tooltip) or was stopped. */
+    countFailedNote: (text: string) => `${text} (count failed)`,
+    countFailedHint: (reason: string) => `The count failed: ${reason}`,
+    countCancelledNote: (text: string) => `${text} (count stopped)`,
+    /** A text cut for display (a long field name, a long count error). */
+    cutMark: "…",
+    /** A header click on a field no key can name: nothing is sorted, and this says why. */
+    notSortable: (name: string) =>
+      `"${name}" cannot be sorted from its header: MongoDB reads a field name that is empty, holds a dot or starts with $ as a path or an operator.`,
+    /** The header menu's entry for such a field, in place of the sort entries. */
+    notSortableMenu: "Not sortable (an empty name, a dot or a leading $)",
+    /** The page stopped at its size cap before the page size: Next goes on after it. */
+    truncated: (n: number) =>
+      `This page holds ${n.toLocaleString("en-US")} ${n === 1 ? "document" : "documents"}: it reached its size limit. Next page goes on from there.`,
+    columnsCapped: "More than 1,000 fields: the fields past them have no column.",
+    bottomBar: "Collection",
+    readOnly: "Read only",
+    /** The tooltip of the read-only badge. */
+    readOnlyHint: "MongoDB is read only in this version: nothing can be edited.",
+    detail: {
+      label: "Document",
+      close: "Close the document",
+      empty: "No document selected",
+      loading: "Loading the document…",
+      failed: (message: string) => `Could not load the document: ${message}`,
+      /** The page holds no `_id` for this document (projected out). */
+      noId: "This document has no _id in the result: it cannot be loaded again. Add _id to the projection.",
+      /** A document too long to show whole. */
+      cut: (shown: number, total: number) =>
+        `Showing the first ${shown.toLocaleString("en-US")} of ${total.toLocaleString("en-US")} characters: copy the document to read it all.`,
+      copy: "Copy document",
+      copied: "Document copied",
+      copyFailed: (message: string) => `Could not copy the document: ${message}`,
     },
   },
   selectPrompt: "Select a connection or create a new one",
