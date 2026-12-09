@@ -184,6 +184,9 @@ export function tokenize(sql: string, dialect: Dialect): Token[] {
   const mysql = dialect === "mySql";
   const pg = dialect === "postgres";
   const sqlite = dialect === "sqlite";
+  // ClickHouse: backslash escapes in every quote, `"` quotes an identifier, and `#` / `#!`
+  // start a line comment (`# ` as well). Nested block comments are Task 11's to settle.
+  const ch = dialect === "clickHouse";
   const n = sql.length;
   let i = 0;
 
@@ -216,7 +219,7 @@ export function tokenize(sql: string, dialect: Dialect): Token[] {
       while (j < n && sql[j] !== "\n") j++;
       push("lineComment", i, j);
       i = j;
-    } else if (c === "#" && mysql) {
+    } else if (c === "#" && (mysql || (ch && (next === " " || next === "!" || i + 1 >= n)))) {
       let j = i + 1;
       while (j < n && sql[j] !== "\n") j++;
       push("lineComment", i, j);
@@ -242,18 +245,18 @@ export function tokenize(sql: string, dialect: Dialect): Token[] {
       const prev = out[out.length - 1];
       const eString =
         pg && prev?.kind === "word" && prev.to === i && prev.to - prev.from === 1 && /[eE]/.test(sql[prev.from]);
-      const [end, closed] = quoted(i, "'", mysql || eString);
+      const [end, closed] = quoted(i, "'", mysql || ch || eString);
       if (eString) {
         out.pop();
         push("string", i - 1, end, closed);
       } else push("string", i, end, closed);
       i = end;
     } else if (c === '"') {
-      const [end, closed] = quoted(i, '"', mysql);
+      const [end, closed] = quoted(i, '"', mysql || ch);
       push(mysql ? "string" : "qident", i, end, closed);
       i = end;
     } else if (c === "`") {
-      const [end, closed] = quoted(i, "`", false);
+      const [end, closed] = quoted(i, "`", ch);
       push("qident", i, end, closed);
       i = end;
     } else if (c === "[" && sqlite) {

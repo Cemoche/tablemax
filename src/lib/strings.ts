@@ -182,6 +182,7 @@ export const strings = {
     mariaDb: "MariaDB",
     sqlite: "SQLite",
     sqlServer: "SQL Server",
+    clickHouse: "ClickHouse",
     mongoDb: "MongoDB",
     redis: "Redis",
   },

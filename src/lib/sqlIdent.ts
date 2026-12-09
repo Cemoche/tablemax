@@ -16,8 +16,18 @@ export function quoteIdent(dialect: Dialect, name: string): string {
       return `\`${name.split("`").join("``")}\``;
     case "sqlServer":
       return `[${name.split("]").join("]]")}]`;
+    case "clickHouse":
+      return `\`${clickHouseEscape(name).split("`").join("\\`")}\``;
   }
 }
+
+/**
+ * ClickHouse reads a quoted identifier like a string literal: a backslash starts an escape
+ * (`\\` is one backslash, a backslash before the quote is the quote), so the backslash is
+ * doubled BEFORE the quote is escaped. Mirror of `sql::quote_ident` for ClickHouse (docs:
+ * SQL reference, "Syntax": identifiers; the escapes are those of string literals).
+ */
+const clickHouseEscape = (s: string): string => s.split("\\").join("\\\\");
 
 /** `schema.name` quoted for the dialect; SQLite's `main` schema is omitted. */
 export function qualifiedName(dialect: Dialect, schema: string | null, name: string): string {
@@ -54,6 +64,9 @@ export function quoteString(d: Dialect, s: string): string {
       return `'${q}'`;
     case "sqlServer":
       return `N'${q}'`;
+    case "clickHouse":
+      // Backslash escapes (`\\`, `\'`); a doubled quote is not what the backend writes.
+      return `'${clickHouseEscape(s).split("'").join("\\'")}'`;
   }
 }
 
@@ -70,6 +83,8 @@ export function bytesLiteral(d: Dialect, hex: string): string {
       return `X'${hex}'`;
     case "sqlServer":
       return `0x${hex}`;
+    case "clickHouse":
+      return `unhex('${hex}')`;
   }
 }
 
@@ -86,10 +101,27 @@ export function firstRowsSql(dialect: Dialect, schema: string | null, name: stri
       return `SELECT * FROM ${table} LIMIT ${n};`;
     case "sqlServer":
       return `SELECT TOP ${n} * FROM ${table};`;
+    case "clickHouse":
+      return `SELECT * FROM ${table} LIMIT ${n};`;
   }
 }
 
 const words = (s: string) => new Set(s.trim().split(/\s+/));
+
+/**
+ * ClickHouse reserves almost nothing, but a bare identifier spelled like one of the keywords
+ * below breaks a clause (`select`, `format`, `final`…): quote it. A conservative list, since
+ * quoting a harmless name is free.
+ */
+export const CLICKHOUSE_RESERVED = words(`
+  ALL ALTER AND ANTI ANY ARRAY AS ASC ASOF BETWEEN BOTH BY CASE CAST CLUSTER COLLATE CREATE
+  CROSS CUBE CURRENT DATABASE DELETE DESC DESCRIBE DISTINCT DROP ELSE END EXCEPT EXISTS EXPLAIN
+  FALSE FETCH FINAL FIRST FOR FORMAT FROM FULL GLOBAL GRANT GROUP HAVING IF ILIKE IN INF INNER
+  INSERT INTERSECT INTERVAL INTO IS JOIN KILL LEADING LEFT LIKE LIMIT NAN NATURAL NOT NULL
+  OFFSET ON OPTIMIZE OR ORDER OUTER OVER PARTITION PREWHERE PRIMARY RIGHT ROLLUP SAMPLE SELECT
+  SEMI SET SETTINGS SHOW SYSTEM TABLE TABLES THEN TOP TOTALS TRAILING TRUE TRUNCATE UNION
+  UPDATE USE USING VALUES VIEW WATCH WHEN WHERE WINDOW WITH
+`);
 
 /*
  * Reserved words: an identifier spelled like one of these must be quoted. Only the truly
@@ -166,6 +198,7 @@ const RESERVED: Record<Dialect, Set<string>> = {
     TSEQUAL UNION UNIQUE UNPIVOT UPDATE UPDATETEXT USE USER VALUES VARYING VIEW WAITFOR WHEN
     WHERE WHILE WITH WITHIN WRITETEXT
   `),
+  clickHouse: CLICKHOUSE_RESERVED,
 };
 
 export const isReservedWord = (dialect: Dialect, word: string): boolean =>

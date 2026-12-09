@@ -18,6 +18,7 @@ import { isModalOpen, matchCombination, matchShortcut } from "../../lib/shortcut
 import { strings } from "../../lib/strings";
 import { useResolvedDark } from "../../lib/theme";
 import { onModalOpen } from "../../lib/useModalFocus";
+import { ClickHouse } from "./clickhouseDialect";
 import { registerEditorCommands } from "./editorCommands";
 import { type Statement, delimiterAt, splitStatements, statementAt } from "./splitStatements";
 import { isComment, tokenize } from "./sqlLexer";
@@ -76,12 +77,14 @@ export const DIALECTS: Record<Dialect, SQLDialect> = {
   mySql: MySQL,
   sqlite: SQLite,
   sqlServer: MSSQL,
+  clickHouse: ClickHouse,
 };
 const FORMAT_LANGUAGE = {
   postgres: "postgresql",
   mySql: "mysql",
   sqlite: "sqlite",
   sqlServer: "transactsql",
+  clickHouse: "clickhouse",
 } as const satisfies Record<Dialect, string>;
 
 type Formatter = (typeof import("sql-formatter"))["format"];

@@ -166,11 +166,18 @@ function boolLiteral(d: Dialect, v: boolean): string {
   switch (d) {
     case "postgres":
     case "mySql":
+    case "clickHouse": // `true` / `false` are ClickHouse's Bool literals
       return v ? "TRUE" : "FALSE";
     case "sqlite":
     case "sqlServer":
       return v ? "1" : "0";
   }
+}
+
+/** NaN / Infinity: ClickHouse spells them `nan`, `inf`, `-inf`; the others have no such literal. */
+function nonFiniteLiteral(d: Dialect, v: number): string {
+  if (d !== "clickHouse") return quoteString(d, String(v));
+  return Number.isNaN(v) ? "nan" : v > 0 ? "inf" : "-inf";
 }
 
 /**
@@ -186,11 +193,13 @@ function sqlLiteral(d: Dialect, c: CellValue): string {
       return boolLiteral(d, c.v);
     case "int":
     case "float":
-      return Number.isFinite(c.v) ? String(c.v) : quoteString(d, String(c.v));
+      return Number.isFinite(c.v) ? String(c.v) : nonFiniteLiteral(d, c.v);
     case "bytes":
       return bytesLiteral(d, c.v.hexPreview);
-    case "text":
     case "bigInt":
+      // ClickHouse: bare digits, so an Int128 / UInt256 keeps every digit whatever the column.
+      return d === "clickHouse" && /^-?\d+$/.test(c.v) ? c.v : quoteString(d, c.v);
+    case "text":
     case "decimal":
     case "json":
     case "temporal":

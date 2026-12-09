@@ -3,6 +3,7 @@ import * as ipc from "../lib/ipc";
 import { strings } from "../lib/strings";
 import type { Capabilities, ConnectionConfig, WorkspaceInfo } from "../lib/types";
 import { useConnections } from "./connections";
+import { useFlags } from "./flags";
 import { type DiagramGraph, useDiagramGraphs } from "./diagramGraphs";
 import { useGridViews } from "./gridViews";
 import { usePendingChanges } from "./pendingChanges";
@@ -1349,7 +1350,7 @@ test("capability mirrors: structure editing follows STRUCTURE_EDITING, never on 
     expect(sqlCapabilities(d).structureEditing).toBe(STRUCTURE_EDITING[d]);
     expect(capabilitiesOf({ dialect: d, capabilities: undefined }).structureEditing).toBe(STRUCTURE_EDITING[d]);
   }
-  expect(Object.keys(STRUCTURE_EDITING).sort()).toEqual(["mySql", "postgres", "sqlServer", "sqlite"]);
+  expect(Object.keys(STRUCTURE_EDITING).sort()).toEqual(["clickHouse", "mySql", "postgres", "sqlServer", "sqlite"]);
   expect(documentCapabilities.structureEditing).toBe(false);
 });
 
@@ -1554,4 +1555,62 @@ test("the graph a diagram tab read is dropped with the tab, on every way it clos
   await useWorkspaces.getState().openWorkspace("c1");
   expect(ws().tabs).toEqual([]);
   expect(keptIds()).toEqual([]);
+});
+
+// ---- ClickHouse (plan 2026-12-08 ClickHouse, Task 10) ----
+
+test("clickhouse_capabilities_mirror_rust", () => {
+  // `driver::capabilities(ClickHouse)`: an allowlist of `sqlEditor`, `ddl` and `throughput`.
+  const expected: Capabilities = {
+    keyValue: false,
+    sqlEditor: true,
+    gridEditing: false,
+    routines: false,
+    ddl: true,
+    foreignKeys: false,
+    documents: false,
+    databaseSwitch: false,
+    throughput: true,
+    structureEditing: false,
+    boards: false,
+    diagrams: false,
+    users: false,
+    processes: false,
+  };
+  expect(sqlCapabilities("clickHouse")).toEqual(expected);
+  expect(STRUCTURE_EDITING.clickHouse).toBe(false);
+  expect(Object.keys(sqlCapabilities("clickHouse")).sort()).toEqual(Object.keys(sqlCapabilities("postgres")).sort());
+});
+
+test("default_schema_clickhouse", () => {
+  expect(defaultSchema("clickHouse", ["default", "shop", "system"], "shop")).toBe("shop");
+  expect(defaultSchema("clickHouse", ["default", "system"], "shop")).toBe("default");
+  expect(defaultSchema("clickHouse", ["system", "zz"], null)).toBe("system");
+  expect(defaultSchema("clickHouse", [], null)).toBeNull();
+});
+
+test("a ClickHouse workspace offers nothing without the clickhouse flag (restored or not)", async () => {
+  useConnections.setState({ items: [cfg({ kind: "clickHouse", port: 8123 })] });
+  vi.mocked(ipc.workspaceOpen).mockResolvedValue(
+    info({ dialect: "clickHouse", capabilities: sqlCapabilities("clickHouse") }),
+  );
+  await useWorkspaces.getState().openWorkspace("c1");
+  const w = useWorkspaces.getState().workspaces[0];
+  const none = Object.values(capabilitiesOf(w)).every((v) => v === false);
+  // Flag off (the store default): every capability off, no query tab opened.
+  useFlags.setState({ clickhouse: false });
+  expect(none).toBe(true);
+  expect(capabilitiesOf(w).sqlEditor).toBe(false);
+  expect(capabilitiesOf({ dialect: "clickHouse", kind: "clickHouse", capabilities: undefined }).sqlEditor).toBe(false);
+  useWorkspaces.getState().openQueryTab(w.id);
+  expect(useWorkspaces.getState().workspaces[0].tabs).toHaveLength(0);
+  // Flag on: the reported capabilities, and a restored workspace falls back to the allowlist.
+  useFlags.setState({ clickhouse: true });
+  onTestFinished(() => useFlags.setState({ clickhouse: false }));
+  expect(capabilitiesOf(w)).toEqual(sqlCapabilities("clickHouse"));
+  expect(capabilitiesOf({ dialect: "clickHouse", kind: "clickHouse", capabilities: undefined })).toEqual(
+    sqlCapabilities("clickHouse"),
+  );
+  useWorkspaces.getState().openQueryTab(w.id);
+  expect(useWorkspaces.getState().workspaces[0].tabs).toHaveLength(1);
 });

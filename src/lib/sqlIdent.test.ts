@@ -132,3 +132,23 @@ test("bytesLiteral per dialect", () => {
   expect(bytesLiteral("mySql", "00ff")).toBe("X'00ff'");
   expect(bytesLiteral("sqlite", "00ff")).toBe("X'00ff'");
 });
+
+test("quote_ident_and_literals_clickhouse", () => {
+  // Same examples as `quote_ident_clickhouse` of sql.rs (Task 3): backslash escapes.
+  expect(quoteIdent("clickHouse", "we`ird\\x")).toBe("`we\\`ird\\\\x`");
+  expect(quoteIdent("clickHouse", "plain")).toBe("`plain`");
+  expect(quoteIdent("clickHouse", 'a"b')).toBe('`a"b`');
+  expect(qualifiedName("clickHouse", "db", "t")).toBe("`db`.`t`");
+  expect(quoteString("clickHouse", "it's a\\b")).toBe("'it\\'s a\\\\b'");
+  expect(quoteString("clickHouse", "")).toBe("''");
+  expect(bytesLiteral("clickHouse", "0aff")).toBe("unhex('0aff')");
+  expect(firstRowsSql("clickHouse", "db", "t", 5)).toBe("SELECT * FROM `db`.`t` LIMIT 5;");
+});
+
+test("reserved_words_clickhouse", () => {
+  for (const w of ["select", "FORMAT", "final", "prewhere", "settings"]) expect(isReservedWord("clickHouse", w), w).toBe(true);
+  expect(isReservedWord("clickHouse", "events")).toBe(false);
+  expect(quoteIdentIfNeeded("clickHouse", "format")).toBe("`format`");
+  expect(quoteIdentIfNeeded("clickHouse", "Events_2")).toBe("Events_2");
+  expect(quoteIdentIfNeeded("clickHouse", "a-b")).toBe("`a-b`");
+});

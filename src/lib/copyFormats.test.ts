@@ -289,3 +289,36 @@ describe("INSERT quoting per engine (Copy rows as INSERT)", () => {
     );
   });
 });
+
+describe("clickhouse", () => {
+  test("insert_copy_clickhouse", () => {
+    const out = toInsert("clickHouse", { schema: "db", name: "we`ird" }, ["a", "b", "c", "d", "e", "f", "g", "h"], [
+      [
+        T("it's \\ here"),
+        { t: "bigInt", v: "340282366920938463463374607431768211455" },
+        { t: "bytes", v: { len: 2, hexPreview: "0aff" } },
+        N,
+        { t: "temporal", v: "2026-12-08 10:00:00.123" },
+        { t: "decimal", v: "1.10" },
+        { t: "bool", v: true },
+        { t: "float", v: Number.NEGATIVE_INFINITY },
+      ],
+      [T("[1,2]"), { t: "bigInt", v: "-5" }, N, N, N, N, { t: "bool", v: false }, { t: "float", v: Number.NaN }],
+    ]);
+    expect(out).toBe(
+      "INSERT INTO `db`.`we\\`ird` (`a`, `b`, `c`, `d`, `e`, `f`, `g`, `h`) VALUES " +
+        "('it\\'s \\\\ here', 340282366920938463463374607431768211455, unhex('0aff'), NULL, " +
+        "'2026-12-08 10:00:00.123', '1.10', TRUE, -inf);\n" +
+        "INSERT INTO `db`.`we\\`ird` (`a`, `b`, `c`, `d`, `e`, `f`, `g`, `h`) VALUES " +
+        "('[1,2]', -5, NULL, NULL, NULL, NULL, FALSE, nan);",
+    );
+  });
+  test("a bigInt that is not digits stays a string; a truncated row is skipped", () => {
+    expect(toInsert("clickHouse", { schema: null, name: "t" }, ["a"], [[{ t: "bigInt", v: "1e5" }]])).toBe(
+      "INSERT INTO `t` (`a`) VALUES ('1e5');",
+    );
+    expect(
+      toInsert("clickHouse", { schema: null, name: "t" }, ["a"], [[{ t: "longText", v: { preview: "x", len: 9 } }]]),
+    ).toContain("row 1 skipped");
+  });
+});
