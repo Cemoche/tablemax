@@ -42,7 +42,8 @@ pnpm demo:db                   # seeds a demo database and registers demo connec
 scripts/test-dbs.sh up|down|env  # test containers; `env` prints the TABLEMAX_TEST_* exports
 TABLEMAX_TEST_SQLSERVER=1 pnpm test:rust   # the same with SQL Server (on demand: about 2 GB of RAM)
 pnpm test:hooks                # tests of the Claude Code hooks
-bash scripts/check-no-secrets.sh   # no token or private key in tracked files
+bash scripts/check-no-secrets.sh   # no secret or personal data in tracked files (also --uncommitted, --commits <range>)
+bash scripts/test-check-no-secrets.sh   # tests of that check
 ```
 
 Two checkouts running `pnpm test:rust` at the same time need their own compose project
@@ -89,8 +90,13 @@ works by hand.
   `revert`/`am` on a `main`/`master` checkout of this repo (gitignored files excepted);
   `.claude/settings.json` asks before `git push` and GitHub writes (`gh issue create|edit`,
   `gh pr create|edit|merge`) and denies force pushes, pushes to `main` and
-  `gh pr merge --admin`; CI runs on every PR (open one, a draft is fine, to get CI on a branch) and on every push to `main`. No branch protection is configured on
-  GitHub yet, so GitHub itself enforces nothing.
+  `gh pr merge --admin`; the `check-secrets.sh` hook blocks a `git commit` or `git push`
+  that would record or publish a secret (see Security below); CI runs on every PR (open one,
+  a draft is fine, to get CI on a branch) and on every push to `main`. On GitHub: a ruleset on
+  `main` (changes only through a pull request, squash merge only, no force push, no deletion;
+  no required approval and no required status check), secret scanning with push protection,
+  Dependabot alerts, private vulnerability reporting (`SECURITY.md`), and a maintainer's
+  approval before any workflow run of an outside contributor. Never change these settings.
 - New issue from a description: **`/new-issue <text>`**, or just describe the bug, fix or
   feature and ask to file it (form sections, labels, size, duplicate check, preview, board).
 - Plans to issues: **`/plan-to-issues <plan-file> [--dry-run] [--assign-me]`** (one issue per
@@ -124,6 +130,20 @@ Small commits, local until you push the branch. Stage files by name (no `git add
 - Committed files hold no real token or password. The test passwords `tablemax`,
   `tunnel-pass`, `fixture-pass` and `Tablemax-test-1` (SQL Server, which refuses a simpler
   one) are fake and documented; generated keys and certs go to `.test-secrets/` (gitignored).
+- Nothing personal in a commit, PR, issue or comment: no home directory path (write
+  `/home/demo/`), no personal or work mail address (`example.com`, `.test`), no machine name.
+- The secret guard, three layers on the same rules (`scripts/check-no-secrets.sh`: private
+  keys, provider tokens, JWTs, URLs with a non-test password, home paths, mail addresses;
+  `.gitleaks.toml`: gitleaks' default rules): the `check-secrets.sh` hook before a commit or
+  push, the Hygiene job on the tree AND on every commit of the PR (a value added then removed
+  still fails: it stays in the public history), and GitHub's push protection for provider
+  tokens. Test material that is fake by construction: build it at run time, or list the file
+  with its SHA-256 and the reason in `scripts/check-no-secrets.files` (a single fake line:
+  `scripts/check-no-secrets.allow`; gitleaks: one rule + exact path + exact value in
+  `.gitleaks.toml`). Every exception is reviewed in the PR.
+- When the hook, CI or push protection refuses: remove the value; if it was real, rotate it
+  at once (it is leaked). Never bypass, split the string, or mark it allowed to get through;
+  a commit already pushed cannot be fixed by a new commit: tell the owner.
 
 ## Superpowers plugin
 
