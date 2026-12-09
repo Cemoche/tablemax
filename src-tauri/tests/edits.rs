@@ -2218,7 +2218,10 @@ async fn localized_schema_change_errors_invalidate_cached_table_info() {
             Dialect::MySql => Some("42S22"),
             _ => None,
         };
-        assert_eq!(e.code.as_deref(), want, "{k:?}: {}", e.message);
+        assert_eq!(e.sqlstate.as_deref(), want, "{k:?}: {}", e.message);
+        if fx.d() == Dialect::MySql {
+            assert_eq!(e.code, Some(1054), "{k:?}");
+        }
         if fx.d() == Dialect::MySql {
             assert!(
                 !e.message.to_ascii_lowercase().contains("unknown"),

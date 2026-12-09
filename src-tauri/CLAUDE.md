@@ -37,12 +37,29 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   `Session::stream_rows` (file exports): every row of one statement, values whole (bytes
   too), sent in `RowBatch`es of `STREAM_BATCH_ROWS` through a bounded channel; reads only,
   cancellable, and a reader that goes away stops the read on the server.
+  `bulk.rs` + `Session::insert_batches` (file imports; no command reaches it yet): rows from
+  a bounded channel written by multi-row `INSERT`s in one transaction, all or nothing.
+  Values are always bound parameters, names quoted (`sql.rs`), a NUL byte in a name
+  refused; batches bounded in rows and bytes (`BulkBatcher`, enforced), statements by the
+  server's own limits (parameters, `max_allowed_packet`); a failed statement is rolled
+  back, then replayed row by row in a transaction that is never kept, to name the line;
+  cancel by flag or `canceller()`; an interrupted `COMMIT` or a rollback that could not
+  be confirmed (the connection is then dropped at once and nothing more is sent on it)
+  are the errors with an unknown outcome (`bulk::outcome_unknown`); messages are cut to
+  `MAX_MESSAGE_BYTES` (a database quotes the value it refuses). MySQL / MariaDB: only a
+  base table on a transactional engine without an `INSERT` trigger (fails closed). The
+  caller applies safe mode first.
   `accounts/`: users, roles and privileges, read only (`list_accounts`, `account_detail`
   dispatch by dialect to `postgres.rs` / `mysql.rs`; every statement in the file's
   `ALL_SQL`, tested to be a read that never names a password or hash column nor reads
   `*`: `accounts::secrets_in`, `safety::star_outside_count`).
 - `ssh/` — tunnels with russh (`tunnel.rs`), `~/.ssh/config` aliases (`config.rs`),
-  host key checks (`known_hosts.rs`).
+  host key checks (`known_hosts.rs`), MongoDB's loopback end of a tunnel (`socks.rs`).
+  A tunnel is never a forwarder on a local port (#151, see "Loopback listeners").
+- `relay.rs` — the connections to a server that the app opens itself (`Route`: over TCP
+  to count the bytes, or on an SSH channel) and the one-connection relay MySQL needs
+  (`OneShot`); `peer.rs` — whether a loopback connection comes from this process;
+  `traffic.rs` — byte counters of a workspace.
 - `import/` — connection import from other tools' exports (`tableplus.rs`, `rncryptor.rs`);
   parsed secrets stay in memory in the backend only.
 - `transfer/` — file export and import (plan `2026-12-08-tablemax-import-export-01.md`):
@@ -128,6 +145,42 @@ A new command = function in `commands.rs` + entry in `tauri::generate_handler!` 
   `HeldSecret` in `manager.rs`, `SshAuthMaterial` in `ssh/tunnel.rs`) and a test proving it.
 - Secrets are read from the keyring right before connecting; they are never written to
   `app.db` or any file.
+
+## Loopback listeners
+
+A port on `127.0.0.1` can be dialed by any local process and by other local users: one
+that forwards what connects to it is a way into the server's network (through SSH, the
+network behind the SSH server). So:
+
+- Prefer no listener: give the driver a stream (`relay::Route::connect`, as PostgreSQL does).
+- A driver that only dials TCP gets a `relay::OneShot` per connection; never a listener
+  that outlives the connection attempt.
+- A driver that dials whenever it wants (MongoDB) goes through `ssh::socks`, which also
+  asks every connection for a secret of this process.
+- Every such listener serves a connection only after `peer::is_this_process` said its
+  other end is a socket of this process, drops the others unread and fails closed when
+  the check cannot be made.
+- Bind such a listener with `TcpSocket` (no `SO_REUSEADDR`), never `TcpListener::bind`.
+
+What these rules do not cover (say it again in a PR that touches them):
+
+- MongoDB through SSH keeps a loopback port open for the life of the tunnel; its secret
+  crosses loopback in clear text (readable with packet capture rights, e.g. `CAP_NET_RAW`).
+- The origin check names the process, not the code in it: a socket that another process
+  shares with this one passes it. On Linux the app sits on the session bus (tao creates a
+  `gtk::Application`), and D-Bus messages can carry descriptors, so a SAME-USER process
+  could keep its socket inside the app's descriptor table and pass the check on a MySQL
+  relay if it also wins the race for the port (not demonstrated; it cannot be done from
+  another user; the robust fix is a MySQL driver that accepts a stream). An external
+  program (`pg_dump`, a helper process) can therefore not use these listeners as they are.
+- A PostgreSQL consumer that stops reading stalls every channel of its tunnel, cancel
+  requests included (they share one SSH session).
+- `SshTunnel::close()` aborts no forwarding task: it relies on the SSH session ending,
+  which ends every channel.
+- Windows and macOS: the check and the relay run in CI's unit tests there
+  (`peer::tests`, `relay::tests`); a real driver never went through sshd there. On
+  Windows the listeners are not bound with `SO_EXCLUSIVEADDRUSE`.
+- A program that keeps connecting to such a port slows the driver's connection down.
 
 ## TLS
 

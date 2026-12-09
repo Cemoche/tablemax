@@ -460,14 +460,14 @@ const SCHEMA_CHANGE_STATES: [&str; 7] = [
 
 /// A failed change whose error hints that the table's metadata is stale (a column or
 /// table that no longer exists): the cached `TableInfo` should be re-read. Read from the
-/// server's SQLSTATE when it gave one (`AppError::code`: its message may be in another
+/// server's SQLSTATE when it gave one (`AppError::sqlstate`: its message may be in another
 /// language), else from the message (SQLite and SQL Server answer in English).
 pub fn suggests_schema_change(e: &AppError) -> bool {
     if e.kind != ErrorKind::Query {
         return false;
     }
-    if let Some(code) = &e.code {
-        return SCHEMA_CHANGE_STATES.contains(&code.as_str());
+    if let Some(state) = &e.sqlstate {
+        return SCHEMA_CHANGE_STATES.contains(&state.as_str());
     }
     let m = e.message.to_ascii_lowercase();
     [
@@ -1743,10 +1743,10 @@ mod tests {
             ("42S02", "La table 'db.t' n'existe pas"),
             ("3F000", "le schéma « s » n'existe pas"),
         ] {
-            assert!(suggests_schema_change(&q(m).with_code(code)), "{code}");
+            assert!(suggests_schema_change(&q(m).with_sqlstate(code)), "{code}");
         }
         for (code, m) in [("23505", "relation does not exist"), ("22001", "x")] {
-            assert!(!suggests_schema_change(&q(m).with_code(code)), "{code}");
+            assert!(!suggests_schema_change(&q(m).with_sqlstate(code)), "{code}");
         }
         assert!(!suggests_schema_change(&AppError::new(
             ErrorKind::ConnectionLost,

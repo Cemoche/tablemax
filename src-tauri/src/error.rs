@@ -29,11 +29,16 @@ pub struct AppError {
     /// Serialized only when set, so every other error keeps the `{kind, message}` shape.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
-    /// The server's code for the error, when it gave one: PostgreSQL and MySQL / MariaDB
-    /// SQLSTATE (`42703`, `42S22`). Read by the backend only (messages may be localized);
-    /// never serialized.
+    /// The server's own error number, where a driver keeps it (MySQL / MariaDB: 1142
+    /// "command denied"…). For the backend only: the message is in the server's language
+    /// (`lc_messages`), the number is not. Never serialized.
     #[serde(skip)]
-    pub code: Option<String>,
+    pub code: Option<u16>,
+    /// The server's SQLSTATE, where a driver keeps it (PostgreSQL `42703`, MySQL / MariaDB
+    /// `42S22`): like `code`, readable whatever the language of the message. Never
+    /// serialized.
+    #[serde(skip)]
+    pub sqlstate: Option<String>,
 }
 
 impl AppError {
@@ -43,11 +48,17 @@ impl AppError {
             message: message.into(),
             host: None,
             code: None,
+            sqlstate: None,
         }
     }
 
-    pub fn with_code(mut self, code: impl Into<String>) -> Self {
-        self.code = Some(code.into());
+    pub fn with_code(mut self, code: u16) -> Self {
+        self.code = Some(code);
+        self
+    }
+
+    pub fn with_sqlstate(mut self, sqlstate: impl Into<String>) -> Self {
+        self.sqlstate = Some(sqlstate.into());
         self
     }
 
@@ -70,6 +81,13 @@ mod tests {
             serde_json::to_string(&plain).unwrap(),
             r#"{"kind":"auth","message":"password required"}"#
         );
+        // A server's error number stays in the backend.
+        let numbered = AppError::new(ErrorKind::Auth, "password required").with_code(1045);
+        assert_eq!(numbered.code, Some(1045));
+        assert_eq!(
+            serde_json::to_string(&numbered).unwrap(),
+            r#"{"kind":"auth","message":"password required"}"#
+        );
         let hk = AppError::new(ErrorKind::HostKeyUnknown, "SHA256:x").with_host("db.example:2222");
         assert_eq!(
             serde_json::to_string(&hk).unwrap(),
@@ -78,9 +96,11 @@ mod tests {
     }
 
     #[test]
-    fn code_is_never_serialized() {
-        let e = AppError::new(ErrorKind::Query, "x").with_code("42703");
-        assert_eq!(e.code.as_deref(), Some("42703"));
+    fn sqlstate_is_never_serialized() {
+        let e = AppError::new(ErrorKind::Query, "x")
+            .with_code(1054)
+            .with_sqlstate("42S22");
+        assert_eq!((e.code, e.sqlstate.as_deref()), (Some(1054), Some("42S22")));
         assert_eq!(
             serde_json::to_string(&e).unwrap(),
             r#"{"kind":"query","message":"x"}"#
