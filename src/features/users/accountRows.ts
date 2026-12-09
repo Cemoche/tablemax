@@ -12,13 +12,16 @@ import type {
   RoleGrant,
   Via,
 } from "../../lib/types";
+import { keyLabel, visibleText } from "../keys/keyLabel";
 
 // What the Users and Privileges dialog shows of the server's answers. Everything here is the
 // server's data (account names, hosts, attribute keys and values, error messages): it is
 // read field by field into new objects (a key the wire types do not name is never kept, so
-// it can be neither drawn nor copied), bounded, and shown as inert text. An identity is its
-// two parts as the wire gives them (`name`, `host`); a label is display only and is never
-// parsed back.
+// it can be neither drawn nor copied), bounded, and shown as inert text through the shared
+// label helper for untrusted names (`keyLabel` / `visibleText` of features/keys: characters
+// nobody can see or that reorder the text are written `\xHH`, a text over 256 units is its
+// start, its length and a fingerprint). An identity is its two parts as the wire gives them
+// (`name`, `host`); a label is display only and is never parsed back.
 
 const S = strings.users;
 
@@ -34,33 +37,8 @@ export const MAX_PRIVILEGE_ROWS = 5000;
 export const MAX_ROLE_GRANTS = 5000;
 /** Limitation notes kept of one answer. */
 const MAX_LIMITATIONS = 16;
-/** A name, a host or an attribute key longer than this (UTF-16 units) is shown cut. */
-export const LABEL_MAX = 256;
-/** The same for an attribute value. */
-export const VALUE_MAX = 1024;
-/** The same for an error message. */
+/** An error message longer than this (UTF-16 units) is shown cut. */
 export const MESSAGE_MAX = 1000;
-
-// Code points nobody can see, that reorder the text around them or that cannot be told from a
-// plain space: controls, format characters (zero-width, bidirectional overrides and isolates,
-// soft hyphen, BOM, tags), line and paragraph separators, private use, unassigned, lone
-// surrogates, everything a font ignores by default, and every space but U+0020.
-const HIDDEN = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Co}\p{Cn}\p{Cs}\p{Default_Ignorable_Code_Point}]|(?! )\p{Zs}/gu;
-/** Spaces at the ends cannot be seen either. */
-const EDGE_SPACES = /^ +| +$/g;
-
-const escaped = (char: string) => `\\u{${(char.codePointAt(0) ?? 0).toString(16).toUpperCase()}}`;
-
-/**
- * `text` with every character that cannot be seen or told apart written `\u{HEX}`, so that a
- * name reads as what it is (no reordering, no hidden part). Display only.
- *
- * A local helper: `src/lib` has none yet (the Redis key sidebar brings a `keyLabel` of its
- * own, tied to the escaped form of Redis keys).
- */
-export function shownText(text: string): string {
-  return text.replace(HIDDEN, escaped).replace(EDGE_SPACES, (run) => escaped(" ").repeat(run.length));
-}
 
 /** The first `max` units of `text` at most, never half of a surrogate pair. */
 function head(text: string, max: number): string {
@@ -69,26 +47,24 @@ function head(text: string, max: number): string {
   return text.slice(0, last >= 0xd800 && last <= 0xdbff ? max - 1 : max);
 }
 
-/** `shownText` of at most `max` units of `text`; a longer one is its start and its length. */
-export function cutText(text: string, max: number): string {
-  return text.length <= max ? shownText(text) : S.cut(shownText(head(text, max)), text.length);
-}
-
-/** An error message as one line of inert text, bounded. */
+/**
+ * An error message as one line of inert text, bounded: the shared `visibleText` of the key
+ * sidebar (hidden and reordering characters written out), cut at `MESSAGE_MAX`.
+ */
 export function shownMessage(message: string): string {
   const line = head(message, MESSAGE_MAX * 4).replace(/\s+/g, " ").trim();
-  if (line.length <= MESSAGE_MAX && message.length <= MESSAGE_MAX * 4) return shownText(line);
-  return S.cut(shownText(head(line, MESSAGE_MAX)), message.length);
+  if (line.length <= MESSAGE_MAX && message.length <= MESSAGE_MAX * 4) return visibleText(line);
+  return S.cut(visibleText(head(line, MESSAGE_MAX)), message.length);
 }
 
 /** The name part of an identity as shown; an empty name (MySQL's anonymous account) says so. */
 export function shownName(a: AccountRef): string {
-  return a.name === "" ? S.anonymous : cutText(a.name, LABEL_MAX);
+  return a.name === "" ? S.anonymous : keyLabel(a.name);
 }
 
 /** The host part as shown; null when the identity has none. */
 export function shownHost(a: AccountRef): string | null {
-  return a.host === null ? null : cutText(a.host, LABEL_MAX);
+  return a.host === null ? null : keyLabel(a.host);
 }
 
 /** `name@host`, or `name` for an identity without a host. A label: never parsed back. */
@@ -109,12 +85,12 @@ function own<T extends object>(table: T, key: string): T[keyof T] | undefined {
 
 /** "User" / "Role"; a kind this version does not know is shown as it came. */
 export function kindLabel(kind: string): string {
-  return own(S.kind, kind) ?? cutText(kind, LABEL_MAX);
+  return own(S.kind, kind) ?? keyLabel(kind);
 }
 
 /** The note of a limitation; one this version does not know is named by its key. */
 export function limitationNote(limitation: string): string {
-  return own(S.limitation, limitation) ?? S.limitationOther(cutText(limitation, LABEL_MAX));
+  return own(S.limitation, limitation) ?? S.limitationOther(keyLabel(limitation));
 }
 
 /**
@@ -151,16 +127,16 @@ const BOOLEAN_ATTRIBUTES: ReadonlySet<string> = new Set([
  * The General tab's rows. The label of a known key comes from `strings.users.attribute`; an
  * unknown key is shown as it came (never dropped, never looked up in inherited properties).
  * A known boolean reads "Yes" / "No"; a value left out reads "—"; anything else is the
- * server's text, bounded.
+ * server's text, as a label (`keyLabel`).
  */
 export function attributeRows(attrs: readonly AccountAttribute[]): { label: string; value: string }[] {
   return attrs.map(({ key, value }) => {
-    const label = own(S.attribute, key) ?? (key === "" ? S.none : cutText(key, LABEL_MAX));
+    const label = own(S.attribute, key) ?? (key === "" ? S.none : keyLabel(key));
     if (value === null || value === "") return { label, value: S.none };
     if (BOOLEAN_ATTRIBUTES.has(key) && (value === "true" || value === "false")) {
       return { label, value: value === "true" ? S.yes : S.no };
     }
-    return { label, value: cutText(value, VALUE_MAX) };
+    return { label, value: keyLabel(value) };
   });
 }
 

@@ -1681,7 +1681,7 @@ export const strings = {
     no: "No",
     /** A value the server left out: not applicable, or unlimited. */
     none: "—",
-    /** A name or value longer than the dialog shows: its start, then this. */
+    /** An error message longer than the dialog shows: its start, then its length. */
     cut: (start: string, length: number) => `${start}… (${length.toLocaleString("en-US")} characters)`,
     /** Labels of the attribute keys (plan, Global Constraints); an unknown key is shown as it came. */
     attribute: {

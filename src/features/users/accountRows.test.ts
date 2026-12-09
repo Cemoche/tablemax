@@ -1,15 +1,14 @@
 import { expect, test } from "vitest";
 import { strings } from "../../lib/strings";
 import type { AccountSummary } from "../../lib/types";
+import { LABEL_MAX, fingerprint } from "../keys/keyLabel";
 import {
-  LABEL_MAX,
   MAX_ACCOUNTS,
   MAX_ATTRIBUTES,
   MAX_PRIVILEGE_ROWS,
   MESSAGE_MAX,
   accountLabel,
   attributeRows,
-  cutText,
   filterAccounts,
   kindLabel,
   limitationNote,
@@ -20,7 +19,6 @@ import {
   shownHost,
   shownMessage,
   shownName,
-  shownText,
   typeAheadIndex,
 } from "./accountRows";
 
@@ -98,7 +96,7 @@ test("an attribute key is never looked up in inherited properties: __proto__, co
   expect(kindLabel("role")).toBe(S.kind.role);
   expect(limitationNote("ownAccountOnly")).toBe(S.limitation.ownAccountOnly);
   // A key made of hidden characters, or an empty one, is still a visible row.
-  expect(attributeRows([{ key: "a‮b", value: "1" }])[0].label).toBe("a\\u{202E}b");
+  expect(attributeRows([{ key: "a\u202Eb", value: "1\u200B" }])[0]).toEqual({ label: "a\\xe2\\x80\\xaeb", value: "1\\xe2\\x80\\x8b" });
   expect(attributeRows([{ key: "", value: "1" }])[0].label).toBe(S.none);
 });
 
@@ -126,42 +124,45 @@ test("same_account compares both parts exactly", () => {
   expect(sameAccount(null, null)).toBe(false);
 });
 
-test("hidden_characters_are_written_out: controls, bidirectional and zero-width characters cannot hide or reorder a name", () => {
+test("hidden_characters_are_written_out: names, hosts, keys and values go through the shared label helper (keyLabel)", () => {
+  const name = (text: string) => shownName({ name: text, host: null });
   // A right-to-left override would show "admin" for another name.
-  expect(shownText("‮nimda")).toBe("\\u{202E}nimda");
-  expect(shownText("ad​min")).toBe("ad\\u{200B}min");
-  expect(shownText("a\u0000b\u001Bc\u007F")).toBe("a\\u{0}b\\u{1B}c\\u{7F}");
-  expect(shownText("line\nbreak\ttab")).toBe("line\\u{A}break\\u{9}tab");
-  expect(shownText("⁦x⁩﻿")).toBe("\\u{2066}x\\u{2069}\\u{FEFF}");
+  expect(name("\u202Enimda")).toBe("\\xe2\\x80\\xaenimda");
+  expect(name("ad\u200Bmin")).toBe("ad\\xe2\\x80\\x8bmin");
+  expect(name("a\u0000b\u001Bc")).toBe("a\\x00b\\x1bc");
+  expect(name("line\nbreak")).toBe("line\\x0abreak");
   // A no-break space is not a space; spaces at the ends cannot be seen.
-  expect(shownText("a b")).toBe("a\\u{A0}b");
-  expect(shownText(" admin  ")).toBe("\\u{20}admin\\u{20}\\u{20}");
-  // A lone surrogate and a tag character.
-  expect(shownText("a\uD800b")).toBe("a\\u{D800}b");
-  expect(shownText("a\u{E0041}b")).toBe("a\\u{E0041}b");
+  expect(name("a\u00A0b")).toBe("a\\xc2\\xa0b");
+  expect(name(" admin  ")).toBe("\\x20admin\\x20\\x20");
   // Ordinary text is untouched: accents, other scripts, emoji, inner spaces, punctuation.
-  for (const plain of ["app", "Zoë Müller", "почта", "用户", "علي", "a b", "o'brien", `x"y<z>&`, "DOMAIN\\user", "🙂"]) {
-    expect(shownText(plain), plain).toBe(plain);
+  for (const plain of ["app", "Zo\u00EB M\u00FCller", "почта", "用户", "علي", "a b", "o'brien", `x"y<z>&`, "DOMAIN\\user", "🙂"]) {
+    expect(name(plain), plain).toBe(plain);
   }
-  // Nothing hidden is left in a label.
-  expect(accountLabel({ name: "‮evil", host: "‏%" })).toBe("\\u{202E}evil@\\u{200F}%");
+  // The host, an unknown kind and an unknown limitation alike: nothing hidden is left in a label.
+  expect(accountLabel({ name: "\u202Eevil", host: "\u200F%" })).toBe("\\xe2\\x80\\xaeevil@\\xe2\\x80\\x8f%");
+  expect(kindLabel("ro\u200Ble")).toBe("ro\\xe2\\x80\\x8ble");
+  expect(limitationNote("x\u202Ey")).toBe(S.limitationOther("x\\xe2\\x80\\xaey"));
 });
 
-test("long_text_is_cut: the start, then how long the whole is, never half a character", () => {
+test("long_text_is_cut: the start, the length and a fingerprint of the whole, in a bounded label", () => {
   const long = "n".repeat(LABEL_MAX + 50);
-  expect(cutText(long, LABEL_MAX)).toBe(S.cut("n".repeat(LABEL_MAX), LABEL_MAX + 50));
-  expect(cutText("n".repeat(LABEL_MAX), LABEL_MAX)).toBe("n".repeat(LABEL_MAX));
-  expect(shownName({ name: long, host: null })).toBe(S.cut("n".repeat(LABEL_MAX), long.length));
+  const cut = (text: string) => strings.keySidebar.longName(text.slice(0, LABEL_MAX), text.length, fingerprint(text));
+  expect(shownName({ name: long, host: null })).toBe(cut(long));
+  expect(shownName({ name: "n".repeat(LABEL_MAX), host: null })).toBe("n".repeat(LABEL_MAX));
+  expect(shownHost({ name: "x", host: long })).toBe(cut(long));
+  expect(attributeRows([{ key: long, value: long }])).toEqual([{ label: cut(long), value: cut(long) }]);
+  // Two long names with the same start still read differently.
+  expect(shownName({ name: `${long}a`, host: null })).not.toBe(shownName({ name: `${long}b`, host: null }));
   // A megabyte name costs a bounded label.
   const huge = "x".repeat(2_000_000);
-  expect(accountLabel({ name: huge, host: huge }).length).toBeLessThan(2 * LABEL_MAX + 100);
-  // The cut never leaves a lone surrogate.
-  const pair = "a".repeat(LABEL_MAX - 1) + "🙂" + "b";
-  expect(cutText(pair, LABEL_MAX)).toBe(S.cut("a".repeat(LABEL_MAX - 1), pair.length));
-  // An error message is one bounded line.
+  expect(accountLabel({ name: huge, host: huge }).length).toBeLessThan(2 * LABEL_MAX + 150);
+  // An error message is one bounded line, its hidden characters written out.
   expect(shownMessage("permission denied\n  for table\tuser")).toBe("permission denied for table user");
-  expect(shownMessage("e".repeat(50_000)).length).toBeLessThan(MESSAGE_MAX + 60);
-  expect(shownMessage("bad ‮ name")).toBe("bad \\u{202E} name");
+  expect(shownMessage("e".repeat(50_000))).toBe(S.cut("e".repeat(MESSAGE_MAX), 50_000));
+  expect(shownMessage("bad \u202E name")).toBe("bad \\xe2\\x80\\xae name");
+  // The cut never leaves half a character.
+  const pair = `${"a".repeat(MESSAGE_MAX - 1)}🙂b`;
+  expect(shownMessage(pair)).toBe(S.cut("a".repeat(MESSAGE_MAX - 1), pair.length));
 });
 
 test("type_ahead: a character goes to the next row that starts with it, a longer text narrows, the search wraps", () => {

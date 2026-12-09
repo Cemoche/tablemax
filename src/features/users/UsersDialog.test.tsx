@@ -6,7 +6,8 @@ import { strings } from "../../lib/strings";
 import { TIP_ATTR, TIP_OVERFLOW_ATTR } from "../../lib/tooltip";
 import type { AccountDetail, AccountList, AccountRef, AccountSummary } from "../../lib/types";
 import { expectModalFocus } from "../../test/modalFocus";
-import { LABEL_MAX, MAX_ACCOUNTS, MAX_PRIVILEGE_ROWS, MAX_SHOWN_ACCOUNTS } from "./accountRows";
+import { LABEL_MAX, fingerprint } from "../keys/keyLabel";
+import { MAX_ACCOUNTS, MAX_PRIVILEGE_ROWS, MAX_SHOWN_ACCOUNTS } from "./accountRows";
 import { UsersDialog } from "./UsersDialog";
 
 vi.mock("../../lib/ipc");
@@ -429,7 +430,7 @@ test("no_secret_is_shown_or_copied: a key the wire types do not name is nowhere 
 });
 
 test("copy_name_and_host: each part is copied exactly as the backend gave it, and the result is said", async () => {
-  const name = " odd‮name@with'quote ";
+  const name = " odd\u202Ename@with'quote ";
   vi.mocked(ipc.usersList).mockResolvedValue({ accounts: [summary(name, "c@d")], limitations: [] });
   const { user } = await open();
   await waitFor(() => expect(ipc.userDetail).toHaveBeenCalledWith("w1", { name, host: "c@d" }));
@@ -447,11 +448,11 @@ test("copy_name_and_host: each part is copied exactly as the backend gave it, an
 test("untrusted_names_are_inert_text: markup is text, hidden and reordering characters are written out, the two parts stay apart", async () => {
   const markup = `<img src=x onerror="alert(1)"><b>root</b>`;
   vi.mocked(ipc.usersList).mockResolvedValue({
-    accounts: [summary(markup, "<i>%</i>"), summary("‮nimda", "​localhost"), summary("a@b", "c"), summary("a", "b@c"), summary("", "localhost")],
+    accounts: [summary(markup, "<i>%</i>"), summary("\u202Enimda", "\u200Blocalhost"), summary("a@b", "c"), summary("a", "b@c"), summary("", "localhost")],
     limitations: [],
   });
   vi.mocked(ipc.userDetail).mockImplementation(async (_ws, account) =>
-    detailOf(account, { attributes: [{ key: "<u>key</u>", value: "<script>alert(2)</script>‮" }] }),
+    detailOf(account, { attributes: [{ key: "<u>key</u>", value: "<script>alert(2)</script>\u202E" }] }),
   );
   const { user } = await open();
   await waitFor(() => expect(options()).toHaveLength(5));
@@ -459,11 +460,11 @@ test("untrusted_names_are_inert_text: markup is text, hidden and reordering char
   // No element was made from the server's text.
   expect(box.querySelector("img, b, i, u, script, a")).toBeNull();
   expect(options()[0]).toHaveTextContent(`${markup}@<i>%</i>`);
-  await waitFor(() => expect(attributePairs()).toEqual([["<u>key</u>", "<script>alert(2)</script>\\u{202E}"]]));
+  await waitFor(() => expect(attributePairs()).toEqual([["<u>key</u>", "<script>alert(2)</script>\\xe2\\x80\\xae"]]));
   // No raw override, zero-width or control character reaches the page.
-  expect(box.textContent).not.toMatch(/[‪-‮⁦-⁩​-‏\u0000-\u0008]/);
-  expect(box.outerHTML).not.toMatch(/[‪-‮⁦-⁩​-‏]/);
-  expect(options()[1]).toHaveTextContent("\\u{202E}nimda@\\u{200B}localhost");
+  expect(box.textContent).not.toMatch(/[\u202A-\u202E\u2066-\u2069\u200B-\u200F\u0000-\u0008]/);
+  expect(box.outerHTML).not.toMatch(/[\u202A-\u202E\u2066-\u2069\u200B-\u200F]/);
+  expect(options()[1]).toHaveTextContent("\\xe2\\x80\\xaenimda@\\xe2\\x80\\x8blocalhost");
   // `a@b`@`c` and `a`@`b@c` are two rows whose parts are separate elements, as given.
   const parts = (o: HTMLElement) => [...(o.firstElementChild?.children ?? [])].map((el) => el.textContent);
   expect(parts(options()[2])).toEqual(["a@b", S.atHost("c")]);
@@ -483,7 +484,9 @@ test("untrusted_names_are_inert_text: markup is text, hidden and reordering char
 
 test("long_names_are_cut_for_display: a bounded label with a tooltip when cut, the exact value by Copy", async () => {
   const long = "u".repeat(LABEL_MAX * 40);
-  vi.mocked(ipc.usersList).mockResolvedValue({ accounts: [summary(long, "h".repeat(LABEL_MAX * 40))], limitations: [] });
+  const longHost = "h".repeat(LABEL_MAX * 40);
+  const cut = (text: string) => strings.keySidebar.longName(text.slice(0, LABEL_MAX), text.length, fingerprint(text));
+  vi.mocked(ipc.usersList).mockResolvedValue({ accounts: [summary(long, longHost)], limitations: [] });
   vi.mocked(ipc.userDetail).mockRejectedValue({ kind: "query", message: `no such account ${long}` });
   const { user } = await open();
   await waitFor(() => expect(options()).toHaveLength(1));
@@ -492,9 +495,10 @@ test("long_names_are_cut_for_display: a bounded label with a tooltip when cut, t
   expect(dialog().outerHTML.length).toBeLessThan(40_000);
   const label = options()[0].firstElementChild as HTMLElement;
   expect(label).toHaveClass("truncate");
-  expect(label.getAttribute(TIP_ATTR)).toBe(`${S.cut("u".repeat(LABEL_MAX), long.length)}@${S.cut("h".repeat(LABEL_MAX), long.length)}`);
+  expect(label.getAttribute(TIP_ATTR)).toBe(`${cut(long)}@${cut(longHost)}`);
   expect(label).toHaveAttribute(TIP_OVERFLOW_ATTR);
-  expect(within(detailPane()).getByText(S.name).nextElementSibling).toHaveTextContent(S.cut("u".repeat(LABEL_MAX), long.length));
+  expect(within(detailPane()).getByText(S.name).nextElementSibling).toHaveTextContent(cut(long));
+  expect(within(detailPane()).getByText(S.host).nextElementSibling).toHaveTextContent(cut(longHost));
   // The whole name is one Copy away.
   await user.click(screen.getByRole("button", { name: S.copyName }));
   expect(writeText).toHaveBeenLastCalledWith(long);
