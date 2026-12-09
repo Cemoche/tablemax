@@ -17,6 +17,7 @@ import { useBoardRuns } from "./boardRuns";
 import { useChrome } from "./chrome";
 import { useConnections } from "./connections";
 import { useDiagramGraphs } from "./diagramGraphs";
+import { useDiagramViews } from "./diagramViews";
 import { type GridView, type TrailEntry, useGridViews } from "./gridViews";
 import { usePendingChanges } from "./pendingChanges";
 import { useQueryRuns } from "./queryRuns";
@@ -945,8 +946,9 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
       usePendingChanges.getState().drop(t.id);
       // A board tab: its query in flight is cancelled and its runner ends (boardRuns).
       useBoardRuns.getState().drop(t.id);
-      // ER diagrams: the graph a diagram tab read goes with it.
+      // ER diagrams: the graph a diagram tab read goes with it, and its layout and view.
       useDiagramGraphs.getState().drop(t.id);
+      useDiagramViews.getState().dropView(t.id);
     }
     set((s) => {
       const idx = s.workspaces.findIndex((w) => w.id === id);
@@ -978,8 +980,10 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
     // A board tab: the only thing that ends its runner and closes its session (boardRuns).
     useBoardRuns.getState().drop(tabId);
     // ER diagrams: the graph a diagram tab read goes with it (a database switch and a
-    // reconnect on another database close diagram tabs through here too).
+    // reconnect on another database close diagram tabs through here too), and its layout
+    // and view.
     useDiagramGraphs.getState().drop(tabId);
+    useDiagramViews.getState().dropView(tabId);
     update(wsId, (w) => withoutTab(w, tabId));
   };
 
