@@ -28,11 +28,11 @@ const COLUMN_OPS: FilterOp[] = [
   "isNull", "isNotNull",
 ];
 
-/** Operators a row may use: ILIKE on PostgreSQL only; Any column gets the four the backend allows. */
+/** Operators a row may use: ILIKE on PostgreSQL and ClickHouse only; Any column gets the four the backend allows. */
 export function opsFor(dialect: Dialect, column: DraftColumn): FilterOp[] {
   if (column === RAW_SQL) return ["raw"];
   if (column === ANY_COLUMN) return [...ANY_OPS];
-  return dialect === "postgres" ? COLUMN_OPS : COLUMN_OPS.filter((o) => o !== "ilike");
+  return dialect === "postgres" || dialect === "clickHouse" ? COLUMN_OPS : COLUMN_OPS.filter((o) => o !== "ilike");
 }
 
 /** How many value fields an operator takes ("list" = one comma-separated field). */

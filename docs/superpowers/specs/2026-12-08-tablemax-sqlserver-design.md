@@ -282,6 +282,15 @@ TDS 7.x négocie TLS 1.2 (TLS 1.3 n'existe qu'en mode strict TDS 8.0, étape 2).
 9. **Plusieurs jeux de résultats** : `StatementOutcome` gagne `more_results: Vec<ResultSet>` (fil
    `moreResults`, absent quand il est vide) ; `result` reste le premier jeu. Le frontend montre un
    onglet par jeu. Le changement est générique : un autre moteur pourra s'en servir.
+
+   > Amendement 2026-12-09 (#329) : livré avant le driver par #519 (issue #36, `CALL` MySQL /
+   > MariaDB), sous d'autres noms : `more: Vec<ResultSet>` (fil `more`) et `sets_dropped: u64`
+   > (fil `setsDropped`, les jeux lus au-delà de `MAX_RESULT_SETS` = 100 et non gardés), absents
+   > du fil quand ils sont vides ou nuls. `MAX_RESULT_ROWS` (10 000) vaut pour l'instruction — ici
+   > le lot — entière, tous ses jeux ensemble, pas pour chaque jeu. Les onglets s'appellent
+   > « Result N », numérotés sur toute l'exécution ; le rang du jeu dans son instruction est dans
+   > l'en-tête (« Set k of n », avec « (N more not kept) » quand des jeux ont été écartés).
+
 10. **Lignes touchées** : le flux de requête de tiberius-ng n'expose pas les comptes, et
     `Client::execute` n'expose pas les lignes. Le driver envoie donc par `execute` un lot qui est
     une **seule instruction DML** sans clause `OUTPUT` (premier mot `INSERT`, `UPDATE`, `DELETE`

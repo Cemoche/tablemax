@@ -41,6 +41,7 @@ mod tests {
                 foreign_keys: vec![],
                 row_key: None,
                 has_rowid: false,
+                order_key: Vec::new(),
             };
             let ctx = DdlContext { info, dialect };
             for action in [
