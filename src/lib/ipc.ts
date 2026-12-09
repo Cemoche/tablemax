@@ -53,6 +53,7 @@ import type {
   ProcessList,
 } from "./types";
 import type { ResizeDirection } from "./types";
+import type { WindowReady } from "./types";
 import type { AlterOp, StructureOutcome, StructurePreview, TableAction } from "./types";
 
 export const connectionsList = () => invoke<ConnectionConfig[]>("connections_list");
@@ -539,6 +540,22 @@ export const windowCloseHold = () => invoke<boolean>("window_close_hold");
 
 /** The user kept this window: its pending close is dropped, the next one asks again. */
 export const windowCloseCancelled = () => invoke<void>("window_close_cancelled");
+
+/**
+ * This page loaded: the backend closes whatever it still holds for this window (the
+ * workspaces of a page that was reloaded) and answers with the window's label. Call it
+ * once per page load, before anything opens a workspace. No label is sent: Rust takes the
+ * window from Tauri.
+ */
+export const windowReady = () => invoke<WindowReady>("window_ready");
+
+/**
+ * Brings forward the window that holds the connection and tells its page to show that
+ * workspace; resolves false when no window holds it (open it then). The answer to a
+ * `workspaceOpen` rejected with `openInOtherWindow`.
+ */
+export const windowShowConnection = (connectionId: string) =>
+  invoke<boolean>("window_show_connection", { connectionId });
 
 // ---- Frameless window (commands.rs): done in Rust so the capabilities stay at core:default ----
 
