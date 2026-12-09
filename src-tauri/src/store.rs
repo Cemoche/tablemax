@@ -1475,7 +1475,7 @@ mod tests {
         drop(store);
         let c = Connection::open(&path).unwrap();
         assert_eq!(user_version(&c), SCHEMA_VERSION);
-        assert_eq!(SCHEMA_VERSION, 4);
+        assert!(MIGRATIONS[3].contains("CREATE TABLE IF NOT EXISTS mongo_queries("));
         let count = |table: &str| -> i64 {
             c.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
                 .unwrap()
