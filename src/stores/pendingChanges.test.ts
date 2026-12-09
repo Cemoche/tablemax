@@ -2,9 +2,10 @@ import { act, renderHook } from "@testing-library/react";
 import { beforeEach, describe, expect, test, vi } from "vitest";
 import { insertValuesOf } from "../features/grid/editing";
 import { EMPTY_DRAFT, patchColumn, renameTable, toggleDropColumn } from "../features/structure/draft";
+import { isStructureChanged } from "../lib/errors";
 import * as ipc from "../lib/ipc";
 import { strings } from "../lib/strings";
-import type { CellValue, ColumnPatch, RowKey, StructureOutcome } from "../lib/types";
+import type { AppError, CellValue, ColumnPatch, DdlNote, RowKey, StructureOutcome } from "../lib/types";
 import { tableInfo } from "../test/tableInfo";
 import {
   guardPending,
@@ -645,8 +646,8 @@ describe("structure drafts", () => {
   });
   const askConfirmation = () =>
     vi.mocked(ipc.structureApply).mockRejectedValueOnce({ kind: "confirmationRequired", message: "0,1" });
-  const preview = (statements: string[]) =>
-    vi.mocked(ipc.structurePreview).mockResolvedValueOnce({ statements, transactional: true, notes: [] });
+  const preview = (statements: string[], notes: DdlNote[] = [], transactional = true) =>
+    vi.mocked(ipc.structurePreview).mockResolvedValueOnce({ statements, transactional, notes });
   const revision = () => s().revisions[tableKey("w1", obj)];
 
   beforeEach(() => {
@@ -709,7 +710,7 @@ describe("structure drafts", () => {
     const ops = twoOps().map((e) => e.op);
     vi.mocked(ipc.structureApply).mockResolvedValueOnce(outcome());
     await expect(s().commit(T, "w1", obj)).resolves.toBe(true);
-    expect(ipc.structureApply).toHaveBeenCalledWith("w1", obj, ops, false);
+    expect(ipc.structureApply).toHaveBeenCalledWith("w1", obj, ops, false, null);
     expect(ipc.changesApply).not.toHaveBeenCalled();
     expect(s().count(T)).toBe(0);
     expect(s().tabs[T].structure).toBeUndefined();
@@ -761,6 +762,8 @@ describe("structure drafts", () => {
       object: obj,
       entries,
       statements: ["ALTER TABLE a", "ALTER TABLE b", "ALTER TABLE c"],
+      transactional: true,
+      notes: [],
       flagged: [0, 1, 2],
     });
     // Nothing written, nothing failed.
@@ -783,12 +786,66 @@ describe("structure drafts", () => {
     vi.mocked(ipc.structureApply).mockResolvedValueOnce(outcome());
     await expect(s().confirmCommit(T)).resolves.toBe(true);
     expect(ipc.structureApply).toHaveBeenCalledTimes(2);
-    expect(ipc.structureApply).toHaveBeenLastCalledWith("w1", obj, ops, true);
+    // The confirmed call carries the preview the confirmation showed.
+    expect(ipc.structureApply).toHaveBeenLastCalledWith("w1", obj, ops, true, {
+      statements: ["a", "b"],
+      transactional: true,
+      notes: [],
+    });
     expect(ipc.structurePreview).toHaveBeenCalledTimes(1);
     expect(ipc.changesApply).not.toHaveBeenCalled();
     expect(s().confirming[T]).toBeUndefined();
     expect(s().count(T)).toBe(0);
     expect(s().applied[T]).toBe(1);
+  });
+
+  test("a confirmed commit refused because the table changed keeps the draft and asks again", async () => {
+    const ops = twoOps().map((e) => e.op);
+    askConfirmation();
+    preview(["a", "b"]);
+    await s().commit(T, "w1", obj);
+    const changed: AppError = {
+      kind: "invalid",
+      message: "the table changed since this commit was reviewed: review the changes again",
+    };
+    expect(isStructureChanged(changed)).toBe(true);
+    vi.mocked(ipc.structureApply).mockRejectedValueOnce(changed);
+    await expect(s().confirmCommit(T)).resolves.toBe(false);
+    // Nothing ran: the draft stays, the refusal is the tab's error, no reload is awaited.
+    expect(s().tabs[T].error).toBe(changed.message);
+    expect(s().tabs[T].errors).toEqual({});
+    expect(s().tabs[T].outcomeUnknown).toBe(false);
+    expect(s().count(T)).toBe(2);
+    expect(s().confirming[T]).toBeUndefined();
+    // The next Commit shows the statements of the table as it is now, and approves those.
+    askConfirmation();
+    preview(["a2", "b"]);
+    await s().commit(T, "w1", obj);
+    expect(s().confirming[T]).toMatchObject({ kind: "structure", statements: ["a2", "b"] });
+    vi.mocked(ipc.structureApply).mockResolvedValueOnce(outcome());
+    await expect(s().confirmCommit(T)).resolves.toBe(true);
+    expect(ipc.structureApply).toHaveBeenLastCalledWith("w1", obj, ops, true, {
+      statements: ["a2", "b"],
+      transactional: true,
+      notes: [],
+    });
+  });
+
+  test("the confirmation keeps the preview's notes and the confirmed commit approves them", async () => {
+    const ops = twoOps().map((e) => e.op);
+    const notes: DdlNote[] = [{ kind: "indexesAffected", names: ["order_lines_note_idx"] }, { kind: "nonTransactional" }];
+    askConfirmation();
+    preview(["ALTER TABLE a"], notes, false);
+    await s().commit(T, "w1", obj);
+    // The warnings are part of what the confirmation shows.
+    expect(s().confirming[T]).toMatchObject({ kind: "structure", statements: ["ALTER TABLE a"], transactional: false, notes });
+    vi.mocked(ipc.structureApply).mockResolvedValueOnce(outcome());
+    await expect(s().confirmCommit(T)).resolves.toBe(true);
+    expect(ipc.structureApply).toHaveBeenLastCalledWith("w1", obj, ops, true, {
+      statements: ["ALTER TABLE a"],
+      transactional: false,
+      notes,
+    });
   });
 
   test("refused_op_marks_its_entry", async () => {

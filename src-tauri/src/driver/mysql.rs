@@ -2512,6 +2512,536 @@ impl MySession {
     }
 }
 
+// ---- Schema graph for ER diagrams (`Session::schema_graph`) ----
+//
+// Four statements whatever the number of tables: the database and its table count, the
+// columns, the unique keys, the foreign keys. Each one is a constant read of
+// `information_schema` whose only inputs are bound parameters: the database name, compared
+// twice (plain equality, which lets the server open that database only, and `BINARY`,
+// which makes the comparison exact whatever `lower_case_table_names` and the collation of
+// the view), and a row limit. MariaDB fills an `information_schema` table from the
+// constants its WHERE clause gives THAT table, and without one it opens every table of
+// every database of the server; a constant in the ON clause of an outer join is not one.
+// So every view a statement reads gets the database as a parameter of its own, and tables
+// and columns are read as a UNION, not as an outer join. Names come back as the server
+// stores them; they are compared without case only where the server does so itself
+// (`lower_case_table_names`), and never put into SQL.
+
+use super::graph::{
+    GraphBuilder, GraphColumn, GraphLink, SchemaGraph, check_table_count, max_graph_tables,
+    schema_not_found,
+};
+
+/// Seconds one statement of a schema graph may run on the server. MySQL reads it from the
+/// `MAX_EXECUTION_TIME` hint written in each statement (milliseconds; read-only `SELECT`s,
+/// 5.7.8 and later; MariaDB reads the hint from 12.0), MariaDB from the
+/// `SET STATEMENT max_statement_time=… FOR` that [`graph_statement`] puts in front
+/// (10.1.2 and later). Both hold for that statement only: nothing is set on the session.
+const GRAPH_STATEMENT_SECS: u32 = 30;
+
+/// Characters kept of a column type (an `enum(…)` can spell thousands of values); the
+/// statement reads one more, which tells a cut type from a whole one ([`graph_type`]).
+const GRAPH_TYPE_CHARS: usize = 255;
+
+/// 1 of 4. One row when this account sees the database: the server's
+/// `lower_case_table_names`, and the number of its tables, counted up to the bound limit
+/// (the cap + 1) and no further. Tables are `BASE TABLE`s and MariaDB's system-versioned
+/// tables (a table with history is still a table that keys point to); views, sequences and
+/// temporary tables are not.
+const GRAPH_COUNT_SQL: &str = "SELECT /*+ MAX_EXECUTION_TIME(30000) */ \
+     CAST(@@lower_case_table_names AS SIGNED), \
+     (SELECT COUNT(*) FROM (SELECT 1 AS one FROM information_schema.TABLES \
+     WHERE TABLE_SCHEMA = ? AND BINARY TABLE_SCHEMA = BINARY ? \
+     AND TABLE_TYPE IN ('BASE TABLE', 'SYSTEM VERSIONED') LIMIT ?) AS counted) \
+     FROM information_schema.SCHEMATA \
+     WHERE SCHEMA_NAME = ? AND BINARY SCHEMA_NAME = BINARY ? LIMIT 1";
+
+/// 2 of 4. One row for each table (no column), then one for each of its columns, in
+/// definition order. No join: MariaDB would read the columns of every database for the
+/// inner side of an outer join (see above). `COLUMNS` therefore gives the columns of views
+/// too; the reader keeps those whose table came from `TABLES`, by its exact name.
+const GRAPH_COLUMNS_SQL: &str = "SELECT /*+ MAX_EXECUTION_TIME(30000) */ \
+     CAST(TABLE_NAME AS CHAR) AS t, NULL AS c, NULL AS ty, NULL AS n, 0 AS pos \
+     FROM information_schema.TABLES \
+     WHERE TABLE_SCHEMA = ? AND BINARY TABLE_SCHEMA = BINARY ? \
+     AND TABLE_TYPE IN ('BASE TABLE', 'SYSTEM VERSIONED') \
+     UNION ALL \
+     SELECT CAST(TABLE_NAME AS CHAR), CAST(COLUMN_NAME AS CHAR), \
+     CAST(LEFT(COLUMN_TYPE, 256) AS CHAR), CAST(IS_NULLABLE AS CHAR), ORDINAL_POSITION \
+     FROM information_schema.COLUMNS \
+     WHERE TABLE_SCHEMA = ? AND BINARY TABLE_SCHEMA = BINARY ? \
+     ORDER BY BINARY t, pos LIMIT ?";
+
+/// 3 of 4. The parts of every unique index, in index order. A part of a functional index
+/// (MySQL 8) has no column name; a prefix part names its column.
+const GRAPH_KEYS_SQL: &str = "SELECT /*+ MAX_EXECUTION_TIME(30000) */ \
+     CAST(TABLE_NAME AS CHAR), CAST(INDEX_NAME AS CHAR), CAST(COLUMN_NAME AS CHAR) \
+     FROM information_schema.STATISTICS \
+     WHERE TABLE_SCHEMA = ? AND BINARY TABLE_SCHEMA = BINARY ? AND NON_UNIQUE = 0 \
+     ORDER BY BINARY TABLE_NAME, BINARY INDEX_NAME, SEQ_IN_INDEX LIMIT ?";
+
+/// 4 of 4. Each foreign key column with the column it references, in key order (the join
+/// of `foreign_keys_of`). A key into another database names that database.
+const GRAPH_LINKS_SQL: &str = "SELECT /*+ MAX_EXECUTION_TIME(30000) */ \
+     CAST(k.TABLE_NAME AS CHAR), CAST(k.CONSTRAINT_NAME AS CHAR), \
+     CAST(k.COLUMN_NAME AS CHAR), CAST(k.REFERENCED_TABLE_SCHEMA AS CHAR), \
+     CAST(k.REFERENCED_TABLE_NAME AS CHAR), CAST(k.REFERENCED_COLUMN_NAME AS CHAR), \
+     CAST(r.UPDATE_RULE AS CHAR), CAST(r.DELETE_RULE AS CHAR) \
+     FROM information_schema.KEY_COLUMN_USAGE k \
+     JOIN information_schema.REFERENTIAL_CONSTRAINTS r \
+     ON r.CONSTRAINT_SCHEMA = ? AND BINARY r.CONSTRAINT_SCHEMA = BINARY ? \
+     AND r.CONSTRAINT_NAME = k.CONSTRAINT_NAME \
+     AND BINARY r.CONSTRAINT_NAME = BINARY k.CONSTRAINT_NAME \
+     AND r.TABLE_NAME = k.TABLE_NAME AND BINARY r.TABLE_NAME = BINARY k.TABLE_NAME \
+     WHERE k.TABLE_SCHEMA = ? AND BINARY k.TABLE_SCHEMA = BINARY ? \
+     AND k.CONSTRAINT_SCHEMA = ? AND BINARY k.CONSTRAINT_SCHEMA = BINARY ? \
+     AND k.REFERENCED_TABLE_NAME IS NOT NULL \
+     ORDER BY BINARY k.TABLE_NAME, BINARY k.CONSTRAINT_NAME, k.ORDINAL_POSITION, \
+     k.POSITION_IN_UNIQUE_CONSTRAINT LIMIT ?";
+
+/// The four statements, in the order they run (for tests that look at their plans).
+#[doc(hidden)]
+pub const GRAPH_STATEMENTS: [&str; 4] = [
+    GRAPH_COUNT_SQL,
+    GRAPH_COLUMNS_SQL,
+    GRAPH_KEYS_SQL,
+    GRAPH_LINKS_SQL,
+];
+
+/// Most rows each grouped read of a schema graph takes from the server. The table cap
+/// (`graph::max_graph_tables`) does not bound them: 2,000 tables can hold millions of
+/// columns. A schema past one of them is refused whole (`Invalid`), never cut: a cut graph
+/// would draw keys to columns it dropped. The diagram refuses the same sizes on its side.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GraphRowCaps {
+    /// Rows of the second statement: one for each table and one for each column of the
+    /// database, the columns of its views included (read, then left out).
+    pub columns: u64,
+    /// Parts of unique indexes.
+    pub key_parts: u64,
+    /// Columns of foreign keys.
+    pub link_columns: u64,
+}
+
+pub const GRAPH_ROW_CAPS: GraphRowCaps = GraphRowCaps {
+    columns: 200_000,
+    key_parts: 200_000,
+    link_columns: 100_000,
+};
+
+thread_local! {
+    static GRAPH_ROW_CAPS_OVERRIDE: std::cell::Cell<Option<GraphRowCaps>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// [`GRAPH_ROW_CAPS`], unless this thread set other values.
+fn graph_row_caps() -> GraphRowCaps {
+    GRAPH_ROW_CAPS_OVERRIDE
+        .with(std::cell::Cell::get)
+        .unwrap_or(GRAPH_ROW_CAPS)
+}
+
+/// Replaces the row caps on the calling thread only (`None` restores them), so a test can
+/// pass them with a few rows, like `graph::set_max_graph_tables_for_this_thread`.
+#[doc(hidden)]
+pub fn set_graph_row_caps_for_this_thread(caps: Option<GraphRowCaps>) {
+    GRAPH_ROW_CAPS_OVERRIDE.with(|c| c.set(caps));
+}
+
+fn graph_too_large(db: &str, what: &str, cap: u64) -> AppError {
+    AppError::new(
+        ErrorKind::Invalid,
+        format!("schema {db} has more than {cap} {what}; diagrams read up to {cap}"),
+    )
+}
+
+/// `sql` (one of the four statements above) as this server takes its time limit.
+fn graph_statement(sql: &str, mariadb: bool) -> String {
+    if mariadb {
+        format!("SET STATEMENT max_statement_time={GRAPH_STATEMENT_SECS} FOR {sql}")
+    } else {
+        sql.to_string()
+    }
+}
+
+/// One row of a graph statement. The error never quotes the row: names are data.
+fn graph_row<T: FromRow>(row: Row) -> AppResult<T> {
+    T::from_row_opt(row)
+        .map_err(|_| AppError::new(ErrorKind::Query, "unexpected value type in a metadata row"))
+}
+
+/// A column type as the diagram gets it: whole up to [`GRAPH_TYPE_CHARS`] characters, else
+/// cut there and ended with an ellipsis.
+fn graph_type(ty: String) -> String {
+    match ty.char_indices().nth(GRAPH_TYPE_CHARS) {
+        Some((at, _)) => format!("{}…", &ty[..at]),
+        None => ty,
+    }
+}
+
+/// Whether `reported`, the database a foreign key says it references, is `db`, the one
+/// being read: the same name, or, on a server that compares database names without case
+/// (`lower_case_table_names` 1 or 2), the same name in another case. No two databases
+/// differ only by case there, and such a server can report the referenced one in
+/// lowercase. With 0 the two are different databases.
+fn same_database(lower_case_table_names: i64, reported: &str, db: &str) -> bool {
+    reported == db
+        || (lower_case_table_names != 0 && reported.to_lowercase() == db.to_lowercase())
+}
+
+/// The unique index read so far: table, index name, and its columns, `None` once a part
+/// had no column name (a functional index is not a key of columns).
+type GraphKey = (String, String, Option<Vec<String>>);
+
+fn add_graph_key(b: &mut GraphBuilder, (table, index, columns): GraphKey) {
+    if let Some(columns) = columns {
+        b.key(&table, index == "PRIMARY", columns);
+    }
+}
+
+impl MySession {
+    /// One statement of a schema graph: bound parameters, rows handed to `on_row` as they
+    /// arrive (never collected), under the connection lock. It counts as the session's
+    /// running statement like `run_bound` does, so `cancel` sends `KILL QUERY` and no KILL
+    /// in flight outlives it. A cancel asked for while it ran ends the read as `Cancelled`
+    /// even when the server had already answered, or when the `KILL` was never sent (the
+    /// statement returned first): the next statement of the read does not start. The
+    /// session state is not re-read afterwards: these statements are constants that
+    /// cannot change it.
+    async fn graph_rows<F>(&self, sql: &str, params: Vec<Value>, mut on_row: F) -> AppResult<()>
+    where
+        F: FnMut(Row) -> AppResult<()> + Send,
+    {
+        if self.lost.load(Ordering::SeqCst) {
+            return Err(Self::gone());
+        }
+        let text = graph_statement(sql, self.mariadb);
+        let mut guard = self.inner.lock().await;
+        let Some(conn) = guard.conn.as_mut() else {
+            return Err(Self::gone());
+        };
+        let my_seq = self.canceller.seq.fetch_add(1, Ordering::SeqCst) + 1;
+        self.canceller.running.store(true, Ordering::SeqCst);
+        let out = async {
+            let live = |e: MyError| map_err(&e, true);
+            let mut result = conn.exec_iter(text.as_str(), params).await.map_err(live)?;
+            // A row that cannot be read does not stop the reading: the result is taken to
+            // its end (it is bounded by its LIMIT), so the connection stays usable.
+            let mut failed = None;
+            while let Some(row) = result.next().await.map_err(live)? {
+                if failed.is_none()
+                    && let Err(e) = on_row(row)
+                {
+                    failed = Some(e);
+                }
+            }
+            result.drop_result().await.map_err(live)?;
+            failed.map_or(Ok(()), Err)
+        }
+        .await;
+        self.canceller.running.store(false, Ordering::SeqCst);
+        // Before anything else runs on the session: a KILL still on its way would hit it.
+        let was_cancelled = self.canceller.delivered(my_seq).await
+            || self.canceller.requested_seq.load(Ordering::SeqCst) == my_seq;
+        match out {
+            Err(e) => {
+                self.note_loss(&e);
+                Err(e)
+            }
+            Ok(()) if was_cancelled => Err(AppError::new(ErrorKind::Cancelled, "query cancelled")),
+            Ok(()) => Ok(()),
+        }
+    }
+
+    /// `Session::schema_graph`: the four statements above, in order. The table cap is
+    /// checked on the first one, before any column is read; each of the three others stops
+    /// at its row cap ([`GraphRowCaps`]) and a schema past one is refused. A cancel asked
+    /// for during one of them stops the read there. What the account
+    /// may not see is simply absent (`information_schema` filters by privilege): a database
+    /// it has no right on is `NotFound`, like one that does not exist.
+    async fn read_schema_graph(&self, schema: Option<&str>) -> AppResult<SchemaGraph> {
+        let db = self.schema_or_current(schema).await?;
+        let caps = graph_row_caps();
+        let name = || Value::from(db.as_str());
+        // One row past the cap tells "more" from "exactly the cap".
+        let limit = |cap: u64| Value::from(cap.saturating_add(1));
+
+        let table_cap = u64::try_from(max_graph_tables()).unwrap_or(u64::MAX);
+        let mut head: Option<(i64, i64)> = None;
+        self.graph_rows(
+            GRAPH_COUNT_SQL,
+            vec![name(), name(), limit(table_cap), name(), name()],
+            |row| {
+                head = Some(graph_row(row)?);
+                Ok(())
+            },
+        )
+        .await?;
+        let Some((lower_case_table_names, tables)) = head else {
+            return Err(schema_not_found(&db));
+        };
+        check_table_count(&db, u64::try_from(tables).unwrap_or(0))?;
+
+        // A reference written in another case finds its table only where the server itself
+        // compares table names without case. Where it does not (0), `orders` and `Orders`
+        // are two tables, and a key to one that is missing must not be drawn to the other.
+        let mut b = GraphBuilder::new(db.clone(), lower_case_table_names != 0);
+        let mut tables: HashSet<String> = HashSet::new();
+        let mut rows = 0u64;
+        self.graph_rows(
+            GRAPH_COLUMNS_SQL,
+            vec![name(), name(), name(), name(), limit(caps.columns)],
+            |row| {
+                // The last value only sorts the rows (a table before its columns).
+                type ColumnRow = (
+                    String,
+                    Option<String>,
+                    Option<String>,
+                    Option<String>,
+                    Value,
+                );
+                let (table, column, ty, nullable, _position): ColumnRow = graph_row(row)?;
+                rows += 1;
+                match column {
+                    None => {
+                        b.table(&table);
+                        tables.insert(table);
+                    }
+                    Some(column) if tables.contains(&table) => b.column(
+                        &table,
+                        GraphColumn {
+                            name: column,
+                            type_name: graph_type(ty.unwrap_or_default()),
+                            nullable: nullable.as_deref() == Some("YES"),
+                        },
+                    ),
+                    // A column of a view: not a table of the graph.
+                    Some(_) => {}
+                }
+                Ok(())
+            },
+        )
+        .await?;
+        if rows > caps.columns {
+            return Err(graph_too_large(&db, "columns", caps.columns));
+        }
+
+        let mut key: Option<GraphKey> = None;
+        let mut rows = 0u64;
+        self.graph_rows(
+            GRAPH_KEYS_SQL,
+            vec![name(), name(), limit(caps.key_parts)],
+            |row| {
+                let (table, index, column): (String, String, Option<String>) = graph_row(row)?;
+                rows += 1;
+                if key.as_ref().is_none_or(|k| k.0 != table || k.1 != index)
+                    && let Some(done) = key.replace((table, index, Some(Vec::new())))
+                {
+                    add_graph_key(&mut b, done);
+                }
+                if let Some((_, _, columns)) = key.as_mut() {
+                    match column {
+                        Some(column) => {
+                            if let Some(columns) = columns.as_mut() {
+                                columns.push(column);
+                            }
+                        }
+                        None => *columns = None,
+                    }
+                }
+                Ok(())
+            },
+        )
+        .await?;
+        if rows > caps.key_parts {
+            return Err(graph_too_large(&db, "unique key columns", caps.key_parts));
+        }
+        if let Some(done) = key.take() {
+            add_graph_key(&mut b, done);
+        }
+
+        let mut link: Option<GraphLink> = None;
+        let mut rows = 0u64;
+        self.graph_rows(
+            GRAPH_LINKS_SQL,
+            vec![
+                name(),
+                name(),
+                name(),
+                name(),
+                name(),
+                name(),
+                limit(caps.link_columns),
+            ],
+            |row| {
+                type LinkRow = (
+                    String,
+                    String,
+                    String,
+                    Option<String>,
+                    String,
+                    Option<String>,
+                    String,
+                    String,
+                );
+                let (table, fk, column, ref_schema, ref_table, ref_column, on_update, on_delete): LinkRow =
+                    graph_row(row)?;
+                rows += 1;
+                if link.as_ref().is_none_or(|l| l.table != table || l.name != fk) {
+                    let next = GraphLink {
+                        name: fk,
+                        table,
+                        columns: Vec::new(),
+                        // Another database stays named: the diagram draws its table as a
+                        // ghost. This one is `None`, whatever case the server reports it in.
+                        ref_schema: ref_schema
+                            .filter(|s| !same_database(lower_case_table_names, s, &db)),
+                        ref_table,
+                        ref_columns: Vec::new(),
+                        on_update,
+                        on_delete,
+                    };
+                    if let Some(done) = link.replace(next) {
+                        b.link(done);
+                    }
+                }
+                if let Some(l) = link.as_mut() {
+                    l.columns.push(column);
+                    l.ref_columns.extend(ref_column);
+                }
+                Ok(())
+            },
+        )
+        .await?;
+        if rows > caps.link_columns {
+            return Err(graph_too_large(&db, "foreign key columns", caps.link_columns));
+        }
+        if let Some(done) = link.take() {
+            b.link(done);
+        }
+        Ok(b.finish())
+    }
+}
+
+#[cfg(test)]
+mod schema_graph_tests {
+    use super::*;
+    use crate::safety::{StatementClass, classify, star_outside_count};
+
+    const STATEMENTS: [&str; 4] = GRAPH_STATEMENTS;
+
+    fn count(sql: &str, part: &str) -> usize {
+        sql.matches(part).count()
+    }
+
+    /// Each statement is one read for the safe-mode classifier, names every column it
+    /// reads, and holds nothing a session setting could read another way (`sql_mode`
+    /// changes what `"` and `\` mean) nor anything but ASCII (so every client character
+    /// set reads it the same).
+    #[test]
+    fn graph_statements_are_fixed_reads() {
+        for sql in STATEMENTS {
+            assert_eq!(classify(Dialect::MySql, sql), StatementClass::Read, "{sql}");
+            assert!(!star_outside_count(Dialect::MySql, sql), "{sql}");
+            assert!(sql.is_ascii(), "{sql}");
+            for c in ['"', '\\', '`', ';', '#'] {
+                assert!(!sql.contains(c), "{c} in {sql}");
+            }
+            assert!(!sql.contains("--"), "{sql}");
+        }
+    }
+
+    /// Every `information_schema` view a statement reads is given the database as a
+    /// parameter of its own, compared exactly as well, where MariaDB looks for it: never in
+    /// the ON clause of an outer join (no statement has one).
+    #[test]
+    fn every_view_is_filtered_by_the_bound_database() {
+        for (sql, views) in STATEMENTS.into_iter().zip([2, 2, 1, 2]) {
+            assert_eq!(count(sql, "information_schema."), views, "{sql}");
+            let plain = count(sql, "_SCHEMA = ?") + count(sql, " SCHEMA_NAME = ?");
+            let exact = count(sql, "_SCHEMA = BINARY ?") + count(sql, " SCHEMA_NAME = BINARY ?");
+            assert!(plain >= views, "{sql}");
+            assert_eq!(plain, exact, "{sql}");
+        }
+        for sql in STATEMENTS {
+            for outer in ["LEFT JOIN", "RIGHT JOIN", "OUTER JOIN", "NATURAL"] {
+                assert_eq!(count(sql, outer), 0, "{outer} in {sql}");
+            }
+        }
+        // Tables and columns: two reads of one view each, no join at all.
+        assert_eq!(count(GRAPH_COLUMNS_SQL, "JOIN"), 0);
+        assert_eq!(count(GRAPH_COLUMNS_SQL, " WHERE TABLE_SCHEMA = ?"), 2);
+        // The one join left is an inner one, each side with its own parameter.
+        assert_eq!(count(GRAPH_LINKS_SQL, "JOIN"), 1);
+        for part in ["r.CONSTRAINT_SCHEMA = ?", "k.TABLE_SCHEMA = ?"] {
+            assert_eq!(count(GRAPH_LINKS_SQL, part), 1, "{part}");
+        }
+    }
+
+    /// Each statement ends with a row limit and carries its time limit: the hint for
+    /// MySQL, `SET STATEMENT` in front of the same read for MariaDB.
+    #[test]
+    fn every_statement_is_bounded_in_rows_and_time() {
+        let hint = format!(
+            "SELECT /*+ MAX_EXECUTION_TIME({}) */ ",
+            GRAPH_STATEMENT_SECS * 1000
+        );
+        for sql in STATEMENTS {
+            assert!(sql.starts_with(&hint), "{sql}");
+            assert!(sql.ends_with(" LIMIT ?") || sql.ends_with(" LIMIT 1"), "{sql}");
+            assert_eq!(graph_statement(sql, false), sql);
+            assert_eq!(
+                graph_statement(sql, true),
+                format!("SET STATEMENT max_statement_time=30 FOR {sql}")
+            );
+        }
+        // The count stops at its own limit too, inside the statement.
+        assert!(GRAPH_COUNT_SQL.contains("LIMIT ?) AS counted"));
+        let read = format!("LEFT(COLUMN_TYPE, {})", GRAPH_TYPE_CHARS + 1);
+        assert!(GRAPH_COLUMNS_SQL.contains(&read));
+    }
+
+    #[test]
+    fn long_types_are_cut_with_an_ellipsis() {
+        let exact = "é".repeat(GRAPH_TYPE_CHARS);
+        assert_eq!(graph_type(exact.clone()), exact);
+        assert_eq!(graph_type(format!("{exact}x")), format!("{exact}…"));
+        assert_eq!(graph_type("int".into()), "int");
+        assert_eq!(graph_type(String::new()), "");
+    }
+
+    #[test]
+    fn same_database_follows_lower_case_table_names() {
+        assert!(same_database(0, "shop", "shop"));
+        assert!(!same_database(0, "shop", "Shop"));
+        assert!(!same_database(0, "shop", "other"));
+        for mode in [1, 2] {
+            assert!(same_database(mode, "shop", "Shop"));
+            assert!(same_database(mode, "éa", "Éa"));
+            assert!(!same_database(mode, "shop", "shop2"));
+        }
+    }
+
+    #[test]
+    fn row_caps_can_be_replaced_on_one_thread() {
+        assert_eq!(graph_row_caps(), GRAPH_ROW_CAPS);
+        let small = GraphRowCaps {
+            columns: 3,
+            key_parts: 2,
+            link_columns: 1,
+        };
+        set_graph_row_caps_for_this_thread(Some(small));
+        assert_eq!(graph_row_caps(), small);
+        let elsewhere = std::thread::spawn(graph_row_caps).join().unwrap();
+        assert_eq!(elsewhere, GRAPH_ROW_CAPS);
+        set_graph_row_caps_for_this_thread(None);
+        assert_eq!(graph_row_caps(), GRAPH_ROW_CAPS);
+        let e = graph_too_large("s", "columns", 3);
+        assert_eq!(e.kind, ErrorKind::Invalid);
+        assert_eq!(e.message, "schema s has more than 3 columns; diagrams read up to 3");
+    }
+}
+
 #[async_trait]
 impl SessionBase for MySession {
     fn server_version(&self) -> String {
@@ -2803,6 +3333,10 @@ impl Session for MySession {
             result,
             elapsed_ms: start.elapsed().as_millis() as u64,
         })
+    }
+
+    async fn schema_graph(&self, schema: Option<&str>) -> AppResult<SchemaGraph> {
+        self.read_schema_graph(schema).await
     }
 
     async fn list_routines(&self, schema: Option<&str>) -> AppResult<Vec<DbRoutine>> {
