@@ -216,3 +216,10 @@ test("focus: Tab and Shift+Tab stay inside, even from the body, and closing give
     <UrlImportDialog onResult={vi.fn()} onCancel={vi.fn()} />,
   );
 });
+
+test("a remote URL without sslmode says the SSL mode it gets (#588)", async () => {
+  const user = userEvent.setup();
+  render(<UrlImportDialog onResult={vi.fn()} onCancel={vi.fn()} />);
+  await user.type(screen.getByLabelText(strings.url.label), "postgresql://u@db.example.test/app");
+  expect(screen.getByText(strings.url.sslModeDefault(strings.ssl.modes.verifyFull))).toBeInTheDocument();
+});
