@@ -49,6 +49,7 @@ use crate::driver::dml::{
     render_preview, suggests_schema_change,
 };
 use crate::driver::cancel::StatementCancel;
+use crate::driver::keyvalue::KeyValueSession;
 use crate::driver::graph::SchemaGraph;
 use crate::driver::meta::TableInfo;
 use crate::driver::mongo::bson_value::DocFormat;
@@ -747,9 +748,14 @@ fn current_database_sql(kind: DriverKind) -> Option<&'static str> {
 
 /// The database a freshly opened browse connection is on: the configured one, else (for
 /// PostgreSQL and SQL Server, see [`current_database_sql`]) asked from the server. Best
-/// effort: `None` when unknown.
+/// effort: `None` when unknown. Redis: the schema of its logical database (`db3`, `db0`
+/// when none is set), the one the workspace opens on.
 async fn opened_database(cfg: &ConnectionConfig, browse: &AnySession) -> Option<String> {
     use crate::value::CellValue;
+    if cfg.kind == DriverKind::Redis {
+        let index = non_empty(cfg.database.as_deref()).unwrap_or("0").parse().ok()?;
+        return Some(driver::redis::key::schema_name(index));
+    }
     if let Some(db) = non_empty(cfg.database.as_deref()) {
         return Some(db.to_string());
     }
@@ -1795,6 +1801,21 @@ impl SessionManager {
         .await
     }
 
+    /// [`Self::on_browse_any`] for a read that needs a key-value session (`Invalid`
+    /// without it): the key browser of a Redis workspace.
+    pub async fn on_key_value<T, F, Fut>(&self, workspace_id: &str, read: F) -> AppResult<T>
+    where
+        F: Fn(Arc<dyn KeyValueSession>) -> Fut,
+        Fut: Future<Output = AppResult<T>>,
+    {
+        let read = &read;
+        self.on_browse_any(workspace_id, |b| {
+            let kv = b.key_value().cloned();
+            async move { read(kv?).await }
+        })
+        .await
+    }
+
     /// The metadata of a table or view, read once through the browse connection and
     /// cached until [`Self::invalidate_table_info`] or the workspace closes. A read that
     /// was in flight when an invalidation happened is returned but not cached (it may
@@ -2207,7 +2228,9 @@ impl SessionManager {
         database: Option<&str>,
     ) -> AppResult<Arc<dyn Session>> {
         let mut r = self.reconnect_material(workspace_id)?;
-        if driver::capabilities(r.config.kind).documents {
+        let caps = driver::capabilities(r.config.kind);
+        // Refused before connecting: the other families have no SQL session.
+        if caps.documents || caps.key_value {
             return Err(AppError::new(
                 ErrorKind::Invalid,
                 "not supported by this connection",
@@ -4924,14 +4947,14 @@ mod tests {
 
     /// A reconnect closes the workspace's SQL sessions all at once, as a close does: two
     /// stuck ones cost one cancel bound and one close bound, not one each. (The stub's
-    /// rebuild is refused at once, a Redis connection without its driver, so the time
-    /// measured is the close phase.)
+    /// rebuild is refused at once, a Redis connection with a TLS mode Redis does not
+    /// offer, so the time measured is the close phase.)
     #[tokio::test(start_paused = true)]
     async fn reconnect_closes_its_sessions_concurrently() {
         let fx = fixture();
         let stuck = || Arc::new(StubbornSession::new(HOUR, Duration::ZERO, Arc::default()));
         insert_stub_workspace(&fx.mgr, "w-stub", stuck());
-        fx.mgr.state().workspaces.get_mut("w-stub").unwrap().config = redis_cfg();
+        fx.mgr.state().workspaces.get_mut("w-stub").unwrap().config = refused_redis_cfg();
         let mut sids = Vec::new();
         for _ in 0..2 {
             let sid = fx
@@ -4959,14 +4982,14 @@ mod tests {
         }
     }
 
-    /// A key-value (Redis) workspace takes the same path: while its driver cannot connect
+    /// A key-value (Redis) workspace takes the same path: when its connection is refused
     /// the reconnect is refused cleanly, the workspace left open as after a lost connection
     /// (flag cleared, the next attempt gets the same answer) and closable.
     #[tokio::test]
     async fn a_redis_workspace_reconnect_is_refused_cleanly() {
         let fx = fixture();
         meta_workspace(&fx, "r1");
-        fx.mgr.state().workspaces.get_mut("r1").unwrap().config = redis_cfg();
+        fx.mgr.state().workspaces.get_mut("r1").unwrap().config = refused_redis_cfg();
         let e = fx.mgr.reconnect_workspace("r1").await.unwrap_err();
         assert_eq!(e.kind, ErrorKind::Invalid, "{}", e.message);
         {
@@ -8145,6 +8168,14 @@ mod tests {
         c
     }
 
+    /// A Redis connection refused before anything is dialed, with the experimental flag
+    /// on or off (`TLS` mode `Prefer`, which Redis does not offer).
+    fn refused_redis_cfg() -> ConnectionConfig {
+        let mut c = redis_cfg();
+        c.ssl.mode = SslMode::Prefer;
+        c
+    }
+
     #[test]
     fn redis_config_checks() {
         let ok = redis_cfg();
@@ -8707,5 +8738,165 @@ mod tests {
         assert!(!diagrams_on(DriverKind::MongoDb, Some("diagrams,mongodb")));
         assert!(!diagrams_on(DriverKind::MongoDb, None));
         assert!(!diagrams_on(DriverKind::Redis, Some("diagrams")));
+    }
+
+    /// A session of neither SQL family: keys or documents, whatever the trait defaults
+    /// say, with a fixed element count and two databases.
+    struct NonSqlStub;
+
+    #[async_trait]
+    impl SessionBase for NonSqlStub {
+        fn server_version(&self) -> String {
+            "stub 1".into()
+        }
+        async fn list_schemas(&self) -> AppResult<Vec<String>> {
+            Ok(vec!["db0".into(), "db1".into()])
+        }
+        async fn list_objects(&self, _schema: Option<&str>) -> AppResult<Vec<DbObject>> {
+            Ok(Vec::new())
+        }
+        async fn count_rows(&self, _obj: &ObjectRef, _exact: u64) -> AppResult<RowCount> {
+            Ok(RowCount::Exact(3))
+        }
+        fn canceller(&self) -> Arc<dyn Canceller> {
+            struct Nothing;
+            #[async_trait]
+            impl Canceller for Nothing {
+                async fn cancel(&self) -> AppResult<()> {
+                    Ok(())
+                }
+            }
+            Arc::new(Nothing)
+        }
+        async fn close(&self) -> AppResult<()> {
+            Ok(())
+        }
+        async fn catalog(&self, schema: Option<&str>) -> AppResult<Catalog> {
+            Ok(Catalog {
+                schema: schema.map(String::from),
+                tables: Vec::new(),
+            })
+        }
+        async fn list_databases(&self) -> AppResult<Vec<String>> {
+            self.list_schemas().await
+        }
+    }
+
+    impl DocumentSession for NonSqlStub {}
+    impl KeyValueSession for NonSqlStub {}
+
+    /// Every manager entry point a command reaches with a `workspace_id` (the commands of
+    /// `commands.rs` that take one, plus the transfer jobs' `open_job_session`), on a
+    /// key-value (Redis) and on a document (MongoDB) workspace: what any session does
+    /// answers, everything that needs SQL is `Invalid` with a fixed text before anything
+    /// connects (no `Connection` error, no "experimental" refusal of a connect attempt),
+    /// and nothing panics.
+    #[tokio::test]
+    async fn every_workspace_command_on_a_non_sql_workspace() {
+        use crate::driver::ddl::AlterOp;
+        use crate::driver::dml::{EditValue, RowChange, RowKey};
+        let fx = fixture();
+        let stub = Arc::new(NonSqlStub);
+        let families = [
+            ("redis", redis_cfg(), AnySession::KeyValue(stub.clone())),
+            ("mongo", mongo_cfg(SslMode::Disable), AnySession::Documents(stub.clone())),
+        ];
+        let key = ObjectRef {
+            schema: Some("db0".into()),
+            name: "k".into(),
+        };
+        let filters = [Filter {
+            column: Some("v".into()),
+            op: FilterOp::Eq,
+            values: vec!["1".into()],
+        }];
+        let changes = [RowChange::Update {
+            key: RowKey(vec![("id".into(), CellValue::Int(1))]),
+            set: vec![("v".into(), EditValue::Text("z".into()))],
+        }];
+        let row = RowKey(vec![("id".into(), CellValue::Int(1))]);
+        let ops = [AlterOp::DropColumn { name: "v".into() }];
+        let page = PageRequest {
+            object: key.clone(),
+            limit: 10,
+            offset: 0,
+            sort: None,
+            filters: Vec::new(),
+            combine: FilterCombine::default(),
+        };
+        let any = FilterCombine::default();
+        for (family, config, browse) in families {
+            let ws = family;
+            fx.mgr.state().workspaces.insert(
+                ws.into(),
+                Workspace {
+                    config,
+                    browse,
+                    ..counted_stub(Arc::default(), false)
+                },
+            );
+            let (m, k) = (&fx.mgr, &key);
+            let refused: Vec<(&str, AppError)> = vec![
+                ("table_page", m.table_page(ws, &page).await.unwrap_err()),
+                ("table_count filtered", m.table_count(ws, &key, &filters, any, 10).await.unwrap_err()),
+                ("filters_preview_sql", m.filters_preview_sql(ws, &key, &filters, any).await.unwrap_err()),
+                ("table_info", m.table_info(ws, &key).await.unwrap_err()),
+                ("table_ddl", m.on_browse(ws, |b| async move { b.table_ddl(k).await }).await.unwrap_err()),
+                ("changes_preview", m.changes_preview(ws, &key, &changes).await.unwrap_err()),
+                ("changes_apply", m.changes_apply(ws, &key, &changes, true).await.unwrap_err()),
+                ("structure_preview", m.structure_preview(ws, &key, &ops).await.unwrap_err()),
+                ("structure_apply", m.structure_apply(ws, &key, &ops, true, None).await.unwrap_err()),
+                ("cell_value", m.cell_value(ws, &key, &row, "v").await.unwrap_err()),
+                ("routines_list", m.routines_list(ws, None).await.unwrap_err()),
+                ("sql_session_open", m.open_sql_session_on(ws, None).await.unwrap_err()),
+                ("sql_session_open db", m.open_sql_session_on(ws, Some("db1")).await.unwrap_err()),
+                ("open_job_session", m.open_job_session(ws).await.err().unwrap()),
+                ("workspace_switch_database", m.switch_database(ws, "db1").await.unwrap_err()),
+                ("documents_page", m.documents_page(ws, &key, &DocumentQuery::default(), 0, 10, &[]).await.unwrap_err()),
+                ("documents_count", m.documents_count(ws, &key, &DocumentQuery::default(), 10).await.unwrap_err()),
+                ("documents_fields", m.documents_fields(ws, &key).await.unwrap_err()),
+                ("document_get", m.document_get(ws, &key, "1", DocFormat::Shell).await.unwrap_err()),
+            ];
+            for (what, e) in &refused {
+                assert_eq!(e.kind, ErrorKind::Invalid, "{family} {what}: {}", e.message);
+                assert!(!e.message.is_empty(), "{family} {what}");
+                assert!(!e.message.contains("experimental"), "{family} {what}: {}", e.message);
+            }
+            // The key-value reads, on the document workspace only.
+            let kv = m.on_key_value(ws, |s| async move { s.keyspace().await }).await;
+            match family {
+                "mongo" => assert_eq!(
+                    kv.unwrap_err().message,
+                    "not supported by this connection"
+                ),
+                // The stub keeps the trait's default: not available yet.
+                _ => assert_eq!(kv.unwrap_err().kind, ErrorKind::Invalid),
+            }
+            // What every session does.
+            let schemas = m.on_browse_any(ws, |b| async move { b.base().list_schemas().await });
+            assert_eq!(schemas.await.unwrap(), ["db0", "db1"]);
+            let objects = m.on_browse_any(ws, |b| async move { b.base().list_objects(Some("db0")).await });
+            assert!(objects.await.unwrap().is_empty());
+            assert_eq!(m.table_count(ws, &key, &[], any, 10).await.unwrap(), RowCount::Exact(3));
+            assert!(m.catalog(ws, Some("db0"), false).await.unwrap().tables.is_empty());
+            assert_eq!(m.databases_list(ws).await.unwrap(), ["db0", "db1"]);
+            assert_eq!(m.workspace_throughput(ws).unwrap(), None);
+            m.table_count_cancel(ws, "c1").await.unwrap();
+            m.changes_cancel(ws).await.unwrap();
+            m.documents_cancel(ws, &key).await.unwrap();
+            m.close_workspace(ws).await.unwrap();
+            assert_eq!(m.table_page(ws, &page).await.unwrap_err().kind, ErrorKind::NotFound);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_redis_workspace_opens_on_its_database_schema() {
+        let browse = AnySession::KeyValue(Arc::new(NonSqlStub));
+        for (database, schema) in [(Some("3"), "db3"), (Some(""), "db0"), (None, "db0")] {
+            let mut c = redis_cfg();
+            c.database = database.map(String::from);
+            let opened = opened_database(&c, &browse).await;
+            assert_eq!(opened.as_deref(), Some(schema), "{database:?}");
+        }
     }
 }
