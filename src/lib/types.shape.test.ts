@@ -1,4 +1,6 @@
 import { expect, test } from "vitest";
+import { isStructureChanged } from "./errors";
+import type { AppError } from "./types";
 import type {
   AccountDetail,
   AccountKind,
@@ -667,6 +669,21 @@ test("AlterOp, TableAction, StructurePreview and StructureOutcome", () => {
   expect(failed.error?.kind).toBe("query");
   const done: StructureOutcome = JSON.parse('{"applied":true,"failedIndex":null,"error":null,"committed":0}');
   expect(done).toEqual({ applied: true, failedIndex: null, error: null, committed: 0 });
+});
+
+// manager.rs structure_refusals_name_nothing_and_keep_their_wire_shape (the same literal JSON).
+test("structure commit refusals", () => {
+  const changed: AppError = JSON.parse(
+    '{"kind":"invalid","message":"the table changed since this commit was reviewed: review the changes again"}',
+  );
+  expect(isStructureChanged(changed)).toBe(true);
+  // Outcome unknown: the kind the store reloads on, never the "table changed" refusal.
+  const unknown: AppError = JSON.parse(
+    '{"kind":"connectionLost","message":"the connection was lost during the structure commit: the structure may or may not have changed, reload the table to check"}',
+  );
+  expect(unknown.kind).toBe("connectionLost");
+  expect(isStructureChanged(unknown)).toBe(false);
+  expect(isStructureChanged({ kind: "invalid", message: "change 0: type: empty" })).toBe(false);
 });
 
 // boards.rs board_wire_shape (the same literal JSON).

@@ -275,15 +275,25 @@ export const structurePreview = (workspaceId: string, object: ObjectRef, ops: Al
  * Plans `ops` again on the structure read now and runs them on the browse connection (all
  * or nothing on PostgreSQL and SQLite; one statement on MySQL / MariaDB). Rejects like
  * `structurePreview`, with confirmationRequired on a protected connection when not
- * `confirmed` (before anything is read), cancelled (`changesCancel`), or connectionLost
- * (outcome unknown).
+ * `confirmed` (before anything is read), cancelled (`changesCancel`), or connectionLost /
+ * connection / io (outcome unknown: the structure may or may not have changed).
+ *
+ * `approved`: the preview the user was shown (the whole `structurePreview()` result, as
+ * received: statements, notes, transactional). The backend compares it with the preview of
+ * the plan it makes now and, when they differ in any field (another statement, a warning
+ * that appeared, no longer all or nothing), runs nothing and rejects with invalid
+ * (`isStructureChanged`): the table changed since the preview, show the new one. Required
+ * with `confirmed` (a confirmed call without it is rejected with invalid). Without
+ * `confirmed` it may be left out for now, and the commit then runs unchecked against what
+ * was shown: the changes panel always sends it, and it then becomes mandatory.
  */
 export const structureApply = (
   workspaceId: string,
   object: ObjectRef,
   ops: AlterOp[],
   confirmed = false,
-) => invoke<StructureOutcome>("structure_apply", { workspaceId, object, ops, confirmed });
+  approved: StructurePreview | null = null,
+) => invoke<StructureOutcome>("structure_apply", { workspaceId, object, ops, confirmed, approved });
 
 /** The exact SQL that truncating or dropping the table would run; never executed. */
 export const tableActionPreview = (workspaceId: string, object: ObjectRef, action: TableAction) =>
