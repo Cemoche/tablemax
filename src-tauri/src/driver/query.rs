@@ -18,9 +18,10 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::dml::RowKey;
 use super::meta::{ColumnInfo, TableInfo};
 use super::sql::{qualified, quote_ident, quote_literal};
-use super::{Dialect, PageRequest, ResultSet, RowCount, SortDir};
+use super::{Dialect, ObjectKind, PageRequest, ResultSet, RowCount, SortDir};
 use crate::error::{AppError, AppResult, ErrorKind};
 use crate::value::CellValue;
 
@@ -107,8 +108,27 @@ pub fn build_page(d: Dialect, info: &TableInfo, req: &PageRequest) -> AppResult<
     let top = if zero_top { "TOP (0) " } else { "" };
     b.sql = format!("SELECT {top}* FROM {}", qualified(d, &info.object));
     b.push_where(info, &req.filters, req.combine)?;
+    push_order(&mut b, info, req.sort.as_ref())?;
+    b.sql.push_str(&match d {
+        Dialect::SqlServer if zero_top => String::new(),
+        Dialect::SqlServer => format!(
+            " OFFSET {} ROWS FETCH NEXT {} ROWS ONLY",
+            req.offset, req.limit
+        ),
+        Dialect::Postgres | Dialect::MySql | Dialect::Sqlite => {
+            format!(" LIMIT {} OFFSET {}", req.limit, req.offset)
+        }
+    });
+    Ok(b.finish())
+}
+
+/// ` ORDER BY <sort>, <default order>` as the grid pages: the explicit sort, then the
+/// default order (row key, else SQLite's rowid) as a tiebreaker; SQL Server's
+/// `(SELECT NULL)` when there is neither; nothing otherwise.
+fn push_order(b: &mut Builder, info: &TableInfo, sort: Option<&(String, SortDir)>) -> AppResult<()> {
+    let d = b.d;
     let mut order = Vec::new();
-    if let Some((col, dir)) = &req.sort {
+    if let Some((col, dir)) = sort {
         known_column(info, col)?;
         let dir = match dir {
             SortDir::Asc => "ASC",
@@ -116,7 +136,7 @@ pub fn build_page(d: Dialect, info: &TableInfo, req: &PageRequest) -> AppResult<
         };
         order.push(format!("{} {dir}", quote_ident(d, col)));
     }
-    let sorted = req.sort.as_ref().map(|(c, _)| c.as_str());
+    let sorted = sort.map(|(c, _)| c.as_str());
     order.extend(
         default_order(d, info)
             .into_iter()
@@ -130,16 +150,227 @@ pub fn build_page(d: Dialect, info: &TableInfo, req: &PageRequest) -> AppResult<
         b.sql.push_str(" ORDER BY ");
         b.sql.push_str(&order.join(", "));
     }
-    b.sql.push_str(&match d {
-        Dialect::SqlServer if zero_top => String::new(),
-        Dialect::SqlServer => format!(
-            " OFFSET {} ROWS FETCH NEXT {} ROWS ONLY",
-            req.offset, req.limit
-        ),
-        Dialect::Postgres | Dialect::MySql | Dialect::Sqlite => {
-            format!(" LIMIT {} OFFSET {}", req.limit, req.offset)
+    Ok(())
+}
+
+/// The file export reads PostgreSQL, MySQL / MariaDB and SQLite only (`Session::stream_rows`).
+fn export_dialect(d: Dialect) -> AppResult<()> {
+    match d {
+        Dialect::Postgres | Dialect::MySql | Dialect::Sqlite => Ok(()),
+        Dialect::SqlServer => Err(invalid("export is not supported yet on SQL Server")),
+    }
+}
+
+/// `"c1", "c2", …`: the exported columns in the order given, every one a column of the
+/// table, none twice; all of them in definition order when `columns` is empty.
+fn select_list(d: Dialect, info: &TableInfo, columns: &[String]) -> AppResult<String> {
+    if columns.is_empty() {
+        if info.columns.is_empty() {
+            return Err(invalid("the table has no column to export"));
         }
-    });
+        let all: Vec<String> = info.columns.iter().map(|c| quote_ident(d, &c.name)).collect();
+        return Ok(all.join(", "));
+    }
+    let mut list = Vec::with_capacity(columns.len());
+    for (i, name) in columns.iter().enumerate() {
+        known_column(info, name)?;
+        if columns[..i].contains(name) {
+            return Err(invalid(format!("column {name} is exported twice")));
+        }
+        list.push(quote_ident(d, name));
+    }
+    Ok(list.join(", "))
+}
+
+/// What a file export of a table, a filtered grid or a page reads:
+/// `SELECT <columns> FROM t [WHERE …] [ORDER BY …] [LIMIT n OFFSET m]`, the statement of
+/// [`build_page`] with the chosen columns in their order (empty: every column, in
+/// definition order) instead of `*`, the same filters, the same order of rows (sort, then
+/// row key or rowid), and a `LIMIT` only for a page (`page` = (limit, offset)). Every
+/// value bound, every identifier quoted. `Invalid` for an unknown or repeated column, a
+/// filter the page refuses, and SQL Server (no streamed read yet).
+pub fn build_export(
+    d: Dialect,
+    info: &TableInfo,
+    columns: &[String],
+    filters: &[Filter],
+    combine: FilterCombine,
+    sort: Option<&(String, SortDir)>,
+    page: Option<(u32, u64)>,
+) -> AppResult<Statement> {
+    export_dialect(d)?;
+    let mut b = Builder::new(d);
+    b.sql = format!(
+        "SELECT {} FROM {}",
+        select_list(d, info, columns)?,
+        qualified(d, &info.object)
+    );
+    b.push_where(info, filters, combine)?;
+    push_order(&mut b, info, sort)?;
+    if let Some((limit, offset)) = page {
+        b.sql.push_str(&format!(" LIMIT {limit} OFFSET {offset}"));
+    }
+    Ok(b.finish())
+}
+
+/// Most selected rows one export reads back by key (spec §3: "au plus 1 000 lignes").
+pub const MAX_EXPORT_KEYS: usize = 1000;
+/// Bound parameters one statement of [`build_rows_by_keys`] holds at most (see
+/// [`key_chunks`]): far below PostgreSQL's and MySQL's 65,535 placeholders and SQLite's
+/// 32,766 variables.
+pub const MAX_KEY_PARAMS: usize = 10_000;
+/// Bytes of key values one statement holds at most (see [`key_chunks`]): far below the
+/// smallest `max_allowed_packet` a MySQL / MariaDB server ships with (4 MiB).
+pub const MAX_KEY_BYTES: usize = 1024 * 1024;
+
+/// About how many bytes a key value takes once bound.
+fn key_value_bytes(v: &CellValue) -> usize {
+    match v {
+        CellValue::BigInt(s)
+        | CellValue::Decimal(s)
+        | CellValue::Text(s)
+        | CellValue::Json(s)
+        | CellValue::Temporal(s) => s.len(),
+        CellValue::Bytes { len, .. } => *len as usize,
+        CellValue::LongText { len, .. } => *len as usize,
+        CellValue::Null
+        | CellValue::Absent
+        | CellValue::Bool(_)
+        | CellValue::Int(_)
+        | CellValue::Float(_) => 8,
+    }
+}
+
+/// `keys` cut into runs that one statement of [`build_rows_by_keys`] can bind: at most
+/// [`MAX_KEY_PARAMS`] values and [`MAX_KEY_BYTES`] of them per run, at least one key each,
+/// in the order given.
+pub fn key_chunks(keys: &[RowKey]) -> Vec<&[RowKey]> {
+    let mut chunks = Vec::new();
+    let (mut start, mut params, mut bytes) = (0, 0, 0);
+    for (i, key) in keys.iter().enumerate() {
+        let (p, n) = (
+            key.0.len(),
+            key.0.iter().map(|(_, v)| key_value_bytes(v)).sum::<usize>(),
+        );
+        if i > start && (params + p > MAX_KEY_PARAMS || bytes + n > MAX_KEY_BYTES) {
+            chunks.push(&keys[start..i]);
+            (start, params, bytes) = (i, 0, 0);
+        }
+        params += p;
+        bytes += n;
+    }
+    if start < keys.len() {
+        chunks.push(&keys[start..]);
+    }
+    chunks
+}
+
+/// A selected row's key as the export reads it back: exactly the row key's columns, each
+/// once, with a whole, non-NULL value (the grid sends what it loaded).
+fn check_export_key(cols: &[String], key: &RowKey) -> AppResult<()> {
+    if let Some((extra, _)) = key.0.iter().find(|(n, _)| !cols.contains(n)) {
+        return Err(invalid(format!(
+            "{extra} is not part of the row key of the selected rows"
+        )));
+    }
+    for col in cols {
+        let mut found = key.0.iter().filter(|(n, _)| n == col);
+        let value = match (found.next(), found.next()) {
+            (Some((_, v)), None) => v,
+            (None, _) => {
+                return Err(invalid(format!(
+                    "a selected row's key has no value for {col}"
+                )));
+            }
+            (Some(_), Some(_)) => {
+                return Err(invalid(format!(
+                    "a selected row's key gives {col} twice"
+                )));
+            }
+        };
+        let cut = match value {
+            CellValue::Null | CellValue::Absent => {
+                return Err(invalid(format!(
+                    "a selected row has no value for its key column {col}: it cannot be read again"
+                )));
+            }
+            CellValue::LongText { .. } => true,
+            CellValue::Bytes { len, hex_preview } => {
+                *len > crate::value::BYTES_PREVIEW as u64 || hex_preview.len() as u64 != *len * 2
+            }
+            _ => false,
+        };
+        if cut {
+            return Err(invalid(format!(
+                "the {col} key of a selected row was cut by the grid: it cannot be read again"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// What a file export of selected rows reads: `SELECT <columns> FROM t WHERE <keys>
+/// ORDER BY <row key>`, the rows found again by their row key with the values the grid
+/// loaded, each bound like a row change's key (`dml::key_condition`): `k IN (…)` for a
+/// one-column key, `(k1 = … AND k2 = …) OR (…)` otherwise. A key matches one row at most
+/// (primary key or unique index on NOT NULL columns); a row deleted or re-keyed since is
+/// simply not returned. Cut the keys with [`key_chunks`] first. `Invalid` for a view or a
+/// table without row key, no key, more than [`MAX_EXPORT_KEYS`], a key that misses a
+/// column or holds a NULL or cut value, and SQL Server.
+pub fn build_rows_by_keys(
+    d: Dialect,
+    info: &TableInfo,
+    columns: &[String],
+    keys: &[RowKey],
+) -> AppResult<Statement> {
+    export_dialect(d)?;
+    if info.kind == ObjectKind::View {
+        return Err(invalid(
+            "the rows of a view cannot be read again by key: export the view instead",
+        ));
+    }
+    let cols = match info.row_key.as_deref() {
+        Some(cols) if !cols.is_empty() => cols,
+        _ => {
+            return Err(invalid(
+                "the table has no primary key or unique index on NOT NULL columns: its rows cannot be read again by key",
+            ));
+        }
+    };
+    if keys.is_empty() {
+        return Err(invalid("no row is selected"));
+    }
+    if keys.len() > MAX_EXPORT_KEYS {
+        return Err(invalid(format!(
+            "at most {MAX_EXPORT_KEYS} selected rows can be exported"
+        )));
+    }
+    for key in keys {
+        check_export_key(cols, key)?;
+    }
+    let mut b = Builder::new(d);
+    b.sql = format!(
+        "SELECT {} FROM {} WHERE ",
+        select_list(d, info, columns)?,
+        qualified(d, &info.object)
+    );
+    let condition = if let [col] = cols {
+        let mut values = Vec::with_capacity(keys.len());
+        for key in keys {
+            let value = key.0.iter().find(|(n, _)| n == col).map(|(_, v)| v);
+            let value = value.ok_or_else(|| invalid(format!("row key is incomplete: {col} is missing")))?;
+            values.push(super::dml::key_value(&mut b, info, col, value)?);
+        }
+        format!("{} IN ({})", quote_ident(d, col), values.join(", "))
+    } else {
+        let mut any = Vec::with_capacity(keys.len());
+        for key in keys {
+            any.push(format!("({})", super::dml::key_condition(&mut b, info, key)?));
+        }
+        any.join(" OR ")
+    };
+    b.sql.push_str(&condition);
+    push_order(&mut b, info, None)?;
     Ok(b.finish())
 }
 
@@ -2342,5 +2573,214 @@ mod tests {
         ] {
             assert!(!is_binary(Dialect::SqlServer, t), "{t}");
         }
+    }
+
+    // ---- File export (build_export, build_rows_by_keys, key_chunks) ----
+
+    fn names(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn rk(pairs: &[(&str, CellValue)]) -> RowKey {
+        RowKey(pairs.iter().map(|(n, v)| (n.to_string(), v.clone())).collect())
+    }
+
+    fn id_key(i: i64) -> RowKey {
+        rk(&[("id", CellValue::Int(i))])
+    }
+
+    #[test]
+    fn build_export_selects_columns_in_order() {
+        let info = pg_info();
+        let sort = ("note".to_string(), SortDir::Desc);
+        let s = build_export(
+            Dialect::Postgres,
+            &info,
+            &names(&["note", "id"]),
+            &[f("amount", FilterOp::Gt, &["5"]), f("note", FilterOp::IsNotNull, &[])],
+            FilterCombine::Or,
+            Some(&sort),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            s.sql,
+            r#"SELECT "note", "id" FROM "public"."order" WHERE ("amount" > CAST($1::text AS numeric)) OR ("note" IS NOT NULL) ORDER BY "note" DESC, "id""#
+        );
+        assert_eq!(s.params, texts(&["5"]));
+        // No column chosen: all of them, in definition order; no LIMIT without a page.
+        let all = build_export(Dialect::MySql, &my_info(), &[], &[], FilterCombine::And, None, None)
+            .unwrap();
+        assert_eq!(
+            all.sql,
+            "SELECT `id`, `note`, `data` FROM `shop`.`order` ORDER BY `id`"
+        );
+        // Refused before anything is built.
+        let err = |columns: &[&str], sort: Option<&(String, SortDir)>| {
+            build_export(Dialect::Sqlite, &info, &names(columns), &[], FilterCombine::And, sort, None)
+                .unwrap_err()
+                .message
+        };
+        assert_eq!(err(&["id", "nope"], None), "unknown column nope");
+        assert_eq!(err(&["id", "note", "id"], None), "column id is exported twice");
+        let bad_sort = ("nope".to_string(), SortDir::Asc);
+        assert_eq!(err(&["id"], Some(&bad_sort)), "unknown column nope");
+        let e = build_export(Dialect::SqlServer, &info, &[], &[], FilterCombine::And, None, None)
+            .unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Invalid);
+        // An identifier is always quoted by the dialect.
+        let mut odd = pg_info();
+        odd.columns.push(column("we\"ird", "text"));
+        let s = build_export(Dialect::Postgres, &odd, &names(&["we\"ird"]), &[], FilterCombine::And, None, None)
+            .unwrap();
+        assert!(s.sql.starts_with(r#"SELECT "we""ird" FROM"#), "{}", s.sql);
+    }
+
+    #[test]
+    fn build_export_page_matches_build_page() {
+        let mut sqlite = info_with("main", vec![column("a", "text"), column("b", "")]);
+        sqlite.row_key = None;
+        sqlite.primary_key = vec![];
+        sqlite.has_rowid = true;
+        let cases = [
+            (Dialect::Postgres, pg_info()),
+            (Dialect::MySql, my_info()),
+            (Dialect::Sqlite, sqlite),
+        ];
+        for (d, info) in cases {
+            for (filters, combine, sort) in [
+                (vec![], FilterCombine::And, None),
+                (
+                    vec![f(&info.columns[1].name, FilterOp::Contains, &["x%"]), any(FilterOp::Eq, "7")],
+                    FilterCombine::Or,
+                    Some((info.columns[0].name.clone(), SortDir::Desc)),
+                ),
+            ] {
+                let req = PageRequest {
+                    object: info.object.clone(),
+                    limit: 300,
+                    offset: 600,
+                    sort: sort.clone(),
+                    filters: filters.clone(),
+                    combine,
+                };
+                let page = build_page(d, &info, &req).unwrap();
+                let export = build_export(d, &info, &[], &filters, combine, sort.as_ref(), Some((300, 600)))
+                    .unwrap();
+                let all: Vec<String> = info.columns.iter().map(|c| quote_ident(d, &c.name)).collect();
+                assert_eq!(
+                    export.sql,
+                    page.sql.replacen("SELECT *", &format!("SELECT {}", all.join(", ")), 1),
+                    "{d:?}"
+                );
+                assert_eq!(export.params, page.params, "{d:?}");
+                // The whole filtered grid: the same statement without its LIMIT.
+                let whole = build_export(d, &info, &[], &filters, combine, sort.as_ref(), None).unwrap();
+                assert_eq!(
+                    format!("{} LIMIT 300 OFFSET 600", whole.sql),
+                    export.sql,
+                    "{d:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn build_rows_by_keys_or_of_keys() {
+        // One key column: an IN list, bound like a row change's key.
+        let s = build_rows_by_keys(
+            Dialect::Postgres,
+            &pg_info(),
+            &names(&["note"]),
+            &[id_key(3), id_key(1)],
+        )
+        .unwrap();
+        assert_eq!(
+            s.sql,
+            r#"SELECT "note" FROM "public"."order" WHERE "id" IN (CAST($1::text AS integer), CAST($2::text AS integer)) ORDER BY "id""#
+        );
+        assert_eq!(s.params, texts(&["3", "1"]));
+        // Several key columns: one condition per key, in the row key's order whatever the
+        // pairs' order; bytes bound natively.
+        let mut info = my_info();
+        info.row_key = Some(names(&["id", "data"]));
+        let keys = [
+            rk(&[("data", CellValue::Bytes { len: 2, hex_preview: "00ff".into() }), ("id", CellValue::Int(1))]),
+            rk(&[("id", CellValue::Text("2".into())), ("data", CellValue::Bytes { len: 0, hex_preview: String::new() })]),
+        ];
+        let s = build_rows_by_keys(Dialect::MySql, &info, &[], &keys).unwrap();
+        assert_eq!(
+            s.sql,
+            "SELECT `id`, `note`, `data` FROM `shop`.`order` WHERE (`id` = ? AND `data` = ?) OR (`id` = ? AND `data` = ?) ORDER BY `id`, `data`"
+        );
+        assert_eq!(
+            s.params,
+            vec![
+                SqlParam::Text("1".into()),
+                SqlParam::Bytes(vec![0, 255]),
+                SqlParam::Text("2".into()),
+                SqlParam::Bytes(vec![]),
+            ]
+        );
+    }
+
+    #[test]
+    fn rows_by_keys_refuses_without_key_and_over_limit() {
+        let info = pg_info();
+        let msg = |info: &TableInfo, keys: &[RowKey]| {
+            let e = build_rows_by_keys(Dialect::Postgres, info, &[], keys).unwrap_err();
+            assert_eq!(e.kind, ErrorKind::Invalid);
+            e.message
+        };
+        let mut view = pg_info();
+        view.kind = ObjectKind::View;
+        assert!(msg(&view, &[id_key(1)]).contains("view"));
+        let mut keyless = pg_info();
+        keyless.row_key = None;
+        assert!(msg(&keyless, &[id_key(1)]).contains("no primary key"));
+        assert_eq!(msg(&info, &[]), "no row is selected");
+        let many: Vec<RowKey> = (0..=MAX_EXPORT_KEYS as i64).map(id_key).collect();
+        assert_eq!(msg(&info, &many), "at most 1000 selected rows can be exported");
+        assert!(build_rows_by_keys(Dialect::Postgres, &info, &[], &many[..MAX_EXPORT_KEYS]).is_ok());
+        assert!(msg(&info, &[rk(&[])]).contains("no value for id"));
+        assert!(msg(&info, &[rk(&[("id", CellValue::Int(1)), ("note", CellValue::Null)])]).contains("note is not part"));
+        assert!(msg(&info, &[rk(&[("id", CellValue::Int(1)), ("id", CellValue::Int(2))])]).contains("twice"));
+        assert!(msg(&info, &[rk(&[("id", CellValue::Null)])]).contains("no value for its key column id"));
+        let cut_text = CellValue::LongText { preview: "abc".into(), len: 20_000 };
+        assert!(msg(&info, &[rk(&[("id", cut_text)])]).contains("was cut"));
+        let cut_bytes = CellValue::Bytes { len: 100, hex_preview: "00".repeat(64) };
+        assert!(msg(&info, &[rk(&[("id", cut_bytes)])]).contains("was cut"));
+        let e = build_rows_by_keys(Dialect::SqlServer, &info, &[], &[id_key(1)]).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Invalid);
+    }
+
+    #[test]
+    fn key_chunks_bound_params_and_bytes() {
+        assert!(key_chunks(&[]).is_empty());
+        let small: Vec<RowKey> = (0..MAX_EXPORT_KEYS as i64).map(id_key).collect();
+        assert_eq!(key_chunks(&small).len(), 1, "a thousand integer keys fit one statement");
+        // Wide keys: at most MAX_KEY_PARAMS values per statement.
+        let wide: Vec<RowKey> = (0..1000)
+            .map(|i| RowKey((0..32).map(|c| (format!("k{c}"), CellValue::Int(i))).collect()))
+            .collect();
+        let chunks = key_chunks(&wide);
+        assert!(chunks.len() >= 4, "{}", chunks.len());
+        assert!(chunks.iter().all(|c| c.len() * 32 <= MAX_KEY_PARAMS));
+        assert_eq!(chunks.iter().map(|c| c.len()).sum::<usize>(), 1000);
+        // Long text keys: at most MAX_KEY_BYTES of values per statement, in order.
+        let long: Vec<RowKey> = (0..1000)
+            .map(|i| rk(&[("id", CellValue::Text(format!("{i:04}{}", "x".repeat(3000))))]))
+            .collect();
+        let chunks = key_chunks(&long);
+        assert!(chunks.len() >= 3, "{}", chunks.len());
+        for c in &chunks {
+            let bytes: usize = c.iter().map(|k| key_value_bytes(&k.0[0].1)).sum();
+            assert!(bytes <= MAX_KEY_BYTES, "{bytes}");
+        }
+        let flat: Vec<&RowKey> = chunks.iter().flat_map(|c| c.iter()).collect();
+        assert!(flat.iter().zip(&long).all(|(a, b)| *a == b));
+        // A key larger than the bound still gets a statement of its own.
+        let huge = [rk(&[("id", CellValue::Text("y".repeat(MAX_KEY_BYTES + 1)))]), id_key(1)];
+        assert_eq!(key_chunks(&huge).iter().map(|c| c.len()).collect::<Vec<_>>(), vec![1, 1]);
     }
 }
