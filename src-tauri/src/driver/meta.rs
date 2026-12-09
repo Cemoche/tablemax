@@ -56,7 +56,9 @@ pub struct IndexInfo {
     pub primary: bool,
     /// `CREATE INDEX ...` when the engine has one: PostgreSQL (`pg_get_indexdef`), SQLite
     /// named indexes, MySQL/MariaDB (written from `information_schema.STATISTICS`, the
-    /// primary key as `ALTER TABLE … ADD PRIMARY KEY`).
+    /// primary key as `ALTER TABLE … ADD PRIMARY KEY`; with the method and `INVISIBLE` /
+    /// `IGNORED`, without the index COMMENT or a FULLTEXT `WITH PARSER`, which the catalog
+    /// does not give: the server's own DDL shows them).
     pub definition: Option<String>,
 }
 

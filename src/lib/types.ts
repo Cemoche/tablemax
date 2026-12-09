@@ -311,7 +311,10 @@ export interface IndexInfo {
   columns: string[];
   unique: boolean;
   primary: boolean;
-  /** `CREATE INDEX …` (MySQL/MariaDB: written from the catalog, `ALTER TABLE … ADD PRIMARY KEY` for the primary key); null without one. */
+  /**
+   * `CREATE INDEX …`; null without one. MySQL/MariaDB: written from the catalog (`ALTER TABLE …
+   * ADD PRIMARY KEY` for the primary key), INVISIBLE / IGNORED kept, COMMENT and WITH PARSER left out.
+   */
   definition: string | null;
 }
 

@@ -927,19 +927,41 @@ async fn mariadb_sequence_is_not_a_table() {
 }
 
 /// Each index carries a definition read from the catalog (#52): `CREATE … INDEX` with its
-/// key parts (prefix length, DESC, expression) and method, `ADD PRIMARY KEY` for the
-/// primary key. An index with an expression part is never a row key.
+/// key parts (prefix length, DESC, expression), method and visibility, `ADD PRIMARY KEY`
+/// for the primary key; the index COMMENT is left out. Every definition is valid SQL: run on
+/// a copy of the table without indexes, they rebuild the same indexes. An index with an
+/// expression part is never a row key.
 #[tokio::test]
 async fn mysql_index_definitions() {
     for (url, kind) in mysql_targets() {
         let fx = mysql_fixture(&url, kind).await;
         let s = fx.schema.clone();
-        fx.run(&format!(
-            "CREATE TABLE `{s}`.ix (id int NOT NULL, code varchar(40) NOT NULL, body text, \
-             `odd``name` int, PRIMARY KEY (id), UNIQUE KEY ix_code (code(10), id DESC), \
-             KEY ix_odd (`odd``name`), FULLTEXT KEY ix_body (body))"
-        ))
-        .await;
+        let mysql = kind == DriverKind::MySql;
+        let t = format!("`{s}`.`ix`");
+        let copy = format!("`{s}`.`ix_copy`");
+        let columns = "id int NOT NULL, code varchar(40) NOT NULL, body text, \
+                       `odd``name` int, g point NOT NULL";
+        fx.run(&format!("CREATE TABLE {t} ({columns})")).await;
+        fx.run(&format!("CREATE TABLE {copy} ({columns})")).await;
+        let hidden = if mysql { "INVISIBLE" } else { "IGNORED" };
+        let mut create = vec![
+            format!("ALTER TABLE {t} ADD PRIMARY KEY (id)"),
+            format!("CREATE UNIQUE INDEX ix_code ON {t} (code(10), id DESC)"),
+            format!("CREATE INDEX ix_odd ON {t} (`odd``name`) COMMENT 'left out'"),
+            format!("CREATE FULLTEXT INDEX ix_body ON {t} (body)"),
+            // The server reports a prefix length (32) for a SPATIAL part, and refuses it back.
+            format!("CREATE SPATIAL INDEX ix_g ON {t} (g)"),
+            format!("CREATE INDEX ix_hidden ON {t} (code) {hidden}"),
+        ];
+        if mysql {
+            // MySQL writes the literal's quotes as \' in STATISTICS.EXPRESSION.
+            create.push(format!(
+                "CREATE INDEX ix_concat ON {t} ((concat(code, 'it''s')))"
+            ));
+        }
+        for sql in &create {
+            fx.run(sql).await;
+        }
         let info = fx.info("ix").await;
         let def = |name: &str| {
             info.indexes
@@ -948,32 +970,63 @@ async fn mysql_index_definitions() {
                 .unwrap_or_else(|| panic!("{kind:?}: no {name} in {:?}", info.indexes))
                 .definition
                 .clone()
+                .unwrap_or_else(|| panic!("{kind:?}: {name} has no definition"))
         };
-        let t = format!("`{s}`.`ix`");
-        assert_eq!(
-            def("PRIMARY").as_deref(),
-            Some(format!("ALTER TABLE {t} ADD PRIMARY KEY (`id`) USING BTREE").as_str()),
-            "{kind:?}"
-        );
-        assert_eq!(
-            def("ix_code").as_deref(),
-            Some(
-                format!("CREATE UNIQUE INDEX `ix_code` ON {t} (`code`(10), `id` DESC) USING BTREE")
-                    .as_str()
+        for (name, want) in [
+            (
+                "PRIMARY",
+                format!("ALTER TABLE {t} ADD PRIMARY KEY (`id`) USING BTREE"),
             ),
-            "{kind:?}"
-        );
-        assert_eq!(
-            def("ix_odd").as_deref(),
-            Some(format!("CREATE INDEX `ix_odd` ON {t} (`odd``name`) USING BTREE").as_str()),
-            "{kind:?}"
-        );
-        assert_eq!(
-            def("ix_body").as_deref(),
-            Some(format!("CREATE FULLTEXT INDEX `ix_body` ON {t} (`body`)").as_str()),
-            "{kind:?}"
-        );
+            (
+                "ix_code",
+                format!("CREATE UNIQUE INDEX `ix_code` ON {t} (`code`(10), `id` DESC) USING BTREE"),
+            ),
+            (
+                "ix_odd",
+                format!("CREATE INDEX `ix_odd` ON {t} (`odd``name`) USING BTREE"),
+            ),
+            (
+                "ix_body",
+                format!("CREATE FULLTEXT INDEX `ix_body` ON {t} (`body`)"),
+            ),
+            ("ix_g", format!("CREATE SPATIAL INDEX `ix_g` ON {t} (`g`)")),
+            (
+                "ix_hidden",
+                format!("CREATE INDEX `ix_hidden` ON {t} (`code`) USING BTREE {hidden}"),
+            ),
+        ] {
+            assert_eq!(def(name), want, "{kind:?}");
+        }
+        if mysql {
+            let concat = def("ix_concat");
+            assert!(
+                concat.contains("'it''s'") || concat.contains(r"'it\'s'"),
+                "{concat}"
+            );
+            assert!(!concat.contains(r"\'it"), "{concat}");
+        }
         assert_eq!(info.row_key, Some(vec!["id".to_string()]));
+
+        // Valid SQL that means the same index: run on the copy, the same indexes come back.
+        for i in &info.indexes {
+            let sql = def(&i.name).replace(&t, &copy);
+            fx.s.execute(&sql)
+                .await
+                .unwrap_or_else(|e| panic!("{kind:?}: {sql}: {e:?}"));
+        }
+        let rebuilt = fx.info("ix_copy").await;
+        let shape = |i: &tablemax_lib::driver::meta::IndexInfo, table: &str| {
+            (
+                i.name.clone(),
+                i.columns.clone(),
+                i.unique,
+                i.primary,
+                i.definition.clone().map(|d| d.replace(table, &t)),
+            )
+        };
+        let want: Vec<_> = info.indexes.iter().map(|i| shape(i, &t)).collect();
+        let got: Vec<_> = rebuilt.indexes.iter().map(|i| shape(i, &copy)).collect();
+        assert_eq!(got, want, "{kind:?}");
 
         // Functional key parts: MySQL 8 only.
         if kind != DriverKind::MySql {
@@ -1054,6 +1107,7 @@ async fn mysql_and_mariadb_report_the_same_actions_and_integer_types() {
             "{kind:?}"
         );
         assert!(info.columns.iter().all(|c| c.base_type == c.type_name));
+        let types = got;
 
         fx.run(&format!(
             "CREATE TABLE {q}.acts (id int PRIMARY KEY, p1 int, p2 int, p3 int, p4 int, p5 int, \
@@ -1085,6 +1139,23 @@ async fn mysql_and_mariadb_report_the_same_actions_and_integer_types() {
             ],
             "{kind:?}"
         );
+
+        // The diagram reads them as the Structure view does.
+        let graph = fx.s.schema_graph(Some(&fx.schema)).await.unwrap();
+        let ints = graph.tables.iter().find(|t| t.name == "ints").unwrap();
+        let drawn: Vec<(&str, &str)> = ints
+            .columns
+            .iter()
+            .map(|c| (c.name.as_str(), c.type_name.as_str()))
+            .collect();
+        assert_eq!(drawn, types, "{kind:?}");
+        let drawn: Vec<(&str, &str, &str)> = graph
+            .links
+            .iter()
+            .filter(|l| l.table == "acts")
+            .map(|l| (l.name.as_str(), l.on_update.as_str(), l.on_delete.as_str()))
+            .collect();
+        assert_eq!(drawn, got, "{kind:?}");
     }
 }
 
