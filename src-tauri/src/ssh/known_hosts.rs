@@ -1,9 +1,22 @@
 //! Host key verification against the system and app `known_hosts` files.
+//!
+//! The files are read with blocking I/O: the tunnel calls this module through
+//! `spawn_blocking`. Each file is read once per check, through one handle and at most
+//! [`KNOWN_HOSTS_MAX`] bytes (`ssh::read_text_file`), then parsed in memory the way russh
+//! parses it.
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
+use data_encoding::BASE64_MIME;
+use hmac::{Hmac, KeyInit, Mac};
 use russh::keys::{Algorithm, HashAlg, PublicKey};
+use sha1::Sha1;
 
 use crate::error::{AppError, AppResult, ErrorKind};
+
+/// A `known_hosts` file larger than this is not read, and the host key is then
+/// unverifiable (never trusted): about 30,000 entries of RSA keys, 100,000 of Ed25519 ones.
+pub const KNOWN_HOSTS_MAX: u64 = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum HostKeyVerdict {
@@ -26,6 +39,8 @@ pub enum HostKeyVerdict {
     },
 }
 
+/// Paths only, no secret: `Clone` (and no `Debug` needed).
+#[derive(Clone)]
 pub struct KnownHosts {
     /// `~/.ssh/known_hosts`, read only.
     pub system: Option<PathBuf>,
@@ -85,16 +100,22 @@ impl FileVerdict {
     }
 }
 
-/// The line number of `path` that marks `key` `@revoked`, whatever the line's host
+/// The text of `path`, `None` when it does not exist. Any other failure (no permission,
+/// not a regular file, larger than [`KNOWN_HOSTS_MAX`], not UTF-8) is the reason the host
+/// key cannot be checked, naming the file.
+fn read_file(path: &Path) -> Result<Option<String>, String> {
+    match super::read_text_file(path, KNOWN_HOSTS_MAX) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+/// The line number of `text` that marks `key` `@revoked`, whatever the line's host
 /// pattern (stricter than OpenSSH, which applies it). Fields may be separated by spaces
 /// or tabs. A line whose key does not parse is skipped: it cannot hold the presented
 /// key, which did parse.
-fn revoked_line(path: &Path, key: &PublicKey) -> Result<Option<usize>, String> {
-    let text = match std::fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("{}: {e}", path.display())),
-    };
+fn revoked_line(text: &str, key: &PublicKey) -> Option<usize> {
     let revokes = |line: &str| {
         let mut fields = line.split([' ', '\t']).filter(|f| !f.is_empty());
         fields.next() == Some("@revoked")
@@ -103,47 +124,89 @@ fn revoked_line(path: &Path, key: &PublicKey) -> Result<Option<usize>, String> {
                 .and_then(|b64| russh::keys::parse_public_key_base64(b64).ok())
                 .is_some_and(|k| k.key_data() == key.key_data())
     };
-    Ok(text.lines().position(revokes).map(|i| i + 1))
+    text.lines().position(revokes).map(|i| i + 1)
 }
 
-/// The keys `path` records for `host:port` (none when the file does not exist). The
-/// file is opened first: russh reads a file it cannot open (e.g. permission denied) as
-/// empty, which would turn a known host into a first contact.
+/// Whether `pattern` (a known_hosts line's first field: names separated by commas, each
+/// plain or hashed `|1|salt|hash`) names `host`, exactly as russh's private
+/// `match_hostname` decides.
+fn matches_host(host: &str, pattern: &str) -> bool {
+    pattern.split(',').any(|entry| {
+        if !entry.starts_with("|1|") {
+            return host == entry;
+        }
+        let mut parts = entry.split('|').skip(2);
+        let mut decoded = || parts.next().map(|p| BASE64_MIME.decode(p.as_bytes()));
+        let (Some(Ok(salt)), Some(Ok(hash))) = (decoded(), decoded()) else {
+            return false;
+        };
+        <Hmac<Sha1> as KeyInit>::new_from_slice(&salt)
+            .is_ok_and(|mac| mac.chain_update(host).verify_slice(&hash).is_ok())
+    })
+}
+
+/// The keys `text` records for `host:port`, read line by line as russh's
+/// `known_host_keys_path` reads a file: a line starting with `#` is skipped, fields are
+/// separated by single spaces (first the host names, third the key), and a key that does
+/// not parse on a line naming the host fails the whole file. The same reading, from text
+/// read once and bounded (`known_host_keys_path` reads a file whole, whatever its size or
+/// type, and takes a file it cannot open for an empty one).
 ///
 /// Marker lines never count as keys of the host: russh takes `@revoked` /
 /// `@cert-authority` for the host pattern, which never matches. `revoked_line` reads
 /// the `@revoked` lines; a `@cert-authority` key is not a host key (host certificates
 /// are not trusted through a CA: only their underlying key is pinned).
-fn recorded_keys(path: &Path, host: &str, port: u16) -> Result<Vec<PublicKey>, String> {
-    let reason = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
-    match std::fs::File::open(path) {
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(reason(&e)),
+fn host_keys_in(text: &str, host: &str, port: u16) -> Result<Vec<PublicKey>, russh::keys::Error> {
+    let host_port: Cow<str> = if port == 22 {
+        Cow::Borrowed(host)
+    } else {
+        Cow::Owned(format!("[{host}]:{port}"))
+    };
+    let mut keys = Vec::new();
+    // `split_inclusive` gives the lines `read_line` gives, line ends included.
+    for line in text.split_inclusive('\n') {
+        if line.starts_with('#') {
+            continue;
+        }
+        let mut fields = line.split(' ');
+        let (hosts, key) = (fields.next(), fields.nth(1));
+        if let (Some(hosts), Some(key)) = (hosts, key)
+            && matches_host(&host_port, hosts)
+        {
+            keys.push(russh::keys::parse_public_key_base64(key)?);
+        }
     }
-    match russh::keys::known_hosts::known_host_keys_path(host, port, path) {
-        Ok(keys) => Ok(keys.into_iter().map(|(_, k)| k).collect()),
-        Err(e) => Err(reason(&e)),
+    Ok(keys)
+}
+
+/// The keys `path` records for `host:port` (none when the file does not exist).
+fn recorded_keys(path: &Path, host: &str, port: u16) -> Result<Vec<PublicKey>, String> {
+    match read_file(path)? {
+        Some(text) => {
+            host_keys_in(&text, host, port).map_err(|e| format!("{}: {e}", path.display()))
+        }
+        None => Ok(Vec::new()),
     }
 }
 
 /// russh's `check_known_hosts_path` reads a recorded key of another algorithm as
 /// unknown: compare with every recorded key of the host instead.
 fn check_file(path: &Path, host: &str, port: u16, key: &PublicKey) -> FileVerdict {
-    match revoked_line(path, key) {
+    let text = match read_file(path) {
+        Ok(Some(text)) => text,
+        Ok(None) => return FileVerdict::Unknown,
         Err(reason) => return FileVerdict::Unverifiable(reason),
-        Ok(Some(line)) => {
-            return FileVerdict::Revoked(format!(
-                "{}:{line} marks key {} as @revoked",
-                path.display(),
-                fingerprint(key)
-            ));
-        }
-        Ok(None) => {}
+    };
+    if let Some(line) = revoked_line(&text, key) {
+        return FileVerdict::Revoked(format!(
+            "{}:{line} marks key {} as @revoked",
+            path.display(),
+            fingerprint(key)
+        ));
     }
-    let keys = match recorded_keys(path, host, port) {
+    let keys = match host_keys_in(&text, host, port) {
         Ok(keys) => keys,
-        Err(reason) => return FileVerdict::Unverifiable(reason),
+        Err(e) => return FileVerdict::Unverifiable(format!("{}: {e}", path.display())),
     };
     // Parsed RSA keys are all `Rsa { hash: None }`; ECDSA curves are distinct
     // algorithms, as in OpenSSH.
@@ -787,5 +850,169 @@ mod tests {
         // ...and a CA line does not contradict the host key trusted in the app file.
         kh.trust("db.example", 22, &k).unwrap();
         assert_eq!(kh.verify("db.example", 22, &k), HostKeyVerdict::Known);
+    }
+
+    /// A known_hosts line naming `host` hashed (`ssh-keygen -H`), with `salt`.
+    fn hashed(host: &str, salt: &[u8]) -> String {
+        let mac = <Hmac<Sha1> as KeyInit>::new_from_slice(salt)
+            .unwrap()
+            .chain_update(host)
+            .finalize()
+            .into_bytes();
+        let b64 = data_encoding::BASE64;
+        format!("|1|{}|{}", b64.encode(salt), b64.encode(&mac))
+    }
+
+    /// What russh's `known_host_keys_path` and `host_keys_in` read from `text`, as
+    /// comparable values (keys in OpenSSH form, or the error).
+    fn both_readings(
+        dir: &Path,
+        text: &str,
+        host: &str,
+        port: u16,
+    ) -> (Result<Vec<String>, String>, Result<Vec<String>, String>) {
+        let path = dir.join("differential");
+        std::fs::write(&path, text).unwrap();
+        let openssh = |k: &PublicKey| k.to_openssh().unwrap();
+        let russh = russh::keys::known_hosts::known_host_keys_path(host, port, &path)
+            .map(|keys| keys.iter().map(|(_, k)| openssh(k)).collect())
+            .map_err(|e| e.to_string());
+        let ours = host_keys_in(text, host, port)
+            .map(|keys| keys.iter().map(openssh).collect())
+            .map_err(|e| e.to_string());
+        (russh, ours)
+    }
+
+    /// The in-memory reading gives what russh gives for the same file, line for line:
+    /// plain, bracketed and hashed names, lists, comments, markers, separators russh does
+    /// not split on, line ends, and keys that do not parse (on a line of the host or not).
+    #[test]
+    fn host_keys_are_read_as_russh_reads_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let (k1, k2, ec) = (key(), key(), ecdsa_key());
+        let (k1, k2, ec) = (
+            k1.to_openssh().unwrap(),
+            k2.to_openssh().unwrap(),
+            ec.to_openssh().unwrap(),
+        );
+        let salt = [7u8; 20];
+        let lines = [
+            format!("db.example {k1}\n"),
+            format!("[db.example]:2222 {k2}\n"),
+            format!("other.example,db.example {ec}\n"),
+            format!("{} {k2}\n", hashed("db.example", &salt)),
+            format!("{} {k1}\n", hashed("[db.example]:2222", &[1, 2, 3])),
+            format!("{},db.example {ec}\n", hashed("elsewhere", &salt)),
+            "|1|!!!|!!! ssh-ed25519 AAAA\n".to_string(),
+            format!("# db.example {k1}\n"),
+            format!(" # db.example {k1}\n"),
+            format!("db.example\t{}\n", k1.replace(' ', "\t")),
+            format!("db.example {k1}\r\n"),
+            format!("db.example {k1} a comment with spaces\n"),
+            format!("@revoked db.example {k1}\n"),
+            format!("@cert-authority db.example {k2}\n"),
+            format!("db.example  {k1}\n"),
+            "nowhere.example ssh-ed25519 !!!notbase64!!!\n".to_string(),
+            "db.example ssh-ed25519 !!!notbase64!!!\n".to_string(),
+            "db.example\n".to_string(),
+            "db.example ssh-ed25519\n".to_string(),
+            "\n".to_string(),
+            String::new(),
+            format!("db.example {k2}"),
+        ];
+        let queries = [
+            ("db.example", 22),
+            ("db.example", 2222),
+            ("other.example", 22),
+            ("elsewhere", 22),
+            ("nowhere.example", 22),
+            ("absent.example", 22),
+        ];
+        // Each line alone, then every pair in both orders (a file of two lines).
+        let mut files: Vec<String> = lines.to_vec();
+        for a in &lines {
+            for b in &lines {
+                files.push(format!("{a}{b}"));
+            }
+        }
+        for text in &files {
+            for (host, port) in queries {
+                let (russh, ours) = both_readings(dir.path(), text, host, port);
+                assert_eq!(ours, russh, "{host}:{port} in {text:?}");
+            }
+        }
+    }
+
+    /// A file that cannot be read safely is never taken for an empty one: the key cannot
+    /// be verified, and nothing is offered for trust.
+    #[test]
+    fn oversized_or_irregular_files_are_unverifiable() {
+        let dir = tempfile::tempdir().unwrap();
+        let k = key();
+        let sys = dir.path().join("sys");
+        let kh = KnownHosts {
+            system: Some(sys.clone()),
+            ..kh(dir.path())
+        };
+        kh.trust("db.example", 22, &k).unwrap();
+        // Several hundred MiB (sparse): refused after KNOWN_HOSTS_MAX + 1 bytes.
+        std::fs::File::create(&sys)
+            .unwrap()
+            .set_len(512 * 1024 * 1024)
+            .unwrap();
+        match kh.verify("db.example", 22, &k) {
+            HostKeyVerdict::Unverifiable { reason } => {
+                assert!(reason.contains("sys: larger than 16 MiB"), "{reason}")
+            }
+            other => panic!("expected Unverifiable, got {other:?}"),
+        }
+        assert!(kh.host_key_algorithms("db.example", 22).len() == 1);
+        // A directory in its place.
+        std::fs::remove_file(&sys).unwrap();
+        std::fs::create_dir(&sys).unwrap();
+        assert!(matches!(
+            kh.verify("db.example", 22, &k),
+            HostKeyVerdict::Unverifiable { .. }
+        ));
+    }
+
+    /// A FIFO in place of the system file answers at once (Unverifiable) instead of
+    /// waiting forever for a writer.
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_known_hosts_does_not_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let sys = dir.path().join("sys");
+        let c_path = std::ffi::CString::new(sys.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: a valid NUL-terminated path; mkfifo only creates the node.
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        let kh = KnownHosts {
+            system: Some(sys),
+            ..kh(dir.path())
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let k = key();
+        std::thread::spawn(move || {
+            let _ = tx.send(kh.verify("db.example", 22, &k));
+        });
+        let verdict = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("a FIFO must not block the check");
+        match verdict {
+            HostKeyVerdict::Unverifiable { reason } => {
+                assert!(reason.ends_with("sys: not a regular file"), "{reason}")
+            }
+            other => panic!("expected Unverifiable, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_clone_checks_the_same_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let (kh, k) = (kh(dir.path()), key());
+        let copy = kh.clone();
+        kh.trust("db.example", 22, &k).unwrap();
+        assert_eq!(copy.verify("db.example", 22, &k), HostKeyVerdict::Known);
+        assert_eq!(copy.app, kh.app);
     }
 }
