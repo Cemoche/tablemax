@@ -5,6 +5,9 @@ import { strings } from "../../lib/strings";
 import type { CommandCheck, CommandClass, ConsoleEvent, RespReply } from "../../lib/types";
 import { type Workspace, keyValueCapabilities, useWorkspaces } from "../../stores/workspaces";
 import {
+  MAX_CONFIRM_CHARS,
+  MAX_CONFIRM_LINES,
+  MAX_CONFIRM_LINE_CHARS,
   MAX_LOG_ROWS,
   MAX_PROBLEMS,
   isSkippedLine,
@@ -204,18 +207,85 @@ test("one_batch_at_a_time_per_tab", async () => {
   expect(calls).toHaveLength(2);
 });
 
-test("cancel_before_anything_was_sent_keeps_the_connection", async () => {
-  let open!: (sid: string) => void;
-  vi.mocked(ipc.sqlSessionOpen).mockImplementation(() => new Promise<string>((r) => (open = r)));
+test("a_session_that_opens_after_a_cancel_is_closed_and_the_next_run_has_its_own", async () => {
+  const opens: ((sid: string) => void)[] = [];
+  vi.mocked(ipc.sqlSessionOpen).mockImplementation(() => new Promise<string>((r) => opens.push(r)));
   const h = mount();
   await start(h, ["GET a"]);
   await act(async () => h.result.current.cancel());
+  // Nothing reached `console_run`: no session to cancel, and the note says so.
   expect(ipc.sqlCancel).not.toHaveBeenCalled();
-  expect(last(h.result.current.entries)?.lines).toEqual([`${S.batchCancelled}. ${S.nothingSent}`]);
-  // The connection arrives after the cancel: kept for the next run, and nothing is sent on it.
-  await act(async () => open("s9"));
-  expect(sessionId()).toBe("s9");
-  expect(calls).toHaveLength(0);
+  expect(last(h.result.current.entries)?.lines).toEqual([S.cancelledUnsent]);
+  // Run again while the first session is still opening: a second one is asked for.
+  await start(h, ["GET b"]);
+  expect(opens).toHaveLength(2);
+  await act(async () => opens[1]("s2"));
+  expect(sessionId()).toBe("s2");
+  expect(calls.map((c) => [c.sessionId, c.lines])).toEqual([["s2", ["GET b"]]]);
+  // The cancelled run's session arrives at last: closed, never kept, never the tab's.
+  await act(async () => opens[0]("s1"));
+  expect(ipc.sqlSessionClose).toHaveBeenCalledExactlyOnceWith("s1");
+  expect(sessionId()).toBe("s2");
+  expect(calls).toHaveLength(1);
+});
+
+test("a_cancel_says_nothing_was_sent_only_when_nothing_was", async () => {
+  const h = mount();
+  // 1. The tab forgot its session while the batch ran (a reconnect): the batch was sent all the
+  //    same, so the run's own session is cancelled and the note does not say "nothing was sent".
+  await start(h, ["BLPOP q 0"]);
+  act(() => useWorkspaces.getState().updateTab(WS, TAB, { sqlSessionId: null }));
+  await act(async () => h.result.current.cancel());
+  expect(last(h.result.current.entries)?.lines).toEqual([S.cancelledNote]);
+  expect(ipc.sqlCancel).toHaveBeenCalledExactlyOnceWith("s1");
+  expect(ipc.sqlSessionClose).toHaveBeenCalledExactlyOnceWith("s1");
+
+  // 2. The connection was lost mid-batch (its session is already closed) and no end came yet.
+  vi.mocked(ipc.sqlCancel).mockClear();
+  await start(h, ["GET a", "BLPOP q 0"]);
+  emit(calls[1], ok(0), { event: "commandFailed", data: { index: 1, error: { kind: "connectionLost", message: "gone" } } });
+  expect(h.result.current.running).toBe(true);
+  await act(async () => h.result.current.cancel());
+  expect(last(h.result.current.entries)?.lines).toEqual([S.cancelledSent]);
+  expect(ipc.sqlCancel).not.toHaveBeenCalled();
+  for (const e of h.result.current.entries) expect(e.lines.join(" ")).not.toContain(S.nothingSent);
+});
+
+test("a_run_that_fails_after_a_reply_does_not_say_nothing_was_sent", async () => {
+  let fail!: (e: unknown) => void;
+  vi.mocked(ipc.consoleRun).mockImplementation(
+    (sessionId, lines, confirmed, onEvent) =>
+      new Promise<void>((_resolve, reject) => {
+        calls.push({ sessionId, lines, confirmed, emit: onEvent, end: () => {} });
+        fail = reject;
+      }),
+  );
+  const h = mount();
+  await start(h, ["SET a 1", "SET b 2"]);
+  emit(calls[0], ok(0));
+  await act(async () => fail({ kind: "io", message: "boom" }));
+  // The first command ran and its reply is in the output: the alert must not deny it.
+  expect(h.result.current.entries).toMatchObject([{ kind: "reply", line: 1, lines: ["OK"] }]);
+  expect(h.result.current.problems).toEqual([{ line: null, text: S.runFailed("boom") }]);
+  expect(h.result.current.nothingSent).toBe(false);
+  expect(h.result.current.running).toBe(false);
+
+  // Rejected with no event, but not by the guard: nothing is known either.
+  await start(h, ["SET a 1"]);
+  await act(async () => fail({ kind: "connectionLost", message: "gone" }));
+  expect(h.result.current.nothingSent).toBe(false);
+  // The guard's own refusal before any event: nothing was sent, and it is said.
+  await start(h, ["FLUSHDB"]);
+  await act(async () => fail({ kind: "invalid", message: "0: refused on a production connection" }));
+  expect(h.result.current.problems).toEqual([{ line: 1, text: "refused on a production connection" }]);
+  expect(h.result.current.nothingSent).toBe(true);
+  // A session that could not be opened: `console_run` was never called.
+  act(() => useWorkspaces.getState().updateTab(WS, TAB, { sqlSessionId: null }));
+  vi.mocked(ipc.sqlSessionOpen).mockRejectedValueOnce({ kind: "connection", message: "refused" });
+  await start(h, ["GET a"]);
+  expect(h.result.current.problems).toEqual([{ line: null, text: S.runFailed("refused") }]);
+  expect(h.result.current.nothingSent).toBe(true);
+  expect(h.result.current.running).toBe(false);
 });
 
 test("confirmation_flow_sends_confirmed", async () => {
@@ -471,4 +541,61 @@ test("a_closed_tab_takes_its_console_state_with_it", async () => {
   // Its run is over for this console: a late event writes nothing.
   emit(calls[0], ok(0), done());
   expect(state()).toBeUndefined();
+});
+
+/** A mocked `console_run` that wants every `DEL` line confirmed. */
+function confirmEveryDel() {
+  vi.mocked(ipc.consoleRun).mockImplementation((sessionId, lines, confirmed, onEvent) => {
+    const flagged = lines.flatMap((l, i) => (l.startsWith("DEL") ? [i] : []));
+    if (!confirmed && flagged.length > 0) return Promise.reject({ kind: "confirmationRequired", message: flagged.join(",") });
+    return new Promise<void>((resolve) => {
+      calls.push({ sessionId, lines, confirmed, emit: onEvent, end: resolve });
+    });
+  });
+}
+const confirmedCalls = () => vi.mocked(ipc.consoleRun).mock.calls.filter((c) => c[2] === true);
+
+test("a_confirmation_holds_every_line_it_asks_about_or_is_not_asked", async () => {
+  confirmEveryDel();
+  const h = mount();
+  // 300 lines to confirm: all 300 are in the confirmation, and the confirmed call is those 300.
+  const many = Array.from({ length: 300 }, (_, i) => `DEL key:${i + 1}`);
+  await start(h, many);
+  expect(h.result.current.pending?.flagged).toEqual(many.map((_, i) => i));
+  expect(h.result.current.pending?.sent).toEqual(many);
+  await act(async () => h.result.current.confirm(many));
+  expect(calls).toHaveLength(1);
+  expect(calls[0]).toMatchObject({ lines: many, confirmed: true });
+  emit(calls[0], done());
+
+  // More than can be listed: no confirmation at all, so nothing can be confirmed unseen.
+  const tooMany = Array.from({ length: MAX_CONFIRM_LINES + 1 }, (_, i) => `DEL key:${i + 1}`);
+  await start(h, tooMany);
+  expect(h.result.current.pending).toBeNull();
+  expect(h.result.current.problems).toEqual([{ line: null, text: S.confirmTooMany(MAX_CONFIRM_LINES + 1, MAX_CONFIRM_LINES) }]);
+  expect(h.result.current.nothingSent).toBe(true);
+  await act(async () => h.result.current.confirm(tooMany));
+  expect(confirmedCalls()).toHaveLength(1);
+
+  // A line too long to be shown whole (the backend takes 1 MiB): refused, on its line.
+  const long = `DEL a ${"k".repeat(MAX_CONFIRM_LINE_CHARS)} prod:critical`;
+  await start(h, ["GET a", long], 7);
+  expect(h.result.current.pending).toBeNull();
+  expect(h.result.current.problems).toEqual([{ line: 8, text: S.confirmLineTooLong(long.length, MAX_CONFIRM_LINE_CHARS) }]);
+  // Lines that fit one by one but not together.
+  const wide = Array.from({ length: 30 }, (_, i) => `DEL ${String(i).repeat(MAX_CONFIRM_LINE_CHARS / 2)}`.slice(0, MAX_CONFIRM_LINE_CHARS));
+  expect(wide.reduce((n, l) => n + l.length, 0)).toBeGreaterThan(MAX_CONFIRM_CHARS);
+  await start(h, wide);
+  expect(h.result.current.pending).toBeNull();
+  expect(h.result.current.problems).toEqual([{ line: null, text: S.confirmTooLong }]);
+  expect(confirmedCalls()).toHaveLength(1);
+  // A long line that needs no confirmation does not stand in the way.
+  await start(h, [`GET ${"k".repeat(MAX_CONFIRM_LINE_CHARS * 2)}`, "DEL a"]);
+  expect(h.result.current.pending?.flagged).toEqual([1]);
+
+  // An answer that names no line readably asks about every line (and the cap counts them all).
+  vi.mocked(ipc.consoleRun).mockRejectedValueOnce({ kind: "confirmationRequired", message: "all of them" });
+  act(() => h.result.current.dismiss());
+  await start(h, ["GET a", "GET b"]);
+  expect(h.result.current.pending?.flagged).toEqual([0, 1]);
 });

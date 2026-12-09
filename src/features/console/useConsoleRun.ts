@@ -1,12 +1,23 @@
 import { useMemo } from "react";
-import { create } from "zustand";
 import { isConfirmationRequired, parseConfirmationIndices, toAppError } from "../../lib/errors";
 import * as ipc from "../../lib/ipc";
 import { strings } from "../../lib/strings";
 import type { AppError, CommandCheck, CommandClass, ConsoleEvent } from "../../lib/types";
 import { useChrome } from "../../stores/chrome";
+import {
+  type ConsoleLine,
+  type ConsoleProblem,
+  type ConsoleRunState,
+  EMPTY_CONSOLE_RUN,
+  type OutputEntry,
+  type PendingConfirmation,
+  useConsoleRuns,
+} from "../../stores/consoleRuns";
 import { useWorkspaces } from "../../stores/workspaces";
 import { formatReply, inertText, replyType } from "./formatReply";
+
+export { useConsoleRuns };
+export type { ConsoleLine, ConsoleProblem, ConsoleRunState, OutputEntry, PendingConfirmation };
 
 /**
  * The runs of a command console (a query tab of a key-value workspace), one state per tab id,
@@ -22,69 +33,21 @@ import { formatReply, inertText, replyType } from "./formatReply";
  * - **A refused line stops everything.** A `refused` class, a rejected check or a rejected
  *   run sends nothing more; a confirmed run can only follow a `confirmationRequired` answer,
  *   and resends the very same lines.
- * - **No typed text is kept.** The output holds the replies and the editor line a command
- *   was on, never the command's text: the frontend cannot tell which line carries a password
- *   (it never classifies) and the wire has no redacted form to show yet. Messages name a line
- *   by its number, with the backend's own text.
+ * - **No typed text is kept in the output.** It holds the replies and the editor line a
+ *   command was on, never the command's text: the frontend cannot tell which line carries a
+ *   password (it never classifies) and the wire has no redacted form to show yet. Messages
+ *   name a line by its number, with the backend's own text. The one exception is `pending`:
+ *   while a confirmation is open, the lines it asks about are held (the dialog shows them and
+ *   the confirmed call resends them); they are dropped the moment it closes, whatever closes it.
+ * - **A confirmation never asks about a line it does not show whole.** More lines to confirm
+ *   than the dialog can list, or one too long to be shown in full, and there is no dialog and
+ *   no confirmed call: the console says to run smaller batches.
+ * - **"Nothing was sent" is said only when it is known**: the batch stopped before
+ *   `console_run`, or the backend's guard refused it before any event. Otherwise the console
+ *   says that part of it may have been sent.
  * - **One batch at a time**, and a late result is dropped: every run has an id, and an event
  *   or an answer of another run than the tab's current one is ignored.
  */
-
-/** A line of the editor as it was when its batch was sent. */
-export interface ConsoleLine {
-  text: string;
-  /** Its line number in the editor (1-based). */
-  line: number;
-}
-
-export interface OutputEntry {
-  id: number;
-  kind: "reply" | "error" | "note";
-  /** The editor line of the command when it was sent; null for a note. */
-  line: number | null;
-  /** The reply's type and size (`array · 3 items`); empty for a note. */
-  type: string;
-  /** Inert text lines (`formatReply`), each one a row of the log. */
-  lines: string[];
-  elapsedMs: number | null;
-}
-
-/** Something that was not sent, or a run that failed before any command: shown in the alert region. */
-export interface ConsoleProblem {
-  /** The editor line it is about; null when it is about the whole batch. */
-  line: number | null;
-  /** The backend's text (a refusal reason, a parse error), made inert. */
-  text: string;
-}
-
-/** A batch the backend wants confirmed: nothing of it ran. */
-export interface PendingConfirmation {
-  batch: ConsoleLine[];
-  /** The lines as sent; the confirmed call sends this same list again. */
-  sent: string[];
-  /** Indices (into `sent`) the backend wants confirmed. */
-  flagged: number[];
-  /** Indices (into `sent`) the backend classed `admin`. */
-  dangerous: number[];
-}
-
-export interface ConsoleRunState {
-  entries: OutputEntry[];
-  /** Rows (one per entry head, one per line) and characters of `entries`: what the caps count. */
-  rows: number;
-  chars: number;
-  /** Commands whose output was dropped from the start of the log to stay under the caps. */
-  dropped: number;
-  running: boolean;
-  /** The editor line of the command the server is running. */
-  runningLine: number | null;
-  /** The console's database (`SELECT` moves it); null until a command told it. */
-  db: number | null;
-  problems: ConsoleProblem[];
-  pending: PendingConfirmation | null;
-  /** Said once to a screen reader when a batch ends. */
-  announce: string;
-}
 
 /** Rows kept in a tab's output (entry heads and reply lines); the oldest entries go first. */
 export const MAX_LOG_ROWS = 50_000;
@@ -92,6 +55,12 @@ export const MAX_LOG_ROWS = 50_000;
 export const MAX_LOG_CHARS = 5_000_000;
 /** Problems listed at once; the rest is counted. */
 export const MAX_PROBLEMS = 20;
+/** Lines a confirmation can ask about at once: each one is listed, whole. */
+export const MAX_CONFIRM_LINES = 2_000;
+/** Characters of one line a confirmation asks about (the backend takes lines up to 1 MiB). */
+export const MAX_CONFIRM_LINE_CHARS = 20_000;
+/** Characters of all the lines a confirmation asks about. */
+export const MAX_CONFIRM_CHARS = 400_000;
 /** Events of a busy batch are written to the store at most this often. */
 const FLUSH_MS = 50;
 /** History refresh after a batch: the backend records it just after it ends. */
@@ -101,20 +70,7 @@ const MAX_MESSAGE_CHARS = 2_000;
 
 const S = strings.console;
 
-const EMPTY: ConsoleRunState = {
-  entries: [],
-  rows: 0,
-  chars: 0,
-  dropped: 0,
-  running: false,
-  runningLine: null,
-  db: null,
-  problems: [],
-  pending: null,
-  announce: "",
-};
-
-export const useConsoleRuns = create<{ tabs: Record<string, ConsoleRunState> }>(() => ({ tabs: {} }));
+const EMPTY = EMPTY_CONSOLE_RUN;
 
 const stateOf = (tabId: string): ConsoleRunState => useConsoleRuns.getState().tabs[tabId] ?? EMPTY;
 
@@ -128,6 +84,12 @@ interface Run {
   id: number;
   /** `console_run` was called: a command may have reached the server. */
   sent: boolean;
+  /** The session `console_run` was called on (the tab may have forgotten it since: a reconnect). */
+  sessionId: string | null;
+  /** That session was already closed here (the connection was lost). */
+  sessionDropped: boolean;
+  /** Events received from `console_run`. */
+  events: number;
   commands: number;
   failed: number;
 }
@@ -147,7 +109,7 @@ let lastRunId = 0;
 let lastEntryId = 0;
 
 function begin(tabId: string): Run {
-  const run: Run = { id: ++lastRunId, sent: false, commands: 0, failed: 0 };
+  const run: Run = { id: ++lastRunId, sent: false, sessionId: null, sessionDropped: false, events: 0, commands: 0, failed: 0 };
   runs.set(tabId, run);
   return run;
 }
@@ -274,9 +236,30 @@ function capped(problems: ConsoleProblem[]): ConsoleProblem[] {
   return [...problems.slice(0, MAX_PROBLEMS), { line: null, text: S.moreProblems(problems.length - MAX_PROBLEMS) }];
 }
 
-/** The batch ends without anything (more) being sent. */
-function stop(tabId: string, problems: ConsoleProblem[]): void {
-  flush(tabId, { running: false, runningLine: null, problems: capped(problems) });
+/**
+ * The batch ends on `problems`. `nothingSent`: nothing of it can have reached the server
+ * (the alert says so only then).
+ */
+function stop(tabId: string, problems: ConsoleProblem[], nothingSent: boolean): void {
+  runs.delete(tabId);
+  flush(tabId, { running: false, runningLine: null, problems: capped(problems), nothingSent });
+}
+
+/**
+ * Why a confirmation cannot be asked about lines `flagged` of `sent`, or null when it can:
+ * every line it asks about must be listed, and shown whole.
+ */
+export function confirmationRefusal(batch: ConsoleLine[], flagged: number[]): ConsoleProblem | null {
+  if (flagged.length > MAX_CONFIRM_LINES) {
+    return { line: null, text: S.confirmTooMany(flagged.length, MAX_CONFIRM_LINES) };
+  }
+  let chars = 0;
+  for (const i of flagged) {
+    const length = batch[i].text.length;
+    if (length > MAX_CONFIRM_LINE_CHARS) return { line: batch[i].line, text: S.confirmLineTooLong(length, MAX_CONFIRM_LINE_CHARS) };
+    chars += length;
+  }
+  return chars > MAX_CONFIRM_CHARS ? { line: null, text: S.confirmTooLong } : null;
 }
 
 function finish(wsId: string, tabId: string, run: Run, cancelled: boolean): void {
@@ -297,6 +280,7 @@ function finish(wsId: string, tabId: string, run: Run, cancelled: boolean): void
 function onEvent(wsId: string, tabId: string, run: Run, sid: string, batch: ConsoleLine[], e: ConsoleEvent): void {
   // A late event of a cancelled or replaced run.
   if (!isCurrent(tabId, run)) return;
+  run.events += 1;
   const b = bufferOf(tabId);
   const lineOf = (index: number) => batch[index]?.line ?? null;
   switch (e.event) {
@@ -325,6 +309,7 @@ function onEvent(wsId: string, tabId: string, run: Run, sid: string, batch: Cons
       b.runningLine = null;
       if (error?.kind === "connectionLost") {
         dropSession(wsId, tabId, sid);
+        run.sessionDropped = true;
         b.entries.push(note(S.lostNote));
       }
       schedule(tabId);
@@ -350,38 +335,43 @@ async function send(
       const db = stateOf(tabId).db;
       const database = db !== null ? schemaName(db) : (workspaceOf(wsId)?.currentSchema ?? null);
       const opened = await ipc.sqlSessionOpen(wsId, database);
-      if (!tabExists(wsId, tabId)) {
-        // Tab closed while the session was opening: nothing owns it any more.
+      if (!tabExists(wsId, tabId) || !isCurrent(tabId, run)) {
+        // The tab was closed, or the run cancelled, while the session was opening: nothing
+        // owns it (the next run opens its own, maybe already), so it is closed, never kept.
         void quiet(ipc.sqlSessionClose(opened));
         return;
       }
       useWorkspaces.getState().updateTab(wsId, tabId, { sqlSessionId: opened });
-      // Cancelled while it opened: nothing is sent, the session serves the next run.
-      if (!isCurrent(tabId, run)) return;
       sid = opened;
       if (reopening.delete(tabId) && database !== null) bufferOf(tabId).entries.push(note(S.reopenedNote(inertText(database))));
     }
     const session = sid;
     run.sent = true;
+    run.sessionId = session;
     await ipc.consoleRun(session, ctx.sent, confirmed, (e) => onEvent(wsId, tabId, run, session, ctx.batch, e));
     // The end of a batch is `batchFinished`, which came before this; a backend that never
     // sent it must still not leave the tab running for ever.
     if (isCurrent(tabId, run)) finish(wsId, tabId, run, false);
   } catch (e) {
     if (!isCurrent(tabId, run)) return;
-    runs.delete(tabId);
     const err = toAppError(e);
-    if (isConfirmationRequired(err) && !confirmed) {
-      // Nothing ran: ask first, about the lines the backend names.
-      flush(tabId, {
-        running: false,
-        runningLine: null,
-        pending: { ...ctx, flagged: parseConfirmationIndices(err.message, ctx.sent.length) },
-      });
+    // The backend guards a batch before it sends anything: its own refusal (`invalid`, a
+    // confirmation wanted) with no event before it means nothing was sent. Any other
+    // rejection once `console_run` was called proves nothing.
+    const guarded = run.events === 0 && (err.kind === "invalid" || isConfirmationRequired(err));
+    const nothingSent = !run.sent || guarded;
+    if (isConfirmationRequired(err) && !confirmed && run.events === 0) {
+      // Nothing ran: ask first, about the lines the backend names (an answer that names
+      // none readably means all of them).
+      const flagged = parseConfirmationIndices(err.message, ctx.sent.length);
+      const refusal = confirmationRefusal(ctx.batch, flagged);
+      if (refusal) return stop(tabId, [refusal], true);
+      runs.delete(tabId);
+      flush(tabId, { running: false, runningLine: null, pending: { ...ctx, flagged } });
       return;
     }
-    if (err.kind === "connectionLost" && sid) dropSession(wsId, tabId, sid);
-    stop(tabId, [problemOf(ctx.batch, err)]);
+    if (err.kind === "connectionLost" && sid && !run.sessionDropped) dropSession(wsId, tabId, sid);
+    stop(tabId, [problemOf(ctx.batch, err)], nothingSent);
   }
 }
 
@@ -397,30 +387,26 @@ export async function runConsole(wsId: string, tabId: string, lines: string[], f
   if (batch.length === 0) return;
   const sent = batch.map((l) => l.text);
   const run = begin(tabId);
-  patch(tabId, { running: true, runningLine: null, problems: [], pending: null, announce: "" });
+  patch(tabId, { running: true, runningLine: null, problems: [], nothingSent: true, pending: null, announce: "" });
   let checks: CommandCheck[];
   try {
     checks = await ipc.consoleCheck(wsId, sent);
   } catch (e) {
-    if (isCurrent(tabId, run)) {
-      runs.delete(tabId);
-      stop(tabId, [problemOf(batch, toAppError(e))]);
-    }
+    if (isCurrent(tabId, run)) stop(tabId, [problemOf(batch, toAppError(e))], true);
     return;
   }
   if (!isCurrent(tabId, run)) return;
   // An answer that is not one known class per line decides nothing: nothing is sent.
   if (!Array.isArray(checks) || checks.length !== sent.length || checks.some((check) => !CLASSES.includes(check?.class))) {
-    runs.delete(tabId);
-    stop(tabId, [{ line: null, text: S.checkMismatch }]);
+    stop(tabId, [{ line: null, text: S.checkMismatch }], true);
     return;
   }
   const refused = checks.flatMap((check, i) => (check.class === "refused" ? [i] : []));
   if (refused.length > 0) {
-    runs.delete(tabId);
     stop(
       tabId,
       refused.map((i) => ({ line: batch[i].line, text: reasonText(checks[i].reason) })),
+      true,
     );
     return;
   }
@@ -439,11 +425,11 @@ export function confirmConsole(wsId: string, tabId: string, editorLines: string[
   const pending = s.pending;
   if (!pending || s.running) return;
   if (!pending.batch.every((l) => editorLines[l.line - 1] === l.text)) {
-    patch(tabId, { pending: null, problems: [{ line: null, text: S.confirmationVoid }] });
+    patch(tabId, { pending: null, problems: [{ line: null, text: S.confirmationVoid }], nothingSent: true });
     return;
   }
   const run = begin(tabId);
-  patch(tabId, { running: true, runningLine: null, problems: [], pending: null, announce: "" });
+  patch(tabId, { running: true, runningLine: null, problems: [], nothingSent: true, pending: null, announce: "" });
   void send(wsId, tabId, run, { batch: pending.batch, sent: pending.sent, dangerous: pending.dangerous }, true);
 }
 
@@ -453,16 +439,18 @@ export function dismissConfirmation(tabId: string): void {
 }
 
 /**
- * Cancels the tab's batch, at once: its late results are dropped, and when a command may have
- * reached the server the console's connection is cancelled and closed (a blocking command
- * such as `BLPOP … 0` ends no other way; the next run opens a new connection).
+ * Cancels the tab's batch, at once: its late results are dropped, and when `console_run` was
+ * called its session is cancelled and closed (a blocking command such as `BLPOP … 0` ends no
+ * other way; the next run opens a new connection). What the note says follows what was done:
+ * "nothing was sent" only for a batch that never reached `console_run`.
  */
 export function cancelConsole(wsId: string, tabId: string): void {
   const run = runs.get(tabId);
   if (!stateOf(tabId).running || !run) return;
   runs.delete(tabId);
-  const sid = run.sent ? sessionOf(wsId, tabId) : null;
-  bufferOf(tabId).entries.push(note(sid ? S.cancelledNote : `${S.batchCancelled}. ${S.nothingSent}`));
+  // The session of the run itself: the tab may have forgotten it (a reconnect), not the run.
+  const sid = run.sessionDropped ? null : run.sessionId;
+  bufferOf(tabId).entries.push(note(!run.sent ? S.cancelledUnsent : sid ? S.cancelledNote : S.cancelledSent));
   flush(tabId, { running: false, runningLine: null, announce: S.batchCancelled });
   if (sid) dropSession(wsId, tabId, sid, true);
 }

@@ -39,7 +39,14 @@ import { usePaneFocused } from "../workspace/paneContext";
 import { useLiveEnv } from "../workspace/useLiveEnv";
 import { inertText } from "./formatReply";
 import { REDIS_COMMANDS } from "./redisCommands";
-import { type OutputEntry, type PendingConfirmation, outputText, schemaName, useConsoleRun } from "./useConsoleRun";
+import {
+  type OutputEntry,
+  type PendingConfirmation,
+  dismissConfirmation,
+  outputText,
+  schemaName,
+  useConsoleRun,
+} from "./useConsoleRun";
 
 const S = strings.console;
 const SAVE_DEBOUNCE_MS = 300;
@@ -312,7 +319,7 @@ const rowStyle = { height: ROW_PX, lineHeight: `${ROW_PX}px` };
 function OutputRow({ row, dropped }: { row: Row; dropped: number }) {
   if (row.kind === "dropped") {
     return (
-      <div data-row="dropped" style={rowStyle} className="px-3 whitespace-pre text-muted">
+      <div data-row="dropped" style={rowStyle} className="overflow-hidden px-3 whitespace-pre text-muted">
         {S.droppedNote(dropped)}
       </div>
     );
@@ -320,7 +327,7 @@ function OutputRow({ row, dropped }: { row: Row; dropped: number }) {
   const { entry } = row;
   if (row.kind === "head") {
     return (
-      <div data-row="head" style={rowStyle} className="flex gap-3 border-t border-grid-sep px-3 whitespace-pre text-muted">
+      <div data-row="head" style={rowStyle} className="flex gap-3 overflow-hidden border-t border-grid-sep px-3 whitespace-pre text-muted">
         <span>{entry.line === null ? "" : S.lineLabel(entry.line)}</span>
         <span>{entry.type}</span>
         {entry.elapsedMs !== null && <span>{S.elapsed(entry.elapsedMs)}</span>}
@@ -329,7 +336,8 @@ function OutputRow({ row, dropped }: { row: Row; dropped: number }) {
   }
   const colour = entry.kind === "error" ? "text-danger-text" : entry.kind === "note" ? "text-muted" : "text-text";
   return (
-    <div data-row={entry.kind} style={rowStyle} className={`px-3 whitespace-pre ${colour}`}>
+    // Clipped to its own height: stacked combining marks must not paint over the rows around it.
+    <div data-row={entry.kind} style={rowStyle} className={`overflow-hidden px-3 whitespace-pre ${colour}`}>
       {row.text}
     </div>
   );
@@ -337,31 +345,37 @@ function OutputRow({ row, dropped }: { row: Row; dropped: number }) {
 
 // ---- The confirmation: the lines the backend named, as typed. ----
 
-/** Lines listed in the confirmation; a longer batch lists the lines to confirm only. */
-const MAX_CONFIRM_LINES = 200;
-/** Characters shown of one line there. */
-const MAX_CONFIRM_CHARS = 2_000;
+/** A batch of more lines than this lists only the lines to confirm (every one of them). */
+const MAX_LISTED_LINES = 200;
+/** Characters shown of a line that needs no confirmation: its start and its end. */
+const MAX_OTHER_LINE_CHARS = 2_000;
+
+/** A line that needs no confirmation: whole, or its head and its tail around a marked cut. */
+function shortened(text: string): string {
+  if (text.length <= MAX_OTHER_LINE_CHARS) return inertText(text);
+  const half = MAX_OTHER_LINE_CHARS / 2;
+  return inertText(text.slice(0, half)) + S.confirm.cut(text.length - 2 * half) + inertText(text.slice(-half));
+}
 
 /**
- * What the confirmation lists. The text of a line is shown through `inertText`: a pasted
- * line cannot hide a character or reorder what is read before it is confirmed.
+ * What the confirmation lists: **every line the backend wants confirmed, whole** (a batch
+ * with too many or too long ones never gets here: `confirmationRefusal`), and the other lines
+ * of the batch when it is short. Text goes through `inertText`: a pasted line cannot hide a
+ * character or reorder what is read before it is confirmed.
  */
-function confirmationView(pending: PendingConfirmation) {
-  const all = pending.sent.map((_, i) => i);
+export function confirmationView(pending: PendingConfirmation) {
   const flagged = new Set(pending.flagged);
-  const short = all.length <= MAX_CONFIRM_LINES;
-  const shown = short ? all : pending.flagged.slice(0, MAX_CONFIRM_LINES);
+  const total = pending.sent.length;
+  const listAll = total <= MAX_LISTED_LINES;
+  const shown = pending.sent.flatMap((_, i) => (listAll || flagged.has(i) ? [i] : []));
   const at = new Map(shown.map((index, position) => [index, position]));
   const positions = (indices: number[]) => indices.flatMap((i) => (at.has(i) ? [at.get(i) as number] : []));
   return {
-    statements: shown.map((i) => {
-      const text = pending.sent[i];
-      return inertText(text.length > MAX_CONFIRM_CHARS ? text.slice(0, MAX_CONFIRM_CHARS) + S.reply.textCut : text);
-    }),
+    statements: shown.map((i) => (flagged.has(i) ? inertText(pending.sent[i]) : shortened(pending.sent[i]))),
     labels: shown.map((i) => S.lineLabel(pending.batch[i].line)),
-    flagged: positions(shown.filter((i) => flagged.has(i))),
+    flagged: positions(pending.flagged),
     dangerous: positions(pending.dangerous),
-    note: short ? undefined : S.confirm.onlyFlagged(shown.length, all.length),
+    note: listAll ? undefined : S.confirm.onlyFlagged(shown.length, total),
   };
 }
 
@@ -440,6 +454,10 @@ export function RedisConsoleTab({ workspace, tab }: Props) {
     },
     [flush],
   );
+
+  // A confirmation left open when the tab leaves the screen is given up: the lines it holds
+  // go with its dialog (nothing ran, and nothing can be confirmed later without being seen).
+  useEffect(() => () => dismissConfirmation(tabId), [tabId]);
 
   const onChange = (v: string) => {
     if (notice) setNotice(null);
@@ -624,7 +642,8 @@ export function RedisConsoleTab({ workspace, tab }: Props) {
                   {p.line === null ? p.text : S.lineProblem(p.line, p.text)}
                 </li>
               ))}
-              <li className="text-muted">{S.nothingSent}</li>
+              {/* Said only when it is known; else that part of the batch may have gone. */}
+              <li className="text-muted">{consoleRun.nothingSent ? S.nothingSent : S.maybeSent}</li>
             </ul>
           )}
         </div>

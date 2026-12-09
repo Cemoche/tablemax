@@ -14,9 +14,9 @@ import { DEFAULT_SETTINGS, useSettings } from "../../stores/settings";
 import { type Workspace, keyValueCapabilities, useWorkspaces } from "../../stores/workspaces";
 import { insertSql, runActiveTab } from "../sidebar/sqlActions";
 import { PaneContext } from "../workspace/paneContext";
-import { RedisConsoleTab, consoleCompletionSource } from "./RedisConsoleTab";
+import { RedisConsoleTab, confirmationView, consoleCompletionSource } from "./RedisConsoleTab";
 import { REDIS_COMMANDS } from "./redisCommands";
-import { resetConsoleRuns, useConsoleRuns } from "./useConsoleRun";
+import { MAX_CONFIRM_LINES, MAX_CONFIRM_LINE_CHARS, resetConsoleRuns, useConsoleRuns } from "./useConsoleRun";
 
 /** The last item of `list` (or the one `back` from the end). */
 const last = <T,>(list: T[], back = 1): T | undefined => list[list.length - back];
@@ -337,6 +337,127 @@ test("a_refused_line_shows_the_backends_reason_and_nothing_runs", async () => {
   expect(logLines()).toEqual([]);
   await userEvent.click(screen.getByRole("button", { name: S.dismissAlerts }));
   expect(alerts()).toBeEmptyDOMElement();
+});
+
+test("the_confirmation_lists_every_line_to_confirm: 300 of them, all shown, all sent", async () => {
+  classes = { DEL: "write" };
+  confirmWords = ["DEL"];
+  const typed = Array.from({ length: 300 }, (_, i) => `DEL key:${i + 1}`);
+  await setup(typed.join("\n"));
+  await press(viewIn(), RUN_ALL);
+  const dialog = screen.getByRole("dialog");
+  const items = within(dialog).getAllByRole("listitem");
+  // Every line the confirmed call will send is in the dialog, the last one included.
+  expect(items.map((i) => i.querySelector("pre")?.textContent)).toEqual(typed);
+  expect(items.every((i) => i.getAttribute("data-flagged") === "true")).toBe(true);
+  expect(items[299]).toHaveTextContent("DEL key:300");
+  expect(items[299].querySelector("span")).toHaveTextContent(S.lineLabel(300));
+  await userEvent.click(within(dialog).getByRole("button", { name: strings.safety.confirmRun }));
+  await act(async () => {});
+  expect(calls).toHaveLength(1);
+  expect(calls[0]).toMatchObject({ lines: typed, confirmed: true });
+});
+
+test("a_long_batch_lists_only_the_lines_to_confirm, all of them, and says how many are sent", async () => {
+  classes = { DEL: "write", FLUSHDB: "admin" };
+  confirmWords = ["DEL", "FLUSHDB"];
+  // 250 lines: three need the confirmation (lines 10, 120 and 250).
+  const typed = Array.from({ length: 250 }, (_, i) => (i === 9 ? "DEL a" : i === 119 ? "FLUSHDB" : i === 249 ? "DEL z" : `GET k${i}`));
+  await setup(typed.join("\n"));
+  await press(viewIn(), RUN_ALL);
+  const dialog = screen.getByRole("dialog");
+  const items = within(dialog).getAllByRole("listitem");
+  expect(items.map((i) => i.querySelector("pre")?.textContent)).toEqual(["DEL a", "FLUSHDB", "DEL z"]);
+  expect(items.map((i) => i.querySelector("span")?.textContent)).toEqual([S.lineLabel(10), S.lineLabel(120), S.lineLabel(250)]);
+  expect(items.map((i) => i.getAttribute("data-flagged"))).toEqual(["true", "true", "true"]);
+  expect(items.map((i) => i.getAttribute("data-dangerous"))).toEqual([null, "true", null]);
+  // What is not listed is counted: 250 lines go, 3 of them asked about.
+  expect(dialog).toHaveTextContent(S.confirm.onlyFlagged(3, 250));
+  await userEvent.click(within(dialog).getByRole("button", { name: strings.safety.confirmRun }));
+  await act(async () => {});
+  expect(calls[0]).toMatchObject({ lines: typed, confirmed: true });
+
+  // The view itself: a short batch lists every line, with no note.
+  const short = confirmationView({
+    batch: ["GET a", "DEL a"].map((text, i) => ({ text, line: i + 1 })),
+    sent: ["GET a", "DEL a"],
+    flagged: [1],
+    dangerous: [],
+  });
+  expect(short).toMatchObject({ statements: ["GET a", "DEL a"], flagged: [1], dangerous: [], note: undefined });
+});
+
+test("a_line_to_confirm_is_shown_whole: its tail is in the dialog; another long line shows head and tail", async () => {
+  classes = { DEL: "write" };
+  confirmWords = ["DEL"];
+  const flagged = `DEL a ${"k".repeat(3000)} prod:critical`;
+  const other = `GET start-${"x".repeat(5000)}-end`;
+  await setup(`${flagged}\n${other}`);
+  await press(viewIn(), RUN_ALL);
+  const [first, second] = within(screen.getByRole("dialog")).getAllByRole("listitem");
+  // The line asked about: every character, to its last word.
+  expect(first.querySelector("pre")?.textContent).toBe(flagged);
+  expect(first).toHaveTextContent(/prod:critical$/);
+  // A line that needs no confirmation: its head and its tail, the cut marked with its size.
+  const shown = second.querySelector("pre")?.textContent ?? "";
+  expect(shown.startsWith("GET start-xxx")).toBe(true);
+  expect(shown.endsWith("xxx-end")).toBe(true);
+  expect(shown).toContain(S.confirm.cut(other.length - 2000));
+  expect(shown.length).toBeLessThan(2100);
+});
+
+test("too_many_or_too_long_lines_to_confirm: no dialog, an alert, and no confirmed call", async () => {
+  classes = { DEL: "write" };
+  confirmWords = ["DEL"];
+  const count = MAX_CONFIRM_LINES + 1;
+  await setup(Array.from({ length: count }, (_, i) => `DEL key:${i + 1}`).join("\n"));
+  await press(viewIn(), RUN_ALL);
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(alerts()).toHaveTextContent(S.confirmTooMany(count, MAX_CONFIRM_LINES));
+  expect(alerts()).toHaveTextContent(S.nothingSent);
+  expect(vi.mocked(ipc.consoleRun).mock.calls.map((c) => c[2])).toEqual([false]);
+
+  // One line longer than the dialog shows whole: named by its line, refused the same way.
+  const view = viewIn();
+  const long = `DEL a ${"k".repeat(MAX_CONFIRM_LINE_CHARS)} prod:critical`;
+  act(() => view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: `GET a\n${long}` } }));
+  await press(view, RUN_ALL);
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(alerts()).toHaveTextContent(S.lineProblem(2, S.confirmLineTooLong(long.length, MAX_CONFIRM_LINE_CHARS)));
+  expect(vi.mocked(ipc.consoleRun).mock.calls.map((c) => c[2])).toEqual([false, false]);
+  expect(calls).toHaveLength(0);
+});
+
+test("the_alert_says_nothing_was_sent_only_when_it_is_known", async () => {
+  let fail!: (e: unknown) => void;
+  vi.mocked(ipc.consoleRun).mockImplementation(
+    (sessionId, lines, confirmed, onEvent) =>
+      new Promise<void>((_resolve, reject) => {
+        calls.push({ sessionId, lines, confirmed, emit: onEvent });
+        fail = reject;
+      }),
+  );
+  await setup("SET a 1\nSET b 2");
+  await press(viewIn(), RUN_ALL);
+  emit(calls[0], finished(0));
+  await act(async () => fail({ kind: "io", message: "boom" }));
+  // "Line 1 … OK" is in the log: the alert reports the failure without denying it.
+  expect(log()).toHaveTextContent("OK");
+  expect(alerts()).toHaveTextContent(S.runFailed("boom"));
+  expect(alerts()).toHaveTextContent(S.maybeSent);
+  expect(alerts()).not.toHaveTextContent(S.nothingSent);
+});
+
+test("a_confirmation_left_open_is_given_up_when_the_tab_leaves_the_screen", async () => {
+  confirmWords = ["DEL"];
+  const r = await setup("DEL session:1");
+  await press(viewIn(), RUN);
+  expect(useConsoleRuns.getState().tabs.t1.pending?.sent).toEqual(["DEL session:1"]);
+  r.unmount();
+  // The typed lines the dialog held go with it.
+  expect(useConsoleRuns.getState().tabs.t1.pending).toBeNull();
+  expect(JSON.stringify(useConsoleRuns.getState())).not.toContain("session:1");
+  expect(calls).toHaveLength(0);
 });
 
 test("history_run_and_insert_reach_the_console", async () => {

@@ -9,9 +9,12 @@ import type { RespReply } from "../../lib/types";
  * - It only ever becomes plain strings (the log puts them in text nodes).
  * - Nothing in it can act on the screen: control characters (ESC and the ANSI sequences it
  *   starts, line breaks, NUL…), characters nobody can see and characters that reorder the
- *   text around them are written as escapes (`\n`, `\x1b`, `\xe2\x80\xae`), with the rules of
- *   the key labels (`features/keys/keyLabel.ts`, PR #480, not merged when this was written:
- *   the same character classes, kept local here).
+ *   text around them are written as escapes (`\n`, `\x1b`, `\xe2\x80\xae`). The character
+ *   classes are those of the key labels (`HIDDEN` in `features/keys/keyLabel.ts`) plus C0,
+ *   DEL and lone surrogates. `inertText` stays local on purpose: `visibleText` there also
+ *   escapes what Unicode normalization (NFC) would change and the spaces at the ends, rules
+ *   made to tell two key names apart, which would only garble a value that is shown, not
+ *   identified.
  * - Its size is bounded whatever the server (or a future backend) sends: lines, characters,
  *   nesting. What is left out is said in the lines themselves, with the real sizes when the
  *   reply gives them.
@@ -31,8 +34,8 @@ const S = strings.console.reply;
 // What cannot be shown as itself: controls (C0, DEL, C1), format characters (zero-width,
 // bidirectional, soft hyphen, BOM, tags), line and paragraph separators, private use,
 // unassigned, lone surrogates, everything a font ignores by default, and every space but
-// U+0020. Same classes as `visibleText` of the key labels, plus C0 / DEL: a reply holds them
-// raw, a key name reaches the interface already escaped.
+// U+0020. The classes of the key labels' `HIDDEN`, plus C0 / DEL and lone surrogates: a reply
+// holds them raw, a key name reaches the interface already escaped.
 const HIDDEN = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Co}\p{Cn}\p{Cs}\p{Default_Ignorable_Code_Point}]|(?! )\p{Zs}/gu;
 
 const NAMED: Record<string, string> = { "\n": "\\n", "\r": "\\r", "\t": "\\t", "\u0007": "\\a", "\b": "\\b" };
@@ -180,7 +183,7 @@ export function replyType(reply: RespReply): string {
   const T = strings.console.types;
   const r = reply as { t?: unknown; v?: unknown } | null;
   const v = (typeof r?.v === "object" && r.v !== null ? r.v : {}) as { len?: unknown; items?: unknown };
-  const sized = (name: string, size: string | null) => (size === null ? name : `${name} · ${size}`);
+  const sized = (name: string, size: string | null) => (size === null ? name : strings.console.typeWithSize(name, size));
   switch (r?.t) {
     case "nil":
       return T.nil;

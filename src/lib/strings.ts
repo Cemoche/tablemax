@@ -1690,6 +1690,13 @@ export const strings = {
     moreProblems: (n: number) => `… and ${n.toLocaleString("en-US")} more`,
     refusedNoReason: "this command is not available in the console",
     nothingSent: "Nothing was sent.",
+    /** A batch that failed after `console_run` was called: nobody knows how far it went. */
+    maybeSent: "Part of the batch may have been sent: check the output.",
+    confirmTooMany: (lines: number, max: number) =>
+      `${lines.toLocaleString("en-US")} lines need a confirmation and at most ${max.toLocaleString("en-US")} can be listed: run them in smaller batches.`,
+    confirmLineTooLong: (chars: number, max: number) =>
+      `this line needs a confirmation and is too long to be shown whole (${chars.toLocaleString("en-US")} characters, at most ${max.toLocaleString("en-US")})`,
+    confirmTooLong: "The lines to confirm are too long to be shown whole together: run them in smaller batches.",
     checkMismatch: "The commands could not be checked.",
     confirmationVoid: "The text changed while the confirmation was open: run it again.",
     runFailed: (message: string) => `Could not run: ${message}`,
@@ -1704,6 +1711,9 @@ export const strings = {
     batchCancelled: "Cancelled",
     cancelledNote:
       "Cancelled: the console's connection was closed. A command already sent may still have run on the server.",
+    /** Cancelled after the batch was sent, its connection already gone. */
+    cancelledSent: "Cancelled. A command already sent may still have run on the server.",
+    cancelledUnsent: "Cancelled. Nothing was sent.",
     lostNote: "The console's connection was lost. The next command opens a new one.",
     reopenedNote: (name: string) => `New console connection on ${name}.`,
     droppedNote: (n: number) =>
@@ -1718,6 +1728,7 @@ export const strings = {
       array: "array",
       unknown: "unknown type",
     },
+    typeWithSize: (type: string, size: string) => `${type} · ${size}`,
     bulkSize: (bytes: number) => `${bytes.toLocaleString("en-US")} ${bytes === 1 ? "byte" : "bytes"}`,
     arraySize: (items: number) => `${items.toLocaleString("en-US")} ${items === 1 ? "item" : "items"}`,
     /** redis-cli's own wording for the replies (English, like the tool). */
@@ -1736,9 +1747,11 @@ export const strings = {
     },
     confirm: {
       dangerous: "Dangerous: server-wide or destructive",
-      /** A long batch shows only the lines to confirm. */
+      /** A long batch lists the lines to confirm (all of them) and counts the others. */
       onlyFlagged: (shown: number, total: number) =>
-        `Showing ${shown.toLocaleString("en-US")} of the lines to confirm; ${total.toLocaleString("en-US")} lines would be sent in all.`,
+        `Only the ${shown.toLocaleString("en-US")} ${shown === 1 ? "line" : "lines"} to confirm ${shown === 1 ? "is" : "are"} listed; ${total.toLocaleString("en-US")} lines would be sent in all.`,
+      /** In a long line that needs no confirmation: what its middle leaves out. */
+      cut: (chars: number) => ` … [${chars.toLocaleString("en-US")} characters not shown] … `,
     },
   },
   selectPrompt: "Select a connection or create a new one",
