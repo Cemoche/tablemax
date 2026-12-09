@@ -644,6 +644,12 @@ impl JsonArrayWriter {
 pub const MYSQL_HEADER: &str = "SET NAMES utf8mb4;\n\
 SET SESSION sql_mode = TRIM(BOTH ',' FROM REPLACE(CONCAT(',', @@SESSION.sql_mode, ','), ',NO_BACKSLASH_ESCAPES,', ','));\n\n";
 
+/// `^-?[0-9]+$`: an integer written as plain digits.
+fn is_integer_digits(s: &str) -> bool {
+    let digits = s.strip_prefix('-').unwrap_or(s);
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
 /// Whether `digits` is an integer SQLite stores as INTEGER (64 bits), written canonically.
 fn is_i64_digits(digits: &str) -> bool {
     digits.parse::<i64>().is_ok_and(|n| n.to_string() == digits)
@@ -671,6 +677,11 @@ fn push_text_literal(out: &mut String, d: Dialect, text: &str) -> AppResult<()> 
         Dialect::Sqlite => " || char(0) || ",
         Dialect::MySql => " '\\0' ",
         Dialect::SqlServer => " + NCHAR(0) + ",
+        // ClickHouse: its literal writes a NUL as `\0`, never raw (`sql::push_literal`).
+        Dialect::ClickHouse => {
+            push_literal(out, d, text, true);
+            return Ok(());
+        }
     };
     for (i, piece) in text.split('\0').enumerate() {
         if i > 0 {
@@ -692,10 +703,21 @@ pub fn write_sql_literal(out: &mut String, d: Dialect, v: &CellValue) -> AppResu
             // SQLite: portable to old versions. SQL Server: `bit`, no boolean literal.
             (Dialect::Sqlite | Dialect::SqlServer, true) => "1",
             (Dialect::Sqlite | Dialect::SqlServer, false) => "0",
+            // ClickHouse: `TRUE` / `FALSE` are `Bool` literals there.
+            (Dialect::ClickHouse, true) => "TRUE",
+            (Dialect::ClickHouse, false) => "FALSE",
         }),
         CellValue::Int(i) => out.push_str(&i.to_string()),
-        // NaN and the infinities have no numeric literal: their names as text, which
-        // the engines that have such values convert.
+        // ClickHouse has literals for NaN and the infinities.
+        CellValue::Float(f) if !f.is_finite() && d == Dialect::ClickHouse => {
+            out.push_str(match *f {
+                f if f.is_nan() => "nan",
+                f if f > 0.0 => "inf",
+                _ => "-inf",
+            });
+        }
+        // NaN and the infinities have no numeric literal elsewhere: their names as text,
+        // which the engines that have such values convert.
         CellValue::Float(f) if !f.is_finite() => {
             push_text_literal(out, d, &js_number_text(*f))?;
         }
@@ -706,6 +728,11 @@ pub fn write_sql_literal(out: &mut String, d: Dialect, v: &CellValue) -> AppResu
         // SQLite keeps the type of each value: a quoted integer would come back as TEXT
         // in a column without a type. Its integers are exact as bare digits.
         CellValue::BigInt(digits) if d == Dialect::Sqlite && is_i64_digits(digits) => {
+            out.push_str(digits);
+        }
+        // ClickHouse: bare digits, whatever their size (a quoted `Int128` / `UInt256` would
+        // be converted too, but the copy writes them bare and a file is the copy).
+        CellValue::BigInt(digits) if d == Dialect::ClickHouse && is_integer_digits(digits) => {
             out.push_str(digits);
         }
         // Exact digits and dates go as text literals: the column converts them, and no
@@ -724,7 +751,9 @@ pub fn write_sql_literal(out: &mut String, d: Dialect, v: &CellValue) -> AppResu
 /// for what a file must not do (below). `NULL` (an absent document field too); booleans
 /// `TRUE` / `FALSE`, `1` / `0` on SQLite and SQL Server; numbers as their digits; texts,
 /// big integers, decimals, JSON and dates through `sql::push_literal`; bytes through
-/// `dml::push_hex_literal`. `Invalid` for a cut value.
+/// `dml::push_hex_literal`. `Invalid` for a cut value. ClickHouse also writes NaN and the
+/// infinities as its own `nan`, `inf`, `-inf` and a big integer as bare digits (an
+/// `Int128` / `UInt256` keeps every digit whatever the column), like the copy.
 ///
 /// Unlike the copy and the SQL preview, which are read on the session they come from:
 /// - MySQL / MariaDB: `\` is always doubled, whatever the sql_mode of the session the
@@ -906,11 +935,12 @@ mod tests {
     use crate::transfer::jobs::{JobKind, Transfers};
     use crate::value::bytes_value;
 
-    const DIALECTS: [Dialect; 4] = [
+    const DIALECTS: [Dialect; 5] = [
         Dialect::Postgres,
         Dialect::MySql,
         Dialect::Sqlite,
         Dialect::SqlServer,
+        Dialect::ClickHouse,
     ];
 
     fn text(s: &str) -> CellValue {
@@ -941,6 +971,28 @@ mod tests {
             schema: Some("s".into()),
             name: "t".into(),
         }
+    }
+
+    #[test]
+    fn clickhouse_sql_literals() {
+        // The rows of the shared fixture hold no float NaN / infinity (JSON has none): here.
+        let ch = Dialect::ClickHouse;
+        let lit = |v: CellValue| sql_literal(ch, &v).unwrap();
+        assert_eq!(lit(CellValue::Float(f64::NAN)), "nan");
+        assert_eq!(lit(CellValue::Float(f64::INFINITY)), "inf");
+        assert_eq!(lit(CellValue::Float(f64::NEG_INFINITY)), "-inf");
+        assert_eq!(lit(CellValue::Float(-0.5)), "-0.5");
+        assert_eq!(lit(CellValue::Bool(true)), "TRUE");
+        assert_eq!(lit(CellValue::Null), "NULL");
+        let min_i128 = "-170141183460469231731687303715884105728";
+        assert_eq!(lit(CellValue::BigInt(min_i128.into())), min_i128);
+        assert_eq!(lit(CellValue::BigInt("1e5".into())), "'1e5'");
+        assert_eq!(lit(CellValue::BigInt("-".into())), "'-'");
+        // A NUL is never raw: `\0` inside the one literal.
+        assert_eq!(lit(CellValue::Text("a\0it's\\".into())), r"'a\0it\'s\\'");
+        assert_eq!(lit(CellValue::Decimal("1.50".into())), "'1.50'");
+        let mut w = InsertWriter::new(ch, &table(), &names(&["a`b"]), 1).unwrap();
+        assert!(!w.prelude(false, None).contains("SET"));
     }
 
     fn assert_cut(e: AppError) {
@@ -1477,24 +1529,39 @@ mod tests {
 
     #[test]
     fn sql_literals_per_dialect() {
-        // PostgreSQL, MySQL (backslash escapes on), SQLite, SQL Server.
-        let cases: &[(CellValue, [&str; 4])] = &[
-            (CellValue::Null, ["NULL"; 4]),
-            (CellValue::Bool(true), ["TRUE", "TRUE", "1", "1"]),
-            (CellValue::Bool(false), ["FALSE", "FALSE", "0", "0"]),
-            (CellValue::Int(-5), ["-5"; 4]),
-            (CellValue::Float(0.5), ["0.5"; 4]),
-            (CellValue::Float(1e21), ["1e+21"; 4]),
+        // PostgreSQL, MySQL (backslash escapes on), SQLite, SQL Server, ClickHouse.
+        let cases: &[(CellValue, [&str; 5])] = &[
+            (CellValue::Null, ["NULL"; 5]),
+            (CellValue::Bool(true), ["TRUE", "TRUE", "1", "1", "TRUE"]),
+            (
+                CellValue::Bool(false),
+                ["FALSE", "FALSE", "0", "0", "FALSE"],
+            ),
+            (CellValue::Int(-5), ["-5"; 5]),
+            (CellValue::Float(0.5), ["0.5"; 5]),
+            (CellValue::Float(1e21), ["1e+21"; 5]),
             (
                 CellValue::Float(f64::NAN),
-                ["'NaN'", "'NaN'", "'NaN'", "N'NaN'"],
+                ["'NaN'", "'NaN'", "'NaN'", "N'NaN'", "nan"],
             ),
             (
                 CellValue::Float(f64::NEG_INFINITY),
-                ["'-Infinity'", "'-Infinity'", "'-Infinity'", "N'-Infinity'"],
+                [
+                    "'-Infinity'",
+                    "'-Infinity'",
+                    "'-Infinity'",
+                    "N'-Infinity'",
+                    "-inf",
+                ],
             ),
-            (text("it's"), ["'it''s'", "'it''s'", "'it''s'", "N'it''s'"]),
-            (text(r"a\b"), [r"E'a\\b'", r"'a\\b'", r"'a\b'", r"N'a\b'"]),
+            (
+                text("it's"),
+                ["'it''s'", "'it''s'", "'it''s'", "N'it''s'", r"'it\'s'"],
+            ),
+            (
+                text(r"a\b"),
+                [r"E'a\\b'", r"'a\\b'", r"'a\b'", r"N'a\b'", r"'a\\b'"],
+            ),
             (
                 text(r"\'); DROP TABLE t; --"),
                 [
@@ -1502,9 +1569,10 @@ mod tests {
                     r"'\\''); DROP TABLE t; --'",
                     r"'\''); DROP TABLE t; --'",
                     r"N'\''); DROP TABLE t; --'",
+                    r"'\\\'); DROP TABLE t; --'",
                 ],
             ),
-            (text(""), ["''", "''", "''", "N''"]),
+            (text(""), ["''", "''", "''", "N''", "''"]),
             (
                 CellValue::BigInt("9007199254740993".into()),
                 [
@@ -1512,6 +1580,7 @@ mod tests {
                     "'9007199254740993'",
                     "9007199254740993",
                     "N'9007199254740993'",
+                    "9007199254740993",
                 ],
             ),
             (
@@ -1521,11 +1590,12 @@ mod tests {
                     "'18446744073709551615'",
                     "'18446744073709551615'",
                     "N'18446744073709551615'",
+                    "18446744073709551615",
                 ],
             ),
             (
                 CellValue::Decimal("1.50".into()),
-                ["'1.50'", "'1.50'", "'1.50'", "N'1.50'"],
+                ["'1.50'", "'1.50'", "'1.50'", "N'1.50'", "'1.50'"],
             ),
             (
                 CellValue::Json(r#"{"a":"it's"}"#.into()),
@@ -1534,6 +1604,7 @@ mod tests {
                     r#"'{"a":"it''s"}'"#,
                     r#"'{"a":"it''s"}'"#,
                     r#"N'{"a":"it''s"}'"#,
+                    r#"'{"a":"it\'s"}'"#,
                 ],
             ),
             (
@@ -1543,13 +1614,20 @@ mod tests {
                     "'2025-01-01 12:00:00'",
                     "'2025-01-01 12:00:00'",
                     "N'2025-01-01 12:00:00'",
+                    "'2025-01-01 12:00:00'",
                 ],
             ),
             (
                 bytes("dead00"),
-                [r"E'\\xdead00'", "X'dead00'", "X'dead00'", "0xdead00"],
+                [
+                    r"E'\\xdead00'",
+                    "X'dead00'",
+                    "X'dead00'",
+                    "0xdead00",
+                    "unhex('dead00')",
+                ],
             ),
-            (bytes(""), [r"E'\\x'", "X''", "X''", "0x"]),
+            (bytes(""), [r"E'\\x'", "X''", "X''", "0x", "unhex('')"]),
         ];
         for (value, want) in cases {
             for (d, want) in DIALECTS.into_iter().zip(want) {
