@@ -170,8 +170,9 @@ fn banned_words(dialect: Dialect) -> &'static [&'static str] {
     }
 }
 
-/// Step 1 of [`run`]: `Invalid` when `sql` is not one read statement of its engine.
-fn check_statement(dialect: Dialect, sql: &str) -> AppResult<()> {
+/// Step 1 of [`run`]: `Invalid` when `sql` is not one read statement of its engine. Also
+/// part of `boards::widget_sql_problem`, so a board save refuses what `run` would.
+pub(crate) fn check_statement(dialect: Dialect, sql: &str) -> AppResult<()> {
     if dialect == Dialect::MySql
         && ["/*!", "/*M!", "/*m!", "/*+"]
             .iter()
