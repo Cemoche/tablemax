@@ -400,9 +400,10 @@ pub trait Session: SessionBase {
     /// Runs `plan.statements`, written by `ddl::plan` from `ctx` (this session's own
     /// `ddl_context` of the same commit), exactly as written and in order. Those statements
     /// are what the user approved: the driver adds only what frames them and is not in the
-    /// list (`BEGIN`, the lock wait bound of `ddl::ddl_lock_timeout_secs`, `COMMIT` /
-    /// `ROLLBACK`, SQLite's `foreign_keys` around a rebuild). Nothing else runs on the
-    /// session meanwhile. The driver's obligations:
+    /// list (`BEGIN`, the lock wait bound of `ddl::ddl_lock_timeout_secs`, PostgreSQL's
+    /// table lock taken first and its idle-in-transaction bound, `COMMIT` / `ROLLBACK`,
+    /// SQLite's `foreign_keys` around a rebuild). Nothing else runs on the session
+    /// meanwhile. The driver's obligations:
     ///
     /// - **All or nothing** where `plan.transactional`: one transaction, rolled back at the
     ///   first statement the server refuses.
@@ -430,8 +431,10 @@ pub trait Session: SessionBase {
     ///   before it is sent.
     /// - **The table may have changed since `ddl_context`**: a driver that can lock the
     ///   table inside its transaction (PostgreSQL) reads the structure again there and
-    ///   refuses (`Invalid`) when it is no longer `ctx`, which closes the window between the
-    ///   read and the statements.
+    ///   refuses (`Invalid` [`ddl::STRUCTURE_CHANGED`], rolled back, nothing applied) when it
+    ///   is no longer `ctx`, which closes the window between the read and the statements.
+    ///   An equal context gives an equal plan (`ddl::plan` is a pure function of the context
+    ///   and the changes), so this is the check of the plan too.
     ///
     /// `Invalid` ([`ddl::not_available`]) where the driver does not edit structure (the
     /// default).

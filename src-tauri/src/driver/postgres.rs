@@ -113,8 +113,11 @@ struct PgSession {
     lost: Arc<AtomicBool>,
     conn_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     version: String,
-    /// Shared by every call, exclusive during `apply` (see the module docs).
+    /// Shared by every call, exclusive during `apply` and `apply_ddl` (see the module docs).
     gate: tokio::sync::RwLock<()>,
+    /// `ddl_context` and `apply_ddl` run (else `ddl::not_available`): the PostgreSQL arm of
+    /// `structure_editing_ready`, or a test session ([`connect_postgres_editing_structure`]).
+    structure_editing: bool,
 }
 
 struct PgCanceller {
@@ -407,6 +410,21 @@ impl Drop for AbortOnDrop {
 }
 
 pub async fn connect_postgres(p: &ConnectParams) -> AppResult<Arc<dyn Session>> {
+    let structure_editing = super::structure_editing_ready(super::DriverKind::Postgres);
+    open_postgres(p, structure_editing).await
+}
+
+/// Tests only: [`connect_postgres`] with structure editing on, whatever
+/// `structure_editing_ready` says, so the integration tests reach `ddl_context` and
+/// `apply_ddl` before the PostgreSQL arm is turned on (by its own pull request, with the
+/// interface). An explicit constructor, not a switch: nothing in the app calls it, every
+/// session the manager opens goes through [`connect_postgres`].
+#[doc(hidden)]
+pub async fn connect_postgres_editing_structure(p: &ConnectParams) -> AppResult<Arc<dyn Session>> {
+    open_postgres(p, true).await
+}
+
+async fn open_postgres(p: &ConnectParams, structure_editing: bool) -> AppResult<Arc<dyn Session>> {
     let tls = rustls_client_config_async(&p.ssl)
         .await?
         .map(|c| MakeRustlsConnect::new(Arc::unwrap_or_clone(c)));
@@ -486,6 +504,7 @@ pub async fn connect_postgres(p: &ConnectParams) -> AppResult<Arc<dyn Session>> 
         conn_task: Mutex::new(Some(handle)),
         version,
         gate: tokio::sync::RwLock::new(()),
+        structure_editing,
     }))
 }
 
@@ -1163,6 +1182,798 @@ impl PgSession {
     }
 }
 
+impl PgSession {
+    /// `table_info` of a relation already looked up, under a gate the caller holds (shared
+    /// with `ddl_context`, which must read the table with the very same code).
+    async fn table_info_of(&self, rel: &PgRel, obj: &ObjectRef) -> AppResult<TableInfo> {
+        let columns: Vec<ColumnInfo> = self
+            .columns(rel.oid)
+            .await?
+            .into_iter()
+            .map(|c| c.info)
+            .collect();
+        let indexes = self.indexes(rel.oid).await?;
+        let primary_key = indexes
+            .iter()
+            .find(|i| i.info.primary)
+            .map(|i| i.info.columns.clone())
+            .unwrap_or_default();
+        let row_key = derive_row_key(
+            &primary_key,
+            indexes
+                .iter()
+                .filter(|i| i.valid && !i.partial)
+                .map(|i| &i.info),
+            &columns,
+        );
+        let is_view = rel.relkind == "v" || rel.relkind == "m";
+        Ok(TableInfo {
+            object: ObjectRef {
+                schema: Some(rel.schema.clone()),
+                name: obj.name.clone(),
+            },
+            kind: if is_view {
+                ObjectKind::View
+            } else {
+                ObjectKind::Table
+            },
+            columns,
+            primary_key,
+            indexes: indexes.into_iter().map(|i| i.info).collect(),
+            foreign_keys: self.foreign_keys(rel.oid).await?,
+            row_key,
+            has_rowid: false,
+        })
+    }
+}
+
+// ---- Structure editing: `Session::ddl_context`, `Session::apply_ddl` (plan
+// 2026-12-08-tablemax-structure-editing-01, Task 8) ----
+//
+// The context is `table_info` (the same code) plus what `ddl::postgres::plan` needs beyond
+// it: the constraint indexes, the CHECK constraints and the serial sequences. It is read on
+// this session, and read again by the commit inside its own transaction: the texts the
+// server deparses into it (defaults, index definitions) depend on the session's settings
+// (`search_path`, `standard_conforming_strings`, `DateStyle`…), so a context is only ever
+// compared with one read the same way.
+//
+// A commit is one transaction of this session's own, `gate` held exclusive from the probe
+// to the end, like `apply`: no other call is pipelined into the transaction, and a cancel
+// request (which reaches the backend, not a statement) only meets the commit.
+//
+// 1. Checks before anything is sent (`Invalid`): a context of this dialect, a plan that is
+//    all or nothing without rebuild, and statements the generator writes, each starting
+//    with one of its own beginnings ([`ddl_statement_refusal`]: no `CONCURRENTLY`, no
+//    `ALTER TYPE … ADD VALUE`, nothing that ends or opens a transaction).
+// 2. `DDL_TX_PROBE`: a transaction the user left open on the session is never joined (the
+//    commit's `COMMIT` would be theirs): refused untouched.
+// 3. `BEGIN ISOLATION LEVEL READ COMMITTED` (the read of step 5 sees what committed before
+//    the lock, whatever the session's default isolation), `SET LOCAL lock_timeout`
+//    (`ddl::ddl_lock_timeout_secs`) and `SET LOCAL idle_in_transaction_session_timeout`
+//    ([`DDL_IDLE_LIMIT_SECS`]: a client that vanishes mid-commit, asleep or cut off, does
+//    not keep the table locked for longer). No `statement_timeout` is set: the session's
+//    own (the role's, the database's) stays in force, and a long rewrite is legitimate and
+//    cancelled from the interface. All of it ends with the transaction.
+// 4. `LOCK TABLE … IN ACCESS EXCLUSIVE MODE`, before any statement of the plan: they then
+//    all run under the strongest lock they need instead of upgrading a weaker one taken
+//    earlier (a comment or `CREATE INDEX` before `RENAME TO` would, and can deadlock with
+//    a writer). A writer holding the table makes the commit end at `lock_timeout`, with
+//    nothing done; writers waiting behind the lock queue resume when it ends.
+// 5. The context read again under that lock: a table changed since `ddl_context` (another
+//    session's `ALTER`, `CREATE INDEX`, comment…), or read with other settings, is refused
+//    (`ddl::STRUCTURE_CHANGED`) and rolled back. `ddl::plan` is a pure function of the
+//    context and the changes, so an equal context is an equal plan.
+// 6. Each statement alone through the extended protocol (`Client::execute`: Parse, Bind,
+//    Execute), where the server refuses a text holding two commands: a statement can never
+//    carry a second one, and the typed fragments in it reach the server as written.
+// 7. `COMMIT`.
+//
+// Outcomes (the trait's obligations): a server refusal at any step is `Ok`, not applied
+// (`failed_index`: the plan's statement, `None` for a step of the frame), its text bounded
+// ([`server_text`]); a cancel before `COMMIT` answered is rolled back, `Err(Cancelled)`;
+// a link lost before `COMMIT` was sent is `Ok`, not applied (the server rolls back an
+// unfinished transaction); lost while `COMMIT` was on its way, `Err(ConnectionLost)`: the
+// outcome is unknown. `COMMIT` answered OK is the applied outcome, whatever cancel came
+// meanwhile. Every path leaves the session outside any transaction (`ROLLBACK`, else the
+// connection is dropped, which the server rolls back), with none of the commit's settings.
+
+use super::ddl::postgres::{PgCheck, PgContext, PgOwnedSequence};
+use super::ddl::{self, DdlContext, DdlPlan, DialectContext, StructureOutcome};
+use tokio_postgres::error::{DbError, Severity};
+
+/// Sent alone, as one simple query: `t` only outside a transaction block. A transaction
+/// takes the statement timestamp of the message that starts it, so the two are equal in
+/// the implicit transaction of this message and differ in a block opened earlier.
+const DDL_TX_PROBE: &str =
+    "SELECT pg_catalog.now() OPERATOR(pg_catalog.=) pg_catalog.statement_timestamp()";
+
+/// A structure commit on a session where a transaction is open.
+const DDL_TX_OPEN: &str = "a transaction is open on this connection: commit or roll it back first";
+
+/// A link lost before `COMMIT` was sent.
+const DDL_LOST_BEFORE_COMMIT: &str =
+    "the connection was lost before the structure commit was sent: nothing was applied";
+
+/// How long the server lets a structure commit's transaction wait for its client between
+/// two statements: the client sends them back to back, so only a vanished client reaches
+/// it, and the table's lock is then released by the server.
+const DDL_IDLE_LIMIT_SECS: u64 = 30;
+
+/// The longest part (message, detail, hint) of a server error a structure commit reports,
+/// in characters: a cast or CHECK error can quote a value of any size.
+const MAX_SERVER_TEXT_CHARS: usize = 512;
+
+/// The indexes of a primary key, unique or exclusion constraint of the table.
+const DDL_CONSTRAINT_INDEXES_SQL: &str = "SELECT i.relname::text \
+     FROM pg_constraint c JOIN pg_class i ON i.oid = c.conindid \
+     WHERE c.conrelid = $1 AND c.contype IN ('p', 'u', 'x') ORDER BY 1";
+
+/// The table's CHECK constraints and the columns each one uses (`conkey` order).
+const DDL_CHECKS_SQL: &str = "SELECT con.conname::text, \
+     ARRAY(SELECT a.attname::text FROM unnest(con.conkey) WITH ORDINALITY AS u(n, o) \
+       JOIN pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = u.n ORDER BY u.o) \
+     FROM pg_constraint con WHERE con.conrelid = $1 AND con.contype = 'c' \
+     ORDER BY con.conname";
+
+/// The sequences columns of the table own through a serial default (`deptype = 'a'`;
+/// an identity's is `'i'`), with their data type.
+const DDL_OWNED_SEQUENCES_SQL: &str = "SELECT a.attname::text, s.relname::text, \
+     format_type(q.seqtypid, NULL) \
+     FROM pg_depend d \
+     JOIN pg_class s ON s.oid = d.objid AND s.relkind = 'S' \
+     JOIN pg_sequence q ON q.seqrelid = s.oid \
+     JOIN pg_attribute a ON a.attrelid = d.refobjid AND a.attnum = d.refobjsubid \
+     WHERE d.classid = 'pg_class'::regclass AND d.refclassid = 'pg_class'::regclass \
+     AND d.refobjid = $1 AND d.deptype = 'a' \
+     ORDER BY a.attnum, s.relname";
+
+/// What opens a structure commit's transaction (step 3).
+fn ddl_begin_sql(lock_timeout_secs: u64) -> String {
+    format!(
+        "BEGIN ISOLATION LEVEL READ COMMITTED; \
+         SET LOCAL lock_timeout = '{lock_timeout_secs}s'; \
+         SET LOCAL idle_in_transaction_session_timeout = '{DDL_IDLE_LIMIT_SECS}s'"
+    )
+}
+
+/// Why `sql` is not a statement `ddl::postgres::plan` writes (`None` when it is one): it
+/// starts with one of the generator's own beginnings, a quoted name right after the
+/// keywords (so no `CONCURRENTLY`, `IF EXISTS` or other statement), and holds no NUL.
+fn ddl_statement_refusal(sql: &str) -> Option<&'static str> {
+    const STARTS: [&str; 5] = [
+        "ALTER TABLE \"",
+        "DROP INDEX \"",
+        "COMMENT ON COLUMN \"",
+        "CREATE INDEX \"",
+        "CREATE UNIQUE INDEX \"",
+    ];
+    if !STARTS.iter().any(|start| sql.starts_with(start)) {
+        return Some("not a statement the structure editor writes");
+    }
+    if sql.contains('\0') {
+        return Some("contains a NUL character");
+    }
+    None
+}
+
+/// The checks of step 1: nothing is sent when one fails.
+fn check_ddl_commit(ctx: &DdlContext, plan: &DdlPlan) -> AppResult<()> {
+    fn refuse(message: impl Into<String>) -> AppResult<()> {
+        Err(AppError::new(ErrorKind::Invalid, message))
+    }
+    if !matches!(ctx.dialect, DialectContext::Postgres(_)) {
+        return Err(ddl::not_available());
+    }
+    if ctx.info.kind != ObjectKind::Table {
+        return refuse("only the structure of a table can be changed");
+    }
+    if !plan.transactional || plan.rebuild {
+        return refuse("a PostgreSQL structure commit is one transaction, without rebuild");
+    }
+    if plan.statements.is_empty() {
+        return refuse("nothing to change");
+    }
+    for (i, sql) in plan.statements.iter().enumerate() {
+        if let Some(reason) = ddl_statement_refusal(sql) {
+            return refuse(format!("statement {i}: {reason}"));
+        }
+    }
+    Ok(())
+}
+
+/// At most [`MAX_SERVER_TEXT_CHARS`] characters of `text` (`…` after a longer one),
+/// control and format characters written out (`\u{202e}`), line breaks and tabs kept.
+fn bounded_text(text: &str) -> String {
+    let mut out = String::new();
+    for (k, c) in text.chars().enumerate() {
+        if k == MAX_SERVER_TEXT_CHARS {
+            out.push('…');
+            break;
+        }
+        if c != '\n' && c != '\t' && ddl::fragment::is_control_or_format(c) {
+            out.extend(c.escape_unicode());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// A server error as a structure commit reports it, as psql prints it: the message, then
+/// its detail and hint, each bounded ([`bounded_text`]).
+fn server_text(message: &str, detail: Option<&str>, hint: Option<&str>) -> String {
+    let mut out = bounded_text(message);
+    if let Some(detail) = detail {
+        out.push_str("\nDETAIL: ");
+        out.push_str(&bounded_text(detail));
+    }
+    if let Some(hint) = hint {
+        out.push_str("\nHINT: ");
+        out.push_str(&bounded_text(hint));
+    }
+    out
+}
+
+/// [`server_text`] of a refusal, with what the server leaves unsaid for the two refusals
+/// a structure commit is expected to meet.
+fn refusal_text(db: &DbError) -> String {
+    let text = server_text(db.message(), db.detail(), db.hint());
+    let code = db.code();
+    if *code == SqlState::LOCK_NOT_AVAILABLE {
+        format!(
+            "{text}\nAnother session is using the table: its lock was not granted within {} s.",
+            ddl::ddl_lock_timeout_secs()
+        )
+    } else if *code == SqlState::INSUFFICIENT_PRIVILEGE {
+        format!("{text}\nChanging the structure of a table takes the role that owns it.")
+    } else {
+        text
+    }
+}
+
+/// How a step of a structure commit failed.
+#[derive(Debug)]
+enum DdlFailure {
+    /// The server refused the step (its bounded error); the connection is still usable.
+    Refused(AppError),
+    /// A cancel request (or the session's own `statement_timeout`) stopped the step.
+    Cancelled(AppError),
+    /// The connection is gone, or its state can no longer be known.
+    Lost,
+}
+
+impl DdlFailure {
+    fn of(e: &tokio_postgres::Error) -> Self {
+        let Some(db) = e.as_db_error() else {
+            // Not from the server: the link failed, or this side could not read or send.
+            return DdlFailure::Lost;
+        };
+        let code = db.code();
+        let ends_session = matches!(
+            db.parsed_severity(),
+            Some(Severity::Fatal | Severity::Panic)
+        ) || *code == SqlState::ADMIN_SHUTDOWN
+            || *code == SqlState::CRASH_SHUTDOWN;
+        if ends_session {
+            DdlFailure::Lost
+        } else if *code == SqlState::QUERY_CANCELED {
+            let text = server_text(db.message(), db.detail(), db.hint());
+            DdlFailure::Cancelled(AppError::new(ErrorKind::Cancelled, text))
+        } else {
+            DdlFailure::Refused(AppError::new(ErrorKind::Query, refusal_text(db)))
+        }
+    }
+
+    /// An error of the context read of step 5 (already mapped by `map_err`).
+    fn of_read(e: AppError) -> Self {
+        match e.kind {
+            ErrorKind::Cancelled => DdlFailure::Cancelled(e),
+            ErrorKind::ConnectionLost | ErrorKind::Connection | ErrorKind::Io => DdlFailure::Lost,
+            _ => DdlFailure::Refused(AppError::new(e.kind, bounded_text(&e.message))),
+        }
+    }
+}
+
+fn not_applied(failed_index: Option<usize>, error: AppError) -> StructureOutcome {
+    StructureOutcome {
+        applied: false,
+        failed_index,
+        error: Some(error),
+        committed: 0,
+    }
+}
+
+/// The result of a commit whose step `failed_index` (`None`: a step of the frame) failed
+/// before `COMMIT` was sent, the transaction rolled back or the connection dropped.
+fn failed_before_commit(
+    failed_index: Option<usize>,
+    failure: DdlFailure,
+) -> AppResult<StructureOutcome> {
+    match failure {
+        DdlFailure::Refused(e) => Ok(not_applied(failed_index, e)),
+        DdlFailure::Cancelled(e) => Err(e),
+        DdlFailure::Lost => Ok(not_applied(
+            failed_index,
+            AppError::new(ErrorKind::ConnectionLost, DDL_LOST_BEFORE_COMMIT),
+        )),
+    }
+}
+
+/// The result of a `COMMIT` that did not answer OK.
+fn failed_at_commit(failure: DdlFailure) -> AppResult<StructureOutcome> {
+    match failure {
+        // The server answered with an error: the transaction did not commit.
+        DdlFailure::Refused(e) => Ok(not_applied(None, e)),
+        DdlFailure::Cancelled(e) => Err(e),
+        // No answer, or the session ended while answering: it may have committed.
+        DdlFailure::Lost => Err(AppError::new(
+            ErrorKind::ConnectionLost,
+            "the connection was lost during COMMIT",
+        )),
+    }
+}
+
+fn structure_changed() -> AppError {
+    AppError::new(ErrorKind::Invalid, ddl::STRUCTURE_CHANGED)
+}
+
+/// A structure commit's transaction: if the call is dropped while it is open (its task
+/// aborted), the connection is dropped with it, so the server rolls back and releases the
+/// table instead of a later call running inside the transaction.
+struct DdlTx<'a> {
+    session: &'a PgSession,
+    open: bool,
+}
+
+impl Drop for DdlTx<'_> {
+    fn drop(&mut self) {
+        if self.open {
+            self.session.drop_connection();
+        }
+    }
+}
+
+impl PgSession {
+    /// The structure editing context of `obj`, under a gate the caller holds.
+    async fn ddl_context_held(&self, obj: &ObjectRef) -> AppResult<DdlContext> {
+        let rel = self.relation(obj).await?;
+        let info = self.table_info_of(&rel, obj).await?;
+        let client = self.client()?;
+        let constraint_indexes = client
+            .query(DDL_CONSTRAINT_INDEXES_SQL, &[&rel.oid])
+            .await
+            .map_err(map_err)?
+            .iter()
+            .map(|r| r.get(0))
+            .collect();
+        let checks = client
+            .query(DDL_CHECKS_SQL, &[&rel.oid])
+            .await
+            .map_err(map_err)?
+            .iter()
+            .map(|r| PgCheck {
+                name: r.get(0),
+                columns: r.get(1),
+            })
+            .collect();
+        let owned_sequences = client
+            .query(DDL_OWNED_SEQUENCES_SQL, &[&rel.oid])
+            .await
+            .map_err(map_err)?
+            .iter()
+            .map(|r| PgOwnedSequence {
+                column: r.get(0),
+                sequence: r.get(1),
+                type_name: r.get(2),
+            })
+            .collect();
+        Ok(DdlContext {
+            info,
+            dialect: DialectContext::Postgres(PgContext {
+                constraint_indexes,
+                checks,
+                owned_sequences,
+            }),
+        })
+    }
+
+    /// `Session::apply_ddl` (see the notes above).
+    async fn run_ddl(&self, ctx: &DdlContext, plan: &DdlPlan) -> AppResult<StructureOutcome> {
+        check_ddl_commit(ctx, plan)?;
+        let _gate = self.gate.write().await;
+        let Ok(client) = self.client() else {
+            return failed_before_commit(None, DdlFailure::Lost);
+        };
+        match client.simple_query(DDL_TX_PROBE).await {
+            Ok(answer) => {
+                let idle = answer.iter().any(|m| match m {
+                    SimpleQueryMessage::Row(r) => r.try_get(0).ok().flatten() == Some("t"),
+                    _ => false,
+                });
+                if !idle {
+                    return Err(AppError::new(ErrorKind::Invalid, DDL_TX_OPEN));
+                }
+            }
+            // A transaction of the user's that already failed.
+            Err(e) if e.code() == Some(&SqlState::IN_FAILED_SQL_TRANSACTION) => {
+                return Err(AppError::new(ErrorKind::Invalid, DDL_TX_OPEN));
+            }
+            Err(e) => {
+                // Nothing of ours to roll back (and never the user's).
+                let failure = DdlFailure::of(&e);
+                if matches!(failure, DdlFailure::Lost) {
+                    self.drop_connection();
+                }
+                return failed_before_commit(None, failure);
+            }
+        }
+        let mut tx = DdlTx {
+            session: self,
+            open: true,
+        };
+        let result = self.ddl_in_tx(&client, ctx, plan).await;
+        tx.open = false;
+        result
+    }
+
+    /// Steps 3 to 7, on the session's client, inside the commit's transaction from step 3.
+    async fn ddl_in_tx(
+        &self,
+        client: &Client,
+        ctx: &DdlContext,
+        plan: &DdlPlan,
+    ) -> AppResult<StructureOutcome> {
+        let begin = ddl_begin_sql(ddl::ddl_lock_timeout_secs());
+        if let Err(e) = client.batch_execute(&begin).await {
+            return self.abandon_ddl(client, None, DdlFailure::of(&e)).await;
+        }
+        let table = qualified(Dialect::Postgres, &ctx.info.object);
+        let lock = format!("LOCK TABLE {table} IN ACCESS EXCLUSIVE MODE");
+        if let Err(e) = client.batch_execute(&lock).await {
+            if e.code() == Some(&SqlState::UNDEFINED_TABLE) {
+                // Dropped or renamed since the context was read.
+                self.rollback(client).await;
+                return Err(structure_changed());
+            }
+            return self.abandon_ddl(client, None, DdlFailure::of(&e)).await;
+        }
+        match self.ddl_context_held(&ctx.info.object).await {
+            Ok(now) if now == *ctx => {}
+            Ok(_) => {
+                self.rollback(client).await;
+                return Err(structure_changed());
+            }
+            Err(e) if e.kind == ErrorKind::NotFound => {
+                self.rollback(client).await;
+                return Err(structure_changed());
+            }
+            Err(e) => return self.abandon_ddl(client, None, DdlFailure::of_read(e)).await,
+        }
+        for (i, sql) in plan.statements.iter().enumerate() {
+            if let Err(e) = client.execute(sql.as_str(), &[]).await {
+                return self.abandon_ddl(client, Some(i), DdlFailure::of(&e)).await;
+            }
+        }
+        match client.batch_execute("COMMIT").await {
+            Ok(()) => Ok(StructureOutcome {
+                applied: true,
+                failed_index: None,
+                error: None,
+                committed: 0,
+            }),
+            Err(e) => {
+                let failure = DdlFailure::of(&e);
+                self.end_failed_ddl(client, &failure).await;
+                failed_at_commit(failure)
+            }
+        }
+    }
+
+    /// Ends the transaction of a commit whose step failed before `COMMIT`: its result.
+    async fn abandon_ddl(
+        &self,
+        client: &Client,
+        failed_index: Option<usize>,
+        failure: DdlFailure,
+    ) -> AppResult<StructureOutcome> {
+        self.end_failed_ddl(client, &failure).await;
+        failed_before_commit(failed_index, failure)
+    }
+
+    /// `ROLLBACK` (retried once, then the connection is dropped: `rollback`), or the
+    /// connection dropped at once when it is lost.
+    async fn end_failed_ddl(&self, client: &Client, failure: &DdlFailure) {
+        match failure {
+            DdlFailure::Lost => self.drop_connection(),
+            DdlFailure::Refused(_) | DdlFailure::Cancelled(_) => self.rollback(client).await,
+        }
+    }
+}
+
+#[cfg(test)]
+mod ddl_tests {
+    use super::*;
+    use crate::driver::ddl::{AlterOp, ColumnDefault, ColumnPatch, NewColumn, NewIndex};
+
+    fn info() -> TableInfo {
+        let column = |name: &str, type_name: &str| ColumnInfo {
+            name: name.into(),
+            type_name: type_name.into(),
+            base_type: type_name.into(),
+            nullable: true,
+            default: None,
+            auto_increment: false,
+            generated: false,
+            binary: false,
+            comment: None,
+        };
+        TableInfo {
+            object: ObjectRef {
+                schema: Some("we\"ird".into()),
+                name: "t".into(),
+            },
+            kind: ObjectKind::Table,
+            columns: vec![
+                column("id", "integer"),
+                column("a", "text"),
+                column("b", "text"),
+            ],
+            primary_key: vec!["id".into()],
+            indexes: vec![
+                IndexInfo {
+                    name: "t_pkey".into(),
+                    columns: vec!["id".into()],
+                    unique: true,
+                    primary: true,
+                    definition: None,
+                },
+                IndexInfo {
+                    name: "t_b_idx".into(),
+                    columns: vec!["b".into()],
+                    unique: false,
+                    primary: false,
+                    definition: None,
+                },
+                IndexInfo {
+                    name: "t_a_key".into(),
+                    columns: vec!["a".into()],
+                    unique: true,
+                    primary: false,
+                    definition: None,
+                },
+            ],
+            foreign_keys: vec![],
+            row_key: Some(vec!["id".into()]),
+            has_rowid: false,
+        }
+    }
+
+    fn ctx() -> DdlContext {
+        DdlContext {
+            info: info(),
+            dialect: DialectContext::Postgres(PgContext {
+                constraint_indexes: vec!["t_a_key".into(), "t_pkey".into()],
+                ..PgContext::default()
+            }),
+        }
+    }
+
+    fn plan_of(statements: &[&str]) -> DdlPlan {
+        DdlPlan {
+            statements: statements.iter().map(|s| s.to_string()).collect(),
+            transactional: true,
+            notes: vec![],
+            rebuild: false,
+        }
+    }
+
+    /// Every kind of change the generator writes passes the guard of step 1.
+    #[test]
+    fn generated_statements_pass_the_guard() {
+        let ops = [
+            AlterOp::DropIndex {
+                name: "t_b_idx".into(),
+            },
+            AlterOp::DropIndex {
+                name: "t_a_key".into(),
+            },
+            AlterOp::DropColumn { name: "b".into() },
+            AlterOp::AlterColumn {
+                name: "a".into(),
+                patch: ColumnPatch {
+                    name: Some("a2".into()),
+                    type_name: Some("varchar(20)".into()),
+                    nullable: Some(false),
+                    default: Some(ColumnDefault::Expression("'x;y'".into())),
+                    comment: Some("it's".into()),
+                },
+            },
+            AlterOp::AddColumn {
+                column: NewColumn {
+                    name: "c".into(),
+                    type_name: "integer".into(),
+                    nullable: true,
+                    default: ColumnDefault::Null,
+                    comment: Some("c\\d".into()),
+                },
+            },
+            AlterOp::AddIndex {
+                index: NewIndex {
+                    name: "t_c_idx".into(),
+                    columns: vec!["c".into()],
+                    unique: false,
+                },
+            },
+            AlterOp::AddIndex {
+                index: NewIndex {
+                    name: "t_c_key".into(),
+                    columns: vec!["c".into(), "a2".into()],
+                    unique: true,
+                },
+            },
+            AlterOp::RenameTable { name: "t2".into() },
+        ];
+        let plan = ddl::plan(&ctx(), &ops).expect("plan");
+        assert!(plan.statements.len() >= 8, "{:?}", plan.statements);
+        for sql in &plan.statements {
+            assert_eq!(ddl_statement_refusal(sql), None, "{sql}");
+        }
+        check_ddl_commit(&ctx(), &plan).expect("accepted");
+    }
+
+    #[test]
+    fn foreign_statements_are_refused_before_anything_runs() {
+        for sql in [
+            "CREATE INDEX CONCURRENTLY \"i\" ON \"s\".\"t\" (\"a\")",
+            "CREATE INDEX IF NOT EXISTS \"i\" ON \"s\".\"t\" (\"a\")",
+            "DROP INDEX CONCURRENTLY \"s\".\"i\"",
+            "ALTER TYPE \"s\".\"e\" ADD VALUE 'x'",
+            "COMMIT",
+            "ROLLBACK",
+            "BEGIN",
+            "SELECT 1",
+            "alter table \"s\".\"t\" add column \"x\" int",
+            " ALTER TABLE \"s\".\"t\" ADD COLUMN \"x\" int",
+            "ALTER TABLE s.t ADD COLUMN x int",
+            "ALTER TABLE \"s\".\"t\" ADD COLUMN \"x\" int\0",
+            "",
+        ] {
+            assert!(ddl_statement_refusal(sql).is_some(), "{sql:?}");
+            let e = check_ddl_commit(
+                &ctx(),
+                &plan_of(&["COMMENT ON COLUMN \"s\".\"t\".\"a\" IS NULL", sql]),
+            )
+            .unwrap_err();
+            assert_eq!(e.kind, ErrorKind::Invalid);
+            assert!(e.message.starts_with("statement 1: "), "{}", e.message);
+        }
+    }
+
+    #[test]
+    fn only_a_transactional_plan_of_a_postgres_table_runs() {
+        let ok = plan_of(&["ALTER TABLE \"s\".\"t\" DROP COLUMN \"b\""]);
+        check_ddl_commit(&ctx(), &ok).expect("accepted");
+        let refused = |ctx: &DdlContext, plan: &DdlPlan| check_ddl_commit(ctx, plan).unwrap_err();
+        let not_tx = DdlPlan {
+            transactional: false,
+            ..ok.clone()
+        };
+        assert_eq!(refused(&ctx(), &not_tx).kind, ErrorKind::Invalid);
+        let rebuild = DdlPlan {
+            rebuild: true,
+            ..ok.clone()
+        };
+        assert_eq!(refused(&ctx(), &rebuild).kind, ErrorKind::Invalid);
+        assert_eq!(refused(&ctx(), &plan_of(&[])).message, "nothing to change");
+        let mut view = ctx();
+        view.info.kind = ObjectKind::View;
+        assert_eq!(refused(&view, &ok).kind, ErrorKind::Invalid);
+        let sqlite = DdlContext {
+            info: info(),
+            dialect: DialectContext::Sqlite(Default::default()),
+        };
+        assert_eq!(refused(&sqlite, &ok).message, ddl::not_available().message);
+    }
+
+    #[test]
+    fn the_frame_is_local_to_the_transaction() {
+        assert_eq!(
+            ddl_begin_sql(5),
+            "BEGIN ISOLATION LEVEL READ COMMITTED; SET LOCAL lock_timeout = '5s'; \
+             SET LOCAL idle_in_transaction_session_timeout = '30s'"
+        );
+        assert!(!ddl_begin_sql(1).contains("statement_timeout"));
+    }
+
+    #[test]
+    fn server_text_is_bounded_and_inert() {
+        let huge = "x".repeat(1 << 20);
+        let text = server_text(
+            &format!("invalid input syntax: \"{huge}\""),
+            Some(&huge),
+            Some(&huge),
+        );
+        assert!(
+            text.chars().count() < 3 * (MAX_SERVER_TEXT_CHARS + 16),
+            "{}",
+            text.len()
+        );
+        assert_eq!(text.matches('…').count(), 3);
+        assert_eq!(
+            server_text("a\u{202e}b\rc", Some("line 1\nline 2\t."), None),
+            "a\\u{202e}b\\u{d}c\nDETAIL: line 1\nline 2\t."
+        );
+        assert_eq!(
+            server_text("m", None, Some("Use USING.")),
+            "m\nHINT: Use USING."
+        );
+    }
+
+    /// The outcomes of the trait's obligations: a refusal is an outcome, a cancel an error,
+    /// a link lost before `COMMIT` an outcome that says nothing was applied, and lost at
+    /// `COMMIT` an error (unknown outcome).
+    #[test]
+    fn outcomes_before_and_at_commit() {
+        let refused = || DdlFailure::Refused(AppError::new(ErrorKind::Query, "boom"));
+        let cancelled = || DdlFailure::Cancelled(AppError::new(ErrorKind::Cancelled, "stop"));
+
+        let o = failed_before_commit(Some(2), refused()).unwrap();
+        assert!(!o.applied);
+        assert_eq!((o.failed_index, o.committed), (Some(2), 0));
+        assert_eq!(o.error.unwrap().message, "boom");
+        assert_eq!(
+            failed_before_commit(None, cancelled()).unwrap_err().kind,
+            ErrorKind::Cancelled
+        );
+        let o = failed_before_commit(Some(0), DdlFailure::Lost).unwrap();
+        assert!(!o.applied);
+        assert_eq!(o.failed_index, Some(0));
+        let e = o.error.unwrap();
+        assert_eq!(
+            (e.kind, e.message.as_str()),
+            (ErrorKind::ConnectionLost, DDL_LOST_BEFORE_COMMIT)
+        );
+
+        let o = failed_at_commit(refused()).unwrap();
+        assert!(!o.applied);
+        assert_eq!(o.failed_index, None);
+        assert_eq!(
+            failed_at_commit(cancelled()).unwrap_err().kind,
+            ErrorKind::Cancelled
+        );
+        assert_eq!(
+            failed_at_commit(DdlFailure::Lost).unwrap_err().kind,
+            ErrorKind::ConnectionLost
+        );
+    }
+
+    #[test]
+    fn read_errors_keep_their_meaning() {
+        let of = |kind| DdlFailure::of_read(AppError::new(kind, "m"));
+        assert!(matches!(of(ErrorKind::Cancelled), DdlFailure::Cancelled(_)));
+        for kind in [
+            ErrorKind::ConnectionLost,
+            ErrorKind::Connection,
+            ErrorKind::Io,
+        ] {
+            assert!(matches!(of(kind), DdlFailure::Lost), "{kind:?}");
+        }
+        assert!(matches!(of(ErrorKind::Query), DdlFailure::Refused(_)));
+        let long = DdlFailure::of_read(AppError::new(ErrorKind::Query, "y".repeat(10_000)));
+        let DdlFailure::Refused(e) = long else {
+            panic!()
+        };
+        assert_eq!(e.message.chars().count(), MAX_SERVER_TEXT_CHARS + 1);
+    }
+
+    /// The probe compares the transaction's timestamp with the statement's, with every
+    /// name qualified (a schema of the session's `search_path` cannot shadow them).
+    #[test]
+    fn probe_names_the_catalog() {
+        assert_eq!(DDL_TX_PROBE.matches("pg_catalog.").count(), 3);
+    }
+}
+
 #[async_trait]
 impl SessionBase for PgSession {
     fn server_version(&self) -> String {
@@ -1390,44 +2201,22 @@ impl Session for PgSession {
     async fn table_info(&self, obj: &ObjectRef) -> AppResult<TableInfo> {
         let _gate = self.gate.read().await;
         let rel = self.relation(obj).await?;
-        let columns: Vec<ColumnInfo> = self
-            .columns(rel.oid)
-            .await?
-            .into_iter()
-            .map(|c| c.info)
-            .collect();
-        let indexes = self.indexes(rel.oid).await?;
-        let primary_key = indexes
-            .iter()
-            .find(|i| i.info.primary)
-            .map(|i| i.info.columns.clone())
-            .unwrap_or_default();
-        let row_key = derive_row_key(
-            &primary_key,
-            indexes
-                .iter()
-                .filter(|i| i.valid && !i.partial)
-                .map(|i| &i.info),
-            &columns,
-        );
-        let is_view = rel.relkind == "v" || rel.relkind == "m";
-        Ok(TableInfo {
-            object: ObjectRef {
-                schema: Some(rel.schema.clone()),
-                name: obj.name.clone(),
-            },
-            kind: if is_view {
-                ObjectKind::View
-            } else {
-                ObjectKind::Table
-            },
-            columns,
-            primary_key,
-            indexes: indexes.into_iter().map(|i| i.info).collect(),
-            foreign_keys: self.foreign_keys(rel.oid).await?,
-            row_key,
-            has_rowid: false,
-        })
+        self.table_info_of(&rel, obj).await
+    }
+
+    async fn ddl_context(&self, obj: &ObjectRef) -> AppResult<DdlContext> {
+        if !self.structure_editing {
+            return Err(ddl::not_available());
+        }
+        let _gate = self.gate.read().await;
+        self.ddl_context_held(obj).await
+    }
+
+    async fn apply_ddl(&self, ctx: &DdlContext, plan: &DdlPlan) -> AppResult<StructureOutcome> {
+        if !self.structure_editing {
+            return Err(ddl::not_available());
+        }
+        self.run_ddl(ctx, plan).await
     }
 
     async fn table_ddl(&self, obj: &ObjectRef) -> AppResult<String> {
