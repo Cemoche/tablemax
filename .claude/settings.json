@@ -19,6 +19,8 @@
       "Bash(scripts/test-dbs.sh *)",
       "Bash(bash scripts/test-claude-hooks.sh)",
       "Bash(bash scripts/check-no-secrets.sh)",
+      "Bash(bash scripts/check-no-secrets.sh *)",
+      "Bash(bash scripts/test-check-no-secrets.sh)",
       "Bash(bash scripts/test-github-bootstrap.sh)",
       "Bash(bash scripts/test-release-scripts.sh)",
       "Bash(bash scripts/release-check-version.sh *)",
@@ -122,6 +124,16 @@
             "type": "command",
             "command": "bash \"${CLAUDE_PROJECT_DIR}/.claude/hooks/block-main-edits.sh\"",
             "timeout": 10
+          }
+        ]
+      },
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash \"${CLAUDE_PROJECT_DIR}/.claude/hooks/check-secrets.sh\"",
+            "timeout": 30
           }
         ]
       }

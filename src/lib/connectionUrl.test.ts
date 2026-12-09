@@ -113,7 +113,10 @@ test("importConnectionUrl: one answer for the dialog and a paste in Host; an exp
       ok: { config: { kind: "sqlServer", host: "db.example.com" }, password: "s3cret" },
     });
   }
-  expect(importConnectionUrl("mongodb://u:s3cret@h/db", off)).toEqual({ error: strings.url.mongoOff });
+  // MongoDB too: a default build names neither the engine nor its flag (release audit).
+  for (const url of ["mongodb://u:s3cret@h/db", " mongodb+srv://u:s3cret@cluster.example.com/db"]) {
+    expect(importConnectionUrl(url, off), url).toEqual({ error: strings.url.invalid });
+  }
   expect(importConnectionUrl("mongodb://u:s3cret@h/db", { mongodb: true })).toMatchObject({ ok: { password: "s3cret" } });
   for (const url of ["https://u:s3cret@example.com/x", "sqlserver://sa:s3cret@srv\\SQLEXPRESS/shop", "not a url"]) {
     const answer = importConnectionUrl(url, { mongodb: true, sqlserver: true });

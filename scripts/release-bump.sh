@@ -2,7 +2,8 @@
 # Sets the app version for a release: package.json, src-tauri/tauri.conf.json,
 # src-tauri/Cargo.toml ([package]) and the tablemax entry of src-tauri/Cargo.lock.
 # Only those four lines change. Refuses a version that is not <major>.<minor>.<patch>[-suffix]
-# (no leading v: the tag adds it) and files that already disagree with each other.
+# (no leading v: the tag adds it), files that already disagree with each other, and a stable
+# X.Y.Z when a pre-release vX.Y.Z-* was tagged (release-check-order.sh).
 # Usage: bash scripts/release-bump.sh <version>     Needs jq.
 set -euo pipefail
 
@@ -12,6 +13,10 @@ if [[ ! "$new" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
   echo "error: '$new' is not a version (expected <major>.<minor>.<patch>[-suffix], without v)" >&2
   exit 1
 fi
+
+# No stable X.Y.Z once a pre-release vX.Y.Z-* was tagged (Debian ordering; local tags:
+# `git fetch origin --tags` first).
+bash "$(dirname "$0")/release-check-order.sh" "$new"
 
 pkg="$ROOT/package.json" conf="$ROOT/src-tauri/tauri.conf.json"
 toml="$ROOT/src-tauri/Cargo.toml" lock="$ROOT/src-tauri/Cargo.lock"

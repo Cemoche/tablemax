@@ -23,6 +23,7 @@ import {
   defaultKeyValueSchema,
   defaultSchema,
   documentCapabilities,
+  engineOffers,
   keyValueCapabilities,
   sqlCapabilities,
   useWorkspaces,
@@ -1761,4 +1762,24 @@ test("a ClickHouse workspace offers nothing without the clickhouse flag (restore
   );
   useWorkspaces.getState().openQueryTab(w.id);
   expect(useWorkspaces.getState().workspaces[0].tabs).toHaveLength(1);
+});
+
+test("engine_offers: what the engines this build connects to offer, experimental ones by their flag, and open workspaces", () => {
+  const off = { mongodb: false, sqlserver: false, redis: false, clickhouse: false };
+  expect(engineOffers("sqlEditor", off, [])).toBe(true);
+  expect(engineOffers("databaseSwitch", off, [])).toBe(true);
+  // Off for every engine of this build: nothing offers it, flags or not.
+  for (const cap of ["processes", "users", "boards"] as const) {
+    expect(engineOffers(cap, off, []), cap).toBe(false);
+    expect(engineOffers(cap, { mongodb: true, sqlserver: true, redis: true, clickhouse: true }, []), cap).toBe(false);
+  }
+  // The experimental engines count only with their flag.
+  expect(engineOffers("documents", off, [])).toBe(false);
+  expect(engineOffers("documents", { ...off, mongodb: true }, [])).toBe(true);
+  expect(engineOffers("keyValue", off, [])).toBe(false);
+  expect(engineOffers("keyValue", { ...off, redis: true }, [])).toBe(true);
+  // An open workspace counts with what its connection reported.
+  const reported = { dialect: "postgres" as const, kind: "postgres" as const, capabilities: { ...PG_CAPS, processes: true } };
+  expect(engineOffers("processes", off, [reported])).toBe(true);
+  expect(engineOffers("processes", off, [{ ...reported, capabilities: PG_CAPS }])).toBe(false);
 });
