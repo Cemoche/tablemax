@@ -452,9 +452,13 @@ impl TsvDecoder {
         self.fail(AppError::new(kind, message), false);
     }
 
+    /// Stops decoding; what was kept of the rows is let go.
     fn fail(&mut self, error: AppError, wait: bool) {
-        self.rows.clear();
+        self.rows = Vec::new();
         self.rows_bytes = 0;
+        self.row = Vec::new();
+        self.row_bytes = 0;
+        self.field = Field::default();
         self.failure = Some(Failure {
             error,
             wait,
@@ -1648,7 +1652,8 @@ mod tests {
             "{}",
             e.message
         );
-        assert!(d.buffered_bytes() <= FULL_FIELD_BYTES + EXCEPTION_TAIL_BYTES);
+        // What the value kept is let go at once.
+        assert!(d.buffered_bytes() <= EXCEPTION_TAIL_BYTES + 64, "{}", d.buffered_bytes());
         assert!(d.push(b"\n").is_err(), "stays failed");
     }
 
