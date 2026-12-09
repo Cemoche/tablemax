@@ -1130,7 +1130,7 @@ async fn roles_named_like_the_account_keep_their_own_grants() {
                 .filter(|m| m.role.name.starts_with(&server.base))
                 .map(|m| m.role.clone())
                 .collect();
-            assert_eq!(members, [me.clone()]);
+            assert_eq!(members, std::slice::from_ref(&me));
         }
         server.finish().await;
     })

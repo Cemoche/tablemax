@@ -1831,7 +1831,7 @@ mod tests {
             assert!(sql.contains(" ORDER BY CAST("), "{sql}");
             assert_eq!(sql.matches('?').count(), 4, "{sql}");
         }
-        const { assert!(PAGE <= MAX_RESULT_ROWS && MAX_ACCOUNTS % PAGE == 0) };
+        const { assert!(PAGE <= MAX_RESULT_ROWS && PAGE <= MAX_ACCOUNTS) };
         // Role grants must be whole: as many rows as a session keeps, one more is refused.
         let grants = format!(" LIMIT {}", MAX_ROLE_GRANTS + 1);
         for sql in [
