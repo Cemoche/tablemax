@@ -37,9 +37,8 @@ pub struct AppError {
     /// (`lc_messages`), the number is not. Never serialized.
     #[serde(skip)]
     pub code: Option<u16>,
-    /// The server's SQLSTATE, where a driver keeps it (PostgreSQL `42703`, MySQL / MariaDB
-    /// `42S22`): like `code`, readable whatever the language of the message. Never
-    /// serialized.
+    /// The server's SQLSTATE for this error (PostgreSQL, MySQL, MariaDB), when it sent one.
+    /// Never serialized: the frontend branches on `kind`.
     #[serde(skip)]
     pub sqlstate: Option<String>,
 }
@@ -60,6 +59,7 @@ impl AppError {
         self
     }
 
+    /// The same error carrying the server's SQLSTATE.
     pub fn with_sqlstate(mut self, sqlstate: impl Into<String>) -> Self {
         self.sqlstate = Some(sqlstate.into());
         self
