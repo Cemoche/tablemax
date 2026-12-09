@@ -410,7 +410,11 @@ export type DdlNote =
   /** MySQL / MariaDB without a strict sql_mode: a type change may truncate values silently. */
   | { kind: "notStrictSqlMode" }
   /** Indexes the commit drops along with a dropped column. */
-  | { kind: "indexesAffected"; names: string[] };
+  | { kind: "indexesAffected"; names: string[] }
+  /** Foreign keys and CHECK constraints the commit drops along with a dropped column (PostgreSQL). */
+  | { kind: "constraintsAffected"; names: string[] }
+  /** A serial column changes type; the sequence it owns keeps its own type (PostgreSQL). */
+  | { kind: "sequenceTypeKept"; column: string; sequence: string; typeName: string };
 
 /** The exact SQL a structure commit runs (never executed by the preview). */
 export interface StructurePreview {

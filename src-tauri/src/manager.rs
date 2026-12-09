@@ -2582,8 +2582,7 @@ impl SessionManager {
 /// `structure_apply` whose preview, planned on the structure as it is now, is not the one
 /// the call says was approved (another statement, another note, no longer all or nothing):
 /// the table or the session changed since it was shown. Nothing ran.
-pub const STRUCTURE_CHANGED: &str =
-    "the table changed since this commit was reviewed: review the changes again";
+pub const STRUCTURE_CHANGED: &str = ddl::STRUCTURE_CHANGED;
 /// A `confirmed` `structure_apply` that does not say which preview was confirmed.
 pub const STRUCTURE_APPROVAL_MISSING: &str =
     "a confirmed structure commit must carry the statements that were approved";
@@ -3495,6 +3494,7 @@ mod tests {
                     info: items_info(),
                     dialect: DialectContext::Postgres(PgContext {
                         constraint_indexes: vec!["items_pkey".into()],
+                        ..PgContext::default()
                     }),
                 }),
                 hold: Arc::default(),

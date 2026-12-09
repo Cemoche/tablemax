@@ -1,7 +1,8 @@
-//! PostgreSQL ALTER generation (spec §4). The plan holds only DDL: `apply_ddl` runs it in
-//! one transaction (`BEGIN; SET LOCAL lock_timeout`, bounded by
-//! [`super::ddl_lock_timeout_secs`]) and nothing in it refuses a transaction block (no
-//! `CONCURRENTLY`). Statements come in a fixed order, whatever the order of the changes:
+//! PostgreSQL ALTER generation (spec §4). The plan holds only DDL: `apply_ddl`
+//! (`driver/postgres.rs`) runs it in one transaction, after `LOCK TABLE … IN ACCESS
+//! EXCLUSIVE MODE` under `lock_timeout` ([`super::ddl_lock_timeout_secs`]), and nothing in
+//! it refuses a transaction block (no `CONCURRENTLY`). Statements come in a fixed order,
+//! whatever the order of the changes:
 //!
 //! 1. dropped indexes: `DROP INDEX "s"."i"`, or `ALTER TABLE … DROP CONSTRAINT "i"` for the
 //!    index of a constraint (`PgContext::constraint_indexes`);
@@ -44,14 +45,37 @@ pub struct PgContext {
     /// (`pg_constraint.conindid` with `contype` `p`, `u` or `x`): `DROP INDEX` refuses them,
     /// so dropping one is `ALTER TABLE … DROP CONSTRAINT`.
     pub constraint_indexes: Vec<String>,
+    /// CHECK constraints of the table (`contype = 'c'`) with the columns each one uses
+    /// (`conkey`): `DROP COLUMN` drops every one that uses the column, without `CASCADE`.
+    pub checks: Vec<PgCheck>,
+    /// Sequences owned by a column of the table through a serial default (`pg_depend`
+    /// `deptype = 'a'`; an identity's sequence, `'i'`, follows its column's type).
+    pub owned_sequences: Vec<PgOwnedSequence>,
+}
+
+/// A CHECK constraint of the table.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct PgCheck {
+    pub name: String,
+    /// The columns its expression uses, in `conkey` order.
+    pub columns: Vec<String>,
+}
+
+/// A sequence a column owns (`serial`, `OWNED BY`).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct PgOwnedSequence {
+    pub column: String,
+    /// The sequence's name (in its own schema, which is the table's for a serial).
+    pub sequence: String,
+    /// Its data type (`pg_sequence.seqtypid`): `integer` for `serial`.
+    pub type_name: String,
 }
 
 /// The statements that apply `ops` (validated) to `info`, in the order of the module
-/// documentation; one transaction, no rebuild. Notes the indexes PostgreSQL drops along
-/// with a dropped column. Known limit: `DROP COLUMN` (without `CASCADE`) also drops this
-/// table's foreign keys and CHECK constraints that use the column, and nothing notes them
-/// yet: `DdlNote` has no variant for constraints (the foreign keys are in `info`, the
-/// CHECK constraints in no context).
+/// documentation; one transaction, no rebuild. Notes what PostgreSQL changes without a
+/// word: the indexes (`IndexesAffected`), foreign keys and CHECK constraints
+/// (`ConstraintsAffected`) it drops along with a dropped column, and the sequence a serial
+/// column keeps at its old type when the column's type changes (`SequenceTypeKept`).
 pub fn plan(info: &TableInfo, ctx: &PgContext, ops: &[AlterOp]) -> AppResult<DdlPlan> {
     let mut dropped_indexes: Vec<&str> = Vec::new();
     let mut dropped_columns: Vec<&str> = Vec::new();
@@ -182,6 +206,38 @@ pub fn plan(info: &TableInfo, ctx: &PgContext, ops: &[AlterOp]) -> AppResult<Ddl
     let mut notes = Vec::new();
     if !affected.is_empty() {
         notes.push(DdlNote::IndexesAffected { names: affected });
+    }
+    let drops_one_of = |columns: &[String]| {
+        dropped_columns
+            .iter()
+            .any(|dropped| columns.iter().any(|c| c == dropped))
+    };
+    let constraints: Vec<String> = info
+        .foreign_keys
+        .iter()
+        .filter(|fk| drops_one_of(&fk.columns))
+        .map(|fk| fk.name.clone())
+        .chain(
+            ctx.checks
+                .iter()
+                .filter(|check| drops_one_of(&check.columns))
+                .map(|check| check.name.clone()),
+        )
+        .collect();
+    if !constraints.is_empty() {
+        notes.push(DdlNote::ConstraintsAffected { names: constraints });
+    }
+    for (name, patch) in &altered {
+        if patch.type_name.is_none() {
+            continue;
+        }
+        for owned in ctx.owned_sequences.iter().filter(|s| s.column == *name) {
+            notes.push(DdlNote::SequenceTypeKept {
+                column: final_name(name, patch).to_string(),
+                sequence: owned.sequence.clone(),
+                type_name: owned.type_name.clone(),
+            });
+        }
     }
 
     Ok(DdlPlan {
@@ -474,6 +530,7 @@ mod tests {
     fn ctx() -> PgContext {
         PgContext {
             constraint_indexes: vec!["t_pkey".into(), "t_email_key".into()],
+            ..PgContext::default()
         }
     }
 
@@ -1188,5 +1245,137 @@ mod tests {
             )])
             .is_empty()
         );
+    }
+
+    /// `DROP COLUMN` (without `CASCADE`) drops the table's foreign keys and CHECK
+    /// constraints that use the column: noted, after the indexes, foreign keys first.
+    #[test]
+    fn dropped_column_constraints_are_noted() {
+        use crate::driver::meta::ForeignKeyInfo;
+        let mut info = table();
+        info.columns.push(column("owner_id", "integer", true, None));
+        info.foreign_keys = vec![
+            ForeignKeyInfo {
+                name: "t_owner_fkey".into(),
+                columns: vec!["owner_id".into()],
+                ref_schema: Some("public".into()),
+                ref_table: "owners".into(),
+                ref_columns: vec!["id".into()],
+                on_update: "NO ACTION".into(),
+                on_delete: "NO ACTION".into(),
+            },
+            ForeignKeyInfo {
+                name: "t_pair_fkey".into(),
+                columns: vec!["name".into(), "email".into()],
+                ref_schema: Some("public".into()),
+                ref_table: "pairs".into(),
+                ref_columns: vec!["a".into(), "b".into()],
+                on_update: "NO ACTION".into(),
+                on_delete: "CASCADE".into(),
+            },
+        ];
+        let ctx = PgContext {
+            checks: vec![
+                PgCheck {
+                    name: "t_price_check".into(),
+                    columns: vec!["price".into()],
+                },
+                PgCheck {
+                    name: "t_price_owner_check".into(),
+                    columns: vec!["price".into(), "owner_id".into()],
+                },
+            ],
+            ..ctx()
+        };
+        let notes = |ops: &[AlterOp]| plan(&info, &ctx, ops).expect("plan").notes;
+        let drop = |name: &str| AlterOp::DropColumn { name: name.into() };
+        assert_eq!(
+            notes(&[drop("owner_id")]),
+            [DdlNote::ConstraintsAffected {
+                names: vec!["t_owner_fkey".into(), "t_price_owner_check".into()],
+            }]
+        );
+        // One column of a two-column key drops the whole key.
+        assert_eq!(
+            notes(&[drop("email")]),
+            [
+                DdlNote::IndexesAffected {
+                    names: vec!["t_email_key".into()],
+                },
+                DdlNote::ConstraintsAffected {
+                    names: vec!["t_pair_fkey".into()],
+                },
+            ]
+        );
+        // Two dropped columns: each constraint once.
+        assert_eq!(
+            notes(&[drop("price"), drop("owner_id")]),
+            [DdlNote::ConstraintsAffected {
+                names: vec![
+                    "t_owner_fkey".into(),
+                    "t_price_check".into(),
+                    "t_price_owner_check".into(),
+                ],
+            }]
+        );
+        // Renamed or retyped, a column keeps its constraints.
+        let retype = alter(
+            "owner_id",
+            ColumnPatch {
+                name: Some("holder_id".into()),
+                type_name: Some("bigint".into()),
+                ..ColumnPatch::default()
+            },
+        );
+        assert!(notes(&[retype]).is_empty());
+    }
+
+    /// A serial column's sequence keeps its type when the column's changes (an identity's
+    /// follows it, and owns no `deptype = 'a'` sequence): noted under the final name.
+    #[test]
+    fn serial_type_change_notes_the_sequence_type() {
+        let ctx = PgContext {
+            owned_sequences: vec![PgOwnedSequence {
+                column: "id".into(),
+                sequence: "t_id_seq".into(),
+                type_name: "integer".into(),
+            }],
+            ..ctx()
+        };
+        let notes = |ops: &[AlterOp]| plan(&table(), &ctx, ops).expect("plan").notes;
+        let retype = |name: Option<&str>| {
+            alter(
+                "id",
+                ColumnPatch {
+                    name: name.map(Into::into),
+                    type_name: Some("bigint".into()),
+                    ..ColumnPatch::default()
+                },
+            )
+        };
+        let kept = |column: &str| DdlNote::SequenceTypeKept {
+            column: column.into(),
+            sequence: "t_id_seq".into(),
+            type_name: "integer".into(),
+        };
+        assert_eq!(notes(&[retype(None)]), [kept("id")]);
+        assert_eq!(notes(&[retype(Some("key"))]), [kept("key")]);
+        // No type change, or another column: nothing to say.
+        let comment = alter(
+            "id",
+            ColumnPatch {
+                comment: Some("key".into()),
+                ..ColumnPatch::default()
+            },
+        );
+        assert!(notes(&[comment]).is_empty());
+        let other = alter(
+            "price",
+            ColumnPatch {
+                type_name: Some("numeric(14,2)".into()),
+                ..ColumnPatch::default()
+            },
+        );
+        assert!(notes(&[other]).is_empty());
     }
 }
