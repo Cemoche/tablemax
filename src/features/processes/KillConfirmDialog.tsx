@@ -3,7 +3,7 @@ import { safeModeBannerText } from "../../lib/safeMode";
 import { softDisabled } from "../../lib/softDisabled";
 import { strings } from "../../lib/strings";
 import { tip } from "../../lib/tooltip";
-import type { EnvTag, KillAction, ProcessInfo, SafeMode } from "../../lib/types";
+import type { EnvTag, KillAction, KillStatement, ProcessInfo, SafeMode } from "../../lib/types";
 import { useModalFocus } from "../../lib/useModalFocus";
 import { tagClass } from "../chrome/swatch";
 
@@ -23,8 +23,8 @@ interface Props {
   action: KillAction;
   /** The processes asked about, as the list showed them when the confirmation opened. */
   targets: ProcessInfo[];
-  /** The backend's statement for each target (`processesKillSql`), in the same order. */
-  statements: string[];
+  /** The backend's statement for each target (`processesKillSql`), found by its id. */
+  statements: KillStatement[];
   connectionName: string;
   /** The connection's live tag and the safe mode the backend enforces (`useLiveEnv`). */
   envTag: EnvTag;
@@ -38,7 +38,8 @@ interface Props {
  * Asks before stopping other sessions' statements ("Kill query?") or closing their
  * connections ("Kill connection?"): the consequence, the connection and its environment
  * tag (with the safe mode when one protects it), then the exact statements the backend will
- * run, one per target, each with who the target was when the confirmation opened.
+ * run, one per target, each with who the target was when the confirmation opened and a
+ * warning on a server process (`background`, as the backend flagged it).
  *
  * Cancel has the focus, and nothing but a press on the destructive button confirms: Escape
  * cancels, a key held down presses nothing, and the destructive button acts once.
@@ -120,12 +121,16 @@ export function KillConfirmDialog({
           aria-label={S.statements(n)}
           className="flex min-h-0 flex-col gap-1 overflow-auto outline-none focus-visible:focus-ring-inset"
         >
-          {targets.map((t, i) => (
-            <li key={t.id} className="rounded-md border border-sep bg-win px-2 py-1">
-              <span className="text-sm break-words text-text-2">{S.target(t.id, t.user, t.host, t.database)}</span>
-              <pre className="mt-0.5 font-mono text-sm break-words whitespace-pre-wrap">{statements[i]}</pre>
-            </li>
-          ))}
+          {targets.map((t) => {
+            const statement = statements.find((s) => s.id === t.id);
+            return (
+              <li key={t.id} className="rounded-md border border-sep bg-win px-2 py-1">
+                <span className="text-sm break-words text-text-2">{S.target(t.id, t.user, t.host, t.database)}</span>
+                {statement?.background && <p className="text-sm text-warning">{S.backgroundTarget}</p>}
+                <pre className="mt-0.5 font-mono text-sm break-words whitespace-pre-wrap">{statement?.sql}</pre>
+              </li>
+            );
+          })}
         </ol>
         <div className="flex justify-end gap-2">
           <button type="button" autoFocus className={cancelButton} onKeyDown={ignoreRepeat} onClick={onCancel}>

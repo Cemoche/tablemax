@@ -3,6 +3,7 @@ import { strings } from "../../lib/strings";
 import type { CellValue, ResultSet, RowKey } from "../../lib/types";
 import { rowKeyId, usePendingChanges } from "../../stores/pendingChanges";
 import { col, tableInfo } from "../../test/tableInfo";
+import { clickHouseCapabilities, sqlCapabilities } from "../../stores/workspaces";
 import { buildGridModel, menuActions } from "./editModel";
 
 const T = "tab1";
@@ -28,7 +29,7 @@ const key = (line: number): RowKey => [
 ];
 const s = () => usePendingChanges.getState();
 const model = (data: ResultSet, info = tableInfo(), locked = false) =>
-  buildGridModel(data, info, s().tabs[T], locked);
+  buildGridModel(data, info, s().tabs[T], locked, sqlCapabilities("postgres"));
 
 beforeEach(() => {
   usePendingChanges.setState({
@@ -83,11 +84,11 @@ test("numeric types of every dialect, modifiers and unsigned aside", () => {
   const types = ["int unsigned", "double precision", "DECIMAL", "bigint", "real", "tinyint", "interval", "point", "money", "varchar"];
   const info = tableInfo({ columns: types.map((t, i) => col(`c${i}`, { typeName: t, baseType: t })) });
   const data: ResultSet = { columns: types.map((_, i) => ({ name: `c${i}`, typeName: "x" })), rows: [], truncated: false };
-  expect(buildGridModel(data, info, undefined, false).numeric).toEqual([
+  expect(buildGridModel(data, info, undefined, false, sqlCapabilities("postgres")).numeric).toEqual([
     true, true, true, true, true, true, false, false, false, false,
   ]);
   // Without the table info (not loaded yet): numbers only from the values.
-  expect(buildGridModel(data, null, undefined, false).numeric).toEqual(types.map(() => false));
+  expect(buildGridModel(data, null, undefined, false, null).numeric).toEqual(types.map(() => false));
 });
 
 test("a failed change marks its row", () => {
@@ -112,7 +113,7 @@ test("read-only tables, locked grids and rows without a usable key", () => {
   expect(model(data, tableInfo(), true).cell(0, 3).editable).toBe(false);
   const view = model(data, tableInfo({ kind: "view", rowKey: null }));
   expect(view.cell(0, 3)).toMatchObject({ editable: false, reason: strings.grid.readOnlyView });
-  expect(buildGridModel(data, null, undefined, false).cell(0, 3).editable).toBe(false);
+  expect(buildGridModel(data, null, undefined, false, null).cell(0, 3).editable).toBe(false);
 });
 
 test("menu actions depend on the row and the cell", () => {
@@ -165,4 +166,30 @@ test("menu actions depend on the row and the cell", () => {
   expect(menuActions(model(data, tableInfo(), true), 1, 3)).toEqual([]);
   // Read-only table: nothing.
   expect(menuActions(model(data, tableInfo({ rowKey: null })), 1, 3)).toEqual([]);
+});
+
+test("without gridEditing the model offers nothing: no insert, no key, no editable cell, no menu action", () => {
+  const data = rs([row(1), row(2)]);
+  // Even with changes already in the store (a draft from before), the model shows none of the inserts.
+  s().addInsert(T, obj, { note: { t: "text", v: "x" } });
+  for (const caps of [clickHouseCapabilities, null]) {
+    const m = buildGridModel(data, tableInfo(), s().tabs[T], false, caps);
+    expect(m.editable).toBe(false);
+    expect(m.readOnly).toBe(strings.grid.readOnlyEngine);
+    expect(m.rows.every((r) => r.kind === "row")).toBe(true);
+    expect(m.rows.length).toBe(2);
+    expect(m.rowKeyAt(0)).toBeNull();
+    for (const r of [0, 1]) {
+      expect(m.rowEditable(r)).toBe(false);
+      for (const c of [0, 1, 2, 3]) {
+        expect(m.cell(r, c)).toMatchObject({ editable: false, reason: strings.grid.readOnlyEngine });
+        expect(menuActions(m, r, c)).toEqual([]);
+      }
+      expect(menuActions(m, r, null)).toEqual([]);
+    }
+  }
+  // The same table on a SQL connection is editable (the reasons are the existing ones).
+  const sql = buildGridModel(data, tableInfo(), s().tabs[T], false, sqlCapabilities("postgres"));
+  expect(sql.editable).toBe(true);
+  expect(sql.readOnly).toBeNull();
 });

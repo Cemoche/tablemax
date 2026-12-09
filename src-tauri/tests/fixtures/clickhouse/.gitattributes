@@ -1,0 +1,3 @@
+# Response bodies captured from ClickHouse 25.8, byte for byte (CR, NUL, invalid UTF-8):
+# never converted.
+* binary

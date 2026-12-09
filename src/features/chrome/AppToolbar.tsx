@@ -14,7 +14,8 @@ import { useChrome, useOnRequest } from "../../stores/chrome";
 import { useConnections } from "../../stores/connections";
 import { usePendingChanges } from "../../stores/pendingChanges";
 import { runHasResults, useQueryRuns } from "../../stores/queryRuns";
-import { type Workspace, capabilitiesOf, useQueryTabKind, useWorkspaces } from "../../stores/workspaces";
+import { engineReason } from "../grid/editing";
+import { type Workspace, canCommitChanges, capabilitiesOf, useQueryTabKind, useWorkspaces } from "../../stores/workspaces";
 import { focusActiveTab } from "../workspace/focusActiveTab";
 import { ConfirmDialog } from "../workspace/ConfirmDialog";
 import { tableLabel } from "../workspace/tabInfo";
@@ -258,7 +259,11 @@ function WorkspaceTools({
   const awaitingSql = usePendingChanges(
     (s) => table !== null && s.tabs[table.id]?.structure !== undefined && s.structureReview(table.id, workspace.id) === null,
   );
-  const commitOff = otherCommitting || count === 0 || busy || outcomeUnknown || editorOpen || awaitingSql;
+  // The connection edits neither rows nor tables (ClickHouse): Commit and Preview stay off and
+  // their tooltip says why; Discard is never gated (changes held must always be droppable) (strings.grid.readOnlyEngine, as the grid's banner does).
+  const editsOff = table !== null && !canCommitChanges(workspace);
+  const reason = engineReason(caps);
+  const commitOff = editsOff || otherCommitting || count === 0 || busy || outcomeUnknown || editorOpen || awaitingSql;
 
   return (
     <>
@@ -326,8 +331,8 @@ function WorkspaceTools({
         <button
           type="button"
           aria-label={t.preview}
-          {...previewHint}
-          {...softDisabled(count === 0, () => table && useChrome.getState().requestPreview(table.id))}
+          {...(editsOff ? tip(reason) : previewHint)}
+          {...softDisabled(editsOff || count === 0, () => table && useChrome.getState().requestPreview(table.id))}
           className={iconButton}
         >
           <Eye aria-hidden {...ICON} />
@@ -336,9 +341,11 @@ function WorkspaceTools({
           type="button"
           aria-label={t.commit}
           aria-describedby={
-            [count > 0 ? countId : "", otherCommitting ? reasonId : ""].filter(Boolean).join(" ") || undefined
+            [count > 0 ? countId : "", editsOff || otherCommitting ? reasonId : ""].filter(Boolean).join(" ") || undefined
           }
-          {...(otherCommitting
+          {...(editsOff
+            ? tip(reason)
+            : otherCommitting
             ? tip(strings.grid.otherTabCommitting)
             : awaitingSql
               ? tip(strings.structureEdit.changes.previewFirst)
@@ -367,9 +374,9 @@ function WorkspaceTools({
             {strings.grid.pendingCount(count)}
           </span>
         )}
-        {otherCommitting && (
+        {(editsOff || otherCommitting) && (
           <span id={reasonId} hidden>
-            {strings.grid.otherTabCommitting}
+            {editsOff ? reason : strings.grid.otherTabCommitting}
           </span>
         )}
       </Group>

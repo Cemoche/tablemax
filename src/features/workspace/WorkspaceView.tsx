@@ -11,6 +11,7 @@ import {
   type PaneIndex,
   type Tab,
   type Workspace,
+  canCommitChanges,
   capabilitiesOf,
   paneActiveTabId,
   sqlDialect,
@@ -171,6 +172,8 @@ export function WorkspaceView({ workspace, connectError = null }: Props) {
   // pending yet. A restored workspace's placeholder id must not reach the backend.
   useAction("grid.commit", () => {
     if (!connected || active?.kind !== "table") return;
+    // A connection that edits neither rows nor tables (ClickHouse today) commits nothing.
+    if (!canCommitChanges(workspace)) return;
     if (usePendingChanges.getState().editorOpen[active.id]) return;
     void usePendingChanges.getState().commit(active.id, id, active.object);
   });

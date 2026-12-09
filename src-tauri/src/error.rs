@@ -37,6 +37,10 @@ pub struct AppError {
     /// (`lc_messages`), the number is not. Never serialized.
     #[serde(skip)]
     pub code: Option<u16>,
+    /// The server's SQLSTATE for this error (PostgreSQL, MySQL, MariaDB), when it sent one.
+    /// Never serialized: the frontend branches on `kind`.
+    #[serde(skip)]
+    pub sqlstate: Option<String>,
 }
 
 impl AppError {
@@ -46,11 +50,18 @@ impl AppError {
             message: message.into(),
             host: None,
             code: None,
+            sqlstate: None,
         }
     }
 
     pub fn with_code(mut self, code: u16) -> Self {
         self.code = Some(code);
+        self
+    }
+
+    /// The same error carrying the server's SQLSTATE.
+    pub fn with_sqlstate(mut self, sqlstate: impl Into<String>) -> Self {
+        self.sqlstate = Some(sqlstate.into());
         self
     }
 
