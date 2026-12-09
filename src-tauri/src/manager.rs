@@ -42,7 +42,7 @@ use tokio::time::Instant;
 
 use crate::boards::{self, Board, BoardSaveOutcome, BoardSummary};
 use crate::driver::catalog::{CATALOG_TTL, Catalog, CatalogCache, DbRoutine};
-use crate::driver::ddl::{self, AlterOp, DdlPlan, StructureOutcome, StructurePreview};
+use crate::driver::ddl::{self, AlterOp, DdlContext, DdlPlan, StructureOutcome, StructurePreview};
 use crate::driver::dml::{
     ApplyOutcome, RowChange, RowKey, STALE_ROW, build_cell_size, build_cell_value, build_change,
     render_preview, suggests_schema_change,
@@ -1881,21 +1881,7 @@ impl SessionManager {
                 ));
             }
         }
-        let ctl = Arc::new(ApplyCtl::default());
-        {
-            let mut st = self.state();
-            let ws = st
-                .workspaces
-                .get_mut(workspace_id)
-                .ok_or_else(|| workspace_not_found(workspace_id))?;
-            if ws.applying.is_some() {
-                return Err(AppError::new(ErrorKind::Invalid, COMMIT_ALREADY_RUNNING));
-            }
-            if ws.reconnecting {
-                return Err(AppError::new(ErrorKind::Invalid, RECONNECT_RUNNING));
-            }
-            ws.applying = Some(ctl.clone());
-        }
+        let ctl = self.take_commit_slot(workspace_id)?;
         // Only now: the slot holds this call's ctl, so the guard uninstalls only its own.
         let _end = EndApply {
             mgr: self,
@@ -2570,11 +2556,12 @@ impl SessionManager {
 // ---- Structure editing (plan 2026-12-08-tablemax-structure-editing-01: Task 7 below,
 // Task 11 adds the table actions after it).
 
-/// `structure_apply` whose statements, planned on the structure as it is now, are not the
-/// ones the call says were approved: the table changed since they were shown. Nothing ran.
+/// `structure_apply` whose preview, planned on the structure as it is now, is not the one
+/// the call says was approved (another statement, another note, no longer all or nothing):
+/// the table or the session changed since it was shown. Nothing ran.
 pub const STRUCTURE_CHANGED: &str =
     "the table changed since this commit was reviewed: review the changes again";
-/// A `confirmed` `structure_apply` that does not say which statements were confirmed.
+/// A `confirmed` `structure_apply` that does not say which preview was confirmed.
 pub const STRUCTURE_APPROVAL_MISSING: &str =
     "a confirmed structure commit must carry the statements that were approved";
 /// `structure_apply` whose connection failed while its statements ran: the commit is
@@ -2598,6 +2585,12 @@ impl Drop for ForgetStructure<'_> {
             self.mgr.invalidate_table_info(self.workspace_id, obj);
         }
         self.mgr.catalogs.invalidate(self.workspace_id);
+        // Closed meanwhile: `close_workspace` forgot its catalogs before this commit ended,
+        // and the invalidation above made an entry for it again. (Checked after, not
+        // before: a close between a check and the invalidation would leave the entry.)
+        if !self.mgr.state().workspaces.contains_key(self.workspace_id) {
+            self.mgr.catalogs.forget(self.workspace_id);
+        }
     }
 }
 
@@ -2610,12 +2603,13 @@ async fn plan_structure(
     session: &dyn Session,
     obj: &ObjectRef,
     ops: &[AlterOp],
-) -> AppResult<DdlPlan> {
+) -> AppResult<(DdlContext, DdlPlan)> {
     let ctx = session.ddl_context(obj).await?;
     if ctx.dialect.dialect() != session.dialect() {
         return Err(ddl::not_available());
     }
-    ddl::plan(&ctx, ops)
+    let plan = ddl::plan(&ctx, ops)?;
+    Ok((ctx, plan))
 }
 
 impl SessionManager {
@@ -2631,7 +2625,7 @@ impl SessionManager {
         obj: &ObjectRef,
         ops: &[AlterOp],
     ) -> AppResult<StructurePreview> {
-        let plan = self
+        let (_, plan) = self
             .on_browse(workspace_id, |b| async move {
                 plan_structure(b.as_ref(), obj, ops).await
             })
@@ -2651,23 +2645,31 @@ impl SessionManager {
     ///   `confirmed`, a commit the workspace's effective mode wants confirmed is refused
     ///   with `ConfirmationRequired` (message: the change indices, `"0,1"`) before anything
     ///   else: nothing is read, planned or run, and the commit slot is not taken.
-    /// - What runs is what was approved: `approved` holds the statements the user was shown
-    ///   (`structure_preview`). The table is read again here, and a plan depends on what is
-    ///   read (a default, an index that became a constraint, the column order): when the
-    ///   statements planned now differ in any way from `approved`, the commit is refused
-    ///   with `Invalid` ([`STRUCTURE_CHANGED`]) and nothing runs. `approved` is only
-    ///   compared, never run. A `confirmed` call must carry it
-    ///   ([`STRUCTURE_APPROVAL_MISSING`], before anything is read); a call that needs no
-    ///   confirmation may leave it out and then runs the plan of the table as it is now.
-    ///   The statements themselves rather than a hash of them: they are short, the
-    ///   comparison is exact with no encoding to agree on between the two sides, and what
-    ///   is compared is what was on screen, not a token standing for it.
+    /// - What runs is what was approved: `approved` is the preview the user was shown
+    ///   (`structure_preview`, sent back as received). The table is read again here, and a
+    ///   plan depends on what is read: the statements (a default, an index that became a
+    ///   constraint's, the column order) and also what is said about them (the indexes a
+    ///   `DROP COLUMN` takes with it, a sql_mode that truncates silently, all or nothing).
+    ///   When the preview of the plan made now differs from `approved` in any field, the
+    ///   commit is refused with `Invalid` ([`STRUCTURE_CHANGED`]) and nothing runs: the same
+    ///   SQL text with a warning the user never saw is not what was approved. `approved` is
+    ///   only compared, never run. A `confirmed` call must carry it
+    ///   ([`STRUCTURE_APPROVAL_MISSING`], before anything is read). A call that needs no
+    ///   confirmation may leave it out **for now** and then runs the plan of the table as it
+    ///   is, unchecked against what the Structure view's panel showed: the panel (Task 13 of
+    ///   the plan) always sends it, and once it does this becomes mandatory for every call.
+    ///   The preview itself rather than a hash of it: it is short, the comparison is exact
+    ///   with no encoding to agree on between the two sides, and what is compared is what
+    ///   was on screen, not a token standing for it.
     /// - One commit per workspace at a time, row or structure: the slot is the one of
-    ///   `changes_apply`, refused with `Invalid` ([`COMMIT_ALREADY_RUNNING`]) while either
-    ///   kind runs, leaving the running one (and its cancel) alone. The slot is freed on
-    ///   every path (returned, refused, cancelled, outcome unknown, panic, drop).
-    /// - [`Self::changes_cancel`] interrupts it: before the statements start, or the
-    ///   running one (e.g. waiting for the table's lock); the result is `Cancelled`.
+    ///   `changes_apply` (`take_commit_slot`), refused with `Invalid`
+    ///   ([`COMMIT_ALREADY_RUNNING`]) while either kind runs, leaving the running one (and
+    ///   its cancel) alone, and ([`RECONNECT_RUNNING`]) while the workspace reconnects. The
+    ///   slot is freed on every path (returned, refused, cancelled, outcome unknown, panic,
+    ///   drop).
+    /// - [`Self::changes_cancel`] interrupts it: the read of the table (which may wait
+    ///   behind a lock), or the running statement; a cancel that came before the statements
+    ///   stops the commit there, whatever the read answered. The result is `Cancelled`.
     /// - Unknown outcome: when the connection fails while the statements run
     ///   (`ConnectionLost`, `Connection`, `Io`), the error keeps its kind and says that the
     ///   structure may or may not have changed ([`STRUCTURE_OUTCOME_UNKNOWN`]), never that
@@ -2683,7 +2685,7 @@ impl SessionManager {
         obj: &ObjectRef,
         ops: &[AlterOp],
         confirmed: bool,
-        approved: Option<&[String]>,
+        approved: Option<&StructurePreview>,
     ) -> AppResult<StructureOutcome> {
         if confirmed {
             if approved.is_none() {
@@ -2727,8 +2729,14 @@ impl SessionManager {
                 .collect(),
         };
         let browse = self.browse(workspace_id).await?;
-        let plan = match plan_structure(browse.as_ref(), obj, ops).await {
-            Ok(plan) => plan,
+        // Before the read: a `ddl_context` stuck behind a lock would otherwise hold the
+        // slot with nothing to interrupt it.
+        *ctl.canceller.lock().unwrap_or_else(|e| e.into_inner()) = Some(browse.canceller());
+        if ctl.cancel_requested.load(SeqCst) {
+            return Err(AppError::new(ErrorKind::Cancelled, "commit cancelled"));
+        }
+        let (ctx, plan) = match plan_structure(browse.as_ref(), obj, ops).await {
+            Ok(planned) => planned,
             Err(e) => {
                 // Nothing ran: the read failed, or a change no longer applies.
                 if e.kind == ErrorKind::ConnectionLost {
@@ -2737,14 +2745,15 @@ impl SessionManager {
                 return Err(e);
             }
         };
-        if approved.is_some_and(|seen| plan.statements.as_slice() != seen) {
+        // Everything the user was shown: the statements, their notes, all-or-nothing.
+        if approved.is_some_and(|seen| plan.preview() != *seen) {
             return Err(AppError::new(ErrorKind::Invalid, STRUCTURE_CHANGED));
         }
-        *ctl.canceller.lock().unwrap_or_else(|e| e.into_inner()) = Some(browse.canceller());
+        // A cancel that came during the read, whatever the read answered.
         if ctl.cancel_requested.load(SeqCst) {
             return Err(AppError::new(ErrorKind::Cancelled, "commit cancelled"));
         }
-        match browse.apply_ddl(&plan).await {
+        match browse.apply_ddl(&ctx, &plan).await {
             Ok(outcome) => Ok(outcome),
             Err(e)
                 if matches!(
@@ -2761,9 +2770,14 @@ impl SessionManager {
         }
     }
 
-    /// Takes the workspace's commit slot (`applying`, the one of `changes_apply`) for a
-    /// structure commit or a table action; the caller wraps the ctl in an [`EndApply`] at
-    /// once. `Invalid` ([`COMMIT_ALREADY_RUNNING`]) while a commit of either kind runs.
+    /// Takes the workspace's commit slot (`applying`) for a commit on the browse
+    /// connection, of rows (`changes_apply`), of structure or a table action: the one place
+    /// that decides whether a commit may start. The caller wraps the ctl in an [`EndApply`]
+    /// at once. `Invalid` ([`COMMIT_ALREADY_RUNNING`]) while a commit of any kind runs, and
+    /// ([`RECONNECT_RUNNING`]) while the workspace reconnects: the commit would go through
+    /// the tunnel the reconnect is closing and be cut mid-way. Both are read under the one
+    /// state lock `reconnect_workspace` takes to read `applying` and set `reconnecting`, so
+    /// a commit and a reconnect never overlap.
     fn take_commit_slot(&self, workspace_id: &str) -> AppResult<Arc<ApplyCtl>> {
         let ctl = Arc::new(ApplyCtl::default());
         let mut st = self.state();
@@ -2774,12 +2788,9 @@ impl SessionManager {
         if ws.applying.is_some() {
             return Err(AppError::new(ErrorKind::Invalid, COMMIT_ALREADY_RUNNING));
         }
-        // HOOK(#368, reconnect in place): once `Workspace::reconnecting` is on main, refuse
-        // here, under this same state lock, exactly as `changes_apply` does
-        // (`if ws.reconnecting { return Err(Invalid, RECONNECT_RUNNING) }`): a structure
-        // commit must not go through the tunnel a reconnect is closing. The other direction
-        // needs nothing: `reconnect_workspace` refuses while `applying` is set, and a
-        // structure commit sets it.
+        if ws.reconnecting {
+            return Err(AppError::new(ErrorKind::Invalid, RECONNECT_RUNNING));
+        }
         ws.applying = Some(ctl.clone());
         Ok(ctl)
     }
@@ -3255,7 +3266,7 @@ mod tests {
         use crate::driver::ddl::postgres::PgContext;
         use crate::driver::ddl::sqlite::SqliteContext;
         use crate::driver::ddl::{
-            ColumnDefault, ColumnPatch, DdlContext, DialectContext, NewColumn, NewIndex,
+            ColumnDefault, ColumnPatch, DdlNote, DialectContext, NewColumn, NewIndex,
         };
         use crate::driver::meta::{ColumnInfo, IndexInfo};
 
@@ -3284,6 +3295,8 @@ mod tests {
             hold: Arc<tokio::sync::Mutex<()>>,
             reads: AtomicUsize,
             applied: Mutex<Vec<Vec<String>>>,
+            /// The context each `apply_ddl` call was given.
+            planned_on: Mutex<Vec<DdlContext>>,
             apply: Mutex<Apply>,
             /// An `apply_ddl` call is waiting for its cancel.
             waiting: AtomicBool,
@@ -3365,8 +3378,13 @@ mod tests {
                 let _hold = self.hold.lock().await;
                 Ok(self.ctx.lock().unwrap().clone())
             }
-            async fn apply_ddl(&self, plan: &DdlPlan) -> AppResult<StructureOutcome> {
+            async fn apply_ddl(
+                &self,
+                ctx: &DdlContext,
+                plan: &DdlPlan,
+            ) -> AppResult<StructureOutcome> {
                 self.applied.lock().unwrap().push(plan.statements.clone());
+                self.planned_on.lock().unwrap().push(ctx.clone());
                 let apply = *self.apply.lock().unwrap();
                 match apply {
                     Apply::Done => Ok(StructureOutcome {
@@ -3459,6 +3477,7 @@ mod tests {
                 hold: Arc::default(),
                 reads: AtomicUsize::new(0),
                 applied: Mutex::new(Vec::new()),
+                planned_on: Mutex::new(Vec::new()),
                 apply: Mutex::new(Apply::Done),
                 waiting: AtomicBool::new(false),
                 cancels: Arc::default(),
@@ -3498,19 +3517,30 @@ mod tests {
             ]
         }
 
+        /// The whole preview: what the interface shows and sends back as approved.
+        async fn seen(fx: &Fx, ops: &[AlterOp]) -> StructurePreview {
+            fx.mgr.structure_preview(WS, &items(), ops).await.unwrap()
+        }
+
         async fn preview(fx: &Fx, ops: &[AlterOp]) -> Vec<String> {
-            fx.mgr
-                .structure_preview(WS, &items(), ops)
-                .await
-                .unwrap()
-                .statements
+            seen(fx, ops).await.statements
+        }
+
+        /// A preview of `statements` without a note, in one transaction: what the fake
+        /// PostgreSQL table gives unless a test adds an index to a dropped column.
+        fn approval(statements: &[String]) -> StructurePreview {
+            StructurePreview {
+                statements: statements.to_vec(),
+                transactional: true,
+                notes: vec![],
+            }
         }
 
         async fn commit(
             fx: &Fx,
             ops: &[AlterOp],
             confirmed: bool,
-            approved: Option<&[String]>,
+            approved: Option<&StructurePreview>,
         ) -> AppResult<StructureOutcome> {
             fx.mgr
                 .structure_apply(WS, &items(), ops, confirmed, approved)
@@ -3586,7 +3616,7 @@ mod tests {
             );
             // Saying which statements were seen does not stand for the confirmation.
             let seen = vec!["DROP INDEX x".to_string()];
-            let e = commit(&fx, &two_ops(), false, Some(&seen))
+            let e = commit(&fx, &two_ops(), false, Some(&approval(&seen)))
                 .await
                 .unwrap_err();
             assert_eq!(e.kind, ErrorKind::ConfirmationRequired);
@@ -3597,7 +3627,9 @@ mod tests {
             assert!(cached(&fx, "items") && catalog_cached(&fx));
             // Confirmed, with the statements of the preview: they run.
             let shown = preview(&fx, &two_ops()).await;
-            let o = commit(&fx, &two_ops(), true, Some(&shown)).await.unwrap();
+            let o = commit(&fx, &two_ops(), true, Some(&approval(&shown)))
+                .await
+                .unwrap();
             assert!(o.applied, "{o:?}");
             assert_eq!(s.applied(), vec![shown]);
         }
@@ -3679,7 +3711,9 @@ mod tests {
                 }
             });
             seed_caches(&fx, &["items"]);
-            let e = commit(&fx, &ops, true, Some(&shown)).await.unwrap_err();
+            let e = commit(&fx, &ops, true, Some(&approval(&shown)))
+                .await
+                .unwrap_err();
             assert_eq!(
                 (e.kind, e.message.as_str()),
                 (ErrorKind::Invalid, STRUCTURE_CHANGED)
@@ -3704,7 +3738,9 @@ mod tests {
                 vec![],
             ];
             for approved in &wrong {
-                let e = commit(&fx, &ops, true, Some(approved)).await.unwrap_err();
+                let e = commit(&fx, &ops, true, Some(&approval(approved)))
+                    .await
+                    .unwrap_err();
                 assert_eq!(e.message, STRUCTURE_CHANGED, "{approved:?}");
             }
             assert!(
@@ -3712,7 +3748,9 @@ mod tests {
                 "the approved list is compared, never run"
             );
             // The statements of the table as it is now, approved: exactly those run.
-            let o = commit(&fx, &ops, true, Some(&now)).await.unwrap();
+            let o = commit(&fx, &ops, true, Some(&approval(&now)))
+                .await
+                .unwrap();
             assert!(o.applied);
             assert_eq!(s.applied(), vec![now]);
         }
@@ -3733,7 +3771,9 @@ mod tests {
             ];
             let shown = preview(&fx, &ops).await;
             s.change(|ctx| ctx.info.columns.swap(1, 2));
-            let e = commit(&fx, &ops, false, Some(&shown)).await.unwrap_err();
+            let e = commit(&fx, &ops, false, Some(&approval(&shown)))
+                .await
+                .unwrap_err();
             assert_eq!(
                 (e.kind, e.message.as_str()),
                 (ErrorKind::Invalid, STRUCTURE_CHANGED)
@@ -3826,11 +3866,11 @@ mod tests {
             assert!(slot_free(&fx));
         }
 
-        /// A cancel that arrives while the table is still being read stops the commit before
-        /// any statement, without sending a cancel to the connection (its read is not ours
-        /// to interrupt).
+        /// A cancel while the table is still being read reaches the connection (a read stuck
+        /// behind a lock must not hold the commit slot), and the commit stops before any
+        /// statement whatever the read then answers.
         #[tokio::test]
-        async fn cancel_before_the_statements_runs_nothing() {
+        async fn cancel_during_the_read_reaches_the_connection_and_runs_nothing() {
             let fx = fixture();
             let s = ddl_workspace(&fx);
             let reading = s.hold.clone().lock_owned().await;
@@ -3840,13 +3880,8 @@ mod tests {
                 let mgr = fx.mgr.clone();
                 tokio::spawn(async move { mgr.changes_cancel(WS).await })
             };
-            until(|| {
-                fx.mgr.state().workspaces[WS]
-                    .applying
-                    .as_ref()
-                    .is_some_and(|ctl| ctl.cancel_requested.load(SeqCst))
-            })
-            .await;
+            until(|| s.cancels.load(SeqCst) >= 1).await;
+            // This fake read ignores its cancel and answers: the commit still stops.
             drop(reading);
             let e = task.await.unwrap().unwrap_err();
             assert_eq!(
@@ -3855,8 +3890,112 @@ mod tests {
             );
             cancel.await.unwrap().unwrap();
             assert!(s.applied().is_empty());
-            assert_eq!(s.cancels.load(SeqCst), 0);
             assert!(slot_free(&fx));
+        }
+
+        /// Commits and a reconnect never overlap: while the workspace reconnects, a structure
+        /// commit (and a row commit, through the same check) is refused before anything.
+        #[tokio::test]
+        async fn structure_commit_is_refused_while_the_workspace_reconnects() {
+            use crate::driver::dml::{EditValue, RowChange, RowKey};
+            let fx = fixture();
+            let s = ddl_workspace(&fx);
+            let reconnecting = |on: bool| {
+                fx.mgr.state().workspaces.get_mut(WS).unwrap().reconnecting = on;
+            };
+            reconnecting(true);
+            let e = commit(&fx, &two_ops(), false, None).await.unwrap_err();
+            assert_eq!(
+                (e.kind, e.message.as_str()),
+                (ErrorKind::Invalid, RECONNECT_RUNNING)
+            );
+            let changes = [RowChange::Update {
+                key: RowKey(vec![("id".into(), CellValue::Int(1))]),
+                set: vec![("name".into(), EditValue::Text("z".into()))],
+            }];
+            let e = fx
+                .mgr
+                .changes_apply(WS, &items(), &changes, true)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                (e.kind, e.message.as_str()),
+                (ErrorKind::Invalid, RECONNECT_RUNNING)
+            );
+            assert_eq!(s.reads(), 0);
+            assert!(s.applied().is_empty());
+            assert!(slot_free(&fx));
+            // The reconnect over, the workspace commits again.
+            reconnecting(false);
+            let o = commit(&fx, &two_ops(), false, None).await.unwrap();
+            assert!(o.applied);
+        }
+
+        /// The approval covers everything the user was shown, not only the SQL text: a
+        /// warning that appeared since (here an index the `DROP COLUMN` now takes with it,
+        /// for the same statement) or a lost all-or-nothing guarantee refuses the commit.
+        #[tokio::test]
+        async fn a_warning_that_appeared_since_the_preview_is_refused() {
+            let fx = fixture();
+            let s = ddl_workspace(&fx);
+            prod(&fx);
+            let ops = vec![AlterOp::DropColumn {
+                name: "note".into(),
+            }];
+            let shown = seen(&fx, &ops).await;
+            assert!(shown.notes.is_empty() && shown.transactional);
+            // Meanwhile another client indexes the column.
+            s.change(|ctx| {
+                ctx.info.indexes.push(IndexInfo {
+                    name: "items_note_idx".into(),
+                    columns: vec!["note".into()],
+                    unique: false,
+                    primary: false,
+                    definition: None,
+                })
+            });
+            let now = seen(&fx, &ops).await;
+            assert_eq!(now.statements, shown.statements, "the same SQL text");
+            assert_eq!(
+                now.notes,
+                vec![DdlNote::IndexesAffected {
+                    names: vec!["items_note_idx".into()]
+                }]
+            );
+            let e = commit(&fx, &ops, true, Some(&shown)).await.unwrap_err();
+            assert_eq!(
+                (e.kind, e.message.as_str()),
+                (ErrorKind::Invalid, STRUCTURE_CHANGED)
+            );
+            let not_atomic = StructurePreview {
+                transactional: false,
+                ..now.clone()
+            };
+            let e = commit(&fx, &ops, true, Some(&not_atomic))
+                .await
+                .unwrap_err();
+            assert_eq!(e.message, STRUCTURE_CHANGED);
+            assert!(s.applied().is_empty(), "nothing ran");
+            assert!(slot_free(&fx));
+            // Shown with its warning and approved: it runs.
+            let o = commit(&fx, &ops, true, Some(&now)).await.unwrap();
+            assert!(o.applied);
+            assert_eq!(s.applied(), vec![now.statements]);
+        }
+
+        /// A workspace closed while its commit runs is forgotten for good: the end of the
+        /// commit does not make a catalog entry for it again.
+        #[tokio::test]
+        async fn a_workspace_closed_during_the_commit_leaves_no_catalog_entry() {
+            let fx = fixture();
+            let s = ddl_workspace(&fx);
+            s.set(Apply::UntilCancelled);
+            let task = start_commit(&fx);
+            until(|| s.waiting.load(SeqCst)).await;
+            fx.mgr.close_workspace(WS).await.unwrap();
+            assert_eq!(task.await.unwrap().unwrap_err().kind, ErrorKind::Cancelled);
+            assert_eq!(fx.mgr.catalogs.generation(WS), 0);
+            assert!(fx.mgr.catalogs.get(WS, Some("public")).is_none());
         }
 
         #[tokio::test]
@@ -3878,9 +4017,12 @@ mod tests {
             assert_eq!(s.reads(), 2);
             let o = commit(&fx, &two_ops(), false, None).await.unwrap();
             assert!(o.applied);
-            // The commit read the table again and ran the statements of the preview.
+            // The commit read the table again and ran the statements of the preview, handing
+            // the driver the context they were written from.
             assert_eq!(s.reads(), 3);
             assert_eq!(s.applied(), vec![p.statements]);
+            let read = s.ctx.lock().unwrap().clone();
+            assert_eq!(*s.planned_on.lock().unwrap(), vec![read]);
         }
 
         /// A typed type or default reaches the statements as typed: nothing between the wire
@@ -3909,7 +4051,9 @@ mod tests {
                     .any(|sql| sql.contains(type_name) && sql.contains(default)),
                 "{shown:?}"
             );
-            let o = commit(&fx, &ops, false, Some(&shown)).await.unwrap();
+            let o = commit(&fx, &ops, false, Some(&approval(&shown)))
+                .await
+                .unwrap();
             assert!(o.applied);
             assert_eq!(s.applied(), vec![shown]);
             // A padded fragment is refused as it is, not trimmed into an accepted one.
@@ -4086,7 +4230,7 @@ mod tests {
             let shown = preview(&fx, &two_ops()).await;
             let mut made = vec![
                 commit(&fx, &two_ops(), true, None).await.unwrap_err(),
-                commit(&fx, &two_ops(), true, Some(&shown[..1]))
+                commit(&fx, &two_ops(), true, Some(&approval(&shown[..1])))
                     .await
                     .unwrap_err(),
             ];

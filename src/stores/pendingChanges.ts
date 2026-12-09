@@ -17,6 +17,7 @@ import type {
   AlterOp,
   AppError,
   CellValue,
+  DdlNote,
   EditValue,
   ObjectRef,
   RowChange,
@@ -94,8 +95,11 @@ export interface RowsConfirm {
 }
 
 /**
- * A structure commit waiting for its confirmation: Run resends exactly `entries`, with
- * `statements` as what was approved (the backend refuses to run anything else).
+ * A structure commit waiting for its confirmation: Run resends exactly `entries`, with the
+ * preview kept here (`statements`, `transactional`, `notes`, as received) as what was
+ * approved: the backend runs nothing when the preview of the table as it is then differs in
+ * any of them. The confirmation shows the notes with the statements: a warning is part of
+ * what is approved.
  */
 export interface StructureConfirm {
   kind: "structure";
@@ -104,6 +108,10 @@ export interface StructureConfirm {
   entries: StructureEntry[];
   /** The statements of the whole commit (a fresh structure_preview of `entries`). */
   statements: string[];
+  /** That preview's all-or-nothing flag. */
+  transactional: boolean;
+  /** That preview's warnings (indexes dropped with a column, a table rebuild…). */
+  notes: DdlNote[];
   /** Every statement: each one is a write. */
   flagged: number[];
 }
@@ -495,9 +503,9 @@ export const usePendingChanges = create<PendingState>((set, get) => {
    * handles the outcome like `apply` does for rows. The backend plans the statements; a
    * failing one is named on the tab ("Statement <n> failed"), a refused operation on its
    * entry. Applied, or partly (`committed` > 0, the draft is then discarded): the table's
-   * revision is bumped, even when the tab was closed meanwhile. `approved`: the statements
-   * the confirmation showed (a confirmed commit always has them); the backend runs nothing
-   * when it would now run other statements, and its refusal is the tab's error.
+   * revision is bumped, even when the tab was closed meanwhile. `approved`: the preview
+   * the confirmation showed (a confirmed commit always has it); the backend runs nothing
+   * when its preview is now another one, and its refusal is the tab's error.
    */
   const applyStructure = async (
     tabId: string,
@@ -505,7 +513,7 @@ export const usePendingChanges = create<PendingState>((set, get) => {
     object: ObjectRef,
     entries: StructureEntry[],
     confirmed: boolean,
-    approved: string[] | null = null,
+    approved: StructurePreview | null = null,
   ): Promise<boolean> => {
     const ops = entries.map((e) => e.op);
     const gone = () => get().tabs[tabId] === undefined;
@@ -559,12 +567,12 @@ export const usePendingChanges = create<PendingState>((set, get) => {
           return false;
         }
         if (gone()) return false;
-        const { statements } = preview;
+        const { statements, transactional, notes } = preview;
         const flagged = statements.map((_, i) => i);
         set((s) => ({
           confirming: {
             ...s.confirming,
-            [tabId]: { kind: "structure", workspaceId, object, entries, statements, flagged },
+            [tabId]: { kind: "structure", workspaceId, object, entries, statements, transactional, notes, flagged },
           },
         }));
         return false;
@@ -815,7 +823,10 @@ export const usePendingChanges = create<PendingState>((set, get) => {
         set((s) => ({ tabs: { ...s.tabs, [tabId]: { ...tab(tabId), errors: {}, error: null, refusal: strings.grid.otherTabCommitting } } }));
         return false;
       }
-      if (c.kind === "structure") return applyStructure(tabId, c.workspaceId, c.object, c.entries, true, c.statements);
+      if (c.kind === "structure") {
+        const approved = { statements: c.statements, transactional: c.transactional, notes: c.notes };
+        return applyStructure(tabId, c.workspaceId, c.object, c.entries, true, approved);
+      }
       return apply(tabId, c.workspaceId, c.object, c.list, true);
     },
 

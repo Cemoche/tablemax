@@ -56,8 +56,9 @@ export function isConfirmationRequired(e: AppError): boolean {
 }
 
 /**
- * A structure commit refused because the statements the backend plans now are not the ones
- * that were approved: the table changed since the preview and nothing ran. Preview again.
+ * A structure commit refused because the preview the backend plans now (statements, notes,
+ * all or nothing) is not the one that was approved: the table changed since and nothing
+ * ran. Preview again.
  * (Message: `STRUCTURE_CHANGED` in src-tauri/src/manager.rs.)
  */
 export function isStructureChanged(e: AppError): boolean {
