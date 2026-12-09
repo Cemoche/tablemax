@@ -637,12 +637,24 @@ impl JsonArrayWriter {
 
 /// What a MySQL / MariaDB file starts with, so that it reads the same wherever it is
 /// replayed. The literals of such a file always double `\` ([`sql_literal`]), which is
-/// exact when `\` escapes: the second statement takes `NO_BACKSLASH_ESCAPES` out of the
+/// exact when `\` escapes: the third statement takes `NO_BACKSLASH_ESCAPES` out of the
 /// replaying session's sql_mode, whatever its place in the list (no other mode changes).
-/// The first one says the file is UTF-8. Both are plain statements MySQL 8 and MariaDB
-/// 10 / 11 accept, and hold no backslash themselves.
+/// The first one says the file is UTF-8; the second keeps the session's sql_mode in a user
+/// variable, which [`MYSQL_FOOTER`] puts back, as mysqldump does. All are plain statements
+/// MySQL 8 and MariaDB 10 / 11 accept, and hold no backslash themselves.
 pub const MYSQL_HEADER: &str = "SET NAMES utf8mb4;\n\
+SET @__tablemax_sql_mode = @@SESSION.sql_mode;\n\
 SET SESSION sql_mode = TRIM(BOTH ',' FROM REPLACE(CONCAT(',', @@SESSION.sql_mode, ','), ',NO_BACKSLASH_ESCAPES,', ','));\n\n";
+
+/// What a complete MySQL / MariaDB file ends with ([`InsertWriter::footer`]): the session's
+/// sql_mode as [`MYSQL_HEADER`] found it, then the variable cleared. A replay that stops
+/// before it (an error, a cancel) leaves the session as the header made it, without
+/// `NO_BACKSLASH_ESCAPES`, the mode in which every literal of the file is exact; the footer
+/// alone (no header ran: the variable is NULL) leaves the mode as it is. Every statement
+/// of the file stays inside its literals in either mode, so whether or where it runs
+/// changes no statement of the file. No backslash in it either.
+pub const MYSQL_FOOTER: &str = "\nSET SESSION sql_mode = COALESCE(@__tablemax_sql_mode, @@SESSION.sql_mode);\n\
+SET @__tablemax_sql_mode = NULL;\n";
 
 /// Whether `digits` is an integer SQLite stores as INTEGER (64 bits), written canonically.
 fn is_i64_digits(digits: &str) -> bool {
@@ -893,6 +905,17 @@ impl InsertWriter {
         if self.open_rows > 0 {
             out.push_str(";\n");
             self.open_rows = 0;
+        }
+    }
+
+    /// What a complete file ends with, after [`Self::write_end`] (or [`Self::finish`]):
+    /// [`MYSQL_FOOTER`] when the file started with [`MYSQL_HEADER`], else nothing. Never
+    /// written after an `Err` (the export is abandoned then, see the type's doc).
+    pub fn footer(&self) -> &'static str {
+        if self.d == Dialect::MySql && !self.header_pending {
+            MYSQL_FOOTER
+        } else {
+            ""
         }
     }
 }
@@ -1622,21 +1645,34 @@ mod tests {
             out.starts_with(&format!("kept{MYSQL_HEADER}{head}\n(")),
             "{out}"
         );
-        assert_eq!(out.matches("SET ").count(), 2, "the header once: {out}");
+        assert_eq!(out.matches("SET ").count(), 3, "the header once: {out}");
+        // The footer follows a file that has the header, once complete.
+        writer.write_end(&mut out);
+        assert_eq!(writer.footer(), MYSQL_FOOTER);
+        let mut nothing = new(1);
+        assert_eq!(nothing.footer(), "", "no header written, no footer");
+        nothing.write_end(&mut out);
+        assert_eq!(nothing.footer(), "");
 
-        // Two plain statements and an empty line; no backslash, so the header itself
-        // reads the same in both modes.
+        // Plain statements and an empty line; no backslash, so the header and the footer
+        // read the same in both modes.
         assert_eq!(
             MYSQL_HEADER,
-            "SET NAMES utf8mb4;\nSET SESSION sql_mode = TRIM(BOTH ',' FROM REPLACE(CONCAT(',', @@SESSION.sql_mode, ','), ',NO_BACKSLASH_ESCAPES,', ','));\n\n"
+            "SET NAMES utf8mb4;\nSET @__tablemax_sql_mode = @@SESSION.sql_mode;\nSET SESSION sql_mode = TRIM(BOTH ',' FROM REPLACE(CONCAT(',', @@SESSION.sql_mode, ','), ',NO_BACKSLASH_ESCAPES,', ','));\n\n"
+        );
+        assert_eq!(
+            MYSQL_FOOTER,
+            "\nSET SESSION sql_mode = COALESCE(@__tablemax_sql_mode, @@SESSION.sql_mode);\nSET @__tablemax_sql_mode = NULL;\n"
         );
         assert!(!MYSQL_HEADER.contains('\\'));
+        assert!(!MYSQL_FOOTER.contains('\\'));
         // The other dialects have none.
         for d in [Dialect::Postgres, Dialect::Sqlite, Dialect::SqlServer] {
             let mut writer = InsertWriter::new(d, &table(), &columns, 1).unwrap();
             assert_eq!(writer.prelude(false, None), "", "{d:?}");
             let first = writer.row(&[text("x")]).unwrap().unwrap();
             assert!(first.starts_with("INSERT INTO "), "{d:?}: {first}");
+            assert_eq!(writer.footer(), "", "{d:?}");
         }
     }
 

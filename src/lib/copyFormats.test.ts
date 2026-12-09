@@ -328,10 +328,11 @@ describe("copy formats and export files (shared fixture)", () => {
       .join("");
 
   // SQL files are replayed elsewhere, by tools that read them as text:
-  // 3. MySQL / MariaDB: the file starts with a header that says it is UTF-8 and takes
-  // NO_BACKSLASH_ESCAPES out of the replaying session (the literals double `\`, as the copy).
+  // 3. MySQL / MariaDB: the file starts with a header that says it is UTF-8, keeps the
+  // replaying session's sql_mode (the export puts it back at the end) and takes
+  // NO_BACKSLASH_ESCAPES out of it (the literals double `\`, as the copy).
   const MYSQL_HEADER =
-    "SET NAMES utf8mb4;\nSET SESSION sql_mode = TRIM(BOTH ',' FROM REPLACE(CONCAT(',', @@SESSION.sql_mode, ','), ',NO_BACKSLASH_ESCAPES,', ','));\n\n";
+    "SET NAMES utf8mb4;\nSET @__tablemax_sql_mode = @@SESSION.sql_mode;\nSET SESSION sql_mode = TRIM(BOTH ',' FROM REPLACE(CONCAT(',', @@SESSION.sql_mode, ','), ',NO_BACKSLASH_ESCAPES,', ','));\n\n";
   // 4. A NUL character is never written raw (it ends the statement for the sqlite3 shell
   // and the mysql client): it goes between the pieces of the literal, by the engine's own
   // means. PostgreSQL cannot store one: the export refuses the rows.
