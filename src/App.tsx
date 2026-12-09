@@ -327,6 +327,7 @@ function App() {
               sqlserver={flags.sqlserver}
               mongodb={flags.mongodb}
               redis={flags.redis}
+              clickhouse={flags.clickhouse}
               onDirtyChange={(dirty) => {
                 formDirty.current = dirty;
               }}
