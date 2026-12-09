@@ -200,11 +200,9 @@ open connection, `Ctrl+Shift+K` shows the list again.
   stops other users of the machine; a program running as you could in theory still get
   one of its own connections accepted (on Linux, by handing TableMax a socket over the
   session bus), and any local program can slow these connections down.
-- **MongoDB** (experimental, shown only with `TABLEMAX_EXPERIMENTAL=mongodb`): MongoDB
-  4.4 or newer (older servers are refused with an explanation). TLS modes `disable`,
-  `require` and `verify-full`, checked against the bundled Mozilla roots or the CA file
-  (not the system store: a server signed by a company CA needs its CA file). Through an
-  SSH tunnel only one host, without `mongodb+srv://`, `replicaSet` or `verify-full`.
+- **Other engines** (MongoDB and others) are in development and switched off in released
+  builds. `TABLEMAX_EXPERIMENTAL` turns them on for the contributors working on them; they
+  are unfinished and may break, so do not use them with data you care about.
 - **Groups**: connections can be filed under a group; groups fold in the connection list.
 - **URLs**: "Copy URL" in the form (never includes the password) and "Import from URL…" in the form
   (`postgresql://`, `mysql://`, `mariadb://`, `sqlite://`; `sslmode`, `ssh`, `ssh-auth`

@@ -30,6 +30,7 @@ import { focusActiveTab, inUnfocusedPane } from "./focusActiveTab";
 import { KeepViewOnReorder, usePaneSlots } from "./paneSlots";
 import { PaneView } from "./PaneView";
 import { SplitSeparator } from "./SplitSeparator";
+import { TabErrorBoundary } from "./TabErrorBoundary";
 import { paneDomId } from "./tabDom";
 import { TabSwitcher } from "./TabSwitcher";
 import { useNavigationShortcuts } from "./navigation";
@@ -263,7 +264,13 @@ export function WorkspaceView({ workspace, connectError = null }: Props) {
   const body = (pane: PaneIndex) => {
     const tab = workspace.tabs.find((t) => t.id === paneActiveTabId(workspace, pane)) ?? null;
     if (!connected) return pane === 0 ? <Disconnected workspace={workspace} error={connectError} /> : null;
-    if (tab) return <TabContent key={tab.id} workspace={workspace} tab={tab} />;
+    // A tab whose content throws shows an error panel in its place, not a blank window.
+    if (tab)
+      return (
+        <TabErrorBoundary key={tab.id} workspaceId={workspace.id} tabId={tab.id}>
+          <TabContent workspace={workspace} tab={tab} />
+        </TabErrorBoundary>
+      );
     return (
       <div className="p-5">
         <p>{strings.workspace.noTabs}</p>
