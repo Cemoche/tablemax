@@ -134,7 +134,7 @@ async fn assert_sleep_is_cancelled(mgr: &Arc<SessionManager>, sid: &str, sleep_s
             let s = match &e {
                 ExecEvent::StatementStarted { index } => format!("started{index}"),
                 ExecEvent::StatementFinished { index, .. } => format!("finished{index}"),
-                ExecEvent::StatementFailed { index, error } => {
+                ExecEvent::StatementFailed { index, error, .. } => {
                     format!("failed{index}:{:?}", error.kind)
                 }
                 ExecEvent::BatchFinished { cancelled } => format!("batch:{cancelled}"),

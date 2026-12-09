@@ -2,9 +2,8 @@
 //!
 //! TLS: `SslOpts` are derived from the connection's `SslConfig` (see `ssl_opts`). `Prefer`
 //! retries in cleartext only when the server does not offer TLS at all; `VerifyCa` is
-//! refused before any I/O (mysql_async 0.37.1 cannot skip only the name check). With
-//! `dial`, TCP goes to that address and `host` becomes the TLS name. The canceller keeps
-//! the options the session actually connected with (same address, same TLS).
+//! refused before any I/O (mysql_async 0.37.1 cannot skip only the name check). The
+//! canceller keeps the options the session actually connected with (same server, same TLS).
 //!
 //! The `Conn` lives behind an async mutex, so `canceller()` (which never touches it) works
 //! while `execute` is in flight. Cancellation opens a NEW connection with the same
@@ -71,6 +70,17 @@
 //! executable comment disables it. The client-side `DELIMITER` command never reaches the
 //! driver: the frontend splitter (`splitStatements`) handles it.
 //!
+//! Several result sets for one statement (#36): a `CALL` sends one set per SELECT its
+//! procedure runs, then an OK packet (mysql_async advertises CLIENT_MULTI_RESULTS, which
+//! `CALL` needs). `run_on` reads every result to the end and keeps the sets (`Sent`;
+//! `StatementOutcome::more` past the first), rows capped for the whole statement and sets
+//! at `MAX_RESULT_SETS`. CLIENT_MULTI_STATEMENTS stays advertised as well (see above): the
+//! server would run a second statement of the same text, so the guard, which runs before
+//! anything is sent, is what keeps a call to one statement; reading the sets only reads
+//! what that one statement sent. A server error after complete sets (a SIGNAL after a
+//! SELECT) is returned with them (`Session::execute_with_received`), never next to a
+//! cancel or a lost link.
+//!
 //! Parameters (`query`): a server-side prepared statement (`exec`) would return rows in the
 //! binary protocol, decoded differently (dates, floats, YEAR). Instead the values are bound
 //! into session variables (`SET @__tablemax_p1 = ?, ..` through `exec`, so they never enter
@@ -79,9 +89,11 @@
 //! cleared afterwards in one round trip, once a cancel of the statement has settled (a late
 //! `KILL QUERY` would otherwise interrupt the cleanup and leave the values set).
 //!
-//! Counted direct connection (`ConnectParams::counted_route`, #112): mysql_async cannot be
-//! given a stream, so each connection (session, `KILL QUERY`, `Prefer` retry) dials a
-//! one-shot relay opened for it alone (see `try_conn` and `relay`).
+//! Routed connection (`ConnectParams::route`): through an SSH tunnel (#151), or direct with
+//! its bytes counted (#112). mysql_async cannot be given a stream, so each connection
+//! (session, `KILL QUERY`, `Prefer` retry) dials a one-shot relay opened for it alone,
+//! which leads to the server over an SSH channel or over TCP; `host` stays the TLS name.
+//! See `try_conn`, and `relay` for what keeps other local programs out of that relay.
 //!
 //! Sessions connect with CLIENT_FOUND_ROWS: an UPDATE reports the rows it matched, even
 //! those already holding the new value (same meaning as PostgreSQL and SQLite), which the
@@ -107,20 +119,20 @@ use super::cancel::StatementCancel;
 use super::catalog::{Catalog, CatalogColumn, DbRoutine, RoutineKind, group_rows};
 use super::dml::{self, ApplyOutcome};
 use super::meta::{
-    ColumnInfo, ForeignKeyInfo, IndexInfo, TableInfo, derive_row_key, object_not_found,
-    sort_indexes,
+    ColumnInfo, ForeignKeyInfo, IndexInfo, TableInfo, derive_row_key, index_order, object_not_found,
 };
 use super::query::{SqlParam, Statement, is_binary};
-use super::sql::qualified;
+use super::sql::{qualified, quote_ident};
 use super::tls::{SslConfig, SslMode, load_files, native_roots, off_runtime};
 use super::{
-    Canceller, ColumnMeta, ConnectParams, DbObject, Dialect, ObjectKind, ObjectRef, ResultSet,
-    RowCount, Session, SessionBase, StatementOutcome,
+    Canceller, ColumnMeta, ConnectParams, DbObject, Dialect, ExecFailure, ObjectKind, ObjectRef,
+    ResultSet, RowCount, Session, SessionBase, StatementOutcome,
 };
 use crate::error::{AppError, AppResult, ErrorKind};
 use crate::relay::{OneShot, Route};
 use crate::value::{
-    CellValue, MAX_RESULT_ROWS, bytes_value, float_value, int_value, json_cell, text_cell,
+    CellValue, MAX_RESULT_ROWS, MAX_RESULT_SETS, bytes_value, float_value, int_value, json_cell,
+    text_cell,
 };
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -204,7 +216,7 @@ struct MySession {
 
 struct MyCanceller {
     opts: Opts,
-    /// Set when the connection's bytes are counted: the KILL connection is counted too.
+    /// Set when the session went through a relay: the KILL connection does too.
     route: Option<Route>,
     conn_id: u32,
     /// A statement is in flight on the session.
@@ -308,13 +320,14 @@ fn map_err(e: &MyError, live: bool) -> AppError {
             let kind = match se.code {
                 1045 => ErrorKind::Auth,
                 1317 => ErrorKind::Cancelled,
-                1049 => ErrorKind::NotFound,
+                // 1049 unknown database, 1094 unknown thread id (the target of a `KILL`).
+                1049 | 1094 => ErrorKind::NotFound,
                 // 1053 server shutdown, 1927 MariaDB "Connection was killed",
                 // 4031 MySQL 8 "disconnected by the server because of inactivity".
                 2002 | 2003 | 2013 | 2006 | 1053 | 1927 | 4031 => ErrorKind::ConnectionLost,
                 _ => ErrorKind::Query,
             };
-            AppError::new(kind, se.message.clone())
+            AppError::new(kind, se.message.clone()).with_code(se.code)
         }
         MyError::Io(_) | MyError::Driver(mysql_async::DriverError::ConnectionClosed) => {
             AppError::new(
@@ -355,6 +368,73 @@ fn from_rows<T: FromRow>(rows: Vec<Row>) -> AppResult<Vec<T>> {
 /// user can set to 0 to get an empty answer).
 const SESSION_MODES_SQL: &str = "SELECT @@SESSION.sql_mode, @@SESSION.character_set_client LIMIT 1";
 
+type JsonCache = HashMap<(String, String), HashSet<String>>;
+
+/// What one statement sent (see `MySession::run_on`): its result sets in order (rows capped
+/// together at `MAX_RESULT_ROWS`, sets at `MAX_RESULT_SETS`; `dropped`: the sets read past
+/// that limit and not kept), and the affected rows of its final status (the OK packet of a
+/// statement without rows, or the one that ends a `CALL`).
+#[derive(Default)]
+struct Sent {
+    sets: Vec<ResultSet>,
+    dropped: u64,
+    affected: u64,
+}
+
+impl Sent {
+    fn first(self) -> Option<ResultSet> {
+        self.sets.into_iter().next()
+    }
+
+    fn outcome(self, elapsed: Duration) -> StatementOutcome {
+        let mut sets = self.sets.into_iter();
+        let result = sets.next();
+        StatementOutcome {
+            // A statement without rows reports its count, as always. Next to sets, the
+            // status that ends a `CALL` keeps the count of the procedure's last statement
+            // when it wrote rows (what the mysql client prints after the sets).
+            rows_affected: (result.is_none() || self.affected > 0).then_some(self.affected),
+            result,
+            elapsed_ms: elapsed.as_millis() as u64,
+            more: sets.collect(),
+            sets_dropped: self.dropped,
+        }
+    }
+}
+
+/// A statement that failed, with the complete result sets it sent before its error
+/// (a procedure that raises an error after a SELECT; see [`ExecFailure`]). Turns into its
+/// `AppError` (the sets dropped) wherever a caller has no use for them.
+struct RunFailure {
+    error: AppError,
+    received: Option<Sent>,
+}
+
+impl From<AppError> for RunFailure {
+    fn from(error: AppError) -> Self {
+        RunFailure {
+            error,
+            received: None,
+        }
+    }
+}
+
+impl From<RunFailure> for AppError {
+    fn from(f: RunFailure) -> Self {
+        f.error
+    }
+}
+
+type RunResult<T> = Result<T, RunFailure>;
+
+/// One result set as read off the wire, decoded once the statement's response is over
+/// (the MariaDB JSON lookup needs the connection).
+struct RawSet {
+    cols: Vec<Column>,
+    rows: Vec<Row>,
+    truncated: bool,
+}
+
 /// The session's sql_mode flags and its unsafe client character set, if any.
 async fn read_session_modes(conn: &mut Conn) -> Result<(Modes, Option<String>), AppError> {
     let row: Option<Row> = conn
@@ -392,7 +472,7 @@ async fn query_first_string(conn: &mut Conn, sql: &str) -> Result<Option<String>
 }
 
 /// `SslOpts` for `ssl` (`None` = cleartext). `tls_name` overrides the name checked
-/// against the certificate (the real host when TCP goes to a `dial` address).
+/// against the certificate (the real host when TCP goes to a relay).
 fn ssl_opts(ssl: &SslConfig, tls_name: Option<&str>) -> AppResult<Option<SslOpts>> {
     match ssl.mode {
         SslMode::Disable => return Ok(None),
@@ -433,18 +513,14 @@ fn ssl_opts(ssl: &SslConfig, tls_name: Option<&str>) -> AppResult<Option<SslOpts
 
 /// The name checked against the server certificate when it differs from the dialed host.
 fn tls_name(p: &ConnectParams) -> Option<&str> {
-    // Counted: each connection dials its own relay (`try_conn`), the name stays.
-    (p.dial.is_some() || p.traffic.is_some()).then_some(p.host.as_str())
+    // Routed: each connection dials its own relay (`try_conn`), the name stays.
+    p.route().is_some().then_some(p.host.as_str())
 }
 
 fn build_opts(p: &ConnectParams, ssl: Option<SslOpts>) -> Opts {
-    let (addr, port) = match p.dial {
-        Some(dial) => (dial.ip().to_string(), dial.port()),
-        None => (p.host.clone(), p.port),
-    };
     OptsBuilder::default()
-        .ip_or_hostname(addr)
-        .tcp_port(port)
+        .ip_or_hostname(p.host.clone())
+        .tcp_port(p.port)
         .user(Some(p.user.clone()))
         .pass(p.password.clone())
         .db_name(p.database.clone())
@@ -456,12 +532,12 @@ fn build_opts(p: &ConnectParams, ssl: Option<SslOpts>) -> Opts {
         .into()
 }
 
-/// Connects; the outer error is the timeout (or, counted, why the relay could not reach
-/// the server), the inner one the driver's.
+/// Connects; the outer error is the timeout (or, routed, why the relay dropped the
+/// connection), the inner one the driver's.
 ///
-/// Counted (`route`, #112): mysql_async dials TCP itself, so the connection goes through
-/// a one-shot relay opened for it alone (`relay::OneShot`: one connection accepted, then
-/// the listener closes).
+/// Routed (`route`): mysql_async dials TCP itself, so the connection goes through a
+/// one-shot relay opened for it alone (`relay::OneShot`), which forwards one connection,
+/// and only one that comes from this process.
 async fn try_conn(opts: &Opts, route: Option<&Route>) -> AppResult<Result<Conn, MyError>> {
     let timed = |opts: Opts| async move {
         tokio::time::timeout(CONNECT_TIMEOUT, Conn::new(opts))
@@ -479,9 +555,9 @@ async fn try_conn(opts: &Opts, route: Option<&Route>) -> AppResult<Result<Conn, 
         .into();
     let res = timed(via).await?;
     if res.is_err()
-        && let Some(unreachable) = hop.take_failure()
+        && let Some(dropped) = hop.take_failure()
     {
-        return Err(unreachable);
+        return Err(dropped);
     }
     Ok(res)
 }
@@ -510,7 +586,7 @@ async fn open_session_conn(
 }
 
 pub async fn connect_mysql(p: &ConnectParams) -> AppResult<Arc<dyn Session>> {
-    let route = p.counted_route();
+    let route = p.route();
     // Only the SSL settings go to the blocking thread (file reads), not the password.
     let ssl = {
         let (cfg, name) = (p.ssl.clone(), tls_name(p).map(str::to_string));
@@ -1834,12 +1910,12 @@ impl MySession {
         Ok(())
     }
 
-    async fn run(&self, sql: &str) -> AppResult<(Option<ResultSet>, u64)> {
+    async fn run(&self, sql: &str) -> RunResult<Sent> {
         self.run_bound(sql, &[], false, None).await
     }
 
     /// Runs one statement (with its bound parameters) under the connection lock.
-    /// Returns (result set, rows affected); `full` keeps text and JSON values whole.
+    /// Returns what it sent (see [`Sent`]); `full` keeps text and JSON values whole.
     /// `cancel` is armed while this statement holds the lock, before anything of it runs,
     /// and disarmed (its `KILL QUERY`s ended) before the cleanup that follows it.
     async fn run_bound(
@@ -1848,9 +1924,9 @@ impl MySession {
         params: &[SqlParam],
         full: bool,
         cancel: Option<&StatementCancel>,
-    ) -> AppResult<(Option<ResultSet>, u64)> {
+    ) -> RunResult<Sent> {
         if self.lost.load(Ordering::SeqCst) {
-            return Err(Self::gone());
+            return Err(Self::gone().into());
         }
         let mut guard = self.inner.lock().await;
         let inner = &mut *guard;
@@ -1862,10 +1938,10 @@ impl MySession {
             inner.unsafe_charset.as_deref(),
             inner.modes_unknown,
         ) {
-            return Err(e);
+            return Err(e.into());
         }
         let Some(conn) = inner.conn.as_mut() else {
-            return Err(Self::gone());
+            return Err(Self::gone().into());
         };
         if self.mariadb && !keeps_json_cache(sql, inner.modes) {
             inner.json_cache.clear();
@@ -1890,7 +1966,7 @@ impl MySession {
         // Settled before the cleanup and the re-read below: a KILL still in flight would
         // otherwise hit them (and could leave the bound values set).
         let was_cancelled = self.canceller.delivered(my_seq).await;
-        let link_lost = matches!(&out, Err(e) if e.kind == ErrorKind::ConnectionLost);
+        let link_lost = matches!(&out, Err(f) if f.error.kind == ErrorKind::ConnectionLost);
         if !params.is_empty() && !link_lost {
             Self::clear_prepared(conn, params.len(), prepared).await;
         }
@@ -1906,18 +1982,25 @@ impl MySession {
             }
         }
         match out {
-            Err(e) => {
-                self.note_loss(&e);
-                Err(e)
+            Err(f) => {
+                self.note_loss(&f.error);
+                // Sets received before an error go with the statement's own error only:
+                // never with a cancel (one of them may be an interrupted `SLEEP()`'s) or a
+                // lost link.
+                if was_cancelled || f.error.kind != ErrorKind::Query {
+                    Err(f.error.into())
+                } else {
+                    Err(f)
+                }
             }
             // MySQL/MariaDB answer an interrupted `SELECT SLEEP()` (and similar) with a
             // normal result instead of error 1317. A cancel that landed while a
             // row-returning statement was running therefore reports Cancelled; DML is
             // never rewritten since its effects may have been applied.
-            Ok((Some(_), _)) if was_cancelled => {
-                Err(AppError::new(ErrorKind::Cancelled, "query cancelled"))
+            Ok(sent) if was_cancelled && !sent.sets.is_empty() => {
+                Err(AppError::new(ErrorKind::Cancelled, "query cancelled").into())
             }
-            Ok(v) => Ok(v),
+            Ok(sent) => Ok(sent),
         }
     }
 
@@ -1926,12 +2009,12 @@ impl MySession {
     /// returns whether the statement was prepared; [`Self::clear_prepared`] clears both.
     async fn run_prepared(
         conn: &mut Conn,
-        json_cache: &mut HashMap<(String, String), HashSet<String>>,
+        json_cache: &mut JsonCache,
         mariadb: bool,
         sql: &str,
         params: &[SqlParam],
         full: bool,
-    ) -> (AppResult<(Option<ResultSet>, u64)>, bool) {
+    ) -> (RunResult<Sent>, bool) {
         let vars = param_vars(params.len());
         let mut set = format!("SET {SQL_VAR} = ?");
         let mut values = vec![Value::Bytes(sql.as_bytes().to_vec())];
@@ -1949,13 +2032,13 @@ impl MySession {
         }
         let live = |e: MyError| map_err(&e, true);
         if let Err(e) = conn.exec_drop(set, values).await {
-            return (Err(live(e)), false);
+            return (Err(live(e).into()), false);
         }
         if let Err(e) = conn
             .query_drop(format!("PREPARE {STMT_NAME} FROM {SQL_VAR}"))
             .await
         {
-            return (Err(live(e)), false);
+            return (Err(live(e).into()), false);
         }
         let exec = format!("EXECUTE {STMT_NAME} USING {}", vars.join(", "));
         (
@@ -1987,34 +2070,137 @@ impl MySession {
         }
     }
 
+    /// Runs `sql` and reads everything it sends: every result set in order, then its final
+    /// status, so the session stays in sync (a cancel still lands meanwhile). Only a `CALL`
+    /// sends more than one set: one per SELECT its procedure runs, then an OK packet (the
+    /// single-statement guard ran before, in `run_bound`; reading the sets adds no way
+    /// in). At most `MAX_RESULT_ROWS` rows are kept for the whole statement (one more row
+    /// marks its set truncated; a later set keeps its columns, and is truncated when it had
+    /// rows) and at most `MAX_RESULT_SETS` sets (the rest is read and counted). An error
+    /// after complete sets (a procedure's SIGNAL) comes back with them (`RunFailure`); an
+    /// error inside a set drops that set.
     async fn run_on(
         conn: &mut Conn,
-        json_cache: &mut HashMap<(String, String), HashSet<String>>,
+        json_cache: &mut JsonCache,
         mariadb: bool,
         sql: &str,
         full: bool,
-    ) -> AppResult<(Option<ResultSet>, u64)> {
-        let mut qr = conn.query_iter(sql).await.map_err(|e| map_err(&e, true))?;
-        let cols: Vec<Column> = qr.columns_ref().to_vec();
-        if cols.is_empty() {
-            let affected = qr.affected_rows();
-            qr.drop_result().await.map_err(|e| map_err(&e, true))?;
-            return Ok((None, affected));
-        }
-        // Keep at most MAX_RESULT_ROWS rows in memory; one more row marks the result as
-        // truncated and the rest is read and discarded by `drop_result` (a cancel still
-        // lands while it drains).
-        let mut rows: Vec<Row> = Vec::new();
-        let mut truncated = false;
-        while let Some(row) = qr.next().await.map_err(|e| map_err(&e, true))? {
-            if rows.len() == MAX_RESULT_ROWS {
-                truncated = true;
-                break;
+    ) -> RunResult<Sent> {
+        let mut qr = conn
+            .query_iter(sql)
+            .await
+            .map_err(|e| map_err(&e, true))?;
+        let mut raw: Vec<RawSet> = Vec::new();
+        let mut kept = 0usize;
+        let mut dropped = 0u64;
+        let mut affected = 0u64;
+        let read = async {
+            // `columns` is `None` once nothing is pending: the response is over (or the
+            // server sent an error, which `drop_result` below surfaces).
+            while let Some(cols) = qr.columns() {
+                if cols.is_empty() {
+                    // A status without rows: a statement's count, or the OK packet that
+                    // ends a CALL (after its sets).
+                    affected = qr.affected_rows();
+                    if qr.is_empty() {
+                        break;
+                    }
+                    qr.next().await?;
+                    continue;
+                }
+                let cols: Vec<Column> = cols.to_vec();
+                let keep = raw.len() < MAX_RESULT_SETS;
+                let mut rows: Vec<Row> = Vec::new();
+                let mut truncated = false;
+                // `next` ends the set with `None` and moves on to the next result.
+                while let Some(row) = qr.next().await? {
+                    if !keep {
+                        continue;
+                    }
+                    if kept == MAX_RESULT_ROWS {
+                        truncated = true;
+                        continue;
+                    }
+                    rows.push(row);
+                    kept += 1;
+                }
+                if keep {
+                    raw.push(RawSet {
+                        cols,
+                        rows,
+                        truncated,
+                    });
+                } else {
+                    dropped += 1;
+                }
             }
-            rows.push(row);
+            Ok::<(), MyError>(())
         }
-        // Drain the rest, plus any trailing result sets (e.g. the OK packet after CALL).
-        qr.drop_result().await.map_err(|e| map_err(&e, true))?;
+        .await;
+        // Anything left (an error the server sent after the last set surfaces here).
+        let read = match read {
+            Ok(()) => qr.drop_result().await,
+            Err(e) => {
+                drop(qr);
+                Err(e)
+            }
+        };
+        let error = match read {
+            Ok(()) => None,
+            Err(e) => Some(map_err(&e, true)),
+        };
+        if let Some(error) = error {
+            // Only the statement's own error keeps what came before it.
+            if raw.is_empty() || error.kind != ErrorKind::Query {
+                return Err(error.into());
+            }
+            let sets = match Self::decode_sets(conn, json_cache, mariadb, raw, full).await {
+                Ok(sets) => sets,
+                Err(_) => return Err(error.into()),
+            };
+            return Err(RunFailure {
+                error,
+                received: Some(Sent {
+                    sets,
+                    dropped,
+                    affected: 0,
+                }),
+            });
+        }
+        Ok(Sent {
+            sets: Self::decode_sets(conn, json_cache, mariadb, raw, full).await?,
+            dropped,
+            affected,
+        })
+    }
+
+    async fn decode_sets(
+        conn: &mut Conn,
+        json_cache: &mut JsonCache,
+        mariadb: bool,
+        raw: Vec<RawSet>,
+        full: bool,
+    ) -> AppResult<Vec<ResultSet>> {
+        let mut sets = Vec::with_capacity(raw.len());
+        for set in raw {
+            sets.push(Self::decode_set(conn, json_cache, mariadb, set, full).await?);
+        }
+        Ok(sets)
+    }
+
+    /// One set's values, typed from its columns.
+    async fn decode_set(
+        conn: &mut Conn,
+        json_cache: &mut JsonCache,
+        mariadb: bool,
+        set: RawSet,
+        full: bool,
+    ) -> AppResult<ResultSet> {
+        let RawSet {
+            cols,
+            rows,
+            truncated,
+        } = set;
         // MariaDB has no JSON column type (JSON = LONGTEXT + CHECK json_valid) and
         // mysql_async does not negotiate extended metadata: recover it from the catalog.
         let mut is_json = vec![false; cols.len()];
@@ -2090,14 +2276,11 @@ impl MySession {
                 },
             })
             .collect();
-        Ok((
-            Some(ResultSet {
-                columns,
-                rows: out_rows,
-                truncated,
-            }),
-            0,
-        ))
+        Ok(ResultSet {
+            columns,
+            rows: out_rows,
+            truncated,
+        })
     }
 
     /// `query` / `query_full` / `query_cancellable`; `full` keeps text and JSON values whole.
@@ -2107,8 +2290,8 @@ impl MySession {
         full: bool,
         cancel: Option<&StatementCancel>,
     ) -> AppResult<ResultSet> {
-        let (rs, _) = self.run_bound(&stmt.sql, &stmt.params, full, cancel).await?;
-        Ok(rs.unwrap_or(ResultSet {
+        let sent = self.run_bound(&stmt.sql, &stmt.params, full, cancel).await?;
+        Ok(sent.first().unwrap_or(ResultSet {
             columns: vec![],
             rows: vec![],
             truncated: false,
@@ -2180,12 +2363,13 @@ impl MySession {
                     false,
                 )
                 .await;
-                if !matches!(&out, Err(e) if e.kind == ErrorKind::ConnectionLost) {
+                if !matches!(&out, Err(f) if f.error.kind == ErrorKind::ConnectionLost) {
                     Self::clear_prepared(conn, stmt.params.len(), prepared).await;
                 }
                 out
             }
-            .map(|(_, n)| n);
+            .map(|sent| sent.affected)
+            .map_err(AppError::from);
             if self.canceller.requested_seq.load(Ordering::SeqCst) == my_seq {
                 result = Err(AppError::new(ErrorKind::Cancelled, "query cancelled"));
             }
@@ -2341,6 +2525,217 @@ fn normalize_default(
     ))
 }
 
+/// `COLUMN_TYPE` in MySQL 8.0.19+'s form, the same for MySQL and MariaDB: the display width
+/// MariaDB and older MySQL write on integer types (`int(11)`, `bigint(20) unsigned`,
+/// `year(4)`) is dropped, as MySQL 8 does, since it changes nothing stored or compared.
+/// Kept where it means something, as MySQL 8 keeps it: a signed `tinyint(1)`, the boolean
+/// convention clients and connectors rely on (`tinyint(1) unsigned` reads `tinyint
+/// unsigned`), and any width of a ZEROFILL column (it pads the value shown); and MariaDB's
+/// `year(2)`, a type of its own.
+///
+/// Display only: never used to restate a column in DDL (`ddl/mysql.rs` builds
+/// `MyColumnDef` from the raw `COLUMN_TYPE`).
+pub(crate) fn integer_type(column_type: &str) -> String {
+    let Some((base, rest)) = column_type.split_once('(') else {
+        return column_type.to_string();
+    };
+    let Some((width, after)) = rest.split_once(')') else {
+        return column_type.to_string();
+    };
+    let kind = base.trim().to_ascii_lowercase();
+    let integer = matches!(
+        kind.as_str(),
+        "tinyint" | "smallint" | "mediumint" | "int" | "integer" | "bigint"
+    );
+    let has = |word: &str| {
+        after
+            .split_whitespace()
+            .any(|w| w.eq_ignore_ascii_case(word))
+    };
+    let keep = has("zerofill")
+        || (kind == "tinyint" && width.trim() == "1" && !has("unsigned"))
+        || (kind == "year" && width.trim() != "4");
+    if keep || !(integer || kind == "year") {
+        return column_type.to_string();
+    }
+    format!("{base}{after}")
+}
+
+/// A foreign key action of `REFERENTIAL_CONSTRAINTS`, the same for MySQL and MariaDB:
+/// `RESTRICT` reads `NO ACTION`. InnoDB runs both as one immediate check, MariaDB documents
+/// them as synonyms, and a key declared without an action reads `NO ACTION` on MySQL but
+/// `RESTRICT` on MariaDB. Kept as reported on an NDB table (MySQL Cluster), where
+/// `NO ACTION` is a check deferred to the commit and `RESTRICT` an immediate one.
+fn fk_action(rule: String, ndb: bool) -> String {
+    if !ndb && rule.eq_ignore_ascii_case("RESTRICT") {
+        "NO ACTION".to_string()
+    } else {
+        rule
+    }
+}
+
+/// A table of the NDB engine (MySQL Cluster).
+fn is_ndb(engine: Option<&str>) -> bool {
+    engine.is_some_and(|e| e.eq_ignore_ascii_case("ndbcluster") || e.eq_ignore_ascii_case("ndb"))
+}
+
+/// `(major, minor, patch)` at the start of a `VERSION()` (`8.4.3`, `11.4.4-MariaDB-…`);
+/// zeros for what cannot be read, which then counts as an old server.
+fn version_triple(version: &str) -> (u32, u32, u32) {
+    let mut parts = version
+        .split(|c: char| !c.is_ascii_digit())
+        .take(3)
+        .map(|p| p.parse().unwrap_or(0));
+    (
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+    )
+}
+
+/// The `information_schema.STATISTICS` reads of a functional key part's expression and of
+/// a hidden index on this server, NULL / 0 where it has no such column (the read never
+/// fails on an older server): `EXPRESSION` (MySQL 8.0.13+; MariaDB has none), and
+/// `IS_VISIBLE = 'NO'` (MySQL 8.0+, `INVISIBLE`) or `IGNORED = 'YES'` (MariaDB 10.6+,
+/// `IGNORED`).
+fn statistics_reads(mariadb: bool, version: (u32, u32, u32)) -> (&'static str, &'static str) {
+    if mariadb {
+        let hidden = if version >= (10, 6, 0) {
+            "CAST(IGNORED = 'YES' AS SIGNED)"
+        } else {
+            "0"
+        };
+        return ("CAST(NULL AS CHAR)", hidden);
+    }
+    let expression = if version >= (8, 0, 13) {
+        "CAST(EXPRESSION AS CHAR)"
+    } else {
+        "CAST(NULL AS CHAR)"
+    };
+    let hidden = if version >= (8, 0, 0) {
+        "CAST(IS_VISIBLE = 'NO' AS SIGNED)"
+    } else {
+        "0"
+    };
+    (expression, hidden)
+}
+
+/// MySQL's `STATISTICS.EXPRESSION` as SQL: it writes `'` as `\'` and `\` as `\\`
+/// (``concat(`a`,_utf8mb4\'x\')``); read back to `'` and `\`, other text as is.
+fn catalog_expression(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some(e @ ('\'' | '\\')) => out.push(e),
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
+/// One key part of an index, as `information_schema.STATISTICS` gives it.
+struct KeyPart {
+    /// `COLUMN_NAME`; `None` for a functional key part (MySQL 8.0.13+).
+    column: Option<String>,
+    /// The expression of a functional key part, as SQL ([`catalog_expression`]).
+    expression: Option<String>,
+    /// `SUB_PART`: the indexed prefix length (also 32 for a SPATIAL part, which takes none).
+    sub_part: Option<i64>,
+    /// `COLLATION = 'D'`.
+    desc: bool,
+}
+
+impl KeyPart {
+    /// What `IndexInfo.columns` lists: the column, else `(expression)`.
+    fn shown(&self) -> String {
+        match (&self.column, &self.expression) {
+            (Some(c), _) => c.clone(),
+            (None, Some(e)) => format!("({e})"),
+            (None, None) => "(expression)".to_string(),
+        }
+    }
+
+    /// The part in a definition: `` `col`(10) DESC ``, `(expr)`; `None` when unknown. No
+    /// prefix length when `spatial`: the server reports one (32) that it refuses back.
+    fn sql(&self, spatial: bool) -> Option<String> {
+        let mut out = match (&self.column, &self.expression) {
+            (Some(c), _) => quote_ident(Dialect::MySql, c),
+            (None, Some(e)) => format!("({e})"),
+            (None, None) => return None,
+        };
+        if let (Some(n), Some(_), false) = (self.sub_part, &self.column, spatial) {
+            out.push_str(&format!("({n})"));
+        }
+        if self.desc {
+            out.push_str(" DESC");
+        }
+        Some(out)
+    }
+}
+
+/// The definition of a MySQL / MariaDB index on `table` (qualified, quoted): `CREATE
+/// [UNIQUE | FULLTEXT | SPATIAL] INDEX … ON … (parts) [USING BTREE | HASH] [hidden]`, the
+/// primary key as `ALTER TABLE … ADD PRIMARY KEY (parts) [USING …]`; `hidden` is the
+/// server's keyword for an index the optimizer does not use (`INVISIBLE`, `IGNORED`). Names
+/// are quoted, never spliced raw; `None` when a part is unknown. Left out: the index
+/// COMMENT and a FULLTEXT `WITH PARSER`, which `STATISTICS` does not give (the server's
+/// own DDL shows both).
+fn my_index_definition(
+    table: &str,
+    name: &str,
+    primary: bool,
+    unique: bool,
+    index_type: &str,
+    hidden: Option<&str>,
+    parts: &[KeyPart],
+) -> Option<String> {
+    let method = index_type.trim().to_ascii_uppercase();
+    let spatial = method == "SPATIAL";
+    let parts = parts
+        .iter()
+        .map(|p| p.sql(spatial))
+        .collect::<Option<Vec<_>>>()?
+        .join(", ");
+    let mut using = match method.as_str() {
+        "BTREE" | "HASH" => format!(" USING {method}"),
+        _ => String::new(),
+    };
+    if let (Some(keyword), false) = (hidden, primary) {
+        using.push_str(&format!(" {keyword}"));
+    }
+    if primary {
+        return Some(format!(
+            "ALTER TABLE {table} ADD PRIMARY KEY ({parts}){using}"
+        ));
+    }
+    let kind = match method.as_str() {
+        "FULLTEXT" => "FULLTEXT ",
+        "SPATIAL" => "SPATIAL ",
+        _ if unique => "UNIQUE ",
+        _ => "",
+    };
+    Some(format!(
+        "CREATE {kind}INDEX {} ON {table} ({parts}){using}",
+        quote_ident(Dialect::MySql, name)
+    ))
+}
+
+/// An index with what `table_info` needs beyond `IndexInfo`.
+struct MyIndex {
+    info: IndexInfo,
+    /// A key part is an expression: never a row key (its text could match a column).
+    expression: bool,
+}
+
 impl MySession {
     /// The database of `obj`, else the session's current one.
     async fn database_of(&self, obj: &ObjectRef) -> AppResult<String> {
@@ -2354,18 +2749,24 @@ impl MySession {
             .ok_or_else(|| AppError::new(ErrorKind::Invalid, "no database selected"))
     }
 
-    async fn kind_of(&self, db: &str, name: &str) -> AppResult<ObjectKind> {
-        let rows: Vec<(String,)> = self
+    /// The kind and engine of `db.name` from `information_schema.TABLES`: a table (base,
+    /// MariaDB system-versioned or temporary) or a view. Anything else is not found, a
+    /// MariaDB SEQUENCE among them (the object list shows none either).
+    async fn kind_of(&self, db: &str, name: &str) -> AppResult<(ObjectKind, Option<String>)> {
+        let rows: Vec<(String, Option<String>)> = self
             .exec_rows(
-                "SELECT CAST(TABLE_TYPE AS CHAR) FROM information_schema.TABLES \
-                 WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?",
+                "SELECT CAST(TABLE_TYPE AS CHAR), CAST(ENGINE AS CHAR) \
+                 FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?",
                 (db, name),
             )
             .await?;
-        match rows.into_iter().next() {
-            Some((ty,)) if ty.contains("VIEW") => Ok(ObjectKind::View),
-            Some(_) => Ok(ObjectKind::Table),
-            None => Err(object_not_found(db, name)),
+        let Some((ty, engine)) = rows.into_iter().next() else {
+            return Err(object_not_found(db, name));
+        };
+        match ty.as_str() {
+            "BASE TABLE" | "SYSTEM VERSIONED" | "TEMPORARY" => Ok((ObjectKind::Table, engine)),
+            "VIEW" | "SYSTEM VIEW" => Ok((ObjectKind::View, engine)),
+            _ => Err(object_not_found(db, name)),
         }
     }
 
@@ -2416,7 +2817,11 @@ impl MySession {
                 |(col, column_type, data_type, nullable, default, extra, comment)| {
                     let extra = extra.unwrap_or_default();
                     let is_json = data_type.eq_ignore_ascii_case("longtext") && json.contains(&col);
-                    let type_name: String = if is_json { "json".into() } else { column_type };
+                    let type_name: String = if is_json {
+                        "json".into()
+                    } else {
+                        integer_type(&column_type)
+                    };
                     ColumnInfo {
                         default: normalize_default(default, &data_type, &extra, self.mariadb),
                         binary: is_binary(Dialect::MySql, &type_name),
@@ -2433,45 +2838,91 @@ impl MySession {
             .collect())
     }
 
-    async fn indexes_of(&self, db: &str, name: &str) -> AppResult<Vec<IndexInfo>> {
+    async fn indexes_of(&self, db: &str, name: &str) -> AppResult<Vec<MyIndex>> {
         // A functional key part (MySQL 8) has no COLUMN_NAME but an EXPRESSION, a column
         // MariaDB does not have.
-        let part = if self.mariadb {
-            "CAST(COLUMN_NAME AS CHAR)"
-        } else {
-            "CAST(COALESCE(COLUMN_NAME, CONCAT('(', EXPRESSION, ')')) AS CHAR)"
-        };
-        let rows: Vec<(String, i64, Option<String>)> = self
+        let (expression, hidden) = statistics_reads(self.mariadb, version_triple(&self.version));
+        let hidden_keyword = if self.mariadb { "IGNORED" } else { "INVISIBLE" };
+        type IndexRow = (
+            String,
+            i64,
+            Option<String>,
+            Option<String>,
+            Option<i64>,
+            Option<String>,
+            String,
+            i64,
+        );
+        let rows: Vec<IndexRow> = self
             .exec_rows(
                 &format!(
-                    "SELECT CAST(INDEX_NAME AS CHAR), CAST(NON_UNIQUE AS SIGNED), {part} \
+                    "SELECT CAST(INDEX_NAME AS CHAR), CAST(NON_UNIQUE AS SIGNED), \
+                     CAST(COLUMN_NAME AS CHAR), {expression}, CAST(SUB_PART AS SIGNED), \
+                     CAST(COLLATION AS CHAR), CAST(INDEX_TYPE AS CHAR), {hidden} \
                      FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? \
                      ORDER BY INDEX_NAME, SEQ_IN_INDEX"
                 ),
                 (db, name),
             )
             .await?;
-        let mut out: Vec<IndexInfo> = Vec::new();
-        for (index, non_unique, column) in rows {
-            if out.last().is_none_or(|i| i.name != index) {
-                out.push(IndexInfo {
-                    primary: index == "PRIMARY",
-                    name: index,
-                    columns: Vec::new(),
-                    unique: non_unique == 0,
-                    definition: None,
+        let table = qualified(
+            Dialect::MySql,
+            &ObjectRef {
+                schema: Some(db.to_string()),
+                name: name.to_string(),
+            },
+        );
+        // Rows grouped by index, in key part order.
+        let mut groups: Vec<(String, bool, String, bool, Vec<KeyPart>)> = Vec::new();
+        for (index, non_unique, column, expression, sub_part, collation, index_type, hidden) in rows
+        {
+            if groups.last().is_none_or(|g| g.0 != index) {
+                groups.push((index, non_unique == 0, index_type, hidden != 0, Vec::new()));
+            }
+            if let Some(g) = groups.last_mut() {
+                g.4.push(KeyPart {
+                    column,
+                    expression: expression.as_deref().map(catalog_expression),
+                    sub_part,
+                    desc: collation.as_deref() == Some("D"),
                 });
             }
-            if let Some(i) = out.last_mut() {
-                i.columns
-                    .push(column.unwrap_or_else(|| "(expression)".into()));
-            }
         }
-        sort_indexes(&mut out);
+        let mut out: Vec<MyIndex> = groups
+            .into_iter()
+            .map(|(index, unique, index_type, hidden, parts)| {
+                let primary = index == "PRIMARY";
+                MyIndex {
+                    expression: parts.iter().any(|p| p.column.is_none()),
+                    info: IndexInfo {
+                        definition: my_index_definition(
+                            &table,
+                            &index,
+                            primary,
+                            unique,
+                            &index_type,
+                            hidden.then_some(hidden_keyword),
+                            &parts,
+                        ),
+                        columns: parts.iter().map(KeyPart::shown).collect(),
+                        primary,
+                        name: index,
+                        unique,
+                    },
+                }
+            })
+            .collect();
+        out.sort_by(|a, b| index_order(&a.info, &b.info));
         Ok(out)
     }
 
-    async fn foreign_keys_of(&self, db: &str, name: &str) -> AppResult<Vec<ForeignKeyInfo>> {
+    /// The table's foreign keys; `ndb`: the table is of the NDB engine (see `fk_action`).
+    async fn foreign_keys_of(
+        &self,
+        db: &str,
+        name: &str,
+        ndb: bool,
+    ) -> AppResult<Vec<ForeignKeyInfo>> {
         type FkRow = (String, String, String, String, String, String, String);
         let rows: Vec<FkRow> = self
             .exec_rows(
@@ -2498,8 +2949,8 @@ impl MySession {
                     ref_schema: Some(ref_schema),
                     ref_table,
                     ref_columns: Vec::new(),
-                    on_update,
-                    on_delete,
+                    on_update: fk_action(on_update, ndb),
+                    on_delete: fk_action(on_delete, ndb),
                 });
             }
             if let Some(f) = out.last_mut() {
@@ -2555,12 +3006,13 @@ const GRAPH_COUNT_SQL: &str = "SELECT /*+ MAX_EXECUTION_TIME(30000) */ \
      FROM information_schema.SCHEMATA \
      WHERE SCHEMA_NAME = ? AND BINARY SCHEMA_NAME = BINARY ? LIMIT 1";
 
-/// 2 of 4. One row for each table (no column), then one for each of its columns, in
+/// 2 of 4. One row for each table (no column; its engine in the type's place, for the
+/// foreign key actions of an NDB table, `fk_action`), then one for each of its columns, in
 /// definition order. No join: MariaDB would read the columns of every database for the
 /// inner side of an outer join (see above). `COLUMNS` therefore gives the columns of views
 /// too; the reader keeps those whose table came from `TABLES`, by its exact name.
 const GRAPH_COLUMNS_SQL: &str = "SELECT /*+ MAX_EXECUTION_TIME(30000) */ \
-     CAST(TABLE_NAME AS CHAR) AS t, NULL AS c, NULL AS ty, NULL AS n, 0 AS pos \
+     CAST(TABLE_NAME AS CHAR) AS t, NULL AS c, CAST(ENGINE AS CHAR) AS ty, NULL AS n, 0 AS pos \
      FROM information_schema.TABLES \
      WHERE TABLE_SCHEMA = ? AND BINARY TABLE_SCHEMA = BINARY ? \
      AND TABLE_TYPE IN ('BASE TABLE', 'SYSTEM VERSIONED') \
@@ -2786,6 +3238,8 @@ impl MySession {
         // are two tables, and a key to one that is missing must not be drawn to the other.
         let mut b = GraphBuilder::new(db.clone(), lower_case_table_names != 0);
         let mut tables: HashSet<String> = HashSet::new();
+        // Tables of the NDB engine (MySQL Cluster): their RESTRICT stays RESTRICT.
+        let mut ndb: HashSet<String> = HashSet::new();
         let mut rows = 0u64;
         self.graph_rows(
             GRAPH_COLUMNS_SQL,
@@ -2804,13 +3258,17 @@ impl MySession {
                 match column {
                     None => {
                         b.table(&table);
+                        if is_ndb(ty.as_deref()) {
+                            ndb.insert(table.clone());
+                        }
                         tables.insert(table);
                     }
+                    // The type as the Structure view shows it (`integer_type`), then cut.
                     Some(column) if tables.contains(&table) => b.column(
                         &table,
                         GraphColumn {
                             name: column,
-                            type_name: graph_type(ty.unwrap_or_default()),
+                            type_name: graph_type(integer_type(&ty.unwrap_or_default())),
                             nullable: nullable.as_deref() == Some("YES"),
                         },
                     ),
@@ -2887,6 +3345,8 @@ impl MySession {
                     graph_row(row)?;
                 rows += 1;
                 if link.as_ref().is_none_or(|l| l.table != table || l.name != fk) {
+                    // The actions as the Structure view shows them (`fk_action`).
+                    let from_ndb = ndb.contains(&table);
                     let next = GraphLink {
                         name: fk,
                         table,
@@ -2897,8 +3357,8 @@ impl MySession {
                             .filter(|s| !same_database(lower_case_table_names, s, &db)),
                         ref_table,
                         ref_columns: Vec::new(),
-                        on_update,
-                        on_delete,
+                        on_update: fk_action(on_update, from_ndb),
+                        on_delete: fk_action(on_delete, from_ndb),
                     };
                     if let Some(done) = link.replace(next) {
                         b.link(done);
@@ -3119,7 +3579,7 @@ impl SessionBase for MySession {
             }
         }
         let q = qualified(Dialect::MySql, obj);
-        let (rs, _) = self.run(&format!("SELECT COUNT(*) FROM {q}")).await?;
+        let rs = self.run(&format!("SELECT COUNT(*) FROM {q}")).await?.first();
         match rs
             .and_then(|r| r.rows.into_iter().next())
             .map(|mut r| r.remove(0))
@@ -3176,7 +3636,7 @@ impl SessionBase for MySession {
                 };
                 let col = name.map(|name| CatalogColumn {
                     name,
-                    type_name: col_type.unwrap_or_default(),
+                    type_name: integer_type(&col_type.unwrap_or_default()),
                 });
                 (table, kind, col)
             }),
@@ -3268,17 +3728,25 @@ impl Session for MySession {
 
     async fn table_info(&self, obj: &ObjectRef) -> AppResult<TableInfo> {
         let db = self.database_of(obj).await?;
-        let kind = self.kind_of(&db, &obj.name).await?;
+        let (kind, engine) = self.kind_of(&db, &obj.name).await?;
         let columns = self.columns_of(&db, &obj.name).await?;
         let indexes = self.indexes_of(&db, &obj.name).await?;
         let primary_key = indexes
             .iter()
-            .find(|i| i.primary)
-            .map(|i| i.columns.clone())
+            .find(|i| i.info.primary)
+            .map(|i| i.info.columns.clone())
             .unwrap_or_default();
+        let row_key = derive_row_key(
+            &primary_key,
+            indexes.iter().filter(|i| !i.expression).map(|i| &i.info),
+            &columns,
+        );
+        let indexes = indexes.into_iter().map(|i| i.info).collect();
         Ok(TableInfo {
-            row_key: derive_row_key(&primary_key, &indexes, &columns),
-            foreign_keys: self.foreign_keys_of(&db, &obj.name).await?,
+            row_key,
+            foreign_keys: self
+                .foreign_keys_of(&db, &obj.name, is_ndb(engine.as_deref()))
+                .await?,
             object: ObjectRef {
                 schema: Some(db),
                 name: obj.name.clone(),
@@ -3300,7 +3768,7 @@ impl Session for MySession {
                 name: obj.name.clone(),
             },
         );
-        let ddl = match self.kind_of(&db, &obj.name).await? {
+        let ddl = match self.kind_of(&db, &obj.name).await?.0 {
             ObjectKind::Table => self
                 .exec_rows::<(String, String), _>(&format!("SHOW CREATE TABLE {q}"), ())
                 .await?
@@ -3321,17 +3789,18 @@ impl Session for MySession {
     }
 
     async fn execute(&self, sql: &str) -> AppResult<StatementOutcome> {
+        self.execute_with_received(sql).await.map_err(|f| f.error)
+    }
+
+    async fn execute_with_received(&self, sql: &str) -> Result<StatementOutcome, ExecFailure> {
         let start = Instant::now();
-        let (result, affected) = self.run(sql).await?;
-        Ok(StatementOutcome {
-            rows_affected: if result.is_none() {
-                Some(affected)
-            } else {
-                None
-            },
-            result,
-            elapsed_ms: start.elapsed().as_millis() as u64,
-        })
+        match self.run(sql).await {
+            Ok(sent) => Ok(sent.outcome(start.elapsed())),
+            Err(RunFailure { error, received }) => Err(ExecFailure {
+                error,
+                received: received.map(|sent| sent.outcome(start.elapsed())),
+            }),
+        }
     }
 
     async fn schema_graph(&self, schema: Option<&str>) -> AppResult<SchemaGraph> {
@@ -3697,6 +4166,175 @@ mod tests {
         backslash_escapes: false,
         ..DEFAULT
     };
+
+    #[test]
+    fn integer_types_read_like_mysql_8() {
+        for (raw, want) in [
+            ("int(11)", "int"),
+            ("int", "int"),
+            ("int(10) unsigned", "int unsigned"),
+            ("bigint(20) unsigned", "bigint unsigned"),
+            ("smallint(5)", "smallint"),
+            ("mediumint(9)", "mediumint"),
+            ("tinyint(4)", "tinyint"),
+            ("INT(11) UNSIGNED", "INT UNSIGNED"),
+            ("year(4)", "year"),
+            // The width means something there: kept.
+            ("tinyint(1)", "tinyint(1)"),
+            // MySQL 8 keeps the boolean width only when signed.
+            ("tinyint(1) unsigned", "tinyint unsigned"),
+            ("int(5) unsigned zerofill", "int(5) unsigned zerofill"),
+            (
+                "tinyint(3) unsigned zerofill",
+                "tinyint(3) unsigned zerofill",
+            ),
+            ("year(2)", "year(2)"),
+            // Not integer types.
+            ("decimal(10,2)", "decimal(10,2)"),
+            ("bit(1)", "bit(1)"),
+            ("varchar(11)", "varchar(11)"),
+            ("char(1)", "char(1)"),
+            ("double", "double"),
+            ("enum('int(11)','b')", "enum('int(11)','b')"),
+        ] {
+            assert_eq!(integer_type(raw), want, "{raw}");
+        }
+    }
+
+    #[test]
+    fn restrict_reads_no_action_except_on_ndb() {
+        for rule in ["RESTRICT", "restrict", "NO ACTION"] {
+            assert_eq!(fk_action(rule.into(), false), "NO ACTION", "{rule}");
+        }
+        for rule in ["CASCADE", "SET NULL", "SET DEFAULT"] {
+            assert_eq!(fk_action(rule.into(), false), rule);
+        }
+        // NDB: NO ACTION is deferred, RESTRICT immediate.
+        assert_eq!(fk_action("RESTRICT".into(), true), "RESTRICT");
+        assert_eq!(fk_action("NO ACTION".into(), true), "NO ACTION");
+        assert!(is_ndb(Some("ndbcluster")) && is_ndb(Some("NDBCLUSTER")) && is_ndb(Some("ndb")));
+        assert!(!is_ndb(Some("InnoDB")) && !is_ndb(None));
+    }
+
+    #[test]
+    fn index_definitions_quote_every_name() {
+        let part = |column: Option<&str>, expression: Option<&str>, sub_part, desc| KeyPart {
+            column: column.map(str::to_string),
+            expression: expression.map(str::to_string),
+            sub_part,
+            desc,
+        };
+        let t = "`d`.`t``x`";
+        let parts = [
+            part(Some("a`b"), None, Some(10), false),
+            part(Some("c"), None, None, true),
+            part(None, Some("lower(`c`)"), None, false),
+        ];
+        assert_eq!(
+            my_index_definition(t, "i`1", false, true, "BTREE", None, &parts).as_deref(),
+            Some(
+                "CREATE UNIQUE INDEX `i``1` ON `d`.`t``x` (`a``b`(10), `c` DESC, (lower(`c`))) USING BTREE"
+            )
+        );
+        assert_eq!(
+            my_index_definition(t, "PRIMARY", true, true, "BTREE", None, &parts[1..2]).as_deref(),
+            Some("ALTER TABLE `d`.`t``x` ADD PRIMARY KEY (`c` DESC) USING BTREE")
+        );
+        assert_eq!(
+            my_index_definition(t, "f", false, false, "FULLTEXT", None, &parts[1..2]).as_deref(),
+            Some("CREATE FULLTEXT INDEX `f` ON `d`.`t``x` (`c` DESC)")
+        );
+        assert_eq!(
+            my_index_definition(t, "s", false, false, "SPATIAL", None, &parts[1..2]).as_deref(),
+            Some("CREATE SPATIAL INDEX `s` ON `d`.`t``x` (`c` DESC)")
+        );
+        // A SPATIAL part reports a prefix length (32) the server refuses back.
+        let geometry = [part(Some("g"), None, Some(32), false)];
+        assert_eq!(
+            my_index_definition(t, "s", false, false, "SPATIAL", None, &geometry).as_deref(),
+            Some("CREATE SPATIAL INDEX `s` ON `d`.`t``x` (`g`)")
+        );
+        // A hidden index carries the server's keyword; a primary key is never hidden.
+        assert_eq!(
+            my_index_definition(t, "v", false, false, "BTREE", Some("INVISIBLE"), &geometry)
+                .as_deref(),
+            Some("CREATE INDEX `v` ON `d`.`t``x` (`g`(32)) USING BTREE INVISIBLE")
+        );
+        assert_eq!(
+            my_index_definition(t, "v", false, false, "BTREE", Some("IGNORED"), &parts[1..2])
+                .as_deref(),
+            Some("CREATE INDEX `v` ON `d`.`t``x` (`c` DESC) USING BTREE IGNORED")
+        );
+        assert_eq!(
+            my_index_definition(
+                t,
+                "PRIMARY",
+                true,
+                true,
+                "BTREE",
+                Some("IGNORED"),
+                &parts[1..2]
+            )
+            .as_deref(),
+            Some("ALTER TABLE `d`.`t``x` ADD PRIMARY KEY (`c` DESC) USING BTREE")
+        );
+        assert_eq!(
+            my_index_definition(t, "h", false, true, "HASH", None, &parts[1..2]).as_deref(),
+            Some("CREATE UNIQUE INDEX `h` ON `d`.`t``x` (`c` DESC) USING HASH")
+        );
+        // A part neither column nor expression: no definition rather than a wrong one.
+        let unknown = [part(None, None, None, false)];
+        assert_eq!(
+            my_index_definition(t, "u", false, false, "BTREE", None, &unknown),
+            None
+        );
+        assert_eq!(unknown[0].shown(), "(expression)");
+        assert_eq!(parts[2].shown(), "(lower(`c`))");
+    }
+
+    #[test]
+    fn catalog_expressions_read_back_as_sql() {
+        assert_eq!(
+            catalog_expression(r"concat(`a`,_utf8mb4\'x\')"),
+            "concat(`a`,_utf8mb4'x')"
+        );
+        // A backslash in the literal (`'x\\y'` in SQL) is escaped once more in the catalog.
+        assert_eq!(
+            catalog_expression(r"concat(`a`,_utf8mb4\'x\\\\y\')"),
+            r"concat(`a`,_utf8mb4'x\\y')"
+        );
+        assert_eq!(catalog_expression("lower(`c`)"), "lower(`c`)");
+        assert_eq!(catalog_expression(r"a\nb\"), r"a\nb\");
+    }
+
+    #[test]
+    fn statistics_reads_follow_the_server_version() {
+        assert_eq!(version_triple("8.4.3"), (8, 4, 3));
+        assert_eq!(version_triple("11.4.4-MariaDB-ubu2404"), (11, 4, 4));
+        assert_eq!(version_triple("8.0"), (8, 0, 0));
+        assert_eq!(version_triple(""), (0, 0, 0));
+        let mysql = |v| statistics_reads(false, version_triple(v));
+        assert_eq!(
+            mysql("8.4.3"),
+            (
+                "CAST(EXPRESSION AS CHAR)",
+                "CAST(IS_VISIBLE = 'NO' AS SIGNED)"
+            )
+        );
+        assert_eq!(
+            mysql("8.0.12"),
+            ("CAST(NULL AS CHAR)", "CAST(IS_VISIBLE = 'NO' AS SIGNED)")
+        );
+        assert_eq!(mysql("5.7.44"), ("CAST(NULL AS CHAR)", "0"));
+        // Unreadable: the old server's reads, which every server has.
+        assert_eq!(mysql("x"), ("CAST(NULL AS CHAR)", "0"));
+        let mariadb = |v| statistics_reads(true, version_triple(v));
+        assert_eq!(
+            mariadb("11.4.4-MariaDB"),
+            ("CAST(NULL AS CHAR)", "CAST(IGNORED = 'YES' AS SIGNED)")
+        );
+        assert_eq!(mariadb("10.5.27-MariaDB"), ("CAST(NULL AS CHAR)", "0"));
+    }
     const ANSI: Modes = Modes {
         ansi_quotes: true,
         ..DEFAULT
@@ -4407,7 +5045,11 @@ mod tests {
             state: "28000".into(),
         });
         assert_eq!(map_err(&e, false).kind, ErrorKind::Auth);
+        // The server's number is kept (its message follows `lc_messages`); nothing else
+        // has one.
+        assert_eq!(map_err(&e, false).code, Some(1045));
         let e = MyError::Driver(mysql_async::DriverError::ConnectionClosed);
+        assert_eq!(map_err(&e, true).code, None);
         assert_eq!(map_err(&e, true).kind, ErrorKind::ConnectionLost);
         assert_eq!(map_err(&e, false).kind, ErrorKind::Connection);
         // MySQL 8 inactivity disconnect (wait_timeout) is a lost connection.
@@ -4417,5 +5059,19 @@ mod tests {
             state: "HY000".into(),
         });
         assert_eq!(map_err(&e, true).kind, ErrorKind::ConnectionLost);
+        // The target of a `KILL` is gone: told by its code, whatever `lc_messages` says.
+        let e = MyError::Server(mysql_async::ServerError {
+            code: 1094,
+            message: "Numéro de thread inconnu: 7".into(),
+            state: "HY000".into(),
+        });
+        assert_eq!(map_err(&e, true).kind, ErrorKind::NotFound);
+        // "You are not owner of thread" stays an ordinary refusal.
+        let e = MyError::Server(mysql_async::ServerError {
+            code: 1095,
+            message: "You are not owner of thread 7".into(),
+            state: "HY000".into(),
+        });
+        assert_eq!(map_err(&e, true).kind, ErrorKind::Query);
     }
 }
