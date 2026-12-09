@@ -2,9 +2,18 @@ import { act, renderHook } from "@testing-library/react";
 import { beforeEach, describe, expect, test, vi } from "vitest";
 import { insertValuesOf } from "../features/grid/editing";
 import { EMPTY_DRAFT, patchColumn, renameTable, toggleDropColumn } from "../features/structure/draft";
+import { isStructureChanged } from "../lib/errors";
 import * as ipc from "../lib/ipc";
 import { strings } from "../lib/strings";
-import type { CellValue, ColumnPatch, DdlNote, RowKey, StructureOutcome, StructurePreview } from "../lib/types";
+import type {
+  AppError,
+  CellValue,
+  ColumnPatch,
+  DdlNote,
+  RowKey,
+  StructureOutcome,
+  StructurePreview,
+} from "../lib/types";
 import { tableInfo } from "../test/tableInfo";
 import {
   guardPending,
@@ -650,8 +659,8 @@ describe("structure drafts", () => {
   });
   const askConfirmation = () =>
     vi.mocked(ipc.structureApply).mockRejectedValueOnce({ kind: "confirmationRequired", message: "0,1" });
-  const preview = (statements: string[]) =>
-    vi.mocked(ipc.structurePreview).mockResolvedValueOnce({ statements, transactional: true, notes: [] });
+  const preview = (statements: string[], notes: DdlNote[] = [], transactional = true) =>
+    vi.mocked(ipc.structurePreview).mockResolvedValueOnce({ statements, transactional, notes });
   const revision = () => s().revisions[tableKey("w1", obj)];
   /** The SQL the user was shown for the draft as it is now (the changes panel's preview). */
   const SHOWN = ["ALTER TABLE shown"];
@@ -811,6 +820,27 @@ describe("structure drafts", () => {
     expect(s().confirming[T]).toBeUndefined();
     expect(s().count(T)).toBe(0);
     expect(s().applied[T]).toBe(1);
+  });
+
+  test("the confirmation keeps the preview's notes and the confirmed commit approves them", async () => {
+    const ops = twoOps().map((e) => e.op);
+    const notes: DdlNote[] = [{ kind: "indexesAffected", names: ["order_lines_note_idx"] }, { kind: "nonTransactional" }];
+    askConfirmation();
+    preview(["ALTER TABLE a"], notes, false);
+    await commit();
+    // The warnings are part of what the confirmation shows.
+    expect(s().confirming[T]).toMatchObject({
+      kind: "structure",
+      statements: ["ALTER TABLE a"],
+      preview: { transactional: false, notes },
+    });
+    vi.mocked(ipc.structureApply).mockResolvedValueOnce(outcome());
+    await expect(s().confirmCommit(T)).resolves.toBe(true);
+    expect(ipc.structureApply).toHaveBeenLastCalledWith("w1", obj, ops, true, {
+      statements: ["ALTER TABLE a"],
+      transactional: false,
+      notes,
+    });
   });
 
   test("refused_op_marks_its_entry", async () => {
@@ -1069,7 +1099,9 @@ describe("structure drafts", () => {
 
   test("a plan that changed since the preview is refused as such, and nothing is committed", async () => {
     const entries = twoOps();
-    vi.mocked(ipc.structureApply).mockRejectedValueOnce({ kind: "invalid", message: STRUCTURE_CHANGED });
+    const changed: AppError = { kind: "invalid", message: STRUCTURE_CHANGED };
+    expect(isStructureChanged(changed)).toBe(true);
+    vi.mocked(ipc.structureApply).mockRejectedValueOnce(changed);
     await expect(commit()).resolves.toBe(false);
     // A refusal, not a failure: nothing was attempted.
     expect(s().tabs[T].refusal).toBe(strings.structureEdit.changes.tableChanged);

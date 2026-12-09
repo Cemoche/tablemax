@@ -17,6 +17,7 @@ import type {
   AlterOp,
   AppError,
   CellValue,
+  DdlNote,
   EditValue,
   ObjectRef,
   RowChange,
@@ -94,8 +95,11 @@ export interface RowsConfirm {
 }
 
 /**
- * A structure commit waiting for its confirmation: Run resends exactly `entries`, with
- * `preview` as what was approved (the backend refuses to run anything else).
+ * A structure commit waiting for its confirmation: Run resends exactly `entries`, with the
+ * preview kept here (the object `structure_preview` answered, never rebuilt) as what was
+ * approved: the backend runs nothing when the preview of the table as it is then differs in
+ * any field. The confirmation shows the notes with the statements: a warning is part of
+ * what is approved.
  */
 export interface StructureConfirm {
   kind: "structure";

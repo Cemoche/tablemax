@@ -219,11 +219,13 @@ export const structurePreview = (workspaceId: string, object: ObjectRef, ops: Al
  * `confirmed` (before anything is read), cancelled (`changesCancel`), or connectionLost /
  * connection / io (outcome unknown: the structure may or may not have changed).
  *
- * `approved`: the whole `structurePreview()` answer the user was shown (statements, notes
- * and the transactional flag), passed back as received. The backend compares it with what
- * it plans now and, when anything differs, runs nothing and rejects with invalid
- * (`isStructureChanged`): the table changed since the preview, show the new plan. Sent with
- * every commit, confirmed or not.
+ * `approved`: the preview the user was shown (the whole `structurePreview()` result, as
+ * received: statements, notes, transactional). The backend compares it with the preview of
+ * the plan it makes now and, when they differ in any field (another statement, a warning
+ * that appeared, no longer all or nothing), runs nothing and rejects with invalid
+ * (`isStructureChanged`): the table changed since the preview, show the new one. The backend
+ * requires it with `confirmed` and still accepts an unconfirmed call without it; this
+ * wrapper does not: the store sends the plan shown with every commit.
  */
 export const structureApply = (
   workspaceId: string,

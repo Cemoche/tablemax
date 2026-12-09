@@ -5,7 +5,9 @@ import type { Capabilities, ConnectionConfig, StructureOutcome, WorkspaceInfo } 
 import { renameTable, toggleDropColumn } from "../features/structure/draft";
 import { tableInfo } from "../test/tableInfo";
 import { useConnections } from "./connections";
+import { EMPTY_CONSOLE_RUN, useConsoleRuns } from "./consoleRuns";
 import { type DiagramGraph, useDiagramGraphs } from "./diagramGraphs";
+import { useFlags } from "./flags";
 import { useGridViews } from "./gridViews";
 import { usePendingChanges } from "./pendingChanges";
 import { useQueryRuns } from "./queryRuns";
@@ -15,6 +17,7 @@ import {
   type Workspace,
   canNavigate,
   canOpenQueryTab,
+  queryTabKind,
   capabilitiesOf,
   defaultKeyValueSchema,
   defaultSchema,
@@ -867,6 +870,26 @@ test("capabilities_of_uses_kind_before_connect: Redis is key-value, MongoDB stay
   expect(capabilitiesOf({ ...ws(), capabilities: PG_CAPS })).toBe(PG_CAPS);
 });
 
+test("query_tab_kind: the one gate of query tabs, the console only with the redis flag", () => {
+  const redis = { ...ws(), dialect: null, kind: "redis" as const };
+  const on = { redis: true };
+  const off = { redis: false };
+  // A SQL workspace: its editor, whatever the flag.
+  for (const flags of [on, off]) expect(queryTabKind({ ...ws(), dialect: "postgres", capabilities: PG_CAPS }, flags)).toBe("sql");
+  // Redis, connected or restored (key-value by its driver alone): a console, with the flag only.
+  for (const capabilities of [keyValueCapabilities, undefined]) {
+    expect(queryTabKind({ ...redis, capabilities }, on)).toBe("console");
+    expect(queryTabKind({ ...redis, capabilities }, off)).toBeNull();
+  }
+  // Documents: nothing, flag or not.
+  expect(queryTabKind({ ...ws(), dialect: null, capabilities: documentCapabilities }, on)).toBeNull();
+  // Without flags given it reads the app's (all off until the backend told them).
+  onTestFinished(() => useFlags.setState({ redis: false }));
+  expect(queryTabKind({ ...redis, capabilities: keyValueCapabilities })).toBeNull();
+  useFlags.setState({ redis: true });
+  expect(queryTabKind({ ...redis, capabilities: keyValueCapabilities })).toBe("console");
+});
+
 test("can_open_query_tab: a SQL editor or a key-value console", () => {
   expect(canOpenQueryTab(PG_CAPS)).toBe(true);
   expect(canOpenQueryTab(sqlCapabilities("sqlite"))).toBe(true);
@@ -1216,6 +1239,22 @@ test("reconnect asks first while a query runs; Cancel keeps it, Reconnect goes o
   expect(useWorkspaces.getState().connectRequest).toBeNull();
   useWorkspaces.getState().reconnect(id);
   useWorkspaces.getState().confirmReconnect();
+  expect(useWorkspaces.getState().reconnectAsk).toBeNull();
+  expect(useWorkspaces.getState().connectRequest).toEqual({ workspaceId: id, live: true });
+});
+
+test("reconnect asks first while a console batch runs: it is running work like a query", async () => {
+  const { id, q } = await connectedWithTabs(false);
+  onTestFinished(() => useConsoleRuns.setState({ tabs: {} }));
+  // The tab's console is running (its session still opening: none on the tab yet).
+  useConsoleRuns.setState({ tabs: { [q]: { ...EMPTY_CONSOLE_RUN, running: true } } });
+  useWorkspaces.getState().reconnect(id);
+  expect(useWorkspaces.getState().reconnectAsk).toEqual({ wsId: id, running: 1, sessions: 1 });
+  expect(useWorkspaces.getState().connectRequest).toBeNull();
+  useWorkspaces.getState().cancelReconnect();
+  // Once the batch ended (and no session is held) nothing is asked.
+  useConsoleRuns.setState({ tabs: { [q]: { ...EMPTY_CONSOLE_RUN, running: false } } });
+  useWorkspaces.getState().reconnect(id);
   expect(useWorkspaces.getState().reconnectAsk).toBeNull();
   expect(useWorkspaces.getState().connectRequest).toEqual({ workspaceId: id, live: true });
 });
