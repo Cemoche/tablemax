@@ -25,14 +25,14 @@ Any global rule about Azure DevOps, Ticky, `develop` or Husky hooks does not app
   (`plan-to-issues.mjs`, `github-bootstrap.sh`, `check-no-secrets.sh`), release checks
   (`release-bump.sh`, `release-check-version.sh`, `release-check-order.sh`: no stable after its
   own pre-release, `release-notes.sh`: curated notes of a version,
-  `release-smoke.sh`, `release-smoke-windows.ps1`, `release-files.sh`,
+  `release-smoke.sh`, `release-smoke-windows.ps1`, `release-smoke-macos.sh`, `release-files.sh`,
   `release-tools.sh`: pinned AppImage tools) and their tests, CI package install
   (`ci-apt-install.sh`: time-limited downloads, falls back to the main Ubuntu archive).
 - `tests/docker/` — test container files (PostgreSQL TLS entrypoint, test sshd, ClickHouse
   server and user settings).
 - `docker-compose.test.yml` — test databases and sshd.
 - `.claude/` — shared Claude Code config: `settings.json`, `hooks/`, `skills/` (the workflow below).
-- `.github/` — issue forms, PR template, CI (`workflows/ci.yml`), Linux and Windows release (`workflows/release.yml`).
+- `.github/` — issue forms, PR template, CI (`workflows/ci.yml`), Linux and Windows release, macOS build (`workflows/release.yml`).
 
 ## Commands
 

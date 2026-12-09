@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Tests for scripts/release-check-version.sh, the glibc check of scripts/release-smoke.sh,
 # scripts/release-files.sh, scripts/release-bump.sh, scripts/release-check-order.sh,
-# scripts/release-notes.sh and scripts/release-tools.sh.
+# scripts/release-notes.sh, scripts/release-tools.sh and the logic of
+# scripts/release-smoke-macos.sh (against stubs of the macOS tools).
 # Usage: bash scripts/test-release-scripts.sh
 #   (needs jq, dpkg-deb, objdump, objcopy, readelf, curl; no network: file:// URLs only)
 set -uo pipefail
@@ -612,6 +613,434 @@ else
   fail "every real pin has a SHA-256 and a fixed GitHub release (exit $rc, bad lines: ${bad:-none}; list: $list)"
 fi
 expect "release-tools.sh without a subcommand prints usage" 2 "Usage:" bash "$TOOLS"
+
+# --- macOS smoke test (scripts/release-smoke-macos.sh) -------------------------------
+#
+# The script runs for real on macOS runners only (release.yml, smoke-macos). Here its logic
+# runs on Linux against stubs of the macOS tools (hdiutil, codesign, lipo, vtool, otool,
+# plutil, xattr, spctl, open, osascript, screencapture…), put first on PATH: each check must
+# print FAIL when its tool reports what the check refuses, and a check whose tool gives
+# nothing must FAIL too, never pass by silence.
+
+MAC="$ROOT/scripts/release-smoke-macos.sh"
+M="$TMP/mac"
+mkdir -p "$M/bin" "$M/vtool" "$M/state"
+stub() { cat >"$M/bin/$1"; chmod +x "$M/bin/$1"; }
+# The slice a stubbed file stands for: its first line after the 4 magic bytes.
+cat >"$M/bin/_slice_of" <<'EOF'
+#!/bin/sh
+tail -c +5 "$1" | head -1 | sed -n 's/^slice //p'
+EOF
+chmod +x "$M/bin/_slice_of"
+stub uname <<'EOF'
+#!/bin/sh
+case "$1" in -s) echo "${STUB_UNAME_S:-Darwin}" ;; -m) echo arm64 ;; *) echo Darwin ;; esac
+EOF
+stub sw_vers <<'EOF'
+#!/bin/sh
+case "$1" in -productVersion) echo 15.5 ;; -buildVersion) echo 24F74 ;; *) echo macOS ;; esac
+EOF
+stub sysctl <<'EOF'
+#!/bin/sh
+echo 0
+EOF
+stub hdiutil <<'EOF'
+#!/bin/sh
+cmd="$1"; shift
+case "$cmd" in
+  attach)
+    mp="" dmg=""
+    while [ $# -gt 0 ]; do
+      case "$1" in -mountpoint) mp="$2"; shift 2 ;; -*) shift ;; *) dmg="$1"; shift ;; esac
+    done
+    [ -s "$dmg" ] || { echo "hdiutil: attach failed - image not recognized" >&2; exit 1; }
+    mkdir -p "$mp" && cp -a "$STUB_DMG_ROOT"/. "$mp"/ && printf '/dev/disk4s1\tApple_HFS\t%s\n' "$mp" ;;
+  detach)
+    for a; do case "$a" in -*) ;; *) find "$a" -mindepth 1 -delete ;; esac; done
+    echo '"disk4" ejected.' ;;
+  *) exit 1 ;;
+esac
+EOF
+stub ditto <<'EOF'
+#!/bin/sh
+cp -a "$1" "$2"
+EOF
+stub plutil <<'EOF'
+#!/bin/sh
+# plutil -extract <key> raw -o - <Info.plist>; the fixture plist is "key=value" lines.
+v="$(sed -n "s/^$2=//p" "$6")"
+[ -n "$v" ] || { echo "Could not extract value" >&2; exit 1; }
+printf '%s\n' "$v"
+EOF
+stub codesign <<'EOF'
+#!/bin/sh
+for a; do
+  case "$a" in
+    --verify)
+      [ "${STUB_CODESIGN_VERIFY:-0}" = 0 ] && exit 0
+      echo "TableMax.app: a sealed resource is missing or invalid" >&2; exit 1 ;;
+    -dv)
+      {
+        echo "Identifier=${STUB_CS_IDENTIFIER:-io.github.cemoche.tablemax}"
+        echo "Format=app bundle with Mach-O universal (x86_64 arm64)"
+        if [ "${STUB_CS_SIGNATURE:-adhoc}" = adhoc ]; then
+          echo "CodeDirectory v=20400 size=1 flags=0x10002(adhoc,runtime) hashes=1+7 location=embedded"
+          echo "Signature=adhoc"
+        else
+          echo "CodeDirectory v=20500 size=1 flags=0x10000(runtime) hashes=1+7 location=embedded"
+          echo "Authority=Developer ID Application: Someone (ABCDE12345)"
+        fi
+        echo "TeamIdentifier=not set"
+      } >&2
+      exit 0 ;;
+    -r-) echo '# designated => cdhash H"0123456789abcdef0123456789abcdef01234567"'; exit 0 ;;
+  esac
+done
+exit 1
+EOF
+stub lipo <<'EOF'
+#!/bin/sh
+if [ "$1" = -archs ]; then
+  s="$(_slice_of "$2")"
+  if [ -n "$s" ]; then echo "$s"; else echo "${STUB_LIPO_ARCHS-x86_64 arm64}"; fi
+  exit 0
+fi
+in="" arch="" out=""
+while [ $# -gt 0 ]; do
+  case "$1" in -thin) arch="$2"; shift 2 ;; -output) out="$2"; shift 2 ;; *) in="$1"; shift ;; esac
+done
+case " ${STUB_LIPO_ARCHS-x86_64 arm64} " in
+  *" $arch "*) ;;
+  *) echo "lipo: $in does not contain the specified architecture ($arch) to thin it to" >&2; exit 1 ;;
+esac
+[ "${STUB_SAME_SLICES:-0}" = 1 ] && arch=arm64
+printf '\317\372\355\376slice %s\n' "$arch" >"$out"
+EOF
+cat >"$M/vtool/vtool" <<'EOF'
+#!/bin/sh
+s="$(_slice_of "$2")"
+eval "m=\${STUB_MINOS_$s:-13.3}"
+printf '%s:\nLoad command 10\n      cmd LC_BUILD_VERSION\n  cmdsize 32\n platform MACOS\n    minos %s\n      sdk 15.2\n' "$2" "$m"
+EOF
+chmod +x "$M/vtool/vtool"
+stub otool <<'EOF'
+#!/bin/sh
+s="$(_slice_of "$2")"
+echo "$2:"
+case "$1" in
+  -L)
+    [ "${STUB_OTOOL_NO_LIBS:-0}" = 1 ] && exit 0
+    for lib in /System/Library/Frameworks/WebKit.framework/Versions/A/WebKit /usr/lib/libobjc.A.dylib \
+      /usr/lib/libSystem.B.dylib ${STUB_OTOOL_EXTRA_LIB:-}; do
+      printf '\t%s (compatibility version 1.0.0, current version 1.0.0)\n' "$lib"
+    done ;;
+  -l)
+    eval "m=\${STUB_MINOS_$s:-13.3}"
+    printf 'Load command 0\n      cmd LC_SEGMENT_64\n  cmdsize 72\n  segname __PAGEZERO\n'
+    if [ "${STUB_OTOOL_NO_MINOS:-0}" != 1 ]; then
+      printf 'Load command 10\n      cmd LC_BUILD_VERSION\n  cmdsize 32\n platform 1\n    minos %s\n      sdk 15.2\n' "$m"
+    fi
+    if [ -n "${STUB_RPATH:-}" ]; then
+      printf 'Load command 15\n          cmd LC_RPATH\n      cmdsize 32\n         path %s (offset 12)\n' "$STUB_RPATH"
+    fi ;;
+esac
+EOF
+stub xattr <<'EOF'
+#!/bin/sh
+# Extended attributes kept in a file: "<path>\t<name>\t<value>" per line.
+db="$STUB_STATE/xattrs"; touch "$db"
+case "$1" in
+  -p)
+    P="$3" N="$2" awk -F'\t' '$1 == ENVIRON["P"] && $2 == ENVIRON["N"] { print $3; f = 1 } END { exit !f }' "$db" \
+      || { echo "xattr: $3: No such xattr: $2" >&2; exit 1; } ;;
+  -w)
+    shift; [ "$1" = -r ] && shift
+    find "$3" | while IFS= read -r f; do printf '%s\t%s\t%s\n' "$f" "$1" "$2" >>"$db"; done ;;
+  -dr)
+    [ "${STUB_XATTR_KEEPS:-0}" = 1 ] && exit 0
+    P="$3" N="$2" awk -F'\t' '!(index($1, ENVIRON["P"]) == 1 && $2 == ENVIRON["N"])' "$db" >"$db.new"
+    mv "$db.new" "$db" ;;
+  -lr)
+    P="$2" awk -F'\t' 'index($1, ENVIRON["P"]) == 1 { print $1 ": " $2 ": " $3 }' "$db" ;;
+  *) exit 1 ;;
+esac
+EOF
+stub spctl <<'EOF'
+#!/bin/sh
+case "$1" in
+  --status) echo "assessments enabled" ;;
+  *) for a; do p="$a"; done; printf '%s: rejected\nsource=no usable signature\n' "$p" >&2; exit 3 ;;
+esac
+EOF
+# open: starts the fake app with the executable's path in its arguments (as ps shows a real
+# app), unless it is the quarantined copy, which "Gatekeeper" blocks.
+stub open <<'EOF'
+#!/bin/sh
+out=/dev/null err=/dev/null app=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --stdout) out="$2"; shift 2 ;; --stderr) err="$2"; shift 2 ;; --env) shift 2 ;; -*) shift ;;
+    *) app="$1"; shift ;;
+  esac
+done
+case "$app" in */quarantined/*) exit 0 ;; esac
+exe="$(sed -n 's/^CFBundleExecutable=//p' "$app/Contents/Info.plist")"
+sh "$STUB_STATE/../fake-app.sh" "$app/Contents/MacOS/$exe" </dev/null >"$out" 2>"$err" &
+EOF
+cat >"$M/fake-app.sh" <<'EOF'
+#!/bin/sh
+echo $$ >"$STUB_STATE/app.pid"
+[ "${STUB_APP_EXIT:-0}" = 1 ] && { echo "dyld: Library not loaded" >&2; sleep 0.5; exit 1; }
+mkdir -p "$HOME/Library/Application Support/io.github.cemoche.tablemax"
+echo db >"$HOME/Library/Application Support/io.github.cemoche.tablemax/app.db"
+[ "${STUB_APP_PANIC:-0}" = 1 ] && echo "thread 'main' panicked at src/lib.rs:1:1:" >&2
+trap 'exit 0' TERM
+if [ "${STUB_APP_FALLBACK:-0}" = 1 ]; then
+  trap 'echo "tablemax: window \"main\" did not answer its close request within 2s, closed by the fallback" >&2; exit 0' TERM
+fi
+if [ "${STUB_APP_CRASH_REPORT:-0}" = 1 ]; then
+  mkdir -p "$HOME/Library/Logs/DiagnosticReports"
+  : >"$HOME/Library/Logs/DiagnosticReports/tablemax-2026-12-09-120000.ips"
+fi
+while :; do sleep 0.1; done
+EOF
+stub osascript <<'EOF'
+#!/bin/sh
+s="$2"
+case "$s" in
+  *AXStaticText*) echo "CoreServicesUIAgent: “TableMax” Not Opened / CoreServicesUIAgent: Apple could not verify “TableMax” is free of malware. / " ;;
+  *"click menu item"*)
+    pid="$(cat "$STUB_STATE/app.pid")"
+    (sleep "${STUB_MENU_QUIT_DELAY:-0.2}"; kill "$pid") </dev/null >/dev/null 2>&1 & ;;
+  *"to quit"*) kill "$(cat "$STUB_STATE/app.pid")" ;;
+  *"count windows"*) echo "1|TableMax|1400x900" ;;
+  *) exit 1 ;;
+esac
+EOF
+# lsof -a -p <pid> -d 1,2 -Fn: where the process's stdout and stderr go (/proc on Linux).
+stub lsof <<'EOF'
+#!/bin/sh
+while [ $# -gt 0 ]; do [ "$1" = -p ] && pid="$2"; shift; done
+o="$(readlink "/proc/$pid/fd/1")" e="$(readlink "/proc/$pid/fd/2")"
+[ "${STUB_LSOF_DEVNULL:-0}" = 1 ] && o=/dev/null e=/dev/null
+printf 'p%s\nf1\nn%s\nf2\nn%s\n' "$pid" "$o" "$e"
+EOF
+stub screencapture <<'EOF'
+#!/bin/sh
+[ "${STUB_SCREENCAPTURE_FAIL:-0}" = 1 ] && { echo "could not create image from display" >&2; exit 1; }
+for a; do f="$a"; done
+printf '\211PNG\r\n' >"$f"
+EOF
+stub sips <<'EOF'
+#!/bin/sh
+for a; do f="$a"; done
+printf '%s\n  pixelWidth: 1920\n  pixelHeight: 1080\n' "$f"
+EOF
+
+# The DMG as hdiutil would mount it: the app (an Info.plist of "key=value" lines and a fake
+# universal executable: Mach-O fat magic bytes) and the Applications link.
+dmgroot() { # $1 = dir, $2 = version
+  mkdir -p "$1/TableMax.app/Contents/MacOS" "$1/TableMax.app/Contents/Resources"
+  printf 'CFBundleShortVersionString=%s\nCFBundleIdentifier=io.github.cemoche.tablemax\nLSMinimumSystemVersion=13.3\nCFBundleExecutable=tablemax\n' \
+    "$2" >"$1/TableMax.app/Contents/Info.plist"
+  printf '\312\376\272\276fake universal executable\n' >"$1/TableMax.app/Contents/MacOS/tablemax"
+  chmod +x "$1/TableMax.app/Contents/MacOS/tablemax"
+  : >"$1/TableMax.app/Contents/Resources/icon.icns"
+  ln -s /Applications "$1/Applications"
+}
+dmgroot "$M/root" 1.2.3
+printf 'not really a disk image\n' >"$M/TableMax_1.2.3_universal.dmg"
+: >"$M/empty.dmg"
+
+# mac [VAR=value...] -- <script args...>: runs the script with the stubs and a fresh HOME.
+mac() {
+  local envs=() run
+  run="$(mktemp -d "$M/run.XXXXXX")"
+  local path="$M/bin:$M/vtool:$PATH" root="$M/root"
+  while [[ "$1" != -- ]]; do
+    case "$1" in
+      NO_VTOOL=1) path="$M/bin:$PATH" ;; # vtool is missing (older Xcode command line tools)
+      ROOT=*) root="${1#ROOT=}" ;;       # another DMG content
+      *) envs+=("$1") ;;
+    esac
+    shift
+  done
+  shift
+  rm -rf "$M/state"; mkdir -p "$M/state" "$run/home" "$run/tmp"
+  env PATH="$path" HOME="$run/home" RUNNER_TEMP="$run/tmp" STUB_STATE="$M/state" \
+    STUB_DMG_ROOT="$root" ${envs[@]+"${envs[@]}"} bash "$MAC" "$@"
+}
+# mac_expect <description> <expected exit code> <expected output substring> [VAR=value...] -- <args...>
+mac_expect() { local d="$1" c="$2" n="$3"; shift 3; expect "$d" "$c" "$n" mac "$@"; }
+DMG="$M/TableMax_1.2.3_universal.dmg"
+
+expect "macOS smoke: no argument prints usage" 2 "Usage:" mac --
+expect "macOS smoke: a version that is not x.y.z prints usage" 2 "Usage:" mac -- "$DMG" v1.2
+expect "macOS smoke: seconds that are not a number print usage" 2 "Usage:" mac -- "$DMG" 1.2.3 soon
+expect "macOS smoke: zero seconds print usage" 2 "Usage:" mac -- "$DMG" 1.2.3 0
+mac_expect "macOS smoke: refuses to run anywhere but macOS" 1 "FAIL this smoke test runs on macOS only" \
+  STUB_UNAME_S=Linux -- "$DMG" 1.2.3
+mac_expect "macOS smoke: a missing DMG fails" 1 "FAIL no such DMG" -- "$M/nope.dmg" 1.2.3
+mac_expect "macOS smoke: a DMG that does not attach fails (the fake DMG of smoke-macos)" 1 "FAIL hdiutil attach" \
+  -- "$M/empty.dmg" 1.2.3
+
+# The whole run, every check passing: static checks, Gatekeeper record, two launches.
+out="$(mac -- "$DMG" 1.2.3 1 "$M/shots/arm64.png" 2>&1)"; rc=$?
+missing=""
+for needle in "ok   TableMax_1.2.3_universal.dmg attached read-only" \
+  "ok   the DMG holds TableMax.app and the Applications link (-> /Applications), nothing else" \
+  "ok   CFBundleShortVersionString 1.2.3" "ok   CFBundleIdentifier io.github.cemoche.tablemax" \
+  "ok   LSMinimumSystemVersion 13.3" "ok   codesign --verify --deep --strict" "ok   signed ad hoc" \
+  "ok   universal executable: arm64 x86_64" "ok   two different slices" \
+  "ok   the arm64 slice needs macOS 13.3 or later (vtool)" "ok   the x86_64 slice needs macOS 13.3 or later (vtool)" \
+  "ok   the arm64 slice links 3 libraries, all under /System/Library or /usr/lib" \
+  "ok   the x86_64 slice has no LC_RPATH" "ok   no other Mach-O file in the bundle" \
+  "info designated requirement: cdhash H\"0123456789abcdef0123456789abcdef01234567\"" "info spctl --assess --type execute, the quarantined copy" \
+  "window shown" "ok   still running 1s after its window showed" "ok   screenshot $M/shots/arm64.png (1920x1080)" \
+  "after AppleScript quit" "ok   data written:" "ok   menu 'Quit TableMax'" \
+  "before close_gate's 2s fallback" "ok   first launch: the app's stdout and stderr go to the files the panic check reads (lsof)" \
+  "info macOS showed no window of the quarantined copy, and started no process of it" \
+  "info dialog on screen: CoreServicesUIAgent: “TableMax” Not Opened" \
+  "ok   the README's xattr -dr com.apple.quarantine removed the attribute" \
+  "ok   no crash report" "ok   no Rust panic" "ok   no window closed by close_gate's fallback"; do
+  [[ "$out" == *"$needle"* ]] || missing+=" [$needle]"
+done
+if [[ $rc -eq 0 && -z "$missing" && "$out" != *"FAIL"* && -s "$M/shots/arm64.png" ]]; then
+  ok "macOS smoke: a good DMG passes every check, with a screenshot"
+else
+  fail "macOS smoke: a good DMG passes every check, with a screenshot (exit $rc, missing:$missing; output: $out)"
+fi
+if [[ -z "$(cat "$M/state/app.pid" 2>/dev/null | xargs -r ps -o pid= -p 2>/dev/null)" ]]; then
+  ok "macOS smoke: no app process is left running"
+else
+  fail "macOS smoke: no app process is left running"
+fi
+
+# Each static check is a gate. A failed one stops the run before the app is started.
+mac_expect "macOS smoke: a wrong version fails (the wrong-version step of smoke-macos)" 1 \
+  "FAIL CFBundleShortVersionString is '1.2.3', expected '1.2.4'" -- "$DMG" 1.2.4 1
+mac_expect "macOS smoke: after a failed check the app is not started, and it says so" 1 \
+  "FAIL launch checks not run: 1 earlier check(s) failed" -- "$DMG" 1.2.4 1
+mac_expect "macOS smoke: a broken signature fails" 1 "FAIL codesign --verify --deep --strict" \
+  STUB_CODESIGN_VERIFY=1 -- "$DMG" 1.2.3 1
+mac_expect "macOS smoke: a signature that is not ad hoc fails" 1 "FAIL not signed ad hoc" \
+  STUB_CS_SIGNATURE=developer -- "$DMG" 1.2.3 1
+mac_expect "macOS smoke: another code signing identifier fails" 1 "FAIL code signing identifier is 'com.example.other'" \
+  STUB_CS_IDENTIFIER=com.example.other -- "$DMG" 1.2.3 1
+mac_expect "macOS smoke: an arm64-only executable fails" 1 "FAIL lipo -archs says 'arm64', expected arm64 and x86_64" \
+  STUB_LIPO_ARCHS=arm64 -- "$DMG" 1.2.3 1
+mac_expect "macOS smoke: one slice twice fails" 1 "FAIL the arm64 and x86_64 slices are the same bytes" \
+  STUB_SAME_SLICES=1 -- "$DMG" 1.2.3 1
+mac_expect "macOS smoke: a slice for an older macOS fails" 1 "FAIL the x86_64 slice needs macOS 10.12 (vtool), expected 13.3" \
+  STUB_MINOS_x86_64=10.12 -- "$DMG" 1.2.3 1
+mac_expect "macOS smoke: a slice for a newer macOS fails" 1 "FAIL the arm64 slice needs macOS 14.0 (vtool), expected 13.3" \
+  STUB_MINOS_arm64=14.0 -- "$DMG" 1.2.3 1
+mac_expect "macOS smoke: without vtool the minimum macOS comes from otool -l" 0 \
+  "ok   the x86_64 slice needs macOS 13.3 or later (otool)" NO_VTOOL=1 -- "$DMG" 1.2.3 1
+mac_expect "macOS smoke: no minimum macOS from vtool or otool fails (never skipped)" 1 \
+  "FAIL minimum macOS of the arm64 slice: neither vtool -show-build nor otool -l gave it" \
+  NO_VTOOL=1 STUB_OTOOL_NO_MINOS=1 -- "$DMG" 1.2.3 1
+mac_expect "macOS smoke: a homebrew library fails" 1 \
+  "FAIL the arm64 slice links /opt/homebrew/opt/openssl@3/lib/libssl.3.dylib, outside /System/Library and /usr/lib" \
+  STUB_OTOOL_EXTRA_LIB=/opt/homebrew/opt/openssl@3/lib/libssl.3.dylib -- "$DMG" 1.2.3 1
+mac_expect "macOS smoke: an @rpath library fails" 1 "FAIL the x86_64 slice links @rpath/libfoo.dylib, outside" \
+  STUB_OTOOL_EXTRA_LIB=@rpath/libfoo.dylib -- "$DMG" 1.2.3 1
+mac_expect "macOS smoke: otool -L listing no library fails (the check would be blind)" 1 \
+  "FAIL otool -L listed no library for the arm64 slice" STUB_OTOOL_NO_LIBS=1 -- "$DMG" 1.2.3 1
+mac_expect "macOS smoke: an LC_RPATH to the build machine fails" 1 \
+  "FAIL the arm64 slice has LC_RPATH /Users/runner/work/lib, outside /System/Library and /usr/lib" \
+  STUB_RPATH=/Users/runner/work/lib -- "$DMG" 1.2.3 1
+
+# What the DMG holds: the app and the Applications link, Finder's hidden files at most.
+variant() { # $1 = name: a copy of the good DMG content to change
+  rm -rf "$M/$1"; cp -a "$M/root" "$M/$1"; printf '%s' "$M/$1"
+}
+r="$(variant root-extra)"; : >"$r/README.txt"; : >"$r/.DS_Store"
+mac_expect "macOS smoke: a file next to the app in the DMG fails (Finder's .DS_Store is fine)" 1 \
+  "FAIL unexpected entries in the DMG: README.txt" ROOT="$r" -- "$DMG" 1.2.3 1
+r="$(variant root-hidden)"; : >"$r/.payload"
+mac_expect "macOS smoke: an unknown hidden file in the DMG fails" 1 "FAIL unexpected entries in the DMG: .payload" \
+  ROOT="$r" -- "$DMG" 1.2.3 1
+r="$(variant root-nolink)"; rm "$r/Applications"
+mac_expect "macOS smoke: a DMG without the Applications link fails" 1 \
+  "FAIL the DMG has no Applications link to /Applications" ROOT="$r" -- "$DMG" 1.2.3 1
+r="$(variant root-badlink)"; rm "$r/Applications"; ln -s /tmp "$r/Applications"
+mac_expect "macOS smoke: an Applications link elsewhere fails" 1 \
+  "FAIL the DMG has no Applications link to /Applications" ROOT="$r" -- "$DMG" 1.2.3 1
+r="$(variant root-noapp)"; rm -rf "$r/TableMax.app"
+mac_expect "macOS smoke: a DMG without TableMax.app fails" 1 "FAIL the DMG holds no TableMax.app" \
+  ROOT="$r" -- "$DMG" 1.2.3 1
+r="$(variant root-dylib)"; mkdir -p "$r/TableMax.app/Contents/Frameworks"
+printf '\317\372\355\376slice arm64\n' >"$r/TableMax.app/Contents/Frameworks/libssl.3.dylib"
+mac_expect "macOS smoke: a library bundled in the app fails" 1 \
+  "FAIL Mach-O files besides the executable: Contents/Frameworks/libssl.3.dylib" ROOT="$r" -- "$DMG" 1.2.3 1
+r="$(variant root-script)"; printf '#!/bin/sh\n' >"$r/TableMax.app/Contents/MacOS/tablemax"
+mac_expect "macOS smoke: an executable that is not Mach-O fails" 1 \
+  "FAIL Contents/MacOS/tablemax is not a Mach-O file" ROOT="$r" -- "$DMG" 1.2.3 1
+r="$(variant root-minos)"; sed -i 's/^LSMinimumSystemVersion=.*/LSMinimumSystemVersion=10.13/' "$r/TableMax.app/Contents/Info.plist"
+mac_expect "macOS smoke: Info.plist for another minimum macOS fails" 1 \
+  "FAIL LSMinimumSystemVersion is '10.13', expected 13.3" ROOT="$r" -- "$DMG" 1.2.3 1
+r="$(variant root-id)"; sed -i 's/^CFBundleIdentifier=.*/CFBundleIdentifier=com.example.other/' "$r/TableMax.app/Contents/Info.plist"
+mac_expect "macOS smoke: another bundle identifier fails" 1 \
+  "FAIL CFBundleIdentifier is 'com.example.other', expected 'io.github.cemoche.tablemax'" ROOT="$r" -- "$DMG" 1.2.3 1
+r="$(variant root-noexe)"; sed -i '/^CFBundleExecutable=/d' "$r/TableMax.app/Contents/Info.plist"
+mac_expect "macOS smoke: an Info.plist without CFBundleExecutable fails" 1 \
+  "FAIL CFBundleExecutable '' is not an executable file in Contents/MacOS" ROOT="$r" -- "$DMG" 1.2.3 1
+mac_expect "macOS smoke: the README's quarantine removal is checked" 1 \
+  "FAIL xattr -dr com.apple.quarantine (exit 0) left the attribute on" STUB_XATTR_KEEPS=1 -- "$DMG" 1.2.3 1
+
+# Launch checks.
+mac_expect "macOS smoke: an app that exits at once fails and shows its output" 1 \
+  "dyld: Library not loaded" STUB_APP_EXIT=1 -- "$DMG" 1.2.3 1
+out="$(mac STUB_APP_PANIC=1 STUB_APP_CRASH_REPORT=1 STUB_SCREENCAPTURE_FAIL=1 -- "$DMG" 1.2.3 1 "$M/shots/x.png" 2>&1)"; rc=$?
+if [[ $rc -eq 1 && "$out" == *"FAIL crash report of the app: "*"tablemax-2026-12-09-120000.ips"* \
+   && "$out" == *"FAIL Rust panic in the app's output: "*"panicked at src/lib.rs:1:1:"* \
+   && "$out" == *"FAIL screenshot: screencapture exited with 1"* ]]; then
+  ok "macOS smoke: a crash report, a panic in the output and a failed screenshot each fail"
+else
+  fail "macOS smoke: a crash report, a panic in the output and a failed screenshot each fail (exit $rc, output: $out)"
+fi
+mac_expect "macOS smoke: output that does not reach the files the panic check reads fails" 1 \
+  "FAIL first launch: the app's stdout and stderr are '/dev/null' and '/dev/null' (lsof)" STUB_LSOF_DEVNULL=1 -- "$DMG" 1.2.3 1
+mac_expect "macOS smoke: a window closed by close_gate's fallback fails" 1 \
+  "FAIL close_gate's fallback closed a window: tablemax: window \"main\" did not answer its close request within 2s, closed by the fallback" \
+  STUB_APP_FALLBACK=1 -- "$DMG" 1.2.3 1
+mac_expect "macOS smoke: a menu Quit that waits for close_gate's fallback fails" 1 \
+  "at or past close_gate's 2s fallback" STUB_MENU_QUIT_DELAY=2.3 -- "$DMG" 1.2.3 1
+
+# Version comparison (minimum macOS): dotted numbers, missing parts are 0.
+veq() { (source "$MAC" && version_eq "$1" "$2"); }
+for pair in "13.3 13.3" "13.3 13.3.0" "13.3.0 13.3" "13 13.0.0" "13.03 13.3"; do
+  if veq $pair; then ok "macOS smoke: version_eq $pair"; else fail "macOS smoke: version_eq $pair"; fi
+done
+for pair in "13.3 13.30" "13.3 14.3" "11.0 13.3" "13.3 13.3.1" "13.3 13.3-beta" "13.3 13." "x 13.3"; do
+  if veq $pair; then fail "macOS smoke: not version_eq $pair"; else ok "macOS smoke: not version_eq $pair"; fi
+done
+
+# The script's expectations are the shipped configuration's.
+if grep -q 'closed by the fallback' "$ROOT/src-tauri/src/close_gate.rs"; then
+  ok "release-smoke-macos.sh looks for a line close_gate.rs still prints ('closed by the fallback')"
+else
+  fail "release-smoke-macos.sh looks for a line close_gate.rs still prints ('closed by the fallback')"
+fi
+conf="$ROOT/src-tauri/tauri.macos.conf.json"
+const() { sed -n -e "s/^$1=\"\([^\"]*\)\".*/\1/p" -e "s/^$1=\([^\" ][^ ]*\).*/\1/p" "$MAC"; }
+if [[ "$(jq -c '.bundle.targets' "$conf")" == '["app","dmg"]' && "$(jq -r '.bundle.macOS.signingIdentity' "$conf")" == - \
+   && "$(jq -r '.bundle.macOS.minimumSystemVersion' "$conf")" == 13.3 ]]; then
+  ok "tauri.macos.conf.json: app + dmg, ad hoc signature, macOS 13.3"
+else
+  fail "tauri.macos.conf.json: app + dmg, ad hoc signature, macOS 13.3 (bundle: $(jq -c .bundle "$conf"))"
+fi
+for pair in "MIN_MACOS:$(jq -r '.bundle.macOS.minimumSystemVersion' "$conf")" \
+  "IDENTIFIER:$(jq -r .identifier "$ROOT/src-tauri/tauri.conf.json")" \
+  "PRODUCT:$(jq -r .productName "$ROOT/src-tauri/tauri.conf.json")" \
+  "QUIT_ITEM:$(jq -r .labels.quit "$ROOT/src/lib/macos-menu.json")" \
+  "CLOSE_FALLBACK:$(sed -n 's/^pub const CLOSE_FALLBACK: Duration = Duration::from_secs(\([0-9]*\));/\1/p' "$ROOT/src-tauri/src/close_gate.rs")"; do
+  name="${pair%%:*}" want="${pair#*:}"
+  if [[ -n "$want" && "$(const "$name")" == "$want" ]]; then ok "release-smoke-macos.sh $name is the shipped '$want'"; else
+    fail "release-smoke-macos.sh $name is '$(const "$name")', the shipped value is '$want'"
+  fi
+done
 
 echo
 if [[ $failures -eq 0 ]]; then echo "all release script tests passed"; else
