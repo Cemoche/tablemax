@@ -14,15 +14,18 @@ import {
   capabilitiesOf,
   paneActiveTabId,
   sqlDialect,
+  useQueryTabKind,
   useWorkspaces,
 } from "../../stores/workspaces";
 import { BoardTab } from "../boards/BoardTab";
+import { RedisConsoleTab } from "../console/RedisConsoleTab";
 import { DiagramTab } from "../diagram/DiagramTab";
 import { QueryTab } from "../editor/QueryTab";
 import { TableDataTab } from "../grid/TableDataTab";
 import { KeyTab } from "../keys/KeyTab";
 import { ProcessListDialog } from "../processes/ProcessListDialog";
 import { Sidebar, useSidebarShortcuts } from "../sidebar/Sidebar";
+import { UsersDialog } from "../users/UsersDialog";
 import { focusActiveTab, inUnfocusedPane } from "./focusActiveTab";
 import { KeepViewOnReorder, usePaneSlots } from "./paneSlots";
 import { PaneView } from "./PaneView";
@@ -61,6 +64,7 @@ function useGotoTab(wsId: string, n: number) {
 }
 
 export function TabContent({ workspace, tab }: { workspace: Workspace; tab: Tab }) {
+  const queryKind = useQueryTabKind(workspace);
   // A key-value workspace (Redis): a table tab is a key's tab (spec R3), whatever the dialect.
   if (tab.kind === "table" && capabilitiesOf(workspace).keyValue) {
     return <KeyTab workspaceId={workspace.id} tabId={tab.id} object={tab.object} />;
@@ -77,6 +81,11 @@ export function TabContent({ workspace, tab }: { workspace: Workspace; tab: Tab 
   }
   if (tab.kind === "board") return <BoardTab workspace={workspace} tab={tab} />;
   if (tab.kind === "diagram") return <DiagramTab workspace={workspace} tab={tab} />;
+  // A key-value workspace (Redis): its query tab is the command console (Redis spec R20),
+  // behind the experimental flag (`queryTabKind`). Without it nothing stands in: never the
+  // SQL editor on a connection without SQL.
+  if (queryKind === "console") return <RedisConsoleTab workspace={workspace} tab={tab} />;
+  if (queryKind === null && capabilitiesOf(workspace).keyValue) return null;
   return <QueryTab workspace={workspace} tab={tab} />;
 }
 
@@ -134,7 +143,10 @@ export function WorkspaceView({ workspace, connectError = null }: Props) {
   const { id, activeTabId, split } = workspace;
   const active = workspace.tabs.find((t) => t.id === activeTabId) ?? null;
   const newTabShortcut = useEffectiveShortcut("query.new");
-  const { sqlEditor, processes } = capabilitiesOf(workspace);
+  const { processes } = capabilitiesOf(workspace);
+  // A query tab is a SQL editor, or the command console of a key-value workspace.
+  const queryKind = useQueryTabKind(workspace);
+  const queryTabs = queryKind !== null;
 
   // A restored workspace has a placeholder id until it connects: nothing below may
   // reach the backend with it.
@@ -144,11 +156,11 @@ export function WorkspaceView({ workspace, connectError = null }: Props) {
   useTabShortcuts(id);
   useNavigationShortcuts(id, true);
   useAction("query.new", () => {
-    if (sqlEditor) openQueryTab(id);
+    if (queryTabs) openQueryTab(id);
   });
   // Ctrl+E (TablePlus ⌘E): the SQL editor, in a new SQL tab like the toolbar's SQL button.
   useAction("editor.open", () => {
-    if (sqlEditor) openQueryTab(id);
+    if (queryTabs) openQueryTab(id);
   });
   useAction("tab.close", () => {
     if (activeTabId) closeTab(id, activeTabId);
@@ -220,6 +232,32 @@ export function WorkspaceView({ workspace, connectError = null }: Props) {
   const layout = split ? split.direction : "closed";
   const [heard, setHeard] = useState({ layout, text: "" });
   if (heard.layout !== layout) setHeard({ layout, text: strings.workspace.splitAnnounce[layout] });
+  // Users and Privileges of this workspace's server (user management plan, Task 5): one dialog
+  // for the workspace, whatever its panes show, opened by the palette's action through the
+  // chrome store. Only on a connected workspace whose connection reads users: the palette
+  // lists the action only while this view offers it (`usersHost`), a request for another
+  // workspace or made before this view mounted does nothing, and the dialog goes with the
+  // connection. Closing gives the focus back to what had it (the dialog's `useModalFocus`).
+  const canShowUsers = connected && capabilitiesOf(workspace).users === true;
+  const [usersOpen, setUsersOpen] = useState(false);
+  useEffect(() => {
+    if (!canShowUsers) {
+      setUsersOpen(false);
+      return;
+    }
+    useChrome.getState().setUsersHost(id, true);
+    return () => useChrome.getState().setUsersHost(id, false);
+  }, [canShowUsers, id]);
+  const usersRequest = useChrome((s) => s.usersRequest);
+  useOnRequest(usersRequest?.seq ?? 0, () => {
+    if (!canShowUsers || usersRequest?.workspaceId !== id) return;
+    // The palette that asked has closed, its field gone, and the focus is nowhere: the focused
+    // pane's content (the pane that had the focus when the palette opened) takes it first, so
+    // the dialog has an opener to give the focus back to.
+    const el = document.activeElement;
+    if (!el || el === document.body) focusActiveTab();
+    setUsersOpen(true);
+  });
 
   /** What a pane shows: its active tab's content, or what stands in for it (one Reconnect, in the first pane). */
   const body = (pane: PaneIndex) => {
@@ -229,7 +267,11 @@ export function WorkspaceView({ workspace, connectError = null }: Props) {
     return (
       <div className="p-5">
         <p>{strings.workspace.noTabs}</p>
-        {sqlEditor && <p className="text-muted">{strings.workspace.noTabsHint(formatShortcut(newTabShortcut))}</p>}
+        {queryTabs && (
+          <p className="text-muted">
+            {(queryKind === "console" ? strings.console.noTabsHint : strings.workspace.noTabsHint)(formatShortcut(newTabShortcut))}
+          </p>
+        )}
       </div>
     );
   };
@@ -287,6 +329,7 @@ export function WorkspaceView({ workspace, connectError = null }: Props) {
         </div>
         <KeepViewOnReorder order={slots.join("")} root={splitBox} />
         <TabSwitcher workspace={workspace} />
+        {usersOpen && canShowUsers && <UsersDialog workspace={workspace} onClose={() => setUsersOpen(false)} />}
         {/* aria-live, not a second role="status": the workspace's notice is its status region. */}
         <span aria-live="polite" aria-atomic="true" data-split-announce="" className="sr-only">
           {heard.text}
