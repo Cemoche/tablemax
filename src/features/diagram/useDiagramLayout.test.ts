@@ -6,7 +6,7 @@ import type { LayoutInput, LayoutResult } from "./layout";
 import { buildModel, type Measure } from "./model";
 import { runLayout } from "./runLayout";
 import type { DiagramModel } from "./types";
-import { layoutInput, MEASURE_SLICE, sizesOf, useDiagramLayout } from "./useDiagramLayout";
+import { layoutInput, MEASURE_SLICE, mergePositions, type SavedPlaces, sizesOf, useDiagramLayout } from "./useDiagramLayout";
 
 vi.mock("./runLayout");
 
@@ -267,4 +267,137 @@ test("cancel_while_measuring_never_starts_the_layout", async () => {
   other.unmount();
   await act(async () => void vi.runAllTimers());
   expect(runLayout).not.toHaveBeenCalled();
+});
+
+// ---- Saved positions (Task 10) ----
+
+const points = (o: Record<string, [number, number]>): Record<string, { x: number; y: number }> => {
+  const out = Object.create(null) as Record<string, { x: number; y: number }>;
+  for (const [k, [x, y]] of Object.entries(o)) out[k] = { x, y };
+  return out;
+};
+const savedOf = (o: Record<string, [number, number]>, over: Partial<SavedPlaces> = {}): SavedPlaces => ({
+  positions: points(o),
+  viewport: { x: 5, y: 6, zoom: 0.5 },
+  recheck: false,
+  ...over,
+});
+const hookWith = (model: DiagramModel, saved: () => SavedPlaces | null) =>
+  renderHook(({ m }) => useDiagramLayout(m, "d1", FONTS, measure, saved), { initialProps: { m: model } });
+const overlaps = (
+  a: { x: number; y: number; w: number; h: number },
+  b: { x: number; y: number; w: number; h: number },
+) => a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
+
+test("saved_positions_skip_the_full_layout", async () => {
+  const model = buildModel(graph(["orders", "users"]), { keysOnly: false });
+  const view = hookWith(model, () => savedOf({ orders: [10, 20], users: [900, 20] }));
+  await act(async () => {});
+  // No worker, no cancel to offer: the boxes were measured and the saved places used.
+  expect(runs).toHaveLength(0);
+  expect(view.result.current).toMatchObject({ laying: false, failed: false, cancelled: false });
+  expect(view.result.current.positions).toEqual({ orders: { x: 10, y: 20 }, users: { x: 900, y: 20 } });
+  const entry = useDiagramViews.getState().getView("d1");
+  // The saved view is the one shown, not a fit; nothing to announce.
+  expect(entry.viewport).toEqual({ x: 5, y: 6, zoom: 0.5 });
+  expect(entry.layout?.notice ?? null).toBeNull();
+});
+
+test("new_tables_are_placed_without_overlap_and_announced", async () => {
+  const model = buildModel(graph(["orders", "users", "lines", "zeta"]), { keysOnly: false });
+  const view = hookWith(model, () => savedOf({ orders: [0, 0], users: [500, 0] }));
+  await act(async () => {});
+  expect(runs).toHaveLength(0);
+  const { positions, sizes } = view.result.current;
+  expect(positions!.orders).toEqual({ x: 0, y: 0 });
+  const rect = (id: string) => ({ ...positions![id], ...sizes.get(id)! });
+  const ids = Object.keys(positions!);
+  expect(ids.sort()).toEqual(["lines", "orders", "users", "zeta"]);
+  for (const a of ids) for (const b of ids) if (a < b) expect(overlaps(rect(a), rect(b))).toBe(false);
+  // Right of what was saved, and said once (by the entry the tab reads then clears).
+  expect(positions!.lines.x).toBeGreaterThan(rect("users").x + rect("users").w);
+  expect(useDiagramViews.getState().getView("d1").layout?.notice).toEqual({ placed: 2, separated: 0 });
+});
+
+test("dropped_tables_are_forgotten", async () => {
+  const model = buildModel(graph(["orders", "users"]), { keysOnly: false });
+  const view = hookWith(model, () => savedOf({ orders: [0, 0], users: [500, 0], gone: [900, 0] }));
+  await act(async () => {});
+  expect(Object.keys(view.result.current.positions!).sort()).toEqual(["orders", "users"]);
+  const sizes = sizesOf(model, FONTS, measure);
+  expect(mergePositions(points({ a: [0, 0], b: [1, 1] }), sizes, ["a"]).dropped).toEqual(["b"]);
+});
+
+test("a_saved_layout_of_other_tables_is_laid_out_in_full", async () => {
+  const model = buildModel(graph(["orders", "users"]), { keysOnly: false });
+  hookWith(model, () => savedOf({ nothing: [0, 0], here: [1, 1] }));
+  await act(async () => {});
+  expect(runs).toHaveLength(1);
+});
+
+test("saved_places_of_the_other_keys_only_mode_are_re_placed_where_boxes_collide", async () => {
+  const g = graph(["orders", "users"]);
+  const full = buildModel(g, { keysOnly: false });
+  const sizes = sizesOf(full, FONTS, measure);
+  const h = sizes.get("orders")!.h;
+  // Placed one under the other, tightly, for the small boxes of "Keys only": now they collide.
+  const saved = points({ orders: [0, 0], users: [0, 40] });
+  expect(h).toBeGreaterThan(40);
+  const merged = mergePositions(saved, sizes, ["orders", "users"], true);
+  expect(merged.separated).toEqual(["users"]);
+  expect(merged.positions.orders).toEqual({ x: 0, y: 0 });
+  const a = { ...merged.positions.orders, ...sizes.get("orders")! };
+  const b = { ...merged.positions.users, ...sizes.get("users")! };
+  expect(overlaps(a, b)).toBe(false);
+  // Same mode: the user's choice stands, even a deliberate overlap.
+  expect(mergePositions(saved, sizes, ["orders", "users"], false).positions.users).toEqual({ x: 0, y: 40 });
+  // Through the hook, said once.
+  hookWith(full, () => savedOf({ orders: [0, 0], users: [0, 40] }, { recheck: true }));
+  await act(async () => {});
+  expect(useDiagramViews.getState().getView("d1").layout?.notice).toEqual({ placed: 0, separated: 1 });
+});
+
+test("names_that_are_object_members_merge_correctly", () => {
+  const sizes = new Map([["__proto__", { w: 160, h: 50 }], ["constructor", { w: 160, h: 50 }], ["new", { w: 160, h: 50 }]]);
+  const saved = JSON.parse('{"__proto__":[0,0],"constructor":[300,0]}') as Record<string, [number, number]>;
+  const merged = mergePositions(points(saved), sizes, [
+    "__proto__",
+    "constructor",
+    "new",
+  ]);
+  expect(Object.getPrototypeOf(merged.positions)).toBeNull();
+  expect(merged.positions.constructor).toEqual({ x: 300, y: 0 });
+  expect(merged.placed).toEqual(["new"]);
+});
+
+test("a_cancel_while_measuring_a_saved_layout_stays_coherent", async () => {
+  vi.useFakeTimers();
+  const model = bigModel(MEASURE_SLICE * 2 + 1);
+  const saved = savedOf(Object.fromEntries(model.nodes.map((n, i) => [n.id, [i * 5, 0] as [number, number]])));
+  const view = hookWith(model, () => saved);
+  expect(view.result.current.laying).toBe(true);
+  act(() => view.result.current.cancel());
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(50);
+  });
+  expect(view.result.current).toMatchObject({ cancelled: true, laying: false, positions: null });
+  expect(runs).toHaveLength(0);
+  // Retry uses the saved places again, no worker.
+  act(() => view.result.current.retry());
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(50);
+  });
+  expect(view.result.current.positions).not.toBeNull();
+  expect(runs).toHaveLength(0);
+});
+
+test("another_tab_saving_the_same_schema_does_not_lay_this_one_out_again", async () => {
+  const model = buildModel(graph(["orders", "users"]), { keysOnly: false });
+  let saved = savedOf({ orders: [0, 0], users: [500, 0] });
+  const view = hookWith(model, () => saved);
+  await act(async () => {});
+  const before = view.result.current.positions;
+  saved = savedOf({ orders: [7, 7], users: [8, 8] });
+  view.rerender({ m: model });
+  expect(view.result.current.positions).toBe(before);
 });

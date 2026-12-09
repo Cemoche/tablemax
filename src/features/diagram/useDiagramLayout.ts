@@ -3,8 +3,10 @@ import { type DiagramLayoutEntry, useDiagramViews } from "../../stores/diagramVi
 import type { LayoutInput } from "./layout";
 import { measure as appMeasure } from "./measureText";
 import { type DiagramFonts, type Measure, nodeSize } from "./model";
+import { placeBeside } from "./layout";
+import { HEADER_H, MIN_W } from "./metrics";
 import { runLayout } from "./runLayout";
-import type { DiagramModel, Point, Size } from "./types";
+import type { DiagramModel, Point, Size, Viewport } from "./types";
 
 export interface DiagramLayout {
   /** Box sizes by table id (empty until laid out). */
@@ -21,6 +23,76 @@ export interface DiagramLayout {
   cancel: () => void;
   /** Runs the layout again after a failure or a cancel. */
   retry: () => void;
+}
+
+/** What a saved layout gives a run (`stores/diagramLayouts`): positions, the view, and whether the boxes may differ. */
+export interface SavedPlaces {
+  /** By table id, on an object without a prototype. */
+  positions: Record<string, Point>;
+  /** Null: fit the diagram. */
+  viewport: Viewport | null;
+  /** The positions were made for other boxes ("Keys only" the other way): check them for overlaps. */
+  recheck: boolean;
+}
+
+export interface MergedPositions {
+  /** Every id of the model, on an object without a prototype. */
+  positions: Record<string, Point>;
+  /** Tables the saved layout did not know, placed beside it. */
+  placed: string[];
+  /** Saved tables that overlapped another with the boxes as they are now, placed beside it. */
+  separated: string[];
+  /** Saved tables the model no longer has (forgotten). */
+  dropped: string[];
+}
+
+type Rect = { x: number; y: number; w: number; h: number };
+
+/**
+ * The saved places for `ids`: saved tables keep theirs, new ones (and, with `recheck`, the
+ * ones that now overlap another) are placed in columns right of the rest by `placeBeside`
+ * (the decision for "Keys only": one saved set, collisions re-placed; moves made in the
+ * other mode are not lost except where the boxes now collide), tables gone are dropped.
+ */
+export function mergePositions(
+  saved: Readonly<Record<string, Point>>,
+  sizes: ReadonlyMap<string, Size>,
+  ids: readonly string[],
+  recheck = false,
+): MergedPositions {
+  const known = new Set(Object.keys(saved));
+  const wanted = new Set(ids);
+  const sizeOf = (id: string): Size => sizes.get(id) ?? { w: MIN_W, h: HEADER_H };
+  const dropped = [...known].filter((id) => !wanted.has(id));
+  const placed = ids.filter((id) => !known.has(id));
+  let fixedIds = ids.filter((id) => known.has(id));
+  const separated: string[] = [];
+  if (recheck) {
+    const rect = (id: string): Rect => ({ ...saved[id], ...sizeOf(id) });
+    const order = [...fixedIds].sort((a, b) => saved[a].y - saved[b].y || saved[a].x - saved[b].x || (a < b ? -1 : 1));
+    const kept: Rect[] = [];
+    const keptIds: string[] = [];
+    for (const id of order) {
+      const r = rect(id);
+      const hit = kept.some((k) => r.x < k.x + k.w && k.x < r.x + r.w && r.y < k.y + k.h && k.y < r.y + r.h);
+      if (hit) separated.push(id);
+      else {
+        kept.push(r);
+        keptIds.push(id);
+      }
+    }
+    fixedIds = keptIds;
+  }
+  const out = Object.create(null) as Record<string, Point>;
+  const fixed = Object.create(null) as Record<string, Rect>;
+  for (const id of fixedIds) {
+    out[id] = { x: saved[id].x, y: saved[id].y };
+    fixed[id] = { ...out[id], ...sizeOf(id) };
+  }
+  const extra = [...placed, ...separated].map((id) => ({ id, ...sizeOf(id) }));
+  const beside = extra.length > 0 ? placeBeside(fixed, extra) : {};
+  for (const e of extra) out[e.id] = { x: beside[e.id].x, y: beside[e.id].y };
+  return { positions: out, placed, separated, dropped };
 }
 
 const NO_SIZES: Map<string, Size> = new Map();
@@ -96,6 +168,7 @@ export function useDiagramLayout(
   tabId: string,
   fonts: DiagramFonts,
   measure: Measure = appMeasure,
+  savedAt?: () => SavedPlaces | null,
 ): DiagramLayout {
   const key = fontsKey(fonts);
   const entry = useDiagramViews((s) => s.views.get(tabId)?.layout ?? null);
@@ -110,6 +183,10 @@ export function useDiagramLayout(
   fontsRef.current = fonts;
   const measureRef = useRef(measure);
   measureRef.current = measure;
+  // Read when a run needs it (not a reason to run again: another tab saving the same schema
+  // leaves this tab's live layout alone).
+  const savedRef = useRef(savedAt);
+  savedRef.current = savedAt;
 
   useEffect(() => {
     if (!model || !needed) return;
@@ -131,7 +208,27 @@ export function useDiagramLayout(
       const end = Math.min(model.nodes.length, start + MEASURE_SLICE);
       measureSlice(sizes, model, start, end, fontsNow, measureNow);
       if (end < model.nodes.length) timer = setTimeout(() => measureFrom(end), 0);
-      else layOut();
+      else if (!fromSaved()) layOut();
+    };
+    const finish = (positions: Record<string, Point>, viewport: Viewport | null, notice: DiagramLayoutEntry["notice"]) => {
+      running.current = null;
+      useDiagramViews.getState().setView(tabId, { layout: { model, fonts: key, sizes, positions, notice }, viewport });
+    };
+    // Saved places skip the worker: nothing is left to cancel once the boxes are measured.
+    const fromSaved = (): boolean => {
+      const saved = savedRef.current?.() ?? null;
+      if (!saved) return false;
+      const ids = model.nodes.map((n) => n.id);
+      const merged = mergePositions(saved.positions, sizes, ids, saved.recheck);
+      // Nothing of it is in this diagram (another schema's tables under the same name): lay it out.
+      if (merged.placed.length === ids.length && ids.length > 0) return false;
+      const count = merged.placed.length + merged.separated.length;
+      finish(
+        merged.positions,
+        saved.viewport,
+        count > 0 ? { placed: merged.placed.length, separated: merged.separated.length } : null,
+      );
+      return true;
     };
     const layOut = () =>
       runLayout(layoutInput(model, sizes), signal).then(

@@ -7,6 +7,13 @@ import { TIP_ATTR, TIP_KEY_ATTR, TIP_OVERFLOW_ATTR } from "../../lib/tooltip";
 import type { Capabilities, SchemaGraph } from "../../lib/types";
 import { useChrome } from "../../stores/chrome";
 import { useDiagramGraphs } from "../../stores/diagramGraphs";
+import {
+  DIAGRAM_LAYOUT_SAVE_MS,
+  DIAGRAM_LAYOUTS_KEY,
+  diagramLayoutKey,
+  flushDiagramLayouts,
+  useDiagramLayouts,
+} from "../../stores/diagramLayouts";
 import { useDiagramViews } from "../../stores/diagramViews";
 import { DEFAULT_SETTINGS, useSettings } from "../../stores/settings";
 import {
@@ -44,6 +51,7 @@ vi.mock("./scene", async (importOriginal) => {
 
 const S = strings.diagram.tab;
 const C = strings.diagram.canvas;
+const L = strings.diagram.layout;
 const DIAGRAMS: Capabilities = { ...sqlCapabilities("postgres"), diagrams: true };
 const TAB: DiagramTabData = { id: "d1", kind: "diagram", title: S.title("public"), schema: "public" };
 
@@ -115,6 +123,9 @@ beforeEach(() => {
   useChrome.setState(useChrome.getInitialState());
   useDiagramGraphs.setState({ tabs: {} });
   useDiagramViews.setState({ views: new Map() });
+  useDiagramLayouts.setState({ layouts: new Map() });
+  flushDiagramLayouts();
+  localStorage.clear();
   let n = 0;
   vi.mocked(ipc.sqlSessionOpen).mockImplementation(async () => `s${++n}`);
   vi.mocked(ipc.schemaGraph).mockResolvedValue(graph(12, 5));
@@ -578,4 +589,180 @@ test("the_model_is_built_once_per_graph_and_keys_only_choice", async () => {
   await userEvent.setup().click(button(C.keysOnly));
   await waitFor(() => expect(button(C.keysOnly)).toHaveAttribute("aria-pressed", "false"));
   expect(buildModel).toHaveBeenCalledTimes(2);
+});
+
+// ---- Saved positions and Reset layout (Task 10) ----
+
+const KEY = diagramLayoutKey("c1", "app", "public");
+
+/** Drags `id` by (dx, dy) screen pixels with `moves` pointer events, then drops it. */
+function drag(id: string, dx: number, dy: number, moves = 100) {
+  const start = headerOf(id);
+  const at = (i: number) => ({
+    clientX: start.x + (dx * i) / moves,
+    clientY: start.y + (dy * i) / moves,
+    pointerId: 1,
+    button: 0,
+    buttons: 1,
+  });
+  fireEvent.pointerDown(area(), at(0));
+  for (let i = 1; i <= moves; i++) fireEvent.pointerMove(area(), at(i));
+  frame();
+  fireEvent.pointerUp(area(), { ...at(moves), buttons: 0 });
+}
+
+const saved = () => JSON.parse(localStorage.getItem(DIAGRAM_LAYOUTS_KEY) ?? "null");
+
+test("nothing_is_saved_until_a_table_is_moved_then_one_write_after_the_drop", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  onTestFinished(() => {
+    vi.useRealTimers();
+  });
+  const set = vi.spyOn(Storage.prototype, "setItem");
+  render(<DiagramTab workspace={ws()} tab={TAB} />);
+  await vi.waitFor(() => expect(area()).toBeInTheDocument());
+  frame();
+  // Viewing, zooming and panning save nothing for a diagram nobody moved.
+  fireEvent.wheel(area(), { deltaY: 40, clientX: 10, clientY: 10 });
+  await vi.advanceTimersByTimeAsync(2 * DIAGRAM_LAYOUT_SAVE_MS);
+  expect(set).not.toHaveBeenCalled();
+  expect(useDiagramLayouts.getState().get(KEY)).toBeUndefined();
+  // A 100-event drag: no write per move or frame, one after the drop.
+  drag("t3", 120, 80);
+  await vi.advanceTimersByTimeAsync(DIAGRAM_LAYOUT_SAVE_MS * 2);
+  expect(set).toHaveBeenCalledTimes(1);
+  const entry = saved().layouts[0];
+  expect(entry[0]).toBe(KEY);
+  expect(Object.keys(entry[1].positions)).toHaveLength(12);
+  expect(entry[1].keysOnly).toBe(false);
+});
+
+test("a_reopened_diagram_uses_the_saved_layout_and_view_without_a_layout_run", async () => {
+  const first = render(<DiagramTab workspace={ws()} tab={TAB} />);
+  await shown();
+  await userEvent.setup().click(button(C.zoomIn));
+  drag("t2", 60, 40, 10);
+  await userEvent.setup().click(button(C.zoomIn));
+  const positions = viewOf().layout!.positions;
+  const viewport = viewOf().viewport;
+  flushDiagramLayouts();
+  first.unmount();
+  // A restored session: nothing in memory but what was written.
+  useDiagramViews.setState({ views: new Map() });
+  useDiagramGraphs.setState({ tabs: {} });
+  useDiagramLayouts.setState({ layouts: (await import("../../stores/diagramLayouts")).loadDiagramLayouts() });
+  vi.mocked(runLayout).mockClear();
+  render(<DiagramTab workspace={ws()} tab={TAB} />);
+  await shown();
+  expect(runLayout).not.toHaveBeenCalled();
+  expect(viewOf().viewport?.zoom).toBeCloseTo(viewport!.zoom);
+  for (const id of Object.keys(positions)) {
+    expect(viewOf().layout!.positions[id].x).toBeCloseTo(positions[id].x, 0);
+    expect(viewOf().layout!.positions[id].y).toBeCloseTo(positions[id].y, 0);
+  }
+});
+
+test("reset_layout_forgets_and_lays_out_again", async () => {
+  const user = userEvent.setup();
+  render(<DiagramTab workspace={ws()} tab={TAB} />);
+  await shown();
+  const arranged = viewOf().layout!.positions;
+  drag("t2", 200, 150, 10);
+  expect(useDiagramLayouts.getState().get(KEY)).toBeDefined();
+  expect(runLayout).toHaveBeenCalledTimes(1);
+  await user.click(button(L.reset));
+  // The saved entry is gone, the full layout runs again and the view fits.
+  expect(useDiagramLayouts.getState().get(KEY)).toBeUndefined();
+  await waitFor(() => expect(area()).toBeInTheDocument());
+  expect(runLayout).toHaveBeenCalledTimes(2);
+  frame();
+  const after = viewOf().layout!.positions;
+  expect(after.t2).toEqual(arranged.t2);
+  expect(viewOf().viewport).not.toBeNull();
+  // The button, and so the focus, came back with the toolbar.
+  expect(button(L.reset)).toHaveFocus();
+  // A new write after the reset does not bring the old entry back.
+  flushDiagramLayouts();
+  expect(saved()?.layouts ?? []).toEqual([]);
+});
+
+test("a_refresh_that_reads_the_same_graph_keeps_the_moves_and_the_view", async () => {
+  const user = userEvent.setup();
+  render(<DiagramTab workspace={ws()} tab={TAB} />);
+  await shown();
+  drag("t2", 90, 60, 10);
+  await user.click(button(C.zoomIn));
+  const { layout, viewport } = viewOf();
+  vi.mocked(ipc.schemaGraph).mockResolvedValue(graph(12, 5));
+  await user.click(button(C.refresh));
+  await waitFor(() => expect(ipc.schemaGraph).toHaveBeenCalledTimes(2));
+  await waitFor(() => expect(area()).toBeInTheDocument());
+  expect(runLayout).toHaveBeenCalledTimes(1);
+  expect(viewOf().layout).toBe(layout);
+  expect(viewOf().viewport).toBe(viewport);
+});
+
+test("a_refresh_that_reads_a_new_table_places_it_beside_the_saved_layout_and_says_so_once", async () => {
+  const user = userEvent.setup();
+  render(<DiagramTab workspace={ws()} tab={TAB} />);
+  await shown();
+  drag("t2", 90, 60, 10);
+  const moved = { ...viewOf().layout!.positions.t2 };
+  const next = graph(13, 5);
+  vi.mocked(ipc.schemaGraph).mockResolvedValue(next);
+  vi.mocked(runLayout).mockClear();
+  await user.click(button(C.refresh));
+  await waitFor(() => expect(status()).toHaveTextContent(L.placed(1)));
+  // No full layout: the saved places, the moved table where it was left.
+  expect(runLayout).not.toHaveBeenCalled();
+  expect(viewOf().layout!.positions.t2.x).toBeCloseTo(moved.x, 0);
+  expect(Object.keys(viewOf().layout!.positions)).toHaveLength(13);
+  // Said once: a re-render does not repeat it as a new notice; the next change clears it.
+  expect(screen.getAllByRole("status")).toHaveLength(1);
+  drag("t3", 30, 30, 5);
+  expect(status()).not.toHaveTextContent(L.placed(1));
+});
+
+test("a_save_after_the_tab_closed_is_not_written_but_what_was_committed_is_kept", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  onTestFinished(() => {
+    vi.useRealTimers();
+  });
+  const view = render(<DiagramTab workspace={ws()} tab={TAB} />);
+  await vi.waitFor(() => expect(area()).toBeInTheDocument());
+  frame();
+  drag("t2", 40, 40, 5);
+  const before = useDiagramLayouts.getState().get(KEY)!;
+  // The tab closes (its view is dropped first), a wheel was still settling: its report as
+  // the canvas unmounts must not change the saved view.
+  fireEvent.wheel(area(), { deltaY: 40, clientX: 10, clientY: 10 });
+  useDiagramViews.getState().dropView("d1");
+  view.unmount();
+  expect(useDiagramLayouts.getState().get(KEY)).toBe(before);
+  // What the tab committed while it was open is written, once.
+  await vi.advanceTimersByTimeAsync(DIAGRAM_LAYOUT_SAVE_MS * 2);
+  expect(saved().layouts).toHaveLength(1);
+  // And a pagehide with a write waiting does not lose it.
+  useDiagramLayouts.getState().setPositions(KEY, { t0: { x: 1, y: 2 } });
+  window.dispatchEvent(new Event("pagehide"));
+  expect(saved().layouts[0][1].positions).toEqual({ t0: [1, 2] });
+});
+
+test("two_tabs_on_one_schema_share_the_saved_layout_and_keep_their_own_view", async () => {
+  const other: DiagramTabData = { ...TAB, id: "d2" };
+  const user = userEvent.setup();
+  const a = render(<DiagramTab workspace={ws()} tab={TAB} />);
+  await shown();
+  drag("t2", 100, 0, 5);
+  a.unmount();
+  render(<DiagramTab workspace={ws({ tabs: [TAB, other], activeTabId: "d2" })} tab={other} />);
+  await waitFor(() => expect(useDiagramViews.getState().getView("d2").layout).not.toBeNull());
+  // The second tab laid itself out from the first one's save, with its own live view.
+  expect(useDiagramViews.getState().getView("d2").layout!.positions.t2.x).toBeCloseTo(
+    useDiagramViews.getState().getView("d1").layout!.positions.t2.x,
+    0,
+  );
+  expect(useDiagramViews.getState().getView("d2")).not.toBe(useDiagramViews.getState().getView("d1"));
+  await user.click(button(C.zoomIn));
+  expect(useDiagramViews.getState().getView("d1").viewport).not.toBe(useDiagramViews.getState().getView("d2").viewport);
 });

@@ -72,6 +72,16 @@ export interface SchemaGraphRead {
   retry: () => void;
 }
 
+/**
+ * `next` as the tab keeps it: the graph it already had when the new read says the same (a
+ * Refresh of a schema that did not change), so its model, layout and view are found again.
+ */
+export function keepSameGraph(previous: SchemaGraph | null | undefined, next: SchemaGraph): SchemaGraph {
+  if (!previous || previous === next) return next;
+  if (previous.tables.length !== next.tables.length || previous.links.length !== next.links.length) return next;
+  return JSON.stringify(previous) === JSON.stringify(next) ? previous : next;
+}
+
 /** One read: its request id, and its session while this read is the one that must close it. */
 interface Read {
   id: number;
@@ -139,7 +149,8 @@ export function useSchemaGraph(
     const settle = (outcome: Pick<DiagramGraph, "error" | "cancelled"> & { graph?: SchemaGraph }) => {
       if (running.current?.id !== read.id) return;
       running.current = null;
-      const graph = outcome.graph ?? stored(tabId, key)?.graph ?? null;
+      const before = stored(tabId, key)?.graph ?? null;
+      const graph = outcome.graph ? keepSameGraph(before, outcome.graph) : before;
       useDiagramGraphs.getState().put(tabId, { key, graph, error: outcome.error, cancelled: outcome.cancelled });
       setReading(null);
     };
