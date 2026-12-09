@@ -57,6 +57,9 @@ use crate::driver::dml::{
 };
 use crate::driver::cancel::StatementCancel;
 use crate::driver::graph::SchemaGraph;
+use crate::driver::processes::{
+    self, KillAction, KillOutcome, KillOutcomeKind, KillStatement, KillTarget, ProcessList,
+};
 use crate::driver::meta::TableInfo;
 use crate::driver::mongo::bson_value::DocFormat;
 use crate::driver::mongo::query::{DocumentPage, DocumentQuery};
@@ -97,6 +100,10 @@ pub const COMMIT_ALREADY_RUNNING: &str = "a commit is already running in this wo
 pub const RECONNECT_DURING_COMMIT: &str = "a commit is running in this workspace";
 /// A grid commit, a second reconnect or a new SQL session while the workspace reconnects.
 pub const RECONNECT_RUNNING: &str = "the workspace is reconnecting";
+/// A transfer job asked for on one database while the workspace switched to another, and
+/// the first one cannot be reconnected to by name (`SessionManager::open_job_session_on`).
+pub const DATABASE_SWITCHED: &str =
+    "the workspace switched to another database meanwhile: start the transfer again";
 
 /// How often a pending cancel is re-sent while the statement is still running.
 pub const CANCEL_RESEND_INTERVAL: Duration = Duration::from_millis(100);
@@ -403,6 +410,9 @@ struct SqlSession {
     /// A metrics board session (`board_sessions.rs`): it only runs `board_query`, and
     /// nothing but `board_query`, `cancel` and `close_sql_session` reaches it.
     board: Option<board_sessions::BoardSession>,
+    /// Process List: what the last `processes_list` on this session read, the only
+    /// processes a kill through it may target. Short lock, never held across `.await`.
+    listed: Mutex<processes::Listed>,
 }
 
 impl SqlSession {
@@ -414,11 +424,16 @@ impl SqlSession {
             current: Mutex::new(None),
             resend_loops: AtomicUsize::new(0),
             board: None,
+            listed: Mutex::new(processes::Listed::default()),
         }
     }
 
     fn current(&self) -> MutexGuard<'_, Option<Arc<BatchCtl>>> {
         self.current.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn listed(&self) -> MutexGuard<'_, processes::Listed> {
+        self.listed.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
@@ -1814,7 +1829,7 @@ impl SessionManager {
     }
 
     /// The workspace's switched-to database (`None`: the connection's own).
-    fn workspace_database(&self, workspace_id: &str) -> AppResult<Option<String>> {
+    pub fn workspace_database(&self, workspace_id: &str) -> AppResult<Option<String>> {
         let st = self.state();
         let ws = st
             .workspaces
@@ -2394,12 +2409,62 @@ impl SessionManager {
     /// close after this check cancels the job.
     pub async fn open_job_session(&self, workspace_id: &str) -> AppResult<Arc<dyn Session>> {
         let session = self.connect_sql(workspace_id, None).await?;
+        self.keep_job_session(workspace_id, session, false).await
+    }
+
+    /// [`Self::open_job_session`] on the database the workspace was on when the job was
+    /// asked for (`database`, read with [`Self::workspace_database`] before the file dialog
+    /// opened): a database switch meanwhile does not move the job. `None` is the
+    /// connection's own database: named from its config when the workspace has switched
+    /// since; `Invalid` ([`DATABASE_SWITCHED`]) when that database has no name to reconnect
+    /// to, or the workspace switches while the job's connection opens.
+    pub async fn open_job_session_on(
+        &self,
+        workspace_id: &str,
+        database: Option<&str>,
+    ) -> AppResult<Arc<dyn Session>> {
+        let named = match database {
+            Some(db) => Some(db.to_string()),
+            None => {
+                let st = self.state();
+                let ws = st
+                    .workspaces
+                    .get(workspace_id)
+                    .ok_or_else(|| workspace_not_found(workspace_id))?;
+                match (&ws.database, &ws.config.database) {
+                    (None, _) => None,
+                    (Some(_), Some(own)) if !own.trim().is_empty() => Some(own.clone()),
+                    (Some(_), _) => {
+                        return Err(AppError::new(ErrorKind::Invalid, DATABASE_SWITCHED));
+                    }
+                }
+            }
+        };
+        let session = self.connect_sql(workspace_id, named.as_deref()).await?;
+        self.keep_job_session(workspace_id, session, named.is_none())
+            .await
+    }
+
+    /// The job's connection, unless the workspace was closed or began to reconnect while it
+    /// opened (it may have gone through the tunnel the reconnect closes), or, for a job on
+    /// the connection's own database (`own_database`), switched database meanwhile: then
+    /// the connection is closed and refused.
+    async fn keep_job_session(
+        &self,
+        workspace_id: &str,
+        session: Arc<dyn Session>,
+        own_database: bool,
+    ) -> AppResult<Arc<dyn Session>> {
         let refused = match self.state().workspaces.get(workspace_id) {
             // Closed while we were connecting: the job must not get a live connection.
             None => Some(workspace_not_found(workspace_id)),
             // It may have gone through the tunnel the reconnect is closing.
             Some(ws) if ws.reconnecting => {
                 Some(AppError::new(ErrorKind::Invalid, RECONNECT_RUNNING))
+            }
+            // It may have opened on the database the workspace switched to.
+            Some(ws) if own_database && ws.database.is_some() => {
+                Some(AppError::new(ErrorKind::Invalid, DATABASE_SWITCHED))
             }
             Some(_) => None,
         };
@@ -2662,6 +2727,239 @@ impl SessionManager {
     ) -> AppResult<SchemaGraph> {
         self.read_on_session(session_id, |s| async move { s.schema_graph(schema).await })
             .await
+    }
+}
+
+/// `processes_list` that the server did not answer within its limit
+/// ([`PROCESS_LIST_TIMEOUT`]): it was cancelled.
+pub const PROCESS_LIST_TIMED_OUT: &str =
+    "the server did not list its processes in time: the read was cancelled";
+/// A confirmed `processes_kill` that does not say which statements were confirmed.
+pub const KILL_APPROVAL_MISSING: &str =
+    "a confirmed kill must carry the statements that were confirmed";
+/// `processes_kill` whose statements are not the ones the call says were confirmed: other
+/// targets, another order, another action. Nothing was sent.
+pub const KILL_NOT_CONFIRMED: &str =
+    "the processes to kill are not the ones that were confirmed: nothing was sent";
+/// `processes_kill_sql` for a target the last list read on the session did not show.
+pub const KILL_TARGET_NOT_LISTED: &str =
+    "a selected process is not in the last process list read on this connection: refresh the list";
+/// A process list read gets this long before it is cancelled (a `pg_stat_activity` read can
+/// wait behind a lock on a catalog).
+pub const PROCESS_LIST_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The Process List (spec part A): commands on a dedicated SQL session the dialog opens
+/// with `sql_session_open` and closes with `sql_session_close`, never the browse
+/// connection. Nothing here reopens a session: after a lost connection or a workspace
+/// reconnect the dialog opens a new one, and a target is killable only through the
+/// session whose last list showed it ([`processes::Listed`]).
+impl SessionManager {
+    /// The server's processes, read on the dedicated SQL session `session_id` as its batch
+    /// (refused with `Invalid` while a call runs there, and a batch is refused meanwhile;
+    /// [`Self::cancel`] interrupts it). Cancelled past [`PROCESS_LIST_TIMEOUT`]
+    /// (`Query`, [`PROCESS_LIST_TIMED_OUT`]). No history, no safe mode (a read). What it
+    /// read is what a kill on this session may target. Server errors are cut to
+    /// `processes::MAX_ERROR_CHARS`.
+    pub async fn processes_list(&self, session_id: &str) -> AppResult<ProcessList> {
+        self.processes_list_within(session_id, PROCESS_LIST_TIMEOUT)
+            .await
+    }
+
+    async fn processes_list_within(
+        &self,
+        session_id: &str,
+        limit: Duration,
+    ) -> AppResult<ProcessList> {
+        let entry = self.sql_entry(session_id)?;
+        let (ctl, _end) = begin_batch(&entry).await?;
+        let cancelled = || AppError::new(ErrorKind::Cancelled, "query cancelled");
+        // In flight before the flag is read, as in `execute_batch`.
+        ctl.in_statement.store(true, SeqCst);
+        if ctl.cancel_requested.load(SeqCst) {
+            return Err(cancelled());
+        }
+        let timed_out = AtomicBool::new(false);
+        let read = async {
+            let read = processes::list(entry.session.as_ref()).await;
+            ctl.in_statement.store(false, SeqCst);
+            read
+        };
+        tokio::pin!(read);
+        let result = tokio::select! {
+            biased;
+            read = &mut read => read,
+            () = tokio::time::sleep(limit) => {
+                timed_out.store(true, SeqCst);
+                // Past the limit, the session's cancel, re-sent until the read returns: the
+                // read ends with an error and the session stays usable. The cancel loop is
+                // awaited to its end (it stops once the read returned, each cancel sent
+                // having completed), so none of it can land on the session's next call.
+                let (read, _) = tokio::join!(&mut read, request_cancel(&entry));
+                read
+            }
+        };
+        ctl.in_statement.store(false, SeqCst);
+        match result {
+            Ok(list) => {
+                *entry.listed() = processes::Listed::of(&list);
+                Ok(list)
+            }
+            Err(_) if timed_out.load(SeqCst) => {
+                Err(AppError::new(ErrorKind::Query, PROCESS_LIST_TIMED_OUT))
+            }
+            Err(_) if ctl.cancel_requested.load(SeqCst) => Err(cancelled()),
+            Err(e) => Err(AppError::new(e.kind, processes::bounded(&e.message))),
+        }
+    }
+
+    /// The exact statements [`Self::processes_kill`] would send for `targets` (one per
+    /// target, duplicates removed, in order) with what the confirmation shows about each
+    /// (`background`). Display only: nothing is sent, and it runs outside the session's
+    /// batch control (it answers while a list read is in flight). `Invalid` for the whole
+    /// call: a dialect without processes, no target, more than
+    /// `processes::MAX_KILL_TARGETS`, a target the statement cannot name, or one the last
+    /// list read on this session did not show ([`KILL_TARGET_NOT_LISTED`]).
+    pub async fn processes_kill_sql(
+        &self,
+        session_id: &str,
+        targets: &[KillTarget],
+        action: KillAction,
+    ) -> AppResult<Vec<KillStatement>> {
+        let entry = self.sql_entry(session_id)?;
+        let plan = processes::kill_plan(entry.session.dialect(), targets, action)?;
+        let listed = entry.listed();
+        plan.into_iter()
+            .map(|(target, sql)| {
+                let background = listed
+                    .background(&target)
+                    .ok_or_else(|| AppError::new(ErrorKind::Invalid, KILL_TARGET_NOT_LISTED))?;
+                Ok(KillStatement {
+                    id: target.id,
+                    sql,
+                    background,
+                })
+            })
+            .collect()
+    }
+
+    /// Kills `targets` on the dedicated SQL session `session_id`, each independently
+    /// (`processes::kill`: one outcome per target, duplicates removed). Before anything is
+    /// sent, in this order:
+    ///
+    /// - the request is checked (`processes::kill_plan`): `Invalid` for a dialect without
+    ///   processes, no target, too many, a target the statement cannot name;
+    /// - what runs is what was confirmed: `approved` holds the statements the user was
+    ///   shown (`processes_kill_sql`'s `sql`, in the same order, for exactly these
+    ///   targets). When it is given and the statements planned now differ, `Invalid`
+    ///   ([`KILL_NOT_CONFIRMED`]); a `confirmed` call must give it
+    ///   ([`KILL_APPROVAL_MISSING`]);
+    /// - safe mode: each target is a write (never `safety::classify`). Unless `confirmed`,
+    ///   a call the workspace's effective mode wants confirmed is refused with
+    ///   `ConfirmationRequired` (message: the target indices, `"0,1"`);
+    /// - the session's batch slot is taken (`Invalid` while a list read runs there);
+    ///   [`Self::cancel`] stops the run before the next kill.
+    ///
+    /// A target the last list read on this session did not show (same id and start) is
+    /// not sent (`NotSent`, `processes::NOT_LISTED`). One history entry per statement
+    /// sent (every outcome but `NotSent`, the "lost" ones included): the kill statement
+    /// and its error, never another session's text.
+    pub async fn processes_kill(
+        &self,
+        session_id: &str,
+        targets: &[KillTarget],
+        action: KillAction,
+        confirmed: bool,
+        approved: Option<&[String]>,
+    ) -> AppResult<Vec<KillOutcome>> {
+        let entry = self.sql_entry(session_id)?;
+        let plan = processes::kill_plan(entry.session.dialect(), targets, action)?;
+        let planned: Vec<&str> = plan.iter().map(|(_, sql)| sql.as_str()).collect();
+        if approved.is_some_and(|seen| seen != planned.as_slice()) {
+            return Err(AppError::new(ErrorKind::Invalid, KILL_NOT_CONFIRMED));
+        }
+        if confirmed {
+            if approved.is_none() {
+                return Err(AppError::new(ErrorKind::Invalid, KILL_APPROVAL_MISSING));
+            }
+        } else {
+            let mode = self.workspace_safe_mode(&entry.workspace_id).await?;
+            let classes = vec![safety::StatementClass::Write; plan.len()];
+            let pending = safety::needs_confirmation(mode, &classes);
+            if !pending.is_empty() {
+                let indices: Vec<String> = pending.iter().map(usize::to_string).collect();
+                return Err(AppError::new(
+                    ErrorKind::ConfirmationRequired,
+                    indices.join(","),
+                ));
+            }
+        }
+        let (ctl, _end) = begin_batch(&entry).await?;
+        ctl.in_statement.store(true, SeqCst);
+        if ctl.cancel_requested.load(SeqCst) {
+            ctl.in_statement.store(false, SeqCst);
+            return Err(AppError::new(ErrorKind::Cancelled, "query cancelled"));
+        }
+        // Read under the batch slot: no list read changes it meanwhile.
+        let shown: Vec<bool> = {
+            let listed = entry.listed();
+            plan.iter()
+                .map(|(t, _)| listed.background(t).is_some())
+                .collect()
+        };
+        let send: Vec<KillTarget> = plan
+            .iter()
+            .zip(&shown)
+            .filter(|(_, shown)| **shown)
+            .map(|((t, _), _)| *t)
+            .collect();
+        let result = if send.is_empty() {
+            Ok(Vec::new())
+        } else {
+            processes::kill(entry.session.as_ref(), &send, action, &ctl.cancel_requested).await
+        };
+        ctl.in_statement.store(false, SeqCst);
+        let mut sent: HashMap<u64, KillOutcome> = match result {
+            Ok(outcomes) => outcomes.into_iter().map(|o| (o.id, o)).collect(),
+            // Nothing was sent (`processes::kill` fails only before its first kill).
+            Err(_) if ctl.cancel_requested.load(SeqCst) => {
+                return Err(AppError::new(ErrorKind::Cancelled, "query cancelled"));
+            }
+            Err(e) => return Err(AppError::new(e.kind, processes::bounded(&e.message))),
+        };
+        let outcomes: Vec<KillOutcome> = plan
+            .into_iter()
+            .map(|(target, sql)| {
+                sent.remove(&target.id).unwrap_or(KillOutcome {
+                    id: target.id,
+                    sql,
+                    kind: KillOutcomeKind::NotSent,
+                    error: Some(processes::NOT_LISTED.to_string()),
+                })
+            })
+            .collect();
+        let history_conn = self
+            .state()
+            .workspaces
+            .get(&entry.workspace_id)
+            .map(|ws| ws.config.id.clone());
+        if let Some(conn_id) = history_conn {
+            let executed_at = history::now_ms();
+            self.flush_history(
+                outcomes
+                    .iter()
+                    .filter(|o| o.kind != KillOutcomeKind::NotSent)
+                    .map(|o| NewHistoryEntry {
+                        connection_id: conn_id.clone(),
+                        sql: o.sql.clone(),
+                        executed_at,
+                        elapsed_ms: None,
+                        rows: None,
+                        error: o.error.clone(),
+                    })
+                    .collect(),
+            );
+        }
+        Ok(outcomes)
     }
 }
 
@@ -3651,6 +3949,8 @@ mod tests {
     use crate::value::{CellValue, EXACT_COUNT_THRESHOLD};
 
     mod board_sessions;
+    /// Process List commands, on fake sessions.
+    mod process_list;
 
     const WAIT: Duration = Duration::from_secs(10);
     const INFINITE_CTE: &str = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c) \

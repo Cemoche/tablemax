@@ -24,7 +24,7 @@ interface Props extends Pick<DataGridProps, "onSelectRow" | "onToggleDetails" | 
  * placeholder table name) and Copy selected cells, from a right click or the menu keys.
  */
 export function ResultGrid({ data, dialect, ...grid }: Props) {
-  const model = useMemo(() => buildGridModel(data, null, undefined, false), [data]);
+  const model = useMemo(() => buildGridModel(data, null, undefined, false, null), [data]);
   const copy = useSelectionCopy(model, dialect ?? null, RESULT_TABLE);
   const [menu, setMenu] = useState<{
     data: ResultSet;

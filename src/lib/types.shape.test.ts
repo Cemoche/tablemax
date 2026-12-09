@@ -46,6 +46,9 @@ import type {
   RespReply,
   KillAction,
   KillOutcome,
+  KillOutcomeKind,
+  KillStatement,
+  KillTarget,
   ProcessInfo,
   ProcessList,
   ResultSet,
@@ -71,7 +74,7 @@ import type {
   XAxis,
 } from "./types";
 import { RESIZE_DIRECTIONS, type ResizeDirection } from "./types";
-import type { TransferEvent, TransferStart } from "./types";
+import type { ExportRequest, TransferEvent, TransferStart } from "./types";
 import type {
   AlterOp,
   ColumnPatch,
@@ -189,6 +192,32 @@ test("TransferEvent and TransferStart fixtures", () => {
   expect(events.map((e) => e.data.rows)).toEqual([256, 2, 3, 0]);
   const start: TransferStart = JSON.parse('{"jobId":"j","fileName":"items.csv","path":"/home/u/items.csv"}');
   expect(Object.keys(start)).toEqual(["jobId", "fileName", "path"]);
+});
+
+// transfer/export.rs ExportRequest: the same JSON as its Rust test request_shapes.
+test("ExportRequest fixtures", () => {
+  const requests: ExportRequest[] = [
+    JSON.parse(
+      '{"source":{"kind":"table","object":{"schema":"public","name":"items"},"columns":["id","name"],"filters":[{"column":"id","op":"gt","values":["5"]}],"combine":"or","sort":["name","desc"]},"format":{"kind":"csv","delimiter":";","header":true,"nullText":"\\\\N","lineBreak":"lf","bom":true}}',
+    ),
+    JSON.parse(
+      '{"source":{"kind":"page","request":{"object":{"schema":null,"name":"items"},"limit":300,"offset":600,"sort":null,"filters":[],"combine":"and"},"columns":[]},"format":{"kind":"json"}}',
+    ),
+    JSON.parse(
+      '{"source":{"kind":"rows","object":{"schema":"app","name":"items"},"columns":["id"],"keys":[[["id",{"t":"int","v":1}]],[["id",{"t":"int","v":2}]]]},"format":{"kind":"sql","table":null,"rowsPerStatement":100,"dropTable":true,"createTable":true}}',
+    ),
+  ];
+  const [table, page, rows] = requests;
+  if (table.source.kind === "table") expect(table.source.sort).toEqual(["name", "desc"]);
+  if (table.format.kind === "csv") expect([table.format.delimiter, table.format.nullText]).toEqual([";", "\\N"]);
+  if (page.source.kind === "page") expect(page.source.request.offset).toBe(600);
+  if (rows.source.kind === "rows") expect(rows.source.keys[1]).toEqual([["id", { t: "int", v: 2 }]]);
+  if (rows.format.kind === "sql") expect(rows.format.rowsPerStatement).toBe(100);
+  expect(requests.map((r) => [r.source.kind, r.format.kind])).toEqual([
+    ["table", "csv"],
+    ["page", "json"],
+    ["rows", "sql"],
+  ]);
 });
 
 test("WorkspaceInfo, RowCount and ConnectionConfig fixtures", () => {
@@ -830,21 +859,26 @@ test("Users and privileges: AccountList, AccountDetail and AccountRef", () => {
 });
 
 // driver/processes.rs process_types_wire_shape (literal JSON as serialised).
-test("ProcessList, ProcessInfo, KillAction and KillOutcome (Process List)", () => {
+test("ProcessList, ProcessInfo, KillAction, KillTarget, KillStatement and KillOutcome (Process List)", () => {
   const list: ProcessList = JSON.parse(
-    '{"processes":[{"id":1234,"user":"app","host":"10.0.0.5:51234","database":"shop",' +
-      '"application":"TableMax","state":"active","wait":"Lock: relation","seconds":12,' +
-      '"transactionSeconds":30,"query":"select pg_sleep(30)","idle":false,"background":false}],' +
-      '"truncated":true}',
+    '{"processes":[{"id":1234,"started":1765200000123456,"user":"app","host":"10.0.0.5:51234",' +
+      '"database":"shop","application":"TableMax","state":"active","wait":"Lock: relation",' +
+      '"seconds":12,"transactionSeconds":30,"query":"select pg_sleep(30)","idle":false,' +
+      '"running":true,"background":false}],"truncated":true}',
   );
   expect(list.truncated).toBe(true);
   expect(list.processes[0].transactionSeconds).toBe(30);
+  // Microseconds since the epoch stay exact in a number until the year 2255.
+  expect(list.processes[0].started).toBe(1765200000123456);
+  expect(list.processes[0].running).toBe(true);
   const bare: ProcessInfo = JSON.parse(
-    '{"id":7,"user":null,"host":null,"database":null,"application":null,"state":null,' +
-      '"wait":null,"seconds":null,"transactionSeconds":null,"query":null,"idle":true,"background":true}',
+    '{"id":7,"started":null,"user":null,"host":null,"database":null,"application":null,' +
+      '"state":null,"wait":null,"seconds":null,"transactionSeconds":null,"query":null,' +
+      '"idle":true,"running":false,"background":true}',
   );
   const keys: (keyof ProcessInfo)[] = [
     "id",
+    "started",
     "user",
     "host",
     "database",
@@ -855,16 +889,28 @@ test("ProcessList, ProcessInfo, KillAction and KillOutcome (Process List)", () =
     "transactionSeconds",
     "query",
     "idle",
+    "running",
     "background",
   ];
   expect(Object.keys(bare)).toEqual(keys);
   expect(bare.query).toBeNull();
   const actions: KillAction[] = JSON.parse('["query","connection"]');
   expect(actions).toEqual(["query", "connection"]);
+  // What `processesKillSql` / `processesKill` send: the two numbers, nothing else.
+  const target: KillTarget = { id: 1234, started: 1765200000123456 };
+  expect(JSON.stringify(target)).toBe('{"id":1234,"started":1765200000123456}');
+  const mysqlTarget: KillTarget = { id: 9, started: null };
+  expect(JSON.stringify(mysqlTarget)).toBe('{"id":9,"started":null}');
+  const statement: KillStatement = JSON.parse('{"id":9,"sql":"KILL QUERY 9","background":true}');
+  expect(Object.keys(statement)).toEqual(["id", "sql", "background"]);
   const outcome: KillOutcome = JSON.parse(
-    '{"id":1234,"sql":"KILL QUERY 1234","error":"no such process (it may have ended)"}',
+    '{"id":1234,"sql":"KILL QUERY 1234","kind":"notFound","error":"no such process (it may have ended)"}',
   );
-  expect(Object.keys(outcome)).toEqual(["id", "sql", "error"]);
-  const sent: KillOutcome = { id: 5, sql: "SELECT pg_cancel_backend(5)", error: null };
+  expect(Object.keys(outcome)).toEqual(["id", "sql", "kind", "error"]);
+  const kinds: KillOutcomeKind[] = JSON.parse(
+    '["killed","notFound","notPermitted","notAClient","lost","notSent","failed"]',
+  );
+  expect(kinds).toHaveLength(7);
+  const sent: KillOutcome = { id: 5, sql: "SELECT pg_cancel_backend(5)", kind: "killed", error: null };
   expect(sent.error).toBeNull();
 });
