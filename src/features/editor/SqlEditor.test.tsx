@@ -447,3 +447,60 @@ test("MySQL: an executable comment is code, the band starts at it (#156)", () =>
   act(() => view.dispatch({ selection: { anchor: view.state.doc.length } }));
   expect(current()).toEqual(["/*!50003 SET @a = 1 */", "select 2"]);
 });
+
+test("editor_keys_act_inside_their_own_dialog: off behind a dialog, on in the dialog that holds the editor, off again under one more", () => {
+  const spy = vi.spyOn(navigator, "platform", "get").mockReturnValue("Linux x86_64");
+  onTestFinished(() => spy.mockRestore());
+  const onRun = vi.fn();
+  const editor = <SqlEditor value="select 1" onChange={() => {}} dialect="postgres" onRun={onRun} />;
+  const { container, rerender } = render(
+    <>
+      <div role="dialog" aria-modal="true" aria-label="Widget">
+        {editor}
+      </div>
+    </>,
+  );
+  const view = EditorView.findFromDOM(container.querySelector(".cm-content") as HTMLElement);
+  if (!view) throw new Error("no editor");
+  const run = () =>
+    act(() => {
+      fireEvent.keyDown(view.contentDOM, { key: "Enter", code: "Enter", keyCode: 13, ctrlKey: true });
+    });
+  run();
+  expect(onRun).toHaveBeenCalledTimes(1);
+  // A confirmation opens over the dialog: the editor is behind it.
+  rerender(
+    <>
+      <div role="dialog" aria-modal="true" aria-label="Widget">
+        {editor}
+      </div>
+      <div role="dialog" aria-modal="true" aria-label="Confirm" />
+    </>,
+  );
+  run();
+  expect(onRun).toHaveBeenCalledTimes(1);
+  // A dialog kept hidden does not count (`isModalOpen`'s rule).
+  rerender(
+    <>
+      <div role="dialog" aria-modal="true" aria-label="Widget">
+        {editor}
+      </div>
+      <div hidden>
+        <div role="dialog" aria-modal="true" aria-label="Confirm" />
+      </div>
+    </>,
+  );
+  run();
+  expect(onRun).toHaveBeenCalledTimes(2);
+});
+
+test("host_extensions_are_added_to_the_editor: after its own, without replacing them", () => {
+  const attrs = EditorView.contentAttributes.of({ "aria-labelledby": "query-label" });
+  const { container } = render(
+    <SqlEditor value="select 1" onChange={() => {}} dialect="postgres" onRun={() => {}} extensions={attrs} />,
+  );
+  const content = container.querySelector(".cm-content") as HTMLElement;
+  expect(content).toHaveAttribute("aria-labelledby", "query-label");
+  // Still the editor's region for the keymap.
+  expect(focusScopeOf(content)).toBe("editor");
+});

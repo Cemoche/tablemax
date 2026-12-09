@@ -256,10 +256,10 @@ export function ConnectionList({ items, selectedId, onSelect, onOpen, onEdit, on
             { label: strings.connections.connect, run: () => onOpen(menu.cfg) },
             { label: strings.connections.edit, run: () => onEdit(menu.cfg) },
           ]}
-          onClose={(reason) => {
+          onClose={(reason, pressed) => {
             const id = menu.cfg.id;
             setMenu(null);
-            restoreFocusOnClose(reason, () => document.getElementById(optionId(id))?.focus());
+            restoreFocusOnClose(reason, () => document.getElementById(optionId(id))?.focus(), pressed);
           }}
         />
       )}

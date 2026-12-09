@@ -2,6 +2,14 @@ import { type PaneIndex, focusedPane, paneActiveTabId, useWorkspaces } from "../
 import { runEditorCommand } from "../editor/editorCommands";
 import { PANE_ATTR, tabPanelDomId } from "./tabDom";
 
+/**
+ * What takes the focus on a press, in engines that focus the pressed control (WebKit on macOS
+ * leaves buttons, checkboxes and links unfocused): a press elsewhere in a pane focuses its
+ * content (PaneView), and a press that closes a menu hands the focus to such a control
+ * (`restoreFocusOnClose`).
+ */
+export const FOCUSABLE = 'button, input, select, textarea, a[href], [tabindex], [contenteditable="true"]';
+
 /** The workspace on screen, as the store has it now. */
 function shownWorkspace() {
   const { workspaces, activeWorkspaceId } = useWorkspaces.getState();

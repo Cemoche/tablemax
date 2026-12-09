@@ -4,7 +4,8 @@ import { beforeEach, expect, test, vi } from "vitest";
 import * as ipc from "../../lib/ipc";
 import { strings } from "../../lib/strings";
 import { TIP_ATTR, TIP_OVERFLOW_ATTR } from "../../lib/tooltip";
-import type { Board, Capabilities } from "../../lib/types";
+import type { Board, Capabilities, StatementOutcome } from "../../lib/types";
+import { useBoardDocs } from "../../stores/boardDocs";
 import { useBoardRuns } from "../../stores/boardRuns";
 import {
   type Workspace,
@@ -78,18 +79,45 @@ const THREE = (): Board[] => [
   testBoard("x1", "Other connection's", { connectionId: "c2", updatedAt: 900 }),
 ];
 
+const ONE: StatementOutcome = {
+  result: { columns: [{ name: "n", typeName: "int" }], rows: [[{ t: "int", v: 1 }]], truncated: false },
+  rowsAffected: null,
+  elapsedMs: 1,
+};
+
 beforeEach(() => {
   vi.resetAllMocks();
+  // The runs and the documents first: emptying the workspaces ends those of the last test's tab.
   useBoardRuns.setState({ tabs: {} });
+  useBoardDocs.setState({ tabs: {} });
   useWorkspaces.setState({ workspaces: [], activeWorkspaceId: null, closeRequest: null });
+  vi.mocked(ipc.boardSessionOpen).mockResolvedValue("s1");
+  vi.mocked(ipc.boardQuery).mockResolvedValue(ONE);
+  vi.mocked(ipc.sqlCancel).mockResolvedValue(undefined);
+  vi.mocked(ipc.sqlSessionClose).mockResolvedValue(undefined);
 });
 
-/** Showing boards never opens a board session nor runs a widget (starting is the live board's). */
+/** No board is shown at all (no capability): no session, no query, no run state. */
 function expectNothingRan() {
   expect(ipc.boardSessionOpen).not.toHaveBeenCalled();
   expect(ipc.boardQuery).not.toHaveBeenCalled();
   expect(ipc.sqlExecute).not.toHaveBeenCalled();
   expect(useBoardRuns.getState().tabs).toEqual({});
+}
+
+/** A board without widgets is shown: it opens no session and sends nothing. */
+function expectNoSession() {
+  expect(ipc.boardSessionOpen).not.toHaveBeenCalled();
+  expect(ipc.boardQuery).not.toHaveBeenCalled();
+  expect(ipc.sqlExecute).not.toHaveBeenCalled();
+}
+
+/** A board with widgets is shown: they run on the board's own session, never as a SQL tab does. */
+async function expectBoardRunsOnly() {
+  await waitFor(() => expect(ipc.boardQuery).toHaveBeenCalled());
+  expect(ipc.boardSessionOpen).toHaveBeenCalledTimes(1);
+  expect(ipc.boardSessionOpen).toHaveBeenCalledWith("w1");
+  expect(ipc.sqlExecute).not.toHaveBeenCalled();
 }
 
 test("opens_the_most_recent_board", async () => {
@@ -101,7 +129,7 @@ test("opens_the_most_recent_board", async () => {
   expect(tab()).toMatchObject({ boardId: "b2", title: "Beta" });
   expect(option("Beta")).toHaveAttribute("aria-selected", "true");
   expect(gets()).toEqual(["b2"]);
-  expectNothingRan();
+  await expectBoardRunsOnly();
 });
 
 test("a restored tab shows its board, and an empty board says so", async () => {
@@ -113,7 +141,7 @@ test("a restored tab shows its board, and an empty board says so", async () => {
   expect(tab()).toMatchObject({ boardId: "b1", title: "Alpha" });
   expect(gets()).toEqual(["b1"]);
   expect(notice()).not.toContain(S.missing);
-  expectNothingRan();
+  expectNoSession();
 });
 
 test("missing_board_falls_back_to_the_first", async () => {
@@ -126,7 +154,7 @@ test("missing_board_falls_back_to_the_first", async () => {
   // The board that is gone is never asked for: no error, no loop.
   expect(gets()).toEqual(["b1"]);
   expect(screen.queryByRole("alert")).toBeNull();
-  expectNothingRan();
+  expectNoSession();
 });
 
 test("a board of another connection is never read: the tab shows one of its own", async () => {
@@ -136,7 +164,7 @@ test("a board of another connection is never read: the tab shows one of its own"
   expect(gets()).toEqual(["b1"]);
   expect(tab().boardId).toBe("b1");
   expect(notice()).toContain(S.missing);
-  expectNothingRan();
+  expectNoSession();
 });
 
 test("a board the list does not draw (past its cut) is still the tab's board, not a missing one", async () => {
@@ -166,7 +194,7 @@ test("no boards at all: an empty state with New Board, which makes and shows the
   expect(tab()).toMatchObject({ boardId: "new-1", title: "Board 1" });
   expect(screen.getByText(S.noWidgets)).toBeInTheDocument();
   expect(notice()).not.toContain(S.missing);
-  expectNothingRan();
+  expectNoSession();
 });
 
 test("selecting_a_board_renames_the_tab", async () => {
@@ -184,7 +212,7 @@ test("selecting_a_board_renames_the_tab", async () => {
   option("Gamma").focus();
   await user.keyboard("{ArrowUp}{Enter}");
   await waitFor(() => expect(tab()).toMatchObject({ boardId: "b2", title: "Beta" }));
-  expectNothingRan();
+  await expectBoardRunsOnly();
 });
 
 test("renaming the board shown renames the tab and reads the board again", async () => {
@@ -246,7 +274,7 @@ test("a board deleted between the list and its read: another one is shown, each 
   expect(gets()).toEqual(["b1", "b2"]);
   // The list was read again and no longer shows it.
   await waitFor(() => expect(screen.queryByRole("option", { name: /^Alpha/ })).toBeNull());
-  expectNothingRan();
+  await expectBoardRunsOnly();
 });
 
 test("a store that keeps listing a board it cannot find makes no loop", async () => {
@@ -295,7 +323,7 @@ test.each([
   await user.click(option("Gamma"));
   expect(await heading()).toHaveTextContent("Gamma");
   expect(screen.queryByRole("alert")).toBeNull();
-  expectNothingRan();
+  await expectBoardRunsOnly();
 });
 
 test("a board that cannot be loaded says why; Try again loads it", async () => {
