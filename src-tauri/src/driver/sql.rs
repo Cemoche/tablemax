@@ -167,6 +167,14 @@ mod tests {
                 format!("'{}'", text.replace('\'', "''"))
             }
             Dialect::SqlServer => format!("N'{}'", text.replace('\'', "''")),
+            // Not from before `push_literal` (ClickHouse came after): the same rules, written
+            // as replaces, to check the streaming writer against.
+            Dialect::ClickHouse => format!(
+                "'{}'",
+                text.replace('\\', "\\\\")
+                    .replace('\0', "\\0")
+                    .replace('\'', "\\'")
+            ),
         }
     }
 
@@ -194,6 +202,7 @@ mod tests {
             Dialect::MySql,
             Dialect::Sqlite,
             Dialect::SqlServer,
+            Dialect::ClickHouse,
         ] {
             for escapes in [true, false] {
                 for text in texts {
@@ -229,6 +238,7 @@ mod tests {
             Dialect::MySql,
             Dialect::Sqlite,
             Dialect::SqlServer,
+            Dialect::ClickHouse,
         ] {
             for escapes in [true, false] {
                 for text in &texts {

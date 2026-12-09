@@ -348,15 +348,14 @@ fn default_order(d: Dialect, info: &TableInfo) -> Vec<(String, String)> {
         return key.iter().map(|c| (c.clone(), quote_ident(d, c))).collect();
     }
     if !info.order_key.is_empty() {
-        let mut seen: Vec<&String> = Vec::with_capacity(info.order_key.len());
-        return info
-            .order_key
-            .iter()
-            .filter(|c| {
-                let new = !seen.contains(c);
-                seen.push(c);
-                new
-            })
+        let mut once: Vec<&String> = Vec::with_capacity(info.order_key.len());
+        for c in &info.order_key {
+            if !once.contains(&c) {
+                once.push(c);
+            }
+        }
+        return once
+            .into_iter()
             .map(|c| (c.clone(), quote_ident(d, c)))
             .collect();
     }
@@ -2561,13 +2560,6 @@ mod tests {
         let start = s.sql.find(" WHERE ").expect("a WHERE clause") + " WHERE ".len();
         let end = s.sql.find(" ORDER BY ").unwrap_or(s.sql.len());
         (s.sql[start..end].to_string(), s.params)
-    }
-
-    fn texts(values: &[&str]) -> Vec<SqlParam> {
-        values
-            .iter()
-            .map(|v| SqlParam::Text(v.to_string()))
-            .collect()
     }
 
     #[test]

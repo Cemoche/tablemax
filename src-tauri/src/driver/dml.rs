@@ -2049,9 +2049,13 @@ mod tests {
         use crate::driver::PageRequest;
         use crate::driver::query::{Filter, FilterCombine, FilterOp, build_page};
         let mut t = info("we`ird");
-        t.columns
-            .push(column("ts", "DateTime64(3, 'UTC')", "DateTime64(3, 'UTC')"));
-        t.columns.push(column("n", "UInt64", "UInt64"));
+        t.columns = vec![
+            column("id", "UInt32", "UInt32"),
+            column("code", "String", "String"),
+            column("note", "Nullable(String)", "String"),
+            column("ts", "DateTime64(3, 'UTC')", "DateTime64(3, 'UTC')"),
+            column("n", "UInt64", "UInt64"),
+        ];
         let filters = [
             ("n", FilterOp::Eq, "18446744073709551615"),
             ("note", FilterOp::Eq, "it's \\ ok"),
