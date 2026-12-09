@@ -402,7 +402,6 @@ pub async fn connect(p: &ConnectParams) -> AppResult<Arc<SqlServerSession>> {
         })
         .await?;
     }
-    install_crypto_provider();
     let login = Login::new(p, &tls)?;
     let route = p.route().unwrap_or_else(|| Route {
         host: p.host.clone(),
@@ -452,6 +451,8 @@ pub(crate) async fn open(
         },
         watch: &watch,
     };
+    // The modes that do not pin a provider take the process's (ring), installed here.
+    install_crypto_provider();
     let guarded = Guarded::new(stream, watch.clone());
     let mut client = Client::connect(login.config, guarded.compat())
         .await

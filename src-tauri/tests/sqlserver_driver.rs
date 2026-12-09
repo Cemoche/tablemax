@@ -260,15 +260,17 @@ async fn login_without_view_any_database_gets_a_partial_list() {
     assert!(databases.contains(&"master".to_string()), "{databases:?}");
     assert!(!databases.contains(&DB.to_string()), "{databases:?}");
     s.close().await.unwrap();
+    // The server may still hold the session a moment after it was closed.
     for attempt in 0.. {
-        let dropped = admin
-            .simple_query(format!("DROP LOGIN {}", q(&login)))
-            .await;
-        match dropped {
-            Ok(stream) if stream.into_results().await.is_ok() => break,
-            _ if attempt < 20 => tokio::time::sleep(Duration::from_millis(250)).await,
-            _ => panic!("the test login could not be dropped"),
+        let dropped = match admin.simple_query(format!("DROP LOGIN {}", q(&login))).await {
+            Ok(stream) => stream.into_results().await.is_ok(),
+            Err(_) => false,
+        };
+        if dropped {
+            break;
         }
+        assert!(attempt < 20, "the test login could not be dropped");
+        tokio::time::sleep(Duration::from_millis(250)).await;
     }
 }
 
