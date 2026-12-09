@@ -1,4 +1,9 @@
 //! Minimal `~/.ssh/config` resolver: Host/Match blocks, Include, first value wins.
+//!
+//! The config and the files it includes are read through one handle each, regular files
+//! only, bounded in size ([`SSH_CONFIG_MAX`] each, [`SSH_CONFIG_TOTAL_MAX`] together), in
+//! number and in depth (`ssh::read_bounded`): a FIFO, a device or a huge file is reported
+//! when a host is resolved, never waited on or read whole. A missing file reads as empty.
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -8,6 +13,10 @@ const MAX_INCLUDE_DEPTH: usize = 8;
 /// Upper bound on the files read through `Include` in one parse (files that glob-include
 /// each other would otherwise expand factorially).
 const MAX_INCLUDED_FILES: usize = 4096;
+/// The config, and each file it includes, is read up to this size (real ones take a few KiB).
+pub const SSH_CONFIG_MAX: u64 = 1024 * 1024;
+/// The config and all the files it includes, together.
+pub const SSH_CONFIG_TOTAL_MAX: u64 = 4 * SSH_CONFIG_MAX;
 
 /// Where a directive comes from: a label (file path or "ssh config") and a 1-based line.
 #[derive(Debug, Clone)]
@@ -37,6 +46,9 @@ struct Block {
 pub struct SshConfigFile {
     blocks: Vec<Block>,
     home: PathBuf,
+    /// The first file that could not be read ("<file>: <reason>"): `resolve` fails with it
+    /// rather than resolve a host without part of the config.
+    problem: Option<String>,
 }
 
 /// Splits `Key Value`/`Key=Value` and unquotes the arguments.
@@ -145,45 +157,74 @@ fn include_paths(arg: &str, home: &Path) -> Vec<PathBuf> {
     found
 }
 
-/// Flattens the text and its includes into `(key, args)` directives.
-fn directives(
-    text: &str,
-    label: &Arc<str>,
-    home: &Path,
-    depth: usize,
-    seen: &mut Vec<PathBuf>,
-    budget: &mut usize,
-    out: &mut Vec<Directive>,
-) {
-    for (idx, line) in text.lines().enumerate() {
-        let Some((key, args)) = split_line(line) else { continue };
-        let origin = Origin { label: label.clone(), line: idx + 1 };
-        if key == "include" {
+/// The text of a config file: at most [`SSH_CONFIG_MAX`] bytes through one handle, a
+/// regular file only. A line that is not UTF-8 reads as an empty line, so the others keep
+/// their numbers.
+fn read_config(path: &Path) -> std::io::Result<String> {
+    let bytes = super::read_bounded(path, SSH_CONFIG_MAX)?;
+    let lines: Vec<&str> = bytes.split(|&b| b == b'\n').map(|line| std::str::from_utf8(line).unwrap_or("")).collect();
+    Ok(lines.join("\n"))
+}
+
+/// One parse: the flattened directives, the current include chain (cycle guard), what may
+/// still be read, and the first file that could not be read.
+struct Expansion<'a> {
+    home: &'a Path,
+    seen: Vec<PathBuf>,
+    files_left: usize,
+    bytes_left: u64,
+    problem: Option<String>,
+    out: Vec<Directive>,
+}
+
+impl Expansion<'_> {
+    /// Flattens the text and its includes into `(key, args)` directives. Stops at the first
+    /// included file that cannot be read (a missing one is skipped, as by ssh).
+    fn directives(&mut self, text: &str, label: &Arc<str>, depth: usize) {
+        for (idx, line) in text.lines().enumerate() {
+            let Some((key, args)) = split_line(line) else { continue };
+            let origin = Origin { label: label.clone(), line: idx + 1 };
+            if key != "include" {
+                self.out.push((key, args, origin));
+                continue;
+            }
             if depth >= MAX_INCLUDE_DEPTH {
                 continue;
             }
             for arg in &args {
-                for file in include_paths(arg, home) {
+                for file in include_paths(arg, self.home) {
                     let canon = std::fs::canonicalize(&file).unwrap_or_else(|_| file.clone());
                     // `seen` holds the files of the current include chain only (cycle guard):
                     // a file reached through two different chains is expanded twice, like ssh.
-                    if seen.contains(&canon) {
+                    if self.seen.contains(&canon) {
                         continue;
                     }
-                    if *budget == 0 {
+                    if self.files_left == 0 || self.problem.is_some() {
                         return;
                     }
-                    if let Ok(inner) = std::fs::read_to_string(&file) {
-                        *budget -= 1;
-                        seen.push(canon);
-                        let inner_label: Arc<str> = display_path(&file, home).into();
-                        directives(&inner, &inner_label, home, depth + 1, seen, budget, out);
-                        seen.pop();
+                    let inner_label: Arc<str> = display_path(&file, self.home).into();
+                    let inner = match read_config(&file) {
+                        Ok(inner) => inner,
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(e) => {
+                            self.problem = Some(format!("{inner_label}: {e}"));
+                            return;
+                        }
+                    };
+                    if inner.len() as u64 > self.bytes_left {
+                        self.problem = Some(format!(
+                            "{inner_label}: the ssh config and its Include files are larger than {} MiB together",
+                            SSH_CONFIG_TOTAL_MAX / (1024 * 1024)
+                        ));
+                        return;
                     }
+                    self.bytes_left -= inner.len() as u64;
+                    self.files_left -= 1;
+                    self.seen.push(canon);
+                    self.directives(&inner, &inner_label, depth + 1);
+                    self.seen.pop();
                 }
             }
-        } else {
-            out.push((key, args, origin));
         }
     }
 }
@@ -196,15 +237,18 @@ impl SshConfigFile {
     /// `root` is the file `text` was read from: it seeds the include chain so that a file
     /// including itself (directly or through a glob) is not parsed a second time.
     fn parse_root(text: &str, home: &Path, root: Option<&Path>, label: &str) -> Self {
-        let mut flat = Vec::new();
-        let mut seen: Vec<PathBuf> =
-            root.map(|r| std::fs::canonicalize(r).unwrap_or_else(|_| r.to_path_buf())).into_iter().collect();
-        let label: Arc<str> = label.into();
-        let mut budget = MAX_INCLUDED_FILES;
-        directives(text, &label, home, 0, &mut seen, &mut budget, &mut flat);
+        let mut expansion = Expansion {
+            home,
+            seen: root.map(|r| std::fs::canonicalize(r).unwrap_or_else(|_| r.to_path_buf())).into_iter().collect(),
+            files_left: MAX_INCLUDED_FILES,
+            bytes_left: SSH_CONFIG_TOTAL_MAX.saturating_sub(text.len() as u64),
+            problem: None,
+            out: Vec::new(),
+        };
+        expansion.directives(text, &label.into(), 0);
         let mut blocks = vec![Block::default()];
         let mut skipping = false;
-        for (key, args, origin) in flat {
+        for (key, args, origin) in expansion.out {
             match key.as_str() {
                 "host" => {
                     skipping = false;
@@ -221,12 +265,23 @@ impl SshConfigFile {
                 }
             }
         }
-        Self { blocks, home: home.to_path_buf() }
+        Self { blocks, home: home.to_path_buf(), problem: expansion.problem }
     }
 
+    /// The config at `path` (empty when it does not exist). A file that cannot be read
+    /// (not a regular file, too large, no permission) makes `resolve` fail naming it.
     pub fn load(path: &Path, home: &Path) -> Self {
-        let text = std::fs::read_to_string(path).unwrap_or_default();
-        Self::parse_root(&text, home, Some(path), &display_path(path, home))
+        let label = display_path(path, home);
+        match read_config(path) {
+            Ok(text) => Self::parse_root(&text, home, Some(path), &label),
+            Err(e) => {
+                let mut empty = Self::parse_root("", home, None, &label);
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    empty.problem = Some(format!("{label}: {e}"));
+                }
+                empty
+            }
+        }
     }
 
     fn block_applies(block: &Block, alias: &str) -> bool {
@@ -245,8 +300,12 @@ impl SshConfigFile {
     }
 
     /// Fails with `ErrorKind::Invalid` when a `Port` of an applying block is not 1..=65535
-    /// (OpenSSH refuses to connect then).
+    /// (OpenSSH refuses to connect then), with `ErrorKind::Io` when a file of the config
+    /// could not be read.
     pub fn resolve(&self, alias: &str) -> AppResult<ResolvedHost> {
+        if let Some(problem) = &self.problem {
+            return Err(AppError::new(ErrorKind::Io, format!("cannot read the ssh config: {problem}")));
+        }
         let (mut host_name, mut port, mut user) = (None, None, None);
         let mut identities: Vec<String> = Vec::new();
         for block in self.blocks.iter().filter(|b| Self::block_applies(b, alias)) {
@@ -318,7 +377,8 @@ fn expand_tokens(raw: &str, host: &str, port: u16, remote_user: &str) -> String 
     out
 }
 
-/// `~/.ssh/config`; a missing or unreadable file yields an empty config.
+/// `~/.ssh/config`; a missing file yields an empty config, an unreadable one a config whose
+/// `resolve` fails.
 pub fn user_config() -> SshConfigFile {
     let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) else {
         return SshConfigFile::default();
@@ -511,5 +571,83 @@ mod tests {
         let c = SshConfigFile::load(&ssh.join("config"), dir.path());
         assert_eq!(c.resolve("h").unwrap().identity_files.len(), 1);
         assert_eq!(c.aliases(), vec!["h"]);
+    }
+
+    /// `~/.ssh` with `config` holding `text` (bytes), in a fresh home.
+    fn home_with_config(text: &[u8]) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".ssh")).unwrap();
+        std::fs::write(dir.path().join(".ssh").join("config"), text).unwrap();
+        dir
+    }
+
+    fn load_home(dir: &Path) -> SshConfigFile {
+        SshConfigFile::load(&dir.join(".ssh").join("config"), dir)
+    }
+
+    /// An `Include` of a FIFO answers at once (an error naming the file when a host is
+    /// resolved) instead of waiting forever for a writer (#548).
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_include_does_not_block_and_is_reported() {
+        let dir = home_with_config(b"Include fifo\nHost h\n  Port 2200\n");
+        let fifo = dir.path().join(".ssh").join("fifo");
+        let c_path = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: a valid NUL-terminated path; mkfifo only creates the node.
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        let home = dir.path().to_path_buf();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(load_home(&home).resolve("h").map_err(|e| (e.kind, e.message)));
+        });
+        let got = rx.recv_timeout(std::time::Duration::from_secs(5)).expect("a FIFO must not block the config read");
+        let (kind, message) = got.unwrap_err();
+        assert_eq!(kind, ErrorKind::Io);
+        assert_eq!(message, "cannot read the ssh config: ~/.ssh/fifo: not a regular file");
+    }
+
+    /// A config larger than [`SSH_CONFIG_MAX`] is refused after that many bytes, never
+    /// read whole (the file is sparse); a missing one is still an empty config.
+    #[test]
+    fn an_oversized_config_is_reported_without_being_read_whole() {
+        let dir = home_with_config(b"");
+        std::fs::File::create(dir.path().join(".ssh").join("config")).unwrap().set_len(64 * 1024 * 1024).unwrap();
+        let e = load_home(dir.path()).resolve("h").unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Io);
+        assert_eq!(e.message, "cannot read the ssh config: ~/.ssh/config: larger than 1 MiB");
+        let empty = tempfile::tempdir().unwrap();
+        assert_eq!(load_home(empty.path()).resolve("h").unwrap().port, 22);
+    }
+
+    /// The config and its includes together are bounded too: files that each stay under
+    /// [`SSH_CONFIG_MAX`] stop being read past [`SSH_CONFIG_TOTAL_MAX`].
+    #[test]
+    fn includes_are_bounded_in_total_size() {
+        let dir = home_with_config(b"Include big*\nHost h\n  Port 2200\n");
+        for i in 0..5 {
+            let path = dir.path().join(".ssh").join(format!("big{i}"));
+            std::fs::File::create(path).unwrap().set_len(SSH_CONFIG_MAX).unwrap();
+        }
+        let e = load_home(dir.path()).resolve("h").unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Io);
+        assert_eq!(e.message, "cannot read the ssh config: ~/.ssh/big3: the ssh config and its Include files are larger than 4 MiB together");
+    }
+
+    /// A line that is not UTF-8 is skipped (not the whole file), and the following lines
+    /// keep their numbers in messages.
+    #[test]
+    fn lines_that_are_not_utf8_are_skipped() {
+        let dir = home_with_config(b"Host h\n  User caf\xe9\n  Port 2200\nHost bad\n  User caf\xe9\n  Port 22x\n");
+        let c = load_home(dir.path());
+        let r = c.resolve("h").unwrap();
+        assert_eq!((r.port, r.user), (2200, None));
+        assert_eq!(c.resolve("bad").unwrap_err().message, "~/.ssh/config line 6: bad Port \"22x\"");
+    }
+
+    /// An `Include` naming a file that does not exist is ignored, as OpenSSH does.
+    #[test]
+    fn a_missing_include_is_ignored() {
+        let dir = home_with_config(b"Include absent\nHost h\n  Port 2200\n");
+        assert_eq!(load_home(dir.path()).resolve("h").unwrap().port, 2200);
     }
 }
