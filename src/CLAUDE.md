@@ -39,6 +39,8 @@ The UI follows the redesign spec `docs/superpowers/specs/2026-10-19-tablemax-ui-
   name, so `.text-text` / `.text-icon` beat `.text-danger-text` whatever the class order.
   A coloured variant of a shared style uses its colourless base (`btnBase`,
   `buttonBaseClass`, `iconButtonBase`) plus one colour (`textColor.test.ts` checks it).
+  The same for widths (#589): one base `w-*` per class string, so a fixed-width field of the
+  connection form is `fieldBaseClass` plus its width, never `fieldClass` (which holds `w-full`).
 - Canvas code (the grid) reads tokens at runtime: see `src/features/grid/gridTheme.ts`.
 - Focus rings (#135): one two-tone ring, `outline-none focus-visible:focus-ring` (outside the
   control) or `outline-none focus-visible:focus-ring-inset` (inside it: list rows, tabs,
