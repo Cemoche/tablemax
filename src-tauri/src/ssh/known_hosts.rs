@@ -10,7 +10,7 @@
 //! `spawn_blocking`. Each file is read once per check, through one handle and at most
 //! [`KNOWN_HOSTS_MAX`] bytes (`ssh::read_bounded`), as bytes: a line that is not UTF-8 is
 //! read like any other.
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 
 use data_encoding::BASE64;
@@ -87,14 +87,59 @@ pub fn preferred_host_key_algorithms(recorded: &[Algorithm]) -> Vec<Algorithm> {
     first.into_iter().chain(rest).collect()
 }
 
+/// `host` as an IP address, in any form the connection's resolver reads as one: Rust's
+/// forms, then the `inet_aton` ones only `getaddrinfo` accepts (`127.1`, `0177.0.0.1`,
+/// `2130706433`, `0x7f.1`): the address OpenSSH canonicalises such a host to.
+fn address(host: &str) -> Option<IpAddr> {
+    host.parse::<IpAddr>().ok().or_else(|| inet_aton(host).map(IpAddr::V4))
+}
+
+/// glibc's `inet_aton` (`__inet_aton_exact`): 1 to 4 parts separated by `.`, each decimal,
+/// octal (a leading `0`) or hex (`0x`), every part but the last one byte, the last filling
+/// the remaining bytes. Nothing else around it.
+fn inet_aton(text: &str) -> Option<Ipv4Addr> {
+    let parts: Vec<&str> = text.split('.').collect();
+    if parts.len() > 4 {
+        return None;
+    }
+    let mut values = Vec::with_capacity(parts.len());
+    for part in parts {
+        let (digits, radix) = match part.strip_prefix("0x").or_else(|| part.strip_prefix("0X")) {
+            Some(hex) => (hex, 16),
+            None if part.len() > 1 && part.starts_with('0') => (&part[1..], 8),
+            None => (part, 10),
+        };
+        if (digits.is_empty() && radix != 8) || !digits.chars().all(|c| c.is_digit(radix)) {
+            return None;
+        }
+        values.push(if digits.is_empty() { 0 } else { u32::from_str_radix(digits, radix).ok()? });
+    }
+    let (last, init) = values.split_last()?;
+    if init.iter().any(|&v| v > 0xff) || *last > u32::MAX >> (8 * init.len()) {
+        return None;
+    }
+    let high = init.iter().enumerate().fold(0u32, |acc, (i, &v)| acc | (v << (24 - 8 * i)));
+    Some(Ipv4Addr::from(high | last))
+}
+
+/// How glibc's `getnameinfo` (and so OpenSSH) prints `ip`: as Rust does, except an
+/// IPv4-compatible IPv6 address (six zero groups, the seventh not zero), `::a.b.c.d`.
+fn glibc_spelling(ip: IpAddr) -> String {
+    if let IpAddr::V6(v6) = ip {
+        let groups = v6.segments();
+        if groups[..6] == [0; 6] && groups[6] != 0 {
+            let [.., a, b, c, d] = v6.octets();
+            return format!("::{}", Ipv4Addr::new(a, b, c, d));
+        }
+    }
+    ip.to_string()
+}
+
 /// The name OpenSSH looks `host` up under, before the port: an IP address in its
 /// canonical form (OpenSSH canonicalises an address given as the host), anything else
 /// with its ASCII letters in lower case. Also the name [`KnownHosts::trust`] writes.
 fn openssh_name(host: &str) -> String {
-    match host.parse::<IpAddr>() {
-        Ok(ip) => ip.to_string(),
-        Err(_) => host.to_ascii_lowercase(),
-    }
+    address(host).map_or_else(|| host.to_ascii_lowercase(), glibc_spelling)
 }
 
 /// `name` on `port` as known_hosts records it: bare on port 22, `[name]:port` otherwise.
@@ -106,17 +151,22 @@ fn with_port(name: &str, port: u16) -> String {
     }
 }
 
-/// The names `host:port` is looked up under: OpenSSH's, and, for an address written in
-/// another form (`0:0::1`), also that form in lower case, which this app recorded before
-/// #548 (a record under either name is the same server's). Stricter than OpenSSH, which
-/// looks up the canonical form only.
+/// The names `host:port` is looked up under: OpenSSH's; for an address, also Rust's
+/// spelling of it (`::7f00:1` for `::127.0.0.1`) and the form it was written in, in lower
+/// case, which this app recorded before #548 (a record under any of them is the same
+/// server's). Stricter than OpenSSH, which looks up its canonical form only.
 fn lookup_names(host: &str, port: u16) -> Vec<Vec<u8>> {
-    let (canonical, written) = (openssh_name(host), host.to_ascii_lowercase());
-    let mut names = vec![with_port(&canonical, port).into_bytes()];
-    if written != canonical {
-        names.push(with_port(&written, port).into_bytes());
+    let mut names: Vec<String> = vec![openssh_name(host)];
+    names.extend(address(host).map(|ip| ip.to_string()));
+    names.push(host.to_ascii_lowercase());
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    for name in names {
+        let name = with_port(&name, port).into_bytes();
+        if !out.contains(&name) {
+            out.push(name);
+        }
     }
-    names
+    out
 }
 
 /// Whether known_hosts reads `name` back as exactly this one name: no blank or control
@@ -181,8 +231,10 @@ fn pattern_list_matches(list: &[u8], name: &[u8]) -> bool {
 }
 
 /// A hashed hosts field, `|1|salt|hash` (`ssh-keygen -H`): HMAC-SHA1 of `name` keyed
-/// with the 20-byte salt, compared in the base64 form OpenSSH writes. The whole field is
-/// one name: no list, no negation; anything else in it names no host.
+/// with the 20-byte salt. OpenSSH compares the field with the base64 form it would
+/// write; strict base64 (padded, canonical) decoding of both parts and a comparison of
+/// the bytes says the same without formatting a string per line. The whole field is one
+/// name: no list, no negation; anything else in it names no host.
 fn hashed_name_is(field: &[u8], name: &[u8]) -> bool {
     let Some(rest) = field.strip_prefix(b"|1|") else {
         return false;
@@ -190,7 +242,7 @@ fn hashed_name_is(field: &[u8], name: &[u8]) -> bool {
     let Some(end) = rest.iter().position(|&b| b == b'|') else {
         return false;
     };
-    let Ok(salt) = BASE64.decode(&rest[..end]) else {
+    let (Ok(salt), Ok(hash)) = (BASE64.decode(&rest[..end]), BASE64.decode(&rest[end + 1..])) else {
         return false;
     };
     if salt.len() != HASH_SALT_LEN {
@@ -199,8 +251,7 @@ fn hashed_name_is(field: &[u8], name: &[u8]) -> bool {
     let Ok(mac) = <Hmac<Sha1> as KeyInit>::new_from_slice(&salt) else {
         return false;
     };
-    let hash = mac.chain_update(name).finalize().into_bytes();
-    field == format!("|1|{}|{}", BASE64.encode(&salt), BASE64.encode(&hash)).as_bytes()
+    mac.chain_update(name).verify_slice(&hash).is_ok()
 }
 
 /// Whether a line's hosts field names one of `names` (OpenSSH's `match_maybe_hashed`): a
@@ -355,6 +406,12 @@ fn read_file(path: &Path) -> Result<Option<Vec<u8>>, String> {
     }
 }
 
+/// A known_hosts file as read once for a check.
+struct ReadFile<'a> {
+    path: &'a Path,
+    text: Result<Option<Vec<u8>>, String>,
+}
+
 /// The keys `path` records for `names` (none when the file does not exist).
 fn recorded_keys(path: &Path, names: &[Vec<u8>]) -> Vec<PublicKey> {
     match read_file(path) {
@@ -366,20 +423,21 @@ fn recorded_keys(path: &Path, names: &[Vec<u8>]) -> Vec<PublicKey> {
 /// Compares the presented key with every key the file records for the host, whatever
 /// its algorithm (russh's `check_known_hosts_path` reads a key of another algorithm as
 /// unknown).
-fn check_file(path: &Path, names: &[Vec<u8>], key: &PublicKey) -> FileVerdict {
-    let text = match read_file(path) {
+fn check_file(file: &ReadFile, names: &[Vec<u8>], key: &PublicKey) -> FileVerdict {
+    let path = file.path;
+    let text = match &file.text {
         Ok(Some(text)) => text,
         Ok(None) => return FileVerdict::Unknown,
-        Err(reason) => return FileVerdict::Unverifiable(reason),
+        Err(reason) => return FileVerdict::Unverifiable(reason.clone()),
     };
-    if let Some(line) = revoked_line(&text, key) {
+    if let Some(line) = revoked_line(text, key) {
         return FileVerdict::Revoked(format!(
             "{}:{line} marks key {} as @revoked",
             path.display(),
             fingerprint(key)
         ));
     }
-    let recorded = match records(&text, names) {
+    let recorded = match records(text, names) {
         Ok(recorded) => recorded,
         Err((line, e)) => {
             return FileVerdict::Unverifiable(format!("{}:{line}: {e}", path.display()));
@@ -407,6 +465,46 @@ fn check_file(path: &Path, names: &[Vec<u8>], key: &PublicKey) -> FileVerdict {
     }
 }
 
+/// The verdict of the files taken together for `names` (see [`KnownHosts::verify`]).
+fn combined_verdict(files: &[ReadFile], names: &[Vec<u8>], key: &PublicKey) -> HostKeyVerdict {
+    let verdicts: Vec<FileVerdict> = files.iter().map(|f| check_file(f, names, key)).collect();
+    let fingerprint = fingerprint(key);
+    let any = |want: fn(&FileVerdict) -> bool| verdicts.iter().any(want);
+    let reasons = |of_revoked: bool| -> String {
+        let found: Vec<&str> = verdicts.iter().filter_map(|v| v.reason(of_revoked)).collect();
+        found.join("; ")
+    };
+    // Revoked > Changed > Unverifiable > Known > OtherTypes (Changed) > CertAuthority
+    // (refused) > Unknown. An unreadable file may record the presented key, so it
+    // outranks OtherTypes but not a same-type conflict.
+    if any(|v| matches!(v, FileVerdict::Revoked(_))) {
+        return HostKeyVerdict::Revoked {
+            reason: reasons(true),
+        };
+    }
+    if any(|v| matches!(v, FileVerdict::Changed)) {
+        return HostKeyVerdict::Changed { fingerprint };
+    }
+    if any(|v| matches!(v, FileVerdict::Unverifiable(_))) {
+        return HostKeyVerdict::Unverifiable {
+            reason: reasons(false),
+        };
+    }
+    if any(|v| matches!(v, FileVerdict::Known)) {
+        return HostKeyVerdict::Known;
+    }
+    if any(|v| matches!(v, FileVerdict::OtherTypes)) {
+        return HostKeyVerdict::Changed { fingerprint };
+    }
+    match verdicts.iter().find_map(|v| match v {
+        FileVerdict::CertAuthority(reason) => Some(reason.clone()),
+        _ => None,
+    }) {
+        Some(reason) => HostKeyVerdict::Unverifiable { reason },
+        None => HostKeyVerdict::Unknown { fingerprint },
+    }
+}
+
 impl KnownHosts {
     fn files(&self) -> impl Iterator<Item = &PathBuf> {
         self.system.iter().chain(std::iter::once(&self.app))
@@ -420,51 +518,34 @@ impl KnownHosts {
     /// presented key; when no file does, they make it Changed (the client asks for the
     /// recorded types first, and OpenSSH also says changed). A host with no key recorded
     /// but a `@cert-authority` line is refused (Unverifiable), never offered for trust.
+    /// Off port 22, a host with nothing under `[host]:port` is Known when the files,
+    /// looked up by the bare name, say Known (as OpenSSH), and Unknown otherwise.
     ///
     /// Lines are matched as OpenSSH matches them (module docs). On those lines this never
     /// accepts a key OpenSSH would refuse (OpenSSH accepts any recorded key of the host
     /// that is not revoked), and it reports a change wherever OpenSSH does.
     pub fn verify(&self, host: &str, port: u16, key: &PublicKey) -> HostKeyVerdict {
-        let names = lookup_names(host, port);
-        let verdicts: Vec<FileVerdict> = self
+        // Each file is read once for both lookups below.
+        let files: Vec<ReadFile> = self
             .files()
-            .map(|p| check_file(p, &names, key))
+            .map(|path| ReadFile {
+                path,
+                text: read_file(path),
+            })
             .collect();
-        let fingerprint = fingerprint(key);
-        let any = |want: fn(&FileVerdict) -> bool| verdicts.iter().any(want);
-        let reasons = |of_revoked: bool| -> String {
-            let found: Vec<&str> = verdicts.iter().filter_map(|v| v.reason(of_revoked)).collect();
-            found.join("; ")
-        };
-        // Revoked > Changed > Unverifiable > Known > OtherTypes (Changed) > CertAuthority
-        // (refused) > Unknown. An unreadable file may record the presented key, so it
-        // outranks OtherTypes but not a same-type conflict.
-        if any(|v| matches!(v, FileVerdict::Revoked(_))) {
-            return HostKeyVerdict::Revoked {
-                reason: reasons(true),
-            };
-        }
-        if any(|v| matches!(v, FileVerdict::Changed)) {
-            return HostKeyVerdict::Changed { fingerprint };
-        }
-        if any(|v| matches!(v, FileVerdict::Unverifiable(_))) {
-            return HostKeyVerdict::Unverifiable {
-                reason: reasons(false),
-            };
-        }
-        if any(|v| matches!(v, FileVerdict::Known)) {
+        let verdict = combined_verdict(&files, &lookup_names(host, port), key);
+        // Off port 22 with nothing recorded under `[host]:port`, OpenSSH accepts the key
+        // recorded under the bare name ("checking without port identifier"); another key
+        // there leaves the host unknown, never changed. Only OpenSSH's own name: this may
+        // only make a host Known, so it is not widened to the other spellings.
+        let bare = [openssh_name(host).into_bytes()];
+        if port != 22
+            && matches!(verdict, HostKeyVerdict::Unknown { .. })
+            && combined_verdict(&files, &bare, key) == HostKeyVerdict::Known
+        {
             return HostKeyVerdict::Known;
         }
-        if any(|v| matches!(v, FileVerdict::OtherTypes)) {
-            return HostKeyVerdict::Changed { fingerprint };
-        }
-        match verdicts.iter().find_map(|v| match v {
-            FileVerdict::CertAuthority(reason) => Some(reason.clone()),
-            _ => None,
-        }) {
-            Some(reason) => HostKeyVerdict::Unverifiable { reason },
-            None => HostKeyVerdict::Unknown { fingerprint },
-        }
+        verdict
     }
 
     /// Algorithms of the keys recorded for `host:port` in both files, in file order,
@@ -1216,6 +1297,46 @@ mod tests {
         ]);
     }
 
+    /// IPv4 addresses in the forms `getaddrinfo` accepts (`inet_aton`: 1 to 4 parts, decimal,
+    /// `0` octal or `0x` hex, the last filling the remaining bytes), which the connection
+    /// reaches, are looked up as the address OpenSSH canonicalises them to; an
+    /// IPv4-compatible IPv6 address also in glibc's spelling `::a.b.c.d` (#584 review).
+    #[test]
+    fn rule_ipv4_shorthand_and_compatible_forms() {
+        check_rules(&[
+            ("127.0.0.1 {O}", "127.1", 22, "Changed"),
+            ("127.0.0.? {O}", "127.1", 22, "Changed"),
+            ("127.0.0.1 {K}", "127.1", 22, "Known"),
+            ("127.0.0.1 {O}", "0177.0.0.1", 22, "Changed"),
+            ("127.0.0.1 {O}", "2130706433", 22, "Changed"),
+            ("127.0.0.1 {O}", "0x7f.1", 22, "Changed"),
+            ("8.0.0.1 {O}", "010.0.0.1", 22, "Changed"),
+            ("[10.0.0.1]:2222 {O}", "10.1", 2222, "Changed"),
+            ("::127.0.0.1 {O}", "0::7f00:1", 22, "Changed"),
+            ("::7f00:1 {O}", "::127.0.0.1", 22, "Changed"),
+            // Not addresses: looked up as written.
+            ("0.0.0.8 {O}", "08", 22, "Unknown"),
+            ("1.2.3.4 {O}", "1.2.3.4.5", 22, "Unknown"),
+            ("0.0.1.0 {O}", "256.0", 22, "Unknown"),
+        ]);
+    }
+
+    /// On a port other than 22 with nothing recorded under `[host]:port`, OpenSSH checks
+    /// the bare name again ("checking without port identifier") and accepts the presented
+    /// key recorded there; another key there leaves the host unknown, never changed.
+    #[test]
+    fn rule_bare_name_fallback_on_another_port() {
+        check_rules(&[
+            ("db.example {K}", "db.example", 2222, "Known"),
+            ("*.EXAMPLE {K}", "db.example", 2222, "Known"),
+            ("db.example {O}", "db.example", 2222, "Unknown"),
+            ("db.example {K}\n[db.example]:2222 {O}", "db.example", 2222, "Changed"),
+            ("[db.example]:2222 {K}", "db.example", 22, "Unknown"),
+            ("::1 {K}", "0:0::1", 2222, "Known"),
+            ("0:0::1 {K}", "0:0::1", 2222, "Unknown"),
+        ]);
+    }
+
     /// Hashed names (`|1|salt|hash`, `ssh-keygen -H`): the whole field is one hashed name
     /// (no list, no negation), HMAC-SHA1 keyed with the 20-byte salt over the looked-up
     /// name (lower case, `[host]:port` off port 22), compared in its base64 form.
@@ -1234,6 +1355,7 @@ mod tests {
             (format!("other.example,{} {{O}}", h("db.example")), "db.example", 22, "Unknown"),
             (format!("!{} {{O}}", h("db.example")), "db.example", 22, "Unknown"),
             (format!("{}|x {{O}}", h("db.example")), "db.example", 22, "Unknown"),
+            (format!("{} {{O}}", h("db.example").trim_end_matches('=')), "db.example", 22, "Unknown"),
             (format!("{} {{O}}", hashed("db.example", &[7u8; 16])), "db.example", 22, "Unknown"),
             ("|1|!!!|!!! {O}".to_string(), "db.example", 22, "Unknown"),
         ]);
@@ -1362,6 +1484,19 @@ mod tests {
         assert_eq!(kh.verify("DB.EXAMPLE", 22, &a), HostKeyVerdict::Known);
         assert_eq!(kh.verify("::1", 2222, &b), HostKeyVerdict::Known);
         assert_eq!(kh.verify("fe80:0::1", 22, &c), HostKeyVerdict::Known);
+    }
+
+    /// An address is written in its canonical form, as OpenSSH writes it.
+    #[test]
+    fn trust_writes_the_canonical_address() {
+        let dir = tempfile::tempdir().unwrap();
+        let (kh, a, b) = (kh(dir.path()), key(), key());
+        kh.trust("127.1", 22, &a).unwrap();
+        kh.trust("0::7f00:1", 2222, &b).unwrap();
+        let text = std::fs::read_to_string(&kh.app).unwrap();
+        let names: Vec<&str> = text.lines().filter_map(|l| l.split(' ').next()).filter(|n| !n.is_empty()).collect();
+        assert_eq!(names, ["127.0.0.1", "[::127.0.0.1]:2222"]);
+        assert_eq!(kh.verify("127.0.0.1", 22, &a), HostKeyVerdict::Known);
     }
 
     /// A name that known_hosts would read back as something else (a pattern, a list, a
