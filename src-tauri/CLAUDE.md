@@ -222,6 +222,9 @@ What these rules do not cover (say it again in a PR that touches them):
 
 - Unit tests in `#[cfg(test)] mod tests` next to the code; integration tests in `tests/`
   (helpers in `tests/common/mod.rs`, TablePlus fixtures in `tests/fixtures/`).
+  `tests/common/fake_mysql.rs`: a fake MySQL server for the handshakes real servers cannot
+  be made to send (any auth plugin name, malformed keys, repeated switches), used by
+  `tests/mysql_auth_plugins.rs` (no database needed).
 - Integration tests run against real servers and read `TABLEMAX_TEST_*`
   (`TABLEMAX_TEST_PG_URLS`, `TABLEMAX_TEST_MYSQL_URLS`, `TABLEMAX_TEST_MONGO_URLS`,
   `TABLEMAX_TEST_MONGO_READER_URL`, `TABLEMAX_TEST_TLS_DIR`, `TABLEMAX_TEST_SSH`,
