@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { toAppError } from "../../lib/errors";
 import * as ipc from "../../lib/ipc";
 import { softDisabled } from "../../lib/softDisabled";
@@ -6,6 +6,7 @@ import { strings } from "../../lib/strings";
 import { tip } from "../../lib/tooltip";
 import type { KeyInfo, ObjectRef } from "../../lib/types";
 import { useChrome, useOnRequest } from "../../stores/chrome";
+import { useKeyBrowser } from "../../stores/keyBrowser";
 import { useWorkspaces } from "../../stores/workspaces";
 import { focusActiveTab } from "../workspace/focusActiveTab";
 import { KeyDeleteDialog } from "./KeyDeleteDialog";
@@ -116,8 +117,9 @@ export function KeyTab({ workspaceId, tabId, object }: Props) {
   const load: Load = state.key === key ? state.load : { s: "loading" };
 
   // The control that had the focus went with the state it belonged to (Refresh in the
-  // header, then "Key not found"): the focus stays in the tab, on what replaced it.
-  useEffect(() => {
+  // header, then "Key not found"): the focus stays in the tab, on what replaced it. Before
+  // the paint, so no key press lands on the page in between.
+  useLayoutEffect(() => {
     if (!hadFocus.current) return;
     hadFocus.current = false;
     const at = document.activeElement;
@@ -193,6 +195,8 @@ export function KeyTab({ workspaceId, tabId, object }: Props) {
           object={object}
           onCancel={() => setDeleting(false)}
           onDone={() => {
+            // The key tree (sidebar) forgets the key too: it is not listed until the next scan.
+            if (object.schema !== null) useKeyBrowser.getState().removeKey(workspaceId, object.schema, object.name);
             // The tab is closing with its Delete… button: the focus goes to what the pane shows next.
             setDeleting(false);
             focusActiveTab();

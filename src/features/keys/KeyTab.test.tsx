@@ -5,6 +5,7 @@ import { strings } from "../../lib/strings";
 import type { KeyInfo, ObjectRef, StringValue } from "../../lib/types";
 import { useChrome } from "../../stores/chrome";
 import { useConnections } from "../../stores/connections";
+import { useKeyBrowser } from "../../stores/keyBrowser";
 import { parseSnapshot, snapshot } from "../../stores/session";
 import { DEFAULT_SETTINGS, useSettings } from "../../stores/settings";
 import { type Tab, type Workspace, keyValueCapabilities, useWorkspaces } from "../../stores/workspaces";
@@ -283,12 +284,11 @@ test("the focus stays in the tab when a refresh replaces the control that had it
   fireEvent.click(refreshButton());
   expect(ipc.keyInfo).toHaveBeenCalledTimes(2);
   expect(await screen.findByText(k.notFound)).toBeInTheDocument();
-  expect(refreshButton()).toHaveFocus();
+  await waitFor(() => expect(refreshButton()).toHaveFocus());
   // And back to the header's Refresh when the key exists again.
   vi.mocked(ipc.keyInfo).mockResolvedValueOnce(info({ kind: "hash" }));
   fireEvent.click(refreshButton());
-  await waitFor(() => expect(header()).toBeInTheDocument());
-  expect(within(header()).getByRole("button", { name: k.refresh })).toHaveFocus();
+  await waitFor(() => expect(within(header()).getByRole("button", { name: k.refresh })).toHaveFocus());
 });
 
 test("Delete… asks first: nothing is sent before the confirmation, which names connection, database and key", async () => {
@@ -308,10 +308,14 @@ test("Delete… asks first: nothing is sent before the confirmation, which names
   expect(screen.queryByRole("dialog")).toBeNull();
   expect(ipc.keyDelete).not.toHaveBeenCalled();
   // Confirmed: the exact key of this tab, and only its tab closes.
+  const removeKey = vi.spyOn(useKeyBrowser.getState(), "removeKey");
   fireEvent.click(screen.getByRole("button", { name: h.delete }));
   fireEvent.click(screen.getByRole("button", { name: k.delete.confirm }));
   expect(ipc.keyDelete).toHaveBeenCalledWith("w1", binary, true);
   await waitFor(() => expect(useWorkspaces.getState().workspaces[0].tabs.map((t) => t.id)).toEqual(["t2"]));
+  // The sidebar's tree is told: the deleted key leaves the loaded keys and the database's count.
+  expect(removeKey).toHaveBeenCalledTimes(1);
+  expect(removeKey).toHaveBeenCalledWith("w1", "db3", binary.name);
 });
 
 // The same word composed (é) and decomposed (e + accent), a byte (0x41) and the text of its
