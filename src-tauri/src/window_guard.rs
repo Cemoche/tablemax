@@ -47,7 +47,13 @@ use crate::manager::{NOT_THIS_WINDOW, SessionManager};
 /// The commands that may be called with a bytes body (they take a `tauri::ipc::Request`),
 /// which the guard cannot read. A command goes here only when neither its body nor its
 /// headers carry a workspace, SQL session or transfer job id; say why next to its name.
-pub const RAW_BODY_COMMANDS: &[&str] = &[];
+pub const RAW_BODY_COMMANDS: &[&str] = &[
+    // The body is a diagram image (PNG or SVG bytes); the headers are the image format and
+    // a suggested file name (`transfer::image::parse_headers` reads nothing else). It takes
+    // no workspace, SQL session or transfer job id and opens no connection, so there is
+    // nothing of another window's to reach; its save dialog opens over the calling window.
+    "diagram_export_save",
+];
 
 /// A bytes body sent to a command that is not in [`RAW_BODY_COMMANDS`].
 pub const RAW_BODY_REFUSED: &str = "this command does not take a bytes body";
