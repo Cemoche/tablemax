@@ -39,6 +39,14 @@ pub async fn connections_list(
     state.list_connections().await
 }
 
+/// The one-time notice of the start-up repair of saved connections holding a password (#483).
+#[tauri::command]
+pub async fn connections_repair_notice(
+    state: State<'_, SessionManager>,
+) -> AppResult<crate::store::RepairNotice> {
+    state.repair_notice().await
+}
+
 #[tauri::command]
 pub async fn connection_save(
     state: State<'_, SessionManager>,

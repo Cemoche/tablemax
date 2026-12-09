@@ -167,12 +167,34 @@ describe("hostProblem: a Host that cannot be used, with fixed text (#327)", () =
     }
   });
 
-  test("only SQL Server and Redis (#297) are checked for now (#483); SQLite has no host", () => {
-    for (const kind of ["postgres", "mySql", "mariaDb", "mongoDb", "sqlite"] as const) {
-      for (const host of ["srv\\SQLEXPRESS", "/var/run/postgresql", "u:PW@h", "(local)", "h,1433"]) {
+  test("every engine's Host is a server name or an IP address (#483); SQLite has no host", () => {
+    for (const kind of ["postgres", "mySql", "mariaDb", "mongoDb", "clickHouse", "redis", "sqlServer"] as const) {
+      for (const host of [
+        "postgres://app:fixture-pass@db.example.com/shop",
+        "app:fixture-pass@db.example.com",
+        ":fixture-pass@db.example.com",
+        "db.example.com;password=fixture-pass",
+        "Server=db.example.com;Pwd=fixture-pass",
+        "db.example.com?password=fixture-pass",
+        "db.example.com/shop",
+        "db example.com",
+        "db.example.com\u0000",
+      ]) {
+        expect(hostProblem({ ...ms, kind, host }), `${kind} ${host}`).toBe(strings.form.hostOnly);
+      }
+      for (const host of ["db.example.com", "10.0.0.5", "::1", "[fe80::1]", "db_1", " db.example.com "]) {
         expect(hostProblem({ ...ms, kind, host }), `${kind} ${host}`).toBeNull();
       }
     }
+    // PostgreSQL's Host may be the directory of its Unix socket, never a user info.
+    expect(hostProblem({ ...ms, kind: "postgres", host: "/var/run/postgresql" })).toBeNull();
+    expect(hostProblem({ ...ms, kind: "postgres", host: "/tmp/app:fixture-pass@x" })).toBe(strings.form.hostOnly);
+    for (const kind of ["mySql", "mariaDb", "mongoDb", "redis"] as const) {
+      expect(hostProblem({ ...ms, kind, host: "/var/run/mysqld" }), kind).toBe(strings.form.hostOnly);
+    }
+    // The other engines take no SQL Server syntax, and SQLite has no host.
+    for (const host of ["(local)", "h,1433", "tcp:h"]) expect(hostProblem({ ...ms, kind: "postgres", host }), host).toBeNull();
+    expect(hostProblem({ ...ms, kind: "sqlite", host: "u:PW@h" })).toBeNull();
   });
 });
 
@@ -487,7 +509,7 @@ describe("Redis drafts (#297)", () => {
   });
 
   test("a Redis host with @, / or a space inside is not a host: a URL typed there carries its password (review of #479)", () => {
-    for (const ok of ["localhost", "cache.example.com", "10.0.0.5", "::1", "[::1]", "2001:db8::7", "", " h ", "srv\\x"]) {
+    for (const ok of ["localhost", "cache.example.com", "10.0.0.5", "::1", "[::1]", "2001:db8::7", "", " h "]) {
       expect(hostProblem(redis({ host: ok })), ok).toBeNull();
     }
     for (const bad of [
@@ -498,6 +520,8 @@ describe("Redis drafts (#297)", () => {
       "h/2",
       "/run/redis.sock",
       "h :6379",
+      // No engine's Host holds a backslash (#483).
+      "srv\\x",
     ]) {
       expect(hostProblem(redis({ host: bad })), bad).toBe(strings.form.hostOnly);
       expect(hostProblem(redis({ host: bad, ssh: ssh() })), bad).toBe(strings.form.hostOnly);

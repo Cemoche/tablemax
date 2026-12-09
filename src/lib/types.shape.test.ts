@@ -75,6 +75,7 @@ import type {
 } from "./types";
 import { RESIZE_DIRECTIONS, type ResizeDirection } from "./types";
 import type { ExportRequest, TransferEvent, TransferStart } from "./types";
+import type { RepairNotice } from "./types";
 import type {
   AlterOp,
   ColumnPatch,
@@ -268,6 +269,11 @@ test("WorkspaceInfo, RowCount and ConnectionConfig fixtures", () => {
     ssh: null,
   };
   expect(Object.keys(c)).toContain("envTag");
+});
+
+test("RepairNotice: connection names only (store::RepairNotice, #483)", () => {
+  const n: RepairNotice = JSON.parse('{"repaired":["Prod"],"check":[]}');
+  expect(Object.keys(n).sort()).toEqual(["check", "repaired"]);
 });
 
 // Literal JSON of ConnectionConfig with SSL and SSH, as store.rs serialises it

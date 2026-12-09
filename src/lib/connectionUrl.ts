@@ -4,7 +4,20 @@ import { parseRedisUrl, toRedisUrl } from "./redisUrl";
 import { defaultSslMode, defaultSslModeFor, isIpv6, isLocalHost, sslModesFor, tlsRisk } from "./ssl";
 import { strings } from "./strings";
 import type { ConnectionConfig, DriverKind, SshAuth, SshSettings, SslMode } from "./types";
-import { bracket, decode, parseSsh, parseSshAuth, sshQuery, userInfoEnd, withSshAuth } from "./urlParts";
+import {
+  bracket,
+  decode,
+  droppedParam,
+  holdsSecretParam,
+  isHostPort,
+  NOT_A_HOST,
+  parseSsh,
+  parseSshAuth,
+  rawAtAfterHost,
+  sshQuery,
+  userInfoEnd,
+  withSshAuth,
+} from "./urlParts";
 
 const SCHEME: Record<DriverKind, string> = {
   postgres: "postgresql",
@@ -162,6 +175,27 @@ export function importConnectionUrl(
   }
 }
 
+
+/**
+ * `text` (a URL of the engines `URL` reads) with a user info that holds a raw "/", "?" or "#"
+ * percent-encoded, so that `URL` reads the password whole, as the Redis, ClickHouse and
+ * MongoDB readers do (`userInfoEnd`); and the parts after the host as written, for
+ * `rawAtAfterHost`. A `host:port` authority has no user info, whatever follows (#483).
+ */
+function withEncodedUserInfo(text: string): { source: string; path?: string; query?: string; fragment?: string } {
+  const start = text.indexOf("://") + 3;
+  const afterScheme = text.slice(start);
+  const at = userInfoEnd(afterScheme, isHostPort);
+  const authority = /^[^/?#]*/.exec(afterScheme)?.[0] ?? "";
+  const userinfo = afterScheme.slice(0, Math.max(at, 0));
+  const source =
+    at >= 0 && !authority.includes("@")
+      ? `${text.slice(0, start)}${userinfo.replace(/[/?#]/g, encodeURIComponent)}${afterScheme.slice(at)}`
+      : text;
+  const m = /^[^/?#]*(?:\/([^?#]*))?(?:\?([^#]*))?(?:#(.*))?$/.exec(afterScheme.slice(at + 1));
+  return { source, path: m?.[1], query: m?.[2], fragment: m?.[3] };
+}
+
 export function parseConnectionUrl(input: string): ParsedConnectionUrl {
   const invalid = () => new Error(strings.url.invalid);
   const text = input.trim();
@@ -172,7 +206,7 @@ export function parseConnectionUrl(input: string): ParsedConnectionUrl {
     const { patch, password, ignored, refused } = parseMongoUri(text);
     if (refused.length > 0) throw new Error(strings.url.mongoRefused(refused));
     // The TLS mode always comes from the URI's own rules, never from the host.
-    return { config: patch, password, sslExplicit: true, warnings: ignored.map(strings.url.unknownParam) };
+    return { config: patch, password, sslExplicit: true, warnings: ignored.map(droppedParam) };
   }
   if (scheme === "redis" || scheme === "rediss") {
     const { patch, password, warnings } = parseRedisUrl(text);
@@ -182,17 +216,24 @@ export function parseConnectionUrl(input: string): ParsedConnectionUrl {
   if (scheme === "clickhouse") return parseClickHouseUrl(text);
   const kind = scheme ? KIND[scheme] : undefined;
   if (!kind) throw invalid();
+  const { source, path: rawPath, query: rawQuery, fragment: rawFragment } = withEncodedUserInfo(text);
   let url: URL;
   try {
-    url = new URL(text);
+    url = new URL(source);
   } catch {
     throw invalid();
   }
   const noSsl = { caFile: null, certFile: null, keyFile: null };
   if (kind === "sqlite") {
     const path = decode(url.pathname);
-    if (!path) throw invalid();
-    const warnings = [...url.searchParams.keys()].map((k) => strings.url.unknownParam(k));
+    // A file has no port: `sqlite://app:1234/…@…` is a password cut short, not a path (#483);
+    // so is `sqlite://app:/…@…`: with an authority and no user info, a raw "@" in the path.
+    if (!path || url.port) throw invalid();
+    const authority = /^[^/?#]*/.exec(text.slice(text.indexOf("://") + 3))?.[0] ?? "";
+    if (authority !== "" && !authority.includes("@") && rawAtAfterHost(rawPath, rawQuery, rawFragment)) {
+      throw new Error(strings.url.rawAt);
+    }
+    const warnings = [...url.searchParams.keys()].map(droppedParam);
     return {
       config: { kind, sqlitePath: path, passwordMode: "none", ssl: { mode: "prefer", ...noSsl }, ssh: null },
       password: null,
@@ -200,8 +241,17 @@ export function parseConnectionUrl(input: string): ParsedConnectionUrl {
       warnings,
     };
   }
+  // A raw "@" after the host is a password cut short (#483): never a database or a parameter.
+  if (rawAtAfterHost(rawPath, rawQuery, rawFragment)) throw new Error(strings.url.rawAt);
   let host = url.hostname.replace(/^\[|\]$/g, "");
   if (!host) throw invalid();
+  // The host, the user and the database are parts of the URL, never a connection string's
+  // `;password=` (JDBC, ADO.NET): such a part would be saved as it is (#483).
+  const user = decode(url.username);
+  const database = decode(url.pathname.replace(/^\//, ""));
+  if ([host, user, database].some(holdsSecretParam)) throw new Error(strings.url.misplacedSecret);
+  // A "%" is an IPv6 literal's zone only (`[fe80::1%25eth0]`); elsewhere an encoded part of something else.
+  if (NOT_A_HOST.test(host) || (host.includes("%") && !host.includes(":"))) throw invalid();
   let port = url.port ? Number(url.port) : DEFAULT_PORT[kind];
   if (kind === "sqlServer") {
     // `server,1433`: the port SQL Server tools write after a comma, not part of the name.
@@ -221,13 +271,13 @@ export function parseConnectionUrl(input: string): ParsedConnectionUrl {
       const found = key === "sslmode" ? FROM_LIBPQ[value.toLowerCase()] : FROM_MYSQL[value.toUpperCase()];
       if (found) mode = found;
       else if (key === "sslmode" && value.toLowerCase() === "allow") warnings.push(strings.url.sslAllowUnsupported);
-      else warnings.push(strings.url.invalidSslMode(value));
+      else warnings.push(strings.url.invalidSslMode);
     } else if (key === "ssh") {
       ssh = parseSsh(value, warnings);
       if (!ssh) throw invalid();
     } else if (key === "ssh-auth") {
       sshAuth = parseSshAuth(value, warnings) ?? sshAuth;
-    } else warnings.push(strings.url.unknownParam(key));
+    } else warnings.push(droppedParam(key));
   }
   ssh = withSshAuth(ssh, sshAuth, warnings);
   const sslExplicit = mode !== null;
@@ -236,13 +286,12 @@ export function parseConnectionUrl(input: string): ParsedConnectionUrl {
     warnings.push(noVerifyCa);
   }
   const password = url.password ? decode(url.password) : null;
-  const database = decode(url.pathname.replace(/^\//, ""));
   return {
     config: {
       kind,
       host,
       port,
-      ...(url.username ? { user: decode(url.username) } : {}),
+      ...(user ? { user } : {}),
       database: database || null,
       sqlitePath: null,
       ssl: { mode: mode ?? defaultSslMode(host, ssh !== null), ...noSsl },
@@ -275,10 +324,11 @@ const CLICKHOUSE_SSLMODE: Record<string, SslMode> = {
 /** A raw character no URL holds: white space or a control character. */
 const RAW_REFUSED = /[\s\p{Cc}]/u;
 /**
- * What a ClickHouse Host never holds (the form's `hostProblem` says so under the field): a user
- * info, a path, a query or fragment, a space, a backslash, a ";" or a control character.
+ * What a Host never holds (the form's `hostProblem` says so under the field): a user info, a
+ * path, a query or fragment, a parameter, a space, a backslash or a control character
+ * (`NOT_A_HOST`, every engine since #483).
  */
-export const HOST_REFUSED = /[@/\s\\;?#\p{Cc}]/u;
+export const HOST_REFUSED = NOT_A_HOST;
 /** A control character in a decoded name (C0, DEL, C1): it would end up in a header or a query. */
 const CONTROL = /\p{Cc}/u;
 
@@ -362,6 +412,8 @@ function parseClickHouseUrl(input: string): ParsedConnectionUrl {
   const rawPassword = colon >= 0 ? userinfo.slice(colon + 1) : "";
   const password = rawPassword !== "" ? name(rawPassword) : null;
   const database = name(path);
+  if ([user, database].some(holdsSecretParam)) throw new Error(strings.url.misplacedSecret);
+  if (NOT_A_HOST.test(host)) throw invalid();
 
   const warnings: string[] = [];
   let mode: SslMode | null = null;
@@ -379,13 +431,13 @@ function parseClickHouseUrl(input: string): ParsedConnectionUrl {
         warnings.push(t.urlPrefer);
       } else if (CLICKHOUSE_SSLMODE[lower]) mode = CLICKHOUSE_SSLMODE[lower];
       else if (lower === "allow") warnings.push(strings.url.sslAllowUnsupported);
-      else warnings.push(strings.url.invalidSslMode(value));
+      else warnings.push(strings.url.invalidSslMode);
     } else if (key === "ssh") {
       ssh = parseSsh(value, warnings);
       if (!ssh) throw invalid();
     } else if (key === "ssh-auth") {
       sshAuth = parseSshAuth(value, warnings) ?? sshAuth;
-    } else warnings.push(strings.url.unknownParam(key));
+    } else warnings.push(droppedParam(key));
   }
   if (m[4] !== undefined) warnings.push(t.urlFragmentIgnored);
   ssh = withSshAuth(ssh, sshAuth, warnings);

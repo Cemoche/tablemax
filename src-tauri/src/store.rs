@@ -208,6 +208,13 @@ const MIGRATIONS: &[&str] = &[
          updated_at INTEGER NOT NULL,
          UNIQUE(connection_id, name)
      );",
+    // 4: the connections a start-up repair rewrote without a password found in a saved field
+    // (`repair_leaked_secrets`, #483), or left to be checked, until their notice is shown.
+    "CREATE TABLE IF NOT EXISTS secret_repairs(
+         connection_id TEXT PRIMARY KEY,
+         needs_check INTEGER NOT NULL,
+         shown INTEGER NOT NULL DEFAULT 0
+     );",
 ];
 
 /// The `user_version` the migrations bring `app.db` to.
@@ -393,6 +400,48 @@ impl ConnectionStore {
         Ok(())
     }
 
+    /// Remembers that connection `id` was rewritten without a password (`check` false: its
+    /// notice is due again) or may hold part of one (`check` true: said once, then quiet).
+    pub fn remember_repair(&self, id: &str, check: bool) -> AppResult<()> {
+        let conn = self.lock()?;
+        let sql = if check {
+            "INSERT OR IGNORE INTO secret_repairs(connection_id, needs_check, shown) VALUES(?1, 1, 0)"
+        } else {
+            "INSERT INTO secret_repairs(connection_id, needs_check, shown) VALUES(?1, 0, 0)
+             ON CONFLICT(connection_id) DO UPDATE SET needs_check = 0, shown = 0"
+        };
+        conn.execute(sql, params![id]).map_err(io_err)?;
+        Ok(())
+    }
+
+    /// The names of the connections whose repair notice is due, marked shown: one window,
+    /// once. Names only, never a value.
+    pub fn take_repair_notice(&self) -> AppResult<RepairNotice> {
+        let conn = self.lock()?;
+        let tx = conn.unchecked_transaction().map_err(io_err)?;
+        let mut notice = RepairNotice::default();
+        {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT c.name, r.needs_check FROM secret_repairs r
+                     JOIN connections c ON c.id = r.connection_id
+                     WHERE r.shown = 0 ORDER BY c.name COLLATE NOCASE, c.id",
+                )
+                .map_err(io_err)?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?)))
+                .map_err(io_err)?;
+            for row in rows {
+                let (name, check) = row.map_err(io_err)?;
+                if check { &mut notice.check } else { &mut notice.repaired }.push(name);
+            }
+        }
+        tx.execute("UPDATE secret_repairs SET shown = 1 WHERE shown = 0", [])
+            .map_err(io_err)?;
+        tx.commit().map_err(io_err)?;
+        Ok(notice)
+    }
+
     /// True when a connection `id` is saved.
     pub fn exists(&self, id: &str) -> AppResult<bool> {
         let conn = self.lock()?;
@@ -415,6 +464,8 @@ impl ConnectionStore {
         // Its boards go with it (their queries may hold values, like the history).
         tx.execute("DELETE FROM boards WHERE connection_id = ?1", params![id])
             .map_err(io_err)?;
+        tx.execute("DELETE FROM secret_repairs WHERE connection_id = ?1", params![id])
+            .map_err(io_err)?;
         tx.execute("DELETE FROM connections WHERE id = ?1", params![id])
             .map_err(io_err)?;
         // The history of a connection goes with it (it may hold sensitive values).
@@ -425,6 +476,511 @@ impl ConnectionStore {
         .map_err(io_err)?;
         tx.commit().map_err(io_err)
     }
+}
+
+/// A host with a character no host holds (#483): a user info, a path, a query or fragment, a
+/// parameter (`;`, `=`, `&`), a backslash, white space or a control character. Such a host is
+/// a URL, `user:password@host` or a connection string typed in a host field: saved, its
+/// password would sit in `app.db` and in the connection list (`NOT_A_HOST` in `urlParts.ts`).
+fn not_a_host(text: &str) -> bool {
+    text.trim().chars().any(|c| {
+        matches!(c, '@' | '/' | '\\' | ';' | '?' | '#' | '=' | '&') || c.is_whitespace() || c.is_control()
+    })
+}
+
+/// Refusal of a connection's host that is not one ([`host_problem`]): fixed text, nothing of the host.
+pub const HOST_ONLY: &str = "the host must be a server name or an IP address only, without a user, a password, a path or a space: enter the user and the password in their own fields";
+/// The same for the SSH host.
+pub const SSH_HOST_ONLY: &str = "the SSH host must be a host name, an IP address or a ~/.ssh/config alias only, without a user, a password, a path or a space";
+/// The same for MongoDB's other hosts.
+pub const MONGO_HOSTS_ONLY: &str = "the other MongoDB hosts must be host:port entries only, without a user, a password, a path or a space";
+
+/// Why `cfg` cannot be saved, tested or opened because of a host that is not one (#483):
+/// its host, its SSH host or one of MongoDB's other hosts. A PostgreSQL host may be the
+/// directory of its Unix socket (a path, but never a user info); SQLite has no host.
+pub fn host_problem(cfg: &ConnectionConfig) -> Option<&'static str> {
+    if cfg.kind == DriverKind::Sqlite {
+        return None;
+    }
+    let host = cfg.host.trim();
+    let bad = if cfg.kind == DriverKind::Postgres && host.starts_with('/') {
+        host.chars().any(|c| c == '@' || c.is_control())
+    } else {
+        not_a_host(host)
+    };
+    if bad {
+        return Some(HOST_ONLY);
+    }
+    if cfg.ssh.as_ref().is_some_and(|s| not_a_host(&s.host)) {
+        return Some(SSH_HOST_ONLY);
+    }
+    if cfg.mongo.as_ref().is_some_and(|m| m.extra_hosts.iter().any(|h| not_a_host(h))) {
+        return Some(MONGO_HOSTS_ONLY);
+    }
+    None
+}
+
+/// `s` percent-decoded; as written when an escape is malformed or the bytes are not UTF-8.
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let hex = |j: usize| b.get(j).and_then(|&c| (c as char).to_digit(16));
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] != b'%' {
+            out.push(b[i]);
+            i += 1;
+            continue;
+        }
+        let (Some(h), Some(l)) = (hex(i + 1), hex(i + 2)) else {
+            return s.to_string();
+        };
+        out.push((h * 16 + l) as u8);
+        i += 3;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| s.to_string())
+}
+
+/// What a host field holding `[scheme://][user[:password]@]host[:port][/database…]` meant.
+struct HostText {
+    host: String,
+    port: Option<u16>,
+    user: Option<String>,
+    password: Option<String>,
+    database: Option<String>,
+}
+
+/// `text` without a leading `scheme://`.
+fn without_scheme(text: &str) -> &str {
+    match text.split_once("://") {
+        Some((scheme, rest))
+            if scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+                && scheme.chars().all(|c| c.is_ascii_alphanumeric() || "+.-".contains(c)) =>
+        {
+            rest
+        }
+        _ => text,
+    }
+}
+
+/// `host`, `host:port`, `[v6]` or `[v6]:port` as host and port.
+fn split_port(hostport: &str) -> (String, Option<u16>) {
+    if let Some((v6, after)) = hostport.strip_prefix('[').and_then(|r| r.split_once(']')) {
+        return (v6.to_string(), after.strip_prefix(':').and_then(|p| p.parse().ok()));
+    }
+    match hostport.rsplit_once(':') {
+        Some((h, p)) if !h.contains(':') && !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => {
+            (h.to_string(), p.parse().ok())
+        }
+        _ => (hostport.to_string(), None),
+    }
+}
+
+/// `host`, `host:port`, `[v6]` or `[v6]:port` (SQL Server's `host,port` too): an authority
+/// without user info (`isHostPort` in `connectionUrl.ts`).
+fn is_host_port(authority: &str) -> bool {
+    let rest = if let Some(inner) = authority.strip_prefix('[') {
+        match inner.split_once(']') {
+            Some((_, after)) => after,
+            None => return false,
+        }
+    } else {
+        let end = authority.find(':').unwrap_or(authority.len());
+        if authority[..end].contains(['[', ']', '@']) {
+            return false;
+        }
+        &authority[end..]
+    };
+    rest.is_empty()
+        || rest
+            .strip_prefix(':')
+            .is_some_and(|p| p.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Where the user info of `rest` (a URL's text after the scheme) ends, as `userInfoEnd` of
+/// `urlParts.ts` reads it with `isHostPort`: the authority's last "@"; with none, a host[:port]
+/// authority has no user info, whatever follows (`h:27017/?appName=a@b`, `h/x?ssh=me@b`), and
+/// only a text starting `name:` ends at its first "@" (a password holding a raw "/", "?" or
+/// "#"). Both sides read the cases of `src/lib/user-info-cases.json`.
+fn user_info_end(rest: &str) -> Option<usize> {
+    let authority = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
+    if let Some(at) = authority.rfind('@') {
+        return Some(at);
+    }
+    if is_host_port(authority) {
+        return None;
+    }
+    let colon = rest.find([':', '@', '/', '?', '#'])?;
+    if !rest[colon..].starts_with(':') {
+        return None;
+    }
+    rest[colon..].find('@').map(|i| colon + i)
+}
+
+/// The parts of a host field that holds an "@" (`[scheme://][user[:password]@]host…`): the
+/// user info as [`user_info_end`] finds it; without one, the host and port of the authority
+/// and no password. `None` without an "@".
+fn host_text(text: &str) -> Option<HostText> {
+    let rest = without_scheme(text.trim());
+    if !rest.contains('@') {
+        return None;
+    }
+    let (userinfo, after) = match user_info_end(rest) {
+        Some(at) => (&rest[..at], &rest[at + 1..]),
+        None => ("", rest),
+    };
+    let end = after.find(['/', '?', '#', ';']).unwrap_or(after.len());
+    let (host, port) = split_port(&after[..end]);
+    let database = after[end..]
+        .strip_prefix('/')
+        .map(|p| &p[..p.find(['?', '#', ';']).unwrap_or(p.len())])
+        .filter(|d| !d.is_empty())
+        .map(percent_decode);
+    let (user, password) = match userinfo.split_once(':') {
+        Some((u, p)) => (u, Some(p)),
+        None => (userinfo, None),
+    };
+    Some(HostText {
+        host,
+        port,
+        user: (!user.is_empty()).then(|| percent_decode(user)),
+        password: password.filter(|p| !p.is_empty()).map(percent_decode),
+        database,
+    })
+}
+
+/// The words of a parameter name: split at `_ - .` and where a lower-case letter or a digit
+/// meets an upper-case one (`sslPassword`, `api_key`).
+fn name_words(name: &str) -> Vec<String> {
+    let mut words = vec![String::new()];
+    let mut prev_lower = false;
+    for c in name.chars() {
+        if !c.is_ascii_alphanumeric() {
+            words.push(String::new());
+            prev_lower = false;
+            continue;
+        }
+        if c.is_ascii_uppercase() && prev_lower {
+            words.push(String::new());
+        }
+        prev_lower = c.is_ascii_lowercase() || c.is_ascii_digit();
+        if let Some(w) = words.last_mut() {
+            w.push(c.to_ascii_lowercase());
+        }
+    }
+    words.retain(|w| !w.is_empty());
+    words
+}
+
+/// Whether a parameter's name says it carries a secret (`isSecretParam` in `urlParts.ts`,
+/// cases shared in `src/lib/user-info-cases.json`): one of its whole words is a secret's
+/// (`password`, `pwd`, `token`, `key`…), or the whole name is libpq's `sslpassword`; never a
+/// name whose last word is `file` or `path`, nor a word that merely contains one
+/// (`Passport`, `Bypass`).
+fn is_secret_name(name: &str) -> bool {
+    const WORDS: [&str; 14] = [
+        "password", "passwd", "pass", "pwd", "passphrase", "secret", "token", "key", "apikey",
+        "accesskey", "privatekey", "credential", "credentials", "sslpassword",
+    ];
+    let words = name_words(name);
+    if words.last().is_some_and(|w| w == "file" || w == "path") {
+        return false;
+    }
+    words.iter().any(|w| WORDS.contains(&w.as_str()))
+}
+
+/// `text` without its `name=value` parameters whose name is a secret's (`;password=…`,
+/// `?pwd=…`, `&token=…`; the name one word), and the first such value.
+fn strip_secret_params(text: &str) -> (String, Option<String>) {
+    let mut out = String::new();
+    let mut found = None;
+    let mut rest = text;
+    loop {
+        let end = rest.find([';', '&', '?']).unwrap_or(rest.len());
+        let part = &rest[..end];
+        let secret = part.split_once('=').filter(|(name, _)| {
+            let name = name.trim();
+            !name.is_empty()
+                && name.chars().all(|c| c.is_ascii_alphanumeric() || "_-.".contains(c))
+                && is_secret_name(name)
+        });
+        match secret {
+            Some((_, value)) => {
+                found = found.or_else(|| Some(percent_decode(value.trim())));
+            }
+            None => out.push_str(part),
+        }
+        if end == rest.len() {
+            break;
+        }
+        out.push_str(&rest[end..end + 1]);
+        rest = &rest[end + 1..];
+    }
+    if found.is_none() {
+        return (text.to_string(), None);
+    }
+    let cleaned = out.trim_end_matches([';', '&', '?']).to_string();
+    (cleaned, found)
+}
+
+/// `text` with the password of any URL user info in it removed (`scheme://user:pw@…` →
+/// `scheme://user@…`), and the first password removed.
+fn strip_url_password(text: &str) -> (String, Option<String>) {
+    let mut out = text.to_string();
+    let mut found = None;
+    let mut from = 0;
+    while let Some(i) = out[from..].find("://").map(|i| from + i + 3) {
+        let rest = &out[i..];
+        let authority = rest.find(['/', '?', '#', ' ']).unwrap_or(rest.len());
+        let cut = rest[..authority].rfind('@').and_then(|at| {
+            let colon = rest[..at].find(':')?;
+            (colon + 1 < at).then_some((colon, at))
+        });
+        match cut {
+            Some((colon, at)) => {
+                found = found.or_else(|| Some(percent_decode(&rest[colon + 1..at])));
+                out.replace_range(i + colon..i + at, "");
+                from = i + colon;
+            }
+            None => from = i,
+        }
+    }
+    (out, found)
+}
+
+/// `text` (a host, a user, a database: fields a connection string can end up in) without a
+/// URL's password nor secret parameters; what was removed goes to `found`.
+fn scrub_text(text: &mut String, found: &mut Option<String>) {
+    let (t, a) = strip_url_password(text);
+    let (t, b) = strip_secret_params(&t);
+    *found = found.take().or(a).or(b);
+    *text = t;
+}
+
+/// `text` (a name, a group, an option's value: free text no import wrote `name=value` into)
+/// without a URL's password; the password is dropped, never kept (#483 review).
+fn scrub_free_text(text: &mut String) -> bool {
+    let (t, found) = strip_url_password(text);
+    *text = t;
+    found.is_some()
+}
+
+/// A secret found in a saved field of a connection, by where it goes.
+#[derive(Default)]
+struct Found {
+    db: Option<String>,
+    ssh: Option<String>,
+    /// A password was cut out of a field it cannot be taken from (name, group, option, a
+    /// SQLite path): dropped, said in the notice.
+    dropped: bool,
+    /// A field may hold part of a password and was left as it is: said in the notice.
+    check: bool,
+}
+
+/// Whether `host` (the rest of a database written by an earlier import) is a server name a
+/// URL could have held: a dotted name, `localhost`, or a bracketed IPv6 literal.
+fn looks_like_server(host: &str) -> bool {
+    !host.is_empty()
+        && !not_a_host(host)
+        && (host.contains('.') || host == "localhost" || host.contains(':'))
+}
+
+/// The trace an earlier import left of `scheme://user:1234/<rest of password>@host[:port][/db]`
+/// (review of #558): host = the user, port = the password's digits, no user, database =
+/// `<rest>@host[:port][/db]`. `c` with its host, port, user and database restored, and the
+/// password; `None` for any other connection.
+fn cut_short_import(c: &ConnectionConfig) -> Option<(ConnectionConfig, String)> {
+    let database = c.database.as_deref()?;
+    if c.kind == DriverKind::Sqlite || !c.user.is_empty() || c.host.is_empty() || not_a_host(&c.host) {
+        return None;
+    }
+    let at = database.rfind('@')?;
+    let (rest_of_password, after) = (&database[..at], &database[at + 1..]);
+    let (hostport, db) = after.split_once('/').unwrap_or((after, ""));
+    let (host, port) = split_port(hostport);
+    if rest_of_password.is_empty() || !looks_like_server(&host) {
+        return None;
+    }
+    let password = format!("{}/{rest_of_password}", c.port);
+    let mut fixed = c.clone();
+    fixed.user = std::mem::take(&mut fixed.host);
+    fixed.host = host;
+    fixed.port = port.unwrap_or(default_port(c.kind));
+    fixed.database = (!db.is_empty()).then(|| db.to_string());
+    Some((fixed, password))
+}
+
+/// The default port of a network engine (as the form's).
+fn default_port(kind: DriverKind) -> u16 {
+    match kind {
+        DriverKind::Postgres => 5432,
+        DriverKind::MySql | DriverKind::MariaDb => 3306,
+        DriverKind::SqlServer => 1433,
+        DriverKind::ClickHouse => 8123,
+        DriverKind::MongoDb => 27017,
+        DriverKind::Redis => 6379,
+        DriverKind::Sqlite => 0,
+    }
+}
+
+/// A SQLite path an earlier import wrote from `sqlite://user:1234/<rest of password>@x/path`:
+/// `/<rest>@x/path`, the "@" in its first part. The path without that part when no file is
+/// there (a real path may hold an "@": then it is only said); `None` for any other path.
+fn sqlite_cut_short(path: &str) -> Option<Option<String>> {
+    let (first, rest) = path.strip_prefix('/')?.split_once('/')?;
+    if !first.contains('@') {
+        return None;
+    }
+    let exists = Path::new(path).exists();
+    Some((!exists && !rest.is_empty()).then(|| format!("/{rest}")))
+}
+
+/// `cfg` without any secret in its saved fields (#483): a host field holding a user info
+/// becomes its host (its port, user and database filling those the connection lacks); a
+/// URL's password or a secret parameter is cut out of the host, user and database fields; a
+/// name, a group or an option loses only a URL's password; the trace of a password cut short
+/// by an earlier import is read back ([`cut_short_import`], [`sqlite_cut_short`]).
+fn scrub(cfg: &ConnectionConfig) -> (ConnectionConfig, Found) {
+    let mut c = cfg.clone();
+    let mut found = Found::default();
+    if c.kind != DriverKind::Sqlite
+        && let Some(h) = host_text(&c.host)
+    {
+        c.host = h.host;
+        c.port = h.port.unwrap_or(c.port);
+        if c.user.is_empty() {
+            c.user = h.user.unwrap_or_default();
+        }
+        if c.database.as_deref().unwrap_or_default().is_empty() && h.database.is_some() {
+            c.database = h.database;
+        }
+        found.db = h.password;
+    }
+    for text in [Some(&mut c.host), Some(&mut c.user), c.database.as_mut()].into_iter().flatten() {
+        scrub_text(text, &mut found.db);
+    }
+    if let Some((fixed, password)) = cut_short_import(&c) {
+        c = fixed;
+        found.db = found.db.take().or(Some(password));
+    } else if c.kind != DriverKind::Sqlite && c.user.is_empty() && c.database.as_deref().is_some_and(|d| d.contains('@')) {
+        found.check = true;
+    }
+    for text in [Some(&mut c.name), c.group.as_mut()].into_iter().flatten() {
+        found.dropped |= scrub_free_text(text);
+    }
+    if c.kind == DriverKind::Sqlite
+        && let Some(path) = c.sqlite_path.clone()
+        && let Some(cut) = sqlite_cut_short(&path)
+    {
+        match cut {
+            Some(fixed) => {
+                c.sqlite_path = Some(fixed);
+                found.dropped = true;
+            }
+            None => found.check = true,
+        }
+    }
+    if let Some(m) = c.mongo.as_mut() {
+        for host in &mut m.extra_hosts {
+            if let Some(h) = host_text(host) {
+                *host = match h.port {
+                    Some(p) if h.host.contains(':') => format!("[{}]:{p}", h.host),
+                    Some(p) => format!("{}:{p}", h.host),
+                    None => h.host,
+                };
+                found.db = found.db.take().or(h.password);
+            }
+        }
+        for (_, value) in &mut m.options {
+            found.dropped |= scrub_free_text(value);
+        }
+    }
+    if let Some(s) = c.ssh.as_mut() {
+        if let Some(h) = host_text(&s.host) {
+            s.host = h.host;
+            s.port = h.port.or(s.port);
+            if s.user.as_deref().unwrap_or_default().is_empty() {
+                s.user = h.user;
+            }
+            found.ssh = h.password;
+        }
+        scrub_text(&mut s.host, &mut found.ssh);
+        if let Some(user) = s.user.as_mut() {
+            scrub_text(user, &mut found.ssh);
+        }
+    }
+    (c, found)
+}
+
+/// Where a secret found in a saved field goes: the keyring under `mode` Keyring or None (a
+/// secret already stored there is kept), and the storage is then the keyring; without a
+/// keyring, or under Ask, it is dropped and asked at each connect.
+fn keep_found(secrets: &dyn SecretStore, key: &SecretKey, mode: PasswordMode, found: &str) -> PasswordMode {
+    if mode == PasswordMode::Ask || !secrets.available() {
+        return PasswordMode::Ask;
+    }
+    match secrets.get(key) {
+        Ok(Some(_)) => PasswordMode::Keyring,
+        Ok(None) if secrets.set(key, found).is_ok() => PasswordMode::Keyring,
+        _ => PasswordMode::Ask,
+    }
+}
+
+/// What [`repair_leaked_secrets`] did: the ids of the connections rewritten without a
+/// password, and of those left as they were that may hold part of one.
+#[derive(Debug, Default, PartialEq)]
+pub struct LeakRepair {
+    pub repaired: Vec<String>,
+    pub check: Vec<String>,
+}
+
+/// The notice of a repair (`connections_repair_notice`): connection NAMES, never a value.
+#[derive(Debug, Default, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct RepairNotice {
+    /// A password stored in clear in their settings was moved to the keyring or removed.
+    pub repaired: Vec<String>,
+    /// Their settings may hold part of a password: to check by hand.
+    pub check: Vec<String>,
+}
+
+/// Repairs the saved connections that hold a password in a saved field (#483: a URL typed
+/// or pasted in a host field by an earlier build, a password cut into a database): each such
+/// field is rewritten without it ([`scrub`]), the secret moved to the keyring when it can be,
+/// else dropped and the connection set to ask for it. The rows are rewritten in place
+/// (`secure_delete` erases the old ones) and remembered for the one-time notice
+/// ([`ConnectionStore::take_repair_notice`]). Nothing is logged.
+pub fn repair_leaked_secrets(store: &ConnectionStore, secrets: &dyn SecretStore) -> AppResult<LeakRepair> {
+    let mut out = LeakRepair::default();
+    for cfg in store.list()? {
+        let (mut fixed, found) = scrub(&cfg);
+        if fixed == cfg {
+            if found.check {
+                store.remember_repair(&cfg.id, true)?;
+                out.check.push(cfg.id);
+            }
+            continue;
+        }
+        if fixed.kind != DriverKind::Sqlite {
+            if let Some(pw) = &found.db {
+                let key = SecretKey::new(fixed.id.clone(), SecretKind::DbPassword);
+                fixed.password_mode = keep_found(secrets, &key, fixed.password_mode, pw);
+            }
+            if let (Some(pw), Some(ssh)) = (&found.ssh, fixed.ssh.as_mut())
+                && ssh.auth == SshAuth::Password
+            {
+                let key = SecretKey::new(fixed.id.clone(), SecretKind::SshPassword);
+                ssh.secret_mode = keep_found(secrets, &key, ssh.secret_mode, pw);
+            }
+        }
+        store.upsert(&fixed)?;
+        // Said only when a password was found (moved or removed), not for a host merely tidied.
+        if found.db.is_some() || found.ssh.is_some() || found.dropped {
+            store.remember_repair(&fixed.id, false)?;
+            out.repaired.push(fixed.id);
+        }
+    }
+    Ok(out)
 }
 
 /// True when both configs designate the same server account, reached through the same
@@ -476,6 +1032,11 @@ pub fn save_connection(
     password: Option<String>,
     ssh_secret: Option<String>,
 ) -> AppResult<ConnectionConfig> {
+    // Every path that saves (the form, an import) goes through here: a host that is not one
+    // would put a typed URL's password in `app.db` (#483).
+    if let Some(message) = host_problem(&cfg) {
+        return Err(AppError::new(ErrorKind::Invalid, message));
+    }
     if cfg.kind == DriverKind::Sqlite {
         cfg.password_mode = PasswordMode::None;
         cfg.ssh = None;
@@ -1427,5 +1988,390 @@ mod tests {
         let c = Connection::open(&path).unwrap();
         assert_eq!(user_version(&c), SCHEMA_VERSION + 5);
         assert_eq!(schema(&c), ["table later"]);
+    }
+
+    // ---- #483: no password in a saved field ----
+
+    const PW: &str = "fixture-pass";
+
+    /// Whether any file under `dir` (app.db and its journal or WAL) holds `needle`.
+    fn files_hold(dir: &Path, needle: &str) -> bool {
+        let mut stack = vec![dir.to_path_buf()];
+        while let Some(p) = stack.pop() {
+            if p.is_dir() {
+                stack.extend(std::fs::read_dir(&p).unwrap().map(|e| e.unwrap().path()));
+            } else if let Ok(bytes) = std::fs::read(&p)
+                && bytes.windows(needle.len()).any(|w| w == needle.as_bytes())
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// A connection of `kind` as the URL import builds it (its password apart).
+    fn imported(kind: DriverKind) -> ConnectionConfig {
+        let mut c = cfg("db.example.com", PasswordMode::Keyring);
+        c.kind = kind;
+        c.host = "db.example.com".into();
+        c.user = "app".into();
+        c.database = Some(if kind == DriverKind::Redis { "2" } else { "shop" }.into());
+        c.mongo = (kind == DriverKind::MongoDb).then(|| MongoSettings {
+            srv: false,
+            extra_hosts: vec!["db2.example.com:27018".into()],
+            auth_source: None,
+            auth_mechanism: MongoAuth::Default,
+            replica_set: None,
+            options: vec![("appName".into(), "tablemax".into())],
+        });
+        c.redis = (kind == DriverKind::Redis).then(RedisSettings::default);
+        c
+    }
+
+    const ENGINES: [DriverKind; 7] = [
+        DriverKind::Postgres,
+        DriverKind::MySql,
+        DriverKind::MariaDb,
+        DriverKind::SqlServer,
+        DriverKind::ClickHouse,
+        DriverKind::MongoDb,
+        DriverKind::Redis,
+    ];
+
+    #[test]
+    fn an_imported_connection_is_saved_without_its_password_in_any_byte() {
+        for kind in ENGINES {
+            let dir = tempfile::tempdir().unwrap();
+            let store = open(&dir);
+            let sec = MemorySecretStore::new();
+            let saved = save_connection(&store, &sec, imported(kind), Some(PW.into()), None).unwrap();
+            let key = SecretKey::new(saved.id.clone(), SecretKind::DbPassword);
+            assert_eq!(sec.get(&key).unwrap().as_deref(), Some(PW), "{kind:?}: in the keyring");
+            assert!(!format!("{saved:?}").contains("fixture"), "{kind:?}: Debug");
+            assert!(!format!("{:?}", store.list().unwrap()).contains("fixture"));
+            drop(store);
+            assert!(!files_hold(dir.path(), "fixture"), "{kind:?}: on disk");
+        }
+    }
+
+    #[test]
+    fn a_host_holding_a_url_user_info_or_a_parameter_is_never_saved() {
+        for kind in ENGINES {
+            for host in [
+                format!("postgres://app:{PW}@db.example.com/shop"),
+                format!("app:{PW}@db.example.com"),
+                format!(":{PW}@db.example.com"),
+                format!("db.example.com;password={PW}"),
+                format!("Server=db.example.com;Pwd={PW}"),
+                format!("db.example.com?password={PW}"),
+                "db.example.com/shop".into(),
+                "db example.com".into(),
+                "db.example.com\0".into(),
+            ] {
+                let dir = tempfile::tempdir().unwrap();
+                let store = open(&dir);
+                let mut c = imported(kind);
+                c.host = host.clone();
+                assert_eq!(host_problem(&c), Some(HOST_ONLY), "{kind:?} {host:?}");
+                let err = save_connection(&store, &MemorySecretStore::new(), c, None, None).unwrap_err();
+                assert_eq!(err.kind, ErrorKind::Invalid, "{kind:?} {host:?}");
+                assert!(!err.message.contains("fixture") && !err.message.contains("example"));
+                assert!(store.list().unwrap().is_empty());
+                drop(store);
+                assert!(!files_hold(dir.path(), "fixture"), "{kind:?} {host:?}: on disk");
+            }
+            for host in ["db.example.com", "10.0.0.5", "::1", "db_1"] {
+                let mut c = imported(kind);
+                c.host = host.into();
+                assert_eq!(host_problem(&c), None, "{kind:?} {host:?}");
+            }
+        }
+        // PostgreSQL's socket directory; SQLite has no host.
+        let mut pg = imported(DriverKind::Postgres);
+        pg.host = "/var/run/postgresql".into();
+        assert_eq!(host_problem(&pg), None);
+        pg.host = format!("/tmp/app:{PW}@x");
+        assert_eq!(host_problem(&pg), Some(HOST_ONLY));
+        let mut my = imported(DriverKind::MySql);
+        my.host = "/var/run/mysqld".into();
+        assert_eq!(host_problem(&my), Some(HOST_ONLY));
+        let mut lite = sqlite_cfg(PasswordMode::None);
+        lite.host = format!("app:{PW}@x");
+        assert_eq!(host_problem(&lite), None);
+        // An SSH host and MongoDB's other hosts are hosts too.
+        let mut tunnel = ssh_cfg(SshAuth::Password);
+        tunnel.ssh.as_mut().unwrap().host = "deploy:tunnel-pass@bastion".into();
+        assert_eq!(host_problem(&tunnel), Some(SSH_HOST_ONLY));
+        let mut mongo = imported(DriverKind::MongoDb);
+        mongo.mongo.as_mut().unwrap().extra_hosts = vec![format!("app:{PW}@db2.example.com:27018")];
+        assert_eq!(host_problem(&mongo), Some(MONGO_HOSTS_ONLY));
+        for m in [HOST_ONLY, SSH_HOST_ONLY, MONGO_HOSTS_ONLY] {
+            assert!(!m.contains("fixture") && !m.contains("tunnel-pass"));
+        }
+    }
+
+    /// Writes `c` as an earlier build did, without the checks of `save_connection`.
+    fn stored_as_before(store: &ConnectionStore, id: &str, mut c: ConnectionConfig) -> ConnectionConfig {
+        c.id = id.into();
+        store.upsert(&c).unwrap();
+        c
+    }
+
+    #[test]
+    fn a_password_found_in_a_saved_field_moves_to_the_keyring_on_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(&dir);
+        let sec = MemorySecretStore::new();
+        let mut url_host = imported(DriverKind::Postgres);
+        url_host.host = format!("postgresql://app:{}@db.example.com:5433/shop", "fixture%40pass");
+        url_host.user = String::new();
+        url_host.database = None;
+        stored_as_before(&store, "url-host", url_host);
+        let mut info_host = imported(DriverKind::MySql);
+        info_host.host = format!("app:{PW}@db.example.com");
+        stored_as_before(&store, "info-host", info_host);
+        let mut ado = imported(DriverKind::SqlServer);
+        ado.host = format!("db.example.com;Pwd={PW}");
+        stored_as_before(&store, "ado", ado);
+        let mut named = imported(DriverKind::Postgres);
+        named.name = format!("postgres://app:{PW}@db.example.com/shop");
+        named.database = Some(format!("shop;password={PW}"));
+        stored_as_before(&store, "named", named);
+        let mut mongo = imported(DriverKind::MongoDb);
+        mongo.mongo.as_mut().unwrap().extra_hosts = vec![format!("app:{PW}@db2.example.com:27018")];
+        stored_as_before(&store, "mongo", mongo);
+        let mut tunnel = ssh_cfg(SshAuth::Password);
+        tunnel.ssh.as_mut().unwrap().host = "deploy:tunnel-pass@bastion.example.com:2222".into();
+        tunnel.ssh.as_mut().unwrap().user = None;
+        stored_as_before(&store, "tunnel", tunnel);
+        let clean = stored_as_before(&store, "clean", imported(DriverKind::Redis));
+        // The probe sees what an earlier build left on disk.
+        assert!(files_hold(dir.path(), "fixture") && files_hold(dir.path(), "tunnel-pass"));
+
+        assert_eq!(repair_leaked_secrets(&store, &sec).unwrap().repaired.len(), 6);
+        let got = |id: &str| store.get(id).unwrap();
+        let secret = |id: &str, kind| sec.get(&SecretKey::new(id, kind)).unwrap();
+
+        let c = got("url-host");
+        assert_eq!((c.host.as_str(), c.port, c.user.as_str()), ("db.example.com", 5433, "app"));
+        assert_eq!(c.database.as_deref(), Some("shop"));
+        assert_eq!(c.password_mode, PasswordMode::Keyring);
+        assert_eq!(secret("url-host", SecretKind::DbPassword).as_deref(), Some("fixture@pass"));
+        let c = got("info-host");
+        assert_eq!((c.host.as_str(), c.user.as_str()), ("db.example.com", "app"));
+        assert_eq!(secret("info-host", SecretKind::DbPassword).as_deref(), Some(PW));
+        assert_eq!(secret("ado", SecretKind::DbPassword).as_deref(), Some(PW));
+        assert_eq!(got("named").name, "postgres://app@db.example.com/shop");
+        assert_eq!(got("named").database.as_deref(), Some("shop"));
+        assert_eq!(got("mongo").mongo.unwrap().extra_hosts, ["db2.example.com:27018"]);
+        let ssh = got("tunnel").ssh.unwrap();
+        assert_eq!((ssh.host.as_str(), ssh.port, ssh.user.as_deref()), ("bastion.example.com", Some(2222), Some("deploy")));
+        assert_eq!(secret("tunnel", SecretKind::SshPassword).as_deref(), Some("tunnel-pass"));
+        assert_eq!(got("clean"), clean);
+        for c in store.list().unwrap() {
+            assert_eq!(host_problem(&c), None, "{}", c.id);
+            assert!(!format!("{c:?}").contains("fixture") && !format!("{c:?}").contains("tunnel-pass"));
+        }
+        // Once repaired, nothing is left to do.
+        assert_eq!(repair_leaked_secrets(&store, &sec).unwrap(), LeakRepair::default());
+        drop(store);
+        assert!(!files_hold(dir.path(), "fixture"), "on disk");
+        assert!(!files_hold(dir.path(), "tunnel-pass"), "on disk");
+    }
+
+    #[test]
+    fn without_a_keyring_a_found_password_is_dropped_and_asked_at_connect() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(&dir);
+        let mut c = imported(DriverKind::Postgres);
+        c.host = format!("app:{PW}@db.example.com");
+        stored_as_before(&store, "a", c);
+        assert_eq!(repair_leaked_secrets(&store, &BrokenSecrets).unwrap().repaired, ["a"]);
+        let c = store.get("a").unwrap();
+        assert_eq!((c.host.as_str(), c.password_mode), ("db.example.com", PasswordMode::Ask));
+        drop(store);
+        assert!(!files_hold(dir.path(), "fixture"));
+    }
+
+    #[test]
+    fn a_stored_secret_and_an_ask_storage_are_kept_by_the_repair() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(&dir);
+        let sec = MemorySecretStore::new();
+        let mut kept = imported(DriverKind::Postgres);
+        kept.host = format!("app:{PW}@db.example.com");
+        stored_as_before(&store, "kept", kept);
+        sec.set(&SecretKey::new("kept", SecretKind::DbPassword), "typed-later").unwrap();
+        let mut ask = imported(DriverKind::Postgres);
+        ask.host = format!("app:{PW}@db.example.com");
+        ask.password_mode = PasswordMode::Ask;
+        stored_as_before(&store, "ask", ask);
+        assert_eq!(repair_leaked_secrets(&store, &sec).unwrap().repaired.len(), 2);
+        let key = |id: &str| SecretKey::new(id, SecretKind::DbPassword);
+        assert_eq!(sec.get(&key("kept")).unwrap().as_deref(), Some("typed-later"));
+        assert_eq!(store.get("kept").unwrap().password_mode, PasswordMode::Keyring);
+        assert_eq!(sec.get(&key("ask")).unwrap(), None);
+        assert_eq!(store.get("ask").unwrap().password_mode, PasswordMode::Ask);
+    }
+
+    /// The cases `src/lib/urlParts.test.ts` reads too: both sides split a text the same way.
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct SharedCases {
+        user_info: Vec<UserInfoCase>,
+        secret_names: SecretNames,
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct UserInfoCase {
+        text: String,
+        user_info: Option<String>,
+        host: String,
+        password: Option<String>,
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct SecretNames {
+        secret: Vec<String>,
+        not_secret: Vec<String>,
+    }
+    fn shared_cases() -> SharedCases {
+        serde_json::from_str(include_str!("../../src/lib/user-info-cases.json")).unwrap()
+    }
+
+    #[test]
+    fn the_repair_splits_a_text_as_the_url_import_does() {
+        for case in shared_cases().user_info {
+            let rest = without_scheme(&case.text);
+            let found = user_info_end(rest).map(|at| rest[..at].to_string());
+            assert_eq!(found, case.user_info, "{}", case.text);
+            let parts = host_text(&case.text).unwrap();
+            assert_eq!(parts.host, case.host, "{}", case.text);
+            assert_eq!(parts.password, case.password, "{}", case.text);
+        }
+    }
+
+    #[test]
+    fn secret_parameter_names_are_whole_words_on_both_sides() {
+        let names = shared_cases().secret_names;
+        for n in names.secret {
+            assert!(is_secret_name(&n), "{n}");
+        }
+        for n in names.not_secret {
+            assert!(!is_secret_name(&n), "{n}");
+        }
+    }
+
+    #[test]
+    fn an_at_after_a_host_never_moves_a_connection_nor_its_stored_password() {
+        // Review of #586: the first "@" after a host:port is a parameter's, never a password's end.
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(&dir);
+        let sec = MemorySecretStore::new();
+        let mut pg = imported(DriverKind::Postgres);
+        pg.host = "postgres://db.example.com/shop?ssh=deploy@bastion".into();
+        pg.database = None;
+        stored_as_before(&store, "pg", pg);
+        let mut mongo = imported(DriverKind::MongoDb);
+        mongo.host = "mongodb://h:27017/?appName=a@b".into();
+        stored_as_before(&store, "mongo", mongo);
+        for id in ["pg", "mongo"] {
+            sec.set(&SecretKey::new(id, SecretKind::DbPassword), "Tablemax-test-1").unwrap();
+        }
+        let done = repair_leaked_secrets(&store, &sec).unwrap();
+        assert_eq!(done, LeakRepair::default(), "no password found: nothing to say");
+        let pg = store.get("pg").unwrap();
+        assert_eq!((pg.host.as_str(), pg.port, pg.database.as_deref()), ("db.example.com", 5432, Some("shop")));
+        let mongo = store.get("mongo").unwrap();
+        assert_eq!((mongo.host.as_str(), mongo.port), ("h", 27017));
+        for id in ["pg", "mongo"] {
+            assert_eq!(store.get(id).unwrap().password_mode, PasswordMode::Keyring);
+            let key = SecretKey::new(id, SecretKind::DbPassword);
+            assert_eq!(sec.get(&key).unwrap().as_deref(), Some("Tablemax-test-1"), "{id}: untouched");
+        }
+    }
+
+    #[test]
+    fn a_name_or_a_group_loses_only_a_url_password_and_never_moves_the_storage() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(&dir);
+        let sec = MemorySecretStore::new();
+        let mut words = imported(DriverKind::Redis);
+        words.name = "Analytics & Passport=EU".into();
+        words.group = Some("Bypass=legacy".into());
+        words.password_mode = PasswordMode::None;
+        let words = stored_as_before(&store, "words", words);
+        let mut url = imported(DriverKind::Redis);
+        url.name = format!("redis://app:{PW}@db.example.com");
+        url.password_mode = PasswordMode::None;
+        stored_as_before(&store, "url", url);
+        let done = repair_leaked_secrets(&store, &sec).unwrap();
+        assert_eq!(done.repaired, ["url"]);
+        assert_eq!(store.get("words").unwrap(), words);
+        let url = store.get("url").unwrap();
+        assert_eq!((url.name.as_str(), url.password_mode), ("redis://app@db.example.com", PasswordMode::None));
+        for id in ["words", "url"] {
+            assert_eq!(sec.get(&SecretKey::new(id, SecretKind::DbPassword)).unwrap(), None, "{id}");
+        }
+    }
+
+    #[test]
+    fn the_trace_of_a_password_cut_short_by_an_earlier_import_is_read_back() {
+        // `postgres://app:1234/fixture-pass@db.example.com/shop` imported before #483.
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(&dir);
+        let sec = MemorySecretStore::new();
+        let mut cut = imported(DriverKind::Postgres);
+        (cut.host, cut.port, cut.user) = ("app".into(), 1234, String::new());
+        cut.database = Some(format!("{PW}@db.example.com/shop"));
+        stored_as_before(&store, "cut", cut);
+        // `sqlite://app:1234/fixture-pass@x/tmp/x.db`: no file there, the path is read back.
+        let mut lite = sqlite_cfg(PasswordMode::None);
+        lite.sqlite_path = Some(format!("/{PW}@x/nowhere-483/x.db"));
+        stored_as_before(&store, "lite", lite);
+        // The same shape on a file that exists is a real path: left, named to check.
+        let real = dir.path().join("me@corp");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::write(real.join("x.db"), b"").unwrap();
+        let mut kept = sqlite_cfg(PasswordMode::None);
+        kept.sqlite_path = Some(real.join("x.db").to_string_lossy().into_owned());
+        let kept_path = kept.sqlite_path.clone();
+        stored_as_before(&store, "kept", kept);
+        // A database holding an "@" without a server after it: left, named to check.
+        let mut team = imported(DriverKind::Postgres);
+        team.user = String::new();
+        team.database = Some("team@corp".into());
+        let team = stored_as_before(&store, "team", team);
+
+        let done = repair_leaked_secrets(&store, &sec).unwrap();
+        let cut = store.get("cut").unwrap();
+        assert_eq!(
+            (cut.host.as_str(), cut.port, cut.user.as_str(), cut.database.as_deref()),
+            ("db.example.com", 5432, "app", Some("shop"))
+        );
+        let key = SecretKey::new("cut", SecretKind::DbPassword);
+        assert_eq!(sec.get(&key).unwrap().as_deref(), Some("1234/fixture-pass"));
+        assert_eq!(store.get("lite").unwrap().sqlite_path.as_deref(), Some("/nowhere-483/x.db"));
+        assert_eq!(store.get("kept").unwrap().sqlite_path, kept_path);
+        assert_eq!(store.get("team").unwrap(), team);
+        assert_eq!(done.repaired, ["cut", "lite"]);
+        // A real path with "@" in a later part never looks like that trace.
+        assert_eq!(done.check, ["team"]);
+        // The notice names them once, never a value; a deleted connection leaves it.
+        let notice = store.take_repair_notice().unwrap();
+        assert_eq!(notice.repaired, ["db.example.com", "lite"]);
+        assert_eq!(notice.check, ["db.example.com"]);
+        assert!(!format!("{notice:?}").contains("fixture"));
+        assert_eq!(store.take_repair_notice().unwrap(), RepairNotice::default());
+        // Checked rows are said once: the next start is quiet.
+        repair_leaked_secrets(&store, &sec).unwrap();
+        assert_eq!(store.take_repair_notice().unwrap(), RepairNotice::default());
+        store.delete("team").unwrap();
+        let left: i64 = store
+            .with_conn(|c| c.query_row("SELECT COUNT(*) FROM secret_repairs WHERE connection_id = 'team'", [], |r| r.get(0)).map_err(io_err))
+            .unwrap();
+        assert_eq!(left, 0);
+        drop(store);
+        assert!(!files_hold(dir.path(), "fixture"));
     }
 }

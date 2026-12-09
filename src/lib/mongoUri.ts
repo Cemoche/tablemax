@@ -3,7 +3,7 @@
 // "Global Constraints" of docs/superpowers/plans/2026-10-19-tablemax-mongodb-01-read.md.
 import { strings } from "./strings";
 import type { ConnectionConfig, MongoAuth, MongoSettings, SslMode } from "./types";
-import { bracket, decode, userInfoEnd } from "./urlParts";
+import { bracket, decode, holdsSecretParam, NOT_A_HOST, paramName, rawAtAfterHost, userInfoEnd } from "./urlParts";
 
 /** Advanced options that are kept (and the only ones saved) in `MongoSettings.options`. */
 export const MONGO_ALLOWED_OPTIONS = [
@@ -69,6 +69,41 @@ function splitHost(entry: string): [string, number | null] | null {
   return [m[1].replace(/^\[|\]$/g, ""), port];
 }
 
+/**
+ * The host list of an authority without user info: every comma-separated entry a host[:port]
+ * that no Host refuses (`NOT_A_HOST`; a "%" only in an IPv6 literal's zone).
+ */
+function hostList(authority: string): [string, number | null][] | null {
+  const hosts = authority.split(",").map(splitHost);
+  if (hosts.some((h) => h === null || NOT_A_HOST.test(h[0]) || (h[0].includes("%") && !h[0].includes(":")))) return null;
+  return hosts as [string, number | null][];
+}
+
+/**
+ * Whether the first raw "@" of `after` (what follows an authority without user info) ends a
+ * password cut short by a raw "/", "?" or "#", as the Node.js driver reads it: in the path (a
+ * database never holds one), a fragment, a parameter's name or the value of a parameter that
+ * is not an option kept here. In a kept option's value it is the value's own
+ * (`h:27017/?appName=a@b` is host `h`, #483).
+ */
+function atEndsPassword(after: string): boolean {
+  const at = after.indexOf("@");
+  if (at < 0) return false;
+  const q = after.indexOf("?");
+  if (q < 0 || at < q) return true;
+  const before = after.slice(q + 1, at);
+  const pair = before.slice(before.lastIndexOf("&") + 1);
+  const eq = pair.indexOf("=");
+  return eq < 0 || !CANONICAL.has(decode(pair.slice(0, eq)).toLowerCase());
+}
+
+/**
+ * Where a MongoDB URI's user info ends (`userInfoEnd`): a host list followed by an "@" that
+ * belongs to a kept option's value has none (#483).
+ */
+const mongoUserInfoEnd = (rest: string): number =>
+  userInfoEnd(rest, (authority) => hostList(authority) !== null && !atEndsPassword(rest.slice(authority.length)));
+
 const isTrue = (v: string) => v.toLowerCase() === "true";
 
 /**
@@ -82,7 +117,7 @@ export function mongoUriPassword(text: string): { start: number; end: number } |
   if (!scheme) return null;
   const from = scheme.index + scheme[0].length;
   const rest = text.slice(from);
-  const at = userInfoEnd(rest);
+  const at = mongoUserInfoEnd(rest);
   const colon = at < 0 ? -1 : rest.slice(0, at).indexOf(":");
   return colon < 0 ? null : { start: from + colon, end: from + at };
 }
@@ -101,22 +136,27 @@ export function parseMongoUri(uri: string): {
   if (!scheme || scheme.index !== 0) throw invalid();
   const srv = scheme[1] !== undefined;
   const afterScheme = text.slice(scheme[0].length);
-  const at = userInfoEnd(afterScheme);
+  const at = mongoUserInfoEnd(afterScheme);
   const userinfo = at >= 0 ? afterScheme.slice(0, at) : "";
-  const m = /^([^/?#]*)(?:\/([^?#]*))?(?:\?([^#]*))?$/.exec(afterScheme.slice(at + 1));
+  // MongoDB's connection string needs the "/" before "?" (`mongodb://h/?appName=x`): without it,
+  // `app:12?appName=x@host` would read as host `app`, port 12 (a password cut short, #483).
+  const m = /^([^/?#]*)(?:\/([^?#]*)(?:\?([^#]*))?)?$/.exec(afterScheme.slice(at + 1));
   if (!m) throw invalid();
-  const hostList = m[1].split(",");
-  const hosts = hostList.map(splitHost);
-  if (hosts.some((h) => h === null) || hostList.some((h) => h === "")) throw invalid();
-  const [first, ...rest] = hosts as [string, number | null][];
+  // A raw "@" in the path, a parameter's name or the value of an option that is not kept is a
+  // password cut short (`alice:12/cret@host`), never a database or an option (#483); %40 is one.
+  if (rawAtAfterHost(m[2], m[3], "", (name) => CANONICAL.has(name.toLowerCase()))) throw new Error(strings.url.rawAt);
+  const hosts = hostList(m[1]);
+  if (!hosts) throw invalid();
+  const [first, ...rest] = hosts;
   if (srv && (rest.length > 0 || first[1] !== null)) throw invalid();
 
   const colon = userinfo.indexOf(":");
   const user = decode(colon >= 0 ? userinfo.slice(0, colon) : userinfo);
   const password = colon >= 0 && userinfo.slice(colon + 1) !== "" ? decode(userinfo.slice(colon + 1)) : null;
   const database = decode(m[2] ?? "") || null;
-  // A raw "@" in the path is a password cut short, never a database name (%40 is one).
-  if ((m[2] ?? "").includes("@") || (database !== null && BAD_DATABASE.test(database))) throw invalid();
+  if (database !== null && BAD_DATABASE.test(database)) throw invalid();
+  // A connection string's `;password=` in the user or the database would be saved (#483).
+  if ([user, database ?? ""].some(holdsSecretParam)) throw new Error(strings.url.misplacedSecret);
 
   const ignored: string[] = [];
   const refused: string[] = [];
@@ -137,10 +177,10 @@ export function parseMongoUri(uri: string): {
     if (lower === "tls" || lower === "ssl") tls = isTrue(value);
     else if (lower === "tlsinsecure" || lower === "tlsallowinvalidcertificates") {
       insecure ||= isTrue(value);
-      if (isTrue(value)) tlsOptions.push(key);
+      if (isTrue(value)) tlsOptions.push(paramName(key));
     } else if (lower === "tlscafile") {
       caFile = value || null;
-      if (caFile) tlsOptions.push(key);
+      if (caFile) tlsOptions.push(paramName(key));
     }
     else if (lower === "authsource") authSource = value || null;
     else if (lower === "replicaset") replicaSet = value || null;
@@ -148,10 +188,10 @@ export function parseMongoUri(uri: string): {
       const found = MECHANISM[value.toUpperCase()];
       if (found) mechanism = found;
       else refused.push("authMechanism");
-    } else if (lower.startsWith("autoencryption")) refused.push(key);
+    } else if (lower.startsWith("autoencryption")) refused.push(paramName(key));
     else {
       const canonical = CANONICAL.get(lower);
-      if (canonical === undefined) ignored.push(key);
+      if (canonical === undefined) ignored.push(paramName(key));
       else if ((MONGO_REFUSED_OPTIONS as readonly string[]).includes(canonical)) refused.push(canonical);
       else {
         // A repeated option keeps its last value, as the drivers do (tag sets are a list).
@@ -192,7 +232,7 @@ export function parseMongoUri(uri: string): {
   };
 }
 
-/** The connection string of a MongoDB connection; it never contains a password. */
+/** The connection string of a MongoDB connection; it never contains a password, nor a Host that is not one. */
 export function toMongoUri(cfg: ConnectionConfig): string {
   const mongo: MongoSettings = cfg.mongo ?? {
     srv: false,
@@ -202,8 +242,11 @@ export function toMongoUri(cfg: ConnectionConfig): string {
     replicaSet: null,
     options: [],
   };
-  const primary = mongo.srv ? bracket(cfg.host) : `${bracket(cfg.host)}:${cfg.port}`;
-  const hosts = [primary, ...mongo.extraHosts].join(",");
+  // A Host that is not one (a URL or `user:password@host` typed in the field) is left out,
+  // never written: the URI field shows this text (#483).
+  const host = NOT_A_HOST.test(cfg.host.trim()) ? "" : bracket(cfg.host.trim());
+  const primary = mongo.srv ? host : `${host}:${cfg.port}`;
+  const hosts = [primary, ...mongo.extraHosts.filter((h) => !/[@/\s]/.test(h))].join(",");
   const user = cfg.user ? `${encodeURIComponent(cfg.user)}@` : "";
   const db = cfg.database ? encodeURIComponent(cfg.database) : "";
   const authSource =

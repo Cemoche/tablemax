@@ -1,0 +1,24 @@
+{
+  "about": "Read by src/lib/urlParts.test.ts (userInfoEnd with isHostPort, isSecretParam) and src-tauri/src/store.rs (user_info_end, host_text, is_secret_name), so that the URL import and the start-up repair split a text the same way (#483). `text` is a URL or a host field; `userInfo` the user info found (null: none); `host` and `password` what the repair reads from it.",
+  "userInfo": [
+    { "text": "postgres://db.example.com/shop?ssh=deploy@bastion", "userInfo": null, "host": "db.example.com", "password": null },
+    { "text": "mongodb://h:27017/?appName=a@b", "userInfo": null, "host": "h", "password": null },
+    { "text": "redis://cache:6379?ssh=deploy@bastion", "userInfo": null, "host": "cache", "password": null },
+    { "text": "app:1234/fixture-pass@db.example.com/shop", "userInfo": null, "host": "app", "password": null },
+    { "text": "[::1]:5432/db@x", "userInfo": null, "host": "::1", "password": null },
+    { "text": "db.example.com/a@b", "userInfo": null, "host": "db.example.com", "password": null },
+    { "text": "app:fixture-pass@db.example.com", "userInfo": "app:fixture-pass", "host": "db.example.com", "password": "fixture-pass" },
+    { "text": "postgresql://app:fixture%40pass@db.example.com:5433/shop", "userInfo": "app:fixture%40pass", "host": "db.example.com", "password": "fixture@pass" },
+    { "text": "mysql://app:fixture/pass@db.example.com/shop", "userInfo": "app:fixture/pass", "host": "db.example.com", "password": "fixture/pass" },
+    { "text": "app:fixture?pass@db.example.com", "userInfo": "app:fixture?pass", "host": "db.example.com", "password": "fixture?pass" },
+    { "text": "app:fixture#pass@db.example.com", "userInfo": "app:fixture#pass", "host": "db.example.com", "password": "fixture#pass" },
+    { "text": "app:fixture@pass@db.example.com", "userInfo": "app:fixture@pass", "host": "db.example.com", "password": "fixture@pass" },
+    { "text": ":fixture-pass@db.example.com", "userInfo": ":fixture-pass", "host": "db.example.com", "password": "fixture-pass" },
+    { "text": "deploy@bastion.example.com:2222", "userInfo": "deploy", "host": "bastion.example.com", "password": null },
+    { "text": "sqlserver://sa:fixture-pass@db.example.com,1444/shop", "userInfo": "sa:fixture-pass", "host": "db.example.com,1444", "password": "fixture-pass" }
+  ],
+  "secretNames": {
+    "secret": ["password", "PASSWORD", "pwd", "Pwd", "pass", "passwd", "passphrase", "sslpassword", "sslPassword", "user_password", "token", "AWS_SESSION_TOKEN", "secret", "ClientSecret", "apiKey", "api_key", "apikey", "accessKey", "key", "tlsCertificateKeyFilePassword", "proxyPassword", "credentials"],
+    "notSecret": ["Passport", "Bypass", "Compass", "passive", "sslkey", "sslrootcert", "tlsCAFile", "keyFile", "authSource", "authMechanismProperties", "appName", "sslmode", "ssh", "keyspace", "tokenizer", "monkey", "user", "host"]
+  }
+}

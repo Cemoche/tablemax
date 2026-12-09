@@ -632,6 +632,9 @@ pub struct SessionManager {
     /// its identity check ([`Self::bound_secret`]): a read never sees a connection half
     /// saved, its old identity with its new secret.
     identity: Arc<Mutex<()>>,
+    /// Set once the saved connections were checked for a password in a saved field
+    /// ([`Self::list_connections`]).
+    leaks_repaired: Arc<Mutex<bool>>,
     /// Server-side time limit of a board query (`readonly::WIDGET_TIMEOUT`; tests shorten
     /// it, see `board_sessions.rs`).
     widget_timeout: Duration,
@@ -688,7 +691,13 @@ fn check_config(cfg: &ConnectionConfig, flags: flags::AppFlags) -> AppResult<()>
     check_sqlserver_config_with(cfg, flags.sqlserver)?;
     check_clickhouse_config_with(cfg, flags.clickhouse)?;
     check_mongo_config_with(cfg, flags.mongodb)?;
-    check_redis_config_with(cfg, flags.redis)
+    check_redis_config_with(cfg, flags.redis)?;
+    // Every engine: a host that is not one (a typed URL with its password, #483) is never
+    // saved, tested nor dialed. After the engines' own checks, which say more (`srv\INSTANCE`).
+    match store::host_problem(cfg) {
+        Some(message) => Err(AppError::new(ErrorKind::Invalid, message)),
+        None => Ok(()),
+    }
 }
 
 /// [`check_config`] before anything is read or contacted to connect with `cfg` (the
@@ -1107,6 +1116,7 @@ impl SessionManager {
             transfers: Arc::new(Transfers::new()),
             doc_reads: DocReads::default(),
             identity: Arc::default(),
+            leaks_repaired: Default::default(),
             widget_timeout: driver::readonly::WIDGET_TIMEOUT,
         }
     }
@@ -1177,9 +1187,41 @@ impl SessionManager {
             .ok_or_else(|| session_not_found(session_id))
     }
 
+    /// Runs `f` on the store once the saved connections were repaired of any password found
+    /// in a saved field (`store::repair_leaked_secrets`, #483; once per process, best effort:
+    /// a failure leaves them as they were, for the next call). The flag is taken inside the
+    /// blocking work, so a second window listing at the same time waits for the repair.
+    async fn after_leak_repair<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&ConnectionStore) -> AppResult<T> + Send + 'static,
+    ) -> AppResult<T> {
+        let (store, secrets, identity, done) = (
+            self.store.clone(),
+            self.secrets.clone(),
+            self.identity.clone(),
+            self.leaks_repaired.clone(),
+        );
+        blocking(move || {
+            {
+                let mut done = done.lock().unwrap_or_else(|e| e.into_inner());
+                if !*done {
+                    let _identity = lock_identity(&identity);
+                    *done = store::repair_leaked_secrets(&store, secrets.as_ref()).is_ok();
+                }
+            }
+            f(&store)
+        })
+        .await
+    }
+
+    /// The saved connections, repaired first ([`Self::after_leak_repair`]).
     pub async fn list_connections(&self) -> AppResult<Vec<ConnectionConfig>> {
-        let store = self.store.clone();
-        blocking(move || store.list()).await
+        self.after_leak_repair(|store| store.list()).await
+    }
+
+    /// The notice of the start-up repair, due once (the first window that asks gets it).
+    pub async fn repair_notice(&self) -> AppResult<store::RepairNotice> {
+        self.after_leak_repair(|store| store.take_repair_notice()).await
     }
 
     pub async fn save_connection(
@@ -5881,6 +5923,53 @@ mod tests {
             fx.mgr.cancel("nope").await.unwrap_err().kind,
             ErrorKind::NotFound
         );
+    }
+
+    #[tokio::test]
+    async fn a_host_holding_a_url_is_never_tested_saved_or_listed_with_its_password() {
+        let fx = fixture();
+        let mut c = sqlite_cfg(&fx);
+        c.kind = DriverKind::Postgres;
+        c.sqlite_path = None;
+        c.host = "postgres://app:fixture-pass@db.example.com/shop".into();
+        c.password_mode = PasswordMode::Keyring;
+        for err in [
+            fx.mgr.test_connection(&c, None, None, None).await.unwrap_err(),
+            fx.mgr.save_connection(c.clone(), None, None).await.unwrap_err(),
+        ] {
+            assert_eq!(err.kind, ErrorKind::Invalid);
+            assert!(!err.message.contains("fixture") && !err.message.contains("example"));
+        }
+        // One saved by an earlier build is repaired by the first listing (#483).
+        c.id = "old".into();
+        fx.mgr.store.upsert(&c).unwrap();
+        let listed = fx.mgr.list_connections().await.unwrap();
+        assert_eq!(listed[0].host, "db.example.com");
+        assert!(!format!("{listed:?}").contains("fixture"));
+        let key = SecretKey::new("old", SecretKind::DbPassword);
+        assert_eq!(fx.secrets.get(&key).unwrap().as_deref(), Some("fixture-pass"));
+    }
+
+    #[tokio::test]
+    async fn two_windows_listing_at_once_both_get_repaired_connections_and_one_notice() {
+        let fx = fixture();
+        let mut c = sqlite_cfg(&fx);
+        c.kind = DriverKind::Postgres;
+        c.sqlite_path = None;
+        c.id = "old".into();
+        c.name = "Prod".into();
+        c.host = "app:fixture-pass@db.example.com".into();
+        c.password_mode = PasswordMode::Keyring;
+        fx.mgr.store.upsert(&c).unwrap();
+        let (a, b) = tokio::join!(fx.mgr.list_connections(), fx.mgr.list_connections());
+        for listed in [a.unwrap(), b.unwrap()] {
+            assert_eq!(listed[0].host, "db.example.com");
+            assert!(!format!("{listed:?}").contains("fixture"));
+        }
+        let (n1, n2) = tokio::join!(fx.mgr.repair_notice(), fx.mgr.repair_notice());
+        let mut names: Vec<_> = [n1.unwrap(), n2.unwrap()].into_iter().flat_map(|n| n.repaired).collect();
+        names.sort();
+        assert_eq!(names, ["Prod"], "one window gets it, once");
     }
 
     #[tokio::test]
