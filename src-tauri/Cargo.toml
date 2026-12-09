@@ -63,6 +63,10 @@ test-hooks = []
 [dev-dependencies]
 # This crate itself, with its test-only hooks (`[features]` above).
 tablemax = { path = ".", features = ["test-hooks"] }
+# Tauri's mock runtime: the app `menu::install` builds off macOS has no menu (menu.rs tests).
+tauri = { version = "2", features = ["test"] }
+# The accelerator parser Tauri's menus use (already in the tree through tauri, same features).
+muda = { version = "0.20", default-features = false }
 tempfile = "3"
 url = "2"
 rand = "0.10"

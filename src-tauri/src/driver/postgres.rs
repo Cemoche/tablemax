@@ -1430,6 +1430,7 @@ impl Session for PgSession {
             foreign_keys: self.foreign_keys(rel.oid).await?,
             row_key,
             has_rowid: false,
+            order_key: Vec::new(),
         })
     }
 

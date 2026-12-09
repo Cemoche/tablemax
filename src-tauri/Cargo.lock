@@ -5498,6 +5498,7 @@ dependencies = [
  "libc",
  "memchr",
  "mongodb",
+ "muda",
  "mysql_async",
  "pbkdf2",
  "rand 0.10.3",
