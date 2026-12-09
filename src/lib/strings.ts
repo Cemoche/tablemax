@@ -2665,6 +2665,8 @@ export const strings = {
       capped: "Capped",
       collections: (n: string, indexes: string) => `${n} collections · ${indexes} indexes`,
       dataSize: (data: string, disk: string) => `${data} of data · ${disk} on disk`,
+    },
+  },
   /** The collection tab of a document connection (MongoDB, read only). */
   documents: {
     queryBar: "Query",

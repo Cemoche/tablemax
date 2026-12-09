@@ -1,5 +1,5 @@
 import { ChevronLeft, ChevronRight, Lock } from "lucide-react";
-import { useCallback, useMemo, useRef, useState } from "react";
+import { type KeyboardEvent, useCallback, useId, useMemo, useRef, useState } from "react";
 import { useAction, useEffectiveShortcut } from "../../lib/keymap";
 import { ariaShortcut, formatShortcut } from "../../lib/platform";
 import { softDisabled } from "../../lib/softDisabled";
@@ -13,8 +13,10 @@ import { useWorkspaces } from "../../stores/workspaces";
 import { ColumnsPopover } from "../grid/ColumnsPopover";
 import { DataGrid } from "../grid/DataGrid";
 import { DocumentDetailPanel } from "../grid/RowDetailPanel";
+import { useTableView } from "../grid/TableBottomBar";
 import { useRowDetail } from "../grid/useRowDetail";
 import { usePaneFocused } from "../workspace/paneContext";
+import { CollectionStructure } from "./CollectionStructure";
 import { cutText, isKeyName, visibleName } from "./fieldNames";
 import { QueryBar, toQuery, useHandOffFocus } from "./QueryBar";
 import { nextHeaderSort, shownHeaderSort, sortDocument, useDocumentPage } from "./useDocumentPage";
@@ -70,6 +72,14 @@ const control =
   "flex h-6.5 shrink-0 items-center justify-center gap-1 rounded-md border border-pill-border bg-btn px-2 text-sm text-text outline-none hover:bg-seg-sel focus-visible:focus-ring disabled:text-icon-dim disabled:hover:bg-btn aria-disabled:text-icon-dim aria-disabled:hover:bg-btn aria-expanded:bg-seg-sel";
 const ICON = { size: 15, strokeWidth: 1.6, "aria-hidden": true } as const;
 
+/** The views of a collection tab: its documents, or its structure (indexes, validation...). */
+type DocumentView = "data" | "structure";
+const VIEWS: DocumentView[] = ["data", "structure"];
+const VIEW_TEXT: Record<DocumentView, { label: string; hint: string }> = {
+  data: { label: strings.grid.view.data, hint: strings.grid.view.dataHint },
+  structure: { label: strings.grid.view.structure, hint: strings.grid.view.structureHint },
+};
+
 /**
  * A table tab of a document connection (MongoDB, read only): the query bar over the
  * existing grid, read only (no editing hooks: no cell editor, no pending change, no copy as
@@ -81,17 +91,33 @@ const ICON = { size: 15, strokeWidth: 1.6, "aria-hidden": true } as const;
 export function DocumentTab({ workspaceId, tabId, object }: Props) {
   const d = useDocumentPage(workspaceId, tabId, object);
   const paneFocused = usePaneFocused();
-  // The toolbar's Reload (and its key) read this tab's page again.
-  useOnRequest(useChrome((s) => s.reloads[tabId] ?? 0), d.reload);
+  // Data (Alt+1) or Structure (Alt+2; the sidebar's "Open structure" too), kept per tab in
+  // the chrome store. Alt+3 (a table's Index view) shows the Structure: the indexes are there.
+  const { view, setView } = useTableView(tabId);
+  const shown: DocumentView = view === "data" ? "data" : "structure";
+  const structure = shown === "structure";
+  // The toolbar's Reload (and its key) read this tab's page again, or its structure.
+  const reloads = useChrome((s) => s.reloads[tabId] ?? 0);
+  useOnRequest(reloads, () => {
+    if (!structure) d.reload();
+  });
   const detail = useRowDetail(true);
   // Mod+I: the selected document's detail (the plan's Ctrl+I). It is the table tab's + Row
   // key: nothing can be added here, so the key shows the document instead. Not in a field.
-  useAction("grid.addRow", detail.toggle, { skipInEditable: true });
-  // Mod+F: the filter input, as it opens the filter bar of a table tab.
+  useAction("grid.addRow", () => !structure && detail.toggle(), { skipInEditable: true });
+  // Mod+F: the filter input, as it opens the filter bar of a table tab (from the Structure:
+  // back to the documents first).
   const [focusFilter, setFocusFilter] = useState(0);
-  useAction("grid.filters", () => setFocusFilter((n) => n + 1), { skipInEditable: true });
+  useAction(
+    "grid.filters",
+    () => {
+      if (structure) setView("data");
+      setFocusFilter((n) => n + 1);
+    },
+    { skipInEditable: true },
+  );
   const [columnsOpen, setColumnsOpen] = useState(false);
-  useAction("grid.columns", () => setColumnsOpen((o) => !o), {
+  useAction("grid.columns", () => !structure && setColumnsOpen((o) => !o), {
     skipInEditable: true,
     capture: true,
     stopPropagation: true,
@@ -178,6 +204,24 @@ export function DocumentTab({ workspaceId, tabId, object }: Props) {
     prev: useEffectiveShortcut("grid.previousPage"),
     next: useEffectiveShortcut("grid.nextPage"),
     columns: useEffectiveShortcut("grid.columns"),
+    data: useEffectiveShortcut("grid.viewData"),
+    structure: useEffectiveShortcut("grid.viewStructure"),
+  };
+  const panelId = useId();
+  const panelIds: Record<DocumentView, string> = { data: `${panelId}-data`, structure: `${panelId}-structure` };
+  // Arrows move the selection (and the focus) along the switch; one Tab stop.
+  const tabRefs = useRef<Partial<Record<DocumentView, HTMLButtonElement | null>>>({});
+  const onTabKey = (e: KeyboardEvent<HTMLButtonElement>) => {
+    if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+    const next =
+      e.key === "ArrowRight" || e.key === "ArrowLeft" ? (structure ? "data" : "structure")
+      : e.key === "Home" ? "data"
+      : e.key === "End" ? "structure"
+      : null;
+    if (next === null) return;
+    e.preventDefault();
+    setView(next);
+    tabRefs.current[next]?.focus();
   };
   const columnsRef = useRef<HTMLButtonElement>(null);
   const pageButton = (label: string, spec: string, enabled: boolean, onClick: () => void, next: boolean) => (
@@ -195,6 +239,12 @@ export function DocumentTab({ workspaceId, tabId, object }: Props) {
 
   return (
     <div className="flex h-full min-h-0 flex-col">
+      {structure ? (
+        <div id={panelIds.structure} role="tabpanel" aria-label={VIEW_TEXT.structure.label} className="min-h-0 flex-1">
+          <CollectionStructure workspaceId={workspaceId} object={object} version={reloads} />
+        </div>
+      ) : (
+      <div id={panelIds.data} role="tabpanel" aria-label={VIEW_TEXT.data.label} className="flex min-h-0 flex-1 flex-col">
       <QueryBar
         draft={d.draft}
         onDraft={d.setDraft}
@@ -274,17 +324,45 @@ export function DocumentTab({ workspaceId, tabId, object }: Props) {
           />
         )}
       </div>
+      </div>
+      )}
       <div
         role="group"
         aria-label={S.bottomBar}
         className="grid h-10.5 shrink-0 grid-cols-[1fr_auto_1fr] items-center gap-2 border-t border-sep bg-bottom px-2 text-sm text-text"
       >
-        <div className="flex min-w-0 items-center gap-1.5 text-text-2">
+        <div className="flex min-w-0 items-center gap-2 text-text-2">
+          <div role="tablist" aria-label={strings.grid.view.label} className="flex h-6.5 shrink-0 rounded-md border border-pill-border bg-btn p-px">
+            {VIEWS.map((k) => (
+              <button
+                key={k}
+                ref={(el) => {
+                  tabRefs.current[k] = el;
+                }}
+                type="button"
+                role="tab"
+                aria-selected={shown === k}
+                aria-controls={panelIds[k]}
+                tabIndex={shown === k ? 0 : -1}
+                {...tip(VIEW_TEXT[k].hint, formatShortcut(shortcut[k]))}
+                aria-keyshortcuts={ariaShortcut(shortcut[k])}
+                onClick={() => setView(k)}
+                onKeyDown={onTabKey}
+                // The ring sits inside the segment, as on a table tab's switch (#135).
+                className="rounded-[5px] px-2.5 text-text outline-none aria-selected:bg-accent-strong aria-selected:text-accent-contrast focus-visible:focus-ring-inset"
+              >
+                {VIEW_TEXT[k].label}
+              </button>
+            ))}
+          </div>
           <span className="flex items-center gap-1" {...tip(S.readOnlyHint)}>
             <Lock aria-hidden size={13} strokeWidth={1.6} />
             <span>{S.readOnly}</span>
           </span>
         </div>
+        {structure ? (
+          <span />
+        ) : (
         <div className="flex min-w-0 justify-center">
           <span
             data-testid="footer-range"
@@ -302,6 +380,8 @@ export function DocumentTab({ workspaceId, tabId, object }: Props) {
             </span>
           )}
         </div>
+        )}
+        {!structure && (
         <div className="flex min-w-0 items-center justify-end gap-2">
           <div className="relative">
             <button
@@ -333,6 +413,7 @@ export function DocumentTab({ workspaceId, tabId, object }: Props) {
             {pageButton(strings.grid.next, shortcut.next, d.hasNext, d.next, true)}
           </div>
         </div>
+        )}
       </div>
     </div>
   );
