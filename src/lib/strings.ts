@@ -1194,6 +1194,55 @@ export const strings = {
     indexes: {
       add: "+ Index",
       addHint: "Add an index",
+      actionsHeader: "Actions",
+      drop: "Drop",
+      restore: "Restore",
+      remove: "Remove",
+      dropLabel: (name: string) => `Drop index ${name}`,
+      restoreLabel: (name: string) => `Restore index ${name}`,
+      removeLabel: (n: number) => `Remove new index ${n.toLocaleString("en-US")}`,
+      menuLabel: "Index actions",
+      dropItem: "Drop index",
+      restoreItem: "Restore index",
+      removeItem: "Remove new index",
+      /** The badges that say a row is pending, besides its colour. */
+      badgeNew: "New",
+      badgeDropped: "Dropped",
+      /** `n`: the position of the new index among the new ones, 1-based. */
+      nameField: (n: number) => `Name of new index ${n.toLocaleString("en-US")}`,
+      columnsField: (n: number) => `Columns of new index ${n.toLocaleString("en-US")}`,
+      uniqueField: (n: number) => `Unique, new index ${n.toLocaleString("en-US")}`,
+      namePlaceholder: "Index name",
+      columnsPlaceholder: "column, other_column",
+      /** What the Columns field accepts: a name with a comma or a quote is written in quotes. */
+      columnsSyntax:
+        'Columns: separated by commas. A name with a comma, a double quote, or spaces at its ends goes in double quotes, with a double quote inside written twice: "a,b", "say ""hi""".',
+      /** Reasons an index cannot be dropped (shown as the tooltip of its off button). */
+      primaryKeyCannotBeDropped: "The primary key cannot be dropped here",
+      constraintCannotBeDropped: "This index belongs to a UNIQUE or PRIMARY KEY constraint of the table and cannot be dropped alone",
+      loading: "Reading the indexes again; wait for it to end",
+      locked: "A commit is running or being confirmed; wait for it to end",
+      /** Problems under the Name field (names are shown cut and inert). */
+      nameEmpty: "Give the index a name: the database does not choose one",
+      nameHidden: "The name has a control or invisible character",
+      nameEdges: "The name starts or ends with a space",
+      nameTooLongBytes: (n: number) => `The name is longer than ${n} bytes`,
+      nameTooLongChars: (n: number) => `The name is longer than ${n} characters`,
+      nameTaken: (name: string) => `An index of this table is already named ${name}`,
+      nameDropped: (name: string) => `The index ${name} is being dropped: commit that first, then reuse its name`,
+      nameAddedTwice: (name: string) => `Another new index is already named ${name}`,
+      /** Problems under the Columns field. */
+      columnsEmpty: "An index needs at least one column",
+      columnTwice: (name: string) => `The column ${name} is listed twice`,
+      columnUnknown: (name: string) => `${name} is not a column of this table`,
+      columnDropped: (name: string) => `The column ${name} is dropped by a pending change`,
+      columnRenamed: (name: string, to: string) => `The column ${name} is renamed to ${to} by a pending change: use the new name`,
+      syntaxEmptyItem: "A name is missing between two commas",
+      syntaxOpenQuote: "A double quote is not closed",
+      syntaxAfterQuote: "Only a comma may follow a quoted name",
+      syntaxStrayQuote: "A name with a double quote goes entirely in double quotes",
+      /** A commit refused this index (the backend's reason, cut). */
+      refused: (reason: string) => `Refused: ${reason}`,
     },
   },
   settings: {

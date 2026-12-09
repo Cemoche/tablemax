@@ -2319,7 +2319,9 @@ test("mod_i_adds_a_column_in_the_structure_view", async () => {
   expect(screen.queryByRole("button", { name: e.columns.add })).toBeNull();
   await user.keyboard("{Control>}i{/Control}");
   expect(pending().structureList("t1").map((x) => x.op.kind)).toEqual(["addColumn", "addColumn", "addIndex"]);
-  // The data view: Ctrl+I is + Row, refused while structure changes are pending.
+  // The data view: Ctrl+I is + Row, refused while structure changes are pending. The new
+  // index row has the focus in its name field: Escape leaves it, or Alt+1 would be typed text.
+  await user.keyboard("{Escape}");
   await user.keyboard("{Alt>}1{/Alt}");
   await user.keyboard("{Control>}i{/Control}");
   expect(pending().rowCount("t1")).toBe(0);

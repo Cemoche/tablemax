@@ -155,7 +155,7 @@ export function TableDataTab(props: Props) {
           hidden={view !== "index"}
           className="min-h-0 flex-1"
         >
-          <IndexView workspaceId={props.workspaceId} object={props.object} />
+          <IndexView workspaceId={props.workspaceId} tabId={props.tabId} object={props.object} />
         </div>
       )}
     </>
