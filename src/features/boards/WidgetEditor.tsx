@@ -9,7 +9,7 @@ import { softDisabled } from "../../lib/softDisabled";
 import { strings } from "../../lib/strings";
 import { tip } from "../../lib/tooltip";
 import type { AppError, StatementOutcome, Widget, WidgetKind, XAxis } from "../../lib/types";
-import { useModalFocus } from "../../lib/useModalFocus";
+import { isTopModal, useModalFocus } from "../../lib/useModalFocus";
 import { type Workspace, sqlDialect } from "../../stores/workspaces";
 import { safeLabel } from "../diagram/draw";
 import { SqlEditor } from "../editor/SqlEditor";
@@ -316,7 +316,8 @@ export function WidgetEditor({
       if (e.key !== "Escape" || e.defaultPrevented) return;
       // A dialog over this one (its question, its confirmation, the window's close question)
       // answers its own Escape: only the topmost dialog does.
-      if (!dialogRef.current || isModalOpenOver(dialogRef.current)) return;
+      const form = dialogRef.current;
+      if (!form || !isTopModal(form) || isModalOpenOver(form)) return;
       // Taken: nothing behind the dialog closes on the same press.
       e.preventDefault();
       if (!e.repeat) closeRef.current();
