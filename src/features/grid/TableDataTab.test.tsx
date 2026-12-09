@@ -1,4 +1,4 @@
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, expect, onTestFinished, test, vi } from "vitest";
 import * as ipc from "../../lib/ipc";
@@ -13,7 +13,9 @@ import { DEFAULT_SETTINGS, useSettings } from "../../stores/settings";
 import { sqlCapabilities, useWorkspaces } from "../../stores/workspaces";
 import { tableInfo } from "../../test/tableInfo";
 import type { DataGridProps } from "./DataGrid";
+import { patchColumn, toggleDropColumn } from "../structure/draft";
 import { useNavigationShortcuts } from "../workspace/navigation";
+import { PaneContext } from "../workspace/paneContext";
 import { TableDataTab } from "./TableDataTab";
 
 vi.mock("../../lib/ipc");
@@ -2366,4 +2368,231 @@ test("a structure draft leaves the filter bar free (spec D3)", async () => {
   expect(useGridViews.getState().getView("t1").filters).toHaveLength(1);
   expect(screen.queryByText(strings.grid.commitOrDiscardFirst)).toBeNull();
   expect(pending().count("t1")).toBe(1);
+});
+
+// ---- The structure changes panel and what follows a structure commit (plan 2026-12-08, Task 13).
+
+const sc = strings.structureEdit.changes;
+const STRUCTURE_SQL = ['ALTER TABLE "order_lines" DROP COLUMN "data"', 'ALTER TABLE "order_lines" ALTER COLUMN "note" SET NOT NULL'];
+const structureApplied = { applied: true, failedIndex: null, error: null, committed: 0 };
+/** Two structure changes pending on t1 (drop `data`, `note` NOT NULL), on a connection named Billing. */
+function structureDraft(envTag: "prod" | "local" = "local", view: "structure" | "index" = "structure") {
+  alterableTab(true, view);
+  useWorkspaces.setState((st) => ({ workspaces: st.workspaces.map((w) => ({ ...w, envTag, name: "Billing" })) }));
+  vi.mocked(ipc.structurePreview).mockResolvedValue({ statements: STRUCTURE_SQL, transactional: true, notes: [] });
+  const note = tableInfo().columns.find((x) => x.name === "note")!;
+  act(() => {
+    pending().editStructure("t1", obj, [], (d) => patchColumn(d, note, { nullable: false }));
+    pending().editStructure("t1", obj, [], (d) => toggleDropColumn(d, "data"));
+  });
+  return pending().structureList("t1").map((e) => e.op);
+}
+const shownSql = () =>
+  within(screen.getByRole("list", { name: sc.sqlLabel }))
+    .getAllByRole("listitem")
+    .map((li) => li.querySelector("pre")!.textContent);
+
+test("the structure changes panel sits at the bottom of the tab in every view", async () => {
+  const user = userEvent.setup();
+  structureDraft();
+  render(<TableDataTab workspaceId="w1" tabId="t1" object={obj} dialect="postgres" />);
+  const panel = await screen.findByRole("region", { name: sc.title(2) });
+  await waitFor(() => expect(shownSql()).toEqual(STRUCTURE_SQL));
+  // Under the views, above the bottom bar.
+  const bar = screen.getByRole("tablist", { name: strings.grid.view.label });
+  expect(panel.compareDocumentPosition(bar) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  expect(screen.getByTestId("structure").compareDocumentPosition(panel) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  for (const key of ["3", "1", "2"]) {
+    await user.keyboard(`{Alt>}${key}{/Alt}`);
+    expect(screen.getByRole("region", { name: sc.title(2) })).toBeVisible();
+    expect(shownSql()).toEqual(STRUCTURE_SQL);
+  }
+  // One request for the three views: the panel is the tab's, not a view's.
+  expect(ipc.structurePreview).toHaveBeenCalledTimes(1);
+  // The tab's refusals and errors are said once, by the panel (the data view's banner steps aside).
+  await user.keyboard("{Alt>}1{/Alt}");
+  act(() => {
+    usePendingChanges.setState((st) => ({ tabs: { ...st.tabs, t1: { ...st.tabs.t1, error: "boom" } } }));
+  });
+  expect(screen.getAllByRole("alert")).toHaveLength(1);
+  expect(within(panel).getByRole("alert")).toHaveTextContent(strings.grid.commitFailed("boom"));
+});
+
+test("without the structure editing capability nothing of the panel exists, even with a draft in the store", async () => {
+  structureDraft();
+  useWorkspaces.setState((st) => ({
+    workspaces: st.workspaces.map((w) => ({ ...w, capabilities: { ...sqlCapabilities("postgres"), structureEditing: false } })),
+  }));
+  render(<TableDataTab workspaceId="w1" tabId="t1" object={obj} dialect="postgres" />);
+  await waitFor(() => expect(ipc.tableInfo).toHaveBeenCalled());
+  await new Promise((r) => setTimeout(r, 300));
+  expect(screen.queryByRole("region", { name: sc.title(2) })).toBeNull();
+  expect(screen.queryByText(sc.sqlTitle)).toBeNull();
+  expect(ipc.structurePreview).not.toHaveBeenCalled();
+});
+
+test("confirmation_lists_every_statement", async () => {
+  const user = userEvent.setup();
+  const ops = structureDraft("prod");
+  render(
+    <>
+      <Toolbar />
+      <TableDataTab workspaceId="w1" tabId="t1" object={obj} dialect="postgres" />
+    </>,
+  );
+  await waitFor(() => expect(shownSql()).toEqual(STRUCTURE_SQL));
+  // The backend decides that this connection confirms its writes, before reading anything.
+  vi.mocked(ipc.structureApply).mockRejectedValueOnce({ kind: "confirmationRequired", message: "0,1" });
+  // The table changed since the panel's preview: the question shows the plan as it is now.
+  const now = [...STRUCTURE_SQL, 'COMMENT ON COLUMN "order_lines"."note" IS NULL'];
+  vi.mocked(ipc.structurePreview).mockResolvedValue({ statements: now, transactional: true, notes: [] });
+  await user.click(screen.getByRole("button", { name: commitName }));
+  const dialog = await screen.findByRole("dialog");
+  // Unconfirmed, with the statements the user was shown.
+  expect(ipc.structureApply).toHaveBeenCalledTimes(1);
+  expect(ipc.structureApply).toHaveBeenLastCalledWith("w1", obj, ops, false, STRUCTURE_SQL);
+  // The existing confirmation: connection, tag, and every statement of the commit, each flagged.
+  expect(within(dialog).getByText(strings.safety.dialogIntro("Billing", "PROD"))).toBeInTheDocument();
+  for (const sql of now) expect(within(dialog).getByText(sql)).toBeInTheDocument();
+  expect(within(dialog).getAllByText(strings.safety.needsConfirmation)).toHaveLength(3);
+  // The safe button has the focus, and an Enter still held down from the commit answers
+  // nothing: its repeats neither cancel nor run, on either button.
+  const cancel = within(dialog).getByRole("button", { name: strings.safety.confirmCancel });
+  expect(cancel).toHaveFocus();
+  for (const button of [cancel, within(dialog).getByRole("button", { name: strings.safety.confirmRun })]) {
+    expect(fireEvent.keyDown(button, { key: "Enter", repeat: true })).toBe(false);
+  }
+  expect(screen.getByRole("dialog")).toBeInTheDocument();
+  expect(ipc.structureApply).toHaveBeenCalledTimes(1);
+  // A new press of Enter takes the default answer: Cancel. Nothing is committed.
+  await user.keyboard("{Enter}");
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(ipc.structureApply).toHaveBeenCalledTimes(1);
+  expect(pending().count("t1")).toBe(2);
+  // The panel now shows the plan of the question, not the older one.
+  expect(shownSql()).toEqual(now);
+  // Again, and Run: the same operations, confirmed, with exactly the statements of the question.
+  vi.mocked(ipc.structureApply).mockRejectedValueOnce({ kind: "confirmationRequired", message: "0,1" });
+  await user.click(screen.getByRole("button", { name: commitName }));
+  const again = await screen.findByRole("dialog");
+  expect(ipc.structureApply).toHaveBeenLastCalledWith("w1", obj, ops, false, now);
+  vi.mocked(ipc.structureApply).mockResolvedValueOnce(structureApplied);
+  await user.click(within(again).getByRole("button", { name: strings.safety.confirmRun }));
+  expect(ipc.structureApply).toHaveBeenCalledTimes(3);
+  expect(ipc.structureApply).toHaveBeenLastCalledWith("w1", obj, ops, true, now);
+  await waitFor(() => expect(pending().count("t1")).toBe(0));
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(screen.queryByRole("region", { name: sc.title(2) })).toBeNull();
+});
+
+test("the question is never confirmed by the UI on its own: confirmed goes out only after Run", async () => {
+  const user = userEvent.setup();
+  structureDraft("prod");
+  render(
+    <>
+      <Toolbar />
+      <TableDataTab workspaceId="w1" tabId="t1" object={obj} dialect="postgres" />
+    </>,
+  );
+  await waitFor(() => expect(shownSql()).toEqual(STRUCTURE_SQL));
+  vi.mocked(ipc.structureApply).mockRejectedValue({ kind: "confirmationRequired", message: "0,1" });
+  await user.click(screen.getByRole("button", { name: commitName }));
+  const dialog = await screen.findByRole("dialog");
+  await user.keyboard("{Escape}");
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(dialog).not.toBeInTheDocument();
+  for (const call of vi.mocked(ipc.structureApply).mock.calls) expect(call[3]).toBe(false);
+});
+
+test("grid_reloads_table_info_after_a_structure_commit", async () => {
+  const user = userEvent.setup();
+  structureDraft("local");
+  useChrome.setState({ tableViews: {} });
+  render(
+    <>
+      <Toolbar />
+      <TableDataTab workspaceId="w1" tabId="t1" object={obj} dialect="postgres" />
+    </>,
+  );
+  await waitFor(() => expect(grid?.editing).toBeDefined());
+  await waitFor(() => expect(shownSql()).toEqual(STRUCTURE_SQL));
+  expect(ipc.tableInfo).toHaveBeenCalledTimes(1);
+  expect(ipc.tableInfo).toHaveBeenLastCalledWith("w1", obj, false);
+  expect(ipc.tablePage).toHaveBeenCalledTimes(1);
+  // The table after the commit: `data` is gone.
+  const after = tableInfo();
+  after.columns = after.columns.filter((x) => x.name !== "data");
+  vi.mocked(ipc.tableInfo).mockResolvedValue(after);
+  const fewer = lines(3);
+  fewer.columns = fewer.columns.slice(0, 5);
+  fewer.rows = fewer.rows.map((r) => r.slice(0, 5));
+  vi.mocked(ipc.tablePage).mockResolvedValue(fewer);
+  vi.mocked(ipc.structureApply).mockResolvedValueOnce(structureApplied);
+  await user.click(screen.getByRole("button", { name: commitName }));
+  // Read again from the database (not the cache), once; the page too, once.
+  await waitFor(() => expect(ipc.tableInfo).toHaveBeenCalledTimes(2));
+  expect(ipc.tableInfo).toHaveBeenLastCalledWith("w1", obj, true);
+  await waitFor(() => expect(grid?.editing?.model.columns).toEqual(names.slice(0, 5)));
+  expect(ipc.tablePage).toHaveBeenCalledTimes(2);
+  expect(ipc.tableInfo).toHaveBeenCalledTimes(2);
+  // The grid never lost its metadata meanwhile, and edits again once the page is in.
+  await waitFor(() => expect(grid?.editing?.model.cell(1, 3).editable).toBe(true));
+  expect(pending().awaitingReload.t1).toBe(false);
+});
+
+test("a table open in both panes sees the new structure in both after one commit", async () => {
+  structureDraft("local");
+  useChrome.setState({ tableViews: {} });
+  // The same table in two tabs, one per pane; the draft is t1's.
+  useWorkspaces.setState((st) => ({
+    workspaces: st.workspaces.map((w) => ({
+      ...w,
+      tabs: [...w.tabs, { id: "t2", kind: "table" as const, object: obj, title: obj.name, preview: false, pane: 1 as const }],
+      split: { direction: "right" as const, ratio: 0.5, focused: 0 as const, otherActiveTabId: "t2" },
+    })),
+  }));
+  render(
+    <>
+      <TableDataTab workspaceId="w1" tabId="t1" object={obj} dialect="postgres" />
+      <PaneContext.Provider value={{ focused: false }}>
+        <TableDataTab workspaceId="w1" tabId="t2" object={obj} dialect="postgres" />
+      </PaneContext.Provider>
+    </>,
+  );
+  await waitFor(() => expect(ipc.tablePage).toHaveBeenCalledTimes(2));
+  await waitFor(() => expect(shownSql()).toEqual(STRUCTURE_SQL));
+  // One panel: the other pane's tab has no draft.
+  expect(screen.getAllByRole("region", { name: sc.title(2) })).toHaveLength(1);
+  expect(ipc.tableInfo).toHaveBeenCalledTimes(2);
+  vi.mocked(ipc.structureApply).mockResolvedValueOnce(structureApplied);
+  await act(() => pending().commit("t1", "w1", obj));
+  // Each pane reads the structure and its page again, once.
+  await waitFor(() => expect(ipc.tableInfo).toHaveBeenCalledTimes(4));
+  await waitFor(() => expect(ipc.tablePage).toHaveBeenCalledTimes(4));
+  expect(vi.mocked(ipc.tableInfo).mock.calls.slice(2)).toEqual([
+    ["w1", obj, true],
+    ["w1", obj, true],
+  ]);
+  await act(async () => {});
+  expect(ipc.tableInfo).toHaveBeenCalledTimes(4);
+  expect(ipc.tablePage).toHaveBeenCalledTimes(4);
+  expect(ipc.structureApply).toHaveBeenCalledTimes(1);
+});
+
+test("after a structure commit of unknown outcome the structure is read again, not the page: the user reloads to check", async () => {
+  structureDraft("local");
+  render(<TableDataTab workspaceId="w1" tabId="t1" object={obj} dialect="postgres" />);
+  await waitFor(() => expect(shownSql()).toEqual(STRUCTURE_SQL));
+  await waitFor(() => expect(ipc.tablePage).toHaveBeenCalledTimes(1));
+  vi.mocked(ipc.structureApply).mockRejectedValueOnce({ kind: "connectionLost", message: "gone" });
+  await act(() => pending().commit("t1", "w1", obj));
+  await waitFor(() => expect(ipc.tableInfo).toHaveBeenCalledTimes(2));
+  await act(async () => {});
+  // The state stays until the user reloads: an automatic reload would clear it unseen.
+  expect(ipc.tablePage).toHaveBeenCalledTimes(1);
+  expect(pending().tabs.t1.outcomeUnknown).toBe(true);
+  expect(screen.getByRole("alert")).toHaveTextContent(sc.outcomeUnknown);
+  act(() => useChrome.getState().requestReload("t1"));
+  await waitFor(() => expect(pending().tabs.t1.outcomeUnknown).toBe(false));
+  expect(pending().count("t1")).toBe(2);
 });

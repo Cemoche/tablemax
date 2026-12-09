@@ -920,3 +920,86 @@ test("split_invariants_hold_after_every_action", async () => {
   );
   expect(splitSteps).toBeGreaterThan(150);
 });
+
+// ---- What follows a structure commit, with the table open in both panes (plan 2026-12-08, Task 13).
+
+test("structure_commit_follow_ups_happen_once_in_both_panes", async () => {
+  const { patchColumn, renameTable, toggleDropColumn } = await import("../features/structure/draft");
+  const { col, tableInfo } = await import("../test/tableInfo");
+  const { tableKey } = await import("./pendingChanges");
+  const { id, a, q } = await splitWithQuery();
+  // Pane 1 (focused): a table tab that reached `a` through a foreign key. `a` is now shown
+  // in both panes, by two tabs.
+  s().openTableTab(id, table("c"));
+  const other = tab("c");
+  const view = { page: 0, sort: null, filters: [] };
+  s().navigateTableTab(id, other, table("a"), view, []);
+  expect(paneOf(ws().tabs.find((t) => t.id === a) as Tab)).toBe(0);
+  expect(paneOf(ws().tabs.find((t) => t.id === other) as Tab)).toBe(1);
+  const eq = (column: string) => ({ column, op: "eq" as const, values: ["1"] });
+  for (const t of [a, other]) {
+    useGridViews.getState().setView(t, { page: 3, sort: ["note", "asc"], filters: [eq("note"), eq("data")] });
+  }
+  useGridViews.getState().setView(q, { sort: ["note", "asc"] });
+  const focused = ws().split?.focused;
+  const reloads = useChrome.getState().reloads[id] ?? 0;
+  // One commit, from the pane that is not focused: a column renamed, one dropped, the table renamed.
+  const p = usePendingChanges.getState();
+  const info = tableInfo({ object: table("a") });
+  p.editStructure(a, table("a"), [], (d) => patchColumn(d, col("note"), { name: "remark" }));
+  p.editStructure(a, table("a"), [], (d) => toggleDropColumn(d, "data"));
+  p.editStructure(a, table("a"), [], (d) => renameTable(d, info, "z"));
+  p.reviewStructure(a, id, table("a"), p.structureList(a), { statements: ["x"], transactional: true, notes: [] });
+  vi.mocked(ipc.structureApply).mockResolvedValueOnce({ applied: true, failedIndex: null, error: null, committed: 0 });
+  const seen: string[] = [];
+  const unsubscribe = useWorkspaces.subscribe((st, prev) => {
+    if (st.workspaces !== prev.workspaces) seen.push(JSON.stringify(st.workspaces[0].tabs.map((t) => t.title)));
+  });
+  await expect(p.commit(a, id, table("a"))).resolves.toBe(true);
+  unsubscribe();
+  // Both tabs show the renamed table, each still in its pane, and the focus did not move.
+  for (const t of [a, other]) {
+    expect(ws().tabs.find((x) => x.id === t)).toMatchObject({ kind: "table", object: table("z"), title: "z" });
+  }
+  expect(paneOf(ws().tabs.find((t) => t.id === a) as Tab)).toBe(0);
+  expect(paneOf(ws().tabs.find((t) => t.id === other) as Tab)).toBe(1);
+  expect(ws().split?.focused).toBe(focused);
+  expect(ws().activeTabId).toBe(other);
+  // The sort and filters of both follow the columns; a tab of another kind is left alone.
+  for (const t of [a, other]) {
+    expect(useGridViews.getState().getView(t)).toMatchObject({ page: 0, sort: ["remark", "asc"], filters: [eq("remark")] });
+  }
+  expect(useGridViews.getState().getView(q).sort).toEqual(["note", "asc"]);
+  // Once: one change of the tabs, one sidebar reload, one revision of the table for both panes.
+  expect(seen).toHaveLength(1);
+  expect((useChrome.getState().reloads[id] ?? 0) - reloads).toBe(1);
+  expect(usePendingChanges.getState().revisions[tableKey(id, table("a"))]).toBe(1);
+  expect(ipc.structureApply).toHaveBeenCalledTimes(1);
+});
+
+test("a structure commit waits while the table's other pane holds row changes: none is dropped", async () => {
+  const { toggleDropColumn } = await import("../features/structure/draft");
+  const { id, a } = await splitWithQuery();
+  s().openTableTab(id, table("c"));
+  const other = tab("c");
+  s().navigateTableTab(id, other, table("a"), { page: 0, sort: null, filters: [] }, []);
+  const p = usePendingChanges.getState();
+  // Row changes of `a` in pane 1, made for its columns as they are.
+  p.setCell(other, table("a"), [["id", { t: "int", v: 1 }]], "note", { t: "text", v: "x" }, [{ t: "int", v: 1 }, { t: "null" }], [
+    "id",
+    "note",
+  ]);
+  p.editStructure(a, table("a"), [], (d) => toggleDropColumn(d, "note"));
+  p.reviewStructure(a, id, table("a"), p.structureList(a), { statements: ["x"], transactional: true, notes: [] });
+  await expect(p.commit(a, id, table("a"))).resolves.toBe(false);
+  expect(ipc.structureApply).not.toHaveBeenCalled();
+  expect(usePendingChanges.getState().tabs[a].refusal).toBe(strings.structureEdit.changes.rowChangesElsewhere);
+  expect(usePendingChanges.getState().rowCount(other)).toBe(1);
+  expect(usePendingChanges.getState().count(a)).toBe(1);
+  // The same table name on another connection's workspace would not hold it.
+  usePendingChanges.getState().discard(other);
+  usePendingChanges.getState().toggleDelete("a tab of no workspace", table("a"), [["id", { t: "int", v: 1 }]]);
+  vi.mocked(ipc.structureApply).mockResolvedValueOnce({ applied: true, failedIndex: null, error: null, committed: 0 });
+  await expect(p.commit(a, id, table("a"))).resolves.toBe(true);
+  usePendingChanges.getState().drop("a tab of no workspace");
+});

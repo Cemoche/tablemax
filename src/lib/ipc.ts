@@ -198,17 +198,19 @@ export const structurePreview = (workspaceId: string, object: ObjectRef, ops: Al
 
 /**
  * Plans `ops` again on the structure read now and runs them on the browse connection (all
- * or nothing on PostgreSQL and SQLite; one statement on MySQL / MariaDB). Rejects like
- * `structurePreview`, with confirmationRequired on a protected connection when not
- * `confirmed` (before anything is read), cancelled (`changesCancel`), or connectionLost
- * (outcome unknown).
+ * or nothing on PostgreSQL and SQLite; one statement on MySQL / MariaDB). `expected` is the
+ * `statements` of the `structurePreview` the user was shown: a plan that differs now is
+ * refused (`isStructurePlanChanged`) and nothing runs. Rejects like `structurePreview`, with
+ * confirmationRequired on a protected connection when not `confirmed` (before anything is
+ * read), cancelled (`changesCancel`), or connectionLost (outcome unknown).
  */
 export const structureApply = (
   workspaceId: string,
   object: ObjectRef,
   ops: AlterOp[],
-  confirmed = false,
-) => invoke<StructureOutcome>("structure_apply", { workspaceId, object, ops, confirmed });
+  confirmed: boolean,
+  expected: string[],
+) => invoke<StructureOutcome>("structure_apply", { workspaceId, object, ops, confirmed, expected });
 
 /** The exact SQL that truncating or dropping the table would run; never executed. */
 export const tableActionPreview = (workspaceId: string, object: ObjectRef, action: TableAction) =>

@@ -171,3 +171,24 @@ test("the title's dot takes the environment tag's colour from the --tag-* tokens
   expect(dot).toHaveClass("bg-tag-prod-text");
   expect(dot?.className).not.toMatch(/env-/);
 });
+
+test("a key held down answers nothing: the repeats of Enter or Space neither run nor cancel", async () => {
+  const { fireEvent } = await import("@testing-library/react");
+  const { onRun, onCancel } = setup();
+  const cancel = screen.getByRole("button", { name: strings.safety.confirmCancel });
+  const run = screen.getByRole("button", { name: strings.safety.confirmRun });
+  for (const button of [cancel, run]) {
+    for (const key of ["Enter", " "]) {
+      // Prevented: the button is not activated by this key down.
+      expect(fireEvent.keyDown(button, { key, repeat: true })).toBe(false);
+    }
+  }
+  expect(onRun).not.toHaveBeenCalled();
+  expect(onCancel).not.toHaveBeenCalled();
+  // A new press is an answer; other held keys are not the dialog's business.
+  expect(fireEvent.keyDown(run, { key: "Enter" })).toBe(true);
+  expect(fireEvent.keyDown(cancel, { key: "ArrowDown", repeat: true })).toBe(true);
+  run.focus();
+  await userEvent.keyboard("{Enter}");
+  expect(onRun).toHaveBeenCalledTimes(1);
+});

@@ -1,6 +1,7 @@
 import { create } from "zustand";
 import * as ipc from "../lib/ipc";
 import { toAppError } from "../lib/errors";
+import { dict } from "../lib/records";
 import { strings } from "../lib/strings";
 import type {
   Capabilities,
@@ -15,7 +16,7 @@ import type {
 import { useChrome } from "./chrome";
 import { useConnections } from "./connections";
 import { type GridView, type TrailEntry, useGridViews } from "./gridViews";
-import { usePendingChanges } from "./pendingChanges";
+import { type StructureCommit, setTabWorkspaceLookup, usePendingChanges } from "./pendingChanges";
 import { useQueryRuns } from "./queryRuns";
 
 export type Tab =
@@ -184,6 +185,13 @@ interface WorkspacesState {
   openTableTab: (wsId: string, object: ObjectRef, opts?: { preview?: boolean }) => void;
   /** Turns a preview tab into a regular one (no-op otherwise). */
   pinTab: (wsId: string, tabId: string) => void;
+  /**
+   * The table `from` of the workspace was renamed `to` (a structure commit): every tab
+   * showing it, in either pane, now shows `to` (a tab titled after its table follows the
+   * name, a renamed one keeps its own), as do the back / forward history, the foreign key
+   * trails and the pending changes of those tabs. The saved session follows the tabs.
+   */
+  retargetTable: (wsId: string, from: ObjectRef, to: ObjectRef) => void;
   /**
    * Shows another table in a table tab (foreign key navigation): its object and title (a
    * renamed tab keeps its name), and its view, trail and steps ahead (gridViews), in one
@@ -1020,6 +1028,32 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
         return { ...w, tabs: w.tabs.map((x) => (x.id === tabId ? { ...t, preview: false } : x)) };
       }),
 
+    retargetTable: (wsId, from, to) => {
+      const ws = get().workspaces.find((w) => w.id === wsId);
+      if (!ws || sameObject(from, to)) return;
+      const shows = (t: Tab) => t.kind === "table" && sameObject(t.object, from);
+      const shown = ws.tabs.filter(shows).map((t) => t.id);
+      // All three stores change before React renders again (one batch).
+      useGridViews.getState().retargetTrails(
+        ws.tabs.map((t) => t.id),
+        from,
+        to,
+      );
+      usePendingChanges.getState().retargetObject(shown, from, to);
+      update(wsId, (w) => ({
+        ...w,
+        tabs: w.tabs.map((t) =>
+          t.kind === "table" && sameObject(t.object, from)
+            ? { ...t, object: to, title: t.renamed || t.title !== t.object.name ? t.title : to.name }
+            : t,
+        ),
+        nav: w.nav && {
+          ...w.nav,
+          entries: w.nav.entries.map((e) => (e.object && sameObject(e.object, from) ? { ...e, object: to } : e)),
+        },
+      }));
+    },
+
     navigateTableTab: (wsId, tabId, object, view, trail, ahead) => {
       const tab = get().workspaces.find((w) => w.id === wsId)?.tabs.find((t) => t.id === tabId);
       if (tab?.kind !== "table") return;
@@ -1336,5 +1370,47 @@ usePendingChanges.subscribe((state, prev) => {
         useWorkspaces.getState().pinTab(w.id, tabId);
       }
     }
+  }
+});
+
+// The pending changes store asks which workspace a tab belongs to (it cannot import this one).
+setTabWorkspaceLookup((tabId) => {
+  const { workspaces } = useWorkspaces.getState();
+  // A tab of no workspace is closed: its leftovers belong to none.
+  return workspaces.find((w) => w.tabs.some((t) => t.id === tabId))?.id ?? "";
+});
+
+/**
+ * What follows an applied structure commit (plan 2026-12-08, Task 13), once per commit
+ * however many tabs and panes show the table: the sort and filters of every tab showing it
+ * follow renamed columns and lose dropped ones, a renamed table is retargeted in every tab,
+ * and the sidebar reloads its lists and columns. (The table's metadata reloads through
+ * `useTableRevision`, the completion catalog through the catalog store.)
+ */
+function afterStructureCommit({ workspaceId, object, ops }: StructureCommit) {
+  const ws = useWorkspaces.getState().workspaces.find((w) => w.id === workspaceId);
+  if (!ws) return;
+  const renames = dict<string>();
+  const dropped: string[] = [];
+  let renamedTo: string | null = null;
+  for (const op of ops) {
+    if (op.kind === "alterColumn" && op.patch.name !== undefined) renames[op.name] = op.patch.name;
+    else if (op.kind === "dropColumn") dropped.push(op.name);
+    else if (op.kind === "renameTable") renamedTo = op.name;
+  }
+  if (Object.keys(renames).length > 0 || dropped.length > 0) {
+    for (const t of ws.tabs) {
+      if (t.kind === "table" && sameObject(t.object, object)) useGridViews.getState().followColumns(t.id, renames, dropped);
+    }
+  }
+  if (renamedTo !== null) useWorkspaces.getState().retargetTable(workspaceId, object, { schema: object.schema, name: renamedTo });
+  useChrome.getState().requestReload(workspaceId);
+}
+
+usePendingChanges.subscribe((state, prev) => {
+  if (state.structureCommits === prev.structureCommits) return;
+  for (const [tabId, commit] of Object.entries(state.structureCommits)) {
+    // Each commit is recorded once, as a new object: handled once.
+    if (commit !== prev.structureCommits[tabId]) afterStructureCommit(commit);
   }
 });

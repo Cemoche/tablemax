@@ -175,6 +175,45 @@ test("commit_group_follows_pending_changes", async () => {
   expect(screen.queryByRole("button", { name: t.discard })).toBeNull();
 });
 
+test("structure changes commit only once their SQL is shown: Commit is off until then, and says why", async () => {
+  const user = userEvent.setup();
+  const commit = vi.fn();
+  usePendingChanges.setState({ commit });
+  setup();
+  const button = () => screen.getByRole("button", { name: t.commit });
+  const p = () => usePendingChanges.getState();
+  act(() => {
+    p().editStructure("t1", obj, [], (d) => ({ ...d, rename: "sales" }));
+  });
+  // Pending, but its SQL is not on screen yet.
+  expect(button()).toHaveAttribute("aria-disabled", "true");
+  expect(button()).toHaveAttribute("data-tooltip", strings.structureEdit.changes.previewFirst);
+  await user.click(button());
+  expect(commit).not.toHaveBeenCalled();
+  // Discard and Preview stay available.
+  expect(screen.getByRole("button", { name: t.discard })).not.toHaveAttribute("aria-disabled");
+  expect(screen.getByRole("button", { name: t.preview })).not.toHaveAttribute("aria-disabled");
+  const shown = { statements: ['ALTER TABLE "orders" RENAME TO "sales"'], transactional: true, notes: [] };
+  act(() => {
+    p().reviewStructure("t1", "w1", obj, p().structureList("t1"), shown);
+  });
+  expect(button()).not.toHaveAttribute("aria-disabled");
+  expect(button()).not.toHaveAttribute("data-tooltip", strings.structureEdit.changes.previewFirst);
+  // The draft changes: off again until the SQL of the new draft is shown.
+  act(() => {
+    p().editStructure("t1", obj, [], (d) => ({ ...d, rename: "sold" }));
+  });
+  expect(button()).toHaveAttribute("aria-disabled", "true");
+  await user.click(button());
+  expect(commit).not.toHaveBeenCalled();
+  act(() => {
+    p().reviewStructure("t1", "w1", obj, p().structureList("t1"), shown);
+  });
+  await user.click(button());
+  expect(commit).toHaveBeenCalledTimes(1);
+  expect(commit).toHaveBeenCalledWith("t1", "w1", obj);
+});
+
 test("commit_group_soft_disabled: with nothing pending Discard, Preview and Commit keep their tooltip and do nothing (#110)", async () => {
   const user = userEvent.setup();
   const commit = vi.fn();

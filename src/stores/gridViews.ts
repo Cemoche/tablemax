@@ -45,6 +45,17 @@ interface GridViewsState {
   /** Forgets the tab's view, trail and steps ahead. */
   dropView: (tabId: string) => void;
   /**
+   * The table the tab shows had columns renamed (`renames`: old name to new name) and
+   * dropped: its sort and filters follow a renamed column and go with a dropped one. A view
+   * naming none of them is left as it is; a dropped filter goes back to the first page.
+   */
+  followColumns: (tabId: string, renames: Readonly<Record<string, string>>, dropped: readonly string[]) => void;
+  /**
+   * The table `from` was renamed `to`: the foreign key trails (and steps ahead) of the tabs
+   * `tabIds` name it by its new name.
+   */
+  retargetTrails: (tabIds: readonly string[], from: ObjectRef, to: ObjectRef) => void;
+  /**
    * Column widths, order and hidden columns per table (key: connection, database, schema,
    * table), kept across tabs and sessions (localStorage, COLUMN_LAYOUTS_KEY), least
    * recently changed first. Read them through `reconcileLayout`: the table's columns may
@@ -153,6 +164,43 @@ export const useGridViews = create<GridViewsState>((set, get) => ({
     set((s) => {
       if (!(tabId in s.views) && !(tabId in s.trails) && !(tabId in s.ahead)) return s;
       return { views: omit(s.views, tabId), trails: omit(s.trails, tabId), ahead: omit(s.ahead, tabId) };
+    }),
+  followColumns: (tabId, renames, dropped) =>
+    set((s) => {
+      const view = s.views[tabId];
+      if (!view) return s;
+      // Own keys only: a column may be named `constructor`.
+      const renamed = (column: string) =>
+        Object.prototype.hasOwnProperty.call(renames, column) ? renames[column] : column;
+      const gone = new Set(dropped);
+      const sort = view.sort && (gone.has(view.sort[0]) ? null : ([renamed(view.sort[0]), view.sort[1]] as [string, SortDir]));
+      // A filter on any column (`column: null`) names none.
+      const filters = view.filters
+        .filter((f) => f.column === null || !gone.has(f.column))
+        .map((f) => (f.column === null || renamed(f.column) === f.column ? f : { ...f, column: renamed(f.column) }));
+      const sameSort = JSON.stringify(sort) === JSON.stringify(view.sort);
+      const sameFilters = JSON.stringify(filters) === JSON.stringify(view.filters);
+      if (sameSort && sameFilters) return s;
+      const lost = filters.length !== view.filters.length;
+      const next: GridView = { ...view, sort, filters, ...(lost ? { page: 0 } : {}) };
+      return { views: { ...s.views, [tabId]: next } };
+    }),
+  retargetTrails: (tabIds, from, to) =>
+    set((s) => {
+      const same = (o: ObjectRef) => o.schema === from.schema && o.name === from.name;
+      const moved = (list: Record<string, TrailEntry[]>) => {
+        let out = list;
+        for (const id of tabIds) {
+          const trail = list[id];
+          if (!trail?.some((e) => same(e.object))) continue;
+          if (out === list) out = { ...list };
+          out[id] = trail.map((e) => (same(e.object) ? { ...e, object: to } : e));
+        }
+        return out;
+      };
+      const trails = moved(s.trails);
+      const ahead = moved(s.ahead);
+      return trails === s.trails && ahead === s.ahead ? s : { trails, ahead };
     }),
   layouts: loadLayouts(),
   setLayout: (key, patch) =>

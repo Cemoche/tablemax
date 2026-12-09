@@ -20,7 +20,10 @@ interface Props {
 
 const btn = "rounded-sm border border-border px-3 py-1 hover:bg-surface-2 outline-none focus-visible:focus-ring";
 
-/** Modal shown when a protected connection refused an unconfirmed batch (nothing ran yet). */
+/**
+ * Modal shown when a protected connection refused an unconfirmed batch (nothing ran yet).
+ * Cancel has the focus, and a held key's repeats are ignored.
+ */
 export function ConfirmRunDialog({ connectionName, envTag, safeMode, statements, flagged, onRun, onCancel }: Props) {
   const dialogRef = useRef<HTMLDivElement>(null);
   useModalFocus(dialogRef);
@@ -50,6 +53,11 @@ export function ConfirmRunDialog({ connectionName, envTag, safeMode, statements,
         role="dialog"
         aria-modal="true"
         aria-labelledby="confirm-run-title"
+        // A key held down answers nothing: the Enter (or Space) that asked for the run and is
+        // still down when the question opens neither cancels nor runs it by its repeats.
+        onKeyDown={(e) => {
+          if (e.repeat && (e.key === "Enter" || e.key === " ")) e.preventDefault();
+        }}
         className="flex max-h-[80vh] w-[40rem] max-w-[90vw] flex-col gap-3 rounded-md border border-border bg-surface p-4 shadow-lg"
       >
         <h2 id="confirm-run-title" className="flex items-center gap-2 font-semibold">

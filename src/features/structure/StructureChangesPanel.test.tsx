@@ -1,0 +1,506 @@
+import { act, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { beforeEach, expect, test, vi } from "vitest";
+import { STRUCTURE_PLAN_CHANGED } from "../../lib/errors";
+import * as ipc from "../../lib/ipc";
+import { strings } from "../../lib/strings";
+import type { AlterOp, DdlNote, StructureOutcome, StructurePreview } from "../../lib/types";
+import { useChrome } from "../../stores/chrome";
+import { usePendingChanges } from "../../stores/pendingChanges";
+import { useWorkspaces } from "../../stores/workspaces";
+import { tableInfo } from "../../test/tableInfo";
+import { PaneContext } from "../workspace/paneContext";
+import { addColumn, addIndex, patchColumn, renameTable, toggleDropColumn, toggleDropIndex, updateAddedIndex } from "./draft";
+import { MAX_NOTE_NAMES, StructureChangesPanel } from "./StructureChangesPanel";
+import { MAX_SHOWN_NAME } from "./shownText";
+
+vi.mock("../../lib/ipc");
+
+const c = strings.structureEdit.changes;
+const obj = { schema: "public", name: "order_lines" };
+const info = tableInfo();
+const note = info.columns.find((x) => x.name === "note")!;
+const pending = () => usePendingChanges.getState();
+const edit = (fn: Parameters<ReturnType<typeof pending>["editStructure"]>[3], object = obj) =>
+  act(() => {
+    pending().editStructure("t1", object, [], fn);
+  });
+/** Drop `data`, then change the type of `note` (entries in that order). */
+const twoChanges = () => {
+  edit((d) => patchColumn(d, note, { typeName: "varchar(20)" }));
+  edit((d) => toggleDropColumn(d, "data"));
+};
+const SQL = ['ALTER TABLE "public"."order_lines" DROP COLUMN "data"', 'ALTER TABLE "public"."order_lines"\n  ALTER COLUMN "note" TYPE varchar(20)'];
+const plan = (statements: string[] = SQL, notes: DdlNote[] = [], transactional = true): StructurePreview => ({
+  statements,
+  transactional,
+  notes,
+});
+const applied: StructureOutcome = { applied: true, failedIndex: null, error: null, committed: 0 };
+const ops = () => pending().structureList("t1").map((e) => e.op);
+const changes = () => within(screen.getByRole("list", { name: c.listLabel })).getAllByRole("listitem");
+const statements = () =>
+  within(screen.getByRole("list", { name: c.sqlLabel }))
+    .getAllByRole("listitem")
+    .map((li) => li.querySelector("pre")!.textContent);
+const Panel = ({ object = obj }: { object?: typeof obj }) => (
+  <StructureChangesPanel workspaceId="w1" tabId="t1" object={object} />
+);
+const deferred = <T,>() => {
+  let resolve!: (v: T) => void;
+  let reject!: (e: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+};
+/** A character by its code point (never typed in this file: some are invisible). */
+const ch = (code: number) => String.fromCharCode(code);
+
+beforeEach(() => {
+  vi.resetAllMocks();
+  usePendingChanges.setState({
+    tabs: {},
+    blocked: {},
+    committing: {},
+    committingIn: {},
+    confirming: {},
+    applied: {},
+    editorOpen: {},
+    awaitingReload: {},
+    epoch: {},
+    revisions: {},
+    structureCommits: {},
+    structureReviews: {},
+  });
+  useChrome.setState({ reloads: {}, previews: {} });
+  useWorkspaces.setState({ workspaces: [], activeWorkspaceId: null });
+  vi.mocked(ipc.structurePreview).mockResolvedValue(plan());
+});
+
+test("nothing is shown, and nothing is asked, without structure changes", async () => {
+  const { container } = render(<Panel />);
+  expect(container).toBeEmptyDOMElement();
+  // Row changes are not its business.
+  act(() => {
+    pending().toggleDelete("t1", obj, [["id", { t: "int", v: 1 }]]);
+  });
+  await new Promise((r) => setTimeout(r, 300));
+  expect(container).toBeEmptyDOMElement();
+  expect(ipc.structurePreview).not.toHaveBeenCalled();
+});
+
+test("lists_changes_with_the_sql_of_the_commit", async () => {
+  twoChanges();
+  edit((d) => addColumn(d, "postgres", ["note"]).draft);
+  edit((d) => updateAddedIndex(addIndex(d).draft, addIndex(d).tempId, {}, "order_lines"));
+  edit((d) => toggleDropIndex(d, "order_lines_note_idx"));
+  edit((d) => renameTable(d, info, "lines"));
+  render(<Panel />);
+  expect(screen.getByRole("region", { name: c.title(6) })).toBeInTheDocument();
+  const [dropIndex, dropColumn, alter, add, , rename] = changes();
+  expect(dropIndex).toHaveTextContent(c.badge.dropIndex);
+  expect(dropIndex).toHaveTextContent("order_lines_note_idx");
+  expect(dropColumn).toHaveTextContent(c.badge.dropColumn);
+  expect(dropColumn).toHaveTextContent("data");
+  expect(alter).toHaveTextContent(c.badge.alterColumn);
+  expect(alter).toHaveTextContent("note");
+  expect(alter).toHaveTextContent(c.typeTo("varchar(20)"));
+  expect(add).toHaveTextContent(c.badge.addColumn);
+  expect(add).toHaveTextContent("column_1");
+  expect(add).toHaveTextContent(c.nullable);
+  expect(rename).toHaveTextContent(c.badge.renameTable);
+  expect(rename).toHaveTextContent(c.tableTo("order_lines", "lines"));
+  // The SQL is asked a moment after the last change, for the changes as they are.
+  expect(ipc.structurePreview).not.toHaveBeenCalled();
+  expect(screen.getByText(c.sqlPending)).toBeInTheDocument();
+  await waitFor(() => expect(statements()).toEqual(SQL));
+  expect(ipc.structurePreview).toHaveBeenCalledTimes(1);
+  expect(ipc.structurePreview).toHaveBeenCalledWith("w1", obj, ops());
+  expect(screen.getByText(c.allOrNothing)).toBeInTheDocument();
+  expect(screen.getByText(c.sqlReady(2))).toHaveAttribute("role", "status");
+  expect(screen.queryByText(c.sqlPending)).toBeNull();
+});
+
+test("the SQL shown is the backend's text, as text: nothing is built or rendered from it", async () => {
+  const hostile = [
+    `ALTER TABLE "t" ADD COLUMN "<img src=x onerror=alert(1)>" text DEFAULT '</pre><script>x</script>'`,
+    "  leading spaces,\ttabs\n\n  and blank lines stay ",
+  ];
+  vi.mocked(ipc.structurePreview).mockResolvedValue(plan(hostile));
+  twoChanges();
+  const { container } = render(<Panel />);
+  await waitFor(() => expect(statements()).toEqual(hostile));
+  expect(container.querySelector("img, script")).toBeNull();
+  // One text node per statement.
+  for (const pre of container.querySelectorAll("pre")) {
+    expect(pre.childNodes).toHaveLength(1);
+    expect(pre.firstChild?.nodeType).toBe(Node.TEXT_NODE);
+  }
+});
+
+test("a draft edited after the preview shows no stale SQL and lets no commit out", async () => {
+  vi.mocked(ipc.structureApply).mockResolvedValue(applied);
+  twoChanges();
+  render(<Panel />);
+  await waitFor(() => expect(statements()).toEqual(SQL));
+  // The next plan is slow.
+  const next = deferred<StructurePreview>();
+  vi.mocked(ipc.structurePreview).mockReturnValue(next.promise);
+  edit((d) => patchColumn(d, note, { nullable: false }));
+  // At once: the SQL of the older draft is gone, and Commit refuses.
+  expect(screen.queryByRole("list", { name: c.sqlLabel })).toBeNull();
+  expect(screen.getByText(c.sqlPending)).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: c.copy })).toHaveAttribute("aria-disabled", "true");
+  await act(() => pending().commit("t1", "w1", obj));
+  expect(ipc.structureApply).not.toHaveBeenCalled();
+  expect(screen.getByText(c.previewFirst)).toHaveAttribute("role", "status");
+  await waitFor(() => expect(ipc.structurePreview).toHaveBeenCalledTimes(2));
+  await act(() => pending().commit("t1", "w1", obj));
+  expect(ipc.structureApply).not.toHaveBeenCalled();
+  // The fresh plan arrives: it is shown, the refusal goes, and the commit sends it back.
+  const fresh = ["ALTER TABLE fresh"];
+  await act(async () => next.resolve(plan(fresh)));
+  expect(statements()).toEqual(fresh);
+  expect(screen.queryByText(c.previewFirst)).toBeNull();
+  const sent = ops();
+  await act(() => pending().commit("t1", "w1", obj));
+  expect(ipc.structureApply).toHaveBeenCalledTimes(1);
+  expect(ipc.structureApply).toHaveBeenCalledWith("w1", obj, sent, false, fresh);
+});
+
+test("an answer for an older draft is ignored", async () => {
+  const slow = deferred<StructurePreview>();
+  vi.mocked(ipc.structurePreview).mockReturnValueOnce(slow.promise);
+  twoChanges();
+  render(<Panel />);
+  await waitFor(() => expect(ipc.structurePreview).toHaveBeenCalledTimes(1));
+  vi.mocked(ipc.structurePreview).mockResolvedValue(plan(["NEW"]));
+  edit((d) => patchColumn(d, note, { nullable: false }));
+  await waitFor(() => expect(statements()).toEqual(["NEW"]));
+  await act(async () => slow.resolve(plan(["OLD"])));
+  expect(statements()).toEqual(["NEW"]);
+  expect(pending().structureReview("t1")?.statements).toEqual(["NEW"]);
+});
+
+test("a commit refused because the table changed says so, commits nothing and plans again", async () => {
+  twoChanges();
+  render(<Panel />);
+  await waitFor(() => expect(statements()).toEqual(SQL));
+  vi.mocked(ipc.structureApply).mockRejectedValueOnce({ kind: "invalid", message: STRUCTURE_PLAN_CHANGED });
+  vi.mocked(ipc.structurePreview).mockResolvedValue(plan(["ALTER TABLE as it is now"]));
+  await act(() => pending().commit("t1", "w1", obj));
+  expect(screen.getByText(c.tableChanged)).toHaveAttribute("role", "status");
+  expect(screen.queryByRole("alert")).toBeNull();
+  // The old SQL is not left on screen as if it were still the plan.
+  expect(screen.queryByText(SQL[0])).toBeNull();
+  await waitFor(() => expect(statements()).toEqual(["ALTER TABLE as it is now"]));
+  expect(ipc.structurePreview).toHaveBeenCalledTimes(2);
+  expect(ipc.structureApply).toHaveBeenCalledTimes(1);
+  expect(changes()).toHaveLength(2);
+  expect(pending().applied.t1).toBeUndefined();
+});
+
+test("refused_change_is_marked_on_its_line", async () => {
+  vi.mocked(ipc.structurePreview).mockRejectedValue({ kind: "invalid", message: 'change 1: column "note" is used by a view' });
+  twoChanges();
+  render(<Panel />);
+  const reason = await screen.findByText(c.refused('column "note" is used by a view'));
+  const [dropColumn, alter] = changes();
+  expect(alter).toContainElement(reason);
+  expect(reason.closest("[data-refused]")?.querySelector("svg")).not.toBeNull();
+  expect(dropColumn.querySelector("[data-refused]")).toBeNull();
+  // No SQL, and no commit, for a list the backend refuses.
+  expect(screen.queryByRole("list", { name: c.sqlLabel })).toBeNull();
+  await act(() => pending().commit("t1", "w1", obj));
+  expect(ipc.structureApply).not.toHaveBeenCalled();
+  // A commit's refusal of a change shows on its line too, once.
+  act(() => {
+    usePendingChanges.setState((st) => ({
+      tabs: { ...st.tabs, t1: { ...st.tabs.t1, errors: { "alterColumn:note": 'column "note" is used by a view' } } },
+    }));
+  });
+  expect(screen.getAllByText(c.refused('column "note" is used by a view'))).toHaveLength(1);
+});
+
+test("a refusal naming no change of the list marks no line (a table named like one)", async () => {
+  // The table is called `change 0: x`: its name in a message is not an index.
+  const odd = { schema: "public", name: "change 0: x" };
+  const lines = () => document.querySelectorAll("[data-refused]");
+  const shows = async (error: { kind: string; message: string }) => {
+    vi.mocked(ipc.structurePreview).mockRejectedValue(error);
+    await userEvent.click(await screen.findByRole("button", { name: c.retry }));
+    expect(await screen.findByText(c.previewFailed(error.message))).toBeInTheDocument();
+    expect(lines()).toHaveLength(0);
+  };
+  vi.mocked(ipc.structurePreview).mockRejectedValue({ kind: "invalid", message: '"change 0: x" is a view' });
+  edit((d) => toggleDropColumn(d, "data"), odd);
+  edit((d) => patchColumn(d, note, { nullable: false }), odd);
+  render(<Panel object={odd} />);
+  expect(await screen.findByText(c.previewFailed('"change 0: x" is a view'))).toBeInTheDocument();
+  expect(lines()).toHaveLength(0);
+  // Not an `invalid` refusal; an index past the list; not an integer; too large to be one.
+  await shows({ kind: "notFound", message: "change 0: x does not exist" });
+  await shows({ kind: "invalid", message: "change 2: out of the list" });
+  await shows({ kind: "invalid", message: "change 1.5: half a change" });
+  await shows({ kind: "invalid", message: "change -1: before the list" });
+  await shows({ kind: "invalid", message: "change 99999999999999999999: far away" });
+  await shows({ kind: "invalid", message: "change __proto__: polluted" });
+  // An index of the list still marks its line.
+  vi.mocked(ipc.structurePreview).mockRejectedValue({ kind: "invalid", message: "change 0: really refused" });
+  await userEvent.click(screen.getByRole("button", { name: c.retry }));
+  await waitFor(() => expect(lines()).toHaveLength(1));
+  expect(changes()[0]).toHaveTextContent(c.refused("really refused"));
+});
+
+test("undo_removes_one_change", async () => {
+  const user = userEvent.setup();
+  twoChanges();
+  render(<Panel />);
+  await waitFor(() => expect(statements()).toEqual(SQL));
+  vi.mocked(ipc.structurePreview).mockResolvedValue(plan(["ALTER TABLE one"]));
+  await user.click(screen.getByRole("button", { name: c.undoLabel(c.badge.dropColumn, "data") }));
+  expect(pending().structureList("t1").map((e) => e.id)).toEqual(["alterColumn:note"]);
+  expect(changes()).toHaveLength(1);
+  // The SQL follows the changes left.
+  await waitFor(() => expect(statements()).toEqual(["ALTER TABLE one"]));
+  expect(ipc.structurePreview).toHaveBeenLastCalledWith("w1", obj, ops());
+  // Nothing can be undone while a commit runs or waits for its confirmation.
+  act(() => usePendingChanges.setState({ committing: { t1: true } }));
+  expect(screen.getByRole("button", { name: c.undoLabel(c.badge.alterColumn, "note") })).toBeDisabled();
+});
+
+test("destructive changes say so in words, with an icon", async () => {
+  twoChanges();
+  edit((d) => toggleDropIndex(d, "an_index"));
+  // A strict server: a type change fails instead of cutting values.
+  render(<Panel />);
+  await waitFor(() => expect(statements()).toEqual(SQL));
+  const [dropIndex, dropColumn, alter] = changes();
+  const mark = within(dropColumn).getByText(c.dropsData);
+  expect(mark.closest("[data-destructive]")?.querySelector("svg")).toHaveAttribute("aria-hidden", "true");
+  expect(alter.querySelector("[data-destructive]")).toBeNull();
+  expect(dropIndex.querySelector("[data-destructive]")).toBeNull();
+  // The backend says the server is not strict: the type change can lose data.
+  vi.mocked(ipc.structurePreview).mockResolvedValue(plan(SQL, [{ kind: "notStrictSqlMode" }], false));
+  edit((d) => toggleDropIndex(d, "an_index"));
+  await waitFor(() => expect(within(changes()[1]).getByText(c.mayLoseData)).toBeInTheDocument());
+  expect(within(changes()[1]).getByText(c.mayLoseData).closest("[data-destructive]")?.querySelector("svg")).not.toBeNull();
+  // Only a change of type: not a column whose nullability changes.
+  edit((d) => patchColumn(d, note, { typeName: note.typeName, nullable: false }));
+  await waitFor(() => expect(ipc.structurePreview).toHaveBeenCalledTimes(3));
+  await waitFor(() => expect(screen.getByRole("list", { name: c.sqlLabel })).toBeInTheDocument());
+  expect(changes()[1].querySelector("[data-destructive]")).toBeNull();
+});
+
+test("notes_are_explained", async () => {
+  const many = Array.from({ length: MAX_NOTE_NAMES + 5 }, (_, i) => `idx_${i}`);
+  vi.mocked(ipc.structurePreview).mockResolvedValue(
+    plan(
+      SQL,
+      [
+        { kind: "tableRebuild" },
+        { kind: "nonTransactional" },
+        { kind: "notStrictSqlMode" },
+        { kind: "indexesAffected", names: ["order_lines_data_idx", "x".repeat(1 << 20)] },
+        { kind: "indexesAffected", names: many },
+        // A kind from a newer backend, and garbage: left out, nothing breaks.
+        { kind: "somethingNew" } as unknown as DdlNote,
+        { kind: "indexesAffected", names: "not a list" } as unknown as DdlNote,
+      ],
+      false,
+    ),
+  );
+  twoChanges();
+  render(<Panel />);
+  const notes = within(await screen.findByRole("list", { name: c.notesLabel })).getAllByRole("listitem");
+  expect(notes).toHaveLength(6);
+  expect(notes[0]).toHaveTextContent(c.notes.tableRebuild);
+  expect(notes[1]).toHaveTextContent(c.notes.nonTransactional);
+  expect(notes[2]).toHaveTextContent(c.notes.notStrictSqlMode);
+  expect(notes[3]).toHaveTextContent("order_lines_data_idx");
+  // A huge name is cut.
+  expect(notes[3].textContent!.length).toBeLessThan(400);
+  expect(notes[4]).toHaveTextContent(`idx_${MAX_NOTE_NAMES - 1}`);
+  expect(notes[4]).not.toHaveTextContent(`idx_${MAX_NOTE_NAMES},`);
+  expect(notes[4]).toHaveTextContent(c.notes.moreNames(5));
+  // Not one transaction: the panel does not claim all or nothing.
+  expect(screen.queryByText(c.allOrNothing)).toBeNull();
+});
+
+test("copy_sql", async () => {
+  const user = userEvent.setup();
+  const writeText = vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue();
+  twoChanges();
+  render(<Panel />);
+  const copy = screen.getByRole("button", { name: c.copy });
+  // Nothing to copy before the plan is there.
+  await user.click(copy);
+  expect(writeText).not.toHaveBeenCalled();
+  await waitFor(() => expect(statements()).toEqual(SQL));
+  await user.click(copy);
+  // The statements themselves, each closed by a semicolon.
+  expect(writeText).toHaveBeenCalledWith(`${SQL[0]};\n${SQL[1]};`);
+  expect(await screen.findByText(c.copied)).toHaveAttribute("role", "status");
+  writeText.mockRejectedValueOnce(new Error("denied"));
+  await user.click(copy);
+  expect(await screen.findByText(c.copyFailed)).toBeInTheDocument();
+});
+
+test("names from the server are text, cut, with hidden and reordering characters written out", async () => {
+  const huge = "n".repeat(1 << 20);
+  const rlo = ch(0x202e);
+  const tricky = `evil${rlo}txt.exe${ch(0)}${ch(0x200b)}<b>bold</b>`;
+  const hugeColumn = { ...note, name: huge };
+  // The table itself has such a name.
+  const odd = { schema: "public", name: tricky };
+  edit((d) => toggleDropColumn(d, tricky), odd);
+  edit((d) => patchColumn(d, hugeColumn, { name: `${huge}2`, typeName: huge }), odd);
+  edit((d) => renameTable(d, info, huge), odd);
+  // In the SQL too, a character that would reorder what is read is written out; copy keeps it.
+  const sql = `ALTER TABLE "t" DROP COLUMN "evil${rlo}txt"`;
+  vi.mocked(ipc.structurePreview).mockResolvedValue(plan([sql]));
+  const { container } = render(<Panel object={odd} />);
+  const [drop, alter, rename] = changes();
+  // Shown inert: the characters by their code points, the markup as text.
+  expect(drop).toHaveTextContent("evil\\u{202E}txt.exe\\u{0000}\\u{200B}<b>bold</b>");
+  expect(container.textContent).not.toContain(rlo);
+  expect(container.textContent).not.toContain(ch(0x200b));
+  expect(container.querySelector("b")).toBeNull();
+  expect(rename).toHaveTextContent("evil\\u{202E}");
+  // A megabyte of name costs a line of text, in the list and in the labels.
+  expect(alter.textContent!.length).toBeLessThan(4 * MAX_SHOWN_NAME + 200);
+  expect(rename.textContent!.length).toBeLessThan(4 * MAX_SHOWN_NAME + 200);
+  expect(alter).toHaveTextContent(c.ellipsis);
+  for (const b of screen.getAllByRole("button")) {
+    expect((b.getAttribute("aria-label") ?? "").length).toBeLessThan(4 * MAX_SHOWN_NAME + 200);
+  }
+  expect(container.innerHTML.length).toBeLessThan(20_000);
+  const writeText = vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue();
+  await waitFor(() => expect(statements()).toEqual(['ALTER TABLE "t" DROP COLUMN "evil\\u{202E}txt"']));
+  await userEvent.click(screen.getByRole("button", { name: c.copy }));
+  expect(writeText).toHaveBeenCalledWith(`${sql};`);
+});
+
+test("preview_request_opens_and_focuses_the_panel", async () => {
+  twoChanges();
+  const { rerender } = render(
+    <>
+      <button type="button">grid</button>
+      <Panel />
+    </>,
+  );
+  const grid = screen.getByRole("button", { name: "grid" });
+  grid.focus();
+  act(() => useChrome.getState().requestPreview("t1"));
+  const heading = screen.getByRole("heading", { name: c.title(2) });
+  expect(heading).toHaveFocus();
+  // Escape gives the focus back to where it came from.
+  await userEvent.keyboard("{Escape}");
+  expect(grid).toHaveFocus();
+  // Another tab's request is not this panel's.
+  act(() => useChrome.getState().requestPreview("t2"));
+  expect(grid).toHaveFocus();
+  // In the pane that is not the focused one the panel never takes the focus.
+  rerender(
+    <PaneContext.Provider value={{ focused: false }}>
+      <button type="button">grid</button>
+      <Panel />
+    </PaneContext.Provider>,
+  );
+  screen.getByRole("button", { name: "grid" }).focus();
+  act(() => useChrome.getState().requestPreview("t1"));
+  expect(screen.getByRole("button", { name: "grid" })).toHaveFocus();
+});
+
+test("the focus stays in the panel when a change is undone, and goes back when it empties", async () => {
+  const user = userEvent.setup();
+  twoChanges();
+  render(
+    <>
+      <button type="button">grid</button>
+      <Panel />
+    </>,
+  );
+  const grid = screen.getByRole("button", { name: "grid" });
+  grid.focus();
+  await user.tab();
+  const first = screen.getByRole("button", { name: c.undoLabel(c.badge.dropColumn, "data") });
+  expect(first).toHaveFocus();
+  // Every control of the panel is a tab stop.
+  await user.tab();
+  expect(screen.getByRole("button", { name: c.undoLabel(c.badge.alterColumn, "note") })).toHaveFocus();
+  await user.tab();
+  expect(screen.getByRole("button", { name: c.copy })).toHaveFocus();
+  await user.tab({ shift: true });
+  await user.tab({ shift: true });
+  await user.keyboard("{Enter}");
+  // The line is gone: the next one's Undo has the focus, not the page.
+  expect(changes()).toHaveLength(1);
+  expect(screen.getByRole("button", { name: c.undoLabel(c.badge.alterColumn, "note") })).toHaveFocus();
+  await user.keyboard("{Enter}");
+  // The panel is gone: the focus is back where it was before the panel.
+  expect(screen.queryByRole("region")).toBeNull();
+  expect(grid).toHaveFocus();
+});
+
+test("an unknown outcome is shown as unknown: neither failed nor done", async () => {
+  twoChanges();
+  render(<Panel />);
+  await waitFor(() => expect(statements()).toEqual(SQL));
+  vi.mocked(ipc.structureApply).mockRejectedValueOnce({ kind: "connectionLost", message: "server closed the connection" });
+  await act(() => pending().commit("t1", "w1", obj));
+  const alert = screen.getByRole("alert");
+  expect(alert).toHaveTextContent(c.outcomeUnknown);
+  expect(alert).toHaveTextContent("server closed the connection");
+  expect(alert.textContent).not.toMatch(/failed|nothing was|committed\b|done/i);
+  expect(screen.queryByText(c.nothingApplied)).toBeNull();
+  // The changes stay, the structure is read again, and no commit goes out meanwhile.
+  expect(changes()).toHaveLength(2);
+  expect(pending().revisions[JSON.stringify(["w1", "public", "order_lines"])]).toBe(1);
+  await waitFor(() => expect(ipc.structurePreview).toHaveBeenCalledTimes(2));
+  await act(() => pending().commit("t1", "w1", obj));
+  expect(ipc.structureApply).toHaveBeenCalledTimes(1);
+});
+
+test("a failed commit shows the tab's error at the top, and that nothing was applied", async () => {
+  twoChanges();
+  render(<Panel />);
+  await waitFor(() => expect(statements()).toEqual(SQL));
+  vi.mocked(ipc.structureApply).mockResolvedValueOnce({
+    applied: false,
+    failedIndex: 1,
+    error: { kind: "query", message: "cannot cast type" },
+    committed: 0,
+  });
+  await act(() => pending().commit("t1", "w1", obj));
+  const alert = screen.getByRole("alert");
+  expect(alert).toHaveTextContent(strings.grid.commitFailed(strings.structureEdit.store.statementFailed(2, "cannot cast type")));
+  expect(alert).toHaveTextContent(c.nothingApplied);
+  expect(alert.compareDocumentPosition(screen.getByRole("list", { name: c.listLabel }))).toBe(
+    Node.DOCUMENT_POSITION_FOLLOWING,
+  );
+});
+
+test("the plan is not asked while a commit runs, and the SQL stays quiet for screen readers", async () => {
+  twoChanges();
+  act(() => usePendingChanges.setState({ committing: { t1: true } }));
+  render(<Panel />);
+  await new Promise((r) => setTimeout(r, 300));
+  expect(ipc.structurePreview).not.toHaveBeenCalled();
+  act(() => usePendingChanges.setState({ committing: { t1: false } }));
+  await waitFor(() => expect(statements()).toEqual(SQL));
+  // One polite sentence for the plan; no alert, nothing assertive.
+  expect(screen.getAllByRole("status")).toHaveLength(1);
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(document.querySelector('[aria-live="assertive"]')).toBeNull();
+});
+
+test("ops sent for the preview are the draft's, in commit order", async () => {
+  twoChanges();
+  render(<Panel />);
+  await waitFor(() => expect(ipc.structurePreview).toHaveBeenCalledTimes(1));
+  const sent = vi.mocked(ipc.structurePreview).mock.calls[0][2] as AlterOp[];
+  expect(sent.map((o) => o.kind)).toEqual(["dropColumn", "alterColumn"]);
+});

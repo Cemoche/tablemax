@@ -1,7 +1,9 @@
 import { beforeEach, expect, onTestFinished, test, vi } from "vitest";
 import * as ipc from "../lib/ipc";
 import { strings } from "../lib/strings";
-import type { Capabilities, ConnectionConfig, WorkspaceInfo } from "../lib/types";
+import type { Capabilities, ConnectionConfig, StructureOutcome, WorkspaceInfo } from "../lib/types";
+import { renameTable, toggleDropColumn } from "../features/structure/draft";
+import { tableInfo } from "../test/tableInfo";
 import { useConnections } from "./connections";
 import { useGridViews } from "./gridViews";
 import { usePendingChanges } from "./pendingChanges";
@@ -1147,4 +1149,96 @@ test("closing the new tab before its editor mounts clears the focus request (#39
   useWorkspaces.getState().openQueryTab(id);
   useWorkspaces.getState().closeTab(id, ws().activeTabId as string);
   expect(useWorkspaces.getState().focusTabId).toBeNull();
+});
+
+// ---- What follows a structure commit (plan 2026-12-08, Task 13).
+
+/** Commits `ops`-making `edit` as tab `tabId`'s structure draft of `object`, its SQL shown. */
+async function commitStructure(
+  wsId: string,
+  tabId: string,
+  object: { schema: string | null; name: string },
+  edit: Parameters<ReturnType<typeof usePendingChanges.getState>["editStructure"]>[3],
+  outcome: Partial<StructureOutcome> = {},
+) {
+  const p = usePendingChanges.getState();
+  expect(p.editStructure(tabId, object, [], edit)).toBe(true);
+  p.reviewStructure(tabId, wsId, object, p.structureList(tabId), { statements: ["x"], transactional: true, notes: [] });
+  vi.mocked(ipc.structureApply).mockResolvedValueOnce({ applied: true, failedIndex: null, error: null, committed: 0, ...outcome });
+  return p.commit(tabId, wsId, object);
+}
+
+test("rename_retargets_tabs_and_reloads_the_sidebar", async () => {
+  const id = await open();
+  const s = useWorkspaces.getState();
+  const people = { schema: "public", name: "people" };
+  s.openTableTab(id, users);
+  s.openTableTab(id, orders);
+  s.openQueryTab(id);
+  const [t, o, q] = ids();
+  // A second tab reached `users` through a foreign key, and a third left it that way.
+  s.openTableTab(id, { schema: "public", name: "invoices" });
+  const fk = ids()[3];
+  const view = { page: 0, sort: null, filters: [] };
+  s.navigateTableTab(id, fk, users, view, [{ object: orders, view }]);
+  s.navigateTableTab(id, o, { schema: "public", name: "items" }, view, [{ object: users, view }]);
+  expect(s.renameTab(id, fk, "Mine")).toBe(true);
+  s.activateTab(id, t);
+  const reloads = () => useChrome.getState().reloads[id] ?? 0;
+  const before = reloads();
+  await expect(commitStructure(id, t, users, (d) => renameTable(d, tableInfo({ object: users }), "people"))).resolves.toBe(true);
+  const tabs = ws().tabs;
+  // Every tab showing the table shows it under its new name; a tab titled after it follows.
+  expect(tabs.find((x) => x.id === t)).toMatchObject({ object: people, title: "people" });
+  // A tab the user named keeps its name.
+  expect(tabs.find((x) => x.id === fk)).toMatchObject({ object: people, title: "Mine" });
+  // Other tabs are left alone, but a trail that goes back to the table names it right.
+  expect(tabs.find((x) => x.id === o)).toMatchObject({ object: { schema: "public", name: "items" } });
+  expect(useGridViews.getState().getTrail(o).map((e) => e.object.name)).toEqual(["people"]);
+  expect(tabs.find((x) => x.id === q)).toMatchObject({ kind: "query" });
+  // Back / forward steps of the table follow too.
+  expect(ws().nav?.entries.filter((e) => e.object?.name === "users")).toEqual([]);
+  expect(ws().nav?.entries.some((e) => e.object?.name === "people")).toBe(true);
+  // The sidebar reloads once.
+  expect(reloads()).toBe(before + 1);
+  // The same table name in another schema is another table.
+  const other = { schema: "audit", name: "people" };
+  s.navigateTableTab(id, fk, other, view, []);
+  const p = usePendingChanges.getState();
+  p.pageSettled(t, p.epochOf(t), true);
+  await expect(commitStructure(id, t, people, (d) => renameTable(d, tableInfo({ object: people }), "persons"))).resolves.toBe(
+    true,
+  );
+  expect(ws().tabs.find((x) => x.id === t)).toMatchObject({ object: { schema: "public", name: "persons" } });
+  expect(ws().tabs.find((x) => x.id === fk)).toMatchObject({ object: other });
+  expect(reloads()).toBe(before + 2);
+});
+
+test("a structure commit that did not apply retargets and reloads nothing", async () => {
+  const id = await open();
+  useWorkspaces.getState().openTableTab(id, users);
+  const [t] = ids();
+  const before = useChrome.getState().reloads[id] ?? 0;
+  await commitStructure(id, t, users, (d) => renameTable(d, tableInfo({ object: users }), "people"), {
+    applied: false,
+    failedIndex: 0,
+    error: { kind: "query", message: "relation exists" },
+  });
+  expect(ws().tabs[0]).toMatchObject({ object: users, title: "users" });
+  expect(useChrome.getState().reloads[id] ?? 0).toBe(before);
+  // The draft is still pending, for the table as it is.
+  expect(usePendingChanges.getState().tabs[t].object).toEqual(users);
+});
+
+test("the pending changes store learns which workspace a tab belongs to", async () => {
+  const id = await open();
+  const s = useWorkspaces.getState();
+  s.openTableTab(id, users);
+  const [t] = ids();
+  const p = usePendingChanges.getState();
+  const key = [["id", { t: "int" as const, v: 1 }]] as [string, { t: "int"; v: number }][];
+  // Leftovers of a tab that is in no workspace hold nothing back.
+  p.toggleDelete("closed tab", users, key);
+  await expect(commitStructure(id, t, users, (d) => toggleDropColumn(d, "note"))).resolves.toBe(true);
+  p.drop("closed tab");
 });
