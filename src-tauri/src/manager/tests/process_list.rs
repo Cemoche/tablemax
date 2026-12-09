@@ -156,6 +156,7 @@ impl Session for ProcSession {
             }),
             rows_affected: None,
             elapsed_ms: 0,
+            ..Default::default()
         };
         if sql == "SELECT CONNECTION_ID()" {
             return Ok(table(&["id"], vec![vec![CellValue::Int(OWN as i64)]]));
@@ -188,6 +189,7 @@ impl Session for ProcSession {
                 result: None,
                 rows_affected: Some(0),
                 elapsed_ms: 0,
+                ..Default::default()
             });
         }
         panic!("unexpected statement: {sql}")

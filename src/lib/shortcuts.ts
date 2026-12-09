@@ -9,6 +9,17 @@ export function isModalOpen(): boolean {
   return [...document.querySelectorAll('[aria-modal="true"]')].some((el) => el.closest("[hidden]") === null);
 }
 
+/**
+ * True while a modal dialog is open that `el` is not part of. Inside the dialog that holds
+ * it, a control keeps its own keys (the SQL editor of the widget editor); with another
+ * dialog open over that one, it is behind again.
+ */
+export function isModalOpenOver(el: Element): boolean {
+  return [...document.querySelectorAll('[aria-modal="true"]')].some(
+    (modal) => modal.closest("[hidden]") === null && !modal.contains(el),
+  );
+}
+
 const LATIN_LETTER = /^[a-z]$/i;
 /** One printable ASCII character (a letter, digit, space or punctuation). */
 const ASCII_PRINTABLE = /^[\x20-\x7e]$/;

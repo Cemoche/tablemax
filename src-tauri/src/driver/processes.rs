@@ -1618,16 +1618,22 @@ mod tests {
                     result: Some(result_set(&["v"], rows.clone())),
                     rows_affected: None,
                     elapsed_ms: 0,
+                    more: Vec::new(),
+                    sets_dropped: 0,
                 }),
                 Answer::Table(columns, rows) => Ok(StatementOutcome {
                     result: Some(result_set(columns, rows.clone())),
                     rows_affected: None,
                     elapsed_ms: 0,
+                    more: Vec::new(),
+                    sets_dropped: 0,
                 }),
                 Answer::Done => Ok(StatementOutcome {
                     result: None,
                     rows_affected: Some(0),
                     elapsed_ms: 0,
+                    more: Vec::new(),
+                    sets_dropped: 0,
                 }),
                 Answer::Fail(kind, message) => Err(AppError::new(*kind, *message)),
                 Answer::Coded(kind, message, code) => {

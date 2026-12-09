@@ -113,10 +113,15 @@ fn sleep_sql(dialect: Dialect) -> &'static str {
     }
 }
 
+/// The sleep statement is running. Its text alone does not say so: PostgreSQL shows the
+/// text of a statement from the moment it is parsed, while the session is still `idle`
+/// (seen in CI: `state: idle`, `query: SELECT pg_sleep(30)`), so a list read in that
+/// window is not yet a busy session.
 fn is_sleeping(p: &ProcessInfo) -> bool {
-    p.query
-        .as_deref()
-        .is_some_and(|q| q.to_lowercase().contains("sleep(30)"))
+    !p.idle
+        && p.query
+            .as_deref()
+            .is_some_and(|q| q.to_lowercase().contains("sleep(30)"))
 }
 
 /// A session that sleeps for 30 s in a task.
