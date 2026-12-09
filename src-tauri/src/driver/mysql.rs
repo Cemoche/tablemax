@@ -2098,10 +2098,12 @@ impl MySession {
         let mut dropped = 0u64;
         let mut affected = 0u64;
         let read = async {
-            loop {
-                let cols: Vec<Column> = qr.columns_ref().to_vec();
+            // `columns` is `None` once nothing is pending: the response is over (or the
+            // server sent an error, which `drop_result` below surfaces).
+            while let Some(cols) = qr.columns() {
                 if cols.is_empty() {
-                    // A status without rows: a statement's count, or the end of a CALL.
+                    // A status without rows: a statement's count, or the OK packet that
+                    // ends a CALL (after its sets).
                     affected = qr.affected_rows();
                     if qr.is_empty() {
                         break;
@@ -2109,6 +2111,7 @@ impl MySession {
                     qr.next().await?;
                     continue;
                 }
+                let cols: Vec<Column> = cols.to_vec();
                 let keep = raw.len() < MAX_RESULT_SETS;
                 let mut rows: Vec<Row> = Vec::new();
                 let mut truncated = false;
@@ -2132,9 +2135,6 @@ impl MySession {
                     });
                 } else {
                     dropped += 1;
-                }
-                if qr.is_empty() {
-                    break;
                 }
             }
             Ok::<(), MyError>(())
