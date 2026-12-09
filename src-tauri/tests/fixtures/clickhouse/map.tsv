@@ -1,0 +1,3 @@
+m	sm
+Map(String, Array(UInt8))	String
+{'k\t1':[1,2],'k\'2':[]}	{\'k\\t1\':[1,2],\'k\\\'2\':[]}
