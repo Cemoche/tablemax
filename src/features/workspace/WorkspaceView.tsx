@@ -17,8 +17,10 @@ import {
   useWorkspaces,
 } from "../../stores/workspaces";
 import { BoardTab } from "../boards/BoardTab";
+import { DiagramTab } from "../diagram/DiagramTab";
 import { QueryTab } from "../editor/QueryTab";
 import { TableDataTab } from "../grid/TableDataTab";
+import { KeyTab } from "../keys/KeyTab";
 import { ProcessListDialog } from "../processes/ProcessListDialog";
 import { Sidebar, useSidebarShortcuts } from "../sidebar/Sidebar";
 import { UsersDialog } from "../users/UsersDialog";
@@ -60,6 +62,10 @@ function useGotoTab(wsId: string, n: number) {
 }
 
 export function TabContent({ workspace, tab }: { workspace: Workspace; tab: Tab }) {
+  // A key-value workspace (Redis): a table tab is a key's tab (spec R3), whatever the dialect.
+  if (tab.kind === "table" && capabilitiesOf(workspace).keyValue) {
+    return <KeyTab workspaceId={workspace.id} tabId={tab.id} object={tab.object} />;
+  }
   if (tab.kind === "table") {
     return (
       <TableDataTab
@@ -71,6 +77,7 @@ export function TabContent({ workspace, tab }: { workspace: Workspace; tab: Tab 
     );
   }
   if (tab.kind === "board") return <BoardTab workspace={workspace} tab={tab} />;
+  if (tab.kind === "diagram") return <DiagramTab workspace={workspace} tab={tab} />;
   return <QueryTab workspace={workspace} tab={tab} />;
 }
 

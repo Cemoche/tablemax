@@ -288,6 +288,18 @@ export const ACTIONS: Action[] = [
     when: (c) => connected(c) && c.workspace !== null && canOpenBoards(capabilitiesOf(c.workspace)),
     run: (c) => c.workspace && useWorkspaces.getState().openBoardTab(c.workspace.id),
   },
+  // ER diagrams (plan 2026-12-08, Task 8): the diagram of the workspace's current schema, in
+  // the focused pane (an open one is shown where it is). Only where the connection draws them.
+  {
+    id: "diagram.open",
+    title: t.openDiagram,
+    when: (c) =>
+      connected(c) && c.workspace !== null && capabilitiesOf(c.workspace).diagrams && c.workspace.currentSchema !== null,
+    run: (c) => {
+      const w = c.workspace;
+      if (w && w.currentSchema !== null) useWorkspaces.getState().openDiagramTab(w.id, w.currentSchema);
+    },
+  },
 ];
 
 export const visibleActions = (ctx: ActionCtx): Action[] =>
