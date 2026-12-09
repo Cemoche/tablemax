@@ -8,14 +8,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use common::{params_from_url, pg_urls, unique_schema};
-use tablemax_lib::driver::graph::{
-    GraphColumn, GraphLink, GraphTable, SchemaGraph, set_max_graph_tables_for_this_thread,
-};
-use tablemax_lib::driver::postgres::{
-    GraphLimits, connect_postgres, set_graph_limits_for_this_thread,
-};
+use tablemax_lib::driver::graph::{GraphColumn, GraphLimits, GraphLink, GraphTable, SchemaGraph};
+use tablemax_lib::driver::postgres::connect_postgres;
 use tablemax_lib::driver::{ConnectParams, DriverKind, Session};
-use tablemax_lib::error::ErrorKind;
+use tablemax_lib::error::{AppError, ErrorKind};
 use tablemax_lib::value::CellValue;
 
 /// Runs `sql` on a throwaway connection when dropped (cleanup even if an assertion fails).
@@ -122,6 +118,14 @@ impl Db {
             .schema_graph(Some(&self.schema))
             .await
             .unwrap_or_else(|e| panic!("schema_graph: {:?} {}", e.kind, e.message))
+    }
+
+    /// The read under `limits` (`Session::schema_graph_limited`, a test-only path).
+    async fn graph_within(&self, limits: GraphLimits) -> Result<SchemaGraph, AppError> {
+        self.s
+            .schema_graph_limited(Some(&self.schema), limits)
+            .await
+            .0
     }
 
     /// `pg_stat_activity.state` of the session: `idle` when no transaction is open.
@@ -917,7 +921,7 @@ async fn default_schema_follows_the_search_path() {
         run(&db.s, "SET search_path TO ''").await;
         let err = db.s.schema_graph(None).await.unwrap_err();
         assert_eq!(err.kind, ErrorKind::NotFound, "{}", err.message);
-        assert_eq!(err.message, "no schema found in the search path");
+        assert_eq!(err.message, "no default schema on this session");
         assert_eq!(table_names(&db.graph().await), ["here"]);
         assert_eq!(db.state().await, "idle");
         db.close().await;
@@ -941,25 +945,34 @@ async fn cap_is_checked_before_reading_columns() {
             ],
         )
         .await;
-        set_max_graph_tables_for_this_thread(Some(3));
-        assert_eq!(table_names(&db.graph().await), ["a", "b", "c"]);
+        let three = GraphLimits {
+            tables: 3,
+            ..GraphLimits::DEFAULT
+        };
+        assert_eq!(
+            table_names(&db.graph_within(three).await.unwrap()),
+            ["a", "b", "c"]
+        );
 
         run(&db.s, "CREATE TABLE d (id integer PRIMARY KEY)").await;
         // Any column read would be refused as one too many: the table count answers first.
-        set_graph_limits_for_this_thread(Some(GraphLimits {
-            columns: 0,
-            ..GraphLimits::default()
-        }));
-        let err = db.s.schema_graph(Some(&db.schema)).await.unwrap_err();
-        set_graph_limits_for_this_thread(None);
+        let err = db
+            .graph_within(GraphLimits {
+                columns: 0,
+                ..three
+            })
+            .await
+            .unwrap_err();
         assert_eq!(err.kind, ErrorKind::Invalid);
         assert_eq!(
             err.message,
-            format!("schema {} has 4 tables; diagrams show up to 3", db.schema)
+            format!(
+                "schema {} has more than 3 tables; diagrams show up to 3",
+                db.schema
+            )
         );
         assert_eq!(db.state().await, "idle");
 
-        set_max_graph_tables_for_this_thread(None);
         assert_eq!(db.graph().await.tables.len(), 4);
         db.close().await;
     }
@@ -980,15 +993,16 @@ async fn row_limits_refuse_the_schema_instead_of_truncating() {
             ],
         )
         .await;
-        // 6 columns, 3 unique keys, 2 foreign keys.
+        // 6 columns, 3 key columns (2 primary keys and `UNIQUE (x)`), 2 foreign keys of
+        // one column each.
         let roomy = GraphLimits {
             columns: 6,
-            keys: 3,
+            key_columns: 3,
             links: 2,
-            ..GraphLimits::default()
+            link_columns: 2,
+            ..GraphLimits::DEFAULT
         };
-        set_graph_limits_for_this_thread(Some(roomy));
-        let g = db.graph().await;
+        let g = db.graph_within(roomy).await.unwrap();
         assert_eq!((g.tables.len(), g.links.len()), (2, 2));
 
         for (limits, what) in [
@@ -999,11 +1013,23 @@ async fn row_limits_refuse_the_schema_instead_of_truncating() {
                 },
                 "5 columns",
             ),
-            (GraphLimits { keys: 2, ..roomy }, "2 unique keys"),
+            (
+                GraphLimits {
+                    key_columns: 2,
+                    ..roomy
+                },
+                "2 key columns",
+            ),
             (GraphLimits { links: 1, ..roomy }, "1 foreign keys"),
+            (
+                GraphLimits {
+                    link_columns: 1,
+                    ..roomy
+                },
+                "1 foreign key columns",
+            ),
         ] {
-            set_graph_limits_for_this_thread(Some(limits));
-            let err = db.s.schema_graph(Some(&db.schema)).await.unwrap_err();
+            let err = db.graph_within(limits).await.unwrap_err();
             assert_eq!(err.kind, ErrorKind::Invalid, "{what}: {}", err.message);
             assert!(
                 err.message
@@ -1014,7 +1040,6 @@ async fn row_limits_refuse_the_schema_instead_of_truncating() {
             // The transaction of the refused read is over.
             assert_eq!(db.state().await, "idle", "{what}");
         }
-        set_graph_limits_for_this_thread(None);
         assert_eq!(db.graph().await, g);
         db.close().await;
     }
@@ -1387,15 +1412,11 @@ async fn session_settings_survive_the_read() {
     }
 }
 
-/// Each statement is bounded by the server: past the timeout the read fails as a query
-/// error (not as a cancellation, and never as "current transaction is aborted"), and
-/// leaves neither a transaction nor its settings.
-///
-/// The outcome does not depend on the moment the 1 ms timer fires. The column statement
-/// sends 16,000 rows, which no server does in a millisecond, so one statement at least is
-/// stopped; and each statement is one request read to its end, so the server's error
-/// always comes back with the statement it stopped. Repeated, since a timer that fired
-/// as a statement ended used to lose its error.
+/// The read's time limit (here 1 ms through the test-only path): past it the read fails
+/// as a query error (not as a cancellation, and never as "current transaction is
+/// aborted"), wherever it was noticed (this side's deadline before a statement, or the
+/// server's statement timeout, which the read sets to the same limit), and leaves neither
+/// a transaction nor its settings.
 #[tokio::test]
 async fn statement_timeout_bounds_the_read() {
     for url in pg_urls() {
@@ -1409,12 +1430,12 @@ async fn statement_timeout_bounds_the_read() {
             start.elapsed()
         );
 
-        set_graph_limits_for_this_thread(Some(GraphLimits {
-            statement_timeout: Duration::from_millis(1),
-            ..GraphLimits::default()
-        }));
+        let tiny = GraphLimits {
+            time: Duration::from_millis(1),
+            ..GraphLimits::DEFAULT
+        };
         for round in 0..40 {
-            let err = db.s.schema_graph(Some(&db.schema)).await.unwrap_err();
+            let err = db.graph_within(tiny).await.unwrap_err();
             assert_eq!(err.kind, ErrorKind::Query, "round {round}: {}", err.message);
             assert_eq!(
                 err.message,
@@ -1423,7 +1444,6 @@ async fn statement_timeout_bounds_the_read() {
             );
             assert_eq!(db.state().await, "idle", "round {round}");
         }
-        set_graph_limits_for_this_thread(None);
         assert_eq!(db.settings().await, before);
         // The same session reads the same schema within the ordinary bound.
         let g = db.graph().await;
@@ -1437,18 +1457,29 @@ async fn statement_timeout_bounds_the_read() {
 /// session's): the smaller one bounds the read. With 30 s this read would succeed.
 /// Whatever statement the session's limit stops, the probe and `BEGIN` included, the
 /// read reports a timeout. Nothing else runs on this session once its limit is set.
+///
+/// Here the server stops the read, never this side: the outcome does not depend on the
+/// moment its 2 ms timer fires. The column statement sends 16,000 rows, which no server
+/// does in 2 ms, so one statement at least is stopped; and each statement is one request
+/// read to its end, so the server's error always comes back with the statement it
+/// stopped. Repeated, since a timer that fired as a statement ended used to lose its
+/// error.
 #[tokio::test]
 async fn stricter_session_timeout_is_kept() {
     for url in pg_urls() {
         let db = open(&url).await;
         create_wide_tables(&db.s).await;
         run(&db.s, "SET statement_timeout = 2").await;
-        let err = db.s.schema_graph(Some(&db.schema)).await.unwrap_err();
-        assert_eq!(err.kind, ErrorKind::Query, "{}", err.message);
-        assert_eq!(
-            err.message,
-            format!("reading schema {} timed out", db.schema)
-        );
+        for round in 0..40 {
+            let err = db.s.schema_graph(Some(&db.schema)).await.unwrap_err();
+            assert_eq!(err.kind, ErrorKind::Query, "round {round}: {}", err.message);
+            assert_eq!(
+                err.message,
+                format!("reading schema {} timed out", db.schema),
+                "round {round}"
+            );
+            assert_eq!(db.state().await, "idle", "round {round}");
+        }
         db.close().await;
     }
 }

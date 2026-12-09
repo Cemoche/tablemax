@@ -8916,7 +8916,12 @@ mod tests {
             if self.reads.fetch_add(1, Ordering::SeqCst) == 0 {
                 return Err(self.interrupted().await);
             }
-            Ok(crate::driver::graph::GraphBuilder::new(schema.unwrap_or("main"), true).finish())
+            Ok(SchemaGraph {
+                schema: schema.unwrap_or("main").into(),
+                tables: Vec::new(),
+                links: Vec::new(),
+                notes: Vec::new(),
+            })
         }
     }
 

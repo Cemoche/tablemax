@@ -59,7 +59,15 @@ libc = "0.2"
 # Asks a descriptor of this process for its socket addresses (peer.rs); already in the tree.
 socket2 = "0.6"
 
+[features]
+# Test-only: `Session::schema_graph_limited`, a schema graph read under limits a test
+# chooses (`driver::graph::GraphLimits`). Never in a release build: only the
+# dev-dependency below turns it on, for this crate's own unit and integration tests.
+test-hooks = []
+
 [dev-dependencies]
+# This crate itself, with its test-only hooks (`[features]` above).
+tablemax = { path = ".", features = ["test-hooks"] }
 # Tauri's mock runtime: the app `menu::install` builds off macOS has no menu (menu.rs tests).
 tauri = { version = "2", features = ["test"] }
 # The accelerator parser Tauri's menus use (already in the tree through tauri, same features).

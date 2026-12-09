@@ -2831,7 +2831,7 @@ pub enum ReadParam {
 /// Every `information_schema` read of this driver about one database or one of its
 /// tables, as sent to a server of this version: a name, the SQL, and its parameters in
 /// order. For the tests that check what the server reads for them (#523); the schema
-/// graph's are [`GRAPH_STATEMENTS`].
+/// graph's are `GRAPH_STATEMENTS` (test builds only).
 #[doc(hidden)]
 pub fn one_database_reads(version: &str) -> Vec<(&'static str, String, Vec<ReadParam>)> {
     use ReadParam::{Database as D, Table as T};
@@ -3119,27 +3119,29 @@ impl MySession {
 // (`lower_case_table_names`), and never put into SQL.
 
 use super::graph::{
-    GraphBuilder, GraphColumn, GraphLink, SchemaGraph, check_table_count, max_graph_tables,
+    self, GraphBuilder, GraphCap, GraphColumn, GraphLimits, GraphLink, GraphRead, SchemaGraph,
     schema_not_found,
 };
 
-/// Seconds one statement of a schema graph may run on the server. MySQL reads it from the
-/// `MAX_EXECUTION_TIME` hint written in each statement (milliseconds; read-only `SELECT`s,
-/// 5.7.8 and later; MariaDB reads the hint from 12.0), MariaDB from the
-/// `SET STATEMENT max_statement_time=… FOR` that [`graph_statement`] puts in front
-/// (10.1.2 and later). Both hold for that statement only: nothing is set on the session.
-const GRAPH_STATEMENT_SECS: u32 = 30;
+/// The session's own time limit, read before the four statements, so that the read takes
+/// the smaller of its own and the one an administrator set (each statement's limit below
+/// overrides the session's): MySQL `max_execution_time` in milliseconds, MariaDB
+/// `max_statement_time` in seconds (read in microseconds). 0 is "none". Sent as it is, as
+/// a plain query: in front of it, `SET STATEMENT max_statement_time` would answer itself.
+const GRAPH_SESSION_LIMIT_MYSQL: &str = "SELECT CAST(@@SESSION.max_execution_time AS SIGNED)";
+const GRAPH_SESSION_LIMIT_MARIADB: &str =
+    "SELECT CAST(@@SESSION.max_statement_time * 1000000 AS SIGNED)";
 
-/// Characters kept of a column type (an `enum(…)` can spell thousands of values); the
-/// statement reads one more, which tells a cut type from a whole one ([`graph_type`]).
-const GRAPH_TYPE_CHARS: usize = 255;
+/// The server errors of a statement stopped at its time limit: MySQL `ER_QUERY_TIMEOUT`
+/// (hint), MariaDB `ER_STATEMENT_TIMEOUT` (`max_statement_time`).
+const GRAPH_TIMEOUT_CODES: [u16; 2] = [3024, 1969];
 
 /// 1 of 4. One row when this account sees the database: the server's
 /// `lower_case_table_names`, and the number of its tables, counted up to the bound limit
 /// (the cap + 1) and no further. Tables are `BASE TABLE`s and MariaDB's system-versioned
 /// tables (a table with history is still a table that keys point to); views, sequences and
 /// temporary tables are not.
-const GRAPH_COUNT_SQL: &str = "SELECT /*+ MAX_EXECUTION_TIME(30000) */ \
+const GRAPH_COUNT_SQL: &str = "SELECT \
      CAST(@@lower_case_table_names AS SIGNED), \
      (SELECT COUNT(*) FROM (SELECT 1 AS one FROM information_schema.TABLES \
      WHERE TABLE_SCHEMA = ? AND BINARY TABLE_SCHEMA = BINARY ? \
@@ -3151,8 +3153,10 @@ const GRAPH_COUNT_SQL: &str = "SELECT /*+ MAX_EXECUTION_TIME(30000) */ \
 /// foreign key actions of an NDB table, `fk_action`), then one for each of its columns, in
 /// definition order. No join: MariaDB would read the columns of every database for the
 /// inner side of an outer join (see above). `COLUMNS` therefore gives the columns of views
-/// too; the reader keeps those whose table came from `TABLES`, by its exact name.
-const GRAPH_COLUMNS_SQL: &str = "SELECT /*+ MAX_EXECUTION_TIME(30000) */ \
+/// too; the reader keeps those whose table came from `TABLES`, by its exact name. The type
+/// is read one character past what the graph keeps (`graph::MAX_TYPE_CHARS`): the builder
+/// tells a cut type from a whole one.
+const GRAPH_COLUMNS_SQL: &str = "SELECT \
      CAST(TABLE_NAME AS CHAR) AS t, NULL AS c, CAST(ENGINE AS CHAR) AS ty, NULL AS n, 0 AS pos \
      FROM information_schema.TABLES \
      WHERE TABLE_SCHEMA = ? AND BINARY TABLE_SCHEMA = BINARY ? \
@@ -3166,7 +3170,7 @@ const GRAPH_COLUMNS_SQL: &str = "SELECT /*+ MAX_EXECUTION_TIME(30000) */ \
 
 /// 3 of 4. The parts of every unique index, in index order. A part of a functional index
 /// (MySQL 8) has no column name; a prefix part names its column.
-const GRAPH_KEYS_SQL: &str = "SELECT /*+ MAX_EXECUTION_TIME(30000) */ \
+const GRAPH_KEYS_SQL: &str = "SELECT \
      CAST(TABLE_NAME AS CHAR), CAST(INDEX_NAME AS CHAR), CAST(COLUMN_NAME AS CHAR) \
      FROM information_schema.STATISTICS \
      WHERE TABLE_SCHEMA = ? AND BINARY TABLE_SCHEMA = BINARY ? AND NON_UNIQUE = 0 \
@@ -3174,7 +3178,7 @@ const GRAPH_KEYS_SQL: &str = "SELECT /*+ MAX_EXECUTION_TIME(30000) */ \
 
 /// 4 of 4. Each foreign key column with the column it references, in key order (the join
 /// of `foreign_keys_of`). A key into another database names that database.
-const GRAPH_LINKS_SQL: &str = "SELECT /*+ MAX_EXECUTION_TIME(30000) */ \
+const GRAPH_LINKS_SQL: &str = "SELECT \
      CAST(k.TABLE_NAME AS CHAR), CAST(k.CONSTRAINT_NAME AS CHAR), \
      CAST(k.COLUMN_NAME AS CHAR), CAST(k.REFERENCED_TABLE_SCHEMA AS CHAR), \
      CAST(k.REFERENCED_TABLE_NAME AS CHAR), CAST(k.REFERENCED_COLUMN_NAME AS CHAR), \
@@ -3191,7 +3195,9 @@ const GRAPH_LINKS_SQL: &str = "SELECT /*+ MAX_EXECUTION_TIME(30000) */ \
      ORDER BY BINARY k.TABLE_NAME, BINARY k.CONSTRAINT_NAME, k.ORDINAL_POSITION, \
      k.POSITION_IN_UNIQUE_CONSTRAINT LIMIT ?";
 
-/// The four statements, in the order they run (for tests that look at their plans).
+/// The four statements, in the order they run, without their time limit (tests only: they
+/// look at their plans).
+#[cfg(any(test, feature = "test-hooks"))]
 #[doc(hidden)]
 pub const GRAPH_STATEMENTS: [&str; 4] = [
     GRAPH_COUNT_SQL,
@@ -3200,59 +3206,27 @@ pub const GRAPH_STATEMENTS: [&str; 4] = [
     GRAPH_LINKS_SQL,
 ];
 
-/// Most rows each grouped read of a schema graph takes from the server. The table cap
-/// (`graph::max_graph_tables`) does not bound them: 2,000 tables can hold millions of
-/// columns. A schema past one of them is refused whole (`Invalid`), never cut: a cut graph
-/// would draw keys to columns it dropped. The diagram refuses the same sizes on its side.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct GraphRowCaps {
-    /// Rows of the second statement: one for each table and one for each column of the
-    /// database, the columns of its views included (read, then left out).
-    pub columns: u64,
-    /// Parts of unique indexes.
-    pub key_parts: u64,
-    /// Columns of foreign keys.
-    pub link_columns: u64,
-}
-
-pub const GRAPH_ROW_CAPS: GraphRowCaps = GraphRowCaps {
-    columns: 200_000,
-    key_parts: 200_000,
-    link_columns: 100_000,
-};
-
-thread_local! {
-    static GRAPH_ROW_CAPS_OVERRIDE: std::cell::Cell<Option<GraphRowCaps>> =
-        const { std::cell::Cell::new(None) };
-}
-
-/// [`GRAPH_ROW_CAPS`], unless this thread set other values.
-fn graph_row_caps() -> GraphRowCaps {
-    GRAPH_ROW_CAPS_OVERRIDE
-        .with(std::cell::Cell::get)
-        .unwrap_or(GRAPH_ROW_CAPS)
-}
-
-/// Replaces the row caps on the calling thread only (`None` restores them), so a test can
-/// pass them with a few rows, like `graph::set_max_graph_tables_for_this_thread`.
-#[doc(hidden)]
-pub fn set_graph_row_caps_for_this_thread(caps: Option<GraphRowCaps>) {
-    GRAPH_ROW_CAPS_OVERRIDE.with(|c| c.set(caps));
-}
-
-fn graph_too_large(db: &str, what: &str, cap: u64) -> AppError {
-    AppError::new(
-        ErrorKind::Invalid,
-        format!("schema {db} has more than {cap} {what}; diagrams read up to {cap}"),
-    )
-}
-
-/// `sql` (one of the four statements above) as this server takes its time limit.
-fn graph_statement(sql: &str, mariadb: bool) -> String {
+/// `sql` (one of the four statements above) with its time limit `limit`, for this
+/// statement only (nothing is set on the session): MySQL reads it from a
+/// `MAX_EXECUTION_TIME` hint (milliseconds; read-only `SELECT`s, 5.7.8 and later; MariaDB
+/// reads the hint from 12.0), MariaDB from `SET STATEMENT max_statement_time=… FOR` in
+/// front (seconds, 10.1.2 and later). Only integers are put into the text.
+fn graph_statement(sql: &str, mariadb: bool, limit: Duration) -> String {
+    // 0 would lift the bound.
+    let ms = limit.as_millis().clamp(1, i32::MAX as u128);
+    let hinted = match sql.strip_prefix("SELECT ") {
+        Some(rest) => format!("SELECT /*+ MAX_EXECUTION_TIME({ms}) */ {rest}"),
+        None => sql.to_string(),
+    };
     if mariadb {
-        format!("SET STATEMENT max_statement_time={GRAPH_STATEMENT_SECS} FOR {sql}")
+        let (whole, frac) = (ms / 1000, ms % 1000);
+        let seconds = match frac {
+            0 => whole.to_string(),
+            _ => format!("{whole}.{}", format!("{frac:03}").trim_end_matches('0')),
+        };
+        format!("SET STATEMENT max_statement_time={seconds} FOR {hinted}")
     } else {
-        sql.to_string()
+        hinted
     }
 }
 
@@ -3260,15 +3234,6 @@ fn graph_statement(sql: &str, mariadb: bool) -> String {
 fn graph_row<T: FromRow>(row: Row) -> AppResult<T> {
     T::from_row_opt(row)
         .map_err(|_| AppError::new(ErrorKind::Query, "unexpected value type in a metadata row"))
-}
-
-/// A column type as the diagram gets it: whole up to [`GRAPH_TYPE_CHARS`] characters, else
-/// cut there and ended with an ellipsis.
-fn graph_type(ty: String) -> String {
-    match ty.char_indices().nth(GRAPH_TYPE_CHARS) {
-        Some((at, _)) => format!("{}…", &ty[..at]),
-        None => ty,
-    }
 }
 
 /// Whether `reported`, the database a foreign key says it references, is `db`, the one
@@ -3285,29 +3250,62 @@ fn same_database(lower_case_table_names: i64, reported: &str, db: &str) -> bool 
 /// had no column name (a functional index is not a key of columns).
 type GraphKey = (String, String, Option<Vec<String>>);
 
-fn add_graph_key(b: &mut GraphBuilder, (table, index, columns): GraphKey) {
-    if let Some(columns) = columns {
-        b.key(&table, index == "PRIMARY", columns);
+fn add_graph_key(b: &mut GraphBuilder<'_>, (table, index, columns): GraphKey) -> AppResult<()> {
+    match columns {
+        Some(columns) => b.key(&table, index == "PRIMARY", columns),
+        None => Ok(()),
     }
 }
 
+/// Hands the rows of `result` to `on_row` as they arrive. A row that cannot be read, or
+/// that `on_row` refuses, does not stop the reading: the result is taken to its end (it is
+/// bounded by its LIMIT), so the connection stays usable; the first error is returned.
+async fn graph_drain<P, F>(
+    mut result: mysql_async::QueryResult<'_, 'static, P>,
+    on_row: &mut F,
+) -> AppResult<()>
+where
+    P: mysql_async::prelude::Protocol,
+    F: FnMut(Row) -> AppResult<()>,
+{
+    let live = |e: MyError| map_err(&e, true);
+    let mut failed = None;
+    while let Some(row) = result.next().await.map_err(live)? {
+        if failed.is_none()
+            && let Err(e) = on_row(row)
+        {
+            failed = Some(e);
+        }
+    }
+    result.drop_result().await.map_err(live)?;
+    failed.map_or(Ok(()), Err)
+}
+
 impl MySession {
-    /// One statement of a schema graph: bound parameters, rows handed to `on_row` as they
-    /// arrive (never collected), under the connection lock. It counts as the session's
-    /// running statement like `run_bound` does, so `cancel` sends `KILL QUERY` and no KILL
-    /// in flight outlives it. A cancel asked for while it ran ends the read as `Cancelled`
-    /// even when the server had already answered, or when the `KILL` was never sent (the
-    /// statement returned first): the next statement of the read does not start. The
-    /// session state is not re-read afterwards: these statements are constants that
-    /// cannot change it.
-    async fn graph_rows<F>(&self, sql: &str, params: Vec<Value>, mut on_row: F) -> AppResult<()>
+    /// One statement of a schema graph (`text`, its time limit written in; without
+    /// parameters, sent as a plain query): rows handed to `on_row` as they arrive (never
+    /// collected), under the connection lock. It counts as the session's running statement
+    /// like `run_bound` does, so `cancel` sends `KILL QUERY` and no KILL in flight outlives
+    /// it. A cancel asked for while it ran ends the read as `Cancelled` even when the server
+    /// had already answered, or when the `KILL` was never sent (the statement returned
+    /// first): the next statement of the read does not start. A statement stopped at its
+    /// time limit is the read's timeout ([`graph::timed_out`], named after `schema`). The
+    /// session state is not re-read afterwards: these statements are constants that cannot
+    /// change it. Nothing can be left unread for a later statement to meet: each one is
+    /// prepared, run and read to its end before the next is sent.
+    async fn graph_rows<F>(
+        &self,
+        schema: &str,
+        text: &str,
+        params: Vec<Value>,
+        mut on_row: F,
+    ) -> AppResult<()>
     where
         F: FnMut(Row) -> AppResult<()> + Send,
     {
         if self.lost.load(Ordering::SeqCst) {
             return Err(Self::gone());
         }
-        let text = graph_statement(sql, self.mariadb);
         let mut guard = self.inner.lock().await;
         let Some(conn) = guard.conn.as_mut() else {
             return Err(Self::gone());
@@ -3316,19 +3314,13 @@ impl MySession {
         self.canceller.running.store(true, Ordering::SeqCst);
         let out = async {
             let live = |e: MyError| map_err(&e, true);
-            let mut result = conn.exec_iter(text.as_str(), params).await.map_err(live)?;
-            // A row that cannot be read does not stop the reading: the result is taken to
-            // its end (it is bounded by its LIMIT), so the connection stays usable.
-            let mut failed = None;
-            while let Some(row) = result.next().await.map_err(live)? {
-                if failed.is_none()
-                    && let Err(e) = on_row(row)
-                {
-                    failed = Some(e);
-                }
+            if params.is_empty() {
+                let result = conn.query_iter(text).await.map_err(live)?;
+                graph_drain(result, &mut on_row).await
+            } else {
+                let result = conn.exec_iter(text, params).await.map_err(live)?;
+                graph_drain(result, &mut on_row).await
             }
-            result.drop_result().await.map_err(live)?;
-            failed.map_or(Ok(()), Err)
         }
         .await;
         self.canceller.running.store(false, Ordering::SeqCst);
@@ -3336,6 +3328,9 @@ impl MySession {
         let was_cancelled = self.canceller.delivered(my_seq).await
             || self.canceller.requested_seq.load(Ordering::SeqCst) == my_seq;
         match out {
+            Err(e) if e.code.is_some_and(|c| GRAPH_TIMEOUT_CODES.contains(&c)) => {
+                Err(graph::timed_out(schema))
+            }
             Err(e) => {
                 self.note_loss(&e);
                 Err(e)
@@ -3345,24 +3340,59 @@ impl MySession {
         }
     }
 
-    /// `Session::schema_graph`: the four statements above, in order. The table cap is
-    /// checked on the first one, before any column is read; each of the three others stops
-    /// at its row cap ([`GraphRowCaps`]) and a schema past one is refused. A cancel asked
-    /// for during one of them stops the read there. What the account
-    /// may not see is simply absent (`information_schema` filters by privilege): a database
-    /// it has no right on is `NotFound`, like one that does not exist.
-    async fn read_schema_graph(&self, schema: Option<&str>) -> AppResult<SchemaGraph> {
-        let db = self.schema_or_current(schema).await?;
-        let caps = graph_row_caps();
-        let name = || Value::from(db.as_str());
-        // One row past the cap tells "more" from "exactly the cap".
-        let limit = |cap: u64| Value::from(cap.saturating_add(1));
+    /// The smaller of the read's time limit and the session's own (0: none).
+    async fn graph_time_limit(&self, schema: &str, time: Duration) -> AppResult<Duration> {
+        let (sql, unit) = if self.mariadb {
+            (GRAPH_SESSION_LIMIT_MARIADB, Duration::from_micros(1))
+        } else {
+            (GRAPH_SESSION_LIMIT_MYSQL, Duration::from_millis(1))
+        };
+        let mut session: Option<i64> = None;
+        self.graph_rows(schema, sql, Vec::new(), |row| {
+            session = graph_row::<(Option<i64>,)>(row)?.0;
+            Ok(())
+        })
+        .await?;
+        Ok(match session.and_then(|n| u32::try_from(n).ok()) {
+            Some(n) if n > 0 => time.min(unit * n),
+            _ => time,
+        })
+    }
 
-        let table_cap = u64::try_from(max_graph_tables()).unwrap_or(u64::MAX);
+    /// `Session::schema_graph`: the four statements above, in order, each started before
+    /// the read's deadline and bounded by the server at the read's time limit (or the
+    /// session's, when smaller). The table cap is checked on the first one, before any
+    /// column is read; the three others are counted as they arrive, and a schema past one
+    /// of the read's limits is refused. A cancel asked for during one of them stops the
+    /// read there. What the account may not see is simply absent (`information_schema`
+    /// filters by privilege): a database it has no right on is `NotFound`, like one that
+    /// does not exist.
+    async fn read_schema_graph(
+        &self,
+        schema: Option<&str>,
+        read: &mut GraphRead,
+    ) -> AppResult<SchemaGraph> {
+        let db = match schema {
+            Some(s) => s.to_string(),
+            None => {
+                let cur: Vec<(Option<String>,)> = self.exec_rows("SELECT DATABASE()", ()).await?;
+                let cur = cur.into_iter().next().and_then(|r| r.0);
+                cur.ok_or_else(graph::no_default_schema)?
+            }
+        };
+        read.set_schema(&db);
+        let limits = *read.limits();
+        let time = self.graph_time_limit(&db, limits.time).await?;
+        let statement = |sql: &str| graph_statement(sql, self.mariadb, time);
+        let name = || Value::from(db.as_str());
+        let limit = |max: usize| Value::from(GraphLimits::rows_past(max));
+
+        read.check_time()?;
         let mut head: Option<(i64, i64)> = None;
         self.graph_rows(
-            GRAPH_COUNT_SQL,
-            vec![name(), name(), limit(table_cap), name(), name()],
+            &db,
+            &statement(GRAPH_COUNT_SQL),
+            vec![name(), name(), limit(limits.tables), name(), name()],
             |row| {
                 head = Some(graph_row(row)?);
                 Ok(())
@@ -3372,19 +3402,24 @@ impl MySession {
         let Some((lower_case_table_names, tables)) = head else {
             return Err(schema_not_found(&db));
         };
-        check_table_count(&db, u64::try_from(tables).unwrap_or(0))?;
+        read.count_tables(u64::try_from(tables).unwrap_or(0))?;
 
         // A reference written in another case finds its table only where the server itself
         // compares table names without case. Where it does not (0), `orders` and `Orders`
         // are two tables, and a key to one that is missing must not be drawn to the other.
-        let mut b = GraphBuilder::new(db.clone(), lower_case_table_names != 0);
+        let mut b = GraphBuilder::new(read, lower_case_table_names != 0);
         let mut tables: HashSet<String> = HashSet::new();
         // Tables of the NDB engine (MySQL Cluster): their RESTRICT stays RESTRICT.
         let mut ndb: HashSet<String> = HashSet::new();
-        let mut rows = 0u64;
+        // One row per table and one per column, the columns of views included (read, then
+        // left out): past that many rows, the database has more columns than a graph reads.
+        let column_rows = limits.columns.saturating_add(limits.tables);
+        let mut rows = 0usize;
+        b.read().check_time()?;
         self.graph_rows(
-            GRAPH_COLUMNS_SQL,
-            vec![name(), name(), name(), name(), limit(caps.columns)],
+            &db,
+            &statement(GRAPH_COLUMNS_SQL),
+            vec![name(), name(), name(), name(), limit(column_rows)],
             |row| {
                 // The last value only sorts the rows (a table before its columns).
                 type ColumnRow = (
@@ -3398,21 +3433,30 @@ impl MySession {
                 rows += 1;
                 match column {
                     None => {
-                        b.table(&table);
+                        b.table(&table)?;
                         if is_ndb(ty.as_deref()) {
+                            b.read().charge(table.len())?;
                             ndb.insert(table.clone());
                         }
+                        // This reader's own copy, in the set of tables.
+                        b.read().charge(table.len())?;
                         tables.insert(table);
                     }
-                    // The type as the Structure view shows it (`integer_type`), then cut.
-                    Some(column) if tables.contains(&table) => b.column(
-                        &table,
-                        GraphColumn {
-                            name: column,
-                            type_name: graph_type(integer_type(&ty.unwrap_or_default())),
-                            nullable: nullable.as_deref() == Some("YES"),
-                        },
-                    ),
+                    // The type as the Structure view shows it (`integer_type`); the builder
+                    // cuts a long one.
+                    Some(column) if tables.contains(&table) => {
+                        let type_name = integer_type(&ty.unwrap_or_default());
+                        b.read().count(GraphCap::Columns, 1)?;
+                        b.read().charge(column.len() + type_name.len())?;
+                        b.column(
+                            &table,
+                            GraphColumn {
+                                name: column,
+                                type_name,
+                                nullable: nullable.as_deref() == Some("YES"),
+                            },
+                        )?;
+                    }
                     // A column of a view: not a table of the graph.
                     Some(_) => {}
                 }
@@ -3420,27 +3464,31 @@ impl MySession {
             },
         )
         .await?;
-        if rows > caps.columns {
-            return Err(graph_too_large(&db, "columns", caps.columns));
+        if rows > column_rows {
+            return Err(graph::too_large(&db, GraphCap::Columns, limits.columns));
         }
 
         let mut key: Option<GraphKey> = None;
-        let mut rows = 0u64;
+        let mut rows = 0usize;
+        b.read().check_time()?;
         self.graph_rows(
-            GRAPH_KEYS_SQL,
-            vec![name(), name(), limit(caps.key_parts)],
+            &db,
+            &statement(GRAPH_KEYS_SQL),
+            vec![name(), name(), limit(limits.key_columns)],
             |row| {
                 let (table, index, column): (String, String, Option<String>) = graph_row(row)?;
                 rows += 1;
+                b.read().count(GraphCap::KeyColumns, 1)?;
                 if key.as_ref().is_none_or(|k| k.0 != table || k.1 != index)
                     && let Some(done) = key.replace((table, index, Some(Vec::new())))
                 {
-                    add_graph_key(&mut b, done);
+                    add_graph_key(&mut b, done)?;
                 }
                 if let Some((_, _, columns)) = key.as_mut() {
                     match column {
                         Some(column) => {
                             if let Some(columns) = columns.as_mut() {
+                                b.read().charge(column.len())?;
                                 columns.push(column);
                             }
                         }
@@ -3451,17 +3499,23 @@ impl MySession {
             },
         )
         .await?;
-        if rows > caps.key_parts {
-            return Err(graph_too_large(&db, "unique key columns", caps.key_parts));
+        if rows > limits.key_columns {
+            return Err(graph::too_large(
+                &db,
+                GraphCap::KeyColumns,
+                limits.key_columns,
+            ));
         }
         if let Some(done) = key.take() {
-            add_graph_key(&mut b, done);
+            add_graph_key(&mut b, done)?;
         }
 
         let mut link: Option<GraphLink> = None;
-        let mut rows = 0u64;
+        let mut rows = 0usize;
+        b.read().check_time()?;
         self.graph_rows(
-            GRAPH_LINKS_SQL,
+            &db,
+            &statement(GRAPH_LINKS_SQL),
             vec![
                 name(),
                 name(),
@@ -3469,7 +3523,7 @@ impl MySession {
                 name(),
                 name(),
                 name(),
-                limit(caps.link_columns),
+                limit(limits.link_columns),
             ],
             |row| {
                 type LinkRow = (
@@ -3486,26 +3540,41 @@ impl MySession {
                     graph_row(row)?;
                 rows += 1;
                 if link.as_ref().is_none_or(|l| l.table != table || l.name != fk) {
+                    b.read().count(GraphCap::Links, 1)?;
                     // The actions as the Structure view shows them (`fk_action`).
                     let from_ndb = ndb.contains(&table);
+                    // Another database stays named: the diagram draws its table as a
+                    // ghost. This one is `None`, whatever case the server reports it in.
+                    let ref_schema =
+                        ref_schema.filter(|s| !same_database(lower_case_table_names, s, &db));
+                    let on_update = fk_action(on_update, from_ndb);
+                    let on_delete = fk_action(on_delete, from_ndb);
+                    b.read().charge(
+                        fk.len()
+                            + table.len()
+                            + ref_schema.as_ref().map_or(0, String::len)
+                            + ref_table.len()
+                            + on_update.len()
+                            + on_delete.len(),
+                    )?;
                     let next = GraphLink {
                         name: fk,
                         table,
                         columns: Vec::new(),
-                        // Another database stays named: the diagram draws its table as a
-                        // ghost. This one is `None`, whatever case the server reports it in.
-                        ref_schema: ref_schema
-                            .filter(|s| !same_database(lower_case_table_names, s, &db)),
+                        ref_schema,
                         ref_table,
                         ref_columns: Vec::new(),
-                        on_update: fk_action(on_update, from_ndb),
-                        on_delete: fk_action(on_delete, from_ndb),
+                        on_update,
+                        on_delete,
                     };
                     if let Some(done) = link.replace(next) {
-                        b.link(done);
+                        b.link(done)?;
                     }
                 }
+                b.read().count(GraphCap::LinkColumns, 1)?;
                 if let Some(l) = link.as_mut() {
+                    b.read()
+                        .charge(column.len() + ref_column.as_ref().map_or(0, String::len))?;
                     l.columns.push(column);
                     l.ref_columns.extend(ref_column);
                 }
@@ -3513,13 +3582,17 @@ impl MySession {
             },
         )
         .await?;
-        if rows > caps.link_columns {
-            return Err(graph_too_large(&db, "foreign key columns", caps.link_columns));
+        if rows > limits.link_columns {
+            return Err(graph::too_large(
+                &db,
+                GraphCap::LinkColumns,
+                limits.link_columns,
+            ));
         }
         if let Some(done) = link.take() {
-            b.link(done);
+            b.link(done)?;
         }
-        Ok(b.finish())
+        b.finish()
     }
 }
 
@@ -3578,36 +3651,51 @@ mod schema_graph_tests {
         }
     }
 
-    /// Each statement ends with a row limit and carries its time limit: the hint for
-    /// MySQL, `SET STATEMENT` in front of the same read for MariaDB.
+    /// Each statement ends with a row limit and gets its time limit when it is sent: the
+    /// hint for MySQL, `SET STATEMENT` in front of the same read for MariaDB, both from
+    /// the read's limit (never 0, which would lift the bound).
     #[test]
     fn every_statement_is_bounded_in_rows_and_time() {
-        let hint = format!(
-            "SELECT /*+ MAX_EXECUTION_TIME({}) */ ",
-            GRAPH_STATEMENT_SECS * 1000
-        );
+        let thirty = Duration::from_secs(30);
         for sql in STATEMENTS {
-            assert!(sql.starts_with(&hint), "{sql}");
-            assert!(sql.ends_with(" LIMIT ?") || sql.ends_with(" LIMIT 1"), "{sql}");
-            assert_eq!(graph_statement(sql, false), sql);
+            assert!(sql.starts_with("SELECT "), "{sql}");
+            assert!(!sql.contains("/*"), "{sql}");
+            assert!(
+                sql.ends_with(" LIMIT ?") || sql.ends_with(" LIMIT 1"),
+                "{sql}"
+            );
+            let rest = &sql["SELECT ".len()..];
+            let mysql = graph_statement(sql, false, thirty);
             assert_eq!(
-                graph_statement(sql, true),
-                format!("SET STATEMENT max_statement_time=30 FOR {sql}")
+                mysql,
+                format!("SELECT /*+ MAX_EXECUTION_TIME(30000) */ {rest}")
+            );
+            assert_eq!(
+                graph_statement(sql, true, thirty),
+                format!("SET STATEMENT max_statement_time=30 FOR {mysql}")
+            );
+            assert_eq!(
+                graph_statement(sql, true, Duration::from_millis(1500)),
+                format!(
+                    "SET STATEMENT max_statement_time=1.5 FOR SELECT /*+ MAX_EXECUTION_TIME(1500) */ {rest}"
+                )
+            );
+            assert_eq!(
+                graph_statement(sql, true, Duration::ZERO),
+                format!(
+                    "SET STATEMENT max_statement_time=0.001 FOR SELECT /*+ MAX_EXECUTION_TIME(1) */ {rest}"
+                )
             );
         }
         // The count stops at its own limit too, inside the statement.
         assert!(GRAPH_COUNT_SQL.contains("LIMIT ?) AS counted"));
-        let read = format!("LEFT(COLUMN_TYPE, {})", GRAPH_TYPE_CHARS + 1);
+        let read = format!("LEFT(COLUMN_TYPE, {})", graph::MAX_TYPE_CHARS + 1);
         assert!(GRAPH_COLUMNS_SQL.contains(&read));
-    }
-
-    #[test]
-    fn long_types_are_cut_with_an_ellipsis() {
-        let exact = "é".repeat(GRAPH_TYPE_CHARS);
-        assert_eq!(graph_type(exact.clone()), exact);
-        assert_eq!(graph_type(format!("{exact}x")), format!("{exact}…"));
-        assert_eq!(graph_type("int".into()), "int");
-        assert_eq!(graph_type(String::new()), "");
+        // The session's own limit is read as it is: no hint, no `SET STATEMENT`.
+        for sql in [GRAPH_SESSION_LIMIT_MYSQL, GRAPH_SESSION_LIMIT_MARIADB] {
+            assert_eq!(classify(Dialect::MySql, sql), StatementClass::Read, "{sql}");
+            assert!(sql.starts_with("SELECT CAST(@@SESSION.max_"), "{sql}");
+        }
     }
 
     #[test]
@@ -3620,25 +3708,6 @@ mod schema_graph_tests {
             assert!(same_database(mode, "éa", "Éa"));
             assert!(!same_database(mode, "shop", "shop2"));
         }
-    }
-
-    #[test]
-    fn row_caps_can_be_replaced_on_one_thread() {
-        assert_eq!(graph_row_caps(), GRAPH_ROW_CAPS);
-        let small = GraphRowCaps {
-            columns: 3,
-            key_parts: 2,
-            link_columns: 1,
-        };
-        set_graph_row_caps_for_this_thread(Some(small));
-        assert_eq!(graph_row_caps(), small);
-        let elsewhere = std::thread::spawn(graph_row_caps).join().unwrap();
-        assert_eq!(elsewhere, GRAPH_ROW_CAPS);
-        set_graph_row_caps_for_this_thread(None);
-        assert_eq!(graph_row_caps(), GRAPH_ROW_CAPS);
-        let e = graph_too_large("s", "columns", 3);
-        assert_eq!(e.kind, ErrorKind::Invalid);
-        assert_eq!(e.message, "schema s has more than 3 columns; diagrams read up to 3");
     }
 }
 
@@ -3942,7 +4011,19 @@ impl Session for MySession {
     }
 
     async fn schema_graph(&self, schema: Option<&str>) -> AppResult<SchemaGraph> {
-        self.read_schema_graph(schema).await
+        let mut read = GraphRead::new(GraphLimits::DEFAULT);
+        self.read_schema_graph(schema, &mut read).await
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    async fn schema_graph_limited(
+        &self,
+        schema: Option<&str>,
+        limits: GraphLimits,
+    ) -> (AppResult<SchemaGraph>, usize) {
+        let mut read = GraphRead::new(limits);
+        let graph = self.read_schema_graph(schema, &mut read).await;
+        (graph, read.name_bytes())
     }
 
     async fn list_routines(&self, schema: Option<&str>) -> AppResult<Vec<DbRoutine>> {

@@ -14,7 +14,7 @@ use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use async_trait::async_trait;
 use rusqlite::types::{ToSqlOutput, ValueRef};
@@ -24,8 +24,8 @@ use super::cancel::StatementCancel;
 use super::catalog::{Catalog, CatalogColumn, DbRoutine, group_rows};
 use super::dml::{self, ApplyOutcome};
 use super::graph::{
-    self, GraphBuilder, GraphColumn, GraphLink, GraphNote, SchemaGraph, check_table_count,
-    schema_not_found,
+    self, GraphBuilder, GraphCap, GraphColumn, GraphLimits, GraphLink, GraphNote, GraphRead,
+    SchemaGraph, schema_not_found, text_bytes,
 };
 use super::meta::{
     ColumnInfo, ForeignKeyInfo, IndexInfo, TableInfo, derive_row_key, non_null_default,
@@ -541,11 +541,13 @@ fn table_ddl_of(c: &Connection, schema: &str, name: &str) -> AppResult<String> {
 // virtual tables, and the shadow tables of virtual tables (`pragma_table_list` types
 // `table`, `virtual`, `shadow`).
 
-/// One row: whether the schema exists, and how many tables it has.
+/// One row: whether the schema exists, and how many tables it has, counted up to `?2`
+/// (the table cap + 1) and no further.
 const GRAPH_COUNT_SQL: &str = "SELECT \
      (SELECT count(*) FROM pragma_database_list AS d WHERE d.name = ?1), \
-     (SELECT count(*) FROM pragma_table_list AS t \
-       WHERE t.schema = ?1 AND t.type <> 'view' AND substr(t.name, 1, 7) <> 'sqlite_')";
+     (SELECT count(*) FROM (SELECT 1 FROM pragma_table_list AS t \
+       WHERE t.schema = ?1 AND t.type <> 'view' AND substr(t.name, 1, 7) <> 'sqlite_' \
+       LIMIT ?2))";
 
 /// The tables: name, type, WITHOUT ROWID.
 const GRAPH_TABLES_SQL: &str = "SELECT t.name, t.type, t.wr \
@@ -597,44 +599,6 @@ const GRAPH_SQL: [&str; 6] = [
     GRAPH_LINKS_SQL,
 ];
 
-/// What one graph read keeps and how long it runs at most. Past the table count the read
-/// stops before any column is read (`graph::check_table_count`); past any other limit it
-/// is refused (`Invalid`, or `Query` for the time) rather than cut short: the graph has no
-/// way to say that columns, keys or links are missing, and a diagram that silently lacks
-/// relationships would be wrong.
-#[derive(Debug, Clone, Copy)]
-struct GraphLimits {
-    tables: usize,
-    /// Column rows, all tables together.
-    columns: usize,
-    /// Parts of unique indexes.
-    key_parts: usize,
-    /// Columns of foreign keys.
-    link_parts: usize,
-    /// Bytes of names and types the read may hold, every copy counted: a name may be as
-    /// long as SQLite allows, and a table's name is repeated in each of its links and
-    /// keys ([`GraphReader::charge`]).
-    text_bytes: usize,
-    /// SQLite has no statement timeout, and the session sets no limit of its own that
-    /// could be stricter: the read checks this before each statement and at each row
-    /// ([`GraphReader::check_time`]).
-    time: Duration,
-}
-
-impl GraphLimits {
-    /// The limits of a read started now on this thread (`graph::max_graph_tables`).
-    fn current() -> Self {
-        Self {
-            tables: graph::max_graph_tables(),
-            columns: 200_000,
-            key_parts: 200_000,
-            link_parts: 200_000,
-            text_bytes: 32 << 20,
-            time: Duration::from_secs(30),
-        }
-    }
-}
-
 /// Longest SQLite message kept in a note (it quotes text of the file, like a module name).
 const GRAPH_NOTE_CHARS: usize = 200;
 
@@ -666,13 +630,18 @@ fn graph_text(v: ValueRef<'_>) -> Cow<'_, str> {
     }
 }
 
-/// The state of one graph read: its limits and what is left of them.
+/// The state of one graph read on a connection: the read's limits, deadline and budget
+/// ([`GraphRead`]: the same for every engine). SQLite has no statement timeout and the
+/// session no limit of its own that could be stricter: the read checks its deadline
+/// before each statement and at each row. Nothing more is needed inside a statement: none
+/// of them reads table data, a step only walks the schema SQLite already holds in memory,
+/// and the wait on a file locked by another program is the connection's busy timeout. A
+/// statement that would still hang is stopped by the interrupt (`canceller()`), as for
+/// every other read of this driver.
 struct GraphReader<'a> {
     c: &'a Connection,
-    schema: &'a str,
-    limits: GraphLimits,
-    deadline: Instant,
-    text_left: usize,
+    schema: String,
+    read: GraphRead,
 }
 
 /// The parts of a unique index while its rows are read: (position, column; `None` = the
@@ -689,106 +658,64 @@ struct GraphRawLink {
 }
 
 impl<'a> GraphReader<'a> {
-    fn new(c: &'a Connection, schema: &'a str, limits: GraphLimits, deadline: Instant) -> Self {
+    fn new(c: &'a Connection, read: GraphRead) -> Self {
         Self {
             c,
-            schema,
-            limits,
-            deadline,
-            text_left: limits.text_bytes,
+            schema: read.schema().to_string(),
+            read,
         }
     }
 
-    fn too_large(&self, what: &str, max: usize) -> AppError {
-        AppError::new(
-            ErrorKind::Invalid,
-            format!(
-                "schema {} has more than {max} {what}; diagrams cannot show it",
-                self.schema
-            ),
-        )
-    }
-
-    /// Called before each statement and at each row. Nothing more is needed inside a
-    /// statement: none of them reads table data, a step only walks the schema SQLite
-    /// already holds in memory, and the wait on a file locked by another program is the
-    /// connection's busy timeout. A statement that would still hang is stopped by the
-    /// interrupt (`canceller()`), as for every other read of this driver.
-    fn check_time(&self) -> AppResult<()> {
-        if Instant::now() >= self.deadline {
-            return Err(AppError::new(
-                ErrorKind::Query,
-                format!(
-                    "reading schema {} took more than {} s",
-                    self.schema,
-                    self.limits.time.as_secs()
-                ),
-            ));
-        }
-        Ok(())
-    }
-
-    /// Counts `bytes` of text against the limit, BEFORE they are allocated: an owned copy
-    /// read from the file ([`Self::keep`]), and every further copy this read or the
-    /// builder makes of one (the table's name in each link and key, a link's name, a key
-    /// spelled again). So what the read holds never passes the limit, whatever the file
-    /// repeats.
-    fn charge(&mut self, bytes: usize) -> AppResult<()> {
-        match self.text_left.checked_sub(bytes) {
-            Some(left) => {
-                self.text_left = left;
-                Ok(())
-            }
-            None => Err(self.too_large("bytes of names", self.limits.text_bytes)),
-        }
-    }
-
-    /// An owned copy of a name the graph keeps.
+    /// An owned copy of a name the graph keeps, charged first.
     fn keep(&mut self, v: ValueRef<'_>) -> AppResult<String> {
-        let text = graph_text(v);
-        self.charge(text.len())?;
-        Ok(text.into_owned())
+        self.read.keep(&graph_text(v))
     }
 
-    /// Runs `sql` and gives each row to `each`, which may keep text. More than `max` rows
-    /// is an error (`what` names them); the statement asks for one row more than `max`.
+    /// Runs `sql` and gives each row to `each`, which may keep text and counts what it
+    /// reads. The statement asks for one row more than `cap` allows; a row past it is
+    /// refused as one too many of `cap` (none should come: `each` counts first).
     fn rows<P: rusqlite::Params>(
         &mut self,
         sql: &str,
         params: P,
-        what: &str,
-        max: usize,
+        cap: GraphCap,
         mut each: impl FnMut(&mut Self, &rusqlite::Row<'_>) -> AppResult<()>,
     ) -> AppResult<()> {
-        self.check_time()?;
+        self.read.check_time()?;
         let c = self.c;
         let mut stmt = c.prepare(sql).map_err(map_err)?;
         let mut rows = stmt.query(params).map_err(map_err)?;
+        let max = self.read.limits().of(cap);
         let mut n = 0usize;
         while let Some(row) = rows.next().map_err(map_err)? {
             n += 1;
             if n > max {
-                return Err(self.too_large(what, max));
+                return Err(graph::too_large(&self.schema, cap, max));
             }
-            self.check_time()?;
+            self.read.check_time()?;
             each(self, row)?;
         }
         Ok(())
     }
 
-    /// `None`: no such schema. Else its number of tables.
+    /// `None`: no such schema. Else its number of tables, up to the cap + 1.
     fn count(&mut self) -> AppResult<Option<u64>> {
-        self.check_time()?;
+        self.read.check_time()?;
+        let limit = row_limit(self.read.limits().tables);
         let (known, tables): (i64, i64) = self
             .c
-            .query_row(GRAPH_COUNT_SQL, [self.schema], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })
+            .query_row(
+                GRAPH_COUNT_SQL,
+                rusqlite::params![self.schema, limit],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
             .map_err(map_err)?;
         Ok((known > 0).then_some(tables.max(0) as u64))
     }
 
+    /// A column of a `pragma_table_xinfo` row from `at`, counted and its text charged.
     fn column(&mut self, row: &rusqlite::Row<'_>, at: usize) -> AppResult<GraphRawColumn> {
+        self.read.count(GraphCap::Columns, 1)?;
         Ok(GraphRawColumn {
             cid: row.get(at).map_err(map_err)?,
             name: self.keep(row.get_ref(at + 1).map_err(map_err)?)?,
@@ -802,14 +729,11 @@ impl<'a> GraphReader<'a> {
     /// module is not loaded): it stays in the graph without columns. A database error
     /// other than SQLITE_ERROR (interrupted, busy, I/O, corrupt, out of memory) fails
     /// the read, like `object_columns` for the catalog.
-    fn virtual_columns(
-        &mut self,
-        name: &str,
-        left: usize,
-    ) -> AppResult<Result<Vec<GraphRawColumn>, String>> {
-        self.check_time()?;
-        let (c, schema) = (self.c, self.schema);
-        let limit = (left as i64).saturating_add(1);
+    fn virtual_columns(&mut self, name: &str) -> AppResult<Result<Vec<GraphRawColumn>, String>> {
+        self.read.check_time()?;
+        let (c, schema) = (self.c, self.schema.clone());
+        let left = self.read.limits().columns - self.read.used(GraphCap::Columns);
+        let limit = row_limit(left);
         // Outer error: SQLite's; inner: this read's own (a limit).
         let read = (|| -> rusqlite::Result<AppResult<Vec<GraphRawColumn>>> {
             let mut stmt = c.prepare(GRAPH_VIRTUAL_COLUMNS_SQL)?;
@@ -825,9 +749,6 @@ impl<'a> GraphReader<'a> {
         })();
         match read {
             Ok(Err(e)) => Err(e),
-            Ok(Ok(columns)) if columns.len() > left => {
-                Err(self.too_large("columns", self.limits.columns))
-            }
             Ok(Ok(columns)) => Ok(Ok(columns)),
             Err(rusqlite::Error::SqliteFailure(f, msg))
                 if f.extended_code & 0xff != rusqlite::ffi::SQLITE_ERROR =>
@@ -838,18 +759,18 @@ impl<'a> GraphReader<'a> {
         }
     }
 
-    /// The whole graph, after [`Self::count`] passed the table limit.
+    /// The whole graph, after [`Self::count`] passed the table limit. Counts as every
+    /// engine does: columns, then key columns (primary and unique), then foreign keys and
+    /// their columns.
     fn graph(&mut self) -> AppResult<SchemaGraph> {
-        let schema = self.schema;
-        let limits = self.limits;
-        let row_limit = |max: usize| (max as i64).saturating_add(1);
+        let schema = self.schema.clone();
+        let limits = *self.read.limits();
 
         let mut tables: Vec<GraphRawTable> = Vec::new();
         self.rows(
             GRAPH_TABLES_SQL,
             rusqlite::params![schema, row_limit(limits.tables)],
-            "tables",
-            limits.tables,
+            GraphCap::Tables,
             |r, row| {
                 let name = r.keep(row.get_ref(0).map_err(map_err)?)?;
                 let is_virtual = graph_text(row.get_ref(1).map_err(map_err)?) == "virtual";
@@ -874,29 +795,24 @@ impl<'a> GraphReader<'a> {
             Ok(by_name.get(&*name).copied())
         };
 
-        let mut columns = 0usize;
         self.rows(
             GRAPH_COLUMNS_SQL,
             rusqlite::params![schema, row_limit(limits.columns)],
-            "columns",
-            limits.columns,
+            GraphCap::Columns,
             |r, row| {
-                columns += 1;
-                if let Some(i) = at(row)? {
-                    tables[i].columns.push(r.column(row, 1)?);
+                match at(row)? {
+                    Some(i) => tables[i].columns.push(r.column(row, 1)?),
+                    None => r.read.count(GraphCap::Columns, 1)?,
                 }
                 Ok(())
             },
         )?;
         let mut notes = Vec::new();
         for t in tables.iter_mut().filter(|t| t.is_virtual) {
-            match self.virtual_columns(&t.name, limits.columns - columns)? {
-                Ok(read) => {
-                    columns += read.len();
-                    t.columns = read;
-                }
+            match self.virtual_columns(&t.name)? {
+                Ok(read) => t.columns = read,
                 Err(message) => {
-                    self.charge(t.name.len() + message.len())?;
+                    self.read.charge(t.name.len() + message.len())?;
                     notes.push(GraphNote::ColumnsUnreadable {
                         table: t.name.to_string(),
                         message,
@@ -904,15 +820,22 @@ impl<'a> GraphReader<'a> {
                 }
             }
         }
+        // The primary keys are key columns too (here they come with the columns).
+        let pk_columns = tables
+            .iter()
+            .flat_map(|t| &t.columns)
+            .filter(|c| c.pk > 0)
+            .count();
+        self.read.count(GraphCap::KeyColumns, pk_columns)?;
 
         // (table, index of the table's list).
         let mut keys: BTreeMap<(usize, i64), GraphRawKey> = BTreeMap::new();
         self.rows(
             GRAPH_KEYS_SQL,
-            rusqlite::params![schema, row_limit(limits.key_parts)],
-            "unique key columns",
-            limits.key_parts,
+            rusqlite::params![schema, row_limit(limits.key_columns)],
+            GraphCap::KeyColumns,
             |r, row| {
+                r.read.count(GraphCap::KeyColumns, 1)?;
                 let Some(i) = at(row)? else { return Ok(()) };
                 let index: i64 = row.get(1).map_err(map_err)?;
                 let seqno: i64 = row.get(2).map_err(map_err)?;
@@ -929,19 +852,23 @@ impl<'a> GraphReader<'a> {
         let mut links: BTreeMap<(usize, i64), GraphRawLink> = BTreeMap::new();
         self.rows(
             GRAPH_LINKS_SQL,
-            rusqlite::params![schema, row_limit(limits.link_parts)],
-            "foreign key columns",
-            limits.link_parts,
+            rusqlite::params![schema, row_limit(limits.link_columns)],
+            GraphCap::LinkColumns,
             |r, row| {
-                let Some(i) = at(row)? else { return Ok(()) };
                 let id: i64 = row.get(1).map_err(map_err)?;
+                let key = at(row)?.map(|i| (i, id));
+                if key.is_none_or(|k| !links.contains_key(&k)) {
+                    r.read.count(GraphCap::Links, 1)?;
+                }
+                r.read.count(GraphCap::LinkColumns, 1)?;
+                let Some(key) = key else { return Ok(()) };
                 let seq: i64 = row.get(2).map_err(map_err)?;
                 let from = r.keep(row.get_ref(4).map_err(map_err)?)?;
                 let to = match row.get_ref(5).map_err(map_err)? {
                     ValueRef::Null => None,
                     v => Some(r.keep(v)?),
                 };
-                let link = match links.entry((i, id)) {
+                let link = match links.entry(key) {
                     Entry::Occupied(e) => e.into_mut(),
                     Entry::Vacant(e) => e.insert(GraphRawLink {
                         ref_table: r.keep(row.get_ref(3).map_err(map_err)?)?,
@@ -954,30 +881,17 @@ impl<'a> GraphReader<'a> {
                 Ok(())
             },
         )?;
-        self.check_time()?;
+        self.read.check_time()?;
 
-        // From here on names are only copied: each copy is charged before it is made.
-        let bytes = |names: &[String]| names.iter().map(String::len).sum::<usize>();
-        // The longest primary key: what a reference written without columns may copy.
-        let longest_key = tables
-            .iter()
-            .map(|t| {
-                let key = t.columns.iter().filter(|c| c.pk > 0);
-                key.map(|c| c.name.len()).sum::<usize>()
-            })
-            .max()
-            .unwrap_or(0);
-
+        // From here on names are only copied: each copy is charged before it is made, by
+        // this reader for its own and by the builder for the builder's.
         // Identifiers compare without ASCII case in SQLite: a reference written in
         // another case than its table resolves.
-        let mut b = GraphBuilder::new(schema, true);
+        let mut b = GraphBuilder::new(&mut self.read, true);
         for ((i, _), mut parts) in keys {
             parts.sort_by_key(|p| p.0);
             if let Some(columns) = parts.into_iter().map(|p| p.1).collect::<Option<Vec<_>>>() {
-                // The builder holds the table's name with each key, and spells the key
-                // again as the table does.
-                self.charge(tables[i].name.len() + bytes(&columns))?;
-                b.key(&tables[i].name, false, columns);
+                b.key(&tables[i].name, false, columns)?;
             }
         }
         for ((i, _), mut l) in links {
@@ -994,15 +908,13 @@ impl<'a> GraphReader<'a> {
             // SQLite keeps no name for a foreign key: `<table>_<columns>_fkey`, as in
             // `table_info`. Each link holds its table's name twice (`table` and this
             // name), which a long name with many foreign keys multiplies.
-            let name_len = table.len() + 1 + bytes(&columns) + columns.len().saturating_sub(1) + 5;
-            self.charge(table.len() + name_len)?;
-            // `REFERENCES parent` without columns: left empty, the builder copies the
-            // parent's primary key (unknown when the parent does not exist).
-            if implicit {
-                self.charge(longest_key)?;
-            }
+            let name_len =
+                table.len() + 1 + text_bytes(&columns) + columns.len().saturating_sub(1) + 5;
+            b.read().charge(table.len() + name_len)?;
             let name = format!("{table}_{}_fkey", columns.join("_"));
             debug_assert_eq!(name.len(), name_len);
+            // `REFERENCES parent` without columns: left empty, the builder copies the
+            // parent's primary key (unknown when the parent does not exist).
             b.link(GraphLink {
                 name,
                 table: table.to_string(),
@@ -1013,7 +925,7 @@ impl<'a> GraphReader<'a> {
                 ref_columns,
                 on_update: l.on_update,
                 on_delete: l.on_delete,
-            });
+            })?;
         }
         for mut t in tables {
             t.columns.sort_by_key(|c| c.cid);
@@ -1024,15 +936,10 @@ impl<'a> GraphReader<'a> {
                 .map(|c| (c.pk, c.name.as_str()))
                 .collect();
             pk.sort();
-            // The graph's own copy of the table's name; the key's copy of its columns,
-            // and what the builder holds with a key (as above).
-            let key_bytes: usize = pk.iter().map(|(_, n)| n.len()).sum();
-            self.charge(t.name.len())?;
-            if !pk.is_empty() {
-                self.charge(t.name.len() + 2 * key_bytes)?;
-            }
+            // This reader's copy of the key's columns (the builder charges its own).
+            b.read().charge(pk.iter().map(|(_, n)| n.len()).sum())?;
             let primary_key: Vec<String> = pk.into_iter().map(|(_, n)| n.to_string()).collect();
-            b.table(&t.name);
+            b.table(&t.name)?;
             // As in `table_info`: `INTEGER PRIMARY KEY` on a rowid table is the rowid
             // (never NULL), and WITHOUT ROWID tables enforce NOT NULL on their key.
             let rowid_alias = !t.is_virtual && !t.without_rowid && primary_key.len() == 1;
@@ -1047,17 +954,22 @@ impl<'a> GraphReader<'a> {
                         type_name: c.type_name,
                         nullable: !not_null,
                     },
-                );
+                )?;
             }
             if !primary_key.is_empty() {
-                b.key(&t.name, true, primary_key);
+                b.key(&t.name, true, primary_key)?;
             }
         }
         for n in notes {
             b.note(n);
         }
-        Ok(b.finish())
+        b.finish()
     }
+}
+
+/// The row limit a statement gets to tell `max` rows from more.
+fn row_limit(max: usize) -> i64 {
+    i64::try_from(GraphLimits::rows_past(max)).unwrap_or(i64::MAX)
 }
 
 #[async_trait]
@@ -1305,12 +1217,22 @@ impl Session for SqliteSession {
         self.stream_with(stmt, out).await
     }
 
-    /// Two blocking calls: the schema and its number of tables, checked against the cap
-    /// here (`graph::max_graph_tables` belongs to the calling thread), then everything
-    /// else. An interrupt (`canceller()`) ends the statement in flight as `Cancelled`.
+    /// Two blocking calls: the schema and its number of tables, then everything else. An
+    /// interrupt (`canceller()`) ends the statement in flight as `Cancelled`.
     async fn schema_graph(&self, schema: Option<&str>) -> AppResult<SchemaGraph> {
-        self.schema_graph_within(schema.unwrap_or("main"), GraphLimits::current())
-            .await
+        let mut read = GraphRead::new(GraphLimits::DEFAULT);
+        self.read_schema_graph(schema, &mut read).await
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    async fn schema_graph_limited(
+        &self,
+        schema: Option<&str>,
+        limits: GraphLimits,
+    ) -> (AppResult<SchemaGraph>, usize) {
+        let mut read = GraphRead::new(limits);
+        let graph = self.read_schema_graph(schema, &mut read).await;
+        (graph, read.name_bytes())
     }
 
     async fn insert_batches(
@@ -1327,21 +1249,34 @@ impl Session for SqliteSession {
 }
 
 impl SqliteSession {
-    async fn schema_graph_within(
+    /// `Session::schema_graph` under `read` (`None` reads `main`). The read goes to each
+    /// blocking call and back, so what it used is known whatever the outcome.
+    async fn read_schema_graph(
         &self,
-        schema: &str,
-        limits: GraphLimits,
+        schema: Option<&str>,
+        read: &mut GraphRead,
     ) -> AppResult<SchemaGraph> {
-        let deadline = Instant::now() + limits.time;
-        let name = schema.to_string();
-        let tables = self
-            .with_conn(move |c| GraphReader::new(c, &name, limits, deadline).count())
-            .await?
-            .ok_or_else(|| schema_not_found(schema))?;
-        check_table_count(schema, tables)?;
-        let name = schema.to_string();
-        self.with_conn(move |c| GraphReader::new(c, &name, limits, deadline).graph())
-            .await
+        let schema = schema.unwrap_or("main");
+        read.set_schema(schema);
+        let mut taken = std::mem::replace(read, GraphRead::new(*read.limits()));
+        let (count, back) = self
+            .with_conn(move |c| {
+                let mut r = GraphReader::new(c, taken);
+                Ok((r.count(), r.read))
+            })
+            .await?;
+        *read = back;
+        let tables = count?.ok_or_else(|| schema_not_found(schema))?;
+        read.count_tables(tables)?;
+        taken = std::mem::replace(read, GraphRead::new(*read.limits()));
+        let (graph, back) = self
+            .with_conn(move |c| {
+                let mut r = GraphReader::new(c, taken);
+                Ok((r.graph(), r.read))
+            })
+            .await?;
+        *read = back;
+        graph
     }
 }
 
@@ -1705,8 +1640,15 @@ mod tests {
 
     // ---- schema graph ----
 
+    /// A read of `main` under `limits`, starting now.
+    fn read_of(limits: GraphLimits) -> GraphRead {
+        let mut read = GraphRead::new(limits);
+        read.set_schema("main");
+        read
+    }
+
     fn graph_of(c: &Connection, limits: GraphLimits) -> AppResult<SchemaGraph> {
-        let mut r = GraphReader::new(c, "main", limits, Instant::now() + limits.time);
+        let mut r = GraphReader::new(c, read_of(limits));
         r.count()?;
         r.graph()
     }
@@ -1760,27 +1702,46 @@ mod tests {
     #[test]
     fn graph_limits_refuse_instead_of_truncating() {
         let c = graph_db();
-        let all = GraphLimits::current();
-        let g = graph_of(&c, all).unwrap();
+        let all = GraphLimits::DEFAULT;
+        let mut r = GraphReader::new(&c, read_of(all));
+        r.count().unwrap();
+        let g = r.graph().unwrap();
         // p, q, the virtual table and its five shadow tables.
         assert_eq!(g.tables.len(), 8);
         assert_eq!((g.links.len(), g.notes.len()), (1, 0));
-        // Exactly what the schema holds passes.
-        let columns: usize = g.tables.iter().map(|t| t.columns.len()).sum();
         let of_ft = g.tables.iter().find(|t| t.name == "ft").unwrap();
         assert_eq!(of_ft.columns.len(), 2);
-        let exact = GraphLimits {
-            columns,
-            key_parts: 2,
-            link_parts: 2,
-            tables: 8,
-            ..all
-        };
+        // What the schema holds, as the read counted it: every column (the virtual
+        // table's too), every key column (primary keys and `UNIQUE (a, b)`), one foreign
+        // key of two columns.
+        let columns: usize = g.tables.iter().map(|t| t.columns.len()).sum();
+        let pk: usize = g.tables.iter().map(|t| t.primary_key.len()).sum();
+        let used = |cap| r.read.used(cap);
+        assert_eq!(used(GraphCap::Columns), columns);
+        assert_eq!(used(GraphCap::KeyColumns), pk + 2);
+        assert_eq!((used(GraphCap::Links), used(GraphCap::LinkColumns)), (1, 2));
+        // Exactly that passes; one less of any is refused, never cut.
+        let mut exact = all;
+        for cap in [
+            GraphCap::Columns,
+            GraphCap::KeyColumns,
+            GraphCap::Links,
+            GraphCap::LinkColumns,
+        ] {
+            match cap {
+                GraphCap::Columns => exact.columns = used(cap),
+                GraphCap::KeyColumns => exact.key_columns = used(cap),
+                GraphCap::Links => exact.links = used(cap),
+                _ => exact.link_columns = used(cap),
+            }
+        }
+        exact.tables = 8;
+        exact.name_bytes = r.read.name_bytes();
         assert_eq!(graph_of(&c, exact).unwrap(), g);
         let refused = |limits: GraphLimits, what: &str| {
             let e = graph_of(&c, limits).unwrap_err();
             assert_eq!(e.kind, ErrorKind::Invalid, "{}", e.message);
-            assert!(e.message.contains(what), "{}", e.message);
+            assert!(e.message.contains(what), "{what}: {}", e.message);
         };
         // One short: the ordinary tables (one grouped statement) fit, the virtual
         // table's columns, read after them, count too.
@@ -1788,40 +1749,59 @@ mod tests {
         refused(
             GraphLimits {
                 columns: short,
-                ..all
+                ..exact
             },
-            &format!("more than {short} columns"),
-        );
-        refused(GraphLimits { columns: 5, ..all }, "more than 5 columns");
-        refused(
-            GraphLimits {
-                key_parts: 1,
-                ..all
-            },
-            "more than 1 unique key columns",
+            &format!("more than {short} columns;"),
         );
         refused(
             GraphLimits {
-                link_parts: 1,
-                ..all
+                columns: 5,
+                ..exact
             },
-            "more than 1 foreign key columns",
+            "more than 5 columns;",
         );
-        refused(GraphLimits { tables: 7, ..all }, "more than 7 tables");
+        let short = exact.key_columns - 1;
         refused(
             GraphLimits {
-                text_bytes: 40,
-                ..all
+                key_columns: short,
+                ..exact
             },
-            "bytes of names",
+            &format!("more than {short} key columns;"),
+        );
+        // Fewer than the primary keys alone: refused before the unique keys are read.
+        refused(
+            GraphLimits {
+                key_columns: 1,
+                ..exact
+            },
+            "more than 1 key columns;",
+        );
+        refused(
+            GraphLimits { links: 0, ..exact },
+            "more than 0 foreign keys;",
+        );
+        refused(
+            GraphLimits {
+                link_columns: 1,
+                ..exact
+            },
+            "more than 1 foreign key columns;",
+        );
+        refused(GraphLimits { tables: 7, ..exact }, "more than 7 tables;");
+        refused(
+            GraphLimits {
+                name_bytes: exact.name_bytes - 1,
+                ..exact
+            },
+            "bytes of names;",
         );
     }
 
     /// The graph of `c` under `limits`, and the bytes of text the read charged.
     fn charged_graph(c: &Connection, limits: GraphLimits) -> (AppResult<SchemaGraph>, usize) {
-        let mut r = GraphReader::new(c, "main", limits, Instant::now() + limits.time);
+        let mut r = GraphReader::new(c, read_of(limits));
         let g = r.count().and_then(|_| r.graph());
-        (g, limits.text_bytes - r.text_left)
+        (g, r.read.name_bytes())
     }
 
     /// Bytes of every name and type a graph holds.
@@ -1900,7 +1880,7 @@ mod tests {
     /// charge that the limit refuses.
     #[test]
     fn graph_charges_every_copy_of_a_name() {
-        let all = GraphLimits::current();
+        let all = GraphLimits::DEFAULT;
         let (_dir, repeated) = repeated_name_db(4096, 100);
         for c in [&graph_db(), &repeated] {
             let (g, charged) = charged_graph(c, all);
@@ -1912,13 +1892,13 @@ mod tests {
             );
             // Exactly the charge passes, one byte less is refused.
             let fits = GraphLimits {
-                text_bytes: charged,
+                name_bytes: charged,
                 ..all
             };
             let (again, same) = charged_graph(c, fits);
             assert_eq!((again.unwrap(), same), (g, charged));
             let short = GraphLimits {
-                text_bytes: charged - 1,
+                name_bytes: charged - 1,
                 ..all
             };
             let (refused, held) = charged_graph(c, short);
@@ -1946,25 +1926,25 @@ mod tests {
     #[test]
     fn graph_refuses_a_name_repeated_by_a_thousand_links() {
         let (_dir, c) = repeated_name_db(64 << 10, 1000);
-        let all = GraphLimits::current();
+        let all = GraphLimits::DEFAULT;
         let (refused, held) = charged_graph(&c, all);
         let e = refused.unwrap_err();
         assert_eq!(e.kind, ErrorKind::Invalid, "{}", e.message);
         assert_eq!(
             e.message,
-            "schema main has more than 33554432 bytes of names; diagrams cannot show it"
+            "schema main has more than 33554432 bytes of names; diagrams show up to 33554432"
         );
-        assert!(held <= all.text_bytes, "{held}");
+        assert!(held <= all.name_bytes, "{held}");
         // What it would take: more than the limit, less than the sum of what is charged.
         let room = GraphLimits {
-            text_bytes: 1 << 30,
+            name_bytes: 1 << 30,
             ..all
         };
         let (g, charged) = charged_graph(&c, room);
         let wanted = graph_bytes(&g.unwrap());
         assert!(wanted > 2 * 1000 * (64 << 10), "{wanted}");
         assert!(
-            charged >= wanted && wanted > all.text_bytes,
+            charged >= wanted && wanted > all.name_bytes,
             "{charged} {wanted}"
         );
     }
@@ -1973,26 +1953,21 @@ mod tests {
     fn graph_read_stops_at_its_deadline() {
         let c = graph_db();
         let limits = GraphLimits {
-            time: Duration::ZERO,
-            ..GraphLimits::current()
+            time: std::time::Duration::ZERO,
+            ..GraphLimits::DEFAULT
         };
-        let deadline = Instant::now();
-        let e = GraphReader::new(&c, "main", limits, deadline)
-            .count()
-            .unwrap_err();
+        let e = GraphReader::new(&c, read_of(limits)).count().unwrap_err();
         assert_eq!(e.kind, ErrorKind::Query, "{}", e.message);
-        assert!(e.message.contains("took more than 0 s"), "{}", e.message);
-        let e = GraphReader::new(&c, "main", limits, deadline)
-            .graph()
-            .unwrap_err();
+        assert_eq!(e.message, "reading schema main timed out");
+        let e = GraphReader::new(&c, read_of(limits)).graph().unwrap_err();
         assert_eq!(e.kind, ErrorKind::Query, "{}", e.message);
         // Nothing is left open on the connection.
         assert!(c.is_autocommit());
-        assert!(graph_of(&c, GraphLimits::current()).is_ok());
+        assert!(graph_of(&c, GraphLimits::DEFAULT).is_ok());
         // Checked before each statement, not only at a row: a schema without a single
         // table, whose statements return no row, stops as well.
         let empty = Connection::open_in_memory().unwrap();
-        let e = GraphReader::new(&empty, "main", limits, deadline)
+        let e = GraphReader::new(&empty, read_of(limits))
             .graph()
             .unwrap_err();
         assert_eq!(e.kind, ErrorKind::Query, "{}", e.message);
@@ -2001,20 +1976,20 @@ mod tests {
     #[test]
     fn graph_read_is_interrupted_and_leaves_nothing_open() {
         let c = graph_db();
-        let all = GraphLimits::current();
+        let all = GraphLimits::DEFAULT;
         {
             // While a statement runs, an interrupt also ends the ones started after it.
             let mut running = c.prepare("SELECT 1 UNION ALL SELECT 2").unwrap();
             let mut rows = running.query([]).unwrap();
             rows.next().unwrap();
             c.get_interrupt_handle().interrupt();
-            let mut r = GraphReader::new(&c, "main", all, Instant::now() + all.time);
+            let mut r = GraphReader::new(&c, read_of(all));
             let e = r.count().unwrap_err();
             assert_eq!(e.kind, ErrorKind::Cancelled, "{}", e.message);
             let e = r.graph().unwrap_err();
             assert_eq!(e.kind, ErrorKind::Cancelled, "{}", e.message);
             // Not swallowed as "this virtual table cannot be read" either.
-            let e = r.virtual_columns("ft", 100).unwrap_err();
+            let e = r.virtual_columns("ft").unwrap_err();
             assert_eq!(e.kind, ErrorKind::Cancelled, "{}", e.message);
         }
         assert!(c.is_autocommit());

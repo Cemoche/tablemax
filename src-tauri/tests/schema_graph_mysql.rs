@@ -11,17 +11,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use common::{mysql_urls, params_from_url, unique_schema};
-use tablemax_lib::driver::graph::{
-    GraphColumn, GraphLink, GraphTable, SchemaGraph, set_max_graph_tables_for_this_thread,
-};
-use tablemax_lib::driver::mysql::{
-    GRAPH_ROW_CAPS, GRAPH_STATEMENTS, GraphRowCaps, connect_mysql,
-    set_graph_row_caps_for_this_thread,
-};
+use tablemax_lib::driver::graph::{GraphColumn, GraphLimits, GraphLink, GraphTable, SchemaGraph};
+use tablemax_lib::driver::mysql::{GRAPH_STATEMENTS, connect_mysql};
 use tablemax_lib::driver::query::{SqlParam, Statement};
 use tablemax_lib::driver::tls::{SslConfig, SslMode};
 use tablemax_lib::driver::{ConnectParams, DriverKind, Session};
-use tablemax_lib::error::ErrorKind;
+use tablemax_lib::error::{AppError, ErrorKind};
 use tablemax_lib::value::CellValue;
 
 /// Runs `sql` on a throwaway connection when dropped (cleanup even if an assertion fails).
@@ -73,6 +68,14 @@ impl Target {
             .schema_graph(Some(&self.db))
             .await
             .unwrap_or_else(|e| panic!("{}: {e:?}", self.label))
+    }
+
+    /// The read under `limits` (`Session::schema_graph_limited`, a test-only path).
+    async fn graph_within(&self, limits: GraphLimits) -> Result<SchemaGraph, AppError> {
+        self.session
+            .schema_graph_limited(Some(&self.db), limits)
+            .await
+            .0
     }
 
     /// `int` on both servers: MariaDB's display width (`int(11)`) is dropped, as in the
@@ -205,28 +208,6 @@ async fn graph_cost(t: &Target, name: &str) -> (i64, SchemaGraph) {
     let g = t.graph().await;
     let c = status(&t.session, name).await;
     ((c - b) - (b - a), g)
-}
-
-/// Restores the table cap and the row caps of this thread when dropped.
-struct Caps;
-
-impl Caps {
-    fn tables(n: usize) -> Caps {
-        set_max_graph_tables_for_this_thread(Some(n));
-        Caps
-    }
-
-    fn rows(caps: GraphRowCaps) -> Caps {
-        set_graph_row_caps_for_this_thread(Some(caps));
-        Caps
-    }
-}
-
-impl Drop for Caps {
-    fn drop(&mut self) {
-        set_max_graph_tables_for_this_thread(None);
-        set_graph_row_caps_for_this_thread(None);
-    }
 }
 
 const SHOP: [&str; 7] = [
@@ -690,7 +671,12 @@ async fn default_is_the_current_database() {
         params.database = None;
         let s = connect_mysql(&params).await.unwrap();
         let err = s.schema_graph(None).await.unwrap_err();
-        assert_eq!(err.kind, ErrorKind::Invalid, "{}: {err:?}", t.label);
+        assert_eq!(err.kind, ErrorKind::NotFound, "{}: {err:?}", t.label);
+        assert_eq!(
+            err.message, "no default schema on this session",
+            "{}",
+            t.label
+        );
         // A named database needs none.
         let g = s.schema_graph(Some(&t.db)).await.unwrap();
         assert_eq!(table_names(&g), ["only_here"]);
@@ -706,25 +692,36 @@ async fn cap_is_checked_before_reading_columns() {
                 .await;
         }
         t.run("CREATE VIEW not_counted AS SELECT id FROM t0").await;
-        {
-            let _caps = Caps::tables(3);
-            // Columns read first would be refused for their own cap.
-            let _rows = Caps::rows(GraphRowCaps {
+        // Columns read first would be refused for their own cap.
+        let err = t
+            .graph_within(GraphLimits {
+                tables: 3,
                 columns: 1,
-                ..GRAPH_ROW_CAPS
-            });
-            let err = t.session.schema_graph(Some(&t.db)).await.unwrap_err();
-            assert_eq!(err.kind, ErrorKind::Invalid, "{}", t.label);
-            assert_eq!(
-                err.message,
-                format!("schema {} has 4 tables; diagrams show up to 3", t.db),
-                "{}",
-                t.label
-            );
-        }
+                ..GraphLimits::DEFAULT
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Invalid, "{}", t.label);
+        assert_eq!(
+            err.message,
+            format!(
+                "schema {} has more than 3 tables; diagrams show up to 3",
+                t.db
+            ),
+            "{}",
+            t.label
+        );
         // Exactly the cap is read; the view does not count.
-        let _caps = Caps::tables(4);
-        assert_eq!(t.graph().await.tables.len(), 4, "{}", t.label);
+        let four = GraphLimits {
+            tables: 4,
+            ..GraphLimits::DEFAULT
+        };
+        assert_eq!(
+            t.graph_within(four).await.unwrap().tables.len(),
+            4,
+            "{}",
+            t.label
+        );
     }
 }
 
@@ -741,64 +738,61 @@ async fn row_caps_refuse_a_schema_too_large() {
         )
         .await;
         t.run("CREATE VIEW w AS SELECT id, a FROM c").await;
-        // 2 tables and their 5 columns, plus the 2 columns of the view (read, not kept);
-        // 3 key parts; 2 foreign key columns.
-        let exact = GraphRowCaps {
-            columns: 9,
-            key_parts: 3,
+        // 5 columns (the view's 2 are read, not counted); 3 key columns (both primary
+        // keys); 1 foreign key of 2 columns.
+        let exact = GraphLimits {
+            columns: 5,
+            key_columns: 3,
+            links: 1,
             link_columns: 2,
+            ..GraphLimits::DEFAULT
         };
-        let refused = |caps: GraphRowCaps| {
+        let refused = |limits: GraphLimits| {
             let t = &t;
             async move {
-                let _caps = Caps::rows(caps);
-                let err = t.session.schema_graph(Some(&t.db)).await.unwrap_err();
+                let err = t.graph_within(limits).await.unwrap_err();
                 assert_eq!(err.kind, ErrorKind::Invalid, "{}: {err:?}", t.label);
                 err.message
             }
         };
-        assert_eq!(
-            refused(GraphRowCaps {
-                columns: 8,
-                ..exact
-            })
-            .await,
+        let says = |n: usize, what: &str| {
             format!(
-                "schema {} has more than 8 columns; diagrams read up to 8",
+                "schema {} has more than {n} {what}; diagrams show up to {n}",
                 t.db
+            )
+        };
+        for (limits, message) in [
+            (
+                GraphLimits {
+                    columns: 4,
+                    ..exact
+                },
+                says(4, "columns"),
             ),
-            "{}",
-            t.label
-        );
-        assert_eq!(
-            refused(GraphRowCaps {
-                key_parts: 2,
-                ..exact
-            })
-            .await,
-            format!(
-                "schema {} has more than 2 unique key columns; diagrams read up to 2",
-                t.db
+            (
+                GraphLimits {
+                    key_columns: 2,
+                    ..exact
+                },
+                says(2, "key columns"),
             ),
-            "{}",
-            t.label
-        );
-        assert_eq!(
-            refused(GraphRowCaps {
-                link_columns: 1,
-                ..exact
-            })
-            .await,
-            format!(
-                "schema {} has more than 1 foreign key columns; diagrams read up to 1",
-                t.db
+            (GraphLimits { links: 0, ..exact }, says(0, "foreign keys")),
+            (
+                GraphLimits {
+                    link_columns: 1,
+                    ..exact
+                },
+                says(1, "foreign key columns"),
             ),
-            "{}",
-            t.label
-        );
+            // The statement that reads the columns sends one row per table and one per
+            // column, the view's too: past columns + tables rows the database has more
+            // columns than a graph reads (here 9 rows for 5 + 2).
+            (GraphLimits { tables: 2, ..exact }, says(5, "columns")),
+        ] {
+            assert_eq!(refused(limits).await, message, "{}", t.label);
+        }
         // At the caps exactly, everything is there.
-        let _caps = Caps::rows(exact);
-        let g = t.graph().await;
+        let g = t.graph_within(exact).await.unwrap();
         assert_eq!(table_names(&g), ["c", "p"], "{}", t.label);
         assert_eq!(table(&g, "c").columns.len(), 3, "{}", t.label);
         assert_eq!(table(&g, "p").primary_key, v(&["a", "b"]), "{}", t.label);
@@ -875,8 +869,13 @@ async fn system_versioned_tables_are_tables() {
         )
         .await;
         t.run("CREATE SEQUENCE seq").await;
-        let _caps = Caps::tables(2);
-        let g = t.graph().await;
+        let g = t
+            .graph_within(GraphLimits {
+                tables: 2,
+                ..GraphLimits::DEFAULT
+            })
+            .await
+            .unwrap();
         assert_eq!(table_names(&g), ["c", "ver"], "{}", t.label);
         assert_eq!(table(&g, "ver").primary_key, v(&["id"]));
         assert_eq!(link(&g, "c_ver").ref_table, "ver");
@@ -1209,7 +1208,8 @@ async fn cancel_during_the_read_reports_cancelled_and_the_session_survives() {
 
 /// A cancel asked for while a statement of the read runs, whose `KILL QUERY` is never sent
 /// because the statement returned first (the cancel connection opens too late), still
-/// stops the read there: the next statement does not start. The proxy keeps the first
+/// stops the read there: the next statement does not start (here the first statement, the
+/// session's time limit, is the one kept back: no catalog statement runs). The proxy keeps the first
 /// statement's answer back until the cancel is asked for, and the cancel connection back
 /// until that statement has returned.
 #[tokio::test]
@@ -1251,9 +1251,10 @@ async fn cancel_requested_between_statements_stops_the_read() {
             .unwrap()
             .unwrap();
 
-        // One statement of the four ran.
+        // None of the four catalog statements ran: the statement kept back was the first
+        // of the read, which asks the session for its own time limit (a plain query).
         let c = status(&s, name).await;
-        assert_eq!((c - b) - (b - a), 1, "{}", t.label);
+        assert_eq!((c - b) - (b - a), 0, "{}", t.label);
         // And the session goes on.
         assert_eq!(
             s.schema_graph(Some(&t.db)).await.unwrap(),

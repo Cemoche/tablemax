@@ -247,6 +247,12 @@ What these rules do not cover (say it again in a PR that touches them):
   goes into its `CORPUS` with the fix, and what is refused on purpose into `KNOWN_REFUSALS`.
 - Adding a server version = one service in `docker-compose.test.yml` + one URL in the
   `PG_URLS` / `MYSQL_URLS` list of `scripts/test-dbs.sh`.
+- A test that must weaken a limit of the code (a cap, a time bound) passes it as a
+  parameter through a path compiled only for tests: `#[cfg(any(test, feature = "test-hooks"))]`.
+  The `test-hooks` feature is off by default and turned on only by the crate's
+  dev-dependency on itself, so a release build never has it (example: the ER graph readers'
+  `Session::schema_graph_limited` with a `driver::graph::GraphLimits`), rather than a
+  thread-local or process-wide override that would ship in release builds.
 - `pnpm lint` runs clippy on all targets (tests included) with `-D warnings`, as CI does: fix
   warnings instead of silencing them.
 - Tauri permissions (`capabilities/default.json`) stay at `core:default`: file pickers are
