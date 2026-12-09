@@ -3,11 +3,13 @@ import userEvent from "@testing-library/user-event";
 import { beforeEach, expect, onTestFinished, test, vi } from "vitest";
 import * as ipc from "../../lib/ipc";
 import { strings } from "../../lib/strings";
-import type { Capabilities } from "../../lib/types";
+import type { Capabilities, CollectionInfo } from "../../lib/types";
 import { useChrome } from "../../stores/chrome";
+import { useFlags } from "../../stores/flags";
 import { useSettings } from "../../stores/settings";
 import { useSidebar } from "../../stores/sidebar";
 import { type Workspace, documentCapabilities, useWorkspaces } from "../../stores/workspaces";
+import { clearStatsTips } from "../documents/statsTip";
 import { FUNCTIONS_GRACE_MS, ObjectSidebar } from "./ObjectSidebar";
 
 vi.mock("../../lib/ipc");
@@ -881,4 +883,134 @@ test("a database switch lists the new database once, never with the old schema (
     ["w1", "audit"],
     ["w1", "public"],
   ]);
+});
+
+// ---- Statistics tooltips of a document workspace (MongoDB) ----
+
+const TIP = strings.collectionStructure.tip;
+
+function collectionInfo(over: Partial<CollectionInfo> = {}): CollectionInfo {
+  return {
+    kind: "table",
+    stats: {
+      count: 1234,
+      size: 120_000,
+      avgObjSize: 97,
+      storageSize: 40_960,
+      nindexes: 3,
+      totalIndexSize: 12_288,
+      capped: false,
+    },
+    indexes: [],
+    indexesCapped: false,
+    validatorEjson: null,
+    validatorCut: false,
+    validationLevel: null,
+    validationAction: null,
+    optionsEjson: "{}",
+    optionsCut: false,
+    viewOn: null,
+    pipelineEjson: null,
+    pipelineCut: false,
+    unavailable: [],
+    ...over,
+  };
+}
+
+/** A MongoDB workspace with the flag on. */
+function mongoWorkspace(): Workspace {
+  useFlags.setState({ mongodb: true });
+  onTestFinished(() => useFlags.setState({ mongodb: false }));
+  clearStatsTips();
+  vi.mocked(ipc.documentsCancel).mockResolvedValue(undefined);
+  const mongo: Workspace = { ...workspace, dialect: null, capabilities: NO_SQL };
+  useWorkspaces.setState({ workspaces: [mongo], activeWorkspaceId: "w1" });
+  return mongo;
+}
+
+test("sidebar_tooltip_shows_stats", async () => {
+  const mongo = mongoWorkspace();
+  vi.mocked(ipc.collectionInfo).mockResolvedValue(collectionInfo());
+  render(<ObjectSidebar workspace={mongo} />);
+  const row = await screen.findByRole("treeitem", { name: /^orders$/ });
+  expect(ipc.collectionInfo).not.toHaveBeenCalled();
+  await userEvent.hover(row);
+  expect(row).toHaveAttribute("data-tooltip", `orders\n${TIP.loading}`);
+  // Always shown (not only when the name is cut).
+  expect(row).not.toHaveAttribute("data-tooltip-overflow");
+  await waitFor(() =>
+    expect(row).toHaveAttribute(
+      "data-tooltip",
+      ["orders", TIP.documents("1,234", "120 KB"), TIP.storage("97 B", "41 KB"), TIP.indexes("3", "12 KB")].join("\n"),
+    ),
+  );
+  expect(ipc.collectionInfo).toHaveBeenCalledExactlyOnceWith("w1", { schema: "public", name: "orders" });
+  // Kept briefly: hovering again shows it at once, with no new read.
+  await userEvent.unhover(row);
+  expect(ipc.documentsCancel).not.toHaveBeenCalled();
+  await userEvent.hover(row);
+  expect(row.getAttribute("data-tooltip")).toContain(TIP.documents("1,234", "120 KB"));
+  expect(ipc.collectionInfo).toHaveBeenCalledTimes(1);
+});
+
+test("a statistics tooltip reads only when the pointer rests, and leaving cancels the read", async () => {
+  const mongo = mongoWorkspace();
+  vi.mocked(ipc.collectionInfo).mockReturnValue(new Promise(() => {}));
+  render(<ObjectSidebar workspace={mongo} />);
+  const users = await screen.findByRole("treeitem", { name: /^users$/ });
+  const orders = screen.getByRole("treeitem", { name: /^orders$/ });
+  // Passing over rows reads nothing.
+  await userEvent.hover(users);
+  await userEvent.hover(orders);
+  await userEvent.unhover(orders);
+  await new Promise((r) => setTimeout(r, 400));
+  expect(ipc.collectionInfo).not.toHaveBeenCalled();
+  // Resting reads once; leaving stops that read on the server.
+  await userEvent.hover(users);
+  await waitFor(() => expect(ipc.collectionInfo).toHaveBeenCalledTimes(1));
+  await userEvent.unhover(users);
+  expect(ipc.documentsCancel).toHaveBeenCalledExactlyOnceWith("w1", { schema: "public", name: "users" });
+  // A collection open in a tab: its tab's reads are not cancelled with the tooltip's.
+  act(() => useWorkspaces.getState().openTableTab("w1", { schema: "public", name: "orders" }));
+  await userEvent.hover(orders);
+  await waitFor(() => expect(ipc.collectionInfo).toHaveBeenCalledTimes(2));
+  await userEvent.unhover(orders);
+  expect(ipc.documentsCancel).toHaveBeenCalledTimes(1);
+});
+
+test("a refused or failed tooltip read says so; a view says what it reads", async () => {
+  const mongo = mongoWorkspace();
+  vi.mocked(ipc.objectsList).mockResolvedValue([
+    { schema: "public", name: "secret", kind: "table" },
+    { schema: "public", name: "broken", kind: "table" },
+    { schema: "public", name: "paid", kind: "view" },
+  ]);
+  vi.mocked(ipc.collectionInfo).mockImplementation(async (_ws, o) => {
+    if (o.name === "broken") throw { kind: "query", message: "boom" };
+    if (o.name === "paid") return collectionInfo({ kind: "view", stats: null, viewOn: "orders" });
+    return collectionInfo({ stats: null, unavailable: [{ part: "stats", refused: true, message: "no" }] });
+  });
+  render(<ObjectSidebar workspace={mongo} />);
+  for (const [name, text] of [
+    ["secret", TIP.refused],
+    ["broken", TIP.failed("boom")],
+    ["paid", TIP.view("orders")],
+  ]) {
+    const row = await screen.findByRole("treeitem", { name: new RegExp(`^${name}$`) });
+    await userEvent.hover(row);
+    await waitFor(() => expect(row).toHaveAttribute("data-tooltip", `${name}\n${text}`));
+    await userEvent.unhover(row);
+  }
+  expect(screen.queryByText(/\b0 documents/)).toBeNull();
+});
+
+test("no statistics tooltip without the mongodb flag", async () => {
+  vi.mocked(ipc.collectionInfo).mockResolvedValue(collectionInfo());
+  const mongo: Workspace = { ...workspace, dialect: null, capabilities: NO_SQL };
+  render(<ObjectSidebar workspace={mongo} />);
+  const row = await screen.findByRole("treeitem", { name: /^orders$/ });
+  await userEvent.hover(row);
+  await new Promise((r) => setTimeout(r, 400));
+  expect(ipc.collectionInfo).not.toHaveBeenCalled();
+  expect(row).toHaveAttribute("data-tooltip-overflow");
 });

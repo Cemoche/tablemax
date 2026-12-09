@@ -12,6 +12,8 @@ import { DEFAULT_SETTINGS, useSettings } from "../../stores/settings";
 import type { DataGridProps } from "../grid/DataGrid";
 import { DOCUMENT_RENDER_MAX } from "../grid/RowDetailPanel";
 import { DocumentTab, documentTotal } from "./DocumentTab";
+import { within } from "@testing-library/react";
+import type { CollectionInfo } from "../../lib/types";
 
 vi.mock("../../lib/ipc");
 let grid: DataGridProps | null = null;
@@ -379,4 +381,89 @@ test("hidden and reordering characters of field names are shown as escapes", asy
   expect(grid!.headerText!(name)).toBe("price\\xe2\\x80\\xaesu");
   await userEvent.click(screen.getByRole("button", { name: strings.grid.columns }));
   expect(screen.getByRole("checkbox", { name: "price\\xe2\\x80\\xaesu" })).toBeInTheDocument();
+});
+
+// ---- The Structure view (Task 10) ----
+
+const C = strings.collectionStructure;
+const structureInfo: CollectionInfo = {
+  kind: "table",
+  stats: { count: 2, size: 64, avgObjSize: 32, storageSize: 4096, nindexes: 1, totalIndexSize: 4096, capped: false },
+  indexes: [
+    {
+      name: "_id_",
+      keysEjson: '{"_id": 1}',
+      kind: "regular",
+      unique: false,
+      sparse: false,
+      hidden: false,
+      ttlSeconds: null,
+      partialFilterEjson: null,
+      collationEjson: null,
+      sizeBytes: 4096,
+      ops: null,
+      since: null,
+      idIndex: true,
+      cut: false,
+    },
+  ],
+  indexesCapped: false,
+  validatorEjson: null,
+  validatorCut: false,
+  validationLevel: null,
+  validationAction: null,
+  optionsEjson: "{}",
+  optionsCut: false,
+  viewOn: null,
+  pipelineEjson: null,
+  pipelineCut: false,
+  unavailable: [{ part: "indexUsage", refused: true, message: "not authorized" }],
+};
+
+test("structure_view: Alt+2 shows the structure, Alt+1 the documents again", async () => {
+  useChrome.setState({ tableViews: {} });
+  vi.mocked(ipc.collectionInfo).mockResolvedValue(structureInfo);
+  await setup();
+  const tabs = screen.getByRole("tablist", { name: strings.grid.view.label });
+  const [data, structure] = within(tabs).getAllByRole("tab");
+  expect(data).toHaveAttribute("aria-selected", "true");
+  expect(structure).toHaveAttribute("aria-keyshortcuts", "Alt+2");
+  press({ code: "Digit2", key: "2", altKey: true });
+  const table = await screen.findByRole("table", { name: C.indexes.table });
+  expect(ipc.collectionInfo).toHaveBeenCalledExactlyOnceWith("w1", orders);
+  expect(table).toHaveTextContent("_id_");
+  expect(screen.getByText(C.indexes.usageRefused)).toBeInTheDocument();
+  expect(structure).toHaveAttribute("aria-selected", "true");
+  // Read only: no query bar, no grid, no page controls, no edit button.
+  expect(screen.queryByTestId("grid")).toBeNull();
+  expect(screen.queryByTestId("footer-range")).toBeNull();
+  expect(screen.queryByRole("button", { name: strings.grid.next })).toBeNull();
+  // The toolbar's Reload reads the structure again, not the page.
+  const pages = vi.mocked(ipc.documentsPage).mock.calls.length;
+  act(() => useChrome.getState().requestReload("t1"));
+  await waitFor(() => expect(ipc.collectionInfo).toHaveBeenCalledTimes(2));
+  expect(ipc.documentsPage).toHaveBeenCalledTimes(pages);
+  // Back to the documents: the page is still there, nothing was cancelled.
+  press({ code: "Digit1", key: "1", altKey: true });
+  await waitFor(() => expect(grid?.data.rows).toBe(two.rows));
+  expect(ipc.documentsCancel).not.toHaveBeenCalled();
+  useChrome.setState({ tableViews: {} });
+});
+
+test("the sidebar's Open structure shows the structure of the tab", async () => {
+  useChrome.setState({ tableViews: {} });
+  vi.mocked(ipc.collectionInfo).mockResolvedValue(structureInfo);
+  await setup();
+  act(() => useChrome.getState().setTableView("t1", "structure"));
+  await screen.findByRole("table", { name: C.indexes.table });
+  // Alt+3 (a table's Index view) shows the structure too: the indexes are there.
+  act(() => useChrome.getState().setTableView("t1", "index"));
+  expect(screen.getByRole("table", { name: C.indexes.table })).toBeInTheDocument();
+  // Arrows move along the switch.
+  const [data, structure] = within(screen.getByRole("tablist", { name: strings.grid.view.label })).getAllByRole("tab");
+  structure.focus();
+  await userEvent.keyboard("{ArrowLeft}");
+  expect(data).toHaveAttribute("aria-selected", "true");
+  expect(data).toHaveFocus();
+  useChrome.setState({ tableViews: {} });
 });

@@ -62,6 +62,7 @@ use crate::driver::processes::{
 };
 use crate::driver::meta::TableInfo;
 use crate::driver::mongo::bson_value::DocFormat;
+use crate::driver::mongo::info::{CollectionInfo, DbStats};
 use crate::driver::mongo::query::{DocumentPage, DocumentQuery};
 use crate::driver::query::{
     Filter, FilterCombine, Statement, TablePage, WherePreview, build_filtered_count, build_page,
@@ -3158,6 +3159,15 @@ impl Drop for EndDocRead<'_> {
     }
 }
 
+/// The cancel scope of a database's own reads ([`SessionManager::database_stats`]): the
+/// database with an empty name, which no collection has.
+pub fn database_scope(database: &str) -> ObjectRef {
+    ObjectRef {
+        schema: Some(database.to_string()),
+        name: String::new(),
+    }
+}
+
 /// Ends a cancel loop of [`SessionManager::documents_cancel`].
 struct EndDocCancel<'a> {
     reads: &'a DocReads,
@@ -3294,8 +3304,37 @@ impl SessionManager {
         .await
     }
 
+    /// The structure of the collection or view `obj` (indexes, validation, options or view
+    /// definition, statistics; see [`DocumentSession::collection_info`]). One of the
+    /// collection's reads: [`Self::documents_cancel`] of `obj` stops it, so does closing
+    /// the workspace (its session is closed).
+    pub async fn collection_info(
+        &self,
+        workspace_id: &str,
+        obj: &ObjectRef,
+    ) -> AppResult<CollectionInfo> {
+        self.document_read(workspace_id, obj, |docs| async move {
+            docs.collection_info(obj).await
+        })
+        .await
+    }
+
+    /// The statistics of `database`; `None` when the server refuses them to the account.
+    /// [`Self::documents_cancel`] of [`database_scope`] stops it.
+    pub async fn database_stats(
+        &self,
+        workspace_id: &str,
+        database: &str,
+    ) -> AppResult<Option<DbStats>> {
+        let scope = database_scope(database);
+        self.document_read(workspace_id, &scope, |docs| async move {
+            docs.database_stats(database).await
+        })
+        .await
+    }
+
     /// Cancels the document reads in flight on `obj` (pages, counts, samples, document
-    /// loads): they reject with `Cancelled`. No-op when there is none. Same contract as
+    /// loads, the structure): they reject with `Cancelled`. No-op when there is none. Same contract as
     /// [`Self::cancel`]: the reads are marked first (one that has not started will not),
     /// then the driver cancel is sent and re-sent until they returned ([`resend_cancel`]):
     /// `Ok(())` once they did; when one still runs at [`CANCEL_TIMEOUT`], the last
@@ -6171,7 +6210,7 @@ mod tests {
                 self.signals
                     .lock()
                     .unwrap()
-                    .entry(obj.name.clone())
+                    .entry(format!("{:?}/{}", obj.schema, obj.name))
                     .or_default()
                     .clone()
             }
@@ -6246,6 +6285,26 @@ mod tests {
                     // Not `Cancelled`: the manager is the one that says so.
                     _ = interrupted => Err(AppError::new(ErrorKind::Query, "operation was interrupted")),
                     _ = tokio::time::sleep(self.hold) => Ok(empty_page()),
+                }
+            }
+
+            async fn collection_info(&self, obj: &ObjectRef) -> AppResult<CollectionInfo> {
+                let signal = self.signal(obj);
+                let interrupted = signal.notified();
+                self.started.fetch_add(1, Ordering::SeqCst);
+                tokio::select! {
+                    _ = interrupted => Err(AppError::new(ErrorKind::Query, "operation was interrupted")),
+                    _ = tokio::time::sleep(self.hold) => Err(AppError::new(ErrorKind::NotFound, "done")),
+                }
+            }
+
+            async fn database_stats(&self, db: &str) -> AppResult<Option<DbStats>> {
+                let signal = self.signal(&database_scope(db));
+                let interrupted = signal.notified();
+                self.started.fetch_add(1, Ordering::SeqCst);
+                tokio::select! {
+                    _ = interrupted => Err(AppError::new(ErrorKind::Query, "operation was interrupted")),
+                    _ = tokio::time::sleep(self.hold) => Ok(None),
                 }
             }
 
@@ -6409,6 +6468,43 @@ mod tests {
             assert_eq!(first.await.unwrap().unwrap(), empty_page());
         }
 
+        /// The structure of a collection is one of its reads (closing its tab cancels it);
+        /// a database's statistics have their own scope, apart from every collection.
+        #[tokio::test(start_paused = true)]
+        async fn structure_reads_stop_with_their_collection_or_database() {
+            let fx = fixture();
+            let stub = insert(&fx, "w", Duration::from_secs(600), true);
+            let mgr = fx.mgr.clone();
+            let info = tokio::spawn(async move { mgr.collection_info("w", &coll("a")).await });
+            let mgr = fx.mgr.clone();
+            let stats = tokio::spawn(async move { mgr.database_stats("w", "db").await });
+            let page = page_of(&fx, "w", "b");
+            wait_started(&stub, 3).await;
+            fx.mgr.documents_cancel("w", &coll("a")).await.unwrap();
+            let e = info.await.unwrap().unwrap_err();
+            assert_eq!(
+                (e.kind, e.message.as_str()),
+                (ErrorKind::Cancelled, "query cancelled")
+            );
+            assert!(!stats.is_finished() && !page.is_finished());
+            fx.mgr
+                .documents_cancel("w", &database_scope("db"))
+                .await
+                .unwrap();
+            assert_eq!(
+                stats.await.unwrap().unwrap_err().kind,
+                ErrorKind::Cancelled
+            );
+            assert!(
+                !page.is_finished(),
+                "a collection's reads are not the database's"
+            );
+            fx.mgr.documents_cancel("w", &coll("b")).await.unwrap();
+            assert_eq!(page.await.unwrap().unwrap_err().kind, ErrorKind::Cancelled);
+            assert!(fx.mgr.doc_reads.lock().is_empty());
+            assert_eq!(database_scope("db").name, "", "no collection has this name");
+        }
+
         #[tokio::test]
         async fn document_reads_need_a_document_session() {
             let fx = fixture();
@@ -6423,6 +6519,8 @@ mod tests {
                     .document_get(ws, &obj, "1", DocFormat::Shell)
                     .await
                     .err(),
+                fx.mgr.collection_info(ws, &obj).await.err(),
+                fx.mgr.database_stats(ws, "db").await.err(),
             ];
             for e in errors {
                 let e = e.expect("refused");

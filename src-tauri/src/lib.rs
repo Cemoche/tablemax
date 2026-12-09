@@ -168,6 +168,8 @@ pub fn run() {
             commands::documents_fields,
             commands::document_get,
             commands::documents_cancel,
+            commands::collection_info,
+            commands::database_stats,
             commands::table_info,
             commands::table_ddl,
             commands::changes_preview,

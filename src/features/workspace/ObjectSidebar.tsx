@@ -5,10 +5,11 @@ import { toAppError } from "../../lib/errors";
 import * as ipc from "../../lib/ipc";
 import { firstRowsSql } from "../../lib/sqlIdent";
 import { strings } from "../../lib/strings";
-import { tipIfCut } from "../../lib/tooltip";
+import { tip, tipIfCut } from "../../lib/tooltip";
 import type { ColumnInfo, DbObject, DbRoutine } from "../../lib/types";
 import { useCatalog } from "../../stores/catalog";
 import { useChrome, useOnRequest } from "../../stores/chrome";
+import { useFlags } from "../../stores/flags";
 import { useSettings } from "../../stores/settings";
 import { useSidebar } from "../../stores/sidebar";
 import { type Workspace, capabilitiesOf, sqlDialect, useWorkspaces } from "../../stores/workspaces";
@@ -16,6 +17,7 @@ import { ContextMenu, type MenuAnchor, type MenuItem, restoreFocusOnClose } from
 import { ObjectIcon } from "../sidebar/ObjectIcon";
 import { SidebarSearch, nameMatches } from "../sidebar/SidebarSearch";
 import { copyText } from "../sidebar/sqlActions";
+import { collectionTipText, useStatsTip } from "../documents/statsTip";
 import { type TreeApi, treeRowHeight, useVirtualTree } from "../sidebar/virtualTree";
 
 export { type TreeApi, treeRowHeight };
@@ -98,6 +100,7 @@ export function ObjectSidebar({ workspace }: { workspace: Workspace }) {
   );
   const fontSize = useSettings((s) => s.settings.dataFontSize);
   const rowHeight = treeRowHeight(fontSize);
+  const objectTip = useObjectStatsTip(workspace);
 
   // The toolbar's Reload (Mod+R) and the footer's Refresh reload the lists; they rebuild
   // the catalog themselves.
@@ -396,6 +399,7 @@ export function ObjectSidebar({ workspace }: { workspace: Workspace }) {
           setSelected(entryKey(entry));
           setMenu({ entry, anchor, row });
         }}
+        objectTip={objectTip}
       />
       {menu && (
         <ContextMenu
@@ -413,6 +417,47 @@ export function ObjectSidebar({ workspace }: { workspace: Workspace }) {
   );
 }
 
+/** The statistics tooltip of a tree's objects (document collections and views). */
+interface ObjectTip {
+  label: (object: DbObject) => string;
+  enter: (object: DbObject) => void;
+  leave: (object: DbObject) => void;
+}
+
+/**
+ * A document workspace's collections and views show their statistics in their tooltip (the
+ * Structure tab's numbers without opening a tab), read when the pointer rests on the row
+ * (`useStatsTip`: after the tooltip's delay, one read at a time, kept briefly). Leaving the
+ * row cancels the read, unless a tab of that collection is open: the cancel of a
+ * collection's reads would stop its tab's too (that read then ends at its time limit).
+ * Nothing without the `mongodb` flag and the documents capability.
+ */
+function useObjectStatsTip(workspace: Workspace): ObjectTip | undefined {
+  const mongodb = useFlags((f) => f.mongodb);
+  const tips = useStatsTip();
+  const { id } = workspace;
+  if (!mongodb || !capabilitiesOf(workspace).documents) return undefined;
+  const key = (o: DbObject) => JSON.stringify([id, o.schema, o.name]);
+  return {
+    label: (o) => `${o.name}\n${tips.text(key(o)) ?? strings.collectionStructure.tip.loading}`,
+    enter: (o) => {
+      const object = { schema: o.schema, name: o.name };
+      tips.enter(
+        key(o),
+        () => ipc.collectionInfo(id, object).then(collectionTipText),
+        () => {
+          const ws = useWorkspaces.getState().workspaces.find((w) => w.id === id);
+          const open = ws?.tabs.some(
+            (t) => t.kind === "table" && t.object.schema === o.schema && t.object.name === o.name,
+          );
+          if (!open) void ipc.documentsCancel(id, object).catch(() => {});
+        },
+      );
+    },
+    leave: (o) => tips.leave(key(o)),
+  };
+}
+
 interface TreeProps {
   apiRef: RefObject<TreeApi | null>;
   rows: Row[];
@@ -428,6 +473,8 @@ interface TreeProps {
    */
   onSelect: (entry: Entry, permanent: boolean) => void;
   onMenu: (entry: Entry, anchor: MenuAnchor, row: number) => void;
+  /** Objects' tooltips with their statistics; without it, the name when it is cut. */
+  objectTip?: ObjectTip;
 }
 
 /** Level, set size, position and parent row of each row (the tree is virtualized). */
@@ -483,7 +530,7 @@ const isChild = (r: Row | undefined) => r?.type === "column" || r?.type === "col
  * stop (roving tabindex); Up / Down, Home / End, Right (expand, then first child), Left
  * (collapse, or back to the section), Enter (open), Space (preview), Shift+F10 (menu).
  */
-function Tree({ apiRef, rows, rowHeight, fontSize, selectedKey, onToggle, onToggleObject, onSelect, onMenu }: TreeProps) {
+function Tree({ apiRef, rows, rowHeight, fontSize, selectedKey, onToggle, onToggleObject, onSelect, onMenu, objectTip }: TreeProps) {
   const meta = useMemo(() => rowMeta(rows), [rows]);
   const { scroller, indices, focusRow, moveFocus, rowProps, onScroll, height } = useVirtualTree({
     apiRef,
@@ -609,13 +656,22 @@ function Tree({ apiRef, rows, rowHeight, fontSize, selectedKey, onToggle, onTogg
     }
     const name = entryName(row);
     const selected = selectedKey === entryKey(row);
+    const stats = row.type === "object" ? objectTip : undefined;
     return (
       <div
         key={rowKey(row)}
         {...common}
         aria-label={name}
         aria-selected={selected}
-        {...tipIfCut(name)}
+        {...(stats && row.type === "object" ? tip(stats.label(row.object)) : tipIfCut(name))}
+        onPointerEnter={stats && row.type === "object" ? () => stats.enter(row.object) : undefined}
+        onPointerLeave={stats && row.type === "object" ? () => stats.leave(row.object) : undefined}
+        // The tree's own focus tracking (`rowProps`) first, then the tooltip's read.
+        onFocus={() => {
+          common.onFocus();
+          if (stats && row.type === "object") stats.enter(row.object);
+        }}
+        onBlur={stats && row.type === "object" ? () => stats.leave(row.object) : undefined}
         data-object-row={row.type === "object" ? name : undefined}
         onClick={() => onSelect(row, false)}
         onDoubleClick={(e) => {

@@ -2,14 +2,18 @@ import { ChevronDown, Plus } from "lucide-react";
 import { useRef, useState } from "react";
 import { useEffectiveShortcut } from "../../lib/keymap";
 import { formatShortcut } from "../../lib/platform";
+import * as ipc from "../../lib/ipc";
 import { strings } from "../../lib/strings";
 import { tip } from "../../lib/tooltip";
 import { useCatalog } from "../../stores/catalog";
 import { useChrome } from "../../stores/chrome";
-import { type Workspace, useQueryTabKind, useWorkspaces } from "../../stores/workspaces";
+import { useFlags } from "../../stores/flags";
+import { type Workspace, capabilitiesOf, useQueryTabKind, useWorkspaces } from "../../stores/workspaces";
+import { databaseTipText, useStatsTip } from "../documents/statsTip";
 import { ContextMenu, type MenuAnchor, restoreFocusOnClose } from "./ContextMenu";
 
 const S = strings.sidebar;
+const T = strings.collectionStructure.tip;
 
 const iconButton =
   "flex h-6.5 w-7 items-center justify-center text-icon outline-none hover:bg-seg-sel disabled:text-icon-dim focus-visible:focus-ring-inset";
@@ -18,6 +22,30 @@ const iconButton =
 export function refreshSidebar(ws: Workspace) {
   useChrome.getState().requestReload(ws.id);
   void useCatalog.getState().refreshCatalog(ws.id, ws.currentSchema);
+}
+
+/**
+ * A document workspace's database picker shows the selected database's statistics in its
+ * tooltip, read when the pointer rests on it (`useStatsTip`) and cancelled when it leaves
+ * (the database's reads are its own: no tab shares them). Nothing without the `mongodb`
+ * flag and the documents capability.
+ */
+function useDatabaseStatsTip(workspace: Workspace) {
+  const mongodb = useFlags((f) => f.mongodb);
+  const tips = useStatsTip();
+  const { id, currentSchema: db } = workspace;
+  if (!mongodb || !capabilitiesOf(workspace).documents || !db) return undefined;
+  const key = JSON.stringify([id, db]);
+  return {
+    label: `${T.database(db)}\n${tips.text(key) ?? T.loading}`,
+    enter: () =>
+      tips.enter(
+        key,
+        () => ipc.databaseStats(id, db).then(databaseTipText),
+        () => void ipc.documentsCancel(id, { schema: db, name: "" }).catch(() => {}),
+      ),
+    leave: () => tips.leave(key),
+  };
 }
 
 /**
@@ -35,6 +63,7 @@ export function SidebarFooter({ workspace, schemaPicker = true }: { workspace: W
   const more = useRef<HTMLButtonElement>(null);
   const newQuery = () => useWorkspaces.getState().openQueryTab(workspace.id);
   const newQueryKey = formatShortcut(useEffectiveShortcut("query.new"));
+  const dbTip = useDatabaseStatsTip(workspace);
 
   return (
     <div className="flex h-10 shrink-0 items-center gap-1.5 border-t border-sep px-2">
@@ -63,7 +92,11 @@ export function SidebarFooter({ workspace, schemaPicker = true }: { workspace: W
       {schemaPicker && (
         <select
           aria-label={S.schema}
-          {...tip(S.schema)}
+          {...tip(dbTip?.label ?? S.schema)}
+          onPointerEnter={dbTip?.enter}
+          onPointerLeave={dbTip?.leave}
+          onFocus={dbTip?.enter}
+          onBlur={dbTip?.leave}
           value={workspace.currentSchema ?? ""}
           disabled={workspace.schemas.length === 0}
           onChange={(e) => setSchema(workspace.id, e.target.value)}
