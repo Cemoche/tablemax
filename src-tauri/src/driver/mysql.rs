@@ -75,8 +75,9 @@
 //! binary protocol, decoded differently (dates, floats, YEAR). Instead the values are bound
 //! into session variables (`SET @__tablemax_p1 = ?, ..` through `exec`, so they never enter
 //! the SQL text), then the statement runs with SQL-level `PREPARE` / `EXECUTE .. USING`,
-//! whose rows come back in the text protocol like `execute`. Statement and variables are
-//! cleared afterwards.
+//! whose rows come back in the text protocol like `execute`. Variables and statement are
+//! cleared afterwards in one round trip, once a cancel of the statement has settled (a late
+//! `KILL QUERY` would otherwise interrupt the cleanup and leave the values set).
 //!
 //! Counted direct connection (`ConnectParams::counted_route`, #112): mysql_async cannot be
 //! given a stream, so each connection (session, `KILL QUERY`, `Prefer` retry) dials a
@@ -102,6 +103,7 @@ use mysql_async::{
     Value,
 };
 
+use super::cancel::StatementCancel;
 use super::catalog::{Catalog, CatalogColumn, DbRoutine, RoutineKind, group_rows};
 use super::dml::{self, ApplyOutcome};
 use super::meta::{
@@ -130,6 +132,11 @@ const HIDDEN_SCHEMAS: [&str; 4] = ["mysql", "information_schema", "performance_s
 /// Session variable holding the SQL of a parameterized statement, and the statement name.
 const SQL_VAR: &str = "@__tablemax_sql";
 const STMT_NAME: &str = "__tablemax_q";
+/// The session variables holding the `n` bound values of a parameterized statement.
+fn param_vars(n: usize) -> Vec<String> {
+    (1..=n).map(|i| format!("@__tablemax_p{i}")).collect()
+}
+
 /// Session variable keeping the session's `innodb_lock_wait_timeout` during `apply`.
 const LOCK_WAIT_VAR: &str = "@__tablemax_lock_wait";
 
@@ -1828,16 +1835,19 @@ impl MySession {
     }
 
     async fn run(&self, sql: &str) -> AppResult<(Option<ResultSet>, u64)> {
-        self.run_bound(sql, &[], false).await
+        self.run_bound(sql, &[], false, None).await
     }
 
     /// Runs one statement (with its bound parameters) under the connection lock.
     /// Returns (result set, rows affected); `full` keeps text and JSON values whole.
+    /// `cancel` is armed while this statement holds the lock, before anything of it runs,
+    /// and disarmed (its `KILL QUERY`s ended) before the cleanup that follows it.
     async fn run_bound(
         &self,
         sql: &str,
         params: &[SqlParam],
         full: bool,
+        cancel: Option<&StatementCancel>,
     ) -> AppResult<(Option<ResultSet>, u64)> {
         if self.lost.load(Ordering::SeqCst) {
             return Err(Self::gone());
@@ -1860,20 +1870,33 @@ impl MySession {
         if self.mariadb && !keeps_json_cache(sql, inner.modes) {
             inner.json_cache.clear();
         }
+        if let Some(cancel) = cancel {
+            cancel.arm(self.canceller.clone())?;
+        }
         let my_seq = self.canceller.seq.fetch_add(1, Ordering::SeqCst) + 1;
         self.canceller.running.store(true, Ordering::SeqCst);
-        let out = if params.is_empty() {
-            Self::run_on(conn, &mut inner.json_cache, self.mariadb, sql, full).await
+        let (out, prepared) = if params.is_empty() {
+            (
+                Self::run_on(conn, &mut inner.json_cache, self.mariadb, sql, full).await,
+                false,
+            )
         } else {
             Self::run_prepared(conn, &mut inner.json_cache, self.mariadb, sql, params, full).await
         };
+        if let Some(cancel) = cancel {
+            cancel.disarm().await;
+        }
         self.canceller.running.store(false, Ordering::SeqCst);
-        // Before the re-read below: a KILL still in flight would otherwise hit it.
+        // Settled before the cleanup and the re-read below: a KILL still in flight would
+        // otherwise hit them (and could leave the bound values set).
         let was_cancelled = self.canceller.delivered(my_seq).await;
+        let link_lost = matches!(&out, Err(e) if e.kind == ErrorKind::ConnectionLost);
+        if !params.is_empty() && !link_lost {
+            Self::clear_prepared(conn, params.len(), prepared).await;
+        }
         // After EVERY statement, success or error: a prepared, comment-wrapped or
         // dynamically built statement can change sql_mode or the client charset without
         // any keyword to spot. One cheap round trip.
-        let link_lost = matches!(&out, Err(e) if e.kind == ErrorKind::ConnectionLost);
         if !link_lost {
             let reread = read_session_modes(conn).await;
             // A link lost now only ends the session (the next call reports it): the
@@ -1899,7 +1922,8 @@ impl MySession {
     }
 
     /// `sql` with `?` placeholders: values bound into session variables, then
-    /// `PREPARE` / `EXECUTE .. USING` (text-protocol rows, see the module docs).
+    /// `PREPARE` / `EXECUTE .. USING` (text-protocol rows, see the module docs). Also
+    /// returns whether the statement was prepared; [`Self::clear_prepared`] clears both.
     async fn run_prepared(
         conn: &mut Conn,
         json_cache: &mut HashMap<(String, String), HashSet<String>>,
@@ -1907,10 +1931,8 @@ impl MySession {
         sql: &str,
         params: &[SqlParam],
         full: bool,
-    ) -> AppResult<(Option<ResultSet>, u64)> {
-        let vars: Vec<String> = (1..=params.len())
-            .map(|i| format!("@__tablemax_p{i}"))
-            .collect();
+    ) -> (AppResult<(Option<ResultSet>, u64)>, bool) {
+        let vars = param_vars(params.len());
         let mut set = format!("SET {SQL_VAR} = ?");
         let mut values = vec![Value::Bytes(sql.as_bytes().to_vec())];
         for (var, p) in vars.iter().zip(params) {
@@ -1926,30 +1948,43 @@ impl MySession {
             }
         }
         let live = |e: MyError| map_err(&e, true);
-        let mut out = conn.exec_drop(set, values).await.map_err(live);
-        if out.is_ok() {
-            out = conn
-                .query_drop(format!("PREPARE {STMT_NAME} FROM {SQL_VAR}"))
-                .await
-                .map_err(live);
+        if let Err(e) = conn.exec_drop(set, values).await {
+            return (Err(live(e)), false);
         }
-        let result = match out {
-            Ok(()) => {
-                let exec = format!("EXECUTE {STMT_NAME} USING {}", vars.join(", "));
-                Self::run_on(conn, json_cache, mariadb, &exec, full).await
-            }
-            Err(e) => Err(e),
-        };
-        // Best effort: neither the statement nor the values (user data) outlive the call.
-        let _ = conn
-            .query_drop(format!("DEALLOCATE PREPARE {STMT_NAME}"))
-            .await;
+        if let Err(e) = conn
+            .query_drop(format!("PREPARE {STMT_NAME} FROM {SQL_VAR}"))
+            .await
+        {
+            return (Err(live(e)), false);
+        }
+        let exec = format!("EXECUTE {STMT_NAME} USING {}", vars.join(", "));
+        (
+            Self::run_on(conn, json_cache, mariadb, &exec, full).await,
+            true,
+        )
+    }
+
+    /// Neither the bound values (user data) nor the statement outlive a [`Self::run_prepared`]:
+    /// cleared in one round trip (the variables first: a failed `DEALLOCATE` cannot skip
+    /// them). `run_bound` runs it once the statement's cancel settled, so no `KILL QUERY`
+    /// is aimed at it (`apply` after each statement of its transaction); retried once for
+    /// one that still landed. Best effort.
+    async fn clear_prepared(conn: &mut Conn, params: usize, prepared: bool) {
         let clear: Vec<String> = std::iter::once(SQL_VAR.to_string())
-            .chain(vars)
+            .chain(param_vars(params))
             .map(|v| format!("{v} = NULL"))
             .collect();
-        let _ = conn.query_drop(format!("SET {}", clear.join(", "))).await;
-        result
+        let mut sql = format!("SET {}", clear.join(", "));
+        if prepared {
+            sql.push_str(&format!("; DEALLOCATE PREPARE {STMT_NAME}"));
+        }
+        for _ in 0..2 {
+            match conn.query_drop(sql.as_str()).await {
+                Ok(()) => return,
+                Err(e) if map_err(&e, true).kind == ErrorKind::ConnectionLost => return,
+                Err(_) => {}
+            }
+        }
     }
 
     async fn run_on(
@@ -2065,9 +2100,14 @@ impl MySession {
         ))
     }
 
-    /// `query` / `query_full`; `full` keeps text and JSON values whole.
-    async fn query_with(&self, stmt: &Statement, full: bool) -> AppResult<ResultSet> {
-        let (rs, _) = self.run_bound(&stmt.sql, &stmt.params, full).await?;
+    /// `query` / `query_full` / `query_cancellable`; `full` keeps text and JSON values whole.
+    async fn query_with(
+        &self,
+        stmt: &Statement,
+        full: bool,
+        cancel: Option<&StatementCancel>,
+    ) -> AppResult<ResultSet> {
+        let (rs, _) = self.run_bound(&stmt.sql, &stmt.params, full, cancel).await?;
         Ok(rs.unwrap_or(ResultSet {
             columns: vec![],
             rows: vec![],
@@ -2131,7 +2171,7 @@ impl MySession {
             let mut result = if stmt.params.is_empty() {
                 Self::run_on(conn, json_cache, self.mariadb, &stmt.sql, false).await
             } else {
-                Self::run_prepared(
+                let (out, prepared) = Self::run_prepared(
                     conn,
                     json_cache,
                     self.mariadb,
@@ -2139,7 +2179,11 @@ impl MySession {
                     &stmt.params,
                     false,
                 )
-                .await
+                .await;
+                if !matches!(&out, Err(e) if e.kind == ErrorKind::ConnectionLost) {
+                    Self::clear_prepared(conn, stmt.params.len(), prepared).await;
+                }
+                out
             }
             .map(|(_, n)| n);
             if self.canceller.requested_seq.load(Ordering::SeqCst) == my_seq {
@@ -2626,11 +2670,19 @@ impl Session for MySession {
     }
 
     async fn query(&self, stmt: &Statement) -> AppResult<ResultSet> {
-        self.query_with(stmt, false).await
+        self.query_with(stmt, false, None).await
     }
 
     async fn query_full(&self, stmt: &Statement) -> AppResult<ResultSet> {
-        self.query_with(stmt, true).await
+        self.query_with(stmt, true, None).await
+    }
+
+    async fn query_cancellable(
+        &self,
+        stmt: &Statement,
+        cancel: &StatementCancel,
+    ) -> AppResult<ResultSet> {
+        self.query_with(stmt, false, Some(cancel)).await
     }
 
     async fn apply(&self, stmts: &[Statement], expect_one: &[bool]) -> AppResult<ApplyOutcome> {

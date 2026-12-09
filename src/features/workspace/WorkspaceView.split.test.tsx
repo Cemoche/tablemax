@@ -14,7 +14,7 @@ import { restoreSession, snapshot } from "../../stores/session";
 import { DEFAULT_SETTINGS, useSettings } from "../../stores/settings";
 import { type Tab, type Workspace, sqlCapabilities, useWorkspaces } from "../../stores/workspaces";
 import { tableInfo } from "../../test/tableInfo";
-import type { Catalog, ConnectionConfig } from "../../lib/types";
+import type { Catalog, ConnectionConfig, WorkspaceInfo } from "../../lib/types";
 import { useModalFocus } from "../../lib/useModalFocus";
 import { useConnections } from "../../stores/connections";
 import { AppToolbar } from "../chrome/AppToolbar";
@@ -1335,4 +1335,39 @@ test("a split restored on first paint is not announced; only a change of layout 
   const region = document.querySelector("[data-split-announce]") as HTMLElement;
   expect(region).toHaveAttribute("aria-live", "polite");
   expect(region).toHaveClass("sr-only");
+});
+
+test("reconnect_recovers_both_panes (#123): one Reconnect, both panes load their tabs again, the split kept", async () => {
+  setup();
+  await gridsReady();
+  const loads = vi.mocked(ipc.tablePage).mock.calls.length;
+  let done!: (v: WorkspaceInfo) => void;
+  vi.mocked(ipc.workspaceReconnect).mockReturnValue(new Promise((r) => (done = r)));
+  vi.mocked(ipc.schemasList).mockResolvedValue(["public"]);
+  let reconnecting!: Promise<void>;
+  act(() => {
+    reconnecting = useWorkspaces.getState().reconnectWorkspace("w1");
+  });
+  // One "Connecting…" for the workspace; neither pane shows a stale grid meanwhile.
+  expect(screen.getAllByText(strings.session.connecting)).toHaveLength(1);
+  expect(screen.queryAllByTestId("grid")).toHaveLength(0);
+  const info: WorkspaceInfo = {
+    workspaceId: "w1",
+    connectionId: "c1",
+    dialect: "postgres",
+    serverVersion: "16",
+    database: null,
+    capabilities: sqlCapabilities("postgres"),
+  };
+  await act(async () => {
+    done(info);
+    await reconnecting;
+  });
+  await gridsReady();
+  expect(vi.mocked(ipc.tablePage).mock.calls.length).toBeGreaterThanOrEqual(loads + 2);
+  expect(paneGroups()).toEqual([left(), right()]);
+  expect(within(left()).getByRole("tabpanel", { name: "users" })).toBeInTheDocument();
+  expect(within(right()).getByRole("tabpanel", { name: "orders" })).toBeInTheDocument();
+  expect(current().split).toEqual(ws().split);
+  expect(current().tabs.find((t) => t.id === "t2")?.pane).toBe(1);
 });
