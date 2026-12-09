@@ -11,6 +11,15 @@
 //! session reached (`CancelToken::cancel_query_raw`; not a new resolution, which could pick
 //! another server behind round-robin DNS). No listener is involved.
 //!
+//! Cancel requests (#45): the server reads one on a connection of its own, signals the
+//! backend, then closes that connection. `cancel()` returns only once it has closed
+//! ([`UntilClosed`], what libpq's `PQcancel` waits for too): a request still on its way when
+//! `cancel()` returned would cancel whatever the session runs next (a grid commit). Every
+//! TCP route opens the cancel's stream in the driver ([`CancelTo`]): the counted one to the
+//! address the session reached, a dialled one (an SSH tunnel's local end) to that address,
+//! an uncounted direct one to its host resolved again. A Unix socket keeps tokio-postgres'
+//! own `cancel_query`, which returns once the request is written.
+//!
 //! The `Client` is `&self`-usable: every call clones its handle out of a slot (a std mutex
 //! held only for the clone), so `canceller()` works while `execute` is in flight. The
 //! connection future runs on a tokio task; when it ends the session is flagged lost so
@@ -50,10 +59,14 @@
 //! `dml::apply_lock_timeout_secs`), each statement through `execute_raw` (its row count),
 //! then `COMMIT` (or `ROLLBACK`). The `Client` pipelines concurrent calls on one
 //! connection, so a page fetch issued meanwhile would run inside the transaction: every
-//! call takes `gate` shared, `apply` takes it exclusive for the whole transaction.
+//! call takes `gate` shared, `apply` takes it exclusive for the whole transaction. So does
+//! `query_cancellable`, while its cancel is armed: the cancel request reaches the server
+//! for the backend, not for a statement, and must only meet that query.
 
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, ready};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -63,6 +76,7 @@ use tokio_postgres::error::SqlState;
 use tokio_postgres::tls::MakeTlsConnect;
 use tokio_postgres::types::{ToSql, Type};
 use tokio_postgres::{CancelToken, Client, Config, NoTls, SimpleQueryMessage, Socket};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio_postgres_rustls::MakeRustlsConnect;
 
@@ -72,6 +86,7 @@ use super::meta::{
     ColumnInfo, ForeignKeyInfo, IndexInfo, TableInfo, derive_row_key, non_null_default,
     object_not_found,
 };
+use super::cancel::StatementCancel;
 use super::query::{SqlParam, Statement};
 use super::sql::qualified;
 use super::tls::{SslMode, rustls_client_config_async};
@@ -93,8 +108,8 @@ struct PgSession {
     cancel: CancelToken,
     /// The connector the session was opened with (`None` = `NoTls`), reused to cancel.
     tls: Option<MakeRustlsConnect>,
-    /// Set when the connection's bytes are counted: cancels are counted too.
-    route: Option<CountedCancel>,
+    /// Where cancel requests go.
+    cancel_to: CancelTo,
     lost: Arc<AtomicBool>,
     conn_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     version: String,
@@ -105,7 +120,77 @@ struct PgSession {
 struct PgCanceller {
     token: CancelToken,
     tls: Option<MakeRustlsConnect>,
-    route: Option<CountedCancel>,
+    to: CancelTo,
+}
+
+/// Where a session's cancel requests go (see the module docs).
+#[derive(Clone)]
+enum CancelTo {
+    /// A counted connection: the address the session reached, the request counted too.
+    Counted(CountedCancel),
+    /// The address the session dialled (`ConnectParams::dial`, an SSH tunnel's local end);
+    /// `host` is the TLS name.
+    Dial { host: String, addr: std::net::SocketAddr },
+    /// A direct connection that is not counted (a connection test): `host` resolved again.
+    Resolve { host: String, port: u16 },
+    /// A Unix socket (`host` is a directory): tokio-postgres' own cancel, which does not
+    /// wait for the server.
+    Socket,
+}
+
+/// How long a cancel request may take, connection and server reply included.
+const CANCEL_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// A cancel request's stream. Shutting it down (the last step of `cancel_query_raw`, after
+/// the request is written; with TLS, after the close_notify) also reads until the server
+/// closes the connection, which it does once it has signalled the backend.
+struct UntilClosed<S> {
+    io: S,
+    write_shut: bool,
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for UntilClosed<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.io).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for UntilClosed<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.io).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.io).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        if !self.write_shut {
+            // The request is written and flushed by now: a failure here (the server closed
+            // first) is read below as the close it is.
+            let _ = ready!(Pin::new(&mut self.io).poll_shutdown(cx));
+            self.write_shut = true;
+        }
+        let mut scratch = [0u8; 256];
+        loop {
+            let mut buf = ReadBuf::new(&mut scratch);
+            match ready!(Pin::new(&mut self.io).poll_read(cx, &mut buf)) {
+                Ok(()) if buf.filled().is_empty() => return Poll::Ready(Ok(())),
+                // Whatever the server sent (TLS records): not ours to read.
+                Ok(()) => {}
+                // Reset: closed as well.
+                Err(_) => return Poll::Ready(Ok(())),
+            }
+        }
+    }
 }
 
 /// Where a counted session's cancel requests go: the server address the session itself
@@ -126,25 +211,57 @@ impl CountedCancel {
 #[async_trait]
 impl Canceller for PgCanceller {
     async fn cancel(&self) -> AppResult<()> {
-        let res = match (&self.route, &self.tls) {
-            (Some(cancel), Some(tls)) => {
-                let stream = cancel.stream().await?;
-                let tls = MakeTlsConnect::<Counted<TcpStream>>::make_tls_connect(
-                    &mut tls.clone(),
-                    &cancel.route.host,
-                )
-                .unwrap_or_else(|never| match never {});
+        let request = async {
+            match &self.to {
+                CancelTo::Counted(c) => self.send_on(c.stream().await?, &c.route.host).await,
+                CancelTo::Dial { host, addr } => {
+                    self.send_on(relay::connect_addr(host, *addr).await?, host)
+                        .await
+                }
+                CancelTo::Resolve { host, port } => {
+                    self.send_on(relay::connect_server(host, *port).await?, host)
+                        .await
+                }
+                CancelTo::Socket => {
+                    let sent = match &self.tls {
+                        Some(tls) => self.token.cancel_query(tls.clone()).await,
+                        None => self.token.cancel_query(NoTls).await,
+                    };
+                    sent.map_err(cancel_failed)
+                }
+            }
+        };
+        tokio::time::timeout(CANCEL_REQUEST_TIMEOUT, request)
+            .await
+            .map_err(|_| AppError::new(ErrorKind::Connection, "cancel request timed out"))?
+    }
+}
+
+impl PgCanceller {
+    /// Sends the cancel request on `stream` (TLS as the session negotiated it, `host` the
+    /// server name) and returns once the server has closed it ([`UntilClosed`]).
+    async fn send_on<S>(&self, stream: S, host: &str) -> AppResult<()>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let stream = UntilClosed {
+            io: stream,
+            write_shut: false,
+        };
+        let sent = match &self.tls {
+            Some(tls) => {
+                let tls = MakeTlsConnect::<UntilClosed<S>>::make_tls_connect(&mut tls.clone(), host)
+                    .unwrap_or_else(|never| match never {});
                 self.token.cancel_query_raw(stream, tls).await
             }
-            (Some(cancel), None) => {
-                let stream = cancel.stream().await?;
-                self.token.cancel_query_raw(stream, NoTls).await
-            }
-            (None, Some(tls)) => self.token.cancel_query(tls.clone()).await,
-            (None, None) => self.token.cancel_query(NoTls).await,
+            None => self.token.cancel_query_raw(stream, NoTls).await,
         };
-        res.map_err(|e| AppError::new(ErrorKind::Connection, with_causes(&e)))
+        sent.map_err(cancel_failed)
     }
+}
+
+fn cancel_failed(e: tokio_postgres::Error) -> AppError {
+    AppError::new(ErrorKind::Connection, with_causes(&e))
 }
 
 /// A new TCP connection to `route`'s server, its bytes counted, with the address reached.
@@ -345,14 +462,26 @@ pub async fn connect_postgres(p: &ConnectParams) -> AppResult<Arc<dyn Session>> 
         Ok::<_, AppError>((client, handle, row.get::<_, String>(0), cancel_to))
     })
     .await;
-    let (client, handle, version, cancel_to) =
+    let (client, handle, version, counted_cancel) =
         opened.map_err(|_| AppError::new(ErrorKind::Connection, "connection timed out"))??;
+    let cancel_to = match (counted_cancel, p.dial) {
+        (Some(counted), _) => CancelTo::Counted(counted),
+        (None, Some(addr)) => CancelTo::Dial {
+            host: p.host.clone(),
+            addr,
+        },
+        (None, None) if p.host.starts_with('/') => CancelTo::Socket,
+        (None, None) => CancelTo::Resolve {
+            host: p.host.clone(),
+            port: p.port,
+        },
+    };
     let cancel = client.cancel_token();
     Ok(Arc::new(PgSession {
         client: Mutex::new(Some(Arc::new(client))),
         cancel,
         tls,
-        route: cancel_to,
+        cancel_to,
         lost,
         conn_task: Mutex::new(Some(handle)),
         version,
@@ -381,9 +510,11 @@ impl PgSession {
         }
     }
 
-    /// `full` keeps text and JSON values whole.
+    /// `full` keeps text and JSON values whole. A client-side error is a lost link only
+    /// when the client is closed ([`Self::map_live_err`]), as on the parameterized path.
     async fn run(&self, sql: &str, full: bool) -> AppResult<RunOutcome> {
         let client = self.client()?;
+        let mut parse_err: Option<AppError> = None;
         let types: Option<Vec<(String, Type)>> = match client.prepare(sql).await {
             Ok(stmt) => Some(
                 stmt.columns()
@@ -401,20 +532,33 @@ impl PgSession {
                     return Err(if db.message().contains("multiple commands") {
                         AppError::new(ErrorKind::Invalid, "execute accepts exactly one statement")
                     } else {
-                        map_err(e)
+                        self.map_live_err(e)
                     });
                 }
-                let err = map_err(e);
+                let err = self.map_live_err(e);
                 if matches!(err.kind, ErrorKind::Cancelled | ErrorKind::ConnectionLost) {
                     return Err(err);
                 }
+                parse_err = Some(err);
                 None // fall back to the text protocol alone
             }
+        };
+        // Inside a transaction block the failed `prepare` aborted the transaction, so the
+        // fallback can only answer 25P02 ("current transaction is aborted"): the error
+        // `prepare` met (an unknown table, a typo) is the one to report.
+        let map_err = |e: tokio_postgres::Error| match &parse_err {
+            Some(first) if e.code() == Some(&SqlState::IN_FAILED_SQL_TRANSACTION) => {
+                AppError::new(first.kind, first.message.clone())
+            }
+            _ => map_err(e),
         };
         // Streamed so memory stays bounded by MAX_RESULT_ROWS: rows past the cap are
         // read and discarded (the protocol must be drained to keep the session in sync);
         // a cancel still interrupts the server and surfaces as an error here.
-        let stream = client.simple_query_raw(sql).await.map_err(map_err)?;
+        let stream = client
+            .simple_query_raw(sql)
+            .await
+            .map_err(|e| self.map_live_err(e))?;
         let mut stream = std::pin::pin!(stream);
         let mut rows: Vec<Vec<CellValue>> = Vec::new();
         // The first result set the server describes is kept. A rule can send more for the
@@ -427,7 +571,7 @@ impl PgSession {
         let mut affected = 0u64;
         let mut truncated = false;
         while let Some(m) = stream.next().await {
-            match m.map_err(map_err)? {
+            match m.map_err(|e| self.map_live_err(e))? {
                 SimpleQueryMessage::RowDescription(_) if described.is_some() => later_set = true,
                 SimpleQueryMessage::RowDescription(cols) => {
                     let names: Vec<String> = cols.iter().map(|c| c.name().to_string()).collect();
@@ -558,6 +702,11 @@ impl PgSession {
     /// (no text wrapper).
     async fn query_with(&self, stmt: &Statement, full: bool) -> AppResult<ResultSet> {
         let _gate = self.gate.read().await;
+        self.query_held(stmt, full).await
+    }
+
+    /// [`Self::query_with`] under a gate the caller holds.
+    async fn query_held(&self, stmt: &Statement, full: bool) -> AppResult<ResultSet> {
         if !stmt.params.is_empty() {
             return self.query_bound(stmt, full).await;
         }
@@ -1106,7 +1255,7 @@ impl SessionBase for PgSession {
         Arc::new(PgCanceller {
             token: self.cancel.clone(),
             tls: self.tls.clone(),
-            route: self.route.clone(),
+            to: self.cancel_to.clone(),
         })
     }
 
@@ -1131,6 +1280,7 @@ impl SessionBase for PgSession {
     }
 
     async fn catalog(&self, schema: Option<&str>) -> AppResult<Catalog> {
+        let _gate = self.gate.read().await;
         let schema = schema.unwrap_or("public").to_string();
         // One query; LEFT JOIN keeps column-less tables. Ordered by attnum = definition order.
         let rows = self
@@ -1166,6 +1316,7 @@ impl SessionBase for PgSession {
     }
 
     async fn list_databases(&self) -> AppResult<Vec<String>> {
+        let _gate = self.gate.read().await;
         let rows = self
             .client()?
             .query(
@@ -1191,6 +1342,20 @@ impl Session for PgSession {
 
     async fn query_full(&self, stmt: &Statement) -> AppResult<ResultSet> {
         self.query_with(stmt, true).await
+    }
+
+    /// Takes the gate exclusive, like `apply`: a commit in progress ends first, and no
+    /// other call is pipelined on the connection while the cancel is armed.
+    async fn query_cancellable(
+        &self,
+        stmt: &Statement,
+        cancel: &StatementCancel,
+    ) -> AppResult<ResultSet> {
+        let _gate = self.gate.write().await;
+        cancel.arm(self.canceller())?;
+        let out = self.query_held(stmt, false).await;
+        cancel.disarm().await;
+        out
     }
 
     async fn apply(&self, stmts: &[Statement], expect_one: &[bool]) -> AppResult<ApplyOutcome> {
@@ -1287,6 +1452,7 @@ impl Session for PgSession {
     }
 
     async fn list_routines(&self, schema: Option<&str>) -> AppResult<Vec<DbRoutine>> {
+        let _gate = self.gate.read().await;
         let schema = schema.map(String::from);
         let rows = self
             .client()?
@@ -1316,8 +1482,214 @@ impl Session for PgSession {
             .collect())
     }
 
+    async fn stream_rows(&self, stmt: &Statement, out: super::RowSender) -> AppResult<u64> {
+        self.stream_with(stmt, &out).await
+    }
+
     async fn schema_graph(&self, schema: Option<&str>) -> AppResult<SchemaGraph> {
         self.read_schema_graph(schema.unwrap_or("public")).await
+    }
+}
+
+/// `Session::stream_rows`. Before anything runs: the statement must be a plain read for the
+/// safe-mode classifier, and `prepare` must report its columns (no column, a syntax error or
+/// several statements: refused, nothing executed). Then the reads of `run` (no parameter:
+/// `simple_query_raw`) and of `query_bound` (parameters: the text wrapper through
+/// `query_raw`), without the row cap, every value whole, each batch sent as soon as it is
+/// full. `gate` is held exclusive, like `apply`: nothing is pipelined behind the stream on
+/// the connection, so a cancel request (which targets the backend, not a statement) only
+/// meets it. tokio-postgres reads the socket only as fast as rows are taken, so a reader
+/// that stops makes the server wait instead of filling memory. A reader that goes away
+/// mid-stream: the query is cancelled on the server and what it already sent is read and
+/// dropped, so the next call finds the connection idle, outside any transaction.
+mod stream {
+    use std::pin::Pin;
+
+    use futures_util::{Stream, StreamExt};
+    use tokio_postgres::error::SqlState;
+    use tokio_postgres::types::Type;
+    use tokio_postgres::{Client, SimpleQueryMessage};
+
+    use super::{
+        PgSession, bound, cell_from_text, column_metas, decode_bytea_escape, map_err, text_wrapper,
+    };
+    use crate::driver::query::Statement;
+    use crate::driver::{
+        Dialect, RowBatch, RowBuffer, RowSender, SessionBase, not_a_read, refuse_unless_read,
+        stream_cancelled,
+    };
+    use crate::error::{AppError, AppResult, ErrorKind};
+    use crate::value::{CellValue, bytes_whole, decode_hex};
+
+    /// A value for a file: as [`cell_from_text`] with text and JSON whole, and every byte
+    /// of a `bytea`, in either output format (hex, or `escape` when the session's
+    /// `bytea_output` was changed). A `bytea` that does not decode is refused: a file never
+    /// gets its text in place of the bytes.
+    fn whole_cell(ty: &Type, s: &str) -> AppResult<CellValue> {
+        if *ty != Type::BYTEA {
+            return Ok(cell_from_text(Some(ty), s, true));
+        }
+        match s.strip_prefix("\\x") {
+            Some(hex) => decode_hex(hex),
+            None => decode_bytea_escape(s),
+        }
+        .map(|b| bytes_whole(&b))
+        .ok_or_else(|| AppError::new(ErrorKind::Query, "a bytea value could not be decoded"))
+    }
+
+    /// One row for a file, column `i`'s text from `get(i)` (`None` = NULL).
+    fn whole_row<'a>(
+        types: &[Type],
+        get: impl Fn(usize) -> AppResult<Option<&'a str>>,
+    ) -> AppResult<Vec<CellValue>> {
+        let mut row = Vec::with_capacity(types.len());
+        for (i, ty) in types.iter().enumerate() {
+            row.push(match get(i)? {
+                None => CellValue::Null,
+                Some(s) => whole_cell(ty, s)?,
+            });
+        }
+        Ok(row)
+    }
+
+    /// `prepare` refused several statements (42601, nothing ran).
+    fn multiple_commands(e: &tokio_postgres::Error) -> bool {
+        e.as_db_error().is_some_and(|db| {
+            *db.code() == SqlState::SYNTAX_ERROR && db.message().contains("multiple commands")
+        })
+    }
+
+    impl PgSession {
+        pub(super) async fn stream_with(
+            &self,
+            stmt: &Statement,
+            out: &RowSender,
+        ) -> AppResult<u64> {
+            refuse_unless_read(Dialect::Postgres, &stmt.sql)?;
+            let _gate = self.gate.write().await;
+            // Held until the stream ends: a `close` meanwhile cancels the query first.
+            let client = self.client()?;
+            let prepared = match client.prepare(&stmt.sql).await {
+                Ok(p) => p,
+                Err(e) if multiple_commands(&e) => {
+                    return Err(AppError::new(
+                        ErrorKind::Invalid,
+                        "execute accepts exactly one statement",
+                    ));
+                }
+                Err(e) => return Err(self.map_live_err(e)),
+            };
+            let types: Vec<Type> = prepared
+                .columns()
+                .iter()
+                .map(|c| c.type_().clone())
+                .collect();
+            if types.is_empty() {
+                return Err(not_a_read());
+            }
+            let named: Vec<(String, Type)> = prepared
+                .columns()
+                .iter()
+                .zip(&types)
+                .map(|(c, t)| (c.name().to_string(), t.clone()))
+                .collect();
+            out.send(RowBatch::Columns(column_metas(&named)))
+                .await
+                .map_err(|_| stream_cancelled())?;
+            if stmt.params.is_empty() {
+                self.stream_simple(&client, &stmt.sql, &types, out).await
+            } else {
+                self.stream_bound(&client, stmt, &types, out).await
+            }
+        }
+
+        async fn stream_simple(
+            &self,
+            client: &Client,
+            sql: &str,
+            types: &[Type],
+            out: &RowSender,
+        ) -> AppResult<u64> {
+            let stream = client
+                .simple_query_raw(sql)
+                .await
+                .map_err(|e| self.map_live_err(e))?;
+            let mut stream = std::pin::pin!(stream);
+            let mut buf = RowBuffer::default();
+            while let Some(m) = stream.next().await {
+                let SimpleQueryMessage::Row(r) = m.map_err(|e| self.map_live_err(e))? else {
+                    continue;
+                };
+                let row = match whole_row(types, |i| Ok(r.get(i))) {
+                    Ok(row) => row,
+                    Err(e) => return Err(self.stop_on(stream.as_mut(), e).await),
+                };
+                if let Some(batch) = buf.push(row)
+                    && out.send(batch).await.is_err()
+                {
+                    return Err(self.abandon(stream.as_mut()).await);
+                }
+            }
+            buf.finish(out).await
+        }
+
+        async fn stream_bound(
+            &self,
+            client: &Client,
+            stmt: &Statement,
+            types: &[Type],
+            out: &RowSender,
+        ) -> AppResult<u64> {
+            let stream = client
+                .query_raw(text_wrapper(&stmt.sql, types.len()).as_str(), bound(stmt))
+                .await
+                .map_err(|e| self.map_live_err(e))?;
+            let mut stream = std::pin::pin!(stream);
+            let mut buf = RowBuffer::default();
+            while let Some(row) = stream.next().await {
+                let row = row.map_err(|e| self.map_live_err(e))?;
+                let cells =
+                    match whole_row(types, |i| row.try_get(i).map_err(|e| self.map_live_err(e))) {
+                        Ok(cells) => cells,
+                        Err(e) => return Err(self.stop_on(stream.as_mut(), e).await),
+                    };
+                if let Some(batch) = buf.push(cells)
+                    && out.send(batch).await.is_err()
+                {
+                    return Err(self.abandon(stream.as_mut()).await);
+                }
+            }
+            buf.finish(out).await
+        }
+
+        /// The reader went away mid-stream: [`Self::stop_on`] with `Cancelled`.
+        async fn abandon<S, T>(&self, stream: Pin<&mut S>) -> AppError
+        where
+            S: Stream<Item = Result<T, tokio_postgres::Error>>,
+        {
+            self.stop_on(stream, stream_cancelled()).await
+        }
+
+        /// Ends a stream early with `err`: cancels the query on the server, then reads and
+        /// drops what is left until the server is ready again (a lost link is returned
+        /// instead). If the cancel cannot be sent, the stream is dropped and the
+        /// connection task discards the rest.
+        async fn stop_on<S, T>(&self, mut stream: Pin<&mut S>, err: AppError) -> AppError
+        where
+            S: Stream<Item = Result<T, tokio_postgres::Error>>,
+        {
+            if self.canceller().cancel().await.is_ok() {
+                while let Some(m) = stream.next().await {
+                    if let Err(e) = m {
+                        let lost = map_err(e);
+                        if lost.kind == ErrorKind::ConnectionLost {
+                            return lost;
+                        }
+                    }
+                }
+            }
+            err
+        }
     }
 }
 
@@ -1326,10 +1698,13 @@ impl Session for PgSession {
 // One read = one transaction of this session's own: `BEGIN ISOLATION LEVEL REPEATABLE READ
 // READ ONLY` (the four catalog statements see the same tables), `SET LOCAL
 // statement_timeout` (each statement bounded by the server, even when a cancel request
-// cannot reach it) and `SET LOCAL search_path = pg_catalog, pg_temp` (no schema of the
-// database can shadow a catalog table, function or operator the statements name). All
-// three end with the transaction. Like `apply`, the read takes `gate` exclusive: the
-// client pipelines calls, and another call must not run inside this transaction.
+// cannot reach it), `SET LOCAL idle_in_transaction_session_timeout` (the server ends a
+// transaction this side stopped driving) and `SET LOCAL search_path = pg_catalog,
+// pg_temp` (no schema of the database can shadow a catalog table, function or operator
+// the statements name). All of it ends with the transaction; nothing is set at session
+// level. Like `apply` and `query_cancellable`, the read takes `gate` exclusive: the
+// client pipelines calls, another call must not run inside this transaction, and a cancel
+// request (which targets the backend, not a statement) must only meet this read.
 //
 // The session may be a SQL tab's: a transaction the user left open there is never joined
 // (its `COMMIT` would be ours): `GRAPH_TX_PROBE` sees it and the read is refused untouched.
@@ -1485,12 +1860,18 @@ const GRAPH_SQL: [&str; 4] = [
 /// What opens the read's transaction (see the notes above). The timeout comes last: it
 /// bounds the statements that follow, not the rest of this message.
 fn graph_begin_sql(limits: &GraphLimits) -> String {
-    // 0 would lift the bound.
-    let ms = limits.statement_timeout.as_millis().clamp(1, i32::MAX as u128);
+    // 0 would lift a bound.
+    let ms = |d: Duration| d.as_millis().clamp(1, i32::MAX as u128);
+    // Never shorter than a slow link needs between two statements of the read.
+    let idle = ms(limits
+        .statement_timeout
+        .max(super::readonly::IDLE_LIMIT_FLOOR));
+    let statement = ms(limits.statement_timeout);
     format!(
         "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; \
          SET LOCAL search_path = pg_catalog, pg_temp; \
-         SET LOCAL statement_timeout = {ms}"
+         SET LOCAL idle_in_transaction_session_timeout = {idle}; \
+         SET LOCAL statement_timeout = {statement}"
     )
 }
 
@@ -1736,14 +2117,20 @@ mod graph_tests {
             graph_begin_sql(&limits),
             "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; \
              SET LOCAL search_path = pg_catalog, pg_temp; \
+             SET LOCAL idle_in_transaction_session_timeout = 30000; \
              SET LOCAL statement_timeout = 30000"
         );
-        // Never 0, which would lift the bound.
+        // Never 0, which would lift the bound; the idle limit keeps its floor.
         let zero = GraphLimits {
             statement_timeout: Duration::ZERO,
             ..limits
         };
-        assert!(graph_begin_sql(&zero).ends_with("statement_timeout = 1"));
+        let begin = graph_begin_sql(&zero);
+        assert!(begin.ends_with("; SET LOCAL statement_timeout = 1"), "{begin}");
+        assert!(
+            begin.contains("idle_in_transaction_session_timeout = 5000;"),
+            "{begin}"
+        );
     }
 
     #[test]

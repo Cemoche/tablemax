@@ -412,11 +412,14 @@ async fn mysql_cancel_reported_even_when_the_result_beats_the_kill_reply() {
             let url = url.clone();
             rounds.push(tokio::spawn(async move {
                 let (s, _g) = open(&url, kind).await;
+                let admin = connect_mysql(&params_from_url(&url, kind)).await.unwrap();
+                let id = connection_id(&s).await;
                 for round in 0..5 {
                     let canceller = s.canceller();
                     let s2 = s.clone();
                     let task = tokio::spawn(async move { s2.execute("select sleep(30)").await });
-                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    // A KILL sent before the statement reaches the server is lost.
+                    wait_running(&admin, id, "sleep(30)").await;
                     canceller.cancel().await.unwrap();
                     let res = tokio::time::timeout(Duration::from_secs(4), task)
                         .await
@@ -428,6 +431,7 @@ async fn mysql_cancel_reported_even_when_the_result_beats_the_kill_reply() {
                     }
                     assert!(s.execute("select 1").await.is_ok());
                 }
+                admin.close().await.unwrap();
             }));
         }
         for r in rounds {
@@ -982,11 +986,17 @@ async fn mysql_failed_cancel_does_not_report_cancelled() {
             root.execute(&format!("ALTER USER '{user}'@'%' IDENTIFIED BY 'pw2'"))
                 .await
                 .unwrap();
+            // Held until released below: the cancel surely finds it running.
+            let lock = unique_schema();
+            hold_lock(&root, &lock).await;
+            let id = connection_id(&s).await;
             let canceller = s.canceller();
             let s2 = s.clone();
-            let task = tokio::spawn(async move { s2.execute("select sleep(1)").await });
-            tokio::time::sleep(Duration::from_millis(300)).await;
+            let sql = format!("select get_lock('{lock}', 60)");
+            let task = tokio::spawn(async move { s2.execute(&sql).await });
+            wait_running(&root, id, &lock).await;
             let cancel = canceller.cancel().await;
+            release_lock(&root, &lock).await;
             let out = task.await.unwrap();
             (cancel, out)
         }
@@ -996,8 +1006,7 @@ async fn mysql_failed_cancel_does_not_report_cancelled() {
             .await;
         let (cancel, out) = result;
         assert_eq!(cancel.err().unwrap().kind, ErrorKind::Auth);
-        let out = out.expect("statement must keep its real result");
-        assert_eq!(only(out.result.as_ref().unwrap())[0], CellValue::Int(0));
+        assert_got_lock(out, "statement must keep its real result");
         // Idle cancel is a no-op success even with broken credentials.
     }
 }
@@ -1135,11 +1144,45 @@ async fn mysql_filters_combined_with_or() {
     }
 }
 
+/// Holds the connections of a [`start_proxy`] after the first one (the cancel connections)
+/// until the test opens it, and counts those waiting: a slow cancel connection without
+/// guessing how slow.
+struct Gate {
+    open: tokio::sync::watch::Sender<bool>,
+    arrived: tokio::sync::watch::Sender<usize>,
+}
+
+impl Gate {
+    fn new() -> Arc<Self> {
+        Arc::new(Gate {
+            open: tokio::sync::watch::channel(false).0,
+            arrived: tokio::sync::watch::channel(0).0,
+        })
+    }
+
+    /// Waits until `n` connections are held.
+    async fn arrived(&self, n: usize) {
+        let mut arrived = self.arrived.subscribe();
+        arrived.wait_for(|a| *a >= n).await.unwrap();
+    }
+
+    fn open(&self) {
+        self.open.send_modify(|open| *open = true);
+    }
+
+    /// Counts one connection, then waits until the gate is open.
+    async fn pass(&self) {
+        let mut open = self.open.subscribe();
+        self.arrived.send_modify(|a| *a += 1);
+        open.wait_for(|open| *open).await.unwrap();
+    }
+}
+
 /// Faults injected by [`start_proxy`] (default: none).
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 struct Faults {
-    /// Connections after the first one reach the server this late (a slow cancel connection).
-    late: Duration,
+    /// Connections after the first one wait for this gate before reaching the server.
+    gate: Option<Arc<Gate>>,
     /// The connection with this index (0 = the first, the session's) is closed at once (a
     /// cancel attempt that fails to connect).
     refuse: Option<usize>,
@@ -1163,19 +1206,18 @@ async fn start_proxy(
         let mut index = 0;
         while let Ok((client, _)) = listener.accept().await {
             let upstream = upstream.clone();
-            let delay = if index == 0 {
-                Duration::ZERO
-            } else {
-                faults.late
-            };
+            let gate = faults.gate.clone().filter(|_| index > 0);
             let refused = faults.refuse == Some(index);
             index += 1;
             if refused {
                 drop(client);
                 continue;
             }
+            let faults = faults.clone();
             tokio::spawn(async move {
-                tokio::time::sleep(delay).await;
+                if let Some(gate) = gate {
+                    gate.pass().await;
+                }
                 if let Ok(server) = tokio::net::TcpStream::connect(&upstream).await {
                     pipe(client, server, faults).await;
                 }
@@ -1288,6 +1330,41 @@ async fn wait_running(admin: &Arc<dyn Session>, id: i64, needle: &str) {
     }
 }
 
+/// Takes the user lock `name` on `admin`'s session: another session's
+/// `select get_lock(name, ..)` then waits until [`release_lock`].
+async fn hold_lock(admin: &Arc<dyn Session>, name: &str) {
+    let rs = admin
+        .execute(&format!("select get_lock('{name}', 0)"))
+        .await
+        .unwrap()
+        .result
+        .unwrap();
+    assert_eq!(only(&rs)[0], CellValue::Int(1), "lock {name} is free");
+}
+
+async fn release_lock(admin: &Arc<dyn Session>, name: &str) {
+    let rs = admin
+        .execute(&format!("select release_lock('{name}')"))
+        .await
+        .unwrap()
+        .result
+        .unwrap();
+    assert_eq!(only(&rs)[0], CellValue::Int(1), "lock {name} was held");
+}
+
+/// `select get_lock(..)` must have waited for its lock and got it: NULL, 0 or an error
+/// means a KILL interrupted it.
+fn assert_got_lock(out: AppResult<StatementOutcome>, what: &str) {
+    match out {
+        Ok(out) => assert_eq!(
+            only(out.result.as_ref().unwrap())[0],
+            CellValue::Int(1),
+            "{what}: did not get its lock"
+        ),
+        Err(e) => panic!("{what}: failed: {e:?}"),
+    }
+}
+
 /// `select sleep(..)` must have slept to its end: 1 (or an error) means a KILL hit it.
 fn assert_slept(out: AppResult<StatementOutcome>, what: &str) {
     match out {
@@ -1333,39 +1410,48 @@ async fn mysql_cancel_works_after_the_session_database_is_dropped() {
 
 /// `KILL QUERY` targets the connection, not the statement: a cancel whose connection
 /// opens only after its statement returned must not send it, or it interrupts whatever
-/// runs next on the session.
+/// runs next on the session. No timing involved: the proxy holds the cancel connection
+/// until the test opens it, and each statement waits on a user lock the test releases.
 #[tokio::test]
 async fn mysql_late_cancel_does_not_hit_the_next_statement() {
-    const LATE: Duration = Duration::from_secs(2);
     on_all_targets(|url, kind| async move {
+        let gate = Gate::new();
         let faults = Faults {
-            late: LATE,
+            gate: Some(gate.clone()),
             ..Faults::default()
         };
         let (addr, proxy) = start_proxy(upstream_of(&url, kind), faults).await;
         let s = connect_mysql(&via_proxy(&url, kind, addr)).await.unwrap();
         let admin = connect_mysql(&params_from_url(&url, kind)).await.unwrap();
         let id = connection_id(&s).await;
+        let tag = unique_schema();
+        let (first_lock, next_lock) = (format!("{tag}_first"), format!("{tag}_next"));
+        hold_lock(&admin, &first_lock).await;
+        hold_lock(&admin, &next_lock).await;
         let s2 = s.clone();
-        let first = tokio::spawn(async move { s2.execute("select sleep(0.3)").await });
-        wait_running(&admin, id, "sleep(0.3)").await;
+        let sql = format!("select get_lock('{first_lock}', 60)");
+        let first = tokio::spawn(async move { s2.execute(&sql).await });
+        wait_running(&admin, id, &first_lock).await;
         let canceller = s.canceller();
-        let cancel = tokio::spawn(async move {
-            let start = std::time::Instant::now();
-            (canceller.cancel().await, start.elapsed())
-        });
-        assert_slept(first.await.unwrap(), &format!("{kind:?} first statement"));
-        // Running when the cancel connection opens, LATE after the cancel started.
-        assert_slept(
-            s.execute("select sleep(4)").await,
-            &format!("{kind:?} next statement"),
-        );
-        let (cancelled, took) = cancel.await.unwrap();
-        cancelled.unwrap();
-        assert!(
-            took >= LATE,
-            "{kind:?}: the cancel never waited for its connection"
-        );
+        let cancel = tokio::spawn(async move { canceller.cancel().await });
+        // Held by the proxy: the cancel already found the first statement running.
+        gate.arrived(1).await;
+        release_lock(&admin, &first_lock).await;
+        assert_got_lock(first.await.unwrap(), &format!("{kind:?} first statement"));
+        let s2 = s.clone();
+        let sql = format!("select get_lock('{next_lock}', 60)");
+        let next = tokio::spawn(async move { s2.execute(&sql).await });
+        wait_running(&admin, id, &next_lock).await;
+        assert!(!cancel.is_finished(), "{kind:?}: the cancel connection is held");
+        // The cancel connection opens while the next statement runs.
+        gate.open();
+        tokio::time::timeout(Duration::from_secs(20), cancel)
+            .await
+            .expect("the late cancel returns")
+            .unwrap()
+            .unwrap();
+        release_lock(&admin, &next_lock).await;
+        assert_got_lock(next.await.unwrap(), &format!("{kind:?} next statement"));
         s.close().await.unwrap();
         admin.close().await.unwrap();
         proxy.abort();
