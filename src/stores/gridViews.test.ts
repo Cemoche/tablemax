@@ -171,3 +171,56 @@ test("saved_layouts: past the cap, the tables changed least recently are forgott
   useGridViews.getState().setLayout("a", { hidden: ["x"] });
   expect(Object.keys(useGridViews.getState().layouts)).toEqual(["b", "a"]);
 });
+
+test("sort_and_filters_follow_renames_and_drops", () => {
+  const v = () => useGridViews.getState();
+  const eq = (column: string | null, value: string) => ({ column, op: "eq" as const, values: [value] });
+  v().setView("t1", {
+    page: 4,
+    sort: ["note", "desc"],
+    filters: [eq("note", "a"), eq("data", "b"), eq(null, "anywhere"), eq("id", "1")],
+    combine: "or",
+  });
+  // `note` is renamed, `data` dropped; `constructor` is a column name like another.
+  const renames = Object.assign(Object.create(null) as Record<string, string>, { note: "remark" });
+  v().followColumns("t1", renames, ["data"]);
+  expect(v().getView("t1")).toEqual({
+    // A filter went with its column: back to the first page.
+    page: 0,
+    sort: ["remark", "desc"],
+    filters: [eq("remark", "a"), eq(null, "anywhere"), eq("id", "1")],
+    combine: "or",
+  });
+  // The sort of a dropped column goes; nothing else moves, the page stays.
+  v().setView("t1", { page: 2 });
+  v().followColumns("t1", {}, ["remark"]);
+  expect(v().getView("t1")).toMatchObject({ page: 0, sort: null, filters: [eq(null, "anywhere"), eq("id", "1")] });
+  v().setView("t1", { page: 2, sort: ["id", "asc"] });
+  const before = v().views.t1;
+  // A view naming none of the columns is left as it is (the same object), as is another tab's.
+  v().followColumns("t1", { other: "x" }, ["gone"]);
+  v().followColumns("t1", {}, ["constructor", "__proto__"]);
+  expect(v().views.t1).toBe(before);
+  v().followColumns("no such tab", { id: "x" }, []);
+  expect(v().views["no such tab"]).toBeUndefined();
+  v().followColumns("t1", { id: "key" }, []);
+  expect(v().getView("t1")).toMatchObject({ page: 2, sort: ["key", "asc"], filters: [eq(null, "anywhere"), eq("key", "1")] });
+});
+
+test("retargetTrails renames a table along the foreign key trails of the given tabs", () => {
+  const v = () => useGridViews.getState();
+  const to = { schema: "public", name: "people" };
+  v().setNavigation("t1", { page: 0, sort: null, filters: [] }, [step("users"), step("orders")], [step("users")]);
+  v().setNavigation("t2", { page: 0, sort: null, filters: [] }, [step("users")]);
+  const untouched = v().trails.t2;
+  v().retargetTrails(["t1", "t9"], { schema: "public", name: "users" }, to);
+  expect(v().getTrail("t1").map((e) => e.object.name)).toEqual(["people", "orders"]);
+  expect(v().getAhead("t1").map((e) => e.object.name)).toEqual(["people"]);
+  // Its view at that step is kept.
+  expect(v().getTrail("t1")[0].view).toEqual(step("users").view);
+  expect(v().trails.t2).toBe(untouched);
+  // Another schema's table of the same name is another table.
+  const state = useGridViews.getState();
+  v().retargetTrails(["t1", "t2"], { schema: "audit", name: "orders" }, to);
+  expect(useGridViews.getState()).toBe(state);
+});
