@@ -2,9 +2,11 @@
 # of the pinned gitleaks release, run on every commit of a pull request or of a push to main.
 #
 # Each exception below is NARROW: one rule, one exact file, one exact fake value. Never add a
-# directory, a whole file without a value, or a disabled rule. Fake fixture FILES are pinned by
-# hash in scripts/check-no-secrets.files instead (gitleaks does not read binary files, such
-# as the encrypted TablePlus exports, at all).
+# directory, a path without a value, or a disabled rule. A fake key file (text) that gitleaks
+# flags gets one entry: targetRules = ["private-key"], its exact path, and as regex a unique
+# piece of its own base64 body; the file itself is also pinned by SHA-256 in
+# scripts/check-no-secrets.files, which CI checks on every commit. Binary files (the
+# encrypted TablePlus exports) are not read by gitleaks at all: the hash list covers them.
 
 [extend]
 useDefault = true

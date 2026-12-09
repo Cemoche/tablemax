@@ -111,7 +111,7 @@ expect_miss kebab.txt "desk-$(mix 40)"
 expect_miss aws-mention.txt "set aws_secret_""access_key in ~/.aws/credentials"
 expect_miss aws-in-word.txt "X$(rep A 4)IA$(up 16)"
 for pw in tablemax tunnel-pass fixture-pass Tablemax-test-1 demo-pass secret s3cret password \
-  typed-s3cret s3cretPW 's3%63ret' '${PASSWORD}' '<password>' '***' pw x; do
+  typed-s3cret s3cretPW pw-fake 's3%63ret' '${PASSWORD}' '<password>' '***' pw x; do
   expect_miss "url-fake-$(printf '%s' "$pw" | tr -c 'A-Za-z0-9-' '_').txt" "postgres://app:$pw@db.example.com/shop"
 done
 expect_miss url-no-password.txt "ssh://deploy@bastion.example.test:22"

@@ -83,8 +83,8 @@ FAKE_PASSWORDS=" tablemax tunnelpass fixturepass tablemaxtest1 demopass sshdemop
 FAKE_USERS=" demo u me user username you tunnel runner linuxbrew shared public default "
 
 # A URL password is a test value when, percent-decoded, it is a documented fake, contains
-# `s3cret` (the marker of the test suites), is a placeholder (${…}, <…>, ***), or has fewer
-# than five letters and digits.
+# `s3cret` or `fake` (the markers of the test suites), is a placeholder (${…}, <…>, ***), or
+# has fewer than five letters and digits.
 fake_password() {
   local pw="$1" decoded alnum
   [[ $pw == *'$'* || $pw == *'{'* || $pw == *'<'* || $pw == *'*'* || $pw == '%s' ]] && return 0
@@ -92,7 +92,8 @@ fake_password() {
   alnum="${decoded//[^A-Za-z0-9]/}"
   [[ ${#alnum} -lt 5 ]] && return 0
   shopt -s nocasematch
-  [[ $FAKE_PASSWORDS == *" $alnum "* || $alnum == *s3cret* ]] && { shopt -u nocasematch; return 0; }
+  [[ $FAKE_PASSWORDS == *" $alnum "* || $alnum == *s3cret* || $alnum == *fake* ]] \
+    && { shopt -u nocasematch; return 0; }
   shopt -u nocasematch
   return 1
 }
