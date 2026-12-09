@@ -14,6 +14,7 @@ import type {
   SafeMode,
   WorkspaceInfo,
 } from "../lib/types";
+import { useBoardDocs } from "./boardDocs";
 import { useBoardRuns } from "./boardRuns";
 import { useChrome } from "./chrome";
 import { useConnections } from "./connections";
@@ -1021,8 +1022,10 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
       useChrome.getState().forget(t.id);
       useQueryRuns.getState().drop(t.id);
       usePendingChanges.getState().drop(t.id);
-      // A board tab: its query in flight is cancelled and its runner ends (boardRuns).
+      // A board tab: its query in flight is cancelled and its runner ends (boardRuns), and
+      // the board it showed is forgotten (boardDocs).
       useBoardRuns.getState().drop(t.id);
+      useBoardDocs.getState().drop(t.id);
       // ER diagrams: the graph a diagram tab read goes with it.
       useDiagramGraphs.getState().drop(t.id);
     }
@@ -1053,8 +1056,10 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
     useQueryRuns.getState().drop(tabId);
     usePendingChanges.getState().drop(tabId);
     useChrome.getState().forget(tabId);
-    // A board tab: the only thing that ends its runner and closes its session (boardRuns).
+    // A board tab: the only thing that ends its runner and closes its session (boardRuns);
+    // the board it showed is forgotten with it (boardDocs).
     useBoardRuns.getState().drop(tabId);
+    useBoardDocs.getState().drop(tabId);
     // ER diagrams: the graph a diagram tab read goes with it (a database switch and a
     // reconnect on another database close diagram tabs through here too).
     useDiagramGraphs.getState().drop(tabId);
@@ -1697,18 +1702,20 @@ usePendingChanges.subscribe((state, prev) => {
   }
 });
 
-// A board tab's runs end with the tab, on every path. The store's own closes drop them
-// themselves (`doCloseTab`, `doCloseWorkspace`); this is for any other way a tab that was in
-// the store leaves it: its session and its runner must never outlive it. A tab that only
-// changes pane, or whose workspace connects under a new id, keeps its id and so its runs.
+// A board tab's runs end with the tab, on every path, and the board it showed is forgotten
+// with them. The store's own closes drop them themselves (`doCloseTab`, `doCloseWorkspace`);
+// this is for any other way a tab that was in the store leaves it: its session, its runner
+// and its document must never outlive it. A tab that only changes pane, or whose workspace
+// connects under a new id, keeps its id and so its runs and its board.
 useWorkspaces.subscribe((state, prev) => {
   if (state.workspaces === prev.workspaces) return;
   const running = Object.keys(useBoardRuns.getState().tabs);
-  if (running.length === 0) return;
+  const shown = Object.keys(useBoardDocs.getState().tabs);
+  if (running.length === 0 && shown.length === 0) return;
   const ids = (list: Workspace[]) => new Set(list.flatMap((w) => w.tabs.map((t) => t.id)));
   const before = ids(prev.workspaces);
   const now = ids(state.workspaces);
-  for (const tabId of running) {
-    if (before.has(tabId) && !now.has(tabId)) useBoardRuns.getState().drop(tabId);
-  }
+  const gone = (tabId: string) => before.has(tabId) && !now.has(tabId);
+  for (const tabId of running) if (gone(tabId)) useBoardRuns.getState().drop(tabId);
+  for (const tabId of shown) if (gone(tabId)) useBoardDocs.getState().drop(tabId);
 });
