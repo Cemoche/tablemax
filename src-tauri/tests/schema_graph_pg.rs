@@ -833,14 +833,93 @@ async fn unknown_schema_is_not_found() {
     }
 }
 
+/// No schema given: the session's current schema, which is `public` under the server's
+/// default `search_path` when no schema bears the role's name.
 #[tokio::test]
 async fn default_schema_is_public() {
     for url in pg_urls() {
         let db = open(&url).await;
-        // Whatever the session's search_path is (the test schema here).
-        let g = db.s.schema_graph(None).await.unwrap();
+        let plain = connect_postgres(&db.params).await.unwrap();
+        assert_eq!(
+            scalar(&plain, "SHOW search_path").await,
+            "\"$user\", public"
+        );
+        let g = plain.schema_graph(None).await.unwrap();
         assert_eq!(g.schema, "public");
-        assert_eq!(g, db.s.schema_graph(Some("public")).await.unwrap());
+        assert_eq!(g, plain.schema_graph(Some("public")).await.unwrap());
+        let _ = plain.close().await;
+        db.close().await;
+    }
+}
+
+/// No schema given: resolved as the server resolves an unqualified name, through the
+/// session's `search_path` (the first schema that exists and that the role may use), not
+/// a fixed `public`.
+#[tokio::test]
+async fn default_schema_follows_the_search_path() {
+    for url in pg_urls() {
+        let mut db = open(&url).await;
+        run(&db.s, "CREATE TABLE here (id integer PRIMARY KEY)").await;
+        // The session of `open`: the test schema alone.
+        let g = db.s.schema_graph(None).await.unwrap();
+        assert_eq!(g.schema, db.schema);
+        assert_eq!(table_names(&g), ["here"]);
+        // A schema of the path that does not exist is skipped.
+        run(
+            &db.s,
+            &format!(
+                "SET search_path TO {}, {}, public",
+                q(&unique_schema()),
+                q(&db.schema)
+            ),
+        )
+        .await;
+        assert_eq!(db.s.schema_graph(None).await.unwrap().schema, db.schema);
+
+        // The server's default path, `"$user", public`, for a role that has a schema of
+        // its own name: that schema comes first.
+        let role = format!("r_{}", unique_schema());
+        let password = unique_schema();
+        db.cleanup
+            .sql
+            .push(format!("DROP SCHEMA IF EXISTS {} CASCADE", q(&role)));
+        db.cleanup
+            .sql
+            .push(format!("DROP ROLE IF EXISTS {}", q(&role)));
+        run_all(
+            &db.s,
+            &[
+                &format!("CREATE ROLE {} LOGIN PASSWORD '{password}'", q(&role)),
+                &format!("CREATE SCHEMA {r} AUTHORIZATION {r}", r = q(&role)),
+                &format!("CREATE TABLE {}.mine (id integer PRIMARY KEY)", q(&role)),
+            ],
+        )
+        .await;
+        let mut params = db.params.clone();
+        params.user = role.clone();
+        params.password = Some(password);
+        let own = connect_postgres(&params).await.unwrap();
+        assert_eq!(scalar(&own, "SHOW search_path").await, "\"$user\", public");
+        let g = own.schema_graph(None).await.unwrap();
+        assert_eq!(g.schema, role);
+        assert_eq!(table_names(&g), ["mine"]);
+        // A schema the role may not use is skipped, as the server skips it: the test
+        // schema first in the path, without USAGE on it, still gives the role's own.
+        run(
+            &own,
+            &format!("SET search_path TO {}, \"$user\"", q(&db.schema)),
+        )
+        .await;
+        assert_eq!(own.schema_graph(None).await.unwrap().schema, role);
+        let _ = own.close().await;
+
+        // No usable schema in the path: nothing to default to. A named schema still reads.
+        run(&db.s, "SET search_path TO ''").await;
+        let err = db.s.schema_graph(None).await.unwrap_err();
+        assert_eq!(err.kind, ErrorKind::NotFound, "{}", err.message);
+        assert_eq!(err.message, "no schema found in the search path");
+        assert_eq!(table_names(&db.graph().await), ["here"]);
+        assert_eq!(db.state().await, "idle");
         db.close().await;
     }
 }
@@ -1309,30 +1388,67 @@ async fn session_settings_survive_the_read() {
 }
 
 /// Each statement is bounded by the server: past the timeout the read fails as a query
-/// error (not as a cancellation), and leaves neither a transaction nor its settings.
+/// error (not as a cancellation, and never as "current transaction is aborted"), and
+/// leaves neither a transaction nor its settings.
+///
+/// The outcome does not depend on the moment the 1 ms timer fires. The column statement
+/// sends 16,000 rows, which no server does in a millisecond, so one statement at least is
+/// stopped; and each statement is one request read to its end, so the server's error
+/// always comes back with the statement it stopped. Repeated, since a timer that fired
+/// as a statement ended used to lose its error.
 #[tokio::test]
 async fn statement_timeout_bounds_the_read() {
     for url in pg_urls() {
         let db = open(&url).await;
         create_wide_tables(&db.s).await;
         let before = db.settings().await;
+        let start = Instant::now();
+        assert_eq!(db.graph().await.tables.len(), 40);
+        eprintln!(
+            "statement_timeout_bounds_the_read: an unbounded read took {:?}",
+            start.elapsed()
+        );
+
         set_graph_limits_for_this_thread(Some(GraphLimits {
             statement_timeout: Duration::from_millis(1),
             ..GraphLimits::default()
         }));
-        let err = db.s.schema_graph(Some(&db.schema)).await.unwrap_err();
+        for round in 0..40 {
+            let err = db.s.schema_graph(Some(&db.schema)).await.unwrap_err();
+            assert_eq!(err.kind, ErrorKind::Query, "round {round}: {}", err.message);
+            assert_eq!(
+                err.message,
+                format!("reading schema {} timed out", db.schema),
+                "round {round}"
+            );
+            assert_eq!(db.state().await, "idle", "round {round}");
+        }
         set_graph_limits_for_this_thread(None);
-        assert_eq!(err.kind, ErrorKind::Query, "{}", err.message);
-        assert_eq!(
-            err.message,
-            format!("reading schema {} timed out after 0.001 s", db.schema)
-        );
-        assert_eq!(db.state().await, "idle");
         assert_eq!(db.settings().await, before);
         // The same session reads the same schema within the ordinary bound.
         let g = db.graph().await;
         assert_eq!(g.tables.len(), 40);
         assert_eq!(g.tables[0].columns.len(), 400);
+        db.close().await;
+    }
+}
+
+/// The read's 30 s never relax a stricter limit of the role or the database (here the
+/// session's): the smaller one bounds the read. With 30 s this read would succeed.
+/// Whatever statement the session's limit stops, the probe and `BEGIN` included, the
+/// read reports a timeout. Nothing else runs on this session once its limit is set.
+#[tokio::test]
+async fn stricter_session_timeout_is_kept() {
+    for url in pg_urls() {
+        let db = open(&url).await;
+        create_wide_tables(&db.s).await;
+        run(&db.s, "SET statement_timeout = 2").await;
+        let err = db.s.schema_graph(Some(&db.schema)).await.unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Query, "{}", err.message);
+        assert_eq!(
+            err.message,
+            format!("reading schema {} timed out", db.schema)
+        );
         db.close().await;
     }
 }

@@ -1484,7 +1484,7 @@ impl Session for PgSession {
     }
 
     async fn schema_graph(&self, schema: Option<&str>) -> AppResult<SchemaGraph> {
-        self.read_schema_graph(schema.unwrap_or("public")).await
+        self.read_schema_graph(schema).await
     }
 }
 
@@ -1693,15 +1693,24 @@ mod stream {
 // ---- Schema graph for ER diagrams (`Session::schema_graph`) ----
 //
 // One read = one transaction of this session's own: `BEGIN ISOLATION LEVEL REPEATABLE READ
-// READ ONLY` (the four catalog statements see the same tables), `SET LOCAL
-// statement_timeout` (each statement bounded by the server, even when a cancel request
-// cannot reach it), `SET LOCAL idle_in_transaction_session_timeout` (the server ends a
-// transaction this side stopped driving) and `SET LOCAL search_path = pg_catalog,
-// pg_temp` (no schema of the database can shadow a catalog table, function or operator
-// the statements name). All of it ends with the transaction; nothing is set at session
+// READ ONLY` (the four catalog statements see the same tables), `SET LOCAL search_path =
+// pg_catalog, pg_temp` (no schema of the database can shadow a catalog table, function or
+// operator the statements name), then, local to the transaction too, a `statement_timeout`
+// (each statement bounded by the server, even when a cancel request cannot reach it) and
+// an `idle_in_transaction_session_timeout` (the server ends a transaction this side
+// stopped driving). The two limits never relax what the role or the database already
+// sets: the smaller wins. All of it ends with the transaction; nothing is set at session
 // level. Like `apply` and `query_cancellable`, the read takes `gate` exclusive: the
 // client pipelines calls, another call must not run inside this transaction, and a cancel
 // request (which targets the backend, not a statement) must only meet this read.
+//
+// Every statement of the read is one request that this side reads up to the server's
+// ReadyForQuery: the simple protocol for the control statements, and for the catalog
+// statements the extended protocol with an unnamed statement (`query_typed_raw`: Parse,
+// Bind, Describe, Execute, Sync at once). No named statement is prepared: `prepare`
+// returns before its Sync is answered and a dropped statement sends a Close nobody reads,
+// so an error the server raises there (a statement timeout that fires as a statement
+// ends) would be lost and the next statement would only meet an aborted transaction.
 //
 // The session may be a SQL tab's: a transaction the user left open there is never joined
 // (its `COMMIT` would be ours): `GRAPH_TX_PROBE` sees it and the read is refused untouched.
@@ -1718,7 +1727,7 @@ use super::graph::{self, GraphBuilder, GraphColumn, GraphLink, SchemaGraph};
 #[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GraphLimits {
-    /// `statement_timeout` of each statement of the read.
+    /// `statement_timeout` of each statement of the read (the server's own when smaller).
     pub statement_timeout: Duration,
     /// Most column rows, unique keys and foreign keys read; one more refuses the schema
     /// (`Invalid`): the wire type has no place to say that a graph is partial.
@@ -1760,12 +1769,17 @@ pub fn set_graph_limits_for_this_thread(limits: Option<GraphLimits>) {
 /// stops there.
 const GRAPH_COUNT_LIMIT: i64 = 1_000_000;
 
-/// Sent alone, as one simple query: `t` only outside a transaction block. A transaction
-/// takes the statement timestamp of the message that starts it, so the two are equal in
-/// the implicit transaction of this message and differ in a block opened earlier. Names
-/// qualified: the session's `search_path` still applies here.
+/// Sent alone, as one simple query, before the read's transaction. First column: `t` only
+/// outside a transaction block. A transaction takes the statement timestamp of the
+/// message that starts it, so the two are equal in the implicit transaction of this
+/// message and differ in a block opened earlier. Second column: the schema an unqualified
+/// name resolves to for this session, i.e. the first schema of its `search_path` that
+/// exists and that the role may use (NULL when there is none); the read's default schema,
+/// as the server and `relation` resolve a bare table name. Names qualified: the session's
+/// `search_path` still applies here.
 const GRAPH_TX_PROBE: &str =
-    "SELECT pg_catalog.now() OPERATOR(pg_catalog.=) pg_catalog.statement_timestamp()";
+    "SELECT pg_catalog.now() OPERATOR(pg_catalog.=) pg_catalog.statement_timestamp(), \
+     pg_catalog.current_schema()";
 
 /// One row when the schema exists: its number of tables, counted up to `$2`.
 const GRAPH_COUNT_SQL: &str = "SELECT (SELECT count(*) FROM (SELECT 1 FROM pg_catalog.pg_class c \
@@ -1854,8 +1868,11 @@ const GRAPH_SQL: [&str; 4] = [
     GRAPH_LINKS_SQL,
 ];
 
-/// What opens the read's transaction (see the notes above). The timeout comes last: it
-/// bounds the statements that follow, not the rest of this message.
+/// What opens the read's transaction (see the notes above), one simple query. Its last
+/// statement sets the two limits and returns them in milliseconds, one row each: the
+/// read's own, or the session's current one when that is set and smaller. Being last, the
+/// new statement timeout bounds the statements that follow, not the rest of this message.
+/// After `SET LOCAL search_path`, every name here is the catalog's.
 fn graph_begin_sql(limits: &GraphLimits) -> String {
     // 0 would lift a bound.
     let ms = |d: Duration| d.as_millis().clamp(1, i32::MAX as u128);
@@ -1867,9 +1884,46 @@ fn graph_begin_sql(limits: &GraphLimits) -> String {
     format!(
         "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; \
          SET LOCAL search_path = pg_catalog, pg_temp; \
-         SET LOCAL idle_in_transaction_session_timeout = {idle}; \
-         SET LOCAL statement_timeout = {statement}"
+         SELECT w.name, e.ms::text, set_config(w.name, e.ms::text, true) \
+         FROM (VALUES ('idle_in_transaction_session_timeout', {idle}::int8), \
+           ('{GRAPH_TIMEOUT_SETTING}', {statement}::int8)) AS w(name, ms) \
+         JOIN pg_settings s ON s.name = w.name \
+         CROSS JOIN LATERAL (SELECT CASE WHEN s.setting::int8 > 0 \
+           THEN least(s.setting::int8, w.ms) ELSE w.ms END AS ms) e"
     )
+}
+
+const GRAPH_TIMEOUT_SETTING: &str = "statement_timeout";
+
+/// How a statement of the read failed, from the server's SQLSTATE and message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GraphFailure {
+    /// Stopped at the statement timeout: 57014 with the server's (English) wording, or,
+    /// on a server that words it otherwise, once the limit has passed.
+    TimedOut,
+    /// 25P02 inside the read's own transaction: the server stopped an earlier statement
+    /// and that error did not reach this side.
+    Interrupted,
+    /// Anything else, a cancel request included: mapped like every other call.
+    Other,
+}
+
+fn graph_failure(
+    code: Option<&SqlState>,
+    message: &str,
+    elapsed: Duration,
+    limit: Duration,
+) -> GraphFailure {
+    match code {
+        Some(c)
+            if *c == SqlState::QUERY_CANCELED
+                && (message.contains("statement timeout") || elapsed >= limit) =>
+        {
+            GraphFailure::TimedOut
+        }
+        Some(c) if *c == SqlState::IN_FAILED_SQL_TRANSACTION => GraphFailure::Interrupted,
+        _ => GraphFailure::Other,
+    }
 }
 
 fn graph_too_large(schema: &str, what: &str, max: usize) -> AppError {
@@ -1895,44 +1949,62 @@ impl Drop for GraphTx<'_> {
 }
 
 impl PgSession {
-    async fn read_schema_graph(&self, schema: &str) -> AppResult<SchemaGraph> {
+    /// The error of a statement of the read that started at `started` under the statement
+    /// timeout `limit`. `in_tx`: inside the read's own transaction, where an aborted
+    /// transaction can only be the read's.
+    fn graph_err(
+        &self,
+        schema: &str,
+        e: tokio_postgres::Error,
+        (started, limit): (Instant, Duration),
+        in_tx: bool,
+    ) -> AppError {
+        let message = e.as_db_error().map(|db| db.message()).unwrap_or_default();
+        let failure = graph_failure(e.code(), message, started.elapsed(), limit);
+        match failure {
+            GraphFailure::TimedOut => AppError::new(
+                ErrorKind::Query,
+                format!("reading schema {schema} timed out"),
+            ),
+            GraphFailure::Interrupted if in_tx => AppError::new(
+                ErrorKind::Query,
+                format!("reading schema {schema} was interrupted by the server; try again"),
+            ),
+            _ => self.map_live_err(e),
+        }
+    }
+
+    /// `schema`: `None` reads the session's current schema (see [`GRAPH_TX_PROBE`]).
+    async fn read_schema_graph(&self, schema: Option<&str>) -> AppResult<SchemaGraph> {
         let limits = graph_limits();
         let _gate = self.gate.write().await;
         let client = self.client()?;
+        // The session's own statement timeout, if any, already bounds the probe.
+        let timing = (Instant::now(), limits.statement_timeout);
         let probe = client
             .simple_query(GRAPH_TX_PROBE)
             .await
-            .map_err(|e| self.map_live_err(e))?;
-        let idle = probe.iter().any(|m| match m {
-            SimpleQueryMessage::Row(r) => r.try_get(0).ok().flatten() == Some("t"),
-            _ => false,
+            .map_err(|e| self.graph_err(schema.unwrap_or("(default)"), e, timing, false))?;
+        let row = probe.iter().find_map(|m| match m {
+            SimpleQueryMessage::Row(r) => Some(r),
+            _ => None,
         });
+        let idle = row.is_some_and(|r| r.try_get(0).ok().flatten() == Some("t"));
         if !idle {
             return Err(AppError::new(
                 ErrorKind::Invalid,
                 "a transaction is open on this session: commit or roll it back first",
             ));
         }
+        let current = row.and_then(|r| r.try_get(1).ok().flatten());
+        let schema = schema.or(current).ok_or_else(|| {
+            AppError::new(ErrorKind::NotFound, "no schema found in the search path")
+        })?;
         let mut tx = GraphTx {
             session: self,
             open: true,
         };
-        let begun = client
-            .batch_execute(&graph_begin_sql(&limits))
-            .await
-            .map_err(|e| self.map_live_err(e));
-        let result = match begun {
-            Ok(()) => self.graph_in_tx(&client, schema, &limits).await,
-            Err(e) => Err(e),
-        };
-        let result = match result {
-            Ok(g) => client
-                .batch_execute("COMMIT")
-                .await
-                .map(|()| g)
-                .map_err(|e| self.map_live_err(e)),
-            Err(e) => Err(e),
-        };
+        let result = self.graph_tx(&client, schema, limits).await;
         if result.is_err() {
             self.rollback(&client).await;
         }
@@ -1940,8 +2012,54 @@ impl PgSession {
         result
     }
 
-    /// The four statements, inside the read's transaction.
-    async fn graph_in_tx(
+    /// `BEGIN` with the read's settings, the four statements, `COMMIT`. On an error the
+    /// caller rolls back.
+    async fn graph_tx(
+        &self,
+        client: &Client,
+        schema: &str,
+        limits: GraphLimits,
+    ) -> AppResult<SchemaGraph> {
+        let started = Instant::now();
+        let begun = client
+            .simple_query(&graph_begin_sql(&limits))
+            .await
+            .map_err(|e| self.graph_err(schema, e, (started, limits.statement_timeout), true))?;
+        // The limit the server took: the read's, or a smaller one of the role or database.
+        let timeout = begun
+            .iter()
+            .find_map(|m| {
+                let SimpleQueryMessage::Row(r) = m else {
+                    return None;
+                };
+                if r.try_get(0).ok().flatten() != Some(GRAPH_TIMEOUT_SETTING) {
+                    return None;
+                }
+                r.try_get(1).ok().flatten()?.parse::<u64>().ok()
+            })
+            .map(Duration::from_millis)
+            // Never read without a bound the server confirmed.
+            .ok_or_else(|| {
+                AppError::new(
+                    ErrorKind::Query,
+                    "the server did not take the time limit of the schema read",
+                )
+            })?;
+        let limits = GraphLimits {
+            statement_timeout: timeout,
+            ..limits
+        };
+        let graph = self.graph_statements(client, schema, &limits).await?;
+        let started = Instant::now();
+        client
+            .batch_execute("COMMIT")
+            .await
+            .map_err(|e| self.graph_err(schema, e, (started, timeout), true))?;
+        Ok(graph)
+    }
+
+    /// The four catalog statements, inside the read's transaction.
+    async fn graph_statements(
         &self,
         client: &Client,
         schema: &str,
@@ -2026,10 +2144,10 @@ impl PgSession {
         Ok(b.finish())
     }
 
-    /// Runs one statement of the read (`(sql, schema, limit)`: the extended protocol, both
-    /// values bound) and hands its rows to `each` as they arrive, at most `max` of them:
-    /// one more refuses the schema as having too many of `what`. A statement the server
-    /// stopped at `statement_timeout` is a `Query` error, not a cancellation.
+    /// Runs one catalog statement of the read (`(sql, schema, limit)`: an unnamed statement
+    /// of the extended protocol, both values bound with their types) and hands its rows to
+    /// `each` as they arrive, at most `max` of them: one more refuses the schema as having
+    /// too many of `what`.
     async fn graph_rows(
         &self,
         client: &Client,
@@ -2038,26 +2156,11 @@ impl PgSession {
         (max, what): (usize, &str),
         mut each: impl FnMut(&tokio_postgres::Row) -> Result<(), tokio_postgres::Error> + Send,
     ) -> AppResult<()> {
-        let started = Instant::now();
-        let fail = |e: tokio_postgres::Error| {
-            let timed_out = e.code() == Some(&SqlState::QUERY_CANCELED)
-                && (started.elapsed() >= limits.statement_timeout
-                    || e.as_db_error()
-                        .is_some_and(|db| db.message().contains("statement timeout")));
-            if timed_out {
-                AppError::new(
-                    ErrorKind::Query,
-                    format!(
-                        "reading schema {schema} timed out after {} s",
-                        limits.statement_timeout.as_secs_f32()
-                    ),
-                )
-            } else {
-                self.map_live_err(e)
-            }
-        };
-        let params: Vec<&(dyn ToSql + Sync)> = vec![&schema, &limit];
-        let stream = client.query_raw(sql, params).await.map_err(&fail)?;
+        let timing = (Instant::now(), limits.statement_timeout);
+        let fail = |e: tokio_postgres::Error| self.graph_err(schema, e, timing, true);
+        let params: [(&(dyn ToSql + Sync), Type); 2] =
+            [(&schema, Type::TEXT), (&limit, Type::INT8)];
+        let stream = client.query_typed_raw(sql, params).await.map_err(&fail)?;
         let mut stream = std::pin::pin!(stream);
         let mut seen = 0usize;
         while let Some(row) = stream.next().await {
@@ -2109,25 +2212,80 @@ mod graph_tests {
 
     #[test]
     fn graph_transaction_is_read_only_bounded_and_pinned() {
-        let limits = GraphLimits::default();
-        assert_eq!(
-            graph_begin_sql(&limits),
-            "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; \
-             SET LOCAL search_path = pg_catalog, pg_temp; \
-             SET LOCAL idle_in_transaction_session_timeout = 30000; \
-             SET LOCAL statement_timeout = 30000"
-        );
-        // Never 0, which would lift the bound; the idle limit keeps its floor.
-        let zero = GraphLimits {
-            statement_timeout: Duration::ZERO,
-            ..limits
-        };
-        let begin = graph_begin_sql(&zero);
-        assert!(begin.ends_with("; SET LOCAL statement_timeout = 1"), "{begin}");
+        let begin = graph_begin_sql(&GraphLimits::default());
         assert!(
-            begin.contains("idle_in_transaction_session_timeout = 5000;"),
+            begin.starts_with(
+                "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; \
+                 SET LOCAL search_path = pg_catalog, pg_temp; SELECT "
+            ),
             "{begin}"
         );
+        // Both limits local to the transaction (`true`), 30 s each by default.
+        assert!(begin.contains("set_config(w.name, e.ms::text, true)"), "{begin}");
+        assert!(
+            begin.contains(
+                "('idle_in_transaction_session_timeout', 30000::int8), \
+                 ('statement_timeout', 30000::int8)"
+            ),
+            "{begin}"
+        );
+        // A limit the role or the database already sets is never relaxed.
+        assert!(
+            begin.contains(
+                "CASE WHEN s.setting::int8 > 0 THEN least(s.setting::int8, w.ms) ELSE w.ms END"
+            ),
+            "{begin}"
+        );
+        // Nothing is spliced but the two integers.
+        assert_eq!(begin.matches("30000").count(), 2, "{begin}");
+        // Never 0, which would lift the bound; the idle limit keeps its floor.
+        let zero = graph_begin_sql(&GraphLimits {
+            statement_timeout: Duration::ZERO,
+            ..GraphLimits::default()
+        });
+        assert!(zero.contains("('statement_timeout', 1::int8)"), "{zero}");
+        assert!(
+            zero.contains("('idle_in_transaction_session_timeout', 5000::int8)"),
+            "{zero}"
+        );
+    }
+
+    /// The server's timeout is a failure of the read, a cancel request is not, and an
+    /// aborted transaction is never shown as such: whatever the moment it was aborted.
+    #[test]
+    fn graph_failures_are_told_apart() {
+        let (soon, late) = (Duration::from_millis(5), Duration::from_secs(31));
+        let limit = Duration::from_secs(30);
+        let canceled = SqlState::QUERY_CANCELED;
+        let cancelled = Some(&canceled);
+        assert_eq!(
+            graph_failure(cancelled, "canceling statement due to statement timeout", soon, limit),
+            GraphFailure::TimedOut
+        );
+        // A cancel request, at any moment before the limit.
+        assert_eq!(
+            graph_failure(cancelled, "canceling statement due to user request", soon, limit),
+            GraphFailure::Other
+        );
+        // A server that words its messages in another language: past the limit.
+        let fr = "annulation de la requête à cause du délai écoulé pour l'exécution";
+        assert_eq!(graph_failure(cancelled, fr, late, limit), GraphFailure::TimedOut);
+        assert_eq!(graph_failure(cancelled, fr, soon, limit), GraphFailure::Other);
+        // The statement after one the server stopped without this side seeing the error.
+        assert_eq!(
+            graph_failure(
+                Some(&SqlState::IN_FAILED_SQL_TRANSACTION),
+                "current transaction is aborted, commands ignored until end of transaction block",
+                soon,
+                limit
+            ),
+            GraphFailure::Interrupted
+        );
+        assert_eq!(
+            graph_failure(Some(&SqlState::UNDEFINED_TABLE), "relation does not exist", late, limit),
+            GraphFailure::Other
+        );
+        assert_eq!(graph_failure(None, "", late, limit), GraphFailure::Other);
     }
 
     #[test]
