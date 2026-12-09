@@ -860,7 +860,11 @@ export interface AccountRef {
 export type AccountKind = "user" | "role";
 
 /** A catalog the connection's account cannot read; the interface writes a note for each. */
-export type Limitation = "ownAccountOnly" | "rolesHidden" | "routinesHidden";
+export type Limitation =
+  | "ownAccountOnly"
+  | "rolesHidden"
+  | "routinesHidden"
+  | "globalPrivilegesHidden";
 
 export type PrivilegeScope = "global" | "database" | "schema" | "table" | "column" | "routine" | "sequence";
 

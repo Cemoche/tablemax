@@ -1921,6 +1921,8 @@ export const strings = {
         "Only your own account is listed: this connection's account may not read the other accounts (on MySQL and MariaDB that takes SELECT on the mysql database).",
       rolesHidden: "Role memberships are not shown: this connection's account may not read them.",
       routinesHidden: "Privileges on routines are not shown: this connection's account may not read them.",
+      globalPrivilegesHidden:
+        "Global privileges are not shown: the server does not list those of a MariaDB role, so this role may hold more than what appears here.",
     },
     limitationOther: (key: string) => `Part of this information could not be read (${key}).`,
     detail: "Account details",
