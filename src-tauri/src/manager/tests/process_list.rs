@@ -18,7 +18,6 @@ use crate::driver::processes::{
 };
 use crate::driver::query::Statement;
 use crate::driver::{Canceller, ColumnMeta, DbObject, ObjectRef};
-use crate::error::ServerCode;
 use crate::store::EnvTag;
 use crate::value::CellValue;
 
@@ -183,7 +182,7 @@ impl Session for ProcSession {
             let id: u64 = id.parse().unwrap();
             if self.gone.contains(&id) {
                 return Err(AppError::new(ErrorKind::NotFound, format!("Unknown thread id: {id}"))
-                    .with_code(ServerCode::Mysql(1094)));
+                    .with_code(1094));
             }
             return Ok(StatementOutcome {
                 result: None,

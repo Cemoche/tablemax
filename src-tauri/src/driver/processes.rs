@@ -36,7 +36,7 @@ use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use serde::{Deserialize, Serialize};
 
 use super::{Dialect, ResultSet, Session, StatementOutcome};
-use crate::error::{AppError, AppResult, ErrorKind, ServerCode};
+use crate::error::{AppError, AppResult, ErrorKind};
 use crate::value::{CellValue, JS_MAX_SAFE_INTEGER, TEXT_PREVIEW_CHARS};
 
 /// Why `list` and `kill` refuse a SQLite session.
@@ -521,20 +521,22 @@ async fn not_signalled(
 
 /// What a refused kill means, and its text: the server's own message about the kill
 /// statement (an id, a privilege), cut to [`MAX_ERROR_CHARS`], except for an id MySQL /
-/// MariaDB do not know (error 1094). The kind comes from the error's code, never from
-/// its wording (the server may answer in another language).
+/// MariaDB do not know (error 1094). The kind comes from the error's code
+/// (`AppError::sqlstate` on PostgreSQL, the error number `AppError::code` on MySQL /
+/// MariaDB), never from its wording (the server may answer in another language).
 fn kill_error(dialect: Dialect, e: AppError) -> (KillOutcomeKind, String) {
-    // The driver maps error 1094 ("Unknown thread id", whatever the server's language) to
-    // `NotFound`; nothing else a `KILL` can answer has that kind.
-    if dialect == Dialect::MySql && e.kind == ErrorKind::NotFound {
-        return (KillOutcomeKind::NotFound, NO_SUCH_PROCESS.to_string());
-    }
-    let kind = match &e.code {
+    let kind = match dialect {
         // insufficient_privilege: "permission denied to terminate process", "must be a
         // superuser to terminate superuser process"…
-        Some(ServerCode::Sqlstate(state)) if state == "42501" => KillOutcomeKind::NotPermitted,
+        Dialect::Postgres if e.sqlstate.as_deref() == Some("42501") => {
+            KillOutcomeKind::NotPermitted
+        }
+        // 1094 "Unknown thread id" (the driver also maps it to `NotFound`).
+        Dialect::MySql if e.code == Some(1094) || e.kind == ErrorKind::NotFound => {
+            return (KillOutcomeKind::NotFound, NO_SUCH_PROCESS.to_string());
+        }
         // 1095 "You are not owner of thread", 1227 "Access denied; you need … privilege".
-        Some(ServerCode::Mysql(1095 | 1227)) => KillOutcomeKind::NotPermitted,
+        Dialect::MySql if matches!(e.code, Some(1095 | 1227)) => KillOutcomeKind::NotPermitted,
         _ => KillOutcomeKind::Failed,
     };
     let text = if e.message.is_empty() {
@@ -1510,7 +1512,7 @@ mod tests {
         Done,
         Fail(ErrorKind, &'static str),
         /// A server error with its code.
-        Coded(ErrorKind, &'static str, ServerCode),
+        Coded(ErrorKind, &'static str, Code),
     }
 
     /// A session that records every statement it is sent and answers from a script
@@ -1636,9 +1638,13 @@ mod tests {
                     sets_dropped: 0,
                 }),
                 Answer::Fail(kind, message) => Err(AppError::new(*kind, *message)),
-                Answer::Coded(kind, message, code) => {
-                    Err(AppError::new(*kind, *message).with_code(code.clone()))
-                }
+                Answer::Coded(kind, message, code) => Err(match code {
+                    Code::Sqlstate(state) => AppError::new(*kind, *message).with_sqlstate(*state),
+                    // MySQL / MariaDB: their number, and the SQLSTATE they send with it.
+                    Code::Mysql(n) => AppError::new(*kind, *message)
+                        .with_code(*n)
+                        .with_sqlstate("HY000"),
+                }),
             };
             if let Some((prefix, flag)) = &self.stop_after
                 && sql.starts_with(prefix)
@@ -1665,7 +1671,13 @@ mod tests {
         }
     }
 
-    fn coded(kind: ErrorKind, message: &'static str, code: ServerCode) -> Answer {
+    /// The code a server gives with an error, as the drivers keep it in `AppError`.
+    enum Code {
+        Sqlstate(&'static str),
+        Mysql(u16),
+    }
+
+    fn coded(kind: ErrorKind, message: &'static str, code: Code) -> Answer {
         Answer::Coded(kind, message, code)
     }
 
@@ -1719,7 +1731,8 @@ mod tests {
         fn pg_target(id: u64) -> KillTarget {
             pg(id, 1_765_200_000_000_000 + id)
         }
-        let cases: [(Dialect, &str, u64, fn(u64) -> KillTarget); 2] = [
+        type Case = (Dialect, &'static str, u64, fn(u64) -> KillTarget);
+        let cases: [Case; 2] = [
             (
                 Dialect::Postgres,
                 "SELECT pg_backend_pid()",
@@ -1845,7 +1858,7 @@ mod tests {
                     coded(
                         ErrorKind::Query,
                         "permission denied to cancel query",
-                        ServerCode::Sqlstate("42501".into()),
+                        Code::Sqlstate("42501"),
                     ),
                 ),
                 (pid(12), one(CellValue::Bool(true))),
@@ -1861,7 +1874,7 @@ mod tests {
                     coded(
                         ErrorKind::Query,
                         "division by zero",
-                        ServerCode::Sqlstate("22012".into()),
+                        Code::Sqlstate("22012"),
                     ),
                 ),
             ],
@@ -1915,7 +1928,7 @@ mod tests {
                     coded(
                         ErrorKind::NotFound,
                         "Numéro de thread inconnu: 10",
-                        ServerCode::Mysql(1094),
+                        Code::Mysql(1094),
                     ),
                 ),
                 (
@@ -1924,7 +1937,7 @@ mod tests {
                     coded(
                         ErrorKind::Query,
                         "Vous n'êtes pas propriétaire du processus 11",
-                        ServerCode::Mysql(1095),
+                        Code::Mysql(1095),
                     ),
                 ),
                 ("KILL CONNECTION 12", Answer::Done),
@@ -1934,12 +1947,12 @@ mod tests {
                     coded(
                         ErrorKind::Query,
                         "Access denied; you need (at least one of) the SUPER privilege(s)",
-                        ServerCode::Mysql(1227),
+                        Code::Mysql(1227),
                     ),
                 ),
                 (
                     "KILL CONNECTION 15",
-                    coded(ErrorKind::Query, long, ServerCode::Mysql(1105)),
+                    coded(ErrorKind::Query, long, Code::Mysql(1105)),
                 ),
             ],
         );

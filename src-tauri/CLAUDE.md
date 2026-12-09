@@ -19,9 +19,15 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   preview, full cell value statements); `Session::apply` runs them in one transaction.
   `processes.rs`: server processes (Process List) through the `Session` trait: `list`
   (PostgreSQL `pg_stat_activity`, MySQL / MariaDB `SHOW FULL PROCESSLIST`, never the
-  listing session itself), `kill_sql` / `kill` (the id stays a `u64` up to the statement
-  text, one outcome per id, the own session refused). Other sessions' statement text is
-  cut like a cell, never logged, never in an error. Callers add the safe mode guard.
+  listing session itself), `kill_sql` / `kill` on typed `KillTarget { id, started }` (no
+  id-only kill; PostgreSQL: one statement checks the session's start, `PG_STARTED`, and
+  that it is not the listing session, then signals; MySQL / MariaDB: the id alone, at most
+  `u32::MAX`), one outcome per target with a `KillOutcomeKind` read from server error
+  codes (`AppError::sqlstate` on PostgreSQL, the number `AppError::code` on MySQL /
+  MariaDB; neither is serialised), targets deduplicated and capped. Other
+  sessions' statement text is cut like a cell, never logged, never in an error. The
+  manager's `processes_*` commands add the safe mode guard, the confirmed statements,
+  the batch control and the history, and kill only what the session's last list showed.
   `readonly.rs`: metrics board widget queries on any `&dyn Session`. `run` holds a lock per
   session for its whole sequence, sends only one read statement (allow-list of first
   keywords per engine; MySQL executable comments, hints and `INTO OUTFILE` refused), sends

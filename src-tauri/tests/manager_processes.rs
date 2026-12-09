@@ -519,6 +519,43 @@ async fn a_reconnect_leaves_nothing_killable_through_a_new_session() {
     }
 }
 
+/// A database switch (PostgreSQL) moves the browse connection only: the dialog's session
+/// keeps its connection, so what it listed and what was confirmed is still what it kills,
+/// on the same server, and nothing else of the workspace is touched by the kill.
+#[tokio::test]
+async fn a_database_switch_leaves_the_dialog_session_alone() {
+    for p in targets() {
+        if p.kind != DriverKind::Postgres {
+            continue;
+        }
+        let fx = fixture(&p, EnvTag::Local).await;
+        let sid = fx.mgr.open_sql_session(&fx.ws).await.unwrap();
+        let mut victim = Victim::start(&p).await;
+        wait_for(&fx.mgr, &sid, victim.target.id, is_sleeping).await;
+        let approved = approve(&fx.mgr, &sid, &[victim.target], KillAction::Query).await;
+
+        let switched = fx.mgr.switch_database(&fx.ws, "postgres").await.unwrap();
+        assert_eq!(switched.database.as_deref(), Some("postgres"));
+        // The same session, not reopened: its last list still holds the victim.
+        let out = fx
+            .mgr
+            .processes_kill(
+                &sid,
+                &[victim.target],
+                KillAction::Query,
+                true,
+                Some(&approved),
+            )
+            .await
+            .unwrap();
+        assert_eq!(out[0].kind, KillOutcomeKind::Killed, "{out:?}");
+        assert_eq!(out[0].sql, approved[0]);
+        victim.ended().await;
+        victim.session.close().await.unwrap();
+        fx.mgr.close_workspace(&fx.ws).await.unwrap();
+    }
+}
+
 /// The list read on the dedicated session is cancellable through `cancel` like any batch,
 /// and a kill is refused while it runs.
 #[tokio::test]
