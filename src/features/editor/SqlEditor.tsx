@@ -54,7 +54,7 @@ interface Props {
 // its old keys inert. Mod-[ / Mod-] (indentLess / indentMore) are tab.previous / tab.next's
 // (spec §5.5: the tab keys win in the editor). Shift-Mod-k (deleteLine) is
 // connection.open's key (#88): the app key wins, it must not delete a line on its way.
-const CM_DEFAULT_KEYMAP = defaultKeymap.filter(
+export const CM_DEFAULT_KEYMAP = defaultKeymap.filter(
   (b) => !["Mod-Enter", "Mod-/", "Mod-i", "Mod-[", "Mod-]", "Shift-Mod-k"].includes(b.key ?? ""),
 );
 // The completion list's keys (arrows, Enter, Escape…) without the keys that start it
@@ -66,7 +66,7 @@ export const CM_COMPLETION_KEYMAP = completionKeymap.filter((b) => b.run !== sta
  * The editor's region for the keymap's precedence (spec §5.5 #90): its keys win in it. On
  * the text only, not on the whole editor: in CodeMirror's search panel the app keys act.
  */
-const EDITOR_REGION = EditorView.contentAttributes.of({ [FOCUS_SCOPE_ATTR]: "editor" });
+export const EDITOR_REGION = EditorView.contentAttributes.of({ [FOCUS_SCOPE_ATTR]: "editor" });
 
 /** Does `e` press one of `specs`? */
 const pressed = (e: KeyboardEvent, specs: readonly string[]) => specs.some((s) => matchShortcut(e, s));
