@@ -474,6 +474,9 @@ impl Drop for EndResendLoop<'_> {
 struct State {
     workspaces: HashMap<String, Workspace>,
     sessions: HashMap<String, Arc<SqlSession>>,
+    /// Board sessions being opened, by workspace id: each holds a slot of
+    /// `MAX_BOARD_SESSIONS` from before it connects (`board_sessions.rs`).
+    board_reservations: HashMap<String, usize>,
     /// The window (label) each open workspace belongs to, by workspace id: written with
     /// the workspace ([`Opening::settle`], the only place a workspace is inserted) and
     /// removed with it ([`State::take_workspace`]). A workspace without an entry cannot

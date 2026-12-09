@@ -55,7 +55,8 @@ pub const BOARD_SESSION_CLOSED: &str = "the board session was closed";
 /// `board_query` while another runs on the same session. `Query`, not `Invalid`: the
 /// board retries it rather than stopping the widget (the interface never sends two).
 pub const BOARD_QUERY_RUNNING: &str = "a widget query is already running on this board session";
-const TOO_MANY_BOARD_SESSIONS: &str = "too many board sessions are open in this workspace";
+pub(super) const TOO_MANY_BOARD_SESSIONS: &str =
+    "too many board sessions are open in this workspace";
 const DATABASE_MOVED: &str = "the workspace moved to another database";
 /// Longest error message `board_session_open` and `board_query` return, in characters.
 pub(super) const MAX_ERROR_CHARS: usize = 1000;
@@ -142,14 +143,17 @@ fn is_server_timeout(dialect: Dialect, e: &AppError) -> bool {
 /// instead of retrying it at every backoff. A read-only transaction refusing a user
 /// function that writes, or a built-in one the list does not know: PostgreSQL SQLSTATE
 /// 25006; MySQL / MariaDB 1792 (read-only transaction) and 1290 (the server runs
-/// `--read-only` or `--super-read-only`); SQLite `SQLITE_READONLY` (8, and its extended
-/// codes). A syntax error, a missing table or a missing privilege stays `Query`: the user
-/// may fix the schema or the grants, and the board retries slowly.
+/// `--read-only` or `--super-read-only`); SQLite plain `SQLITE_READONLY` (8) only: its
+/// extended codes (`SQLITE_READONLY_ROLLBACK` 776 after a writer died mid-transaction,
+/// `_RECOVERY`, `_CANTLOCK`, `_CANTINIT`, `_DBMOVED`) describe the file's state, which
+/// the read-write browse connection or time sets right. A syntax error, a missing table
+/// or a missing privilege stays `Query`: the user may fix the schema or the grants, and
+/// the board retries slowly.
 fn is_read_only_refusal(dialect: Dialect, e: &AppError) -> bool {
     match dialect {
         Dialect::Postgres => e.sqlstate.as_deref() == Some("25006"),
         Dialect::MySql => matches!(e.code, Some(1792 | 1290)),
-        Dialect::Sqlite => e.code.is_some_and(|c| c & 0xff == 8),
+        Dialect::Sqlite => e.code == Some(8),
         Dialect::SqlServer | Dialect::ClickHouse => false,
     }
 }
@@ -212,22 +216,33 @@ impl SessionManager {
     }
 
     async fn open_board(&self, workspace_id: &str) -> AppResult<String> {
-        let (kind, database, sqlite_path) = {
-            let st = self.state();
+        let (kind, database, sqlite_path, mut slot) = {
+            let mut st = self.state();
             let ws = st
                 .workspaces
                 .get(workspace_id)
                 .ok_or_else(|| workspace_not_found(workspace_id))?;
-            if board_count(&st, workspace_id) >= MAX_BOARD_SESSIONS {
-                return Err(AppError::new(ErrorKind::Invalid, TOO_MANY_BOARD_SESSIONS));
-            }
-            (
+            let (kind, database, sqlite_path) = (
                 ws.config.kind,
                 ws.database.clone(),
                 ws.config.sqlite_path.clone(),
-            )
+            );
+            board_dialect(kind)?;
+            // The slot is taken before connecting: concurrent opens never connect past
+            // the cap.
+            if board_slots(&st, workspace_id) >= MAX_BOARD_SESSIONS {
+                return Err(AppError::new(ErrorKind::Invalid, TOO_MANY_BOARD_SESSIONS));
+            }
+            *st.board_reservations
+                .entry(workspace_id.to_string())
+                .or_default() += 1;
+            let slot = Reservation {
+                mgr: self,
+                workspace_id,
+                held: true,
+            };
+            (kind, database, sqlite_path, slot)
         };
-        board_dialect(kind)?;
         let session = if kind == DriverKind::Sqlite {
             let path = sqlite_path
                 .ok_or_else(|| AppError::new(ErrorKind::Invalid, "sqlite_path is required"))?;
@@ -239,19 +254,28 @@ impl SessionManager {
             let _ = close_bounded(AnySession::Sql(session)).await;
             return Err(e);
         }
-        self.register_board(workspace_id, session, database).await
+        let id = self
+            .register_board(workspace_id, session, database, true)
+            .await?;
+        // Registering gave the slot back, in the same lock.
+        slot.held = false;
+        Ok(id)
     }
 
+    /// Registers `session` as a board session of the workspace. `reserved`: the caller
+    /// holds a [`Reservation`] for it, which a successful registration releases.
     pub(super) async fn register_board(
         &self,
         workspace_id: &str,
         session: Arc<dyn Session>,
         database: Option<String>,
+        reserved: bool,
     ) -> AppResult<String> {
         let id = uuid::Uuid::new_v4().to_string();
         let refused = {
             let mut guard = self.state();
-            let open = board_count(&guard, workspace_id);
+            // The other sessions and reservations of the workspace.
+            let open = board_slots(&guard, workspace_id).saturating_sub(usize::from(reserved));
             let st = &mut *guard;
             match st.workspaces.get_mut(workspace_id) {
                 // The workspace was closed while we were connecting.
@@ -274,6 +298,9 @@ impl SessionManager {
                         ..SqlSession::new(workspace_id, session.clone())
                     };
                     st.sessions.insert(id.clone(), Arc::new(entry));
+                    if reserved {
+                        release(st, workspace_id);
+                    }
                     None
                 }
             }
@@ -456,14 +483,47 @@ impl SessionManager {
     }
 }
 
-/// Board sessions the workspace holds now.
-fn board_count(st: &State, workspace_id: &str) -> usize {
-    st.workspaces.get(workspace_id).map_or(0, |ws| {
+/// Board sessions the workspace holds now, and those being opened.
+fn board_slots(st: &State, workspace_id: &str) -> usize {
+    let open = st.workspaces.get(workspace_id).map_or(0, |ws| {
         ws.sql_sessions
             .iter()
             .filter(|id| st.sessions.get(*id).is_some_and(|e| e.board.is_some()))
             .count()
-    })
+    });
+    let opening = st
+        .board_reservations
+        .get(workspace_id)
+        .copied()
+        .unwrap_or(0);
+    open + opening
+}
+
+/// Gives one board session slot of the workspace back.
+fn release(st: &mut State, workspace_id: &str) {
+    if let Some(n) = st.board_reservations.get_mut(workspace_id) {
+        *n = n.saturating_sub(1);
+        if *n == 0 {
+            st.board_reservations.remove(workspace_id);
+        }
+    }
+}
+
+/// A board session slot taken before connecting (`State::board_reservations`); given
+/// back when dropped (an open that failed or was abandoned), unless the registration of
+/// its session gave it back first (`held` false).
+struct Reservation<'a> {
+    mgr: &'a SessionManager,
+    workspace_id: &'a str,
+    held: bool,
+}
+
+impl Drop for Reservation<'_> {
+    fn drop(&mut self) {
+        if self.held {
+            release(&mut self.mgr.state(), self.workspace_id);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -524,11 +584,11 @@ mod tests {
         for code in [1064, 1142, 1146, 1205, 1213, 1317, 3024, 1969] {
             assert!(!is_read_only_refusal(Dialect::MySql, &my(code)), "{code}");
         }
-        // SQLITE_READONLY and its extended codes; not the generic error, not BUSY.
-        for code in [8, 264, 1032] {
-            assert!(is_read_only_refusal(Dialect::Sqlite, &my(code)), "{code}");
-        }
-        for code in [1, 5, 23] {
+        // Plain SQLITE_READONLY only. Its extended codes are the file's state (776: a hot
+        // journal left by a writer that died), set right by the browse connection or
+        // time: retried. Nor the generic error, BUSY or AUTH.
+        assert!(is_read_only_refusal(Dialect::Sqlite, &my(8)));
+        for code in [264, 520, 776, 1032, 1288, 1, 5, 23] {
             assert!(!is_read_only_refusal(Dialect::Sqlite, &my(code)), "{code}");
         }
         // Codes are per engine, and an error without one is no refusal.

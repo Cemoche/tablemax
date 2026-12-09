@@ -160,7 +160,11 @@ async fn scripted_board(fx: &Fx, session: Arc<Scripted>) -> (String, String) {
         Arc::default(),
     ));
     insert_stub_workspace(&fx.mgr, &ws, browse);
-    let sid = fx.mgr.register_board(&ws, session, None).await.unwrap();
+    let sid = fx
+        .mgr
+        .register_board(&ws, session, None, false)
+        .await
+        .unwrap();
     (ws, sid)
 }
 
@@ -841,6 +845,57 @@ async fn board_sessions_are_bounded_per_workspace() {
     assert_eq!(e.kind, ErrorKind::Invalid);
     fx.mgr.close_sql_session(&open[0]).await.unwrap();
     fx.mgr.open_board_session(id).await.unwrap();
+}
+
+/// The slot of a board session is taken before connecting: with every slot held by
+/// sessions still being opened, a new open is refused before it reaches the server (the
+/// stub workspace's server is never dialled: the refusal is the cap's, not a connection
+/// error). Concurrent opens never get past the cap and leave no slot behind.
+#[tokio::test]
+async fn board_session_slots_are_taken_before_connecting() {
+    use crate::manager::board_sessions::TOO_MANY_BOARD_SESSIONS;
+    let fx = fixture();
+    let browse: Arc<dyn Session> = Arc::new(StubbornSession::new(
+        Duration::ZERO,
+        Duration::ZERO,
+        Arc::default(),
+    ));
+    insert_stub_workspace(&fx.mgr, "w-opening", browse);
+    fx.mgr
+        .state()
+        .board_reservations
+        .insert("w-opening".into(), MAX_BOARD_SESSIONS);
+    let e = fx.mgr.open_board_session("w-opening").await.unwrap_err();
+    assert_eq!(
+        (e.kind, e.message.as_str()),
+        (ErrorKind::Invalid, TOO_MANY_BOARD_SESSIONS)
+    );
+    assert_eq!(
+        fx.mgr.state().board_reservations.get("w-opening"),
+        Some(&MAX_BOARD_SESSIONS)
+    );
+
+    let ws = sqlite_ws(&fx).await;
+    let opens: Vec<_> = (0..MAX_BOARD_SESSIONS * 2)
+        .map(|_| {
+            let (mgr, id) = (fx.mgr.clone(), ws.workspace_id.clone());
+            tokio::spawn(async move { mgr.open_board_session(&id).await })
+        })
+        .collect();
+    let mut opened = 0;
+    for open in opens {
+        match open.await.unwrap() {
+            Ok(_) => opened += 1,
+            Err(e) => assert_eq!(e.message, TOO_MANY_BOARD_SESSIONS),
+        }
+    }
+    assert_eq!(opened, MAX_BOARD_SESSIONS);
+    assert!(
+        !fx.mgr
+            .state()
+            .board_reservations
+            .contains_key(&ws.workspace_id)
+    );
 }
 
 /// SQLite board sessions open the file read-only: even with `query_only` lifted on the
