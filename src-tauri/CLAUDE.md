@@ -33,6 +33,18 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   `Session::stream_rows` (file exports): every row of one statement, values whole (bytes
   too), sent in `RowBatch`es of `STREAM_BATCH_ROWS` through a bounded channel; reads only,
   cancellable, and a reader that goes away stops the read on the server.
+  `bulk.rs` + `Session::insert_batches` (file imports; no command reaches it yet): rows from
+  a bounded channel written by multi-row `INSERT`s in one transaction, all or nothing.
+  Values are always bound parameters, names quoted (`sql.rs`), a NUL byte in a name
+  refused; batches bounded in rows and bytes (`BulkBatcher`, enforced), statements by the
+  server's own limits (parameters, `max_allowed_packet`); a failed statement is rolled
+  back, then replayed row by row in a transaction that is never kept, to name the line;
+  cancel by flag or `canceller()`; an interrupted `COMMIT` or a rollback that could not
+  be confirmed (the connection is then dropped at once and nothing more is sent on it)
+  are the errors with an unknown outcome (`bulk::outcome_unknown`); messages are cut to
+  `MAX_MESSAGE_BYTES` (a database quotes the value it refuses). MySQL / MariaDB: only a
+  base table on a transactional engine without an `INSERT` trigger (fails closed). The
+  caller applies safe mode first.
   `accounts/`: users, roles and privileges, read only (`list_accounts`, `account_detail`
   dispatch by dialect to `postgres.rs` / `mysql.rs`; every statement in the file's
   `ALL_SQL`, tested to be a read that never names a password or hash column nor reads
@@ -66,13 +78,21 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   a `user_version` higher than the build knows is left alone.
 - `boards.rs` — metrics boards: wire types, shared limits (`src/lib/board-limits.json`),
   validation of a whole board (every widget query one read in the connection's dialect,
-  bounds, overlaps) and storage in `app.db` (`boards`, names unique per connection,
+  bounds, overlaps; SQL Server refused until `readonly` has a T-SQL path) and storage in `app.db` (`boards`, names unique per connection,
   optimistic saves on `updatedAt`, deleted with the connection).
 - `safety.rs` — safe mode: statement classification (read / write, strict and fail-safe),
   effective mode per connection (prod defaults to confirm writes), which statements of a
   batch need a confirmation. `safety/side_effects.rs`: the built-in functions that make a
   query a write (`pg_terminate_backend`, `nextval`, `GET_LOCK`…), per dialect, with the
   rule for listing one; user-defined functions are not known and stay reads.
+  `safety/tsql.rs`: the SQL Server reader, apart from the shared lexer: a text is a whole
+  batch (statements follow each other without `;`), a read only when every statement
+  starts with `SELECT` / `WITH` and no word that starts another statement appears
+  anywhere; what it is not sure SQL Server reads the same way is a write (the list is in
+  its module docs); a T-SQL read may be several statements; `sql_server_single_dml` (one
+  statement that changes rows). The questions `sqlcmd` can ask a real server are in
+  `tests/docker/mssql-lexing-probe.sql` (SQL Server workflow, run for every change under
+  `safety/`): a rule is relaxed only with a probe line that asserts what it relies on.
 - `settings.rs` — user settings in `<app_data_dir>/settings.json` (versioned, written
   atomically and owner-only, read field by field, values clamped, unsafe editor font
   family reset to "", keymap entries with an unknown action id or an invalid shortcut

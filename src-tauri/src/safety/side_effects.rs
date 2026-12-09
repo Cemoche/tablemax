@@ -46,6 +46,10 @@
 //!   when the bundled SQLite has a `SQLITE_DIRECTONLY` function or a `pragma_…`
 //!   function taking an argument that is not covered (`tests/safety.rs`). MySQL and
 //!   MariaDB have no such catalog to test against.
+//!   SQL Server's list is short because T-SQL functions cannot change the database
+//!   (procedures do, and a procedure only runs through `EXEC`, which is a write as a
+//!   statement: `safety/tsql.rs`). It was written from the Transact-SQL reference alone
+//!   and has not been checked against a server.
 //! - Matching is by name only (see `calls_side_effect_function` in `safety.rs`): a user
 //!   function named like a listed one asks for a confirmation too. In PostgreSQL so does
 //!   a column or a relation named like one after a `.` (`t.setval`), because `x.f` calls
@@ -60,16 +64,13 @@ struct Names {
     prefixes: &'static [&'static str],
 }
 
-/// True when `name` (any case) is a listed function of `dialect`. A dialect without a
-/// list fails closed: every function is taken for one with side effects.
+/// True when `name` (any case) is a listed function of `dialect`.
 pub(super) fn is_listed(dialect: Dialect, name: &str) -> bool {
     let names = match dialect {
         Dialect::Postgres => &POSTGRES,
         Dialect::MySql => &MYSQL,
         Dialect::Sqlite => &SQLITE,
-        // No T-SQL list yet (`classify` has no T-SQL reading either: every statement
-        // is a write). Should a reading come first, every call stays a write.
-        Dialect::SqlServer => return true,
+        Dialect::SqlServer => &SQLSERVER,
     };
     names.exact.iter().any(|n| name.eq_ignore_ascii_case(n))
         || names.prefixes.iter().any(|p| {
@@ -321,14 +322,44 @@ const SQLITE: Names = Names {
 /// 3.46: `pragma_journal_mode('wal')` reads `wal` as a schema name).
 const SQLITE_TABLE_VALUED: &[&str] = &["pragma_optimize"];
 
+/// SQL Server. Sources: "Rowset functions", "System stored procedures", "General
+/// extended stored procedures" and `AI_GENERATE_EMBEDDINGS` of the Transact-SQL reference.
+///
+/// `NEXT VALUE FOR seq` (rule 1) has no `(` and is matched in `safety/tsql.rs`, which
+/// also takes the three rowset functions for statement words wherever they stand.
+const SQLSERVER: Names = Names {
+    exact: &[
+        // 6. Rowset functions: run a query, a procedure or a provider command given as
+        //    text, on this server or another one (`OPENROWSET(BULK …)` only reads a
+        //    file, but is called by the same name).
+        "opendatasource",
+        "openquery",
+        "openrowset",
+        // 6. Sends its input to an external model endpoint (SQL Server 2025, Azure SQL).
+        "ai_generate_embeddings",
+    ],
+    prefixes: &[
+        // 1 to 6. System and extended stored procedures, listed as families: they
+        //    change settings and objects (`sp_configure`, `sp_rename`), take locks
+        //    (`sp_getapplock`), set session state (`sp_set_session_context`), run
+        //    commands and SQL given as text (`xp_cmdshell`, `sp_executesql`,
+        //    `sp_OACreate`) and write files (`xp_…`). T-SQL only runs a procedure
+        //    through `EXEC`; this keeps a call written like a function a write, at the
+        //    price of user functions named `sp_…` or `xp_…`.
+        "sp_",
+        "xp_",
+    ],
+};
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const ALL: [(Dialect, &Names); 3] = [
+    const ALL: [(Dialect, &Names); 4] = [
         (Dialect::Postgres, &POSTGRES),
         (Dialect::MySql, &MYSQL),
         (Dialect::Sqlite, &SQLITE),
+        (Dialect::SqlServer, &SQLSERVER),
     ];
 
     /// Names are compared without case against lowercase entries: an entry with an
@@ -392,8 +423,19 @@ mod tests {
         assert!(!is_listed(Dialect::MySql, "PG_TERMINATE_BACKEND"));
         assert!(is_listed(Dialect::Sqlite, "LOAD_EXTENSION"));
         assert!(!is_listed(Dialect::MySql, "LOAD_EXTENSION"));
-        // A dialect without a list fails closed: every name is listed.
-        assert!(is_listed(Dialect::SqlServer, "LEN"));
-        assert!(is_listed(Dialect::SqlServer, "MY_FUNCTION"));
+        let tsql = Dialect::SqlServer;
+        assert!(is_listed(tsql, "OPENROWSET"));
+        assert!(is_listed(tsql, "OpenQuery"));
+        assert!(is_listed(tsql, "opendatasource"));
+        assert!(is_listed(tsql, "AI_GENERATE_EMBEDDINGS"));
+        assert!(!is_listed(tsql, "AI_GENERATE_CHUNKS"));
+        assert!(is_listed(tsql, "SP_EXECUTESQL"));
+        assert!(is_listed(tsql, "xp_cmdshell"));
+        assert!(is_listed(tsql, "Sp_"));
+        assert!(!is_listed(tsql, "LEN"));
+        assert!(!is_listed(tsql, "SP"));
+        assert!(!is_listed(tsql, "OPENJSON"));
+        assert!(!is_listed(tsql, "DBO_SP_X"));
+        assert!(!is_listed(pg, "XP_CMDSHELL"));
     }
 }

@@ -661,6 +661,8 @@ async fn pg_only_the_first_result_of_a_statement_is_kept() {
             .await
             .unwrap();
         assert_eq!(out.rows_affected, Some(1));
+        // PostgreSQL keeps the first set only (#413); the extra sets of #36 are MySQL's.
+        assert!(out.more.is_empty() && out.sets_dropped == 0);
         let rs = out.result.expect("the first rule's rows");
         assert_eq!(column_names(&rs), ["one"]);
         assert!(!rs.rows.is_empty());

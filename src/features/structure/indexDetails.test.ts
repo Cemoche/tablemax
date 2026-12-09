@@ -48,3 +48,20 @@ test("SQLite [bracketed] identifiers and SQL comments are not the index's WHERE 
   expect(indexDetails("CREATE INDEX i ON t(a) /* partial */ WHERE a > 1")).toEqual({ type: "", condition: "a > 1" });
   expect(indexDetails("CREATE INDEX i ON t(a) -- note\nWHERE b IS NULL")).toEqual({ type: "", condition: "b IS NULL" });
 });
+
+test("MySQL / MariaDB definitions (#52): the method after the key parts, never a condition", () => {
+  expect(indexDetails("CREATE UNIQUE INDEX `ix` ON `d`.`t` (`code`(10), `id` DESC) USING BTREE")).toEqual({
+    type: "BTREE",
+    condition: "",
+  });
+  expect(indexDetails("ALTER TABLE `d`.`t` ADD PRIMARY KEY (`id`) USING BTREE")).toEqual({ type: "BTREE", condition: "" });
+  expect(indexDetails("CREATE INDEX `h` ON `d`.`t` (`code`) USING BTREE INVISIBLE")).toEqual({ type: "BTREE", condition: "" });
+  // A name or an expression saying "using" / "where" is no clause.
+  expect(indexDetails("CREATE INDEX `where using` ON `d`.`t` ((concat(`a`,_utf8mb4'where'))) USING HASH")).toEqual({
+    type: "HASH",
+    condition: "",
+  });
+  // FULLTEXT and SPATIAL have no USING: no type (the definition names the kind).
+  expect(indexDetails("CREATE FULLTEXT INDEX `f` ON `d`.`t` (`body`)")).toEqual({ type: "", condition: "" });
+  expect(indexDetails("CREATE SPATIAL INDEX `s` ON `d`.`t` (`g`)")).toEqual({ type: "", condition: "" });
+});
