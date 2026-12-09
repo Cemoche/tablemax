@@ -309,22 +309,6 @@ export function IndexView({
     { enabled: editable, skipInEditable: true },
   );
 
-  // A row added with `+ Index` takes the focus in its name field (not one restored with the draft).
-  const seenAdded = useRef<Set<string> | null>(null);
-  useEffect(() => {
-    if (!editable || !info) {
-      seenAdded.current = null;
-      return;
-    }
-    const ids = new Set(draft.addedIndexes.map((a) => a.tempId));
-    const before = seenAdded.current;
-    seenAdded.current = ids;
-    if (!before) return;
-    const fresh = draft.addedIndexes.find((a) => !before.has(a.tempId));
-    if (fresh)
-      root.current?.querySelector<HTMLElement>(`tr[data-index-row="a:${fresh.tempId}"] [data-name-field]`)?.focus();
-  }, [editable, info, draft.addedIndexes]);
-
   const openMenu = (row: Row, anchor: MenuAnchor | null) => {
     if (!editable || !anchor) return;
     if ("existing" in row && undroppable(dialect, row.existing)) return;
