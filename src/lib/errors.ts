@@ -48,6 +48,15 @@ export function isImportExpired(e: AppError): boolean {
 }
 
 /**
+ * `board_save` refused the board because of the widget titled `title` (boards.rs `validate`
+ * names the widget at fault: `widget "Sales": …`). False for a refusal about another widget,
+ * two widgets that overlap, or the board itself.
+ */
+export function isRefusalOfWidget(e: AppError, title: string): boolean {
+  return e.kind === "invalid" && e.message.startsWith(`widget "${title}": `);
+}
+
+/**
  * A protected connection refused an unconfirmed batch or grid commit: nothing ran. Message = the
  * comma-separated indices of the statements that need confirmation ("1" or "0,1,2").
  */

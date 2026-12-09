@@ -4,7 +4,7 @@ import { EditorView } from "@codemirror/view";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { readFileSync, readdirSync } from "node:fs";
-import { join } from "node:path";
+import { join, posix } from "node:path";
 import { useState } from "react";
 import { beforeEach, expect, onTestFinished, test, vi } from "vitest";
 import * as ipc from "../../lib/ipc";
@@ -14,7 +14,7 @@ import type { CellValue, StatementOutcome, Widget, WidgetOptions } from "../../l
 import { useCatalog } from "../../stores/catalog";
 import { type Workspace, sqlCapabilities } from "../../stores/workspaces";
 import { testWidget } from "../../test/boards";
-import { MAX_NAME_CHARS, MAX_SQL_BYTES, MAX_VALUE_COLUMNS, MAX_WIDGETS } from "./limits";
+import { MAX_COLUMN_CHARS, MAX_NAME_CHARS, MAX_SQL_BYTES, MAX_VALUE_COLUMNS, MAX_WIDGETS } from "./limits";
 import { WidgetEditor, type WidgetEditorProps, lengthCap } from "./WidgetEditor";
 import type { WidgetBodyProps } from "./widgets/WidgetBody";
 
@@ -470,14 +470,17 @@ test("save_in_flight_turns_save_off_and_a_failure_turns_it_back_on_with_the_reas
   const saving = screen.getByRole("button", { name: S.saving });
   expect(isOff(saving)).toBe(true);
   expect(saving).toHaveAttribute("aria-busy", "true");
-  // Nothing else goes out, and the dialog does not close under the save.
+  // Nothing else goes out.
   await userEvent.click(saving);
   fireEvent.submit(dialog());
-  await userEvent.click(screen.getByRole("button", { name: S.cancel }));
-  await userEvent.keyboard("{Escape}");
   expect(onSave).toHaveBeenCalledTimes(1);
+  // Cancel does not drop the changes behind the user's back: it says the save has not answered.
+  await userEvent.click(screen.getByRole("button", { name: S.cancel }));
+  const question = screen.getByRole("dialog", { name: S.leaveSavingTitle });
+  expect(within(question).getByText(S.leaveSavingBody)).toBeInTheDocument();
+  await userEvent.click(within(question).getByRole("button", { name: S.leaveSavingCancel }));
+  expect(screen.queryByRole("dialog", { name: S.leaveSavingTitle })).toBeNull();
   expect(onCancel).not.toHaveBeenCalled();
-  expect(screen.queryByRole("dialog", { name: S.discardTitle })).toBeNull();
 
   await act(async () => pending.reject({ kind: "io", message: "boards: disk full" }));
   expect(screen.getByRole("alert")).toHaveTextContent(S.saveFailed("boards: disk full"));
@@ -485,6 +488,96 @@ test("save_in_flight_turns_save_off_and_a_failure_turns_it_back_on_with_the_reas
   expect(titleField()).toHaveValue("Orders 2");
   await userEvent.click(saveButton());
   expect(onSave).toHaveBeenCalledTimes(2);
+});
+
+test("a_save_that_never_answers_can_be_left: Cancel and Escape still close the dialog", async () => {
+  vi.useFakeTimers();
+  onTestFinished(() => {
+    vi.useRealTimers();
+  });
+  const { onSave, onCancel } = open();
+  // A promise that never settles: a backend that never answers.
+  onSave.mockReturnValue(new Promise<void>(() => {}));
+  fireEvent.change(titleField(), { target: { value: "Orders 2" } });
+  fireEvent.click(saveButton());
+  expect(onSave).toHaveBeenCalledTimes(1);
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(60 * 60 * 1000);
+  });
+  // An hour later the save is still out, and the dialog is not a trap.
+  expect(screen.getByRole("button", { name: S.saving })).toBeInTheDocument();
+  const cancel = screen.getByRole("button", { name: S.cancel });
+  expect(isOff(cancel)).toBe(false);
+  expect(cancel).toBeEnabled();
+
+  // Escape asks; Escape again goes back to waiting.
+  fireEvent.keyDown(titleField(), ESCAPE);
+  expect(screen.getByRole("dialog", { name: S.leaveSavingTitle })).toBeInTheDocument();
+  fireEvent.keyDown(document.activeElement ?? document.body, ESCAPE);
+  expect(screen.queryByRole("dialog", { name: S.leaveSavingTitle })).toBeNull();
+  expect(onCancel).not.toHaveBeenCalled();
+
+  // Cancel, then "Close Anyway": closed, and nothing is sent again.
+  fireEvent.click(cancel);
+  fireEvent.click(
+    within(screen.getByRole("dialog", { name: S.leaveSavingTitle })).getByRole("button", {
+      name: S.leaveSavingConfirm,
+    }),
+  );
+  expect(onCancel).toHaveBeenCalledTimes(1);
+  expect(onSave).toHaveBeenCalledTimes(1);
+});
+
+test("an_answer_that_comes_while_the_user_is_asked_takes_the_question_away", async () => {
+  const pending = deferred<void>();
+  const { onSave, onCancel } = open();
+  onSave.mockReturnValueOnce(pending.promise);
+  await userEvent.type(titleField(), " 2");
+  await userEvent.click(saveButton());
+  await userEvent.keyboard("{Escape}");
+  expect(screen.getByRole("dialog", { name: S.leaveSavingTitle })).toBeInTheDocument();
+  await act(async () => pending.reject({ kind: "io", message: "boards: disk full" }));
+  // The save answered: there is nothing left to wait for, and the reason is on screen.
+  expect(screen.queryByRole("dialog", { name: S.leaveSavingTitle })).toBeNull();
+  expect(screen.getByRole("alert")).toHaveTextContent(S.saveFailed("boards: disk full"));
+  expect(onCancel).not.toHaveBeenCalled();
+  expect(titleField()).toHaveValue("Orders 2");
+});
+
+test("a_late_answer_after_the_dialog_closed_is_ignored", async () => {
+  const pending = deferred<void>();
+  const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+  onTestFinished(() => errors.mockRestore());
+  const { onSave, onCancel, unmount } = open();
+  onSave.mockReturnValueOnce(pending.promise);
+  await userEvent.type(titleField(), " 2");
+  await userEvent.click(saveButton());
+  await userEvent.click(screen.getByRole("button", { name: S.cancel }));
+  await userEvent.click(screen.getByRole("button", { name: S.leaveSavingConfirm }));
+  expect(onCancel).toHaveBeenCalledTimes(1);
+  unmount();
+  await act(async () => pending.reject({ kind: "io", message: "too late" }));
+  expect(errors).not.toHaveBeenCalled();
+});
+
+test("a_refusal_that_is_not_this_widgets_is_shown_by_the_buttons: the query is not marked", async () => {
+  const { onSave } = open();
+  for (const refusal of [
+    `widget "Revenue": ${NOT_A_READ}`,
+    'widgets "Orders" and "Revenue" overlap',
+    "a board holds at most 50 widgets",
+  ]) {
+    onSave.mockRejectedValueOnce({ kind: "invalid", message: refusal });
+    await userEvent.type(titleField(), "{Backspace}s");
+    await userEvent.click(saveButton());
+    const alert = await screen.findByRole("alert");
+    expect(alert, refusal).toHaveTextContent(S.saveFailed(refusal));
+    // Not under the query, and the query is not called invalid for another widget's fault.
+    expect(describers(queryField()).some((d) => d.contains(alert)), refusal).toBe(false);
+    expect(queryField()).not.toHaveAttribute("aria-invalid");
+    expect(isOff(saveButton())).toBe(false);
+  }
+  expect(titleField()).toHaveValue("Orders");
 });
 
 test("enter_held_down_submits_once", async () => {
@@ -686,7 +779,9 @@ test("length_cap_refuses_growth_only: a text over the cap can still be shortened
 test("a_stored_query_over_the_limit_is_not_opened_in_the_editor", async () => {
   open({ initial: testWidget("w1", { sql: "x".repeat(MAX_SQL_BYTES + 1) }) });
   expect(document.querySelector(".cm-editor")).toBeNull();
-  expect(screen.getByText(S.sqlTooLongToEdit)).toBeInTheDocument();
+  const tooLong = S.sqlTooLongToEdit(MAX_SQL_BYTES + 1, MAX_SQL_BYTES);
+  expect(tooLong).toContain(MAX_SQL_BYTES.toLocaleString("en-US"));
+  expect(screen.getByText(tooLong)).toBeInTheDocument();
   expect(isOff(saveButton())).toBe(true);
   expect(saveButton()).toHaveAttribute(TIP_ATTR, S.sqlTooLong(MAX_SQL_BYTES + 1, MAX_SQL_BYTES));
   await userEvent.click(screen.getByRole("button", { name: S.sqlClear }));
@@ -713,8 +808,35 @@ test("value_columns_stop_at_the_limit", async () => {
 test("too_many_stored_value_columns_are_a_problem_with_the_limit", () => {
   const seven = Array.from({ length: MAX_VALUE_COLUMNS + 1 }, (_, i) => `c${i}`);
   open({ initial: testWidget("w1", { kind: "bar", options: options({ valueColumns: seven }) }) });
-  expect(screen.getByRole("alert")).toHaveTextContent(S.tooManyValueColumns(MAX_VALUE_COLUMNS));
+  const message = S.tooManyValueColumns(MAX_VALUE_COLUMNS);
+  expect(screen.getByRole("alert")).toHaveTextContent(message);
+  // Read with the group it is about.
+  const group = screen.getByRole("group", { name: S.valueColumns });
+  expect(describedBy(group, message)).toBe(true);
+  expect(group).toHaveAttribute("aria-invalid", "true");
+  expect(describedBy(screen.getByRole("combobox", { name: S.labelColumn }), message)).toBe(true);
   expect(isOff(saveButton())).toBe(true);
+});
+
+test("a_chosen_column_name_over_the_limit_is_refused_with_the_limit", async () => {
+  const long = "c".repeat(MAX_COLUMN_CHARS + 1);
+  const fits = "d".repeat(MAX_COLUMN_CHARS);
+  const { run, onSave } = open({ initial: testWidget("w1", { title: "Orders", kind: "value" }) });
+  run.mockResolvedValue(outcome([long, fits], [[int(1), int(2)]]));
+  await userEvent.click(runButton());
+  await screen.findByTestId("body");
+  const valueColumn = screen.getByRole("combobox", { name: S.valueColumn });
+  fireEvent.change(valueColumn, { target: { value: "0" } });
+  const message = S.columnNameTooLong(MAX_COLUMN_CHARS);
+  expect(message).toContain(String(MAX_COLUMN_CHARS));
+  expect(screen.getByRole("alert")).toHaveTextContent(message);
+  expect(describedBy(valueColumn, message)).toBe(true);
+  expect(isOff(saveButton())).toBe(true);
+  // Exactly at the limit: accepted, as by the backend.
+  fireEvent.change(valueColumn, { target: { value: "1" } });
+  expect(screen.queryByRole("alert")).toBeNull();
+  await userEvent.click(saveButton());
+  expect(onSave.mock.calls[0][0].options.valueColumns).toEqual([fits]);
 });
 
 test("a_refresh_rate_that_is_not_a_choice_is_shown_and_refused", async () => {
@@ -860,17 +982,84 @@ test("a_control_character_in_a_stored_title_is_refused_as_by_the_backend", () =>
 
 // ---- Not reachable yet ----
 
-test("only_the_boards_feature_mounts_it: nothing outside it imports the dialog (it stays behind capabilities.boards)", () => {
-  const root = join(process.cwd(), "src");
+/** A source path with forward slashes. */
+const slashes = (path: string) => path.split("\\").join("/");
+/** What a specifier names: the file without its extension, or the folder of an index file. */
+const moduleOf = (path: string) => path.replace(/\.(ts|tsx)$/, "").replace(/\/index$/, "");
+/** The module a relative specifier of `from` names (null: a package). */
+const resolved = (from: string, specifier: string) =>
+  specifier.startsWith(".") ? moduleOf(posix.normalize(posix.join(posix.dirname(from), specifier))) : null;
+/** Every module a source names: `from "…"` (imports and re-exports), `import "…"`, `import("…")`, `require("…")`. */
+const namedModules = (source: string) =>
+  [...source.matchAll(/(?:\bfrom\s*|\bimport\s*\(\s*|\brequire\s*\(\s*|\bimport\s+)(["'`])([^"'`\n]+)\1/g)].map((m) => m[2]);
+/** The modules a source hands on: `export * from "…"`, `export { … } from "…"`. */
+const reExported = (source: string) =>
+  [...source.matchAll(/\bexport\s+(?:type\s+)?(?:\*(?:\s+as\s+\w+)?|\{[^}]*\})\s*from\s*(["'])([^"'\n]+)\1/g)].map(
+    (m) => m[2],
+  );
+
+/**
+ * The files outside `features/boards/` that reach the dialog: by a static or dynamic import
+ * of its module, or of a module that re-exports it (an index file), however many times.
+ */
+function reachesTheDialog(files: { path: string; text: string }[], dialog: string): string[] {
+  const pinned = new Set([moduleOf(dialog)]);
+  for (let grew = true; grew; ) {
+    grew = false;
+    for (const file of files) {
+      if (pinned.has(moduleOf(file.path))) continue;
+      if (reExported(file.text).some((spec) => pinned.has(resolved(file.path, spec) ?? ""))) {
+        pinned.add(moduleOf(file.path));
+        grew = true;
+      }
+    }
+  }
+  return files
+    .filter((file) => !file.path.includes("/src/features/boards/"))
+    .filter((file) => namedModules(file.text).some((spec) => pinned.has(resolved(file.path, spec) ?? "")))
+    .map((file) => file.path);
+}
+
+test("only_the_boards_feature_mounts_it: nothing outside it reaches the dialog (it stays behind capabilities.boards)", () => {
+  const root = slashes(join(process.cwd(), "src"));
   const sources = (dir: string): string[] =>
     readdirSync(dir, { withFileTypes: true }).flatMap((e) => {
       const path = join(dir, e.name);
       if (e.isDirectory()) return sources(path);
       return /\.(ts|tsx)$/.test(e.name) ? [path] : [];
     });
-  const importers = sources(root).filter(
-    (path) => !/WidgetEditor(\.test)?\.tsx$/.test(path) && /from "[^"]*\/WidgetEditor"/.test(readFileSync(path, "utf8")),
-  );
+  const dialog = `${root}/features/boards/WidgetEditor.tsx`;
+  const files = sources(root).map((path) => ({ path: slashes(path), text: readFileSync(path, "utf8") }));
+  // The scan sees this file's own import of the dialog: it is not blind.
+  const here = files.find((f) => f.path.endsWith("/features/boards/WidgetEditor.test.tsx"));
+  expect(namedModules(here?.text ?? "").map((spec) => resolved(here?.path ?? "", spec))).toContain(moduleOf(dialog));
   // Task 12 mounts it from the board tab, which shows nothing without the capability.
-  for (const path of importers) expect(path.split("\\").join("/")).toContain("/src/features/boards/");
+  expect(reachesTheDialog(files, dialog)).toEqual([]);
+
+  // What it would catch, were it written: a direct import, a dynamic one, an index file passing it on.
+  const at = (path: string, text: string) => ({ path: `${root}/${path}`, text });
+  const index = at("features/boards/index.ts", 'export { WidgetEditor } from "./WidgetEditor";');
+  const barrel = at("features/index.ts", 'export * from "./boards";');
+  const cases = [
+    at("features/workspace/A.tsx", 'import { WidgetEditor } from "../boards/WidgetEditor";'),
+    at("features/workspace/B.tsx", 'const load = () => import("../boards/WidgetEditor");'),
+    at("features/workspace/C.tsx", "const { WidgetEditor } = require('../boards/WidgetEditor');"),
+    at("features/workspace/D.tsx", 'import { WidgetEditor } from "../boards";'),
+    at("App.tsx", 'import * as features from "./features";'),
+    at("features/palette/E.ts", 'export * from "../boards/index";'),
+  ];
+  expect(reachesTheDialog([...files, index, barrel, ...cases], dialog)).toEqual([
+    `${root}/features/index.ts`,
+    ...cases.map((c) => c.path),
+  ]);
+  // Inside the feature it is at home, and other imports are nobody's business.
+  expect(
+    reachesTheDialog(
+      [
+        at("features/boards/BoardTab.tsx", 'import { WidgetEditor } from "./WidgetEditor";'),
+        at("features/workspace/F.tsx", 'import { BoardTab } from "../boards/BoardTab";'),
+      ],
+      dialog,
+    ),
+  ).toEqual([]);
 });

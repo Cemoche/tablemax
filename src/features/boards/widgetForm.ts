@@ -6,7 +6,14 @@
 // is a read is NOT decided here, by any rule: only the backend classifies SQL.
 import { strings } from "../../lib/strings";
 import type { Widget, WidgetKind, WidgetOptions, XAxis } from "../../lib/types";
-import { MAX_NAME_CHARS, MAX_SQL_BYTES, MAX_VALUE_COLUMNS, MAX_WIDGETS, REFRESH_CHOICES } from "./limits";
+import {
+  MAX_COLUMN_CHARS,
+  MAX_NAME_CHARS,
+  MAX_SQL_BYTES,
+  MAX_VALUE_COLUMNS,
+  MAX_WIDGETS,
+  REFRESH_CHOICES,
+} from "./limits";
 
 const S = strings.widgetEditor;
 
@@ -127,7 +134,8 @@ export interface WidgetProblems {
 
 /**
  * What the backend would refuse in `widget` (as `finishWidget` returns it) for its title,
- * the size of its query, its refresh rate and its number of value columns, in the backend's
+ * the size of its query, its refresh rate, its number of value columns and the length of a
+ * chosen column's name, in the backend's
  * terms and with its numbers; and a board that would hold more than `MAX_WIDGETS` with it.
  * `null`: no problem. It says nothing of what the query does.
  */
@@ -153,8 +161,11 @@ export function widgetProblems(widget: Widget, otherWidgets = 0): WidgetProblems
       ? null
       : S.refreshNotAChoice(S.refreshEvery(Math.min(...REFRESH_CHOICES)), S.refreshEvery(Math.max(...REFRESH_CHOICES)));
 
-  const columns =
-    widget.options.valueColumns.length > MAX_VALUE_COLUMNS ? S.tooManyValueColumns(MAX_VALUE_COLUMNS) : null;
+  const { labelColumn, valueColumns } = widget.options;
+  let columns: string | null = null;
+  if (valueColumns.length > MAX_VALUE_COLUMNS) columns = S.tooManyValueColumns(MAX_VALUE_COLUMNS);
+  else if ([labelColumn ?? "", ...valueColumns].some((name) => codePoints(name) > MAX_COLUMN_CHARS))
+    columns = S.columnNameTooLong(MAX_COLUMN_CHARS);
   const board = otherWidgets + 1 > MAX_WIDGETS ? S.tooManyWidgets(MAX_WIDGETS) : null;
   return { title, sql, refresh, columns, board };
 }

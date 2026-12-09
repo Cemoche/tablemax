@@ -1,7 +1,7 @@
 import { EditorState, type Extension } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 import { type FormEvent, type KeyboardEvent, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { isConfirmationRequired, toAppError } from "../../lib/errors";
+import { isConfirmationRequired, isRefusalOfWidget, toAppError } from "../../lib/errors";
 import { useEffectiveShortcut } from "../../lib/keymap";
 import { ariaShortcut, formatShortcut } from "../../lib/platform";
 import { isModalOpenOver } from "../../lib/shortcuts";
@@ -28,6 +28,7 @@ import {
   hasInvisible,
   maxValueColumns,
   sameWidget,
+  sqlBytes,
   usesColumns,
   usesLabel,
   widgetProblems,
@@ -87,6 +88,8 @@ export interface WidgetEditorProps {
    * Takes the edited widget. A returned promise keeps the dialog open and Save off until
    * it settles: resolved, the caller closes the dialog; rejected (an `AppError`, the
    * backend's refusal of the board), the reason is shown and the user's text is kept.
+   * The user may leave meanwhile (Cancel or Escape, after a question): `onCancel` is then
+   * called with the promise still pending, and whatever it answers later is ignored here.
    */
   onSave: (widget: Widget) => void | Promise<void>;
   /** Closes the dialog without saving (asked first when something changed). */
@@ -129,7 +132,8 @@ interface Preview {
  * Keys: Enter in a field presses Save, in the query it is a line break; the editor keeps its
  * own keymap (its run key previews) and its completion; Escape goes to the editor first (an
  * open completion, a selection), then closes the dialog, after a question when the widget
- * changed. Modal: Tab stays inside, the focus opens on the title and goes back to the opener.
+ * changed or when a save has not answered yet (the dialog can always be left). Modal: Tab
+ * stays inside, the focus opens on the title and goes back to the opener.
  */
 export function WidgetEditor({
   workspace,
@@ -201,19 +205,25 @@ export function WidgetEditor({
   // ---- Save ----
   const [saving, setSaving] = useState(false);
   const savingRef = useRef(false);
-  const [saveError, setSaveError] = useState<AppError | null>(null);
+  /** Why the last save failed; `ofWidget`: the backend named this widget as the one at fault. */
+  const [saveError, setSaveError] = useState<{ error: AppError; ofWidget: boolean } | null>(null);
   /** The draft the last successful save sent: not sent twice. */
   const [savedDraft, setSavedDraft] = useState<Widget | null>(null);
   const savedRef = useRef<Widget | null>(null);
-  const [asking, setAsking] = useState(false);
+  /** The question over the dialog: discard the changes, or leave a save that has not answered. */
+  const [asking, setAsking] = useState<"discard" | "saving" | null>(null);
 
   const finished = useMemo(() => finishWidget(draft), [draft]);
   const problems = widgetProblems(finished, otherWidgets);
   const blocking = firstProblem(problems);
   const titleProblem = problems.title === S.titleEmpty && !touched.title ? null : problems.title;
   const sqlProblem = problems.sql === S.sqlEmpty && !touched.sql ? null : problems.sql;
-  /** The backend refused the board: its reason is about what the dialog cannot check, the query first. */
-  const saveRefusal = saveError?.kind === "invalid" ? saveError : null;
+  /**
+   * The backend refused this widget. The dialog checks the rest itself (title, sizes, refresh
+   * rate, columns), so the reason is about the query: it is shown under it. A refusal of
+   * another widget, of an overlap or of the board is not the query's: next to the buttons.
+   */
+  const saveRefusal = saveError?.ofWidget ? saveError.error : null;
   const sqlInvalid = sqlProblem !== null || runError !== null || saveRefusal !== null;
   useEffect(() => {
     // CodeMirror only manages the attributes it set itself.
@@ -278,11 +288,15 @@ export function WidgetEditor({
     savingRef.current = true;
     setSaving(true);
     setSaveError(null);
+    // The answer came: nobody is asked to wait for it any more.
+    const answered = () => setAsking((a) => (a === "saving" ? null : a));
     const failed = (e: unknown) => {
       savingRef.current = false;
       if (!alive.current) return;
       setSaving(false);
-      setSaveError(toAppError(e));
+      answered();
+      const error = toAppError(e);
+      setSaveError({ error, ofWidget: isRefusalOfWidget(error, widget.title) });
     };
     let answer: void | Promise<void>;
     try {
@@ -297,15 +311,17 @@ export function WidgetEditor({
       baseline.current = sent;
       if (!alive.current) return;
       setSaving(false);
+      answered();
       setSavedDraft(sent);
     }, failed);
   };
 
   const requestClose = () => {
-    // A save in flight ends first: its answer decides.
-    if (savingRef.current) return;
-    if (sameWidget(draftRef.current, baseline.current)) propsRef.current.onCancel();
-    else setAsking(true);
+    // A save that has not answered never holds the dialog: the user may leave it, once told
+    // what that means. Its late answer is then nobody's (the dialog is gone).
+    if (savingRef.current) setAsking("saving");
+    else if (sameWidget(draftRef.current, baseline.current)) propsRef.current.onCancel();
+    else setAsking("discard");
   };
   const closeRef = useRef(requestClose);
   closeRef.current = requestClose;
@@ -503,7 +519,7 @@ export function WidgetEditor({
                   />
                 ) : (
                   <div className="flex h-full flex-col items-start gap-2 p-3">
-                    <p className={note}>{S.sqlTooLongToEdit}</p>
+                    <p className={note}>{S.sqlTooLongToEdit(sqlBytes(draft.sql), MAX_SQL_BYTES)}</p>
                     <button
                       type="button"
                       className={button}
@@ -568,6 +584,13 @@ export function WidgetEditor({
                 <h3 id={id("columns")} className={label}>
                   {S.columnsLabel}
                 </h3>
+                <div id={id("columns-problem")}>
+                  {problems.columns !== null && (
+                    <p role="alert" className={problem}>
+                      {problems.columns}
+                    </p>
+                  )}
+                </div>
                 {resultColumns === null && <p className={note}>{S.columnsHint}</p>}
                 {cut && <p className={note}>{S.columnsCut(MAX_LISTED_COLUMNS)}</p>}
 
@@ -596,7 +619,8 @@ export function WidgetEditor({
                     <select
                       id={id("label-column")}
                       value={String(choices.findIndex((c) => c.name === draft.options.labelColumn))}
-                      aria-describedby={id("missing-hint")}
+                      aria-invalid={problems.columns !== null || undefined}
+                      aria-describedby={`${id("columns-problem")} ${id("missing-hint")}`}
                       onChange={(e) =>
                         change({
                           ...draft,
@@ -621,7 +645,8 @@ export function WidgetEditor({
                     <select
                       id={id("value-column")}
                       value={String(choices.findIndex((c) => c.name === draft.options.valueColumns[0]))}
-                      aria-describedby={id("missing-hint")}
+                      aria-invalid={problems.columns !== null || undefined}
+                      aria-describedby={`${id("columns-problem")} ${id("missing-hint")}`}
                       onChange={(e) => {
                         const name = choices[Number(e.target.value)]?.name;
                         change({ ...draft, options: { ...draft.options, valueColumns: name ? [name] : [] } });
@@ -639,17 +664,13 @@ export function WidgetEditor({
                 ) : (
                   <fieldset
                     className="flex flex-col gap-1"
-                    aria-describedby={`${id("value-columns-hint")} ${id("missing-hint")}`}
+                    aria-invalid={problems.columns !== null || undefined}
+                    aria-describedby={`${id("columns-problem")} ${id("value-columns-hint")} ${id("missing-hint")}`}
                   >
                     <legend className="mb-1">{S.valueColumns}</legend>
                     <p id={id("value-columns-hint")} className={note}>
                       {S.valueColumnsHint(MAX_VALUE_COLUMNS)}
                     </p>
-                    {problems.columns !== null && (
-                      <p role="alert" className={problem}>
-                        {problems.columns}
-                      </p>
-                    )}
                     <div className="flex max-h-40 flex-col gap-1 overflow-auto p-0.5">
                       {choices.map((c) => {
                         const on = draft.options.valueColumns.includes(c.name);
@@ -690,11 +711,11 @@ export function WidgetEditor({
             )}
             {saveError !== null && saveRefusal === null && (
               <p role="alert" className={`max-h-16 overflow-auto break-words ${problem}`}>
-                {S.saveFailed(shown(saveError.message))}
+                {S.saveFailed(shown(saveError.error.message))}
               </p>
             )}
           </div>
-          <button type="button" className={button} {...tip(saving ? S.saving : null)} {...softDisabled(saving, requestClose)}>
+          <button type="button" className={button} onClick={requestClose}>
             {S.cancel}
           </button>
           <button
@@ -728,17 +749,17 @@ export function WidgetEditor({
           onCancel={() => setConfirmSql(null)}
         />
       )}
-      {asking && (
+      {asking !== null && (
         <ConfirmDialog
-          title={S.discardTitle}
-          message={S.discardBody}
-          confirmLabel={S.discardConfirm}
-          cancelLabel={S.discardCancel}
+          title={asking === "saving" ? S.leaveSavingTitle : S.discardTitle}
+          message={asking === "saving" ? S.leaveSavingBody : S.discardBody}
+          confirmLabel={asking === "saving" ? S.leaveSavingConfirm : S.discardConfirm}
+          cancelLabel={asking === "saving" ? S.leaveSavingCancel : S.discardCancel}
           onConfirm={() => {
-            setAsking(false);
+            setAsking(null);
             propsRef.current.onCancel();
           }}
-          onCancel={() => setAsking(false)}
+          onCancel={() => setAsking(null)}
         />
       )}
     </div>

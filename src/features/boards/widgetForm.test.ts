@@ -56,6 +56,13 @@ test("limits_come_from_the_shared_file: every number in a message is board-limit
   );
   expect(widgetProblems(widget({ options: options({ valueColumns: seven.slice(1) }) })).columns).toBeNull();
 
+  const longName = "c".repeat(limits.maxColumnChars + 1);
+  for (const o of [options({ labelColumn: longName }), options({ valueColumns: ["a", longName] })]) {
+    expect(widgetProblems(widget({ options: o })).columns).toBe(S.columnNameTooLong(limits.maxColumnChars));
+  }
+  expect(S.columnNameTooLong(limits.maxColumnChars)).toContain(String(limits.maxColumnChars));
+  expect(widgetProblems(widget({ options: options({ labelColumn: longName.slice(1) }) })).columns).toBeNull();
+
   expect(widgetProblems(widget(), limits.maxWidgets - 1).board).toBeNull();
   expect(widgetProblems(widget(), limits.maxWidgets).board).toBe(S.tooManyWidgets(limits.maxWidgets));
   expect(S.tooManyWidgets(limits.maxWidgets)).toContain(String(limits.maxWidgets));

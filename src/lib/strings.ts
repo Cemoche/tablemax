@@ -1645,10 +1645,12 @@ export const strings = {
     sqlNotInserted: (max: number) =>
       `That text was not inserted: a widget query holds at most ${max.toLocaleString("en-US")} bytes.`,
     /** A stored query too long to open in the editor. */
-    sqlTooLongToEdit: "This query is too long to edit here.",
+    sqlTooLongToEdit: (bytes: number, max: number) =>
+      `This query is ${bytes.toLocaleString("en-US")} bytes long, over the limit of ${max.toLocaleString("en-US")} bytes: it cannot be edited here.`,
     sqlClear: "Clear the query",
     refreshNotAChoice: (min: string, max: string) => `Pick Off or one of the listed rates, from ${min} to ${max}.`,
     tooManyValueColumns: (max: number) => `A widget draws at most ${max} value columns.`,
+    columnNameTooLong: (max: number) => `A chosen column has a name longer than ${max} characters.`,
     tooManyWidgets: (max: number) => `A board holds at most ${max} widgets.`,
     /** The backend refused the preview (not a read statement, for example): nothing ran. */
     previewRefused: (message: string) => `The preview was refused: ${message}`,
@@ -1658,6 +1660,11 @@ export const strings = {
     discardBody: "Your changes to this widget will be lost.",
     discardConfirm: "Discard",
     discardCancel: "Keep Editing",
+    /** Cancel or Escape while the save has not answered yet. */
+    leaveSavingTitle: "Still saving",
+    leaveSavingBody: "The save has not answered yet. If you close now and it fails, your changes to this widget are lost.",
+    leaveSavingConfirm: "Close Anyway",
+    leaveSavingCancel: "Keep Waiting",
   },
   /** Errors the metrics board runner makes itself (features/boards/useBoardRunner). */
   boardRunner: {
