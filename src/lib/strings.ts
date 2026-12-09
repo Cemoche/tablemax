@@ -345,6 +345,12 @@ export const strings = {
     urlControl: "A ClickHouse user name, password or database cannot contain control characters (such as %00 or a line break)",
     urlPort: "The port of this URL must be a number from 1 to 65535",
     urlFragmentIgnored: "the part after # was ignored",
+    /** A raw "@" after the host: what is left of a password cut short by a raw "/", "?" or "#". */
+    urlRawAt:
+      "This URL has an @ after its host: a password holding @, /, ? or # must be percent-encoded (%40, %2F, %3F, %23), and so must an @ in the database",
+    /** A URL whose port is the other TLS mode's default: the request would fail, said before. */
+    urlHttpsPortWithoutTls: "Port 8443 is ClickHouse's HTTPS port, but TLS is off for this URL: check the SSL mode, or use 8123",
+    urlHttpPortWithTls: "Port 8123 is ClickHouse's HTTP port, but TLS is on for this URL: check the SSL mode, or use 8443",
   },
   ssh: {
     enable: "Over SSH",

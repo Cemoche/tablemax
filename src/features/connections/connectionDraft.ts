@@ -5,7 +5,7 @@ import {
   isSshPassphraseRequired,
   isSshPasswordRequired,
 } from "../../lib/errors";
-import { splitCommaPort } from "../../lib/connectionUrl";
+import { HOST_REFUSED, splitCommaPort } from "../../lib/connectionUrl";
 import { MONGO_REPEATABLE_OPTION, mongoUriPassword } from "../../lib/mongoUri";
 import { redisDbIndex } from "../../lib/redisUrl";
 import { defaultSslMode, defaultSslModeFor, isLocalHost, sslModesFor } from "../../lib/ssl";
@@ -143,12 +143,13 @@ export function redisProblem(c: ConnectionConfig): string | null {
  * backend forces "none" too). A stored verify-ca on MySQL/MariaDB (unsupported there)
  * shows as verify-full, the closest stricter mode, instead of a blank select. A MongoDB
  * connection always has its MongoDB settings (the backend refuses one without), a Redis
- * one its Redis settings (the defaults when it was stored without).
+ * one its Redis settings (the defaults when it was stored without). A stored ClickHouse
+ * prefer is disable (`storedClickHouse`).
  */
 export const normalize = (c: ConnectionConfig): ConnectionConfig => {
   const withMongo = c.kind === "mongoDb" && !c.mongo ? { ...c, mongo: blankMongo() } : c;
   const withRedis = withMongo.kind === "redis" && !withMongo.redis ? { ...withMongo, redis: blankRedis() } : withMongo;
-  const out = withSslMode(withRedis, true);
+  const out = withSslMode(storedClickHouse(withRedis), true);
   const noPassword = out.kind === "sqlite" && out.passwordMode !== "none";
   return noPassword ? { ...out, passwordMode: "none" } : out;
 };
@@ -231,9 +232,10 @@ function mongoMode(c: ConnectionConfig, mode: SslMode): SslMode {
  * `c` with the SSL mode of the user's `choice` (null: none, the default for its host and
  * SSH tunnel), as its driver supports it: verify-full instead of verify-ca on MySQL/MariaDB
  * (the closest stricter mode); MongoDB as `mongoMode`; Redis, which has no prefer, the
- * default for its host instead; ClickHouse as `clickHouseMode`. The choice outlives what the driver or the tunnel make of
- * it: a verify-full that is require through SSH is verify-full again once the tunnel is
- * removed.
+ * default for its host instead, and so does ClickHouse (a prefer carried over from another
+ * driver must not land on plain HTTP: review of #558; a stored one is `storedClickHouse`'s).
+ * The choice outlives what the driver or the tunnel make of it: a verify-full that is
+ * require through SSH is verify-full again once the tunnel is removed.
  */
 export function withSslChoice(c: ConnectionConfig, choice: SslMode | null): ConnectionConfig {
   const mode = choice ?? defaultModeFor(c);
@@ -242,22 +244,21 @@ export function withSslChoice(c: ConnectionConfig, choice: SslMode | null): Conn
       ? mongoMode(c, mode)
       : sslModesFor(c.kind).includes(mode)
         ? mode
-        : c.kind === "clickHouse"
-          ? clickHouseMode(c, mode)
-          : c.kind === "redis"
-            ? defaultModeFor(c)
-            : "verifyFull";
+        : c.kind === "redis" || c.kind === "clickHouse"
+          ? defaultModeFor(c)
+          : "verifyFull";
   return allowed === c.ssl.mode ? c : { ...c, ssl: { ...c.ssl, mode: allowed } };
 }
 
 /**
- * A ClickHouse mode for a `mode` it does not offer: prefer is disable (plan Task 12: HTTP or
- * HTTPS is the port, there is nothing to fall back to; on a remote host the form then shows
- * its clear-text warning); anything else (a config written by hand) the default for the
- * host, never simply the first mode of the list.
+ * A STORED ClickHouse config with prefer (written by hand: the backend refuses it) as the
+ * disable the plan says it is (HTTP or HTTPS is the port, there is nothing to fall back to;
+ * on a remote host the form then shows its clear-text warning, and its port is kept). Not
+ * for a prefer carried over from another driver by a switch, which `withSslChoice` makes
+ * the host's default.
  */
-function clickHouseMode(c: ConnectionConfig, mode: SslMode): SslMode {
-  return mode === "prefer" ? "disable" : defaultModeFor(c);
+function storedClickHouse(c: ConnectionConfig): ConnectionConfig {
+  return c.kind === "clickHouse" && c.ssl.mode === "prefer" ? { ...c, ssl: { ...c.ssl, mode: "disable" } } : c;
 }
 
 /**
@@ -281,12 +282,13 @@ export const withSslMode = (c: ConnectionConfig, picked: boolean): ConnectionCon
  */
 export function sslModePicked(c: ConnectionConfig | null, sslExplicit: boolean): boolean {
   if (!c) return false;
-  return sslExplicit || c.ssl.mode !== defaultModeFor(c);
+  const stored = storedClickHouse(c);
+  return sslExplicit || stored.ssl.mode !== defaultModeFor(stored);
 }
 
 /** The user's SSL choice for `withSslChoice` in a config loaded into the form (`sslModePicked`). */
 export const sslChoiceOf = (c: ConnectionConfig | null, sslExplicit: boolean): SslMode | null =>
-  c && sslModePicked(c, sslExplicit) ? c.ssl.mode : null;
+  c && sslModePicked(c, sslExplicit) ? storedClickHouse(c).ssl.mode : null;
 
 /**
  * The engines whose Host is checked as text: a server name or an IP address, nothing else.
@@ -339,6 +341,8 @@ export function hostProblem(c: ConnectionConfig): string | null {
   if (c.kind === "sqlite") return null;
   const host = c.host.trim();
   if (hostIsCheckedAsText(c.kind) && /[@/\s]/.test(host)) return strings.form.hostOnly;
+  // ClickHouse also: a backslash, ";", "?", "#" or a control character (the field is saved).
+  if (c.kind === "clickHouse" && HOST_REFUSED.test(host)) return strings.form.hostOnly;
   return c.kind === "sqlServer" ? sqlServerHostProblem(host) : null;
 }
 

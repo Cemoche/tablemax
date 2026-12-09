@@ -274,6 +274,11 @@ const CLICKHOUSE_SSLMODE: Record<string, SslMode> = {
 
 /** A raw character no URL holds: white space or a control character. */
 const RAW_REFUSED = /[\s\p{Cc}]/u;
+/**
+ * What a ClickHouse Host never holds (the form's `hostProblem` says so under the field): a user
+ * info, a path, a query or fragment, a space, a backslash, a ";" or a control character.
+ */
+export const HOST_REFUSED = /[@/\s\\;?#\p{Cc}]/u;
 /** A control character in a decoded name (C0, DEL, C1): it would end up in a header or a query. */
 const CONTROL = /\p{Cc}/u;
 
@@ -293,14 +298,28 @@ function strictDecode(s: string): string | null {
 /**
  * `host`, `host:port`, `[v6]` or `[v6]:port` of a ClickHouse URL: the host (an IPv6 literal
  * without its brackets) and the port's digits (undefined when there is none). Null when the
- * host is not one (an escape, an "@", a broken or non-IPv6 bracket) or what follows it is not
- * ":" and digits (then it may be a `user:password` cut short by a raw "/", "?" or "#").
+ * host is not one (an escape, an "@", a backslash or ";", a broken or non-IPv6 bracket) or
+ * what follows it is not ":" and digits (then it may be a `user:password` cut short by a raw
+ * "/", "?" or "#").
  */
 function clickHouseAuthority(authority: string): { host: string; port: string | undefined } | null {
-  const m = /^(?:\[([^\]]*)\]|([^:[\]/@?#%]+))(?::([0-9]*))?$/.exec(authority);
+  const m = /^(?:\[([^\]]*)\]|([^:[\]/@?#%\\;]+))(?::([0-9]*))?$/.exec(authority);
   if (!m) return null;
   if (m[1] !== undefined && !isIpv6(m[1])) return null;
   return { host: m[1] ?? m[2], port: m[3] };
+}
+
+/**
+ * Whether a raw "@" after the host is what is left of a password cut short by a raw "/", "?"
+ * or "#" (`clickhouse://admin:1234/abc@host` reads as host `admin`, port 1234, database
+ * `abc@host`): with no user info found, any raw "@" after the host; with one, a raw "@" in
+ * the database or the fragment, or in the query outside an `ssh=` value (`ssh=me@bastion`).
+ * Such a URL is refused, never guessed: what is read there would be saved or shown.
+ */
+function strayAt(hasUserInfo: boolean, path = "", query = "", fragment = ""): boolean {
+  if (!hasUserInfo) return `${path}${query}${fragment}`.includes("@");
+  if (path.includes("@") || fragment.includes("@")) return true;
+  return query.split("&").some((pair) => !pair.startsWith("ssh=") && pair.includes("@"));
 }
 
 /** Where the user info of a ClickHouse URL ends (the index of its "@"), or -1 (`redisUserInfoEnd`'s rule). */
@@ -322,6 +341,7 @@ function parseClickHouseUrl(input: string): ParsedConnectionUrl {
   const m = /^([^/?#]*)(?:\/([^?#]*))?(?:\?([^#]*))?(?:#(.*))?$/.exec(afterScheme.slice(at + 1));
   const authority = m ? clickHouseAuthority(m[1]) : null;
   if (!m || !authority) throw invalid();
+  if (strayAt(at >= 0, m[2], m[3], m[4])) throw new Error(t.urlRawAt);
   const { host } = authority;
   if (authority.port !== undefined && !/^[0-9]+$/.test(authority.port)) throw invalid();
   const statedPort = authority.port === undefined ? null : Number(authority.port);
@@ -374,6 +394,9 @@ function parseClickHouseUrl(input: string): ParsedConnectionUrl {
   const sslMode = mode ?? defaultSslModeFor("clickHouse", host, ssh !== null);
   const port = statedPort ?? (sslMode === "disable" ? 8123 : 8443);
   if (port === 9000 || port === 9440) warnings.push(t.nativePort);
+  // The other mode's default port: the request would fail (closed), said now.
+  if (port === 8443 && sslMode === "disable") warnings.push(t.urlHttpsPortWithoutTls);
+  if (port === 8123 && sslMode !== "disable") warnings.push(t.urlHttpPortWithTls);
   // What the form says under its SSL mode line, said here too: clickhouse:// does not look unsafe.
   const risk = tlsRisk(host, ssh !== null, sslMode);
   if (risk) warnings.push(risk === "cleartext" ? strings.ssl.cleartextWarning : strings.ssl.unverifiedWarning);
@@ -413,6 +436,6 @@ function toClickHouseUrl(cfg: ConnectionConfig): string {
   params.push(...sshQuery(cfg.ssh));
   const query = params.length ? `?${params.join("&")}` : "";
   const name = cfg.host.trim();
-  const host = /[@/\s]/.test(name) ? "" : bracket(name);
+  const host = HOST_REFUSED.test(name) ? "" : bracket(name);
   return `clickhouse://${user}${host}:${cfg.port}${db}${query}`;
 }

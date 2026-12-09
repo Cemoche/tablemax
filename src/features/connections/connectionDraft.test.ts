@@ -25,6 +25,7 @@ import {
   redisSeparatorError,
   sameDraft,
   sqliteFileDraft,
+  sslChoiceOf,
   sslModePicked,
   takeUriPassword,
   tidyHost,
@@ -621,25 +622,39 @@ describe("ClickHouse drafts (plan ClickHouse step 1, Task 12)", () => {
     }
   });
 
-  test("prefer_becomes_disable; a mode that is not ClickHouse's at all becomes the host's default", () => {
+  test("prefer_becomes_disable when stored; carried over from another driver it is the host's default", () => {
     const remote = ch({ host: "ch.example.com" });
     const local = ch({ host: "localhost" });
-    // As the plan says: prefer is disable, for a local host and a remote one alike (the form
-    // then shows the clear-text warning for the remote one: ConnectionForm.test.tsx).
-    expect(withSslChoice(remote, "prefer").ssl.mode).toBe("disable");
-    expect(withSslChoice(local, "prefer").ssl.mode).toBe("disable");
+    // As the plan says: a STORED prefer is disable, for a local host and a remote one alike
+    // (the form then shows the clear-text warning for the remote one: ConnectionForm.test.tsx).
     expect(normalize({ ...remote, ssl: ssl("prefer") }).ssl.mode).toBe("disable");
+    expect(normalize({ ...local, ssl: ssl("prefer") }).ssl.mode).toBe("disable");
+    // ...and it stays the form's choice: another edit does not move it.
+    const stored = { ...remote, ssl: ssl("prefer") };
+    expect(sslModePicked(stored, false)).toBe(true);
+    expect(sslChoiceOf(stored, false)).toBe("disable");
+    expect(editDraft(normalize(stored), { name: "x" }, sslChoiceOf(stored, false)).ssl.mode).toBe("disable");
+    expect(sslChoiceOf({ ...local, ssl: ssl("prefer") }, false)).toBeNull();
+    // Loading never moves the port: a stored 8443 with prefer stays 8443 (an HTTP request to
+    // an HTTPS port fails; a silent 8123 would send everything in clear text).
+    expect(normalize({ ...remote, port: 8443, ssl: ssl("prefer") }).port).toBe(8443);
+    // A prefer chosen on another driver and carried over by a switch (review of #558): the
+    // ClickHouse default for the host, never plain HTTP to a remote host.
+    expect(withSslChoice(remote, "prefer").ssl.mode).toBe("verifyFull");
+    expect(withSslChoice(local, "prefer").ssl.mode).toBe("disable");
+    const pg = { ...blankConnection(), host: "ch.example.com", ssl: ssl("prefer") };
+    const choice = sslChoiceOf(pg, false);
+    expect(choice).toBe("prefer");
+    expect(editDraft(pg, driverPatch(pg, "clickHouse"), choice)).toMatchObject({ ssl: { mode: "verifyFull" }, port: 8443 });
+    const pgSsh = { ...pg, ssh: ssh() };
+    expect(editDraft(pgSsh, driverPatch(pgSsh, "clickHouse"), "prefer")).toMatchObject({ ssl: { mode: "disable" }, port: 8123 });
+    // Redis does the same.
+    expect(editDraft(pg, driverPatch(pg, "redis"), choice).ssl.mode).toBe("verifyFull");
     // A value written by hand that is no mode: the default for the host, not the first mode.
     const bogus = "verify-everything" as ConnectionConfig["ssl"]["mode"];
     expect(normalize({ ...remote, ssl: ssl(bogus) }).ssl.mode).toBe("verifyFull");
     expect(normalize({ ...remote, ssl: ssl(bogus), ssh: ssh() }).ssl.mode).toBe("disable");
     expect(normalize({ ...local, ssl: ssl(bogus) }).ssl.mode).toBe("disable");
-    // Loading never moves the port: a stored 8443 with prefer stays 8443 (an HTTP request to
-    // an HTTPS port fails; a silent 8123 would send everything in clear text).
-    expect(normalize({ ...remote, port: 8443, ssl: ssl("prefer") }).port).toBe(8443);
-    // A PostgreSQL prefer carried over by switching the driver is disable too.
-    const pg = withSslChoice({ ...blankConnection(), host: "db.example.com" }, "prefer");
-    expect(editDraft(pg, driverPatch(pg, "clickHouse"), "prefer").ssl.mode).toBe("disable");
   });
 
   test("default_port_follows_tls_until_edited", () => {
@@ -692,7 +707,21 @@ describe("ClickHouse drafts (plan ClickHouse step 1, Task 12)", () => {
     for (const host of ["ch.example.com", "10.0.0.5", "::1", "[fe80::1]", " ch.example.com "]) {
       expect(hostProblem(ch({ host })), host).toBeNull();
     }
-    for (const host of ["clickhouse://u:PW@ch.example.com", "u:PW@ch.example.com", "u@ch", "ch/db", "ch db", "/var/run/ch"]) {
+    for (const host of [
+      "clickhouse://u:PW@ch.example.com",
+      "u:PW@ch.example.com",
+      "u@ch",
+      "ch/db",
+      "ch db",
+      "/var/run/ch",
+      // Review of #558: nothing a host name holds, and the field is saved.
+      "ch\\db",
+      "ch;readonly=0",
+      "ch?x",
+      "ch#x",
+      "ch\u0001x",
+      "ch\u007f",
+    ]) {
       expect(hostProblem(ch({ host })), host).toBe(strings.form.hostOnly);
       expect(hostProblem(ch({ host, ssh: ssh() })), host).toBe(strings.form.hostOnly);
     }

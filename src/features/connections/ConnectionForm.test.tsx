@@ -2669,11 +2669,27 @@ describe("ClickHouse (experimental, plan ClickHouse step 1, Task 12)", () => {
     expect(sslModes()).not.toContain("prefer");
     expect(dbPort().value).toBe("8443");
     expect(sslNote()?.textContent).toContain(strings.clickHouseForm.passwordInClear);
+    // It is the form's choice now: another edit does not move it, nor dirties the TLS line.
+    fireEvent.change(field(strings.form.name), { target: { value: "Events 2" } });
+    expect(sslMode()).toBe("disable");
+    expect(dbPort().value).toBe("8443");
     cleanup();
     // A local one: disable, nothing to warn about.
     render(<ConnectionForm connection={{ ...savedCh, host: "localhost", ssl: { ...savedCh.ssl, mode: "prefer" } }} clickhouse onConnect={vi.fn()} />);
     expect(sslMode()).toBe("disable");
     expect(sslNote()).toBeNull();
+  });
+
+  test("a prefer carried over from another driver is the ClickHouse default for the host, never plain HTTP (review of #558)", () => {
+    const pg: ConnectionConfig = { ...saved, host: "ch.example.com", ssl: { mode: "prefer", caFile: null, certFile: null, keyFile: null } };
+    render(<ConnectionForm connection={pg} clickhouse onConnect={vi.fn()} />);
+    expect(sslMode()).toBe("prefer");
+    fireEvent.change(screen.getByLabelText(strings.form.driver), { target: { value: "clickHouse" } });
+    expect([sslMode(), dbPort().value]).toEqual(["verifyFull", "8443"]);
+    expect(sslNote()).toBeNull();
+    // The choice outlives the switch: back on PostgreSQL it is prefer again.
+    fireEvent.change(screen.getByLabelText(strings.form.driver), { target: { value: "postgres" } });
+    expect(sslMode()).toBe("prefer");
   });
 
   test("through SSH: the shared tunnel lines, disable by default, verify-full still offered and the host kept", async () => {

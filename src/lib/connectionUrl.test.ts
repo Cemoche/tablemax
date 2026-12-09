@@ -480,7 +480,11 @@ test("a ClickHouse URL with sslmode=prefer is disable, said; to a remote host th
   const remote = parseConnectionUrl("clickhouse://ch.example.com:8443?sslmode=prefer");
   expect(remote.config.ssl?.mode).toBe("disable");
   expect(remote.config.port).toBe(8443);
-  expect(remote.warnings).toEqual([strings.clickHouseForm.urlPrefer, strings.ssl.cleartextWarning]);
+  expect(remote.warnings).toEqual([
+    strings.clickHouseForm.urlPrefer,
+    strings.clickHouseForm.urlHttpsPortWithoutTls,
+    strings.ssl.cleartextWarning,
+  ]);
   // Every mode that leaves a remote host unencrypted or unverified is said, as the form says it.
   expect(parseConnectionUrl("clickhouse://ch.example.com?sslmode=disable").warnings).toEqual([strings.ssl.cleartextWarning]);
   expect(parseConnectionUrl("clickhouse://ch.example.com?sslmode=require").warnings).toEqual([strings.ssl.unverifiedWarning]);
@@ -561,6 +565,62 @@ test("a ClickHouse URL is read strictly: escapes, control characters, ports, IPv
   expect(parseConnectionUrl("clickhouse://%F0%9F%98%80@ch.example.com/%F0%9F%93%8A").config).toMatchObject({ user: "😀", database: "📊" });
   // A scheme in capitals, spaces around the URL.
   expect(parseConnectionUrl("  CLICKHOUSE://ch.example.com  ").config).toMatchObject({ kind: "clickHouse", host: "ch.example.com" });
+});
+
+test("a password cut by a raw '/' never lands in a saved field (review of #558)", () => {
+  // `admin:1234` before the "/" reads like a host and a port: without the rule below, the
+  // rest of the password would be the database (saved to disk), a parameter's name (shown)
+  // or a fragment. Any raw "@" after the host, when no user info was found, is refused.
+  for (const url of [
+    "clickhouse://admin:1234/abc@ch.example.com",
+    "clickhouse://admin:1234/abc@ch.example.com/events",
+    "clickhouse://admin:1234?abc@ch.example.com",
+    "clickhouse://admin:1234?abc=x@ch.example.com",
+    "clickhouse://admin:1234#abc@ch.example.com",
+    "clickhouse://ch.example.com/ev@nts",
+    "clickhouse://ch.example.com?ssh=me@bastion",
+  ]) {
+    expect(() => parseConnectionUrl(url), url).toThrow(strings.clickHouseForm.urlRawAt);
+    const answer = importConnectionUrl(url, { clickhouse: true });
+    expect(answer, url).toEqual({ error: strings.clickHouseForm.urlRawAt });
+    for (const part of ["admin", "1234", "abc", "ch.example.com"]) expect(strings.clickHouseForm.urlRawAt).not.toContain(part);
+  }
+  // With user info, a raw "@" in the database or the fragment is refused too (a password
+  // holding "@" then "/"); in the query only an ssh= value may hold one (ssh=user@bastion).
+  for (const url of ["clickhouse://admin:12@34/abc@ch.example.com", "clickhouse://u@ch.example.com#x@y", "clickhouse://admin:12@34?abc@ch.example.com"]) {
+    expect(() => parseConnectionUrl(url), url).toThrow(strings.clickHouseForm.urlRawAt);
+  }
+  expect(parseConnectionUrl("clickhouse://u@ch.internal?ssh=deploy@bastion").config.ssh).toMatchObject({ host: "bastion", user: "deploy" });
+  // Percent-encoded, every one of them is taken, the password whole.
+  const r = parseConnectionUrl("clickhouse://admin:1234%2Fabc%40x%3Fy%23z@ch.example.com/events?ssh=me%40bastion");
+  expect(r.password).toBe("1234/abc@x?y#z");
+  expect(r.config).toMatchObject({ host: "ch.example.com", database: "events", ssh: { host: "bastion", user: "me" } });
+  expect(everything(r)).not.toMatch(/1234|abc/);
+});
+
+test("a ClickHouse URL whose port is the other TLS mode's default is taken with a warning (review of #558)", () => {
+  // HTTPS port without TLS, HTTP port with TLS: the request fails (closed), but say why now.
+  const https = parseConnectionUrl("clickhouse://localhost:8443");
+  expect([https.config.ssl?.mode, https.config.port]).toEqual(["disable", 8443]);
+  expect(https.warnings).toEqual([strings.clickHouseForm.urlHttpsPortWithoutTls]);
+  const http = parseConnectionUrl("clickhouse://ch.example.com:8123");
+  expect([http.config.ssl?.mode, http.config.port]).toEqual(["verifyFull", 8123]);
+  expect(http.warnings).toEqual([strings.clickHouseForm.urlHttpPortWithTls]);
+  expect(parseConnectionUrl("clickhouse://ch.example.com:8123?sslmode=require").warnings).toContain(strings.clickHouseForm.urlHttpPortWithTls);
+  // Matching, or a port of the user's own: nothing.
+  for (const url of ["clickhouse://localhost:8123", "clickhouse://ch.example.com:8443", "clickhouse://ch.example.com:18123", "clickhouse://localhost:18443"]) {
+    expect(parseConnectionUrl(url).warnings, url).toEqual([]);
+  }
+});
+
+test("a ClickHouse URL's host is a name or an IP address: no \\, ; or control character (review of #558)", () => {
+  for (const url of ["clickhouse://ho\\st", "clickhouse://h;readonly=0", "clickhouse://h;readonly=0:8123/db"]) {
+    expect(() => parseConnectionUrl(url), url).toThrow(strings.url.invalid);
+  }
+  // Copy URL leaves out a Host the form refuses.
+  for (const host of ["ho\\st", "h;readonly=0", "h?x", "h#x", "h\u0001x"]) {
+    expect(toConnectionUrl({ ...chCfg, host }), host).toBe("clickhouse://analyst@:8443/events?sslmode=verify-full");
+  }
 });
 
 test("a ClickHouse URL's parameters: sslmode, ssh and ssh-auth only; anything else is named and dropped", () => {
