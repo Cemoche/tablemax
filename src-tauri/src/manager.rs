@@ -2471,6 +2471,17 @@ struct DocReadCtl {
     canceller: Mutex<Option<Arc<dyn Canceller>>>,
     /// The read returned.
     finished: AtomicBool,
+    /// The cancels waiting for this read to return ([`DocCancelGroup`]). Read and written
+    /// under the [`DocReads`] lock.
+    waiters: Mutex<Vec<Arc<DocCancelGroup>>>,
+}
+
+/// The reads one [`SessionManager::documents_cancel`] waits for.
+struct DocCancelGroup {
+    /// Reads of the group that have not returned yet.
+    left: AtomicUsize,
+    /// Every read of the group returned.
+    done: AtomicBool,
 }
 
 impl DocReadCtl {
@@ -2540,6 +2551,12 @@ impl Drop for EndDocRead<'_> {
         let mut map = self.reads.lock();
         if let Some(scope) = map.get_mut(&self.key) {
             scope.reads.retain(|c| !Arc::ptr_eq(c, &self.ctl));
+        }
+        let mut waiters = self.ctl.waiters.lock().unwrap_or_else(|e| e.into_inner());
+        for group in waiters.drain(..) {
+            if group.left.fetch_sub(1, SeqCst) == 1 {
+                group.done.store(true, SeqCst);
+            }
         }
         DocReads::sweep(&mut map, &self.key);
     }
@@ -2684,60 +2701,50 @@ impl SessionManager {
     /// Cancels the document reads in flight on `obj` (pages, counts, samples, document
     /// loads): they reject with `Cancelled`. No-op when there is none. Same contract as
     /// [`Self::cancel`]: the reads are marked first (one that has not started will not),
-    /// then the driver cancel is sent and re-sent every [`CANCEL_RESEND_INTERVAL`] until
-    /// they returned, for at most [`CANCEL_TIMEOUT`]. `Ok(())` once they returned; when
-    /// one still runs at the deadline, the last canceller error if any, else Connection
-    /// [`CANCEL_TIMED_OUT`]. Reads started after this call are not its targets.
+    /// then the driver cancel is sent and re-sent until they returned ([`resend_cancel`]):
+    /// `Ok(())` once they did; when one still runs at [`CANCEL_TIMEOUT`], the last
+    /// canceller error if any, else Connection [`CANCEL_TIMED_OUT`]. Reads started after
+    /// this call are not its targets.
     pub async fn documents_cancel(&self, workspace_id: &str, obj: &ObjectRef) -> AppResult<()> {
         let key = DocReads::key(workspace_id, obj);
-        let targets = {
+        let (targets, group) = {
             let mut map = self.doc_reads.lock();
             let Some(scope) = map.get_mut(&key).filter(|s| !s.reads.is_empty()) else {
                 return Ok(());
             };
             scope.cancel_loops += 1;
-            scope.reads.clone()
+            let group = Arc::new(DocCancelGroup {
+                left: AtomicUsize::new(scope.reads.len()),
+                done: AtomicBool::new(false),
+            });
+            for read in &scope.reads {
+                read.cancel_requested.store(true, SeqCst);
+                read.waiters
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(group.clone());
+            }
+            (scope.reads.clone(), group)
         };
         let _end = EndDocCancel {
             reads: &self.doc_reads,
             key,
         };
-        for target in &targets {
-            target.cancel_requested.store(true, SeqCst);
-        }
-        let running = || targets.iter().any(|t| !t.finished.load(SeqCst));
-        let deadline = Instant::now() + CANCEL_TIMEOUT;
-        let mut last_err = None;
-        while running() {
-            let now = Instant::now();
-            if now >= deadline {
-                return Err(last_err
-                    .unwrap_or_else(|| AppError::new(ErrorKind::Connection, CANCEL_TIMED_OUT)));
-            }
+        let targets = &targets;
+        resend_cancel(&group.done, move || async move {
             // Usually one canceller for all (same collection, same session); a read that
             // runs on a rebuilt connection has its own.
-            let cancellers: Vec<Arc<dyn Canceller>> = targets
-                .iter()
-                .filter(|t| !t.finished.load(SeqCst))
-                .filter_map(|t| t.canceller())
-                .collect();
-            for canceller in cancellers {
-                let left = deadline.saturating_duration_since(Instant::now());
-                last_err = match tokio::time::timeout(left, canceller.cancel()).await {
-                    Ok(Ok(())) => None,
-                    Ok(Err(e)) => Some(e),
-                    Err(_) => Some(AppError::new(
-                        ErrorKind::Connection,
-                        "cancel request timed out",
-                    )),
-                };
+            let mut sent = Ok(());
+            for target in targets.iter().filter(|t| !t.finished.load(SeqCst)) {
+                if let Some(canceller) = target.canceller()
+                    && let Err(e) = canceller.cancel().await
+                {
+                    sent = Err(e);
+                }
             }
-            let next = (now + CANCEL_RESEND_INTERVAL).min(deadline);
-            while running() && Instant::now() < next {
-                tokio::time::sleep(POLL).await;
-            }
-        }
-        Ok(())
+            sent
+        })
+        .await
     }
 }
 
