@@ -17,7 +17,9 @@
 //! Non-transactional engines (MyISAM, Aria) give no crash guarantee: a server crash in the
 //! middle of the copy can leave a partial result, as with any other client.
 
-use super::{AlterOp, ColumnDefault, ColumnPatch, DdlNote, DdlPlan, NewColumn, NewIndex};
+use super::{
+    AlterOp, ColumnDefault, ColumnPatch, DdlNote, DdlPlan, NewColumn, NewIndex, shown,
+};
 use crate::driver::meta::TableInfo;
 use crate::driver::mysql::{Modes, has_multiple_statements};
 use crate::driver::sql::{qualified, quote_ident, quote_literal};
@@ -51,6 +53,15 @@ pub struct MyContext {
     /// The session's sql_mode has `STRICT_TRANS_TABLES` or `STRICT_ALL_TABLES`; without it a
     /// type or nullability change may truncate values silently (note `NotStrictSqlMode`).
     pub strict: bool,
+    /// The session's whole `sql_mode` and `character_set_client` when the context was read,
+    /// which `backslash_escapes` and `strict` come from. Not read by the generator:
+    /// `apply_ddl` reads both again under the lock that runs the `ALTER` and refuses when
+    /// either differs. Other flags change what the statement means too (`ANSI_QUOTES` makes
+    /// a typed `"x"` a column name, `PIPES_AS_CONCAT`, MariaDB's `EMPTY_STRING_IS_NULL`…),
+    /// so the whole text is compared, not the two flags.
+    pub sql_mode: String,
+    /// See `sql_mode`.
+    pub client_charset: String,
     /// One definition per column of the table, in table order: what a `MODIFY` / `CHANGE`
     /// must restate so that nothing is lost.
     pub columns: Vec<MyColumnDef>,
@@ -64,6 +75,8 @@ impl Default for MyContext {
             version: (0, 0, 0),
             backslash_escapes: true,
             strict: true,
+            sql_mode: "STRICT_TRANS_TABLES".into(),
+            client_charset: "utf8mb4".into(),
             columns: Vec::new(),
         }
     }
@@ -98,12 +111,15 @@ pub struct MyColumnDef {
     /// reports one. A literal never goes there: MariaDB's `'0x41'` default on a VARBINARY is
     /// the 4-character text, and restated bare it would become the single byte `A`.
     ///
-    /// Task 9, per server: MariaDB `COLUMN_DEFAULT` SQL NULL → `None`; `NULL` → `NULL`
-    /// expression; a quoted literal → [`unquote_mariadb_default`] (literal); anything else →
-    /// expression. MySQL SQL NULL → `None`; `EXTRA` with `DEFAULT_GENERATED` → expression
-    /// (with MySQL's `\'` inside expressions read back to `'`); a BIT column's `b'…'` →
-    /// expression; anything else → literal, raw (a number is then restated `'0'`, the form of
-    /// MySQL's own `SHOW CREATE TABLE`).
+    /// Per server (`driver/mysql/structure.rs`, `catalog_default`): MariaDB `COLUMN_DEFAULT`
+    /// SQL NULL → `None`; `NULL` → `None` (MariaDB writes it for every nullable column
+    /// without a default; restated, a change to NOT NULL would fail); a quoted literal →
+    /// [`unquote_mariadb_default`] (literal); anything else → expression. MySQL SQL NULL →
+    /// `None`; `EXTRA` with `DEFAULT_GENERATED` → expression (MySQL escapes it: `\\` and
+    /// `\'` read back to `\` and `'`, any other escape refuses the `MODIFY`); a BIT column's
+    /// `b'…'` → expression; a BINARY / VARBINARY column's `0x…` (how MySQL 8 reports their
+    /// defaults) → expression; anything else → literal, raw (a number is then restated
+    /// `'0'`, the form of MySQL's own `SHOW CREATE TABLE`).
     pub default: Option<String>,
     /// `default` is an expression (see `default`): restated `DEFAULT (expr)`, except the
     /// `CURRENT_TIMESTAMP` family, `NULL`, numbers, `b'…'` and `0x…`, restated bare.
@@ -115,9 +131,12 @@ pub struct MyColumnDef {
     pub auto_increment: bool,
     /// `EXTRA` has `INVISIBLE`.
     pub invisible: bool,
-    /// `CHARACTER_SET_NAME` (text columns): restated while the type stays textual.
+    /// `CHARACTER_SET_NAME` (text columns): restated while the type stays textual. The
+    /// driver keeps it only when `SHOW CREATE TABLE` prints it: MySQL 8 records a character
+    /// set given explicitly, so restating the table's default would print it from then on.
     pub charset: Option<String>,
-    /// `COLLATION_NAME` (text columns): restated while the type stays textual.
+    /// `COLLATION_NAME` (text columns): restated while the type stays textual; kept by the
+    /// driver only when `SHOW CREATE TABLE` prints it, like `charset`.
     pub collation: Option<String>,
     /// `COLUMN_COMMENT` (`""`: none), raw: quoted with the session's mode like a literal.
     pub comment: String,
@@ -200,7 +219,7 @@ pub fn plan(info: &TableInfo, ctx: &MyContext, ops: &[AlterOp]) -> AppResult<Ddl
                     .columns
                     .iter()
                     .find(|c| c.name == *name)
-                    .ok_or_else(|| change_error(i, format!("unknown column {name}")))?;
+                    .ok_or_else(|| change_error(i, format!("unknown column {}", shown(name))))?;
                 let clause =
                     alter_column(def, patch, ctx).map_err(|e| change_error(i, e.message))?;
                 alter_columns.push((column_at(name), clause));
@@ -306,19 +325,19 @@ pub fn column_definition(
     if def.generated {
         return Err(invalid(format!(
             "generated column {} cannot be modified yet",
-            def.name
+            shown(&def.name)
         )));
     }
     if def.srid.is_some() {
         return Err(invalid(format!(
             "column {} has an SRID and cannot be modified yet",
-            def.name
+            shown(&def.name)
         )));
     }
     if let Some(attribute) = &def.unsupported_attribute {
         return Err(invalid(format!(
             "column {} has {attribute} and cannot be modified yet",
-            def.name
+            shown(&def.name)
         )));
     }
     if def
@@ -328,7 +347,7 @@ pub fn column_definition(
     {
         return Err(invalid(format!(
             "column {} has an ON UPDATE clause that cannot be restated yet",
-            def.name
+            shown(&def.name)
         )));
     }
     let restated_literal = def
@@ -344,7 +363,7 @@ pub fn column_definition(
         return Err(invalid(format!(
             "column {} has a NUL character in its default or comment, which cannot be \
              restated yet",
-            def.name
+            shown(&def.name)
         )));
     }
     // Spliced verbatim, as validated: trimming could turn `int --\u{A0}` into a comment.
@@ -374,7 +393,7 @@ pub fn column_definition(
             return Err(invalid(format!(
                 "column {} has a backslash in its type or default, which cannot be restated \
                  under NO_BACKSLASH_ESCAPES yet",
-                def.name
+                shown(&def.name)
             )));
         }
     }
@@ -1423,11 +1442,11 @@ mod tests {
                 &ctx,
                 &[alter("a", comment("k")), alter("total", comment("sum"))]
             ),
-            "change 1: generated column total cannot be modified yet"
+            "change 1: generated column \"total\" cannot be modified yet"
         );
         assert_eq!(
             refused(&info, &ctx, &[alter("pos", nullable(true))]),
-            "change 0: column pos has an SRID and cannot be modified yet"
+            "change 0: column \"pos\" has an SRID and cannot be modified yet"
         );
         assert_eq!(
             refused(
@@ -1442,11 +1461,11 @@ mod tests {
                     }
                 )]
             ),
-            "change 0: generated column total cannot be modified yet"
+            "change 0: generated column \"total\" cannot be modified yet"
         );
         let err = column_definition(&total, &ColumnPatch::default(), &ctx).unwrap_err();
         assert_eq!(err.kind, ErrorKind::Invalid);
-        assert_eq!(err.message, "generated column total cannot be modified yet");
+        assert_eq!(err.message, "generated column \"total\" cannot be modified yet");
 
         // Renamed alone or dropped: allowed.
         assert_eq!(
@@ -1487,7 +1506,7 @@ mod tests {
                 &with(&old, vec![total]),
                 &[alter("total", rename("sum"))]
             ),
-            "change 0: generated column total cannot be modified yet"
+            "change 0: generated column \"total\" cannot be modified yet"
         );
     }
 
@@ -1656,12 +1675,12 @@ mod tests {
             );
             assert_eq!(
                 refused(&info, &no_escapes, &[alter("choice", comment("k"))]),
-                "change 0: column choice has a backslash in its type or default, \
+                "change 0: column \"choice\" has a backslash in its type or default, \
                  which cannot be restated under NO_BACKSLASH_ESCAPES yet"
             );
             assert_eq!(
                 refused(&info, &no_escapes, &[alter("joined", nullable(false))]),
-                "change 0: column joined has a backslash in its type or default, \
+                "change 0: column \"joined\" has a backslash in its type or default, \
                  which cannot be restated under NO_BACKSLASH_ESCAPES yet"
             );
             // What replaces the catalog text is not restated: allowed.
@@ -2230,7 +2249,7 @@ mod tests {
             &maria114(),
             vec![checked.clone(), spatial, odd_update, nul.clone()],
         );
-        let check_refused = "change 0: column a has a CHECK constraint and cannot be modified yet";
+        let check_refused = "change 0: column \"a\" has a CHECK constraint and cannot be modified yet";
         for (ops, message) in [
             (vec![alter("a", comment("k"))], check_refused),
             (
@@ -2246,15 +2265,15 @@ mod tests {
             ),
             (
                 vec![alter("g", comment("k"))],
-                "change 0: column g has an SRID and cannot be modified yet",
+                "change 0: column \"g\" has an SRID and cannot be modified yet",
             ),
             (
                 vec![alter("u", comment("k"))],
-                "change 0: column u has an ON UPDATE clause that cannot be restated yet",
+                "change 0: column \"u\" has an ON UPDATE clause that cannot be restated yet",
             ),
             (
                 vec![alter("n", comment("k"))],
-                "change 0: column n has a NUL character in its default or comment, \
+                "change 0: column \"n\" has a NUL character in its default or comment, \
                  which cannot be restated yet",
             ),
         ] {
@@ -2430,7 +2449,7 @@ mod tests {
                 &ctx,
                 &[alter("a", comment("k")), alter("nope", comment("k"))]
             ),
-            "change 1: unknown column nope"
+            "change 1: unknown column \"nope\""
         );
         assert_eq!(refused(&info, &ctx, &[]), "nothing to change");
     }
