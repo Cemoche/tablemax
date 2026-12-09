@@ -1,6 +1,6 @@
 import { expect, test } from "vitest";
 import { REFRESH_CHOICES } from "./limits";
-import { BACKOFF_MAX_MS, MIN_INTERVAL_MS, Scheduler, backoffMs, refreshIntervalMs } from "./scheduler";
+import { BACKOFF_MAX_MS, MIN_INTERVAL_MS, RESUME_STAGGER_MS, Scheduler, backoffMs, refreshIntervalMs } from "./scheduler";
 
 const SEC = 1000;
 
@@ -329,4 +329,68 @@ test("an untrusted refreshSecs becomes an offered rate, never a faster one", () 
   expect(refreshIntervalMs(3)).toBe(5 * SEC);
   expect(refreshIntervalMs(61)).toBe(300 * SEC);
   expect(refreshIntervalMs(1e12)).toBe(1800 * SEC);
+});
+
+test("the end of a pause is not a burst: late jobs that already ran start one after the other, the most overdue first", () => {
+  const s = new Scheduler();
+  s.setJobs(
+    [
+      { id: "a", intervalMs: 5 * SEC },
+      { id: "b", intervalMs: SEC },
+      { id: "c", intervalMs: 2 * SEC },
+      { id: "off", intervalMs: null },
+    ],
+    0,
+  );
+  // The first round is not delayed: there is nothing to show yet.
+  for (let i = 0; i < 4; i++) expect(run(s, 0, 0)).not.toBeNull();
+  expect(s.next(0)).toBeNull();
+
+  s.pause();
+  // A widget added during the pause never ran: it is not delayed either.
+  s.setJobs(
+    [
+      { id: "a", intervalMs: 5 * SEC },
+      { id: "b", intervalMs: SEC },
+      { id: "c", intervalMs: 2 * SEC },
+      { id: "off", intervalMs: null },
+      { id: "new", intervalMs: SEC },
+    ],
+    10 * SEC,
+  );
+  const t = 3600 * SEC;
+  s.resume(t);
+  // Asked for again while running: no new spread, the jobs keep their turn.
+  s.resume(t);
+  expect(run(s, t, t)).toBe("new");
+  // b was due first (1 s), then c (2 s), then a (5 s): one every RESUME_STAGGER_MS.
+  expect(run(s, t, t)).toBe("b");
+  expect(s.next(t)).toBeNull();
+  expect(s.msUntilNext(t)).toBe(RESUME_STAGGER_MS);
+  expect(s.next(t + RESUME_STAGGER_MS - 1)).toBeNull();
+  expect(run(s, t + RESUME_STAGGER_MS, t + RESUME_STAGGER_MS)).toBe("c");
+  expect(s.next(t + RESUME_STAGGER_MS)).toBeNull();
+  expect(run(s, t + 2 * RESUME_STAGGER_MS, t + 2 * RESUME_STAGGER_MS)).toBe("a");
+  // Each once; the Off job not at all; then the rates again.
+  expect(s.next(t + 2 * RESUME_STAGGER_MS)).toBeNull();
+  expect(s.msUntilNext(t + 2 * RESUME_STAGGER_MS)).toBe(SEC - 2 * RESUME_STAGGER_MS);
+});
+
+test("a refresh asked by hand during a pause is not delayed at its end", () => {
+  const s = new Scheduler();
+  s.setJobs(
+    [
+      { id: "a", intervalMs: SEC },
+      { id: "b", intervalMs: SEC },
+    ],
+    0,
+  );
+  run(s, 0, 0);
+  run(s, 0, 0);
+  s.pause();
+  s.requestNow("b");
+  s.resume(60 * SEC);
+  expect(run(s, 60 * SEC, 60 * SEC)).toBe("b");
+  // a is the only late job left: it goes at once too.
+  expect(run(s, 60 * SEC, 60 * SEC)).toBe("a");
 });

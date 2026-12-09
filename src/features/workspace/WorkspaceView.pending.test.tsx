@@ -184,3 +184,33 @@ test("while a commit runs the tab's close button waits (Committing…)", async (
   expect(screen.queryByRole("dialog")).toBeNull();
   expect(current().tabs).toHaveLength(2);
 });
+
+test("ctrl_s_commits_structure_changes", async () => {
+  const { toggleDropColumn } = await import("../structure/draft");
+  const p = () => usePendingChanges.getState();
+  const outcome = { applied: true, failedIndex: null, error: null, committed: 0 };
+  vi.mocked(ipc.structureApply).mockResolvedValue(outcome);
+  act(() => {
+    p().editStructure("t1", object, [], (d) => toggleDropColumn(d, "note"));
+  });
+  const ops = p().structureList("t1").map((e) => e.op);
+  const shown = { statements: ['ALTER TABLE "users" DROP COLUMN "note"'], transactional: true, notes: [] };
+  render(<View />);
+  // Before the SQL of the changes is shown (the tab's panel asks for it), Ctrl+S sends nothing.
+  await userEvent.keyboard("{Control>}s{/Control}");
+  expect(ipc.structureApply).not.toHaveBeenCalled();
+  expect(p().tabs.t1.refusal).toBe(strings.structureEdit.changes.previewFirst);
+  expect(p().count("t1")).toBe(1);
+  // Shown: Ctrl+S commits the structure changes, with the plan shown.
+  act(() => {
+    p().reviewStructure("t1", "w1", object, p().structureList("t1"), shown);
+  });
+  await userEvent.keyboard("{Control>}s{/Control}");
+  await waitFor(() => expect(p().count("t1")).toBe(0));
+  expect(ipc.structureApply).toHaveBeenCalledTimes(1);
+  expect(ipc.structureApply).toHaveBeenCalledWith("w1", object, ops, false, shown);
+  expect(ipc.changesApply).not.toHaveBeenCalled();
+  // Nothing left to commit: Ctrl+S is quiet.
+  await userEvent.keyboard("{Control>}s{/Control}");
+  expect(ipc.structureApply).toHaveBeenCalledTimes(1);
+});

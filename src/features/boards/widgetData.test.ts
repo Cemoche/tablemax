@@ -315,6 +315,18 @@ test("long_pause_breaks_the_sampled_line", () => {
   expect(manual.data!.series[0].points.map((p) => p.y)).toEqual([0, 1, 2, 3, 4, 5, 6]);
 });
 
+test("the sampled line's gap follows the rate the widget really runs at, not a stored number", () => {
+  const t0 = Date.UTC(2026, 11, 8, 12, 0, 0);
+  // One sample a second, as the scheduler runs a stored rate of 1 ms (never under 1 s).
+  const samples = [0, 1000, 2000, 3000].map((ms, i) => sample(t0 + ms, [int(i)], ["n"]));
+  const { data } = toChartData(widget("line", { xAxis: "refreshTime" }, 0.001), null, samples);
+  expect(data!.series[0].points.map((p) => p.y)).toEqual([0, 1, 2, 3]);
+  // A stored 3 s runs at 5 s: 12 s between two samples is under 2.5 rates, 13 s is over.
+  const slow = [0, 12_000, 25_000].map((ms, i) => sample(t0 + ms, [int(i)], ["n"]));
+  const three = toChartData(widget("line", { xAxis: "refreshTime" }, 3), null, slow);
+  expect(three.data!.series[0].points.map((p) => p.y)).toEqual([0, 1, null, 2]);
+});
+
 test("value_uses_the_value_column_and_detail", () => {
   const r = result(
     ["region", "orders", "revenue"],

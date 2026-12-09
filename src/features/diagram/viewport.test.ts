@@ -9,6 +9,7 @@ import {
   fit,
   inflate,
   intersects,
+  panBy,
   pixelGrid,
   saneViewport,
   snapEdge,
@@ -16,7 +17,10 @@ import {
   toScreen,
   toWorld,
   visibleRect,
+  wheelPixels,
+  wheelZoomFactor,
   zoomAt,
+  zoomTo,
 } from "./viewport";
 
 const close = (a: number, b: number) => expect(Math.abs(a - b)).toBeLessThan(1e-9);
@@ -214,6 +218,10 @@ test("every_function_is_total_on_nan_infinity_and_zero", () => {
   expectTotal("snapEdge", 3, (n) => snapEdge(n[0], n[1], n[2]));
   expectTotal("snapLine", 4, (n) => snapLine(n[0], n[1], n[2], n[3]));
   expectTotal("deviceLineWidth", 2, (n) => deviceLineWidth(n[0], n[1]));
+  expectTotal("zoomTo", 6, (n) => zoomTo(v(n), { x: n[3], y: n[4] }, n[5]));
+  expectTotal("panBy", 5, (n) => panBy(v(n), { x: n[3], y: n[4] }));
+  expectTotal("wheelPixels", 3, (n) => wheelPixels(n[0], n[1], n[2]));
+  expectTotal("wheelZoomFactor", 1, ([n]) => wheelZoomFactor(n));
   // A rectangle that is not one touches nothing (a boolean, never a NaN that reads as "yes").
   for (const bad of BAD.filter((b) => !Number.isFinite(b))) {
     expect(intersects({ x: bad, y: 0, w: 10, h: 10 }, { x: 0, y: 0, w: 10, h: 10 })).toBe(false);
@@ -247,4 +255,45 @@ test("unusable_viewports_are_read_as_the_nearest_usable_one", () => {
   const ok: Viewport = { x: 12, y: -4, zoom: 0.5 };
   expect(saneViewport(ok)).toBe(ok);
   expect(saneViewport({ x: 12, y: -4, zoom: 9 })).toEqual({ x: 12, y: -4, zoom: MAX_ZOOM });
+});
+
+test("pan_by_moves_the_view_in_screen_pixels", () => {
+  // At 50 %, 10 screen pixels are 20 world units.
+  expect(panBy({ x: 100, y: 50, zoom: 0.5 }, { x: 10, y: -4 })).toEqual({ x: 120, y: 42, zoom: 0.5 });
+  // Nothing to move: the same object (nothing redraws).
+  const v: Viewport = { x: 1, y: 2, zoom: 1 };
+  expect(panBy(v, { x: 0, y: 0 })).toBe(v);
+  // A drag that follows the pointer: the world point under it stays under it.
+  const start: Viewport = { x: 30, y: 40, zoom: 2 };
+  const grabbed = toWorld(start, { x: 200, y: 100 });
+  const moved = panBy(start, { x: -(260 - 200), y: -(80 - 100) });
+  expect(toScreen(moved, grabbed)).toEqual({ x: 260, y: 80 });
+});
+
+test("zoom_to_sets_the_zoom_around_a_point_within_bounds", () => {
+  const v: Viewport = { x: 10, y: 20, zoom: 0.5 };
+  const at = { x: 300, y: 200 };
+  const z = zoomTo(v, at, 1);
+  expect(z.zoom).toBe(1);
+  const before = toWorld(v, at);
+  const after = toWorld(z, at);
+  close(after.x, before.x);
+  close(after.y, before.y);
+  expect(zoomTo(v, at, 50).zoom).toBe(MAX_ZOOM);
+  expect(zoomTo(v, at, 0).zoom).toBe(MIN_ZOOM);
+  expect(zoomTo(v, at, Number.NaN)).toBe(v);
+});
+
+test("wheel_deltas_in_pixels_and_zoom_factors", () => {
+  expect(wheelPixels(3, 0, 600)).toBe(3);
+  expect(wheelPixels(3, 1, 600)).toBe(48);
+  expect(wheelPixels(1, 2, 600)).toBe(600);
+  expect(wheelPixels(Number.NaN, 0, 600)).toBe(0);
+  // Up zooms in, down zooms out, the same amount either way; a flick is bounded.
+  expect(wheelZoomFactor(-100)).toBeGreaterThan(1);
+  expect(wheelZoomFactor(100)).toBeLessThan(1);
+  close(wheelZoomFactor(-100) * wheelZoomFactor(100), 1);
+  expect(wheelZoomFactor(1e9)).toBe(0.5);
+  expect(wheelZoomFactor(-1e9)).toBe(2);
+  expect(wheelZoomFactor(0)).toBe(1);
 });

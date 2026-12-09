@@ -400,9 +400,12 @@ export function useTableEditing({ workspaceId, tabId, object, result, reload }: 
   }
 
   const outcomeUnknown = pending?.outcomeUnknown ?? false;
+  /** A structure commit applied in part: its message is the store's own, and something was written. */
+  const partlyApplied = usePendingChanges((s) => s.partlyApplied(tabId));
   const failure = (() => {
     if (!pending) return null;
     if (outcomeUnknown) return strings.grid.commitOutcomeUnknown;
+    if (partlyApplied && pending.error) return pending.error;
     // A refusal is no failure: nothing was attempted, so no "Commit failed:" prefix.
     if (pending.refusal) return pending.refusal;
     if (pending.error) return strings.grid.commitFailed(pending.error);
@@ -430,6 +433,8 @@ export function useTableEditing({ workspaceId, tabId, object, result, reload }: 
     confirm,
     /** The last commit lost its connection: Commit is refused until a reload. */
     outcomeUnknown,
+    /** The failure is a commit applied in part: never followed by "nothing was written". */
+    partlyApplied,
     hint,
     failure,
     /** Where the context menu is (its record's display row now; null: closed). */
