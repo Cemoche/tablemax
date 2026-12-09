@@ -4,15 +4,19 @@
 //! Cancel: every call of a session races its session's cancel signal, so `canceller()`
 //! returns at once from whatever is in flight (`Cancelled`; the abandoned operation's
 //! connection is dropped by the driver). Reads that can run long carry a `maxTimeMS`, so
-//! nothing abandoned keeps running on the server.
+//! nothing abandoned keeps running on the server. The document reads of one collection
+//! (`query`) also race a signal of their own (`reads_canceller`), so the interface stops
+//! one tab's query without failing what the rest of the workspace has in flight.
 
 pub mod bson_value;
 pub mod input;
 pub mod options;
+pub mod query;
 
+use std::collections::HashMap;
 use std::future::Future;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -23,16 +27,13 @@ use tokio::sync::Notify;
 
 use super::catalog::{Catalog, CatalogTable};
 use super::{
-    AnySession, Canceller, ConnectParams, DbObject, DocumentSession, ObjectKind, ObjectRef,
-    RowCount, SessionBase,
+    AnySession, Canceller, ConnectParams, DbObject, ObjectKind, ObjectRef, RowCount, SessionBase,
 };
 use crate::error::{AppError, AppResult, ErrorKind};
 use crate::ssh::tunnel::SshTunnel;
 
 /// Lowest wire version the driver speaks: MongoDB 4.4.
 pub const MIN_WIRE_VERSION: i32 = 9;
-/// Server-side bound of a count on a view (`count_documents` runs the view's pipeline).
-const VIEW_COUNT_MAX_TIME: Duration = Duration::from_secs(60);
 /// MongoDB error codes this driver branches on.
 const UNAUTHORIZED: i32 = 13;
 const AUTHENTICATION_FAILED: i32 = 18;
@@ -86,10 +87,21 @@ fn name_the_tunnel(message: &str) -> String {
 fn describe(e: &mongodb::error::Error) -> String {
     use mongodb::error::ErrorKind as K;
     match e.kind.as_ref() {
+        K::Command(c) if c.code == UNAUTHORIZED => unauthorized_message(&c.message),
         K::Command(c) => format!("{} ({})", c.message, c.code_name),
         K::ServerSelection { message, .. } => name_the_tunnel(&selection_message(message)),
         kind => name_the_tunnel(&kind.to_string()),
     }
+}
+
+/// The server's "not authorized on <db> to execute command { … }" without the command it
+/// echoes (the whole filter, the session id): which database, and that it was refused.
+fn unauthorized_message(message: &str) -> String {
+    let refused = match message.find(" to execute command") {
+        Some(end) => &message[..end],
+        None => "not authorized",
+    };
+    format!("{refused} to run this command (Unauthorized)")
 }
 
 /// The driver refused the server for its version (see `compatibility_error_message` in
@@ -199,6 +211,8 @@ pub async fn connect_mongo(p: &ConnectParams) -> AppResult<AnySession> {
         version,
         database,
         cancel: Arc::new(Notify::new()),
+        read_scopes: Mutex::default(),
+        plain: Mutex::default(),
         closed: AtomicBool::new(false),
         _tunnel: p.tunnel.clone(),
     })))
@@ -212,6 +226,13 @@ pub struct MongoSession {
     database: Option<String>,
     /// Woken by the canceller: every call in flight returns `Cancelled`.
     cancel: Arc<Notify>,
+    /// Cancel signals of the document reads, one per collection that has (or had) reads
+    /// in flight, by [`MongoSession::scope_key`]. Short lock, never held across `.await`.
+    read_scopes: Mutex<HashMap<String, Arc<Notify>>>,
+    /// Whether each collection read so far is a plain one (not a view, not a time series),
+    /// by [`MongoSession::scope_key`]: asked once per collection and session
+    /// (`MongoSession::plain_collection`). It decides the default sort and how to count.
+    plain: Mutex<HashMap<String, bool>>,
     closed: AtomicBool,
     /// The SSH tunnel the client goes through: kept so that the tunnel's SOCKS end, which
     /// the client dials at any time, stays this app's for as long as the client exists.
@@ -245,6 +266,49 @@ impl MongoSession {
             _ = cancel => Err(cancelled()),
             r = fut => r,
         }
+    }
+
+    /// [`Self::run`] for a document read of `obj`: also given up (`Cancelled`) when the
+    /// reads of that collection are cancelled (`DocumentSession::reads_canceller`).
+    async fn run_read<T, F>(&self, obj: &ObjectRef, fut: F) -> AppResult<T>
+    where
+        F: Future<Output = AppResult<T>>,
+    {
+        let scope = self.read_scope(obj);
+        // Created before the read starts, as in `run`.
+        let scoped = scope.notified();
+        self.run(async {
+            tokio::select! {
+                biased;
+                _ = scoped => Err(cancelled()),
+                r = fut => r,
+            }
+        })
+        .await
+    }
+
+    /// `database.collection` of `obj` (a database name has no `.`): the key of its cancel
+    /// signal and of what the session remembers about it.
+    fn scope_key(&self, obj: &ObjectRef) -> String {
+        let db = obj
+            .schema
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(self.database.as_deref())
+            .unwrap_or_default();
+        format!("{db}.{}", obj.name)
+    }
+
+    /// The cancel signal of the document reads of `obj`.
+    fn read_scope(&self, obj: &ObjectRef) -> Arc<Notify> {
+        /// Signals kept before the ones nobody waits on are dropped.
+        const KEPT: usize = 64;
+        let mut scopes = self.read_scopes.lock().unwrap_or_else(|e| e.into_inner());
+        if scopes.len() >= KEPT {
+            scopes.retain(|_, signal| Arc::strong_count(signal) > 1);
+        }
+        scopes.entry(self.scope_key(obj)).or_default().clone()
     }
 
     fn db(&self, schema: Option<&str>) -> Option<Database> {
@@ -292,25 +356,6 @@ impl MongoSession {
         out.retain(|(name, _)| !name.starts_with("system."));
         out.sort_by(|a, b| a.0.cmp(&b.0));
         Ok(out)
-    }
-
-    /// Whether `obj` is a view (`NotFound` when it does not exist).
-    async fn is_view(&self, db: &Database, obj: &ObjectRef) -> AppResult<bool> {
-        let mut cursor = db
-            .list_collections()
-            .filter(doc! { "name": obj.name.as_str() })
-            .await
-            .map_err(|e| map_error(&e, true))?;
-        if !cursor.advance().await.map_err(|e| map_error(&e, true))? {
-            return Err(AppError::new(
-                ErrorKind::NotFound,
-                format!("collection {} not found", obj.name),
-            ));
-        }
-        let spec = cursor
-            .deserialize_current()
-            .map_err(|e| map_error(&e, true))?;
-        Ok(spec.collection_type == CollectionType::View)
     }
 }
 
@@ -368,32 +413,15 @@ impl SessionBase for MongoSession {
             .collect())
     }
 
-    /// A collection: the server's estimate (collection metadata). A view: its documents,
-    /// counted up to `exact_threshold + 1`; above the threshold an estimate.
+    /// A plain collection: the server's estimate (collection metadata). A view or a time
+    /// series (for which that "estimate" scans everything): its documents, counted up to
+    /// `exact_threshold + 1`; above the threshold an estimate. Both end at the default
+    /// time limit of a read (`MongoSession::count_all`).
     async fn count_rows(&self, obj: &ObjectRef, exact_threshold: u64) -> AppResult<RowCount> {
         let db = self.db_of(obj)?;
-        self.run(async {
-            let coll = db.collection::<Document>(&obj.name);
-            if !self.is_view(&db, obj).await? {
-                let n = coll
-                    .estimated_document_count()
-                    .await
-                    .map_err(|e| map_error(&e, true))?;
-                return Ok(RowCount::Estimate(n));
-            }
-            let n = coll
-                .count_documents(doc! {})
-                .limit(exact_threshold.saturating_add(1))
-                .max_time(VIEW_COUNT_MAX_TIME)
-                .await
-                .map_err(|e| map_error(&e, true))?;
-            Ok(if n > exact_threshold {
-                RowCount::Estimate(exact_threshold)
-            } else {
-                RowCount::Exact(n)
-            })
-        })
-        .await
+        let max_time = Duration::from_millis(query::DEFAULT_MAX_TIME_MS);
+        self.run(self.count_all(&db, obj, exact_threshold, max_time))
+            .await
     }
 
     fn canceller(&self) -> Arc<dyn Canceller> {
@@ -440,8 +468,6 @@ impl SessionBase for MongoSession {
     }
 }
 
-impl DocumentSession for MongoSession {}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -486,6 +512,19 @@ mod tests {
              driver requires at least 9 (MongoDB 4.4)."
         ));
         assert!(!is_too_old("Authentication failed."));
+        // The command the server echoes (filter, session id) is left out.
+        assert_eq!(
+            unauthorized_message(
+                "not authorized on admin to execute command { find: \"system.users\", filter: \
+                 { user: \"root\" }, lsid: { id: UUID(\"0b0c7f5e-3f0a-4c53-9d3b-6a1d2c3e4f50\") }, \
+                 $db: \"admin\" }"
+            ),
+            "not authorized on admin to run this command (Unauthorized)"
+        );
+        assert_eq!(
+            unauthorized_message("Unauthorized"),
+            "not authorized to run this command (Unauthorized)"
+        );
     }
 
     #[test]

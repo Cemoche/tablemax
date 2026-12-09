@@ -396,6 +396,8 @@ pub async fn connect_postgres(p: &ConnectParams) -> AppResult<Arc<dyn Session>> 
     cfg.host(&p.host)
         .user(&p.user)
         .port(p.port)
+        // How the session shows in `pg_stat_activity` (the Process List reads it back).
+        .application_name("TableMax")
         .ssl_mode(pg_ssl_mode(p.ssl.mode));
     if let Some(pw) = &p.password {
         cfg.password(pw);
