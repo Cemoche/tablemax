@@ -2,23 +2,25 @@
 //!
 //! TLS: `Disable` connects with `NoTls`; `Prefer` lets the server decline TLS; every other
 //! mode requires it, the certificate checks living in the rustls config (see `tls`).
-//! `host` is always the TLS/display name; `dial`, when set, is the TCP target
-//! (`hostaddr` + `port`). The cancel token keeps both and reuses the same TLS connector.
+//! `host` is always the TLS/display name. The cancel token reuses the same TLS connector.
 //!
-//! Counted direct connection (`ConnectParams::counted_route`, #112): the driver opens the
-//! TCP stream itself (`relay::connect_server`), wraps it in `Counted` and hands it to
-//! `Config::connect_raw`; cancel requests open their own counted stream to the address the
-//! session reached (`CancelToken::cancel_query_raw`; not a new resolution, which could pick
-//! another server behind round-robin DNS). No listener is involved.
+//! Routed connection (`ConnectParams::route`): through an SSH tunnel (#151), or direct
+//! with its bytes counted (#112), the driver does not let tokio-postgres dial. It takes
+//! the stream from the route (an SSH channel, or a TCP stream the app opened), which
+//! counts its bytes, and hands it to `Config::connect_raw`; cancel requests take a stream
+//! of their own the same way (`CancelToken::cancel_query_raw`), over TCP to the address
+//! the session reached (not a new resolution, which could pick another server behind
+//! round-robin DNS). No listener is involved: nothing on this machine can join in.
 //!
 //! Cancel requests (#45): the server reads one on a connection of its own, signals the
 //! backend, then closes that connection. `cancel()` returns only once it has closed
 //! ([`UntilClosed`], what libpq's `PQcancel` waits for too): a request still on its way when
 //! `cancel()` returned would cancel whatever the session runs next (a grid commit). Every
-//! TCP route opens the cancel's stream in the driver ([`CancelTo`]): the counted one to the
-//! address the session reached, a dialled one (an SSH tunnel's local end) to that address,
-//! an uncounted direct one to its host resolved again. A Unix socket keeps tokio-postgres'
-//! own `cancel_query`, which returns once the request is written.
+//! route opens the cancel's stream in the driver ([`CancelTo`]): a routed one from its
+//! route (through an SSH tunnel, a channel of its own; counted over TCP, a connection to
+//! the address the session reached), an uncounted direct one to its host resolved again.
+//! A Unix socket keeps tokio-postgres' own `cancel_query`, which returns once the request
+//! is written.
 //!
 //! The `Client` is `&self`-usable: every call clones its handle out of a slot (a std mutex
 //! held only for the clone), so `canceller()` works while `execute` is in flight. The
@@ -77,14 +79,13 @@ use tokio_postgres::tls::MakeTlsConnect;
 use tokio_postgres::types::{ToSql, Type};
 use tokio_postgres::{CancelToken, Client, Config, NoTls, SimpleQueryMessage, Socket};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::net::TcpStream;
 use tokio_postgres_rustls::MakeRustlsConnect;
 
 use super::catalog::{Catalog, CatalogColumn, DbRoutine, RoutineKind, group_rows};
 use super::dml::{self, ApplyOutcome};
 use super::meta::{
-    ColumnInfo, ForeignKeyInfo, IndexInfo, TableInfo, derive_row_key, non_null_default,
-    object_not_found,
+    ColumnInfo, ForeignKeyInfo, IndexInfo, TableInfo, derive_row_key, index_order,
+    non_null_default, object_not_found,
 };
 use super::cancel::StatementCancel;
 use super::query::{SqlParam, Statement};
@@ -95,8 +96,7 @@ use super::{
     RowCount, Session, SessionBase, StatementOutcome,
 };
 use crate::error::{AppError, AppResult, ErrorKind};
-use crate::relay::{self, Route};
-use crate::traffic::Counted;
+use crate::relay::{self, Route, ServerStream};
 use crate::value::{
     CellValue, MAX_RESULT_ROWS, bytes_value, decimal_cell, decode_hex, float_value, int_value,
     json_cell, text_cell,
@@ -126,11 +126,9 @@ struct PgCanceller {
 /// Where a session's cancel requests go (see the module docs).
 #[derive(Clone)]
 enum CancelTo {
-    /// A counted connection: the address the session reached, the request counted too.
-    Counted(CountedCancel),
-    /// The address the session dialled (`ConnectParams::dial`, an SSH tunnel's local end);
-    /// `host` is the TLS name.
-    Dial { host: String, addr: std::net::SocketAddr },
+    /// The session took its stream from a route (an SSH channel, or a counted TCP
+    /// connection): the cancel request takes a stream of its own from the same route.
+    Routed(RoutedCancel),
     /// A direct connection that is not counted (a connection test): `host` resolved again.
     Resolve { host: String, port: u16 },
     /// A Unix socket (`host` is a directory): tokio-postgres' own cancel, which does not
@@ -193,19 +191,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for UntilClosed<S> {
     }
 }
 
-/// Where a counted session's cancel requests go: the server address the session itself
-/// reached, `route.host` staying the TLS name.
+/// Where a routed session's cancel requests go: over TCP, the server address the session
+/// itself reached (`None` through a tunnel), `route.host` staying the TLS name.
 #[derive(Clone)]
-struct CountedCancel {
+struct RoutedCancel {
     route: Route,
-    addr: std::net::SocketAddr,
-}
-
-impl CountedCancel {
-    async fn stream(&self) -> AppResult<Counted<TcpStream>> {
-        let stream = relay::connect_addr(&self.route.host, self.addr).await?;
-        Ok(Counted::new(stream, self.route.traffic.clone()))
-    }
+    addr: Option<std::net::SocketAddr>,
 }
 
 #[async_trait]
@@ -213,10 +204,10 @@ impl Canceller for PgCanceller {
     async fn cancel(&self) -> AppResult<()> {
         let request = async {
             match &self.to {
-                CancelTo::Counted(c) => self.send_on(c.stream().await?, &c.route.host).await,
-                CancelTo::Dial { host, addr } => {
-                    self.send_on(relay::connect_addr(host, *addr).await?, host)
-                        .await
+                // Through an SSH tunnel this is a channel of its own: no local port.
+                CancelTo::Routed(c) => {
+                    let stream = c.route.connect_again(c.addr).await?;
+                    self.send_on(stream, &c.route.host).await
                 }
                 CancelTo::Resolve { host, port } => {
                     self.send_on(relay::connect_server(host, *port).await?, host)
@@ -262,15 +253,6 @@ impl PgCanceller {
 
 fn cancel_failed(e: tokio_postgres::Error) -> AppError {
     AppError::new(ErrorKind::Connection, with_causes(&e))
-}
-
-/// A new TCP connection to `route`'s server, its bytes counted, with the address reached.
-async fn counted_stream(route: &Route) -> AppResult<(Counted<TcpStream>, std::net::SocketAddr)> {
-    let stream = relay::connect_server(&route.host, route.port).await?;
-    let addr = stream
-        .peer_addr()
-        .map_err(|e| AppError::new(ErrorKind::Connection, e.to_string()))?;
-    Ok((Counted::new(stream, route.traffic.clone()), addr))
 }
 
 /// Maps a server error; `None` when the error did not come from the server.
@@ -346,21 +328,21 @@ where
     Ok((client, handle))
 }
 
-/// [`open_client`] on a counted stream of our own (`connect_raw`): TLS (per the config's
-/// SSL mode) runs over it with `route.host` as the server name. Also returns where the
-/// session's cancel requests must go.
-async fn open_counted_client<T>(
+/// [`open_client`] on a stream of our own, taken from `route` (`connect_raw`): TLS (per
+/// the config's SSL mode) runs over it with `route.host` as the server name. Also returns
+/// where the session's cancel requests must go.
+async fn open_routed_client<T>(
     cfg: &Config,
     route: &Route,
     mut tls: T,
     lost: Arc<AtomicBool>,
-) -> AppResult<(Client, tokio::task::JoinHandle<()>, CountedCancel)>
+) -> AppResult<(Client, tokio::task::JoinHandle<()>, RoutedCancel)>
 where
-    T: MakeTlsConnect<Counted<TcpStream>>,
+    T: MakeTlsConnect<ServerStream>,
     T::TlsConnect: Send,
     T::Stream: Send + 'static,
 {
-    let (stream, addr) = counted_stream(route).await?;
+    let (stream, addr) = route.connect().await?;
     let tls = tls
         .make_tls_connect(&route.host)
         .map_err(|e| AppError::new(ErrorKind::Connection, e.into().to_string()))?;
@@ -372,7 +354,7 @@ where
         let _ = connection.await;
         lost.store(true, Ordering::SeqCst);
     });
-    let cancel = CountedCancel {
+    let cancel = RoutedCancel {
         route: route.clone(),
         addr,
     };
@@ -413,13 +395,10 @@ pub async fn connect_postgres(p: &ConnectParams) -> AppResult<Arc<dyn Session>> 
     let mut cfg = Config::new();
     cfg.host(&p.host)
         .user(&p.user)
+        .port(p.port)
         // How the session shows in `pg_stat_activity` (the Process List reads it back).
         .application_name("TableMax")
         .ssl_mode(pg_ssl_mode(p.ssl.mode));
-    match p.dial {
-        Some(addr) => cfg.hostaddr(addr.ip()).port(addr.port()),
-        None => cfg.port(p.port),
-    };
     if let Some(pw) = &p.password {
         cfg.password(pw);
     }
@@ -429,15 +408,15 @@ pub async fn connect_postgres(p: &ConnectParams) -> AppResult<Arc<dyn Session>> 
     // TCP connect only: the whole connect + startup is bounded by CONNECT_TIMEOUT below.
     cfg.connect_timeout(CONNECT_TIMEOUT);
     let lost = Arc::new(AtomicBool::new(false));
-    let route = p.counted_route();
+    let route = p.route();
     let opened = tokio::time::timeout(CONNECT_TIMEOUT, async {
         let (client, handle, cancel_to) = match (&route, &tls) {
             (Some(r), Some(tls)) => {
-                let (c, h, to) = open_counted_client(&cfg, r, tls.clone(), lost.clone()).await?;
+                let (c, h, to) = open_routed_client(&cfg, r, tls.clone(), lost.clone()).await?;
                 (c, h, Some(to))
             }
             (Some(r), None) => {
-                let (c, h, to) = open_counted_client(&cfg, r, NoTls, lost.clone()).await?;
+                let (c, h, to) = open_routed_client(&cfg, r, NoTls, lost.clone()).await?;
                 (c, h, Some(to))
             }
             (None, Some(tls)) => {
@@ -464,16 +443,12 @@ pub async fn connect_postgres(p: &ConnectParams) -> AppResult<Arc<dyn Session>> 
         Ok::<_, AppError>((client, handle, row.get::<_, String>(0), cancel_to))
     })
     .await;
-    let (client, handle, version, counted_cancel) =
+    let (client, handle, version, routed_cancel) =
         opened.map_err(|_| AppError::new(ErrorKind::Connection, "connection timed out"))??;
-    let cancel_to = match (counted_cancel, p.dial) {
-        (Some(counted), _) => CancelTo::Counted(counted),
-        (None, Some(addr)) => CancelTo::Dial {
-            host: p.host.clone(),
-            addr,
-        },
-        (None, None) if p.host.starts_with('/') => CancelTo::Socket,
-        (None, None) => CancelTo::Resolve {
+    let cancel_to = match routed_cancel {
+        Some(routed) => CancelTo::Routed(routed),
+        None if p.host.starts_with('/') => CancelTo::Socket,
+        None => CancelTo::Resolve {
             host: p.host.clone(),
             port: p.port,
         },
@@ -853,6 +828,7 @@ fn decode_bytea_escape(s: &str) -> Option<Vec<u8>> {
 /// A table or view found in the catalog.
 struct PgRel {
     oid: u32,
+    /// The schema holding the relation (the one the search path found for a name without one).
     schema: String,
     relkind: String,
     /// `schema.name`, each part quoted only when needed (server `quote_ident`).
@@ -865,6 +841,8 @@ struct PgColumn {
     quoted: String,
     /// `a` (ALWAYS) / `d` (BY DEFAULT) identity, else empty.
     identity: String,
+    /// `attgenerated`: `s` (STORED), `v` (VIRTUAL, PostgreSQL 18+), else empty.
+    generated_kind: String,
     /// The generation expression of a generated column.
     generation: Option<String>,
     /// `quote_literal(comment)`.
@@ -877,6 +855,9 @@ struct PgIndex {
     /// `indisvalid AND indislive`: an invalid index (e.g. left by a failed
     /// `CREATE UNIQUE INDEX CONCURRENTLY`) does not enforce uniqueness.
     valid: bool,
+    /// A key part is an expression (`indexprs`; INCLUDE columns cannot be one): its text
+    /// in `columns` could match a column named like it, so it is never a row key.
+    expression: bool,
     /// Backs a PRIMARY KEY / UNIQUE / EXCLUDE constraint (part of the constraint's DDL).
     constraint: bool,
 }
@@ -897,26 +878,44 @@ fn pg_action(code: &str) -> String {
     .to_string()
 }
 
+/// The generation clause of a generated column's DDL: `VIRTUAL` for `attgenerated = 'v'`
+/// (PostgreSQL 18+), `STORED` otherwise (`'s'`, the only kind before 18).
+fn pg_generation_clause(kind: &str, expression: &str) -> String {
+    let how = if kind == "v" { "VIRTUAL" } else { "STORED" };
+    format!(" GENERATED ALWAYS AS ({expression}) {how}")
+}
+
 impl PgSession {
+    /// The table or view `obj` names. Without a schema, the relation the server would use
+    /// for the bare name: the first schema of the session's search path (`pg_temp` and
+    /// `pg_catalog` included, as the server does) holding a relation of that name, which
+    /// must then be a table or view (a sequence there hides a table further down).
     async fn relation(&self, obj: &ObjectRef) -> AppResult<PgRel> {
-        let schema = obj.schema.clone().unwrap_or_else(|| "public".into());
         let row = self
             .client()?
             .query_opt(
-                "SELECT c.oid, c.relkind::text, format('%I.%I', n.nspname, c.relname) \
+                "SELECT c.oid, c.relkind::text, format('%I.%I', n.nspname, c.relname), \
+                 n.nspname::text \
                  FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
-                 WHERE n.nspname = $1::text AND c.relname = $2::text \
-                 AND c.relkind IN ('r', 'p', 'v', 'm')",
-                &[&schema, &obj.name],
+                 WHERE c.relname = $2::text AND c.relkind IN ('r', 'p', 'v', 'm') \
+                 AND CASE WHEN $1::text IS NULL THEN pg_table_is_visible(c.oid) \
+                 ELSE n.nspname = $1::text END",
+                &[&obj.schema, &obj.name],
             )
             .await
             .map_err(map_err)?
-            .ok_or_else(|| object_not_found(&schema, &obj.name))?;
+            .ok_or_else(|| match &obj.schema {
+                Some(schema) => object_not_found(schema, &obj.name),
+                None => AppError::new(
+                    ErrorKind::NotFound,
+                    format!("{} not found in the search path", obj.name),
+                ),
+            })?;
         Ok(PgRel {
             oid: row.get(0),
             relkind: row.get(1),
             qualified: row.get(2),
-            schema,
+            schema: row.get(3),
         })
     }
 
@@ -949,7 +948,8 @@ impl PgSession {
             .map(|r| {
                 let expr: Option<String> = r.get(4);
                 let identity: String = r.get(5);
-                let generated = !r.get::<_, String>(6).is_empty();
+                let generated_kind: String = r.get(6);
+                let generated = !generated_kind.is_empty();
                 let default = if generated {
                     None
                 } else {
@@ -972,6 +972,7 @@ impl PgSession {
                     },
                     quoted: r.get(1),
                     identity,
+                    generated_kind,
                     generation: if generated { expr } else { None },
                     comment_literal: r.get(8),
                 }
@@ -992,7 +993,7 @@ impl PgSession {
                    ORDER BY s.k), \
                  EXISTS (SELECT 1 FROM pg_constraint con WHERE con.conindid = ix.indexrelid \
                    AND con.conrelid = ix.indrelid AND con.contype IN ('p', 'u', 'x')), \
-                 ix.indisvalid AND ix.indislive \
+                 ix.indisvalid AND ix.indislive, ix.indexprs IS NOT NULL \
                  FROM pg_index ix JOIN pg_class i ON i.oid = ix.indexrelid \
                  WHERE ix.indrelid = $1",
                 &[&oid],
@@ -1012,15 +1013,10 @@ impl PgSession {
                 partial: r.get(4),
                 constraint: r.get(6),
                 valid: r.get(7),
+                expression: r.get(8),
             })
             .collect();
-        // Primary first, then by name (as `meta::sort_indexes`).
-        out.sort_by(|a, b| {
-            b.info
-                .primary
-                .cmp(&a.info.primary)
-                .then_with(|| a.info.name.cmp(&b.info.name))
-        });
+        out.sort_by(|a, b| index_order(&a.info, &b.info));
         Ok(out)
     }
 
@@ -1069,12 +1065,17 @@ impl PgSession {
                 .await
                 .map_err(map_err)?;
             let def: String = row.get(0);
-            let what = if rel.relkind == "m" {
-                "MATERIALIZED VIEW"
-            } else {
-                "VIEW"
-            };
-            return Ok(format!("CREATE {what} {} AS\n{def}", rel.qualified));
+            if rel.relkind == "v" {
+                return Ok(format!("CREATE VIEW {} AS\n{def}", rel.qualified));
+            }
+            // A materialized view keeps indexes of its own, after its query (by name).
+            let mut ddl = format!("CREATE MATERIALIZED VIEW {} AS\n{def}", rel.qualified);
+            for i in self.indexes(oid).await? {
+                if let Some(def) = &i.info.definition {
+                    ddl.push_str(&format!("\n\n{def};"));
+                }
+            }
+            return Ok(ddl);
         }
         let columns = self.columns(oid).await?;
         let mut lines: Vec<String> = columns
@@ -1093,7 +1094,7 @@ impl PgSession {
                     _ => {}
                 }
                 if let Some(g) = &c.generation {
-                    l.push_str(&format!(" GENERATED ALWAYS AS ({g}) STORED"));
+                    l.push_str(&pg_generation_clause(&c.generated_kind, g));
                 }
                 l
             })
@@ -1408,7 +1409,7 @@ impl Session for PgSession {
             &primary_key,
             indexes
                 .iter()
-                .filter(|i| i.valid && !i.partial)
+                .filter(|i| i.valid && !i.partial && !i.expression)
                 .map(|i| &i.info),
             &columns,
         );
@@ -1448,6 +1449,7 @@ impl Session for PgSession {
             rows_affected: (out.result.is_none() || out.command).then_some(out.affected),
             result: out.result,
             elapsed_ms: start.elapsed().as_millis() as u64,
+            ..Default::default()
         })
     }
 
@@ -1484,6 +1486,18 @@ impl Session for PgSession {
 
     async fn stream_rows(&self, stmt: &Statement, out: super::RowSender) -> AppResult<u64> {
         self.stream_with(stmt, &out).await
+    }
+
+    async fn insert_batches(
+        &self,
+        prelude: &[String],
+        target: &super::bulk::BulkTarget,
+        rx: super::bulk::BulkReceiver,
+        cancelled: &(dyn Fn() -> bool + Send + Sync),
+        progress: &(dyn Fn(u64) + Send + Sync),
+    ) -> AppResult<super::bulk::BulkOutcome> {
+        self.bulk_with(prelude, target, rx, cancelled, progress)
+            .await
     }
 }
 
@@ -1689,11 +1703,195 @@ mod stream {
     }
 }
 
+/// `Session::insert_batches` (see `driver::bulk`). `gate` is held exclusive for the whole
+/// transaction, like `apply`: nothing else is pipelined on the connection, so a cancel
+/// request only ever meets a statement of the import. The prelude statements and the
+/// `INSERT`s go through the extended protocol, which takes exactly one command; the
+/// values are parameters (text sent as `text` and cast by the server, bytes as `bytea`).
+/// The script (`BEGIN`, `SET LOCAL lock_timeout`, `COMMIT`, `ROLLBACK`) is the driver's own.
+/// An `INSERT` is prepared once per shape (a full statement, the last one, a single row of
+/// the diagnosis). Names longer than the server's `max_identifier_length` are refused:
+/// PostgreSQL would cut them and write to whatever column the first bytes name.
+///
+/// A transaction that cannot be rolled back, or a call dropped while its transaction is
+/// open, drops the connection: the server ends the transaction and the session is lost.
+mod bulk {
+    use std::sync::Arc;
+
+    use async_trait::async_trait;
+    use tokio_postgres::Client;
+    use tokio_postgres::types::ToSql;
+
+    use super::{PgSession, bound};
+    use crate::driver::Dialect;
+    use crate::driver::bulk::{
+        BulkLimits, BulkOutcome, BulkReceiver, BulkTarget, MAX_BATCH_PARAMS, TxExec, run_bulk,
+    };
+    use crate::driver::query::Statement;
+    use crate::error::{AppError, AppResult, ErrorKind};
+
+    /// Parameters one statement can bind: the protocol counts them on 16 bits.
+    const MAX_PARAMS: usize = 65_535;
+    /// Prepared `INSERT` shapes kept at once.
+    const SHAPES: usize = 4;
+
+    struct PgExec<'a> {
+        session: &'a PgSession,
+        /// Held until the insert ends: a `close` meanwhile cancels the statement first.
+        client: Arc<Client>,
+        /// The last `INSERT` shapes, most recent first.
+        prepared: Vec<(String, tokio_postgres::Statement)>,
+        /// A transaction may be open on the connection.
+        open: bool,
+    }
+
+    /// Dropped mid-transaction (the caller's task was aborted): the connection goes.
+    impl Drop for PgExec<'_> {
+        fn drop(&mut self) {
+            if self.open {
+                self.session.drop_connection();
+            }
+        }
+    }
+
+    impl PgExec<'_> {
+        async fn shape(&mut self, sql: &str) -> AppResult<tokio_postgres::Statement> {
+            if let Some(i) = self.prepared.iter().position(|(known, _)| known == sql) {
+                let hit = self.prepared.remove(i);
+                let statement = hit.1.clone();
+                self.prepared.insert(0, hit);
+                return Ok(statement);
+            }
+            let statement = self
+                .client
+                .prepare(sql)
+                .await
+                .map_err(|e| self.session.map_live_err(e))?;
+            self.prepared.truncate(SHAPES - 1);
+            self.prepared.insert(0, (sql.to_string(), statement.clone()));
+            Ok(statement)
+        }
+    }
+
+    #[async_trait]
+    impl TxExec for PgExec<'_> {
+        /// The script's own statements (one command each by construction): the simple
+        /// protocol, which also ends a transaction a failed statement aborted.
+        async fn batch(&mut self, sql: &str) -> AppResult<()> {
+            self.client
+                .batch_execute(sql)
+                .await
+                .map_err(|e| self.session.map_live_err(e))
+        }
+
+        /// The caller's statement: the extended protocol refuses more than one command.
+        async fn prelude(&mut self, sql: &str) -> AppResult<()> {
+            let none: Vec<&(dyn ToSql + Sync)> = Vec::new();
+            self.client
+                .execute_raw(sql, none)
+                .await
+                .map(|_| ())
+                .map_err(|e| self.session.map_live_err(e))
+        }
+
+        async fn run(&mut self, stmt: &Statement) -> AppResult<u64> {
+            let prepared = self.shape(&stmt.sql).await?;
+            self.client
+                .execute_raw(&prepared, bound(stmt))
+                .await
+                .map_err(|e| self.session.map_live_err(e))
+        }
+
+        async fn limits(&mut self, target: &BulkTarget) -> AppResult<BulkLimits> {
+            let row = self
+                .client
+                .query_one("SELECT current_setting('max_identifier_length')::int4", &[])
+                .await
+                .map_err(|e| self.session.map_live_err(e))?;
+            let max: i32 = row.try_get(0).map_err(|e| self.session.map_live_err(e))?;
+            let max = usize::try_from(max).unwrap_or(0);
+            let names = target
+                .object
+                .schema
+                .iter()
+                .chain(std::iter::once(&target.object.name))
+                .chain(target.columns.iter().map(|c| &c.name));
+            for name in names {
+                if name.len() > max {
+                    return Err(AppError::new(
+                        ErrorKind::Invalid,
+                        format!(
+                            "a table or column name is longer than this server allows \
+                             ({max} bytes)"
+                        ),
+                    ));
+                }
+            }
+            Ok(BulkLimits {
+                max_params: MAX_BATCH_PARAMS.min(MAX_PARAMS),
+                ..BulkLimits::default()
+            })
+        }
+
+        async fn abandon(&mut self) {
+            self.session.drop_connection();
+            self.open = false;
+        }
+    }
+
+    impl PgSession {
+        pub(super) async fn bulk_with(
+            &self,
+            prelude: &[String],
+            target: &BulkTarget,
+            mut rx: BulkReceiver,
+            cancelled: &(dyn Fn() -> bool + Send + Sync),
+            progress: &(dyn Fn(u64) + Send + Sync),
+        ) -> AppResult<BulkOutcome> {
+            let _gate = self.gate.write().await;
+            let client = self.client()?;
+            let mut exec = PgExec {
+                session: self,
+                client,
+                prepared: Vec::new(),
+                open: true,
+            };
+            let out = run_bulk(
+                &mut exec,
+                Dialect::Postgres,
+                prelude,
+                target,
+                &mut rx,
+                &|| cancelled(),
+                &|rows| progress(rows),
+            )
+            .await;
+            // `run_bulk` returns with the transaction ended, or the connection abandoned.
+            exec.open = false;
+            out
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::driver::DriverKind;
     use crate::driver::tls::SslConfig;
+
+    /// PostgreSQL 18 virtual generated columns (`attgenerated = 'v'`) read VIRTUAL in the
+    /// DDL; the test matrix has no PostgreSQL 18 (`tests/table_info.rs` skips there).
+    #[test]
+    fn generation_clause_follows_attgenerated() {
+        assert_eq!(
+            pg_generation_clause("v", "(a * 2)"),
+            " GENERATED ALWAYS AS ((a * 2)) VIRTUAL"
+        );
+        assert_eq!(
+            pg_generation_clause("s", "(a * 2)"),
+            " GENERATED ALWAYS AS ((a * 2)) STORED"
+        );
+    }
 
     #[tokio::test]
     async fn silent_server_times_out() {
@@ -1718,7 +1916,7 @@ mod tests {
                 mode: SslMode::Disable,
                 ..Default::default()
             },
-            dial: None,
+            tunnel: None,
             mongo: None,
             traffic: None,
         };

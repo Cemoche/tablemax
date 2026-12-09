@@ -44,6 +44,7 @@ pub const MAX_WIDGET_ROWS: usize = 1000;
 pub const WIDGET_TIMEOUT_SECS: u64 = 30;
 
 pub const NO_SQL_BOARDS: &str = "boards need a SQL connection";
+pub const NO_SQL_SERVER_BOARDS: &str = "boards are not available for SQL Server yet";
 /// A SQL engine whose widget queries cannot run yet (`readonly::guard`): ClickHouse.
 pub const NO_BOARDS_ON_ENGINE: &str = "boards are not supported on this connection yet";
 pub const NOT_A_READ: &str = "a widget runs one read statement (SELECT, WITH, SHOW, EXPLAIN…)";
@@ -246,8 +247,10 @@ fn overlap(a: WidgetLayout, b: WidgetLayout) -> bool {
 /// overlap. `Invalid` names the widget at fault (`widget "Sales": …`).
 pub fn validate(board: &Board, dialect: Dialect) -> AppResult<()> {
     match dialect {
-        // SQL Server keeps what it had: every widget refused as a write (`safety::classify`).
-        Dialect::Postgres | Dialect::MySql | Dialect::Sqlite | Dialect::SqlServer => {}
+        Dialect::Postgres | Dialect::MySql | Dialect::Sqlite => {}
+        // Widget queries have no SQL Server path (`driver::readonly`), and a T-SQL read may
+        // be several statements (`safety::classify`): no board is stored for one.
+        Dialect::SqlServer => return Err(invalid(NO_SQL_SERVER_BOARDS)),
         // No board at all, empty or not, as before ClickHouse had a dialect: its widgets
         // cannot run (`readonly::guard`).
         Dialect::ClickHouse => return Err(invalid(NO_BOARDS_ON_ENGINE)),
@@ -796,6 +799,20 @@ mod tests {
                     "{dialect:?} {sql}"
                 );
             }
+        }
+    }
+
+    /// No widget query runs on SQL Server yet (`driver::readonly`), and a T-SQL read may
+    /// be several statements: no board is accepted, whatever it holds.
+    #[test]
+    fn validate_refuses_sql_server() {
+        for b in [
+            board(vec![]),
+            sample_board(),
+            one(|w| w.sql = "SELECT 1".into()),
+            one(|w| w.sql = "select 1 select 2".into()),
+        ] {
+            assert_eq!(refusal(&b, Dialect::SqlServer), NO_SQL_SERVER_BOARDS);
         }
     }
 

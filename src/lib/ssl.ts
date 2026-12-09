@@ -55,12 +55,12 @@ export function defaultSslMode(host: string, overSsh: boolean): SslMode {
 }
 
 /**
- * `defaultSslMode` for a driver (mirror of `tls::default_ssl_mode_for`). Redis has no
- * "prefer" (its TLS is not negotiated in the protocol): disable for a local host or
+ * `defaultSslMode` for a driver (mirror of `tls::default_ssl_mode_for`). Redis and ClickHouse
+ * have no "prefer" (its TLS is not negotiated in the protocol): disable for a local host or
  * through an SSH tunnel, verifyFull for a remote host reached directly.
  */
 export function defaultSslModeFor(kind: DriverKind, host: string, overSsh: boolean): SslMode {
-  if (kind !== "redis") return defaultSslMode(host, overSsh);
+  if (kind !== "redis" && kind !== "clickHouse") return defaultSslMode(host, overSsh);
   return overSsh || isLocalHost(host) ? "disable" : "verifyFull";
 }
 
@@ -75,7 +75,8 @@ const REDIS_MODES: SslMode[] = ["disable", "require", "verifyCa", "verifyFull"];
  * Modes offered for a driver: MySQL/MariaDB do not support verifyCa yet (mysql_async);
  * SQL Server has no verifyCa either (its driver checks the whole certificate or nothing);
  * MongoDB only disable, require and verifyFull; Redis all but prefer, which would be a
- * silent fall back to clear text (mirror of `tls::ssl_modes_for`).
+ * silent fall back to clear text, and so does ClickHouse (HTTP or HTTPS is the port, spec K16)
+ * (mirror of `tls::ssl_modes_for`).
  */
 export function sslModesFor(kind: DriverKind): SslMode[] {
   switch (kind) {
@@ -89,6 +90,7 @@ export function sslModesFor(kind: DriverKind): SslMode[] {
     case "mongoDb":
       return MONGO_MODES;
     case "redis":
+    case "clickHouse": // HTTP and HTTPS are two ports: nothing to fall back from either
       return REDIS_MODES;
   }
 }
