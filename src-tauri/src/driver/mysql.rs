@@ -107,11 +107,11 @@ use super::cancel::StatementCancel;
 use super::catalog::{Catalog, CatalogColumn, DbRoutine, RoutineKind, group_rows};
 use super::dml::{self, ApplyOutcome};
 use super::meta::{
-    ColumnInfo, ForeignKeyInfo, IndexInfo, TableInfo, derive_row_key, object_not_found,
-    sort_indexes,
+    ColumnInfo, ForeignKeyInfo, IndexInfo, TableInfo, derive_row_key, index_order,
+    object_not_found,
 };
 use super::query::{SqlParam, Statement, is_binary};
-use super::sql::qualified;
+use super::sql::{qualified, quote_ident};
 use super::tls::{SslConfig, SslMode, load_files, native_roots, off_runtime};
 use super::{
     Canceller, ColumnMeta, ConnectParams, DbObject, Dialect, ObjectKind, ObjectRef, ResultSet,
@@ -2341,6 +2341,137 @@ fn normalize_default(
     ))
 }
 
+/// `COLUMN_TYPE` in MySQL 8.0.19+'s form, the same for MySQL and MariaDB: the display width
+/// MariaDB and older MySQL write on integer types (`int(11)`, `bigint(20) unsigned`,
+/// `year(4)`) is dropped, as MySQL 8 does, since it changes nothing stored or compared.
+/// Kept where it means something: `tinyint(1)`, the boolean convention clients and
+/// connectors rely on (MySQL 8 keeps it too), any width of a ZEROFILL column (it pads the
+/// value shown), and MariaDB's `year(2)`.
+pub(crate) fn integer_type(column_type: &str) -> String {
+    let Some((base, rest)) = column_type.split_once('(') else {
+        return column_type.to_string();
+    };
+    let Some((width, after)) = rest.split_once(')') else {
+        return column_type.to_string();
+    };
+    let kind = base.trim().to_ascii_lowercase();
+    let integer = matches!(
+        kind.as_str(),
+        "tinyint" | "smallint" | "mediumint" | "int" | "integer" | "bigint"
+    );
+    let zerofill = after
+        .split_whitespace()
+        .any(|w| w.eq_ignore_ascii_case("zerofill"));
+    let keep = zerofill
+        || (kind == "tinyint" && width.trim() == "1")
+        || (kind == "year" && width.trim() != "4");
+    if keep || !(integer || kind == "year") {
+        return column_type.to_string();
+    }
+    format!("{base}{after}")
+}
+
+/// A foreign key action of `REFERENTIAL_CONSTRAINTS`, the same for MySQL and MariaDB:
+/// `RESTRICT` reads `NO ACTION`. InnoDB runs both as one immediate check, MariaDB documents
+/// them as synonyms, and a key declared without an action reads `NO ACTION` on MySQL but
+/// `RESTRICT` on MariaDB. Kept as reported on an NDB table (MySQL Cluster), where
+/// `NO ACTION` is a check deferred to the commit and `RESTRICT` an immediate one.
+fn fk_action(rule: String, ndb: bool) -> String {
+    if !ndb && rule.eq_ignore_ascii_case("RESTRICT") {
+        "NO ACTION".to_string()
+    } else {
+        rule
+    }
+}
+
+/// A table of the NDB engine (MySQL Cluster).
+fn is_ndb(engine: Option<&str>) -> bool {
+    engine.is_some_and(|e| e.eq_ignore_ascii_case("ndbcluster") || e.eq_ignore_ascii_case("ndb"))
+}
+
+/// One key part of an index, as `information_schema.STATISTICS` gives it.
+struct KeyPart {
+    /// `COLUMN_NAME`; `None` for a functional key part (MySQL 8.0.13+).
+    column: Option<String>,
+    /// `EXPRESSION` of a functional key part (MySQL; MariaDB has no such column).
+    expression: Option<String>,
+    /// `SUB_PART`: the indexed prefix length.
+    sub_part: Option<i64>,
+    /// `COLLATION = 'D'`.
+    desc: bool,
+}
+
+impl KeyPart {
+    /// What `IndexInfo.columns` lists: the column, else `(expression)`.
+    fn shown(&self) -> String {
+        match (&self.column, &self.expression) {
+            (Some(c), _) => c.clone(),
+            (None, Some(e)) => format!("({e})"),
+            (None, None) => "(expression)".to_string(),
+        }
+    }
+
+    /// The part in a definition: `` `col`(10) DESC ``, `(expr)`; `None` when unknown.
+    fn sql(&self) -> Option<String> {
+        let mut out = match (&self.column, &self.expression) {
+            (Some(c), _) => quote_ident(Dialect::MySql, c),
+            (None, Some(e)) => format!("({e})"),
+            (None, None) => return None,
+        };
+        if let (Some(n), Some(_)) = (self.sub_part, &self.column) {
+            out.push_str(&format!("({n})"));
+        }
+        if self.desc {
+            out.push_str(" DESC");
+        }
+        Some(out)
+    }
+}
+
+/// The definition of a MySQL / MariaDB index on `table` (qualified, quoted): `CREATE
+/// [UNIQUE | FULLTEXT | SPATIAL] INDEX … ON … (parts) [USING BTREE | HASH]`, the primary key
+/// as `ALTER TABLE … ADD PRIMARY KEY (parts) [USING …]`. Names are quoted, never spliced
+/// raw; `None` when a part is unknown.
+fn my_index_definition(
+    table: &str,
+    name: &str,
+    primary: bool,
+    unique: bool,
+    index_type: &str,
+    parts: &[KeyPart],
+) -> Option<String> {
+    let parts = parts
+        .iter()
+        .map(KeyPart::sql)
+        .collect::<Option<Vec<_>>>()?
+        .join(", ");
+    let method = index_type.trim().to_ascii_uppercase();
+    let using = match method.as_str() {
+        "BTREE" | "HASH" => format!(" USING {method}"),
+        _ => String::new(),
+    };
+    if primary {
+        return Some(format!("ALTER TABLE {table} ADD PRIMARY KEY ({parts}){using}"));
+    }
+    let kind = match method.as_str() {
+        "FULLTEXT" => "FULLTEXT ",
+        "SPATIAL" => "SPATIAL ",
+        _ if unique => "UNIQUE ",
+        _ => "",
+    };
+    Some(format!(
+        "CREATE {kind}INDEX {} ON {table} ({parts}){using}",
+        quote_ident(Dialect::MySql, name)
+    ))
+}
+
+/// An index with what `table_info` needs beyond `IndexInfo`.
+struct MyIndex {
+    info: IndexInfo,
+    /// A key part is an expression: never a row key (its text could match a column).
+    expression: bool,
+}
+
 impl MySession {
     /// The database of `obj`, else the session's current one.
     async fn database_of(&self, obj: &ObjectRef) -> AppResult<String> {
@@ -2354,18 +2485,24 @@ impl MySession {
             .ok_or_else(|| AppError::new(ErrorKind::Invalid, "no database selected"))
     }
 
-    async fn kind_of(&self, db: &str, name: &str) -> AppResult<ObjectKind> {
-        let rows: Vec<(String,)> = self
+    /// The kind and engine of `db.name` from `information_schema.TABLES`: a table (base,
+    /// MariaDB system-versioned or temporary) or a view. Anything else is not found, a
+    /// MariaDB SEQUENCE among them (the object list shows none either).
+    async fn kind_of(&self, db: &str, name: &str) -> AppResult<(ObjectKind, Option<String>)> {
+        let rows: Vec<(String, Option<String>)> = self
             .exec_rows(
-                "SELECT CAST(TABLE_TYPE AS CHAR) FROM information_schema.TABLES \
-                 WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?",
+                "SELECT CAST(TABLE_TYPE AS CHAR), CAST(ENGINE AS CHAR) \
+                 FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?",
                 (db, name),
             )
             .await?;
-        match rows.into_iter().next() {
-            Some((ty,)) if ty.contains("VIEW") => Ok(ObjectKind::View),
-            Some(_) => Ok(ObjectKind::Table),
-            None => Err(object_not_found(db, name)),
+        let Some((ty, engine)) = rows.into_iter().next() else {
+            return Err(object_not_found(db, name));
+        };
+        match ty.as_str() {
+            "BASE TABLE" | "SYSTEM VERSIONED" | "TEMPORARY" => Ok((ObjectKind::Table, engine)),
+            "VIEW" | "SYSTEM VIEW" => Ok((ObjectKind::View, engine)),
+            _ => Err(object_not_found(db, name)),
         }
     }
 
@@ -2416,7 +2553,11 @@ impl MySession {
                 |(col, column_type, data_type, nullable, default, extra, comment)| {
                     let extra = extra.unwrap_or_default();
                     let is_json = data_type.eq_ignore_ascii_case("longtext") && json.contains(&col);
-                    let type_name: String = if is_json { "json".into() } else { column_type };
+                    let type_name: String = if is_json {
+                        "json".into()
+                    } else {
+                        integer_type(&column_type)
+                    };
                     ColumnInfo {
                         default: normalize_default(default, &data_type, &extra, self.mariadb),
                         binary: is_binary(Dialect::MySql, &type_name),
@@ -2433,45 +2574,91 @@ impl MySession {
             .collect())
     }
 
-    async fn indexes_of(&self, db: &str, name: &str) -> AppResult<Vec<IndexInfo>> {
+    async fn indexes_of(&self, db: &str, name: &str) -> AppResult<Vec<MyIndex>> {
         // A functional key part (MySQL 8) has no COLUMN_NAME but an EXPRESSION, a column
         // MariaDB does not have.
-        let part = if self.mariadb {
-            "CAST(COLUMN_NAME AS CHAR)"
+        let expression = if self.mariadb {
+            "CAST(NULL AS CHAR)"
         } else {
-            "CAST(COALESCE(COLUMN_NAME, CONCAT('(', EXPRESSION, ')')) AS CHAR)"
+            "CAST(EXPRESSION AS CHAR)"
         };
-        let rows: Vec<(String, i64, Option<String>)> = self
+        type IndexRow = (
+            String,
+            i64,
+            Option<String>,
+            Option<String>,
+            Option<i64>,
+            Option<String>,
+            String,
+        );
+        let rows: Vec<IndexRow> = self
             .exec_rows(
                 &format!(
-                    "SELECT CAST(INDEX_NAME AS CHAR), CAST(NON_UNIQUE AS SIGNED), {part} \
+                    "SELECT CAST(INDEX_NAME AS CHAR), CAST(NON_UNIQUE AS SIGNED), \
+                     CAST(COLUMN_NAME AS CHAR), {expression}, CAST(SUB_PART AS SIGNED), \
+                     CAST(COLLATION AS CHAR), CAST(INDEX_TYPE AS CHAR) \
                      FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? \
                      ORDER BY INDEX_NAME, SEQ_IN_INDEX"
                 ),
                 (db, name),
             )
             .await?;
-        let mut out: Vec<IndexInfo> = Vec::new();
-        for (index, non_unique, column) in rows {
-            if out.last().is_none_or(|i| i.name != index) {
-                out.push(IndexInfo {
-                    primary: index == "PRIMARY",
-                    name: index,
-                    columns: Vec::new(),
-                    unique: non_unique == 0,
-                    definition: None,
+        let table = qualified(
+            Dialect::MySql,
+            &ObjectRef {
+                schema: Some(db.to_string()),
+                name: name.to_string(),
+            },
+        );
+        // Rows grouped by index, in key part order.
+        let mut groups: Vec<(String, bool, String, Vec<KeyPart>)> = Vec::new();
+        for (index, non_unique, column, expression, sub_part, collation, index_type) in rows {
+            if groups.last().is_none_or(|g| g.0 != index) {
+                groups.push((index, non_unique == 0, index_type, Vec::new()));
+            }
+            if let Some(g) = groups.last_mut() {
+                g.3.push(KeyPart {
+                    column,
+                    expression,
+                    sub_part,
+                    desc: collation.as_deref() == Some("D"),
                 });
             }
-            if let Some(i) = out.last_mut() {
-                i.columns
-                    .push(column.unwrap_or_else(|| "(expression)".into()));
-            }
         }
-        sort_indexes(&mut out);
+        let mut out: Vec<MyIndex> = groups
+            .into_iter()
+            .map(|(index, unique, index_type, parts)| {
+                let primary = index == "PRIMARY";
+                MyIndex {
+                    expression: parts.iter().any(|p| p.column.is_none()),
+                    info: IndexInfo {
+                        definition: my_index_definition(
+                            &table,
+                            &index,
+                            primary,
+                            unique,
+                            &index_type,
+                            &parts,
+                        ),
+                        columns: parts.iter().map(KeyPart::shown).collect(),
+                        primary,
+                        name: index,
+                        unique,
+                    },
+                }
+            })
+            .collect();
+        out.sort_by(|a, b| index_order(&a.info, &b.info));
         Ok(out)
     }
 
-    async fn foreign_keys_of(&self, db: &str, name: &str) -> AppResult<Vec<ForeignKeyInfo>> {
+    /// The table's foreign keys; `ndb`: the table is of the NDB engine (see `fk_action`).
+    async fn foreign_keys_of(
+        &self,
+        db: &str,
+        name: &str,
+        ndb: bool,
+    ) -> AppResult<Vec<ForeignKeyInfo>> {
         type FkRow = (String, String, String, String, String, String, String);
         let rows: Vec<FkRow> = self
             .exec_rows(
@@ -2498,8 +2685,8 @@ impl MySession {
                     ref_schema: Some(ref_schema),
                     ref_table,
                     ref_columns: Vec::new(),
-                    on_update,
-                    on_delete,
+                    on_update: fk_action(on_update, ndb),
+                    on_delete: fk_action(on_delete, ndb),
                 });
             }
             if let Some(f) = out.last_mut() {
@@ -2646,7 +2833,7 @@ impl SessionBase for MySession {
                 };
                 let col = name.map(|name| CatalogColumn {
                     name,
-                    type_name: col_type.unwrap_or_default(),
+                    type_name: integer_type(&col_type.unwrap_or_default()),
                 });
                 (table, kind, col)
             }),
@@ -2738,17 +2925,25 @@ impl Session for MySession {
 
     async fn table_info(&self, obj: &ObjectRef) -> AppResult<TableInfo> {
         let db = self.database_of(obj).await?;
-        let kind = self.kind_of(&db, &obj.name).await?;
+        let (kind, engine) = self.kind_of(&db, &obj.name).await?;
         let columns = self.columns_of(&db, &obj.name).await?;
         let indexes = self.indexes_of(&db, &obj.name).await?;
         let primary_key = indexes
             .iter()
-            .find(|i| i.primary)
-            .map(|i| i.columns.clone())
+            .find(|i| i.info.primary)
+            .map(|i| i.info.columns.clone())
             .unwrap_or_default();
+        let row_key = derive_row_key(
+            &primary_key,
+            indexes.iter().filter(|i| !i.expression).map(|i| &i.info),
+            &columns,
+        );
+        let indexes = indexes.into_iter().map(|i| i.info).collect();
         Ok(TableInfo {
-            row_key: derive_row_key(&primary_key, &indexes, &columns),
-            foreign_keys: self.foreign_keys_of(&db, &obj.name).await?,
+            row_key,
+            foreign_keys: self
+                .foreign_keys_of(&db, &obj.name, is_ndb(engine.as_deref()))
+                .await?,
             object: ObjectRef {
                 schema: Some(db),
                 name: obj.name.clone(),
@@ -2770,7 +2965,7 @@ impl Session for MySession {
                 name: obj.name.clone(),
             },
         );
-        let ddl = match self.kind_of(&db, &obj.name).await? {
+        let ddl = match self.kind_of(&db, &obj.name).await?.0 {
             ObjectKind::Table => self
                 .exec_rows::<(String, String), _>(&format!("SHOW CREATE TABLE {q}"), ())
                 .await?
@@ -3163,6 +3358,92 @@ mod tests {
         backslash_escapes: false,
         ..DEFAULT
     };
+
+    #[test]
+    fn integer_types_read_like_mysql_8() {
+        for (raw, want) in [
+            ("int(11)", "int"),
+            ("int", "int"),
+            ("int(10) unsigned", "int unsigned"),
+            ("bigint(20) unsigned", "bigint unsigned"),
+            ("smallint(5)", "smallint"),
+            ("mediumint(9)", "mediumint"),
+            ("tinyint(4)", "tinyint"),
+            ("INT(11) UNSIGNED", "INT UNSIGNED"),
+            ("year(4)", "year"),
+            // The width means something there: kept.
+            ("tinyint(1)", "tinyint(1)"),
+            ("tinyint(1) unsigned", "tinyint(1) unsigned"),
+            ("int(5) unsigned zerofill", "int(5) unsigned zerofill"),
+            ("tinyint(3) unsigned zerofill", "tinyint(3) unsigned zerofill"),
+            ("year(2)", "year(2)"),
+            // Not integer types.
+            ("decimal(10,2)", "decimal(10,2)"),
+            ("bit(1)", "bit(1)"),
+            ("varchar(11)", "varchar(11)"),
+            ("char(1)", "char(1)"),
+            ("double", "double"),
+            ("enum('int(11)','b')", "enum('int(11)','b')"),
+        ] {
+            assert_eq!(integer_type(raw), want, "{raw}");
+        }
+    }
+
+    #[test]
+    fn restrict_reads_no_action_except_on_ndb() {
+        for rule in ["RESTRICT", "restrict", "NO ACTION"] {
+            assert_eq!(fk_action(rule.into(), false), "NO ACTION", "{rule}");
+        }
+        for rule in ["CASCADE", "SET NULL", "SET DEFAULT"] {
+            assert_eq!(fk_action(rule.into(), false), rule);
+        }
+        // NDB: NO ACTION is deferred, RESTRICT immediate.
+        assert_eq!(fk_action("RESTRICT".into(), true), "RESTRICT");
+        assert_eq!(fk_action("NO ACTION".into(), true), "NO ACTION");
+        assert!(is_ndb(Some("ndbcluster")) && is_ndb(Some("NDBCLUSTER")) && is_ndb(Some("ndb")));
+        assert!(!is_ndb(Some("InnoDB")) && !is_ndb(None));
+    }
+
+    #[test]
+    fn index_definitions_quote_every_name() {
+        let part = |column: Option<&str>, expression: Option<&str>, sub_part, desc| KeyPart {
+            column: column.map(str::to_string),
+            expression: expression.map(str::to_string),
+            sub_part,
+            desc,
+        };
+        let t = "`d`.`t``x`";
+        let parts = [
+            part(Some("a`b"), None, Some(10), false),
+            part(Some("c"), None, None, true),
+            part(None, Some("lower(`c`)"), None, false),
+        ];
+        assert_eq!(
+            my_index_definition(t, "i`1", false, true, "BTREE", &parts).as_deref(),
+            Some("CREATE UNIQUE INDEX `i``1` ON `d`.`t``x` (`a``b`(10), `c` DESC, (lower(`c`))) USING BTREE")
+        );
+        assert_eq!(
+            my_index_definition(t, "PRIMARY", true, true, "BTREE", &parts[1..2]).as_deref(),
+            Some("ALTER TABLE `d`.`t``x` ADD PRIMARY KEY (`c` DESC) USING BTREE")
+        );
+        assert_eq!(
+            my_index_definition(t, "f", false, false, "FULLTEXT", &parts[1..2]).as_deref(),
+            Some("CREATE FULLTEXT INDEX `f` ON `d`.`t``x` (`c` DESC)")
+        );
+        assert_eq!(
+            my_index_definition(t, "s", false, false, "SPATIAL", &parts[1..2]).as_deref(),
+            Some("CREATE SPATIAL INDEX `s` ON `d`.`t``x` (`c` DESC)")
+        );
+        assert_eq!(
+            my_index_definition(t, "h", false, true, "HASH", &parts[1..2]).as_deref(),
+            Some("CREATE UNIQUE INDEX `h` ON `d`.`t``x` (`c` DESC) USING HASH")
+        );
+        // A part neither column nor expression: no definition rather than a wrong one.
+        let unknown = [part(None, None, None, false)];
+        assert_eq!(my_index_definition(t, "u", false, false, "BTREE", &unknown), None);
+        assert_eq!(unknown[0].shown(), "(expression)");
+        assert_eq!(parts[2].shown(), "(lower(`c`))");
+    }
     const ANSI: Modes = Modes {
         ansi_quotes: true,
         ..DEFAULT
