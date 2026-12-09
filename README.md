@@ -120,7 +120,8 @@ the version from the commits since the last tag, and asks before pushing the tag
    (or higher), never `X.Y.Z`: dpkg ranks `0.2.0-beta.1` above `0.2.0`
    (`dpkg --compare-versions 0.2.0-beta.1 gt 0.2.0` is true), so apt would not upgrade a beta
    install to a `0.2.0` `.deb`. `release-bump.sh` refuses a stable `X.Y.Z` once a `vX.Y.Z-*`
-   tag exists (run `git fetch origin --tags` first).
+   tag exists (run `git fetch origin --tags` first), and so does the Release workflow on the
+   tag (`scripts/release-check-order.sh`).
 2. `bash scripts/release-bump.sh <version>` sets the version in `package.json`,
    `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml` and `src-tauri/Cargo.lock`. In the same
    change, write the release notes `docs/release-notes/<version>.md`: what users get, in
@@ -139,7 +140,8 @@ the version from the commits since the last tag, and asks before pushing the tag
 4. `git tag -a v<version> <sha> -m "TableMax <version>" && git push origin v<version>`
    (`v<version>-beta.1` and the like make a prerelease).
 5. The Release workflow checks, in its first minute, that the tag matches the four version
-   files and that the version has release notes; builds on Ubuntu 22.04 and on Windows,
+   files, that the version has release notes and that no pre-release of it was tagged if it is
+   a stable version; builds on Ubuntu 22.04 and on Windows,
    smoke-tests the packages (Ubuntu 24.04; the installer on Windows Server 2022 and 2025:
    install, start, close, uninstall) and, when every smoke test passed, publishes the GitHub
    Release with the `.deb`, the AppImage, the Windows installer, `SHA256SUMS` (the three of
@@ -179,6 +181,13 @@ pnpm test:rust    # starts test databases, runs cargo tests
 pnpm lint         # tsc (src + configs) + clippy --all-targets
 ```
 
+### Experimental (developers)
+
+Engines and features still in development are switched off in released builds.
+`TABLEMAX_EXPERIMENTAL=<name>[,<name>…]` turns one on for the contributors working on it
+(`src-tauri/src/flags.rs` lists the names). They are unfinished and may break: never use them
+with data you care about.
+
 ## Contributing
 
 Pick an issue with no assignee, assign yourself, work on a branch `issue-<n>-<slug>` and
@@ -213,16 +222,12 @@ open connection, `Ctrl+Shift+K` shows the list again.
   not open a forwarding port on your machine for anyone to use: TableMax lets only its
   own connections through it, so that other programs and other users of the machine
   do not get to the database host that way. PostgreSQL uses no local port at all.
-  MySQL and MariaDB use one for the instant each connection is made, and MongoDB keeps
-  one for as long as the connection is open, protected by a secret: on both, a
-  connection is only served when it comes from TableMax's own process. That check is
+  MySQL and MariaDB use one for the instant each connection is made, protected by a
+  secret: a connection is only served when it comes from TableMax's own process. That check is
   tested on Linux, macOS and Windows; through a real SSH server, on Linux only. It
   stops other users of the machine; a program running as you could in theory still get
   one of its own connections accepted (on Linux, by handing TableMax a socket over the
   session bus), and any local program can slow these connections down.
-- **Other engines** (MongoDB and others) are in development and switched off in released
-  builds. `TABLEMAX_EXPERIMENTAL` turns them on for the contributors working on them; they
-  are unfinished and may break, so do not use them with data you care about.
 - **Groups**: connections can be filed under a group; groups fold in the connection list.
 - **URLs**: "Copy URL" in the form (never includes the password) and "Import from URL…" in the form
   (`postgresql://`, `mysql://`, `mariadb://`, `sqlite://`; `sslmode`, `ssh`, `ssh-auth`
