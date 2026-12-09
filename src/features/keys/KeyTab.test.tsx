@@ -9,7 +9,7 @@ import { parseSnapshot, snapshot } from "../../stores/session";
 import { DEFAULT_SETTINGS, useSettings } from "../../stores/settings";
 import { type Tab, type Workspace, keyValueCapabilities, useWorkspaces } from "../../stores/workspaces";
 import { KeyTab } from "./KeyTab";
-import { keyLabel } from "./keyDisplay";
+import { keyLabel } from "./keyLabel";
 
 vi.mock("../../lib/ipc");
 // CodeMirror measures text ranges, which jsdom does not lay out.

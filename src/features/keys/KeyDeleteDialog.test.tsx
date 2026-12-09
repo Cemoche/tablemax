@@ -7,7 +7,7 @@ import type { ConnectionConfig, ObjectRef } from "../../lib/types";
 import { useConnections } from "../../stores/connections";
 import { type Tab, type Workspace, keyValueCapabilities, useWorkspaces } from "../../stores/workspaces";
 import { DELETE_NAME_SHOWN, KeyDeleteDialog } from "./KeyDeleteDialog";
-import { keyLabel } from "./keyDisplay";
+import { keyLabel } from "./keyLabel";
 
 vi.mock("../../lib/ipc");
 

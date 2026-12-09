@@ -4,7 +4,7 @@ import { strings } from "../../lib/strings";
 import { TIP_ATTR, TIP_KEY_ATTR, TIP_OVERFLOW_ATTR } from "../../lib/tooltip";
 import type { KeyInfo } from "../../lib/types";
 import { DEFAULT_SETTINGS, useSettings } from "../../stores/settings";
-import { keyLabel } from "./keyDisplay";
+import { keyLabel } from "./keyLabel";
 import {
   EXPIRY_RELOAD_MAX_MS,
   EXPIRY_RELOAD_MIN_MS,
@@ -181,8 +181,20 @@ test("the key name is the escaped form as is, cut by the layout with a tooltip, 
   expect(heading).toHaveClass("truncate");
   expect(heading.getAttribute(TIP_ATTR)).toBe(name);
   expect(heading.hasAttribute(TIP_OVERFLOW_ATTR)).toBe(true);
+  // Bytes that are not text (a NUL, 0xff): the clipboard gets the escaped form, and a line says so.
   fireEvent.click(screen.getByRole("button", { name: h.copyName }));
   expect(writeText).toHaveBeenCalledWith(name);
+  expect(await screen.findByText(strings.keySidebar.copiedEscaped)).toHaveAttribute("role", "status");
+});
+
+test("Copy puts the name itself on the clipboard when its bytes are text (a\\b travels as a\\\\b)", async () => {
+  vi.useRealTimers();
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+  mount({}, { name: "shop\\\\cart:caf\u00e9" });
+  expect(screen.getByRole("heading", { level: 2 }).textContent).toBe("shop\\\\cart:caf\u00e9");
+  fireEvent.click(screen.getByRole("button", { name: h.copyName }));
+  expect(writeText).toHaveBeenCalledWith("shop\\cart:caf\u00e9");
   expect(await screen.findByText(h.copied)).toHaveAttribute("role", "status");
 });
 

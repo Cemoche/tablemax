@@ -10,7 +10,7 @@ import { useModalFocus } from "../../lib/useModalFocus";
 import { type Workspace, useWorkspaces } from "../../stores/workspaces";
 import { tagDotClass } from "../chrome/swatch";
 import { useLiveEnv } from "../workspace/useLiveEnv";
-import { keyLabel, visibleText } from "./keyDisplay";
+import { keyLabel, visibleText } from "./keyLabel";
 import { quoteArg } from "./stringFormat";
 
 const d = strings.keyTab.delete;

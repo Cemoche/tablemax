@@ -9,7 +9,7 @@ import {
   paneMru,
   paneTabs,
 } from "../../stores/workspaces";
-import { keyLabel } from "../keys/keyDisplay";
+import { keyLabel } from "../keys/keyLabel";
 
 /**
  * The title a tab is SHOWN with (tab bar, its tooltip and close button, tab switcher, tab

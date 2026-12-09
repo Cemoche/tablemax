@@ -7,7 +7,8 @@ import { strings } from "../../lib/strings";
 import { tip, tipIfCut } from "../../lib/tooltip";
 import type { KeyInfo } from "../../lib/types";
 import { usePaneFocused } from "../workspace/paneContext";
-import { keyLabel } from "./keyDisplay";
+import { keyLabel } from "./keyLabel";
+import { keyClipboardText } from "./keyName";
 
 const h = strings.keyTab.header;
 
@@ -108,7 +109,7 @@ interface Props {
  * The header of a key tab: name (copy), type, live TTL, size, encoding, memory, Refresh
  * and Delete…. A region named "Key details"; every server text is a text node shown by its
  * label (`keyLabel`: invisible and reordering characters as bytes, a long one cut): a key
- * may be megabytes long. Copy still takes the whole name.
+ * may be megabytes long. Copy takes the whole name (`keyClipboardText`).
  */
 export function KeyHeader({
   name,
@@ -126,11 +127,14 @@ export function KeyHeader({
   const paneFocused = usePaneFocused();
   const reloadSpec = useEffectiveShortcut("tab.reload");
   const reloadShortcut = paneFocused ? reloadSpec : "";
-  const [copy, setCopy] = useState<"idle" | "copied" | "failed">("idle");
+  const [copy, setCopy] = useState<"idle" | "copied" | "escaped" | "failed">("idle");
   const copyName = async () => {
+    // The name itself when its bytes are text; else its escaped form, and a line that says so
+    // (as the key tree's Copy Key Name).
+    const { text, exact } = keyClipboardText(name);
     try {
-      await navigator.clipboard.writeText(name);
-      setCopy("copied");
+      await navigator.clipboard.writeText(text);
+      setCopy(exact ? "copied" : "escaped");
     } catch {
       setCopy("failed");
     }
@@ -165,7 +169,13 @@ export function KeyHeader({
           <Copy size={14} aria-hidden />
         </button>
         <span role="status" className="min-w-0 flex-1 truncate text-sm text-text-2">
-          {copy === "copied" ? h.copied : copy === "failed" ? h.copyFailed : ""}
+          {copy === "copied"
+            ? h.copied
+            : copy === "escaped"
+              ? strings.keySidebar.copiedEscaped
+              : copy === "failed"
+                ? h.copyFailed
+                : ""}
         </span>
         <button
           type="button"

@@ -12,7 +12,7 @@ import { type Tab, type Workspace, keyValueCapabilities, sqlCapabilities, useWor
 import { TabList } from "../workspace/TabList";
 import { WorkspaceView } from "../workspace/WorkspaceView";
 import { tabTitle } from "../workspace/tabInfo";
-import { keyLabel } from "./keyDisplay";
+import { keyLabel } from "./keyLabel";
 
 // A key tab's title is its key's name in the store (`title === object.name`, nothing stored
 // twice): any bytes, megabytes at worst. Everything that SHOWS a title goes through

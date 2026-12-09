@@ -11,7 +11,7 @@ import { focusActiveTab } from "../workspace/focusActiveTab";
 import { KeyDeleteDialog } from "./KeyDeleteDialog";
 import { KeyHeader, expiryReloadFloor, ttlOf } from "./KeyHeader";
 import { StringViewer } from "./StringViewer";
-import { keyLabel } from "./keyDisplay";
+import { keyLabel } from "./keyLabel";
 
 const k = strings.keyTab;
 

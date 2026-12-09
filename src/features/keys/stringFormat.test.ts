@@ -1,4 +1,5 @@
 import { expect, test, vi } from "vitest";
+import { visibleText } from "./keyLabel";
 import {
   JSON_VIEW_BYTES,
   asJson,
@@ -150,4 +151,10 @@ test("json_is_capped: over the limit a text is not parsed at all, and the value 
   } finally {
     parse.mockRestore();
   }
+});
+
+test("a key's label goes through quoteArg to the same bytes (the delete dialog's command)", () => {
+  expect(quoteArg(visibleText("a\u202eb"))).toBe('"a\\xe2\\x80\\xaeb"');
+  expect(quoteArg(visibleText(" a"))).toBe('"\\x20a"');
+  expect(quoteArg(visibleText("cafe\u0301"))).toBe('"cafe\\xcc\\x81"');
 });
