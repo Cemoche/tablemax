@@ -1838,6 +1838,9 @@ export const strings = {
       },
       on: (connection: string) => `Connection ${connection}`,
       statements: (n: number) => (n === 1 ? "The statement that will be sent:" : "The statements that will be sent:"),
+      /** Under a target the backend flags as a process of the server itself, not a client session. */
+      backgroundTarget:
+        "A server process, not a client session: stopping it can disturb replication, vacuuming or scheduled events.",
       /** One target: its id, then who it is as the list showed it when the confirmation opened. */
       target: (id: number, user: string | null, host: string | null, database: string | null) =>
         [`Process ${id}`, [user, host].filter(Boolean).join("@"), database].filter(Boolean).join(" · "),

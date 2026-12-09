@@ -943,6 +943,12 @@ export type ResizeDirection = (typeof RESIZE_DIRECTIONS)[number];
 export interface ProcessInfo {
   /** PostgreSQL pid, MySQL / MariaDB thread id (at most 2^53 − 1). */
   id: number;
+  /**
+   * PostgreSQL: when the session started (µs since the epoch), the identity a kill checks;
+   * null when the account may not read it (that process cannot be killed). Always null on
+   * MySQL / MariaDB, which give no start time.
+   */
+  started: number | null;
   user: string | null;
   /** `address:port` of the client; null for a local socket or a background process. */
   host: string | null;
@@ -960,6 +966,8 @@ export interface ProcessInfo {
   /** The statement text, cut like a cell. */
   query: string | null;
   idle: boolean;
+  /** A statement is executing now (what Kill Query can stop); false when idle in a transaction. */
+  running: boolean;
   /** Not a client session (PostgreSQL background worker, MySQL system thread). */
   background: boolean;
 }
@@ -974,9 +982,31 @@ export interface ProcessList {
 /** Stop the running statement (the session stays) or the whole connection. */
 export type KillAction = "query" | "connection";
 
-/** One kill: the exact statement sent and its error (null: signal sent / thread killed). */
+/** One process to kill, as the list showed it: its id and its start (`ProcessInfo.started`). */
+export interface KillTarget {
+  id: number;
+  started: number | null;
+}
+
+/** The statement a kill would send for one target, for the confirmation (`processesKillSql`). */
+export interface KillStatement {
+  id: number;
+  sql: string;
+  /** Not a client session (replication, autovacuum, the event scheduler…): worth a warning. */
+  background: boolean;
+}
+
+/**
+ * What came of one kill. `notSent`: nothing left for it (the list's own session, not in the
+ * last list read on this session, or the run stopped before it); `lost`: in flight when the
+ * session was cancelled or lost, it may have reached the server.
+ */
+export type KillOutcomeKind = "killed" | "notFound" | "notPermitted" | "notAClient" | "lost" | "notSent" | "failed";
+
+/** One kill: the exact statement sent and what came of it (`error` null exactly when killed). */
 export interface KillOutcome {
   id: number;
   sql: string;
+  kind: KillOutcomeKind;
   error: string | null;
 }
