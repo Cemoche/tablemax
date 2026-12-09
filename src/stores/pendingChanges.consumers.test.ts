@@ -11,7 +11,7 @@ import type { StructureOutcome } from "../lib/types";
 import { tableInfo } from "../test/tableInfo";
 import { useGridViews } from "./gridViews";
 import { guardPending, usePendingChanges } from "./pendingChanges";
-import { pendingChangeTotals } from "./session";
+import { windowCloseTotals } from "./session";
 import { type Workspace, useWorkspaces } from "./workspaces";
 
 vi.mock("../lib/ipc");
@@ -112,17 +112,17 @@ test("switching database refuses while a structure draft is pending, before any 
 });
 
 test("the quit question counts structure drafts, and a running structure commit as unsure", async () => {
-  expect(pendingChangeTotals()).toEqual({ count: 0, tabs: 0, unsure: false });
+  expect(windowCloseTotals()).toMatchObject({ count: 0, tabs: 0, unsure: false });
   draft();
   pending().toggleDelete("t2", other, [["id", { t: "int", v: 1 }]]);
-  expect(pendingChangeTotals()).toEqual({ count: 3, tabs: 2, unsure: false });
+  expect(windowCloseTotals()).toMatchObject({ count: 3, tabs: 2, unsure: false });
   let resolve!: (o: StructureOutcome) => void;
   vi.mocked(ipc.structureApply).mockImplementation(() => new Promise((r) => (resolve = r)));
   const done = pending().commit("t1", "w1", obj);
-  expect(pendingChangeTotals()).toEqual({ count: 3, tabs: 2, unsure: true });
+  expect(windowCloseTotals()).toMatchObject({ count: 3, tabs: 2, unsure: true });
   resolve({ applied: true, failedIndex: null, error: null, committed: 0 });
   await done;
-  expect(pendingChangeTotals()).toEqual({ count: 1, tabs: 1, unsure: false });
+  expect(windowCloseTotals()).toMatchObject({ count: 1, tabs: 1, unsure: false });
 });
 
 test("a running structure commit holds its tab and workspace like a row commit (close, reconnect)", async () => {
