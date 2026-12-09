@@ -238,6 +238,33 @@
     }
   },
   {
+    "name": "booleans and integers (clickHouse)",
+    "dialect": "clickHouse",
+    "object": {"schema":"app","name":"items"},
+    "columns": ["flag","n"],
+    "rows": [
+      [{"t":"bool","v":true}, {"t":"int","v":1}],
+      [{"t":"bool","v":false}, {"t":"int","v":0}],
+      [{"t":"null"}, {"t":"int","v":-5}],
+      [{"t":"bool","v":true}, {"t":"int","v":9007199254740991}],
+      [{"t":"bool","v":false}, {"t":"int","v":-9007199254740991}]
+    ],
+    "copy": {
+      "csv": "true,1\r\nfalse,0\r\n,-5\r\ntrue,9007199254740991\r\nfalse,-9007199254740991",
+      "csvHeader": "flag,n\r\ntrue,1\r\nfalse,0\r\n,-5\r\ntrue,9007199254740991\r\nfalse,-9007199254740991",
+      "tsv": "flag\tn\ntrue\t1\nfalse\t0\n\t-5\ntrue\t9007199254740991\nfalse\t-9007199254740991",
+      "json": "[\n  {\n    \"flag\": true,\n    \"n\": 1\n  },\n  {\n    \"flag\": false,\n    \"n\": 0\n  },\n  {\n    \"flag\": null,\n    \"n\": -5\n  },\n  {\n    \"flag\": true,\n    \"n\": 9007199254740991\n  },\n  {\n    \"flag\": false,\n    \"n\": -9007199254740991\n  }\n]",
+      "insert": "INSERT INTO `app`.`items` (`flag`, `n`) VALUES (TRUE, 1);\nINSERT INTO `app`.`items` (`flag`, `n`) VALUES (FALSE, 0);\nINSERT INTO `app`.`items` (`flag`, `n`) VALUES (NULL, -5);\nINSERT INTO `app`.`items` (`flag`, `n`) VALUES (TRUE, 9007199254740991);\nINSERT INTO `app`.`items` (`flag`, `n`) VALUES (FALSE, -9007199254740991);"
+    },
+    "file": {
+      "csv": "flag,n\r\ntrue,1\r\nfalse,0\r\n,-5\r\ntrue,9007199254740991\r\nfalse,-9007199254740991\r\n",
+      "tsv": "flag\tn\ntrue\t1\nfalse\t0\n\t-5\ntrue\t9007199254740991\nfalse\t-9007199254740991\n",
+      "json": "[\n  {\n    \"flag\": true,\n    \"n\": 1\n  },\n  {\n    \"flag\": false,\n    \"n\": 0\n  },\n  {\n    \"flag\": null,\n    \"n\": -5\n  },\n  {\n    \"flag\": true,\n    \"n\": 9007199254740991\n  },\n  {\n    \"flag\": false,\n    \"n\": -9007199254740991\n  }\n]\n",
+      "insert": "INSERT INTO `app`.`items` (`flag`, `n`) VALUES (TRUE, 1);\nINSERT INTO `app`.`items` (`flag`, `n`) VALUES (FALSE, 0);\nINSERT INTO `app`.`items` (`flag`, `n`) VALUES (NULL, -5);\nINSERT INTO `app`.`items` (`flag`, `n`) VALUES (TRUE, 9007199254740991);\nINSERT INTO `app`.`items` (`flag`, `n`) VALUES (FALSE, -9007199254740991);\n",
+      "insert3": "INSERT INTO `app`.`items` (`flag`, `n`) VALUES\n(TRUE, 1),\n(FALSE, 0),\n(NULL, -5);\nINSERT INTO `app`.`items` (`flag`, `n`) VALUES\n(TRUE, 9007199254740991),\n(FALSE, -9007199254740991);\n"
+    }
+  },
+  {
     "name": "floats are written like JavaScript numbers",
     "dialect": "postgres",
     "object": {"schema":"public","name":"m"},
@@ -382,6 +409,32 @@
     }
   },
   {
+    "name": "integers above 2^53 and decimals keep every digit (clickHouse)",
+    "dialect": "clickHouse",
+    "object": {"schema":"app","name":"items"},
+    "columns": ["big","dec"],
+    "rows": [
+      [{"t":"bigInt","v":"9007199254740993"}, {"t":"decimal","v":"12345678901234567890.123456789"}],
+      [{"t":"bigInt","v":"-9223372036854775808"}, {"t":"decimal","v":"1.50"}],
+      [{"t":"bigInt","v":"18446744073709551615"}, {"t":"decimal","v":"-0.00"}],
+      [{"t":"bigInt","v":"9223372036854775807"}, {"t":"decimal","v":"0.1000000000000000000000000001"}]
+    ],
+    "copy": {
+      "csv": "9007199254740993,12345678901234567890.123456789\r\n-9223372036854775808,1.50\r\n18446744073709551615,-0.00\r\n9223372036854775807,0.1000000000000000000000000001",
+      "csvHeader": "big,dec\r\n9007199254740993,12345678901234567890.123456789\r\n-9223372036854775808,1.50\r\n18446744073709551615,-0.00\r\n9223372036854775807,0.1000000000000000000000000001",
+      "tsv": "big\tdec\n9007199254740993\t12345678901234567890.123456789\n-9223372036854775808\t1.50\n18446744073709551615\t-0.00\n9223372036854775807\t0.1000000000000000000000000001",
+      "json": "[\n  {\n    \"big\": \"9007199254740993\",\n    \"dec\": \"12345678901234567890.123456789\"\n  },\n  {\n    \"big\": \"-9223372036854775808\",\n    \"dec\": \"1.50\"\n  },\n  {\n    \"big\": \"18446744073709551615\",\n    \"dec\": \"-0.00\"\n  },\n  {\n    \"big\": \"9223372036854775807\",\n    \"dec\": \"0.1000000000000000000000000001\"\n  }\n]",
+      "insert": "INSERT INTO `app`.`items` (`big`, `dec`) VALUES (9007199254740993, '12345678901234567890.123456789');\nINSERT INTO `app`.`items` (`big`, `dec`) VALUES (-9223372036854775808, '1.50');\nINSERT INTO `app`.`items` (`big`, `dec`) VALUES (18446744073709551615, '-0.00');\nINSERT INTO `app`.`items` (`big`, `dec`) VALUES (9223372036854775807, '0.1000000000000000000000000001');"
+    },
+    "file": {
+      "csv": "big,dec\r\n9007199254740993,12345678901234567890.123456789\r\n-9223372036854775808,1.50\r\n18446744073709551615,-0.00\r\n9223372036854775807,0.1000000000000000000000000001\r\n",
+      "tsv": "big\tdec\n9007199254740993\t12345678901234567890.123456789\n-9223372036854775808\t1.50\n18446744073709551615\t-0.00\n9223372036854775807\t0.1000000000000000000000000001\n",
+      "json": "[\n  {\n    \"big\": \"9007199254740993\",\n    \"dec\": \"12345678901234567890.123456789\"\n  },\n  {\n    \"big\": \"-9223372036854775808\",\n    \"dec\": \"1.50\"\n  },\n  {\n    \"big\": \"18446744073709551615\",\n    \"dec\": \"-0.00\"\n  },\n  {\n    \"big\": \"9223372036854775807\",\n    \"dec\": \"0.1000000000000000000000000001\"\n  }\n]\n",
+      "insert": "INSERT INTO `app`.`items` (`big`, `dec`) VALUES (9007199254740993, '12345678901234567890.123456789');\nINSERT INTO `app`.`items` (`big`, `dec`) VALUES (-9223372036854775808, '1.50');\nINSERT INTO `app`.`items` (`big`, `dec`) VALUES (18446744073709551615, '-0.00');\nINSERT INTO `app`.`items` (`big`, `dec`) VALUES (9223372036854775807, '0.1000000000000000000000000001');\n",
+      "insert3": "INSERT INTO `app`.`items` (`big`, `dec`) VALUES\n(9007199254740993, '12345678901234567890.123456789'),\n(-9223372036854775808, '1.50'),\n(18446744073709551615, '-0.00');\nINSERT INTO `app`.`items` (`big`, `dec`) VALUES\n(9223372036854775807, '0.1000000000000000000000000001');\n"
+    }
+  },
+  {
     "name": "stored JSON: valid is spliced compact, invalid becomes a string",
     "dialect": "postgres",
     "object": {"schema":"public","name":"docs"},
@@ -518,6 +571,30 @@
     }
   },
   {
+    "name": "stored JSON in SQL (clickHouse)",
+    "dialect": "clickHouse",
+    "object": {"schema":"app","name":"items"},
+    "columns": ["doc"],
+    "rows": [
+      [{"t":"json","v":"{\"a\": \"it's\", \"path\": \"C:\\\\dir\"}"}],
+      [{"t":"json","v":"{broken"}]
+    ],
+    "copy": {
+      "csv": "\"{\"\"a\"\": \"\"it's\"\", \"\"path\"\": \"\"C:\\\\dir\"\"}\"\r\n{broken",
+      "csvHeader": "doc\r\n\"{\"\"a\"\": \"\"it's\"\", \"\"path\"\": \"\"C:\\\\dir\"\"}\"\r\n{broken",
+      "tsv": "doc\n\"{\"\"a\"\": \"\"it's\"\", \"\"path\"\": \"\"C:\\\\dir\"\"}\"\n{broken",
+      "json": "[\n  {\n    \"doc\": {\"a\":\"it's\",\"path\":\"C:\\\\dir\"}\n  },\n  {\n    \"doc\": \"{broken\"\n  }\n]",
+      "insert": "INSERT INTO `app`.`items` (`doc`) VALUES ('{\"a\": \"it\\'s\", \"path\": \"C:\\\\\\\\dir\"}');\nINSERT INTO `app`.`items` (`doc`) VALUES ('{broken');"
+    },
+    "file": {
+      "csv": "doc\r\n\"{\"\"a\"\": \"\"it's\"\", \"\"path\"\": \"\"C:\\\\dir\"\"}\"\r\n{broken\r\n",
+      "tsv": "doc\n\"{\"\"a\"\": \"\"it's\"\", \"\"path\"\": \"\"C:\\\\dir\"\"}\"\n{broken\n",
+      "json": "[\n  {\n    \"doc\": {\"a\":\"it's\",\"path\":\"C:\\\\dir\"}\n  },\n  {\n    \"doc\": \"{broken\"\n  }\n]\n",
+      "insert": "INSERT INTO `app`.`items` (`doc`) VALUES ('{\"a\": \"it\\'s\", \"path\": \"C:\\\\\\\\dir\"}');\nINSERT INTO `app`.`items` (`doc`) VALUES ('{broken');\n",
+      "insert3": "INSERT INTO `app`.`items` (`doc`) VALUES\n('{\"a\": \"it\\'s\", \"path\": \"C:\\\\\\\\dir\"}'),\n('{broken');\n"
+    }
+  },
+  {
     "name": "bytes (postgres)",
     "dialect": "postgres",
     "object": {"schema":"app","name":"items"},
@@ -623,6 +700,33 @@
       "json": "[\n  {\n    \"data\": \"0xdeadbeef\"\n  },\n  {\n    \"data\": \"0x\"\n  },\n  {\n    \"data\": \"0x00ff5c27\"\n  },\n  {\n    \"data\": \"0xDEADBEEF\"\n  },\n  {\n    \"data\": null\n  }\n]\n",
       "insert": "INSERT INTO [app].[items] ([data]) VALUES (0xdeadbeef);\nINSERT INTO [app].[items] ([data]) VALUES (0x);\nINSERT INTO [app].[items] ([data]) VALUES (0x00ff5c27);\nINSERT INTO [app].[items] ([data]) VALUES (0xDEADBEEF);\nINSERT INTO [app].[items] ([data]) VALUES (NULL);\n",
       "insert3": "INSERT INTO [app].[items] ([data]) VALUES\n(0xdeadbeef),\n(0x),\n(0x00ff5c27);\nINSERT INTO [app].[items] ([data]) VALUES\n(0xDEADBEEF),\n(NULL);\n"
+    }
+  },
+  {
+    "name": "bytes (clickHouse)",
+    "dialect": "clickHouse",
+    "object": {"schema":"app","name":"items"},
+    "columns": ["data"],
+    "rows": [
+      [{"t":"bytes","v":{"len":4,"hexPreview":"deadbeef"}}],
+      [{"t":"bytes","v":{"len":0,"hexPreview":""}}],
+      [{"t":"bytes","v":{"len":4,"hexPreview":"00ff5c27"}}],
+      [{"t":"bytes","v":{"len":4,"hexPreview":"DEADBEEF"}}],
+      [{"t":"null"}]
+    ],
+    "copy": {
+      "csv": "0xdeadbeef\r\n0x\r\n0x00ff5c27\r\n0xDEADBEEF\r\n",
+      "csvHeader": "data\r\n0xdeadbeef\r\n0x\r\n0x00ff5c27\r\n0xDEADBEEF\r\n",
+      "tsv": "data\n0xdeadbeef\n0x\n0x00ff5c27\n0xDEADBEEF\n",
+      "json": "[\n  {\n    \"data\": \"0xdeadbeef\"\n  },\n  {\n    \"data\": \"0x\"\n  },\n  {\n    \"data\": \"0x00ff5c27\"\n  },\n  {\n    \"data\": \"0xDEADBEEF\"\n  },\n  {\n    \"data\": null\n  }\n]",
+      "insert": "INSERT INTO `app`.`items` (`data`) VALUES (unhex('deadbeef'));\nINSERT INTO `app`.`items` (`data`) VALUES (unhex(''));\nINSERT INTO `app`.`items` (`data`) VALUES (unhex('00ff5c27'));\nINSERT INTO `app`.`items` (`data`) VALUES (unhex('DEADBEEF'));\nINSERT INTO `app`.`items` (`data`) VALUES (NULL);"
+    },
+    "file": {
+      "csv": "data\r\n0xdeadbeef\r\n0x\r\n0x00ff5c27\r\n0xDEADBEEF\r\n\"\"\r\n",
+      "tsv": "data\n0xdeadbeef\n0x\n0x00ff5c27\n0xDEADBEEF\n\"\"\n",
+      "json": "[\n  {\n    \"data\": \"0xdeadbeef\"\n  },\n  {\n    \"data\": \"0x\"\n  },\n  {\n    \"data\": \"0x00ff5c27\"\n  },\n  {\n    \"data\": \"0xDEADBEEF\"\n  },\n  {\n    \"data\": null\n  }\n]\n",
+      "insert": "INSERT INTO `app`.`items` (`data`) VALUES (unhex('deadbeef'));\nINSERT INTO `app`.`items` (`data`) VALUES (unhex(''));\nINSERT INTO `app`.`items` (`data`) VALUES (unhex('00ff5c27'));\nINSERT INTO `app`.`items` (`data`) VALUES (unhex('DEADBEEF'));\nINSERT INTO `app`.`items` (`data`) VALUES (NULL);\n",
+      "insert3": "INSERT INTO `app`.`items` (`data`) VALUES\n(unhex('deadbeef')),\n(unhex('')),\n(unhex('00ff5c27'));\nINSERT INTO `app`.`items` (`data`) VALUES\n(unhex('DEADBEEF')),\n(NULL);\n"
     }
   },
   {
@@ -758,6 +862,39 @@
     }
   },
   {
+    "name": "backslashes and quotes in text (clickHouse)",
+    "dialect": "clickHouse",
+    "object": {"schema":"app","name":"items"},
+    "columns": ["s"],
+    "rows": [
+      [{"t":"text","v":"a\\b"}],
+      [{"t":"text","v":"\\'"}],
+      [{"t":"text","v":"it's"}],
+      [{"t":"text","v":"C:\\new\\table"}],
+      [{"t":"text","v":"ends with \\"}],
+      [{"t":"text","v":"\\\\"}],
+      [{"t":"text","v":"'; DROP TABLE x; --"}],
+      [{"t":"text","v":"\\'); DROP TABLE x; --"}],
+      [{"t":"text","v":"''"}],
+      [{"t":"text","v":"\"double\""}],
+      [{"t":"text","v":"`tick`"}]
+    ],
+    "copy": {
+      "csv": "a\\b\r\n\\'\r\nit's\r\nC:\\new\\table\r\nends with \\\r\n\\\\\r\n'; DROP TABLE x; --\r\n\\'); DROP TABLE x; --\r\n''\r\n\"\"\"double\"\"\"\r\n`tick`",
+      "csvHeader": "s\r\na\\b\r\n\\'\r\nit's\r\nC:\\new\\table\r\nends with \\\r\n\\\\\r\n'; DROP TABLE x; --\r\n\\'); DROP TABLE x; --\r\n''\r\n\"\"\"double\"\"\"\r\n`tick`",
+      "tsv": "s\na\\b\n\\'\nit's\nC:\\new\\table\nends with \\\n\\\\\n'; DROP TABLE x; --\n\\'); DROP TABLE x; --\n''\n\"\"\"double\"\"\"\n`tick`",
+      "json": "[\n  {\n    \"s\": \"a\\\\b\"\n  },\n  {\n    \"s\": \"\\\\'\"\n  },\n  {\n    \"s\": \"it's\"\n  },\n  {\n    \"s\": \"C:\\\\new\\\\table\"\n  },\n  {\n    \"s\": \"ends with \\\\\"\n  },\n  {\n    \"s\": \"\\\\\\\\\"\n  },\n  {\n    \"s\": \"'; DROP TABLE x; --\"\n  },\n  {\n    \"s\": \"\\\\'); DROP TABLE x; --\"\n  },\n  {\n    \"s\": \"''\"\n  },\n  {\n    \"s\": \"\\\"double\\\"\"\n  },\n  {\n    \"s\": \"`tick`\"\n  }\n]",
+      "insert": "INSERT INTO `app`.`items` (`s`) VALUES ('a\\\\b');\nINSERT INTO `app`.`items` (`s`) VALUES ('\\\\\\'');\nINSERT INTO `app`.`items` (`s`) VALUES ('it\\'s');\nINSERT INTO `app`.`items` (`s`) VALUES ('C:\\\\new\\\\table');\nINSERT INTO `app`.`items` (`s`) VALUES ('ends with \\\\');\nINSERT INTO `app`.`items` (`s`) VALUES ('\\\\\\\\');\nINSERT INTO `app`.`items` (`s`) VALUES ('\\'; DROP TABLE x; --');\nINSERT INTO `app`.`items` (`s`) VALUES ('\\\\\\'); DROP TABLE x; --');\nINSERT INTO `app`.`items` (`s`) VALUES ('\\'\\'');\nINSERT INTO `app`.`items` (`s`) VALUES ('\"double\"');\nINSERT INTO `app`.`items` (`s`) VALUES ('`tick`');"
+    },
+    "file": {
+      "csv": "s\r\na\\b\r\n\\'\r\nit's\r\nC:\\new\\table\r\nends with \\\r\n\\\\\r\n'; DROP TABLE x; --\r\n\\'); DROP TABLE x; --\r\n''\r\n\"\"\"double\"\"\"\r\n`tick`\r\n",
+      "tsv": "s\na\\b\n\\'\nit's\nC:\\new\\table\nends with \\\n\\\\\n'; DROP TABLE x; --\n\\'); DROP TABLE x; --\n''\n\"\"\"double\"\"\"\n`tick`\n",
+      "json": "[\n  {\n    \"s\": \"a\\\\b\"\n  },\n  {\n    \"s\": \"\\\\'\"\n  },\n  {\n    \"s\": \"it's\"\n  },\n  {\n    \"s\": \"C:\\\\new\\\\table\"\n  },\n  {\n    \"s\": \"ends with \\\\\"\n  },\n  {\n    \"s\": \"\\\\\\\\\"\n  },\n  {\n    \"s\": \"'; DROP TABLE x; --\"\n  },\n  {\n    \"s\": \"\\\\'); DROP TABLE x; --\"\n  },\n  {\n    \"s\": \"''\"\n  },\n  {\n    \"s\": \"\\\"double\\\"\"\n  },\n  {\n    \"s\": \"`tick`\"\n  }\n]\n",
+      "insert": "INSERT INTO `app`.`items` (`s`) VALUES ('a\\\\b');\nINSERT INTO `app`.`items` (`s`) VALUES ('\\\\\\'');\nINSERT INTO `app`.`items` (`s`) VALUES ('it\\'s');\nINSERT INTO `app`.`items` (`s`) VALUES ('C:\\\\new\\\\table');\nINSERT INTO `app`.`items` (`s`) VALUES ('ends with \\\\');\nINSERT INTO `app`.`items` (`s`) VALUES ('\\\\\\\\');\nINSERT INTO `app`.`items` (`s`) VALUES ('\\'; DROP TABLE x; --');\nINSERT INTO `app`.`items` (`s`) VALUES ('\\\\\\'); DROP TABLE x; --');\nINSERT INTO `app`.`items` (`s`) VALUES ('\\'\\'');\nINSERT INTO `app`.`items` (`s`) VALUES ('\"double\"');\nINSERT INTO `app`.`items` (`s`) VALUES ('`tick`');\n",
+      "insert3": "INSERT INTO `app`.`items` (`s`) VALUES\n('a\\\\b'),\n('\\\\\\''),\n('it\\'s');\nINSERT INTO `app`.`items` (`s`) VALUES\n('C:\\\\new\\\\table'),\n('ends with \\\\'),\n('\\\\\\\\');\nINSERT INTO `app`.`items` (`s`) VALUES\n('\\'; DROP TABLE x; --'),\n('\\\\\\'); DROP TABLE x; --'),\n('\\'\\'');\nINSERT INTO `app`.`items` (`s`) VALUES\n('\"double\"'),\n('`tick`');\n"
+    }
+  },
+  {
     "name": "duplicate column names: last value, first place",
     "dialect": "postgres",
     "object": {"schema":"public","name":"t"},
@@ -882,6 +1019,31 @@
     }
   },
   {
+    "name": "NaN and the infinities arrive as text (clickHouse)",
+    "dialect": "clickHouse",
+    "object": {"schema":"app","name":"items"},
+    "columns": ["f"],
+    "rows": [
+      [{"t":"text","v":"NaN"}],
+      [{"t":"text","v":"Infinity"}],
+      [{"t":"text","v":"-Infinity"}]
+    ],
+    "copy": {
+      "csv": "NaN\r\nInfinity\r\n-Infinity",
+      "csvHeader": "f\r\nNaN\r\nInfinity\r\n-Infinity",
+      "tsv": "f\nNaN\nInfinity\n-Infinity",
+      "json": "[\n  {\n    \"f\": \"NaN\"\n  },\n  {\n    \"f\": \"Infinity\"\n  },\n  {\n    \"f\": \"-Infinity\"\n  }\n]",
+      "insert": "INSERT INTO `app`.`items` (`f`) VALUES ('NaN');\nINSERT INTO `app`.`items` (`f`) VALUES ('Infinity');\nINSERT INTO `app`.`items` (`f`) VALUES ('-Infinity');"
+    },
+    "file": {
+      "csv": "f\r\nNaN\r\nInfinity\r\n-Infinity\r\n",
+      "tsv": "f\nNaN\nInfinity\n-Infinity\n",
+      "json": "[\n  {\n    \"f\": \"NaN\"\n  },\n  {\n    \"f\": \"Infinity\"\n  },\n  {\n    \"f\": \"-Infinity\"\n  }\n]\n",
+      "insert": "INSERT INTO `app`.`items` (`f`) VALUES ('NaN');\nINSERT INTO `app`.`items` (`f`) VALUES ('Infinity');\nINSERT INTO `app`.`items` (`f`) VALUES ('-Infinity');\n",
+      "insert3": "INSERT INTO `app`.`items` (`f`) VALUES\n('NaN'),\n('Infinity'),\n('-Infinity');\n"
+    }
+  },
+  {
     "name": "dates and times are written as the server gave them (postgres)",
     "dialect": "postgres",
     "object": {"schema":"app","name":"items"},
@@ -986,6 +1148,32 @@
     }
   },
   {
+    "name": "dates and times are written as the server gave them (clickHouse)",
+    "dialect": "clickHouse",
+    "object": {"schema":"app","name":"items"},
+    "columns": ["at"],
+    "rows": [
+      [{"t":"temporal","v":"2025-01-01"}],
+      [{"t":"temporal","v":"2025-01-01 12:34:56.789+00"}],
+      [{"t":"temporal","v":"12:00:00"}],
+      [{"t":"temporal","v":"0001-01-01 00:00:00 BC"}]
+    ],
+    "copy": {
+      "csv": "2025-01-01\r\n2025-01-01 12:34:56.789+00\r\n12:00:00\r\n0001-01-01 00:00:00 BC",
+      "csvHeader": "at\r\n2025-01-01\r\n2025-01-01 12:34:56.789+00\r\n12:00:00\r\n0001-01-01 00:00:00 BC",
+      "tsv": "at\n2025-01-01\n2025-01-01 12:34:56.789+00\n12:00:00\n0001-01-01 00:00:00 BC",
+      "json": "[\n  {\n    \"at\": \"2025-01-01\"\n  },\n  {\n    \"at\": \"2025-01-01 12:34:56.789+00\"\n  },\n  {\n    \"at\": \"12:00:00\"\n  },\n  {\n    \"at\": \"0001-01-01 00:00:00 BC\"\n  }\n]",
+      "insert": "INSERT INTO `app`.`items` (`at`) VALUES ('2025-01-01');\nINSERT INTO `app`.`items` (`at`) VALUES ('2025-01-01 12:34:56.789+00');\nINSERT INTO `app`.`items` (`at`) VALUES ('12:00:00');\nINSERT INTO `app`.`items` (`at`) VALUES ('0001-01-01 00:00:00 BC');"
+    },
+    "file": {
+      "csv": "at\r\n2025-01-01\r\n2025-01-01 12:34:56.789+00\r\n12:00:00\r\n0001-01-01 00:00:00 BC\r\n",
+      "tsv": "at\n2025-01-01\n2025-01-01 12:34:56.789+00\n12:00:00\n0001-01-01 00:00:00 BC\n",
+      "json": "[\n  {\n    \"at\": \"2025-01-01\"\n  },\n  {\n    \"at\": \"2025-01-01 12:34:56.789+00\"\n  },\n  {\n    \"at\": \"12:00:00\"\n  },\n  {\n    \"at\": \"0001-01-01 00:00:00 BC\"\n  }\n]\n",
+      "insert": "INSERT INTO `app`.`items` (`at`) VALUES ('2025-01-01');\nINSERT INTO `app`.`items` (`at`) VALUES ('2025-01-01 12:34:56.789+00');\nINSERT INTO `app`.`items` (`at`) VALUES ('12:00:00');\nINSERT INTO `app`.`items` (`at`) VALUES ('0001-01-01 00:00:00 BC');\n",
+      "insert3": "INSERT INTO `app`.`items` (`at`) VALUES\n('2025-01-01'),\n('2025-01-01 12:34:56.789+00'),\n('12:00:00');\nINSERT INTO `app`.`items` (`at`) VALUES\n('0001-01-01 00:00:00 BC');\n"
+    }
+  },
+  {
     "name": "formula-looking cells are written as stored",
     "dialect": "sqlite",
     "object": {"schema":null,"name":"t"},
@@ -1082,6 +1270,29 @@
       "json": "[\n  {\n    \"a]b\": 1,\n    \"select\": 2,\n    \"with [space]\": 3\n  }\n]\n",
       "insert": "INSERT INTO [dbo].[we]]ird] ([a]]b], [select], [with [space]]]) VALUES (1, 2, 3);\n",
       "insert3": "INSERT INTO [dbo].[we]]ird] ([a]]b], [select], [with [space]]]) VALUES\n(1, 2, 3);\n"
+    }
+  },
+  {
+    "name": "identifiers are quoted (clickHouse)",
+    "dialect": "clickHouse",
+    "object": {"schema":"d\\b","name":"we`ird\\x"},
+    "columns": ["a`b","select","with space"],
+    "rows": [
+      [{"t":"int","v":1}, {"t":"int","v":2}, {"t":"int","v":3}]
+    ],
+    "copy": {
+      "csv": "1,2,3",
+      "csvHeader": "a`b,select,with space\r\n1,2,3",
+      "tsv": "a`b\tselect\twith space\n1\t2\t3",
+      "json": "[\n  {\n    \"a`b\": 1,\n    \"select\": 2,\n    \"with space\": 3\n  }\n]",
+      "insert": "INSERT INTO `d\\\\b`.`we\\`ird\\\\x` (`a\\`b`, `select`, `with space`) VALUES (1, 2, 3);"
+    },
+    "file": {
+      "csv": "a`b,select,with space\r\n1,2,3\r\n",
+      "tsv": "a`b\tselect\twith space\n1\t2\t3\n",
+      "json": "[\n  {\n    \"a`b\": 1,\n    \"select\": 2,\n    \"with space\": 3\n  }\n]\n",
+      "insert": "INSERT INTO `d\\\\b`.`we\\`ird\\\\x` (`a\\`b`, `select`, `with space`) VALUES (1, 2, 3);\n",
+      "insert3": "INSERT INTO `d\\\\b`.`we\\`ird\\\\x` (`a\\`b`, `select`, `with space`) VALUES\n(1, 2, 3);\n"
     }
   },
   {
@@ -1239,6 +1450,33 @@
     }
   },
   {
+    "name": "unicode and control characters (clickHouse)",
+    "dialect": "clickHouse",
+    "object": {"schema":"app","name":"items"},
+    "columns": ["s"],
+    "rows": [
+      [{"t":"text","v":"é漢😀"}],
+      [{"t":"text","v":"\u0001\u001f\u007f"}],
+      [{"t":"text","v":"\b\f\n\r\t"}],
+      [{"t":"text","v":"line\u2028sep\u2029"}],
+      [{"t":"text","v":"\ufeffbom"}]
+    ],
+    "copy": {
+      "csv": "é漢😀\r\n\u0001\u001f\u007f\r\n\"\b\f\n\r\t\"\r\nline\u2028sep\u2029\r\n\ufeffbom",
+      "csvHeader": "s\r\né漢😀\r\n\u0001\u001f\u007f\r\n\"\b\f\n\r\t\"\r\nline\u2028sep\u2029\r\n\ufeffbom",
+      "tsv": "s\né漢😀\n\u0001\u001f\u007f\n\"\b\f\n\r\t\"\nline\u2028sep\u2029\n\ufeffbom",
+      "json": "[\n  {\n    \"s\": \"é漢😀\"\n  },\n  {\n    \"s\": \"\\u0001\\u001f\u007f\"\n  },\n  {\n    \"s\": \"\\b\\f\\n\\r\\t\"\n  },\n  {\n    \"s\": \"line\u2028sep\u2029\"\n  },\n  {\n    \"s\": \"\ufeffbom\"\n  }\n]",
+      "insert": "INSERT INTO `app`.`items` (`s`) VALUES ('é漢😀');\nINSERT INTO `app`.`items` (`s`) VALUES ('\u0001\u001f\u007f');\nINSERT INTO `app`.`items` (`s`) VALUES ('\b\f\n\r\t');\nINSERT INTO `app`.`items` (`s`) VALUES ('line\u2028sep\u2029');\nINSERT INTO `app`.`items` (`s`) VALUES ('\ufeffbom');"
+    },
+    "file": {
+      "csv": "s\r\né漢😀\r\n\u0001\u001f\u007f\r\n\"\b\f\n\r\t\"\r\nline\u2028sep\u2029\r\n\ufeffbom\r\n",
+      "tsv": "s\né漢😀\n\u0001\u001f\u007f\n\"\b\f\n\r\t\"\nline\u2028sep\u2029\n\ufeffbom\n",
+      "json": "[\n  {\n    \"s\": \"é漢😀\"\n  },\n  {\n    \"s\": \"\\u0001\\u001f\u007f\"\n  },\n  {\n    \"s\": \"\\b\\f\\n\\r\\t\"\n  },\n  {\n    \"s\": \"line\u2028sep\u2029\"\n  },\n  {\n    \"s\": \"\ufeffbom\"\n  }\n]\n",
+      "insert": "INSERT INTO `app`.`items` (`s`) VALUES ('é漢😀');\nINSERT INTO `app`.`items` (`s`) VALUES ('\u0001\u001f\u007f');\nINSERT INTO `app`.`items` (`s`) VALUES ('\b\f\n\r\t');\nINSERT INTO `app`.`items` (`s`) VALUES ('line\u2028sep\u2029');\nINSERT INTO `app`.`items` (`s`) VALUES ('\ufeffbom');\n",
+      "insert3": "INSERT INTO `app`.`items` (`s`) VALUES\n('é漢😀'),\n('\u0001\u001f\u007f'),\n('\b\f\n\r\t');\nINSERT INTO `app`.`items` (`s`) VALUES\n('line\u2028sep\u2029'),\n('\ufeffbom');\n"
+    }
+  },
+  {
     "name": "no rows",
     "dialect": "postgres",
     "object": {"schema":"public","name":"t"},
@@ -1286,6 +1524,35 @@
       "json": "[\n  {\n    \"id\": 1,\n    \"label\": \"o'1\",\n    \"paid\": false\n  },\n  {\n    \"id\": 2,\n    \"label\": null,\n    \"paid\": false\n  },\n  {\n    \"id\": 3,\n    \"label\": \"o'3\",\n    \"paid\": false\n  },\n  {\n    \"id\": 4,\n    \"label\": null,\n    \"paid\": true\n  },\n  {\n    \"id\": 5,\n    \"label\": \"o'5\",\n    \"paid\": true\n  },\n  {\n    \"id\": 6,\n    \"label\": null,\n    \"paid\": true\n  },\n  {\n    \"id\": 7,\n    \"label\": \"o'7\",\n    \"paid\": true\n  }\n]\n",
       "insert": "SET NAMES utf8mb4;\nSET @__tablemax_sql_mode = @@SESSION.sql_mode;\nSET SESSION sql_mode = TRIM(BOTH ',' FROM REPLACE(CONCAT(',', @@SESSION.sql_mode, ','), ',NO_BACKSLASH_ESCAPES,', ','));\n\nINSERT INTO `shop`.`orders` (`id`, `label`, `paid`) VALUES (1, 'o''1', FALSE);\nINSERT INTO `shop`.`orders` (`id`, `label`, `paid`) VALUES (2, NULL, FALSE);\nINSERT INTO `shop`.`orders` (`id`, `label`, `paid`) VALUES (3, 'o''3', FALSE);\nINSERT INTO `shop`.`orders` (`id`, `label`, `paid`) VALUES (4, NULL, TRUE);\nINSERT INTO `shop`.`orders` (`id`, `label`, `paid`) VALUES (5, 'o''5', TRUE);\nINSERT INTO `shop`.`orders` (`id`, `label`, `paid`) VALUES (6, NULL, TRUE);\nINSERT INTO `shop`.`orders` (`id`, `label`, `paid`) VALUES (7, 'o''7', TRUE);\n",
       "insert3": "SET NAMES utf8mb4;\nSET @__tablemax_sql_mode = @@SESSION.sql_mode;\nSET SESSION sql_mode = TRIM(BOTH ',' FROM REPLACE(CONCAT(',', @@SESSION.sql_mode, ','), ',NO_BACKSLASH_ESCAPES,', ','));\n\nINSERT INTO `shop`.`orders` (`id`, `label`, `paid`) VALUES\n(1, 'o''1', FALSE),\n(2, NULL, FALSE),\n(3, 'o''3', FALSE);\nINSERT INTO `shop`.`orders` (`id`, `label`, `paid`) VALUES\n(4, NULL, TRUE),\n(5, 'o''5', TRUE),\n(6, NULL, TRUE);\nINSERT INTO `shop`.`orders` (`id`, `label`, `paid`) VALUES\n(7, 'o''7', TRUE);\n"
+    }
+  },
+  {
+    "name": "seven rows: statements of three, then one (clickHouse)",
+    "dialect": "clickHouse",
+    "object": {"schema":"shop","name":"orders"},
+    "columns": ["id","label","paid"],
+    "rows": [
+      [{"t":"int","v":1}, {"t":"text","v":"o'1"}, {"t":"bool","v":false}],
+      [{"t":"int","v":2}, {"t":"null"}, {"t":"bool","v":false}],
+      [{"t":"int","v":3}, {"t":"text","v":"o'3"}, {"t":"bool","v":false}],
+      [{"t":"int","v":4}, {"t":"null"}, {"t":"bool","v":true}],
+      [{"t":"int","v":5}, {"t":"text","v":"o'5"}, {"t":"bool","v":true}],
+      [{"t":"int","v":6}, {"t":"null"}, {"t":"bool","v":true}],
+      [{"t":"int","v":7}, {"t":"text","v":"o'7"}, {"t":"bool","v":true}]
+    ],
+    "copy": {
+      "csv": "1,o'1,false\r\n2,,false\r\n3,o'3,false\r\n4,,true\r\n5,o'5,true\r\n6,,true\r\n7,o'7,true",
+      "csvHeader": "id,label,paid\r\n1,o'1,false\r\n2,,false\r\n3,o'3,false\r\n4,,true\r\n5,o'5,true\r\n6,,true\r\n7,o'7,true",
+      "tsv": "id\tlabel\tpaid\n1\to'1\tfalse\n2\t\tfalse\n3\to'3\tfalse\n4\t\ttrue\n5\to'5\ttrue\n6\t\ttrue\n7\to'7\ttrue",
+      "json": "[\n  {\n    \"id\": 1,\n    \"label\": \"o'1\",\n    \"paid\": false\n  },\n  {\n    \"id\": 2,\n    \"label\": null,\n    \"paid\": false\n  },\n  {\n    \"id\": 3,\n    \"label\": \"o'3\",\n    \"paid\": false\n  },\n  {\n    \"id\": 4,\n    \"label\": null,\n    \"paid\": true\n  },\n  {\n    \"id\": 5,\n    \"label\": \"o'5\",\n    \"paid\": true\n  },\n  {\n    \"id\": 6,\n    \"label\": null,\n    \"paid\": true\n  },\n  {\n    \"id\": 7,\n    \"label\": \"o'7\",\n    \"paid\": true\n  }\n]",
+      "insert": "INSERT INTO `shop`.`orders` (`id`, `label`, `paid`) VALUES (1, 'o\\'1', FALSE);\nINSERT INTO `shop`.`orders` (`id`, `label`, `paid`) VALUES (2, NULL, FALSE);\nINSERT INTO `shop`.`orders` (`id`, `label`, `paid`) VALUES (3, 'o\\'3', FALSE);\nINSERT INTO `shop`.`orders` (`id`, `label`, `paid`) VALUES (4, NULL, TRUE);\nINSERT INTO `shop`.`orders` (`id`, `label`, `paid`) VALUES (5, 'o\\'5', TRUE);\nINSERT INTO `shop`.`orders` (`id`, `label`, `paid`) VALUES (6, NULL, TRUE);\nINSERT INTO `shop`.`orders` (`id`, `label`, `paid`) VALUES (7, 'o\\'7', TRUE);"
+    },
+    "file": {
+      "csv": "id,label,paid\r\n1,o'1,false\r\n2,,false\r\n3,o'3,false\r\n4,,true\r\n5,o'5,true\r\n6,,true\r\n7,o'7,true\r\n",
+      "tsv": "id\tlabel\tpaid\n1\to'1\tfalse\n2\t\tfalse\n3\to'3\tfalse\n4\t\ttrue\n5\to'5\ttrue\n6\t\ttrue\n7\to'7\ttrue\n",
+      "json": "[\n  {\n    \"id\": 1,\n    \"label\": \"o'1\",\n    \"paid\": false\n  },\n  {\n    \"id\": 2,\n    \"label\": null,\n    \"paid\": false\n  },\n  {\n    \"id\": 3,\n    \"label\": \"o'3\",\n    \"paid\": false\n  },\n  {\n    \"id\": 4,\n    \"label\": null,\n    \"paid\": true\n  },\n  {\n    \"id\": 5,\n    \"label\": \"o'5\",\n    \"paid\": true\n  },\n  {\n    \"id\": 6,\n    \"label\": null,\n    \"paid\": true\n  },\n  {\n    \"id\": 7,\n    \"label\": \"o'7\",\n    \"paid\": true\n  }\n]\n",
+      "insert": "INSERT INTO `shop`.`orders` (`id`, `label`, `paid`) VALUES (1, 'o\\'1', FALSE);\nINSERT INTO `shop`.`orders` (`id`, `label`, `paid`) VALUES (2, NULL, FALSE);\nINSERT INTO `shop`.`orders` (`id`, `label`, `paid`) VALUES (3, 'o\\'3', FALSE);\nINSERT INTO `shop`.`orders` (`id`, `label`, `paid`) VALUES (4, NULL, TRUE);\nINSERT INTO `shop`.`orders` (`id`, `label`, `paid`) VALUES (5, 'o\\'5', TRUE);\nINSERT INTO `shop`.`orders` (`id`, `label`, `paid`) VALUES (6, NULL, TRUE);\nINSERT INTO `shop`.`orders` (`id`, `label`, `paid`) VALUES (7, 'o\\'7', TRUE);\n",
+      "insert3": "INSERT INTO `shop`.`orders` (`id`, `label`, `paid`) VALUES\n(1, 'o\\'1', FALSE),\n(2, NULL, FALSE),\n(3, 'o\\'3', FALSE);\nINSERT INTO `shop`.`orders` (`id`, `label`, `paid`) VALUES\n(4, NULL, TRUE),\n(5, 'o\\'5', TRUE),\n(6, NULL, TRUE);\nINSERT INTO `shop`.`orders` (`id`, `label`, `paid`) VALUES\n(7, 'o\\'7', TRUE);\n"
     }
   },
   {
@@ -1489,6 +1756,32 @@
       "json": "[\n  {\n    \"id\": 1,\n    \"v\": \"a\\u0000b\"\n  },\n  {\n    \"id\": 2,\n    \"v\": \"); DROP TABLE canary; --\"\n  },\n  {\n    \"id\": 3,\n    \"v\": \"\\u0000it's\\u0000\\u0000\\\\\"\n  },\n  {\n    \"id\": 4,\n    \"v\": \"{\\\"a\\\":\\\"x\\u0000\\\"}\"\n  }\n]\n",
       "insert": "INSERT INTO [app].[t] ([id], [v]) VALUES (1, N'a' + NCHAR(0) + N'b');\nINSERT INTO [app].[t] ([id], [v]) VALUES (2, N'); DROP TABLE canary; --');\nINSERT INTO [app].[t] ([id], [v]) VALUES (3, N'' + NCHAR(0) + N'it''s' + NCHAR(0) + N'' + NCHAR(0) + N'\\');\nINSERT INTO [app].[t] ([id], [v]) VALUES (4, N'{\"a\":\"x' + NCHAR(0) + N'\"}');\n",
       "insert3": "INSERT INTO [app].[t] ([id], [v]) VALUES\n(1, N'a' + NCHAR(0) + N'b'),\n(2, N'); DROP TABLE canary; --'),\n(3, N'' + NCHAR(0) + N'it''s' + NCHAR(0) + N'' + NCHAR(0) + N'\\');\nINSERT INTO [app].[t] ([id], [v]) VALUES\n(4, N'{\"a\":\"x' + NCHAR(0) + N'\"}');\n"
+    }
+  },
+  {
+    "name": "a NUL character in text (clickHouse)",
+    "dialect": "clickHouse",
+    "object": {"schema":"app","name":"t"},
+    "columns": ["id","v"],
+    "rows": [
+      [{"t":"int","v":1}, {"t":"text","v":"a\u0000b"}],
+      [{"t":"int","v":2}, {"t":"text","v":"); DROP TABLE canary; --"}],
+      [{"t":"int","v":3}, {"t":"text","v":"\u0000it's\u0000\u0000\\"}],
+      [{"t":"int","v":4}, {"t":"json","v":"{\"a\":\"x\u0000\"}"}]
+    ],
+    "copy": {
+      "csv": "1,a\u0000b\r\n2,); DROP TABLE canary; --\r\n3,\u0000it's\u0000\u0000\\\r\n4,\"{\"\"a\"\":\"\"x\u0000\"\"}\"",
+      "csvHeader": "id,v\r\n1,a\u0000b\r\n2,); DROP TABLE canary; --\r\n3,\u0000it's\u0000\u0000\\\r\n4,\"{\"\"a\"\":\"\"x\u0000\"\"}\"",
+      "tsv": "id\tv\n1\ta\u0000b\n2\t); DROP TABLE canary; --\n3\t\u0000it's\u0000\u0000\\\n4\t\"{\"\"a\"\":\"\"x\u0000\"\"}\"",
+      "json": "[\n  {\n    \"id\": 1,\n    \"v\": \"a\\u0000b\"\n  },\n  {\n    \"id\": 2,\n    \"v\": \"); DROP TABLE canary; --\"\n  },\n  {\n    \"id\": 3,\n    \"v\": \"\\u0000it's\\u0000\\u0000\\\\\"\n  },\n  {\n    \"id\": 4,\n    \"v\": \"{\\\"a\\\":\\\"x\\u0000\\\"}\"\n  }\n]",
+      "insert": "INSERT INTO `app`.`t` (`id`, `v`) VALUES (1, 'a\\0b');\nINSERT INTO `app`.`t` (`id`, `v`) VALUES (2, '); DROP TABLE canary; --');\nINSERT INTO `app`.`t` (`id`, `v`) VALUES (3, '\\0it\\'s\\0\\0\\\\');\nINSERT INTO `app`.`t` (`id`, `v`) VALUES (4, '{\"a\":\"x\\0\"}');"
+    },
+    "file": {
+      "csv": "id,v\r\n1,a\u0000b\r\n2,); DROP TABLE canary; --\r\n3,\u0000it's\u0000\u0000\\\r\n4,\"{\"\"a\"\":\"\"x\u0000\"\"}\"\r\n",
+      "tsv": "id\tv\n1\ta\u0000b\n2\t); DROP TABLE canary; --\n3\t\u0000it's\u0000\u0000\\\n4\t\"{\"\"a\"\":\"\"x\u0000\"\"}\"\n",
+      "json": "[\n  {\n    \"id\": 1,\n    \"v\": \"a\\u0000b\"\n  },\n  {\n    \"id\": 2,\n    \"v\": \"); DROP TABLE canary; --\"\n  },\n  {\n    \"id\": 3,\n    \"v\": \"\\u0000it's\\u0000\\u0000\\\\\"\n  },\n  {\n    \"id\": 4,\n    \"v\": \"{\\\"a\\\":\\\"x\\u0000\\\"}\"\n  }\n]\n",
+      "insert": "INSERT INTO `app`.`t` (`id`, `v`) VALUES (1, 'a\\0b');\nINSERT INTO `app`.`t` (`id`, `v`) VALUES (2, '); DROP TABLE canary; --');\nINSERT INTO `app`.`t` (`id`, `v`) VALUES (3, '\\0it\\'s\\0\\0\\\\');\nINSERT INTO `app`.`t` (`id`, `v`) VALUES (4, '{\"a\":\"x\\0\"}');\n",
+      "insert3": "INSERT INTO `app`.`t` (`id`, `v`) VALUES\n(1, 'a\\0b'),\n(2, '); DROP TABLE canary; --'),\n(3, '\\0it\\'s\\0\\0\\\\');\nINSERT INTO `app`.`t` (`id`, `v`) VALUES\n(4, '{\"a\":\"x\\0\"}');\n"
     }
   }
 ]

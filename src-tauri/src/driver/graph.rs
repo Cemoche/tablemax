@@ -80,7 +80,8 @@ pub struct GraphLink {
     /// May name a table absent from the graph (a dangling SQLite reference).
     pub ref_table: String,
     pub ref_columns: Vec<String>,
-    /// `NO ACTION`, `RESTRICT`, `CASCADE`, `SET NULL` or `SET DEFAULT`, as the server reports.
+    /// `NO ACTION`, `RESTRICT`, `CASCADE`, `SET NULL` or `SET DEFAULT`, as the server reports
+    /// (MySQL / MariaDB: as `ForeignKeyInfo` reads them, `RESTRICT` as `NO ACTION`).
     pub on_update: String,
     pub on_delete: String,
 }

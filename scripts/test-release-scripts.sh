@@ -203,6 +203,26 @@ cp -r "$TMP/rel-ok" "$TMP/rel-sums-empty"; : >"$TMP/rel-sums-empty/SHA256SUMS"
 expect "an empty SHA256SUMS is refused" 1 "SHA256SUMS does not list exactly the packages" \
   bash "$FILES" "$TMP/rel-sums-empty"
 
+# A line that is a bare file name (no hash) is still "listed" by name; only sha256sum --strict
+# refuses it, without --strict the line is skipped and the package it named goes unchecked.
+cp -r "$TMP/rel-ok" "$TMP/rel-sums-bare"
+(cd "$TMP/rel-sums-bare" && sha256sum -- T_1_amd64.AppImage T_1_x64-setup.exe >SHA256SUMS && echo T_1_amd64.deb >>SHA256SUMS)
+expect "a SHA256SUMS line that is a bare file name without a hash is refused" 1 \
+  "SHA256SUMS does not match the packages" bash "$FILES" "$TMP/rel-sums-bare"
+
+# --version: the exact names of the tag's version, not any name with the right ending.
+mk "$TMP/rel-named" "$TMP/rel-named/TableMax_1.2.3_amd64.deb" "$TMP/rel-named/TableMax_1.2.3_amd64.AppImage" \
+  "$TMP/rel-named/TableMax_1.2.3_x64-setup.exe"
+mk "$TMP/rel-named-win" "$TMP/rel-named-win/TableMax_1.2.3_x64-setup.exe"
+expect "--version accepts the exact names" 0 "TableMax_1.2.3_x64-setup.exe" bash "$FILES" --version 1.2.3 "$TMP/rel-named"
+expect "--version refuses files of another version" 1 "has no TableMax_1.2.4_amd64.deb" \
+  bash "$FILES" --version 1.2.4 "$TMP/rel-named"
+expect "--version refuses names that only end right" 1 "has no TableMax_1_amd64.AppImage" \
+  bash "$FILES" --version 1 "$TMP/rel-ok"
+expect "--platform windows --version checks the installer only" 0 "TableMax_1.2.3_x64-setup.exe" \
+  bash "$FILES" --platform windows --version 1.2.3 "$TMP/rel-named-win"
+expect "--version without a usable value prints usage" 2 "Usage:" bash "$FILES" --version "" "$TMP/rel-named"
+
 # One platform's build artifact, before the publish job puts them together.
 mk "$TMP/rel-linux" "$TMP/rel-linux/T_1_amd64.deb" "$TMP/rel-linux/T_1_amd64.AppImage"
 expect "--platform linux lists the .deb and the AppImage without an installer" 0 \

@@ -84,6 +84,8 @@ export const NEW_COLUMN_TYPE: Record<Dialect, string> = {
   postgres: "text",
   mySql: "varchar(255)",
   sqlite: "TEXT",
+  // ClickHouse's structure is read-only for now (`STRUCTURE_EDITING`): not offered.
+  clickHouse: "String",
 };
 
 /**

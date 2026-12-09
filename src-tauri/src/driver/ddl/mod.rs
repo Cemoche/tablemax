@@ -293,9 +293,11 @@ const MYSQL_MAX_COMMENT_CHARS: usize = 1024;
 /// - one table rename at most, to another name.
 pub fn validate(info: &TableInfo, d: Dialect, ops: &[AlterOp]) -> AppResult<()> {
     let invalid = |message: String| AppError::new(ErrorKind::Invalid, message);
-    // No structure editing (nor fragment reading) for SQL Server yet: fail closed.
-    if d == Dialect::SqlServer {
-        return Err(not_available());
+    match d {
+        Dialect::Postgres | Dialect::MySql | Dialect::Sqlite => {}
+        // No structure editing (nor fragment reading) for SQL Server or ClickHouse yet:
+        // fail closed.
+        Dialect::SqlServer | Dialect::ClickHouse => return Err(not_available()),
     }
     if info.kind != ObjectKind::Table {
         let what = if info.kind == ObjectKind::View {
@@ -600,7 +602,8 @@ impl<'a> Commit<'a> {
 /// refused by the server.
 fn same_name(d: Dialect, a: &str, b: &str) -> bool {
     match d {
-        Dialect::Postgres => a == b,
+        // ClickHouse (never validated here yet): names are case-sensitive.
+        Dialect::Postgres | Dialect::ClickHouse => a == b,
         // SQL Server (never validated here yet): case-insensitive like its default collations.
         Dialect::MySql | Dialect::SqlServer => a == b || a.to_lowercase() == b.to_lowercase(),
         Dialect::Sqlite => a.eq_ignore_ascii_case(b),
@@ -944,6 +947,7 @@ mod tests {
             foreign_keys: vec![],
             row_key: Some(vec!["id".into()]),
             has_rowid: false,
+            order_key: Vec::new(),
         }
     }
 
@@ -1651,6 +1655,13 @@ mod tests {
     #[test]
     fn sql_server_is_not_available() {
         let err = validate(&table(), Dialect::SqlServer, &[add("x")]).expect_err("fail closed");
+        assert_eq!(err.kind, ErrorKind::Invalid);
+        assert_eq!(err.message, not_available().message);
+    }
+
+    #[test]
+    fn clickhouse_is_not_available() {
+        let err = validate(&table(), Dialect::ClickHouse, &[add("x")]).expect_err("fail closed");
         assert_eq!(err.kind, ErrorKind::Invalid);
         assert_eq!(err.message, not_available().message);
     }

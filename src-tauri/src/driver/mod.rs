@@ -1,4 +1,5 @@
 pub mod accounts;
+pub mod bulk;
 pub mod cancel;
 pub mod catalog;
 pub mod clickhouse;
@@ -31,6 +32,7 @@ use crate::ssh::tunnel::SshTunnel;
 use crate::store::MongoSettings;
 use crate::traffic::Traffic;
 use crate::value::CellValue;
+use bulk::{BulkOutcome, BulkReceiver, BulkTarget};
 use cancel::StatementCancel;
 use catalog::{Catalog, DbRoutine};
 use dml::ApplyOutcome;
@@ -62,20 +64,18 @@ pub enum Dialect {
     MySql,
     Sqlite,
     SqlServer,
+    ClickHouse,
 }
 
 impl DriverKind {
-    /// The SQL dialect of the driver; `None` for a document or key-value database, and
-    /// for ClickHouse until its dialect exists.
+    /// The SQL dialect of the driver; `None` for a document or key-value database.
     pub fn dialect(self) -> Option<Dialect> {
         match self {
             DriverKind::Postgres => Some(Dialect::Postgres),
             DriverKind::MySql | DriverKind::MariaDb => Some(Dialect::MySql),
             DriverKind::SqlServer => Some(Dialect::SqlServer),
             DriverKind::Sqlite => Some(Dialect::Sqlite),
-            // Until Task 3 of the ClickHouse plan adds `Dialect::ClickHouse`: no dialect,
-            // so no session and nothing for safe mode to read as another engine's SQL.
-            DriverKind::ClickHouse => None,
+            DriverKind::ClickHouse => Some(Dialect::ClickHouse),
             DriverKind::MongoDb | DriverKind::Redis => None,
         }
     }
@@ -329,6 +329,8 @@ pub(crate) fn not_a_read() -> AppError {
 /// `stream_rows` runs reads only, whatever the safe mode: refused before anything runs
 /// unless the safe-mode classifier calls `sql` a plain read (a write, a lock, a side-effect
 /// function, several statements: never streamed). Each driver also requires result columns.
+/// SQL Server is the exception for "several statements": a T-SQL read may be several
+/// `SELECT`s (`safety::classify`), so its `stream_rows` has to check that itself.
 pub(crate) fn refuse_unless_read(d: Dialect, sql: &str) -> AppResult<()> {
     match crate::safety::classify(d, sql) {
         crate::safety::StatementClass::Read => Ok(()),
@@ -430,6 +432,29 @@ pub trait Session: SessionBase {
     /// (`safety::classify`), one that returns no columns, or more than one statement is
     /// `Invalid`, refused before anything runs. Nothing else runs on the session meanwhile.
     async fn stream_rows(&self, _stmt: &Statement, _out: RowSender) -> AppResult<u64> {
+        Err(not_supported())
+    }
+    /// Writes every row of `rx` to `target` in one transaction, for a file import (see
+    /// `bulk`): `prelude` (the caller's statements, one each, e.g. a `CREATE TABLE`) then
+    /// multi-row `INSERT`s, every value a bound parameter, and one `COMMIT`. All or
+    /// nothing. `Ok` without `failure`: committed. `Ok` with a `failure`: rolled back, with
+    /// the line (or line range) the database refused. `Err`: rolled back too (`Cancelled`
+    /// when `cancelled` says so or `canceller()` interrupts a statement, a lost
+    /// connection, a refused target), except the error `bulk::outcome_unknown` recognises:
+    /// the commit was interrupted and nobody knows whether the rows were written.
+    /// `progress` gets the rows written so far after each statement. The next batch is
+    /// taken from `rx` only once the server took the previous one. Nothing else runs on
+    /// the session meanwhile, and no transaction or lock outlives the call (a transaction
+    /// that cannot be rolled back closes the connection: the session is then lost).
+    /// A write: the caller applies safe mode before calling (`safety::needs_confirmation`).
+    async fn insert_batches(
+        &self,
+        _prelude: &[String],
+        _target: &BulkTarget,
+        _rx: BulkReceiver,
+        _cancelled: &(dyn Fn() -> bool + Send + Sync),
+        _progress: &(dyn Fn(u64) + Send + Sync),
+    ) -> AppResult<BulkOutcome> {
         Err(not_supported())
     }
     /// The structure of a table as it is in the database now, with what the engine's
@@ -902,9 +927,13 @@ mod tests {
         ] {
             assert_eq!(json(kind), serde_json::json!(name));
         }
-        // No SQL dialect yet (Task 3 of the ClickHouse plan): until then nothing can read
-        // a ClickHouse statement with another engine's rules, safe mode included.
-        assert_eq!(kind.dialect(), None);
+        // Its own SQL dialect: nothing reads a ClickHouse statement with another engine's
+        // rules (safe mode classifies every one as a write until its lexer exists).
+        assert_eq!(kind.dialect(), Some(Dialect::ClickHouse));
+        assert_eq!(
+            serde_json::to_value(Dialect::ClickHouse).unwrap(),
+            serde_json::json!("clickHouse")
+        );
     }
 
     fn clickhouse_params() -> ConnectParams {
@@ -1269,6 +1298,33 @@ mod tests {
             err.message
         );
         assert!(rx.recv().await.is_none(), "nothing sent");
+    }
+
+    #[tokio::test]
+    async fn insert_batches_is_not_supported_by_default() {
+        let (tx, rx) = tokio::sync::mpsc::channel(bulk::BULK_QUEUE);
+        let target = BulkTarget {
+            object: ObjectRef {
+                schema: None,
+                name: "t".into(),
+            },
+            columns: vec![bulk::BulkColumn {
+                name: "id".into(),
+                base_type: "integer".into(),
+                binary: false,
+            }],
+        };
+        let err = StubDocuments
+            .insert_batches(&[], &target, rx, &|| false, &|_| {})
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Invalid);
+        assert!(
+            err.message.contains("not supported by this connection"),
+            "{}",
+            err.message
+        );
+        assert!(tx.is_closed(), "the rows are not read");
     }
 
     #[tokio::test]

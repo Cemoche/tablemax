@@ -3,8 +3,8 @@
 // driver/{mod,tls,meta,query,dml,keyvalue}.rs and import/{mod,tableplus}.rs.
 // Pinned by types.shape.test.ts.
 
-export type DriverKind = "postgres" | "mySql" | "mariaDb" | "sqlite" | "sqlServer" | "mongoDb" | "redis";
-export type Dialect = "postgres" | "mySql" | "sqlite" | "sqlServer";
+export type DriverKind = "postgres" | "mySql" | "mariaDb" | "sqlite" | "sqlServer" | "clickHouse" | "mongoDb" | "redis";
+export type Dialect = "postgres" | "mySql" | "sqlite" | "sqlServer" | "clickHouse";
 export type EnvTag = "local" | "dev" | "staging" | "prod";
 export type PasswordMode = "keyring" | "ask" | "none";
 /**
@@ -28,6 +28,11 @@ export type ErrorKind =
   | "hostKeyUnknown"
   /** SSH server key differs from known_hosts; message = the received fingerprint. */
   | "hostKeyChanged"
+  /**
+   * The connection (workspace_open), or the workspace, SQL session or transfer a command
+   * names, is open in another window. The message is a fixed text.
+   */
+  | "openInOtherWindow"
   /**
    * Safe mode: nothing of the batch ran; message = the indices of the statements to
    * confirm, comma-separated ("1", "0,2"). Re-run it with `confirmed`.
@@ -343,7 +348,10 @@ export interface PageRequest {
 /** driver/meta.rs ColumnInfo. */
 export interface ColumnInfo {
   name: string;
-  /** PostgreSQL: format_type; MySQL/MariaDB: COLUMN_TYPE; SQLite: the declared type. */
+  /**
+   * PostgreSQL: format_type; MySQL/MariaDB: COLUMN_TYPE in MySQL 8's form on both (no integer
+   * display width but `tinyint(1)` and ZEROFILL ones); SQLite: the declared type.
+   */
   typeName: string;
   /** The type without its modifier (what values are cast to). */
   baseType: string;
@@ -364,6 +372,10 @@ export interface IndexInfo {
   columns: string[];
   unique: boolean;
   primary: boolean;
+  /**
+   * `CREATE INDEX …`; null without one. MySQL/MariaDB: written from the catalog (`ALTER TABLE …
+   * ADD PRIMARY KEY` for the primary key), INVISIBLE / IGNORED kept, COMMENT and WITH PARSER left out.
+   */
   definition: string | null;
 }
 
@@ -373,6 +385,7 @@ export interface ForeignKeyInfo {
   refSchema: string | null;
   refTable: string;
   refColumns: string[];
+  /** NO ACTION, RESTRICT, CASCADE, SET NULL or SET DEFAULT (MySQL/MariaDB: RESTRICT reads NO ACTION, but on NDB tables). */
   onUpdate: string;
   onDelete: string;
 }
@@ -384,7 +397,7 @@ export interface TableInfo {
   primaryKey: string[];
   indexes: IndexInfo[];
   foreignKeys: ForeignKeyInfo[];
-  /** Columns identifying one row (primary key, else a unique NOT NULL index); null = read-only. */
+  /** Columns identifying one row (primary key, else a unique NOT NULL index, never a partial or expression one); null = read-only. */
   rowKey: string[] | null;
   hasRowid: boolean;
 }
@@ -535,6 +548,14 @@ export interface WorkspaceInfo {
   serverVersion: string;
   /** Database the browse connection is on; null when unknown or not applicable. */
   database: string | null;
+}
+
+/** What a page learns when it loads (commands.rs WindowReady, `windowReady`). */
+export interface WindowReady {
+  /** The label of this page's window ("main", "window-1"…). */
+  label: string;
+  /** The connection this window was opened for, to open once; null when none. */
+  openConnection: string | null;
 }
 
 export type ExecEvent =
@@ -898,7 +919,11 @@ export interface AccountRef {
 export type AccountKind = "user" | "role";
 
 /** A catalog the connection's account cannot read; the interface writes a note for each. */
-export type Limitation = "ownAccountOnly" | "rolesHidden" | "routinesHidden";
+export type Limitation =
+  | "ownAccountOnly"
+  | "rolesHidden"
+  | "routinesHidden"
+  | "globalPrivilegesHidden";
 
 export type PrivilegeScope = "global" | "database" | "schema" | "table" | "column" | "routine" | "sequence";
 

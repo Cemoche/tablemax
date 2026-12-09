@@ -1,4 +1,4 @@
-import { expect, test } from "vitest";
+import { expect, test, vi } from "vitest";
 import { strings } from "../../lib/strings";
 import type { AccountSummary } from "../../lib/types";
 import { LABEL_MAX, fingerprint } from "../keys/keyLabel";
@@ -8,22 +8,35 @@ import {
   MAX_PRIVILEGE_ROWS,
   MESSAGE_MAX,
   MAX_ROLE_GRANTS,
+  type PrivilegeRowRead,
+  accountIndex,
+  bypassNotes,
+  flagLabel,
   accountLabel,
   accountSaid,
   attributeRows,
   filterAccounts,
+  filterPrivileges,
   kindLabel,
   label,
   limitationNote,
+  limitationsOf,
+  privilegeSearchTexts,
+  privilegeSections,
   readAccountDetail,
   readAccountList,
   readAccountRef,
   sameAccount,
+  scopeChoices,
+  serverFlavor,
+  scopeLabel,
   shownHost,
   shownMessage,
   shownName,
   typeAheadIndex,
   typeAheadText,
+  unknownLimitations,
+  viaLabel,
 } from "./accountRows";
 
 const S = strings.users;
@@ -99,6 +112,9 @@ test("an attribute key is never looked up in inherited properties: __proto__, co
   expect(kindLabel("user")).toBe(S.kind.user);
   expect(kindLabel("role")).toBe(S.kind.role);
   expect(limitationNote("ownAccountOnly")).toBe(S.limitation.ownAccountOnly);
+  // The one that is not about the connection's rights: a gap of the server's catalogs.
+  expect(limitationNote("globalPrivilegesHidden")).toBe(S.limitation.globalPrivilegesHidden);
+  expect(S.limitation.globalPrivilegesHidden).toMatch(/Global privileges are not shown/);
   // A key made of hidden characters, or an empty one, is still a visible row.
   expect(attributeRows([{ key: "a\u202Eb", value: "1\u200B" }])[0]).toEqual({ label: "a\\xe2\\x80\\xaeb", value: "1\\xe2\\x80\\x8b" });
   expect(attributeRows([{ key: "", value: "1" }])[0].label).toBe(S.none);
@@ -298,7 +314,7 @@ test("read_account_detail keeps the known fields of the account asked for, and n
     members: [],
     privileges: [
       { scope: "table", object: "shop.orders", column: null, privilege: "SELECT", grantable: false, via: null, extra: "hunter2" },
-      { scope: "galaxy", object: null, privilege: "WARP", grantable: true, via: "owner" },
+      { scope: "galaxy", object: null, column: null, privilege: "WARP", grantable: true, via: "owner" },
       { scope: 5, privilege: "x" },
     ],
     truncated: false,
@@ -319,13 +335,18 @@ test("read_account_detail keeps the known fields of the account asked for, and n
     attributesCut: false,
     memberOf: [{ role: { name: "readers", host: null }, admin: true }],
     memberOfCut: false,
+    // `{ role: null }` is not a membership: counted, not dropped silently.
+    memberOfUnreadable: 1,
     members: [],
     membersCut: false,
+    membersUnreadable: 0,
     privileges: [
       { scope: "table", object: "shop.orders", column: null, privilege: "SELECT", grantable: false, via: null },
       // A scope this version does not know is kept as it came, for the Privileges tab to show.
       { scope: "galaxy", object: null, column: null, privilege: "WARP", grantable: true, via: "owner" },
     ],
+    // `{ scope: 5 }` is not a privilege row: counted, and the tab says so.
+    privilegesUnreadable: 1,
     truncated: false,
     database: null,
     limitations: ["routinesHidden"],
@@ -342,7 +363,14 @@ test("read_account_detail keeps the known fields of the account asked for, and n
 test("read_account_detail bounds what it keeps and says so", () => {
   const asked = { name: "r", host: null };
   const attributes = Array.from({ length: MAX_ATTRIBUTES + 3 }, (_, i) => ({ key: `k${i}`, value: "v" }));
-  const privileges = Array.from({ length: MAX_PRIVILEGE_ROWS + 1 }, () => ({ scope: "global", privilege: "SELECT" }));
+  const privileges = Array.from({ length: MAX_PRIVILEGE_ROWS + 1 }, () => ({
+    scope: "global",
+    object: null,
+    column: null,
+    privilege: "SELECT",
+    grantable: false,
+    via: null,
+  }));
   const detail = readAccountDetail({ account: asked, kind: "role", attributes, privileges, truncated: false }, asked);
   expect(detail?.attributes).toHaveLength(MAX_ATTRIBUTES);
   expect(detail?.attributesCut).toBe(true);
@@ -367,4 +395,206 @@ test("read_account_detail bounds what it keeps and says so", () => {
     database: null,
     limitations: [],
   });
+});
+
+// ---- Privileges and Roles tabs ----
+
+const priv = (scope: string, object: string | null, privilege: string, over: Partial<PrivilegeRowRead> = {}): PrivilegeRowRead => ({
+  scope: scope as PrivilegeRowRead["scope"],
+  object,
+  column: null,
+  privilege,
+  grantable: false,
+  via: null,
+  ...over,
+});
+
+test("privilege_rows_are_read_strictly: a malformed row is counted, an unknown via or grantable stays unknown, fields not in the wire type are dropped", () => {
+  const asked = { name: "r", host: null };
+  // JSON, so `__proto__` and `constructor` are own keys, as an answer can carry them.
+  const raw = JSON.parse(`{
+    "account": { "name": "r", "host": null },
+    "privileges": [
+      { "scope": "table", "object": "a.b.c", "column": null, "privilege": "SELECT", "grantable": false, "via": null,
+        "schema": "a.b", "name": "c", "__proto__": { "via": "owner" }, "constructor": "x" },
+      { "scope": "table", "object": "s.t", "column": null, "privilege": "SELECT", "grantable": "yes", "via": 5 },
+      { "scope": "table", "object": "s.t", "column": null, "privilege": "SELECT", "grantable": true },
+      { "scope": "table", "object": 7, "column": null, "privilege": "SELECT", "grantable": true, "via": null },
+      { "scope": "table", "object": "s.t", "column": ["c"], "privilege": "SELECT", "grantable": true, "via": null },
+      { "scope": null, "object": "s.t", "column": null, "privilege": "SELECT", "grantable": true, "via": null },
+      { "scope": "table", "object": "s.t", "column": null, "privilege": 1, "grantable": true, "via": null },
+      "SELECT ON s.t",
+      null
+    ],
+    "memberOf": [ { "role": { "name": "readers", "host": null }, "admin": "WITH ADMIN OPTION" }, { "role": "readers" } ]
+  }`);
+  const detail = readAccountDetail(raw, asked);
+  // The joined object as it came; nothing of the extra fields is kept.
+  expect(detail?.privileges[0]).toEqual({ scope: "table", object: "a.b.c", column: null, privilege: "SELECT", grantable: false, via: null });
+  expect(Object.keys(detail?.privileges[0] ?? {}).sort()).toEqual(["column", "grantable", "object", "privilege", "scope", "via"]);
+  // A grantable or via that is not what the wire type says is unknown, never "No" or "Direct grant".
+  expect(detail?.privileges[1]).toMatchObject({ grantable: null, via: "" });
+  expect(detail?.privileges[2]).toMatchObject({ grantable: true, via: "" });
+  expect(flagLabel(null)).toBe(S.unknownValue);
+  expect(viaLabel("")).toBe(S.unknownValue);
+  expect(viaLabel("")).not.toBe(S.directGrant);
+  // Six rows could not be read: an object, a column, a scope or a privilege of the wrong type, a text, a null.
+  expect(detail?.privileges).toHaveLength(3);
+  expect(detail?.privilegesUnreadable).toBe(6);
+  // Memberships: an admin option that is not a boolean is unknown; a role that is not an identity is counted.
+  expect(detail?.memberOf).toEqual([{ role: { name: "readers", host: null }, admin: null }]);
+  expect(detail?.memberOfUnreadable).toBe(1);
+});
+
+test("memberships are kept as the backends send them: more than 5,000 each way, all reachable", () => {
+  const asked = { name: "big", host: null };
+  const grants = Array.from({ length: 12_000 }, (_, i) => ({ role: { name: `m${i}`, host: null }, admin: false }));
+  const detail = readAccountDetail({ account: asked, members: grants }, asked);
+  expect(detail?.members).toHaveLength(12_000);
+  expect(detail?.membersCut).toBe(false);
+  expect(MAX_ROLE_GRANTS).toBe(MAX_ACCOUNTS);
+});
+
+test("filter_privileges runs over every row, by scope and by text, never across two fields", () => {
+  const rows = [
+    priv("global", null, "PROCESS"),
+    priv("table", "shop.orders", "SELECT"),
+    priv("column", "shop.orders", "UPDATE", { column: "total" }),
+    priv("table", "Sales.leads", "INSERT"),
+    ...Array.from({ length: 4996 }, (_, i) => priv("table", `bulk.t${i}`, "SELECT")),
+  ];
+  expect(filterPrivileges(rows, null, "")).toHaveLength(5000);
+  expect(filterPrivileges(rows, "global", "")).toEqual([rows[0]]);
+  // Case ignored, surrounding spaces dropped; the object, the column and the privilege are searched.
+  expect(filterPrivileges(rows, null, "  TOTAL ")).toEqual([rows[2]]);
+  expect(filterPrivileges(rows, null, "sales")).toEqual([rows[3]]);
+  expect(filterPrivileges(rows, "column", "orders")).toEqual([rows[2]]);
+  // The last row of 5,000 is found: the filter is not limited to the rows drawn.
+  expect(filterPrivileges(rows, null, "bulk.t4995")).toEqual([rows[4999]]);
+  // "ordersupdate" would only match across the object and the privilege: no.
+  expect(filterPrivileges(rows, null, "ordersupdate")).toEqual([]);
+  expect(filterPrivileges(rows, null, "salesleads")).toEqual([]);
+});
+
+test("filter_privileges finds a name typed as the tab shows it: DOMAIN\\\\user, an escaped hidden character", () => {
+  const rows = [priv("table", "DOMAIN\\user.t", "SELECT"), priv("table", "s.\u202Eelbat", "SELECT"), priv("table", "x.y", "SELECT")];
+  // As shown (backslash doubled) and as sent (one backslash): both find it.
+  expect(filterPrivileges(rows, null, label("DOMAIN\\user"))).toEqual([rows[0]]);
+  expect(filterPrivileges(rows, null, "domain\\user")).toEqual([rows[0]]);
+  expect(filterPrivileges(rows, null, "\\xe2\\x80\\xae")).toEqual([rows[1]]);
+});
+
+test("search texts are built once per detail: a keystroke costs one pass, not a rebuild of every row", () => {
+  const rows = Array.from({ length: 5000 }, (_, i) => priv("table", `schema_${i % 50}.table_${i}`, "SELECT", { column: i % 7 === 0 ? `c${i}` : null }));
+  const first = privilegeSearchTexts(rows);
+  expect(first).toHaveLength(5000);
+  // The same list gives the same texts, not new ones.
+  expect(privilegeSearchTexts(rows)).toBe(first);
+  const lower = vi.spyOn(String.prototype, "toLowerCase");
+  try {
+    for (const typed of ["t", "ta", "tab", "tabl", "table_4", "table_49", "select", "c7"]) filterPrivileges(rows, null, typed);
+    // One lower-casing per keystroke (the typed text), none per row.
+    expect(lower).toHaveBeenCalledTimes(8);
+  } finally {
+    lower.mockRestore();
+  }
+  // Another detail (another list) has texts of its own.
+  expect(privilegeSearchTexts([...rows])).not.toBe(first);
+});
+
+test("server_flavor and bypass notes: what the Privileges tab says the list does not cover", () => {
+  expect(serverFlavor("postgres", "16.4")).toBe("postgres");
+  expect(serverFlavor("mySql", "8.4.3")).toBe("mysql");
+  expect(serverFlavor("mySql", "11.4.4-MariaDB-ubu2404")).toBe("mariadb");
+  expect(serverFlavor("mySql", null)).toBe("mysql");
+  expect(serverFlavor("sqlite", "3")).toBeNull();
+  expect(serverFlavor(undefined, undefined)).toBeNull();
+  const attrs = (pairs: [string, string | null][]) => pairs.map(([key, value]) => ({ key, value }));
+  expect(bypassNotes(attrs([["superuser", "true"], ["bypassRls", "true"], ["replication", "true"]]))).toEqual([
+    S.bypass.superuser,
+    S.bypass.bypassRls,
+    S.bypass.replication,
+  ]);
+  expect(bypassNotes(attrs([["replication", "true"], ["superuser", "false"], ["createRole", "true"]]))).toEqual([S.bypass.replication]);
+  // Only the exact "true": not "TRUE", not "yes", not a MySQL attribute of the same spirit.
+  expect(bypassNotes(attrs([["superuser", "TRUE"], ["bypassRls", "yes"], ["locked", "true"]]))).toEqual([]);
+});
+
+test("privilege_sections: grouped by scope in the tab's order, unknown scopes after, a section for what a limitation hides", () => {
+  const rows = [
+    priv("routine", "shop.p()", "EXECUTE"),
+    priv("galaxy", "x", "WARP"),
+    priv("table", "shop.a", "SELECT"),
+    priv("database", "shop", "CONNECT"),
+    priv("table", "shop.b", "SELECT"),
+    priv("constructor", "y", "Z"),
+  ];
+  const sections = privilegeSections(rows, ["globalPrivilegesHidden", "rolesHidden"]);
+  expect(sections.map((s) => [s.scope, s.rows.length, s.notes])).toEqual([
+    // MariaDB role: no Global row, and the section says why.
+    ["global", 0, ["globalPrivilegesHidden"]],
+    ["database", 1, []],
+    ["table", 2, []],
+    ["routine", 1, []],
+    ["galaxy", 1, []],
+    ["constructor", 1, []],
+  ]);
+  // Rows keep their order inside a scope.
+  expect(sections[2].rows.map((r) => r.object)).toEqual(["shop.a", "shop.b"]);
+  // Routines that may not be read: the Routine section says so even when it has rows.
+  expect(privilegeSections(rows, ["routinesHidden"]).find((s) => s.scope === "routine")?.notes).toEqual(["routinesHidden"]);
+  // One scope chosen: the other sections and their notes go.
+  expect(privilegeSections([rows[2]], ["globalPrivilegesHidden"], "table").map((s) => s.scope)).toEqual(["table"]);
+  expect(privilegeSections([], ["globalPrivilegesHidden"], "global").map((s) => s.scope)).toEqual(["global"]);
+  // The scope filter offers the scopes with rows or with a note, with their counts.
+  expect(scopeChoices(rows, ["globalPrivilegesHidden"]).slice(0, 3)).toEqual([
+    { scope: "global", count: 0 },
+    { scope: "database", count: 1 },
+    { scope: "table", count: 2 },
+  ]);
+});
+
+test("limitations_go_to_the_tab_they_affect, and an unknown one is kept by its key", () => {
+  const all = ["ownAccountOnly", "rolesHidden", "routinesHidden", "globalPrivilegesHidden", "privilegesHidden", "__proto__", "constructor"];
+  expect(limitationsOf("general", all)).toEqual(["ownAccountOnly"]);
+  expect(limitationsOf("privileges", all)).toEqual(["ownAccountOnly", "routinesHidden", "globalPrivilegesHidden"]);
+  expect(limitationsOf("roles", all)).toEqual(["rolesHidden"]);
+  expect(unknownLimitations(all)).toEqual(["privilegesHidden", "__proto__", "constructor"]);
+  expect(limitationNote("globalPrivilegesHidden")).toBe(S.limitation.globalPrivilegesHidden);
+  expect(limitationNote("__proto__")).toBe(S.limitationOther("__proto__"));
+});
+
+test("scope and via are words, an unknown one shown as it came, never an inherited property", () => {
+  expect(scopeLabel("table")).toBe(S.scope.table);
+  expect(scopeLabel("galaxy")).toBe("galaxy");
+  expect(scopeLabel("constructor")).toBe("constructor");
+  expect(scopeLabel("__proto__")).toBe("__proto__");
+  expect(scopeLabel("")).toBe(S.unknownScope);
+  // The server's text: hidden characters written out, backslashes doubled (as every name here).
+  expect(scopeLabel("\u202Eelbat")).toBe("\\xe2\\x80\\xaeelbat");
+  expect(scopeLabel("a\\b")).toBe("a\\\\b");
+  // Direct, owner and PUBLIC are three different words.
+  expect(new Set([viaLabel(null), viaLabel("owner"), viaLabel("public")]).size).toBe(3);
+  expect(viaLabel(null)).toBe(S.directGrant);
+  expect(viaLabel("owner")).toBe(S.via.owner);
+  expect(viaLabel("public")).toBe(S.via.public);
+  expect(viaLabel("toString")).toBe("toString");
+  expect(viaLabel("role")).toBe("role");
+});
+
+test("account_index finds an account by both parts exactly, in a large list", () => {
+  const list = [
+    account("readers", "%", { kind: "user" }),
+    account("readers", null, { kind: "role" }),
+    account("App", "%"),
+    account("app", "%", { locked: true }),
+    ...Array.from({ length: 100_000 }, (_, i) => account(`u${i}`, "%")),
+  ];
+  const find = accountIndex(list);
+  expect(find({ name: "readers", host: "%" })?.kind).toBe("user");
+  expect(find({ name: "readers", host: null })?.kind).toBe("role");
+  expect(find({ name: "readers", host: "" })).toBeUndefined();
+  expect(find({ name: "app", host: "%" })?.locked).toBe(true);
+  expect(find({ name: "u99999", host: "%" })).toBe(list[list.length - 1]);
+  expect(find({ name: "constructor", host: null })).toBeUndefined();
 });

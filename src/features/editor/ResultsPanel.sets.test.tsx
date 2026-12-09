@@ -127,3 +127,20 @@ test("the sets sent before an error are shown with it, and said to be", async ()
   expect(screen.getByTestId("grid")).toHaveAttribute("data-first", "b");
   header(strings.query.setHeader(2, 2, 0, 2, 5, null, true));
 });
+
+// SQL Server (#329): one element of a run is a whole GO batch, many lines long. A batch with
+// three SELECTs is one statement with `result` + two `more`; the tab labels never carry its
+// text (always one short line), and Message shows the batch once, above its line.
+test("a GO batch with three SELECTs is one statement: three one-line tabs, the batch's text in Message only", async () => {
+  const batch = "DECLARE @x int = 1;\nSELECT @x AS a;\nSELECT 2 AS b\nSELECT 3 AS c";
+  render(<ResultsPanel dialect="sqlServer" run={runOf([batch], [outcome([rs(1, "a"), rs(1, "b"), rs(1, "c")])])} />);
+  const sets = screen.getByRole("tablist", { name: strings.query.resultSetsLabel });
+  expect(within(sets).getAllByRole("tab").map((t) => t.textContent)).toEqual([1, 2, 3].map((n) => strings.query.resultTab(n)));
+  expect(screen.queryByText(/DECLARE/)).toBeNull();
+  await userEvent.click(tab(strings.query.resultTab(3)));
+  expect(screen.getByTestId("grid")).toHaveAttribute("data-first", "c");
+  header(strings.query.setHeader(3, 3, 0, 1, 5, null, false));
+  await userEvent.click(tab(strings.query.messageTab));
+  expect(screen.getByText(/DECLARE @x int = 1;/).textContent).toBe(batch);
+  header(strings.query.statementSets(1, 3, 3, 5, null));
+});

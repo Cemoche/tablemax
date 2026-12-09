@@ -503,6 +503,13 @@ function scan(sql: string, dialect: Dialect, initialDelimiter: string): ScanResu
   const out: Statement[] = [];
   const mysql = dialect === "mySql";
   const pg = dialect === "postgres";
+  // ClickHouse: see `tokenize`. `INSERT … FORMAT <name>` is followed by raw DATA (the rest of
+  // the text, `;` included): it is never split (Task 4 owns what safe mode does with it).
+  const ch = dialect === "clickHouse";
+  let firstWord = "";
+  let prevWord = "";
+  let parens = 0;
+  let sawQuery = false;
   const n = sql.length;
   let delimiter = mysql ? initialDelimiter : ";";
   let segStart = 0;
@@ -519,6 +526,10 @@ function scan(sql: string, dialect: Dialect, initialDelimiter: string): ScanResu
       if (b > a) out.push({ text: sql.slice(a, b), from: a, to: b });
     }
     hasCode = false;
+    firstWord = "";
+    prevWord = "";
+    parens = 0;
+    sawQuery = false;
     compound = new Compound(dialect);
   };
 
@@ -570,7 +581,7 @@ function scan(sql: string, dialect: Dialect, initialDelimiter: string): ScanResu
       }
     } else if (c === "-" && next === "-" && (!mysql || i + 2 >= n || isWs(sql[i + 2]))) {
       i = skipLine(i + 2);
-    } else if (c === "#" && mysql) {
+    } else if (c === "#" && (mysql || (ch && (next === " " || next === "!" || i + 1 >= n)))) {
       i = skipLine(i + 1);
     } else if (c === "/" && next === "*") {
       // MySQL runs the body of `/*! ... */` and `/*M! ... */`: they are code.
@@ -583,7 +594,7 @@ function scan(sql: string, dialect: Dialect, initialDelimiter: string): ScanResu
         if (sql[i] === "*" && sql[i + 1] === "/") {
           depth--;
           i += 2;
-        } else if (pg && sql[i] === "/" && sql[i + 1] === "*") {
+        } else if ((pg || ch) && sql[i] === "/" && sql[i + 1] === "*") {
           depth++;
           i += 2;
         } else i++;
@@ -593,11 +604,11 @@ function scan(sql: string, dialect: Dialect, initialDelimiter: string): ScanResu
       i++;
       // Doubled quotes ('' "" ``) close and reopen, so they need no special case.
       while (i < n && sql[i] !== c) {
-        i += mysql && sql[i] === "\\" && c !== "`" ? 2 : 1;
+        i += ((mysql && c !== "`") || ch) && sql[i] === "\\" ? 2 : 1;
       }
       i++;
       feed({ kind: "lit" });
-    } else if (c === "$" && pg && (i === 0 || (!isTagChar(sql[i - 1]) && sql[i - 1] !== "$"))) {
+    } else if (c === "$" && (pg || ch) && (i === 0 || (!isTagChar(sql[i - 1]) && sql[i - 1] !== "$"))) {
       hasCode = true;
       let j = i + 1;
       if (j < n && isTagStart(sql[j])) {
@@ -616,10 +627,26 @@ function scan(sql: string, dialect: Dialect, initialDelimiter: string): ScanResu
       hasCode = true;
       let j = i + 1;
       while (j < n && isWordChar(sql[j]) && !(delimiter !== ";" && sql.startsWith(delimiter, j))) j++;
-      feed({ kind: "word", up: sql.slice(i, j).toUpperCase() });
+      const up = sql.slice(i, j).toUpperCase();
+      feed({ kind: "word", up });
       i = j;
+      if (ch) {
+        if (firstWord === "") firstWord = up;
+        // `INSERT … FORMAT <name>` outside parentheses is followed by DATA. Not data: `INTO format`
+        // and `db.format` (names), a FORMAT after a SELECT / WITH / VALUES (an output clause or an
+        // alias), and `FORMAT Values (…)`, which ends at its `;` like VALUES (the server would
+        // otherwise drop what follows).
+        if (firstWord === "INSERT" && prevWord === "FORMAT" && parens === 0 && !sawQuery && up !== "VALUES") i = n;
+        if (parens === 0 && (up === "SELECT" || up === "WITH" || up === "VALUES")) sawQuery = true;
+        prevWord = up === "FORMAT" && ["INTO", "TABLE", "FUNCTION", "."].includes(prevWord) ? "" : up;
+      }
     } else {
       hasCode = true;
+      if (ch) {
+        if (c === "(") parens++;
+        else if (c === ")" && parens > 0) parens--;
+        prevWord = c === "." ? "." : "";
+      }
       feed({ kind: "punct", ch: c });
       i++;
     }

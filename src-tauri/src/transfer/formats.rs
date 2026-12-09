@@ -636,25 +636,48 @@ impl JsonArrayWriter {
 // ---------------------------------------------------------------------------------------
 
 /// What a MySQL / MariaDB file starts with, so that it reads the same wherever it is
-/// replayed. The literals of such a file always double `\` ([`sql_literal`]), which is
-/// exact when `\` escapes: the third statement takes `NO_BACKSLASH_ESCAPES` out of the
-/// replaying session's sql_mode, whatever its place in the list (no other mode changes).
-/// The first one says the file is UTF-8; the second keeps the session's sql_mode in a user
-/// variable, which [`MYSQL_FOOTER`] puts back, as mysqldump does. All are plain statements
-/// MySQL 8 and MariaDB 10 / 11 accept, and hold no backslash themselves.
-pub const MYSQL_HEADER: &str = "SET NAMES utf8mb4;\n\
-SET @__tablemax_sql_mode = @@SESSION.sql_mode;\n\
+/// replayed, as mysqldump's does. The first statement keeps what the others change in user
+/// variables, which [`MYSQL_FOOTER`] puts back: the session's sql_mode, time zone and
+/// client character sets. Then the file says it is UTF-8 (`SET NAMES utf8mb4`), that its
+/// `TIMESTAMP` values are UTC (`time_zone = '+00:00'`: the export writes them so, see
+/// `transfer::export`), and takes `NO_BACKSLASH_ESCAPES` out of the sql_mode, whatever its
+/// place in the list (no other mode changes): the literals of such a file always double
+/// `\` ([`sql_literal`]), which is exact when `\` escapes. All are plain statements MySQL 8
+/// and MariaDB 10 / 11 accept, in ASCII (any client character set reads them), with no
+/// backslash and no double quote (`ANSI_QUOTES` reads them the same).
+pub const MYSQL_HEADER: &str = "SET @__tablemax_sql_mode = @@SESSION.sql_mode, \
+@__tablemax_time_zone = @@SESSION.time_zone, \
+@__tablemax_character_set_client = @@SESSION.character_set_client, \
+@__tablemax_character_set_results = @@SESSION.character_set_results, \
+@__tablemax_collation_connection = @@SESSION.collation_connection;\n\
+SET NAMES utf8mb4;\n\
+SET SESSION time_zone = '+00:00';\n\
 SET SESSION sql_mode = TRIM(BOTH ',' FROM REPLACE(CONCAT(',', @@SESSION.sql_mode, ','), ',NO_BACKSLASH_ESCAPES,', ','));\n\n";
 
 /// What a complete MySQL / MariaDB file ends with ([`InsertWriter::footer`]): the session's
-/// sql_mode as [`MYSQL_HEADER`] found it, then the variable cleared. A replay that stops
-/// before it (an error, a cancel) leaves the session as the header made it, without
-/// `NO_BACKSLASH_ESCAPES`, the mode in which every literal of the file is exact; the footer
-/// alone (no header ran: the variable is NULL) leaves the mode as it is. Every statement
-/// of the file stays inside its literals in either mode, so whether or where it runs
-/// changes no statement of the file. No backslash in it either.
-pub const MYSQL_FOOTER: &str = "\nSET SESSION sql_mode = COALESCE(@__tablemax_sql_mode, @@SESSION.sql_mode);\n\
-SET @__tablemax_sql_mode = NULL;\n";
+/// sql_mode, time zone and client character sets as [`MYSQL_HEADER`] found them, then the
+/// variables cleared (mysqldump's `@OLD_…` pattern). A replay that stops before it (an
+/// error, a cancel) leaves the session as the header made it (UTF-8, UTC, without
+/// `NO_BACKSLASH_ESCAPES`), as a partial mysqldump file does; every literal of the file is
+/// exact in that state. The footer alone (no header ran: the variables are NULL) leaves the
+/// session as it is. Every statement of the file stays inside its literals in either
+/// backslash mode, so whether or where the footer runs changes no statement of the file. A
+/// `character_set_results` of NULL (no conversion) comes back as the header's `utf8mb4`.
+pub const MYSQL_FOOTER: &str = "\n\
+SET SESSION sql_mode = COALESCE(@__tablemax_sql_mode, @@SESSION.sql_mode);\n\
+SET SESSION time_zone = COALESCE(@__tablemax_time_zone, @@SESSION.time_zone);\n\
+SET SESSION character_set_client = COALESCE(@__tablemax_character_set_client, @@SESSION.character_set_client);\n\
+SET SESSION character_set_results = COALESCE(@__tablemax_character_set_results, @@SESSION.character_set_results);\n\
+SET SESSION collation_connection = COALESCE(@__tablemax_collation_connection, @@SESSION.collation_connection);\n\
+SET @__tablemax_sql_mode = NULL, @__tablemax_time_zone = NULL, \
+@__tablemax_character_set_client = NULL, @__tablemax_character_set_results = NULL, \
+@__tablemax_collation_connection = NULL;\n";
+
+/// `^-?[0-9]+$`: an integer written as plain digits.
+fn is_integer_digits(s: &str) -> bool {
+    let digits = s.strip_prefix('-').unwrap_or(s);
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+}
 
 /// Whether `digits` is an integer SQLite stores as INTEGER (64 bits), written canonically.
 fn is_i64_digits(digits: &str) -> bool {
@@ -683,6 +706,11 @@ fn push_text_literal(out: &mut String, d: Dialect, text: &str) -> AppResult<()> 
         Dialect::Sqlite => " || char(0) || ",
         Dialect::MySql => " '\\0' ",
         Dialect::SqlServer => " + NCHAR(0) + ",
+        // ClickHouse: its literal writes a NUL as `\0`, never raw (`sql::push_literal`).
+        Dialect::ClickHouse => {
+            push_literal(out, d, text, true);
+            return Ok(());
+        }
     };
     for (i, piece) in text.split('\0').enumerate() {
         if i > 0 {
@@ -704,10 +732,21 @@ pub fn write_sql_literal(out: &mut String, d: Dialect, v: &CellValue) -> AppResu
             // SQLite: portable to old versions. SQL Server: `bit`, no boolean literal.
             (Dialect::Sqlite | Dialect::SqlServer, true) => "1",
             (Dialect::Sqlite | Dialect::SqlServer, false) => "0",
+            // ClickHouse: `TRUE` / `FALSE` are `Bool` literals there.
+            (Dialect::ClickHouse, true) => "TRUE",
+            (Dialect::ClickHouse, false) => "FALSE",
         }),
         CellValue::Int(i) => out.push_str(&i.to_string()),
-        // NaN and the infinities have no numeric literal: their names as text, which
-        // the engines that have such values convert.
+        // ClickHouse has literals for NaN and the infinities.
+        CellValue::Float(f) if !f.is_finite() && d == Dialect::ClickHouse => {
+            out.push_str(match *f {
+                f if f.is_nan() => "nan",
+                f if f > 0.0 => "inf",
+                _ => "-inf",
+            });
+        }
+        // NaN and the infinities have no numeric literal elsewhere: their names as text,
+        // which the engines that have such values convert.
         CellValue::Float(f) if !f.is_finite() => {
             push_text_literal(out, d, &js_number_text(*f))?;
         }
@@ -718,6 +757,11 @@ pub fn write_sql_literal(out: &mut String, d: Dialect, v: &CellValue) -> AppResu
         // SQLite keeps the type of each value: a quoted integer would come back as TEXT
         // in a column without a type. Its integers are exact as bare digits.
         CellValue::BigInt(digits) if d == Dialect::Sqlite && is_i64_digits(digits) => {
+            out.push_str(digits);
+        }
+        // ClickHouse: bare digits, whatever their size (a quoted `Int128` / `UInt256` would
+        // be converted too, but the copy writes them bare and a file is the copy).
+        CellValue::BigInt(digits) if d == Dialect::ClickHouse && is_integer_digits(digits) => {
             out.push_str(digits);
         }
         // Exact digits and dates go as text literals: the column converts them, and no
@@ -736,7 +780,9 @@ pub fn write_sql_literal(out: &mut String, d: Dialect, v: &CellValue) -> AppResu
 /// for what a file must not do (below). `NULL` (an absent document field too); booleans
 /// `TRUE` / `FALSE`, `1` / `0` on SQLite and SQL Server; numbers as their digits; texts,
 /// big integers, decimals, JSON and dates through `sql::push_literal`; bytes through
-/// `dml::push_hex_literal`. `Invalid` for a cut value.
+/// `dml::push_hex_literal`. `Invalid` for a cut value. ClickHouse also writes NaN and the
+/// infinities as its own `nan`, `inf`, `-inf` and a big integer as bare digits (an
+/// `Int128` / `UInt256` keeps every digit whatever the column), like the copy.
 ///
 /// Unlike the copy and the SQL preview, which are read on the session they come from:
 /// - MySQL / MariaDB: `\` is always doubled, whatever the sql_mode of the session the
@@ -818,6 +864,18 @@ impl InsertWriter {
             open_rows: 0,
             pending: String::new(),
         })
+    }
+
+    /// PostgreSQL: every `INSERT` says `OVERRIDING SYSTEM VALUE`, so the values of a
+    /// `GENERATED ALWAYS AS IDENTITY` column are kept (without it the server refuses them).
+    /// Nothing changes on the other engines.
+    pub fn overriding_system_value(mut self) -> Self {
+        const CLAUSE: &str = " OVERRIDING SYSTEM VALUE";
+        if self.d == Dialect::Postgres && !self.head.contains(CLAUSE) {
+            let at = self.head.len() - " VALUES".len();
+            self.head.insert_str(at, CLAUSE);
+        }
+        self
     }
 
     /// What comes before the rows: [`MYSQL_HEADER`] on MySQL / MariaDB (unless a row was
@@ -929,11 +987,12 @@ mod tests {
     use crate::transfer::jobs::{JobKind, Transfers};
     use crate::value::bytes_value;
 
-    const DIALECTS: [Dialect; 4] = [
+    const DIALECTS: [Dialect; 5] = [
         Dialect::Postgres,
         Dialect::MySql,
         Dialect::Sqlite,
         Dialect::SqlServer,
+        Dialect::ClickHouse,
     ];
 
     fn text(s: &str) -> CellValue {
@@ -964,6 +1023,28 @@ mod tests {
             schema: Some("s".into()),
             name: "t".into(),
         }
+    }
+
+    #[test]
+    fn clickhouse_sql_literals() {
+        // The rows of the shared fixture hold no float NaN / infinity (JSON has none): here.
+        let ch = Dialect::ClickHouse;
+        let lit = |v: CellValue| sql_literal(ch, &v).unwrap();
+        assert_eq!(lit(CellValue::Float(f64::NAN)), "nan");
+        assert_eq!(lit(CellValue::Float(f64::INFINITY)), "inf");
+        assert_eq!(lit(CellValue::Float(f64::NEG_INFINITY)), "-inf");
+        assert_eq!(lit(CellValue::Float(-0.5)), "-0.5");
+        assert_eq!(lit(CellValue::Bool(true)), "TRUE");
+        assert_eq!(lit(CellValue::Null), "NULL");
+        let min_i128 = "-170141183460469231731687303715884105728";
+        assert_eq!(lit(CellValue::BigInt(min_i128.into())), min_i128);
+        assert_eq!(lit(CellValue::BigInt("1e5".into())), "'1e5'");
+        assert_eq!(lit(CellValue::BigInt("-".into())), "'-'");
+        // A NUL is never raw: `\0` inside the one literal.
+        assert_eq!(lit(CellValue::Text("a\0it's\\".into())), r"'a\0it\'s\\'");
+        assert_eq!(lit(CellValue::Decimal("1.50".into())), "'1.50'");
+        let mut w = InsertWriter::new(ch, &table(), &names(&["a`b"]), 1).unwrap();
+        assert!(!w.prelude(false, None).contains("SET"));
     }
 
     fn assert_cut(e: AppError) {
@@ -1500,24 +1581,39 @@ mod tests {
 
     #[test]
     fn sql_literals_per_dialect() {
-        // PostgreSQL, MySQL (backslash escapes on), SQLite, SQL Server.
-        let cases: &[(CellValue, [&str; 4])] = &[
-            (CellValue::Null, ["NULL"; 4]),
-            (CellValue::Bool(true), ["TRUE", "TRUE", "1", "1"]),
-            (CellValue::Bool(false), ["FALSE", "FALSE", "0", "0"]),
-            (CellValue::Int(-5), ["-5"; 4]),
-            (CellValue::Float(0.5), ["0.5"; 4]),
-            (CellValue::Float(1e21), ["1e+21"; 4]),
+        // PostgreSQL, MySQL (backslash escapes on), SQLite, SQL Server, ClickHouse.
+        let cases: &[(CellValue, [&str; 5])] = &[
+            (CellValue::Null, ["NULL"; 5]),
+            (CellValue::Bool(true), ["TRUE", "TRUE", "1", "1", "TRUE"]),
+            (
+                CellValue::Bool(false),
+                ["FALSE", "FALSE", "0", "0", "FALSE"],
+            ),
+            (CellValue::Int(-5), ["-5"; 5]),
+            (CellValue::Float(0.5), ["0.5"; 5]),
+            (CellValue::Float(1e21), ["1e+21"; 5]),
             (
                 CellValue::Float(f64::NAN),
-                ["'NaN'", "'NaN'", "'NaN'", "N'NaN'"],
+                ["'NaN'", "'NaN'", "'NaN'", "N'NaN'", "nan"],
             ),
             (
                 CellValue::Float(f64::NEG_INFINITY),
-                ["'-Infinity'", "'-Infinity'", "'-Infinity'", "N'-Infinity'"],
+                [
+                    "'-Infinity'",
+                    "'-Infinity'",
+                    "'-Infinity'",
+                    "N'-Infinity'",
+                    "-inf",
+                ],
             ),
-            (text("it's"), ["'it''s'", "'it''s'", "'it''s'", "N'it''s'"]),
-            (text(r"a\b"), [r"E'a\\b'", r"'a\\b'", r"'a\b'", r"N'a\b'"]),
+            (
+                text("it's"),
+                ["'it''s'", "'it''s'", "'it''s'", "N'it''s'", r"'it\'s'"],
+            ),
+            (
+                text(r"a\b"),
+                [r"E'a\\b'", r"'a\\b'", r"'a\b'", r"N'a\b'", r"'a\\b'"],
+            ),
             (
                 text(r"\'); DROP TABLE t; --"),
                 [
@@ -1525,9 +1621,10 @@ mod tests {
                     r"'\\''); DROP TABLE t; --'",
                     r"'\''); DROP TABLE t; --'",
                     r"N'\''); DROP TABLE t; --'",
+                    r"'\\\'); DROP TABLE t; --'",
                 ],
             ),
-            (text(""), ["''", "''", "''", "N''"]),
+            (text(""), ["''", "''", "''", "N''", "''"]),
             (
                 CellValue::BigInt("9007199254740993".into()),
                 [
@@ -1535,6 +1632,7 @@ mod tests {
                     "'9007199254740993'",
                     "9007199254740993",
                     "N'9007199254740993'",
+                    "9007199254740993",
                 ],
             ),
             (
@@ -1544,11 +1642,12 @@ mod tests {
                     "'18446744073709551615'",
                     "'18446744073709551615'",
                     "N'18446744073709551615'",
+                    "18446744073709551615",
                 ],
             ),
             (
                 CellValue::Decimal("1.50".into()),
-                ["'1.50'", "'1.50'", "'1.50'", "N'1.50'"],
+                ["'1.50'", "'1.50'", "'1.50'", "N'1.50'", "'1.50'"],
             ),
             (
                 CellValue::Json(r#"{"a":"it's"}"#.into()),
@@ -1557,6 +1656,7 @@ mod tests {
                     r#"'{"a":"it''s"}'"#,
                     r#"'{"a":"it''s"}'"#,
                     r#"N'{"a":"it''s"}'"#,
+                    r#"'{"a":"it\'s"}'"#,
                 ],
             ),
             (
@@ -1566,13 +1666,20 @@ mod tests {
                     "'2025-01-01 12:00:00'",
                     "'2025-01-01 12:00:00'",
                     "N'2025-01-01 12:00:00'",
+                    "'2025-01-01 12:00:00'",
                 ],
             ),
             (
                 bytes("dead00"),
-                [r"E'\\xdead00'", "X'dead00'", "X'dead00'", "0xdead00"],
+                [
+                    r"E'\\xdead00'",
+                    "X'dead00'",
+                    "X'dead00'",
+                    "0xdead00",
+                    "unhex('dead00')",
+                ],
             ),
-            (bytes(""), [r"E'\\x'", "X''", "X''", "0x"]),
+            (bytes(""), [r"E'\\x'", "X''", "X''", "0x", "unhex('')"]),
         ];
         for (value, want) in cases {
             for (d, want) in DIALECTS.into_iter().zip(want) {
@@ -1645,7 +1752,7 @@ mod tests {
             out.starts_with(&format!("kept{MYSQL_HEADER}{head}\n(")),
             "{out}"
         );
-        assert_eq!(out.matches("SET ").count(), 3, "the header once: {out}");
+        assert_eq!(out.matches("SET ").count(), 4, "the header once: {out}");
         // The footer follows a file that has the header, once complete.
         writer.write_end(&mut out);
         assert_eq!(writer.footer(), MYSQL_FOOTER);
@@ -1658,14 +1765,49 @@ mod tests {
         // read the same in both modes.
         assert_eq!(
             MYSQL_HEADER,
-            "SET NAMES utf8mb4;\nSET @__tablemax_sql_mode = @@SESSION.sql_mode;\nSET SESSION sql_mode = TRIM(BOTH ',' FROM REPLACE(CONCAT(',', @@SESSION.sql_mode, ','), ',NO_BACKSLASH_ESCAPES,', ','));\n\n"
+            "SET @__tablemax_sql_mode = @@SESSION.sql_mode, @__tablemax_time_zone = @@SESSION.time_zone, @__tablemax_character_set_client = @@SESSION.character_set_client, @__tablemax_character_set_results = @@SESSION.character_set_results, @__tablemax_collation_connection = @@SESSION.collation_connection;\nSET NAMES utf8mb4;\nSET SESSION time_zone = '+00:00';\nSET SESSION sql_mode = TRIM(BOTH ',' FROM REPLACE(CONCAT(',', @@SESSION.sql_mode, ','), ',NO_BACKSLASH_ESCAPES,', ','));\n\n"
         );
-        assert_eq!(
-            MYSQL_FOOTER,
-            "\nSET SESSION sql_mode = COALESCE(@__tablemax_sql_mode, @@SESSION.sql_mode);\nSET @__tablemax_sql_mode = NULL;\n"
-        );
+        // Every variable the header keeps, the footer gives back and clears.
+        for var in [
+            "sql_mode",
+            "time_zone",
+            "character_set_client",
+            "character_set_results",
+            "collation_connection",
+        ] {
+            assert!(MYSQL_HEADER.contains(&format!("@__tablemax_{var} = @@SESSION.{var}")), "{var}");
+            assert!(
+                MYSQL_FOOTER.contains(&format!(
+                    "SET SESSION {var} = COALESCE(@__tablemax_{var}, @@SESSION.{var});"
+                )),
+                "{var}"
+            );
+            assert!(MYSQL_FOOTER.contains(&format!("@__tablemax_{var} = NULL")), "{var}");
+        }
+        for text in [MYSQL_HEADER, MYSQL_FOOTER] {
+            assert!(text.is_ascii() && !text.contains('"'), "{text}");
+        }
         assert!(!MYSQL_HEADER.contains('\\'));
         assert!(!MYSQL_FOOTER.contains('\\'));
+        // OVERRIDING SYSTEM VALUE: PostgreSQL only, once, in every statement.
+        let mut pg = InsertWriter::new(Dialect::Postgres, &table(), &columns, 2)
+            .unwrap()
+            .overriding_system_value()
+            .overriding_system_value();
+        let mut out = String::new();
+        for _ in 0..3 {
+            pg.write_row(&mut out, &[text("x")]).unwrap();
+        }
+        pg.write_end(&mut out);
+        assert_eq!(
+            out,
+            "INSERT INTO \"s\".\"t\" (\"s\") OVERRIDING SYSTEM VALUE VALUES\n('x'),\n('x');\n\
+             INSERT INTO \"s\".\"t\" (\"s\") OVERRIDING SYSTEM VALUE VALUES\n('x');\n"
+        );
+        let mut lite = InsertWriter::new(Dialect::Sqlite, &table(), &columns, 1)
+            .unwrap()
+            .overriding_system_value();
+        assert!(!lite.row(&[text("x")]).unwrap().unwrap().contains("OVERRIDING"));
         // The other dialects have none.
         for d in [Dialect::Postgres, Dialect::Sqlite, Dialect::SqlServer] {
             let mut writer = InsertWriter::new(d, &table(), &columns, 1).unwrap();

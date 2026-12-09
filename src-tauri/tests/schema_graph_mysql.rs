@@ -75,14 +75,16 @@ impl Target {
             .unwrap_or_else(|e| panic!("{}: {e:?}", self.label))
     }
 
-    /// `int` as the server spells it (MariaDB keeps the display width).
+    /// `int` on both servers: MariaDB's display width (`int(11)`) is dropped, as in the
+    /// Structure view (`mysql::integer_type`, #52).
     fn int(&self) -> &'static str {
-        if self.mariadb { "int(11)" } else { "int" }
+        "int"
     }
 
-    /// The rule a foreign key reports when the statement gave none.
+    /// The rule a foreign key reads when the statement gave none: `NO ACTION` on both
+    /// servers (MariaDB reports `RESTRICT`, the same check: `mysql::fk_action`, #52).
     fn default_rule(&self) -> &'static str {
-        if self.mariadb { "RESTRICT" } else { "NO ACTION" }
+        "NO ACTION"
     }
 }
 
