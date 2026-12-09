@@ -1,0 +1,31 @@
+# Gitleaks configuration for the history scan of CI (ci.yml, Hygiene job): the default rules
+# of the pinned gitleaks release, run on every commit of a pull request or of a push to main.
+#
+# Each exception below is NARROW: one rule, one exact file, one exact fake value. Never add a
+# directory, a whole file without a value, or a disabled rule. Fake fixture FILES are pinned by
+# hash in scripts/check-no-secrets.files instead (gitleaks does not read binary files, such
+# as the encrypted TablePlus exports, at all).
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Mongo URI options unit test: a fake SSH tunnel password"
+condition = "AND"
+targetRules = ["generic-api-key"]
+paths = ['''^src-tauri/src/driver/mongo/options\.rs$''']
+regexes = ['''^s3cret-of-the-tunnel$''']
+
+[[allowlists]]
+description = "ClickHouse HTTP test: a deliberately wrong fake password (issue 358)"
+condition = "AND"
+targetRules = ["generic-api-key"]
+paths = ['''^src-tauri/tests/clickhouse_http\.rs$''']
+regexes = ['''^wrong-secret-358$''']
+
+[[allowlists]]
+description = "Old settings dialog: a keyboard shortcut, not a key (file removed since)"
+condition = "AND"
+targetRules = ["generic-api-key"]
+paths = ['''^src/features/settings/shortcuts\.ts$''']
+regexes = ['''^Mod\+Shift\+Enter$''']
