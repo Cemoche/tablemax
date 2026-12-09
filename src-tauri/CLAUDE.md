@@ -60,7 +60,10 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   (`SessionManager::open_job_session`); closing a workspace cancels its jobs first.
 - `manager.rs` — `SessionManager`: open workspaces, dedicated SQL sessions, batches,
   cancellation, secret resolution; document reads (`documents_*`) on the browse
-  connection, cancelled per collection by `documents_cancel` (same contract as `cancel`).
+  connection, cancelled per collection by `documents_cancel` (same contract as `cancel`);
+  users reads (`users_list`, `user_detail`) on the browse connection, refused by engine
+  before it is used, seen by `driver::accounts` through `AccountReads` (only the statements
+  of its `ALL_SQL`), stopped by `users_cancel` with each statement's own cancel.
 - `store.rs` — `ConnectionStore`: local SQLite `app.db` (connections without secrets).
   Migrations are appended to `MIGRATIONS` (never edited or reordered) and stay additive;
   a `user_version` higher than the build knows is left alone.

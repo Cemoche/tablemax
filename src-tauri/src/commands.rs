@@ -10,6 +10,7 @@ use tauri::{AppHandle, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 
 use crate::boards::{Board, BoardSaveOutcome, BoardSummary};
+use crate::driver::accounts::{AccountDetail, AccountList, AccountRef};
 use crate::driver::catalog::{Catalog, DbRoutine};
 use crate::driver::ddl::{AlterOp, StructureOutcome, StructurePreview};
 use crate::driver::dml::{ApplyOutcome, RowChange, RowKey};
@@ -1494,6 +1495,39 @@ pub async fn databases_list(
     workspace_id: String,
 ) -> AppResult<Vec<String>> {
     state.databases_list(&workspace_id).await
+}
+
+// ---- Users and privileges (read only) ----
+
+/// The server's accounts and roles, read on the workspace's browse connection. `Invalid`
+/// on an engine without them (SQLite, documents, keys…), before the connection is used.
+#[tauri::command]
+pub async fn users_list(
+    state: State<'_, SessionManager>,
+    workspace_id: String,
+) -> AppResult<AccountList> {
+    state.users_list(&workspace_id).await
+}
+
+/// Attributes, role memberships and privileges of `account` (`NotFound` when the server
+/// does not show it). The account is only ever a bound parameter.
+#[tauri::command]
+pub async fn user_detail(
+    state: State<'_, SessionManager>,
+    workspace_id: String,
+    account: AccountRef,
+) -> AppResult<AccountDetail> {
+    state.user_detail(&workspace_id, &account).await
+}
+
+/// Stops the workspace's `users_list` / `user_detail` in flight (`Cancelled`); nothing else
+/// on the browse connection is interrupted. `Ok` when none runs.
+#[tauri::command]
+pub async fn users_cancel(
+    state: State<'_, SessionManager>,
+    workspace_id: String,
+) -> AppResult<()> {
+    state.users_cancel(&workspace_id).await
 }
 
 /// PostgreSQL only: reconnects the workspace's browse connection to `database`; new SQL
