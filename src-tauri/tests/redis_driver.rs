@@ -123,7 +123,7 @@ async fn count_rows_per_type() {
         s.close().await.unwrap();
 
         let keys = [&string, &hash, &list, &set, &zset, &stream];
-        let mut del: Vec<&[u8]> = vec![b"DEL"];
+        let mut del: Vec<&[u8]> = vec![b"DEL".as_slice()];
         del.extend(keys.iter().map(|k| k.as_bytes()));
         run(&mut con, &del).await;
     }
