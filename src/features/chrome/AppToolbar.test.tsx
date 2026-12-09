@@ -1,4 +1,4 @@
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, onTestFinished, test, vi } from "vitest";
 import * as ipc from "../../lib/ipc";
@@ -934,4 +934,40 @@ test("the transfer center shows only once a transfer exists, on every screen, be
   rerender(<AppToolbar workspace={null} onEditConnection={() => {}} />);
   expect(screen.getByRole("button", { name: strings.transfer.centerLabel(1) })).toBeInTheDocument();
   act(() => useTransfers.setState({ transfers: [] }));
+});
+
+// ---- ER diagram tabs (plan 2026-12-08 ER diagrams, Task 8) ----
+
+test("reload_rereads_the_active_diagram", async () => {
+  const user = userEvent.setup();
+  vi.mocked(ipc.catalogGet).mockResolvedValue({ schema: "public", tables: [] });
+  const diagram = { id: "d1", kind: "diagram" as const, title: strings.diagram.tab.title("public"), schema: "public" };
+  const { view } = setup(ws({ tabs: [...ws().tabs, diagram], activeTabId: "d1", mru: ["d1", "t1", "q1"] }));
+  // The button and Ctrl+R: the sidebar (workspace id) and the active diagram tab, which reads
+  // its schema again (DiagramTab follows `reloads[tabId]`); the table tab behind it does not reload.
+  await user.click(screen.getByRole("button", { name: t.reload }));
+  expect(useChrome.getState().reloads).toEqual({ w1: 1, d1: 1 });
+  await user.keyboard("{Control>}r{/Control}");
+  expect(useChrome.getState().reloads).toEqual({ w1: 2, d1: 2 });
+  // The table tab's own reload key is not the diagram's.
+  await user.keyboard("{Alt>}r{/Alt}");
+  expect(useChrome.getState().reloads).toEqual({ w1: 2, d1: 2 });
+  // Not while the workspace is not connected (its placeholder id must not reach the backend).
+  view.unmount();
+  useChrome.setState({ reloads: {} });
+  setup(ws({ status: "disconnected", tabs: [diagram], activeTabId: "d1", mru: ["d1"] }));
+  await user.keyboard("{Control>}r{/Control}");
+  expect(useChrome.getState().reloads).toEqual({});
+  // In a split, only the focused pane's active tab: a diagram in the other pane is left alone.
+  cleanup();
+  setup(
+    ws({
+      tabs: [ws().tabs[0], { ...diagram, pane: 1 as const }],
+      activeTabId: "t1",
+      mru: ["t1", "d1"],
+      split: { direction: "right", ratio: 0.5, focused: 0, otherActiveTabId: "d1" },
+    }),
+  );
+  await user.keyboard("{Control>}r{/Control}");
+  expect(useChrome.getState().reloads).toEqual({ w1: 1, t1: 1 });
 });

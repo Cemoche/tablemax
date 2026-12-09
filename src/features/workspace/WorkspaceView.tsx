@@ -19,6 +19,7 @@ import {
 } from "../../stores/workspaces";
 import { BoardTab } from "../boards/BoardTab";
 import { RedisConsoleTab } from "../console/RedisConsoleTab";
+import { DiagramTab } from "../diagram/DiagramTab";
 import { QueryTab } from "../editor/QueryTab";
 import { TableDataTab } from "../grid/TableDataTab";
 import { KeyTab } from "../keys/KeyTab";
@@ -78,6 +79,7 @@ export function TabContent({ workspace, tab }: { workspace: Workspace; tab: Tab 
     );
   }
   if (tab.kind === "board") return <BoardTab workspace={workspace} tab={tab} />;
+  if (tab.kind === "diagram") return <DiagramTab workspace={workspace} tab={tab} />;
   // A key-value workspace (Redis): its query tab is the command console (Redis spec R20),
   // behind the experimental flag (`queryTabKind`). Without it nothing stands in: never the
   // SQL editor on a connection without SQL.
