@@ -743,6 +743,38 @@ async fn odd_names() {
     assert_eq!(db.session.list_objects(None).await.unwrap().len(), 10);
 }
 
+/// What a crafted file can repeat: each foreign key copies its table's name into the
+/// graph (the link's table, and its name), so 100 kB of schema asks for 131 MB. Every
+/// copy counts against the 32 MiB of names a read holds: refused, not built.
+#[tokio::test]
+async fn a_long_name_repeated_by_many_links_is_refused() {
+    let schema = |name_len: usize| {
+        let columns: Vec<String> = (0..1000)
+            .map(|i| format!("c{i} INT REFERENCES p (id)"))
+            .collect();
+        format!(
+            "CREATE TABLE p (id INTEGER PRIMARY KEY);
+             CREATE TABLE \"{}\" ({});",
+            "n".repeat(name_len),
+            columns.join(", ")
+        )
+    };
+    let db = db(&schema(64 << 10)).await;
+    let size = std::fs::metadata(&db.path).unwrap().len();
+    assert!(size < 400_000, "{size}");
+    let e = db.session.schema_graph(None).await.unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Invalid, "{}", e.message);
+    assert_eq!(
+        e.message,
+        "schema main has more than 33554432 bytes of names; diagrams cannot show it"
+    );
+    // The same thousand links on a name of 1 KiB fit, and are all there.
+    let db = self::db(&schema(1 << 10)).await;
+    let g = db.graph().await;
+    assert_eq!(g.links.len(), 1000);
+    assert!(g.links.iter().all(|l| l.table.len() == 1 << 10));
+}
+
 /// The CREATE statements are the one unbounded text of `sqlite_schema`: the graph is read
 /// from the pragmas, so a statement of 1 MiB is neither parsed here nor returned.
 #[tokio::test]

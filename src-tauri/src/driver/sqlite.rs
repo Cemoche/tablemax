@@ -610,9 +610,13 @@ struct GraphLimits {
     key_parts: usize,
     /// Columns of foreign keys.
     link_parts: usize,
-    /// Bytes of the names and types kept (a name may be as long as SQLite allows).
+    /// Bytes of names and types the read may hold, every copy counted: a name may be as
+    /// long as SQLite allows, and a table's name is repeated in each of its links and
+    /// keys ([`GraphReader::charge`]).
     text_bytes: usize,
-    /// SQLite has no statement timeout: the read checks this between rows.
+    /// SQLite has no statement timeout, and the session sets no limit of its own that
+    /// could be stricter: the read checks this before each statement and at each row
+    /// ([`GraphReader::check_time`]).
     time: Duration,
 }
 
@@ -645,7 +649,8 @@ struct GraphRawColumn {
 }
 
 struct GraphRawTable {
-    name: String,
+    /// Shared with the index of the tables by name: one allocation.
+    name: Arc<str>,
     is_virtual: bool,
     without_rowid: bool,
     columns: Vec<GraphRawColumn>,
@@ -703,7 +708,11 @@ impl<'a> GraphReader<'a> {
         )
     }
 
-    /// Called before each statement and for each row.
+    /// Called before each statement and at each row. Nothing more is needed inside a
+    /// statement: none of them reads table data, a step only walks the schema SQLite
+    /// already holds in memory, and the wait on a file locked by another program is the
+    /// connection's busy timeout. A statement that would still hang is stopped by the
+    /// interrupt (`canceller()`), as for every other read of this driver.
     fn check_time(&self) -> AppResult<()> {
         if Instant::now() >= self.deadline {
             return Err(AppError::new(
@@ -718,13 +727,25 @@ impl<'a> GraphReader<'a> {
         Ok(())
     }
 
-    /// An owned copy of a name the graph keeps, counted against the text limit.
+    /// Counts `bytes` of text against the limit, BEFORE they are allocated: an owned copy
+    /// read from the file ([`Self::keep`]), and every further copy this read or the
+    /// builder makes of one (the table's name in each link and key, a link's name, a key
+    /// spelled again). So what the read holds never passes the limit, whatever the file
+    /// repeats.
+    fn charge(&mut self, bytes: usize) -> AppResult<()> {
+        match self.text_left.checked_sub(bytes) {
+            Some(left) => {
+                self.text_left = left;
+                Ok(())
+            }
+            None => Err(self.too_large("bytes of names", self.limits.text_bytes)),
+        }
+    }
+
+    /// An owned copy of a name the graph keeps.
     fn keep(&mut self, v: ValueRef<'_>) -> AppResult<String> {
         let text = graph_text(v);
-        match self.text_left.checked_sub(text.len()) {
-            Some(left) => self.text_left = left,
-            None => return Err(self.too_large("bytes of names", self.limits.text_bytes)),
-        }
+        self.charge(text.len())?;
         Ok(text.into_owned())
     }
 
@@ -832,7 +853,7 @@ impl<'a> GraphReader<'a> {
                 let name = r.keep(row.get_ref(0).map_err(map_err)?)?;
                 let is_virtual = graph_text(row.get_ref(1).map_err(map_err)?) == "virtual";
                 tables.push(GraphRawTable {
-                    name,
+                    name: name.into(),
                     is_virtual,
                     without_rowid: row.get(2).map_err(map_err)?,
                     columns: Vec::new(),
@@ -842,14 +863,14 @@ impl<'a> GraphReader<'a> {
         )?;
         // Rows of the grouped statements name their table: its place in `tables`. A row of
         // a table that is not there (created since by another connection) is left out.
-        let by_name: HashMap<String, usize> = tables
+        let by_name: HashMap<Arc<str>, usize> = tables
             .iter()
             .enumerate()
             .map(|(i, t)| (t.name.clone(), i))
             .collect();
         let at = |row: &rusqlite::Row<'_>| -> AppResult<Option<usize>> {
             let name = graph_text(row.get_ref(0).map_err(map_err)?);
-            Ok(by_name.get(name.as_ref()).copied())
+            Ok(by_name.get(&*name).copied())
         };
 
         let mut columns = 0usize;
@@ -873,10 +894,13 @@ impl<'a> GraphReader<'a> {
                     columns += read.len();
                     t.columns = read;
                 }
-                Err(message) => notes.push(GraphNote::ColumnsUnreadable {
-                    table: t.name.clone(),
-                    message,
-                }),
+                Err(message) => {
+                    self.charge(t.name.len() + message.len())?;
+                    notes.push(GraphNote::ColumnsUnreadable {
+                        table: t.name.to_string(),
+                        message,
+                    });
+                }
             }
         }
 
@@ -931,42 +955,66 @@ impl<'a> GraphReader<'a> {
         )?;
         self.check_time()?;
 
+        // From here on names are only copied: each copy is charged before it is made.
+        let bytes = |names: &[String]| names.iter().map(String::len).sum::<usize>();
+        // The longest primary key: what a reference written without columns may copy.
+        let longest_key = tables
+            .iter()
+            .map(|t| {
+                let key = t.columns.iter().filter(|c| c.pk > 0);
+                key.map(|c| c.name.len()).sum::<usize>()
+            })
+            .max()
+            .unwrap_or(0);
+
         // Identifiers compare without ASCII case in SQLite: a reference written in
         // another case than its table resolves.
         let mut b = GraphBuilder::new(schema, true);
         for ((i, _), mut parts) in keys {
             parts.sort_by_key(|p| p.0);
             if let Some(columns) = parts.into_iter().map(|p| p.1).collect::<Option<Vec<_>>>() {
+                // The builder holds the table's name with each key, and spells the key
+                // again as the table does.
+                self.charge(tables[i].name.len() + bytes(&columns))?;
                 b.key(&tables[i].name, false, columns);
             }
         }
         for ((i, _), mut l) in links {
             l.parts.sort_by_key(|p| p.0);
             let implicit = l.parts.iter().any(|p| p.2.is_none());
-            let mut link = GraphLink {
-                // SQLite keeps no name for a foreign key: the builder names it.
-                name: String::new(),
-                table: tables[i].name.clone(),
-                columns: Vec::with_capacity(l.parts.len()),
+            let table = &tables[i].name;
+            let (mut columns, mut ref_columns) = (Vec::with_capacity(l.parts.len()), Vec::new());
+            for (_, from, to) in l.parts {
+                columns.push(from);
+                if let (false, Some(to)) = (implicit, to) {
+                    ref_columns.push(to);
+                }
+            }
+            // SQLite keeps no name for a foreign key: `<table>_<columns>_fkey`, as in
+            // `table_info`. Each link holds its table's name twice (`table` and this
+            // name), which a long name with many foreign keys multiplies.
+            let name_len = table.len() + 1 + bytes(&columns) + columns.len().saturating_sub(1) + 5;
+            self.charge(table.len() + name_len)?;
+            // `REFERENCES parent` without columns: left empty, the builder copies the
+            // parent's primary key (unknown when the parent does not exist).
+            if implicit {
+                self.charge(longest_key)?;
+            }
+            let name = format!("{table}_{}_fkey", columns.join("_"));
+            debug_assert_eq!(name.len(), name_len);
+            b.link(GraphLink {
+                name,
+                table: table.to_string(),
+                columns,
                 // A foreign key never leaves its database file.
                 ref_schema: None,
                 ref_table: l.ref_table,
-                ref_columns: Vec::new(),
+                ref_columns,
                 on_update: l.on_update,
                 on_delete: l.on_delete,
-            };
-            for (_, from, to) in l.parts {
-                link.columns.push(from);
-                // `REFERENCES parent` without columns: left empty, the builder takes
-                // the parent's primary key (unknown when the parent does not exist).
-                if let (false, Some(to)) = (implicit, to) {
-                    link.ref_columns.push(to);
-                }
-            }
-            b.link(link);
+            });
         }
         for mut t in tables {
-            b.table(&t.name);
             t.columns.sort_by_key(|c| c.cid);
             let mut pk: Vec<(i64, &str)> = t
                 .columns
@@ -975,18 +1023,27 @@ impl<'a> GraphReader<'a> {
                 .map(|c| (c.pk, c.name.as_str()))
                 .collect();
             pk.sort();
+            // The graph's own copy of the table's name; the key's copy of its columns,
+            // and what the builder holds with a key (as above).
+            let key_bytes: usize = pk.iter().map(|(_, n)| n.len()).sum();
+            self.charge(t.name.len())?;
+            if !pk.is_empty() {
+                self.charge(t.name.len() + 2 * key_bytes)?;
+            }
             let primary_key: Vec<String> = pk.into_iter().map(|(_, n)| n.to_string()).collect();
+            b.table(&t.name);
             // As in `table_info`: `INTEGER PRIMARY KEY` on a rowid table is the rowid
             // (never NULL), and WITHOUT ROWID tables enforce NOT NULL on their key.
             let rowid_alias = !t.is_virtual && !t.without_rowid && primary_key.len() == 1;
-            for c in &t.columns {
+            // Moved, not copied: charged when read.
+            for c in t.columns {
                 let alias = rowid_alias && c.pk == 1 && c.type_name.eq_ignore_ascii_case("INTEGER");
                 let not_null = c.not_null || alias || (t.without_rowid && c.pk > 0);
                 b.column(
                     &t.name,
                     GraphColumn {
-                        name: c.name.clone(),
-                        type_name: c.type_name.clone(),
+                        name: c.name,
+                        type_name: c.type_name,
                         nullable: !not_null,
                     },
                 );
@@ -1526,27 +1583,156 @@ mod tests {
         );
     }
 
-    #[test]
-    fn graph_names_count_against_the_text_limit() {
-        let c = Connection::open_in_memory().unwrap();
-        let long = "n".repeat(10_000);
-        c.execute_batch(&format!("CREATE TABLE t (\"{long}\" INT)"))
+    /// The graph of `c` under `limits`, and the bytes of text the read charged.
+    fn charged_graph(c: &Connection, limits: GraphLimits) -> (AppResult<SchemaGraph>, usize) {
+        let mut r = GraphReader::new(c, "main", limits, Instant::now() + limits.time);
+        let g = r.count().and_then(|_| r.graph());
+        (g, limits.text_bytes - r.text_left)
+    }
+
+    /// Bytes of every name and type a graph holds.
+    fn graph_bytes(g: &SchemaGraph) -> usize {
+        let sum = |names: &[String]| names.iter().map(String::len).sum::<usize>();
+        let tables: usize = g
+            .tables
+            .iter()
+            .map(|t| {
+                let columns: usize = t
+                    .columns
+                    .iter()
+                    .map(|c| c.name.len() + c.type_name.len())
+                    .sum();
+                let unique: usize = t.unique_keys.iter().flatten().map(String::len).sum();
+                t.name.len() + columns + sum(&t.primary_key) + unique
+            })
+            .sum();
+        let links: usize = g
+            .links
+            .iter()
+            .map(|l| {
+                l.name.len()
+                    + l.table.len()
+                    + l.ref_table.len()
+                    + sum(&l.columns)
+                    + sum(&l.ref_columns)
+                    + l.on_update.len()
+                    + l.on_delete.len()
+            })
+            .sum();
+        // As the frontend receives them: every string of a note, whatever its kind.
+        let notes = serde_json::to_value(&g.notes).unwrap();
+        let notes: usize = notes
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|n| n.as_object().unwrap().iter())
+            .filter(|(field, _)| field.as_str() != "kind")
+            .filter_map(|(_, v)| v.as_str())
+            .map(str::len)
+            .sum();
+        tables + links + notes
+    }
+
+    /// One table named by `name_len` bytes with `fks` foreign keys to `p`, half of them
+    /// written without the parent's columns: a few bytes of schema per link, each of
+    /// which repeats the table's name twice in the graph. And a virtual table whose
+    /// module is missing (a note). In a file, opened again: the schema is read from it.
+    fn repeated_name_db(name_len: usize, fks: usize) -> (tempfile::TempDir, Connection) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("repeated.db");
+        let name = "n".repeat(name_len);
+        let columns: Vec<String> = (0..fks)
+            .map(|i| match i % 2 {
+                0 => format!("c{i} INT REFERENCES p (id)"),
+                _ => format!("c{i} INT REFERENCES P"),
+            })
+            .collect();
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(&format!(
+                "CREATE TABLE p (id INTEGER PRIMARY KEY, label TEXT);
+                 CREATE TABLE \"{name}\" ({}, UNIQUE (c1, c0));
+                 PRAGMA writable_schema = ON;
+                 INSERT INTO sqlite_schema (type, name, tbl_name, rootpage, sql) VALUES
+                   ('table', 'vt', 'vt', 0, 'CREATE VIRTUAL TABLE vt USING nosuchmodule()');",
+                columns.join(", ")
+            ))
             .unwrap();
+        (dir, Connection::open(&path).unwrap())
+    }
+
+    /// Every byte of a name the graph holds was charged before it was allocated, the
+    /// repeated ones included: the charge is at least what the graph holds, and it is the
+    /// charge that the limit refuses.
+    #[test]
+    fn graph_charges_every_copy_of_a_name() {
         let all = GraphLimits::current();
-        // Kept: "t", the column name, "INT".
-        let fits = GraphLimits {
-            text_bytes: 10_004,
-            ..all
-        };
-        assert_eq!(graph_of(&c, fits).unwrap().tables[0].columns[0].name, long);
-        let over = GraphLimits {
-            text_bytes: 10_003,
-            ..all
-        };
-        let e = graph_of(&c, over).unwrap_err();
+        let (_dir, repeated) = repeated_name_db(4096, 100);
+        for c in [&graph_db(), &repeated] {
+            let (g, charged) = charged_graph(c, all);
+            let g = g.unwrap();
+            assert!(
+                charged >= graph_bytes(&g),
+                "{charged} charged for {} bytes",
+                graph_bytes(&g)
+            );
+            // Exactly the charge passes, one byte less is refused.
+            let fits = GraphLimits {
+                text_bytes: charged,
+                ..all
+            };
+            let (again, same) = charged_graph(c, fits);
+            assert_eq!((again.unwrap(), same), (g, charged));
+            let short = GraphLimits {
+                text_bytes: charged - 1,
+                ..all
+            };
+            let (refused, held) = charged_graph(c, short);
+            let e = refused.unwrap_err();
+            assert_eq!(e.kind, ErrorKind::Invalid, "{}", e.message);
+            assert!(e.message.contains("bytes of names"), "{}", e.message);
+            // The error names the limit, never a name of the file.
+            assert!(e.message.len() < 200, "{}", e.message.len());
+            assert!(held < charged);
+        }
+        // The links of the long name: table and name, twice the name's length each.
+        let (g, charged) = charged_graph(&repeated, all);
+        let g = g.unwrap();
+        assert_eq!(g.links.len(), 100);
+        assert_eq!(g.notes.len(), 1);
+        assert!(graph_bytes(&g) > 100 * 2 * 4096);
+        assert!(charged > 100 * 2 * 4096);
+        // A reference written without columns got the parent's key, in the charge too.
+        assert!(g.links.iter().all(|l| l.ref_columns == ["id"]));
+    }
+
+    /// About 100 kB of schema whose graph would hold 131 MB: a 64 KiB table name with
+    /// 1,000 foreign keys. Refused under the ordinary limits, after charging less than
+    /// the limit: the copies are never made.
+    #[test]
+    fn graph_refuses_a_name_repeated_by_a_thousand_links() {
+        let (_dir, c) = repeated_name_db(64 << 10, 1000);
+        let all = GraphLimits::current();
+        let (refused, held) = charged_graph(&c, all);
+        let e = refused.unwrap_err();
         assert_eq!(e.kind, ErrorKind::Invalid, "{}", e.message);
-        // The error names the limit, not the name that passed it.
-        assert!(e.message.len() < 200, "{}", e.message.len());
+        assert_eq!(
+            e.message,
+            "schema main has more than 33554432 bytes of names; diagrams cannot show it"
+        );
+        assert!(held <= all.text_bytes, "{held}");
+        // What it would take: more than the limit, less than the sum of what is charged.
+        let room = GraphLimits {
+            text_bytes: 1 << 30,
+            ..all
+        };
+        let (g, charged) = charged_graph(&c, room);
+        let wanted = graph_bytes(&g.unwrap());
+        assert!(wanted > 2 * 1000 * (64 << 10), "{wanted}");
+        assert!(
+            charged >= wanted && wanted > all.text_bytes,
+            "{charged} {wanted}"
+        );
     }
 
     #[test]
@@ -1569,6 +1755,13 @@ mod tests {
         // Nothing is left open on the connection.
         assert!(c.is_autocommit());
         assert!(graph_of(&c, GraphLimits::current()).is_ok());
+        // Checked before each statement, not only at a row: a schema without a single
+        // table, whose statements return no row, stops as well.
+        let empty = Connection::open_in_memory().unwrap();
+        let e = GraphReader::new(&empty, "main", limits, deadline)
+            .graph()
+            .unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Query, "{}", e.message);
     }
 
     #[test]
