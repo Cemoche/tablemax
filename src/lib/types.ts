@@ -3,8 +3,8 @@
 // driver/{mod,tls,meta,query,dml,keyvalue}.rs and import/{mod,tableplus}.rs.
 // Pinned by types.shape.test.ts.
 
-export type DriverKind = "postgres" | "mySql" | "mariaDb" | "sqlite" | "sqlServer" | "mongoDb" | "redis";
-export type Dialect = "postgres" | "mySql" | "sqlite" | "sqlServer";
+export type DriverKind = "postgres" | "mySql" | "mariaDb" | "sqlite" | "sqlServer" | "clickHouse" | "mongoDb" | "redis";
+export type Dialect = "postgres" | "mySql" | "sqlite" | "sqlServer" | "clickHouse";
 export type EnvTag = "local" | "dev" | "staging" | "prod";
 export type PasswordMode = "keyring" | "ask" | "none";
 /**
@@ -28,6 +28,11 @@ export type ErrorKind =
   | "hostKeyUnknown"
   /** SSH server key differs from known_hosts; message = the received fingerprint. */
   | "hostKeyChanged"
+  /**
+   * The connection (workspace_open), or the workspace, SQL session or transfer a command
+   * names, is open in another window. The message is a fixed text.
+   */
+  | "openInOtherWindow"
   /**
    * Safe mode: nothing of the batch ran; message = the indices of the statements to
    * confirm, comma-separated ("1", "0,2"). Re-run it with `confirmed`.
@@ -547,6 +552,14 @@ export interface WorkspaceInfo {
   serverVersion: string;
   /** Database the browse connection is on; null when unknown or not applicable. */
   database: string | null;
+}
+
+/** What a page learns when it loads (commands.rs WindowReady, `windowReady`). */
+export interface WindowReady {
+  /** The label of this page's window ("main", "window-1"…). */
+  label: string;
+  /** The connection this window was opened for, to open once; null when none. */
+  openConnection: string | null;
 }
 
 export type ExecEvent =

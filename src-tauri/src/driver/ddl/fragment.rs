@@ -79,6 +79,8 @@ fn refusal(d: Dialect, text: &str) -> Option<String> {
             "$, @, :, # and ? are only accepted inside quotes on SQLite",
         ),
         Dialect::Postgres | Dialect::SqlServer => return None,
+        // Not reached (`single_expression` has no ClickHouse reading yet): fail closed.
+        Dialect::ClickHouse => return Some("cannot be read in this SQL dialect yet".into()),
     };
     outside_quotes(d, text, chars).then(|| reason.into())
 }
@@ -209,6 +211,14 @@ mod tests {
         assert_eq!(
             message(check_type(Dialect::SqlServer, "int")),
             Err("type: cannot be read in this SQL dialect yet".into())
+        );
+        assert_eq!(
+            message(check_type(Dialect::ClickHouse, "UInt64")),
+            Err("type: cannot be read in this SQL dialect yet".into())
+        );
+        assert_eq!(
+            message(check_default(Dialect::ClickHouse, "0")),
+            Err("default: cannot be read in this SQL dialect yet".into())
         );
     }
 
