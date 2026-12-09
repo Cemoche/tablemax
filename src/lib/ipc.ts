@@ -25,6 +25,7 @@ import type {
   FilePurpose,
   Filter,
   FilterCombine,
+  ImageFormat,
   ImportPreview,
   ImportResult,
   KeyInfo,
@@ -36,6 +37,7 @@ import type {
   RowChange,
   RowCount,
   RowKey,
+  SavedFile,
   SchemaGraph,
   Settings,
   StringValue,
@@ -355,6 +357,26 @@ export const transferCancel = (jobId: string) => invoke<void>("transfer_cancel",
  */
 export const schemaGraph = (sessionId: string, schema: string | null) =>
   invoke<SchemaGraph>("schema_graph", { sessionId, schema });
+
+/** Longest suggested name `diagramExportSave` sends, in characters (the backend keeps as many). */
+export const DIAGRAM_EXPORT_NAME_MAX_CHARS = 120;
+
+/**
+ * Saves a rendered diagram image: `bytes` (a PNG or an SVG, 256 MiB at most) go as the raw
+ * body, the format and the suggested file name (no extension, no path: the backend makes it
+ * a plain file name ending in `.png` / `.svg`) as headers. The backend checks the image
+ * before anything else (rejects with `invalid`), then opens the native save dialog over this
+ * window. Resolves `null` when the dialog is cancelled, else the saved file's name and size.
+ * Rejects with `invalid` while a save dialog of this command is open in the window, or while
+ * the `diagrams` experimental flag is off.
+ */
+export const diagramExportSave = (format: ImageFormat, name: string, bytes: Uint8Array) =>
+  invoke<SavedFile | null>("diagram_export_save", bytes, {
+    headers: {
+      "x-tablemax-format": format,
+      "x-tablemax-name": encodeURIComponent(Array.from(name).slice(0, DIAGRAM_EXPORT_NAME_MAX_CHARS).join("")),
+    },
+  });
 
 /** Sets the calling window's title (no JS permission needed: done in Rust). */
 export const windowSetTitle = (title: string) => invoke<void>("window_set_title", { title });

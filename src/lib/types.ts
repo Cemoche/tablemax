@@ -798,6 +798,18 @@ export interface SchemaGraph {
   notes: GraphNote[];
 }
 
+/** transfer/image.rs ImageFormat: the format of a diagram image (`diagramExportSave`). */
+export type ImageFormat = "png" | "svg";
+
+/**
+ * transfer/image.rs SavedFile: the file `diagramExportSave` wrote, for display only: its
+ * name (not the folder) and its size in bytes.
+ */
+export interface SavedFile {
+  fileName: string;
+  bytes: number;
+}
+
 // ---- Metrics boards (boards.rs) ----
 
 export type WidgetKind = "value" | "table" | "bar" | "line";

@@ -161,6 +161,7 @@ pub fn run() {
             commands::sql_execute,
             commands::sql_cancel,
             commands::schema_graph,
+            commands::diagram_export_save,
             commands::settings_get,
             commands::settings_set,
             commands::window_set_title,
