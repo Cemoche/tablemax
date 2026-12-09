@@ -30,26 +30,30 @@
 //!
 //! # Where this reader is stricter than SQL Server (on purpose)
 //!
-//! Each of these is a `Write` because nobody has checked against a server how SQL Server
-//! reads it, or because two readings exist:
+//! Each of these is a `Write`. "2022" is what SQL Server 2022 answered to
+//! `tests/docker/mssql-lexing-probe.sql` (see Limits); the rest is not known.
 //!
-//! - any character that is not ASCII outside a string, a delimited name or a comment
-//!   (currency signs start a money constant, U+00A0 / U+200B / U+3000 may separate words,
-//!   and whether the keyword matching folds `ı`, `ſ` or full-width letters is unknown):
-//!   `select prénom from t` is a write, `select [prénom] from t` a read;
-//! - control characters other than tab, LF and CR (VT, FF, U+0085…) outside strings,
-//!   delimited names and block comments, and U+2028 / U+2029 in a `--` comment: they may
-//!   end a line;
-//! - a CR that is not followed by LF inside a `--` comment: Microsoft documents that it
-//!   ends the comment, and the text is a write under either reading;
-//! - a number glued to a word (`1drop`, `1e1into`, `0x1g`, `1.2.3`): where the number ends
-//!   decides whether the rest is a keyword;
-//! - `$` at the start of a word (money constants, `$action`, `$partition`), `\` (a currency
-//!   sign for SQL Server), a backtick, `?`, `{ }` (ODBC escapes: `{call p}`), a lone `]`;
+//! - any character that is not ASCII outside a string, a delimited name or a comment.
+//!   2022: U+00A0, U+200B, U+3000, U+2028 and U+0085 separate words (`select 1` + U+00A0 +
+//!   `drop table t` drops the table), a currency sign starts a money constant and is one
+//!   alone (`select €5delete from t` deletes); `ı`, `ſ` and full-width letters do not
+//!   spell a keyword, and a letter is part of a name. So `select prénom from t` is a
+//!   write that could be a read; `select [prénom] from t` is one;
+//! - control characters other than tab, LF and CR outside strings, delimited names and
+//!   block comments (2022: VT, FF, U+0001 and U+001F separate words), and any of them,
+//!   U+2028 or U+2029 in a `--` comment (2022: none ends the comment);
+//! - a CR that is not followed by LF inside a `--` comment: it ends the comment
+//!   (documented; 2022: yes), and the text is a write under either reading;
+//! - a number glued to a word (`1drop`, `1e1into`, `0x1g`, `1.2.3`). 2022: the word is a
+//!   keyword after `1`, `1e`, `1e1`, `1.` and `0x1`: `select 1drop table t` is two
+//!   statements;
+//! - `$` at the start of a word (money constants, `$action`, `$partition`), `\` (2022: a
+//!   constant, like a currency sign), a backtick, `?`, `{ }` (ODBC escapes: `{call p}`),
+//!   a lone `]`;
 //! - `/*/` and, inside a comment, `*/*`: a comment scanner written as a state machine can
-//!   read them either way;
+//!   read them either way (2022: `/*/` opens a comment and closes none, `*/*/` closes two);
 //! - a word that holds `@`, `#` or `$` and would be a statement word if it were cut there
-//!   (`exec@sql`, `into#t`): SQL Server documents these characters as parts of a name;
+//!   (`exec@sql`, `into#t`): documented as one name (2022: yes);
 //! - a NUL character anywhere.
 //!
 //! `"…"` is a name with `QUOTED_IDENTIFIER ON` and a string with it `OFF`; both end at the
@@ -60,9 +64,12 @@
 //! # Limits
 //!
 //! - User-defined functions are reads, as for the other engines ([`side_effects`]).
-//! - Nothing here has run against a real SQL Server (there is no driver yet): the lexical
-//!   rules come from Microsoft's Transact-SQL reference. `tests/docker/mssql-lexing-probe.sql`
-//!   asks a real server the questions that can be asked with `sqlcmd`.
+//! - The rules come from Microsoft's Transact-SQL reference. No test of this module can
+//!   ask a server (there is no driver yet); `tests/docker/mssql-lexing-probe.sql` does,
+//!   with `sqlcmd`, in the SQL Server workflow: the lexical facts this reader relies on
+//!   to call a text a read fail that job when a server answers otherwise, and the
+//!   questions above are printed. The word lists ([`STATEMENT_WORDS`], [`LOCK_HINTS`],
+//!   [`side_effects`]) are from the reference alone.
 
 use super::StatementClass;
 use super::side_effects;
@@ -187,8 +194,8 @@ fn is_word_char(c: char) -> bool {
 }
 
 /// True when `word` holds `@`, `#` or `$` and one of its parts between them is a word
-/// that writes when it stands alone: `exec@sql` and `into#t` are single names according
-/// to the documentation, and writes here until a server has been asked.
+/// that writes when it stands alone: `exec@sql` and `into#t` are single names (documented,
+/// and SQL Server 2022 agrees), and writes here all the same.
 fn glues_a_keyword(word: &str) -> bool {
     const MARKS: [char; 3] = ['@', '#', '$'];
     word.contains(MARKS)
@@ -341,8 +348,8 @@ fn skip_delimited(chars: &[char], mut i: usize, close: char, work: &mut u64) -> 
 
 /// Index just past the number starting at `i`: digits with an optional fraction and a
 /// whole exponent, or `0x` and hexadecimal digits. `None` when a word character or
-/// another `.` follows: a number ends where its digits end, and what SQL Server makes of
-/// the rest (`1drop`, `1e`, `1einto`, `0x1g`) is not for this reader to guess.
+/// another `.` follows: a number ends where its digits end, and SQL Server reads the
+/// rest as a word of its own (`1drop`, `1einto`, `1.into`, `0x1into`: checked on 2022).
 fn skip_number(chars: &[char], mut i: usize, work: &mut u64) -> Option<usize> {
     let at = |i: usize| chars.get(i).copied();
     let mut digits = |mut i: usize, hex: bool| {
@@ -395,24 +402,49 @@ fn is_word_at(toks: &[Tok], i: usize, words: &[&str]) -> bool {
     word_at(toks, i).is_some_and(|w| words.contains(&w))
 }
 
-/// True when the word at `i` starts (or may start) a statement that is not a query.
-/// Three words also have a form inside a query, and only that exact form is let through:
-/// - `FETCH`: `OFFSET n ROWS FETCH NEXT m ROWS ONLY`, so after `ROW` / `ROWS`, before
-///   `FIRST` / `NEXT`, and not `FETCH NEXT FROM cursor`;
+/// For each `(`, the index of its `)`; `None` when the parentheses do not balance.
+fn closes(toks: &[Tok], work: &mut u64) -> Option<Vec<usize>> {
+    let mut close = vec![0; toks.len()];
+    let mut open = Vec::new();
+    for (i, tok) in toks.iter().enumerate() {
+        *work += 1;
+        match tok {
+            Tok::Open => open.push(i),
+            Tok::Close => close[open.pop()?] = i,
+            _ => {}
+        }
+    }
+    open.is_empty().then_some(close)
+}
+
+/// True when the word at `i` starts (or may start) a statement that is not a query
+/// (`close` is [`closes`]). Three words also have a form inside a query, and only that
+/// exact form is let through:
+/// - `FETCH`: `… ROWS FETCH NEXT | FIRST n ROWS ONLY` after `OFFSET`, where `n` is a
+///   number, a variable or one parenthesized expression. `NEXT` and `FIRST` are not
+///   reserved: `select 1 as rows fetch next` reads a cursor named `next`, and what
+///   follows that statement can only be the end, a `;` or another statement, never
+///   `n ROWS ONLY`;
 /// - `USE`: the query hints `OPTION (USE HINT ('…'))` and `OPTION (USE PLAN N'…')`, so
 ///   after a `(` or a `,`. `USE hint` alone changes to a database named `hint`;
 /// - `END`: closes a `CASE`; `END CONVERSATION` is a Service Broker statement.
-fn is_statement_word(toks: &[Tok], i: usize) -> bool {
+fn is_statement_word(toks: &[Tok], close: &[usize], i: usize) -> bool {
     let Some(word) = word_at(toks, i) else {
         return false;
     };
     let before = i.checked_sub(1).and_then(|p| toks.get(p));
     match word {
         "FETCH" => {
+            let after_count = match toks.get(i + 2) {
+                Some(Tok::Num | Tok::Sigil) => i + 3,
+                Some(Tok::Open) => close[i + 2] + 1,
+                _ => return true,
+            };
             !(i > 0
                 && is_word_at(toks, i - 1, &["ROW", "ROWS"])
                 && is_word_at(toks, i + 1, &["FIRST", "NEXT"])
-                && !is_word_at(toks, i + 2, &["FROM"]))
+                && is_word_at(toks, after_count, &["ROW", "ROWS"])
+                && is_word_at(toks, after_count + 1, &["ONLY"]))
         }
         "USE" => {
             let in_list = matches!(before, Some(Tok::Open | Tok::Punct(',')));
@@ -443,6 +475,9 @@ fn calls_listed_function(toks: &[Tok], i: usize) -> bool {
 
 /// Rules 2 to 5 of the module docs, on the tokens of a whole text.
 fn is_read(toks: &[Tok], work: &mut u64) -> bool {
+    let Some(close) = closes(toks, work) else {
+        return false;
+    };
     let mut depth = 0usize;
     // The next significant token starts a statement.
     let mut at_start = true;
@@ -451,10 +486,7 @@ fn is_read(toks: &[Tok], work: &mut u64) -> bool {
         *work += 1;
         match tok {
             Tok::Open => depth += 1,
-            Tok::Close => match depth.checked_sub(1) {
-                Some(d) => depth = d,
-                None => return false,
-            },
+            Tok::Close => depth -= 1,
             Tok::Semi if depth > 0 => return false,
             Tok::Semi => at_start = true,
             _ => {}
@@ -474,7 +506,7 @@ fn is_read(toks: &[Tok], work: &mut u64) -> bool {
             // `MERGE JOIN` and `MERGE UNION` are join and query hints; a `MERGE`
             // statement cannot name its target `JOIN` or `UNION` (reserved words).
             let merge_hint = w == "MERGE" && is_word_at(toks, i + 1, &["JOIN", "UNION"]);
-            if is_statement_word(toks, i)
+            if is_statement_word(toks, &close, i)
                 || (DML_WORDS.contains(&w) && !merge_hint)
                 || w == "INTO"
                 || LOCK_HINTS.contains(&w)
@@ -485,7 +517,7 @@ fn is_read(toks: &[Tok], work: &mut u64) -> bool {
             }
         }
     }
-    depth == 0 && statements > 0
+    statements > 0
 }
 
 fn classify_counting(sql: &str, work: &mut u64) -> StatementClass {
@@ -522,6 +554,9 @@ fn single_dml_counting(sql: &str, work: &mut u64) -> bool {
         return false;
     }
     let toks = &toks[first..last];
+    let Some(close) = closes(toks, work) else {
+        return false;
+    };
 
     // The statement's own DML word: the first word, or the first one outside
     // parentheses after `WITH` and its common table expressions.
@@ -540,17 +575,14 @@ fn single_dml_counting(sql: &str, work: &mut u64) -> bool {
         *work += 1;
         match tok {
             Tok::Open => depth += 1,
-            Tok::Close => match depth.checked_sub(1) {
-                Some(d) => depth = d,
-                None => return false,
-            },
+            Tok::Close => depth -= 1,
             Tok::Semi => return false,
             _ => {}
         }
         let Tok::Word(w) = tok else { continue };
         let w = w.as_str();
         let after = |words: &[&str]| i > 0 && is_word_at(toks, i - 1, words);
-        if w == "OUTPUT" || (w != "SET" && is_statement_word(toks, i)) || glues_a_keyword(w) {
+        if w == "OUTPUT" || (w != "SET" && is_statement_word(toks, &close, i)) || glues_a_keyword(w) {
             return false;
         }
         if DML_WORDS.contains(&w) {
@@ -594,7 +626,7 @@ fn single_dml_counting(sql: &str, work: &mut u64) -> bool {
             values = true;
         }
     }
-    depth == 0 && kind.is_some()
+    kind.is_some()
 }
 
 /// True when `sql` is one T-SQL statement that changes rows, so that the count the
@@ -852,6 +884,15 @@ mod tests {
                 "select 1 waitfor delay '00:00:05'",
                 "select 1 fetch next from c",
                 "select 1 as rows fetch next from c",
+                // A cursor may be named `next` or `first`.
+                "select 1 as rows fetch next",
+                "select 1 as rows fetch first;",
+                "select 1 as rows fetch next select rows only from t",
+                "select 1 as rows fetch next (select 5)",
+                "select 1 as rows fetch next 5 rows",
+                "select 1 as rows fetch next @v",
+                "select a from t order by a offset 0 rows fetch next @n + 1 rows only",
+                "select 1 fetch next 5 rows only",
                 "select 1 end conversation @h",
                 "select 1 if 1 = 1 select 2",
                 "select 1; set nocount on",
@@ -914,6 +955,7 @@ mod tests {
             &[
                 "/* /* */ delete */ select 1",
                 "select [a]]b] from t",
+                "select [a\\]] drop table t --] from t",
                 "select 1 /* /* */ ; drop table t -- */",
                 "select 1 /* /* /* */ */ */",
             ],
@@ -945,7 +987,7 @@ mod tests {
                 "select 1 -- /*\ndrop table t -- */",
                 // A bracket does not nest and knows no backslash.
                 "select [a[b] drop table t --]",
-                "select [a\\]] drop table t --]",
+                "select [a\\] drop table t --]",
                 "select 'a\\' drop table t --'",
                 "select \"a\\\" drop table t --\"",
                 "select 'a'' drop table t --' drop table u",
@@ -1191,6 +1233,8 @@ mod tests {
             ("select 1 ", "use hint(", ""),
             ("select 1 ", "fetch ", ""),
             ("select 1 ", "rows fetch next ", ""),
+            ("select 1 ", "rows fetch next (", ""),
+            ("select 1 ", "rows fetch next (1) rows only ", ""),
             ("select 1 ", "merge join ", ""),
             ("select 1 ", "end ", ""),
             ("select ", "sp_x ", ""),
@@ -1222,7 +1266,7 @@ mod tests {
             let (half, whole) = (text(shape, MIB / 2), text(shape, MIB));
             let (a, b) = (steps(&half), steps(&whole));
             let chars = whole.chars().count() as u64;
-            assert!(b <= 3 * chars + 16, "{shape:?}: {b} steps for {chars} chars");
+            assert!(b <= 4 * chars + 16, "{shape:?}: {b} steps for {chars} chars");
             // A text refused at its first characters takes a handful of steps whatever
             // its length; any other must grow with it, never faster.
             if b > 64 {

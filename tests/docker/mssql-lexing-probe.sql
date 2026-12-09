@@ -1,6 +1,8 @@
 -- How a real SQL Server reads the texts that safe mode has to classify
--- (src-tauri/src/safety/tsql.rs). Run as sa by .github/workflows/sqlserver.yml (sqlcmd -b);
--- it changes nothing on the server: it only writes to its own temporary tables.
+-- (src-tauri/src/safety/tsql.rs). Run as sa by .github/workflows/sqlserver.yml (sqlcmd -b;
+-- by hand: the command of that step, once `TABLEMAX_TEST_SQLSERVER=1 scripts/test-dbs.sh up`
+-- has started the server). It changes nothing on the server: it only writes to its own
+-- temporary tables.
 --
 -- Each probe is a text built here (this file is pure ASCII: other characters are written
 -- NCHAR(code)) and run with EXEC. It holds `insert #marks values (1)` at the place where a
