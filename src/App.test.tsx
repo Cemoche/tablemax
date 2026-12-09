@@ -409,7 +409,7 @@ test("SQL Server is offered only when the backend says its experimental flag is 
   expect(drivers()).toEqual(["postgres", "mySql", "mariaDb", "sqlite"]);
   close();
   // Off, with another experimental engine on.
-  vi.mocked(ipc.appFlags).mockResolvedValue({ mongodb: true, sqlserver: false, redis: false });
+  vi.mocked(ipc.appFlags).mockResolvedValue({ mongodb: true, sqlserver: false, redis: false, clickhouse: false });
   close = await openForm();
   await waitFor(() => expect(drivers()).toContain("mongoDb"));
   expect(drivers()).not.toContain("sqlServer");
@@ -424,7 +424,7 @@ test("SQL Server is offered only when the backend says its experimental flag is 
   close = await openForm();
   expect(drivers()).toEqual(["postgres", "mySql", "mariaDb", "sqlite"]);
   close();
-  vi.mocked(ipc.appFlags).mockResolvedValue({ mongodb: false, sqlserver: true, redis: false });
+  vi.mocked(ipc.appFlags).mockResolvedValue({ mongodb: false, sqlserver: true, redis: false, clickhouse: false });
   await openForm();
   await waitFor(() => expect(drivers()).toEqual(["postgres", "mySql", "mariaDb", "sqlite", "sqlServer"]));
   // And its URL is taken by Import from URL… (off, the dialog refuses it: UrlImportDialog.test.tsx).
@@ -445,7 +445,7 @@ test("the experimental flags come from the backend: MongoDB is offered only when
   await user.keyboard("{Control>}n{/Control}");
   expect(drivers()).not.toContain("mongoDb");
   unmount();
-  vi.mocked(ipc.appFlags).mockResolvedValue({ mongodb: true, sqlserver: false, redis: false });
+  vi.mocked(ipc.appFlags).mockResolvedValue({ mongodb: true, sqlserver: false, redis: false, clickhouse: false });
   render(<App />);
   await screen.findByRole("option", { name: "Prod PG" });
   await waitFor(() => expect(ipc.appFlags).toHaveBeenCalled());
@@ -468,8 +468,8 @@ test("Redis is offered only when the backend says its experimental flag is on; o
   // No answer, an answer without the flag, the other flags alone, a failed read: no Redis anywhere.
   const off: (() => void)[] = [
     () => {},
-    () => vi.mocked(ipc.appFlags).mockResolvedValue({ mongodb: false, sqlserver: false, redis: false }),
-    () => vi.mocked(ipc.appFlags).mockResolvedValue({ mongodb: true, sqlserver: true, redis: false }),
+    () => vi.mocked(ipc.appFlags).mockResolvedValue({ mongodb: false, sqlserver: false, redis: false, clickhouse: false }),
+    () => vi.mocked(ipc.appFlags).mockResolvedValue({ mongodb: true, sqlserver: true, redis: false, clickhouse: false }),
     () => vi.mocked(ipc.appFlags).mockRejectedValue({ kind: "io", message: "no flags" }),
   ];
   for (const [i, arrange] of off.entries()) {
@@ -486,7 +486,7 @@ test("Redis is offered only when the backend says its experimental flag is on; o
     unmount();
     vi.mocked(ipc.appFlags).mockClear();
   }
-  vi.mocked(ipc.appFlags).mockResolvedValue({ mongodb: false, sqlserver: false, redis: true });
+  vi.mocked(ipc.appFlags).mockResolvedValue({ mongodb: false, sqlserver: false, redis: true, clickhouse: false });
   await openForm();
   await waitFor(() => expect(drivers()).toContain("redis"));
   expect(drivers()).not.toContain("mongoDb");

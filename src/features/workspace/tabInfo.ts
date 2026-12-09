@@ -27,7 +27,9 @@ export function tabTitle(t: Tab, w: Pick<Workspace, "capabilities" | "dialect" |
 }
 
 export const tabKindLabel = (t: Tab) => strings.workspace.tabKind[t.kind];
-export const tabSchema = (t: Tab) => (t.kind === "table" ? (t.object.schema ?? "") : "");
+/** The schema a tab shows (a table's, a diagram's); "" for a tab without one. */
+export const tabSchema = (t: Tab) =>
+  t.kind === "table" ? (t.object.schema ?? "") : t.kind === "diagram" ? t.schema : "";
 
 /** A table as a message names it: `schema.name`, the name alone without a schema (or SQLite's `main`). */
 export const tableLabel = (o: ObjectRef) => (o.schema && o.schema !== "main" ? `${o.schema}.${o.name}` : o.name);
