@@ -1165,6 +1165,9 @@ export const strings = {
         notStrictSqlMode:
           "The server's SQL mode is not strict: a type change may cut or change stored values without an error.",
         indexesAffected: (names: string) => `Dropping a column also drops these indexes: ${names}`,
+        /** Task 6: SQLite stores the copied values of retyped columns as their new type converts them. */
+        valuesConverted: (columns: string) =>
+          `The rows are copied into the new type of these columns, and SQLite converts their values to it (for example the text '007' becomes the number 7 in an INTEGER column, and a REAL keeps 15 significant digits in a TEXT column). On a STRICT table, a value that does not convert stops the commit: ${columns}`,
         /** A note of a kind this version cannot explain: said, with its kind, never hidden. */
         unknown: (kind: string) => `The database reports something this version cannot explain (${kind}).`,
         /** The names past the ones listed. */

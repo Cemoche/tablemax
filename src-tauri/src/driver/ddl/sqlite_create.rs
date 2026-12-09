@@ -731,9 +731,12 @@ fn invalid(message: String) -> AppError {
 }
 
 // ---- Tokens ---------------------------------------------------------------------------
+//
+// `pub(super)` for `ddl::sqlite`, which reads the head and the body of the indexes, views and
+// triggers it recreates with the same tokenizer (reused, not copied).
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Kind {
+pub(super) enum Kind {
     Space,
     LineComment,
     BlockComment,
@@ -756,7 +759,7 @@ enum Kind {
 }
 
 impl Kind {
-    fn trivia(self) -> bool {
+    pub(super) fn trivia(self) -> bool {
         matches!(self, Kind::Space | Kind::LineComment | Kind::BlockComment)
     }
 }
@@ -764,10 +767,10 @@ impl Kind {
 /// A token: its kind and its byte range in the text (always on character boundaries: every
 /// token starts and ends next to an ASCII byte or at an end of the text).
 #[derive(Debug, Clone, Copy)]
-struct Tok {
-    kind: Kind,
-    start: usize,
-    end: usize,
+pub(super) struct Tok {
+    pub(super) kind: Kind,
+    pub(super) start: usize,
+    pub(super) end: usize,
 }
 
 /// The spaces of SQLite's tokenizer (`CC_SPACE`): not `\v`, which it refuses as an
@@ -822,7 +825,7 @@ fn number_end(s: &[u8], mut i: usize) -> usize {
 }
 
 /// The tokens of `src`, spaces and comments included, or why it cannot be split.
-fn lex(src: &str) -> Result<Vec<Tok>, String> {
+pub(super) fn lex(src: &str) -> Result<Vec<Tok>, String> {
     let s = src.as_bytes();
     let mut toks = Vec::new();
     let mut i = 0;
@@ -888,7 +891,7 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
 }
 
 /// The name a name token stands for: quotes removed, doubled quotes undoubled.
-fn unquote(src: &str, t: Tok) -> String {
+pub(super) fn unquote(src: &str, t: Tok) -> String {
     let text = &src[t.start..t.end];
     let inner = || &text[1..text.len() - 1];
     match t.kind {
