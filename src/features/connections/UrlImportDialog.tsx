@@ -1,6 +1,6 @@
 import { Eye } from "lucide-react";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
-import { parseConnectionUrl } from "../../lib/connectionUrl";
+import { importConnectionUrl } from "../../lib/connectionUrl";
 import { strings } from "../../lib/strings";
 import { tip } from "../../lib/tooltip";
 import { useModalFocus } from "../../lib/useModalFocus";
@@ -15,12 +15,18 @@ interface Props {
    * before the driver existed: nothing names it until the connection form offers it.
    */
   sqlserver?: boolean;
+  /**
+   * `redis://` and `rediss://` URLs are taken (experimental flag on, #297). Off, they are
+   * not a valid URL, as before the driver existed: nothing names Redis without its flag,
+   * and a `unix:` URL keeps that answer too (its own message comes with Redis).
+   */
+  redis?: boolean;
   onResult: (config: Partial<ConnectionConfig>, password: string | null, sslExplicit: boolean) => void;
   onCancel: () => void;
 }
 
 /** Modal to paste a connection URL; shows what the parser warns about before opening the form. */
-export function UrlImportDialog({ onResult, onCancel, mongodb = false, sqlserver = false }: Props) {
+export function UrlImportDialog({ onResult, onCancel, mongodb = false, sqlserver = false, redis = false }: Props) {
   const [text, setText] = useState("");
   const ref = useRef<HTMLFormElement>(null);
   useModalFocus(ref);
@@ -40,14 +46,9 @@ export function UrlImportDialog({ onResult, onCancel, mongodb = false, sqlserver
 
   const parsed = useMemo(() => {
     if (!text.trim()) return null;
-    if (!mongodb && /^\s*mongodb(\+srv)?:/i.test(text)) return { error: strings.url.mongoOff };
-    if (!sqlserver && /^\s*(sqlserver|mssql):/i.test(text)) return { error: strings.url.invalid };
-    try {
-      return { ok: parseConnectionUrl(text) };
-    } catch (e) {
-      return { error: e instanceof Error ? e.message : strings.url.invalid };
-    }
-  }, [text, mongodb, sqlserver]);
+    // The same answer as a URL pasted in the form's Host field (ConnectionForm).
+    return importConnectionUrl(text, { mongodb, sqlserver, redis });
+  }, [text, mongodb, sqlserver, redis]);
   const ok = parsed && "ok" in parsed ? parsed.ok : null;
 
   return (

@@ -721,6 +721,53 @@ async fn tunnel_stream_is_a_channel_to_the_target() {
 
 /// A MySQL connection's relay, through the tunnel: once the driver's connection is
 /// confirmed nothing listens, and a second connection never reaches the SSH channel.
+/// A PostgreSQL cancel request through the tunnel goes on an SSH channel of its own, and
+/// is over only once the server has acted on it (#45): after `cancel()` returned on an
+/// idle session, the next statement (a grid commit) is never the one cancelled. Without
+/// TLS and with the certificate checked against the server's name.
+#[tokio::test]
+async fn an_idle_pg_cancel_through_the_tunnel_never_reaches_the_next_commit() {
+    use tablemax_lib::driver::query::Statement;
+    let (_dir, tunnel) = open_trusted(password(), "pg16", 5432).await;
+    let tunnel = tunnel.unwrap();
+    for (route, ssl) in [
+        ("tunnel", ssl(SslMode::Disable, None)),
+        ("tunnel TLS", ssl(SslMode::VerifyFull, Some("ca.pem"))),
+    ] {
+        let s = connect_sql(&pg_via(&tunnel, "pg16", ssl)).await.unwrap();
+        s.execute("CREATE TEMP TABLE c151 (id int PRIMARY KEY, v int)")
+            .await
+            .unwrap();
+        s.execute("INSERT INTO c151 VALUES (1, 0)").await.unwrap();
+        let canceller = s.canceller();
+        let bump = Statement {
+            sql: "UPDATE c151 SET v = v + 1 WHERE id = 1".into(),
+            params: vec![],
+        };
+        const ROUNDS: i64 = 25;
+        for round in 0..ROUNDS {
+            canceller
+                .cancel()
+                .await
+                .unwrap_or_else(|e| panic!("{route} round {round}: cancel: {e:?}"));
+            let o = s
+                .apply(std::slice::from_ref(&bump), &[true])
+                .await
+                .unwrap_or_else(|e| panic!("{route} round {round}: the commit failed: {e:?}"));
+            assert!(o.applied, "{route} round {round}: {:?}", o.error);
+        }
+        let rs = s
+            .execute("SELECT v FROM c151")
+            .await
+            .unwrap()
+            .result
+            .unwrap();
+        assert_eq!(rs.rows, vec![vec![CellValue::Int(ROUNDS)]], "{route}");
+        s.close().await.unwrap();
+    }
+    tunnel.close().await;
+}
+
 /// A channel open whose caller stops waiting half-way (a connect timeout, a dropped
 /// future) must not stay open: russh only closes a channel that became a stream, and the
 /// SSH server would keep its connection to the database for the life of the tunnel.

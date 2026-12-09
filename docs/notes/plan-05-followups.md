@@ -43,7 +43,7 @@ rulings are below.
 - Ruling B-R2: the backend `render_preview` (`dml.rs`) writes PostgreSQL literals as `E'…'` / `E'\\x…'`, like the frontend's `quoteString` / `bytesLiteral`, so the confirmation preview reads the same under any `standard_conforming_strings` (cec5bc3) — cost if wrong: none (display only).
 - Open: `conflictFor` ignores CodeMirror's built-in keys (Mod+F, Mod+Z, Mod+D…) and Glide's own keys (Ctrl+C / Ctrl+A); a custom binding wins (Prec.highest / capture), so nothing breaks silently, but the built-in stops working.
 - Open: Auto LIMIT per-tab overrides are kept in memory only, not in Plan 4's session snapshot (documented choice).
-- Open: filtered counts at a high `exact_count_threshold` hold the browse connection without a user-facing cancel (already in `plan-03-followups.md`, "Deferred (Task 8)").
+- Resolved by #45: a filtered count that runs long can be stopped from the footer (see `plan-03-followups.md`, "Deferred (Task 8)").
 
 ## Deferred minors
 
@@ -59,7 +59,7 @@ rulings are below.
 - Final fix wave: the font grammar is ASCII only, so a font whose name has non-ASCII letters (CJK font names…) cannot be set; widen to Unicode letters on both sides if users ask.
 
 ### Safe mode (Task 2, Task 3)
-- Task 2: MySQL lexers (safety.rs, mysql.rs `has_multiple_statements`) read every digit after `/*!` as the version, where MySQL reads 5–6; fail-safe.
+- Task 2: done (#51). It was not fail-safe in `safety.rs`: MySQL 8.4 reads five version digits (six only before a space) and MariaDB five or six, so in `/*!500001e1INTO @v */` the sixth digit starts the number `1e1` and `INTO` is a keyword. The classifier now reads five digits as the version, fewer as code, and calls six or more a write; the driver guard does not depend on the version (it refuses an executable comment that would not end at the same place whatever the server makes of it).
 - Task 3: cancelling ConfirmRunDialog dropped the tab's previous results: done in Task 6 (Phase A) (snapshot restored on refusal).
 - Task 3: ConfirmRunDialog: window-level Ctrl+T / Ctrl+W fired while it was open, and focus was not restored to the editor: done in Task 6 (Phase B) (023dc67 modal-aware shortcuts; 396553f, ea98060 `useRestoreFocus`). Escape worked only while focus was inside the overlay: done in Task 6 (Phase B) (41abddf: Escape on a `document` listener while mounted).
 - Task 3: ConfirmRunDialog's Tab trap still works only while focus is inside the overlay: after a click on a non-focusable area (focus on `<body>`), Tab moves to the first focusable element of the page, possibly behind the dialog. SettingsDialog has the same gap. Global shortcuts stay inert (the dialog is `aria-modal`), so nothing unsafe follows.

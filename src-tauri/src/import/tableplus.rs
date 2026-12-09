@@ -219,6 +219,7 @@ fn default_port(kind: DriverKind) -> u16 {
         DriverKind::Postgres => 5432,
         DriverKind::MySql | DriverKind::MariaDb => 3306,
         DriverKind::Sqlite => 0,
+        DriverKind::SqlServer => 1433,
         DriverKind::MongoDb => 27017,
         DriverKind::Redis => 6379,
     }
@@ -365,6 +366,28 @@ mod tests {
         }
         let json = r#"[{"Driver":"SQLite","DatabasePath":"/x.db","DatabasePort":""}]"#;
         assert_eq!(one(json).config.port, 0);
+    }
+
+    /// SQL Server entries stay skipped with a warning, experimental flag or not: importing
+    /// them is not part of the SQL Server driver's first step.
+    #[test]
+    fn sql_server_entries_stay_unsupported() {
+        for driver in ["MicrosoftSQLServer", "SQLServer", "sqlServer", "mssql"] {
+            assert_eq!(driver_kind(driver), None, "{driver}");
+        }
+        let (conns, warnings) = parse(
+            r#"[{"ConnectionName":"erp","Driver":"MicrosoftSQLServer","DatabaseHost":"h",
+                "DatabasePort":"1433","DatabaseUser":"sa"}]"#,
+        );
+        assert!(conns.is_empty(), "{conns:?}");
+        assert_eq!(
+            warnings,
+            [ImportWarning {
+                entry: "erp".into(),
+                message: "unsupported driver MicrosoftSQLServer".into()
+            }]
+        );
+        assert_eq!(default_port(DriverKind::SqlServer), 1433);
     }
 
     #[test]

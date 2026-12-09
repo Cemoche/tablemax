@@ -6,6 +6,8 @@
 //! connection is dropped by the driver). Reads that can run long carry a `maxTimeMS`, so
 //! nothing abandoned keeps running on the server.
 
+pub mod bson_value;
+pub mod input;
 pub mod options;
 
 use std::future::Future;

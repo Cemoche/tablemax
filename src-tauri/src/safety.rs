@@ -71,25 +71,132 @@ pub fn needs_confirmation(mode: SafeMode, classes: &[StatementClass]) -> Vec<usi
 /// - server settings that change how strings end (MySQL `NO_BACKSLASH_ESCAPES` /
 ///   `ANSI_QUOTES`, PostgreSQL `standard_conforming_strings`);
 /// - MySQL / MariaDB executable comments (`/*! … */`, `/*!50000 … */`, `/*M! … */`):
-///   content as code, and as a plain comment ending at the first `*/` (a server below
-///   the version, or MySQL for `/*M!`, skips it).
+///   each one as code, and as a plain comment ending at the first `*/` (a server below
+///   the version, or MySQL for `/*M!`, skips it), in every combination: a server runs
+///   some and skips others. More than [`MAX_EXEC_COMMENTS`] of them, a `/*` inside one
+///   (a skipped comment may nest another) or a version of more than five digits (the
+///   sixth is code for MySQL, version for MariaDB) is a `Write`.
 ///
 /// Limit: functions are known by name only. A `SELECT` calling a user-defined function
 /// that writes, or a function of an extension that is not in the list, is still a `Read`.
 pub fn classify(dialect: Dialect, sql: &str) -> StatementClass {
+    // A NUL byte ends a comment or a quoted identifier on some servers (MySQL), is a
+    // syntax error on others, and never belongs in a statement.
+    if sql.contains('\0') {
+        return StatementClass::Write;
+    }
     let readings = lexings(dialect);
     // Fail closed: a dialect with no reading has no reads.
     if readings.is_empty() {
         return StatementClass::Write;
     }
     let chars: Vec<char> = sql.chars().collect();
+    let exec_readings = exec_readings(dialect, sql);
     for &lexing in readings {
-        match tokens(&chars, lexing) {
-            Some(toks) if classify_tokens(dialect, &toks) == StatementClass::Read => {}
-            _ => return StatementClass::Write,
+        for exec_code in 0..exec_readings {
+            match tokens(
+                &chars,
+                Lexing {
+                    exec_code,
+                    ..lexing
+                },
+            ) {
+                Some(toks) if classify_tokens(dialect, &toks) == StatementClass::Read => {}
+                _ => return StatementClass::Write,
+            }
         }
     }
     StatementClass::Read
+}
+
+/// Executable comments a MySQL statement may hold and still be read every way (each one
+/// as code or as a comment: 2^n readings); with more it is a `Write`.
+const MAX_EXEC_COMMENTS: u32 = 4;
+
+/// How many ways the MySQL executable comments of `sql` are read: each one a reading can
+/// meet doubles them (none, or another dialect: one). Reading `n` of them has bit `i` of
+/// [`Lexing::exec_code`] set when the `i`th comment is code.
+fn exec_readings(dialect: Dialect, sql: &str) -> u32 {
+    let exec_comments = if dialect == Dialect::MySql {
+        sql.matches("/*!").count() + sql.matches("/*M!").count()
+    } else {
+        0
+    };
+    1 << exec_comments.min(MAX_EXEC_COMMENTS as usize)
+}
+
+/// True when `sql` has a `*` other than the one of `count(*)` (`t.*`, `DISTINCT *`,
+/// `SELECT*FROM`, in a subquery…) under any reading [`classify`] knows, or cannot be read
+/// to its end. A `*` in a string literal, a quoted identifier or a comment does not count
+/// and none of them can hide one; a MySQL executable comment is code. For statements that
+/// must name every column they read (`driver::accounts`). Fails closed: a dialect with no
+/// reading (SQL Server for now) always has one.
+#[cfg(test)]
+pub(crate) fn star_outside_count(dialect: Dialect, sql: &str) -> bool {
+    let chars: Vec<char> = sql.chars().collect();
+    let readings = lexings(dialect);
+    // Every reading of the executable comments too: one of them is the code reading.
+    let exec_readings = exec_readings(dialect, sql);
+    let star = |lexing: Lexing| match tokens(&chars, lexing) {
+        None => true,
+        Some(toks) => toks.iter().enumerate().any(|(k, t)| {
+            let count = k >= 2
+                && toks[k - 1] == Tok::Open
+                && toks[k - 2] == Tok::Word("COUNT".into())
+                && toks.get(k + 1) == Some(&Tok::Close);
+            *t == Tok::Punct('*') && !count
+        }),
+    };
+    readings.is_empty()
+        || readings.iter().any(|&lexing| {
+            (0..exec_readings).any(|exec_code| {
+                star(Lexing {
+                    exec_code,
+                    ..lexing
+                })
+            })
+        })
+}
+
+/// For metrics board widgets (`driver::readonly`, a barrier of its own next to
+/// [`classify`]): true when, under every reading [`classify`] knows (string syntaxes,
+/// MySQL executable comments as code and as comments), `sql` is one statement whose first
+/// token is one of `keywords` (upper case) and holds none of `banned` as a word. Only `;`
+/// may follow the first `;`. Fails closed like [`classify`]: a NUL byte, a text a reading
+/// cannot read to its end, or a dialect with no reading (SQL Server for now) is false.
+pub(crate) fn one_statement_starting_with(
+    dialect: Dialect,
+    sql: &str,
+    keywords: &[&str],
+    banned: &[&str],
+) -> bool {
+    if sql.contains('\0') {
+        return false;
+    }
+    let readings = lexings(dialect);
+    let chars: Vec<char> = sql.chars().collect();
+    let exec_readings = exec_readings(dialect, sql);
+    let fits = |toks: &[Tok]| {
+        matches!(toks.first(), Some(first) if is_word(first, keywords))
+            && toks
+                .iter()
+                .skip_while(|t| **t != Tok::Semi)
+                .all(|t| *t == Tok::Semi)
+            && !toks.iter().any(|t| is_word(t, banned))
+    };
+    !readings.is_empty()
+        && readings.iter().all(|&lexing| {
+            (0..exec_readings).all(|exec_code| {
+                tokens(
+                    &chars,
+                    Lexing {
+                        exec_code,
+                        ..lexing
+                    },
+                )
+                .is_some_and(|toks| fits(&toks))
+            })
+        })
 }
 
 /// Whether `text` is one SQL expression that cannot reach past the place it is written
@@ -177,42 +284,35 @@ struct Lexing {
     single_backslash: bool,
     /// Backslash escapes in `"…"` (MySQL without `ANSI_QUOTES`).
     double_backslash: bool,
-    /// MySQL / MariaDB: executable comments are plain comments ending at the first `*/`
-    /// (what a server below a `/*!50000` version, or MySQL for MariaDB's `/*M!`, reads);
-    /// otherwise their content is code. Unversioned `/*! … */` is always run, but is
-    /// read both ways too: a statement whose two readings differ is not worth trusting.
-    exec_as_comment: bool,
+    /// MySQL / MariaDB: bit `n` set reads the content of the statement's `n`th
+    /// executable comment as code; clear, as a plain comment ending at the first `*/`
+    /// (what a server below a `/*!50000` version, or MySQL for MariaDB's `/*M!`, reads).
+    /// Unversioned `/*! … */` is always run, but is read both ways too: a statement
+    /// whose readings differ is not worth trusting.
+    exec_code: u32,
 }
 
 fn lexings(dialect: Dialect) -> &'static [Lexing] {
-    const fn l(
-        dialect: Dialect,
-        single_backslash: bool,
-        double_backslash: bool,
-        exec_as_comment: bool,
-    ) -> Lexing {
+    const fn l(dialect: Dialect, single_backslash: bool, double_backslash: bool) -> Lexing {
         Lexing {
             dialect,
             single_backslash,
             double_backslash,
-            exec_as_comment,
+            exec_code: 0,
         }
     }
     const PG: &[Lexing] = &[
-        l(Dialect::Postgres, false, false, false),
-        l(Dialect::Postgres, true, false, false),
+        l(Dialect::Postgres, false, false),
+        l(Dialect::Postgres, true, false),
     ];
     const MYSQL: &[Lexing] = &[
-        // Default, NO_BACKSLASH_ESCAPES, ANSI_QUOTES; each with executable comments
-        // read as code, then as comments.
-        l(Dialect::MySql, true, true, false),
-        l(Dialect::MySql, false, false, false),
-        l(Dialect::MySql, true, false, false),
-        l(Dialect::MySql, true, true, true),
-        l(Dialect::MySql, false, false, true),
-        l(Dialect::MySql, true, false, true),
+        // Default, NO_BACKSLASH_ESCAPES, ANSI_QUOTES ([`classify`] adds the readings of
+        // the executable comments to each).
+        l(Dialect::MySql, true, true),
+        l(Dialect::MySql, false, false),
+        l(Dialect::MySql, true, false),
     ];
-    const SQLITE: &[Lexing] = &[l(Dialect::Sqlite, false, false, false)];
+    const SQLITE: &[Lexing] = &[l(Dialect::Sqlite, false, false)];
     match dialect {
         Dialect::Postgres => PG,
         Dialect::MySql => MYSQL,
@@ -301,6 +401,8 @@ fn lex(chars: &[char], lx: Lexing, saw_comment: &mut bool) -> Option<Vec<Tok>> {
     let mut out = Vec::new();
     // Inside a MySQL executable comment, whose content is code.
     let mut in_exec = false;
+    // Executable comments met so far.
+    let mut exec_seen = 0;
     let mut i = 0;
     while i < n {
         let c = chars[i];
@@ -309,26 +411,41 @@ fn lex(chars: &[char], lx: Lexing, saw_comment: &mut bool) -> Option<Vec<Tok>> {
             i += 1;
         } else if (c == '-'
             && next == Some('-')
-            // MySQL: `--` starts a comment only before a space or control character.
-            && (!mysql || chars.get(i + 2).is_none_or(|&c| is_space(c) || c.is_control())))
+            // MySQL: `--` starts a comment only before an ASCII space or control
+            // character (U+0085 and the like are identifier characters).
+            && (!mysql
+                || chars
+                    .get(i + 2)
+                    .is_none_or(|&c| is_space(c) || c.is_ascii_control())))
             || (c == '#' && mysql)
         {
             *saw_comment = true;
-            while i < n && chars[i] != '\n' && chars[i] != '\r' {
+            // To the end of the line: `\n`, and for PostgreSQL `\r` too.
+            while i < n && chars[i] != '\n' && !(pg && chars[i] == '\r') {
                 i += 1;
             }
         } else if c == '/' && next == Some('*') {
             *saw_comment = true;
             let exec = mysql && (starts_with(chars, i, "/*!") || starts_with(chars, i, "/*M!"));
-            if exec && !lx.exec_as_comment {
+            let as_code = exec && (lx.exec_code >> exec_seen) & 1 == 1;
+            if exec {
+                exec_seen += 1;
+                if exec_seen > MAX_EXEC_COMMENTS {
+                    return None;
+                }
+            }
+            if as_code {
                 if in_exec {
                     return None;
                 }
                 in_exec = true;
                 i += if chars[i + 2] == '!' { 3 } else { 4 };
-                // The optional minimum server version (`/*!50000 …`).
-                while i < n && chars[i].is_ascii_digit() {
-                    i += 1;
+                // The optional minimum server version: five digits (`/*!50000 …`).
+                // Fewer are code; of more, MySQL reads five and MariaDB six.
+                match chars[i..].iter().take_while(|c| c.is_ascii_digit()).count() {
+                    0..=4 => {}
+                    5 => i += 5,
+                    _ => return None,
                 }
             } else {
                 // PostgreSQL comments nest; MySQL and SQLite ones end at the first `*/`
@@ -342,6 +459,10 @@ fn lex(chars: &[char], lx: Lexing, saw_comment: &mut bool) -> Option<Vec<Tok>> {
                     if starts_with(chars, i, "*/") {
                         depth -= 1;
                         i += 2;
+                    } else if exec && starts_with(chars, i, "/*") {
+                        // A server skipping an executable comment lets it hold one
+                        // nested comment, and ends it at the second `*/`.
+                        return None;
                     } else if pg && starts_with(chars, i, "/*") {
                         depth += 1;
                         i += 2;
@@ -418,6 +539,16 @@ fn lex(chars: &[char], lx: Lexing, saw_comment: &mut bool) -> Option<Vec<Tok>> {
         } else if c.is_ascii_digit() {
             while i < n && (chars[i].is_ascii_digit() || chars[i] == '.') {
                 i += 1;
+            }
+            // An exponent belongs to the number: in `1e1into` the keyword is `into`.
+            if matches!(chars.get(i), Some('e' | 'E')) {
+                let digits = i + 1 + usize::from(matches!(chars.get(i + 1), Some('+' | '-')));
+                if chars.get(digits).is_some_and(char::is_ascii_digit) {
+                    i = digits;
+                    while i < n && chars[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                }
             }
             out.push(Tok::Literal);
         } else {
@@ -1056,6 +1187,105 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// #51, differential fuzzing against MySQL 8.4 and MariaDB 11.4: each of these was
+    /// classified as a read while a server wrote, locked or ran a second statement.
+    #[test]
+    fn what_a_server_reads_differently_is_a_write() {
+        check(
+            &[Dialect::MySql],
+            &[
+                // A line comment ends at `\n` only: `\r` ended it for the classifier.
+                "# \r select 1 /* \n insert into t values (1) # */",
+                "select 1 # \r /* \n into outfile '/tmp/x' -- */",
+                "select 1 -- \r /* \n for update # */",
+                // `1e1` is a whole number, so what follows it is a keyword.
+                "select 1e1into @a",
+                "select .5e1into outfile '/tmp/x'",
+                "select 1.5e+1into @a",
+                "select a from t where a = 1e-1for share",
+                "select a from t where a = 2E0lock in share mode",
+                // `--` then a Unicode-only control character (U+0085): two minus signs.
+                "select 1 --\u{85} from t into @a",
+                // A server runs some executable comments and skips others.
+                "/*!99999 select */ /*! set @a = */ (select 1)",
+                "/*!99999 select */ /*! create table x */ select 1",
+                "/*M! select */ /*! create table x */ select 1",
+                "/*!50700 select */ /*!50000 create table x as */ select 1",
+                "/*!99999 select */ /*! do */ /*!99999 sleep(1), */ (select 1)",
+                // A skipped one may hold a nested comment: it ends at the second `*/`.
+                "select 1 /*!99999 /* */ ' */ into @a -- '",
+                "select 1 /*!99999 /* */ # */ into @a",
+                "select 1 /*M!999999 '/*' */ ' */ for update -- '",
+                // MySQL reads five version digits and MariaDB up to six: the sixth is
+                // code for one and not for the other.
+                "select 1 + /*!500001e1into @a */",
+                "select 1 /*!100000 , 2 */",
+                "select 1 /*M!100100 , 2 */",
+                // More executable comments than are read every way.
+                "select 1 /*!1*/ /*!2*/ /*!3*/ /*!4*/ /*!5*/",
+            ],
+            Write,
+        );
+        check(
+            &[Dialect::Sqlite],
+            &[
+                "-- \r select 1 /* \n delete from t -- */",
+                "select 1 -- \r /* \n ; delete from t -- */",
+            ],
+            Write,
+        );
+        // A NUL byte ends a comment or a quoted identifier on some servers.
+        check(
+            &ALL,
+            &[
+                "select 1 as `a\0; delete from t -- `",
+                "select 1 -- \0 \n",
+                "select 'a\0b'",
+            ],
+            Write,
+        );
+        check(
+            &[Dialect::MySql],
+            &[
+                "select 1e1, 1.5e-3, 2E+2, 1e, 1e+ from t",
+                "select 1e1 into_x from t",
+                "select 1 # \r ; delete from t",
+                "select 1 -- \r ; delete from t",
+                "select /*!50000 STRAIGHT_JOIN */ a from t /*!99999 , t2 */ /*M! , t3 */",
+                "select 1 /*!123 + 4 */",
+                "select 1 /*!50000select 2 */",
+            ],
+            Read,
+        );
+        // PostgreSQL ends a `--` comment at `\r` too.
+        check(
+            &[Dialect::Postgres],
+            &["select 1 -- c\r", "select 1 -- \r /* \n ; delete from t */"],
+            Read,
+        );
+        check(
+            &[Dialect::Postgres],
+            &["select 1 -- \r ; delete from t"],
+            Write,
+        );
+        // Asked by the review of #374: side-effect functions (`get_lock`) and locks that
+        // only one reading of the executable comments, or `--` before U+0085 read as two
+        // minus signs, brings out.
+        check(
+            &[Dialect::MySql],
+            &[
+                "select get_lock /*!999999 x */ /*! ( */ 'a', 1)",
+                "select get_lock /*M! x */ /*! ( */ 'a', 1)",
+                "select get_lock /*!999999 x */ /*M! ( */ 'a', 1)",
+                "select /*! get_lock */ /*!999999 x */ ('a', 1)",
+                "select --\u{85}x.y, get_lock('a', 0) from (select 1 as y) as \u{85}x",
+                "select --\u{85}x.y from (select 1 as y) as \u{85}x for update",
+                "select --\u{85}x.y from (select 1 as y) as \u{85}x into outfile '/tmp/x'",
+            ],
+            Write,
+        );
     }
 
     /// #374: a query calling a built-in function with side effects is a write.

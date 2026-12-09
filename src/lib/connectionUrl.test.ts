@@ -1,5 +1,5 @@
 import { expect, test } from "vitest";
-import { parseConnectionUrl, toConnectionUrl } from "./connectionUrl";
+import { importConnectionUrl, looksLikeUrl, parseConnectionUrl, splitCommaPort, toConnectionUrl } from "./connectionUrl";
 import { strings } from "./strings";
 import type { ConnectionConfig } from "./types";
 
@@ -70,6 +70,62 @@ test("verify-ca on mysql becomes verify-full with a warning", () => {
   const r = parseConnectionUrl("mariadb://u@db.example.com/app?sslmode=verify-ca");
   expect(r.config).toMatchObject({ kind: "mariaDb", ssl: { mode: "verifyFull" } });
   expect(r.warnings).toEqual(["verify-ca is not supported for MySQL; using verify-full"]);
+});
+
+test("a SQL Server URL's server,port is its host and port; port 0 and a stray comma are not a URL (#327)", () => {
+  expect(parseConnectionUrl("sqlserver://sa:pw@db.example.com,1444/shop").config).toMatchObject({
+    kind: "sqlServer",
+    host: "db.example.com",
+    port: 1444,
+    database: "shop",
+  });
+  const bad = [
+    "sqlserver://sa:pw@db.example.com:0/shop",
+    "sqlserver://sa:pw@db.example.com,0/shop",
+    "sqlserver://sa:pw@db.example.com,70000/shop",
+    "sqlserver://sa:pw@db.example.com,abc/shop",
+    "sqlserver://sa:pw@db.example.com,1444:1445/shop",
+    "mssql://sa:pw@a,b,1433/shop",
+  ];
+  for (const url of bad) expect(() => parseConnectionUrl(url), url).toThrow(strings.url.invalid);
+  // The other engines' hosts are read as before.
+  expect(parseConnectionUrl("postgresql://u@h:0/db").config.port).toBe(0);
+});
+
+test("splitCommaPort: server,port with a port from 1 to 65535, nothing else", () => {
+  expect(splitCommaPort("db.example.com,1433")).toEqual({ host: "db.example.com", port: 1433 });
+  expect(splitCommaPort(" 10.0.0.5, 50123 ")).toEqual({ host: "10.0.0.5", port: 50123 });
+  for (const host of ["db.example.com", "db,0", "db,65536", "db,", ",1433", "db,14a", "a,b,1433", "db,1433,"]) {
+    expect(splitCommaPort(host), host).toBeNull();
+  }
+});
+
+test("importConnectionUrl: one answer for the dialog and a paste in Host; an experimental engine's URL only with its flag", () => {
+  const off = {};
+  expect(importConnectionUrl("postgresql://me:pw@localhost/app", off)).toMatchObject({
+    ok: { config: { kind: "postgres", host: "localhost" }, password: "pw" },
+  });
+  for (const url of ["sqlserver://sa:s3cret@db.example.com/shop", "  MSSQL://sa:s3cret@db.example.com/shop"]) {
+    // As any unknown scheme: nothing names the engine, nothing of the URL is repeated.
+    expect(importConnectionUrl(url, off)).toEqual({ error: strings.url.invalid });
+    expect(importConnectionUrl(url, { mongodb: true })).toEqual({ error: strings.url.invalid });
+    expect(importConnectionUrl(url, { sqlserver: true })).toMatchObject({
+      ok: { config: { kind: "sqlServer", host: "db.example.com" }, password: "s3cret" },
+    });
+  }
+  expect(importConnectionUrl("mongodb://u:s3cret@h/db", off)).toEqual({ error: strings.url.mongoOff });
+  expect(importConnectionUrl("mongodb://u:s3cret@h/db", { mongodb: true })).toMatchObject({ ok: { password: "s3cret" } });
+  for (const url of ["https://u:s3cret@example.com/x", "sqlserver://sa:s3cret@srv\\SQLEXPRESS/shop", "not a url"]) {
+    const answer = importConnectionUrl(url, { mongodb: true, sqlserver: true });
+    expect(answer, url).toEqual({ error: strings.url.invalid });
+  }
+  // What a paste in Host takes for a URL: any scheme://, with or without a space before.
+  for (const text of ["postgresql://h", " sqlserver://h", "https://example.com", "x+y.z-1://h"]) {
+    expect(looksLikeUrl(text), text).toBe(true);
+  }
+  for (const text of ["db.example.com", "sa:pw@db.example.com", "tcp:db.example.com", "::1", "/var/run/postgresql", ""]) {
+    expect(looksLikeUrl(text), text).toBe(false);
+  }
 });
 
 test("parses_and_writes_sqlserver_urls", () => {
@@ -149,7 +205,7 @@ test("default ssl mode follows the host when sslmode is absent", () => {
 });
 
 test("rejects unknown scheme and garbage", () => {
-  expect(() => parseConnectionUrl("redis://x")).toThrow("Not a valid connection URL");
+  expect(() => parseConnectionUrl("ftp://x")).toThrow("Not a valid connection URL");
   expect(() => parseConnectionUrl("not a url")).toThrow("Not a valid connection URL");
 });
 
@@ -240,4 +296,61 @@ test("a legacy MySQL verifyCa connection exports verify-full (#27)", () => {
   expect(url).not.toContain("verify-ca");
   const pg = toConnectionUrl({ ...pgCfg, ssl: { ...pgCfg.ssl, mode: "verifyCa" } });
   expect(pg).toContain("sslmode=verify-ca");
+});
+
+test("unix_scheme_refused", () => {
+  // Unix sockets are a later step (Redis spec §3): refused with a message of their own.
+  for (const url of [
+    "unix:///var/run/redis/redis.sock",
+    "unix:/var/run/redis.sock?db=2",
+    "redis+unix:///run/redis.sock",
+    "rediss+unix:///run/redis.sock",
+    "UNIX:///run/redis.sock",
+    "  unix:///run/redis.sock",
+  ]) {
+    expect(() => parseConnectionUrl(url), url).toThrow(strings.url.unixRefused);
+  }
+  // The message never repeats the URL (a redis+unix URL may carry a password).
+  expect(() => parseConnectionUrl("redis+unix://:s3cret@/run/redis.sock")).toThrow(strings.url.unixRefused);
+  expect(strings.url.unixRefused).not.toContain("s3cret");
+});
+
+test("redis_delegated_both_ways", () => {
+  const r = parseConnectionUrl("rediss://alice:s3cret@cache.example.com:6380/2?foo=1");
+  expect(r.config).toMatchObject({
+    kind: "redis",
+    host: "cache.example.com",
+    port: 6380,
+    user: "alice",
+    database: "2",
+    ssl: { mode: "verifyFull" },
+    ssh: null,
+  });
+  expect(r.password).toBe("s3cret");
+  expect(JSON.stringify(r.config)).not.toContain("s3cret");
+  expect(r.warnings).toEqual([strings.url.unknownParam("foo")]);
+  // The scheme states the TLS mode: it does not follow the host afterwards.
+  expect(r.sslExplicit).toBe(true);
+  expect(parseConnectionUrl("redis://localhost").sslExplicit).toBe(true);
+  expect(parseConnectionUrl("redis://localhost").config.ssl?.mode).toBe("disable");
+  // Its own refusals come through as they are.
+  expect(() => parseConnectionUrl("redis://h/abc")).toThrow(strings.url.redisDatabase);
+  expect(() => parseConnectionUrl("rediss://h?sslmode=disable")).toThrow(strings.url.redisTlsConflict);
+
+  const redis: ConnectionConfig = {
+    ...pgCfg,
+    kind: "redis",
+    host: "cache.example.com",
+    port: 6380,
+    user: "alice",
+    database: "2",
+    passwordMode: "keyring",
+    ssl: { ...noSsl, mode: "verifyFull" },
+    redis: { separator: ":" },
+  };
+  expect(toConnectionUrl(redis)).toBe("rediss://alice@cache.example.com:6380/2");
+  expect(toConnectionUrl({ ...redis, user: "", database: null, ssl: { ...noSsl, mode: "disable" } })).toBe(
+    "redis://cache.example.com:6380",
+  );
+  expect(parseConnectionUrl(toConnectionUrl(redis)).config).toMatchObject({ kind: "redis", user: "alice", database: "2" });
 });

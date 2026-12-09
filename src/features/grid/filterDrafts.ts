@@ -90,12 +90,12 @@ export function draftsFromFilters(filters: Filter[]): FilterDraft[] {
 /**
  * The rows as filters (all of them, and per row id: a Raw SQL row may give several), or a
  * message per invalid row id (then no filters at all). A Raw SQL row reads the quick syntax
- * against `columns` (`readRawCondition`, which depends on `combine`); without columns
- * it is always SQL.
+ * against `columns` (`readRawCondition`, which depends on `combine` and `dialect`); without
+ * columns it is always SQL.
  */
 export function filtersFromDrafts(
   drafts: FilterDraft[],
-  opts: { columns?: string[]; combine?: FilterCombine } = {},
+  opts: { columns?: string[]; combine?: FilterCombine; dialect?: Dialect } = {},
 ): {
   filters: Filter[];
   byRow: Record<string, Filter[]>;
@@ -108,7 +108,7 @@ export function filtersFromDrafts(
       const sql = d.values[0] ?? "";
       if (sql.trim() === "") errors[d.id] = strings.filters.rawEmpty;
       else {
-        const r = readRawCondition(sql, opts.columns ?? [], opts.combine);
+        const r = readRawCondition(sql, opts.columns ?? [], opts.combine, opts.dialect);
         if (r.kind === "error") errors[d.id] = r.message;
         else byRow[d.id] = r.filters;
       }

@@ -1,8 +1,10 @@
 // Connection URLs: export a saved connection (never its password) and parse a pasted one.
 import { parseMongoUri, toMongoUri } from "./mongoUri";
+import { parseRedisUrl, toRedisUrl } from "./redisUrl";
 import { defaultSslMode } from "./ssl";
 import { strings } from "./strings";
 import type { ConnectionConfig, DriverKind, SshAuth, SshSettings, SslMode } from "./types";
+import { bracket, decode, parseSsh, parseSshAuth, sshQuery, withSshAuth } from "./urlParts";
 
 const SCHEME: Record<DriverKind, string> = {
   postgres: "postgresql",
@@ -77,16 +79,10 @@ const FROM_MYSQL: Record<string, SslMode> = {
   VERIFY_IDENTITY: "verifyFull",
 };
 
-const bracket = (host: string) => (host.includes(":") && !host.startsWith("[") ? `[${host}]` : host);
-
-function sshParam(ssh: SshSettings): string {
-  // The user is percent-encoded so a ":" in it is not read back as a password separator.
-  return `${ssh.user ? `${encodeURIComponent(ssh.user)}@` : ""}${bracket(ssh.host)}${ssh.port !== null ? `:${ssh.port}` : ""}`;
-}
-
 /** The URL of a connection; it never contains a password. */
 export function toConnectionUrl(cfg: ConnectionConfig): string {
   if (cfg.kind === "mongoDb") return toMongoUri(cfg);
+  if (cfg.kind === "redis") return toRedisUrl(cfg);
   const scheme = SCHEME[cfg.kind];
   if (cfg.kind === "sqlite") {
     return `${scheme}://${(cfg.sqlitePath ?? "").split("/").map(encodeURIComponent).join("/")}`;
@@ -102,59 +98,80 @@ export function toConnectionUrl(cfg: ConnectionConfig): string {
   if (!(mode === "prefer" && defaultSslMode(cfg.host, cfg.ssh !== null) === "prefer")) {
     params.push(`sslmode=${LIBPQ[mode]}`);
   }
-  if (cfg.ssh) {
-    params.push(`ssh=${encodeURIComponent(sshParam(cfg.ssh))}`);
-    // Key file and secret storage are local choices and are not exported.
-    if (cfg.ssh.auth !== "password") params.push(`ssh-auth=${cfg.ssh.auth}`);
-  }
+  params.push(...sshQuery(cfg.ssh));
   const query = params.length ? `?${params.join("&")}` : "";
   return `${scheme}://${user}${bracket(cfg.host)}:${cfg.port}${db}${query}`;
 }
 
-/** The SSH settings of an `ssh=` value; a password after "user:" is never kept. */
-function parseSsh(value: string, warnings: string[]): SshSettings | null {
-  const m = /^(?:([^@]+)@)?(\[[^\]]+\]|[^:@[\]]+)(?::(\d{1,5}))?$/.exec(value);
+/**
+ * SQL Server's `server,port` (what SSMS and ADO connection strings write) as host and port,
+ * or null when `host` is not that form: one comma, a host before it, a port from 1 to 65535
+ * after it.
+ */
+export function splitCommaPort(host: string): { host: string; port: number } | null {
+  const m = /^([^,]+),\s*(\d{1,5})$/.exec(host.trim());
   if (!m) return null;
-  const host = m[2].replace(/^\[|\]$/g, "");
-  let user: string | null = m[1] ?? null;
-  if (user?.includes(":")) {
-    user = user.slice(0, user.indexOf(":")) || null;
-    warnings.push(strings.url.sshPasswordIgnored);
-  }
-  if (user) user = decode(user) || null;
-  return {
-    host,
-    port: m[3] ? Number(m[3]) : null,
-    user,
-    auth: "password",
-    keyFile: null,
-    secretMode: "keyring",
-  };
+  const port = Number(m[2]);
+  const name = m[1].trim();
+  return name !== "" && port >= 1 && port <= 65535 ? { host: name, port } : null;
 }
 
-const decode = (s: string) => {
-  try {
-    return decodeURIComponent(s);
-  } catch {
-    return s;
-  }
-};
-
-export function parseConnectionUrl(input: string): {
+/** What a pasted connection URL gives (`parseConnectionUrl`). */
+export interface ParsedConnectionUrl {
   config: Partial<ConnectionConfig>;
   password: string | null;
   /** The URL carried a valid sslmode / ssl-mode (else the mode is just a default). */
   sslExplicit: boolean;
   warnings: string[];
-} {
+}
+
+/** The experimental engines whose URLs are taken (`AppFlags`); the stable ones always are. */
+export interface UrlImportFlags {
+  mongodb?: boolean;
+  sqlserver?: boolean;
+  redis?: boolean;
+}
+
+/** A text that starts like a URL of any scheme (`scheme://`): it may carry `user:password@`. */
+export const looksLikeUrl = (text: string): boolean => /^\s*[a-z][a-z0-9+.-]*:\/\//i.test(text);
+
+/**
+ * `text` as a connection to import, or why not: the one answer of Import from URL… and of a
+ * URL pasted or dropped in the form's Host field. The URL of an experimental engine that is
+ * off is refused before it is parsed (SQL Server and Redis: as any unknown scheme, nothing
+ * names the engine; a `unix:` URL too, whose own message comes with Redis). No error text
+ * holds any part of the URL's user, password or host.
+ */
+export function importConnectionUrl(
+  text: string,
+  flags: UrlImportFlags,
+): { ok: ParsedConnectionUrl } | { error: string } {
+  if (!flags.mongodb && /^\s*mongodb(\+srv)?:/i.test(text)) return { error: strings.url.mongoOff };
+  if (!flags.sqlserver && /^\s*(sqlserver|mssql):/i.test(text)) return { error: strings.url.invalid };
+  if (!flags.redis && /^\s*(?:rediss?(?:\+unix)?|unix):/i.test(text)) return { error: strings.url.invalid };
+  try {
+    return { ok: parseConnectionUrl(text) };
+  } catch (e) {
+    return { error: e instanceof Error ? e.message : strings.url.invalid };
+  }
+}
+
+export function parseConnectionUrl(input: string): ParsedConnectionUrl {
   const invalid = () => new Error(strings.url.invalid);
   const text = input.trim();
+  // Unix sockets are not supported (Redis spec §3: a later step); said without repeating the URL.
+  if (/^(?:rediss?\+)?unix:/i.test(text)) throw new Error(strings.url.unixRefused);
   const scheme = /^([a-z][a-z0-9+.-]*):\/\//i.exec(text)?.[1].toLowerCase();
   if (scheme === "mongodb" || scheme === "mongodb+srv") {
     const { patch, password, ignored, refused } = parseMongoUri(text);
     if (refused.length > 0) throw new Error(strings.url.mongoRefused(refused));
     // The TLS mode always comes from the URI's own rules, never from the host.
     return { config: patch, password, sslExplicit: true, warnings: ignored.map(strings.url.unknownParam) };
+  }
+  if (scheme === "redis" || scheme === "rediss") {
+    const { patch, password, warnings } = parseRedisUrl(text);
+    // The scheme states the TLS mode (rediss:// or not): it never follows the host afterwards.
+    return { config: patch, password, sslExplicit: true, warnings };
   }
   const kind = scheme ? KIND[scheme] : undefined;
   if (!kind) throw invalid();
@@ -176,9 +193,17 @@ export function parseConnectionUrl(input: string): {
       warnings,
     };
   }
-  const host = url.hostname.replace(/^\[|\]$/g, "");
+  let host = url.hostname.replace(/^\[|\]$/g, "");
   if (!host) throw invalid();
-  const port = url.port ? Number(url.port) : DEFAULT_PORT[kind];
+  let port = url.port ? Number(url.port) : DEFAULT_PORT[kind];
+  if (kind === "sqlServer") {
+    // `server,1433`: the port SQL Server tools write after a comma, not part of the name.
+    const comma = splitCommaPort(host);
+    if (comma && !url.port) ({ host, port } = comma);
+    else if (host.includes(",")) throw invalid();
+    // Port 0 is no port: the backend refuses it at Save, better said here.
+    if (port < 1) throw invalid();
+  }
   const noVerifyCa = verifyCaWarning(kind);
   const warnings: string[] = [];
   let mode: SslMode | null = null;
@@ -194,14 +219,10 @@ export function parseConnectionUrl(input: string): {
       ssh = parseSsh(value, warnings);
       if (!ssh) throw invalid();
     } else if (key === "ssh-auth") {
-      if (value === "password" || value === "key" || value === "agent") sshAuth = value;
-      else warnings.push(strings.url.invalidSshAuth(value));
+      sshAuth = parseSshAuth(value, warnings) ?? sshAuth;
     } else warnings.push(strings.url.unknownParam(key));
   }
-  if (!ssh && sshAuth) warnings.push(strings.url.sshAuthWithoutSsh);
-  if (ssh && sshAuth) {
-    ssh = { ...ssh, auth: sshAuth, secretMode: sshAuth === "agent" ? "none" : "keyring" };
-  }
+  ssh = withSshAuth(ssh, sshAuth, warnings);
   const sslExplicit = mode !== null;
   if (mode === "verifyCa" && noVerifyCa !== null) {
     mode = "verifyFull";
