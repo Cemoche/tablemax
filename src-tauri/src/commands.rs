@@ -23,6 +23,7 @@ use crate::error::{AppError, AppResult, ErrorKind};
 use crate::history::HistoryEntry;
 use crate::import::{ImportPreview, ImportResult};
 use crate::manager::{ExecEvent, SessionManager, WorkspaceInfo};
+use crate::mongo_queries::SavedMongoQuery;
 use crate::saved_queries::SavedQuery;
 use crate::settings::{self, Settings};
 use crate::store::ConnectionConfig;
@@ -423,6 +424,52 @@ pub async fn documents_cancel(
     object: ObjectRef,
 ) -> AppResult<()> {
     state.documents_cancel(&workspace_id, &object).await
+}
+
+/// The recent and favorite queries of `collection` in `database`, most recently used
+/// first. `workspace_id` must be open on `connection_id` (else `Invalid`): a workspace
+/// reaches the queries of its own connection only.
+#[tauri::command]
+pub async fn mongo_queries_list(
+    state: State<'_, SessionManager>,
+    workspace_id: String,
+    connection_id: String,
+    database: String,
+    collection: String,
+) -> AppResult<Vec<SavedMongoQuery>> {
+    state
+        .mongo_queries_list(&workspace_id, &connection_id, &database, &collection)
+        .await
+}
+
+/// Names saved query `id` as a favorite (saved or renamed), or makes it a recent query
+/// again with no name. Same workspace rule as `mongo_queries_list`.
+#[tauri::command]
+pub async fn mongo_query_favorite(
+    state: State<'_, SessionManager>,
+    workspace_id: String,
+    connection_id: String,
+    id: i64,
+    name: Option<String>,
+) -> AppResult<()> {
+    state
+        .mongo_query_favorite(&workspace_id, &connection_id, id, name)
+        .await
+}
+
+/// Deletes the recent queries of `collection` in `database`; favorites stay. Same
+/// workspace rule as `mongo_queries_list`.
+#[tauri::command]
+pub async fn mongo_queries_clear(
+    state: State<'_, SessionManager>,
+    workspace_id: String,
+    connection_id: String,
+    database: String,
+    collection: String,
+) -> AppResult<()> {
+    state
+        .mongo_queries_clear(&workspace_id, &connection_id, &database, &collection)
+        .await
 }
 
 /// Cached per workspace; `refresh` re-reads it from the database.

@@ -50,6 +50,7 @@ import type {
   ProcessList,
   ResultSet,
   RowChange,
+  SavedMongoQuery,
   SavedQuery,
   Settings,
   RowCount,
@@ -397,6 +398,21 @@ test("Safe mode", () => {
   const kind: ErrorKind = "confirmationRequired";
   const e = JSON.parse('{"kind":"confirmationRequired","message":"0,2"}');
   expect(e.kind).toBe(kind);
+});
+
+// Literal JSON from the Rust serde test saved_mongo_query_wire_shape (mongo_queries.rs).
+test("SavedMongoQuery (mongo_queries_list)", () => {
+  const entry: SavedMongoQuery = JSON.parse(
+    '{"id":3,"query":{"filter":"{a: 1}","project":"","sort":"","collation":"","hint":"","skip":null,"limit":null,"maxTimeMs":null},"favoriteName":"Été","usedAt":1760000000000}',
+  );
+  expect(entry).toEqual({
+    id: 3,
+    query: { filter: "{a: 1}", project: "", sort: "", collation: "", hint: "", skip: null, limit: null, maxTimeMs: null },
+    favoriteName: "Été",
+    usedAt: 1760000000000,
+  } satisfies SavedMongoQuery);
+  const recent: SavedMongoQuery = { ...entry, favoriteName: null };
+  expect(recent.favoriteName).toBeNull();
 });
 
 // history.rs HistoryEntry / saved_queries.rs SavedQuery (tests/persistence.rs checks the

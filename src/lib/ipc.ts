@@ -47,6 +47,7 @@ import type {
   WherePreview,
   WorkspaceInfo,
   HistoryEntry,
+  SavedMongoQuery,
   SavedQuery,
   KillAction,
   KillOutcome,
@@ -223,6 +224,38 @@ export const documentGet = (
  */
 export const documentsCancel = (workspaceId: string, object: ObjectRef) =>
   invoke<void>("documents_cancel", { workspaceId, object });
+
+/**
+ * The recent and favorite queries of `collection` in `database`, most recently used first.
+ * `workspaceId` must be open on `connectionId` (else invalid): a workspace reaches its own
+ * connection's queries only.
+ */
+export const mongoQueriesList = (
+  workspaceId: string,
+  connectionId: string,
+  database: string,
+  collection: string,
+) => invoke<SavedMongoQuery[]>("mongo_queries_list", { workspaceId, connectionId, database, collection });
+
+/**
+ * Names saved query `id` as a favorite (saved or renamed; trimmed, 1 to 120 characters,
+ * unique in its collection: else invalid "favorite name: …"), or makes it a recent query
+ * again with `null`.
+ */
+export const mongoQueryFavorite = (
+  workspaceId: string,
+  connectionId: string,
+  id: number,
+  name: string | null,
+) => invoke<void>("mongo_query_favorite", { workspaceId, connectionId, id, name });
+
+/** Deletes the recent queries of `collection` in `database`; favorites stay. */
+export const mongoQueriesClear = (
+  workspaceId: string,
+  connectionId: string,
+  database: string,
+  collection: string,
+) => invoke<void>("mongo_queries_clear", { workspaceId, connectionId, database, collection });
 
 /** Cached per workspace; `refresh` re-reads it from the database. */
 export const tableInfo = (workspaceId: string, object: ObjectRef, refresh: boolean) =>

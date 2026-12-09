@@ -208,6 +208,22 @@ const MIGRATIONS: &[&str] = &[
          updated_at INTEGER NOT NULL,
          UNIQUE(connection_id, name)
      );",
+    // 4: recent and favorite queries of a document collection (`mongo_queries.rs`), per
+    // connection + database + collection (exact strings); favorite names unique there.
+    "CREATE TABLE IF NOT EXISTS mongo_queries(
+         id INTEGER PRIMARY KEY,
+         connection_id TEXT NOT NULL,
+         \"database\" TEXT NOT NULL,
+         collection TEXT NOT NULL,
+         query_json TEXT NOT NULL,
+         favorite_name TEXT,
+         used_at INTEGER NOT NULL
+     );
+     CREATE INDEX IF NOT EXISTS mongo_queries_by_collection
+         ON mongo_queries(connection_id, \"database\", collection, used_at);
+     CREATE UNIQUE INDEX IF NOT EXISTS mongo_queries_favorite_names
+         ON mongo_queries(connection_id, \"database\", collection, favorite_name)
+         WHERE favorite_name IS NOT NULL;",
 ];
 
 /// The `user_version` the migrations bring `app.db` to.
@@ -314,11 +330,16 @@ impl ConnectionStore {
         Ok(())
     }
 
-    /// Boards whose connection is gone (an older build deleted the connection and left
-    /// them) are deleted. Best effort: a file this build cannot clean still opens.
+    /// Boards and document queries whose connection is gone (an older build deleted the
+    /// connection and left them) are deleted. Best effort: a file this build cannot clean
+    /// still opens.
     fn drop_orphans(conn: &Connection) {
         let _ = conn.execute(
             "DELETE FROM boards WHERE connection_id NOT IN (SELECT id FROM connections)",
+            [],
+        );
+        let _ = conn.execute(
+            "DELETE FROM mongo_queries WHERE connection_id NOT IN (SELECT id FROM connections)",
             [],
         );
     }
@@ -404,8 +425,8 @@ impl ConnectionStore {
         .map_err(io_err)
     }
 
-    /// Deletes the connection, its workspaces in the stored session, its boards and its
-    /// history, in one transaction.
+    /// Deletes the connection, its workspaces in the stored session, its boards, its
+    /// history and its document queries, in one transaction.
     pub fn delete(&self, id: &str) -> AppResult<()> {
         let conn = self.lock()?;
         let tx = conn.unchecked_transaction().map_err(io_err)?;
@@ -420,6 +441,13 @@ impl ConnectionStore {
         // The history of a connection goes with it (it may hold sensitive values).
         tx.execute(
             "DELETE FROM query_history WHERE connection_id = ?1",
+            params![id],
+        )
+        .map_err(io_err)?;
+        // So do its recent and favorite document queries (no foreign key: app.db does not
+        // turn `foreign_keys` on).
+        tx.execute(
+            "DELETE FROM mongo_queries WHERE connection_id = ?1",
             params![id],
         )
         .map_err(io_err)?;
@@ -1393,7 +1421,13 @@ mod tests {
         drop(ConnectionStore::open(&fresh).unwrap());
         let latest = schema(&Connection::open(&fresh).unwrap());
         assert_eq!(SCHEMA_VERSION, MIGRATIONS.len() as i64);
-        for table in ["connections", "query_history", "session_state", "boards"] {
+        for table in [
+            "connections",
+            "query_history",
+            "session_state",
+            "boards",
+            "mongo_queries",
+        ] {
             assert!(latest.contains(&format!("table {table}")), "{latest:?}");
         }
         for k in 0..MIGRATIONS.len() {
@@ -1411,6 +1445,96 @@ mod tests {
             assert_eq!(user_version(&c), SCHEMA_VERSION, "from {k}");
             assert_eq!(schema(&c), latest, "from {k}");
         }
+    }
+
+    /// A file of the build before `mongo_queries` (version 3) keeps its data and gains the
+    /// table; a query recorded afterwards is listed.
+    #[test]
+    fn migration_from_previous_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.db");
+        {
+            let c = Connection::open(&path).unwrap();
+            for sql in &MIGRATIONS[..3] {
+                c.execute_batch(sql).unwrap();
+            }
+            c.pragma_update(None, "user_version", 3).unwrap();
+            c.execute_batch(
+                r##"INSERT INTO connections VALUES('c', 'c', '{"id":"c","name":"c","color":"#888","envTag":"local","kind":"mongoDb","host":"h","port":27017,"user":"u","database":null,"sqlitePath":null,"passwordMode":"none","group":null}');
+                   INSERT INTO query_history(connection_id, sql, executed_at) VALUES('c', 'select 1', 1);
+                   INSERT INTO boards VALUES('b', 'c', 'Board', '{}', 1);"##,
+            )
+            .unwrap();
+        }
+        let store = ConnectionStore::open(&path).unwrap();
+        let q = crate::driver::mongo::query::DocumentQuery {
+            filter: "{a: 1}".into(),
+            ..Default::default()
+        };
+        assert!(crate::mongo_queries::record(&store, "c", "db", "coll", &q).unwrap());
+        drop(store);
+        let c = Connection::open(&path).unwrap();
+        assert_eq!(user_version(&c), SCHEMA_VERSION);
+        assert_eq!(SCHEMA_VERSION, 4);
+        let count = |table: &str| -> i64 {
+            c.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+                .unwrap()
+        };
+        for table in ["connections", "query_history", "boards", "mongo_queries"] {
+            assert_eq!(count(table), 1, "{table}");
+        }
+    }
+
+    #[test]
+    fn deleting_connection_deletes_its_queries() {
+        use crate::driver::mongo::query::DocumentQuery;
+        use crate::mongo_queries::{list, record, set_favorite};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sub").join("app.db");
+        let store = ConnectionStore::open(&path).unwrap();
+        let sec = MemorySecretStore::new();
+        let a = save_connection(&store, &sec, cfg("a", PasswordMode::Ask), None, None).unwrap();
+        let b = save_connection(&store, &sec, cfg("b", PasswordMode::Ask), None, None).unwrap();
+        let q = |f: &str| DocumentQuery {
+            filter: f.into(),
+            ..Default::default()
+        };
+        for id in [&a.id, &b.id] {
+            record(&store, id, "db", "coll", &q("{email: 'ann@example.com'}")).unwrap();
+            record(&store, id, "db", "coll", &q("{n: 1}")).unwrap();
+            let fav = list(&store, id, "db", "coll").unwrap()[0].id;
+            set_favorite(&store, id, fav, Some("Mine")).unwrap();
+        }
+        delete_connection(&store, &sec, &a.id).unwrap();
+        // Favorites included; the other connection keeps its queries.
+        assert!(list(&store, &a.id, "db", "coll").unwrap().is_empty());
+        assert_eq!(list(&store, &b.id, "db", "coll").unwrap().len(), 2);
+        let left: i64 = store
+            .with_conn(|c| {
+                c.query_row(
+                    "SELECT COUNT(*) FROM mongo_queries WHERE connection_id = ?1",
+                    params![a.id],
+                    |r| r.get(0),
+                )
+                .map_err(io_err)
+            })
+            .unwrap();
+        assert_eq!(left, 0);
+        // Rows an older build left behind for a deleted connection go at the next open.
+        store
+            .with_conn(|c| {
+                c.execute(
+                    "INSERT INTO mongo_queries(connection_id, \"database\", collection, query_json, used_at)
+                     VALUES('gone', 'db', 'coll', '{}', 1)",
+                    [],
+                )
+                .map_err(io_err)
+            })
+            .unwrap();
+        drop(store);
+        let store = ConnectionStore::open(&path).unwrap();
+        assert!(list(&store, "gone", "db", "coll").unwrap().is_empty());
+        assert_eq!(list(&store, &b.id, "db", "coll").unwrap().len(), 2);
     }
 
     #[test]
