@@ -156,7 +156,7 @@ pub enum TableAction {
 }
 
 /// What the preview of a commit warns about.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(
     tag = "kind",
     rename_all = "camelCase",
@@ -174,8 +174,10 @@ pub enum DdlNote {
     IndexesAffected { names: Vec<String> },
 }
 
-/// The SQL of a commit, as the interface shows it before running it.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+/// The SQL of a commit, as the interface shows it before running it, and as it sends it
+/// back with the commit: what the user approved (`SessionManager::structure_apply` runs
+/// nothing when the preview of the table as it is then differs in any field).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StructurePreview {
     pub statements: Vec<String>,
@@ -837,19 +839,20 @@ mod tests {
             notes,
             rebuild: true,
         };
-        assert_eq!(
-            serde_json::to_value(plan.preview()).unwrap(),
-            json!({
-                "statements": ["ALTER TABLE \"t\" DROP COLUMN \"f\""],
-                "transactional": true,
-                "notes": [
-                    {"kind": "tableRebuild"},
-                    {"kind": "nonTransactional"},
-                    {"kind": "notStrictSqlMode"},
-                    {"kind": "indexesAffected", "names": ["i"]}
-                ]
-            })
-        );
+        let preview_wire = json!({
+            "statements": ["ALTER TABLE \"t\" DROP COLUMN \"f\""],
+            "transactional": true,
+            "notes": [
+                {"kind": "tableRebuild"},
+                {"kind": "nonTransactional"},
+                {"kind": "notStrictSqlMode"},
+                {"kind": "indexesAffected", "names": ["i"]}
+            ]
+        });
+        assert_eq!(serde_json::to_value(plan.preview()).unwrap(), preview_wire);
+        // And what the interface sends back with the commit, as what was approved.
+        let approved: StructurePreview = serde_json::from_value(preview_wire).unwrap();
+        assert_eq!(approved, plan.preview());
         let failed = StructureOutcome {
             applied: false,
             failed_index: Some(1),
