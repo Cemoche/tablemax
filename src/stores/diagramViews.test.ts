@@ -69,3 +69,16 @@ test("view_per_tab_dropped_on_close", async () => {
   before.dropView("nope");
   expect(useDiagramViews.getState()).toBe(before);
 });
+
+test("patch_view_changes_only_a_view_the_tab_has", () => {
+  const s = useDiagramViews.getState();
+  // A closed tab (no view): nothing is created.
+  const before = useDiagramViews.getState();
+  s.patchView("gone", { viewport: { x: 1, y: 1, zoom: 1 } });
+  expect(useDiagramViews.getState()).toBe(before);
+  expect(useDiagramViews.getState().views.has("gone")).toBe(false);
+  // A tab that has one: changed, the rest kept.
+  s.setView("d1", { keysOnly: true });
+  useDiagramViews.getState().patchView("d1", { selected: "orders" });
+  expect(useDiagramViews.getState().getView("d1")).toEqual({ ...DEFAULT_DIAGRAM_VIEW, keysOnly: true, selected: "orders" });
+});

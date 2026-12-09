@@ -30,7 +30,13 @@ interface DiagramViewsState {
   /** By tab id. */
   views: Map<string, DiagramView>;
   getView: (tabId: string) => DiagramView;
+  /** Sets a tab's view, creating it (the tab's first layout). */
   setView: (tabId: string, patch: Partial<DiagramView>) => void;
+  /**
+   * Changes a view the tab already has, and nothing for a tab without one: a tab closed (its
+   * view dropped) whose canvas reports its view while it unmounts must not get it back.
+   */
+  patchView: (tabId: string, patch: Partial<DiagramView>) => void;
   /** Forgets a tab's view (the workspaces store calls it when the tab or its workspace closes). */
   dropView: (tabId: string) => void;
 }
@@ -48,6 +54,14 @@ export const useDiagramViews = create<DiagramViewsState>((set, get) => ({
     set((s) => {
       const views = new Map(s.views);
       views.set(tabId, { ...(s.views.get(tabId) ?? DEFAULT_DIAGRAM_VIEW), ...patch });
+      return { views };
+    }),
+  patchView: (tabId, patch) =>
+    set((s) => {
+      const view = s.views.get(tabId);
+      if (!view) return s;
+      const views = new Map(s.views);
+      views.set(tabId, { ...view, ...patch });
       return { views };
     }),
   dropView: (tabId) =>

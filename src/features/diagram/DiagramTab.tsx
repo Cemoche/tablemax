@@ -130,15 +130,17 @@ function SchemaDiagram({ workspaceId, tabId, schema }: { workspaceId: string; ta
                   ? "ready"
                   : "laying";
 
-  const setView = useDiagramViews((s) => s.setView);
+  // Only ever a view the tab has (its layout made it): a closed tab's canvas reporting its
+  // view as it unmounts changes nothing.
+  const patchView = useDiagramViews((s) => s.patchView);
   const openTableTab = useWorkspaces((s) => s.openTableTab);
   const canvas = useRef<DiagramCanvasHandle>(null);
   /** The table being dragged and where it is (no React update while it moves). */
   const moving = useRef<{ id: string; p: Point } | null>(null);
 
   const state: DrawState = useMemo(() => ({ ...IDLE_STATE, selected }), [selected]);
-  const onSelect = useCallback((id: string | null) => setView(tabId, { selected: id }), [setView, tabId]);
-  const onViewport = useCallback((v: Viewport) => setView(tabId, { viewport: v }), [setView, tabId]);
+  const onSelect = useCallback((id: string | null) => patchView(tabId, { selected: id }), [patchView, tabId]);
+  const onViewport = useCallback((v: Viewport) => patchView(tabId, { viewport: v }), [patchView, tabId]);
   const onMove = useCallback((id: string, p: Point) => {
     moving.current = { id, p };
   }, []);
@@ -151,9 +153,9 @@ function SchemaDiagram({ workspaceId, tabId, schema }: { workspaceId: string; ta
       // A copy without a prototype (a table may be called `__proto__`), this table moved.
       const next = Object.assign(Object.create(null) as Record<string, Point>, entry.positions);
       next[id] = move.p;
-      setView(tabId, { layout: { ...entry, positions: next } });
+      patchView(tabId, { layout: { ...entry, positions: next } });
     },
-    [model, setView, tabId],
+    [model, patchView, tabId],
   );
   const onOpen = useCallback(
     (id: string) => {
@@ -262,7 +264,7 @@ function SchemaDiagram({ workspaceId, tabId, schema }: { workspaceId: string; ta
             onZoomIn={() => canvas.current?.zoomBy(ZOOM_STEP)}
             onZoomReset={() => canvas.current?.zoomTo(1)}
             onFit={() => canvas.current?.fit()}
-            onKeysOnly={() => setView(tabId, { keysOnly: !keysOnly })}
+            onKeysOnly={() => patchView(tabId, { keysOnly: !keysOnly })}
             onRefresh={read.retry}
             onOpen={() => {
               if (selected !== null) onOpen(selected);

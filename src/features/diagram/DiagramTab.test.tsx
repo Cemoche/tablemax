@@ -20,6 +20,7 @@ import { PaneContext } from "../workspace/paneContext";
 import { type CanvasTestEnv, installCanvasEnv } from "./canvasTestEnv";
 import { DiagramTab, type DiagramTabData } from "./DiagramTab";
 import type { LayoutResult } from "./layout";
+import { buildModel } from "./model";
 import { runLayout } from "./runLayout";
 import { buildScene } from "./scene";
 import type { Point } from "./types";
@@ -31,6 +32,10 @@ vi.mock("../../lib/ipc");
 vi.mock("./runLayout", async (importOriginal) => {
   const m = await importOriginal<typeof import("./runLayout")>();
   return { runLayout: vi.fn(m.runLayout) };
+});
+vi.mock("./model", async (importOriginal) => {
+  const m = await importOriginal<typeof import("./model")>();
+  return { ...m, buildModel: vi.fn(m.buildModel) };
 });
 vi.mock("./scene", async (importOriginal) => {
   const m = await importOriginal<typeof import("./scene")>();
@@ -532,4 +537,45 @@ test("names_from_the_database_are_text_in_the_page", async () => {
   expect(document.querySelector("img")).toBeNull();
   // The canvas's own name says counts only.
   expect(document.querySelector("canvas")).toHaveAccessibleName(strings.diagram.scene.canvasLabel(2, 3));
+});
+
+// closeTab and closeWorkspace drop the view BEFORE the tab leaves the store, so the canvas
+// unmounts after: its last report must not bring the closed tab's view back (review of #527).
+test("closing_the_tab_right_after_a_wheel_leaves_no_view_behind", async () => {
+  const view = render(<DiagramTab workspace={ws()} tab={TAB} />);
+  await shown();
+  fireEvent.wheel(area(), { deltaY: 40, clientX: 10, clientY: 10 });
+  useDiagramViews.getState().dropView("d1");
+  view.unmount();
+  expect(useDiagramViews.getState().views.has("d1")).toBe(false);
+});
+
+test("closing_the_tab_mid_pan_leaves_no_view_behind", async () => {
+  const view = render(<DiagramTab workspace={ws()} tab={TAB} />);
+  await shown();
+  fireEvent.pointerDown(area(), { clientX: 790, clientY: 590, pointerId: 1, button: 0, buttons: 1 });
+  fireEvent.pointerMove(area(), { clientX: 700, clientY: 500, pointerId: 1, button: 0, buttons: 1 });
+  useDiagramViews.getState().dropView("d1");
+  view.unmount();
+  expect(useDiagramViews.getState().views.has("d1")).toBe(false);
+});
+
+test("the_model_is_built_once_per_graph_and_keys_only_choice", async () => {
+  const view = render(<DiagramTab workspace={ws()} tab={TAB} />);
+  await shown();
+  expect(buildModel).toHaveBeenCalledTimes(1);
+  // Renders (a selection, a zoom, a new workspace object) and a tab switch build nothing.
+  for (let i = 0; i < 5; i++) view.rerender(<DiagramTab workspace={ws()} tab={TAB} />);
+  act(() => useDiagramViews.getState().patchView("d1", { selected: "t1" }));
+  await userEvent.setup().click(button(C.zoomIn));
+  view.unmount();
+  render(<DiagramTab workspace={ws()} tab={TAB} />);
+  expect(area()).toBeInTheDocument();
+  expect(buildModel).toHaveBeenCalledTimes(1);
+  // Keys only builds its model once; back to all columns reuses the first one.
+  await userEvent.setup().click(button(C.keysOnly));
+  await waitFor(() => expect(button(C.keysOnly)).toHaveAttribute("aria-pressed", "true"));
+  await userEvent.setup().click(button(C.keysOnly));
+  await waitFor(() => expect(button(C.keysOnly)).toHaveAttribute("aria-pressed", "false"));
+  expect(buildModel).toHaveBeenCalledTimes(2);
 });
