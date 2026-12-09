@@ -171,3 +171,40 @@ test("the title's dot takes the environment tag's colour from the --tag-* tokens
   expect(dot).toHaveClass("bg-tag-prod-text");
   expect(dot?.className).not.toMatch(/env-/);
 });
+
+test("dangerous_lines_are_marked", () => {
+  render(
+    <ConfirmRunDialog
+      connectionName="Cache"
+      envTag="local"
+      statements={["GET a", "SET a 1", "FLUSHDB"]}
+      flagged={[1, 2]}
+      dangerous={[2]}
+      labels={["Line 4", "Line 5", "Line 9"]}
+      note="Only some lines are listed."
+      onRun={() => {}}
+      onCancel={() => {}}
+    />,
+  );
+  const items = screen.getAllByRole("listitem");
+  // The dangerous line says so in words (not by colour alone), the others do not.
+  expect(items[2]).toHaveAttribute("data-dangerous", "true");
+  expect(items[2]).toHaveTextContent(strings.console.confirm.dangerous);
+  expect(items[2]).toHaveTextContent(strings.safety.needsConfirmation);
+  expect(items[2].className).toContain("border-danger");
+  for (const other of [items[0], items[1]]) {
+    expect(other).not.toHaveAttribute("data-dangerous");
+    expect(other).not.toHaveTextContent(strings.console.confirm.dangerous);
+  }
+  expect(items[1]).toHaveAttribute("data-flagged", "true");
+  // The console's labels (editor lines) replace "Statement n"; the note is shown.
+  expect(items.map((i) => i.querySelector("span")?.textContent)).toEqual(["Line 4", "Line 5", "Line 9"]);
+  expect(screen.getByRole("dialog")).toHaveTextContent("Only some lines are listed.");
+});
+
+test("without the console's props the dialog is as before", () => {
+  setup();
+  const items = screen.getAllByRole("listitem");
+  expect(items.map((i) => i.querySelector("span")?.textContent)).toEqual([1, 2, 3].map((n) => strings.safety.statementLabel(n)));
+  for (const item of items) expect(item).not.toHaveAttribute("data-dangerous");
+});
