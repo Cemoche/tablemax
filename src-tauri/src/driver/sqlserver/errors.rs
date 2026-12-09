@@ -212,6 +212,12 @@ pub(crate) fn connect_error(e: Error, ctx: &ConnectContext<'_>) -> AppError {
     match e {
         Error::Server(t) => login_refused(t.code(), t.message(), ctx),
         Error::Tls(m) => tls_error(&m, ctx),
+        // The TLS handshake's own failures (a certificate refused, an alert) come back from
+        // tokio-rustls as I/O errors of this kind.
+        Error::Io {
+            kind: IoErrorKind::InvalidData,
+            message,
+        } => tls_error(&message, ctx),
         Error::Io { kind, message } => match kind {
             IoErrorKind::UnexpectedEof
             | IoErrorKind::ConnectionReset
@@ -398,6 +404,16 @@ mod tests {
             &ctx(&watch, SslMode::Require, None),
         );
         assert!(e.message.starts_with("the TLS handshake"), "{}", e.message);
+        // As tokio-rustls reports a refused certificate.
+        let e = connect_error(
+            Error::Io {
+                kind: IoErrorKind::InvalidData,
+                message: unknown.into(),
+            },
+            &ctx(&watch, SslMode::VerifyFull, None),
+        );
+        assert!(e.message.contains("CA file"), "{}", e.message);
+        assert!(e.message.contains("require"), "{}", e.message);
     }
 
     #[test]
