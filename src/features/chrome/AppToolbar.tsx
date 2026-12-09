@@ -1,10 +1,10 @@
-import { CircleX, Command, Database, Eye, ListChecks, PanelLeft, PanelRight, Plug, RotateCw, Settings } from "lucide-react";
+import { CircleX, Command, Database, Eye, ListChecks, PanelLeft, PanelRight, Plug, RotateCw, Settings, SquareTerminal } from "lucide-react";
 import { type MouseEvent, type ReactNode, useId, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import * as ipc from "../../lib/ipc";
 import { type KeymapActionId, useAction, useEffectiveShortcut } from "../../lib/keymap";
 import { formatShortcut } from "../../lib/platform";
-import { hasSystemTitleBar } from "../../lib/windowFrame";
+import { hasSystemTitleBar, hasTrafficLights } from "../../lib/windowFrame";
 import { softDisabled } from "../../lib/softDisabled";
 import { strings } from "../../lib/strings";
 import { type TipProps, tip } from "../../lib/tooltip";
@@ -14,14 +14,14 @@ import { useChrome, useOnRequest } from "../../stores/chrome";
 import { useConnections } from "../../stores/connections";
 import { usePendingChanges } from "../../stores/pendingChanges";
 import { runHasResults, useQueryRuns } from "../../stores/queryRuns";
-import { type Workspace, capabilitiesOf, useWorkspaces } from "../../stores/workspaces";
+import { type Workspace, capabilitiesOf, useQueryTabKind, useWorkspaces } from "../../stores/workspaces";
 import { focusActiveTab } from "../workspace/focusActiveTab";
 import { ConfirmDialog } from "../workspace/ConfirmDialog";
 import { tableLabel } from "../workspace/tabInfo";
 import { ConnectionPopover } from "./ConnectionPopover";
 import { SafeModeMenu } from "./SafeModeMenu";
 import { StatusPill } from "./StatusPill";
-import { ICON, iconButton, pillGroup } from "./toolbarStyles";
+import { ICON, TRAFFIC_LIGHTS_INSET, iconButton, pillGroup } from "./toolbarStyles";
 import { TransferCenter } from "../transfer/TransferCenter";
 import { WindowControls } from "./WindowControls";
 import { toggleMaximize, useTrackMaximized } from "./windowState";
@@ -44,7 +44,10 @@ function useHint(label: string, id: KeymapActionId): TipProps {
   return tip(label, formatShortcut(useEffectiveShortcut(id)));
 }
 
-/** Reloads what the workspace shows: its sidebar, its catalog and the active table tab's page. */
+/**
+ * Reloads what the workspace shows: its sidebar, its catalog and the active tab's content (a
+ * table tab's page, a diagram tab's schema).
+ */
 function reloadWorkspace(ws: Workspace | null) {
   if (!ws || ws.status !== "connected") return;
   const chrome = useChrome.getState();
@@ -52,6 +55,8 @@ function reloadWorkspace(ws: Workspace | null) {
   if (ws.currentSchema !== null) void useCatalog.getState().refreshCatalog(ws.id, ws.currentSchema);
   const tab = ws.tabs.find((x) => x.id === ws.activeTabId);
   if (tab?.kind === "table") chrome.requestReload(tab.id);
+  // ER diagrams: the active diagram tab reads its schema again.
+  if (tab?.kind === "diagram") chrome.requestReload(tab.id);
 }
 
 interface Props {
@@ -69,11 +74,16 @@ interface Props {
  * status pill [reload · command palette (Open anything)] [row details] and the window
  * buttons. TableMax has no metrics view and no console panel yet, so their buttons are not
  * shown (#104). A press on its empty space moves the window; a double press maximizes or
- * restores it.
+ * restores it. On macOS the window buttons are the native traffic lights, over the left of
+ * the toolbar, which keeps that side free for them (#158); in full screen macOS hides them
+ * and the toolbar takes the room back.
  */
 export function AppToolbar({ workspace, connectError = null, onEditConnection }: Props) {
   // Our title bar (window buttons, drag, double-press maximize) only on a frameless window.
   const ownBar = !hasSystemTitleBar();
+  // The native traffic lights sit over our bar's left side, except in full screen.
+  const fullscreen = useChrome((s) => s.fullscreen) && hasTrafficLights();
+  const lights = ownBar && hasTrafficLights() && !fullscreen;
   useTrackMaximized();
   useAction("workspace.reload", () => reloadWorkspace(workspace));
   const settingsHint = useHint(strings.settings.open, "settings.open");
@@ -84,6 +94,8 @@ export function AppToolbar({ workspace, connectError = null, onEditConnection }:
     // Only presses 1 and 2 count, as in Tauri's own drag regions: a third one (detail 3+)
     // would move the window the second press just maximized, a drag to restore it (#153).
     if (!ownBar || e.button !== 0 || e.detail > 2) return;
+    // A full screen window has no title bar: nothing to move or zoom.
+    if (fullscreen) return;
     // React events bubble along the React tree, portals included: a press in a portalled
     // dialog or popover (its overlay too) is not on the toolbar.
     if (!e.currentTarget.contains(e.target as Node)) return;
@@ -97,7 +109,7 @@ export function AppToolbar({ workspace, connectError = null, onEditConnection }:
   return (
     <header
       onMouseDown={onMouseDown}
-      className="flex h-13 shrink-0 items-center gap-2 border-b border-sep bg-win px-2.5 select-none"
+      className={`flex h-13 shrink-0 items-center gap-2 border-b border-sep bg-win ${lights ? TRAFFIC_LIGHTS_INSET : "px-2.5"} select-none`}
     >
       {workspace ? (
         <WorkspaceTools workspace={workspace} connectError={connectError} onEditConnection={onEditConnection} />
@@ -174,6 +186,9 @@ function WorkspaceTools({
   const commitHint = useHint(t.commit, "grid.commit");
   const databaseHint = useHint(t.database, "database.open");
   const sqlHint = useHint(t.sql, "editor.open");
+  const consoleHint = useHint(strings.console.openConsole, "editor.open");
+  // The SQL editor, or the command console of a key-value workspace (never both).
+  const queryKind = useQueryTabKind(workspace);
   const reloadHint = useHint(t.reload, "workspace.reload");
   const discardHint = useHint(t.discard, "grid.discard");
   const previewHint = useHint(t.preview, "grid.preview");
@@ -361,7 +376,7 @@ function WorkspaceTools({
         >
           <Database aria-hidden {...ICON} />
         </button>
-        {caps.sqlEditor && (
+        {queryKind === "sql" && (
           <button
             type="button"
             aria-label={t.sql}
@@ -370,6 +385,18 @@ function WorkspaceTools({
             className={`${iconButton} w-auto px-2.5 font-sans text-xs font-bold tracking-wide`}
           >
             <span aria-hidden>{t.sqlText}</span>
+          </button>
+        )}
+        {/* A key-value workspace (Redis): the same place opens its command console. */}
+        {queryKind === "console" && (
+          <button
+            type="button"
+            aria-label={strings.console.openConsole}
+            {...consoleHint}
+            onClick={() => openQueryTab(workspace.id)}
+            className={iconButton}
+          >
+            <SquareTerminal aria-hidden {...ICON} />
           </button>
         )}
       </Group>

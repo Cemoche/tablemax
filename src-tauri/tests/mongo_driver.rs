@@ -6,7 +6,12 @@ mod common;
 use std::sync::Arc;
 
 use common::{mongo_params, mongo_reader_url, mongo_urls, ssh_addr, ssl};
+use mongodb::bson::{Document, doc};
+use tablemax_lib::driver::mongo::bson_value::DocFormat;
 use tablemax_lib::driver::mongo::options::check_tunnel;
+use tablemax_lib::driver::mongo::query::{
+    DocumentPage, DocumentQuery, INLINE_DOC_BYTES, MAX_PAGE_BYTES,
+};
 use tablemax_lib::driver::tls::SslMode;
 use tablemax_lib::driver::{
     self, AnySession, ConnectParams, DbObject, DocumentSession, ObjectKind, ObjectRef, RowCount,
@@ -15,6 +20,7 @@ use tablemax_lib::error::{AppResult, ErrorKind};
 use tablemax_lib::ssh::known_hosts::KnownHosts;
 use tablemax_lib::ssh::tunnel::{HostKeyPolicy, SshAuthMaterial, SshTarget, open_tunnel};
 use tablemax_lib::store::MongoSettings;
+use tablemax_lib::value::CellValue;
 
 const DB: &str = "tablemax_test";
 
@@ -41,16 +47,26 @@ fn obj(db: &str, name: &str) -> ObjectRef {
     }
 }
 
+/// The seeded objects among `objects`: not the collections `t_…` a test of this file may
+/// be creating at the same moment ([`Scratch`]).
 fn names(objects: &[DbObject]) -> Vec<(String, ObjectKind)> {
-    objects.iter().map(|o| (o.name.clone(), o.kind)).collect()
+    objects
+        .iter()
+        .filter(|o| !o.name.starts_with("t_"))
+        .map(|o| (o.name.clone(), o.kind))
+        .collect()
 }
 
 fn seeded() -> Vec<(String, ObjectKind)> {
     vec![
         ("customers".into(), ObjectKind::Table),
+        ("mixed".into(), ObjectKind::Table),
         ("odd_names".into(), ObjectKind::Table),
         ("orders".into(), ObjectKind::Table),
         ("paid_orders".into(), ObjectKind::View),
+        ("shuffled".into(), ObjectKind::Table),
+        ("shuffled_view".into(), ObjectKind::View),
+        ("typed_ids".into(), ObjectKind::Table),
     ]
 }
 
@@ -91,13 +107,14 @@ async fn lists_databases_collections_and_views() {
         assert_eq!(names(&objects), seeded(), "no system.* collection");
         assert!(objects.iter().all(|o| o.schema.as_deref() == Some(DB)));
         // `None`: the connection's database.
-        assert_eq!(s.list_objects(None).await.unwrap(), objects);
+        assert_eq!(names(&s.list_objects(None).await.unwrap()), seeded());
 
         let catalog = s.catalog(Some(DB)).await.unwrap();
         assert_eq!(catalog.schema.as_deref(), Some(DB));
         let tables: Vec<_> = catalog
             .tables
             .iter()
+            .filter(|t| !t.name.starts_with("t_"))
             .map(|t| (t.name.clone(), t.kind))
             .collect();
         assert_eq!(tables, seeded());
@@ -321,7 +338,6 @@ async fn cancel_returns_at_once() {
 /// (`tablemax_test.odd_names`, seeded by `tests/docker/mongo-init.js`).
 #[tokio::test]
 async fn filter_with_reaches_odd_names() {
-    use mongodb::bson::{Document, doc};
     use tablemax_lib::driver::mongo::input::{filter_with, parse_object};
 
     let client = mongodb::Client::with_uri_str(mongo_reader_url())
@@ -367,4 +383,1166 @@ async fn filter_with_reaches_odd_names() {
         let n = coll.count_documents(filter).await.unwrap();
         assert_eq!(n, u64::from(found), "{text}");
     }
+}
+
+// ---- Document reads (`driver::mongo::query`), as `reader` unless a test says otherwise ----
+
+async fn reader() -> Arc<dyn DocumentSession> {
+    connect(&mongo_params(&mongo_reader_url())).await.unwrap()
+}
+
+fn seed(name: &str) -> ObjectRef {
+    obj(DB, name)
+}
+
+fn q(filter: &str) -> DocumentQuery {
+    DocumentQuery {
+        filter: filter.into(),
+        ..Default::default()
+    }
+}
+
+async fn page(
+    s: &Arc<dyn DocumentSession>,
+    o: &ObjectRef,
+    query: &DocumentQuery,
+    offset: u64,
+    limit: u32,
+) -> DocumentPage {
+    s.find_page(o, query, offset, limit, &[])
+        .await
+        .unwrap_or_else(|e| panic!("{}: {query:?}: {}", o.name, e.message))
+}
+
+/// The integer `_id`s of a page, read from their canonical Extended JSON.
+fn int_ids(p: &DocumentPage) -> Vec<i64> {
+    p.ids
+        .iter()
+        .map(|id| {
+            let v: serde_json::Value = serde_json::from_str(id).unwrap();
+            v["$numberInt"]
+                .as_str()
+                .unwrap_or_else(|| panic!("not an int _id: {id}"))
+                .parse()
+                .unwrap()
+        })
+        .collect()
+}
+
+/// The cell of `column` in row `row`.
+fn cell_of<'a>(p: &'a DocumentPage, row: usize, column: &str) -> &'a CellValue {
+    let at = p
+        .columns
+        .iter()
+        .position(|c| c == column)
+        .unwrap_or_else(|| panic!("no column {column:?} in {:?}", p.columns));
+    &p.rows[row][at]
+}
+
+fn random_hex() -> String {
+    uuid::Uuid::new_v4().simple().to_string()
+}
+
+/// A collection `t_<random>_<label>` of tablemax_test that one test writes as `root` (the
+/// first server) and drops at the end; `reader` may read it.
+struct Scratch {
+    client: mongodb::Client,
+    name: String,
+}
+
+impl Scratch {
+    async fn new(label: &str) -> Self {
+        let client = mongodb::Client::with_uri_str(&mongo_urls()[0])
+            .await
+            .unwrap();
+        Self {
+            client,
+            name: format!("t_{}_{label}", random_hex()),
+        }
+    }
+
+    fn coll(&self) -> mongodb::Collection<Document> {
+        self.client.database(DB).collection(&self.name)
+    }
+
+    fn obj(&self) -> ObjectRef {
+        obj(DB, &self.name)
+    }
+
+    async fn remove(self) {
+        self.coll().drop().await.unwrap();
+        self.client.shutdown().immediate(true).await;
+    }
+}
+
+#[tokio::test]
+async fn pages_follow_id_order_without_sort() {
+    let s = reader().await;
+    let o = seed("shuffled");
+    // Inserted as 3, 1, 2, 5, 4: the pages follow `_id`, whatever the natural order.
+    let first = page(&s, &o, &q(""), 0, 2).await;
+    assert_eq!(int_ids(&first), [1, 2]);
+    assert_eq!(first.columns, ["_id", "n"]);
+    assert_eq!(cell_of(&first, 0, "n"), &CellValue::Text("a".into()));
+    assert!(!first.truncated && !first.columns_capped);
+    assert_eq!(int_ids(&page(&s, &o, &q(""), 2, 2).await), [3, 4]);
+    assert_eq!(int_ids(&page(&s, &o, &q(""), 4, 2).await), [5]);
+    let past = page(&s, &o, &q(""), 6, 2).await;
+    assert!(past.rows.is_empty() && past.docs.is_empty() && past.ids.is_empty());
+    // Each document travels as relaxed Extended JSON, with its size.
+    let doc0: serde_json::Value =
+        serde_json::from_str(first.docs[0].ejson.as_deref().unwrap()).unwrap();
+    assert_eq!(doc0, serde_json::json!({"_id": 1, "n": "a"}));
+    assert!(first.docs[0].size > 0 && first.docs[0].size < 64);
+    // A collection that does not exist says so.
+    let e = s
+        .find_page(&seed("nope"), &q(""), 0, 2, &[])
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind, ErrorKind::NotFound, "{}", e.message);
+    s.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn user_sort_is_sent_as_is() {
+    let s = reader().await;
+    let o = seed("orders");
+    let sorted = |sort: &str| DocumentQuery {
+        sort: sort.into(),
+        ..Default::default()
+    };
+    let p = page(&s, &o, &sorted("{total: -1}"), 0, 10).await;
+    assert_eq!(int_ids(&p), [1, 4, 2, 3]);
+    // Several keys, in the order typed.
+    let p = page(&s, &o, &sorted("{status: 1, total: 1}"), 0, 10).await;
+    assert_eq!(int_ids(&p), [4, 2, 3, 1]);
+    let p = page(&s, &o, &sorted("{status: -1, total: -1}"), 1, 2).await;
+    assert_eq!(int_ids(&p), [3, 2]);
+    // Natural order is a sort like another.
+    let p = page(&s, &seed("shuffled"), &sorted("{$natural: 1}"), 0, 10).await;
+    assert_eq!(int_ids(&p), [3, 1, 2, 5, 4]);
+    s.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn filter_projection_collation_hint_skip_limit() {
+    let s = reader().await;
+    let orders = seed("orders");
+    // Filter.
+    let p = page(&s, &orders, &q("{status: 'paid'}"), 0, 10).await;
+    assert_eq!(int_ids(&p), [1, 3]);
+    let p = page(&s, &orders, &q("{total: {$gt: 40, $lt: 120}}"), 0, 10).await;
+    assert_eq!(int_ids(&p), [4]);
+    // Projection: the columns follow it.
+    let project = |project: &str| DocumentQuery {
+        project: project.into(),
+        ..Default::default()
+    };
+    let p = page(&s, &orders, &project("{status: 1}"), 0, 10).await;
+    assert_eq!(p.columns, ["_id", "status"]);
+    assert_eq!(p.rows.len(), 4);
+    assert_eq!(cell_of(&p, 0, "status"), &CellValue::Text("paid".into()));
+    let p = page(&s, &orders, &project("{_id: 0, total: 1}"), 0, 10).await;
+    assert_eq!(p.columns, ["total"]);
+    assert_eq!(p.ids, ["", "", "", ""], "no _id to reload by");
+    assert_eq!(cell_of(&p, 0, "total"), &CellValue::Float(120.5));
+    let p = s
+        .find_page(
+            &orders,
+            &project("{total: 0}"),
+            0,
+            10,
+            &["_id".into(), "customer".into(), "total".into()],
+        )
+        .await
+        .unwrap();
+    assert_eq!(p.columns, ["_id", "customer", "status"]);
+    // Collation: a case-insensitive match.
+    let customers = seed("customers");
+    assert!(
+        page(&s, &customers, &q("{name: 'ADA'}"), 0, 10)
+            .await
+            .rows
+            .is_empty()
+    );
+    let folded = DocumentQuery {
+        filter: "{name: 'ADA'}".into(),
+        collation: "{locale: 'en', strength: 2}".into(),
+        ..Default::default()
+    };
+    assert_eq!(int_ids(&page(&s, &customers, &folded, 0, 10).await), [1]);
+    assert_eq!(
+        s.count(&customers, &folded, 1000).await.unwrap(),
+        RowCount::Exact(1)
+    );
+    // Hint: an index name, its keys, and one that does not exist (the server's error).
+    for hint in ["_id_", "'_id_'", "{_id: 1}"] {
+        let hinted = DocumentQuery {
+            hint: hint.into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            int_ids(&page(&s, &orders, &hinted, 0, 10).await),
+            [1, 2, 3, 4]
+        );
+    }
+    let bad = DocumentQuery {
+        hint: "no_such_index".into(),
+        ..Default::default()
+    };
+    let e = s.find_page(&orders, &bad, 0, 10, &[]).await.unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Query, "{}", e.message);
+    // Skip and limit of the query bar: the pages are cut inside them.
+    let window = DocumentQuery {
+        skip: Some(1),
+        limit: Some(2),
+        ..Default::default()
+    };
+    assert_eq!(int_ids(&page(&s, &orders, &window, 0, 10).await), [2, 3]);
+    assert_eq!(int_ids(&page(&s, &orders, &window, 1, 10).await), [3]);
+    assert!(page(&s, &orders, &window, 2, 10).await.rows.is_empty());
+    assert_eq!(int_ids(&page(&s, &orders, &window, 0, 1).await), [2]);
+    s.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn heterogeneous_fields_and_odd_names() {
+    let s = reader().await;
+    let o = seed("mixed");
+    let fields = s.sample_fields(&o).await.unwrap();
+    assert_eq!(fields, ["_id", "v", "n", "only1", "a.b", "$x", "", "late"]);
+
+    // The sampled columns stay the same from one page to the next.
+    let first = s.find_page(&o, &q(""), 0, 2, &fields).await.unwrap();
+    let second = s.find_page(&o, &q(""), 2, 2, &fields).await.unwrap();
+    assert_eq!(first.columns, fields);
+    assert_eq!(second.columns, fields);
+    assert_eq!(int_ids(&first), [1, 2]);
+    assert_eq!(int_ids(&second), [3, 4]);
+    // The same field with four types.
+    assert_eq!(cell_of(&first, 0, "v"), &CellValue::Int(1));
+    assert_eq!(cell_of(&first, 1, "v"), &CellValue::Text("one".into()));
+    assert_eq!(
+        cell_of(&second, 0, "v"),
+        &CellValue::Json(r#"{"a": 1}"#.into())
+    );
+    assert_eq!(cell_of(&second, 1, "v"), &CellValue::Json("[1, 2]".into()));
+    // null is not absent.
+    assert_eq!(cell_of(&first, 0, "n"), &CellValue::Null);
+    assert_eq!(cell_of(&first, 1, "n"), &CellValue::Int(5));
+    assert_eq!(cell_of(&second, 0, "n"), &CellValue::Absent);
+    assert_eq!(cell_of(&first, 0, "only1"), &CellValue::Text("x".into()));
+    assert_eq!(cell_of(&first, 1, "only1"), &CellValue::Absent);
+    // Odd names are columns of their own.
+    assert_eq!(cell_of(&second, 0, "a.b"), &CellValue::Bool(true));
+    assert_eq!(cell_of(&second, 0, "$x"), &CellValue::Int(1));
+    assert_eq!(cell_of(&second, 0, ""), &CellValue::Int(0));
+    for odd in ["a.b", "$x", ""] {
+        assert_eq!(cell_of(&first, 0, odd), &CellValue::Absent, "{odd:?}");
+    }
+    assert_eq!(
+        cell_of(&second, 1, "late"),
+        &CellValue::Temporal("2024-01-02T03:04:05.678Z".into())
+    );
+
+    // Without a sample: a page's own fields, then the next page adds its new ones at the
+    // end, without moving the others.
+    let first = page(&s, &o, &q(""), 0, 2).await;
+    assert_eq!(first.columns, ["_id", "v", "n", "only1"]);
+    let second = s.find_page(&o, &q(""), 2, 2, &first.columns).await.unwrap();
+    assert_eq!(second.columns, fields);
+
+    // The collection of "Filter by this value": same odd names, as fields and columns.
+    let odd = seed("odd_names");
+    let names = s.sample_fields(&odd).await.unwrap();
+    assert_eq!(names, ["_id", "a.b", "$x", "", "a", "re", "d"]);
+    let p = page(&s, &odd, &q(""), 0, 10).await;
+    assert_eq!(p.columns, names);
+    assert_eq!(cell_of(&p, 0, "$x"), &CellValue::Text("$y".into()));
+    assert_eq!(cell_of(&p, 1, ""), &CellValue::Text("f".into()));
+    // A regex has no cell of its own: its canonical Extended JSON, as text.
+    assert!(
+        matches!(cell_of(&p, 0, "re"), CellValue::Text(t) if t.contains("$regularExpression")),
+        "{:?}",
+        cell_of(&p, 0, "re")
+    );
+    s.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn typed_ids_round_trip() {
+    let s = reader().await;
+    let o = seed("typed_ids");
+    let p = page(&s, &o, &q(""), 0, 50).await;
+    assert_eq!(p.rows.len(), 10);
+    let mut kinds = Vec::new();
+    for (i, id) in p.ids.iter().enumerate() {
+        let CellValue::Text(kind) = cell_of(&p, i, "kind") else {
+            panic!("kind of row {i}");
+        };
+        kinds.push(kind.as_str());
+        // The id a page gives reloads that very document, in every format.
+        let relaxed = s
+            .get_document(&o, id, DocFormat::RelaxedJson)
+            .await
+            .unwrap();
+        assert_eq!(Some(relaxed.as_str()), p.docs[i].ejson.as_deref(), "{id}");
+        let v: serde_json::Value = serde_json::from_str(&relaxed).unwrap();
+        assert_eq!(v["kind"], *kind, "{id}");
+        let canonical = s
+            .get_document(&o, id, DocFormat::CanonicalJson)
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_str(&canonical).unwrap();
+        assert_eq!(v["kind"], *kind, "{id}");
+        let shell = s.get_document(&o, id, DocFormat::Shell).await.unwrap();
+        assert!(
+            shell.contains(&format!("kind: \"{kind}\"")),
+            "{id}: {shell}"
+        );
+    }
+    kinds.sort_unstable();
+    assert_eq!(
+        kinds,
+        [
+            "date",
+            "decimal",
+            "document",
+            "document, other order",
+            "double",
+            "int",
+            "long",
+            "objectId",
+            "string",
+            "uuid"
+        ]
+    );
+    // By its typed value, not by how it is displayed: 7 and "7" are two documents.
+    let kind_of = |id: &'static str| {
+        let (s, o) = (s.clone(), o.clone());
+        async move {
+            let text = s.get_document(&o, id, DocFormat::RelaxedJson).await?;
+            let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+            Ok::<_, tablemax_lib::error::AppError>(v["kind"].as_str().unwrap().to_string())
+        }
+    };
+    assert_eq!(kind_of(r#"{"$numberInt": "7"}"#).await.unwrap(), "int");
+    assert_eq!(kind_of(r#""7""#).await.unwrap(), "string");
+    assert_eq!(
+        kind_of(r#"{"$numberDouble": "7.25"}"#).await.unwrap(),
+        "double"
+    );
+    assert_eq!(
+        kind_of(r#"{"$numberLong": "9007199254740993"}"#)
+            .await
+            .unwrap(),
+        "long"
+    );
+    assert_eq!(
+        kind_of(r#"{"$numberDecimal": "0.10"}"#).await.unwrap(),
+        "decimal"
+    );
+    assert_eq!(
+        kind_of(r#"{"$oid": "65f1a2b3c4d5e6f708091a2b"}"#)
+            .await
+            .unwrap(),
+        "objectId"
+    );
+    assert_eq!(
+        kind_of(r#"{"$binary": {"base64": "Cwx/Xj8KTFOdO2odLD5PUA==", "subType": "04"}}"#)
+            .await
+            .unwrap(),
+        "uuid"
+    );
+    assert_eq!(
+        kind_of(r#"{"$date": {"$numberLong": "1704164645678"}}"#)
+            .await
+            .unwrap(),
+        "date"
+    );
+    // A document `_id` is matched whole, its fields in order.
+    assert_eq!(
+        kind_of(r#"{"a": {"$numberInt": "1"}, "b": "x"}"#)
+            .await
+            .unwrap(),
+        "document"
+    );
+    assert_eq!(
+        kind_of(r#"{"b": "x", "a": {"$numberInt": "1"}}"#)
+            .await
+            .unwrap(),
+        "document, other order"
+    );
+    // Gone, or not an id.
+    let e = kind_of(r#"{"$numberInt": "8"}"#).await.unwrap_err();
+    assert_eq!(e.kind, ErrorKind::NotFound, "{}", e.message);
+    let e = kind_of(r#"{"$gt": ""}"#).await.unwrap_err();
+    assert_eq!(
+        e.kind,
+        ErrorKind::NotFound,
+        "an operator is a value here: {}",
+        e.message
+    );
+    for bad in ["", "  ", "{", "{\"$oid\": \"zz\"}"] {
+        let e = kind_of(bad).await.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Invalid, "{bad:?}: {}", e.message);
+        assert!(e.message.starts_with("id: "), "{bad:?}: {}", e.message);
+    }
+    s.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn oversized_document_is_deferred() {
+    const BIG: usize = 15 * 1024 * 1024;
+    let scratch = Scratch::new("big").await;
+    let big = "x".repeat(BIG);
+    scratch
+        .coll()
+        .insert_one(doc! {"_id": 1, "s": "small"})
+        .await
+        .unwrap();
+    for id in [2, 3, 4] {
+        scratch
+            .coll()
+            .insert_one(doc! {"_id": id, "s": big.as_str(), "tail": id})
+            .await
+            .unwrap();
+    }
+    drop(big);
+    let s = reader().await;
+    let o = scratch.obj();
+
+    // The page arrives, cut at its byte cap: the small document and one large one, not
+    // the 45 MiB the collection holds.
+    let p = page(&s, &o, &q(""), 0, 300).await;
+    assert_eq!(int_ids(&p), [1, 2]);
+    assert!(p.truncated, "more documents follow");
+    let read: u64 = p.docs.iter().map(|d| d.size).sum();
+    assert!(read <= MAX_PAGE_BYTES, "{read}");
+    // The small document is whole; the large one is deferred, its cell cut.
+    assert!(p.docs[0].ejson.as_deref().unwrap().contains("small"));
+    assert!(p.docs[1].size > BIG as u64 && p.docs[1].size > INLINE_DOC_BYTES);
+    assert_eq!(p.docs[1].ejson, None);
+    assert!(
+        matches!(
+            cell_of(&p, 1, "s"),
+            CellValue::LongText { len, preview } if *len == BIG as u64 && preview.len() == 10_000
+        ),
+        "a cut cell"
+    );
+    assert_eq!(cell_of(&p, 1, "tail"), &CellValue::Int(2));
+    // Loaded on demand, it comes whole.
+    let whole = s
+        .get_document(&o, &p.ids[1], DocFormat::RelaxedJson)
+        .await
+        .unwrap();
+    assert!(whole.len() > BIG, "{}", whole.len());
+    assert!(
+        whole.ends_with("\"tail\": 2\n}"),
+        "{}",
+        &whole[whole.len() - 40..]
+    );
+    drop(whole);
+    // The next pages go on from where this one stopped, one large document at a time.
+    let p = page(&s, &o, &q(""), 2, 300).await;
+    assert_eq!(int_ids(&p), [3]);
+    assert!(p.truncated);
+    let p = page(&s, &o, &q(""), 3, 300).await;
+    assert_eq!(int_ids(&p), [4]);
+    // The sample reads names only, and stops at the same cap.
+    assert_eq!(s.sample_fields(&o).await.unwrap(), ["_id", "s", "tail"]);
+    s.close().await.unwrap();
+    scratch.remove().await;
+}
+
+#[tokio::test]
+async fn counts_estimate_then_capped_exact() {
+    let s = reader().await;
+    let o = seed("orders");
+    // No filter: the collection's estimate, whatever the threshold.
+    assert_eq!(
+        s.count(&o, &q(""), 1000).await.unwrap(),
+        RowCount::Estimate(4)
+    );
+    assert_eq!(
+        s.count(&o, &q("{}"), 1).await.unwrap(),
+        RowCount::Estimate(4)
+    );
+    // A filter: exact up to the threshold, "at least" beyond.
+    let paid = q("{status: 'paid'}");
+    assert_eq!(s.count(&o, &paid, 1000).await.unwrap(), RowCount::Exact(2));
+    assert_eq!(s.count(&o, &paid, 2).await.unwrap(), RowCount::Exact(2));
+    assert_eq!(s.count(&o, &paid, 1).await.unwrap(), RowCount::Estimate(1));
+    assert_eq!(
+        s.count(&o, &q("{total: {$gt: 1}}"), 3).await.unwrap(),
+        RowCount::Estimate(3)
+    );
+    assert_eq!(
+        s.count(&o, &q("{status: 'nope'}"), 1000).await.unwrap(),
+        RowCount::Exact(0)
+    );
+    // The query bar's skip and limit count too.
+    let cut = |filter: &str, skip, limit| DocumentQuery {
+        filter: filter.into(),
+        skip,
+        limit,
+        ..Default::default()
+    };
+    assert_eq!(
+        s.count(&o, &cut("", Some(1), None), 1000).await.unwrap(),
+        RowCount::Estimate(3)
+    );
+    assert_eq!(
+        s.count(&o, &cut("", Some(1), Some(2)), 1000).await.unwrap(),
+        RowCount::Estimate(2)
+    );
+    assert_eq!(
+        s.count(&o, &cut("{status: 'paid'}", Some(1), None), 1000)
+            .await
+            .unwrap(),
+        RowCount::Exact(1)
+    );
+    assert_eq!(
+        s.count(&o, &cut("{total: {$gt: 1}}", None, Some(3)), 1000)
+            .await
+            .unwrap(),
+        RowCount::Exact(3)
+    );
+    let e = s.count(&seed("nope"), &q(""), 1000).await.unwrap_err();
+    assert_eq!(e.kind, ErrorKind::NotFound, "{}", e.message);
+    s.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn view_pages_and_counts() {
+    let s = reader().await;
+    // A view keeps its natural order (here the insertion order of its collection).
+    let view = seed("shuffled_view");
+    assert_eq!(int_ids(&page(&s, &view, &q(""), 0, 2).await), [3, 1]);
+    assert_eq!(int_ids(&page(&s, &view, &q(""), 2, 2).await), [2, 5]);
+    assert_eq!(int_ids(&page(&s, &view, &q(""), 4, 2).await), [4]);
+    let sorted = DocumentQuery {
+        sort: "{_id: -1}".into(),
+        ..Default::default()
+    };
+    assert_eq!(int_ids(&page(&s, &view, &sorted, 0, 2).await), [5, 4]);
+    // A view with a pipeline: filter, count (counted, never estimated), fields, document.
+    let paid = seed("paid_orders");
+    let p = page(&s, &paid, &q(""), 0, 10).await;
+    assert_eq!(p.rows.len(), 2);
+    assert_eq!(
+        int_ids(&page(&s, &paid, &q("{total: {$gt: 100}}"), 0, 10).await),
+        [1]
+    );
+    assert_eq!(
+        s.count(&paid, &q(""), 1000).await.unwrap(),
+        RowCount::Exact(2)
+    );
+    assert_eq!(
+        s.count(&paid, &q(""), 1).await.unwrap(),
+        RowCount::Estimate(1)
+    );
+    assert_eq!(
+        s.count(&paid, &q("{total: {$gt: 100}}"), 1000)
+            .await
+            .unwrap(),
+        RowCount::Exact(1)
+    );
+    assert_eq!(
+        s.sample_fields(&paid).await.unwrap(),
+        ["_id", "customer", "status", "total"]
+    );
+    let text = s
+        .get_document(&paid, r#"{"$numberInt": "3"}"#, DocFormat::Shell)
+        .await
+        .unwrap();
+    assert!(text.contains("total: 15.25"), "{text}");
+    // An order the view leaves out is not found through it.
+    let e = s
+        .get_document(&paid, r#"{"$numberInt": "2"}"#, DocFormat::Shell)
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind, ErrorKind::NotFound);
+    s.close().await.unwrap();
+}
+
+/// A filter that makes every document cost `steps` additions on the server: a read that
+/// stays in flight for seconds, without any JavaScript.
+fn slow_filter(steps: u32) -> String {
+    format!(
+        "{{$expr: {{$gte: [{{$reduce: {{input: {{$range: [0, {steps}]}}, initialValue: '$r', \
+         in: {{$add: ['$$value', '$$this']}}}}}}, 0]}}}}"
+    )
+}
+
+/// Fills `scratch` with `n` small documents (`r`: a value without an index).
+async fn fill(scratch: &Scratch, n: i32) {
+    for chunk in (0..n).collect::<Vec<_>>().chunks(20_000) {
+        let docs: Vec<Document> = chunk
+            .iter()
+            .map(|i| doc! {"_id": *i, "r": (i64::from(*i) * 7919) % 200_003, "pad": "padding"})
+            .collect();
+        scratch.coll().insert_many(docs).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn cancel_slow_find() {
+    use std::time::{Duration, Instant};
+    let scratch = Scratch::new("slow").await;
+    fill(&scratch, 200_000).await;
+    let s = reader().await;
+    let o = scratch.obj();
+    // A sort on a field without an index, over every document.
+    let slow = DocumentQuery {
+        filter: slow_filter(500),
+        sort: "{r: -1}".into(),
+        ..Default::default()
+    };
+    // Once through the collection's own canceller, once through the session's.
+    for scoped in [true, false] {
+        let read = {
+            let (s, o, slow) = (s.clone(), o.clone(), slow.clone());
+            tokio::spawn(async move { s.find_page(&o, &slow, 0, 300, &[]).await })
+        };
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        // Cancelling another collection's reads leaves this one alone.
+        s.reads_canceller(&seed("orders")).cancel().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!read.is_finished(), "the slow find must still be in flight");
+
+        let cancelled_at = Instant::now();
+        let canceller = if scoped {
+            s.reads_canceller(&o)
+        } else {
+            s.canceller()
+        };
+        canceller.cancel().await.unwrap();
+        let e = read.await.unwrap().unwrap_err();
+        let took = cancelled_at.elapsed();
+        assert_eq!(e.kind, ErrorKind::Cancelled, "{}", e.message);
+        assert!(took < Duration::from_secs(1), "cancel took {took:?}");
+
+        // The session is still usable: an ordinary page, a count and a document.
+        let p = page(&s, &o, &q("{_id: {$lt: 5}}"), 0, 300).await;
+        assert_eq!(int_ids(&p), [0, 1, 2, 3, 4]);
+        assert_eq!(
+            s.count(&o, &q("{_id: {$lt: 5}}"), 1000).await.unwrap(),
+            RowCount::Exact(5)
+        );
+        assert!(
+            s.get_document(&o, &p.ids[0], DocFormat::Shell)
+                .await
+                .is_ok()
+        );
+    }
+    // A slow count and a slow sample are reads of the collection too.
+    let count = {
+        let (s, o, slow) = (s.clone(), o.clone(), slow.clone());
+        tokio::spawn(async move { s.count(&o, &slow, 1_000_000).await })
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    s.reads_canceller(&o).cancel().await.unwrap();
+    let e = tokio::time::timeout(Duration::from_secs(1), count)
+        .await
+        .expect("a cancelled count returns at once")
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Cancelled, "{}", e.message);
+    s.close().await.unwrap();
+    scratch.remove().await;
+}
+
+#[tokio::test]
+async fn max_time_ms_expired_is_reported() {
+    let scratch = Scratch::new("timed").await;
+    fill(&scratch, 20_000).await;
+    let s = reader().await;
+    let o = scratch.obj();
+    let slow = DocumentQuery {
+        filter: slow_filter(2_000),
+        sort: "{r: -1}".into(),
+        max_time_ms: Some(1),
+        ..Default::default()
+    };
+    let e = s.find_page(&o, &slow, 0, 300, &[]).await.unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Query, "{}", e.message);
+    assert!(e.message.contains("maxTimeMS: 1 ms"), "{}", e.message);
+    let e = s.count(&o, &slow, 1_000_000).await.unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Query, "{}", e.message);
+    assert!(e.message.contains("maxTimeMS"), "{}", e.message);
+    // The same read with the time it needs, then the session goes on.
+    let patient = DocumentQuery {
+        filter: slow_filter(2),
+        limit: Some(3),
+        max_time_ms: None,
+        ..slow.clone()
+    };
+    assert_eq!(page(&s, &o, &patient, 0, 300).await.rows.len(), 3);
+    s.close().await.unwrap();
+    scratch.remove().await;
+}
+
+#[tokio::test]
+async fn invalid_input_names_the_field() {
+    let s = reader().await;
+    let o = seed("orders");
+    let cases: [(&str, DocumentQuery); 8] = [
+        (
+            "sort",
+            DocumentQuery {
+                sort: "[1]".into(),
+                ..Default::default()
+            },
+        ),
+        ("filter", q("{status: }")),
+        ("filter", q("{$where: 'this.total > 1'}")),
+        (
+            "project",
+            DocumentQuery {
+                project: "'status'".into(),
+                ..Default::default()
+            },
+        ),
+        (
+            "collation",
+            DocumentQuery {
+                collation: "{strength: 2}".into(),
+                ..Default::default()
+            },
+        ),
+        (
+            "hint",
+            DocumentQuery {
+                hint: "[1]".into(),
+                ..Default::default()
+            },
+        ),
+        (
+            "skip",
+            DocumentQuery {
+                skip: Some(u64::MAX),
+                ..Default::default()
+            },
+        ),
+        (
+            "maxTimeMS",
+            DocumentQuery {
+                max_time_ms: Some(0),
+                ..Default::default()
+            },
+        ),
+    ];
+    for (field, query) in cases {
+        for e in [
+            s.find_page(&o, &query, 0, 10, &[]).await.unwrap_err(),
+            s.count(&o, &query, 1000).await.unwrap_err(),
+        ] {
+            assert_eq!(e.kind, ErrorKind::Invalid, "{field}: {}", e.message);
+            assert!(
+                e.message.starts_with(&format!("{field}: ")),
+                "{field}: {}",
+                e.message
+            );
+        }
+    }
+    // What is not the name of a collection is refused too, before anything is sent.
+    for bad in ["", "$cmd", "orders$x"] {
+        let e = s
+            .find_page(&seed(bad), &q(""), 0, 10, &[])
+            .await
+            .unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Invalid, "{bad:?}: {}", e.message);
+    }
+    s.close().await.unwrap();
+}
+
+/// Whatever is typed, nothing is written: read with `root`, who could write everything.
+/// JavaScript operators are refused before anything is sent; what the server would take
+/// for a write stage or a command is only ever a filter, a projection or a sort to it.
+#[tokio::test]
+async fn hostile_input_never_writes() {
+    let scratch = Scratch::new("hostile").await;
+    let seeded = vec![
+        doc! {"_id": 1, "v": "a"},
+        doc! {"_id": 2, "v": "b"},
+        doc! {"_id": 3, "v": "c"},
+    ];
+    scratch.coll().insert_many(seeded.clone()).await.unwrap();
+    let s = connect(&mongo_params(&mongo_urls()[0])).await.unwrap();
+    let o = scratch.obj();
+    let target = format!("hacked_{}", random_hex());
+    let js =
+        format!("function() {{ db.getSiblingDB('{DB}').{target}.insertOne({{}}); return true }}");
+    let texts = [
+        format!("{{$where: \"{js}\"}}"),
+        format!("{{$or: [{{v: 'a'}}, {{$and: [{{$where: \"{js}\"}}]}}]}}"),
+        format!("{{$expr: {{$function: {{body: \"{js}\", args: [], lang: 'js'}}}}}}"),
+        format!("{{$out: '{target}'}}"),
+        format!("{{$merge: {{into: '{target}'}}}}"),
+        format!("{{v: {{$out: '{target}'}}}}"),
+        format!("{{insert: '{target}', documents: [{{}}]}}"),
+        "{$set: {v: 'changed'}}".to_string(),
+        format!("{{drop: '{}'}}", scratch.name),
+        "{$unset: 'v'}".to_string(),
+        "{v: {$exists: true}}, {$set: {v: 'changed'}}".to_string(),
+        "{}; db.dropDatabase()".to_string(),
+    ];
+    let mut refused_before_sending = 0;
+    for text in &texts {
+        let queries = [
+            q(text),
+            DocumentQuery {
+                project: text.clone(),
+                ..Default::default()
+            },
+            DocumentQuery {
+                sort: text.clone(),
+                ..Default::default()
+            },
+            DocumentQuery {
+                hint: text.clone(),
+                ..Default::default()
+            },
+            DocumentQuery {
+                collation: text.clone(),
+                ..Default::default()
+            },
+        ];
+        for query in &queries {
+            // Refused or answered: either way, a read.
+            if let Err(e) = s.find_page(&o, query, 0, 10, &[]).await {
+                assert!(
+                    matches!(e.kind, ErrorKind::Invalid | ErrorKind::Query),
+                    "{query:?}: {:?} {}",
+                    e.kind,
+                    e.message
+                );
+                if text.contains("$where") || text.contains("$function") {
+                    assert_eq!(e.kind, ErrorKind::Invalid, "{query:?}: {}", e.message);
+                    assert!(e.message.contains("JavaScript"), "{}", e.message);
+                    refused_before_sending += 1;
+                }
+            } else {
+                assert!(
+                    !text.contains("$where") && !text.contains("$function"),
+                    "{query:?} ran"
+                );
+            }
+            let _ = s.count(&o, query, 1000).await;
+        }
+        let _ = s.get_document(&o, text, DocFormat::Shell).await;
+    }
+    assert_eq!(refused_before_sending, 3 * 5);
+    // Names that are not collections.
+    for name in ["$cmd", "$cmd.sys.inprog", "system.$views"] {
+        let e = s
+            .find_page(&obj(DB, name), &q(""), 0, 10, &[])
+            .await
+            .unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Invalid, "{name}");
+        assert!(s.sample_fields(&obj(DB, name)).await.is_err());
+        assert!(s.count(&obj(DB, name), &q("{a: 1}"), 10).await.is_err());
+        assert!(
+            s.get_document(&obj(DB, name), "1", DocFormat::Shell)
+                .await
+                .is_err()
+        );
+    }
+    s.close().await.unwrap();
+
+    // Nothing changed: the same three documents, and no collection was created.
+    let mut cursor = scratch
+        .coll()
+        .find(doc! {})
+        .sort(doc! {"_id": 1})
+        .await
+        .unwrap();
+    let mut found = Vec::new();
+    while cursor.advance().await.unwrap() {
+        found.push(cursor.deserialize_current().unwrap());
+    }
+    assert_eq!(found, seeded);
+    let collections = scratch
+        .client
+        .database(DB)
+        .list_collection_names()
+        .await
+        .unwrap();
+    assert!(collections.contains(&scratch.name), "{collections:?}");
+    assert!(!collections.contains(&target), "{collections:?}");
+    scratch.remove().await;
+}
+
+/// No error of a read carries the password or a connection string: a wrong password at
+/// connect, then every way a read fails, with a user whose password is like no other text.
+#[tokio::test]
+async fn errors_never_carry_credentials() {
+    let root = mongodb::Client::with_uri_str(&mongo_urls()[0])
+        .await
+        .unwrap();
+    let user = format!("u_{}", random_hex());
+    let password = format!("Pw-{}-9x", random_hex());
+    let wrong = format!("Wrong-{}-7y", random_hex());
+    root.database("admin")
+        .run_command(doc! {
+            "createUser": user.as_str(),
+            "pwd": password.as_str(),
+            "roles": [{"role": "read", "db": DB}],
+        })
+        .await
+        .unwrap();
+    let mut p = mongo_params(&mongo_reader_url());
+    p.user = user.clone();
+    p.password = Some(password.clone());
+
+    let mut errors = Vec::new();
+    // A wrong password.
+    let mut bad = fail_fast(p.clone());
+    bad.password = Some(wrong.clone());
+    let e = connect(&bad)
+        .await
+        .err()
+        .expect("a wrong password must fail");
+    assert_eq!(e.kind, ErrorKind::Auth, "{}", e.message);
+    errors.push(e);
+
+    let s = connect(&p).await.unwrap();
+    let orders = seed("orders");
+    let failing = [
+        // Refused by the server.
+        s.find_page(&orders, &q("{$bogus: 1}"), 0, 10, &[])
+            .await
+            .err(),
+        s.count(&orders, &q("{total: {$bogus: 1}}"), 10).await.err(),
+        s.find_page(
+            &orders,
+            &DocumentQuery {
+                hint: "no_such_index".into(),
+                ..Default::default()
+            },
+            0,
+            10,
+            &[],
+        )
+        .await
+        .err(),
+        // Not allowed: another database.
+        s.find_page(&obj("admin", "system.users"), &q(""), 0, 10, &[])
+            .await
+            .err(),
+        s.sample_fields(&obj("admin", "system.users")).await.err(),
+        s.count(&obj("admin", "system.users"), &q("{user: 'root'}"), 10)
+            .await
+            .err(),
+        s.get_document(
+            &obj("admin", "system.users"),
+            "\"admin.root\"",
+            DocFormat::Shell,
+        )
+        .await
+        .err(),
+        // Not there, not valid.
+        s.find_page(&seed("nope"), &q(""), 0, 10, &[]).await.err(),
+        s.get_document(&orders, "99", DocFormat::Shell).await.err(),
+        s.find_page(&orders, &q("{"), 0, 10, &[]).await.err(),
+        s.find_page(&orders, &q("{$where: '1'}"), 0, 10, &[])
+            .await
+            .err(),
+    ];
+    for (i, e) in failing.into_iter().enumerate() {
+        errors.push(e.unwrap_or_else(|| panic!("read {i} must fail")));
+    }
+    s.close().await.unwrap();
+    errors.push(s.find_page(&orders, &q(""), 0, 10, &[]).await.unwrap_err());
+
+    for e in &errors {
+        let shown = format!(
+            "{} | {e:?} | {}",
+            e.message,
+            serde_json::to_string(e).unwrap()
+        );
+        for secret in [password.as_str(), wrong.as_str()] {
+            assert!(!shown.contains(secret), "{shown}");
+        }
+        assert!(!shown.contains("mongodb://"), "{shown}");
+        assert!(!shown.contains("mongodb+srv://"), "{shown}");
+        // A refusal does not echo the command either (filter, session id).
+        assert!(
+            !shown.contains("lsid") && !shown.contains("execute command"),
+            "{shown}"
+        );
+    }
+    root.database("admin")
+        .run_command(doc! {"dropUser": user.as_str()})
+        .await
+        .unwrap();
+    root.shutdown().immediate(true).await;
+}
+
+/// A time series has no count read from metadata: the server's "estimate" unpacks every
+/// bucket. Its counts (the sidebar's, a tab's without a filter) are counted up to the
+/// threshold and end at their time limit, like a view's.
+#[tokio::test]
+async fn time_series_counts_are_bounded() {
+    use mongodb::bson::DateTime;
+    use mongodb::options::TimeseriesOptions;
+    const SERIES: i32 = 5_000;
+    const TOTAL: i32 = 120_000;
+    let scratch = Scratch::new("series").await;
+    scratch
+        .client
+        .database(DB)
+        .create_collection(&scratch.name)
+        .timeseries(
+            TimeseriesOptions::builder()
+                .time_field("ts".to_string())
+                .meta_field(Some("m".to_string()))
+                .build(),
+        )
+        .await
+        .unwrap();
+    // 24 measurements in each of 5,000 series: 5,000 buckets to unpack.
+    for chunk in (0..TOTAL).collect::<Vec<_>>().chunks(20_000) {
+        let docs: Vec<Document> = chunk
+            .iter()
+            .map(|i| {
+                let at = 1_704_067_200_000 + i64::from(*i / SERIES) * 1000;
+                doc! {"ts": DateTime::from_millis(at), "m": *i % SERIES, "v": *i}
+            })
+            .collect();
+        scratch.coll().insert_many(docs).await.unwrap();
+    }
+    let s = reader().await;
+    let o = scratch.obj();
+    let total = TOTAL as u64;
+    // Counted, never the unbounded "estimate": exact under the threshold, "at least" beyond.
+    assert_eq!(
+        s.count(&o, &q(""), 1_000_000).await.unwrap(),
+        RowCount::Exact(total)
+    );
+    assert_eq!(
+        s.count(&o, &q(""), 100).await.unwrap(),
+        RowCount::Estimate(100)
+    );
+    assert_eq!(
+        s.count_rows(&o, 1_000_000).await.unwrap(),
+        RowCount::Exact(total)
+    );
+    assert_eq!(
+        s.count_rows(&o, 100).await.unwrap(),
+        RowCount::Estimate(100)
+    );
+    // The count without a filter carries the query's time limit.
+    let hurried = DocumentQuery {
+        max_time_ms: Some(1),
+        ..Default::default()
+    };
+    let e = s.count(&o, &hurried, 10_000_000).await.unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Query, "{}", e.message);
+    assert!(e.message.contains("maxTimeMS: 1 ms"), "{}", e.message);
+    // Pages keep the natural order (no `_id` index to sort by), and the fields are sampled.
+    let p = page(&s, &o, &q(""), 0, 5).await;
+    assert_eq!(p.rows.len(), 5);
+    let fields = s.sample_fields(&o).await.unwrap();
+    for field in ["_id", "ts", "m", "v"] {
+        assert!(fields.contains(&field.to_string()), "{fields:?}");
+    }
+    assert_eq!(
+        s.count(&o, &q("{m: 7}"), 1000).await.unwrap(),
+        RowCount::Exact(24)
+    );
+    s.close().await.unwrap();
+    scratch.remove().await;
+}
+
+/// A user whose only right is `find` on one collection (no `listCollections`): its pages
+/// and its counts work, and what it may not read is refused in one short sentence.
+#[tokio::test]
+async fn a_user_who_may_only_find_reads_and_counts() {
+    let root = mongodb::Client::with_uri_str(&mongo_urls()[0])
+        .await
+        .unwrap();
+    let admin = root.database("admin");
+    let role = format!("r_{}", random_hex());
+    let user = format!("u_{}", random_hex());
+    let password = format!("Pw-{}-9x", random_hex());
+    admin
+        .run_command(doc! {
+            "createRole": role.as_str(),
+            "privileges": [
+                {"resource": {"db": DB, "collection": "orders"}, "actions": ["find"]},
+            ],
+            "roles": [],
+        })
+        .await
+        .unwrap();
+    admin
+        .run_command(doc! {
+            "createUser": user.as_str(),
+            "pwd": password.as_str(),
+            "roles": [{"role": role.as_str(), "db": "admin"}],
+        })
+        .await
+        .unwrap();
+    let mut p = mongo_params(&mongo_reader_url());
+    p.user = user.clone();
+    p.password = Some(password);
+    let s = connect(&p).await.unwrap();
+    let orders = seed("orders");
+
+    assert_eq!(
+        int_ids(&page(&s, &orders, &q(""), 0, 10).await),
+        [1, 2, 3, 4]
+    );
+    assert_eq!(
+        s.count(&orders, &q(""), 1000).await.unwrap(),
+        RowCount::Estimate(4)
+    );
+    assert_eq!(
+        s.count_rows(&orders, 1000).await.unwrap(),
+        RowCount::Estimate(4)
+    );
+    assert_eq!(
+        s.count(&orders, &q("{status: 'paid'}"), 1000)
+            .await
+            .unwrap(),
+        RowCount::Exact(2)
+    );
+    assert_eq!(
+        s.sample_fields(&orders).await.unwrap(),
+        ["_id", "customer", "status", "total"]
+    );
+    assert!(
+        s.get_document(&orders, r#"{"$numberInt": "1"}"#, DocFormat::Shell)
+            .await
+            .is_ok()
+    );
+    // Another collection: refused, without the command the server echoes.
+    let customers = seed("customers");
+    for e in [
+        s.find_page(&customers, &q("{name: 'Ada'}"), 0, 10, &[])
+            .await
+            .unwrap_err(),
+        s.count(&customers, &q("{name: 'Ada'}"), 10)
+            .await
+            .unwrap_err(),
+        s.count(&customers, &q(""), 10).await.unwrap_err(),
+    ] {
+        assert_eq!(e.kind, ErrorKind::Query, "{}", e.message);
+        assert_eq!(
+            e.message,
+            format!("not authorized on {DB} to run this command (Unauthorized)")
+        );
+    }
+    s.close().await.unwrap();
+    admin
+        .run_command(doc! {"dropUser": user.as_str()})
+        .await
+        .unwrap();
+    admin
+        .run_command(doc! {"dropRole": role.as_str()})
+        .await
+        .unwrap();
+    root.shutdown().immediate(true).await;
 }

@@ -10,11 +10,18 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   read only, experimental; `options.rs`: client options and SSH refusals; `bson_value.rs`:
   BSON → cells, relaxed / canonical / shell document formats; `input.rs`: query bar input,
   JSON5 read as Extended JSON, `$where` / `$function` / `$accumulator` refused, "filter by
-  this value"). `meta.rs`:
+  this value"; `query.rs`: the document reads of `DocumentSession` — a page of a `find`
+  capped in documents and bytes, bounded count, sampled field names, one document by its
+  typed `_id` — each with a `maxTimeMS` and cancellable per collection). `meta.rs`:
   table metadata (`TableInfo`: columns, keys, indexes, foreign keys, row key). `query.rs`: parameterized
   grid statements (`Statement`/`SqlParam`, filters, page and capped filtered count).
   `dml.rs`: row changes from the grid (`RowChange` → UPDATE/INSERT/DELETE, display-only
   preview, full cell value statements); `Session::apply` runs them in one transaction.
+  `processes.rs`: server processes (Process List) through the `Session` trait: `list`
+  (PostgreSQL `pg_stat_activity`, MySQL / MariaDB `SHOW FULL PROCESSLIST`, never the
+  listing session itself), `kill_sql` / `kill` (the id stays a `u64` up to the statement
+  text, one outcome per id, the own session refused). Other sessions' statement text is
+  cut like a cell, never logged, never in an error. Callers add the safe mode guard.
   `readonly.rs`: metrics board widget queries on any `&dyn Session`. `run` holds a lock per
   session for its whole sequence, sends only one read statement (allow-list of first
   keywords per engine; MySQL executable comments, hints and `INTO OUTFILE` refused), sends
@@ -52,7 +59,8 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   requests use `deny_unknown_fields`. A table export or import runs on its own connection
   (`SessionManager::open_job_session`); closing a workspace cancels its jobs first.
 - `manager.rs` — `SessionManager`: open workspaces, dedicated SQL sessions, batches,
-  cancellation, secret resolution.
+  cancellation, secret resolution; document reads (`documents_*`) on the browse
+  connection, cancelled per collection by `documents_cancel` (same contract as `cancel`).
 - `store.rs` — `ConnectionStore`: local SQLite `app.db` (connections without secrets).
   Migrations are appended to `MIGRATIONS` (never edited or reordered) and stay additive;
   a `user_version` higher than the build knows is left alone.
@@ -143,10 +151,18 @@ What these rules do not cover (say it again in a PR that touches them):
 - MongoDB through SSH keeps a loopback port open for the life of the tunnel; its secret
   crosses loopback in clear text (readable with packet capture rights, e.g. `CAP_NET_RAW`).
 - The origin check names the process, not the code in it: a socket that another process
-  shares with this one (passed over a Unix socket, inherited) passes it. An external
+  shares with this one passes it. On Linux the app sits on the session bus (tao creates a
+  `gtk::Application`), and D-Bus messages can carry descriptors, so a SAME-USER process
+  could keep its socket inside the app's descriptor table and pass the check on a MySQL
+  relay if it also wins the race for the port (not demonstrated; it cannot be done from
+  another user; the robust fix is a MySQL driver that accepts a stream). An external
   program (`pg_dump`, a helper process) can therefore not use these listeners as they are.
+- A PostgreSQL consumer that stops reading stalls every channel of its tunnel, cancel
+  requests included (they share one SSH session).
+- `SshTunnel::close()` aborts no forwarding task: it relies on the SSH session ending,
+  which ends every channel.
 - Windows and macOS: the check and the relay run in CI's unit tests there
-  (`peer::tests`, `relay::tests`), never with a real driver through an SSH server. On
+  (`peer::tests`, `relay::tests`); a real driver never went through sshd there. On
   Windows the listeners are not bound with `SO_EXCLUSIVEADDRUSE`.
 - A program that keeps connecting to such a port slows the driver's connection down.
 

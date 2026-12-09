@@ -8,13 +8,13 @@ import {
 import { defaultKeymap, isolateHistory, toggleComment, toggleLineComment } from "@codemirror/commands";
 import { HighlightStyle, LanguageSupport, syntaxHighlighting } from "@codemirror/language";
 import { MSSQL, MySQL, PostgreSQL, type SQLDialect, SQLite } from "@codemirror/lang-sql";
-import { EditorSelection as CmSelection, Prec, RangeSetBuilder, type Text } from "@codemirror/state";
+import { EditorSelection as CmSelection, type Extension, Prec, RangeSetBuilder, type Text } from "@codemirror/state";
 import { Decoration, type DecorationSet, EditorView, ViewPlugin, type ViewUpdate, keymap } from "@codemirror/view";
 import { tags as t } from "@lezer/highlight";
 import CodeMirror from "@uiw/react-codemirror";
 import { type CSSProperties, useEffect, useMemo, useRef } from "react";
 import { FOCUS_SCOPE_ATTR, useEffectiveShortcuts } from "../../lib/keymap";
-import { isModalOpen, matchCombination, matchShortcut } from "../../lib/shortcuts";
+import { isModalOpenOver, matchCombination, matchShortcut } from "../../lib/shortcuts";
 import { strings } from "../../lib/strings";
 import { useResolvedDark } from "../../lib/theme";
 import { onModalOpen } from "../../lib/useModalFocus";
@@ -47,6 +47,11 @@ interface Props {
   onNotice?: (message: string) => void;
   /** The CodeMirror view once created (null on unmount), for insert/replace from panels. */
   onView?: (view: EditorView | null) => void;
+  /**
+   * More extensions of the host's own (a size limit, the field's ARIA attributes), after
+   * the editor's. Keep the same value across renders: a new one reconfigures the editor.
+   */
+  extensions?: Extension;
 }
 
 // Mod-Enter (insertBlankLine), Mod-/ (toggleComment) and Mod-i (selectParentSyntax) are
@@ -54,7 +59,7 @@ interface Props {
 // its old keys inert. Mod-[ / Mod-] (indentLess / indentMore) are tab.previous / tab.next's
 // (spec §5.5: the tab keys win in the editor). Shift-Mod-k (deleteLine) is
 // connection.open's key (#88): the app key wins, it must not delete a line on its way.
-const CM_DEFAULT_KEYMAP = defaultKeymap.filter(
+export const CM_DEFAULT_KEYMAP = defaultKeymap.filter(
   (b) => !["Mod-Enter", "Mod-/", "Mod-i", "Mod-[", "Mod-]", "Shift-Mod-k"].includes(b.key ?? ""),
 );
 // The completion list's keys (arrows, Enter, Escape…) without the keys that start it
@@ -66,7 +71,7 @@ export const CM_COMPLETION_KEYMAP = completionKeymap.filter((b) => b.run !== sta
  * The editor's region for the keymap's precedence (spec §5.5 #90): its keys win in it. On
  * the text only, not on the whole editor: in CodeMirror's search panel the app keys act.
  */
-const EDITOR_REGION = EditorView.contentAttributes.of({ [FOCUS_SCOPE_ATTR]: "editor" });
+export const EDITOR_REGION = EditorView.contentAttributes.of({ [FOCUS_SCOPE_ATTR]: "editor" });
 
 /** Does `e` press one of `specs`? */
 const pressed = (e: KeyboardEvent, specs: readonly string[]) => specs.some((s) => matchShortcut(e, s));
@@ -284,6 +289,7 @@ export function SqlEditor({
   completionSource,
   onNotice,
   onView,
+  extensions: hostExtensions,
 }: Props) {
   // Latest callbacks and inputs, so the extensions never have to be rebuilt for them.
   const runRef = useRef(onRun);
@@ -362,7 +368,8 @@ export function SqlEditor({
           {
             // Matched like the app shortcuts (matchShortcut: letters as the layout types them).
             any: (view, e) => {
-              if (isModalOpen()) return false;
+              // Behind a dialog the app keys are off; in the dialog that holds it they act.
+              if (isModalOpenOver(view.dom)) return false;
               const k = keysRef.current;
               // Holding a combination acts once: its repeats are swallowed, not passed on.
               if (e.repeat) {
@@ -392,8 +399,9 @@ export function SqlEditor({
       // After the app keys (same precedence, later = lower): an app binding always wins.
       Prec.highest(keymap.of(CM_COMPLETION_KEYMAP)),
       keymap.of(CM_DEFAULT_KEYMAP),
+      hostExtensions ?? [],
     ],
-    [dialect, dark],
+    [dialect, dark, hostExtensions],
   );
 
   return (

@@ -3,8 +3,8 @@ import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { strings } from "../../lib/strings";
 import { tip } from "../../lib/tooltip";
 import { type PaneIndex, type Workspace, paneTabs, useWorkspaces } from "../../stores/workspaces";
-import { restoreFocusOnClose } from "../sidebar/ContextMenu";
-import { tabKindLabel, tabSchema } from "./tabInfo";
+import { pressTarget, restoreFocusOnClose } from "../sidebar/ContextMenu";
+import { tabKindLabel, tabSchema, tabTitle } from "./tabInfo";
 
 /**
  * The ⌄ button at the end of the tab bar: a filterable list of every tab of its pane (a
@@ -25,7 +25,7 @@ export function TabList({ workspace, pane = 0 }: { workspace: Workspace; pane?: 
     const tabs = paneTabs(workspace, pane);
     const q = query.trim().toLowerCase();
     if (!q) return tabs;
-    return tabs.filter((t) => `${t.title} ${tabKindLabel(t)} ${tabSchema(t)}`.toLowerCase().includes(q));
+    return tabs.filter((t) => `${tabTitle(t, workspace)} ${tabKindLabel(t)} ${tabSchema(t)}`.toLowerCase().includes(q));
   }, [workspace, pane, query]);
 
   const close = (refocus: boolean) => {
@@ -47,7 +47,7 @@ export function TabList({ workspace, pane = 0 }: { workspace: Workspace; pane?: 
     const onDown = (e: MouseEvent) => {
       if (root.current?.contains(e.target as Node)) return;
       closeRef.current(false);
-      restoreFocusOnClose("outside", () => button.current?.focus());
+      restoreFocusOnClose("outside", () => button.current?.focus(), pressTarget(e));
     };
     document.addEventListener("mousedown", onDown);
     return () => document.removeEventListener("mousedown", onDown);
@@ -125,7 +125,7 @@ export function TabList({ workspace, pane = 0 }: { workspace: Workspace; pane?: 
                 }`}
               >
                 <span className={`truncate ${t.kind === "table" && t.preview ? "italic" : ""}`}>
-                  {t.title}
+                  {tabTitle(t, workspace)}
                 </span>
                 <span className={`shrink-0 text-xs ${i === hi ? "" : "text-text-2"}`}>
                   {tabKindLabel(t)}

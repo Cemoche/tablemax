@@ -23,9 +23,12 @@
 //!   dropped unread: the server is not reached for it, and the relay keeps listening, so
 //!   another program cannot take the driver's place nor keep it from connecting by
 //!   getting there first.
-//! - **When that cannot be found out, nothing is forwarded.** The relay records why,
-//!   drops the connection and forwards nothing more; the driver's attempt fails with
-//!   that reason.
+//! - **A connection that is already gone is dropped like a foreign one.** One that was
+//!   reset before the relay looked at it can no longer tell its own addresses: that is
+//!   its end, not the driver's, and the relay keeps listening.
+//! - **When this process's sockets cannot be listed, nothing is forwarded.** Then no
+//!   connection can be told apart: the relay records why, drops the connection and
+//!   forwards nothing more; the driver's attempt fails with that reason.
 //! - **Exactly one.** The listener closes as soon as the driver's connection is in: the
 //!   next connection of the same driver gets a relay and a port of its own.
 //! - **The port is this relay's until then.** The listener is bound without
@@ -33,10 +36,18 @@
 //!   `OneShot` is dropped (the driver failed or gave up): no other program can listen
 //!   there while the driver may still dial it.
 //!
-//! What is left: the check says which process holds the socket, not which code in it,
-//! and it holds for a socket another process shares with this one (passed over a Unix
-//! socket, or inherited); the operating systems the check exists for are listed in
-//! [`crate::peer`], with what was run on each.
+//! What is left:
+//!
+//! - The check says which process holds the socket, not which code in it, and it holds
+//!   for a socket another process shares with this one. On Linux the app is on the
+//!   session bus, and D-Bus messages can carry descriptors: a process of the SAME user
+//!   could keep its socket in this process's descriptor table and pass the check, if it
+//!   also gets to the port before the driver. Not demonstrated; not possible from
+//!   another user. A MySQL driver that accepts a stream would end it.
+//! - Another program can still slow the driver down: every connection costs one look at
+//!   this process's sockets before it is dropped, and the accept queue can be kept full.
+//! - The operating systems the check exists for are listed in [`crate::peer`], with what
+//!   was run on each.
 //!
 //! When the relay cannot reach the server, the driver only sees its local connection
 //! close, so the relay keeps the reason ([`OneShot::take_failure`]); so it does when it
@@ -104,10 +115,7 @@ impl AcceptRetry {
 
     /// After `accept` failed with `e`.
     pub fn failed(&mut self, e: &io::Error) -> AcceptNext {
-        if matches!(
-            e.kind(),
-            io::ErrorKind::ConnectionAborted | io::ErrorKind::ConnectionReset
-        ) {
+        if gone(e) {
             return AcceptNext::Now;
         }
         self.failures += 1;
@@ -377,6 +385,13 @@ async fn relay_one(
 ) {
     let waited = tokio::time::sleep(CONNECT_TIMEOUT);
     tokio::pin!(waited);
+    let local = match listener.local_addr() {
+        Ok(local) => local,
+        Err(e) => {
+            record(&failure, unverified(e));
+            return hold(listener, cancelled).await;
+        }
+    };
     let mut retry = AcceptRetry::default();
     // Why the last accept failed: the driver's connection may be the one left queued.
     let mut last_failure = None;
@@ -397,15 +412,16 @@ async fn relay_one(
                 return hold(listener, cancelled).await;
             }
         };
-        let sock = match accepted {
-            Ok((sock, _)) => {
+        let (sock, from) = match accepted {
+            Ok(accepted) => {
                 retry.accepted();
-                sock
+                accepted
             }
             Err(e) => {
                 let next = retry.failed(&e);
                 last_failure = Some(e);
                 let wait = match next {
+                    // A connection that was gone before it was accepted: the next one.
                     AcceptNext::Now => continue,
                     AcceptNext::After(wait) => wait,
                     AcceptNext::GiveUp => {
@@ -422,10 +438,14 @@ async fn relay_one(
                 }
             }
         };
-        match peer::is_this_process(&sock).await {
+        // `from` and `local` as the listener knows them: a connection already reset can
+        // no longer tell its addresses, and is dropped like any other that is not ours.
+        match peer::is_this_process(&sock, from, local).await {
             Ok(true) => break sock,
-            // Another program: dropped unread, and the driver is still awaited.
+            // Another program, or a connection already gone: dropped unread, and the
+            // driver is still awaited.
             Ok(false) => {}
+            // This process's sockets cannot be listed: no connection can be told apart.
             Err(e) => {
                 // Recorded before `sock` drops, so the driver's error comes after it.
                 record(&failure, unverified(e));
@@ -454,6 +474,14 @@ async fn relay_one(
         // Recorded before `sock` drops, so the driver's error comes after it.
         Err(e) => record(&failure, e),
     }
+}
+
+/// An `accept` failure that only says a queued connection ended before it was accepted.
+fn gone(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::ConnectionAborted | io::ErrorKind::ConnectionReset
+    )
 }
 
 /// Keeps the port of a relay that forwards nothing any more until the driver is done
@@ -653,6 +681,64 @@ mod tests {
         exchange(&mut driver, b'x').await;
         assert_eq!(count(&accepted), 1);
         assert!(hop.take_failure().is_none());
+    }
+
+    /// A connection reset before the relay looked at it, from this process and from
+    /// another one, is that connection's end only: the driver that comes next is
+    /// forwarded, and is told of no failure.
+    #[tokio::test]
+    async fn a_connection_reset_before_the_relay_looks_does_not_stop_the_driver() {
+        let (server, accepted) = doubling_server().await;
+        let (hop, traffic) = open(server).await;
+        let addr = hop.local_addr();
+        // Reset while it still waits in the listener's queue: this runtime has one
+        // thread, and the relay's task has not run yet.
+        crate::peer::foreign::reset_from_here(addr);
+        crate::peer::foreign::reset_from_here(addr);
+        let other =
+            tokio::task::spawn_blocking(move || crate::peer::foreign::connect_and_reset(addr));
+        assert_eq!(other.await.unwrap(), Some(()), "the relay still listens");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(count(&accepted), 0);
+        assert_eq!(traffic.totals(), Totals::default());
+        assert!(hop.take_failure().is_none());
+
+        let mut driver = TcpStream::connect(addr).await.unwrap();
+        exchange(&mut driver, b'x').await;
+        assert_eq!(count(&accepted), 1);
+        assert!(hop.take_failure().is_none());
+    }
+
+    /// When this process's sockets cannot be listed, no connection can be told apart:
+    /// nothing is forwarded, the driver is told why, and the port stays held.
+    #[tokio::test]
+    async fn when_the_sockets_cannot_be_listed_nothing_is_forwarded() {
+        use crate::peer::tests::LISTING_FAILS_FOR;
+        use std::sync::atomic::Ordering::SeqCst;
+        let (server, accepted) = doubling_server().await;
+        let (hop, traffic) = open(server).await;
+        let addr = hop.local_addr();
+        LISTING_FAILS_FOR.store(addr.port(), SeqCst);
+        let mut driver = TcpStream::connect(addr).await.unwrap();
+        let _ = driver.write_all(b"x").await;
+        assert_eq!(read_to_close(&mut driver).await, b"");
+        LISTING_FAILS_FOR.store(0, SeqCst);
+
+        let e = hop.take_failure().expect("the driver is told why");
+        assert_eq!(e.kind, ErrorKind::Connection);
+        assert!(
+            e.message.starts_with("cannot check that the connection"),
+            "{}",
+            e.message
+        );
+        assert_eq!(count(&accepted), 0);
+        assert_eq!(traffic.totals(), Totals::default());
+        // Nothing more is forwarded, even once the listing works again.
+        let mut late = TcpStream::connect(addr).await.unwrap();
+        assert_eq!(read_to_close(&mut late).await, b"");
+        assert_eq!(count(&accepted), 0);
+        drop(hop);
+        assert!(stops_listening(addr).await);
     }
 
     /// Another program that keeps connecting while the driver dials: the driver's
