@@ -128,22 +128,34 @@ jobs:
         run: |
           case "$EVENT" in
             pull_request)
+              base="$(git merge-base refs/remotes/origin/main "$HEAD_SHA" 2>/dev/null \
+                || git merge-base "$BASE_SHA" "$HEAD_SHA")"
               range="$BASE_SHA..$HEAD_SHA"
               if git rev-parse -q --verify refs/remotes/origin/main >/dev/null; then
                 range="$range --not refs/remotes/origin/main"
               fi ;;
             push)
               if [[ -n "$BEFORE" ]] && git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
-                range="$BEFORE..$SHA"
+                range="$BEFORE..$SHA"; base="$BEFORE"
               else
-                range="-1 $SHA"
+                range="-1 $SHA"; base="$SHA^"
               fi ;;
-            *) range="refs/remotes/origin/main..HEAD" ;;
+            *) range="refs/remotes/origin/main..HEAD"; base="$(git merge-base refs/remotes/origin/main HEAD)" ;;
           esac
+          # The guard's own files changed: say so on the run, the owner must OK it explicitly.
+          guard=(scripts/check-no-secrets.sh scripts/check-no-secrets.allow scripts/check-no-secrets.files
+                 .gitleaks.toml .claude/hooks/check-secrets.sh .gitignore)
+          changed="$(git diff --numstat "$base" "${HEAD_SHA:-$SHA}" -- "${guard[@]}" 2>/dev/null \
+            | awk '{ printf "%s%s (+%s -%s)", sep, $3, $1, $2; sep = ", " }')" || changed=""
+          if [[ -n "$changed" ]]; then
+            echo "::warning title=Secret guard changed::$changed (needs the owner's explicit OK before merge)"
+          fi
           # shellcheck disable=SC2086 # the range is several git arguments
           count="$(git rev-list --count $range)"
           echo "$count commit(s): $range"
           if [[ "$count" -gt 0 ]]; then echo "range=$range" >>"$GITHUB_OUTPUT"; fi
+      # Commit messages and file names too; an author or committer mail that is not a no-reply
+      # address is only a warning here (outside contributors use their own mail legitimately).
       - name: No secrets in the commits of the range (rules above, pinned fixtures)
         if: steps.range.outputs.range != ''
         env:
@@ -164,8 +176,9 @@ jobs:
         run: |
           dir="$(mktemp -d)"
           tarball="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
-          curl -fsSL --retry 3 --proto '=https' --proto-redir '=https' -o "$dir/$tarball" \
-            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/$tarball"
+          curl -fsSL --retry 3 --connect-timeout 10 --max-time 60 --proto '=https' --proto-redir '=https' \
+            -o "$dir/$tarball" "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/$tarball" \
+            || { echo "::error::gitleaks download failed (network?): rerun the job"; exit 1; }
           echo "$GITLEAKS_SHA256  $dir/$tarball" | sha256sum --check --strict -
           tar -xzf "$dir/$tarball" -C "$dir" gitleaks
           "$dir/gitleaks" git --config .gitleaks.toml --log-opts="$RANGE" \
