@@ -1,0 +1,37 @@
+import { beforeEach, expect, test, vi } from "vitest";
+import { cleanup, render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import * as ipc from "../../lib/ipc";
+import { strings } from "../../lib/strings";
+import { RepairNotice } from "./RepairNotice";
+
+vi.mock("../../lib/ipc");
+
+beforeEach(() => {
+  cleanup();
+  vi.resetAllMocks();
+});
+
+test("names the repaired connections and those to check, says to change the password, then goes on Dismiss", async () => {
+  vi.mocked(ipc.connectionsRepairNotice).mockResolvedValue({ repaired: ["Prod", "Billing"], check: ["Legacy"] });
+  render(<RepairNotice />);
+  const status = await screen.findByRole("status");
+  expect(status).toHaveTextContent(strings.secretRepair.repaired(["Prod", "Billing"]));
+  expect(status).toHaveTextContent(strings.secretRepair.check(["Legacy"]));
+  expect(strings.secretRepair.repaired(["x"])).toMatch(/change it/i);
+  await userEvent.click(screen.getByRole("button", { name: strings.secretRepair.dismiss }));
+  expect(screen.queryByRole("status")).toBeNull();
+  expect(ipc.connectionsRepairNotice).toHaveBeenCalledTimes(1);
+});
+
+test("nothing to say: nothing shown, and a failed call shows nothing either", async () => {
+  vi.mocked(ipc.connectionsRepairNotice).mockResolvedValue({ repaired: [], check: [] });
+  const { container, unmount } = render(<RepairNotice />);
+  await Promise.resolve();
+  expect(container.innerHTML).toBe("");
+  unmount();
+  vi.mocked(ipc.connectionsRepairNotice).mockRejectedValue({ kind: "Io", message: "x" });
+  const second = render(<RepairNotice />);
+  await Promise.resolve();
+  expect(second.container.innerHTML).toBe("");
+});

@@ -7,6 +7,7 @@ import { ConnectPrompt } from "./features/connections/ConnectPrompt";
 import { ConnectionForm } from "./features/connections/ConnectionForm";
 import { ImportDialog } from "./features/connections/ImportDialog";
 import { ConnectionList } from "./features/connections/ConnectionList";
+import { RepairNotice } from "./features/connections/RepairNotice";
 import { WelcomePane } from "./features/connections/WelcomePane";
 import { flowPrompts, flowTarget, useConnectFlow } from "./features/connections/useConnectFlow";
 import { sqliteFileDraft } from "./features/connections/connectionDraft";
@@ -306,6 +307,7 @@ function App() {
             />
             <main className="flex min-w-0 flex-1 flex-col">
               {loadError && <p className="bg-content px-4 py-2 text-danger-text">{loadError}</p>}
+              <RepairNotice />
               <ConnectionList
                 items={items}
                 selectedId={selectedId}
