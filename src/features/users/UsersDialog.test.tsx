@@ -1,4 +1,4 @@
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useRef } from "react";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
@@ -89,10 +89,15 @@ const filterField = () => document.querySelector<HTMLInputElement>('input[type="
 const optionNames = () => options().map((o) => o.getAttribute("aria-label"));
 const detailPane = () => screen.getByRole("region", { name: S.detail });
 const selectedOption = () => options().find((o) => o.getAttribute("aria-selected") === "true");
-/** The label / value pairs of the General section, as shown. */
+/** The label / value pairs of the General tab, as shown (none while another tab is shown). */
 const attributePairs = () => {
-  const dl = within(detailPane()).getByRole("heading", { name: S.general }).parentElement?.querySelector("dl");
+  const panel = within(detailPane()).queryByRole("tabpanel", { name: S.tabs.general });
+  const dl = panel?.querySelector("dl");
   return [...(dl?.querySelectorAll("dt") ?? [])].map((dt) => [dt.textContent, dt.nextElementSibling?.textContent]);
+};
+const showTab = async (user: ReturnType<typeof userEvent.setup>, name: string) => {
+  await user.click(within(detailPane()).getByRole("tab", { name }));
+  return within(detailPane()).getByRole("tabpanel", { name });
 };
 const rowName = (account: string, ...marks: string[]) => S.rowLabel([account, ...marks]);
 
@@ -281,17 +286,37 @@ test("own_account_only_note: an account that may not read the others sees its ow
       limitations: ["ownAccountOnly", "rolesHidden", "routinesHidden"],
     }),
   );
-  await open();
+  const { user } = await open();
   await waitFor(() => expect(attributePairs()).toHaveLength(1));
   // A partial result, not a blank dialog and not an error.
   expect(optionNames()).toEqual([rowName("reporting", S.hostPart("10.0.0.%"), S.kind.user)]);
   expect(screen.queryByRole("alert")).toBeNull();
-  // The list's note once, not again under the account; the account's own notes there.
+  // The list's note once; the account's own notes in the tab each one concerns.
   expect(screen.getAllByText(S.limitation.ownAccountOnly)).toHaveLength(1);
-  expect(within(detailPane()).getByText(S.limitation.rolesHidden)).toBeVisible();
-  expect(within(detailPane()).getByText(S.limitation.routinesHidden)).toBeVisible();
+  // General read an attribute: it is not said to be unreadable.
+  expect(within(detailPane()).queryByText(S.attributesHidden)).toBeNull();
+  expect(within(detailPane()).queryByText(S.limitation.rolesHidden)).toBeNull();
   // The notes are not live regions: the count is the only status of the list.
   expect(screen.getByText(S.limitation.ownAccountOnly).closest("[role='status'], [role='alert'], [aria-live]")).toBeNull();
+  const privileges = await showTab(user, S.tabs.privileges);
+  expect(within(privileges).getByText(S.privilegesMayBeMissing)).toBeVisible();
+  expect(within(privileges).getByText(S.limitation.routinesHidden)).toBeVisible();
+  // An empty list under a limitation is never "no privilege".
+  expect(within(privileges).getByText(S.noPrivilegesRead)).toBeVisible();
+  expect(within(privileges).queryByText(S.noPrivileges)).toBeNull();
+  const roles = await showTab(user, S.tabs.roles);
+  expect(within(roles).getByText(S.limitation.rolesHidden)).toBeVisible();
+  expect(within(roles).getAllByText(S.rolesNotRead)).toHaveLength(2);
+  expect(within(roles).queryByText(S.noMemberOf)).toBeNull();
+});
+
+test("own_account_only_empties_general: attributes that could not be read are said so, not 'no attribute'", async () => {
+  vi.mocked(ipc.usersList).mockResolvedValue({ accounts: [summary("reporting", "%")], limitations: ["ownAccountOnly"] });
+  vi.mocked(ipc.userDetail).mockImplementation(async (_ws, account) => detailOf(account, { limitations: ["ownAccountOnly"] }));
+  await open();
+  expect(await within(detailPane()).findByText(S.attributesHidden)).toBeVisible();
+  expect(within(detailPane()).getByText(S.noAttributesRead)).toBeVisible();
+  expect(within(detailPane()).queryByText(S.noAttributes)).toBeNull();
 });
 
 test("a limitation this version does not know is still said, by its key", async () => {
@@ -300,14 +325,25 @@ test("a limitation this version does not know is still said, by its key", async 
   expect(await screen.findByText(S.limitationOther("constructor"))).toBeVisible();
 });
 
-test("no_editable_controls: the filter and the checkbox are the only inputs, and nothing writes", async () => {
+test("no_editable_controls: the filters and the checkbox are the only inputs, and nothing writes", async () => {
   const { user } = await open();
   await waitFor(() => expect(attributePairs()).toHaveLength(4));
   const box = dialog();
-  const inputs = [...box.querySelectorAll("input, textarea, select, [contenteditable], [role='textbox'], [role='combobox']")];
-  expect(inputs).toEqual([screen.getByRole("textbox", { name: S.filter }), screen.getByRole("checkbox", { name: S.showSystem })]);
+  const inputs = () => [...box.querySelectorAll("input, textarea, select, [contenteditable], [role='textbox'], [role='combobox']")];
+  expect(inputs()).toEqual([screen.getByRole("textbox", { name: S.filter }), screen.getByRole("checkbox", { name: S.showSystem })]);
   // The buttons close or copy; none edits.
   expect(within(box).getAllByRole("button").map((b) => b.textContent)).toEqual([S.close, S.copyName]);
+  // The Privileges tab adds its two filters, nothing else; the Roles tab adds none.
+  await showTab(user, S.tabs.privileges);
+  expect(inputs()).toEqual([
+    screen.getByRole("textbox", { name: S.filter }),
+    screen.getByRole("checkbox", { name: S.showSystem }),
+    screen.getByRole("combobox", { name: S.scopeFilter }),
+    screen.getByRole("textbox", { name: S.privilegeFilter }),
+  ]);
+  await showTab(user, S.tabs.roles);
+  expect(inputs()).toHaveLength(2);
+  await showTab(user, S.tabs.general);
   // Only the two reads were ever called.
   await user.click(options()[1]);
   await user.keyboard("{Delete}{Enter}{F2}");
@@ -719,15 +755,28 @@ test("a_held_arrow_key_asks_for_few_details: the dialog stays on the row reached
   expect(answers).toHaveLength(2);
 });
 
-test("truncated_is_said: privileges the backend cut are announced with the account", async () => {
-  vi.mocked(ipc.userDetail).mockImplementation(async (_ws, account) => detailOf(account, { truncated: account.name === "alice" }));
+test("truncated_is_said: privileges the backend cut are announced in the Privileges tab, with their count", async () => {
+  const rows = Array.from({ length: MAX_PRIVILEGE_ROWS }, (_, i) => ({
+    scope: "table" as const,
+    object: `s.t${i}`,
+    column: null,
+    privilege: "SELECT",
+    grantable: false,
+    via: null,
+  }));
+  vi.mocked(ipc.userDetail).mockImplementation(async (_ws, account) =>
+    detailOf(account, account.name === "alice" ? { truncated: true, privileges: rows } : {}),
+  );
   const { user } = await open();
-  expect(await within(detailPane()).findByText(S.privilegesTruncated(MAX_PRIVILEGE_ROWS))).toBeVisible();
-  // No attribute at all is said too, not left blank.
-  expect(within(detailPane()).getByText(S.noAttributes)).toBeVisible();
+  // No attribute at all is said, not left blank; the cut is not a General matter any more.
+  expect(await within(detailPane()).findByText(S.noAttributes)).toBeVisible();
+  expect(within(detailPane()).queryByText(S.privilegesTruncated(MAX_PRIVILEGE_ROWS))).toBeNull();
+  const panel = await showTab(user, S.tabs.privileges);
+  expect(within(panel).getByText(S.privilegesTruncated(MAX_PRIVILEGE_ROWS))).toBeVisible();
   await user.click(options()[2]);
   await waitFor(() => expect(within(detailPane()).getByText(S.name).nextElementSibling).toHaveTextContent("bob"));
-  await waitFor(() => expect(within(detailPane()).queryByText(S.privilegesTruncated(MAX_PRIVILEGE_ROWS))).toBeNull());
+  await waitFor(() => expect(within(detailPane()).getByText(S.noPrivileges)).toBeVisible());
+  expect(within(detailPane()).queryByText(S.privilegesTruncated(MAX_PRIVILEGE_ROWS))).toBeNull();
 });
 
 // ---- Accessibility ----
@@ -763,4 +812,164 @@ test("attributes_are_not_colour_alone: locked, system and booleans are words; li
   expect(within(dialog()).getAllByRole("status")).toHaveLength(2);
   expect(within(dialog()).queryByRole("alert")).toBeNull();
   expect(dialog().querySelectorAll("[aria-live]")).toHaveLength(0);
+});
+
+// ---- Tabs ----
+
+const tabs = () => within(detailPane()).getAllByRole("tab");
+const tabList = () => within(detailPane()).getByRole("tablist", { name: S.tabsLabel });
+
+test("tabs_keyboard: a tab list with one Tab stop, ← → Home End choose as they go, the panel is labelled by its tab", async () => {
+  const { user } = await open();
+  await waitFor(() => expect(attributePairs()).toHaveLength(4));
+  expect(tabs().map((t) => t.textContent)).toEqual([S.tabs.general, S.tabs.privileges, S.tabs.roles]);
+  expect(tabList()).toContainElement(tabs()[0]);
+  const selected = () => tabs().filter((t) => t.getAttribute("aria-selected") === "true");
+  const panel = () => within(detailPane()).getByRole("tabpanel");
+  expect(selected()).toEqual([tabs()[0]]);
+  expect(tabs().map((t) => t.tabIndex)).toEqual([0, -1, -1]);
+  expect(panel()).toHaveAccessibleName(S.tabs.general);
+  for (const t of tabs()) expect(t).toHaveAttribute("aria-controls", panel().id);
+
+  act(() => tabs()[0].focus());
+  await user.keyboard("{ArrowRight}");
+  expect(tabs()[1]).toHaveFocus();
+  expect(selected()).toEqual([tabs()[1]]);
+  expect(tabs().map((t) => t.tabIndex)).toEqual([-1, 0, -1]);
+  expect(panel()).toHaveAccessibleName(S.tabs.privileges);
+  expect(within(panel()).getByRole("combobox", { name: S.scopeFilter })).toBeVisible();
+  await user.keyboard("{ArrowRight}{ArrowRight}");
+  // Wraps from the last tab to the first.
+  expect(tabs()[0]).toHaveFocus();
+  await user.keyboard("{ArrowLeft}");
+  expect(tabs()[2]).toHaveFocus();
+  expect(panel()).toHaveAccessibleName(S.tabs.roles);
+  await user.keyboard("{Home}");
+  expect(tabs()[0]).toHaveFocus();
+  await user.keyboard("{End}");
+  expect(selected()).toEqual([tabs()[2]]);
+  // A modifier leaves the keys to someone else.
+  await user.keyboard("{Control>}{ArrowLeft}{/Control}");
+  expect(selected()).toEqual([tabs()[2]]);
+  // Tab goes from the selected tab into its panel.
+  await user.tab();
+  expect(panel()).toHaveFocus();
+
+  // The selection is not a colour alone: the selected tab is bold and underlined, the others are not.
+  expect(tabs()[2].className).toMatch(/(^| )font-semibold( |$)/);
+  expect(tabs()[2].className).toMatch(/(^| )border-current( |$)/);
+  expect(tabs()[2].className).toMatch(/(^| )text-text( |$)/);
+  expect(tabs()[0].className).not.toMatch(/font-semibold|border-current/);
+  // --text-2 at rest (4.5:1 on --content), hovered on --row-b (4.5:1 too), never --seg-sel.
+  expect(tabs()[0].className).toMatch(/(^| )text-text-2( |$)/);
+  expect(tabs()[0].className).toMatch(/hover:bg-row-b/);
+  expect(tabs()[0].className).not.toMatch(/seg-sel/);
+
+  // The tab chosen stays while the dialog is open, whatever account is selected.
+  await user.click(options()[2]);
+  await waitFor(() => expect(within(detailPane()).getByText(S.name).nextElementSibling).toHaveTextContent("bob"));
+  expect(selected()).toEqual([within(detailPane()).getByRole("tab", { name: S.tabs.roles })]);
+});
+
+test("switching account while the Privileges tab loads shows only the last account's privileges", async () => {
+  const answers = new Map<string, ReturnType<typeof deferred<AccountDetail>>>();
+  vi.mocked(ipc.userDetail).mockImplementation((_ws, account) => {
+    const d = deferred<AccountDetail>();
+    answers.set(account.name, d);
+    return d.promise;
+  });
+  const { user } = await open();
+  await waitFor(() => expect(answers.has("alice")).toBe(true));
+  await act(async () => answers.get("alice")?.resolve(detailOf({ name: "alice", host: null })));
+  const panel = await showTab(user, S.tabs.privileges);
+  await user.click(options()[2]);
+  // Pending: said in the panel, which is busy; no table of another account meanwhile.
+  expect(within(panel).getByText(S.detailLoading)).toBeVisible();
+  expect(panel).toHaveAttribute("aria-busy", "true");
+  await user.click(options()[3]);
+  const priv = (object: string) => ({ scope: "table" as const, object, column: null, privilege: "SELECT", grantable: false, via: null });
+  await act(async () => answers.get("bob")?.resolve(detailOf({ name: "bob", host: null }, { privileges: [priv("bob.secret_table")] })));
+  await waitFor(() => expect(answers.has("readers")).toBe(true));
+  expect(within(detailPane()).queryByText("bob.secret_table")).toBeNull();
+  await act(async () => answers.get("readers")?.resolve(detailOf({ name: "readers", host: null }, { kind: "role", privileges: [priv("shop.orders")] })));
+  const shown = within(detailPane()).getByRole("tabpanel", { name: S.tabs.privileges });
+  expect(within(shown).getByText("shop.orders")).toBeVisible();
+  expect(within(shown).queryByText("bob.secret_table")).toBeNull();
+  expect(shown).toHaveAttribute("aria-busy", "false");
+});
+
+test("errors are said in the tab shown, with Retry; an account that cannot be found says why", async () => {
+  vi.mocked(ipc.userDetail).mockRejectedValueOnce({ kind: "notFound", message: "role not found" });
+  const { user } = await open();
+  const alert = await within(detailPane()).findByRole("alert");
+  expect(alert).toHaveTextContent(S.detailNotFound);
+  const panel = await showTab(user, S.tabs.privileges);
+  expect(within(panel).getByRole("alert")).toHaveTextContent(S.detailNotFound);
+  // No "no privilege" under an error: nothing of the tab's data is drawn.
+  expect(within(panel).queryByText(S.noPrivileges)).toBeNull();
+  expect(within(panel).queryByRole("combobox")).toBeNull();
+  await user.click(within(panel).getByRole("button", { name: S.retry }));
+  await waitFor(() => expect(within(detailPane()).getByRole("tabpanel", { name: S.tabs.privileges })).toHaveTextContent(S.noPrivileges));
+  expect(within(detailPane()).queryByRole("alert")).toBeNull();
+  // Roles too.
+  vi.mocked(ipc.userDetail).mockRejectedValueOnce({ kind: "query", message: "permission denied for table pg_auth_members" });
+  await user.click(options()[2]);
+  const roles = await showTab(user, S.tabs.roles);
+  expect(await within(roles).findByRole("alert")).toHaveTextContent(S.detailFailed("permission denied for table pg_auth_members"));
+  expect(within(roles).getByRole("button", { name: S.retry })).toBeVisible();
+  expect(within(roles).queryByText(S.noMemberOf)).toBeNull();
+});
+
+test("a limitation of the account this version does not know is said above the tabs, by its key, whatever the tab", async () => {
+  vi.mocked(ipc.userDetail).mockImplementation(async (_ws, account) =>
+    detailOf(account, { limitations: ["privilegesHidden", "constructor"] as never }),
+  );
+  const { user } = await open();
+  const unknown = await within(detailPane()).findByText(S.limitationOther("privilegesHidden"));
+  expect(within(detailPane()).getByText(S.limitationOther("constructor"))).toBeVisible();
+  // Outside the panel: it stays while the tabs change.
+  expect(within(detailPane()).getByRole("tabpanel")).not.toContainElement(unknown);
+  await showTab(user, S.tabs.privileges);
+  expect(within(detailPane()).getByText(S.limitationOther("privilegesHidden"))).toBeVisible();
+  // It may be why a list is empty: no tab says "none" as if it knew.
+  expect(within(detailPane()).getByText(S.noPrivilegesRead)).toBeVisible();
+  expect(within(detailPane()).queryByText(S.noPrivileges)).toBeNull();
+  await showTab(user, S.tabs.roles);
+  expect(within(detailPane()).getAllByText(S.rolesNotRead)).toHaveLength(2);
+  await showTab(user, S.tabs.general);
+  expect(within(detailPane()).getByText(S.noAttributesRead)).toBeVisible();
+});
+
+test("retry_keeps_the_focus_in_the_dialog: the Retry pressed goes away with its error, the focus goes to the tab or the filter", async () => {
+  vi.mocked(ipc.userDetail).mockRejectedValueOnce({ kind: "connection", message: "down" });
+  const { user } = await open();
+  await within(detailPane()).findByRole("alert");
+  const panel = await showTab(user, S.tabs.privileges);
+  const retry = within(panel).getByRole("button", { name: S.retry });
+  await user.click(retry);
+  await waitFor(() => expect(within(detailPane()).getByRole("tabpanel")).toHaveTextContent(S.noPrivileges));
+  expect(document.activeElement).not.toBe(document.body);
+  expect(within(detailPane()).getByRole("tabpanel", { name: S.tabs.privileges })).toHaveFocus();
+  // The list's Retry: the focus goes to the filter.
+  cleanup();
+  vi.mocked(ipc.usersList).mockRejectedValueOnce({ kind: "connection", message: "down" });
+  const second = await open();
+  await second.user.click(await screen.findByRole("button", { name: S.retry }));
+  await waitFor(() => expect(options()).toHaveLength(4));
+  expect(screen.getByRole("textbox", { name: S.filter })).toHaveFocus();
+});
+
+test("the server family comes from the workspace: a MariaDB server reads MariaDB's 'not included' line", async () => {
+  const user = userEvent.setup();
+  Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+  render(
+    <UsersDialog
+      workspace={{ ...workspace, dialect: "mySql", serverVersion: "11.4.4-MariaDB-ubu2404" }}
+      onClose={() => {}}
+    />,
+  );
+  await waitFor(() => expect(options()).toHaveLength(4));
+  await showTab(user, S.tabs.privileges);
+  expect(await within(detailPane()).findByText(S.notIncluded.mariadb)).toBeVisible();
+  expect(within(detailPane()).queryByText(S.notIncluded.mysql)).toBeNull();
 });

@@ -31,7 +31,7 @@
 2. **Une release ne publie jamais une mise à jour que l'app refuserait** : signatures vérifiées contre la clé publique commitée avant publication, manifeste complet, release publiée d'un coup après dépôt de tous les fichiers → tests `verify_rejects_foreign_key`, `manifest_lists_five_platform_keys`, `manifest_refuses_missing_signature` (Task 11), e2e (Tasks 14, 15).
 3. **Rien ne part sans accord** : en `"ask"` et `"off"`, la vérification automatique ne fait aucun appel → tests `ask_and_off_never_check_automatically` avec une source factice qui compte les appels, `capabilities_stay_core_default`, `updater_config_is_https_only` (Task 12).
 4. **Une mise à jour ne perd pas de travail** : avertissement si des modifications sont en attente, session sauvée avant l'installation, sortie programmée jamais retenue → tests `pending_changes_warned_before_restart`, `install_flushes_session_first` (Task 13), `programmatic_exit_is_never_deferred` (Task 7).
-5. **macOS : ⌘W ferme l'onglet, ⌘Q sauve la session, le copier-coller marche** → tests `menu_spec_has_no_close_window_accelerator`, `menu_accelerators_never_shadow_a_mac_default`, `exit_requested_while_idle_closes_window_first` (Task 7) et la sortie par AppleScript du test de fumée (Task 9).
+5. **macOS : ⌘W ferme l'onglet, ⌘Q sauve la session, le copier-coller marche** → tests `menu_spec_has_no_close_window_accelerator`, `menu_accelerators_never_shadow_a_mac_default`, `exit_requested_while_idle_closes_window_first` (Task 7) ; la sortie par AppleScript du test de fumée (Task 9) ne le prouve pas avant #526 (amendement du 2026-12-09, Task 9).
 6. **Les corrections de portabilité n'affaiblissent pas Linux** : diff des tests relu ; chaque test gardé par `cfg` a sa contrepartie ou son commentaire (Tasks 2, 3).
 
 ## Ordre et parallélisme
@@ -259,6 +259,8 @@ Spec §7, à faire une fois avant la Task 11 (l'agent de la Task 11 passe l'issu
 
 **Taille :** M · **Dépend de :** Tasks 6, 7, 8 · **Parallèle :** Task 4
 
+> **Amendement du 2026-12-09 (PR #517, issue #526).** Le `quit` AppleScript de ce test de fumée **ne passe pas par `close_gate`**. C'est un `terminate:` natif, comme « Quitter » du Dock et la fermeture ou l'extinction de la session : tao 0.37.1 n'enregistre que `applicationWillTerminate:`, le processus sort par `RunEvent::Exit` sans `RunEvent::ExitRequested`, donc sans sauvegarde finale de la session ni question sur les modifications en attente. Seuls ⌘Q et « Quit TableMax » du menu y passent (élément à nous, `menu.rs`, Task 7). Tant que #526 n'est pas corrigée, la sortie par AppleScript prouve seulement que l'app se termine en moins de 10 s ; elle ne doit pas être présentée comme la preuve que ⌘Q passe par la porte. Pour exercer la porte en CI, le test doit choisir l'élément du menu (System Events, si le runner l'autorise) ; sinon la PR dit ce qui n'est pas prouvé. #526 bloque la publication d'un build macOS (Tasks 9 et 10).
+
 **Files:**
 - Create: `scripts/release-smoke-macos.sh`
 - Modify: `src-tauri/tauri.macos.conf.json` (ajout de `bundle`), `.github/workflows/release.yml` (jobs `build-macos`, `smoke-macos`)
@@ -273,7 +275,7 @@ Spec §7, à faire une fois avant la Task 11 (l'agent de la Task 11 passe l'issu
 - [ ] **Step 1: Tests qui échouent.** Script et étape négative d'abord, sans `build-macos`.
 - [ ] **Step 2: Vérifier l'échec** — Run: `gh pr checks <pr>` → Expected: `smoke-macos` FAIL (pas de DMG), étape négative en échec attendu.
 - [ ] **Step 3: Implémenter.**
-- [ ] **Step 4: Vérifier** — Run: `gh pr checks <pr> --watch` → Expected: `Release` vert sur les trois OS ; captures arm64 et Intel jointes à la PR (feux tricolores visibles, interface rendue) ; la sortie par AppleScript prouve que ⌘Q passe par `close_gate` sans blocage.
+- [ ] **Step 4: Vérifier** — Run: `gh pr checks <pr> --watch` → Expected: `Release` vert sur les trois OS ; captures arm64 et Intel jointes à la PR (feux tricolores visibles, interface rendue) ; la sortie par AppleScript prouve que l'app se termine sans blocage (pas que ⌘Q passe par `close_gate` : voir l'amendement du 2026-12-09 en tête de la tâche, #526).
 - [ ] **Step 5: Commit** — `✨ feat(release): universal macOS app (ad-hoc signed DMG) built and smoke-tested in CI`
 
 ---
