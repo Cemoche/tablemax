@@ -695,6 +695,13 @@ pub fn plan(ctx: &DdlContext, ops: &[AlterOp]) -> AppResult<DdlPlan> {
     }
 }
 
+/// The refusal of a structure commit whose table (or session) is no longer the one its plan
+/// was written for: nothing ran. `SessionManager::structure_apply` returns it when the
+/// preview it plans differs from the approved one, and `Session::apply_ddl` when the
+/// structure it reads again under the table's lock differs from the context it was given.
+pub const STRUCTURE_CHANGED: &str =
+    "the table changed since this commit was reviewed: review the changes again";
+
 /// The refusal of a connection (or engine) that cannot edit structure yet.
 pub fn not_available() -> AppError {
     AppError::new(
@@ -702,6 +709,11 @@ pub fn not_available() -> AppError {
         "structure editing is not available for this connection",
     )
 }
+
+/// The refusal of a structure commit on a session with an open transaction: the DDL would
+/// commit it (MySQL / MariaDB) or run inside it. Nothing ran.
+pub const DDL_TX_OPEN: &str =
+    "a transaction is open on this connection: commit or roll it back first";
 
 #[cfg(test)]
 mod tests {

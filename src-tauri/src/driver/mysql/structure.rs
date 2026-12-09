@@ -24,7 +24,10 @@
 //!    `NO_BACKSLASH_ESCAPES` a `\'` ends a string early inside the one statement, which no
 //!    single-statement guard can see), not MariaDB's `MSSQL`, autocommit on; then each
 //!    statement passes the session guard (`refusal`: client character set, dollar quotes,
-//!    exactly one statement);
+//!    exactly one statement) and the plan's own shape ([`shape_refusal`]): an `ALTER TABLE`
+//!    of the context's table and nothing else, made only of the clauses `ddl::mysql::plan`
+//!    writes, naming only that table's columns and indexes, with no comment and no option
+//!    the plan never writes — nothing is sent otherwise;
 //! 2. `SET SESSION lock_wait_timeout = <ddl::ddl_lock_timeout_secs>` bounds the wait for
 //!    the table's metadata lock; the session's own value is restored on every path, and a
 //!    session where that fails is dropped as lost. The OK packet of that `SET` says whether
@@ -56,21 +59,20 @@ use super::{
     map_err, refusal, unsafe_client_charset,
 };
 use crate::driver::ddl::mysql::{MyColumnDef, MyContext, unquote_mariadb_default};
-use crate::driver::ddl::{self, DdlContext, DdlNote, DdlPlan, DialectContext, StructureOutcome};
+use crate::driver::ddl::{
+    self, DDL_TX_OPEN, DdlContext, DdlNote, DdlPlan, DialectContext, STRUCTURE_CHANGED,
+    StructureOutcome,
+};
 use crate::driver::meta::TableInfo;
-use crate::driver::sql::qualified;
+use crate::driver::sql::{qualified, quote_ident};
 use crate::driver::{Dialect, ObjectKind, ObjectRef, Session};
 use crate::error::{AppError, AppResult, ErrorKind};
-use crate::manager::STRUCTURE_CHANGED;
 
 /// A commit whose wait for the table's metadata lock ran past `ddl::ddl_lock_timeout_secs`
 /// (server error 1205): another connection uses the table (an open transaction that read
 /// it, a long query, a backup). Nothing changed.
 pub const TABLE_IN_USE: &str = "the table is in use by another connection and was not released \
      in time: nothing was changed";
-/// A transaction is open on the session: the `ALTER` would commit it. Nothing ran.
-pub const OPEN_TRANSACTION: &str = "a transaction is open on this connection and an ALTER TABLE \
-     would commit it: nothing was run";
 /// `autocommit = 0` on the session: the `ALTER` would commit the work in progress.
 pub const AUTOCOMMIT_OFF: &str = "autocommit is off on this connection and an ALTER TABLE \
      would commit the work in progress: nothing was run";
@@ -387,6 +389,302 @@ fn on_update_of(extra: &str) -> Option<String> {
         .take_while(|c| !c.is_whitespace())
         .collect();
     (!expr.is_empty()).then_some(expr)
+}
+
+// ---- What `apply_ddl` runs: only what `ddl::mysql::plan` writes for the context's table ----
+
+/// A statement that is not one `ALTER TABLE` of the context's table made of the clauses
+/// `ddl::mysql::plan` writes (`apply_ddl` is a second line of defence: the manager plans on
+/// the backend, but nothing here relies on it).
+pub const NOT_THIS_TABLE: &str = "a structure commit may only alter the table it was planned for";
+const UNKNOWN_CLAUSE: &str = "a structure commit holds a clause the plan never writes";
+const OPTION_REFUSED: &str = "a structure commit holds an option the plan never writes";
+const COMMENT_REFUSED: &str = "a structure commit cannot hold a comment";
+const UNREADABLE: &str = "a structure commit that does not read as one statement";
+
+/// The one executable comment the plan writes: MariaDB's `COMPRESSED`, inside a restated
+/// `COLUMN_TYPE` (`blob /*M!100301 COMPRESSED*/`), byte for byte.
+const COMPRESSED_MARKER: &[u8] = b"/*M!100301 COMPRESSED*/";
+
+/// Words that may follow a column definition inside its clause without a comma (position,
+/// keys, references, partitioning, table options) and that the plan never writes there:
+/// typed types and defaults are single expressions, so one of these at the top level of a
+/// definition came from elsewhere.
+const DEFINITION_DENIED: [&str; 26] = [
+    "FIRST",
+    "AFTER",
+    "REFERENCES",
+    "FOREIGN",
+    "CONSTRAINT",
+    "PRIMARY",
+    "UNIQUE",
+    "KEY",
+    "PARTITION",
+    "PARTITIONS",
+    "REMOVE",
+    "ALGORITHM",
+    "LOCK",
+    "FORCE",
+    "VALIDATION",
+    "ENGINE",
+    "ENGINE_ATTRIBUTE",
+    "SECONDARY_ENGINE",
+    "SECONDARY_ENGINE_ATTRIBUTE",
+    "STORAGE",
+    "COLUMN_FORMAT",
+    "ORDER",
+    "CONVERT",
+    "DISCARD",
+    "IMPORT",
+    "TABLESPACE",
+];
+
+/// `text` split at its top-level commas, under the session's quoting rules: each piece and
+/// the words it has outside quotes and parentheses (uppercased). `Err` for a comment of
+/// any kind outside quotes (but [`COMPRESSED_MARKER`]), a `;`, a NUL, a quote that does
+/// not end or parentheses that do not balance.
+fn top_level(text: &str, modes: Modes) -> Result<Vec<(&str, Vec<String>)>, &'static str> {
+    let b = text.as_bytes();
+    let n = b.len();
+    let is_word = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'$' || c >= 0x80;
+    let mut out = Vec::new();
+    let mut words = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0;
+    let mut i = 0;
+    while i < n {
+        let c = b[i];
+        match c {
+            b'\'' | b'"' | b'`' => {
+                let escapes = modes.backslash_escapes && c != b'`' && !(c == b'"' && modes.ansi_quotes);
+                i += 1;
+                loop {
+                    if i >= n {
+                        return Err(UNREADABLE);
+                    }
+                    if b[i] == b'\\' && escapes {
+                        i += 2;
+                    } else if b[i] == c {
+                        if b.get(i + 1) == Some(&c) {
+                            i += 2;
+                        } else {
+                            i += 1;
+                            break;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            b'/' if b[i..].starts_with(b"/*") => {
+                if !b[i..].starts_with(COMPRESSED_MARKER) {
+                    return Err(COMMENT_REFUSED);
+                }
+                i += COMPRESSED_MARKER.len();
+            }
+            b'#' => return Err(COMMENT_REFUSED),
+            b'-' if b[i..].starts_with(b"--")
+                && b
+                    .get(i + 2)
+                    .is_none_or(|x| x.is_ascii_whitespace() || x.is_ascii_control()) =>
+            {
+                return Err(COMMENT_REFUSED);
+            }
+            b';' | b'\0' => return Err(UNREADABLE),
+            b'(' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' => {
+                depth = depth.checked_sub(1).ok_or(UNREADABLE)?;
+                i += 1;
+            }
+            b',' if depth == 0 => {
+                out.push((&text[start..i], std::mem::take(&mut words)));
+                i += 1;
+                start = i;
+            }
+            _ if is_word(c) => {
+                let from = i;
+                while i < n && is_word(b[i]) {
+                    i += 1;
+                }
+                if depth == 0 {
+                    words.push(text[from..i].to_ascii_uppercase());
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    if depth != 0 {
+        return Err(UNREADABLE);
+    }
+    out.push((&text[start..], words));
+    Ok(out)
+}
+
+/// The backtick-quoted name `s` starts with (`` `a``b` ``) and what follows it.
+fn quoted_name(s: &str) -> Option<(&str, &str)> {
+    let b = s.as_bytes();
+    if b.first() != Some(&b'`') {
+        return None;
+    }
+    let mut i = 1;
+    loop {
+        match *b.get(i)? {
+            b'`' if b.get(i + 1) == Some(&b'`') => i += 2,
+            b'`' => return Some((&s[..=i], &s[i + 1..])),
+            _ => i += 1,
+        }
+    }
+}
+
+/// The quoted name `r` starts with when it is one of `info`'s columns, and what follows.
+fn known_column<'a>(r: &'a str, info: &TableInfo) -> Option<(&'a str, &'a str)> {
+    quoted_name(r)
+        .filter(|(q, _)| info.columns.iter().any(|c| quote_ident(Dialect::MySql, &c.name) == *q))
+}
+
+/// `s` is backtick-quoted names separated by `, ` (an index's columns as the plan writes
+/// them; a name may hold `, ` itself).
+fn names_list(s: &str) -> bool {
+    let mut rest = s;
+    loop {
+        let Some((_, after)) = quoted_name(rest) else {
+            return false;
+        };
+        if after.is_empty() {
+            return true;
+        }
+        match after.strip_prefix(", ") {
+            Some(next) => rest = next,
+            None => return false,
+        }
+    }
+}
+
+/// `s` is exactly one backtick-quoted name.
+fn only_a_name(s: &str) -> bool {
+    quoted_name(s).is_some_and(|(_, rest)| rest.is_empty())
+}
+
+/// Why `sql` must not run as part of a structure commit of `info`'s table, if it must not:
+/// it must be `ALTER TABLE <the table> ` followed by clauses `ddl::mysql::plan` writes, each
+/// naming only that table's columns and indexes (dropped, renamed, modified) or new ones
+/// (added), its column definitions free of a comment or an option the plan never writes,
+/// and at most one `RENAME TO` the same database.
+fn shape_refusal(sql: &str, info: &TableInfo, modes: Modes) -> Option<&'static str> {
+    let head = format!("ALTER TABLE {} ", qualified(Dialect::MySql, &info.object));
+    let Some(rest) = sql.strip_prefix(&head) else {
+        return Some(NOT_THIS_TABLE);
+    };
+    let clauses = match top_level(rest, modes) {
+        Ok(clauses) => clauses,
+        Err(why) => return Some(why),
+    };
+    let mut renamed = false;
+    clauses.iter().find_map(|(clause, words)| {
+        clause_refusal(clause.trim_start(), words, info, &mut renamed)
+    })
+}
+
+/// One clause of [`shape_refusal`]; `words`: its top-level words.
+fn clause_refusal(
+    clause: &str,
+    words: &[String],
+    info: &TableInfo,
+    renamed: &mut bool,
+) -> Option<&'static str> {
+    let ident = |name: &str| quote_ident(Dialect::MySql, name);
+    if let Some(r) = clause.strip_prefix("DROP INDEX ") {
+        let known = info.indexes.iter().any(|i| !i.primary && ident(&i.name) == r);
+        return (!known).then_some(NOT_THIS_TABLE);
+    }
+    if let Some(r) = clause.strip_prefix("DROP COLUMN ") {
+        let known = info.columns.iter().any(|c| ident(&c.name) == r);
+        return (!known).then_some(NOT_THIS_TABLE);
+    }
+    if let Some(r) = clause.strip_prefix("RENAME COLUMN ") {
+        let Some((_, rest)) = known_column(r, info) else {
+            return Some(NOT_THIS_TABLE);
+        };
+        let ok = rest.strip_prefix(" TO ").is_some_and(only_a_name);
+        return (!ok).then_some(UNKNOWN_CLAUSE);
+    }
+    if let Some(r) = clause.strip_prefix("MODIFY COLUMN ") {
+        let Some((old, rest)) = known_column(r, info) else {
+            return Some(NOT_THIS_TABLE);
+        };
+        return match rest.strip_prefix(' ') {
+            Some(definition) => definition_refusal(definition, words, Some(old)),
+            None => Some(UNKNOWN_CLAUSE),
+        };
+    }
+    if let Some(r) = clause.strip_prefix("CHANGE COLUMN ") {
+        let Some((_, rest)) = known_column(r, info) else {
+            return Some(NOT_THIS_TABLE);
+        };
+        let Some(r) = rest.strip_prefix(' ') else {
+            return Some(UNKNOWN_CLAUSE);
+        };
+        return match quoted_name(r) {
+            Some((new, rest)) => match rest.strip_prefix(' ') {
+                Some(definition) => definition_refusal(definition, words, Some(new)),
+                None => Some(UNKNOWN_CLAUSE),
+            },
+            None => Some(UNKNOWN_CLAUSE),
+        };
+    }
+    if let Some(r) = clause.strip_prefix("ADD COLUMN ") {
+        return match quoted_name(r).and_then(|(_, rest)| rest.strip_prefix(' ')) {
+            Some(definition) => definition_refusal(definition, words, None),
+            None => Some(UNKNOWN_CLAUSE),
+        };
+    }
+    if let Some(r) = clause
+        .strip_prefix("ADD UNIQUE INDEX ")
+        .or_else(|| clause.strip_prefix("ADD INDEX "))
+    {
+        let ok = quoted_name(r)
+            .and_then(|(_, rest)| rest.strip_prefix(" ("))
+            .and_then(|rest| rest.strip_suffix(')'))
+            .is_some_and(names_list);
+        return (!ok).then_some(UNKNOWN_CLAUSE);
+    }
+    if let Some(r) = clause.strip_prefix("RENAME TO ") {
+        let same_database = info
+            .object
+            .schema
+            .as_deref()
+            .map(|db| format!("{}.", ident(db)))
+            .and_then(|db| r.strip_prefix(db.as_str()).map(only_a_name));
+        if *renamed || same_database != Some(true) {
+            return Some(NOT_THIS_TABLE);
+        }
+        *renamed = true;
+        return None;
+    }
+    Some(UNKNOWN_CLAUSE)
+}
+
+/// A column definition the plan writes: no top-level word of [`DEFINITION_DENIED`], and a
+/// `CHECK` only as MariaDB's JSON check of the column itself, last (`column`: its final
+/// quoted name; an added column gets none).
+fn definition_refusal(
+    definition: &str,
+    words: &[String],
+    column: Option<&str>,
+) -> Option<&'static str> {
+    if definition.is_empty() || words.iter().any(|w| DEFINITION_DENIED.contains(&w.as_str())) {
+        return Some(OPTION_REFUSED);
+    }
+    let checks = words.iter().filter(|w| *w == "CHECK").count();
+    let json = column.is_some_and(|c| definition.ends_with(&format!(" CHECK (json_valid({c}))")));
+    match checks {
+        0 => None,
+        1 if json => None,
+        _ => Some(OPTION_REFUSED),
+    }
 }
 
 // ---- Reading a column's definition in `SHOW CREATE TABLE` ----
@@ -803,30 +1101,35 @@ fn is_json_check(lx: &[Lexeme], i: usize, name: &str) -> bool {
 /// `seen` (what `SHOW CREATE TABLE` prints) says nothing that `def` (what the generator
 /// restates, read from `COLUMNS`) does not: otherwise a `MODIFY` would drop it.
 fn consistent(seen: &Seen, def: &MyColumnDef) -> bool {
-    seen.not_null == !def.nullable
+    // A default in COLUMNS that is not printed, or one printed (other than NULL) that
+    // COLUMNS does not report.
+    let default_differs = matches!(
+        (def.default.is_some(), seen.default),
+        (true, None) | (false, Some(false))
+    );
+    seen.not_null != def.nullable
         && seen.on_update == def.on_update.is_some()
         && seen.auto_increment == def.auto_increment
         && seen.invisible == def.invisible
-        && seen.comment == !def.comment.is_empty()
-        && (!seen.charset || def.charset.is_some())
-        && (!seen.collate || def.collation.is_some())
+        && seen.comment != def.comment.is_empty()
+        && (def.charset.is_some() || !seen.charset)
+        && (def.collation.is_some() || !seen.collate)
         && seen.generated == def.generated
-        && (!seen.srid || def.srid.is_some())
-        && match (def.default.is_some(), seen.default) {
-            (true, None) | (false, Some(false)) => false,
-            _ => true,
-        }
+        && (def.srid.is_some() || !seen.srid)
+        && !default_differs
 }
 
 // ---- Reads under the connection lock ----
+
+/// `sql_mode`, `character_set_client`, `autocommit`, `lock_wait_timeout`.
+type StateRow = (Option<String>, Option<String>, Option<i64>, Option<u64>);
 
 async fn read_state(conn: &mut Conn) -> AppResult<SessionState> {
     let row: Option<Row> = conn
         .query_first::<Row, _>(STATE_SQL)
         .await
         .map_err(|e| map_err(&e, true))?;
-    let rows: Vec<(Option<String>, Option<String>, Option<i64>, Option<u64>)> =
-        from_rows(row.into_iter().collect())?;
+    let rows: Vec<StateRow> = from_rows(row.into_iter().collect())?;
     match rows.into_iter().next() {
         Some((Some(sql_mode), Some(client_charset), Some(autocommit), Some(lock_wait_timeout))) => {
             Ok(SessionState {
@@ -1248,6 +1551,9 @@ impl MySession {
             ) {
                 return Err(e);
             }
+            if let Some(why) = shape_refusal(sql, expect.info, inner.modes) {
+                return Err(invalid(why));
+            }
         }
         if self.cancel_requested(seq) {
             return Err(cancelled());
@@ -1292,7 +1598,7 @@ impl MySession {
         // The status flags of the `SET`'s OK packet: the session's transaction state now.
         match conn.last_ok_packet().map(|ok| ok.status_flags()) {
             Some(f) if f.contains(StatusFlags::SERVER_STATUS_IN_TRANS) => {
-                return Err(invalid(OPEN_TRANSACTION));
+                return Err(invalid(DDL_TX_OPEN));
             }
             Some(f) if !f.contains(StatusFlags::SERVER_STATUS_AUTOCOMMIT) => {
                 return Err(invalid(AUTOCOMMIT_OFF));
@@ -1840,6 +2146,7 @@ mod tests {
             foreign_keys: vec![],
             row_key: None,
             has_rowid: false,
+            order_key: vec![],
         }
     }
 
@@ -2014,6 +2321,201 @@ mod tests {
             &my,
         );
         assert_eq!(odd.unsupported_attribute.as_deref(), Some(UNSAFE_TEXT));
+    }
+
+    /// `db`.`t`: a primary key, a text column, a MariaDB JSON column, a compressed one and a
+    /// name with a backtick.
+    fn guarded(mariadb: bool) -> (TableInfo, MyContext) {
+        let mut info = info(
+            &["id", "a", "j", "cp", "x`y"],
+            vec![index("PRIMARY", &["id"], true), index("i", &["a"], false)],
+        );
+        info.primary_key = vec!["id".into()];
+        let my = MyContext {
+            mariadb,
+            version: if mariadb { (11, 4, 4) } else { (8, 4, 3) },
+            columns: vec![
+                MyColumnDef {
+                    nullable: false,
+                    ..def("id")
+                },
+                MyColumnDef {
+                    column_type: "varchar(10)".into(),
+                    charset: Some("latin1".into()),
+                    default: Some(r"it's \ x".into()),
+                    comment: "c'1".into(),
+                    ..def("a")
+                },
+                MyColumnDef {
+                    column_type: "longtext".into(),
+                    json_check: mariadb,
+                    ..def("j")
+                },
+                MyColumnDef {
+                    column_type: "blob /*M!100301 COMPRESSED*/".into(),
+                    ..def("cp")
+                },
+                def("x`y"),
+            ],
+            ..MyContext::default()
+        };
+        (info, my)
+    }
+
+    #[test]
+    fn every_plan_the_generator_writes_passes_the_guard() {
+        use crate::driver::ddl::{AlterOp, ColumnDefault, ColumnPatch, NewColumn, NewIndex};
+        let ops = vec![
+            AlterOp::DropIndex { name: "i".into() },
+            AlterOp::DropColumn { name: "x`y".into() },
+            AlterOp::AlterColumn {
+                name: "a".into(),
+                patch: ColumnPatch {
+                    comment: Some("', DROP TABLE `victim`; -- x".into()),
+                    ..ColumnPatch::default()
+                },
+            },
+            AlterOp::AlterColumn {
+                name: "j".into(),
+                patch: ColumnPatch {
+                    name: Some("k".into()),
+                    nullable: Some(false),
+                    ..ColumnPatch::default()
+                },
+            },
+            AlterOp::AlterColumn {
+                name: "cp".into(),
+                patch: ColumnPatch {
+                    comment: Some("z".into()),
+                    ..ColumnPatch::default()
+                },
+            },
+            AlterOp::AddColumn {
+                column: NewColumn {
+                    name: "n, m".into(),
+                    type_name: "enum('a,b', 'c')".into(),
+                    nullable: false,
+                    default: ColumnDefault::Expression("'a,b'".into()),
+                    comment: Some(r"e\'f /* g */".into()),
+                },
+            },
+            AlterOp::AddIndex {
+                index: NewIndex {
+                    name: "u".into(),
+                    columns: vec!["a".into(), "n, m".into()],
+                    unique: true,
+                },
+            },
+            AlterOp::RenameTable { name: "t`2".into() },
+        ];
+        let rename_only = vec![AlterOp::AlterColumn {
+            name: "a".into(),
+            patch: ColumnPatch {
+                name: Some("b".into()),
+                ..ColumnPatch::default()
+            },
+        }];
+        for mariadb in [false, true] {
+            for sql_mode in ["", "NO_BACKSLASH_ESCAPES", "ANSI_QUOTES"] {
+                let (info, base) = guarded(mariadb);
+                let my = MyContext {
+                    backslash_escapes: !sql_mode.contains("NO_BACKSLASH"),
+                    ..base
+                };
+                for ops in [&ops, &rename_only] {
+                    let plan = crate::driver::ddl::mysql::plan(&info, &my, ops)
+                        .unwrap_or_else(|e| panic!("{mariadb} {sql_mode}: {e:?}"));
+                    for sql in &plan.statements {
+                        assert_eq!(
+                            shape_refusal(sql, &info, modes(sql_mode)),
+                            None,
+                            "{mariadb} {sql_mode}: {sql}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn anything_else_is_refused() {
+        let (info, _) = guarded(true);
+        let t = "ALTER TABLE `db`.`t` ";
+        for (sql, why) in [
+            ("ALTER TABLE `db`.`victim` DROP COLUMN `a`", NOT_THIS_TABLE),
+            ("ALTER TABLE `db`.`t`DROP COLUMN `a`", NOT_THIS_TABLE),
+            ("ALTER TABLE `t` DROP COLUMN `a`", NOT_THIS_TABLE),
+            ("CREATE INDEX `i2` ON `db`.`victim` (`a`)", NOT_THIS_TABLE),
+            ("CREATE INDEX `i2` ON `db`.`t` (`a`)", NOT_THIS_TABLE),
+            ("DROP INDEX `i` ON `db`.`t`", NOT_THIS_TABLE),
+            ("DROP TABLE `db`.`t`", NOT_THIS_TABLE),
+            ("RENAME TABLE `db`.`t` TO `db`.`u`", NOT_THIS_TABLE),
+            ("TRUNCATE TABLE `db`.`t`", NOT_THIS_TABLE),
+            ("alter table `db`.`t` DROP COLUMN `a`", NOT_THIS_TABLE),
+        ] {
+            assert_eq!(shape_refusal(sql, &info, modes("")), Some(why), "{sql}");
+        }
+        for (clauses, why) in [
+            ("DROP COLUMN `zz`", NOT_THIS_TABLE),
+            ("DROP COLUMN `a` CASCADE", NOT_THIS_TABLE),
+            ("DROP INDEX `PRIMARY`", NOT_THIS_TABLE),
+            ("DROP INDEX `other`", NOT_THIS_TABLE),
+            ("DROP PRIMARY KEY", UNKNOWN_CLAUSE),
+            ("DROP FOREIGN KEY `f`", UNKNOWN_CLAUSE),
+            ("MODIFY COLUMN `zz` int NULL", NOT_THIS_TABLE),
+            ("CHANGE COLUMN `zz` `a` int NULL", NOT_THIS_TABLE),
+            ("RENAME COLUMN `zz` TO `a`", NOT_THIS_TABLE),
+            ("RENAME COLUMN `a` TO `b` FIRST", UNKNOWN_CLAUSE),
+            ("RENAME TO `other`.`t`", NOT_THIS_TABLE),
+            ("RENAME TO `u`", NOT_THIS_TABLE),
+            ("RENAME TO `db`.`u`,\n  RENAME TO `db`.`v`", NOT_THIS_TABLE),
+            ("RENAME INDEX `i` TO `k`", UNKNOWN_CLAUSE),
+            ("ADD COLUMN `n` int NULL,\n  ALGORITHM=INPLACE", UNKNOWN_CLAUSE),
+            ("ADD COLUMN `n` int NULL,\n  LOCK=NONE", UNKNOWN_CLAUSE),
+            ("ADD COLUMN `n` int NULL,\n  ENGINE=MyISAM", UNKNOWN_CLAUSE),
+            ("ADD COLUMN `n` int NULL,\n  OWNER TO x", UNKNOWN_CLAUSE),
+            ("ADD COLUMN `n` int NULL,\n  ADD FOREIGN KEY (`n`) REFERENCES `victim` (`id`)", UNKNOWN_CLAUSE),
+            ("ADD CONSTRAINT `c` CHECK (`a` > 0)", UNKNOWN_CLAUSE),
+            ("ADD PRIMARY KEY (`a`)", UNKNOWN_CLAUSE),
+            ("ADD INDEX `k` (`a`) USING HASH", UNKNOWN_CLAUSE),
+            ("ADD INDEX `k` (`a`(10))", UNKNOWN_CLAUSE),
+            ("ADD FULLTEXT INDEX `k` (`a`)", UNKNOWN_CLAUSE),
+            ("ADD COLUMN n int NULL", UNKNOWN_CLAUSE),
+            ("ADD COLUMN `n` int NULL FIRST", OPTION_REFUSED),
+            ("MODIFY COLUMN `a` int NULL AFTER `id`", OPTION_REFUSED),
+            ("CHANGE COLUMN `a` `b` int NULL AFTER `id`", OPTION_REFUSED),
+            ("ADD COLUMN `n` int NULL REFERENCES `victim` (`id`)", OPTION_REFUSED),
+            ("ADD COLUMN `n` int PRIMARY KEY", OPTION_REFUSED),
+            ("ADD COLUMN `n` int UNIQUE KEY", OPTION_REFUSED),
+            ("ADD COLUMN `n` int NULL PARTITION BY HASH (`id`)", OPTION_REFUSED),
+            ("ADD COLUMN `n` int NULL CHECK (`n` > 0)", OPTION_REFUSED),
+            ("MODIFY COLUMN `a` longtext NULL CHECK (json_valid(`j`))", OPTION_REFUSED),
+            ("MODIFY COLUMN `j` longtext NULL CHECK (`j` > 0)", OPTION_REFUSED),
+            ("ADD COLUMN `n` int /*!80000 , DROP COLUMN `a` */", COMMENT_REFUSED),
+            ("ADD COLUMN `n` int /* x */ NULL", COMMENT_REFUSED),
+            ("ADD COLUMN `n` int /*M!100301 COMPRESSED */", COMMENT_REFUSED),
+            ("ADD COLUMN `n` int NULL -- x", COMMENT_REFUSED),
+            ("ADD COLUMN `n` int NULL # x", COMMENT_REFUSED),
+            ("ADD COLUMN `n` int NULL; DROP TABLE `db`.`t`", UNREADABLE),
+            ("ADD COLUMN `n` int NULL COMMENT 'open", UNREADABLE),
+            ("ADD COLUMN `n` int(1 NULL", UNREADABLE),
+            ("ADD COLUMN `n` int) NULL", UNREADABLE),
+            ("ADD COLUMN `n` int NULL\0", UNREADABLE),
+        ] {
+            let sql = format!("{t}{clauses}");
+            assert_eq!(shape_refusal(&sql, &info, modes("")), Some(why), "{sql}");
+        }
+        // The JSON check of the column itself is what the plan writes.
+        let json = format!("{t}MODIFY COLUMN `j` longtext NULL CHECK (json_valid(`j`))");
+        assert_eq!(shape_refusal(&json, &info, modes("")), None);
+        // A quote that ends early in one mode only: the clause after it is read as code
+        // under NO_BACKSLASH_ESCAPES (the session state check refuses the mode change).
+        let quote = format!(r"{t}ADD COLUMN `n` int NULL COMMENT 'a\', CHECK (1)");
+        assert_eq!(shape_refusal(&quote, &info, modes("")), Some(UNREADABLE));
+        assert_eq!(
+            shape_refusal(&quote, &info, modes("NO_BACKSLASH_ESCAPES")),
+            Some(UNKNOWN_CLAUSE)
+        );
     }
 
     #[test]

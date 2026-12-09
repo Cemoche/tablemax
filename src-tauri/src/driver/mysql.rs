@@ -213,7 +213,7 @@ struct MySession {
     version: String,
     mariadb: bool,
     /// `ddl_context` / `apply_ddl` answer (see `structure`): `structure_editing_ready` of the
-    /// driver kind at connect, or a test session ([`connect_mysql_with_structure_editing`]).
+    /// driver kind at connect, or a test session ([`connect_mysql_editing_structure`]).
     structure_editing: bool,
 }
 
@@ -597,7 +597,7 @@ pub async fn connect_mysql(p: &ConnectParams) -> AppResult<Arc<dyn Session>> {
 /// run before the interface offers it. The app never calls it: its sessions come from
 /// [`connect_mysql`], where the capability decides.
 #[doc(hidden)]
-pub async fn connect_mysql_with_structure_editing(
+pub async fn connect_mysql_editing_structure(
     p: &ConnectParams,
 ) -> AppResult<Arc<dyn Session>> {
     let mut session = open_session(p).await?;
@@ -4016,7 +4016,7 @@ impl Session for MySession {
 
 /// Structure editing: `ddl_context` and `apply_ddl` (`mysql/structure.rs`).
 mod structure;
-pub use structure::{AUTOCOMMIT_OFF, MSSQL_MODE, OPEN_TRANSACTION, TABLE_IN_USE};
+pub use structure::{AUTOCOMMIT_OFF, MSSQL_MODE, NOT_THIS_TABLE, TABLE_IN_USE};
 
 /// `Session::stream_rows`: the path of `run_bound` (same one-statement guard, cancel
 /// bookkeeping and session-state re-read; parameters through session variables and

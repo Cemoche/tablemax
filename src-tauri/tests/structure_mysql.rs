@@ -1,7 +1,7 @@
 //! Structure editing on MySQL 8.4 and MariaDB 11.4 (`Session::ddl_context`,
 //! `Session::apply_ddl`; plan `2026-12-08-tablemax-structure-editing-01.md`, Task 9), on the
 //! real servers of `scripts/test-dbs.sh env`. Every test works in its own database, dropped
-//! at the end. The sessions under test come from `connect_mysql_with_structure_editing`:
+//! at the end. The sessions under test come from `connect_mysql_editing_structure`:
 //! the capability stays off until the interface ships (`structure_editing_is_not_offered_yet`).
 
 mod common;
@@ -11,19 +11,18 @@ use std::time::{Duration, Instant};
 
 use common::{mysql_urls, params_from_url, unique_schema};
 use tablemax_lib::driver::ddl::{
-    self, AlterOp, ColumnDefault, ColumnPatch, DdlContext, DdlNote, DdlPlan, NewColumn, NewIndex,
-    StructureOutcome,
+    self, AlterOp, ColumnDefault, ColumnPatch, DDL_TX_OPEN, DdlContext, DdlNote, DdlPlan,
+    NewColumn, NewIndex, STRUCTURE_CHANGED, StructureOutcome,
 };
 use tablemax_lib::driver::mysql::{
-    AUTOCOMMIT_OFF, MSSQL_MODE, OPEN_TRANSACTION, TABLE_IN_USE, connect_mysql,
-    connect_mysql_with_structure_editing,
+    AUTOCOMMIT_OFF, MSSQL_MODE, NOT_THIS_TABLE, TABLE_IN_USE, connect_mysql,
+    connect_mysql_editing_structure,
 };
 use tablemax_lib::driver::query::Statement;
 use tablemax_lib::driver::{
     ConnectParams, DriverKind, ObjectRef, Session, capabilities, structure_editing_ready,
 };
 use tablemax_lib::error::{AppError, ErrorKind};
-use tablemax_lib::manager::STRUCTURE_CHANGED;
 use tablemax_lib::value::CellValue;
 
 /// URL order from `scripts/test-dbs.sh env`: MySQL 8 first, MariaDB 11 second.
@@ -96,7 +95,7 @@ async fn fixture(url: &str, kind: DriverKind) -> Fx {
     params.database = Some(db.clone());
     Fx {
         admin: connect_mysql(&params).await.unwrap(),
-        s: connect_mysql_with_structure_editing(&params).await.unwrap(),
+        s: connect_mysql_editing_structure(&params).await.unwrap(),
         params,
         db: db.clone(),
         kind,
@@ -769,6 +768,62 @@ async fn index_may_name_a_column_renamed_in_the_same_alter() {
     }
 }
 
+/// `apply_ddl` runs only what `ddl::mysql::plan` writes for the context's table: a plan
+/// naming another table, another statement, an option or a comment the plan never writes is
+/// refused with nothing sent.
+#[tokio::test]
+async fn a_plan_for_another_table_is_refused_before_anything_is_sent() {
+    for (url, kind) in targets() {
+        let fx = fixture(&url, kind).await;
+        fx.run("CREATE TABLE t (id int, a int)").await;
+        fx.run("CREATE TABLE victim (id int, secret int, KEY iv (secret))")
+            .await;
+        fx.s.execute("SET SESSION lock_wait_timeout = 777")
+            .await
+            .unwrap();
+        let (ctx, _) = fx.plan("t", &[alter("a", comment("k"))]).await;
+        let (t, victim) = (fx.show("t").await, fx.show("victim").await);
+        let q = |name: &str| format!("`{}`.`{name}`", fx.db);
+        let shapes = [
+            format!("ALTER TABLE {} DROP COLUMN `secret`", q("victim")),
+            format!("ALTER TABLE {} DROP INDEX `iv`", q("t")),
+            format!("CREATE INDEX `i` ON {} (`secret`)", q("victim")),
+            format!("DROP INDEX `iv` ON {}", q("victim")),
+            format!("RENAME TABLE {} TO {}", q("t"), q("u")),
+            format!("ALTER TABLE {} RENAME TO `mysql`.`t`", q("t")),
+            format!("ALTER TABLE {} ADD COLUMN `n` int NULL,\n  ALGORITHM=COPY", q("t")),
+            format!("ALTER TABLE {} ADD COLUMN `n` int NULL FIRST", q("t")),
+            format!("ALTER TABLE {} ADD COLUMN `n` int /*!80000 NULL */", q("t")),
+            format!(
+                "ALTER TABLE {} ADD COLUMN `n` int NULL REFERENCES {} (`id`)",
+                q("t"),
+                q("victim")
+            ),
+        ];
+        for sql in &shapes {
+            let plan = DdlPlan {
+                statements: vec![sql.clone()],
+                transactional: false,
+                notes: vec![],
+                rebuild: false,
+            };
+            let e = fx.s.apply_ddl(&ctx, &plan).await.unwrap_err();
+            assert_eq!(e.kind, ErrorKind::Invalid, "{kind:?} {sql}: {e:?}");
+        }
+        let plan = DdlPlan {
+            statements: vec![shapes[0].clone()],
+            transactional: false,
+            notes: vec![],
+            rebuild: false,
+        };
+        assert_refused(fx.s.apply_ddl(&ctx, &plan).await, NOT_THIS_TABLE, "victim");
+        assert_eq!(fx.show("t").await, t, "{kind:?}");
+        assert_eq!(fx.show("victim").await, victim, "{kind:?}");
+        // Refused before the lock wait bound was even set.
+        assert_eq!(fx.session_lock_wait().await, CellValue::Int(777));
+    }
+}
+
 /// Several statements run only when the plan says they are not all or nothing; statement
 /// k failing after k applied is a partial outcome, never "nothing written".
 #[tokio::test]
@@ -1092,7 +1147,7 @@ async fn open_transaction_or_autocommit_off_is_refused() {
         let (ctx, plan) = fx.plan("t", &ops).await;
         fx.s.execute("START TRANSACTION").await.unwrap();
         fx.s.execute("INSERT INTO t VALUES (1)").await.unwrap();
-        assert_refused(fx.s.apply_ddl(&ctx, &plan).await, OPEN_TRANSACTION, "open");
+        assert_refused(fx.s.apply_ddl(&ctx, &plan).await, DDL_TX_OPEN, "open");
         fx.s.execute("ROLLBACK").await.unwrap();
         assert_eq!(text(&fx.value("SELECT COUNT(*) FROM t").await), "0", "{kind:?}");
         fx.s.execute("SET SESSION autocommit = 0").await.unwrap();
