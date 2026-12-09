@@ -22,6 +22,8 @@
 //! 4. nothing in it, at any depth:
 //!    - is the word `INSERT`, `INTO` (`INTO OUTFILE`; `WITH … INSERT INTO` is an
 //!      `INSERT` for 25.8), `INFILE` or `OUTFILE`, or `PARALLEL WITH`;
+//!    - is an `EXPLAIN` other than the statement's first word: `(EXPLAIN …)` in a
+//!      query is the `viewExplain` table function, which `readonly = 1` refuses (25.8);
 //!    - sets a setting outside [`HARMLESS_SETTINGS`] (see Settings);
 //!    - calls a table function that is not in [`LOCAL_TABLE_FUNCTIONS`] (see Table
 //!      functions);
@@ -138,8 +140,8 @@ use crate::driver::Dialect;
 /// Where a statement's output format comes from (see [`clickhouse_output`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutputClause {
-    /// The statement writes its own `FORMAT` clause (or is an `INSERT … FORMAT`, or
-    /// cannot be read to its end): leave it as it is.
+    /// The statement writes its own `FORMAT` clause (or is an `INSERT … FORMAT`, an
+    /// `EXPLAIN AST`, or cannot be read to its end): leave it as it is.
     Own,
     /// No `FORMAT` clause: one may be written at byte `at` (a character boundary), just
     /// after the last token that is not a `;`, on a line of its own (a `--` comment may
@@ -1022,6 +1024,7 @@ fn is_read(toks: &[Tok], work: &mut u64) -> bool {
                 match w.as_str() {
                     "INSERT" | "INTO" | "INFILE" | "OUTFILE" => return false,
                     "PARALLEL" if is_word(body.get(i + 1), &["WITH"]) => return false,
+                    "EXPLAIN" if i > 0 => return false,
                     "SETTINGS" if !settings_allowed(body, i) => return false,
                     "APPLY" => {
                         let f = if body.get(i + 1).map(|t| &t.kind) == Some(&Kind::Open) {
@@ -1029,8 +1032,7 @@ fn is_read(toks: &[Tok], work: &mut u64) -> bool {
                         } else {
                             i + 1
                         };
-                        let unreadable =
-                            body.get(f).map(|t| &t.kind) == Some(&Kind::Name(None));
+                        let unreadable = body.get(f).map(|t| &t.kind) == Some(&Kind::Name(None));
                         if unreadable
                             || name_of(body.get(f))
                                 .is_some_and(|f| side_effects::is_listed(Dialect::ClickHouse, f))
@@ -1084,6 +1086,11 @@ fn output_counting(sql: &str, work: &mut u64) -> OutputClause {
     }
     let lexed = lex(sql, READINGS[0], work);
     let toks = params(lexed.toks, work);
+    // `EXPLAIN AST` takes a FORMAT written after it for the explained query's (25.8): its
+    // output comes in the server's default format whatever is written.
+    if is_word(toks.first(), &["EXPLAIN"]) && is_word(toks.get(1), &["AST"]) {
+        return OutputClause::Own;
+    }
     // After an INSERT's format name everything is data: its tokens so far are enough.
     let insert = is_word(toks.first(), &["INSERT"]);
     let mut depth = 0usize;
@@ -1122,7 +1129,8 @@ fn output_counting(sql: &str, work: &mut u64) -> OutputClause {
 
 /// Where the output format of a ClickHouse statement comes from: [`OutputClause::Own`]
 /// when it writes a `FORMAT` clause at depth 0 (outside strings, names, comments and
-/// parentheses; also an `INSERT … FORMAT`), else [`OutputClause::Append`] with the byte
+/// parentheses; also an `INSERT … FORMAT`) and for `EXPLAIN AST` (25.8 gives a `FORMAT`
+/// after it to the explained query: none can be added), else [`OutputClause::Append`] with the byte
 /// after its last token that is not a `;`, where the driver may write
 /// `\nFORMAT TabSeparatedWithNamesAndTypes` (spec §6.2, for a `readonly = 1` user). Read
 /// as ClickHouse 25.8 reads it; a text that cannot be read to its end, or is empty, is
@@ -1251,6 +1259,10 @@ mod tests {
             ("SELECT * FROM (SELECT 1)", Append { at: 24 }),
             ("SELECT {p:UInt8}", Append { at: 16 }),
             ("INSERT INTO t FORMAT CSV 1,'x", Own),
+            ("EXPLAIN AST SELECT 1", Own),
+            ("EXPLAIN AST graph = 0 SELECT 1 FORMAT JSON", Own),
+            ("EXPLAIN SELECT 1", Append { at: 16 }),
+            ("EXPLAIN SYNTAX SELECT 1;", Append { at: 23 }),
             ("INSERT INTO t FORMAT TabSeparated", Own),
             ("SELECT 'unterminated", Own),
             ("", Own),
@@ -1388,6 +1400,10 @@ mod tests {
                 "EXPLAIN PLAN Actions = 1 SELECT 1",
                 "EXPLAIN PLAN actions = 1, SELECT 1",
                 "(SHOW TABLES)",
+                "SELECT count() FROM (EXPLAIN SELECT 1)",
+                "WITH e AS (EXPLAIN SELECT 1) SELECT count() FROM e",
+                "SELECT 1 IN (EXPLAIN SELECT 1)",
+                "EXPLAIN EXPLAIN SELECT 1",
                 "(INSERT INTO t VALUES (1))",
                 "select 1; drop table t",
                 "select 1; select 2",

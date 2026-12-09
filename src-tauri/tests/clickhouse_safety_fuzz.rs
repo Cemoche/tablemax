@@ -1123,6 +1123,8 @@ const WRITE_CORPUS: &[&str] = &[
     // Settings outside the list, or written another way.
     "SELECT 1 SETTINGS `max_threads` = 1",
     "SELECT 1 SETTINGS max_bytes_before_external_sort = 1",
+    // An EXPLAIN in a query (25.8, `readonly = 1`: 164).
+    "WITH e AS (EXPLAIN SELECT 1) SELECT count() FROM e",
     // Table functions out of their usual place, and outward ones.
     "SELECT count() FROM viewIfPermitted(SELECT 1 AS a ELSE url('http://h/', CSV, 'a UInt8'))",
     "DESCRIBE TABLE url('http://127.0.0.1:1/x', CSV)",
@@ -1177,8 +1179,13 @@ const KNOWN_REFUSALS: &[(&str, Accepted)] = &[
         "SELECT Settings s FROM system.processes LIMIT 0",
         Accepted::ByTheOracle,
     ),
-    // Local table functions a `readonly = 1` user may not call.
+    // Local table functions a `readonly = 1` user may not call (an EXPLAIN in a query
+    // is `viewExplain`).
     ("SELECT * FROM zeros(1)", Accepted::WithReadonly2),
+    (
+        "SELECT count() FROM (EXPLAIN SELECT 1)",
+        Accepted::WithReadonly2,
+    ),
     (
         "SELECT * FROM format(CSV, 'a String', 'x')",
         Accepted::WithReadonly2,
