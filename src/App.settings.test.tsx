@@ -1,17 +1,35 @@
-import { render, screen } from "@testing-library/react";
+import { act, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import App from "./App";
 import { ConfirmRunDialog } from "./features/safety/ConfirmRunDialog";
 import * as ipc from "./lib/ipc";
+import { type MenuActionId, onMenuAction } from "./lib/macosMenu";
 import { strings } from "./lib/strings";
 
 vi.mock("./lib/ipc");
+// Only the event listener is replaced: the test plays the backend's `menu-action` event.
+vi.mock("./lib/macosMenu", async (original) => ({
+  ...(await original<typeof import("./lib/macosMenu")>()),
+  onMenuAction: vi.fn(),
+}));
+
+/** The listeners the app registered for the macOS menu's actions, and how many it removed. */
+let menuListeners: ((id: MenuActionId) => void)[] = [];
+let menuUnlistens = 0;
 
 beforeEach(() => {
   vi.resetAllMocks();
   vi.mocked(ipc.connectionsList).mockResolvedValue([]);
   vi.mocked(ipc.appVersion).mockResolvedValue("1.2.3");
+  menuListeners = [];
+  menuUnlistens = 0;
+  vi.mocked(onMenuAction).mockImplementation(async (handler) => {
+    menuListeners.push(handler);
+    return () => {
+      menuUnlistens += 1;
+    };
+  });
 });
 afterEach(() => {
   vi.restoreAllMocks();
@@ -70,5 +88,41 @@ test("Mod+, does nothing while another modal (the run confirmation) is open", as
   // Both the character and the physical key of Ctrl+,.
   window.dispatchEvent(new KeyboardEvent("keydown", { key: ",", code: "Comma", ctrlKey: true, cancelable: true }));
   await userEvent.keyboard("{Control>}[Comma]{/Control}");
+  expect(settingsDialog()).toBeNull();
+});
+
+test("menu_action_settings_opens_settings: the macOS menu's Settings… opens the settings dialog", async () => {
+  const view = render(<App />);
+  await act(async () => {});
+  expect(menuListeners).toHaveLength(1);
+  expect(settingsDialog()).toBeNull();
+  act(() => menuListeners[0]("settings.open"));
+  expect(settingsDialog()).toBeInTheDocument();
+  // Asked again while it is open: still one dialog.
+  act(() => menuListeners[0]("settings.open"));
+  expect(screen.getAllByRole("dialog")).toHaveLength(1);
+  await userEvent.keyboard("{Escape}");
+  expect(settingsDialog()).toBeNull();
+  // The listener goes with the app.
+  view.unmount();
+  expect(menuUnlistens).toBe(1);
+});
+
+test("a menu action does nothing while another modal (the run confirmation) is open, like its shortcut", async () => {
+  render(
+    <>
+      <App />
+      <ConfirmRunDialog
+        connectionName="prod"
+        envTag="prod"
+        statements={["delete from t"]}
+        flagged={[0]}
+        onRun={() => {}}
+        onCancel={() => {}}
+      />
+    </>,
+  );
+  await act(async () => {});
+  act(() => menuListeners[0]("settings.open"));
   expect(settingsDialog()).toBeNull();
 });

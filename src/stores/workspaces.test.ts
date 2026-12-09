@@ -7,6 +7,7 @@ import { tableInfo } from "../test/tableInfo";
 import { useConnections } from "./connections";
 import { EMPTY_CONSOLE_RUN, useConsoleRuns } from "./consoleRuns";
 import { type DiagramGraph, useDiagramGraphs } from "./diagramGraphs";
+import { useDiagramViews } from "./diagramViews";
 import { useFlags } from "./flags";
 import { useGridViews } from "./gridViews";
 import { usePendingChanges } from "./pendingChanges";
@@ -1390,7 +1391,7 @@ test("capability mirrors: structure editing follows STRUCTURE_EDITING, never on 
     expect(sqlCapabilities(d).structureEditing).toBe(STRUCTURE_EDITING[d]);
     expect(capabilitiesOf({ dialect: d, capabilities: undefined }).structureEditing).toBe(STRUCTURE_EDITING[d]);
   }
-  expect(Object.keys(STRUCTURE_EDITING).sort()).toEqual(["mySql", "postgres", "sqlServer", "sqlite"]);
+  expect(Object.keys(STRUCTURE_EDITING).sort()).toEqual(["clickHouse", "mySql", "postgres", "sqlServer", "sqlite"]);
   expect(documentCapabilities.structureEditing).toBe(false);
 });
 
@@ -1648,15 +1649,28 @@ test("the graph a diagram tab read is dropped with the tab, on every way it clos
     error: null,
     cancelled: false,
   });
-  const keptIds = () => Object.keys(useDiagramGraphs.getState().tabs).sort();
+  // The tab's layout and view (Task 9) go the same ways.
+  const keptIds = () => {
+    const graphs = Object.keys(useDiagramGraphs.getState().tabs).sort();
+    expect([...useDiagramViews.getState().views.keys()].sort()).toEqual(graphs);
+    return graphs;
+  };
+  const put = (tabId: string, entry: DiagramGraph) => {
+    useDiagramGraphs.getState().put(tabId, entry);
+    useDiagramViews.getState().setView(tabId, { selected: "t" });
+  };
   useDiagramGraphs.setState({ tabs: {} });
-  onTestFinished(() => useDiagramGraphs.setState({ tabs: {} }));
+  useDiagramViews.setState({ views: new Map() });
+  onTestFinished(() => {
+    useDiagramGraphs.setState({ tabs: {} });
+    useDiagramViews.setState({ views: new Map() });
+  });
   const id = await open();
   const s = useWorkspaces.getState();
   s.openQueryTab(id);
   const a = s.openDiagramTab(id, "public");
   const b = s.openDiagramTab(id, "audit");
-  for (const t of [a, b]) useDiagramGraphs.getState().put(t, read(`${id}\0x`));
+  for (const t of [a, b]) put(t, read(`${id}\0x`));
   // Shown, moved to the other pane, renamed: kept.
   s.activateTab(id, a);
   s.moveTabToOtherPane(id, a);
@@ -1671,7 +1685,7 @@ test("the graph a diagram tab read is dropped with the tab, on every way it clos
   expect(keptIds()).toEqual([]);
   // Closed with its workspace.
   const c = useWorkspaces.getState().openDiagramTab(id, "public");
-  useDiagramGraphs.getState().put(c, read(`${id}\0public`));
+  put(c, read(`${id}\0public`));
   await useWorkspaces.getState().closeWorkspace(id);
   expect(keptIds()).toEqual([]);
   // Closed by a reconnect that fell back on another database.
@@ -1681,10 +1695,70 @@ test("the graph a diagram tab read is dropped with the tab, on every way it clos
     activeTabId: "d1",
     mru: ["d1"],
   });
-  useDiagramGraphs.getState().put("d1", read("restored:1\0audit"));
+  put("d1", read("restored:1\0audit"));
   vi.mocked(ipc.workspaceOpen).mockResolvedValue(info({ database: "app" }));
   vi.mocked(ipc.workspaceSwitchDatabase).mockRejectedValue({ kind: "notFound", message: "no db" });
   await useWorkspaces.getState().openWorkspace("c1");
   expect(ws().tabs).toEqual([]);
   expect(keptIds()).toEqual([]);
+});
+
+// ---- ClickHouse (plan 2026-12-08 ClickHouse, Task 10) ----
+
+test("clickhouse_capabilities_mirror_rust", () => {
+  // `driver::capabilities(ClickHouse)`: an allowlist of `sqlEditor`, `ddl` and `throughput`.
+  const expected: Capabilities = {
+    keyValue: false,
+    sqlEditor: true,
+    gridEditing: false,
+    routines: false,
+    ddl: true,
+    foreignKeys: false,
+    documents: false,
+    databaseSwitch: false,
+    throughput: true,
+    structureEditing: false,
+    boards: false,
+    diagrams: false,
+    users: false,
+    processes: false,
+  };
+  expect(sqlCapabilities("clickHouse")).toEqual(expected);
+  expect(STRUCTURE_EDITING.clickHouse).toBe(false);
+  expect(Object.keys(sqlCapabilities("clickHouse")).sort()).toEqual(Object.keys(sqlCapabilities("postgres")).sort());
+});
+
+test("default_schema_clickhouse", () => {
+  expect(defaultSchema("clickHouse", ["default", "shop", "system"], "shop")).toBe("shop");
+  expect(defaultSchema("clickHouse", ["default", "system"], "shop")).toBe("default");
+  expect(defaultSchema("clickHouse", ["system", "zz"], null)).toBe("system");
+  expect(defaultSchema("clickHouse", [], null)).toBeNull();
+});
+
+test("a ClickHouse workspace offers nothing without the clickhouse flag (restored or not)", async () => {
+  useConnections.setState({ items: [cfg({ kind: "clickHouse", port: 8123 })] });
+  vi.mocked(ipc.workspaceOpen).mockResolvedValue(
+    info({ dialect: "clickHouse", capabilities: sqlCapabilities("clickHouse") }),
+  );
+  await useWorkspaces.getState().openWorkspace("c1");
+  const w = useWorkspaces.getState().workspaces[0];
+  const none = Object.values(capabilitiesOf(w)).every((v) => v === false);
+  // Flag off (the store default): every capability off, no query tab opened.
+  useFlags.setState({ clickhouse: false });
+  expect(none).toBe(true);
+  expect(capabilitiesOf(w).sqlEditor).toBe(false);
+  expect(capabilitiesOf({ dialect: "clickHouse", kind: "clickHouse", capabilities: undefined }).sqlEditor).toBe(false);
+  // Identified by its dialect alone (no kind): covered too.
+  expect(capabilitiesOf({ dialect: "clickHouse", capabilities: sqlCapabilities("clickHouse") }).sqlEditor).toBe(false);
+  useWorkspaces.getState().openQueryTab(w.id);
+  expect(useWorkspaces.getState().workspaces[0].tabs).toHaveLength(0);
+  // Flag on: the reported capabilities, and a restored workspace falls back to the allowlist.
+  useFlags.setState({ clickhouse: true });
+  onTestFinished(() => useFlags.setState({ clickhouse: false }));
+  expect(capabilitiesOf(w)).toEqual(sqlCapabilities("clickHouse"));
+  expect(capabilitiesOf({ dialect: "clickHouse", kind: "clickHouse", capabilities: undefined })).toEqual(
+    sqlCapabilities("clickHouse"),
+  );
+  useWorkspaces.getState().openQueryTab(w.id);
+  expect(useWorkspaces.getState().workspaces[0].tabs).toHaveLength(1);
 });
